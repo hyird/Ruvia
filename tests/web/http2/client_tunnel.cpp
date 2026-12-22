@@ -62,11 +62,11 @@ const auto obs_ptr = std::make_shared<tunnel_obs>();
 class client_tunnel_routes final {
 public:
     RUVIA_ROUTES_BEGIN(client_tunnel_routes)
-    RUVIA_CONNECT("client-target.test:443", echo);
-    RUVIA_CONNECT_PROTOCOL("test-protocol", "/tunnel", echo);
+    RUVIA_CONNECT("client-target.test:443", echo, {});
+    RUVIA_CONNECT_PROTOCOL("test-protocol", "/tunnel", echo, {});
     const ruvia::http_tunnel_route_config capsule_route{.datagrams_ = true};
     RUVIA_CONNECT_PROTOCOL("test-capsules", "/capsules", capsules, capsule_route);
-    RUVIA_CONNECT_PROTOCOL("test-no-datagrams", "/no-datagrams", no_datagrams);
+    RUVIA_CONNECT_PROTOCOL("test-no-datagrams", "/no-datagrams", no_datagrams, {});
     RUVIA_GET("/sibling", sibling);
     RUVIA_ROUTES_END
 

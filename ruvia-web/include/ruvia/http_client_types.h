@@ -393,6 +393,33 @@ struct http_client_config final {
     std::vector<http_header> cookies_{};
 };
 
+class application;
+class test_app;
+class worker_capability_catalog;
+
+// Immediate installer. Text borrowed by the config must remain valid through
+// install(); the resulting catalog owns the normalized origin and policy.
+class http_client_installer final {
+public:
+    void operator()(application& app) &&;
+    void operator()(test_app& app) &&;
+    void operator()(worker_capability_catalog& catalog) const;
+    void operator&() const = delete;
+
+private:
+    friend http_client_installer use_http_client(http_client_config config);
+    friend http_client_installer clear_http_clients() noexcept;
+
+    http_client_installer() = default;
+    explicit http_client_installer(http_client_config&& config) :
+        config_(std::move(config)) {}
+
+    std::optional<http_client_config> config_;
+};
+
+[[nodiscard]] http_client_installer use_http_client(http_client_config config);
+[[nodiscard]] http_client_installer clear_http_clients() noexcept;
+
 // Protocol and connection-pool failures of the HTTP client. An operation's
 // timeout or cancellation is not among them: the client reports it as
 // std::errc::timed_out / std::errc::operation_canceled (generic_category),

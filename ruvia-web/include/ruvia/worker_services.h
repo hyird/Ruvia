@@ -40,6 +40,7 @@ class request_io_metrics;
 class request_stream;
 class upgraded_context;
 class web_worker_context;
+class worker_capability_runtime;
 class worker_services;
 
 namespace detail {
@@ -47,7 +48,6 @@ namespace detail {
 class borrowed_clients;
 class context_services;
 struct context_worker_services;
-class http_client_registry;
 class worker_capabilities;
 class worker_state_registry;
 struct worker_capability_slot;
@@ -67,14 +67,6 @@ template <typename t_type>
 }
 
 namespace detail {
-
-[[nodiscard]] inline const void* http_client_capability_key() noexcept {
-    return type_key<http_client_registry>();
-}
-
-[[nodiscard]] inline const void* borrowed_http_client_kind_key() noexcept {
-    return type_key<http_client>();
-}
 
 using worker_instance = std::unique_ptr<void, void (*)(void*) noexcept>;
 
@@ -179,8 +171,15 @@ public:
         return borrowed_ != nullptr;
     }
 
-    [[nodiscard]] const void* borrowed_extension(const void* kind_key, std::string_view alias) const noexcept;
-    [[nodiscard]] void* capability_registry(const void* key) const noexcept;
+    template <typename client_type>
+    [[nodiscard]] const client_type* borrowed_extension(std::string_view alias) const noexcept {
+        return static_cast<const client_type*>(find_borrowed(type_key<client_type>(), alias));
+    }
+
+    template <typename registry_type>
+    [[nodiscard]] registry_type* capability_registry() const noexcept {
+        return static_cast<registry_type*>(find_registry(type_key<registry_type>()));
+    }
 
     [[nodiscard]] http_executor http_client(capability_scope& capability_scope, const stop_token& stop_token) const;
     [[nodiscard]] http_executor http_client(std::string_view alias, capability_scope& capability_scope, const stop_token& stop_token) const;
@@ -191,6 +190,7 @@ private:
     friend class detail::context_services;
     friend struct detail::context_worker_services;
     friend class detail::worker_capabilities;
+    friend class worker_capability_runtime;
 
     // Returns a view that queries `borrowed` first and falls back to this
     // view's capability slots when an alias or capability kind is absent.
@@ -213,7 +213,8 @@ private:
 
     explicit constexpr worker_client_registry_view(std::nullptr_t) noexcept {}
 
-    [[nodiscard]] const ::ruvia::http_client* try_borrowed_http_client(std::string_view alias) const noexcept;
+    [[nodiscard]] const void* find_borrowed(const void* kind_key, std::string_view alias) const noexcept;
+    [[nodiscard]] void* find_registry(const void* key) const noexcept;
 
     const detail::borrowed_clients* borrowed_{nullptr};
     const detail::worker_capability_slot* extensions_{nullptr};
@@ -409,6 +410,7 @@ private:
     friend class ::ruvia::request_stream;
     friend class ::ruvia::upgraded_context;
     friend class ::ruvia::web_worker_context;
+    friend class ::ruvia::worker_capability_runtime;
 
     constexpr explicit worker_services(const_worker_services base) noexcept :
         base_(base) {}

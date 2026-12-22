@@ -1,10 +1,15 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <concepts>
 #include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -12,20 +17,21 @@
 #include <utility>
 #include <vector>
 
+#include "ruvia/capability_scope.h"
+#include "ruvia/event_loop_ref.h"
+#include "ruvia/lifetimebound.h"
+#include "ruvia/move_only_function.h"
+#include "ruvia/stop_token.h"
 #include "ruvia/task.h"
-#include "ruvia/worker_ref.h"
+#include "ruvia/worker_services.h"
 
 namespace ruvia {
 
-class event_loop_ref;
+struct http_client_worker_config;
 
 inline constexpr std::string_view default_capability_alias = "default";
 
-inline void validate_capability_alias(std::string_view alias, const char* empty_message) {
-    if (alias.empty()) {
-        throw std::invalid_argument(empty_message);
-    }
-}
+void validate_capability_alias(std::string_view alias, const char* empty_message);
 
 // Every named worker capability has the same startup representation: an alias
 // plus validated, normalized configuration storage.
@@ -36,26 +42,6 @@ struct named_capability_definition final {
     std::string alias_;
     storage_type config_;
 };
-
-// Replaces the definition registered under replacement.alias_ in place, so
-// existing aliases preserve registration order, or appends a new alias.
-template <typename definition_type>
-    requires std::is_nothrow_move_constructible_v<definition_type>
-void upsert_named_capability_definition(std::vector<definition_type>& definitions, definition_type&& replacement, std::optional<definition_type>& retired) {
-    const std::string_view alias = replacement.alias_;
-    for (auto& definition : definitions) {
-        if (std::string_view(definition.alias_) == alias) {
-            if (std::addressof(definition) == std::addressof(replacement)) {
-                return;
-            }
-            retired.emplace(std::move(definition));
-            std::destroy_at(&definition);
-            std::construct_at(&definition, std::move(replacement));
-            return;
-        }
-    }
-    definitions.push_back(std::move(replacement));
-}
 
 // Validates the complete startup alias set without allocating. Capability
 // owners call this before constructing pools, so an invalid later definition
@@ -80,11 +66,7 @@ void validate_capability_aliases(const entries_type& entries, const char* empty_
 class named_capability_index final {
 public:
     named_capability_index() = default;
-    void build(std::initializer_list<std::string_view> aliases) {
-        build_aliases(aliases, [](std::string_view alias) noexcept {
-            return alias;
-        });
-    }
+    void build(std::initializer_list<std::string_view> aliases);
 
     template <typename entries_type>
     void build(const entries_type& entries) {
@@ -93,13 +75,7 @@ public:
         });
     }
 
-    [[nodiscard]] std::optional<std::size_t> find(std::string_view alias) const noexcept {
-        const auto match = std::ranges::lower_bound(aliases_, alias, {}, &named_capability_index::alias_view);
-        if (match == aliases_.end() || match->alias_ != alias) {
-            return std::nullopt;
-        }
-        return match->index_;
-    }
+    [[nodiscard]] std::optional<std::size_t> find(std::string_view alias) const noexcept;
 
     [[nodiscard]] std::optional<std::size_t> default_index() const noexcept {
         return default_index_;
@@ -138,225 +114,202 @@ private:
     std::optional<std::size_t> default_index_;
 };
 
-// Type-erased lifecycle operations for an optional worker-local capability
-// registry (such as SQL databases or Redis from ruvia-db, or custom downstream
-// worker services). Capabilities are started in ascending start_order_ and
-// joined/destroyed in reverse order. On normal shutdown a peer provider is
-// closed only after its dependants have joined; startup interruption closes
-// every capability immediately.
-struct erased_capability_ops final {
-    void (*destroy_)(void*) noexcept {nullptr};
-    bool (*empty_)(const void*) noexcept {nullptr};
-    task<void> (*connect_)(void*){nullptr};
-    void (*close_now_)(void*) noexcept {nullptr};
-    task<void> (*join_)(void*){nullptr};
+// The loop belongs to the runtime and outlives every registry. The HTTP
+// options are borrowed only during construction; declared providers remain
+// available until the dependent joins on normal shutdown.
+struct worker_capability_context final {
+    const event_loop_ref& loop_;
+    const http_client_worker_config& http_client_worker_;
 };
 
-class erased_capability_registry final {
-public:
-    constexpr erased_capability_registry() noexcept = default;
-    erased_capability_registry(void* instance, const erased_capability_ops* ops) noexcept :
-        instance_(instance),
-        ops_(ops) {}
-    ~erased_capability_registry() {
-        reset();
-    }
+namespace detail {
 
-    erased_capability_registry(const erased_capability_registry&) = delete;
-    erased_capability_registry& operator=(const erased_capability_registry&) = delete;
-    erased_capability_registry(erased_capability_registry&& other) noexcept :
-        instance_(std::exchange(other.instance_, nullptr)),
-        ops_(std::exchange(other.ops_, nullptr)) {}
-    erased_capability_registry& operator=(erased_capability_registry&& other) noexcept {
-        if (this != &other) {
-            reset();
-            instance_ = std::exchange(other.instance_, nullptr);
-            ops_ = std::exchange(other.ops_, nullptr);
+struct worker_capability_entry final {
+    const void* key_;
+    const void* factory_key_;
+    std::shared_ptr<const void> factory_;
+    std::span<const void* const> dependencies_;
+    worker_instance (*create_)(const void*, const worker_capability_context&, worker_client_registry_view);
+    void (*close_now_)(void*) noexcept;
+    task<void> (*connect_)(void*){};
+    task<void> (*join_)(void*){};
+    bool retained_{};
+};
+
+using worker_capability_snapshot = std::shared_ptr<const std::vector<worker_capability_entry>>;
+
+}  // namespace detail
+
+// A validated topological order. Copies share immutable factories, not
+// instances. Each runtime keeps its plan alive through reverse destruction.
+class worker_capability_plan final {
+public:
+    worker_capability_plan() = default;
+
+private:
+    friend class worker_capability_catalog;
+    friend class worker_capability_runtime;
+    detail::worker_capability_snapshot entries_;
+};
+
+// A value snapshot. Mutating a copy never changes its source or an existing
+// plan. The same factory can construct one unique registry for each worker.
+class worker_capability_catalog final {
+public:
+    template <typename registry_type, typename... providers, typename factory_type>
+        requires std::same_as<registry_type, std::remove_cvref_t<registry_type>> &&
+        std::same_as<std::invoke_result_t<const std::decay_t<factory_type>&, const worker_capability_context&, providers&...>, std::unique_ptr<registry_type>> &&
+        requires(registry_type& registry) { { registry.close_now() } noexcept; }
+    worker_capability_catalog& provide(factory_type&& factory) & RUVIA_LIFETIMEBOUND {
+        using stored_type = std::decay_t<factory_type>;
+        if (detail::is_null_callable(factory)) {
+            throw std::invalid_argument("worker capability factory must not be empty");
         }
+        static const std::array<const void*, sizeof...(providers)> dependencies{type_key<providers>()...};
+        detail::worker_capability_entry entry{
+            .key_ = type_key<registry_type>(),
+            .factory_key_ = type_key<stored_type>(),
+            .factory_ = std::make_shared<const stored_type>(std::forward<factory_type>(factory)),
+            .dependencies_ = dependencies,
+            .create_ = [](const void* raw, const worker_capability_context& context, [[maybe_unused]] worker_client_registry_view peers) {
+            const auto& create = *static_cast<const stored_type*>(raw);
+            return detail::erase_worker_instance(std::invoke(create, context, *peers.capability_registry<providers>()...));
+        },
+            .close_now_ = [](void* raw) noexcept {
+            static_cast<registry_type*>(raw)->close_now();
+        },
+        };
+        if constexpr (requires(registry_type& value) { value.connect(); }) {
+            entry.connect_ = [](void* raw) {
+                return static_cast<registry_type*>(raw)->connect();
+            };
+        }
+        if constexpr (requires(registry_type& value) { value.join_after_operations(); }) {
+            entry.join_ = [](void* raw) {
+                return static_cast<registry_type*>(raw)->join_after_operations();
+            };
+        } else if constexpr (requires(registry_type& value) { value.join(); }) {
+            entry.join_ = [](void* raw) {
+                return static_cast<registry_type*>(raw)->join();
+            };
+        }
+        replace(std::move(entry));
         return *this;
     }
 
-    void reset() noexcept {
-        auto* const instance = std::exchange(instance_, nullptr);
-        const auto* const ops = std::exchange(ops_, nullptr);
-        if (instance != nullptr && ops != nullptr && ops->destroy_ != nullptr) {
-            ops->destroy_(instance);
+    template <typename registry_type>
+    worker_capability_catalog& erase() & RUVIA_LIFETIMEBOUND {
+        remove(type_key<registry_type>());
+        return *this;
+    }
+
+    // Named installers build the complete next set before choosing its
+    // dependencies. Replacing an alias preserves its registration position.
+    template <typename registry_type, typename factory_type, typename definition_type>
+    [[nodiscard]] std::vector<definition_type> updated_definitions(definition_type replacement) const {
+        validate_capability_alias(replacement.alias_, "worker capability alias must not be empty");
+        std::span<const definition_type> current;
+        if (const auto* entry = find(type_key<registry_type>())) {
+            if (entry->factory_key_ != type_key<factory_type>()) {
+                throw std::logic_error("worker capability has a different factory");
+            }
+            current = static_cast<const factory_type*>(entry->factory_.get())->definitions_;
         }
-    }
-
-    [[nodiscard]] void* raw() const noexcept {
-        return instance_;
-    }
-
-    [[nodiscard]] bool empty() const noexcept {
-        return instance_ == nullptr || ops_ == nullptr || ops_->empty_ == nullptr || ops_->empty_(instance_);
-    }
-
-    [[nodiscard]] task<void> connect() {
-        return ops_->connect_(instance_);
-    }
-
-    void close_now() noexcept {
-        if (instance_ != nullptr && ops_ != nullptr && ops_->close_now_ != nullptr) {
-            ops_->close_now_(instance_);
+        const auto match = std::ranges::find(current, replacement.alias_, &definition_type::alias_);
+        std::vector<definition_type> next;
+        next.reserve(current.size() + (match == current.end() ? 1U : 0U));
+        for (auto it = current.begin(); it != current.end(); ++it) {
+            if (it == match) {
+                next.push_back(std::move(replacement));
+            } else {
+                next.push_back(*it);
+            }
         }
+        if (match == current.end()) {
+            next.push_back(std::move(replacement));
+        }
+        return next;
     }
 
-    [[nodiscard]] bool has_join() const noexcept {
-        return instance_ != nullptr && ops_ != nullptr && ops_->join_ != nullptr;
+    template <typename installer_type>
+        requires std::invocable<installer_type&&, worker_capability_catalog&>
+    worker_capability_catalog& install(installer_type&& installer) & RUVIA_LIFETIMEBOUND {
+        std::invoke(std::forward<installer_type>(installer), *this);
+        return *this;
     }
 
-    [[nodiscard]] task<void> join() {
-        return ops_->join_(instance_);
-    }
+    [[nodiscard]] worker_capability_plan compile() const;
+
+    // Compare snapshot identity and publish by swap only. The caller keeps
+    // ownership of the replaced snapshot until after releasing its guard.
+    [[nodiscard]] bool try_swap(const worker_capability_catalog& expected, worker_capability_catalog& replacement) noexcept;
 
 private:
-    void* instance_{nullptr};
-    const erased_capability_ops* ops_{nullptr};
+    [[nodiscard]] const detail::worker_capability_entry* find(const void* key) const noexcept;
+    void replace(detail::worker_capability_entry entry);
+    void remove(const void* key);
+
+    detail::worker_capability_snapshot entries_;
 };
 
-struct worker_capability_extension final {
-    // Only valid during create_. A successful lookup by an installed
-    // extension borrows an earlier provider through the extension's join.
-    using peer_lookup_type = void* (*)(void* lookup_context, const void* key) noexcept;
-    using create_type = void* (*)(const event_loop_ref& loop, const void* app_config, peer_lookup_type lookup_peer, void* lookup_context);
-
-    const void* key_{nullptr};
-    int start_order_{0};
-    std::shared_ptr<void> app_config_{};
-    create_type create_{nullptr};
-    erased_capability_ops ops_{};
-};
-
-// Upserts `replacement` into an immutable copy-on-write snapshot of the
-// definitions under `extension.key_`, adding `extension` on first registration.
-// All `definition_type` copies, allocations, and destructions occur outside
-// the host's configuration lock.
-template <typename definition_type, typename host_type>
-host_type& register_capability_definition(host_type& host, worker_capability_extension extension, definition_type replacement, const char* running_message) {
-    host.require_stopped(running_message);
-    const std::string_view replacement_alias(replacement.alias_);
-    bool committed = false;
-    while (!committed) {
-        std::shared_ptr<void> current_snapshot;
-        std::size_t needed_extensions = 0;
-        host.edit_capability_extension(
-            [&](std::vector<worker_capability_extension>& extensions) {
-            if (const auto existing = std::ranges::find(extensions, extension.key_, &worker_capability_extension::key_); existing != extensions.end()) {
-                current_snapshot = existing->app_config_;
-            } else if (extensions.size() == extensions.capacity()) {
-                needed_extensions = (std::max)(extensions.capacity() * 2U, std::size_t{4});
-            }
-        },
-            running_message);
-        if (needed_extensions != 0) {
-            std::vector<worker_capability_extension> grown_extensions;
-            grown_extensions.reserve(needed_extensions);
-            std::vector<worker_capability_extension> retired_extensions;
-            host.edit_capability_extension(
-                [&](std::vector<worker_capability_extension>& extensions) {
-                if (extensions.capacity() < grown_extensions.capacity()) {
-                    for (auto& current : extensions) {
-                        grown_extensions.push_back(std::move(current));
-                    }
-                    retired_extensions.swap(extensions);
-                    extensions.swap(grown_extensions);
-                }
-            },
-                running_message);
-            continue;
-        }
-        auto next_definitions = std::make_shared<std::vector<definition_type>>();
-        if (current_snapshot != nullptr) {
-            const auto& current = *static_cast<const std::vector<definition_type>*>(current_snapshot.get());
-            next_definitions->reserve(current.size() + 1U);
-            bool replaced = false;
-            for (const auto& item : current) {
-                if (!replaced && std::string_view(item.alias_) == replacement_alias) {
-                    next_definitions->emplace_back(replacement);
-                    replaced = true;
-                } else {
-                    next_definitions->emplace_back(item);
-                }
-            }
-            if (!replaced) {
-                next_definitions->emplace_back(replacement);
-            }
-        } else {
-            next_definitions->reserve(1U);
-            next_definitions->emplace_back(replacement);
-        }
-        std::shared_ptr<void> retired_snapshot;
-        host.edit_capability_extension(
-            [&](std::vector<worker_capability_extension>& extensions) {
-            const auto existing = std::ranges::find(extensions, extension.key_, &worker_capability_extension::key_);
-            if (existing == extensions.end()) {
-                if (current_snapshot != nullptr || extensions.size() == extensions.capacity()) {
-                    return;
-                }
-                extension.app_config_ = std::move(next_definitions);
-                extensions.push_back(std::move(extension));
-                committed = true;
-                return;
-            }
-            if (existing->app_config_ != current_snapshot) {
-                return;
-            }
-            retired_snapshot = std::exchange(existing->app_config_, std::move(next_definitions));
-            committed = true;
-        },
-            running_message);
-    }
-    return host;
-}
-
-// Removes the extension under `key`; its definitions and retired vector storage
-// are destroyed after the host releases its configuration lock.
-template <typename host_type>
-host_type& clear_capability_extension(host_type& host, const void* key, const char* running_message) {
+// A pure change may be replayed if another writer wins publication. It
+// always runs outside the host guard; one-shot callers can use the snapshot
+// and try_set_capabilities() primitives directly instead.
+template <typename host_type, typename change_type>
+    requires std::invocable<const change_type&, worker_capability_catalog&>
+host_type& update_worker_capabilities(host_type& host, const change_type& change) {
     for (;;) {
-        std::size_t current_size = 0;
-        bool found = false;
-        host.edit_capability_extension(
-            [&](std::vector<worker_capability_extension>& extensions) {
-            const auto existing = std::ranges::find(extensions, key, &worker_capability_extension::key_);
-            if (existing != extensions.end()) {
-                found = true;
-                current_size = extensions.size();
-            }
-        },
-            running_message);
-        if (!found) {
-            return host;
-        }
-        std::vector<worker_capability_extension> replacement;
-        replacement.reserve(current_size);
-        std::vector<worker_capability_extension> retired;
-        bool committed = false;
-        host.edit_capability_extension(
-            [&](std::vector<worker_capability_extension>& extensions) {
-            const auto existing = std::ranges::find(extensions, key, &worker_capability_extension::key_);
-            if (existing == extensions.end()) {
-                committed = true;
-                return;
-            }
-            if (extensions.size() - 1U > replacement.capacity()) {
-                return;
-            }
-            for (auto& current : extensions) {
-                if (current.key_ != key) {
-                    replacement.push_back(std::move(current));
-                }
-            }
-            retired.swap(extensions);
-            extensions.swap(replacement);
-            committed = true;
-        },
-            running_message);
-        if (committed) {
+        const auto snapshot = host.capabilities();
+        auto next = snapshot;
+        std::invoke(change, next);
+        if (host.try_set_capabilities(snapshot, std::move(next))) {
             return host;
         }
     }
 }
+
+// One worker's independent lifecycle. Construct before startup; call start(),
+// close_now() and stop() on the owning worker. stop() follows start() (even
+// if interrupted); it must finish before destruction of a started runtime.
+class worker_capability_runtime final : public worker_services_access<worker_capability_runtime> {
+public:
+    worker_capability_runtime(event_loop_ref loop, worker_capability_plan plan);
+    worker_capability_runtime(event_loop_ref loop, worker_capability_plan plan, const http_client_worker_config& http_clients);
+    ~worker_capability_runtime();
+    worker_capability_runtime(const worker_capability_runtime&) = delete;
+    worker_capability_runtime& operator=(const worker_capability_runtime&) = delete;
+
+    [[nodiscard]] task<void> start() & RUVIA_LIFETIMEBOUND;
+    void close_now() noexcept;
+    [[nodiscard]] task<void> stop() & RUVIA_LIFETIMEBOUND;
+    [[nodiscard]] bool has_live_peer_dependencies() const noexcept;
+    [[nodiscard]] worker_client_registry_view client_registries() const& noexcept RUVIA_LIFETIMEBOUND;
+    worker_client_registry_view client_registries() const&& = delete;
+
+private:
+    friend class worker_services_access<worker_capability_runtime>;
+    friend class detail::worker_capabilities;
+    enum class phase : std::uint8_t { created,
+        starting,
+        ready,
+        stopping,
+        stopped };
+
+    [[nodiscard]] ruvia::worker_services services() const noexcept;
+    [[nodiscard]] task<void> start_on_worker();
+    [[nodiscard]] task<void> stop_on_worker();
+    void close_registries(bool retain_providers) noexcept;
+    void retire_immediately() noexcept;
+    void destroy_registries() noexcept;
+
+    event_loop_ref loop_;
+    worker_capability_plan plan_;
+    std::vector<detail::worker_capability_slot> slots_;
+    stop_source stop_source_;
+    stop_token stop_token_{stop_source_.token()};
+    mutable capability_scope operations_;
+    capability_scope lifecycle_;
+    phase phase_{phase::created};
+};
 
 }  // namespace ruvia

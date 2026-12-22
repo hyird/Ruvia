@@ -19,7 +19,7 @@
 
 #include "backend_config.h"
 #include "ruvia/asio_bridge.h"
-#include "ruvia/db_executor.h"
+#include "ruvia/db_client.h"
 #include "ruvia/db_migration.h"
 #include "ruvia/db_pg_query.h"
 #include "ruvia/db_pg_repository.h"

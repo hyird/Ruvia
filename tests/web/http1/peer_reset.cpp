@@ -42,7 +42,7 @@ class peer_reset_routes final {
     RUVIA_POST("/peer-reset/body", body);
     RUVIA_GET("/peer-reset/idle-stream", idle_stream);
     RUVIA_GET("/peer-reset/head-only", head_only);
-    RUVIA_CONNECT("throwing.test:443", throwing_tunnel);
+    RUVIA_CONNECT("throwing.test:443", throwing_tunnel, {});
     RUVIA_ROUTES_END
 
     ruvia::task<ruvia::http_response> inform(ruvia::context& c) {

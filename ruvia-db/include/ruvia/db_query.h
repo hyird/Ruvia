@@ -71,6 +71,8 @@ struct db_conflict_options final {
 
 namespace detail {
 
+class db_transaction_state;
+
 struct db_source_column_spec final {
     borrowed_text name_{};
     db_type_definition type_{};
@@ -111,7 +113,6 @@ template <typename derived_type>
 class db_query_clauses;
 template <typename>
 class db_command_set;
-class db_transaction;
 class db_pipeline;
 class db_schema;
 template <typename>
@@ -349,7 +350,7 @@ private:
     friend class pg_query;
     friend class pg_schema;
     friend class db_schema;
-    friend class db_transaction;
+    friend class detail::db_transaction_state;
     friend class db_pipeline;
     // The result cache reads each statement's cache options.
     friend class detail::db_query_cache_state;

@@ -43,6 +43,7 @@ namespace ruvia {
 class application;
 class router;
 class test_app;
+class worker_capability_catalog;
 class redis_watch_queue;
 class redis_watch_session;
 class redis_subscription;
@@ -1423,6 +1424,7 @@ class redis_installer final {
 public:
     void operator()(application& app) &&;
     void operator()(test_app& app) &&;
+    void operator()(worker_capability_catalog& catalog) const;
     void operator&() const = delete;
 
 private:

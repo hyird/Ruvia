@@ -1,50 +1,9 @@
 option(RUVIA_CORE_USE_SYSTEM_ALLOCATOR "Default Core executables and shared libraries to the sanitizer-compatible system allocator" OFF)
 
-set(ruvia_core_sources
-    src/asio_bridge.cpp
-    src/blocking_offload.cpp
-    src/blocking_pool.cpp
-    src/capability_scope.cpp
-    src/client_lifecycle.cpp
-    src/event_loop.cpp
-    src/failure_report.cpp
-    src/operation_abort.cpp
-    src/pool_lease.cpp
-    src/slot_pool.cpp
-    src/stop_token.cpp
-    src/task.cpp
-    src/task_group.cpp
-    src/worker_cancellation.cpp
-    src/worker_dispatcher.cpp
-    src/worker_dispatcher_lifecycle.cpp
-    src/worker_group.cpp
-    src/worker_lanes.cpp
-    src/worker_pool.cpp
-    src/worker_ref.cpp
-    src/worker_runtime.cpp
-    src/worker_shutdown_registry.cpp
-    src/worker_signal.cpp
-    src/worker_stop_chain.cpp
-    src/worker_timer.cpp
-)
-add_library(ruvia-core STATIC ${ruvia_core_sources})
+add_library(ruvia-core STATIC)
+include(src/sources.cmake)
 
 ruvia_configure_library(ruvia-core core)
-
-set_source_files_properties(
-    src/blocking_offload.cpp
-    src/blocking_pool.cpp
-    src/capability_scope.cpp
-    src/client_lifecycle.cpp
-    src/operation_abort.cpp
-    src/slot_pool.cpp
-    src/stop_token.cpp
-    src/task_group.cpp
-    src/worker_cancellation.cpp
-    src/worker_lanes.cpp
-    src/worker_signal.cpp
-    PROPERTIES SKIP_PRECOMPILE_HEADERS ON
-)
 
 target_include_directories(ruvia-core PRIVATE
     "${PROJECT_SOURCE_DIR}/internal/common"
@@ -62,7 +21,8 @@ target_link_libraries(ruvia-core
 foreach(_ruvia_allocator IN ITEMS system mimalloc)
     set(_ruvia_allocator_target "ruvia-core-allocator-${_ruvia_allocator}")
     set(_ruvia_allocator_export "detail_core_allocator_${_ruvia_allocator}")
-    add_library(${_ruvia_allocator_target} STATIC src/task_allocator.cpp)
+    add_library(${_ruvia_allocator_target} STATIC src/task/task_allocator.cpp)
+    target_include_directories(${_ruvia_allocator_target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     add_library(ruvia::${_ruvia_allocator_export} ALIAS ${_ruvia_allocator_target})
     set_target_properties(${_ruvia_allocator_target} PROPERTIES EXPORT_NAME ${_ruvia_allocator_export})
     ruvia_configure_native_library(${_ruvia_allocator_target} PRIVATE)

@@ -29,7 +29,7 @@ namespace ruvia::examples::realtime_tunnels_example {
 class realtime_controller final {
 public:
     RUVIA_ROUTES_BEGIN(realtime_controller)
-    const auto chat_options = ruvia::websocket_route_config{
+    auto chat_options = ruvia::websocket_route_config{
         .subprotocols_ = {"chat.v1"},
         .require_subprotocol_ = true,
         .lifecycle_ = {
@@ -39,10 +39,10 @@ public:
     };
     const ruvia::http_tunnel_route_config tunnel_options{.peer_transport_fin_timeout_ = std::chrono::seconds(2), .datagrams_ = true};
     RUVIA_GET("/health", health);
-    RUVIA_GET_WS("/ws/echo", ws_echo);
-    RUVIA_GET_WS("/ws/chat", ws_chat, chat_options);
-    RUVIA_GET_WS("/ws/ticker", ws_ticker);
-    RUVIA_CONNECT("echo.example:443", tunnel_bytes);
+    RUVIA_GET_WS("/ws/echo", ws_echo, {});
+    RUVIA_GET_WS("/ws/chat", ws_chat, std::move(chat_options));
+    RUVIA_GET_WS("/ws/ticker", ws_ticker, {});
+    RUVIA_CONNECT("echo.example:443", tunnel_bytes, {});
     RUVIA_CONNECT_PROTOCOL("connect-udp", "/udp/:host/:port", tunnel_udp, tunnel_options);
     RUVIA_ROUTES_END
 

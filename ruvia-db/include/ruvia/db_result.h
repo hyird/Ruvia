@@ -1036,6 +1036,8 @@ struct db_result_access final {
     static db_field single_field(const db_rows&&) = delete;
 };
 
+[[nodiscard]] std::uint64_t db_count_value(const db_rows& rows);
+
 }  // namespace detail
 
 }  // namespace ruvia

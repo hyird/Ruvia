@@ -43,6 +43,7 @@
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
 #include "ruvia/websocket.h"
+#include "ruvia/worker_capability.h"
 #include "worker_task_fixture.h"
 
 namespace client_ref_core_tests {
@@ -69,6 +70,33 @@ static_assert(std::is_nothrow_copy_constructible_v<ruvia::http_client_error>);
 static_assert(std::is_nothrow_move_constructible_v<ruvia::http_client_error>);
 static_assert(std::is_nothrow_copy_assignable_v<ruvia::http_client_error>);
 static_assert(std::is_nothrow_move_assignable_v<ruvia::http_client_error>);
+
+TEST(Ruvia, http_capability_alias_replacement_and_clear_leave_compiled_plans_intact) {
+    ruvia::worker_capability_catalog catalog;
+    catalog.install(ruvia::use_http_client({.alias_ = "api", .base_url_ = "http://127.0.0.1"}));
+    const auto original = catalog.compile();
+    catalog.install(ruvia::use_http_client({.alias_ = "api", .base_url_ = "http://127.0.0.2"}));
+    const auto replacement = catalog.compile();
+    catalog.install(ruvia::clear_http_clients());
+    const std::array plans{std::pair{original, "127.0.0.1"}, std::pair{replacement, "127.0.0.2"}};
+    ruvia::test::run_on_loop([&plans, &catalog](const ruvia::event_loop_ref& loop) -> ruvia::task<void> {
+        for (const auto& [plan, expected] : plans) {
+            ruvia::worker_capability_runtime runtime(loop, plan);
+            co_await runtime.start();
+            try {
+                const auto api = runtime.http_client("api");
+                EXPECT_EQ(api.host(), expected);
+            } catch (const ruvia::http_client_error& error) {
+                ADD_FAILURE() << error.what();
+            }
+            co_await runtime.stop();
+        }
+        ruvia::worker_capability_runtime cleared(loop, catalog.compile());
+        co_await cleared.start();
+        EXPECT_THROW((void)cleared.http_client("api"), ruvia::http_client_error);
+        co_await cleared.stop();
+    });
+}
 
 TEST(Ruvia, http_client_rejects_tls10_and_tls11_without_request_bytes) {
     for (const int version : {TLS1_VERSION, TLS1_1_VERSION}) {
@@ -527,9 +555,9 @@ public:
         auto& app = ruvia::app();
         app.set_workers({.worker_count_ = 1})
             .set_listeners(std::span<const ruvia::listen_config>(listeners))
-            .register_http_client({.alias_ = "source", .base_url_ = targets_->source_, .request_timeout_ = 3s, .versions_ = {.http2_ = false}, .cookies_ = {{"configured", "source-secret"}}})
-            .register_http_client({.alias_ = "destination", .base_url_ = targets_->destination_, .request_timeout_ = 3s, .versions_ = {.http2_ = false}})
-            .register_http_client({.alias_ = "secure", .base_url_ = targets_->secure_, .request_timeout_ = 3s, .versions_ = {.http2_ = false}, .tls_ = {.ca_file_ = identity_.ca_file_, .server_name_ = "localhost"}});
+            .install(ruvia::use_http_client({.alias_ = "source", .base_url_ = targets_->source_, .request_timeout_ = 3s, .versions_ = {.http2_ = false}, .cookies_ = {{"configured", "source-secret"}}}))
+            .install(ruvia::use_http_client({.alias_ = "destination", .base_url_ = targets_->destination_, .request_timeout_ = 3s, .versions_ = {.http2_ = false}}))
+            .install(ruvia::use_http_client({.alias_ = "secure", .base_url_ = targets_->secure_, .request_timeout_ = 3s, .versions_ = {.http2_ = false}, .tls_ = {.ca_file_ = identity_.ca_file_, .server_name_ = "localhost"}}));
         app.use_worker_state<std::shared_ptr<redirect_destinations>>([targets = targets_] {
             return targets;
         });

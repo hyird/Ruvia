@@ -45,7 +45,7 @@ public:
     RUVIA_ROUTES_BEGIN(startup_controller)
     RUVIA_GET("/ready", ready);
     RUVIA_POST("/limited", limited, ruvia::body_limit<16>);
-    RUVIA_GET_WS("/socket", read_websocket);
+    RUVIA_GET_WS("/socket", read_websocket, {});
     RUVIA_ROUTES_END
 
     ruvia::task<ruvia::http_response> ready(ruvia::context& c) {

@@ -234,7 +234,7 @@ int main(int argc, char** argv) {
         if (argc == 1) {
             app.append_listener({.address_ = "127.0.0.1", .http_ = 8099})
                 .set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
-                .register_http_client({.base_url_ = base_url, .connection_limits_ = {.max_open_ = 16, .max_idle_http1_ = 8, .max_idle_multiplexed_ = 2}, .tls_ = {.ca_file_ = env.path("RUVIA_TLS_CA")}})
+                .install(ruvia::use_http_client({.base_url_ = base_url, .connection_limits_ = {.max_open_ = 16, .max_idle_http1_ = 8, .max_idle_multiplexed_ = 2}, .tls_ = {.ca_file_ = env.path("RUVIA_TLS_CA")}}))
                 .run();
             return 0;
         }

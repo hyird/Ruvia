@@ -65,9 +65,9 @@ class inbound_memory_routes final {
     RUVIA_POST("/inbound-buffered", buffered_body);
     RUVIA_POST("/inbound-stream", stream_body);
     RUVIA_POST("/inbound-held-view", held_view_body);
-    RUVIA_CONNECT("inbound-tunnel.test:443", tunnel);
+    RUVIA_CONNECT("inbound-tunnel.test:443", tunnel, {});
 #if defined(RUVIA_ENABLE_HTTP2)
-    RUVIA_CONNECT("inbound-budget.test:443", gated_echo_tunnel);
+    RUVIA_CONNECT("inbound-budget.test:443", gated_echo_tunnel, {});
 #endif
     RUVIA_POST("/inbound-bounded", buffered_body, ruvia::body_limit<16>);
     RUVIA_GET("/inbound-hold", hold_head);

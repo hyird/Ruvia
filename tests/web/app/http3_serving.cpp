@@ -154,8 +154,8 @@ public:
     RUVIA_GET("/file", file);
     RUVIA_GET("/worker", worker);
     RUVIA_GET("/slow", slow);
-    RUVIA_CONNECT("echo.test:443", tcp_tunnel);
-    RUVIA_CONNECT_PROTOCOL("connect-udp", "/.well-known/masque/udp/echo.test/53/", udp_tunnel);
+    RUVIA_CONNECT("echo.test:443", tcp_tunnel, {});
+    RUVIA_CONNECT_PROTOCOL("connect-udp", "/.well-known/masque/udp/echo.test/53/", udp_tunnel, {});
     RUVIA_GET_WS("/websocket", websocket, (ruvia::websocket_route_config{.deflate_ = {.enabled_ = true}}));
     RUVIA_ROUTES_END
 

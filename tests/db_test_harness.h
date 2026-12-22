@@ -8,7 +8,7 @@
 #include "backend_harness_common.h"
 #ifdef RUVIA_ENABLE_DATABASE
 #include "db_mock_peer.h"
-#include "ruvia/db_executor.h"
+#include "ruvia/db_client.h"
 #endif
 
 namespace ruvia::test {

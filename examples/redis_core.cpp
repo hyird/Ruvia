@@ -24,6 +24,7 @@
 #include "ruvia/security_middleware.h"
 #include "ruvia/session.h"
 #include "ruvia/streaming.h"
+#include "ruvia/worker_capability.h"
 
 namespace ruvia::examples::redis_core_example {
 using namespace ruvia;
@@ -242,9 +243,10 @@ int main() {
         const example::environment env(&app.env());
         auto config = example::redis_config(env);
         config.blocking_pool_size_per_worker_ = 2;
-        app.install(ruvia::use_redis(config))
-            .install(ruvia::use_redis({.alias_ = "cache", .config_ = config}))
-            .use_at<ruvia::redis_session_middleware>({.prefix_ = "/session"}, ruvia::redis_session_config{})
+        // Publish both aliases together, keeping the previous catalog on failure.
+        ruvia::update_worker_capabilities(app, [&config](ruvia::worker_capability_catalog& catalog) {
+            catalog.install(ruvia::use_redis(config)).install(ruvia::use_redis({.alias_ = "cache", .config_ = config}));
+        }).use_at<ruvia::redis_session_middleware>({.prefix_ = "/session"}, ruvia::redis_session_config{})
             .append_listener({.address_ = "127.0.0.1", .http_ = env.get<std::uint16_t>("RUVIA_PORT").value_or(8090)})
             .set_workers({.worker_count_ = env.get<std::uint32_t>("RUVIA_WORKERS").value_or(2), .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
             .run();

@@ -13,11 +13,12 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/context.h"
-#include "ruvia/dispatch_configuration.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_tunnel.h"
 #include "ruvia/middleware.h"
+#include "ruvia/route_handler.h"
+#include "ruvia/route_registration.h"
 #include "ruvia/task.h"
 #include "ruvia/websocket.h"
 
@@ -64,30 +65,6 @@ struct route_group_context {
     }
 };
 
-template <int>
-struct tunnel_route_arg_tag final {
-    http_tunnel_route_config config_{};
-    constexpr tunnel_route_arg_tag(http_tunnel_route_config config) noexcept :
-        config_(config) {}
-};
-
-template <int>
-struct ws_route_arg_tag final {
-    websocket_route_config config_{};
-    ws_route_arg_tag(websocket_route_config config) noexcept :
-        config_(std::move(config)) {}
-};
-
-template <typename decl_type>
-struct first_route_modifier_from_decl final {
-    using type = void;
-};
-
-template <typename tag_type, typename first_modifier>
-struct first_route_modifier_from_decl<tag_type(first_modifier)> final {
-    using type = first_modifier;
-};
-
 template <typename controller_type>
 class controller_registration_access final {
     friend controller_type;
@@ -114,9 +91,10 @@ class controller_registration_access final {
 
     [[nodiscard]] static middleware_list_type group_middlewares() {
         if constexpr (requires { controller_type::ruvia_controller_group_middlewares(); }) {
-            return controller_type::ruvia_controller_group_middlewares();
+            const auto middlewares = controller_type::ruvia_controller_group_middlewares();
+            return {middlewares.begin(), middlewares.end()};
         } else {
-            return make_middlewares<>();
+            return {};
         }
     }
 
@@ -130,20 +108,19 @@ class controller_registration_access final {
         declare(self, group);
     }
 
-    static void add_route(const controller_route_builder& scope, http_known_method method, std::string_view method_token, std::string_view path, route_handler handler, std::span<const controller_middleware_descriptor> middlewares) {
-        scope.register_route(method, method_token, path, handler, middlewares);
+    template <auto handler, route_modifier... modifiers, typename models>
+    static void add_route(controller_type* self, const controller_route_builder& scope, models inherited, http_known_method method, std::string_view method_token, std::string_view path) {
+        scope.register_route(method, method_token, path, bind<handler>(self, inherited + route_models<modifiers...>()), make_middlewares<modifiers...>());
     }
 
-    static void add_route(const controller_route_builder& scope, http_known_method method, std::string_view method_token, std::string_view path, route_stream_handler handler, std::span<const controller_middleware_descriptor> middlewares) {
-        scope.register_route(method, method_token, path, handler, middlewares);
+    template <auto handler, route_modifier... modifiers, typename models>
+    static void add_tunnel_route(controller_type* self, const controller_route_builder& scope, models inherited, std::string_view protocol, std::string_view target, http_tunnel_route_config config) {
+        scope.register_tunnel_route(protocol, target, bind_tunnel<handler>(self, inherited + route_models<modifiers...>()), make_middlewares<modifiers...>(), config);
     }
 
-    static void add_tunnel_route(const controller_route_builder& scope, std::string_view protocol, std::string_view target, route_stream_handler handler, std::span<const controller_middleware_descriptor> middlewares, http_tunnel_route_config config = {}) {
-        scope.register_tunnel_route(protocol, target, handler, middlewares, config);
-    }
-
-    static void add_websocket_route(const controller_route_builder& scope, http_known_method method, std::string_view path, route_stream_handler handler, std::span<const controller_middleware_descriptor> middlewares, websocket_route_config websocket_config = {}) {
-        scope.register_websocket_route(method, path, handler, middlewares, std::move(websocket_config));
+    template <auto handler, route_modifier... modifiers, typename models>
+    static void add_websocket_route(controller_type* self, const controller_route_builder& scope, models inherited, std::string_view path, websocket_route_config config) {
+        scope.register_websocket_route(http_known_method::get, path, bind_websocket<handler>(self, inherited + route_models<modifiers...>()), make_middlewares<modifiers...>(), std::move(config));
     }
 
     template <auto handler, typename models>
@@ -178,13 +155,13 @@ class controller_registration_access final {
 
     template <auto handler, typename models>
     [[nodiscard]] static route_stream_handler bind_websocket(controller_type* instance, models) noexcept {
-        if constexpr (requires { models::websocket_signature(handler); }) {
+        if constexpr (requires { models::template upgrade_signature<websocket>(handler); }) {
             return route_stream_handler::from_raw(instance, [](void* target, context& c) -> task<void> {
                 auto& ws_ctx = detail::require_route_websocket_context(c);
                 auto& ws = detail::require_route_websocket(c);
-                return invoke_ws_member<handler>(target, c, ws_ctx, ws, models{});
+                return invoke_upgrade_member<handler>(target, c, ws_ctx, ws, models{});
             });
-        } else if constexpr (!std::same_as<models, route_model_arguments<>> && requires { route_model_arguments<>::websocket_signature(handler); }) {
+        } else if constexpr (!std::same_as<models, route_model_arguments<>> && requires { route_model_arguments<>::upgrade_signature<websocket>(handler); }) {
             return bind_websocket<handler>(instance, route_model_arguments<>{});
         } else {
             static_assert(!std::same_as<models, models>, "WebSocket route handler must take (upgraded_context&, websocket&, const Models&...) -> task<void>");
@@ -194,13 +171,13 @@ class controller_registration_access final {
 
     template <auto handler, typename models>
     [[nodiscard]] static route_stream_handler bind_tunnel(controller_type* instance, models) noexcept {
-        if constexpr (requires { models::tunnel_signature(handler); }) {
+        if constexpr (requires { models::template upgrade_signature<http_tunnel>(handler); }) {
             return route_stream_handler::from_raw(instance, [](void* target, context& c) -> task<void> {
                 auto& tun_ctx = detail::require_route_tunnel_context(c);
                 auto& tunnel = detail::require_route_tunnel(c);
-                return invoke_tunnel_member<handler>(target, c, tun_ctx, tunnel, models{});
+                return invoke_upgrade_member<handler>(target, c, tun_ctx, tunnel, models{});
             });
-        } else if constexpr (!std::same_as<models, route_model_arguments<>> && requires { route_model_arguments<>::tunnel_signature(handler); }) {
+        } else if constexpr (!std::same_as<models, route_model_arguments<>> && requires { route_model_arguments<>::upgrade_signature<http_tunnel>(handler); }) {
             return bind_tunnel<handler>(instance, route_model_arguments<>{});
         } else {
             static_assert(!std::same_as<models, models>, "tunnel route handler must take (upgraded_context&, http_tunnel&, const Models&...) -> task<void>");
@@ -228,25 +205,17 @@ private:
         }
     }
 
-    template <auto handler, typename... model_types>
-    static task<void> invoke_ws_member(void* target, context& c, upgraded_context& ws_ctx, websocket& ws, route_model_arguments<model_types...>) {
-        return std::invoke(handler, static_cast<controller_type*>(target), ws_ctx, ws, detail::validated_model<model_types>(c)...);
-    }
-
-    template <auto handler, typename... model_types>
-    static task<void> invoke_tunnel_member(void* target, context& c, upgraded_context& tun_ctx, http_tunnel& tunnel, route_model_arguments<model_types...>) {
-        return std::invoke(handler, static_cast<controller_type*>(target), tun_ctx, tunnel, detail::validated_model<model_types>(c)...);
+    template <auto handler, typename session_type, typename... model_types>
+    static task<void> invoke_upgrade_member(void* target, context& c, upgraded_context& upgraded, session_type& session, route_model_arguments<model_types...>) {
+        return std::invoke(handler, static_cast<controller_type*>(target), upgraded, session, detail::validated_model<model_types>(c)...);
     }
 
 public:
+    // The builder consumes these descriptors synchronously; only a controller
+    // group's inherited list needs storage beyond the registration call.
     template <route_modifier... modifier_types>
-    [[nodiscard]] static middleware_list_type make_middlewares() {
-        middleware_list_type middlewares;
-        if constexpr (sizeof...(modifier_types) > 0) {
-            middlewares.reserve(sizeof...(modifier_types));
-            (middlewares.push_back(make_route_modifier_descriptor<modifier_types>()), ...);
-        }
-        return middlewares;
+    [[nodiscard]] static auto make_middlewares() {
+        return std::array<controller_middleware_descriptor, sizeof...(modifier_types)>{make_route_modifier_descriptor<modifier_types>()...};
     }
 
     static void register_routes(void* controller_value, router& router_value) {
@@ -371,11 +340,7 @@ private:                                                                        
     }                    \
     RUVIA_DETAIL_CONTROLLER_RETAIN inline static const bool ruvia_controller_registered_ = ::ruvia::detail::add_controller_registrar(::ruvia::detail::controller_registrar_of<ruvia_controller_type>());
 
-#define RUVIA_DETAIL_BIND_ROUTE(handler, ...) ruvia_controller_access_type::template bind<&ruvia_controller_type::handler>(ruvia_self_, ruvia_models() + ::ruvia::detail::route_models<__VA_ARGS__>())
-#define RUVIA_DETAIL_BIND_WS_ROUTE(handler, ...) ruvia_controller_access_type::template bind_websocket<&ruvia_controller_type::handler>(ruvia_self_, ruvia_models() + ::ruvia::detail::route_models<__VA_ARGS__>())
-#define RUVIA_DETAIL_BIND_TUNNEL_ROUTE(handler, ...) ruvia_controller_access_type::template bind_tunnel<&ruvia_controller_type::handler>(ruvia_self_, ruvia_models() + ::ruvia::detail::route_models<__VA_ARGS__>())
-
-#define RUVIA_DETAIL_ADD_METHOD_ROUTE(method, path, handler, ...) ruvia_controller_access_type::add_route(*ruvia_scope_, method, {}, path, RUVIA_DETAIL_BIND_ROUTE(handler __VA_OPT__(, ) __VA_ARGS__), ruvia_controller_access_type::template make_middlewares<__VA_ARGS__>())
+#define RUVIA_DETAIL_ADD_METHOD_ROUTE(method, path, handler, ...) ruvia_controller_access_type::template add_route<&ruvia_controller_type::handler __VA_OPT__(, ) __VA_ARGS__>(ruvia_self_, *ruvia_scope_, ruvia_models(), method, {}, path)
 
 // Route paths and request paths compare in one canonical form
 // (ruvia::uri_paths_equivalent): segments split on literal '/', each compared
@@ -387,54 +352,13 @@ private:                                                                        
 // websocket route (see ruvia_all_route_methods).
 #define RUVIA_GET(path, handler, ...) RUVIA_DETAIL_ADD_METHOD_ROUTE(::ruvia::http_known_method::get, path, handler __VA_OPT__(, ) __VA_ARGS__)
 
-#define RUVIA_DETAIL_SELECT_SECOND(first, second, ...) second
-#define RUVIA_DETAIL_CHOOSE_VA_MACRO(with_args, without_args, ...) RUVIA_DETAIL_SELECT_SECOND(__VA_OPT__(, ) with_args, without_args)
+// Upgrade routes always take a config value ({} for defaults), followed
+// only by modifier types. Group prefixes apply to paths, not authorities.
+#define RUVIA_GET_WS(path, handler, config, ...) ruvia_controller_access_type::template add_websocket_route<&ruvia_controller_type::handler __VA_OPT__(, ) __VA_ARGS__>(ruvia_self_, *ruvia_scope_, ruvia_models(), path, config)
 
-#define RUVIA_DETAIL_ADD_TUNNEL_ROUTE_NO_ARGS(protocol, target, handler) ruvia_controller_access_type::add_tunnel_route(*ruvia_scope_, protocol, target, RUVIA_DETAIL_BIND_TUNNEL_ROUTE(handler), ruvia_controller_access_type::template make_middlewares<>())
+#define RUVIA_CONNECT(authority, handler, config, ...) ruvia_controller_access_type::template add_tunnel_route<&ruvia_controller_type::handler __VA_OPT__(, ) __VA_ARGS__>(ruvia_self_, *ruvia_scope_, ruvia_models(), {}, authority, config)
 
-#define RUVIA_DETAIL_ADD_TUNNEL_ROUTE_WITH_ARGS(protocol, target, handler, first, ...)                                                                                                                                                                                                                       \
-    [&]<int ruvia_route_phase = 0>() {                                                                                                                                                                                                                                                                       \
-        using ruvia_tunnel_arg_probe_type = ::std::remove_pointer_t<decltype([&]() {                                                                                                                                                                                                                         \
-            ::ruvia::detail::tunnel_route_arg_tag<0> ruvia_tunnel_arg_probe(first);                                                                                                                                                                                                                          \
-            (void)&ruvia_tunnel_arg_probe;                                                                                                                                                                                                                                                                   \
-            return static_cast<decltype(ruvia_tunnel_arg_probe)*>(nullptr);                                                                                                                                                                                                                                  \
-        }())>;                                                                                                                                                                                                                                                                                               \
-        if constexpr (::std::is_function_v<ruvia_tunnel_arg_probe_type>) {                                                                                                                                                                                                                                   \
-            using ruvia_first_modifier_type = typename ::ruvia::detail::first_route_modifier_from_decl<ruvia_tunnel_arg_probe_type>::type;                                                                                                                                                                   \
-            ruvia_controller_access_type::add_tunnel_route(*ruvia_scope_, protocol, target, RUVIA_DETAIL_BIND_TUNNEL_ROUTE(handler, ruvia_first_modifier_type __VA_OPT__(, ) __VA_ARGS__), ruvia_controller_access_type::template make_middlewares<ruvia_first_modifier_type __VA_OPT__(, ) __VA_ARGS__>()); \
-        } else {                                                                                                                                                                                                                                                                                             \
-            ::ruvia::detail::tunnel_route_arg_tag<ruvia_route_phase> ruvia_tunnel_arg_decl(first);                                                                                                                                                                                                           \
-            ruvia_controller_access_type::add_tunnel_route(*ruvia_scope_, protocol, target, RUVIA_DETAIL_BIND_TUNNEL_ROUTE(handler __VA_OPT__(, ) __VA_ARGS__), ruvia_controller_access_type::template make_middlewares<__VA_ARGS__>(), ruvia_tunnel_arg_decl.config_);                                      \
-        }                                                                                                                                                                                                                                                                                                    \
-    }.template operator()<>()
-
-// Ordinary CONNECT uses an exact host:port authority or "*". The only
-// upgrade protocol is "connect-udp"; any other fails registration with
-// std::invalid_argument. Group prefixes apply only to upgrade-protocol tunnel
-// paths; controller/group middleware always runs.
-#define RUVIA_CONNECT(authority, handler, ...) RUVIA_DETAIL_CHOOSE_VA_MACRO(RUVIA_DETAIL_ADD_TUNNEL_ROUTE_WITH_ARGS, RUVIA_DETAIL_ADD_TUNNEL_ROUTE_NO_ARGS, __VA_ARGS__)({}, authority, handler __VA_OPT__(, ) __VA_ARGS__)
-
-#define RUVIA_CONNECT_PROTOCOL(protocol, path, handler, ...) RUVIA_DETAIL_CHOOSE_VA_MACRO(RUVIA_DETAIL_ADD_TUNNEL_ROUTE_WITH_ARGS, RUVIA_DETAIL_ADD_TUNNEL_ROUTE_NO_ARGS, __VA_ARGS__)(::ruvia::detail::require_extended_connect_protocol(protocol), path, handler __VA_OPT__(, ) __VA_ARGS__)
-
-#define RUVIA_DETAIL_ADD_WS_ROUTE_NO_ARGS(path, handler) ruvia_controller_access_type::add_websocket_route(*ruvia_scope_, ::ruvia::http_known_method::get, path, RUVIA_DETAIL_BIND_WS_ROUTE(handler), ruvia_controller_access_type::template make_middlewares<>())
-
-#define RUVIA_DETAIL_ADD_WS_ROUTE_WITH_ARGS(path, handler, first, ...)                                                                                                                                                                                                                                                           \
-    [&]<int ruvia_route_phase = 0>() {                                                                                                                                                                                                                                                                                           \
-        using ruvia_ws_arg_probe_type = ::std::remove_pointer_t<decltype([&]() {                                                                                                                                                                                                                                                 \
-            ::ruvia::detail::ws_route_arg_tag<0> ruvia_ws_arg_probe(first);                                                                                                                                                                                                                                                      \
-            (void)&ruvia_ws_arg_probe;                                                                                                                                                                                                                                                                                           \
-            return static_cast<decltype(ruvia_ws_arg_probe)*>(nullptr);                                                                                                                                                                                                                                                          \
-        }())>;                                                                                                                                                                                                                                                                                                                   \
-        if constexpr (::std::is_function_v<ruvia_ws_arg_probe_type>) {                                                                                                                                                                                                                                                           \
-            using ruvia_first_modifier_type = typename ::ruvia::detail::first_route_modifier_from_decl<ruvia_ws_arg_probe_type>::type;                                                                                                                                                                                           \
-            ruvia_controller_access_type::add_websocket_route(*ruvia_scope_, ::ruvia::http_known_method::get, path, RUVIA_DETAIL_BIND_WS_ROUTE(handler, ruvia_first_modifier_type __VA_OPT__(, ) __VA_ARGS__), ruvia_controller_access_type::template make_middlewares<ruvia_first_modifier_type __VA_OPT__(, ) __VA_ARGS__>()); \
-        } else {                                                                                                                                                                                                                                                                                                                 \
-            ::ruvia::detail::ws_route_arg_tag<ruvia_route_phase> ruvia_ws_arg_decl(first);                                                                                                                                                                                                                                       \
-            ruvia_controller_access_type::add_websocket_route(*ruvia_scope_, ::ruvia::http_known_method::get, path, RUVIA_DETAIL_BIND_WS_ROUTE(handler __VA_OPT__(, ) __VA_ARGS__), ruvia_controller_access_type::template make_middlewares<__VA_ARGS__>(), ::std::move(ruvia_ws_arg_decl.config_));                             \
-        }                                                                                                                                                                                                                                                                                                                        \
-    }.template operator()<>()
-
-#define RUVIA_GET_WS(path, handler, ...) RUVIA_DETAIL_CHOOSE_VA_MACRO(RUVIA_DETAIL_ADD_WS_ROUTE_WITH_ARGS, RUVIA_DETAIL_ADD_WS_ROUTE_NO_ARGS, __VA_ARGS__)(path, handler __VA_OPT__(, ) __VA_ARGS__)
+#define RUVIA_CONNECT_PROTOCOL(protocol, path, handler, config, ...) ruvia_controller_access_type::template add_tunnel_route<&ruvia_controller_type::handler __VA_OPT__(, ) __VA_ARGS__>(ruvia_self_, *ruvia_scope_, ruvia_models(), ::ruvia::detail::require_extended_connect_protocol(protocol), path, config)
 
 #define RUVIA_POST(path, handler, ...) RUVIA_DETAIL_ADD_METHOD_ROUTE(::ruvia::http_known_method::post, path, handler __VA_OPT__(, ) __VA_ARGS__)
 
@@ -457,29 +381,29 @@ private:                                                                        
 // and must NOT be one of the classified methods -- those keep the enum as their
 // identity and their own macros. The path must be static; only the classified
 // methods have dynamic-segment routes.
-#define RUVIA_METHOD(method_token, path, handler, ...) ruvia_controller_access_type::add_route(*ruvia_scope_, ::ruvia::http_known_method::unknown, method_token, path, RUVIA_DETAIL_BIND_ROUTE(handler __VA_OPT__(, ) __VA_ARGS__), ruvia_controller_access_type::template make_middlewares<__VA_ARGS__>())
+#define RUVIA_METHOD(method_token, path, handler, ...) ruvia_controller_access_type::template add_route<&ruvia_controller_type::handler __VA_OPT__(, ) __VA_ARGS__>(ruvia_self_, *ruvia_scope_, ruvia_models(), ::ruvia::http_known_method::unknown, method_token, path)
 
 // Hono app.all: registers the handler for GET/POST/PUT/PATCH/DELETE/OPTIONS.
-#define RUVIA_ALL(path, handler, ...)                                                                                                                                                                                                              \
-    {                                                                                                                                                                                                                                              \
-        auto&& ruvia_route_path = (path);                                                                                                                                                                                                          \
-        for (const auto ruvia_route_method : ::ruvia::detail::ruvia_all_route_methods) {                                                                                                                                                           \
-            ruvia_controller_access_type::add_route(*ruvia_scope_, ruvia_route_method, {}, ruvia_route_path, RUVIA_DETAIL_BIND_ROUTE(handler __VA_OPT__(, ) __VA_ARGS__), ruvia_controller_access_type::template make_middlewares<__VA_ARGS__>()); \
-        }                                                                                                                                                                                                                                          \
+#define RUVIA_ALL(path, handler, ...)                                                                                \
+    {                                                                                                                \
+        auto&& ruvia_route_path = (path);                                                                            \
+        for (const auto ruvia_route_method : ::ruvia::detail::ruvia_all_route_methods) {                             \
+            RUVIA_DETAIL_ADD_METHOD_ROUTE(ruvia_route_method, ruvia_route_path, handler __VA_OPT__(, ) __VA_ARGS__); \
+        }                                                                                                            \
     }
 
 // Hono app.on: registers the handler for an explicit method x path list, e.g.
 // RUVIA_ON((ruvia::http_known_method::put, ruvia::http_known_method::delete_),
 //     ("/items/:id", "/legacy/:id"), handler).
-#define RUVIA_ON(methods, paths, handler, ...)                                                                                                                                                                                                         \
-    {                                                                                                                                                                                                                                                  \
-        auto ruvia_route_methods = ::ruvia::detail::ruvia_method_list methods;                                                                                                                                                                         \
-        auto ruvia_route_paths = ::ruvia::detail::ruvia_path_list paths;                                                                                                                                                                               \
-        for (const auto ruvia_route_method : ruvia_route_methods) {                                                                                                                                                                                    \
-            for (const auto ruvia_route_path : ruvia_route_paths) {                                                                                                                                                                                    \
-                ruvia_controller_access_type::add_route(*ruvia_scope_, ruvia_route_method, {}, ruvia_route_path, RUVIA_DETAIL_BIND_ROUTE(handler __VA_OPT__(, ) __VA_ARGS__), ruvia_controller_access_type::template make_middlewares<__VA_ARGS__>()); \
-            }                                                                                                                                                                                                                                          \
-        }                                                                                                                                                                                                                                              \
+#define RUVIA_ON(methods, paths, handler, ...)                                                                           \
+    {                                                                                                                    \
+        auto ruvia_route_methods = ::ruvia::detail::ruvia_method_list methods;                                           \
+        auto ruvia_route_paths = ::ruvia::detail::ruvia_path_list paths;                                                 \
+        for (const auto ruvia_route_method : ruvia_route_methods) {                                                      \
+            for (const auto ruvia_route_path : ruvia_route_paths) {                                                      \
+                RUVIA_DETAIL_ADD_METHOD_ROUTE(ruvia_route_method, ruvia_route_path, handler __VA_OPT__(, ) __VA_ARGS__); \
+            }                                                                                                            \
+        }                                                                                                                \
     }
 #define RUVIA_GROUP_BEGIN(prefix, ...) \
     ruvia_controller_access_type::template with_route_group<__VA_ARGS__>(ruvia_self_, *ruvia_scope_, prefix, [](ruvia_controller_type* ruvia_group_self, const ::ruvia::detail::controller_route_builder& ruvia_next_scope) { \

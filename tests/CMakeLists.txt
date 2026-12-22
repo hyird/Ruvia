@@ -406,43 +406,43 @@ endif()
 if(RUVIA_BUILD_DB)
     if(RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL)
         set(_ruvia_db_sql_sources
-            web/db/cache_invalidation_live.cpp
-            web/db/cache_invalidation_offline.cpp
-            web/db/entity.cpp
-            web/db/pool.cpp
-            web/db/pool_migrator_and_tls.cpp
-            web/db/query_compiler.cpp
-            web/db/query_live.cpp
-            web/db/repository.cpp
-            web/db/repository_builders.cpp
-            web/db/schema.cpp
+            db/cache_invalidation_live.cpp
+            db/cache_invalidation_offline.cpp
+            db/entity.cpp
+            db/pool.cpp
+            db/pool_migrator_and_tls.cpp
+            db/query_compiler.cpp
+            db/query_live.cpp
+            db/repository.cpp
+            db/repository_builders.cpp
+            db/schema.cpp
         )
         if(RUVIA_ENABLE_MARIADB)
             list(APPEND _ruvia_db_sql_sources
-                web/db/mariadb_pipeline.cpp
-                web/db/mariadb_statements.cpp
-                web/db/mariadb_statements_live.cpp
+                db/mariadb_pipeline.cpp
+                db/mariadb_statements.cpp
+                db/mariadb_statements_live.cpp
             )
         endif()
         if(RUVIA_ENABLE_POSTGRESQL)
             list(APPEND _ruvia_db_sql_sources
-                web/db/pipeline.cpp
-                web/db/pipeline_live_types.cpp
-                web/db/query_pg_compiler.cpp
+                db/pipeline.cpp
+                db/pipeline_live_types.cpp
+                db/query_pg_compiler.cpp
             )
         endif()
         ruvia_add_db_test(ruvia_db_sql_tests 360 ${_ruvia_db_sql_sources})
     endif()
     if(RUVIA_ENABLE_REDIS)
         ruvia_add_db_test(ruvia_redis_tests 240
-            web/db/redis_client_runtime.cpp
-            web/db/redis_commands_live.cpp
-            web/db/redis_pool_and_lifecycle.cpp
-            web/db/redis_protocol_and_batches.cpp
-            web/db/redis_repository.cpp
-            web/db/redis_router.cpp
-            web/db/redis_session.cpp
-            web/db/redis_subscription.cpp
+            db/redis_client_runtime.cpp
+            db/redis_commands_live.cpp
+            db/redis_pool_and_lifecycle.cpp
+            db/redis_protocol_and_batches.cpp
+            db/redis_repository.cpp
+            db/redis_router.cpp
+            db/redis_session.cpp
+            db/redis_subscription.cpp
         )
     endif()
 endif()

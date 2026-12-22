@@ -58,14 +58,14 @@ class http1_websocket_routes final {
     const auto takeover = ruvia::websocket_route_config{.deflate_ = {.context_takeover_ = true, .deflater_ = {.mem_level_ = 4}}};
     const auto short_hb = ruvia::websocket_route_config{.lifecycle_ = {.heartbeat_ = {.ping_interval_ = 100ms, .pong_timeout_ = 150ms}}};
     const auto small_msg = ruvia::websocket_route_config{.max_message_bytes_ = ruvia::protocol_byte_limit::limited(256)};
-    RUVIA_GET_WS("/http1-ws-eof", read_until_eof);
-    RUVIA_GET_WS("/http1-ws-close-lanes", close_exclusively);
+    RUVIA_GET_WS("/http1-ws-eof", read_until_eof, {});
+    RUVIA_GET_WS("/http1-ws-close-lanes", close_exclusively, {});
     RUVIA_GET_WS("/http1-ws-write-hb", write_without_reading, short_hb);
     RUVIA_GET_WS("/http1-ws-fair", write_with_pending_read, max_hb);
     RUVIA_GET_WS("/http1-ws-subproto", accept_only, req_sub);
-    RUVIA_GET_WS("/http1-ws-reset", fail_on_reset);
-    RUVIA_GET_WS("/http1-ws-echo-send", echo_send);
-    RUVIA_GET_WS("/http1-ws-deflate", echo_all);
+    RUVIA_GET_WS("/http1-ws-reset", fail_on_reset, {});
+    RUVIA_GET_WS("/http1-ws-echo-send", echo_send, {});
+    RUVIA_GET_WS("/http1-ws-deflate", echo_all, {});
     RUVIA_GET_WS("/http1-ws-deflate-to", echo_all, takeover);
     RUVIA_GET_WS("/http1-ws-small", echo_all, small_msg);
     RUVIA_ROUTES_END
@@ -561,7 +561,7 @@ const auto tobs = std::make_shared<tunnel_obs>();
 
 class http1_tunnel_routes final {
     RUVIA_ROUTES_BEGIN(http1_tunnel_routes)
-    RUVIA_CONNECT("http1-target.test:443", tunnel);
+    RUVIA_CONNECT("http1-target.test:443", tunnel, {});
     RUVIA_GET("/http1-early-hints", hints);
     RUVIA_GET("/http1-cold-hints", cold_hints);
     RUVIA_ROUTES_END

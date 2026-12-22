@@ -65,7 +65,7 @@ TEST(Ruvia, app_configuration_rejects_invalid_tls_worker_pool_static_compression
     constexpr auto max_sz = (std::numeric_limits<std::size_t>::max)();
     auto& app = ruvia::app();
 
-    EXPECT_THROW(app.register_http_client({.alias_ = "tls-pem-identity", .base_url_ = "https://example.com", .tls_ = {.identity_ = ruvia::tls_identity_config{.certificate_chain_file_ = "client.pem", .private_key_file_ = "client.key", .certificate_chain_pem_ = "pem", .private_key_pem_ = "pem"}}}), std::invalid_argument);
+    EXPECT_THROW(app.install(ruvia::use_http_client({.alias_ = "tls-pem-identity", .base_url_ = "https://example.com", .tls_ = {.identity_ = ruvia::tls_identity_config{.certificate_chain_file_ = "client.pem", .private_key_file_ = "client.key", .certificate_chain_pem_ = "pem", .private_key_pem_ = "pem"}}})), std::invalid_argument);
     EXPECT_THROW(app.set_workers({.worker_queue_capacity_ = 0}), std::invalid_argument);
     EXPECT_THROW(app.set_workers({.worker_queue_capacity_ = max_sz / 2 + 1}), std::invalid_argument);
     EXPECT_THROW(app.set_blocking_pool({.thread_count_ = max_sz / 64 + 1}), std::invalid_argument);

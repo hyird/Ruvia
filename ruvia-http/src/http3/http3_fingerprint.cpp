@@ -1,0 +1,91 @@
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+
+#include "multiplexed/http_fingerprint.h"
+#include "ruvia/http3_connection.h"
+
+namespace ruvia {
+
+http3_fingerprint_collector::http3_fingerprint_collector(http_fingerprint_options options) noexcept :
+    max_frames_(options.max_frames_),
+    max_bytes_((std::min)(options.max_bytes_, std::size_t{16} << 20)) {}
+
+void http3_fingerprint_collector::reset() noexcept {
+    control_frames_.clear();
+    pseudo_headers_.clear();
+    fingerprint_.clear();
+    frames_seen_ = 0;
+    bytes_seen_ = 0;
+    first_request_stream_id_.reset();
+    saw_regular_header_ = false;
+    phase_ = phase::collecting;
+}
+
+void http3_fingerprint_collector::observe_frame(const http3_frame_metadata& frame) noexcept {
+    if (phase_ != phase::collecting) {
+        return;
+    }
+    ++frames_seen_;
+    if (frames_seen_ > max_frames_ || frame.payload_length_ > max_bytes_ - bytes_seen_) {
+        phase_ = phase::failed;
+        return;
+    }
+    bytes_seen_ += static_cast<std::size_t>(frame.payload_length_);
+    // Client unidirectional control stream has stream_id % 4 == 2 (usually stream 2).
+    if ((frame.stream_id_ % 4) == 2) {
+        if ((!control_frames_.empty() && !control_frames_.push_back(';')) || !detail::append_fingerprint_decimal(control_frames_, static_cast<std::uint64_t>(frame.type_)) || !control_frames_.push_back(':') || !detail::append_fingerprint_decimal(control_frames_, frame.payload_length_)) {
+            phase_ = phase::failed;
+            return;
+        }
+    }
+}
+
+void http3_fingerprint_collector::observe_field(const http3_field_metadata& field) noexcept {
+    if (phase_ != phase::collecting || field.section_ != http3_field_section_kind::header) {
+        return;
+    }
+    switch (field.phase_) {
+        case http3_field_observation_phase::begin:
+            if ((field.stream_id_ % 4) != 0) {
+                phase_ = phase::failed;
+                return;
+            }
+            if (!first_request_stream_id_.has_value()) {
+                first_request_stream_id_ = field.stream_id_;
+            }
+            break;
+        case http3_field_observation_phase::field: {
+            if (!first_request_stream_id_.has_value()) {
+                if ((field.stream_id_ % 4) != 0) {
+                    phase_ = phase::failed;
+                    return;
+                }
+                first_request_stream_id_ = field.stream_id_;
+            }
+            if (field.stream_id_ != *first_request_stream_id_) {
+                return;
+            }
+            if (!detail::append_fingerprint_field(field, max_bytes_ - bytes_seen_, "pr", pseudo_headers_, saw_regular_header_)) {
+                phase_ = phase::failed;
+                return;
+            }
+            bytes_seen_ += field.name_.size() + field.value_.size();
+            break;
+        }
+        case http3_field_observation_phase::end:
+            if (!first_request_stream_id_.has_value() || field.stream_id_ != *first_request_stream_id_) {
+                return;
+            }
+            if (pseudo_headers_.empty()) {
+                phase_ = phase::failed;
+                return;
+            }
+            fingerprint_.clear();
+            const bool ok = fingerprint_.append(control_frames_.view()) && fingerprint_.push_back('|') && detail::append_fingerprint_decimal(fingerprint_, *first_request_stream_id_) && fingerprint_.push_back('|') && fingerprint_.append(pseudo_headers_.view());
+            phase_ = ok ? phase::complete : phase::failed;
+            break;
+    }
+}
+
+}  // namespace ruvia

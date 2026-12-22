@@ -42,7 +42,7 @@ public:
 class route_protocol_controller final {
 public:
     RUVIA_ROUTES_BEGIN(route_protocol_controller)
-    RUVIA_CONNECT_PROTOCOL("bad protocol", "/foo/:host/:port", tunnel);
+    RUVIA_CONNECT_PROTOCOL("bad protocol", "/foo/:host/:port", tunnel, {});
     RUVIA_ROUTES_END
     ruvia::task<void> tunnel(ruvia::upgraded_context&, ruvia::http_tunnel&) {
         co_return;

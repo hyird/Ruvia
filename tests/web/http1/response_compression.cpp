@@ -84,7 +84,7 @@ class response_compression_routes final {
     RUVIA_POST("/comp-overlap", read_overlapping);
 #endif
     RUVIA_GET("/comp-stream", stream);
-    RUVIA_GET_WS("/comp-ws", refused_ws);
+    RUVIA_GET_WS("/comp-ws", refused_ws, {});
     RUVIA_ROUTES_END
 
     ruvia::task<void> refused_ws(ruvia::upgraded_context&, ruvia::websocket&) {

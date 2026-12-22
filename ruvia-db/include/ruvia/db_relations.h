@@ -19,10 +19,10 @@
 
 #include "ruvia/db_entity.h"
 #include "ruvia/db_entity_codec.h"
-#include "ruvia/db_executor.h"
 #include "ruvia/db_expr.h"
 #include "ruvia/db_query.h"
 #include "ruvia/db_result.h"
+#include "ruvia/db_statement_runner.h"
 #include "ruvia/entity_storage.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/model_scalars.h"

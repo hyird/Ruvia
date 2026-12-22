@@ -75,14 +75,14 @@ public:
     RUVIA_ROUTES_BEGIN(connect_routes)
     const ruvia::http_tunnel_route_config options{.peer_transport_fin_timeout_ = 40ms};
     RUVIA_CONNECT("target.test:443", echo, options);
-    RUVIA_CONNECT_PROTOCOL("test-tunnel", "/udp/:host/:port", echo);
-    RUVIA_CONNECT_PROTOCOL("slow-tunnel", "/slow-tunnel", slow_tunnel);
+    RUVIA_CONNECT_PROTOCOL("test-tunnel", "/udp/:host/:port", echo, {});
+    RUVIA_CONNECT_PROTOCOL("slow-tunnel", "/slow-tunnel", slow_tunnel, {});
     const ruvia::http_tunnel_route_config cap_opts{.datagrams_ = true};
     RUVIA_CONNECT_PROTOCOL("capsule-tunnel", "/capsules", capsules, cap_opts);
     RUVIA_POST("/slow-upload", slow_upload);
     RUVIA_GET("/after", after);
     RUVIA_POST("/expect-rejected", expect_rejected);
-    RUVIA_GET_WS("/late-fin-websocket", late_fin_websocket, hold_off_mw);
+    RUVIA_GET_WS("/late-fin-websocket", late_fin_websocket, {}, hold_off_mw);
     RUVIA_GET("/prio-idle", prio_idle);
     RUVIA_GET("/push-parent-cancel", push_parent_cancel);
     RUVIA_GET("/pushed-buffered-cancel", pushed_buffered_cancel);

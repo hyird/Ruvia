@@ -381,21 +381,14 @@ private:
     db_executor executor_;
 };
 
-// Non-owning PostgreSQL transaction adapter borrowing an active db_transaction.
-// Verifies on construction that the transaction runs on PostgreSQL.
+// The option snapshot follows the transaction state across owner moves.
+// Construction verifies the driver; each operation checks state liveness.
 class pg_transaction final {
 public:
-    explicit pg_transaction(db_transaction& transaction RUVIA_LIFETIMEBOUND);
+    explicit pg_transaction(db_transaction& transaction);
     pg_transaction(db_transaction&&) = delete;
     pg_transaction(const db_transaction&&) = delete;
-    explicit pg_transaction(const db_transaction_operations& operations RUVIA_LIFETIMEBOUND);
-    pg_transaction(db_transaction_operations&&) = delete;
-    pg_transaction(const db_transaction_operations&&) = delete;
-    pg_transaction(const pg_transaction& other) noexcept;
-    pg_transaction& operator=(const pg_transaction&) = delete;
-    pg_transaction(pg_transaction&&) = delete;
-    pg_transaction& operator=(pg_transaction&&) = delete;
-    ~pg_transaction();
+    explicit pg_transaction(const db_transaction_operations& operations);
 
     [[nodiscard]] pg_transaction with_options(operation_options options) const;
     [[nodiscard]] pg_transaction with_statement_policy(db_statement_policy policy) const;
@@ -417,11 +410,7 @@ public:
     [[nodiscard]] task<void> close_cursor(std::string_view name, operation_options options = {}) const;
 
 private:
-    pg_transaction(db_transaction& transaction, operation_options options, db_statement_policy statement_policy) noexcept;
-
-    db_transaction* transaction_;
-    operation_options options_;
-    db_statement_policy statement_policy_;
+    db_transaction_operations operations_;
 };
 
 }  // namespace ruvia

@@ -1,0 +1,258 @@
+#include "ruvia/streaming.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <variant>
+
+#include "context/context_access.h"
+#include "context/http_field_snapshot.h"
+#include "routing/route_table.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/byte_view.h"
+#include "ruvia/context.h"
+#include "ruvia/function_ref.h"
+#include "ruvia/http1_server_response.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_multipart.h"
+#include "ruvia/http_server_sent_events.h"
+#include "ruvia/lane_lease.h"
+#include "ruvia/middleware.h"
+#include "ruvia/operation_abort.h"
+#include "ruvia/outbound_bytes.h"
+#include "ruvia/server_observation.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/task.h"
+#include "ruvia/task_group.h"
+#include "ruvia/worker_ref.h"
+#include "transport/tcp/duplex_byte_lane.h"
+#include "transport/tcp/transport_stream_end.h"
+
+namespace {
+
+constexpr const char* response_stream_lane_in_progress = "response stream output operation is already in progress";
+
+}  // namespace
+
+namespace ruvia {
+
+sse_writer::sse_writer(const sse_writer& other) noexcept :
+    writer_(other.writer_),
+    registration_(other.registration_, *this) {}
+
+sse_writer::sse_writer(sse_writer&& other) noexcept :
+    writer_(std::exchange(other.writer_, nullptr)),
+    registration_(std::move(other.registration_), *this) {}
+
+sse_writer::sse_writer(response_stream_writer& writer) noexcept :
+    writer_(writer.operation_scope_.active() ? &writer : nullptr),
+    registration_(writer.operation_scope_, *this) {}
+
+response_stream_writer& sse_writer::writer() const {
+    registration_.require_active();
+    return *writer_;
+}
+
+void sse_writer::expire_capability() noexcept {
+    writer_ = nullptr;
+}
+
+task<std::optional<std::string_view>> detail::read_text_chunk(task<std::optional<std::span<const std::byte>>> read) {
+    const auto chunk = co_await std::move(read);
+    if (!chunk) {
+        co_return std::nullopt;
+    }
+    co_return as_chars(*chunk);
+}
+
+namespace {
+
+template <typename view_type>
+task<std::optional<view_type>> read_body(function_ref<task<std::optional<std::span<const std::byte>>>(operation_options)> read, bool& read_active, operation_options operation) {
+    auto lease = ruvia::acquire_lane(read_active, "request body read is already in progress");
+    const auto chunk = co_await read(std::move(operation));
+    if (!chunk) {
+        co_return std::nullopt;
+    }
+    if constexpr (std::same_as<view_type, std::string_view>) {
+        co_return as_chars(*chunk);
+    } else {
+        co_return *chunk;
+    }
+}
+
+}  // namespace
+
+task<std::optional<std::span<const std::byte>>> body_reader::read(operation_options operation) & {
+    return operation_scope_.attach(read_body<std::span<const std::byte>>(read_, read_active_, std::move(operation)));
+}
+
+task<std::optional<std::string_view>> body_reader::read_text(operation_options operation) & {
+    return operation_scope_.attach(read_body<std::string_view>(read_, read_active_, std::move(operation)));
+}
+
+void response_stream_writer::require_output() const {
+    require_active();
+    if (worker_ == nullptr || context_ == nullptr) {
+        throw std::logic_error("response stream is not bound to a request");
+    }
+}
+
+task<stream_commit_result> response_stream_writer::commit(operation_options operation) & {
+    require_output();
+    return operation_scope_.attach(detail::run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, *interrupts_, *worker_, std::move(operation), context_, &detail::context_access::reset_interrupted_request, "response stream commit", [target = target_, commit = commit_] {
+        return commit(target);
+    }));
+}
+
+task<stream_commit_result> detail::streaming_access::commit_prepared(response_stream_writer& writer, function_ref<void()> prepare, operation_options operation) {
+    writer.require_output();
+    return writer.operation_scope_.attach(detail::run_interrupted_write_lane(writer.output_active_, response_stream_lane_in_progress, *writer.interrupts_, *writer.worker_, std::move(operation), writer.context_, &detail::context_access::reset_interrupted_request, "response stream commit", [target = writer.target_, commit = writer.commit_, prepare] {
+        prepare();
+        return commit(target);
+    }));
+}
+
+task<stream_commit_result> sse_writer::commit(operation_options operation) & {
+    return writer().commit(std::move(operation));
+}
+
+task<void> response_stream_writer::write(outbound_bytes chunk, operation_options operation) & {
+    require_output();
+    return operation_scope_.attach(detail::run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, *interrupts_, *worker_, std::move(operation), context_, &detail::context_access::reset_interrupted_request, "response stream write", [target = target_, write = write_, chunk = std::move(chunk)] {
+        return write(target, chunk.text());
+    }));
+}
+
+task<void> detail::streaming_access::write_borrowed(response_stream_writer& writer, borrowed_text chunk, operation_options operation) {
+    writer.require_output();
+    return writer.operation_scope_.attach(detail::run_interrupted_write_lane(writer.output_active_, response_stream_lane_in_progress, *writer.interrupts_, *writer.worker_, std::move(operation), writer.context_, &detail::context_access::reset_interrupted_request, "response stream write", [target = writer.target_, write = writer.write_, chunk] {
+        return write(target, chunk.view());
+    }));
+}
+
+void detail::streaming_access::abort_committed(response_stream_writer& writer) noexcept {
+    if (writer.context_ != nullptr && writer.committed() && !writer.aborted()) {
+        context_access::reset_interrupted_request(writer.context_);
+    }
+}
+
+task<void> response_stream_writer::writeln(outbound_bytes chunk, operation_options operation) & {
+    require_active();
+    auto owned = std::move(chunk).take_text();
+    owned.push_back('\n');
+    return write(std::move(owned), std::move(operation));
+}
+
+task<sleep_status> response_stream_writer::sleep(timeout_duration duration, stop_token stop) & {
+    require_active();
+    return operation_scope_.attach(start_linked_operation({.stop_token_ = std::move(stop)}, stop_token_, [target = target_, start_sleep = sleep_, duration](const operation_options& linked) {
+        // The sink takes its own token before returning the cold task.
+        return start_sleep(target, duration, linked.stop_token_);
+    }));
+}
+
+task<void> response_stream_writer::finish(argument_list<http_header_view> trailers, operation_options operation) & {
+    require_output();
+    auto owned = detail::http_field_snapshot::response_trailers(trailers.span());
+    return operation_scope_.attach(detail::run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, *interrupts_, *worker_, std::move(operation), context_, &detail::context_access::reset_interrupted_request, "response stream end", [target = target_, end = end_, fields = std::move(owned)]() mutable {
+        return end(target, std::move(fields));
+    }));
+}
+
+task<sleep_status> sse_writer::sleep(timeout_duration duration, stop_token stop) & {
+    return writer().sleep(duration, std::move(stop));
+}
+
+task<void> sse_writer::finish(argument_list<http_header_view> trailers, operation_options operation) & {
+    return writer().finish(trailers.span(), std::move(operation));
+}
+
+task<void> sse_writer::write(const sse_message& message, operation_options operation) & {
+    auto& stream_writer = writer();
+    auto frame = format_sse_message(message);
+    return stream_writer.write(std::move(frame), std::move(operation));
+}
+
+task<std::optional<multipart_stream_part>> multipart_reader::read(operation_options operation) & {
+    registration_.require_active();
+    return operation_scope_.attach(read_task(std::move(operation)));
+}
+
+body_reader& multipart_reader::get_body_reader() const {
+    registration_.require_active();
+    return *body_reader_;
+}
+
+void multipart_reader::expire_capability() noexcept {
+    operation_scope_.close();
+    body_reader_ = nullptr;
+    state_.emplace<expired_state_type>();
+}
+
+task<std::optional<multipart_stream_part>> multipart_reader::read_task(operation_options operation) {
+    auto lease = ruvia::acquire_lane(read_active_, "multipart body read is already in progress");
+    if (std::holds_alternative<finished_state_type>(state_)) {
+        co_return std::nullopt;
+    }
+    if (std::holds_alternative<failed_state_type>(state_)) {
+        throw std::logic_error("multipart body consumption previously failed");
+    }
+    if (!std::holds_alternative<multipart_parser>(state_)) {
+        throw std::logic_error("multipart body lifetime has expired");
+    }
+
+    if (operation.stop_token_.stop_requested()) {
+        ruvia::operation_abort_guard::throw_cause(ruvia::operation_abort_cause::cancelled, "multipart body read");
+    }
+    const ruvia::operation_steps steps(std::move(operation));
+    const auto next_step = [&steps] {
+        return ruvia::detail::next_step_or_timeout(steps, "multipart body read");
+    };
+    read_guard_type read_guard_value(*this);
+    try {
+        for (;;) {
+            auto result_value = std::get<multipart_parser>(state_).poll();
+            if (const auto* part = result_value.get_if<multipart_stream_part>()) {
+                read_guard_value.commit();
+                co_return *part;
+            }
+            if (result_value.holds<decode_complete>()) {
+                while (co_await get_body_reader().read(next_step())) {
+                }
+                state_.emplace<finished_state_type>();
+                read_guard_value.commit();
+                co_return std::nullopt;
+            }
+            if (result_value.holds<decode_need_input>()) {
+                auto chunk = co_await get_body_reader().read(next_step());
+                if (!chunk) {
+                    std::get<multipart_parser>(state_).finish_input();
+                } else {
+                    std::get<multipart_parser>(state_).feed(as_chars(*chunk));
+                }
+                continue;
+            }
+            if (const auto* failure = result_value.get_if<multipart_parse_failure>()) {
+                throw make_http_protocol_error(failure->error());
+            }
+            throw std::logic_error("unexpected multipart poll result");
+        }
+    } catch (const std::system_error& error) {
+        // An interrupted body read fed the parser nothing; parsing resumes on
+        // the next read.
+        if (steps.interrupted(error)) {
+            read_guard_value.commit();
+        }
+        throw;
+    }
+}
+
+}  // namespace ruvia

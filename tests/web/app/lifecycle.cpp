@@ -13,7 +13,7 @@
 #include "ruvia/task_group.h"
 #include "ruvia/websocket.h"
 #ifdef RUVIA_ENABLE_DATABASE
-#include "ruvia/db_executor.h"
+#include "ruvia/db_installer.h"
 #endif
 #ifdef RUVIA_ENABLE_REDIS
 #include "ruvia/redis_executor.h"
@@ -54,9 +54,9 @@ public:
     RUVIA_GET("/fast", fast);
     RUVIA_GET("/slow", slow);
     RUVIA_GET("/stuck", stuck);
-    RUVIA_GET_WS("/held-socket", held_socket, held_upgrade);
-    RUVIA_GET_WS("/socket", open_socket);
-    RUVIA_CONNECT("lifecycle-target.test:443", echo_tunnel);
+    RUVIA_GET_WS("/held-socket", held_socket, {}, held_upgrade);
+    RUVIA_GET_WS("/socket", open_socket, {});
+    RUVIA_CONNECT("lifecycle-target.test:443", echo_tunnel, {});
     RUVIA_ROUTES_END
 
     ruvia::task<ruvia::http_response> fast(ruvia::context& c) {

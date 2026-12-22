@@ -2,8 +2,8 @@
 #include <utility>
 
 #ifdef RUVIA_ENABLE_DATABASE
+#include "ruvia/db_client.h"
 #include "ruvia/db_config.h"
-#include "ruvia/db_executor.h"
 #endif
 #include "ruvia/worker_pool.h"
 #ifdef RUVIA_ENABLE_REDIS

@@ -23,6 +23,8 @@
 #include "ruvia/lifetimebound.h"
 #include "ruvia/middleware.h"
 #include "ruvia/move_only_function.h"
+#include "ruvia/route_handler.h"
+#include "ruvia/route_registration.h"
 #include "ruvia/task.h"
 #include "ruvia/websocket.h"
 #include "ruvia/worker_ref.h"
@@ -36,14 +38,10 @@ class static_root_publisher;
 class router;
 template <typename... group_models>
 class route_group;
+
 namespace detail {
+
 class router_state;
-}
-
-using router_handler = move_only_function<task<http_response>(context&)>;
-using router_stream_handler = move_only_function<task<void>(context&)>;
-
-namespace detail {
 
 template <typename result_type, typename target_type, typename... model_types>
 struct route_model_call_signatures final {

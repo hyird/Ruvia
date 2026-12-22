@@ -1,0 +1,444 @@
+#include "http3/http3_raw_header_inspector.h"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <nghttp3/nghttp3.h>
+
+#include "fields/http_field_kind.h"
+#include "ruvia/byte_view.h"
+#include "ruvia/http_field_syntax.h"
+#include "ruvia/quic_varint.h"
+#include "uri/http_uri_syntax.h"
+
+namespace ruvia::detail {
+
+namespace {
+
+[[nodiscard]] std::string_view rcbuf_view(nghttp3_rcbuf* buffer) noexcept {
+    const auto value = nghttp3_rcbuf_get_buf(buffer);
+    return {reinterpret_cast<const char*>(value.base), value.len};
+}
+
+}  // namespace
+
+http3_raw_header_inspector::http3_raw_header_inspector(const http3_raw_header_inspector_config& config, http_c_library_memory& memory, const nghttp3_mem& memory_table) noexcept :
+    role_(config.role_),
+    max_field_section_size_(config.max_field_section_size_),
+    qpack_max_dtable_capacity_(config.qpack_max_dtable_capacity_),
+    qpack_blocked_streams_(config.qpack_blocked_streams_),
+    memory_(&memory),
+    memory_table_(&memory_table),
+    frame_observer_(config.frame_observer_),
+    observer_context_(config.observer_context_),
+    capture_rejected_field_(config.capture_rejected_field_) {}
+
+nghttp3_qpack_decoder* http3_raw_header_inspector::ensure_decoder() {
+    if (!decoder_) {
+        nghttp3_qpack_decoder* raw_qpack = nullptr;
+        const int qpack_result = nghttp3_qpack_decoder_new(&raw_qpack, qpack_max_dtable_capacity_, qpack_blocked_streams_, memory_table_);
+        if (qpack_result != 0) {
+            memory_->throw_if_nomem(qpack_result, NGHTTP3_ERR_NOMEM);
+            memory_->rethrow_if_failed();
+            throw std::runtime_error("failed to create nghttp3 QPACK inspector");
+        }
+        decoder_.reset(raw_qpack);
+    }
+    return decoder_.get();
+}
+
+void http3_raw_header_inspector::discard_decoder_stream() {
+    if (!decoder_) {
+        return;
+    }
+    const auto pending = nghttp3_qpack_decoder_get_decoder_streamlen2(decoder_.get());
+    if (pending == 0) {
+        return;
+    }
+    std::array<std::uint8_t, 64> stack_buf{};
+    if (pending <= stack_buf.size()) {
+        nghttp3_buf dbuf{
+            .begin = stack_buf.data(),
+            .end = stack_buf.data() + stack_buf.size(),
+            .pos = stack_buf.data(),
+            .last = stack_buf.data(),
+        };
+        nghttp3_qpack_decoder_write_decoder(decoder_.get(), &dbuf);
+        return;
+    }
+    std::vector<std::uint8_t> heap_buf(pending);
+    nghttp3_buf dbuf{
+        .begin = heap_buf.data(),
+        .end = heap_buf.data() + heap_buf.size(),
+        .pos = heap_buf.data(),
+        .last = heap_buf.data(),
+    };
+    nghttp3_qpack_decoder_write_decoder(decoder_.get(), &dbuf);
+}
+
+void http3_raw_header_inspector::observe_frame(std::int64_t stream_id, std::uint64_t type, std::uint64_t length) noexcept {
+    if (frame_observer_ != nullptr) {
+        frame_observer_(observer_context_,
+            http3_frame_metadata{
+                .observation_sequence_ = frame_observation_sequence_++,
+                .stream_id_ = static_cast<http_stream_id>(stream_id),
+                .type_ = static_cast<http3_frame_type>(type),
+                .payload_length_ = length,
+            });
+    }
+}
+
+void http3_raw_header_inspector::check_raw_qpack_field(bidi_stream_state& stream, std::string_view name, std::string_view value) {
+    if (stream.phase_ == section_phase::head && role_ == http_connection_role::client && name == ":status" && value.size() == 3 && value.front() == '1') {
+        stream.phase_ = section_phase::head_1xx;
+    }
+    if (stream.rejected_) {
+        return;
+    }
+    // Catch every RFC 9114 §4.2 / RFC 9110 §5.5 malformed header that nghttp3's
+    // internal nghttp3_http_on_header silently strips via NGHTTP3_ERR_REMOVE_HTTP_HEADER.
+    const bool malformed_name = name.empty() || (name.front() != ':' && parse_binary_field_name(name) == nullptr);
+    const bool malformed_value = !is_valid_http_header_value(value);
+    const bool malformed_host = stream.phase_ != section_phase::trailers && role_ == http_connection_role::server && name == "host" && !is_valid_host_header(value);
+    if (malformed_name || malformed_value || malformed_host) {
+        stream.rejected_ = true;
+        if (capture_rejected_field_ && !stream.rejected_field_) {
+            stream.rejected_field_.emplace(std::string(name), std::string(value));
+        }
+    }
+}
+
+bool http3_raw_header_inspector::decode_qpack_span(bidi_stream_state& stream, std::span<const std::byte> input, bool fin, std::size_t& consumed) {
+    consumed = 0;
+    auto* decoder = ensure_decoder();
+    if (!stream.qpack_sctx_) {
+        nghttp3_qpack_stream_context* raw_sctx = nullptr;
+        const int rc = nghttp3_qpack_stream_context_new(&raw_sctx, stream.id_, memory_table_);
+        if (rc != 0) {
+            memory_->throw_if_nomem(rc, NGHTTP3_ERR_NOMEM);
+            memory_->rethrow_if_failed();
+            throw std::runtime_error("failed to create nghttp3 QPACK stream context");
+        }
+        stream.qpack_sctx_.reset(raw_sctx);
+    }
+    static constexpr std::uint8_t empty_byte = 0;
+    const auto* data = input.empty() ? &empty_byte : reinterpret_cast<const std::uint8_t*>(input.data());
+    std::size_t offset = 0;
+    while (offset < input.size() || fin) {
+        nghttp3_qpack_nv nv{};
+        std::uint8_t flags = 0;
+        const auto nread = nghttp3_qpack_decoder_read_request(decoder, stream.qpack_sctx_.get(), &nv, &flags, data + offset, input.size() - offset, fin ? 1 : 0);
+        if (nread < 0) {
+            memory_->throw_if_nomem(nread, NGHTTP3_ERR_NOMEM);
+            memory_->rethrow_if_failed();
+            stream.rejected_ = true;
+            record_protocol_error(static_cast<int>(nread));
+            return false;
+        }
+        offset += static_cast<std::size_t>(nread);
+        consumed = offset;
+        if ((flags & NGHTTP3_QPACK_DECODE_FLAG_EMIT) != 0) {
+            struct rcbuf_guard final {
+                nghttp3_rcbuf* name_;
+                nghttp3_rcbuf* value_;
+                ~rcbuf_guard() {
+                    nghttp3_rcbuf_decref(name_);
+                    nghttp3_rcbuf_decref(value_);
+                }
+            } guard{nv.name, nv.value};
+            check_raw_qpack_field(stream, rcbuf_view(nv.name), rcbuf_view(nv.value));
+        }
+        if ((flags & NGHTTP3_QPACK_DECODE_FLAG_BLOCKED) != 0) {
+            return true;
+        }
+        if ((flags & NGHTTP3_QPACK_DECODE_FLAG_FINAL) != 0) {
+            nghttp3_qpack_stream_context_reset(stream.qpack_sctx_.get());
+            // The shadow decoder has no outbound QPACK decoder stream; drain its
+            // internal Section Ack buffer so long-lived dynamic-table connections
+            // never hit NGHTTP3_ERR_QPACK_FATAL on dbuf overflow.
+            discard_decoder_stream();
+            if (stream.phase_ == section_phase::head) {
+                stream.phase_ = section_phase::trailers;
+            } else if (stream.phase_ == section_phase::head_1xx) {
+                stream.phase_ = section_phase::head;
+            }
+            return false;
+        }
+        if (nread == 0) {
+            break;
+        }
+    }
+    return false;
+}
+
+void http3_raw_header_inspector::inspect_qpack_headers(bidi_stream_state& stream, std::span<const std::byte> bytes, bool frame_ended) {
+    if (stream.read_aborted_ || (bytes.empty() && !frame_ended)) {
+        return;
+    }
+    if (protocol_error_ < 0) {
+        stream.rejected_ = true;
+        return;
+    }
+
+    const auto max_blocked_bytes = (std::max)(max_field_section_size_, std::uint64_t{65536}) * 2;
+    if (stream.blocked_) {
+        if (stream.blocked_offset_ != 0) {
+            stream.blocked_headers_.erase(0, stream.blocked_offset_);
+            stream.blocked_offset_ = 0;
+        }
+        if (bytes.size() > max_blocked_bytes - stream.blocked_headers_.size()) {
+            stream.rejected_ = true;
+            clear_blocked(stream);
+            return;
+        }
+        stream.blocked_headers_.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        stream.blocked_fin_ = stream.blocked_fin_ || frame_ended;
+        return;
+    }
+
+    std::size_t consumed = 0;
+    const bool blocked = decode_qpack_span(stream, bytes, frame_ended, consumed);
+    if (blocked) {
+        const auto suffix = bytes.subspan(consumed);
+        if (suffix.size() > max_blocked_bytes) {
+            stream.rejected_ = true;
+            return;
+        }
+        stream.blocked_headers_.assign(reinterpret_cast<const char*>(suffix.data()), suffix.size());
+        blocked_streams_.push_back(static_cast<http_stream_id>(stream.id_));
+        stream.blocked_offset_ = 0;
+        stream.blocked_ = true;
+        stream.blocked_fin_ = frame_ended;
+    }
+}
+
+void http3_raw_header_inspector::drain_blocked_streams() {
+    if (blocked_streams_.empty() || !decoder_ || protocol_error_ < 0) {
+        return;
+    }
+    std::size_t write_index = 0;
+    for (std::size_t read_index = 0; read_index < blocked_streams_.size(); ++read_index) {
+        const auto public_id = blocked_streams_[read_index];
+        auto* stream = bidi_streams_.find(static_cast<std::int64_t>(public_id));
+        if (stream == nullptr || !stream->blocked_ || stream->read_aborted_) {
+            continue;
+        }
+        const std::string_view remaining(stream->blocked_headers_.data() + stream->blocked_offset_, stream->blocked_headers_.size() - stream->blocked_offset_);
+        std::size_t consumed = 0;
+        const bool still_blocked = decode_qpack_span(*stream, as_bytes(remaining), stream->blocked_fin_, consumed);
+        if (still_blocked) {
+            stream->blocked_offset_ += consumed;
+            blocked_streams_[write_index++] = public_id;
+        } else {
+            stream->blocked_ = false;
+            stream->blocked_fin_ = false;
+            stream->blocked_offset_ = 0;
+            stream->blocked_headers_.clear();
+        }
+    }
+    blocked_streams_.resize(write_index);
+}
+
+void http3_raw_header_inspector::clear_blocked(bidi_stream_state& stream) noexcept {
+    if (std::exchange(stream.blocked_, false)) {
+        std::erase(blocked_streams_, static_cast<http_stream_id>(stream.id_));
+    }
+    stream.blocked_fin_ = false;
+    stream.blocked_offset_ = 0;
+    stream.blocked_headers_.clear();
+}
+
+void http3_raw_header_inspector::feed_qpack_encoder(std::span<const std::byte> payload) {
+    if (payload.empty() || protocol_error_ < 0) {
+        return;
+    }
+    auto* decoder = ensure_decoder();
+    const auto rc = nghttp3_qpack_decoder_read_encoder(decoder, reinterpret_cast<const std::uint8_t*>(payload.data()), payload.size());
+    if (rc < 0) {
+        memory_->throw_if_nomem(rc, NGHTTP3_ERR_NOMEM);
+        memory_->rethrow_if_failed();
+        record_protocol_error(static_cast<int>(rc));
+        return;
+    }
+    drain_blocked_streams();
+}
+
+void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, std::span<const std::byte> bytes) {
+    if (frame_observer_ == nullptr) {
+        if (qpack_max_dtable_capacity_ == 0) {
+            return;
+        }
+        if (qpack_encoder_stream_id_.has_value()) {
+            if (stream_id == *qpack_encoder_stream_id_) {
+                feed_qpack_encoder(bytes);
+            }
+            return;
+        }
+        if (stream_id == peer_control_stream_id_ || stream_id == peer_qpack_decoder_stream_id_) {
+            return;
+        }
+        auto* scanner = uni_scanners_ ? uni_scanners_->find(stream_id) : nullptr;
+        if (scanner == nullptr) {
+            if (const auto stream_type = decode_quic_varint(bytes)) {
+                if (stream_type->value_ == 0 && !peer_control_stream_id_) {
+                    peer_control_stream_id_ = stream_id;
+                    return;
+                }
+                if (stream_type->value_ == 2) {
+                    qpack_encoder_stream_id_ = stream_id;
+                    uni_scanners_.reset();
+                    feed_qpack_encoder(bytes.subspan(stream_type->encoded_bytes_));
+                    return;
+                }
+                if (stream_type->value_ == 3 && !peer_qpack_decoder_stream_id_) {
+                    peer_qpack_decoder_stream_id_ = stream_id;
+                    return;
+                }
+                if (!uni_scanners_) {
+                    uni_scanners_ = std::make_unique<uni_scanner_table>();
+                }
+                (void)uni_scanners_->try_emplace(stream_id, http3_received_frame_scanner::mode::ignored);
+                return;
+            }
+            if (!uni_scanners_) {
+                uni_scanners_ = std::make_unique<uni_scanner_table>();
+            }
+            scanner = uni_scanners_->try_emplace(stream_id, http3_received_frame_scanner::mode::unidirectional_qpack_only).first;
+        }
+        scanner->scan(
+            bytes,
+            [](std::uint64_t, std::uint64_t) noexcept {},
+            [this, stream_id](std::uint64_t type, std::span<const std::byte> payload, bool) {
+            if (type == http3_received_frame_scanner::qpack_encoder_payload_type) {
+                if (!qpack_encoder_stream_id_) {
+                    qpack_encoder_stream_id_ = stream_id;
+                }
+                if (*qpack_encoder_stream_id_ == stream_id) {
+                    feed_qpack_encoder(payload);
+                }
+            }
+        });
+        if (scanner->is_qpack_encoder()) {
+            qpack_encoder_stream_id_ = stream_id;
+            uni_scanners_.reset();
+        }
+        return;
+    }
+
+    if (!uni_scanners_) {
+        uni_scanners_ = std::make_unique<uni_scanner_table>();
+    }
+    auto* scanner = uni_scanners_->find(stream_id);
+    if (scanner == nullptr) {
+        scanner = uni_scanners_->try_emplace(stream_id, http3_received_frame_scanner::mode::unidirectional_observe_control).first;
+    }
+    const auto frame_callback = [this, stream_id](std::uint64_t type, std::uint64_t length) noexcept {
+        observe_frame(stream_id, type, length);
+    };
+    scanner->scan(bytes, frame_callback, [this, stream_id](std::uint64_t type, std::span<const std::byte> payload, bool) {
+        if (type == http3_received_frame_scanner::qpack_encoder_payload_type && qpack_max_dtable_capacity_ != 0) {
+            if (!qpack_encoder_stream_id_) {
+                qpack_encoder_stream_id_ = stream_id;
+            }
+            if (*qpack_encoder_stream_id_ == stream_id) {
+                feed_qpack_encoder(payload);
+            }
+        }
+    });
+    if (!qpack_encoder_stream_id_ && scanner->is_qpack_encoder()) {
+        qpack_encoder_stream_id_ = stream_id;
+    }
+}
+
+int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span<const std::byte> bytes, bool track_bidi_stream, bool read_aborted) {
+    if (bytes.empty()) {
+        return protocol_error_;
+    }
+    const bool unidirectional = (stream_id & 0x2) != 0;
+    if (unidirectional) {
+        const bool peer_uni = role_ == http_connection_role::server ? (stream_id & 0x3) == 2 : (stream_id & 0x3) == 3;
+        if (peer_uni) {
+            inspect_unidirectional(stream_id, bytes);
+        }
+        return protocol_error_;
+    }
+    if ((stream_id & 0x3) != 0 || !track_bidi_stream) {
+        return protocol_error_;
+    }
+    auto* stream = bidi_streams_.find(stream_id);
+    if (frame_observer_ == nullptr && (read_aborted || (stream != nullptr && stream->read_aborted_))) {
+        if (stream != nullptr) {
+            stream->read_aborted_ = true;
+            clear_blocked(*stream);
+        }
+        return protocol_error_;
+    }
+    if (stream == nullptr) {
+        stream = bidi_streams_.try_emplace(stream_id, stream_id).first;
+    }
+    if (read_aborted) {
+        stream->read_aborted_ = true;
+        clear_blocked(*stream);
+    }
+    const auto frame_callback = [this, stream_id](std::uint64_t type, std::uint64_t length) noexcept {
+        observe_frame(stream_id, type, length);
+    };
+    stream->frame_scanner_.scan(bytes, frame_callback, [this, stream](std::uint64_t type, std::span<const std::byte> payload, bool frame_ended) {
+        if (type == static_cast<std::uint64_t>(http3_frame_type::headers)) {
+            inspect_qpack_headers(*stream, payload, frame_ended);
+        } else if (type == static_cast<std::uint64_t>(http3_frame_type::data) && !stream->blocked_) {
+            stream->phase_ = section_phase::trailers;
+        }
+    });
+    return protocol_error_;
+}
+
+void http3_raw_header_inspector::abort_stream_read(std::int64_t stream_id) noexcept {
+    if (auto* stream = bidi_streams_.find(stream_id)) {
+        stream->read_aborted_ = true;
+        clear_blocked(*stream);
+    }
+}
+
+void http3_raw_header_inspector::erase_unidirectional(std::int64_t stream_id) noexcept {
+    if (peer_control_stream_id_ == stream_id) {
+        peer_control_stream_id_.reset();
+    }
+    if (qpack_encoder_stream_id_ == stream_id) {
+        qpack_encoder_stream_id_.reset();
+    }
+    if (peer_qpack_decoder_stream_id_ == stream_id) {
+        peer_qpack_decoder_stream_id_.reset();
+    }
+    if (uni_scanners_) {
+        (void)uni_scanners_->erase(stream_id);
+    }
+}
+
+void http3_raw_header_inspector::erase_bidirectional(std::int64_t stream_id) noexcept {
+    (void)bidi_streams_.erase_with(stream_id, [this](bidi_stream_state& stream) noexcept {
+        clear_blocked(stream);
+    });
+}
+
+http3_raw_header_inspector::rejection_report http3_raw_header_inspector::consume_rejection(std::int64_t stream_id) noexcept {
+    auto* stream = bidi_streams_.find(stream_id);
+    if (stream == nullptr || !stream->rejected_) {
+        return {};
+    }
+    return {
+        .rejected_ = true,
+        .observed_field_ = std::exchange(stream->rejected_field_, std::nullopt),
+    };
+}
+
+}  // namespace ruvia::detail

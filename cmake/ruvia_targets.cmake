@@ -42,6 +42,16 @@ function(ruvia_configure_native_library target visibility)
     endif()
 endfunction()
 
+# Each module declares a source once, next to its feature gate. Pure units
+# build independently of the library's networking or codec PCH.
+function(ruvia_sources target)
+    cmake_parse_arguments(PARSE_ARGV 1 units "" "" "NO_PCH")
+    target_sources(${target} PRIVATE ${units_UNPARSED_ARGUMENTS} ${units_NO_PCH})
+    if(units_NO_PCH)
+        set_source_files_properties(${units_NO_PCH} PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+    endif()
+endfunction()
+
 function(ruvia_configure_library target component)
     add_library(ruvia::${component} ALIAS ${target})
     set_target_properties(${target} PROPERTIES EXPORT_NAME ${component})

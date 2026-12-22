@@ -43,6 +43,7 @@
 #include "ruvia/websocket.h"
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_pool.h"
+#include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
 
 RUVIA_MODEL(testing_facade_echo, RUVIA_OPTIONAL_FIELD(value, ruvia::model_string));
@@ -261,7 +262,7 @@ public:
     RUVIA_POST("/json-array", json_array);
     RUVIA_GET("/const-handler", const_handler, stamp_mw);
     RUVIA_GET("/conn-info", conn_info);
-    RUVIA_CONNECT("example.com:443", connect_authority);
+    RUVIA_CONNECT("example.com:443", connect_authority, {});
     RUVIA_METHOD("PROPFIND", "/files", method_echo);
     RUVIA_METHOD("PURGE", "/files", method_echo);
     RUVIA_GET("/session-clear", clear_session);
@@ -867,50 +868,91 @@ struct ext_events final {
     std::vector<std::string> log_{};
     std::string prefix_{"ext"};
 };
-struct ext_instance final {
-    ext_events* events_{};
-    ruvia::worker_ref worker_{};
-    std::string suffix_{};
-    bool throw_connect_{false}, delay_join_{false};
+enum class ext_kind { request,
+    provider,
+    consumer };
+
+template <ext_kind kind>
+struct extension final {
+    extension(ext_events& events, const ruvia::worker_ref& worker, std::string suffix, bool fail = false) :
+        events_(events),
+        worker_(worker),
+        suffix_(std::move(suffix)),
+        fail_(fail) {
+        events_.log_.push_back("create" + suffix_);
+    }
+
+    ~extension() {
+        events_.log_.push_back("destroy" + suffix_);
+    }
+
+    ruvia::task<void> connect() {
+        events_.log_.push_back("connect" + suffix_);
+        if (fail_) {
+            throw std::runtime_error("connect failed");
+        }
+        co_return;
+    }
+
+    void close_now() noexcept {
+        events_.log_.push_back("close" + suffix_);
+    }
+
+    ruvia::task<void> join() {
+        ruvia::worker_signal next_turn(worker_);
+        if (!worker_.post([&next_turn] {
+            next_turn.notify();
+        }).accepted()) {
+            throw std::runtime_error("worker did not accept capability cleanup");
+        }
+        co_await next_turn.wait();
+        events_.log_.push_back("join" + suffix_);
+    }
+
+    ext_events& events_;
+    const ruvia::worker_ref& worker_;
+    std::string suffix_;
+    bool fail_;
 };
 
-constexpr ruvia::erased_capability_ops ext_ops{
-    .destroy_ = [](void* raw) noexcept {
-    const std::unique_ptr<ext_instance> own(static_cast<ext_instance*>(raw));
-    own->events_->log_.push_back("destroy" + own->suffix_);
-}, .empty_ = [](const void*) noexcept {
-    return false;
-}, .connect_ = [](void* raw) -> ruvia::task<void> {
-    auto* inst = static_cast<ext_instance*>(raw);
-    inst->events_->log_.push_back("connect" + inst->suffix_);
-    if (inst->throw_connect_) {
-        throw std::runtime_error("connect failed");
-    }
-    co_return;
-}, .close_now_ = [](void* raw) noexcept {
-    auto* inst = static_cast<ext_instance*>(raw);
-    inst->events_->log_.push_back("close" + inst->suffix_);
-}, .join_ = [](void* raw) -> ruvia::task<void> {
-    auto* inst = static_cast<ext_instance*>(raw);
-    if (inst->delay_join_) {
-        (void)co_await ruvia::sleep_for(inst->worker_, std::chrono::milliseconds(5));
-    }
-    inst->events_->log_.push_back("join" + inst->suffix_);
+using ext_instance = extension<ext_kind::request>;
+using provider = extension<ext_kind::provider>;
+using consumer = extension<ext_kind::consumer>;
+
+void register_dependent(ruvia::worker_capability_catalog& catalog, bool fail) {
+    catalog.provide<consumer, provider>([fail](const ruvia::worker_capability_context& context, provider& upstream) {
+        return std::make_unique<consumer>(upstream.events_, context.loop_.worker(), "-2", fail);
+    });
 }
-};
 
-struct ext_tag1 final {};
-struct ext_tag2 final {};
+void register_provider(ruvia::worker_capability_catalog& catalog, ext_events& events) {
+    catalog.provide<provider>([&events](const ruvia::worker_capability_context& context) {
+        return std::make_unique<provider>(events, context.loop_.worker(), "-1");
+    });
+}
 
-template <typename tag, bool throw_conn, bool delay_join>
-void push_ext(auto& exts, int order, std::shared_ptr<ext_events> ev, std::string_view suffix) {
-    exts.push_back({.key_ = ruvia::type_key<tag>(), .start_order_ = order, .app_config_ = std::move(ev), .create_ = [](const ruvia::event_loop_ref& loop, const void* cfg, auto, void*) -> void* {
-        auto* e = const_cast<ext_events*>(static_cast<const ext_events*>(cfg));
-        constexpr const char* sfx = std::same_as<tag, ext_instance> ? "" : (std::same_as<tag, ext_tag1> ? "-1" : "-2");
-        e->log_.push_back(std::string("create") + sfx);
-        return std::make_unique<ext_instance>(ext_instance{.events_ = e, .worker_ = loop.worker(), .suffix_ = sfx, .throw_connect_ = throw_conn, .delay_join_ = delay_join}).release();
-    }, .ops_ = ext_ops});
-    (void)suffix;
+TEST(Ruvia, worker_capability_plan_rejects_missing_and_cyclic_dependencies_and_pins_ordered_providers) {
+    ext_events events;
+    ruvia::worker_capability_catalog catalog;
+    register_dependent(catalog, false);
+    EXPECT_THROW((void)catalog.compile(), std::invalid_argument);
+    catalog.provide<provider, consumer>([&events](const ruvia::worker_capability_context& context, consumer&) {
+        return std::make_unique<provider>(events, context.loop_.worker(), "-cycle");
+    });
+    EXPECT_THROW((void)catalog.compile(), std::invalid_argument);
+    register_provider(catalog, events);
+    const auto plan = catalog.compile();
+    catalog.erase<provider>();
+    EXPECT_THROW((void)catalog.compile(), std::invalid_argument);
+    ruvia::test::run_on_loop([&plan](const ruvia::event_loop_ref& loop) -> ruvia::task<void> {
+        ruvia::worker_capability_runtime runtime(loop, plan);
+        co_await runtime.start();
+        EXPECT_NE(runtime.client_registries().capability_registry<consumer>(), nullptr);
+        runtime.close_now();
+        co_await runtime.stop();
+        EXPECT_FALSE(runtime.client_registries().attached());
+    });
+    EXPECT_EQ(events.log_, (std::vector<std::string>{"create-1", "create-2", "connect-1", "connect-2", "close-2", "join-2", "close-1", "join-1", "destroy-2", "destroy-1"}));
 }
 
 struct apply_rl_headers_mw final {
@@ -937,9 +979,9 @@ public:
     RUVIA_GET("/contract/const-state", read_const_state);
     RUVIA_GROUP_BEGIN("/g1")
     RUVIA_GROUP_BEGIN("/g2")
-    RUVIA_GET_WS("/ws", ws_h, limit1);
-    RUVIA_GET_WS("/ws-cfg", ws_h, (ruvia::websocket_route_config{}), limit1);
-    RUVIA_CONNECT("nested-tunnel.test:443", conn_h, limit1);
+    RUVIA_GET_WS("/ws", ws_h, {}, ruvia::rate_limit<1, 60000>);
+    RUVIA_GET_WS("/ws-cfg", ws_h, (ruvia::websocket_route_config{.subprotocols_ = {"chat", "echo"}}), limit1);
+    RUVIA_CONNECT("nested-tunnel.test:443", conn_h, {}, limit1);
     RUVIA_GET("/limited", limited_h, limit1);
     RUVIA_GET("/headers", rl_headers_h, apply_rl_headers_mw);
     RUVIA_GROUP_END
@@ -947,12 +989,12 @@ public:
     RUVIA_ROUTES_END
 
     ruvia::task<ruvia::http_response> ping(ruvia::context& c) {
-        auto* reg = static_cast<ext_instance*>(c.worker_services().client_registries().capability_registry(ruvia::type_key<ext_instance>()));
+        auto* reg = c.worker_services().client_registries().capability_registry<ext_instance>();
         if (!reg) {
             co_return c.text("missing", {.status_ = ruvia::http_status::service_unavailable});
         }
-        reg->events_->log_.emplace_back("request");
-        co_return c.text(reg->events_->prefix_ + ":ok");
+        reg->events_.log_.emplace_back("request");
+        co_return c.text(reg->events_.prefix_ + ":ok");
     }
     ruvia::task<ruvia::http_response> dump_headers(ruvia::context& c) {
         std::string out = "dup=" + std::to_string(c.request().header_fields().count("x-dup"));
@@ -982,28 +1024,32 @@ public:
 };
 
 TEST(Ruvia, testing_facade_extensions_rollback_nested_groups_headers_and_outbound_io_metrics) {
-    auto ev1 = std::make_shared<ext_events>(), ev2 = std::make_shared<ext_events>();
-    ev1->prefix_ = "plugin";
+    ext_events ev1, ev2;
+    ev1.prefix_ = "plugin";
     {
         ruvia::test_app app;
+        const auto stale = app.capabilities();
         app.controllers<extension_and_contract_controller>().install([&ev1](ruvia::test_app& host) {
-            host.require_stopped();
-            host.edit_capability_extension([&ev1](auto& exts) {
-                push_ext<ext_instance, false, false>(exts, 5, ev1, "");
+            ruvia::update_worker_capabilities(host, [&ev1](ruvia::worker_capability_catalog& catalog) {
+                catalog.provide<ext_instance>([&ev1](const ruvia::worker_capability_context& context) {
+                    return std::make_unique<ext_instance>(ev1, context.loop_.worker(), "");
+                });
             });
         });
+        EXPECT_FALSE(app.try_set_capabilities(stale, {}));
         EXPECT_EQ(body_of(app, ruvia::test_request::get("/t-ext/ping")), "plugin:ok");
-        EXPECT_THROW(app.require_stopped(), std::logic_error);
+        EXPECT_THROW((void)app.try_set_capabilities(stale, {}), std::logic_error);
     }
-    EXPECT_EQ(ev1->log_, (std::vector<std::string>{"create", "connect", "request", "close", "join", "destroy"}));
+    EXPECT_EQ(ev1.log_, (std::vector<std::string>{"create", "connect", "request", "close", "join", "destroy"}));
 
     ruvia::test_app rb_app;
-    rb_app.controllers<extension_and_contract_controller>().edit_capability_extension([&ev2](auto& exts) {
-        push_ext<ext_tag2, true, false>(exts, 2, ev2, "-2");
-        push_ext<ext_tag1, false, true>(exts, 1, ev2, "-1");
+    rb_app.controllers<extension_and_contract_controller>();
+    ruvia::update_worker_capabilities(rb_app, [&ev2](ruvia::worker_capability_catalog& catalog) {
+        register_dependent(catalog, true);
+        register_provider(catalog, ev2);
     });
     EXPECT_THROW((void)rb_app.dispatch(ruvia::test_request::get("/t-ext/ping")), std::runtime_error);
-    EXPECT_EQ(ev2->log_, (std::vector<std::string>{"create-1", "create-2", "connect-1", "connect-2", "close-2", "close-1", "join-2", "join-1", "destroy-2", "destroy-1"}));
+    EXPECT_EQ(ev2.log_, (std::vector<std::string>{"create-1", "create-2", "connect-1", "connect-2", "close-2", "close-1", "join-2", "join-1", "destroy-2", "destroy-1"}));
 
     // Nested groups, WS/CONNECT, rate-limit headers, coding error replacing 429, test_request headers.
     ruvia::test_app app;

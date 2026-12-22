@@ -15,7 +15,6 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/dispatch_configuration.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_client_types.h"
@@ -27,7 +26,9 @@
 #include "ruvia/middleware.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/rate_limiting.h"
+#include "ruvia/route_registration.h"
 #include "ruvia/validation_issue.h"
+#include "ruvia/worker_capability.h"
 #include "ruvia/worker_pool.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_services.h"
@@ -35,7 +36,6 @@
 namespace ruvia {
 
 class http_client;
-struct worker_capability_extension;
 // In-memory testing facade for applications built on Ruvia -- the actix
 // test_request / Hono app.request() analog. test_app serves exactly the
 // controllers named through controllers<...>() (none by default),
@@ -196,17 +196,9 @@ public:
     test_app& set_server_config(server_config config) & RUVIA_LIFETIMEBOUND;
     test_app& set_trusted_proxies(trusted_proxy_config config) & RUVIA_LIFETIMEBOUND;
     test_app& clear_trusted_proxies() & RUVIA_LIFETIMEBOUND;
-    test_app& register_http_client(http_client_config config) & RUVIA_LIFETIMEBOUND;
-    test_app& clear_http_clients() & RUVIA_LIFETIMEBOUND;
     void require_stopped(const char* running_message = "test_app must be configured before its first dispatch()") const;
-    template <typename edit_type>
-        requires std::invocable<edit_type&, std::vector<worker_capability_extension>&>
-    test_app& edit_capability_extension(edit_type&& edit, const char* running_message = "test_app must be configured before its first dispatch()") & RUVIA_LIFETIMEBOUND {
-        auto fn = [&edit](std::vector<worker_capability_extension>& extensions) {
-            edit(extensions);
-        };
-        return edit_capability_extensions(fn, running_message);
-    }
+    [[nodiscard]] worker_capability_catalog capabilities() const;
+    [[nodiscard]] bool try_set_capabilities(const worker_capability_catalog& expected, worker_capability_catalog replacement) &;
 
     // The worker event loop and handle this test_app executes on (its private
     // loop for the default constructor, or the borrowed external loop), so
@@ -245,7 +237,6 @@ private:
 
     test_app& add_controllers(std::span<const detail::controller_registrar> registrars) &;
     void edit_configuration(function_ref<void(detail::app_configuration&)> edit);
-    test_app& edit_capability_extensions(function_ref<void(std::vector<worker_capability_extension>&)> edit, const char* running_message) &;
 
     struct impl_type;
     std::unique_ptr<impl_type> impl_;

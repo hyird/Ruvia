@@ -558,6 +558,35 @@ TEST(Ruvia, added_listeners_adopt_inherited_sockets) {
 }
 #endif
 
+TEST(Ruvia, failed_credential_batch_keeps_existing_listeners_without_publishing_its_prefix) {
+    asio::io_context io;
+    ruvia::test::tcp_port_reservation base(io), added(io), broken(io);
+    auto& app = ruvia::app();
+    app.set_workers({.worker_count_ = 1}).set_listeners({{.address_ = "127.0.0.1", .http_ = base.endpoint().port()}});
+    arm_start_hook(app);
+    {
+        running_app run(app, false);
+        ASSERT_EQ(plain_body(io, base.endpoint(), "/hello"), "hello");
+    }
+
+    app.append_listener({.address_ = "127.0.0.1", .http_ = added.endpoint().port()});
+    app.append_listener({
+        .address_ = "127.0.0.1",
+        .https_ = broken.endpoint().port(),
+        .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_pem_ = "invalid", .private_key_pem_ = "invalid"}}},
+    });
+    app.clear_start_hooks().add_start_hook([&app] {
+        app.request_stop();
+    });
+    EXPECT_THROW(app.run(), std::system_error);
+
+    arm_start_hook(app);
+    running_app retry(app, false);
+    EXPECT_EQ(plain_body(io, base.endpoint(), "/hello"), "hello");
+    EXPECT_TRUE(refuses_connect(io, added.endpoint()));
+    EXPECT_TRUE(refuses_connect(io, broken.endpoint()));
+}
+
 TEST(Ruvia, listeners_are_added_while_running_and_kept_for_later_runs) {
     const ruvia::test::tls_identity first("first", "DNS:localhost,IP:127.0.0.1"), second("second", "DNS:localhost,IP:127.0.0.1");
     asio::io_context io;

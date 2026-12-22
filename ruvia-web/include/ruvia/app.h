@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -24,20 +25,23 @@
 #include "ruvia/move_only_function.h"
 #include "ruvia/rate_limiting.h"
 #include "ruvia/request_stream.h"
+#include "ruvia/route_registration.h"
 #include "ruvia/server_connection.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/static_root.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/web_worker.h"
+#include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
 
 namespace ruvia {
-struct worker_capability_extension;
 
 namespace detail {
 
 struct app_state;
+[[nodiscard]] bool add_controller_registrar(controller_registrar registrar);
+[[nodiscard]] std::span<const controller_registrar> seal_controller_registrars();
 
 [[nodiscard]] std::size_t default_application_worker_count() noexcept;
 
@@ -152,20 +156,11 @@ public:
     // configuration lock, as set_callbacks() does.
     application& clear_start_hooks() & RUVIA_LIFETIMEBOUND;
     application& clear_stop_hooks() & RUVIA_LIFETIMEBOUND;
-    application& register_http_client(http_client_config config) & RUVIA_LIFETIMEBOUND;
-    application& clear_http_clients() & RUVIA_LIFETIMEBOUND;
-    // Throws std::logic_error with `running_message` when the application is
-    // running, so capability extensions can validate and construct configuration
-    // outside the application lock before committing through edit_capability_extension().
     void require_stopped(const char* running_message = "cannot configure capability while app is running") const;
-    template <typename edit_type>
-        requires std::invocable<edit_type&, std::vector<worker_capability_extension>&>
-    application& edit_capability_extension(edit_type&& edit, const char* running_message = "cannot configure capability while app is running") & RUVIA_LIFETIMEBOUND {
-        auto fn = [&edit](std::vector<worker_capability_extension>& extensions) {
-            edit(extensions);
-        };
-        return edit_capability_extensions(fn, running_message);
-    }
+    // An immutable snapshot, privately editable by the caller. Publication
+    // fails without overwriting another writer's intervening registration.
+    [[nodiscard]] worker_capability_catalog capabilities() const;
+    [[nodiscard]] bool try_set_capabilities(const worker_capability_catalog& expected, worker_capability_catalog replacement) &;
     // The app's start + wait: binds and serves until request_stop(), then returns
     // after every worker retired (a host's start() then shutdown()). May run again
     // after it returns. The first preparation, startup, or worker failure is
@@ -196,19 +191,26 @@ public:
 
 private:
     friend application& app();
+    friend bool detail::add_controller_registrar(detail::controller_registrar);
+    friend std::span<const detail::controller_registrar> detail::seal_controller_registrars();
     friend class dispatch_configuration<application>;
 
     // The dispatch_configuration guard: the app lock, and a stopped app.
     void edit_configuration(function_ref<void(detail::app_configuration&)> edit);
-    application& edit_capability_extensions(function_ref<void(std::vector<worker_capability_extension>&)> edit, const char* running_message) &;
 
+    struct activation;
+    static application& instance();
     application();
-    explicit application(std::shared_ptr<detail::app_state> state);
     ~application();
 
     application(const application&) = delete;
     application& operator=(const application&) = delete;
 
+    // Static declarations need only the catalog, not the process environment
+    // or TLS runtime. Sealing makes the storage stable for all later runs.
+    std::mutex controller_mutex_;
+    std::vector<detail::controller_registrar> registrars_;
+    bool sealed_{false};
     std::shared_ptr<detail::app_state> state_;
 };
 

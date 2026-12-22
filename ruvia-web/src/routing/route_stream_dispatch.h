@@ -1,0 +1,591 @@
+#pragma once
+
+#include <cstddef>
+#include <exception>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <variant>
+
+#include <tl/expected.hpp>
+
+#include "context/context_access.h"
+#include "context/http_field_snapshot.h"
+#include "context/inline_storage.h"
+#include "context/response_coding_policy.h"
+#include "realtime/http_tunnel_session.h"
+#include "realtime/websocket_runtime.h"
+#include "routing/route_table.h"
+#include "ruvia/context.h"
+#include "ruvia/function_ref.h"
+#include "ruvia/http_message.h"
+#include "ruvia/http_protocol.h"
+#include "ruvia/http_request.h"
+#include "ruvia/http_response.h"
+#include "ruvia/http_tunnel.h"
+#include "ruvia/inbound_buffer.h"
+#include "ruvia/lifetimebound.h"
+#include "ruvia/request_stream.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/streaming.h"
+#include "ruvia/task.h"
+#include "ruvia/websocket.h"
+#include "ruvia/websocket_handshake_common.h"
+#include "ruvia/websocket_protocol.h"
+#include "server/connection/connection_lifecycle.h"
+#include "server/connection/connection_scanner.h"
+#include "server/server_options.h"
+
+namespace ruvia::detail {
+
+class http_response_tail;
+class response_stream_state;
+
+// A normal response writer may reject a tunnel but may never establish one.
+// Establishment transfers ownership through the protocol's acceptance driver.
+void validate_response_stream_status(const http_request& request, const http_response& response);
+
+// Plain forwarding functions, not coroutines: each returns the sink's own task,
+// so a streamed chunk costs exactly the sink's frame and no wrapper frame.
+template <typename sink>
+task<stream_commit_result> response_stream_commit_thunk(void* target) {
+    return static_cast<sink*>(target)->commit();
+}
+
+template <typename sink>
+task<void> response_stream_write_thunk(void* target, std::string_view chunk) {
+    return static_cast<sink*>(target)->write(chunk);
+}
+
+template <typename sink>
+task<void> response_stream_end_thunk(void* target, http_field_snapshot&& trailers) {
+    return static_cast<sink*>(target)->end(std::move(trailers));
+}
+
+template <typename sink>
+task<sleep_status> response_stream_sleep_thunk(void* target, timeout_duration duration, const stop_token& stop_token_value) {
+    return static_cast<sink*>(target)->sleep(duration, stop_token_value);
+}
+
+template <typename sink>
+bool response_stream_aborted_thunk(void* target) noexcept {
+    return static_cast<sink*>(target)->aborted();
+}
+
+template <typename sink>
+void response_stream_bind_context_thunk(void* target, context* context_value) {
+    static_cast<sink*>(target)->bind_context(context_value);
+}
+
+template <typename sink>
+void response_stream_release_context_thunk(void* target) noexcept {
+    static_cast<sink*>(target)->release_context();
+}
+
+template <typename sink>
+bool response_stream_committed_thunk(void* target) noexcept {
+    return static_cast<sink*>(target)->committed();
+}
+
+template <typename sink>
+[[nodiscard]] response_stream_writer make_response_stream_writer(sink& sink_value) noexcept {
+    return streaming_access::make_response_stream_writer(sink_value.worker(), &sink_value, sink_value.output_interrupts(), &response_stream_commit_thunk<sink>, &response_stream_write_thunk<sink>, &response_stream_end_thunk<sink>, &response_stream_sleep_thunk<sink>, &response_stream_bind_context_thunk<sink>, &response_stream_release_context_thunk<sink>, &response_stream_committed_thunk<sink>, &response_stream_aborted_thunk<sink>);
+}
+
+class response_stream_completed final {
+public:
+    [[nodiscard]] constexpr http_status_code status() const noexcept {
+        return status_;
+    }
+
+private:
+    friend class response_stream_dispatch_result;
+
+    explicit constexpr response_stream_completed(http_status_code status) noexcept :
+        status_(status) {}
+
+    http_status_code status_;
+};
+
+class response_stream_aborted_before_commit final {
+private:
+    friend class response_stream_dispatch_result;
+    constexpr response_stream_aborted_before_commit() noexcept = default;
+};
+
+class response_stream_aborted_after_commit final {
+public:
+    [[nodiscard]] constexpr http_status_code status() const noexcept {
+        return status_;
+    }
+
+private:
+    friend class response_stream_dispatch_result;
+    explicit constexpr response_stream_aborted_after_commit(http_status_code status) noexcept :
+        status_(status) {}
+    http_status_code status_;
+};
+
+// The handler failed after its head was already on the wire. The status is what
+// the peer was told; the exception is why it will never receive the rest. The
+// status alone cannot be reported to anyone -- it says 200 -- so the exception
+// travels with it to the transport, which is the last owner able to report it.
+class response_stream_failed_after_commit final {
+public:
+    [[nodiscard]] constexpr http_status_code status() const noexcept {
+        return status_;
+    }
+
+    // Never null.
+    [[nodiscard]] std::exception_ptr exception() const noexcept {
+        return exception_;
+    }
+
+private:
+    friend class response_stream_dispatch_result;
+
+    response_stream_failed_after_commit(http_status_code status, std::exception_ptr exception) noexcept :
+        status_(status),
+        exception_(std::move(exception)) {}
+
+    http_status_code status_;
+    std::exception_ptr exception_;
+};
+
+class response_stream_route_response final {
+public:
+    [[nodiscard]] http_response take_response() && noexcept {
+        return std::move(response_);
+    }
+
+private:
+    friend class response_stream_dispatch_result;
+
+    explicit response_stream_route_response(http_response response) noexcept :
+        response_(std::move(response)) {}
+
+    http_response response_;
+};
+
+class response_stream_recovered_failure final {
+public:
+    [[nodiscard]] http_response take_response() && noexcept {
+        return std::move(response_);
+    }
+
+private:
+    friend class response_stream_dispatch_result;
+
+    explicit response_stream_recovered_failure(http_response response) noexcept :
+        response_(std::move(response)) {}
+
+    http_response response_;
+};
+
+// Each route terminal is one alternative. Commit-bearing alternatives own the
+// exact wire status; response-bearing alternatives own the movable response.
+// No separate outcome discriminator is needed.
+class response_stream_dispatch_result final {
+public:
+    [[nodiscard]] static response_stream_dispatch_result make_completed(http_status_code status) noexcept;
+    [[nodiscard]] static response_stream_dispatch_result make_aborted_before_commit() noexcept;
+    [[nodiscard]] static response_stream_dispatch_result make_aborted_after_commit(http_status_code status) noexcept;
+    [[nodiscard]] static response_stream_dispatch_result make_failed_after_commit(http_status_code status, std::exception_ptr exception) noexcept;
+    [[nodiscard]] static response_stream_dispatch_result make_route_response(http_response response) noexcept;
+    [[nodiscard]] static response_stream_dispatch_result make_recovered_failure(http_response response) noexcept;
+
+    [[nodiscard]] const response_stream_completed* completed() const& noexcept;
+    const response_stream_completed* completed() const&& = delete;
+
+    [[nodiscard]] const response_stream_aborted_before_commit* aborted_before_commit() const& noexcept;
+    const response_stream_aborted_before_commit* aborted_before_commit() const&& = delete;
+
+    [[nodiscard]] const response_stream_aborted_after_commit* aborted_after_commit() const& noexcept;
+    const response_stream_aborted_after_commit* aborted_after_commit() const&& = delete;
+
+    [[nodiscard]] const response_stream_failed_after_commit* failed_after_commit() const& noexcept;
+    const response_stream_failed_after_commit* failed_after_commit() const&& = delete;
+
+    [[nodiscard]] response_stream_route_response* route_response() & noexcept;
+    response_stream_route_response* route_response() && = delete;
+
+    [[nodiscard]] response_stream_recovered_failure* recovered_failure() & noexcept;
+    response_stream_recovered_failure* recovered_failure() && = delete;
+
+    [[nodiscard]] std::optional<http_status_code> committed_status() const noexcept;
+
+private:
+    using value_type = std::variant<response_stream_completed, response_stream_aborted_before_commit, response_stream_aborted_after_commit, response_stream_failed_after_commit, response_stream_route_response, response_stream_recovered_failure>;
+
+    template <typename alternative_type>
+    explicit response_stream_dispatch_result(alternative_type alternative) noexcept :
+        value_(std::move(alternative)) {}
+
+    value_type value_;
+};
+
+// Only called once state.committed() holds.
+[[nodiscard]] http_status_code committed_response_stream_status(const response_stream_state& state);
+
+template <typename sink>
+[[nodiscard]] http_status_code committed_response_stream_status(const sink& sink_value) {
+    return sink_value.commit_plan()->body_plan().response_status();
+}
+
+// Drives a response-stream route over an already-constructed writer and state.
+// Connection persistence remains a transport concern when a buffered response
+// is returned.
+[[nodiscard]] task<response_stream_dispatch_result> dispatch_response_stream_with(response_stream_writer& response_stream, const response_stream_state& state, const route_table& routes_value, const http_request& request, const resolved_route& route, const context_services& services, function_ref<bool() noexcept> peer_aborted);
+
+// listener_dispatch::request_stream: what a request stream connection resolves
+// every request to in place of the route table, and the one run of the
+// application's request_stream callback every transport reaches through it.
+
+// A request stream route runs no middleware and declares no body limit. A
+// tunnel request -- CONNECT, extended CONNECT, or an HTTP/1.1 Upgrade without
+// content -- resolves to an upgrade route whose callback commits the tunnel
+// itself (accept_tunnel()); any other request to a response stream route with
+// a streamed body.
+[[nodiscard]] route_resolution resolve_request_stream_route(bool tunnel) noexcept;
+
+// Whether `route` is the tunnel route resolve_request_stream_route() yields.
+[[nodiscard]] bool is_request_stream_tunnel_route(const route_entry& route) noexcept;
+
+// Whether an HTTP/1 request of a request stream connection is a tunnel
+// request; `content` is whether it carries request content.
+[[nodiscard]] bool http1_request_stream_tunnel(const http_request& request, bool content) noexcept;
+
+// Runs the connection's callback for a tunnel request in the context its
+// upgrade route built. `accept` commits the success head and establishes the
+// tunnel; a refusal writes through the protocol's ordinary response stream,
+// which the upgrade driver must bind before dispatching this context.
+[[nodiscard]] task<void> serve_request_stream_tunnel(context& context_value, const request_stream_tunnel_accept& accept, const request_stream_websocket_accept* accept_websocket = nullptr);
+
+// The context retains header storage through handshake construction. The
+// protocol plan copies the views before this temporary pointer table is freed.
+[[nodiscard]] inline inline_http_header_views<> websocket_response_headers(context& context_value) {
+    return inline_http_header_views<>(context_access::handshake_headers(context_value));
+}
+
+// Directions without context takeover borrow the worker's codecs, which
+// outlive every connection, so they allocate no codec state here.
+[[nodiscard]] websocket_runtime_options make_server_websocket_session_options(const http_server_options& options, const websocket_route_endpoint& endpoint, websocket_compression negotiated, std::string&& subprotocol, std::string_view initial_bytes, inbound_buffer_account& inbound);
+
+// Selects the refusal response the server sends after the callback returns
+// and disables negotiated response coding so the rejection stays unencoded.
+// When dispatched through a router, invokes the router's configured error
+// handler before attaching protocol handshake headers.
+[[nodiscard]] task<websocket_rejection> reject_request_stream_websocket(context& context_value, websocket_handshake_error failure, http_response_tail& tail);
+
+struct websocket_accept_access final {
+    [[nodiscard]] static websocket_accept_result accepted(websocket& session) noexcept {
+        return websocket_accept_result(session);
+    }
+    [[nodiscard]] static websocket_accept_result rejected(websocket_rejection rejection) noexcept {
+        return websocket_accept_result(rejection);
+    }
+};
+
+[[nodiscard]] http_response prepare_tunnel_upgrade_response_head(context& context_value, http_protocol_version version, tunnel_request_kind kind, const http_tunnel_route_config& config);
+
+// The factory and optional session live in this frame; the operation may
+// borrow both until its completion callback has finished.
+// The shared shape of every upgrade-capable route (CONNECT / CONNECT-UDP
+// tunnels and WebSocket upgrades) across HTTP/1 and HTTP/2: run the
+// application chain with a terminal that commits the upgrade and
+// owns the resulting session; once a session exists it is always finished,
+// otherwise a handler failure propagates and an uncommitted response falls
+// back to the ordinary buffered tail.
+// operation(context&) commits the upgrade and runs its stream handler.
+// operation(session&, exception_ptr) always finishes an established session
+// before any handler exception is surfaced.
+// Returns a buffered response only when the application answered without
+// upgrading; an established or abandoned upgrade returns std::nullopt.
+template <typename operation_type, typename factory_type>
+[[nodiscard]] task<std::optional<http_response>> run_http_upgrade_route(const route_table& routes, const http_request& request, const resolved_route& resolved, const context_services& services, factory_type make_operation) {
+    std::optional<typename operation_type::session_type> session;
+    auto operation = make_operation(session);
+    const route_stream_handler terminal(operation);
+    std::optional<http_response> buffered;
+    std::exception_ptr failure;
+    try {
+        buffered = co_await routes.dispatch_upgrade(request, resolved, terminal, services);
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    if (session.has_value()) {
+        co_await operation(*session, failure);
+        co_return std::nullopt;
+    }
+    if (failure != nullptr) {
+        std::rethrow_exception(failure);
+    }
+    co_return buffered;
+}
+
+template <typename stream_type>
+class websocket_upgrade_commit final {
+public:
+    static constexpr bool native_stream = websocket_session_connection<stream_type>::native_stream;
+    using stream_argument_type = typename websocket_session_connection<stream_type>::stream_argument_type;
+
+    websocket_upgrade_commit(stream_argument_type stream, websocket_compression compression, std::string_view subprotocol) :
+        stream_(hold_stream(std::forward<stream_argument_type>(stream))),
+        compression_(compression) {
+        try {
+            subprotocol_.assign(subprotocol);
+        } catch (...) {
+            abort();
+            throw;
+        }
+    }
+    [[nodiscard]] stream_argument_type take_stream() noexcept {
+        if constexpr (native_stream) {
+            return *stream_;
+        } else {
+            return std::move(stream_);
+        }
+    }
+
+    [[nodiscard]] websocket_compression compression() const noexcept {
+        return compression_;
+    }
+
+    [[nodiscard]] std::string_view subprotocol() const& noexcept RUVIA_LIFETIMEBOUND {
+        return subprotocol_;
+    }
+    std::string_view subprotocol() const&& = delete;
+
+    [[nodiscard]] std::string&& take_subprotocol() noexcept {
+        return std::move(subprotocol_);
+    }
+
+    void abort() noexcept {
+        if constexpr (native_stream) {
+            websocket_session_connection<stream_type>::close_stream(*stream_);
+        } else {
+            stream_.abort();
+        }
+    }
+
+private:
+    using held_stream_type = std::conditional_t<native_stream, stream_type*, stream_type>;
+
+    [[nodiscard]] static held_stream_type hold_stream(stream_argument_type stream) noexcept(native_stream) {
+        if constexpr (native_stream) {
+            return &stream;
+        } else {
+            return std::move(stream);
+        }
+    }
+
+    held_stream_type stream_;
+    websocket_compression compression_{};
+    std::string subprotocol_;
+};
+
+// A committed upgrade, or the refusal its handshake check selected.
+template <typename stream_type>
+using websocket_upgrade_attempt = tl::expected<websocket_upgrade_commit<stream_type>, websocket_rejection>;
+
+// Opens a route's session over the committed upgrade stream; the server
+// connection's scanner drives its liveness.
+template <typename stream_type>
+void open_server_websocket_session(std::optional<websocket_session_connection<stream_type>>& session, websocket_upgrade_commit<stream_type>& committed, const context_services& services, const http_server_options& options, const websocket_route_endpoint& endpoint, connection_scanner::entry& scanner_entry, inbound_buffer_account& inbound, std::string_view initial_bytes) {
+    try {
+        session.emplace(committed.take_stream(), services.worker(), make_server_websocket_session_options(options, endpoint, committed.compression(), committed.take_subprotocol(), initial_bytes, inbound));
+    } catch (...) {
+        committed.abort();
+        throw;
+    }
+    websocket_runtime_access::core(session->session()).bind_scanner(scanner_entry);
+}
+
+template <typename transport_type, typename commit_upgrade_type, typename commit_websocket_type>
+struct tunnel_upgrade_session_operation final {
+    using session_type = http_tunnel_session<transport_type>;
+
+    http_protocol_version version_;
+    const resolved_route& resolved_;
+    const tunnel_route_endpoint& endpoint_;
+    const context_services& services_;
+    const http_server_options& options_;
+    connection_scanner::entry& scanner_entry_;
+    inbound_buffer_account& inbound_;
+    tunnel_request_kind kind_;
+    std::string_view pending_;
+    commit_upgrade_type& commit_upgrade_;
+    commit_websocket_type& commit_websocket_;
+    std::optional<session_type>& session_;
+    http_tunnel_route_config config_{endpoint_.config()};
+    std::optional<websocket_session_connection<transport_type>> websocket_session_{};
+    struct websocket_borrow final {
+        explicit websocket_borrow(websocket_session_connection<transport_type>& connection) :
+            value_(connection.session().open()) {}
+        websocket value_;
+    };
+    std::optional<websocket_borrow> websocket_{};
+
+    // Commits the upgrade head the context stages (accepted status plus
+    // policy) and opens the session over the transport that head hands over.
+    [[nodiscard]] task<void> establish(context& context_value) {
+        auto head_response = prepare_tunnel_upgrade_response_head(context_value, version_, kind_, config_);
+        std::optional<transport_type> transport;
+        if constexpr (requires { commit_upgrade_(context_value, head_response).operator co_await(); }) {
+            transport.emplace(co_await commit_upgrade_(context_value, head_response));
+        } else {
+            transport.emplace(commit_upgrade_(context_value, head_response));
+        }
+        try {
+            session_.emplace(std::move(*transport), services_.worker(), &inbound_, config_.datagrams_, pending_);
+        } catch (...) {
+            transport->abort();
+            throw;
+        }
+        session_->core().watch_idle(scanner_entry_, config_.idle_timeout_);
+        // A synchronous commit leaves no co_await in this instantiation;
+        // co_return keeps the body a coroutine for every transport.
+        co_return;
+    }
+
+    [[nodiscard]] task<http_tunnel*> accept_request_stream_tunnel(context& context_value, http_tunnel_route_config config) {
+        config_ = route_endpoint::validate_tunnel_config(kind_, config);
+        co_await establish(context_value);
+        scanner_entry_.enter_long_lived();
+        co_return &session_->tunnel();
+    }
+
+    [[nodiscard]] websocket_accept_result accept_websocket_attempt(const websocket_route_endpoint& websocket_endpoint, websocket_upgrade_attempt<transport_type>&& attempt) {
+        if (!attempt) {
+            return websocket_accept_access::rejected(attempt.error());
+        }
+        auto& committed = *attempt;
+        open_server_websocket_session(websocket_session_, committed, services_, options_, websocket_endpoint, scanner_entry_, inbound_, pending_);
+        websocket_.emplace(*websocket_session_);
+        scanner_entry_.enter_long_lived();
+        return websocket_accept_access::accepted(websocket_->value_);
+    }
+
+    [[nodiscard]] task<websocket_accept_result> accept_request_stream_websocket(context& context_value, const websocket_route_endpoint& websocket_endpoint) {
+        const auto headers = websocket_response_headers(context_value);
+        if constexpr (requires { commit_websocket_(context_value, websocket_endpoint, headers).operator co_await(); }) {
+            co_return accept_websocket_attempt(websocket_endpoint, co_await commit_websocket_(context_value, websocket_endpoint, headers));
+        } else {
+            co_return accept_websocket_attempt(websocket_endpoint, commit_websocket_(context_value, websocket_endpoint, headers));
+        }
+    }
+
+    [[nodiscard]] task<void> operator()(context& context_value) {
+        if (is_request_stream_tunnel_route(resolved_.route())) {
+            auto accept = [this, &context_value](http_status_code, http_tunnel_route_config config) {
+                return accept_request_stream_tunnel(context_value, config);
+            };
+            const request_stream_tunnel_accept accept_ref(accept);
+            auto accept_websocket = [this, &context_value](const websocket_route_endpoint& endpoint) {
+                return accept_request_stream_websocket(context_value, endpoint);
+            };
+            const request_stream_websocket_accept websocket_accept_ref(accept_websocket);
+            std::exception_ptr failure;
+            try {
+                co_await serve_request_stream_tunnel(context_value, accept_ref, &websocket_accept_ref);
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            // Retire borrowed operations before draining the owned connection,
+            // exactly as the route handler's stack facade does.
+            websocket_.reset();
+            if (websocket_session_) {
+                co_await finish_websocket_session(websocket_session_->session(), failure, options_.connection_failure_, services_.remote_address());
+            } else if (failure) {
+                std::rethrow_exception(failure);
+            }
+            co_return;
+        }
+        co_await establish(context_value);
+        context_upgrade_binding binding(context_value, session_->tunnel());
+        scanner_entry_.enter_long_lived();
+        co_await resolved_.stream_handler()(context_value);
+    }
+
+    [[nodiscard]] task<void> operator()(session_type& session_value, std::exception_ptr failure) const {
+        return finish_tunnel_session(session_value.core(), std::move(failure), options_.connection_failure_, services_.remote_address(), scanner_entry_, config_.peer_transport_fin_timeout_);
+    }
+};
+
+template <typename transport_type, typename commit_upgrade_type, typename commit_websocket_type>
+[[nodiscard]] task<std::optional<http_response>> execute_tunnel_upgrade_session(const route_table& routes, const http_request& request, const resolved_route& resolved, const context_services& services, const http_server_options& options, connection_scanner::entry& scanner_entry, inbound_buffer_account& inbound, tunnel_request_kind kind, std::string_view pending, commit_upgrade_type commit_upgrade, commit_websocket_type commit_websocket) {
+    using operation_type = tunnel_upgrade_session_operation<transport_type, commit_upgrade_type, commit_websocket_type>;
+    return run_http_upgrade_route<operation_type>(routes, request, resolved, services, [&request, &resolved, &services, &options, &scanner_entry, &inbound, kind, pending, commit_upgrade = std::move(commit_upgrade), commit_websocket = std::move(commit_websocket)](auto& session) mutable {
+        return operation_type{
+            .version_ = request.protocol_version(),
+            .resolved_ = resolved,
+            .endpoint_ = *resolved.route().endpoint().tunnel(),
+            .services_ = services,
+            .options_ = options,
+            .scanner_entry_ = scanner_entry,
+            .inbound_ = inbound,
+            .kind_ = kind,
+            .pending_ = pending,
+            .commit_upgrade_ = commit_upgrade,
+            .commit_websocket_ = commit_websocket,
+            .session_ = session,
+        };
+    });
+}
+
+template <typename stream_type, typename commit_upgrade_type>
+struct websocket_upgrade_session_operation final {
+    using session_type = websocket_session_connection<stream_type>;
+
+    const resolved_route& resolved_;
+    const websocket_route_endpoint& websocket_endpoint_;
+    const context_services& services_;
+    const http_server_options& options_;
+    connection_scanner::entry& scanner_entry_;
+    inbound_buffer_account& inbound_;
+    std::string_view pending_frames_;
+    commit_upgrade_type& commit_upgrade_;
+    std::optional<session_type>& session_;
+
+    [[nodiscard]] task<void> operator()(context& context_value) {
+        const auto response_headers_value = websocket_response_headers(context_value);
+        std::optional<websocket_upgrade_commit<stream_type>> committed;
+        if constexpr (requires { commit_upgrade_(context_value, response_headers_value).operator co_await(); }) {
+            committed.emplace(co_await commit_upgrade_(context_value, response_headers_value));
+        } else {
+            committed.emplace(commit_upgrade_(context_value, response_headers_value));
+        }
+        open_server_websocket_session(session_, *committed, services_, options_, websocket_endpoint_, scanner_entry_, inbound_, pending_frames_);
+        auto websocket_value = session_->session().open();
+        context_upgrade_binding websocket_binding(context_value, websocket_value);
+        scanner_entry_.enter_long_lived();
+        co_await resolved_.stream_handler()(context_value);
+    }
+
+    [[nodiscard]] task<void> operator()(session_type& session_value, std::exception_ptr failure) const {
+        return finish_websocket_session(session_value.session(), std::move(failure), options_.connection_failure_, services_.remote_address());
+    }
+};
+
+template <typename stream_type, typename commit_upgrade_type>
+[[nodiscard]] task<std::optional<http_response>> execute_websocket_upgrade_session(const route_table& routes, const http_request& request, const resolved_route& resolved, const context_services& services, const http_server_options& options, connection_scanner::entry& scanner_entry, inbound_buffer_account& inbound, std::string_view pending_frames, commit_upgrade_type commit_upgrade) {
+    using operation_type = websocket_upgrade_session_operation<stream_type, commit_upgrade_type>;
+    return run_http_upgrade_route<operation_type>(routes, request, resolved, services, [&resolved, &services, &options, &scanner_entry, &inbound, pending_frames, commit_upgrade = std::move(commit_upgrade)](auto& session) mutable {
+        return operation_type{
+            .resolved_ = resolved,
+            .websocket_endpoint_ = *resolved.route().endpoint().websocket(),
+            .services_ = services,
+            .options_ = options,
+            .scanner_entry_ = scanner_entry,
+            .inbound_ = inbound,
+            .pending_frames_ = pending_frames,
+            .commit_upgrade_ = commit_upgrade,
+            .session_ = session,
+        };
+    });
+}
+
+}  // namespace ruvia::detail

@@ -2,29 +2,22 @@
 
 #include <concepts>
 #include <functional>
-#include <memory>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
 
 #include "ruvia/http_error.h"
-#include "ruvia/http_response.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/middleware.h"
 #include "ruvia/rate_limiting.h"
-#include "ruvia/task.h"
-#include "ruvia/validation_issue.h"
 #include "ruvia/worker_services.h"
 
 namespace ruvia {
 
-class context;
-class upgraded_context;
-class websocket;
-class http_tunnel;
-
 namespace detail {
+
+class app_configuration;
 
 // One canonical spelling is shared by application, test_app and route_table.
 // router_impl receives the already-normalized registrations from the public
@@ -36,141 +29,6 @@ namespace detail {
 // silently shadow or duplicate the unscoped registration, which is the only
 // app-wide spelling.
 [[nodiscard]] std::string_view normalize_fallback_prefix(std::string_view prefix);
-[[nodiscard]] std::string join_route_group_path(std::string_view prefix, std::string_view path);
-[[nodiscard]] std::string_view require_extended_connect_protocol(std::string_view protocol);
-
-class router;
-class app_configuration;
-
-template <typename t_type>
-[[nodiscard]] const t_type& validated_model(const context& context_value);
-
-template <typename controller_type>
-class controller_registration_access;
-
-// One registered controller type: how a worker constructs and destroys its
-// instance, and how that instance declares its routes. Routes are declared
-// once, into the process route plan; every worker afterwards only constructs
-// instances.
-struct controller_registrar final {
-    void* (*create_)(){nullptr};
-    void (*destroy_)(void* controller) noexcept = nullptr;
-    void (*register_routes_)(void* controller, router&){nullptr};
-
-    [[nodiscard]] friend bool operator==(const controller_registrar&, const controller_registrar&) noexcept = default;
-};
-
-template <typename controller_type>
-[[nodiscard]] void* create_controller() {
-    return std::make_unique<controller_type>().release();
-}
-
-template <typename controller_type>
-void destroy_controller(void* controller_value) noexcept {
-    std::default_delete<controller_type>{}(static_cast<controller_type*>(controller_value));
-}
-
-// The one registrar a controller type contributes, shared by RUVIA_ROUTES_END
-// (process registry for application), router::controllers<...>() and
-// test_app::controllers<...>().
-template <typename controller_type>
-[[nodiscard]] controller_registrar controller_registrar_of() noexcept {
-    static_assert(std::is_final_v<controller_type>, "controller must be final");
-    static_assert(std::is_default_constructible_v<controller_type>, "controller must be default constructible");
-
-    return {.create_ = &create_controller<controller_type>, .destroy_ = &destroy_controller<controller_type>, .register_routes_ = &controller_registration_access<controller_type>::register_routes};
-}
-
-template <typename t_type>
-struct is_task_type : std::false_type {};
-template <typename t_type>
-struct is_task_type<task<t_type>> : std::true_type {};
-
-template <typename t_type>
-struct unwrapped_task final {
-    using type = t_type;
-    static constexpr bool is_task = false;
-};
-template <typename t_type>
-struct unwrapped_task<task<t_type>> final {
-    using type = t_type;
-    static constexpr bool is_task = true;
-};
-
-template <typename t_type>
-inline constexpr bool is_json_route_model =
-    (!std::is_void_v<t_type>) &&
-    (!std::same_as<std::remove_cvref_t<t_type>, http_response>) &&
-    (!is_task_type<std::remove_cvref_t<t_type>>::value) &&
-    json_serializable<std::remove_cvref_t<t_type>>;
-
-template <typename t_type>
-concept valid_http_handler_return =
-    std::same_as<t_type, task<void>> ||
-    std::same_as<t_type, void> ||
-    std::same_as<t_type, task<http_response>> ||
-    std::same_as<t_type, http_response> ||
-    (unwrapped_task<t_type>::is_task && is_json_route_model<typename unwrapped_task<t_type>::type>) ||
-    (!unwrapped_task<t_type>::is_task && is_json_route_model<t_type>);
-
-template <typename t_type>
-inline constexpr bool is_stream_http_return = std::same_as<t_type, task<void>> || std::same_as<t_type, void>;
-
-// Only route and enclosing group validators supply typed arguments. Each
-// middleware owns its validated value until its downstream task completes.
-template <typename... model_types>
-struct route_model_arguments final {
-    template <typename... inner_types>
-    constexpr auto operator+(route_model_arguments<inner_types...>) const noexcept {
-        return route_model_arguments<model_types..., inner_types...>{};
-    }
-
-    template <typename owner_type, typename result_type>
-    static auto signature(result_type (owner_type::*)(context&, const model_types&...)) -> result_type;
-    template <typename owner_type, typename result_type>
-    static auto signature(result_type (owner_type::*)(context&, const model_types&...) const) -> result_type;
-    template <typename owner_type, typename result_type>
-    static auto signature(result_type (owner_type::*)(context&, const model_types&...) &) -> result_type;
-    template <typename owner_type, typename result_type>
-    static auto signature(result_type (owner_type::*)(context&, const model_types&...) const&) -> result_type;
-
-    template <typename owner_type>
-    static void websocket_signature(task<void> (owner_type::*)(upgraded_context&, websocket&, const model_types&...));
-    template <typename owner_type>
-    static void websocket_signature(task<void> (owner_type::*)(upgraded_context&, websocket&, const model_types&...) const);
-    template <typename owner_type>
-    static void websocket_signature(task<void> (owner_type::*)(upgraded_context&, websocket&, const model_types&...) &);
-    template <typename owner_type>
-    static void websocket_signature(task<void> (owner_type::*)(upgraded_context&, websocket&, const model_types&...) const&);
-
-    template <typename owner_type>
-    static void tunnel_signature(task<void> (owner_type::*)(upgraded_context&, http_tunnel&, const model_types&...));
-    template <typename owner_type>
-    static void tunnel_signature(task<void> (owner_type::*)(upgraded_context&, http_tunnel&, const model_types&...) const);
-    template <typename owner_type>
-    static void tunnel_signature(task<void> (owner_type::*)(upgraded_context&, http_tunnel&, const model_types&...) &);
-    template <typename owner_type>
-    static void tunnel_signature(task<void> (owner_type::*)(upgraded_context&, http_tunnel&, const model_types&...) const&);
-
-    template <typename callback, typename... target_type>
-    static decltype(auto) invoke(callback&& fn, context& c, target_type&&... target) {
-        return std::invoke(std::forward<callback>(fn), std::forward<target_type>(target)..., c, validated_model<model_types>(c)...);
-    }
-};
-
-template <typename modifier_type>
-constexpr auto modifier_models(std::type_identity<modifier_type>) noexcept {
-    if constexpr (is_model_validator_modifier<modifier_type>) {
-        return route_model_arguments<typename std::remove_cvref_t<modifier_type>::ruvia_validation_body_type>{};
-    } else {
-        return route_model_arguments<>{};
-    }
-}
-
-template <route_modifier... modifier_types>
-constexpr auto route_models() noexcept {
-    return (route_model_arguments<>{} + ... + modifier_models(std::type_identity<modifier_types>{}));
-}
 
 }  // namespace detail
 

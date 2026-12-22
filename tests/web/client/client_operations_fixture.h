@@ -16,7 +16,7 @@ public:
     RUVIA_POST("/operation/held-upload", held_upload);
     RUVIA_POST("/operation/echo-upload", echo_upload);
     RUVIA_POST("/operation/late-head", late_head);
-    RUVIA_CONNECT("operation.test:443", echo_tunnel);
+    RUVIA_CONNECT("operation.test:443", echo_tunnel, {});
     RUVIA_ROUTES_END
 
     ruvia::task<void> stalled_body(ruvia::context& context) {

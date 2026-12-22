@@ -116,7 +116,7 @@ struct revoke_loaded_session final {
 class session_commit_routes final {
     RUVIA_ROUTES_BEGIN(session_commit_routes)
     RUVIA_GET("/mem-session/stream", stream, wire_session, revoke_loaded_session);
-    RUVIA_GET_WS("/mem-session/websocket", websocket, wire_session, revoke_loaded_session);
+    RUVIA_GET_WS("/mem-session/websocket", websocket, {}, wire_session, revoke_loaded_session);
     RUVIA_ROUTES_END
 
     ruvia::task<void> stream(ruvia::context& c) {

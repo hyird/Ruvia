@@ -47,11 +47,11 @@ const auto obs_ptr = std::make_shared<udp_obs>();
 
 class udp_tunnel_routes final {
     RUVIA_ROUTES_BEGIN(udp_tunnel_routes)
-    RUVIA_CONNECT_PROTOCOL("connect-udp", "/.well-known/masque/udp/target.test/53/", echo);
-    RUVIA_CONNECT_PROTOCOL("connect-udp", "/.well-known/masque/udp/retained-capsule.test/53/", retain_capsule);
-    RUVIA_CONNECT_PROTOCOL("connect-udp", "/.well-known/masque/udp/retained-datagram.test/53/", retain_datagram);
+    RUVIA_CONNECT_PROTOCOL("connect-udp", "/.well-known/masque/udp/target.test/53/", echo, {});
+    RUVIA_CONNECT_PROTOCOL("connect-udp", "/.well-known/masque/udp/retained-capsule.test/53/", retain_capsule, {});
+    RUVIA_CONNECT_PROTOCOL("connect-udp", "/.well-known/masque/udp/retained-datagram.test/53/", retain_datagram, {});
     RUVIA_GET("/udp-tunnel-retained", take_retained);
-    RUVIA_CONNECT_PROTOCOL("connect-udp", "/udp-tunnel/:host/:port", dynamic);
+    RUVIA_CONNECT_PROTOCOL("connect-udp", "/udp-tunnel/:host/:port", dynamic, {});
     RUVIA_GET("/udp-tunnel-sibling", sibling);
     RUVIA_ROUTES_END
 

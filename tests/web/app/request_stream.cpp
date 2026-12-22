@@ -585,7 +585,7 @@ TEST(Ruvia, request_stream_listeners_serve_every_protocol_beside_routes) {
         recorded_failures.clear();
     }
     abort_src_aborted = 0;
-    app.set_workers({.worker_count_ = 2}).set_server_config({.compression_ = ruvia::compression_config{}, .cors_ = ruvia::http_cors_policy_options{.allow_any_origin_ = true, .reflect_request_headers_ = true}}).set_listeners({sl, {.address_ = "127.0.0.1", .http_ = routes_ep.port()}}).set_blocking_pool({.thread_count_ = 2}).use_worker_state<runtime_state>().register_http_client({.base_url_ = reg_url}).use<marking_middleware>().on_error(&answer_error).clear_start_hooks().add_start_hook([] {
+    app.set_workers({.worker_count_ = 2}).set_server_config({.compression_ = ruvia::compression_config{}, .cors_ = ruvia::http_cors_policy_options{.allow_any_origin_ = true, .reflect_request_headers_ = true}}).set_listeners({sl, {.address_ = "127.0.0.1", .http_ = routes_ep.port()}}).set_blocking_pool({.thread_count_ = 2}).use_worker_state<runtime_state>().install(ruvia::use_http_client({.base_url_ = reg_url})).use<marking_middleware>().on_error(&answer_error).clear_start_hooks().add_start_hook([] {
         started_sem.release();
     }).set_callbacks({.request_stream_ = &serve, .connection_failure_ = &record_failure});
 

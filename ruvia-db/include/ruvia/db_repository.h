@@ -22,11 +22,11 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/db_entity.h"
 #include "ruvia/db_entity_codec.h"
-#include "ruvia/db_executor.h"
 #include "ruvia/db_expr.h"
 #include "ruvia/db_query.h"
 #include "ruvia/db_relations.h"
 #include "ruvia/db_result.h"
+#include "ruvia/db_statement_runner.h"
 #include "ruvia/entity_storage.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/task.h"
@@ -1134,7 +1134,7 @@ db_repository<entity_type> db_transaction::repository() & {
 }
 template <typename entity_type>
 db_repository<entity_type> db_transaction_operations::repository() const {
-    registration_.require_active();
+    (void)lock_state();
     return db_repository<entity_type>(db_statement_runner(*this));
 }
 

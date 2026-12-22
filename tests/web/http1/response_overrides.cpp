@@ -120,10 +120,10 @@ class response_policy_routes final {
     RUVIA_GET("/policy-head-read-after-write", head_read_after_write);
     RUVIA_GET("/policy-head-convert", stream, exception_converting_mw);
     RUVIA_GET("/policy-stream-fail-after-commit", stream_fail_after_commit, exception_converting_mw);
-    RUVIA_GET_WS("/policy-websocket", websocket);
-    RUVIA_CONNECT("policy-target.test:443", tunnel);
-    RUVIA_CONNECT("denied-target.test:443", tunnel, connect_denying_mw);
-    RUVIA_CONNECT("session-target.test:443", tunnel, (ruvia::http_tunnel_route_config{}), noop_session_mw, session_clearing_mw);
+    RUVIA_GET_WS("/policy-websocket", websocket, {});
+    RUVIA_CONNECT("policy-target.test:443", tunnel, {});
+    RUVIA_CONNECT("denied-target.test:443", tunnel, {}, connect_denying_mw);
+    RUVIA_CONNECT("session-target.test:443", tunnel, {}, noop_session_mw, session_clearing_mw);
     RUVIA_ROUTES_END
 
     ruvia::task<void> stream(ruvia::context& c) {

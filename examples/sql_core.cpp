@@ -21,7 +21,8 @@
 #include "ruvia/app.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/controller.h"
-#include "ruvia/db_executor.h"
+#include "ruvia/db_client.h"
+#include "ruvia/db_installer.h"
 #include "ruvia/db_migration.h"
 #ifdef RUVIA_ENABLE_POSTGRESQL
 #include "ruvia/db_pg_query.h"

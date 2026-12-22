@@ -34,8 +34,8 @@ class connection_close_routes final {
     RUVIA_ROUTES_BEGIN(connection_close_routes)
     RUVIA_GET("/close/item", item);
     RUVIA_POST("/close/large", large);
-    RUVIA_GET_WS("/close/ws", ws_close);
-    RUVIA_GET_WS("/close/ws-read", ws_read);
+    RUVIA_GET_WS("/close/ws", ws_close, {});
+    RUVIA_GET_WS("/close/ws-read", ws_read, {});
     RUVIA_ROUTES_END
 
     ruvia::task<ruvia::http_response> item(ruvia::context& c) {

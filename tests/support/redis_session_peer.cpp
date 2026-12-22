@@ -1,4 +1,4 @@
-#include "web/db/redis_session_peer.h"
+#include "db/redis_session_peer.h"
 
 #include <exception>
 #include <memory>
@@ -22,7 +22,7 @@
 #ifdef RUVIA_ENABLE_REDIS
 #include "ruvia/redis_executor.h"
 #endif
-#include "web/db/redis_peer.h"
+#include "db/redis_peer.h"
 
 namespace ruvia::test {
 

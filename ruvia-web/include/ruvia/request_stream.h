@@ -17,6 +17,7 @@
 
 namespace ruvia {
 
+class http_request;
 class lane_lease;
 class request_stream;
 class router;

@@ -36,7 +36,7 @@ class streaming_bounds_routes final {
     RUVIA_GET_WS("/idle-ws", echo_ws, idle_ws);
     const auto slow_ws = ruvia::websocket_route_config{.lifecycle_ = {.heartbeat_ = {.ping_interval_ = 50ms, .pong_timeout_ = 2s}, .message_completion_timeout_ = msg_timeout}};
     RUVIA_GET_WS("/slow-msg", echo_ws, slow_ws);
-    RUVIA_GET_WS("/budget-ws", echo_ws);
+    RUVIA_GET_WS("/budget-ws", echo_ws, {});
     RUVIA_ROUTES_END
 
     ruvia::task<void> echo_tunnel(ruvia::upgraded_context&, ruvia::http_tunnel& t) {
