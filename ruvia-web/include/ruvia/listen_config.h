@@ -23,9 +23,9 @@ using native_socket = int;
 
 // Already-bound sockets of one listen_config's services: listening TCP
 // sockets for http_ and https_, bound UDP sockets for http3_. On POSIX a
-// non-empty vector holds one socket per worker in worker order, the members
-// of one SO_REUSEPORT group; on Windows it holds the one socket the acceptor
-// thread owns. See listen_config::inherited_sockets_ and
+// non-empty vector holds one descriptor per worker in worker order. On
+// macOS the TCP descriptors can share an accept queue. On Windows the
+// vector holds the one socket the acceptor thread owns. See listen_config::inherited_sockets_ and
 // application::duplicate_listener_sockets().
 // When http_ and https_ name the same port there is one TCP socket group,
 // held only in https_; http_ must be empty for inheritance.
@@ -55,9 +55,9 @@ enum class listener_dispatch : std::uint8_t {
 // One bind address with optional HTTP, HTTPS and HTTP/3 service ports,
 // independent of the wire protocol. application validates and expands this
 // value atomically. An omitted port disables that service. auto_https_redirect_
-// targets the HTTPS service port. On POSIX every worker binds each enabled
-// service with SO_REUSEADDR and SO_REUSEPORT (platforms without SO_REUSEPORT
-// fail startup); on Windows the acceptor thread binds it exclusively
+// targets the HTTPS service port. POSIX listeners require SO_REUSEADDR and
+// SO_REUSEPORT. Workers bind independently except for TCP on macOS, where
+// they share an accept queue. On Windows the acceptor binds exclusively
 // (SO_EXCLUSIVEADDRUSE, see application_worker_config::worker_count_). inherited_sockets_
 // replaces either binding with sockets bound elsewhere.
 struct listen_config final {

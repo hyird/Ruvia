@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.28)
 
+if(CMAKE_HOST_APPLE AND POLICY CMP0156)
+    cmake_policy(SET CMP0156 NEW)
+endif()
 if(POLICY CMP0167)
     cmake_policy(SET CMP0167 NEW)
 endif()
@@ -152,8 +155,10 @@ if(RUVIA_BUILD_HTTP)
         else()
             message(FATAL_ERROR "nghttp3 did not provide a linkable library target")
         endif()
-        list(APPEND RUVIA_HTTP_DEPENDENCIES
-            ${_ruvia_nghttp3_target} ngtcp2::core)
+        # The Web crypto target also links the static QUIC core. Use the
+        # same target when available so Apple ld sees each archive once.
+        list(APPEND RUVIA_HTTP_DEPENDENCIES ${_ruvia_nghttp3_target}
+            "$<IF:$<TARGET_EXISTS:ngtcp2::ngtcp2_static>,ngtcp2::ngtcp2_static,ngtcp2::core>")
     endif()
 endif()
 if(RUVIA_BUILD_WEB)
@@ -175,6 +180,20 @@ if(RUVIA_BUILD_DB)
     set(RUVIA_DB_DEPENDENCIES)
     if(RUVIA_ENABLE_MARIADB)
         ruvia_find_package(DB unofficial-libmariadb CONFIG)
+        if(APPLE AND PROJECT_IS_TOP_LEVEL AND VCPKG_INSTALLED_DIR AND VCPKG_TARGET_TRIPLET)
+            # vcpkg's static MariaDB target repeats the same archives as
+            # absolute paths. Reuse the targets already resolved for HTTP/Web.
+            get_target_property(_ruvia_maria_links unofficial::libmariadb INTERFACE_LINK_LIBRARIES)
+            if(_ruvia_maria_links)
+                foreach(_ruvia_dir IN ITEMS lib debug/lib)
+                    set(_ruvia_libdir "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/${_ruvia_dir}")
+                    string(REPLACE "${_ruvia_libdir}/libz.a" "ZLIB::ZLIB" _ruvia_maria_links "${_ruvia_maria_links}")
+                    string(REPLACE "${_ruvia_libdir}/libssl.a" "OpenSSL::SSL" _ruvia_maria_links "${_ruvia_maria_links}")
+                    string(REPLACE "${_ruvia_libdir}/libcrypto.a" "OpenSSL::Crypto" _ruvia_maria_links "${_ruvia_maria_links}")
+                endforeach()
+                set_property(TARGET unofficial::libmariadb PROPERTY INTERFACE_LINK_LIBRARIES "${_ruvia_maria_links}")
+            endif()
+        endif()
         list(APPEND RUVIA_DB_DEPENDENCIES unofficial::libmariadb)
     endif()
     if(RUVIA_ENABLE_POSTGRESQL)

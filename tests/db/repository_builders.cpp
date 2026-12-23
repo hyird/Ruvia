@@ -1,7 +1,6 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <concepts>
@@ -13,7 +12,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -29,6 +27,7 @@
 #include "db/repository_test_support.h"
 #include "ruvia/db_query.h"
 #include "ruvia/db_repository.h"
+#include "ruvia/decimal_text.h"
 
 #ifdef RUVIA_ENABLE_POSTGRESQL
 namespace {
@@ -296,10 +295,7 @@ void check_repository_builders_sync(db_driver driver, db_client& client) {
         const auto open = st.sql().find('{'), close = st.sql().find('}', open);
         EXPECT_TRUE(open != std::string_view::npos && close != std::string_view::npos);
         if (open != std::string_view::npos && close != std::string_view::npos) {
-            long double dec{};
-            const auto end = st.sql().data() + close;
-            const auto res = std::from_chars(st.sql().data() + open + 1, end, dec);
-            EXPECT_TRUE(res.ec == std::errc{} && res.ptr == end && dec == v);
+            EXPECT_EQ(parse_finite_float<long double>(st.sql().substr(open + 1, close - open - 1)), v);
         }
     }
     numeric_array_entity good_ne;

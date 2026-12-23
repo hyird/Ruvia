@@ -55,7 +55,15 @@ else()
     if(NOT _ruvia_mimalloc_type STREQUAL "STATIC_LIBRARY")
         message(FATAL_ERROR "Ruvia non-Windows core requires a real mimalloc-static STATIC_LIBRARY")
     endif()
-    target_link_libraries(ruvia-core-allocator-mimalloc PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,mimalloc-static>")
+    if(APPLE)
+        # Mach-O runs initializers in link order. Place the allocator before
+        # application objects so it outlives their atexit handlers (OpenSSL).
+        target_link_libraries(ruvia-core-allocator-mimalloc PRIVATE "$<COMPILE_ONLY:mimalloc-static>")
+        target_link_options(ruvia-core-allocator-mimalloc INTERFACE "LINKER:-force_load,$<TARGET_FILE:mimalloc-static>")
+        set_property(TARGET ruvia-core-allocator-mimalloc APPEND PROPERTY INTERFACE_LINK_DEPENDS "$<TARGET_FILE:mimalloc-static>")
+    else()
+        target_link_libraries(ruvia-core-allocator-mimalloc PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,mimalloc-static>")
+    endif()
 endif()
 # Allocation reuse belongs to mimalloc alone: Asio's per-thread handler and
 # awaitable-frame caches would be a second cache layer over it. PUBLIC because

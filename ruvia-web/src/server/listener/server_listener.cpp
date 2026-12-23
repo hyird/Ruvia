@@ -292,6 +292,13 @@ void validate_run_listener(http_server_listener_definition& listener, listener_v
         throw std::invalid_argument("inherited listener sockets must number one per worker");
     }
 #endif
+#if defined(__APPLE__)
+    // Darwin's SO_REUSEPORT directs all TCP connections to the last binder.
+    // Each worker claims a descriptor for the same accept queue instead.
+    if (worker_count > 1 && !listener.inherited_sockets_) {
+        listener.inherited_sockets_ = std::make_shared<inherited_listener_sockets>(std::vector<native_socket>{}, std::vector<native_socket>{});
+    }
+#endif
     // One ticket key ring per TLS listener for this run, so TLS resumption
     // does not depend on which worker accepts the connection. Credentials
     // were loaded once by listen(); every worker installs them.

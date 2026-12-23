@@ -12,7 +12,7 @@
 #include <system_error>
 #include <utility>
 
-#if defined(__unix__)
+#if !defined(_WIN32)
 #include <fcntl.h>
 #if defined(__linux__)
 #include <sys/syscall.h>
@@ -30,7 +30,7 @@ namespace ruvia::detail {
 
 namespace {
 
-#if defined(__unix__)
+#if !defined(_WIN32)
 // Opens `relative` ('/'-separated, as an index records it) below `directory`
 // one component at a time, refusing a symlink, "." or ".." in any component.
 [[nodiscard]] native_file_descriptor open_native_file_beneath_by_components(int directory, std::string_view relative, std::error_code& ec) noexcept {
@@ -77,7 +77,7 @@ namespace {
 
 }  // namespace
 
-#if defined(__unix__)
+#if !defined(_WIN32)
 native_file_descriptor open_native_file_beneath(int directory, const http_native_path_char* relative, std::error_code& ec) noexcept {
 #if defined(__linux__) && defined(SYS_openat2)
     // The kernel ABI (include/uapi/linux/openat2.h) defined here so the build

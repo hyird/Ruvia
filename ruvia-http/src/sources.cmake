@@ -68,6 +68,10 @@ ruvia_sources(ruvia-http
     src/websocket/websocket_protocol.cpp
 )
 
+if(APPLE)
+    ruvia_sources(ruvia-http src/decimal_text_darwin.cpp)
+endif()
+
 if(RUVIA_ENABLE_HTTP2)
     ruvia_sources(ruvia-http
         src/http2/http2_connection.cpp

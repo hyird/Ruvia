@@ -167,7 +167,7 @@ struct static_root_state final {
     // Only directly servable files and directories with an index have slots.
     std::vector<std::size_t> path_slots_;
     std::size_t servable_count_{0};
-#if defined(__unix__)
+#if !defined(_WIN32)
     // An abandoned pool open retains the root fd, not the whole snapshot.
     std::shared_ptr<const native_file_descriptor> root_directory_;
     // The directory instance root_directory_ names; the index was built from

@@ -15,6 +15,10 @@
 #else
 #include <fcntl.h>
 #include <netinet/in.h>
+#if defined(__APPLE__)
+#include <netinet/tcp.h>
+#include <netinet/tcp_fsm.h>
+#endif
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -115,9 +119,20 @@ void close_native_socket(native_socket socket) noexcept {
 #endif
 }
 
+bool tcp_socket_listening(native_socket socket) noexcept {
+#if defined(__APPLE__)
+    // Darwin defines SO_ACCEPTCONN but getsockopt returns ENOPROTOOPT.
+    tcp_connection_info info{};
+    socklen_t length = sizeof(info);
+    return ::getsockopt(socket, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &length) == 0 && info.tcpi_state == TCPS_LISTEN;
+#else
+    return socket_option(socket, SO_ACCEPTCONN).value_or(0) != 0;
+#endif
+}
+
 void adopt_inherited_tcp_socket(native_socket socket, const asio::ip::tcp::endpoint& endpoint, const char* message, std::optional<bool> ipv6_only) {
     ensure_socket_kind(socket, SOCK_STREAM, IPPROTO_TCP, message);
-    if (socket_option(socket, SO_ACCEPTCONN).value_or(0) == 0 || !bound_to(socket, endpoint)) {
+    if (!tcp_socket_listening(socket) || !bound_to(socket, endpoint)) {
         throw std::invalid_argument(message);
     }
     ensure_ipv6_only(socket, endpoint.address().is_v6(), ipv6_only);

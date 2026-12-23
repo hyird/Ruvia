@@ -538,13 +538,13 @@ TEST(Ruvia, ocsp_stapling_selects_identity_and_replaces_certificate_status_pairs
     asio::io_context io;
     ruvia::test::tcp_port_reservation resv(io);
     const auto port = resv.endpoint().port();
-    const asio::ip::tcp::endpoint ep1(asio::ip::make_address("127.0.0.1"), port), ep2(asio::ip::make_address("127.0.0.2"), port);
-    const ruvia::listener_endpoint listener{.address_ = "0.0.0.0", .port_ = port};
+    const asio::ip::tcp::endpoint ep1(asio::ip::make_address("127.0.0.1"), port), ep2(asio::ip::make_address("::1"), port);
+    const ruvia::listener_endpoint listener{.address_ = "::", .port_ = port};
     const auto id_cfg = [](const issued_identity& id, std::vector<std::byte> ocsp = {}) {
         return ruvia::tls_identity_config{.certificate_chain_file_ = id.cert_file_, .private_key_file_ = id.key_file_, .ocsp_response_ = std::move(ocsp)};
     };
     const auto make_cfg = [&](bool ren) {
-        return ruvia::tls_config{.identities_ = ruvia::tls_fixed_identities{.primary_ = id_cfg(ren ? ren_primary : primary, sign_ocsp(ren ? ren_primary : primary, ren ? 11 : 1)), .sni_ = {{.host_ = "api.example.test", .identity_ = id_cfg(ren ? ren_exact : exact, sign_ocsp(ren ? ren_exact : exact, ren ? 12 : 2))}, {.host_ = "*.example.test", .identity_ = id_cfg(wildcard, sign_ocsp(wildcard, ren ? 13 : 3))}, {.host_ = "empty.example.test", .identity_ = id_cfg(exact)}}, .local_addresses_ = {{.address_ = "127.0.0.2", .identity_ = id_cfg(local, sign_ocsp(local, ren ? 14 : 4))}}}};
+        return ruvia::tls_config{.identities_ = ruvia::tls_fixed_identities{.primary_ = id_cfg(ren ? ren_primary : primary, sign_ocsp(ren ? ren_primary : primary, ren ? 11 : 1)), .sni_ = {{.host_ = "api.example.test", .identity_ = id_cfg(ren ? ren_exact : exact, sign_ocsp(ren ? ren_exact : exact, ren ? 12 : 2))}, {.host_ = "*.example.test", .identity_ = id_cfg(wildcard, sign_ocsp(wildcard, ren ? 13 : 3))}, {.host_ = "empty.example.test", .identity_ = id_cfg(exact)}}, .local_addresses_ = {{.address_ = "::1", .identity_ = id_cfg(local, sign_ocsp(local, ren ? 14 : 4))}}}};
     };
     ruvia::http_server_group srv(rt.loops_, [](const ruvia::worker_ref&) {
         return ruvia::http_server_callbacks{.request_stream_ = [](ruvia::request_stream& s) -> ruvia::task<void> {
@@ -555,7 +555,7 @@ TEST(Ruvia, ocsp_stapling_selects_identity_and_replaces_certificate_status_pairs
         }};
     });
     const auto original = make_cfg(false);
-    srv.append_listener({.address_ = "0.0.0.0", .https_ = port, .tls_ = original, .dispatch_ = ruvia::listener_dispatch::request_stream});
+    srv.append_listener({.address_ = "::", .ipv6_only_ = false, .https_ = port, .tls_ = original, .dispatch_ = ruvia::listener_dispatch::request_stream});
     caller.submit(srv.start(caller.worker())).take_value().take_value();
     auto retained = ocsp_connect(io, TLS1_3_VERSION, ep1, nullptr);
     const auto& orig_ids = std::get<ruvia::tls_fixed_identities>(original.identities_);

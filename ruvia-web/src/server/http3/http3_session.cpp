@@ -440,8 +440,7 @@ void http3_session::on_request_head(http_stream_request_head_event& event) {
     }
     // The connection validated the head; a malformed request never reaches
     // here (RFC 9114 §4.1.2).
-    auto resolution = resolve_multiplexed_stream_route(services_.routes_, endpoint_.session_config().request_stream_, event.method(), event.path(), event.authority(), event.protocol());
-    auto& stream = *streams_.try_emplace(stream_id, std::move(event), std::move(resolution), &inbound_buffers_).first;
+    auto& stream = *streams_.try_emplace(stream_id, std::move(event), services_.routes_, endpoint_.session_config().request_stream_, &inbound_buffers_).first;
     // An accepted stream ends the stream-less idle wait (awaiting_stream).
     set_inactivity_phase();
     const auto& head = stream.head();

@@ -242,7 +242,7 @@ void link_static_files(detail::static_root_state& state) {
 // POSIX opens beneath the retained root descriptor. Windows opens the
 // canonical native path and checks the resulting handle against the index.
 [[nodiscard]] detail::native_file_descriptor open_static_root_file([[maybe_unused]] const detail::static_root_state& state, const detail::static_root_entry& entry, std::error_code& ec) noexcept {
-#if defined(__unix__)
+#if !defined(_WIN32)
     return detail::open_native_file_beneath(state.root_directory_->get(), entry.relative_path_.c_str(), ec);
 #else
     return detail::open_native_file(entry.file_path_.c_str(), ec);
@@ -385,7 +385,7 @@ bool detail::static_root_access::same_snapshot(const static_root_snapshot& left,
     if (lhs.root_ != rhs.root_ || lhs.entries_.size() != rhs.entries_.size() || !std::ranges::equal(lhs.directories_, rhs.directories_, {}, directory_path, directory_path)) {
         return false;
     }
-#if defined(__unix__)
+#if !defined(_WIN32)
     if (lhs.root_identity_ != rhs.root_identity_) {
         return false;
     }
@@ -409,7 +409,7 @@ namespace {
     std::error_code ec;
     auto& state_value = *state;
     http_assign_native_path(state_value.root_, canonical_root);
-#if defined(__unix__)
+#if !defined(_WIN32)
     {
         auto root_directory = detail::open_native_directory(state_value.root_.c_str(), ec);
         if (ec) {
@@ -428,7 +428,7 @@ namespace {
     if (!config.index_file_.empty()) {
         state_value.directories_.emplace_back();
     }
-#if defined(__unix__)
+#if !defined(_WIN32)
     const auto relative_offset = state_value.root_.size() + (state_value.root_.ends_with('/') ? 0U : 1U);
 #endif
 
@@ -451,7 +451,7 @@ namespace {
         if (std::filesystem::is_symlink(status)) {
             continue;
         }
-#if defined(__unix__)
+#if !defined(_WIN32)
         // The iterator appends each component to the canonical root. Native
         // POSIX separators already match the byte-exact URL index.
         const auto relative = std::string_view(file_path.native()).substr(relative_offset);
@@ -494,7 +494,7 @@ namespace {
         // opens it: a directory swapped for a symlink after it was listed
         // fails the snapshot instead of indexing a file outside the root.
         detail::static_root_entry entry;
-#if defined(__unix__)
+#if !defined(_WIN32)
         entry.relative_path_ = relative;
 #else
         entry.relative_path_ = std::move(relative);
@@ -527,7 +527,7 @@ namespace {
     constexpr auto directory_path = &detail::static_root_directory::relative_path_;
     std::ranges::sort(state_value.directories_, {}, directory_path);
     state_value.directories_.erase(std::ranges::unique(state_value.directories_, {}, directory_path).begin(), state_value.directories_.end());
-#if defined(__unix__)
+#if !defined(_WIN32)
     // The walk resolved the root by path. Publish only when that path still
     // names the retained directory, so requests open entries in the indexed
     // directory rather than in one swapped in while the index was built.

@@ -11,6 +11,7 @@
 #include <optional>
 #include <vector>
 
+#include "atomic_snapshot.h"
 #include "file/static_root_index.h"
 #include "ruvia/static_root.h"
 #include "ruvia/stop_token.h"
@@ -36,7 +37,7 @@ struct document_root_config_storage final {
 };
 
 // Shared state backing both the public ruvia::static_root_publisher handle and
-// application's per-worker document-root publisher. Supports lock-free
+// application's per-worker document-root publisher. Supports atomic
 // snapshot() reads, monotonic try_publish(), synchronous/async singleflight
 // refresh, periodic refresh, and optional per-worker mailbox fan-out.
 class standalone_document_root_publisher_state final {
@@ -101,7 +102,7 @@ private:
     std::optional<timeout_duration> interval_;
     static_root_precompression_options precompression_;
     static_root_resident_options resident_;
-    std::atomic<document_root_snapshot> current_;
+    atomic_snapshot<static_root_snapshot> current_;
     std::vector<mailbox> mailboxes_;
     std::size_t registered_workers_{0};
     std::mutex publish_mutex_;

@@ -24,6 +24,47 @@ namespace detail {
 template <typename t_type>
 concept parsed_integer = std::integral<t_type> && !std::same_as<std::remove_cv_t<t_type>, bool> && !std::same_as<std::remove_cv_t<t_type>, char> && !std::same_as<std::remove_cv_t<t_type>, wchar_t> && !std::same_as<std::remove_cv_t<t_type>, char8_t> && !std::same_as<std::remove_cv_t<t_type>, char16_t> && !std::same_as<std::remove_cv_t<t_type>, char32_t>;
 
+#if defined(__APPLE__)
+template <std::floating_point number_type>
+[[nodiscard]] std::errc parse_darwin_decimal(std::string_view text, number_type& value) noexcept;
+#endif
+
+// Only a complete decimal can be out of range. A suffix always makes the
+// input invalid, including when its numeric prefix overflows.
+template <typename number_type>
+    requires(parsed_integer<number_type> || std::floating_point<number_type>)
+[[nodiscard]] std::errc parse_decimal_value(std::string_view text, number_type& value) noexcept {
+    if (text.empty()) {
+        return std::errc::invalid_argument;
+    }
+    // Apple Silicon uses binary64 for long double, but libc++ only provides
+    // floating-point from_chars overloads for float and double.
+    using limits = std::numeric_limits<number_type>;
+    using double_limits = std::numeric_limits<double>;
+    constexpr bool same_as_double = std::same_as<number_type, long double> && limits::digits == double_limits::digits && limits::min_exponent == double_limits::min_exponent && limits::max_exponent == double_limits::max_exponent;
+    std::conditional_t<same_as_double, double, number_type> parsed{};
+    const auto* last = text.data() + text.size();
+#if defined(__APPLE__)
+    // Availability depends on both the SDK and the deployment target.
+    if constexpr (!requires { std::from_chars(text.data(), last, parsed); }) {
+        return parse_darwin_decimal(text, value);
+    } else
+#endif
+    {
+        const auto [end, error] = std::from_chars(text.data(), last, parsed);
+        if (end != last || error != std::errc{}) {
+            return end == last ? error : std::errc::invalid_argument;
+        }
+        if constexpr (std::floating_point<number_type>) {
+            if (!std::isfinite(parsed)) {
+                return std::errc::invalid_argument;
+            }
+        }
+        value = parsed;
+        return {};
+    }
+}
+
 // Writes exactly the requested number of low decimal digits, including leading zeros.
 inline void write_padded_decimal(std::span<char> output, std::uint64_t value) noexcept {
     for (auto i = output.size(); i != 0; --i) {
@@ -39,11 +80,11 @@ inline void write_padded_decimal(std::span<char> output, std::uint64_t value) no
 // exactly 1*DIGIT.
 template <detail::parsed_integer t_type>
 [[nodiscard]] constexpr std::optional<t_type> parse_integer(std::string_view text) noexcept {
-    if (text.empty()) {
-        return std::nullopt;
-    }
     using value_type = std::remove_cv_t<t_type>;
     if (std::is_constant_evaluated()) {
+        if (text.empty()) {
+            return std::nullopt;
+        }
         // Integer from_chars is not constexpr in C++20. Accumulate the
         // magnitude so the most negative signed value never needs negating.
         const bool negative = std::is_signed_v<value_type> && text.front() == '-';
@@ -69,9 +110,7 @@ template <detail::parsed_integer t_type>
         return static_cast<value_type>(negative ? magnitude_type{0} - magnitude : magnitude);
     }
     value_type value{};
-    const auto* last = text.data() + text.size();
-    const auto [end, error] = std::from_chars(text.data(), last, value, 10);
-    if (error != std::errc{} || end != last) {
+    if (detail::parse_decimal_value(text, value) != std::errc{}) {
         return std::nullopt;
     }
     return value;
@@ -81,13 +120,8 @@ template <detail::parsed_integer t_type>
 template <std::floating_point number_type>
     requires std::same_as<number_type, std::remove_cv_t<number_type>>
 [[nodiscard]] std::optional<number_type> parse_finite_float(std::string_view text) noexcept {
-    if (text.empty()) {
-        return std::nullopt;
-    }
     number_type value{};
-    const auto* last = text.data() + text.size();
-    const auto [end, error] = std::from_chars(text.data(), last, value, std::chars_format::general);
-    if (error != std::errc{} || end != last || !std::isfinite(value)) {
+    if (detail::parse_decimal_value(text, value) != std::errc{}) {
         return std::nullopt;
     }
     return value;

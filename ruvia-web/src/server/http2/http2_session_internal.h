@@ -370,7 +370,7 @@ public:
 
 private:
     void reset_event_stream(http_stream_id stream_id, http2_error_code error) noexcept;
-    [[nodiscard]] http2_sans_io_stream_runtime* resolve_stream_route(const http_stream_request_head_event& message_head);
+    [[nodiscard]] http2_sans_io_stream_runtime* resolve_stream_route(http_stream_request_head_event&& message_head);
     void on_message_head(http_stream_request_head_event& message_head);
     void on_body_chunk(http_stream_data_event& body_chunk);
     void on_tunnel_data(http_stream_data_event& tunnel_data);

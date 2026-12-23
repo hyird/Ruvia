@@ -25,7 +25,7 @@
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
 
-#if defined(__unix__)
+#if defined(__unix__) || defined(__APPLE__)
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -85,7 +85,7 @@ inline constexpr std::uint64_t windows_file_time_ticks_per_second = UINT64_C(100
     return static_cast<std::time_t>((ticks - windows_to_unix_epoch100ns) / windows_file_time_ticks_per_second);
 }
 
-#if defined(__unix__)
+#if !defined(_WIN32)
 using native_file_type = int;
 
 class native_file_descriptor final {
@@ -148,14 +148,17 @@ private:
         ec = std::make_error_code(std::errc::not_supported);
         return {};
     }
-    const auto modified_seconds = status.st_mtim.tv_sec;
-    const auto modified_nanoseconds = status.st_mtim.tv_nsec;
-    const auto changed_seconds = status.st_ctim.tv_sec;
-    const auto changed_nanoseconds = status.st_ctim.tv_nsec;
-    const auto modified_token = static_cast<std::uint64_t>(modified_seconds) * UINT64_C(1000000000) + static_cast<std::uint64_t>(modified_nanoseconds);
-    const std::array<std::uint64_t, 4> words{static_cast<std::uint64_t>(status.st_dev), static_cast<std::uint64_t>(status.st_ino), static_cast<std::uint64_t>(changed_seconds), static_cast<std::uint64_t>(changed_nanoseconds)};
+#if defined(__APPLE__)
+    const auto modified = status.st_mtimespec;
+    const auto changed = status.st_ctimespec;
+#else
+    const auto modified = status.st_mtim;
+    const auto changed = status.st_ctim;
+#endif
+    const auto modified_token = static_cast<std::uint64_t>(modified.tv_sec) * UINT64_C(1000000000) + static_cast<std::uint64_t>(modified.tv_nsec);
+    const std::array<std::uint64_t, 4> words{static_cast<std::uint64_t>(status.st_dev), static_cast<std::uint64_t>(status.st_ino), static_cast<std::uint64_t>(changed.tv_sec), static_cast<std::uint64_t>(changed.tv_nsec)};
     ec = {};
-    return response_file_snapshot{http_response_file_identity::checked(words, modified_token), static_cast<std::uint64_t>(status.st_size), modified_token, static_cast<std::time_t>(modified_seconds)};
+    return response_file_snapshot{http_response_file_identity::checked(words, modified_token), static_cast<std::uint64_t>(status.st_size), modified_token, static_cast<std::time_t>(modified.tv_sec)};
 }
 
 // O_NONBLOCK keeps a FIFO (or another special file swapped in for a regular

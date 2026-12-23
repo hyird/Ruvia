@@ -109,8 +109,8 @@ struct listener_socket_duplicates final {
 // Worker-local listeners, connection resources and session assembly. The
 // surrounding runtime owns lifecycle phases and the scope joining every task.
 // Admission runs open -> stop, and stopping closes every connection at once:
-// there is no drain. On POSIX each worker binds every TCP listener with
-// SO_REUSEPORT and accepts on its own event loop; on Windows the
+// there is no drain. POSIX workers accept on their own event loops with
+// separate listeners or a shared accept queue on macOS. On Windows the
 // application's acceptor accepts and hands each socket over (adopt_socket).
 // A TLS listener with an HTTP/3 service also gets a QUIC endpoint
 // (http3_endpoint), which admits and stops the same way.
@@ -224,7 +224,7 @@ private:
 #endif
 #if !defined(_WIN32)
         asio::ip::tcp::acceptor socket_;
-        // Until preparation claimed this worker's sockets.
+        // Also coordinates accepts on the shared Darwin queue.
         std::shared_ptr<inherited_listener_sockets> inherited_;
         // A removal's, until the accept loop exited.
         std::shared_ptr<void> removal_receipt_;

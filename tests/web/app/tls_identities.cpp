@@ -295,23 +295,24 @@ std::shared_ptr<const ruvia::tls_certificate_selector> retiring_selector(ruvia::
 }
 
 TEST(Ruvia, https_selects_identity_by_exact_and_wildcard_sni_then_local_address) {
-    const ruvia::test::tls_identity primary("primary", "DNS:localhost,IP:127.0.0.1"), exact("exact", "DNS:api.example.test"), wildcard("wildcard", "DNS:*.example.test"), local("local", "IP:127.0.0.2");
+    const ruvia::test::tls_identity primary("primary", "DNS:localhost,IP:127.0.0.1"), exact("exact", "DNS:api.example.test"), wildcard("wildcard", "DNS:*.example.test"), local("local", "IP:::1");
     asio::io_context io;
     ruvia::test::tcp_port_reservation res(io);
     const auto port = res.endpoint().port();
-    const asio::ip::tcp::endpoint first(asio::ip::make_address("127.0.0.1"), port), second(asio::ip::make_address("127.0.0.2"), port);
+    const asio::ip::tcp::endpoint first(asio::ip::make_address("127.0.0.1"), port), second(asio::ip::make_address("::1"), port);
 
     worker_pool_fixture rt(2, 1, 64);
     ruvia::http_server_group group(rt.loops_, [](const ruvia::worker_ref& w) {
         return make_hello_router_callbacks(w);
     });
     group.set_listeners({{
-        .address_ = "0.0.0.0",
+        .address_ = "::",
+        .ipv6_only_ = false,
         .https_ = port,
         .tls_ = {.identities_ = ruvia::tls_fixed_identities{
                      .primary_ = pem_id(primary),
                      .sni_ = {{.host_ = "*.example.test", .identity_ = pem_id(wildcard)}, {.host_ = "api.example.test", .identity_ = file_id(exact)}},
-                     .local_addresses_ = {{.address_ = "127.0.0.2", .identity_ = file_id(local)}},
+                     .local_addresses_ = {{.address_ = "::1", .identity_ = file_id(local)}},
                  }},
     }});
     rt.call0(group.start(rt.w0()));
@@ -334,7 +335,7 @@ TEST(Ruvia, https_selects_identity_by_exact_and_wildcard_sni_then_local_address)
         const char* sni_;
         std::string_view host_, status_;
     };
-    for (const auto& hc : std::array{host_case{&first, "www.example.test", "www.example.test", "HTTP/1.1 200 "}, host_case{&first, "www.example.test", "localhost", "HTTP/1.1 421 "}, host_case{&second, nullptr, "127.0.0.2", "HTTP/1.1 200 "}, host_case{&second, nullptr, "localhost", "HTTP/1.1 421 "}, host_case{&first, nullptr, "localhost", "HTTP/1.1 200 "}}) {
+    for (const auto& hc : std::array{host_case{&first, "www.example.test", "www.example.test", "HTTP/1.1 200 "}, host_case{&first, "www.example.test", "localhost", "HTTP/1.1 421 "}, host_case{&second, nullptr, "[::1]", "HTTP/1.1 200 "}, host_case{&second, nullptr, "localhost", "HTTP/1.1 421 "}, host_case{&first, nullptr, "localhost", "HTTP/1.1 200 "}}) {
         EXPECT_TRUE(https_response(io, client, *hc.ep_, hc.sni_, hc.host_).starts_with(hc.status_));
     }
     rt.call0(group.shutdown(rt.w0()));

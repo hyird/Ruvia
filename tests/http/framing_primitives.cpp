@@ -133,7 +133,8 @@ TEST(RuviaHttpPrimitives, field_predicates_and_borrowed_view_primitives) {
     const auto reject = [](ruvia::http_upgrade_protocol&) noexcept {
         return field_predicate_result<false>{false};
     };
-    static_assert(!noexcept(ruvia::http_find_header_token("h2", overloaded)) && !noexcept(protocols.parse_field("h2", role, overloaded)) && !noexcept(ruvia::http_find_header_token("h2", throwing)) && !noexcept(protocols.parse_field("h2", role, throwing)) && noexcept(ruvia::http_find_header_token("h2", match)) && noexcept(protocols.parse_field("h2", role, reject)));
+    constexpr std::string_view field = "h2";
+    static_assert(!noexcept(ruvia::http_find_header_token(field, overloaded)) && !noexcept(protocols.parse_field(field, role, overloaded)) && !noexcept(ruvia::http_find_header_token(field, throwing)) && !noexcept(protocols.parse_field(field, role, throwing)) && noexcept(ruvia::http_find_header_token(field, match)) && noexcept(protocols.parse_field(field, role, reject)));
     EXPECT_THROW((void)ruvia::http_find_header_token("h2", overloaded), std::runtime_error);
     EXPECT_THROW((void)protocols.parse_field("h2", role, overloaded), std::runtime_error);
     EXPECT_THROW((void)ruvia::http_find_header_token("h2", throwing), std::runtime_error);
@@ -321,6 +322,16 @@ TEST(RuviaHttpPrimitives, http3_expectation_gate_and_quic_packet_primitives) {
     EXPECT_TRUE(longer.status_ == ruvia::quic_packet_version_status::version_negotiation && longer.dcid_.size() == 24U && sr_len > 20U && sr_len <= 48U && std::ranges::equal(ruvia::byte_view(sr_buf).subspan(sr_len - token.size(), token.size()), token));
 }
 #endif
+
+TEST(RuviaHttpPrimitives, finite_decimal_parsing_preserves_long_double_range_and_rejects_suffixes) {
+    EXPECT_EQ(ruvia::parse_finite_float<long double>("-1.25e1"), -12.5L);
+    EXPECT_EQ(ruvia::parse_finite_float<long double>("1.0000000000000002220446049250313080847263336181640625"), 1.0L + 0x1p-52L);
+    EXPECT_EQ(ruvia::parse_finite_float<long double>("1" + std::string(20000, '0') + "e-20000"), 1.0L);
+    EXPECT_EQ(ruvia::parse_finite_float<double>("1.00000000000000011102230246251565404236316680908203125" + std::string(2000, '0') + "1"), 1.0 + 0x1p-52);
+    for (const auto text : {"", "+1", " 1", "1e9999", "1e-9999", "1.2x", "inf", "nan"}) {
+        EXPECT_FALSE(ruvia::parse_finite_float<long double>(text)) << text;
+    }
+}
 
 TEST(RuviaHttpPrimitives, scan_utf8_sequence_and_decimal_size_boundaries) {
     static_assert(ruvia::scan_utf8_sequence("abc", 0).length_ == 1U && ruvia::scan_utf8_sequence("abc", 0).well_formed_ && ruvia::scan_utf8_sequence("\xE4\xB8\xAD", 0).length_ == 3U && ruvia::scan_utf8_sequence("\xE4\xB8\xAD", 0).well_formed_ && ruvia::scan_utf8_sequence("\x80", 0).length_ == 1U && !ruvia::scan_utf8_sequence("\x80", 0).well_formed_);

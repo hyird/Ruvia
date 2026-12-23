@@ -802,23 +802,23 @@ TEST(Ruvia, http_client_dns_snapshot_refresh_concurrency_resolve_and_off_worker_
     {
         decltype(auto) io = ruvia::test::new_test_io_context();
         auto att = ruvia::event_loop_attachment(io, {.blocking_pool_ = &lookups});
-        routing_peer peer(io, nullptr, "0.0.0.0");
+        routing_peer peer(io, nullptr), moved_peer(io, nullptr);
         const auto base_url = make_url(peer.port(), false, "localhost");
         const std::array cfgs{
             ruvia::http_client_config{.alias_ = "first", .base_url_ = base_url, .dns_refresh_interval_ = 25ms, .request_timeout_ = 5s},
             ruvia::http_client_config{.alias_ = "second", .base_url_ = base_url, .dns_refresh_interval_ = 25ms, .request_timeout_ = 5s},
         };
-        run_clients(att, {&peer}, cfgs, {.max_concurrent_dns_refreshes_ = 1}, [&](ruvia::http_client& client, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        run_clients(att, {&peer, &moved_peer}, cfgs, {.max_concurrent_dns_refreshes_ = 1}, [&](ruvia::http_client& client, const ruvia::worker_ref& worker) -> ruvia::task<void> {
             auto f = client.executor("first"), s = client.executor("second");
             EXPECT_THROW((void)f.resolve_dns("host:80"), std::invalid_argument);
             EXPECT_THROW((void)ruvia::resolve_dns(worker, "bad..name"), std::invalid_argument);
             (void)co_await ruvia::sleep_for(worker, 100ms);
             EXPECT_EQ(f.stats().dns_refreshes_, 0U);
 
-            const std::array moved{ruvia::http_client_endpoint_address("127.0.0.2", peer.port())};
+            const std::array moved{ruvia::http_client_endpoint_address("127.0.0.1", moved_peer.port())};
             f.update_dns(moved);
             auto r1 = unwrap_client(co_await f.get("/first").send());
-            EXPECT_EQ(r1.connection_info().remote_.address().to_string(), "127.0.0.2");
+            EXPECT_EQ(r1.connection_info().remote_.port(), moved_peer.port());
             (void)unwrap_client(co_await r1.bytes());
             // Non-destructive resolve does not retire active connection.
             const auto resolved = unwrap_client(co_await f.resolve_dns());
@@ -827,10 +827,10 @@ TEST(Ruvia, http_client_dns_snapshot_refresh_concurrency_resolve_and_off_worker_
             EXPECT_EQ(unwrap_client(co_await ruvia::resolve_dns(att.loop(), "127.0.0.1")).size(), 1U);
 
             // Periodic refresh retires moved connection.
-            for (int i = 0; i != 400 && !peer.connections_[0].closed_; ++i) {
+            for (int i = 0; i != 400 && !moved_peer.connections_[0].closed_; ++i) {
                 (void)co_await ruvia::sleep_for(worker, 5ms);
             }
-            EXPECT_TRUE(peer.connections_[0].closed_);
+            EXPECT_TRUE(moved_peer.connections_[0].closed_);
 
             auto r2 = unwrap_client(co_await s.get("/b").send());
             (void)unwrap_client(co_await r2.bytes());

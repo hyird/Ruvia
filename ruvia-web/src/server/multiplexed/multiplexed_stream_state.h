@@ -410,8 +410,9 @@ public:
         return response_committed_;
     }
 
-    // Once per stream: false when its route was already selected.
-    [[nodiscard]] bool select_route(route_resolution resolution) noexcept;
+    // Route captures borrow the stream's final head. Even a short path may
+    // change address when its string moves into the stream.
+    [[nodiscard]] bool select_route(const route_table& routes, bool request_stream, const http_stream_request_head_event& head) noexcept;
     [[nodiscard]] bool route_selected() const noexcept {
         return route_selected_;
     }
@@ -553,9 +554,6 @@ private:
     std::size_t max_slots_;
     std::size_t active_{0};
 };
-
-// `request_stream`: the connection's listener is a request stream one.
-[[nodiscard]] route_resolution resolve_multiplexed_stream_route(const route_table& routes, bool request_stream, std::string_view method_token, std::string_view target_path, std::string_view authority, std::string_view protocol) noexcept;
 
 [[nodiscard]] bool finish_multiplexed_advertisement_submit(http_submit_status status, const char* invalid_message, function_ref<void() noexcept> notify);
 

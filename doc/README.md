@@ -54,6 +54,8 @@
 
 依赖使用当前 vcpkg 端口；Core 要求 mimalloc 3.5+，HTTP 公开依赖 `tl-expected`（`tl::expected`），HTTP/3 要求 ngtcp2 1.26.0+ 与 nghttp3 1.18.0+。非 Windows 静态 mimalloc 必须启用 `override`，不得叠加其他全局分配器替换。
 
+macOS 顶层构建使用仓库的 `arm64-osx` 或 `x64-osx` triplet。作为子项目接入时，请将 `cmake/triplets` 加入宿主的 `VCPKG_OVERLAY_TRIPLETS`，以便 Brotli 编码器在内存分配失败时返回错误。Apple Clang 构建使用 libc++ 和系统自带的浮点转换函数。
+
 ### 2.2 在下游 CMake 项目中使用
 
 安装 Ruvia：
@@ -61,7 +63,7 @@
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
     -DRUVIA_ENABLE_POSTGRESQL=ON -DRUVIA_ENABLE_REDIS=ON
-cmake --build build --config Release -j$(nproc)
+cmake --build build --config Release --parallel
 cmake --install build --config Release --prefix /path/to/install
 ```
 

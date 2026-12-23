@@ -1,9 +1,7 @@
 #pragma once
 
 #include <array>
-#include <charconv>
 #include <chrono>
-#include <cmath>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -24,6 +22,7 @@
 
 #include "ruvia/byte_view.h"
 #include "ruvia/checked_integer.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/fixed_string.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/model_scalars.h"
@@ -207,18 +206,8 @@ template <text_scalar t_type>
         return tl::unexpected(text_scalar_parse_error::invalid_format);
     } else {
         t_type converted{};
-        const auto* const last = text.data() + text.size();
-        const auto [end, error] = std::from_chars(text.data(), last, converted);
-        if (error == std::errc::result_out_of_range && end == last) {
-            return tl::unexpected(text_scalar_parse_error::out_of_range);
-        }
-        if (error != std::errc{} || end != last) {
-            return tl::unexpected(text_scalar_parse_error::invalid_format);
-        }
-        if constexpr (std::is_floating_point_v<t_type>) {
-            if (!std::isfinite(converted)) {
-                return tl::unexpected(text_scalar_parse_error::invalid_format);
-            }
+        if (const auto error = parse_decimal_value(text, converted); error != std::errc{}) {
+            return tl::unexpected(error == std::errc::result_out_of_range ? text_scalar_parse_error::out_of_range : text_scalar_parse_error::invalid_format);
         }
         return result_type(tl::in_place, converted);
     }

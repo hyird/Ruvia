@@ -304,18 +304,16 @@ std::string event_req(std::string_view mode) {
     return "GET /disconnect/events?mode=" + std::string(mode) + " HTTP/1.1\r\nHost: localhost\r\n\r\n";
 }
 
-std::size_t fd_count() {
 #ifdef __linux__
+std::size_t fd_count() {
     std::error_code ec;
     std::size_t n = 0;
     for (std::filesystem::directory_iterator it("/proc/self/fd", ec), end; !ec && it != end; it.increment(ec)) {
         ++n;
     }
     return n;
-#else
-    return 0;
-#endif
 }
+#endif
 
 }  // namespace
 

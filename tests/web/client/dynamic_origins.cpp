@@ -925,6 +925,10 @@ TEST(Ruvia, http_client_fast_address_failure_advances_before_regular_stagger) {
                 std::error_code ec;
                 unavailable.bind(loopback_ep(f, listening.local_endpoint().port()), ec);
                 if (!ec) {
+#if defined(__APPLE__)
+                    // Darwin drops SYNs for a bound, non-listening socket.
+                    unavailable.close();
+#endif
                     break;
                 }
                 std::error_code ignored;

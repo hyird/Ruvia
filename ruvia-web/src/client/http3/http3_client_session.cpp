@@ -839,14 +839,10 @@ void http3_client_connection::session::send_close_packet() noexcept {
     try {
         const auto close_result = quic_->next_datagram(std::span(close_packet_bytes_), http3_quic_now());
         if (close_result.status_ == http3_quic_status::accepted && close_result.written_bytes_ != 0) {
-            if (close_result.path_.remote_.port().value() != 0) {
-                const auto remote = to_asio_udp_endpoint(close_result.path_.remote_);
+            if (to_asio_udp_endpoint(close_result.path_.remote_) == remote_) {
                 const auto payload = std::span(close_packet_bytes_.data(), close_result.written_bytes_);
                 std::error_code error;
-                (void)socket_->send_to(asio::buffer(payload), remote, 0, error);
-                if (error) {
-                    (void)socket_->send(asio::buffer(payload), 0, error);
-                }
+                (void)socket_->send(asio::buffer(payload), 0, error);
             }
         }
     } catch (...) {
@@ -916,10 +912,11 @@ task<void> http3_client_connection::session::write_packets() {
                 if (result.status_ == http3_quic_status::would_block) {
                     break;
                 }
-                if (result.path_.remote_.port().value() == 0) {
+                // Both sockets are connected to this peer, including during
+                // local migration. Darwin rejects sendto on a connected socket.
+                if (to_asio_udp_endpoint(result.path_.remote_) != remote_) {
                     throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid QUIC output path");
                 }
-                const auto remote = to_asio_udp_endpoint(result.path_.remote_);
                 auto* output = socket_.get();
                 if (old_local_.port() != 0 && to_asio_udp_endpoint(result.path_.local_) == old_local_) {
                     if (!old_socket_ || !old_socket_->is_open()) {
@@ -931,7 +928,7 @@ task<void> http3_client_connection::session::write_packets() {
                 sending_socket_ = output;
                 const auto payload = std::span(packet_bytes_.data(), result.written_bytes_);
                 const auto sent = co_await async_asio<std::size_t>([&](auto handler) {
-                    output->async_send_to(asio::buffer(payload), remote, std::move(handler));
+                    output->async_send(asio::buffer(payload), std::move(handler));
                 });
                 sending_socket_ = nullptr;
                 packet_pending_ = false;

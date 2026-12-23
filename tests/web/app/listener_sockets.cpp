@@ -7,6 +7,10 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#if defined(__APPLE__)
+#include <netinet/tcp.h>
+#include <netinet/tcp_fsm.h>
+#endif
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -356,9 +360,15 @@ bool close_on_exec(int fd) {
     return f != -1 && (f & FD_CLOEXEC) != 0;
 }
 bool listening(int fd) {
+#if defined(__APPLE__)
+    tcp_connection_info info{};
+    socklen_t n = sizeof(info);
+    return ::getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &n) == 0 && info.tcpi_state == TCPS_LISTEN;
+#else
     int v = 0;
     socklen_t n = sizeof(v);
     return ::getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &v, &n) == 0 && v != 0;
+#endif
 }
 std::uint16_t local_port(int fd) {
     sockaddr_in a{};

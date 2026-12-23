@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -31,6 +30,7 @@
 #include <openssl/params.h>
 #include <openssl/ssl.h>
 
+#include "atomic_snapshot.h"
 #include "host/runtime_control.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/asio_ip_endpoint.h"
@@ -78,12 +78,12 @@ void require_accepting_caller(const worker_ref& caller) {
 
 struct tls_certificate_store::state final {
     detail::runtime_control_gate writer_;
-    std::atomic<std::shared_ptr<const detail::tls_certificate_snapshot>> snapshot_{std::make_shared<const detail::tls_certificate_snapshot>()};
+    detail::atomic_snapshot<detail::tls_certificate_snapshot> snapshot_{std::make_shared<const detail::tls_certificate_snapshot>()};
 
     [[nodiscard]] static task<void> insert_or_assign(std::shared_ptr<state> owner, worker_ref caller, tls_certificate_id id, owned_identity_pointer identity) {
         const auto lease = co_await owner->writer_.acquire(caller);
         require_accepting_caller(caller);
-        auto prepared = co_await run_blocking_joined(caller, [current = owner->snapshot_.load(std::memory_order_acquire), id, identity = std::move(identity)]() mutable {
+        auto prepared = co_await run_blocking_joined(caller, [current = owner->snapshot_.load(), id, identity = std::move(identity)]() mutable {
             auto certificate = std::make_shared<const tls_certificate>(detail::load_server_tls_certificate(identity->value_));
             identity.reset();
             auto next = std::make_shared<detail::tls_certificate_snapshot>(*current);
@@ -92,13 +92,13 @@ struct tls_certificate_store::state final {
         });
         auto next = std::move(prepared).take_value();
         require_accepting_caller(caller);
-        owner->snapshot_.store(std::move(next), std::memory_order_release);
+        owner->snapshot_.store(std::move(next));
     }
 
     [[nodiscard]] static task<bool> erase(std::shared_ptr<state> owner, worker_ref caller, tls_certificate_id id) {
         const auto lease = co_await owner->writer_.acquire(caller);
         require_accepting_caller(caller);
-        auto current = owner->snapshot_.load(std::memory_order_acquire);
+        auto current = owner->snapshot_.load();
         if (!current->contains(id)) {
             co_return false;
         }
@@ -111,7 +111,7 @@ struct tls_certificate_store::state final {
         });
         auto next = std::move(prepared).take_value();
         require_accepting_caller(caller);
-        owner->snapshot_.store(std::move(next), std::memory_order_release);
+        owner->snapshot_.store(std::move(next));
         co_return true;
     }
 };
@@ -144,11 +144,11 @@ task<bool> tls_certificate_store::erase(worker_ref caller, tls_certificate_id id
 }
 
 bool tls_certificate_store::contains(tls_certificate_id id) const noexcept {
-    return state_->snapshot_.load(std::memory_order_acquire)->contains(id);
+    return state_->snapshot_.load()->contains(id);
 }
 
 std::size_t tls_certificate_store::size() const noexcept {
-    return state_->snapshot_.load(std::memory_order_acquire)->size();
+    return state_->snapshot_.load()->size();
 }
 
 bool tls_certificate_selection::offers_signature_algorithm(std::uint16_t algorithm) const noexcept {
@@ -156,7 +156,7 @@ bool tls_certificate_selection::offers_signature_algorithm(std::uint16_t algorit
 }
 
 std::shared_ptr<const detail::tls_certificate_snapshot> detail::tls_certificate_store_access::snapshot(const tls_certificate_store& store) noexcept {
-    return store.state_->snapshot_.load(std::memory_order_acquire);
+    return store.state_->snapshot_.load();
 }
 
 }  // namespace ruvia

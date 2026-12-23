@@ -80,11 +80,9 @@ std::string get_close(asio::io_context& io, const asio::ip::tcp::endpoint& ep, s
     return ruvia::test::exchange(io, ep, "GET " + std::string(target) + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n" + std::string(hdrs) + "\r\n");
 }
 
-std::optional<std::string> stalled_output(const asio::ip::tcp::endpoint& ep, const asio::ip::address_v4& local, std::string_view prefix) {
+std::optional<std::string> stalled_output(const asio::ip::tcp::endpoint& ep, std::string_view prefix) {
     decltype(auto) io = ruvia::test::new_test_io_context();
     asio::ip::tcp::socket s(io);
-    s.open(asio::ip::tcp::v4());
-    s.bind({local, 0});
     s.connect(ep);
     if (!prefix.empty()) {
         asio::write(s, asio::buffer(prefix));
@@ -149,15 +147,14 @@ TEST(Ruvia, http1_admission_406_rate_limit_phase_timeouts_and_error_non_renegoti
     // 2. Phase timeouts (idle, partial head, partial body) + failed handler 500 not renegotiated into 406.
     {
         auto srv = make_admission_server();
-        const auto lo = asio::ip::address_v4::loopback();
-        EXPECT_TRUE(stalled_output(srv.endpoint(), lo, "").has_value());
-        const auto head = stalled_output(srv.endpoint(), lo, "GET /plain HTTP/1.1\r\nHost: a\r\n");
-        const auto upload = stalled_output(srv.endpoint(), asio::ip::make_address_v4("127.0.0.2"), "POST /upload HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nab");
+        EXPECT_TRUE(stalled_output(srv.endpoint(), "").has_value());
+        const auto head = stalled_output(srv.endpoint(), "GET /plain HTTP/1.1\r\nHost: a\r\n");
+        const auto upload = stalled_output(srv.endpoint(), "POST /upload HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: 192.0.2.2\r\nContent-Length: 10\r\n\r\nab");
         EXPECT_TRUE(head && head->find("plain") == std::string::npos && upload && upload->find("uploaded") == std::string::npos && upload->find(" 429 ") == std::string::npos);
 
         for (const auto& [src, enc] : {std::pair{"127.0.0.3", "identity;q=0, *;q=0"}, std::pair{"127.0.0.4", "gzip, identity;q=0"}}) {
             error_handler_calls = 0;
-            const auto out = stalled_output(srv.endpoint(), asio::ip::make_address_v4(src), "GET /boom HTTP/1.1\r\nHost: a\r\nConnection: close\r\nAccept-Encoding: " + std::string(enc) + "\r\n\r\n");
+            const auto out = stalled_output(srv.endpoint(), "GET /boom HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: " + std::string(src) + "\r\nConnection: close\r\nAccept-Encoding: " + std::string(enc) + "\r\n\r\n");
             EXPECT_TRUE(out && out->starts_with("HTTP/1.1 500 ") && out->find("rejected") != std::string::npos && error_handler_calls.load() == 1);
         }
         srv.finish();
@@ -168,9 +165,8 @@ TEST(Ruvia, http1_canonical_forwarded_rate_limits_and_unread_buffered_body_keepa
     // 1. Canonicalized forwarded IPv4/IPv6/scoped rate-limit identities.
     {
         auto srv = make_admission_server();
-        const auto lo = asio::ip::address_v4::loopback();
         const auto send = [&](std::string_view target, std::string_view addr) {
-            auto o = stalled_output(srv.endpoint(), lo, "GET " + std::string(target) + " HTTP/1.1\r\nHost: a\r\nConnection: close\r\nX-Forwarded-For: " + std::string(addr) + "\r\n\r\n");
+            auto o = stalled_output(srv.endpoint(), "GET " + std::string(target) + " HTTP/1.1\r\nHost: a\r\nConnection: close\r\nX-Forwarded-For: " + std::string(addr) + "\r\n\r\n");
             EXPECT_TRUE(o.has_value());
             return std::move(o).value_or(std::string{});
         };
@@ -197,8 +193,12 @@ TEST(Ruvia, http1_canonical_forwarded_rate_limits_and_unread_buffered_body_keepa
     // 2. Unread buffered bodies keep pipeline alive; incomplete bodies close.
     {
         auto srv = make_admission_server();
-        const auto from = [&](std::string_view src, std::string_view reqs) {
-            auto o = stalled_output(srv.endpoint(), asio::ip::make_address_v4(src), reqs);
+        const auto from = [&](std::string_view src, std::string reqs) {
+            const auto header = "X-Forwarded-For: " + std::string(src) + "\r\n";
+            for (auto pos = reqs.find("Host: "); pos != std::string::npos; pos = reqs.find("Host: ", pos + header.size() + 1)) {
+                reqs.insert(pos, header);
+            }
+            auto o = stalled_output(srv.endpoint(), reqs);
             EXPECT_TRUE(o.has_value());
             return std::move(o).value_or(std::string{});
         };

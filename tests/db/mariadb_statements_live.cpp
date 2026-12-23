@@ -1,6 +1,5 @@
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -22,6 +21,7 @@
 #include "ruvia/db_client.h"
 #include "ruvia/db_query.h"
 #include "ruvia/db_schema.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task_group.h"
 #include "ruvia/worker_timer.h"
@@ -528,7 +528,7 @@ TEST(Ruvia, db_mariadb_live_integers_booleans_reals_decimals_and_year) {
         const auto yr = co_await db.query("SELECT y AS stored_year, COALESCE(y, NULL) AS selected_year FROM model_years WHERE id >= ? ORDER BY id", 1);
         EXPECT_TRUE(yr.size() == 4U && yr[0].at("stored_year").raw_text() == "0000" && yr[0].at("selected_year").type() == db_value_type::unsigned_value && yr[0].at("selected_year").as<std::uint16_t>() == 0U && yr[2].at("selected_year").as<std::uint16_t>() == 2155U && yr[3].at("stored_year").is_null());
 
-        // 3. FLOAT/DOUBLE exact round-trip (nextafter + from_chars) & DECIMAL(65,30)/ZEROFILL/params/SIGN/MOD/NULLIF.
+        // 3. FLOAT/DOUBLE exact round-trip (nextafter) & DECIMAL(65,30)/ZEROFILL/params/SIGN/MOD/NULLIF.
         (void)co_await db.execute("CREATE TEMPORARY TABLE prep_reals (id INT PRIMARY KEY, f FLOAT, d DOUBLE)");
         const std::array<std::pair<std::optional<float>, std::optional<double>>, 4> rexp{{{1.0F, 1.0}, {std::nextafter(1.0F, 2.0F), std::nextafter(1.0, 2.0)}, {std::nullopt, -1.2345678901234567}, {-0.1F, std::nullopt}}};
         for (std::size_t id = 0; id < rexp.size(); ++id) {
@@ -541,8 +541,7 @@ TEST(Ruvia, db_mariadb_live_integers_booleans_reals_decimals_and_year) {
             }
             const auto v = f.as<T>();
             const auto t = f.as<std::string>();
-            T parsed{};
-            EXPECT_TRUE(v == exp && t && std::from_chars(t->data(), t->data() + t->size(), parsed).ec == std::errc{} && parsed == *exp);
+            EXPECT_TRUE(v == exp && t && ruvia::parse_finite_float<T>(*t) == *exp);
         };
         const auto rr = co_await db.query("SELECT id, f, d FROM prep_reals WHERE id >= ? ORDER BY id", 0);
         for (std::size_t i = 0; i < rexp.size(); ++i) {

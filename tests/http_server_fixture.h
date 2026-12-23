@@ -59,6 +59,11 @@ private:
     };
     using port_lease = std::unique_ptr<void, close_lease>;
     port_lease lease_;
+#elif defined(__APPLE__)
+    struct close_lease final {
+        void operator()(std::filesystem::path* path) const noexcept;
+    };
+    std::unique_ptr<std::filesystem::path, close_lease> lease_;
 #endif
     asio::ip::tcp::acceptor socket_;
     asio::ip::tcp::endpoint endpoint_;

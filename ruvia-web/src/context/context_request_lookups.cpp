@@ -1,8 +1,6 @@
 #include <algorithm>
 #include <array>
 #include <bitset>
-#include <charconv>
-#include <cmath>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -24,6 +22,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/context_request.h"
 #include "ruvia/crypto.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_error.h"
@@ -839,32 +838,17 @@ namespace {
 
 template <typename number_type>
 [[nodiscard]] tl::expected<number_type, request_param_error> parse_request_numeric_param(std::string_view raw, std::string_view parameter_name, request_param_source source, number_type min_value = {}, number_type max_value = {}) {
-    if (raw.empty()) {
-        return tl::unexpected(make_request_param_error(request_param_error_code::invalid_value, parameter_name, source));
-    }
     number_type value{};
-    const auto* last = raw.data() + raw.size();
-    const auto [end, error] = [&] {
-        if constexpr (std::floating_point<number_type>) {
-            return std::from_chars(raw.data(), last, value, std::chars_format::general);
-        } else {
-            return std::from_chars(raw.data(), last, value, 10);
-        }
-    }();
-    if (error == std::errc{} && end == last) {
-        if constexpr (std::floating_point<number_type>) {
-            if (std::isfinite(value)) {
-                return value;
-            }
-        } else {
-            if (value >= min_value && value <= max_value) {
-                return value;
-            }
+    if (const auto error = parse_decimal_value(raw, value); error != std::errc{}) {
+        const auto failure_code = error == std::errc::result_out_of_range ? request_param_error_code::out_of_range : request_param_error_code::invalid_value;
+        return tl::unexpected(make_request_param_error(failure_code, parameter_name, source));
+    }
+    if constexpr (std::integral<number_type>) {
+        if (value < min_value || value > max_value) {
             return tl::unexpected(make_request_param_error(request_param_error_code::out_of_range, parameter_name, source));
         }
     }
-    const auto failure_code = (error == std::errc::result_out_of_range && end == last) ? request_param_error_code::out_of_range : request_param_error_code::invalid_value;
-    return tl::unexpected(make_request_param_error(failure_code, parameter_name, source));
+    return value;
 }
 
 }  // namespace

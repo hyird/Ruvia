@@ -622,7 +622,7 @@ class redis_command_set {
 
 #define RUVIA_DETAIL_REDIS_COMMAND(result, name, parameters, bare_parameters, arguments)                     \
 public:                                                                                                      \
-    [[nodiscard]] reply<result> name parameters const                                                        \
+    [[nodiscard]] reply<result> name parameters const&                                                       \
         requires is_executor_surface                                                                         \
     {                                                                                                        \
         return name##_command(static_cast<const surface_type&>(*this) RUVIA_DETAIL_REDIS_FORWARD arguments); \
@@ -746,7 +746,7 @@ public:
 public:                                                                                                        \
     template <typename... pack>                                                                                \
         requires(is_executor_surface && (RUVIA_DETAIL_REDIS_EXPAND condition))                                 \
-    [[nodiscard]] reply<result> name parameters const {                                                        \
+    [[nodiscard]] reply<result> name parameters const& {                                                       \
         return name##_arguments(static_cast<const surface_type&>(*this), RUVIA_DETAIL_REDIS_EXPAND arguments); \
     }                                                                                                          \
     template <typename... pack>                                                                                \

@@ -12,10 +12,12 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <variant>
 #include <vector>
 
+#include <asio/io_context.hpp>
 #include <asio/ip/address.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/ip/udp.hpp>
@@ -46,6 +48,8 @@ inline constexpr native_socket invalid_native_socket = -1;
 
 // Closes a socket the server owns; an invalid handle is ignored.
 void close_native_socket(native_socket socket) noexcept;
+
+[[nodiscard]] bool tcp_socket_listening(native_socket socket) noexcept;
 
 // listen_config::inherited_sockets_ adoption: checks that `socket` is a
 // listening TCP socket bound to exactly `endpoint` (std::invalid_argument
@@ -86,6 +90,11 @@ public:
     }
     std::span<const native_socket> udp() const&& = delete;
 
+#if defined(__APPLE__)
+    void try_accept(asio::ip::tcp::acceptor& listener, asio::ip::tcp::socket& socket, std::error_code& error);
+    void prepare_shared_tcp(asio::io_context& io, const asio::ip::tcp::endpoint& endpoint, std::optional<bool> ipv6_only, std::size_t workers);
+#endif
+
     // Takes TCP socket `index` (invalid when none): on POSIX on the thread of
     // worker `index`, so distinct indices are claimed concurrently; on
     // Windows on the acceptor's.
@@ -100,6 +109,10 @@ public:
     }
 
 private:
+#if defined(__APPLE__)
+    std::once_flag tcp_ready_;
+    std::mutex accept_mutex_;
+#endif
     std::vector<native_socket> tcp_;
     std::vector<native_socket> udp_;
 };
@@ -188,7 +201,7 @@ struct http_server_listener_definition final {
     std::optional<bool> ipv6_only_;
     bool proxy_protocol_{false};
     // listen_config::inherited_sockets_ of this listener, shared by its
-    // clones; null when it binds. The run that prepares the listener claims
+    // clones. Darwin also shares the bound TCP listener here. Each run claims
     // them; the stored definition drops them once a run took them.
     std::shared_ptr<inherited_listener_sockets> inherited_sockets_;
     transport_type transport_;

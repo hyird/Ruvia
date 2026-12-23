@@ -17,11 +17,11 @@ Ruvia 是基于 C++20 协程的 HTTP/Web 框架，提供协程路由处理、声
 
 ## 快速开始与最小上手
 
-Linux（POSIX shell，已设置 `VCPKG_ROOT`）：
+Linux 或 macOS（POSIX shell，已设置 `VCPKG_ROOT`）：
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DRUVIA_BUILD_TESTS=ON -DRUVIA_BUILD_EXAMPLES=ON
-cmake --build build --config Release -j$(nproc)
+cmake --build build --config Release --parallel
 ctest --test-dir build -C Release --output-on-failure
 ./build/examples/ruvia_example_http_server
 ```

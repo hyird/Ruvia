@@ -11,6 +11,7 @@
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <span>
@@ -22,6 +23,9 @@
 #include <vector>
 
 #if !defined(_WIN32)
+#if defined(__APPLE__)
+#include <fcntl.h>
+#endif
 #include <sys/socket.h>
 #endif
 
@@ -87,7 +91,8 @@ void configure_accepted_socket(asio::ip::tcp::socket& socket) {
 }
 
 #if !defined(_WIN32)
-void configure_listener_address(asio::ip::tcp::acceptor& socket) {
+void bind_tcp_listener(asio::ip::tcp::acceptor& socket, const asio::ip::tcp::endpoint& endpoint, std::optional<bool> ipv6_only) {
+    socket.open(endpoint.protocol());
     socket.set_option(asio::socket_base::reuse_address(true));
 #if defined(SO_REUSEPORT)
     const int enabled = 1;
@@ -97,6 +102,11 @@ void configure_listener_address(asio::ip::tcp::acceptor& socket) {
 #else
     throw std::system_error(asio::error::operation_not_supported, "TCP worker listeners require SO_REUSEPORT");
 #endif
+    if (ipv6_only) {
+        socket.set_option(asio::ip::v6_only(*ipv6_only));
+    }
+    socket.bind(endpoint);
+    socket.listen(asio::socket_base::max_listen_connections);
 }
 #endif
 
@@ -117,6 +127,39 @@ void name_remote_endpoint(const std::optional<asio::ip::tcp::endpoint>& remote, 
 }
 
 }  // namespace
+
+#if defined(__APPLE__)
+void inherited_listener_sockets::try_accept(asio::ip::tcp::acceptor& listener, asio::ip::tcp::socket& socket, std::error_code& error) {
+    // Two concurrent accepts can both pass Darwin's nonblocking readiness
+    // check, leaving one worker asleep in the kernel after the queue empties.
+    std::unique_lock lock(accept_mutex_, std::try_to_lock);
+    if (lock) {
+        listener.accept(socket, error);
+    } else {
+        error = asio::error::would_block;
+    }
+}
+
+void inherited_listener_sockets::prepare_shared_tcp(asio::io_context& io, const asio::ip::tcp::endpoint& endpoint, std::optional<bool> ipv6_only, std::size_t workers) {
+    std::call_once(tcp_ready_, [this, &io, &endpoint, ipv6_only, workers] {
+        if (!tcp_.empty()) {
+            return;
+        }
+        asio::ip::tcp::acceptor listener(io);
+        bind_tcp_listener(listener, endpoint, ipv6_only);
+        inherited_listener_sockets pending({}, {});
+        pending.tcp_.reserve(workers);
+        for (std::size_t i = 0; i < workers; ++i) {
+            const int fd = ::fcntl(listener.native_handle(), F_DUPFD_CLOEXEC, 0);
+            if (fd == -1) {
+                throw std::system_error(errno, asio::system_category(), "failed to share TCP listener");
+            }
+            pending.tcp_.push_back(fd);
+        }
+        tcp_.swap(pending.tcp_);
+    });
+}
+#endif
 
 worker_connections::worker_connections(asio::io_context& io, const worker_ref& worker_value, const route_table& routes_value, worker_capabilities& capabilities, http_server_options& options, const stop_token& stop_token_value, http_server_worker_state& state_value, task_group& tasks, std::span<const http_server_listener_definition> listeners, worker_failure_sink failure, std::size_t worker_index
 #if defined(RUVIA_ENABLE_HTTP3)
@@ -219,6 +262,11 @@ void worker_connections::prepare_listener_resources(std::size_t index) {
     }
 #if !defined(_WIN32)
     auto& socket = configured.socket_;
+#if defined(__APPLE__)
+    if (configured.inherited_ && !configured.externally_accepted_ && options_.worker_count_ > 1) {
+        configured.inherited_->prepare_shared_tcp(io_, configured.endpoint_, configured.session_.ipv6_only_, options_.worker_count_);
+    }
+#endif
     const auto inherited = configured.inherited_ != nullptr ? configured.inherited_->claim_tcp(worker_index_) : invalid_native_socket;
     if (inherited != invalid_native_socket) {
         // Checked to listen on this endpoint when it was handed over.
@@ -229,13 +277,7 @@ void worker_connections::prepare_listener_resources(std::size_t index) {
             throw std::system_error(error, "failed to adopt an inherited TCP listener socket");
         }
     } else if (!configured.externally_accepted_) {
-        socket.open(configured.endpoint_.protocol());
-        configure_listener_address(socket);
-        if (configured.session_.ipv6_only_) {
-            socket.set_option(asio::ip::v6_only(*configured.session_.ipv6_only_));
-        }
-        socket.bind(configured.endpoint_);
-        socket.listen(asio::socket_base::max_listen_connections);
+        bind_tcp_listener(socket, configured.endpoint_, configured.session_.ipv6_only_);
     }
 #endif
     tasks_.spawn(retire_listener(index));
@@ -250,7 +292,12 @@ void worker_connections::prepare_listener_resources(std::size_t index) {
 #endif
     }
 #endif
-#if !defined(_WIN32)
+#if defined(__APPLE__)
+    if (configured.socket_.is_open()) {
+        configured.socket_.non_blocking(true);
+        configured.socket_.set_option(asio::socket_base::enable_connection_aborted(true));
+    }
+#elif !defined(_WIN32)
     // What this worker did not claim belongs to the other workers and closes
     // with the last of them.
     configured.inherited_.reset();
@@ -622,17 +669,39 @@ task<void> worker_connections::run_accept_loop(std::size_t index) {
             // The accepted socket is born on this worker and never changes
             // executor. Only the long-lived listener task wraps acceptance.
             tcp_socket_type socket(io_);
+#if defined(__APPLE__)
+            const auto completion = co_await ruvia::async_asio([&configured](auto handler) {
+                configured.socket_.async_wait(asio::socket_base::wait_read, std::move(handler));
+            });
+#else
             const auto completion = co_await ruvia::async_asio([&configured, &socket](auto handler) {
                 configured.socket_.async_accept(socket, std::move(handler));
             });
+#endif
             if (!http_server_worker_running(state_) || !configured.socket_.is_open()) {
                 break;
             }
-            const auto error = completion.code();
+            auto error = completion.code();
+#if defined(__APPLE__)
+            if (!error) {
+                if (configured.inherited_) {
+                    configured.inherited_->try_accept(configured.socket_, socket, error);
+                } else {
+                    configured.socket_.accept(socket, error);
+                }
+            }
+#endif
             if (!error) {
                 accept_socket(index, std::move(socket));
                 continue;
             }
+#if defined(__APPLE__)
+            // A peer can reset a queued connection on Darwin before accept
+            // completes. Only retry EINVAL if the socket is still listening.
+            if (error == asio::error::invalid_argument && tcp_socket_listening(configured.socket_.native_handle())) {
+                continue;
+            }
+#endif
             const auto action = classify_accept_error(error);
             if (action == accept_error_action::fail) {
                 throw std::system_error(error, "fatal TCP accept error");

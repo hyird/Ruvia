@@ -465,11 +465,19 @@ bool multiplexed_request_body_queue::discard() noexcept {
 multiplexed_request_stream_state::multiplexed_request_stream_state(inbound_buffer_account* inbound) noexcept :
     body_queue_(inbound) {}
 
-bool multiplexed_request_stream_state::select_route(route_resolution resolution) noexcept {
-    if (route_selected_) {
+bool multiplexed_request_stream_state::select_route(const route_table& routes, bool request_stream, const http_stream_request_head_event& head) noexcept {
+    if (route_selected_ || head.method().empty()) {
         return false;
     }
-    resolution_ = std::move(resolution);
+    const auto method = classify_http_method(head.method());
+    if (request_stream) {
+        resolution_ = resolve_request_stream_route(method == http_known_method::connect);
+    } else {
+        const auto target = head.path();
+        const auto path = target.substr(0, target.find('?'));
+        const auto protocol = http_canonical_extended_connect_protocol(head.protocol());
+        resolution_ = routes.resolve(route_request_view{method, head.method(), path, head.authority(), protocol});
+    }
     route_selected_ = true;
     return true;
 }
@@ -609,16 +617,6 @@ task<std::optional<multiplexed_buffered_response_write_result>> multiplexed_file
         co_return multiplexed_buffered_response_write_result{.file_failure_ = *source->failure()};
     }
     co_return std::nullopt;
-}
-
-route_resolution resolve_multiplexed_stream_route(const route_table& routes, bool request_stream, std::string_view method_token, std::string_view target_path, std::string_view authority, std::string_view protocol) noexcept {
-    const auto method = classify_http_method(method_token);
-    if (request_stream) {
-        return resolve_request_stream_route(method == http_known_method::connect);
-    }
-    const auto path = target_path.substr(0, target_path.find('?'));
-    const auto extended_protocol = http_canonical_extended_connect_protocol(protocol);
-    return routes.resolve(route_request_view{method, method_token, path, authority, extended_protocol});
 }
 
 bool finish_multiplexed_advertisement_submit(http_submit_status status, const char* invalid_message, function_ref<void() noexcept> notify) {

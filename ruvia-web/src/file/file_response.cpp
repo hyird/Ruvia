@@ -595,7 +595,7 @@ public:
         identity_(entry.snapshot_.identity_),
         size_(entry.snapshot_.size_),
         check_identity_(delivery != file_delivery::content) {
-#if defined(__unix__)
+#if !defined(_WIN32)
         root_directory_ = state.root_directory_;
         // The response owns the canonical path, but open beneath the retained
         // root fd using only its relative suffix, never the absolute string.
@@ -615,7 +615,7 @@ public:
 
     [[nodiscard]] std::optional<file_response_path> operator()() {
         std::error_code ec;
-#if defined(__unix__)
+#if !defined(_WIN32)
         auto input = detail::open_native_file_beneath(root_directory_->get(), path_.c_str() + relative_offset_, ec);
 #else
         auto input = detail::open_native_file(path_.c_str(), ec);
@@ -630,7 +630,7 @@ private:
     http_response_file_identity identity_;
     std::uint64_t size_;
     bool check_identity_;
-#if defined(__unix__)
+#if !defined(_WIN32)
     std::shared_ptr<const detail::native_file_descriptor> root_directory_;
     std::size_t relative_offset_{0};
 #endif

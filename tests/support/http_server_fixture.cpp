@@ -41,6 +41,12 @@ void tcp_port_reservation::close_lease::operator()(void* descriptor) const noexc
 void udp_port_reservation::close_lease::operator()(void* descriptor) const noexcept {
     ::CloseHandle(descriptor);
 }
+#elif defined(__APPLE__)
+void tcp_port_reservation::close_lease::operator()(std::filesystem::path* path) const noexcept {
+    std::error_code ignored;
+    std::filesystem::remove(*path, ignored);
+    delete path;
+}
 #endif
 
 tcp_port_reservation::tcp_port_reservation(asio::io_context& io) :
@@ -66,6 +72,23 @@ tcp_port_reservation::tcp_port_reservation(asio::io_context& io) :
         lease_ = std::move(candidate);
         endpoint_ = selected;
         break;
+    }
+#elif defined(__APPLE__)
+    // Darwin drops SYNs for a bound, non-listening socket. Coordinate test
+    // processes without holding a socket on either loopback address.
+    const std::filesystem::path root(RUVIA_TEST_TEMP_ROOT);
+    std::filesystem::create_directories(root);
+    for (;;) {
+        socket_.bind({asio::ip::address_v4::loopback(), 0});
+        endpoint_ = socket_.local_endpoint();
+        auto path = std::make_unique<std::filesystem::path>(root / ("tcp-" + std::to_string(endpoint_.port())));
+        if (std::filesystem::create_directory(*path)) {
+            lease_.reset(path.release());
+            socket_.close();
+            break;
+        }
+        socket_.close();
+        socket_.open(asio::ip::tcp::v4());
     }
 #else
 #if defined(SO_REUSEPORT)

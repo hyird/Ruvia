@@ -56,8 +56,8 @@ enum class process_signal_handler_policy : std::uint8_t {
 // http_server_group) run on the caller's event loops and have no counterpart.
 struct application_worker_config final {
     // Business workers, each with its own event loop; a connection stays on
-    // the worker that adopted it. On POSIX every worker binds each TCP
-    // listener with SO_REUSEPORT and accepts on its own event loop. On
+    // the worker that adopted it. POSIX workers accept on their own event
+    // loops using SO_REUSEPORT, with a shared TCP accept queue on macOS. On
     // Windows one acceptor thread per application owns every listener
     // exclusively (SO_EXCLUSIVEADDRUSE) and hands each accepted socket to the
     // business worker holding the fewest connections; a socket that worker's

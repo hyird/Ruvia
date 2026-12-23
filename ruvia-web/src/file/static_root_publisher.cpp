@@ -237,7 +237,7 @@ standalone_document_root_publisher_state::mailbox& standalone_document_root_publ
 }
 
 document_root_snapshot standalone_document_root_publisher_state::snapshot() const noexcept {
-    return current_.load(std::memory_order_acquire);
+    return current_.load();
 }
 
 void standalone_document_root_publisher_state::record_failure(std::exception_ptr failure) noexcept {
@@ -258,11 +258,11 @@ bool standalone_document_root_publisher_state::try_publish(const document_root_s
     const std::lock_guard lock(publish_mutex_);
     // Sync and async callers can finish out of order. Neither a changed nor
     // an unchanged result computed against a superseded snapshot is current.
-    if (current_.load(std::memory_order_relaxed) != previous) {
+    if (current_.load() != previous) {
         return false;
     }
     if (next != nullptr) {
-        current_.store(std::move(next), std::memory_order_release);
+        current_.store(std::move(next));
         generation_.fetch_add(1, std::memory_order_release);
         for (std::size_t i = 0; i < mailboxes_.size(); ++i) {
             const generation_owner superseded(mailboxes_[i].pending_.exchange(publication[i].release(), std::memory_order_acq_rel));

@@ -446,7 +446,7 @@ TEST(Ruvia, jwt_time_claims_numeric_dates_leeway_and_large_offsets) {
         EXPECT_FALSE(oob.issued_at()->to_time_point().has_value());
     }
 
-    for (const auto off : {seconds{2000000000000LL}, seconds::max()}) {
+    for (const auto off : {duration_cast<seconds>(sys_clock::duration::max()) + 1s, seconds::max()}) {
         auto so = sign_options(secret);
         so.expires_in_ = off;
         so.not_before_delay_ = off;

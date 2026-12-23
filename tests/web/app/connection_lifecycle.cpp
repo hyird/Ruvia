@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cerrno>
 #include <concepts>
 #include <mutex>
 #include <semaphore>
@@ -396,7 +397,22 @@ TEST(Ruvia, quic_wildcard_connections_report_destination_and_reply_from_that_add
         });
         server.append_listener(secure(v6 ? "::" : "0.0.0.0", tcp_port, identity, udp_port));
         rt.call0(server.start(rt.w0()));
-        const std::vector<std::string> dsts = v6 ? std::vector<std::string>{"::1"} : std::vector<std::string>{"127.0.0.1", "127.0.0.2"};
+        std::vector<std::string> dsts{v6 ? "::1" : "127.0.0.1"};
+        if (!v6) {
+            // Some hosts only route the assigned IPv4 loopback address.
+            asio::ip::udp::socket probe(io, asio::ip::udp::v4());
+            asio::error_code ec;
+            probe.bind({asio::ip::make_address("127.0.0.2"), 0}, ec);
+            if (!ec) {
+                dsts.emplace_back("127.0.0.2");
+            } else {
+#if defined(_WIN32)
+                ASSERT_EQ(ec.value(), WSAEADDRNOTAVAIL);
+#else
+                ASSERT_EQ(ec.value(), EADDRNOTAVAIL);
+#endif
+            }
+        }
         for (const auto& dst : dsts) {
             ruvia::test::http3_test_client client({asio::ip::make_address(dst), udp_port}, identity.ca_file_, "localhost", 5s);
             EXPECT_EQ(client.request("GET", "/").body_, dst);

@@ -57,11 +57,11 @@ namespace ruvia::detail {
 // completed (0-RTT), and the abort/close lifecycle of the QUIC stream.
 class http3_stream final : public multiplexed_request_stream_state {
 public:
-    http3_stream(http_stream_request_head_event head, route_resolution resolution, inbound_buffer_account* inbound = nullptr) noexcept :
+    http3_stream(http_stream_request_head_event&& head, const route_table& routes, bool request_stream, inbound_buffer_account* inbound = nullptr) noexcept :
         multiplexed_request_stream_state(inbound),
         head_(std::move(head)),
         inbound_(inbound) {
-        (void)select_route(std::move(resolution));
+        (void)select_route(routes, request_stream, head_);
     }
 
     [[nodiscard]] http_stream_id id() const noexcept {

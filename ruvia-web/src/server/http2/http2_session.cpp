@@ -63,11 +63,6 @@ struct push_target final {
     http_stream_id stream_id_;
 };
 
-[[nodiscard]] http2_sans_io_stream_runtime* http2_select_stream_route(const route_table& routes_value, bool request_stream, const http_stream_request_view& request, http2_stream_table& stream_runtimes, inbound_buffer_account* body_account, http_stream_id stream_id) {
-    auto& runtime = *stream_runtimes.try_emplace(stream_id, stream_id, body_account).first;
-    return runtime.select_route(resolve_multiplexed_stream_route(routes_value, request_stream, request.method_, request.path_, request.authority_, request.protocol_)) ? &runtime : nullptr;
-}
-
 template <typename fn_type>
 [[nodiscard]] bool run_http2_protocol_no_throw(http2_sans_io_session_engine& engine, const http_server_options& options, std::string_view remote_address, fn_type&& fn) noexcept {
     try {
@@ -520,8 +515,8 @@ bool http2_sans_io_session_engine::push_request(http_stream_id associated_stream
     const auto id = promised_event.stream_id();
     http2_sans_io_stream_runtime* runtime = nullptr;
     try {
-        runtime = http2_select_stream_route(routes_, static_cast<bool>(base_services_.request_stream()), promised_event.request_view(), stream_runtimes_, &inbound_buffers_, id);
-        if (runtime == nullptr || !runtime->hold_request_head(std::move(promised_event))) {
+        runtime = resolve_stream_route(std::move(promised_event));
+        if (runtime == nullptr) {
             throw std::logic_error("HTTP/2 push dispatch admission failed");
         }
     } catch (...) {
@@ -768,12 +763,13 @@ void http2_sans_io_session_engine::reset_event_stream(http_stream_id stream_id, 
     }
 }
 
-http2_sans_io_stream_runtime* http2_sans_io_session_engine::resolve_stream_route(const http_stream_request_head_event& message_head) {
-    const auto request_view = message_head.request_view();
-    if (request_view.method_.empty()) {
+http2_sans_io_stream_runtime* http2_sans_io_session_engine::resolve_stream_route(http_stream_request_head_event&& message_head) {
+    const auto id = message_head.stream_id();
+    auto& runtime = *stream_runtimes_.try_emplace(id, id, &inbound_buffers_).first;
+    if (!runtime.hold_request_head(std::move(message_head))) {
         return nullptr;
     }
-    return http2_select_stream_route(routes_, static_cast<bool>(base_services_.request_stream()), request_view, stream_runtimes_, &inbound_buffers_, message_head.stream_id());
+    return runtime.select_route(routes_, static_cast<bool>(base_services_.request_stream()), *runtime.request_head()) ? &runtime : nullptr;
 }
 
 void http2_sans_io_session_engine::on_message_head(http_stream_request_head_event& message_head) {
@@ -784,8 +780,8 @@ void http2_sans_io_session_engine::on_message_head(http_stream_request_head_even
     if (!connection_.draining() && options.server_.max_requests_per_connection_.has_value() && accepted_request_heads_ >= *options.server_.max_requests_per_connection_) {
         begin_drain();
     }
-    auto* stream_runtime = resolve_stream_route(message_head);
-    if (stream_runtime == nullptr || !stream_runtime->hold_request_head(std::move(message_head))) {
+    auto* stream_runtime = resolve_stream_route(std::move(message_head));
+    if (stream_runtime == nullptr) {
         reset_event_stream(stream_id, http2_error_code::internal_error);
         return;
     }

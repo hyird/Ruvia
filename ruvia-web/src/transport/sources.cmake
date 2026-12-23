@@ -23,6 +23,10 @@ if(RUVIA_ENABLE_HTTP3)
 endif()
 
 if(RUVIA_ENABLE_HTTP3 AND NOT WIN32)
+    if(APPLE)
+        # Select IPV6_RECVPKTINFO and IPV6_PKTINFO before Asio includes netinet/in.h in the PCH.
+        target_compile_definitions(ruvia-web PRIVATE __APPLE_USE_RFC_3542)
+    endif()
     ruvia_sources(ruvia-web
         src/transport/quic/http3_udp_socket.cpp
     )

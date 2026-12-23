@@ -429,7 +429,7 @@ task<void> http1_client_exchange::receive_response_body(const http_client_reques
             }
         }();
         const auto consumed = decoded.consumed_bytes();
-        body_wire_consumed = saturating_add(body_wire_consumed, consumed);
+        body_wire_consumed = saturating_add(body_wire_consumed, static_cast<std::uint64_t>(consumed));
         if (const auto* body = decoded.get_if<decode_output>()) {
             if (!state_value.append_received_body(body->text())) {
                 throw http_client_error(make_error_code(http_client_errc::response_too_large), "HTTP response exceeds configured byte limit");
