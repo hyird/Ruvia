@@ -404,10 +404,18 @@ jobs:
           install: false
           cache: false
 
-      - name: Install CMake with mise
+      - name: Install CMake and Ninja with mise
         env:
           MISE_GITHUB_TOKEN: ${{ github.token }}
-        run: mise use --global cmake@latest
+        run: mise use --global cmake@latest ninja@latest
+
+      - name: Locate MSVC x64
+        run: |
+          $vcvars = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" `
+            -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -find 'VC\Auxiliary\Build\vcvars64.bat'
+          if (!$vcvars) { throw 'MSVC x64 tools not found' }
+          "VCVARS64=$vcvars" >> $env:GITHUB_ENV
 
       - name: Bootstrap vcpkg
         env:
@@ -471,18 +479,23 @@ jobs:
 
       - name: Configure Release
         id: configure
+        shell: cmd
+        # A single LTCG link can use ~7.8 GB on the 16 GB runner.
         run: |
+          call "%VCVARS64%" || exit /b 1
           cmake --version
-          cmake -S . -B build/ci -A x64 `
-            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON `
-            -DCMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=ON `
-            '-DCMAKE_EXE_LINKER_FLAGS=/CGTHREADS:4' `
-            -DRUVIA_ENABLE_MARIADB=ON -DRUVIA_ENABLE_POSTGRESQL=ON `
-            -DRUVIA_ENABLE_REDIS=ON `
-            -DRUVIA_BUILD_EXAMPLES=ON -DRUVIA_BUILD_TESTS=ON `
-            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
-            "-DVCPKG_TARGET_TRIPLET=$env:VCPKG_TARGET_TRIPLET" `
-            "-DVCPKG_HOST_TRIPLET=$env:VCPKG_HOST_TRIPLET"
+          cmake -S . -B build/ci -G Ninja ^
+            -DCMAKE_BUILD_TYPE=%BUILD_TYPE% ^
+            -DCMAKE_JOB_POOLS=ltcg=1 -DCMAKE_JOB_POOL_LINK=ltcg ^
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON ^
+            -DCMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=ON ^
+            -DCMAKE_EXE_LINKER_FLAGS=/CGTHREADS:4 ^
+            -DRUVIA_ENABLE_MARIADB=ON -DRUVIA_ENABLE_POSTGRESQL=ON ^
+            -DRUVIA_ENABLE_REDIS=ON ^
+            -DRUVIA_BUILD_EXAMPLES=ON -DRUVIA_BUILD_TESTS=ON ^
+            "-DCMAKE_TOOLCHAIN_FILE=%VCPKG_ROOT%/scripts/buildsystems/vcpkg.cmake" ^
+            "-DVCPKG_TARGET_TRIPLET=%VCPKG_TARGET_TRIPLET%" ^
+            "-DVCPKG_HOST_TRIPLET=%VCPKG_HOST_TRIPLET%"
 
       - name: Save vcpkg binary cache
         if: ${{ !cancelled() && steps.configure.outcome == 'success' && steps.vcpkg-cache.outputs.cache-hit != 'true' }}
@@ -492,9 +505,10 @@ jobs:
           key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
 
       - name: Build
-        # Serialize MSBuild projects so at most one ~7.8 GB LTCG link.exe runs
-        # on the 16 GB runner; /MP and /CGTHREADS:4 still use all 4 vCPUs.
-        run: cmake --build build/ci --config $env:BUILD_TYPE --parallel 1
+        shell: cmd
+        run: |
+          call "%VCVARS64%" || exit /b 1
+          cmake --build build/ci -j %NUMBER_OF_PROCESSORS%
 
       - name: Test
         run: ctest --test-dir build/ci --output-on-failure --no-tests=error --build-config $env:BUILD_TYPE
