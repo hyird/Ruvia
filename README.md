@@ -1,21 +1,28 @@
 # Ruvia
 
-Ruvia 是基于 C++20 协程的 HTTP/Web 框架，提供协程路由处理、声明式类型化模型、中间件、流式传输、WebSocket、HTTP 隧道、JWT，以及可选的 SQL（MariaDB / PostgreSQL）、ORM 和 Redis 支持。
+Ruvia 是基于 C++20 协程的 HTTP/Web 框架。可以用 `ruvia::app()` 托管路由、监听和 Worker，也可以在自己的事件循环上运行独立客户端或服务器。协议解析与 I/O 分离，只处理报文时只需链接 `ruvia::http`。
 
 | 库目录 | CMake Target | 职责与公开依赖 |
 | --- | --- | --- |
-| `ruvia-core` | `ruvia::core` | 协程任务、事件循环、停止令牌与定时器、连接槽位池与阻塞卸载池；依赖 standalone Asio、`Threads::Threads` 与 mimalloc。 |
+| `ruvia-core` | `ruvia::core` | 协程任务与任务组、事件循环、跨 Worker 通道、取消与超时、槽位池与阻塞卸载池；依赖 standalone Asio、`Threads::Threads` 与 mimalloc。 |
 | `ruvia-http` | `ruvia::http` | 独立 sans-I/O 的 HTTP/1.0、HTTP/1.1、可选 HTTP/2 与 HTTP/3、首部块（`http_header_block`）、Cookie/Multipart、内容压缩、Capsule 及 WebSocket 帧协议层；公开依赖 `tl::expected`（`tl-expected`），HTTP/2 会话与 HPACK 内部封装 nghttp2，HTTP/3 的 QPACK/QUIC 内部封装 nghttp3 与 ngtcp2。 |
 | `ruvia-web` | `ruvia::web` | 服务端、出站客户端、路由、中间件、声明式类型化 Model/JSON/Form/Schema 与校验、Session 抽象、TLS 与 JWT；零 DB/Redis 依赖与宏，依赖 `ruvia::core`、`ruvia::http` 与 OpenSSL 3.0+，HTTP/3 通过 ngtcp2 的 OpenSSL 适配层接入 QUIC TLS。 |
 | `ruvia-db` | `ruvia::db` | 可选数据访问层：PostgreSQL / MariaDB 连接池、事务、迁移、跨方言 SQL/DDL 与 PostgreSQL 专有方言、关系型 ORM、查询缓存、Redis / RediSearch ORM 与 Redis Session；依赖 `ruvia::web` 及按需启用的 PostgreSQL / MariaDB / hiredis 驱动。 |
 
 ## 构建与接入
 
-需要 CMake 3.28+、支持 C++20 的编译器，以及已引导的 vcpkg 检出目录（设置环境变量 `VCPKG_ROOT`）。Linux 可使用 glibc 或项目的 musl 工具链；Windows 要求 MSVC 与静态运行时。
+需要 CMake 3.28+、支持 C++20 的编译器，以及已引导的 vcpkg 检出目录（设置环境变量 `VCPKG_ROOT`）。Linux 可使用 glibc 或 musl，macOS 支持 Apple Clang，Windows 使用 MSVC 与静态运行时。
 
-构建选项、依赖要求与安装包/子项目接入统一见[构建、安装与 CMake 接入](doc/README.md#2-构建安装与-cmake-接入)。
+已安装 Ruvia 2.0.0 时，Web 应用只需请求 `web` 组件：
 
-## 快速开始与最小上手
+```cmake
+find_package(ruvia 2.0.0 EXACT CONFIG REQUIRED COMPONENTS web)
+target_link_libraries(my_service PRIVATE ruvia::web)
+```
+
+使用 SQL 或 Redis 时，在构建 Ruvia 时启用相应驱动，下游请求 `db` 组件并链接 `ruvia::db`。详见[构建选项、安装与 CMake 接入](doc/README.md#2-构建安装与-cmake-接入)。
+
+## 快速开始
 
 Linux 或 macOS（POSIX shell，已设置 `VCPKG_ROOT`）：
 
@@ -35,8 +42,7 @@ ctest --test-dir build -C Release --output-on-failure
 .\build\examples\Release\ruvia_example_http_server.exe
 ```
 
-
-示例服务监听 `http://127.0.0.1:8080/api/hello`，按 Ctrl+C 停止。
+启动后访问 `http://127.0.0.1:8080/api/hello`，按 Ctrl+C 停止服务。
 
 最小 HTTP 服务片段（完整可运行示例见 [examples/http_server.cpp](examples/http_server.cpp)）：
 
@@ -65,10 +71,15 @@ int main() {
 }
 ```
 
+## 选择响应方式
+
+- **返回完整响应**：处理器接收 `buffered_context&`，返回 `http_response` 或 `task<http_response>`。正文由多块内存或文件组成时，可用 [`response_body_sequence`](doc/ruvia-http.md#api-response-body-sequence) 混合追加拥有缓冲、共享切片和文件区间，不必先拼成一个字符串。
+- **等待本地发送完成**：处理器接收 `stream_context&`，用 [`send()` 或 `send_file()`](doc/ruvia-web.md#api-response-send-h) 等待写出，通过 `send_progress()` 查看进度。完成不代表对端已读取。
+- **逐块生成正文**：用 [`stream_text()` 或 `stream_sse()`](doc/ruvia-web.md#api-streaming-h) 提交响应头。`commit()` 返回写入器时才生成正文；每次写入都可以等待背压解除。双向代理见 [`proxy_to()` 示例](examples/http_client.cpp)。
 
 ## 示例导航与文档
 
-- 基础与 Web 服务：从 [http_server.cpp](examples/http_server.cpp) 开始（路由组、中间件、策略、`context` 全接口、流式与 SSE、HTTP/2 & HTTP/3 特性），其余见 [runtime_ops.cpp](examples/runtime_ops.cpp)、[models.cpp](examples/models.cpp)、[files_static.cpp](examples/files_static.cpp)、[workers_blocking.cpp](examples/workers_blocking.cpp)、[auth_jwt.cpp](examples/auth_jwt.cpp) 与 [testing.cpp](examples/testing.cpp)。
+- Web 服务：从 [http_server.cpp](examples/http_server.cpp) 开始了解路由、中间件、请求上下文与 SSE。其他示例：[运行配置](examples/runtime_ops.cpp)、[模型绑定](examples/models.cpp)、[文件服务](examples/files_static.cpp)、[Worker 与阻塞卸载](examples/workers_blocking.cpp)、[JWT 鉴权](examples/auth_jwt.cpp)、[内存测试](examples/testing.cpp)。
 - WebSocket、隧道与出站客户端：见 [realtime_tunnels.cpp](examples/realtime_tunnels.cpp)（WebSocket 服务端/客户端、`CONNECT` 与 `CONNECT-UDP`）、[http_client.cpp](examples/http_client.cpp)（网关转发与独立 HTTP/1 & HTTP/2 客户端）以及 [客户端手册](doc/ruvia-web.md#api-http-client-h)。
 - 独立入站与原始出站 TCP/TLS：见 [`http_server` 手册](doc/ruvia-web.md#api-http-server-h) 与 [`tcp_client` 手册](doc/ruvia-web.md#api-tcp-client-h)。
 - 数据库、ORM 与 Redis（需启用对应 CMake 选项）：见 [sql_core.cpp](examples/sql_core.cpp)（SQL/DDL 构建、直连查询与 `--loops` 独立 `worker_pool` 后端）、[sql_orm.cpp](examples/sql_orm.cpp)、[redis_core.cpp](examples/redis_core.cpp)（含 Streams、Pub/Sub 与 Redis Session）与 [redis_orm.cpp](examples/redis_orm.cpp)。

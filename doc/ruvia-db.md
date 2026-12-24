@@ -22,11 +22,11 @@
   - [3.1 `"ruvia/entity_storage.h"` —— 错误码、排序方向、受检行数、实体存储与实体集合](#api-entity-storage-h)
   - [3.2 `"ruvia/entity_interop.h"` —— 实体 JSON 序列化与 `RUVIA_MODEL` 互转](#api-entity-interop-h)
 - [4. SQL 数据库、迁移、SQL 构建与 PostgreSQL 方言](#db-database)
-  - [4.1 SQL 执行 API —— 同步结果、编译期 SQL 校验、执行器、事务、流水线、流、客户端与宿主绑定](#api-db-executor-h)
+  - [4.1 SQL 执行 API —— 查询结果、编译期 SQL 校验、执行器、独占会话、事务、流水线与流式查询](#api-db-executor-h)
   - [4.2 `"ruvia/db_migration.h"` —— 启动期迁移](#api-db-migration-h)
   - [4.3 `"ruvia/db_expr.h"` / `"ruvia/db_query.h"` —— 跨方言表达式与 SQL AST 构建器](#api-db-query-h)
   - [4.4 `"ruvia/db_schema.h"` —— 跨方言 DDL 构建器](#api-db-schema-h)
-  - [4.5 `"ruvia/db_pg_types.h"` / `"ruvia/db_pg_query.h"` / `"ruvia/db_pg_schema.h"` / `"ruvia/db_pg_repository.h"` —— PostgreSQL 专有类型、查询、ORM 扩展、DDL、PL/pgSQL 与 TimescaleDB](#api-db-pg-h)
+  - [4.5 PostgreSQL 专有类型、查询、批量写入、通知订阅、ORM 扩展、DDL、PL/pgSQL 与 TimescaleDB](#api-db-pg-h)
   - [4.6 `"ruvia/db_config.h"` —— 数据库与查询缓存配置叶子头](#api-db-config-h)
   - [4.7 `"ruvia/db_query_cache_store.h"` —— 可插拔数据库查询缓存存储](#api-db-query-cache-store-h)
 - [5. 关系型 ORM](#db-orm)
@@ -56,7 +56,7 @@
 flowchart TB
     subgraph db ["ruvia-db (ruvia::db) — 可选数据访问与存储层"]
         d_sql["SQL 连接池 / 事务 / 迁移 / 跨方言 AST & DDL / 关系型 ORM / 查询缓存"]
-        d_pg["ruvia/db_pg_*.h — 编译期隔离的 PostgreSQL / PL/pgSQL / TimescaleDB 方言（types / query / schema / repository）"]
+        d_pg["ruvia/db_pg_*.h — PostgreSQL 方言 / 批量写入 / 通知订阅 / PL/pgSQL / TimescaleDB"]
         d_redis["Redis 连接池 / 批处理 / Pub/Sub / RediSearch ORM / redis_session_middleware"]
         d_host["宿主集成: .install(use_db / use_redis / bind_db / bind_redis) / db(host) / redis(host)"]
     end
@@ -67,10 +67,10 @@ flowchart TB
     db -->|"PRIVATE 链接，按需启用"| drivers
 ```
 
-- **单向可选依赖**：`ruvia::db` `PUBLIC` 链接 `ruvia::web`，`PRIVATE` 链接启用的原生驱动（`PostgreSQL::PostgreSQL`、`unofficial::libmariadb`、`hiredis::hiredis`）与 OpenSSL；下游纯 Web 项目只需 `find_package(ruvia REQUIRED COMPONENTS core http web)`，完全不引入任何数据库或 Redis 依赖。
+- **单向可选依赖**：`ruvia::db` `PUBLIC` 链接 `ruvia::web`，`PRIVATE` 链接启用的原生驱动（`PostgreSQL::PostgreSQL`、`unofficial::libmariadb`、`hiredis::hiredis`）与 OpenSSL；下游纯 Web 项目只需 `find_package(ruvia REQUIRED COMPONENTS web)`，不引入数据库或 Redis 依赖。
 - **Worker-Local Share-Nothing 连接池**：每个 Worker 独占本地数据库与 Redis 连接池，无跨线程共享连接锁竞争；数据库与 Redis 句柄均为 Worker 亲和能力对象，通过 `capability_scope` 绑定宿主生命周期。
 - **宿主集成**：`application`、`test_app` 与独立的 [`worker_capability_catalog`](ruvia-web.md#api-worker-capability-h) 通过 `.install(ruvia::use_db(...))` / `.install(ruvia::use_redis(...))` 注册连接池，传入 `clear_db()` / `clear_redis()` 清空对应配置。`router` 和 `test_app` 还可通过 `.install(ruvia::bind_db(alias, client))` / `.install(ruvia::bind_redis(alias, client))` 借用同一 Worker 上的独立客户端。
-- **真编译期方言隔离**：[`"ruvia/db_expr.h"` / `"ruvia/db_query.h"`](#api-db-query-h)、[`"ruvia/db_schema.h"`](#api-db-schema-h)、[`"ruvia/db_entity.h"`](#api-db-entity-h)、[`"ruvia/db_relations.h"` / `"ruvia/db_repository.h"`](#api-db-repository-h) 与 [`"ruvia/db_executor.h"`](#api-db-executor-h) 仅暴露 PostgreSQL 与 MariaDB 共同支持的可移植子集；PostgreSQL 专有选项/枚举、表达式、类型安全 ORM 列谓词、查询子句、ORM 读写 Builder 适配器、DDL、PL/pgSQL、TimescaleDB 扩展以及 `NOTIFY`/咨询锁/服务端游标执行器全部按正交职责定义于 [`"ruvia/db_pg_types.h"` / `"ruvia/db_pg_query.h"` / `"ruvia/db_pg_schema.h"` / `"ruvia/db_pg_repository.h"`](#api-db-pg-h)（`pg_expr` / `pg_field_reference` / `pg_column` / `pg_query` / `pg_query_builder` / `pg_write_query_builder` / `pg_executor` / `pg_transaction` / `pg_schema` / `pg_procedure` / `pg_timescale`）。
+- **编译期方言隔离**：[SQL 构建器](#api-db-query-h)、[DDL](#api-db-schema-h)、[实体](#api-db-entity-h)、[关系与 Repository](#api-db-repository-h) 和[执行器](#api-db-executor-h) 提供 PostgreSQL 与 MariaDB 共同支持的可移植接口。[PostgreSQL 专有头](#api-db-pg-h)负责方言表达式、批量写入、通知订阅、服务端游标、咨询锁、ORM 扩展、PL/pgSQL 与 TimescaleDB。
 
 <a id="db-cmake-options"></a>
 
@@ -508,11 +508,11 @@ ruvia::task<void> list_page(ruvia::db_executor db) {
 
 <a id="api-db-executor-h"></a>
 
-### 4.1 SQL 执行 API —— 同步结果、编译期 SQL 校验、执行器、事务、流水线、流、客户端与宿主绑定
+### 4.1 SQL 执行 API —— 查询结果、编译期 SQL 校验、执行器、独占会话、事务、流水线与流式查询
 
-按使用点选择公开头：独立客户端用 [`db_client.h`](../ruvia-db/include/ruvia/db_client.h)，宿主集成用 [`db_installer.h`](../ruvia-db/include/ruvia/db_installer.h)，仅使用池化执行器用 [`db_executor.h`](../ruvia-db/include/ruvia/db_executor.h)。接收事务、流水线或流式结果的函数可单独包含 [`db_transaction.h`](../ruvia-db/include/ruvia/db_transaction.h)、[`db_pipeline.h`](../ruvia-db/include/ruvia/db_pipeline.h)、[`db_stream_result.h`](../ruvia-db/include/ruvia/db_stream_result.h)。结果与编译期 SQL 校验分别见 [`db_result.h`](../ruvia-db/include/ruvia/db_result.h)、[`db_sql_literal.h`](../ruvia-db/include/ruvia/db_sql_literal.h)。
+按使用点选择公开头：独立客户端用 [`db_client.h`](../ruvia-db/include/ruvia/db_client.h)，宿主集成用 [`db_installer.h`](../ruvia-db/include/ruvia/db_installer.h)，池化执行器用 [`db_executor.h`](../ruvia-db/include/ruvia/db_executor.h)。接收独占会话、事务、流水线或流式结果的函数可分别包含 [`db_session.h`](../ruvia-db/include/ruvia/db_session.h)、[`db_transaction.h`](../ruvia-db/include/ruvia/db_transaction.h)、[`db_pipeline.h`](../ruvia-db/include/ruvia/db_pipeline.h)、[`db_stream_result.h`](../ruvia-db/include/ruvia/db_stream_result.h)。结果与编译期 SQL 校验分别见 [`db_result.h`](../ruvia-db/include/ruvia/db_result.h)、[`db_sql_literal.h`](../ruvia-db/include/ruvia/db_sql_literal.h)。
 
-编译门槛：`RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL`（`RUVIA_ENABLE_DATABASE` 随前者自动定义）；配置见 [`"ruvia/db_config.h"`](#api-db-config-h)，实现自定义缓存存储需单独包含 [`"ruvia/db_query_cache_store.h"`](#api-db-query-cache-store-h)。`db_query_result_cache`、`db_executor::query_result_cache()` 与 `db_client` 接受自定义 `db_query_cache_store` 的构造重载随 `RUVIA_ENABLE_DATABASE` 始终可用；`db_client` 直接借用 `redis_executor` 的缓存构造重载需 `RUVIA_ENABLE_REDIS`。
+编译门槛：启用 `RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL` 中的任一个即定义 `RUVIA_ENABLE_DATABASE`。配置见 [`"ruvia/db_config.h"`](#api-db-config-h)，实现自定义缓存存储需单独包含 [`"ruvia/db_query_cache_store.h"`](#api-db-query-cache-store-h)。`db_query_result_cache`、`db_executor::query_result_cache()` 与 `db_client` 接受自定义 `db_query_cache_store` 的构造重载随 `RUVIA_ENABLE_DATABASE` 始终可用；`db_client` 直接借用 `redis_executor` 的缓存构造重载需 `RUVIA_ENABLE_REDIS`。
 
 #### 4.1.1 定位与使用指引
 
@@ -1554,14 +1554,16 @@ auto report = ruvia::db_migrator::run(config, migrations);
 
 <a id="api-db-pg-h"></a>
 
-### 4.5 `"ruvia/db_pg_types.h"` / `"ruvia/db_pg_query.h"` / `"ruvia/db_pg_schema.h"` / `"ruvia/db_pg_repository.h"` —— PostgreSQL 专有类型、查询、ORM 扩展、执行器/事务、DDL、PL/pgSQL 与 TimescaleDB
+### 4.5 PostgreSQL 专有类型、查询、批量写入、通知订阅、ORM 扩展、DDL、PL/pgSQL 与 TimescaleDB
 
-源码：[../ruvia-db/include/ruvia/db_pg_types.h](../ruvia-db/include/ruvia/db_pg_types.h)、[../ruvia-db/include/ruvia/db_pg_query.h](../ruvia-db/include/ruvia/db_pg_query.h)、[../ruvia-db/include/ruvia/db_pg_schema.h](../ruvia-db/include/ruvia/db_pg_schema.h)、[../ruvia-db/include/ruvia/db_pg_repository.h](../ruvia-db/include/ruvia/db_pg_repository.h)
+源码：[db_pg_types.h](../ruvia-db/include/ruvia/db_pg_types.h)、[db_pg_query.h](../ruvia-db/include/ruvia/db_pg_query.h)、[db_pg_listener.h](../ruvia-db/include/ruvia/db_pg_listener.h)、[db_pg_schema.h](../ruvia-db/include/ruvia/db_pg_schema.h)、[db_pg_repository.h](../ruvia-db/include/ruvia/db_pg_repository.h)
 
 编译门槛：`RUVIA_ENABLE_POSTGRESQL`（纯 SQL/DDL 生成无需运行时连接；`pg_executor` / `pg_transaction` / `pg_session` 运行时要求目标池驱动为 `db_driver::postgresql`）。按职责选择公开头：
 - `"ruvia/db_pg_types.h"`：纯同步叶子头（`pg_*` 枚举、`pg_cursor_count`、查询/游标/冲突选项结构）；
 - `"ruvia/db_pg_query.h"`：`pg_expr`、`pg_field_reference` / `pg_column`、`pg_query`、`pg_executor`、`pg_transaction`、`pg_session` 和 `pg_unnest_batch`；批量列须等长，追加失败不留下半列。日期按 PostgreSQL 标量规则编码，支持 BC 和扩展年份，非法日期抛 `std::invalid_argument`；
-- [`"ruvia/db_pg_listener.h"`](../ruvia-db/include/ruvia/db_pg_listener.h)：`pg_listener(loop, config)` 持有池外专用连接。按顺序等待 `connect()`、`listen(channel)`、`receive()`，退订用 `unlisten(channel)` / `unlisten_all()`。任务必须在所属 Worker 上启动，同一时刻只能有一个在途操作；
+- `"ruvia/db_pg_listener.h"`：`pg_listener(loop, config)` 持有池外专用连接。按顺序等待 `connect()`、`listen(channel)`、`receive()`，退订用 `unlisten(channel)` / `unlisten_all()`。任务必须在所属 Worker 上启动，同一时刻只能有一个在途操作；
+  - `receive()` 返回的 `pg_notification` 包含 `channel_`、`payload_` 和 `backend_pid_`。任意线程调用 `close()` 或 Worker 停止时，接收返回 `std::nullopt`。
+  - 等待通知时取消或超时抛 `db_error`，保留订阅且不消费已排队的通知。传输失败或中断已发送但尚未收完结果的订阅命令会断开连接，须重新连接并订阅。
 - `"ruvia/db_pg_schema.h"`：DDL/过程/TimescaleDB 选项结构、`pg_procedure`、`pg_timescale`、`pg_schema`（零 `db_pg_query.h` / `db_executor.h` 依赖）；
 - `"ruvia/db_pg_repository.h"`：`pg_query_builder<E>`、`pg_write_query_builder<E>`。
 

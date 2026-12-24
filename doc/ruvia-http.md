@@ -3574,7 +3574,7 @@ public:
 追加导致总长度超出 `std::uint64_t` 抛 `std::length_error`；追加失败不改变已有片段。序列不自动插入分隔符、不生成 Range 元数据，不能用作升级或隧道握手正文。文件打开及校验由驱动完成，见 [Web 发送接口](ruvia-web.md#api-response-send-h)。
 
 ```cpp
-ruvia::http_response render(ruvia::context& c, const ruvia::shared_bytes& snapshot,
+ruvia::http_response render(ruvia::buffered_context& c, const ruvia::shared_bytes& snapshot,
                             std::size_t split, std::string proxies) {
     ruvia::response_body_sequence body;
     body.append_shared(snapshot, 0, split);
@@ -4418,6 +4418,8 @@ struct sse_message final {
 void append_sse_message(std::string& output, const sse_message& message);
 [[nodiscard]] std::string format_sse_message(const sse_message& message);
 ```
+
+`format_sse_comment(borrowed_text comment)` 生成完整的 UTF-8 注释块；`append_sse_comment(std::string& output, borrowed_text comment)` 将其追加到已有缓冲。CR、LF 和 CRLF 各自分隔注释行，末尾空行结束整个块。注释适合保活，不派发数据事件。非法 UTF-8 抛 `std::invalid_argument`。追加允许输入引用 `output`，失败保留已有字节。
 
 `sse_message` 可在格式化前保存，字段以 [`borrowed_text`](#api-borrowed-text-h) 零拷贝借用文本，同时拒绝临时拥有型字符串，避免保存的消息带着已经悬垂的视图。字段默认均为空/缺失。`data_` 缺失时不输出 `data` 字段（只有 event/id/retry 的块不会派发 MessageEvent）；`data_` 存在但为空时输出 `data:`，派发一个数据为空的事件。
 
@@ -5455,6 +5457,14 @@ struct http_url_parse_options final {
 
 [[nodiscard]] std::optional<http_url_view> parse_http_url(borrowed_text value RUVIA_LIFETIMEBOUND, http_authority_policy policy = http_authority_policy::rfc) noexcept;
 [[nodiscard]] std::optional<http_url_view> parse_http_url(borrowed_text value RUVIA_LIFETIMEBOUND, http_url_parse_options options) noexcept;
+
+struct http_url_normalize_options final {
+    bool strip_default_port_{true};
+    bool strip_trailing_host_dot_{true};
+    bool preserve_fragment_{true};
+};
+
+[[nodiscard]] std::optional<std::string> normalize_http_url(std::string_view value, http_url_normalize_options options = {}, http_url_parse_options parse_options = {});
 }
 ```
 
@@ -5463,6 +5473,7 @@ struct http_url_parse_options final {
 | `http_request_target_policy` | 请求目标、URL 与重定向路径/查询/片段语法策略：`strict_rfc3986`（默认，仅接受 RFC 3986 字符与良构百分号转义）或 `proxy_preserve_utf8`（反向代理兼容策略，保留可见 ASCII 与良构 UTF-8 序列，仍拒绝控制字节、空白、`#`、`\`、非法转义与路径编码 NUL `%00`）；scheme、authority 与 CONNECT 目标始终遵循严格 RFC 3986 / RFC 9110。 |
 | `is_valid_dns_domain_name(name)` | ASCII LDH 域名，标签 1–63 字节、总长至多 253；拒绝根点、空标签、首尾连字符、Unicode 与百分号转义；IDNA 与公共后缀策略由调用方负责。 |
 | `is_dns_subdomain_of(host, domain)` | 前置条件：两者均为已校验域名（本函数不校验）。按标签边界、ASCII 大小写不敏感匹配严格子域；相同名称不是子域。 |
+| `normalize_http_url(value, options, parse_options)` | 解析 HTTP(S)/WS(S) URL，返回拥有型字符串；非法输入返回 `std::nullopt`。将 scheme 和 ASCII 主机名转为小写，空路径补 `/`，保留查询。默认去掉主机末尾的根点及默认端口，保留片段；可分别关闭。 |
 | `split_uri_host_port(value, host, port, has_port)` | 借用拆分 RFC 3986 `host [":" port]`，保留 IP-literal 方括号；只校验分隔符，不校验 host / port 语法，不替代 authority 校验。拒绝不配对或不在开头的方括号、`]` 后除 `:` 外的字节、port 中的 `:` / `[` / `]`；空 host / port 可表示。成功时输出借用 `value`，失败返回 `false` 且输出未指定。`borrowed_text` 拒绝拥有字符的临时字符串。 |
 | `http_url_parse_options` | URL 解析双策略组合：`authority_policy_`（默认 `http_authority_policy::rfc`）与 `request_target_policy_`（默认 `http_request_target_policy::strict_rfc3986`）。 |
 | `parse_http_url(value, policy = rfc)` / `parse_http_url(value, options)` | 零分配拆解完整 URL：scheme 须为 `http` / `https` / `ws` / `wss`（ASCII 大小写不敏感）且后接 `//`；authority 按 `policy` / `options.authority_policy_` 经 [`parse_http_authority`](#api-http-authority-h) 解析（拒绝 userinfo 与 IPv6 zone，`endpoint` 严格策略见 8.1）；path、query、fragment 在 `strict_rfc3986` 下只接受 RFC 3986 ASCII 字符（pchar 与 `/`，query / fragment 另含 `?`）及良构百分号转义，在 `proxy_preserve_utf8` 下额外允许良构非 ASCII UTF-8 字节（两种策略均拒绝控制字节、裸空白、`\`、畸形转义与 path 中的 `%00`）。不做解码或点段归一化。语法违规或任一策略枚举值非法均返回 `std::nullopt`。 |
@@ -10860,7 +10871,7 @@ enum class websocket_feed_status : std::uint8_t { accepted, inactive, backpressu
 | `accepted` | 帧已排入输出 |
 | `not_open` | 连接已不在打开阶段（已发起或收到 Close、已终止） |
 | `invalid_opcode` | opcode 不是 `text` / `binary` / `ping` / `pong`，或控制帧带 `final_ = false`（控制帧不可分片，RFC 6455 §5.5） |
-| `message_too_large` | 消息累计（未压缩）长度超过 `message_limit_` |
+| `message_too_large` | 消息累计（未压缩）长度超过对应方向的消息上限 |
 | `invalid_text_payload` | 文本消息不是合法 UTF-8（跨分片校验） |
 | `control_frame_too_large` | Ping / Pong 负载超过 125 字节 |
 | `message_in_progress` | 分片数据消息尚未结束，只能提交控制帧或同 opcode 的后续分片 |
@@ -10953,6 +10964,7 @@ namespace ruvia {
 struct websocket_protocol_options final {
     protocol_byte_limit message_limit_{protocol_byte_limit::limited(default_max_websocket_message_bytes)};
     protocol_byte_limit receive_message_limit_{};
+    protocol_byte_limit send_message_limit_{};
     websocket_compression compression_{(websocket_compression{})};
     websocket_protocol_role role_{websocket_protocol_role::server};
     websocket_mask_key_generator mask_key_generator_{nullptr};
@@ -11009,8 +11021,9 @@ public:
 
 | 字段 | 默认值 | 语义 |
 | --- | --- | --- |
-| `message_limit_` | `limited(default_max_websocket_message_bytes)`（16 MiB） | 收发两个方向的整条消息上限（发送按未压缩长度，接收含重组与解压） |
+| `message_limit_` | `limited(default_max_websocket_message_bytes)`（16 MiB） | 接收整条消息的上限，也是发送方向未单独设限时使用的上限 |
 | `receive_message_limit_` | 默认构造的 `protocol_byte_limit` | 额外的仅接收上限，覆盖消息聚合与解压；输入取它与 `message_limit_` 的较小者，不改变发送上限 |
+| `send_message_limit_` | 默认构造的 `protocol_byte_limit` | 发送按压缩前的消息长度计量；`unlimited` 继承 `message_limit_`，显式设限时独立于接收上限 |
 | `compression_` | `websocket_compression{}`（未启用） | 握手协商结果，取自 [`http1_websocket_handshake_plan::compression()`](#api-websocket-handshake-h)、[`websocket_extended_connect_negotiation`](#api-websocket-handshake-common-h) 或 [`websocket_client_negotiation_result_view`](#api-websocket-client-handshake-h)；窗口位不在 `8..15` 时构造抛 `std::invalid_argument` |
 | `role_` | `server` | 固定入站掩码校验与出站掩码；非法枚举值构造抛 `std::invalid_argument` |
 | `mask_key_generator_` | `nullptr` | 客户端掩码键生成器；`client` 角色为空时构造抛 `std::invalid_argument` |

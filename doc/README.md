@@ -13,7 +13,15 @@
 | `ruvia::web` | [ruvia-web.md](ruvia-web.md) | [`ruvia-web/include/ruvia/`](../ruvia-web/include/ruvia) |
 | `ruvia::db` | [ruvia-db.md](ruvia-db.md) | [`ruvia-db/include/ruvia/`](../ruvia-db/include/ruvia) |
 
-手册按公开头组织，包含类型、函数与重载、公开成员、枚举、常量、概念和宏及其前置条件、借用期、移动后状态、并发车道与错误/终止分支；条件功能在所属 target 中说明，不另设平行手册。核心生命周期、协议状态机与 Web 驱动的契约分别在其定义 target 中维护，跨层只链接引用。
+### 按任务查阅
+
+| 任务 | 入口 |
+| --- | --- |
+| 并发执行、等待首个结果或切换 Worker | [任务组合](ruvia-core.md#api-task-combinators-h) · [有界通道与一次性交付](ruvia-core.md#api-worker-channel-h) · [进程信号](ruvia-core.md#api-process-signal-h) |
+| 接入 HTTP 服务、后台任务与日志 | [应用](ruvia-web.md#api-app-h) · [监听配置](ruvia-web.md#api-listen-config-h) · [路由签名](ruvia-web.md#api-route-handler-h) · [结构化日志](ruvia-web.md#api-log-h) |
+| 编码或传输大正文 | [增量 Base64](ruvia-http.md#api-binary-text-encoding-h) · [分段正文](ruvia-http.md#api-response-body-sequence) · [等待发送](ruvia-web.md#api-response-send-h) · [流式响应与 SSE](ruvia-web.md#api-streaming-h) |
+| 解析和修改 JSON、校验身份 | [模型与字段](ruvia-web.md#api-model-schema-h) · [可变 JSON 与合并补丁](ruvia-web.md#api-json-builder-h) · [JWT 声明与鉴权](ruvia-web.md#api-jwt-model-h) |
+| 访问数据、复用连接或订阅通知 | [SQL 执行与独占会话](ruvia-db.md#api-db-executor-h) · [PostgreSQL](ruvia-db.md#api-db-pg-h) · [关系型 ORM](ruvia-db.md#api-db-repository-h) · [Redis](ruvia-db.md#api-redis-executor-h) |
 
 ---
 
@@ -83,13 +91,13 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # 纯 Web 服务（零 DB / Redis 依赖）：
-find_package(ruvia 2.0 CONFIG REQUIRED COMPONENTS core http web)
+find_package(ruvia 2.0 CONFIG REQUIRED COMPONENTS web)
 
 add_executable(my_web_service src/main.cpp)
 target_link_libraries(my_web_service PRIVATE ruvia::web)
 
 # 启用数据库 / ORM / Redis 时额外请求 db 组件并链接 ruvia::db：
-# find_package(ruvia 2.0 CONFIG REQUIRED COMPONENTS core http web db)
+# find_package(ruvia 2.0 CONFIG REQUIRED COMPONENTS db)
 # target_link_libraries(my_data_service PRIVATE ruvia::db)
 ```
 
@@ -106,7 +114,7 @@ set_property(TARGET my_web_service PROPERTY RUVIA_CORE_USE_SYSTEM_ALLOCATOR ON)
 该属性设置在可执行文件或实际链接 Core 的动态库上，不设置在中间静态库上。进程内实际链接 Core 的目标须选择一致的分配器；该属性无法移除其他库已引入的全局分配器。CMake 不会根据编译或链接选项自动选择后端，Sanitizer 的编译和链接选项仍由下游设置。默认使用 mimalloc；构建 Ruvia 源码（包括 `add_subdirectory`）时可用 `-DRUVIA_CORE_USE_SYSTEM_ALLOCATOR=ON` 更改源码构建及其安装包的默认值。单个最终链接目标上的属性优先。安装包仍要求能找到 mimalloc 依赖，但系统分配器目标不链接它。选择系统分配器不会给预编译的 Ruvia 代码补充 Sanitizer 插桩。
 
 - **重编译**：不同版本、编译器或功能开关的库、对象文件与头文件不能混用，不承诺跨版本或跨开关 ABI；版本升级或更改开关后须重新编译并链接下游。
-- **CMake 版本**：安装包版本不得低于请求版本。`0.x` 要求主版本和次版本相同，`1.x` 起要求主版本相同。`2.0.0` 满足 `2.0` 请求，不满足 `1.x` 请求；需要锁定 `2.0.0` 时用 `find_package(ruvia 2.0.0 EXACT CONFIG REQUIRED COMPONENTS web)`。
+- **CMake 版本**：`find_package(ruvia 2.0 CONFIG REQUIRED COMPONENTS web)` 接受主版本为 `2` 且不低于请求版本的安装包。精确指定版本使用 `find_package(ruvia 2.0.0 EXACT CONFIG REQUIRED COMPONENTS web)`。
 
 <a id="ruvia-link-controllers"></a>
 #### 静态库中的控制器链接（`ruvia_link_controllers`）
