@@ -196,10 +196,10 @@ public:
             case task_delivery_kind::scope_child:
                 if constexpr (allow_scope_spawn) {
                     complete_task_group_child(storage_.scope_completion_);
+                    return std::noop_coroutine();
                 } else {
                     scoped_task_header::terminate_contract_violation();
                 }
-                return std::noop_coroutine();
         }
         return std::noop_coroutine();
     }

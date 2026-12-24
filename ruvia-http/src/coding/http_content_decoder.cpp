@@ -358,18 +358,16 @@ http_content_decode_result http_decode_chain<source>::decode(std::string_view wi
             ++cursor_;
         } else if (cursor_ != 0) {
             --cursor_;
+        } else if constexpr (source == decode_input::streamed) {
+            // A self-terminating coding may still be followed by invalid
+            // bytes. Only the transport can commit the representation EOF.
+            output.stream_.draining_ = false;
+            return {consumed, decode_need_input{}};
         } else {
-            if constexpr (source == decode_input::streamed) {
-                // A self-terminating coding may still be followed by invalid
-                // bytes. Only the transport can commit the representation EOF.
-                output.stream_.draining_ = false;
-                return {consumed, decode_need_input{}};
-            } else if constexpr (source == decode_input::transfer) {
-                if (step.holds<decode_complete>()) {
-                    for (std::size_t i = 0; i < edge_count_; ++i) {
-                        if (edges_[i].downstream_->state() != codec_state::finished) {
-                            return {consumed, decode_need_input{}};
-                        }
+            if (source == decode_input::transfer && step.holds<decode_complete>()) {
+                for (std::size_t i = 0; i < edge_count_; ++i) {
+                    if (edges_[i].downstream_->state() != codec_state::finished) {
+                        return {consumed, decode_need_input{}};
                     }
                 }
             }
