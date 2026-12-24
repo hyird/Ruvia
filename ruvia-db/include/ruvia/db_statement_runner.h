@@ -3,6 +3,7 @@
 #ifdef RUVIA_ENABLE_DATABASE
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <variant>
@@ -18,7 +19,7 @@
 
 namespace ruvia {
 
-template <typename entity_type>
+template <typename entity_type, typename executor_type>
 class db_query_builder;
 template <typename entity_type>
 class db_write_query_builder;
@@ -50,6 +51,7 @@ task<std::pair<result_type, std::uint64_t>> map_db_query_and_count(task<std::pai
 class db_statement_runner final {
 public:
     explicit db_statement_runner(const db_executor& executor) noexcept;
+    explicit db_statement_runner(const db_cached_executor& executor) noexcept;
     explicit db_statement_runner(db_transaction& transaction);
     db_statement_runner(db_transaction&&) = delete;
     db_statement_runner(const db_transaction&&) = delete;
@@ -68,9 +70,7 @@ public:
 
     template <typename result_type, typename mapper_type>
     [[nodiscard]] task<result_type> query_mapped(const db_query& query, mapper_type mapper) const {
-        auto prepared = start_query_task(query);
-        auto mapped = detail::map_db_query<result_type>(std::move(prepared), std::move(mapper));
-        return capability_scope().attach(std::move(mapped));
+        return query_mapped_as<result_type>(query, std::move(mapper), detail::db_cache_shape::rows);
     }
 
     template <typename result_type, typename mapper_type>
@@ -81,9 +81,9 @@ public:
     }
 
 private:
-    template <typename>
+    template <typename, typename>
     friend class db_repository;
-    template <typename>
+    template <typename, typename>
     friend class db_query_builder;
     template <typename>
     friend class db_write_query_builder;
@@ -91,13 +91,20 @@ private:
     friend class detail::db_write_builder_core;
 
     [[nodiscard]] task<db_exec_result> execute_prepared(std::string sql) const;
-    void require_streamable() const;
+    template <typename result_type, typename mapper_type>
+    [[nodiscard]] task<result_type> query_mapped_as(const db_query& query, mapper_type&& mapper, detail::db_cache_shape shape) const {
+        auto prepared = start_query_task(query, shape);
+        auto mapped = detail::map_db_query<result_type>(std::move(prepared), std::forward<mapper_type>(mapper));
+        return capability_scope().attach(std::move(mapped));
+    }
+    [[nodiscard]] db_statement_runner for_preload() const;
     [[nodiscard]] task<db_stream_result> query_stream_prepared(std::string sql, std::vector<db_value> params) const;
-    [[nodiscard]] task<db_rows> start_query_task(const db_query& query) const;
+    [[nodiscard]] task<db_rows> start_query_task(const db_query& query, detail::db_cache_shape shape = detail::db_cache_shape::rows) const;
     [[nodiscard]] task<std::pair<db_rows, std::uint64_t>> start_query_and_count_task(const db_query& query, const db_query& count) const;
     [[nodiscard]] ::ruvia::capability_scope& capability_scope() const;
 
     std::variant<db_executor, db_transaction_operations> target_;
+    std::shared_ptr<const detail::db_cache_policy> cache_;
 };
 
 }  // namespace ruvia

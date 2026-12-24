@@ -1,6 +1,8 @@
 #include <barrier>
 #include <future>
 #include <semaphore>
+#include <utility>
+#include <variant>
 
 #if !defined(_WIN32)
 #include <cerrno>
@@ -140,9 +142,9 @@ ruvia::task<void> answer(ruvia::request_stream& s) {
     std::string body = s.request().path() == "/proxy"
         ? std::string(s.connection().client().address().to_string()) + (s.connection().via_trusted_proxy() ? ":proxy:" : ":direct:") + (s.connection().scheme() == ruvia::http_scheme::https ? "https" : "http")
         : std::to_string(s.worker().id()) + ":" + std::to_string(s.connection().connection_id());
-    if (co_await s.stream().commit() == ruvia::stream_commit_result::body) {
-        co_await s.stream().write(body);
-        co_await s.stream().finish();
+    if (auto writer = co_await s.stream().commit()) {
+        co_await writer->write(body);
+        co_await std::move(*writer).finish();
     }
 }
 
@@ -229,8 +231,7 @@ TEST(Ruvia, independent_group_stages_before_loops_applies_proxies_and_rolls_back
     EXPECT_TRUE(request(tp.endpoint().port(), "/proxy", fwd).find("198.51.100.9:proxy:https") != std::string::npos && request(dp.endpoint().port(), "/proxy", fwd).find("127.0.0.1:direct:http") != std::string::npos);
     EXPECT_THROW(trusted.set_trusted_proxies({}), std::logic_error);
 
-    auto bad = secure(busy.local_endpoint().port(), 0, id);
-    bad.http_ = good.endpoint().port();
+    auto bad = tls_listener_cfg("127.0.0.1", busy.local_endpoint().port(), 0, id, good.endpoint().port());
     EXPECT_THROW(rt.call0(direct.add_listener(rt.w0(), std::move(bad))), std::system_error);
     expect_refused(good.endpoint());
     rt.call0(direct.add_listener(rt.w0(), plain_cfg(good.endpoint().port())));
@@ -465,7 +466,7 @@ TEST(Ruvia, independent_group_http3_migration_rebind_replacement_and_observers) 
     auto prev = client.start_request("GET", "/worker");
     const auto initial = client.finish_response(prev);
     ASSERT_TRUE(initial.status_ == 200 && !initial.body_.empty());
-    rt.call0(group.replace_tls_identities(rt.w0(), {.address_ = "127.0.0.1", .port_ = tcp.endpoint().port()}, secure(tcp.endpoint().port(), 0, rotated).tls_));
+    rt.call0(group.replace_tls_identities(rt.w0(), {.address_ = "127.0.0.1", .port_ = tcp.endpoint().port()}, tls_cfg(rotated)));
     EXPECT_EQ(ruvia::test::http3_test_client({asio::ip::address_v4::loopback(), udp.endpoint().port()}, rotated.ca_file_, "localhost", 5s).request("GET", "/worker").status_, 200);
     for (int gen = 0; gen != 2; ++gen) {
         for (const bool migrate : {true, false}) {
@@ -505,8 +506,7 @@ TEST(Ruvia, independent_group_mixed_listener_and_raw_adoption_detect_transport) 
     const auto port = res.endpoint().port();
     const ruvia::listener_endpoint target{.address_ = "127.0.0.1", .port_ = port};
     const ruvia::test::tls_identity first("mixed-group-first", "DNS:localhost"), second("mixed-group-second", "DNS:localhost");
-    auto cfg = secure(port, 0, first);
-    cfg.http_ = port;
+    auto cfg = tls_listener_cfg("127.0.0.1", port, 0, first, port);
     const auto check_both = [&](const ruvia::test::tls_identity& id) {
         EXPECT_TRUE(request(port, "/proxy").find("127.0.0.1:direct:http") != std::string::npos && tls_request(io, res.endpoint(), id).find("127.0.0.1:direct:https") != std::string::npos);
     };
@@ -521,7 +521,7 @@ TEST(Ruvia, independent_group_mixed_listener_and_raw_adoption_detect_transport) 
     EXPECT_NE(tls_request(io, res.endpoint(), second).find("127.0.0.1:direct:https"), std::string::npos);
     rt.call0(group.remove_listener(rt.w0(), target));
     expect_refused(res.endpoint());
-    cfg.tls_ = tls_cfg(second);
+    std::get<ruvia::mixed_http_service>(cfg.service_).https_.tls_ = tls_cfg(second);
     rt.call0(group.add_listener(rt.w0(), cfg));
     check_both(second);
 #if !defined(_WIN32)
@@ -542,9 +542,7 @@ TEST(Ruvia, independent_group_mixed_listener_and_raw_adoption_detect_transport) 
     asio::ip::tcp::acceptor acc(io, {asio::ip::address_v4::loopback(), 0});
     const auto raw_port = acc.local_endpoint().port();
     const ruvia::listener_endpoint raw_ep{.address_ = "127.0.0.1", .port_ = raw_port};
-    auto rcfg = secure(raw_port, 0, first);
-    rcfg.http_ = raw_port;
-    rcfg.dispatch_ = ruvia::listener_dispatch::connection;
+    ruvia::listen_config rcfg{.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = raw_port, .tls_ = ruvia::connection_tls{.config_ = tls_cfg(first), .plaintext_port_ = raw_port}}};
     auto cli = make_tls_client_ctx(&first.ca_file_);
     const auto probe = [&](bool secured, auto&& adopt_fn) {
         asio::ip::tcp::socket peer(io);
@@ -730,7 +728,7 @@ TEST(Ruvia, independent_group_force_remove_identity_self_invocation_and_protocol
     {
         ruvia::test::tcp_port_reservation p1(io), p2(io);
         const auto cfg = [](std::uint16_t p) {
-            return ruvia::listen_config{.address_ = "127.0.0.1", .http_ = p, .dispatch_ = ruvia::listener_dispatch::connection};
+            return ruvia::listen_config{.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = p}};
         };
         ruvia::http_server_group group(rt.loops_, [](const ruvia::worker_ref&) {
             return ruvia::http_server_callbacks{.connection_ = [](ruvia::server_connection& c) -> ruvia::task<void> {
@@ -880,7 +878,7 @@ TEST(Ruvia, independent_group_factory_builds_per_worker_routers_and_rolls_back_o
         EXPECT_TRUE(w.is_current());
         built.push_back(w.id());
         auto routes = std::make_unique<ruvia::router>(w);
-        routes->add("GET", "/who", [id = w.id()](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+        routes->add("GET", "/who", [id = w.id()](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
             co_return c.text(std::to_string(id));
         });
         routes->freeze();
@@ -888,7 +886,7 @@ TEST(Ruvia, independent_group_factory_builds_per_worker_routers_and_rolls_back_o
             return r->dispatch(s);
         }};
     });
-    rt.call0(group.add_connection_service(rt.w0(), {.address_ = "127.0.0.1", .http_ = port}));
+    rt.call0(group.add_connection_service(rt.w0(), {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port}}));
     rt.call0(group.start(rt.w0()));
     EXPECT_TRUE(built.size() == 2U && built[0] == rt.loops_[0].worker().id() && built[1] == rt.loops_[1].worker().id());
     for (std::size_t idx = 0; idx != group.worker_count(); ++idx) {

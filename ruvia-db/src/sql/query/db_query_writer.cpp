@@ -365,14 +365,18 @@ void query_sql_writer::row_lock_clause(const db_stored_lock& lock) {
             identifier(lock.tables_[i]);
         }
     }
-    if (lock.nowait_) {
-        sql_ += " NOWAIT";
-    }
-    if (lock.skip_locked_) {
-        if (!pg() && lock.mode_ != db_row_lock_mode::update) {
-            unsupported("SKIP LOCKED for a shared lock");
-        }
-        sql_ += " SKIP LOCKED";
+    switch (lock.wait_) {
+        case db_row_lock_wait::wait:
+            break;
+        case db_row_lock_wait::nowait:
+            sql_ += " NOWAIT";
+            break;
+        case db_row_lock_wait::skip_locked:
+            if (!pg() && lock.mode_ != db_row_lock_mode::update) {
+                unsupported("SKIP LOCKED for a shared lock");
+            }
+            sql_ += " SKIP LOCKED";
+            break;
     }
 }
 

@@ -159,24 +159,24 @@ public:
     RUVIA_GET_WS("/websocket", websocket, (ruvia::websocket_route_config{.deflate_ = {.enabled_ = true}}));
     RUVIA_ROUTES_END
 
-    ruvia::task<ruvia::http_response> hello(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> hello(ruvia::buffered_context& c) {
         co_return c.text("hello over http/3");
     }
-    ruvia::task<ruvia::http_response> echo(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> echo(ruvia::buffered_context& c) {
         co_return c.text(std::string(co_await c.read_body_text_view()));
     }
-    ruvia::task<void> stream(ruvia::context& c) {
-        auto& w = c.stream_text();
-        if (co_await w.commit() == ruvia::stream_commit_result::completed) {
+    ruvia::task<void> stream(ruvia::stream_context& c) {
+        auto w = co_await c.stream_text().commit();
+        if (!w) {
             co_return;
         }
         for (int i = 0; i < stream_chunks; ++i) {
-            co_await w.write("chunk-" + std::to_string(i) + ";");
-            (void)co_await w.sleep(2ms);
+            co_await w->write("chunk-" + std::to_string(i) + ";");
+            (void)co_await w->sleep(2ms);
         }
-        co_await w.finish();
+        co_await std::move(*w).finish();
     }
-    ruvia::task<void> upload_trailer(ruvia::context& c) {
+    ruvia::task<void> upload_trailer(ruvia::stream_context& c) {
         const std::array<ruvia::http_header_view, 1> hints{{{"link", "</app.css>; rel=preload"}}};
         co_await c.inform(ruvia::http_interim_response_head(ruvia::http_status::early_hints, hints));
         std::size_t bytes = 0;
@@ -185,26 +185,26 @@ public:
         }
         const auto checksum = c.trailer("x-upload-checksum").value_or("missing");
         const std::array th{ruvia::http_header_view{"Trailer", "x-response-trailer"}};
-        auto& out = c.stream_text({.headers_ = th});
-        if (co_await out.commit() == ruvia::stream_commit_result::completed) {
+        auto out = co_await c.stream_text({.headers_ = th}).commit();
+        if (!out) {
             co_return;
         }
-        co_await out.write("uploaded:" + std::to_string(bytes) + ":" + std::string(checksum));
+        co_await out->write("uploaded:" + std::to_string(bytes) + ":" + std::string(checksum));
         const ruvia::http_header_view trailers[] = {{"x-response-trailer", "verified"}};
-        co_await out.finish(trailers);
+        co_await std::move(*out).finish(trailers);
     }
-    ruvia::task<void> events(ruvia::context& c) {
-        auto w = c.stream_sse();
-        if (co_await w.commit() == ruvia::stream_commit_result::completed) {
+    ruvia::task<void> events(ruvia::stream_context& c) {
+        auto w = co_await c.stream_sse().commit();
+        if (!w) {
             co_return;
         }
         for (int i = 0; i < 3; ++i) {
             const auto id = std::to_string(i), data = "item-" + id;
-            co_await w.write({.data_ = data, .event_ = "tick", .id_ = id});
+            co_await w->write({.data_ = data, .event_ = "tick", .id_ = id});
         }
-        co_await w.finish();
+        co_await std::move(*w).finish();
     }
-    ruvia::task<ruvia::http_response> push_and_origin(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> push_and_origin(ruvia::buffered_context& c) {
         const std::string origin("https://" + std::string(c.request().authority()));
         const std::array<std::string_view, 1> origins{origin};
         (void)c.advertise_origins(origins);
@@ -214,13 +214,13 @@ public:
         }
         co_return c.text("origin-and-push");
     }
-    ruvia::task<ruvia::http_response> file(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> file(ruvia::buffered_context& c) {
         co_return co_await c.file({.path_ = served_file_path});
     }
-    ruvia::task<ruvia::http_response> worker(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> worker(ruvia::buffered_context& c) {
         co_return c.text(std::to_string(c.worker().id()));
     }
-    ruvia::task<ruvia::http_response> slow(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> slow(ruvia::buffered_context& c) {
         slow_entered = true;
         (void)co_await ruvia::sleep_for(c.worker(), 1h, c.stop_token());
         co_return c.text("slow-done");
@@ -497,7 +497,7 @@ TEST(Ruvia, independent_http3_connect_retained_read_views_obey_inbound_budget) {
             }
         }},
             {.max_inbound_buffer_bytes_per_worker_ = inbound_limit, .max_inbound_buffer_bytes_per_connection_ = inbound_limit});
-        server.append_listener({.address_ = "127.0.0.1", .https_ = res.port(), .http3_ = res.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}}}, .dispatch_ = ruvia::listener_dispatch::request_stream});
+        server.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = res.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}}}, .dispatch_ = ruvia::http_dispatch::request_stream, .transport_ = ruvia::http3_service{.port_ = res.port()}}});
         std::exception_ptr err;
         try {
             co_await server.start();
@@ -562,7 +562,7 @@ TEST(Ruvia, a_multi_worker_app_serves_http3_and_closes_it_on_stop) {
     app.use<refused_connect_hold>()
         .set_workers({.worker_count_ = 4})
         .set_server_config({.max_buffered_body_bytes_ = 4 * 1024 * 1024})
-        .set_listeners({{.address_ = "127.0.0.1", .https_ = port, .http3_ = port, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}}}}})
+        .set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = port, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}}}, .transport_ = ruvia::http3_service{.port_ = port}}}})
         .add_start_hook([&started] {
         started.release();
     });
@@ -843,7 +843,7 @@ TEST(Ruvia, http3_client_udp_tunnel_shutdown_and_reused_connection_retry) {
                 s.respond(s.text("missing", {.status_ = ruvia::http_status::not_found}));
             }
         }});
-        server.append_listener({.address_ = "127.0.0.1", .https_ = res.port(), .http3_ = res.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}}}, .dispatch_ = ruvia::listener_dispatch::request_stream});
+        server.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = res.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}}}, .dispatch_ = ruvia::http_dispatch::request_stream, .transport_ = ruvia::http3_service{.port_ = res.port()}}});
         const std::string base_url = "https://localhost:" + std::to_string(res.port());
         const auto make_cfg = [&] {
             ruvia::http_client_config cfg{.base_url_ = base_url, .connection_limits_ = {.max_open_ = 1}, .versions_ = {.http1_ = false, .http2_ = false, .http3_ = true}};

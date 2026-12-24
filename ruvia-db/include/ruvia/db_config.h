@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <variant>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/checked_integer.h"
@@ -117,22 +118,20 @@ struct db_cache_config final {
     std::string key_prefix_{"ruvia:query-result-cache"};
 };
 
-// application startup resolves redis_alias_ to its existing worker-local Redis
-// capability unless a custom store_ is supplied.
+// 字符串表示本 Worker 已注册的 Redis 别名；自定义存储不能为 nullptr。
+using db_query_cache_backend = std::variant<std::string, std::shared_ptr<db_query_cache_store>>;
+
 struct db_query_cache_registration final {
-    std::string redis_alias_{"default"};
+    db_query_cache_backend backend_{"default"};
     db_cache_config policy_{};
-    // Optional custom backing store; when set, redis_alias_ is ignored.
-    std::shared_ptr<db_query_cache_store> store_{};
 };
 
-// Per-query cache setting.
+// Borrowed input. db_executor::with_cache snapshots the id and tags.
 struct db_cache_options final {
     // Empty: the key is derived from the SQL and its parameters.
     borrowed_text id_{};
     // Empty: db_cache_config::duration_. Must be positive.
     std::optional<timeout_duration> duration_{};
-    bool enabled_{true};
     // Optional invalidation tags (combined with tables inferred from SQL).
     borrowed_span<std::string_view> tags_{};
 };
@@ -140,8 +139,7 @@ struct db_cache_options final {
 struct db_registration_config final {
     borrowed_text alias_{"default"};
     db_config config_{};
-    // Uses Redis unless a custom db_query_cache_store is supplied; without
-    // Redis support, use_db() requires store_ to be set.
+    // 未启用 Redis 时，注册查询缓存必须选择自定义存储。
     std::optional<db_query_cache_registration> query_cache_{};
 };
 

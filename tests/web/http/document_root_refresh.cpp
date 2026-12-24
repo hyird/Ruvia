@@ -109,7 +109,7 @@ public:
                     return r->dispatch(s);
                 }};
             },
-            {{.address_ = "127.0.0.1", .http_ = endpoint_.port()}},
+            {{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = endpoint_.port()}}},
             {.connection_scan_interval_ = 5ms}),
         refresher_(host_.rt().submit0(publisher_.run_periodic_refresh(host_.rt().w0(), refresh_stop_.token()))) {}
     ~multi_worker_root_server() {
@@ -341,7 +341,7 @@ TEST(Ruvia, document_root_publisher_mounts_independently_onto_standalone_router_
         ruvia::static_root_publisher moved_src(publisher), moved_dst(std::move(moved_src));
         EXPECT_FALSE(moved_src.valid());
         EXPECT_THROW(r.set_static_root(moved_src), std::invalid_argument);
-        r.get("/api/ping", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+        r.get("/api/ping", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
             co_return c.text("pong");
         });
         r.set_static_root(std::move(moved_dst));

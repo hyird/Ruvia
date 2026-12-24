@@ -85,6 +85,15 @@ struct db_query_backend final {
     db_query_cache_state* cache_{nullptr};
 };
 
+// Owned once by the cached executor and its ORM views. The plan consumes this
+// snapshot synchronously; only owned keys, tags and durations reach a cold task.
+struct db_cache_policy final {
+    explicit db_cache_policy(db_cache_options options);
+    std::string id_;
+    std::optional<std::chrono::milliseconds> duration_;
+    std::vector<std::string> tags_;
+};
+
 struct db_query_step final {
     prepared_db_statement statement_;
     // Present only when a configured cache applies to this statement.
@@ -99,7 +108,7 @@ struct db_query_step final {
 struct db_query_plan final {
     db_query_step first_;
     std::optional<db_query_step> second_;
-    [[nodiscard]] static db_query_plan prepare(const db_query& query, const db_query* count, const db_query_backend& backend);
+    [[nodiscard]] static db_query_plan prepare(const db_query& query, const db_query* count, const db_query_backend& backend, const db_cache_policy* cache = nullptr, db_cache_shape shape = db_cache_shape::rows);
 };
 
 template <bool with_count>

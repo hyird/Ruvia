@@ -70,9 +70,9 @@ class listener_backend;
 // worker accepted it; the host then serves as before.
 class listener_controls {
 public:
-    // Validates and loads `configs` as the host's listen() would (an endpoint
-    // a listener already serves throws std::invalid_argument), with any
-    // inherited_sockets_, on caller's blocking pool; owner threads bind or
+    // Compiles `configs` and takes custody of inherited sockets at the call.
+    // An endpoint a listener already serves throws std::invalid_argument.
+    // TLS and route preparation use caller's blocking pool; owner threads bind or
     // adopt the sockets. Returns once every worker prepared the whole batch;
     // nothing accepts before activate(). Any failure rolls the whole batch
     // back. One configuration is a one-element span.
@@ -132,10 +132,10 @@ private:
 // application::callbacks(). An empty member installs nothing, and its path
 // does no observation work.
 struct http_server_callbacks final {
-    // Serves every listener_dispatch::request_stream listener (see
+    // Serves every http_dispatch::request_stream listener (see
     // request_stream); a host with such a listener requires it.
     request_stream_callback request_stream_{};
-    // Serves every listener_dispatch::connection listener (see
+    // Serves every connection_service (see
     // server_connection); a host with such a listener requires it.
     connection_callback connection_{};
     access_log_callback access_{};
@@ -174,7 +174,7 @@ template <typename derived_type>
 class standalone_host_configuration {
 public:
     // Before start only: stages owned listener configuration without loading
-    // credentials; start() loads and checks it, dispatch_ included.
+    // credentials; start() loads credentials and checks required callbacks.
     // append_listener(config) appends one staged listener; set_listeners()
     // replaces staged listeners; clear_listeners() clears staged listeners.
     // Runtime additions use add_listener().
@@ -228,7 +228,7 @@ public:
     [[nodiscard]] task<prepared_listener> prepare_listeners(argument_list<listen_config> configs) &;
     [[nodiscard]] task<void> add_listener(listen_config config) &;
     // Stages or adds a TCP/TLS service without binding a listening socket.
-    // http_/https_ identify it for adopt(); HTTP/3, inherited listeners and
+    // Its TCP endpoints identify it for adopt(); HTTP/3, inherited listeners and
     // automatic redirects require append_listener() / set_listeners() instead.
     [[nodiscard]] task<void> add_connection_service(listen_config config) &;
     // Takes ownership even on failure. The socket must be connected and not

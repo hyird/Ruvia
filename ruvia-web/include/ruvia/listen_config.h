@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
+#include <variant>
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
@@ -35,113 +37,84 @@ struct listener_sockets final {
     std::vector<native_socket> http3_{};
 };
 
-// What a listener serves on the connections it accepts.
-enum class listener_dispatch : std::uint8_t {
-    // HTTP through the application's routes, middleware and controllers.
-    // Only application has routes; http_server and http_server_group reject
-    // it (their request_stream callback may await router::dispatch()).
+// HTTP 默认由 application 的路由或独立宿主的 request_stream_ 处理。
+// 显式选择 routes 仅用于 application。原始连接是独立服务，不参与 HTTP 分派。
+enum class http_dispatch : std::uint8_t {
     routes,
-    // The host's request_stream callback (http_server_callbacks::request_stream_)
-    // receives each HTTP request --
-    // HTTP/1.1, HTTP/2 and HTTP/3 alike -- as a request_stream.
     request_stream,
-    // The host's connection callback (http_server_callbacks::connection_)
-    // receives each accepted connection
-    // -- on a TLS listener once its handshake completed -- as a byte stream
-    // (server_connection); the server parses no HTTP on it.
-    connection,
 };
 
-// One bind address with optional HTTP, HTTPS and HTTP/3 service ports,
-// independent of the wire protocol. application validates and expands this
-// value atomically. An omitted port disables that service. auto_https_redirect_
-// targets the HTTPS service port. POSIX listeners require SO_REUSEADDR and
-// SO_REUSEPORT. Workers bind independently except for TCP on macOS, where
-// they share an accept queue. On Windows the acceptor binds exclusively
-// (SO_EXCLUSIVEADDRUSE, see application_worker_config::worker_count_). inherited_sockets_
-// replaces either binding with sockets bound elsewhere.
+struct http_service final {
+    port_number port_{};
+    std::optional<http_dispatch> dispatch_{};
+    bool proxy_protocol_{false};
+};
+
+// TCP 必须先接收完整的 PROXY v1/v2 头，再检测 TLS 或解析 HTTP；不猜测、不降级。
+// PROXY 命令的源地址替代真实对端，LOCAL 或没有 IP 端点时保留真实对端。
+struct proxy_protocol final {};
+
+#if defined(RUVIA_ENABLE_HTTP3)
+// 与 HTTPS 共用身份；独立 UDP 端口可以与 TCP 同号。QUIC 仅用 TLS 1.3 和 h3。
+struct http3_service final {
+    port_number port_{};
+    // HTTPS 响应未显式设置 Alt-Svc 时自动通告此服务；ma 必须为正。
+    std::chrono::seconds alt_svc_max_age_{std::chrono::hours(24)};
+    // 0-RTT 可重放；不安全方法返回 425。
+    bool early_data_{false};
+    bool retry_{false};
+};
+#endif
+
+struct https_service final {
+    port_number port_{};
+    tls_config tls_{};
+    std::optional<http_dispatch> dispatch_{};
+    // 默认直接接入 TCP。强制 PROXY 前缀和配对 HTTP/3 互斥。
+#if defined(RUVIA_ENABLE_HTTP3)
+    using transport = std::variant<std::monostate, proxy_protocol, http3_service>;
+#else
+    using transport = std::variant<std::monostate, proxy_protocol>;
+#endif
+    transport transport_{};
+};
+
+// 两端共用 HTTPS 的分派与 PROXY 策略。端口相同时只绑定一个 TCP socket，
+// 首字节 0x16 选 TLS，其余选明文；TLS 失败绝不回退。仅明文端可自动重定向。
+struct mixed_http_service final {
+    port_number http_port_{};
+    https_service https_{};
+    bool auto_https_redirect_{false};
+};
+
+struct connection_tls final {
+    tls_config config_{};
+    // 仅原始 TLS 可自定 ALPN，按服务器偏好排列，每个名称 1..255 字节。
+    // 空列表默认 h2、http/1.1；对端提供 ALPN 却无交集时握手失败。
+    std::vector<std::string> alpn_{};
+    // 同时接入明文；与 TLS 端口相等时按首字节分流。
+    std::optional<port_number> plaintext_port_{};
+};
+
+// 只调用 connection_，不解析 HTTP。未设 tls_ 时 port_ 为明文端口，
+// 否则为 TLS 端口，握手完成后才交给回调。
+struct connection_service final {
+    port_number port_{};
+    std::optional<connection_tls> tls_{};
+    bool proxy_protocol_{false};
+};
+
+using listener_service = std::variant<http_service, https_service, mixed_http_service, connection_service>;
+
+// POSIX 要求 SO_REUSEADDR 和 SO_REUSEPORT；各 Worker 独立绑定，
+// 仅 macOS 的 TCP 监听共享接入队列。Windows 由 acceptor 独占绑定。
 struct listen_config final {
-    // Numeric IPv4 or IPv6 bind address, normalized when application::listen consumes
-    // this configuration.
+    // 同步消费数字 IPv4/IPv6 地址；每个启用的端口必须非零。
     borrowed_text address_{"0.0.0.0"};
     // 未设置时保留操作系统默认；显式值仅接受 IPv6 地址，绑定前同时
     // 应用于 TCP 与 QUIC UDP。继承 socket 必须已经具有相同的值。
     std::optional<bool> ipv6_only_{};
-    // Values are checked before narrowing; an enabled service must be non-zero.
-    std::optional<port_number> http_{};
-    std::optional<port_number> https_{};
-    // Equal HTTP and HTTPS ports share one physical TCP listener. Before
-    // consuming input, first byte 0x16 selects TLS; every other byte selects
-    // plaintext, including for connection dispatch. Detection shares the TLS
-    // handshake deadlines; TLS failures never retry as plaintext. Distinct
-    // ports keep their strict plaintext / TLS behavior.
-    // HTTP/3 (RFC 9114) over QUIC on this UDP port, serving the HTTPS
-    // listener's tls_ identities with TLS 1.3 and ALPN "h3" only. Requires
-    // https_ and a build with RUVIA_ENABLE_HTTP3; it may equal the https_
-    // number, since UDP and TCP ports are distinct. Every response of the
-    // HTTPS listener (HTTP/1.1 and HTTP/2) then advertises it with
-    // `Alt-Svc: h3=":<port>"; ma=<http3_alt_svc_max_age_>` (RFC 7838 §3)
-    // unless the application set its own Alt-Svc field. POSIX workers each
-    // bind the UDP port with SO_REUSEPORT and steer packets of a connection
-    // to the worker that owns it by its connection ID. On Windows the
-    // acceptor thread owns the UDP socket exclusively: it steers each packet
-    // to the worker its connection ID names, a new connection's Initial to
-    // the worker a keyed hash of the client's chosen ID selects (so its
-    // retransmissions reach the same worker), and sends the datagrams workers
-    // hand back through a bounded queue -- one past the bound is lost, as UDP
-    // may lose any. Active client connection migration and NAT rebinding are
-    // supported, 0-RTT is opt-in via http3_early_data_, stateless Retry address
-    // validation is opt-in via http3_retry_, Stateless Reset is sent for
-    // retired server connection IDs, and CONNECT, RFC 9220 WebSocket and
-    // RFC 9297/9298 CONNECT-UDP / HTTP Datagrams are supported. The server
-    // limits apply per request stream as for HTTP/2: idle_timeout_ governs an
-    // idle connection, the advertised QUIC max_idle_timeout exceeds it by two
-    // connection_scan_interval_ plus the 2 s close grace so the drain below
-    // ends first (a peer advertising less still bounds it, RFC 9000 §10.1),
-    // header_completion_timeout_ bounds the handshake, and a request body or an
-    // output wait (the peer not acknowledging) that outlasts its timeout
-    // resets only that stream with H3_REQUEST_CANCELLED. A request cap or
-    // connection timeout sends the shutdown-notice GOAWAY, the final GOAWAY
-    // after min(1 s, three probe timeouts), then CONNECTION_CLOSE with
-    // H3_NO_ERROR once every admitted stream closed (RFC 9114 §5.2);
-    // application::request_stop() sends CONNECTION_CLOSE(H3_NO_ERROR) at once.
-    std::optional<port_number> http3_{};
-    // Alt-Svc freshness lifetime (RFC 7838 §3 "ma"); must be positive.
-    std::chrono::seconds http3_alt_svc_max_age_{std::chrono::hours(24)};
-    // Enable replayable QUIC 0-RTT; unsafe methods are rejected with 425.
-    bool http3_early_data_{false};
-    // Require stateless QUIC Retry address validation before opening a session.
-    bool http3_retry_{false};
-    tls_config tls_{};
-    bool auto_https_redirect_{false};
-    // On a shared HTTP/HTTPS port only plaintext connections redirect; TLS
-    // connections serve normally, including HTTP/2 and any paired HTTP/3.
-    // Applies to the http_, https_ and http3_ services alike; with
-    // auto_https_redirect_ the http_ service only redirects.
-    // listener_dispatch::connection rejects http3_ and auto_https_redirect_
-    // (std::invalid_argument), since neither serves a byte stream.
-    // Unset: application serves routes; http_server and http_server_group
-    // derive it from their callbacks -- request_stream when only
-    // request_stream_ is set, connection when only connection_ is set -- and
-    // reject (std::invalid_argument) a listener whose host sets both or
-    // neither. An explicit value whose callback is absent is rejected too.
-    // Standalone hosts resolve and check it when the listener is loaded:
-    // start() for listen(), the call itself for add_listener(),
-    // prepare_listeners() and add_connection_service().
-    std::optional<listener_dispatch> dispatch_{};
-    // Every connection of the TCP services must begin with a PROXY protocol
-    // header (HAProxy PROXY protocol v1 or v2); nothing is guessed, and a
-    // connection without a valid header is closed before TLS or HTTP. The
-    // Header limit: 4096 bytes (v1: 107 bytes). The absolute deadline is the
-    // smaller of header_completion_timeout_ and a configured
-    // request_header_timeout_. A PROXY command's
-    // source becomes the connection's remote endpoint for every consumer --
-    // admission, open/close events, connection_info, access logs, rate limiting and
-    // the trusted-proxy check; a LOCAL command, or an address family without
-    // IP endpoints, keeps the real peer. The local endpoint stays the
-    // socket's. Rejected (std::invalid_argument) with http3_, which has no
-    // byte stream to carry it.
-    bool proxy_protocol_{false};
+    listener_service service_{};
     // Sockets that replace binding the services they name, for example ones
     // another process exported with application::duplicate_listener_sockets()
     // and passed across exec. Each must already serve its service on address_
@@ -154,7 +127,7 @@ struct listen_config final {
     // call, never a handle the host already holds for a staged listener.
     // An empty vector binds as usual.
     // The next run() consumes them, whatever its outcome, and later runs
-    // bind; handles listen() replaces unconsumed close. On POSIX a vector
+    // bind; replacing staged listeners closes unconsumed handles. On POSIX a vector
     // holds one socket per worker, else run() (or add_listener()) throws
     // std::invalid_argument; socket i serves worker i, and for http3_ it must
     // be the i-th member of its SO_REUSEPORT group, as
@@ -170,7 +143,7 @@ struct listen_config final {
 };
 
 // Names one TCP service a listen_config enabled: its address_, normalized
-// the same way, and its http_ or https_ port. A paired HTTP/3 service is
+// the same way, and its plaintext or TLS port. A paired HTTP/3 service is
 // reached through its HTTPS endpoint.
 struct listener_endpoint final {
     borrowed_text address_{"0.0.0.0"};
@@ -199,8 +172,8 @@ struct adopt_options final {
 };
 
 // Live connections of one serving or removed-but-not-retired listener, named
-// as its listener_endpoint: the normalized address_ text and its http_ or
-// https_ port. A paired HTTP/3 service's QUIC connections count under its
+// as its listener_endpoint: the normalized address_ text and its plaintext
+// or TLS port. A paired HTTP/3 service's QUIC connections count under its
 // HTTPS endpoint.
 struct listener_stats final {
     ip_address address_{};

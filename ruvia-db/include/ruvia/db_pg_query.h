@@ -318,7 +318,7 @@ public:
     RUVIA_DETAIL_PG_FLUENT_T(with, (std::string_view name, db_query_clauses<source_type>&& query, const pg_cte_options& options = {}), with_query(name, std::move(query.target_query()), options))
     RUVIA_DETAIL_PG_FLUENT_T(combine, (pg_set_operation operation, const db_query_clauses<source_type>& query), combine_query(operation, query.target_query()))
     RUVIA_DETAIL_PG_FLUENT_T(combine, (pg_set_operation operation, db_query_clauses<source_type>&& query), combine_query(operation, std::move(query.target_query())))
-    RUVIA_DETAIL_PG_FLUENT_DECL(on_conflict, (const pg_conflict_options& conflict), (conflict))
+    RUVIA_DETAIL_PG_FLUENT_DECL(on_conflict, (pg_conflict_options conflict), (std::move(conflict)))
     RUVIA_DETAIL_PG_FLUENT_DECL(update_from, (std::string_view table, std::string_view alias = {}), (table, alias))
     RUVIA_DETAIL_PG_FLUENT_T(update_from, (const db_query_clauses<source_type>& query, std::string_view alias), update_from_query(query.target_query(), alias))
     RUVIA_DETAIL_PG_FLUENT_DECL(delete_using, (std::string_view table, std::string_view alias = {}), (table, alias))

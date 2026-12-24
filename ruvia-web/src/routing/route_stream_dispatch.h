@@ -51,7 +51,7 @@ void validate_response_stream_status(const http_request& request, const http_res
 // Plain forwarding functions, not coroutines: each returns the sink's own task,
 // so a streamed chunk costs exactly the sink's frame and no wrapper frame.
 template <typename sink>
-task<stream_commit_result> response_stream_commit_thunk(void* target) {
+task<void> response_stream_commit_thunk(void* target) {
     return static_cast<sink*>(target)->commit();
 }
 
@@ -86,13 +86,8 @@ void response_stream_release_context_thunk(void* target) noexcept {
 }
 
 template <typename sink>
-bool response_stream_committed_thunk(void* target) noexcept {
-    return static_cast<sink*>(target)->committed();
-}
-
-template <typename sink>
-[[nodiscard]] response_stream_writer make_response_stream_writer(sink& sink_value) noexcept {
-    return streaming_access::make_response_stream_writer(sink_value.worker(), &sink_value, sink_value.output_interrupts(), &response_stream_commit_thunk<sink>, &response_stream_write_thunk<sink>, &response_stream_end_thunk<sink>, &response_stream_sleep_thunk<sink>, &response_stream_bind_context_thunk<sink>, &response_stream_release_context_thunk<sink>, &response_stream_committed_thunk<sink>, &response_stream_aborted_thunk<sink>);
+[[nodiscard]] response_stream_channel make_response_stream_channel(sink& sink_value) noexcept {
+    return response_stream_channel(sink_value.worker(), &sink_value, sink_value.output_interrupts(), &response_stream_commit_thunk<sink>, &response_stream_write_thunk<sink>, &response_stream_end_thunk<sink>, &response_stream_sleep_thunk<sink>, &response_stream_bind_context_thunk<sink>, &response_stream_release_context_thunk<sink>, sink_value.state(), &response_stream_aborted_thunk<sink>);
 }
 
 class response_stream_completed final {
@@ -238,9 +233,9 @@ template <typename sink>
 // Drives a response-stream route over an already-constructed writer and state.
 // Connection persistence remains a transport concern when a buffered response
 // is returned.
-[[nodiscard]] task<response_stream_dispatch_result> dispatch_response_stream_with(response_stream_writer& response_stream, const response_stream_state& state, const route_table& routes_value, const http_request& request, const resolved_route& route, const context_services& services, function_ref<bool() noexcept> peer_aborted);
+[[nodiscard]] task<response_stream_dispatch_result> dispatch_response_stream_with(response_stream_channel& response_stream, const response_stream_state& state, const route_table& routes_value, const http_request& request, const resolved_route& route, const context_services& services, function_ref<bool() noexcept> peer_aborted);
 
-// listener_dispatch::request_stream: what a request stream connection resolves
+// http_dispatch::request_stream: what a request stream connection resolves
 // every request to in place of the route table, and the one run of the
 // application's request_stream callback every transport reaches through it.
 
@@ -262,7 +257,7 @@ template <typename sink>
 // upgrade route built. `accept` commits the success head and establishes the
 // tunnel; a refusal writes through the protocol's ordinary response stream,
 // which the upgrade driver must bind before dispatching this context.
-[[nodiscard]] task<void> serve_request_stream_tunnel(context& context_value, const request_stream_tunnel_accept& accept, const request_stream_websocket_accept* accept_websocket = nullptr);
+[[nodiscard]] task<void> serve_request_stream_tunnel(stream_context& context_value, const request_stream_tunnel_accept& accept, const request_stream_websocket_accept* accept_websocket = nullptr);
 
 // The context retains header storage through handshake construction. The
 // protocol plan copies the views before this temporary pointer table is freed.
@@ -478,7 +473,7 @@ struct tunnel_upgrade_session_operation final {
         }
     }
 
-    [[nodiscard]] task<void> operator()(context& context_value) {
+    [[nodiscard]] task<void> operator()(stream_context& context_value) {
         if (is_request_stream_tunnel_route(resolved_.route())) {
             auto accept = [this, &context_value](http_status_code, http_tunnel_route_config config) {
                 return accept_request_stream_tunnel(context_value, config);
@@ -550,7 +545,7 @@ struct websocket_upgrade_session_operation final {
     commit_upgrade_type& commit_upgrade_;
     std::optional<session_type>& session_;
 
-    [[nodiscard]] task<void> operator()(context& context_value) {
+    [[nodiscard]] task<void> operator()(stream_context& context_value) {
         const auto response_headers_value = websocket_response_headers(context_value);
         std::optional<websocket_upgrade_commit<stream_type>> committed;
         if constexpr (requires { commit_upgrade_(context_value, response_headers_value).operator co_await(); }) {

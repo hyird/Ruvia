@@ -56,7 +56,7 @@ TEST(Ruvia, document_root_shutdown_cancels_old_snapshot_lease_and_restarts_refre
     auto& app = ruvia::app();
     app.set_workers({.worker_count_ = 3})
         .set_server_config({.connection_scan_interval_ = 5ms})
-        .set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}})
+        .set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = endpoint.port()}}})
         .use<hold_root_request>()
         .set_static_root({.root_ = dir.path(), .refresh_interval_ = 20ms})
         .add_start_hook([] {

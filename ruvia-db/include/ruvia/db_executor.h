@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -35,9 +36,12 @@ namespace ruvia {
 namespace detail {
 struct db_executor_access;
 class db_registry;
+struct db_cache_policy;
 struct db_query_backend;
 struct prepared_db_statement;
 }  // namespace detail
+
+class db_cached_executor;
 
 class db_executor final : public db_command_set<db_executor> {
 public:
@@ -55,6 +59,7 @@ public:
     }
     [[nodiscard]] const worker_ref& worker() const& RUVIA_LIFETIMEBOUND;
     const worker_ref& worker() const&& = delete;
+    [[nodiscard]] db_cached_executor with_cache(db_cache_options options = {}) const;
     [[nodiscard]] db_query_result_cache query_result_cache() const;
     [[nodiscard]] db_pipeline pipeline(operation_options options = {}) const;
 
@@ -165,18 +170,17 @@ private:
     friend class detail::db_registry;
     friend class db_command_set<db_executor>;
     friend class db_pipeline;
+    friend class db_cached_executor;
     friend class db_statement_runner;
     friend class pg_executor;
 
     [[nodiscard]] db_driver query_driver() const;
     [[nodiscard]] task<db_rows> start_query(detail::prepared_db_statement statement, db_statement_policy policy) const;
     [[nodiscard]] task<db_exec_result> start_execute(detail::prepared_db_statement statement, db_statement_policy policy) const;
-    [[nodiscard]] task<db_rows> query_task(const db_query& query, db_statement_policy policy) const;
-    [[nodiscard]] task<std::pair<db_rows, std::uint64_t>> query_and_count_task(const db_query& query, const db_query& count, db_statement_policy policy) const;
+    [[nodiscard]] task<db_rows> query_task(const db_query& query, db_statement_policy policy, const detail::db_cache_policy* cache = nullptr, detail::db_cache_shape shape = detail::db_cache_shape::rows) const;
+    [[nodiscard]] task<std::pair<db_rows, std::uint64_t>> query_and_count_task(const db_query& query, const db_query& count, db_statement_policy policy, const detail::db_cache_policy* cache = nullptr) const;
 
-    // cache is nullptr when the alias has no query cache; without Redis
-    // support it is always nullptr. `io_metrics` is the request's counter
-    // block, or null outside a request.
+    // An unconfigured alias has no cache. io_metrics is null outside a request.
     db_executor(detail::db_pool_ref_type client, ::ruvia::capability_scope& capability_scope, request_io_metrics* io_metrics, detail::db_query_cache_state* cache, db_statement_policy statement_policy = db_statement_policy::cached) noexcept;
     [[nodiscard]] detail::db_query_backend query_backend() const;
     static task<db_stream_result> query_stream_prepared(detail::db_pool_ref_type client, std::string sql, std::vector<db_value> params, db_statement_policy policy, ::ruvia::capability_scope& capability_scope, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
@@ -192,6 +196,25 @@ private:
     stop_token request_stop_;
     void expire_capability() noexcept;
     ::ruvia::capability_registration<&db_executor::expire_capability> registration_;
+};
+
+// A result-cache policy applies only to buffered AST reads, never to raw SQL,
+// streams, pipelines or transactions. Copies share the immutable input snapshot.
+class db_cached_executor final {
+public:
+    db_cached_executor(const db_cached_executor&) noexcept = default;
+    db_cached_executor& operator=(const db_cached_executor&) = delete;
+    [[nodiscard]] task<db_rows> query(const db_query& query, std::optional<db_statement_policy> policy = std::nullopt) const;
+    [[nodiscard]] task<std::pair<db_rows, std::uint64_t>> query_and_count(const db_query& query, const db_query& count) const;
+    template <typename entity_type>
+    [[nodiscard]] db_repository<entity_type, db_cached_executor> repository() const;
+
+private:
+    friend class db_executor;
+    friend class db_statement_runner;
+    db_cached_executor(const db_executor& executor, db_cache_options options);
+    db_executor executor_;
+    std::shared_ptr<const detail::db_cache_policy> policy_;
 };
 
 }  // namespace ruvia

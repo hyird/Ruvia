@@ -83,7 +83,7 @@ void print_offline_sql() {
 
 #ifdef RUVIA_ENABLE_POSTGRESQL
     pg_query candidates;
-    candidates.select(db_expr::column("id")).from("jobs").where(db_expr::column("state") == "ready").limit(5).lock({.mode_ = pg_row_lock::update, .skip_locked_ = true});
+    candidates.select(db_expr::column("id")).from("jobs").where(db_expr::column("state") == "ready").limit(5).lock({.mode_ = pg_row_lock::update, .wait_ = db_row_lock_wait::skip_locked});
     pg_query claim;
     claim.with("candidates", candidates).update("jobs", "j").set("state", db_expr::value("running")).update_from("candidates", "c").where(db_expr::table_column("j", "id") == db_expr::table_column("c", "id")).returning({db_expr::table_column("j", "id")});
     const auto claimed = claim.compile();
@@ -126,12 +126,12 @@ public:
     RUVIA_ROUTES_END
 
 private:
-    task<http_response> find_user(context& c) {
+    task<http_response> find_user(buffered_context& c) {
         auto result = co_await db(c).query(driver_ == db_driver::postgresql ? "SELECT id, name FROM users WHERE id = $1" : "SELECT id, name FROM users WHERE id = ?", c.request().param("id").value_or(""));
         co_return c.text(result.empty() ? "not found\n" : "found\n", {.status_ = result.empty() ? http_status::not_found : http_status::ok});
     }
 
-    task<http_response> stream_users(context& c) {
+    task<http_response> stream_users(buffered_context& c) {
         std::string body;
         auto rows = co_await db(c).query_stream("SELECT name FROM users ORDER BY id");
         while (auto row = co_await rows.read()) {
@@ -144,7 +144,7 @@ private:
         co_return c.text(std::move(body));
     }
 
-    task<http_response> create_user(context& c) {
+    task<http_response> create_user(buffered_context& c) {
         const auto name = co_await c.read_body_text_view();
         std::uint64_t id = 0;
         if (driver_ == db_driver::postgresql) {
@@ -163,7 +163,7 @@ private:
         co_return c.text(std::move(body), {.status_ = http_status::created});
     }
 
-    task<http_response> transfer(context& c) {
+    task<http_response> transfer(buffered_context& c) {
         co_await db(c).in_transaction([](db_transaction& tx) -> task<void> {
             const auto ops = tx.with_options({.timeout_ = std::chrono::seconds(5)});
             (void)co_await ops.execute(driver_ == db_driver::postgresql ? "UPDATE accounts SET balance = balance - $1 WHERE id = $2" : "UPDATE accounts SET balance = balance - ? WHERE id = ?", 100, 1);
@@ -308,7 +308,7 @@ int main(int argc, char** argv) {
             }
         }
         database_controller::set_driver(config.driver_);
-        app.install(ruvia::use_db(config)).append_listener({.address_ = "0.0.0.0", .http_ = 8086}).set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).run();
+        app.install(ruvia::use_db(config)).append_listener({.address_ = "0.0.0.0", .service_ = ruvia::http_service{.port_ = 8086}}).set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).run();
     } catch (...) {
         std::cerr << ruvia::exception_text(std::current_exception()) << '\n';
         return 1;

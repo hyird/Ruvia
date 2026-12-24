@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -20,7 +21,7 @@ class controller_registration_access;
 struct controller_registrar final {
     void* (*create_)(){nullptr};
     void (*destroy_)(void* controller) noexcept = nullptr;
-    void (*register_routes_)(void* controller, router&){nullptr};
+    void (*register_routes_)(router&, std::size_t slot){nullptr};
 
     [[nodiscard]] friend bool operator==(const controller_registrar&, const controller_registrar&) noexcept = default;
 };

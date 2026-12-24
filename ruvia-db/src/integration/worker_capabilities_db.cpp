@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "ruvia/app.h"
@@ -84,11 +85,6 @@ void db_installer::operator()(worker_capability_catalog& catalog) const {
     }
     detail::db_definition replacement{std::string(config_->alias_.view()), detail::db_config_storage(config_->config_)};
     if (config_->query_cache_) {
-#ifndef RUVIA_ENABLE_REDIS
-        if (!config_->query_cache_->store_) {
-            throw std::invalid_argument("database query cache requires Redis support or a custom cache store");
-        }
-#endif
         replacement.query_cache_.emplace(*config_->query_cache_);
     }
     detail::db_registry_factory factory{catalog.updated_definitions<detail::db_registry, detail::db_registry_factory>(std::move(replacement))};
@@ -96,7 +92,7 @@ void db_installer::operator()(worker_capability_catalog& catalog) const {
     // Replacing the last Redis-backed alias with a custom store removes the
     // dependency as well. Registration order never determines cache lifetime.
     if (std::ranges::any_of(factory.definitions_, [](const detail::db_definition& definition) {
-        return definition.query_cache_ && !definition.query_cache_->store_;
+        return definition.query_cache_ && std::holds_alternative<std::string>(definition.query_cache_->backend_);
     })) {
         catalog.provide<detail::db_registry, detail::redis_registry>(std::move(factory));
         return;

@@ -23,7 +23,6 @@
 #include "ruvia/server_observation.h"
 #include "sql/cache/db_query_cache.h"
 #include "sql/execution/db_pool.h"
-#include "sql/query/db_query_storage.h"
 #include "sql/query/db_sql_dialect.h"
 
 namespace ruvia {
@@ -164,27 +163,78 @@ enum class unclaimed_failure_settlement : bool {
     retire_lease,
 };
 
-task<void> invalidate_after_failure(task<void> cleanup, std::exception_ptr failure, const char* context) {
-    try {
-        co_await std::move(cleanup);
-    } catch (...) {
-        report_unhandled_failure(context, std::current_exception());
+// No I/O or lease mutation during classification. A retained lease cannot
+// publish even earlier implicit commits until it is eventually retired.
+enum class lease_action : std::uint8_t { retain,
+    abort,
+    returned };
+struct transaction_settlement final {
+    lease_action lease_;
+    bool include_pending_{false};
+};
+
+[[nodiscard]] constexpr transaction_settlement statement_settlement(detail::db_transaction_statement::lease_state state, bool failed, unclaimed_failure_settlement on_unclaimed) noexcept {
+    if (!failed) {
+        return {lease_action::retain};
     }
-    std::rethrow_exception(failure);
+    using lease_state = detail::db_transaction_statement::lease_state;
+    switch (state) {
+        case lease_state::unclaimed:
+            return {on_unclaimed == unclaimed_failure_settlement::keep_active ? lease_action::retain : lease_action::abort};
+        case lease_state::retained:
+            return {lease_action::retain};
+        case lease_state::delivered:
+            // The server succeeded, but local result processing failed.
+            return {lease_action::abort};
+        case lease_state::returned:
+            return {lease_action::returned};
+        case lease_state::in_pool:
+            break;
+    }
+    std::terminate();
 }
 
-std::optional<task<void>> settle_failed_transaction(auto& operation, request_io_metrics* io_metrics, std::exception_ptr failure, const char* context = "invalidating cache after failed transaction statement") {
-    auto* cache = operation.lease().cache_;
-    auto committed = std::move(operation.lease().committed_writes_);
-    operation.finish_failed();
-    if (cache != nullptr && !committed.empty()) {
+[[nodiscard]] transaction_settlement finish_settlement(bool commit, bool started, const std::exception_ptr& failure) noexcept {
+    // Once started, the pool owns release on every exit. Only a successful
+    // or indeterminate COMMIT can have made the still-pending writes durable.
+    if (!started) {
+        return {lease_action::abort};
+    }
+    return {lease_action::returned, commit && (!failure || detail::is_ambiguous_db_commit_failure(failure))};
+}
+
+std::optional<task<void>> apply_settlement(auto& operation, transaction_settlement decision, request_io_metrics* io_metrics, std::exception_ptr failure, const char* context = "invalidating cache after failed transaction statement") {
+    if (decision.lease_ == lease_action::retain) {
+        operation.finish_active();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+        return std::nullopt;
+    }
+    auto& lease = operation.lease();
+    if (decision.lease_ == lease_action::abort) {
+        lease.abort();
+    }
+    auto* cache = lease.cache_;
+    auto committed = std::move(lease.committed_writes_);
+    auto pending = decision.include_pending_ ? std::move(lease.writes_) : detail::db_write_set{};
+    if (failure) {
+        operation.finish_failed();
+    } else {
+        operation.finish_closed();
+    }
+    if (!pending.empty()) {
         try {
-            return invalidate_after_failure(cache->invalidate_committed_writes(committed, io_metrics), failure, context);
+            committed.merge_from(std::move(pending));
         } catch (...) {
+            if (!failure) {
+                throw;
+            }
             report_unhandled_failure(context, std::current_exception());
+            committed.wildcard_ = true;
         }
     }
-    std::rethrow_exception(failure);
+    return detail::settle_db_writes(cache, committed, io_metrics, std::move(failure), context);
 }
 
 std::optional<task<void>> settle_transaction_statement(
@@ -193,32 +243,8 @@ std::optional<task<void>> settle_transaction_statement(
     request_io_metrics* io_metrics,
     std::exception_ptr failure,
     unclaimed_failure_settlement on_unclaimed = unclaimed_failure_settlement::keep_active) {
-    if (!failure) {
-        operation.finish_active();
-        return std::nullopt;
-    }
-    using lease_state = detail::db_transaction_statement::lease_state;
-    switch (transaction.state()) {
-        case lease_state::unclaimed:
-            if (on_unclaimed == unclaimed_failure_settlement::keep_active) {
-                operation.finish_active();
-                std::rethrow_exception(failure);
-            }
-            operation.lease().abort();
-            break;
-        case lease_state::retained:
-            operation.finish_active();
-            std::rethrow_exception(failure);
-        case lease_state::delivered:
-            // The server succeeded, but local result processing failed.
-            operation.lease().abort();
-            break;
-        case lease_state::returned:
-            break;
-        case lease_state::in_pool:
-            std::terminate();
-    }
-    return settle_failed_transaction(operation, io_metrics, std::move(failure));
+    const auto decision = statement_settlement(transaction.state(), failure != nullptr, on_unclaimed);
+    return apply_settlement(operation, decision, io_metrics, std::move(failure));
 }
 
 detail::db_transaction_statement transaction_statement(auto& lease, bool track = true) {
@@ -261,10 +287,6 @@ db_driver detail::db_transaction_state::query_driver() const {
 
 template <bool with_count>
 task<detail::db_query_result<with_count>> detail::db_transaction_state::prepare_query(const db_query& query, const db_query* count, db_statement_policy policy, operation_options options) {
-    // Uncommitted rows must neither reach the shared cache nor be replaced by it.
-    if (query.cache_enabled().value_or(false) || (count != nullptr && count->cache_enabled().value_or(false))) {
-        throw std::logic_error("database query cache cannot be used inside a transaction");
-    }
     const db_query_backend backend{operation_.preparation_payload().client_, io_metrics_};
     auto plan = db_query_plan::prepare(query, count, backend);
     return query_plan_prepared<with_count>(*this, std::move(plan), backend, operation_guard_type(operation_), std::move(options), policy);
@@ -396,7 +418,6 @@ task<void> detail::db_transaction_state::finish_task(db_transaction_state& state
     operation.start();
     auto linked = admit_transaction_operation(state.active_savepoint_scope_, operation, std::move(options), state.request_stop_);
     auto& lease_value = operation.lease();
-    auto ledger = transaction_statement(lease_value);
     std::exception_ptr failure;
     bool finish_started = false;
     try {
@@ -407,33 +428,10 @@ task<void> detail::db_transaction_state::finish_task(db_transaction_state& state
         co_await std::move(finish);
     } catch (...) {
         failure = std::current_exception();
-        if (!finish_started) {
-            lease_value.abort();
-        }
     }
-    if (failure != nullptr) {
-        if constexpr (commit_lease) {
-            if (finish_started && detail::is_ambiguous_db_commit_failure(failure)) {
-                ledger.record_boundary(false);
-            }
-        } else {
-            ledger.discard_pending();
-        }
-        if (auto cleanup = settle_failed_transaction(operation, io_metrics, failure, "invalidating cache after failed transaction finish")) {
-            co_await std::move(*cleanup);
-        }
-        co_return;
-    }
-    if constexpr (commit_lease) {
-        ledger.record_boundary(true);
-    } else {
-        ledger.discard_pending();
-    }
-    auto* cache = lease_value.cache_;
-    auto committed_writes = std::move(lease_value.committed_writes_);
-    operation.finish_closed();
-    if (cache != nullptr && !committed_writes.empty()) {
-        co_await cache->invalidate_committed_writes(committed_writes, io_metrics);
+    const auto decision = finish_settlement(commit_lease, finish_started, failure);
+    if (auto cleanup = apply_settlement(operation, decision, io_metrics, std::move(failure), "invalidating cache after failed transaction finish")) {
+        co_await std::move(*cleanup);
     }
 }
 
@@ -493,8 +491,7 @@ task<void> detail::db_transaction_state::recover_savepoint(std::string_view name
 
 std::optional<task<void>> detail::db_transaction_state::retire_after_savepoint_failure(operation_guard_type& operation, std::exception_ptr failure) {
     operation.start();
-    operation.lease().abort();
-    return settle_failed_transaction(operation, io_metrics_, std::move(failure));
+    return apply_settlement(operation, {lease_action::abort}, io_metrics_, std::move(failure));
 }
 
 task<void> detail::db_transaction_state::run_identifier_command(std::string_view prefix, std::string_view name, operation_options options, savepoint_op sp_op, statement_context context) {

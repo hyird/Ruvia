@@ -104,7 +104,10 @@ concept find_accepts_select = requires(t&& c) { db_find_options{.select_ = std::
 template <typename t>
 concept find_accepts_order = requires(t&& o) { db_find_options{.order_ = std::forward<t>(o)}; };
 template <typename t>
-concept conflict_accepts_target = requires(t&& c) { db_conflict_options{.conflict_target_ = std::forward<t>(c)}; };
+concept conflict_accepts_target = requires(t&& c) { db_conflict_columns{std::forward<t>(c)}; };
+template <typename t>
+concept explicit_target_upsert = requires(const repo_t& repo, const entity_type& input, t options) { repo.upsert(input, "id", options); };
+static_assert(explicit_target_upsert<db_conflict_update> && !explicit_target_upsert<db_conflict_options>);
 template <typename t>
 concept window_accepts_partition = requires(t&& p) { db_window_options{.partition_by_ = std::forward<t>(p)}; };
 static_assert(find_accepts_select<const std::vector<db_selection>&> && !find_accepts_select<std::vector<db_selection>> && !find_accepts_select<std::array<db_selection, 1>>);
@@ -132,6 +135,24 @@ static_assert(std::default_initializable<field_ref> && std::constructible_from<f
 
 using read_b = db_query_builder<entity_type>;
 using write_b = db_write_query_builder<entity_type>;
+template <typename t>
+concept selects_result_cache = requires(t& x) { x.with_cache(db_cache_options{}); };
+template <typename t>
+concept embeds_result_cache = requires(t& x) { x.cache(db_cache_options{}); } || requires(t& x) { x.cache_; };
+template <typename t>
+concept streams_rows = requires(t& x) { x.stream(); };
+template <typename t>
+concept creates_pipeline = requires(t& x) { x.pipeline(); };
+using tx_repo_type = decltype(std::declval<db_transaction&>().repository<entity_type>());
+using tx_read = decltype(std::declval<tx_repo_type&>().query_builder());
+using cached_read = decltype(std::declval<db_executor&>().with_cache().repository<entity_type>().query_builder());
+static_assert(selects_result_cache<db_executor> && !selects_result_cache<db_transaction> && !selects_result_cache<db_transaction_operations> && !selects_result_cache<db_pipeline>);
+static_assert(!creates_pipeline<db_cached_executor> && !selects_result_cache<db_statement_runner>);
+static_assert(!embeds_result_cache<db_query> && !embeds_result_cache<db_find_options> && !embeds_result_cache<read_b>);
+static_assert(!selects_result_cache<tx_repo_type> && !selects_result_cache<tx_read> && !embeds_result_cache<tx_read>);
+static_assert(std::same_as<tx_repo_type, decltype(std::declval<db_transaction_operations&>().repository<entity_type>())>);
+static_assert(!std::constructible_from<db_repository<entity_type>, db_statement_runner>);
+static_assert(streams_rows<read_b> && !streams_rows<tx_read> && !streams_rows<cached_read>);
 template <typename b>
 concept borrows_val_cols = requires(b&& x) { std::forward<b>(x).row({}).columns(); };
 template <typename b>
@@ -160,6 +181,9 @@ static_assert(noexcept(std::declval<db_values_builder&&>().take_query()));
 template <typename b>
 concept borrows_pg_q = requires(b&& x) { { std::forward<b>(x).from("items").distinct_on({db_expr::column("id")}).query() } -> std::same_as<const db_query&>; };
 static_assert(borrows_pg_q<pg_query&> && !borrows_pg_q<pg_query>);
+using pg_tx_read = decltype(pg_query_builder(std::declval<tx_read&>()).builder());
+static_assert(!embeds_result_cache<pg_query> && !embeds_result_cache<pg_tx_read> && !streams_rows<pg_tx_read>);
+static_assert(std::same_as<pg_tx_read, tx_read&>);
 static_assert(requires { { pg_query{}.select({db_expr::column("id")}).from("items").limit(1).take_query() } -> std::same_as<db_query>; });
 
 template <typename b>
@@ -177,7 +201,7 @@ void check_repository_builders_sync(db_driver driver, db_client& client) {
 
     // 1. Predicate binding, ordering, locking, relation join, and driver-specific upsert/returning validation.
     auto qb = repo.query_builder("i");
-    qb.where(entity_type::column<"id">() >= 1).and_where(entity_type::column<"name">().is_not_null()).or_where(entity_type::column<"id">() == 2).order_by(entity_type::column<"name">().desc(db_nulls_order::last)).add_order_by(entity_type::column<"id">().asc(db_nulls_order::first)).offset(2).limit(3).cache({.id_ = "builder-page", .duration_ = std::chrono::seconds(5)});
+    qb.where(entity_type::column<"id">() >= 1).and_where(entity_type::column<"name">().is_not_null()).or_where(entity_type::column<"id">() == 2).order_by(entity_type::column<"name">().desc(db_nulls_order::last)).add_order_by(entity_type::column<"id">().asc(db_nulls_order::first)).offset(2).limit(3);
     const auto qb_s = qb.compile();
     EXPECT_NE(qb_s.sql().find(is_pg ? R"(ORDER BY "i"."name" DESC NULLS LAST, "i"."id" ASC NULLS FIRST)" : "LIMIT ? OFFSET ?"), std::string_view::npos);
     EXPECT_EQ(qb_s.params().size(), 4U);
@@ -186,10 +210,10 @@ void check_repository_builders_sync(db_driver driver, db_client& client) {
     if (is_pg) {
 #ifdef RUVIA_ENABLE_POSTGRESQL
         const borrowed_text tables[]{"i"};
-        pg_query_builder(locked).lock({.mode_ = pg_row_lock::share, .nowait_ = true, .tables_ = tables});
+        pg_query_builder(locked).lock({.mode_ = pg_row_lock::share, .wait_ = db_row_lock_wait::nowait, .tables_ = tables});
 #endif
     } else {
-        locked.lock({.mode_ = db_row_lock::share, .nowait_ = true});
+        locked.lock({.mode_ = db_row_lock::share, .wait_ = db_row_lock_wait::nowait});
     }
     const auto lock_s = locked.compile();
     EXPECT_NE(lock_s.sql().find(is_pg ? R"(FOR SHARE OF "i" NOWAIT)" : "LOCK IN SHARE MODE"), std::string_view::npos);
@@ -197,33 +221,36 @@ void check_repository_builders_sync(db_driver driver, db_client& client) {
     entity_type input;
     input.set<"id">(1).set<"name">("Ada");
     const std::array<borrowed_text, 1> keys{"id"}, upd_cols{"name"}, bad_cols{"missing"};
-    const db_conflict_options upsert_opts = is_pg ? db_conflict_options{.conflict_target_ = keys} : db_conflict_options{.any_unique_key_ = true};
-    (void)repo.insert_builder(input).on_conflict(upsert_opts).returning().get_first();
+    const db_conflict_options upsert_opts = is_pg ? db_conflict_options{db_do_update{db_conflict_columns{keys}}} : db_conflict_options{db_any_unique_key{}};
+    const auto upsert_sql = repo.insert_builder(input).on_conflict(upsert_opts).returning().compile();
+    EXPECT_NE(upsert_sql.sql().find(is_pg ? R"(ON CONFLICT ("id") DO UPDATE SET "name" = excluded."name")" : "ON DUPLICATE KEY UPDATE `name` = VALUES(`name`)"), std::string_view::npos);
     auto upd_ret = repo.update_builder();
     upd_ret.where(entity_type::column<"id">() == 1).set({entity_type::column<"name">().set("next")}).returning({{"id"}});
     if (is_pg) {
         (void)upd_ret.get_first();
-        (void)repo.upsert(input, {.conflict_target_ = keys, .index_predicate_ = entity_type::column<"name">().is_not_null(), .update_columns_ = upd_cols, .skip_update_if_no_values_changed_ = true});
-        (void)repo.upsert(input, {.conflict_target_ = keys, .do_nothing_ = true});
-        EXPECT_THROW(repo.insert_builder(input).on_conflict({}), std::invalid_argument);
+        const auto conditional = repo.insert_builder(input).on_conflict(db_do_update{db_conflict_columns{keys, entity_type::column<"name">().is_not_null()}, {.update_columns_ = upd_cols, .skip_update_if_no_values_changed_ = true}}).compile();
+        EXPECT_NE(conditional.sql().find(R"(ON CONFLICT ("id") WHERE )"), std::string_view::npos);
+        EXPECT_NE(conditional.sql().find(" IS DISTINCT FROM "), std::string_view::npos);
+        EXPECT_THROW((void)repo.upsert(input, db_any_unique_key{}), std::invalid_argument);
         key_only_type ko;
         ko.set<"id">(1);
-        (void)client.executor().repository<key_only_type>().upsert(ko, {.conflict_target_ = keys});
+        const auto key_only = client.executor().repository<key_only_type>().insert_builder(ko).on_conflict(db_do_update{db_conflict_columns{keys}}).compile();
+        EXPECT_NE(key_only.sql().find(R"(ON CONFLICT ("id") DO NOTHING)"), std::string_view::npos);
+        EXPECT_THROW((void)client.executor().repository<key_only_type>().upsert(ko, "id", {.update_where_ = key_only_type::column<"id">() > 0}), std::invalid_argument);
     } else {
         EXPECT_THROW((void)upd_ret.get_first(), std::exception);
-        (void)repo.upsert(input, {.any_unique_key_ = true});
-        (void)repo.upsert(input, {.conflict_target_ = keys});
-        EXPECT_THROW((void)repo.upsert(input, db_conflict_options{}), std::exception);
-        EXPECT_THROW((void)repo.upsert(input, {.constraint_ = "items_pkey"}), std::exception);
-        EXPECT_THROW((void)repo.upsert(input, {.do_nothing_ = true, .any_unique_key_ = true}), std::exception);
-        EXPECT_THROW((void)repo.upsert(input, {.skip_update_if_no_values_changed_ = true, .any_unique_key_ = true}), std::exception);
-        EXPECT_THROW((void)repo.upsert(input, {.index_predicate_ = entity_type::column<"name">().is_not_null(), .any_unique_key_ = true}), std::exception);
+        const auto targeted = repo.insert_builder(input).on_conflict(db_do_update{db_conflict_columns{keys}}).returning().compile();
+        EXPECT_EQ(targeted.sql(), upsert_sql.sql());
+        EXPECT_THROW((void)repo.upsert(input, db_do_update{db_conflict_constraint{"items_pkey"}}), std::invalid_argument);
+        EXPECT_THROW((void)repo.upsert(input, db_do_nothing{}), std::invalid_argument);
+        EXPECT_THROW((void)repo.upsert(input, "id", {.skip_update_if_no_values_changed_ = true}), std::invalid_argument);
+        EXPECT_THROW((void)repo.upsert(input, db_do_update{db_conflict_columns{keys, entity_type::column<"name">().is_not_null()}}), std::invalid_argument);
         key_only_type ko;
         ko.set<"id">(1);
-        EXPECT_THROW((void)client.executor().repository<key_only_type>().upsert(ko, {.any_unique_key_ = true}), std::exception);
+        EXPECT_THROW((void)client.executor().repository<key_only_type>().upsert(ko, db_any_unique_key{}), std::invalid_argument);
     }
-    EXPECT_THROW((void)repo.upsert(input, {.conflict_target_ = bad_cols}), std::exception);
-    EXPECT_THROW((void)repo.upsert(input, {.update_columns_ = bad_cols}), std::exception);
+    EXPECT_THROW((void)repo.upsert(input, bad_cols), std::invalid_argument);
+    EXPECT_THROW((void)repo.upsert(input, "id", {.update_columns_ = bad_cols}), std::invalid_argument);
 
     if (driver != test::database_drivers.front()) {
         return;
@@ -239,14 +266,14 @@ void check_repository_builders_sync(db_driver driver, db_client& client) {
     std::array<entity_type, 2> bad_batch;
     bad_batch[0].set<"id">(1).set<"name">("a");
     bad_batch[1].set<"id">(2);
-    EXPECT_THROW((void)repo.upsert(bad_batch, {.conflict_target_ = keys}), std::exception);
+    EXPECT_THROW((void)repo.upsert(bad_batch, upsert_opts), std::invalid_argument);
 
     auto comp_repo = client.executor().repository<computed_entity_type>();
     computed_entity_type comp_only;
     comp_only.set<"name_length">(3);
     EXPECT_THROW((void)comp_repo.update(computed_entity_type::column<"id">() == 1, comp_only), std::exception);
     const borrowed_text comp_cols[]{"name_length"};
-    EXPECT_THROW((void)comp_repo.upsert(comp_only, {.update_columns_ = comp_cols}), std::exception);
+    EXPECT_THROW((void)comp_repo.upsert(comp_only, "id", {.update_columns_ = comp_cols}), std::exception);
 
     auto composite_repo = client.executor().repository<composite_entity_type>();
     composite_entity_type partial_pk;
@@ -391,7 +418,7 @@ TEST(Ruvia, db_repository_pg_typed_joins_read_only_soft_delete_and_lifecycle) {
         dev.set<"id">(1).set<"name">("s1").set<"revision">(1).set<"protocol_address">("ignored").set<"updated_at">("now");
         const borrowed_text pk[]{"id"};
         auto ins_dev = devs.insert_builder(dev);
-        ins_dev.on_conflict({.conflict_target_ = pk, .skip_update_if_no_values_changed_ = true}).returning();
+        ins_dev.on_conflict(db_do_update{db_conflict_columns{pk}, {.skip_update_if_no_values_changed_ = true}}).returning();
         const auto ins_s = ins_dev.compile();
         EXPECT_EQ(ins_s.sql().find(R"(protocol_address") VALUES)"), std::string_view::npos);
         EXPECT_NE(ins_s.sql().find(R"(RETURNING "devices"."id", "devices"."name", "devices"."revision", "devices"."protocol_address", "devices"."updated_at")"), std::string_view::npos);
@@ -425,7 +452,7 @@ TEST(Ruvia, db_repository_pg_typed_joins_read_only_soft_delete_and_lifecycle) {
         (void)co_await articles.update(row, std::span<const db_assignment>(assigns));
         soft_entity item;
         item.set<"id">(1).set<"views">(7);
-        (void)co_await articles.upsert(item, {.conflict_target_ = pk});
+        (void)co_await articles.upsert(item, pk);
         soft_entity explicit_rev;
         explicit_rev.set<"revision">(42);
         (void)co_await articles.update(row, explicit_rev);
@@ -567,7 +594,8 @@ TEST(Ruvia, db_repository_pg_wire_parameters_array_bounds_and_result_columns) {
     EXPECT_EQ(parses[3].parameter_values_, (std::vector<std::optional<std::string>>{"next", pg_be_i64(9)}));
 }
 
-task<std::string> run_shared_repo_query(const db_repository<entity_type>& repo, std::int64_t id) {
+template <typename executor_type>
+task<std::string> run_shared_repo_query(const db_repository<entity_type, executor_type>& repo, std::int64_t id) {
     auto b = repo.query_builder();
     b.where(entity_type::column<"id">() == id);
     const auto rows = co_await b.get_raw_many();
@@ -624,9 +652,7 @@ TEST(Ruvia, db_repository_pg_shared_runner_policy_and_templated_relations) {
             const auto tx_os = tx.with_statement_policy(db_statement_policy::unnamed_one_shot).repository<entity_type>();
             auto owner = std::move(tx);
             EXPECT_EQ(co_await run_shared_repo_query(tx_repo, 2), "from-tx");
-            EXPECT_THROW((void)tx_repo.query_builder().stream(), std::logic_error);
             EXPECT_EQ(co_await run_shared_repo_query(tx_opts, 3), "from-tx-opts");
-            EXPECT_THROW((void)tx_opts.query_builder().stream(), std::logic_error);
             for (int i = 0; i < 3; ++i) {
                 const auto [rows, total] = co_await tx_os.find_and_count();
                 EXPECT_TRUE(rows.size() == 1U && total == 1U);

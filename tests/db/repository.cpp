@@ -180,14 +180,8 @@ TEST_P(repository_live_test, projections_relation_graphs_paging_and_bounds) {
 TEST_P(repository_live_test, select_in_transactions_cancellation_suffix_m2m_and_batching) {
     exercise([](db_client& client) -> task<void> {
         const auto db = client.executor();
-        // 1. Cached select-in rejected inside transaction before returning task; cancellation & tx-local reads.
+        // 1. Select-IN must see transaction-local inserts; rollback and cancellation.
         co_await db.in_transaction([](db_transaction& tx) -> task<void> {
-            auto q = tx.repository<live_basket>().query_builder();
-            q.with<"entries">().cache({.id_ = "transaction-preload"});
-            EXPECT_THROW((void)q.get_many(), std::logic_error);
-            EXPECT_THROW((void)q.get_first(), std::logic_error);
-            EXPECT_THROW((void)q.get_raw_and_entities(), std::logic_error);
-            EXPECT_THROW((void)q.get_many_and_count(), std::logic_error);
             (void)co_await tx.execute("INSERT INTO repo_live_entries VALUES (1,14,2,9)");
             const auto b = co_await tx.with_options({}).repository<live_basket>().find_first<"entries">({.where_ = (live_basket::column<"tenant">() == 1) && (live_basket::column<"id">() == 2)});
             EXPECT_TRUE(b && b->get<"entries">().size() == 1U && b->get<"entries">()[0].get<"id">() == 14);
@@ -308,7 +302,7 @@ TEST_P(repository_live_test, macro_free_hosts_composite_save_and_typed_returning
         };
         const std::array<borrowed_text, 2> pk_target{"tenant", "id"};
         const std::array no_op{live_saved_item::column<"tenant">().set(live_saved_item::column<"tenant">().to_expr()), live_saved_item::column<"revision">().set(live_saved_item::column<"revision">().to_expr())};
-        const db_conflict_options upsert_ret{.conflict_target_ = pk_target, .update_set_ = no_op};
+        const db_conflict_options upsert_ret = db_do_update{db_conflict_columns{pk_target}, {.update_set_ = no_op}};
         const auto def = co_await repo.insert_builder(live_saved_item{}).on_conflict(upsert_ret).returning().get_first();
         EXPECT_TRUE(def && def->get<"tenant">() == 1 && def->get<"id">() == 1 && def->get<"label">() == "default" && def->get<"label_size">() == 7);
         auto orig = make_key(3);
@@ -329,6 +323,7 @@ TEST_P(repository_live_test, macro_free_hosts_composite_save_and_typed_returning
         }
         EXPECT_TRUE(saw_existing && saw_new);
         EXPECT_EQ((co_await repo.upsert(make_key(3), {"tenant", "id"})).affected_rows(), 0U);
+        EXPECT_EQ((co_await repo.upsert(make_key(3), db_do_nothing{})).affected_rows(), 0U);
         const std::array dups{make_key(3), make_key(3)};
         try {
             (void)co_await repo.insert_builder(dups).on_conflict(upsert_ret).returning().get_many();
@@ -599,7 +594,7 @@ TEST(Ruvia, db_repository_pg_builders_joins_ctes_writes_and_cancellation) {
         auto ins = arch.insert_builder();
         {
             auto cand = repo.query_builder("c");
-            cand.where(entity_type::column<"name">() == "pending").order_by(entity_type::column<"id">().asc()).limit(10).lock({.mode_ = db_row_lock::update, .skip_locked_ = true});
+            cand.where(entity_type::column<"name">() == "pending").order_by(entity_type::column<"id">().asc()).limit(10).lock({.mode_ = db_row_lock::update, .wait_ = db_row_lock_wait::skip_locked});
             auto claim = repo.update_builder("t");
             pg_write_query_builder(claim).update_from_cte("candidates", "c");
             claim.set(entity_type::column<"name">().set(db_expr::value(std::string(200, 'x')))).where(db_expr::table_column("t", "id") == db_expr::table_column("c", "id")).returning();
@@ -687,7 +682,7 @@ TEST(Ruvia, db_repository_pg_builders_joins_ctes_writes_and_cancellation) {
         const std::array<borrowed_text, 1> conflicts{"id"};
         const db_assignment dup_upd{"name", db_expr::excluded("name")};
         const std::array<db_assignment, 2> dup_set{dup_upd, dup_upd};
-        EXPECT_THROW((void)repo.upsert(e, {.conflict_target_ = conflicts, .update_set_ = dup_set}), std::exception);
+        EXPECT_THROW((void)repo.upsert(e, conflicts, {.update_set_ = dup_set}), std::exception);
 
         // 5. Pre-cancelled write CTE operation releases input snapshots cleanly.
         stop_source stop;

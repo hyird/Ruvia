@@ -227,10 +227,10 @@ struct http_server_options final {
     connection_admission_callback_ref connection_admission_{};
     connection_open_callback_ref connection_open_{};
     connection_close_callback_ref connection_close_{};
-    // Serves every listener_dispatch::connection listener; run() requires it
+    // Serves every connection_service; run() requires it
     // when one exists.
     connection_callback_ref connection_{};
-    // Serves every listener_dispatch::request_stream listener; run() requires
+    // Serves every http_dispatch::request_stream listener; run() requires
     // it when one exists.
     request_stream_callback_ref request_stream_{};
     std::optional<rate_limit_config> rate_limit_{};

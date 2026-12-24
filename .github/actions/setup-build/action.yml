@@ -80,7 +80,7 @@ runs:
       uses: actions/cache/restore@v6.1.0
       with:
         path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
-        key: vcpkg-binaries-${{ runner.os }}-${{ runner.arch }}-clang-musl-${{ inputs.toolchain-release }}-${{ inputs.toolchain-sha256 }}-${{ inputs.vcpkg-commit }}-${{ hashFiles('vcpkg.json', 'CMakeLists.txt', '.github/actions/setup-build/action.yml', '.github/actions/setup-llvm/action.yml', 'cmake/llvm.cmake', 'cmake/triplets/x64-linux-musl.cmake') }}
+        key: vcpkg-binaries-${{ runner.os }}-${{ runner.arch }}-clang-musl-${{ inputs.toolchain-release }}-${{ inputs.toolchain-sha256 }}-${{ inputs.vcpkg-commit }}-${{ hashFiles('vcpkg.json', 'CMakeLists.txt', 'cmake/ruvia_targets.cmake', 'ruvia-*/src/**/sources.cmake', '.github/trimmed-builds.json', '.github/actions/setup-build/action.yml', '.github/actions/setup-llvm/action.yml', 'cmake/llvm.cmake', 'cmake/triplets/x64-linux-musl.cmake') }}
         restore-keys: |
           vcpkg-binaries-${{ runner.os }}-${{ runner.arch }}-clang-musl-${{ inputs.toolchain-release }}-${{ inputs.toolchain-sha256 }}-${{ inputs.vcpkg-commit }}-${{ hashFiles('.github/actions/setup-build/action.yml', '.github/actions/setup-llvm/action.yml', 'cmake/llvm.cmake', 'cmake/triplets/x64-linux-musl.cmake') }}-
           vcpkg-binaries-${{ runner.os }}-${{ runner.arch }}-clang-musl-${{ inputs.toolchain-release }}-${{ inputs.toolchain-sha256 }}-

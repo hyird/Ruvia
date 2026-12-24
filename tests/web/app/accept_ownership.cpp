@@ -132,7 +132,7 @@ TEST(Ruvia, multi_listener_tcp_tls_preserves_connection_worker_and_joins_pending
             routes->use_worker_state<worker_state>([observed] {
                 return worker_state(observed);
             });
-            routes->post("/accept-owner", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+            routes->post("/accept-owner", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
                 auto& owner = c.worker_state<worker_state>();
                 owner.check(c);
                 const auto worker_id = c.worker().id();
@@ -155,7 +155,7 @@ TEST(Ruvia, multi_listener_tcp_tls_preserves_connection_worker_and_joins_pending
             }};
         },
             {.connection_scan_interval_ = 5ms});
-        group.set_listeners({{.address_ = "127.0.0.1", .http_ = http.port(), .https_ = https.port(), .tls_ = tls_cfg(identity)}});
+        group.set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = http.port(), .https_ = {.port_ = https.port(), .tls_ = tls_cfg(identity)}}}});
         rt.call0(group.start(rt.w0()));
         EXPECT_EQ(observed->live_.load(), 3U);
 

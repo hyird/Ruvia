@@ -118,14 +118,14 @@ TEST(Ruvia, requests_the_connection_cannot_carry_are_answered_421) {
     for (const bool trusted : {false, true}) {
         ruvia::test::standalone_server_options options{
             .server_ = {.connection_scan_interval_ = 5ms},
-            .listener_ = ruvia::listen_config{.address_ = "127.0.0.1", .http_ = http_ep.port(), .https_ = https_ep.port(), .tls_ = tls_cfg(identity)},
+            .listener_ = ruvia::listen_config{.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = http_ep.port(), .https_ = {.port_ = https_ep.port(), .tls_ = tls_cfg(identity)}}},
         };
         if (trusted) {
             options.trusted_proxies_ = ruvia::trusted_proxy_config{.cidrs_ = {"127.0.0.1/32"}};
         }
         ruvia::test::standalone_server_runner server(
             [](ruvia::router& routes) {
-            routes.get("/origin", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+            routes.get("/origin", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
                 co_return c.text(std::string_view("served"));
             });
         },

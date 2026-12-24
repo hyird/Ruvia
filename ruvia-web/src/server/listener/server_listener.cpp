@@ -71,19 +71,11 @@ http_server_listener_definition::transport_type clone_transport(const http_serve
     }, source_value);
 }
 
-std::optional<http_server_listener_definition::connection_dispatch> clone_connection_dispatch(const std::optional<http_server_listener_definition::connection_dispatch>& source_value) {
-    std::optional<http_server_listener_definition::connection_dispatch> result_value;
-    if (source_value.has_value()) {
-        result_value.emplace(source_value->alpn_);
-    }
-    return result_value;
-}
-
 }  // namespace
 
 http_server_listener_definition http_server_listener_definition::clone() const {
     http_server_listener_definition result_value(endpoint_, clone_transport(transport_), http3_);
-    result_value.connection_ = clone_connection_dispatch(connection_);
+    result_value.connection_ = connection_;
     result_value.inherited_sockets_ = inherited_sockets_;
     result_value.ipv6_only_ = ipv6_only_;
     result_value.proxy_protocol_ = proxy_protocol_;
@@ -96,7 +88,7 @@ http_server_session_config::http_server_session_config(const http_server_listene
     ipv6_only_(definition.ipv6_only_),
     proxy_protocol_(definition.proxy_protocol_),
     http3_(definition.http3_),
-    connection_(clone_connection_dispatch(definition.connection_)),
+    connection_(definition.connection_),
     request_stream_(definition.request_stream_) {
     if (http3_.has_value()) {
         // RFC 7838 §3: alt-authority with an empty host names this origin's
@@ -257,37 +249,18 @@ asio::ip::tcp::endpoint listener_target(const listener_endpoint& endpoint) {
 
 void validate_run_listener(http_server_listener_definition& listener, listener_validation_options options, std::chrono::steady_clock::time_point key_origin) {
     const auto worker_count = options.worker_count_;
-    if (const auto* redirect = std::get_if<http_server_listener_definition::redirect_http_to_https>(&listener.transport_)) {
-        detail::ensure_non_zero_port(redirect->https_port_, "HTTP-to-HTTPS redirect requires a fixed HTTPS listen port");
-    }
-    if (const auto* tls = std::get_if<http_server_listener_definition::tls>(&listener.transport_)) {
-        switch (tls->tcp_mode_) {
-            case http_server_listener_definition::tls_tcp_mode::tls_only:
-                if (tls->plaintext_redirect_) {
-                    throw std::invalid_argument("a plaintext redirect requires a mixed HTTP/HTTPS listener");
-                }
-                break;
-            case http_server_listener_definition::tls_tcp_mode::detect_plain_or_tls:
-                if (tls->plaintext_redirect_) {
-                    detail::ensure_non_zero_port(tls->plaintext_redirect_->https_port_, "HTTP-to-HTTPS redirect requires a fixed HTTPS listen port");
-                }
-                break;
-            default:
-                throw std::invalid_argument("invalid TLS TCP transport mode");
-        }
-    }
-    if (listener.connection_.has_value() && !options.connection_) {
-        throw std::invalid_argument("listener_dispatch::connection requires http_server_callbacks::connection_");
+    if (listener.connection_ && !options.connection_) {
+        throw std::invalid_argument("connection_service requires http_server_callbacks::connection_");
     }
     if (listener.request_stream_ && !options.request_stream_) {
-        throw std::invalid_argument("listener_dispatch::request_stream requires http_server_callbacks::request_stream_");
+        throw std::invalid_argument("http_dispatch::request_stream requires http_server_callbacks::request_stream_");
     }
     // A QUIC connection ID names its owning worker in 16 bits.
     if (listener.http3_.has_value() && worker_count > http3_max_worker_count) {
         throw std::invalid_argument("HTTP/3 supports at most 65536 workers");
     }
 #if !defined(_WIN32)
-    // Worker i serves inherited socket i; listen() admitted one per service on Windows.
+    // Worker i serves inherited socket i; staging admitted one per service on Windows.
     if (const auto& inherited = listener.inherited_sockets_; inherited != nullptr && ((!inherited->tcp().empty() && inherited->tcp().size() != worker_count) || (!inherited->udp().empty() && inherited->udp().size() != worker_count))) {
         throw std::invalid_argument("inherited listener sockets must number one per worker");
     }
@@ -301,7 +274,7 @@ void validate_run_listener(http_server_listener_definition& listener, listener_v
 #endif
     // One ticket key ring per TLS listener for this run, so TLS resumption
     // does not depend on which worker accepts the connection. Credentials
-    // were loaded once by listen(); every worker installs them.
+    // were loaded once at binding; every worker installs them.
     if (auto* tls = std::get_if<http_server_listener_definition::tls>(&listener.transport_)) {
         tls->session_ticket_keys_ = std::make_shared<tls_session_ticket_key_ring>(key_origin);
     }
@@ -369,40 +342,12 @@ validated_http_server_configuration::validated_http_server_configuration(const l
 namespace ruvia {
 namespace {
 
-[[nodiscard]] bool has_tls_configuration(const tls_config& config) noexcept {
-    const auto* fixed = std::get_if<tls_fixed_identities>(&config.identities_);
-    const bool has_identities = fixed == nullptr || !fixed->primary_.empty() || !fixed->sni_.empty() || !fixed->local_addresses_.empty();
-    return has_identities || config.client_certificates_.ca_file_.has_value() || config.client_certificates_.requirement_ != tls_client_certificate_requirement::optional;
-}
+using definition_type = detail::http_server_listener_definition;
 
-// Validates listen_config::dispatch_ and tls_.alpn_. For a connection-dispatch
-// listener, returns the ALPN offer its HTTPS service makes, in preference
-// order, as an RFC 7301 §3.1 ProtocolNameList without its length prefix.
-[[nodiscard]] std::optional<std::string> connection_dispatch_alpn(const listen_config& config) {
-    const auto& protocols = config.tls_.alpn_;
-    switch (config.dispatch_.value_or(listener_dispatch::routes)) {
-        case listener_dispatch::routes:
-        case listener_dispatch::request_stream:
-            if (!protocols.empty()) {
-                throw std::invalid_argument("tls_config::alpn_ requires listener_dispatch::connection");
-            }
-            return std::nullopt;
-        case listener_dispatch::connection:
-            break;
-        default:
-            throw std::invalid_argument("listener dispatch is invalid");
-    }
-    if (config.http3_.has_value()) {
-        throw std::invalid_argument("listener_dispatch::connection serves no HTTP/3 port");
-    }
-    if (config.auto_https_redirect_) {
-        throw std::invalid_argument("listener_dispatch::connection cannot redirect HTTP to HTTPS");
-    }
-    if (!config.https_.has_value() && !protocols.empty()) {
-        throw std::invalid_argument("TLS config requires an HTTPS listen port");
-    }
+// RFC 7301 §3.1 ProtocolNameList without its length prefix.
+[[nodiscard]] std::string encode_connection_alpn(std::span<const std::string> protocols) {
     if (protocols.empty()) {
-        return std::string("\x02h2\x08http/1.1", 12);
+        return "\x02h2\x08http/1.1";
     }
     std::string encoded;
     for (const auto& protocol : protocols) {
@@ -415,89 +360,119 @@ namespace {
     return encoded;
 }
 
-[[nodiscard]] asio::ip::address validate_listen_config(const listen_config& config) {
-    const auto address = detail::normalize_listen_address(config.address_.view());
-    if (config.ipv6_only_ && !address.is_v6()) {
+[[nodiscard]] detail::listener_plan compile_listener(const listen_config& config, http_dispatch default_dispatch) {
+    detail::listener_plan plan;
+    auto& endpoints = plan.endpoints_;
+    endpoints.address_ = detail::normalize_listen_address(config.address_.view());
+    if (config.ipv6_only_ && !endpoints.address_.is_v6()) {
         throw std::invalid_argument("IPV6_V6ONLY requires an IPv6 listen address");
     }
-    if (!config.http_.has_value() && !config.https_.has_value()) {
-        throw std::invalid_argument("listen config must enable HTTP, HTTPS, or both");
-    }
-    detail::ensure_non_zero_optional_port(config.http_, "HTTP listen port must not be zero");
-    detail::ensure_non_zero_optional_port(config.https_, "HTTPS listen port must not be zero");
-    if (config.auto_https_redirect_ && (!config.http_.has_value() || !config.https_.has_value())) {
-        throw std::invalid_argument("automatic HTTPS redirect requires both HTTP and HTTPS ports");
-    }
-
-    if (!config.https_.has_value() && has_tls_configuration(config.tls_)) {
-        throw std::invalid_argument("TLS config requires an HTTPS listen port");
-    }
-    if (config.proxy_protocol_ && config.http3_) {
-        throw std::invalid_argument("PROXY protocol is not supported on HTTP/3 listeners");
-    }
-    if (config.dispatch_ || config.tls_.alpn_.empty()) {
-        (void)connection_dispatch_alpn(config);
-    }
-    if (config.https_) {
-        detail::validate_http_server_tls(config.tls_);
-    }
-    if (config.http3_.has_value()) {
+    plan.ipv6_only_ = config.ipv6_only_;
+    const auto http = [&](std::optional<http_dispatch> dispatch) {
+        const auto resolved = dispatch.value_or(default_dispatch);
+        if (resolved != http_dispatch::routes && resolved != http_dispatch::request_stream) {
+            throw std::invalid_argument("invalid HTTP dispatch");
+        }
+        plan.dispatch_ = resolved;
+    };
+    const auto plaintext = [&](port_number port) {
+        detail::ensure_non_zero_port(port.value(), "plaintext listen port must not be zero");
+        endpoints.tcp_[0] = port.value();
+    };
+    const auto secure = [&](port_number port, const tls_config& tls) {
+        detail::ensure_non_zero_port(port.value(), "TLS listen port must not be zero");
+        endpoints.tcp_[1] = port.value();
+        if (endpoints.tcp_[0] == port.value()) {
+            endpoints.tcp_[0] = 0;
+            plan.tcp_mode_ = definition_type::tls_tcp_mode::detect_plain_or_tls;
+        }
+        plan.tls_.emplace(tls);
+    };
+    const auto https = [&](const https_service& service) {
+        http(service.dispatch_);
+        secure(service.port_, service.tls_);
+        plan.proxy_protocol_ = std::holds_alternative<proxy_protocol>(service.transport_);
 #if defined(RUVIA_ENABLE_HTTP3)
-        detail::ensure_non_zero_optional_port(config.http3_, "HTTP/3 listen port must not be zero");
-        if (!config.https_.has_value()) {
-            throw std::invalid_argument("HTTP/3 requires an HTTPS listen port and its TLS config");
+        if (const auto* h3 = std::get_if<http3_service>(&service.transport_)) {
+            detail::ensure_non_zero_port(h3->port_.value(), "HTTP/3 listen port must not be zero");
+            if (h3->alt_svc_max_age_.count() <= 0) {
+                throw std::invalid_argument("HTTP/3 Alt-Svc max age must be greater than zero");
+            }
+            endpoints.udp_ = h3->port_.value();
+            plan.http3_.emplace(definition_type::http3_service{.port_ = endpoints.udp_, .alt_svc_max_age_ = h3->alt_svc_max_age_, .early_data_ = h3->early_data_, .retry_ = h3->retry_, .secret_ = {}});
         }
-        if (config.http3_alt_svc_max_age_.count() <= 0) {
-            throw std::invalid_argument("HTTP/3 Alt-Svc max age must be greater than zero");
-        }
-#else
-        throw std::invalid_argument("HTTP/3 listen port requires a build with RUVIA_ENABLE_HTTP3");
 #endif
-    }
-    return address;
-}
-
-void append_listen_config(std::vector<detail::listener_entry>& replacement, const listen_config& config, const detail::listener_endpoints& endpoints) {
-    const auto& address = endpoints.address_;
-    const bool mixed = config.http_.has_value() && endpoints.tcp_[0] == 0;
-    const auto connection_alpn = connection_dispatch_alpn(config);
-    std::optional<detail::http_server_listener_definition::http3_service> http3;
-    if (config.http3_) {
-        http3.emplace(detail::http_server_listener_definition::http3_service{.port_ = config.http3_->value(), .alt_svc_max_age_ = config.http3_alt_svc_max_age_, .early_data_ = config.http3_early_data_, .retry_ = config.http3_retry_, .secret_ = {}});
-    }
-
-    if (endpoints.tcp_[0] != 0) {
-        const auto endpoint = asio::ip::tcp::endpoint(address, endpoints.tcp_[0]);
-        auto& definition = replacement.emplace_back(detail::http_server_listener_definition(endpoint)).definition_;
-        if (config.auto_https_redirect_) {
-            definition.transport_ = detail::http_server_listener_definition::redirect_http_to_https{config.https_->value()};
+    };
+    std::visit([&]<typename service_type>(const service_type& service) {
+        if constexpr (std::is_same_v<service_type, http_service>) {
+            http(service.dispatch_);
+            plaintext(service.port_);
+            plan.proxy_protocol_ = service.proxy_protocol_;
+        } else if constexpr (std::is_same_v<service_type, https_service>) {
+            https(service);
+        } else if constexpr (std::is_same_v<service_type, mixed_http_service>) {
+            plaintext(service.http_port_);
+            https(service.https_);
+            if (service.auto_https_redirect_) {
+                plan.redirect_.emplace(definition_type::redirect_http_to_https{endpoints.tcp_[1]});
+            }
         } else {
-            definition.request_stream_ = config.dispatch_ == listener_dispatch::request_stream;
-        }
-        if (connection_alpn.has_value()) {
-            definition.connection_.emplace(std::string_view{});
-        }
-        definition.ipv6_only_ = config.ipv6_only_;
-        definition.proxy_protocol_ = config.proxy_protocol_;
-    }
-    if (endpoints.tcp_[1] != 0) {
-        const auto endpoint = asio::ip::tcp::endpoint(address, endpoints.tcp_[1]);
-        // Credentials load once, here; the definition keeps no identity file
-        // name, in-memory PEM or password.
-        auto tls = detail::load_http_server_tls(config.tls_);
-        if (mixed) {
-            tls.tcp_mode_ = detail::http_server_listener_definition::tls_tcp_mode::detect_plain_or_tls;
-            if (config.auto_https_redirect_) {
-                tls.plaintext_redirect_.emplace(detail::http_server_listener_definition::redirect_http_to_https{config.https_->value()});
+            auto& connection = plan.dispatch_.emplace<definition_type::connection_dispatch>();
+            plan.proxy_protocol_ = service.proxy_protocol_;
+            if (const auto& tls = service.tls_) {
+                if (tls->plaintext_port_) {
+                    plaintext(*tls->plaintext_port_);
+                }
+                secure(service.port_, tls->config_);
+                connection.alpn_ = encode_connection_alpn(tls->alpn_);
+            } else {
+                plaintext(service.port_);
             }
         }
-        auto& definition = replacement.emplace_back(detail::http_server_listener_definition(endpoint, std::move(tls), std::move(http3))).definition_;
-        definition.ipv6_only_ = config.ipv6_only_;
-        definition.proxy_protocol_ = config.proxy_protocol_;
-        definition.request_stream_ = config.dispatch_ == listener_dispatch::request_stream;
-        if (connection_alpn.has_value()) {
-            definition.connection_.emplace(*connection_alpn);
+    }, config.service_);
+    return plan;
+}
+
+void bind_listener(std::vector<detail::listener_entry>& listeners, detail::listener_plan&& plan, std::optional<listener_sockets>& inherited) {
+    const auto& endpoints = plan.endpoints_;
+    const auto append = [&](std::uint16_t port, definition_type::transport_type transport, bool secure) {
+        auto& definition = listeners.emplace_back(definition_type({endpoints.address_, port}, std::move(transport))).definition_;
+        definition.ipv6_only_ = plan.ipv6_only_;
+        definition.proxy_protocol_ = plan.proxy_protocol_;
+        if (secure) {
+            definition.http3_ = std::move(plan.http3_);
         }
+        if (auto* raw = std::get_if<definition_type::connection_dispatch>(&plan.dispatch_)) {
+            definition.connection_.emplace();
+            if (secure) {
+                definition.connection_->alpn_ = std::move(raw->alpn_);
+            }
+        } else if (secure || !plan.redirect_) {
+            definition.request_stream_ = std::get<http_dispatch>(plan.dispatch_) == http_dispatch::request_stream;
+        }
+        if (inherited) {
+            auto& tcp = secure ? inherited->https_ : inherited->http_;
+            std::vector<native_socket> empty;
+            auto& udp = secure ? inherited->http3_ : empty;
+            if (!tcp.empty() || !udp.empty()) {
+                definition.inherited_sockets_ = std::make_shared<detail::inherited_listener_sockets>(std::move(tcp), std::move(udp));
+            }
+        }
+    };
+    if (endpoints.tcp_[0]) {
+        if (plan.redirect_) {
+            append(endpoints.tcp_[0], *plan.redirect_, false);
+        } else {
+            append(endpoints.tcp_[0], definition_type::plain_http{}, false);
+        }
+    }
+    if (plan.tls_) {
+        auto tls = detail::load_http_server_tls(std::move(*plan.tls_));
+        tls.tcp_mode_ = plan.tcp_mode_;
+        if (tls.tcp_mode_ == definition_type::tls_tcp_mode::detect_plain_or_tls) {
+            tls.plaintext_redirect_ = plan.redirect_;
+        }
+        append(endpoints.tcp_[1], std::move(tls), true);
     }
 }
 
@@ -538,7 +513,13 @@ public:
 
     ~tls_secret_span_cleanser() {
         for (auto& config : configs_) {
-            const tls_secret_cleanser cleanser(config.tls_);
+            if (auto* https = std::get_if<https_service>(&config.service_)) {
+                const tls_secret_cleanser cleanser(https->tls_);
+            } else if (auto* mixed = std::get_if<mixed_http_service>(&config.service_)) {
+                const tls_secret_cleanser cleanser(mixed->https_.tls_);
+            } else if (auto* raw = std::get_if<connection_service>(&config.service_); raw && raw->tls_) {
+                const tls_secret_cleanser cleanser(raw->tls_->config_);
+            }
         }
     }
 
@@ -578,33 +559,35 @@ void ensure_distinct_inherited_sockets(std::span<const listen_config> configs) {
     });
 }
 
-void validate_owned_inherited_sockets(std::span<const listen_config> configs, std::span<const detail::listener_endpoints> endpoints) {
+void validate_owned_inherited_sockets(std::span<const listen_config> configs, std::span<const detail::listener_plan> plans) {
     ensure_distinct_inherited_sockets(configs);
     for (std::size_t i = 0; i < configs.size(); ++i) {
         const auto& config = configs[i];
         if (!config.inherited_sockets_) {
             continue;
         }
-        const auto& address = endpoints[i].address_;
+        const auto& endpoints = plans[i].endpoints_;
         const auto& sockets = *config.inherited_sockets_;
-        if (config.http_ && config.http_ == config.https_ && !sockets.http_.empty()) {
-            throw std::invalid_argument("a mixed HTTP/HTTPS listener inherits its single TCP socket group in https_, not http_");
+#if defined(_WIN32)
+        if (sockets.http_.size() > 1 || sockets.https_.size() > 1 || sockets.http3_.size() > 1) {
+            throw std::invalid_argument("Windows adopts one listener socket per service");
         }
-        const auto tcp = [&](const auto& handles, const auto& port) {
+#endif
+        const auto tcp = [&](const auto& handles, std::uint16_t port) {
             if (!handles.empty() && !port) {
-                throw std::invalid_argument("inherited TCP sockets require their service");
+                throw std::invalid_argument("inherited TCP sockets require their own service; a shared port uses https_ only");
             }
             for (const auto socket : handles) {
-                detail::adopt_inherited_tcp_socket(socket, {address, port->value()}, "inherited TCP socket does not serve its endpoint", config.ipv6_only_);
+                detail::adopt_inherited_tcp_socket(socket, {endpoints.address_, port}, "inherited TCP socket does not serve its endpoint", plans[i].ipv6_only_);
             }
         };
-        tcp(sockets.http_, config.http_);
-        tcp(sockets.https_, config.https_);
-        if (!sockets.http3_.empty() && !config.http3_) {
+        tcp(sockets.http_, endpoints.tcp_[0]);
+        tcp(sockets.https_, endpoints.tcp_[1]);
+        if (!sockets.http3_.empty() && !endpoints.udp_) {
             throw std::invalid_argument("inherited UDP sockets require HTTP/3");
         }
         for (const auto socket : sockets.http3_) {
-            detail::adopt_inherited_udp_socket(socket, {address, config.http3_->value()}, "inherited UDP socket does not serve its endpoint", config.ipv6_only_);
+            detail::adopt_inherited_udp_socket(socket, {endpoints.address_, endpoints.udp_}, "inherited UDP socket does not serve its endpoint", plans[i].ipv6_only_);
         }
     }
 }
@@ -618,8 +601,8 @@ void validate_owned_inherited_sockets(std::span<const listen_config> configs, st
     return inherited != nullptr && (holds_socket(inherited->tcp(), socket) || holds_socket(inherited->udp(), socket));
 }
 
-// Close each newly handed-over handle once, excluding any current owner.
-void close_unowned_inherited_sockets(std::span<const listen_config> configs, detail::listener_socket_lookup owns_socket = {}) noexcept {
+// Close each newly handed-over handle once.
+void close_unowned_inherited_sockets(std::span<const listen_config> configs) noexcept {
     std::size_t position = 0;
     visit_inherited_sockets(configs, [&](native_socket socket) {
         const auto current = position++;
@@ -628,52 +611,10 @@ void close_unowned_inherited_sockets(std::span<const listen_config> configs, det
         visit_inherited_sockets(configs, [&](native_socket other) {
             repeated = repeated || (earlier++ < current && other == socket);
         });
-        if (!repeated && (!owns_socket || !owns_socket(socket))) {
+        if (!repeated) {
             detail::close_native_socket(socket);
         }
     });
-}
-
-// Hands config.inherited_sockets_ to the definitions append_listen_config()
-// built from it, once each socket proved to serve its service.
-void adopt_inherited_sockets(std::span<detail::listener_entry> built, const listen_config& config) {
-    if (!config.inherited_sockets_.has_value()) {
-        return;
-    }
-    const auto& sockets = *config.inherited_sockets_;
-    if (config.http_.has_value() && config.http_ == config.https_ && !sockets.http_.empty()) {
-        throw std::invalid_argument("a mixed HTTP/HTTPS listener inherits its single TCP socket group in https_, not http_");
-    }
-    if ((!sockets.http_.empty() && !config.http_.has_value()) || (!sockets.https_.empty() && !config.https_.has_value()) || (!sockets.http3_.empty() && !config.http3_.has_value())) {
-        throw std::invalid_argument("inherited listener sockets require their service's listen port");
-    }
-#if defined(_WIN32)
-    // The acceptor thread owns one socket per service.
-    for (const auto* service : {&sockets.http_, &sockets.https_, &sockets.http3_}) {
-        if (service->size() > 1) {
-            throw std::invalid_argument("Windows adopts one listener socket per service");
-        }
-    }
-#endif
-    for (auto& entry : built) {
-        auto& definition = entry.definition_;
-        const bool https = std::holds_alternative<detail::http_server_listener_definition::tls>(definition.transport_);
-        const std::span<const native_socket> tcp = https ? sockets.https_ : sockets.http_;
-        const auto udp = definition.http3_.has_value() ? std::span<const native_socket>(sockets.http3_) : std::span<const native_socket>();
-        if (tcp.empty() && udp.empty()) {
-            continue;
-        }
-        for (const auto socket : tcp) {
-            detail::adopt_inherited_tcp_socket(socket, definition.endpoint_, https ? "inherited HTTPS sockets must listen on the configured address and port" : "inherited HTTP sockets must listen on the configured address and port", config.ipv6_only_);
-        }
-        if (!udp.empty()) {
-            const asio::ip::udp::endpoint endpoint(definition.endpoint_.address(), definition.http3_->port_);
-            for (const auto socket : udp) {
-                detail::adopt_inherited_udp_socket(socket, endpoint, "inherited HTTP/3 sockets must be UDP sockets bound to the configured address and port", config.ipv6_only_);
-            }
-        }
-        definition.inherited_sockets_ = std::make_shared<detail::inherited_listener_sockets>(std::vector<native_socket>(tcp.begin(), tcp.end()), std::vector<native_socket>(udp.begin(), udp.end()));
-    }
 }
 
 detail::listener_endpoints endpoints_of(const detail::http_server_listener_definition& listener) {
@@ -709,8 +650,8 @@ bool detail::listener_catalog::uses_routes() const noexcept {
 void detail::listener_catalog::check_conflict(const owned_listen_configs& input) const {
     for (const auto& entry : entries_) {
         const auto current = endpoints_of(entry.definition_);
-        for (const auto& candidate : input.endpoints()) {
-            check_listener_endpoint_conflict(current, candidate);
+        for (const auto& candidate : input.plans()) {
+            check_listener_endpoint_conflict(current, candidate.endpoints_);
         }
     }
 }
@@ -812,41 +753,29 @@ void detail::listener_catalog::remove(position entry) noexcept {
 
 void detail::check_listener_endpoint_conflict(std::span<const std::unique_ptr<owned_listen_configs>> existing, const owned_listen_configs& added) {
     for (const auto& entry : existing) {
-        for (const auto& current : entry->endpoints()) {
-            for (const auto& candidate : added.endpoints()) {
-                check_listener_endpoint_conflict(current, candidate);
+        for (const auto& current : entry->plans()) {
+            for (const auto& candidate : added.plans()) {
+                check_listener_endpoint_conflict(current.endpoints_, candidate.endpoints_);
             }
         }
     }
 }
 
 std::vector<detail::listener_entry> detail::owned_listen_configs::load() {
-    inherited_owned_ = false;
     const tls_secret_span_cleanser secret_cleanser(configs_);
     std::vector<listener_entry> listeners;
-    try {
-        if (configs_.empty()) {
-            throw std::invalid_argument("listen config list must not be empty");
-        }
-        std::size_t count = 0;
-        for (const auto& endpoints : endpoints_) {
-            count += endpoints.tcp_[0] && endpoints.tcp_[1] ? 2U : 1U;
-        }
-        listeners.reserve(count);
-        for (std::size_t i = 0; i < configs_.size(); ++i) {
-            const auto first = listeners.size();
-            append_listen_config(listeners, configs_[i], endpoints_[i]);
-            adopt_inherited_sockets(std::span(listeners).subspan(first), configs_[i]);
-        }
-    } catch (...) {
-        const auto owns_socket = [&listeners](native_socket socket) noexcept {
-            return std::ranges::any_of(listeners, [socket](const auto& entry) {
-                return holds_inherited_socket(entry.definition_, socket);
-            });
-        };
-        close_unowned_inherited_sockets(configs_, owns_socket);
-        throw;
+    std::size_t count = 0;
+    for (const auto& plan : plans_) {
+        const auto& tcp = plan.endpoints_.tcp_;
+        count += tcp[0] && tcp[1] ? 2U : 1U;
     }
+    listeners.reserve(count);
+    for (std::size_t i = 0; i < plans_.size(); ++i) {
+        // 每次成功移交即移空对应向量。失败时已建条目与本 owner 各自
+        // 只关闭仍归自己持有的句柄，无须按裸描述符反查归属。
+        bind_listener(listeners, std::move(plans_[i]), configs_[i].inherited_sockets_);
+    }
+    inherited_owned_ = false;
     return listeners;
 }
 
@@ -892,7 +821,7 @@ void detail::owned_listen_configs::discard_rejected_source(listen_config_source 
     }
 }
 
-void detail::owned_listen_configs::acquire_unowned(listen_config_source source) {
+void detail::owned_listen_configs::acquire_unowned(listen_config_source source, http_dispatch default_dispatch) {
     const auto* const movable = std::get_if<std::reference_wrapper<listen_config>>(&source);
     const auto configs = movable != nullptr ? std::span<const listen_config>(&movable->get(), 1) : std::get<std::span<const listen_config>>(source);
     const tls_secret_span_cleanser input_secrets(movable != nullptr ? std::span<listen_config>(&movable->get(), 1) : std::span<listen_config>{});
@@ -910,23 +839,19 @@ void detail::owned_listen_configs::acquire_unowned(listen_config_source source) 
         throw;
     }
     inherited_owned_ = true;
-    endpoints_.reserve(configs_.size());
-    const auto port = [](const std::optional<port_number>& value) {
-        return value ? value->value() : std::uint16_t{0};
-    };
-    for (auto& config : configs_) {
-        const listener_endpoints endpoints{
-            validate_listen_config(config),
-            {config.http_ == config.https_ ? std::uint16_t{0} : port(config.http_), port(config.https_)},
-            port(config.http3_),
-        };
-        config.address_ = borrowed_text{};
-        for (const auto& existing : endpoints_) {
-            check_listener_endpoint_conflict(existing, endpoints);
-        }
-        endpoints_.push_back(endpoints);
+    if (configs_.empty()) {
+        throw std::invalid_argument("listen config list must not be empty");
     }
-    validate_owned_inherited_sockets(configs_, endpoints_);
+    plans_.reserve(configs_.size());
+    for (auto& config : configs_) {
+        auto plan = compile_listener(config, default_dispatch);
+        config.address_ = borrowed_text{};
+        for (const auto& existing : plans_) {
+            check_listener_endpoint_conflict(existing.endpoints_, plan.endpoints_);
+        }
+        plans_.push_back(std::move(plan));
+    }
+    validate_owned_inherited_sockets(configs_, plans_);
 }
 
 bool detail::owned_listen_configs::has_matching_socket(listener_socket_lookup owns_socket) const noexcept {
@@ -989,21 +914,12 @@ detail::owned_listen_configs::~owned_listen_configs() {
 }
 
 bool detail::owned_listen_configs::needs_tls_preparation() const noexcept {
-    return std::ranges::any_of(configs_, [](const auto& config) {
-        return config.https_.has_value();
+    return std::ranges::any_of(plans_, [](const auto& plan) {
+        return plan.tls_.has_value();
     });
 }
 
-void detail::owned_listen_configs::resolve_application_dispatch() {
-    for (auto& config : configs_) {
-        if (!config.dispatch_) {
-            config.dispatch_ = listener_dispatch::routes;
-            (void)connection_dispatch_alpn(config);
-        }
-    }
-}
-
-detail::owned_listen_configs detail::own_listener_configs(std::mutex& mutex, listen_config_source source, listener_socket_lookup owns_socket, bool resolve_application_dispatch) {
+detail::owned_listen_configs detail::own_listener_configs(std::mutex& mutex, listen_config_source source, listener_socket_lookup owns_socket, http_dispatch default_dispatch) {
     std::vector<native_socket> unowned_sockets;
     unowned_sockets.reserve(owned_listen_configs::count_inherited_sockets(source));
     bool repeated = false;
@@ -1016,10 +932,7 @@ detail::owned_listen_configs detail::own_listener_configs(std::mutex& mutex, lis
         throw std::invalid_argument("a listener socket was handed over twice");
     }
     owned_listen_configs input;
-    input.acquire_unowned(source);
-    if (resolve_application_dispatch) {
-        input.resolve_application_dispatch();
-    }
+    input.acquire_unowned(source, default_dispatch);
     return input;
 }
 
@@ -1043,13 +956,7 @@ void detail::stage_listeners(listener_staging_target target, listen_config_sourc
     }
 
     auto prepared = std::make_unique<owned_listen_configs>();
-    prepared->acquire_unowned(source);
-    if (target.resolve_application_dispatch_) {
-        prepared->resolve_application_dispatch();
-    }
-    if (prepared->configs_.empty()) {
-        throw std::invalid_argument("listen config list must not be empty");
-    }
+    prepared->acquire_unowned(source, target.default_dispatch_);
 
     std::vector<std::unique_ptr<owned_listen_configs>> retired_staged;
     listener_catalog retired_loaded;
@@ -1106,7 +1013,7 @@ application& stage_application_listeners(application& app_value, detail::app_sta
             .loaded_ = &state.config_.listeners_,
             .owns_socket_ = owns_socket,
             .check_stageable_ = check_stageable,
-            .resolve_application_dispatch_ = true,
+            .default_dispatch_ = http_dispatch::routes,
         },
         source, operation);
     return app_value;

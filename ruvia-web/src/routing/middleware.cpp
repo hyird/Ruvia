@@ -260,9 +260,9 @@ task<void> run_chain(const middleware_chain& chain, context& context_value) {
         } else if (phase == pipeline_phase::terminal) {
             try {
                 if (const auto* buffered = std::get_if<route_handler>(&chain.terminal_)) {
-                    detail::context_access::set_response(context_value, co_await (*buffered)(context_value));
+                    detail::context_access::set_response(context_value, co_await (*buffered)(context_access::buffered(context_value)));
                 } else if (const auto* stream = std::get_if<route_stream_handler>(&chain.terminal_)) {
-                    co_await (*stream)(context_value);
+                    co_await (*stream)(context_access::stream(context_value));
                 }
             } catch (...) {
                 failure = std::current_exception();
@@ -349,7 +349,7 @@ task<http_response> mark_explicit_head_route_response(task<http_response> operat
 
 }  // namespace
 
-task<http_response> detail::route_table::invoke_route(const resolved_route& resolved, context& context_value) const {
+task<http_response> detail::route_table::invoke_route(const resolved_route& resolved, buffered_context& context_value) const {
     const auto& route = resolved.route();
     if (route.endpoint().buffered() == nullptr) {
         throw std::logic_error("route is not a buffered-response route");
@@ -364,7 +364,7 @@ task<http_response> detail::route_table::invoke_route(const resolved_route& reso
     return operation;
 }
 
-task<http_response> detail::route_table::respond_through_chain(middleware_chain chain, context& context_value, route_handler terminal) const {
+task<http_response> detail::route_table::respond_through_chain(middleware_chain chain, buffered_context& context_value, route_handler terminal) const {
     chain.terminal_ = terminal;
     co_await run_chain(chain, context_value);
     if (detail::context_access::has_response(context_value)) {
@@ -376,7 +376,7 @@ task<http_response> detail::route_table::respond_through_chain(middleware_chain 
     throw std::logic_error("context is not finalized; middleware must set a response or await next()");
 }
 
-task<http_response> detail::route_table::run_unmatched_chain(context& context_value, route_handler terminal) const {
+task<http_response> detail::route_table::run_unmatched_chain(buffered_context& context_value, route_handler terminal) const {
     if (plan_->unmatched_middleware_count_ == 0) {
         return terminal(context_value);
     }

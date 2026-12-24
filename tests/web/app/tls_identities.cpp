@@ -2,6 +2,7 @@
 #include <future>
 #include <semaphore>
 #include <sstream>
+#include <variant>
 
 #include <asio/ip/address.hpp>
 
@@ -189,11 +190,11 @@ bool http3_serves(std::uint16_t port, const std::filesystem::path& ca_file, cons
 
 ruvia::http_server_callbacks make_hello_router_callbacks(const ruvia::worker_ref& worker, ruvia::http_server_group* replace_target = nullptr, std::uint16_t replace_port = 0, const ruvia::tls_config* replacement = nullptr) {
     auto r = std::make_shared<ruvia::router>(worker);
-    r->get("/hello", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+    r->get("/hello", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         co_return c.text("hello");
     });
     if (replace_target != nullptr && replacement != nullptr) {
-        r->get("/replace", [replace_target, replace_port, replacement](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+        r->get("/replace", [replace_target, replace_port, replacement](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
             co_await replace_target->replace_tls_identities(c.worker(), {.address_ = "127.0.0.1", .port_ = replace_port}, *replacement);
             co_return c.text("none");
         });
@@ -308,12 +309,14 @@ TEST(Ruvia, https_selects_identity_by_exact_and_wildcard_sni_then_local_address)
     group.set_listeners({{
         .address_ = "::",
         .ipv6_only_ = false,
-        .https_ = port,
-        .tls_ = {.identities_ = ruvia::tls_fixed_identities{
-                     .primary_ = pem_id(primary),
-                     .sni_ = {{.host_ = "*.example.test", .identity_ = pem_id(wildcard)}, {.host_ = "api.example.test", .identity_ = file_id(exact)}},
-                     .local_addresses_ = {{.address_ = "::1", .identity_ = file_id(local)}},
-                 }},
+        .service_ = ruvia::https_service{
+            .port_ = port,
+            .tls_ = {.identities_ = ruvia::tls_fixed_identities{
+                         .primary_ = pem_id(primary),
+                         .sni_ = {{.host_ = "*.example.test", .identity_ = pem_id(wildcard)}, {.host_ = "api.example.test", .identity_ = file_id(exact)}},
+                         .local_addresses_ = {{.address_ = "::1", .identity_ = file_id(local)}},
+                     }},
+        },
     }});
     rt.call0(group.start(rt.w0()));
 
@@ -349,11 +352,11 @@ TEST(Ruvia, https_identities_are_replaced_at_runtime_for_new_handshakes) {
     const auto http_ep = http_res.endpoint(), https_ep = https_res.endpoint();
     const ruvia::listener_endpoint https{.address_ = "127.0.0.1", .port_ = https_ep.port()};
     const ruvia::tls_config worker_repl{.identities_ = ruvia::tls_fixed_identities{.primary_ = file_id(first)}};
-    ruvia::listen_config listener{.address_ = "127.0.0.1", .http_ = http_ep.port(), .https_ = https_ep.port(), .tls_ = worker_repl};
+    ruvia::listen_config listener{.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = http_ep.port(), .https_ = {.port_ = https_ep.port(), .tls_ = worker_repl}}};
 #if defined(RUVIA_ENABLE_HTTP3)
     ruvia::test::udp_port_reservation udp_res(io);
     const auto http3_port = udp_res.endpoint().port();
-    listener.http3_ = http3_port;
+    std::get<ruvia::mixed_http_service>(listener.service_).https_.transport_ = ruvia::http3_service{.port_ = http3_port};
 #endif
 
     ruvia::http_server_group* group_ptr = nullptr;
@@ -475,15 +478,15 @@ TEST(Ruvia, certificate_library_mutations_selection_and_shared_hosts) {
         return in.offers_signature_algorithm(0x0403) ? 2 : 1;
     });
 
-    ruvia::listen_config group_cfg{.address_ = "127.0.0.1", .https_ = group_port.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_selected_identities{.store_ = store, .select_ = selector}}};
-    ruvia::listen_config single_cfg{.address_ = "127.0.0.1", .https_ = single_port.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_stored_identity{.store_ = store, .id_ = 1}}, .dispatch_ = ruvia::listener_dispatch::request_stream};
+    ruvia::listen_config group_cfg{.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = group_port.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_selected_identities{.store_ = store, .select_ = selector}}}};
+    ruvia::listen_config single_cfg{.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = single_port.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_stored_identity{.store_ = store, .id_ = 1}}, .dispatch_ = ruvia::http_dispatch::request_stream}};
 #if defined(RUVIA_ENABLE_HTTP3)
     ruvia::test::udp_port_reservation group_udp(io), single_udp(io);
-    group_cfg.http3_ = group_udp.endpoint().port();
-    single_cfg.http3_ = single_udp.endpoint().port();
+    std::get<ruvia::https_service>(group_cfg.service_).transport_ = ruvia::http3_service{.port_ = group_udp.endpoint().port()};
+    std::get<ruvia::https_service>(single_cfg.service_).transport_ = ruvia::http3_service{.port_ = single_udp.endpoint().port()};
 #endif
-    ruvia::listen_config mtls_cfg{.address_ = "127.0.0.1", .https_ = mtls_port.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_stored_identity{.store_ = store, .id_ = 1}, .client_certificates_ = {.ca_file_ = rsa.ca_file_, .requirement_ = ruvia::tls_client_certificate_requirement::required}}, .dispatch_ = ruvia::listener_dispatch::request_stream};
-    ruvia::listen_config lim_cfg{.address_ = "127.0.0.1", .https_ = limited_port.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_stored_identity{.store_ = store, .id_ = 1}, .max_outgoing_records_ = 1}, .dispatch_ = ruvia::listener_dispatch::request_stream};
+    ruvia::listen_config mtls_cfg{.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = mtls_port.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_stored_identity{.store_ = store, .id_ = 1}, .client_certificates_ = {.ca_file_ = rsa.ca_file_, .requirement_ = ruvia::tls_client_certificate_requirement::required}}, .dispatch_ = ruvia::http_dispatch::request_stream}};
+    ruvia::listen_config lim_cfg{.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = limited_port.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_stored_identity{.store_ = store, .id_ = 1}, .max_outgoing_records_ = 1}, .dispatch_ = ruvia::http_dispatch::request_stream}};
 
     ruvia::http_server_group group(rt.loops_, [](const ruvia::worker_ref& w) {
         return make_hello_router_callbacks(w);
@@ -576,14 +579,14 @@ TEST(Ruvia, certificate_selector_retirement_and_async_preparation_leave_worker_r
         }, fail);
     };
     const ruvia::tls_config to_third{.identities_ = ruvia::tls_stored_identity{.store_ = store, .id_ = 3}};
-    rt.call0(start_single_with_listeners(single, {{.address_ = "127.0.0.1", .https_ = single_ep.port_, .tls_ = {.identities_ = ruvia::tls_selected_identities{.store_ = store, .select_ = make_retiring(single_prom, single_fail, [&] {
+    rt.call0(start_single_with_listeners(single, {{.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = single_ep.port_, .tls_ = {.identities_ = ruvia::tls_selected_identities{.store_ = store, .select_ = make_retiring(single_prom, single_fail, [&] {
         return single.replace_tls_identities(single_ep, to_third);
     })}},
-                                                     .dispatch_ = ruvia::listener_dispatch::request_stream}}));
-    group.append_listener({.address_ = "127.0.0.1", .https_ = group_ep.port_, .tls_ = {.identities_ = ruvia::tls_selected_identities{.store_ = store, .select_ = make_retiring(group_prom, group_fail, [&] {
+                                                                                .dispatch_ = ruvia::http_dispatch::request_stream}}}));
+    group.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = group_ep.port_, .tls_ = {.identities_ = ruvia::tls_selected_identities{.store_ = store, .select_ = make_retiring(group_prom, group_fail, [&] {
         return group.replace_tls_identities(rt.w0(), group_ep, to_third);
     })}},
-        .dispatch_ = ruvia::listener_dispatch::request_stream});
+                                                        .dispatch_ = ruvia::http_dispatch::request_stream}});
     rt.call0(group.start(rt.w0()));
 
     auto client = tls_client();

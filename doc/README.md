@@ -38,7 +38,7 @@
 | `RUVIA_ENABLE_POSTGRESQL` | `OFF` | `RUVIA_ENABLE_POSTGRESQL`、`RUVIA_ENABLE_DATABASE`（`ruvia::db`） | 归属 `ruvia::db`（自动开启 `RUVIA_BUILD_DB`）；启用 PostgreSQL 驱动、ORM、上述 21 个可移植 SQL/ORM 公开头及 4 个 PostgreSQL 专有公开头（`"ruvia/db_pg_types.h"` / `"ruvia/db_pg_query.h"` / `"ruvia/db_pg_schema.h"` / `"ruvia/db_pg_repository.h"`） |
 | `RUVIA_ENABLE_REDIS` | `OFF` | `RUVIA_ENABLE_REDIS`（`ruvia::db`） | 归属 `ruvia::db`（自动开启 `RUVIA_BUILD_DB`）；启用 `"ruvia/redis_config.h"` / `"ruvia/redis_value.h"` / `"ruvia/redis_executor.h"` / `"ruvia/redis_subscription.h"` / `"ruvia/redis_entity.h"` / `"ruvia/redis_repository.h"` / `"ruvia/redis_session.h"`（含 `make_redis_session_store` 与 `redis_session_middleware`；`"ruvia/session.h"` 归属 `ruvia::web` 且零 Redis 依赖）与 Redis 查询缓存后端 |
 
-本表是公开编译定义与选项的唯一来源；“公开编译宏”列均为 `PUBLIC` 编译定义，下游链接对应 target 即继承，不得取消或改写。此外每个组件 target（`ruvia::core`、`ruvia::http`、`ruvia::web`、`ruvia::db`）无条件传播：
+表中“公开编译宏”均为 `PUBLIC` 编译定义，下游链接对应 target 即继承，不得取消或改写。未启用的功能宏不定义，并非定义为 `0`。此外每个组件 target（`ruvia::core`、`ruvia::http`、`ruvia::web`、`ruvia::db`）无条件传播：
 
 | 条件 | PUBLIC 编译定义 / 选项 | 说明 |
 | --- | --- | --- |
@@ -50,7 +50,8 @@
 
 顶层构建在未指定 `CMAKE_TOOLCHAIN_FILE` 时从环境变量 `VCPKG_ROOT` 选择 vcpkg，并加载项目 triplet、按开关选择 manifest 特性。子项目由宿主提供工具链与依赖清单。未启用功能不编译对应源码，也不安装相应公开头文件。
 
-- **协议裁剪单一来源**：HTTP/2、HTTP/3 的源码与安装头共用同一套协议路径选择规则。
+- **按功能裁剪**：各库按功能统一选择源码、公开头、编译定义、vcpkg 特性和安装包依赖。禁用 HTTP/2 或 HTTP/3 会移除相应会话接口，不移除共用的帧与变长整数原语。仅启用 Redis 时不安装 SQL/ORM 接口，仅启用 MariaDB 时不安装 PostgreSQL 专有接口。
+- **独立构建**：纯 Core 设置 `-DRUVIA_BUILD_HTTP=OFF -DRUVIA_BUILD_WEB=OFF`，纯 HTTP 设置 `-DRUVIA_BUILD_CORE=OFF -DRUVIA_BUILD_WEB=OFF`。两者均无需开启任何 DB 驱动。启用 `RUVIA_BUILD_TESTS` 后，可用 `ctest --test-dir build -C Debug -R '^ruvia_package_lookup$' --output-on-failure` 检验安装包；每个组件只与其必需的组件一起安装并独立消费，逐头以 C++20、无 PCH 编译，同时检查关闭的功能没有泄漏公开类型、头文件、宏或依赖。CI 使用[同一份裁剪矩阵](../.github/trimmed-builds.json)记录并执行这些配置。
 
 依赖使用当前 vcpkg 端口；Core 要求 mimalloc 3.5+，HTTP 公开依赖 `tl-expected`（`tl::expected`），HTTP/3 要求 ngtcp2 1.26.0+ 与 nghttp3 1.18.0+。非 Windows 静态 mimalloc 必须启用 `override`，不得叠加其他全局分配器替换。
 
@@ -90,6 +91,8 @@ target_link_libraries(my_web_service PRIVATE ruvia::web)
 # find_package(ruvia 2.0 CONFIG REQUIRED COMPONENTS core http web db)
 # target_link_libraries(my_data_service PRIVATE ruvia::db)
 ```
+
+`find_package` 只需指定所用组件，例如 `COMPONENTS core` 或 `COMPONENTS http`；`web` 自动引入 `core` 与 `http`，`db` 自动引入 `web`。使用 `cmake --install ... --component` 分组件安装时，须同时安装 `Development` 和这些传递依赖组件。
 
 消费方提供与 Ruvia 匹配的依赖清单和工具链：非 Windows 为 mimalloc 启用普通 `override` 特性；Windows 使用普通 mimalloc 依赖与上述静态 CRT，不需要 overlay、对象导出或 EXE 后处理，也不覆盖宿主的标准分配接口。独立 HTTP 组件不依赖 mimalloc。`add_subdirectory` 宿主自行提供依赖清单和工具链。
 

@@ -1,7 +1,6 @@
 #pragma once
 
 #include <array>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -13,6 +12,7 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "ruvia/db_query.h"
@@ -642,28 +642,30 @@ struct db_stored_set_operation final {
     db_set_op operation_;
     std::size_t query_;
 };
-struct db_stored_conflict final {
+struct db_stored_conflict_columns final {
     std::vector<std::string> columns_;
-    std::string constraint_;
     std::size_t index_predicate_{no_db_node};
+};
+using db_stored_conflict_target = std::variant<db_stored_conflict_columns, std::string>;
+struct db_stored_do_update final {
+    db_stored_conflict_target target_;
     std::vector<db_stored_assignment> assignments_;
     std::size_t update_where_{no_db_node};
-    bool do_nothing_{false};
-    bool any_unique_key_{false};
 };
+using db_stored_do_nothing = std::optional<db_stored_conflict_target>;
+using db_stored_any_unique_key = std::vector<db_stored_assignment>;
+using db_stored_conflict = std::variant<db_stored_do_update, db_stored_do_nothing, db_stored_any_unique_key>;
 struct db_stored_lock final {
     explicit db_stored_lock(const db_lock_spec& source_value) :
         mode_(source_value.mode_),
-        nowait_(source_value.nowait_),
-        skip_locked_(source_value.skip_locked_) {
+        wait_(source_value.wait_) {
         tables_.reserve(source_value.tables_.size());
         for (const auto& table : source_value.tables_) {
             tables_.emplace_back(table);
         }
     }
     db_row_lock_mode mode_;
-    bool nowait_{false};
-    bool skip_locked_{false};
+    db_row_lock_wait wait_;
     std::vector<std::string> tables_;
 };
 
@@ -718,7 +720,6 @@ struct db_query_snapshot_options final {
     bool include_pagination_{true};
     bool include_lock_{true};
     bool include_ctes_{true};
-    bool include_cache_{true};
     // Optional resolved order expressions (in source node space) retained in
     // the snapshot's order_by_ when projections are omitted.
     std::span<const db_stored_order> replacement_orders_{};
@@ -753,14 +754,6 @@ public:
     std::optional<db_stored_lock> lock_{};
     std::vector<db_stored_cte> ctes_;
     std::vector<db_stored_set_operation> set_operations_;
-
-    std::optional<bool> cache_enabled_{};
-    std::optional<std::chrono::milliseconds> cache_duration_{};
-    std::string cache_id_;
-    std::vector<std::string> cache_tags_;
-    // The result shape a repository builder derived this query as; with
-    // cache_id_ it names the id-keyed entry.
-    db_cache_shape cache_shape_{db_cache_shape::rows};
 
     [[nodiscard]] bool returns_rows() const noexcept {
         return kind_ == db_query_kind::select || kind_ == db_query_kind::values || !returning_.empty();

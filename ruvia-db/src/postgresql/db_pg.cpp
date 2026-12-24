@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace ruvia::detail {
@@ -47,24 +48,15 @@ decltype(auto) with_pg_source_spec(const pg_source_options& options, callback_ty
 [[nodiscard]] db_lock_spec to_pg_lock_spec(const pg_lock_options& options) noexcept {
     return {
         .mode_ = options.mode_,
-        .nowait_ = options.nowait_,
-        .skip_locked_ = options.skip_locked_,
+        .wait_ = options.wait_,
         .tables_ = options.tables_,
     };
 }
 
-[[nodiscard]] db_conflict_options to_db_conflict_options(const pg_conflict_options& conflict) noexcept {
-    return {
-        .conflict_target_ = conflict.conflict_target_,
-        .constraint_ = conflict.constraint_,
-        .index_predicate_ = conflict.index_predicate_,
-        .do_nothing_ = conflict.do_nothing_,
-        .update_columns_ = conflict.update_columns_,
-        .update_set_ = conflict.update_set_,
-        .update_where_ = conflict.update_where_,
-        .skip_update_if_no_values_changed_ = conflict.skip_update_if_no_values_changed_,
-        .any_unique_key_ = false,
-    };
+[[nodiscard]] db_conflict_options to_db_conflict_options(pg_conflict_options&& conflict) {
+    return std::visit([](auto&& action) -> db_conflict_options {
+        return std::move(action);
+    }, std::move(conflict));
 }
 
 }  // namespace
@@ -224,8 +216,8 @@ void pg_wb_source_builder(db_write_builder_core& core, bool is_delete, const db_
     db_dialect_access::write_source(core.raw_query(), is_delete, source.target(scratch), alias);
 }
 
-void pg_wb_on_conflict(db_write_builder_core& core, const pg_conflict_options& options) {
-    core.on_conflict(to_db_conflict_options(options));
+void pg_wb_on_conflict(db_write_builder_core& core, pg_conflict_options&& options) {
+    core.on_conflict(to_db_conflict_options(std::move(options)));
 }
 
 }  // namespace ruvia::detail
@@ -470,7 +462,7 @@ RUVIA_DETAIL_PG_QUERY_METHOD(with_query, (std::string_view name, const db_query&
 RUVIA_DETAIL_PG_QUERY_METHOD(with_query, (std::string_view name, db_query&& source, const pg_cte_options& options), detail::db_dialect_access::with_cte(query_, name, std::move(source), options))
 RUVIA_DETAIL_PG_QUERY_METHOD(combine_query, (pg_set_operation operation, const db_query& source), query_.do_combine(operation, source))
 RUVIA_DETAIL_PG_QUERY_METHOD(combine_query, (pg_set_operation operation, db_query&& source), query_.do_combine(operation, std::move(source)))
-RUVIA_DETAIL_PG_QUERY_METHOD(on_conflict, (const pg_conflict_options& conflict), query_.on_conflict(detail::to_db_conflict_options(conflict)))
+RUVIA_DETAIL_PG_QUERY_METHOD(on_conflict, (pg_conflict_options conflict), query_.on_conflict(detail::to_db_conflict_options(std::move(conflict))))
 RUVIA_DETAIL_PG_QUERY_METHOD(update_from, (std::string_view table, std::string_view alias), query_.do_update_from(table, alias))
 RUVIA_DETAIL_PG_QUERY_METHOD(update_from_query, (const db_query& source, std::string_view alias), query_.do_update_from(source, alias))
 RUVIA_DETAIL_PG_QUERY_METHOD(delete_using, (std::string_view table, std::string_view alias), query_.do_delete_using(table, alias))

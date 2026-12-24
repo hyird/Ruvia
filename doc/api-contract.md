@@ -8,7 +8,7 @@
 
 | 维度 | 契约保证 |
 | --- | --- |
-| **公开范围** | 各组件 `CMakeLists.txt` 中通过 `ruvia_install_public_headers(...)` 安装的头文件定义公开入口；`detail` 声明、`RUVIA_DETAIL_*` 宏、`src/` 与 `internal/` 头不属于公开契约。安装头可用 `detail` 实现模板或表达约束；调用方不应显式命名或依赖这些实现符号。 |
+| **公开范围** | 各组件 `src/sources.cmake` 功能组中以 `PUBLIC_HEADERS` 声明且安装的头文件定义公开入口；`detail` 声明、`RUVIA_DETAIL_*` 宏、`src/` 与 `internal/` 头不属于公开契约。安装头可用 `detail` 实现模板或表达约束；调用方不应显式命名或依赖这些实现符号。 |
 | **命名空间** | 公开 C++ 符号位于 `ruvia`，包括 `ruvia::http_status`、`ruvia::websocket_close_status` 等常量域。 |
 | **独立无 PCH 自包含** | 已安装头须能在独立 C++20 翻译单元中通过所属的 `ruvia::<component>` target 编译，不依赖 PCH 或调用方先包含其他头。Windows 的安装包检查另外在未定义 `NOMINMAX` 时先包含 `<winsock2.h>` 和 `<windows.h>`，检验 `min`/`max` 宏兼容。公开头不向下游引入协议、压缩、TLS 或数据库的第三方 C 头。 |
 | **四库严格单向分层** | `ruvia::http` 纯 Sans-I/O 协议与值计划（公开仅依赖 `tl::expected`，零 `core`/Asio/时钟/OpenSSL/mimalloc）；`ruvia::core` 纯协程/事件循环/同步/阻塞卸载（零协议/Web 语义）；`ruvia::web` 驱动 `http` + `core` + OpenSSL（零 DB/Redis 依赖与宏）；`ruvia::db` 可选 SQL/ORM/Redis，仅经 `host.install(...)` 挂载至 `web`，其中可移植 SQL/ORM 头与 [`"ruvia/db_pg_*.h"`](ruvia-db.md#api-db-pg-h) 执行真编译期方言隔离。 |
@@ -112,7 +112,7 @@ Ruvia 遵循 **Parse, don't validate（三阶段前移，信任边界单次校�
 
 - **无活动超时与绝对截止期**：无活动超时按实际进展计量；绝对截止期限制整个操作，即使操作仍有进展。由多步组成的调用若承诺共享截止期（如 `db_executor::in_transaction`），其各步使用剩余预算，不为每一步重新计时。保存点失败后的回滚与取消预算见 [DB 手册](ruvia-db.md)。
 - **连接归还要求**：不能将协议状态不确定、仍有未结算 I/O 或已断开的物理连接作为可复用连接归还。区分 I/O 已开始后的失败、尚未读写的取消，以及可在不关闭整个连接的情况下独立退役的多路复用流。
-- **严禁持 DB 事务或槽位等待远程网络 I/O**：`db_transaction` 存活期内严禁等待外部远程 I/O（HTTP、Redis、RPC）或重入同一数据库别名的外层 `db_executor`；事务内严禁启用查询缓存（显式抛 `std::logic_error`）；所有远程查询缓存失效（含隐式 DDL 提交与结果未知 `COMMIT`）一律在释放或关闭 DB 池槽位之后执行。
+- **严禁持 DB 事务或槽位等待远程网络 I/O**：`db_transaction` 存活期内严禁等待外部远程 I/O（HTTP、Redis、RPC）或重入同一数据库别名的外层 `db_executor`；仅池执行器提供 `with_cache(...)`，事务、事务选项视图和流水线不提供结果缓存入口；所有远程查询缓存失效（含隐式 DDL 提交与结果未知 `COMMIT`）一律在释放或关闭 DB 池槽位之后执行。
 
 ### 6.3 失败原子性与状态机置毒恢复
 

@@ -7,6 +7,7 @@
 #include <optional>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/checked_integer.h"
@@ -161,23 +162,11 @@ struct pg_cte_options final {
 
 struct pg_lock_options final {
     pg_row_lock mode_{pg_row_lock::update};
-    bool nowait_{false};
-    bool skip_locked_{false};
+    db_row_lock_wait wait_{db_row_lock_wait::wait};
     borrowed_span<borrowed_text> tables_{};
 };
 
-// PostgreSQL INSERT ... ON CONFLICT options. MariaDB's any_unique_key_ mode is
-// excluded at compile time; portable upserts use db_conflict_options.
-struct pg_conflict_options final {
-    borrowed_span<borrowed_text> conflict_target_{};
-    borrowed_text constraint_{};
-    db_predicate index_predicate_{};
-    bool do_nothing_{false};
-    borrowed_span<borrowed_text> update_columns_{};
-    borrowed_span<db_assignment> update_set_{};
-    db_predicate update_where_{};
-    bool skip_update_if_no_values_changed_{false};
-};
+using pg_conflict_options = std::variant<db_do_update, db_do_nothing>;
 
 }  // namespace ruvia
 

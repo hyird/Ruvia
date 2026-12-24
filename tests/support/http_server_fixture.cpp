@@ -20,6 +20,7 @@
 #include <string>
 #include <system_error>
 #include <utility>
+#include <variant>
 
 #include <asio/buffer.hpp>
 #include <asio/error.hpp>
@@ -365,7 +366,7 @@ public:
         reservation_(io_),
         endpoint_(reservation_.endpoint()),
         startup_(std::make_shared<startup_state>()) {
-        app().set_workers(workers).set_server_config(config).append_listener({.address_ = "127.0.0.1", .http_ = endpoint_.port()}).add_start_hook([startup = std::weak_ptr<startup_state>(startup_)] {
+        app().set_workers(workers).set_server_config(config).append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = endpoint_.port()}}).add_start_hook([startup = std::weak_ptr<startup_state>(startup_)] {
             if (auto state = startup.lock()) {
                 state->ready_.set_value();
             }
@@ -465,15 +466,18 @@ standalone_server_runner::standalone_server_runner(router_setup setup_router, st
     listen_config listener;
     if (options.listener_) {
         listener = std::move(*options.listener_);
-        if (listener.http_) {
-            endpoint_ = {asio::ip::address_v4::loopback(), listener.http_->value()};
-        } else if (listener.https_) {
-            endpoint_ = {asio::ip::address_v4::loopback(), listener.https_->value()};
-        }
+        const auto port = std::visit([](const auto& service) {
+            if constexpr (requires { service.http_port_; }) {
+                return service.http_port_;
+            } else {
+                return service.port_;
+            }
+        }, listener.service_);
+        endpoint_ = {asio::ip::address_v4::loopback(), port.value()};
     } else {
         reservation_.emplace(port_io_);
         endpoint_ = reservation_->endpoint();
-        listener = {.address_ = "127.0.0.1", .http_ = endpoint_.port()};
+        listener = {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = endpoint_.port()}};
     }
     pool_.start();
     const auto loop = pool_.loop(0);

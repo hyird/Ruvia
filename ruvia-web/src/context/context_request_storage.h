@@ -16,6 +16,8 @@
 #include "context/context_request_body.h"
 #include "context/context_response_state.h"
 #include "context/context_services.h"
+#include "ruvia/capability_scope.h"
+#include "ruvia/context.h"
 #include "ruvia/context_request.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
@@ -138,7 +140,7 @@ struct context_dispatch_state final {
 // observes scoped body ceilings. All request views share the same lazy caches.
 class context_request_storage final {
 public:
-    context_request_storage(const http_request& request, const context_services& services, context_route_match match = {}) noexcept :
+    context_request_storage(const http_request& request, const context_services& services, context_route_match match = {}) :
         request_(request),
         services_(services),
         dispatch_{match},
@@ -155,6 +157,12 @@ public:
     std::optional<request_name_value_list> headers_;
     std::optional<request_query_cache> query_;
     std::optional<request_name_value_list> cookies_;
+
+    // The listener can hand the same exchange to a buffered or streaming
+    // router. Keep both one-reference views alive until all cold tasks retire.
+    buffered_context buffered_{*this};
+    stream_context stream_{*this};
+    ::ruvia::capability_scope operation_scope_{services_.worker()};
 };
 
 }  // namespace ruvia::detail

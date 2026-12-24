@@ -53,7 +53,7 @@ void register_routes(ruvia::router& routes, const std::shared_ptr<counters>& ctr
         ctrs->errors.fetch_add(1);
         co_return c.text("unexpected-error", {.status_ = e.status()});
     });
-    routes.get("/disconnect/events", [ctrs](ruvia::context& c) -> ruvia::task<void> {
+    routes.get("/disconnect/events", [ctrs](ruvia::stream_context& c) -> ruvia::task<void> {
         struct guard final {
             counters& c_;
             ~guard() {
@@ -62,19 +62,20 @@ void register_routes(ruvia::router& routes, const std::shared_ptr<counters>& ctr
         } done{*ctrs};
         const auto mode = c.request().query("mode").value_or("token");
         const auto orig = c.stop_token();
-        auto w = c.stream_sse();
-        if (co_await w.commit() == ruvia::stream_commit_result::completed) {
+        auto w = co_await c.stream_sse().commit();
+        if (!w) {
             co_return;
         }
         const ruvia::stop_group grp{orig, mode == "explicit" ? ctrs->explicit_stop.token() : ruvia::stop_token{}};
-        co_await w.write({.data_ = "first"});
+        co_await w->write({.data_ = "first"});
         if (mode == "write" || mode == "timeout") {
             ctrs->write_entered.fetch_add(1);
-            co_await c.stream().write(std::string(8 * 1024 * 1024, 'x'));
+            const std::string payload(8 * 1024 * 1024, 'x');
+            co_await w->write({.data_ = payload});
             co_return;
         }
         const auto huge = std::chrono::duration<std::uint64_t, std::milli>{(std::numeric_limits<std::uint64_t>::max)()};
-        const auto sleep_res = mode == "writer" ? co_await w.sleep(huge, orig) : co_await ruvia::sleep_for(c.worker(), 10s, grp.token());
+        const auto sleep_res = mode == "writer" ? co_await w->sleep(huge, orig) : co_await ruvia::sleep_for(c.worker(), 10s, grp.token());
         if (sleep_res == ruvia::sleep_status::cancelled) {
             ctrs->cancelled.fetch_add(1);
         }
@@ -82,60 +83,62 @@ void register_routes(ruvia::router& routes, const std::shared_ptr<counters>& ctr
             ctrs->ctx_cancelled.fetch_add(1);
         }
     });
-    routes.get("/disconnect/pipeline", [ctrs](ruvia::context& c) -> ruvia::task<void> {
+    routes.get("/disconnect/pipeline", [ctrs](ruvia::stream_context& c) -> ruvia::task<void> {
         const bool wait_mode = c.request().query("wait").has_value();
-        auto& w = c.stream();
-        if (co_await w.commit() == ruvia::stream_commit_result::completed) {
+        auto w = co_await c.stream().commit();
+        if (!w) {
             co_return;
         }
-        co_await w.write(wait_mode ? "wait-first" : "pipeline-first");
+        co_await w->write(wait_mode ? "wait-first" : "pipeline-first");
         if (co_await ruvia::sleep_for(c.worker(), wait_mode ? 150ms : 100ms, c.stop_token()) == ruvia::sleep_status::cancelled) {
             ctrs->pipe_cancelled.fetch_add(1);
         }
-        co_await w.write(wait_mode ? "wait-last" : "pipeline-last");
+        co_await w->write(wait_mode ? "wait-last" : "pipeline-last");
     });
-    routes.get("/disconnect/body", [ctrs](ruvia::context& c) -> ruvia::task<void> {
-        auto& w = c.stream();
+    routes.get("/disconnect/body", [ctrs](ruvia::stream_context& c) -> ruvia::task<void> {
         const bool early = c.request().query("early").has_value();
-        if (early) {
-            if (co_await w.commit() == ruvia::stream_commit_result::completed) {
-                (void)co_await c.read_body_text_view();
-                co_return;
-            }
-            co_await w.write("early");
-        }
-        const auto rx = co_await c.read_body_text_view();
-        ctrs->body_complete.fetch_add(1);
+        std::string_view rx;
         if (!early) {
-            if (co_await w.commit() == ruvia::stream_commit_result::completed) {
-                co_return;
+            rx = co_await c.read_body_text_view();
+            ctrs->body_complete.fetch_add(1);
+        }
+        auto w = co_await c.stream().commit();
+        if (early) {
+            if (w) {
+                co_await w->write("early");
+            }
+            rx = co_await c.read_body_text_view();
+            if (w) {
+                ctrs->body_complete.fetch_add(1);
             }
         }
-        co_await w.write(rx);
+        if (!w) {
+            co_return;
+        }
+        co_await w->write(rx);
         if (c.request().query("wait").has_value()) {
             if (co_await ruvia::sleep_for(c.worker(), 10s, c.stop_token()) == ruvia::sleep_status::cancelled) {
                 ctrs->body_cancelled.fetch_add(1);
             }
         }
     });
-    routes.post("/disconnect/post-sse", [](ruvia::context& c) -> ruvia::task<void> {
+    routes.post("/disconnect/post-sse", [](ruvia::stream_context& c) -> ruvia::task<void> {
         const auto rx = co_await c.read_body_text_view();
-        auto w = c.stream_sse();
-        if (co_await w.commit() == ruvia::stream_commit_result::body) {
-            co_await w.write({.data_ = rx});
+        if (auto w = co_await c.stream_sse().commit()) {
+            co_await w->write({.data_ = rx});
         }
     });
-    routes.post("/disconnect/echo", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+    routes.post("/disconnect/echo", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         co_return c.text(co_await c.read_body_text_view());
     });
-    routes.get("/disconnect/health", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+    routes.get("/disconnect/health", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         co_return c.text("healthy");
     });
-    routes.get("/disconnect/slow", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+    routes.get("/disconnect/slow", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         (void)co_await ruvia::sleep_for(c.worker(), 100ms);
         co_return c.text("slow-done");
     });
-    routes.get("/disconnect/h2-bulk", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+    routes.get("/disconnect/h2-bulk", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         co_return c.text(std::string(stalled_upgrade_bytes, 'b'));
     });
     routes.websocket("/disconnect/ws-stall", [ctrs](ruvia::upgraded_context&, ruvia::websocket& ws) -> ruvia::task<void> {
@@ -339,7 +342,7 @@ TEST(Ruvia, http1_stream_peer_close_stops_request_and_recycles_connections) {
         }};
     },
         {.idle_timeout_ = 15s, .connection_scan_interval_ = 5ms, .write_timeout_ = 150ms});
-    group.append_listener({.address_ = "127.0.0.1", .http_ = plain_ep.port(), .https_ = tls_ep.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = id.ca_file_, .private_key_file_ = key}}}, .dispatch_ = ruvia::listener_dispatch::request_stream});
+    group.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = plain_ep.port(), .https_ = {.port_ = tls_ep.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = id.ca_file_, .private_key_file_ = key}}}, .dispatch_ = ruvia::http_dispatch::request_stream}}});
 
     const auto wait_idle = [&](std::chrono::milliseconds limit = 2s) {
         ruvia::test::wait_until([&] {

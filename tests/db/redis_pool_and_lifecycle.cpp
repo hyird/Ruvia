@@ -224,7 +224,7 @@ public:
     RUVIA_GET("/borrowed", ping_borrowed);
     RUVIA_ROUTES_END
 private:
-    ruvia::task<ruvia::http_response> check_default(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> check_default(ruvia::buffered_context& c) {
         try {
             (void)ruvia::redis(c);
             co_return c.text("configured");
@@ -235,7 +235,7 @@ private:
             throw;
         }
     }
-    ruvia::task<ruvia::http_response> ping_borrowed(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> ping_borrowed(ruvia::buffered_context& c) {
         co_return c.text(co_await ruvia::redis(c, "borrowed").ping("bound-pong"));
     }
 };
@@ -339,7 +339,7 @@ TEST(Ruvia, redis_request_cancellation_preserved_with_user_token) {
             std::optional<bool> by_request;
             ruvia::router routes(worker);
             routes.install(ruvia::bind_redis("default", client));
-            routes.add("GET", "/wait", [&, pipeline](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+            routes.add("GET", "/wait", [&, pipeline](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
                 waiting = true;
                 try {
                     const auto r = ruvia::redis(c).with_options({.stop_token_ = user.token()});
@@ -358,7 +358,7 @@ TEST(Ruvia, redis_request_cancellation_preserved_with_user_token) {
             ruvia::http_server server(loop, {.request_stream_ = [&routes](ruvia::request_stream& s) {
                 return routes.dispatch(s);
             }});
-            server.append_listener({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
+            server.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port(), .dispatch_ = ruvia::http_dispatch::request_stream}});
             co_await server.start();
             asio::ip::tcp::socket peer(io);
             EXPECT_TRUE((co_await ruvia::async_asio([&](auto h) {

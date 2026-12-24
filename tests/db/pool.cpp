@@ -17,12 +17,14 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include <asio.hpp>
 #include <gtest/gtest.h>
 
+#include "db/cache_test_support.h"
 #include "db_pipeline_harness.h"
 #include "http_server_fixture.h"
 #include "ruvia/blocking_pool.h"
@@ -716,6 +718,9 @@ concept has_string_subscript = requires(const r& x) { x[std::string_view("c")]; 
 template <typename r>
 concept has_try_at = requires(const r& x) { x.try_at(std::string_view("c")); };
 
+static_assert(std::is_constructible_v<db_query_cache_backend, std::string>);
+static_assert(std::is_constructible_v<db_query_cache_backend, std::shared_ptr<db_query_cache_store>>);
+static_assert(!std::is_constructible_v<db_query_cache_backend, std::string, std::shared_ptr<db_query_cache_store>>);
 static_assert(!can_bind_db_temp_alias<db_client> && !can_bind_db_rvalue_client<db_client>);
 static_assert(!has_legacy_free_use_db<test_app> && !has_legacy_free_bind_db<router, db_client>);
 static_assert(!has_notify_method<db_executor> && !has_pg_tx_methods<db_transaction>);
@@ -732,7 +737,7 @@ public:
     RUVIA_GET("/borrowed", query_borrowed);
     RUVIA_ROUTES_END
 private:
-    task<http_response> check_default(context& c) {
+    task<http_response> check_default(buffered_context& c) {
         try {
             (void)db(c);
             co_return c.text("configured");
@@ -743,7 +748,7 @@ private:
             throw;
         }
     }
-    task<http_response> query_borrowed(context& c) {
+    task<http_response> query_borrowed(buffered_context& c) {
         const auto rows = co_await db(c, "borrowed").query("SELECT 'bound-ok' AS v");
         co_return c.text(rows.front().at("v").as<std::string_view>().value_or(""));
     }
@@ -799,12 +804,17 @@ TEST(Ruvia, db_host_install_bind_clear_multi_alias_and_owned_value_contracts) {
             std::deque<peer_type> peers;
             test_app app;
 #ifdef RUVIA_ENABLE_REDIS
-            // The first alias needs Redis. Replacing it below with an
-            // uncached database must also remove that startup dependency.
+            // Replacing the Redis backend by a custom store removes the dependency.
             app.install(use_db(db_registration_config{.config_ = {.driver_ = driver, .tls_ = {.mode_ = client_tls_mode::disabled}}, .query_cache_ = db_query_cache_registration{}}));
             EXPECT_THROW((void)app.capabilities().compile(), std::invalid_argument);
+#else
+            EXPECT_THROW(app.install(use_db(db_registration_config{.config_ = {.driver_ = driver}, .query_cache_ = db_query_cache_registration{}})), std::invalid_argument);
 #endif
-            for (const auto* alias : {"default", "a1", "a2", "a3", "a4"}) {
+            EXPECT_THROW(app.install(use_db(db_registration_config{.config_ = {.driver_ = driver}, .query_cache_ = db_query_cache_registration{.backend_ = std::shared_ptr<db_query_cache_store>{}}})), std::invalid_argument);
+            EXPECT_THROW(app.install(use_db(db_registration_config{.config_ = {.driver_ = driver}, .query_cache_ = db_query_cache_registration{.backend_ = ""}})), std::invalid_argument);
+            peers.emplace_back(proto, false, peer_type::after_startup::idle);
+            app.install(use_db(db_registration_config{.config_ = peers.back().config(driver), .query_cache_ = db_query_cache_registration{.backend_ = std::make_shared<query_cache_test::memory_query_cache_store>()}}));
+            for (const auto* alias : {"a1", "a2", "a3", "a4"}) {
                 peers.emplace_back(proto, false, peer_type::after_startup::idle);
                 app.install(use_db(db_registration_config{.alias_ = alias, .config_ = peers.back().config(driver)}));
             }

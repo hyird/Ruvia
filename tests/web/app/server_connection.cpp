@@ -10,9 +10,6 @@ namespace server_connection_test {
 using namespace std::chrono_literals;
 using namespace request_stream_test;
 
-[[nodiscard]] ruvia::listen_config raw_listener(std::uint16_t port) {
-    return plain_cfg(port, ruvia::listener_dispatch::connection);
-}
 [[nodiscard]] std::string drain_stream(auto& stream) {
     asio::error_code ignored;
     return ruvia::test::read_to_end(stream, ignored);
@@ -89,11 +86,8 @@ TEST(Ruvia, connection_listeners_serve_byte_streams_beside_routes) {
     const auto raw_ep = raw_res.endpoint(), raw_tls_ep = raw_tls_res.endpoint(), routes_ep = routes_res.endpoint(), routes_tls_ep = routes_tls_res.endpoint();
     const ruvia::tls_identity_config srv_id{.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()};
 
-    auto raw_l = raw_listener(raw_ep.port());
-    raw_l.https_ = raw_tls_ep.port();
-    raw_l.tls_.identities_ = ruvia::tls_fixed_identities{.primary_ = srv_id};
-    raw_l.tls_.alpn_ = {"echo/1", "h2"};
-    const ruvia::listen_config routes_l{.address_ = "127.0.0.1", .http_ = routes_ep.port(), .https_ = routes_tls_ep.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = srv_id}}, .dispatch_ = ruvia::listener_dispatch::request_stream};
+    const ruvia::listen_config raw_l{.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = raw_tls_ep.port(), .tls_ = ruvia::connection_tls{.config_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = srv_id}}, .alpn_ = {"echo/1", "h2"}, .plaintext_port_ = raw_ep.port()}}};
+    const ruvia::listen_config routes_l{.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = routes_ep.port(), .https_ = {.port_ = routes_tls_ep.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = srv_id}}, .dispatch_ = ruvia::http_dispatch::request_stream}}};
 
     std::mutex mutex;
     std::vector<connection_view> views;
@@ -101,10 +95,10 @@ TEST(Ruvia, connection_listeners_serve_byte_streams_beside_routes) {
         2,
         [&mutex, &views](const ruvia::worker_ref& worker) {
         auto r = std::make_shared<ruvia::router>(worker);
-        r->get("/ping", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+        r->get("/ping", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
             co_return c.text("pong");
         });
-        r->get("/tls", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+        r->get("/tls", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
             const auto* t = c.connection().tls();
             co_return c.text(t == nullptr ? std::string("plain") : std::string(t->alpn()) + "|" + std::string(t->server_name()));
         });
@@ -192,9 +186,7 @@ TEST(Ruvia, raw_connection_abort_cancels_outputs_without_reporting_faults) {
     ruvia::test::tls_identity identity("localhost", "DNS:localhost,IP:127.0.0.1");
     asio::io_context io;
     ruvia::test::tcp_port_reservation plain_res(io), tls_res(io);
-    auto listener = raw_listener(plain_res.endpoint().port());
-    listener.https_ = tls_res.endpoint().port();
-    listener.tls_.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}};
+    ruvia::listen_config listener{.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = tls_res.endpoint().port(), .tls_ = ruvia::connection_tls{.config_ = tls_cfg(identity), .plaintext_port_ = plain_res.endpoint().port()}}};
 
     group_host host(
         1,
@@ -294,7 +286,7 @@ TEST(Ruvia, raw_connection_idle_timeout_stop_failure_hook_and_expired_tasks) {
         std::counting_semaphore<> entered{0};
         std::mutex m;
         std::vector<connection_view> views;
-        group_host host(shutdown_case ? 2 : 1, make_read_capture(entered, m, views), {raw_listener(res.endpoint().port())}, shutdown_case ? ruvia::server_config{} : ruvia::server_config{.idle_timeout_ = 300ms, .connection_scan_interval_ = 50ms});
+        group_host host(shutdown_case ? 2 : 1, make_read_capture(entered, m, views), {raw_cfg(res.endpoint().port())}, shutdown_case ? ruvia::server_config{} : ruvia::server_config{.idle_timeout_ = 300ms, .connection_scan_interval_ = 50ms});
         std::vector<asio::ip::tcp::socket> socks;
         const std::size_t n = shutdown_case ? 3 : 1;
         for (std::size_t i = 0; i != n; ++i) {
@@ -350,7 +342,7 @@ TEST(Ruvia, raw_connection_idle_timeout_stop_failure_hook_and_expired_tasks) {
             },
             };
         },
-            {raw_listener(res.endpoint().port())});
+            {raw_cfg(res.endpoint().port())});
         asio::ip::tcp::socket sock(io);
         sock.connect(res.endpoint());
         asio::write(sock, asio::buffer(std::string_view("x")));
@@ -393,7 +385,7 @@ TEST(Ruvia, raw_connection_idle_timeout_stop_failure_hook_and_expired_tasks) {
             co_await c.write(bytes_of(expired == 4 ? "expired" : "invalid"));
         }};
     },
-        {raw_listener(res.endpoint().port())});
+        {raw_cfg(res.endpoint().port())});
     for (const std::string_view expected : {"", "expired"}) {
         asio::ip::tcp::socket s(io);
         s.connect(res.endpoint());
@@ -416,7 +408,7 @@ TEST(Ruvia, connection_dispatch_configuration_is_validated) {
     ruvia::http_server_group missing_cb(rt.loops_, [](const ruvia::worker_ref&) {
         return ruvia::http_server_callbacks{};
     });
-    missing_cb.append_listener(raw_listener(port));
+    missing_cb.append_listener(raw_cfg(port));
     EXPECT_THROW(rt.call0(missing_cb.start(rt.w0())), std::invalid_argument);
 
     ruvia::http_server_group host(rt.loops_, [](const ruvia::worker_ref&) {
@@ -424,23 +416,8 @@ TEST(Ruvia, connection_dispatch_configuration_is_validated) {
             co_return;
         }};
     });
-    const auto raw_tls = [&] {
-        auto l = raw_listener(port);
-        l.https_ = tls_port;
-        l.tls_ = tls;
-        return l;
-    };
-    auto with_http3 = raw_tls();
-    with_http3.http3_ = tls_port;
-    auto redir = raw_tls();
-    redir.auto_https_redirect_ = true;
-    auto empty_alpn = raw_tls();
-    empty_alpn.tls_.alpn_ = {"h2", ""};
-    auto plain_alpn = raw_listener(port);
-    plain_alpn.tls_.alpn_ = {"h2"};
-    ruvia::listen_config stream_alpn{.address_ = "127.0.0.1", .https_ = port, .tls_ = tls, .dispatch_ = ruvia::listener_dispatch::request_stream};
-    stream_alpn.tls_.alpn_ = {"h2"};
-    for (auto&& bad : {with_http3, redir, empty_alpn, plain_alpn, stream_alpn}) {
+    for (const auto& invalid : {std::string{}, std::string(256, 'x')}) {
+        const ruvia::listen_config bad{.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = tls_port, .tls_ = ruvia::connection_tls{.config_ = tls, .alpn_ = {"h2", invalid}}}};
         EXPECT_THROW(host.append_listener(bad), std::invalid_argument);
     }
 }
@@ -454,9 +431,7 @@ TEST(Ruvia, raw_connection_operation_options_bound_each_wait) {
     ruvia::test::tls_identity identity("localhost", "DNS:localhost,IP:127.0.0.1");
     asio::io_context io;
     ruvia::test::tcp_port_reservation plain_res(io), tls_res(io);
-    auto listener = raw_listener(plain_res.endpoint().port());
-    listener.https_ = tls_res.endpoint().port();
-    listener.tls_.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}};
+    ruvia::listen_config listener{.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = tls_res.endpoint().port(), .tls_ = ruvia::connection_tls{.config_ = tls_cfg(identity), .plaintext_port_ = plain_res.endpoint().port()}}};
 
     group_host host(
         1,

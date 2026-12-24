@@ -1082,7 +1082,7 @@ TEST(Ruvia, db_postgresql_cold_tx_stream_stop_token_and_client_lifecycle_races) 
             worker_signal entered(worker);
             router routes(worker);
             routes.install(bind_db("main", client));
-            routes.get("/stream", [&](context& c) -> task<http_response> {
+            routes.get("/stream", [&](buffered_context& c) -> task<http_response> {
                 stop_source uncancelled;
                 auto stream = co_await db(c, "main").with_options({.stop_token_ = uncancelled.token()}).query_stream("SELECT v FROM records");
                 auto moved = std::move(stream);
@@ -1101,7 +1101,7 @@ TEST(Ruvia, db_postgresql_cold_tx_stream_stop_token_and_client_lifecycle_races) 
             http_server server(loop, {.request_stream_ = [&](request_stream& rs) {
                 return routes.dispatch(rs);
             }});
-            co_await server.add_connection_service({.address_ = "127.0.0.1", .http_ = port, .dispatch_ = listener_dispatch::request_stream});
+            co_await server.add_connection_service({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port, .dispatch_ = http_dispatch::request_stream}});
             co_await server.start();
             server.adopt({.address_ = "127.0.0.1", .port_ = port}, accepted.release());
             co_await entered.wait();

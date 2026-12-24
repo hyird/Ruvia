@@ -777,7 +777,7 @@ public:
         return peer_monitor_ ? peer_monitor_->take_pipeline() : http1_inbound_input{};
     }
 
-    [[nodiscard]] task<stream_commit_result> commit();
+    [[nodiscard]] task<void> commit();
 
     template <typename sink>
     friend task<void> response_stream_write_thunk(void*, std::string_view);

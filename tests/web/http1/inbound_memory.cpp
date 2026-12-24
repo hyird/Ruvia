@@ -74,17 +74,17 @@ class inbound_memory_routes final {
     RUVIA_GET("/inbound-stream-response", stream_response);
     RUVIA_ROUTES_END
 
-    ruvia::task<ruvia::http_response> buffered_body(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> buffered_body(ruvia::buffered_context& c) {
         co_return c.text(std::to_string((co_await c.read_body_text_view()).size()));
     }
-    ruvia::task<ruvia::http_response> stream_body(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> stream_body(ruvia::buffered_context& c) {
         std::size_t n = 0;
         while (const auto chunk = co_await c.body_stream().read()) {
             n += chunk->size();
         }
         co_return c.text(std::to_string(n));
     }
-    ruvia::task<ruvia::http_response> held_view_body(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> held_view_body(ruvia::buffered_context& c) {
         auto& r = c.body_stream();
         const auto first = co_await r.read();
         const std::string_view v(reinterpret_cast<const char*>(first->data()), first->size());
@@ -102,17 +102,17 @@ class inbound_memory_routes final {
         (void)co_await r.read();
         co_return c.text("unreachable");
     }
-    ruvia::task<void> hold_head(ruvia::context& c) {
-        if (co_await c.stream().commit() == ruvia::stream_commit_result::body) {
-            co_await c.stream().write("holding");
+    ruvia::task<void> hold_head(ruvia::stream_context& c) {
+        if (auto writer = co_await c.stream().commit()) {
+            co_await writer->write("holding");
             (void)co_await ruvia::sleep_for(c.worker(), 5s, c.stop_token());
         }
     }
-    ruvia::task<void> stream_response(ruvia::context& c) {
-        if (co_await c.stream().commit() == ruvia::stream_commit_result::body) {
-            co_await c.stream().write("first-stream-chunk");
+    ruvia::task<void> stream_response(ruvia::stream_context& c) {
+        if (auto writer = co_await c.stream().commit()) {
+            co_await writer->write("first-stream-chunk");
             (void)co_await ruvia::sleep_for(c.worker(), 1s, c.stop_token());
-            co_await c.stream().write("last-stream-chunk");
+            co_await writer->write("last-stream-chunk");
         }
     }
     ruvia::task<void> tunnel(ruvia::upgraded_context&, ruvia::http_tunnel& t) {
@@ -348,7 +348,7 @@ TEST(Ruvia, http1_offloaded_decoding_and_proxy_adopted_prefix_budgets) {
     ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
         ruvia::test::tcp_port_reservation port(io);
         ruvia::router routes(worker);
-        routes.post("/inbound-buffered", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+        routes.post("/inbound-buffered", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
             co_return c.text(std::to_string((co_await c.read_body_text_view()).size()));
         });
         routes.freeze();
@@ -356,7 +356,7 @@ TEST(Ruvia, http1_offloaded_decoding_and_proxy_adopted_prefix_budgets) {
             return routes.dispatch(s);
         }},
             {.max_buffered_body_bytes_ = 512 * 1024, .max_inbound_buffer_bytes_per_worker_ = 512 * 1024, .max_inbound_buffer_bytes_per_connection_ = 192 * 1024});
-        server.append_listener({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
+        server.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port(), .dispatch_ = ruvia::http_dispatch::request_stream}});
         const std::string url = "http://127.0.0.1:" + std::to_string(port.endpoint().port());
         ruvia::http_client client(loop, {.base_url_ = url, .versions_ = {.http2_ = false}});
         co_await server.start();
@@ -378,10 +378,10 @@ TEST(Ruvia, http1_offloaded_decoding_and_proxy_adopted_prefix_budgets) {
     ruvia::test::tcp_port_reservation pport(io);
     const auto pep = pport.endpoint();
     ruvia::test::standalone_server_runner pserver([](ruvia::router& r) {
-        r.get("/", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+        r.get("/", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
             co_return c.text("ok");
         });
-    }, {.server_ = {.connection_scan_interval_ = scan_interval, .max_inbound_buffer_bytes_per_worker_ = 10240, .max_inbound_buffer_bytes_per_connection_ = 6144}, .listener_ = ruvia::listen_config{.address_ = "127.0.0.1", .http_ = pep.port(), .proxy_protocol_ = true}});
+    }, {.server_ = {.connection_scan_interval_ = scan_interval, .max_inbound_buffer_bytes_per_worker_ = 10240, .max_inbound_buffer_bytes_per_connection_ = 6144}, .listener_ = ruvia::listen_config{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = pep.port(), .proxy_protocol_ = true}}});
     const std::string hdr = "PROXY TCP4 203.0.113.10 127.0.0.1 4567 " + std::to_string(pep.port()) + "\r\n";
     {
         test_client ab(io, pep);

@@ -77,24 +77,24 @@ class document_root_routes final {
     RUVIA_GET("/gzip-file", gz_file);
     RUVIA_ROUTES_END
 
-    ruvia::task<ruvia::http_response> guarded(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> guarded(ruvia::buffered_context& c) {
         co_return c.text("guarded");
     }
-    ruvia::task<ruvia::http_response> post_slug(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> post_slug(ruvia::buffered_context& c) {
         co_return c.text("posted:" + std::string(c.request().param("slug").value_or("")));
     }
-    ruvia::task<ruvia::http_response> get_space(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> get_space(ruvia::buffered_context& c) {
         co_return c.text("from-route");
     }
-    ruvia::task<ruvia::http_response> val_file(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> val_file(ruvia::buffered_context& c) {
         constexpr std::array h{ruvia::http_header_view{"ETag", strong_etag}, ruvia::http_header_view{"Last-Modified", pub_date}, ruvia::http_header_view{"Cache-Control", "max-age=120"}};
         return c.file({.path_ = root_files().public_path_}, {.headers_ = h});
     }
-    ruvia::task<ruvia::http_response> val_static(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> val_static(ruvia::buffered_context& c) {
         constexpr std::array h{ruvia::http_header_view{"ETag", weak_etag}, ruvia::http_header_view{"Last-Modified", pub_date}, ruvia::http_header_view{"Cache-Control", "max-age=120"}};
         return c.static_file(root_files().index_, {.relative_path_ = "public.txt"}, {.headers_ = h});
     }
-    ruvia::task<ruvia::http_response> gz_file(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> gz_file(ruvia::buffered_context& c) {
         constexpr std::array h{ruvia::http_header_view{"Content-Encoding", "gzip"}};
         return c.file({.path_ = root_files().gzip_path_, .content_type_ = "text/plain"}, {.headers_ = h});
     }

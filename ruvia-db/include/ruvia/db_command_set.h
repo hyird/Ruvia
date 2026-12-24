@@ -85,7 +85,6 @@ public:
     }
 
     // Compiles and owns SQL and bound values before returning the cold task.
-    // Pooled reads honor query cache policy; transactions reject cached queries.
     RUVIA_DETAIL_DB_CMD((task<db_rows>), query, (const db_query& query, std::optional<db_statement_policy> policy = std::nullopt), return query_compiled(surface(), query, policy);)
     RUVIA_DETAIL_DB_CMD((task<db_exec_result>), execute, (const db_query& query, std::optional<db_statement_policy> policy = std::nullopt), return execute_query(surface(), query, policy);)
     // The count statement returns one non-NULL uint64-compatible "count" column.

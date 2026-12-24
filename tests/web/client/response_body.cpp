@@ -171,7 +171,7 @@ class encoded_revalidation_routes final {
     RUVIA_GET("/client-empty-response-writes", stream);
     RUVIA_ROUTES_END
 
-    ruvia::task<ruvia::http_response> retrieve(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> retrieve(ruvia::buffered_context& c) {
         ruvia::http_response response;
         response.header("ETag", etag);
         response.header("Content-Encoding", "gzip");
@@ -184,22 +184,22 @@ class encoded_revalidation_routes final {
         co_return response;
     }
 
-    ruvia::task<void> stream(ruvia::context& c) {
+    ruvia::task<void> stream(ruvia::stream_context& c) {
         const bool with_trailers = c.request().query("end") != "data";
         const std::array headers{ruvia::http_header_view{"Trailer", "X-Finished"}};
-        auto& output = c.stream_text({.headers_ = with_trailers ? std::span<const ruvia::http_header_view>(headers) : std::span<const ruvia::http_header_view>{}});
-        if (co_await output.commit() != ruvia::stream_commit_result::body) {
+        auto output = co_await c.stream_text({.headers_ = with_trailers ? std::span<const ruvia::http_header_view>(headers) : std::span<const ruvia::http_header_view>{}}).commit();
+        if (!output) {
             throw std::logic_error("expected an open response body");
         }
-        co_await output.write("");
+        co_await output->write("");
         if (!c.request().query("empty")) {
-            co_await output.write("first");
-            co_await output.write("");
-            co_await output.write("second");
+            co_await output->write("first");
+            co_await output->write("");
+            co_await output->write("second");
         }
-        co_await output.write("");
+        co_await output->write("");
         const std::array trailers{ruvia::http_header_view{"X-Finished", "yes"}};
-        co_await output.finish(with_trailers ? std::span<const ruvia::http_header_view>(trailers) : std::span<const ruvia::http_header_view>{});
+        co_await std::move(*output).finish(with_trailers ? std::span<const ruvia::http_header_view>(trailers) : std::span<const ruvia::http_header_view>{});
     }
 };
 }  // namespace encoded_revalidation_test

@@ -28,23 +28,23 @@ namespace ruvia::test::client_operations {
 inline constexpr auto server_stall = std::chrono::milliseconds(300);
 inline constexpr auto interruption = std::chrono::milliseconds(30);
 
-inline ruvia::task<void> handle_stalled_body(ruvia::context& context) {
-    auto& writer = context.stream_text();
-    if (co_await writer.commit() == ruvia::stream_commit_result::completed) {
+inline ruvia::task<void> handle_stalled_body(ruvia::stream_context& context) {
+    auto writer = co_await context.stream_text().commit();
+    if (!writer) {
         co_return;
     }
-    co_await writer.write("first-");
-    (void)co_await writer.sleep(server_stall);
-    co_await writer.write("second");
-    co_await writer.finish();
+    co_await writer->write("first-");
+    (void)co_await writer->sleep(server_stall);
+    co_await writer->write("second");
+    co_await std::move(*writer).finish();
 }
 
-inline ruvia::task<ruvia::http_response> handle_held_upload(ruvia::context& context) {
+inline ruvia::task<ruvia::http_response> handle_held_upload(ruvia::buffered_context& context) {
     (void)co_await ruvia::sleep_for(context.worker(), std::chrono::seconds(1), context.stop_token());
     co_return context.text("held");
 }
 
-inline ruvia::task<ruvia::http_response> handle_echo_upload(ruvia::context& context) {
+inline ruvia::task<ruvia::http_response> handle_echo_upload(ruvia::buffered_context& context) {
     std::string echoed("echo:");
     auto& reader = context.body_stream();
     while (auto chunk = co_await reader.read_text()) {
@@ -53,7 +53,7 @@ inline ruvia::task<ruvia::http_response> handle_echo_upload(ruvia::context& cont
     co_return context.text(echoed);
 }
 
-inline ruvia::task<ruvia::http_response> handle_late_head(ruvia::context& context) {
+inline ruvia::task<ruvia::http_response> handle_late_head(ruvia::buffered_context& context) {
     auto& reader = context.body_stream();
     while (co_await reader.read()) {
     }

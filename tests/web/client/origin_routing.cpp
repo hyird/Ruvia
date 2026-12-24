@@ -929,7 +929,7 @@ TEST(Ruvia, http3_client_tunnels_preserve_request_timeout_while_websockets_are_e
                     }
                 }
             }});
-            server.append_listener({.address_ = "127.0.0.1", .https_ = https_port.endpoint().port(), .http3_ = http3_port.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}, .dispatch_ = ruvia::listener_dispatch::request_stream});
+            server.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = https_port.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}, .dispatch_ = ruvia::http_dispatch::request_stream, .transport_ = ruvia::http3_service{.port_ = http3_port.endpoint().port()}}});
             std::exception_ptr fail;
             try {
                 co_await server.start();

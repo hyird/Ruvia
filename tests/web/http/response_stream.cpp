@@ -1,6 +1,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <concepts>
 #include <cstddef>
 #include <exception>
 #include <filesystem>
@@ -44,6 +45,42 @@
 #include "worker_task_fixture.h"
 
 namespace {
+
+template <typename T>
+concept stream_commit = requires(T&& value) { std::move(value).commit(); };
+
+template <typename T>
+concept stream_bytes = requires(T& value) { value.write("chunk"); };
+
+template <typename T>
+concept stream_line = requires(T& value) { value.writeln("chunk"); };
+
+template <typename T>
+concept stream_event = requires(T& value) { value.write(ruvia::sse_message{}); };
+
+template <typename T>
+concept stream_sleep = requires(T& value) { value.sleep(std::chrono::milliseconds(1)); };
+
+template <typename T>
+concept stream_aborted = requires(T& value) { value.aborted(); };
+
+template <typename T>
+concept stream_lvalue_finish = requires(T& value) { value.finish(); };
+
+template <typename T>
+concept consuming_stream = std::move_constructible<T> && !std::copy_constructible<T> && !stream_lvalue_finish<T> && requires(T&& value) {
+    { std::move(value).finish() } -> std::same_as<ruvia::task<void>>;
+};
+
+template <typename H, typename W>
+concept stream_phases = consuming_stream<H> && consuming_stream<W> && !stream_bytes<H> && !stream_line<H> && !stream_event<H> && !stream_sleep<H> && !stream_aborted<H> && !stream_commit<W> && stream_sleep<W> && stream_aborted<W> && requires(H&& head) {
+    { std::move(head).commit() } -> std::same_as<ruvia::task<std::optional<W>>>;
+};
+
+static_assert(stream_phases<ruvia::response_stream_head, ruvia::response_stream_writer>);
+static_assert(stream_phases<ruvia::sse_head, ruvia::sse_writer>);
+static_assert(stream_bytes<ruvia::response_stream_writer> && stream_line<ruvia::response_stream_writer> && !stream_event<ruvia::response_stream_writer>);
+static_assert(stream_event<ruvia::sse_writer> && !stream_bytes<ruvia::sse_writer>);
 
 template <typename ex, typename fn>
 bool throws_ex(fn&& f) {
@@ -157,13 +194,13 @@ constexpr std::string_view retained_trailer_value = "retained after the trailer 
 
 struct stream_lane_observation final {
     std::atomic<bool> write_overlap_rejected_{}, end_overlap_rejected_{}, overlap_checked_{}, completed_{};
-    std::atomic<bool> uncommitted_write_rejected_{}, repeated_commit_rejected_{}, endless_write_failed_{};
+    std::atomic<bool> moved_writer_rejected_{}, repeated_commit_rejected_{}, endless_write_failed_{};
     std::atomic<bool> uaf_route_done_{}, uaf_failed_{}, head_candidate_rejected_{}, sse_content_type_rejected_{};
     std::atomic<int> committed_metadata_rejected_{}, uaf_phase_{};
     std::atomic<std::size_t> uaf_decoded_bytes_{};
     void reset() noexcept {
         write_overlap_rejected_ = end_overlap_rejected_ = overlap_checked_ = completed_ = false;
-        uncommitted_write_rejected_ = repeated_commit_rejected_ = endless_write_failed_ = false;
+        moved_writer_rejected_ = repeated_commit_rejected_ = endless_write_failed_ = false;
         uaf_route_done_ = uaf_failed_ = head_candidate_rejected_ = sse_content_type_rejected_ = false;
         committed_metadata_rejected_ = uaf_phase_ = 0;
         uaf_decoded_bytes_ = 0;
@@ -200,22 +237,31 @@ class stream_lane_routes final {
     RUVIA_GET("/server-stream-trailer-budget", trailer_budget);
     RUVIA_ROUTES_END
 
-    ruvia::task<void> output(ruvia::context& c) {
+    ruvia::task<void> output(ruvia::stream_context& c) {
         auto& obs = *c.worker_state<std::shared_ptr<stream_lane_observation>>();
-        auto& w = c.stream_text();
+        auto head = c.stream_text();
+        auto duplicate = c.stream().commit();
+        auto stale_end = c.stream().finish();
         auto policy = c.response_overrides(), selected = c.edit_response();
-        obs.uncommitted_write_rejected_ = co_await co_throws<std::logic_error>(w.write("not-committed"));
-        if (co_await w.commit() == ruvia::stream_commit_result::completed) {
+        auto commit = std::move(head).commit();
+        EXPECT_THROW((void)std::move(head).finish(), std::logic_error);
+        auto writer = co_await std::move(commit);
+        if (!writer) {
             co_return;
         }
-        obs.repeated_commit_rejected_ = co_await co_throws<std::logic_error>(w.commit());
+        obs.repeated_commit_rejected_ = co_await co_throws<std::logic_error>(std::move(duplicate));
+        EXPECT_TRUE(co_await co_throws<std::logic_error>(std::move(stale_end)));
         for (auto ed : {policy, selected}) {
             obs.committed_metadata_rejected_ += throws_ex<std::logic_error>([&] {
                 ed.header("X-Too-Late", "forbidden");
             });
         }
         std::string payload = "first" + std::string(pending_stream_bytes, 'f');
-        auto first = w.write(payload), last = w.writeln("second"), finish = w.finish();
+        auto first = writer->write(payload), last = writer->writeln("second");
+        auto w = std::move(*writer);
+        obs.moved_writer_rejected_ = throws_ex<std::logic_error>([&] {
+            (void)writer->write("moved");
+        });
         payload.assign("changed");
         payload.shrink_to_fit();
         (void)w.write("discarded");
@@ -224,24 +270,24 @@ class stream_lane_routes final {
             co_await std::move(op);
         }(std::move(first)));
         obs.write_overlap_rejected_ = co_await co_throws<std::logic_error>(w.writeln("overlap"));
-        obs.end_overlap_rejected_ = co_await co_throws<std::logic_error>(w.finish());
+        obs.end_overlap_rejected_ = co_await co_throws<std::logic_error>(std::move(w).finish());
+        EXPECT_THROW((void)w.write("consumed"), std::logic_error);
         obs.overlap_checked_ = true;
         co_await writes.join();
         co_await std::move(last);
-        co_await std::move(finish);
-        obs.completed_ = !w.aborted() && !c.stop_token().stop_requested();
+        obs.completed_ = !c.stop_token().stop_requested();
     }
 
-    ruvia::task<void> endless(ruvia::context& c) {
+    ruvia::task<void> endless(ruvia::stream_context& c) {
         auto& obs = *c.worker_state<std::shared_ptr<stream_lane_observation>>();
-        auto& w = c.stream_text();
-        if (co_await w.commit() == ruvia::stream_commit_result::completed) {
+        auto w = co_await c.stream_text().commit();
+        if (!w) {
             co_return;
         }
         const std::string chunk(16384, 'x');
         try {
             for (;;) {
-                co_await w.write(chunk);
+                co_await w->write(chunk);
             }
         } catch (...) {
             obs.endless_write_failed_ = true;
@@ -249,78 +295,78 @@ class stream_lane_routes final {
         }
     }
 
-    ruvia::task<void> upstream_timeout(ruvia::context& c) {
-        if (co_await c.stream_text().commit() == ruvia::stream_commit_result::completed) {
+    ruvia::task<void> upstream_timeout(ruvia::stream_context& c) {
+        auto writer = co_await c.stream_text().commit();
+        if (!writer) {
             co_return;
         }
-        co_await c.stream().write("partial");
+        co_await writer->write("partial");
         throw std::system_error(asio::error::make_error_code(asio::error::timed_out), "upstream request");
     }
 
-    ruvia::task<void> stream_then_read_body(ruvia::context& c) {
-        auto& w = c.stream_text();
-        if (co_await w.commit() == ruvia::stream_commit_result::completed) {
+    ruvia::task<void> stream_then_read_body(ruvia::stream_context& c) {
+        auto w = co_await c.stream_text().commit();
+        if (!w) {
             co_return;
         }
-        co_await w.write("x");
-        co_await w.write(co_await c.read_body_text_view());
+        co_await w->write("x");
+        co_await w->write(co_await c.read_body_text_view());
     }
 
-    ruvia::task<void> never_stream(ruvia::context& c) {
-        if (co_await c.stream_text().commit() == ruvia::stream_commit_result::body) {
-            co_await c.stream().write("never");
+    ruvia::task<void> never_stream(ruvia::stream_context& c) {
+        if (auto writer = co_await c.stream_text().commit()) {
+            co_await writer->write("never");
         }
     }
 
-    ruvia::task<ruvia::http_response> plain(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> plain(ruvia::buffered_context& c) {
         co_return c.text("plain-ok");
     }
 
-    ruvia::task<void> length_stream(ruvia::context& c) {
+    ruvia::task<void> length_stream(ruvia::stream_context& c) {
         const auto mode = c.request().param("mode").value_or("");
         const std::array h{ruvia::http_header_view{"Content-Length", mode == "over" ? "4" : "10"}};
-        auto& w = c.stream_text({.headers_ = h});
-        if (co_await w.commit() == ruvia::stream_commit_result::completed) {
+        auto w = co_await c.stream_text({.headers_ = h}).commit();
+        if (!w) {
             co_return;
         }
         if (mode == "exact") {
-            co_await w.write("01234");
-            co_await w.write("56789");
+            co_await w->write("01234");
+            co_await w->write("56789");
         } else {
-            co_await w.write(mode == "over" ? "abcdef" : "xyz");
+            co_await w->write(mode == "over" ? "abcdef" : "xyz");
         }
-        co_await w.finish();
+        co_await std::move(*w).finish();
     }
 
-    ruvia::task<void> atomic_head(ruvia::context& c) {
+    ruvia::task<void> atomic_head(ruvia::stream_context& c) {
         auto& obs = *c.worker_state<std::shared_ptr<stream_lane_observation>>();
         const std::array invalid{ruvia::http_header_view{"X-Candidate", "staged"}, ruvia::http_header_view{"Bad Name", "value"}};
         obs.head_candidate_rejected_ = throws_ex<std::invalid_argument>([&] {
             (void)c.stream({.headers_ = invalid});
         }) &&
             !c.committed();
-        auto& w = c.stream_text();
-        if (co_await w.commit() == ruvia::stream_commit_result::body) {
-            co_await w.write("atomic");
-            co_await w.finish();
+        if (auto w = co_await c.stream_text().commit()) {
+            co_await w->write("atomic");
+            co_await std::move(*w).finish();
         }
     }
 
-    ruvia::task<void> typed_head(ruvia::context& c) {
+    ruvia::task<void> typed_head(ruvia::stream_context& c) {
         const std::array initial{ruvia::http_header_view{"X-Tag", "first"}, ruvia::http_header_view{"Content-Type", "application/json"}};
-        auto& w = c.stream({.status_ = ruvia::http_status::created, .headers_ = initial});
+        auto head = c.stream({.status_ = ruvia::http_status::created, .headers_ = initial});
         {
             const std::string extra = "second occurrence from the temporary head";
             const std::array h{ruvia::http_header_view{"Content-Type", "text/csv"}, ruvia::http_header_view{"X-Content-Type-Options", "nosniff"}, ruvia::http_header_view{"x-tag", "first"}, ruvia::http_header_view{"X-Tag", extra}};
             (void)c.stream_text({.headers_ = h});
         }
-        if (co_await w.commit() == ruvia::stream_commit_result::body) {
-            co_await w.write("a,b\n");
-            co_await w.finish();
+        if (auto w = co_await std::move(head).commit()) {
+            co_await w->write("a,b\n");
+            co_await std::move(*w).finish();
         }
     }
 
-    ruvia::task<void> sse_head(ruvia::context& c) {
+    ruvia::task<void> sse_head(ruvia::stream_context& c) {
         auto& obs = *c.worker_state<std::shared_ptr<stream_lane_observation>>();
         const std::array ct{ruvia::http_header_view{"Content-Type", "text/plain"}};
         obs.sse_content_type_rejected_ = throws_ex<std::invalid_argument>([&] {
@@ -328,46 +374,44 @@ class stream_lane_routes final {
         }) &&
             !c.committed();
         const std::array cc{ruvia::http_header_view{"Cache-Control", "no-store"}};
-        auto w = c.stream_sse({.headers_ = cc});
-        if (co_await w.commit() == ruvia::stream_commit_result::body) {
-            co_await w.write({.data_ = "tick"});
-            co_await w.finish();
+        if (auto w = co_await c.stream_sse({.headers_ = cc}).commit()) {
+            co_await w->write({.data_ = "tick"});
+            co_await std::move(*w).finish();
         }
     }
 
-    ruvia::task<void> trailer_budget(ruvia::context& c) {
-        auto& w = c.stream_text();
+    ruvia::task<void> trailer_budget(ruvia::stream_context& c) {
+        auto w = c.stream_text();
         const std::vector<ruvia::http_header_view> too_many(ruvia::max_http_header_fields + 1, {"X-Trailer", "v"});
-        EXPECT_THROW((void)w.finish(too_many), std::invalid_argument);
+        EXPECT_THROW((void)std::move(w).finish(too_many), std::invalid_argument);
         const std::string val(ruvia::max_http_header_bytes / 2, 'v');
         const std::array too_large{ruvia::http_header_view{"X-One", val}, ruvia::http_header_view{"X-Two", val}};
-        EXPECT_THROW((void)w.finish(too_large), std::invalid_argument);
-        EXPECT_FALSE(w.committed());
+        EXPECT_THROW((void)std::move(w).finish(too_large), std::invalid_argument);
+        EXPECT_FALSE(c.committed());
         auto finish = [&w] {
             const std::string v(retained_trailer_value);
-            return w.finish(std::vector<ruvia::http_header_view>(retained_trailer_count, {"X-Trailer", v}));
+            return std::move(w).finish(std::vector<ruvia::http_header_view>(retained_trailer_count, {"X-Trailer", v}));
         }();
         co_await std::move(finish);
     }
 
-    ruvia::task<void> uaf_head_stream(ruvia::context& c) {
+    ruvia::task<void> uaf_head_stream(ruvia::stream_context& c) {
         auto& obs = *c.worker_state<std::shared_ptr<stream_lane_observation>>();
-        auto& out = c.stream_text();
         auto& reader = c.body_stream();
         try {
-            const bool body = co_await out.commit() == ruvia::stream_commit_result::body;
-            const auto step = [](ruvia::response_stream_writer& s, stream_lane_observation& o, ruvia::worker_ref w, bool b, int phase, std::string_view tag) -> ruvia::task<void> {
-                if (b) {
-                    co_await s.write(tag);
+            auto out = co_await c.stream_text().commit();
+            const auto step = [](std::optional<ruvia::response_stream_writer>& s, stream_lane_observation& o, ruvia::worker_ref w, int phase, std::string_view tag) -> ruvia::task<void> {
+                if (s) {
+                    co_await s->write(tag);
                 }
                 o.uaf_phase_.store(phase);
                 (void)co_await ruvia::sleep_for(w, std::chrono::milliseconds(25));
             };
-            co_await step(out, obs, c.worker(), body, 1, "head");
+            co_await step(out, obs, c.worker(), 1, "head");
             auto r1 = co_await reader.read(), r2 = co_await reader.read();
-            co_await step(out, obs, c.worker(), body, 2, "body1");
+            co_await step(out, obs, c.worker(), 2, "body1");
             auto r3 = co_await reader.read();
-            co_await step(out, obs, c.worker(), body, 3, "body2");
+            co_await step(out, obs, c.worker(), 3, "body2");
             std::size_t total = (r1 ? r1->size() : 0) + (r2 ? r2->size() : 0) + (r3 ? r3->size() : 0);
             while (auto ch = co_await reader.read()) {
                 total += ch->size();
@@ -388,7 +432,7 @@ TEST(Ruvia, response_stream_lane_reset_fault_continue_and_pipelined_head_contrac
     decltype(auto) io = ruvia::test::new_test_io_context();
     stream_lane_observed->reset();
 
-    // 1. Cold outputs share lane only when started; uncommitted/repeated commit & post-commit metadata rejected.
+    // 1. Cold outputs share lane only when started; moved writer, repeated commit & post-commit metadata rejected.
     {
         ruvia::test::http_server_fixture server;
         std::string resp;
@@ -409,7 +453,7 @@ TEST(Ruvia, response_stream_lane_reset_fault_continue_and_pipelined_head_contrac
         ASSERT_TRUE(resp.starts_with("HTTP/1.1 200 ") && first != std::string::npos);
         EXPECT_EQ(std::string_view(resp).substr(first, response_stream_test::pending_stream_bytes + 5), "first" + std::string(response_stream_test::pending_stream_bytes, 'f'));
         EXPECT_NE(resp.find("second\n", first), std::string::npos);
-        EXPECT_TRUE(stream_lane_observed->write_overlap_rejected_ && stream_lane_observed->end_overlap_rejected_ && stream_lane_observed->completed_ && stream_lane_observed->uncommitted_write_rejected_ && stream_lane_observed->repeated_commit_rejected_ && stream_lane_observed->committed_metadata_rejected_.load() == 2);
+        EXPECT_TRUE(stream_lane_observed->write_overlap_rejected_ && stream_lane_observed->end_overlap_rejected_ && stream_lane_observed->completed_ && stream_lane_observed->moved_writer_rejected_ && stream_lane_observed->repeated_commit_rejected_ && stream_lane_observed->committed_metadata_rejected_.load() == 2);
     }
 
     // 2. Peer RST is not a connection failure; post-commit handler transport error IS a connection failure.
@@ -595,17 +639,17 @@ class file_transfer_routes final {
     RUVIA_GET("/file-transfer/held/:name", held);
     RUVIA_ROUTES_END
 
-    ruvia::task<ruvia::http_response> direct_file(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> direct_file(ruvia::buffered_context& c) {
         const auto p = transfer_dir() / std::string(c.request().param("name").value_or(""));
         co_return co_await c.file({.path_ = p});
     }
-    ruvia::task<ruvia::http_response> indexed_file(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> indexed_file(ruvia::buffered_context& c) {
         co_return co_await c.static_file(*indexed_root, {.relative_path_ = c.request().param("name").value_or("")});
     }
-    ruvia::task<ruvia::http_response> text(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> text(ruvia::buffered_context& c) {
         co_return c.text("between");
     }
-    ruvia::task<ruvia::http_response> held(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> held(ruvia::buffered_context& c) {
         const auto p = transfer_dir() / std::string(c.request().param("name").value_or(""));
         auto response = co_await c.file({.path_ = p});
         held_response_framed.release();
@@ -841,7 +885,7 @@ class body_lane_routes final {
     RUVIA_POST("/server-buffered-body-failure/:operation", fail_buffered);
     RUVIA_ROUTES_END
 
-    ruvia::task<ruvia::http_response> read_multipart_reader(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> read_multipart_reader(ruvia::buffered_context& c) {
         auto& obs = *c.worker_state<std::shared_ptr<body_lane_observation>>();
         auto reader = c.multipart_stream();
         std::string body;
@@ -852,7 +896,7 @@ class body_lane_routes final {
         co_return c.text(std::move(body));
     }
 
-    ruvia::task<ruvia::http_response> read_interrupted_multipart(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> read_interrupted_multipart(ruvia::buffered_context& c) {
         auto& obs = *c.worker_state<std::shared_ptr<body_lane_observation>>();
         ruvia::multipart_reader reader(c.body_stream(), {.boundary_ = make_multipart_boundary("cut")});
         obs.multipart_rejected_ = throws_ex<std::invalid_argument>([&] {
@@ -883,7 +927,7 @@ class body_lane_routes final {
         co_return c.text(std::move(body));
     }
 
-    ruvia::task<ruvia::http_response> read_interrupted_buffered(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> read_interrupted_buffered(ruvia::buffered_context& c) {
         auto& obs = *c.worker_state<std::shared_ptr<body_lane_observation>>();
         obs.buffered_rejected_ += throws_ex<std::invalid_argument>([&] {
             (void)c.read_body_text_view({.timeout_ = std::chrono::milliseconds(0)});
@@ -895,7 +939,7 @@ class body_lane_routes final {
         co_return c.text(co_await c.read_body_text_view());
     }
 
-    ruvia::task<ruvia::http_response> read(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> read(ruvia::buffered_context& c) {
         auto& obs = *c.worker_state<std::shared_ptr<body_lane_observation>>();
         auto& r = c.body_stream();
         (void)r.read();
@@ -913,7 +957,7 @@ class body_lane_routes final {
         co_return c.text("read-complete");
     }
 
-    ruvia::task<ruvia::http_response> read_multipart(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> read_multipart(ruvia::buffered_context& c) {
         auto& obs = *c.worker_state<std::shared_ptr<body_lane_observation>>();
         ruvia::multipart_reader reader(c.body_stream(), {.boundary_ = make_multipart_boundary("lazy")});
         auto first = reader.read(), last = reader.read();
@@ -934,7 +978,7 @@ class body_lane_routes final {
         co_return c.text(std::move(body));
     }
 
-    ruvia::task<ruvia::http_response> reread_truncated(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> reread_truncated(ruvia::buffered_context& c) {
         auto& obs = *c.worker_state<std::shared_ptr<body_lane_observation>>();
         auto& r = c.body_stream();
         obs.truncated_read_failed_ = co_await co_throws<ruvia::http_protocol_error>(r.read());
@@ -946,7 +990,7 @@ class body_lane_routes final {
         co_return c.text("reread-observed");
     }
 
-    ruvia::task<ruvia::http_response> read_small_chunks(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> read_small_chunks(ruvia::buffered_context& c) {
         std::string body;
         while (const auto ch = co_await c.body_stream().read_text()) {
             body.append(*ch);
@@ -954,15 +998,15 @@ class body_lane_routes final {
         co_return c.text(body + ";" + std::string(c.trailer("X-Sum").value_or("missing")));
     }
 
-    ruvia::task<ruvia::http_response> small_chunk_next(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> small_chunk_next(ruvia::buffered_context& c) {
         co_return c.text("next");
     }
 
-    ruvia::task<ruvia::http_response> pipelined_echo(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> pipelined_echo(ruvia::buffered_context& c) {
         co_return c.text(co_await c.read_body_text_view());
     }
 
-    ruvia::task<ruvia::http_response> consume_buffered(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> consume_buffered(ruvia::buffered_context& c) {
         const bool discard = c.request().param("operation") == "discard";
         std::string_view buffered;
         ruvia::task_group consumers(c.worker());
@@ -986,7 +1030,7 @@ class body_lane_routes final {
         co_return c.text(ov1 && ov2 && retained == buffered ? retained : std::string_view("invalid-read"));
     }
 
-    ruvia::task<ruvia::http_response> fail_buffered(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> fail_buffered(ruvia::buffered_context& c) {
         const bool disc = c.request().param("operation") == "discard";
         const bool failed = disc ? co_await co_throws<ruvia::http_protocol_error>(c.discard_body()) : co_await co_throws<ruvia::http_protocol_error>(c.read_body_text_view());
         const bool r1 = co_await co_throws<std::logic_error>(c.read_body_text_view());
@@ -1220,13 +1264,12 @@ TEST(Ruvia, request_stream_services_run_blocking_binds_request_operation_scope) 
             *out = std::make_unique<ruvia::task<ruvia::blocking_result<int>>>(st.run_blocking([] {
                 return 9;
             }));
-            auto& w = st.stream_text();
-            if (co_await w.commit() == ruvia::stream_commit_result::body) {
-                co_await w.write("ok");
-                co_await w.finish();
+            if (auto w = co_await st.stream_text().commit()) {
+                co_await w->write("ok");
+                co_await std::move(*w).finish();
             }
         }});
-        s->append_listener({.address_ = "127.0.0.1", .http_ = p, .dispatch_ = ruvia::listener_dispatch::request_stream});
+        s->append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = p, .dispatch_ = ruvia::http_dispatch::request_stream}});
         co_await s->start();
     }(loop, srv, port.endpoint().port(), &ran_val, &escaped));
     const auto reply = read_until_close(port.endpoint(), "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");

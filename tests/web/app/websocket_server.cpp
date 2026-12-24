@@ -146,8 +146,7 @@ ruvia::task<void> serve(ruvia::request_stream& req, observation& obs) {
         if (path == "/cold") {
             obs.expired_accept_.emplace(req.accept_websocket());
         }
-        (void)co_await req.stream({.status_ = ruvia::http_status::forbidden}).commit();
-        co_await req.stream().finish();
+        co_await req.stream({.status_ = ruvia::http_status::forbidden}).finish();
         if (path == "/forbidden") {
             obs.exclusive_ += co_await throws_as<std::logic_error>([&] {
                 return req.accept_websocket();

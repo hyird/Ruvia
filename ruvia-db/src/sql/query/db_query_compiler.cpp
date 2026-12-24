@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
@@ -124,6 +125,7 @@ public:
     std::vector<std::string> write_tables_;
     db_statement_effect effect_{db_statement_effect::pure_read};
     bool has_opaque_sql_{false};
+    bool locks_rows_{false};
 
     void expression(db_expression value) {
         if (value.empty()) {
@@ -146,6 +148,7 @@ public:
             .write_tables_ = std::move(write_tables_),
             .effect_ = effect_,
             .has_opaque_sql_ = has_opaque_sql_,
+            .locks_rows_ = locks_rows_,
         };
     }
 
@@ -265,6 +268,7 @@ public:
             output_.number(*s.offset_);
         }
         if (s.lock_) {
+            locks_rows_ = true;
             output_.row_lock_clause(*s.lock_);
         }
         if (!s.returning_.empty()) {
@@ -1341,60 +1345,47 @@ private:
             expr(s, assignment.expression_, depth + 1);
         });
     }
-    void pg_conflict(const db_query_storage& s, const db_stored_conflict& value, std::size_t depth) {
-        if (value.any_unique_key_) {
-            throw std::invalid_argument("any_unique_key is specific to MariaDB");
-        }
-        if (!value.columns_.empty() && !value.constraint_.empty()) {
-            throw std::invalid_argument("conflict target cannot have both columns and a constraint");
-        }
-        if (value.index_predicate_ != no_db_node && value.columns_.empty()) {
-            throw std::invalid_argument("a conflict predicate requires target columns");
-        }
-        output_.sql_ += " ON CONFLICT";
-        if (!value.columns_.empty()) {
-            output_.sql_ += " (";
-            identifiers(value.columns_);
-            output_.sql_ += ')';
-        }
-        if (!value.constraint_.empty()) {
+    void conflict_target(const db_query_storage& s, const db_stored_conflict_target& target, std::size_t depth) {
+        if (const auto* constraint = std::get_if<std::string>(&target)) {
             output_.sql_ += " ON CONSTRAINT ";
-            output_.identifier(value.constraint_);
-        }
-        if (value.index_predicate_ != no_db_node) {
-            output_.sql_ += " WHERE ";
-            expr(s, value.index_predicate_, depth + 1);
-        }
-        if (value.do_nothing_) {
-            output_.sql_ += " DO NOTHING";
+            output_.identifier(*constraint);
             return;
         }
-        if (value.columns_.empty() && value.constraint_.empty()) {
-            throw std::invalid_argument("DO UPDATE requires a conflict target");
-        }
-        output_.sql_ += " DO UPDATE SET ";
-        assignments(s, value.assignments_, depth);
-        if (value.update_where_ != no_db_node) {
+        const auto& columns = std::get<db_stored_conflict_columns>(target);
+        output_.sql_ += " (";
+        identifiers(columns.columns_);
+        output_.sql_ += ')';
+        if (columns.index_predicate_ != no_db_node) {
             output_.sql_ += " WHERE ";
-            expr(s, value.update_where_, depth + 1);
+            expr(s, columns.index_predicate_, depth + 1);
         }
-    }
-    void mariadb_conflict(const db_query_storage& s, const db_stored_conflict& value, std::size_t depth) {
-        if (!value.any_unique_key_ || !value.columns_.empty() || !value.constraint_.empty() || value.index_predicate_ != no_db_node || value.update_where_ != no_db_node || value.do_nothing_) {
-            output_.unsupported("targeted or conditional upsert / DO NOTHING");
-        }
-        output_.sql_ += " ON DUPLICATE KEY UPDATE ";
-        assignments(s, value.assignments_, depth);
     }
     void conflict(const db_query_storage& s, std::size_t depth) {
         const auto& value = *s.conflict_;
-        if (value.do_nothing_ && (!value.assignments_.empty() || value.update_where_ != no_db_node)) {
-            throw std::invalid_argument("DO NOTHING cannot specify updates");
+        if (const auto* any = std::get_if<db_stored_any_unique_key>(&value)) {
+            if (output_.pg()) {
+                throw std::invalid_argument("any_unique_key is specific to MariaDB");
+            }
+            output_.sql_ += " ON DUPLICATE KEY UPDATE ";
+            assignments(s, *any, depth);
+            return;
         }
-        if (output_.pg()) {
-            pg_conflict(s, value, depth);
-        } else {
-            mariadb_conflict(s, value, depth);
+        output_.require_pg("targeted or conditional upsert / DO NOTHING");
+        output_.sql_ += " ON CONFLICT";
+        if (const auto* nothing = std::get_if<db_stored_do_nothing>(&value)) {
+            if (*nothing) {
+                conflict_target(s, **nothing, depth);
+            }
+            output_.sql_ += " DO NOTHING";
+            return;
+        }
+        const auto& update = std::get<db_stored_do_update>(value);
+        conflict_target(s, update.target_, depth);
+        output_.sql_ += " DO UPDATE SET ";
+        assignments(s, update.assignments_, depth);
+        if (update.update_where_ != no_db_node) {
+            output_.sql_ += " WHERE ";
+            expr(s, update.update_where_, depth + 1);
         }
     }
     void rows(const db_query_storage& s, std::size_t depth) {

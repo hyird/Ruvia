@@ -104,7 +104,7 @@ class udp_tunnel_routes final {
         c.worker_state<retained_results>().datagram_ = co_await t.read();
         co_await t.finish();
     }
-    ruvia::task<ruvia::http_response> take_retained(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> take_retained(ruvia::buffered_context& c) {
         auto& r = c.worker_state<retained_results>();
         if (r.capsule_) {
             auto resp = c.text(r.cold_expired_ && r.capsule_->type() == 42 ? r.capsule_->text() : std::string_view("invalid"));
@@ -166,7 +166,7 @@ class udp_tunnel_routes final {
             throw;
         }
     }
-    ruvia::task<ruvia::http_response> sibling(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> sibling(ruvia::buffered_context& c) {
         co_return c.text("sibling");
     }
 };

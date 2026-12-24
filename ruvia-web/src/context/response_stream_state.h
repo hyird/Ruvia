@@ -136,20 +136,31 @@ public:
         }
     }
 
-    // Trailers are optional metadata (RFC 9110 6.5): framing that cannot carry
-    // them discards them, so only a status that can never carry content is a
-    // handler error here. The caller writes trailers only if trailers_available().
-    void ensure_trailers_allowed() const {
+    enum class finish_step { complete,
+        commit_head,
+        finish_body };
+
+    // A suppressed body or an explicit finish leaves only the dispatcher's
+    // empty close to do. A new head validates trailer intent in its wire plan;
+    // an existing head has already fixed the allowed status and framing.
+    [[nodiscard]] finish_step plan_finish(bool has_trailers) const {
         if (aborted()) {
             throw std::logic_error("response stream is aborted");
         }
         if (ended()) {
-            throw std::logic_error("response stream is already ended");
+            if (has_trailers) {
+                throw std::logic_error("response stream is already ended");
+            }
+            return finish_step::complete;
         }
         const auto* plan = commit_plan();
-        if (plan == nullptr || !plan->status_permits_trailers()) {
+        if (plan == nullptr) {
+            return finish_step::commit_head;
+        }
+        if (has_trailers && !plan->status_permits_trailers()) {
             throw std::logic_error("response status does not permit trailers");
         }
+        return finish_step::finish_body;
     }
 
 private:

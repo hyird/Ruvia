@@ -45,11 +45,11 @@ struct http2_push_request;
 #endif
 class http_io_buffer;
 class operation_deadline;
-class response_stream_writer;
 }  // namespace ruvia
 
 namespace ruvia::detail {
 
+class response_stream_channel;
 class client_request_policy;
 class http_client_content_decoder;
 class http_client_pool;
@@ -563,7 +563,7 @@ struct http_client_forwarded_response final {
 };
 
 struct http_client_response_output final {
-    response_stream_writer& writer_;
+    response_stream_channel& writer_;
     std::optional<http_client_forwarded_response> forwarded_{};
 };
 

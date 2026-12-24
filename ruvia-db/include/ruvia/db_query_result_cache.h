@@ -25,7 +25,7 @@ class db_query_result_cache final {
 public:
     db_query_result_cache(const db_query_result_cache& other) noexcept;
     db_query_result_cache& operator=(const db_query_result_cache&) = delete;
-    // Removes the entries cached under each id passed to cache(), including the
+    // Removes the entries cached under each id passed to with_cache(), including the
     // get_first/get_exists/get_count results a repository builder derived from it.
     // Both ids and tags are consumed before returning the cold task.
     [[nodiscard]] task<void> remove(std::span<const std::string_view> ids) const;

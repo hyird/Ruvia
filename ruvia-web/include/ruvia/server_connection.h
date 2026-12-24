@@ -38,7 +38,7 @@ struct server_connection_fields final {
 };
 }  // namespace detail
 
-// One connection a listener_dispatch::connection listener accepted, handed to
+// One connection a connection_service accepted, handed to
 // its host's connection callback: the decrypted byte stream after a TLS
 // handshake, the socket's bytes otherwise. The host owns it only while the
 // callback task runs; every member runs on that callback's worker.
@@ -137,7 +137,7 @@ private:
     const std::shared_ptr<void>* state_;
 };
 
-// Host-owned handler of every listener_dispatch::connection listener.
+// Host-owned handler of every connection_service.
 // application may share one target across workers; http_server_group builds
 // a target per worker through its callback factory. When the returned
 // task completes the server ends the connection: TLS sends close_notify

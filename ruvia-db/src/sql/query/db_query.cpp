@@ -1,7 +1,6 @@
 #include "ruvia/db_query.h"
 
 #include <algorithm>
-#include <chrono>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -14,9 +13,9 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
-#include "ruvia/timeout_duration.h"
 #include "sql/query/db_query_internal.h"
 
 namespace ruvia::detail {
@@ -198,73 +197,6 @@ db_query db_query::clone() const {
 }
 db_query db_query::snapshot(const detail::db_query_snapshot_options& options) const {
     return db_query(std::make_unique<detail::db_query_storage>(storage(), options));
-}
-
-bool db_query::cacheable() const {
-    const auto& s = storage();
-    if ((s.kind_ != db_query_kind::select && s.kind_ != db_query_kind::values) || s.lock_) {
-        return false;
-    }
-    if (s.queries_.empty()) {
-        return true;
-    }
-    const detail::reachable_query_graph graph(s);
-    for (std::size_t index = 0; index < s.queries_.size(); ++index) {
-        if (graph.query(index) != no_db_node && !s.queries_[index].cacheable()) {
-            return false;
-        }
-    }
-    return true;
-}
-std::optional<bool> db_query::cache_enabled() const {
-    return storage().cache_enabled_;
-}
-std::optional<std::chrono::milliseconds> db_query::cache_duration() const {
-    return storage().cache_duration_;
-}
-std::string_view db_query::cache_id() const& {
-    return storage().cache_id_;
-}
-const std::vector<std::string>& db_query::cache_tags() const& {
-    return storage().cache_tags_;
-}
-detail::db_cache_shape db_query::cache_shape() const {
-    return storage().cache_shape_;
-}
-void db_query::copy_cache(const db_query& source_value, detail::db_cache_shape shape) {
-    auto& s = storage();
-    s.cache_enabled_ = source_value.cache_enabled();
-    s.cache_duration_ = source_value.cache_duration();
-    s.cache_id_ = source_value.cache_id();
-    s.cache_tags_ = source_value.cache_tags();
-    s.cache_shape_ = shape;
-}
-void db_query::do_cache(const db_cache_options& options) {
-    auto& s = storage();
-    std::optional<std::chrono::milliseconds> next_duration;
-    if (options.duration_) {
-        if (options.duration_->value() <= timeout_duration::duration_type::zero()) {
-            throw std::invalid_argument("database query cache duration must be greater than zero");
-        }
-        next_duration.emplace(ceil_milliseconds(options.duration_->value()));
-    }
-    if (options.enabled_) {
-        std::string next_id(std::string_view(options.id_));
-        std::vector<std::string> next_tags;
-        next_tags.reserve(options.tags_.size());
-        for (const auto& tag : options.tags_) {
-            next_tags.emplace_back(tag);
-        }
-        s.cache_enabled_ = true;
-        s.cache_id_ = std::move(next_id);
-        s.cache_duration_ = next_duration;
-        s.cache_tags_ = std::move(next_tags);
-    } else {
-        s.cache_enabled_ = false;
-        s.cache_id_.clear();
-        s.cache_duration_.reset();
-        s.cache_tags_.clear();
-    }
 }
 
 detail::db_query_node db_query::make_node(db_node_kind kind, std::span<const db_expression> args) {
@@ -701,44 +633,76 @@ void db_query::do_insert_from(db_query&& query) {
     s.queries_.push_back(adopt(std::move(query)));
     s.insert_query_ = index;
 }
+db_conflict_columns::db_conflict_columns(borrowed_span<borrowed_text> columns, db_predicate index_predicate) :
+    columns_(columns),
+    index_predicate_(std::move(index_predicate)) {
+    if (columns_.empty()) {
+        throw std::invalid_argument("a column conflict target requires at least one column");
+    }
+    for (const auto& name : columns_) {
+        detail::require_name(name);
+    }
+}
+
+db_conflict_constraint::db_conflict_constraint(borrowed_text name) :
+    name_(name) {
+    detail::require_name(name_);
+}
+
 db_query& db_query::on_conflict(const db_conflict_options& conflict) & {
     auto& s = storage();
     if (s.kind_ != db_query_kind::insert) {
         throw std::invalid_argument("ON CONFLICT requires an INSERT");
     }
-    detail::db_stored_conflict owned;
-    owned.columns_.reserve(conflict.conflict_target_.size());
-    for (const auto& name : conflict.conflict_target_) {
-        detail::require_name(name);
-        owned.columns_.emplace_back(name);
-    }
-    if (!conflict.constraint_.empty()) {
-        detail::require_name(conflict.constraint_);
-        owned.constraint_ = conflict.constraint_;
-    }
-    owned.do_nothing_ = conflict.do_nothing_;
-    owned.any_unique_key_ = conflict.any_unique_key_;
-    if (!conflict.index_predicate_.empty()) {
-        owned.index_predicate_ = require_expression(conflict.index_predicate_.expression(*this));
-    }
-    const auto add_assignment = [&owned](std::string_view column, std::size_t expression) {
-        detail::require_name(column);
-        if (std::ranges::any_of(owned.assignments_, [&](const auto& existing) {
-            return std::string_view(existing.column_) == column;
-        })) {
-            throw std::invalid_argument("duplicate conflict update column");
+    const auto import_target = [this](const db_conflict_target& target) -> detail::db_stored_conflict_target {
+        if (const auto* constraint = std::get_if<db_conflict_constraint>(&target)) {
+            return std::string(constraint->name().view());
         }
-        owned.assignments_.emplace_back(column, expression);
+        const auto& columns = std::get<db_conflict_columns>(target);
+        detail::db_stored_conflict_columns owned;
+        owned.columns_.reserve(columns.columns().size());
+        for (const auto& name : columns.columns()) {
+            owned.columns_.emplace_back(name);
+        }
+        if (!columns.index_predicate().empty()) {
+            owned.index_predicate_ = require_expression(columns.index_predicate().expression(*this));
+        }
+        return owned;
     };
-    owned.assignments_.reserve(conflict.update_columns_.size() + conflict.update_set_.size());
-    for (const auto& column : conflict.update_columns_) {
-        add_assignment(column, excluded(column).node_);
+    if (const auto* nothing = std::get_if<db_do_nothing>(&conflict)) {
+        detail::db_stored_do_nothing owned;
+        if (nothing->target_) {
+            owned.emplace(import_target(*nothing->target_));
+        }
+        s.conflict_.emplace(std::move(owned));
+        return *this;
     }
-    for (const auto& assignment : conflict.update_set_) {
-        add_assignment(assignment.column_, bind(assignment.value_));
+    const auto import_assignments = [this](const auto& update) {
+        std::vector<detail::db_stored_assignment> assignments;
+        assignments.reserve(update.update_columns_.size() + update.update_set_.size());
+        const auto add_assignment = [&assignments](std::string_view column, std::size_t expression) {
+            detail::require_name(column);
+            if (std::ranges::find(assignments, column, &detail::db_stored_assignment::column_) != assignments.end()) {
+                throw std::invalid_argument("duplicate conflict update column");
+            }
+            assignments.emplace_back(column, expression);
+        };
+        for (const auto& column : update.update_columns_) {
+            add_assignment(column, excluded(column).node_);
+        }
+        for (const auto& assignment : update.update_set_) {
+            add_assignment(assignment.column_, bind(assignment.value_));
+        }
+        return assignments;
+    };
+    if (const auto* any = std::get_if<db_any_unique_key>(&conflict)) {
+        s.conflict_.emplace(import_assignments(*any));
+        return *this;
     }
-    std::size_t update_where = no_db_node;
-    if (conflict.skip_update_if_no_values_changed_) {
+    const auto& action = std::get<db_do_update>(conflict);
+    detail::db_stored_do_update owned{import_target(action.target_), import_assignments(action.update_)};
+    auto& update_where = owned.update_where_;
+    if (action.update_.skip_update_if_no_values_changed_) {
         if (owned.assignments_.empty()) {
             throw std::invalid_argument("skipping unchanged conflict rows requires update assignments");
         }
@@ -748,12 +712,11 @@ db_query& db_query::on_conflict(const db_conflict_options& conflict) & {
             update_where = update_where == no_db_node ? changed.node_ : binary(db_expression(&s, update_where), detail::db_binary_op::or_, changed).node_;
         }
     }
-    if (!conflict.update_where_.empty()) {
-        const auto condition = require_expression(conflict.update_where_.expression(*this));
+    if (!action.update_.update_where_.empty()) {
+        const auto condition = require_expression(action.update_.update_where_.expression(*this));
         update_where = update_where == no_db_node ? condition : binary(db_expression(&s, update_where), detail::db_binary_op::and_, db_expression(&s, condition)).node_;
     }
-    owned.update_where_ = update_where;
-    s.conflict_ = std::move(owned);
+    s.conflict_.emplace(std::move(owned));
     return *this;
 }
 void db_query::do_update(std::string_view table_value, std::string_view alias) {
@@ -864,9 +827,6 @@ void db_query::do_delete_using(const db_query& query, std::string_view alias) {
     do_from(query, alias, {});
 }
 void db_query::do_lock(const detail::db_lock_spec& options) {
-    if (options.nowait_ && options.skip_locked_) {
-        throw std::invalid_argument("NOWAIT and SKIP LOCKED are mutually exclusive");
-    }
     for (const auto& table : options.tables_) {
         detail::require_unqualified_name(table);
     }

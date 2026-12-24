@@ -1,18 +1,12 @@
 option(RUVIA_CORE_USE_SYSTEM_ALLOCATOR "Default Core executables and shared libraries to the sanitizer-compatible system allocator" OFF)
 
 add_library(ruvia-core STATIC)
-include(src/sources.cmake)
 
 ruvia_configure_library(ruvia-core core)
 
 target_include_directories(ruvia-core PRIVATE
     "${PROJECT_SOURCE_DIR}/internal/common"
     "${PROJECT_SOURCE_DIR}/internal/core"
-)
-
-target_link_libraries(ruvia-core
-    PUBLIC
-        ${RUVIA_CORE_DEPENDENCIES}
 )
 
 # A prebuilt Core must not have references to mi_*: mimalloc's static archive
@@ -65,47 +59,4 @@ else()
         target_link_libraries(ruvia-core-allocator-mimalloc PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,mimalloc-static>")
     endif()
 endif()
-# Allocation reuse belongs to mimalloc alone: Asio's per-thread handler and
-# awaitable-frame caches would be a second cache layer over it. PUBLIC because
-# every translation unit that includes Asio must agree.
-target_compile_definitions(ruvia-core PUBLIC
-    ASIO_STANDALONE
-    ASIO_NO_DEPRECATED
-    ASIO_DISABLE_SMALL_BLOCK_RECYCLING
-    ASIO_DISABLE_AWAITABLE_FRAME_RECYCLING)
-
 ruvia_install_component(ruvia-core core ruvia-core-allocator-system ruvia-core-allocator-mimalloc)
-
-ruvia_install_public_headers(core
-    include/ruvia/asio_bridge.h
-    include/ruvia/asio_completion.h
-    include/ruvia/blocking_pool.h
-    include/ruvia/blocking_pool_options.h
-    include/ruvia/capability_scope.h
-    include/ruvia/client_lifecycle.h
-    include/ruvia/delivery_result.h
-    include/ruvia/event_loop_ref.h
-    include/ruvia/failure_report.h
-    include/ruvia/function_ref.h
-    include/ruvia/lane_lease.h
-    include/ruvia/lifetimebound.h
-    include/ruvia/move_only_function.h
-    include/ruvia/operation_abort.h
-    include/ruvia/operation_options.h
-    include/ruvia/pool_lease.h
-    include/ruvia/slot_pool.h
-    include/ruvia/stop_token.h
-    include/ruvia/suspend_race.h
-    include/ruvia/task.h
-    include/ruvia/task_group.h
-    include/ruvia/timeout_duration.h
-    include/ruvia/wait_result.h
-    include/ruvia/worker_cancellation.h
-    include/ruvia/worker_completion_node.h
-    include/ruvia/worker_pool.h
-    include/ruvia/worker_ref.h
-    include/ruvia/worker_runtime.h
-    include/ruvia/worker_signal.h
-    include/ruvia/worker_timer.h
-    include/ruvia/worker_wait.h
-)

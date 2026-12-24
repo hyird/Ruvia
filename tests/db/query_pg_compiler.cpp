@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -51,8 +52,8 @@ template <typename e>
 concept has_member_ilike = requires(const e& x) { x.ilike("a%"); };
 template <typename e>
 concept has_member_json_get = requires(const e& x) { x.json_get("k"); };
-template <typename o>
-concept has_any_unique_key = requires(const o& x) { x.any_unique_key_; };
+template <typename q>
+concept accepts_any_unique_key = requires(q& x) { x.on_conflict(db_any_unique_key{}); };
 
 static_assert(!has_distinct_on<db_query> && !has_from_function<db_query> && !has_join_function<db_query> && !has_update_from<db_query> && !has_delete_using<db_query>);
 static_assert(has_distinct_on<pg_query> && has_from_function<pg_query> && has_join_function<pg_query> && has_update_from<pg_query> && has_delete_using<pg_query>);
@@ -60,7 +61,9 @@ static_assert(!compile_accepts_driver<pg_query> && compile_accepts_driver<db_que
 static_assert(!has_clock_timestamp<db_expr> && !has_interval<db_expr> && !has_array<db_expr> && !has_jsonb_set<db_expr>);
 static_assert(!has_member_at_time_zone<db_expr> && !has_member_filter<db_expr> && !has_member_within_group<db_expr> && !has_member_subscript<db_expr> && !has_member_ilike<db_expr> && !has_member_json_get<db_expr>);
 static_assert(has_clock_timestamp<pg_expr> && has_interval<pg_expr> && has_array<pg_expr> && has_jsonb_set<pg_expr>);
-static_assert(!has_any_unique_key<pg_conflict_options> && has_any_unique_key<db_conflict_options>);
+static_assert(!accepts_any_unique_key<pg_query> && accepts_any_unique_key<db_query>);
+static_assert(std::is_same_v<decltype(pg_lock_options::wait_), db_row_lock_wait>);
+static_assert(!std::is_default_constructible_v<pg_conflict_options>);
 
 RUVIA_DB_ENTITY(
     dialect_probe_entity,
@@ -300,16 +303,16 @@ TEST(Ruvia, pg_query_dml_distinct_on_locks_joins_set_ops_and_validation) {
 
     const borrowed_text target_cols[]{"id"};
     const db_assignment upd_set[]{{"payload", pg_expr::json_concat(db_expr::column("payload"), db_expr::excluded("payload"))}};
-    upsert.insert_into("events", {"id", "payload"}, "e").values({db_expr::value(1), pg_expr::jsonb_build_object({db_expr::value("ts"), pg_expr::clock_timestamp()})}).on_conflict({.conflict_target_ = target_cols, .index_predicate_ = pg_expr::ilike(db_expr::column("kind"), "metric%"), .update_set_ = upd_set, .update_where_ = pg_expr::json_get_text(db_expr::table_column("e", "payload"), "locked") != "true"}).returning({db_expr::column("id")});
+    upsert.insert_into("events", {"id", "payload"}, "e").values({db_expr::value(1), pg_expr::jsonb_build_object({db_expr::value("ts"), pg_expr::clock_timestamp()})}).on_conflict(db_do_update{db_conflict_columns{target_cols, pg_expr::ilike(db_expr::column("kind"), "metric%")}, {.update_set_ = upd_set, .update_where_ = pg_expr::json_get_text(db_expr::table_column("e", "payload"), "locked") != "true"}}).returning({db_expr::column("id")});
     const auto us = upsert.compile();
     EXPECT_NE(us.sql().find(R"("clock_timestamp"())"), std::string_view::npos);
     EXPECT_NE(us.sql().find(R"(ON CONFLICT ("id") WHERE ("kind" ILIKE )"), std::string_view::npos);
     EXPECT_NE(us.sql().find(R"(DO UPDATE SET "payload" = ("payload" || excluded."payload"))"), std::string_view::npos);
-    db_query conflict_constraint, bad_conflict;
-    conflict_constraint.insert_into("d", {"id"}).values({db_expr::value(1)}).on_conflict({.constraint_ = "d_pkey", .do_nothing_ = true});
+    pg_query conflict_constraint;
+    conflict_constraint.insert_into("d", {"id"}).values({db_expr::value(1)}).on_conflict(db_do_nothing{db_conflict_constraint{"d_pkey"}});
     EXPECT_NE(sql_of(conflict_constraint).find(R"(ON CONSTRAINT "d_pkey" DO NOTHING)"), std::string::npos);
-    bad_conflict.insert_into("d", {"id"}).values({db_expr::value(1)}).on_conflict({.conflict_target_ = target_cols, .constraint_ = "other", .do_nothing_ = true});
-    EXPECT_THROW((void)bad_conflict.compile(db_driver::postgresql), std::exception);
+    conflict_constraint.on_conflict(db_do_update{db_conflict_constraint{"d_pkey"}, {.update_columns_ = target_cols}});
+    EXPECT_NE(sql_of(conflict_constraint).find(R"(ON CONSTRAINT "d_pkey" DO UPDATE SET "id" = excluded."id")"), std::string::npos);
 
     // DISTINCT ON parameter reuse & signed-zero preservation.
     const auto bucket = db_expr::binary(db_expr::column("account_id"), op_type::divide, db_expr::value(10));
@@ -339,15 +342,17 @@ TEST(Ruvia, pg_query_dml_distinct_on_locks_joins_set_ops_and_validation) {
 
     const borrowed_text ltables[]{"d"};
     pg_query lock_q;
-    lock_q.select(db_selection::star("d")).from("app.devices", "d").lock({.mode_ = pg_row_lock::no_key_update, .nowait_ = true, .tables_ = ltables});
+    lock_q.select(db_selection::star("d")).from("app.devices", "d").lock({.mode_ = pg_row_lock::no_key_update, .wait_ = db_row_lock_wait::nowait, .tables_ = ltables});
     EXPECT_EQ(sql_of(lock_q), R"(SELECT "d".* FROM "app"."devices" AS "d" FOR NO KEY UPDATE OF "d" NOWAIT)");
     EXPECT_THROW((void)lock_q.query().compile(db_driver::mariadb), std::exception);
     db_query share_q, skip_q;
     share_q.select(db_selection::star()).from("d").lock({.mode_ = db_row_lock::share});
-    skip_q.select(db_selection::star()).from("d").lock({.mode_ = db_row_lock::share, .skip_locked_ = true});
-    EXPECT_NE(sql_of(share_q, db_driver::mariadb).find("LOCK IN SHARE MODE"), std::string::npos);
+    skip_q.select(db_selection::star()).from("d").lock({.mode_ = db_row_lock::share, .wait_ = db_row_lock_wait::skip_locked});
+    EXPECT_EQ(sql_of(share_q, db_driver::mariadb), "SELECT * FROM `d` LOCK IN SHARE MODE");
     EXPECT_THROW((void)skip_q.compile(db_driver::mariadb), std::exception);
-    EXPECT_THROW(share_q.lock({.nowait_ = true, .skip_locked_ = true}), std::exception);
+    EXPECT_EQ(sql_of(skip_q), R"(SELECT * FROM "d" FOR SHARE SKIP LOCKED)");
+    skip_q.lock({.wait_ = db_row_lock_wait::skip_locked});
+    EXPECT_EQ(sql_of(skip_q, db_driver::mariadb), "SELECT * FROM `d` FOR UPDATE SKIP LOCKED");
 
     pg_query set_q;
     set_q.select(db_expr::value(1)).combine(pg_set_operation::intersect_all, src);
@@ -447,12 +452,10 @@ TEST(Ruvia, pg_query_operators_predicates_arrays_json_tuples_and_enum_arrays) {
     check_array(pg_column(qualified_role_members_entity::column<"roles">()).array_contains({user_role::admin}), "qualified_role_members", R"(SELECT * FROM "qualified_role_members" WHERE ("qualified_role_members"."roles" @> CAST(ARRAY[$1] AS "app"."user_role"[])))");
 }
 
-TEST(Ruvia, pg_query_state_cache_options_cloning_and_backtick_operator) {
+TEST(Ruvia, pg_query_state_cloning_and_backtick_operator) {
     db_query state;
     EXPECT_TRUE(state.returns_rows() && !state.has_where() && !state.has_grouping());
-    state.cache({.enabled_ = false}).cache({.id_ = "cq-cache", .duration_ = std::chrono::milliseconds(25)}).select(db_expr::value(1)).from("d").limit(5).offset(2);
-    EXPECT_THROW(state.cache({.id_ = "bad", .duration_ = std::chrono::milliseconds(0)}), std::exception);
-    EXPECT_THROW(state.cache({.id_ = "bad", .duration_ = std::chrono::milliseconds(-1)}), std::exception);
+    state.select(db_expr::value(1)).from("d").limit(5).offset(2);
     EXPECT_THROW(state.limit(std::int64_t{-1}), std::exception);
     EXPECT_THROW(state.offset((std::numeric_limits<std::int64_t>::min)()), std::exception);
     auto clone = state.clone();

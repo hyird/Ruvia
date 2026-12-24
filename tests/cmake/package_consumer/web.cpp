@@ -37,7 +37,7 @@ public:
     RUVIA_ROUTES_END
 
 private:
-    ruvia::task<ruvia::http_response> note(ruvia::context& context) {
+    ruvia::task<ruvia::http_response> note(ruvia::buffered_context& context) {
         const auto id = context.request().param("id").value_or("?");
         std::string body = "note ";
         body.append(id);
@@ -46,14 +46,14 @@ private:
         co_return context.text(std::move(body));
     }
 
-    ruvia::task<ruvia::http_response> create(ruvia::context& context, const note_request& request) {
+    ruvia::task<ruvia::http_response> create(ruvia::buffered_context& context, const note_request& request) {
         const auto& text = request.get<"text">();
         co_return context.response_body(text.has_value() ? text->view() : "empty", {.status_ = ruvia::http_status::created});
     }
 
     // Port of v1.3.0's examples/api_surface.cpp replace_item: the buffered
     // body reader moved from c.request().body_text() to c.read_body_text_view().
-    ruvia::task<ruvia::http_response> replace_note(ruvia::context& context) {
+    ruvia::task<ruvia::http_response> replace_note(ruvia::buffered_context& context) {
         const auto body = co_await context.read_body_text_view();
         std::string output = "replace id=";
         output.append(context.request().param("id").value_or(""));

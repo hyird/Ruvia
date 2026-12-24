@@ -90,11 +90,11 @@ class response_compression_routes final {
     ruvia::task<void> refused_ws(ruvia::upgraded_context&, ruvia::websocket&) {
         co_return;
     }
-    ruvia::task<ruvia::http_response> body(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> body(ruvia::buffered_context& c) {
         const auto sz = c.request().query("sz").value_or("small");
         co_return c.text(sz == "large" ? std::string_view(large_body) : (sz == "tiny" ? std::string_view("hello") : std::string_view(small_body)));
     }
-    ruvia::task<ruvia::http_response> policy(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> policy(ruvia::buffered_context& c) {
         auto r = c.text(std::string_view(small_body));
         const auto kind = c.request().query("k").value_or("");
         if (kind == "digest") {
@@ -111,16 +111,16 @@ class response_compression_routes final {
         }
         co_return r;
     }
-    ruvia::task<ruvia::http_response> head_declared(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> head_declared(ruvia::buffered_context& c) {
         const auto len = std::to_string(small_body.size());
         const std::array h{ruvia::http_header_view{"Content-Length", len}};
         co_return c.text("", {.headers_ = h});
     }
-    ruvia::task<ruvia::http_response> empty_get(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> empty_get(ruvia::buffered_context& c) {
         const std::array h{ruvia::http_header_view{"ETag", "\"empty-v1\""}};
         co_return c.text("", {.headers_ = h});
     }
-    ruvia::task<ruvia::http_response> custom_coding(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> custom_coding(ruvia::buffered_context& c) {
         auto r = c.text("custom-encoded-payload");
         ruvia::http_accepted_encoding_quality q;
         q.update(c.request().header("Accept-Encoding").value_or(""), "x-custom");
@@ -129,7 +129,7 @@ class response_compression_routes final {
         }
         co_return r;
     }
-    ruvia::task<ruvia::http_response> echo_decoded(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> echo_decoded(ruvia::buffered_context& c) {
         const ruvia::operation_options exp{.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::now())};
         const auto expect_to = [](auto op) -> ruvia::task<void> {
             try {
@@ -148,7 +148,7 @@ class response_compression_routes final {
         co_return c.text(text);
     }
 #if defined(RUVIA_ENABLE_HTTP2)
-    ruvia::task<ruvia::http_response> read_overlapping(ruvia::context& ctx) {
+    ruvia::task<ruvia::http_response> read_overlapping(ruvia::buffered_context& ctx) {
         auto* const pool = ctx.worker().blocking_pool();
         std::promise<void> unblock;
         const auto gate = unblock.get_future().share();
@@ -183,37 +183,37 @@ class response_compression_routes final {
         co_return ctx.text(text);
     }
 #endif
-    ruvia::task<void> stream(ruvia::context& c) {
+    ruvia::task<void> stream(ruvia::stream_context& c) {
         const auto mode = c.request().query("m").value_or("plain");
         const auto len = std::to_string(small_body.size());
         const std::array cl_h{ruvia::http_header_view{"Content-Length", len}};
         const std::array ce_h{ruvia::http_header_view{"Content-Encoding", "x-custom"}};
-        auto& w = mode == "cl" ? c.stream_text({.headers_ = cl_h}) : (mode == "custom" ? c.stream_text({.headers_ = ce_h}) : c.stream_text());
-        if (co_await w.commit() == ruvia::stream_commit_result::completed) {
+        auto w = co_await (mode == "cl" ? c.stream_text({.headers_ = cl_h}) : (mode == "custom" ? c.stream_text({.headers_ = ce_h}) : c.stream_text())).commit();
+        if (!w) {
             co_return;
         }
         if (mode == "hold") {
-            co_await w.write(std::string_view(small_body));
-            (void)co_await w.sleep(1h);
+            co_await w->write(std::string_view(small_body));
+            (void)co_await w->sleep(1h);
             co_return;
         }
         if (mode == "custom") {
-            co_await w.write("custom-stream-payload");
+            co_await w->write("custom-stream-payload");
         } else {
             const std::string_view b(small_body);
-            co_await w.write(b.substr(0, b.size() / 2));
-            co_await w.write(b.substr(b.size() / 2));
+            co_await w->write(b.substr(0, b.size() / 2));
+            co_await w->write(b.substr(b.size() / 2));
         }
-        co_await w.finish();
+        co_await std::move(*w).finish();
     }
-    ruvia::task<ruvia::http_response> file(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> file(ruvia::buffered_context& c) {
         const auto p = file_dir() / "file.txt";
         co_return co_await c.file({.path_ = p});
     }
-    ruvia::task<ruvia::http_response> static_file(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> static_file(ruvia::buffered_context& c) {
         co_return co_await c.static_file(*resident_root, {.relative_path_ = "resident.txt"});
     }
-    ruvia::task<ruvia::http_response> coded_static(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> coded_static(ruvia::buffered_context& c) {
         co_return co_await c.static_file(*coded_root, {.relative_path_ = "asset.txt"});
     }
 };

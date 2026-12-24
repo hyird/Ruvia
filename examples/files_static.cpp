@@ -51,11 +51,11 @@ public:
 private:
     // file() and static_file() open the file on the blocking pool and
     // complete with the settled response (status, validators, framing).
-    ruvia::task<ruvia::http_response> download(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> download(ruvia::buffered_context& c) {
         return c.file({.path_ = download_path(), .content_type_ = "text/plain; charset=utf-8"});
     }
 
-    ruvia::task<ruvia::http_response> asset(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> asset(ruvia::buffered_context& c) {
         return c.static_file(*c.worker_state<asset_snapshot>(), {.relative_path_ = c.request().param("*").value_or("index.html")});
     }
 };
@@ -94,7 +94,7 @@ int main() {
             return assets;
         });
         ruvia::app()
-            .append_listener({.address_ = "0.0.0.0", .http_ = 8083})
+            .append_listener({.address_ = "0.0.0.0", .service_ = ruvia::http_service{.port_ = 8083}})
             .set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
             .set_server_config({.compression_ = ruvia::compression_config{}})
             .set_static_root(std::move(document_root))

@@ -3,7 +3,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -11,7 +10,6 @@
 #include "ruvia/client_tls.h"
 #include "ruvia/db_config.h"
 #include "ruvia/timeout_duration.h"
-#include "ruvia/worker_capability.h"
 
 namespace ruvia::detail {
 
@@ -56,17 +54,9 @@ struct db_config_storage final {
 };
 
 struct db_query_cache_registration_storage final {
-    explicit db_query_cache_registration_storage(const db_query_cache_registration& source_value) :
-        redis_alias_(source_value.redis_alias_),
-        policy_(source_value.policy_),
-        store_(source_value.store_) {
-        if (!store_) {
-            validate_capability_alias(redis_alias_, "database query cache Redis alias must not be empty");
-        }
-    }
-    std::string redis_alias_;
+    explicit db_query_cache_registration_storage(const db_query_cache_registration& source_value);
+    db_query_cache_backend backend_;
     db_cache_config_storage policy_;
-    std::shared_ptr<db_query_cache_store> store_;
 };
 
 struct db_definition final {

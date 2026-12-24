@@ -61,12 +61,12 @@ ruvia::task<void> await_release(const auto& ctx, const observation& state) {
 }
 
 void register_routes(ruvia::router& routes, observation& state) {
-    routes.post("/inbound-buffered", [&state](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+    routes.post("/inbound-buffered", [&state](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         const auto body = co_await c.read_body_text_view();
         ++state.buffered_bodies_;
         co_return c.text(std::to_string(body.size()));
     });
-    routes.post("/inbound-stream", [&state](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+    routes.post("/inbound-stream", [&state](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         co_await await_release(c, state);
         std::size_t n = 0;
         while (const auto chunk = co_await c.body_stream().read()) {
@@ -75,7 +75,7 @@ void register_routes(ruvia::router& routes, observation& state) {
         ++state.streamed_bodies_;
         co_return c.text(std::to_string(n));
     });
-    routes.post("/inbound-held-view", [&state](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+    routes.post("/inbound-held-view", [&state](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         auto& reader = c.body_stream();
         const auto first = co_await reader.read();
         if (!first || first->empty()) {
@@ -108,7 +108,7 @@ void register_routes(ruvia::router& routes, observation& state) {
         state.datagrams_ = pkts;
         co_await tunnel.finish();
     });
-    routes.post("/slow-upload", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+    routes.post("/slow-upload", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         (void)co_await ruvia::sleep_for(c.worker(), 200ms);
         std::size_t n = 0;
         while (const auto chunk = co_await c.body_stream().read()) {
@@ -125,17 +125,17 @@ void register_routes(ruvia::router& routes, observation& state) {
         co_await tunnel.write(std::to_string(n));
         co_await tunnel.finish();
     });
-    const auto upload = [&state](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+    const auto upload = [&state](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         state.uploaded_bytes_ = (co_await c.read_body_text_view()).size();
         ++state.uploads_;
         co_return c.text("uploaded");
     };
     routes.post("/upload", upload);
     routes.post<ruvia::body_limit<16>>("/bounded-upload", upload);
-    routes.get("/brief", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+    routes.get("/brief", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         co_return c.text("brief");
     });
-    routes.get("/large", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+    routes.get("/large", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         co_return c.text(std::string(large_response_bytes, 'x'));
     });
 }
@@ -152,9 +152,7 @@ public:
             {.server_ = std::move(config),
                 .listener_ = ruvia::listen_config{
                     .address_ = "127.0.0.1",
-                    .https_ = tcp_.endpoint().port(),
-                    .http3_ = udp_.endpoint().port(),
-                    .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = shared_identity().ca_file_, .private_key_file_ = shared_identity().private_key_file()}}},
+                    .service_ = ruvia::https_service{.port_ = tcp_.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = shared_identity().ca_file_, .private_key_file_ = shared_identity().private_key_file()}}}, .transport_ = ruvia::http3_service{.port_ = udp_.endpoint().port()}}
                 }}) {}
 
     served_case(const served_case&) = delete;

@@ -95,9 +95,6 @@ db_pipeline& db_pipeline::add_command_owned(std::string_view sql, std::span<db_v
 
 db_pipeline& db_pipeline::query(const db_query& q, std::optional<db_statement_policy> policy) & RUVIA_LIFETIMEBOUND {
     registration_.require_active();
-    if (q.cache_enabled().value_or(false)) {
-        throw std::logic_error(std::holds_alternative<std::weak_ptr<detail::db_transaction_state>>(target_) ? "database query cache cannot be used inside a transaction" : "database query cache cannot be used in a pipeline");
-    }
     auto compiled = detail::compile_db_query_plan(q, driver_);
     if (!compiled.statement_.returns_rows()) {
         throw std::invalid_argument("pipeline query requires a statement that returns rows");
@@ -148,23 +145,20 @@ task<std::vector<db_pipeline_result>> db_pipeline::flush_pooled_task(detail::db_
     } catch (...) {
         failure = std::current_exception();
     }
-    if (cache != nullptr) {
+    detail::db_write_set writes;
+    if (cache) {
         try {
-            detail::db_write_set writes;
             batch.collect_write_tags(writes, detail::db_pool_driver(client));
-            commands.clear();  // Release SQL and bound values before waiting on the cache.
-            if (!writes.empty()) {
-                co_await cache->invalidate_committed_writes(writes, io_metrics);
-            }
         } catch (...) {
             if (!failure) {
                 throw;
             }
-            report_unhandled_failure("invalidating cache after failed database pipeline", std::current_exception());
+            report_unhandled_failure("collecting writes after failed database pipeline", std::current_exception());
         }
+        commands.clear();  // Release SQL and bound values before waiting on the cache.
     }
-    if (failure) {
-        std::rethrow_exception(failure);
+    if (auto cleanup = detail::settle_db_writes(cache, writes, io_metrics, std::move(failure), "invalidating cache after failed database pipeline")) {
+        co_await std::move(*cleanup);
     }
     co_return results;
 }

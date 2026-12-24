@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
@@ -40,108 +41,127 @@ void validate_insert_columns(std::span<const db_column_info> entity_columns, std
 }
 
 void apply_entity_upsert(db_query& query, std::span<const db_column_info> entity_columns, std::span<db_assignment> updates, std::span<const std::string_view> inserted_columns, const db_conflict_options& options, db_driver driver, std::string_view table, std::string_view qualifier, std::string_view update_date, std::string_view version) {
-    if ((options.skip_update_if_no_values_changed_ || !options.index_predicate_.empty() || !options.update_where_.empty()) && driver != db_driver::postgresql) {
-        throw std::invalid_argument("conditional repository upsert requires PostgreSQL");
+    const auto alias = qualifier == table ? std::string_view{} : qualifier;
+    const auto resolve_target = [&](const db_conflict_target& target) -> db_conflict_target {
+        if (const auto* constraint = std::get_if<db_conflict_constraint>(&target)) {
+            if (driver != db_driver::postgresql) {
+                throw std::invalid_argument("ON CONSTRAINT requires PostgreSQL");
+            }
+            return *constraint;
+        }
+        const auto& columns = std::get<db_conflict_columns>(target);
+        for (const auto& name : columns.columns()) {
+            require_db_column(entity_columns, name);
+        }
+        if (columns.index_predicate().empty()) {
+            return columns;
+        }
+        if (driver != db_driver::postgresql) {
+            throw std::invalid_argument("conditional repository upsert requires PostgreSQL");
+        }
+        return db_conflict_columns(columns.columns(), columns.index_predicate().expression(query, table, alias));
+    };
+    if (const auto* nothing = std::get_if<db_do_nothing>(&options)) {
+        if (driver != db_driver::postgresql) {
+            throw std::invalid_argument("DO NOTHING requires PostgreSQL");
+        }
+        if (nothing->target_) {
+            query.on_conflict(db_do_nothing{resolve_target(*nothing->target_)});
+        } else {
+            query.on_conflict(options);
+        }
+        return;
     }
-    for (const auto& name : options.conflict_target_) {
-        require_db_column(entity_columns, name);
+
+    std::optional<db_conflict_target> target;
+    std::span<const borrowed_text> conflict_columns;
+    std::span<const borrowed_text> update_columns;
+    std::span<const db_assignment> update_set;
+    const auto* action = std::get_if<db_do_update>(&options);
+    if (action) {
+        const auto& update = action->update_;
+        if ((update.skip_update_if_no_values_changed_ || !update.update_where_.empty()) && driver != db_driver::postgresql) {
+            throw std::invalid_argument("conditional repository upsert requires PostgreSQL");
+        }
+        target.emplace(resolve_target(action->target_));
+        if (const auto* columns = std::get_if<db_conflict_columns>(&*target)) {
+            conflict_columns = columns->columns();
+        }
+        update_columns = update.update_columns_.view();
+        update_set = update.update_set_.view();
+    } else {
+        if (driver != db_driver::mariadb) {
+            throw std::invalid_argument("any_unique_key is specific to MariaDB");
+        }
+        const auto& any = std::get<db_any_unique_key>(options);
+        update_columns = any.update_columns_.view();
+        update_set = any.update_set_.view();
     }
-    for (const auto& name : options.update_columns_) {
+    for (const auto& name : update_columns) {
         if (!require_db_column(entity_columns, name).writable_) {
             throw std::invalid_argument("repository upsert cannot update a generated column");
         }
     }
-    for (std::size_t i = 0; i < options.update_set_.size(); ++i) {
-        const auto& item = options.update_set_[i];
-        if (!require_db_column(entity_columns, item.column_).writable_ || item.empty() || options.do_nothing_) {
-            throw std::invalid_argument("upsert expression requires a writable column and update action");
+    for (std::size_t i = 0; i < update_set.size(); ++i) {
+        const auto& item = update_set[i];
+        if (!require_db_column(entity_columns, item.column_).writable_ || item.empty()) {
+            throw std::invalid_argument("upsert expression requires a writable column");
         }
         for (std::size_t j = 0; j < i; ++j) {
-            if (options.update_set_[j].column_ == item.column_) {
+            if (update_set[j].column_ == item.column_) {
                 throw std::invalid_argument("duplicate upsert expression column");
             }
         }
     }
-    if (options.do_nothing_ && !options.update_where_.empty()) {
-        throw std::invalid_argument("upsert update condition requires an update action");
-    }
-    const auto conflict_target = options.conflict_target_.view();
-    if (driver == db_driver::postgresql) {
-        if (conflict_target.empty() && options.constraint_.empty() && !options.do_nothing_) {
-            throw std::invalid_argument("PostgreSQL upsert requires an explicit conflict_target or constraint");
-        }
-        if (options.any_unique_key_) {
-            throw std::invalid_argument("any_unique_key is specific to MariaDB");
-        }
-    } else {
-        if (options.do_nothing_ || !options.constraint_.empty()) {
-            throw std::invalid_argument("MariaDB upsert does not support ON CONSTRAINT or DO NOTHING");
-        }
-        if (conflict_target.empty() && !options.any_unique_key_) {
-            throw std::invalid_argument("MariaDB upsert requires an explicit conflict_target or any_unique_key_");
-        }
-    }
-    const auto alias = qualifier == table ? std::string_view{} : qualifier;
     std::size_t update_count = 0;
     db_expression update_where;
-    bool do_nothing = options.do_nothing_;
-    if (!do_nothing) {
-        for (const auto& column : entity_columns) {
-            const auto name = column.name_;
-            const auto custom = std::ranges::find_if(options.update_set_, [name](const auto& item) {
-                return item.column_ == name;
-            });
-            bool selected = custom != options.update_set_.end();
-            if (!selected) {
-                selected = options.update_columns_.empty() ? column.conflict_updatable_ && std::ranges::find(inserted_columns, name) != inserted_columns.end() && std::ranges::find(conflict_target, borrowed_text(name)) == conflict_target.end() : column.writable_ && std::ranges::find(options.update_columns_, borrowed_text(name)) != options.update_columns_.end();
-            }
+    for (const auto& column : entity_columns) {
+        const auto name = column.name_;
+        const auto custom = std::ranges::find_if(update_set, [name](const auto& item) {
+            return item.column_ == name;
+        });
+        if (custom == update_set.end()) {
+            const bool selected = update_columns.empty() ? column.conflict_updatable_ && std::ranges::find(inserted_columns, name) != inserted_columns.end() && std::ranges::find(conflict_columns, borrowed_text(name)) == conflict_columns.end() : std::ranges::find(update_columns, borrowed_text(name)) != update_columns.end();
             if (!selected) {
                 continue;
             }
-            const auto value = custom == options.update_set_.end() ? query.excluded(name) : custom->expression(query, table, alias);
-            updates[update_count++] = {name, db_expr(value, {}, db_qualifier_binding::explicit_alias)};
-            if (options.skip_update_if_no_values_changed_) {
-                const auto changed = query.binary(query.column(name, qualifier), db_binary_op::is_distinct_from, value);
-                update_where = update_where.empty() ? changed : query.binary(update_where, db_binary_op::or_, changed);
-            }
         }
-        if (update_count != 0) {
-            const auto assigned_count = update_count;
-            const auto assigned = [&](std::string_view name) {
-                return std::ranges::any_of(updates.first(assigned_count), [name](const auto& item) {
-                    return item.column_ == name;
-                });
-            };
-            append_lifecycle_assignments(qualifier, update_date, version, assigned, [&](std::string_view name, db_expr value) {
-                updates[update_count++] = {name, std::move(value)};
-            });
-        } else if (driver == db_driver::postgresql) {
-            do_nothing = true;
+        const auto value = custom == update_set.end() ? query.excluded(name) : custom->expression(query, table, alias);
+        updates[update_count++] = {name, db_expr(value, {}, db_qualifier_binding::explicit_alias)};
+        if (action && action->update_.skip_update_if_no_values_changed_) {
+            const auto changed = query.binary(query.column(name, qualifier), db_binary_op::is_distinct_from, value);
+            update_where = update_where.empty() ? changed : query.binary(update_where, db_binary_op::or_, changed);
         }
     }
-    if (!options.update_where_.empty()) {
-        const auto condition = options.update_where_.expression(query, table, alias);
-        update_where = update_where.empty() ? condition : query.binary(update_where, db_binary_op::and_, condition);
-    }
-    if (driver == db_driver::mariadb) {
-        if (update_count == 0) {
+    if (update_count == 0) {
+        if (driver == db_driver::mariadb) {
             throw std::invalid_argument("MariaDB ON DUPLICATE KEY UPDATE requires at least one updatable column");
         }
-        query.on_conflict({
-            .update_set_ = std::span<const db_assignment>(updates.data(), update_count),
-            .any_unique_key_ = true,
-        });
+        if (!action->update_.update_where_.empty()) {
+            throw std::invalid_argument("an upsert update condition requires an updatable column");
+        }
+        query.on_conflict(db_do_nothing{std::move(target)});
         return;
     }
-    query.on_conflict({
-        .conflict_target_ = conflict_target,
-        .constraint_ = options.constraint_,
-        .index_predicate_ = options.index_predicate_.expression(query, table, alias),
-        .do_nothing_ = do_nothing,
-        .update_set_ = std::span<const db_assignment>(updates.data(), update_count),
-        .update_where_ = update_where,
-        .any_unique_key_ = false,
+    const auto assigned_count = update_count;
+    const auto assigned = [&](std::string_view name) {
+        return std::ranges::any_of(updates.first(assigned_count), [name](const auto& item) {
+            return item.column_ == name;
+        });
+    };
+    append_lifecycle_assignments(qualifier, update_date, version, assigned, [&](std::string_view name, db_expr value) {
+        updates[update_count++] = {name, std::move(value)};
     });
+    const auto assignments = updates.first(update_count);
+    if (driver == db_driver::mariadb) {
+        query.on_conflict(db_any_unique_key{.update_set_ = assignments});
+        return;
+    }
+    if (!action->update_.update_where_.empty()) {
+        const auto condition = action->update_.update_where_.expression(query, table, alias);
+        update_where = update_where.empty() ? condition : query.binary(update_where, db_binary_op::and_, condition);
+    }
+    query.on_conflict(db_do_update{std::move(*target), {.update_set_ = assignments, .update_where_ = update_where}});
 }
 
 db_selected_projection apply_projection(db_query& query, std::span<const db_selection> selection, std::string_view qualifier, bool returning, std::string_view root_table, const db_selected_projection* previous) {
@@ -473,10 +493,6 @@ void db_query_builder_core::with_deleted(db_soft_delete_filter filter) noexcept 
     with_deleted_ = filter == db_soft_delete_filter::include_deleted;
 }
 
-void db_query_builder_core::cache(const db_cache_options& options) {
-    query_.cache(options);
-}
-
 void db_query_builder_core::lock(const db_lock_options& options) {
     query_.lock(options);
 }
@@ -489,9 +505,6 @@ void db_query_builder_core::apply_find_options(const db_find_options& options) {
     with_deleted(options.with_deleted_ ? db_soft_delete_filter::include_deleted : db_soft_delete_filter::active_only);
     if (!options.select_.empty()) {
         select(options.select_.view());
-    }
-    if (options.cache_) {
-        query_.cache(*options.cache_);
     }
     if (!options.where_.empty()) {
         query_.where(options.where_.expression(query_, meta_->table_name_, alias_));
@@ -512,7 +525,6 @@ task<db_rows> db_query_builder_core::get_raw_many() const {
 }
 
 task<db_stream_result> db_query_builder_core::stream() const {
-    runner_.require_streamable();
     auto statement = compile();
     auto sql = std::move(statement).take_sql();
     auto params = std::move(statement).take_params();
@@ -521,15 +533,14 @@ task<db_stream_result> db_query_builder_core::stream() const {
 
 task<std::uint64_t> db_query_builder_core::get_count() const {
     const auto count = count_query();
-    return runner_.template query_mapped<std::uint64_t>(count, db_map_count{});
+    return runner_.template query_mapped_as<std::uint64_t>(count, db_map_count{}, db_cache_shape::count);
 }
 
 task<bool> db_query_builder_core::get_exists() const {
     auto source_value = unpaged_source();
     db_query query;
     query.select(db_expr(query.alias(query.exists(std::move(source_value)), "exists")));
-    query.copy_cache(query_, db_cache_shape::exists);
-    return runner_.template query_mapped<bool>(query, db_map_exists{});
+    return runner_.template query_mapped_as<bool>(query, db_map_exists{}, db_cache_shape::exists);
 }
 
 db_statement db_query_builder_core::compile() const {
@@ -603,8 +614,6 @@ db_query db_query_builder_core::owned_target() const {
 db_query db_query_builder_core::single_row_query() const {
     auto query = owned_target();
     query.limit_to_at_most_one();
-    // An id-keyed cache includes the derived result shape.
-    query.copy_cache(query_, db_cache_shape::one);
     return query;
 }
 
@@ -644,7 +653,6 @@ db_query db_query_builder_core::count_query() const {
     db_query count;
     const std::array args{count.star()};
     count.select(db_expr(count.alias(count.aggregate("count", args), "count"))).from(std::move(source_value), "count_source");
-    count.copy_cache(query_, db_cache_shape::count);
     return count;
 }
 

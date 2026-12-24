@@ -1,7 +1,4 @@
 add_library(ruvia-db STATIC)
-include(src/sources.cmake)
-include(src/redis/sources.cmake)
-include(src/sql/sources.cmake)
 
 ruvia_configure_library(ruvia-db db)
 target_include_directories(ruvia-db PRIVATE
@@ -10,75 +7,29 @@ target_include_directories(ruvia-db PRIVATE
     "${PROJECT_SOURCE_DIR}/internal/web"
 )
 
-target_link_libraries(ruvia-db
-    PUBLIC
-        ruvia::web
-    PRIVATE
-        ${RUVIA_DB_DEPENDENCIES}
-)
-if(RUVIA_ENABLE_REDIS)
-    target_link_libraries(ruvia-db PRIVATE OpenSSL::Crypto OpenSSL::SSL)
-    target_compile_definitions(ruvia-db PRIVATE ${RUVIA_OPENSSL_DEFINITIONS})
+if(RUVIA_ENABLE_MARIADB AND APPLE AND PROJECT_IS_TOP_LEVEL AND VCPKG_INSTALLED_DIR AND VCPKG_TARGET_TRIPLET)
+    # vcpkg repeats static archives by path. Reuse HTTP/Web's targets so
+    # Apple ld sees each archive once.
+    get_target_property(_ruvia_maria_links unofficial::libmariadb INTERFACE_LINK_LIBRARIES)
+    if(_ruvia_maria_links)
+        foreach(_ruvia_dir IN ITEMS lib debug/lib)
+            set(_ruvia_libdir "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/${_ruvia_dir}")
+            string(REPLACE "${_ruvia_libdir}/libz.a" "ZLIB::ZLIB" _ruvia_maria_links "${_ruvia_maria_links}")
+            string(REPLACE "${_ruvia_libdir}/libssl.a" "OpenSSL::SSL" _ruvia_maria_links "${_ruvia_maria_links}")
+            string(REPLACE "${_ruvia_libdir}/libcrypto.a" "OpenSSL::Crypto" _ruvia_maria_links "${_ruvia_maria_links}")
+        endforeach()
+        set_property(TARGET unofficial::libmariadb PROPERTY INTERFACE_LINK_LIBRARIES "${_ruvia_maria_links}")
+    endif()
 endif()
 
-foreach(_ruvia_feature IN ITEMS MARIADB POSTGRESQL REDIS)
-    if(RUVIA_ENABLE_${_ruvia_feature})
-        target_compile_definitions(ruvia-db PUBLIC RUVIA_ENABLE_${_ruvia_feature})
+if(RUVIA_ENABLE_POSTGRESQL)
+    # Archive paths are local to this build. ruviaConfig.cmake resolves the
+    # equivalent group from the consumer's PostgreSQL installation.
+    include("${PROJECT_SOURCE_DIR}/cmake/ruvia_postgresql_link_group.cmake")
+    ruvia_postgresql_link_group(_ruvia_postgresql_link_group)
+    if(_ruvia_postgresql_link_group)
+        target_link_libraries(ruvia-db PRIVATE "$<BUILD_INTERFACE:${_ruvia_postgresql_link_group}>")
     endif()
-endforeach()
-
-if(RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL)
-    target_compile_definitions(ruvia-db PUBLIC RUVIA_ENABLE_DATABASE)
 endif()
 
 ruvia_install_component(ruvia-db db)
-
-set(ruvia_db_headers
-    include/ruvia/entity_interop.h
-    include/ruvia/entity_storage.h
-)
-if(RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL)
-    list(APPEND ruvia_db_headers
-        include/ruvia/db_client.h
-        include/ruvia/db_command_set.h
-        include/ruvia/db_config.h
-        include/ruvia/db_entity.h
-        include/ruvia/db_entity_codec.h
-        include/ruvia/db_executor.h
-        include/ruvia/db_expr.h
-        include/ruvia/db_installer.h
-        include/ruvia/db_migration.h
-        include/ruvia/db_pipeline.h
-        include/ruvia/db_query.h
-        include/ruvia/db_query_cache_store.h
-        include/ruvia/db_query_result_cache.h
-        include/ruvia/db_relations.h
-        include/ruvia/db_repository.h
-        include/ruvia/db_result.h
-        include/ruvia/db_schema.h
-        include/ruvia/db_sql_literal.h
-        include/ruvia/db_statement_runner.h
-        include/ruvia/db_stream_result.h
-        include/ruvia/db_transaction.h
-    )
-endif()
-if(RUVIA_ENABLE_POSTGRESQL)
-    list(APPEND ruvia_db_headers
-        include/ruvia/db_pg_query.h
-        include/ruvia/db_pg_repository.h
-        include/ruvia/db_pg_schema.h
-        include/ruvia/db_pg_types.h
-    )
-endif()
-if(RUVIA_ENABLE_REDIS)
-    list(APPEND ruvia_db_headers
-        include/ruvia/redis_config.h
-        include/ruvia/redis_entity.h
-        include/ruvia/redis_executor.h
-        include/ruvia/redis_repository.h
-        include/ruvia/redis_session.h
-        include/ruvia/redis_subscription.h
-        include/ruvia/redis_value.h
-    )
-endif()
-ruvia_install_public_headers(db ${ruvia_db_headers})

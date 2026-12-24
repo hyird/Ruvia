@@ -48,12 +48,12 @@ public:
     RUVIA_ROUTES_END
 
 private:
-    task<http_response> ping(context& c) {
+    task<http_response> ping(buffered_context& c) {
         co_await redis(c).with_options({.timeout_ = std::chrono::seconds(2), .stop_token_ = c.stop_token()}).ping();
         co_return c.text(co_await redis(c).ping("hello"));
     }
 
-    task<http_response> get_value(context& c) {
+    task<http_response> get_value(buffered_context& c) {
         const auto key = c.request().param("key").value_or("");
         auto r = redis(c);
         auto value = co_await r.get(key);
@@ -68,14 +68,14 @@ private:
         co_return c.text(std::move(out));
     }
 
-    task<http_response> set_value(context& c) {
+    task<http_response> set_value(buffered_context& c) {
         redis_set_options opts;
         opts.expiration_ = redis_set_expiration::expires_after(std::chrono::seconds(60));
         (void)co_await redis(c).set(c.request().param("key").value_or(""), co_await c.read_body_text_view(), opts);
         co_return c.text("OK\n");
     }
 
-    task<http_response> collections(context& c) {
+    task<http_response> collections(buffered_context& c) {
         const std::string base(c.request().param("key").value_or(""));
         auto r = redis(c);
         (void)co_await r.hset(base + ":h", "name", "ruvia", "count", "1");
@@ -89,7 +89,7 @@ private:
         co_return c.text("h=" + std::to_string(hcount) + " l=" + popped.value_or("") + " s=" + std::to_string(scard) + " z=" + std::to_string(zcard) + '\n');
     }
 
-    task<http_response> batch(context& c) {
+    task<http_response> batch(buffered_context& c) {
         auto r = redis(c);
         auto pipe = r.pipeline();
         pipe.set("ruvia:example:p", "1").incr("ruvia:example:p").get("ruvia:example:p");
@@ -107,13 +107,13 @@ private:
         co_return c.text("pipe=" + std::to_string(pres.size()) + " tx=" + std::to_string(tres.size()) + " lua=" + std::to_string(static_cast<int>(sres.kind())) + " scan=" + std::to_string(scanned.entries().size()) + '\n');
     }
 
-    task<http_response> blocking_pop(context& c) {
+    task<http_response> blocking_pop(buffered_context& c) {
         const std::array<std::string_view, 1> keys{"ruvia:example:blocking"};
         const auto popped = co_await redis(c).blpop(keys, redis_block_wait::for_duration(std::chrono::seconds(1)));
         co_return c.text(popped ? "popped\n" : "timeout\n");
     }
 
-    task<http_response> alias_value(context& c) {
+    task<http_response> alias_value(buffered_context& c) {
         auto value = co_await redis(c, "cache").get(c.request().param("key").value_or(""));
         co_return c.text(value.value_or(""));
     }
@@ -129,7 +129,7 @@ public:
     RUVIA_ROUTES_END
 
 private:
-    task<http_response> setup(context& c) {
+    task<http_response> setup(buffered_context& c) {
         auto created = co_await redis(c).command("XGROUP", "CREATE", stream_key, group_name, "0", "MKSTREAM");
         if (created.is_error()) {
             const auto status = created.error().starts_with("BUSYGROUP") ? http_status::conflict : http_status::bad_gateway;
@@ -138,12 +138,12 @@ private:
         co_return c.text(created.string());
     }
 
-    task<http_response> publish(context& c) {
+    task<http_response> publish(buffered_context& c) {
         auto id = co_await redis(c).command("XADD", stream_key, "*", "body", co_await c.read_body_text_view());
         co_return c.text(id.string());
     }
 
-    task<http_response> consume(context& c) {
+    task<http_response> consume(buffered_context& c) {
         auto r = redis(c).with_options({.timeout_ = std::chrono::seconds(2)});
         const std::array<redis_stream_read_view, 1> streams{{{stream_key, ">"}}};
         auto batch = co_await r.xread_group(group_name, "example-consumer", streams, {.count_ = 10, .block_ = redis_block_wait::for_duration(std::chrono::milliseconds(500))});
@@ -174,16 +174,16 @@ public:
     RUVIA_ROUTES_END
 
 private:
-    task<http_response> publish(context& c) {
+    task<http_response> publish(buffered_context& c) {
         std::string out("receivers=");
         append_decimal(out, co_await redis(c).publish(channel_name, co_await c.read_body_text_view()));
         out.push_back('\n');
         co_return c.text(std::move(out));
     }
 
-    task<void> events(context& c) {
-        auto sse = c.stream_sse();
-        if (co_await sse.commit() == stream_commit_result::completed) {
+    task<void> events(stream_context& c) {
+        auto sse = co_await c.stream_sse().commit();
+        if (!sse) {
             co_return;
         }
         auto sub = redis(c).subscription();
@@ -192,14 +192,14 @@ private:
         co_await sub.subscribe(channels);
         co_await sub.psubscribe(patterns);
         while (auto ev = co_await sub.read()) {
-            if (sse.aborted()) {
+            if (sse->aborted()) {
                 co_return;
             }
             if (const auto* conf = ev->confirmation()) {
                 const bool subbed = conf->kind() == redis_pubsub_confirmation_kind::subscribed || conf->kind() == redis_pubsub_confirmation_kind::pattern_subscribed;
-                co_await sse.write({.data_ = conf->name().value_or(""), .event_ = subbed ? "subscribed" : "unsubscribed"});
+                co_await sse->write({.data_ = conf->name().value_or(""), .event_ = subbed ? "subscribed" : "unsubscribed"});
             } else if (const auto* msg = ev->message()) {
-                co_await sse.write({.data_ = msg->payload(), .event_ = msg->pattern() ? "pmessage" : "message"});
+                co_await sse->write({.data_ = msg->payload(), .event_ = msg->pattern() ? "pmessage" : "message"});
             }
         }
     }
@@ -216,19 +216,19 @@ public:
     RUVIA_ROUTES_END
 
 private:
-    task<http_response> read(context& c) {
+    task<http_response> read(buffered_context& c) {
         const auto& s = session(c);
         co_return c.text(s.payload().empty() ? "no preference\n" : s.payload());
     }
-    task<http_response> write(context& c) {
+    task<http_response> write(buffered_context& c) {
         session(c).set_raw_payload(co_await c.read_body_text_view());
         co_return c.text("preference saved\n");
     }
-    task<http_response> rotate(context& c) {
+    task<http_response> rotate(buffered_context& c) {
         session(c).regenerate();
         co_return c.text("session rotated\n");
     }
-    task<http_response> clear(context& c) {
+    task<http_response> clear(buffered_context& c) {
         session(c).clear();
         co_return c.text("session cleared\n");
     }
@@ -247,7 +247,7 @@ int main() {
         ruvia::update_worker_capabilities(app, [&config](ruvia::worker_capability_catalog& catalog) {
             catalog.install(ruvia::use_redis(config)).install(ruvia::use_redis({.alias_ = "cache", .config_ = config}));
         }).use_at<ruvia::redis_session_middleware>({.prefix_ = "/session"}, ruvia::redis_session_config{})
-            .append_listener({.address_ = "127.0.0.1", .http_ = env.get<std::uint16_t>("RUVIA_PORT").value_or(8090)})
+            .append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = env.get<std::uint16_t>("RUVIA_PORT").value_or(8090)}})
             .set_workers({.worker_count_ = env.get<std::uint32_t>("RUVIA_WORKERS").value_or(2), .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
             .run();
     } catch (...) {

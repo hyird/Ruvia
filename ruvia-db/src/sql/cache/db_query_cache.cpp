@@ -176,6 +176,36 @@ task<void> db_query_cache_state::join() {
     store_.reset();
 }
 
+namespace {
+
+task<void> invalidate_after_failure(task<void> cleanup, std::exception_ptr failure, const char* context) {
+    try {
+        co_await std::move(cleanup);
+    } catch (...) {
+        report_unhandled_failure(context, std::current_exception());
+    }
+    std::rethrow_exception(failure);
+}
+
+}  // namespace
+
+std::optional<task<void>> settle_db_writes(db_query_cache_state* cache, const db_write_set& writes, request_io_metrics* io_metrics, std::exception_ptr failure, const char* context) {
+    if (cache && !writes.empty()) {
+        if (!failure) {
+            return cache->invalidate_committed_writes(writes, io_metrics);
+        }
+        try {
+            return invalidate_after_failure(cache->invalidate_committed_writes(writes, io_metrics), failure, context);
+        } catch (...) {
+            report_unhandled_failure(context, std::current_exception());
+        }
+    }
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+    return std::nullopt;
+}
+
 task<void> db_query_cache_state::run_scheduled_write_invalidation(db_query_cache_state& self, db_write_set owned_writes) {
     try {
         co_await self.invalidate_committed_writes(owned_writes, nullptr);
@@ -312,11 +342,8 @@ void db_query_cache_state::invalidate_fills_by_generation_keys(std::span<const s
     }
 }
 
-std::optional<std::string> db_query_cache_state::key(const db_query& query, const db_statement& statement, db_driver driver) {
-    if (query.cache_enabled() != true || !query.cacheable()) {
-        return std::nullopt;
-    }
-    return db_cache_key(prefix_, query.cache_id(), query.cache_shape(), statement.sql(), statement.params(), driver);
+std::string db_query_cache_state::key(std::string_view id, db_cache_shape shape, const db_statement& statement, db_driver driver) const {
+    return db_cache_key(prefix_, id, shape, statement.sql(), statement.params(), driver);
 }
 
 task<db_rows> db_query_cache_state::wrap(

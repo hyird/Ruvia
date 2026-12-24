@@ -71,12 +71,6 @@ public:
         }
         return *stream_head_;
     }
-    void set_stream_is_sse(bool value) noexcept {
-        stream_is_sse_ = value;
-    }
-    [[nodiscard]] bool stream_is_sse() const noexcept {
-        return stream_is_sse_;
-    }
     [[nodiscard]] http_response* final() noexcept {
         return final_ ? &*final_ : nullptr;
     }
@@ -187,7 +181,6 @@ private:
     std::optional<http_status_code> policy_status_;
     bool defer_buffered_policy_{false};
     bool omit_strict_transport_security_{false};
-    bool stream_is_sse_{false};
     context_before_commit_hook* before_commit_head_{nullptr};
     context_before_commit_hook* before_commit_tail_{nullptr};
 };

@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -21,13 +22,11 @@
 #include "sql/execution/db_pool.h"
 #include "sql/execution/db_registry.h"
 #include "sql/query/db_query_plan.h"
-#include "sql/query/db_query_storage.h"
 #include "sql/transaction/db_transaction_state.h"
 #ifdef RUVIA_ENABLE_POSTGRESQL
 #include "ruvia/db_pg_query.h"
 #endif
 #include "ruvia/db_query.h"
-#include "ruvia/failure_report.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/server_observation.h"
@@ -68,18 +67,9 @@ task<std::conditional_t<exec_statement, db_exec_result, db_rows>> complete_write
     } catch (...) {
         failure = std::current_exception();
     }
-    if (commit != detail::db_statement_commit::none) {
-        try {
-            co_await backend.cache_->invalidate_committed_writes(writes, backend.io_metrics_);
-        } catch (...) {
-            if (!failure) {
-                throw;
-            }
-            report_unhandled_failure("invalidating cache after failed database statement", std::current_exception());
-        }
-    }
-    if (failure) {
-        std::rethrow_exception(failure);
+    auto* cache = commit == detail::db_statement_commit::none ? nullptr : backend.cache_;
+    if (auto cleanup = detail::settle_db_writes(cache, writes, backend.io_metrics_, std::move(failure), "invalidating cache after failed database statement")) {
+        co_await std::move(*cleanup);
     }
     co_return std::move(*result);
 }
@@ -123,6 +113,28 @@ db_executor::db_executor(const db_executor& other) noexcept :
     statement_policy_(other.statement_policy_),
     request_stop_(other.request_stop_),
     registration_(other.registration_, *this) {}
+
+db_cached_executor db_executor::with_cache(db_cache_options options) const {
+    registration_.require_active();
+    if (!cache_) {
+        throw db_error(backend_error_code::not_configured, std::nullopt, "database query cache is not configured");
+    }
+    return db_cached_executor(*this, options);
+}
+
+db_cached_executor::db_cached_executor(const db_executor& executor, db_cache_options options) :
+    executor_(executor),
+    policy_(std::make_shared<const detail::db_cache_policy>(options)) {}
+
+task<db_rows> db_cached_executor::query(const db_query& query, std::optional<db_statement_policy> policy) const {
+    executor_.registration_.require_active();
+    return executor_.registration_.attach(executor_.query_task(query, policy.value_or(executor_.statement_policy_), policy_.get()));
+}
+
+task<std::pair<db_rows, std::uint64_t>> db_cached_executor::query_and_count(const db_query& query, const db_query& count) const {
+    executor_.registration_.require_active();
+    return executor_.registration_.attach(executor_.query_and_count_task(query, count, executor_.statement_policy_, policy_.get()));
+}
 
 db_query_result_cache db_executor::query_result_cache() const {
     registration_.require_active();
@@ -183,10 +195,10 @@ detail::db_query_backend db_executor::query_backend() const {
     return detail::db_query_backend{client_, io_metrics_, cache_};
 }
 
-task<db_rows> db_executor::query_task(const db_query& query, db_statement_policy policy) const {
+task<db_rows> db_executor::query_task(const db_query& query, db_statement_policy policy, const detail::db_cache_policy* cache, detail::db_cache_shape shape) const {
     const auto backend = query_backend();
-    auto plan = detail::db_query_plan::prepare(query, nullptr, backend);
-    if (backend.cache_ != nullptr && plan.first_.cache_key_.has_value()) {
+    auto plan = detail::db_query_plan::prepare(query, nullptr, backend, cache, shape);
+    if (plan.first_.cache_key_.has_value()) {
         return start_linked_operation(options_, request_stop_, [step = std::move(plan.first_), backend, policy](const operation_options& options) mutable {
             const operation_deadline deadline_value(options.timeout_);
             return start_cached_query(step, backend, policy, detail::db_remaining_options(options, deadline_value), deadline_value);
@@ -195,9 +207,9 @@ task<db_rows> db_executor::query_task(const db_query& query, db_statement_policy
     return start_observed_statement<false>(options_, request_stop_, backend, std::move(plan.first_.statement_), policy);
 }
 
-task<std::pair<db_rows, std::uint64_t>> db_executor::query_and_count_task(const db_query& query, const db_query& count, db_statement_policy policy) const {
+task<std::pair<db_rows, std::uint64_t>> db_executor::query_and_count_task(const db_query& query, const db_query& count, db_statement_policy policy, const detail::db_cache_policy* cache) const {
     const auto backend = query_backend();
-    auto plan = detail::db_query_plan::prepare(query, &count, backend);
+    auto plan = detail::db_query_plan::prepare(query, &count, backend, cache);
     return start_linked_operation(options_, request_stop_, [plan = std::move(plan), backend, policy](const operation_options& options) mutable {
         return detail::execute_db_query_plan<true>(std::move(plan), backend, options, nullptr, policy);
     });
@@ -420,7 +432,7 @@ task<db_query_result<with_count>> execute_db_query_plan(db_query_plan plan, db_q
             throw_db_plan_timeout(driver);
         }
         auto step_options = db_remaining_options(options, deadline_value);
-        if (backend.cache_ != nullptr && step.cache_key_.has_value()) {
+        if (step.cache_key_.has_value()) {
             results[index].emplace(co_await start_cached_query(step, backend, policy, std::move(step_options), deadline_value));
         } else if (backend.cache_ != nullptr && transaction == nullptr) {
             results[index].emplace(co_await start_observed_statement<false>(step_options, {}, backend, std::move(step.statement_), policy));

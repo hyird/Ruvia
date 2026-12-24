@@ -25,8 +25,8 @@ class connection_info;
 class context;
 struct http_request_head_view;
 class multipart_reader;
-class response_stream_writer;
-class sse_writer;
+class response_stream_head;
+class sse_head;
 class static_root_snapshot;
 
 // The request exchange context and request_stream share, declared once: the
@@ -120,21 +120,20 @@ public:
     // 提交后任何修改均抛 logic_error。
     [[nodiscard]] context_response_editor response_overrides() & noexcept;
 
-    // 流式响应的 writer。流头选项应用到待提交的流响应头；默认选项不做任何事。
-    // 提交后传入非默认选项抛 logic_error。先构造候选头再整体应用，失败不改动
-    // 已暂存的头。缓冲路由没有流式输出，抛 logic_error。request_stream 回调中，
-    // 被拒绝的隧道请求用同一个 writer 作答；成功的 CONNECT 或 101 必须改用
-    // accept 操作。
-    [[nodiscard]] response_stream_writer& stream(response_options head = {}) & RUVIA_LIFETIMEBOUND;
+protected:
+    // 暂存流头，选项验证失败不改动已暂存的头。提交后不可重取流头。
+    // request_stream 可用它拒绝隧道请求；成功的 CONNECT 或 101 必须改用 accept。
+    [[nodiscard]] response_stream_head stream(response_options head = {}) &;
 
     // Sends text/plain; charset=UTF-8 and X-Content-Type-Options: nosniff,
     // like text(): a Content-Type or X-Content-Type-Options in `head` is kept.
-    [[nodiscard]] response_stream_writer& stream_text(response_options head = {}) & RUVIA_LIFETIMEBOUND;
+    [[nodiscard]] response_stream_head stream_text(response_options head = {}) &;
 
     // Content-Type is text/event-stream; one in `head` throws
     // std::invalid_argument. Cache-Control defaults to no-cache.
-    [[nodiscard]] sse_writer stream_sse(response_options head = {}) &;
+    [[nodiscard]] sse_head stream_sse(response_options head = {}) &;
 
+public:
     // Body builders copy their input into response-owned storage, except
     // static_text, which explicitly borrows static bytes without copying, and
     // std::string&&, which transfers existing string allocations. The trailing

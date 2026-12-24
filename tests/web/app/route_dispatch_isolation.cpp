@@ -1,4 +1,5 @@
 #include <semaphore>
+#include <utility>
 
 #include "request_stream_fixture.h"
 #include "ruvia/controller.h"
@@ -17,26 +18,23 @@ worker_pool_fixture& controls() {
 
 std::atomic<int> controller_constructions{0};
 std::atomic<int> middleware_constructions{0};
-std::atomic<bool> reject_controller{true};
 std::binary_semaphore started{0};
 
 class conflicting_controller final {
 public:
     conflicting_controller() {
         ++controller_constructions;
-        if (reject_controller.load()) {
-            throw std::runtime_error("unused controller constructed");
-        }
+        throw std::runtime_error("controller constructed before route validation");
     }
     RUVIA_ROUTES_BEGIN(conflicting_controller)
     RUVIA_GET("/conflict/:id", first);
     RUVIA_GET("/conflict/:name", second);
     RUVIA_ROUTES_END
 
-    ruvia::task<ruvia::http_response> first(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> first(ruvia::buffered_context& c) {
         co_return c.text("first");
     }
-    ruvia::task<ruvia::http_response> second(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> second(ruvia::buffered_context& c) {
         co_return c.text("second");
     }
 };
@@ -60,9 +58,12 @@ ruvia::task<void> serve_connection(ruvia::server_connection& conn) {
 }
 
 ruvia::task<void> serve_request(ruvia::request_stream& req) {
-    (void)co_await req.stream().commit();
-    co_await req.stream().write(std::string_view("request-stream"));
-    co_await req.stream().finish();
+    auto writer = co_await req.stream().commit();
+    if (!writer) {
+        co_return;
+    }
+    co_await writer->write(std::string_view("request-stream"));
+    co_await std::move(*writer).finish();
 }
 
 TEST(Ruvia, nonrouted_listeners_ignore_conflicts_and_unused_controller_and_middleware_constructors) {
@@ -70,18 +71,19 @@ TEST(Ruvia, nonrouted_listeners_ignore_conflicts_and_unused_controller_and_middl
     auto& app = ruvia::app();
     controller_constructions = 0;
     middleware_constructions = 0;
-    reject_controller = true;
     app.set_workers({.worker_count_ = 2}).use<unused_middleware>().set_callbacks({.request_stream_ = &serve_request, .connection_ = &serve_connection}).clear_start_hooks().add_start_hook([] {
         started.release();
     });
-    for (const auto dispatch : {ruvia::listener_dispatch::connection, ruvia::listener_dispatch::request_stream}) {
+    for (const bool raw : {true, false}) {
         ruvia::test::tcp_port_reservation res(io);
-        app.set_listeners({{.address_ = "127.0.0.1", .http_ = res.endpoint().port(), .dispatch_ = dispatch}});
+        const auto port = res.endpoint().port();
+        const auto service = raw ? ruvia::listener_service{ruvia::connection_service{.port_ = port}} : ruvia::listener_service{ruvia::http_service{.port_ = port, .dispatch_ = ruvia::http_dispatch::request_stream}};
+        app.set_listeners({{.address_ = "127.0.0.1", .service_ = service}});
         ruvia::test::app_run run(app);
         ASSERT_TRUE(started.try_acquire_for(10s));
         const auto response = ruvia::test::exchange(io, res.endpoint(), "GET /conflict/1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         EXPECT_TRUE(response.starts_with("HTTP/1.1 200 "));
-        EXPECT_NE(response.find(dispatch == ruvia::listener_dispatch::connection ? "connection" : "request-stream"), std::string::npos);
+        EXPECT_NE(response.find(raw ? "connection" : "request-stream"), std::string::npos);
         app.request_stop();
         run.join();
     }
@@ -93,25 +95,26 @@ TEST(Ruvia, mixed_routed_and_nonrouted_listeners_still_reject_conflicting_routes
     asio::io_context io;
     ruvia::test::tcp_port_reservation raw(io);
     ruvia::test::tcp_port_reservation routed(io);
-    reject_controller = false;
+    controller_constructions = 0;
     auto& app = ruvia::app();
     app.set_workers({.worker_count_ = 2})
         .set_listeners({
-            {.address_ = "127.0.0.1", .http_ = raw.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::connection},
-            {.address_ = "127.0.0.1", .http_ = routed.endpoint().port()},
+            {.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = raw.endpoint().port()}},
+            {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = routed.endpoint().port()}},
         })
         .set_callbacks({.connection_ = &serve_connection})
         .clear_start_hooks();
     EXPECT_THROW(app.run(), std::invalid_argument);
+    EXPECT_EQ(controller_constructions.load(), 0);
 }
 
 TEST(Ruvia, adding_first_routed_listener_rejects_conflicts_without_interrupting_nonrouted_service) {
     asio::io_context io;
     ruvia::test::tcp_port_reservation raw(io);
     ruvia::test::tcp_port_reservation routed(io);
-    reject_controller = false;
+    controller_constructions = 0;
     auto& app = ruvia::app();
-    app.set_workers({.worker_count_ = 2}).set_listeners({{.address_ = "127.0.0.1", .http_ = raw.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::connection}}).set_callbacks({.connection_ = &serve_connection}).clear_start_hooks().add_start_hook([] {
+    app.set_workers({.worker_count_ = 2}).set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = raw.endpoint().port()}}}).set_callbacks({.connection_ = &serve_connection}).clear_start_hooks().add_start_hook([] {
         started.release();
     });
     ruvia::test::app_run run(app);
@@ -125,7 +128,8 @@ TEST(Ruvia, adding_first_routed_listener_rejects_conflicts_without_interrupting_
         }
         return false;
     }, 10s);
-    EXPECT_THROW(controls().call0(app.add_listener(controls().w0(), {.address_ = "127.0.0.1", .http_ = routed.endpoint().port()})), std::invalid_argument);
+    EXPECT_THROW(controls().call0(app.add_listener(controls().w0(), {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = routed.endpoint().port()}})), std::invalid_argument);
+    EXPECT_EQ(controller_constructions.load(), 0);
     EXPECT_TRUE(ruvia::test::exchange(io, raw.endpoint(), "GET /still-serving HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").ends_with("connection"));
     app.request_stop();
     run.join();

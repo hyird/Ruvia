@@ -88,39 +88,51 @@ http_status_code committed_response_stream_status(const response_stream_state& s
     return state.commit_plan()->body_plan().response_status();
 }
 
-task<response_stream_dispatch_result> dispatch_response_stream_with(response_stream_writer& response_stream, const response_stream_state& state, const route_table& routes_value, const http_request& request, const resolved_route& route, const context_services& services, function_ref<bool() noexcept> peer_aborted) {
-    std::exception_ptr exception;
-    try {
-        auto result_value = co_await routes_value.dispatch_response_stream(request, route, response_stream, services);
-        if (services.connection_aborted() || services.io().request_reset() || peer_aborted()) {
-            if (!state.committed()) {
-                co_return response_stream_dispatch_result::make_aborted_before_commit();
-            }
-            co_return response_stream_dispatch_result::make_aborted_after_commit(committed_response_stream_status(state));
-        }
-        if (!result_value.has_value()) {
-            if (!state.committed()) {
-                throw std::logic_error("handled response stream has no committed protocol plan");
-            }
-            co_return response_stream_dispatch_result::make_completed(committed_response_stream_status(state));
-        }
+namespace {
+
+[[nodiscard]] response_stream_dispatch_result aborted_stream(const response_stream_state& state) {
+    if (!state.committed()) {
+        return response_stream_dispatch_result::make_aborted_before_commit();
+    }
+    return response_stream_dispatch_result::make_aborted_after_commit(committed_response_stream_status(state));
+}
+
+// Classify the terminal value against the wire plan, independently of the
+// transport. A buffered fallback and a committed head are mutually exclusive.
+[[nodiscard]] response_stream_dispatch_result settle_stream_response(const response_stream_state& state, bool aborted, std::optional<http_response>&& response) {
+    if (aborted) {
+        return aborted_stream(state);
+    }
+    if (response) {
         if (state.committed()) {
             throw std::logic_error("buffered stream result followed a committed response head");
         }
-        co_return response_stream_dispatch_result::make_route_response(std::move(*result_value));
+        return response_stream_dispatch_result::make_route_response(std::move(*response));
+    }
+    if (!state.committed()) {
+        throw std::logic_error("handled response stream has no committed protocol plan");
+    }
+    return response_stream_dispatch_result::make_completed(committed_response_stream_status(state));
+}
+
+}  // namespace
+
+task<response_stream_dispatch_result> dispatch_response_stream_with(response_stream_channel& response_stream, const response_stream_state& state, const route_table& routes_value, const http_request& request, const resolved_route& route, const context_services& services, function_ref<bool() noexcept> peer_aborted) {
+    std::exception_ptr exception;
+    try {
+        auto response = co_await routes_value.dispatch_response_stream(request, route, response_stream, services);
+        const bool aborted = services.connection_aborted() || services.io().request_reset() || peer_aborted();
+        co_return settle_stream_response(state, aborted, std::move(response));
     } catch (const inbound_transport_error&) {
         if (!services.io().request_reset() && (services.connection_aborted() || peer_aborted())) {
-            if (!state.committed()) {
-                co_return response_stream_dispatch_result::make_aborted_before_commit();
-            }
-            co_return response_stream_dispatch_result::make_aborted_after_commit(committed_response_stream_status(state));
+            co_return aborted_stream(state);
         }
         exception = std::current_exception();
     } catch (...) {
         exception = std::current_exception();
     }
     if (services.connection_aborted() || services.io().request_reset()) {
-        auto result = state.committed() ? response_stream_dispatch_result::make_aborted_after_commit(committed_response_stream_status(state)) : response_stream_dispatch_result::make_aborted_before_commit();
+        auto result = aborted_stream(state);
         // The transport is already closed, but a real callback failure still
         // belongs to its configured outlet. Snapshot before invoking user code.
         if (!is_inbound_request_cancellation(exception, services)) {
@@ -131,11 +143,8 @@ task<response_stream_dispatch_result> dispatch_response_stream_with(response_str
         co_return result;
     }
     rethrow_if_inbound_request_cancellation(exception, services);
-
     if (state.committed()) {
-        // Past the point of no return: the status cannot be changed and no
-        // error body can be appended, so the exception is handed to the
-        // transport rather than dropped with the connection.
+        // A committed head cannot be replaced by an error response.
         co_return response_stream_dispatch_result::make_failed_after_commit(committed_response_stream_status(state), std::move(exception));
     }
     auto response = co_await routes_value.respond_exception(request, exception, services);

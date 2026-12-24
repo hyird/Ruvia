@@ -23,22 +23,19 @@ namespace ruvia::detail {
 namespace {
 
 std::vector<listener_entry> load_standalone(owned_listen_configs& input, bool external, listener_validation_options validation, std::chrono::steady_clock::time_point origin) {
-    for (auto& entry : input.configs_) {
-        if (!entry.dispatch_) {
-            if (validation.connection_ == validation.request_stream_) {
-                throw std::invalid_argument("standalone listener requires an unambiguous callback or explicit dispatch");
-            }
-            entry.dispatch_ = validation.connection_ ? listener_dispatch::connection : listener_dispatch::request_stream;
+    for (const auto& plan : input.plans()) {
+        if (const auto* dispatch = std::get_if<http_dispatch>(&plan.dispatch_); dispatch && *dispatch == http_dispatch::routes) {
+            throw std::invalid_argument("standalone HTTP services require request_stream dispatch");
+        }
+        if (external && (plan.http3_ || plan.redirect_)) {
+            throw std::invalid_argument("an externally accepted service cannot serve HTTP/3 or redirect");
         }
     }
     auto loaded = input.load();
     for (auto& entry : loaded) {
         auto& definition = entry.definition_;
-        if (listener_uses_routes(definition)) {
-            throw std::invalid_argument("HTTP server requires request_stream or connection dispatch");
-        }
-        if (external && (definition.http3_ || definition.inherited_sockets_ || std::holds_alternative<http_server_listener_definition::redirect_http_to_https>(definition.transport_))) {
-            throw std::invalid_argument("an externally accepted service cannot own a listener or redirect");
+        if (external && definition.inherited_sockets_) {
+            throw std::invalid_argument("an externally accepted service cannot inherit listening sockets");
         }
         validate_run_listener(definition, validation, origin);
         entry.external_ = external;
@@ -162,7 +159,7 @@ void http_server_group_state::stage(listen_config_source source, listener_stage 
             return reason;
         }
         if (startup_requested_) {
-            return operation == listener_stage::replace ? "set_listeners() is only available before HTTP server group startup" : "listen() is only available before HTTP server group startup";
+            return operation == listener_stage::replace ? "set_listeners() is only available before HTTP server group startup" : "append_listener() is only available before HTTP server group startup";
         }
         return nullptr;
     };
@@ -173,7 +170,7 @@ void http_server_group_state::stage(listen_config_source source, listener_stage 
             .loaded_ = nullptr,
             .owns_socket_ = owns_socket,
             .check_stageable_ = check_stageable,
-            .resolve_application_dispatch_ = false,
+            .default_dispatch_ = http_dispatch::request_stream,
         },
         source, operation);
 }
@@ -182,7 +179,7 @@ owned_listen_configs http_server_group_state::own_listener_configs(listen_config
     const auto owns_socket = [this](native_socket socket) noexcept {
         return owns_staged_listener_socket(socket);
     };
-    return detail::own_listener_configs(config_mutex_, source, owns_socket);
+    return detail::own_listener_configs(config_mutex_, source, owns_socket, http_dispatch::request_stream);
 }
 
 void http_server_group_state::clear_staged() {
@@ -199,7 +196,7 @@ void http_server_group_state::clear_staged() {
         }
     }
     if (rejected_started) {
-        throw std::logic_error("listen() is only available before HTTP server group startup");
+        throw std::logic_error("clear_listeners() is only available before HTTP server group startup");
     }
 }
 

@@ -19,16 +19,16 @@ public:
     RUVIA_CONNECT("operation.test:443", echo_tunnel, {});
     RUVIA_ROUTES_END
 
-    ruvia::task<void> stalled_body(ruvia::context& context) {
+    ruvia::task<void> stalled_body(ruvia::stream_context& context) {
         return handle_stalled_body(context);
     }
-    ruvia::task<ruvia::http_response> held_upload(ruvia::context& context) {
+    ruvia::task<ruvia::http_response> held_upload(ruvia::buffered_context& context) {
         return handle_held_upload(context);
     }
-    ruvia::task<ruvia::http_response> echo_upload(ruvia::context& context) {
+    ruvia::task<ruvia::http_response> echo_upload(ruvia::buffered_context& context) {
         return handle_echo_upload(context);
     }
-    ruvia::task<ruvia::http_response> late_head(ruvia::context& context) {
+    ruvia::task<ruvia::http_response> late_head(ruvia::buffered_context& context) {
         return handle_late_head(context);
     }
     ruvia::task<void> echo_tunnel(ruvia::upgraded_context& context, ruvia::http_tunnel& tunnel) {

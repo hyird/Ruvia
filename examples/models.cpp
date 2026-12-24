@@ -63,18 +63,18 @@ public:
     RUVIA_ROUTES_END
 
 private:
-    ruvia::task<ruvia::http_response> config(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> config(ruvia::buffered_context& c) {
         model_config value;
         constexpr std::array<std::byte, 4> bytes_value{std::byte{0}, std::byte{1}, std::byte{2}, std::byte{255}};
         value.set<"payload">(ruvia::byte_view(bytes_value));
         co_return c.json(value);
     }
 
-    ruvia::task<ruvia::http_response> patch_profile(ruvia::context& c, const profile_changes& patch) {
+    ruvia::task<ruvia::http_response> patch_profile(ruvia::buffered_context& c, const profile_changes& patch) {
         co_return c.json(patch);
     }
 
-    ruvia::task<ruvia::http_response> register_user(ruvia::context& c, const register_request& request) {
+    ruvia::task<ruvia::http_response> register_user(ruvia::buffered_context& c, const register_request& request) {
         register_response response;
         response.set<"username">(request.get<"username">().view());
         response.set<"role_count">(static_cast<std::uint32_t>(request.get<"roles">().size()));
@@ -83,7 +83,7 @@ private:
         co_return c.json(response, {.status_ = ruvia::http_status::created});
     }
 
-    ruvia::task<ruvia::http_response> feedback(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> feedback(ruvia::buffered_context& c) {
         auto reply = [&](std::string_view kind, const contact_form& f) {
             std::string body(kind);
             body.append(" feedback from ").append(f.get<"name">() ? f.get<"name">()->view() : "anonymous").push_back('\n');
@@ -102,11 +102,11 @@ private:
         co_return c.text("no feedback body\n");
     }
 
-    ruvia::task<ruvia::http_response> contact(ruvia::context& c, const contact_form& f) {
+    ruvia::task<ruvia::http_response> contact(ruvia::buffered_context& c, const contact_form& f) {
         co_return c.text(f.get<"name">() ? f.get<"name">()->view() : "anonymous");
     }
 
-    ruvia::task<ruvia::http_response> search(ruvia::context& c, const search_query& q) {
+    ruvia::task<ruvia::http_response> search(ruvia::buffered_context& c, const search_query& q) {
         std::string body("search=");
         body.append(q.get<"q">().view());
         if (const auto page = q.get<"page">()) {
@@ -117,20 +117,20 @@ private:
         co_return c.text(std::move(body));
     }
 
-    ruvia::task<ruvia::http_response> category_tree(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> category_tree(ruvia::buffered_context& c) {
         category root;
         root.set<"name">("root");
         root.ensure<"children">().emplace_back().set<"name">("leaf");
         co_return c.json(root);
     }
 
-    ruvia::task<ruvia::http_response> category_by_id(ruvia::context& c, const category_params& p) {
+    ruvia::task<ruvia::http_response> category_by_id(ruvia::buffered_context& c, const category_params& p) {
         co_return c.text(p.get<"id">().view());
     }
-    ruvia::task<ruvia::http_response> headers(ruvia::context& c, const request_headers& h) {
+    ruvia::task<ruvia::http_response> headers(ruvia::buffered_context& c, const request_headers& h) {
         co_return c.text(h.get<"request_id">().view());
     }
-    ruvia::task<ruvia::http_response> cookies(ruvia::context& c, const preferences_cookie& p) {
+    ruvia::task<ruvia::http_response> cookies(ruvia::buffered_context& c, const preferences_cookie& p) {
         co_return c.text(p.get<"theme">().view());
     }
 };
@@ -215,7 +215,7 @@ int main(int argc, char** argv) {
             return run_offline_demo();
         }
         if (argc == 2 && std::string_view(argv[1]) == "--serve") {
-            ruvia::app().append_listener({.address_ = "127.0.0.1", .http_ = 8081}).set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).run();
+            ruvia::app().append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = 8081}}).set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).run();
             return 0;
         }
         throw std::invalid_argument("usage: ruvia_example_models [--serve]");

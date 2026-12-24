@@ -2,7 +2,7 @@
 
 `ruvia-core`（CMake target `ruvia::core`）是 Ruvia 的独立运行时底座：惰性协程任务、Worker 事件循环、有界投递、停止令牌、超时与定时器、槽位租约、阻塞卸载池与失败上报。它不含 HTTP、TLS、Web 或数据后端语义，可脱离 `ruvia::http` 与 `ruvia::web` 单独使用。
 
-本手册以 `ruvia-core/CMakeLists.txt` 中 `ruvia_install_public_headers(core ...)` 的安装集合为唯一范围，逐头列出全部非 `detail` 公开 API。所有符号位于 `namespace ruvia`；`ruvia::detail` 中的符号不是公开契约，即使出现在安装头中。跨四库共享的公开边界、信任边界单次校验、取值命名、移动后状态与四级错误分流见 [全局公开 API 契约规范](api-contract.md)，本手册仅维护 `ruvia::core` 特有的运行模型与逐头契约。
+本手册以 `ruvia-core/src/sources.cmake` 中 `PUBLIC_HEADERS` 的安装集合为唯一范围，逐头列出全部非 `detail` 公开 API。所有符号位于 `namespace ruvia`；`ruvia::detail` 中的符号不是公开契约，即使出现在安装头中。跨四库共享的公开边界、信任边界单次校验、取值命名、移动后状态与四级错误分流见 [全局公开 API 契约规范](api-contract.md)，本手册仅维护 `ruvia::core` 特有的运行模型与逐头契约。
 
 ## 目录
 

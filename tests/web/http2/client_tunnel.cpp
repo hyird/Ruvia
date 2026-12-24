@@ -121,7 +121,7 @@ public:
         co_await tunnel.write(rejected == 3 ? std::string_view("rejected") : std::string_view("accepted"));
         co_await tunnel.finish();
     }
-    ruvia::task<ruvia::http_response> sibling(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> sibling(ruvia::buffered_context& c) {
         co_return c.text("sibling");
     }
 };
@@ -480,7 +480,7 @@ TEST(Ruvia, http2_tunnel_held_read_views_count_against_inbound_budgets) {
                 {.connection_scan_interval_ = 5ms,
                     .max_inbound_buffer_bytes_per_worker_ = worker_budget ? budget : 1024 * 1024,
                     .max_inbound_buffer_bytes_per_connection_ = worker_budget ? 1024 * 1024 : budget});
-            server.append_listener({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
+            server.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port(), .dispatch_ = ruvia::http_dispatch::request_stream}});
             const std::string url = "http://127.0.0.1:" + std::to_string(port.endpoint().port());
             ruvia::http_client client(loop, {.base_url_ = url, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = 5s, .versions_ = {.http1_ = false}});
             std::vector<ruvia::http_client_tunnel> tunnels;

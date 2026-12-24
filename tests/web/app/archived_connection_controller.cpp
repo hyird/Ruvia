@@ -12,7 +12,7 @@ class connection_controller final {
     RUVIA_GET("/connection", connection);
     RUVIA_ROUTES_END
 
-    ruvia::task<ruvia::http_response> connection(ruvia::context& context) {
+    ruvia::task<ruvia::http_response> connection(ruvia::buffered_context& context) {
         const auto info = context.connection();
         std::string result = info.client().address().to_string();
         result += info.via_trusted_proxy() ? ":proxy" : ":direct";

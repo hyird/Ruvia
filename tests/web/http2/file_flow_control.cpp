@@ -73,29 +73,29 @@ class file_routes final {
     RUVIA_GET("/http2-empty-mutated", mutated_empty);
     RUVIA_ROUTES_END
 
-    ruvia::task<ruvia::http_response> file(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> file(ruvia::buffered_context& c) {
         auto r = co_await c.file({.path_ = file_path()});
         r.header("x-file-backed", r.file_body() ? "yes" : "no");
         co_return r;
     }
-    ruvia::task<ruvia::http_response> mutated_file(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> mutated_file(ruvia::buffered_context& c) {
         const auto p = mutated_file_path(c.request().param("name").value_or(""));
         co_return co_await c.file({.path_ = p});
     }
-    ruvia::task<ruvia::http_response> mutated_empty(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> mutated_empty(ruvia::buffered_context& c) {
         const auto path = empty_directory() / "body.bin";
         std::ofstream(path, std::ios::binary | std::ios::trunc);
         auto r = co_await c.file({.path_ = path});
         std::ofstream(path, std::ios::binary | std::ios::trunc) << "changed";
         co_return r;
     }
-    ruvia::task<ruvia::http_response> indexed_empty(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> indexed_empty(ruvia::buffered_context& c) {
         co_return co_await c.static_file(*empty_root, {.relative_path_ = "body.bin"});
     }
-    ruvia::task<ruvia::http_response> ok_text(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> ok_text(ruvia::buffered_context& c) {
         co_return c.text("alive");
     }
-    ruvia::task<ruvia::http_response> buffered(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> buffered(ruvia::buffered_context& c) {
         co_return c.text(buffered_body);
     }
 };

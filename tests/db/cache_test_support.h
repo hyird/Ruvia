@@ -32,12 +32,12 @@ inline constexpr std::string_view cache_id = "item";
 inline constexpr std::chrono::milliseconds cache_lifetime = std::chrono::minutes(1);
 
 inline ruvia::task<std::string> read_one(const ruvia::db_executor& ex) {
-    const auto row = co_await ex.repository<record>().query_builder().cache({.id_ = cache_id, .duration_ = cache_lifetime}).get_first();
+    const auto row = co_await ex.with_cache({.id_ = cache_id, .duration_ = cache_lifetime}).repository<record>().query_builder().get_first();
     co_return row ? std::string(std::string_view(row->get<"v">())) : std::string("missing");
 }
 
 inline ruvia::task<std::vector<std::string>> read_many(const ruvia::db_executor& ex, std::string_view id = cache_id) {
-    const auto rows = co_await ex.repository<record>().query_builder().cache({.id_ = id, .duration_ = cache_lifetime}).get_many();
+    const auto rows = co_await ex.with_cache({.id_ = id, .duration_ = cache_lifetime}).repository<record>().query_builder().get_many();
     std::vector<std::string> values;
     for (const auto& row : rows) {
         values.emplace_back(std::string_view(row.get<"v">()));
@@ -46,8 +46,8 @@ inline ruvia::task<std::vector<std::string>> read_many(const ruvia::db_executor&
 }
 
 inline ruvia::task<std::string> read_sql_cached(const ruvia::db_executor& ex, std::string_view param) {
-    auto q = ex.repository<record>().query_builder();
-    q.where(record::column<"v">() == param).cache({.duration_ = cache_lifetime});
+    auto q = ex.with_cache({.duration_ = cache_lifetime}).repository<record>().query_builder();
+    q.where(record::column<"v">() == param);
     const auto row = co_await q.get_first();
     co_return row ? std::string(std::string_view(row->get<"v">())) : std::string("missing");
 }

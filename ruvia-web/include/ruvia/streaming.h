@@ -1,11 +1,8 @@
 #pragma once
 
-#include <concepts>
 #include <cstddef>
-#include <cstdint>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <string_view>
 #include <utility>
 #include <variant>
@@ -16,21 +13,20 @@
 #include "ruvia/http_header.h"
 #include "ruvia/http_multipart.h"
 #include "ruvia/http_server_sent_events.h"
-#include "ruvia/middleware.h"
-#include "ruvia/operation_abort.h"
+#include "ruvia/operation_options.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/worker_ref.h"
+#include "ruvia/worker_timer.h"
 
 namespace ruvia {
 
-class context;
 class http_client_request_body_writer;
 
 namespace detail {
-class http_field_snapshot;
+class response_stream_channel;
 struct streaming_access;
 }  // namespace detail
 
@@ -81,161 +77,96 @@ private:
     ::ruvia::capability_scope operation_scope_;
 };
 
-// 提交成功后只有这两种正常结果：可生产正文，或整个响应已完成。
-enum class stream_commit_result : std::uint8_t { body,
-    completed };
+namespace detail {
 
-class response_stream_writer final {
+// 仅句柄移动；操作绑定到地址稳定的请求通道，不借用发起操作的句柄。
+class response_stream_handle final {
 public:
-    response_stream_writer(const response_stream_writer&) = delete;
-    response_stream_writer& operator=(const response_stream_writer&) = delete;
+    explicit response_stream_handle(response_stream_channel& channel);
+    response_stream_handle(response_stream_handle&& other) noexcept;
+    response_stream_handle& operator=(response_stream_handle&&) = delete;
+    response_stream_handle(const response_stream_handle&) = delete;
+    response_stream_handle& operator=(const response_stream_handle&) = delete;
 
-    /// 显式提交响应头（包含 session 持久化）；成功返回 body 才可生产正文。
-    /// HEAD、304 返回 completed，属于正常完成，不设置 aborted 或取消 token。
-    /// HTTP/1 非空定长响应的头随首次正文写出；其他分帧在 commit 时写出。
-    /// commit/write/writeln/end 共用线性输出通道，并发启动抛 logic_error。
-    /// 重复 commit 抛 logic_error；提交前失败仍可由框架替换为缓冲错误响应。
-    /// 输出操作的 `operation` 超时或停止中止本请求流（HTTP/2、HTTP/3 重置流，
-    /// HTTP/1 关闭连接；已写出部分无法撤回）并抛 system_error（timed_out /
-    /// operation_canceled）；启动前已停止则不发出任何字节。非正超时抛
-    /// invalid_argument；服务器写超时继续生效。
-    [[nodiscard]] task<stream_commit_result> commit(operation_options operation = {}) &;
-
-    /// 只在 commit 返回 body 后写正文；提交前、完成后调用均抛 logic_error。
-    /// 调用返回前取得所有权：借用字节复制，std::string 右值直接移入输出通道，
-    /// 临时正文可安全跨挂起。
-    /// 输出缓冲及写超时作用域保留至传输操作完成。
-    [[nodiscard]] task<void> write(outbound_bytes chunk, operation_options operation = {}) &;
-
-    [[nodiscard]] task<void> writeln(outbound_bytes chunk, operation_options operation = {}) &;
-
-    /// 仅在正文阶段挂起生产者；正常超时返回 elapsed，context::stop_token()
-    /// 或 `stop` 取消（含客户端断开）返回 cancelled（宿主停机返回 worker_stopping），
-    /// 与 sleep_for 相同：duration 是睡眠目标而非操作时限，故不接受 operation_options。
-    /// 提交前或响应完成后调用抛 logic_error；HTTP/2 对端终止仍作为传输错误报告。
-    [[nodiscard]] task<sleep_status> sleep(timeout_duration duration, stop_token stop = {}) &;
-
-    /// 仅报告已观察到的真实失败或取消；正常完成不等于 aborted。
-    /// 观察写失败与读侧终止（HTTP/1 请求体完整消费后的 FIN/RST，HTTP/2 流终止）。
-    /// false 不保证对端仍连接。
-    [[nodiscard]] bool aborted() const noexcept {
-        return aborted_(target_);
+    [[nodiscard]] response_stream_channel& channel() const;
+    [[nodiscard]] bool aborted() const noexcept;
+    void consume() noexcept {
+        channel_ = nullptr;
     }
-    [[nodiscard]] bool committed() const noexcept {
-        return committed_(target_);
-    }
-
-    /// 正常结束正文并可附 Trailer；未提交时可用于提交一个空响应。
-    /// 调用返回前检查 Trailer 的字段数和字节预算，超限抛 std::invalid_argument，
-    /// 否则复制 Trailer。HTTP/1.0 等无法承载的可选 Trailer 会被省略；
-    /// 禁止 Trailer 的状态在未发送头之前拒绝非空部分。
-    /// 已正常完成后空 finish() 幂等，预算内的非空 Trailer 抛 logic_error。
-    /// 生产正文仍必须先显式 commit() 并检查结果。
-    [[nodiscard]] task<void> finish(argument_list<http_header_view> trailers = {}, operation_options operation = {}) &;
 
 private:
-    friend struct detail::streaming_access;
-
-    using commit_type = task<stream_commit_result> (*)(void*);
-    using write_type = task<void> (*)(void*, std::string_view);
-    using end_type = task<void> (*)(void*, detail::http_field_snapshot&&);
-    using sleep_type = task<sleep_status> (*)(void*, timeout_duration, const stop_token&);
-    using bind_context_type = void (*)(void*, context*);
-    using release_context_type = void (*)(void*) noexcept;
-    using committed_type = bool (*)(void*) noexcept;
-    using aborted_type = bool (*)(void*) noexcept;
-
-    // `interrupts` is the sink's; it routes stop requests to output operations.
-    response_stream_writer(const worker_ref& worker_value, void* target, operation_abort_source& interrupts, commit_type commit, write_type write, end_type end, sleep_type sleep, bind_context_type bind_context, release_context_type release_context, committed_type committed, aborted_type aborted) noexcept :
-        target_(target),
-        interrupts_(&interrupts),
-        commit_(commit),
-        write_(write),
-        end_(end),
-        sleep_(sleep),
-        bind_context_(bind_context),
-        release_context_(release_context),
-        committed_(committed),
-        aborted_(aborted),
-        worker_(&worker_value),
-        operation_scope_(worker_value) {}
-
-    // The context's stop token travels with the binding so sleep() observes
-    // worker shutdown, the client leaving, and explicit subrequest cancellation.
-    // An interrupted output operation resets the request through the context.
-    void bind_context(context& context_value, stop_token stop_token_value) {
-        stop_token_ = std::move(stop_token_value);
-        bind_context_(target_, &context_value);
-        context_ = &context_value;
-    }
-
-    void release_context() noexcept {
-        operation_scope_.close();
-        release_context_(target_);
-        context_ = nullptr;
-    }
-
-    void require_active() const {
-        if (!operation_scope_.active()) {
-            throw std::logic_error("response stream lifetime has expired");
-        }
-    }
-    void require_output() const;
-
-    void* target_;
-    operation_abort_source* interrupts_;
-    commit_type commit_;
-    write_type write_;
-    end_type end_;
-    sleep_type sleep_;
-    bind_context_type bind_context_;
-    release_context_type release_context_;
-    committed_type committed_;
-    aborted_type aborted_;
-    stop_token stop_token_;
-    const worker_ref* worker_{nullptr};
-    context* context_{nullptr};
-    bool output_active_{false};
-    ::ruvia::capability_scope operation_scope_;
-
-    friend class sse_writer;
+    response_stream_channel* channel_;
+    capability_registration<&response_stream_handle::consume> registration_;
 };
 
-// A copyable handle to the context's response stream; operations borrow that
-// stream, not this handle.
-class sse_writer final {
+}  // namespace detail
+
+// 只有 commit 成功且协议允许正文时才产生写入器。写入共用一条线性通道；
+// 冷任务可以共存，重叠启动抛 logic_error。移后、已消费或请求结束的句柄失效。
+class response_stream_writer final {
 public:
-    sse_writer(const sse_writer& other) noexcept;
-    sse_writer& operator=(const sse_writer&) = delete;
-    sse_writer(sse_writer&& other) noexcept;
-    sse_writer& operator=(sse_writer&&) = delete;
+    /// 调用返回前拥有化正文；借用字节复制，std::string 右值直接移入输出通道。
+    [[nodiscard]] task<void> write(outbound_bytes chunk, operation_options operation = {}) &;
+    [[nodiscard]] task<void> writeln(outbound_bytes chunk, operation_options operation = {}) &;
 
-    /// 与 response_stream_writer 相同；completed 时停止事件生产，不伪造取消。
-    [[nodiscard]] task<stream_commit_result> commit(operation_options operation = {}) &;
-    [[nodiscard]] task<void> write(const sse_message& message, operation_options operation = {}) &;
-
+    /// 与请求取消令牌联动。duration 是睡眠目标，不是操作时限。
     [[nodiscard]] task<sleep_status> sleep(timeout_duration duration, stop_token stop = {}) &;
+    /// 句柄已失效或已观察到实际失败/取消；false 不保证对端仍连接。
+    [[nodiscard]] bool aborted() const noexcept;
 
-    [[nodiscard]] bool aborted() const noexcept {
-        return writer_ == nullptr || writer_->aborted();
-    }
-    [[nodiscard]] bool committed() const noexcept {
-        return writer_ != nullptr && writer_->committed();
-    }
-
-    [[nodiscard]] task<void> finish(argument_list<http_header_view> trailers = {}, operation_options operation = {}) &;
+    /// 返回冷任务前校验预算并拥有化 Trailer，成功返回即消费写入能力。
+    /// HTTP/1.0 等分帧无法承载的可选 Trailer 会被省略。
+    [[nodiscard]] task<void> finish(argument_list<http_header_view> trailers = {}, operation_options operation = {}) &&;
 
 private:
-    // request_exchange::stream_sse() is the only constructor of a first handle.
+    friend class detail::response_stream_channel;
+    friend struct detail::streaming_access;
+    friend class sse_writer;
+    explicit response_stream_writer(detail::response_stream_channel& channel);
+    detail::response_stream_handle handle_;
+};
+
+class sse_writer final {
+public:
+    [[nodiscard]] task<void> write(const sse_message& message, operation_options operation = {}) &;
+    [[nodiscard]] task<sleep_status> sleep(timeout_duration duration, stop_token stop = {}) &;
+    [[nodiscard]] bool aborted() const noexcept;
+    [[nodiscard]] task<void> finish(argument_list<http_header_view> trailers = {}, operation_options operation = {}) &&;
+
+private:
+    friend class detail::response_stream_channel;
+    explicit sse_writer(detail::response_stream_channel& channel);
+    response_stream_writer writer_;
+};
+
+class response_stream_head final {
+public:
+    /// 提交响应头和 session。HEAD、304 等正常完成返回 nullopt，不取消请求。
+    /// HTTP/1 非空定长头随首次正文写出；其他分帧在 commit 时写出。
+    /// 提交前失败仍可替换为缓冲错误响应。输出操作超时或停止中止本请求流，
+    /// 抛 system_error；启动前已停止则不发出字节。非正超时抛 invalid_argument。
+    [[nodiscard]] task<std::optional<response_stream_writer>> commit(operation_options operation = {}) &&;
+    /// 不生产正文，直接提交并结束响应。
+    [[nodiscard]] task<void> finish(argument_list<http_header_view> trailers = {}, operation_options operation = {}) &&;
+
+private:
     template <typename host_type>
     friend class request_exchange;
+    friend class sse_head;
+    explicit response_stream_head(detail::response_stream_channel& channel);
+    detail::response_stream_handle handle_;
+};
 
-    explicit sse_writer(response_stream_writer& writer) noexcept;
-    [[nodiscard]] response_stream_writer& writer() const;
-    void expire_capability() noexcept;
+class sse_head final {
+public:
+    [[nodiscard]] task<std::optional<sse_writer>> commit(operation_options operation = {}) &&;
+    [[nodiscard]] task<void> finish(argument_list<http_header_view> trailers = {}, operation_options operation = {}) &&;
 
-    response_stream_writer* writer_;
-    ::ruvia::capability_registration<&sse_writer::expire_capability> registration_;
+private:
+    template <typename host_type>
+    friend class request_exchange;
+    explicit sse_head(detail::response_stream_channel& channel);
+    response_stream_head head_;
 };
 
 class multipart_reader final {

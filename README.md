@@ -53,14 +53,14 @@ public:
     RUVIA_ROUTES_END
 
 private:
-    ruvia::task<ruvia::http_response> hello(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> hello(ruvia::buffered_context& c) {
         co_return c.text(ruvia::static_text("hello from ruvia\n"));
     }
 };
 
 int main() {
     ruvia::app()
-        .append_listener({.address_ = "127.0.0.1", .http_ = 8080})
+        .append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = 8080}})
         .run();
 }
 ```

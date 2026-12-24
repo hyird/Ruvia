@@ -5,6 +5,7 @@
 #include <concepts>
 #include <span>
 #include <string_view>
+#include <utility>
 
 #include "ruvia/db_entity.h"
 #include "ruvia/db_expr.h"
@@ -42,20 +43,20 @@ void pg_qb_combine(db_query_builder_core& core, pg_set_operation operation, cons
 
 void pg_wb_source_table(db_write_builder_core& core, bool is_delete, std::string_view table, std::string_view alias);
 void pg_wb_source_builder(db_write_builder_core& core, bool is_delete, const db_query_builder_core& source, std::string_view alias);
-void pg_wb_on_conflict(db_write_builder_core& core, const pg_conflict_options& options);
+void pg_wb_on_conflict(db_write_builder_core& core, pg_conflict_options&& options);
 
 }  // namespace detail
 
 // Lightweight non-owning PostgreSQL adapter over an ORM read query builder.
-template <typename entity_type>
+template <typename entity_type, typename executor_type = db_executor>
 class pg_query_builder final {
 public:
-    explicit pg_query_builder(db_query_builder<entity_type>& builder RUVIA_LIFETIMEBOUND) noexcept :
+    explicit pg_query_builder(db_query_builder<entity_type, executor_type>& builder RUVIA_LIFETIMEBOUND) noexcept :
         builder_(&builder) {}
-    pg_query_builder(db_query_builder<entity_type>&&) = delete;
-    pg_query_builder(const db_query_builder<entity_type>&&) = delete;
+    pg_query_builder(db_query_builder<entity_type, executor_type>&&) = delete;
+    pg_query_builder(const db_query_builder<entity_type, executor_type>&&) = delete;
 
-    [[nodiscard]] db_query_builder<entity_type>& builder() const noexcept {
+    [[nodiscard]] db_query_builder<entity_type, executor_type>& builder() const noexcept {
         return *builder_;
     }
 
@@ -83,8 +84,8 @@ public:
         detail::pg_join_using(builder_->core_.raw_query(), type, joined_type::table_name(), alias, using_columns.span());
         return *this;
     }
-    template <typename source>
-    pg_query_builder join(pg_join_type type, const db_query_builder<source>& source_value, std::string_view alias, const db_predicate& on = {}, const pg_source_options& options = {}) const {
+    template <typename source, typename source_executor>
+    pg_query_builder join(pg_join_type type, const db_query_builder<source, source_executor>& source_value, std::string_view alias, const db_predicate& on = {}, const pg_source_options& options = {}) const {
         detail::pg_join_builder(target(), type, source_value.core_, alias, on, options);
         return *this;
     }
@@ -122,8 +123,8 @@ public:
         detail::pg_with_values(builder_->core_.raw_query(), name, values, materialization);
         return *this;
     }
-    template <typename source>
-    pg_query_builder combine(pg_set_operation operation, const db_query_builder<source>& source_value) const {
+    template <typename source, typename source_executor>
+    pg_query_builder combine(pg_set_operation operation, const db_query_builder<source, source_executor>& source_value) const {
         detail::pg_qb_combine(builder_->core_, operation, source_value.core_);
         return *this;
     }
@@ -132,7 +133,7 @@ private:
     [[nodiscard]] detail::pg_builder_target target() const noexcept {
         return {builder_->core_.raw_query(), builder_->core_.meta().table_name_, builder_->core_.alias()};
     }
-    db_query_builder<entity_type>* builder_;
+    db_query_builder<entity_type, executor_type>* builder_;
 };
 
 // Lightweight non-owning PostgreSQL adapter over an ORM write query builder.
@@ -154,8 +155,8 @@ public:
         detail::pg_wb_source_table(builder_->core_, false, source::table_name(), alias);
         return *this;
     }
-    template <typename source>
-    pg_write_query_builder update_from(const db_query_builder<source>& source_value, std::string_view alias) const {
+    template <typename source, typename source_executor>
+    pg_write_query_builder update_from(const db_query_builder<source, source_executor>& source_value, std::string_view alias) const {
         detail::pg_wb_source_builder(builder_->core_, false, source_value.core_, alias);
         return *this;
     }
@@ -169,8 +170,8 @@ public:
         detail::pg_wb_source_table(builder_->core_, true, source::table_name(), alias);
         return *this;
     }
-    template <typename source>
-    pg_write_query_builder delete_using(const db_query_builder<source>& source_value, std::string_view alias) const {
+    template <typename source, typename source_executor>
+    pg_write_query_builder delete_using(const db_query_builder<source, source_executor>& source_value, std::string_view alias) const {
         detail::pg_wb_source_builder(builder_->core_, true, source_value.core_, alias);
         return *this;
     }
@@ -184,8 +185,8 @@ public:
         detail::pg_join_table(target(), type, joined_type::table_name(), alias, on);
         return *this;
     }
-    template <typename source>
-    pg_write_query_builder join(pg_join_type type, const db_query_builder<source>& source_value, std::string_view alias, const db_predicate& on = {}, const pg_source_options& options = {}) const {
+    template <typename source, typename source_executor>
+    pg_write_query_builder join(pg_join_type type, const db_query_builder<source, source_executor>& source_value, std::string_view alias, const db_predicate& on = {}, const pg_source_options& options = {}) const {
         detail::pg_join_builder(target(), type, source_value.core_, alias, on, options);
         return *this;
     }
@@ -204,8 +205,8 @@ public:
         detail::pg_join_function(target(), type, function, alias, on, options);
         return *this;
     }
-    pg_write_query_builder on_conflict(const pg_conflict_options& options) const {
-        detail::pg_wb_on_conflict(builder_->core_, options);
+    pg_write_query_builder on_conflict(pg_conflict_options options) const {
+        detail::pg_wb_on_conflict(builder_->core_, std::move(options));
         return *this;
     }
     template <typename source_type>

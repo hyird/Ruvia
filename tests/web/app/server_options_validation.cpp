@@ -1,5 +1,6 @@
 #include <array>
 #include <chrono>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -12,6 +13,7 @@
 #include <system_error>
 #include <thread>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <asio.hpp>
@@ -36,6 +38,36 @@
 #include "ruvia/request_stream.h"
 #include "ruvia/streaming.h"
 #include "ruvia/tls_certificate_store.h"
+
+namespace listener_contract {
+
+using namespace ruvia;
+
+template <typename service>
+concept redirects = requires(service& value) { value.auto_https_redirect_ = true; };
+template <typename service>
+concept custom_alpn = requires(service& value) { value.alpn_ = {"echo/1"}; };
+template <typename service>
+concept http_dispatchable = requires(service& value) { value.dispatch_ = http_dispatch::request_stream; };
+template <typename service, typename transport>
+concept accepts_transport = requires(service& value, transport option) { value.transport_ = option; };
+template <typename service>
+concept accepts_tls = requires(service& value, tls_config tls) { value.tls_ = std::move(tls); };
+template <typename service>
+concept allows_proxy_flag = requires(service& value) { value.proxy_protocol_ = true; };
+
+static_assert(std::constructible_from<listener_service, http_service> && std::constructible_from<listener_service, https_service> && std::constructible_from<listener_service, mixed_http_service> && std::constructible_from<listener_service, connection_service>);
+static_assert(redirects<mixed_http_service> && !redirects<http_service> && !redirects<https_service> && !redirects<connection_service> && !redirects<connection_tls>);
+static_assert(custom_alpn<connection_tls> && !custom_alpn<tls_config> && !custom_alpn<connection_service> && !custom_alpn<https_service> && !custom_alpn<http_service>);
+static_assert(http_dispatchable<http_service> && http_dispatchable<https_service> && !http_dispatchable<connection_service>);
+static_assert(accepts_tls<https_service> && !accepts_tls<http_service> && !accepts_tls<listen_config>);
+static_assert(accepts_transport<https_service, proxy_protocol> && !allows_proxy_flag<https_service> && !allows_proxy_flag<mixed_http_service> && !allows_proxy_flag<listen_config>);
+#if defined(RUVIA_ENABLE_HTTP3)
+static_assert(accepts_transport<https_service, http3_service> && !accepts_transport<http_service, http3_service> && !accepts_transport<connection_service, http3_service> && !accepts_transport<connection_tls, http3_service>);
+static_assert(!std::constructible_from<listener_service, http3_service> && !allows_proxy_flag<http3_service> && !accepts_transport<proxy_protocol, http3_service>);
+#endif
+
+}  // namespace listener_contract
 
 namespace server_options_callback_tests {
 
@@ -151,8 +183,8 @@ TEST(Ruvia, application_callbacks_and_hooks_retire_outside_lock_own_state_and_re
 
     app.clear_listeners();
     EXPECT_THROW(app.set_listeners(std::initializer_list<ruvia::listen_config>{}), std::invalid_argument);
-    EXPECT_THROW(app.set_listeners({{.address_ = "127.0.0.1", .http_ = 8080}, {.address_ = "127.0.0.1", .http_ = 8080}}), std::invalid_argument);
-    app.set_listeners({{.address_ = "127.0.0.1", .http_ = 8080}, {.address_ = "127.0.0.1", .http_ = 8081}}).clear_listeners();
+    EXPECT_THROW(app.set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = 8080}}, {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = 8080}}}), std::invalid_argument);
+    app.set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = 8080}}, {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = 8081}}}).clear_listeners();
     EXPECT_THROW(app.add_start_hook(ruvia::app_hook{}), std::invalid_argument);
     EXPECT_THROW(app.add_stop_hook(ruvia::app_hook{}), std::invalid_argument);
     EXPECT_THROW(app.on_error(ruvia::http_error_handler{nullptr}), std::invalid_argument);
@@ -173,16 +205,21 @@ TEST(Ruvia, listener_and_tls_config_validation_matrix) {
         EXPECT_THROW(app.append_listener(std::move(cfg)), std::invalid_argument);
     };
     const auto reject_tls = [&](ruvia::tls_config tls) {
-        reject_listen({.address_ = "127.0.0.1", .https_ = 8443, .tls_ = std::move(tls)});
+        reject_listen({.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = 8443, .tls_ = std::move(tls)}});
     };
 
     const std::string bad_addr("127.0.0.1\0bad", 13);
     for (auto cfg : std::initializer_list<ruvia::listen_config>{
-             {}, {.address_ = {}, .http_ = 8080}, {.address_ = "localhost", .http_ = 8080}, {.address_ = bad_addr, .http_ = 8080}, {.address_ = "127.0.0.1", .http_ = 0},
-             {.address_ = "127.0.0.1", .http_ = 8080, .https_ = 8080}, {.address_ = "127.0.0.1", .http_ = 8080, .auto_https_redirect_ = true}, {.address_ = "127.0.0.1", .https_ = 8443},
-             {.address_ = "127.0.0.1", .http_ = 8080, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = primary}}},
-             {.address_ = "127.0.0.1", .http_ = 8080, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_pem_ = "pem", .private_key_pem_ = "pem"}}}},
-             {.address_ = "127.0.0.1", .http_ = 8080, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.local_addresses_ = {{.address_ = "127.0.0.2", .identity_ = primary}}}}}
+             {.address_ = {}, .service_ = ruvia::http_service{.port_ = 8080}},
+             {.address_ = "localhost", .service_ = ruvia::http_service{.port_ = 8080}},
+             {.address_ = bad_addr, .service_ = ruvia::http_service{.port_ = 8080}},
+             {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = 0}},
+             {.service_ = ruvia::https_service{.port_ = 8443}},
+             {.service_ = ruvia::mixed_http_service{.http_port_ = 0, .https_ = {.port_ = 8443, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = primary}}}}},
+#if defined(RUVIA_ENABLE_HTTP3)
+             {.service_ = ruvia::https_service{.port_ = 8443, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = primary}}, .transport_ = ruvia::http3_service{.port_ = 0}}},
+             {.service_ = ruvia::https_service{.port_ = 8443, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = primary}}, .transport_ = ruvia::http3_service{.port_ = 8443, .alt_svc_max_age_ = std::chrono::seconds{0}}}},
+#endif
          }) {
         reject_listen(std::move(cfg));
     }
@@ -291,13 +328,13 @@ public:
     RUVIA_ROUTES_END
 
 private:
-    ruvia::task<ruvia::http_response> one(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> one(ruvia::buffered_context& c) {
         co_return c.text("one");
     }
-    ruvia::task<ruvia::http_response> mixed(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> mixed(ruvia::buffered_context& c) {
         co_return c.text("mixed");
     }
-    ruvia::task<ruvia::http_response> echo_body(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> echo_body(ruvia::buffered_context& c) {
         co_return c.response_body(co_await c.read_body_text_view());
     }
 };
@@ -313,7 +350,7 @@ public:
     RUVIA_ROUTES_END
 
 private:
-    ruvia::task<ruvia::http_response> limited(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> limited(ruvia::buffered_context& c) {
         co_return c.text("limited");
     }
 };
@@ -548,14 +585,14 @@ TEST(Ruvia, ocsp_stapling_selects_identity_and_replaces_certificate_status_pairs
     };
     ruvia::http_server_group srv(rt.loops_, [](const ruvia::worker_ref&) {
         return ruvia::http_server_callbacks{.request_stream_ = [](ruvia::request_stream& s) -> ruvia::task<void> {
-            if (co_await s.stream().commit() == ruvia::stream_commit_result::body) {
-                co_await s.stream().write("ocsp");
-                co_await s.stream().finish();
+            if (auto writer = co_await s.stream().commit()) {
+                co_await writer->write("ocsp");
+                co_await std::move(*writer).finish();
             }
         }};
     });
     const auto original = make_cfg(false);
-    srv.append_listener({.address_ = "::", .ipv6_only_ = false, .https_ = port, .tls_ = original, .dispatch_ = ruvia::listener_dispatch::request_stream});
+    srv.append_listener({.address_ = "::", .ipv6_only_ = false, .service_ = ruvia::https_service{.port_ = port, .tls_ = original, .dispatch_ = ruvia::http_dispatch::request_stream}});
     caller.submit(srv.start(caller.worker())).take_value().take_value();
     auto retained = ocsp_connect(io, TLS1_3_VERSION, ep1, nullptr);
     const auto& orig_ids = std::get<ruvia::tls_fixed_identities>(original.identities_);

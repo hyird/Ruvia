@@ -5,12 +5,38 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "sql/query/db_query_internal.h"
 
 namespace ruvia::detail {
 namespace {
+
+template <typename conflict_type, typename visitor_type>
+void visit_conflict_nodes(conflict_type& conflict, visitor_type visit) {
+    const auto target = [&visit](auto& value) {
+        if (auto* columns = std::get_if<db_stored_conflict_columns>(&value)) {
+            visit(columns->index_predicate_);
+        }
+    };
+    if (auto* nothing = std::get_if<db_stored_do_nothing>(&conflict)) {
+        if (*nothing) {
+            target(**nothing);
+        }
+        return;
+    }
+    auto* assignments = std::get_if<db_stored_any_unique_key>(&conflict);
+    if (assignments == nullptr) {
+        auto& update = std::get<db_stored_do_update>(conflict);
+        target(update.target_);
+        visit(update.update_where_);
+        assignments = &update.assignments_;
+    }
+    for (auto& assignment : *assignments) {
+        visit(assignment.expression_);
+    }
+}
 
 [[nodiscard]] std::vector<std::size_t> remap_node_vector(std::span<const std::size_t> source, const reachable_query_graph& graph) {
     std::vector<std::size_t> result;
@@ -82,11 +108,9 @@ reachable_query_graph::reachable_query_graph(const db_query_storage& s, const db
         mark_query(operation.query_);
     }
     if (s.conflict_) {
-        mark_node(s.conflict_->index_predicate_);
-        mark_node(s.conflict_->update_where_);
-        for (const auto& assignment : s.conflict_->assignments_) {
-            mark_node(assignment.expression_);
-        }
+        visit_conflict_nodes(*s.conflict_, [this](std::size_t index) {
+            mark_node(index);
+        });
     }
     for (auto end = s.nodes_.size(); end != 0;) {
         const auto index = --end;
@@ -320,12 +344,7 @@ db_query_storage::db_query_storage(const db_query_storage& source, const db_quer
     rows_(source.rows_),
     limit_(options.include_pagination_ ? source.limit_ : std::nullopt),
     offset_(options.include_pagination_ ? source.offset_ : std::nullopt),
-    lock_(options.include_lock_ ? source.lock_ : std::nullopt),
-    cache_enabled_(options.include_cache_ ? source.cache_enabled_ : std::nullopt),
-    cache_duration_(options.include_cache_ ? source.cache_duration_ : std::nullopt),
-    cache_id_(options.include_cache_ ? source.cache_id_ : std::string{}),
-    cache_tags_(options.include_cache_ ? source.cache_tags_ : std::vector<std::string>{}),
-    cache_shape_(options.include_cache_ ? source.cache_shape_ : db_cache_shape::rows) {
+    lock_(options.include_lock_ ? source.lock_ : std::nullopt) {
     const reachable_query_graph graph(source, options);
 
     graph.reserve(*this);
@@ -387,18 +406,10 @@ db_query_storage::db_query_storage(const db_query_storage& source, const db_quer
         joins_.push_back(std::move(copy_join));
     }
     if (source.conflict_) {
-        db_stored_conflict copy_conflict;
-        copy_conflict.columns_ = source.conflict_->columns_;
-        copy_conflict.constraint_ = source.conflict_->constraint_;
-        copy_conflict.index_predicate_ = graph.node(source.conflict_->index_predicate_);
-        copy_conflict.assignments_.reserve(source.conflict_->assignments_.size());
-        for (const auto& assignment : source.conflict_->assignments_) {
-            copy_conflict.assignments_.emplace_back(assignment.column_, graph.node(assignment.expression_));
-        }
-        copy_conflict.update_where_ = graph.node(source.conflict_->update_where_);
-        copy_conflict.do_nothing_ = source.conflict_->do_nothing_;
-        copy_conflict.any_unique_key_ = source.conflict_->any_unique_key_;
-        conflict_.emplace(std::move(copy_conflict));
+        conflict_.emplace(*source.conflict_);
+        visit_conflict_nodes(*conflict_, [&graph](std::size_t& index) {
+            index = graph.node(index);
+        });
     }
     if (options.include_ctes_) {
         ctes_.reserve(source.ctes_.size());

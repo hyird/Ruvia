@@ -45,7 +45,7 @@ class peer_reset_routes final {
     RUVIA_CONNECT("throwing.test:443", throwing_tunnel, {});
     RUVIA_ROUTES_END
 
-    ruvia::task<ruvia::http_response> inform(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> inform(ruvia::buffered_context& c) {
         co_await wait_for_peer_close(c);
         for (int i = 0; i < 4; ++i) {
             co_await c.inform(ruvia::http_interim_response_head(ruvia::http_status::early_hints));
@@ -54,7 +54,7 @@ class peer_reset_routes final {
         handlers_finished.fetch_add(1);
         co_return c.text("informed");
     }
-    ruvia::task<void> body(ruvia::context& c) {
+    ruvia::task<void> body(ruvia::stream_context& c) {
         if (!c.request().query("during-read")) {
             co_await wait_for_peer_close(c);
         }
@@ -66,23 +66,23 @@ class peer_reset_routes final {
         handlers_finished.fetch_add(1);
         c.respond(c.text("read"));
     }
-    ruvia::task<void> idle_stream(ruvia::context& c) {
-        if (co_await c.stream_text().commit() == ruvia::stream_commit_result::completed) {
+    ruvia::task<void> idle_stream(ruvia::stream_context& c) {
+        auto writer = co_await c.stream_text().commit();
+        if (!writer) {
             co_return;
         }
-        co_await c.stream().write("first");
+        co_await writer->write("first");
         (void)co_await ruvia::sleep_for(c.worker(), idle_timeout + 500ms);
-        co_await c.stream().write("second");
+        co_await writer->write("second");
         handlers_finished.fetch_add(1);
     }
-    ruvia::task<void> head_only(ruvia::context& c) {
+    ruvia::task<void> head_only(ruvia::stream_context& c) {
         (void)co_await ruvia::sleep_for(c.worker(), idle_timeout + 500ms);
-        auto& w = c.stream({.status_ = ruvia::http_status::no_content});
         try {
-            co_await w.finish();
+            co_await c.stream({.status_ = ruvia::http_status::no_content}).finish();
         } catch (const std::exception&) {
             head_write_failed = true;
-            head_write_aborted = w.aborted();
+            head_write_aborted = c.stop_token().stop_requested();
             throw;
         }
         handlers_finished.fetch_add(1);

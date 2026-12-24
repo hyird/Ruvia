@@ -126,7 +126,7 @@ class response_policy_routes final {
     RUVIA_CONNECT("session-target.test:443", tunnel, {}, noop_session_mw, session_clearing_mw);
     RUVIA_ROUTES_END
 
-    ruvia::task<void> stream(ruvia::context& c) {
+    ruvia::task<void> stream(ruvia::stream_context& c) {
         if (c.request().query("fail").has_value()) {
             const std::array h{ruvia::http_header_view{"Content-Range", "bytes 0-2/10"}};
             (void)c.stream({.headers_ = h});
@@ -138,42 +138,29 @@ class response_policy_routes final {
             co_await std::move(err);
             co_return;
         }
-        if (co_await c.stream().commit() == ruvia::stream_commit_result::body) {
-            co_await c.stream().write("chunk");
+        if (auto writer = co_await c.stream().commit()) {
+            co_await writer->write("chunk");
         }
     }
-    ruvia::task<void> stream_fail_after_commit(ruvia::context& c) {
-        auto& out = c.stream_text();
-        if (co_await out.commit() == ruvia::stream_commit_result::completed || !c.committed() || !out.committed()) {
+    ruvia::task<void> stream_fail_after_commit(ruvia::stream_context& c) {
+        auto out = co_await c.stream_text().commit();
+        if (!out || !c.committed()) {
             co_return;
         }
-        co_await out.write("partial");
+        co_await out->write("partial");
         throw std::runtime_error("failed after commit");
     }
-    ruvia::task<void> head_loop(ruvia::context& c) {
+    ruvia::task<void> head_loop(ruvia::stream_context& c) {
         const auto status = c.request().query("not-modified").has_value() ? std::optional(ruvia::http_status::not_modified) : std::nullopt;
-        auto& out = c.stream_text({.status_ = status});
-        if (co_await out.commit() == ruvia::stream_commit_result::completed) {
-            bool w_rej = false, s_rej = false;
-            try {
-                co_await out.write("late");
-            } catch (const std::logic_error&) {
-                w_rej = true;
-            }
-            try {
-                (void)co_await out.sleep(10s);
-            } catch (const std::logic_error&) {
-                s_rej = true;
-            }
-            head_loop_ok = w_rej && s_rej && !out.aborted() && !c.stop_token().stop_requested();
+        auto out = co_await c.stream_text({.status_ = status}).commit();
+        head_loop_ok = !out && c.committed() && !c.stop_token().stop_requested();
+        if (out) {
+            co_await std::move(*out).finish();
         }
-        co_await out.finish();
     }
-    ruvia::task<void> head_read_after_write(ruvia::context& c) {
-        auto& out = c.stream_text();
-        const auto phase = co_await out.commit();
-        if (phase == ruvia::stream_commit_result::body) {
-            co_await out.write("first");
+    ruvia::task<void> head_read_after_write(ruvia::stream_context& c) {
+        if (auto out = co_await c.stream_text().commit()) {
+            co_await out->write("first");
         }
         const auto body = co_await c.read_body_text_view();
         {
@@ -182,17 +169,17 @@ class response_policy_routes final {
         }
         read_after_write_done = true;
     }
-    ruvia::task<void> trailer_stream(ruvia::context& c) {
+    ruvia::task<void> trailer_stream(ruvia::stream_context& c) {
         const std::array th{ruvia::http_header_view{"Trailer", "X-Complete"}};
-        auto& out = c.stream_text({.headers_ = th});
-        if (co_await out.commit() == ruvia::stream_commit_result::completed) {
+        auto out = co_await c.stream_text({.headers_ = th}).commit();
+        if (!out) {
             co_return;
         }
-        co_await out.write("body");
+        co_await out->write("body");
         const std::array trailers{ruvia::http_header_view{"X-Complete", "yes"}};
-        co_await out.finish(trailers);
+        co_await std::move(*out).finish(trailers);
     }
-    ruvia::task<ruvia::http_response> plain(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> plain(ruvia::buffered_context& c) {
         co_return c.text("plain");
     }
     ruvia::task<void> websocket(ruvia::upgraded_context&, ruvia::websocket&) {

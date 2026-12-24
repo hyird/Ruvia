@@ -62,10 +62,10 @@ void check_client(tl::expected<void, http_client_failure> result) {
     }
 }
 
-task<void> write_stream_error(context& c, const http_client_failure& err) {
+task<void> write_stream_error(stream_context& c, const http_client_failure& err) {
     const auto [status, msg] = report_upstream_failure(err);
-    if (co_await c.stream_text({.status_ = status}).commit() == stream_commit_result::body) {
-        co_await c.stream().write(msg);
+    if (auto writer = co_await c.stream_text({.status_ = status}).commit()) {
+        co_await writer->write(msg);
     }
 }
 
@@ -79,7 +79,7 @@ public:
     RUVIA_ROUTES_END
 
 private:
-    task<http_response> forward(context& c) {
+    task<http_response> forward(buffered_context& c) {
         const auto incoming = co_await c.read_body_bytes_view();
         std::array<http_header_view, 2> headers{{{"content-type", c.request().header("content-type").value_or("application/octet-stream")}}};
         std::size_t n = 1;
@@ -108,7 +108,7 @@ private:
         co_return c.response_body(body->bytes(), {.status_ = resp->status(), .headers_ = std::span(out_headers).first(out_n)});
     }
 
-    task<void> forward_stream(context& c) {
+    task<void> forward_stream(stream_context& c) {
         auto resp = co_await c.http_client().get("/api/stream/chunks").send();
         if (!resp) {
             co_await write_stream_error(c, resp.error());
@@ -232,7 +232,7 @@ int main(int argc, char** argv) {
         const bool tls = env.get<bool>("RUVIA_UPSTREAM_TLS").value_or(false);
         const std::string base_url = upstream_base_url(env, tls);
         if (argc == 1) {
-            app.append_listener({.address_ = "127.0.0.1", .http_ = 8099})
+            app.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = 8099}})
                 .set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
                 .install(ruvia::use_http_client({.base_url_ = base_url, .connection_limits_ = {.max_open_ = 16, .max_idle_http1_ = 8, .max_idle_multiplexed_ = 2}, .tls_ = {.ca_file_ = env.path("RUVIA_TLS_CA")}}))
                 .run();

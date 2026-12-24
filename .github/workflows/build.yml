@@ -67,6 +67,7 @@ jobs:
       release: ${{ steps.resolve.outputs.release }}
       sha256: ${{ steps.resolve.outputs.sha256 }}
       vcpkg_commit: ${{ steps.resolve.outputs.vcpkg_commit }}
+      trimmed: ${{ steps.resolve.outputs.trimmed }}
     steps:
       - name: Prune completed runs
         if: ${{ github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
@@ -176,7 +177,9 @@ jobs:
           printf 'candidate=%s\nrelease=%s\nsha256=%s\nvcpkg_commit=%s\n' \
             "$candidate" "$release" "$sha256" "$vcpkg_commit" >> "$GITHUB_OUTPUT"
 
-          jq -n \
+          trimmed="$(jq -ce 'select(type == "array" and length > 0)' .github/trimmed-builds.json)"
+          printf 'trimmed=%s\n' "$trimmed" >> "$GITHUB_OUTPUT"
+          jq -n --argjson trimmed "$trimmed" \
             --arg candidate "$candidate" --arg workflow "$WORKFLOW_SHA" \
             --arg event "$GITHUB_EVENT_NAME" --arg run_id "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
             --arg config "$BUILD_TYPE" --arg release "$release" --arg asset "$asset" \
@@ -189,8 +192,7 @@ jobs:
               builds: {
                 musl: {runner: "ubuntu-24.04", triplet: "x64-linux-musl", lto: true,
                   full_db: ["mariadb", "postgresql", "redis"],
-                  trimmed_without_lto: ["no-web-no-h2h3", "h2-only", "h3-only", "web-no-h2h3",
-                    "only-mariadb", "only-postgresql", "only-redis"]},
+                  trimmed_without_lto: $trimmed},
                 msvc: {runner: "windows-2025", triplet: "x64-windows-static", lto: true,
                   full_db: ["mariadb", "postgresql", "redis"]}
               }
@@ -297,13 +299,6 @@ jobs:
             -DVCPKG_TARGET_TRIPLET="$VCPKG_TARGET_TRIPLET" \
             -DVCPKG_HOST_TRIPLET="$VCPKG_HOST_TRIPLET"
 
-      - name: Save shared vcpkg binary cache
-        if: ${{ !cancelled() && steps.configure.outcome == 'success' && steps.setup.outputs.vcpkg-cache-hit != 'true' }}
-        uses: actions/cache/save@v6.1.0
-        with:
-          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
-          key: ${{ steps.setup.outputs.vcpkg-cache-key }}
-
       - name: Build
         id: build
         run: |
@@ -330,6 +325,7 @@ jobs:
 
       - name: Verify feature-trimmed configurations
         env:
+          TRIMMED_BUILDS: ${{ needs.prepare.outputs.trimmed }}
           RUVIA_MARIA_PREPARED_PORT: '3306'
           RUVIA_PG_PREPARED_PORT: '5432'
           RUVIA_REDIS_COMMANDS_PORT: '6379'
@@ -346,8 +342,8 @@ jobs:
               -DCMAKE_C_COMPILER_LAUNCHER=ccache \
               -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
               -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
-              -DVCPKG_MANIFEST_MODE=OFF \
-              -DVCPKG_INSTALLED_DIR="$GITHUB_WORKSPACE/build/ci/vcpkg_installed" \
+              -DCMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=OFF \
+              -DVCPKG_MANIFEST_MODE=ON \
               -DVCPKG_CHAINLOAD_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/cmake/llvm.cmake" \
               -DVCPKG_TARGET_TRIPLET="$VCPKG_TARGET_TRIPLET" \
               -DVCPKG_HOST_TRIPLET="$VCPKG_HOST_TRIPLET" \
@@ -359,21 +355,24 @@ jobs:
             .github/scripts/check-gtest-results.sh "$dir/behavior.xml"
             rm -rf "$dir"
           }
-          verify_trimmed no-web-no-h2h3 ruvia_http_unit_tests 'Ruvia.http1_*trailer*:RuviaHttpPrimitives.outbound_bytes_*' \
-            -DRUVIA_BUILD_WEB=OFF -DRUVIA_ENABLE_HTTP2=OFF -DRUVIA_ENABLE_HTTP3=OFF
-          verify_trimmed h2-only ruvia_http_unit_tests 'Ruvia.http2_*:RuviaHttpPublicApi.http2_*' \
-            -DRUVIA_BUILD_CORE=OFF -DRUVIA_BUILD_WEB=OFF -DRUVIA_ENABLE_HTTP2=ON -DRUVIA_ENABLE_HTTP3=OFF
-          verify_trimmed h3-only ruvia_http_unit_tests 'Ruvia.http3_*:RuviaHttpPrimitives.http3_*' \
-            -DRUVIA_BUILD_CORE=OFF -DRUVIA_BUILD_WEB=OFF -DRUVIA_ENABLE_HTTP2=OFF -DRUVIA_ENABLE_HTTP3=ON
-          verify_trimmed web-no-h2h3 ruvia_web_unit_tests 'Ruvia.http1_client_streaming_continue_preserves_final_trailers_and_reuses_connection:Ruvia.http_client_first_decode_failure_retains_connection_info:Ruvia.dns_disabled_cache_leaves_shared_entries_intact' \
-            -DRUVIA_ENABLE_HTTP2=OFF -DRUVIA_ENABLE_HTTP3=OFF -DRUVIA_BUILD_EXAMPLES=ON
-          verify_trimmed only-mariadb ruvia_db_sql_tests 'Ruvia.db_mariadb_live_explicit_pipeline_reuses_only_prepared_no_parameter_statements:Ruvia.db_query_result_cache_mariadb_live_single_write_delivery_failure_invalidates_committed_write' \
-            -DRUVIA_ENABLE_MARIADB=ON -DRUVIA_BUILD_EXAMPLES=ON
-          verify_trimmed only-postgresql ruvia_db_sql_tests 'Ruvia.db_query_result_cache_postgresql_*' \
-            -DRUVIA_ENABLE_POSTGRESQL=ON -DRUVIA_BUILD_EXAMPLES=ON
-          verify_trimmed only-redis ruvia_redis_tests 'Ruvia.redis_watched_empty_transaction_retires_connection_when_unwatch_is_denied' \
-            -DRUVIA_ENABLE_REDIS=ON -DRUVIA_BUILD_EXAMPLES=ON
+          rows="$(jq -ce '.[]' <<< "$TRIMMED_BUILDS")"
+          while IFS= read -r row; do
+            name="$(jq -er '.name' <<< "$row")"
+            target="$(jq -er '.target' <<< "$row")"
+            filter="$(jq -er '.filter' <<< "$row")"
+            [[ "$name" =~ ^[a-z0-9-]+$ && "$target" =~ ^[a-z0-9_]+$ ]]
+            options="$(jq -er '.options[]' <<< "$row")"
+            mapfile -t flags <<< "$options"
+            verify_trimmed "$name" "$target" "$filter" "${flags[@]}"
+          done <<< "$rows"
           rm -rf build/ci-trim
+
+      - name: Save shared vcpkg binary cache
+        if: ${{ !cancelled() && steps.configure.outcome == 'success' && steps.setup.outputs.vcpkg-cache-hit != 'true' }}
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          key: ${{ steps.setup.outputs.vcpkg-cache-key }}
 
       - name: Save compiler cache
         if: ${{ !cancelled() && steps.build.outcome != 'skipped' && steps.setup.outputs.compiler-cache-hit != 'true' }}

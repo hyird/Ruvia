@@ -64,7 +64,7 @@ if(RUVIA_BUILD_DB)
         support/backend_harness_common.cpp
         support/db_mock_peer.cpp
     )
-    if(RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL)
+    if(RUVIA_ENABLE_DATABASE)
         list(APPEND _ruvia_test_support_db_sources
             support/db_pipeline_harness.cpp
         )
@@ -144,6 +144,13 @@ endfunction()
 
 if((RUVIA_BUILD_CORE OR RUVIA_BUILD_HTTP) AND
         NOT IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}" AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
+    set(_ruvia_package_features)
+    foreach(feature IN ITEMS HTTP2 HTTP3 MARIADB POSTGRESQL REDIS)
+        if(RUVIA_ENABLE_${feature})
+            list(APPEND _ruvia_package_features "${feature}")
+        endif()
+    endforeach()
+    list(JOIN _ruvia_package_features "," _ruvia_package_features)
     add_test(NAME ruvia_package_lookup
         COMMAND "${CMAKE_COMMAND}"
             "-Dbuild_dir=${PROJECT_BINARY_DIR}"
@@ -154,6 +161,7 @@ if((RUVIA_BUILD_CORE OR RUVIA_BUILD_HTTP) AND
             "-Dbuild_http=${RUVIA_BUILD_HTTP}"
             "-Dbuild_web=${RUVIA_BUILD_WEB}"
             "-Dbuild_db=${RUVIA_BUILD_DB}"
+            "-Dpackage_features=${_ruvia_package_features}"
             "-Dmsvc_runtime_library=${CMAKE_MSVC_RUNTIME_LIBRARY}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/package_lookup.cmake")
     if(MSVC)
@@ -404,7 +412,7 @@ if(RUVIA_BUILD_WEB)
 endif()
 
 if(RUVIA_BUILD_DB)
-    if(RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL)
+    if(RUVIA_ENABLE_DATABASE)
         set(_ruvia_db_sql_sources
             db/cache_invalidation_live.cpp
             db/cache_invalidation_offline.cpp

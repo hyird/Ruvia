@@ -177,14 +177,11 @@ struct http_server_listener_definition final {
         std::shared_ptr<const std::array<std::byte, 32>> secret_;
     };
 
-    // listener_dispatch::connection: the host's connection_ callback serves every
-    // connection. A TLS listener offers alpn_ (tls_config::alpn_ or its
+    // connection_service: the host's connection_ callback serves every
+    // connection. A TLS listener offers alpn_ (connection_tls::alpn_ or its
     // default) in server preference, encoded as an RFC 7301 §3.1
     // ProtocolNameList without its length prefix; empty for a cleartext one.
     struct connection_dispatch final {
-        connection_dispatch(std::string_view alpn) :
-            alpn_(alpn) {}
-
         std::string alpn_;
     };
 
@@ -207,9 +204,9 @@ struct http_server_listener_definition final {
     transport_type transport_;
     // Only a TLS listener carries one.
     std::optional<http3_service> http3_;
-    // Absent for listener_dispatch::routes.
+    // Present only for a connection_service.
     std::optional<connection_dispatch> connection_;
-    // listener_dispatch::request_stream: the host's request_stream_ callback serves
+    // http_dispatch::request_stream: the host's request_stream_ callback serves
     // every request, on this listener and on its HTTP/3 service.
     bool request_stream_{false};
 };
@@ -320,6 +317,18 @@ struct listener_endpoints final {
     std::uint16_t udp_;
 };
 
+// 每个声明编译一次。绑定仅消费已经规范化的传输、分派和凭据来源。
+struct listener_plan final {
+    listener_endpoints endpoints_{};
+    std::optional<bool> ipv6_only_;
+    bool proxy_protocol_{};
+    std::variant<http_dispatch, http_server_listener_definition::connection_dispatch> dispatch_;
+    std::optional<http_server_tls_plan> tls_;
+    http_server_listener_definition::tls_tcp_mode tcp_mode_{http_server_listener_definition::tls_tcp_mode::tls_only};
+    std::optional<http_server_listener_definition::redirect_http_to_https> redirect_;
+    std::optional<http_server_listener_definition::http3_service> http3_;
+};
+
 // 在构造冷任务前接管整批 socket，并将借用地址解析为值。
 // load() 将全部 socket 一次性交给唯一 loader；任何失败只关闭每个句柄一次。
 class owned_listen_configs final {
@@ -327,7 +336,7 @@ public:
     owned_listen_configs() noexcept = default;
     owned_listen_configs(owned_listen_configs&& other) noexcept :
         configs_(std::move(other.configs_)),
-        endpoints_(std::move(other.endpoints_)),
+        plans_(std::move(other.plans_)),
         inherited_owned_(std::exchange(other.inherited_owned_, false)) {}
     owned_listen_configs(const owned_listen_configs&) = delete;
     owned_listen_configs& operator=(const owned_listen_configs&) = delete;
@@ -349,10 +358,9 @@ public:
     // Acquires input into an empty owner after custody has been verified,
     // performing all copying, address normalization, and socket validation
     // outside any host lock.
-    void acquire_unowned(listen_config_source source);
-    void resolve_application_dispatch();
-    [[nodiscard]] std::span<const listener_endpoints> endpoints() const& noexcept {
-        return endpoints_;
+    void acquire_unowned(listen_config_source source, http_dispatch default_dispatch);
+    [[nodiscard]] std::span<const listener_plan> plans() const& noexcept {
+        return plans_;
     }
     // Returns true if any socket owned here matches `owns_socket`.
     [[nodiscard]] bool has_matching_socket(listener_socket_lookup owns_socket) const noexcept;
@@ -362,10 +370,11 @@ public:
     [[nodiscard]] std::vector<listener_entry> load();
     [[nodiscard]] bool owns_socket(native_socket socket) const noexcept;
     [[nodiscard]] bool needs_tls_preparation() const noexcept;
-    std::vector<listen_config> configs_{};
 
 private:
-    std::vector<listener_endpoints> endpoints_;
+    // plans_ 中的 TLS 来源借用 configs_，编译后不再增长或移动其元素。
+    std::vector<listen_config> configs_;
+    std::vector<listener_plan> plans_;
     bool inherited_owned_{};
 };
 
@@ -446,8 +455,7 @@ private:
     const operations* ops_;
 };
 
-// Validates every TLS setting of one listener before any credential is read,
-// then parses each identity (primary, SNI and local-address identities) from
+// Binds a validated plan; parses each identity (primary, SNI and local-address identities) from
 // its PEM files or in-memory PEM, and the client CA bundle, exactly once.
 // Invalid settings throw std::invalid_argument; unreadable, mismatched or
 // invalid credentials throw asio::system_error. File names reach OpenSSL as
@@ -455,7 +463,7 @@ private:
 // narrowed through the ANSI code page. Passwords and PEM text are only
 // borrowed while their identity is parsed and are never copied; an empty
 // password uses the noninteractive default and terminal prompting is disabled.
-[[nodiscard]] http_server_listener_definition::tls load_http_server_tls(const tls_config& config);
+[[nodiscard]] http_server_listener_definition::tls load_http_server_tls(http_server_tls_plan&& plan);
 
 // The identities of `config` alone, validated then parsed as by
 // load_http_server_tls(); for application::replace_tls_identities().
@@ -476,7 +484,7 @@ void check_listener_endpoint_conflict(std::span<const std::unique_ptr<owned_list
 
 // Verifies socket custody under `mutex` without allocating or closing sockets
 // under the lock, then takes ownership of `source` outside `mutex`.
-[[nodiscard]] owned_listen_configs own_listener_configs(std::mutex& mutex, listen_config_source source, listener_socket_lookup owns_socket, bool resolve_application_dispatch = false);
+[[nodiscard]] owned_listen_configs own_listener_configs(std::mutex& mutex, listen_config_source source, listener_socket_lookup owns_socket, http_dispatch default_dispatch);
 
 // The control gate is the sole reader/writer while serving. A runtime pin
 // keeps the application from retiring the catalog during a suspended control.
@@ -522,7 +530,7 @@ struct listener_staging_target final {
     // Runs under mutex_; returns nullptr when staging is allowed, or the
     // std::logic_error message rejecting staging.
     function_ref<const char*() const noexcept> check_stageable_;
-    bool resolve_application_dispatch_{false};
+    http_dispatch default_dispatch_;
 };
 
 // Shared pre-start listener staging used by application and http_server_group.

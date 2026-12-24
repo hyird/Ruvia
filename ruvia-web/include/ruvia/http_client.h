@@ -43,6 +43,7 @@ namespace ruvia {
 
 class body_reader;
 class context;
+class stream_context;
 class request_stream;
 class response_stream_writer;
 class http_client_request;
@@ -230,8 +231,8 @@ public:
     // Encoded characters may straddle chunks. Uses the same linear read lane.
     [[nodiscard]] task<tl::expected<std::optional<std::string_view>, http_client_failure>> read_text(operation_options operation = {}) &;
 
-    // 以自然背压转发当前上游正文；调用者必须先对 output 执行 commit()，
-    // 只有 body 结果才启动转发，completed 时不得消费/生产转发正文。
+    // 以自然背压转发当前上游正文；仅向 commit() 返回的正文写入器转发，
+    // 不提交或结束下游，调用者仍可继续写入或附 Trailer。
     // operation 约束整个转发；仅上游读取等待被本次 operation 中断时可续传。
     // 上游正文失败或下游写入中断会中止已提交的目标，上游游标只随成功写出推进。
     [[nodiscard]] task<tl::expected<void, http_client_failure>> pipe_to(response_stream_writer& output, operation_options operation = {}) &;
@@ -325,12 +326,12 @@ public:
     // Cache-Control: no-transform keeps raw encoding without server re-compression.
     // HTTP/1.1 uses chunked when the length is unknown or trailers may follow.
     // operation bounds commit, body and end. Both destinations use one chain.
-    [[nodiscard]] task<tl::expected<void, http_client_failure>> pipe_to(context& output, operation_options operation = {}) &;
+    [[nodiscard]] task<tl::expected<void, http_client_failure>> pipe_to(stream_context& output, operation_options operation = {}) &;
     [[nodiscard]] task<tl::expected<void, http_client_failure>> pipe_to(request_stream& output, operation_options operation = {}) &;
 
 private:
     // The one forwarding chain of both pipe_to() destinations.
-    [[nodiscard]] task<tl::expected<void, http_client_failure>> pipe_to_destination(context& output, response_stream_writer& writer, ::ruvia::capability_scope& destination, operation_options operation);
+    [[nodiscard]] task<tl::expected<void, http_client_failure>> pipe_to_destination(context& output, ::ruvia::capability_scope& destination, operation_options operation);
     [[nodiscard]] ::ruvia::capability_scope& body_scope() &;
     // Invokes parse synchronously on the read lane; it must not retain its input.
     [[nodiscard]] static tl::expected<bool, http_client_failure> try_parse_ready_response_body(detail::http_client_response_state& state, std::size_t max_bytes, const operation_options& operation, detail::http_client_json_parser parse);

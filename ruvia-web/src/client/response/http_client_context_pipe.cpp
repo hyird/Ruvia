@@ -202,7 +202,7 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
 }
 
 // finish() copies the selected fields before returning its cold task.
-task<void> finish_forwarded_response(response_stream_writer& writer, const detail::http_client_response_state& state, forwarded_body_change change, const operation_steps& steps) {
+task<void> finish_forwarded_response(detail::response_stream_channel& writer, const detail::http_client_response_state& state, forwarded_body_change change, const operation_steps& steps) {
     if (state.head_.trailers_.empty()) {
         return writer.finish({}, state.downstream_step(steps));
     }
@@ -270,7 +270,7 @@ task<tl::expected<void, http_client_failure>> http_client_response_state::consum
                 prepare_forwarded_response_head(state_value, *output.forwarded_, change);
             };
             try {
-                if (co_await streaming_access::commit_prepared(output.writer_, function_ref<void()>(prepare), state_value.downstream_step(steps)) == stream_commit_result::completed) {
+                if (!co_await output.writer_.commit<response_stream_writer>(state_value.downstream_step(steps), function_ref<void()>(prepare))) {
                     co_return tl::expected<void, http_client_failure>{};
                 }
                 forwarded_head = true;
@@ -326,23 +326,24 @@ task<tl::expected<void, http_client_failure>> http_client_response_state::consum
 
 task<tl::expected<void, http_client_failure>> http_client_response_body::pipe_to(response_stream_writer& output, operation_options operation) & {
     auto& state_value = require_response_body_state(state_);
-    auto& destination = detail::streaming_access::capability_scope(output);
+    auto& channel = detail::streaming_access::channel(output);
+    auto& destination = detail::streaming_access::capability_scope(channel);
     if (!state_value.body_operation_scope_.active() || !destination.active()) {
         throw std::logic_error("HTTP response pipe_to scope is closed");
     }
-    auto source = state_value.body_operation_scope_.attach(state_value.consume_body<void>(std::move(operation), {output}));
+    auto source = state_value.body_operation_scope_.attach(state_value.consume_body<void>(std::move(operation), {channel}));
     return destination.attach(pipe_response_in_destination(http_client_response(&state_value), std::move(source)));
 }
 
-task<tl::expected<void, http_client_failure>> http_client_response::pipe_to(context& output, operation_options operation) & {
-    return pipe_to_destination(output, output.stream(), output.operation_scope_, std::move(operation));
+task<tl::expected<void, http_client_failure>> http_client_response::pipe_to(stream_context& output, operation_options operation) & {
+    return pipe_to_destination(output, detail::context_access::capability_scope(output), std::move(operation));
 }
 
 task<tl::expected<void, http_client_failure>> http_client_response::pipe_to(request_stream& output, operation_options operation) & {
-    return pipe_to_destination(output.context_, output.stream(), output.operation_scope_, std::move(operation));
+    return pipe_to_destination(output.context_, output.operation_scope_, std::move(operation));
 }
 
-task<tl::expected<void, http_client_failure>> http_client_response::pipe_to_destination(context& output, response_stream_writer& writer, ::ruvia::capability_scope& destination, operation_options operation) {
+task<tl::expected<void, http_client_failure>> http_client_response::pipe_to_destination(context& output, ::ruvia::capability_scope& destination, operation_options operation) {
     if (state_ == nullptr) {
         throw std::logic_error("response owner has moved");
     }
@@ -351,7 +352,7 @@ task<tl::expected<void, http_client_failure>> http_client_response::pipe_to_dest
         throw std::logic_error("HTTP response pipe_to scope is closed");
     }
     detail::http_client_response_output target{
-        writer, detail::http_client_forwarded_response{output, output.request().known_method(), output.request().protocol_version()}
+        output.stage_stream_head({}), detail::http_client_forwarded_response{output, output.request().known_method(), output.request().protocol_version()}
     };
     auto source = state_->body_operation_scope_.attach(state_->consume_body<void>(std::move(operation), target));
     return destination.attach(pipe_response_in_destination(http_client_response(state_), std::move(source)));

@@ -51,19 +51,25 @@ namespace request_stream_test {
 inline ruvia::tls_config tls_cfg(const ruvia::test::tls_identity& id) {
     return {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}}};
 }
-inline ruvia::listen_config plain_cfg(std::uint16_t port, ruvia::listener_dispatch dispatch = ruvia::listener_dispatch::request_stream) {
-    return {.address_ = "127.0.0.1", .http_ = port, .dispatch_ = dispatch};
+inline ruvia::listen_config plain_cfg(std::uint16_t port) {
+    return {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port, .dispatch_ = ruvia::http_dispatch::request_stream}};
 }
-inline ruvia::listen_config tls_listener_cfg(ruvia::borrowed_text address, std::uint16_t tcp, std::uint16_t udp, const ruvia::test::tls_identity& id, ruvia::listener_dispatch dispatch = ruvia::listener_dispatch::request_stream) {
-    ruvia::listen_config cfg{.address_ = address, .https_ = tcp, .tls_ = tls_cfg(id), .dispatch_ = dispatch};
+inline ruvia::listen_config raw_cfg(std::uint16_t port) {
+    return {.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = port}};
+}
+inline ruvia::listen_config tls_listener_cfg(ruvia::borrowed_text address, std::uint16_t tcp, std::uint16_t udp, const ruvia::test::tls_identity& id, std::optional<ruvia::port_number> plain = {}) {
+    ruvia::https_service https{.port_ = tcp, .tls_ = tls_cfg(id), .dispatch_ = ruvia::http_dispatch::request_stream};
 #if defined(RUVIA_ENABLE_HTTP3)
     if (udp != 0) {
-        cfg.http3_ = udp;
+        https.transport_ = ruvia::http3_service{.port_ = udp};
     }
 #else
     (void)udp;
 #endif
-    return cfg;
+    if (plain) {
+        return {.address_ = address, .service_ = ruvia::mixed_http_service{.http_port_ = *plain, .https_ = std::move(https)}};
+    }
+    return {.address_ = address, .service_ = std::move(https)};
 }
 inline std::span<const std::byte> bytes_of(std::string_view s) {
     return std::as_bytes(std::span(s.data(), s.size()));

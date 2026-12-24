@@ -14,6 +14,7 @@
 #include "ruvia/http_error.h"
 #include "ruvia/middleware.h"
 #include "ruvia/router.h"
+#include "ruvia/streaming.h"
 #include "ruvia/test_app.h"
 
 namespace model_binding_tests {
@@ -49,9 +50,16 @@ concept accepts_post = requires(ruvia::router& r, cb fn) { r.template post<mods.
 template <typename req>
 concept has_unchecked_model_lookup = requires(req r) { r.template validated<patch_item_input>(); };
 
-using typed_post = ruvia::task<ruvia::http_response> (*)(ruvia::context&, const patch_item_input&);
-using string_post = ruvia::task<ruvia::http_response> (*)(ruvia::context&, const std::string&);
-using validate_only_post = ruvia::task<ruvia::http_response> (*)(ruvia::context&);
+template <typename host>
+concept can_stream_response = requires(host& c) { c.stream(); } || requires(host& c) { c.stream_text(); } || requires(host& c) { c.stream_sse(); };
+static_assert(!can_stream_response<ruvia::buffered_context> && !can_stream_response<ruvia::context> && !can_stream_response<ruvia::upgraded_context>);
+static_assert(can_stream_response<ruvia::stream_context> && accepts_post<ruvia::task<void> (*)(ruvia::stream_context&)>);
+static_assert(!accepts_post<void (*)(ruvia::buffered_context&)> && !accepts_post<ruvia::http_response (*)(ruvia::stream_context&)>);
+static_assert(!accepts_post<ruvia::http_response (*)(ruvia::context&)> && !accepts_post<ruvia::task<void> (*)(ruvia::context&)>);
+
+using typed_post = ruvia::task<ruvia::http_response> (*)(ruvia::buffered_context&, const patch_item_input&);
+using string_post = ruvia::task<ruvia::http_response> (*)(ruvia::buffered_context&, const std::string&);
+using validate_only_post = ruvia::task<ruvia::http_response> (*)(ruvia::buffered_context&);
 static_assert(accepts_post<typed_post, unprocessable_patch_json> && accepts_post<validate_only_post, unprocessable_patch_json> && !accepts_post<string_post, unprocessable_patch_json> && !accepts_post<typed_post> && !has_unchecked_model_lookup<ruvia::context_request>);
 
 ruvia::task<request_binding_out> make_out(std::string_view id, std::string_view name) {
@@ -84,37 +92,37 @@ public:
     RUVIA_POST("/conditional/either", read_either);
     RUVIA_ROUTES_END
 
-    ruvia::task<ruvia::http_response> tags(ruvia::context& c, const tags_binding_input& in) {
+    ruvia::task<ruvia::http_response> tags(ruvia::buffered_context& c, const tags_binding_input& in) {
         co_return (!in.is_present<"tags">() && !in.is_present<"numbers">()) ? c.text("absent") : c.json(in);
     }
-    ruvia::task<ruvia::http_response> dynamic(ruvia::context& c, const dynamic_binding_body& b) {
+    ruvia::task<ruvia::http_response> dynamic(ruvia::buffered_context& c, const dynamic_binding_body& b) {
         co_return c.json(b);
     }
-    ruvia::task<ruvia::http_response> echo(ruvia::context& c, const request_binding_body& b) {
+    ruvia::task<ruvia::http_response> echo(ruvia::buffered_context& c, const request_binding_body& b) {
         co_return c.json(b);
     }
-    ruvia::task<ruvia::http_response> strict_nested(ruvia::context& c, const nested_model_envelope& b) {
+    ruvia::task<ruvia::http_response> strict_nested(ruvia::buffered_context& c, const nested_model_envelope& b) {
         co_return c.json(b);
     }
-    ruvia::task<ruvia::http_response> patch_item(ruvia::context& c, const patch_item_input& b) {
+    ruvia::task<ruvia::http_response> patch_item(ruvia::buffered_context& c, const patch_item_input& b) {
         co_return c.json(b);
     }
-    ruvia::task<ruvia::http_response> read_cookie(ruvia::context& c, const cookie_prefs_input& ck) {
+    ruvia::task<ruvia::http_response> read_cookie(ruvia::buffered_context& c, const cookie_prefs_input& ck) {
         co_return c.json(ck);
     }
-    ruvia::task<ruvia::http_response> read_path(ruvia::context& c, const request_binding_params& p) {
+    ruvia::task<ruvia::http_response> read_path(ruvia::buffered_context& c, const request_binding_params& p) {
         co_return c.json(p);
     }
-    ruvia::task<ruvia::http_response> read_header(ruvia::context& c, const header_only_input& h) {
+    ruvia::task<ruvia::http_response> read_header(ruvia::buffered_context& c, const header_only_input& h) {
         co_return c.json(h);
     }
-    ruvia::task<ruvia::http_response> patch(ruvia::context& c, const patch_binding_body& b) {
+    ruvia::task<ruvia::http_response> patch(ruvia::buffered_context& c, const patch_binding_body& b) {
         co_return c.text(!b.is_present<"remark">() ? std::string_view("unchanged") : (b.is_null<"remark">() ? std::string_view("clear") : b.get<"remark">()->view()));
     }
-    ruvia::task<ruvia::http_response> update(ruvia::context& c, const request_binding_params& p, const request_binding_body& b) {
+    ruvia::task<ruvia::http_response> update(ruvia::buffered_context& c, const request_binding_params& p, const request_binding_body& b) {
         co_return c.json(co_await make_out(p.get<"id">().view(), b.get<"name">().view()));
     }
-    ruvia::task<ruvia::http_response> read_either(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> read_either(ruvia::buffered_context& c) {
         constexpr ruvia::request_model_parse_options opts{.parse_ = {.reject_unknown_fields_ = true}, .validation_error_status_ = status::unprocessable_content};
         auto j = co_await c.read_json_if<request_binding_body>({}, opts);
         if (!j) {
@@ -142,7 +150,7 @@ public:
     RUVIA_GROUP_END
     RUVIA_ROUTES_END
 
-    ruvia::task<ruvia::http_response> combine(ruvia::context& c, const request_binding_params& path, const tags_binding_input& query, const request_binding_out& headers, const request_binding_body& body) const {
+    ruvia::task<ruvia::http_response> combine(ruvia::buffered_context& c, const request_binding_params& path, const tags_binding_input& query, const request_binding_out& headers, const request_binding_body& body) const {
         const auto combined = co_await make_out(path.get<"id">().view(), body.get<"name">().view());
         co_return (!query.get<"tags">() || headers.get<"id">().view() != path.get<"id">().view()) ? c.text("bad") : c.json(combined);
     }

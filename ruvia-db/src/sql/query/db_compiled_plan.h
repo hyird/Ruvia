@@ -22,6 +22,7 @@ struct db_compiled_plan final {
     std::vector<std::string> write_tables_{};
     db_statement_effect effect_{db_statement_effect::pure_read};
     bool has_opaque_sql_{false};
+    bool locks_rows_{false};
 };
 
 [[nodiscard]] db_compiled_plan compile_db_query_plan(

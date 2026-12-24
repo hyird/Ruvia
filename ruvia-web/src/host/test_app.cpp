@@ -167,12 +167,12 @@ struct test_app::impl_type final {
     // as one unit if startup fails after route compilation.
     struct dispatch_routes final {
         dispatch_routes(std::span<const detail::controller_registrar> registrars, const detail::app_configuration& configuration) :
+            plan_(detail::compile_route_plan(registrars, configuration)),
             controllers_(registrars),
-            plan_(detail::compile_route_plan(registrars, controllers_, configuration)),
             table_(*plan_, controllers_) {}
 
-        detail::controller_store controllers_;
         detail::compiled_route_plan_ptr_type plan_;
+        detail::controller_store controllers_;
         detail::route_table table_;
     };
 

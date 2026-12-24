@@ -114,17 +114,17 @@ public:
     RUVIA_ROUTES_END
 
 private:
-    task<http_response> hello(context& c) {
+    task<http_response> hello(buffered_context& c) {
         co_return c.text(static_text("hello from ruvia\n"));
     }
 
-    task<http_response> user(context& c) {
+    task<http_response> user(buffered_context& c) {
         user_response resp;
         resp.set<"id">(c.request().param("id").value_or("unknown")).set<"name">("example-user").set<"active">(true);
         co_return c.json(resp);
     }
 
-    task<http_response> inputs(context& c) {
+    task<http_response> inputs(buffered_context& c) {
         const auto& req = c.request();
         const auto page = req.query<std::uint32_t>("page");
         if (!page) {
@@ -137,12 +137,12 @@ private:
         co_return c.text(std::move(body));
     }
 
-    task<http_response> echo(context& c) {
+    task<http_response> echo(buffered_context& c) {
         const std::array headers{http_header_view{"X-Echo", "true"}};
         co_return c.text(co_await c.read_body(), {.status_ = http_status::created, .headers_ = headers});
     }
 
-    task<http_response> cookies(context& c) {
+    task<http_response> cookies(buffered_context& c) {
         const auto secret = example::signing_key();
         const std::array outgoing{
             set_cookie_options{.name_ = "session", .value_ = "example", .attributes_ = {.same_site_ = cookie_same_site::lax, .max_age_ = std::chrono::seconds(3600), .http_only_ = cookie_attribute_policy::emit}},
@@ -151,39 +151,39 @@ private:
         co_return c.text(c.request().signed_cookie({.name_ = "signed", .secret_ = secret}).value_or("missing"), {.cookies_ = outgoing});
     }
 
-    task<http_response> redirect(context& c) {
+    task<http_response> redirect(buffered_context& c) {
         co_return c.redirect({.location_ = "/api/hello", .status_ = http_status::see_other});
     }
-    task<http_response> csrf(context& c) {
+    task<http_response> csrf(buffered_context& c) {
         co_return c.text("CSRF check passed\n");
     }
-    task<http_response> admin_status(context& c) {
+    task<http_response> admin_status(buffered_context& c) {
         co_return c.text("admin ok\n");
     }
-    task<http_response> features_asset(context& c) {
+    task<http_response> features_asset(buffered_context& c) {
         const std::array headers{http_header_view{"content-type", "text/css"}};
         co_return c.response_body(static_text("body { color: #234; }\n"), {.headers_ = headers});
     }
 
-    task<http_response> label(context& c) {
+    task<http_response> label(buffered_context& c) {
         std::string text(c.state().get<request_label>().name_);
         text.append(c.is_subrequest() ? " (subrequest)\n" : " (network request)\n");
         co_return c.text(std::move(text));
     }
 
-    task<http_response> dispatch(context& c) {
+    task<http_response> dispatch(buffered_context& c) {
         const std::array<http_header_view, 1> headers{{{"X-Demo-Name", c.state().get<request_label>().name_}}};
         auto resp = co_await c.dispatch({.method_ = "GET", .target_ = "/api/label", .headers_ = headers});
         co_return c.text(std::move(resp).take_body(), {.status_ = resp.status()});
     }
 
-    task<http_response> on_item(context& c) {
+    task<http_response> on_item(buffered_context& c) {
         std::string body(c.request().method());
         body.append(" id=").append(c.request().param("id").value_or("")).push_back('\n');
         co_return c.text(std::move(body));
     }
 
-    task<http_response> upload_raw(context& c) {
+    task<http_response> upload_raw(buffered_context& c) {
         std::size_t bytes = 0;
         auto& reader = c.body_stream();
         while (const auto chunk = co_await reader.read({.timeout_ = std::chrono::seconds(30)})) {
@@ -197,7 +197,7 @@ private:
         co_return c.text(std::move(body));
     }
 
-    task<http_response> upload_multipart(context& c) {
+    task<http_response> upload_multipart(buffered_context& c) {
         std::size_t parts = 0;
         std::size_t bytes = 0;
         auto reader = c.multipart_stream();
@@ -215,33 +215,33 @@ private:
         co_return c.text(std::move(body));
     }
 
-    task<void> stream_chunks(context& c) {
+    task<void> stream_chunks(stream_context& c) {
         const std::array headers{http_header_view{"Trailer", "X-Example-Complete"}};
-        auto& stream = c.stream_text({.headers_ = headers});
-        if (co_await stream.commit() == stream_commit_result::completed) {
+        auto stream = co_await c.stream_text({.headers_ = headers}).commit();
+        if (!stream) {
             co_return;
         }
-        co_await stream.write("part 1\n");
-        if (co_await stream.sleep(std::chrono::milliseconds(20)) != sleep_status::elapsed || stream.aborted()) {
+        co_await stream->write("part 1\n");
+        if (co_await stream->sleep(std::chrono::milliseconds(20)) != sleep_status::elapsed || stream->aborted()) {
             co_return;
         }
-        co_await stream.writeln("part 2");
+        co_await stream->writeln("part 2");
         const std::array<http_header_view, 1> trailers{{{"X-Example-Complete", "yes"}}};
-        co_await stream.finish(trailers);
+        co_await std::move(*stream).finish(trailers);
     }
 
-    task<void> stream_events(context& c) {
-        auto events = c.stream_sse();
-        if (co_await events.commit() == stream_commit_result::completed) {
+    task<void> stream_events(stream_context& c) {
+        auto events = co_await c.stream_sse().commit();
+        if (!events) {
             co_return;
         }
-        co_await events.write({.data_ = "connected", .event_ = "open", .id_ = "1"});
-        if (co_await sleep_for(c.worker(), std::chrono::milliseconds(20), c.stop_token()) == sleep_status::elapsed && !events.aborted()) {
-            co_await events.write({.data_ = "heartbeat", .event_ = "tick", .id_ = "2", .retry_ = std::chrono::milliseconds{3000}});
+        co_await events->write({.data_ = "connected", .event_ = "open", .id_ = "1"});
+        if (co_await sleep_for(c.worker(), std::chrono::milliseconds(20), c.stop_token()) == sleep_status::elapsed && !events->aborted()) {
+            co_await events->write({.data_ = "heartbeat", .event_ = "tick", .id_ = "2", .retry_ = std::chrono::milliseconds{3000}});
         }
     }
 
-    task<http_response> features_info(context& c) {
+    task<http_response> features_info(buffered_context& c) {
         const auto conn = c.connection();
         const std::array<http_header_view, 1> hints{{{"link", "</api/features/asset>; rel=preload; as=style"}}};
         co_await c.inform(http_interim_response_head(http_status::early_hints, hints));
@@ -272,13 +272,14 @@ int main() {
         auto& app = ruvia::app();
         app.load_dotenv();
         const example::environment env(&app.env());
-        ruvia::listen_config listener{.address_ = "127.0.0.1", .http_ = env.get<std::uint16_t>("RUVIA_PORT").value_or(8080)};
+        const auto port = env.get<std::uint16_t>("RUVIA_PORT").value_or(8080);
+        ruvia::listen_config listener{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port}};
         if (auto identity = env.identity("RUVIA_TLS_CERT", "RUVIA_TLS_KEY")) {
-            listener.https_ = env.get<std::uint16_t>("RUVIA_HTTPS_PORT").value_or(8444);
+            ruvia::https_service https{.port_ = env.get<std::uint16_t>("RUVIA_HTTPS_PORT").value_or(8444), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = std::move(*identity)}}};
 #if defined(RUVIA_ENABLE_HTTP3)
-            listener.http3_ = listener.https_;
+            https.transport_ = ruvia::http3_service{.port_ = https.port_};
 #endif
-            listener.tls_.identities_ = ruvia::tls_fixed_identities{.primary_ = std::move(*identity)};
+            listener.service_ = ruvia::mixed_http_service{.http_port_ = port, .https_ = std::move(https)};
         }
         app.append_listener(std::move(listener))
             .set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})

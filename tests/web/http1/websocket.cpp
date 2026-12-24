@@ -588,7 +588,7 @@ class http1_tunnel_routes final {
         o.ended_ = true;
         co_await t.finish();
     }
-    ruvia::task<ruvia::http_response> hints(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> hints(ruvia::buffered_context& c) {
         std::string link("</asset>; rel=preload");
         const std::array links{ruvia::http_header_view{"link", link}};
         auto first = c.inform(ruvia::http_interim_response_head(ruvia::http_status::early_hints, links));
@@ -613,13 +613,14 @@ class http1_tunnel_routes final {
         co_await std::move(second);
         co_return c.text("final");
     }
-    ruvia::task<void> cold_hints(ruvia::context& c) {
+    ruvia::task<void> cold_hints(ruvia::stream_context& c) {
         auto cold = c.inform(ruvia::http_interim_response_head(ruvia::http_status::early_hints));
         (void)c.inform(ruvia::http_interim_response_head(ruvia::http_status::processing));
-        if (co_await c.stream().commit() == ruvia::stream_commit_result::completed) {
+        auto writer = co_await c.stream().commit();
+        if (!writer) {
             co_return;
         }
-        co_await c.stream().write("cold-final");
+        co_await writer->write("cold-final");
         bool rej = false;
         try {
             co_await std::move(cold);

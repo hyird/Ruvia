@@ -711,12 +711,6 @@ void observe_tls_client_hello(SSL& tls, const tls_client_hello_observation& obse
 
 namespace {
 
-// In-memory PEM text of a tls_identity_config, borrowed while it is parsed.
-struct tls_identity_pem final {
-    std::string_view certificate_chain_;
-    std::string_view private_key_;
-};
-
 void validate_ocsp_response(std::span<const std::byte> bytes) {
     if (bytes.empty()) {
         return;
@@ -749,13 +743,6 @@ void validate_ocsp_response(std::span<const std::byte> bytes) {
         throw std::invalid_argument("TLS OCSP response must be a DER OCSPResponse");
     }
 }
-
-// One identity's validated source and the password its key needs.
-struct tls_identity_source final {
-    std::variant<tls_identity_files, tls_identity_pem> location_;
-    std::string_view private_key_password_;
-    std::span<const std::byte> ocsp_response_;
-};
 
 [[nodiscard]] tls_identity_source make_tls_identity_source(const tls_identity_config& identity) {
     const std::span<const std::byte> ocsp_response = identity.ocsp_response_;
@@ -810,33 +797,7 @@ struct tls_identity_source final {
     return address;
 }
 
-// Every identity setting of one tls_config, validated before anything is read.
-class tls_identity_plan final {
-public:
-    tls_identity_plan(const tls_config& config);
-
-    [[nodiscard]] std::shared_ptr<const http_server_tls_identities> load() const;
-
-private:
-    struct named_source final {
-        // ASCII lowercase; a wildcard keeps the parent domain after its "*.".
-        std::string name_;
-        bool wildcard_;
-        tls_identity_source source_;
-    };
-
-    struct addressed_source final {
-        asio::ip::address address_;
-        tls_identity_source source_;
-    };
-
-    std::optional<tls_identity_source> primary_;
-    std::shared_ptr<tls_certificate_store> store_;
-    std::shared_ptr<const tls_certificate_selector> selector_;
-    tls_certificate_id default_certificate_{};
-    std::vector<named_source> names_;
-    std::vector<addressed_source> addresses_;
-};
+}  // namespace
 
 tls_identity_plan::tls_identity_plan(const tls_config& config) {
     if (const auto* stored = std::get_if<tls_stored_identity>(&config.identities_)) {
@@ -927,6 +888,8 @@ std::shared_ptr<const http_server_tls_identities> tls_identity_plan::load() cons
     return identities;
 }
 
+namespace {
+
 [[nodiscard]] asio::ssl::verify_mode http_server_tls_verify_mode(tls_client_certificate_requirement requirement) noexcept {
     auto mode = asio::ssl::verify_peer;
     if (requirement == tls_client_certificate_requirement::required) {
@@ -987,27 +950,23 @@ const http_server_tls_identities::identity& http_server_tls_identities::select(s
     return *primary_;
 }
 
-void validate_http_server_tls(const tls_config& config) {
-    validate_tls_record_limit(config.max_outgoing_records_);
-    const tls_identity_plan identities(config);
-    (void)client_ca_file(config);
+http_server_tls_plan::http_server_tls_plan(const tls_config& config) :
+    identities_(config),
+    client_ca_(client_ca_file(config)),
+    requirement_(config.client_certificates_.requirement_),
+    max_outgoing_records_(config.max_outgoing_records_) {
+    validate_tls_record_limit(max_outgoing_records_);
 }
 
-http_server_listener_definition::tls load_http_server_tls(const tls_config& config) {
-    validate_tls_record_limit(config.max_outgoing_records_);
-    // Every setting is validated before any credential is read.
-    const tls_identity_plan identities(config);
-    const auto& client = config.client_certificates_;
-    auto client_ca = client_ca_file(config);
-
-    http_server_listener_definition::tls tls(identities.load());
-    tls.max_outgoing_records_ = config.max_outgoing_records_;
-    if (client_ca.has_value()) {
-        auto trust_store = load_tls_trust_store(*client_ca);
+http_server_listener_definition::tls load_http_server_tls(http_server_tls_plan&& plan) {
+    http_server_listener_definition::tls tls(plan.identities_.load());
+    tls.max_outgoing_records_ = plan.max_outgoing_records_;
+    if (plan.client_ca_) {
+        auto trust_store = load_tls_trust_store(*plan.client_ca_);
         tls.client_certificates_.emplace(http_server_listener_definition::tls_client_certificate_policy{
-            .requirement_ = client.requirement_,
+            .requirement_ = plan.requirement_,
             .client_ca_ = std::move(trust_store),
-            .ca_file_ = std::move(*client_ca),
+            .ca_file_ = std::move(*plan.client_ca_),
         });
     }
     return tls;

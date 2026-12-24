@@ -1,5 +1,6 @@
 #include "ruvia/streaming.h"
 
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -14,6 +15,7 @@
 
 #include "context/context_access.h"
 #include "context/http_field_snapshot.h"
+#include "context/response_stream_state.h"
 #include "routing/route_table.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
@@ -43,26 +45,35 @@ constexpr const char* response_stream_lane_in_progress = "response stream output
 
 namespace ruvia {
 
-sse_writer::sse_writer(const sse_writer& other) noexcept :
-    writer_(other.writer_),
-    registration_(other.registration_, *this) {}
+detail::response_stream_handle::response_stream_handle(response_stream_channel& channel) :
+    channel_(&channel),
+    registration_(channel.operation_scope_, *this) {
+    registration_.require_active();
+}
 
-sse_writer::sse_writer(sse_writer&& other) noexcept :
-    writer_(std::exchange(other.writer_, nullptr)),
+detail::response_stream_handle::response_stream_handle(response_stream_handle&& other) noexcept :
+    channel_(std::exchange(other.channel_, nullptr)),
     registration_(std::move(other.registration_), *this) {}
 
-sse_writer::sse_writer(response_stream_writer& writer) noexcept :
-    writer_(writer.operation_scope_.active() ? &writer : nullptr),
-    registration_(writer.operation_scope_, *this) {}
-
-response_stream_writer& sse_writer::writer() const {
-    registration_.require_active();
-    return *writer_;
+detail::response_stream_channel& detail::response_stream_handle::channel() const {
+    if (channel_ == nullptr) {
+        throw std::logic_error("response stream handle is no longer active");
+    }
+    return *channel_;
 }
 
-void sse_writer::expire_capability() noexcept {
-    writer_ = nullptr;
+bool detail::response_stream_handle::aborted() const noexcept {
+    return channel_ == nullptr || channel_->aborted();
 }
+
+response_stream_head::response_stream_head(detail::response_stream_channel& channel) :
+    handle_(channel) {}
+sse_head::sse_head(detail::response_stream_channel& channel) :
+    head_(channel) {}
+response_stream_writer::response_stream_writer(detail::response_stream_channel& channel) :
+    handle_(channel) {}
+sse_writer::sse_writer(detail::response_stream_channel& channel) :
+    writer_(channel) {}
 
 task<std::optional<std::string_view>> detail::read_text_chunk(task<std::optional<std::span<const std::byte>>> read) {
     const auto chunk = co_await std::move(read);
@@ -98,87 +109,134 @@ task<std::optional<std::string_view>> body_reader::read_text(operation_options o
     return operation_scope_.attach(read_body<std::string_view>(read_, read_active_, std::move(operation)));
 }
 
-void response_stream_writer::require_output() const {
-    require_active();
-    if (worker_ == nullptr || context_ == nullptr) {
-        throw std::logic_error("response stream is not bound to a request");
+bool detail::response_stream_channel::committed() const noexcept {
+    return state_.committed();
+}
+
+void detail::response_stream_channel::require_uncommitted() const {
+    // Another cold head operation may have committed a response or upgraded
+    // the request since the caller acquired its head. Check under the lane.
+    if (context_->committed()) {
+        throw std::logic_error("response stream is already committed");
     }
 }
 
-task<stream_commit_result> response_stream_writer::commit(operation_options operation) & {
-    require_output();
-    return operation_scope_.attach(detail::run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, *interrupts_, *worker_, std::move(operation), context_, &detail::context_access::reset_interrupted_request, "response stream commit", [target = target_, commit = commit_] {
-        return commit(target);
+template <typename writer_type>
+task<std::optional<writer_type>> detail::response_stream_channel::commit(operation_options operation, function_ref<void()> prepare) {
+    // run_interrupted_write_lane owns this closure until its task completes.
+    // Forwarding prepares metadata under the same lease, before any sink I/O.
+    return operation_scope_.attach(run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, interrupts_, worker_, std::move(operation), context_, &context_access::reset_interrupted_request, "response stream commit", [this, prepare]() -> task<std::optional<writer_type>> {
+        require_uncommitted();
+        if (prepare) {
+            prepare();
+        }
+        co_await commit_(target_);
+        if (state_.ended()) {
+            co_return std::nullopt;
+        }
+        co_return writer_type(*this);
     }));
 }
 
-task<stream_commit_result> detail::streaming_access::commit_prepared(response_stream_writer& writer, function_ref<void()> prepare, operation_options operation) {
-    writer.require_output();
-    return writer.operation_scope_.attach(detail::run_interrupted_write_lane(writer.output_active_, response_stream_lane_in_progress, *writer.interrupts_, *writer.worker_, std::move(operation), writer.context_, &detail::context_access::reset_interrupted_request, "response stream commit", [target = writer.target_, commit = writer.commit_, prepare] {
-        prepare();
-        return commit(target);
+template task<std::optional<response_stream_writer>> detail::response_stream_channel::commit<response_stream_writer>(operation_options, function_ref<void()>);
+
+task<std::optional<response_stream_writer>> response_stream_head::commit(operation_options operation) && {
+    auto result = handle_.channel().commit<response_stream_writer>(std::move(operation));
+    handle_.consume();
+    return result;
+}
+
+task<std::optional<sse_writer>> sse_head::commit(operation_options operation) && {
+    auto result = head_.handle_.channel().commit<sse_writer>(std::move(operation));
+    head_.handle_.consume();
+    return result;
+}
+
+task<void> detail::response_stream_channel::write(outbound_bytes&& chunk, operation_options operation) {
+    return operation_scope_.attach(run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, interrupts_, worker_, std::move(operation), context_, &context_access::reset_interrupted_request, "response stream write", [this, chunk = std::move(chunk)] {
+        return write_(target_, chunk.text());
     }));
 }
 
-task<stream_commit_result> sse_writer::commit(operation_options operation) & {
-    return writer().commit(std::move(operation));
-}
-
-task<void> response_stream_writer::write(outbound_bytes chunk, operation_options operation) & {
-    require_output();
-    return operation_scope_.attach(detail::run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, *interrupts_, *worker_, std::move(operation), context_, &detail::context_access::reset_interrupted_request, "response stream write", [target = target_, write = write_, chunk = std::move(chunk)] {
-        return write(target, chunk.text());
+task<void> detail::streaming_access::write_borrowed(response_stream_channel& writer, borrowed_text chunk, operation_options operation) {
+    return writer.operation_scope_.attach(run_interrupted_write_lane(writer.output_active_, response_stream_lane_in_progress, writer.interrupts_, writer.worker_, std::move(operation), writer.context_, &context_access::reset_interrupted_request, "response stream write", [&writer, chunk] {
+        return writer.write_(writer.target_, chunk.view());
     }));
 }
 
-task<void> detail::streaming_access::write_borrowed(response_stream_writer& writer, borrowed_text chunk, operation_options operation) {
-    writer.require_output();
-    return writer.operation_scope_.attach(detail::run_interrupted_write_lane(writer.output_active_, response_stream_lane_in_progress, *writer.interrupts_, *writer.worker_, std::move(operation), writer.context_, &detail::context_access::reset_interrupted_request, "response stream write", [target = writer.target_, write = writer.write_, chunk] {
-        return write(target, chunk.view());
-    }));
-}
-
-void detail::streaming_access::abort_committed(response_stream_writer& writer) noexcept {
+void detail::streaming_access::abort_committed(response_stream_channel& writer) noexcept {
     if (writer.context_ != nullptr && writer.committed() && !writer.aborted()) {
         context_access::reset_interrupted_request(writer.context_);
     }
 }
 
-task<void> response_stream_writer::writeln(outbound_bytes chunk, operation_options operation) & {
-    require_active();
-    auto owned = std::move(chunk).take_text();
-    owned.push_back('\n');
-    return write(std::move(owned), std::move(operation));
+task<void> response_stream_writer::write(outbound_bytes chunk, operation_options operation) & {
+    return handle_.channel().write(std::move(chunk), std::move(operation));
 }
 
-task<sleep_status> response_stream_writer::sleep(timeout_duration duration, stop_token stop) & {
-    require_active();
+task<void> response_stream_writer::writeln(outbound_bytes chunk, operation_options operation) & {
+    auto& channel = handle_.channel();
+    auto owned = std::move(chunk).take_text();
+    owned.push_back('\n');
+    return channel.write(std::move(owned), std::move(operation));
+}
+
+task<sleep_status> detail::response_stream_channel::sleep(timeout_duration duration, stop_token stop) {
     return operation_scope_.attach(start_linked_operation({.stop_token_ = std::move(stop)}, stop_token_, [target = target_, start_sleep = sleep_, duration](const operation_options& linked) {
         // The sink takes its own token before returning the cold task.
         return start_sleep(target, duration, linked.stop_token_);
     }));
 }
 
-task<void> response_stream_writer::finish(argument_list<http_header_view> trailers, operation_options operation) & {
-    require_output();
-    auto owned = detail::http_field_snapshot::response_trailers(trailers.span());
-    return operation_scope_.attach(detail::run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, *interrupts_, *worker_, std::move(operation), context_, &detail::context_access::reset_interrupted_request, "response stream end", [target = target_, end = end_, fields = std::move(owned)]() mutable {
-        return end(target, std::move(fields));
+task<sleep_status> response_stream_writer::sleep(timeout_duration duration, stop_token stop) & {
+    return handle_.channel().sleep(duration, std::move(stop));
+}
+
+bool response_stream_writer::aborted() const noexcept {
+    return handle_.aborted();
+}
+
+task<void> detail::response_stream_channel::finish(argument_list<http_header_view> trailers, operation_options operation, finish_from origin) {
+    auto owned = http_field_snapshot::response_trailers(trailers.span());
+    return operation_scope_.attach(run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, interrupts_, worker_, std::move(operation), context_, &context_access::reset_interrupted_request, "response stream end", [this, origin, fields = std::move(owned)]() mutable {
+        if (origin == finish_from::head) {
+            require_uncommitted();
+        }
+        return end_(target_, std::move(fields));
     }));
 }
 
-task<sleep_status> sse_writer::sleep(timeout_duration duration, stop_token stop) & {
-    return writer().sleep(duration, std::move(stop));
+task<void> response_stream_head::finish(argument_list<http_header_view> trailers, operation_options operation) && {
+    auto result = handle_.channel().finish(trailers.span(), std::move(operation), detail::response_stream_channel::finish_from::head);
+    handle_.consume();
+    return result;
 }
 
-task<void> sse_writer::finish(argument_list<http_header_view> trailers, operation_options operation) & {
-    return writer().finish(trailers.span(), std::move(operation));
+task<void> sse_head::finish(argument_list<http_header_view> trailers, operation_options operation) && {
+    return std::move(head_).finish(trailers.span(), std::move(operation));
+}
+
+task<void> response_stream_writer::finish(argument_list<http_header_view> trailers, operation_options operation) && {
+    auto result = handle_.channel().finish(trailers.span(), std::move(operation));
+    handle_.consume();
+    return result;
+}
+
+task<sleep_status> sse_writer::sleep(timeout_duration duration, stop_token stop) & {
+    return writer_.sleep(duration, std::move(stop));
+}
+
+bool sse_writer::aborted() const noexcept {
+    return writer_.aborted();
+}
+
+task<void> sse_writer::finish(argument_list<http_header_view> trailers, operation_options operation) && {
+    return std::move(writer_).finish(trailers.span(), std::move(operation));
 }
 
 task<void> sse_writer::write(const sse_message& message, operation_options operation) & {
-    auto& stream_writer = writer();
-    auto frame = format_sse_message(message);
-    return stream_writer.write(std::move(frame), std::move(operation));
+    auto& channel = writer_.handle_.channel();
+    return channel.write(format_sse_message(message), std::move(operation));
 }
 
 task<std::optional<multipart_stream_part>> multipart_reader::read(operation_options operation) & {

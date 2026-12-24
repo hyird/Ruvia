@@ -47,7 +47,7 @@ public:
     RUVIA_ROUTES_END
 
 private:
-    ruvia::task<ruvia::http_response> health(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> health(ruvia::buffered_context& c) {
         co_return c.text("ready\n");
     }
 
@@ -177,10 +177,9 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("usage: ruvia_example_realtime_tunnels [--client [1|2]]");
         }
 
-        ruvia::listen_config listener{.address_ = "127.0.0.1", .http_ = 8084};
+        ruvia::listen_config listener{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = 8084}};
         if (auto identity = env.identity("RUVIA_TLS_CERT", "RUVIA_TLS_KEY")) {
-            listener.https_ = 8445;
-            listener.tls_.identities_ = ruvia::tls_fixed_identities{.primary_ = std::move(*identity)};
+            listener.service_ = ruvia::mixed_http_service{.http_port_ = 8084, .https_ = {.port_ = 8445, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = std::move(*identity)}}}};
         }
         app.set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
             .set_server_config({.max_websocket_message_bytes_ = 16 * 1024 * 1024})

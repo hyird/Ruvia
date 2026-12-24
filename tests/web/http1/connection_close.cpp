@@ -38,10 +38,10 @@ class connection_close_routes final {
     RUVIA_GET_WS("/close/ws-read", ws_read, {});
     RUVIA_ROUTES_END
 
-    ruvia::task<ruvia::http_response> item(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> item(ruvia::buffered_context& c) {
         co_return c.text("item");
     }
-    ruvia::task<ruvia::http_response> large(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> large(ruvia::buffered_context& c) {
         co_return c.text(std::string(large_response_bytes, 'L'));
     }
     ruvia::task<void> ws_close(ruvia::upgraded_context&, ruvia::websocket&) {
@@ -75,7 +75,7 @@ TEST(Ruvia, server_closes_connections_gracefully) {
         [](ruvia::router& routes) {
         routes.controllers<connection_close_routes>();
     },
-        {.server_ = {.idle_timeout_ = idle_timeout, .connection_scan_interval_ = 5ms}, .listener_ = ruvia::listen_config{.address_ = "127.0.0.1", .http_ = plain_ep.port(), .https_ = tls_ep.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}}}});
+        {.server_ = {.idle_timeout_ = idle_timeout, .connection_scan_interval_ = 5ms}, .listener_ = ruvia::listen_config{.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = plain_ep.port(), .https_ = {.port_ = tls_ep.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}}}}}});
 
     // 1. Lingering close preserves final response despite unread request content.
     {

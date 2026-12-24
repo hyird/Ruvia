@@ -672,7 +672,7 @@ TEST(Ruvia, http1_client_empty_accept_encoding_requests_identity) {
         return [](asio::io_context& io_ref, ruvia::event_loop_ref loop_ref, ruvia::worker_ref worker_val, const std::string& rep, std::vector<std::optional<std::string>>& encs) -> ruvia::task<void> {
             ruvia::test::tcp_port_reservation port(io_ref);
             ruvia::router routes(worker_val);
-            routes.add("GET", "/representation", [&](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+            routes.add("GET", "/representation", [&](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
                 encs.emplace_back(c.request().header("Accept-Encoding"));
                 co_return c.text(rep);
             });
@@ -681,7 +681,7 @@ TEST(Ruvia, http1_client_empty_accept_encoding_requests_identity) {
                 return routes.dispatch(s);
             }},
                 {.compression_ = ruvia::compression_config{.min_bytes_ = 16}});
-            server.append_listener({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
+            server.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port(), .dispatch_ = ruvia::http_dispatch::request_stream}});
             co_await server.start();
             std::exception_ptr failure;
             try {

@@ -464,7 +464,7 @@ std::optional<db_query> db_relation_plan::prepare_entity_read(const db_query& qu
         if (query.has_grouping() || !s.set_operations_.empty() || !s.distinct_on_.empty()) {
             throw std::invalid_argument("paged relation loading requires an ungrouped SELECT without set operations or DISTINCT ON");
         }
-        if (s.lock_ && s.lock_->skip_locked_) {
+        if (s.lock_ && s.lock_->wait_ == db_row_lock_wait::skip_locked) {
             throw std::invalid_argument("paged relation loading cannot combine SKIP LOCKED with collection expansion");
         }
     }
@@ -513,7 +513,6 @@ std::optional<db_query> db_relation_plan::prepare_entity_read(const db_query& qu
         .include_pagination_ = false,
         .include_lock_ = false,
         .include_ctes_ = false,
-        .include_cache_ = false,
         .replacement_orders_ = resolved_orders,
     });
     auto& rank_storage = ranked.storage();

@@ -352,7 +352,7 @@ public:
     RUVIA_GET_WS("/fluent/websocket", websocket_echo, (ruvia::websocket_route_config{.subprotocols_ = {"echo.v1"}, .require_subprotocol_ = true, .deflate_ = {.enabled_ = true}}));
     RUVIA_ROUTES_END
 
-    ruvia::task<ruvia::http_response> inspect(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> inspect(ruvia::buffered_context& c) {
         const auto body = co_await c.read_body_bytes_view();
         fluent_client_observation obs;
         obs.set<"method">(c.request().method()).set<"body">(std::string_view(reinterpret_cast<const char*>(body.data()), body.size())).set<"query">(c.request().query("escaped name").value_or("")).set<"single_header">(c.request().header("x-owned").value_or("")).set<"span_header">(c.request().header("x-span").value_or("")).set<"authorization">(c.request().header("authorization").value_or("")).set<"proxy_authorization">(c.request().header("proxy-authorization").value_or("")).set<"cookie">(c.request().header("cookie").value_or("")).set<"content_type">(c.request().header("content-type").value_or("")).set<"authority">(c.request().authority().empty() ? c.request().header("host").value_or("") : c.request().authority());
@@ -361,13 +361,13 @@ public:
         co_return c.json(obs, {.headers_ = std::span(headers).first(cookie ? 4 : 3)});
     }
 
-    ruvia::task<ruvia::http_response> redirect(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> redirect(ruvia::buffered_context& c) {
         (void)co_await c.read_body_bytes_view();
         const std::array headers{ruvia::http_header_view{"location", c.request().query("location").value_or("/fluent/inspect")}};
         co_return c.text("redirect", {.status_ = ruvia::http_status_code(c.request().query<std::uint16_t>("status").value().value_or(302)), .headers_ = headers});
     }
 
-    ruvia::task<ruvia::http_response> redirect_fragment(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> redirect_fragment(ruvia::buffered_context& c) {
         constexpr std::string_view locations[]{"redirect-fragment?hop=1#section", "?hop=2", "?hop=3#", "?hop=4", "../fluent/inspect?escaped%20name=landed#last"};
         const auto hop = c.request().query<std::size_t>("hop").value().value_or(0);
         if (hop >= std::size(locations)) {
@@ -377,28 +377,27 @@ public:
         co_return c.text("redirect", {.status_ = ruvia::http_status::found, .headers_ = headers});
     }
 
-    ruvia::task<ruvia::http_response> hold(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> hold(ruvia::buffered_context& c) {
         ++host_cancel_waiters;
         (void)co_await ruvia::sleep_for(c.worker(), 5s, c.stop_token());
         co_return c.text("released");
     }
 
-    ruvia::task<void> host_cancel(ruvia::context& c) {
+    ruvia::task<void> host_cancel(ruvia::stream_context& c) {
         ruvia::stop_source independent;
         if (const auto code = co_await client_error_code(c.http_client("source").with_options({.timeout_ = 500ms, .stop_token_ = independent.token()}).get("/fluent/hold").send());
             code == std::make_error_code(std::errc::operation_canceled) && !independent.stop_requested()) {
             ++host_cancelled_requests;
         }
         if (!c.stop_token().stop_requested()) {
-            auto& output = c.stream_text();
-            if (co_await output.commit() == ruvia::stream_commit_result::body) {
-                co_await output.write("finished");
-                co_await output.finish();
+            if (auto output = co_await c.stream_text().commit()) {
+                co_await output->write("finished");
+                co_await std::move(*output).finish();
             }
         }
     }
 
-    ruvia::task<ruvia::http_response> registered_redirect(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> registered_redirect(ruvia::buffered_context& c) {
         const auto& targets = *c.worker_state<std::shared_ptr<redirect_destinations>>();
         const auto mode = c.request().query("mode").value_or("cross");
         const auto& target = mode == "unregistered" ? targets.unregistered_ : targets.destination_;
@@ -409,28 +408,26 @@ public:
         co_return c.response_body(body.bytes(), {.status_ = status});
     }
 
-    ruvia::task<void> stream_source(ruvia::context& c) {
+    ruvia::task<void> stream_source(ruvia::stream_context& c) {
         if (c.request().query("mode") == "decoded-trailer") {
             const std::array headers{ruvia::http_header_view{"Content-Encoding", "gzip"}, ruvia::http_header_view{"Trailer", "Content-Digest, ETag, Repr-Digest, X-Finished"}};
-            auto& out = c.stream({.headers_ = headers});
-            if (co_await out.commit() == ruvia::stream_commit_result::body) {
-                co_await out.write(encoded_representation);
+            if (auto out = co_await c.stream({.headers_ = headers}).commit()) {
+                co_await out->write(encoded_representation);
                 const std::array trailers{ruvia::http_header_view{"Content-Digest", encoded_digest}, ruvia::http_header_view{"ETag", "\"gzip-v1\""}, ruvia::http_header_view{"Repr-Digest", encoded_digest}, ruvia::http_header_view{"X-Finished", "yes"}};
-                co_await out.finish(trailers);
+                co_await std::move(*out).finish(trailers);
             }
             co_return;
         }
         const std::array headers{ruvia::http_header_view{"x-stream-source", "retained"}, ruvia::http_header_view{"Content-Type", "application/octet-stream"}, ruvia::http_header_view{"Date", "Thu, 01 Jan 1970 00:00:00 GMT"}, ruvia::http_header_view{"Link", "</first>; rel=preload"}, ruvia::http_header_view{"Link", "</second>; rel=preload"}, ruvia::http_header_view{"Trailer", "Content-Digest, ETag, Repr-Digest, X-Finished"}};
-        auto& out = c.stream({.status_ = ruvia::http_status::created, .headers_ = headers});
-        if (co_await out.commit() == ruvia::stream_commit_result::body) {
-            co_await out.write("first");
-            co_await out.write("second");
+        if (auto out = co_await c.stream({.status_ = ruvia::http_status::created, .headers_ = headers}).commit()) {
+            co_await out->write("first");
+            co_await out->write("second");
             const std::array trailers{ruvia::http_header_view{"Content-Digest", streamed_body_digest}, ruvia::http_header_view{"ETag", "\"stream-v1\""}, ruvia::http_header_view{"Repr-Digest", streamed_body_digest}, ruvia::http_header_view{"X-Finished", "yes"}};
-            co_await out.finish(trailers);
+            co_await std::move(*out).finish(trailers);
         }
     }
 
-    ruvia::task<ruvia::http_response> framed_source(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> framed_source(ruvia::buffered_context& c) {
         const auto mode = c.request().query("mode").value_or("");
         if (mode == "decoded" || mode == "raw") {
             ruvia::http_response resp;
@@ -454,7 +451,7 @@ public:
         co_return resp;
     }
 
-    ruvia::task<void> pipe_fixed(ruvia::context& c) {
+    ruvia::task<void> pipe_fixed(ruvia::stream_context& c) {
         const auto mode = c.request().query("mode").value_or("");
         auto req = c.http_client("source").get(mode == "decoded-trailer" ? "/fluent/stream-source" : "/fluent/framed-source");
         const bool range = mode.starts_with("range");
@@ -469,10 +466,7 @@ public:
         auto forwarding = resp.pipe_to(c);
         if (mode == "committed") {
             const std::array empty{ruvia::http_header_view{"content-length", "0"}};
-            auto& out = c.stream({.headers_ = empty});
-            if (co_await out.commit() == ruvia::stream_commit_result::body) {
-                co_await out.finish();
-            }
+            co_await c.stream({.headers_ = empty}).finish();
             if (co_await throws_on_await<std::logic_error>(std::move(forwarding))) {
                 ++committed_pipe_rejections;
             }
@@ -489,10 +483,9 @@ public:
         if (range && mode == "range-partial") {
             if (co_await throws_on_await<std::logic_error>(std::move(forwarding))) {
                 const std::array headers{ruvia::http_header_view{"x-consumed", consumed_text}};
-                auto& out = c.stream_text({.status_ = ruvia::http_status::conflict, .headers_ = headers});
-                if (co_await out.commit() == ruvia::stream_commit_result::body) {
-                    co_await out.write("range already read");
-                    co_await out.finish();
+                if (auto out = co_await c.stream_text({.status_ = ruvia::http_status::conflict, .headers_ = headers}).commit()) {
+                    co_await out->write("range already read");
+                    co_await std::move(*out).finish();
                 }
             }
             co_return;
@@ -502,7 +495,7 @@ public:
         check_client(co_await std::move(forwarding));
     }
 
-    ruvia::task<void> pipe(ruvia::context& c) {
+    ruvia::task<void> pipe(ruvia::stream_context& c) {
         auto resp = unwrap_client(co_await c.http_client("source").get("/fluent/stream-source").send());
         auto forwarding = resp.pipe_to(c);
         const std::array fields{ruvia::http_header_view{"link", "</stale>"}, ruvia::http_header_view{"X-Local", "preserved"}, ruvia::http_header_view{"LINK", "</also-stale>"}, ruvia::http_header_view{"X-LOCAL", "second"}, ruvia::http_header_view{"Content-Type", "text/plain"}};
@@ -514,7 +507,7 @@ public:
         }
     }
 
-    ruvia::task<void> pipe_bounded(ruvia::context& c) {
+    ruvia::task<void> pipe_bounded(ruvia::stream_context& c) {
         auto resp = unwrap_client(co_await c.http_client("source").get("/fluent/stream-source").send());
         ruvia::stop_source stop;
         stop.request_stop();
@@ -549,8 +542,8 @@ public:
         targets_->secure_ = make_url(secure_port_.endpoint().port(), true, "localhost");
         targets_->unregistered_ = make_url(unknown_port_.endpoint().port());
         const std::array listeners{
-            ruvia::listen_config{.address_ = "127.0.0.1", .http_ = source_port_.endpoint().port(), .https_ = secure_port_.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity_.ca_file_, .private_key_file_ = identity_.private_key_file()}}}},
-            ruvia::listen_config{.address_ = "127.0.0.1", .http_ = destination_port_.endpoint().port()},
+            ruvia::listen_config{.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = source_port_.endpoint().port(), .https_ = {.port_ = secure_port_.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity_.ca_file_, .private_key_file_ = identity_.private_key_file()}}}}}},
+            ruvia::listen_config{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = destination_port_.endpoint().port()}},
         };
         auto& app = ruvia::app();
         app.set_workers({.worker_count_ = 1})

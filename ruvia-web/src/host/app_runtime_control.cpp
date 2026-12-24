@@ -5,6 +5,7 @@
 #include <optional>
 #include <stdexcept>
 #include <utility>
+#include <variant>
 
 #include "host/app_state.h"
 #include "host/runtime_control.h"
@@ -159,7 +160,7 @@ private:
         const auto owns_socket = [this](native_socket socket) noexcept {
             return detail::owns_stopped_app_listener_socket(*state_, socket);
         };
-        return detail::own_listener_configs(state_->mutex_, source, owns_socket, true);
+        return detail::own_listener_configs(state_->mutex_, source, owns_socket, http_dispatch::routes);
     }
 
     [[nodiscard]] http_server_stats stats() const {
@@ -196,8 +197,9 @@ private:
         const auto worker_count = runtime.workers_.size();
         const auto key_origin = runtime.tls_key_origin_;
         const bool needs_routes = !runtime.routes_enabled_;
-        const bool inexpensive = std::ranges::none_of(input.configs_, [needs_routes](const auto& config) {
-            return config.https_.has_value() || (needs_routes && config.dispatch_ == listener_dispatch::routes);
+        const bool inexpensive = std::ranges::none_of(input.plans(), [needs_routes](const auto& plan) {
+            const auto* dispatch = std::get_if<http_dispatch>(&plan.dispatch_);
+            return plan.tls_ || (needs_routes && dispatch && *dispatch == http_dispatch::routes);
         });
         const detail::listener_validation_options validation{.worker_count_ = worker_count, .connection_ = static_cast<bool>(state_->config_.options_.connection_), .request_stream_ = static_cast<bool>(state_->config_.options_.request_stream_)};
         const bool observe_client_hello = static_cast<bool>(state_->config_.options_.tls_client_hello_);

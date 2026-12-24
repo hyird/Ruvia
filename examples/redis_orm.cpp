@@ -60,7 +60,7 @@ private:
         response.set<"name">(user_value.get<"name">().view());
         response.set<"age">(user_value.get<"age">());
     }
-    ruvia::task<ruvia::http_response> create(ruvia::context& c, const create_cached_user& request) {
+    ruvia::task<ruvia::http_response> create(ruvia::buffered_context& c, const create_cached_user& request) {
         cached_user user_value;
         user_value.set<"id">(request.get<"id">().view());
         user_value.set<"name">(request.get<"name">().view());
@@ -74,7 +74,7 @@ private:
         fill(response, user_value);
         co_return c.json(response, {.status_ = ruvia::http_status::created});
     }
-    ruvia::task<ruvia::http_response> find(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> find(ruvia::buffered_context& c) {
         auto user_value = co_await ruvia::redis(c).repository<cached_user>(cached_user_mapping()).find_first({.where_ = cached_user::column<"id">() == c.request().param("id").value_or("")});
         if (!user_value) {
             co_return c.error_response({.status_ = ruvia::http_status::not_found, .message_ = "user not found"});
@@ -83,7 +83,7 @@ private:
         fill(response, *user_value);
         co_return c.json(response);
     }
-    ruvia::task<ruvia::http_response> adults(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> adults(ruvia::buffered_context& c) {
         const ruvia::redis_find_options find_options{.where_ = cached_user::column<"age">() >= 18, .order_ = cached_user::column<"name">().asc(), .limit_ = 20};
         auto users = co_await ruvia::redis(c).repository<cached_user>(cached_user_mapping()).find(find_options);
         cached_users_response response;
@@ -117,7 +117,7 @@ int main(int argc, char** argv) {
         const example::environment env_value(&app.env());
         auto config = example::redis_config(env_value);
         app.install(ruvia::use_redis(config))
-            .append_listener({.address_ = "127.0.0.1", .http_ = 8091})
+            .append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = 8091}})
             .set_workers({.worker_count_ = 1, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
             .add_start_hook([create_index, &failed] {
             if (!create_index) {

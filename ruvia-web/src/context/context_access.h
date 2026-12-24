@@ -57,8 +57,12 @@ struct context_access final {
         context_route_match match_;
     };
 
-    [[nodiscard]] static context make_borrowed(context_request_storage& storage) {
-        return context(storage);
+    [[nodiscard]] static buffered_context& buffered(context& value) noexcept {
+        return value.request_storage_.buffered_;
+    }
+
+    [[nodiscard]] static stream_context& stream(context& value) noexcept {
+        return value.request_storage_.stream_;
     }
 
     [[nodiscard]] static upgraded_context make_upgraded_context(context& context_value) noexcept {
@@ -66,7 +70,7 @@ struct context_access final {
     }
 
     [[nodiscard]] static ::ruvia::capability_scope& capability_scope(context& context_value) noexcept {
-        return context_value.operation_scope_;
+        return context_value.request_storage_.operation_scope_;
     }
 
     [[nodiscard]] static task<http_response> make_error_response(context& context_value, http_error_view info);

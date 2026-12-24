@@ -154,15 +154,10 @@ public:
         phase_ = phase::freezing;
         try {
             detail::router builder;
-            controller_store controllers(controller_registrars_);
-            if (!controller_registrars_.empty()) {
-                builder.declare_controllers(controller_registrars_, controllers);
-            }
-            std::vector<void*> targets;
-            targets.reserve(controller_registrars_.size() + registrations_.size());
-            for (std::size_t slot = 0; slot < controller_registrars_.size(); ++slot) {
-                targets.push_back(controllers.instance(slot));
-            }
+            builder.declare_controllers(controller_registrars_);
+            const auto controller_count = controller_registrars_.size();
+            std::vector<void*> callbacks;
+            callbacks.reserve(registrations_.size());
             for (auto& route : registrations_) {
                 const auto method = classify_http_method(route.method_);
                 const auto token = method == http_known_method::unknown ? std::string_view(route.method_) : std::string_view{};
@@ -176,11 +171,12 @@ public:
                             return make_endpoint(route, view.raw_invoke());
                         }
                     }();
-                    builder.register_owned_endpoint(targets.size(), method, token, route.path_, std::move(endpoint), {}, route.modifiers_);
-                    targets.push_back(view.raw_target());
+                    builder.register_endpoint(controller_count + callbacks.size(), method, token, route.path_, std::move(endpoint), {}, route.modifiers_);
+                    callbacks.push_back(view.raw_target());
                 }, route.handler_);
             }
             auto plan = builder.compile(configuration_);
+            controller_store controllers(controller_registrars_);
             const auto route_limits = plan->has_route_rate_limit() ? route_rate_limit_presence::present : route_rate_limit_presence::absent;
             const auto& rate_limit = configuration_.rate_limit();
             auto limiter = rate_limit || route_limits == route_rate_limit_presence::present ? std::make_unique<rate_limiter>(rate_limit ? std::optional<rate_limit_rule>(rate_limit->rule_) : std::nullopt, route_limits, rate_limit ? rate_limit->capacity_per_worker_ : default_rate_limit_capacity_per_worker) : std::unique_ptr<rate_limiter>{};
@@ -193,7 +189,7 @@ public:
             if (!configuration_.worker_states().empty()) {
                 worker_states_.emplace(configuration_.worker_states());
             }
-            auto table = std::make_unique<route_table>(*plan, std::span<void* const>(targets));
+            auto table = std::make_unique<route_table>(*plan, controllers, callbacks);
             controllers_ = std::move(controllers);
             plan_ = std::move(plan);
             table_ = std::move(table);
@@ -285,7 +281,7 @@ public:
                 http_response response;
                 {
                     const scoped_response_output buffered_output(services.response_output());
-                    response = co_await table.dispatch_bound_buffered(*resolved, context_value);
+                    response = co_await table.dispatch_bound_buffered(*resolved, context_access::buffered(context_value));
                 }
                 context_access::set_response(context_value, std::move(response));
             } else {
@@ -348,7 +344,7 @@ private:
     // The route's middleware runs before its terminal accepts the upgrade
     // through the request stream, binds the session to the context and runs
     // the handler on it; the transport finishes the session afterwards.
-    static task<void> run_upgrade_terminal(request_stream& stream, const resolved_route& resolved, context& context_value) {
+    static task<void> run_upgrade_terminal(request_stream& stream, const resolved_route& resolved, stream_context& context_value) {
         const auto& endpoint = resolved.route().endpoint();
         if (const auto* websocket_endpoint = endpoint.websocket()) {
             std::optional<websocket_accept_result> accepted;
@@ -397,7 +393,7 @@ private:
             context_access::set_response(context_value, std::move(response));
             co_return;
         }
-        auto terminal = [&stream, &resolved](context& terminal_context) {
+        auto terminal = [&stream, &resolved](stream_context& terminal_context) {
             return run_upgrade_terminal(stream, resolved, terminal_context);
         };
         std::exception_ptr failure;

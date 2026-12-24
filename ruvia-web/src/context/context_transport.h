@@ -34,39 +34,114 @@ class http_request_trailers;
 namespace detail {
 
 class http_field_snapshot;
+class response_stream_state;
+
+// One address-stable output lane per request. Public heads and writers only
+// carry revocable handles; the sink owns the authoritative protocol state.
+class response_stream_channel final {
+public:
+    using commit_type = task<void> (*)(void*);
+    using write_type = task<void> (*)(void*, std::string_view);
+    using end_type = task<void> (*)(void*, detail::http_field_snapshot&&);
+    using sleep_type = task<sleep_status> (*)(void*, timeout_duration, const stop_token&);
+    using bind_context_type = void (*)(void*, context*);
+    using release_context_type = void (*)(void*) noexcept;
+    using aborted_type = bool (*)(void*) noexcept;
+
+    // `interrupts` is the sink's; it routes stop requests to output operations.
+    response_stream_channel(const worker_ref& worker_value, void* target, operation_abort_source& interrupts, commit_type commit, write_type write, end_type end, sleep_type sleep, bind_context_type bind_context, release_context_type release_context, const response_stream_state& state, aborted_type aborted) noexcept :
+        target_(target),
+        interrupts_(interrupts),
+        commit_(commit),
+        write_(write),
+        end_(end),
+        sleep_(sleep),
+        bind_context_(bind_context),
+        release_context_(release_context),
+        state_(state),
+        aborted_(aborted),
+        worker_(worker_value),
+        operation_scope_(worker_value) {}
+
+    [[nodiscard]] bool committed() const noexcept;
+    [[nodiscard]] bool aborted() const noexcept {
+        return aborted_(target_);
+    }
+    template <typename writer_type>
+    [[nodiscard]] task<std::optional<writer_type>> commit(operation_options operation, function_ref<void()> prepare = {});
+    [[nodiscard]] task<void> write(outbound_bytes&& chunk, operation_options operation);
+    [[nodiscard]] task<sleep_status> sleep(timeout_duration duration, stop_token stop);
+    enum class finish_from { head,
+        body_or_dispatch };
+    [[nodiscard]] task<void> finish(argument_list<http_header_view> trailers = {}, operation_options operation = {}, finish_from origin = finish_from::body_or_dispatch);
+
+private:
+    friend struct streaming_access;
+    friend class response_stream_handle;
+    // The context's stop token travels with the binding so sleep() observes
+    // worker shutdown, the client leaving, and explicit subrequest cancellation.
+    // An interrupted output operation resets the request through the context.
+    void bind_context(context& context_value, stop_token stop_token_value) {
+        stop_token_ = std::move(stop_token_value);
+        bind_context_(target_, &context_value);
+        context_ = &context_value;
+    }
+
+    void release_context() noexcept {
+        operation_scope_.close();
+        release_context_(target_);
+        context_ = nullptr;
+    }
+
+    void require_uncommitted() const;
+    void* target_;
+    operation_abort_source& interrupts_;
+    commit_type commit_;
+    write_type write_;
+    end_type end_;
+    sleep_type sleep_;
+    bind_context_type bind_context_;
+    release_context_type release_context_;
+    const response_stream_state& state_;
+    aborted_type aborted_;
+    stop_token stop_token_;
+    const worker_ref& worker_;
+    context* context_{nullptr};
+    bool output_active_{false};
+    ::ruvia::capability_scope operation_scope_;
+};
+
+// The HTTP client forwards through the same byte-writer commit specialization.
+extern template task<std::optional<response_stream_writer>> response_stream_channel::commit<response_stream_writer>(operation_options, function_ref<void()>);
 
 struct streaming_access final {
     [[nodiscard]] static body_reader make_body_reader(const worker_ref& worker_value, void* target, body_reader::read_type::invoke_type read) noexcept {
         return body_reader(worker_value, target, read);
     }
 
-    [[nodiscard]] static response_stream_writer make_response_stream_writer(const worker_ref& worker_value, void* target, operation_abort_source& interrupts, response_stream_writer::commit_type commit, response_stream_writer::write_type write, response_stream_writer::end_type end, response_stream_writer::sleep_type sleep, response_stream_writer::bind_context_type bind_context, response_stream_writer::release_context_type release_context, response_stream_writer::committed_type committed, response_stream_writer::aborted_type aborted) noexcept {
-        return response_stream_writer(worker_value, target, interrupts, commit, write, end, sleep, bind_context, release_context, committed, aborted);
+    [[nodiscard]] static response_stream_channel& channel(response_stream_writer& writer) {
+        return writer.handle_.channel();
     }
 
-    [[nodiscard]] static bool& output_lane(response_stream_writer& writer) noexcept {
+    [[nodiscard]] static bool& output_lane(response_stream_channel& writer) noexcept {
         return writer.output_active_;
     }
 
-    [[nodiscard]] static ::ruvia::capability_scope& capability_scope(response_stream_writer& writer) noexcept {
+    [[nodiscard]] static ::ruvia::capability_scope& capability_scope(response_stream_channel& writer) noexcept {
         return writer.operation_scope_;
     }
 
-    // The preparation callback borrows its caller until this commit completes.
-    // It runs inside the writer's output lane, before native head submission.
-    [[nodiscard]] static task<stream_commit_result> commit_prepared(response_stream_writer& writer, function_ref<void()> prepare, operation_options operation);
-
     // The internal consumer pins immutable bytes until the awaited write finishes.
     // Public write() still takes an owning snapshot before returning its cold task.
-    [[nodiscard]] static task<void> write_borrowed(response_stream_writer& writer, borrowed_text chunk, operation_options operation);
+    [[nodiscard]] static task<void> write_borrowed(response_stream_channel& writer, borrowed_text chunk, operation_options operation);
 
-    static void abort_committed(response_stream_writer& writer) noexcept;
+    static void abort_committed(response_stream_channel& writer) noexcept;
 
-    static void bind_context(response_stream_writer& writer, context& context_value, stop_token stop_token_value) {
+    static void bind_context(response_stream_channel& writer, context& context_value, stop_token stop_token_value) {
         writer.bind_context(context_value, std::move(stop_token_value));
     }
 
-    static void release_context(response_stream_writer& writer) noexcept {
+    static void release_context(response_stream_channel& writer) noexcept {
         writer.release_context();
     }
 };

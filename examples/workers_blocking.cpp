@@ -49,7 +49,7 @@ public:
     RUVIA_ROUTES_END
 
 private:
-    ruvia::task<ruvia::http_response> stats(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> stats(ruvia::buffered_context& c) {
         auto& state_value = c.worker_state<worker_stats>();
         ++state_value.served_;
         std::string body;
@@ -67,7 +67,7 @@ private:
     // worker, which kept serving other connections meanwhile. A saturated pool
     // becomes a typed rejection; take_value() explicitly throws
     // blocking_operation_rejected, which the default error path answers with 503.
-    ruvia::task<ruvia::http_response> offload(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> offload(ruvia::buffered_context& c) {
         auto result_value = co_await c.run_blocking([input = std::string(c.request().query("input").value_or("default"))] {
             return slow_checksum(input);
         });
@@ -82,7 +82,7 @@ private:
     // The same work, with the overload answered by this handler instead of by
     // the error path, and a deadline so one wedged call cannot pin the request
     // forever.
-    ruvia::task<ruvia::http_response> offload_or_shed(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> offload_or_shed(ruvia::buffered_context& c) {
         auto result_value = co_await c.run_blocking([input = std::string("expensive input")] {
             return slow_checksum(input);
         }, {.timeout_ = std::chrono::seconds(2)});
@@ -99,7 +99,7 @@ private:
     // Cross-worker dispatch: pick a worker by key and post a job onto its
     // event loop. The job sees the SAME per-worker state instance that
     // worker's HTTP requests see.
-    ruvia::task<ruvia::http_response> fanout(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> fanout(ruvia::buffered_context& c) {
         std::size_t accepted = 0;
         for (const auto& worker : ruvia::app().worker_refs()) {
             const auto posted = worker.post([](ruvia::web_worker_context& ctx) -> ruvia::task<void> {
@@ -121,7 +121,7 @@ private:
 int main() {
     try {
         ruvia::app()
-            .append_listener({.address_ = "0.0.0.0", .http_ = 8090})
+            .append_listener({.address_ = "0.0.0.0", .service_ = ruvia::http_service{.port_ = 8090}})
             .set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
             // Each worker builds its own worker_stats before serving; the factory
             // form (use_worker_state<T>(fn)) covers non-default-constructible types.

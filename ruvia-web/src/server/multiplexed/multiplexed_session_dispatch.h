@@ -182,12 +182,8 @@ public:
     }
     operation_abort_source& output_interrupts() && = delete;
 
-    task<stream_commit_result> commit() {
-        if (state_.committed()) {
-            throw std::logic_error("response stream is already committed");
-        }
-        co_await commit_head(http_response_trailer_intent::none);
-        co_return state_.ended() ? stream_commit_result::completed : stream_commit_result::body;
+    task<void> commit() {
+        return commit_head(http_response_trailer_intent::none);
     }
 
     void bind_context(context* context_value) {
@@ -238,27 +234,20 @@ public:
     }
 
     task<void> end(http_field_snapshot trailers) {
-        // An empty terminal call is idempotent once the content ended.
-        if (state_.ended()) {
-            if (!trailers.view().empty()) {
-                throw std::logic_error("response stream is already ended");
-            }
+        const auto step = state_.plan_finish(!trailers.view().empty());
+        if (step == response_stream_state::finish_step::complete) {
             co_return;
         }
         throw_if_terminated();
         throw_if_body_failed();
 
         const auto trailer_section = validate_http_response_trailers(trailers.view());
-        const auto trailer_intent = response_trailer_intent(trailer_section);
-        if (!state_.committed()) {
-            co_await commit_head(trailer_intent);
-        }
-        throw_if_body_failed();
-        if (state_.ended()) {
-            co_return;
-        }
-        if (!trailer_section.empty()) {
-            state_.ensure_trailers_allowed();
+        if (step == response_stream_state::finish_step::commit_head) {
+            co_await commit_head(response_trailer_intent(trailer_section));
+            throw_if_body_failed();
+            if (state_.ended()) {
+                co_return;
+            }
         }
         if (compression_.active()) {
             co_await finish_streaming_response_compression(compression_, state_, [this](std::string_view encoded) {
@@ -626,7 +615,7 @@ template <typename writer_type, typename reset_type>
 // tunnel ran, or the refusal was committed on the sink.
 template <typename transport_type, typename sink_type, typename commit_upgrade_type, typename commit_websocket_type>
 [[nodiscard]] task<std::optional<http_response>> execute_multiplexed_tunnel_endpoint(sink_type& refusal_sink, const route_table& routes, const http_request& request, const resolved_route& resolved, const context_services& dispatch_services, const http_server_options& options, connection_scanner::entry& scanner_entry, inbound_buffer_account& inbound, tunnel_request_kind kind, http_response_tail& tail, commit_upgrade_type commit_upgrade, commit_websocket_type commit_websocket) {
-    auto refusal_writer = make_response_stream_writer(refusal_sink);
+    auto refusal_writer = make_response_stream_channel(refusal_sink);
     auto upgrade_services = dispatch_services;
     if (is_request_stream_tunnel_route(resolved.route())) {
         upgrade_services.bind_response_stream(refusal_writer);
@@ -877,7 +866,7 @@ template <typename adapter_type>
                 adapter.prepare_response_stream_dispatch();
                 std::optional<response_sink_type> sink_value;
                 adapter.emplace_response_sink(sink_value, request.known_method(), *options.codecs_, *tail.coding_policy().selection(), options.compression_ ? &*options.compression_ : nullptr, tail.cors(options));
-                auto response_stream = make_response_stream_writer(*sink_value);
+                auto response_stream = make_response_stream_channel(*sink_value);
                 const auto peer_aborted = [&adapter]() noexcept {
                     return adapter.stream_aborted();
                 };

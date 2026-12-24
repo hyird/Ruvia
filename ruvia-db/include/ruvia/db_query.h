@@ -2,7 +2,6 @@
 
 #ifdef RUVIA_ENABLE_DATABASE
 
-#include <chrono>
 #include <concepts>
 #include <cstddef>
 #include <memory>
@@ -12,6 +11,7 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
@@ -39,39 +39,18 @@ struct db_cte_options final {
 };
 struct db_lock_options final {
     db_row_lock mode_{db_row_lock::update};
-    bool nowait_{false};
-    bool skip_locked_{false};
+    db_row_lock_wait wait_{db_row_lock_wait::wait};
 };
 
-// INSERT ... ON CONFLICT, fields named after PostgreSQL's grammar
-// (https://www.postgresql.org/docs/current/sql-insert.html):
-//   ON CONFLICT [ ( conflict_target_ ) [ WHERE index_predicate_ ] | ON CONSTRAINT constraint_ ]
-//     DO NOTHING | DO UPDATE SET update_columns_, update_set_ [ WHERE update_where_ ]
-// db_query::on_conflict and repository upsert/on_conflict consume the same
-// struct; conflict_target_ names the target columns explicitly when DO UPDATE
-// is used, while an empty target is valid only for DO NOTHING or MariaDB.
-// span 及元素中的文本均为借用；调用入口同步复制或导入。
-// 独立保存 options 时，数组及文本 owner 必须存活到入口消费完成。
-struct db_conflict_options final {
-    borrowed_span<borrowed_text> conflict_target_{};
-    borrowed_text constraint_{};
-    db_predicate index_predicate_{};
-    bool do_nothing_{false};
-    // Each column is assigned EXCLUDED.column.
+// MariaDB ON DUPLICATE KEY UPDATE 没有显式目标、谓词或 DO NOTHING。
+struct db_any_unique_key final {
     borrowed_span<borrowed_text> update_columns_{};
     borrowed_span<db_assignment> update_set_{};
-    db_predicate update_where_{};
-    // ANDs `target.column IS DISTINCT FROM value OR ...` over the SET columns
-    // into the update condition, so an unchanged row is not rewritten.
-    bool skip_update_if_no_values_changed_{false};
-    // MariaDB matches any unique key. This explicit mode does not pretend to
-    // implement PostgreSQL's conflict target semantics.
-    bool any_unique_key_{false};
 };
 
-namespace detail {
+using db_conflict_options = std::variant<db_do_update, db_do_nothing, db_any_unique_key>;
 
-class db_transaction_state;
+namespace detail {
 
 struct db_source_column_spec final {
     borrowed_text name_{};
@@ -93,8 +72,7 @@ struct db_cte_spec final {
 
 struct db_lock_spec final {
     db_row_lock_mode mode_{db_row_lock_mode::update};
-    bool nowait_{false};
-    bool skip_locked_{false};
+    db_row_lock_wait wait_{db_row_lock_wait::wait};
     borrowed_span<borrowed_text> tables_{};
 };
 
@@ -111,21 +89,18 @@ void apply_entity_upsert(db_query& query, std::span<const db_column_info> entity
 
 template <typename derived_type>
 class db_query_clauses;
-template <typename>
-class db_command_set;
-class db_pipeline;
 class db_schema;
 template <typename>
 class db_schema_clauses;
-template <typename>
+template <typename, typename>
 class db_query_builder;
 template <typename>
 class db_write_query_builder;
-template <typename>
+template <typename, typename>
 class pg_query_builder;
 template <typename>
 class pg_write_query_builder;
-template <typename>
+template <typename, typename>
 class db_repository;
 
 class db_statement final {
@@ -155,12 +130,6 @@ public:
 private:
     friend class db_query;
     friend class detail::db_query_compiler;
-    template <typename>
-    friend class db_command_set;
-    friend struct detail::db_query_plan;
-    template <typename>
-    friend class db_query_builder;
-    friend class detail::db_query_builder_core;
     db_statement(std::string sql, std::vector<db_value> params, bool rows) :
         sql_(std::move(sql)),
         params_(std::move(params)),
@@ -209,7 +178,6 @@ public:
         __VA_ARGS__;                                                                 \
         return std::move(derived());                                                 \
     }
-    RUVIA_DETAIL_DB_QUERY_FLUENT(cache, (const db_cache_options& options = {}), derived().target_query().do_cache(options))
 
     // Replacing SELECT, GROUP BY, DISTINCT ON or RETURNING lists preserves
     // the previous clause on validation or allocation failure.
@@ -268,7 +236,7 @@ public:
     RUVIA_DETAIL_DB_QUERY_FLUENT(set, (argument_list<db_assignment> assignments), derived().target_query().do_set(assignments.span()))
     RUVIA_DETAIL_DB_QUERY_FLUENT(delete_from, (std::string_view table, std::string_view alias = {}), derived().target_query().do_delete_from(table, alias))
     // Lock target names are the unqualified FROM names or aliases they lock.
-    RUVIA_DETAIL_DB_QUERY_FLUENT(lock, (const db_lock_options& options), derived().target_query().do_lock(detail::db_lock_spec{.mode_ = detail::to_row_lock_mode(options.mode_), .nowait_ = options.nowait_, .skip_locked_ = options.skip_locked_}))
+    RUVIA_DETAIL_DB_QUERY_FLUENT(lock, (const db_lock_options& options), derived().target_query().do_lock(detail::db_lock_spec{.mode_ = detail::to_row_lock_mode(options.mode_), .wait_ = options.wait_}))
     RUVIA_DETAIL_DB_QUERY_FLUENT(clear_lock, (), derived().target_query().do_clear_lock())
     RUVIA_DETAIL_DB_QUERY_FLUENT_T((template <typename source_type>), with, (std::string_view name, const db_query_clauses<source_type>& query, const db_cte_options& options = {}), derived().target_query().do_with(name, query.target_query(), detail::db_cte_spec{.recursive_ = options.recursive_, .columns_ = options.columns_}))
     RUVIA_DETAIL_DB_QUERY_FLUENT_T((template <typename source_type>), with, (std::string_view name, db_query_clauses<source_type>&& query, const db_cte_options& options = {}), derived().target_query().do_with(name, std::move(query.target_query()), detail::db_cte_spec{.recursive_ = options.recursive_, .columns_ = options.columns_}))
@@ -350,22 +318,17 @@ private:
     friend class pg_query;
     friend class pg_schema;
     friend class db_schema;
-    friend class detail::db_transaction_state;
-    friend class db_pipeline;
-    // The result cache reads each statement's cache options.
-    friend class detail::db_query_cache_state;
-    friend struct detail::db_query_plan;
     friend class detail::db_query_builder_core;
     friend class detail::db_write_builder_core;
-    template <typename>
+    template <typename, typename>
     friend class db_query_builder;
     template <typename>
     friend class db_write_query_builder;
-    template <typename>
+    template <typename, typename>
     friend class pg_query_builder;
     template <typename>
     friend class pg_write_query_builder;
-    template <typename>
+    template <typename, typename>
     friend class db_repository;
     template <typename e_type, typename c_type>
     friend db_expression detail::entity_column_value(db_query& query, const e_type& entity);
@@ -382,7 +345,6 @@ private:
     [[nodiscard]] bool do_has_where() const;
     [[nodiscard]] bool do_has_writes() const;
     [[nodiscard]] bool do_has_grouping() const;
-    void do_cache(const db_cache_options& options);
     void do_select(std::span<const db_selection> projections);
     void do_add_select(const db_selection& projection);
     void do_from(std::string_view table, std::string_view alias);
@@ -476,15 +438,6 @@ private:
     [[nodiscard]] std::vector<std::size_t> bind_projections(std::span<const db_selection> projections);
     [[nodiscard]] std::vector<std::size_t> bind_all(std::span<const db_expr> expressions);
 
-    [[nodiscard]] bool cacheable() const;
-    [[nodiscard]] std::optional<bool> cache_enabled() const;
-    [[nodiscard]] std::optional<std::chrono::milliseconds> cache_duration() const;
-    [[nodiscard]] std::string_view cache_id() const& RUVIA_LIFETIMEBOUND;
-    std::string_view cache_id() const&& = delete;
-    [[nodiscard]] const std::vector<std::string>& cache_tags() const& RUVIA_LIFETIMEBOUND;
-    const std::vector<std::string>& cache_tags() const&& = delete;
-    [[nodiscard]] detail::db_cache_shape cache_shape() const;
-    void copy_cache(const db_query& source, detail::db_cache_shape shape);
     void with_columns(std::string_view name, const db_query& query, detail::db_cte_materialization materialization, std::span<const std::string> columns);
 
     using storage_owner_type = std::unique_ptr<detail::db_query_storage>;

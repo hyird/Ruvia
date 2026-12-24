@@ -172,7 +172,7 @@ struct tls_selected_identities final {
 // its TLS 1.2 suites are ECDHE with AEAD only, chosen by server preference;
 // renegotiation is refused. For HTTP dispatch, ALPN prefers h2 if built
 // with RUVIA_ENABLE_HTTP2, followed by http/1.1 and http/1.0. The paired
-// HTTP/3 service (listen_config::http3_)
+// HTTP/3 service (https_service::transport_)
 // uses the same identities over QUIC with TLS 1.3 only and ALPN h3 only.
 // Sessions resume across workers of the listener, in every supported TLS
 // version only under the server_name (compared ASCII case-insensitively) they
@@ -192,14 +192,6 @@ struct tls_config final {
     tls_client_certificate_config client_certificates_{};
     // 1..max_outgoing_tls_records.
     std::uint64_t max_outgoing_records_{max_outgoing_tls_records};
-    // The ALPN protocols (RFC 7301) a listener_dispatch::connection listener
-    // offers, in server preference order; empty offers h2, then http/1.1.
-    // Each name is 1..255 bytes. A client offering ALPN with none of them
-    // fails the handshake with no_application_protocol (RFC 7301 §3.2); one
-    // offering no ALPN completes it without a protocol. A routes or
-    // request_stream listener negotiates its own HTTP versions and rejects
-    // a non-empty list.
-    std::vector<std::string> alpn_{};
 };
 
 }  // namespace ruvia

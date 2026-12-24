@@ -113,17 +113,14 @@ std::size_t detail::router::append_route_middlewares(std::span<const controller_
     return body_limit;
 }
 
-void detail::router::declare_controllers(std::span<const controller_registrar> registrars, const controller_store& controllers) {
+void detail::router::declare_controllers(std::span<const controller_registrar> registrars) {
     const auto initial_route_capacity = registrars.size() * 2U;
     plan_->routes_.reserve(initial_route_capacity);
     route_hashes_.reserve(initial_route_capacity);
     route_middleware_ranges_.reserve(initial_route_capacity);
     for (std::size_t slot = 0; slot < registrars.size(); ++slot) {
-        controller_slot_ = slot;
-        controller_target_ = controllers.instance(slot);
-        registrars[slot].register_routes_(controller_target_, *this);
+        registrars[slot].register_routes_(*this, slot);
     }
-    controller_target_ = nullptr;
 }
 
 void detail::router::validate_route_target(http_known_method method, std::string_view method_token, std::string_view path, const route_endpoint& endpoint) const {
@@ -187,23 +184,13 @@ detail::compiled_route_plan_ptr_type detail::router::compile(const app_configura
     return std::move(plan_);
 }
 
-detail::compiled_route_plan_ptr_type detail::compile_route_plan(std::span<const controller_registrar> registrars, const controller_store& controllers, const app_configuration& configuration) {
+detail::compiled_route_plan_ptr_type detail::compile_route_plan(std::span<const controller_registrar> registrars, const app_configuration& configuration) {
     router routes_value;
-    routes_value.declare_controllers(registrars, controllers);
+    routes_value.declare_controllers(registrars);
     return routes_value.compile(configuration);
 }
 
-void detail::router::register_endpoint(http_known_method method, std::string_view method_token, std::string_view path, route_endpoint endpoint, void* handler_target, std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares) {
-    if (controller_target_ == nullptr) {
-        throw std::logic_error("routes are declared only while compiling the route plan");
-    }
-    if (handler_target != controller_target_) {
-        throw std::logic_error("route handler must be bound to the controller declaring it");
-    }
-    register_owned_endpoint(controller_slot_, method, method_token, path, std::move(endpoint), controller_middlewares, route_middlewares);
-}
-
-void detail::router::register_owned_endpoint(std::size_t slot, http_known_method method, std::string_view method_token, std::string_view path, route_endpoint endpoint, std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares) {
+void detail::router::register_endpoint(std::size_t slot, http_known_method method, std::string_view method_token, std::string_view path, route_endpoint endpoint, std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares) {
     if (!method_token.empty()) {
         if (!is_valid_http_method_token(method_token)) {
             throw std::invalid_argument("extension route method must be a valid HTTP method token");

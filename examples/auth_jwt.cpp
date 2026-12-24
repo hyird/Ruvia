@@ -95,7 +95,7 @@ public:
     RUVIA_ROUTES_END
 
 private:
-    ruvia::task<ruvia::http_response> token(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> token(ruvia::buffered_context& c) {
         auto options = sign_options();
         options.subject_ = c.request().query("sub").value_or("example-user");
         auto jwt = ruvia::sign_jwt(options);
@@ -107,7 +107,7 @@ private:
 
     // The middleware published the verified identity as request state; the
     // handler reads it back by type, with no out-of-band channel.
-    ruvia::task<ruvia::http_response> me(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> me(ruvia::buffered_context& c) {
         const auto& user_value = c.state().get<authenticated_user>();
         std::string reply;
         reply.append("authenticated as ");
@@ -120,7 +120,7 @@ private:
 int main() {
     try {
         (void)example::signing_key();
-        ruvia::app().append_listener({.address_ = "127.0.0.1", .http_ = 8085}).set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).run();
+        ruvia::app().append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = 8085}}).set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).run();
     } catch (...) {
         std::cerr << ruvia::exception_text(std::current_exception()) << '\n';
         return 1;

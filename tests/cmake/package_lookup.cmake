@@ -5,36 +5,44 @@ set(package_dir "${prefix}/${libdir}/cmake/ruvia")
 if(NOT DEFINED includedir OR includedir STREQUAL "")
     set(includedir "include")
 endif()
-file(REMOVE_RECURSE "${prefix}/${includedir}" "${prefix}/${libdir}" "${prefix}/installed-headers")
+# Install the exact dependency closure in each prefix. A single include/ruvia
+# directory shared by unrelated components would hide forbidden includes.
+function(install_package directory)
+    file(REMOVE_RECURSE "${directory}/${includedir}" "${directory}/${libdir}")
+    foreach(component IN ITEMS Development ${ARGN})
+        execute_process(
+            COMMAND "${CMAKE_COMMAND}" --install "${build_dir}" --config "${config}"
+                --prefix "${directory}" --component ${component}
+            OUTPUT_QUIET
+            COMMAND_ERROR_IS_FATAL ANY
+        )
+    endforeach()
+endfunction()
 set(library_components)
 foreach(component IN ITEMS core http web db)
     if(build_${component})
         list(APPEND library_components ${component})
     endif()
 endforeach()
-set(components Development ${library_components})
+install_package("${prefix}" ${library_components})
 set(seen_headers)
-foreach(component IN LISTS components)
-    execute_process(
-        COMMAND "${CMAKE_COMMAND}" --install "${build_dir}" --config "${config}"
-            --prefix "${prefix}" --component ${component}
-        OUTPUT_QUIET
-        COMMAND_ERROR_IS_FATAL ANY
-    )
-    if(component IN_LIST library_components)
-        file(GLOB current_headers RELATIVE "${prefix}/${includedir}" "${prefix}/${includedir}/ruvia/*.h")
-        list(SORT current_headers)
-        set(component_headers ${current_headers})
-        if(seen_headers)
-            list(REMOVE_ITEM component_headers ${seen_headers})
+foreach(component IN LISTS library_components)
+    # CMake records actual installs per component, including overlapping files.
+    file(STRINGS "${build_dir}/install_manifest_${component}.txt" installed_files REGEX "\\.h$")
+    set(component_headers)
+    foreach(path IN LISTS installed_files)
+        cmake_path(RELATIVE_PATH path BASE_DIRECTORY "${prefix}/${includedir}" OUTPUT_VARIABLE header)
+        if(NOT header MATCHES "^ruvia/[^/]+\\.h$" OR header IN_LIST seen_headers)
+            message(FATAL_ERROR "Invalid or duplicate installed ${component} header: ${header}")
         endif()
-        if(NOT component_headers)
-            message(FATAL_ERROR "Installed component '${component}' did not install any public headers")
-        endif()
-        string(JOIN "\n" component_headers_content ${component_headers})
-        file(WRITE "${prefix}/installed-headers/${component}.txt" "${component_headers_content}\n")
-        list(APPEND seen_headers ${component_headers})
+        list(APPEND seen_headers "${header}")
+        list(APPEND component_headers "${header}")
+    endforeach()
+    if(NOT component_headers)
+        message(FATAL_ERROR "Installed component '${component}' did not install any public headers")
     endif()
+    list(JOIN component_headers "\n" component_headers_content)
+    file(WRITE "${prefix}/installed-headers/${component}.txt" "${component_headers_content}\n")
 endforeach()
 
 file(READ "${CMAKE_CURRENT_LIST_DIR}/../../vcpkg.json" manifest)
@@ -159,14 +167,11 @@ set(producer_ipo "${producer_CMAKE_INTERPROCEDURAL_OPTIMIZATION}")
 if(NOT config STREQUAL "" AND NOT "${producer_CMAKE_INTERPROCEDURAL_OPTIMIZATION_${config_suffix}}" STREQUAL "")
     set(producer_ipo "${producer_CMAKE_INTERPROCEDURAL_OPTIMIZATION_${config_suffix}}")
 endif()
-string(REPLACE ";" "\\;" escaped_library_components "${library_components}")
-set(consumer_build "${prefix}/package-consumer")
-set(configure_args --fresh -S "${CMAKE_CURRENT_LIST_DIR}/package_consumer" -B "${consumer_build}"
+set(configure_args --fresh -S "${CMAKE_CURRENT_LIST_DIR}/package_consumer"
     -G "${producer_CMAKE_GENERATOR}" "-DCMAKE_BUILD_TYPE=${config}"
     "-DCMAKE_MSVC_RUNTIME_LIBRARY=${msvc_runtime_library}"
-    "-Druvia_DIR=${package_dir}"
-    "-Dinstall_prefix=${prefix}"
-    "-Denabled_components=${escaped_library_components}"
+    "-Dheader_manifests=${prefix}/installed-headers"
+    "-Dpackage_features=${package_features}"
     "-Dexpected_version=${expected_version}"
     "-Dproducer_ipo=${producer_ipo}"
     -DVCPKG_MANIFEST_MODE=OFF)
@@ -185,8 +190,24 @@ foreach(option IN LISTS cache_options)
         list(APPEND configure_args "-D${option}=${option_value}")
     endif()
 endforeach()
-execute_process(COMMAND "${CMAKE_COMMAND}" ${configure_args} COMMAND_ERROR_IS_FATAL ANY)
-execute_process(COMMAND "${CMAKE_COMMAND}" --build "${consumer_build}" --config "${config}"
-    COMMAND_ERROR_IS_FATAL ANY)
-execute_process(COMMAND "${CMAKE_CTEST_COMMAND}" --test-dir "${consumer_build}" -C "${config}"
-    --no-tests=error --output-on-failure COMMAND_ERROR_IS_FATAL ANY)
+set(core_components core)
+set(http_components http)
+set(web_components core http web)
+set(db_components ${web_components} db)
+foreach(component IN LISTS library_components)
+    set(install_prefix "${prefix}")
+    if(NOT "${${component}_components}" STREQUAL "${library_components}")
+        set(install_prefix "${prefix}/isolated/${component}")
+        install_package("${install_prefix}" ${${component}_components})
+    endif()
+    set(consumer_build "${prefix}/consumer-${component}")
+    execute_process(COMMAND "${CMAKE_COMMAND}" ${configure_args} -B "${consumer_build}"
+        "-Druvia_DIR=${install_prefix}/${libdir}/cmake/ruvia"
+        "-Drequested_component=${component}"
+        "-Denabled_components=${${component}_components}"
+        COMMAND_ERROR_IS_FATAL ANY)
+    execute_process(COMMAND "${CMAKE_COMMAND}" --build "${consumer_build}" --config "${config}"
+        COMMAND_ERROR_IS_FATAL ANY)
+    execute_process(COMMAND "${CMAKE_CTEST_COMMAND}" --test-dir "${consumer_build}" -C "${config}"
+        --no-tests=error --output-on-failure COMMAND_ERROR_IS_FATAL ANY)
+endforeach()

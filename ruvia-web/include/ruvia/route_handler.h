@@ -14,8 +14,8 @@
 
 namespace ruvia {
 
-using router_handler = move_only_function<task<http_response>(context&)>;
-using router_stream_handler = move_only_function<task<void>(context&)>;
+using router_handler = move_only_function<task<http_response>(buffered_context&)>;
+using router_stream_handler = move_only_function<task<void>(stream_context&)>;
 
 namespace detail {
 
@@ -40,6 +40,9 @@ concept json_route_model =
 template <typename t_type>
 inline constexpr bool is_stream_http_return = std::same_as<t_type, task<void>> || std::same_as<t_type, void>;
 
+template <typename result_type>
+using http_handler_context = std::conditional_t<is_stream_http_return<result_type>, stream_context, buffered_context>;
+
 }  // namespace detail
 
 // Both controller members and explicit router callbacks accept these results.
@@ -62,13 +65,13 @@ struct route_model_arguments final {
     }
 
     template <typename owner_type, typename result_type>
-    static auto signature(result_type (owner_type::*)(context&, const model_types&...)) -> result_type;
+    static auto signature(result_type (owner_type::*)(http_handler_context<result_type>&, const model_types&...)) -> result_type;
     template <typename owner_type, typename result_type>
-    static auto signature(result_type (owner_type::*)(context&, const model_types&...) const) -> result_type;
+    static auto signature(result_type (owner_type::*)(http_handler_context<result_type>&, const model_types&...) const) -> result_type;
     template <typename owner_type, typename result_type>
-    static auto signature(result_type (owner_type::*)(context&, const model_types&...) &) -> result_type;
+    static auto signature(result_type (owner_type::*)(http_handler_context<result_type>&, const model_types&...) &) -> result_type;
     template <typename owner_type, typename result_type>
-    static auto signature(result_type (owner_type::*)(context&, const model_types&...) const&) -> result_type;
+    static auto signature(result_type (owner_type::*)(http_handler_context<result_type>&, const model_types&...) const&) -> result_type;
 
     template <typename session_type, typename owner_type>
     static void upgrade_signature(task<void> (owner_type::*)(upgraded_context&, session_type&, const model_types&...));
@@ -79,8 +82,8 @@ struct route_model_arguments final {
     template <typename session_type, typename owner_type>
     static void upgrade_signature(task<void> (owner_type::*)(upgraded_context&, session_type&, const model_types&...) const&);
 
-    template <typename callback, typename... target_type>
-    static decltype(auto) invoke(callback&& fn, context& c, target_type&&... target) {
+    template <typename callback, typename context_type, typename... target_type>
+    static decltype(auto) invoke(callback&& fn, context_type& c, target_type&&... target) {
         return std::invoke(std::forward<callback>(fn), std::forward<target_type>(target)..., c, validated_model<model_types>(c)...);
     }
 };

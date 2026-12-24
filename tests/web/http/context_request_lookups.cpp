@@ -635,7 +635,7 @@ class invalid_final_response_routes final {
     RUVIA_GET("/server-upgrade-required-without-upgrade", upgrade_required);
     RUVIA_ROUTES_END
 
-    ruvia::task<ruvia::http_response> upgrade_required(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> upgrade_required(ruvia::buffered_context& c) {
         co_return c.text("upgrade", {.status_ = ruvia::http_status::upgrade_required});
     }
 };

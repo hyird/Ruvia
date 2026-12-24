@@ -43,20 +43,20 @@ class pipelining_routes final {
     RUVIA_GET("/pipelining/stream", stream);
     RUVIA_ROUTES_END
 
-    ruvia::task<ruvia::http_response> item(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> item(ruvia::buffered_context& c) {
         co_return c.text("item-" + std::string(c.request().param("id").value_or("")));
     }
-    ruvia::task<ruvia::http_response> large(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> large(ruvia::buffered_context& c) {
         co_return c.text(std::string(64 * 1024, 'L') + "large-end");
     }
-    ruvia::task<ruvia::http_response> hint(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> hint(ruvia::buffered_context& c) {
         const std::string val(2000, 'h');
         const ruvia::http_header_view h[] = {{"X-Hint", val}};
         const bool big = c.request().query("long").has_value();
         co_await c.inform(big ? ruvia::http_interim_response_head(ruvia::http_status::early_hints, h) : ruvia::http_interim_response_head(ruvia::http_status::early_hints));
         co_return c.text(big ? "long-hinted" : "hinted");
     }
-    ruvia::task<ruvia::http_response> too_many(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> too_many(ruvia::buffered_context& c) {
         auto r = c.text("unsendable");
         const std::string val(1024, 'v');
         for (int i = 0; i < 70; ++i) {
@@ -64,17 +64,17 @@ class pipelining_routes final {
         }
         co_return r;
     }
-    ruvia::task<ruvia::http_response> file(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> file(ruvia::buffered_context& c) {
         co_return co_await c.file({.path_ = pipelined_file()});
     }
-    ruvia::task<ruvia::http_response> echo(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> echo(ruvia::buffered_context& c) {
         const auto a = co_await c.read_body_text_view(), b = co_await c.read_body_text_view();
         co_return c.text(a == b ? "echo-" + std::string(b) : std::string("mismatch"));
     }
-    ruvia::task<void> stream(ruvia::context& c) {
+    ruvia::task<void> stream(ruvia::stream_context& c) {
         const std::string body = c.request().query("echo") ? "stream-echo-" + std::string(co_await c.read_body_text_view()) : std::string("streamed-chunk");
-        if (co_await c.stream().commit() == ruvia::stream_commit_result::body) {
-            co_await c.stream().write(body);
+        if (auto writer = co_await c.stream().commit()) {
+            co_await writer->write(body);
         }
     }
 };

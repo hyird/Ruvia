@@ -1,7 +1,30 @@
-# Shared build/install helpers used by every Ruvia component.
-# The root lists no per-target build logic of its own. Functions capture
-# CMAKE_CURRENT_SOURCE_DIR at call time, so a component invoking these resolves
-# paths against its own directory.
+# Collect declarations before project() so vcpkg and the targets consume the
+# same selection. Paths stay relative to the component, not the root project.
+function(ruvia_feature component)
+    set(fields SOURCES NO_PCH PUBLIC_HEADERS PUBLIC_DEFINITIONS PRIVATE_DEFINITIONS
+        PACKAGES PUBLIC_DEPENDENCIES DEPENDENCIES MODULES)
+    cmake_parse_arguments(PARSE_ARGV 1 group "PUBLIC" "FEATURE;MANIFEST" "${fields}")
+    if(group_UNPARSED_ARGUMENTS OR group_KEYWORDS_MISSING_VALUES)
+        message(FATAL_ERROR "Invalid ${component} feature: ${group_UNPARSED_ARGUMENTS} ${group_KEYWORDS_MISSING_VALUES}")
+    endif()
+    if(group_FEATURE AND NOT RUVIA_ENABLE_${group_FEATURE})
+        return()
+    endif()
+    if(group_PUBLIC)
+        list(APPEND group_PUBLIC_DEFINITIONS RUVIA_ENABLE_${group_FEATURE})
+    endif()
+    if(group_MANIFEST)
+        list(APPEND _ruvia_vcpkg_features "${group_MANIFEST}")
+        set(_ruvia_vcpkg_features "${_ruvia_vcpkg_features}" PARENT_SCOPE)
+    endif()
+    foreach(field IN LISTS fields)
+        if(DEFINED group_${field})
+            set(key RUVIA_${component}_${field})
+            list(APPEND ${key} ${group_${field}})
+            set(${key} "${${key}}" PARENT_SCOPE)
+        endif()
+    endforeach()
+endfunction()
 
 # Keep warnings identical for libraries and their consumers in tests/examples.
 function(ruvia_apply_warnings target)
@@ -42,17 +65,18 @@ function(ruvia_configure_native_library target visibility)
     endif()
 endfunction()
 
-# Each module declares a source once, next to its feature gate. Pure units
-# build independently of the library's networking or codec PCH.
-function(ruvia_sources target)
-    cmake_parse_arguments(PARSE_ARGV 1 units "" "" "NO_PCH")
-    target_sources(${target} PRIVATE ${units_UNPARSED_ARGUMENTS} ${units_NO_PCH})
-    if(units_NO_PCH)
-        set_source_files_properties(${units_NO_PCH} PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
-    endif()
-endfunction()
-
 function(ruvia_configure_library target component)
+    string(TOUPPER "${component}" name)
+    target_sources(${target} PRIVATE ${RUVIA_${name}_SOURCES} ${RUVIA_${name}_NO_PCH})
+    if(RUVIA_${name}_NO_PCH)
+        set_source_files_properties(${RUVIA_${name}_NO_PCH} PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+    endif()
+    target_compile_definitions(${target}
+        PUBLIC ${RUVIA_${name}_PUBLIC_DEFINITIONS}
+        PRIVATE ${RUVIA_${name}_PRIVATE_DEFINITIONS})
+    target_link_libraries(${target}
+        PUBLIC ${RUVIA_${name}_PUBLIC_DEPENDENCIES}
+        PRIVATE ${RUVIA_${name}_DEPENDENCIES})
     add_library(ruvia::${component} ALIAS ${target})
     set_target_properties(${target} PROPERTIES EXPORT_NAME ${component})
     ruvia_configure_native_library(${target} PUBLIC)
@@ -67,6 +91,12 @@ function(ruvia_configure_library target component)
 endfunction()
 
 function(ruvia_install_component target component)
+    string(TOUPPER "${component}" name)
+    if(RUVIA_${name}_MODULES)
+        install(FILES ${RUVIA_${name}_MODULES}
+            DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ruvia COMPONENT ${component})
+    endif()
+    ruvia_install_public_headers(${component} ${RUVIA_${name}_PUBLIC_HEADERS})
     install(
         TARGETS ${target} ${ARGN}
         EXPORT ruvia_${component}_targets

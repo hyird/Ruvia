@@ -59,10 +59,10 @@ public:
     RUVIA_CONNECT("lifecycle-target.test:443", echo_tunnel, {});
     RUVIA_ROUTES_END
 
-    ruvia::task<ruvia::http_response> fast(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> fast(ruvia::buffered_context& c) {
         co_return c.text(std::string_view("fast"));
     }
-    ruvia::task<ruvia::http_response> slow(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> slow(ruvia::buffered_context& c) {
         auto& s = state();
         s.slow_entered_ = true;
         const auto stop = c.stop_token();
@@ -72,7 +72,7 @@ public:
         s.slow_saw_stop_ = stop.stop_requested();
         co_return c.text(std::string_view("slow-done"));
     }
-    ruvia::task<ruvia::http_response> stuck(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> stuck(ruvia::buffered_context& c) {
         auto& s = state();
         s.stuck_entered_ = true;
         s.stuck_cancelled_ = co_await ruvia::sleep_for(c.worker(), 1h, c.stop_token()) == ruvia::sleep_status::cancelled;
@@ -162,7 +162,7 @@ struct app_session final {
 
     app_session(std::size_t workers, ruvia::server_config cfg) {
         install_hooks();
-        app_.set_workers({.worker_count_ = workers}).set_server_config(cfg).set_listeners({{.address_ = "127.0.0.1", .http_ = ep_.port()}});
+        app_.set_workers({.worker_count_ = workers}).set_server_config(cfg).set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = ep_.port()}}});
         run_.emplace(app_);
         started_ = state().started_.try_acquire_for(3s);
         EXPECT_TRUE(started_);
@@ -194,7 +194,7 @@ TEST(Ruvia, app_multi_worker_restarts_after_idle_connections_and_pending_accepts
     ruvia::test::tcp_port_reservation res(io);
     const auto ep = res.endpoint();
     for (unsigned cycle = 0; cycle < 3; ++cycle) {
-        app.set_workers({.worker_count_ = 2}).set_server_config({.connection_scan_interval_ = 5ms, .max_connections_per_worker_ = 64}).set_listeners({{.address_ = "127.0.0.1", .http_ = ep.port()}});
+        app.set_workers({.worker_count_ = 2}).set_server_config({.connection_scan_interval_ = 5ms, .max_connections_per_worker_ = 64}).set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = ep.port()}}});
         app_run run(app);
         EXPECT_TRUE(state().started_.try_acquire_for(3s));
         EXPECT_EQ(app.worker_refs().size(), 2U);
@@ -382,7 +382,7 @@ TEST(Ruvia, app_stop_during_capability_connect_returns_normally) {
     asio::io_context io;
     asio::ip::tcp::acceptor silent_redis(io, {asio::ip::address_v4::loopback(), 0});
     ruvia::test::tcp_port_reservation res(io);
-    app.set_workers({.worker_count_ = 1}).set_listeners({{.address_ = "127.0.0.1", .http_ = res.endpoint().port()}});
+    app.set_workers({.worker_count_ = 1}).set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = res.endpoint().port()}}});
     app.install(ruvia::use_redis({.port_ = silent_redis.local_endpoint().port(), .password_ = "secret", .pool_size_per_worker_ = 1, .connect_timeout_ = std::nullopt}));
 #ifdef RUVIA_ENABLE_DATABASE
 #ifdef RUVIA_ENABLE_MARIADB

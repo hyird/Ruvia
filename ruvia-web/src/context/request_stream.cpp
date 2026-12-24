@@ -54,11 +54,12 @@ void complete_request_stream(context& context_value, std::exception_ptr failure)
 }  // namespace
 
 struct request_stream_access final {
-    static task<void> run(context& context_value, const request_stream_tunnel_accept* accept_tunnel = nullptr, const request_stream_websocket_accept* accept_websocket = nullptr) {
+    static task<void> run(stream_context& context_value, const request_stream_tunnel_accept* accept_tunnel = nullptr, const request_stream_websocket_accept* accept_websocket = nullptr) {
         std::exception_ptr failure;
         {
-            request_stream stream(context_value, context_value.stream(), accept_tunnel, accept_websocket);
-            const auto callback = context_access::services(context_value).request_stream();
+            auto& services = context_access::services(context_value);
+            request_stream stream(context_value, *services.response_output().response_stream(), accept_tunnel, accept_websocket);
+            const auto callback = services.request_stream();
             try {
                 co_await callback(stream);
             } catch (...) {
@@ -74,7 +75,7 @@ namespace {
 
 // The response route of a request stream connection: the callback writes
 // through the transport's response stream, bound to the context.
-task<void> serve_request_stream(void*, context& context_value) {
+task<void> serve_request_stream(void*, stream_context& context_value) {
     return request_stream_access::run(context_value);
 }
 
@@ -106,7 +107,7 @@ bool http1_request_stream_tunnel(const http_request& request, bool content) noex
     return request.known_method() == http_known_method::connect || (!content && http1_request_offers_upgrade(request));
 }
 
-task<void> serve_request_stream_tunnel(context& context_value, const request_stream_tunnel_accept& accept, const request_stream_websocket_accept* accept_websocket) {
+task<void> serve_request_stream_tunnel(stream_context& context_value, const request_stream_tunnel_accept& accept, const request_stream_websocket_accept* accept_websocket) {
     return request_stream_access::run(context_value, &accept, accept_websocket);
 }
 

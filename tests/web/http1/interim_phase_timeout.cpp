@@ -49,31 +49,33 @@ class interim_phase_routes final {
     RUVIA_GET("/interim-phase/bulk-fixed", bulk);
     RUVIA_ROUTES_END
 
-    ruvia::task<ruvia::http_response> item(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> item(ruvia::buffered_context& c) {
         co_return c.text("item");
     }
-    ruvia::task<ruvia::http_response> hinted(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> hinted(ruvia::buffered_context& c) {
         co_await c.inform(ruvia::http_interim_response_head(ruvia::http_status::early_hints));
         (void)co_await ruvia::sleep_for(c.worker(), handler_pause);
         co_return c.text("hinted");
     }
-    ruvia::task<void> stream(ruvia::context& c) {
-        if (co_await c.stream().commit() == ruvia::stream_commit_result::completed) {
+    ruvia::task<void> stream(ruvia::stream_context& c) {
+        auto writer = co_await c.stream().commit();
+        if (!writer) {
             co_return;
         }
-        co_await c.stream().write("first-chunk");
+        co_await writer->write("first-chunk");
         (void)co_await ruvia::sleep_for(c.worker(), handler_pause);
-        co_await c.stream().write("second-chunk");
+        co_await writer->write("second-chunk");
     }
-    ruvia::task<void> bulk(ruvia::context& c) {
+    ruvia::task<void> bulk(ruvia::stream_context& c) {
         const auto len = std::to_string(bulk_bytes);
         const std::array headers{ruvia::http_header_view{"content-length", len}};
-        auto& out = c.stream({.headers_ = std::span(headers).first(c.request().path() == "/interim-phase/bulk-fixed" ? 1 : 0)});
+        auto head = c.stream({.headers_ = std::span(headers).first(c.request().path() == "/interim-phase/bulk-fixed" ? 1 : 0)});
         const auto t0 = std::chrono::steady_clock::now();
-        if (co_await out.commit() == ruvia::stream_commit_result::completed) {
+        auto out = co_await std::move(head).commit();
+        if (!out) {
             co_return;
         }
-        co_await out.write(std::string(bulk_bytes, 'b'));
+        co_await out->write(std::string(bulk_bytes, 'b'));
         bulk_write_duration_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count(), std::memory_order_relaxed);
     }
 };
@@ -117,7 +119,7 @@ TEST(Ruvia, a_handler_after_its_interim_head_is_timed_as_a_handler_not_a_write) 
         });
         routes.controllers<interim_phase_routes>();
     },
-        {.server_ = {.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout}, .listener_ = ruvia::listen_config{.address_ = "127.0.0.1", .https_ = ep.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}}}});
+        {.server_ = {.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout}, .listener_ = ruvia::listen_config{.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = ep.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}}}}});
 
     const auto out = exchange_tls(io, ep, "GET /interim-phase/item HTTP/1.1\r\nHost: localhost\r\n\r\nGET /interim-phase/hinted HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     const auto item = out.find("item"), interim = out.find("HTTP/1.1 103 ");
@@ -179,7 +181,7 @@ TEST(Ruvia, a_trickling_reader_cannot_hold_a_write_past_write_completion_timeout
             reason = info.reason_;
         }},
             {.connection_scan_interval_ = 5ms, .write_timeout_ = patient_timeout, .write_completion_timeout_ = 300ms});
-        co_await srv.add_connection_service({.address_ = "127.0.0.1", .https_ = port, .tls_ = std::move(cfg), .dispatch_ = ruvia::listener_dispatch::request_stream});
+        co_await srv.add_connection_service({.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = port, .tls_ = std::move(cfg), .dispatch_ = ruvia::http_dispatch::request_stream}});
         co_await srv.start();
         const ruvia::listener_endpoint lep{.address_ = "127.0.0.1", .port_ = port};
         srv.adopt(lep, sock.release());

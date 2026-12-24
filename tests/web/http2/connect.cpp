@@ -130,7 +130,7 @@ public:
         } catch (const std::runtime_error&) {
         }
     }
-    ruvia::task<ruvia::http_response> slow_upload(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> slow_upload(ruvia::buffered_context& c) {
         (void)co_await ruvia::sleep_for(c.worker(), 150ms);
         std::size_t n = 0;
         while (auto chunk = co_await c.body_stream().read_text()) {
@@ -138,24 +138,24 @@ public:
         }
         co_return c.text(std::to_string(n));
     }
-    ruvia::task<ruvia::http_response> after(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> after(ruvia::buffered_context& c) {
         co_return c.text("sibling");
     }
-    ruvia::task<ruvia::http_response> expect_rejected(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> expect_rejected(ruvia::buffered_context& c) {
         co_return c.text("unreachable");
     }
     ruvia::task<void> late_fin_websocket(ruvia::upgraded_context&, ruvia::websocket&) {
         co_return;
     }
-    ruvia::task<ruvia::http_response> prio_idle(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> prio_idle(ruvia::buffered_context& c) {
         c.worker_state<std::shared_ptr<connect_obs>>()->seen_urgency_ = static_cast<int>(c.request().priority().urgency_.value());
         co_return c.text("ok");
     }
-    ruvia::task<ruvia::http_response> push_parent_cancel(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> push_parent_cancel(ruvia::buffered_context& c) {
         (void)c.push({.method_ = "GET", .scheme_ = "http", .authority_ = "localhost", .target_ = "/pushed-buffered-cancel"});
         co_return c.text("parent");
     }
-    ruvia::task<ruvia::http_response> pushed_buffered_cancel(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> pushed_buffered_cancel(ruvia::buffered_context& c) {
         auto& o = *c.worker_state<std::shared_ptr<connect_obs>>();
         while (o.hold_push_) {
             (void)co_await ruvia::sleep_for(c.worker(), 1ms, c.stop_token());

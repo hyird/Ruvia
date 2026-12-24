@@ -21,7 +21,7 @@ private:
 #else
     using input_type = create_request;
 #endif
-    ruvia::task<ruvia::http_response> create(ruvia::context& c, const input_type& input) {
+    ruvia::task<ruvia::http_response> create(ruvia::buffered_context& c, const input_type& input) {
         co_return c.json(input);
     }
 };

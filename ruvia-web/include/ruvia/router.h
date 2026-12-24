@@ -43,64 +43,42 @@ namespace detail {
 
 class router_state;
 
-template <typename result_type, typename target_type, typename... model_types>
-struct route_model_call_signatures final {
-    using mutable_type = result_type (target_type::*)(context&, const model_types&...);
-    using const_type = result_type (target_type::*)(context&, const model_types&...) const;
-    using mutable_lvalue_type = result_type (target_type::*)(context&, const model_types&...) &;
-    using const_lvalue_type = result_type (target_type::*)(context&, const model_types&...) const&;
-
-    static void accept_mutable(mutable_type) noexcept;
-    static void accept_const(const_type) noexcept;
-    static void accept_mutable_lvalue(mutable_lvalue_type) noexcept;
-    static void accept_const_lvalue(const_lvalue_type) noexcept;
-};
-
-template <typename fn_type, typename... model_types>
-constexpr bool accepts_exact_http_models(route_model_arguments<model_types...>) noexcept {
+// Invocability alone would silently accept the common middleware base or
+// convert a validated model. Match both the role and the model list exactly.
+template <typename context_type, typename fn_type, typename... model_types>
+consteval bool accepts_http_callback() {
     using target_type = std::decay_t<fn_type>;
-    if constexpr (sizeof...(model_types) == 0) {
+    if constexpr (!std::invocable<target_type&, context_type&, const model_types&...>) {
         return false;
-    } else if constexpr (std::invocable<target_type&, context&, const model_types&...>) {
-        using result_type = std::invoke_result_t<target_type&, context&, const model_types&...>;
-        if constexpr (!valid_http_handler_return<result_type>) {
+    } else {
+        using result_type = std::invoke_result_t<target_type&, context_type&, const model_types&...>;
+        if constexpr (!valid_http_handler_return<result_type> || !std::same_as<context_type, http_handler_context<result_type>>) {
             return false;
         } else if constexpr (std::is_class_v<target_type> && !is_move_only_function_v<target_type>) {
-            using signatures = route_model_call_signatures<result_type, target_type, model_types...>;
-            return requires { signatures::accept_mutable(&target_type::operator()); } ||
-                requires { signatures::accept_const(&target_type::operator()); } ||
-                requires { signatures::accept_mutable_lvalue(&target_type::operator()); } ||
-                requires { signatures::accept_const_lvalue(&target_type::operator()); };
+            using call = result_type (target_type::*)(context_type&, const model_types&...);
+            using const_call = result_type (target_type::*)(context_type&, const model_types&...) const;
+            using lvalue_call = result_type (target_type::*)(context_type&, const model_types&...) &;
+            using const_lvalue_call = result_type (target_type::*)(context_type&, const model_types&...) const&;
+            return requires { static_cast<call>(&target_type::operator()); } ||
+                requires { static_cast<const_call>(&target_type::operator()); } ||
+                requires { static_cast<lvalue_call>(&target_type::operator()); } ||
+                requires { static_cast<const_lvalue_call>(&target_type::operator()); };
         } else {
-            using fn_ptr = result_type (*)(context&, const model_types&...);
-            return std::is_convertible_v<target_type, fn_ptr> || std::same_as<target_type, move_only_function<result_type(context&, const model_types&...)>>;
+            using signature = result_type(context_type&, const model_types&...);
+            return std::is_convertible_v<target_type, signature*> || std::same_as<target_type, move_only_function<signature>>;
         }
-    } else {
-        return false;
     }
 }
 
-template <typename fn_type, typename... model_types>
-concept http_callback_with_models = accepts_exact_http_models<fn_type>(route_model_arguments<model_types...>{});
-
-template <typename fn_type>
-concept http_callback_context_only = std::invocable<std::decay_t<fn_type>&, context&> && valid_http_handler_return<std::invoke_result_t<std::decay_t<fn_type>&, context&>>;
+template <typename context_type, typename fn_type, typename... model_types>
+concept accepts_route_role = accepts_http_callback<context_type, fn_type, model_types...>() ||
+    (sizeof...(model_types) != 0 && accepts_http_callback<context_type, fn_type>());
 
 template <typename fn_type, typename... model_types>
-concept router_http_callback = http_callback_with_models<fn_type, model_types...> || http_callback_context_only<fn_type>;
+concept router_http_callback = accepts_route_role<buffered_context, fn_type, model_types...> != accepts_route_role<stream_context, fn_type, model_types...>;
 
 template <typename fn_type, typename... model_types>
-constexpr bool is_stream_http_callback() noexcept {
-    using target_type = std::decay_t<fn_type>;
-    if constexpr (http_callback_with_models<fn_type, model_types...>) {
-        return is_stream_http_return<std::invoke_result_t<target_type&, context&, const model_types&...>>;
-    } else {
-        return is_stream_http_return<std::invoke_result_t<target_type&, context&>>;
-    }
-}
-
-template <typename fn_type, typename... model_types>
-concept router_stream_http_callback = router_http_callback<fn_type, model_types...> && is_stream_http_callback<fn_type, model_types...>();
+concept router_stream_http_callback = router_http_callback<fn_type, model_types...> && accepts_route_role<stream_context, fn_type, model_types...>;
 
 template <typename fn_type, typename... model_types>
 concept router_websocket_callback =
@@ -120,72 +98,50 @@ concept router_tunnel_callback =
 
 template <typename callback_type, typename... model_types>
 struct router_http_value_adapter final {
+    using models = route_model_arguments<model_types...>;
     callback_type fn_;
 
-    [[nodiscard]] static task<http_response> invoke_async_model(callback_type& fn, context& c) {
-        auto model = co_await invoke_call(fn, c);
-        co_return c.json(model);
-    }
-
-    [[nodiscard]] static task<http_response> invoke_sync_value(callback_type& fn, context& c) {
-        using result_type = decltype(invoke_call(fn, c));
-        if constexpr (std::same_as<result_type, http_response>) {
-            co_return invoke_call(fn, c);
-        } else {
-            auto model = invoke_call(fn, c);
-            co_return c.json(model);
-        }
-    }
-
-    [[nodiscard]] static decltype(auto) invoke_call(callback_type& fn, context& c) {
-        if constexpr (http_callback_with_models<callback_type, model_types...>) {
-            return route_model_arguments<model_types...>::invoke(fn, c);
-        } else {
-            return fn(c);
-        }
-    }
-
-    [[nodiscard]] task<http_response> operator()(context& c) {
-        using result_type = decltype(invoke_call(fn_, c));
+    [[nodiscard]] task<http_response> operator()(buffered_context& c) {
+        using result_type = decltype(models::invoke(fn_, c));
         if constexpr (std::same_as<result_type, task<http_response>>) {
-            return invoke_call(fn_, c);
-        } else if constexpr (unwrapped_task<result_type>::is_task) {
-            return invoke_async_model(fn_, c);
+            return models::invoke(fn_, c);
         } else {
-            return invoke_sync_value(fn_, c);
+            return invoke_value(c);
+        }
+    }
+
+private:
+    [[nodiscard]] task<http_response> invoke_value(buffered_context& c) {
+        using result_type = decltype(models::invoke(fn_, c));
+        if constexpr (std::same_as<result_type, http_response>) {
+            co_return models::invoke(fn_, c);
+        } else if constexpr (unwrapped_task<result_type>::is_task) {
+            auto model = co_await models::invoke(fn_, c);
+            co_return c.json(model);
+        } else {
+            auto model = models::invoke(fn_, c);
+            co_return c.json(model);
         }
     }
 };
 
 template <typename callback_type, typename... model_types>
 struct router_http_stream_adapter final {
+    using models = route_model_arguments<model_types...>;
     callback_type fn_;
 
-    [[nodiscard]] static task<void> invoke_sync_void(callback_type& fn, context& c) {
-        if constexpr (http_callback_with_models<callback_type, model_types...>) {
-            route_model_arguments<model_types...>::invoke(fn, c);
+    [[nodiscard]] task<void> operator()(stream_context& c) {
+        if constexpr (std::same_as<decltype(models::invoke(fn_, c)), task<void>>) {
+            return models::invoke(fn_, c);
         } else {
-            fn(c);
+            return invoke_sync(c);
         }
-        co_return;
     }
 
-    [[nodiscard]] task<void> operator()(context& c) {
-        if constexpr (http_callback_with_models<callback_type, model_types...>) {
-            using result_type = std::invoke_result_t<callback_type&, context&, const model_types&...>;
-            if constexpr (std::same_as<result_type, task<void>>) {
-                return route_model_arguments<model_types...>::invoke(fn_, c);
-            } else {
-                return invoke_sync_void(fn_, c);
-            }
-        } else {
-            using result_type = std::invoke_result_t<callback_type&, context&>;
-            if constexpr (std::same_as<result_type, task<void>>) {
-                return fn_(c);
-            } else {
-                return invoke_sync_void(fn_, c);
-            }
-        }
+private:
+    [[nodiscard]] task<void> invoke_sync(stream_context& c) {
+        models::invoke(fn_, c);
+        co_return;
     }
 };
 
@@ -193,7 +149,7 @@ template <typename callback_type, typename... model_types>
 struct router_websocket_adapter final {
     callback_type fn_;
 
-    [[nodiscard]] task<void> operator()(context& c) {
+    [[nodiscard]] task<void> operator()(stream_context& c) {
         auto& ws_ctx = detail::require_route_websocket_context(c);
         auto& ws = detail::require_route_websocket(c);
         if constexpr (sizeof...(model_types) > 0 && std::invocable<callback_type&, upgraded_context&, websocket&, const model_types&...>) {
@@ -208,7 +164,7 @@ template <typename callback_type, typename... model_types>
 struct router_tunnel_adapter final {
     callback_type fn_;
 
-    [[nodiscard]] task<void> operator()(context& c) {
+    [[nodiscard]] task<void> operator()(stream_context& c) {
         auto& tun_ctx = detail::require_route_tunnel_context(c);
         auto& tunnel = detail::require_route_tunnel(c);
         if constexpr (sizeof...(model_types) > 0 && std::invocable<callback_type&, upgraded_context&, http_tunnel&, const model_types&...>) {
@@ -222,28 +178,21 @@ struct router_tunnel_adapter final {
 template <typename fn_type, typename... model_types>
 [[nodiscard]] auto bind_router_http_callback(fn_type&& fn, route_model_arguments<model_types...>) {
     using raw_type = std::decay_t<fn_type>;
-    if constexpr (is_stream_http_callback<fn_type, model_types...>()) {
-        if (detail::is_null_callable(fn)) {
-            return router_stream_handler(nullptr);
-        }
-        if constexpr (http_callback_with_models<fn_type, model_types...>) {
-            return router_stream_handler(router_http_stream_adapter<raw_type, model_types...>{std::forward<fn_type>(fn)});
-        } else if constexpr (std::same_as<std::invoke_result_t<raw_type&, context&>, task<void>>) {
-            return router_stream_handler(std::forward<fn_type>(fn));
-        } else {
-            return router_stream_handler(router_http_stream_adapter<raw_type, model_types...>{std::forward<fn_type>(fn)});
-        }
+    constexpr bool streaming = router_stream_http_callback<fn_type, model_types...>;
+    using role = std::conditional_t<streaming, stream_context, buffered_context>;
+    using handler = std::conditional_t<streaming, router_stream_handler, router_handler>;
+    if (detail::is_null_callable(fn)) {
+        return handler(nullptr);
+    }
+    if constexpr (!accepts_http_callback<role, fn_type, model_types...>()) {
+        // Validation is still performed when the callback omits the models.
+        return bind_router_http_callback(std::forward<fn_type>(fn), route_model_arguments<>{});
+    } else if constexpr (sizeof...(model_types) == 0 && std::same_as<std::invoke_result_t<raw_type&, role&, const model_types&...>, std::conditional_t<streaming, task<void>, task<http_response>>>) {
+        return handler(std::forward<fn_type>(fn));
+    } else if constexpr (streaming) {
+        return handler(router_http_stream_adapter<raw_type, model_types...>{std::forward<fn_type>(fn)});
     } else {
-        if (detail::is_null_callable(fn)) {
-            return router_handler(nullptr);
-        }
-        if constexpr (http_callback_with_models<fn_type, model_types...>) {
-            return router_handler(router_http_value_adapter<raw_type, model_types...>{std::forward<fn_type>(fn)});
-        } else if constexpr (std::same_as<std::invoke_result_t<raw_type&, context&>, task<http_response>>) {
-            return router_handler(std::forward<fn_type>(fn));
-        } else {
-            return router_handler(router_http_value_adapter<raw_type, model_types...>{std::forward<fn_type>(fn)});
-        }
+        return handler(router_http_value_adapter<raw_type, model_types...>{std::forward<fn_type>(fn)});
     }
 }
 

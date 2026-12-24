@@ -59,24 +59,24 @@ ruvia::task<void> run_router_lending(asio::io_context& io, ruvia::event_loop_ref
         EXPECT_THROW(routes.bind_http_client("default", client), std::invalid_argument);
         EXPECT_THROW(routes.bind_worker_state(visits), std::invalid_argument);
         routes.use<ruvia::redis_session_middleware>(ruvia::redis_session_config{.session_ = {.cookie_name_ = "sid"}});
-        routes.add("GET", "/set", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+        routes.add("GET", "/set", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
             ++c.worker_state<visit_counter>().visits_;
             ruvia::session(c).set_raw_payload("private");
             co_return c.text("set");
         });
-        routes.add("GET", "/read", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+        routes.add("GET", "/read", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
             ++c.worker_state<visit_counter>().visits_;
             const auto& v = ruvia::session(c);
             co_return c.text(v.payload().empty() ? "empty" : v.payload());
         });
-        routes.add("GET", "/rotate", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+        routes.add("GET", "/rotate", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
             ruvia::session(c).regenerate();
             co_return c.text("rotate");
         });
-        routes.add("GET", "/plain", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+        routes.add("GET", "/plain", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
             co_return c.text("plain");
         });
-        routes.add("GET", "/relay", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+        routes.add("GET", "/relay", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
             auto up = co_await c.http_client().get("/plain").send();
             const auto body = co_await up.value().bytes();
             const auto stored = co_await ruvia::redis(c).get("absent");
@@ -88,7 +88,7 @@ ruvia::task<void> run_router_lending(asio::io_context& io, ruvia::event_loop_ref
         ruvia::http_server server(loop, {.request_stream_ = [&routes](ruvia::request_stream& s) {
             return routes.dispatch(s);
         }});
-        server.append_listener({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
+        server.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port(), .dispatch_ = ruvia::http_dispatch::request_stream}});
         std::exception_ptr err;
         try {
             co_await server.start();

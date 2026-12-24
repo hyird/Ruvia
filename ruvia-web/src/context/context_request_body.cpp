@@ -701,23 +701,23 @@ task<std::string_view> read_unscoped_request_body_text(context& context_value, o
 }  // namespace detail
 
 task<std::string_view> context::read_body_text_view(operation_options operation) & {
-    return operation_scope_.attach(detail::read_unscoped_request_body_text(*this, std::move(operation)));
+    return operation_scope().attach(detail::read_unscoped_request_body_text(*this, std::move(operation)));
 }
 
 task<std::span<const std::byte>> context::read_body_bytes_view(operation_options operation) & {
-    return operation_scope_.attach(read_request_body<std::span<const std::byte>>(*this, std::move(operation)));
+    return operation_scope().attach(read_request_body<std::span<const std::byte>>(*this, std::move(operation)));
 }
 
 task<std::string> context::read_body(operation_options operation) & {
-    return operation_scope_.attach(read_request_body<std::string>(*this, std::move(operation)));
+    return operation_scope().attach(read_request_body<std::string>(*this, std::move(operation)));
 }
 
 task<std::vector<multipart_part>> context::read_multipart(operation_options operation) & {
-    return operation_scope_.attach(read_request_multipart(*this, std::move(operation)));
+    return operation_scope().attach(read_request_multipart(*this, std::move(operation)));
 }
 
 task<void> context::discard_body(operation_options operation) & {
-    return operation_scope_.attach(request_storage_.body_stream_.discard(std::move(operation)));
+    return operation_scope().attach(request_storage_.body_stream_.discard(std::move(operation)));
 }
 
 body_reader& context::body_stream() & {

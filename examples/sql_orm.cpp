@@ -107,7 +107,7 @@ task<void> demonstrate_crud_and_computed(db_client& db, db_client& concurrent) {
     co_await exec.in_transaction([](db_transaction& tx) -> task<void> {
         auto repo = tx.repository<device>();
         auto cands = repo.query_builder("c");
-        cands.where(device::column<"id">() == 1).limit(1).lock({.mode_ = db_row_lock::update, .skip_locked_ = true});
+        cands.where(device::column<"id">() == 1).limit(1).lock({.mode_ = db_row_lock::update, .wait_ = db_row_lock_wait::skip_locked});
         auto claim = repo.update_builder("t");
         pg_write_query_builder(claim).update_from_cte("cands", "c");
         claim.set(device::column<"name">().set("Claimed")).where(device::column<"id">("t") == device::column<"id">("c")).returning();
@@ -195,7 +195,7 @@ task<void> demonstrate_relations(db_client& db) {
     for (const auto [sid, cid] : {std::pair{1LL, 1LL}, std::pair{1LL, 2LL}, std::pair{2LL, 2LL}}) {
         student_course l;
         l.set<"student_id">(sid).set<"course_id">(cid);
-        (void)co_await exec.repository<student_course>().upsert(l, {.conflict_target_ = keys, .do_nothing_ = true});
+        (void)co_await exec.repository<student_course>().upsert(l, db_do_nothing{db_conflict_columns{keys}});
     }
 
     const std::array<borrowed_text, 2> emp_rels{"department", "department.employees"};
@@ -240,7 +240,7 @@ task<void> run(const db_config& settings, event_loop_attachment& attachment, con
         if (redis) {
             auto exec = db->executor();
             const std::array order{device::column<"id">().asc()};
-            (void)co_await exec.repository<device>().find_and_count({.order_ = order, .limit_ = 20, .cache_ = db_cache_options{.id_ = "device-page", .duration_ = std::chrono::seconds(30)}});
+            (void)co_await exec.with_cache({.id_ = "device-page", .duration_ = std::chrono::seconds(30)}).repository<device>().find_and_count({.order_ = order, .limit_ = 20});
             const std::array<std::string_view, 1> ids{"device-page"};
             co_await exec.query_result_cache().remove(ids);
         }

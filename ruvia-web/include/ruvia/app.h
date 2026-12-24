@@ -139,7 +139,7 @@ public:
     // members clear. Stopped app only (std::logic_error while running). The
     // previous set is destroyed after releasing the application configuration
     // lock, so a target's destructor may call request_stop() or query app state. A
-    // listener whose dispatch_ needs an absent request_stream_ or connection_
+    // service that needs an absent request_stream_ or connection_
     // fails run() with std::invalid_argument.
     application& set_callbacks(http_server_callbacks callbacks) & RUVIA_LIFETIMEBOUND;
     // Runs on the run() caller after worker capabilities are ready, before

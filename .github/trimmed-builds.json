@@ -1,0 +1,80 @@
+[
+  {
+    "name": "only-core",
+    "target": "ruvia_core_unit_tests",
+    "filter": "Ruvia.task_scope_lifecycle_join_and_cancellation",
+    "options": [
+      "-DRUVIA_BUILD_WEB=OFF",
+      "-DRUVIA_BUILD_HTTP=OFF"
+    ]
+  },
+  {
+    "name": "no-web-no-h2h3",
+    "target": "ruvia_http_unit_tests",
+    "filter": "Ruvia.http1_*trailer*:RuviaHttpPrimitives.outbound_bytes_*",
+    "options": [
+      "-DRUVIA_BUILD_WEB=OFF",
+      "-DRUVIA_ENABLE_HTTP2=OFF",
+      "-DRUVIA_ENABLE_HTTP3=OFF"
+    ]
+  },
+  {
+    "name": "h2-only",
+    "target": "ruvia_http_unit_tests",
+    "filter": "Ruvia.http2_*:RuviaHttpPublicApi.http2_*",
+    "options": [
+      "-DRUVIA_BUILD_CORE=OFF",
+      "-DRUVIA_BUILD_WEB=OFF",
+      "-DRUVIA_ENABLE_HTTP2=ON",
+      "-DRUVIA_ENABLE_HTTP3=OFF"
+    ]
+  },
+  {
+    "name": "h3-only",
+    "target": "ruvia_http_unit_tests",
+    "filter": "Ruvia.http3_*:RuviaHttpPrimitives.http3_*",
+    "options": [
+      "-DRUVIA_BUILD_CORE=OFF",
+      "-DRUVIA_BUILD_WEB=OFF",
+      "-DRUVIA_ENABLE_HTTP2=OFF",
+      "-DRUVIA_ENABLE_HTTP3=ON"
+    ]
+  },
+  {
+    "name": "web-no-h2h3",
+    "target": "ruvia_web_unit_tests",
+    "filter": "Ruvia.http1_client_streaming_continue_preserves_final_trailers_and_reuses_connection:Ruvia.http_client_first_decode_failure_retains_connection_info:Ruvia.dns_disabled_cache_leaves_shared_entries_intact",
+    "options": [
+      "-DRUVIA_ENABLE_HTTP2=OFF",
+      "-DRUVIA_ENABLE_HTTP3=OFF",
+      "-DRUVIA_BUILD_EXAMPLES=ON"
+    ]
+  },
+  {
+    "name": "only-mariadb",
+    "target": "ruvia_db_sql_tests",
+    "filter": "Ruvia.db_mariadb_live_explicit_pipeline_reuses_only_prepared_no_parameter_statements:Ruvia.db_query_result_cache_mariadb_live_single_write_delivery_failure_invalidates_committed_write",
+    "options": [
+      "-DRUVIA_ENABLE_MARIADB=ON",
+      "-DRUVIA_BUILD_EXAMPLES=ON"
+    ]
+  },
+  {
+    "name": "only-postgresql",
+    "target": "ruvia_db_sql_tests",
+    "filter": "Ruvia.db_query_result_cache_postgresql_*",
+    "options": [
+      "-DRUVIA_ENABLE_POSTGRESQL=ON",
+      "-DRUVIA_BUILD_EXAMPLES=ON"
+    ]
+  },
+  {
+    "name": "only-redis",
+    "target": "ruvia_redis_tests",
+    "filter": "Ruvia.redis_watched_empty_transaction_retires_connection_when_unwatch_is_denied",
+    "options": [
+      "-DRUVIA_ENABLE_REDIS=ON",
+      "-DRUVIA_BUILD_EXAMPLES=ON"
+    ]
+  }
+]

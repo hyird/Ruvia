@@ -186,7 +186,7 @@ public:
         return response_output_;
     }
 
-    void bind_response_stream(response_stream_writer& value) noexcept {
+    void bind_response_stream(response_stream_channel& value) noexcept {
         response_output_ = context_response_output(value);
     }
 
@@ -268,7 +268,7 @@ public:
         return origin_.dispatch_depth_ == 0 ? origin_.connection_->alternative_service_ : std::string_view{};
     }
 
-    // Empty unless the connection's listener is a listener_dispatch::request_stream one.
+    // Empty unless the connection's listener uses http_dispatch::request_stream.
     [[nodiscard]] constexpr request_stream_callback_ref request_stream() const noexcept {
         return origin_.dispatch_depth_ != 0 || routing_.request_stream_cleared_ ? request_stream_callback_ref{} : origin_.connection_->request_stream_;
     }

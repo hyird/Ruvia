@@ -10,11 +10,13 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <asio/ip/address.hpp>
 #include <openssl/ssl.h>
 
+#include "ruvia/client_tls.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/tls_certificate_store.h"
 #include "ruvia/tls_config.h"
@@ -152,8 +154,52 @@ struct http_server_tls_identities final {
     tls_certificate_id default_certificate_{};
 };
 
-// Validates only local configuration; never opens or parses credentials.
-void validate_http_server_tls(const tls_config& config);
+// 计划仅借用已拥有的 PEM、口令和 OCSP；配置在绑定完成前保持地址稳定。
+struct tls_identity_pem final {
+    std::string_view certificate_chain_;
+    std::string_view private_key_;
+};
+
+struct tls_identity_source final {
+    std::variant<tls_identity_files, tls_identity_pem> location_;
+    std::string_view private_key_password_;
+    std::span<const std::byte> ocsp_response_;
+};
+
+class tls_identity_plan final {
+public:
+    explicit tls_identity_plan(const tls_config& config);
+    [[nodiscard]] std::shared_ptr<const http_server_tls_identities> load() const;
+
+private:
+    struct named_source final {
+        // ASCII lowercase; a wildcard keeps the parent domain after its "*.".
+        std::string name_;
+        bool wildcard_;
+        tls_identity_source source_;
+    };
+
+    struct addressed_source final {
+        asio::ip::address address_;
+        tls_identity_source source_;
+    };
+
+    std::optional<tls_identity_source> primary_;
+    std::shared_ptr<tls_certificate_store> store_;
+    std::shared_ptr<const tls_certificate_selector> selector_;
+    tls_certificate_id default_certificate_{};
+    std::vector<named_source> names_;
+    std::vector<addressed_source> addresses_;
+};
+
+struct http_server_tls_plan final {
+    explicit http_server_tls_plan(const tls_config& config);
+
+    tls_identity_plan identities_;
+    std::optional<tls_file_name> client_ca_;
+    tls_client_certificate_requirement requirement_;
+    std::uint64_t max_outgoing_records_;
+};
 
 // Attaches the local address a connection arrived at, which identity
 // selection matches against local-address identities. The caller keeps it

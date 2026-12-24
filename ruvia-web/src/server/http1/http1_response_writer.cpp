@@ -56,6 +56,23 @@
 namespace ruvia::detail {
 namespace {
 
+// Framing decisions have no side effects. In particular, an overrun never
+// releases a held head or stages a partial chunk before the sink aborts.
+enum class http1_stream_payload { raw,
+    head_and_data,
+    chunk,
+    overrun };
+
+[[nodiscard]] constexpr http1_stream_payload plan_stream_payload(http1_framing_kind framing, std::uint64_t remaining, std::size_t size, bool head_pending) noexcept {
+    if (framing == http1_framing_kind::known_length) {
+        if (size > remaining) {
+            return http1_stream_payload::overrun;
+        }
+        return head_pending ? http1_stream_payload::head_and_data : http1_stream_payload::raw;
+    }
+    return framing == http1_framing_kind::chunked ? http1_stream_payload::chunk : http1_stream_payload::raw;
+}
+
 // Deferred access-log entries retained across coalesced writes.
 constexpr std::size_t retained_deferred_access_entries = 64;
 
@@ -485,12 +502,8 @@ task<void> response_stream_sink::join_peer_monitor() {
     return peer_monitor_->join();
 }
 
-task<stream_commit_result> response_stream_sink::commit() {
-    if (state_.committed()) {
-        throw std::logic_error("response stream is already committed");
-    }
-    co_await commit_head(http_response_trailer_intent::none);
-    co_return state_.ended() ? stream_commit_result::completed : stream_commit_result::body;
+task<void> response_stream_sink::commit() {
+    return commit_head(http_response_trailer_intent::none);
 }
 
 void response_stream_sink::ensure_peer_writable() const {
@@ -559,12 +572,6 @@ void response_stream_sink::arm_peer_monitor_on_body_completion(void* target) {
 
 task<void> response_stream_sink::commit_head(http_response_trailer_intent trailer_intent) {
     ensure_peer_writable();
-    if (state_.committed()) {
-        if (trailer_intent == http_response_trailer_intent::present) {
-            state_.ensure_trailers_allowed();
-        }
-        co_return;
-    }
 
     co_await commit_streaming_response_head(
         state_, compression_, cors_,
@@ -576,10 +583,8 @@ task<void> response_stream_sink::commit_head(http_response_trailer_intent traile
         // connection stays reusable; anything less closes it after the
         // stream, since the body bytes still in the socket would be read as
         // the next request.
-        if (request_body_.consumption() == http1_request_body_consumption::complete) {
-            plan_ = consumed_plan_;
-        }
-        auto prepared_stream = prepare_http1_response_stream_head(std::move(response), plan_, trailer_intent);
+        const auto& plan = request_body_.consumption() == http1_request_body_consumption::complete ? consumed_plan_ : plan_;
+        auto prepared_stream = prepare_http1_response_stream_head(std::move(response), plan, trailer_intent);
         if (!prepared_stream) {
             throw make_http1_response_head_exception(prepared_stream.error());
         }
@@ -642,26 +647,18 @@ task<void> response_stream_sink::write_encoded(std::string_view chunk) {
     // linearisation copies a lone chunk.
     std::array<asio::const_buffer, 3> buffers{asio::buffer(chunk)};
     std::optional<http1_chunk_header> chunk_header;
-    bool head_held = false;
-    if (framing_ == http1_framing_kind::known_length) {
-        // The declared Content-Length delimits the message: raw bytes, and
-        // no byte past it (RFC 9112 §6.3). An overrun leaves the head's
-        // promise unkeepable, so the connection closes after the stream.
-        if (chunk.size() > remaining_content_length_) {
-            state_.mark_aborted();
-            throw std::length_error("HTTP/1 response exceeds Content-Length");
+    const auto payload = plan_stream_payload(framing_, remaining_content_length_, chunk.size(), !head_.view().empty());
+    if (payload == http1_stream_payload::overrun) {
+        state_.mark_aborted();
+        throw std::length_error("HTTP/1 response exceeds Content-Length");
+    }
+    if (payload == http1_stream_payload::head_and_data) {
+        buffers = {asio::buffer(head_.view()), asio::buffer(chunk), asio::const_buffer{}};
+        const auto first_frame_bytes = head_.view().size() + chunk.size();
+        if (first_frame_bytes > tls_gather_coalesce_threshold && first_frame_bytes <= server_tls_max_record_plaintext_bytes) {
+            coalesce_tls_frame(buffers, head_.view(), chunk, {});
         }
-        // commit_head() held the head back for these first body bytes.
-        head_held = !head_.view().empty();
-        if (head_held) {
-            buffers = {asio::buffer(head_.view()), asio::buffer(chunk), asio::const_buffer{}};
-            const auto first_frame_bytes = head_.view().size() + chunk.size();
-            if (first_frame_bytes > tls_gather_coalesce_threshold && first_frame_bytes <= server_tls_max_record_plaintext_bytes) {
-                coalesce_tls_frame(buffers, head_.view(), chunk, {});
-            }
-        }
-        remaining_content_length_ -= chunk.size();
-    } else if (framing_ == http1_framing_kind::chunked) {
+    } else if (payload == http1_stream_payload::chunk) {
         chunk_header.emplace(chunk.size());
         buffers = {asio::buffer(chunk_header->view()), asio::buffer(chunk), asio::buffer(http1_chunk_data_terminator)};
         coalesce_tls_frame(buffers, chunk_header->view(), chunk, http1_chunk_data_terminator);
@@ -677,16 +674,17 @@ task<void> response_stream_sink::write_encoded(std::string_view chunk) {
     if (ec) {
         fail_write(ec, "failed to write HTTP response stream body");
     }
-    if (head_held) {
+    if (framing_ == http1_framing_kind::known_length) {
+        remaining_content_length_ -= chunk.size();
+    }
+    if (payload == http1_stream_payload::head_and_data) {
         head_.reset();
     }
 }
 
 task<void> response_stream_sink::end(http_field_snapshot trailers) {
-    if (state_.ended()) {
-        if (!trailers.view().empty()) {
-            throw std::logic_error("response stream is already ended");
-        }
+    const auto step = state_.plan_finish(!trailers.view().empty());
+    if (step == response_stream_state::finish_step::complete) {
         co_return;
     }
     ensure_peer_writable();
@@ -701,10 +699,12 @@ task<void> response_stream_sink::end(http_field_snapshot trailers) {
         append_http1_response_trailers(trailers_, trailer_section);
     }
 
-    co_await commit_head(trailer_intent);
-    ensure_peer_writable();
-    if (state_.ended()) {
-        co_return;
+    if (step == response_stream_state::finish_step::commit_head) {
+        co_await commit_head(trailer_intent);
+        ensure_peer_writable();
+        if (state_.ended()) {
+            co_return;
+        }
     }
     if (compression_.active()) {
         co_await finish_streaming_response_compression(compression_, state_, [this](std::string_view encoded) {
@@ -778,7 +778,7 @@ task<http1_session_request_completion> dispatch_http_response_stream_route(http1
             response_sink.retire_peer_monitor();
         }
         response_sink.arm_peer_monitor();
-        auto response_stream = make_response_stream_writer(response_sink);
+        auto response_stream = make_response_stream_channel(response_sink);
         const auto peer_aborted = [&response_sink]() noexcept {
             return response_sink.peer_aborted();
         };

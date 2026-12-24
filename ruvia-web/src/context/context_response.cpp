@@ -265,43 +265,31 @@ context_response_editor request_exchange<host_type>::response_overrides() & noex
 }
 
 template <typename host_type>
-response_stream_writer& request_exchange<host_type>::stream(response_options head) & {
-    auto& context_value = exchange();
-    auto* output = context_value.response_output().response_stream();
-    if (output == nullptr) {
-        throw std::logic_error("response body is not streamable");
-    }
-    auto& writer = *output;
-    context_value.stage_stream_head(writer, head);
-    return writer;
+response_stream_head request_exchange<host_type>::stream(response_options head) & {
+    return response_stream_head(exchange().stage_stream_head(head));
 }
 
 template <typename host_type>
-response_stream_writer& request_exchange<host_type>::stream_text(response_options head) & {
-    auto& writer = stream(head);
+response_stream_head request_exchange<host_type>::stream_text(response_options head) & {
     auto& context_value = exchange();
-    if (!writer.committed() && !context_value.response_output().committed()) {
-        detail::http_response_header_batch_access::set_plain_text(context_value.response_state().stream_head());
-    }
-    return writer;
+    auto& channel = context_value.stage_stream_head(head);
+    detail::http_response_header_batch_access::set_plain_text(context_value.response_state().stream_head());
+    return response_stream_head(channel);
 }
 
 template <typename host_type>
-sse_writer request_exchange<host_type>::stream_sse(response_options head) & {
+sse_head request_exchange<host_type>::stream_sse(response_options head) & {
     if (detail::response_options_carry_header(head, "Content-Type")) {
         throw std::invalid_argument("stream_sse() owns the Content-Type field");
     }
-    auto& writer = stream(head);
-    if (!writer.committed()) {
-        auto& staged = exchange().stream_head();
-        staged.header("Content-Type", sse_media_type);
-        if (!staged.header("Cache-Control")) {
-            staged.header("Cache-Control", "no-cache");
-        }
-    } else if (!exchange().response_state().stream_is_sse()) {
-        throw std::logic_error("response stream was already committed with a different Content-Type");
+    auto& context_value = exchange();
+    auto& channel = context_value.stage_stream_head(head);
+    auto& staged = context_value.response_state().stream_head();
+    staged.header("Content-Type", sse_media_type);
+    if (!staged.header("Cache-Control")) {
+        staged.header("Cache-Control", "no-cache");
     }
-    return sse_writer(writer);
+    return sse_head(channel);
 }
 
 template <typename host_type>
@@ -336,12 +324,12 @@ http_response request_exchange<host_type>::html(static_text body, response_optio
 // The cold task joins the host's request scope, which discards it unstarted.
 template <typename host_type>
 task<http_response> request_exchange<host_type>::file(file_response_options options, response_options head) & {
-    return static_cast<host_type&>(*this).operation_scope_.attach(detail::context_access::file(exchange(), options, head));
+    return static_cast<host_type&>(*this).operation_scope().attach(detail::context_access::file(exchange(), options, head));
 }
 
 template <typename host_type>
 task<http_response> request_exchange<host_type>::static_file(const static_root_snapshot& root, static_file_response_options options, response_options head) & {
-    return static_cast<host_type&>(*this).operation_scope_.attach(detail::context_access::static_file(exchange(), root, options, head));
+    return static_cast<host_type&>(*this).operation_scope().attach(detail::context_access::static_file(exchange(), root, options, head));
 }
 
 template <typename host_type>
@@ -364,7 +352,7 @@ task<void> request_exchange<host_type>::respond_error(http_error_view info, resp
     if (context_value.committed()) {
         throw std::logic_error("response is already committed");
     }
-    return static_cast<host_type&>(*this).operation_scope_.attach(respond_error_owned(context_value, info.to_owned(), detail::make_response(extra).take_headers()));
+    return static_cast<host_type&>(*this).operation_scope().attach(respond_error_owned(context_value, info.to_owned(), detail::make_response(extra).take_headers()));
 }
 
 template <typename host_type>
@@ -384,7 +372,7 @@ task<bool> detail::context_access::respond_error_outcome(context& context_value,
     if (context_value.committed()) {
         throw std::logic_error("response is already committed");
     }
-    return context_value.operation_scope_.attach(respond_error_owned_outcome(context_value, info.to_owned()));
+    return context_value.operation_scope().attach(respond_error_owned_outcome(context_value, info.to_owned()));
 }
 
 http_response context::streaming_head() {
@@ -402,21 +390,22 @@ http_response& context::stream_head() {
 
 // Two phases: the candidate is built (and validated) first, so a failure
 // leaves the staged head untouched.
-void context::stage_stream_head(const response_stream_writer& writer, const response_options& head) {
-    if (detail::is_default_response_options(head)) {
-        return;
+detail::response_stream_channel& context::stage_stream_head(const response_options& head) {
+    auto* channel = response_output().response_stream();
+    if (channel == nullptr || channel->committed()) {
+        throw std::logic_error("response stream head is unavailable");
     }
-    if (writer.committed()) {
-        throw std::logic_error("response headers are already committed");
+    if (!detail::is_default_response_options(head)) {
+        auto candidate = detail::make_response(head);
+        auto& staged = response_state().stream_head();
+        if (!candidate.headers().empty()) {
+            detail::http_response_header_batch_access::apply_owned(staged, std::move(candidate).take_headers());
+        }
+        if (head.status_) {
+            staged.status(*head.status_);
+        }
     }
-    auto candidate = detail::make_response(head);
-    auto& staged = stream_head();
-    if (!candidate.headers().empty()) {
-        detail::http_response_header_batch_access::apply_owned(staged, std::move(candidate).take_headers());
-    }
-    if (head.status_) {
-        staged.status(*head.status_);
-    }
+    return *channel;
 }
 
 task<http_response> detail::context_access::commit_streaming_head(context& context_value) {
@@ -426,13 +415,7 @@ task<http_response> detail::context_access::commit_streaming_head(context& conte
     if (!context_access::try_before_commit_sync(context_value)) {
         co_await context_access::run_before_commit(context_value);
     }
-    auto response = context_value.streaming_head();
-    detail::apply_alternative_service(response, context_value.runtime_services().alternative_service());
-    // The staged head has been consumed. Keep only the effective media type
-    // decision for subsequent stream_sse() calls once output is committed.
-    const auto content_type = response.header("Content-Type");
-    context_value.response_state().set_stream_is_sse(content_type && http_ascii_equals_ignore_case(http_media_type_only(*content_type), sse_media_type));
-    co_return response;
+    co_return context_value.streaming_head();
 }
 
 namespace {

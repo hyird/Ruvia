@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -22,6 +23,7 @@
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
 #include "ruvia/worker_ref.h"
+#include "ruvia/worker_timer.h"
 #include "sql/execution/db_config_storage.h"
 #include "sql/query/db_query_plan.h"
 
@@ -93,6 +95,10 @@ private:
     db_driver driver_{db_driver::unspecified};
 };
 
+// Called only once the database lease has been returned. Failure retains
+// precedence even if starting or awaiting the invalidation itself fails.
+[[nodiscard]] std::optional<task<void>> settle_db_writes(db_query_cache_state* cache, const db_write_set& writes, request_io_metrics* io_metrics, std::exception_ptr failure, const char* context);
+
 // One database alias's query-result cache backed by a db_query_cache_store.
 // Worker-local single-flight read-through with table/tag generation checks and CAS write-back.
 class db_query_cache_state final {
@@ -117,7 +123,7 @@ public:
     // The SQL lease has returned; finish durable or possibly durable writes
     // even when ordinary cache operations have been stopped.
     [[nodiscard]] task<void> invalidate_committed_writes(const db_write_set& writes, request_io_metrics* io_metrics);
-    [[nodiscard]] std::optional<std::string> key(const db_query& query, const db_statement& statement, db_driver driver);
+    [[nodiscard]] std::string key(std::string_view id, db_cache_shape shape, const db_statement& statement, db_driver driver) const;
     // Serves the step from the cache if generations match, or reads from `database` and stores via atomic CAS.
     [[nodiscard]] task<db_rows> wrap(std::optional<std::chrono::milliseconds> duration, std::string key, std::vector<std::string> tags, db_cache_query database, operation_options options, operation_deadline deadline, std::optional<std::vector<std::string>> precomputed_read_tags = std::nullopt);
     [[nodiscard]] task<void> remove(std::span<const std::string_view> ids, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);

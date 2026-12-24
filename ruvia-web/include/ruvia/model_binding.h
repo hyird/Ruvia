@@ -215,28 +215,28 @@ template <typename t_type>
 task<tl::expected<t_type, request_bind_error>> context::read_json(operation_options operation, request_model_parse_options parse_options) & {
     static_assert(model_field_type<t_type>, "JSON body type must be a RUVIA_MODEL, tagged_variant, array, json_value, or json_object");
     detail::validate_request_model_parse_options(parse_options);
-    return operation_scope_.attach(detail::read_request_model<validation_target::json, t_type>(*this, std::move(operation), parse_options));
+    return operation_scope().attach(detail::read_request_model<validation_target::json, t_type>(*this, std::move(operation), parse_options));
 }
 
 template <typename t_type>
 task<tl::expected<t_type, request_bind_error>> context::read_form(operation_options operation, request_model_parse_options parse_options) & {
     static_assert(ruvia_model<t_type>, "form body type must use RUVIA_MODEL");
     detail::validate_request_model_parse_options(parse_options);
-    return operation_scope_.attach(detail::read_request_model<validation_target::form, t_type>(*this, std::move(operation), parse_options));
+    return operation_scope().attach(detail::read_request_model<validation_target::form, t_type>(*this, std::move(operation), parse_options));
 }
 
 template <typename t_type>
 task<tl::expected<std::optional<t_type>, request_bind_error>> context::read_json_if(operation_options operation, request_model_parse_options parse_options) & {
     static_assert(model_field_type<t_type>, "JSON body type must be a RUVIA_MODEL, tagged_variant, array, json_value, or json_object");
     detail::validate_request_model_parse_options(parse_options);
-    return operation_scope_.attach(detail::read_request_model<validation_target::json, t_type, std::optional<t_type>>(*this, std::move(operation), parse_options));
+    return operation_scope().attach(detail::read_request_model<validation_target::json, t_type, std::optional<t_type>>(*this, std::move(operation), parse_options));
 }
 
 template <typename t_type>
 task<tl::expected<std::optional<t_type>, request_bind_error>> context::read_form_if(operation_options operation, request_model_parse_options parse_options) & {
     static_assert(ruvia_model<t_type>, "form body type must use RUVIA_MODEL");
     detail::validate_request_model_parse_options(parse_options);
-    return operation_scope_.attach(detail::read_request_model<validation_target::form, t_type, std::optional<t_type>>(*this, std::move(operation), parse_options));
+    return operation_scope().attach(detail::read_request_model<validation_target::form, t_type, std::optional<t_type>>(*this, std::move(operation), parse_options));
 }
 
 }  // namespace ruvia

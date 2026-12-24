@@ -63,15 +63,15 @@ public:
     RUVIA_ROUTES_END
 
 private:
-    ruvia::task<ruvia::http_response> runtime(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> runtime(ruvia::buffered_context& c) {
         co_return c.text("runtime configured\n");
     }
 
-    ruvia::task<ruvia::http_response> health(ruvia::context&) {
+    ruvia::task<ruvia::http_response> health(ruvia::buffered_context&) {
         co_return ruvia::make_health_response();
     }
 
-    ruvia::task<ruvia::http_response> ready(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> ready(ruvia::buffered_context& c) {
         const bool database_ready = c.request().query("db").value_or("up") != "down";
         co_return ruvia::make_readiness_response({
             .state_ = database_ready ? ruvia::readiness_state::ready : ruvia::readiness_state::unavailable,
@@ -79,21 +79,22 @@ private:
         });
     }
 
-    ruvia::task<ruvia::http_response> stats(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> stats(ruvia::buffered_context& c) {
         const auto s = ruvia::app().stats();
         co_return c.text("connections=" + std::to_string(s.active_connections_) + " refused=" + std::to_string(s.connections_refused_) + " failures=" + std::to_string(s.connection_failures_) + '\n');
     }
 
-    ruvia::task<ruvia::http_response> peer(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> peer(ruvia::buffered_context& c) {
         const auto conn = c.connection();
         co_return c.text(std::string("proxy=") + (conn.via_trusted_proxy() ? "trusted" : "none") + " scheme=" + (conn.scheme() == ruvia::http_scheme::https ? "https" : "http") + " local_tls=" + (conn.tls() ? "yes\n" : "no\n"));
     }
 
-    ruvia::task<void> fail_after_head(ruvia::context& c) {
-        if (co_await c.stream_text().commit() == ruvia::stream_commit_result::completed) {
+    ruvia::task<void> fail_after_head(ruvia::stream_context& c) {
+        auto writer = co_await c.stream_text().commit();
+        if (!writer) {
             co_return;
         }
-        co_await c.stream().write("the response has already started\n");
+        co_await writer->write("the response has already started\n");
         throw std::runtime_error("example streaming producer failed");
     }
 };
@@ -117,7 +118,7 @@ ruvia::listen_config build_listener(const example::environment& env, std::uint16
         throw std::invalid_argument("HTTPS settings require RUVIA_TLS_CERT and RUVIA_TLS_KEY");
     }
     if (!primary) {
-        return {.address_ = "0.0.0.0", .http_ = http_port};
+        return {.address_ = "0.0.0.0", .service_ = ruvia::http_service{.port_ = http_port}};
     }
     if (password) {
         primary->private_key_password_.assign(*password);
@@ -126,18 +127,11 @@ ruvia::listen_config build_listener(const example::environment& env, std::uint16
     if (sni) {
         identities.sni_.push_back({.host_ = std::string(*host), .identity_ = std::move(*sni)});
     }
-    ruvia::listen_config listener{
-        .address_ = "0.0.0.0",
-        .http_ = http_port,
-        .https_ = https_port.value_or(8443),
-        .tls_ = {.identities_ = std::move(identities)},
-        .auto_https_redirect_ = redirect,
+    ruvia::https_service https{
+        .port_ = https_port.value_or(8443),
+        .tls_ = {.identities_ = std::move(identities), .client_certificates_ = {.ca_file_ = std::move(client_ca), .requirement_ = require_client ? ruvia::tls_client_certificate_requirement::required : ruvia::tls_client_certificate_requirement::optional}},
     };
-    if (client_ca) {
-        listener.tls_.client_certificates_.ca_file_ = std::move(client_ca);
-        listener.tls_.client_certificates_.requirement_ = require_client ? ruvia::tls_client_certificate_requirement::required : ruvia::tls_client_certificate_requirement::optional;
-    }
-    return listener;
+    return {.service_ = ruvia::mixed_http_service{.http_port_ = http_port, .https_ = std::move(https), .auto_https_redirect_ = redirect}};
 }
 
 }  // namespace ruvia::examples::runtime_ops_example

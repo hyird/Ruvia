@@ -185,21 +185,21 @@ ruvia::http_response make_route_response(ruvia::context& c) {
 }
 
 void register_resumption_routes(ruvia::router& routes) {
-    routes.get("/resumption/safe", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+    routes.get("/resumption/safe", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         co_return c.text(c.early_data() ? "early" : "one-rtt");
     });
-    routes.post("/resumption/unsafe", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+    routes.post("/resumption/unsafe", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         ++unsafe_requests;
         co_return c.text(c.early_data() ? "unsafe-early" : "unsafe-one-rtt");
     });
-    routes.get("/resumption/worker", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+    routes.get("/resumption/worker", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         co_return c.text(std::to_string(c.worker().id()));
     });
-    routes.get("/resumption/gzip", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+    routes.get("/resumption/gzip", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         const std::array hdr{ruvia::http_header_view{"content-encoding", "gzip"}};
         co_return c.text(ruvia::encode_http_content(ruvia::http_content_coding::gzip, std::string(128, 'a')).value(), {.headers_ = hdr});
     });
-    routes.get("/resumption/retry", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+    routes.get("/resumption/retry", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         if (c.early_data()) {
             ++early_retries;
             if (c.request().query("slow").has_value()) {
@@ -209,34 +209,34 @@ void register_resumption_routes(ruvia::router& routes) {
         }
         co_return c.text("retried");
     });
-    routes.get("/resumption/body", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+    routes.get("/resumption/body", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         const auto bytes = co_await c.read_body_text_view();
         co_return c.text(std::string(c.early_data() ? "early:" : "one-rtt:").append(bytes));
     });
-    routes.get("/resumption/advertise", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+    routes.get("/resumption/advertise", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         constexpr std::array<std::string_view, 2> origins{"https://localhost:8443", "https://api.localhost:8443"};
         EXPECT_TRUE(c.advertise_origins(origins));
         const auto pri = c.request().priority();
         co_return c.text("u=" + std::to_string(pri.urgency_.value()) + ",i=" + (pri.incremental_ ? "1" : "0"), {.priority_ = ruvia::http_priority_fields{.urgency_ = ruvia::http_priority_urgency(2), .incremental_ = true}});
     });
-    routes.get("/resumption/reprioritize", [](ruvia::context& c) -> ruvia::task<void> {
-        auto& s = c.stream_text();
-        if (co_await s.commit() == ruvia::stream_commit_result::completed) {
+    routes.get("/resumption/reprioritize", [](ruvia::stream_context& c) -> ruvia::task<void> {
+        auto s = co_await c.stream_text().commit();
+        if (!s) {
             co_return;
         }
         const auto init = c.request().priority();
-        co_await s.write("u=" + std::to_string(init.urgency_.value()) + ",i=" + (init.incremental_ ? "1" : "0") + "\n");
+        co_await s->write("u=" + std::to_string(init.urgency_.value()) + ",i=" + (init.incremental_ ? "1" : "0") + "\n");
         for (int p = 0; p < 50 && !(c.request().priority().urgency_.value() == 1 && c.request().priority().incremental_); ++p) {
             (void)co_await ruvia::sleep_for(c.worker(), 10ms, c.stop_token());
         }
         const auto upd = c.request().priority();
-        co_await s.write("u=" + std::to_string(upd.urgency_.value()) + ",i=" + (upd.incremental_ ? "1" : "0"));
-        co_await s.finish();
+        co_await s->write("u=" + std::to_string(upd.urgency_.value()) + ",i=" + (upd.incremental_ ? "1" : "0"));
+        co_await std::move(*s).finish();
     });
-    routes.get("/resumption/route", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+    routes.get("/resumption/route", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         co_return make_route_response(c);
     });
-    routes.post("/resumption/route", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+    routes.post("/resumption/route", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         (void)co_await c.read_body_text_view();
         co_return make_route_response(c);
     });
@@ -273,9 +273,9 @@ public:
             return ruvia::tls_config{.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}}};
         };
         group_->set_listeners({
-            {.address_ = "127.0.0.1", .https_ = enabled_tcp_.endpoint().port(), .http3_ = enabled_udp_.endpoint().port(), .http3_early_data_ = true, .tls_ = tls()},
-            {.address_ = "127.0.0.1", .https_ = disabled_tcp_.endpoint().port(), .http3_ = disabled_udp_.endpoint().port(), .tls_ = tls()},
-            {.address_ = "127.0.0.1", .https_ = retry_tcp_.endpoint().port(), .http3_ = retry_udp_.endpoint().port(), .http3_retry_ = true, .tls_ = tls()},
+            {.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = enabled_tcp_.endpoint().port(), .tls_ = tls(), .transport_ = ruvia::http3_service{.port_ = enabled_udp_.endpoint().port(), .early_data_ = true}}},
+            {.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = disabled_tcp_.endpoint().port(), .tls_ = tls(), .transport_ = ruvia::http3_service{.port_ = disabled_udp_.endpoint().port()}}},
+            {.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = retry_tcp_.endpoint().port(), .tls_ = tls(), .transport_ = ruvia::http3_service{.port_ = retry_udp_.endpoint().port(), .retry_ = true}}},
         });
         auto loop = pool_.loop(0);
         loop.submit(group_->start(loop.worker())).take_value().take_value();

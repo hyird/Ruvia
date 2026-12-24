@@ -38,6 +38,7 @@ struct request_body_state final {
 };
 
 namespace detail {
+class response_stream_channel;
 struct request_stream_access;
 class router_state;
 class websocket_route_endpoint;
@@ -48,7 +49,7 @@ using request_stream_tunnel_accept = function_ref<task<http_tunnel*>(http_status
 using request_stream_websocket_accept = function_ref<task<websocket_accept_result>(const websocket_route_endpoint&)>;
 }  // namespace detail
 
-// One HTTP request a listener_dispatch::request_stream listener received over
+// One HTTP request an http_dispatch::request_stream listener received over
 // HTTP/1.1, HTTP/2 or HTTP/3, handed to its host's request callback instead of
 // application routes. The host owns it only while the callback task runs;
 // every member runs on that callback's worker.
@@ -76,6 +77,10 @@ using request_stream_websocket_accept = function_ref<task<websocket_accept_resul
 // context, bound to this request's cancellation, including client abandonment.
 class request_stream final : public worker_services_access<request_stream>, public request_exchange<request_stream> {
 public:
+    using request_exchange<request_stream>::stream;
+    using request_exchange<request_stream>::stream_sse;
+    using request_exchange<request_stream>::stream_text;
+
     request_stream(const request_stream&) = delete;
     request_stream& operator=(const request_stream&) = delete;
     request_stream(request_stream&&) = delete;
@@ -142,7 +147,7 @@ private:
     friend class router;
     friend class detail::router_state;
 
-    request_stream(context& context_value, response_stream_writer& response, const detail::request_stream_tunnel_accept* accept_tunnel, const detail::request_stream_websocket_accept* accept_websocket = nullptr) :
+    request_stream(stream_context& context_value, detail::response_stream_channel& response, const detail::request_stream_tunnel_accept* accept_tunnel, const detail::request_stream_websocket_accept* accept_websocket = nullptr) :
         context_(context_value),
         response_(response),
         accept_tunnel_(accept_tunnel),
@@ -157,13 +162,17 @@ private:
         return context_;
     }
 
+    [[nodiscard]] ::ruvia::capability_scope& operation_scope() const noexcept {
+        return operation_scope_;
+    }
+
     [[nodiscard]] task<http_tunnel*> accept_tunnel_impl(http_status_code status, http_tunnel_route_config config);
     [[nodiscard]] task<websocket_accept_result> accept_websocket_impl(websocket_route_config config);
     [[nodiscard]] lane_lease claim_websocket_accept();
     void require_unselected_response() const;
 
-    context& context_;
-    response_stream_writer& response_;
+    stream_context& context_;
+    detail::response_stream_channel& response_;
     // Null unless tunnel_requested().
     const detail::request_stream_tunnel_accept* accept_tunnel_;
     const detail::request_stream_websocket_accept* accept_websocket_;
@@ -171,7 +180,7 @@ private:
     bool routed_{false};
 };
 
-// Host-owned handler of every listener_dispatch::request_stream listener.
+// Host-owned handler of every http_dispatch::request_stream listener.
 // application may share one target across workers; http_server_group builds
 // a target per worker. The request ends when its returned task completes.
 // 空函数指针与目标析构重入的契约同 access_log_callback。

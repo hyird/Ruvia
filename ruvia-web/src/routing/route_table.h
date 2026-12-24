@@ -486,7 +486,7 @@ private:
     bool has_route_rate_limit_{false};
 };
 
-using compiled_route_plan_ptr_type = std::unique_ptr<compiled_route_plan>;
+using compiled_route_plan_ptr_type = std::unique_ptr<const compiled_route_plan>;
 
 // Lightweight, self-contained route-resolution result types. A materialized
 // resolution is exactly one of resolved, method-not-allowed, not-found, or
@@ -689,8 +689,7 @@ public:
     [[nodiscard]] static const route_table& empty() noexcept;
     // The plan and the controllers must outlive the table. Middleware
     // instances are created here and destroyed with the table.
-    route_table(const compiled_route_plan& plan, const controller_store& controllers);
-    route_table(const compiled_route_plan& plan, std::span<void* const> targets);
+    route_table(const compiled_route_plan& plan, const controller_store& controllers, std::span<void* const> callbacks = {});
     ~route_table();
     route_table(const route_table&) = delete;
     route_table& operator=(const route_table&) = delete;
@@ -744,7 +743,7 @@ public:
     task<http_response> respond_exception(const http_request& request, std::exception_ptr exception, const context_services& services) const;
     // Absence means the bound output handled the request; a value is the one
     // buffered response produced before a response-stream commit.
-    task<std::optional<http_response>> dispatch_response_stream(const http_request& request, const resolved_route& route, response_stream_writer& response_stream, const context_services& services) const;
+    task<std::optional<http_response>> dispatch_response_stream(const http_request& request, const resolved_route& route, response_stream_channel& response_stream, const context_services& services) const;
     // A CONNECT tunnel or WebSocket upgrade: `handler` is the terminal that
     // commits the upgrade. Absence means the terminal took the request.
     task<std::optional<http_response>> dispatch_upgrade(const http_request& request, const resolved_route& route, const route_stream_handler& handler, const context_services& services) const;
@@ -752,9 +751,9 @@ public:
     // covering it, else the plan-wide one; null when neither is configured.
     [[nodiscard]] http_not_found_handler_ref not_found_handler_for(std::string_view path) const noexcept;
     // Reuses the transport's already-bound context and response writer.
-    task<std::optional<http_response>> dispatch_bound_stream(const resolved_route& resolved, context& context_value, route_stream_handler handler) const;
-    task<http_response> dispatch_bound_buffered(const resolved_route& resolved, context& context_value, const std::optional<http_request_body_failure>* body_failure = nullptr) const;
-    [[nodiscard]] task<http_response> invoke_route(const resolved_route& resolved, context& context) const;
+    task<std::optional<http_response>> dispatch_bound_stream(const resolved_route& resolved, stream_context& context_value, route_stream_handler handler) const;
+    task<http_response> dispatch_bound_buffered(const resolved_route& resolved, buffered_context& context_value, const std::optional<http_request_body_failure>* body_failure = nullptr) const;
+    [[nodiscard]] task<http_response> invoke_route(const resolved_route& resolved, buffered_context& context_value) const;
     // Failed buffered/stream invocations preserve only the explicit policy;
     // discarded representation fields never enter the replacement error.
     // If finalization fails, destroy the context before the request-only fallback.
@@ -796,18 +795,18 @@ private:
     [[nodiscard]] std::uint32_t allowed_methods(std::string_view path, std::uint64_t hash, std::uint32_t excluded_mask = 0, std::uint32_t initial_mask = 0) const noexcept;
     // The handler is copied into the coroutine frame: callers may pass one
     // bound from the resolved route as a temporary.
-    [[nodiscard]] task<std::optional<http_response>> dispatch_stream_route(const http_request& request, const resolved_route& route, route_stream_handler handler, const context_services& services, response_stream_writer* response_stream = nullptr) const;
+    [[nodiscard]] task<std::optional<http_response>> dispatch_stream_route(const http_request& request, const resolved_route& route, route_stream_handler handler, const context_services& services, response_stream_channel* response_stream = nullptr) const;
 
     // A route's own frames and, only when some are conditional, their scopes.
     [[nodiscard]] middleware_chain route_chain(const route_entry& route) const noexcept;
     // Runs `frames` around `terminal`, whose response becomes the result; the
     // completion check shared by matched buffered routes and the unmatched
     // chain.
-    [[nodiscard]] task<http_response> respond_through_chain(middleware_chain chain, context& context, route_handler terminal) const;
+    [[nodiscard]] task<http_response> respond_through_chain(middleware_chain chain, buffered_context& context_value, route_handler terminal) const;
     // Runs the unmatched-request middleware chain around `terminal`, which
     // produces the 404/405/501 response. Falls straight through to the terminal
     // when nothing declared itself for unmatched requests.
-    [[nodiscard]] task<http_response> run_unmatched_chain(context& context, route_handler terminal) const;
+    [[nodiscard]] task<http_response> run_unmatched_chain(buffered_context& context_value, route_handler terminal) const;
     [[nodiscard]] task<http_response> respond_not_found(const http_request& request, const context_services& services) const;
     [[nodiscard]] task<http_response> respond_exception(context& context, std::exception_ptr exception) const;
     [[nodiscard]] task<http_response> respond_exception(context& context, std::exception_ptr exception, http_error_handler_ref error_handler) const;
@@ -830,52 +829,35 @@ private:
     std::vector<route_middleware> middleware_frames_;
 };
 
-struct scoped_route_context final {
-    context_request_storage storage_;
-    context context_;
-
-    scoped_route_context(const http_request& request, const context_services& services) :
-        storage_(request, services),
-        context_(context_access::make_borrowed(storage_)) {}
-
-    scoped_route_context(const http_request& request, const resolved_route& resolved, const context_services& services) :
-        storage_(request, services, resolved.context_match()),
-        context_(context_access::make_borrowed(storage_)) {}
-
-    scoped_route_context(const scoped_route_context&) = delete;
-    scoped_route_context& operator=(const scoped_route_context&) = delete;
-};
-
 struct resolved_route_invocation final {
-    scoped_route_context scoped_;
+    context_request_storage storage_;
 
     resolved_route_invocation(const route_table& routes, const http_request& request, const resolved_route& resolved, const context_services& services) :
-        scoped_(request, resolved, services) {
-        auto& context_services_value = context_access::services(scoped_.context_);
-        context_services_value.bind_routes(routes);
-        context_services_value.bind_route_body_limit(resolved.route().max_request_body_bytes());
+        storage_(request, services, resolved.context_match()) {
+        storage_.services_.bind_routes(routes);
+        storage_.services_.bind_route_body_limit(resolved.route().max_request_body_bytes());
     }
 
     resolved_route_invocation(const resolved_route_invocation&) = delete;
     resolved_route_invocation& operator=(const resolved_route_invocation&) = delete;
 
-    [[nodiscard]] context& route_context() & noexcept RUVIA_LIFETIMEBOUND {
-        return scoped_.context_;
+    [[nodiscard]] buffered_context& route_context() & noexcept RUVIA_LIFETIMEBOUND {
+        return storage_.buffered_;
     }
-    context& route_context() && = delete;
+    buffered_context& route_context() && = delete;
 
     void complete_response(const resolved_route& resolved, const std::optional<http_request_body_failure>* body_failure, http_response&& route_response, http_response& out) {
-        if (body_failure != nullptr && body_failure->has_value() && scoped_.context_.exception() == nullptr) {
+        if (body_failure != nullptr && body_failure->has_value() && storage_.buffered_.exception() == nullptr) {
             throw make_http_protocol_error(**body_failure);
         }
         if (!resolved.route().has_middleware()) {
-            context_access::apply_response_policy(scoped_.context_, route_response);
+            context_access::apply_response_policy(storage_.buffered_, route_response);
         }
         out = std::move(route_response);
     }
 
     [[nodiscard]] bool body_failure_handled(const std::optional<http_request_body_failure>* body_failure) const noexcept {
-        return body_failure != nullptr && body_failure->has_value() && scoped_.context_.exception() != nullptr;
+        return body_failure != nullptr && body_failure->has_value() && storage_.buffered_.exception() != nullptr;
     }
 };
 
@@ -940,6 +922,10 @@ public:
     controller_store(controller_store&&) noexcept = default;
     controller_store& operator=(controller_store&& other) noexcept;
 
+    [[nodiscard]] std::size_t size() const noexcept {
+        return instances_.size();
+    }
+
     [[nodiscard]] void* instance(std::size_t slot) const noexcept {
         return instances_[slot].get();
     }
@@ -948,11 +934,8 @@ private:
     std::vector<worker_instance> instances_;
 };
 
-// Builds the process route plan once per run: every controller instance in
-// `controllers` (one per registrar, registrar order) declares its routes, then
-// `configuration` applies the app-wide fallbacks and middleware. Route
-// conflicts and invalid registrations throw here, before any worker starts.
-[[nodiscard]] compiled_route_plan_ptr_type compile_route_plan(std::span<const controller_registrar> registrars, const controller_store& controllers, const app_configuration& configuration);
+// No worker or controller instances exist while validating declarations.
+[[nodiscard]] compiled_route_plan_ptr_type compile_route_plan(std::span<const controller_registrar> registrars, const app_configuration& configuration);
 
 // Pin configured callables before entering the application lock: publication
 // only swaps owning pointers, and router views borrow an address-stable owner.
@@ -975,15 +958,9 @@ public:
     router(router&&) = delete;
     router& operator=(router&&) = delete;
 
-    // Runs every registrar against its controller instance, in slot order.
-    void declare_controllers(std::span<const controller_registrar> registrars, const controller_store& controllers);
-    // The single registration path. `handler_target` must be the instance of
-    // the controller currently declaring its routes. `method_token` is non-empty
-    // only for an extension method, with `method` unknown.
-    void register_endpoint(http_known_method method, std::string_view method_token, std::string_view path, route_endpoint endpoint, void* handler_target, std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares);
-    // Explicit, owned handler slots use the same registration and compilation
-    // path without a controller declaration in progress.
-    void register_owned_endpoint(std::size_t slot, http_known_method method, std::string_view method_token, std::string_view path, route_endpoint endpoint, std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares);
+    void declare_controllers(std::span<const controller_registrar> registrars);
+    // The same slot space names controller instances followed by owned callbacks.
+    void register_endpoint(std::size_t slot, http_known_method method, std::string_view method_token, std::string_view path, route_endpoint endpoint, std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares);
 
     [[nodiscard]] compiled_route_plan_ptr_type compile(const app_configuration& configuration);
 
@@ -1008,13 +985,11 @@ private:
 
     [[nodiscard]] static bool is_dynamic_path(std::string_view path) noexcept;
 
-    compiled_route_plan_ptr_type plan_;
+    std::unique_ptr<compiled_route_plan> plan_;
     // Indexed by registration order; ordinary static routes reuse their hash when sealing.
     std::vector<std::uint64_t> route_hashes_;
     std::vector<controller_middleware_descriptor> route_middleware_descriptors_;
     std::vector<route_middleware_range_type> route_middleware_ranges_;
-    std::size_t controller_slot_{0};
-    void* controller_target_{nullptr};
 };
 
 }  // namespace ruvia::detail

@@ -42,7 +42,7 @@ public:
     RUVIA_ROUTES_END
 
 private:
-    ruvia::task<ruvia::http_response> note(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> note(ruvia::buffered_context& c) {
         // url_for builds links from registered patterns; the pattern is the
         // route's identity.
         std::string body;
@@ -53,12 +53,12 @@ private:
         co_return c.text(std::move(body));
     }
 
-    ruvia::task<ruvia::http_response> create(ruvia::context& c, const note_request& note) {
+    ruvia::task<ruvia::http_response> create(ruvia::buffered_context& c, const note_request& note) {
         ++c.worker_state<note_counter>().stored_;
         co_return c.response_body(note.get<"text">().has_value() ? note.get<"text">()->view() : "empty", {.status_ = ruvia::http_status::created});
     }
 
-    ruvia::task<ruvia::http_response> stats(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> stats(ruvia::buffered_context& c) {
         std::string body;
         body.append("stored=");
         body.append(std::to_string(c.worker_state<note_counter>().stored_));

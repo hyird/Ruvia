@@ -48,12 +48,12 @@ public:
     RUVIA_GET_WS("/socket", read_websocket, {});
     RUVIA_ROUTES_END
 
-    ruvia::task<ruvia::http_response> ready(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> ready(ruvia::buffered_context& c) {
         auto& s = *c.worker_state<worker_state>().state_;
         s.requests_.fetch_add(1);
         co_return c.text(std::string_view(s.initialized_.load() ? "initialized" : "premature"));
     }
-    ruvia::task<ruvia::http_response> limited(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> limited(ruvia::buffered_context& c) {
         co_return c.text(std::string_view("accepted"));
     }
     ruvia::task<void> read_websocket(ruvia::upgraded_context& c, ruvia::websocket& ws) {
@@ -73,7 +73,7 @@ public:
     RUVIA_ROUTES_BEGIN(trusted_proxy_client_controller)
     RUVIA_GET("/client-ip", client_ip);
     RUVIA_ROUTES_END
-    ruvia::task<ruvia::http_response> client_ip(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> client_ip(ruvia::buffered_context& c) {
         co_return c.text(c.connection().client().address().to_string());
     }
 };
@@ -288,7 +288,7 @@ TEST(Ruvia, app_startup_barrier_orders_hooks_and_rolls_back) {
         }
         return state;
     });
-    EXPECT_THROW(app.set_listeners({{.address_ = "127.0.0.1", .http_ = 12345, .https_ = 12345, .tls_ = tls_cfg(id)}, {.address_ = "127.0.0.1", .http_ = 12345}}), std::invalid_argument);
+    EXPECT_THROW(app.set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = 12345, .https_ = {.port_ = 12345, .tls_ = tls_cfg(id)}}}, {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = 12345}}}), std::invalid_argument);
 
     for (const bool occupy_http : {true, false}) {
         asio::io_context io;
@@ -305,7 +305,7 @@ TEST(Ruvia, app_startup_barrier_orders_hooks_and_rolls_back) {
         ruvia::test::tcp_port_reservation res(io);
         const auto avail = res.endpoint();
         const auto busy_p = occ.local_endpoint().port();
-        app.set_listeners({{.address_ = "127.0.0.1", .http_ = occupy_http ? busy_p : avail.port(), .https_ = occupy_http ? avail.port() : busy_p, .tls_ = tls_cfg(id)}});
+        app.set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = occupy_http ? busy_p : avail.port(), .https_ = {.port_ = occupy_http ? avail.port() : busy_p, .tls_ = tls_cfg(id)}}}});
         auto failed = std::async(std::launch::async, [&app] {
             try {
                 app.run();
@@ -378,7 +378,7 @@ TEST(Ruvia, app_startup_barrier_orders_hooks_and_rolls_back) {
         const auto ep = res.endpoint(), tls_ep = tls_res.endpoint();
         auto tls = tls_cfg(id);
         tls.client_certificates_ = {.ca_file_ = id.ca_file_};
-        app.set_listeners({{.address_ = "127.0.0.1", .http_ = ep.port(), .https_ = tls_ep.port(), .tls_ = std::move(tls)}});
+        app.set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = ep.port(), .https_ = {.port_ = tls_ep.port(), .tls_ = std::move(tls)}}}});
         startup_run run(app, *state);
         const auto owner = run.id();
         if (!state->hook_entered_.try_acquire_for(3s)) {
@@ -447,7 +447,7 @@ TEST(Ruvia, app_startup_barrier_orders_hooks_and_rolls_back) {
         const auto sec_before = state->second_hooks_, stop_before = state->stop_hooks_;
         asio::io_context io;
         ruvia::test::tcp_port_reservation res(io);
-        app.set_listeners({{.address_ = "127.0.0.1", .http_ = res.endpoint().port()}});
+        app.set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = res.endpoint().port()}}});
         app.request_stop();
         auto latched = std::async(std::launch::async, [&app] {
             app.run();
@@ -472,7 +472,7 @@ TEST(Ruvia, web_worker_root_retires_jobs_and_completes_discarded_admissions) {
     auto& app = ruvia::app();
     asio::io_context io;
     ruvia::test::tcp_port_reservation port(io);
-    app.set_workers({.worker_count_ = 1, .worker_queue_capacity_ = 1}).set_listeners({{.address_ = "127.0.0.1", .http_ = port.endpoint().port()}});
+    app.set_workers({.worker_count_ = 1, .worker_queue_capacity_ = 1}).set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port()}}});
     std::binary_semaphore entered(0), release(0);
     std::atomic<bool> ran{false};
     std::optional<ruvia::root_task<void>> cancelled;

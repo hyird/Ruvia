@@ -119,10 +119,9 @@ class session_commit_routes final {
     RUVIA_GET_WS("/mem-session/websocket", websocket, {}, wire_session, revoke_loaded_session);
     RUVIA_ROUTES_END
 
-    ruvia::task<void> stream(ruvia::context& c) {
-        auto& w = c.stream_text();
-        if (co_await w.commit() == ruvia::stream_commit_result::body) {
-            co_await w.write("stream opened");
+    ruvia::task<void> stream(ruvia::stream_context& c) {
+        if (auto w = co_await c.stream_text().commit()) {
+            co_await w->write("stream opened");
         }
     }
     ruvia::task<void> websocket(ruvia::upgraded_context&, ruvia::websocket& s) {
@@ -145,20 +144,20 @@ public:
     RUVIA_ROUTES_END
 
 private:
-    ruvia::task<ruvia::http_response> read(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> read(ruvia::buffered_context& c) {
         const auto& s = ruvia::session(c);
         co_return c.text(s.empty() ? "empty" : s.payload());
     }
-    ruvia::task<ruvia::http_response> write(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> write(ruvia::buffered_context& c) {
         ruvia::session(c).set_raw_payload(co_await c.read_body_text_view());
         co_return c.text("written");
     }
-    ruvia::task<ruvia::http_response> promote(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> promote(ruvia::buffered_context& c) {
         auto& s = ruvia::session(c);
         s.set_raw_payload(s.get("payload").value());
         co_return c.text("promoted");
     }
-    ruvia::task<ruvia::http_response> remove_entry(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> remove_entry(ruvia::buffered_context& c) {
         auto& s = ruvia::session(c);
         (void)s.size();
         if (s.remove("entry") && s.size() == 0) {
@@ -166,16 +165,16 @@ private:
         }
         co_return c.text(s.empty() ? "empty" : s.payload());
     }
-    ruvia::task<ruvia::http_response> rotate(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> rotate(ruvia::buffered_context& c) {
         ruvia::session(c).regenerate();
         co_return c.text("rotated");
     }
-    ruvia::task<ruvia::http_response> stale(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> stale(ruvia::buffered_context& c) {
         c.worker_state<std::shared_ptr<memory_session_store>>()->entries_.clear();
         ruvia::session(c).regenerate();
         co_return c.text("stale");
     }
-    ruvia::task<ruvia::http_response> clear(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> clear(ruvia::buffered_context& c) {
         ruvia::session(c).clear();
         co_return c.text("cleared");
     }

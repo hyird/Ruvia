@@ -17,10 +17,10 @@ public:
     RUVIA_GET("/conflict/:id/files", first);
     RUVIA_GET("/conflict/:name/files", second);
     RUVIA_ROUTES_END
-    ruvia::task<ruvia::http_response> first(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> first(ruvia::buffered_context& c) {
         co_return c.text("first");
     }
-    ruvia::task<ruvia::http_response> second(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> second(ruvia::buffered_context& c) {
         co_return c.text("second");
     }
 };
@@ -31,10 +31,10 @@ public:
     RUVIA_GET("/dup/admin", first);
     RUVIA_GET("/dup/%61dmin", second);
     RUVIA_ROUTES_END
-    ruvia::task<ruvia::http_response> first(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> first(ruvia::buffered_context& c) {
         co_return c.text("first");
     }
-    ruvia::task<ruvia::http_response> second(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> second(ruvia::buffered_context& c) {
         co_return c.text("second");
     }
 };
@@ -54,7 +54,7 @@ public:
     RUVIA_ROUTES_BEGIN(route_dot_segment_controller)
     RUVIA_GET("/a/../b", unreachable);
     RUVIA_ROUTES_END
-    ruvia::task<ruvia::http_response> unreachable(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> unreachable(ruvia::buffered_context& c) {
         co_return c.text("unreachable");
     }
 };
@@ -64,7 +64,7 @@ public:
     RUVIA_ROUTES_BEGIN(route_valid_controller)
     RUVIA_GET("/valid", valid);
     RUVIA_ROUTES_END
-    ruvia::task<ruvia::http_response> valid(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> valid(ruvia::buffered_context& c) {
         co_return c.text("valid");
     }
 };

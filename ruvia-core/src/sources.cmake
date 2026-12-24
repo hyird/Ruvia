@@ -1,22 +1,32 @@
-ruvia_sources(ruvia-core
-    src/cancellation/worker_stop_chain.cpp
+# Disable both Asio caches for every translation unit, including consumers.
+ruvia_feature(CORE
+    MANIFEST runtime
+    PACKAGES "asio CONFIG" "mimalloc 3.5 CONFIG" Threads
+    PUBLIC_DEPENDENCIES asio::asio Threads::Threads
+    PUBLIC_DEFINITIONS
+        ASIO_STANDALONE
+        ASIO_NO_DEPRECATED
+        ASIO_DISABLE_SMALL_BLOCK_RECYCLING
+        ASIO_DISABLE_AWAITABLE_FRAME_RECYCLING
+    SOURCES
+        src/cancellation/worker_stop_chain.cpp
 
-    src/event_loop/asio_bridge.cpp
-    src/event_loop/event_loop.cpp
-    src/event_loop/failure_report.cpp
+        src/event_loop/asio_bridge.cpp
+        src/event_loop/event_loop.cpp
+        src/event_loop/failure_report.cpp
 
-    src/resource/pool_lease.cpp
+        src/resource/pool_lease.cpp
 
-    src/task/task.cpp
+        src/task/task.cpp
 
-    src/worker/worker_dispatcher.cpp
-    src/worker/worker_dispatcher_lifecycle.cpp
-    src/worker/worker_group.cpp
-    src/worker/worker_pool.cpp
-    src/worker/worker_ref.cpp
-    src/worker/worker_runtime.cpp
-    src/worker/worker_shutdown_registry.cpp
-    src/worker/worker_timer.cpp
+        src/worker/worker_dispatcher.cpp
+        src/worker/worker_dispatcher_lifecycle.cpp
+        src/worker/worker_group.cpp
+        src/worker/worker_pool.cpp
+        src/worker/worker_ref.cpp
+        src/worker/worker_runtime.cpp
+        src/worker/worker_shutdown_registry.cpp
+        src/worker/worker_timer.cpp
     NO_PCH
         src/blocking/blocking_offload.cpp
         src/blocking/blocking_pool.cpp
@@ -33,4 +43,36 @@ ruvia_sources(ruvia-core
 
         src/worker/worker_lanes.cpp
         src/worker/worker_signal.cpp
+    PUBLIC_HEADERS
+        include/ruvia/asio_bridge.h
+        include/ruvia/asio_completion.h
+        include/ruvia/blocking_pool.h
+        include/ruvia/blocking_pool_options.h
+        include/ruvia/capability_scope.h
+        include/ruvia/client_lifecycle.h
+        include/ruvia/delivery_result.h
+        include/ruvia/event_loop_ref.h
+        include/ruvia/failure_report.h
+        include/ruvia/function_ref.h
+        include/ruvia/lane_lease.h
+        include/ruvia/lifetimebound.h
+        include/ruvia/move_only_function.h
+        include/ruvia/operation_abort.h
+        include/ruvia/operation_options.h
+        include/ruvia/pool_lease.h
+        include/ruvia/slot_pool.h
+        include/ruvia/stop_token.h
+        include/ruvia/suspend_race.h
+        include/ruvia/task.h
+        include/ruvia/task_group.h
+        include/ruvia/timeout_duration.h
+        include/ruvia/wait_result.h
+        include/ruvia/worker_cancellation.h
+        include/ruvia/worker_completion_node.h
+        include/ruvia/worker_pool.h
+        include/ruvia/worker_ref.h
+        include/ruvia/worker_runtime.h
+        include/ruvia/worker_signal.h
+        include/ruvia/worker_timer.h
+        include/ruvia/worker_wait.h
 )

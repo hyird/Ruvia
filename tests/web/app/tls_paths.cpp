@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <utility>
 
 #include <asio/read_until.hpp>
 #include <openssl/bio.h>
@@ -29,22 +30,24 @@ constexpr std::size_t hot_stream_writes = std::size_t{16} * 1024;
 constexpr std::size_t hot_stream_tail_bytes = std::size_t{1024} * 1024;
 
 void register_tls_routes(ruvia::router& r) {
-    r.get("/tls", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+    r.get("/tls", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         co_return c.text("secure");
     });
-    r.get("/tls-peer", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+    r.get("/tls-peer", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         const auto subject = c.connection().tls()->client_certificate_subject();
         co_return c.text(!subject ? std::string_view("absent") : (subject->empty() ? std::string_view("present-empty") : *subject));
     });
-    r.stream("GET", "/tls-truncated", [](ruvia::context& c) -> ruvia::task<void> {
-        if (co_await c.stream_text().commit() == ruvia::stream_commit_result::completed) {
+    r.stream("GET", "/tls-truncated", [](ruvia::stream_context& c) -> ruvia::task<void> {
+        auto writer = co_await c.stream_text().commit();
+        if (!writer) {
             co_return;
         }
-        co_await c.stream().write("partial");
+        co_await writer->write("partial");
         throw std::runtime_error("upstream failed");
     });
-    r.stream("GET", "/tls-hot-stream", [](ruvia::context& c) -> ruvia::task<void> {
-        if (co_await c.stream_text().commit() == ruvia::stream_commit_result::completed) {
+    r.stream("GET", "/tls-hot-stream", [](ruvia::stream_context& c) -> ruvia::task<void> {
+        auto w = co_await c.stream_text().commit();
+        if (!w) {
             co_return;
         }
         auto control_ran = std::make_shared<bool>(false);
@@ -53,13 +56,12 @@ void register_tls_routes(ruvia::router& r) {
         })) {
             throw std::runtime_error("cannot defer TLS control completion");
         }
-        auto& w = c.stream();
         for (std::size_t n = 0; !*control_ran && n != hot_stream_writes; ++n) {
-            co_await w.write("x");
+            co_await w->write("x");
         }
-        co_await w.write(*control_ran ? "|control-ran|" : "|control-starved|");
-        co_await w.write(std::string(hot_stream_tail_bytes, 'y'));
-        co_await w.finish();
+        co_await w->write(*control_ran ? "|control-ran|" : "|control-starved|");
+        co_await w->write(std::string(hot_stream_tail_bytes, 'y'));
+        co_await std::move(*w).finish();
     });
 }
 
@@ -330,18 +332,17 @@ TEST(Ruvia, https_serves_credentials_from_non_ascii_paths_and_enforces_tls_polic
     const auto make_listener = [&](std::string_view pw, std::filesystem::path chain) {
         return ruvia::listen_config{
             .address_ = "127.0.0.1",
-            .https_ = ep.port(),
-            .tls_ = {
-                .identities_ = ruvia::tls_fixed_identities{
-                    .primary_ = {.certificate_chain_file_ = std::move(chain), .private_key_file_ = key, .private_key_password_ = std::string(pw)},
-                    .sni_ = {
-                        {.host_ = "sni.test", .identity_ = {.certificate_chain_file_ = cert, .private_key_file_ = key, .private_key_password_ = password}},
-                        {.host_ = "ecdsa.test", .identity_ = {.certificate_chain_file_ = ec_identity.ca_file_, .private_key_file_ = ec_identity.private_key_file()}},
-                    },
-                },
-                .client_certificates_ = {.ca_file_ = client_ca},
-                .max_outgoing_records_ = 32,
-            },
+            .service_ = ruvia::https_service{.port_ = ep.port(), .tls_ = {
+                                                                     .identities_ = ruvia::tls_fixed_identities{
+                                                                         .primary_ = {.certificate_chain_file_ = std::move(chain), .private_key_file_ = key, .private_key_password_ = std::string(pw)},
+                                                                         .sni_ = {
+                                                                             {.host_ = "sni.test", .identity_ = {.certificate_chain_file_ = cert, .private_key_file_ = key, .private_key_password_ = password}},
+                                                                             {.host_ = "ecdsa.test", .identity_ = {.certificate_chain_file_ = ec_identity.ca_file_, .private_key_file_ = ec_identity.private_key_file()}},
+                                                                         },
+                                                                     },
+                                                                     .client_certificates_ = {.ca_file_ = client_ca},
+                                                                     .max_outgoing_records_ = 32,
+                                                                 }}
         };
     };
     EXPECT_THROW((void)ruvia::test::standalone_server_runner(register_tls_routes, {.listener_ = make_listener("wrong password", cert)}), std::system_error);
@@ -379,7 +380,7 @@ TEST(Ruvia, https_hot_stream_yields_and_alpn_selects_only_served_versions) {
     asio::io_context io;
     ruvia::test::tcp_port_reservation res(io);
     const auto ep = res.endpoint();
-    ruvia::test::standalone_server_runner server(register_tls_routes, {.listener_ = ruvia::listen_config{.address_ = "127.0.0.1", .https_ = ep.port(), .tls_ = tls_cfg(identity)}});
+    ruvia::test::standalone_server_runner server(register_tls_routes, {.listener_ = ruvia::listen_config{.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = ep.port(), .tls_ = tls_cfg(identity)}}});
 
     const auto hot = https_get(io, ep, identity.ca_file_, "localhost", true, "/tls-hot-stream");
     const auto body_pos = hot.find("\r\n\r\n");

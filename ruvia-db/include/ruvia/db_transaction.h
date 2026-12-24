@@ -25,7 +25,7 @@
 
 namespace ruvia {
 
-template <typename entity_type>
+template <typename entity_type, typename executor_type = db_executor>
 class db_repository;
 
 namespace detail {
@@ -75,9 +75,8 @@ using db_transaction_result_t = typename detail::db_task_result_traits<std::invo
 //
 // Because an open transaction exclusively pins a Worker-local DB pool slot,
 // transaction callbacks MUST NOT await external remote network I/O (HTTP,
-// Redis, RPC) or re-enter the same-alias outer db_executor; cached queries
-// (.cache(...) / db_find_options::cache_) are rejected with std::logic_error,
-// and query-cache invalidation for writes (including implicit MariaDB DDL
+// Redis, RPC) or re-enter the same-alias outer db_executor. Transactions have
+// no result-cache policy; write invalidation (including implicit MariaDB DDL
 // commits) runs only after the DB pool slot has been released or closed.
 class db_transaction final : public db_command_set<db_transaction> {
 public:
@@ -97,7 +96,7 @@ public:
     [[nodiscard]] db_pipeline pipeline(operation_options options = {}) &;
 
     template <typename entity_type>
-    [[nodiscard]] db_repository<entity_type> repository() &;
+    [[nodiscard]] db_repository<entity_type, db_transaction_operations> repository() &;
 
     [[nodiscard]] task<void> commit(operation_options options = {}) & RUVIA_LIFETIMEBOUND;
     [[nodiscard]] task<void> rollback(operation_options options = {}) & RUVIA_LIFETIMEBOUND;
@@ -204,7 +203,7 @@ public:
     [[nodiscard]] db_transaction_operations with_statement_policy(db_statement_policy policy) const;
     [[nodiscard]] db_pipeline pipeline(operation_options options = {}) const;
     template <typename entity_type>
-    [[nodiscard]] db_repository<entity_type> repository() const;
+    [[nodiscard]] db_repository<entity_type, db_transaction_operations> repository() const;
 
 private:
     friend class db_transaction;

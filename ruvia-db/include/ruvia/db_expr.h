@@ -14,6 +14,7 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/db_config.h"
@@ -39,11 +40,9 @@ class db_query_compiler;
 struct db_compiled_plan;
 struct db_query_snapshot_options;
 class db_relation_plan;
-struct db_query_plan;
 struct qualified_expression_importer;
 struct db_expr_tree;
 class db_owned_expression;
-class db_query_cache_state;
 struct db_entity_runtime_meta;
 }  // namespace detail
 
@@ -118,6 +117,9 @@ enum class db_nulls_order : std::uint8_t { default_,
     last };
 enum class db_row_lock : std::uint8_t { update,
     share };
+enum class db_row_lock_wait : std::uint8_t { wait,
+    nowait,
+    skip_locked };
 enum class db_set_operation : std::uint8_t { union_,
     union_all,
     intersect,
@@ -950,6 +952,55 @@ struct db_assignment final {
     [[nodiscard]] db_expression expression(db_query& target, std::string_view table = {}, std::string_view alias = {}) const {
         return value_.empty() ? db_expression{} : value_.expression(target, table, alias);
     }
+};
+
+// 冲突列和约束名均借用到入口同步导入完成；部分索引谓词只属于列目标。
+class db_conflict_columns final {
+public:
+    explicit db_conflict_columns(borrowed_span<borrowed_text> columns, db_predicate index_predicate = {});
+
+    [[nodiscard]] std::span<const borrowed_text> columns() const noexcept {
+        return columns_.view();
+    }
+    [[nodiscard]] const db_predicate& index_predicate() const& noexcept RUVIA_LIFETIMEBOUND {
+        return index_predicate_;
+    }
+    const db_predicate& index_predicate() const&& = delete;
+
+private:
+    borrowed_span<borrowed_text> columns_;
+    db_predicate index_predicate_;
+};
+
+class db_conflict_constraint final {
+public:
+    explicit db_conflict_constraint(borrowed_text name);
+
+    [[nodiscard]] borrowed_text name() const noexcept {
+        return name_;
+    }
+
+private:
+    borrowed_text name_;
+};
+
+using db_conflict_target = std::variant<db_conflict_columns, db_conflict_constraint>;
+
+struct db_conflict_update final {
+    // 列名依次赋 EXCLUDED.column；update_set_ 另给表达式。
+    borrowed_span<borrowed_text> update_columns_{};
+    borrowed_span<db_assignment> update_set_{};
+    db_predicate update_where_{};
+    bool skip_update_if_no_values_changed_{false};
+};
+
+struct db_do_update final {
+    db_conflict_target target_;
+    db_conflict_update update_{};
+};
+
+struct db_do_nothing final {
+    std::optional<db_conflict_target> target_{};
 };
 
 namespace detail {

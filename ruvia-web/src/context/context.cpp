@@ -16,11 +16,9 @@
 
 namespace ruvia {
 
-context::context(detail::context_request_storage& storage) :
-    request_storage_(storage),
-    operation_scope_(storage.services_.worker()) {}
-
-context::~context() = default;
+::ruvia::capability_scope& context::operation_scope() const noexcept {
+    return request_storage_.operation_scope_;
+}
 
 std::exception_ptr context::exception() const noexcept {
     return request_storage_.dispatch_.error_;
@@ -49,7 +47,7 @@ const detail::context_services& context::runtime_services() const noexcept {
 worker_services context::services() const noexcept {
     const auto& runtime = runtime_services();
     const auto& policy = runtime.worker_policy();
-    const auto base = ::ruvia::worker_services(runtime.worker(), runtime.stop_token(), runtime.worker_stop_token(), policy.states_, policy.clients_, operation_scope_, runtime.io_metrics(), policy.env_);
+    const auto base = ::ruvia::worker_services(runtime.worker(), runtime.stop_token(), runtime.worker_stop_token(), policy.states_, policy.clients_, operation_scope(), runtime.io_metrics(), policy.env_);
     const auto& router = runtime.router();
     return base.overlay(router.clients_, router.states_);
 }

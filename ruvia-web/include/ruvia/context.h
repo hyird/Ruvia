@@ -42,7 +42,6 @@ class http_client_response;
 class websocket;
 class http_tunnel;
 class body_reader;
-class response_stream_writer;
 class multipart_part;
 
 namespace detail {
@@ -52,6 +51,7 @@ struct route_model_arguments;
 class context_request_storage;
 class context_response_output;
 class context_response_state;
+class response_stream_channel;
 class http_field_snapshot;
 template <typename t_type>
 [[nodiscard]] request_state_binding<t_type> bind_validated_model(context& context_value, const t_type& model);
@@ -81,9 +81,12 @@ struct request_model_parse_options final {
 // utilities like db_from_services(services) / redis_from_services(services)). Inside a
 // router dispatch they see that router's worker states and clients; executors and
 // clients bind this request's operation lifetime and stop_token(). The connection,
-// streaming and response-builder members come from request_exchange.
-class context final : public worker_services_access<context>, public request_exchange<context> {
+// and response builders come from request_exchange. Middleware and fallbacks
+// see only this common surface; the terminal's signature selects its output.
+class context : public worker_services_access<context>, public request_exchange<context> {
 private:
+    friend class buffered_context;
+    friend class stream_context;
     friend class worker_services_access<context>;
     template <typename host_type>
     friend class request_exchange;
@@ -99,11 +102,13 @@ private:
     template <typename t_type>
     friend const t_type& detail::validated_model(const context& context_value);
 
-    explicit context(detail::context_request_storage& storage);
+    explicit context(detail::context_request_storage& storage) noexcept :
+        request_storage_(storage) {}
+
+protected:
+    ~context() = default;
 
 public:
-    ~context();
-
     context(const context&) = delete;
     context& operator=(const context&) = delete;
     context(context&&) = delete;
@@ -208,7 +213,7 @@ private:
     [[nodiscard]] http_response streaming_head();
     // The head a stream commit or upgrade sends; throws once committed.
     [[nodiscard]] http_response& stream_head();
-    void stage_stream_head(const response_stream_writer& writer, const response_options& head);
+    [[nodiscard]] detail::response_stream_channel& stage_stream_head(const response_options& head);
 
     [[nodiscard]] task<http_response> not_found_task();
     [[nodiscard]] task<dispatch_response> dispatch_task(std::string method, std::string target, outbound_bytes body, detail::http_field_snapshot headers, ::ruvia::stop_token stop);
@@ -219,9 +224,9 @@ private:
     void store_error(std::exception_ptr exception) noexcept;
     [[nodiscard]] bool has_response() const noexcept;
 
-    // The dispatch frame owns all state. The operation scope below must
-    // retire before the frame destroys any of the objects borrowed here.
+    // All request views borrow one pinned frame and its cancellation scope.
     detail::context_request_storage& request_storage_;
+    [[nodiscard]] ::ruvia::capability_scope& operation_scope() const noexcept;
 
     [[nodiscard]] detail::context_response_output& response_output() noexcept;
     [[nodiscard]] const detail::context_response_output& response_output() const noexcept;
@@ -229,10 +234,26 @@ private:
     [[nodiscard]] const detail::context_response_state& response_state() const noexcept;
     [[nodiscard]] detail::request_bindings& request_bindings() noexcept;
     [[nodiscard]] const detail::request_bindings& request_bindings() const noexcept;
+};
 
-    // Declared last so it closes first, while every request-owned object and its
-    // memory resource are still alive.
-    mutable ::ruvia::capability_scope operation_scope_;
+// Only the request frame can grant either terminal capability. Neither view
+// converts to the other, including when a standalone router reuses a request.
+class buffered_context final : public context {
+    friend class detail::context_request_storage;
+    explicit buffered_context(detail::context_request_storage& storage) noexcept :
+        context(storage) {}
+};
+
+class stream_context final : public context {
+public:
+    using request_exchange<context>::stream;
+    using request_exchange<context>::stream_sse;
+    using request_exchange<context>::stream_text;
+
+private:
+    friend class detail::context_request_storage;
+    explicit stream_context(detail::context_request_storage& storage) noexcept :
+        context(storage) {}
 };
 
 // Orthogonal request context for negotiated WebSocket and CONNECT / Extended

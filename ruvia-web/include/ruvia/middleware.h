@@ -20,11 +20,13 @@
 namespace ruvia {
 
 class context;
+class buffered_context;
+class stream_context;
 class http_response;
 class next;
 
-using route_handler = function_ref<task<http_response>(context&)>;
-using route_stream_handler = function_ref<task<void>(context&)>;
+using route_handler = function_ref<task<http_response>(buffered_context&)>;
+using route_stream_handler = function_ref<task<void>(stream_context&)>;
 using route_middleware = function_ref<task<void>(context&, next&)>;
 
 // Declared before body admission, not executed as middleware. Route and

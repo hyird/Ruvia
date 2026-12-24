@@ -49,22 +49,23 @@ class admission_routes final {
     RUVIA_POST("/stream-ignore", events);
     RUVIA_ROUTES_END
 
-    ruvia::task<ruvia::http_response> plain(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> plain(ruvia::buffered_context& c) {
         co_return c.text("plain");
     }
-    ruvia::task<ruvia::http_response> upload(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> upload(ruvia::buffered_context& c) {
         (void)co_await c.read_body_text_view();
         co_return c.text("uploaded");
     }
-    ruvia::task<ruvia::http_response> boom(ruvia::context&) {
+    ruvia::task<ruvia::http_response> boom(ruvia::buffered_context&) {
         throw std::runtime_error("boom");
         co_return ruvia::http_response{};
     }
-    ruvia::task<void> events(ruvia::context& c) {
-        if (co_await c.stream().commit() == ruvia::stream_commit_result::completed) {
+    ruvia::task<void> events(ruvia::stream_context& c) {
+        auto writer = co_await c.stream().commit();
+        if (!writer) {
             co_return;
         }
-        co_await c.stream().write("event");
+        co_await writer->write("event");
     }
 };
 

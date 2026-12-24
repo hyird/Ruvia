@@ -30,6 +30,22 @@
 
 namespace ruvia::detail {
 
+db_query_cache_registration_storage::db_query_cache_registration_storage(const db_query_cache_registration& source_value) :
+    backend_(source_value.backend_),
+    policy_(source_value.policy_) {
+    if (const auto* store = std::get_if<std::shared_ptr<db_query_cache_store>>(&backend_)) {
+        if (!*store) {
+            throw std::invalid_argument("database query cache store must not be null");
+        }
+        return;
+    }
+#ifdef RUVIA_ENABLE_REDIS
+    validate_capability_alias(std::get<std::string>(backend_), "database query cache Redis alias must not be empty");
+#else
+    throw std::invalid_argument("database query cache requires Redis support or a custom cache store");
+#endif
+}
+
 db_config_storage::db_config_storage(const db_config& config) :
     driver_(config.driver_),
     tls_(config.tls_),
@@ -258,24 +274,23 @@ detail::db_registry::db_registry(asio::io_context& io_context, const worker_ref&
     for (const auto& definition : databases) {
         add(io_context, worker_value, definition.config_);
         if (definition.query_cache_) {
-            if (definition.query_cache_->store_) {
-                attach_cache(entries_.size() - 1, worker_value, definition.query_cache_->store_, definition.query_cache_->policy_, definition.config_, definition.alias_);
-            } else {
+            const auto& cache = *definition.query_cache_;
 #ifdef RUVIA_ENABLE_REDIS
+            if (const auto* alias = std::get_if<std::string>(&cache.backend_)) {
                 if (redis == nullptr) {
                     throw std::invalid_argument("database query cache requires an existing Redis registry");
                 }
-                const auto& cache = *definition.query_cache_;
                 entries_.back().pending_cache_.emplace(pending_redis_cache{
-                    .runtime_ = redis->runtime_for(cache.redis_alias_),
+                    .runtime_ = redis->runtime_for(*alias),
                     .policy_ = cache.policy_,
                     .prefix_ = db_cache_prefix(cache.policy_.key_prefix_, definition.alias_, definition.config_),
                 });
-#else
-                (void)redis;
-                throw std::invalid_argument("database query cache requires Redis support or a custom cache store");
-#endif
+                continue;
             }
+#else
+            (void)redis;
+#endif
+            attach_cache(entries_.size() - 1, worker_value, std::get<std::shared_ptr<db_query_cache_store>>(cache.backend_), cache.policy_, definition.config_, definition.alias_);
         }
     }
 }

@@ -135,11 +135,12 @@ TEST(Ruvia, db_query_result_cache_live_mariadb_partial_batch_invalidates_redis) 
                 (void)co_await db.execute("CREATE TEMPORARY TABLE " + table + " (v INT NOT NULL) ENGINE=InnoDB");
                 (void)co_await db.execute("INSERT INTO " + table + " VALUES (1)");
                 db_query read;
-                read.select(db_selection::star()).from(table).cache({.id_ = table});
-                expect_v(co_await db.query(read), 1);
+                const auto reads = db.with_cache({.id_ = table});
+                read.select(db_selection::star()).from(table);
+                expect_v(co_await reads.query(read), 1);
                 db_query probe;
-                probe.select(db_selection::star()).from(table).where(db_expr::column("v") == -1).cache({.id_ = table});
-                expect_v(co_await db.query(probe), 1);
+                probe.select(db_selection::star()).from(table).where(db_expr::column("v") == -1);
+                expect_v(co_await reads.query(probe), 1);
 
                 auto batch = db.pipeline();
                 batch.execute("UPDATE " + table + " SET v = 2").query("SELECT nonexistent_batch_column");
@@ -150,9 +151,9 @@ TEST(Ruvia, db_query_result_cache_live_mariadb_partial_batch_invalidates_redis) 
                     EXPECT_EQ(e.code(), backend_error_code::command_failed);
                 }
                 expect_v(co_await db.query("SELECT v FROM " + table), 2);
-                expect_v(co_await db.query(read), 2);
+                expect_v(co_await reads.query(read), 2);
                 (void)co_await db.pipeline().execute("UPDATE " + table + " SET v = 3").flush();
-                expect_v(co_await db.query(read), 3);
+                expect_v(co_await reads.query(read), 3);
             } catch (...) {
                 failure = std::current_exception();
             }

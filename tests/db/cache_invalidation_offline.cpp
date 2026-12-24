@@ -717,10 +717,9 @@ TEST(Ruvia, db_query_result_cache_store_tags_cte_drain_and_decimal_roundtrip) {
             store->max_entry_bytes_.reset();
 
             auto run_tag = [&](std::string_view ev, std::uint64_t en) -> task<void> {
-                auto b = db.repository<record>().query_builder();
                 std::string tag = "Dashboard";
                 const std::string_view tags[]{tag, tag, ""};
-                b.cache({.id_ = cache_id, .duration_ = cache_lifetime, .tags_ = tags});
+                auto b = db.with_cache({.id_ = cache_id, .duration_ = cache_lifetime, .tags_ = tags}).repository<record>().query_builder();
                 tag[0] = 'X';
                 const auto [rows, total] = co_await b.get_many_and_count();
                 EXPECT_TRUE(rows.size() == 1U && std::string_view(rows[0].get<"v">()) == ev && total == en);
@@ -735,22 +734,22 @@ TEST(Ruvia, db_query_result_cache_store_tags_cte_drain_and_decimal_roundtrip) {
             const auto sba = store->set_count_;
             db_query ambig;
             constexpr std::array etags{std::string_view{"records"}};
-            ambig.select(db_expr::raw_sql("U&'uncacheable'")).from("records").cache({.id_ = "ambig", .duration_ = cache_lifetime, .tags_ = etags});
-            EXPECT_TRUE((co_await db.query(ambig)).size() == 1U && store->set_count_ == sba);
+            ambig.select(db_expr::raw_sql("U&'uncacheable'")).from("records");
+            EXPECT_TRUE((co_await db.with_cache({.id_ = "ambig", .duration_ = cache_lifetime, .tags_ = etags}).query(ambig)).size() == 1U && store->set_count_ == sba);
 
             db_query body, next;
             pg_query cte;
             body.select(db_selection::star()).from("records");
             next.select(db_selection::star()).from("seed");
             const borrowed_text cols[]{"v"};
-            cte.with("seed", body, {.materialization_ = pg_materialization::not_materialized, .columns_ = cols}).with("branch", next).select(db_selection::star()).from("branch").cache({.duration_ = cache_lifetime});
-            EXPECT_EQ(first_cell_str(co_await db.query(cte)), "cte0");
+            cte.with("seed", body, {.materialization_ = pg_materialization::not_materialized, .columns_ = cols}).with("branch", next).select(db_selection::star()).from("branch");
+            EXPECT_EQ(first_cell_str(co_await db.with_cache({.duration_ = cache_lifetime}).query(cte)), "cte0");
             co_await db.query_result_cache().invalidate_tags("seed", "branch");
-            EXPECT_EQ(first_cell_str(co_await db.query(cte)), "cte0");
+            EXPECT_EQ(first_cell_str(co_await db.with_cache({.duration_ = cache_lifetime}).query(cte)), "cte0");
             co_await db.query_result_cache().invalidate_tags("records");
-            EXPECT_EQ(first_cell_str(co_await db.query(cte)), "cte1");
+            EXPECT_EQ(first_cell_str(co_await db.with_cache({.duration_ = cache_lifetime}).query(cte)), "cte1");
             (void)co_await db.execute("TRUNCATE TABLE ONLY archived, ONLY public.records");
-            EXPECT_EQ(first_cell_str(co_await db.query(cte)), "cte2");
+            EXPECT_EQ(first_cell_str(co_await db.with_cache({.duration_ = cache_lifetime}).query(cte)), "cte2");
 
             EXPECT_EQ(co_await read_one(db), "warm");
             auto mk = [&](bool by_tag) {
@@ -781,9 +780,9 @@ TEST(Ruvia, db_query_result_cache_store_tags_cte_drain_and_decimal_roundtrip) {
             (void)co_await db.execute("UPDATE records SET v = 'new'");
 
             db_query dq;
-            dq.select(db_expr::column("amount")).from("ledger").cache({.id_ = "dec", .duration_ = cache_lifetime});
+            dq.select(db_expr::column("amount")).from("ledger");
             for (int pass = 0; pass < 2; ++pass) {
-                const auto rows = co_await db.query(dq);
+                const auto rows = co_await db.with_cache({.id_ = "dec", .duration_ = cache_lifetime}).query(dq);
                 EXPECT_TRUE(rows.size() == 3U && rows[0][0].type() == db_value_type::decimal && rows[0][0].as<decimal>() == decimal("-12345678901234567890.12345678") && rows[1][0].as<std::string>() == "0.0000" && rows[2][0].as<decimal>() == decimal("42"));
             }
         });
@@ -891,7 +890,7 @@ TEST(Ruvia, db_query_result_cache_store_tags_cte_drain_and_decimal_roundtrip) {
         run_cached_client(cfg, store, db_cache_config{}, [&](db_client& c) -> task<void> {
             const auto db = c.executor().with_options({.timeout_ = std::chrono::seconds(5)});
             db_query oq;
-            oq.select(db_expr::column("v")).from("other_records").cache({.duration_ = cache_lifetime});
+            oq.select(db_expr::column("v")).from("other_records");
             read_outcome r1, r2, ol;
             task_group g(c.worker());
             g.spawn(read_many_into(db, r1));
@@ -900,7 +899,7 @@ TEST(Ruvia, db_query_result_cache_store_tags_cte_drain_and_decimal_roundtrip) {
                 return peer.postgres_parses().size() == 1U && store->get_count_ >= 1U;
             });
             g.spawn([](db_executor ex, const db_query& q, read_outcome& o) -> task<void> {
-                o.value_ = first_cell_str(co_await ex.query(q));
+                o.value_ = first_cell_str(co_await ex.with_cache({.duration_ = cache_lifetime}).query(q));
                 o.done_ = true;
             }(db, oq, ol));
             co_await wait_until(c.worker(), [&] {
@@ -910,7 +909,7 @@ TEST(Ruvia, db_query_result_cache_store_tags_cte_drain_and_decimal_roundtrip) {
             peer.release_replies();
             co_await g.join();
             EXPECT_TRUE(r1.value_ == "keep" && r2.value_ == "keep" && ol.value_ == "drop");
-            EXPECT_TRUE(co_await read_many(db) == (std::vector<std::string>{"keep"}) && first_cell_str(co_await db.query(oq)) == "fresh");
+            EXPECT_TRUE(co_await read_many(db) == (std::vector<std::string>{"keep"}) && first_cell_str(co_await db.with_cache({.duration_ = cache_lifetime}).query(oq)) == "fresh");
         });
     }
 }
@@ -932,9 +931,9 @@ TEST(Ruvia, db_query_result_cache_mariadb_timestamp_writes_and_batches) {
         peer_type peer(std::vector<peer_type::maria_reply>{{.columns_ = {{.name_ = "whole", .type_ = 7}, {.name_ = "fractional", .type_ = 7, .decimals_ = 4}}, .binary_rows_ = {{midnight, midnight}}}}, peer_type::after_startup::idle);
         run_cached_client(peer.config(db_driver::mariadb), [](db_client& c) -> task<void> {
             db_query q;
-            q.select(db_selection::star()).from("records").where(record::column<"v">() == "key").cache({.duration_ = cache_lifetime});
+            q.select(db_selection::star()).from("records").where(record::column<"v">() == "key");
             for (int pass = 0; pass < 2; ++pass) {
-                const auto rows = co_await c.executor().query(q);
+                const auto rows = co_await c.executor().with_cache({.duration_ = cache_lifetime}).query(q);
                 EXPECT_TRUE(rows.size() == 1U && rows.front().at("whole").as<std::string>() == "2024-04-18T00:00:00Z" && rows.front().at("fractional").as<std::string>() == "2024-04-18T00:00:00.0000Z");
             }
         });
@@ -1008,7 +1007,7 @@ TEST(Ruvia, db_query_result_cache_mariadb_timestamp_writes_and_batches) {
 }
 #endif
 
-TEST(Ruvia, db_query_result_cache_sql_lexer_tx_rejection_and_borrowed_overlay) {
+TEST(Ruvia, db_query_result_cache_sql_lexer_invalidates_affected_tables) {
     using namespace ruvia;
     using peer_type = test::backend_startup_peer;
 #ifdef RUVIA_ENABLE_POSTGRESQL
@@ -1046,14 +1045,14 @@ TEST(Ruvia, db_query_result_cache_sql_lexer_tx_rejection_and_borrowed_overlay) {
                 EXPECT_EQ(co_await read_one(db), "v" + std::to_string(i + 1)) << pg_writes[i];
             }
             db_query uq, qq;
-            uq.select(db_expr::raw_sql("(SELECT v FROM 用户 LIMIT 1)")).cache({.id_ = "utf8-tbl"});
-            qq.select(db_expr::column("v")).from("my\"tbl").cache({.id_ = "doubled-quote"});
-            EXPECT_EQ(first_cell_str(co_await db.query(uq)), "u_old");
+            uq.select(db_expr::raw_sql("(SELECT v FROM 用户 LIMIT 1)"));
+            qq.select(db_expr::column("v")).from("my\"tbl");
+            EXPECT_EQ(first_cell_str(co_await db.with_cache({.id_ = "utf8-tbl"}).query(uq)), "u_old");
             (void)co_await db.execute("UPDATE \"用户\" SET v = 'u_new'");
-            EXPECT_EQ(first_cell_str(co_await db.query(uq)), "u_new");
-            EXPECT_EQ(first_cell_str(co_await db.query(qq)), "q_old");
+            EXPECT_EQ(first_cell_str(co_await db.with_cache({.id_ = "utf8-tbl"}).query(uq)), "u_new");
+            EXPECT_EQ(first_cell_str(co_await db.with_cache({.id_ = "doubled-quote"}).query(qq)), "q_old");
             co_await db.query_result_cache().invalidate_tags("my\"tbl");
-            EXPECT_EQ(first_cell_str(co_await db.query(qq)), "q_new");
+            EXPECT_EQ(first_cell_str(co_await db.with_cache({.id_ = "doubled-quote"}).query(qq)), "q_new");
         });
     }
 #endif
@@ -1086,35 +1085,6 @@ TEST(Ruvia, db_query_result_cache_sql_lexer_tx_rejection_and_borrowed_overlay) {
         });
     }
 #endif
-    {
-#ifdef RUVIA_ENABLE_POSTGRESQL
-        peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {{.column_ = "", .command_ = "BEGIN", .status_ = 'T'}, {.column_ = "", .command_ = "COMMIT"}});
-        const auto cfg = peer.config();
-#else
-        peer_type peer({{.column_ = "", .status_ = 3}, {.column_ = "", .status_ = 2}}, peer_type::after_startup::idle);
-        const auto cfg = peer.config(db_driver::mariadb);
-#endif
-        run_cached_client(cfg, [](db_client& c) -> task<void> {
-            const auto db = c.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-            db_query cq;
-            cq.select(db_expr::column("v")).from("records").cache({.id_ = "rejected"});
-            EXPECT_THROW((void)db.pipeline().query(cq), std::logic_error);
-            co_await db.in_transaction([&](db_transaction& tx) -> task<void> {
-                EXPECT_THROW((void)tx.query(cq), std::logic_error);
-                EXPECT_THROW((void)tx.with_options({.timeout_ = std::chrono::seconds(1)}).query(cq), std::logic_error);
-                EXPECT_THROW((void)tx.pipeline().query(cq), std::logic_error);
-                auto repo = tx.repository<record>();
-                EXPECT_THROW((void)repo.find({.cache_ = db_cache_options{.id_ = "r1"}}), std::logic_error);
-                EXPECT_THROW((void)repo.find_first({.cache_ = db_cache_options{.id_ = "r2"}}), std::logic_error);
-                EXPECT_THROW((void)repo.find_and_count({.cache_ = db_cache_options{.id_ = "r3"}}), std::logic_error);
-                auto b = repo.query_builder();
-                b.cache({.id_ = "b"});
-                EXPECT_THROW((void)b.get_many(), std::logic_error);
-                EXPECT_THROW((void)b.get_count(), std::logic_error);
-                co_await tx.commit();
-            });
-        });
-    }
 }
 
 class borrowed_fallback_controller final {
@@ -1127,16 +1097,16 @@ public:
     RUVIA_GET("/missing", query_missing);
     RUVIA_ROUTES_END
 private:
-    ruvia::task<ruvia::http_response> query_borrowed(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> query_borrowed(ruvia::buffered_context& c) {
         co_return c.text(first_cell_str(co_await ruvia::db(c, "borrowed").query("SELECT v FROM records")));
     }
-    ruvia::task<ruvia::http_response> query_default(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> query_default(ruvia::buffered_context& c) {
         co_return c.text(first_cell_str(co_await ruvia::db(c).query("SELECT v FROM records")));
     }
-    ruvia::task<ruvia::http_response> query_analytics(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> query_analytics(ruvia::buffered_context& c) {
         co_return c.text(first_cell_str(co_await ruvia::db(c, "analytics").query("SELECT v FROM records")));
     }
-    ruvia::task<ruvia::http_response> query_missing(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> query_missing(ruvia::buffered_context& c) {
         try {
             (void)ruvia::db(c, "missing");
             co_return c.text("unexpected");

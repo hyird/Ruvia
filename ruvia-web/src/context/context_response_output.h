@@ -7,10 +7,11 @@
 namespace ruvia {
 
 class http_tunnel;
-class response_stream_writer;
 class websocket;
 
 namespace detail {
+
+class response_stream_channel;
 
 template <typename session_type>
 class context_upgrade_binding;
@@ -23,13 +24,13 @@ class context_response_output final {
 
     template <typename session_type>
     using session_ref = std::reference_wrapper<context_upgrade_binding<session_type>>;
-    using writer_ref = std::reference_wrapper<response_stream_writer>;
+    using writer_ref = std::reference_wrapper<response_stream_channel>;
     using value_type = std::variant<buffered, writer_ref, session_ref<websocket>, session_ref<http_tunnel>, handshake>;
 
 public:
     context_response_output() noexcept = default;
 
-    explicit context_response_output(response_stream_writer& writer) noexcept :
+    explicit context_response_output(response_stream_channel& writer) noexcept :
         value_(std::ref(writer)) {}
 
     template <typename session_type>
@@ -42,7 +43,7 @@ public:
 
     [[nodiscard]] bool committed() const noexcept;
 
-    [[nodiscard]] response_stream_writer* response_stream() const noexcept {
+    [[nodiscard]] response_stream_channel* response_stream() const noexcept {
         const auto* writer = std::get_if<writer_ref>(&value_);
         return writer ? &writer->get() : nullptr;
     }

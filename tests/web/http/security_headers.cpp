@@ -345,7 +345,7 @@ public:
     RUVIA_GET("/ok", ok);
     RUVIA_GET("/route-limited", ok, ruvia::rate_limit<2, 1000>);
     RUVIA_ROUTES_END
-    ruvia::task<ruvia::http_response> ok(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> ok(ruvia::buffered_context& c) {
         co_return c.text("ok");
     }
 };

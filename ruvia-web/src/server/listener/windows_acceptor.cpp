@@ -623,7 +623,7 @@ void windows_acceptor::open_udp_listener(udp_listener& listener) {
     const auto inherited = listener.inherited_ != nullptr ? listener.inherited_->claim_udp() : std::vector<native_socket>();
     listener.inherited_.reset();
     if (!inherited.empty()) {
-        // listen() admitted exactly one, bound to this endpoint.
+        // Staging admitted exactly one, bound to this endpoint.
         std::error_code error;
         socket.assign(listener.endpoint_.protocol(), static_cast<SOCKET>(inherited.front()), error);
         if (error) {

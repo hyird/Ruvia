@@ -4,25 +4,106 @@ project(ruvia_package_consumer LANGUAGES CXX)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_DISABLE_PRECOMPILE_HEADERS ON)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
-if(NOT "core" IN_LIST enabled_components)
-    # A full dependency installation must not mask dependencies outside HTTP.
-    set(CMAKE_DISABLE_FIND_PACKAGE_asio TRUE)
-    set(CMAKE_DISABLE_FIND_PACKAGE_mimalloc TRUE)
-    set(CMAKE_DISABLE_FIND_PACKAGE_OpenSSL TRUE)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# Expectations come from the producer's options, never from the export being
+# tested. A standalone consumer sees just its own transitive dependencies.
+string(REPLACE "," ";" features "${package_features}")
+if(NOT "http" IN_LIST enabled_components)
+    list(REMOVE_ITEM features HTTP2 HTTP3)
 endif()
+if(NOT "db" IN_LIST enabled_components)
+    list(REMOVE_ITEM features MARIADB POSTGRESQL REDIS)
+endif()
+if("MARIADB" IN_LIST features OR "POSTGRESQL" IN_LIST features)
+    list(APPEND features DATABASE)
+endif()
+if("web" IN_LIST enabled_components AND "HTTP3" IN_LIST features)
+    list(APPEND features QUIC_TLS)
+endif()
+
+# Disable package discovery even when a developer has all dependencies installed.
+# Probe header visibility with the compiler's actual search paths, not filenames
+# in the source tree. A private forward declaration is not a usable public type.
+set(visible ${enabled_components} ${features})
+set(header_checks)
+set(type_checks "template<class T> concept ruvia_complete_type = requires { sizeof(T); };\n")
+macro(expect_boundary name)
+    cmake_parse_arguments(probe "" "" "PACKAGES;TARGETS;HEADERS;TYPES" ${ARGN})
+    if("${name}" IN_LIST visible)
+        set(wrong "!")
+    else()
+        set(wrong "")
+        foreach(package IN LISTS probe_PACKAGES)
+            set(CMAKE_DISABLE_FIND_PACKAGE_${package} TRUE)
+        endforeach()
+        list(APPEND forbidden_targets ${probe_TARGETS})
+        foreach(type IN LISTS probe_TYPES)
+            string(APPEND type_checks "namespace ruvia { class ${type}; }\n"
+                "static_assert(!ruvia_complete_type<ruvia::${type}>);\n")
+        endforeach()
+    endif()
+    foreach(header IN LISTS probe_HEADERS)
+        string(APPEND header_checks "#if ${wrong}__has_include(<ruvia/${header}.h>)\n"
+            "#error Unexpected visibility of ruvia/${header}.h\n#endif\n")
+    endforeach()
+endmacro()
+
+expect_boundary(core PACKAGES asio mimalloc TARGETS asio::asio mimalloc mimalloc-static
+    HEADERS task worker_pool TYPES worker_pool)
+expect_boundary(http PACKAGES tl-expected ZLIB unofficial-brotli zstd
+    TARGETS tl::expected ZLIB::ZLIB unofficial::brotli::brotlienc unofficial::brotli::brotlidec zstd::libzstd
+    HEADERS http_request http_response TYPES http_response)
+expect_boundary(web PACKAGES OpenSSL TARGETS OpenSSL::SSL OpenSSL::Crypto
+    HEADERS context test_app TYPES test_app)
+expect_boundary(db HEADERS entity_interop entity_storage)
+expect_boundary(HTTP2 PACKAGES nghttp2 TARGETS nghttp2::nghttp2
+    HEADERS http2_connection http2_observation http2_push TYPES http2_connection)
+expect_boundary(HTTP3 PACKAGES nghttp3 ngtcp2core TARGETS nghttp3::nghttp3 nghttp3::nghttp3_static ngtcp2::core
+    HEADERS http3_connection http3_observation http3_quic_connection quic_types TYPES http3_connection http3_quic_connection)
+expect_boundary(QUIC_TLS PACKAGES ngtcp2 TARGETS ngtcp2::ngtcp2_crypto_ossl ngtcp2::ngtcp2_crypto_ossl_static
+    HEADERS http3_quic_tls quic_connection_id TYPES http3_quic_tls_session)
+expect_boundary(DATABASE HEADERS db_client db_executor db_query db_repository TYPES db_client db_query)
+expect_boundary(MARIADB PACKAGES unofficial-libmariadb TARGETS unofficial::libmariadb)
+expect_boundary(POSTGRESQL PACKAGES PostgreSQL TARGETS PostgreSQL::PostgreSQL
+    HEADERS db_pg_query db_pg_types db_pg_schema db_pg_repository TYPES pg_query)
+expect_boundary(REDIS PACKAGES hiredis TARGETS hiredis::hiredis
+    HEADERS redis_config redis_entity redis_executor redis_repository redis_session redis_subscription redis_value TYPES redis_client)
+
 if(expected_version MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
-    find_package(ruvia "${expected_version}" EXACT CONFIG REQUIRED COMPONENTS ${enabled_components} NO_DEFAULT_PATH)
+    find_package(ruvia "${expected_version}" EXACT CONFIG REQUIRED COMPONENTS ${requested_component} NO_DEFAULT_PATH)
 else()
     # A prerelease install is an explicit opt-in without a numeric request.
-    find_package(ruvia CONFIG REQUIRED COMPONENTS ${enabled_components} NO_DEFAULT_PATH)
+    find_package(ruvia CONFIG REQUIRED COMPONENTS ${requested_component} NO_DEFAULT_PATH)
 endif()
 if(NOT ruvia_VERSION STREQUAL expected_version)
     message(FATAL_ERROR "Installed Ruvia reports '${ruvia_VERSION}', expected '${expected_version}'")
 endif()
 
-# Keep dependency headers as system headers, but check Ruvia's own headers.
-foreach(component IN LISTS enabled_components)
-    set_property(TARGET ruvia::${component} PROPERTY SYSTEM OFF)
+foreach(component IN ITEMS core http web db)
+    if(component IN_LIST enabled_components)
+        if(NOT ruvia_${component}_FOUND OR NOT TARGET ruvia::${component})
+            message(FATAL_ERROR "Missing transitive component ${component} for ${requested_component}")
+        endif()
+        # Keep dependency headers as system headers, but check Ruvia's own headers.
+        set_property(TARGET ruvia::${component} PROPERTY SYSTEM OFF)
+    elseif(ruvia_${component}_FOUND OR TARGET ruvia::${component} OR component IN_LIST ruvia_AVAILABLE_COMPONENTS)
+        message(FATAL_ERROR "Unexpected ${component} in isolated ${requested_component} package")
+    endif()
+endforeach()
+foreach(dependency IN LISTS forbidden_targets)
+    if(TARGET ${dependency})
+        message(FATAL_ERROR "${requested_component} imported an unrelated dependency: ${dependency}")
+    endif()
+endforeach()
+foreach(feature IN ITEMS HTTP2 HTTP3 DATABASE MARIADB POSTGRESQL REDIS)
+    if(feature IN_LIST features)
+        set(wrong ifndef)
+    else()
+        set(wrong ifdef)
+    endif()
+    string(APPEND header_checks "#${wrong} RUVIA_ENABLE_${feature}\n#error Unexpected RUVIA_ENABLE_${feature} state\n#endif\n")
 endforeach()
 
 enable_testing()
@@ -49,49 +130,50 @@ endfunction()
 # translation unit linked strictly against its owning component target (testing
 # include self-containment, unidirectional layering, warning cleanliness, and
 # Windows <windows.h> min/max macro resilience without NOMINMAX).
-foreach(component IN LISTS enabled_components)
-    set(manifest_file "${install_prefix}/installed-headers/${component}.txt")
-    if(NOT EXISTS "${manifest_file}")
-        message(FATAL_ERROR "Missing installed header manifest for component '${component}': ${manifest_file}")
+set(component "${requested_component}")
+set(manifest_file "${header_manifests}/${component}.txt")
+if(NOT EXISTS "${manifest_file}")
+    message(FATAL_ERROR "Missing installed header manifest for component '${component}': ${manifest_file}")
+endif()
+file(STRINGS "${manifest_file}" component_headers)
+set(generated_sources)
+foreach(header IN LISTS component_headers)
+    if(header STREQUAL "")
+        continue()
     endif()
-    file(STRINGS "${manifest_file}" component_headers)
-    set(generated_sources)
-    foreach(header IN LISTS component_headers)
-        if(header STREQUAL "")
-            continue()
-        endif()
-        cmake_path(GET header STEM header_stem)
-        set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/generated/${component}/${header_stem}.cpp")
-        file(WRITE "${generated_source}"
-            "#ifdef _WIN32\n"
-            "#ifndef WIN32_LEAN_AND_MEAN\n"
-            "#define WIN32_LEAN_AND_MEAN\n"
-            "#endif\n"
-            "#include <winsock2.h>\n"
-            "#include <windows.h>\n"
-            "#endif\n"
-            "#include <${header}>\n")
-        list(APPEND generated_sources "${generated_source}")
-    endforeach()
-    if(NOT generated_sources)
-        message(FATAL_ERROR "No standalone header sources generated for component '${component}'")
-    endif()
-    add_library(standalone_headers_${component} OBJECT ${generated_sources})
-    configure_consumer_target(standalone_headers_${component} ${component})
-
-    if(component STREQUAL "core")
-        # Selecting the wrong installed allocator must fail at link time
-        # without poisoning the default backend of the other consumers.
-        target_link_libraries(ruvia::detail_core_allocator_mimalloc INTERFACE
-            "$<$<BOOL:$<TARGET_PROPERTY:RUVIA_CORE_USE_SYSTEM_ALLOCATOR>>:ruvia_test_wrong_allocator_backend>")
-        set(consumer allocator_consumer)
-        add_executable(${consumer} ../../core/system_allocator.cpp)
-        set_property(TARGET ${consumer} PROPERTY RUVIA_CORE_USE_SYSTEM_ALLOCATOR ON)
-    else()
-        set(consumer ${component}_consumer)
-        add_executable(${consumer} ${component}.cpp)
-    endif()
-    configure_consumer_target(${consumer} ${component})
-    add_test(NAME ${consumer} COMMAND ${consumer})
-    set_tests_properties(${consumer} PROPERTIES TIMEOUT 5)
+    cmake_path(GET header STEM header_stem)
+    set(generated_source "${CMAKE_CURRENT_BINARY_DIR}/generated/${component}/${header_stem}.cpp")
+    file(WRITE "${generated_source}"
+        "#ifdef _WIN32\n"
+        "#ifndef WIN32_LEAN_AND_MEAN\n"
+        "#define WIN32_LEAN_AND_MEAN\n"
+        "#endif\n"
+        "#include <winsock2.h>\n"
+        "#include <windows.h>\n"
+        "#endif\n"
+        "#include <${header}>\n"
+        "${type_checks}")
+    list(APPEND generated_sources "${generated_source}")
 endforeach()
+if(NOT generated_sources)
+    message(FATAL_ERROR "No standalone header sources generated for component '${component}'")
+endif()
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/visibility.cpp" "${header_checks}")
+add_library(standalone_headers_${component} OBJECT ${generated_sources} "${CMAKE_CURRENT_BINARY_DIR}/generated/visibility.cpp")
+configure_consumer_target(standalone_headers_${component} ${component})
+
+if(component STREQUAL "core")
+    # Selecting the wrong installed allocator must fail at link time
+    # without poisoning the default backend of the other consumers.
+    target_link_libraries(ruvia::detail_core_allocator_mimalloc INTERFACE
+        "$<$<BOOL:$<TARGET_PROPERTY:RUVIA_CORE_USE_SYSTEM_ALLOCATOR>>:ruvia_test_wrong_allocator_backend>")
+    set(consumer allocator_consumer)
+    add_executable(${consumer} ../../core/system_allocator.cpp)
+    set_property(TARGET ${consumer} PROPERTY RUVIA_CORE_USE_SYSTEM_ALLOCATOR ON)
+else()
+    set(consumer ${component}_consumer)
+    add_executable(${consumer} ${component}.cpp)
+endif()
+configure_consumer_target(${consumer} ${component})
+add_test(NAME ${consumer} COMMAND ${consumer})
+set_tests_properties(${consumer} PROPERTIES TIMEOUT 5)

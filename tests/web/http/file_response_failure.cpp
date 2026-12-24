@@ -54,7 +54,7 @@ class file_failure_routes final {
     RUVIA_GET("/file-failure/changed", changed);
     RUVIA_ROUTES_END
 
-    ruvia::task<ruvia::http_response> hold_pool(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> hold_pool(ruvia::buffered_context& c) {
         auto held = co_await c.run_blocking([] {
             pool_held.store(true);
             for (int w = 0; w < 10000 && !release_pool.load(); ++w) {
@@ -65,14 +65,14 @@ class file_failure_routes final {
         (void)std::move(held).take_value();
         co_return c.text("released");
     }
-    ruvia::task<ruvia::http_response> file(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> file(ruvia::buffered_context& c) {
         const auto p = failure_dir() / "body.bin";
         co_return co_await c.file({.path_ = p});
     }
-    ruvia::task<ruvia::http_response> static_file(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> static_file(ruvia::buffered_context& c) {
         co_return co_await c.static_file(*static_files, {.relative_path_ = "asset.txt"});
     }
-    ruvia::task<ruvia::http_response> changed(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> changed(ruvia::buffered_context& c) {
         const auto p = failure_dir() / "changed.bin";
         write_file(p, std::string(4096, 'c'));
         auto resp = co_await c.file({.path_ = p});

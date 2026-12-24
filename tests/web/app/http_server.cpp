@@ -1,6 +1,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <semaphore>
+#include <utility>
 
 #include <asio/ip/v6_only.hpp>
 
@@ -30,9 +31,9 @@ void run_io_worker(ruvia::blocking_pool* pool = nullptr) {
 
 ruvia::task<void> answer(ruvia::request_stream& stream) {
     const auto body = co_await read_all_text(stream.body_stream());
-    if (co_await stream.stream().commit() == ruvia::stream_commit_result::body) {
-        co_await stream.stream().write(body.empty() ? std::string_view("independent") : std::string_view(body));
-        co_await stream.stream().finish();
+    if (auto writer = co_await stream.stream().commit()) {
+        co_await writer->write(body.empty() ? std::string_view("independent") : std::string_view(body));
+        co_await std::move(*writer).finish();
     }
 }
 
@@ -86,8 +87,7 @@ ruvia::task<void> run_shared_external_loop(asio::io_context& io, const ruvia::ev
     const ruvia::test::tls_identity id("localhost", "DNS:localhost,IP:127.0.0.1");
     ruvia::http_server server(loop, {.request_stream_ = &answer}), other(loop, {.request_stream_ = &answer});
     const auto plain = first.endpoint().port(), sec = secure.endpoint().port(), another = second.endpoint().port();
-    auto tls = tls_listener_cfg("127.0.0.1", sec, udp.endpoint().port(), id);
-    tls.http_ = sec;
+    auto tls = tls_listener_cfg("127.0.0.1", sec, udp.endpoint().port(), id, sec);
     server.append_listener(plain_cfg(plain)).append_listener(std::move(tls));
     other.append_listener(plain_cfg(another));
 
@@ -124,7 +124,7 @@ ruvia::task<void> run_shared_external_loop(asio::io_context& io, const ruvia::ev
 ruvia::task<void> run_adopt_raw_and_http(asio::io_context& io, const ruvia::event_loop_ref& loop) {
     asio::ip::tcp::acceptor raw(io, {asio::ip::address_v4::loopback(), 0}), http(io, {asio::ip::address_v4::loopback(), 0});
     ruvia::http_server server(loop, {.request_stream_ = &answer, .connection_ = &echo});
-    co_await server.add_connection_service(plain_cfg(raw.local_endpoint().port(), ruvia::listener_dispatch::connection));
+    co_await server.add_connection_service(raw_cfg(raw.local_endpoint().port()));
     co_await server.add_connection_service(plain_cfg(http.local_endpoint().port()));
     co_await server.start();
     ruvia::task_group accepts(server.worker());
@@ -176,8 +176,7 @@ ruvia::task<void> run_staging_runtime_addition_and_trusted_proxies(asio::io_cont
         co_await proxy_server.start();
         EXPECT_THROW(proxy_server.set_trusted_proxies({}), std::logic_error);
         EXPECT_THROW(server.append_listener(plain_cfg(p1.endpoint().port())), std::logic_error);
-        auto bad = tls_listener_cfg("127.0.0.1", busy.local_endpoint().port(), 0, id);
-        bad.http_ = p1.endpoint().port();
+        auto bad = tls_listener_cfg("127.0.0.1", busy.local_endpoint().port(), 0, id, p1.endpoint().port());
         EXPECT_TRUE(co_await throws_as<std::system_error>(server.add_listener(std::move(bad))));
         co_await server.add_listener(plain_cfg(p1.endpoint().port()));
         std::string addr = "127.0.0.1";
@@ -185,7 +184,7 @@ ruvia::task<void> run_staging_runtime_addition_and_trusted_proxies(asio::io_cont
         cold_cfg.address_ = addr;
         auto addition = server.add_listener(cold_cfg);
         addr.assign("not-an-address");
-        cold_cfg.http_.reset();
+        cold_cfg.service_ = ruvia::http_service{};
         co_await std::move(addition);
         for (const auto [p, exp] : std::array<std::pair<std::uint16_t, std::string_view>, 4>{{{p3.endpoint().port(), "127.0.0.1:direct:http"}, {p1.endpoint().port(), "127.0.0.1:direct:http"}, {cold_port.endpoint().port(), "127.0.0.1:direct:http"}, {tp_port.endpoint().port(), "198.51.100.4:proxy:https"}}}) {
             const client_target t{"http://127.0.0.1:" + std::to_string(p), {.http2_ = false}, ruvia::http_protocol_version::http11, "p"};
@@ -205,7 +204,7 @@ ruvia::task<void> run_staging_runtime_addition_and_trusted_proxies(asio::io_cont
 }
 
 ruvia::task<void> start_and_adopt(ruvia::http_server& server, std::uint16_t port, ruvia::native_socket fd, ruvia::worker_signal& entered) {
-    co_await server.add_connection_service(plain_cfg(port, ruvia::listener_dispatch::connection));
+    co_await server.add_connection_service(raw_cfg(port));
     co_await server.start();
     server.adopt({.address_ = "127.0.0.1", .port_ = port}, fd);
     co_await entered.wait();
@@ -275,8 +274,8 @@ ruvia::task<void> run_prepared_batch_transactions(asio::io_context& io, const ru
     }});
     co_await server.start();
     const std::array configs{
-        ruvia::listen_config{.address_ = "127.0.0.1", .http_ = p1.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream},
-        ruvia::listen_config{.address_ = "127.0.0.1", .http_ = p2.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream},
+        ruvia::listen_config{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = p1.endpoint().port(), .dispatch_ = ruvia::http_dispatch::request_stream}},
+        ruvia::listen_config{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = p2.endpoint().port(), .dispatch_ = ruvia::http_dispatch::request_stream}},
     };
     co_await (co_await server.prepare_listeners(configs)).cancel();
     auto prepared = co_await server.prepare_listeners(configs);
@@ -309,12 +308,12 @@ ruvia::task<void> run_prepared_batch_transactions(asio::io_context& io, const ru
 ruvia::task<void> run_ipv6_only_validation(const ruvia::event_loop_ref& loop, asio::ip::tcp::acceptor* released, std::uint16_t port) {
     ruvia::http_server server(loop, {.request_stream_ = &answer});
     co_await server.start();
-    const std::array ipv4{ruvia::listen_config{.address_ = "127.0.0.1", .ipv6_only_ = true, .http_ = port, .dispatch_ = ruvia::listener_dispatch::request_stream}};
+    const std::array ipv4{ruvia::listen_config{.address_ = "127.0.0.1", .ipv6_only_ = true, .service_ = ruvia::http_service{.port_ = port, .dispatch_ = ruvia::http_dispatch::request_stream}}};
     EXPECT_TRUE(co_await throws_as<std::invalid_argument>([&] {
         return server.prepare_listeners(ipv4);
     }));
     released->listen();
-    std::array inh{ruvia::listen_config{.address_ = "::1", .ipv6_only_ = true, .http_ = port, .dispatch_ = ruvia::listener_dispatch::request_stream}};
+    std::array inh{ruvia::listen_config{.address_ = "::1", .ipv6_only_ = true, .service_ = ruvia::http_service{.port_ = port, .dispatch_ = ruvia::http_dispatch::request_stream}}};
     inh.front().inherited_sockets_.emplace().http_.push_back(released->release());
     co_await (co_await server.prepare_listeners(inh)).activate();
     const std::string origin = "http://[::1]:" + std::to_string(port);
@@ -329,7 +328,7 @@ ruvia::task<void> run_ipv6_only_quic(asio::io_context& io, const ruvia::event_lo
     ruvia::test::tls_identity id("localhost");
     ruvia::http_server server(loop, {.request_stream_ = &answer});
     co_await server.start();
-    std::array quic{ruvia::listen_config{.address_ = "::", .ipv6_only_ = true, .https_ = ep.port(), .http3_ = ep.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}}}, .dispatch_ = ruvia::listener_dispatch::request_stream}};
+    std::array quic{ruvia::listen_config{.address_ = "::", .ipv6_only_ = true, .service_ = ruvia::https_service{.port_ = ep.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}}}, .dispatch_ = ruvia::http_dispatch::request_stream, .transport_ = ruvia::http3_service{.port_ = ep.port()}}}};
     quic.front().inherited_sockets_.emplace().http3_.push_back(sock->release());
     EXPECT_TRUE(co_await throws_as<std::invalid_argument>([&] {
         return server.prepare_listeners(quic);
@@ -398,7 +397,7 @@ ruvia::task<void> run_worker_only_blocking_cancellation(asio::io_context& io, co
     std::atomic<bool> worker_clear{false}, shut_saw_stop{false};
 
     ruvia::router routes(worker);
-    routes.stream("GET", "/ctx-disconnect", [&](ruvia::context& c) -> ruvia::task<void> {
+    routes.stream("GET", "/ctx-disconnect", [&](ruvia::stream_context& c) -> ruvia::task<void> {
         EXPECT_THROW((void)c.run_blocking([] {
             return 1;
         }, static_cast<ruvia::blocking_cancellation>(99)),
@@ -537,7 +536,7 @@ TEST(Ruvia, independent_server_discarded_cold_addition_and_rejected_handoff_sock
         const auto ep = inherited.local_endpoint();
         ruvia::http_server server(att.loop(), {.request_stream_ = &answer});
         {
-            auto discarded = server.add_listener({.address_ = "127.0.0.1", .http_ = ep.port(), .dispatch_ = ruvia::listener_dispatch::request_stream, .inherited_sockets_ = ruvia::listener_sockets{.http_ = {inherited.release()}}});
+            auto discarded = server.add_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = ep.port(), .dispatch_ = ruvia::http_dispatch::request_stream}, .inherited_sockets_ = ruvia::listener_sockets{.http_ = {inherited.release()}}});
             EXPECT_EQ(try_bind_v4(io, ep), asio::error::address_in_use);
         }
         EXPECT_FALSE(try_bind_v4(io, ep));
@@ -550,7 +549,7 @@ TEST(Ruvia, independent_server_discarded_cold_addition_and_rejected_handoff_sock
     auto att2 = ruvia::event_loop_attachment(io2);
     asio::ip::tcp::acceptor acc(io2, {asio::ip::address_v4::loopback(), 0});
     const auto ep = acc.local_endpoint();
-    ruvia::listen_config inh{.address_ = "127.0.0.1", .http_ = ep.port(), .inherited_sockets_ = ruvia::listener_sockets{.http_ = {acc.release()}}};
+    ruvia::listen_config inh{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = ep.port()}, .inherited_sockets_ = ruvia::listener_sockets{.http_ = {acc.release()}}};
     ruvia::http_server server(att2.loop(), {.request_stream_ = &answer});
     server.append_listener(inh);
     EXPECT_THROW((void)server.add_connection_service(inh), std::invalid_argument);
@@ -575,7 +574,7 @@ TEST(Ruvia, independent_server_ipv6_only_rejects_ipv4_and_mismatched_inherited_s
     {
         auto att = ruvia::event_loop_attachment(io);
         ruvia::http_server server(att.loop(), {.request_stream_ = &answer});
-        std::array mismatched{ruvia::listen_config{.address_ = "::1", .ipv6_only_ = false, .http_ = port, .dispatch_ = ruvia::listener_dispatch::request_stream}};
+        std::array mismatched{ruvia::listen_config{.address_ = "::1", .ipv6_only_ = false, .service_ = ruvia::http_service{.port_ = port, .dispatch_ = ruvia::http_dispatch::request_stream}}};
         mismatched.front().inherited_sockets_.emplace().http_.push_back(inherited.release());
         EXPECT_THROW((void)server.prepare_listeners(mismatched), std::invalid_argument);
     }
@@ -693,7 +692,6 @@ TEST(Ruvia, independent_request_stream_file_static_root_revalidation_and_open_re
             p = dir.path() / "missing";
             type = "invalid/later";
             s.respond(co_await std::move(pending));
-            EXPECT_FALSE(s.stream().committed());
         } else if (t == "/static" || t == "/deny" || t == "/unindexed") {
             std::string rel = t == "/deny" ? "../file.bin" : (t == "/unindexed" ? "later.bin" : "file.bin");
             auto pending = s.static_file(root, {.relative_path_ = rel}, meta);
@@ -765,6 +763,10 @@ TEST(Ruvia, independent_request_stream_response_forms_exclusivity_cold_retiremen
     std::array<std::optional<ruvia::task<ruvia::http_response>>, 2> files;
     std::optional<ruvia::task<ruvia::http_tunnel*>> tunnel;
     std::optional<ruvia::task<ruvia::websocket_accept_result>> ws;
+    std::optional<ruvia::response_stream_head> expired_head;
+    std::optional<ruvia::response_stream_writer> expired_writer;
+    std::optional<ruvia::task<void>> expired_write;
+    std::optional<ruvia::task<std::optional<ruvia::sse_writer>>> expired_commit;
 #ifndef _WIN32
     releases = 0;
     std::optional<ruvia::worker_signal> selected;
@@ -777,13 +779,20 @@ TEST(Ruvia, independent_request_stream_response_forms_exclusivity_cold_retiremen
             files[1].emplace(s.static_file(root, {.relative_path_ = "cold.bin"}));
             tunnel.emplace(s.accept_tunnel());
             ws.emplace(s.accept_websocket());
+            expired_head.emplace(s.stream());
+            expired_commit.emplace(s.stream_sse().commit());
             s.respond(s.text("no cold operation started"));
             co_return;
         }
         if (t == "/stream-first") {
-            (void)co_await s.stream().commit();
+            auto writer = co_await s.stream().commit();
+            if (!writer) {
+                co_return;
+            }
             EXPECT_THROW(s.respond(ruvia::http_response{}), std::logic_error);
-            co_await s.stream().write(std::string_view("streamed"));
+            co_await writer->write(std::string_view("streamed"));
+            expired_write.emplace(writer->write("never sent"));
+            expired_writer.emplace(std::move(*writer));
             co_return;
         }
 #ifndef _WIN32
@@ -802,7 +811,6 @@ TEST(Ruvia, independent_request_stream_response_forms_exclusivity_cold_retiremen
         resp.header("x-selected", "retained");
         resp.body("buffered");
         s.respond(std::move(resp));
-        EXPECT_FALSE(s.stream().committed());
         if (t == "/failure") {
             throw ruvia::http_protocol_error(ruvia::http_status::forbidden, ruvia::static_text{"forbidden"}, "replace selected response");
         }
@@ -827,7 +835,7 @@ TEST(Ruvia, independent_request_stream_response_forms_exclusivity_cold_retiremen
             EXPECT_THROW(s.respond(ruvia::http_response{}), std::logic_error);
             refused = true;
         }
-        EXPECT_TRUE(refused && !s.stream().committed());
+        EXPECT_TRUE(refused);
     }, [&](asio::io_context& io, asio::ip::tcp::endpoint ep, ruvia::http_client& client, ruvia::http_server& server) -> ruvia::task<void> {
         for (const auto t : {"/commit", "/end", "/twice", "/tunnel", "/websocket"}) {
             auto req = client.executor().get(t);
@@ -843,6 +851,11 @@ TEST(Ruvia, independent_request_stream_response_forms_exclusivity_cold_retiremen
         auto streamed = unwrap_client(co_await client.executor().get("/stream-first").send());
         auto cold = unwrap_client(co_await client.executor().get("/cold").send());
         EXPECT_TRUE(streamed.status() == ruvia::http_status::ok && co_await read_response_text(streamed) == "streamed" && co_await read_response_text(cold) == "no cold operation started");
+        EXPECT_THROW((void)std::move(*expired_head).commit(), std::logic_error);
+        EXPECT_TRUE(expired_writer->aborted());
+        EXPECT_THROW((void)expired_writer->write("late"), std::logic_error);
+        EXPECT_TRUE(co_await throws_as<std::logic_error>(std::move(*expired_write)));
+        EXPECT_TRUE(co_await throws_as<std::logic_error>(std::move(*expired_commit)));
         for (auto& f : files) {
             EXPECT_TRUE(co_await throws_as<std::logic_error>(std::move(*f)));
             f.reset();

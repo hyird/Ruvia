@@ -40,7 +40,7 @@ public:
     RUVIA_GET("/ready", ready);
     RUVIA_GET("/limited", ready, ruvia::rate_limit<1, 600000>);
     RUVIA_ROUTES_END
-    ruvia::task<ruvia::http_response> ready(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> ready(ruvia::buffered_context& c) {
         co_return c.text("ready");
     }
 };
@@ -119,10 +119,10 @@ TEST(Ruvia, adding_first_routed_listener_and_async_tls_keep_caller_responsive) {
     asio::io_context io;
     ruvia::test::tcp_port_reservation raw(io), routed(io), sec(io);
     auto& app = ruvia::app();
-    arm_raw(app, 1, {{.address_ = "127.0.0.1", .http_ = raw.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::connection}});
+    arm_raw(app, 1, {{.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = raw.endpoint().port()}}});
     running_app run(app);
 
-    ctl(app.add_listener(ctl_worker(), {.address_ = "127.0.0.1", .http_ = routed.endpoint().port()}));
+    ctl(app.add_listener(ctl_worker(), {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = routed.endpoint().port()}}));
     EXPECT_TRUE(request(io, routed.endpoint()).ends_with("ready") && request(io, routed.endpoint(), "/limited").starts_with("HTTP/1.1 200 ") && request(io, routed.endpoint(), "/limited").starts_with("HTTP/1.1 429 ") && request(io, raw.endpoint()).ends_with("ready"));
 
     std::binary_semaphore entered{0}, release{0};
@@ -132,7 +132,7 @@ TEST(Ruvia, adding_first_routed_listener_and_async_tls_keep_caller_responsive) {
     }),
         ruvia::post_status::accepted);
     entered.acquire();
-    auto add = controls().submit0(app.add_listener(ctl_worker(), {.address_ = "127.0.0.1", .https_ = sec.endpoint().port(), .tls_ = tls_cfg(id), .dispatch_ = ruvia::listener_dispatch::connection}));
+    auto add = controls().submit0(app.add_listener(ctl_worker(), {.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = sec.endpoint().port(), .tls_ = ruvia::connection_tls{.config_ = tls_cfg(id)}}}));
     std::promise<void> hb;
     auto obs = hb.get_future();
     ASSERT_EQ(ctl_worker().post([&hb] {
@@ -153,9 +153,9 @@ TEST(Ruvia, inherited_raw_listeners_roll_back_prepare_failure_and_share_mixed_gr
     {
         ruvia::test::tcp_port_reservation orig(io), add(io);
         asio::ip::tcp::acceptor blocker(io, {asio::ip::address_v4::loopback(), 0});
-        arm_raw(app, 2, {{.address_ = "127.0.0.1", .http_ = orig.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::connection}});
+        arm_raw(app, 2, {{.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = orig.endpoint().port()}}});
         running_app run(app);
-        ruvia::listen_config cfg{.address_ = "127.0.0.1", .http_ = add.endpoint().port(), .https_ = blocker.local_endpoint().port(), .tls_ = tls_cfg(id), .dispatch_ = ruvia::listener_dispatch::connection, .inherited_sockets_ = ruvia::listener_sockets{}};
+        ruvia::listen_config cfg{.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = blocker.local_endpoint().port(), .tls_ = ruvia::connection_tls{.config_ = tls_cfg(id), .plaintext_port_ = add.endpoint().port()}}, .inherited_sockets_ = ruvia::listener_sockets{}};
         for (std::size_t i = 0; i < inherited_per_listener; ++i) {
             cfg.inherited_sockets_->http_.push_back(inherited_socket(io, add.endpoint()));
         }
@@ -173,7 +173,7 @@ TEST(Ruvia, inherited_raw_listeners_roll_back_prepare_failure_and_share_mixed_gr
     }
     ruvia::test::tcp_port_reservation res(io);
     const auto ep = res.endpoint();
-    ruvia::listen_config cfg{.address_ = "127.0.0.1", .http_ = ep.port(), .https_ = ep.port(), .tls_ = tls_cfg(id), .dispatch_ = ruvia::listener_dispatch::connection, .inherited_sockets_ = ruvia::listener_sockets{}};
+    ruvia::listen_config cfg{.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = ep.port(), .tls_ = ruvia::connection_tls{.config_ = tls_cfg(id), .plaintext_port_ = ep.port()}}, .inherited_sockets_ = ruvia::listener_sockets{}};
     for (std::size_t i = 0; i < inherited_per_listener; ++i) {
         cfg.inherited_sockets_->https_.push_back(inherited_socket(io, ep));
     }
@@ -190,7 +190,7 @@ TEST(Ruvia, application_prepared_batch_transactions_persistence_and_cold_socket_
     asio::ip::tcp::acceptor blocker(io, {asio::ip::address_v4::loopback(), 0});
     auto& app = ruvia::app();
     const auto cfg = [](std::uint16_t p) {
-        return ruvia::listen_config{.address_ = "127.0.0.1", .http_ = p, .dispatch_ = ruvia::listener_dispatch::connection};
+        return ruvia::listen_config{.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = p}};
     };
     arm_raw(app, 2, {cfg(orig.endpoint().port())});
     std::optional<ruvia::prepared_listener> pending_after_stop;
@@ -218,7 +218,7 @@ TEST(Ruvia, application_prepared_batch_transactions_persistence_and_cold_socket_
     }
     app.clear_listeners();
     const auto inh_cfg = [&](const asio::ip::tcp::endpoint& ep) {
-        return ruvia::listen_config{.address_ = "127.0.0.1", .http_ = ep.port(), .dispatch_ = ruvia::listener_dispatch::connection, .inherited_sockets_ = ruvia::listener_sockets{.http_ = {inherited_socket(io, ep)}}};
+        return ruvia::listen_config{.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = ep.port()}, .inherited_sockets_ = ruvia::listener_sockets{.http_ = {inherited_socket(io, ep)}}};
     };
     const std::array cfgs{inh_cfg(orig.endpoint()), inh_cfg(second.endpoint())};
     {

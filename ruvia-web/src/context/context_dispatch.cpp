@@ -42,7 +42,7 @@ task<http_response> context::invoke_not_found() & {
     const auto* routes = runtime_services().routes();
     const auto handler = routes == nullptr ? detail::http_not_found_handler_ref{nullptr} : routes->not_found_handler_for(request().path());
     if (handler != nullptr) {
-        return operation_scope_.attach(handler(*this));
+        return operation_scope().attach(handler(*this));
     }
     return not_found_task();
 }
@@ -90,7 +90,7 @@ task<dispatch_response> context::dispatch(dispatch_options options) & {
     auto headers = detail::http_field_snapshot::subrequest(options.headers_.view(), field_limit);
     std::string method(options.method_);
     std::string target(options.target_);
-    return operation_scope_.attach(dispatch_task(std::move(method), std::move(target), std::move(options.body_), std::move(headers), std::move(options.stop_token_)));
+    return operation_scope().attach(dispatch_task(std::move(method), std::move(target), std::move(options.body_), std::move(headers), std::move(options.stop_token_)));
 }
 
 task<dispatch_response> context::dispatch_task(std::string method, std::string target, outbound_bytes body, detail::http_field_snapshot headers, ::ruvia::stop_token stop_token_value) {

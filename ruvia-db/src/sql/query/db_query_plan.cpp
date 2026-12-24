@@ -14,6 +14,7 @@
 
 #include "ruvia/db_query.h"
 #include "ruvia/db_result.h"
+#include "ruvia/timeout_duration.h"
 #include "sql/cache/db_query_cache.h"
 #include "sql/execution/db_pool.h"
 #include "sql/query/db_compiled_plan.h"
@@ -109,33 +110,42 @@ prepared_db_statement prepare_db_notify(std::string_view channel, std::string_vi
     return prepared_db_statement{"SELECT \"pg_notify\"($1::text, $2::text)", clone_db_values(params)};
 }
 
-db_query_plan db_query_plan::prepare(const db_query& query, const db_query* count, const db_query_backend& backend) {
+db_cache_policy::db_cache_policy(db_cache_options options) :
+    id_(options.id_.view()) {
+    if (options.duration_) {
+        if (options.duration_->value() <= timeout_duration::duration_type::zero()) {
+            throw std::invalid_argument("database query cache duration must be greater than zero");
+        }
+        duration_.emplace(ceil_milliseconds(options.duration_->value()));
+    }
+    tags_.reserve(options.tags_.size());
+    for (auto tag : options.tags_) {
+        tags_.emplace_back(tag);
+    }
+}
+
+db_query_plan db_query_plan::prepare(const db_query& query, const db_query* count, const db_query_backend& backend, const db_cache_policy* cache, db_cache_shape shape) {
     const auto driver = db_pool_driver(backend.pool_);
-    const auto prepare_step = [&](const db_query& input) {
+    const auto prepare_step = [&](const db_query& input, db_cache_shape result_shape) {
         auto compiled = compile_db_query_plan(input, driver);
         if (!compiled.statement_.returns_rows()) {
             throw std::invalid_argument(count ? "query and count require statements that return rows" : "query requires a statement that returns rows");
         }
-        std::optional<std::string> key;
-        if (backend.cache_ != nullptr) {
-            key = backend.cache_->key(input, compiled.statement_, driver);
+        db_query_step step;
+        if (cache && compiled.effect_ == db_statement_effect::pure_read && !compiled.locks_rows_) {
+            step.cache_key_ = backend.cache_->key(cache->id_, result_shape, compiled.statement_, driver);
+            step.cache_duration_ = cache->duration_;
+            step.cache_tags_ = cache->tags_;
+            if (!compiled.has_opaque_sql_) {
+                step.precomputed_read_tags_.emplace(std::move(compiled.read_tables_));
+            }
         }
-        auto tags = key ? input.cache_tags() : std::vector<std::string>{};
-        std::optional<std::vector<std::string>> precomputed_reads;
-        if (key && !compiled.has_opaque_sql_) {
-            precomputed_reads.emplace(std::move(compiled.read_tables_));
-        }
-        return db_query_step{
-            .statement_ = prepare_compiled_statement(std::move(compiled)),
-            .cache_key_ = std::move(key),
-            .cache_duration_ = input.cache_duration(),
-            .cache_tags_ = std::move(tags),
-            .precomputed_read_tags_ = std::move(precomputed_reads),
-        };
+        step.statement_ = prepare_compiled_statement(std::move(compiled));
+        return step;
     };
-    db_query_plan plan{prepare_step(query), std::nullopt};
+    db_query_plan plan{prepare_step(query, shape), std::nullopt};
     if (count != nullptr) {
-        plan.second_.emplace(prepare_step(*count));
+        plan.second_.emplace(prepare_step(*count, db_cache_shape::count));
     }
     return plan;
 }
