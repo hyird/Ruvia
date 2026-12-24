@@ -483,6 +483,8 @@ jobs:
         # A single LTCG link can use ~7.8 GB on the 16 GB runner.
         run: |
           call "%VCVARS64%" || exit /b 1
+          rem vcvars64 can select the Visual Studio bundled vcpkg instead of our pinned checkout.
+          set "VCPKG_ROOT=${{ env.VCPKG_ROOT }}"
           cmake --version
           cmake -S . -B build/ci -G Ninja ^
             -DCMAKE_BUILD_TYPE=%BUILD_TYPE% ^
@@ -508,6 +510,7 @@ jobs:
         shell: cmd
         run: |
           call "%VCVARS64%" || exit /b 1
+          set "VCPKG_ROOT=${{ env.VCPKG_ROOT }}"
           cmake --build build/ci -j %NUMBER_OF_PROCESSORS%
 
       - name: Test
