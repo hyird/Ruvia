@@ -221,12 +221,25 @@ public:
             });
             output_.sql_ += ' ';
         }
+        // combine() appends to a left fold. WITH and the trailing clauses
+        // belong to the whole fold, not to its first SELECT.
+        const auto group_left = [&s](std::size_t i) {
+            if (s.set_operations_[i].operation_ != db_set_op::union_all) {
+                return true;
+            }
+            return i == 0 ? s.kind_ != db_query_kind::select : s.set_operations_[i - 1].operation_ != db_set_op::union_all;
+        };
         for (std::size_t i = 0; i < s.set_operations_.size(); ++i) {
-            output_.sql_ += '(';
+            if (group_left(i)) {
+                output_.sql_ += '(';
+            }
         }
         body(s, depth + 1);
-        for (const auto& operation : s.set_operations_) {
-            output_.sql_ += ')';
+        for (std::size_t i = 0; i < s.set_operations_.size(); ++i) {
+            const auto& operation = s.set_operations_[i];
+            if (group_left(i)) {
+                output_.sql_ += ')';
+            }
             switch (operation.operation_) {
                 case db_set_op::union_:
                     output_.sql_ += " UNION ";
@@ -249,9 +262,17 @@ public:
                     output_.sql_ += " EXCEPT ALL ";
                     break;
             }
-            output_.sql_ += '(';
-            query(nested(s, operation.query_), depth + 1);
-            output_.sql_ += ')';
+            // Even a right-nested UNION ALL must keep its grouping:
+            // PostgreSQL resolves set-operation result types pairwise.
+            const auto& right = nested(s, operation.query_);
+            const bool group_right = operation.operation_ != db_set_op::union_all || right.kind_ != db_query_kind::select || !right.set_operations_.empty() || !right.ctes_.empty() || !right.order_by_.empty() || right.limit_ || right.offset_ || right.lock_;
+            if (group_right) {
+                output_.sql_ += '(';
+            }
+            query(right, depth + 1);
+            if (group_right) {
+                output_.sql_ += ')';
+            }
         }
         if (!s.order_by_.empty()) {
             output_.sql_ += " ORDER BY ";

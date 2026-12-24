@@ -121,6 +121,31 @@ TEST_P(query_live_test, aggregates_case_coalesce_null_ordering_and_paging) {
     });
 }
 
+TEST_P(query_live_test, union_all_duplicates_branch_pages_and_set_precedence) {
+    exercise([](db_executor& db) -> task<void> {
+        const auto id = db_expr::column("id"), row_id = db_expr::column("row_id");
+        db_query rows, low, high;
+        rows.select(id.as("row_id")).from("query_live_rows").where(id == 3);
+        low.select(id).from("query_live_rows").where(id == 1);
+        high.select(id).from("query_live_rows").where(id == 6);
+        rows.combine(db_set_operation::union_all, low).combine(db_set_operation::union_all, high).combine(db_set_operation::union_all, low).order_by(row_id);
+        expect_row_ids(co_await db.query(rows), {1, 1, 3, 6});
+
+        // INTERSECT must see all four branches. The local page contributes 5 and 4.
+        db_query page;
+        page.select(id).from("query_live_rows").order_by(id, order_direction::desc).limit(2).offset(1);
+        rows.combine(db_set_operation::intersect, low).combine(db_set_operation::union_all, page).combine(db_set_operation::union_all, low).limit(3).offset(1);
+        expect_row_ids(co_await db.query(rows), {1, 4, 5});
+
+        // In PostgreSQL the two untyped parameters would resolve to text
+        // if combined before the BIGINT column on the right.
+        db_query inner, outer;
+        inner.select(db_expr::value(2)).combine(db_set_operation::union_all, high);
+        outer.select(db_expr::value(4).as("row_id")).combine(db_set_operation::union_all, inner).order_by(row_id);
+        expect_row_ids(co_await db.query(outer), {2, 4, 6});
+    });
+}
+
 #ifdef RUVIA_ENABLE_POSTGRESQL
 class pg_query_live_test : public query_live_test {};
 

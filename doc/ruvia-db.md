@@ -1071,6 +1071,7 @@ auto report = ruvia::db_migrator::run(config, migrations);
 - **表达式**：`db_expr` 是直接 Query、ORM Builder 与 [`db_schema`](#api-db-schema-h) 共用的唯一表达式工厂；条件为 `db_predicate`（`&&`、`||`、`!` 组合）。`expr.expression(query)` 把表达式绑定为本 Query 的节点句柄 `db_expression`，同一节点（及其绑定值的 `$n`）可在多个子句复用；其他 Query 的句柄会被复制导入。
 - **借用选项**：`db_source_options`、`db_cte_options`、`db_window_options`、`db_conflict_columns`、`db_conflict_update`、`db_any_unique_key` 的集合使用 [`borrowed_span<T>`](ruvia-http.md#api-borrowed-text-h)，用具名 `const std::array`、C 数组或左值容器保存元素；单独保存选项时，数组与文本（包括约束名）须保持有效且内容不变，直到入口同步消费完成。列表参数 `argument_list<T>` 接受花括号列表、span、数组或连续容器（含临时量），入口返回前消费完毕。
 - **组合与所有权**：`from` / `join` / `with` / `combine` / `insert_from` 的 `const db_query&` 重载复制输入；`db_query&&` 重载直接接管，实参变为 moved-from（传入自身时按复制）。校验或分配失败不消费源查询、不改变目标；`select` / `group_by` / `returning` / `lock` / `set` 批量替换失败时保留旧子句。
+- **集合运算**：连续调用 `combine(db_set_operation::union_all, ...)` 时，简单 `SELECT` 分支直接生成 `A UNION ALL B UNION ALL C`，保留重复行和参数顺序。主查询的排序、分页作用于整个结果；要限制单个分支，请在传给 `combine` 的查询上设置。带局部 `WITH`、排序、分页或行锁的分支、右侧嵌套的集合查询以及混合运算的分组会保留括号。是否使用临时表仍取决于数据库的执行计划。
 - **语句类型切换**：`insert_into`、`update`、`delete_from` 仅在 Query 只持有 `WHERE` 与 `WITH` 时切换语句种类，否则抛 `std::invalid_argument`（避免残留 `FROM` 静默扩大目标）；PostgreSQL 的 `UPDATE ... FROM` / `DELETE ... USING` 与表函数来源见 [`"ruvia/db_pg_query.h"`](#api-db-pg-h) 中的 `pg_query`。
 - **标识符**：`FROM` / `JOIN` 别名、写入目标别名、CTE 名、锁目标都是不含 `.` 的单个标识符（表名本身可带 schema 限定）。
 - **原始 SQL**：`db_expr::raw_sql` 片段是可信语法，值必须经 `value()` 参数传入；`parts.size() == args.size() + 1`。PostgreSQL 绑定模式下片段不得包含 `$1` 式位置参数（抛 `std::invalid_argument`）。
@@ -1410,7 +1411,7 @@ ORM 仓储的 `upsert` / `on_conflict` 也消费 `db_conflict_options`。ORM 默
 | `db_query& lock(const db_lock_options& options) RUVIA_LIFETIMEBOUND` | 行锁子句；完整构造后才替换旧锁 |
 | `db_query& clear_lock() RUVIA_LIFETIMEBOUND` | 清除锁 |
 | `template <typename source_type> db_query& with(std::string_view name, const db_query_clauses<source_type>& query, const db_cte_options& options = {}) RUVIA_LIFETIMEBOUND` / `template <typename source_type> db_query& with(std::string_view name, db_query_clauses<source_type>&& query, const db_cte_options& options = {}) RUVIA_LIFETIMEBOUND` | CTE；写入 CTE 应留在顶层 |
-| `template <typename source_type> db_query& combine(db_set_operation operation, const db_query_clauses<source_type>& query) RUVIA_LIFETIMEBOUND` / `template <typename source_type> db_query& combine(db_set_operation operation, db_query_clauses<source_type>&& query) RUVIA_LIFETIMEBOUND` | `UNION` / `INTERSECT` / `EXCEPT`；含写入 CTE 的集合操作不能作为只读来源 |
+| `template <typename source_type> db_query& combine(db_set_operation operation, const db_query_clauses<source_type>& query) RUVIA_LIFETIMEBOUND` / `template <typename source_type> db_query& combine(db_set_operation operation, db_query_clauses<source_type>&& query) RUVIA_LIFETIMEBOUND` | `UNION` / `UNION ALL` / `INTERSECT` / `EXCEPT`；含写入 CTE 的集合操作不能作为只读来源 |
 | `db_statement compile(db_driver driver, db_parameter_mode mode = db_parameter_mode::bound) const` | 生成目标方言语句；限制见 [4.3.1](#api-db-query-h) |
 
 #### 4.3.11 `class db_values_builder final`
@@ -2528,7 +2529,7 @@ auto changed = co_await w.get_first<employee_summary>();
 | `template <typename source_type> requires { source.query() } -> const db_query& db_query_builder& with(std::string_view name, const source_type& source, const db_cte_options& options = {})` | 以任意有 `query()` 的源（读/写 Builder 或 `pg_query`）定义 CTE |
 | `db_query_builder& with(std::string_view name, const db_query& source_value, const db_cte_options& options = {})` | 以 `db_query` 定义 CTE；含写入时禁止关系预加载 |
 | `db_query_builder& with(std::string_view name, const db_values_builder& values)` | `VALUES` CTE（带列名；`[NOT] MATERIALIZED` 见 [`pg_query_builder::with`](#api-db-pg-h)） |
-| `template <typename source, typename source_executor> db_query_builder& combine(db_set_operation operation, const db_query_builder<source, source_executor>& source_value)` | `UNION` / `INTERSECT` / `EXCEPT`（两侧均不可预加载） |
+| `template <typename source, typename source_executor> db_query_builder& combine(db_set_operation operation, const db_query_builder<source, source_executor>& source_value)` | `UNION` / `UNION ALL` / `INTERSECT` / `EXCEPT`（两侧均不可预加载）；分组与排序规则见 [4.3.1](#api-db-query-h) |
 | `const db_query& query() const&` | 借出平面 AST（不含软删过滤）；有关系预加载时抛 `std::invalid_argument` |
 | `const db_query& query() const&& = delete` | 删除：临时 Builder 借出的 AST 会悬垂，先保存为具名 Builder |
 | `db_expr subquery() const` | 作为标量子查询（含软删过滤） |

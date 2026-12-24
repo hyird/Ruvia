@@ -260,7 +260,44 @@ TEST(Ruvia, db_query_dml_set_insert_widening_upsert_returning_and_set_ops) {
     s2.select(db_expr::value(2)).limit(1);
     t.select(db_expr::value(3));
     f.combine(db_set_operation::union_all, s2).combine(db_set_operation::intersect, t).limit(4);
-    EXPECT_EQ(sql_of(f), "((SELECT $1) UNION ALL (SELECT $2 LIMIT $3)) INTERSECT (SELECT $4) LIMIT $5");
+    EXPECT_EQ(sql_of(f), "(SELECT $1 UNION ALL (SELECT $2 LIMIT $3)) INTERSECT (SELECT $4) LIMIT $5");
+    EXPECT_EQ(sql_of(f, db_driver::mariadb), "(SELECT ? UNION ALL (SELECT ? LIMIT ?)) INTERSECT (SELECT ?) LIMIT ?");
+}
+
+TEST(Ruvia, db_query_union_all_flat_runs_and_operand_scopes) {
+    db_query rows, second, third;
+    rows.select(db_expr::value(7));
+    second.select(db_expr::value(3));
+    third.select(db_expr::value(19));
+    rows.combine(db_set_operation::union_all, second).combine(db_set_operation::union_all, std::move(third)).combine(db_set_operation::union_all, second);
+    db_query nested;
+    nested.select(db_expr::null()).combine(db_set_operation::union_all, rows);
+    for (const auto driver : {db_driver::postgresql, db_driver::mariadb}) {
+        const auto stmt = rows.compile(driver);
+        EXPECT_EQ(stmt.sql(), driver == db_driver::postgresql ? "SELECT $1 UNION ALL SELECT $2 UNION ALL SELECT $3 UNION ALL SELECT $4" : "SELECT ? UNION ALL SELECT ? UNION ALL SELECT ? UNION ALL SELECT ?");
+        constexpr std::array expected{7, 3, 19, 3};
+        ASSERT_EQ(stmt.params().size(), expected.size());
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_EQ(stmt.params()[i].signed_value(), expected[i]);
+        }
+        EXPECT_EQ(sql_of(nested, driver, db_parameter_mode::literal), "SELECT NULL UNION ALL (SELECT 7 UNION ALL SELECT 3 UNION ALL SELECT 19 UNION ALL SELECT 3)");
+    }
+
+    // Each local clause needs its own scope; the final ORDER BY/LIMIT apply to all branches.
+    const auto id = db_expr::column("id");
+    db_query seed, scoped, ordered, skipped, combined;
+    seed.select(db_expr::value(5).as("id"));
+    scoped.with("seed", seed).from("seed");
+    ordered.from("recent").order_by(id, order_direction::desc);
+    skipped.from("archived").offset(2);
+    combined.from("active").combine(db_set_operation::union_all, scoped).combine(db_set_operation::union_all, ordered).combine(db_set_operation::union_all, skipped).order_by(id).limit(8);
+    EXPECT_EQ(sql_of(combined), R"(SELECT * FROM "active" UNION ALL (WITH "seed" AS (SELECT $1 AS "id") SELECT * FROM "seed") UNION ALL (SELECT * FROM "recent" ORDER BY "id" DESC) UNION ALL (SELECT * FROM "archived" OFFSET $2) ORDER BY "id" ASC LIMIT $3)");
+    EXPECT_EQ(sql_of(combined, db_driver::mariadb), "SELECT * FROM `active` UNION ALL (WITH `seed` AS (SELECT ? AS `id`) SELECT * FROM `seed`) UNION ALL (SELECT * FROM `recent` ORDER BY `id` DESC) UNION ALL (SELECT * FROM `archived` LIMIT 18446744073709551615 OFFSET ?) ORDER BY `id` ASC LIMIT ?");
+
+    db_query jobs, locked;
+    locked.from("pending").lock({});
+    jobs.from("ready").combine(db_set_operation::union_all, locked);
+    EXPECT_EQ(sql_of(jobs, db_driver::mariadb), "SELECT * FROM `ready` UNION ALL (SELECT * FROM `pending` FOR UPDATE)");
 }
 
 TEST(Ruvia, db_query_parameter_typing_literals_bitwise_unary_and_null_semantics) {
@@ -383,7 +420,7 @@ TEST(Ruvia, db_query_expression_import_and_correlated_subquery_scoping) {
         branch.select(db_expr::table_column("users", "id")).from("orders", "o");
         set_sub.select(db_expr::table_column("users", "id")).from("public.users").combine(db_set_operation::union_all, branch);
         set_main.select(db_expr::table_column("u", "id")).from("users", "u").where(db_predicate::exists(set_sub).expression(set_main, "users", "u"));
-        EXPECT_EQ(sql_of(set_main), R"(SELECT "u"."id" FROM "users" AS "u" WHERE EXISTS ((SELECT "users"."id" FROM "public"."users") UNION ALL (SELECT "u"."id" FROM "orders" AS "o")))");
+        EXPECT_EQ(sql_of(set_main), R"(SELECT "u"."id" FROM "users" AS "u" WHERE EXISTS (SELECT "users"."id" FROM "public"."users" UNION ALL SELECT "u"."id" FROM "orders" AS "o"))");
 
         db_query join_sub, join_main;
         join_sub.select(db_expr::table_column("users", "id")).from("orders", "o").join(db_join_type::inner, "public.users", db_expr::binary(db_expr::table_column("o", "user_id"), op_type::equal, db_expr::table_column("users", "id")));
