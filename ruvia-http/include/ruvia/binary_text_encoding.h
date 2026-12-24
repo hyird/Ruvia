@@ -1,8 +1,9 @@
 #pragma once
 
-#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <optional>
 #include <span>
@@ -43,31 +44,43 @@ template <typename element_type>
     return distance < groups ? distance : groups;
 }
 
+struct digit_table final {
+    std::array<std::int8_t, 256> values_{};
+
+    constexpr explicit digit_table(std::string_view alphabet, std::string_view alternate = {}) noexcept {
+        values_.fill(-1);
+        for (const auto digits : {alphabet, alternate}) {
+            for (std::size_t i = 0; i < digits.size(); ++i) {
+                values_[static_cast<unsigned char>(digits[i])] = static_cast<std::int8_t>(i);
+            }
+        }
+    }
+
+    [[nodiscard]] constexpr int operator()(char c) const noexcept {
+        return values_[static_cast<unsigned char>(c)];
+    }
+};
+
+inline constexpr std::string_view lower_hex_alphabet = "0123456789abcdef";
+inline constexpr std::string_view upper_hex_alphabet = "0123456789ABCDEF";
+inline constexpr digit_table hex_decode_table(lower_hex_alphabet, upper_hex_alphabet);
+
 }  // namespace detail
 
 // Decode one hex digit (either case); returns -1 for a non-hex character.
 [[nodiscard]] constexpr int decode_hex_nibble(char c) noexcept {
-    if (c >= '0' && c <= '9') {
-        return c - '0';
-    }
-    if (c >= 'A' && c <= 'F') {
-        return c - 'A' + 10;
-    }
-    if (c >= 'a' && c <= 'f') {
-        return c - 'a' + 10;
-    }
-    return -1;
+    return detail::hex_decode_table(c);
 }
 
 // Encode the low nibble of `value` as a hex digit. Two case-specific functions
 // keep the case selection at the call site: percent-encoding needs uppercase
 // (RFC 3986 section 2.1), token/hash encoders conventionally use lowercase.
 [[nodiscard]] constexpr char lower_hex_digit(int value) noexcept {
-    return "0123456789abcdef"[value & 0x0F];
+    return detail::lower_hex_alphabet[value & 0x0F];
 }
 
 [[nodiscard]] constexpr char upper_hex_digit(int value) noexcept {
-    return "0123456789ABCDEF"[value & 0x0F];
+    return detail::upper_hex_alphabet[value & 0x0F];
 }
 
 // Allocation-free bulk decoding. Requires an even digit count and enough
@@ -107,32 +120,47 @@ template <typename element_type>
 namespace detail {
 
 template <bool uppercase>
+inline constexpr auto hex_pairs = [] {
+    constexpr auto digits = uppercase ? upper_hex_alphabet : lower_hex_alphabet;
+    std::array<std::array<char, 2>, 256> pairs{};
+    for (std::size_t i = 0; i < pairs.size(); ++i) {
+        pairs[i] = {digits[i >> 4], digits[i & 0x0F]};
+    }
+    return pairs;
+}();
+
+template <bool uppercase>
 constexpr std::string_view encode_hex_into(std::span<char> output RUVIA_LIFETIMEBOUND, byte_view bytes) {
     if (bytes.size() > output.size() / 2) {
         throw std::invalid_argument("hex output buffer is too small");
     }
     char* const dst = output.data();
     const auto encode_byte = [dst, bytes](std::size_t index) noexcept {
-        const auto byte = std::to_integer<unsigned int>(bytes[index]);
-        if constexpr (uppercase) {
-            dst[2 * index] = upper_hex_digit(static_cast<int>(byte >> 4));
-            dst[2 * index + 1] = upper_hex_digit(static_cast<int>(byte));
-        } else {
-            dst[2 * index] = lower_hex_digit(static_cast<int>(byte >> 4));
-            dst[2 * index + 1] = lower_hex_digit(static_cast<int>(byte));
-        }
+        const auto& pair = hex_pairs<uppercase>[std::to_integer<unsigned char>(bytes[index])];
+        dst[2 * index] = pair[0];
+        dst[2 * index + 1] = pair[1];
     };
     auto forward_bytes = bytes.size();
     if (!std::is_constant_evaluated()) {
         forward_bytes = forward_encoded_groups(dst, bytes.data(), 2 * bytes.size(), bytes.size());
     }
-    for (auto index = bytes.size(); index != forward_bytes;) {
-        encode_byte(--index);
+    for (auto end = bytes.size(); end != forward_bytes;) {
+        encode_byte(--end);
     }
     for (std::size_t index = 0; index != forward_bytes; ++index) {
         encode_byte(index);
     }
     return {dst, 2 * bytes.size()};
+}
+
+// Rebind a source in the old prefix after growth. resize writes the same
+// zero at the old terminator, which may itself be the last input byte.
+[[nodiscard]] inline byte_view grow_encoded_output(std::string& output, std::size_t size, byte_view input) {
+    const auto data = as_chars(input).data();
+    const bool aliased = !input.empty() && address_within_closed_range(data, output.data(), output.size());
+    const auto offset = aliased ? static_cast<std::size_t>(data - output.data()) : 0;
+    output.resize(size);
+    return aliased ? as_bytes(std::string_view(output.data() + offset, input.size())) : input;
 }
 
 template <bool uppercase>
@@ -141,13 +169,8 @@ inline void append_hex(std::string& output, byte_view bytes) {
     if (bytes.size() > (output.max_size() - start) / 2) {
         throw std::length_error("hex output length is not representable");
     }
-    const bool aliased = !bytes.empty() && address_within_closed_range(bytes.data(), output.data(), start);
-    const auto offset = aliased ? static_cast<std::size_t>(static_cast<const char*>(static_cast<const void*>(bytes.data())) - output.data()) : 0;
-    output.resize(start + bytes.size() * 2);
-    // An aliased source ends at the latest at the old terminating NUL, index
-    // start, which resize rewrote with the same NUL.
-    const auto source = aliased ? byte_view(reinterpret_cast<const std::byte*>(output.data() + offset), bytes.size()) : bytes;
-    (void)encode_hex_into<uppercase>(std::span<char>(output.data() + start, bytes.size() * 2), source);
+    const auto source = grow_encoded_output(output, start + bytes.size() * 2, bytes);
+    (void)encode_hex_into<uppercase>(std::span<char>(output).subspan(start), source);
 }
 
 }  // namespace detail
@@ -235,6 +258,16 @@ enum class base64_decode_padding : std::uint8_t {
     optional,   // Accept either complete padding or no padding.
 };
 
+namespace detail {
+
+constexpr void require_base64_options(base64_charset charset, base64_padding padding) {
+    if ((charset != base64_charset::standard && charset != base64_charset::url_safe) || (padding != base64_padding::required && padding != base64_padding::forbidden)) {
+        throw std::invalid_argument("invalid base64 encoding options");
+    }
+}
+
+}  // namespace detail
+
 // Throws std::length_error on length overflow, std::invalid_argument for
 // invalid padding options.
 [[nodiscard]] constexpr std::size_t base64_encoded_size(std::size_t input_size, base64_padding padding = base64_padding::required) {
@@ -255,41 +288,34 @@ enum class base64_decode_padding : std::uint8_t {
 // `input` anywhere, including in place. Invalid options or an undersized
 // `output` throw std::invalid_argument before any output is written.
 [[nodiscard]] constexpr std::string_view base64_encode(std::span<char> output RUVIA_LIFETIMEBOUND, byte_view input, base64_charset charset = base64_charset::standard, base64_padding padding = base64_padding::required) {
-    if ((charset != base64_charset::standard && charset != base64_charset::url_safe) || (padding != base64_padding::required && padding != base64_padding::forbidden)) {
-        throw std::invalid_argument("invalid base64 encoding options");
-    }
+    detail::require_base64_options(charset, padding);
     const auto encoded_size = base64_encoded_size(input.size(), padding);
     if (output.size() < encoded_size) {
         throw std::invalid_argument("base64 output buffer is too small");
     }
     char* const dst = output.data();
     const auto alphabet = charset == base64_charset::url_safe ? base64_url_alphabet : base64_alphabet;
-    const bool padded = padding == base64_padding::required;
-    // Group k reads input[3k, 3k + 3) before writing dst[4k, 4k + 4).
-    const auto encode_group = [dst, input, alphabet, padded](std::size_t group) noexcept {
-        const auto bytes = input.subspan(group * 3, (std::min)(input.size() - group * 3, std::size_t{3}));
-        auto value = std::to_integer<std::uint32_t>(bytes[0]) << 16;
-        if (bytes.size() > 1) {
-            value |= std::to_integer<std::uint32_t>(bytes[1]) << 8;
+    const auto groups = input.size() / 3;
+    const auto remainder = input.size() % 3;
+    // Save a partial group before expanding any overlapping full groups.
+    std::uint32_t tail = 0;
+    if (remainder != 0) {
+        tail = std::to_integer<std::uint32_t>(input[groups * 3]) << 16;
+        if (remainder == 2) {
+            tail |= std::to_integer<std::uint32_t>(input[groups * 3 + 1]) << 8;
         }
-        if (bytes.size() > 2) {
-            value |= std::to_integer<std::uint32_t>(bytes[2]);
-        }
+    }
+    const auto encode_group = [dst, input, alphabet](std::size_t group) noexcept {
+        const auto* const bytes = input.data() + group * 3;
+        const auto a = std::to_integer<unsigned int>(bytes[0]);
+        const auto b = std::to_integer<unsigned int>(bytes[1]);
+        const auto c = std::to_integer<unsigned int>(bytes[2]);
         auto* const digits = dst + group * 4;
-        digits[0] = alphabet[(value >> 18) & 0x3F];
-        digits[1] = alphabet[(value >> 12) & 0x3F];
-        if (bytes.size() > 1) {
-            digits[2] = alphabet[(value >> 6) & 0x3F];
-        } else if (padded) {
-            digits[2] = '=';
-        }
-        if (bytes.size() > 2) {
-            digits[3] = alphabet[value & 0x3F];
-        } else if (padded) {
-            digits[3] = '=';
-        }
+        digits[0] = alphabet[a >> 2];
+        digits[1] = alphabet[((a & 0x03) << 4) | (b >> 4)];
+        digits[2] = alphabet[((b & 0x0F) << 2) | (c >> 6)];
+        digits[3] = alphabet[c & 0x3F];
     };
-    const auto groups = input.size() / 3 + (input.size() % 3 == 0 ? 0 : 1);
     auto forward_groups = groups;
     if (!std::is_constant_evaluated()) {
         forward_groups = detail::forward_encoded_groups(dst, input.data(), encoded_size, groups);
@@ -300,6 +326,19 @@ enum class base64_decode_padding : std::uint8_t {
     for (std::size_t group = 0; group != forward_groups; ++group) {
         encode_group(group);
     }
+    if (remainder != 0) {
+        auto* const digits = dst + groups * 4;
+        digits[0] = alphabet[tail >> 18];
+        digits[1] = alphabet[(tail >> 12) & 0x3F];
+        if (remainder == 2) {
+            digits[2] = alphabet[(tail >> 6) & 0x3F];
+        } else if (padding == base64_padding::required) {
+            digits[2] = '=';
+        }
+        if (padding == base64_padding::required) {
+            digits[3] = '=';
+        }
+    }
     return {dst, encoded_size};
 }
 
@@ -308,9 +347,7 @@ enum class base64_decode_padding : std::uint8_t {
 }
 
 [[nodiscard]] inline std::string base64_encode(byte_view input, base64_charset charset = base64_charset::standard, base64_padding padding = base64_padding::required) {
-    if ((charset != base64_charset::standard && charset != base64_charset::url_safe) || (padding != base64_padding::required && padding != base64_padding::forbidden)) {
-        throw std::invalid_argument("invalid base64 encoding options");
-    }
+    detail::require_base64_options(charset, padding);
     const auto encoded_size = base64_encoded_size(input.size(), padding);
     if (encoded_size == 0) {
         return {};
@@ -324,36 +361,46 @@ enum class base64_decode_padding : std::uint8_t {
     return base64_encode(as_bytes(input), charset, padding);
 }
 
+// Appends complete quanta immediately, borrowing only the output. finish()
+// flushes the final partial quantum once; destruction never writes to output.
+class base64_encoder final {
+public:
+    explicit base64_encoder(std::string& output RUVIA_LIFETIMEBOUND, base64_charset charset = base64_charset::standard, base64_padding padding = base64_padding::required);
+    base64_encoder(const base64_encoder&) = delete;
+    base64_encoder& operator=(const base64_encoder&) = delete;
+
+    void append(byte_view input);
+    void append(std::string_view input) {
+        append(as_bytes(input));
+    }
+    void finish();
+
+private:
+    std::string& output_;
+    base64_charset charset_;
+    base64_padding padding_;
+    std::array<std::byte, 2> tail_{};
+    std::uint8_t tail_size_{0};
+    bool finished_{false};
+};
+
+namespace detail {
+
+inline constexpr digit_table base64_digits(base64_alphabet);
+inline constexpr digit_table base64_url_digits(base64_url_alphabet);
+inline constexpr digit_table base64_mixed_digits(base64_alphabet, base64_url_alphabet);
+
+}  // namespace detail
+
 // Decode one standard-alphabet character to its 6-bit value; returns -1 for
 // any other character, including the '=' pad.
 [[nodiscard]] constexpr int base64_decode_char(char c) noexcept {
-    if (c >= 'A' && c <= 'Z') {
-        return c - 'A';
-    }
-    if (c >= 'a' && c <= 'z') {
-        return c - 'a' + 26;
-    }
-    if (c >= '0' && c <= '9') {
-        return c - '0' + 52;
-    }
-    if (c == '+') {
-        return 62;
-    }
-    if (c == '/') {
-        return 63;
-    }
-    return -1;
+    return detail::base64_digits(c);
 }
 
 // URL-safe counterpart of base64_decode_char ('-' and '_' replace '+' and '/').
 [[nodiscard]] constexpr int base64_url_decode_char(char c) noexcept {
-    if (c == '-') {
-        return 62;
-    }
-    if (c == '_') {
-        return 63;
-    }
-    return c == '+' || c == '/' ? -1 : base64_decode_char(c);
+    return detail::base64_url_digits(c);
 }
 
 // Upper bound of the decoded size of `input_size` characters; exact for valid
@@ -402,12 +449,9 @@ enum class base64_decode_padding : std::uint8_t {
     if (detail::starts_inside_encoded_text(data, output.data())) {
         return std::nullopt;
     }
-    const auto value_of = [charset](char c) noexcept {
-        if (charset == base64_decode_charset::both && (c == '-' || c == '_')) {
-            return c == '-' ? 62 : 63;
-        }
-        return charset == base64_decode_charset::url_safe ? base64_url_decode_char(c) : base64_decode_char(c);
-    };
+    const auto& value_of = charset == base64_decode_charset::both ? detail::base64_mixed_digits
+        : charset == base64_decode_charset::url_safe              ? detail::base64_url_digits
+                                                                  : detail::base64_digits;
     std::size_t out = 0;
     std::size_t in = 0;
     for (; data.size() - in >= 4; in += 4) {

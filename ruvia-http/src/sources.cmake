@@ -5,7 +5,9 @@ ruvia_feature(HTTP
     DEPENDENCIES ZLIB::ZLIB unofficial::brotli::brotlienc unofficial::brotli::brotlidec zstd::libzstd
     SOURCES
         $<$<PLATFORM_ID:Darwin,iOS,tvOS,watchOS,visionOS>:src/decimal_text_darwin.cpp>
+        src/utf8.cpp
 
+        src/coding/binary_text_encoding.cpp
         src/coding/http_brotli_codec.cpp
         src/coding/http_content_codec.cpp
         src/coding/http_content_coding.cpp
@@ -73,6 +75,8 @@ ruvia_feature(HTTP
         src/websocket/websocket_frame.cpp
         src/websocket/websocket_handshake.cpp
         src/websocket/websocket_protocol.cpp
+    AVX2_SOURCES
+        src/websocket/websocket_mask_avx2.cpp
     PUBLIC_HEADERS
         include/ruvia/binary_text_encoding.h
         include/ruvia/borrowed_text.h

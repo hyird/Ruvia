@@ -628,6 +628,22 @@ TEST(Ruvia, sse_parser_whatwg_fields_chunks_line_endings_bom_retry_and_utf8) {
     EXPECT_TRUE(parse_chunks(rp, {"retry: 12", "34\r\n"}).empty() && rp.reconnection_time() == std::chrono::milliseconds{1234} && parse_chunks(rp, {"retry: 0\n"}).empty() && rp.reconnection_time() == std::chrono::milliseconds{0} && parse_chunks(rp, {"retry: 99999999999999999999999999\n"}).empty() && rp.reconnection_time() == std::chrono::milliseconds::max());
 }
 
+TEST(Ruvia, sse_long_fields_preserve_line_boundaries_and_malformed_subparts) {
+    const std::string prefix = std::string(15, 'a') + "中文事件流数据中文事件流数据";
+    const auto data = prefix + "\r\n" + std::string(33, 'b') + '\0';
+    EXPECT_EQ(format_sse_message({.data_ = data}), "data: " + prefix + "\ndata: " + std::string(33, 'b') + '\0' + "\n\n");
+    const auto id = std::string(31, 'i') + '\0' + "ignored";
+    const auto broken = prefix + "\xf0\x9f\x92";
+    EXPECT_THROW((void)format_sse_message({.id_ = id}), std::invalid_argument);
+    EXPECT_THROW((void)format_sse_message({.data_ = broken}), std::invalid_argument);
+    const auto message = "id: keep\r\nid: " + id + "\r\ndata: " + broken + "\r\ndata: \x80Z\r\n\r\n";
+    const std::string_view wire(message);
+    const std::vector<parsed_event> expected{{"message", prefix + "\xef\xbf\xbd\n\xef\xbf\xbdZ", "keep"}};
+    for (std::size_t split = 0; split <= wire.size(); ++split) {
+        EXPECT_EQ(parse_stream({wire.substr(0, split), wire.substr(split)}), expected) << split;
+    }
+}
+
 TEST(Ruvia, sse_parser_event_limits_nul_id_utf8_repair_and_lifecycle) {
     constexpr auto nul_id = "id: old\r\nid: 12345678\0ignored-suffix\r\ndata: ok\r\n\r\n"sv, off_wire = "data: caf\xc3\xa9 au lait\r\n\r\n"sv, inter_wire = "data: abcdefgh\r\nevent: \xff\r\ndata\r\n\r\n"sv;
     for (std::size_t split = 0; split <= nul_id.size(); ++split) {

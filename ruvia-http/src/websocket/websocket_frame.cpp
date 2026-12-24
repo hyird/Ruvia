@@ -17,6 +17,11 @@
 
 #include "ruvia/byte_view.h"
 #include "ruvia/utf8.h"
+#include "websocket_mask.h"
+
+#ifdef RUVIA_AVX2_DISPATCH
+#include "x86_features.h"
+#endif
 
 namespace ruvia {
 
@@ -61,18 +66,31 @@ std::optional<websocket_protocol_failure> websocket_close_payload_failure(byte_v
 
 namespace detail {
 
-void mask_websocket_payload_to(std::byte* dst, const std::byte* src, std::size_t payload_size, std::span<const std::byte, 4> mask_key) noexcept {
-    std::array<std::byte, 8> key_bytes;
-    std::memcpy(key_bytes.data(), mask_key.data(), 4);
-    std::memcpy(key_bytes.data() + 4, mask_key.data(), 4);
-    std::uint64_t key = 0;
-    std::memcpy(&key, key_bytes.data(), sizeof(key));
+void mask_websocket_payload_to(std::byte* dst, const std::byte* src, std::size_t payload_size, websocket_mask_key mask_key) noexcept {
+    std::uint32_t low;
+    std::memcpy(&low, mask_key.data(), sizeof(low));
+    const auto key = (static_cast<std::uint64_t>(low) << 32) | low;
+#ifdef RUVIA_AVX2_DISPATCH
+    if (payload_size >= 256 && has_avx2()) [[unlikely]] {
+        return mask_websocket_blocks_avx2(dst, src, payload_size, key);
+    }
+#endif
     std::size_t i = 0;
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
     const auto wide_key = _mm_set1_epi64x(static_cast<long long>(key));
-    for (; payload_size - i >= 16; i += 16) {
-        const auto chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_xor_si128(chunk, wide_key));
+    const auto block = [src, dst, wide_key](std::size_t at) {
+        __m128i chunk;
+        std::memcpy(&chunk, src + at, sizeof(chunk));
+        chunk = _mm_xor_si128(chunk, wide_key);
+        std::memcpy(dst + at, &chunk, sizeof(chunk));
+    };
+    for (; payload_size - i >= 32; i += 32) {
+        block(i);
+        block(i + 16);
+    }
+    if (payload_size - i >= 16) {
+        block(i);
+        i += 16;
     }
 #elif defined(__ARM_NEON)
     const auto wide_key = vreinterpretq_u8_u64(vdupq_n_u64(key));
@@ -81,14 +99,8 @@ void mask_websocket_payload_to(std::byte* dst, const std::byte* src, std::size_t
         vst1q_u8(reinterpret_cast<std::uint8_t*>(dst + i), veorq_u8(chunk, wide_key));
     }
 #endif
-    for (; payload_size - i >= sizeof(key); i += sizeof(key)) {
-        std::uint64_t word = 0;
-        std::memcpy(&word, src + i, sizeof(word));
-        word ^= key;
-        std::memcpy(dst + i, &word, sizeof(word));
-    }
-    for (; i < payload_size; ++i) {
-        dst[i] = src[i] ^ mask_key[i & 3U];
+    if (i != payload_size) {
+        mask_websocket_tail(dst, src, i, payload_size, key);
     }
 }
 

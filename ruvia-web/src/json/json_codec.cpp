@@ -22,7 +22,15 @@
 #define RUVIA_JSON_SCAN_NEON 1
 #endif
 
+#ifdef RUVIA_AVX2_DISPATCH
+#include "x86_features.h"
+#endif
+
 namespace ruvia::detail {
+
+#ifdef RUVIA_AVX2_DISPATCH
+[[nodiscard]] std::size_t find_json_token_avx2(std::string_view input, std::size_t offset) noexcept;
+#endif
 
 namespace {
 
@@ -131,13 +139,27 @@ std::size_t find_json_string_token_byte(std::string_view input, std::size_t offs
 
 #if defined(RUVIA_JSON_SCAN_SSE2)
     const auto token_mask = [](const char* data) noexcept {
-        const auto bytes_value = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data));
+        __m128i bytes_value;
+        std::memcpy(&bytes_value, data, sizeof(bytes_value));
         const auto quote = _mm_cmpeq_epi8(bytes_value, _mm_set1_epi8('"'));
         const auto backslash = _mm_cmpeq_epi8(bytes_value, _mm_set1_epi8('\\'));
         // Signed bytes below SP include controls and all non-ASCII bytes.
         const auto special = _mm_cmplt_epi8(bytes_value, _mm_set1_epi8(' '));
         return static_cast<unsigned>(_mm_movemask_epi8(_mm_or_si128(special, _mm_or_si128(quote, backslash))));
     };
+#ifdef RUVIA_AVX2_DISPATCH
+    // The rest of the document can be large even for a short key.
+    // Check the first block before paying for ISA dispatch.
+    if (input.size() - offset >= 160) {
+        if (const auto mask = token_mask(input.data() + offset); mask != 0) {
+            return offset + static_cast<std::size_t>(std::countr_zero(mask));
+        }
+        offset += 16;
+        if (detail::has_avx2()) {
+            return detail::find_json_token_avx2(input, offset);
+        }
+    }
+#endif
     if (input.size() - offset >= 32) {
         const auto last = input.size() - 32;
         do {

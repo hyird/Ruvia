@@ -30,28 +30,55 @@ enum class url_decode_mode : std::uint8_t { percent,
     form,
     strict_form };
 
+namespace detail {
+
+[[nodiscard]] inline bool word_has_url_marker(std::uint64_t word, bool form) noexcept {
+    constexpr std::uint64_t ones = 0x0101010101010101ULL;
+    constexpr std::uint64_t highs = 0x8080808080808080ULL;
+    const auto pct = word ^ (ones * '%');
+    const auto plus = word ^ (ones * '+');
+    const auto hits = ((pct - ones) & ~pct) | (form ? (plus - ones) & ~plus : 0);
+    return (hits & highs) != 0;
+}
+
+[[nodiscard]] inline bool url_marker_in_first_word(std::string_view text, bool form) noexcept {
+    std::uint64_t word = 0;
+    std::memcpy(&word, text.data(), 8);
+    return word_has_url_marker(word, form);
+}
+
+// Avoid a library search per short run in escape-heavy text. If the first
+// word contains a marker, process a small window byte by byte before retrying.
+inline constexpr std::size_t url_scalar_window = 16;
+
+[[nodiscard]] constexpr std::size_t percent_free_run(std::string_view text) noexcept {
+    if (std::is_constant_evaluated() || text.size() < url_scalar_window || url_marker_in_first_word(text, false)) {
+        return 0;
+    }
+    return (std::min)(text.find('%', 8), text.size());
+}
+
+}  // namespace detail
+
 // Percent and path modes treat '+' literally; both form modes decode it.
 [[nodiscard]] inline bool has_url_encoding(std::string_view value, url_decode_mode mode) noexcept {
-    // Keep short components and early escapes on the scalar path; library searches
-    // can scan the remaining literal text in larger chunks.
-    constexpr std::size_t scalar_scan_limit = 64;
-    constexpr std::size_t scalar_prefix_size = 32;
-    const auto prefix = value.substr(0, value.size() <= scalar_scan_limit ? value.size() : scalar_prefix_size);
     const bool form = mode == url_decode_mode::form || mode == url_decode_mode::strict_form;
-    const bool encoded = form
-        ? std::ranges::any_of(prefix, [](char c) noexcept {
-        return c == '%' || c == '+';
-    })
-        : std::ranges::any_of(prefix, [](char c) noexcept {
-        return c == '%';
-    });
-    if (encoded) {
+    const auto marker = [form](char c) noexcept {
+        return c == '%' || (form && c == '+');
+    };
+    if (value.size() < 8) {
+        return std::ranges::any_of(value, marker);
+    }
+    if (marker(value.front())) {
         return true;
     }
-    if (prefix.size() == value.size()) {
-        return false;
+    // Check early '+' as well as '%' before searching a long tail twice.
+    for (std::size_t i = 0; i < 32 && value.size() >= 8; i += 8) {
+        if (detail::url_marker_in_first_word(value, form)) {
+            return true;
+        }
+        value.remove_prefix(8);
     }
-    value.remove_prefix(prefix.size());
     return value.find('%') != std::string_view::npos || (form && value.find('+') != std::string_view::npos);
 }
 
@@ -64,7 +91,7 @@ enum class url_decode_mode : std::uint8_t { percent,
     }
     const auto high = decode_hex_nibble(input[index + 1]);
     const auto low = decode_hex_nibble(input[index + 2]);
-    if (high < 0 || low < 0) {
+    if ((high | low) < 0) {
         return std::nullopt;
     }
     return static_cast<unsigned char>((high << 4) | low);
@@ -134,14 +161,18 @@ template <typename visitor_type>
 }  // namespace detail
 
 [[nodiscard]] inline bool is_valid_url_encoding(std::string_view value) noexcept {
-    for (std::size_t i = 0; i < value.size(); ++i) {
-        if (value[i] != '%') {
-            continue;
+    std::size_t i = 0;
+    while (i < value.size()) {
+        i += detail::percent_free_run(value.substr(i));
+        const auto end = i + (std::min)(value.size() - i, detail::url_scalar_window);
+        for (; i < end; ++i) {
+            if (value[i] == '%') {
+                if (!decode_percent_byte(value, i)) {
+                    return false;
+                }
+                i += 2;
+            }
         }
-        if (!decode_percent_byte(value, i)) {
-            return false;
-        }
-        i += 2;
     }
     return true;
 }
@@ -154,22 +185,41 @@ namespace detail {
     const bool form = mode == url_decode_mode::form || mode == url_decode_mode::strict_form;
     std::size_t size = 0;
     std::size_t i = 0;
-    for (; i < input.size() && size < output.size(); ++i) {
-        char byte = input[i];
-        if (byte == '%') {
-            if (const auto decoded = decode_percent_byte(input, i)) {
-                if (mode == url_decode_mode::path && (*decoded == '/' || *decoded == '\\')) {
+    while (i < input.size() && size < output.size()) {
+        // A triplet may straddle this window: it consumes three input bytes
+        // but only one output slot. Validate it against the full input.
+        const auto block = input.substr(i, output.size() - size);
+        if (const auto n = percent_free_run(block)) {
+            if (form) {
+                // Forward order also covers in-place and leftward compaction.
+                for (std::size_t j = 0; j < n; ++j) {
+                    output[size + j] = block[j] == '+' ? ' ' : block[j];
+                }
+            } else {
+                std::memmove(output.data() + size, block.data(), n);
+            }
+            i += n;
+            size += n;
+            continue;
+        }
+        const auto end = i + (std::min)(block.size(), url_scalar_window);
+        for (; i < end; ++i) {
+            char byte = input[i];
+            if (byte == '%') {
+                if (const auto decoded = decode_percent_byte(input, i)) {
+                    if (mode == url_decode_mode::path && (*decoded == '/' || *decoded == '\\')) {
+                        return std::nullopt;
+                    }
+                    byte = static_cast<char>(*decoded);
+                    i += 2;
+                } else if (mode != url_decode_mode::form) {
                     return std::nullopt;
                 }
-                byte = static_cast<char>(*decoded);
-                i += 2;
-            } else if (mode != url_decode_mode::form) {
-                return std::nullopt;
+            } else if (form && byte == '+') {
+                byte = ' ';
             }
-        } else if (form && byte == '+') {
-            byte = ' ';
+            output[size++] = byte;
         }
-        output[size++] = byte;
     }
     input.remove_prefix(i);
     return size;
@@ -251,15 +301,6 @@ inline constexpr int uri_path_separator_unit = 0x100;
     return right_index < right.size() ? -1 : 0;
 }
 
-namespace detail {
-[[nodiscard]] inline bool word_has_percent_byte(std::uint64_t word) noexcept {
-    constexpr std::uint64_t ones = 0x0101010101010101ULL;
-    constexpr std::uint64_t highs = 0x8080808080808080ULL;
-    const auto x = word ^ (ones * 0x25U);
-    return ((x - ones) & ~x & highs) != 0;
-}
-}  // namespace detail
-
 // Whether two paths (or two segments) have the same canonical form. Malformed
 // escapes never compare equal. Spellings without '%' compare byte for byte.
 [[nodiscard]] constexpr bool uri_paths_equivalent(std::string_view left, std::string_view right) noexcept {
@@ -272,14 +313,14 @@ namespace detail {
             std::memcpy(&lw, left.data() + left_index, 8);
             std::memcpy(&rw, right.data() + right_index, 8);
             if (lw == rw) {
-                if (detail::word_has_percent_byte(lw)) {
+                if (detail::word_has_url_marker(lw, false)) {
                     break;
                 }
                 left_index += 8;
                 right_index += 8;
                 continue;
             }
-            if (!detail::word_has_percent_byte(lw) && !detail::word_has_percent_byte(rw)) {
+            if (!detail::word_has_url_marker(lw, false) && !detail::word_has_url_marker(rw, false)) {
                 return false;
             }
             break;

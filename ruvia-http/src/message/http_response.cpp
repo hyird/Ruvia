@@ -82,6 +82,10 @@ void response_body_sequence::append(outbound_bytes bytes) {
     size_ = next_size;
 }
 
+void response_body_sequence::append_shared(shared_bytes snapshot, std::size_t offset, std::size_t count) {
+    append(shared_bytes(std::move(snapshot), offset, count));
+}
+
 void response_body_sequence::append_file(http_native_path_string file, http_file_slice slice, http_response_file_identity identity, http_response_file_descriptor opened) {
     detail::http_owned_response_file segment_file(std::move(file), slice, identity, std::move(opened));
     const auto next_size = sequence_length_after_append(size_, segment_file.length());

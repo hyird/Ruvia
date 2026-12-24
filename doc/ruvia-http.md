@@ -281,7 +281,7 @@ if (step.holds<ruvia::decode_need_input>()) {
 | [13.3](#api-websocket-protocol-h) | `ruvia/websocket_protocol.h` | 无条件 | WebSocket 连接帧状态机与 permessage-deflate（包含 `websocket_frame.h`） |
 | [13.4](#api-http-capsule-h) | `ruvia/http_capsule.h` | 无条件 | Capsule 编解码与 HTTP Datagram 会话 |
 | [13.5](#api-http-connect-udp-h) | `ruvia/http_connect_udp.h` | 无条件 | `CONNECT-UDP` 路径与请求校验 |
-| [13.6](#api-websocket-frame-h) | `ruvia/websocket_frame.h` | 无条件 | RFC 6455 WebSocket 底层帧头编解码、关闭码、SSE2/NEON 掩码与增量读帧 |
+| [13.6](#api-websocket-frame-h) | `ruvia/websocket_frame.h` | 无条件 | RFC 6455 WebSocket 底层帧头编解码、关闭码、掩码与增量读帧 |
 | [13.7](#api-websocket-handshake-common-h) | `ruvia/websocket_handshake_common.h` | 无条件 | HTTP/1.1 与 Extended CONNECT 共用的 WebSocket 服务端握手选项、错误与协商结果 |
 | [14.1](#api-fixed-string-h) | `ruvia/fixed_string.h` | 无条件 | 编译期字符串字面量 NTTP |
 
@@ -768,6 +768,16 @@ enum class base64_decode_padding : std::uint8_t { required, forbidden, optional 
 [[nodiscard]] inline std::string base64_encode(byte_view input, base64_charset charset = base64_charset::standard, base64_padding padding = base64_padding::required);
 [[nodiscard]] inline std::string base64_encode(std::string_view input, base64_charset charset = base64_charset::standard, base64_padding padding = base64_padding::required);
 
+class base64_encoder final {
+public:
+    explicit base64_encoder(std::string& output RUVIA_LIFETIMEBOUND,
+                            base64_charset charset = base64_charset::standard,
+                            base64_padding padding = base64_padding::required);
+    void append(byte_view input);
+    void append(std::string_view input);
+    void finish();
+};
+
 [[nodiscard]] constexpr int base64_decode_char(char c) noexcept;
 [[nodiscard]] constexpr int base64_url_decode_char(char c) noexcept;
 [[nodiscard]] constexpr std::size_t base64_decoded_size_bound(std::size_t input_size) noexcept;
@@ -777,7 +787,18 @@ enum class base64_decode_padding : std::uint8_t { required, forbidden, optional 
 
 - **编码与解码枚举分离**：编码端使用 `base64_charset`（`standard` `+/`、`url_safe` `-_`）与 `base64_padding`（`required` `=` 补齐 4 的倍数、`forbidden` 无 `=`），在类型层排除 `both`/`optional`；解码端使用 `base64_decode_charset`（增 `both`）与 `base64_decode_padding`（增 `optional`）。缓冲不足或非法枚举值在写入前抛 `std::invalid_argument`；`base64_encoded_size`（及内部调用它的 `base64_encode`）在编码长度超出 `std::size_t` 时抛 `std::length_error`。
 - **`base64_encode`**：写入 `output` 开头并返回切片（支持任意重叠与就地编码），或单参直接返回拥有型 `std::string`。
+- **`base64_encoder`**：不可复制或移动，借用的 `output` 必须比编码器长寿。每次 `append` 立即把完整三字节组追加到原有输出，仅暂存剩余的 0–2 字节；输入可以引用当前输出（含末尾 NUL）。`finish()` 写入尾组并按选项补齐，重复调用无效。结束后再 `append` 抛 `std::logic_error`；析构不自动结束。
 - **`base64_decode`**：零分配规范解码（RFC 4648 §3.5 拒绝单字符末量子与非零未用位），返回解码字节数或 `std::nullopt`。`output` 容量不足、非法枚举选项或 `output` 起点严格落在未读 `input` 内部时在写入前返回 `std::nullopt`；输入中途遇到非法 Base64 字符或非法末量子返回 `std::nullopt` 时，`output` 前缀可能已被写入已解码字节（不回滚 `output` 原内容）。
+
+```cpp
+std::string output;
+ruvia::base64_encoder encoder(output);
+for (std::string_view node : nodes) {
+    encoder.append(node);
+    encoder.append("\n");
+}
+encoder.finish();  // 等同于对所有行连同换行符一次编码，无须拼装完整明文
+```
 
 ---
 
@@ -1912,8 +1933,7 @@ public:
     // C 限 std::string 或 std::vector<std::byte>
     template <typename C>
     shared_bytes(std::shared_ptr<const C> owner);
-    template <typename C>
-    shared_bytes(std::shared_ptr<const C> owner, std::size_t offset, std::size_t count);
+    shared_bytes(shared_bytes owner, std::size_t offset, std::size_t count);
     template <std::same_as<const std::byte[]> array_type>
     shared_bytes(std::shared_ptr<array_type> owner, std::size_t size);
 
@@ -3546,11 +3566,25 @@ public:
 | 成员 | 语义 |
 | --- | --- |
 | `void append(outbound_bytes bytes)` | 复制借用输入、接管独占右值或共用不可变区间。忽略空字节段。 |
+| `void append_shared(shared_bytes snapshot, std::size_t offset, std::size_t count)` | 保活 `snapshot` 中从 `offset` 开始的 `count` 个字节，不复制正文。可直接传 `std::shared_ptr<const std::string>` 或 `std::shared_ptr<const std::vector<std::byte>>`。越界抛 `std::invalid_argument`，合法空区间不产生片段。 |
 | `void append_file(http_native_path_string file, http_file_slice slice, http_response_file_identity identity, http_response_file_descriptor opened = {})` | 与 `file_body()` 一样接管原生路径、区间、快照和可选描述符。零长度区间仍保留。路径为空、含 NUL 或区间越界抛 `std::invalid_argument`。 |
 | `std::uint64_t size() const noexcept` / `std::size_t segment_count() const noexcept` | 正文总字节数 / 片段数。不包括协议分帧。 |
 | `http_response_body_segment_view segment(std::size_t index) const&` | 从零开始，越界抛 `std::out_of_range`；删除 `const&&`。 |
 
 追加导致总长度超出 `std::uint64_t` 抛 `std::length_error`；追加失败不改变已有片段。序列不自动插入分隔符、不生成 Range 元数据，不能用作升级或隧道握手正文。文件打开及校验由驱动完成，见 [Web 发送接口](ruvia-web.md#api-response-send-h)。
+
+```cpp
+ruvia::http_response render(ruvia::context& c, const ruvia::shared_bytes& snapshot,
+                            std::size_t split, std::string proxies) {
+    ruvia::response_body_sequence body;
+    body.append_shared(snapshot, 0, split);
+    body.append(std::move(proxies));
+    body.append_shared(snapshot, split, snapshot.size() - split);
+    return c.response_body(std::move(body));
+}
+```
+
+普通响应按总字节数生成 `Content-Length`，不需要先拼成整块字符串。Web 驱动持有片段直到发送完成或取消；HTTP/1 可以聚集写入相邻内存段，部分写入从未发送处继续。TLS 加密和协议分帧仍可能复制字节。
 
 #### 6.3.5 正文计划与缓冲写计划
 
@@ -11318,7 +11352,7 @@ Web 层 CONNECT-UDP 路由与隧道驱动见 [ruvia-web](ruvia-web.md)。
 ### 13.6 `"ruvia/websocket_frame.h"`
 <a id="api-websocket-frame-h"></a>
 
-RFC 6455 §5.2–§5.5 底层帧头编解码、共享关闭码/opcode/掩码键原语、SSE2/NEON 加速原地掩码、Close 载荷校验与 `http_io_buffer` 零拷贝增量读帧原语，供自定义轻量 WebSocket 帧转发器或网关跳过完整会话状态机直接组合使用（不依赖 `websocket_protocol.h`，而由后者单向包含本头）。无条件安装；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/checked_integer.h"`](#api-checked-integer-h)、[`"ruvia/decode_step.h"`](#api-decode-step-h)、[`"ruvia/http_io_buffer.h"`](#api-http-io-buffer-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)。源码：[`ruvia-http/include/ruvia/websocket_frame.h`](../ruvia-http/include/ruvia/websocket_frame.h)
+RFC 6455 §5.2–§5.5 底层帧头编解码、共享关闭码/opcode/掩码键原语、原地掩码、Close 载荷校验与 `http_io_buffer` 零拷贝增量读帧原语，供自定义轻量 WebSocket 帧转发器或网关跳过完整会话状态机直接组合使用（不依赖 `websocket_protocol.h`，而由后者单向包含本头）。无条件安装；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/checked_integer.h"`](#api-checked-integer-h)、[`"ruvia/decode_step.h"`](#api-decode-step-h)、[`"ruvia/http_io_buffer.h"`](#api-http-io-buffer-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)。源码：[`ruvia-http/include/ruvia/websocket_frame.h`](../ruvia-http/include/ruvia/websocket_frame.h)
 
 #### 13.6.1 共享常量、受检关闭码、opcode 与掩码键
 
@@ -11460,7 +11494,7 @@ inline void consume_websocket_read_frame(http_io_buffer& buffer, std::size_t& pe
 | `websocket_frame_masking`、`websocket_frame_read_options`、`websocket_frame_header_options` | 掩码方向（`unmasked` / `masked`）、读帧选项（`.permessage_deflate_ = false`、`.masking_ = unmasked`）与写帧头选项（`.final_ = true`、`.rsv1_ = false`、`.masking_ = unmasked`） |
 | `websocket_frame_start`、`decode_websocket_frame_start(first, second, options)` | 校验前 2 字节的 RSV1/RSV2/RSV3、MASK 位与 opcode 组合（仅在 `options.permessage_deflate_` 开启且为非续帧数据帧 `text`/`binary` 时接纳 RSV1，RFC 7692 §6.1）；合法时返回只读 `websocket_frame_start`（无公开构造，提供 `kind()`、`final()`、`compressed()`），否则返回 `std::nullopt` |
 | `encode_websocket_frame_header(output, opcode_bits, payload_size, options)` | 写出 2 / 4 / 10 字节未含掩码键的帧头（续帧传 `opcode_bits = 0`），`output` 空间不足时返回 `0` 且不写入；若选择 `masked`，调用方随后追加 4 字节掩码键与已掩码载荷 |
-| `mask_websocket_payload(payload, mask_key)` | 从掩码偏移 0 起原地异或掩码/解掩码（任意对齐安全，x86/x64 自动启用 SSE2、ARM64 自动启用 NEON 批处理） |
+| `mask_websocket_payload(payload, mask_key)` | 从掩码偏移 0 起原地异或掩码/解掩码。支持任意对齐，键与载荷重叠时使用写入前的键。支持 SSE2/NEON；x64 在 CPU 和操作系统均支持时可对长帧使用 AVX2，不要求调用方启用 AVX2。 |
 | `websocket_close_payload_encode_error`、`websocket_encoded_close_payload`、`encode_websocket_close_payload(code, reason)` | 编码 2 字节大端 `code` + 可选 UTF-8 `reason`（总长上限 125 字节）为内联定长值对象（无公开构造，`bytes() const&` / `text() const&` 均带 `RUVIA_LIFETIMEBOUND` 且 `const&& = delete`）；非法 UTF-8 返回 `invalid_reason`，超 125 字节返回 `reason_too_large` |
 | `websocket_close_payload_failure(payload)` | 校验对端发来的 Close 载荷（空载荷合法；1 字节或非法状态码返回 `protocol_error`，非 UTF-8 原因返回 `invalid_payload_data`，合法返回 `std::nullopt`） |
 | `websocket_frame_view`、`websocket_frame_need_input`、`websocket_frame_read_failure`、`websocket_frame_read_result` | 复用 [`decode_step`](#api-decode-step-h) 单步结果模型：`websocket_frame_need_input::missing_bytes()` 在帧头已完整且未超限时给出尚缺字节数（帧头自身不完整时为 `0`）；`websocket_frame_view` 暴露借用 `buffer` 的已解掩码帧（`kind()`、`text()`、`bytes()`、`final()`、`compressed()`）；`websocket_frame_read_failure` 携带 `websocket_protocol_failure` |

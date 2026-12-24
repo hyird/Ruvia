@@ -688,7 +688,18 @@ ruvia::task<void> run_awaited_sends(asio::io_context& io, const ruvia::event_loo
         {.request_stream_ = [&bytes, &dir, &empty, &path, &sent, &stale, &done](ruvia::request_stream& stream) -> ruvia::task<void> {
         const auto target = stream.request().path();
         stream.response_overrides().header("x-send", "final");
-        if (target == "/sequence") {
+        if (target == "/segments") {
+            ruvia::response_body_sequence body;
+            auto snapshot = std::make_shared<const std::string>("<" + bytes + ">");
+            body.append_shared(snapshot, 0, 1);
+            body.append(std::string(bytes));
+            // More adjacent ranges than one transport gather can accept.
+            for (std::size_t i = 0; i < 32; ++i) {
+                body.append_shared(snapshot, 1 + i, 1);
+            }
+            body.append_shared(std::move(snapshot), 33, bytes.size() - 31);
+            sent = co_await stream.send(stream.response_body(std::move(body)));
+        } else if (target == "/sequence") {
             ruvia::response_body_sequence body;
             body.append("prefix:");
             auto cache = std::make_shared<const std::string>("(" + bytes + ")");
@@ -820,6 +831,9 @@ ruvia::task<void> run_awaited_sends(asio::io_context& io, const ruvia::event_loo
         EXPECT_NE((co_await receive(missing, ruvia::http_status::not_found)).find("not_found"), std::string::npos);
         auto shared = unwrap_client(co_await client.executor().get("/shared").send());
         EXPECT_EQ(co_await receive(shared, ruvia::http_status::ok), bytes + bytes + bytes);
+        auto segments = unwrap_client(co_await client.executor().get("/segments").send());
+        EXPECT_EQ(segments.header("content-length"), std::to_string(2 * bytes.size() + 2));
+        EXPECT_EQ(co_await receive(segments, ruvia::http_status::ok), "<" + bytes + bytes + ">");
         auto sequence = unwrap_client(co_await client.executor().get("/sequence").send());
         EXPECT_EQ(co_await receive(sequence, ruvia::http_status::ok), "prefix:" + bytes + bytes.substr(7, 90000) + ":" + bytes.substr(3, 5) + "!");
         auto invalid = unwrap_client(co_await client.executor().get("/invalid-empty").send());

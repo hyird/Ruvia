@@ -205,6 +205,21 @@ TEST(RuviaHttpPrimitives, quic_varint_and_websocket_frame_primitives) {
     const auto* frame = parsed.get_if<ruvia::websocket_frame_view>();
     ASSERT_TRUE(frame != nullptr && frame->kind() == ruvia::websocket_frame_kind::text && frame->final() && !frame->compressed() && frame->text() == payload && parsed.consumed_bytes() == wire.size());
     ruvia::consume_websocket_read_frame(wire, pending);
+    // The key can be a view into the payload. Every byte, including the
+    // final incomplete word, must use the original key at the same phase.
+    for (const auto length : {11U, 31U, 255U, 256U, 257U, 1055U, 4093U}) {
+        std::vector<std::byte> packet(length + 1);
+        for (std::size_t i = 0; i < packet.size(); ++i) {
+            packet[i] = static_cast<std::byte>((i * 37 + 11) & 0xffU);
+        }
+        auto expected = packet;
+        for (std::size_t i = 0; i < length; ++i) {
+            expected[i + 1] ^= packet[1 + i % 4];
+        }
+        auto bytes = std::span(packet).subspan(1);
+        ruvia::mask_websocket_payload(bytes, bytes.first<4>());
+        EXPECT_EQ(packet, expected) << length;
+    }
     const auto close_ok = ruvia::encode_websocket_close_payload(ruvia::websocket_close_code{1000}, "normal");
     EXPECT_TRUE(wire.empty() && close_ok.has_value() && !ruvia::websocket_close_payload_failure(close_ok->bytes()).has_value());
 }
@@ -346,6 +361,22 @@ TEST(RuviaHttpPrimitives, scan_utf8_sequence_and_decimal_size_boundaries) {
     }
     const std::string long_utf8 = std::string(37, 'a') + "\xE4\xB8\xAD" + std::string(19, 'z'), bad_tail = std::string(25, 'x') + "\xE2\x82";
     EXPECT_TRUE(ruvia::is_valid_utf8(long_utf8) && ruvia::utf8_codepoint_count(long_utf8) == 57U && ruvia::utf8_prefix(long_utf8, 39) == std::string_view(long_utf8).substr(0, 37) && ruvia::utf8_prefix(long_utf8, 40) == std::string_view(long_utf8).substr(0, 40) && !ruvia::is_valid_utf8(bad_tail) && ruvia::utf8_prefix(bad_tail, bad_tail.size()) == std::string_view(bad_tail).substr(0, 25));
+
+    for (const auto lead : {13U, 14U, 15U, 16U, 31U, 32U}) {
+        const std::string prefix = "\xc2\xa2" + std::string(lead - 2, 'x');
+        const auto valid = prefix + "\xf4\x8f\xbf\xbf" + std::string(40, 'a');
+        EXPECT_TRUE(ruvia::is_valid_utf8(valid));
+        EXPECT_EQ(ruvia::utf8_codepoint_count(valid), lead + 40);
+        EXPECT_EQ(ruvia::utf8_prefix(valid, lead + 3), prefix);
+        const auto interrupted = prefix + "\xf0\x90\x80" + std::string(40, 'a');
+        EXPECT_EQ(ruvia::utf8_prefix(interrupted, interrupted.size()), prefix);
+        EXPECT_EQ(ruvia::utf8_codepoint_count(interrupted), lead + 40);
+        for (const auto bad : {"\xe0\x9f\xbf", "\xed\xa0\x80", "\xf0\x8f\xbf\xbf", "\xf4\x90\x80\x80"}) {
+            const auto text = prefix + bad + std::string(40, 'a');
+            EXPECT_FALSE(ruvia::is_valid_utf8(text));
+            EXPECT_EQ(ruvia::utf8_prefix(text, text.size()), prefix);
+        }
+    }
 
     static_assert(ruvia::decimal_size(0) == 1U && ruvia::decimal_size(9) == 1U && ruvia::decimal_size(10) == 2U && ruvia::decimal_size(9999999999999999999ULL) == 19U && ruvia::decimal_size(10000000000000000000ULL) == 20U && ruvia::decimal_size((std::numeric_limits<std::uint64_t>::max)()) == 20U);
     std::uint64_t power = 1;

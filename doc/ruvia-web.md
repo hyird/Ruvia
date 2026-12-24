@@ -4555,7 +4555,7 @@ co_await client.shutdown();
 
 ### 12.3 `"ruvia/json_codec.h"`
 
-RFC 8259 单遍词法扫描、SSE2/NEON 字符串快速跳读、Copy-on-Unescape 转义解码与容器流式遍历原语。源码：[`ruvia-web/include/ruvia/json_codec.h`](../ruvia-web/include/ruvia/json_codec.h)
+RFC 8259 单遍词法扫描、字符串快速跳读、Copy-on-Unescape 转义解码与容器流式遍历原语。字符串扫描支持 SSE2/NEON；x64 在 CPU 和操作系统均支持时可对长字符串使用 AVX2，不要求调用方启用 AVX2。源码：[`ruvia-web/include/ruvia/json_codec.h`](../ruvia-web/include/ruvia/json_codec.h)
 
 | 符号 / 声明 | 契约与说明 |
 | --- | --- |

@@ -201,6 +201,12 @@ std::optional<std::string_view> decode_url_component(borrowed_text text, std::st
             return input;
         }
     }
+    // Both destinations below start at or before the source or are disjoint,
+    // and have room for the entire suffix even if no escapes shrink it.
+    const auto decode_suffix = [&](std::string& output) noexcept {
+        auto suffix = input.substr(first);
+        return detail::decode_url_chunk(suffix, std::span<char>(output).subspan(first), mode);
+    };
     // A rejecting mode can reuse empty storage only if it need not grow.
     bool reuse_storage = mode == url_decode_mode::form || (storage.empty() && input.size() <= storage.capacity());
     if (reuse_storage && detail::http_text_aliases_string(input, storage)) {
@@ -210,7 +216,7 @@ std::optional<std::string_view> decode_url_component(borrowed_text text, std::st
             if (first != 0 && input.data() != storage.data()) {
                 std::memmove(storage.data(), input.data(), first);
             }
-            const auto size = *decode_url_bytes(input.substr(first), std::span<char>(storage).subspan(first), mode);
+            const auto size = *decode_suffix(storage);
             storage.resize(first + size);
             return std::string_view(storage);
         }
@@ -220,7 +226,7 @@ std::optional<std::string_view> decode_url_component(borrowed_text text, std::st
     auto& target = reuse_storage ? storage : staged;
     target.resize(input.size());
     input.copy(target.data(), first);
-    const auto size = decode_url_bytes(input.substr(first), std::span<char>(target).subspan(first), mode);
+    const auto size = decode_suffix(target);
     if (!size) {
         if (reuse_storage) {
             storage.clear();

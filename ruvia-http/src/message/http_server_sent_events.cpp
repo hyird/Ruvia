@@ -13,6 +13,10 @@
 #include <string_view>
 #include <utility>
 
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
 #include "fields/http_field_text.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_io_buffer.h"
@@ -33,10 +37,55 @@ struct sse_field_size final {
     std::size_t first_break_{std::string_view::npos};
 };
 
+struct sse_prefix final {
+    std::size_t size_;
+    bool non_ascii_;
+};
+
+// Only CR, LF and (for id) NUL can end a run. Only high bytes before
+// that delimiter belong to this value and require UTF-8 validation.
+[[nodiscard]] sse_prefix scan_sse_value(std::string_view input, char extra) noexcept {
+    unsigned seen = 0;
+    std::size_t index = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+    while (input.size() - index >= 16) {
+        __m128i bytes;
+        std::memcpy(&bytes, input.data() + index, sizeof(bytes));
+        const auto cr = _mm_cmpeq_epi8(bytes, _mm_set1_epi8('\r'));
+        const auto lf = _mm_cmpeq_epi8(bytes, _mm_set1_epi8('\n'));
+        const auto other = _mm_cmpeq_epi8(bytes, _mm_set1_epi8(extra));
+        const auto stop = static_cast<unsigned>(_mm_movemask_epi8(_mm_or_si128(_mm_or_si128(cr, lf), other)));
+        const auto non_ascii = static_cast<unsigned>(_mm_movemask_epi8(bytes));
+        if (stop != 0) {
+            const auto count = std::countr_zero(stop);
+            return {index + static_cast<std::size_t>(count), seen != 0 || (non_ascii & ((1U << count) - 1)) != 0};
+        }
+        seen |= non_ascii;
+        index += sizeof(bytes);
+    }
+#endif
+    for (; index < input.size(); ++index) {
+        const auto byte = input[index];
+        if (byte == '\r' || byte == '\n' || byte == extra) {
+            break;
+        }
+        seen |= static_cast<unsigned char>(byte) & 0x80U;
+    }
+    return {index, seen != 0};
+}
+
 // CR, LF and CRLF separate data lines but are not part of their values.
 sse_field_size validate_sse_field(std::string_view value, sse_field field) {
     sse_field_size size{1, value.size()};
-    for (std::size_t index = 0; index < value.size();) {
+    std::size_t index = 0;
+    if (value.size() >= 16) {
+        const auto line = scan_sse_value(value, field == sse_field::id ? '\0' : '\n');
+        index = line.size_;
+        if (line.non_ascii_ && !is_valid_utf8(value.substr(0, index))) {
+            throw std::invalid_argument("SSE fields must be valid UTF-8");
+        }
+    }
+    for (; index < value.size();) {
         const auto byte = static_cast<unsigned char>(value[index]);
         if (byte == '\r' || byte == '\n') {
             if (field != sse_field::data) {
@@ -97,26 +146,6 @@ constexpr std::string_view sse_utf8_bom = "\xEF\xBB\xBF";
 constexpr std::string_view sse_replacement_character = "\xEF\xBF\xBD";
 constexpr std::string_view sse_default_event_type = "message";
 
-struct sse_prefix final {
-    std::size_t size_;
-    bool non_ascii_;
-};
-
-// Only CR, LF and (for id) NUL can end a run. Collect high bytes in
-// the same pass so ASCII values need no UTF-8 scan at line end or dispatch.
-[[nodiscard]] inline sse_prefix scan_sse_value(std::string_view input, char extra) noexcept {
-    unsigned char seen = 0;
-    std::size_t index = 0;
-    for (; index < input.size(); ++index) {
-        const auto byte = input[index];
-        if (byte == '\r' || byte == '\n' || byte == extra) {
-            break;
-        }
-        seen |= static_cast<unsigned char>(byte);
-    }
-    return {index, (seen & 0x80U) != 0};
-}
-
 // The event stream is decoded with WHATWG UTF-8 decode, which replaces each
 // maximal subpart of an ill-formed sequence with one U+FFFD. The decoder never
 // consumes an ASCII byte, so repairing each field value after the line split
@@ -125,29 +154,29 @@ struct sse_prefix final {
     const std::string_view bytes(value);
     std::optional<std::string> repaired;
     std::size_t copy_start = 0;
-    for (std::size_t index = 0; index < bytes.size();) {
-        index = detail::advance_ascii_utf8(bytes, index, bytes.size());
-        if (index == bytes.size()) {
-            break;
-        }
+    // Scan a valid event in blocks. After the first error, repair scalar by
+    // scalar so a long run of invalid bytes never restarts block validation.
+    for (auto index = utf8_prefix(bytes, bytes.size()).size(); index < bytes.size();) {
         const auto sequence = scan_utf8_sequence(bytes, index);
-        if (!sequence.well_formed_) {
-            const auto growth = sse_replacement_character.size() - sequence.length_;
-            if (growth > growth_left) {
-                return false;
+        if (sequence.well_formed_) {
+            index = detail::advance_ascii_utf8(bytes, index + sequence.length_, bytes.size());
+            continue;
+        }
+        const auto growth = sse_replacement_character.size() - sequence.length_;
+        if (growth > growth_left) {
+            return false;
+        }
+        growth_left -= growth;
+        if (growth == 0 && !repaired) {
+            std::memcpy(value.data() + index, sse_replacement_character.data(), sse_replacement_character.size());
+        } else {
+            if (!repaired) {
+                repaired.emplace();
+                repaired->reserve(bytes.size() + growth);
             }
-            growth_left -= growth;
-            if (growth == 0 && !repaired) {
-                std::memcpy(value.data() + index, sse_replacement_character.data(), sse_replacement_character.size());
-            } else {
-                if (!repaired) {
-                    repaired.emplace();
-                    repaired->reserve(bytes.size() + growth);
-                }
-                repaired->append(bytes.substr(copy_start, index - copy_start));
-                repaired->append(sse_replacement_character);
-                copy_start = index + sequence.length_;
-            }
+            repaired->append(bytes.substr(copy_start, index - copy_start));
+            repaired->append(sse_replacement_character);
+            copy_start = index + sequence.length_;
         }
         index += sequence.length_;
     }

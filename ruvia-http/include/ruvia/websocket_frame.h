@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <span>
@@ -230,15 +231,16 @@ namespace detail {
 
 namespace detail {
 
-void mask_websocket_payload_to(std::byte* dst, const std::byte* src, std::size_t payload_size, std::span<const std::byte, 4> mask_key) noexcept;
+void mask_websocket_payload_to(std::byte* dst, const std::byte* src, std::size_t payload_size, websocket_mask_key mask_key) noexcept;
 
 }  // namespace detail
 
 // XORs `payload` with the 4-byte masking key in place (RFC 6455 §5.3), starting
-// at key offset 0. Replicates the key into wider words loaded/stored via memcpy
-// (valid at any alignment and endianness) with SSE2/NEON acceleration when available.
+// at key offset 0. Snapshot the key before mutating any overlapping payload.
 inline void mask_websocket_payload(mutable_byte_view payload, std::span<const std::byte, 4> mask_key) noexcept {
-    detail::mask_websocket_payload_to(payload.data(), payload.data(), payload.size(), mask_key);
+    websocket_mask_key key;
+    std::memcpy(key.data(), mask_key.data(), key.size());
+    detail::mask_websocket_payload_to(payload.data(), payload.data(), payload.size(), key);
 }
 
 // The Close frame payload (RFC 6455 section 5.5.1): encoding the one an

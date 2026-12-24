@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -14,6 +15,10 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#endif
 
 #include "fnv1a.h"
 #include "ruvia/borrowed_text.h"
@@ -305,6 +310,24 @@ private:
 
 [[nodiscard]] constexpr std::size_t http_field_value_prefix_size(std::string_view value) noexcept {
     std::size_t index = 0;
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+    if (!std::is_constant_evaluated()) {
+        while (value.size() - index >= 16) {
+            __m128i bytes;
+            std::memcpy(&bytes, value.data() + index, sizeof(bytes));
+            // Unsigned saturation keeps obs-text valid. HTAB is the only
+            // permitted control; CR and LF also delimit the field line.
+            const auto controls = _mm_cmpeq_epi8(_mm_subs_epu8(bytes, _mm_set1_epi8(31)), _mm_setzero_si128());
+            const auto tabs = _mm_cmpeq_epi8(bytes, _mm_set1_epi8('\t'));
+            const auto del = _mm_cmpeq_epi8(bytes, _mm_set1_epi8(127));
+            const auto stop = static_cast<unsigned>(_mm_movemask_epi8(_mm_or_si128(_mm_andnot_si128(tabs, controls), del)));
+            if (stop != 0) {
+                return index + static_cast<std::size_t>(std::countr_zero(stop));
+            }
+            index += sizeof(bytes);
+        }
+    }
+#endif
     while (index < value.size() && is_http_field_value_char(static_cast<unsigned char>(value[index]))) {
         ++index;
     }

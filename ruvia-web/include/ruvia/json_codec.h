@@ -112,14 +112,10 @@ namespace detail {
 
 template <typename escape_type, typename malformed_type>
 constexpr bool visit_json_string_escapes(std::string_view value, const escape_type& escape, const malformed_type& on_malformed) {
-    std::size_t i = 0;
+    // Re-enter the wide scanner only for a new ASCII run, not between
+    // adjacent UTF-8 sequences or escapes. npos terminates the loop.
+    std::size_t i = std::is_constant_evaluated() ? 0 : find_json_string_token_byte(value, 0);
     while (i < value.size()) {
-        if (!std::is_constant_evaluated()) {
-            i = find_json_string_token_byte(value, i);
-            if (i == std::string_view::npos) {
-                break;
-            }
-        }
         const auto byte = static_cast<unsigned char>(value[i]);
         if (byte >= 0x80) {
             const auto sequence = ::ruvia::scan_utf8_sequence(value, i);
@@ -127,12 +123,15 @@ constexpr bool visit_json_string_escapes(std::string_view value, const escape_ty
                 return false;
             }
             i += sequence.length_;
-            continue;
-        }
-        if (!std::is_constant_evaluated() || json_byte_needs_escape(byte)) {
+        } else if (json_byte_needs_escape(byte)) {
             escape(i, byte);
+            ++i;
+        } else {
+            ++i;
+            if (!std::is_constant_evaluated() && i < value.size() && static_cast<unsigned char>(value[i]) < 0x80) {
+                i = find_json_string_token_byte(value, i);
+            }
         }
-        ++i;
     }
     return true;
 }

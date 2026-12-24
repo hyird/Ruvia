@@ -82,10 +82,13 @@ public:
         size_ = view.size();
     }
 
-    template <detail::outbound_shared_container container_type>
-    shared_bytes(std::shared_ptr<const container_type> owner, std::size_t offset, std::size_t count) :
-        shared_bytes(std::move(owner)) {
-        select(offset, count);
+    shared_bytes(shared_bytes owner, std::size_t offset, std::size_t count) {
+        if (offset > owner.size_ || count > owner.size_ - offset) {
+            throw std::invalid_argument("shared outbound byte range is outside the buffer");
+        }
+        const auto range = owner.bytes().subspan(offset, count);
+        data_ = std::shared_ptr<const std::byte[]>(std::move(owner.data_), range.data());
+        size_ = count;
     }
 
     // An array carries no extent: the caller supplies its readable byte count.
@@ -123,9 +126,7 @@ public:
     std::string_view text() const&& = delete;
 
     [[nodiscard]] shared_bytes slice(std::size_t offset, std::size_t count) const {
-        shared_bytes result(*this);
-        result.select(offset, count);
-        return result;
+        return shared_bytes(*this, offset, count);
     }
 
 private:
@@ -134,15 +135,6 @@ private:
         if (!owner || owner.use_count() == 0) {
             throw std::invalid_argument("shared outbound bytes require an owner");
         }
-    }
-
-    void select(std::size_t offset, std::size_t count) {
-        if (offset > size_ || count > size_ - offset) {
-            throw std::invalid_argument("shared outbound byte range is outside the buffer");
-        }
-        const auto range = bytes().subspan(offset, count);
-        data_ = std::shared_ptr<const std::byte[]>(std::move(data_), range.data());
-        size_ = count;
     }
 
     std::shared_ptr<const std::byte[]> data_;

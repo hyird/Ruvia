@@ -5,6 +5,8 @@ ruvia_feature(WEB
     DEPENDENCIES OpenSSL::SSL
     PRIVATE_DEFINITIONS ${RUVIA_OPENSSL_DEFINITIONS}
     MODULES "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ruvia_link_controllers.cmake"
+    AVX2_SOURCES
+        src/json/json_scan_avx2.cpp
     SOURCES
         src/capability/http_client_installer.cpp
         src/capability/worker_capabilities.cpp

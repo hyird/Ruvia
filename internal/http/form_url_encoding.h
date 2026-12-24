@@ -1,9 +1,13 @@
 #pragma once
 
+#include <bit>
 #include <cstddef>
-#include <cstdint>
 #include <cstring>
 #include <string_view>
+
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 #include "ruvia/url_encoding.h"
 
@@ -12,17 +16,22 @@ namespace ruvia::detail {
 // In permissive form mode a malformed '%' is literal, not a reason to
 // allocate decode storage. Strict form must instead stop and reject it.
 [[nodiscard]] inline std::size_t form_literal_prefix(std::string_view input, url_decode_mode mode) noexcept {
-    constexpr std::uint64_t ones = 0x0101010101010101ULL;
-    constexpr std::uint64_t highs = 0x8080808080808080ULL;
     std::size_t first = 0;
-    while (input.size() - first >= 8) {
-        std::uint64_t word = 0;
-        std::memcpy(&word, input.data() + first, 8);
-        const auto pct = word ^ (ones * 0x25U);
-        const auto plus = word ^ (ones * 0x2bU);
-        if ((((pct - ones) & ~pct) | ((plus - ones) & ~plus)) & highs) {
+#if defined(__SSE2__) || defined(_M_X64)
+    while (input.size() - first >= 16) {
+        __m128i bytes;
+        std::memcpy(&bytes, input.data() + first, sizeof(bytes));
+        const auto pct = _mm_cmpeq_epi8(bytes, _mm_set1_epi8('%'));
+        const auto plus = _mm_cmpeq_epi8(bytes, _mm_set1_epi8('+'));
+        const auto stops = static_cast<unsigned>(_mm_movemask_epi8(_mm_or_si128(pct, plus)));
+        if (stops != 0) {
+            first += static_cast<std::size_t>(std::countr_zero(stops));
             break;
         }
+        first += sizeof(bytes);
+    }
+#endif
+    while (input.size() - first >= 8 && !url_marker_in_first_word({input.data() + first, 8}, true)) {
         first += 8;
     }
     for (; first < input.size(); ++first) {

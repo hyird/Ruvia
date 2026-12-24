@@ -617,15 +617,18 @@ TEST(Ruvia, response_body_sequence_moves_preserve_order_file_snapshots_and_share
 }
 
 TEST(Ruvia, response_body_sequence_memory_ranges_stay_segmented_and_cannot_be_tunnel_content) {
-    auto owner = std::make_shared<const std::string>("cache");
+    auto owner = std::make_shared<const std::string>("[a\0bcache]", 10);
     const auto* cache = owner->data();
     std::vector<std::byte> bytes(512, std::byte{'b'});
     const auto* storage = bytes.data();
     ruvia::response_body_sequence source;
     source.append("");
+    source.append_shared(owner, 1, 3);
     source.append(std::move(bytes));
-    source.append(ruvia::shared_bytes(owner, 0, 0));
-    source.append(std::move(owner));
+    source.append_shared(owner, owner->size(), 0);
+    EXPECT_THROW(source.append_shared(owner, owner->size(), 1), std::invalid_argument);
+    EXPECT_THROW(source.append_shared(owner, 1, (std::numeric_limits<std::size_t>::max)()), std::invalid_argument);
+    source.append_shared(ruvia::shared_bytes(std::move(owner), 1, 8), 3, 5);
     ruvia::response_body_sequence sequence;
     sequence.append_file(std::filesystem::path("retired").native(), {1, 0, 1}, ruvia::http_response_file_identity::unchecked());
     sequence = std::move(source);
@@ -634,18 +637,20 @@ TEST(Ruvia, response_body_sequence_memory_ranges_stay_segmented_and_cannot_be_tu
     response.body(std::move(sequence));
     EXPECT_TRUE(response.has_segmented_body() && response.has_sequence_body() && !response.has_file_representation());
     EXPECT_THROW((void)std::move(response).take_body_bytes(), std::logic_error);
-    ASSERT_EQ(response.body_segment_count(), 2U);
-    EXPECT_EQ(static_cast<const void*>(response.body_segment(0).bytes().data()), static_cast<const void*>(storage));
-    ASSERT_TRUE(response.body_segment(1).shared());
-    const auto retained = *response.body_segment(1).shared();
-    EXPECT_EQ(ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response).content_length(), 517U);
+    ASSERT_EQ(response.body_segment_count(), 3U);
+    EXPECT_EQ(response.body_segment(0).bytes(), std::string_view("a\0b", 3));
+    EXPECT_EQ(response.body_segment(0).bytes().data(), cache + 1);
+    EXPECT_EQ(static_cast<const void*>(response.body_segment(1).bytes().data()), static_cast<const void*>(storage));
+    ASSERT_TRUE(response.body_segment(2).shared());
+    const auto retained = *response.body_segment(2).shared();
+    EXPECT_EQ(ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response).content_length(), 520U);
     ruvia::http1_server_request_parser parser;
     ASSERT_TRUE(parser.parse("GET / HTTP/1.1\r\nHost: example.test\r\nConnection: Upgrade\r\nUpgrade: example\r\n\r\n").holds<ruvia::decode_complete>());
     ASSERT_TRUE(ruvia::http1_request_offers_upgrade(parser.request()));
     EXPECT_FALSE(ruvia::prepare_http1_upgrade_response_head(response, parser.request()));
     EXPECT_FALSE(ruvia::prepare_http1_connect_response_head(response, ruvia::http_protocol_version::http11));
     EXPECT_FALSE(ruvia::prepare_http_connect_udp_response(std::move(response), ruvia::http_protocol_version::http11));
-    EXPECT_TRUE(retained.text().data() == cache && retained.text() == "cache");
+    EXPECT_TRUE(retained.text().data() == cache + 4 && retained.text() == "cache");
 }
 
 TEST(Ruvia, response_body_sequence_empty_is_a_fixed_representation_for_head) {

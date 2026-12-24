@@ -301,6 +301,17 @@ TEST(Ruvia, http1_parse_expect_header_semantics_and_syntax) {
 }
 
 TEST(Ruvia, http1_parse_header_smuggling_and_duplicate_fields) {
+    for (const auto prefix : {15U, 16U, 31U, 32U}) {
+        const std::string before(prefix, 'v');
+        const auto wire = "GET / HTTP/1.1\r\nHost: x\r\nX-Text: " + before;
+        const auto message = wire + "\t\x80\xffz\r\n\r\n";
+        const auto good = parse_http1_request_message(message);
+        ASSERT_TRUE(good.complete());
+        EXPECT_EQ(good.state_.request().header("x-text"), before + "\t\x80\xffz");
+        for (const char invalid : {'\0', '\x1f', '\x7f'}) {
+            EXPECT_TRUE(is_failure(parse_http1_request_message(wire + invalid + "z\r\n\r\n"), http_parse_error::invalid_header));
+        }
+    }
     // obs-fold (SP/HTAB), whitespace before colon, bare LF/CR inside values, and duplicate singletons.
     for (const std::string_view bad : {"GET / HTTP/1.1\r\nHost: x\r\nX-Foo: bar\r\n baz\r\n\r\n", "GET / HTTP/1.1\r\nHost: x\r\nX-Foo: bar\r\n\tbaz\r\n\r\n", "GET / HTTP/1.1\r\nHost: x\r\nX-Foo : bar\r\n\r\n", "GET / HTTP/1.1\r\nHost: x\r\nX-Foo: a\nb\r\n\r\n", "GET / HTTP/1.1\r\nHost: x\r\nX-Foo: a\rb\r\n\r\n", "POST / HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}", "GET /file HTTP/1.1\r\nHost: x\r\nRange: bytes=0-99\r\nRange: bytes=200-299\r\n\r\n", "GET / HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer first\r\nAuthorization: Bearer second\r\n\r\n", "GET / HTTP/1.1\r\nHost: x\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\n\r\n", "GET / HTTP/1.1\r\nHost: x\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Version: 13\r\n\r\n"}) {
         EXPECT_TRUE(is_failure(parse_http1_request_message(bad), http_parse_error::invalid_header)) << bad;

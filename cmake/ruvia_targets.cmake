@@ -1,7 +1,7 @@
 # Collect declarations before project() so vcpkg and the targets consume the
 # same selection. Paths stay relative to the component, not the root project.
 function(ruvia_feature component)
-    set(fields SOURCES NO_PCH PUBLIC_HEADERS PUBLIC_DEFINITIONS PRIVATE_DEFINITIONS
+    set(fields SOURCES NO_PCH AVX2_SOURCES PUBLIC_HEADERS PUBLIC_DEFINITIONS PRIVATE_DEFINITIONS
         PACKAGES PUBLIC_DEPENDENCIES DEPENDENCIES MODULES)
     cmake_parse_arguments(PARSE_ARGV 1 group "PUBLIC" "FEATURE;MANIFEST" "${fields}")
     if(group_UNPARSED_ARGUMENTS OR group_KEYWORDS_MISSING_VALUES)
@@ -68,6 +68,26 @@ endfunction()
 function(ruvia_configure_library target component)
     string(TOUPPER "${component}" name)
     target_sources(${target} PRIVATE ${RUVIA_${name}_SOURCES} ${RUVIA_${name}_NO_PCH})
+    if(RUVIA_${name}_AVX2_SOURCES AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang|MSVC)$")
+        # Test the actual compiler target, including all slices of universal builds.
+        include(CheckCXXSourceCompiles)
+        check_cxx_source_compiles("
+            #if (!defined(__x86_64__) && !defined(_M_X64)) || defined(_M_ARM64EC)
+            #error Not an x86-64 target
+            #endif
+            int main() { return 0; }" RUVIA_TARGET_X86_64)
+        if(RUVIA_TARGET_X86_64)
+            # Keep both the PCH and cross-TU inlining on the baseline ISA.
+            add_library(${target}-avx2 OBJECT ${RUVIA_${name}_AVX2_SOURCES})
+            ruvia_configure_native_library(${target}-avx2 PRIVATE)
+            set_target_properties(${target}-avx2 PROPERTIES
+                INTERPROCEDURAL_OPTIMIZATION OFF
+                INTERPROCEDURAL_OPTIMIZATION_RELEASE OFF)
+            target_compile_options(${target}-avx2 PRIVATE "$<IF:$<BOOL:${MSVC}>,/arch:AVX2,-mavx2>")
+            target_sources(${target} PRIVATE $<TARGET_OBJECTS:${target}-avx2>)
+            target_compile_definitions(${target} PRIVATE RUVIA_AVX2_DISPATCH)
+        endif()
+    endif()
     if(RUVIA_${name}_NO_PCH)
         set_source_files_properties(${RUVIA_${name}_NO_PCH} PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
     endif()

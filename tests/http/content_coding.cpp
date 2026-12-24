@@ -986,6 +986,66 @@ TEST(Ruvia, url_encoding_path_equivalence_and_pair_visitor) {
     EXPECT_EQ(vis, 1U);
 }
 
+TEST(Ruvia, incremental_base64_flushes_only_complete_groups_until_finish) {
+    using ruvia::base64_charset;
+    using ruvia::base64_encoder;
+    using ruvia::base64_padding;
+
+    std::string output = "prefix:";
+    base64_encoder encoder(output);
+    encoder.append("f");
+    encoder.append("o");
+    EXPECT_EQ(output, "prefix:");
+    encoder.append("o");
+    EXPECT_EQ(output, "prefix:Zm9v");
+    encoder.append("b");
+    encoder.finish();
+    encoder.finish();
+    EXPECT_EQ(output, "prefix:Zm9vYg==");
+    EXPECT_THROW(encoder.append("a"), std::logic_error);
+    EXPECT_THROW((void)base64_encoder(output, static_cast<base64_charset>(255)), std::invalid_argument);
+    EXPECT_THROW((void)base64_encoder(output, base64_charset::standard, static_cast<base64_padding>(255)), std::invalid_argument);
+    EXPECT_EQ(output, "prefix:Zm9vYg==");
+
+    constexpr std::string_view bytes("\xfb\xff\0node\n", 8);
+    for (const auto charset : {base64_charset::standard, base64_charset::url_safe}) {
+        for (const auto padding : {base64_padding::required, base64_padding::forbidden}) {
+            for (std::size_t n = 0; n <= bytes.size(); ++n) {
+                const auto input = bytes.substr(0, n);
+                const auto expected = ruvia::base64_encode(input, charset, padding);
+                for (std::size_t i = 0; i <= n; ++i) {
+                    for (std::size_t j = i; j <= n; ++j) {
+                        std::string text;
+                        base64_encoder chunks(text, charset, padding);
+                        chunks.append(input.substr(0, i));
+                        chunks.append(ruvia::as_bytes(input.substr(i, j - i)));
+                        chunks.append(input.substr(j));
+                        EXPECT_EQ(text, expected.substr(0, n / 3 * 4));
+                        chunks.finish();
+                        EXPECT_EQ(text, expected);
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(Ruvia, incremental_base64_rebinds_aliased_input_including_the_terminator) {
+    for (const std::string_view prefix : {"", "a", "ab"}) {
+        for (std::size_t offset = 0; offset < 3; ++offset) {
+            std::string output(80, 'x');
+            output.resize(output.capacity(), 'x');
+            const auto original = output;
+            const auto plain = std::string(prefix) + original.substr(offset) + '\0';
+            ruvia::base64_encoder encoder(output);
+            encoder.append(prefix);
+            encoder.append(std::string_view(output.data() + offset, output.size() - offset + 1));
+            encoder.finish();
+            EXPECT_EQ(output, original + ruvia::base64_encode(plain));
+        }
+    }
+}
+
 TEST(Ruvia, hex_utf8_ascii_number_and_base64_primitives) {
     // Hex nibbles, overlap-safe lower/upper encode & aliased append, and bulk decode.
     EXPECT_TRUE(ruvia::decode_hex_nibble('0') == 0 && ruvia::decode_hex_nibble('a') == 10 && ruvia::decode_hex_nibble('F') == 15 && ruvia::decode_hex_nibble('g') == -1 && ruvia::lower_hex_digit(15) == 'f' && ruvia::upper_hex_digit(15) == 'F');

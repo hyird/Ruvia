@@ -410,6 +410,7 @@ public:
     // optional descriptor even at length zero. Length overflow throws
     // std::length_error; a failed append leaves existing segments unchanged.
     void append(outbound_bytes bytes);
+    void append_shared(shared_bytes snapshot, std::size_t offset, std::size_t count);
     void append_file(http_native_path_string file, http_file_slice slice, http_response_file_identity identity, http_response_file_descriptor opened = {});
 
     [[nodiscard]] std::uint64_t size() const noexcept {

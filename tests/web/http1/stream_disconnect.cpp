@@ -45,6 +45,7 @@ constexpr std::size_t stalled_upgrade_bytes = std::size_t{16} << 20;
 struct counters final {
     std::atomic<std::size_t> finished{}, cancelled{}, errors{}, ctx_cancelled{}, body_cancelled{}, body_complete{};
     std::atomic<std::size_t> pipe_cancelled{}, write_entered{}, stalled_writes{}, stalled_failures{};
+    std::atomic<std::size_t> released_snapshots{};
     ruvia::stop_source explicit_stop{};
 };
 
@@ -137,6 +138,23 @@ void register_routes(ruvia::router& routes, const std::shared_ptr<counters>& ctr
     routes.get("/disconnect/slow", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         (void)co_await ruvia::sleep_for(c.worker(), 100ms);
         co_return c.text("slow-done");
+    });
+    routes.get("/disconnect/segments", [ctrs](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+        struct snapshot final {
+            std::atomic<std::size_t>& released_;
+            std::string data_ = std::string(65536, 's');
+            ~snapshot() {
+                ++released_;
+            }
+        };
+        auto owner = std::make_shared<snapshot>(ctrs->released_snapshots);
+        const std::shared_ptr<const std::string> block(owner, &owner->data_);
+        ruvia::response_body_sequence body;
+        body.append(std::string("start:"));
+        for (std::size_t i = 0; i < stalled_upgrade_bytes; i += block->size()) {
+            body.append_shared(block, 0, block->size());
+        }
+        co_return c.response_body(std::move(body));
     });
     routes.get("/disconnect/h2-bulk", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         co_return c.text(std::string(stalled_upgrade_bytes, 'b'));
@@ -457,7 +475,20 @@ TEST(Ruvia, http1_stream_peer_close_stops_request_and_recycles_connections) {
                 single.close();
             }
             wait_idle();
-            // 4. Write timeout on stream, WebSocket, and CONNECT.
+            // 4. A stalled ordinary response holds the snapshot until reset or timeout.
+            for (const bool reset : {true, false}) {
+                peer stalled(io, ep, tls);
+                const auto released = ctrs->released_snapshots.load();
+                stalled.send("GET /disconnect/segments HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                EXPECT_NE(stalled.read_until("start:ss").find("start:ss"), std::string::npos);
+                EXPECT_EQ(ctrs->released_snapshots.load(), released);
+                if (reset) {
+                    stalled.close(false, true);
+                }
+                wait_idle();
+                EXPECT_EQ(ctrs->released_snapshots.load(), released + 1);
+            }
+            // Write timeout on stream, WebSocket, and CONNECT.
             for (const std::string_view mode : {"write", "timeout"}) {
                 peer r(io, ep, tls);
                 const auto wb = ctrs->write_entered.load();

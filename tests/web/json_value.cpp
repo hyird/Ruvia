@@ -77,6 +77,21 @@ TEST(Ruvia, json_value_round_trips_unicode_surrogate_pairs_and_cursor_retry) {
     ruvia::append_json_string(encoded, original);
     EXPECT_EQ(parse_get<ruvia::model_string>(encoded)->view(), original);
 
+    for (const auto length : {159U, 160U, 161U, 191U, 192U, 193U, 511U}) {
+        const auto prefix = std::string(length, 'x') + "中文雪";
+        const auto text = prefix + "\xe2\x82\"\\\n" + std::string(173, 'z');
+        std::string result;
+        ruvia::append_json_string(result, text);
+        EXPECT_EQ(result, "\"" + prefix + "\xef\xbf\xbd\\\"\\\\\\n" + std::string(173, 'z') + "\"");
+        EXPECT_EQ(result.size(), ruvia::json_encoded_string_size(text));
+        const auto decoded = parse_get<ruvia::model_string>(result);
+        ASSERT_TRUE(decoded);
+        EXPECT_EQ(decoded->view(), prefix + "\xef\xbf\xbd\"\\\n" + std::string(173, 'z'));
+        std::string object = R"({"ok":1)";
+        EXPECT_FALSE(ruvia::append_json_member_key(object, text));
+        EXPECT_EQ(object, R"({"ok":1)");
+    }
+
     // RFC 8259 §§7–8: escaped surrogate pairs and literal UTF-8 represent the same characters.
     constexpr std::string_view escaped = R"({"track-\uD834\uDD1E":"intro \ud83d\ude00\uD83D\uDe03 end","track-\ud834\udd22":"encore"})";
     constexpr std::string_view literal = R"({"track-𝄞":"intro 😀😃 end","track-𝄢":"encore"})";
