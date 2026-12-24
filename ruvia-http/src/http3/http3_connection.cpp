@@ -49,8 +49,8 @@ namespace {
         .qpack_max_dtable_capacity_ = static_cast<std::size_t>(options.settings_.qpack_max_dtable_capacity_),
         .qpack_blocked_streams_ = static_cast<std::size_t>(options.settings_.qpack_blocked_streams_),
         .frame_observer_ = options.observers_.frame_observer_,
+        .field_observer_ = options.observers_.field_observer_,
         .observer_context_ = options.observers_.observer_context_,
-        .capture_rejected_field_ = options.observers_.field_observer_ != nullptr,
     };
 }
 
@@ -67,8 +67,6 @@ http3_connection::impl::impl(http_connection_role role, const detail::http3_engi
     own_data_events_(options.own_data_events_),
     enable_h3_datagram_(options.settings_.enable_h3_datagram_),
     request_target_policy_(options.request_target_policy_),
-    field_observer_(options.observers_.field_observer_),
-    observer_context_(options.observers_.observer_context_),
     raw_header_inspector_(make_raw_header_inspector_config(role, options), *memory_, memory_table_) {
     static const nghttp3_callbacks callbacks = [] {
         nghttp3_callbacks value{};
@@ -345,6 +343,11 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
         impl_->connection_error_ = http3_error_code::internal_error;
         impl_->progress_.mark_wake_all();
         throw;
+    }
+    // Do not let nghttp3 downgrade a local field budget violation to a
+    // stream reset, or publish the oversized section on the callback path.
+    if (inspector_error == NGHTTP3_ERR_H3_EXCESSIVE_LOAD) {
+        return impl_->fail(inspector_error);
     }
     nghttp3_ssize result = 0;
     {

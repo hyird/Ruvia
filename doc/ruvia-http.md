@@ -9877,7 +9877,9 @@ public:
 | `connection_error()` | 连接失败时的 HTTP/3 错误码，供 CONNECTION_CLOSE 使用；未失败为 `std::nullopt`。 |
 | `live_native_memory_bytes()` | 当前 `nghttp3` 原生状态占用的活跃负载字节数；由 `http3_quic_connection` 持有时反映其共享的 `ngtcp2` + `nghttp3` 合计原生负载字节数。 |
 
-入站字段逐字段增量校验与拒收：服务端对请求头（与 HTTP/2 共用共享请求头增量解码器）、客户端对响应头以及双端对 Trailer 字段节，均在 QPACK 每解码出一个字段时立即校验其语法、禁止字段、字段数上限及请求/响应语义；首条非法字段出现时即刻放弃该段缓冲并以本地 `STOP_SENDING` 与 `RESET_STREAM`（`H3_MESSAGE_ERROR`，RFC 9114 §4.1.2）中止该流，此后 QPACK 为该已中止流继续交付的剩余字段不再缓存或保留，但仍持续通知 `field_observer_` 并计入 `max_field_section_size_`（超限以 `H3_EXCESSIVE_LOAD` 终止连接）。字段节完整结束时再校验整头不变量（必备伪首部、`enable_connect_protocol_` 与 `:protocol`、`:authority` 与 `Host` 一致、`Content-Length` 及合成 `Host` 与合并 `Cookie` 后的字段总数），通过后发布 [`http_stream_request_head_event`](#api-http-multiplexed-stream-h) 或响应头事件，核心同时校验 `Content-Length` 与实际正文及终结的一致性。
+入站字段节按 QPACK 解码顺序通知 `field_observer_` 并计量。每个字段（含伪首部和被 HTTP 层过滤的字段）按名称字节数、值字节数再加 32 字节计入 `max_field_section_size_`。每个 1xx、最终头和 Trailer 独立计量；即使某字段已使消息无效，同节继续解码出的字段仍计入限额。超限时 `read_stream()` 返回 `protocol_error`，以 `H3_EXCESSIVE_LOAD` 终止连接。
+
+请求头、响应头和 Trailer 逐字段校验语法、禁止字段、字段数和消息语义。普通和扩展 CONNECT 请求均无消息内容：允许省略 `Content-Length` 或声明一次十进制零；非零、非法或重复声明均拒收。流级语义错误以本地 `STOP_SENDING` 与 `RESET_STREAM`（`H3_MESSAGE_ERROR`，RFC 9114 §4.1.2）中止该流，不发布非法头。字段节结束时再核对必备伪首部、`enable_connect_protocol_` 与 `:protocol`、`:authority` 与 `Host`、声明长度及合成 `Host` 和合并 `Cookie` 后的字段总数。通过后发布 [`http_stream_request_head_event`](#api-http-multiplexed-stream-h) 或响应头事件；有正文的消息还须满足声明长度与实际正文及终结一致。
 
 ### 12.2 `"ruvia/http3_quic_connection.h"`
 <a id="api-http3-quic-connection-h"></a>

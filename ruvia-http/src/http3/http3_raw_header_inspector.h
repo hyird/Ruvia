@@ -8,12 +8,12 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 #include <nghttp3/nghttp3.h>
 
 #include "indexed_stream_table.h"
+#include "multiplexed/http_binary_message.h"
 #include "multiplexed/http_c_library_memory.h"
 #include "ruvia/http3_observation.h"
 #include "ruvia/http_multiplexed_stream.h"
@@ -129,22 +129,24 @@ struct http3_raw_header_inspector_config final {
     std::size_t qpack_max_dtable_capacity_{0};
     std::size_t qpack_blocked_streams_{0};
     http3_frame_observer frame_observer_{nullptr};
+    http3_field_observer field_observer_{nullptr};
     void* observer_context_{nullptr};
-    bool capture_rejected_field_{false};
 };
 
-// Isolates the parallel shadow QPACK decoder and HTTP/3 frame scanner from the
-// core connection engine. nghttp3's internal HTTP validator silently strips
-// some malformed header fields via NGHTTP3_ERR_REMOVE_HTTP_HEADER instead of
-// surfacing them; this component scans raw frames, lazily creates a shadow
-// QPACK decoder on first QPACK input, reports wire-order frame observations
-// only when frame_observer_ is set, and flags malformed headers so the
-// connection rejects them fail-closed at section end.
+// Charge and observe QPACK fields before nghttp3's HTTP validator can drop
+// them. Keep only the information the HTTP callbacks cannot reconstruct.
 class http3_raw_header_inspector final {
+    struct rcbuf_deleter final {
+        void operator()(nghttp3_rcbuf* buffer) const noexcept {
+            nghttp3_rcbuf_decref(buffer);
+        }
+    };
+    using rcbuf_owner = std::unique_ptr<nghttp3_rcbuf, rcbuf_deleter>;
+
 public:
-    struct rejection_report final {
+    struct section_report final {
         bool rejected_{false};
-        std::optional<std::pair<std::string, std::string>> observed_field_{};
+        rcbuf_owner connect_length_;
     };
 
     http3_raw_header_inspector(const http3_raw_header_inspector_config& config, http_c_library_memory& memory, const nghttp3_mem& memory_table) noexcept;
@@ -160,7 +162,7 @@ public:
     void abort_stream_read(std::int64_t stream_id) noexcept;
     void erase_unidirectional(std::int64_t stream_id) noexcept;
     void erase_bidirectional(std::int64_t stream_id) noexcept;
-    [[nodiscard]] rejection_report consume_rejection(std::int64_t stream_id) noexcept;
+    [[nodiscard]] section_report take_section(std::int64_t stream_id) noexcept;
 
 private:
     using uni_scanner_table = indexed_stream_table<std::int64_t, http3_frame_scanner>;
@@ -180,19 +182,25 @@ private:
     enum class section_phase : std::uint8_t {
         head,
         head_1xx,
+        connect_head,
         trailers,
     };
 
     struct bidi_stream_state final {
-        explicit bidi_stream_state(std::int64_t id) noexcept :
-            id_(id) {}
+        bidi_stream_state(std::int64_t id, std::uint64_t field_limit) noexcept :
+            id_(id),
+            field_size_(field_limit) {}
 
         const std::int64_t id_;
         http3_frame_scanner frame_scanner_{http3_frame_scanner::mode::bidirectional};
         std::unique_ptr<nghttp3_qpack_stream_context, qpack_sctx_deleter> qpack_sctx_;
         std::string blocked_headers_;
-        std::size_t blocked_offset_{0};
-        std::optional<std::pair<std::string, std::string>> rejected_field_;
+        // Boundaries between queued HEADERS; a single blocked section needs no index.
+        std::vector<std::size_t> blocked_boundaries_;
+        binary_field_section_size field_size_;
+        std::size_t field_count_{0};
+        std::size_t accepted_sections_{0};
+        rcbuf_owner connect_length_;
         section_phase phase_{section_phase::head};
         bool rejected_{false};
         bool blocked_{false};
@@ -210,7 +218,8 @@ private:
     void observe_frame(std::int64_t stream_id, std::uint64_t type, std::uint64_t length) noexcept;
     void inspect_unidirectional(std::int64_t stream_id, std::span<const std::byte> bytes);
     void feed_qpack_encoder(std::span<const std::byte> payload);
-    void check_raw_qpack_field(bidi_stream_state& stream, std::string_view name, std::string_view value);
+    void observe_field(bidi_stream_state& stream, http3_field_observation_phase phase, std::string_view name = {}, std::string_view value = {}) const noexcept;
+    void check_raw_qpack_field(bidi_stream_state& stream, std::string_view name, rcbuf_owner value_buffer) noexcept;
     [[nodiscard]] bool decode_qpack_span(bidi_stream_state& stream, std::span<const std::byte> input, bool fin, std::size_t& consumed);
     void inspect_qpack_headers(bidi_stream_state& stream, std::span<const std::byte> bytes, bool frame_ended);
     void drain_blocked_streams();
@@ -223,8 +232,8 @@ private:
     http_c_library_memory* memory_;
     const nghttp3_mem* memory_table_;
     http3_frame_observer frame_observer_;
+    http3_field_observer field_observer_;
     void* observer_context_;
-    bool capture_rejected_field_;
     int protocol_error_{0};
     std::optional<std::int64_t> peer_control_stream_id_;
     std::optional<std::int64_t> qpack_encoder_stream_id_;

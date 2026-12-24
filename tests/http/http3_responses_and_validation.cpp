@@ -1188,7 +1188,37 @@ TEST(Ruvia, http3_inbound_rejects_invalid_request_and_response_fields_incrementa
     EXPECT_TRUE(has_local_message_error(clog, 4));
 }
 
-TEST(Ruvia, http3_malformed_response_with_fin_and_qpack_cancel_overflow) {
+TEST(Ruvia, http3_field_section_budget_counts_filtered_fields_and_resets_between_sections) {
+    const auto fields = std::to_array<http3_wire_field>({{":method", "CONNECT"}, {":authority", "example.test:443"}, {"content-length", "0"}});
+    std::uint64_t cost = 0;
+    for (const auto& field : fields) {
+        cost += 32 + field.name_.size() + field.value_.size();
+    }
+    http3_peers exact({.max_field_section_size_ = cost});
+    ASSERT_TRUE(receive_request(exact, fields, false).head_);
+    http3_peers limited({.max_field_section_size_ = cost - 1});
+    const auto wire = wire_headers(fields);
+    http3_event_log log;
+    const std::string_view bytes(wire);
+    ASSERT_EQ(receive_http3_wire(limited.server_, 0, bytes.substr(0, bytes.size() - 1), false, limited.timestamp_, log).status_, ruvia::http3_transport_status::accepted);
+    const auto result = receive_http3_wire(limited.server_, 0, bytes.substr(bytes.size() - 1), false, limited.timestamp_, log);
+    EXPECT_EQ(result.status_, ruvia::http3_transport_status::protocol_error);
+    EXPECT_EQ(result.error_code_, ruvia::http3_error_code::excessive_load);
+    EXPECT_FALSE(log.names_message(0) || limited.server_.header_block_in_progress());
+
+    http3_peers peers({}, {.max_field_section_size_ = 256});
+    ASSERT_EQ(peers.client_.submit_request_head(0, get_request_head), ruvia::http_submit_status::accepted);
+    const std::string value(150, 'x');
+    const auto response = wire_headers({{":status", "103"}, {"x-hint", value}}) + wire_headers({{":status", "200"}, {"x-final", value}}) + wire_headers({{"x-tail", value}});
+    ASSERT_EQ(receive_http3_wire_response(peers, 0, response, true, log).status_, ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(log.headers_.size(), 2U);
+    EXPECT_EQ(log.headers_[0].field("x-hint"), value);
+    EXPECT_EQ(log.headers_[1].field("x-final"), value);
+    ASSERT_NE(log.end(0), nullptr);
+    EXPECT_EQ(log.end(0)->field("x-tail"), value);
+}
+
+TEST(Ruvia, http3_malformed_response_with_fin_and_qpack_stream_cancellation) {
     const auto bad_wire = wire_headers({{":status", "200"}, {"te", "trailers"}});
     // 1. Malformed response with FIN publishes local stream_closed on close_stream.
     {
@@ -1207,25 +1237,40 @@ TEST(Ruvia, http3_malformed_response_with_fin_and_qpack_cancel_overflow) {
         EXPECT_EQ(receive_http3_wire_response(peers, 4, bad_wire, false, open_log).status_, ruvia::http3_transport_status::accepted);
         EXPECT_TRUE(has_local_message_error(open_log, 4) && !peers.client_.connection_error());
     }
-    // 2. Unconsumed QPACK decoder cancel instructions eventually poison with internal_error.
+    // 2. A stalled decoder stream must retain each Stream Cancellation
+    // (RFC 9204 §4.4.2), including IDs that need a continuation byte.
     {
         http3_peers peers;
-        bool failed = false;
-        for (std::size_t i = 0; i < 1024; ++i) {
-            const auto sid = static_cast<ruvia::http_stream_id>(i * 4);
-            ASSERT_EQ(peers.client_.submit_request_head(sid, get_request_head), ruvia::http_submit_status::accepted);
-            http3_event_log clog;
-            const auto res = receive_http3_wire_response(peers, sid, bad_wire, true, clog);
-            if (peers.client_.connection_error()) {
-                EXPECT_EQ(res.status_, ruvia::http3_transport_status::protocol_error);
-                EXPECT_EQ(res.error_code_, ruvia::http3_error_code::internal_error);
-                failed = true;
-                break;
-            }
-            EXPECT_TRUE(has_local_message_error(clog, sid));
+        ASSERT_TRUE(peers.exchange_settings());
+        http3_event_log server, client;
+        constexpr std::array ids{0U, 4U, 64U};
+        for (const auto id : ids) {
+            ASSERT_TRUE(peers.send_request(id, get_request_head, true, server));
         }
-        EXPECT_TRUE(failed);
-        EXPECT_EQ(peers.client_.connection_error(), ruvia::http3_error_code::internal_error);
+        constexpr ruvia::http_stream_id decoder = 10;
+        ASSERT_EQ(peers.client_.block_stream(decoder), ruvia::http3_transport_status::accepted);
+        std::string expected;
+        for (const auto id : ids) {
+            ASSERT_EQ(receive_http3_wire_response(peers, id, bad_wire, false, client).status_, ruvia::http3_transport_status::accepted);
+            EXPECT_TRUE(has_local_message_error(client, id));
+            append_qpack_integer(expected, id, 6, 0x40);
+        }
+        ruvia::http3_stream_output out;
+        EXPECT_EQ(peers.client_.peek_output(1, out).status_, ruvia::http3_transport_status::would_block);
+        ASSERT_EQ(peers.client_.unblock_stream(decoder), ruvia::http3_transport_status::accepted);
+        for (const char byte : expected) {
+            ASSERT_EQ(peers.client_.peek_output(1, out).status_, ruvia::http3_transport_status::accepted);
+            ASSERT_EQ(out.stream_id_, decoder);
+            ASSERT_EQ(out.byte_size(), 1U);
+            EXPECT_EQ(ruvia::as_chars(out.buffers_[0]).front(), byte);
+            ASSERT_EQ(peers.client_.commit_output(decoder, 1), ruvia::http3_transport_status::accepted);
+            ASSERT_EQ(peers.client_.acknowledge_output(decoder, 1), ruvia::http3_transport_status::accepted);
+        }
+        EXPECT_EQ(peers.client_.peek_output(1, out).status_, ruvia::http3_transport_status::would_block);
+        ASSERT_TRUE(peers.send_request(68, get_request_head, true, server));
+        ASSERT_TRUE(submit_no_content_response(peers.server_, 68));
+        ASSERT_TRUE(peers.to_client(client));
+        EXPECT_TRUE(client.ended(68));
     }
 }
 
@@ -1253,7 +1298,7 @@ TEST(Ruvia, http3_rejects_malformed_headers_nghttp3_would_silently_strip) {
 TEST(Ruvia, http3_blocked_qpack_streams_unblock_incrementally_and_malformed_encoder_fails) {
     // 1. Blocked streams unblock incrementally as QPACK encoder inserts arrive; malformed stream 4 still fails closed.
     {
-        http3_peers peers({.qpack_max_dtable_capacity_ = 4096, .qpack_blocked_streams_ = 16});
+        http3_peers peers({.max_field_section_size_ = 320, .qpack_max_dtable_capacity_ = 4096, .qpack_blocked_streams_ = 16});
         http3_event_log slog;
         std::string control(1, '\x00');
         append_http3_wire_frame(control, 4, "");
@@ -1274,7 +1319,8 @@ TEST(Ruvia, http3_blocked_qpack_streams_unblock_incrementally_and_malformed_enco
             append_http3_wire_frame(wire, 1, sec);
             return wire;
         };
-        const auto s0 = blocked_hdr(1, {{":method", "GET"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/one"}});
+        const std::string trailer(100, 'z');
+        const auto s0 = blocked_hdr(1, {{":method", "GET"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/one"}}) + wire_headers({{"x-tail", trailer}});
         const auto s4 = blocked_hdr(2, {{":method", "POST"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/two"}, {"host", "evil.test@victim.test"}}) + wire_data("payload");
         ASSERT_EQ(receive_http3_wire(peers.server_, 0, s0, true, peers.timestamp_, slog).status_, ruvia::http3_transport_status::accepted);
         ASSERT_EQ(receive_http3_wire(peers.server_, 4, s4, true, peers.timestamp_, slog).status_, ruvia::http3_transport_status::accepted);
@@ -1289,7 +1335,9 @@ TEST(Ruvia, http3_blocked_qpack_streams_unblock_incrementally_and_malformed_enco
         ASSERT_EQ(receive_http3_wire(peers.server_, 6, enc1, false, peers.timestamp_, slog).status_, ruvia::http3_transport_status::accepted);
         ASSERT_EQ(slog.headers_.size(), 1U);
         EXPECT_EQ(slog.headers_[0].field("x-one"), "alpha");
-        EXPECT_TRUE(slog.ended(0) && !slog.names_message(4) && !has_local_message_error(slog, 4));
+        ASSERT_NE(slog.end(0), nullptr);
+        EXPECT_EQ(slog.end(0)->field("x-tail"), trailer);
+        EXPECT_FALSE(slog.names_message(4) || has_local_message_error(slog, 4));
 
         std::string enc2;
         append_qpack_integer(enc2, 5, 5, 0x40);

@@ -258,13 +258,10 @@ public:
         detail::http3_frame_scanner output_scanner_;
         // One section at a time. Completed trailers retain their budget until FIN.
         std::variant<std::monostate, head_section, trailer_section> section_;
-        std::size_t building_field_count_{0};
-        detail::binary_field_section_size building_header_size_{0};
         detail::http_local_content_state local_content_;
         detail::http_remote_content_state remote_content_;
         std::optional<http_stream_close_source> abort_source_;
-        // QPACK observation can outlive a rejected decoder, but ends before
-        // the decoded trailers are handed off at FIN.
+        // The native callbacks can finish a section after its decoder was abandoned.
         std::optional<http3_field_section_kind> decoding_section_;
         http_known_method request_method_{http_known_method::unknown};
         send_phase send_phase_{send_phase::head_pending};
@@ -480,7 +477,6 @@ public:
         bool write_{false};
     };
 
-    void observe_field(stream_state& stream, http3_field_observation_phase phase, std::string_view name = {}, std::string_view value = {}) const noexcept;
     void reject_received_message(stream_state& stream);
     void report_unprocessed(stream_state& stream, open_stream_halves open_halves);
     [[nodiscard]] bool publish_received_response_head(stream_state& stream, detail::binary_response_head_decoder& decoder, bool stream_ended);
@@ -543,8 +539,6 @@ public:
     bool own_data_events_;
     bool enable_h3_datagram_;
     http_request_target_policy request_target_policy_;
-    http3_field_observer field_observer_;
-    void* observer_context_;
     std::optional<http3_peer_settings> peer_settings_;
     std::optional<http3_peer_settings> remembered_settings_;
     // nghttp3 copies the vector descriptor but borrows the bytes until deletion.

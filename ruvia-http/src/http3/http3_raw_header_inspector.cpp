@@ -39,8 +39,8 @@ http3_raw_header_inspector::http3_raw_header_inspector(const http3_raw_header_in
     memory_(&memory),
     memory_table_(&memory_table),
     frame_observer_(config.frame_observer_),
-    observer_context_(config.observer_context_),
-    capture_rejected_field_(config.capture_rejected_field_) {}
+    field_observer_(config.field_observer_),
+    observer_context_(config.observer_context_) {}
 
 nghttp3_qpack_decoder* http3_raw_header_inspector::ensure_decoder() {
     if (!decoder_) {
@@ -97,24 +97,57 @@ void http3_raw_header_inspector::observe_frame(std::int64_t stream_id, std::uint
     }
 }
 
-void http3_raw_header_inspector::check_raw_qpack_field(bidi_stream_state& stream, std::string_view name, std::string_view value) {
-    if (stream.phase_ == section_phase::head && role_ == http_connection_role::client && name == ":status" && value.size() == 3 && value.front() == '1') {
-        stream.phase_ = section_phase::head_1xx;
+void http3_raw_header_inspector::observe_field(bidi_stream_state& stream, http3_field_observation_phase phase, std::string_view name, std::string_view value) const noexcept {
+    if (field_observer_ == nullptr) {
+        return;
+    }
+    http3_field_metadata field{
+        .stream_id_ = static_cast<http_stream_id>(stream.id_),
+        .section_ = stream.phase_ == section_phase::trailers ? http3_field_section_kind::trailer : http3_field_section_kind::header,
+        .field_index_ = stream.field_count_,
+        .phase_ = http3_field_observation_phase::begin,
+    };
+    if (stream.field_count_ == 0) {
+        field_observer_(observer_context_, field);
+    }
+    field.phase_ = phase;
+    field.name_ = name;
+    field.value_ = value;
+    field_observer_(observer_context_, field);
+    stream.field_count_ = phase == http3_field_observation_phase::end ? 0 : stream.field_count_ + 1;
+}
+
+void http3_raw_header_inspector::check_raw_qpack_field(bidi_stream_state& stream, std::string_view name, rcbuf_owner value_buffer) noexcept {
+    const auto value = rcbuf_view(value_buffer.get());
+    observe_field(stream, http3_field_observation_phase::field, name, value);
+    if (!stream.field_size_.add(name, value)) {
+        record_protocol_error(NGHTTP3_ERR_H3_EXCESSIVE_LOAD);
+        return;
     }
     if (stream.rejected_) {
         return;
     }
-    // Catch every RFC 9114 §4.2 / RFC 9110 §5.5 malformed header that nghttp3's
-    // internal nghttp3_http_on_header silently strips via NGHTTP3_ERR_REMOVE_HTTP_HEADER.
+    if (stream.phase_ == section_phase::head) {
+        if (role_ == http_connection_role::client && name == ":status" && value.size() == 3 && value.front() == '1') {
+            stream.phase_ = section_phase::head_1xx;
+        } else if (role_ == http_connection_role::server && name == ":method" && value == "CONNECT") {
+            stream.phase_ = section_phase::connect_head;
+        }
+    }
+    // CONNECT has no request content (RFC 9110 §9.3.6). nghttp3 can
+    // suppress Content-Length entirely, including malformed declarations.
+    if (stream.phase_ == section_phase::connect_head && name == "content-length") {
+        if (stream.connect_length_ || value.empty() || value.find_first_not_of('0') != std::string_view::npos) {
+            stream.rejected_ = true;
+        } else {
+            stream.connect_length_ = std::move(value_buffer);
+        }
+        return;
+    }
     const bool malformed_name = name.empty() || (name.front() != ':' && parse_binary_field_name(name) == nullptr);
     const bool malformed_value = !is_valid_http_header_value(value);
     const bool malformed_host = stream.phase_ != section_phase::trailers && role_ == http_connection_role::server && name == "host" && !is_valid_host_header(value);
-    if (malformed_name || malformed_value || malformed_host) {
-        stream.rejected_ = true;
-        if (capture_rejected_field_ && !stream.rejected_field_) {
-            stream.rejected_field_.emplace(std::string(name), std::string(value));
-        }
-    }
+    stream.rejected_ = malformed_name || malformed_value || malformed_host;
 }
 
 bool http3_raw_header_inspector::decode_qpack_span(bidi_stream_state& stream, std::span<const std::byte> input, bool fin, std::size_t& consumed) {
@@ -147,30 +180,29 @@ bool http3_raw_header_inspector::decode_qpack_span(bidi_stream_state& stream, st
         offset += static_cast<std::size_t>(nread);
         consumed = offset;
         if ((flags & NGHTTP3_QPACK_DECODE_FLAG_EMIT) != 0) {
-            struct rcbuf_guard final {
-                nghttp3_rcbuf* name_;
-                nghttp3_rcbuf* value_;
-                ~rcbuf_guard() {
-                    nghttp3_rcbuf_decref(name_);
-                    nghttp3_rcbuf_decref(value_);
-                }
-            } guard{nv.name, nv.value};
-            check_raw_qpack_field(stream, rcbuf_view(nv.name), rcbuf_view(nv.value));
+            const rcbuf_owner name(nv.name);
+            check_raw_qpack_field(stream, rcbuf_view(name.get()), rcbuf_owner(nv.value));
+            if (protocol_error_ < 0) {
+                return false;
+            }
         }
         if ((flags & NGHTTP3_QPACK_DECODE_FLAG_BLOCKED) != 0) {
             return true;
         }
         if ((flags & NGHTTP3_QPACK_DECODE_FLAG_FINAL) != 0) {
+            observe_field(stream, http3_field_observation_phase::end);
+            // The scanner can finish several sections before the first HTTP
+            // callback. A malformed trailer must not reject a preceding head.
+            if (!stream.rejected_) {
+                ++stream.accepted_sections_;
+            }
+            stream.field_size_ = binary_field_section_size(max_field_section_size_);
             nghttp3_qpack_stream_context_reset(stream.qpack_sctx_.get());
             // The shadow decoder has no outbound QPACK decoder stream; drain its
             // internal Section Ack buffer so long-lived dynamic-table connections
             // never hit NGHTTP3_ERR_QPACK_FATAL on dbuf overflow.
             discard_decoder_stream();
-            if (stream.phase_ == section_phase::head) {
-                stream.phase_ = section_phase::trailers;
-            } else if (stream.phase_ == section_phase::head_1xx) {
-                stream.phase_ = section_phase::head;
-            }
+            stream.phase_ = stream.phase_ == section_phase::head_1xx ? section_phase::head : section_phase::trailers;
             return false;
         }
         if (nread == 0) {
@@ -191,17 +223,18 @@ void http3_raw_header_inspector::inspect_qpack_headers(bidi_stream_state& stream
 
     const auto max_blocked_bytes = (std::max)(max_field_section_size_, std::uint64_t{65536}) * 2;
     if (stream.blocked_) {
-        if (stream.blocked_offset_ != 0) {
-            stream.blocked_headers_.erase(0, stream.blocked_offset_);
-            stream.blocked_offset_ = 0;
-        }
-        if (bytes.size() > max_blocked_bytes - stream.blocked_headers_.size()) {
+        const auto available = max_blocked_bytes - stream.blocked_headers_.size() - stream.blocked_boundaries_.size() * sizeof(std::size_t);
+        const auto boundary_bytes = stream.blocked_fin_ ? sizeof(std::size_t) : 0;
+        if (boundary_bytes > available || bytes.size() > available - boundary_bytes) {
             stream.rejected_ = true;
             clear_blocked(stream);
             return;
         }
+        if (stream.blocked_fin_) {
+            stream.blocked_boundaries_.push_back(stream.blocked_headers_.size());
+        }
         stream.blocked_headers_.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-        stream.blocked_fin_ = stream.blocked_fin_ || frame_ended;
+        stream.blocked_fin_ = frame_ended;
         return;
     }
 
@@ -215,7 +248,6 @@ void http3_raw_header_inspector::inspect_qpack_headers(bidi_stream_state& stream
         }
         stream.blocked_headers_.assign(reinterpret_cast<const char*>(suffix.data()), suffix.size());
         blocked_streams_.push_back(static_cast<http_stream_id>(stream.id_));
-        stream.blocked_offset_ = 0;
         stream.blocked_ = true;
         stream.blocked_fin_ = frame_ended;
     }
@@ -232,17 +264,33 @@ void http3_raw_header_inspector::drain_blocked_streams() {
         if (stream == nullptr || !stream->blocked_ || stream->read_aborted_) {
             continue;
         }
-        const std::string_view remaining(stream->blocked_headers_.data() + stream->blocked_offset_, stream->blocked_headers_.size() - stream->blocked_offset_);
-        std::size_t consumed = 0;
-        const bool still_blocked = decode_qpack_span(*stream, as_bytes(remaining), stream->blocked_fin_, consumed);
-        if (still_blocked) {
-            stream->blocked_offset_ += consumed;
-            blocked_streams_[write_index++] = public_id;
-        } else {
-            stream->blocked_ = false;
-            stream->blocked_fin_ = false;
-            stream->blocked_offset_ = 0;
-            stream->blocked_headers_.clear();
+        auto& boundaries = stream->blocked_boundaries_;
+        const std::string_view pending(stream->blocked_headers_);
+        std::size_t offset = 0;
+        for (std::size_t section = 0;; ++section) {
+            const bool last = section == boundaries.size();
+            const auto end = last ? pending.size() : boundaries[section];
+            std::size_t consumed = 0;
+            if (decode_qpack_span(*stream, as_bytes(pending.substr(offset, end - offset)), !last || stream->blocked_fin_, consumed)) {
+                offset += consumed;
+                if (offset != 0) {
+                    stream->blocked_headers_.erase(0, offset);
+                    boundaries.erase(boundaries.begin(), boundaries.begin() + static_cast<std::ptrdiff_t>(section));
+                    for (auto& boundary : boundaries) {
+                        boundary -= offset;
+                    }
+                }
+                blocked_streams_[write_index++] = public_id;
+                break;
+            }
+            if (last || protocol_error_ < 0) {
+                stream->blocked_ = false;
+                stream->blocked_fin_ = false;
+                boundaries.clear();
+                stream->blocked_headers_.clear();
+                break;
+            }
+            offset = end;
         }
     }
     blocked_streams_.resize(write_index);
@@ -253,7 +301,7 @@ void http3_raw_header_inspector::clear_blocked(bidi_stream_state& stream) noexce
         std::erase(blocked_streams_, static_cast<http_stream_id>(stream.id_));
     }
     stream.blocked_fin_ = false;
-    stream.blocked_offset_ = 0;
+    stream.blocked_boundaries_.clear();
     stream.blocked_headers_.clear();
 }
 
@@ -383,7 +431,7 @@ int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span
         return protocol_error_;
     }
     if (stream == nullptr) {
-        stream = bidi_streams_.try_emplace(stream_id, stream_id).first;
+        stream = bidi_streams_.try_emplace(stream_id, stream_id, max_field_section_size_).first;
     }
     if (read_aborted) {
         stream->read_aborted_ = true;
@@ -405,6 +453,7 @@ int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span
 void http3_raw_header_inspector::abort_stream_read(std::int64_t stream_id) noexcept {
     if (auto* stream = bidi_streams_.find(stream_id)) {
         stream->read_aborted_ = true;
+        stream->connect_length_.reset();
         clear_blocked(*stream);
     }
 }
@@ -430,15 +479,16 @@ void http3_raw_header_inspector::erase_bidirectional(std::int64_t stream_id) noe
     });
 }
 
-http3_raw_header_inspector::rejection_report http3_raw_header_inspector::consume_rejection(std::int64_t stream_id) noexcept {
+http3_raw_header_inspector::section_report http3_raw_header_inspector::take_section(std::int64_t stream_id) noexcept {
     auto* stream = bidi_streams_.find(stream_id);
-    if (stream == nullptr || !stream->rejected_) {
+    if (stream == nullptr) {
         return {};
     }
-    return {
-        .rejected_ = true,
-        .observed_field_ = std::exchange(stream->rejected_field_, std::nullopt),
-    };
+    const bool rejected = stream->accepted_sections_ == 0 && stream->rejected_;
+    if (stream->accepted_sections_ != 0) {
+        --stream->accepted_sections_;
+    }
+    return {.rejected_ = rejected, .connect_length_ = std::move(stream->connect_length_)};
 }
 
 }  // namespace ruvia::detail

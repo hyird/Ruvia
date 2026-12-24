@@ -41,28 +41,6 @@ namespace {
 
 }  // namespace
 
-void http3_connection::impl::observe_field(stream_state& stream, http3_field_observation_phase phase, std::string_view name, std::string_view value) const noexcept {
-    if (field_observer_ == nullptr || !stream.decoding_section_) {
-        return;
-    }
-    if (phase == http3_field_observation_phase::begin) {
-        stream.building_field_count_ = 0;
-    }
-    const auto index = stream.building_field_count_;
-    if (phase == http3_field_observation_phase::field) {
-        ++stream.building_field_count_;
-    }
-    field_observer_(observer_context_,
-        http3_field_metadata{
-            .stream_id_ = static_cast<http_stream_id>(stream.id_),
-            .section_ = *stream.decoding_section_,
-            .field_index_ = index,
-            .phase_ = phase,
-            .name_ = name,
-            .value_ = value,
-        });
-}
-
 void http3_connection::impl::reject_received_message(stream_state& stream) {
     if (stream.read_aborted()) {
         return;
@@ -200,9 +178,7 @@ int http3_connection::impl::begin_section(std::int64_t stream_id, stream_state* 
         if (stream->decoding_section_) {
             throw std::logic_error("overlapping nghttp3 header callbacks");
         }
-        stream->building_header_size_ = detail::binary_field_section_size(max_field_section_size_);
         stream->decoding_section_ = kind;
-        observe_field(*stream, http3_field_observation_phase::begin);
         if (stream->read_aborted()) {
             return;
         }
@@ -235,19 +211,11 @@ int http3_connection::impl::recv_header_callback(nghttp3_conn*, std::int64_t str
         self.callback_error_.record(std::make_exception_ptr(std::logic_error("nghttp3 header callback without section")));
         return NGHTTP3_ERR_CALLBACK_FAILURE;
     }
-    const auto name_view = rcbuf_view(name);
-    const auto value_view = rcbuf_view(value);
-    self.observe_field(*stream, http3_field_observation_phase::field, name_view, value_view);
-    if (!stream->building_header_size_.add(name_view, value_view)) {
-        self.connection_error_ = http3_error_code::excessive_load;
-        self.progress_.mark_wake_all();
-        return NGHTTP3_ERR_CALLBACK_FAILURE;
-    }
-    // QPACK can still deliver fields for an aborted read. Count and observe
-    // them above, but do not buffer or retain invalid/excessive sections.
     if (stream->read_aborted()) {
         return 0;
     }
+    const auto name_view = rcbuf_view(name);
+    const auto value_view = rcbuf_view(value);
     return callback_guard(self, [&] {
         auto* trailers = std::get_if<trailer_section>(&stream->section_);
         const bool valid = trailers != nullptr
@@ -280,13 +248,10 @@ int http3_connection::impl::end_headers_callback(nghttp3_conn*, std::int64_t str
         if (stream == nullptr || (!stream->read_aborted() && !stream->decoding_section_)) {
             throw std::logic_error("nghttp3 ended unknown field section");
         }
-        if (const auto rejection = self.raw_header_inspector_.consume_rejection(stream_id); rejection.rejected_) {
-            if (rejection.observed_field_) {
-                self.observe_field(*stream, http3_field_observation_phase::field, rejection.observed_field_->first, rejection.observed_field_->second);
-            }
+        const auto raw = self.raw_header_inspector_.take_section(stream_id);
+        if (raw.rejected_) {
             self.reject_received_message(*stream);
         }
-        self.observe_field(*stream, http3_field_observation_phase::end);
         const auto section = std::exchange(stream->decoding_section_, std::nullopt);
         if (stream->read_aborted()) {
             return;
@@ -304,7 +269,11 @@ int http3_connection::impl::end_headers_callback(nghttp3_conn*, std::int64_t str
         }
         auto& decoder = std::get<head_section>(stream->section_).get();
         if (auto* request = std::get_if<detail::binary_request_head_decoder>(&decoder)) {
-            self.finalize_request_head_section(*stream, *request, fin != 0);
+            if (raw.connect_length_ && !request->has_content_length() && !request->accept_header("content-length", rcbuf_view(raw.connect_length_.get()), self.request_target_policy_)) {
+                self.reject_received_message(*stream);
+            } else {
+                self.finalize_request_head_section(*stream, *request, fin != 0);
+            }
         } else if (self.publish_received_response_head(*stream, std::get<detail::binary_response_head_decoder>(decoder), fin != 0)) {
             ++self.received_stream_progress_;
         } else {

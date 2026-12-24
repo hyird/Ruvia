@@ -514,4 +514,8 @@ jobs:
           cmake --build build/ci -j %NUMBER_OF_PROCESSORS%
 
       - name: Test
-        run: ctest --test-dir build/ci --output-on-failure --no-tests=error --build-config $env:BUILD_TYPE
+        shell: cmd
+        run: |
+          call "%VCVARS64%" || exit /b 1
+          set "VCPKG_ROOT=${{ env.VCPKG_ROOT }}"
+          ctest --test-dir build/ci --output-on-failure --no-tests=error --build-config "%BUILD_TYPE%"

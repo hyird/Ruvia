@@ -231,6 +231,9 @@ TEST(Ruvia, http3_request_head_parses_connect_authority_and_validates_semantics)
         {{{":method", "CONNECT"}, {":authority", "user@proxy.test:443"}}, false, false},
         {{{":method", "CONNECT"}, {":authority", "example.test:443"}, {"content-length", "0"}}, false, true},
         {{{":method", "CONNECT"}, {":authority", "example.test:443"}, {"content-length", "5"}}, false, false},
+        {{{":method", "CONNECT"}, {":authority", "example.test:443"}, {"content-length", ""}}, false, false},
+        {{{":method", "CONNECT"}, {":authority", "example.test:443"}, {"content-length", "0x0"}}, false, false},
+        {{{":method", "CONNECT"}, {":authority", "example.test:443"}, {"content-length", "0"}, {"content-length", "0"}}, false, false},
     };
     for (std::size_t i = 0; i < std::size(cases); ++i) {
         EXPECT_EQ(parses(cases[i].fields_, cases[i].fin_), cases[i].ok_) << i;
@@ -248,6 +251,33 @@ TEST(Ruvia, http3_request_head_parses_connect_authority_and_validates_semantics)
         {"content-length", "5"},
     });
     EXPECT_TRUE(rejected(receive_request(ext_peers, extended_nonzero, false), ext_peers.server_));
+}
+
+TEST(Ruvia, http3_connect_preserves_zero_length_and_rejects_fragmented_nonzero_on_its_stream) {
+    http3_observation obs;
+    http3_peers peers({.enable_connect_protocol_ = true, .field_observer_ = &http3_observation::field, .observer_context_ = &obs});
+    const auto bad = wire_headers({{":method", "CONNECT"}, {":authority", "example.test:443"}, {"content-length", "01"}});
+    http3_event_log log;
+    const std::string_view wire(bad);
+    ASSERT_EQ(receive_http3_wire(peers.server_, 0, wire.substr(0, wire.size() - 1), false, peers.timestamp_, log).status_, ruvia::http3_transport_status::accepted);
+    EXPECT_TRUE(peers.server_.header_block_in_progress());
+    ASSERT_EQ(receive_http3_wire(peers.server_, 0, wire.substr(wire.size() - 1), false, peers.timestamp_, log).status_, ruvia::http3_transport_status::accepted);
+    EXPECT_TRUE(has_local_message_error(log, 0));
+    EXPECT_FALSE(log.names_message(0) || peers.server_.header_block_in_progress() || peers.server_.connection_error());
+
+    obs.fields_.clear();
+    const auto fields = std::to_array<http3_wire_field>({{":method", "CONNECT"}, {":protocol", "connect-udp"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/tunnel"}, {"content-length", "00"}, {"capsule-protocol", "?1"}});
+    const auto accepted = receive_request(peers, fields, false, 4);
+    ASSERT_TRUE(accepted.head_);
+    EXPECT_EQ(accepted.head_->declared_content_length(), 0U);
+    const auto request = accepted.head_->build_request();
+    EXPECT_EQ(request.header("content-length"), "00");
+    ASSERT_EQ(obs.fields_.size(), fields.size() + 2);
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        EXPECT_EQ(obs.fields_[i + 1].field_index_, i);
+        EXPECT_EQ(obs.fields_[i + 1].name_, fields[i].name_);
+        EXPECT_EQ(obs.fields_[i + 1].value_, fields[i].value_);
+    }
 }
 
 TEST(Ruvia, http3_server_resets_only_the_stream_of_a_semantically_malformed_request) {

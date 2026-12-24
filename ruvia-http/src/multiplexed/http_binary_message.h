@@ -343,6 +343,9 @@ public:
     [[nodiscard]] http_known_method known_method() const noexcept {
         return event_.known_method_;
     }
+    [[nodiscard]] bool has_content_length() const noexcept {
+        return content_length_.value().has_value();
+    }
     [[nodiscard]] const http_stream_request_head_event& head() const& noexcept RUVIA_LIFETIMEBOUND {
         return event_;
     }
