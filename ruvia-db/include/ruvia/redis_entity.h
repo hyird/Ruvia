@@ -395,8 +395,9 @@ void decode_redis_entity_field(entity_type& entity, redis_value* value, std::str
         if constexpr (field_type::options.nullable_) {
             entity.template set_null<field_type::name>();
             return;
+        } else {
+            throw redis_error(backend_error_code::protocol_error, "required entity field missing from hash");
         }
-        throw redis_error(backend_error_code::protocol_error, "required entity field missing from hash");
     }
     using column_value_type = std::remove_cvref_t<typename field_type::value_type>;
     if constexpr (std::is_same_v<column_value_type, model_string> || std::is_same_v<column_value_type, std::string>) {
