@@ -116,11 +116,8 @@
 | 项 | 契约 |
 | --- | --- |
 | CMake target | `ruvia::http`（静态库 `ruvia-http`，导出名 `http`，`find_package(ruvia REQUIRED COMPONENTS http)`）；PUBLIC 编译定义与选项见 [公开编译定义与选项](README.md#21-cmake-选项与条件编译宏) |
-| 构建开关 | `RUVIA_BUILD_HTTP`（默认 `ON`）。`RUVIA_BUILD_WEB` 要求它开启 |
 | 私有依赖 | zlib（gzip / deflate）、Brotli 编码与解码库、Zstandard；启用 HTTP/2 时另有 nghttp2，启用 HTTP/3 时另有 nghttp3 1.18.0+ 与 ngtcp2 core。第三方 C 库在实现层链接；`http3_quic_connection.h` 只前置声明不透明 `ngtcp2_conn` 与 `ngtcp2_callbacks`。 |
-| `RUVIA_ENABLE_HTTP2`（默认 `ON`） | 编译 nghttp2 会话实现，安装 [`"ruvia/http2_connection.h"`](#api-http2-connection-h)、[`"ruvia/http2_observation.h"`](#api-http2-observation-h) 与 [`"ruvia/http2_push.h"`](#api-http2-push-h) |
-| `RUVIA_ENABLE_HTTP3`（默认 `ON`） | 编译 nghttp3 / ngtcp2 实现，安装 [`"ruvia/http3_connection.h"`](#api-http3-connection-h)、[`"ruvia/http3_observation.h"`](#api-http3-observation-h)、[`"ruvia/http3_quic_connection.h"`](#api-http3-quic-connection-h) 与 [`"ruvia/quic_types.h"`](#api-quic-types-h)（下游无需安装或包含 `<ngtcp2/ngtcp2.h>`）；与 `RUVIA_ENABLE_HTTP2` 相互独立 |
-| 无条件安装 | 其余 73 个公开头，包括 [`"ruvia/http_observation.h"`](#api-http-observation-h)、[`"ruvia/http_response_head_error.h"`](#api-http-response-head-error-h)、[`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)、[`"ruvia/http2_frame.h"`](#api-http2-frame-h)、[`"ruvia/quic_varint.h"`](#api-quic-varint-h)、[`"ruvia/websocket_handshake_common.h"`](#api-websocket-handshake-common-h) 与 [`"ruvia/fixed_string.h"`](#api-fixed-string-h)（声明式模型、JSON/Form、Schema 与校验原语归属 [`ruvia-web`](ruvia-web.md#web-headers)） |
+| 可选会话 | HTTP/2、HTTP/3 独立启用；逐头安装条件见[公开头索引](#3-公开头索引) |
 
 关闭某个协议开关时，其源码不参与编译、其连接头不安装、对应第三方库不进入依赖闭包。下游代码可用 `#if defined(RUVIA_ENABLE_HTTP2)` / `#if defined(RUVIA_ENABLE_HTTP3)` 判断安装内容；`ruviaConfig.cmake` 同时导出同名 CMake 变量。完整安装与 vcpkg 特性选择见 [README](README.md)。
 
@@ -203,7 +200,7 @@ if (step.holds<ruvia::decode_need_input>()) {
 
 ## 3. 公开头索引
 
-共 80 个安装头：无条件 73 个，`RUVIA_ENABLE_HTTP2` 3 个，`RUVIA_ENABLE_HTTP3` 4 个。所有头文件均以 `"ruvia/<文件名>"` 包含。
+以 `"ruvia/<文件名>"` 包含。实际安装集合由 [`ruvia-http/src/sources.cmake`](../ruvia-http/src/sources.cmake) 的 `PUBLIC_HEADERS` 决定。
 
 | 章节 | 头文件 | 安装条件 | 领域 |
 | --- | --- | --- | --- |

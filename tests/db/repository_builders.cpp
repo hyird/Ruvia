@@ -121,14 +121,19 @@ template <typename r, typename e>
 concept rows_rvalue_push = requires(r x, e v) { std::move(x).push_back(std::move(v)); };
 template <typename c>
 concept cache_const_clear = requires(const c& x) { x.clear(); };
+template <typename ex, typename p, typename sql = std::string_view>
+concept cmd_query = requires(ex& e, const sql& s, p v) { e.query(s, v); };
+template <typename ex, typename p, typename sql = std::string_view>
+concept cmd_exec = requires(ex& e, const sql& s, p v) { e.execute(s, v); };
 template <typename ex, typename p>
-concept cmd_query = requires(const ex& e, std::string_view s, p v) { e.query(s, v); };
-template <typename ex, typename p>
-concept cmd_exec = requires(const ex& e, std::string_view s, p v) { e.execute(s, v); };
+concept cmd_stream = requires(ex& e, std::string_view s, p v) { e.query_stream(s, v); };
 static_assert(!rows_rvalue_reserve<entity_rows<entity_type>> && !rows_rvalue_push<entity_rows<entity_type>, entity_type>);
 static_assert(cache_const_clear<db_query_result_cache>);
-static_assert(cmd_query<db_command_set<db_executor>, std::span<const db_value>>);
-static_assert(!cmd_query<db_command_set<db_executor>, std::initializer_list<db_value>> && !cmd_exec<db_command_set<db_executor>, std::initializer_list<db_value>>);
+static_assert(cmd_query<const db_command_set<db_executor>, std::span<const db_value>>);
+static_assert(!cmd_query<const db_command_set<db_executor>, std::initializer_list<db_value>> && !cmd_exec<const db_command_set<db_executor>, std::initializer_list<db_value>>);
+static_assert(!cmd_query<db_executor, db_statement_policy> && !cmd_exec<db_executor, db_statement_policy> && !cmd_stream<db_executor, db_statement_policy>);
+static_assert(!cmd_query<db_cached_executor, db_statement_policy, db_query> && !cmd_exec<db_transaction, db_statement_policy, db_query>);
+static_assert(cmd_query<db_pipeline, db_statement_policy> && cmd_exec<db_pipeline, db_statement_policy, db_query>);
 
 using field_ref = db_field_reference<entity_type, "id">;
 static_assert(std::default_initializable<field_ref> && std::constructible_from<field_ref, borrowed_text> && !std::convertible_to<borrowed_text, field_ref>);
@@ -666,13 +671,15 @@ TEST(Ruvia, db_repository_pg_shared_runner_policy_and_templated_relations) {
         });
 
         const auto p_repo = exec.repository<parent>();
-        const auto first = co_await p_repo.find_first<"children">();
+        auto parents = p_repo.query_builder();
+        parents.with(parent::relation<"children">());
+        const auto first = co_await parents.get_first();
         EXPECT_TRUE(first && first->get<"id">() == 7 && first->get<"children">().size() == 2U);
-        const auto [rows, total] = co_await p_repo.find_and_count<"children">();
+        const auto [rows, total] = co_await parents.get_many_and_count();
         EXPECT_TRUE(total == 1U && rows.size() == 1U && rows[0].get<"children">().size() == 1U);
         (void)co_await p_repo.truncate();
     });
-    // 1 shared + 6 pooled one-shot + BEGIN + 1 tx shared prepare + 0 reused tx_opts + 6 tx one-shot + COMMIT + 6 templated/truncate = 22 parses.
+    // 1 shared + 6 pooled one-shot + BEGIN + 1 tx shared prepare + 0 reused tx_opts + 6 tx one-shot + COMMIT + 6 preload/truncate = 22 parses.
     EXPECT_EQ(peer.postgres_parses().size(), 22U);
 }
 #endif

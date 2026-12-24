@@ -287,15 +287,10 @@ application& application::set_workers(application_worker_config config) & {
 application& application::set_server_config(server_config config) & {
     require_stopped("cannot change server config while app is running");
     detail::http_server_options validated;
-    validated.set_server(config);
-    std::optional<server_config> retired_server;
-    std::optional<http_cors_policy> retired_cors;
-    return detail::mutate_stopped_app(*this, *state_, "cannot change server config while app is running", [&validated, &retired_server, &retired_cors](detail::application_config& configuration) {
-        retired_server.emplace();
-        std::swap(*retired_server, configuration.options_.server_);
+    validated.set_server(std::move(config));
+    // Both old values retire with validated, after the app mutex is released.
+    return detail::mutate_stopped_app(*this, *state_, "cannot change server config while app is running", [&validated](detail::application_config& configuration) {
         std::swap(configuration.options_.server_, validated.server_);
-        configuration.options_.compression_ = validated.compression_;
-        retired_cors.swap(configuration.options_.cors_);
         configuration.options_.cors_.swap(validated.cors_);
     });
 }

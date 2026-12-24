@@ -119,21 +119,14 @@ connection_info detail::context_services::resolve_connection_info(
 
 namespace detail {
 
-upgraded_context& require_route_websocket_context(context& context_value) {
-    return context_access::services(context_value).response_output().session<websocket>().upgraded();
+template <typename session_type>
+std::pair<upgraded_context&, session_type&> require_route_upgrade(context& context_value) {
+    auto& binding = context_access::services(context_value).response_output().session<session_type>();
+    return {binding.upgraded(), binding.session()};
 }
 
-websocket& require_route_websocket(context& context_value) {
-    return context_access::services(context_value).response_output().session<websocket>().session();
-}
-
-upgraded_context& require_route_tunnel_context(context& context_value) {
-    return context_access::services(context_value).response_output().session<http_tunnel>().upgraded();
-}
-
-http_tunnel& require_route_tunnel(context& context_value) {
-    return context_access::services(context_value).response_output().session<http_tunnel>().session();
-}
+template std::pair<upgraded_context&, websocket&> require_route_upgrade<websocket>(context&);
+template std::pair<upgraded_context&, http_tunnel&> require_route_upgrade<http_tunnel>(context&);
 
 }  // namespace detail
 

@@ -765,7 +765,7 @@ task<http1_session_request_completion> dispatch_http_response_stream_route(http1
     const stop_group request_stop{d.base_route_services_.stop_token(), peer_stop.token()};
     const auto request_stop_token = request_stop.token();
     d.base_route_services_.io().bind_stop_token(request_stop_token);
-    response_stream_sink response_sink(d.stream_, *d.options_.codecs_, response_head, d.scanner_entry_, d.base_route_services_.worker(), d.cors_, stream_plan, plan_http1_response_stream(d.parsed_, close_policy, http1_request_body_consumption::complete), body_state.reader(), d.response_coding_, d.options_.compression_ ? &*d.options_.compression_ : nullptr, peer_stop, d.request_pipelined_);
+    response_stream_sink response_sink(d.stream_, *d.options_.codecs_, response_head, d.scanner_entry_, d.base_route_services_.worker(), d.cors_, stream_plan, plan_http1_response_stream(d.parsed_, close_policy, http1_request_body_consumption::complete), body_state.reader(), d.response_coding_, d.options_.compression(), peer_stop, d.request_pipelined_);
 
     // The handler stays in the session's idle deadman phase; the sink times
     // its own writes.
@@ -794,9 +794,9 @@ task<http1_session_request_completion> dispatch_http_response_stream_route(http1
             co_await response_sink.join_peer_monitor();
         } catch (...) {
             const auto monitor_failure = std::current_exception();
-            const auto* reported_failure = dispatched ? dispatched->failed_after_commit() : nullptr;
+            const auto* reported_failure = dispatched ? std::get_if<response_stream_failed_after_commit>(&*dispatched) : nullptr;
             if (escaped_failure != nullptr || reported_failure != nullptr) {
-                const auto prior_failure = escaped_failure != nullptr ? escaped_failure : reported_failure->exception();
+                const auto prior_failure = escaped_failure != nullptr ? escaped_failure : reported_failure->exception_;
                 if (monitor_failure != prior_failure) {
                     d.options_.connection_failure_.invoke(d.base_route_services_.remote_address(), monitor_failure);
                 }
@@ -817,36 +817,36 @@ task<http1_session_request_completion> dispatch_http_response_stream_route(http1
             }
             co_return co_await complete_failed_http_route(d.scanner_entry_, escaped_failure, d.parsed_, d.routes_, d.base_route_services_, d.response_);
         }
-        dispatched.emplace(response_stream_dispatch_result::make_failed_after_commit(committed_response_stream_status(response_sink), escaped_failure));
+        dispatched.emplace(response_stream_failed_after_commit{committed_response_stream_status(response_sink), std::move(escaped_failure)});
     }
     auto& result_value = *dispatched;
 
-    if (const auto* failed = result_value.failed_after_commit()) {
+    if (const auto* failed = std::get_if<response_stream_failed_after_commit>(&result_value)) {
         if (auto* lifecycle = d.base_route_services_.connection_lifecycle_value()) {
-            lifecycle->note_exception(failed->exception());
+            lifecycle->note_exception(failed->exception_);
         }
-        d.options_.connection_failure_.invoke(d.base_route_services_.remote_address(), failed->exception());
-        co_return http1_session_request_completion::make_truncated_stream(response_sink.connection_plan(), failed->status());
+        d.options_.connection_failure_.invoke(d.base_route_services_.remote_address(), failed->exception_);
+        co_return http1_session_request_completion::make_truncated_stream(response_sink.connection_plan(), failed->status_);
     }
     // The cancelled read can deliver a peer end after dispatch already
     // returned. Classify only after joining, when its final result is known.
-    if (result_value.aborted_before_commit() != nullptr || result_value.aborted_after_commit() != nullptr || response_sink.peer_aborted()) {
+    if (std::holds_alternative<response_stream_aborted_before_commit>(result_value) || std::holds_alternative<response_stream_aborted_after_commit>(result_value) || response_sink.peer_aborted()) {
         if (!response_sink.committed()) {
             throw inbound_transport_error(asio::error::eof, "HTTP response stream aborted before commit");
         }
         co_return http1_session_request_completion::make_truncated_stream(response_sink.connection_plan(), committed_response_stream_status(response_sink));
     }
 
-    if (auto* recovered = result_value.recovered_failure()) {
+    if (auto* recovered = std::get_if<response_stream_recovered_failure>(&result_value)) {
         d.base_route_services_.set_connection_close_reason(connection_close_reason::handler_error);
-        d.response_ = std::move(*recovered).take_response();
+        d.response_ = std::move(recovered->response_);
         d.scanner_entry_.touch();
         co_return close_with_framework_response(d.response_, stream_plan.request_connection_plan());
     }
     auto& body_reader_value = body_state.reader();
     body_reader_value.consume_buffered_body();
-    if (auto* route_response = result_value.route_response()) {
-        d.response_ = std::move(*route_response).take_response();
+    if (auto* route_response = std::get_if<response_stream_route_response>(&result_value)) {
+        d.response_ = std::move(route_response->response_);
         d.scanner_entry_.touch();
         co_return complete_successful_http_body_route(d.scanner_entry_, d.response_, d.parsed_.connection_plan(), d.request_sequence_, body_reader_value.consumption(), [&] {
             return body_reader_value.take_pipeline(request_bytes.size(), response_sink.take_monitored_pipeline());
@@ -854,7 +854,7 @@ task<http1_session_request_completion> dispatch_http_response_stream_route(http1
     }
 
     // Only the completed committed alternative remains.
-    const auto committed_status = result_value.committed_status();
+    const auto committed_status = std::get<response_stream_completed>(result_value).status_;
 
     auto connection_plan = response_sink.connection_plan();
     d.request_sequence_.complete_committed_response(connection_plan);
@@ -865,15 +865,15 @@ task<http1_session_request_completion> dispatch_http_response_stream_route(http1
         connection_plan = connection_plan.require_close();
     }
     if (connection_plan.close_policy() != http1_close_policy::allow_reuse) {
-        co_return http1_session_request_completion::make_committed_stream(connection_plan, *committed_status, head_bytes);
+        co_return http1_session_request_completion::make_committed_stream(connection_plan, committed_status, head_bytes);
     }
     // What followed the body is the next request, in the read buffer or in
     // the reader's own over-read.
     auto pipeline = body_reader_value.take_pipeline(request_bytes.size(), response_sink.take_monitored_pipeline());
     if (pipeline.owned_input_) {
-        co_return http1_session_request_completion::make_committed_stream_pipeline_restore(connection_plan, *committed_status, std::move(*pipeline.owned_input_));
+        co_return http1_session_request_completion::make_committed_stream_pipeline_restore(connection_plan, committed_status, std::move(*pipeline.owned_input_));
     }
-    co_return http1_session_request_completion::make_committed_stream(connection_plan, *committed_status, pipeline.consumed_bytes_);
+    co_return http1_session_request_completion::make_committed_stream(connection_plan, committed_status, pipeline.consumed_bytes_);
 }
 
 task<std::error_code> write_http1_upgrade_response_head(server_byte_stream& stream, const http_request_expectations& expectations, http_status_code status, std::string_view head, connection_scanner::entry& scanner_entry) {

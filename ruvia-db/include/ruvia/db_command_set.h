@@ -5,7 +5,6 @@
 #include <concepts>
 #include <cstdint>
 #include <initializer_list>
-#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -13,6 +12,7 @@
 #include <utility>
 #include <variant>
 
+#include "ruvia/capability_scope.h"
 #include "ruvia/db_config.h"
 #include "ruvia/db_result.h"
 #include "ruvia/db_sql_literal.h"
@@ -22,7 +22,7 @@
 
 namespace ruvia {
 
-class capability_scope;
+class db_cached_executor;
 class db_executor;
 class db_transaction;
 class db_transaction_operations;
@@ -30,6 +30,20 @@ class db_statement_runner;
 class db_query;
 
 namespace detail {
+struct db_cache_policy;
+
+// Resolved synchronously, consumed before the public entry returns. A mapper
+// or preload may replace the source task; only the outermost task is attached.
+template <typename result_type>
+struct db_pending_read final {
+    capability_scope& scope_;
+    task<result_type> source_;
+
+    [[nodiscard]] task<result_type> attach() && {
+        return scope_.attach(std::move(source_));
+    }
+};
+
 struct mariadb_driver;
 struct postgresql_driver;
 template <typename driver_type>
@@ -85,33 +99,25 @@ public:
     }
 
     // Compiles and owns SQL and bound values before returning the cold task.
-    RUVIA_DETAIL_DB_CMD((task<db_rows>), query, (const db_query& query, std::optional<db_statement_policy> policy = std::nullopt), return query_compiled(surface(), query, policy);)
-    RUVIA_DETAIL_DB_CMD((task<db_exec_result>), execute, (const db_query& query, std::optional<db_statement_policy> policy = std::nullopt), return execute_query(surface(), query, policy);)
+    RUVIA_DETAIL_DB_CMD((task<db_rows>), query, (const db_query& query), return query_compiled(surface(), query).attach();)
+    RUVIA_DETAIL_DB_CMD((task<db_exec_result>), execute, (const db_query& query), return execute_query(surface(), query);)
     // The count statement returns one non-NULL uint64-compatible "count" column.
     // Both statements share the operation deadline and transaction lease.
-    RUVIA_DETAIL_DB_CMD((task<std::pair<db_rows, std::uint64_t>>), query_and_count, (const db_query& query, const db_query& count), return query_and_count_compiled(surface(), query, count);)
+    RUVIA_DETAIL_DB_CMD((task<std::pair<db_rows, std::uint64_t>>), query_and_count, (const db_query& query, const db_query& count), return query_and_count_compiled(surface(), query, count).attach();)
 
-    RUVIA_DETAIL_DB_CMD((task<db_rows>), query, (std::string_view sql, std::span<const db_value> params = {}), return query_statement(surface(), sql, params, surface().statement_policy_);)
-    RUVIA_DETAIL_DB_CMD((task<db_rows>), query, (std::string_view sql, db_statement_policy policy, std::span<const db_value> params = {}), return query_statement(surface(), sql, params, policy);)
+    RUVIA_DETAIL_DB_CMD((task<db_rows>), query, (std::string_view sql, std::span<const db_value> params = {}), return query_statement(surface(), sql, params);)
     task<db_rows> query(std::string_view sql, std::initializer_list<db_value> params) const& = delete;
     task<db_rows> query(std::string_view sql, std::initializer_list<db_value> params) & = delete;
-    task<db_rows> query(std::string_view sql, db_statement_policy policy, std::initializer_list<db_value> params) const& = delete;
-    task<db_rows> query(std::string_view sql, db_statement_policy policy, std::initializer_list<db_value> params) & = delete;
 
-    RUVIA_DETAIL_DB_CMD((task<db_exec_result>), execute, (std::string_view sql, std::span<const db_value> params = {}), return execute_statement(surface(), sql, params, surface().statement_policy_);)
-    RUVIA_DETAIL_DB_CMD((task<db_exec_result>), execute, (std::string_view sql, db_statement_policy policy, std::span<const db_value> params = {}), return execute_statement(surface(), sql, params, policy);)
+    RUVIA_DETAIL_DB_CMD((task<db_exec_result>), execute, (std::string_view sql, std::span<const db_value> params = {}), return execute_statement(surface(), sql, params);)
     task<db_exec_result> execute(std::string_view sql, std::initializer_list<db_value> params) const& = delete;
     task<db_exec_result> execute(std::string_view sql, std::initializer_list<db_value> params) & = delete;
-    task<db_exec_result> execute(std::string_view sql, db_statement_policy policy, std::initializer_list<db_value> params) const& = delete;
-    task<db_exec_result> execute(std::string_view sql, db_statement_policy policy, std::initializer_list<db_value> params) & = delete;
 
     // Bound parameters as ordinary arguments: query(sql, id, name). A caller
     // that already holds a contiguous parameter sequence passes it as a span
     // instead; a span cannot construct a db_value, so it never reaches here.
-    RUVIA_DETAIL_DB_CMD_T((typename... params_type), (db_parameter_pack<params_type...>), (task<db_rows>), query, (std::string_view sql, params_type&&... params), db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...}; return query_statement(surface(), sql, std::span<db_value>(values), surface().statement_policy_);)
-    RUVIA_DETAIL_DB_CMD_T((typename... params_type), (db_parameter_pack<params_type...>), (task<db_rows>), query, (std::string_view sql, db_statement_policy policy, params_type&&... params), db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...}; return query_statement(surface(), sql, std::span<db_value>(values), policy);)
-    RUVIA_DETAIL_DB_CMD_T((typename... params_type), (db_parameter_pack<params_type...>), (task<db_exec_result>), execute, (std::string_view sql, params_type&&... params), db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...}; return execute_statement(surface(), sql, std::span<db_value>(values), surface().statement_policy_);)
-    RUVIA_DETAIL_DB_CMD_T((typename... params_type), (db_parameter_pack<params_type...>), (task<db_exec_result>), execute, (std::string_view sql, db_statement_policy policy, params_type&&... params), db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...}; return execute_statement(surface(), sql, std::span<db_value>(values), policy);)
+    RUVIA_DETAIL_DB_CMD_T((typename... params_type), (db_parameter_pack<params_type...>), (task<db_rows>), query, (std::string_view sql, params_type&&... params), db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...}; return query_statement(surface(), sql, std::span<db_value>(values));)
+    RUVIA_DETAIL_DB_CMD_T((typename... params_type), (db_parameter_pack<params_type...>), (task<db_exec_result>), execute, (std::string_view sql, params_type&&... params), db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...}; return execute_statement(surface(), sql, std::span<db_value>(values));)
 
     // SQL literal checked at compile time: query<"SELECT ... WHERE id = ?">(id).
     // The placeholder count must equal the argument count. With the default
@@ -133,6 +139,7 @@ protected:
     ~db_command_set() = default;
 
 private:
+    friend class db_cached_executor;
     friend class db_statement_runner;
 
     // A command resolves its target once. Only option views need to lock a weak
@@ -148,19 +155,18 @@ private:
     {
         return static_cast<surface_reference>(*this);
     }
-    template <typename fn_type>
-    static decltype(auto) dispatch(surface_reference receiver, fn_type&& fn);
+    template <typename fn_type, typename... cache_args>
+    static decltype(auto) dispatch(surface_reference receiver, fn_type&& fn, const cache_args&... cache);
     [[nodiscard]] static db_driver query_driver(surface_reference receiver);
-    [[nodiscard]] static capability_scope& scope(surface_reference receiver);
     [[nodiscard]] static task<db_exec_result> execute_prepared(surface_reference receiver, std::string sql);
-    [[nodiscard]] static task<db_rows> query_compiled(surface_reference receiver, const db_query& query, std::optional<db_statement_policy> policy, bool attach = true);
-    [[nodiscard]] static task<std::pair<db_rows, std::uint64_t>> query_and_count_compiled(surface_reference receiver, const db_query& query, const db_query& count, bool attach = true);
-    [[nodiscard]] static task<db_rows> query_statement(surface_reference receiver, std::string_view sql, std::span<const db_value> params, db_statement_policy policy);
-    [[nodiscard]] static task<db_rows> query_statement(surface_reference receiver, std::string_view sql, std::span<db_value> params, db_statement_policy policy);
-    [[nodiscard]] static task<db_exec_result> execute_statement(surface_reference receiver, std::string_view sql, std::span<const db_value> params, db_statement_policy policy);
-    [[nodiscard]] static task<db_exec_result> execute_statement(surface_reference receiver, std::string_view sql, std::span<db_value> params, db_statement_policy policy);
+    [[nodiscard]] static detail::db_pending_read<db_rows> query_compiled(surface_reference receiver, const db_query& query, const detail::db_cache_policy* cache = nullptr, detail::db_cache_shape shape = detail::db_cache_shape::rows);
+    [[nodiscard]] static detail::db_pending_read<std::pair<db_rows, std::uint64_t>> query_and_count_compiled(surface_reference receiver, const db_query& query, const db_query& count, const detail::db_cache_policy* cache = nullptr);
+    [[nodiscard]] static task<db_rows> query_statement(surface_reference receiver, std::string_view sql, std::span<const db_value> params);
+    [[nodiscard]] static task<db_rows> query_statement(surface_reference receiver, std::string_view sql, std::span<db_value> params);
+    [[nodiscard]] static task<db_exec_result> execute_statement(surface_reference receiver, std::string_view sql, std::span<const db_value> params);
+    [[nodiscard]] static task<db_exec_result> execute_statement(surface_reference receiver, std::string_view sql, std::span<db_value> params);
     // Compiled db_query that returns no rows.
-    [[nodiscard]] static task<db_exec_result> execute_query(surface_reference receiver, const db_query& query, std::optional<db_statement_policy> policy);
+    [[nodiscard]] static task<db_exec_result> execute_query(surface_reference receiver, const db_query& query);
 };
 
 }  // namespace ruvia

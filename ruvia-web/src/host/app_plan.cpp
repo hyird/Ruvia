@@ -56,7 +56,7 @@ struct application_plan final {
         }
         // Precompressed variants are negotiated by the compression policy,
         // so without it the refresher never builds them.
-        const auto precompression = prepared_options.compression_.has_value() ? document_root.precompression_ : static_root_precompression_options{};
+        const auto precompression = prepared_options.server_.compression_.has_value() ? document_root.precompression_ : static_root_precompression_options{};
         publisher = std::make_unique<static_root_publisher>(document_root.root_, document_root.static_options_, document_root.refresh_interval_, precompression, document_root.resident_, config.options_.worker_count_);
         prepared_options.document_root_ = http_server_options::document_root_state::refreshing(*publisher);
     }

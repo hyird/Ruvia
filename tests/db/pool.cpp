@@ -581,6 +581,25 @@ TEST(Ruvia, db_postgresql_live_transaction_modes_and_nested_savepoints) {
             EXPECT_NE(r.front().at("pid").as<int>(), pid);
             co_await tx.commit();
         });
+
+        // Fail at COMMIT, after the callback has already returned a result.
+        // The replay must release that result before invoking user code again.
+        int completed = 0;
+        std::weak_ptr<int> previous;
+        const auto result = co_await db.in_transaction([&completed, &previous](db_transaction& tx) -> task<std::shared_ptr<int>> {
+            if (completed == 0) {
+                (void)co_await tx.execute("CREATE TEMP TABLE retry_probe (id integer)");
+                (void)co_await tx.execute("CREATE FUNCTION pg_temp.fail_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE serialization_failure; END; $$");
+                (void)co_await tx.execute("CREATE CONSTRAINT TRIGGER retry_commit AFTER INSERT ON retry_probe DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION pg_temp.fail_commit()");
+                (void)co_await tx.execute("INSERT INTO retry_probe VALUES (1)");
+            } else {
+                EXPECT_TRUE(previous.expired());
+            }
+            auto value = std::make_shared<int>(++completed);
+            previous = value;
+            co_return value;
+        }, {.max_retries_ = 1, .retry_base_delay_ = 1ms, .retry_max_delay_ = 1ms});
+        EXPECT_TRUE(completed == 2 && result && *result == 2);
     });
 }
 

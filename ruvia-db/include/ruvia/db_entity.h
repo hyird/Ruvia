@@ -986,9 +986,6 @@ public:
     [[nodiscard]] static constexpr std::string_view path() noexcept {
         return relation_path.view();
     }
-    [[nodiscard]] constexpr operator borrowed_text() const noexcept {
-        return borrowed_text(relation_path.view());
-    }
 };
 
 // Zero-overhead CRTP host of a SQL entity: `struct user final :

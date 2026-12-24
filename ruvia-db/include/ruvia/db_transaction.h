@@ -39,6 +39,28 @@ struct db_task_result_traits<task<result_type>> {
     static constexpr bool is_task = true;
     using value_type = result_type;
 };
+
+// Lives beside fn in the outer coroutine frame until the transaction or
+// savepoint has finished. A failed commit may replay a completed callback.
+template <typename result_type, typename fn_type, typename... args_type>
+struct db_callback_result final {
+    fn_type& fn_;
+    std::optional<result_type> result_{};
+
+    [[nodiscard]] task<void> operator()(args_type&... args) {
+        result_.reset();
+        result_.emplace(co_await std::invoke(fn_, args...));
+    }
+};
+
+template <typename fn_type, typename... args_type>
+struct db_callback_result<void, fn_type, args_type...> final {
+    fn_type& fn_;
+
+    [[nodiscard]] task<void> operator()(args_type&... args) const {
+        return std::invoke(fn_, args...);
+    }
+};
 }  // namespace detail
 
 template <typename fn_type>
@@ -143,30 +165,6 @@ private:
     db_transaction(detail::db_pool_ref_type client, std::size_t slot, operation_options options, detail::db_query_cache_state* cache, db_statement_policy default_policy = db_statement_policy::cached);
     [[nodiscard]] state_type& state() const;
     [[nodiscard]] savepoint_guard prepare_savepoint(std::string_view name);
-    template <typename fn_type, typename result_type>
-    static task<void> invoke_savepoint_callback(fn_type& fn, std::optional<result_type>& out) {
-        out.emplace(co_await std::invoke(fn));
-    }
-
-    template <typename fn_type, typename result_type>
-    struct savepoint_callback_invoker final {
-        fn_type& fn_;
-        std::optional<result_type>& out_;
-
-        [[nodiscard]] task<void> operator()() const {
-            return invoke_savepoint_callback<fn_type, result_type>(fn_, out_);
-        }
-    };
-
-    template <typename fn_type>
-    struct void_savepoint_callback_invoker final {
-        fn_type& fn_;
-
-        [[nodiscard]] task<void> operator()() const {
-            return std::invoke(fn_);
-        }
-    };
-
     static task<void> execute_in_savepoint(
         savepoint_guard pending,
         std::string name,
@@ -175,14 +173,10 @@ private:
 
     template <typename fn_type, typename result_type>
     static task<result_type> run_in_savepoint(savepoint_guard pending, std::string name, fn_type fn, operation_options options) {
-        if constexpr (std::is_void_v<result_type>) {
-            void_savepoint_callback_invoker<fn_type> invoker{.fn_ = fn};
-            co_await execute_in_savepoint(std::move(pending), std::move(name), function_ref<task<void>()>(invoker), std::move(options));
-        } else {
-            std::optional<result_type> result;
-            savepoint_callback_invoker<fn_type, result_type> invoker{.fn_ = fn, .out_ = result};
-            co_await execute_in_savepoint(std::move(pending), std::move(name), function_ref<task<void>()>(invoker), std::move(options));
-            co_return std::move(*result);
+        detail::db_callback_result<result_type, fn_type> callback{fn};
+        co_await execute_in_savepoint(std::move(pending), std::move(name), callback, std::move(options));
+        if constexpr (!std::is_void_v<result_type>) {
+            co_return std::move(*callback.result_);
         }
     }
     void reset() noexcept;

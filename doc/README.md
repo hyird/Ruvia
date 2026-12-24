@@ -29,14 +29,15 @@
 | `RUVIA_CORE_USE_SYSTEM_ALLOCATOR` | `OFF` | — | 用系统分配器替代 Core 默认的 mimalloc；可由最终链接目标覆盖，见下文 |
 | `RUVIA_BUILD_HTTP` | `ON` | — | 构建 `ruvia::http` |
 | `RUVIA_BUILD_WEB` | `ON` | — | 构建 `ruvia::web`（需开启 `CORE` 与 `HTTP`；零 DB/Redis 依赖与宏） |
-| `RUVIA_BUILD_DB` | `OFF` | — | 构建并安装可选 `ruvia::db`（安装 `"ruvia/entity_storage.h"` / `"ruvia/entity_interop.h"` 及已启用驱动公开头）；开启任一 DB/Redis 驱动即构建此组件，不改写该缓存开关；需 `RUVIA_BUILD_WEB=ON` 且至少启用一个驱动 |
 | `RUVIA_BUILD_EXAMPLES` | `OFF` | — | 构建 `examples/` 下的示例程序（需开启 `WEB`） |
 | `RUVIA_BUILD_TESTS` | `OFF` | — | 构建 `tests/` 测试套件 |
 | `RUVIA_ENABLE_HTTP2` | `ON` | `RUVIA_ENABLE_HTTP2`（`ruvia::http`，经链接传递给 `ruvia::web`） | 启用 nghttp2 会话与 HTTP/2 公开 API；与 `RUVIA_ENABLE_HTTP3` 相互独立 |
 | `RUVIA_ENABLE_HTTP3` | `ON` | `RUVIA_ENABLE_HTTP3`（`ruvia::http`，经链接传递给 `ruvia::web`） | 启用 nghttp3/ngtcp2 协议层与 Web QUIC TLS 接入；与 `RUVIA_ENABLE_HTTP2` 相互独立 |
-| `RUVIA_ENABLE_MARIADB` | `OFF` | `RUVIA_ENABLE_MARIADB`、`RUVIA_ENABLE_DATABASE`（`ruvia::db`） | 归属 `ruvia::db`（自动开启 `RUVIA_BUILD_DB`）；启用 MariaDB 驱动与 21 个可移植 SQL/ORM 公开头（`"ruvia/db_config.h"` / `"ruvia/db_result.h"` / `"ruvia/db_sql_literal.h"` / `"ruvia/db_command_set.h"` / `"ruvia/db_executor.h"` / `"ruvia/db_client.h"` / `"ruvia/db_installer.h"` / `"ruvia/db_transaction.h"` / `"ruvia/db_pipeline.h"` / `"ruvia/db_stream_result.h"` / `"ruvia/db_statement_runner.h"` / `"ruvia/db_query_result_cache.h"` / `"ruvia/db_migration.h"` / `"ruvia/db_expr.h"` / `"ruvia/db_query.h"` / `"ruvia/db_query_cache_store.h"` / `"ruvia/db_schema.h"` / `"ruvia/db_entity.h"` / `"ruvia/db_entity_codec.h"` / `"ruvia/db_relations.h"` / `"ruvia/db_repository.h"`） |
-| `RUVIA_ENABLE_POSTGRESQL` | `OFF` | `RUVIA_ENABLE_POSTGRESQL`、`RUVIA_ENABLE_DATABASE`（`ruvia::db`） | 归属 `ruvia::db`（自动开启 `RUVIA_BUILD_DB`）；启用 PostgreSQL 驱动、ORM、上述 21 个可移植 SQL/ORM 公开头及 4 个 PostgreSQL 专有公开头（`"ruvia/db_pg_types.h"` / `"ruvia/db_pg_query.h"` / `"ruvia/db_pg_schema.h"` / `"ruvia/db_pg_repository.h"`） |
-| `RUVIA_ENABLE_REDIS` | `OFF` | `RUVIA_ENABLE_REDIS`（`ruvia::db`） | 归属 `ruvia::db`（自动开启 `RUVIA_BUILD_DB`）；启用 `"ruvia/redis_config.h"` / `"ruvia/redis_value.h"` / `"ruvia/redis_executor.h"` / `"ruvia/redis_subscription.h"` / `"ruvia/redis_entity.h"` / `"ruvia/redis_repository.h"` / `"ruvia/redis_session.h"`（含 `make_redis_session_store` 与 `redis_session_middleware`；`"ruvia/session.h"` 归属 `ruvia::web` 且零 Redis 依赖）与 Redis 查询缓存后端 |
+| `RUVIA_ENABLE_MARIADB` | `OFF` | `RUVIA_ENABLE_MARIADB`、`RUVIA_ENABLE_DATABASE`（`ruvia::db`） | MariaDB 驱动与可移植 SQL/ORM |
+| `RUVIA_ENABLE_POSTGRESQL` | `OFF` | `RUVIA_ENABLE_POSTGRESQL`、`RUVIA_ENABLE_DATABASE`（`ruvia::db`） | PostgreSQL 驱动、可移植 SQL/ORM 与 PostgreSQL 专有方言 |
+| `RUVIA_ENABLE_REDIS` | `OFF` | `RUVIA_ENABLE_REDIS`（`ruvia::db`） | Redis 驱动、RediSearch ORM 与 Redis Session；同时启用 SQL 时可用 Redis 查询缓存 |
+
+启用任一 SQL 或 Redis 驱动即构建并安装 [`ruvia::db`](ruvia-db.md#db-header-index)，要求 `RUVIA_BUILD_WEB=ON`。未启用驱动时不构建该组件。`RUVIA_ENABLE_DATABASE` 由 SQL 驱动推导，不是独立开关。
 
 表中“公开编译宏”均为 `PUBLIC` 编译定义，下游链接对应 target 即继承，不得取消或改写。未启用的功能宏不定义，并非定义为 `0`。此外每个组件 target（`ruvia::core`、`ruvia::http`、`ruvia::web`、`ruvia::db`）无条件传播：
 
@@ -125,7 +126,7 @@ ruvia_link_controllers(my_service user_controllers)
 
 ## 3. 示例程序全集索引
 
-仓库 `examples/` 下包含 13 个可独立运行的示例程序（开启 `-DRUVIA_BUILD_EXAMPLES=ON` 构建）：
+仓库 `examples/` 下的示例程序可独立运行（开启 `-DRUVIA_BUILD_EXAMPLES=ON` 构建）：
 
 后端示例通过 `backend_config.h` 共享启动配置：先加载可执行文件旁的 `.env`，进程环境优先；`RUVIA_DB_*` 选择 SQL 连接，`RUVIA_REDIS_*` 选择 Redis 连接（包括 `DATABASE`、认证与 TLS）。ORM 查询缓存使用独立前缀 `RUVIA_ORM_CACHE_REDIS_*`。
 

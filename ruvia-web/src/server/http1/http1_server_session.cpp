@@ -202,7 +202,7 @@ template <typename concrete_stream_type>
     d.base_route_services_.io().bind_stop_token(request_stop_token);
     http_response_head_buffer refusal_head;
     const auto refusal_plan = plan_http1_response_stream(d.parsed_, http1_close_policy::close_after_response, http1_request_body_consumption::complete);
-    response_stream_sink refusal_sink(d.stream_, *d.options_.codecs_, refusal_head, d.scanner_entry_, d.base_route_services_.worker(), d.cors_, refusal_plan, refusal_plan, body_state.reader(), d.response_coding_, d.options_.compression_ ? &*d.options_.compression_ : nullptr, peer_stop, d.request_pipelined_);
+    response_stream_sink refusal_sink(d.stream_, *d.options_.codecs_, refusal_head, d.scanner_entry_, d.base_route_services_.worker(), d.cors_, refusal_plan, refusal_plan, body_state.reader(), d.response_coding_, d.options_.compression(), peer_stop, d.request_pipelined_);
     auto refusal_writer = make_response_stream_channel(refusal_sink);
     if (is_request_stream_tunnel_route(resolved.route())) {
         d.base_route_services_.bind_response_stream(refusal_writer);

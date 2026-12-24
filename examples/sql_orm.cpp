@@ -32,7 +32,7 @@
 #ifdef RUVIA_ENABLE_REDIS
 #include "ruvia/redis_executor.h"
 #endif
-#include "ruvia/task_group.h"
+#include "ruvia/stop_token.h"
 #include "ruvia/worker_timer.h"
 
 namespace ruvia::examples::sql_orm_example {
@@ -141,23 +141,21 @@ task<void> demonstrate_crud_and_computed(db_client& db, db_client& concurrent) {
         require(rejected, "read-only tx accepted write");
     }, {.isolation_ = db_transaction_isolation::repeatable_read, .access_mode_ = db_transaction_access_mode::read_only});
 
-    stop_source stop;
-    bool cancelled = false;
-    task_group pending(db.worker());
-    pending.spawn([exec, tok = stop.token(), &cancelled]() -> task<void> {
-        cancelled = co_await exec.in_transaction([tok](db_transaction& tx) -> task<bool> {
-            bool hit = false;
-            try {
-                (void)co_await tx.with_options({.timeout_ = std::chrono::seconds(5), .stop_token_ = tok}).query("SELECT pg_sleep(3)");
-            } catch (const db_error& err) {
-                hit = err.code() == backend_error_code::cancelled;
-            }
-            co_return hit && !tx.active();
+    const bool cancelled = co_await exec.in_transaction([&worker = db.worker()](db_transaction& tx) -> task<bool> {
+        // Arm only after BEGIN so cancellation interrupts the statement, not pool acquisition.
+        stop_source stop;
+        worker_timer_registration timer;
+        const bool armed = timer.schedule(worker, std::chrono::steady_clock::now() + std::chrono::milliseconds(50), [&stop](worker_timer_status) noexcept {
+            stop.request_stop();
         });
-    }());
-    (void)co_await sleep_for(db.worker(), std::chrono::milliseconds(50));
-    stop.request_stop();
-    co_await pending.join();
+        require(armed, "transaction cancellation timer unavailable");
+        try {
+            (void)co_await tx.with_options({.timeout_ = std::chrono::seconds(5), .stop_token_ = stop.token()}).query("SELECT pg_sleep(3)");
+        } catch (const db_error& err) {
+            co_return err.code() == backend_error_code::cancelled && !tx.active();
+        }
+        co_return false;
+    });
     require(cancelled, "cancelled tx did not retire lease");
 }
 
@@ -198,15 +196,11 @@ task<void> demonstrate_relations(db_client& db) {
         (void)co_await exec.repository<student_course>().upsert(l, db_do_nothing{db_conflict_columns{keys}});
     }
 
-    const std::array<borrowed_text, 2> emp_rels{"department", "department.employees"};
-    const std::array emp_order{employee::column<"id">().asc()};
-    auto [rows, total] = co_await emps.find_and_count({.relations_ = emp_rels, .order_ = emp_order, .limit_ = 25});
+    auto [rows, total] = co_await emps.query_builder().with<"department.employees">().order_by(employee::column<"id">()).limit(25).get_many_and_count();
     auto qb = emps.query_builder("employee");
     qb.left_join_and_select("department", "department").left_join_and_select("department.employees", "colleague").limit(25);
     auto [joined, joined_total] = co_await qb.get_many_and_count();
-    const std::array<borrowed_text, 1> course_rels{"courses.students"};
-    const std::array stu_order{student::column<"id">().asc()};
-    auto [stu_page, stu_count] = co_await stus.find_and_count({.relations_ = course_rels, .order_ = stu_order, .limit_ = 1});
+    auto [stu_page, stu_count] = co_await stus.query_builder().with<"courses.students">().order_by(student::column<"id">()).limit(1).get_many_and_count();
     require(rows.size() >= 2 && total == 3 && joined.size() >= 2 && joined_total == 3 && stu_page.size() == 1 && stu_count == 2 && stu_page[0].get<"courses">().size() == 2, "relation graph mismatch");
     std::cout << "Verified CRUD/CTE, computed columns, transactions, and 1:N/1:1/M:N relations.\n";
 }

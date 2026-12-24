@@ -59,7 +59,7 @@ if(RUVIA_BUILD_WEB)
     target_precompile_headers(ruvia_test_pch_web PRIVATE support/test_pch.h)
 endif()
 
-if(RUVIA_BUILD_DB)
+if("db" IN_LIST _ruvia_components)
     set(_ruvia_test_support_db_sources
         support/backend_harness_common.cpp
         support/db_mock_peer.cpp
@@ -157,10 +157,7 @@ if((RUVIA_BUILD_CORE OR RUVIA_BUILD_HTTP) AND
             "-Dconfig=$<CONFIG>"
             "-Dlibdir=${CMAKE_INSTALL_LIBDIR}"
             "-Dincludedir=${CMAKE_INSTALL_INCLUDEDIR}"
-            "-Dbuild_core=${RUVIA_BUILD_CORE}"
-            "-Dbuild_http=${RUVIA_BUILD_HTTP}"
-            "-Dbuild_web=${RUVIA_BUILD_WEB}"
-            "-Dbuild_db=${RUVIA_BUILD_DB}"
+            "-Dlibrary_components=${_ruvia_components}"
             "-Dpackage_features=${_ruvia_package_features}"
             "-Dmsvc_runtime_library=${CMAKE_MSVC_RUNTIME_LIBRARY}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/package_lookup.cmake")
@@ -411,7 +408,7 @@ if(RUVIA_BUILD_WEB)
     ruvia_add_web_test(ruvia_web_unit_tests 360 ${_ruvia_web_unit_sources})
 endif()
 
-if(RUVIA_BUILD_DB)
+if("db" IN_LIST _ruvia_components)
     if(RUVIA_ENABLE_DATABASE)
         set(_ruvia_db_sql_sources
             db/cache_invalidation_live.cpp

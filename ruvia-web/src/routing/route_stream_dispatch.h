@@ -90,137 +90,32 @@ template <typename sink>
     return response_stream_channel(sink_value.worker(), &sink_value, sink_value.output_interrupts(), &response_stream_commit_thunk<sink>, &response_stream_write_thunk<sink>, &response_stream_end_thunk<sink>, &response_stream_sleep_thunk<sink>, &response_stream_bind_context_thunk<sink>, &response_stream_release_context_thunk<sink>, sink_value.state(), &response_stream_aborted_thunk<sink>);
 }
 
-class response_stream_completed final {
-public:
-    [[nodiscard]] constexpr http_status_code status() const noexcept {
-        return status_;
-    }
-
-private:
-    friend class response_stream_dispatch_result;
-
-    explicit constexpr response_stream_completed(http_status_code status) noexcept :
-        status_(status) {}
-
+// Committed alternatives retain the exact wire status. Only an uncommitted
+// route can return a buffered response, either normally or after recovery.
+struct response_stream_completed final {
     http_status_code status_;
 };
 
-class response_stream_aborted_before_commit final {
-private:
-    friend class response_stream_dispatch_result;
-    constexpr response_stream_aborted_before_commit() noexcept = default;
-};
+struct response_stream_aborted_before_commit final {};
 
-class response_stream_aborted_after_commit final {
-public:
-    [[nodiscard]] constexpr http_status_code status() const noexcept {
-        return status_;
-    }
-
-private:
-    friend class response_stream_dispatch_result;
-    explicit constexpr response_stream_aborted_after_commit(http_status_code status) noexcept :
-        status_(status) {}
+struct response_stream_aborted_after_commit final {
     http_status_code status_;
 };
 
-// The handler failed after its head was already on the wire. The status is what
-// the peer was told; the exception is why it will never receive the rest. The
-// status alone cannot be reported to anyone -- it says 200 -- so the exception
-// travels with it to the transport, which is the last owner able to report it.
-class response_stream_failed_after_commit final {
-public:
-    [[nodiscard]] constexpr http_status_code status() const noexcept {
-        return status_;
-    }
-
-    // Never null.
-    [[nodiscard]] std::exception_ptr exception() const noexcept {
-        return exception_;
-    }
-
-private:
-    friend class response_stream_dispatch_result;
-
-    response_stream_failed_after_commit(http_status_code status, std::exception_ptr exception) noexcept :
-        status_(status),
-        exception_(std::move(exception)) {}
-
+struct response_stream_failed_after_commit final {
     http_status_code status_;
-    std::exception_ptr exception_;
+    std::exception_ptr exception_;  // Non-null: the transport must report the failure, not just the status.
 };
 
-class response_stream_route_response final {
-public:
-    [[nodiscard]] http_response take_response() && noexcept {
-        return std::move(response_);
-    }
-
-private:
-    friend class response_stream_dispatch_result;
-
-    explicit response_stream_route_response(http_response response) noexcept :
-        response_(std::move(response)) {}
-
+struct response_stream_route_response final {
     http_response response_;
 };
 
-class response_stream_recovered_failure final {
-public:
-    [[nodiscard]] http_response take_response() && noexcept {
-        return std::move(response_);
-    }
-
-private:
-    friend class response_stream_dispatch_result;
-
-    explicit response_stream_recovered_failure(http_response response) noexcept :
-        response_(std::move(response)) {}
-
+struct response_stream_recovered_failure final {
     http_response response_;
 };
 
-// Each route terminal is one alternative. Commit-bearing alternatives own the
-// exact wire status; response-bearing alternatives own the movable response.
-// No separate outcome discriminator is needed.
-class response_stream_dispatch_result final {
-public:
-    [[nodiscard]] static response_stream_dispatch_result make_completed(http_status_code status) noexcept;
-    [[nodiscard]] static response_stream_dispatch_result make_aborted_before_commit() noexcept;
-    [[nodiscard]] static response_stream_dispatch_result make_aborted_after_commit(http_status_code status) noexcept;
-    [[nodiscard]] static response_stream_dispatch_result make_failed_after_commit(http_status_code status, std::exception_ptr exception) noexcept;
-    [[nodiscard]] static response_stream_dispatch_result make_route_response(http_response response) noexcept;
-    [[nodiscard]] static response_stream_dispatch_result make_recovered_failure(http_response response) noexcept;
-
-    [[nodiscard]] const response_stream_completed* completed() const& noexcept;
-    const response_stream_completed* completed() const&& = delete;
-
-    [[nodiscard]] const response_stream_aborted_before_commit* aborted_before_commit() const& noexcept;
-    const response_stream_aborted_before_commit* aborted_before_commit() const&& = delete;
-
-    [[nodiscard]] const response_stream_aborted_after_commit* aborted_after_commit() const& noexcept;
-    const response_stream_aborted_after_commit* aborted_after_commit() const&& = delete;
-
-    [[nodiscard]] const response_stream_failed_after_commit* failed_after_commit() const& noexcept;
-    const response_stream_failed_after_commit* failed_after_commit() const&& = delete;
-
-    [[nodiscard]] response_stream_route_response* route_response() & noexcept;
-    response_stream_route_response* route_response() && = delete;
-
-    [[nodiscard]] response_stream_recovered_failure* recovered_failure() & noexcept;
-    response_stream_recovered_failure* recovered_failure() && = delete;
-
-    [[nodiscard]] std::optional<http_status_code> committed_status() const noexcept;
-
-private:
-    using value_type = std::variant<response_stream_completed, response_stream_aborted_before_commit, response_stream_aborted_after_commit, response_stream_failed_after_commit, response_stream_route_response, response_stream_recovered_failure>;
-
-    template <typename alternative_type>
-    explicit response_stream_dispatch_result(alternative_type alternative) noexcept :
-        value_(std::move(alternative)) {}
-
-    value_type value_;
-};
+using response_stream_dispatch_result = std::variant<response_stream_completed, response_stream_aborted_before_commit, response_stream_aborted_after_commit, response_stream_failed_after_commit, response_stream_route_response, response_stream_recovered_failure>;
 
 // Only called once state.committed() holds.
 [[nodiscard]] http_status_code committed_response_stream_status(const response_stream_state& state);

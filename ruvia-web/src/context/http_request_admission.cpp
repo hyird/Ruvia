@@ -63,9 +63,9 @@ namespace {
         (void)cors->apply_response_headers(request, response);
     }
     apply_alternative_service(response, alternative_service);
-    if (options.compression_.has_value()) {
+    if (const auto* compression = options.compression()) {
         if (const auto* selection = policy.selection()) {
-            return apply_response_compression(*selection, request.known_method(), response, *options.compression_, *options.codecs_, worker.blocking_pool() != nullptr);
+            return apply_response_compression(*selection, request.known_method(), response, *compression, *options.codecs_, worker.blocking_pool() != nullptr);
         }
     }
     return {http_response_compression_status::not_applicable, false};

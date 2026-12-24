@@ -37,7 +37,7 @@ void register_tls_routes(ruvia::router& r) {
         const auto subject = c.connection().tls()->client_certificate_subject();
         co_return c.text(!subject ? std::string_view("absent") : (subject->empty() ? std::string_view("present-empty") : *subject));
     });
-    r.stream("GET", "/tls-truncated", [](ruvia::stream_context& c) -> ruvia::task<void> {
+    r.get("/tls-truncated", [](ruvia::stream_context& c) -> ruvia::task<void> {
         auto writer = co_await c.stream_text().commit();
         if (!writer) {
             co_return;
@@ -45,7 +45,7 @@ void register_tls_routes(ruvia::router& r) {
         co_await writer->write("partial");
         throw std::runtime_error("upstream failed");
     });
-    r.stream("GET", "/tls-hot-stream", [](ruvia::stream_context& c) -> ruvia::task<void> {
+    r.get("/tls-hot-stream", [](ruvia::stream_context& c) -> ruvia::task<void> {
         auto w = co_await c.stream_text().commit();
         if (!w) {
             co_return;

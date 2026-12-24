@@ -45,10 +45,8 @@ namespace ruvia::detail {
 class context_services;
 struct http_request_admission_policy;
 class http_response_tail;
-struct http_server_options;
 struct response_file_io;
 class response_file_source;
-class response_stream_dispatch_result;
 
 // The session already owns and counts the dispatch task. Defer before
 // materializing request views so peer events can advance without borrowing them.
@@ -574,11 +572,6 @@ void store_multiplexed_request_body_chunk(multiplexed_request_stream_state& stre
 // budget overflow, so `cancel_stream() noexcept` resets the stream as
 // cancelled rather than truncating the byte stream.
 void store_multiplexed_tunnel_bytes(multiplexed_request_stream_state& stream, http_stream_data_event& event, std::size_t backlog_limit, function_ref<void() noexcept> cancel_stream);
-
-// Completes a multiplexed response-stream route result. Returns true when the
-// stream already terminated (peer abort before commit or committed head), or
-// false when `response` holds a buffered route/recovered response to finish.
-[[nodiscard]] bool complete_multiplexed_response_stream_dispatch(response_stream_dispatch_result& result_value, bool request_body_failed, const http_server_options& options, std::string_view remote_address, http_response_tail& tail, http_response& response, bool& body_failure_handled, function_ref<void(bool) noexcept> reset_stream);
 
 }  // namespace ruvia::detail
 

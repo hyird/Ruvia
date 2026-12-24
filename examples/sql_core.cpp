@@ -164,11 +164,9 @@ private:
     }
 
     task<http_response> transfer(buffered_context& c) {
-        co_await db(c).in_transaction([](db_transaction& tx) -> task<void> {
-            const auto ops = tx.with_options({.timeout_ = std::chrono::seconds(5)});
-            (void)co_await ops.execute(driver_ == db_driver::postgresql ? "UPDATE accounts SET balance = balance - $1 WHERE id = $2" : "UPDATE accounts SET balance = balance - ? WHERE id = ?", 100, 1);
-            (void)co_await ops.execute(driver_ == db_driver::postgresql ? "UPDATE accounts SET balance = balance + $1 WHERE id = $2" : "UPDATE accounts SET balance = balance + ? WHERE id = ?", 100, 2);
-            co_await tx.commit({.timeout_ = std::chrono::seconds(5)});
+        co_await db(c).with_options({.timeout_ = std::chrono::seconds(5)}).in_transaction([](db_transaction& tx) -> task<void> {
+            (void)co_await tx.execute(driver_ == db_driver::postgresql ? "UPDATE accounts SET balance = balance - $1 WHERE id = $2" : "UPDATE accounts SET balance = balance - ? WHERE id = ?", 100, 1);
+            (void)co_await tx.execute(driver_ == db_driver::postgresql ? "UPDATE accounts SET balance = balance + $1 WHERE id = $2" : "UPDATE accounts SET balance = balance + ? WHERE id = ?", 100, 2);
         });
         co_return c.text("transfer committed\n");
     }

@@ -95,23 +95,28 @@ db_pipeline db_transaction_operations::pipeline(operation_options options) const
 }
 
 task<void> db_transaction::commit(operation_options options) & {
-    return state().start_finish<true>(std::move(options), true);
+    auto& current = state();
+    return current.registration_.attach(current.start_finish<true>(std::move(options)));
 }
 
 task<void> db_transaction::rollback(operation_options options) & {
-    return state().start_finish<false>(std::move(options), true);
+    auto& current = state();
+    return current.registration_.attach(current.start_finish<false>(std::move(options)));
 }
 
 task<void> db_transaction::savepoint(std::string_view name, operation_options options) & {
-    return state().run_identifier_command("SAVEPOINT ", name, std::move(options), state_type::savepoint_op::create);
+    auto& current = state();
+    return current.registration_.attach(current.run_identifier_command("SAVEPOINT ", name, std::move(options), state_type::savepoint_op::create));
 }
 
 task<void> db_transaction::rollback_to_savepoint(std::string_view name, operation_options options) & {
-    return state().run_identifier_command("ROLLBACK TO SAVEPOINT ", name, std::move(options), state_type::savepoint_op::rollback_to);
+    auto& current = state();
+    return current.registration_.attach(current.run_identifier_command("ROLLBACK TO SAVEPOINT ", name, std::move(options), state_type::savepoint_op::rollback_to));
 }
 
 task<void> db_transaction::release_savepoint(std::string_view name, operation_options options) & {
-    return state().run_identifier_command("RELEASE SAVEPOINT ", name, std::move(options), state_type::savepoint_op::release);
+    auto& current = state();
+    return current.registration_.attach(current.run_identifier_command("RELEASE SAVEPOINT ", name, std::move(options), state_type::savepoint_op::release));
 }
 
 db_transaction::savepoint_guard::savepoint_guard(state_type& state) noexcept :

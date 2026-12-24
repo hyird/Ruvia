@@ -321,9 +321,7 @@ task<detail::db_query_result<with_count>> detail::db_transaction_state::query_pl
 
 template <typename result_type, bool exec_statement>
 task<result_type> detail::db_transaction_state::run_statement(detail::prepared_db_statement statement, db_statement_policy policy, operation_options options, savepoint_op sp_op, std::string savepoint_name, statement_context context) {
-    operation_guard_type operation(operation_);
-    auto task_value = statement_task<result_type, exec_statement>(*this, std::move(statement), policy, std::move(operation), std::move(options), sp_op, std::move(savepoint_name), context);
-    return context == statement_context::attached ? registration_.attach(std::move(task_value)) : std::move(task_value);
+    return statement_task<result_type, exec_statement>(*this, std::move(statement), policy, operation_guard_type(operation_), std::move(options), sp_op, std::move(savepoint_name), context);
 }
 
 template <typename result_type, bool exec_statement>
@@ -479,9 +477,8 @@ task<db_exec_result> detail::db_transaction_state::start_execute(detail::prepare
 }
 
 template <bool commit_lease>
-task<void> detail::db_transaction_state::start_finish(operation_options options, bool attach_to_scope) {
-    auto task_value = finish_task<commit_lease>(*this, operation_guard_type(operation_), std::move(options));
-    return attach_to_scope ? registration_.attach(std::move(task_value)) : std::move(task_value);
+task<void> detail::db_transaction_state::start_finish(operation_options options) {
+    return finish_task<commit_lease>(*this, operation_guard_type(operation_), std::move(options));
 }
 
 task<void> detail::db_transaction_state::recover_savepoint(std::string_view name) {
@@ -498,7 +495,7 @@ task<void> detail::db_transaction_state::run_identifier_command(std::string_view
     const auto& lease_value = operation_.preparation_payload();
     const auto& policy = detail::sql_dialect_policy(detail::db_pool_driver(lease_value.client_));
     // Internal scoped commands use the owned name validated by in_savepoint().
-    if (context == statement_context::attached) {
+    if (context == statement_context::direct) {
         detail::validate_db_identifier(name, policy);
     }
     std::string sql;
@@ -509,8 +506,8 @@ task<void> detail::db_transaction_state::run_identifier_command(std::string_view
     return run_statement<void, true>({std::move(sql), {}}, db_statement_policy::unnamed_one_shot, std::move(options), sp_op, std::move(sp_name), context);
 }
 
-template task<void> detail::db_transaction_state::start_finish<true>(operation_options, bool);
-template task<void> detail::db_transaction_state::start_finish<false>(operation_options, bool);
+template task<void> detail::db_transaction_state::start_finish<true>(operation_options);
+template task<void> detail::db_transaction_state::start_finish<false>(operation_options);
 
 #ifdef RUVIA_ENABLE_POSTGRESQL
 namespace detail {

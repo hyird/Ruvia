@@ -423,7 +423,7 @@ test_app::~test_app() = default;
 
 test_app& test_app::set_server_config(server_config config) & {
     impl_->require_configurable();
-    impl_->options_.set_server(config);
+    impl_->options_.set_server(std::move(config));
     return *this;
 }
 

@@ -58,8 +58,9 @@ struct db_transaction_options final {
 // one pool on its bound event loop; db_migrator uses a dedicated connection.
 // By default query() and execute() keep a bounded set of named server-side
 // prepared statements per connection (db_statement_policy::cached), while
-// dynamic/high-cardinality SQL can select db_statement_policy::unnamed_one_shot;
-// streams run as unnamed statements. Outside a transaction, concurrent query()
+// dynamic/high-cardinality SQL can use with_statement_policy() to select
+// db_statement_policy::unnamed_one_shot. PostgreSQL streams always use unnamed
+// statements. Outside a transaction, concurrent query()
 // and execute() calls on one worker share pooled connections via automatic
 // concurrent pipelining (each statement in its own implicit transaction, so
 // session state changes like SET or explicit BEGIN are visible to others);

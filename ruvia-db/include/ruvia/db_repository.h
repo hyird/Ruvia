@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/db_entity.h"
 #include "ruvia/db_entity_codec.h"
 #include "ruvia/db_expr.h"
@@ -39,7 +40,6 @@ namespace ruvia {
 struct db_find_options final {
     borrowed_span<db_selection> select_{};
     db_predicate where_{};
-    borrowed_span<borrowed_text> relations_{};
     borrowed_span<db_order_term> order_{};
     std::optional<query_row_count> offset_{};
     std::optional<query_row_count> limit_{};
@@ -623,10 +623,8 @@ public:
             if (core_.hydrates()) {
                 using result_type = entity_rows<entity_type>;
                 auto prepared = core_.prepare_relation_query(target_query);
-                auto source = core_.runner().start_query_task(prepared ? *prepared : target_query);
-                return attach_read(core_.hydrates_joins()
-                        ? detail::map_db_query<result_type>(std::move(source), detail::db_map_related_entities<entity_type>{core_.relations()->clone()})
-                        : detail::map_db_query<result_type>(std::move(source), std::move(mapper)));
+                auto [scope, source] = core_.runner().start_query_task(prepared ? *prepared : target_query);
+                return attach_read(scope, core_.hydrates_joins() ? detail::map_db_query<result_type>(std::move(source), detail::db_map_related_entities<entity_type>{core_.relations()->clone()}) : detail::map_db_query<result_type>(std::move(source), std::move(mapper)));
             }
         }
         return core_.runner().template query_mapped<entity_rows<output_type>>(target_query, std::move(mapper));
@@ -639,10 +637,8 @@ public:
             if (core_.hydrates()) {
                 using result_type = std::optional<entity_type>;
                 auto prepared = core_.prepare_relation_query(query);
-                auto source = core_.runner().start_query_task(prepared ? *prepared : query, detail::db_cache_shape::one);
-                return attach_read(core_.hydrates_joins()
-                        ? detail::map_db_query<result_type>(std::move(source), detail::db_map_first_related_entity<entity_type>{core_.relations()->clone()})
-                        : detail::map_db_query<result_type>(std::move(source), detail::db_map_first_projection<entity_type>{std::move(mapper)}));
+                auto [scope, source] = core_.runner().start_query_task(prepared ? *prepared : query, detail::db_cache_shape::one);
+                return attach_read(scope, core_.hydrates_joins() ? detail::map_db_query<result_type>(std::move(source), detail::db_map_first_related_entity<entity_type>{core_.relations()->clone()}) : detail::map_db_query<result_type>(std::move(source), detail::db_map_first_projection<entity_type>{std::move(mapper)}));
             }
         }
         return core_.runner().template query_mapped_as<std::optional<output_type>>(query, detail::db_map_first_projection<output_type>{std::move(mapper)}, detail::db_cache_shape::one);
@@ -661,10 +657,8 @@ public:
                 using flat = detail::db_map_projection<entity_type>;
                 auto mapper = projection_mapper<entity_type>(true);
                 auto prepared = core_.prepare_relation_query(target_query);
-                auto source = core_.runner().start_query_task(prepared ? *prepared : target_query);
-                return attach_read(core_.hydrates_joins()
-                        ? detail::map_db_query<result_type>(std::move(source), detail::db_map_raw_and_entities<entity_type, joined>{{core_.relations()->clone()}})
-                        : detail::map_db_query<result_type>(std::move(source), detail::db_map_raw_and_entities<entity_type, flat>{std::move(mapper)}));
+                auto [scope, source] = core_.runner().start_query_task(prepared ? *prepared : target_query);
+                return attach_read(scope, core_.hydrates_joins() ? detail::map_db_query<result_type>(std::move(source), detail::db_map_raw_and_entities<entity_type, joined>{{core_.relations()->clone()}}) : detail::map_db_query<result_type>(std::move(source), detail::db_map_raw_and_entities<entity_type, flat>{std::move(mapper)}));
             }
         }
         auto mapper = projection_mapper<output_type>(true);
@@ -705,10 +699,8 @@ public:
             if (core_.hydrates()) {
                 using result_type = entity_rows<entity_type>;
                 auto prepared = core_.prepare_relation_query(target_query);
-                auto source = core_.runner().start_query_and_count_task(prepared ? *prepared : target_query, count);
-                return attach_read(core_.hydrates_joins()
-                        ? detail::map_db_query_and_count<result_type>(std::move(source), detail::db_map_related_entities<entity_type>{core_.relations()->clone()})
-                        : detail::map_db_query_and_count<result_type>(std::move(source), std::move(mapper)));
+                auto [scope, source] = core_.runner().start_query_and_count_task(prepared ? *prepared : target_query, count);
+                return attach_read(scope, core_.hydrates_joins() ? detail::map_db_query_and_count<result_type>(std::move(source), detail::db_map_related_entities<entity_type>{core_.relations()->clone()}) : detail::map_db_query_and_count<result_type>(std::move(source), std::move(mapper)));
             }
         }
         return core_.runner().template query_mapped_and_count<entity_rows<output_type>>(target_query, count, std::move(mapper));
@@ -734,11 +726,11 @@ private:
     // Only the outermost task is attached. Its cold frame owns the prepared
     // statement (including a transaction borrow), mapping and relation plan.
     template <typename result_type>
-    [[nodiscard]] task<result_type> attach_read(task<result_type> mapped) const {
+    [[nodiscard]] task<result_type> attach_read(capability_scope& scope, task<result_type> mapped) const {
         if (!core_.preloads().empty()) {
-            return core_.runner().capability_scope().attach(run_with_preload(core_.runner().for_preload(), std::move(mapped), core_.preloads(), core_.soft_delete_filter()));
+            return scope.attach(run_with_preload(core_.runner().for_preload(), std::move(mapped), core_.preloads(), core_.soft_delete_filter()));
         }
-        return core_.runner().capability_scope().attach(std::move(mapped));
+        return scope.attach(std::move(mapped));
     }
     template <typename result_type>
     [[nodiscard]] static task<result_type> run_with_preload(db_statement_runner runner, task<result_type> mapped, std::vector<detail::db_preload_node> preloads, db_soft_delete_filter filter) {
@@ -920,26 +912,11 @@ public:
     [[nodiscard]] task<entity_rows<entity_type>> find(const db_find_options& options = {}) const {
         return find_builder(options).get_many();
     }
-    template <fixed_string... relations>
-        requires(sizeof...(relations) > 0)
-    [[nodiscard]] task<entity_rows<entity_type>> find(const db_find_options& options = {}) const {
-        return find_builder(options).template with<relations...>().get_many();
-    }
     [[nodiscard]] task<std::optional<entity_type>> find_first(const db_find_options& options = {}) const {
         return find_builder(options).get_first();
     }
-    template <fixed_string... relations>
-        requires(sizeof...(relations) > 0)
-    [[nodiscard]] task<std::optional<entity_type>> find_first(const db_find_options& options = {}) const {
-        return find_builder(options).template with<relations...>().get_first();
-    }
     [[nodiscard]] task<std::pair<entity_rows<entity_type>, std::uint64_t>> find_and_count(const db_find_options& options = {}) const {
         return find_builder(options).get_many_and_count();
-    }
-    template <fixed_string... relations>
-        requires(sizeof...(relations) > 0)
-    [[nodiscard]] task<std::pair<entity_rows<entity_type>, std::uint64_t>> find_and_count(const db_find_options& options = {}) const {
-        return find_builder(options).template with<relations...>().get_many_and_count();
     }
     [[nodiscard]] task<std::uint64_t> count(const db_find_options& options = {}) const {
         return find_builder(options).get_count();
@@ -1064,9 +1041,6 @@ private:
     [[nodiscard]] db_query_builder<entity_type, executor_type> find_builder(const db_find_options& options) const {
         auto builder = query_builder();
         builder.core_.apply_find_options(options);
-        for (const auto& path : options.relations_) {
-            detail::add_preload_path_into<entity_type>(builder.core_.preloads(), path, 0);
-        }
         return builder;
     }
     db_query upsert_query(std::span<const entity_type> entities, const db_conflict_options& options) const {

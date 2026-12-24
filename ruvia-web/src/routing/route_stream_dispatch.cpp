@@ -6,7 +6,6 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <variant>
 
 #include "context/http_request_admission.h"
 #include "context/response_stream_state.h"
@@ -23,67 +22,6 @@ void validate_response_stream_status(const http_request& request, const http_res
     }
 }
 
-response_stream_dispatch_result response_stream_dispatch_result::make_completed(http_status_code status) noexcept {
-    return response_stream_dispatch_result(response_stream_completed(status));
-}
-
-response_stream_dispatch_result response_stream_dispatch_result::make_aborted_before_commit() noexcept {
-    return response_stream_dispatch_result(response_stream_aborted_before_commit{});
-}
-
-response_stream_dispatch_result response_stream_dispatch_result::make_aborted_after_commit(http_status_code status) noexcept {
-    return response_stream_dispatch_result(response_stream_aborted_after_commit(status));
-}
-
-response_stream_dispatch_result response_stream_dispatch_result::make_failed_after_commit(http_status_code status, std::exception_ptr exception) noexcept {
-    return response_stream_dispatch_result(response_stream_failed_after_commit(status, std::move(exception)));
-}
-
-response_stream_dispatch_result response_stream_dispatch_result::make_route_response(http_response response) noexcept {
-    return response_stream_dispatch_result(response_stream_route_response(std::move(response)));
-}
-
-response_stream_dispatch_result response_stream_dispatch_result::make_recovered_failure(http_response response) noexcept {
-    return response_stream_dispatch_result(response_stream_recovered_failure(std::move(response)));
-}
-
-const response_stream_completed* response_stream_dispatch_result::completed() const& noexcept {
-    return std::get_if<response_stream_completed>(&value_);
-}
-
-const response_stream_aborted_before_commit* response_stream_dispatch_result::aborted_before_commit() const& noexcept {
-    return std::get_if<response_stream_aborted_before_commit>(&value_);
-}
-
-const response_stream_aborted_after_commit* response_stream_dispatch_result::aborted_after_commit() const& noexcept {
-    return std::get_if<response_stream_aborted_after_commit>(&value_);
-}
-
-const response_stream_failed_after_commit* response_stream_dispatch_result::failed_after_commit() const& noexcept {
-    return std::get_if<response_stream_failed_after_commit>(&value_);
-}
-
-response_stream_route_response* response_stream_dispatch_result::route_response() & noexcept {
-    return std::get_if<response_stream_route_response>(&value_);
-}
-
-response_stream_recovered_failure* response_stream_dispatch_result::recovered_failure() & noexcept {
-    return std::get_if<response_stream_recovered_failure>(&value_);
-}
-
-std::optional<http_status_code> response_stream_dispatch_result::committed_status() const noexcept {
-    if (const auto* value = completed()) {
-        return value->status();
-    }
-    if (const auto* value = aborted_after_commit()) {
-        return value->status();
-    }
-    if (const auto* value = failed_after_commit()) {
-        return value->status();
-    }
-    return std::nullopt;
-}
-
 http_status_code committed_response_stream_status(const response_stream_state& state) {
     return state.commit_plan()->body_plan().response_status();
 }
@@ -92,9 +30,9 @@ namespace {
 
 [[nodiscard]] response_stream_dispatch_result aborted_stream(const response_stream_state& state) {
     if (!state.committed()) {
-        return response_stream_dispatch_result::make_aborted_before_commit();
+        return response_stream_aborted_before_commit{};
     }
-    return response_stream_dispatch_result::make_aborted_after_commit(committed_response_stream_status(state));
+    return response_stream_aborted_after_commit{committed_response_stream_status(state)};
 }
 
 // Classify the terminal value against the wire plan, independently of the
@@ -107,12 +45,12 @@ namespace {
         if (state.committed()) {
             throw std::logic_error("buffered stream result followed a committed response head");
         }
-        return response_stream_dispatch_result::make_route_response(std::move(*response));
+        return response_stream_route_response{std::move(*response)};
     }
     if (!state.committed()) {
         throw std::logic_error("handled response stream has no committed protocol plan");
     }
-    return response_stream_dispatch_result::make_completed(committed_response_stream_status(state));
+    return response_stream_completed{committed_response_stream_status(state)};
 }
 
 }  // namespace
@@ -145,10 +83,10 @@ task<response_stream_dispatch_result> dispatch_response_stream_with(response_str
     rethrow_if_inbound_request_cancellation(exception, services);
     if (state.committed()) {
         // A committed head cannot be replaced by an error response.
-        co_return response_stream_dispatch_result::make_failed_after_commit(committed_response_stream_status(state), std::move(exception));
+        co_return response_stream_failed_after_commit{committed_response_stream_status(state), std::move(exception)};
     }
     auto response = co_await routes_value.respond_exception(request, exception, services);
-    co_return response_stream_dispatch_result::make_recovered_failure(std::move(response));
+    co_return response_stream_recovered_failure{std::move(response)};
 }
 
 websocket_runtime_options make_server_websocket_session_options(const http_server_options& options, const websocket_route_endpoint& endpoint, websocket_compression negotiated, std::string&& subprotocol, std::string_view initial_bytes, inbound_buffer_account& inbound) {

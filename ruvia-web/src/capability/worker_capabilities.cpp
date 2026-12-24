@@ -113,7 +113,7 @@ worker_capabilities::worker_capabilities(const event_loop_ref& loop, worker_capa
         .env_ = options.env_,
         .max_decoded_body_bytes_ = options.server_.max_buffered_body_bytes_,
         .request_target_policy_ = options.server_.request_target_policy_,
-        .precompressed_static_files_ = options.compression_.has_value(),
+        .precompressed_static_files_ = options.server_.compression_.has_value(),
         .file_io_timeout_ = options.server_.write_timeout_,
         .connection_failure_ = &options.connection_failure_,
         .trusted_proxies_ = &options.trusted_proxies_,

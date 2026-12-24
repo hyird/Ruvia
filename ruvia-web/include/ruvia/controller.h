@@ -3,11 +3,9 @@
 #include <array>
 #include <concepts>
 #include <cstddef>
-#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -108,99 +106,21 @@ class controller_registration_access final {
 
     template <auto handler, route_modifier... modifiers, typename models>
     static void add_tunnel_route(const controller_route_builder& scope, models inherited, std::string_view protocol, std::string_view target, http_tunnel_route_config config) {
-        scope.register_tunnel_route(protocol, target, bind_tunnel<handler>(inherited + route_models<modifiers...>()), make_middlewares<modifiers...>(), config);
+        scope.register_tunnel_route(protocol, target, bind<handler, http_tunnel>(inherited + route_models<modifiers...>()), make_middlewares<modifiers...>(), config);
     }
 
     template <auto handler, route_modifier... modifiers, typename models>
     static void add_websocket_route(const controller_route_builder& scope, models inherited, std::string_view path, websocket_route_config config) {
-        scope.register_websocket_route(http_known_method::get, path, bind_websocket<handler>(inherited + route_models<modifiers...>()), make_middlewares<modifiers...>(), std::move(config));
+        scope.register_websocket_route(http_known_method::get, path, bind<handler, websocket>(inherited + route_models<modifiers...>()), make_middlewares<modifiers...>(), std::move(config));
     }
 
-    template <auto handler, typename models>
+    template <auto handler, typename session_type = void, typename models>
     [[nodiscard]] static auto bind(models) noexcept {
-        if constexpr (requires { models::signature(handler); }) {
-            using result = decltype(models::signature(handler));
-            static_assert(valid_http_handler_return<result>, "HTTP route handler must return task<void|http_response|Model> or sync void|http_response|Model");
-            if constexpr (is_stream_http_return<result>) {
-                return +[](void* target, stream_context& c) -> task<void> {
-                    if constexpr (std::same_as<result, task<void>>) {
-                        return models::invoke(handler, c, static_cast<controller_type*>(target));
-                    } else {
-                        return invoke_sync_void_member<handler>(target, c, models{});
-                    }
-                };
-            } else {
-                return +[](void* target, buffered_context& c) -> task<http_response> {
-                    if constexpr (std::same_as<result, task<http_response>>) {
-                        return models::invoke(handler, c, static_cast<controller_type*>(target));
-                    } else {
-                        return invoke_http_value_member<handler, result>(target, c, models{});
-                    }
-                };
-            }
-        } else if constexpr (!std::same_as<models, route_model_arguments<>> && requires { route_model_arguments<>::signature(handler); }) {
-            // The route can enforce validation without consuming its result.
-            return bind<handler>(route_model_arguments<>{});
-        } else {
-            static_assert(!std::same_as<models, models>, "HTTP route handler must take buffered_context& for a value or stream_context& for void, optionally followed by const references to its declared validated models in order");
-        }
-    }
-
-    template <auto handler, typename models>
-    [[nodiscard]] static route_stream_handler::invoke_type bind_websocket(models) noexcept {
-        if constexpr (requires { models::template upgrade_signature<websocket>(handler); }) {
-            return +[](void* target, stream_context& c) -> task<void> {
-                auto& ws_ctx = detail::require_route_websocket_context(c);
-                auto& ws = detail::require_route_websocket(c);
-                return invoke_upgrade_member<handler>(target, c, ws_ctx, ws, models{});
-            };
-        } else if constexpr (!std::same_as<models, route_model_arguments<>> && requires { route_model_arguments<>::upgrade_signature<websocket>(handler); }) {
-            return bind_websocket<handler>(route_model_arguments<>{});
-        } else {
-            static_assert(!std::same_as<models, models>, "WebSocket route handler must take (upgraded_context&, websocket&, const Models&...) -> task<void>");
-            return nullptr;
-        }
-    }
-
-    template <auto handler, typename models>
-    [[nodiscard]] static route_stream_handler::invoke_type bind_tunnel(models) noexcept {
-        if constexpr (requires { models::template upgrade_signature<http_tunnel>(handler); }) {
-            return +[](void* target, stream_context& c) -> task<void> {
-                auto& tun_ctx = detail::require_route_tunnel_context(c);
-                auto& tunnel = detail::require_route_tunnel(c);
-                return invoke_upgrade_member<handler>(target, c, tun_ctx, tunnel, models{});
-            };
-        } else if constexpr (!std::same_as<models, route_model_arguments<>> && requires { route_model_arguments<>::upgrade_signature<http_tunnel>(handler); }) {
-            return bind_tunnel<handler>(route_model_arguments<>{});
-        } else {
-            static_assert(!std::same_as<models, models>, "tunnel route handler must take (upgraded_context&, http_tunnel&, const Models&...) -> task<void>");
-            return nullptr;
-        }
-    }
-
-private:
-    template <auto handler, typename... model_types>
-    static task<void> invoke_sync_void_member(void* target, stream_context& c, route_model_arguments<model_types...>) {
-        std::invoke(handler, static_cast<controller_type*>(target), c, detail::validated_model<model_types>(c)...);
-        co_return;
-    }
-
-    template <auto handler, typename result_type, typename... model_types>
-    static task<http_response> invoke_http_value_member(void* target, buffered_context& c, route_model_arguments<model_types...>) {
-        if constexpr (std::same_as<result_type, http_response>) {
-            co_return std::invoke(handler, static_cast<controller_type*>(target), c, detail::validated_model<model_types>(c)...);
-        } else if constexpr (unwrapped_task<result_type>::is_task) {
-            auto model = co_await std::invoke(handler, static_cast<controller_type*>(target), c, detail::validated_model<model_types>(c)...);
-            co_return c.json(model);
-        } else {
-            auto model = std::invoke(handler, static_cast<controller_type*>(target), c, detail::validated_model<model_types>(c)...);
-            co_return c.json(model);
-        }
-    }
-
-    template <auto handler, typename session_type, typename... model_types>
-    static task<void> invoke_upgrade_member(void* target, context& c, upgraded_context& upgraded, session_type& session, route_model_arguments<model_types...>) {
-        return std::invoke(handler, static_cast<controller_type*>(target), upgraded, session, detail::validated_model<model_types>(c)...);
+        using binding = route_binding<controller_type, models, session_type, handler>;
+        static_assert(binding::valid(), "Route handler must match the route context, result and session, with all validated models by const reference in order or none");
+        return +[](void* target, typename binding::context_type& c) {
+            return binding::dispatch(*static_cast<controller_type*>(target), c);
+        };
     }
 
 public:

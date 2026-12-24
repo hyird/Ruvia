@@ -471,7 +471,7 @@ inline constexpr bool db_owning_byte_buffer<std::vector<std::byte, allocator_typ
 // One value the variadic query()/execute() overloads accept. A type that
 // already denotes a whole parameter sequence -- std::span, std::array, or a
 // vector of db_value -- cannot construct a db_value, and db_statement_policy is
-// excluded so explicit policy arguments never compete with SQL parameters.
+// excluded: it configures a handle or pipeline command, not a SQL value.
 template <typename param_type>
 concept db_parameter = !std::same_as<std::remove_cvref_t<param_type>, db_statement_policy> &&
     (std::constructible_from<db_value, param_type&&> || detail::db_owning_char_string<std::remove_cvref_t<param_type>> || detail::db_owning_byte_buffer<std::remove_cvref_t<param_type>>);

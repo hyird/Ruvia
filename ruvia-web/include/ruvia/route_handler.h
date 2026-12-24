@@ -1,6 +1,7 @@
 #pragma once
 
 #include <concepts>
+#include <cstddef>
 #include <functional>
 #include <type_traits>
 #include <utility>
@@ -63,28 +64,147 @@ struct route_model_arguments final {
     constexpr auto operator+(route_model_arguments<inner_types...>) const noexcept {
         return route_model_arguments<model_types..., inner_types...>{};
     }
+};
 
-    template <typename owner_type, typename result_type>
-    static auto signature(result_type (owner_type::*)(http_handler_context<result_type>&, const model_types&...)) -> result_type;
-    template <typename owner_type, typename result_type>
-    static auto signature(result_type (owner_type::*)(http_handler_context<result_type>&, const model_types&...) const) -> result_type;
-    template <typename owner_type, typename result_type>
-    static auto signature(result_type (owner_type::*)(http_handler_context<result_type>&, const model_types&...) &) -> result_type;
-    template <typename owner_type, typename result_type>
-    static auto signature(result_type (owner_type::*)(http_handler_context<result_type>&, const model_types&...) const&) -> result_type;
+// A controller supplies a member at compile time and its worker-local instance
+// at dispatch. For an explicit route the target itself is the owned callable.
+template <typename target_type, typename models, typename session_type = void, auto member = nullptr>
+struct route_binding;
 
-    template <typename session_type, typename owner_type>
-    static void upgrade_signature(task<void> (owner_type::*)(upgraded_context&, session_type&, const model_types&...));
-    template <typename session_type, typename owner_type>
-    static void upgrade_signature(task<void> (owner_type::*)(upgraded_context&, session_type&, const model_types&...) const);
-    template <typename session_type, typename owner_type>
-    static void upgrade_signature(task<void> (owner_type::*)(upgraded_context&, session_type&, const model_types&...) &);
-    template <typename session_type, typename owner_type>
-    static void upgrade_signature(task<void> (owner_type::*)(upgraded_context&, session_type&, const model_types&...) const&);
+template <typename target_type, typename... model_types, typename session_type, auto member>
+struct route_binding<target_type, route_model_arguments<model_types...>, session_type, member> final {
+private:
+    static constexpr bool is_member = !std::same_as<decltype(member), std::nullptr_t>;
+    static constexpr bool upgraded = !std::is_void_v<session_type>;
 
-    template <typename callback, typename context_type, typename... target_type>
-    static decltype(auto) invoke(callback&& fn, context_type& c, target_type&&... target) {
-        return std::invoke(std::forward<callback>(fn), std::forward<target_type>(target)..., c, validated_model<model_types>(c)...);
+    template <typename... args>
+        requires((is_member && std::invocable<decltype(member), target_type&, args&...>) || (!is_member && std::invocable<target_type&, args&...>))
+    static decltype(auto) call(target_type& target, args&... values) {
+        if constexpr (is_member) {
+            return std::invoke(member, target, values...);
+        } else {
+            return std::invoke(target, values...);
+        }
+    }
+
+    template <typename signature>
+    static consteval bool matches_member() {
+        if constexpr (is_member) {
+            return std::is_convertible_v<decltype(member), signature>;
+        } else {
+            return requires { static_cast<signature>(&target_type::operator()); };
+        }
+    }
+
+    // Invocability alone would allow a shared base, a const session, or
+    // copies/conversions of the validated models. Require the exact arguments.
+    template <typename role, typename... args>
+    static consteval bool matches() {
+        if constexpr (!requires(target_type& target, role& c, args&... values) { call(target, c, values...); }) {
+            return false;
+        } else {
+            using result = decltype(call(std::declval<target_type&>(), std::declval<role&>(), std::declval<args&>()...));
+            using signature = result(role&, args & ...);
+            if constexpr (upgraded ? !std::same_as<result, task<void>> : (!valid_http_handler_return<result> || !std::same_as<role, http_handler_context<result>>)) {
+                return false;
+            } else if constexpr (!is_member && is_move_only_function_v<target_type>) {
+                return []<typename stored>(move_only_function<stored>*) {
+                    return std::same_as<typename function_signature<stored>::plain_type, signature>;
+                }(static_cast<target_type*>(nullptr));
+            } else if constexpr (std::is_class_v<target_type>) {
+                return matches_member<result (target_type::*)(role&, args&...)>() ||
+                    matches_member<result (target_type::*)(role&, args&...) const>() ||
+                    matches_member<result (target_type::*)(role&, args&...) &>() ||
+                    matches_member<result (target_type::*)(role&, args&...) const&>();
+            } else {
+                return std::is_convertible_v<target_type, signature*>;
+            }
+        }
+    }
+
+    template <typename... roles>
+    static constexpr bool consumes_models = sizeof...(model_types) != 0 && matches<roles..., const model_types...>();
+
+    template <typename... roles>
+    static consteval bool accepts() {
+        if constexpr (consumes_models<roles...>) {
+            return true;
+        } else {
+            return matches<roles...>();
+        }
+    }
+
+    static constexpr bool buffered = [] {
+        if constexpr (upgraded) {
+            return false;
+        } else {
+            return accepts<buffered_context>();
+        }
+    }();
+
+public:
+    using context_type = std::conditional_t<buffered, buffered_context, stream_context>;
+    using task_type = std::conditional_t<buffered, task<http_response>, task<void>>;
+
+    static consteval bool valid() {
+        if constexpr (upgraded) {
+            return accepts<upgraded_context, session_type>();
+        } else {
+            return buffered != accepts<stream_context>();
+        }
+    }
+
+private:
+    static decltype(auto) invoke(target_type& target, context_type& c) {
+        auto apply = [&]<typename... roles>(roles&... args) -> decltype(auto) {
+            if constexpr (consumes_models<roles...>) {
+                return call(target, args..., validated_model<model_types>(c)...);
+            } else {
+                // Omission affects injection only; all validators still run upstream.
+                return call(target, args...);
+            }
+        };
+        if constexpr (upgraded) {
+            auto [upgraded_context_value, session] = require_route_upgrade<session_type>(c);
+            return apply(upgraded_context_value, session);
+        } else {
+            return apply(c);
+        }
+    }
+
+    static constexpr bool native_task = std::same_as<decltype(invoke(std::declval<target_type&>(), std::declval<context_type&>())), task_type>;
+
+    static task_type adapt_http(target_type& target, context_type& c) {
+        using result = decltype(invoke(target, c));
+        if constexpr (std::same_as<result, void>) {
+            invoke(target, c);
+            co_return;
+        } else if constexpr (std::same_as<result, http_response>) {
+            co_return invoke(target, c);
+        } else if constexpr (unwrapped_task<result>::is_task) {
+            co_return c.json(co_await invoke(target, c));
+        } else {
+            co_return c.json(invoke(target, c));
+        }
+    }
+
+public:
+    static consteval bool direct() {
+        if constexpr (upgraded) {
+            return false;
+        } else {
+            return native_task && !consumes_models<context_type>;
+        }
+    }
+
+    // Forward native tasks as-is. Only synchronous results and JSON
+    // serialization need an adapter coroutine.
+    [[nodiscard]] static task_type dispatch(target_type& target, context_type& c) {
+        if constexpr (native_task) {
+            return invoke(target, c);
+        } else {
+            return adapt_http(target, c);
+        }
     }
 };
 

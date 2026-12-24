@@ -30,8 +30,10 @@ public:
         release,
     };
 
+    // Direct identifier commands validate caller input; savepoint internals
+    // reuse the owned name and recovery bypasses the local deadline.
     enum class statement_context : std::uint8_t {
-        attached,
+        direct,
         scoped,
         savepoint_recovery,
     };
@@ -75,10 +77,10 @@ public:
     [[nodiscard]] task<db_rows> query_task(const db_query& query, db_statement_policy policy, operation_options options = {});
     [[nodiscard]] task<std::pair<db_rows, std::uint64_t>> query_and_count_task(const db_query& query, const db_query& count, db_statement_policy policy, operation_options options = {});
     template <bool commit_lease>
-    [[nodiscard]] task<void> start_finish(operation_options options, bool attach_to_scope);
+    [[nodiscard]] task<void> start_finish(operation_options options);
     template <typename result_type, bool exec_statement>
-    [[nodiscard]] task<result_type> run_statement(prepared_db_statement statement, db_statement_policy policy, operation_options options = {}, savepoint_op sp_op = savepoint_op::none, std::string savepoint_name = {}, statement_context context = statement_context::attached);
-    [[nodiscard]] task<void> run_identifier_command(std::string_view prefix, std::string_view name, operation_options options, savepoint_op sp_op = savepoint_op::none, statement_context context = statement_context::attached);
+    [[nodiscard]] task<result_type> run_statement(prepared_db_statement statement, db_statement_policy policy, operation_options options = {}, savepoint_op sp_op = savepoint_op::none, std::string savepoint_name = {}, statement_context context = statement_context::direct);
+    [[nodiscard]] task<void> run_identifier_command(std::string_view prefix, std::string_view name, operation_options options, savepoint_op sp_op = savepoint_op::none, statement_context context = statement_context::direct);
     [[nodiscard]] task<void> recover_savepoint(std::string_view name);
     [[nodiscard]] std::optional<task<void>> retire_after_savepoint_failure(operation_guard_type& operation, std::exception_ptr failure);
 

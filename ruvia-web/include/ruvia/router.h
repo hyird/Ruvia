@@ -43,190 +43,13 @@ namespace detail {
 
 class router_state;
 
-// Invocability alone would silently accept the common middleware base or
-// convert a validated model. Match both the role and the model list exactly.
-template <typename context_type, typename fn_type, typename... model_types>
-consteval bool accepts_http_callback() {
-    using target_type = std::decay_t<fn_type>;
-    if constexpr (!std::invocable<target_type&, context_type&, const model_types&...>) {
-        return false;
-    } else {
-        using result_type = std::invoke_result_t<target_type&, context_type&, const model_types&...>;
-        if constexpr (!valid_http_handler_return<result_type> || !std::same_as<context_type, http_handler_context<result_type>>) {
-            return false;
-        } else if constexpr (std::is_class_v<target_type> && !is_move_only_function_v<target_type>) {
-            using call = result_type (target_type::*)(context_type&, const model_types&...);
-            using const_call = result_type (target_type::*)(context_type&, const model_types&...) const;
-            using lvalue_call = result_type (target_type::*)(context_type&, const model_types&...) &;
-            using const_lvalue_call = result_type (target_type::*)(context_type&, const model_types&...) const&;
-            return requires { static_cast<call>(&target_type::operator()); } ||
-                requires { static_cast<const_call>(&target_type::operator()); } ||
-                requires { static_cast<lvalue_call>(&target_type::operator()); } ||
-                requires { static_cast<const_lvalue_call>(&target_type::operator()); };
-        } else {
-            using signature = result_type(context_type&, const model_types&...);
-            return std::is_convertible_v<target_type, signature*> || std::same_as<target_type, move_only_function<signature>>;
-        }
-    }
-}
-
-template <typename context_type, typename fn_type, typename... model_types>
-concept accepts_route_role = accepts_http_callback<context_type, fn_type, model_types...>() ||
-    (sizeof...(model_types) != 0 && accepts_http_callback<context_type, fn_type>());
-
-template <typename fn_type, typename... model_types>
-concept router_http_callback = accepts_route_role<buffered_context, fn_type, model_types...> != accepts_route_role<stream_context, fn_type, model_types...>;
-
-template <typename fn_type, typename... model_types>
-concept router_stream_http_callback = router_http_callback<fn_type, model_types...> && accepts_route_role<stream_context, fn_type, model_types...>;
-
-template <typename fn_type, typename... model_types>
-concept router_websocket_callback =
-    (sizeof...(model_types) > 0 && requires(std::decay_t<fn_type>& fn, upgraded_context& c, websocket& ws) {
-        { fn(c, ws, std::declval<const model_types&>()...) } -> std::same_as<task<void>>;
-    }) || requires(std::decay_t<fn_type>& fn, upgraded_context& c, websocket& ws) {
-        { fn(c, ws) } -> std::same_as<task<void>>;
-    };
-
-template <typename fn_type, typename... model_types>
-concept router_tunnel_callback =
-    (sizeof...(model_types) > 0 && requires(std::decay_t<fn_type>& fn, upgraded_context& c, http_tunnel& tunnel) {
-        { fn(c, tunnel, std::declval<const model_types&>()...) } -> std::same_as<task<void>>;
-    }) || requires(std::decay_t<fn_type>& fn, upgraded_context& c, http_tunnel& tunnel) {
-        { fn(c, tunnel) } -> std::same_as<task<void>>;
-    };
-
-template <typename callback_type, typename... model_types>
-struct router_http_value_adapter final {
-    using models = route_model_arguments<model_types...>;
-    callback_type fn_;
-
-    [[nodiscard]] task<http_response> operator()(buffered_context& c) {
-        using result_type = decltype(models::invoke(fn_, c));
-        if constexpr (std::same_as<result_type, task<http_response>>) {
-            return models::invoke(fn_, c);
-        } else {
-            return invoke_value(c);
-        }
-    }
-
-private:
-    [[nodiscard]] task<http_response> invoke_value(buffered_context& c) {
-        using result_type = decltype(models::invoke(fn_, c));
-        if constexpr (std::same_as<result_type, http_response>) {
-            co_return models::invoke(fn_, c);
-        } else if constexpr (unwrapped_task<result_type>::is_task) {
-            auto model = co_await models::invoke(fn_, c);
-            co_return c.json(model);
-        } else {
-            auto model = models::invoke(fn_, c);
-            co_return c.json(model);
-        }
-    }
-};
-
-template <typename callback_type, typename... model_types>
-struct router_http_stream_adapter final {
-    using models = route_model_arguments<model_types...>;
-    callback_type fn_;
-
-    [[nodiscard]] task<void> operator()(stream_context& c) {
-        if constexpr (std::same_as<decltype(models::invoke(fn_, c)), task<void>>) {
-            return models::invoke(fn_, c);
-        } else {
-            return invoke_sync(c);
-        }
-    }
-
-private:
-    [[nodiscard]] task<void> invoke_sync(stream_context& c) {
-        models::invoke(fn_, c);
-        co_return;
-    }
-};
-
-template <typename callback_type, typename... model_types>
-struct router_websocket_adapter final {
-    callback_type fn_;
-
-    [[nodiscard]] task<void> operator()(stream_context& c) {
-        auto& ws_ctx = detail::require_route_websocket_context(c);
-        auto& ws = detail::require_route_websocket(c);
-        if constexpr (sizeof...(model_types) > 0 && std::invocable<callback_type&, upgraded_context&, websocket&, const model_types&...>) {
-            return fn_(ws_ctx, ws, detail::validated_model<model_types>(c)...);
-        } else {
-            return fn_(ws_ctx, ws);
-        }
-    }
-};
-
-template <typename callback_type, typename... model_types>
-struct router_tunnel_adapter final {
-    callback_type fn_;
-
-    [[nodiscard]] task<void> operator()(stream_context& c) {
-        auto& tun_ctx = detail::require_route_tunnel_context(c);
-        auto& tunnel = detail::require_route_tunnel(c);
-        if constexpr (sizeof...(model_types) > 0 && std::invocable<callback_type&, upgraded_context&, http_tunnel&, const model_types&...>) {
-            return fn_(tun_ctx, tunnel, detail::validated_model<model_types>(c)...);
-        } else {
-            return fn_(tun_ctx, tunnel);
-        }
-    }
-};
-
-template <typename fn_type, typename... model_types>
-[[nodiscard]] auto bind_router_http_callback(fn_type&& fn, route_model_arguments<model_types...>) {
-    using raw_type = std::decay_t<fn_type>;
-    constexpr bool streaming = router_stream_http_callback<fn_type, model_types...>;
-    using role = std::conditional_t<streaming, stream_context, buffered_context>;
-    using handler = std::conditional_t<streaming, router_stream_handler, router_handler>;
-    if (detail::is_null_callable(fn)) {
-        return handler(nullptr);
-    }
-    if constexpr (!accepts_http_callback<role, fn_type, model_types...>()) {
-        // Validation is still performed when the callback omits the models.
-        return bind_router_http_callback(std::forward<fn_type>(fn), route_model_arguments<>{});
-    } else if constexpr (sizeof...(model_types) == 0 && std::same_as<std::invoke_result_t<raw_type&, role&, const model_types&...>, std::conditional_t<streaming, task<void>, task<http_response>>>) {
-        return handler(std::forward<fn_type>(fn));
-    } else if constexpr (streaming) {
-        return handler(router_http_stream_adapter<raw_type, model_types...>{std::forward<fn_type>(fn)});
-    } else {
-        return handler(router_http_value_adapter<raw_type, model_types...>{std::forward<fn_type>(fn)});
-    }
-}
-
-template <typename fn_type, typename... model_types>
-[[nodiscard]] router_stream_handler bind_router_websocket_callback(fn_type&& fn, route_model_arguments<model_types...>) {
-    if (detail::is_null_callable(fn)) {
-        return router_stream_handler(nullptr);
-    }
-    return router_stream_handler(router_websocket_adapter<std::decay_t<fn_type>, model_types...>{std::forward<fn_type>(fn)});
-}
-
-template <typename fn_type, typename... model_types>
-[[nodiscard]] router_stream_handler bind_router_tunnel_callback(fn_type&& fn, route_model_arguments<model_types...>) {
-    if (detail::is_null_callable(fn)) {
-        return router_stream_handler(nullptr);
-    }
-    return router_stream_handler(router_tunnel_adapter<std::decay_t<fn_type>, model_types...>{std::forward<fn_type>(fn)});
-}
-
-template <typename tuple_type, std::size_t... indices>
-constexpr bool all_tuple_prefix_route_modifiers(std::index_sequence<indices...>) noexcept {
-    return (route_modifier<std::remove_cvref_t<std::tuple_element_t<indices, tuple_type>>> && ...);
-}
-
 template <typename tuple_type, std::size_t... indices>
 constexpr bool all_tuple_copyable_route_modifiers(std::index_sequence<indices...>) noexcept {
     return ((route_modifier<std::remove_cvref_t<std::tuple_element_t<indices, tuple_type>>> && std::copy_constructible<std::remove_cvref_t<std::tuple_element_t<indices, tuple_type>>>) && ...);
 }
 
-template <typename...>
-struct route_arg_pack final {};
-
 template <typename tuple_type, typename... template_modifiers, std::size_t... indices>
-    requires(all_tuple_prefix_route_modifiers<tuple_type>(std::index_sequence<indices...>{}))
+    requires(all_tuple_copyable_route_modifiers<tuple_type>(std::index_sequence<indices...>{}))
 constexpr auto merged_route_models(std::index_sequence<indices...>) noexcept {
     return route_models<template_modifiers..., std::remove_cvref_t<std::tuple_element_t<indices, tuple_type>>...>();
 }
@@ -242,102 +65,70 @@ template <typename... template_modifiers, typename tuple_type, std::size_t... in
     return result;
 }
 
-template <typename config_type, typename tuple_type>
-consteval std::size_t upgrade_modifier_count() noexcept {
-    constexpr auto count = std::tuple_size_v<tuple_type>;
-    using last_type = std::remove_cvref_t<std::tuple_element_t<count - 1, tuple_type>>;
-    return std::same_as<last_type, config_type> ? count - 2 : count - 1;
-}
-
-template <typename config_type, typename tuple_type>
-[[nodiscard]] config_type take_upgrade_config(tuple_type& args) {
-    constexpr auto index = upgrade_modifier_count<config_type, tuple_type>() + 1;
-    if constexpr (index < std::tuple_size_v<tuple_type>) {
-        return std::forward<std::tuple_element_t<index, tuple_type>>(std::get<index>(args));
-    } else {
-        return {};
-    }
-}
-
-template <typename... args_types>
-concept http_route_args = sizeof...(args_types) >= 1 && all_tuple_copyable_route_modifiers<std::tuple<args_types&&...>>(std::make_index_sequence<sizeof...(args_types) - 1>{});
-
-template <typename prefix_models, typename args_pack, typename... template_modifiers>
-struct route_arg_checker;
-
-template <typename... prefix_model_types, typename... args_types, typename... template_modifiers>
-struct route_arg_checker<route_model_arguments<prefix_model_types...>, route_arg_pack<args_types...>, template_modifiers...> final {
-    static constexpr bool http() noexcept {
-        if constexpr (!http_route_args<args_types...>) {
+// The same split drives constraints and registration: a modifier prefix,
+// one owned handler, and (only for upgrades) an optional trailing config.
+template <typename session_type, typename prefix_models, typename tuple_type, typename... template_modifiers>
+struct route_arguments final {
+    using config_type = std::conditional_t<std::same_as<session_type, websocket>, websocket_route_config, http_tunnel_route_config>;
+    static constexpr auto count = std::tuple_size_v<tuple_type>;
+    static constexpr bool has_config = [] {
+        if constexpr (std::is_void_v<session_type> || count == 0) {
             return false;
         } else {
-            using tuple_type = std::tuple<args_types&&...>;
-            constexpr std::size_t mod_count = sizeof...(args_types) - 1;
-            using models_type = decltype(route_model_arguments<prefix_model_types...>{} + merged_route_models<tuple_type, template_modifiers...>(std::make_index_sequence<mod_count>{}));
-            using handler_type = std::tuple_element_t<mod_count, tuple_type>;
-            return []<typename... model_types>(route_model_arguments<model_types...>) {
-                return router_http_callback<handler_type, model_types...>;
-            }(models_type{});
+            return std::same_as<std::remove_cvref_t<std::tuple_element_t<count - 1, tuple_type>>, config_type>;
+        }
+    }();
+    static constexpr auto tail = has_config ? 2U : 1U;
+    static constexpr auto handler_index = count < tail ? 0 : count - tail;
+    static constexpr auto indices = std::make_index_sequence<handler_index>{};
+
+    static consteval auto binding() {
+        using fn_type = std::tuple_element_t<handler_index, tuple_type>;
+        using models = decltype(prefix_models{} + merged_route_models<tuple_type, template_modifiers...>(indices));
+        return route_binding<std::decay_t<fn_type>, models, session_type>{};
+    }
+
+    static consteval bool valid() {
+        if constexpr (count < tail || !all_tuple_copyable_route_modifiers<tuple_type>(indices)) {
+            return false;
+        } else {
+            using fn_type = std::tuple_element_t<handler_index, tuple_type>;
+            return (std::is_void_v<session_type> || !route_modifier<std::remove_cvref_t<fn_type>>) &&
+                std::constructible_from<std::decay_t<fn_type>, fn_type> && decltype(binding())::valid();
         }
     }
 
-    static constexpr bool stream() noexcept {
-        if constexpr (!http_route_args<args_types...>) {
-            return false;
+    [[nodiscard]] static config_type take_config(tuple_type& args) {
+        if constexpr (has_config) {
+            return std::get<count - 1>(std::move(args));
         } else {
-            using tuple_type = std::tuple<args_types&&...>;
-            constexpr std::size_t mod_count = sizeof...(args_types) - 1;
-            using models_type = decltype(route_model_arguments<prefix_model_types...>{} + merged_route_models<tuple_type, template_modifiers...>(std::make_index_sequence<mod_count>{}));
-            using handler_type = std::tuple_element_t<mod_count, tuple_type>;
-            return []<typename... model_types>(route_model_arguments<model_types...>) {
-                return router_stream_http_callback<handler_type, model_types...>;
-            }(models_type{});
+            return {};
         }
     }
 
-    template <typename config_type>
-    static constexpr bool upgrade() noexcept {
-        if constexpr (sizeof...(args_types) < 2) {
-            return false;
+    [[nodiscard]] static auto bind(tuple_type& args) {
+        using fn_type = std::tuple_element_t<handler_index, tuple_type>;
+        using route = decltype(binding());
+        using signature = typename route::task_type(typename route::context_type&);
+        using handler = move_only_function<signature>;
+        auto&& fn = std::get<handler_index>(std::move(args));
+        if (is_null_callable(fn)) {
+            return handler(nullptr);
+        }
+        if constexpr (route::direct() && std::constructible_from<handler, fn_type>) {
+            return handler(std::forward<fn_type>(fn));
         } else {
-            using tuple_type = std::tuple<args_types&&...>;
-            constexpr auto mod_count = upgrade_modifier_count<config_type, tuple_type>();
-            if constexpr (mod_count == 0 || !all_tuple_copyable_route_modifiers<tuple_type>(std::make_index_sequence<mod_count>{})) {
-                return false;
-            } else {
-                using models_type = decltype(route_model_arguments<prefix_model_types...>{} + merged_route_models<tuple_type, template_modifiers...>(std::make_index_sequence<mod_count>{}));
-                using handler_type = std::tuple_element_t<mod_count, tuple_type>;
-                return !route_modifier<std::remove_cvref_t<handler_type>> && []<typename... model_types>(route_model_arguments<model_types...>) {
-                    if constexpr (std::same_as<config_type, websocket_route_config>) {
-                        return router_websocket_callback<handler_type, model_types...>;
-                    } else {
-                        return router_tunnel_callback<handler_type, model_types...>;
-                    }
-                }(models_type{});
-            }
+            struct adapter final {
+                std::decay_t<fn_type> fn_;
+
+                auto operator()(typename route::context_type& c) {
+                    return route::dispatch(fn_, c);
+                }
+            };
+            return function_access::make<signature, adapter>(std::forward<fn_type>(fn));
         }
     }
 };
-
-template <typename prefix_models, typename args_pack, typename... template_modifiers>
-constexpr bool check_http_route_args() noexcept {
-    return route_arg_checker<prefix_models, args_pack, template_modifiers...>::http();
-}
-
-template <typename prefix_models, typename args_pack, typename... template_modifiers>
-constexpr bool check_stream_http_route_args() noexcept {
-    return route_arg_checker<prefix_models, args_pack, template_modifiers...>::stream();
-}
-
-template <typename prefix_models, typename args_pack, typename... template_modifiers>
-constexpr bool check_websocket_variadic_args() noexcept {
-    return route_arg_checker<prefix_models, args_pack, template_modifiers...>::template upgrade<websocket_route_config>();
-}
-
-template <typename prefix_models, typename args_pack, typename... template_modifiers>
-constexpr bool check_tunnel_variadic_args() noexcept {
-    return route_arg_checker<prefix_models, args_pack, template_modifiers...>::template upgrade<http_tunnel_route_config>();
-}
 
 template <typename models_arg>
 struct route_group_for_models;
@@ -365,7 +156,7 @@ public:
     // owned before return; template and constructed value modifiers reuse
     // middleware/body policies in registration order before the trailing handler.
     template <route_modifier... modifiers, typename... args_types>
-        requires(check_http_route_args<prefix_models_type, route_arg_pack<args_types...>, modifiers...>())
+        requires(route_arguments<void, prefix_models_type, std::tuple<args_types&&...>, modifiers...>::valid())
     derived_type& add(std::string_view method, std::string_view path, args_types&&... args) & RUVIA_LIFETIMEBOUND {
         auto& derived = self();
         derived.registration_router().template register_http<prefix_models_type, modifiers...>(derived.registration_descriptors(), std::string(method), derived.resolve_registration_path(path), std::forward<args_types>(args)...);
@@ -373,65 +164,57 @@ public:
     }
 
     template <route_modifier... modifiers, typename... args_types>
-        requires(check_http_route_args<prefix_models_type, route_arg_pack<args_types...>, modifiers...>())
+        requires(route_arguments<void, prefix_models_type, std::tuple<args_types&&...>, modifiers...>::valid())
     derived_type& get(std::string_view path, args_types&&... args) & RUVIA_LIFETIMEBOUND {
         return add<modifiers...>("GET", path, std::forward<args_types>(args)...);
     }
 
     template <route_modifier... modifiers, typename... args_types>
-        requires(check_http_route_args<prefix_models_type, route_arg_pack<args_types...>, modifiers...>())
+        requires(route_arguments<void, prefix_models_type, std::tuple<args_types&&...>, modifiers...>::valid())
     derived_type& post(std::string_view path, args_types&&... args) & RUVIA_LIFETIMEBOUND {
         return add<modifiers...>("POST", path, std::forward<args_types>(args)...);
     }
 
     template <route_modifier... modifiers, typename... args_types>
-        requires(check_http_route_args<prefix_models_type, route_arg_pack<args_types...>, modifiers...>())
+        requires(route_arguments<void, prefix_models_type, std::tuple<args_types&&...>, modifiers...>::valid())
     derived_type& put(std::string_view path, args_types&&... args) & RUVIA_LIFETIMEBOUND {
         return add<modifiers...>("PUT", path, std::forward<args_types>(args)...);
     }
 
     template <route_modifier... modifiers, typename... args_types>
-        requires(check_http_route_args<prefix_models_type, route_arg_pack<args_types...>, modifiers...>())
+        requires(route_arguments<void, prefix_models_type, std::tuple<args_types&&...>, modifiers...>::valid())
     derived_type& patch(std::string_view path, args_types&&... args) & RUVIA_LIFETIMEBOUND {
         return add<modifiers...>("PATCH", path, std::forward<args_types>(args)...);
     }
 
     template <route_modifier... modifiers, typename... args_types>
-        requires(check_http_route_args<prefix_models_type, route_arg_pack<args_types...>, modifiers...>())
+        requires(route_arguments<void, prefix_models_type, std::tuple<args_types&&...>, modifiers...>::valid())
     derived_type& delete_(std::string_view path, args_types&&... args) & RUVIA_LIFETIMEBOUND {
         return add<modifiers...>("DELETE", path, std::forward<args_types>(args)...);
     }
 
     template <route_modifier... modifiers, typename... args_types>
-        requires(check_http_route_args<prefix_models_type, route_arg_pack<args_types...>, modifiers...>())
+        requires(route_arguments<void, prefix_models_type, std::tuple<args_types&&...>, modifiers...>::valid())
     derived_type& head(std::string_view path, args_types&&... args) & RUVIA_LIFETIMEBOUND {
         return add<modifiers...>("HEAD", path, std::forward<args_types>(args)...);
     }
 
     template <route_modifier... modifiers, typename... args_types>
-        requires(check_http_route_args<prefix_models_type, route_arg_pack<args_types...>, modifiers...>())
+        requires(route_arguments<void, prefix_models_type, std::tuple<args_types&&...>, modifiers...>::valid())
     derived_type& options(std::string_view path, args_types&&... args) & RUVIA_LIFETIMEBOUND {
         return add<modifiers...>("OPTIONS", path, std::forward<args_types>(args)...);
     }
 
-    template <route_modifier... modifiers, typename... args_types>
-        requires(check_stream_http_route_args<prefix_models_type, route_arg_pack<args_types...>, modifiers...>())
-    derived_type& stream(std::string_view method, std::string_view path, args_types&&... args) & RUVIA_LIFETIMEBOUND {
-        return add<modifiers...>(method, path, std::forward<args_types>(args)...);
-    }
-
     // The WebSocket route of `path`: `(upgraded_context&, websocket&, const Models&...) -> task<void>`.
     template <route_modifier... modifiers, typename fn_type>
-        requires(!route_modifier<std::remove_cvref_t<fn_type>> && []<typename... model_types>(route_model_arguments<model_types...>) {
-            return router_websocket_callback<fn_type, model_types...>;
-        }(prefix_models_type{} + route_models<modifiers...>()))
+        requires(route_arguments<::ruvia::websocket, prefix_models_type, std::tuple<fn_type&&>, modifiers...>::valid())
     derived_type& websocket(std::string_view path, fn_type&& handler, websocket_route_config config = {}) & RUVIA_LIFETIMEBOUND {
         auto& derived = self();
         derived.registration_router().template register_websocket<prefix_models_type, modifiers...>(derived.registration_descriptors(), derived.resolve_registration_path(path), std::forward<fn_type>(handler), std::move(config));
         return derived;
     }
     template <route_modifier... modifiers, typename first_modifier, typename... rest_types>
-        requires(route_modifier<std::remove_cvref_t<first_modifier>> && check_websocket_variadic_args<prefix_models_type, route_arg_pack<first_modifier, rest_types...>, modifiers...>())
+        requires(route_modifier<std::remove_cvref_t<first_modifier>> && route_arguments<::ruvia::websocket, prefix_models_type, std::tuple<first_modifier&&, rest_types&&...>, modifiers...>::valid())
     derived_type& websocket(std::string_view path, first_modifier&& first, rest_types&&... rest) & RUVIA_LIFETIMEBOUND {
         auto& derived = self();
         derived.registration_router().template register_websocket<prefix_models_type, modifiers...>(derived.registration_descriptors(), derived.resolve_registration_path(path), std::forward<first_modifier>(first), std::forward<rest_types>(rest)...);
@@ -440,16 +223,14 @@ public:
 
     // CONNECT to host:port or "*": `(upgraded_context&, http_tunnel&, const Models&...) -> task<void>`.
     template <route_modifier... modifiers, typename fn_type>
-        requires(!route_modifier<std::remove_cvref_t<fn_type>> && []<typename... model_types>(route_model_arguments<model_types...>) {
-            return router_tunnel_callback<fn_type, model_types...>;
-        }(prefix_models_type{} + route_models<modifiers...>()))
+        requires(route_arguments<http_tunnel, prefix_models_type, std::tuple<fn_type&&>, modifiers...>::valid())
     derived_type& connect(std::string_view authority, fn_type&& handler, http_tunnel_route_config config = {}) & RUVIA_LIFETIMEBOUND {
         auto& derived = self();
         derived.registration_router().template register_tunnel<prefix_models_type, modifiers...>(derived.registration_descriptors(), {}, std::string(authority), std::forward<fn_type>(handler), std::move(config));
         return derived;
     }
     template <route_modifier... modifiers, typename first_modifier, typename... rest_types>
-        requires(route_modifier<std::remove_cvref_t<first_modifier>> && check_tunnel_variadic_args<prefix_models_type, route_arg_pack<first_modifier, rest_types...>, modifiers...>())
+        requires(route_modifier<std::remove_cvref_t<first_modifier>> && route_arguments<http_tunnel, prefix_models_type, std::tuple<first_modifier&&, rest_types&&...>, modifiers...>::valid())
     derived_type& connect(std::string_view authority, first_modifier&& first, rest_types&&... rest) & RUVIA_LIFETIMEBOUND {
         auto& derived = self();
         derived.registration_router().template register_tunnel<prefix_models_type, modifiers...>(derived.registration_descriptors(), {}, std::string(authority), std::forward<first_modifier>(first), std::forward<rest_types>(rest)...);
@@ -458,9 +239,7 @@ public:
 
     // Extended CONNECT protocol on `path`: `(upgraded_context&, http_tunnel&, const Models&...) -> task<void>`.
     template <route_modifier... modifiers, typename fn_type>
-        requires(!route_modifier<std::remove_cvref_t<fn_type>> && []<typename... model_types>(route_model_arguments<model_types...>) {
-            return router_tunnel_callback<fn_type, model_types...>;
-        }(prefix_models_type{} + route_models<modifiers...>()))
+        requires(route_arguments<http_tunnel, prefix_models_type, std::tuple<fn_type&&>, modifiers...>::valid())
     derived_type& connect_protocol(std::string_view protocol, std::string_view path, fn_type&& handler, http_tunnel_route_config config = {}) & RUVIA_LIFETIMEBOUND {
         auto& derived = self();
         auto& owner = derived.registration_router();
@@ -469,7 +248,7 @@ public:
         return derived;
     }
     template <route_modifier... modifiers, typename first_modifier, typename... rest_types>
-        requires(route_modifier<std::remove_cvref_t<first_modifier>> && check_tunnel_variadic_args<prefix_models_type, route_arg_pack<first_modifier, rest_types...>, modifiers...>())
+        requires(route_modifier<std::remove_cvref_t<first_modifier>> && route_arguments<http_tunnel, prefix_models_type, std::tuple<first_modifier&&, rest_types&&...>, modifiers...>::valid())
     derived_type& connect_protocol(std::string_view protocol, std::string_view path, first_modifier&& first, rest_types&&... rest) & RUVIA_LIFETIMEBOUND {
         auto& derived = self();
         auto& owner = derived.registration_router();
@@ -669,41 +448,29 @@ private:
     router& register_http(descriptor_view prefix_descriptors, std::string method, std::string path, args_types&&... args) {
         registration_guard guard(*this);
         auto tuple = std::forward_as_tuple(std::forward<args_types>(args)...);
-        constexpr auto mod_count = sizeof...(args_types) - 1;
-        constexpr auto indices = std::make_index_sequence<mod_count>{};
-        auto descriptors = detail::build_route_descriptors<template_modifiers...>(prefix_descriptors, tuple, indices);
-        const auto models = prefix_models{} + detail::merged_route_models<decltype(tuple), template_modifiers...>(indices);
-        using handler_type = std::tuple_element_t<mod_count, decltype(tuple)>;
-        auto bound = detail::bind_router_http_callback(std::forward<handler_type>(std::get<mod_count>(tuple)), models);
-        return add_http(std::move(method), std::move(path), std::move(bound), std::move(descriptors));
+        using arguments = detail::route_arguments<void, prefix_models, decltype(tuple), template_modifiers...>;
+        auto descriptors = detail::build_route_descriptors<template_modifiers...>(prefix_descriptors, tuple, arguments::indices);
+        return add_http(std::move(method), std::move(path), arguments::bind(tuple), std::move(descriptors));
     }
 
     template <typename prefix_models, route_modifier... template_modifiers, typename... args_types>
     router& register_websocket(descriptor_view prefix_descriptors, std::string path, args_types&&... args) {
         registration_guard guard(*this);
         auto tuple = std::forward_as_tuple(std::forward<args_types>(args)...);
-        auto config = detail::take_upgrade_config<websocket_route_config>(tuple);
-        constexpr auto mod_count = detail::upgrade_modifier_count<websocket_route_config, decltype(tuple)>();
-        constexpr auto indices = std::make_index_sequence<mod_count>{};
-        auto descriptors = detail::build_route_descriptors<template_modifiers...>(prefix_descriptors, tuple, indices);
-        const auto models = prefix_models{} + detail::merged_route_models<decltype(tuple), template_modifiers...>(indices);
-        using handler_type = std::tuple_element_t<mod_count, decltype(tuple)>;
-        auto bound = detail::bind_router_websocket_callback(std::forward<handler_type>(std::get<mod_count>(tuple)), models);
-        return add_websocket(std::move(path), std::move(bound), std::move(config), std::move(descriptors));
+        using arguments = detail::route_arguments<::ruvia::websocket, prefix_models, decltype(tuple), template_modifiers...>;
+        auto config = arguments::take_config(tuple);
+        auto descriptors = detail::build_route_descriptors<template_modifiers...>(prefix_descriptors, tuple, arguments::indices);
+        return add_websocket(std::move(path), arguments::bind(tuple), std::move(config), std::move(descriptors));
     }
 
     template <typename prefix_models, route_modifier... template_modifiers, typename... args_types>
     router& register_tunnel(descriptor_view prefix_descriptors, std::string protocol, std::string target, args_types&&... args) {
         registration_guard guard(*this);
         auto tuple = std::forward_as_tuple(std::forward<args_types>(args)...);
-        const auto config = detail::take_upgrade_config<http_tunnel_route_config>(tuple);
-        constexpr auto mod_count = detail::upgrade_modifier_count<http_tunnel_route_config, decltype(tuple)>();
-        constexpr auto indices = std::make_index_sequence<mod_count>{};
-        auto descriptors = detail::build_route_descriptors<template_modifiers...>(prefix_descriptors, tuple, indices);
-        const auto models = prefix_models{} + detail::merged_route_models<decltype(tuple), template_modifiers...>(indices);
-        using handler_type = std::tuple_element_t<mod_count, decltype(tuple)>;
-        auto bound = detail::bind_router_tunnel_callback(std::forward<handler_type>(std::get<mod_count>(tuple)), models);
-        return add_tunnel(std::move(protocol), std::move(target), std::move(bound), config, std::move(descriptors));
+        using arguments = detail::route_arguments<http_tunnel, prefix_models, decltype(tuple), template_modifiers...>;
+        const auto config = arguments::take_config(tuple);
+        auto descriptors = detail::build_route_descriptors<template_modifiers...>(prefix_descriptors, tuple, arguments::indices);
+        return add_tunnel(std::move(protocol), std::move(target), arguments::bind(tuple), config, std::move(descriptors));
     }
 
     router& bind_erased_client_extension(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) &;

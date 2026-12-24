@@ -96,8 +96,8 @@ struct sync_sp_fn final {
         return 1;
     }
 };
-template <typename e, typename f>
-concept accepts_in_transaction = requires(const e& x, f fn) { x.in_transaction(fn); };
+template <typename e, typename f, typename... options>
+concept accepts_in_transaction = requires(const e& x, f fn, options... opts) { x.in_transaction(fn, opts...); };
 template <typename t, typename f>
 concept accepts_in_savepoint = requires(t& x, f fn) { x.in_savepoint("sp", fn); };
 
@@ -105,6 +105,10 @@ static_assert(can_derive_db_options<db_transaction&> && !can_derive_db_options<c
 static_assert(can_derive_db_options<const db_transaction_operations&> && can_derive_db_options<db_transaction_operations>);
 static_assert(!has_db_close<db_client> && has_db_close<db_stream_result>);
 static_assert(!accepts_in_transaction<db_executor, sync_tx_fn> && !accepts_in_savepoint<db_transaction, sync_sp_fn>);
+using async_tx_fn = task<void> (*)(db_transaction&);
+static_assert(accepts_in_transaction<db_executor, async_tx_fn, db_transaction_options>);
+static_assert(!accepts_in_transaction<db_executor, async_tx_fn, operation_options>);
+static_assert(!accepts_in_transaction<db_executor, async_tx_fn, db_transaction_options, operation_options>);
 
 RUVIA_DB_ENTITY(ent_user, "users", db_column<"id", int>, db_column<"name", std::string, db_column_options{.nullable_ = true}>);
 RUVIA_DB_ENTITY(ent_owned, "owned", db_column<"text", model_string>, db_column<"values", std::vector<std::optional<std::string>>>);

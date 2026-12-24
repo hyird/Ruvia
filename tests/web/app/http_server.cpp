@@ -397,7 +397,7 @@ ruvia::task<void> run_worker_only_blocking_cancellation(asio::io_context& io, co
     std::atomic<bool> worker_clear{false}, shut_saw_stop{false};
 
     ruvia::router routes(worker);
-    routes.stream("GET", "/ctx-disconnect", [&](ruvia::stream_context& c) -> ruvia::task<void> {
+    routes.get("/ctx-disconnect", [&](ruvia::stream_context& c) -> ruvia::task<void> {
         EXPECT_THROW((void)c.run_blocking([] {
             return 1;
         }, static_cast<ruvia::blocking_cancellation>(99)),

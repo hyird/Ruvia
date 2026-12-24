@@ -29,7 +29,7 @@
 ## 1. 定位、Target 与公开头
 
 - **定位**：`ruvia::web` 是 Ruvia 的纯 Web 应用框架与异步 I/O 驱动层：服务器与监听、路由与控制器、中间件、声明式请求绑定、静态文件、限流、会话抽象、TLS / QUIC、出站 HTTP / TCP 客户端、JWT 与密码学原语；**零数据库 / Redis 依赖与零 DB / Redis 条件宏**（数据访问层独立位于可选 target [`ruvia::db`](ruvia-db.md)）。
-- **依赖方向**：公开链接 [`ruvia::core`](ruvia-core.md)（协程、事件循环、阻塞池、停止令牌）与 [`ruvia::http`](ruvia-http.md)（Sans-I/O 协议引擎）；本手册只描述 `ruvia-web/include/ruvia/` 安装头（64 个，含声明式模型 / JSON / Form / 校验原语）中的非 `detail` 公开 API，来自其他 target 的类型只链接到其所有者文档。
+- **依赖方向**：公开链接 [`ruvia::core`](ruvia-core.md)（协程、事件循环、阻塞池、停止令牌）与 [`ruvia::http`](ruvia-http.md)（Sans-I/O 协议引擎）；本手册只描述 `ruvia-web/include/ruvia/` 安装头（含声明式模型 / JSON / Form / 校验原语）中的非 `detail` 公开 API，来自其他 target 的类型只链接到其所有者文档。
 - **命名空间**：全部公开符号位于 `namespace ruvia`；`detail` 命名空间与 `RUVIA_DETAIL_*` 宏不是公开契约。
 
 <a id="web-cmake"></a>
@@ -41,20 +41,13 @@ find_package(ruvia REQUIRED COMPONENTS core http web)   # 纯 Web，零 DB/Redis
 target_link_libraries(my_service PRIVATE ruvia::web)
 ```
 
-| CMake 选项 | 默认值 | `ruvia::web` 新增内容 | Web 追加的依赖 |
-| --- | --- | --- | --- |
-| `RUVIA_BUILD_WEB` | `ON` | 62 个无条件公开安装头；要求 `RUVIA_BUILD_CORE` 与 `RUVIA_BUILD_HTTP` | `OpenSSL 3.0+`（`SSL`、`Crypto`） |
-| `RUVIA_ENABLE_HTTP2` | `ON` | 头内 `RUVIA_ENABLE_HTTP2` 段（HTTP/2 服务端会话、客户端、观测类型） | — |
-| `RUVIA_ENABLE_HTTP3` | `ON` | 头内 `RUVIA_ENABLE_HTTP3` 段（HTTP/3 / QUIC 监听、客户端、观测类型）与 2 个 QUIC 公开头（`"ruvia/http3_quic_tls.h"`、`"ruvia/quic_connection_id.h"`）；与 `RUVIA_ENABLE_HTTP2` 相互独立 | `ngtcp2` OpenSSL QUIC crypto |
-
-- **编译宏**：`ruvia::web` 继承的 PUBLIC 编译定义与选项见 [公开编译定义与选项](README.md#21-cmake-选项与条件编译宏)。
-- **门槛单一来源**：安装头集合由 [`ruvia-web/src/sources.cmake`](../ruvia-web/src/sources.cmake) 各功能组的 `PUBLIC_HEADERS` 显式列出；未启用功能既不编译源码也不安装对应头。
-- **数据层分离**：`RUVIA_BUILD_DB`、`RUVIA_ENABLE_MARIADB`、`RUVIA_ENABLE_POSTGRESQL`、`RUVIA_ENABLE_REDIS` 及其对应宏均归属 [`ruvia::db`](ruvia-db.md)，不影响 `ruvia::web` 的编译与链接。
+- **构建选项**：见[公开编译定义与选项](README.md#21-cmake-选项与条件编译宏)。Web 依赖 OpenSSL 3.0+（`SSL`、`Crypto`），启用 HTTP/3 时还依赖 ngtcp2 的 OpenSSL QUIC 适配层。SQL 与 Redis 驱动仅影响 [`ruvia::db`](ruvia-db.md)。
+- **安装条件**：下表按功能宏标注，具体安装集合由 [`ruvia-web/src/sources.cmake`](../ruvia-web/src/sources.cmake) 的 `PUBLIC_HEADERS` 决定。
 - **静态库控制器**：用 `ruvia_link_controllers` 保留静态注册所需的目标文件；接入方式与示例见[控制器链接说明](README.md#ruvia-link-controllers)。
 
 <a id="web-headers"></a>
 
-### 1.2 公开头索引（64 个）
+### 1.2 公开头索引
 
 | 公开头（`ruvia-web/include/ruvia/`） | 章节 | 门槛 | 主题 |
 | --- | --- | --- | --- |
@@ -1716,16 +1709,20 @@ public:
 #include "ruvia/http_server.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/router.h"
+#include "ruvia/streaming.h"
 
 // 位于所属 loop 的服务协程内；server.shutdown() 完成前保持 routes 存活。
 ruvia::router routes(loop.worker());
 routes.controllers<users_controller>();
 routes.set_rate_limit({.rule_ = {.max_requests_ = 100, .window_ = std::chrono::seconds(1)}});
-routes.get("/items/:id", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
-    co_return c.text(std::string(c.request().param("id").value()));
+routes.get("/items/:id", [](ruvia::buffered_context& c) {
+    return c.text(std::string(c.request().param("id").value()));
 });
-routes.post<ruvia::body_limit<4096>>("/items", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
-    co_return c.response_body({.status_ = ruvia::http_status::created});
+routes.post<ruvia::body_limit<4096>>("/items", [](ruvia::buffered_context& c) {
+    return c.response_body({.status_ = ruvia::http_status::created});
+});
+routes.get("/health", [](ruvia::stream_context& c) -> ruvia::task<void> {
+    co_await c.stream().finish();
 });
 routes.websocket("/ws", [](ruvia::upgraded_context&, ruvia::websocket& ws) -> ruvia::task<void> {
     while (auto message = co_await ws.read()) {
@@ -1737,7 +1734,7 @@ ruvia::http_server server(loop,
     {.request_stream_ = [&](ruvia::request_stream& stream) { return routes.dispatch(stream); }});
 ```
 
-- **处理器参数与返回值**：返回 `http_response`、可序列化模型 `M`、`task<http_response>` 或 `task<M>` 时首参必须为 `buffered_context&`；返回 `void` 或 `task<void>` 时必须为 `stream_context&`。不接受以公共基类 `context&` 代替路由角色；WebSocket 路由以 `(upgraded_context&, websocket&)`、隧道路由以 `(upgraded_context&, http_tunnel&)` 为前两参；需要消费校验结果时追加[模型参数](#api-model-binding-h)。
+- **处理器参数与返回值**：缓冲和流式响应都用 `get`、`post` 等方法或 `add` 注册。返回 `http_response`、可序列化模型 `M`、`task<http_response>` 或 `task<M>` 时首参必须为 `buffered_context&`；返回 `void` 或 `task<void>` 时必须为 `stream_context&`。`c.stream()` 等方法用于写出响应。WebSocket 与隧道路由分别接收 `(upgraded_context&, websocket&)` 和 `(upgraded_context&, http_tunnel&)`，返回 `task<void>`。所有路由都要求上下文与会话的引用类型精确匹配，不接受公共基类 `context&` 或隐式转换；可按声明顺序追加全部[模型参数](#api-model-binding-h)的 `const&`，省略时校验仍会执行。
 - **路由分组与值传递修饰符**：`router::group(prefix, ...)` 与 `route_group::group(prefix, ...)` 支持返回保留组级模型类型列表的可链式嵌套 `route_group<GroupModels...>` 句柄（使组内路由拥有与 `RUVIA_GROUP_BEGIN` 一致的编译期模型签名校验，全部链式方法均标 `& RUVIA_LIFETIMEBOUND`）或接收 `[](auto& group) {}` 回调作用域，自动规范化路径拼接并继承组级中间件；所有路由注册与分组入口既支持模板实参修饰符（如 `add<body_limit<4096>>(...)`），也支持在 handler 前直接按值传入有状态修饰符（如 `get("/login", rate_limit({.rps_ = 5}), handler)`）。所有按值传递的中间件（宿主级、组级与单路由级）统一要求 `std::copy_constructible`，支持多 Worker 安全克隆且杜绝移后空壳，并在 `freeze()` 失败时完整回滚保留。
 - **注册与封存**：路由注册、创建分组和 `route_group::use` 仅限所属 Worker 在配置可编辑时执行，否则抛 `std::logic_error`。注册先保存路由文本和升级配置，再接管修饰符和处理器；接管期间重入同一 `router` 修改配置或调用 `freeze()` 也抛 `std::logic_error`。`freeze()` 成功后，已取得的组句柄也不能再修改配置。
 - **分组回调**：由调用方持有，`group()` 在组构造完成后于所属 Worker 同步调用一次，允许在回调中注册子路由和嵌套分组，不留存回调；空回调抛 `std::invalid_argument`。
@@ -1758,12 +1755,11 @@ ruvia::http_server server(loop,
 | `router(const router&) = delete` / `operator=(const router&) = delete` / `router(router&&) = delete` / `operator=(router&&) = delete` | 地址固定持有，不可复制或移动 |
 | `template <typename... controller_types> requires(sizeof...(controller_types) > 0) router& controllers() & RUVIA_LIFETIMEBOUND` | 挂载宏声明的控制器（`RUVIA_ROUTES_BEGIN`…`RUVIA_ROUTES_END`）；`freeze()` 时在本 router 构造每个控制器的独立实例 |
 | `template <route_modifier... modifiers, typename... args_types> router& add(std::string_view method, std::string_view path, args_types&&... args) & RUVIA_LIFETIMEBOUND` | HTTP 路由（`args` 为零或多个按值传递的 `route_modifier` + 末尾处理器，自动区分 `task<http_response>` / `http_response` / `task<M>` / `M` 缓冲与 `task<void>` / `void` 流式处理器）；`method` 为区分大小写的 HTTP token，扩展方法同样仅允许静态路径 |
-| `template <route_modifier... modifiers, typename... args_types> router& get/post/put/patch/delete_/head/options(std::string_view path, args_types&&... args) & RUVIA_LIFETIMEBOUND` | 对应标准 HTTP 方法的便捷路由入口，支持前置值传递修饰符与同步/Model 返回值 |
-| `template <route_modifier... modifiers, typename... args_types> router& stream(std::string_view method, std::string_view path, args_types&&... args) & RUVIA_LIFETIMEBOUND` | 显式响应流路由（`task<void>` / `void` 处理器，支持前置值传递修饰符） |
+| `template <route_modifier... modifiers, typename... args_types> router& get/post/put/patch/delete_/head/options(std::string_view path, args_types&&... args) & RUVIA_LIFETIMEBOUND` | 对应标准 HTTP 方法的便捷路由入口，与 `add` 一样支持前置值传递修饰符和全部缓冲、流式处理器签名 |
 | `template <route_modifier... modifiers, typename... args_types> router& websocket(std::string_view path, args_types&&... args) & RUVIA_LIFETIMEBOUND` | WebSocket 路由（支持前置值传递修饰符与可选末尾 `websocket_route_config`）：HTTP/1.1 Upgrade `GET` 或扩展 CONNECT（RFC 8441、RFC 9220）；对应 `RUVIA_GET_WS` |
 | `template <route_modifier... modifiers, typename... args_types> router& connect(std::string_view authority, args_types&&... args) & RUVIA_LIFETIMEBOUND` | 普通 `CONNECT`（支持前置值传递修饰符与可选末尾 `http_tunnel_route_config`）：精确 `host:port` 或 `"*"`（RFC 9110 §9.3.6），终端以 `200` 建立隧道；对应 `RUVIA_CONNECT` |
 | `template <route_modifier... modifiers, typename... args_types> router& connect_protocol(std::string_view protocol, std::string_view path, args_types&&... args) & RUVIA_LIFETIMEBOUND` | 扩展 CONNECT 协议（支持前置值传递修饰符与可选末尾 `http_tunnel_route_config`）；`"connect-udp"`（RFC 9298）同时接受 HTTP/1.1 Upgrade（`101`）并隐含 HTTP Datagrams；对应 `RUVIA_CONNECT_PROTOCOL` |
-| `template <route_modifier... modifiers, typename... args_types> route_group<...> group(std::string_view prefix, args_types&&... group_modifiers) & RUVIA_LIFETIMEBOUND`<br>`template <route_modifier... modifiers, typename... args_types> router& group(std::string_view prefix, args_types&&... args) & RUVIA_LIFETIMEBOUND` | 创建继承前缀、组级中间件与组级模型类型列表的 `route_group<GroupModels...>` 句柄（移动唯一、移动赋值 `= delete`、借用 `router`）或在回调 `[](auto& group) {}` 内注册子路由；`template <typename... group_models> class route_group final` 提供 `use<...>()`、`use(modifier)`（**注：`route_group::use` 编译期拒绝模型绑定校验器**——组级模型校验器必须在 `group(prefix, ...)` 创建组时传入以编码进 `route_group<GroupModels...>` 类型）、`add`、`get`/`post`/`put`/`patch`/`delete_`/`head`/`options`、`stream`、`websocket`、`connect`、`connect_protocol` 及可嵌套 `group(...)`（全部链式成员均标 `& RUVIA_LIFETIMEBOUND`） |
+| `template <route_modifier... modifiers, typename... args_types> route_group<...> group(std::string_view prefix, args_types&&... group_modifiers) & RUVIA_LIFETIMEBOUND`<br>`template <route_modifier... modifiers, typename... args_types> router& group(std::string_view prefix, args_types&&... args) & RUVIA_LIFETIMEBOUND` | 创建继承前缀、组级中间件与组级模型类型列表的 `route_group<GroupModels...>` 句柄（移动唯一、移动赋值 `= delete`、借用 `router`）或在回调 `[](auto& group) {}` 内注册子路由；`template <typename... group_models> class route_group final` 提供 `use<...>()`、`use(modifier)`（**注：`route_group::use` 编译期拒绝模型绑定校验器**——组级模型校验器必须在 `group(prefix, ...)` 创建组时传入以编码进 `route_group<GroupModels...>` 类型）、`add`、`get`/`post`/`put`/`patch`/`delete_`/`head`/`options`、`websocket`、`connect`、`connect_protocol` 及可嵌套 `group(...)`（全部链式成员均标 `& RUVIA_LIFETIMEBOUND`） |
 | `router& bind_http_client(std::string_view alias, const http_client& client RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND` | 借入 [`http_client`](#api-http-client-h)；`alias` 在本 router 中命名该客户端的默认配置（`&` 限定宿主；参数右值 `const http_client&&` 重载 `= delete`）；独立数据库 / Redis 客户端分别经 `.install(ruvia::bind_db(...))` / `.install(ruvia::bind_redis(...))`（内部调用 `bind_client_extension`）借入 |
 | `template <typename client_type> router& bind_client_extension(const worker_ref& client_worker, borrowed_text alias, const client_type& client RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND` | 类型安全地借入绑定在本 router 同一 Worker 上的扩展客户端实例（内部由 `type_key<client_type>()` 定键；`&` 限定宿主，参数右值 `const client_type&&` 重载 `= delete`） |
 | `template <typename state_type> router& bind_worker_state(state_type& state RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND` | 借入调用方拥有的可变状态实例（`static_assert(!std::is_const_v<state_type>)`），每类型一份，router 从不销毁它 |

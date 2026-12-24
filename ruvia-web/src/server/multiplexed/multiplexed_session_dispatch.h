@@ -756,6 +756,11 @@ template <typename adapter_type>
     co_return websocket_upgrade_commit<tunnel_transport_type>(adapter.finish_upgrade_commit(http_status::ok, context_value, tail), handshake.compression(), handshake.subprotocol());
 }
 
+// Completes a multiplexed response-stream route result. Returns true when the
+// stream already terminated (peer abort before commit or committed head), or
+// false when `response` holds a buffered route/recovered response to finish.
+[[nodiscard]] bool complete_multiplexed_response_stream_dispatch(response_stream_dispatch_result& result_value, bool request_body_failed, const http_server_options& options, std::string_view remote_address, http_response_tail& tail, http_response& response, bool& body_failure_handled, function_ref<void(bool) noexcept> reset_stream);
+
 // Shared request-stream dispatch spine for HTTP/2 and HTTP/3 after the
 // protocol-specific request head and channels have been assembled:
 //   admit -> bind body reader / combined stop -> early/body-failure check ->
@@ -832,7 +837,7 @@ template <typename adapter_type>
                     return commit_multiplexed_websocket_upgrade(adapter, request, tail, context_value, endpoint, headers);
                 };
                 std::optional<response_sink_type> refusal_sink;
-                adapter.emplace_response_sink(refusal_sink, request.known_method(), *options.codecs_, *tail.coding_policy().selection(), options.compression_ ? &*options.compression_ : nullptr, tail.cors(options));
+                adapter.emplace_response_sink(refusal_sink, request.known_method(), *options.codecs_, *tail.coding_policy().selection(), options.compression(), tail.cors(options));
                 auto buffered = co_await execute_multiplexed_tunnel_endpoint<tunnel_transport_type>(*refusal_sink, routes, request, *resolved, dispatch_services, options, scanner_entry, inbound_buffers, admission.tunnel_kind(), tail, commit, commit_websocket);
                 if (!buffered) {
                     co_return;
@@ -865,7 +870,7 @@ template <typename adapter_type>
             case http_request_endpoint::response_stream: {
                 adapter.prepare_response_stream_dispatch();
                 std::optional<response_sink_type> sink_value;
-                adapter.emplace_response_sink(sink_value, request.known_method(), *options.codecs_, *tail.coding_policy().selection(), options.compression_ ? &*options.compression_ : nullptr, tail.cors(options));
+                adapter.emplace_response_sink(sink_value, request.known_method(), *options.codecs_, *tail.coding_policy().selection(), options.compression(), tail.cors(options));
                 auto response_stream = make_response_stream_channel(*sink_value);
                 const auto peer_aborted = [&adapter]() noexcept {
                     return adapter.stream_aborted();

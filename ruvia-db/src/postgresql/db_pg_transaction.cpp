@@ -38,43 +38,43 @@ pg_transaction pg_transaction::with_statement_policy(db_statement_policy policy)
 
 task<void> pg_transaction::notify(std::string_view channel, std::string_view payload, operation_options options) const {
     const auto state = operations_.lock_state();
-    return state->run_statement<void, false>(detail::prepare_db_notify(channel, payload), operations_.statement_policy_, override_operation_options(operations_.options_, std::move(options)));
+    return state->registration_.attach(state->run_statement<void, false>(detail::prepare_db_notify(channel, payload), operations_.statement_policy_, override_operation_options(operations_.options_, std::move(options))));
 }
 
 task<void> pg_transaction::advisory_lock(std::int64_t key, operation_options options) const {
     const auto state = operations_.lock_state();
     const std::array<db_value, 1> params{db_value(key)};
-    return state->run_statement<void, false>({"SELECT \"pg_advisory_xact_lock\"($1::bigint)", detail::clone_db_values(params)}, operations_.statement_policy_, override_operation_options(operations_.options_, std::move(options)));
+    return state->registration_.attach(state->run_statement<void, false>({"SELECT \"pg_advisory_xact_lock\"($1::bigint)", detail::clone_db_values(params)}, operations_.statement_policy_, override_operation_options(operations_.options_, std::move(options))));
 }
 
 task<void> pg_transaction::advisory_lock(std::int32_t class_id, std::int32_t object_id, operation_options options) const {
     const auto state = operations_.lock_state();
     const std::array<db_value, 2> params{db_value(class_id), db_value(object_id)};
-    return state->run_statement<void, false>({"SELECT \"pg_advisory_xact_lock\"($1::integer, $2::integer)", detail::clone_db_values(params)}, operations_.statement_policy_, override_operation_options(operations_.options_, std::move(options)));
+    return state->registration_.attach(state->run_statement<void, false>({"SELECT \"pg_advisory_xact_lock\"($1::integer, $2::integer)", detail::clone_db_values(params)}, operations_.statement_policy_, override_operation_options(operations_.options_, std::move(options))));
 }
 
 task<void> pg_transaction::advisory_lock(std::string_view key, std::int64_t seed, operation_options options) const {
     const auto state = operations_.lock_state();
     const std::array<db_value, 2> params{db_value(key), db_value(seed)};
-    return state->run_statement<void, false>({"SELECT \"pg_advisory_xact_lock\"(\"hashtextextended\"($1::text, $2::bigint))", detail::clone_db_values(params)}, operations_.statement_policy_, override_operation_options(operations_.options_, std::move(options)));
+    return state->registration_.attach(state->run_statement<void, false>({"SELECT \"pg_advisory_xact_lock\"(\"hashtextextended\"($1::text, $2::bigint))", detail::clone_db_values(params)}, operations_.statement_policy_, override_operation_options(operations_.options_, std::move(options))));
 }
 
 task<bool> pg_transaction::try_advisory_lock(std::int64_t key, operation_options options) const {
     const auto state = operations_.lock_state();
     const std::array<db_value, 1> params{db_value(key)};
-    return state->run_statement<bool, false>({"SELECT \"pg_try_advisory_xact_lock\"($1::bigint)", detail::clone_db_values(params)}, operations_.statement_policy_, override_operation_options(operations_.options_, std::move(options)));
+    return state->registration_.attach(state->run_statement<bool, false>({"SELECT \"pg_try_advisory_xact_lock\"($1::bigint)", detail::clone_db_values(params)}, operations_.statement_policy_, override_operation_options(operations_.options_, std::move(options))));
 }
 
 task<bool> pg_transaction::try_advisory_lock(std::int32_t class_id, std::int32_t object_id, operation_options options) const {
     const auto state = operations_.lock_state();
     const std::array<db_value, 2> params{db_value(class_id), db_value(object_id)};
-    return state->run_statement<bool, false>({"SELECT \"pg_try_advisory_xact_lock\"($1::integer, $2::integer)", detail::clone_db_values(params)}, operations_.statement_policy_, override_operation_options(operations_.options_, std::move(options)));
+    return state->registration_.attach(state->run_statement<bool, false>({"SELECT \"pg_try_advisory_xact_lock\"($1::integer, $2::integer)", detail::clone_db_values(params)}, operations_.statement_policy_, override_operation_options(operations_.options_, std::move(options))));
 }
 
 task<bool> pg_transaction::try_advisory_lock(std::string_view key, std::int64_t seed, operation_options options) const {
     const auto state = operations_.lock_state();
     const std::array<db_value, 2> params{db_value(key), db_value(seed)};
-    return state->run_statement<bool, false>({"SELECT \"pg_try_advisory_xact_lock\"(\"hashtextextended\"($1::text, $2::bigint))", detail::clone_db_values(params)}, operations_.statement_policy_, override_operation_options(operations_.options_, std::move(options)));
+    return state->registration_.attach(state->run_statement<bool, false>({"SELECT \"pg_try_advisory_xact_lock\"(\"hashtextextended\"($1::text, $2::bigint))", detail::clone_db_values(params)}, operations_.statement_policy_, override_operation_options(operations_.options_, std::move(options))));
 }
 
 task<void> pg_transaction::declare_cursor(std::string_view name, std::string_view sql, std::span<const db_value> params, pg_cursor_scroll scroll, operation_options options) const {
@@ -93,7 +93,7 @@ task<void> pg_transaction::declare_cursor(std::string_view name, std::string_vie
     command.append(mode);
     command.append(sql);
     auto owned_params = detail::clone_db_values(params);
-    return state->run_statement<void, true>({std::move(command), std::move(owned_params)}, db_statement_policy::unnamed_one_shot, override_operation_options(operations_.options_, std::move(options)));
+    return state->registration_.attach(state->run_statement<void, true>({std::move(command), std::move(owned_params)}, db_statement_policy::unnamed_one_shot, override_operation_options(operations_.options_, std::move(options))));
 }
 
 task<void> pg_transaction::declare_cursor(std::string_view name, const db_query& query, pg_cursor_scroll scroll, operation_options options) const {
@@ -114,12 +114,12 @@ task<db_rows> pg_transaction::fetch_cursor(std::string_view name, pg_cursor_coun
     detail::append_db_number(sql, static_cast<std::uint64_t>(count.value()));
     sql.append(" FROM ");
     detail::append_db_quoted_identifier(sql, name, policy);
-    return state->run_statement<db_rows, false>({std::move(sql), {}}, db_statement_policy::unnamed_one_shot, override_operation_options(operations_.options_, std::move(options)));
+    return state->registration_.attach(state->run_statement<db_rows, false>({std::move(sql), {}}, db_statement_policy::unnamed_one_shot, override_operation_options(operations_.options_, std::move(options))));
 }
 
 task<void> pg_transaction::close_cursor(std::string_view name, operation_options options) const {
     const auto state = operations_.lock_state();
-    return state->run_identifier_command("CLOSE ", name, override_operation_options(operations_.options_, std::move(options)));
+    return state->registration_.attach(state->run_identifier_command("CLOSE ", name, override_operation_options(operations_.options_, std::move(options))));
 }
 
 }  // namespace ruvia

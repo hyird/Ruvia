@@ -46,8 +46,6 @@ class multipart_part;
 
 namespace detail {
 
-template <typename... model_types>
-struct route_model_arguments;
 class context_request_storage;
 class context_response_output;
 class context_response_state;
@@ -61,10 +59,8 @@ request_state_binding<std::remove_cvref_t<t_type>> bind_validated_model(context&
 template <typename t_type>
 [[nodiscard]] const t_type& validated_model(const context& context_value);
 
-[[nodiscard]] upgraded_context& require_route_websocket_context(context& context_value);
-[[nodiscard]] websocket& require_route_websocket(context& context_value);
-[[nodiscard]] upgraded_context& require_route_tunnel_context(context& context_value);
-[[nodiscard]] http_tunnel& require_route_tunnel(context& context_value);
+template <typename session_type>
+[[nodiscard]] std::pair<upgraded_context&, session_type&> require_route_upgrade(context& context_value);
 
 struct context_access;
 class context_services;
@@ -92,8 +88,6 @@ private:
     friend class request_exchange;
     friend class request_stream;
     friend class upgraded_context;
-    template <typename... model_types>
-    friend struct detail::route_model_arguments;
     friend class context_response_editor;
     friend class http_client_response;
     friend struct detail::context_access;

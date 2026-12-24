@@ -72,7 +72,7 @@ void connection_failure_sink::invoke(std::string_view remote_address, std::excep
     invoke(ip_address::try_parse(remote_address).value_or(ip_address{}), std::move(exception));
 }
 
-void http_server_options::set_server(const server_config& config) {
+void http_server_options::set_server(server_config config) {
     validate_server_limits(config);
     if (const auto& compression = config.compression_) {
         ensure_positive_size(compression->min_bytes_, "compression minimum size must be greater than zero");
@@ -90,9 +90,7 @@ void http_server_options::set_server(const server_config& config) {
     if (config.cors_) {
         cors.emplace(*config.cors_);
     }
-    server_config staged = config;
-    server_ = std::move(staged);
-    compression_ = server_.compression_;
+    server_ = std::move(config);
     cors_ = std::move(cors);
 }
 

@@ -196,9 +196,6 @@ struct http_server_options final {
     // Borrowed from the worker runtime, whose shutdown joins every connection;
     // each connection charges its inbound_buffer_account against it.
     inbound_buffer_budget* inbound_budget_{nullptr};
-    // Presence enables the policy; absence bypasses it without retaining an
-    // inactive configuration state.
-    std::optional<compression_config> compression_{};
     // Borrowed from the worker runtime, which always sets it and outlives every
     // request and connection. Inline response compression and server WebSocket
     // connections (shared no-context-takeover deflate) borrow it; worker-thread
@@ -237,7 +234,10 @@ struct http_server_options final {
 
     // Validates the whole aggregate, including its compression and CORS
     // policies, before publishing any of it.
-    void set_server(const server_config& config);
+    void set_server(server_config config);
+    [[nodiscard]] const compression_config* compression() const noexcept {
+        return server_.compression_ ? &*server_.compression_ : nullptr;
+    }
     void set_trusted_proxies(const trusted_proxy_config& config);
     void clear_trusted_proxies() noexcept {
         trusted_proxies_ = http_client_ip_extractor();

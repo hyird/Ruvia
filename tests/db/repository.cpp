@@ -183,14 +183,14 @@ TEST_P(repository_live_test, select_in_transactions_cancellation_suffix_m2m_and_
         // 1. Select-IN must see transaction-local inserts; rollback and cancellation.
         co_await db.in_transaction([](db_transaction& tx) -> task<void> {
             (void)co_await tx.execute("INSERT INTO repo_live_entries VALUES (1,14,2,9)");
-            const auto b = co_await tx.with_options({}).repository<live_basket>().find_first<"entries">({.where_ = (live_basket::column<"tenant">() == 1) && (live_basket::column<"id">() == 2)});
+            const auto b = co_await tx.with_options({}).repository<live_basket>().query_builder().with<"entries">().where((live_basket::column<"tenant">() == 1) && (live_basket::column<"id">() == 2)).get_first();
             EXPECT_TRUE(b && b->get<"entries">().size() == 1U && b->get<"entries">()[0].get<"id">() == 14);
             co_await tx.rollback();
         });
         EXPECT_EQ(co_await db.repository<live_entry>().count(), 6U);
 
         stop_source stop;
-        auto cancelled_op = db.with_options({.stop_token_ = stop.token()}).repository<live_basket>().find<"entries">();
+        auto cancelled_op = db.with_options({.stop_token_ = stop.token()}).repository<live_basket>().query_builder().with<"entries">().get_many();
         stop.request_stop();
         bool cancelled = false;
         try {

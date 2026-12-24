@@ -4,7 +4,9 @@
 
 #include <exception>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
+#include <variant>
 
 #include "context/context_access.h"
 #include "context/http_request_admission.h"
@@ -677,32 +679,30 @@ void store_multiplexed_tunnel_bytes(multiplexed_request_stream_state& stream, ht
 }
 
 bool complete_multiplexed_response_stream_dispatch(response_stream_dispatch_result& result_value, bool request_body_failed, const http_server_options& options, std::string_view remote_address, http_response_tail& tail, http_response& response, bool& body_failure_handled, function_ref<void(bool) noexcept> reset_stream) {
-    if (result_value.aborted_before_commit() != nullptr) {
-        return true;
-    }
-    if (const auto committed_status = result_value.committed_status()) {
-        if (const auto* failed = result_value.failed_after_commit()) {
-            reset_stream(request_body_failed);
-            if (!request_body_failed) {
-                options.connection_failure_.invoke(remote_address, failed->exception());
+    return std::visit([&](auto& terminal) {
+        using terminal_type = std::remove_reference_t<decltype(terminal)>;
+        if constexpr (std::is_same_v<terminal_type, response_stream_aborted_before_commit>) {
+            return true;
+        } else if constexpr (std::is_same_v<terminal_type, response_stream_route_response> || std::is_same_v<terminal_type, response_stream_recovered_failure>) {
+            if constexpr (std::is_same_v<terminal_type, response_stream_recovered_failure>) {
+                body_failure_handled = request_body_failed;
             }
-        } else if (request_body_failed) {
-            reset_stream(true);
+            response = std::move(terminal.response_);
+            return false;
+        } else {
+            if constexpr (std::is_same_v<terminal_type, response_stream_failed_after_commit>) {
+                reset_stream(request_body_failed);
+                if (!request_body_failed) {
+                    options.connection_failure_.invoke(remote_address, terminal.exception_);
+                }
+            } else if (request_body_failed) {
+                reset_stream(true);
+            }
+            tail.record_access(options.access_log_, terminal.status_);
+            return true;
         }
-        tail.record_access(options.access_log_, *committed_status);
-        return true;
-    }
-    if (auto* route_response = result_value.route_response()) {
-        response = std::move(*route_response).take_response();
-    } else if (auto* recovered = result_value.recovered_failure()) {
-        body_failure_handled = request_body_failed;
-        response = std::move(*recovered).take_response();
-    } else {
-        throw std::logic_error("response stream dispatch returned no terminal alternative");
-    }
-    return false;
+    }, result_value);
 }
-
 void bind_multiplexed_request_services(context_services& services, context_request_transport& transport, context_request_body_binding& body_binding, multiplexed_request_stream_state& stream, const http_stream_request_snapshot& snapshot, std::optional<bool> initial_end_stream, bool early_data, request_stream_control& stream_control, const context_request_channels& channels) noexcept {
     transport.channels_ = channels;
     transport.stream_control_ = &stream_control;

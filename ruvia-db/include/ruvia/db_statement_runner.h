@@ -9,7 +9,7 @@
 #include <variant>
 #include <vector>
 
-#include "ruvia/capability_scope.h"
+#include "ruvia/db_command_set.h"
 #include "ruvia/db_config.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/db_result.h"
@@ -75,9 +75,9 @@ public:
 
     template <typename result_type, typename mapper_type>
     [[nodiscard]] task<std::pair<result_type, std::uint64_t>> query_mapped_and_count(const db_query& query, const db_query& count, mapper_type mapper) const {
-        auto prepared = start_query_and_count_task(query, count);
+        auto [scope, prepared] = start_query_and_count_task(query, count);
         auto mapped = detail::map_db_query_and_count<result_type>(std::move(prepared), std::move(mapper));
-        return capability_scope().attach(std::move(mapped));
+        return scope.attach(std::move(mapped));
     }
 
 private:
@@ -93,15 +93,14 @@ private:
     [[nodiscard]] task<db_exec_result> execute_prepared(std::string sql) const;
     template <typename result_type, typename mapper_type>
     [[nodiscard]] task<result_type> query_mapped_as(const db_query& query, mapper_type&& mapper, detail::db_cache_shape shape) const {
-        auto prepared = start_query_task(query, shape);
+        auto [scope, prepared] = start_query_task(query, shape);
         auto mapped = detail::map_db_query<result_type>(std::move(prepared), std::forward<mapper_type>(mapper));
-        return capability_scope().attach(std::move(mapped));
+        return scope.attach(std::move(mapped));
     }
     [[nodiscard]] db_statement_runner for_preload() const;
     [[nodiscard]] task<db_stream_result> query_stream_prepared(std::string sql, std::vector<db_value> params) const;
-    [[nodiscard]] task<db_rows> start_query_task(const db_query& query, detail::db_cache_shape shape = detail::db_cache_shape::rows) const;
-    [[nodiscard]] task<std::pair<db_rows, std::uint64_t>> start_query_and_count_task(const db_query& query, const db_query& count) const;
-    [[nodiscard]] ::ruvia::capability_scope& capability_scope() const;
+    [[nodiscard]] detail::db_pending_read<db_rows> start_query_task(const db_query& query, detail::db_cache_shape shape = detail::db_cache_shape::rows) const;
+    [[nodiscard]] detail::db_pending_read<std::pair<db_rows, std::uint64_t>> start_query_and_count_task(const db_query& query, const db_query& count) const;
 
     std::variant<db_executor, db_transaction_operations> target_;
     std::shared_ptr<const detail::db_cache_policy> cache_;

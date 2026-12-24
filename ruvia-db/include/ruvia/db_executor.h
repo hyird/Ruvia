@@ -3,10 +3,8 @@
 #ifdef RUVIA_ENABLE_DATABASE
 
 #include <cstdint>
-#include <functional>
 #include <initializer_list>
 #include <memory>
-#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -36,7 +34,6 @@ namespace ruvia {
 namespace detail {
 struct db_executor_access;
 class db_registry;
-struct db_cache_policy;
 struct db_query_backend;
 struct prepared_db_statement;
 }  // namespace detail
@@ -53,6 +50,7 @@ public:
     // request-bound handle links the request's cancellation into every
     // operation; with_options() cannot replace it.
     [[nodiscard]] db_executor with_options(operation_options options) const;
+    // Select before with_cache(); streams and new transactions inherit it too.
     [[nodiscard]] db_executor with_statement_policy(db_statement_policy policy) const;
     [[nodiscard]] db_statement_policy statement_policy() const noexcept {
         return statement_policy_;
@@ -67,9 +65,7 @@ public:
     [[nodiscard]] db_repository<entity_type> repository() const;
 
     [[nodiscard]] task<db_stream_result> query_stream(std::string_view sql, std::span<const db_value> params = {}) const;
-    [[nodiscard]] task<db_stream_result> query_stream(std::string_view sql, db_statement_policy policy, std::span<const db_value> params = {}) const;
     task<db_stream_result> query_stream(std::string_view sql, std::initializer_list<db_value> params) const = delete;
-    task<db_stream_result> query_stream(std::string_view sql, db_statement_policy policy, std::initializer_list<db_value> params) const = delete;
     // The variadic and compile-time-checked forms of db_command_set, for a
     // streamed result.
     template <fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type>
@@ -83,14 +79,7 @@ public:
         requires db_parameter_pack<params_type...>
     [[nodiscard]] task<db_stream_result> query_stream(std::string_view sql, params_type&&... params) const {
         db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...};
-        return query_stream_owned(sql, statement_policy_, std::span<db_value>(values));
-    }
-
-    template <typename... params_type>
-        requires db_parameter_pack<params_type...>
-    [[nodiscard]] task<db_stream_result> query_stream(std::string_view sql, db_statement_policy policy, params_type&&... params) const {
-        db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...};
-        return query_stream_owned(sql, policy, std::span<db_value>(values));
+        return query_stream_owned(sql, std::span<db_value>(values));
     }
 
     // Single transaction entrypoint. Runs `fn(tx)` inside a newly opened
@@ -109,45 +98,11 @@ public:
         return registration_.attach(run_in_transaction<fn_type, db_transaction_result_t<fn_type>>(*this, std::move(fn), std::move(options)));
     }
 
-    template <db_transaction_callback fn_type>
-    [[nodiscard]] task<db_transaction_result_t<fn_type>> in_transaction(fn_type fn, db_transaction_options tx_options, operation_options options) const {
-        return with_options(std::move(options)).in_transaction(std::move(fn), std::move(tx_options));
-    }
-
-    template <db_transaction_callback fn_type>
-    [[nodiscard]] task<db_transaction_result_t<fn_type>> in_transaction(fn_type fn, operation_options options) const {
-        return with_options(std::move(options)).in_transaction(std::move(fn), db_transaction_options{});
-    }
-
 private:
     static void validate_transaction_options(const db_transaction_options& tx_options);
-    [[nodiscard]] task<db_stream_result> query_stream_owned(std::string_view sql, db_statement_policy policy, std::span<db_value> params) const;
+    [[nodiscard]] task<db_stream_result> query_stream_owned(std::string_view sql, std::span<db_value> params) const;
+    [[nodiscard]] task<db_stream_result> start_stream(std::string&& sql, std::vector<db_value>&& params) const;
     [[nodiscard]] task<db_transaction> begin_transaction(db_transaction_options options = {}) const;
-
-    template <typename fn_type, typename result_type>
-    static task<void> invoke_transaction_callback(fn_type& fn, std::optional<result_type>& out, db_transaction& tx) {
-        out.reset();
-        out.emplace(co_await std::invoke(fn, tx));
-    }
-
-    template <typename fn_type, typename result_type>
-    struct transaction_callback_invoker final {
-        fn_type& fn_;
-        std::optional<result_type>& out_;
-
-        [[nodiscard]] task<void> operator()(db_transaction& tx) const {
-            return invoke_transaction_callback<fn_type, result_type>(fn_, out_, tx);
-        }
-    };
-
-    template <typename fn_type>
-    struct void_transaction_callback_invoker final {
-        fn_type& fn_;
-
-        [[nodiscard]] task<void> operator()(db_transaction& tx) const {
-            return std::invoke(fn_, tx);
-        }
-    };
 
     static task<void> execute_in_transaction(
         const db_executor& executor,
@@ -156,14 +111,10 @@ private:
 
     template <typename fn_type, typename result_type>
     static task<result_type> run_in_transaction(db_executor executor, fn_type fn, db_transaction_options tx_options) {
-        if constexpr (std::is_void_v<result_type>) {
-            void_transaction_callback_invoker<fn_type> invoker{.fn_ = fn};
-            co_await execute_in_transaction(executor, function_ref<task<void>(db_transaction&)>(invoker), std::move(tx_options));
-        } else {
-            std::optional<result_type> result;
-            transaction_callback_invoker<fn_type, result_type> invoker{.fn_ = fn, .out_ = result};
-            co_await execute_in_transaction(executor, function_ref<task<void>(db_transaction&)>(invoker), std::move(tx_options));
-            co_return std::move(*result);
+        detail::db_callback_result<result_type, fn_type, db_transaction> callback{fn};
+        co_await execute_in_transaction(executor, callback, std::move(tx_options));
+        if constexpr (!std::is_void_v<result_type>) {
+            co_return std::move(*callback.result_);
         }
     }
     friend struct detail::db_executor_access;
@@ -204,7 +155,7 @@ class db_cached_executor final {
 public:
     db_cached_executor(const db_cached_executor&) noexcept = default;
     db_cached_executor& operator=(const db_cached_executor&) = delete;
-    [[nodiscard]] task<db_rows> query(const db_query& query, std::optional<db_statement_policy> policy = std::nullopt) const;
+    [[nodiscard]] task<db_rows> query(const db_query& query) const;
     [[nodiscard]] task<std::pair<db_rows, std::uint64_t>> query_and_count(const db_query& query, const db_query& count) const;
     template <typename entity_type>
     [[nodiscard]] db_repository<entity_type, db_cached_executor> repository() const;

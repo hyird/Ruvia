@@ -126,14 +126,12 @@ db_cached_executor::db_cached_executor(const db_executor& executor, db_cache_opt
     executor_(executor),
     policy_(std::make_shared<const detail::db_cache_policy>(options)) {}
 
-task<db_rows> db_cached_executor::query(const db_query& query, std::optional<db_statement_policy> policy) const {
-    executor_.registration_.require_active();
-    return executor_.registration_.attach(executor_.query_task(query, policy.value_or(executor_.statement_policy_), policy_.get()));
+task<db_rows> db_cached_executor::query(const db_query& query) const {
+    return db_command_set<db_executor>::query_compiled(executor_, query, policy_.get()).attach();
 }
 
 task<std::pair<db_rows, std::uint64_t>> db_cached_executor::query_and_count(const db_query& query, const db_query& count) const {
-    executor_.registration_.require_active();
-    return executor_.registration_.attach(executor_.query_and_count_task(query, count, executor_.statement_policy_, policy_.get()));
+    return db_command_set<db_executor>::query_and_count_compiled(executor_, query, count, policy_.get()).attach();
 }
 
 db_query_result_cache db_executor::query_result_cache() const {
@@ -216,29 +214,28 @@ task<std::pair<db_rows, std::uint64_t>> db_executor::query_and_count_task(const 
 }
 
 task<db_rows> db_executor::start_query(detail::prepared_db_statement statement, db_statement_policy policy) const {
-    return registration_.attach(start_observed_statement<false>(options_, request_stop_, query_backend(), std::move(statement), policy));
+    return start_observed_statement<false>(options_, request_stop_, query_backend(), std::move(statement), policy);
 }
 
 task<db_exec_result> db_executor::start_execute(detail::prepared_db_statement statement, db_statement_policy policy) const {
-    return registration_.attach(start_observed_statement<true>(options_, request_stop_, query_backend(), std::move(statement), policy));
+    return start_observed_statement<true>(options_, request_stop_, query_backend(), std::move(statement), policy);
 }
 
 task<db_stream_result> db_executor::query_stream(std::string_view sql, std::span<const db_value> params) const {
-    return query_stream(sql, statement_policy_, params);
-}
-
-task<db_stream_result> db_executor::query_stream(std::string_view sql, db_statement_policy policy, std::span<const db_value> params) const {
     registration_.require_active();
     auto statement = detail::prepare_db_statement(sql, params);
-    auto& scope = registration_.scope();
-    return registration_.attach(query_stream_prepared(client_, std::move(statement.sql_), std::move(statement.params_), policy, scope, io_metrics_, options_, request_stop_));
+    return start_stream(std::move(statement.sql_), std::move(statement.params_));
 }
 
-task<db_stream_result> db_executor::query_stream_owned(std::string_view sql, db_statement_policy policy, std::span<db_value> params) const {
+task<db_stream_result> db_executor::query_stream_owned(std::string_view sql, std::span<db_value> params) const {
     registration_.require_active();
     auto statement = detail::prepare_db_statement(sql, params);
+    return start_stream(std::move(statement.sql_), std::move(statement.params_));
+}
+
+task<db_stream_result> db_executor::start_stream(std::string&& sql, std::vector<db_value>&& params) const {
     auto& scope = registration_.scope();
-    return registration_.attach(query_stream_prepared(client_, std::move(statement.sql_), std::move(statement.params_), policy, scope, io_metrics_, options_, request_stop_));
+    return scope.attach(query_stream_prepared(client_, std::move(sql), std::move(params), statement_policy_, scope, io_metrics_, options_, request_stop_));
 }
 
 task<db_stream_result> db_executor::query_stream_prepared(detail::db_pool_ref_type client, std::string sql, std::vector<db_value> params, db_statement_policy policy, ::ruvia::capability_scope& capability_scope, request_io_metrics* io_metrics, operation_options options, stop_token request_stop) {
@@ -340,7 +337,7 @@ task<void> db_executor::execute_in_transaction(
         try {
             co_await callback(tx);
             if (tx.active()) {
-                co_await tx.state().start_finish<true>({}, false);
+                co_await tx.state().start_finish<true>({});
             }
             co_return;
         } catch (const db_error& error) {
@@ -352,7 +349,7 @@ task<void> db_executor::execute_in_transaction(
 
         if (tx.active()) {
             try {
-                co_await tx.state().start_finish<false>({}, false);
+                co_await tx.state().start_finish<false>({});
             } catch (const std::bad_alloc&) {
                 if (tx.active()) {
                     tx.reset();
