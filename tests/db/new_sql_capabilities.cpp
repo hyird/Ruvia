@@ -1,0 +1,719 @@
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <exception>
+#include <future>
+#include <memory>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "db/cache_test_support.h"
+#include "db_test_harness.h"
+#include "ruvia/blocking_pool.h"
+#include "ruvia/db_client.h"
+#include "ruvia/db_entity.h"
+#include "ruvia/db_expr.h"
+#include "ruvia/db_query.h"
+#include "ruvia/db_repository.h"
+#include "ruvia/db_schema.h"
+#include "ruvia/db_session.h"
+#include "ruvia/task_group.h"
+#include "ruvia/worker_timer.h"
+#ifdef RUVIA_ENABLE_POSTGRESQL
+#include "ruvia/db_pg_listener.h"
+#include "ruvia/db_pg_query.h"
+#endif
+#include "worker_task_fixture.h"
+
+namespace new_sql_capabilities_test {
+using namespace ruvia;
+
+RUVIA_DB_ENTITY(page_item_entity, "ruvia_page_items",
+    RUVIA_DB_COLUMN(id, std::int64_t, {.primary_key_ = true}),
+    RUVIA_DB_COLUMN(title, std::string),
+    RUVIA_DB_COLUMN(note, std::string, {.nullable_ = true}));
+
+TEST(NewSqlCapabilities, SchemaMediumLongTextAndMariaDbTableOptions) {
+    db_table_definition table;
+    table.name_ = "articles";
+    table.columns_ = {
+        db_schema_column{.name_ = "id", .type_ = {.data_type_ = db_data_type::big_int}, .primary_key_ = true},
+        db_schema_column{.name_ = "summary", .type_ = {.data_type_ = db_data_type::medium_text}},
+        db_schema_column{.name_ = "body", .type_ = {.data_type_ = db_data_type::long_text}},
+    };
+    table.mariadb_options_ = db_mariadb_table_options{
+        .engine_ = "InnoDB",
+        .charset_ = "utf8mb4",
+        .collate_ = "utf8mb4_unicode_ci",
+    };
+
+    db_schema maria_schema({.driver_ = db_driver::mariadb});
+    maria_schema.create_table(table);
+    const auto maria_migrations = maria_schema.compile("m1");
+    ASSERT_EQ(maria_migrations.size(), 1U);
+    const std::string maria_sql(maria_migrations[0].sql());
+    EXPECT_NE(maria_sql.find("MEDIUMTEXT"), std::string::npos) << maria_sql;
+    EXPECT_NE(maria_sql.find("LONGTEXT"), std::string::npos) << maria_sql;
+    EXPECT_NE(maria_sql.find("ENGINE=InnoDB"), std::string::npos) << maria_sql;
+    EXPECT_NE(maria_sql.find("DEFAULT CHARSET=utf8mb4"), std::string::npos) << maria_sql;
+    EXPECT_NE(maria_sql.find("COLLATE=utf8mb4_unicode_ci"), std::string::npos) << maria_sql;
+
+    db_schema pg_schema_fail({.driver_ = db_driver::postgresql});
+    EXPECT_THROW(pg_schema_fail.create_table(table), std::invalid_argument);
+
+    table.mariadb_options_.reset();
+    db_schema pg_schema({.driver_ = db_driver::postgresql});
+    pg_schema.create_table(table);
+    const auto pg_migrations = pg_schema.compile("m2");
+    ASSERT_EQ(pg_migrations.size(), 1U);
+    const std::string pg_sql(pg_migrations[0].sql());
+    EXPECT_EQ(pg_sql.find("MEDIUMTEXT"), std::string::npos) << pg_sql;
+    EXPECT_EQ(pg_sql.find("LONGTEXT"), std::string::npos) << pg_sql;
+    EXPECT_NE(pg_sql.find("TEXT"), std::string::npos) << pg_sql;
+}
+
+TEST(NewSqlCapabilities, EntityOwnerTryGetAndGetOr) {
+    page_item_entity item;
+    EXPECT_EQ(item.try_get<"title">(), nullptr);
+    EXPECT_EQ(item.get_or<"title">(std::string("fallback")), "fallback");
+    EXPECT_EQ(item.try_get<"note">(), nullptr);
+    EXPECT_EQ(item.get_or<"note">(std::string("none")), "none");
+
+    item.set<"title">("hello");
+    item.set_null<"note">();
+    ASSERT_NE(item.try_get<"title">(), nullptr);
+    EXPECT_EQ(*item.try_get<"title">(), "hello");
+    EXPECT_EQ(item.get_or<"title">(std::string("fallback")), "hello");
+    EXPECT_EQ(item.try_get<"note">(), nullptr);
+    EXPECT_EQ(item.get_or<"note">(std::string("default_note")), "default_note");
+
+    item.set<"note">("present");
+    ASSERT_NE(item.try_get<"note">(), nullptr);
+    EXPECT_EQ(*item.try_get<"note">(), "present");
+}
+
+TEST(NewSqlCapabilities, DbExprAllAnyAndInHelpers) {
+    const std::array<db_predicate, 3> preds{
+        db_predicate{},
+        db_expr::column("status") == 1,
+        db_expr::column("enabled") == true,
+    };
+    const auto combined_and = db_expr::all(preds);
+    const auto combined_or = db_expr::any(preds);
+    const std::array<db_value, 3> ids{db_value(std::int64_t{10}), db_value(std::int64_t{20}), db_value(std::int64_t{30})};
+    const auto in_pred = db_expr::in(db_expr::column("id"), ids);
+
+    db_query q;
+    q.select({db_selection{"id"}}).from("items").where(combined_and && combined_or && in_pred);
+    const auto compiled = q.compile(db_driver::postgresql);
+    EXPECT_NE(compiled.sql().find("AND"), std::string::npos) << compiled.sql();
+    EXPECT_NE(compiled.sql().find("OR"), std::string::npos) << compiled.sql();
+    EXPECT_NE(compiled.sql().find("IN ($"), std::string::npos) << compiled.sql();
+    EXPECT_EQ(compiled.params().size(), 7U);
+
+    const std::array<db_predicate, 1> only_empty{db_predicate{}};
+    EXPECT_TRUE(db_expr::all(only_empty).empty());
+    EXPECT_TRUE(db_expr::any(only_empty).empty());
+}
+
+TEST(NewSqlCapabilities, DbClientRejectsInsecureSkipVerify) {
+    decltype(auto) io = test::new_test_io_context();
+    event_loop_attachment attachment(io, {.queue_capacity_ = 8});
+    db_config config{
+        .driver_ = db_driver::postgresql,
+        .host_ = "127.0.0.1",
+        .port_ = port_number(5432),
+        .username_ = "ruvia",
+        .tls_ = {.mode_ = client_tls_mode::insecure_skip_verify},
+        .database_ = "ruvia",
+    };
+    EXPECT_THROW((void)db_client(attachment.loop(), config), std::invalid_argument);
+}
+
+#ifdef RUVIA_ENABLE_POSTGRESQL
+TEST(NewSqlCapabilities, PgUnnestBatchSqlFormatting) {
+    pg_unnest_batch batch;
+    EXPECT_TRUE(batch.empty());
+    EXPECT_THROW((void)batch.unnest_sql(), std::logic_error);
+
+    const std::array<std::int64_t, 2> ids{101, 102};
+    const std::array<db_value, 2> names{db_value(std::string_view("a\"b\\c")), db_value(nullptr)};
+    batch.add_column("id", "bigint", std::span<const std::int64_t>(ids));
+    batch.add_column("name", "text", std::span<const db_value>(names));
+
+    EXPECT_EQ(batch.row_count(), 2U);
+    EXPECT_EQ(batch.column_count(), 2U);
+    EXPECT_EQ(batch.params().size(), 2U);
+    EXPECT_EQ(batch.params()[0].text(), "{101,102}");
+    EXPECT_EQ(batch.params()[1].text(), "{\"a\\\"b\\\\c\",NULL}");
+
+    const auto insert_sql = batch.insert_into_sql("metrics", "ON CONFLICT (\"id\") DO NOTHING", "RETURNING \"id\"");
+    EXPECT_EQ(insert_sql,
+        "INSERT INTO \"metrics\" (\"id\", \"name\") SELECT \"id\", \"name\" FROM unnest($1::bigint[], $2::text[]) AS t(\"id\", \"name\") ON CONFLICT (\"id\") DO NOTHING RETURNING \"id\"");
+
+    const std::array<std::int64_t, 3> wrong_len{1, 2, 3};
+    EXPECT_THROW((void)batch.add_column("bad", "bigint", std::span<const std::int64_t>(wrong_len)), std::invalid_argument);
+}
+
+// PQfinish closes the socket; PostgreSQL may still be dropping the old
+// session's temporary tables before releasing its locks. A bounded lock
+// acquisition synchronizes with that cleanup without polling or sleeping.
+constexpr std::string_view session_lock_probe =
+    "SELECT pg_backend_pid() AS pid, current_setting('application_name') AS app "
+    "FROM pg_advisory_xact_lock(hashtextextended($1::text, 0))";
+
+TEST(NewSqlCapabilities, LivePostgresRowTryGetPageUnnestSessionAndListener) {
+    const auto config = test::live_db_config("QUERY_PG_PORT", db_driver::postgresql, 1);
+    if (!config) {
+        GTEST_SKIP() << "Set QUERY_PG_PORT to run live PostgreSQL capability tests";
+    }
+
+    decltype(auto) io = test::new_test_io_context();
+    event_loop_attachment attachment(io, {.queue_capacity_ = 16});
+    db_client client(attachment.loop(), *config);
+    pg_listener listener(attachment.loop(), *config);
+
+    test::drive_backend_client(attachment, client, [&](db_client& ready) -> task<void> {
+        const auto db = ready.executor();
+
+        // 1. db_row::try_get / get_or
+        const auto row_res = co_await db.query("SELECT 42::bigint AS num, NULL::text AS empty_txt, 1 AS dup, 2 AS dup");
+        EXPECT_EQ(row_res.size(), 1U);
+        if (row_res.size() == 1U) {
+            const auto row = row_res[0];
+            EXPECT_EQ(row.try_get<std::int64_t>(0), std::optional<std::int64_t>(42));
+            EXPECT_FALSE(row.try_get<std::string>(1).has_value());
+            EXPECT_FALSE(row.try_get<std::int64_t>(99).has_value());
+            EXPECT_EQ(row.get_or<std::string>("empty_txt", "fallback"), "fallback");
+            EXPECT_EQ(row.get_or<std::int64_t>("missing", 7), 7);
+            EXPECT_THROW((void)row.try_get<std::int64_t>("dup"), std::invalid_argument);
+        }
+
+        // 2. pg_unnest_batch + db_repository::page
+        (void)co_await db.execute("CREATE TEMPORARY TABLE ruvia_page_items (id BIGINT PRIMARY KEY, title TEXT NOT NULL, note TEXT)");
+
+        pg_unnest_batch batch;
+        const std::array<std::int64_t, 5> ids{1, 2, 3, 4, 5};
+        const std::array<db_value, 5> titles{
+            db_value("item-1"), db_value("item-2"), db_value("item-3"), db_value("item-4"), db_value("item-5")
+        };
+        const std::array<db_value, 5> notes{
+            db_value("n1"), db_value(nullptr), db_value("n3"), db_value("n4"), db_value("n5")
+        };
+        batch.add_column("id", "bigint", std::span<const std::int64_t>(ids));
+        batch.add_column("title", "text", std::span<const db_value>(titles));
+        batch.add_column("note", "text", std::span<const db_value>(notes));
+
+        const auto inserted = co_await db.execute(batch.insert_into_sql("ruvia_page_items"), batch.params());
+        EXPECT_EQ(inserted.affected_rows(), 5U);
+
+        auto repo = db.repository<page_item_entity>();
+        const std::array<db_order_term, 1> order{db_expr::column("id").asc()};
+        const auto p1 = co_await repo.page(1, 2, {.order_ = order});
+        EXPECT_EQ(p1.total_, 5U);
+        EXPECT_EQ(p1.page_, 1U);
+        EXPECT_EQ(p1.page_size_, 2U);
+        EXPECT_EQ(p1.total_pages(), 3U);
+        EXPECT_FALSE(p1.has_prev());
+        EXPECT_TRUE(p1.has_next());
+        EXPECT_EQ(p1.items_.size(), 2U);
+        if (p1.items_.size() == 2U) {
+            EXPECT_EQ(p1.items_[0].get<"id">(), 1);
+            EXPECT_EQ(p1.items_[1].get<"id">(), 2);
+        }
+
+        const auto p3 = co_await repo.page(3, 2, {.order_ = order});
+        EXPECT_EQ(p3.total_, 5U);
+        EXPECT_TRUE(p3.has_prev());
+        EXPECT_FALSE(p3.has_next());
+        EXPECT_EQ(p3.items_.size(), 1U);
+        if (p3.items_.size() == 1U) {
+            EXPECT_EQ(p3.items_[0].get<"id">(), 5);
+        }
+
+        // 3. db_executor::in_session + pg_session (non-transactional, retires physical connection)
+        const auto lock_key = test::isolated_name("ruvia_session_lock");
+        std::optional<db_session_operations> escaped;
+        const std::int32_t session_pid = co_await db.in_session([&](db_session& session) -> task<std::int32_t> {
+            // Confirm no open transaction
+            const auto xid_rows = co_await session.query("SELECT pg_current_xact_id_if_assigned() IS NULL AS no_tx, pg_backend_pid() AS pid");
+            EXPECT_EQ(xid_rows[0].get_or<bool>("no_tx", false), true);
+            const auto pid = xid_rows[0].at("pid").as<std::int32_t>().value();
+
+            // Session-level SET + session advisory lock persist across statements
+            (void)co_await session.execute("SET application_name = 'ruvia_session_test'");
+            pg_session pg_sess(session);
+            EXPECT_TRUE(co_await pg_sess.try_advisory_lock(lock_key));
+            escaped.emplace(session.with_options({}));
+
+            // SQL error does not kill the non-transactional session
+            bool caught_sql_err = false;
+            try {
+                (void)co_await session.query("SELECT 1 / 0");
+            } catch (const db_error& err) {
+                caught_sql_err = (err.code() == backend_error_code::command_failed);
+            }
+            EXPECT_TRUE(caught_sql_err);
+            EXPECT_TRUE(session.active());
+
+            const auto app_rows = co_await session.query("SHOW application_name");
+            EXPECT_EQ(app_rows[0].get_or<std::string>(0, ""), "ruvia_session_test");
+            co_return pid;
+        });
+
+        // After in_session returns, the 1-slot pool must have closed & retired that connection
+        EXPECT_THROW((void)escaped.value().query("SELECT 1"), std::logic_error);
+        const auto after_rows = co_await db.with_options({.timeout_ = std::chrono::seconds(5)}).query(session_lock_probe, lock_key);
+        EXPECT_NE(after_rows[0].at("pid").as<std::int32_t>().value(), session_pid);
+        EXPECT_NE(after_rows[0].at("app").as<std::string>().value(), "ruvia_session_test");
+
+        // 4. pg_listener live LISTEN / NOTIFY
+        const auto channel = test::isolated_name("ruvia_test_events");
+        co_await listener.connect();
+        EXPECT_TRUE(listener.connected());
+        co_await listener.listen(channel);
+
+        pg_executor pg_exec(db);
+        co_await pg_exec.notify(channel, "payload-1");
+        // A command round trip on the listener reads the notification into
+        // libpq before the cancelled receive attempts to dequeue it.
+        co_await listener.listen(channel);
+        stop_source cancelled;
+        cancelled.request_stop();
+        try {
+            (void)co_await listener.receive({.stop_token_ = cancelled.token()});
+            ADD_FAILURE() << "pre-cancelled receive consumed a notification";
+        } catch (const db_error& error) {
+            EXPECT_EQ(error.code(), backend_error_code::cancelled);
+        }
+        const auto received = co_await listener.receive({.timeout_ = std::chrono::seconds(5)});
+        EXPECT_TRUE(received.has_value());
+        if (received) {
+            EXPECT_EQ(received->channel_, channel);
+            EXPECT_EQ(received->payload_, "payload-1");
+            EXPECT_GT(received->backend_pid_, 0);
+        }
+
+        bool finished = false;
+        const auto wait_for_close = [&listener, &finished]() -> task<void> {
+            const auto result = co_await listener.receive({.timeout_ = std::chrono::seconds(5)});
+            EXPECT_FALSE(result.has_value());
+            finished = true;
+        };
+        task_group group(ready.worker());
+        group.spawn(wait_for_close());
+        EXPECT_FALSE(finished);
+        listener.close();
+        co_await group.join();
+        EXPECT_TRUE(finished);
+        EXPECT_FALSE(listener.connected());
+    });
+}
+
+TEST(NewSqlCapabilities, PgListenerColdTasksRetireWithOwner) {
+    test::run_on_loop([](const event_loop_ref& loop) -> task<void> {
+        const db_config config{.driver_ = db_driver::postgresql, .tls_ = {.mode_ = client_tls_mode::disabled}};
+        std::optional<pg_listener> listener(std::in_place, loop, config);
+        const auto channel = test::isolated_name("ruvia_cold");
+        std::array operations{listener->connect(), listener->listen(channel), listener->unlisten(channel), listener->unlisten_all()};
+        auto receive = listener->receive();
+        listener.reset();
+
+        EXPECT_FALSE((co_await std::move(receive)).has_value());
+        for (auto& operation : operations) {
+            try {
+                co_await std::move(operation);
+                ADD_FAILURE() << "operation reopened a retired listener";
+            } catch (const db_error& error) {
+                EXPECT_EQ(error.code(), backend_error_code::closing);
+            }
+        }
+    });
+}
+
+TEST(NewSqlCapabilities, PgListenerTlsPreparationHonorsCancellationAndDeadline) {
+    const test::scoped_temp_directory directory;
+    const db_config config{
+        .driver_ = db_driver::postgresql,
+        .tls_ = {.mode_ = client_tls_mode::verify_identity, .ca_file_ = directory.path() / "missing-ca.pem"},
+    };
+    const auto exercise = [&config](const event_loop_ref& loop, const worker_ref& worker) -> task<void> {
+        for (const bool cancel : {true, false}) {
+            // Hold the only offload thread until the TLS read is cancelled or
+            // expires. The missing CA must not turn that outcome into a generic
+            // connection failure when preparation joins the read.
+            pg_listener listener(loop, config);
+            std::promise<void> release;
+            const auto posted = worker.blocking_pool()->post([gate = release.get_future()] {
+                gate.wait();
+            });
+            EXPECT_TRUE(posted.accepted());
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+            worker_timer_registration timer;
+            if (!cancel) {
+                EXPECT_TRUE(timer.schedule(worker, deadline, [&release](worker_timer_status) noexcept {
+                    release.set_value();
+                }));
+            }
+            task_group group(worker);
+            operation_options options{.stop_token_ = group.token()};
+            if (!cancel) {
+                options.timeout_ = operation_timeout(deadline);
+            }
+            group.spawn(listener.connect(std::move(options)));
+            if (cancel) {
+                group.request_stop();
+                release.set_value();
+            }
+            try {
+                co_await group.join();
+                ADD_FAILURE() << "interrupted TLS setup opened a session";
+            } catch (const db_error& error) {
+                EXPECT_EQ(error.code(), cancel ? backend_error_code::cancelled : backend_error_code::timeout);
+            }
+            EXPECT_FALSE(listener.connected());
+        }
+    };
+    test::run_on_loop(exercise, {.queue_capacity_ = 8, .blocking_pool_ = blocking_pool_options{.thread_count_ = 1}});
+}
+
+TEST(NewSqlCapabilities, PgListenerReceiveCancellationAndConfiguredReadDeadline) {
+    test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false);
+    auto config = peer.config();
+    config.read_timeout_ = std::chrono::milliseconds(250);
+    test::run_on_loop([&config](const event_loop_ref& loop, const worker_ref& worker) -> task<void> {
+        pg_listener listener(loop, config);
+        co_await listener.connect();
+        task_group group(worker);
+        const auto wait = [&listener, &group]() -> task<void> {
+            (void)co_await listener.receive({.stop_token_ = group.token()});
+        };
+        group.spawn(wait());
+        group.request_stop();
+        try {
+            co_await group.join();
+            ADD_FAILURE() << "receive ignored cancellation";
+        } catch (const db_error& error) {
+            EXPECT_EQ(error.code(), backend_error_code::cancelled);
+        }
+        EXPECT_TRUE(listener.connected());
+
+        // No operation deadline: only read_timeout_ can produce timeout.
+        worker_timer_registration watchdog;
+        EXPECT_TRUE(watchdog.schedule(worker, std::chrono::steady_clock::now() + std::chrono::seconds(5), [&listener](worker_timer_status) noexcept {
+            listener.close();
+        }));
+        try {
+            (void)co_await listener.receive();
+            ADD_FAILURE() << "silent listener missed the configured read deadline";
+        } catch (const db_error& error) {
+            EXPECT_EQ(error.code(), backend_error_code::timeout);
+            EXPECT_EQ(error.kind(), db_error_kind::statement_timeout);
+        }
+        EXPECT_TRUE(listener.connected());
+    });
+}
+
+TEST(NewSqlCapabilities, PgListenerUndrainedCommandRequiresReconnect) {
+    using reply = test::backend_startup_peer::postgres_reply;
+    test::backend_startup_peer peer(std::vector<std::vector<reply>>{
+        {{.column_ = "", .command_ = "LISTEN", .deferred_ = true}},
+        {{.column_ = "", .command_ = "LISTEN"}, {.column_ = "", .error_ = "rejected"}, {.column_ = "", .command_ = "UNLISTEN", .deferred_ = true}},
+    });
+    test::run_on_loop([&peer](const event_loop_ref& loop, const worker_ref& worker) -> task<void> {
+        const auto channel = test::isolated_name("ruvia_interrupt");
+        pg_listener listener(loop, peer.config());
+        co_await listener.connect();
+        stop_source stopped;
+        stopped.request_stop();
+        try {
+            co_await listener.listen(channel, {.stop_token_ = stopped.token()});
+            ADD_FAILURE() << "pre-cancelled LISTEN was sent";
+        } catch (const db_error& error) {
+            EXPECT_EQ(error.code(), backend_error_code::cancelled);
+        }
+        EXPECT_TRUE(listener.connected());
+
+        task_group group(worker);
+        group.spawn(listener.listen(channel, {.timeout_ = std::chrono::seconds(5), .stop_token_ = group.token()}));
+        group.request_stop();
+        try {
+            co_await group.join();
+            ADD_FAILURE() << "LISTEN completed without a server reply";
+        } catch (const db_error& error) {
+            EXPECT_EQ(error.code(), backend_error_code::cancelled);
+        }
+        EXPECT_FALSE(listener.connected());
+
+        co_await listener.connect();
+        co_await listener.listen(channel, {.timeout_ = std::chrono::seconds(5)});
+        try {
+            co_await listener.unlisten(channel, {.timeout_ = std::chrono::seconds(5)});
+            ADD_FAILURE() << "server rejection did not reach the caller";
+        } catch (const db_error& error) {
+            EXPECT_EQ(error.code(), backend_error_code::command_failed);
+        }
+        EXPECT_TRUE(listener.connected());
+        try {
+            co_await listener.unlisten_all({.timeout_ = std::chrono::milliseconds(100)});
+            ADD_FAILURE() << "UNLISTEN completed without a server reply";
+        } catch (const db_error& error) {
+            EXPECT_EQ(error.code(), backend_error_code::timeout);
+        }
+        EXPECT_FALSE(listener.connected());
+    });
+}
+
+TEST(NewSqlCapabilities, PgListenerForeignCloseCancelAndWorkerStop) {
+    enum class stage : std::uint8_t {
+        connect,
+        command,
+        receive,
+        close,
+        cancel,
+    };
+    const auto channel = test::isolated_name("ruvia_stop");
+    for (const auto current : {stage::connect, stage::command, stage::receive, stage::close, stage::cancel}) {
+        SCOPED_TRACE(static_cast<int>(current));
+        test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, current == stage::connect);
+        decltype(auto) io = test::new_test_io_context();
+        event_loop_attachment attachment(io, {.queue_capacity_ = 8});
+        const auto loop = attachment.loop();
+        pg_listener listener(loop, peer.config());
+        std::promise<void> suspended;
+        auto started = suspended.get_future();
+        stop_source stop;
+        const auto exercise = [current, &channel, &listener, &suspended, &stop]() -> task<void> {
+            if (current != stage::connect) {
+                co_await listener.connect();
+            }
+            const auto receive = [&listener, &stop]() -> task<void> {
+                EXPECT_FALSE((co_await listener.receive({.stop_token_ = stop.token()})).has_value());
+            };
+            task_group group(listener.worker());
+            switch (current) {
+                case stage::connect:
+                    group.spawn(listener.connect());
+                    break;
+                case stage::command:
+                    group.spawn(listener.listen(channel));
+                    break;
+                case stage::receive:
+                case stage::close:
+                case stage::cancel:
+                    group.spawn(receive());
+                    break;
+            }
+            // spawn runs the child to its first suspension. The peer withholds
+            // authentication or the command reply and never sends NOTIFY.
+            suspended.set_value();
+            try {
+                co_await group.join();
+                EXPECT_TRUE(current == stage::receive || current == stage::close);
+            } catch (const db_error& error) {
+                if (current == stage::cancel) {
+                    EXPECT_EQ(error.code(), backend_error_code::cancelled);
+                    EXPECT_TRUE(listener.connected());
+                } else {
+                    EXPECT_TRUE(current == stage::connect || current == stage::command);
+                    EXPECT_EQ(error.code(), backend_error_code::closing);
+                }
+            }
+        };
+        auto root = loop.submit(exercise()).take_value();
+        std::jthread runner([&attachment] {
+            attachment.run();
+        });
+        EXPECT_EQ(started.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        if (current == stage::close || current == stage::cancel) {
+            if (current == stage::close) {
+                listener.close();
+            } else {
+                stop.request_stop();
+            }
+            EXPECT_TRUE(root.wait_for(std::chrono::seconds(5)));
+        }
+        attachment.request_stop();
+        runner.join();
+        std::move(root).take_value();
+        EXPECT_FALSE(listener.connected());
+        EXPECT_FALSE(attachment.valid());
+    }
+}
+#endif
+
+// A callback can retain views and cold tasks, never ownership of the lease.
+static_assert(!std::is_move_constructible_v<db_session> && !std::is_copy_constructible_v<db_session>);
+
+#ifdef RUVIA_ENABLE_POSTGRESQL
+TEST(NewSqlCapabilities, LiveSessionExceptionRevokesBorrowersAndReleasesLock) {
+    const auto config = test::live_db_config("QUERY_PG_PORT", db_driver::postgresql, 1);
+    if (!config) {
+        GTEST_SKIP() << "Set QUERY_PG_PORT to run live session tests";
+    }
+    test::run_db_client(*config, {.queue_capacity_ = 8}, [](db_client& ready) -> task<void> {
+        const auto db = ready.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto key = test::isolated_name("ruvia_session_exception");
+        std::optional<pg_session> pg;
+        std::optional<db_pipeline> batch;
+        std::optional<task<db_rows>> cold;
+        std::int32_t session_pid{};
+        const auto fail = [&pg, &batch, &cold, &key, &session_pid](db_session& session) -> task<void> {
+            pg.emplace(session);
+            co_await pg->advisory_lock(key);
+            const auto identity = co_await session.query("SELECT pg_backend_pid()");
+            session_pid = identity.front().at(0).as<std::int32_t>().value();
+            batch.emplace(session.pipeline());
+            batch->query("SELECT 1");
+            cold.emplace(session.query("SELECT 2"));
+            throw std::domain_error("session callback failed");
+        };
+        EXPECT_THROW(co_await db.in_session(fail), std::domain_error);
+        EXPECT_THROW((void)pg.value().advisory_unlock(key), std::logic_error);
+        EXPECT_THROW((void)batch.value().flush(), std::logic_error);
+        EXPECT_THROW((void)co_await std::move(cold.value()), std::logic_error);
+        const auto rows = co_await db.query(session_lock_probe, key);
+        EXPECT_NE(rows.front().at("pid").as<std::int32_t>().value(), session_pid);
+    });
+}
+
+TEST(NewSqlCapabilities, LiveSessionInvalidatesCommittedButNotRejectedWrites) {
+    const auto config = test::live_db_config("QUERY_PG_PORT", db_driver::postgresql, 1);
+    if (!config) {
+        GTEST_SKIP() << "Set QUERY_PG_PORT to run live session cache tests";
+    }
+    decltype(auto) io = test::new_test_io_context();
+    event_loop_attachment attachment(io);
+    db_client writer(attachment.loop(), *config);
+    db_client client(attachment.loop(), *config, std::make_shared<query_cache_test::memory_query_cache_store>(), {});
+    test::drive_backend_client(attachment, writer, [&client](db_client& connected) -> task<void> {
+        const auto outside = connected.executor();
+        const auto first = test::isolated_name("ruvia_session_committed");
+        const auto second = test::isolated_name("ruvia_session_rejected");
+        (void)co_await outside.execute("CREATE TABLE " + first + " AS SELECT 'old'::text AS v");
+        std::exception_ptr failure;
+        try {
+            (void)co_await outside.execute("CREATE TABLE " + second + " AS SELECT 'cached'::text AS v");
+            auto check = [&outside, &first, &second](db_client& ready) -> task<void> {
+                const auto db = ready.executor();
+                const auto cached = db.with_cache({.duration_ = query_cache_test::cache_lifetime});
+                db_query changed, untouched;
+                changed.select(db_expr::column("v")).from(first);
+                untouched.select(db_expr::column("v")).from(second);
+                EXPECT_EQ(query_cache_test::first_cell_str(co_await cached.query(changed)), "old");
+                EXPECT_EQ(query_cache_test::first_cell_str(co_await cached.query(untouched)), "cached");
+                (void)co_await outside.execute("UPDATE " + second + " SET v = 'outside'");
+
+                co_await db.in_session([&first, &second](db_session& session) -> task<void> {
+                    (void)co_await session.execute("UPDATE " + first + " SET v = 'new'");
+                    EXPECT_THROW((void)co_await session.execute("UPDATE " + second + " SET v = $1", std::string_view("x\0y", 3)), std::invalid_argument);
+                    EXPECT_THROW((void)co_await session.execute("UPDATE " + second + " SET v = (1 / 0)::text"), db_error);
+                    (void)co_await session.query("SELECT 1");
+                });
+                EXPECT_EQ(query_cache_test::first_cell_str(co_await cached.query(changed)), "new");
+                EXPECT_EQ(query_cache_test::first_cell_str(co_await cached.query(untouched)), "cached");
+                EXPECT_EQ(query_cache_test::first_cell_str(co_await db.query(untouched)), "outside");
+
+                stop_source stop;
+                try {
+                    co_await db.in_session([&first, &stop](db_session& session) -> task<void> {
+                        EXPECT_THROW((void)co_await session.query("UPDATE " + first + " SET v = 'delivered'"), std::invalid_argument);
+                        stop.request_stop();
+                    }, {.stop_token_ = stop.token()});
+                    ADD_FAILURE() << "Idle cancellation escaped the session";
+                } catch (const db_error& error) {
+                    EXPECT_EQ(error.code(), backend_error_code::cancelled);
+                }
+                EXPECT_EQ(query_cache_test::first_cell_str(co_await cached.query(changed)), "delivered");
+            };
+            co_await test::exercise_backend_client(client, check);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        (void)co_await outside.execute("DROP TABLE IF EXISTS " + first + ", " + second);
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    });
+}
+#endif
+
+TEST(NewSqlCapabilities, LiveSessionTimeoutCoversIdleTimeAndPreventsLateWrites) {
+    bool exercised = false;
+    for (const auto driver : test::database_drivers) {
+        const auto config = test::live_db_config(driver == db_driver::postgresql ? "QUERY_PG_PORT" : "QUERY_MARIA_PORT", driver, 1);
+        if (!config) {
+            continue;
+        }
+        exercised = true;
+        test::run_db_client(*config, {.queue_capacity_ = 8}, [](db_client& ready) -> task<void> {
+            const auto db = ready.executor();
+            const auto table = test::isolated_name("ruvia_session_deadline");
+            (void)co_await db.execute("CREATE TABLE " + table + " (v INT)");
+            std::exception_ptr failure;
+            try {
+                bool entered = false;
+                try {
+                    co_await db.in_session([&entered, &table, &ready](db_session& session) -> task<void> {
+                        entered = true;
+                        const auto view = session.with_options({.timeout_ = std::chrono::seconds(5)});
+                        auto late = view.execute("INSERT INTO " + table + " VALUES (1)");
+                        (void)co_await sleep_for(ready.worker(), std::chrono::milliseconds(150));
+                        (void)co_await std::move(late);
+                    }, {.timeout_ = std::chrono::milliseconds(100)});
+                    ADD_FAILURE() << "Session restarted its relative deadline";
+                } catch (const db_error& error) {
+                    EXPECT_TRUE(entered);
+                    EXPECT_EQ(error.code(), backend_error_code::timeout);
+                }
+                EXPECT_TRUE((co_await db.query("SELECT v FROM " + table)).empty());
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            (void)co_await db.execute("DROP TABLE " + table);
+            if (failure) {
+                std::rethrow_exception(failure);
+            }
+        });
+    }
+    if (!exercised) {
+        GTEST_SKIP() << "Set QUERY_PG_PORT or QUERY_MARIA_PORT to run live session deadline tests";
+    }
+}
+
+#ifdef RUVIA_ENABLE_MARIADB
+TEST(NewSqlCapabilities, LiveMariaDbSessionIsolatesConnectionState) {
+    const auto config = test::live_db_config("QUERY_MARIA_PORT", db_driver::mariadb, 1);
+    if (!config) {
+        GTEST_SKIP() << "Set QUERY_MARIA_PORT to run live MariaDB session tests";
+    }
+
+    test::run_db_client(*config, {.queue_capacity_ = 8}, [&](db_client& ready) -> task<void> {
+        const auto db = ready.executor();
+        const auto session_conn_id = co_await db.in_session([&](db_session& session) -> task<std::uint64_t> {
+            const auto tx_rows = co_await session.query("SELECT @@in_transaction AS in_tx, CONNECTION_ID() AS cid");
+            EXPECT_EQ(tx_rows[0].get_or<std::int64_t>("in_tx", -1), 0);
+            const auto cid = tx_rows[0].at("cid").as<std::uint64_t>().value();
+            (void)co_await session.execute("SET @ruvia_sess_var = 42");
+            const auto var_rows = co_await session.query("SELECT @ruvia_sess_var AS val");
+            EXPECT_EQ(var_rows[0].try_get<std::int64_t>("val"), std::optional<std::int64_t>(42));
+            co_return cid;
+        });
+
+        const auto after_rows = co_await db.query("SELECT CONNECTION_ID() AS cid, @ruvia_sess_var AS val");
+        EXPECT_NE(after_rows[0].at("cid").as<std::uint64_t>().value(), session_conn_id);
+        EXPECT_FALSE(after_rows[0].try_get<std::int64_t>("val").has_value());
+    });
+}
+#endif
+
+}  // namespace new_sql_capabilities_test

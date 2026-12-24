@@ -193,7 +193,7 @@ struct udp_packet_destination final {
 // WSASendMsg(IP_PKTINFO) with WSAEADDRNOTAVAIL until a local socket binds
 // and connects that source address, materializing it in the loopback table.
 [[nodiscard]] bool materialize_ipv4_loopback_source(const asio::ip::address_v4& source, const asio::ip::address_v4& remote, std::uint16_t remote_port) noexcept {
-    windows_accepted_socket probe(::WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0, WSA_FLAG_NO_HANDLE_INHERIT));
+    socket_owner probe(::WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0, WSA_FLAG_NO_HANDLE_INHERIT));
     if (probe.get() == INVALID_SOCKET) {
         return false;
     }
@@ -229,12 +229,6 @@ struct udp_packet_destination final {
 
 }  // namespace
 
-windows_accepted_socket::~windows_accepted_socket() {
-    if (socket_ != INVALID_SOCKET) {
-        (void)::closesocket(socket_);
-    }
-}
-
 struct windows_acceptor::worker_slot final {
     business_worker target_;
 #if defined(RUVIA_ENABLE_HTTP3)
@@ -260,6 +254,9 @@ struct windows_acceptor::tcp_listener final {
     std::size_t index_;
     // Its HTTP/3 service's index among udp_listeners_.
     std::optional<std::size_t> http3_index_;
+    // Pending replacement only. The live socket and outstanding AcceptEx
+    // frames stay with their current listener until the dispatch switch.
+    std::optional<std::size_t> reuse_slot_;
     LPFN_ACCEPTEX accept_ex_{nullptr};
     // Until opening claims its socket.
     std::shared_ptr<inherited_listener_sockets> inherited_;
@@ -575,28 +572,11 @@ void windows_acceptor::open_listeners() {
 }
 
 void windows_acceptor::open_tcp_listener(tcp_listener& listener) {
-    auto& socket = listener.socket_;
-    const auto inherited = listener.inherited_ != nullptr ? listener.inherited_->claim_tcp(0) : invalid_native_socket;
+    const auto inherited = listener.inherited_ ? listener.inherited_->claim_tcp(0) : invalid_native_socket;
     listener.inherited_.reset();
-    if (inherited != invalid_native_socket) {
-        // Checked to listen on this endpoint when it was handed over; its
-        // first association with an I/O completion port is this one.
-        std::error_code error;
-        socket.assign(listener.endpoint_.protocol(), static_cast<SOCKET>(inherited), error);
-        if (error) {
-            close_native_socket(inherited);
-            throw std::system_error(error, "failed to adopt an inherited TCP listener socket");
-        }
-    } else {
-        socket.open(listener.endpoint_.protocol());
-        claim_exclusive_address(socket);
-        if (listener.ipv6_only_) {
-            socket.set_option(asio::ip::v6_only(*listener.ipv6_only_));
-        }
-        socket.bind(listener.endpoint_);
-        socket.listen(asio::socket_base::max_listen_connections);
-    }
-    listener.accept_ex_ = resolve_accept_ex(socket.native_handle());
+    auto socket = inherited == invalid_native_socket ? bind_tcp_listener(listener.endpoint_, listener.ipv6_only_) : socket_owner(inherited);
+    std::move(socket).assign_to(listener.socket_, listener.endpoint_.protocol(), "failed to adopt a TCP listener socket");
+    listener.accept_ex_ = resolve_accept_ex(listener.socket_.native_handle());
 }
 
 #if defined(RUVIA_ENABLE_HTTP3)
@@ -624,12 +604,7 @@ void windows_acceptor::open_udp_listener(udp_listener& listener) {
     listener.inherited_.reset();
     if (!inherited.empty()) {
         // Staging admitted exactly one, bound to this endpoint.
-        std::error_code error;
-        socket.assign(listener.endpoint_.protocol(), static_cast<SOCKET>(inherited.front()), error);
-        if (error) {
-            close_native_socket(inherited.front());
-            throw std::system_error(error, "failed to adopt an inherited UDP listener socket");
-        }
+        socket_owner(inherited.front()).assign_to(socket, listener.endpoint_.protocol(), "failed to adopt an inherited UDP listener socket");
     } else {
         socket.open(listener.endpoint_.protocol());
         claim_exclusive_address(socket);
@@ -660,9 +635,11 @@ void windows_acceptor::serve_on_context() {
 }
 
 void windows_acceptor::prepare_listener_tasks(tcp_listener& listener) {
-    listener.activated_.emplace(runtime_.worker());
-    for (std::size_t operation = 0; operation < accepts_per_listener; ++operation) {
-        tasks_.spawn(run_accepts(listener));
+    if (!listener.reuse_slot_) {
+        listener.activated_.emplace(runtime_.worker());
+        for (std::size_t operation = 0; operation < accepts_per_listener; ++operation) {
+            tasks_.spawn(run_accepts(listener));
+        }
     }
 #if defined(RUVIA_ENABLE_HTTP3)
     if (listener.http3_index_.has_value()) {
@@ -678,8 +655,10 @@ void windows_acceptor::prepare_listener_tasks(tcp_listener& listener) {
 }
 
 void windows_acceptor::start_listener(tcp_listener& listener) noexcept {
-    listener.admitting_ = true;
-    listener.activated_->notify();
+    if (!listener.admitting_) {
+        listener.admitting_ = true;
+        listener.activated_->notify();
+    }
 #if defined(RUVIA_ENABLE_HTTP3)
     if (listener.http3_index_) {
         auto& udp = *udp_listeners_[*listener.http3_index_];
@@ -691,7 +670,7 @@ void windows_acceptor::start_listener(tcp_listener& listener) noexcept {
 #endif
 }
 
-void windows_acceptor::prepare_listener(std::size_t index, [[maybe_unused]] std::optional<std::size_t> http3_index, const http_server_listener_definition& definition
+void windows_acceptor::prepare_listener(const listener_entry& entry
 #if defined(RUVIA_ENABLE_HTTP3)
     ,
     http3_worker_directory* directory
@@ -700,6 +679,9 @@ void windows_acceptor::prepare_listener(std::size_t index, [[maybe_unused]] std:
     if (admission_.load(std::memory_order_acquire) == admission_state::stopped) {
         throw std::logic_error("the Windows acceptor is stopping");
     }
+    const auto index = entry.slot_;
+    const auto http3_index = entry.http3_slot_;
+    const auto& definition = entry.definition_;
     if (tcp_listeners_.size() <= index) {
         tcp_listeners_.resize(index + 1);
     }
@@ -717,7 +699,10 @@ void windows_acceptor::prepare_listener(std::size_t index, [[maybe_unused]] std:
         udp = std::make_unique<udp_listener>(io_, asio::ip::udp::endpoint(definition.endpoint_.address(), definition.http3_->port_), definition.http3_->secret_, *http3_index, definition.inherited_sockets_, definition.ipv6_only_);
     }
 #endif
-    open_tcp_listener(*tcp);
+    tcp->reuse_slot_ = entry.sources_.tcp_;
+    if (!tcp->reuse_slot_) {
+        open_tcp_listener(*tcp);
+    }
 #if defined(RUVIA_ENABLE_HTTP3)
     if (udp != nullptr) {
         open_udp_listener(*udp);
@@ -737,7 +722,22 @@ void windows_acceptor::open_listener(std::size_t index) noexcept {
     if (!admitting() || index >= tcp_listeners_.size() || tcp_listeners_[index] == nullptr) {
         return;
     }
-    start_listener(*tcp_listeners_[index]);
+    auto& pending = tcp_listeners_[index];
+    if (pending->reuse_slot_) {
+        // AcceptEx borrows the stable tcp_listener, not the vector slot.
+        // Work already dispatched retains the old slot; all completions
+        // from here on dispatch into the prepared business-worker slots.
+        auto& serving = tcp_listeners_[*pending->reuse_slot_];
+#if defined(RUVIA_ENABLE_HTTP3)
+        if (serving->http3_index_) {
+            udp_listeners_[*serving->http3_index_]->admitting_ = false;
+        }
+#endif
+        serving->index_ = index;
+        serving->http3_index_ = pending->http3_index_;
+        pending = std::move(serving);
+    }
+    start_listener(*pending);
 }
 
 void windows_acceptor::discard_listener(std::size_t index, std::shared_ptr<void> receipt) noexcept {
@@ -819,7 +819,7 @@ task<void> windows_acceptor::run_accepts(tcp_listener& listener) {
         while (admitting() && listener.admitting_) {
             // Not associated with any completion port: the business worker
             // that adopts it binds it to its own.
-            windows_accepted_socket accepted(::WSASocketW(protocol.family(), protocol.type(), protocol.protocol(), nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT));
+            socket_owner accepted(::WSASocketW(protocol.family(), protocol.type(), protocol.protocol(), nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT));
             std::error_code error;
             if (accepted.get() == INVALID_SOCKET) {
                 error = last_socket_error();
@@ -880,7 +880,7 @@ void windows_acceptor::report_accept_error(const std::error_code& error) {
     report_recoverable_accept_error(accept_failures_, error, "recoverable TCP AcceptEx error");
 }
 
-void windows_acceptor::dispatch(std::size_t listener_index, windows_accepted_socket accepted) {
+void windows_acceptor::dispatch(std::size_t listener_index, socket_owner accepted) {
     const auto& target = workers_[select_worker()]->target_;
     // Admission is reserved before the callable takes the socket; a refused
     // socket stays here and closes with `accepted`.

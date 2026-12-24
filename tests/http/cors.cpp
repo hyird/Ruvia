@@ -17,6 +17,9 @@
 #include "ruvia/http_header_views.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
+#include "ruvia/http_server_sent_events.h"
+#include "ruvia/http_uri.h"
+#include "ruvia/url_encoding.h"
 
 namespace {
 
@@ -51,7 +54,16 @@ void check_apply(const http_cors_policy& policy, const ruvia::http_request& req,
 }  // namespace
 
 TEST(RuviaHttpPublicApi, cors_policy_validation_origin_matching_and_ownership) {
-    for (const auto& bad : std::array<http_cors_policy_options, 8>{{{}, {.allowed_methods_ = {"GET"}, .max_age_ = std::chrono::seconds{60}}, {.allow_any_origin_ = true, .allow_credentials_ = true}, {.allowed_origins_ = {"*"}, .allow_credentials_ = true}, {.allowed_origin_suffixes_ = {"*.example.com:0"}}, {.allowed_origin_suffixes_ = {"*.example.com:0443"}}, {.allow_any_origin_ = true, .allowed_methods_ = {"*", "bad method"}}, {.allow_any_origin_ = true, .allowed_headers_ = {"*", "bad name"}}}}) {
+    for (const auto& bad : std::array<http_cors_policy_options, 8>{{
+             {},
+             {.allowed_methods_ = {"GET"}, .max_age_ = std::chrono::seconds{60}},
+             {.allowed_origin_suffixes_ = {"*.example.com:0"}},
+             {.allowed_origin_suffixes_ = {"*.example.com:0443"}},
+             {.allow_any_origin_ = true, .allowed_methods_ = {"*", "bad method"}},
+             {.allow_any_origin_ = true, .allowed_headers_ = {"*", "bad name"}},
+             {.allow_any_origin_ = true, .allow_credentials_ = true},
+             {.allowed_origins_ = {"*"}, .allow_credentials_ = true},
+         }}) {
         EXPECT_THROW((void)http_cors_policy(bad), std::invalid_argument);
     }
 
@@ -241,4 +253,20 @@ TEST(RuviaHttpPublicApi, vary_token_merging_wildcards_ordering_and_validation) {
     ruvia::merge_http_vary_tokens(many, {"x-one", "X-Three", "X-Four", "x-five", "x-two", "X-Six", "X-Seven", "X-Eight", many.back().value(), " x-THREE ", "X-Ten"});
     const auto v = ruvia::find_unique_http_header(many, "Vary");
     EXPECT_TRUE(v.status_ == ruvia::unique_lookup_status::found && v.value_ == "X-One, X-Two, x-four, X-Three, x-five, X-Six, X-Seven, X-Eight, X-Nine, X-Ten");
+}
+
+TEST(RuviaHttpPublicApi, url_encode_options_normalize_url_and_sse_comment) {
+    std::string buf;
+    EXPECT_EQ(ruvia::percent_encode_url_component("a b/c", buf, {.space_as_plus_ = true, .lowercase_hex_ = true}), "a+b%2fc");
+    EXPECT_EQ(ruvia::percent_encode_url_component("a b/c", buf, {.space_as_plus_ = false, .lowercase_hex_ = false}), "a%20b%2Fc");
+
+    EXPECT_EQ(ruvia::normalize_http_url("HTTPS://Example.COM.:443/path?x=1#frag"), "https://example.com/path?x=1#frag");
+    EXPECT_EQ(ruvia::normalize_http_url("HTTP://Example.COM:80"), "http://example.com/");
+    EXPECT_EQ(ruvia::normalize_http_url("https://Example.COM:8443/p#f", {.preserve_fragment_ = false}), "https://example.com:8443/p");
+    EXPECT_FALSE(ruvia::normalize_http_url("ftp://example.com/").has_value());
+
+    EXPECT_EQ(ruvia::format_sse_comment("keepalive"), ": keepalive\n\n");
+    EXPECT_EQ(ruvia::format_sse_comment(""), ":\n\n");
+    EXPECT_EQ(ruvia::format_sse_comment("line1\r\nline2"), ": line1\n: line2\n\n");
+    EXPECT_THROW((void)ruvia::format_sse_comment("\xff"), std::invalid_argument);
 }

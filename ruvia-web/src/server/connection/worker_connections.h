@@ -101,8 +101,8 @@ private:
 // One worker's dup()s of a listener's sockets; udp_ is invalid without an
 // HTTP/3 service.
 struct listener_socket_duplicates final {
-    native_socket tcp_{invalid_native_socket};
-    native_socket udp_{invalid_native_socket};
+    socket_owner tcp_;
+    socket_owner udp_;
 };
 #endif
 
@@ -247,7 +247,7 @@ private:
     );
     // Builds the listener's TLS contexts, binds or adopts its sockets and
     // starts the task that retires it.
-    void prepare_listener_resources(std::size_t index);
+    void prepare_listener_resources(std::size_t index, listener_socket_sources sources = {});
     void start_listener(std::size_t index) noexcept;
     void close_listener_sockets(listener& configured) noexcept;
     // Awaits the listener's retired_, joins its tasks, then empties its slot.
@@ -255,7 +255,7 @@ private:
 #if defined(_WIN32)
     // The worker thread: binds a socket the acceptor accepted to this
     // worker's io_context (its first IOCP association) and serves it.
-    void adopt_socket(std::size_t listener_index, windows_accepted_socket accepted);
+    void adopt_socket(std::size_t listener_index, socket_owner accepted);
 #else
     void close_listeners() noexcept;
     task<void> run_accept_loop(std::size_t index);

@@ -37,6 +37,45 @@ struct listener_sockets final {
     std::vector<native_socket> http3_{};
 };
 
+// A freshly bound ephemeral TCP listener socket group (port 0 resolved by the
+// OS) ready to hand directly into listen_config::inherited_sockets_ without a
+// bind/close port-reservation race. Destroying an unconsumed object closes any
+// sockets still owned by it.
+class ephemeral_tcp_listener final {
+public:
+    ephemeral_tcp_listener() noexcept = default;
+    ephemeral_tcp_listener(const ephemeral_tcp_listener&) = delete;
+    ephemeral_tcp_listener& operator=(const ephemeral_tcp_listener&) = delete;
+    ephemeral_tcp_listener(ephemeral_tcp_listener&& other) noexcept;
+    ephemeral_tcp_listener& operator=(ephemeral_tcp_listener&& other) noexcept;
+    ~ephemeral_tcp_listener();
+
+    [[nodiscard]] port_number port() const noexcept {
+        return port_;
+    }
+
+    // Transfers the listening sockets into listener_sockets::http_ (for a
+    // plaintext listener) or listener_sockets::https_ (for a TLS or shared
+    // mixed listener), leaving this holder empty.
+    [[nodiscard]] listener_sockets take_http_sockets() && noexcept;
+    [[nodiscard]] listener_sockets take_https_sockets() && noexcept;
+
+private:
+    friend ephemeral_tcp_listener bind_ephemeral_tcp_listener(borrowed_text address, std::size_t worker_count, std::optional<bool> ipv6_only);
+
+    void close_all() noexcept;
+
+    port_number port_{0};
+    std::vector<native_socket> sockets_{};
+};
+
+// Binds an OS-assigned ephemeral TCP port on `address` for `worker_count`
+// workers (one SO_REUSEPORT socket per worker on Linux, one on Windows,
+// one shared accept queue on macOS). Handles are non-inheritable across exec.
+// Use take_http_sockets() / take_https_sockets()
+// to pass the sockets into listen_config::inherited_sockets_.
+[[nodiscard]] ephemeral_tcp_listener bind_ephemeral_tcp_listener(borrowed_text address = "127.0.0.1", std::size_t worker_count = 1, std::optional<bool> ipv6_only = std::nullopt);
+
 // HTTP 默认由 application 的路由或独立宿主的 request_stream_ 处理。
 // 显式选择 routes 仅用于 application。原始连接是独立服务，不参与 HTTP 分派。
 enum class http_dispatch : std::uint8_t {

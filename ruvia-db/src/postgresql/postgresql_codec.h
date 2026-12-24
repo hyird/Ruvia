@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "ruvia/db_result.h"
+#include "ruvia/model_scalars.h"
 
 struct pg_result;
 
@@ -85,6 +86,11 @@ struct postgresql_params final {
     std::vector<int> heap_lengths_;
     std::vector<int> heap_formats_;
 };
+
+// PostgreSQL text input uses a BC suffix and permits years wider than four digits.
+using pg_temporal_buffer = std::span<char, postgresql_params::value_slot_size>;
+[[nodiscard]] std::string_view encode_pg_date(pg_temporal_buffer slot, civil_date value);
+[[nodiscard]] std::string_view encode_pg_timestamp(pg_temporal_buffer slot, utc_microseconds value);
 
 // Server-side named statement entry storing the prepared statement name alongside
 // the expected Describe column OIDs and verified pool DDL epoch.

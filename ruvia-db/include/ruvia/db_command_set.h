@@ -24,6 +24,8 @@ namespace ruvia {
 
 class db_cached_executor;
 class db_executor;
+class db_session;
+class db_session_operations;
 class db_transaction;
 class db_transaction_operations;
 class db_statement_runner;
@@ -56,12 +58,12 @@ using db_pool_ref_type = std::variant<std::monostate, db_pool<mariadb_driver>*, 
 }  // namespace detail
 
 // Pooled executors and option views are copyable command capabilities. A
-// transaction itself owns the lease and only admits mutable lvalue calls.
+// transaction owner or callback-scoped session admits only mutable lvalue calls.
 template <typename surface_type>
-concept db_copyable_surface = std::same_as<surface_type, db_executor> || std::same_as<surface_type, db_transaction_operations>;
+concept db_copyable_surface = std::same_as<surface_type, db_executor> || std::same_as<surface_type, db_transaction_operations> || std::same_as<surface_type, db_session_operations>;
 
-// The single SQL command surface of pooled executors, owned transactions and
-// their borrowed operation-option views.
+// The single SQL command surface of pooled executors, transactions, sessions
+// and their borrowed operation-option views.
 //
 // Every entry validates the SQL and clones its parameters into the statement
 // before it returns -- never inside the returned operation -- so argument
@@ -69,8 +71,8 @@ concept db_copyable_surface = std::same_as<surface_type, db_executor> || std::sa
 // afterwards.
 //
 // Copyable capabilities admit const references and temporary views. The
-// transaction owner itself only admits mutable lvalues: every operation
-// borrows its address-stable state, never the temporary command view.
+// transaction and session only admit mutable lvalues: every operation
+// borrows the address-stable lease state, never the temporary command view.
 template <typename surface_type>
 class db_command_set {
 public:

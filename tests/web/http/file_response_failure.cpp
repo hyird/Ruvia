@@ -1,3 +1,4 @@
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -6,11 +7,18 @@
 #include <fstream>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
+
+#if defined(__linux__)
+#include <cstdio>
+#include <semaphore>
+#include <unistd.h>
+#endif
 
 #include <asio/buffer.hpp>
 #include <asio/io_context.hpp>
@@ -20,12 +28,17 @@
 #include <gtest/gtest.h>
 
 #include "http_server_fixture.h"
+#include "ruvia/blocking_pool.h"
 #include "ruvia/blocking_pool_options.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
+#include "ruvia/http_header.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_server.h"
+#include "ruvia/response_send.h"
 #include "ruvia/router.h"
+#include "ruvia/static_root.h"
+#include "ruvia/streaming.h"
 #include "worker_task_fixture.h"
 
 namespace file_response_failure_test {
@@ -199,5 +212,214 @@ TEST(Ruvia, file_failures_before_the_head_get_an_error_response_and_stalled_open
     }
     static_files.reset();
 }
+
+TEST(Ruvia, http1_static_and_streamed_file_ranges_keep_the_framed_offset_and_length) {
+    const ruvia::test::scoped_temp_directory dir("ruvia-framed-file-ranges");
+    const auto path = dir.path() / "asset.txt";
+    std::string payload(slice_size, '\0');
+    for (std::size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<char>((i + i / 256) % 127);
+    }
+    write_file(path, payload);
+    const ruvia::static_root_snapshot root(dir.path(), {.resident_max_bytes_ = std::nullopt});
+    ruvia::response_send_progress progress;
+    ruvia::test::standalone_server_runner server([&root, &path, &progress](ruvia::router& routes) {
+        routes.get("/static", [&root](ruvia::buffered_context& c) {
+            return c.static_file(root, {.relative_path_ = "asset.txt"});
+        });
+        routes.get("/stream", [&path, &progress](ruvia::stream_context& c) -> ruvia::task<void> {
+            (void)co_await c.send_file({.path_ = path});
+            progress = c.send_progress();
+        });
+    });
+    asio::io_context io;
+    const auto range = "bytes=" + std::to_string(slice_offset) + "-" + std::to_string(slice_offset + slice_length - 1);
+    for (const auto* target : {"/static", "/stream"}) {
+        const auto wire = ruvia::test::exchange(io, server.endpoint(), std::string("GET ") + target + " HTTP/1.1\r\nHost: localhost\r\nRange: " + range + "\r\nConnection: close\r\n\r\n");
+        ASSERT_TRUE(wire.starts_with("HTTP/1.1 206 ")) << target;
+        const auto split = wire.find("\r\n\r\n");
+        ASSERT_NE(split, std::string::npos);
+        EXPECT_TRUE(std::string_view(wire).substr(split + 4) == std::string_view(payload).substr(slice_offset, slice_length)) << target;
+    }
+    server.shutdown();
+    EXPECT_EQ(progress.state_, ruvia::response_send_state::completed);
+    EXPECT_EQ(progress.body_bytes_, slice_length);
+    EXPECT_EQ(progress.expected_body_bytes_, slice_length);
+}
+
+#if defined(__linux__)
+TEST(Ruvia, http1_send_file_timeout_includes_socket_backpressure) {
+    const ruvia::test::scoped_temp_directory dir("ruvia-file-backpressure");
+    const auto path = dir.path() / "sparse.bin";
+    constexpr std::size_t size = 64 * 1024 * 1024;
+    write_file(path, "first");
+    std::filesystem::resize_file(path, size);
+    ruvia::response_send_progress failed, logged;
+    std::error_code reason;
+    std::binary_semaphore returned{0};
+    // A scan round alone would arrive too late to wake this wait.
+    ruvia::test::standalone_server_runner server(
+        [&path, &reason, &failed, &returned](ruvia::router& routes) {
+        routes.get("/large", [&path, &reason, &failed, &returned](ruvia::stream_context& c) -> ruvia::task<void> {
+            try {
+                (void)co_await c.send_file({.path_ = path});
+            } catch (const std::system_error& error) {
+                reason = error.code();
+                failed = c.send_progress();
+            }
+            returned.release();
+        });
+    },
+        {.server_ = {.connection_scan_interval_ = 5s, .write_timeout_ = write_timeout},
+            .callbacks_ = {.access_ = [&logged](const ruvia::access_log_record& record) noexcept {
+        logged = record.send_progress();
+    }}});
+    asio::io_context io;
+    asio::ip::tcp::socket client(io);
+    client.open(asio::ip::tcp::v4());
+    client.set_option(asio::socket_base::receive_buffer_size(8192));
+    client.connect(server.endpoint());
+    asio::write(client, asio::buffer(std::string_view("GET /large HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")));
+    const bool timed_out_while_blocked = returned.try_acquire_for(3s);
+    client.close();
+    server.shutdown();
+    ASSERT_TRUE(timed_out_while_blocked);
+    EXPECT_EQ(reason, std::errc::timed_out);
+    EXPECT_EQ(failed.state_, ruvia::response_send_state::failed);
+    EXPECT_EQ(failed.expected_body_bytes_, size);
+    EXPECT_GT(failed.body_bytes_, 0U);
+    EXPECT_LT(failed.body_bytes_, size);
+    EXPECT_GT(failed.backpressure_micros_, 0U);
+    EXPECT_EQ(logged.state_, failed.state_);
+    EXPECT_EQ(logged.body_bytes_, failed.body_bytes_);
+}
+
+enum class native_write_case { stall,
+    completion,
+    cancel_after_send,
+    fallback };
+
+struct native_write_probe final {
+    native_write_case scenario_;
+    int fd_;
+    std::binary_semaphore start_{0};
+    std::binary_semaphore returned_{0};
+    std::binary_semaphore finished_{0};
+    ruvia::stream_context* pending_{};
+    ruvia::response_send_progress handler_{};
+    ruvia::response_send_progress logged_{};
+    std::error_code error_{};
+    ruvia::blocking_pool pool_{{.thread_count_ = 1, .queue_capacity_ = 4}};
+
+    ruvia::task<void> run(ruvia::stream_context& c) {
+        constexpr std::array headers{ruvia::http_header_view{"Content-Length", "3"}};
+        auto writer = co_await c.stream({.headers_ = headers}).commit();
+        co_await writer->write("p");
+        const bool fallback = scenario_ == native_write_case::fallback;
+        if (fallback) {
+            // Remove the fast path only after the first byte was accepted.
+            const auto accepted = co_await writer->write_file_some(fd_, 1, 1);
+            EXPECT_EQ(accepted, 1U);
+            pool_.request_stop();
+        } else if (!pool_.post([this] {
+            (void)start_.try_acquire_for(5s);
+        }).accepted()) {
+            throw std::runtime_error("failed to hold the file pool");
+        }
+        if (scenario_ == native_write_case::cancel_after_send) {
+            // Force this one worker turn between the syscall and delivery:
+            // a FIFO marker on the single pool thread proves the borrowed
+            // descriptor has been used, without a scheduling sleep.
+            if (!c.worker().defer_completion([this] {
+                const auto marker = pool_.post([this] {
+                    returned_.release();
+                });
+                start_.release();
+                if (marker.accepted() && returned_.try_acquire_for(2s) && pending_) {
+                    pending_->abort_connection();
+                }
+            })) {
+                throw std::runtime_error("failed to schedule the connection abort");
+            }
+        }
+        struct active_request final {
+            ruvia::stream_context*& pending_;
+            ~active_request() {
+                pending_ = nullptr;
+            }
+        } guard{pending_};
+        pending_ = &c;
+        try {
+            const auto bytes = co_await writer->write_file_some(fd_, fallback ? 2 : 1, fallback ? 1 : 2);
+            if (fallback && bytes == 0) {
+                co_await writer->write("y");
+                co_await std::move(*writer).finish();
+            }
+        } catch (const std::system_error& error) {
+            error_ = error.code();
+        }
+        handler_ = c.send_progress();
+        finished_.release();
+    }
+};
+
+TEST(Ruvia, http1_native_file_write_bounds_the_queue_and_preserves_accepted_bytes_on_abort) {
+    const ruvia::test::scoped_temp_directory dir("ruvia-joined-file-write");
+    const auto path = dir.path() / "input";
+    write_file(path, "AxyB");
+    const std::unique_ptr<std::FILE, decltype(&std::fclose)> input(std::fopen(path.c_str(), "rb"), &std::fclose);
+    ASSERT_NE(input, nullptr);
+    for (const auto scenario : {native_write_case::stall, native_write_case::completion, native_write_case::cancel_after_send, native_write_case::fallback}) {
+        SCOPED_TRACE(static_cast<int>(scenario));
+        native_write_probe probe{.scenario_ = scenario, .fd_ = ::fileno(input.get())};
+        ruvia::test::standalone_server_runner server(
+            [&probe](ruvia::router& routes) {
+            routes.post("/pending", [&probe](ruvia::stream_context& c) {
+                return probe.run(c);
+            });
+        },
+            {.server_ = {
+                 .connection_scan_interval_ = 5ms,
+                 .write_timeout_ = scenario == native_write_case::stall ? write_timeout : 5s,
+                 .write_completion_timeout_ = scenario == native_write_case::completion ? write_timeout : 5s,
+             },
+                .workers_ = {.loop_count_ = 1, .blocking_pool_ = &probe.pool_},
+                .callbacks_ = {.access_ = [&probe](const ruvia::access_log_record& record) noexcept {
+            probe.logged_ = record.send_progress();
+        }}});
+        // No request-body byte is sent, hence no EOF monitor is available
+        // to interrupt a pool wait when the write timeout closes the socket.
+        asio::io_context io;
+        asio::ip::tcp::socket client(io);
+        client.connect(server.endpoint());
+        asio::write(client, asio::buffer(std::string_view("POST /pending HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\n")));
+        const bool finished_before_release = probe.finished_.try_acquire_for(3s);
+        if (scenario == native_write_case::stall || scenario == native_write_case::completion) {
+            probe.start_.release();
+        }
+        EXPECT_TRUE(finished_before_release);
+        asio::error_code end;
+        const auto wire = ruvia::test::read_to_end(client, end);
+        server.shutdown();
+        ASSERT_TRUE(wire.starts_with("HTTP/1.1 200 ")) << wire;
+        const auto split = wire.find("\r\n\r\n");
+        ASSERT_NE(split, std::string::npos);
+        const bool timeout = scenario == native_write_case::stall || scenario == native_write_case::completion;
+        const auto expected = std::string_view(timeout ? "p" : "pxy");
+        EXPECT_EQ(std::string_view(wire).substr(split + 4), expected);
+        if (timeout) {
+            EXPECT_EQ(probe.error_, std::errc::timed_out);
+        } else {
+            EXPECT_EQ(static_cast<bool>(probe.error_), scenario == native_write_case::cancel_after_send);
+        }
+        for (const auto& snapshot : {probe.handler_, probe.logged_}) {
+            EXPECT_EQ(snapshot.state_, scenario == native_write_case::fallback ? ruvia::response_send_state::completed : ruvia::response_send_state::failed);
+            EXPECT_EQ(snapshot.body_bytes_, expected.size());
+            EXPECT_EQ(snapshot.expected_body_bytes_, 3U);
+        }
+        EXPECT_EQ(::lseek(probe.fd_, 0, SEEK_CUR), 0);
+    }
+}
+#endif
 
 }  // namespace file_response_failure_test

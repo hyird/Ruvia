@@ -141,6 +141,8 @@ public:
 
 private:
     friend class db_executor;
+    friend class db_session;
+    friend class db_session_operations;
     friend class db_transaction;
     friend class db_transaction_operations;
 

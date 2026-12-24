@@ -402,6 +402,9 @@ struct websocket_receive_storage_budget final {
 struct websocket_protocol_options final {
     protocol_byte_limit message_limit_{protocol_byte_limit::limited(default_max_websocket_message_bytes)};
     protocol_byte_limit receive_message_limit_{};
+    // Optional outgoing message limit independent of receive_message_limit_.
+    // When unlimited (default), outgoing messages use message_limit_.
+    protocol_byte_limit send_message_limit_{};
     websocket_compression compression_{(websocket_compression{})};
     websocket_protocol_role role_{websocket_protocol_role::server};
     websocket_mask_key_generator mask_key_generator_{nullptr};

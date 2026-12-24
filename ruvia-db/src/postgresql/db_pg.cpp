@@ -3,6 +3,7 @@
 
 #ifdef RUVIA_ENABLE_POSTGRESQL
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -12,6 +13,11 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+#include "postgresql/postgresql_codec.h"
+#include "ruvia/binary_text_encoding.h"
+#include "ruvia/decimal_text.h"
+#include "sql/query/db_sql_dialect.h"
 
 namespace ruvia::detail {
 
@@ -471,6 +477,184 @@ RUVIA_DETAIL_PG_QUERY_METHOD(delete_using_query, (const db_query& source, std::s
 
 db_statement pg_query::compile(db_parameter_mode mode) const {
     return query_.compile(db_driver::postgresql, mode);
+}
+
+namespace {
+
+[[nodiscard]] bool is_valid_pg_type_name(std::string_view type_name) noexcept {
+    if (type_name.empty()) {
+        return false;
+    }
+    for (const char ch : type_name) {
+        const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == ' ' || ch == '.';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void append_pg_array_quoted_text(std::string& output, std::string_view text) {
+    if (text.find('\0') != std::string_view::npos) {
+        throw std::invalid_argument("PostgreSQL array text element must not contain NUL");
+    }
+    output.push_back('"');
+    for (const char ch : text) {
+        if (ch == '"' || ch == '\\') {
+            output.push_back('\\');
+        }
+        output.push_back(ch);
+    }
+    output.push_back('"');
+}
+
+[[nodiscard]] std::string encode_pg_array_literal(std::span<const db_value> values) {
+    std::string out;
+    out.reserve(values.size() * 8U + 2U);
+    out.push_back('{');
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        if (i != 0) {
+            out.push_back(',');
+        }
+        const auto& val = values[i];
+        switch (const auto type = val.type(); type) {
+            case db_value_type::null:
+                out.append("NULL");
+                break;
+            case db_value_type::string:
+                append_pg_array_quoted_text(out, val.text());
+                break;
+            case db_value_type::signed_value:
+                append_decimal(out, val.signed_value());
+                break;
+            case db_value_type::unsigned_value:
+                append_decimal(out, val.unsigned_value());
+                break;
+            case db_value_type::double_:
+                detail::append_db_number(out, val.double_value());
+                break;
+            case db_value_type::bool_:
+                out.push_back(val.bool_value() ? 't' : 'f');
+                break;
+            case db_value_type::bytes: {
+                const auto raw = val.bytes();
+                out.append("\"\\\\x");
+                append_lower_hex(out, raw);
+                out.push_back('"');
+                break;
+            }
+            case db_value_type::civil_date:
+            case db_value_type::utc_microseconds: {
+                std::array<char, detail::postgresql_params::value_slot_size> buf;
+                const auto text = type == db_value_type::civil_date
+                    ? detail::encode_pg_date(buf, val.civil_date_value())
+                    : detail::encode_pg_timestamp(buf, val.utc_microseconds_value());
+                out.push_back('"');
+                out.append(text);
+                out.push_back('"');
+                break;
+            }
+            case db_value_type::uuid: {
+                std::array<char, uuid::text_size> buf{};
+                out.append(val.uuid_value().format_to(buf));
+                break;
+            }
+            case db_value_type::decimal: {
+                std::array<char, decimal::max_text_size> buf{};
+                out.append(val.decimal_value().format_to(buf));
+                break;
+            }
+        }
+    }
+    out.push_back('}');
+    return out;
+}
+
+}  // namespace
+
+pg_unnest_batch& pg_unnest_batch::add_column(std::string_view column_name, std::string_view pg_type, std::span<const db_value> values) & {
+    if (values.empty()) {
+        throw std::invalid_argument("pg_unnest_batch requires at least one row");
+    }
+    detail::validate_db_identifier(column_name, detail::sql_dialect_policy(db_driver::postgresql));
+    if (!is_valid_pg_type_name(pg_type)) {
+        throw std::invalid_argument("pg_unnest_batch received invalid PostgreSQL type name");
+    }
+    if (!columns_.empty() && values.size() != row_count_) {
+        throw std::invalid_argument("pg_unnest_batch column row counts must match");
+    }
+    auto literal = encode_pg_array_literal(values);
+    columns_.push_back(column_meta{.name_ = std::string(column_name), .pg_type_ = std::string(pg_type)});
+    try {
+        params_.push_back(db_value::owned(std::move(literal)));
+    } catch (...) {
+        columns_.pop_back();
+        throw;
+    }
+    row_count_ = values.size();
+    return *this;
+}
+
+std::string pg_unnest_batch::unnest_sql(std::size_t first_param) const {
+    if (columns_.empty()) {
+        throw std::logic_error("pg_unnest_batch has no columns");
+    }
+    if (first_param == 0) {
+        throw std::invalid_argument("pg_unnest_batch parameter index must be >= 1");
+    }
+    std::string sql("unnest(");
+    for (std::size_t i = 0; i < columns_.size(); ++i) {
+        if (i != 0) {
+            sql.append(", ");
+        }
+        sql.push_back('$');
+        append_decimal(sql, static_cast<std::uint64_t>(first_param + i));
+        sql.append("::");
+        sql.append(columns_[i].pg_type_);
+        sql.append("[]");
+    }
+    sql.append(") AS t(");
+    for (std::size_t i = 0; i < columns_.size(); ++i) {
+        if (i != 0) {
+            sql.append(", ");
+        }
+        detail::append_db_identifier(sql, columns_[i].name_, db_driver::postgresql);
+    }
+    sql.push_back(')');
+    return sql;
+}
+
+std::string pg_unnest_batch::insert_into_sql(std::string_view table, std::string_view on_conflict_clause, std::string_view returning_clause) const {
+    if (columns_.empty()) {
+        throw std::logic_error("pg_unnest_batch has no columns");
+    }
+    std::string sql("INSERT INTO ");
+    detail::append_db_qualified_identifier(sql, table, db_driver::postgresql);
+    sql.append(" (");
+    for (std::size_t i = 0; i < columns_.size(); ++i) {
+        if (i != 0) {
+            sql.append(", ");
+        }
+        detail::append_db_identifier(sql, columns_[i].name_, db_driver::postgresql);
+    }
+    sql.append(") SELECT ");
+    for (std::size_t i = 0; i < columns_.size(); ++i) {
+        if (i != 0) {
+            sql.append(", ");
+        }
+        detail::append_db_identifier(sql, columns_[i].name_, db_driver::postgresql);
+    }
+    sql.append(" FROM ");
+    sql.append(unnest_sql(1));
+    if (!on_conflict_clause.empty()) {
+        sql.push_back(' ');
+        sql.append(on_conflict_clause);
+    }
+    if (!returning_clause.empty()) {
+        sql.push_back(' ');
+        sql.append(returning_clause);
+    }
+    return sql;
 }
 
 }  // namespace ruvia

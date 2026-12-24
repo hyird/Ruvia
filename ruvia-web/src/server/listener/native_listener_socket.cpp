@@ -1,8 +1,11 @@
 #include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <stdexcept>
 #include <system_error>
+#include <utility>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -27,6 +30,7 @@
 #include <asio/ip/tcp.hpp>
 #include <asio/ip/udp.hpp>
 
+#include "ruvia/listen_config.h"
 #include "server/listener/server_listener.h"
 
 namespace ruvia::detail {
@@ -45,6 +49,21 @@ using socket_length = socklen_t;
     return socket;
 }
 #endif
+
+[[noreturn]] void throw_socket_error(const char* message) {
+#if defined(_WIN32)
+    const auto code = ::WSAGetLastError();
+#else
+    const auto code = errno;
+#endif
+    throw std::system_error(code, asio::system_category(), message);
+}
+
+void set_socket_option(native_socket socket, int level, int name, int value, const char* message) {
+    if (::setsockopt(os_socket(socket), level, name, reinterpret_cast<const char*>(&value), static_cast<socket_length>(sizeof(value))) != 0) {
+        throw_socket_error(message);
+    }
+}
 
 // The integer SOL_SOCKET option `name`; nullopt when `socket` is no socket.
 [[nodiscard]] std::optional<int> socket_option(native_socket socket, int name) noexcept {
@@ -148,13 +167,55 @@ void adopt_inherited_udp_socket(native_socket socket, const asio::ip::udp::endpo
     mark_close_on_exec(socket);
 }
 
-#if !defined(_WIN32)
-native_socket duplicate_native_socket(native_socket socket) {
-    const int duplicate = ::dup(socket);
-    if (duplicate < 0) {
-        throw std::system_error(errno, asio::system_category(), "failed to duplicate a listener socket");
+socket_owner bind_tcp_listener(const asio::ip::tcp::endpoint& endpoint, std::optional<bool> ipv6_only) {
+    const int family = endpoint.protocol().family();
+#if defined(_WIN32)
+    socket_owner listener(::WSASocketW(family, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT));
+#else
+    int type = SOCK_STREAM;
+#if defined(SOCK_CLOEXEC)
+    type |= SOCK_CLOEXEC;
+#endif
+    socket_owner listener(::socket(family, type, IPPROTO_TCP));
+#endif
+    const auto fd = listener.get();
+    if (fd == invalid_native_socket) {
+        throw_socket_error("failed to open TCP listener socket");
     }
-    return duplicate;
+#if defined(_WIN32)
+    set_socket_option(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1, "failed to enable TCP listener SO_EXCLUSIVEADDRUSE");
+#else
+#if !defined(SOCK_CLOEXEC)
+    mark_close_on_exec(fd);
+#endif
+    set_socket_option(fd, SOL_SOCKET, SO_REUSEADDR, 1, "failed to enable TCP listener SO_REUSEADDR");
+#if defined(SO_REUSEPORT)
+    set_socket_option(fd, SOL_SOCKET, SO_REUSEPORT, 1, "failed to enable TCP listener SO_REUSEPORT");
+#else
+    throw std::system_error(asio::error::operation_not_supported, "TCP worker listeners require SO_REUSEPORT");
+#endif
+#endif
+    if (ipv6_only) {
+        set_socket_option(fd, IPPROTO_IPV6, IPV6_V6ONLY, *ipv6_only ? 1 : 0, "failed to configure TCP listener IPV6_V6ONLY");
+    }
+    if (::bind(os_socket(fd), endpoint.data(), static_cast<socket_length>(endpoint.size())) != 0) {
+        throw_socket_error("failed to bind TCP listener socket");
+    }
+    if (::listen(os_socket(fd), SOMAXCONN) != 0) {
+        throw_socket_error("failed to listen on TCP socket");
+    }
+    return listener;
+}
+
+#if !defined(_WIN32)
+socket_owner duplicate_native_socket(native_socket socket, socket_duplication purpose) {
+    // An exec in another thread must never observe an internal copy, even
+    // between duplication and adoption by the new listener.
+    const int duplicate = purpose == socket_duplication::export_for_exec ? ::dup(socket) : ::fcntl(socket, F_DUPFD_CLOEXEC, 0);
+    if (duplicate < 0) {
+        throw_socket_error("failed to duplicate a listener socket");
+    }
+    return socket_owner(duplicate);
 }
 #endif
 
@@ -168,3 +229,81 @@ inherited_listener_sockets::~inherited_listener_sockets() {
 }
 
 }  // namespace ruvia::detail
+
+namespace ruvia {
+
+ephemeral_tcp_listener::ephemeral_tcp_listener(ephemeral_tcp_listener&& other) noexcept :
+    port_(std::exchange(other.port_, port_number{0})),
+    sockets_(std::move(other.sockets_)) {}
+
+ephemeral_tcp_listener& ephemeral_tcp_listener::operator=(ephemeral_tcp_listener&& other) noexcept {
+    if (this != &other) {
+        close_all();
+        port_ = std::exchange(other.port_, port_number{0});
+        sockets_ = std::move(other.sockets_);
+    }
+    return *this;
+}
+
+ephemeral_tcp_listener::~ephemeral_tcp_listener() {
+    close_all();
+}
+
+void ephemeral_tcp_listener::close_all() noexcept {
+    for (const auto socket : sockets_) {
+        detail::close_native_socket(socket);
+    }
+    sockets_.clear();
+}
+
+listener_sockets ephemeral_tcp_listener::take_http_sockets() && noexcept {
+    listener_sockets result;
+    result.http_.swap(sockets_);
+    port_ = port_number{0};
+    return result;
+}
+
+listener_sockets ephemeral_tcp_listener::take_https_sockets() && noexcept {
+    listener_sockets result;
+    result.https_.swap(sockets_);
+    port_ = port_number{0};
+    return result;
+}
+
+ephemeral_tcp_listener bind_ephemeral_tcp_listener(borrowed_text address_text, std::size_t worker_count, std::optional<bool> ipv6_only) {
+    if (worker_count == 0) {
+        throw std::invalid_argument("ephemeral TCP listener requires at least one worker");
+    }
+    const auto address = detail::normalize_listen_address(address_text.view());
+    if (ipv6_only.has_value() && !address.is_v6()) {
+        throw std::invalid_argument("IPV6_V6ONLY requires an IPv6 listen address");
+    }
+
+    ephemeral_tcp_listener result;
+#if defined(_WIN32)
+    worker_count = 1;  // One acceptor for the entire group.
+#endif
+    result.sockets_.reserve(worker_count);
+    auto first = detail::bind_tcp_listener({address, 0}, ipv6_only);
+    asio::ip::tcp::endpoint bound;
+    auto length = static_cast<detail::socket_length>(bound.capacity());
+    if (::getsockname(first.get(), bound.data(), &length) != 0) {
+        detail::throw_socket_error("failed to query ephemeral TCP port");
+    }
+    bound.resize(static_cast<std::size_t>(length));
+    result.port_ = port_number(bound.port());
+    result.sockets_.push_back(first.release());
+#if !defined(_WIN32)
+    for (std::size_t i = 1; i < worker_count; ++i) {
+#if defined(__APPLE__)
+        auto next = detail::duplicate_native_socket(result.sockets_.front(), detail::socket_duplication::internal);
+#else
+        auto next = detail::bind_tcp_listener(bound, ipv6_only);
+#endif
+        result.sockets_.push_back(next.release());
+    }
+#endif
+    return result;
+}
+
+}  // namespace ruvia

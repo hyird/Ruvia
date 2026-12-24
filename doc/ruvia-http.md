@@ -6540,7 +6540,7 @@ struct http_cors_policy_options final {
 
 | 字段 | 默认值 | 含义 |
 | --- | --- | --- |
-| `allow_any_origin_` | `false` | 允许任意 Origin（响应 `Access-Control-Allow-Origin: *`） |
+| `allow_any_origin_` | `false` | 允许任意合法 Origin，响应 `Access-Control-Allow-Origin: *`；不能与 `allow_credentials_` 同时开启 |
 | `allowed_origins_` | 空 | 精确 WHATWG 序列化源（如 `"https://example.com"`、`"null"`）、`"*"`（等价于任意 Origin），或以 `.` / `*.` 开头（或含 `://.` / `://*.`）的尾缀模式（按 `allowed_origin_suffixes_` 规则处理） |
 | `allowed_origin_suffixes_` | 空 | 在标签边界上匹配的域名尾缀：`"example.com"` 匹配该主机本身及其子域；`".example.com"` / `"*.example.com"` 只匹配子域；可加方案限定（`"https://.example.com"`，方案只能是 `http` / `https`）与端口限定 |
 | `allowed_methods_` | 空 | 允许的预检方法 token；有 `"*"` 时允许任意合法方法 token，不再用同列表的具体方法生成固定授权首部 |
@@ -6610,7 +6610,7 @@ public:
 
 策略独立拥有配置，可复制、移动和跨线程共享只读使用。拷贝赋值时若分配失败，目标策略保持不变。固定方法和首部列表按配置的顺序和拼写写入响应。
 
-构造时校验全部配置，通配符不豁免同列表中其他条目的校验。以下情形抛出 `std::invalid_argument`：未显式配置任何有效源规则且 `!allow_any_origin_`；精确 Origin 不是 WHATWG 序列化源或 `"null"`；尾缀模式为空、方案不是 `http` / `https`、主机不是合法域名（IP 字面量、空端口、首尾为 `.` 均拒绝）；方法不是合法 token；首部名或公开首部名不是合法字段名；`max_age_` 为负；任意 Origin 与 `allow_credentials_` 同时生效（Fetch 禁止 `*` 搭配凭据，策略在构造时失败而不是反射任意 Origin）。
+构造时校验全部配置，通配符不豁免同列表中其他条目的校验。以下情形抛出 `std::invalid_argument`：未显式配置任何有效源规则且 `!allow_any_origin_`；开启凭据时允许任意来源（包括 `allowed_origins_` 中的 `"*"`）；精确 Origin 不是 WHATWG 序列化源或 `"null"`；尾缀模式为空、方案不是 `http` / `https`、主机不是合法域名（IP 字面量、空端口、首尾为 `.` 均拒绝）；方法不是合法 token；首部名或公开首部名不是合法字段名；`max_age_` 为负。
 
 | 成员 | 语义 |
 | --- | --- |

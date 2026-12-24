@@ -136,10 +136,25 @@ void websocket_liveness_clock::pause_message_clock(std::int64_t now_ms) noexcept
 // its own budget.
 websocket_liveness_decision websocket_liveness_clock::evaluate_tick(websocket_liveness_mode mode, websocket_pong_observation observation, std::int64_t last_active_ms, std::int64_t now_ms, std::int64_t stamp_ms) noexcept {
     if (mode == websocket_liveness_mode::open) {
+        if (message_deadline_ms_.has_value() && now_ms >= *message_deadline_ms_) {
+            return websocket_liveness_decision::abort_transport;
+        }
         const auto& idle = options_.idle_timeout_;
         const bool idle_lapsed = idle.has_value() && observation != websocket_pong_observation::write_in_progress && now_ms - last_transfer_ms_ >= ceil_milliseconds(idle->value()).count();
-        if (idle_lapsed || (message_deadline_ms_.has_value() && now_ms >= *message_deadline_ms_)) {
-            return websocket_liveness_decision::abort_transport;
+        if (idle_lapsed) {
+            // When heartbeat ping_interval_ <= idle_timeout_ and no probe is
+            // yet in flight, prioritize sending the heartbeat Ping over
+            // aborting on an idle/ping tie (or timer jitter at the boundary) so
+            // a responsive peer can answer and stay connected.
+            const auto& ping = options_.heartbeat_.ping_interval_;
+            const auto idle_ms = ceil_milliseconds(idle->value()).count();
+            const auto ping_ms = ping.has_value() ? ceil_milliseconds(ping->value()).count() : 0;
+            const auto pong_ms = ping.has_value() ? ceil_milliseconds(options_.heartbeat_.pong_timeout_->value()).count() : 0;
+            const auto idle_for = now_ms - last_active_ms;
+            const bool defer_for_ping = ping.has_value() && ping_ms <= idle_ms && std::holds_alternative<idle_state>(state_) && idle_for >= ping_ms && idle_for - ping_ms < pong_ms;
+            if (!defer_for_ping) {
+                return websocket_liveness_decision::abort_transport;
+            }
         }
     }
     if (observation != websocket_pong_observation::observable) {

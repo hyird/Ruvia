@@ -39,11 +39,12 @@ public:
     };
 
     struct lease_type final {
-        lease_type(detail::db_pool_ref_type client, std::size_t slot, operation_options options, detail::db_query_cache_state* cache = nullptr) noexcept :
+        lease_type(detail::db_pool_ref_type client, std::size_t slot, operation_options options, detail::db_query_cache_state* cache, bool session_mode) noexcept :
             client_(client),
             slot_(slot),
             options_(std::move(options)),
-            cache_(cache) {}
+            cache_(cache),
+            session_mode_(session_mode) {}
 
         void abort() noexcept;
         void schedule_rollback_cleanup() noexcept;
@@ -55,6 +56,7 @@ public:
         detail::db_write_set writes_;
         detail::db_write_set committed_writes_{};
         detail::db_query_cache_state* cache_{nullptr};
+        bool session_mode_{false};
     };
 
     using operation_state_type = db_operation_state<lease_type>;
@@ -78,6 +80,8 @@ public:
     [[nodiscard]] task<std::pair<db_rows, std::uint64_t>> query_and_count_task(const db_query& query, const db_query& count, db_statement_policy policy, operation_options options = {});
     template <bool commit_lease>
     [[nodiscard]] task<void> start_finish(operation_options options);
+    void cancel_idle_session() noexcept;
+    [[nodiscard]] std::optional<task<void>> finish_session(std::exception_ptr failure);
     template <typename result_type, bool exec_statement>
     [[nodiscard]] task<result_type> run_statement(prepared_db_statement statement, db_statement_policy policy, operation_options options = {}, savepoint_op sp_op = savepoint_op::none, std::string savepoint_name = {}, statement_context context = statement_context::direct);
     [[nodiscard]] task<void> run_identifier_command(std::string_view prefix, std::string_view name, operation_options options, savepoint_op sp_op = savepoint_op::none, statement_context context = statement_context::direct);

@@ -248,7 +248,7 @@ bool response_file_source::settle_read() {
     return !failure_;
 }
 
-std::variant<bool, task<bool>> response_file_source::fill(std::size_t bytes, bool completes_range) {
+std::variant<bool, task<bool>> response_file_source::fill(std::size_t bytes, bool completes_range, operation_deadline deadline) {
     if (!settle_read()) {
         return false;
     }
@@ -256,7 +256,11 @@ std::variant<bool, task<bool>> response_file_source::fill(std::size_t bytes, boo
         failure_.emplace(response_file_failure::read_not_completed(blocking_status::cancelled));
         return false;
     }
-    const operation_deadline deadline(io_.timeout_);
+    if (deadline.expired()) {
+        failure_.emplace(response_file_failure::read_not_completed(blocking_status::timed_out));
+        return false;
+    }
+    deadline = deadline.constrained_by(io_.timeout_);
     state_.filled_ = 0;
 #if defined(__linux__)
     // A partial cache hit is the prefix of this very read. Snapshot checks
@@ -269,32 +273,21 @@ std::variant<bool, task<bool>> response_file_source::fill(std::size_t bytes, boo
         }
     }
 #endif
-#if defined(RUVIA_WEB_FILE_URING) || defined(RUVIA_WEB_FILE_IOCP)
+#if defined(RUVIA_WEB_FILE_IOCP)
     if (state_.filled_ < bytes && !native_disabled_) {
-#if defined(RUVIA_WEB_FILE_URING)
-        if (!reader_) {
-            auto& ring = asio::use_service<native_reader::ring>(asio_executor(io_.worker_).context());
-            if (!ring.available()) {
-                native_disabled_ = true;
-                return fill_offloaded(bytes, completes_range, deadline);
-            }
-            reader_ = std::make_shared<native_reader>(ring);
-        }
-#endif
         return fill_native(bytes, completes_range, deadline);
     }
 #endif
     return fill_offloaded(bytes, completes_range, deadline);
 }
 
-#if defined(RUVIA_WEB_FILE_URING) || defined(RUVIA_WEB_FILE_IOCP)
+#if defined(RUVIA_WEB_FILE_IOCP)
 task<bool> response_file_source::fill_native(std::size_t bytes, bool completes_range, operation_deadline deadline) {
     // Open, every short read, possible pool fallback and final validation
     // consume the same absolute budget, not a fresh timeout per phase.
     if (!state_.validated_ && !(co_await fill_offloaded(0, false, deadline))) {
         co_return false;
     }
-#if defined(RUVIA_WEB_FILE_IOCP)
     if (!reader_) {
         if (state_.overlapped_) {
             reader_ = std::make_shared<native_reader>(io_.worker_);
@@ -307,7 +300,6 @@ task<bool> response_file_source::fill_native(std::size_t bytes, bool completes_r
             co_return co_await fill_offloaded(bytes, completes_range, deadline);
         }
     }
-#endif
 
     worker_signal ready(io_.worker_);
     // An otherwise unbounded native wait still observes worker timer shutdown.
@@ -407,13 +399,37 @@ std::variant<bool, task<bool>> response_file_source::open_first() {
     for (auto index = next_segment_; index < segment_count_; ++index) {
         if (const auto segment = response_.body_segment(index); const auto* file = segment.file()) {
             select_file(*file);
+            if (index == next_segment_) {
+                ++next_segment_;
+                range_remaining_ = file->length();
+            }
             return fill(0, file->length() == 0);
         }
     }
     return true;
 }
 
-task<response_body_chunk> response_file_source::next(std::size_t max_bytes) {
+#if defined(__linux__)
+std::optional<response_file_source::native_range> response_file_source::pending_native_range(std::size_t max_bytes) const noexcept {
+    if (range_remaining_ == 0) {
+        return std::nullopt;
+    }
+    auto length = (std::min<std::uint64_t>)(range_remaining_, max_bytes);
+    // As for TransmitFile, require a fresh check of the framing snapshot
+    // after all but the last byte, before releasing the full Content-Length.
+    if (length == range_remaining_ && length > 1 && state_.identity_.requires_validation()) {
+        --length;
+    }
+    return native_range{state_.input_.get(), state_.position_, static_cast<std::size_t>(length), state_.identity_, state_.size_};
+}
+
+void response_file_source::consume_native(std::size_t bytes) noexcept {
+    state_.position_ += bytes;
+    range_remaining_ -= bytes;
+}
+#endif
+
+task<response_body_chunk> response_file_source::next(std::size_t max_bytes, operation_deadline deadline) {
     // A body that opens with in-memory bytes (a multipart boundary) still has
     // its first file range validated before anything is yielded. A body that
     // opens with a file validates it on the read that yields its first chunk.
@@ -428,7 +444,7 @@ task<response_body_chunk> response_file_source::next(std::size_t max_bytes) {
     for (;;) {
         if (range_remaining_ != 0) {
             const auto bytes = static_cast<std::size_t>((std::min<std::uint64_t>)((std::min)(max_bytes, response_file_read_ahead_bytes), range_remaining_));
-            auto filled = fill(bytes, bytes == range_remaining_);
+            auto filled = fill(bytes, bytes == range_remaining_, deadline);
             const auto* ready = std::get_if<bool>(&filled);
             if (!(ready != nullptr ? *ready : co_await std::move(std::get<task<bool>>(filled)))) {
                 co_return response_body_chunk::failed();
@@ -446,7 +462,7 @@ task<response_body_chunk> response_file_source::next(std::size_t max_bytes) {
             // Empty files still complete a range: validate their snapshot
             // through the same owned I/O state before releasing the head.
             if (range_remaining_ == 0) {
-                auto filled = fill(0, true);
+                auto filled = fill(0, true, deadline);
                 const auto* ready = std::get_if<bool>(&filled);
                 if (!(ready != nullptr ? *ready : co_await std::move(std::get<task<bool>>(filled)))) {
                     co_return response_body_chunk::failed();

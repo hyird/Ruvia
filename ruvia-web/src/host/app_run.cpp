@@ -136,6 +136,7 @@ public:
                 if (started) {
                     publish_ready_workers();
                     run_start_hooks();
+                    launch_background_tasks();
                     bool serving = !stop_requested() && group.serve();
 #if defined(_WIN32)
                     serving = serving && state_.runtime_->acceptor_->serve();
@@ -247,6 +248,28 @@ private:
                 return;
             }
             (*hook)();
+        }
+    }
+
+    void launch_background_tasks() {
+        auto& workers = state_.runtime_->workers_;
+        if (workers.empty() || state_.config_.background_tasks_.empty()) {
+            return;
+        }
+        std::size_t index = 0;
+        for (auto& entry : state_.config_.background_tasks_) {
+            if (stop_requested()) {
+                return;
+            }
+            auto* task_ptr = entry.get();
+            const auto target = workers[index % workers.size()].runtime_->web_worker();
+            ++index;
+            auto posted = target.post([task_ptr](web_worker_context& context_value) -> task<void> {
+                return (*task_ptr)(context_value);
+            });
+            if (!posted.accepted() && !stop_requested()) {
+                throw std::runtime_error("failed to schedule application background task");
+            }
         }
     }
 

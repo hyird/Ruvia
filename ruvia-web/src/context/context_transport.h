@@ -52,6 +52,7 @@ public:
     using write_type = task<void> (*)(void*, std::string_view, const shared_bytes*);
     using writev_type = task<void> (*)(void*, std::span<const outbound_bytes>);
     using writable_type = task<std::size_t> (*)(void*);
+    using file_write_type = task<std::size_t> (*)(void*, int, std::uint64_t, std::size_t);
     using end_type = task<void> (*)(void*, detail::http_field_snapshot&&);
     using sleep_type = task<sleep_status> (*)(void*, timeout_duration, const stop_token&);
     using bind_context_type = void (*)(void*, context*);
@@ -59,7 +60,7 @@ public:
     using aborted_type = bool (*)(void*) noexcept;
 
     // `interrupts` is the sink's; it routes stop requests to output operations.
-    response_stream_channel(const worker_ref& worker_value, void* target, operation_abort_source& interrupts, const http_response_tail& tail, const http_server_options& options, const route_table& routes, send_type send, commit_type commit, write_type write, writev_type writev, writable_type writable, end_type end, sleep_type sleep, bind_context_type bind_context, release_context_type release_context, const response_stream_state& state, aborted_type aborted) noexcept :
+    response_stream_channel(const worker_ref& worker_value, void* target, operation_abort_source& interrupts, const http_response_tail& tail, const http_server_options& options, const route_table& routes, send_type send, commit_type commit, write_type write, writev_type writev, writable_type writable, end_type end, sleep_type sleep, bind_context_type bind_context, release_context_type release_context, const response_stream_state& state, aborted_type aborted, file_write_type file_write) noexcept :
         target_(target),
         interrupts_(interrupts),
         tail_(tail),
@@ -76,6 +77,7 @@ public:
         release_context_(release_context),
         state_(state),
         aborted_(aborted),
+        file_write_(file_write),
         worker_(worker_value),
         operation_scope_(worker_value) {}
 
@@ -90,6 +92,7 @@ public:
     [[nodiscard]] task<void> writev(std::vector<outbound_bytes>&& chunks, operation_options operation);
     [[nodiscard]] task<http_io_buffer> write_reusable(http_io_buffer&& buffer, operation_options operation);
     [[nodiscard]] task<std::size_t> wait_writable(operation_options operation);
+    [[nodiscard]] task<std::size_t> write_file_some(int fd, std::uint64_t offset, std::size_t length, operation_options operation);
     [[nodiscard]] response_send_progress send_progress() const noexcept;
     [[nodiscard]] task<sleep_status> sleep(timeout_duration duration, stop_token stop);
     enum class finish_from { head,
@@ -131,6 +134,7 @@ private:
     release_context_type release_context_;
     const response_stream_state& state_;
     aborted_type aborted_;
+    file_write_type file_write_;
     stop_token stop_token_;
     const worker_ref& worker_;
     context* context_{nullptr};
@@ -284,6 +288,9 @@ struct context_request_transport final {
     context_request_channels channels_{};
     request_stream_control* stream_control_{nullptr};
     request_body_state body_state_{};
+    // A sequential transport can finish this response but forbid the next
+    // request. Multiplexed transports do not bind a connection-wide verdict.
+    bool* close_after_response_{};
 };
 
 // Per-request wire body reader and trailer handles that live on the request's
@@ -349,6 +356,12 @@ public:
 
     [[nodiscard]] request_body_state body_state() const noexcept {
         return transport_ != nullptr ? transport_->body_state_ : request_body_state{};
+    }
+
+    void require_close_after_response() const noexcept {
+        if (transport_ != nullptr && transport_->close_after_response_ != nullptr) {
+            *transport_->close_after_response_ = true;
+        }
     }
 
     [[nodiscard]] std::optional<http_priority> request_priority() const noexcept {

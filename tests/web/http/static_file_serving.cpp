@@ -41,6 +41,7 @@
 #include "ruvia/http_server.h"
 #include "ruvia/middleware.h"
 #include "ruvia/request_stream.h"
+#include "ruvia/router.h"
 #include "ruvia/static_root.h"
 #include "ruvia/worker_pool.h"
 #include "worker_task_fixture.h"
@@ -233,7 +234,34 @@ TEST(Ruvia, static_root_mime_utf8_default_types_policies_lookup_and_option_valid
         rejects({.resident_max_bytes_ = 0});
         rejects({.resident_budget_bytes_ = 0});
         rejects({.resident_max_bytes_ = 64, .resident_budget_bytes_ = 32});
+        for (const auto* prefix : {"api", "/a%2fb", "/a%5Cb", "/a%00b", "/bad%", "/%2e%2e/private", "/api//v1"}) {
+            rejects({.spa_fallback_file_ = "index.html", .spa_fallback_exclude_prefixes_ = {prefix}});
+        }
     }
+}
+
+TEST(Ruvia, static_root_spa_exclusions_match_decoded_path_segments_once) {
+    const ruvia::test::scoped_temp_directory tmp("ruvia-spa-paths");
+    write_file(tmp.path() / "index.html", "homepage");
+    const ruvia::static_root_publisher publisher({
+        .root_ = tmp.path(),
+        .static_options_ = {.spa_fallback_file_ = "index.html", .spa_fallback_exclude_prefixes_ = {"/%61pi/", "/one%20two", "/plus+sign", "/%2566oo"}},
+        .refresh_interval_ = std::nullopt,
+    });
+    ruvia::test::standalone_server_runner server([&publisher](ruvia::router& routes) {
+        routes.set_static_root(publisher);
+    });
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    const auto get = [&server, &io](std::string path) {
+        return ruvia::test::exchange(io, server.endpoint(), "GET " + path + " HTTP/1.1\r\nHost: localhost\r\nAccept: text/html\r\nConnection: close\r\n\r\n");
+    };
+    for (const auto* path : {"/api", "/%61pi/users", "/api/users?tab=result", "/one%20two/users", "/plus%2Bsign", "/%2566oo/set"}) {
+        EXPECT_TRUE(get(path).starts_with("HTTP/1.1 404 ")) << path;
+    }
+    for (const auto* path : {"/apix", "/%2561pi/users", "/plus%20sign", "/foo/set"}) {
+        EXPECT_TRUE(get(path).ends_with("\r\n\r\nhomepage")) << path;
+    }
+    server.finish();
 }
 
 TEST(Ruvia, static_root_async_open_cold_task_lifetimes_and_resident_storage) {

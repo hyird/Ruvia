@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -45,6 +46,25 @@ struct db_find_options final {
     std::optional<query_row_count> limit_{};
     std::optional<db_lock_options> lock_{};
     bool with_deleted_{false};
+};
+
+// One 1-based page returned by db_repository::page().
+template <typename entity_type>
+struct db_page final {
+    entity_rows<entity_type> items_{};
+    std::uint64_t total_{0};
+    std::uint64_t page_{1};
+    std::uint64_t page_size_{20};
+
+    [[nodiscard]] std::uint64_t total_pages() const noexcept {
+        return page_size_ == 0 || total_ == 0 ? 0 : 1 + (total_ - 1) / page_size_;
+    }
+    [[nodiscard]] bool has_next() const noexcept {
+        return page_ < total_pages();
+    }
+    [[nodiscard]] bool has_prev() const noexcept {
+        return page_ > 1;
+    }
 };
 
 namespace detail {
@@ -690,20 +710,16 @@ public:
     }
     template <typename output_type = entity_type>
     [[nodiscard]] task<std::pair<entity_rows<output_type>, std::uint64_t>> get_many_and_count() const {
-        core_.require_countable_query();
-        auto mapper = projection_mapper<output_type>();
-        std::optional<db_query> active_query;
-        const auto& target_query = core_.target(active_query);
-        auto count = core_.count_query();
+        using result_type = std::pair<entity_rows<output_type>, std::uint64_t>;
+        auto [pending, mapper] = prepare_many_and_count<output_type>();
         if constexpr (std::same_as<output_type, entity_type>) {
-            if (core_.hydrates()) {
-                using result_type = entity_rows<entity_type>;
-                auto prepared = core_.prepare_relation_query(target_query);
-                auto [scope, source] = core_.runner().start_query_and_count_task(prepared ? *prepared : target_query, count);
-                return attach_read(scope, core_.hydrates_joins() ? detail::map_db_query_and_count<result_type>(std::move(source), detail::db_map_related_entities<entity_type>{core_.relations()->clone()}) : detail::map_db_query_and_count<result_type>(std::move(source), std::move(mapper)));
+            if (core_.hydrates_joins()) {
+                return attach_read(pending.scope_, detail::map_db_query_and_count<result_type>(std::move(pending.source_), detail::db_map_related_entities<entity_type>{core_.relations()->clone()}));
             }
+            return attach_read(pending.scope_, detail::map_db_query_and_count<result_type>(std::move(pending.source_), std::move(mapper)));
+        } else {
+            return pending.scope_.attach(detail::map_db_query_and_count<result_type>(std::move(pending.source_), std::move(mapper)));
         }
-        return core_.runner().template query_mapped_and_count<entity_rows<output_type>>(target_query, count, std::move(mapper));
     }
     [[nodiscard]] db_statement compile() const {
         return core_.compile();
@@ -722,6 +738,17 @@ private:
 
     db_query_builder(const db_statement_runner& runner, std::string_view alias) :
         core_(detail::db_entity_meta<entity_type>, runner, alias) {}
+
+    // The caller chooses the final result shape before binding the cold read.
+    template <typename output_type>
+    [[nodiscard]] auto prepare_many_and_count() const {
+        core_.require_countable_query();
+        auto mapper = projection_mapper<output_type>();
+        std::optional<db_query> active_query;
+        const auto& target_query = core_.target(active_query);
+        auto prepared = core_.prepare_relation_query(target_query);
+        return std::pair{core_.runner().start_query_and_count_task(prepared ? *prepared : target_query, core_.count_query()), std::move(mapper)};
+    }
 
     // Only the outermost task is attached. Its cold frame owns the prepared
     // statement (including a transaction borrow), mapping and relation plan.
@@ -918,6 +945,20 @@ public:
     [[nodiscard]] task<std::pair<entity_rows<entity_type>, std::uint64_t>> find_and_count(const db_find_options& options = {}) const {
         return find_builder(options).get_many_and_count();
     }
+    // 1-based pagination helper over find_and_count(). Throws
+    // std::invalid_argument if page_number == 0, page_size == 0, or offset overflows.
+    [[nodiscard]] task<db_page<entity_type>> page(std::uint64_t page_number, std::uint64_t page_size, db_find_options options = {}) const {
+        if (page_number == 0 || page_size == 0) {
+            throw std::invalid_argument("repository page() requires page_number >= 1 and page_size >= 1");
+        }
+        if (page_number - 1 > (std::numeric_limits<std::uint64_t>::max)() / page_size) {
+            throw std::invalid_argument("repository page() offset overflows");
+        }
+        options.offset_ = query_row_count((page_number - 1) * page_size);
+        options.limit_ = query_row_count(page_size);
+        auto [pending, mapper] = find_builder(options).template prepare_many_and_count<entity_type>();
+        return pending.scope_.attach(detail::map_db_query_and_count<db_page<entity_type>>(std::move(pending.source_), std::move(mapper), page_number, page_size));
+    }
     [[nodiscard]] task<std::uint64_t> count(const db_find_options& options = {}) const {
         return find_builder(options).get_count();
     }
@@ -1090,6 +1131,15 @@ template <typename entity_type>
 db_repository<entity_type, db_transaction_operations> db_transaction_operations::repository() const {
     (void)lock_state();
     return db_repository<entity_type, db_transaction_operations>(*this);
+}
+template <typename entity_type>
+db_repository<entity_type, db_session_operations> db_session::repository() & {
+    return with_options({}).repository<entity_type>();
+}
+template <typename entity_type>
+db_repository<entity_type, db_session_operations> db_session_operations::repository() const {
+    (void)lock_state();
+    return db_repository<entity_type, db_session_operations>(*this);
 }
 
 }  // namespace ruvia

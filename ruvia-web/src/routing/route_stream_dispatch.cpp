@@ -95,6 +95,7 @@ websocket_runtime_options make_server_websocket_session_options(const http_serve
         .protocol_ = {
             .message_limit_ = protocol_byte_limit::limited(server_limit),
             .receive_message_limit_ = endpoint.message_limit(server_limit),
+            .send_message_limit_ = endpoint.send_message_limit(server_limit),
             .compression_ = negotiated,
             .deflater_ = endpoint.deflate().deflater_,
             .shared_deflate_ = &options.codecs_->websocket_deflate(),

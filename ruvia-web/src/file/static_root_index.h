@@ -63,6 +63,8 @@ struct static_root_config_storage final {
     static_range_request_policy range_requests_{static_range_request_policy::honor};
     static_response_validator_policy response_validators_{static_response_validator_policy::emit};
     static_dotfile_policy dotfiles_{static_dotfile_policy::deny};
+    std::string spa_fallback_file_;
+    std::vector<std::string> spa_fallback_exclude_prefixes_;
 };
 
 struct static_root_precompression_options final {
@@ -167,6 +169,7 @@ struct static_root_state final {
     // Only directly servable files and directories with an index have slots.
     std::vector<std::size_t> path_slots_;
     std::size_t servable_count_{0};
+    const static_root_entry* spa_fallback_entry_{nullptr};
 #if !defined(_WIN32)
     // An abandoned pool open retains the root fd, not the whole snapshot.
     std::shared_ptr<const native_file_descriptor> root_directory_;
@@ -197,6 +200,7 @@ public:
         const static_root_entry* entry_{nullptr};
     };
     [[nodiscard]] static lookup_result resolve(const static_root_snapshot& root RUVIA_LIFETIMEBOUND, std::string_view relative) noexcept;
+    [[nodiscard]] static const static_root_entry* resolve_spa_fallback(const static_root_snapshot& root RUVIA_LIFETIMEBOUND, std::string_view request_path) noexcept;
     [[nodiscard]] static bool same_snapshot(const static_root_snapshot& left, const static_root_snapshot& right) noexcept;
     // Bind directory and encoding links once, then populate validators and
     // resident bytes. Only matching files can reuse previously published bytes.

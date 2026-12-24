@@ -39,6 +39,7 @@ json_parse_budget::json_parse_budget(remaining_budget_tag, model_parse_options o
     bytes_(options.max_representation_bytes_),
     scanned_tokens_(options.max_scanned_tokens_),
     reject_unknown_fields_(options.reject_unknown_fields_),
+    reject_duplicate_keys_(options.reject_duplicate_keys_),
     issues_(issues) {}
 
 void json_parse_budget::restore_issues(std::size_t count, bool prev_has_recorded_issues) noexcept {
@@ -142,6 +143,7 @@ model_parse_options json_parse_budget::effective_options() const noexcept {
         .max_representation_bytes_ = bytes_,
         .max_scanned_tokens_ = scanned_tokens_,
         .reject_unknown_fields_ = reject_unknown_fields_,
+        .reject_duplicate_keys_ = reject_duplicate_keys_,
     };
 }
 
@@ -305,6 +307,42 @@ constexpr std::uint32_t max_tagged_members = 64;
     return static_cast<std::byte>(hash(key.substr(0, sample)) ^ hash(key.substr(key.size() - sample)) ^ key.size());
 }
 
+// The same index serves both initial parsing and a later strict extraction.
+// Small objects and tagged objects have bounded unsorted member blocks;
+// otherwise equal names are adjacent in wire or permutation order.
+[[nodiscard]] bool has_duplicate_json_members(const json_document& doc, const json_index_node& node, const char* wire) noexcept {
+    const auto count = node.child_count();
+    if (count < 2) {
+        return false;
+    }
+    const auto fields = doc.object_members(node);
+    const auto key = [&](std::uint32_t i) noexcept {
+        return fields[i].key(wire, doc.decoded_keys_.data());
+    };
+    const auto index = node.uses_offsets() ? std::span(doc.child_offsets_).subspan(node.child_link() + 1U) : std::span<const std::uint32_t>{};
+    if (count <= json_document::small_object_limit || (count <= max_tagged_members && node.uses_offsets())) {
+        const auto tags = std::as_bytes(index);
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const auto left = key(i);
+            for (std::uint32_t j = i + 1; j < count; ++j) {
+                if ((tags.empty() || tags[i] == tags[j]) && left == key(j)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    const auto ordered_key = [&](std::uint32_t i) noexcept {
+        return key(node.uses_offsets() ? index[i] : i);
+    };
+    for (std::uint32_t i = 1; i < count; ++i) {
+        if (ordered_key(i - 1) == ordered_key(i)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 [[nodiscard]] bool publish_object(json_document& doc, json_index_node& node, json_index_stack<json_index_member>& members, const char* wire, json_parse_budget* budget) {
     const auto count = node.child_count();
     if (count == 0) {
@@ -314,10 +352,6 @@ constexpr std::uint32_t max_tagged_members = 64;
     if (!members.publish(count, doc.members_, budget)) {
         return false;
     }
-    if (count <= json_document::small_object_limit) {
-        return true;
-    }
-
     const auto fields = std::span(doc.members_).last(count);
     const auto key = [wire, decoded = doc.decoded_keys_.data()](const json_index_member& member) noexcept {
         return member.key(wire, decoded);
@@ -325,8 +359,8 @@ constexpr std::uint32_t max_tagged_members = 64;
     const auto less = [](std::string_view left, std::string_view right) noexcept {
         return compare_json_keys(left, right) < 0;
     };
-    if (std::ranges::is_sorted(fields, less, key)) {
-        return true;
+    if (count <= json_document::small_object_limit || std::ranges::is_sorted(fields, less, key)) {
+        return !budget || !budget->reject_duplicate_keys() || !has_duplicate_json_members(doc, node, wire);
     }
     auto& offsets = doc.child_offsets_;
     const auto words = object_index_words(count);
@@ -343,15 +377,14 @@ constexpr std::uint32_t max_tagged_members = 64;
         for (std::uint32_t i = 0; i < count; ++i) {
             tags[i] = json_key_tag(key(fields[i]));
         }
-        return true;
+    } else {
+        // Only the lookup permutation is sorted. Traversal stays in wire order.
+        std::iota(index.begin(), index.end(), 0U);
+        std::ranges::sort(index, less, [&](std::uint32_t position) noexcept {
+            return key(fields[position]);
+        });
     }
-    // Only the lookup permutation is sorted. Equal keys are always reported
-    // as repeated; traversal uses the original member order.
-    std::iota(index.begin(), index.end(), 0U);
-    std::ranges::sort(index, less, [&](std::uint32_t position) noexcept {
-        return key(fields[position]);
-    });
-    return true;
+    return !budget || !budget->reject_duplicate_keys() || !has_duplicate_json_members(doc, node, wire);
 }
 
 // With whitespace already consumed, scalar tokens have no children to
@@ -942,6 +975,18 @@ json_node_kind indexed_json_cursor::kind() const noexcept {
     return doc_ != nullptr ? doc_->nodes_[node_index_].kind() : empty_kind_;
 }
 
+std::string_view indexed_json_cursor::view() const noexcept {
+    if (doc_) {
+        return doc_->node_slice(doc_->nodes_[node_index_]);
+    }
+    return empty_kind_ == json_node_kind::object ? "{}" : "null";
+}
+
+bool indexed_json_cursor::has_duplicate_members() const noexcept {
+    return doc_ && !doc_->options_.reject_duplicate_keys_ && kind() == json_node_kind::object &&
+        has_duplicate_json_members(*doc_, doc_->nodes_[node_index_], doc_->base_ptr_);
+}
+
 std::uint32_t indexed_json_cursor::child_count() const noexcept {
     return doc_ != nullptr ? doc_->nodes_[node_index_].child_count() : 0U;
 }
@@ -1223,7 +1268,7 @@ std::optional<json_token_storage> json_token_storage::extract_indexed_subtree(
         return std::nullopt;
     }
     if (!cursor.doc_) {
-        const std::string_view text = cursor.empty_kind_ == json_node_kind::object ? "{}" : "null";
+        const auto text = cursor.view();
         if (!budget.consume_scanned_token() || !budget.consume_bytes(sizeof(json_index_node)) || !budget.consume_owned_text(text.size())) {
             return std::nullopt;
         }
@@ -1241,10 +1286,17 @@ std::optional<json_token_storage> json_token_storage::extract_indexed_subtree(
     if (!subtree.charge(budget)) {
         return std::nullopt;
     }
+    if (options.reject_duplicate_keys_ && !cursor.doc_->options_.reject_duplicate_keys_) {
+        for (const auto& node : subtree.nodes_) {
+            if (node.kind() == json_node_kind::object && has_duplicate_json_members(*cursor.doc_, node, cursor.doc_->base_ptr_)) {
+                return std::nullopt;
+            }
+        }
+    }
     auto doc = std::make_shared<json_document>();
     doc->owns_storage_ = true;
     doc->options_ = options;
-    doc->storage_.assign(cursor.doc_->node_slice(cursor.doc_->nodes_[cursor.node_index_]));
+    doc->storage_.assign(cursor.view());
     doc->base_ptr_ = doc->storage_.data();
     subtree.append_to(*doc, 0);
     const std::string_view slice(doc->storage_);

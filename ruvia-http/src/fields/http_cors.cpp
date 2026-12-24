@@ -222,8 +222,6 @@ void http_cors_policy::initialize(config_type&& config) {
     if (!allow_any_origin_ && exact_origins_.empty() && suffix_rules_.empty()) {
         throw std::invalid_argument("CORS policy requires explicit allowed origins or allow_any_origin_");
     }
-    // Fail closed: reflecting every Origin with credentials would let any site
-    // read credentialed responses (Fetch forbids "*" with credentials).
     if (allow_any_origin_ && allow_credentials_) {
         throw std::invalid_argument("CORS credentials require an explicit allowed origin list");
     }

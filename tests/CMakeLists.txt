@@ -186,6 +186,7 @@ if(RUVIA_BUILD_CORE)
         core/stop_token.cpp
         core/task_group.cpp
         core/worker_queue.cpp
+        core/worker_channel_and_combinators.cpp
         core/worker_runtime.cpp
         core/worker_timer.cpp
         core/worker_wait.cpp
@@ -392,6 +393,7 @@ if(RUVIA_BUILD_WEB)
         web/http/static_file_serving.cpp
         web/http/tls_client_hello.cpp
         web/http/websocket_runtime.cpp
+        web/new_web_capabilities.cpp
         web/http1/pipelining.cpp
         web/json_value.cpp
         web/model.cpp
@@ -414,6 +416,7 @@ if("db" IN_LIST _ruvia_components)
             db/cache_invalidation_live.cpp
             db/cache_invalidation_offline.cpp
             db/entity.cpp
+            db/new_sql_capabilities.cpp
             db/pool.cpp
             db/pool_migrator_and_tls.cpp
             db/query_compiler.cpp
@@ -440,6 +443,7 @@ if("db" IN_LIST _ruvia_components)
     endif()
     if(RUVIA_ENABLE_REDIS)
         ruvia_add_db_test(ruvia_redis_tests 240
+            db/new_redis_capabilities.cpp
             db/redis_client_runtime.cpp
             db/redis_commands_live.cpp
             db/redis_pool_and_lifecycle.cpp

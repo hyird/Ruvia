@@ -16,9 +16,9 @@
 
 namespace ruvia {
 
-db_transaction::db_transaction(detail::db_pool_ref_type client, std::size_t slot, operation_options options, detail::db_query_cache_state* cache, db_statement_policy default_policy) :
-    state_(std::make_shared<state_type>(state_type::lease_type{client, slot, std::move(options), cache})),
-    statement_policy_(default_policy) {}
+db_transaction::db_transaction(std::shared_ptr<state_type> state, db_statement_policy policy) noexcept :
+    state_(std::move(state)),
+    statement_policy_(policy) {}
 
 db_transaction::db_transaction(db_transaction&& other) noexcept = default;
 
@@ -44,13 +44,6 @@ db_transaction::state_type& db_transaction::state() const {
     }
     state_->require_active();
     return *state_;
-}
-
-void db_transaction::bind_capability_scope(capability_scope& scope, request_io_metrics* io_metrics, std::unique_ptr<const linked_operation_options> request_link, stop_token request_stop) {
-    state_->request_link_ = std::move(request_link);
-    state_->io_metrics_ = io_metrics;
-    state_->request_stop_ = std::move(request_stop);
-    state_->registration_.bind(scope, *state_);
 }
 
 db_transaction_operations db_transaction::with_options(operation_options options) & {

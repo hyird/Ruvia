@@ -90,6 +90,9 @@ struct model_parse_options final {
     std::size_t max_representation_bytes_{16 * 1024 * 1024};
     std::size_t max_scanned_tokens_{512 * 1024};
     bool reject_unknown_fields_{false};
+    // Reject duplicate decoded member names at any depth in dynamic JSON,
+    // including json_value/json_object fields extracted from a looser token.
+    bool reject_duplicate_keys_{false};
 };
 
 class model_parse_error final {

@@ -7,16 +7,14 @@ namespace ruvia::detail {
 
 client_exchange_deadline_tracker::client_exchange_deadline_tracker(operation_deadline total_deadline, client_exchange_timeouts timeouts) noexcept :
     total_deadline_(total_deadline),
-    acquire_deadline_(total_deadline.constrained_by(timeouts.acquire_)),
-    connect_deadline_(total_deadline.constrained_by(timeouts.connect_)),
+    phase_deadline_(total_deadline.constrained_by(timeouts.acquire_)),
     timeouts_(timeouts) {}
 
 const operation_deadline& client_exchange_deadline_tracker::active_deadline() const noexcept {
     switch (phase_) {
         case client_exchange_deadline_phase::acquiring:
-            return acquire_deadline_;
         case client_exchange_deadline_phase::connecting:
-            return connect_deadline_;
+            return phase_deadline_;
         case client_exchange_deadline_phase::exchanging:
         case client_exchange_deadline_phase::reading_body:
         case client_exchange_deadline_phase::ordinary_tunnel:
@@ -52,30 +50,20 @@ std::optional<timeout_duration> client_exchange_deadline_tracker::active_inactiv
     return std::nullopt;
 }
 
-const operation_deadline& client_exchange_deadline_tracker::begin_acquire() noexcept {
+void client_exchange_deadline_tracker::begin_acquire() noexcept {
     phase_ = client_exchange_deadline_phase::acquiring;
     receive_complete_ = false;
     read_deadline_.reset();
     write_deadline_.reset();
-    acquire_deadline_ = total_deadline_.constrained_by(timeouts_.acquire_);
-    return acquire_deadline_;
-}
-
-const operation_deadline& client_exchange_deadline_tracker::begin_acquire(operation_deadline existing_acquire) noexcept {
-    phase_ = client_exchange_deadline_phase::acquiring;
-    receive_complete_ = false;
-    read_deadline_.reset();
-    write_deadline_.reset();
-    acquire_deadline_ = existing_acquire;
-    return acquire_deadline_;
+    phase_deadline_ = total_deadline_.constrained_by(timeouts_.acquire_);
 }
 
 const operation_deadline& client_exchange_deadline_tracker::begin_connect() noexcept {
     phase_ = client_exchange_deadline_phase::connecting;
     read_deadline_.reset();
     write_deadline_.reset();
-    connect_deadline_ = total_deadline_.constrained_by(timeouts_.connect_);
-    return connect_deadline_;
+    phase_deadline_ = total_deadline_.constrained_by(timeouts_.connect_);
+    return phase_deadline_;
 }
 
 void client_exchange_deadline_tracker::begin_exchange(bool arm_read_inactivity, time_point now) noexcept {

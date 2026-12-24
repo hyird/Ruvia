@@ -11,6 +11,7 @@
 #include "ruvia/capability_scope.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/db_query.h"
+#include "ruvia/db_session.h"
 #include "ruvia/db_transaction.h"
 #include "sql/query/db_compiled_plan.h"
 #include "sql/query/db_query_plan.h"
@@ -25,7 +26,7 @@ decltype(auto) db_command_set<surface_type>::dispatch(surface_reference receiver
         receiver.registration_.require_active();
         // Result-cache options apply only to pooled AST reads.
         return fn(receiver, cache...);
-    } else if constexpr (std::same_as<surface_type, db_transaction>) {
+    } else if constexpr (!db_copyable_surface<surface_type>) {
         return fn(receiver.state());
     } else {
         // The strong reference is temporary. It covers synchronous preparation
@@ -89,5 +90,7 @@ task<db_exec_result> db_command_set<surface_type>::execute_query(surface_referen
 template class db_command_set<db_executor>;
 template class db_command_set<db_transaction>;
 template class db_command_set<db_transaction_operations>;
+template class db_command_set<db_session>;
+template class db_command_set<db_session_operations>;
 
 }  // namespace ruvia

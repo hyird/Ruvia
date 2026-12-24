@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <string_view>
 
 #include "ruvia/borrowed_text.h"
@@ -114,5 +115,17 @@ private:
 // not generic HTTP reception.
 [[nodiscard]] std::optional<http_url_view> parse_http_url(borrowed_text value RUVIA_LIFETIMEBOUND, http_url_parse_options options) noexcept;
 [[nodiscard]] std::optional<http_url_view> parse_http_url(borrowed_text value RUVIA_LIFETIMEBOUND, http_authority_policy policy = http_authority_policy::rfc) noexcept;
+
+struct http_url_normalize_options final {
+    bool strip_default_port_{true};
+    bool strip_trailing_host_dot_{true};
+    bool preserve_fragment_{true};
+};
+
+// Parses and normalizes an HTTP(S)/WS(S) URL: lowercases scheme and ASCII host,
+// optionally removes a trailing root dot and default port (80/443), ensures a
+// leading "/" path, and retains query and optional fragment. Returns nullopt on
+// malformed input.
+[[nodiscard]] std::optional<std::string> normalize_http_url(std::string_view value, http_url_normalize_options options = {}, http_url_parse_options parse_options = {});
 
 }  // namespace ruvia

@@ -675,6 +675,14 @@ std::int64_t decode_redis_integer(redis_value&& value) {
     return redis_value_integer(value);
 }
 
+std::int64_t decode_redis_counter_text(redis_value&& value) {
+    const auto counter = parse_integer<std::int64_t>(redis_value_string(value));
+    if (!counter) {
+        throw redis_error(backend_error_code::protocol_error, "invalid redis counter value");
+    }
+    return *counter;
+}
+
 bool decode_redis_integer_bool(redis_value&& value) {
     return redis_value_integer_bool(value);
 }

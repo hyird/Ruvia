@@ -122,6 +122,38 @@ using pg_bigint_array = std::vector<std::int64_t>;
 RUVIA_DB_ENTITY(ent_pg_arrays, "pg_array_round_trip", db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"texts", pg_text_array, db_column_options{.nullable_ = true}>, db_column<"numbers", pg_bigint_array>);
 #endif
 
+template <typename result_type, typename source_type>
+concept accepts_named_fallback = requires(const db_row& row, source_type&& value) {
+    row.get_or<result_type>("missing", std::forward<source_type>(value));
+};
+template <typename result_type, typename source_type>
+concept accepts_indexed_fallback = requires(const db_row& row, source_type&& value) {
+    row.get_or<result_type>(0, std::forward<source_type>(value));
+};
+
+static_assert(!accepts_named_fallback<std::string_view, std::string>);
+static_assert(!accepts_indexed_fallback<std::string_view, const std::string>);
+static_assert(!accepts_named_fallback<byte_view, std::vector<std::byte>>);
+static_assert(!accepts_indexed_fallback<byte_view, std::array<std::byte, 2>>);
+static_assert(!accepts_named_fallback<std::string_view, model_string>);
+static_assert(!accepts_indexed_fallback<byte_view, model_bytes>);
+
+TEST(Ruvia, db_row_missing_field_borrows_only_stable_defaults) {
+    const db_row row;
+    const std::string text{"a\0b", 3};
+    const std::vector<std::byte> bytes{std::byte{0x17}, std::byte{0x42}};
+    const auto name = row.get_or<std::string_view>("absent", text);
+    const auto data = row.get_or<byte_view>(0, bytes);
+    EXPECT_EQ(name, text);
+    EXPECT_EQ(name.data(), text.data());
+    EXPECT_EQ(data.data(), bytes.data());
+    EXPECT_EQ(data.size(), bytes.size());
+    EXPECT_EQ(row.get_or<std::string_view>(0, "literal"), "literal");
+    EXPECT_EQ(row.get_or<std::string_view>(0, std::string_view(text)), text);
+    EXPECT_EQ(row.get_or<byte_view>("missing", byte_view(bytes)).data(), bytes.data());
+    EXPECT_EQ(row.get_or<std::string>(0, std::string("owned")), "owned");
+}
+
 TEST(Ruvia, db_entity_state_numeric_overflow_json_patch_and_field_comparisons) {
     using namespace db_entity_interop_test;
 

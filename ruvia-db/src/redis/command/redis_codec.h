@@ -370,6 +370,7 @@ void throw_if_redis_transaction_reply_error(const redis_value& value, std::size_
 // map_redis_command; results own their storage.
 [[nodiscard]] std::optional<std::string> decode_redis_optional_string(redis_value&& value);
 [[nodiscard]] std::int64_t decode_redis_integer(redis_value&& value);
+[[nodiscard]] std::int64_t decode_redis_counter_text(redis_value&& value);
 [[nodiscard]] bool decode_redis_integer_bool(redis_value&& value);
 // Accept only the OK / PONG status reply, compared case-insensitively.
 void decode_redis_ok(redis_value&& value);

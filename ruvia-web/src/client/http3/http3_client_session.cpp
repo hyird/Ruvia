@@ -426,6 +426,11 @@ void http3_client_connection::session::reset_transport() noexcept {
     tls_.reset();
     old_socket_.reset();
     socket_.reset();
+    failure_ = nullptr;
+    connect_error_.reset();
+    draining_ = false;
+    early_started_ = false;
+    early_rejected_ = false;
 }
 
 void http3_client_connection::session::read_progress(stream& item) {
@@ -965,7 +970,7 @@ task<void> http3_client_connection::session::write_packets() {
     release_work(io_tasks_);
 }
 
-task<void> http3_client_connection::session::drain_and_reset_previous(const operation_deadline& connect_bound, const operation_deadline& acquire_bound, stop_token stop, const bool* abandoned) {
+task<void> http3_client_connection::session::drain_and_reset_previous(const operation_deadline& acquire_bound, stop_token stop, const bool* abandoned) {
     const auto has_active_streams = [this]() noexcept {
         bool found = false;
         active_streams_.for_each([&found](const stream& existing) noexcept {
@@ -975,55 +980,37 @@ task<void> http3_client_connection::session::drain_and_reset_previous(const oper
         });
         return found;
     };
-    if (has_active_streams()) {
-        worker_timer_registration drain_timer;
-        bool drain_expired = false;
+    worker_timer_registration drain_timer;
+    if (has_active_streams() || io_tasks_ != 0) {
         if (const auto deadline = acquire_bound.deadline()) {
-            (void)drain_timer.schedule(pool_.worker(), *deadline, [this, &drain_expired](worker_timer_status outcome) noexcept {
+            (void)drain_timer.schedule(pool_.worker(), *deadline, [this](worker_timer_status outcome) noexcept {
                 if (outcome == worker_timer_status::expired) {
-                    drain_expired = true;
                     changed_.notify();
                 }
             });
         }
-        while (open_ && has_active_streams()) {
-            if (abandoned != nullptr && *abandoned) {
-                throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP/3 response abandoned");
-            }
-            if (stop.stop_requested()) {
-                throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP/3 connection drain wait cancelled");
-            }
-            if (drain_expired || acquire_bound.expired()) {
-                throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP/3 connection drain wait timed out");
-            }
-            if (retired_) {
-                throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 client stopped");
-            }
-            co_await changed_.wait();
-        }
     }
-    close(make_error_code(http_client_errc::io_error));
-    while (io_tasks_ != 0) {
-        if (abandoned != nullptr && *abandoned) {
-            throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP/3 response abandoned");
+    const auto check_wait = [&] {
+        if ((abandoned && *abandoned) || stop.stop_requested()) {
+            throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP/3 connection drain wait cancelled");
         }
-        if (stop.stop_requested()) {
-            throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP/3 connect cancelled");
-        }
-        if (connect_bound.expired()) {
-            throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP/3 operation timed out");
+        if (acquire_bound.expired()) {
+            throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP/3 connection drain wait timed out");
         }
         if (retired_) {
             throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 client stopped");
         }
+    };
+    while (open_ && has_active_streams()) {
+        check_wait();
+        co_await changed_.wait();
+    }
+    close(make_error_code(http_client_errc::io_error));
+    while (io_tasks_ != 0) {
+        check_wait();
         co_await changed_.wait();
     }
     reset_transport();
-    failure_ = nullptr;
-    connect_error_.reset();
-    draining_ = false;
-    early_started_ = false;
-    early_rejected_ = false;
 }
 
 void http3_client_connection::session::build_quic_and_tls_session(std::string_view host, bool allow_early, const operation_deadline& connect_bound) {
@@ -1162,13 +1149,15 @@ task<void> http3_client_connection::session::start_io_and_await_ready(const oper
     writer_.notify();
 }
 
-task<void> http3_client_connection::session::connect_handshake(std::string_view host, bool allow_early, const operation_deadline& connect_bound, const operation_deadline& acquire_bound, stop_token stop, const bool* abandoned) {
-    const auto slot = co_await connect_slots_.acquire({.timeout_ = acquire_bound.timeout(), .stop_token_ = stop});
+task<void> http3_client_connection::session::ensure_connected(std::string_view host, bool allow_early, stream& item, stop_token stop) {
+    auto& deadlines = item.deadlines_;
+    const auto* abandoned = &item.response_.flags_.abandoned_;
+    const auto slot = co_await connect_slots_.acquire({.timeout_ = deadlines.active_deadline().timeout(), .stop_token_ = stop});
     if (!slot.has_value()) {
         throw_http_client_wait_failure(slot.status(), "HTTP/3 connection admission");
     }
     const pool_lease_guard held(connect_slots_, slot.value());
-    if (abandoned != nullptr && *abandoned) {
+    if (*abandoned) {
         throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP/3 response abandoned");
     }
     if (stop.stop_requested()) {
@@ -1187,7 +1176,12 @@ task<void> http3_client_connection::session::connect_handshake(std::string_view 
         });
         stop_guard->arm(stop);
     }
-    co_await drain_and_reset_previous(connect_bound, acquire_bound, stop, abandoned);
+    co_await drain_and_reset_previous(deadlines.active_deadline(), stop, abandoned);
+    co_await connect_handshake(host, allow_early, deadlines.begin_connect(), stop, abandoned);
+    deadlines.begin_acquire();
+}
+
+task<void> http3_client_connection::session::connect_handshake(std::string_view host, bool allow_early, const operation_deadline& connect_bound, stop_token stop, const bool* abandoned) {
     connecting_ = true;
     struct connect_attempt final {
         session& owner_;

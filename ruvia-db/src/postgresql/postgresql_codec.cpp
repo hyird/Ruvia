@@ -83,20 +83,11 @@ constexpr std::int64_t max_chrono_unix_days = std::chrono::sys_days{(std::chrono
     return length;
 }
 
-void encode_pg_timestamp(char* slot, utc_microseconds value) {
-    const std::span<char, rfc3339_utc_max_size> buffer(slot, rfc3339_utc_max_size);
-    if (const auto text = format_rfc3339_utc_to(value, buffer, rfc3339_subsecond_precision::microseconds)) {
-        const auto length = text->starts_with("0000") ? replace_pg_calendar_year(slot, text->size(), 0) : text->size();
-        slot[length] = '\0';
-        return;
+void validate_postgresql_date_param(civil_date value) {
+    // sys_days normalizes invalid month/day combinations instead of rejecting them.
+    if (!value.ok()) {
+        throw std::invalid_argument("PostgreSQL date parameter must be a valid calendar date");
     }
-    constexpr std::chrono::microseconds cycle = pg_calendar_cycle;
-    const auto elapsed = value.time_since_epoch();
-    const utc_microseconds representative{elapsed % cycle};
-    const auto text = format_model_timestamp(representative, buffer);
-    const civil_date date{std::chrono::floor<std::chrono::days>(representative)};
-    const auto year = static_cast<int>(date.year()) + static_cast<int>(elapsed / cycle) * 400;
-    slot[replace_pg_calendar_year(slot, text.size(), year)] = '\0';
 }
 
 constexpr std::uint16_t read_be_u16(const std::byte* p) noexcept {
@@ -448,13 +439,11 @@ void append_pg_binary_numeric_field(db_rows_storage& storage, const std::byte* d
     return try_parse_db_calendar_date(text, text.size() - 6, bc);
 }
 
-[[nodiscard]] std::string format_pg_wide_date_text(std::chrono::days since_unix) {
+[[nodiscard]] std::string_view format_pg_wide_date_text(pg_temporal_buffer slot, std::chrono::days since_unix) {
     const civil_date representative{std::chrono::sys_days{since_unix % pg_calendar_cycle}};
-    std::array<char, 32> text;
-    format_model_civil_date(representative, std::span(text).first<civil_date_wire_size>());
+    format_model_civil_date(representative, slot.first<civil_date_wire_size>());
     const int year = static_cast<int>(representative.year()) + static_cast<int>(since_unix / pg_calendar_cycle) * 400;
-    const auto length = replace_pg_calendar_year(text.data(), civil_date_wire_size, year);
-    return std::string(text.data(), length);
+    return {slot.data(), replace_pg_calendar_year(slot.data(), civil_date_wire_size, year)};
 }
 
 [[nodiscard]] civil_date decode_pg_binary_date(std::int32_t pg_days) {
@@ -714,7 +703,8 @@ void append_pg_field(db_rows_storage& storage, const PGresult& result_value, int
                 } else if (const std::int64_t unix_days = static_cast<std::int64_t>(days) + pg_epoch_days_offset;
                     unix_days < min_chrono_unix_days || unix_days > max_chrono_unix_days) {
                     // 合法的 PG DATE 可能超出 chrono::year；保留文本，不能把它截成另一个日期。
-                    db_result_access::append_text(storage, format_pg_wide_date_text(std::chrono::days{unix_days}));
+                    std::array<char, postgresql_params::value_slot_size> text;
+                    db_result_access::append_text(storage, format_pg_wide_date_text(text, std::chrono::days{unix_days}));
                 } else {
                     db_result_access::append_date(storage, decode_pg_binary_date(days));
                 }
@@ -812,13 +802,10 @@ constexpr char pg_binary_true_byte = '\x01';
 constexpr std::size_t pg_integer_text_scratch_bytes = 24;
 constexpr std::size_t pg_decimal_binary_scratch_bytes = 40;
 
-[[nodiscard]] std::int32_t encode_pg_binary_date_days(civil_date ymd) {
-    const auto days_unix = std::chrono::sys_days{ymd}.time_since_epoch().count();
-    const std::int64_t pg_days = static_cast<std::int64_t>(days_unix) - pg_epoch_days_offset;
-    if (pg_days <= (std::numeric_limits<std::int32_t>::min)() || pg_days >= (std::numeric_limits<std::int32_t>::max)()) {
-        throw std::out_of_range("PostgreSQL binary date parameter out of int32 range");
-    }
-    return static_cast<std::int32_t>(pg_days);
+[[nodiscard]] std::int32_t encode_pg_binary_date_days(civil_date ymd) noexcept {
+    static_assert(min_chrono_unix_days - pg_epoch_days_offset > (std::numeric_limits<std::int32_t>::min)());
+    static_assert(max_chrono_unix_days - pg_epoch_days_offset < (std::numeric_limits<std::int32_t>::max)());
+    return static_cast<std::int32_t>(std::chrono::sys_days{ymd}.time_since_epoch().count() - pg_epoch_days_offset);
 }
 
 struct postgresql_param_layout final {
@@ -853,7 +840,7 @@ struct postgresql_param_layout final {
             validate_postgresql_double_param(param.double_value());
             return {pg_float8_oid, 8U};
         case db_value_type::civil_date:
-            (void)encode_pg_binary_date_days(param.civil_date_value());
+            validate_postgresql_date_param(param.civil_date_value());
             return {pg_date_oid, 4U};
         case db_value_type::utc_microseconds:
             return {0U, postgresql_params::value_slot_size};
@@ -866,6 +853,35 @@ struct postgresql_param_layout final {
 }
 
 }  // namespace
+
+std::string_view encode_pg_date(pg_temporal_buffer slot, civil_date value) {
+    const int year = static_cast<int>(value.year());
+    if (year > 0 && year <= 9999) {
+        format_model_civil_date(value, slot.first<civil_date_wire_size>());
+        return {slot.data(), civil_date_wire_size};
+    }
+    validate_postgresql_date_param(value);
+    return format_pg_wide_date_text(slot, std::chrono::sys_days{value}.time_since_epoch());
+}
+
+std::string_view encode_pg_timestamp(pg_temporal_buffer slot, utc_microseconds value) {
+    // Up to six year digits, " BC", and a terminator for libpq text parameters.
+    static_assert(postgresql_params::value_slot_size >= rfc3339_utc_max_size + 6);
+    const auto buffer = slot.first<rfc3339_utc_max_size>();
+    if (const auto text = format_rfc3339_utc_to(value, buffer, rfc3339_subsecond_precision::microseconds)) {
+        if (!text->starts_with("0000")) {
+            return *text;
+        }
+        return {slot.data(), replace_pg_calendar_year(slot.data(), text->size(), 0)};
+    }
+    constexpr std::chrono::microseconds cycle = pg_calendar_cycle;
+    const auto elapsed = value.time_since_epoch();
+    const utc_microseconds representative{elapsed % cycle};
+    const auto text = format_model_timestamp(representative, buffer);
+    const civil_date date{std::chrono::floor<std::chrono::days>(representative)};
+    const auto year = static_cast<int>(date.year()) + static_cast<int>(elapsed / cycle) * 400;
+    return {slot.data(), replace_pg_calendar_year(slot.data(), text.size(), year)};
+}
 
 db_error postgresql_protocol_failure(std::string_view message) {
     return db_error(backend_error_code::protocol_error, db_driver::postgresql, message,
@@ -1135,10 +1151,10 @@ void postgresql_params::encode(std::span<const db_value> params) {
             case db_value_type::utc_microseconds: {
                 // timestamptz 转 timestamp 会应用会话时区。让服务器直接按目标类型
                 // 解析同一个带 Z 的 UTC 值，而不是预先把所有参数定型为 timestamptz。
-                static_assert(value_slot_size >= rfc3339_utc_max_size + 6);
-                char* slot = alloc_scratch(i, value_slot_size);
-                encode_pg_timestamp(slot, param.utc_microseconds_value());
-                data_ptr = slot;
+                const pg_temporal_buffer slot(alloc_scratch(i, value_slot_size), value_slot_size);
+                const auto text = encode_pg_timestamp(slot, param.utc_microseconds_value());
+                slot[text.size()] = '\0';
+                data_ptr = slot.data();
                 break;
             }
             case db_value_type::uuid: {

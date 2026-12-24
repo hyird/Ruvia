@@ -283,8 +283,8 @@ struct db_relation_slot final {
     }
     [[nodiscard]] db_relation_slot clone() const {
         db_relation_slot copy;
-        if (state_ == state_type::value && value_ != nullptr) {
-            copy.value_ = std::make_unique<stored_type>(value_->clone());
+        if (state_ == state_type::value) {
+            copy.value_ = std::make_unique<stored_type>(clone_entity_value(*value_));
         }
         copy.state_ = state_;
         return copy;

@@ -72,9 +72,12 @@ struct client_tls_material final {
     // the flight alone reads secrets and writes credentials until settled_ is published.
     void parse(const client_tls_config_storage& config) noexcept {
         try {
-            auto trust = config.ca_file_
-                ? load_tls_trust_store(*config.ca_file_)
-                : (!ca_pem_.empty() ? tls_trust_store::load_pem(ca_pem_) : tls_trust_store::load_default());
+            std::optional<tls_trust_store> trust;
+            if (config.mode_ == client_tls_mode::verify_identity) {
+                trust = config.ca_file_
+                    ? load_tls_trust_store(*config.ca_file_)
+                    : (!ca_pem_.empty() ? tls_trust_store::load_pem(ca_pem_) : tls_trust_store::load_default());
+            }
             std::optional<tls_certificate> certificate;
             if (config.identity_) {
                 certificate = load_tls_certificate(*config.identity_, password_);
@@ -252,7 +255,7 @@ template <typename value_type>
 
 void validate_client_tls_config(const client_tls_config& config) {
     validate_tls_record_limit(config.max_outgoing_records_);
-    if (config.mode_ != client_tls_mode::verify_identity && config.mode_ != client_tls_mode::disabled) {
+    if (config.mode_ != client_tls_mode::verify_identity && config.mode_ != client_tls_mode::disabled && config.mode_ != client_tls_mode::insecure_skip_verify) {
         throw std::invalid_argument("invalid client TLS mode");
     }
     switch (config.minimum_version_) {
@@ -273,6 +276,9 @@ void validate_client_tls_config(const client_tls_config& config) {
     }
     if (config.mode_ == client_tls_mode::disabled && (config.ca_file_.has_value() || !config.ca_pem_.empty() || config.identity_.has_value() || config.server_name_.has_value())) {
         throw std::invalid_argument("disabled TLS must not have TLS credentials or a server name");
+    }
+    if (config.mode_ == client_tls_mode::insecure_skip_verify && (config.ca_file_.has_value() || !config.ca_pem_.empty())) {
+        throw std::invalid_argument("insecure_skip_verify TLS must not specify a CA bundle");
     }
     if (config.identity_.has_value()) {
         const auto& identity = *config.identity_;
@@ -316,6 +322,9 @@ client_tls_config_storage::client_tls_config_storage(const client_tls_config& so
 bool client_tls_config_storage::requires_filesystem_io() const noexcept {
     if (mode_ == client_tls_mode::disabled || material_ == nullptr) {
         return false;
+    }
+    if (mode_ == client_tls_mode::insecure_skip_verify) {
+        return identity_.has_value();
     }
     // File-backed CA, system trust directory walk (neither ca_file_ nor ca_pem_),
     // or file-backed identity requires filesystem I/O.
@@ -394,7 +403,7 @@ task<client_tls_config_storage> prepare_client_tls_config(worker_ref worker, cli
 client_tls_config_storage::client_tls_config_storage(const client_tls_config_storage&) = default;
 
 void configure_client_tls_context(SSL_CTX& context_value, const client_tls_config_storage& config) {
-    if (config.mode_ != client_tls_mode::verify_identity) {
+    if (config.mode_ != client_tls_mode::verify_identity && config.mode_ != client_tls_mode::insecure_skip_verify) {
         throw std::invalid_argument("client TLS context requires TLS to be enabled");
     }
     apply_tls_protocol_policy(context_value, config.max_outgoing_records_);
@@ -402,11 +411,15 @@ void configure_client_tls_context(SSL_CTX& context_value, const client_tls_confi
         ERR_clear_error();
         throw std::runtime_error("failed to configure client TLS minimum version");
     }
-    SSL_CTX_set_verify(&context_value, SSL_VERIFY_PEER, nullptr);
-    if (!config.trust_store_.has_value()) {
-        throw std::logic_error("client TLS trust store was not parsed");
+    if (config.mode_ == client_tls_mode::verify_identity) {
+        SSL_CTX_set_verify(&context_value, SSL_VERIFY_PEER, nullptr);
+        if (!config.trust_store_.has_value()) {
+            throw std::logic_error("client TLS trust store was not parsed");
+        }
+        config.trust_store_->install(context_value);
+    } else {
+        SSL_CTX_set_verify(&context_value, SSL_VERIFY_NONE, nullptr);
     }
-    config.trust_store_->install(context_value);
     if (!config.has_identity_) {
         return;
     }
@@ -439,7 +452,7 @@ client_tls_setup_error prepare_client_tls_stream(SSL& ssl, std::string_view host
     if (!is_ip_address && SSL_set_tlsext_host_name(&ssl, tls_host_buffer.data()) != 1) {
         return fail_openssl(client_tls_setup_error::sni_failed);
     }
-    if (!configure_client_tls_peer_identity(ssl, {tls_host_buffer.data(), host.size()}, is_ip_address)) {
+    if (SSL_get_verify_mode(&ssl) != SSL_VERIFY_NONE && !configure_client_tls_peer_identity(ssl, {tls_host_buffer.data(), host.size()}, is_ip_address)) {
         return fail_openssl(client_tls_setup_error::peer_identity_failed);
     }
     if (protocols.size() > 65535U || !std::in_range<unsigned int>(protocols.size())) {

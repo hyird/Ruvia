@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +15,7 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/timeout_duration.h"
 
 namespace ruvia {
 namespace detail {
@@ -104,6 +106,11 @@ public:
         return size() == 0;
     }
 
+    // Parses a human-readable duration literal ("500ms", "30s", "5m", "2h",
+    // "7d") into milliseconds. Rejects empty, negative, fractional, unknown
+    // unit, or overflowing inputs with std::nullopt.
+    [[nodiscard]] static std::optional<std::chrono::milliseconds> parse_duration_ms(std::string_view value) noexcept;
+
 private:
     [[nodiscard]] static std::optional<bool> parse_bool_value(std::string_view value) noexcept;
 
@@ -158,8 +165,22 @@ std::optional<std::remove_cvref_t<t_type>> env::parse_typed_value(std::string_vi
         return parse_integer<value_type>(value);
     } else if constexpr (std::is_floating_point_v<value_type>) {
         return parse_finite_float<value_type>(value);
+    } else if constexpr (std::is_same_v<value_type, std::chrono::milliseconds>) {
+        return parse_duration_ms(value);
+    } else if constexpr (std::is_same_v<value_type, std::chrono::seconds>) {
+        const auto ms = parse_duration_ms(value);
+        if (!ms.has_value() || ms->count() % 1000 != 0) {
+            return std::nullopt;
+        }
+        return std::chrono::duration_cast<std::chrono::seconds>(*ms);
+    } else if constexpr (std::is_same_v<value_type, timeout_duration>) {
+        const auto ms = parse_duration_ms(value);
+        if (!ms.has_value() || ms->count() <= 0) {
+            return std::nullopt;
+        }
+        return timeout_duration(*ms);
     } else {
-        static_assert(unsupported_typed_env_value<value_type>, "env::get<T>() supports string_view, bool, integral, and floating-point values");
+        static_assert(unsupported_typed_env_value<value_type>, "env::get<T>() supports string_view, bool, integral, floating-point, std::chrono::milliseconds, std::chrono::seconds, and timeout_duration values");
     }
 }
 

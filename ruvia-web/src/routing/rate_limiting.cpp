@@ -492,4 +492,32 @@ rate_limit_decision sliding_window_rate_limiter::decide(const ip_address& addres
     return decide(format_rate_limit_address_key(address, key_buffer), rule, scope, now);
 }
 
+keyed_sliding_window_rate_limiter::keyed_sliding_window_rate_limiter(const rate_limit_config& config) :
+    limiter_(config) {}
+
+keyed_sliding_window_rate_limiter::keyed_sliding_window_rate_limiter(std::size_t capacity) :
+    limiter_(capacity) {}
+
+keyed_sliding_window_rate_limiter::~keyed_sliding_window_rate_limiter() = default;
+
+bool keyed_sliding_window_rate_limiter::has_default_rule() const noexcept {
+    std::lock_guard lock(mutex_);
+    return limiter_.has_default_rule();
+}
+
+std::size_t keyed_sliding_window_rate_limiter::capacity() const noexcept {
+    std::lock_guard lock(mutex_);
+    return limiter_.capacity();
+}
+
+rate_limit_decision keyed_sliding_window_rate_limiter::decide(std::string_view key, std::chrono::steady_clock::time_point now) {
+    std::lock_guard lock(mutex_);
+    return limiter_.decide(key, now);
+}
+
+rate_limit_decision keyed_sliding_window_rate_limiter::decide(std::string_view key, const rate_limit_rule& rule, std::uintptr_t scope, std::chrono::steady_clock::time_point now) {
+    std::lock_guard lock(mutex_);
+    return limiter_.decide(key, rule, scope, now);
+}
+
 }  // namespace ruvia

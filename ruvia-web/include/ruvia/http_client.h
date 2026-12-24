@@ -86,6 +86,8 @@ using http_client_json_parser = function_ref<void(std::string_view, http_client_
 class http_client_state;
 class http_client_websocket_transport;
 void set_client_request_header(std::vector<http_header>& headers, std::string_view name, std::string_view value);
+void set_client_basic_auth_header(std::vector<http_header>& headers, std::string_view username, std::string_view password);
+void set_client_bearer_auth_header(std::vector<http_header>& headers, std::string_view token);
 void append_client_request_headers(std::vector<http_header>& headers, std::span<const http_header_view> fields);
 void configure_client_request_options(http_client_request_options& target, std::shared_ptr<http_client_informational_callback>* informational_callback, http_client_request_options&& options);
 }  // namespace detail
@@ -713,6 +715,22 @@ public:
     }
     derived_type&& set_header(std::string_view name, std::string_view value) && RUVIA_LIFETIMEBOUND {
         return std::move(set_header(name, value));
+    }
+    derived_type& basic_auth(std::string_view username, std::string_view password) & RUVIA_LIFETIMEBOUND {
+        derived().before_edit();
+        set_client_basic_auth_header(headers_, username, password);
+        return derived();
+    }
+    derived_type&& basic_auth(std::string_view username, std::string_view password) && RUVIA_LIFETIMEBOUND {
+        return std::move(basic_auth(username, password));
+    }
+    derived_type& bearer_auth(std::string_view token) & RUVIA_LIFETIMEBOUND {
+        derived().before_edit();
+        set_client_bearer_auth_header(headers_, token);
+        return derived();
+    }
+    derived_type&& bearer_auth(std::string_view token) && RUVIA_LIFETIMEBOUND {
+        return std::move(bearer_auth(token));
     }
     derived_type& append_header(std::string_view name, std::string_view value) & RUVIA_LIFETIMEBOUND {
         derived().before_edit();

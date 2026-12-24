@@ -658,3 +658,45 @@ dotenv_entries read_dotenv_entries(std::istream& input, const std::filesystem::p
 }  // namespace
 
 }  // namespace ruvia::detail
+
+namespace ruvia {
+
+std::optional<std::chrono::milliseconds> env::parse_duration_ms(std::string_view value) noexcept {
+    if (value.empty()) {
+        return std::nullopt;
+    }
+    std::int64_t multiplier = 0;
+    std::string_view digits;
+    if (value.ends_with("ms")) {
+        multiplier = 1;
+        digits = value.substr(0, value.size() - 2);
+    } else if (value.ends_with('s')) {
+        multiplier = 1000;
+        digits = value.substr(0, value.size() - 1);
+    } else if (value.ends_with('m')) {
+        multiplier = 60LL * 1000;
+        digits = value.substr(0, value.size() - 1);
+    } else if (value.ends_with('h')) {
+        multiplier = 60LL * 60 * 1000;
+        digits = value.substr(0, value.size() - 1);
+    } else if (value.ends_with('d')) {
+        multiplier = 24LL * 60 * 60 * 1000;
+        digits = value.substr(0, value.size() - 1);
+    } else {
+        return std::nullopt;
+    }
+    if (digits.empty() || digits.front() == '+' || digits.front() == '-') {
+        return std::nullopt;
+    }
+    const auto parsed = parse_integer<std::int64_t>(digits);
+    if (!parsed.has_value() || *parsed < 0) {
+        return std::nullopt;
+    }
+    constexpr auto max_ms = (std::numeric_limits<std::int64_t>::max)();
+    if (*parsed > max_ms / multiplier) {
+        return std::nullopt;
+    }
+    return std::chrono::milliseconds(*parsed * multiplier);
+}
+
+}  // namespace ruvia

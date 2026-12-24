@@ -159,6 +159,7 @@ task<result_type> run_single_statement(
     std::span<const db_value> params,
     const operation_deadline& deadline_value,
     db_statement_policy policy,
+    db_statement_commit* commit,
     bool require_commit = false) {
     constexpr auto shape = std::is_same_v<result_type, db_rows> ? postgresql_result_shape::rows : postgresql_result_shape::command;
     const postgresql_params encoded(params);
@@ -183,6 +184,9 @@ task<result_type> run_single_statement(
             throw postgresql_error(*connection, "PQenterPipelineMode", backend_error_code::io_error);
         }
         const auto flight = queue_statement(pool, index, sql, encoded, policy, force_prepare);
+        if (commit != nullptr) {
+            *commit = db_statement_commit::possible;
+        }
         force_prepare = false;
         if (PQsendPipelineSync(connection) == 0) {
             throw postgresql_error(*connection, "PQsendPipelineSync", backend_error_code::io_error);
@@ -198,7 +202,18 @@ task<result_type> run_single_statement(
                 co_await wait_for_postgresql(pool, index, db_socket_readiness::read, deadline_value);
                 (void)exchange_postgresql_io(*connection, false);
             }
-            if (consume_flight_result(pool, index, flight, results, PQgetResult(connection), shape, shape == postgresql_result_shape::rows ? &output : nullptr, require_commit)) {
+            const bool synced = consume_flight_result(pool, index, flight, results, PQgetResult(connection), shape, shape == postgresql_result_shape::rows ? &output : nullptr, require_commit);
+            if (commit != nullptr) {
+                if (results.failure_) {
+                    *commit = db_statement_commit::none;
+                } else if (synced) {
+                    // Local shape and decoding errors do not undo a server commit.
+                    if (const auto open = postgresql_driver::transaction_open(*connection)) {
+                        *commit = *open ? db_statement_commit::none : db_statement_commit::confirmed;
+                    }
+                }
+            }
+            if (synced) {
                 break;
             }
         }
@@ -575,16 +590,16 @@ postgresql_single_boundary postgresql_driver::classify_transaction_boundary(std:
     return postgresql_single_boundary::none;
 }
 
-task<db_rows> postgresql_driver::query(pool_type& pool, std::size_t index, db_c_str_view sql, std::span<const db_value> params, const operation_deadline& deadline_value, db_statement_policy policy) {
-    return run_single_statement<db_rows>(pool, index, sql, params, deadline_value, policy);
+task<db_rows> postgresql_driver::query(pool_type& pool, std::size_t index, db_c_str_view sql, std::span<const db_value> params, const operation_deadline& deadline_value, db_statement_policy policy, db_statement_commit* commit) {
+    return run_single_statement<db_rows>(pool, index, sql, params, deadline_value, policy, commit);
 }
 
-task<db_exec_result> postgresql_driver::execute(pool_type& pool, std::size_t index, db_c_str_view sql, std::span<const db_value> params, const operation_deadline& deadline_value, db_statement_policy policy) {
-    return run_single_statement<db_exec_result>(pool, index, sql, params, deadline_value, policy);
+task<db_exec_result> postgresql_driver::execute(pool_type& pool, std::size_t index, db_c_str_view sql, std::span<const db_value> params, const operation_deadline& deadline_value, db_statement_policy policy, db_statement_commit* commit) {
+    return run_single_statement<db_exec_result>(pool, index, sql, params, deadline_value, policy, commit);
 }
 
 task<db_exec_result> postgresql_driver::commit(pool_type& pool, std::size_t index, const operation_deadline& deadline_value) {
-    return run_single_statement<db_exec_result>(pool, index, "COMMIT", {}, deadline_value, pool.config().statement_policy_, true);
+    return run_single_statement<db_exec_result>(pool, index, "COMMIT", {}, deadline_value, pool.config().statement_policy_, nullptr, true);
 }
 
 task<db_stream_start> postgresql_driver::start_stream(pool_type& pool, std::size_t index, db_c_str_view sql, std::span<const db_value> params, const operation_deadline& deadline_value, db_statement_policy) {

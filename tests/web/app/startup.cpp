@@ -5,6 +5,7 @@
 #include "ruvia/connection_info.h"
 #include "ruvia/controller.h"
 #include "ruvia/streaming.h"
+#include "ruvia/web_worker.h"
 #include "ruvia/websocket.h"
 
 namespace startup_test {
@@ -466,6 +467,63 @@ TEST(Ruvia, app_startup_barrier_orders_hooks_and_rolls_back) {
     }
     app.set_trusted_proxies({});
     app.clear_start_hooks().clear_stop_hooks();
+}
+
+ruvia::task<void> exercise_worker_calls(ruvia::web_worker_context& caller, ruvia::web_worker_ref target) {
+    const auto before = target.stats().accepted_;
+    {
+        auto dropped = target.call([](ruvia::web_worker_context&) -> ruvia::task<void> {
+            ADD_FAILURE() << "discarded cold task executed";
+            co_return;
+        });
+    }
+    EXPECT_EQ(target.stats().accepted_, before);
+    const auto rejected = [](ruvia::web_worker_context&) -> ruvia::task<void> {
+        ADD_FAILURE() << "inactive call executed";
+        co_return;
+    };
+    ruvia::stop_source stop;
+    stop.request_stop();
+    EXPECT_THROW(co_await target.call(rejected, {.stop_token_ = stop.token()}), std::system_error);
+    EXPECT_THROW(co_await target.call(rejected, {.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::now() - 1s)}), std::system_error);
+    EXPECT_EQ(target.stats().accepted_, before);
+
+    auto result = ruvia::web_worker_ref(target).call([value = std::make_unique<int>(41)](ruvia::web_worker_context& c) -> ruvia::task<int> {
+        co_await ruvia::yield(c.worker());
+        EXPECT_TRUE(c.worker().is_current());
+        co_return *value + 1;
+    });
+    EXPECT_EQ(co_await std::move(result), 42);
+    EXPECT_TRUE(caller.worker().is_current());
+    EXPECT_THROW(co_await target.call([](ruvia::web_worker_context&) -> ruvia::task<void> {
+        throw std::domain_error("remote job");
+        co_return;
+    }),
+        std::domain_error);
+    co_await target.call([id = target.id()](ruvia::web_worker_context& c) -> ruvia::task<void> {
+        EXPECT_EQ(c.worker().id(), id);
+        co_return;
+    });
+}
+
+TEST(Ruvia, web_worker_calls_own_cold_jobs_and_rethrow_on_the_caller) {
+    auto& app = ruvia::app();
+    asio::io_context io;
+    ruvia::test::tcp_port_reservation port(io);
+    app.set_workers({.worker_count_ = 2}).set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port()}}});
+    app.add_start_hook([&app] {
+        const auto workers = app.worker_refs();
+        auto job = workers.front().submit([target = workers.back()](ruvia::web_worker_context& c) {
+            return exercise_worker_calls(c, target);
+        }).take_value();
+        if (!job.wait_for(3s)) {
+            throw std::runtime_error("worker RPC timed out");
+        }
+        std::move(job).take_value();
+        app.request_stop();
+    });
+    app.run();
+    app.clear_start_hooks();
 }
 
 TEST(Ruvia, web_worker_root_retires_jobs_and_completes_discarded_admissions) {

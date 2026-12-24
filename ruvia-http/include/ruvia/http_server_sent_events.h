@@ -34,6 +34,12 @@ struct sse_message final {
 void append_sse_message(std::string& output, const sse_message& message);
 [[nodiscard]] std::string format_sse_message(const sse_message& message);
 
+// Build one complete UTF-8 SSE comment block (": <line>\n...\n", e.g. keepalive).
+// CR, LF and CRLF split lines into separate comment lines. Invalid UTF-8 throws
+// std::invalid_argument. Preserves existing bytes on failure and allows aliasing.
+void append_sse_comment(std::string& output, borrowed_text comment);
+[[nodiscard]] std::string format_sse_comment(borrowed_text comment);
+
 struct sse_parser_options final {
     // Bytes buffered for the event being assembled: its data lines with their
     // LFs, its event type, and a pending event or id field value. Comments and

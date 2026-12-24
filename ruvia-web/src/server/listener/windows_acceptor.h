@@ -34,32 +34,6 @@ class http3_worker_directory;
 struct http3_datagram_writes;
 #endif
 
-// An accepted TCP SOCKET that no I/O completion port owns yet: the acceptor
-// creates it for AcceptEx and hands it to a business worker, whose io_context
-// binds it on adoption. Closes it unless released.
-class windows_accepted_socket final {
-public:
-    explicit windows_accepted_socket(SOCKET socket) noexcept :
-        socket_(socket) {}
-    windows_accepted_socket(windows_accepted_socket&& other) noexcept :
-        socket_(std::exchange(other.socket_, INVALID_SOCKET)) {}
-    windows_accepted_socket(const windows_accepted_socket&) = delete;
-    windows_accepted_socket& operator=(const windows_accepted_socket&) = delete;
-    windows_accepted_socket& operator=(windows_accepted_socket&&) = delete;
-    ~windows_accepted_socket();
-
-    [[nodiscard]] SOCKET get() const noexcept {
-        return socket_;
-    }
-    // The caller now owns the handle.
-    SOCKET release() noexcept {
-        return std::exchange(socket_, INVALID_SOCKET);
-    }
-
-private:
-    SOCKET socket_;
-};
-
 // The application's dedicated Windows acceptor (AGENTS.md §5): a lightweight
 // worker with its own core runtime and thread that owns every TCP listener,
 // and every HTTP/3 UDP socket, exclusively (SO_EXCLUSIVEADDRUSE), so the
@@ -92,7 +66,7 @@ private:
 class windows_acceptor final {
 public:
     // Business worker thread: adopts one accepted socket.
-    using adopt_type = void (*)(void* target, std::size_t listener_index, windows_accepted_socket accepted);
+    using adopt_type = void (*)(void* target, std::size_t listener_index, socket_owner accepted);
 
     // One business worker as a hand-over target.
     struct business_worker final {
@@ -142,11 +116,9 @@ public:
     [[nodiscard]] bool post_control(move_only_function<void()> control) noexcept {
         return runtime_.post_control(std::move(control));
     }
-    // Acceptor thread, the controls of application::add_listener(): binds or
-    // adopts `definition`'s TCP socket in slot `index` and its HTTP/3 UDP
-    // socket in slot `http3_index`, accepting nothing yet, or throws with
-    // both slots left empty.
-    void prepare_listener(std::size_t index, std::optional<std::size_t> http3_index, const http_server_listener_definition& definition
+    // Bind or adopt new transports without admitting. Replacing the same
+    // TCP endpoint reserves a new dispatch slot, not a second exclusive bind.
+    void prepare_listener(const listener_entry& entry
 #if defined(RUVIA_ENABLE_HTTP3)
         ,
         http3_worker_directory* directory
@@ -204,7 +176,7 @@ private:
     void close_admission() noexcept;
     task<void> run_accepts(tcp_listener& listener);
     void report_accept_error(const std::error_code& error);
-    void dispatch(std::size_t listener_index, windows_accepted_socket accepted);
+    void dispatch(std::size_t listener_index, socket_owner accepted);
     [[nodiscard]] std::size_t select_worker() noexcept;
 #if defined(RUVIA_ENABLE_HTTP3)
     task<void> run_receives(udp_listener& listener);

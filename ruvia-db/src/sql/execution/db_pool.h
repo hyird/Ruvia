@@ -27,6 +27,7 @@
 #include "ruvia/db_stream_result.h"
 #include "ruvia/db_transaction.h"
 #include "ruvia/dns_resolver.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/slot_pool.h"
 #include "ruvia/stop_token.h"
@@ -42,6 +43,7 @@
 namespace ruvia::detail {
 
 class db_query_cache_state;
+class db_transaction_state;
 
 // One worker-local database pool, shared by every driver. Queries and updates
 // outside transactions share connections through the driver's pipeline state;
@@ -88,9 +90,10 @@ enum class db_stream_step : std::uint8_t {
     no_row_set,
 };
 
-enum class db_transaction_recovery : bool {
+enum class db_transaction_recovery : std::uint8_t {
     retire_lease,
     recover_at_savepoint,
+    session_keep_alive,
 };
 
 struct db_pipeline_batch;
@@ -243,8 +246,8 @@ struct postgresql_driver final {
     [[nodiscard]] static std::optional<bool> transaction_open(connection_type& connection) noexcept;
     [[nodiscard]] static bool idle_connection_alive(connection_type& connection) noexcept;
     [[nodiscard]] static postgresql_single_boundary classify_transaction_boundary(std::string_view sql) noexcept;
-    static task<db_rows> query(pool_type& pool, std::size_t slot, db_c_str_view sql, std::span<const db_value> params, const operation_deadline& deadline, db_statement_policy policy);
-    static task<db_exec_result> execute(pool_type& pool, std::size_t slot, db_c_str_view sql, std::span<const db_value> params, const operation_deadline& deadline, db_statement_policy policy);
+    static task<db_rows> query(pool_type& pool, std::size_t slot, db_c_str_view sql, std::span<const db_value> params, const operation_deadline& deadline, db_statement_policy policy, db_statement_commit* commit = nullptr);
+    static task<db_exec_result> execute(pool_type& pool, std::size_t slot, db_c_str_view sql, std::span<const db_value> params, const operation_deadline& deadline, db_statement_policy policy, db_statement_commit* commit = nullptr);
     static task<std::vector<db_pipeline_result>> execute_pipeline(pool_type& pool, std::size_t slot, db_pipeline_batch& batch, const operation_deadline& deadline);
     static task<db_exec_result> commit(pool_type& pool, std::size_t slot, const operation_deadline& deadline);
     static task<db_stream_start> start_stream(pool_type& pool, std::size_t slot, db_c_str_view sql, std::span<const db_value> params, const operation_deadline& deadline, db_statement_policy policy);
@@ -282,8 +285,8 @@ struct db_slot final {
     // The driver result of the stream holding this slot, null otherwise. The
     // pool keeps it so an expiring lease can discard it before closing.
     void* stream_result_{nullptr};
-    // Whole-lease deadline (db_config::transaction_timeout_) of the
-    // transaction or stream holding this slot; unbounded for any other lease.
+    // Whole-lease deadline of a transaction, stream or dedicated session.
+    // Sessions also carry the caller's absolute bound while idle.
     operation_deadline lease_timeout_{std::nullopt};
     bool connected_{false};
     // Shutdown may request closure while an asynchronous wait still borrows
@@ -364,7 +367,9 @@ public:
     task<db_rows> query_on_transaction_slot(db_transaction_statement& transaction, prepared_db_statement statement, const operation_options& options, std::optional<db_statement_policy> policy = std::nullopt);
     task<db_exec_result> execute_on_transaction_slot(db_transaction_statement& transaction, prepared_db_statement statement, const operation_options& options, std::optional<db_statement_policy> policy = std::nullopt);
     task<std::vector<db_pipeline_result>> execute_pipeline_on_transaction_slot(db_transaction_statement& transaction, db_pipeline_batch& batch, const operation_options& options);
-    task<db_transaction> begin_transaction(operation_options operation_options_value, db_transaction_options transaction_options, db_query_cache_state* cache = nullptr, db_statement_policy statement_policy = db_statement_policy::cached);
+    // A missing transaction plan pins the same exclusive slot without BEGIN.
+    task<std::shared_ptr<db_transaction_state>> begin_lease(operation_options options, std::optional<db_transaction_options> transaction, db_query_cache_state* cache);
+    [[nodiscard]] operation_abort_guard watch_session_stop(db_transaction_state& state);
     task<void> commit_transaction(std::size_t slot, const operation_options& options);
     task<void> rollback_transaction(std::size_t slot, const operation_options& options);
     void schedule_transaction_rollback(std::size_t slot, db_query_cache_state* cache, db_write_set committed_writes) noexcept;
@@ -553,7 +558,7 @@ private:
     task<void> finish_transaction(std::size_t index, const operation_options& options);
     task<void> retire_failed_transaction_slot(std::size_t index, const operation_deadline& timeout, const std::exception_ptr& failure);
     task<void> open_slot(std::size_t index, const operation_deadline& timeout);
-    void start_lease(std::size_t index);
+    void start_lease(std::size_t index, const operation_deadline& outer = {});
     void enter_lease_operation(std::size_t index);
     void enter_transaction_operation(std::size_t index);
     void leave_lease_operation(std::size_t index);
@@ -573,6 +578,7 @@ private:
     const worker_ref& worker_;
     std::uint64_t ddl_epoch_{0};
     stop_source shutdown_stop_{};
+    operation_abort_source session_stops_;
     bool joined_{false};
     bool tls_prepared_{false};
     bool tls_preparing_{false};

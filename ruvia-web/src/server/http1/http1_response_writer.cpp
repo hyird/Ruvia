@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -19,7 +20,14 @@
 
 #include <asio.hpp>
 #include <asio/buffer.hpp>
+#include <asio/cancellation_signal.hpp>
 #include <asio/write.hpp>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/sendfile.h>
+#endif
 
 #include "context/http_exchange_dispatch.h"
 #include "context/http_field_snapshot.h"
@@ -29,6 +37,7 @@
 #include "routing/route_stream_dispatch.h"
 #include "routing/route_table.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/http1_chunked_body.h"
@@ -107,6 +116,166 @@ constexpr asio::socket_base::message_flags final_plain_tcp_send_flags = 0;
 constexpr std::size_t tls_gather_coalesce_threshold = 8192;
 // The coalescing path cannot use head_ as both source and scratch.
 static_assert(response_head_retained_heap_bytes < tls_gather_coalesce_threshold);
+
+[[nodiscard]] auto wait_for_http1_output(asio::ip::tcp::socket& socket, asio::cancellation_slot cancellation = {}) {
+    return ruvia::async_asio([&socket, cancellation](auto handler) {
+        socket.async_wait(asio::socket_base::wait_write, asio::bind_cancellation_slot(cancellation, std::move(handler)));
+    });
+}
+
+#if defined(__linux__)
+struct native_file_write_result final {
+    std::error_code error_{};
+    std::size_t bytes_{};
+    bool file_error_{};
+};
+
+// sendfile has no MSG_NOSIGNAL. Preserve any pending SIGPIPE and drain a new
+// one even on a positive short write, before restoring this pool thread's mask.
+[[nodiscard]] native_file_write_result send_file_some(int output, const response_file_source::native_range& range) noexcept {
+    if (const auto error = validate_native_file(range.input_, range.identity_, range.size_)) {
+        return {.error_ = error, .file_error_ = true};
+    }
+    sigset_t mask;
+    sigset_t previous;
+    sigset_t pending;
+    ::sigemptyset(&mask);
+    ::sigaddset(&mask, SIGPIPE);
+    if (const auto error = ::pthread_sigmask(SIG_BLOCK, &mask, &previous)) {
+        return {.error_ = std::error_code(error, std::system_category())};
+    }
+    native_file_write_result result;
+    if (::sigpending(&pending) != 0) {
+        result.error_ = last_native_file_error();
+    } else {
+        auto offset = static_cast<off_t>(range.offset_);
+        ssize_t sent = 0;
+        do {
+            sent = ::sendfile(output, range.input_, &offset, (std::min)(range.length_, std::size_t{1024 * 1024}));
+        } while (sent < 0 && errno == EINTR);
+        if (sent > 0) {
+            result.bytes_ = static_cast<std::size_t>(sent);
+        } else if (sent == 0) {
+            result.error_ = std::make_error_code(range.identity_.requires_validation() ? std::errc::state_not_recoverable : std::errc::io_error);
+            result.file_error_ = true;
+        } else if (errno != EINVAL && errno != ENOSYS && errno != EOPNOTSUPP && errno != EPERM) {
+            result.error_ = std::error_code{errno, asio::error::get_system_category()};
+        }
+        if (!::sigismember(&pending, SIGPIPE)) {
+            const timespec no_wait{};
+            while (::sigtimedwait(&mask, nullptr, &no_wait) < 0 && errno == EINTR) {
+            }
+        }
+    }
+    ::pthread_sigmask(SIG_SETMASK, &previous, nullptr);
+    return result;
+}
+
+// Pins one socket for the whole transfer. A zero-byte success alone grants
+// permission to fall back. The caller owns the write phase: queueing,
+// EAGAIN waits and retries share its two clocks.
+struct native_file_writer final {
+    asio::ip::tcp::socket& socket_;
+    const worker_ref& worker_;
+    const stop_token& stop_;
+    connection_scanner::entry& progress_;
+    response_send_tracker& tracker_;
+    native_file_descriptor output_{};
+    operation_abort_source interrupts_{};
+
+    [[nodiscard]] task<native_file_write_result> write_some(response_file_source::native_range range) &;
+};
+
+task<native_file_write_result> native_file_writer::write_some(response_file_source::native_range range) & {
+    if (!std::in_range<off_t>(range.offset_) || range.length_ > static_cast<std::uint64_t>((std::numeric_limits<off_t>::max)()) - range.offset_) {
+        co_return native_file_write_result{.error_ = std::make_error_code(std::errc::value_too_large), .file_error_ = true};
+    }
+    const auto deadline = progress_.write_deadline();
+    // The joined job borrows the input until it completes. Duplicate the
+    // output so a close cannot recycle its number under a running syscall.
+    if (!output_) {
+        output_ = native_file_descriptor(::fcntl(socket_.native_handle(), F_DUPFD_CLOEXEC, 0));
+        if (!output_) {
+            if (errno == EMFILE || errno == ENFILE || errno == ENOMEM) {
+                co_return native_file_write_result{};
+            }
+            co_return native_file_write_result{.error_ = last_native_file_error()};
+        }
+    }
+    native_file_write_result written;
+    for (;;) {
+        {
+            const auto sending = tracker_.file_io();
+            const auto result = co_await run_blocking_joined(worker_, [out = output_.get(), range] {
+                return send_file_some(out, range);
+            }, {.timeout_ = deadline.timeout(), .stop_token_ = stop_});
+            switch (result.status()) {
+                case blocking_status::queue_full:
+                case blocking_status::unavailable:
+                case blocking_status::pool_stopped:
+                    written = {};
+                    break;
+                case blocking_status::timed_out:
+                    written.error_ = std::make_error_code(std::errc::timed_out);
+                    break;
+                case blocking_status::worker_stopping:
+                case blocking_status::cancelled:
+                    written.error_ = asio::error::operation_aborted;
+                    break;
+                default:
+                    written = result.value();
+                    break;
+            }
+        }
+        // A claimed job can finish between cancellation and resumption.
+        // Publish its irrevocable prefix before any abort freezes progress.
+        tracker_.written(written.bytes_);
+        if (auto* lifecycle = progress_.lifecycle(); lifecycle && !written.file_error_) {
+            lifecycle->note_transport_write(written.bytes_, written.error_);
+            lifecycle->note_error(written.error_);
+        }
+        if (written.error_ == std::errc::timed_out || deadline.expired()) {
+            break;
+        }
+        if (!socket_.is_open() || stop_.stop_requested() || !worker_.accepting()) {
+            co_return native_file_write_result{.error_ = asio::error::operation_aborted, .bytes_ = written.bytes_};
+        }
+        if (written.error_ != asio::error::would_block && written.error_ != asio::error::try_again) {
+            co_return written;
+        }
+        // A peer FIN may stop the request without closing the socket. Cancel
+        // just the readiness wait, leaving the concurrent read lane alone.
+        const auto waiting = tracker_.backpressure();
+        asio::cancellation_signal cancellation;
+        try {
+            const operation_abort_guard guard(interrupts_, worker_, {.timeout_ = deadline.timeout(), .stop_token_ = stop_}, &cancellation, [](void* raw) noexcept {
+                static_cast<asio::cancellation_signal*>(raw)->emit(asio::cancellation_type::terminal);
+            }, "HTTP response file capacity");
+            guard.throw_if_interrupted();
+            const auto completion = co_await wait_for_http1_output(socket_, cancellation.slot());
+            guard.throw_if_interrupted();
+            if (deadline.expired()) {
+                break;
+            }
+            if (completion.code()) {
+                co_return native_file_write_result{.error_ = completion.code()};
+            }
+        } catch (const std::system_error& error) {
+            if (error.code() == std::errc::timed_out) {
+                break;
+            }
+            if (error.code() != std::errc::operation_canceled) {
+                throw;
+            }
+            co_return native_file_write_result{.error_ = error.code()};
+        }
+    }
+    if (socket_.is_open()) {
+        progress_.expire_write();
+    }
+    co_return native_file_write_result{.error_ = std::make_error_code(std::errc::timed_out), .bytes_ = written.bytes_};
+}
+#endif
 
 #if defined(_WIN32)
 // On Windows plain TCP a single file range longer than this leaves through an
@@ -305,15 +474,27 @@ std::exception_ptr try_start_buffered_response_write(http_response_head_buffer& 
     }
 }
 
-http1_file_response_body::http1_file_response_body(const http_response& response, const response_file_io& file_io, [[maybe_unused]] bool is_tls, response_send_tracker& tracker) :
+http1_file_response_body::http1_file_response_body(const http_response& response, const response_file_io& file_io, [[maybe_unused]] const server_byte_stream& stream, response_send_tracker& tracker) :
     source_(response, file_io),
     tracker_(tracker),
     has_file_(response.has_file_representation())
 #if defined(_WIN32)
     ,
-    transmit_file_(transmit_candidate(response, is_tls))
+    transmit_file_(transmit_candidate(response, stream.is_tls()))
 #endif
 {
+#if defined(__linux__)
+    if (has_file_ && !stream.is_tls() && stream.raw_socket().non_blocking() && response.body_segment_count() == 1) {
+        const auto segment = response.body_segment(0);
+        if (const auto* file = segment.file()) {
+            // A checked handle can be validated before sending the head.
+            // Preserve preflight of the first read for unchecked slices:
+            // a short file must still be replaceable with an error response.
+            open_before_transmit_ = file->identity().requires_validation() && file->length() != 0;
+            transmit_ = open_before_transmit_ || file->length() > response_file_read_ahead_bytes;
+        }
+    }
+#endif
 }
 
 task<bool> http1_file_response_body::start(const http1_response_head_plan& response_plan) {
@@ -334,6 +515,15 @@ task<bool> http1_file_response_body::start(const http1_response_head_plan& respo
     }
 #endif
     const auto reading = tracker_.file_io(has_file_);
+#if defined(__linux__)
+    if (open_before_transmit_) {
+        auto first = source_.open_first();
+        if (const auto* ready = std::get_if<bool>(&first)) {
+            co_return *ready;
+        }
+        co_return co_await std::move(std::get<task<bool>>(first));
+    }
+#endif
     first_ = co_await source_.next();
     co_return first_.kind() != response_body_chunk::kind_type::failed;
 }
@@ -369,15 +559,46 @@ task<http1_buffered_response_write_result> http1_file_response_body::finish(serv
             co_return classify_http1_buffered_response_write(response_plan, response_head_bytes, written.error_, prefix.empty() ? response_head_bytes : written.bytes_);
         }
         prefix = {};
+        progress.begin_next_write();
+        auto slice_left = response_file_read_ahead_bytes;
+#if defined(__linux__)
+        if (std::exchange(transmit_, false)) {
+            const auto& io = source_.io();
+            native_file_writer sender{stream.raw_socket(), io.worker_, io.stop_, progress, tracker_};
+            for (;;) {
+                const auto range = source_.pending_native_range(slice_left);
+                if (!range) {
+                    co_return classify_http1_buffered_response_write(response_plan, response_head_bytes, {}, response_head_bytes);
+                }
+                const auto sent = co_await sender.write_some(*range);
+                source_.consume_native(sent.bytes_);
+                if (sent.error_) {
+                    if (sent.file_error_) {
+                        transmit_failure_.emplace(response_file_failure::read_failed(sent.error_));
+                    }
+                    co_return classify_http1_buffered_response_write(response_plan, response_head_bytes, sent.error_, response_head_bytes);
+                }
+                if (sent.bytes_ == 0) {
+                    break;
+                }
+                // A short write renews the stall clock, not this slice's
+                // completion deadline. The fallback consumes the same slice.
+                slice_left -= sent.bytes_;
+                if (slice_left == 0) {
+                    progress.begin_next_write();
+                    slice_left = response_file_read_ahead_bytes;
+                }
+            }
+        }
+#endif
         {
             const auto reading = tracker_.file_io(source_.file_io_pending());
-            chunk = co_await source_.next();
+            chunk = co_await source_.next(slice_left, progress.write_deadline());
         }
         if (chunk.kind() != response_body_chunk::kind_type::data) {
             const auto error = chunk.kind() == response_body_chunk::kind_type::failed ? std::make_error_code(std::errc::io_error) : std::error_code{};
             co_return classify_http1_buffered_response_write(response_plan, response_head_bytes, error, response_head_bytes);
         }
-        progress.begin_next_write();
     }
 }
 
@@ -385,7 +606,7 @@ const response_file_failure* http1_file_response_body::failure() const noexcept 
     if (const auto* failure = source_.failure()) {
         return failure;
     }
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__linux__)
     if (transmit_failure_) {
         return &*transmit_failure_;
     }
@@ -489,21 +710,20 @@ task<void> http1_interim_response_sink::write(void* raw, const http_interim_resp
     }
 }
 
-response_stream_sink::response_stream_sink(server_byte_stream& stream, worker_codecs& codecs, http_response_head_buffer& head, connection_scanner::entry& scanner_entry, const worker_ref& worker_value, const http_cors_policy* cors, http1_response_stream_plan plan, http1_response_stream_plan consumed_plan, stream_body_reader& request_body, http_response_coding_selection response_coding, const compression_config* compression, stop_source& request_stop, bool request_pipelined, response_send_tracker& tracker) noexcept :
-    stream_(stream),
+response_stream_sink::response_stream_sink(http1_route_dispatch& dispatch, http_response_head_buffer& head, stream_body_reader& request_body, stop_source& request_stop, http1_request_connection_plan connection_plan, http1_request_body_consumption unread_consumption) noexcept :
+    stream_(dispatch.stream_),
     head_(head),
-    trailers_(),
-    scanner_entry_(scanner_entry),
-    worker_(worker_value),
-    cors_(cors),
-    plan_(plan),
-    consumed_plan_(consumed_plan),
+    scanner_entry_(dispatch.scanner_entry_),
+    worker_(dispatch.base_route_services_.worker()),
+    cors_(dispatch.tail_.cors(dispatch.options_)),
+    request_sequence_(dispatch.request_sequence_),
+    unread_consumption_(unread_consumption),
     request_body_(request_body),
-    connection_plan_(plan.request_connection_plan().require_close()),
-    compression_(codecs, response_coding, compression),
-    state_(tracker),
+    connection_plan_(connection_plan),
+    compression_(*dispatch.options_.codecs_, *dispatch.tail_.coding_policy().selection(), dispatch.options_.compression()),
+    state_(dispatch.tail_.send_tracker()),
     request_stop_(request_stop),
-    request_pipelined_(request_pipelined) {
+    request_pipelined_(dispatch.request_pipelined_) {
     request_body_.observe_completion(this, &arm_peer_monitor_on_body_completion);
 }
 
@@ -600,11 +820,18 @@ void response_stream_sink::arm_peer_monitor_on_body_completion(void* target) {
     static_cast<response_stream_sink*>(target)->arm_peer_monitor();
 }
 
+http1_response_stream_plan response_stream_sink::stream_plan() const {
+    // A complete preread permits reuse even without an explicit read, but
+    // a failed discard has a separate close verdict, sampled at commitment.
+    const auto consumption = request_body_.consumption() == http1_request_body_consumption::complete ? http1_request_body_consumption::complete : unread_consumption_;
+    return plan_http1_response_stream(context_access::request(state_.bound_context()), connection_plan_, request_sequence_.next_response_close_policy(), consumption);
+}
+
 task<void> response_stream_sink::send_response(http_response& response, http_buffered_response_write_plan plan) {
     ensure_peer_writable();
-    const auto& stream_plan = request_body_.consumption() == http1_request_body_consumption::complete ? consumed_plan_ : plan_;
-    auto connection = stream_plan.request_connection_plan();
-    if (stream_plan.close_policy() == http1_close_policy::close_after_response) {
+    const auto stream_plan_value = stream_plan();
+    auto connection = stream_plan_value.request_connection_plan();
+    if (stream_plan_value.close_policy() == http1_close_policy::close_after_response) {
         connection = connection.require_close();
     }
     const auto committed = commit_http1_final_response(response, connection);
@@ -617,7 +844,7 @@ task<void> response_stream_sink::send_response(http_response& response, http_buf
     std::optional<http1_file_response_body> file;
     if (response.has_segmented_body()) {
         const auto& services = context_access::services(state_.bound_context());
-        file.emplace(response, response_file_io{worker_, services.stop_token(), services.file_io_timeout()}, stream_.is_tls(), state_.tracker());
+        file.emplace(response, response_file_io{worker_, services.stop_token(), services.file_io_timeout()}, stream_, state_.tracker());
         if (!(co_await file->start(head_plan))) {
             file->failure()->throw_error();
         }
@@ -625,7 +852,7 @@ task<void> response_stream_sink::send_response(http_response& response, http_buf
     }
     connection_plan_ = *committed;
     arm_peer_monitor();
-    state_.mark_committed(plan_http_response_stream_commit(head_plan.framing().kind(), stream_plan.request_method(), response.status(), http_response_trailer_intent::none));
+    state_.mark_committed(plan_http_response_stream_commit(head_plan.framing().kind(), stream_plan_value.request_method(), response.status(), http_response_trailer_intent::none));
     try {
         const connection_scanner::entry::phase_scope write_phase(scanner_entry_, connection_scanner::phase::writing);
         if (file) {
@@ -658,12 +885,7 @@ task<void> response_stream_sink::commit_head(http_response_trailer_intent traile
         ensure_peer_writable();
     },
         [this, trailer_intent](http_response&& response) {
-        // The request body is settled at commit: read in full by now, the
-        // connection stays reusable; anything less closes it after the
-        // stream, since the body bytes still in the socket would be read as
-        // the next request.
-        const auto& plan = request_body_.consumption() == http1_request_body_consumption::complete ? consumed_plan_ : plan_;
-        auto prepared_stream = prepare_http1_response_stream_head(std::move(response), plan, trailer_intent);
+        auto prepared_stream = prepare_http1_response_stream_head(std::move(response), stream_plan(), trailer_intent);
         if (!prepared_stream) {
             throw make_http1_response_head_exception(prepared_stream.error());
         }
@@ -718,6 +940,33 @@ task<void> response_stream_sink::write(std::string_view chunk, const shared_byte
     });
 }
 
+task<std::size_t> response_stream_sink::write_file_some([[maybe_unused]] int fd, [[maybe_unused]] std::uint64_t offset, [[maybe_unused]] std::size_t length) {
+    ensure_peer_writable();
+    state_.ensure_body_allowed();
+#if defined(__linux__)
+    auto& socket = stream_.raw_socket();
+    if (framing_ != http1_framing_kind::known_length || compression_.active() || stream_.is_tls() || !head_.view().empty() || !socket.non_blocking() || length == 0) {
+        co_return 0;
+    }
+    if (length > *state_.remaining()) {
+        state_.mark_aborted();
+        throw std::length_error("HTTP/1 response exceeds Content-Length");
+    }
+    const connection_scanner::entry::phase_scope write_phase(scanner_entry_, connection_scanner::phase::writing);
+    const auto stop = request_stop_.token();
+    native_file_writer sender{socket, worker_, stop, scanner_entry_, state_.tracker()};
+    const auto written = co_await sender.write_some({fd, offset, length});
+    state_.submitted(written.bytes_);
+    if (written.error_) {
+        fail_write(written.error_, "failed to send HTTP response file");
+    }
+    ensure_peer_writable();
+    co_return written.bytes_;
+#else
+    co_return 0;
+#endif
+}
+
 task<std::size_t> response_stream_sink::wait_writable() {
     ensure_peer_writable();
     state_.ensure_body_allowed();
@@ -727,9 +976,7 @@ task<std::size_t> response_stream_sink::wait_writable() {
     }
     const connection_scanner::entry::phase_scope write_phase(scanner_entry_, connection_scanner::phase::writing);
     const auto waiting = state_.tracker().backpressure();
-    const auto completion = co_await ruvia::async_asio([this](auto handler) {
-        stream_.raw_socket().async_wait(asio::socket_base::wait_write, std::move(handler));
-    });
+    const auto completion = co_await wait_for_http1_output(stream_.raw_socket());
     if (completion.code()) {
         fail_write(completion.code(), "failed to wait for HTTP response capacity");
     }
@@ -881,12 +1128,10 @@ task<http1_session_request_completion> dispatch_http_response_stream_route(http1
     if (body_setup_failure != nullptr) {
         co_return co_await complete_failed_http_route(d.scanner_entry_, body_setup_failure, d.parsed_, d.routes_, d.base_route_services_, d.response_);
     }
-    const auto close_policy = d.request_sequence_.next_response_close_policy();
     // A body that arrived in full with the head does not cost the stream its
     // reuse even if the handler never reads it: completion consumes it
     // without I/O.
     const auto unread_body_consumption = buffered_request_body_bytes(d.parsed_.body_plan(), body_and_pipeline, body_limit_value) ? http1_request_body_consumption::complete : http1_request_body_consumption::incomplete;
-    const auto stream_plan = plan_http1_response_stream(d.parsed_, close_policy, unread_body_consumption);
     d.base_route_services_ = body_state.with_body(d.base_route_services_);
     // The client closing the connection while the handler waits, or a failed
     // write, stops the request: context::stop_token() combines it with the
@@ -895,7 +1140,7 @@ task<http1_session_request_completion> dispatch_http_response_stream_route(http1
     const stop_group request_stop{d.base_route_services_.stop_token(), peer_stop.token()};
     const auto request_stop_token = request_stop.token();
     d.base_route_services_.io().bind_stop_token(request_stop_token, peer_stop);
-    response_stream_sink response_sink(d.stream_, *d.options_.codecs_, response_head, d.scanner_entry_, d.base_route_services_.worker(), d.tail_.cors(d.options_), stream_plan, plan_http1_response_stream(d.parsed_, close_policy, http1_request_body_consumption::complete), body_state.reader(), *d.tail_.coding_policy().selection(), d.options_.compression(), peer_stop, d.request_pipelined_, d.tail_.send_tracker());
+    response_stream_sink response_sink(d, response_head, body_state.reader(), peer_stop, d.parsed_.connection_plan(), unread_body_consumption);
 
     // The handler stays in the session's idle deadman phase; the sink times
     // its own writes.
@@ -971,7 +1216,7 @@ task<http1_session_request_completion> dispatch_http_response_stream_route(http1
         d.base_route_services_.set_connection_close_reason(connection_close_reason::handler_error);
         d.response_ = std::move(recovered->response_);
         d.scanner_entry_.touch();
-        co_return close_with_framework_response(d.response_, stream_plan.request_connection_plan());
+        co_return close_with_framework_response(d.response_, d.parsed_.connection_plan());
     }
     auto& body_reader_value = body_state.reader();
     body_reader_value.consume_buffered_body();
@@ -986,8 +1231,7 @@ task<http1_session_request_completion> dispatch_http_response_stream_route(http1
     // Only the completed committed alternative remains.
     const auto committed_status = std::get<response_stream_completed>(result_value).status_;
 
-    auto connection_plan = response_sink.connection_plan();
-    d.request_sequence_.complete_committed_response(connection_plan);
+    auto connection_plan = d.request_sequence_.complete_committed_response(response_sink.connection_plan());
     // A reusable head promised a body read in full or buffered in full; a
     // read the handler failed after commit breaks that promise, so the
     // connection closes after the stream instead.

@@ -353,6 +353,45 @@ void db_schema::do_create_table(const db_table_definition& table) {
         append_constraint(sql, constraint);
     }
     sql += ')';
+    if (table.mariadb_options_.has_value()) {
+        if (driver_ != db_driver::mariadb) {
+            throw std::invalid_argument("mariadb_options_ requires MariaDB");
+        }
+        const auto valid_token = [](std::string_view token) noexcept {
+            if (token.empty()) {
+                return false;
+            }
+            for (const char ch : token) {
+                const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
+                if (!ok) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        const auto& maria = *table.mariadb_options_;
+        if (!maria.engine_.view().empty()) {
+            if (!valid_token(maria.engine_.view())) {
+                throw std::invalid_argument("invalid MariaDB ENGINE name");
+            }
+            sql += " ENGINE=";
+            sql += maria.engine_.view();
+        }
+        if (!maria.charset_.view().empty()) {
+            if (!valid_token(maria.charset_.view())) {
+                throw std::invalid_argument("invalid MariaDB CHARSET name");
+            }
+            sql += " DEFAULT CHARSET=";
+            sql += maria.charset_.view();
+        }
+        if (!maria.collate_.view().empty()) {
+            if (!valid_token(maria.collate_.view())) {
+                throw std::invalid_argument("invalid MariaDB COLLATE name");
+            }
+            sql += " COLLATE=";
+            sql += maria.collate_.view();
+        }
+    }
     append(std::move(sql));
 }
 

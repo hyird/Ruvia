@@ -1,7 +1,6 @@
 #pragma once
 
 #include <chrono>
-#include <concepts>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -83,10 +82,15 @@ public:
     // move without copying); completes after all bytes are written. Failure may
     // have sent a prefix and always retires the stream.
     [[nodiscard]] task<void> write(outbound_bytes bytes, operation_options operation = {}) &;
+    // Borrowed segments are copied before returning. Use writev to transfer
+    // owned segments or shared slices without copying the payload.
     [[nodiscard]] task<void> write(argument_list<byte_view> chunks, operation_options operation = {}) &;
+    // One write lane and deadline for the whole sequence. Empty segments
+    // are ignored. A single syscall or atomic delivery is not guaranteed.
+    [[nodiscard]] task<void> writev(std::vector<outbound_bytes> chunks, operation_options operation = {}) &;
     // Ends the send direction (TCP FIN or TLS outbound close_notify) while
     // keeping read() available until peer EOF. Idempotent once completed;
-    // subsequent write() calls throw std::logic_error.
+    // subsequent write() and writev() calls throw std::logic_error.
     [[nodiscard]] task<void> finish(operation_options operation = {}) &;
 
     // Immediate whole-connection teardown, not a send half-close. TLS uses

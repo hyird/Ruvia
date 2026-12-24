@@ -101,7 +101,7 @@ struct uri_reference_layout final {
 }
 
 template <typename literal_width_type>
-[[nodiscard]] std::string_view percent_encode_text(std::string_view input, std::string& storage, literal_width_type literal_width) {
+[[nodiscard]] std::string_view percent_encode_text(std::string_view input, std::string& storage, literal_width_type literal_width, url_encode_options options = {}) {
     const auto next_escape = [&](std::size_t cursor) noexcept {
         while (cursor < input.size()) {
             const auto width = literal_width(cursor);
@@ -138,7 +138,12 @@ template <typename literal_width_type>
             if (cursor == input.size()) {
                 break;
             }
-            append_percent_byte(output, static_cast<unsigned char>(input[cursor]));
+            const auto byte = static_cast<unsigned char>(input[cursor]);
+            if (options.space_as_plus_ && byte == ' ') {
+                output.push_back('+');
+            } else {
+                append_percent_byte(output, byte, options.lowercase_hex_);
+            }
             start = cursor + 1;
             cursor = next_escape(start);
         }
@@ -168,11 +173,15 @@ std::string_view percent_encode_uri_reference(borrowed_text text, std::string& s
     });
 }
 
-std::string_view percent_encode_url_component(borrowed_text text, std::string& storage) {
+std::string_view percent_encode_url_component(borrowed_text text, std::string& storage, url_encode_options options) {
     const auto input = text.view();
-    return percent_encode_text(input, storage, [input](std::size_t i) noexcept -> std::size_t {
+    return percent_encode_text(
+        input,
+        storage,
+        [input](std::size_t i) noexcept -> std::size_t {
         return (detail::uri_component_mask_table[static_cast<unsigned char>(input[i])] & detail::uri_mask_unreserved) != 0 ? 1 : 0;
-    });
+    },
+        options);
 }
 
 std::optional<std::string_view> decode_url_component(borrowed_text text, std::string& storage, url_decode_mode mode) {

@@ -1,6 +1,7 @@
 #include <chrono>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <asio/buffer.hpp>
 #include <asio/ip/tcp.hpp>
@@ -12,6 +13,8 @@
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/router.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/streaming.h"
 #include "worker_task_fixture.h"
 
 namespace known_length_budget_test {
@@ -26,6 +29,57 @@ class body_routes final {
         co_return context.text(std::to_string(body.size()));
     }
 };
+
+ruvia::task<bool> cancelled_discard(ruvia::context& request) {
+    ruvia::stop_source stop;
+    stop.request_stop();
+    return request.discard_body_or_close({.stop_token_ = stop.token()});
+}
+
+TEST(Ruvia, http1_failed_discard_forbids_reuse_even_with_a_preread_body) {
+    ruvia::test::standalone_server_runner server([](ruvia::router& routes) {
+        routes.controllers<body_routes>();
+        routes.post("/buffered", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+            const auto drained = co_await cancelled_discard(c);
+            co_return c.text(drained ? "unexpected" : "rejected");
+        });
+        routes.post("/stream", [](ruvia::stream_context& c) -> ruvia::task<void> {
+            const auto drained = co_await cancelled_discard(c);
+            // A subsequent successful drain cannot restore permission to reuse.
+            co_await c.discard_body();
+            (void)co_await c.send(c.text(drained ? "unexpected" : "rejected"));
+        });
+        routes.post("/committed", [](ruvia::stream_context& c) -> ruvia::task<void> {
+            auto writer = co_await c.stream().commit();
+            const auto drained = co_await cancelled_discard(c);
+            co_await writer->write(drained ? "unexpected" : "rejected");
+            co_await std::move(*writer).finish();
+        });
+        routes.post("/drain", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+            const auto drained = co_await c.discard_body_or_close();
+            co_return c.text(drained ? "drained" : "unexpected");
+        });
+    });
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    const auto pipeline = [&io, &server](std::string path) {
+        return ruvia::test::exchange(io, server.endpoint(), "POST /" + path +
+                " HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody"
+                "POST /body HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc");
+    };
+    for (const std::string_view route : {"buffered", "stream", "committed"}) {
+        const auto response = pipeline(std::string(route));
+        EXPECT_TRUE(response.starts_with("HTTP/1.1 200 ")) << response;
+        EXPECT_NE(response.find("rejected"), std::string::npos) << response;
+        EXPECT_EQ(response.find("HTTP/1.1 ", 1), std::string::npos) << response;
+        if (route != "committed") {
+            EXPECT_NE(response.find("Connection: close\r\n"), std::string::npos) << response;
+        }
+    }
+    const auto reused = pipeline("drain");
+    EXPECT_NE(reused.find("drainedHTTP/1.1 200 "), std::string::npos) << reused;
+    EXPECT_TRUE(reused.ends_with("\r\n\r\n3")) << reused;
+    server.finish();
+}
 
 TEST(Ruvia, http1_known_length_body_grows_to_its_declared_length_within_budget) {
     decltype(auto) io = ruvia::test::new_test_io_context();

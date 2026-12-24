@@ -275,7 +275,7 @@ task<tl::expected<void, http_client_failure>> http_client_pool::refresh_dns(std:
         dns_resolver resolver(self->worker_);
         const linked_operation_options linked(options, host_stop, self->dns_stop_.token());
         const stop_token& cancellation = linked.options().stop_token_;
-        const operation_deadline timeout(options.timeout_.has_value() ? options.timeout_ : std::optional{self->config_.connect_timeout_});
+        const operation_deadline timeout(options.timeout_.has_value() ? options.timeout_ : self->config_.connect_timeout_);
         const auto revision = self->dns_revision_;
         auto result = co_await await_dns_resolve(resolver.resolve(self->config_.dial_host_, port_number(self->config_.dial_port_), timeout, {.mode_ = dns_resolve_mode::refresh}, cancellation));
         if (cancellation.stop_requested()) {

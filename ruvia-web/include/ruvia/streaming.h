@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -115,6 +116,11 @@ public:
     [[nodiscard]] task<void> writev(std::vector<outbound_bytes> chunks, operation_options operation = {}) &;
     // 移入可读窗口，成功后清空并返还原缓冲区（保留容量），无悬空借用。
     [[nodiscard]] task<http_io_buffer> write_reusable(http_io_buffer buffer, operation_options operation = {}) &;
+#if defined(__linux__)
+    // The caller retains fd through completion. A short result advances the
+    // range; zero requires a buffered write from the same offset.
+    [[nodiscard]] task<std::size_t> write_file_some(int fd, std::uint64_t offset, std::size_t length, operation_options operation = {}) &;
+#endif
     // 等待当前协议允许继续生产正文，返回建议块长，不预占后续写入额度。
     // 声明的 Content-Length 用尽时返回 0，此时只能结束响应。
     [[nodiscard]] task<std::size_t> wait_writable(operation_options operation = {}) &;
@@ -139,6 +145,8 @@ private:
 class sse_writer final {
 public:
     [[nodiscard]] task<void> write(const sse_message& message, operation_options operation = {}) &;
+    // Writes an SSE comment (": ...\n\n"), commonly used for keep-alive heartbeats.
+    [[nodiscard]] task<void> write_comment(borrowed_text comment = {}, operation_options operation = {}) &;
     [[nodiscard]] task<sleep_status> sleep(timeout_duration duration, stop_token stop = {}) &;
     [[nodiscard]] bool aborted() const noexcept;
     [[nodiscard]] task<void> finish(argument_list<http_header_view> trailers = {}, operation_options operation = {}) &&;

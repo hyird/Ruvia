@@ -538,4 +538,68 @@ std::string format_sse_message(const sse_message& message) {
     return frame;
 }
 
+void append_sse_comment(std::string& output, borrowed_text comment) {
+    const auto view = comment.view();
+    const auto comment_size = validate_sse_field(view, sse_field::data);
+    std::size_t total_size = 1U;  // trailing blank line
+    if (comment_size.content_bytes_ > output.max_size() - total_size) {
+        throw std::length_error("SSE comment exceeds string capacity");
+    }
+    total_size += comment_size.content_bytes_;
+    // Each line contributes ": " (or ":" for empty comment) + "\n" (at most 3 bytes).
+    if (comment_size.lines_ > (output.max_size() - total_size) / 3U) {
+        throw std::length_error("SSE comment exceeds string capacity");
+    }
+    total_size += comment_size.lines_ * 3U;
+    if (total_size > output.max_size() - output.size()) {
+        throw std::length_error("SSE comment exceeds string capacity");
+    }
+
+    const detail::http_append_text_source source(view, output);
+    const auto original_size = output.size();
+    if (original_size == 0) {
+        output.reserve(total_size);
+    } else {
+        detail::reserve_geometric(output, original_size + total_size);
+    }
+    try {
+        std::size_t begin = 0;
+        auto newline = comment_size.first_break_;
+        for (std::size_t line = 1; line < comment_size.lines_; ++line) {
+            const auto bytes = source.prefix(output);
+            while (bytes[newline] != '\r' && bytes[newline] != '\n') {
+                ++newline;
+            }
+            auto next = newline + 1;
+            if (bytes[newline] == '\r' && next < bytes.size() && bytes[next] == '\n') {
+                ++next;
+            }
+            output.push_back(':');
+            if (newline > begin) {
+                output.push_back(' ');
+                source.append(output, begin, newline - begin);
+            }
+            output.push_back('\n');
+            begin = next;
+            newline = next;
+        }
+        output.push_back(':');
+        const auto bytes = source.prefix(output);
+        if (bytes.size() > begin) {
+            output.push_back(' ');
+            source.append(output, begin);
+        }
+        output.append("\n\n");
+    } catch (...) {
+        output.resize(original_size);
+        throw;
+    }
+}
+
+std::string format_sse_comment(borrowed_text comment) {
+    std::string frame;
+    append_sse_comment(frame, comment);
+    return frame;
+}
+
 }  // namespace ruvia

@@ -57,19 +57,6 @@ struct owned_endpoint final {
     }
 };
 
-struct socket_owner final {
-    native_socket socket_;
-    explicit socket_owner(native_socket socket) noexcept :
-        socket_(socket) {}
-    socket_owner(socket_owner&& other) noexcept :
-        socket_(std::exchange(other.socket_, invalid_native_socket)) {}
-    socket_owner(const socket_owner&) = delete;
-    socket_owner& operator=(const socket_owner&) = delete;
-    ~socket_owner() {
-        close_native_socket(socket_);
-    }
-};
-
 struct owned_adopt_options final {
     std::vector<std::byte> prefix_{};
     std::optional<ip_endpoint> remote_;

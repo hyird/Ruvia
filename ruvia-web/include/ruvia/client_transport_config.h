@@ -17,6 +17,12 @@ enum class client_tls_mode : std::uint8_t {
     verify_identity,
     // Plaintext.
     disabled,
+    // Encrypts the connection with TLS (preserving SNI, ALPN, minimum version,
+    // outgoing record limit, and optional client certificate) without verifying
+    // the server certificate chain or peer identity. Intended only for
+    // explicitly opted-in endpoints (such as self-signed webhooks); native
+    // database drivers reject this mode.
+    insecure_skip_verify,
 };
 
 // The shared client TLS shape. Construction only validates and owns inputs;

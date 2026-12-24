@@ -67,7 +67,7 @@ public:
     ~http3_client_connection();
     http3_client_connection(const http3_client_connection&) = delete;
     http3_client_connection& operator=(const http3_client_connection&) = delete;
-    [[nodiscard]] task<bool> execute(const http_client_request_storage& request, bool fallback, std::string_view alt_used, const client_exchange_deadline_tracker& initial_deadlines, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& response);
+    [[nodiscard]] task<bool> execute(const http_client_request_storage& request, bool fallback, std::string_view alt_used, client_exchange_deadline_tracker& deadlines, stop_token stop, http_client_response_state& response);
     void close() noexcept;
     void retire_addresses() noexcept;
     [[nodiscard]] std::uint64_t connection_id() const noexcept;
@@ -109,7 +109,7 @@ private:
     class session;
     class address_race;
     static void evict_idle_callback(void* owner) noexcept;
-    [[nodiscard]] task<void> select_endpoint(bool allow_early, const client_exchange_deadline_tracker& deadlines, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& response);
+    [[nodiscard]] task<void> select_endpoint(bool allow_early, client_exchange_deadline_tracker& deadlines, stop_token stop, http_client_response_state& response);
 
     http_client_pool& pool_;
     http3_client_tls& tls_;

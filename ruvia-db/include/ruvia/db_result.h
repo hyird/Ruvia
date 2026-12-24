@@ -10,6 +10,7 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
@@ -829,6 +830,14 @@ private:
     std::uint32_t index_{0};
 };
 
+// A fallback view can outlive get_or just as a view into the row can.
+// Accept stable owners and actual borrowed values, not temporary containers.
+template <typename target_type, typename source_type>
+concept db_row_fallback = std::constructible_from<target_type, source_type&&> &&
+    ((!std::same_as<std::remove_cv_t<target_type>, std::string_view> && !std::same_as<std::remove_cv_t<target_type>, byte_view>) ||
+        std::is_lvalue_reference_v<source_type> || std::ranges::borrowed_range<source_type> ||
+        std::is_pointer_v<source_type> || std::same_as<std::remove_cv_t<source_type>, borrowed_text> || std::same_as<std::remove_cv_t<source_type>, borrowed_bytes>);
+
 }  // namespace detail
 
 class db_row final {
@@ -849,6 +858,42 @@ public:
     }
     [[nodiscard]] db_field at(std::string_view column) const;
     [[nodiscard]] db_field_lookup find(std::string_view column) const noexcept;
+    // Returns std::nullopt when out of range or NULL; throws conversion_error on type mismatch.
+    template <typename t_type>
+    [[nodiscard]] std::optional<t_type> try_get(std::size_t index) const {
+        if (index >= size()) {
+            return std::nullopt;
+        }
+        return (*this)[index].template as<t_type>();
+    }
+    // Returns std::nullopt when absent or NULL; throws std::invalid_argument on duplicate column or conversion_error on type mismatch.
+    template <typename t_type>
+    [[nodiscard]] std::optional<t_type> try_get(std::string_view column) const {
+        const auto lookup = find(column);
+        if (lookup.status_ == unique_lookup_status::absent) {
+            return std::nullopt;
+        }
+        if (lookup.status_ == unique_lookup_status::repeated) {
+            throw std::invalid_argument("database result column name is ambiguous");
+        }
+        return lookup.value_.template as<t_type>();
+    }
+    template <typename t_type, typename fallback_type>
+        requires detail::db_row_fallback<t_type, fallback_type>
+    [[nodiscard]] t_type get_or(std::size_t index, fallback_type&& fallback) const {
+        if (auto value = try_get<t_type>(index)) {
+            return std::move(*value);
+        }
+        return t_type(std::forward<fallback_type>(fallback));
+    }
+    template <typename t_type, typename fallback_type>
+        requires detail::db_row_fallback<t_type, fallback_type>
+    [[nodiscard]] t_type get_or(std::string_view column, fallback_type&& fallback) const {
+        if (auto value = try_get<t_type>(column)) {
+            return std::move(*value);
+        }
+        return t_type(std::forward<fallback_type>(fallback));
+    }
     [[nodiscard]] std::span<const std::string> column_names() const noexcept;
     [[nodiscard]] const_iterator begin() const noexcept {
         return const_iterator(storage_, row_index_, 0);

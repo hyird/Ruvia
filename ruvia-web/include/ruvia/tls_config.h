@@ -87,21 +87,43 @@ struct tls_certificate_selection final {
     [[nodiscard]] bool offers_signature_algorithm(std::uint16_t algorithm) const noexcept;
 };
 
-// nullopt rejects the handshake. Exceptions and IDs absent from the snapshot
-// also fail closed, including on resumed handshakes. Calls may run concurrently
-// on different workers; the callable must synchronize its own mutable state.
-using tls_certificate_selector = move_only_function<std::optional<tls_certificate_id>(const tls_certificate_selection&) const>;
-
-// The live certificate library referenced by tls_stored_identity and
-// tls_selected_identities; the class is defined in "tls_certificate_store.h".
-class tls_certificate_store;
-
 // TLS wire ProtocolVersion values. TLS 1.0 and 1.1 are not offered (RFC 8996
 // §2-3, RFC 9325 §3.1.1).
 enum class tls_version : std::uint16_t {
     tls_1_2 = 0x0303,
     tls_1_3 = 0x0304,
 };
+
+// Outcome of one dynamic certificate selection: the certificate ID plus
+// optional per-connection TLS policy overrides applied before handshake
+// completion. Implicitly constructible from tls_certificate_id so selectors
+// that only choose an identity need not name the struct.
+struct tls_certificate_selection_result final {
+    tls_certificate_id certificate_id_{0};
+    // Optional per-connection minimum TLS version override (TCP TLS only;
+    // QUIC always requires TLS 1.3).
+    std::optional<tls_version> minimum_version_{};
+    // Optional per-connection HTTP/2 ALPN override on TCP TLS listeners:
+    // false disables offering "h2" during ALPN selection for this handshake.
+    std::optional<bool> allow_http2_{};
+
+    constexpr tls_certificate_selection_result() noexcept = default;
+    constexpr tls_certificate_selection_result(tls_certificate_id id) noexcept :
+        certificate_id_(id) {}
+    constexpr tls_certificate_selection_result(tls_certificate_id id, std::optional<tls_version> minimum_version, std::optional<bool> allow_http2 = std::nullopt) noexcept :
+        certificate_id_(id),
+        minimum_version_(minimum_version),
+        allow_http2_(allow_http2) {}
+};
+
+// nullopt rejects the handshake. Exceptions and IDs absent from the snapshot
+// also fail closed, including on resumed handshakes. Calls may run concurrently
+// on different workers; the callable must synchronize its own mutable state.
+using tls_certificate_selector = move_only_function<std::optional<tls_certificate_selection_result>(const tls_certificate_selection&) const>;
+
+// The live certificate library referenced by tls_stored_identity and
+// tls_selected_identities; the class is defined in "tls_certificate_store.h".
+class tls_certificate_store;
 
 enum class tls_client_certificate_requirement : std::uint8_t {
     optional,

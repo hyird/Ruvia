@@ -5,9 +5,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <string_view>
 
 #include "ruvia/binary_text_encoding.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/url_encoding.h"
 #include "ruvia/utf8.h"
 
@@ -430,6 +432,45 @@ std::optional<http_url_view> parse_http_url(borrowed_text input, http_url_parse_
 
 std::optional<http_url_view> parse_http_url(borrowed_text input, http_authority_policy policy) noexcept {
     return parse_http_url(input, http_url_parse_options{.authority_policy_ = policy});
+}
+
+std::optional<std::string> normalize_http_url(std::string_view value, http_url_normalize_options options, http_url_parse_options parse_options) {
+    const auto parsed = parse_http_url(value, parse_options);
+    if (!parsed) {
+        return std::nullopt;
+    }
+    const auto scheme = http_ascii_lowercase(parsed->scheme());
+    const std::uint16_t default_port = (scheme == "https" || scheme == "wss") ? 443U : 80U;
+
+    auto host = http_ascii_lowercase(parsed->authority().host());
+    if (options.strip_trailing_host_dot_ && !host.empty() && host.back() == '.' && host.front() != '[') {
+        host.pop_back();
+        if (host.empty()) {
+            return std::nullopt;
+        }
+    }
+
+    std::string result;
+    result.reserve(value.size() + 2U);
+    result.append(scheme);
+    result.append("://");
+    result.append(host);
+    if (const auto port = parsed->authority().port(); port.has_value() && (!options.strip_default_port_ || port->value() != default_port)) {
+        result.push_back(':');
+        append_decimal(result, port->value());
+    }
+    result.append(parsed->path());
+    if (const auto query = parsed->query()) {
+        result.push_back('?');
+        result.append(*query);
+    }
+    if (options.preserve_fragment_) {
+        if (const auto fragment = parsed->fragment()) {
+            result.push_back('#');
+            result.append(*fragment);
+        }
+    }
+    return result;
 }
 
 }  // namespace ruvia

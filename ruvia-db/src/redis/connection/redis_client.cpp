@@ -28,7 +28,7 @@ redis_config_storage::redis_config_storage(const redis_config& config) :
     tls_(config.tls_),
     database_(config.database_),
     pool_size_per_worker_(config.pool_size_per_worker_.value()),
-    blocking_pool_size_per_worker_(config.blocking_pool_size_per_worker_.value()),
+    blocking_pool_size_per_worker_(config.blocking_pool_size_per_worker_),
     connect_timeout_(config.connect_timeout_),
     command_timeout_(config.command_timeout_),
     acquire_timeout_(config.acquire_timeout_),
@@ -39,6 +39,9 @@ redis_config_storage::redis_config_storage(const redis_config& config) :
     protocol_version_(config.protocol_version_) {
     validate_client_origin_host(config.host_, "redis host must not be empty", "redis host is invalid");
     ensure_non_zero_port(port_.value(), "redis port must not be zero");
+    if (tls_.mode_ == client_tls_mode::insecure_skip_verify) {
+        throw std::invalid_argument("redis TLS requires server identity verification");
+    }
     ensure_positive_optional_durations("configured redis timeouts must be greater than zero", connect_timeout_, command_timeout_, acquire_timeout_);
     validate_client_tcp_config(tcp_);
     ensure_positive_optional_duration(subscription_ping_interval_, "redis subscription ping interval must be greater than zero");
@@ -164,10 +167,20 @@ redis_client_runtime::redis_client_runtime(asio::io_context& io_context, const w
     worker_(worker_value),
     tls_context_(asio::ssl::context::tls_client),
     general_(io_context, config_, tls_context_, config_.command_timeout_, config_.pool_size_per_worker_, worker_, true),
+    subscriptions_(io_context, tls_context_, config_, worker_) {
     // Blocking waits have their own deadlines; ordinary command timeouts
     // must not interrupt a finite long wait or an explicitly cancelled wait.
-    blocking_(io_context, config_, tls_context_, std::nullopt, config_.blocking_pool_size_per_worker_, worker_, false),
-    subscriptions_(io_context, tls_context_, config_, worker_) {}
+    if (config_.blocking_pool_size_per_worker_ > 0) {
+        blocking_.emplace(io_context, config_, tls_context_, std::nullopt, config_.blocking_pool_size_per_worker_, worker_, false);
+    }
+}
+
+redis_pool& redis_client_runtime::blocking() {
+    if (!blocking_.has_value()) {
+        throw redis_error(backend_error_code::not_configured, "redis blocking pool is disabled (blocking_pool_size_per_worker_ == 0)");
+    }
+    return *blocking_;
+}
 
 redis_client_runtime::~redis_client_runtime() = default;
 
@@ -214,13 +227,17 @@ task<void> redis_client_runtime::connect(operation_options options) {
 void redis_client_runtime::close_now() noexcept {
     preparation_stop_.request_stop();
     general_.close_now();
-    blocking_.close_now();
+    if (blocking_.has_value()) {
+        blocking_->close_now();
+    }
     subscriptions_.close_now();
 }
 
 task<void> redis_client_runtime::join() {
     co_await general_.join();
-    co_await blocking_.join();
+    if (blocking_.has_value()) {
+        co_await blocking_->join();
+    }
     co_await subscriptions_.join();
 }
 

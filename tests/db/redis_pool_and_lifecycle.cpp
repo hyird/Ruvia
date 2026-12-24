@@ -247,6 +247,7 @@ TEST(Ruvia, redis_client_config_validation) {
     decltype(auto) io = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment worker(io);
     EXPECT_THROW((void)ruvia::redis_client(worker.loop(), {.port_ = 0}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::redis_client(worker.loop(), {.tls_ = {.mode_ = ruvia::client_tls_mode::insecure_skip_verify}}), std::invalid_argument);
     for (const auto field : {&ruvia::redis_config::connect_timeout_, &ruvia::redis_config::command_timeout_, &ruvia::redis_config::acquire_timeout_, &ruvia::redis_config::subscription_ping_interval_}) {
         ruvia::redis_config cfg{.tls_ = {.mode_ = ruvia::client_tls_mode::disabled}};
         for (const auto invalid : {0ms, -1ms}) {

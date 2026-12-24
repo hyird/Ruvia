@@ -12,6 +12,7 @@
 
 #include <asio/ip/tcp.hpp>
 
+#include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/worker_ref.h"
@@ -197,6 +198,10 @@ public:
         // operation (the next slice of a file body): renews the stall clock
         // and restarts write_completion_timeout's.
         void begin_next_write() noexcept;
+        // The same absolute limit the scanner enforces, for offloaded work
+        // which closing the transport alone cannot wake.
+        [[nodiscard]] operation_deadline write_deadline() const noexcept;
+        void expire_write() noexcept;
         // Not for long_lived: an upgrade enters that phase via enter_long_lived().
         // Ends a request-head read started by read_request_head().
         void set_phase(phase next_phase) noexcept;
@@ -284,6 +289,7 @@ public:
         [[nodiscard]] bool write_pending() const noexcept {
             return phase_ == phase::writing || write_scopes_ != 0;
         }
+        [[nodiscard]] std::optional<std::int64_t> write_deadline_ms() const noexcept;
         [[nodiscard]] bool has_drain_check() const noexcept;
         void notify_drain() noexcept;
         void remove_periodic_check(periodic_check_registration& registration) noexcept;

@@ -58,9 +58,7 @@ public:
     [[nodiscard]] redis_pool& general() noexcept {
         return general_;
     }
-    [[nodiscard]] redis_pool& blocking() noexcept {
-        return blocking_;
-    }
+    [[nodiscard]] redis_pool& blocking();
     [[nodiscard]] redis_subscription_set& subscriptions() noexcept {
         return subscriptions_;
     }
@@ -72,7 +70,7 @@ private:
     // pools and every subscription; configured only when TLS is enabled.
     asio::ssl::context tls_context_;
     redis_pool general_;
-    redis_pool blocking_;
+    std::optional<redis_pool> blocking_;
     redis_subscription_set subscriptions_;
     stop_source preparation_stop_;
 };

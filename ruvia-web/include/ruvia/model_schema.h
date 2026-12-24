@@ -1848,9 +1848,48 @@ template <typename t_type>
 
 }  // namespace detail
 
+namespace detail::model {
+
+template <typename t_type>
+struct default_constant_provider final {
+    t_type value_;
+
+    [[nodiscard]] constexpr t_type operator()() const noexcept {
+        return value_;
+    }
+};
+
+template <std::size_t n>
+struct default_text_provider final {
+    fixed_string<n> value_;
+
+    [[nodiscard]] constexpr std::string_view operator()() const noexcept {
+        return value_.view();
+    }
+};
+
+template <typename t_type>
+[[nodiscard]] consteval auto make_constant_default_provider(t_type value) noexcept {
+    return default_constant_provider<t_type>{value};
+}
+
+template <std::size_t n>
+[[nodiscard]] consteval auto make_constant_default_provider(const char (&text)[n]) noexcept {
+    return default_text_provider<n>{fixed_string<n>(text)};
+}
+
+}  // namespace detail::model
+
 }  // namespace ruvia
 
 // Field options & codecs.
+// External-linkage constant default/initial providers (no anonymous closure
+// type, avoiding cross-TU ODR/subobject-linkage issues in headers). Supports
+// scalars, enums, nullptr, and string literals.
+#define RUVIA_DEFAULT_VALUE(value) \
+    ::ruvia::field_default<::ruvia::detail::model::make_constant_default_provider(value)>
+#define RUVIA_INITIAL_VALUE(value) \
+    ::ruvia::field_initial<::ruvia::detail::model::make_constant_default_provider(value)>
 #define RUVIA_DEFAULT(value)      \
     ::ruvia::field_default<[]() { \
         return value;             \
@@ -1885,3 +1924,12 @@ template <typename t_type>
 
 #define RUVIA_MODEL(t_type, ...) \
     struct t_type final : ::ruvia::model_base<t_type __VA_OPT__(, ) __VA_ARGS__> {}
+
+// Declares a class-template RUVIA_MODEL. Example:
+//   template <typename T>
+//   RUVIA_TEMPLATE_MODEL(api_response, api_response<T>,
+//       RUVIA_REQUIRED_FIELD(code, std::int32_t),
+//       RUVIA_OPTIONAL_FIELD(data, T)
+//   );
+#define RUVIA_TEMPLATE_MODEL(name, self_type, ...) \
+    struct name final : ::ruvia::model_base<self_type __VA_OPT__(, ) __VA_ARGS__> {}

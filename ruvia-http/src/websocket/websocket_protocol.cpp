@@ -131,7 +131,7 @@ public:
     impl_type(http_io_buffer* input, const websocket_protocol_options& options) :
         input_(input != nullptr ? *input : owned_input_),
         max_buffered_input_bytes_(options.max_buffered_input_bytes_),
-        message_limit_(options.message_limit_),
+        message_limit_(options.send_message_limit_.maximum().has_value() ? options.send_message_limit_ : options.message_limit_),
         receive_message_limit_(options.receive_message_limit_.read_ceiling() < options.message_limit_.read_ceiling() ? options.receive_message_limit_ : options.message_limit_),
         receive_storage_(options.receive_storage_),
         mask_key_generator_(options.mask_key_generator_),

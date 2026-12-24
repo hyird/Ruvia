@@ -348,6 +348,11 @@ int local_address_index() noexcept {
     return index;
 }
 
+int http2_disabled_index() noexcept {
+    static const int index = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
+    return index;
+}
+
 bool select_handshake_certificate(SSL* ssl, http_server_session_config& session, std::string_view server_name, int* alert) noexcept;
 
 // OpenSSL reports each inbound handshake message once it is reassembled and
@@ -378,42 +383,31 @@ void observe_quic_messages(int writing, int, int content_type, const void* bytes
     deliver_client_hello(writing, content_type, bytes, size, ssl);
 }
 
-// Every HTTP version this server speaks over TLS on TCP, in preference order;
-// RFC 7301 §3.2 reserves the alert for offers naming none of them.
-int select_tcp_alpn_protocol(SSL*, const unsigned char** out, unsigned char* out_length, const unsigned char* in, unsigned int in_length, void*) noexcept {
-    static constexpr unsigned char protocols[] = {
+// Both HTTP and raw TLS listeners use server preference. The selector can
+// remove h2 for this handshake without changing the listener's protocol list.
+int select_tcp_alpn_protocol(SSL* ssl, const unsigned char** out, unsigned char* out_length, const unsigned char* in, unsigned int in_length, void* argument) noexcept {
+    static constexpr std::string_view http_protocols =
 #if defined(RUVIA_ENABLE_HTTP2)
-        2,
-        'h',
-        '2',
+        "\x02h2"
 #endif
-        8,
-        'h',
-        't',
-        't',
-        'p',
-        '/',
-        '1',
-        '.',
-        '1',
-        8,
-        'h',
-        't',
-        't',
-        'p',
-        '/',
-        '1',
-        '.',
-        '0',
-    };
-    return select_server_alpn(protocols, out, out_length, in, in_length);
-}
-
-// A connection-dispatch listener offers its own protocols (tls_config::alpn_),
-// still in server preference and failing an offer that names none of them.
-int select_connection_alpn_protocol(SSL*, const unsigned char** out, unsigned char* out_length, const unsigned char* in, unsigned int in_length, void* argument) noexcept {
-    const auto& protocols = *static_cast<const std::string*>(argument);
-    return select_server_alpn({reinterpret_cast<const unsigned char*>(protocols.data()), protocols.size()}, out, out_length, in, in_length);
+        "\x08http/1.1\x08http/1.0";
+    const auto protocols = argument ? std::string_view(*static_cast<const std::string*>(argument)) : http_protocols;
+    const auto wire = std::span(reinterpret_cast<const unsigned char*>(protocols.data()), protocols.size());
+    if (SSL_get_ex_data(ssl, http2_disabled_index()) == nullptr) {
+        return select_server_alpn(wire, out, out_length, in, in_length);
+    }
+    // Names are opaque: skip whole length-prefixed entries, including repeated
+    // h2 entries, and keep the selected bytes in the original stable buffer.
+    std::size_t offset = 0;
+    int result = SSL_TLSEXT_ERR_ALERT_FATAL;
+    const bool valid = for_each_tls_alpn(std::as_bytes(wire), [&](std::string_view protocol) {
+        const auto size = protocol.size() + 1;
+        if (result != SSL_TLSEXT_ERR_OK && protocol != "h2") {
+            result = select_server_alpn(wire.subspan(offset, size), out, out_length, in, in_length);
+        }
+        offset += size;
+    });
+    return valid ? result : SSL_TLSEXT_ERR_ALERT_FATAL;
 }
 
 // RFC 6066 §3: a session never resumes under a server_name other than the one
@@ -577,7 +571,10 @@ bool select_handshake_certificate(SSL* ssl, http_server_session_config& session,
             // Capture before calling user code: even a concurrent replacement
             // or a mutation made inside the callback cannot change this choice.
             const auto snapshot = tls_certificate_store_access::snapshot(*identities.certificate_store_);
-            std::optional<tls_certificate_id> selected = identities.default_certificate_;
+            std::optional<tls_certificate_selection_result> selected;
+            if (identities.default_certificate_ != 0) {
+                selected.emplace(identities.default_certificate_);
+            }
             if (identities.select_certificate_) {
                 const auto* binding = static_cast<const tls_client_hello_observation*>(SSL_get_ex_data(ssl, client_hello_observation_index()));
                 if (!binding || binding->fields_.endpoints_.connection_id() == 0 || local == nullptr) {
@@ -597,9 +594,25 @@ bool select_handshake_certificate(SSL* ssl, http_server_session_config& session,
                 const auto& endpoints = binding->fields_.endpoints_;
                 const tls_certificate_selection input{.connection_id_ = endpoints.connection_id(), .remote_address_ = endpoints.remote().address(), .remote_port_ = endpoints.remote().port(), .server_name_ = server_name, .local_address_ = local ? std::optional(to_ip_address(*local)) : std::nullopt, .local_port_ = endpoints.local().port(), .carrier_ = binding->fields_.carrier_, .legacy_version_ = static_cast<std::uint16_t>(SSL_client_hello_get0_legacy_version(ssl)), .cipher_suites_ = cipher_suites.span(), .signature_algorithms_ = signature_algorithms.span(), .supported_versions_ = supported_versions.span(), .supported_groups_ = supported_groups.span(), .alpn_ = alpn.span()};
                 selected = (*identities.select_certificate_)(input);
+                if (selected && binding->fields_.carrier_ == connection_carrier::tcp) {
+                    if (selected->minimum_version_.has_value()) {
+                        const auto minimum = *selected->minimum_version_;
+                        if ((minimum != tls_version::tls_1_2 && minimum != tls_version::tls_1_3) || SSL_set_min_proto_version(ssl, static_cast<int>(minimum)) != 1) {
+                            *alert = SSL_AD_INTERNAL_ERROR;
+                            return false;
+                        }
+                    }
+                    if (selected->allow_http2_ == false) {
+                        const int index = http2_disabled_index();
+                        if (index < 0 || SSL_set_ex_data(ssl, index, ssl) != 1) {
+                            *alert = SSL_AD_INTERNAL_ERROR;
+                            return false;
+                        }
+                    }
+                }
             }
             if (selected) {
-                if (const auto* cert = snapshot->find(*selected); cert != nullptr && cert->present(*ssl)) {
+                if (const auto* cert = snapshot->find(selected->certificate_id_); cert != nullptr && cert->present(*ssl)) {
                     return true;
                 }
             }
@@ -633,11 +646,7 @@ void configure_family(http_server_session_config& session, tls_context_family fa
     } else {
         context_value.set_options(asio::ssl::context::default_workarounds | asio::ssl::context::no_sslv2 | asio::ssl::context::no_sslv3 | asio::ssl::context::no_tlsv1 | asio::ssl::context::single_dh_use);
         apply_tls_protocol_policy(*native, tls->max_outgoing_records_);
-        if (session.connection_.has_value()) {
-            SSL_CTX_set_alpn_select_cb(native, select_connection_alpn_protocol, &session.connection_->alpn_);
-        } else {
-            SSL_CTX_set_alpn_select_cb(native, select_tcp_alpn_protocol, nullptr);
-        }
+        SSL_CTX_set_alpn_select_cb(native, select_tcp_alpn_protocol, session.connection_ ? &session.connection_->alpn_ : nullptr);
     }
     if (observe_client_hello) {
         SSL_CTX_set_msg_callback(native, quic ? observe_quic_messages : observe_tcp_messages);

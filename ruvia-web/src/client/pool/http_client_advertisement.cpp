@@ -205,7 +205,7 @@ void http_client_advertisement_queue::retire() noexcept {
 
 #ifdef RUVIA_ENABLE_HTTP3
 bool client_advertisement_inbox::can_observe_alt_svc(const http_client_config_storage& config, const http_client_route& route) const noexcept {
-    return config.scheme_ == http_scheme::https && (config.versions_.http3_ || route.versions_.http3_) && (route.versions_.http1_ || route.versions_.http2_);
+    return authenticated_https(config.scheme_, config.tls_.mode_) && (config.versions_.http3_ || route.versions_.http3_) && (route.versions_.http1_ || route.versions_.http2_);
 }
 #endif
 

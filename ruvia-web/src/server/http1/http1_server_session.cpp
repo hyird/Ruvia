@@ -201,8 +201,7 @@ template <typename concrete_stream_type>
     const auto request_stop_token = request_stop.token();
     d.base_route_services_.io().bind_stop_token(request_stop_token, peer_stop);
     http_response_head_buffer refusal_head;
-    const auto refusal_plan = plan_http1_response_stream(d.parsed_, http1_close_policy::close_after_response, http1_request_body_consumption::complete);
-    response_stream_sink refusal_sink(d.stream_, *d.options_.codecs_, refusal_head, d.scanner_entry_, d.base_route_services_.worker(), tail.cors(d.options_), refusal_plan, refusal_plan, body_state.reader(), *tail.coding_policy().selection(), d.options_.compression(), peer_stop, d.request_pipelined_, tail.send_tracker());
+    response_stream_sink refusal_sink(d, refusal_head, body_state.reader(), peer_stop, d.parsed_.connection_plan().require_close(), http1_request_body_consumption::complete);
     auto refusal_writer = make_response_stream_channel(refusal_sink, tail, d.options_, d.routes_);
     if (is_request_stream_tunnel_route(resolved.route())) {
         d.base_route_services_.bind_response_stream(refusal_writer);
@@ -555,7 +554,7 @@ void defer_held_http1_response(http_response_tail& tail, const access_log_sink& 
             const bool next_request_buffered = connection_plan.close_policy() == http1_close_policy::allow_reuse && compaction != nullptr && compaction->consumed_bytes() < work_set.read_buffer_.pending().size() && http_server_worker_running(worker_state);
             head_failure.exception_ = try_start_buffered_response_write(response_head, response, *planned_response, next_request_buffered, started_write, !plain_tcp);
             if (!head_failure && file_response) {
-                file_body.emplace(response, session.file_output_, !plain_tcp, tail.send_tracker());
+                file_body.emplace(response, session.file_output_, stream, tail.send_tracker());
                 if (!(co_await file_body->start(*planned_response))) {
                     const auto& file_failure = *file_body->failure();
                     options.connection_failure_.invoke(session.remote_address_, file_failure.fault());
@@ -884,6 +883,7 @@ task<std::optional<http_connection_close>> worker_connections::serve_requests(ht
         context_request_transport request_transport{
             .channels_ = {.interim_output_ = &interim_sink.output()},
         };
+        request_sequence.bind_close_policy(request_transport);
         request_services.io().bind_request_transport(request_transport);
         auto body_limit = protocol_byte_limit::unlimited();
         std::optional<http1_session_request_completion> request_completion;

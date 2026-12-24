@@ -5,6 +5,7 @@
 #include <cstdint>
 
 #include "ruvia/lifetimebound.h"
+#include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
 
 namespace ruvia {
@@ -62,6 +63,12 @@ public:
     // Creation and starting the wait both require the bound worker.
     [[nodiscard]] wait_operation wait() & RUVIA_LIFETIMEBOUND;
     wait_operation wait() && = delete;
+
+    // Coroutine adapter for wait(), suitable for task_group, when_all or as_awaitable.
+    [[nodiscard]] task<void> wait_task() & RUVIA_LIFETIMEBOUND {
+        co_await wait();
+    }
+    task<void> wait_task() && = delete;
 
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND {
         return worker_;

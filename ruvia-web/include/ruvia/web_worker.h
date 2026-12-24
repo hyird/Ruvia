@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <type_traits>
 #include <utility>
 
@@ -12,8 +13,10 @@
 #include "ruvia/delivery_result.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/move_only_function.h"
+#include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
+#include "ruvia/task_combinators.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_services.h"
 
@@ -27,7 +30,7 @@ namespace detail {
 class web_worker_dispatch;
 }  // namespace detail
 
-// A job posted with web_worker_ref::post() or post_wait(): its worker, the
+// A job posted with web_worker_ref::post(), submit() or call(): its worker, the
 // worker's stop token and, through worker_services_access, the worker's
 // resources. Executors and clients bind to this job's own operation lifetime
 // and carry no request I/O metrics.
@@ -103,6 +106,19 @@ public:
     [[nodiscard]] web_worker_submit_result submit(fn_type&& fn) const {
         const auto worker = *this;
         return worker.submit_task(move_only_function<task<void>(web_worker_context&)>(std::forward<fn_type>(fn)));
+    }
+
+    // Cold RPC bound to the calling worker. The target owns the callback and
+    // its job context even if the caller stops waiting after admission.
+    template <typename fn_type>
+        requires std::invocable<std::decay_t<fn_type>&, web_worker_context&> && detail::remote_task_traits<std::invoke_result_t<std::decay_t<fn_type>&, web_worker_context&>>::is_task
+    [[nodiscard]] auto call(fn_type&& fn, operation_options operation = {}) const -> std::invoke_result_t<std::decay_t<fn_type>&, web_worker_context&> {
+        using result_type = typename std::invoke_result_t<std::decay_t<fn_type>&, web_worker_context&>::value_type;
+        return detail::dispatch_worker_call<result_type>(std::nullopt, std::move(operation), [target = *this, fn = std::forward<fn_type>(fn)](auto reply, operation_options bounds) mutable {
+            return target.post([fn = std::move(fn), reply = std::move(reply), bounds = std::move(bounds)](web_worker_context& context) mutable {
+                return detail::run_remote_target_task<result_type>(std::move(fn), std::move(reply), std::move(bounds), context);
+            }).status();
+        });
     }
 
 private:

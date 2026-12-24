@@ -141,8 +141,6 @@ private:
     friend class db_executor;
     friend class db_command_set<db_transaction>;
     friend class db_transaction_operations;
-    template <typename driver_type>
-    friend class detail::db_pool;
 
     using state_type = detail::db_transaction_state;
 
@@ -162,7 +160,7 @@ private:
         state_type* state_;
     };
 
-    db_transaction(detail::db_pool_ref_type client, std::size_t slot, operation_options options, detail::db_query_cache_state* cache, db_statement_policy default_policy = db_statement_policy::cached);
+    db_transaction(std::shared_ptr<state_type> state, db_statement_policy policy) noexcept;
     [[nodiscard]] state_type& state() const;
     [[nodiscard]] savepoint_guard prepare_savepoint(std::string_view name);
     static task<void> execute_in_savepoint(
@@ -180,7 +178,6 @@ private:
         }
     }
     void reset() noexcept;
-    void bind_capability_scope(capability_scope& scope, request_io_metrics* io_metrics, std::unique_ptr<const linked_operation_options> request_link, stop_token request_stop);
 
     // Only the owner keeps this state alive. Views and queued batches hold weak references.
     std::shared_ptr<state_type> state_;

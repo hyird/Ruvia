@@ -77,18 +77,30 @@ enum class url_decode_mode : std::uint8_t { percent,
     return (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || byte == '-' || byte == '.' || byte == '_' || byte == '~';
 }
 
-// Appends the canonical uppercase pct-encoded triplet for byte. Callers own the
-// policy deciding which bytes need escaping. Failure leaves output unchanged.
-inline void append_percent_byte(std::string& output, unsigned char byte) {
-    const std::array<char, 3> triplet{'%', upper_hex_digit(byte >> 4), upper_hex_digit(byte)};
+// Options controlling percent-encoding output shape.
+struct url_encode_options final {
+    // Emit '+' instead of "%20" for ASCII space (application/x-www-form-urlencoded).
+    bool space_as_plus_{false};
+    // Emit lowercase "%xx" hex digits instead of canonical uppercase "%XX".
+    bool lowercase_hex_{false};
+};
+
+// Appends the pct-encoded triplet for byte. Callers own the policy deciding
+// which bytes need escaping. Failure leaves output unchanged.
+inline void append_percent_byte(std::string& output, unsigned char byte, bool lowercase_hex = false) {
+    const auto digit = [lowercase_hex](unsigned nibble) noexcept -> char {
+        return lowercase_hex ? lower_hex_digit(nibble) : upper_hex_digit(nibble);
+    };
+    const std::array<char, 3> triplet{'%', digit(byte >> 4), digit(byte)};
     output.append(triplet.data(), triplet.size());
 }
 
 // Encodes one component: only RFC 3986 unreserved octets remain literal;
-// every other octet (including '%' and '+') becomes uppercase %XX.
-// Borrows unchanged input, otherwise replaces storage. Input may alias storage.
-// Allocation/length failure preserves storage. Owning temporaries are rejected.
-[[nodiscard]] std::string_view percent_encode_url_component(borrowed_text text RUVIA_LIFETIMEBOUND, std::string& storage RUVIA_LIFETIMEBOUND);
+// every other octet (including '%' and '+') becomes %XX (or '+' for space when
+// options.space_as_plus_ is set). Borrows unchanged input, otherwise replaces
+// storage. Input may alias storage. Allocation/length failure preserves
+// storage. Owning temporaries are rejected.
+[[nodiscard]] std::string_view percent_encode_url_component(borrowed_text text RUVIA_LIFETIMEBOUND, std::string& storage RUVIA_LIFETIMEBOUND, url_encode_options options = {});
 
 // Repairs an application-supplied RFC 3986 URI-reference (for example a
 // Location field value) by percent-encoding every byte that cannot appear

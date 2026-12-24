@@ -49,7 +49,9 @@
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_types.h"
+#include "ruvia/outbound_bytes.h"
 #include "ruvia/stop_token.h"
+#include "ruvia/task_combinators.h"
 #include "ruvia/task_group.h"
 #include "ruvia/tcp_client.h"
 #include "ruvia/worker_pool.h"
@@ -623,8 +625,8 @@ void expect_connect_fails(const tcp_client_config& cfg) {
     }).accepted()) {
         throw std::runtime_error("TCP readiness rejected");
     }
-    const auto code = writing ? co_await system_error_code(client.write(std::string(16 * 1024 * 1024, 'x'), options)) : co_await system_error_code(client.read(options));
-    EXPECT_EQ(code, std::make_error_code(expected));
+    auto operation = writing ? system_error_code(client.write(std::string(16 * 1024 * 1024, 'x'), options)) : system_error_code(client.read(options));
+    EXPECT_EQ(co_await std::move(operation), std::make_error_code(expected));
 }
 
 template <typename fn_type>
@@ -716,6 +718,75 @@ TEST(Ruvia, tcp_client_exchanges_bytes_dns_tls_alpn_and_validation) {
     }
 }
 
+TEST(Ruvia, tcp_client_writev_owns_segments_and_respects_half_close) {
+    const std::string expected = std::string("header:ab\0cd", 12) + "abcdefghijklmnopqrstuvwxyz0123456789:tail";
+    tls_identity server("server.example");
+    for (const bool tls : {false, true}) {
+        byte_peer peer(expected.size(), tls ? &server.context_ : nullptr);
+        auto config = peer.config();
+        if (tls) {
+            config.tls_ = {.mode_ = client_tls_mode::verify_identity, .ca_file_ = server.ca_file_, .server_name_ = "server.example"};
+        }
+        run_on_pool([&config, &expected](event_loop_ref loop) -> task<void> {
+            tcp_client client(loop, config);
+            co_await client.connect();
+            auto header = [&client] {
+                std::string text = "header";
+                const std::array<byte_view, 3> parts{as_bytes(text), {}, as_bytes(":")};
+                auto snapshot = client.write(parts);
+                text.assign("mutate");
+                return snapshot;
+            }();
+            auto batch = [&client] {
+                auto owner = std::make_shared<const std::string>("[ab\0cd]", 7);
+                std::vector<outbound_bytes> segments;
+                segments.emplace_back(shared_bytes(owner, 1, 5));
+                for (const auto c : std::string_view("abcdefghijklmnopqrstuvwxyz0123456789")) {
+                    segments.emplace_back();
+                    segments.emplace_back(std::string(1, c));
+                }
+                segments.emplace_back(":tail");
+                return client.writev(std::move(segments));
+            }();
+            co_await client.writev({});
+            co_await std::move(header);
+            co_await client.writev(std::vector<outbound_bytes>(2));
+            co_await std::move(batch);
+            co_await client.finish();
+            EXPECT_TRUE(co_await throws_on_await<std::logic_error>(client.writev({})));
+            std::string received;
+            co_await read_all(client, received);
+            EXPECT_EQ(received, expected);
+            co_await client.shutdown();
+        });
+    }
+}
+
+TEST(Ruvia, tcp_client_writev_honors_cancellation_and_backpressure_timeout) {
+    for (const bool cancel : {false, true}) {
+        byte_peer peer;
+        auto config = peer.config();
+        config.write_timeout_ = 30ms;
+        run_on_pool([&config, cancel](event_loop_ref loop) -> task<void> {
+            tcp_client client(loop, config);
+            co_await client.connect();
+            stop_source stop;
+            if (cancel) {
+                stop.request_stop();
+            }
+            auto block = std::make_shared<const std::string>(1024 * 1024, 'x');
+            std::vector<outbound_bytes> segments;
+            segments.reserve(32);
+            for (int i = 0; i < 32; ++i) {
+                segments.emplace_back(block);
+            }
+            const auto code = co_await system_error_code(client.writev(std::move(segments), {.timeout_ = 5s, .stop_token_ = stop.token()}));
+            EXPECT_EQ(code, std::make_error_code(cancel ? std::errc::operation_canceled : std::errc::timed_out));
+            co_await client.shutdown();
+        });
+    }
+}
+
 TEST(Ruvia, tcp_client_timeouts_overlap_cancellation_and_retired_owner) {
     for (const bool writing : {false, true}) {
         {
@@ -737,12 +808,16 @@ TEST(Ruvia, tcp_client_timeouts_overlap_cancellation_and_retired_owner) {
                 return [](event_loop_ref l, tcp_client_config c, bool w) -> task<void> {
                     tcp_client client(l, c);
                     co_await client.connect();
-                    task_group scope(client.worker());
-                    scope.spawn(expect_io_failure(client, w, {}, std::errc::operation_canceled));
-                    (void)co_await sleep_for(client.worker(), 10ms);
-                    EXPECT_TRUE(w ? co_await throws_on_await<std::logic_error>(client.write("overlap")) : co_await throws_on_await<std::logic_error>(client.read()));
-                    client.request_stop();
-                    co_await scope.join();
+                    co_await run_task_group(client.worker(), [&client, w](task_group& scope) -> task<void> {
+                        scope.spawn(expect_io_failure(client, w, {.stop_token_ = scope.token()}, std::errc::operation_canceled));
+                        if (w) {
+                            EXPECT_TRUE(co_await throws_on_await<std::logic_error>(client.write("overlap")));
+                            EXPECT_TRUE(co_await throws_on_await<std::logic_error>(client.writev({})));
+                        } else {
+                            EXPECT_TRUE(co_await throws_on_await<std::logic_error>(client.read()));
+                        }
+                        client.request_stop();
+                    });
                     co_await client.shutdown();
                 }(loop, peer.config(), writing);
             });
@@ -822,10 +897,12 @@ TEST(Ruvia, tcp_client_timeouts_overlap_cancellation_and_retired_owner) {
                 auto client = std::make_unique<tcp_client>(l, c);
                 co_await client->connect();
                 auto cold_w = client->write(std::string(5000, 'x'));
+                auto cold_batch = client->writev(std::vector<outbound_bytes>(1));
                 auto cold_r = client->read();
                 auto shut = client->shutdown();
                 client.reset();
                 co_await std::move(shut);
+                EXPECT_TRUE(co_await throws_on_await<std::logic_error>(std::move(cold_batch)));
             }(loop, peer.config());
         });
         worker_pool pool({.loop_count_ = 1});

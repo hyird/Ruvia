@@ -122,6 +122,7 @@ struct http_client_stored_request_options final {
     std::optional<bool> decode_content_{};
     http_request_field_source field_source_{http_request_field_source::generated};
     bool fresh_connection_{false};
+    bool allow_replay_{true};
     http_client_phase_timeouts timeouts_{};
     std::optional<http_client_authority_override> authority_{};
     std::optional<std::string> dial_host_{};

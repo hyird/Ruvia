@@ -413,6 +413,89 @@ private:
     db_transaction_operations operations_;
 };
 
+// PostgreSQL session-level operations on a dedicated non-transactional
+// db_session (session-scoped advisory locks and NOTIFY).
+class pg_session final {
+public:
+    explicit pg_session(db_session& session);
+    pg_session(db_session&&) = delete;
+    pg_session(const db_session&&) = delete;
+    explicit pg_session(const db_session_operations& operations);
+
+    [[nodiscard]] pg_session with_options(operation_options options) const;
+    [[nodiscard]] pg_session with_statement_policy(db_statement_policy policy) const;
+
+    [[nodiscard]] task<void> notify(std::string_view channel, std::string_view payload = {}, operation_options options = {}) const;
+    [[nodiscard]] task<void> advisory_lock(std::int64_t key, operation_options options = {}) const;
+    [[nodiscard]] task<void> advisory_lock(std::int32_t class_id, std::int32_t object_id, operation_options options = {}) const;
+    [[nodiscard]] task<void> advisory_lock(std::string_view key, std::int64_t seed = 0, operation_options options = {}) const;
+    [[nodiscard]] task<bool> try_advisory_lock(std::int64_t key, operation_options options = {}) const;
+    [[nodiscard]] task<bool> try_advisory_lock(std::int32_t class_id, std::int32_t object_id, operation_options options = {}) const;
+    [[nodiscard]] task<bool> try_advisory_lock(std::string_view key, std::int64_t seed = 0, operation_options options = {}) const;
+    [[nodiscard]] task<bool> advisory_unlock(std::int64_t key, operation_options options = {}) const;
+    [[nodiscard]] task<bool> advisory_unlock(std::int32_t class_id, std::int32_t object_id, operation_options options = {}) const;
+    [[nodiscard]] task<bool> advisory_unlock(std::string_view key, std::int64_t seed = 0, operation_options options = {}) const;
+    [[nodiscard]] task<void> advisory_unlock_all(operation_options options = {}) const;
+
+private:
+    db_session_operations operations_;
+};
+
+// Typed multi-column PostgreSQL UNNEST batch builder for high-throughput bulk
+// inserts / upserts: encodes each column as one PostgreSQL array parameter
+// (`$1::bigint[], $2::text[], ...`) to avoid N*M parameter explosion.
+class pg_unnest_batch final {
+public:
+    pg_unnest_batch() = default;
+
+    // Appends one column of length N. Every column added to a batch must have
+    // the same non-zero row count. `pg_type` is the PostgreSQL scalar element
+    // type name (e.g. "bigint", "text", "timestamptz", "uuid", "double precision").
+    pg_unnest_batch& add_column(std::string_view column_name, std::string_view pg_type, std::span<const db_value> values) & RUVIA_LIFETIMEBOUND;
+
+    template <typename t_type>
+        requires(!std::same_as<std::remove_cvref_t<t_type>, db_value> && db_parameter<const t_type&>)
+    pg_unnest_batch& add_column(std::string_view column_name, std::string_view pg_type, std::span<const t_type> values) & RUVIA_LIFETIMEBOUND {
+        std::vector<db_value> encoded;
+        encoded.reserve(values.size());
+        for (const auto& item : values) {
+            encoded.push_back(detail::make_immediate_db_parameter(item));
+        }
+        return add_column(column_name, pg_type, std::span<const db_value>(encoded));
+    }
+
+    [[nodiscard]] std::size_t row_count() const noexcept {
+        return row_count_;
+    }
+    [[nodiscard]] std::size_t column_count() const noexcept {
+        return columns_.size();
+    }
+    [[nodiscard]] bool empty() const noexcept {
+        return columns_.empty();
+    }
+
+    // Renders `unnest($<first>::<type>[], ...) AS t("col1", "col2", ...)`.
+    [[nodiscard]] std::string unnest_sql(std::size_t first_param = 1) const;
+    // Renders `INSERT INTO <table> ("col1", ...) SELECT "col1", ... FROM unnest(...) AS t(...) [on_conflict] [returning]`.
+    [[nodiscard]] std::string insert_into_sql(std::string_view table, std::string_view on_conflict_clause = {}, std::string_view returning_clause = {}) const;
+
+    // One db_value parameter (PostgreSQL text array literal) per column, in order.
+    [[nodiscard]] std::span<const db_value> params() const& noexcept RUVIA_LIFETIMEBOUND {
+        return params_;
+    }
+    std::span<const db_value> params() const&& = delete;
+
+private:
+    struct column_meta final {
+        std::string name_;
+        std::string pg_type_;
+    };
+
+    std::size_t row_count_{0};
+    std::vector<column_meta> columns_;
+    std::vector<db_value> params_;
+};
+
 }  // namespace ruvia
 
 #endif  // RUVIA_ENABLE_POSTGRESQL

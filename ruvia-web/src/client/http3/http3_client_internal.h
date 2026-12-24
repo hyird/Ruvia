@@ -163,7 +163,7 @@ public:
     void cancel(stream& item, std::error_code code, http3_error_code reset_code = http3_error_code::request_cancelled) noexcept;
     void fail_stream(stream& item, std::exception_ptr failure, http3_error_code reset_code) noexcept;
     void release(http_client_response_state& response) noexcept;
-    [[nodiscard]] task<void> prepare_stream_attempt(stream& item, const http_client_request_storage& request, bool may_send_early, unsigned attempt, const operation_deadline& attempt_acquire);
+    [[nodiscard]] task<void> prepare_stream_attempt(stream& item, const http_client_request_storage& request, bool may_send_early, unsigned attempt);
     [[nodiscard]] task<void> run_stream_exchange(stream& item, const http_client_request_storage& request, std::string_view alt_used, http_client_response_state& response);
     void validate_retry_eligibility(const stream& item, const http_client_response_state& response, bool may_send_early, bool reused_retry, unsigned attempt) const;
     void submit_request_head(stream& item, const http_client_request_storage& request, std::string_view alt_used);
@@ -178,9 +178,10 @@ public:
     void arm_expiry();
     [[nodiscard]] task<void> write_packets();
 
-    // Stream-free QUIC + TLS + HTTP/3 session establishment shared by Happy
-    // Eyeballs handshake candidates and direct/0-RTT connects.
-    [[nodiscard]] task<void> connect_handshake(std::string_view host, bool allow_early, const operation_deadline& connect_bound, const operation_deadline& acquire_bound, stop_token stop, const bool* abandoned = nullptr);
+    // Reconnects and 0-RTT serialize on the shared session. Race candidates
+    // already own an exclusive, reset transport and share the DNS/dial budget.
+    [[nodiscard]] task<void> ensure_connected(std::string_view host, bool allow_early, stream& item, stop_token stop);
+    [[nodiscard]] task<void> connect_handshake(std::string_view host, bool allow_early, const operation_deadline& connect_bound, stop_token stop, const bool* abandoned);
     [[nodiscard]] task<void> flush_stream(stream& item);
     [[nodiscard]] task<bool> send_body(stream& item, std::string_view bytes);
     [[nodiscard]] task<bool> finish_upload(stream& item);
@@ -238,7 +239,7 @@ public:
     worker_timer_registration idle_timer_;
 
 private:
-    [[nodiscard]] task<void> drain_and_reset_previous(const operation_deadline& connect_bound, const operation_deadline& acquire_bound, stop_token stop, const bool* abandoned);
+    [[nodiscard]] task<void> drain_and_reset_previous(const operation_deadline& acquire_bound, stop_token stop, const bool* abandoned);
     void build_quic_and_tls_session(std::string_view host, bool allow_early, const operation_deadline& connect_bound);
     [[nodiscard]] task<void> start_io_and_await_ready(const operation_deadline& connect_bound, stop_token stop, const bool* abandoned);
 

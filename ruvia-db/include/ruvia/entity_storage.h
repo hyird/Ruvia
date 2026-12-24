@@ -267,7 +267,7 @@ struct is_optional<std::optional<t_type>> : std::true_type {
 
 template <typename value_type>
 [[nodiscard]] value_type clone_entity_value(const value_type& source) {
-    if constexpr (std::is_same_v<value_type, model_string> || std::is_same_v<value_type, model_bytes>) {
+    if constexpr (requires { { source.clone() } -> std::same_as<value_type>; }) {
         return source.clone();
     } else if constexpr (is_optional<value_type>::value) {
         using inner_type = typename is_optional<value_type>::value_type;
@@ -755,6 +755,26 @@ public:
     }
     template <fixed_string name>
     const field_value_type<name>& get() const&& = delete;
+    // Non-throwing nullable/unset field access: returns nullptr when unset or NULL.
+    template <fixed_string name>
+    [[nodiscard]] const field_value_type<name>* try_get() const& noexcept RUVIA_LIFETIMEBOUND {
+        return has_value<name>() ? &storage_.template get<name>() : nullptr;
+    }
+    template <fixed_string name>
+    const field_value_type<name>* try_get() const&& = delete;
+    // Clone loaded values and borrowed defaults, including move-only relations.
+    template <fixed_string name, typename fallback_type>
+        requires(std::same_as<std::remove_cvref_t<fallback_type>, field_value_type<name>> || std::constructible_from<field_value_type<name>, fallback_type&&>)
+    [[nodiscard]] field_value_type<name> get_or(fallback_type&& fallback) const {
+        if (const auto* value = try_get<name>()) {
+            return detail::clone_entity_value(*value);
+        }
+        if constexpr (std::same_as<std::remove_cvref_t<fallback_type>, field_value_type<name>> && !std::same_as<fallback_type, field_value_type<name>>) {
+            return detail::clone_entity_value(fallback);
+        } else {
+            return field_value_type<name>(std::forward<fallback_type>(fallback));
+        }
+    }
     template <fixed_string name>
     [[nodiscard]] field_value_type<name> take() && {
         return std::move(storage_).template take<name>();

@@ -289,7 +289,23 @@ void validate_run_listener(http_server_listener_definition& listener, listener_v
     }
 }
 
+void listener_entry::reuse_sockets_from(const listener_entry& previous) noexcept {
+    const auto& old = previous.definition_;
+    if (previous.external_ || old.endpoint_.address() != definition_.endpoint_.address() || old.ipv6_only_ != definition_.ipv6_only_) {
+        return;
+    }
+    // Darwin also allocates this container for an as-yet unbound shared queue.
+    const auto& inherited = definition_.inherited_sockets_;
+    if (old.endpoint_.port() == definition_.endpoint_.port() && (!inherited || inherited->tcp().empty())) {
+        sources_.tcp_ = previous.slot_;
+    }
+    if (old.http3_ && definition_.http3_ && old.http3_->port_ == definition_.http3_->port_ && (!inherited || inherited->udp().empty())) {
+        sources_.udp_ = previous.slot_;
+    }
+}
+
 void listener_entry::release_run_resources() noexcept {
+    sources_ = {};
     definition_.inherited_sockets_.reset();
     if (auto* tls = std::get_if<http_server_listener_definition::tls>(&definition_.transport_)) {
         tls->session_ticket_keys_.reset();
@@ -647,8 +663,11 @@ bool detail::listener_catalog::uses_routes() const noexcept {
     });
 }
 
-void detail::listener_catalog::check_conflict(const owned_listen_configs& input) const {
+void detail::listener_catalog::check_conflict(const owned_listen_configs& input, const listener_entry* replacing) const {
     for (const auto& entry : entries_) {
+        if (&entry == replacing) {
+            continue;
+        }
         const auto current = endpoints_of(entry.definition_);
         for (const auto& candidate : input.plans()) {
             check_listener_endpoint_conflict(current, candidate.endpoints_);
@@ -702,16 +721,26 @@ void detail::listener_catalog::assign_slots(std::span<listener_entry> batch) noe
     }
 }
 
-void detail::listener_catalog::allocate(std::span<listener_entry> batch) {
-    const auto needed = entries_.size() + batch.size();
-    if (!entries_.empty() && needed > entries_.capacity()) {
+void detail::listener_catalog::allocate(std::span<listener_entry> batch, const listener_entry* replacing) {
+    if (replacing) {
+        for (auto& entry : batch) {
+            entry.reuse_sockets_from(*replacing);
+        }
+    }
+    // With no survivors commit() can take the candidate's storage directly.
+    const auto kept = entries_.size() - (replacing ? 1U : 0U);
+    const auto needed = kept + batch.size();
+    if (kept != 0 && needed > entries_.capacity()) {
         entries_.reserve(locked_vector_growth_capacity(entries_.capacity(), needed));
     }
     assign_slots(batch);
 }
 
-void detail::listener_catalog::commit(std::vector<listener_entry>& batch) noexcept {
+void detail::listener_catalog::commit(std::vector<listener_entry>& batch, std::optional<std::size_t> retired_slot) noexcept {
     static_assert(std::is_nothrow_move_constructible_v<listener_entry>);
+    if (retired_slot) {
+        remove(std::ranges::find(entries_, *retired_slot, &listener_entry::slot_));
+    }
     if (entries_.empty()) {
         entries_.swap(batch);
         return;

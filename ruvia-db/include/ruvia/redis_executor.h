@@ -935,6 +935,17 @@ public:
         return std::move(*this);
     }
 
+    // Queue EVAL in place: a cache miss must never move a script past a
+    // subsequent command or barrier. Script errors stay in their reply slot.
+    redis_batch& eval_script(const redis_script& script, std::span<const std::string_view> keys = {}, std::span<const std::string_view> args = {}) & RUVIA_LIFETIMEBOUND
+        requires(mode == redis_batch_mode::pipeline);
+    redis_batch&& eval_script(const redis_script& script, std::span<const std::string_view> keys = {}, std::span<const std::string_view> args = {}) && RUVIA_LIFETIMEBOUND
+        requires(mode == redis_batch_mode::pipeline)
+    {
+        eval_script(script, keys, args);
+        return std::move(*this);
+    }
+
     // Consumes the batch before returning the lazy task, so the coroutine frame
     // owns every command and never borrows this builder through `this`.
     [[nodiscard]] task<std::vector<redis_value>> exec() &&;
@@ -1202,6 +1213,10 @@ public:
     task<redis_value> eval_script(const redis_script&, std::span<const std::string_view>, std::initializer_list<std::string_view>) const = delete;
     task<redis_value> eval_script(const redis_script&, std::initializer_list<std::string_view>, std::initializer_list<std::string_view>) const = delete;
 
+    // Atomically increments `key` by `delta`, setting `ttl` only when the key
+    // has no active expiry. Returns the exact signed 64-bit value after INCRBY.
+    [[nodiscard]] task<std::int64_t> incr_with_expire(std::string_view key, timeout_duration ttl, std::int64_t delta = 1) const;
+
     // Every command owns its arguments before this call returns.
     template <typename result_type = redis_value, typename... args_type>
         requires((std::same_as<result_type, redis_value> || redis_direct_unpackable<result_type>) && redis_argument_pack<args_type...>)
@@ -1370,7 +1385,7 @@ private:
     [[nodiscard]] redis_executor bind_caller_scope(::ruvia::capability_scope& scope, request_io_metrics* io_metrics, const stop_token& stop_token_value) &&;
     void expire_capability() noexcept;
     [[nodiscard]] detail::redis_pool& pool() const noexcept;
-    [[nodiscard]] detail::redis_pool& blocking_pool() const noexcept;
+    [[nodiscard]] detail::redis_pool& blocking_pool() const;
     detail::redis_client_runtime* runtime_;
     request_io_metrics* io_metrics_{nullptr};
     operation_options operation_options_;

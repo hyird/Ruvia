@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include "ruvia/json_codec.h"
+#include "ruvia/log.h"
 #include "ruvia/model_containers.h"
 
 namespace {
@@ -54,6 +55,24 @@ void check_retry(create_type create, append_type append, verify_type verify, std
             return;
         }
     }
+}
+
+TEST(Ruvia, logger_copy_propagates_allocation_failure_and_preserves_source) {
+    const std::string category(128, 'x');
+    const ruvia::logger source({.category_ = category});
+    std::optional<ruvia::logger> copy;
+    bool failed = false;
+    fail_after = 0;
+    try {
+        copy.emplace(source);
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    fail_after.reset();
+    EXPECT_TRUE(failed);
+    EXPECT_EQ(source.category(), category);
+    copy.emplace(source);
+    EXPECT_EQ(copy->category(), category);
 }
 
 TEST(Ruvia, json_text_allocation_failure_restores_the_prefix_for_retry) {

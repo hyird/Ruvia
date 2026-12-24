@@ -223,6 +223,12 @@ task<http_io_buffer> detail::response_stream_channel::write_reusable(http_io_buf
     }));
 }
 
+task<std::size_t> detail::response_stream_channel::write_file_some(int fd, std::uint64_t offset, std::size_t length, operation_options operation) {
+    return operation_scope_.attach(run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, interrupts_, worker_, std::move(operation), context_, &context_access::reset_interrupted_request, "response stream file write", [this, fd, offset, length] {
+        return file_write_(target_, fd, offset, length);
+    }));
+}
+
 task<std::size_t> detail::response_stream_channel::wait_writable(operation_options operation) {
     return operation_scope_.attach(run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, interrupts_, worker_, std::move(operation), context_, &context_access::reset_interrupted_request, "response stream wait writable", [this] {
         return writable_(target_);
@@ -252,6 +258,12 @@ task<void> response_stream_writer::writev(std::vector<outbound_bytes> chunks, op
 task<http_io_buffer> response_stream_writer::write_reusable(http_io_buffer buffer, operation_options operation) & {
     return handle_.channel().write_reusable(std::move(buffer), std::move(operation));
 }
+
+#if defined(__linux__)
+task<std::size_t> response_stream_writer::write_file_some(int fd, std::uint64_t offset, std::size_t length, operation_options operation) & {
+    return handle_.channel().write_file_some(fd, offset, length, std::move(operation));
+}
+#endif
 
 task<std::size_t> response_stream_writer::wait_writable(operation_options operation) & {
     return handle_.channel().wait_writable(std::move(operation));
@@ -320,6 +332,11 @@ task<void> sse_writer::finish(argument_list<http_header_view> trailers, operatio
 task<void> sse_writer::write(const sse_message& message, operation_options operation) & {
     auto& channel = writer_.handle_.channel();
     return channel.write(format_sse_message(message), std::move(operation));
+}
+
+task<void> sse_writer::write_comment(borrowed_text comment, operation_options operation) & {
+    auto& channel = writer_.handle_.channel();
+    return channel.write(format_sse_comment(comment.view()), std::move(operation));
 }
 
 task<std::optional<multipart_stream_part>> multipart_reader::read(operation_options operation) & {

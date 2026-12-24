@@ -63,7 +63,7 @@ template <typename savepoint_scope_type, typename guard_type>
         }
     }
     const bool outer_lease_expired = operation_deadline(base_options.timeout_).expired();
-    bool expired = recovering_savepoint && outer_lease_expired;
+    bool expired = (recovering_savepoint || operation.lease().session_mode_) && outer_lease_expired;
     if (!outer_lease_expired) {
         expired = overrides.timeout_.has_value() && operation_deadline(overrides.timeout_).expired();
         for (const auto* scope = savepoint_scope; !expired && scope != nullptr; scope = scope->parent_) {
@@ -248,7 +248,10 @@ std::optional<task<void>> settle_transaction_statement(
 }
 
 detail::db_transaction_statement transaction_statement(auto& lease, bool track = true) {
-    return {lease.slot_, lease.savepoints_.empty() ? detail::db_transaction_recovery::retire_lease : detail::db_transaction_recovery::recover_at_savepoint, lease.cache_ && track ? &lease.writes_ : nullptr, lease.committed_writes_};
+    const auto recovery = lease.session_mode_
+        ? detail::db_transaction_recovery::session_keep_alive
+        : (lease.savepoints_.empty() ? detail::db_transaction_recovery::retire_lease : detail::db_transaction_recovery::recover_at_savepoint);
+    return {lease.slot_, recovery, lease.cache_ && track ? &lease.writes_ : nullptr, lease.committed_writes_};
 }
 
 }  // namespace
@@ -267,7 +270,14 @@ void detail::db_transaction_state::lease_type::schedule_rollback_cleanup() noexc
 
 void detail::db_transaction_state::reset() noexcept {
     if (auto active = operation_.release_active()) {
-        active->schedule_rollback_cleanup();
+        if (active->session_mode_) {
+            active->abort();
+            if (active->cache_ != nullptr && !active->committed_writes_.empty()) {
+                active->cache_->schedule_invalidate_writes(std::move(active->committed_writes_));
+            }
+        } else {
+            active->schedule_rollback_cleanup();
+        }
     }
     request_stop_ = {};
     request_link_.reset();
@@ -479,6 +489,31 @@ task<db_exec_result> detail::db_transaction_state::start_execute(detail::prepare
 template <bool commit_lease>
 task<void> detail::db_transaction_state::start_finish(operation_options options) {
     return finish_task<commit_lease>(*this, operation_guard_type(operation_), std::move(options));
+}
+
+void detail::db_transaction_state::cancel_idle_session() noexcept {
+    // A running command already has its own worker-bound cancellation guard.
+    if (operation_.active()) {
+        const auto& lease = operation_.preparation_payload();
+        visit_db_pool<db_pool_missing::ignore>(lease.client_, [&](auto& pool) noexcept {
+            pool.close_slot(lease.slot_);
+        });
+    }
+}
+
+std::optional<task<void>> detail::db_transaction_state::finish_session(std::exception_ptr failure) {
+    if (operation_.finished()) {
+        // A terminal statement already released the slot and settled writes.
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+        return std::nullopt;
+    }
+    operation_guard_type operation(operation_);
+    operation.start();
+    // Closing never commits pending writes. The driver already accounted for
+    // every confirmed or ambiguous autocommit, including delivery failures.
+    return apply_settlement(operation, {lease_action::abort}, io_metrics_, std::move(failure), "invalidating cache after database session");
 }
 
 task<void> detail::db_transaction_state::recover_savepoint(std::string_view name) {

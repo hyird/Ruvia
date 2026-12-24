@@ -208,6 +208,22 @@ ruvia_path_list(paths_type&&...) -> ruvia_path_list<sizeof...(paths_type)>;
 
 }  // namespace ruvia::detail
 
+namespace ruvia {
+
+// Explicitly registers a final controller class with the application singleton
+// (idempotent/deduplicated) and creates a direct symbol reference so linkers
+// retain controller object files archived inside static libraries.
+template <typename controller_type>
+inline void register_controller() {
+    (void)::ruvia::detail::add_controller_registrar(::ruvia::detail::controller_registrar_of<controller_type>());
+}
+
+}  // namespace ruvia
+
+// Convenience anchor macro to explicitly link and register a controller from a
+// static library before application::run().
+#define RUVIA_LINK_CONTROLLER(controller_type) (::ruvia::register_controller<controller_type>())
+
 #define RUVIA_CONTROLLER_GROUP(prefix, ...)                                                                                                                \
 private:                                                                                                                                                   \
     [[nodiscard]] static constexpr ::std::string_view ruvia_controller_group_prefix() noexcept {                                                           \

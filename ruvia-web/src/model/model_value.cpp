@@ -297,6 +297,25 @@ std::string uuid::to_string() const {
     return std::string(format_to(buffer));
 }
 
+uuid uuid::generate_v7() {
+    std::array<std::byte, byte_size> octets{};
+    if (!fill_random_bytes(std::span<std::byte>(octets.data() + 6, byte_size - 6))) {
+        throw std::runtime_error("failed to generate CSPRNG bytes for UUIDv7");
+    }
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    const std::uint64_t ts = now_ms > 0 ? static_cast<std::uint64_t>(now_ms) : 0ULL;
+    octets[0] = static_cast<std::byte>((ts >> 40) & 0xFFU);
+    octets[1] = static_cast<std::byte>((ts >> 32) & 0xFFU);
+    octets[2] = static_cast<std::byte>((ts >> 24) & 0xFFU);
+    octets[3] = static_cast<std::byte>((ts >> 16) & 0xFFU);
+    octets[4] = static_cast<std::byte>((ts >> 8) & 0xFFU);
+    octets[5] = static_cast<std::byte>(ts & 0xFFU);
+    // RFC 9562 §5.7: version 7 (0111) in top 4 bits of octet 6, variant (10) in top 2 bits of octet 8.
+    octets[6] = (octets[6] & std::byte{0x0FU}) | std::byte{0x70U};
+    octets[8] = (octets[8] & std::byte{0x3FU}) | std::byte{0x80U};
+    return uuid(std::span<const std::byte, byte_size>(octets));
+}
+
 decimal::decimal(std::string_view text) {
     const auto parsed = try_parse(text);
     if (!parsed) {

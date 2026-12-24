@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -372,6 +373,74 @@ INSTANTIATE_TEST_SUITE_P(database, repository_live_test, ::testing::ValuesIn(tes
     [](const auto& info) {
         return info.param == db_driver::postgresql ? "PostgreSQL" : "MariaDB";
     });
+
+TEST(Ruvia, db_entity_get_or_clones_relations_and_defaults) {
+    child item;
+    parent fallback;
+    fallback.set<"id">(13);
+    auto missing = item.get_or<"parent">(fallback);
+    missing.set<"id">(99);
+    EXPECT_EQ(fallback.get<"id">(), 13);
+    EXPECT_FALSE(item.is_loaded<"parent">());
+    item.set_relation_null<"parent">();
+    const auto null_parent = item.get_or<"parent">(fallback);
+    EXPECT_EQ(null_parent.get<"id">(), 13);
+
+    auto& loaded = item.emplace_relation<"parent">();
+    loaded.set<"id">(7);
+    entity_rows<child> defaults;
+    child sibling;
+    sibling.set<"id">(8);
+    defaults.push_back(std::move(sibling));
+    auto children = loaded.get_or<"children">(defaults);
+    ASSERT_EQ(children.size(), 1U);
+    children.front().set<"id">(9);
+    EXPECT_EQ(defaults.front().get<"id">(), 8);
+    auto& originals = loaded.ensure_relation_collection<"children">();
+    EXPECT_TRUE(loaded.get_or<"children">(defaults).empty());
+    originals.push_back(std::move(children.front()));
+
+    auto copied_parent = item.get_or<"parent">(parent{});
+    EXPECT_EQ(copied_parent.get<"id">(), 7);
+    auto& copied_children = copied_parent.mutable_relation<"children">();
+    ASSERT_EQ(copied_children.size(), 1U);
+    copied_children.front().set<"id">(10);
+    auto copied_rows = loaded.get_or<"children">(entity_rows<child>{});
+    ASSERT_EQ(copied_rows.size(), 1U);
+    EXPECT_EQ(copied_rows.front().get<"id">(), 9);
+    copied_rows.front().set<"id">(11);
+    EXPECT_EQ(originals.front().get<"id">(), 9);
+}
+
+TEST(Ruvia, db_repository_page_preserves_worker_and_client_scope) {
+    decltype(auto) io = test::new_test_io_context();
+    event_loop_attachment other(io);
+    std::optional<task<db_page<entity_type>>> pending;
+    test::with_connected_db_client(test::database_drivers.front(), [&](db_client& client) -> task<void> {
+        pending.emplace(client.executor().repository<entity_type>().page(2, 3));
+        EXPECT_THROW((void)other.loop().submit(std::move(*pending)), std::logic_error);
+        EXPECT_TRUE(pending->valid());
+        co_return;
+    });
+    test::retire_backend_attachment(other);
+    ASSERT_TRUE(pending);
+    EXPECT_FALSE(pending->valid());
+}
+
+TEST(Ruvia, db_page_total_pages_rounds_without_unsigned_overflow) {
+    constexpr auto max = (std::numeric_limits<std::uint64_t>::max)();
+    db_page<entity_type> page{.total_ = max, .page_ = max / 2, .page_size_ = 2};
+    EXPECT_EQ(page.total_pages(), max / 2 + 1);
+    EXPECT_TRUE(page.has_next());
+    page.page_size_ = max;
+    EXPECT_EQ(page.total_pages(), 1U);
+    page.page_size_ = 1;
+    EXPECT_EQ(page.total_pages(), max);
+    page.total_ = 0;
+    EXPECT_EQ(page.total_pages(), 0U);
+    page.page_size_ = 0;
+    EXPECT_EQ(page.total_pages(), 0U);
+}
 
 TEST(Ruvia, db_repository_dto_validation_wildcards_and_cte_rules) {
     const auto driver = test::database_drivers.front();

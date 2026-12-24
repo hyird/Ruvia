@@ -5,6 +5,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -62,12 +63,21 @@ struct db_schema_constraint final {
     db_expr check_{};
 };
 
+struct db_mariadb_table_options final {
+    borrowed_text engine_{};
+    borrowed_text charset_{};
+    borrowed_text collate_{};
+};
+
 struct db_table_definition final {
     borrowed_text name_{};
     std::vector<db_schema_column> columns_{};
     std::vector<db_schema_constraint> constraints_{};
     bool if_not_exists_{false};
     bool temporary_{false};
+    // Optional MariaDB table clauses (ENGINE / DEFAULT CHARSET / COLLATE).
+    // Rejected on PostgreSQL.
+    std::optional<db_mariadb_table_options> mariadb_options_{};
 };
 
 struct db_index_key final {
@@ -101,6 +111,7 @@ struct db_entity_table_options final {
     std::vector<db_schema_constraint> constraints_{};
     bool if_not_exists_{false};
     bool temporary_{false};
+    std::optional<db_mariadb_table_options> mariadb_options_{};
 };
 
 struct db_create_options final {
@@ -146,6 +157,9 @@ void populate_entity_table(table_type& table_value, const options_type& options,
     using column_item_type = typename decltype(table_value.columns_)::value_type;
     using constraint_item_type = typename decltype(table_value.constraints_)::value_type;
     table_value.columns_.reserve(std::tuple_size_v<typename entity_type::columns_type>);
+    if constexpr (requires { table_value.mariadb_options_; options.mariadb_options_; }) {
+        table_value.mariadb_options_ = options.mariadb_options_;
+    }
     table_value.constraints_.reserve(options.constraints_.size() + 1U + std::tuple_size_v<typename entity_type::relations_type> * 2U);
     table_value.constraints_.assign(options.constraints_.begin(), options.constraints_.end());
     std::vector<borrowed_text> primary;

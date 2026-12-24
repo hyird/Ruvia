@@ -138,7 +138,7 @@ public:
         return true;
     }
 
-    [[nodiscard]] task<bool> ensure_connected(client_exchange_deadline_tracker& deadlines, const operation_deadline& acquire_timeout, stop_token stop_token_value, http_client_response_state& response);
+    [[nodiscard]] task<bool> ensure_connected(client_exchange_deadline_tracker& deadlines, stop_token stop_token_value, http_client_response_state& response);
     void close() noexcept;
     void begin_idle() noexcept;
     void on_idle_if_unused() noexcept;
@@ -151,7 +151,7 @@ public:
     void throw_if_aborted() const;
 
 #ifdef RUVIA_ENABLE_HTTP2
-    [[nodiscard]] task<bool> execute_http2(const http_client_request_storage& request, const client_exchange_deadline_tracker& initial_deadlines, const operation_deadline& acquire_timeout, stop_token stop_token_value, http_client_response_state& state_value);
+    [[nodiscard]] task<bool> execute_http2(const http_client_request_storage& request, client_exchange_deadline_tracker& deadlines, stop_token stop_token_value, http_client_response_state& state_value);
     void register_http2_stream(http2_client_stream& stream);
     void bind_http2_stream_id(http2_client_stream& stream, http_stream_id stream_id);
     void remove_http2_stream(http2_client_stream& stream) noexcept;
@@ -199,7 +199,7 @@ private:
 #ifdef RUVIA_ENABLE_HTTP2
     struct pending_http2_head;
     // False only while waiting for capacity. All terminal outcomes are on stream.
-    [[nodiscard]] bool submit_http2_head(const http_client_request_storage& request, http2_client_stream& stream, const operation_deadline& acquire, std::optional<pending_http2_head>& pending);
+    [[nodiscard]] bool submit_http2_head(const http_client_request_storage& request, http2_client_stream& stream, std::optional<pending_http2_head>& pending);
     [[nodiscard]] bool http2_exchange_complete(const http2_client_stream& stream) noexcept;
     void fail_http2_stream(http2_client_stream& stream, std::exception_ptr failure, bool reset_stream) noexcept;
     void wake_http2_stream(http2_client_stream& stream) noexcept;

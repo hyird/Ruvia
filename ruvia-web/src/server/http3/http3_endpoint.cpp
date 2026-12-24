@@ -83,15 +83,24 @@ http3_endpoint::~http3_endpoint() {
     }
 }
 
-void http3_endpoint::open([[maybe_unused]] inherited_listener_sockets* inherited) {
+void http3_endpoint::open([[maybe_unused]] inherited_listener_sockets* inherited, [[maybe_unused]] http3_endpoint* previous) {
 #if defined(_WIN32)
     // The acceptor binds exactly the configured endpoint (its port is never 0).
     local_endpoint_ = configured_endpoint_;
 #else
     receive_buffer_.resize(http3_max_udp_payload_bytes);
-    services_.placement_.directory_->open_listener_socket(services_.placement_.worker_index_, listener_index_, configured_endpoint_, secret(), inherited, socket_, session_.ipv6_only_);
-    local_endpoint_ = socket_.local_endpoint();
-    enable_http3_packet_info(socket_);
+    if (previous) {
+        // A second bind could divert packets into an inactive SO_REUSEPORT
+        // member, even on rollback. A duplicate keeps the same receive queue
+        // and packet-info policy; CID routing already spans generations.
+        duplicate_native_socket(previous->socket_.native_handle(), socket_duplication::internal).assign_to(socket_, configured_endpoint_.protocol(), "failed to share an HTTP/3 listener socket");
+        socket_.non_blocking(true);
+        local_endpoint_ = previous->local_endpoint_;
+    } else {
+        services_.placement_.directory_->open_listener_socket(services_.placement_.worker_index_, listener_index_, configured_endpoint_, secret(), inherited, socket_, session_.ipv6_only_);
+        local_endpoint_ = socket_.local_endpoint();
+        enable_http3_packet_info(socket_);
+    }
 #endif
     generation_ = services_.placement_.directory_->register_endpoint(services_.placement_.worker_index_, *this);
     open_ = true;
@@ -137,11 +146,11 @@ void http3_endpoint::close() noexcept {
 }
 
 #if !defined(_WIN32)
-native_socket http3_endpoint::duplicate_socket() {
+socket_owner http3_endpoint::duplicate_socket() {
     if (!socket_.is_open()) {
         throw std::logic_error("the HTTP/3 listener socket is closed");
     }
-    return duplicate_native_socket(socket_.native_handle());
+    return duplicate_native_socket(socket_.native_handle(), socket_duplication::export_for_exec);
 }
 #endif
 

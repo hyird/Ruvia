@@ -88,7 +88,7 @@ task<void> http3_client_connection::address_race::run_candidate(std::size_t inde
     auto& entry = candidates_[index];
     auto& connection = *entry.connection_;
     try {
-        co_await connection.connect_handshake(host, false, bound, bound, {}, abandoned);
+        co_await connection.connect_handshake(host, false, bound, {}, abandoned);
         if (!reason_ && (abandoned == nullptr || !*abandoned)) {
             (void)scheduler_.state().try_win(index);
         }
@@ -265,11 +265,11 @@ void http3_client_connection::address_race::finalize_selection(http3_client_conn
     }
 }
 
-task<void> http3_client_connection::select_endpoint(bool allow_early, const client_exchange_deadline_tracker& deadlines, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& response) {
+task<void> http3_client_connection::select_endpoint(bool allow_early, client_exchange_deadline_tracker& deadlines, stop_token stop, http_client_response_state& response) {
     auto& race = *race_;
     const std::string_view host = route_.host_;
     const auto port = route_.port_;
-    const auto acquired = co_await race.selection_.acquire({.timeout_ = acquire_timeout.timeout(), .stop_token_ = stop});
+    const auto acquired = co_await race.selection_.acquire({.timeout_ = deadlines.active_deadline().timeout(), .stop_token_ = stop});
     if (!acquired.has_value()) {
         throw_http_client_wait_failure(acquired.status(), "HTTP/3 endpoint selection");
     }
@@ -290,7 +290,6 @@ task<void> http3_client_connection::select_endpoint(bool allow_early, const clie
             co_return;
         }
     }
-    const auto selection_started = std::chrono::steady_clock::now();
     race.selecting_ = true;
     struct selecting_guard final {
         http_client_pool& pool_;
@@ -308,22 +307,31 @@ task<void> http3_client_connection::select_endpoint(bool allow_early, const clie
     };
     http_client_response_cancellation cancellation(pool_, response, &race, cancel_race);
     cancellation.arm(stop);
-    const auto bound = deadlines.connect_deadline().constrained_by(acquire_timeout.timeout());
     worker_timer_registration deadline_timer;
-    if (const auto deadline = bound.deadline()) {
-        (void)deadline_timer.schedule(race.pool_.worker(), *deadline, [&race](worker_timer_status outcome) noexcept {
-            if (outcome == worker_timer_status::expired) {
-                race.cancel(std::make_error_code(std::errc::timed_out));
-            }
-        });
-    }
+    const auto arm_timeout = [&](const operation_deadline& bound) {
+        if (const auto deadline = bound.deadline()) {
+            (void)deadline_timer.schedule(race.pool_.worker(), *deadline, [&race](worker_timer_status outcome) noexcept {
+                if (outcome == worker_timer_status::expired) {
+                    race.cancel(std::make_error_code(std::errc::timed_out));
+                }
+            });
+        }
+    };
+    std::chrono::steady_clock::time_point selection_started{};
     std::unique_ptr<session> retained;
     std::exception_ptr failure;
     try {
+        if (session_ && (!session_->has_no_streams() || session_->io_tasks_ != 0 || session_->borrowed_operations_ != 0)) {
+            arm_timeout(deadlines.active_deadline());
+        }
         retained = co_await race.retire_session(session_, stop, response);
+        deadline_timer.cancel();
         if (race.reason_) {
             throw http_client_error(*race.reason_, "HTTP/3 endpoint selection stopped");
         }
+        selection_started = std::chrono::steady_clock::now();
+        const auto& bound = deadlines.begin_connect();
+        arm_timeout(bound);
         co_await race.resolve_and_run(host, port, retained, bound, stop, response);
     } catch (...) {
         failure = std::current_exception();
@@ -332,6 +340,7 @@ task<void> http3_client_connection::select_endpoint(bool allow_early, const clie
     race.scheduler_.cancel_delay();
     deadline_timer.cancel();
     race.finalize_selection(*this, session_, retained, selection_started, std::move(failure), stop, response);
+    deadlines.begin_acquire();
 }
 
 }  // namespace ruvia::detail

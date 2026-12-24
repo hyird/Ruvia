@@ -182,7 +182,7 @@ http_client_response_cancellation::~http_client_response_cancellation() {
 }
 
 bool can_retry_reused_connection_request(std::optional<std::error_code> failure, const http_client_request_storage& request, const http_client_response_state& response) noexcept {
-    return failure == make_error_code(http_client_errc::io_error) && !response.has_output() && is_http_method_idempotent(request.method()) && !response.flags_.head_ready_ && response.head_.informational_.empty() && !response.flags_.abandoned_;
+    return request.options_.allow_replay_ && failure == make_error_code(http_client_errc::io_error) && !response.has_output() && is_http_method_idempotent(request.method()) && !response.flags_.head_ready_ && response.head_.informational_.empty() && !response.flags_.abandoned_;
 }
 
 struct http_client_pool::request_admission final {
@@ -221,7 +221,7 @@ http_client_pool::http_client_pool(asio::io_context& io_context, const worker_re
     if (!config_.dial_host_.empty()) {
         require_client_host_lookup(config_.dial_host_, worker_);
     }
-    if (config_.scheme_ == http_scheme::https && config_.tls_.trust_store_.has_value()) {
+    if (config_.scheme_ == http_scheme::https && (config_.tls_.trust_store_.has_value() || (config_.tls_.mode_ == client_tls_mode::insecure_skip_verify && !config_.tls_.has_identity_))) {
         configure_client_tls_context(*tls_context_.native_handle(), config_.tls_);
         tls_ready_ = true;
     }
@@ -486,16 +486,6 @@ task<void> http_client_pool::execute_into(http_client_request_storage request, o
             linked.emplace(options, request.host_stop());
         }
         const stop_token& cancellation = linked->options().stop_token_;
-        const auto* tunnel = state_value->tunnel();
-        client_exchange_deadline_tracker deadlines(timeout, {
-                                                                .connect_ = constrain_http_client_timeout(config_.connect_timeout_, request.options_.timeouts_.connect_),
-                                                                .read_ = constrain_http_client_timeout(config_.read_timeout_, request.options_.timeouts_.read_),
-                                                                .write_ = constrain_http_client_timeout(config_.write_timeout_, request.options_.timeouts_.write_),
-                                                                .acquire_ = constrain_http_client_timeout(config_.acquire_timeout_, request.options_.timeouts_.acquire_),
-                                                                .tunnel_idle_ = tunnel != nullptr ? tunnel->config_.idle_timeout_ : std::nullopt,
-                                                                .websocket_ = request.websocket() != nullptr,
-                                                            });
-        const auto acquire_timeout = deadlines.begin_acquire();
         if (requests_buffered_ >= config_.max_buffered_requests_) {
             ++failed_requests_;
             throw http_client_error(make_error_code(http_client_errc::queue_full), "HTTP client request buffer is full");
@@ -507,6 +497,15 @@ task<void> http_client_pool::execute_into(http_client_request_storage request, o
             if (config_.scheme_ == http_scheme::https && !tls_ready_) {
                 co_await prepare_tls(timeout, cancellation);
             }
+            const auto* tunnel = state_value->tunnel();
+            client_exchange_deadline_tracker deadlines(timeout, {
+                                                                    .connect_ = constrain_http_client_timeout(config_.connect_timeout_, request.options_.timeouts_.connect_),
+                                                                    .read_ = constrain_http_client_timeout(config_.read_timeout_, request.options_.timeouts_.read_),
+                                                                    .write_ = constrain_http_client_timeout(config_.write_timeout_, request.options_.timeouts_.write_),
+                                                                    .acquire_ = constrain_http_client_timeout(config_.acquire_timeout_, request.options_.timeouts_.acquire_),
+                                                                    .tunnel_idle_ = tunnel != nullptr ? tunnel->config_.idle_timeout_ : std::nullopt,
+                                                                    .websocket_ = request.websocket() != nullptr,
+                                                                });
             const auto& versions = request.route().versions_;
             if (request.is_upgrade() && !versions.http1_) {
                 throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "HTTP Upgrade requires HTTP/1.1");
@@ -515,11 +514,11 @@ task<void> http_client_pool::execute_into(http_client_request_storage request, o
             const bool try_http3 = versions.http3_ && ((!versions.http1_ && !versions.http2_) || (!request.is_upgrade() && advertisement_inbox_.has_alt_svc()));
             bool handled_http3 = false;
             if (try_http3) {
-                handled_http3 = co_await execute_http3(request, deadlines, acquire_timeout, cancellation, *state_value, admission);
+                handled_http3 = co_await execute_http3(request, deadlines, cancellation, *state_value, admission);
             }
             if (!handled_http3) {
 #endif
-                co_await execute_tcp_request(request, deadlines, acquire_timeout, cancellation, *state_value, admission);
+                co_await execute_tcp_request(request, deadlines, cancellation, *state_value, admission);
 #ifdef RUVIA_ENABLE_HTTP3
             }
 #endif
@@ -798,8 +797,8 @@ task<http_client_connection*> http_client_pool::acquire_tcp_connection(const htt
     co_return selected;
 }
 
-task<void> http_client_pool::execute_tcp_request(const http_client_request_storage& request, const client_exchange_deadline_tracker& deadlines, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& state_value, request_admission& admission) {
-    auto* const connection_value = co_await acquire_tcp_connection(request, acquire_timeout, stop, state_value, admission);
+task<void> http_client_pool::execute_tcp_request(const http_client_request_storage& request, client_exchange_deadline_tracker& deadlines, stop_token stop, http_client_response_state& state_value, request_admission& admission) {
+    auto* const connection_value = co_await acquire_tcp_connection(request, deadlines.active_deadline(), stop, state_value, admission);
     const connection_use_guard use(*this, *connection_value, request.options_.fresh_connection_);
     auto& ex = *state_value.exchange_control();
     ex.connection_index_ = connection_value->index();
@@ -808,22 +807,22 @@ task<void> http_client_pool::execute_tcp_request(const http_client_request_stora
     std::optional<std::uint64_t> connected_http1_generation;
 #ifdef RUVIA_ENABLE_HTTP2
     if (connection.protocol_ == http_client_connection::protocol_type::http2) {
-        if (co_await connection.execute_http2(request, deadlines, acquire_timeout, stop, state_value)) {
+        if (co_await connection.execute_http2(request, deadlines, stop, state_value)) {
             co_return;
         }
         connected_http1_generation = connection.generation_;
     }
 #endif
-    if (co_await execute_http1(connection, request, deadlines, acquire_timeout, stop, state_value, connected_http1_generation)) {
+    if (co_await execute_http1(connection, request, deadlines, stop, state_value, connected_http1_generation)) {
         co_return;
     }
 #ifdef RUVIA_ENABLE_HTTP2
-    if (co_await connection.execute_http2(request, deadlines, acquire_timeout, stop, state_value)) {
+    if (co_await connection.execute_http2(request, deadlines, stop, state_value)) {
         co_return;
     }
     bool fallback_ok = false;
     if (prefers_http11()) {
-        fallback_ok = co_await execute_http1(connection, request, deadlines, acquire_timeout, stop, state_value, connection.generation_);
+        fallback_ok = co_await execute_http1(connection, request, deadlines, stop, state_value, connection.generation_);
     }
     if (!fallback_ok) {
         throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "upstream renegotiated the protocol repeatedly");
@@ -831,7 +830,7 @@ task<void> http_client_pool::execute_tcp_request(const http_client_request_stora
 #endif
 }
 
-task<bool> http_client_pool::execute_http1(http_client_connection& connection_value, const http_client_request_storage& request, const client_exchange_deadline_tracker& deadlines, const operation_deadline& acquire_timeout, stop_token stop_token_value, http_client_response_state& state_value, std::optional<std::uint64_t> connected_http1_generation) {
+task<bool> http_client_pool::execute_http1(http_client_connection& connection_value, const http_client_request_storage& request, client_exchange_deadline_tracker& deadlines, stop_token stop_token_value, http_client_response_state& state_value, std::optional<std::uint64_t> connected_http1_generation) {
     const bool must_buffer = connection_value.http1_operations_ != 0;
     if (must_buffer && requests_buffered_ >= config_.max_buffered_requests_) {
         throw http_client_error(make_error_code(http_client_errc::queue_full), "HTTP client request buffer is full");
@@ -856,7 +855,7 @@ task<bool> http_client_pool::execute_http1(http_client_connection& connection_va
             --connection_.http1_operations_;
         }
     } operation{*this, connection_value, must_buffer};
-    const auto acquired = co_await connection_value.http1_scheduler_.acquire({.timeout_ = acquire_timeout.timeout(), .stop_token_ = stop_token_value});
+    const auto acquired = co_await connection_value.http1_scheduler_.acquire({.timeout_ = deadlines.active_deadline().timeout(), .stop_token_ = stop_token_value});
     if (!acquired.has_value()) {
         throw_http_client_wait_failure(acquired.status(), "HTTP/1 connection acquire");
     }
@@ -873,10 +872,9 @@ task<bool> http_client_pool::execute_http1(http_client_connection& connection_va
         co_return false;
     }
     try {
-        client_exchange_deadline_tracker attempt_deadlines = deadlines;
         bool reused_http1 = false;
         if (!connection_value.connected_ || connected_http1_generation != connection_value.generation_) {
-            reused_http1 = co_await connection_value.ensure_connected(attempt_deadlines, acquire_timeout, stop_token_value, state_value);
+            reused_http1 = co_await connection_value.ensure_connected(deadlines, stop_token_value, state_value);
         }
         if (connection_value.protocol_ == http_client_connection::protocol_type::http2) {
             co_return false;
@@ -887,7 +885,7 @@ task<bool> http_client_pool::execute_http1(http_client_connection& connection_va
             try {
                 connection_value.capture_connection_info(state_value, reused_http1);
                 http1_client_exchange exchange(*this, connection_value);
-                co_await exchange.run(request, attempt_deadlines, stop_token_value, state_value);
+                co_await exchange.run(request, deadlines, stop_token_value, state_value);
             } catch (...) {
                 failure = std::current_exception();
             }
@@ -903,9 +901,8 @@ task<bool> http_client_pool::execute_http1(http_client_connection& connection_va
             state_value.exchange_control()->prepare_retry();
             retried = true;
             reused_http1 = false;
-            attempt_deadlines = deadlines;
-            const auto retry_acquire = attempt_deadlines.begin_acquire();
-            (void)co_await connection_value.ensure_connected(attempt_deadlines, retry_acquire, stop_token_value, state_value);
+            deadlines.begin_acquire();
+            (void)co_await connection_value.ensure_connected(deadlines, stop_token_value, state_value);
             if (connection_value.protocol_ == http_client_connection::protocol_type::http2) {
                 co_return false;
             }
@@ -1051,7 +1048,7 @@ task<http3_client_connection*> http_client_pool::acquire_http3_connection(std::s
     });
 }
 
-task<bool> http_client_pool::execute_http3(const http_client_request_storage& request, const client_exchange_deadline_tracker& deadlines, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& state, request_admission& admission) {
+task<bool> http_client_pool::execute_http3(const http_client_request_storage& request, client_exchange_deadline_tracker& deadlines, stop_token stop, http_client_response_state& state, request_admission& admission) {
     require_open();
     const auto& route = request.route();
     const auto& versions = route.versions_;
@@ -1093,12 +1090,13 @@ task<bool> http_client_pool::execute_http3(const http_client_request_storage& re
         }
     }
     const bool fresh = request.options_.fresh_connection_;
-    auto* const selected = co_await acquire_http3_connection(host, port, route.server_name_, fresh, acquire_timeout, stop, state);
+    auto* const selected = co_await acquire_http3_connection(host, port, route.server_name_, fresh, deadlines.active_deadline(), stop, state);
     claim_connection(*selected, admission);
     const connection_use_guard use(*this, *selected, fresh);
-    const auto used = co_await selected->execute(request, !required, alt_used, deadlines, acquire_timeout, stop, state);
+    const auto used = co_await selected->execute(request, !required, alt_used, deadlines, stop, state);
     if (!used) {
         advertisement_inbox_.mark_alt_svc_broken(route, host, port);
+        deadlines.begin_acquire();
     }
     co_return used;
 }

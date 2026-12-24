@@ -122,4 +122,86 @@ task<void> pg_transaction::close_cursor(std::string_view name, operation_options
     return state->registration_.attach(state->run_identifier_command("CLOSE ", name, override_operation_options(operations_.options_, std::move(options))));
 }
 
+pg_session::pg_session(db_session& session) :
+    pg_session(session.with_options({})) {}
+
+pg_session::pg_session(const db_session_operations& operations) :
+    operations_(operations) {
+    if (operations_.lock_state()->query_driver() != db_driver::postgresql) {
+        throw std::invalid_argument("pg_session requires PostgreSQL");
+    }
+}
+
+pg_session pg_session::with_options(operation_options options) const {
+    return pg_session(operations_.with_options(std::move(options)));
+}
+
+pg_session pg_session::with_statement_policy(db_statement_policy policy) const {
+    return pg_session(operations_.with_statement_policy(policy));
+}
+
+task<void> pg_session::notify(std::string_view channel, std::string_view payload, operation_options options) const {
+    const auto state = operations_.lock_state();
+    return state->registration_.attach(state->run_statement<void, false>(detail::prepare_db_notify(channel, payload), operations_.statement_policy_, override_operation_options(operations_.options_, std::move(options))));
+}
+
+task<void> pg_session::advisory_lock(std::int64_t key, operation_options options) const {
+    const auto state = operations_.lock_state();
+    const std::array<db_value, 1> params{db_value(key)};
+    return state->registration_.attach(state->run_statement<void, false>({"SELECT \"pg_advisory_lock\"($1::bigint)", detail::clone_db_values(params)}, operations_.statement_policy_, override_operation_options(operations_.options_, std::move(options))));
+}
+
+task<void> pg_session::advisory_lock(std::int32_t class_id, std::int32_t object_id, operation_options options) const {
+    const auto state = operations_.lock_state();
+    const std::array<db_value, 2> params{db_value(class_id), db_value(object_id)};
+    return state->registration_.attach(state->run_statement<void, false>({"SELECT \"pg_advisory_lock\"($1::integer, $2::integer)", detail::clone_db_values(params)}, operations_.statement_policy_, override_operation_options(operations_.options_, std::move(options))));
+}
+
+task<void> pg_session::advisory_lock(std::string_view key, std::int64_t seed, operation_options options) const {
+    const auto state = operations_.lock_state();
+    const std::array<db_value, 2> params{db_value(key), db_value(seed)};
+    return state->registration_.attach(state->run_statement<void, false>({"SELECT \"pg_advisory_lock\"(\"hashtextextended\"($1::text, $2::bigint))", detail::clone_db_values(params)}, operations_.statement_policy_, override_operation_options(operations_.options_, std::move(options))));
+}
+
+task<bool> pg_session::try_advisory_lock(std::int64_t key, operation_options options) const {
+    const auto state = operations_.lock_state();
+    const std::array<db_value, 1> params{db_value(key)};
+    return state->registration_.attach(state->run_statement<bool, false>({"SELECT \"pg_try_advisory_lock\"($1::bigint)", detail::clone_db_values(params)}, operations_.statement_policy_, override_operation_options(operations_.options_, std::move(options))));
+}
+
+task<bool> pg_session::try_advisory_lock(std::int32_t class_id, std::int32_t object_id, operation_options options) const {
+    const auto state = operations_.lock_state();
+    const std::array<db_value, 2> params{db_value(class_id), db_value(object_id)};
+    return state->registration_.attach(state->run_statement<bool, false>({"SELECT \"pg_try_advisory_lock\"($1::integer, $2::integer)", detail::clone_db_values(params)}, operations_.statement_policy_, override_operation_options(operations_.options_, std::move(options))));
+}
+
+task<bool> pg_session::try_advisory_lock(std::string_view key, std::int64_t seed, operation_options options) const {
+    const auto state = operations_.lock_state();
+    const std::array<db_value, 2> params{db_value(key), db_value(seed)};
+    return state->registration_.attach(state->run_statement<bool, false>({"SELECT \"pg_try_advisory_lock\"(\"hashtextextended\"($1::text, $2::bigint))", detail::clone_db_values(params)}, operations_.statement_policy_, override_operation_options(operations_.options_, std::move(options))));
+}
+
+task<bool> pg_session::advisory_unlock(std::int64_t key, operation_options options) const {
+    const auto state = operations_.lock_state();
+    const std::array<db_value, 1> params{db_value(key)};
+    return state->registration_.attach(state->run_statement<bool, false>({"SELECT \"pg_advisory_unlock\"($1::bigint)", detail::clone_db_values(params)}, operations_.statement_policy_, override_operation_options(operations_.options_, std::move(options))));
+}
+
+task<bool> pg_session::advisory_unlock(std::int32_t class_id, std::int32_t object_id, operation_options options) const {
+    const auto state = operations_.lock_state();
+    const std::array<db_value, 2> params{db_value(class_id), db_value(object_id)};
+    return state->registration_.attach(state->run_statement<bool, false>({"SELECT \"pg_advisory_unlock\"($1::integer, $2::integer)", detail::clone_db_values(params)}, operations_.statement_policy_, override_operation_options(operations_.options_, std::move(options))));
+}
+
+task<bool> pg_session::advisory_unlock(std::string_view key, std::int64_t seed, operation_options options) const {
+    const auto state = operations_.lock_state();
+    const std::array<db_value, 2> params{db_value(key), db_value(seed)};
+    return state->registration_.attach(state->run_statement<bool, false>({"SELECT \"pg_advisory_unlock\"(\"hashtextextended\"($1::text, $2::bigint))", detail::clone_db_values(params)}, operations_.statement_policy_, override_operation_options(operations_.options_, std::move(options))));
+}
+
+task<void> pg_session::advisory_unlock_all(operation_options options) const {
+    const auto state = operations_.lock_state();
+    return state->registration_.attach(state->run_statement<void, false>({"SELECT \"pg_advisory_unlock_all\"()", {}}, operations_.statement_policy_, override_operation_options(operations_.options_, std::move(options))));
+}
+
 }  // namespace ruvia

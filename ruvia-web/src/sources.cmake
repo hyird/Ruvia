@@ -49,7 +49,9 @@ ruvia_feature(WEB
         src/context/response_coding_policy.cpp
 
         src/host/env.cpp
+        src/host/log.cpp
 
+        src/json/json_builder.cpp
         src/json/json_codec.cpp
         src/json/json_document.cpp
 
@@ -94,11 +96,13 @@ ruvia_feature(WEB
         include/ruvia/http_server.h
         include/ruvia/http_tunnel.h
         include/ruvia/inbound_buffer.h
+        include/ruvia/json_builder.h
         include/ruvia/json_codec.h
         include/ruvia/json_value.h
         include/ruvia/jwt.h
         include/ruvia/jwt_model.h
         include/ruvia/listen_config.h
+        include/ruvia/log.h
         include/ruvia/middleware.h
         include/ruvia/model_binding.h
         include/ruvia/model_containers.h

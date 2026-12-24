@@ -36,6 +36,7 @@
 #include "http_client_fixture.h"
 #include "http_client_result.h"
 #include "http_server_fixture.h"
+#include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/http1_server_response.h"
@@ -63,7 +64,9 @@ struct observed_connection final {
     std::string offered_alpn_;
     std::string selected_alpn_;
     std::deque<std::string> authorities_;
+#if defined(RUVIA_ENABLE_HTTP2)
     std::deque<ruvia::http2_error_code> resets_;
+#endif
     bool closed_{false};
 };
 
@@ -102,6 +105,7 @@ public:
     std::string alt_svc_;
     std::vector<std::string> extra_alt_svc_;
     std::optional<std::uint64_t> response_age_;
+    std::chrono::milliseconds handshake_delay_{};
 
 private:
     [[nodiscard]] static int obs_idx() {
@@ -141,6 +145,10 @@ private:
             } else {
                 asio::ssl::stream<asio::ip::tcp::socket&> stream(sock, *tls_);
                 SSL_set_ex_data(stream.native_handle(), obs_idx(), &obs);
+                if (handshake_delay_ != 0ms) {
+                    asio::steady_timer delay(sock.get_executor(), handshake_delay_);
+                    co_await delay.async_wait(asio::use_awaitable);
+                }
                 co_await stream.async_handshake(asio::ssl::stream_base::server, asio::use_awaitable);
                 if (const char* name = SSL_get_servername(stream.native_handle(), TLSEXT_NAMETYPE_host_name)) {
                     obs.server_name_ = name;
@@ -249,6 +257,37 @@ private:
 };
 
 #if defined(RUVIA_ENABLE_HTTP3)
+// Delay the first QUIC flight, not the request or the server's response.
+ruvia::task<void> relay_delayed_quic(const ruvia::worker_ref& worker, asio::ip::udp::socket& relay, asio::ip::udp::endpoint server) {
+    std::array<char, 65536> packet;
+    asio::ip::udp::endpoint client;
+    while (relay.is_open()) {
+        asio::ip::udp::endpoint sender;
+        const auto received = co_await ruvia::async_asio<std::size_t>([&](auto done) {
+            relay.async_receive_from(asio::buffer(packet), sender, std::move(done));
+        });
+        if (received.code()) {
+            if (!relay.is_open()) {
+                co_return;
+            }
+            throw std::system_error(received.code());
+        }
+        if (client.port() == 0) {
+            client = sender;
+            (void)co_await ruvia::sleep_for(worker, 150ms);
+            if (!relay.is_open()) {
+                co_return;
+            }
+        }
+        const auto sent = co_await ruvia::async_asio<std::size_t>([&](auto done) {
+            relay.async_send_to(asio::buffer(packet.data(), received.value()), sender == server ? client : server, std::move(done));
+        });
+        if (sent.code() && relay.is_open()) {
+            throw std::system_error(sent.code());
+        }
+    }
+}
+
 class udp_sink final {
 public:
     explicit udp_sink(asio::io_context& io) :
@@ -434,6 +473,24 @@ TEST(Ruvia, http_client_request_routes_sni_and_dial_overrides) {
 }
 
 #if defined(RUVIA_ENABLE_HTTP2)
+TEST(Ruvia, http2_stream_admission_excludes_own_tls_handshake) {
+    using namespace origin_routing_tests;
+    ruvia::test::tls_identity identity("origin.example");
+    ruvia::blocking_pool prep({.thread_count_ = 1});
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    auto att = ruvia::event_loop_attachment(io, {.blocking_pool_ = &prep});
+    routing_peer peer(io, &identity.context_);
+    peer.handshake_delay_ = 150ms;
+    const ruvia::http_client_config cfg{.base_url_ = "https://origin.example", .dial_host_ = "127.0.0.1", .dial_port_ = peer.port(), .connect_timeout_ = std::nullopt, .request_timeout_ = 3s, .acquire_timeout_ = 50ms, .versions_ = {.http1_ = false, .http2_ = true}, .tls_ = {.ca_file_ = identity.ca_file_}};
+    run_client(att, {&peer}, cfg, [](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
+        auto response = unwrap_client(co_await client.executor().get("/slow-handshake").send());
+        EXPECT_EQ(response.protocol_version(), ruvia::http_protocol_version::http2);
+        EXPECT_TRUE(response.ok());
+        (void)unwrap_client(co_await response.bytes());
+    });
+    prep.join();
+}
+
 TEST(Ruvia, http_client_h2_upgrade_version_override_abandoned_upload_and_cross_origin_redirect) {
     using namespace origin_routing_tests;
     ruvia::test::tls_identity id("origin.example");
@@ -487,6 +544,81 @@ TEST(Ruvia, http_client_h2_upgrade_version_override_abandoned_upload_and_cross_o
 #endif
 
 #if defined(RUVIA_ENABLE_HTTP3)
+TEST(Ruvia, http_client_unauthenticated_https_never_dials_alt_svc) {
+    using namespace origin_routing_tests;
+    ruvia::test::tls_identity identity("untrusted.example");
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    auto att = ruvia::event_loop_attachment(io);
+    routing_peer peer(io, &identity.context_);
+    peer.alt_svc_ = R"(h3="127.0.0.2:9443")";
+    std::vector<std::string> candidates;
+    const ruvia::http_client_config cfg{
+        .base_url_ = "https://origin.example",
+        .dial_host_ = "127.0.0.1",
+        .dial_port_ = peer.port(),
+        .address_validator_ = std::make_shared<const ruvia::http_client_address_validator>([&candidates](const ruvia::ip_address& address, ruvia::port_number) {
+        candidates.push_back(address.to_string());
+        return candidates.back() == "127.0.0.1";
+    }),
+        .versions_ = {.http2_ = false, .http3_ = true},
+        .tls_ = {.mode_ = ruvia::client_tls_mode::insecure_skip_verify},
+    };
+    run_client(att, {&peer}, cfg, [&peer](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
+        auto first = unwrap_client(co_await client.executor().get("/learn").send());
+        EXPECT_EQ(first.header("Alt-Svc"), peer.alt_svc_);
+        (void)unwrap_client(co_await first.bytes());
+        EXPECT_EQ(co_await get(client, "/follow", {}, true), first.connection_info().id_);
+    });
+    EXPECT_EQ(candidates, std::vector<std::string>{"127.0.0.1"});
+}
+
+TEST(Ruvia, http3_direct_dial_excludes_admission_timeout_from_quic_handshake) {
+    using namespace origin_routing_tests;
+    ruvia::blocking_pool prep({.thread_count_ = 1});
+    const ruvia::test::tls_identity identity("localhost", "DNS:localhost,IP:127.0.0.1");
+    asio::io_context ports;
+    ruvia::test::tcp_port_reservation tcp(ports);
+    ruvia::test::udp_port_reservation udp(ports);
+    const ruvia::https_service service{.port_ = tcp.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}, .transport_ = ruvia::http3_service{.port_ = udp.endpoint().port()}};
+    ruvia::test::standalone_server_runner server([](ruvia::router& router) {
+        router.get("/direct", [](ruvia::buffered_context& context) -> ruvia::task<ruvia::http_response> {
+            co_return context.text("direct");
+        });
+    }, {.workers_ = {.loop_count_ = 1, .blocking_pool_ = &prep}, .listener_ = ruvia::listen_config{.address_ = "127.0.0.1", .service_ = service}});
+    const auto url = make_url(udp.endpoint().port(), true);
+    ruvia::test::run_on_loop([&udp, &url](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        for (const bool limit_connect : {false, true}) {
+            asio::ip::udp::socket relay(io, {asio::ip::address_v4::loopback(), 0});
+            const ruvia::http_client_config config{.base_url_ = url, .dial_port_ = relay.local_endpoint().port(), .connect_timeout_ = std::nullopt, .request_timeout_ = 3s, .acquire_timeout_ = 50ms, .versions_ = {.http1_ = false, .http2_ = false, .http3_ = true}, .tls_ = {.mode_ = ruvia::client_tls_mode::insecure_skip_verify}};
+            ruvia::task_group tasks(worker);
+            tasks.spawn(relay_delayed_quic(worker, relay, udp.endpoint()));
+            std::exception_ptr failure;
+            try {
+                co_await with_http_client(loop, config, [limit_connect](ruvia::http_client& client) -> ruvia::task<void> {
+                    if (limit_connect) {
+                        const auto timeout = co_await client_error_code(client.executor().get("/direct").configure({.timeouts_ = {.connect_ = 75ms}}).send());
+                        EXPECT_EQ(timeout, std::make_error_code(std::errc::timed_out));
+                    } else {
+                        auto response = unwrap_client(co_await client.executor().get("/direct").send());
+                        EXPECT_EQ(response.protocol_version(), ruvia::http_protocol_version::http3);
+                        EXPECT_EQ(response_text(unwrap_client(co_await response.bytes())), "direct");
+                    }
+                });
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            std::error_code ignored;
+            relay.close(ignored);
+            co_await tasks.join();
+            if (failure) {
+                std::rethrow_exception(failure);
+            }
+        }
+    });
+    server.shutdown();
+    prep.join();
+}
+
 TEST(Ruvia, http_client_alt_svc_fallback_rest_origin_less_and_clear) {
     using namespace origin_routing_tests;
     // 1. Unreachable Alt-Svc falls back to TCP and rests; origin-less alias validates per route; trailing Alt-Svc: clear evicts.

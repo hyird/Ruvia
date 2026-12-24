@@ -8,6 +8,7 @@
 
 #include "ruvia/db_command_set.h"
 #include "ruvia/db_executor.h"
+#include "ruvia/db_session.h"
 #include "ruvia/db_transaction.h"
 
 namespace ruvia {
@@ -24,6 +25,12 @@ db_statement_runner::db_statement_runner(db_transaction& transaction) :
 
 db_statement_runner::db_statement_runner(const db_transaction_operations& transaction) noexcept :
     target_(std::in_place_type<db_transaction_operations>, transaction) {}
+
+db_statement_runner::db_statement_runner(db_session& session) :
+    target_(session.with_options({})) {}
+
+db_statement_runner::db_statement_runner(const db_session_operations& session) noexcept :
+    target_(std::in_place_type<db_session_operations>, session) {}
 
 db_driver db_statement_runner::query_driver() const {
     return std::visit([]<typename surface_type>(const surface_type& target) {

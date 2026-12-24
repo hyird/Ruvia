@@ -472,6 +472,21 @@ public:
         return executor_.pttl(key);
     }
 
+    // Physical Redis storage key prefix (e.g. "users:") and exact physical key
+    // for an entity ID, for callers composing atomic Lua scripts alongside ORM.
+    [[nodiscard]] std::string_view key_prefix() const& RUVIA_LIFETIMEBOUND {
+        return mapping().storage_prefix_;
+    }
+    std::string_view key_prefix() const&& = delete;
+
+    template <typename id_type>
+        requires redis_primary_key_id<id_type, pk_value_type>
+    [[nodiscard]] std::string entity_key(const id_type& id) const {
+        registration_.require_active();
+        detail::redis_scalar_scratch_type id_scratch;
+        return detail::redis_entity_key(mapping().storage_prefix_, detail::encode_redis_primary_key_id<pk_value_type>(id, id_scratch));
+    }
+
     // Explicit schema management. Repository acquisition never creates an
     // index, and an existing index is reported by Redis.
     [[nodiscard]] task<void> create_index() const {

@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
-#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cstddef>
@@ -22,20 +21,12 @@
 #include <utility>
 #include <vector>
 
-#if !defined(_WIN32)
-#if defined(__APPLE__)
-#include <fcntl.h>
-#endif
-#include <sys/socket.h>
-#endif
-
 #include <asio/bind_allocator.hpp>
 #include <asio/bind_executor.hpp>
 #include <asio/buffer.hpp>
 #include <asio/cancellation_signal.hpp>
 #include <asio/error.hpp>
 #include <asio/ip/tcp.hpp>
-#include <asio/ip/v6_only.hpp>
 #include <asio/post.hpp>
 #include <asio/socket_base.hpp>
 #include <asio/ssl.hpp>
@@ -90,26 +81,6 @@ void configure_accepted_socket(asio::ip::tcp::socket& socket) {
     }
 }
 
-#if !defined(_WIN32)
-void bind_tcp_listener(asio::ip::tcp::acceptor& socket, const asio::ip::tcp::endpoint& endpoint, std::optional<bool> ipv6_only) {
-    socket.open(endpoint.protocol());
-    socket.set_option(asio::socket_base::reuse_address(true));
-#if defined(SO_REUSEPORT)
-    const int enabled = 1;
-    if (::setsockopt(socket.native_handle(), SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)) != 0) {
-        throw std::system_error(errno, asio::system_category(), "failed to enable TCP listener SO_REUSEPORT");
-    }
-#else
-    throw std::system_error(asio::error::operation_not_supported, "TCP worker listeners require SO_REUSEPORT");
-#endif
-    if (ipv6_only) {
-        socket.set_option(asio::ip::v6_only(*ipv6_only));
-    }
-    socket.bind(endpoint);
-    socket.listen(asio::socket_base::max_listen_connections);
-}
-#endif
-
 // The scanner also collects the worker's thread heap after an idle interval.
 [[nodiscard]] connection_scanner_options make_connection_scanner_options(const http_server_options& options) noexcept {
     const auto& server = options.server_;
@@ -140,21 +111,16 @@ void inherited_listener_sockets::try_accept(asio::ip::tcp::acceptor& listener, a
     }
 }
 
-void inherited_listener_sockets::prepare_shared_tcp(asio::io_context& io, const asio::ip::tcp::endpoint& endpoint, std::optional<bool> ipv6_only, std::size_t workers) {
-    std::call_once(tcp_ready_, [this, &io, &endpoint, ipv6_only, workers] {
+void inherited_listener_sockets::prepare_shared_tcp(const asio::ip::tcp::endpoint& endpoint, std::optional<bool> ipv6_only, std::size_t workers) {
+    std::call_once(tcp_ready_, [this, &endpoint, ipv6_only, workers] {
         if (!tcp_.empty()) {
             return;
         }
-        asio::ip::tcp::acceptor listener(io);
-        bind_tcp_listener(listener, endpoint, ipv6_only);
         inherited_listener_sockets pending({}, {});
         pending.tcp_.reserve(workers);
-        for (std::size_t i = 0; i < workers; ++i) {
-            const int fd = ::fcntl(listener.native_handle(), F_DUPFD_CLOEXEC, 0);
-            if (fd == -1) {
-                throw std::system_error(errno, asio::system_category(), "failed to share TCP listener");
-            }
-            pending.tcp_.push_back(fd);
+        pending.tcp_.push_back(bind_tcp_listener(endpoint, ipv6_only).release());
+        for (std::size_t i = 1; i < workers; ++i) {
+            pending.tcp_.push_back(duplicate_native_socket(pending.tcp_.front(), socket_duplication::internal).release());
         }
         tcp_.swap(pending.tcp_);
     });
@@ -213,13 +179,13 @@ windows_acceptor::business_worker worker_connections::acceptor_target() noexcept
         .worker_ = worker_,
         .load_ = &connection_count_,
         .target_ = this,
-        .adopt_ = [](void* target, std::size_t listener_index, windows_accepted_socket accepted) {
+        .adopt_ = [](void* target, std::size_t listener_index, socket_owner accepted) {
         static_cast<worker_connections*>(target)->adopt_socket(listener_index, std::move(accepted));
     },
     };
 }
 
-void worker_connections::adopt_socket(std::size_t listener_index, windows_accepted_socket accepted) {
+void worker_connections::adopt_socket(std::size_t listener_index, socket_owner accepted) {
     assert(worker_.is_current());
     // A listener removed since the acceptor took the socket admits nothing:
     // the socket closes with `accepted`.
@@ -255,29 +221,28 @@ void worker_connections::prepare() {
         throw;
     }
 }
-void worker_connections::prepare_listener_resources(std::size_t index) {
+void worker_connections::prepare_listener_resources(std::size_t index, [[maybe_unused]] listener_socket_sources sources) {
     auto& configured = *listeners_[index];
     if (configured.session_.tls() && !configured.session_.tls_context_) {
         configure_http_server_tls_contexts(configured.session_, static_cast<bool>(options_.tls_client_hello_));
     }
 #if !defined(_WIN32)
-    auto& socket = configured.socket_;
+    if (!configured.externally_accepted_) {
+        socket_owner socket;
+        if (sources.tcp_) {
+            // Keep the live accept queue untouched until every owner is ready.
+            auto& previous = *listeners_[*sources.tcp_];
+            socket = duplicate_native_socket(previous.socket_.native_handle(), socket_duplication::internal);
+        } else {
 #if defined(__APPLE__)
-    if (configured.inherited_ && !configured.externally_accepted_ && options_.worker_count_ > 1) {
-        configured.inherited_->prepare_shared_tcp(io_, configured.endpoint_, configured.session_.ipv6_only_, options_.worker_count_);
-    }
+            if (configured.inherited_ && options_.worker_count_ > 1) {
+                configured.inherited_->prepare_shared_tcp(configured.endpoint_, configured.session_.ipv6_only_, options_.worker_count_);
+            }
 #endif
-    const auto inherited = configured.inherited_ != nullptr ? configured.inherited_->claim_tcp(worker_index_) : invalid_native_socket;
-    if (inherited != invalid_native_socket) {
-        // Checked to listen on this endpoint when it was handed over.
-        std::error_code error;
-        socket.assign(configured.endpoint_.protocol(), inherited, error);
-        if (error) {
-            close_native_socket(inherited);
-            throw std::system_error(error, "failed to adopt an inherited TCP listener socket");
+            const auto inherited = configured.inherited_ ? configured.inherited_->claim_tcp(worker_index_) : invalid_native_socket;
+            socket = inherited == invalid_native_socket ? bind_tcp_listener(configured.endpoint_, configured.session_.ipv6_only_) : socket_owner(inherited);
         }
-    } else if (!configured.externally_accepted_) {
-        bind_tcp_listener(socket, configured.endpoint_, configured.session_.ipv6_only_);
+        std::move(socket).assign_to(configured.socket_, configured.endpoint_.protocol(), "failed to adopt a TCP listener socket");
     }
 #endif
     tasks_.spawn(retire_listener(index));
@@ -288,11 +253,15 @@ void worker_connections::prepare_listener_resources(std::size_t index) {
 #if defined(_WIN32)
         configured.http3_->open(nullptr);
 #else
-        configured.http3_->open(configured.inherited_.get());
+        configured.http3_->open(configured.inherited_.get(), sources.udp_ ? listeners_[*sources.udp_]->http3_.get() : nullptr);
 #endif
     }
 #endif
 #if defined(__APPLE__)
+    if (sources.tcp_) {
+        // Overlapping generations must also share Darwin's accept mutex.
+        configured.inherited_ = listeners_[*sources.tcp_]->inherited_;
+    }
     if (configured.socket_.is_open()) {
         configured.socket_.non_blocking(true);
         configured.socket_.set_option(asio::socket_base::enable_connection_aborted(true));
@@ -372,7 +341,7 @@ void worker_connections::prepare_listener(const listener_entry& entry, prepared_
             add_http3_endpoint(index, *entry.http3_slot_);
         }
 #endif
-        prepare_listener_resources(index);
+        prepare_listener_resources(index, entry.sources_);
     } catch (...) {
         if (listeners_[index]->prepared_) {
             discard_listener(index);
@@ -442,15 +411,10 @@ listener_socket_duplicates worker_connections::duplicate_listener(std::size_t in
     }
     auto& configured = *listeners_[index];
     listener_socket_duplicates duplicates;
-    duplicates.tcp_ = duplicate_native_socket(configured.socket_.native_handle());
+    duplicates.tcp_ = duplicate_native_socket(configured.socket_.native_handle(), socket_duplication::export_for_exec);
 #if defined(RUVIA_ENABLE_HTTP3)
     if (configured.http3_) {
-        try {
-            duplicates.udp_ = configured.http3_->duplicate_socket();
-        } catch (...) {
-            close_native_socket(duplicates.tcp_);
-            throw;
-        }
+        duplicates.udp_ = configured.http3_->duplicate_socket();
     }
 #endif
     return duplicates;
@@ -874,16 +838,7 @@ void worker_connections::report_session_failure(tcp_socket_type& socket, std::st
 }
 
 void worker_connections::adopt_connection(const listener_endpoint& endpoint, native_socket native, adopt_options options) {
-    struct native_owner final {
-        explicit native_owner(native_socket socket) noexcept :
-            socket_(socket) {}
-        native_owner(const native_owner&) = delete;
-        native_owner& operator=(const native_owner&) = delete;
-        ~native_owner() {
-            close_native_socket(socket_);
-        }
-        native_socket socket_;
-    } owner{native};
+    socket_owner owner(native);
     assert(worker_.is_current() && http_server_worker_running(state_));
     // Synchronous owner-local adoption cannot acquire the host's async gate.
     // Resolve against the worker's actual admission state, never a second catalog.
@@ -899,12 +854,8 @@ void worker_connections::adopt_connection(const listener_endpoint& endpoint, nat
         throw std::invalid_argument("no connection service serves this endpoint");
     }
     tcp_socket_type socket(io_);
+    std::move(owner).assign_to(socket, target.protocol(), "failed to adopt an accepted connection");
     std::error_code error;
-    socket.assign(target.protocol(), native, error);
-    if (error) {
-        throw std::system_error(error, "failed to adopt an accepted connection");
-    }
-    owner.socket_ = invalid_native_socket;
     (void)socket.remote_endpoint(error);
     if (error) {
         throw std::invalid_argument("adopted connection must be a connected TCP socket");

@@ -106,6 +106,10 @@ task<void> http_server::start() & {
 task<void> http_server::remove_listener(const listener_endpoint& endpoint, listener_remove_options options) & {
     return state_->remove(worker(), detail::listener_target(endpoint), options);
 }
+task<void> http_server::replace_listener(const listener_endpoint& endpoint, listen_config config, listener_remove_options options) & {
+    auto input = state_->own_listener_configs(std::ref(config));
+    return state_->replace(worker(), detail::listener_target(endpoint), std::move(input), options);
+}
 task<void> http_server::wait_connections_closed(const listener_endpoint& endpoint, operation_options options) & {
     return state_->wait_connections(worker(), detail::listener_target(endpoint), std::move(options));
 }
@@ -139,6 +143,10 @@ task<void> listener_controls::add_listener(worker_ref caller, listen_config conf
 }
 task<void> listener_controls::remove_listener(worker_ref caller, const listener_endpoint& endpoint, listener_remove_options options) & {
     return backend_->remove(std::move(caller), detail::listener_target(endpoint), options);
+}
+task<void> listener_controls::replace_listener(worker_ref caller, const listener_endpoint& endpoint, listen_config config, listener_remove_options options) & {
+    auto input = backend_->own(std::ref(config));
+    return backend_->replace(std::move(caller), detail::listener_target(endpoint), std::move(input), options);
 }
 task<void> listener_controls::wait_connections_closed(worker_ref caller, const listener_endpoint& endpoint, operation_options options) & {
     return backend_->wait_connections(std::move(caller), detail::listener_target(endpoint), std::move(options));

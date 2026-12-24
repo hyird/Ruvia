@@ -28,6 +28,7 @@
 #include "context/inline_storage.h"
 #include "http_uri_host.h"
 #include "ruvia/asio_ip_endpoint.h"
+#include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/capability_scope.h"
 #include "ruvia/dns_resolver.h"
@@ -59,6 +60,31 @@ namespace detail {
 
 void set_client_request_header(std::vector<http_header>& headers, std::string_view name, std::string_view value) {
     editable_http_headers(headers).set(name, value);
+}
+
+void set_client_basic_auth_header(std::vector<http_header>& headers, std::string_view username, std::string_view password) {
+    // RFC 7617 §2: user-id must not contain ':' and credentials must not carry
+    // NUL or line breaks.
+    if (username.find(':') != std::string_view::npos || username.find_first_of("\r\n\0", 0, 3) != std::string_view::npos || password.find_first_of("\r\n\0", 0, 3) != std::string_view::npos) {
+        throw std::invalid_argument("HTTP Basic credentials must not contain ':' in username or CR/LF/NUL bytes");
+    }
+    std::string raw;
+    raw.reserve(username.size() + 1U + password.size());
+    raw.append(username);
+    raw.push_back(':');
+    raw.append(password);
+    std::string header_value("Basic ");
+    header_value.append(base64_encode(raw));
+    set_client_request_header(headers, "Authorization", header_value);
+}
+
+void set_client_bearer_auth_header(std::vector<http_header>& headers, std::string_view token) {
+    if (token.empty() || !is_valid_http_header_value(token)) {
+        throw std::invalid_argument("HTTP Bearer token must be a non-empty valid header value");
+    }
+    std::string header_value("Bearer ");
+    header_value.append(token);
+    set_client_request_header(headers, "Authorization", header_value);
 }
 
 void append_client_request_headers(std::vector<http_header>& headers, std::span<const http_header_view> fields) {
@@ -186,12 +212,13 @@ void validate_non_authority_route_overrides(const std::optional<std::string>& di
 template <typename options_type>
 void assign_stored_request_options(http_client_stored_request_options& target, options_type&& options) {
     // Binding every member keeps this conversion exhaustive: a new option fails to compile here.
-    auto&& [decode_content, field_source, fresh_connection, timeouts, informational, authority, dial_host, dial_port, server_name, versions] = options;
+    auto&& [decode_content, field_source, fresh_connection, allow_replay, timeouts, informational, authority, dial_host, dial_port, server_name, versions] = options;
     (void)informational;
     validate_non_authority_route_overrides(dial_host, dial_port, server_name, versions);
     target.decode_content_ = decode_content;
     target.field_source_ = field_source;
     target.fresh_connection_ = fresh_connection;
+    target.allow_replay_ = allow_replay;
     target.timeouts_ = timeouts;
     if constexpr (!std::is_lvalue_reference_v<options_type>) {
         if (authority) {
@@ -1080,8 +1107,8 @@ task<tl::expected<std::vector<ip_address>, http_client_failure>> http_executor::
     registration_.require_active();
     require_client_host_lookup(host, pool_->worker());
     auto merged = override_operation_options(options_, {.timeout_ = options.timeout_});
-    if (!merged.timeout_) {
-        merged.timeout_ = operation_timeout(pool_->config().connect_timeout_);
+    if (!merged.timeout_ && pool_->config().connect_timeout_) {
+        merged.timeout_ = operation_timeout(*pool_->config().connect_timeout_);
     }
     return registration_.attach(resolve_dns_owned(pool_->worker(), std::string(host), std::move(merged), pool_owner_, std::move(options.stop_token_), host_stop_token_));
 }

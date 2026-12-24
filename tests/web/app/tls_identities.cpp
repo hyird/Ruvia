@@ -8,6 +8,7 @@
 
 #include "request_stream_fixture.h"
 #include "ruvia/request_stream.h"
+#include "ruvia/server_connection.h"
 #include "ruvia/streaming.h"
 #include "ruvia/tls_certificate_store.h"
 #if defined(RUVIA_ENABLE_HTTP3)
@@ -290,7 +291,7 @@ std::shared_ptr<const ruvia::tls_certificate_selector> retiring_selector(ruvia::
             }
         }
     };
-    return std::make_shared<const ruvia::tls_certificate_selector>([g = std::make_unique<guard>(std::move(action), failure)](const ruvia::tls_certificate_selection&) -> std::optional<ruvia::tls_certificate_id> {
+    return std::make_shared<const ruvia::tls_certificate_selector>([g = std::make_unique<guard>(std::move(action), failure)](const ruvia::tls_certificate_selection&) -> std::optional<ruvia::tls_certificate_selection_result> {
         return 1;
     });
 }
@@ -420,6 +421,53 @@ TEST(Ruvia, https_identities_are_replaced_at_runtime_for_new_handshakes) {
     EXPECT_THROW(rt.call0(group.replace_tls_identities(rt.w0(), https, make_second())), std::logic_error);
 }
 
+TEST(Ruvia, certificate_selector_applies_tcp_policy_to_http_and_raw_alpn) {
+    const ruvia::test::tls_identity identity("localhost");
+    worker_pool_fixture rt(1);
+    const auto store = std::make_shared<ruvia::tls_certificate_store>();
+    rt.call0(store->insert_or_assign(rt.w0(), 1, file_id(identity)));
+    const auto selector = std::make_shared<const ruvia::tls_certificate_selector>([](const ruvia::tls_certificate_selection& input) {
+        if (input.server_name_ == "invalid.test") {
+            return ruvia::tls_certificate_selection_result{1, static_cast<ruvia::tls_version>(0)};
+        }
+        return ruvia::tls_certificate_selection_result{1, std::nullopt, input.server_name_ == "allow.test"};
+    });
+    const ruvia::tls_config tls{.identities_ = ruvia::tls_selected_identities{.store_ = store, .select_ = selector}};
+    asio::io_context io;
+    ruvia::test::tcp_port_reservation http(io), raw(io), custom(io);
+    ruvia::http_server server(rt.primary(), {.request_stream_ = &answer_hello_stream, .connection_ = [](ruvia::server_connection& connection) {
+        return connection.finish();
+    }});
+    rt.call0(start_single_with_listeners(server, {
+                                                     {.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = http.endpoint().port(), .tls_ = tls, .dispatch_ = ruvia::http_dispatch::request_stream}},
+                                                     {.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = raw.endpoint().port(), .tls_ = ruvia::connection_tls{.config_ = tls}}},
+                                                     {.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = custom.endpoint().port(), .tls_ = ruvia::connection_tls{.config_ = tls, .alpn_ = {"unused", "h2", "h2x", "echo/1"}}}},
+                                                 }));
+    auto client = tls_client(TLS1_2_VERSION);
+    const auto negotiate = [&](const asio::ip::tcp::endpoint& endpoint, const char* sni, std::string_view offer) {
+        if (SSL_CTX_set_alpn_protos(client.native_handle(), reinterpret_cast<const unsigned char*>(offer.data()), static_cast<unsigned int>(offer.size())) != 0) {
+            throw std::runtime_error("cannot configure test ALPN");
+        }
+        const auto stream = connect_tls(io, client, endpoint, sni);
+        const unsigned char* selected = nullptr;
+        unsigned int size = 0;
+        SSL_get0_alpn_selected(stream->native_handle(), &selected, &size);
+        return std::string(reinterpret_cast<const char*>(selected), size);
+    };
+    constexpr std::string_view both = "\x02h2\x08http/1.1";
+    for (const auto& endpoint : {http.endpoint(), raw.endpoint()}) {
+        EXPECT_EQ(negotiate(endpoint, "disable.test", both), "http/1.1");
+        EXPECT_THROW(negotiate(endpoint, "disable.test", "\x02h2"), std::system_error);
+        EXPECT_THROW(negotiate(endpoint, "invalid.test", both), std::system_error);
+    }
+    constexpr std::string_view custom_offer =
+        "\x02h2\x06"
+        "echo/1\x03h2x";
+    EXPECT_EQ(negotiate(custom.endpoint(), "disable.test", custom_offer), "h2x");
+    EXPECT_EQ(negotiate(custom.endpoint(), "allow.test", custom_offer), "h2");
+    rt.call0(server.shutdown());
+}
+
 TEST(Ruvia, certificate_library_mutations_selection_and_shared_hosts) {
     const ruvia::test::tls_identity rsa("rsa", "DNS:localhost,IP:127.0.0.1"), repl("replacement", "DNS:localhost,IP:127.0.0.1");
     const ruvia::test::tls_identity ec("ec", "DNS:localhost,DNS:deny.test,DNS:unknown.test,DNS:throw.test,IP:127.0.0.1", true), next_ec("next-ec", "DNS:localhost,DNS:deny.test,DNS:unknown.test,DNS:throw.test,IP:127.0.0.1", true);
@@ -454,7 +502,7 @@ TEST(Ruvia, certificate_library_mutations_selection_and_shared_hosts) {
     ruvia::test::tcp_port_reservation group_port(io), single_port(io), mtls_port(io), limited_port(io);
     std::binary_semaphore selecting{0}, release{0};
     std::atomic<unsigned> bad_meta{0}, calls{0};
-    const auto selector = std::make_shared<const ruvia::tls_certificate_selector>([&](const ruvia::tls_certificate_selection& in) -> std::optional<ruvia::tls_certificate_id> {
+    const auto selector = std::make_shared<const ruvia::tls_certificate_selector>([&](const ruvia::tls_certificate_selection& in) -> std::optional<ruvia::tls_certificate_selection_result> {
         ++calls;
         if (in.connection_id_ == 0 || in.remote_address_ != *ruvia::ip_address::try_parse("127.0.0.1") || in.remote_port_ == 0 || !in.local_address_ || *in.local_address_ != *ruvia::ip_address::try_parse("127.0.0.1") || in.local_port_ == 0 || in.cipher_suites_.empty()) {
             ++bad_meta;

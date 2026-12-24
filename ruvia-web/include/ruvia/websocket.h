@@ -65,6 +65,30 @@ struct websocket_route_config final {
     websocket_server_deflate_options deflate_{};
     // 单会话接收消息上限（含解压后）；unlimited 继承服务器上限，只能收紧。
     protocol_byte_limit max_message_bytes_{};
+    // 单会话发送消息上限（压缩前）；unlimited 继承服务器上限，设值时独立于接收上限生效。
+    protocol_byte_limit max_send_message_bytes_{};
+};
+
+// Owning copy of a received WebSocket data message, safe to keep across
+// subsequent read() calls or forward across workers/channels.
+struct websocket_owned_message final {
+    websocket_opcode opcode_{websocket_opcode::text};
+    std::string payload_{};
+
+    [[nodiscard]] bool is_text() const noexcept {
+        return opcode_ == websocket_opcode::text;
+    }
+    [[nodiscard]] bool is_binary() const noexcept {
+        return opcode_ == websocket_opcode::binary;
+    }
+    [[nodiscard]] std::string_view text() const& noexcept RUVIA_LIFETIMEBOUND {
+        return payload_;
+    }
+    std::string_view text() const&& = delete;
+    [[nodiscard]] byte_view bytes() const& noexcept RUVIA_LIFETIMEBOUND {
+        return as_bytes(payload_);
+    }
+    byte_view bytes() const&& = delete;
 };
 
 struct websocket_send_options final {
@@ -149,6 +173,10 @@ public:
     /// ends only this read with std::system_error (operation_canceled or
     /// timed_out); buffered input, the read lane and the session stay usable.
     [[nodiscard]] task<std::optional<websocket_message>> read(operation_options operation = {}) &;
+    // Reads the next message and copies its payload into an owning value before
+    // returning, so callers can safely retain it across subsequent reads or
+    // forward it to channels/other workers.
+    [[nodiscard]] task<std::optional<websocket_owned_message>> read_owned(operation_options operation = {}) &;
 
     /// Payloads are owned before returning: borrowed bytes are copied, an
     /// exact std::string rvalue transfers its existing allocation.

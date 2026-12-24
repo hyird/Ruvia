@@ -540,7 +540,7 @@ task<void> http_server_group_state::add_connection_service_owned(std::shared_ptr
     auto lease = co_await self->gate_.acquire(caller);
     self->require_open();
     if (self->started_) {
-        co_await run_add_locked(*self, std::move(caller), std::move(input), true, {});
+        co_await install_listeners(*self, std::move(caller), std::move(input), true, {});
         co_return;
     }
     co_await self->build_callbacks(caller);
@@ -559,7 +559,7 @@ task<void> http_server_group_state::adopt_owned(std::shared_ptr<http_server_grou
         throw std::out_of_range("HTTP server group worker index");
     }
     co_await control(caller, self->workers_[index], [&socket, &endpoint, &options](http_server_state& state) {
-        state.adopt(endpoint.view(), std::exchange(socket.socket_, invalid_native_socket), options.view());
+        state.adopt(endpoint.view(), socket.release(), options.view());
     });
 }
 

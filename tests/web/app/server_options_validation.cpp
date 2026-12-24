@@ -226,7 +226,7 @@ TEST(Ruvia, listener_and_tls_config_validation_matrix) {
     EXPECT_THROW(app.set_workers({.process_signal_handlers_ = static_cast<ruvia::process_signal_handler_policy>(0xFF)}), std::invalid_argument);
 
     const auto store = std::make_shared<ruvia::tls_certificate_store>();
-    const auto selector = std::make_shared<const ruvia::tls_certificate_selector>([](const ruvia::tls_certificate_selection&) -> std::optional<ruvia::tls_certificate_id> {
+    const auto selector = std::make_shared<const ruvia::tls_certificate_selector>([](const ruvia::tls_certificate_selection&) -> std::optional<ruvia::tls_certificate_selection_result> {
         return std::nullopt;
     });
     for (auto tls : std::initializer_list<ruvia::tls_config>{

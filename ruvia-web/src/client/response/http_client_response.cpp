@@ -619,6 +619,23 @@ std::string http_client_response_bytes::take_text() && {
     return owned;
 }
 
+std::optional<http_client_failure> classify_http_client_exception(const std::exception_ptr& error) noexcept {
+    if (!error) {
+        return std::nullopt;
+    }
+    try {
+        std::rethrow_exception(error);
+    } catch (const http_client_error& client_error) {
+        try {
+            return http_client_failure::from_error(client_error);
+        } catch (...) {
+            return std::nullopt;
+        }
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
 const std::error_category& http_client_category() noexcept {
     class category final : public std::error_category {
     public:

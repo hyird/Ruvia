@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <forward_list>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -22,8 +23,13 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/crypto.h"
+#include "ruvia/http_field_syntax.h"
+#include "ruvia/http_header.h"
+#include "ruvia/http_status.h"
 #include "ruvia/json_codec.h"
+#include "ruvia/jwt_model.h"
 #include "ruvia/utf8.h"
+#include "security/asymmetric_verifier.h"
 #include "security/jwt_numeric_date.h"
 
 namespace ruvia {
@@ -826,13 +832,24 @@ tl::expected<std::string, jwt_error> sign_jwt_with_custom_members(std::string_vi
     return token;
 }
 
+// The credential views borrow either the standalone call's options or the
+// immutable middleware state. Only the latter retains a plan across requests.
+struct prepared_jwt_key final {
+    jwt_algorithm algorithm_;
+    std::variant<jwt_hmac_key, asymmetric_verifier> credential_;
+    std::string_view id_;
+};
+
+using jwt_key_ring = std::vector<prepared_jwt_key>;
+using jwt_verification_plan = std::variant<prepared_jwt_key, jwt_key_ring>;
+
 namespace {
 
 constexpr std::size_t min_rs256_signature_bytes = 256;
 constexpr std::size_t max_rs256_signature_bytes = 2048;
 constexpr std::size_t fixed_p1363_or_ed25519_signature_bytes = 64;
 
-[[nodiscard]] tl::expected<jwt_algorithm, jwt_error> validate_single_verification_credential(const jwt_verification_key::credential_type& credential) {
+[[nodiscard]] tl::expected<prepared_jwt_key, jwt_error> prepare_jwt_key(const jwt_verification_key::credential_type& credential, std::string_view id = {}) {
     if (const auto* hmac_key = std::get_if<jwt_hmac_key>(&credential)) {
         const auto alg = try_jwt_algorithm_from_hmac(hmac_key->algorithm_);
         const auto digest = try_hmac_digest_from_jwt(hmac_key->algorithm_);
@@ -842,21 +859,22 @@ constexpr std::size_t fixed_p1363_or_ed25519_signature_bytes = 64;
         if (const auto valid = validate_jwt_hmac_secret(hmac_digest_size(*digest), hmac_key->secret_.view()); !valid) {
             return tl::unexpected(valid.error());
         }
-        return *alg;
+        return prepared_jwt_key{*alg, *hmac_key, id};
     }
     const auto& asym_key = std::get<jwt_asymmetric_public_key>(credential);
     const auto alg = try_jwt_algorithm_from_asymmetric(asym_key.algorithm_);
     if (!alg) {
         return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "unsupported JWT asymmetric verification algorithm"));
     }
-    if (asym_key.public_key_pem_.empty()) {
-        return tl::unexpected(jwt_error(jwt_error_code::invalid_key, "asymmetric JWT verification requires public key PEM"));
+    auto verifier = asymmetric_verifier::from_pem(asym_key.algorithm_, asym_key.public_key_pem_.view());
+    if (!verifier) {
+        return tl::unexpected(map_asymmetric_crypto_error(verifier.error(), false));
     }
-    return *alg;
+    return prepared_jwt_key{*alg, std::move(*verifier), id};
 }
 
-[[nodiscard]] tl::expected<void, jwt_error> verify_jwt_signature_credential(const jwt_verification_key::credential_type& credential, std::string_view signing_input, std::string_view encoded_signature) {
-    if (const auto* hmac_key = std::get_if<jwt_hmac_key>(&credential)) {
+[[nodiscard]] tl::expected<void, jwt_error> verify_jwt_signature_credential(const prepared_jwt_key& key, std::string_view signing_input, std::string_view encoded_signature) {
+    if (const auto* hmac_key = std::get_if<jwt_hmac_key>(&key.credential_)) {
         const auto digest = *try_hmac_digest_from_jwt(hmac_key->algorithm_);
         if (signing_input.size() > hmac_max_input_size) {
             return tl::unexpected(jwt_error(jwt_error_code::malformed_token, "JWT signing input exceeds HMAC limit"));
@@ -875,8 +893,8 @@ constexpr std::size_t fixed_p1363_or_ed25519_signature_bytes = 64;
         return {};
     }
 
-    const auto& asym_key = std::get<jwt_asymmetric_public_key>(credential);
-    if (asym_key.algorithm_ == asymmetric_signature_algorithm::es256 || asym_key.algorithm_ == asymmetric_signature_algorithm::eddsa) {
+    const auto& verifier = std::get<asymmetric_verifier>(key.credential_);
+    if (key.algorithm_ == jwt_algorithm::es256 || key.algorithm_ == jwt_algorithm::eddsa) {
         constexpr std::size_t expected_encoded_size = base64_encoded_size(fixed_p1363_or_ed25519_signature_bytes, base64_padding::forbidden);
         if (encoded_signature.size() != expected_encoded_size) {
             return tl::unexpected(jwt_error(jwt_error_code::signature_mismatch, "JWT signature size mismatch"));
@@ -886,7 +904,7 @@ constexpr std::size_t fixed_p1363_or_ed25519_signature_bytes = 64;
         if (!decoded_len || *decoded_len != fixed_p1363_or_ed25519_signature_bytes) {
             return tl::unexpected(jwt_error(jwt_error_code::signature_mismatch, "JWT signature encoding invalid"));
         }
-        const auto verified = verify_asymmetric(asym_key.algorithm_, asym_key.public_key_pem_.view(), as_bytes(signing_input), decoded_sig);
+        const auto verified = verifier.verify(as_bytes(signing_input), decoded_sig);
         if (!verified) {
             return tl::unexpected(map_asymmetric_crypto_error(verified.error(), false));
         }
@@ -903,14 +921,14 @@ constexpr std::size_t fixed_p1363_or_ed25519_signature_bytes = 64;
     if (!decoded_len || *decoded_len < min_rs256_signature_bytes || *decoded_len > max_rs256_signature_bytes) {
         return tl::unexpected(jwt_error(jwt_error_code::signature_mismatch, "JWT signature encoding invalid"));
     }
-    const auto verified = verify_asymmetric(asym_key.algorithm_, asym_key.public_key_pem_.view(), as_bytes(signing_input), byte_view(decoded_sig.data(), *decoded_len));
+    const auto verified = verifier.verify(as_bytes(signing_input), byte_view(decoded_sig.data(), *decoded_len));
     if (!verified) {
         return tl::unexpected(map_asymmetric_crypto_error(verified.error(), false));
     }
     return {};
 }
 
-[[nodiscard]] tl::expected<std::pair<jwt_payload, std::string>, jwt_error> verify_jwt_internal(const jwt_verify_options& options) {
+[[nodiscard]] tl::expected<jwt_verification_plan, jwt_error> prepare_jwt_verification(const jwt_verify_options& options) {
     if (options.max_token_bytes_ == 0) {
         throw std::invalid_argument("JWT max_token_bytes must be greater than zero");
     }
@@ -921,49 +939,38 @@ constexpr std::size_t fixed_p1363_or_ed25519_signature_bytes = 64;
         return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT expiration claim policy is invalid"));
     }
 
-    std::optional<jwt_verification_key::credential_type> single_credential;
-    jwt_algorithm single_algorithm = jwt_algorithm::hs256;
-    std::span<const jwt_verification_key> multi_keys{};
-    std::vector<jwt_algorithm> multi_algorithms;
-
-    if (const auto* keys_span = std::get_if<borrowed_span<jwt_verification_key>>(&options.key_.credential())) {
-        if (keys_span->empty()) {
+    const auto& credential = options.key_.credential();
+    if (const auto* keys = std::get_if<borrowed_span<jwt_verification_key>>(&credential)) {
+        if (keys->empty()) {
             return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT verification key set must not be empty"));
         }
-        multi_keys = keys_span->view();
-        multi_algorithms.reserve(multi_keys.size());
-        for (std::size_t i = 0; i < multi_keys.size(); ++i) {
-            const auto& entry = multi_keys[i];
-            if (!entry.key_id().empty() && !::ruvia::is_valid_utf8(entry.key_id())) {
+        jwt_key_ring ring;
+        ring.reserve(keys->view().size());
+        for (const auto& entry : keys->view()) {
+            const auto id = entry.key_id();
+            if (!::ruvia::is_valid_utf8(id)) {
                 return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT verification key_id must be well-formed UTF-8"));
             }
-            const auto valid_alg = validate_single_verification_credential(entry.credential());
-            if (!valid_alg) {
-                return tl::unexpected(valid_alg.error());
+            if (std::ranges::find(ring, id, &prepared_jwt_key::id_) != ring.end()) {
+                return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT verification key_id values must be unique"));
             }
-            multi_algorithms.push_back(*valid_alg);
-            for (std::size_t j = 0; j < i; ++j) {
-                if (multi_keys[j].key_id() == entry.key_id()) {
-                    return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT verification key_id values must be unique"));
-                }
+            auto key = prepare_jwt_key(entry.credential(), id);
+            if (!key) {
+                return tl::unexpected(std::move(key).error());
             }
+            ring.push_back(std::move(*key));
         }
-    } else if (const auto* hmac_key = std::get_if<jwt_hmac_key>(&options.key_.credential())) {
-        single_credential.emplace(*hmac_key);
-        const auto valid_alg = validate_single_verification_credential(*single_credential);
-        if (!valid_alg) {
-            return tl::unexpected(valid_alg.error());
-        }
-        single_algorithm = *valid_alg;
-    } else {
-        single_credential.emplace(std::get<jwt_asymmetric_public_key>(options.key_.credential()));
-        const auto valid_alg = validate_single_verification_credential(*single_credential);
-        if (!valid_alg) {
-            return tl::unexpected(valid_alg.error());
-        }
-        single_algorithm = *valid_alg;
+        return jwt_verification_plan(std::move(ring));
     }
+    const auto* hmac = std::get_if<jwt_hmac_key>(&credential);
+    auto key = hmac ? prepare_jwt_key(*hmac) : prepare_jwt_key(std::get<jwt_asymmetric_public_key>(credential));
+    if (!key) {
+        return tl::unexpected(std::move(key).error());
+    }
+    return jwt_verification_plan(std::move(*key));
+}
 
+[[nodiscard]] verified_jwt verify_jwt_internal(const jwt_verify_options& options, const jwt_verification_plan& plan) {
     if (options.token_.size() > options.max_token_bytes_) {
         return tl::unexpected(jwt_error(jwt_error_code::malformed_token, "JWT exceeds max_token_bytes"));
     }
@@ -978,41 +985,35 @@ constexpr std::size_t fixed_p1363_or_ed25519_signature_bytes = 64;
     if (parts->header_.size() > max_jwt_encoded_header_bytes) {
         return tl::unexpected(jwt_error(jwt_error_code::invalid_header, "JWT JOSE header exceeds maximum size"));
     }
-    if (!single_credential.has_value()) {
+    if (const auto* ring = std::get_if<jwt_key_ring>(&plan)) {
         auto parsed_header = decode_jose_header_segment(parts->header_);
         if (!parsed_header) {
             return tl::unexpected(std::move(parsed_header).error());
         }
         parsed_alg = std::move(parsed_header->algorithm_);
-        std::optional<std::size_t> matched_index;
         const std::string_view token_kid = parsed_header->key_id_.has_value() ? std::string_view(*parsed_header->key_id_) : std::string_view{};
-        for (std::size_t i = 0; i < multi_keys.size(); ++i) {
-            if (multi_keys[i].key_id() == token_kid) {
-                matched_index = i;
-                break;
-            }
-        }
-        if (!matched_index.has_value()) {
+        const auto matched = std::ranges::find(*ring, token_kid, &prepared_jwt_key::id_);
+        if (matched == ring->end()) {
             return tl::unexpected(jwt_error(jwt_error_code::unknown_key_id, "no JWT verification key matched token key id"));
         }
-        const auto& matched = multi_keys[*matched_index];
-        if (parsed_alg != jwt_algorithm_name(multi_algorithms[*matched_index])) {
+        if (parsed_alg != jwt_algorithm_name(matched->algorithm_)) {
             return tl::unexpected(jwt_error(jwt_error_code::algorithm_mismatch, "JWT header algorithm does not match verification key algorithm"));
         }
         if (parsed_header->key_id_.has_value()) {
             parsed_kid = std::move(*parsed_header->key_id_);
         }
-        const auto verified_sig = verify_jwt_signature_credential(matched.credential(), parts->signing_input_, parts->signature_);
+        const auto verified_sig = verify_jwt_signature_credential(*matched, parts->signing_input_, parts->signature_);
         if (!verified_sig) {
             return tl::unexpected(verified_sig.error());
         }
     } else {
-        const auto verified_sig = verify_jwt_signature_credential(*single_credential, parts->signing_input_, parts->signature_);
+        const auto& key = std::get<prepared_jwt_key>(plan);
+        const auto verified_sig = verify_jwt_signature_credential(key, parts->signing_input_, parts->signature_);
         if (!verified_sig) {
             return tl::unexpected(verified_sig.error());
         }
-        const auto expected_alg = jwt_algorithm_name(single_algorithm);
-        if (parts->header_ == jwt_default_encoded_header(single_algorithm)) {
+        const auto expected_alg = jwt_algorithm_name(key.algorithm_);
+        if (parts->header_ == jwt_default_encoded_header(key.algorithm_)) {
             parsed_alg.assign(expected_alg);
         } else {
             auto parsed_header = decode_jose_header_segment(parts->header_);
@@ -1070,14 +1071,18 @@ constexpr std::size_t fixed_p1363_or_ed25519_signature_bytes = 64;
 
 }  // namespace
 
-tl::expected<std::pair<jwt_payload, std::string>, jwt_error> verify_jwt_with_raw_payload(const jwt_verify_options& options) {
-    return verify_jwt_internal(options);
+verified_jwt verify_jwt_with_raw_payload(const jwt_verify_options& options) {
+    auto plan = prepare_jwt_verification(options);
+    if (!plan) {
+        return tl::unexpected(std::move(plan).error());
+    }
+    return verify_jwt_internal(options, *plan);
 }
 
 }  // namespace detail
 
 tl::expected<jwt_payload, jwt_error> verify_jwt(const jwt_verify_options& options) {
-    auto verified = detail::verify_jwt_internal(options);
+    auto verified = detail::verify_jwt_with_raw_payload(options);
     if (!verified) {
         return tl::unexpected(std::move(verified).error());
     }
@@ -1121,9 +1126,9 @@ tl::expected<jwt_payload, jwt_error> decode_jwt_unverified(borrowed_text token, 
     return std::move(*payload_value);
 }
 
-std::optional<std::string_view> extract_bearer_token(borrowed_text authorization_input) noexcept {
-    const std::string_view authorization = authorization_input.view();
-    constexpr std::string_view scheme = "Bearer";
+namespace {
+
+std::optional<std::string_view> extract_auth_token(std::string_view authorization, std::string_view scheme) noexcept {
     if (authorization.size() <= scheme.size() || !http_ascii_equals_ignore_case(authorization.substr(0, scheme.size()), scheme)) {
         return std::nullopt;
     }
@@ -1156,4 +1161,110 @@ std::optional<std::string_view> extract_bearer_token(borrowed_text authorization
     return token;
 }
 
+}  // namespace
+
+std::optional<std::string_view> extract_bearer_token(borrowed_text authorization) noexcept {
+    return extract_auth_token(authorization.view(), "Bearer");
+}
+
+namespace detail {
+
+struct jwt_auth_state final {
+    explicit jwt_auth_state(jwt_auth_config input) :
+        config_(std::move(input)),
+        challenge_(config_.scheme_) {
+        if (!is_valid_http_header_name(config_.header_name_) || !is_valid_http_header_name(config_.scheme_)) {
+            throw std::invalid_argument("JWT authentication requires a valid header name and scheme");
+        }
+        if (config_.allow_query_token_ && config_.query_param_name_.empty()) {
+            throw std::invalid_argument("JWT query token requires a parameter name");
+        }
+        if (!config_.realm_.empty()) {
+            if (!is_valid_http_header_value(config_.realm_) || config_.realm_.find_first_of("\"\\") != std::string::npos) {
+                throw std::invalid_argument("invalid JWT authentication realm");
+            }
+            challenge_.append(" realm=\"").append(config_.realm_).push_back('"');
+        }
+        validate_model_parse_options(config_.parse_options_);
+        std::vector<jwt_verification_key> keys;
+        keys.reserve(config_.keys_.size());
+        for (const auto& key : config_.keys_) {
+            if (const auto* hmac = std::get_if<jwt_auth_hmac_key>(&key)) {
+                keys.push_back(jwt_verification_key::hmac(hmac->algorithm_, hmac->secret_, hmac->key_id_));
+            } else {
+                const auto& pub = std::get<jwt_auth_public_key>(key);
+                keys.push_back(jwt_verification_key::asymmetric(pub.algorithm_, pub.public_key_pem_, pub.key_id_));
+            }
+        }
+        options_ = {.issuer_ = config_.issuer_, .subject_ = config_.subject_, .audience_ = config_.audience_, .leeway_ = config_.leeway_, .expiration_claim_ = config_.expiration_claim_, .max_token_bytes_ = config_.max_token_bytes_};
+        auto inputs = options_;
+        if (keys.size() == 1 && keys.front().key_id().empty()) {
+            inputs.key_ = std::visit([](const auto& key) {
+                return jwt_verifier(key);
+            }, keys.front().credential());
+        } else {
+            inputs.key_ = jwt_verifier::key_set(borrowed_span<jwt_verification_key>(keys));
+        }
+        auto plan = prepare_jwt_verification(inputs);
+        if (!plan) {
+            if (plan.error() == jwt_error_code::crypto_failure) {
+                throw std::runtime_error(std::string(plan.error().message()));
+            }
+            throw std::invalid_argument(std::string(plan.error().message()));
+        }
+        plan_ = std::move(*plan);
+    }
+    jwt_auth_state(const jwt_auth_state&) = delete;
+    jwt_auth_state& operator=(const jwt_auth_state&) = delete;
+
+    [[nodiscard]] std::optional<std::string_view> token(const context& c) const {
+        const auto request = c.request();
+        const auto header = request.unique_header(config_.header_name_);
+        if (header.status_ == unique_lookup_status::repeated) {
+            return std::nullopt;
+        }
+        if (config_.allow_query_token_) {
+            const auto query = request.unique_query(config_.query_param_name_);
+            if (query.status_ == unique_lookup_status::repeated) {
+                return std::nullopt;
+            }
+            if (query.status_ == unique_lookup_status::found) {
+                if (header.status_ == unique_lookup_status::found || query.value_.empty()) {
+                    return std::nullopt;
+                }
+                return query.value_;
+            }
+        }
+        return header.status_ == unique_lookup_status::found ? extract_auth_token(header.value_, config_.scheme_) : std::nullopt;
+    }
+
+    jwt_auth_config config_;
+    std::string challenge_;
+    jwt_verify_options options_;
+    jwt_verification_plan plan_;
+};
+
+std::shared_ptr<const jwt_auth_state> prepare_jwt_auth(jwt_auth_config config) {
+    return std::make_shared<const jwt_auth_state>(std::move(config));
+}
+
+verified_jwt verify_jwt_request(const jwt_auth_state& state, const context& c) {
+    const auto token = state.token(c);
+    if (!token) {
+        return tl::unexpected(jwt_error(jwt_error_code::malformed_token));
+    }
+    auto options = state.options_;
+    options.token_ = *token;
+    return verify_jwt_internal(options, state.plan_);
+}
+
+task<void> reject_jwt_request(const jwt_auth_state& state, context& c, const jwt_error& error) {
+    if (error == jwt_error_code::invalid_key || error == jwt_error_code::invalid_options || error == jwt_error_code::crypto_failure) {
+        throw std::runtime_error("JWT verification failed locally");
+    }
+    const std::array<http_header_view, 1> headers{http_header_view{"WWW-Authenticate", state.challenge_}};
+    co_await c.respond_error(http_error_view{.status_ = http_status::unauthorized, .code_ = "unauthorized", .message_ = "missing, invalid or expired token"}, response_options{.headers_ = headers});
+}
+
+}  // namespace detail
 }  // namespace ruvia

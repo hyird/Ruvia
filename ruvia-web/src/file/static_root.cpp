@@ -30,6 +30,7 @@
 #include "ruvia/http_date.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_response_body.h"
+#include "ruvia/url_encoding.h"
 #include "ruvia/worker_ref.h"
 
 namespace ruvia {
@@ -237,6 +238,14 @@ void link_static_files(detail::static_root_state& state) {
             insert(directory.relative_path_, state.entries_.size() + i);
         }
     }
+    if (!state.config_.spa_fallback_file_.empty()) {
+        if (const auto key = normalize_static_relative_path(state.config_.spa_fallback_file_)) {
+            const auto* entry = find_static_root_entry(state, *key);
+            if (entry != nullptr && entry->directly_servable_) {
+                state.spa_fallback_entry_ = entry;
+            }
+        }
+    }
 }
 
 // POSIX opens beneath the retained root descriptor. Windows opens the
@@ -286,6 +295,32 @@ detail::static_root_access::lookup_result detail::static_root_access::resolve(co
         return {.status_ = static_root_lookup_status::found, .entry_ = entry};
     }
     return {};
+}
+
+const detail::static_root_entry* detail::static_root_access::resolve_spa_fallback(const static_root_snapshot& root, std::string_view request_path) noexcept {
+    const auto& state = *root.state_;
+    if (state.spa_fallback_entry_ == nullptr || !request_path.starts_with('/')) {
+        return nullptr;
+    }
+    const auto relative = request_path.substr(1);
+    if (!relative.empty() && !normalize_static_relative_path(relative).has_value()) {
+        return nullptr;
+    }
+    // Missing asset requests (last path segment contains '.') stay 404.
+    const auto slash = request_path.rfind('/');
+    const auto last_segment = request_path.substr(slash + 1);
+    if (last_segment.find('.') != std::string_view::npos) {
+        return nullptr;
+    }
+    for (const auto& prefix : state.config_.spa_fallback_exclude_prefixes_) {
+        if (prefix == "/") {
+            return nullptr;
+        }
+        if (request_path.starts_with(prefix) && (request_path.size() == prefix.size() || request_path[prefix.size()] == '/')) {
+            return nullptr;
+        }
+    }
+    return state.spa_fallback_entry_;
 }
 
 namespace {
@@ -737,6 +772,35 @@ static_root_config_storage::static_root_config_storage(const std::filesystem::pa
     cache_control_ = options.cache_control_.view();
     index_file_ = options.index_file_.view();
     default_content_type_ = options.default_content_type_.view();
+    if (options.spa_fallback_file_.has_value()) {
+        std::string_view fallback_file = *options.spa_fallback_file_;
+        while (fallback_file.starts_with('/')) {
+            fallback_file.remove_prefix(1);
+        }
+        if (fallback_file.empty() || !normalize_static_relative_path(fallback_file).has_value()) {
+            throw std::invalid_argument("invalid static SPA fallback file path");
+        }
+        spa_fallback_file_.assign(fallback_file);
+        std::ranges::replace(spa_fallback_file_, '\\', '/');
+    }
+    spa_fallback_exclude_prefixes_.reserve(options.spa_fallback_exclude_prefixes_.size());
+    for (std::string_view prefix : options.spa_fallback_exclude_prefixes_) {
+        while (prefix.size() > 1 && prefix.ends_with('/')) {
+            prefix.remove_suffix(1);
+        }
+        // The document-root probe compares decoded path bytes, not URL
+        // spellings. Decode once, before sorting and deduplicating.
+        auto& stored = spa_fallback_exclude_prefixes_.emplace_back();
+        const auto path = decode_url_component(prefix, stored, url_decode_mode::path);
+        if (!path || !path->starts_with('/') || prefix.find_first_of("\\?#") != std::string_view::npos || !normalize_static_relative_path(path->substr(1))) {
+            throw std::invalid_argument("invalid static SPA fallback exclude prefix");
+        }
+        if (stored.empty()) {
+            stored.assign(*path);
+        }
+    }
+    std::ranges::sort(spa_fallback_exclude_prefixes_);
+    spa_fallback_exclude_prefixes_.erase(std::ranges::unique(spa_fallback_exclude_prefixes_).begin(), spa_fallback_exclude_prefixes_.end());
     mime_types_.reserve(options.mime_types_.size());
     for (const auto& mime : options.mime_types_) {
         const auto extension = mime.extension_.view();

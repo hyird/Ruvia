@@ -4,12 +4,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 
 #include <gtest/gtest.h>
 
+#include "ruvia/json_builder.h"
 #include "ruvia/model_containers.h"
 
 namespace {
@@ -304,4 +306,75 @@ TEST(Ruvia, json_value_visit_pointer_reads_targets_without_copy_and_append_json_
     append(R"(,"ev":)", ruvia::json_value{});
     append(R"(,"eo":)", ruvia::json_object{});
     EXPECT_EQ(output + '}', expected);
+}
+
+TEST(Ruvia, json_builder_preserves_tokens_under_tight_extraction_budgets) {
+    const std::string text(1024, 'z');
+    const std::string wire = R"({"text":")" + text + R"(","values":[9007199254740993.0,18446744073709551616,0.12345678901234567890123456789,-0.0E+01,1e9999,"\u0061\n",true]})";
+    constexpr ruvia::model_parse_options tight{.max_representation_bytes_ = 768};
+    const auto object = ruvia::json_object::parse(wire, tight).value();
+    const auto value = ruvia::json_value::parse(wire, tight).value();
+    ASSERT_FALSE(object.get<ruvia::model_string>("text").take_value());
+    auto editable = ruvia::mutable_json::from_json(object);
+    EXPECT_EQ(ruvia::to_json(editable), wire);
+    ASSERT_NE(editable.find("values"), nullptr);
+    editable.find("values")->push_back(false);
+    EXPECT_EQ(ruvia::to_json(editable), wire.substr(0, wire.size() - 2) + ",false]}");
+
+    const auto unchanged = ruvia::json_merge_patch(object, ruvia::json_object{});
+    EXPECT_EQ(unchanged.view(), wire);
+    const auto patched = ruvia::json_merge_patch(value, ruvia::json_value::parse(R"({"extra":9007199254740993.000})").value());
+    EXPECT_EQ(patched.view(), wire.substr(0, wire.size() - 1) + R"(,"extra":9007199254740993.000})");
+    EXPECT_THROW((void)ruvia::json_merge_patch(object, ruvia::json_object{}, tight), std::runtime_error);
+}
+
+TEST(Ruvia, json_merge_patch_preserves_untouched_subtrees_and_rejects_ambiguity) {
+    const auto target = ruvia::json_object::parse(R"({"unaffected":{ "a":1,"\u0061":2 },"edit":{"n":9007199254740993.0,"drop":1},"replace":false})").value();
+    const auto patch = ruvia::json_object::parse(R"({"edit":{"drop":null},"replace":{"remove":null},"add":{"nested":{"omit":null}}})").value();
+    const auto merged = ruvia::json_merge_patch(target, patch);
+    EXPECT_EQ(merged.view(), R"({"unaffected":{ "a":1,"\u0061":2 },"edit":{"n":9007199254740993.0},"replace":{},"add":{"nested":{}}})");
+    EXPECT_THROW((void)ruvia::json_merge_patch(target, patch, {.reject_duplicate_keys_ = true}), std::runtime_error);
+    EXPECT_THROW((void)ruvia::json_merge_patch(target, ruvia::json_object{}, {.reject_duplicate_keys_ = true}), std::runtime_error);
+    const auto ambiguous = ruvia::json_object::parse(R"({"unaffected":{"a":null}})").value();
+    EXPECT_THROW((void)ruvia::json_merge_patch(target, ambiguous), std::runtime_error);
+    EXPECT_THROW((void)ruvia::json_merge_patch(ambiguous, target), std::runtime_error);
+
+    auto editable = ruvia::mutable_json::from_json(target);
+    auto* nested = editable.find("unaffected");
+    ASSERT_NE(nested, nullptr);
+    EXPECT_EQ(nested->as_object().size(), 2U);
+    EXPECT_THROW((void)editable.to_json_object({.reject_duplicate_keys_ = true}), std::runtime_error);
+    nested->set("a", 3);
+    EXPECT_EQ(ruvia::to_json(*nested), R"({"a":3})");
+}
+
+TEST(Ruvia, json_merge_patch_checks_replacement_and_combined_output_limits) {
+    const auto target = ruvia::json_value::parse(R"({"a":[1]})").value();
+    const auto array = ruvia::json_value::parse("[1,2]").value();
+    const auto duplicate = ruvia::json_value::parse(R"([{"nested":{"x":1,"\u0078":2}}])").value();
+    const auto patch = ruvia::json_value::parse(R"({"b":[2]})").value();
+    constexpr ruvia::model_parse_options one_element{.max_array_elements_ = 1};
+    EXPECT_THROW((void)ruvia::json_merge_patch(target, array, one_element), std::runtime_error);
+    EXPECT_THROW((void)ruvia::json_merge_patch(target, patch, one_element), std::runtime_error);
+    EXPECT_THROW((void)ruvia::json_merge_patch(target, array, {.max_scanned_tokens_ = 2}), std::runtime_error);
+    EXPECT_THROW((void)ruvia::json_merge_patch(target, array, {.max_representation_bytes_ = 1}), std::runtime_error);
+    EXPECT_THROW((void)ruvia::json_merge_patch(target, array, {.max_scanned_tokens_ = 0}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::json_merge_patch(target, duplicate, {.reject_duplicate_keys_ = true}), std::runtime_error);
+    const auto replacement = ruvia::json_merge_patch(target, array, {.max_array_elements_ = 2, .max_scanned_tokens_ = 3});
+    EXPECT_EQ(replacement.view(), "[1,2]");
+}
+
+TEST(Ruvia, json_builder_embeds_padded_tokens_without_guessing_their_kind) {
+    const auto object = ruvia::json_object::parse(" \n {\"id\":9007199254740993.0} \t").value();
+    const ruvia::mutable_json embedded(object);
+    EXPECT_TRUE(embedded.is_object());
+    const auto extracted = embedded.to_json_object();
+    EXPECT_EQ(extracted.view(), R"({"id":9007199254740993.0})");
+    for (const auto& [wire, kind] : {std::pair{" \n {} ", ruvia::json_node_kind::object}, std::pair{"\r [1] ", ruvia::json_node_kind::array}, std::pair{"\t null ", ruvia::json_node_kind::null}, std::pair{"\n false ", ruvia::json_node_kind::boolean}, std::pair{" \t \"hi\" ", ruvia::json_node_kind::string}, std::pair{" \r 1e999 ", ruvia::json_node_kind::number}}) {
+        const ruvia::mutable_json token(ruvia::json_value::parse(wire).value());
+        EXPECT_EQ(token.kind(), kind);
+        std::string output = "prefix:";
+        ruvia::append_json(output, token);
+        EXPECT_EQ(output, std::string("prefix:") + wire);
+    }
 }

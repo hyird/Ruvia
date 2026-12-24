@@ -19,6 +19,7 @@
 #include "db_pipeline_harness.h"
 #include "ruvia/db_entity_codec.h"
 #include "ruvia/db_executor.h"
+#include "ruvia/db_pg_query.h"
 #include "ruvia/db_query.h"
 
 namespace pipeline_test {
@@ -46,6 +47,38 @@ void expect_text_field(const db_field& f, std::optional<std::string_view> expect
     EXPECT_EQ(f.as<std::string_view>(), expected);
 }
 }  // namespace
+
+TEST(Ruvia, db_postgresql_live_unnest_temporal_eras) {
+    using namespace std::chrono;
+    constexpr std::array dates{year{-1} / 1 / 2, year{0} / 2 / 29, year{2024} / 2 / 29, year{10000} / 1 / 2};
+    std::array<utc_microseconds, dates.size()> stamps;
+    for (std::size_t i = 0; i < dates.size(); ++i) {
+        stamps[i] = sys_days{dates[i]} + 12h + 123456us;
+    }
+
+    pg_unnest_batch batch;
+    batch.add_column("d", "date", std::span<const civil_date>(dates));
+    auto invalid = dates;
+    invalid.back() = year{10000} / 2 / 30;
+    EXPECT_THROW(batch.add_column("invalid_day", "date", std::span<const civil_date>(invalid)), std::invalid_argument);
+    batch.add_column("plain", "timestamp", std::span<const utc_microseconds>(stamps));
+    batch.add_column("zoned", "timestamptz", std::span<const utc_microseconds>(stamps));
+    ASSERT_EQ(batch.column_count(), 3U);
+    ASSERT_EQ(batch.params().size(), 3U);
+
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
+        (void)co_await db.execute("SET TIME ZONE 'Asia/Kolkata'");
+        // Compare extended timestamps on the server: the mapped timestamp domain is four-digit.
+        const auto sql = "SELECT d, plain = d + TIME '12:00:00.123456' AS local_ok, zoned AT TIME ZONE 'UTC' = plain AS utc_ok FROM " + batch.unnest_sql() + " ORDER BY d";
+        const auto rows = co_await db.query(sql, batch.params());
+        EXPECT_EQ(rows.size(), dates.size());
+        for (std::size_t i = 0; i < (std::min)(dates.size(), rows.size()); ++i) {
+            EXPECT_EQ(rows[i].at("d").as<civil_date>(), dates[i]);
+            EXPECT_EQ(rows[i].at("local_ok").as<bool>(), true);
+            EXPECT_EQ(rows[i].at("utc_ok").as<bool>(), true);
+        }
+    });
+}
 
 TEST(Ruvia, db_postgresql_live_prepared_temporal_intervals_and_infinities) {
     using namespace std::chrono;
@@ -130,6 +163,8 @@ TEST(Ruvia, db_postgresql_live_prepared_temporal_intervals_and_infinities) {
             EXPECT_THROW((void)inf_rows[0].at("day").as<civil_date>(), conversion_error);
             EXPECT_THROW((void)inf_rows[0].at("zoned").as<utc_microseconds>(), conversion_error);
             EXPECT_TRUE(inf_rows[1].at("day").is_null() && !inf_rows[1].at("plain").as<utc_microseconds>().has_value());
+            const std::string fallback = "unknown";
+            EXPECT_EQ(inf_rows[1].get_or<std::string_view>("day", fallback).data(), fallback.data());
             EXPECT_EQ(inf_rows[2].at("plain").as<std::string_view>(), "-infinity");
         }
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <exception>
 #include <memory>
@@ -126,6 +127,12 @@ public:
     [[nodiscard]] task<std::span<const std::byte>> read_body_bytes_view(operation_options operation = {}) &;
     [[nodiscard]] task<std::string> read_body(operation_options operation = {}) &;
     [[nodiscard]] task<void> discard_body(operation_options operation = {}) &;
+    // Bounded body drain for early-rejecting middleware: drains the remaining
+    // body within `operation` (default 500ms) and returns true when EOF is
+    // reached. On timeout, cancellation, body limit, or decode error, leaves
+    // the connection marked non-reusable (HTTP/1 closes after the response)
+    // and returns false instead of propagating the drain error.
+    [[nodiscard]] task<bool> discard_body_or_close(operation_options operation = {.timeout_ = timeout_duration(std::chrono::milliseconds(500))}) &;
 
     // Non-throwing typed payload parsing with schema and field-rule validation,
     // pulling incrementally from body_stream(). read_json()/read_form() fail

@@ -28,6 +28,7 @@ struct redis_config final {
     port_number port_{6379};
     std::string username_{};
     std::string password_{};
+    // Redis requires peer identity verification whenever TLS is enabled.
     client_tls_config tls_{};
     std::uint32_t database_{0};
     // Must be greater than zero. Ordinary commands share pooled connections via
@@ -36,8 +37,8 @@ struct redis_config final {
     positive_size pool_size_per_worker_{4};
     // Blocking commands are routed to a separate lazy-connect pool under the
     // same alias, so they cannot consume ordinary request/reply connections.
-    // Must be greater than zero.
-    positive_size blocking_pool_size_per_worker_{1};
+    // Set to 0 to disable the blocking pool when no blocking commands are used.
+    std::size_t blocking_pool_size_per_worker_{1};
     // Absence explicitly disables the corresponding timeout. connect_timeout is one
     // deadline shared by DNS resolution, TCP establishment, AUTH, and SELECT.
     // command_timeout bounds a whole logical command or pipeline on the ordinary

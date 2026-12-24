@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <span>
@@ -35,8 +36,9 @@ namespace ruvia {
 // library (std::invalid_argument otherwise).
 // https: TCP connections offer TLS ALPN for http1_ and http2_. http3_ alone
 // dials QUIC directly; beside a TCP version it follows an Alt-Svc h3 that an
-// authenticated response of the same route advertised, and without http3_
-// Alt-Svc never upgrades a request.
+// authenticated response of the same route advertised. insecure_skip_verify
+// never learns alternatives but still permits explicit HTTP/3-only requests.
+// Without http3_ Alt-Svc never upgrades a request.
 // http: http1_ uses HTTP/1.1, http2_ alone prior-knowledge h2c; http3_ needs
 // https.
 struct http_client_versions final {
@@ -80,6 +82,11 @@ struct http_client_request_options final {
     http_request_field_source field_source_{http_request_field_source::generated};
     // 独立物理连接，既不借业务连接，也不归还业务复用池。
     bool fresh_connection_{false};
+    // Whether an idempotent request that fails before receiving any response
+    // bytes on a reused keep-alive connection may be automatically replayed on
+    // a fresh connection. Set false for proxy/webhook requests whose upstream
+    // side effects must not be re-sent automatically.
+    bool allow_replay_{true};
     http_client_phase_timeouts timeouts_{};
     http_client_informational_callback informational_{};
     // 请求级路由覆盖；未设字段继承 alias，scheme 始终来自 alias 的 base_url_。
@@ -329,7 +336,10 @@ struct http_client_config final {
     std::size_t max_buffered_requests_{1024};
     std::size_t max_cookies_{256};
     std::size_t max_cookie_bytes_{std::size_t{32} * 1024};
-    timeout_duration connect_timeout_{std::chrono::seconds(5)};
+    // Bound of DNS, TCP/QUIC dial and TLS handshake per connection attempt,
+    // starting after admission. nullopt leaves only the total request deadline
+    // and any per-request timeouts_.connect_.
+    std::optional<timeout_duration> connect_timeout_{std::chrono::seconds(5)};
     // Bound of each transport write. An ordinary HTTP/1 request head and
     // immediate content share one write; streamed upload chunks remain separate.
     std::optional<timeout_duration> write_timeout_{std::chrono::seconds(30)};
@@ -351,11 +361,11 @@ struct http_client_config final {
     // Accepted WebSockets have no implicit total lifetime limit; their active
     // operations retain read/write, heartbeat, close and explicit operation bounds.
     std::optional<timeout_duration> request_timeout_{std::chrono::seconds(30)};
-    // Bound of the wait for connection admission, within request_timeout_:
-    // a max_open_ slot, a connection of the request's route still negotiating
-    // its protocol, a draining HTTP/2 session retiring before its reconnect, and
-    // HTTP/2 stream capacity below the peer's SETTINGS_MAX_CONCURRENT_STREAMS.
-    // Applies even when request_timeout_ is nullopt.
+    // Bound of each admission phase within request_timeout_: waiting for a
+    // max_open_ slot, another request's connection negotiation, a draining
+    // session to retire, or HTTP/2 or HTTP/3 stream capacity. This request's
+    // own dial and handshake use connect_timeout_ instead; stream admission
+    // starts a new wait after connecting. Applies even without a total limit.
     std::optional<timeout_duration> acquire_timeout_{std::chrono::seconds(5)};
     // A pooled HTTP/1 connection between exchanges, or an HTTP/2 connection
     // without streams, closes once idle this long. Independently, an idle
@@ -577,6 +587,11 @@ private:
     detail::http_client_error_payload payload_{};
     std::vector<validation_issue> issues_{};
 };
+
+// Extracts an http_client_failure if `error` holds an http_client_error (for
+// example thrown by http_tunnel or legacy throwing helpers); returns nullopt
+// for null or unrelated exception types.
+[[nodiscard]] std::optional<http_client_failure> classify_http_client_exception(const std::exception_ptr& error) noexcept;
 
 struct http_client_stats final {
     // Requests waiting for a connection: a max_open_ slot, a connection of

@@ -18,6 +18,7 @@
 #include "ruvia/db_pipeline.h"
 #include "ruvia/db_query_result_cache.h"
 #include "ruvia/db_result.h"
+#include "ruvia/db_session.h"
 #include "ruvia/db_sql_literal.h"
 #include "ruvia/db_stream_result.h"
 #include "ruvia/db_transaction.h"
@@ -98,21 +99,50 @@ public:
         return registration_.attach(run_in_transaction<fn_type, db_transaction_result_t<fn_type>>(*this, std::move(fn), std::move(options)));
     }
 
+    // Dedicated non-transactional SQL session. Pins one Worker-local DB pool
+    // slot without starting a transaction, runs `fn(session)`, and
+    // unconditionally closes and retires the physical connection on exit,
+    // error, timeout, or cancellation so session-scoped state never leaks back
+    // to the pool.
+    //
+    // `fn(session)` borrows a non-movable handle. Its views and cold tasks
+    // expire on callback exit. Acquisition and the entire callback share one
+    // deadline; retirement and write invalidation do not use that budget.
+    // Do not await external remote I/O or re-enter the same-alias executor.
+    template <db_session_callback fn_type>
+    [[nodiscard]] task<db_session_result_t<fn_type>> in_session(fn_type fn, operation_options options = {}) const {
+        registration_.require_active();
+        return registration_.attach(run_in_session<fn_type, db_session_result_t<fn_type>>(*this, std::move(fn), std::move(options)));
+    }
+
 private:
     static void validate_transaction_options(const db_transaction_options& tx_options);
     [[nodiscard]] task<db_stream_result> query_stream_owned(std::string_view sql, std::span<db_value> params) const;
     [[nodiscard]] task<db_stream_result> start_stream(std::string&& sql, std::vector<db_value>&& params) const;
-    [[nodiscard]] task<db_transaction> begin_transaction(db_transaction_options options = {}) const;
 
     static task<void> execute_in_transaction(
         const db_executor& executor,
         function_ref<task<void>(db_transaction&)> callback,
         db_transaction_options tx_options);
 
+    static task<void> execute_in_session(
+        const db_executor& executor,
+        function_ref<task<void>(db_session&)> callback,
+        operation_options session_options);
+
     template <typename fn_type, typename result_type>
     static task<result_type> run_in_transaction(db_executor executor, fn_type fn, db_transaction_options tx_options) {
         detail::db_callback_result<result_type, fn_type, db_transaction> callback{fn};
         co_await execute_in_transaction(executor, callback, std::move(tx_options));
+        if constexpr (!std::is_void_v<result_type>) {
+            co_return std::move(*callback.result_);
+        }
+    }
+
+    template <typename fn_type, typename result_type>
+    static task<result_type> run_in_session(db_executor executor, fn_type fn, operation_options session_options) {
+        detail::db_callback_result<result_type, fn_type, db_session> callback{fn};
+        co_await execute_in_session(executor, callback, std::move(session_options));
         if constexpr (!std::is_void_v<result_type>) {
             co_return std::move(*callback.result_);
         }
@@ -135,7 +165,6 @@ private:
     db_executor(detail::db_pool_ref_type client, ::ruvia::capability_scope& capability_scope, request_io_metrics* io_metrics, detail::db_query_cache_state* cache, db_statement_policy statement_policy = db_statement_policy::cached) noexcept;
     [[nodiscard]] detail::db_query_backend query_backend() const;
     static task<db_stream_result> query_stream_prepared(detail::db_pool_ref_type client, std::string sql, std::vector<db_value> params, db_statement_policy policy, ::ruvia::capability_scope& capability_scope, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
-    static task<db_transaction> begin_transaction_prepared(detail::db_query_backend backend, ::ruvia::capability_scope& capability_scope, operation_options operation_options, stop_token request_stop, db_transaction_options transaction_options, db_statement_policy statement_policy);
 
     detail::db_query_cache_state* cache_{nullptr};
     detail::db_pool_ref_type client_;

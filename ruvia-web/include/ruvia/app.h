@@ -78,6 +78,11 @@ struct application_worker_config final {
 // and throws std::logic_error.
 // 空函数指针与目标析构重入的契约同 access_log_callback。
 using app_hook = move_only_function<void()>;
+// A background coroutine launched on an application worker after start hooks
+// succeed and before TCP admission begins. It receives web_worker_context&
+// (accessing worker DB/Redis/HTTP clients, env(), worker_state<T>(), and
+// stop_token()) and is joined automatically during shutdown.
+using app_background_task = move_only_function<task<void>(web_worker_context&)>;
 
 // Runtime listener controls (add_listener(), remove_listener(), ...) are the
 // listener_controls members; they require a running app, and listeners they
@@ -156,6 +161,11 @@ public:
     // configuration lock, as set_callbacks() does.
     application& clear_start_hooks() & RUVIA_LIFETIMEBOUND;
     application& clear_stop_hooks() & RUVIA_LIFETIMEBOUND;
+    // Registers a long-lived coroutine task launched on an application worker
+    // after start hooks succeed. Stopped via ctx.stop_token() and joined on
+    // shutdown. Stopped app only (std::logic_error while running).
+    application& add_background_task(app_background_task task) & RUVIA_LIFETIMEBOUND;
+    application& clear_background_tasks() & RUVIA_LIFETIMEBOUND;
     void require_stopped(const char* running_message = "cannot configure capability while app is running") const;
     // An immutable snapshot, privately editable by the caller. Publication
     // fails without overwriting another writer's intervening registration.

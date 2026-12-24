@@ -17,7 +17,6 @@
 #include <variant>
 #include <vector>
 
-#include <asio/io_context.hpp>
 #include <asio/ip/address.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/ip/udp.hpp>
@@ -49,6 +48,49 @@ inline constexpr native_socket invalid_native_socket = -1;
 // Closes a socket the server owns; an invalid handle is ignored.
 void close_native_socket(native_socket socket) noexcept;
 
+// Owns a native handle until an Asio socket, a connection or the caller
+// actually takes it. In particular assign() can fail without taking custody.
+class socket_owner final {
+public:
+    socket_owner() noexcept = default;
+    explicit socket_owner(native_socket socket) noexcept :
+        socket_(socket) {}
+    socket_owner(socket_owner&& other) noexcept :
+        socket_(other.release()) {}
+    socket_owner& operator=(socket_owner&& other) noexcept {
+        if (this != &other) {
+            close_native_socket(std::exchange(socket_, other.release()));
+        }
+        return *this;
+    }
+    socket_owner(const socket_owner&) = delete;
+    socket_owner& operator=(const socket_owner&) = delete;
+    ~socket_owner() {
+        close_native_socket(socket_);
+    }
+    [[nodiscard]] native_socket get() const noexcept {
+        return socket_;
+    }
+    [[nodiscard]] native_socket release() noexcept {
+        return std::exchange(socket_, invalid_native_socket);
+    }
+    template <typename socket_type>
+    void assign_to(socket_type& destination, const typename socket_type::protocol_type& protocol, const char* message) && {
+        std::error_code error;
+        destination.assign(protocol, socket_, error);
+        if (error) {
+            throw std::system_error(error, message);
+        }
+        (void)release();
+    }
+
+private:
+    native_socket socket_{invalid_native_socket};
+};
+
+// Not associated with an IOCP until assigned on its owner.
+[[nodiscard]] socket_owner bind_tcp_listener(const asio::ip::tcp::endpoint& endpoint, std::optional<bool> ipv6_only);
+
 [[nodiscard]] bool tcp_socket_listening(native_socket socket) noexcept;
 
 // listen_config::inherited_sockets_ adoption: checks that `socket` is a
@@ -60,8 +102,11 @@ void adopt_inherited_tcp_socket(native_socket socket, const asio::ip::tcp::endpo
 void adopt_inherited_udp_socket(native_socket socket, const asio::ip::udp::endpoint& endpoint, const char* message, std::optional<bool> ipv6_only);
 
 #if !defined(_WIN32)
-// A dup() of `socket`, without FD_CLOEXEC, that the caller owns.
-[[nodiscard]] native_socket duplicate_native_socket(native_socket socket);
+enum class socket_duplication : std::uint8_t {
+    internal,
+    export_for_exec,
+};
+[[nodiscard]] socket_owner duplicate_native_socket(native_socket socket, socket_duplication purpose);
 #endif
 
 // The adopted sockets of one listener: its TCP service's and, for a TLS
@@ -92,7 +137,7 @@ public:
 
 #if defined(__APPLE__)
     void try_accept(asio::ip::tcp::acceptor& listener, asio::ip::tcp::socket& socket, std::error_code& error);
-    void prepare_shared_tcp(asio::io_context& io, const asio::ip::tcp::endpoint& endpoint, std::optional<bool> ipv6_only, std::size_t workers);
+    void prepare_shared_tcp(const asio::ip::tcp::endpoint& endpoint, std::optional<bool> ipv6_only, std::size_t workers);
 #endif
 
     // Takes TCP socket `index` (invalid when none): on POSIX on the thread of
@@ -215,12 +260,21 @@ struct http_server_listener_definition final {
     return !definition.connection_.has_value() && !definition.request_stream_ && !std::holds_alternative<http_server_listener_definition::redirect_http_to_https>(definition.transport_);
 }
 
+// Only used while preparing a replacement. TCP and UDP can be reused
+// independently (including by different entries of a mixed service).
+struct listener_socket_sources final {
+    std::optional<std::size_t> tcp_{};
+    std::optional<std::size_t> udp_{};
+};
+
 struct listener_entry final {
     http_server_listener_definition definition_;
     std::size_t slot_{};
     std::optional<std::size_t> http3_slot_{};
     bool external_{};
+    listener_socket_sources sources_{};
 
+    void reuse_sockets_from(const listener_entry& previous) noexcept;
     // Only the worker sessions retain run-specific key material after opening.
     void release_run_resources() noexcept;
 };
@@ -408,6 +462,7 @@ public:
         owned_listen_configs (*own_)(void*, listen_config_source);
         task<void> (*add_)(void*, worker_ref, owned_listen_configs, std::shared_ptr<prepared_listener_state>);
         task<void> (*remove_)(void*, worker_ref, asio::ip::tcp::endpoint, listener_remove_options);
+        task<void> (*replace_)(void*, worker_ref, asio::ip::tcp::endpoint, owned_listen_configs, listener_remove_options);
         task<void> (*wait_connections_)(void*, worker_ref, asio::ip::tcp::endpoint, operation_options);
         task<void> (*replace_tls_)(void*, worker_ref, asio::ip::tcp::endpoint, owned_tls_config);
         task<bool> (*close_connection_)(void*, worker_ref, std::uint64_t);
@@ -431,6 +486,9 @@ public:
     }
     [[nodiscard]] task<void> remove(worker_ref caller, asio::ip::tcp::endpoint target, listener_remove_options options) {
         return ops_->remove_(target_.get(), std::move(caller), std::move(target), options);
+    }
+    [[nodiscard]] task<void> replace(worker_ref caller, asio::ip::tcp::endpoint target, owned_listen_configs input, listener_remove_options options) {
+        return ops_->replace_(target_.get(), std::move(caller), std::move(target), std::move(input), options);
     }
     [[nodiscard]] task<void> wait_connections(worker_ref caller, asio::ip::tcp::endpoint target, operation_options options) {
         return ops_->wait_connections_(target_.get(), std::move(caller), std::move(target), std::move(options));
@@ -500,14 +558,14 @@ public:
         return next_http3_;
     }
     [[nodiscard]] bool uses_routes() const noexcept;
-    void check_conflict(const owned_listen_configs& input) const;
+    void check_conflict(const owned_listen_configs& input, const listener_entry* replacing = nullptr) const;
     void load_staged(std::vector<std::unique_ptr<owned_listen_configs>> inputs);
     void release_inherited_sockets() noexcept;
     void swap(listener_catalog& other) noexcept;
 
-    void allocate(std::span<listener_entry> batch);
-    void commit(std::vector<listener_entry>& batch) noexcept;
-    // A single lookup stays valid through every worker receipt under the gate.
+    void allocate(std::span<listener_entry> batch, const listener_entry* replacing = nullptr);
+    void commit(std::vector<listener_entry>& batch, std::optional<std::size_t> retired_slot = {}) noexcept;
+    // allocate() may grow the catalog; keep only stable slots across it.
     using position = std::vector<listener_entry>::const_iterator;
     [[nodiscard]] position find(const asio::ip::tcp::endpoint& target) const&;
     [[nodiscard]] position validate_replace_tls(const asio::ip::tcp::endpoint& target, const tls_config& config) const&;

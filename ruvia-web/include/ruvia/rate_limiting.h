@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -141,6 +142,31 @@ public:
 private:
     struct state;
     std::unique_ptr<state> impl_;
+};
+
+// Thread-safe cross-worker sliding-window rate limiter keyed on arbitrary
+// business identifiers (such as username, email, API key, or tenant ID).
+// Guards a fixed-capacity SipHash-1-3 sliding-window table with a short
+// non-blocking mutex; safe to share across all workers via shared_ptr.
+class keyed_sliding_window_rate_limiter final {
+public:
+    explicit keyed_sliding_window_rate_limiter(const rate_limit_config& config);
+    explicit keyed_sliding_window_rate_limiter(std::size_t capacity = default_rate_limit_capacity_per_worker);
+    keyed_sliding_window_rate_limiter(const keyed_sliding_window_rate_limiter&) = delete;
+    keyed_sliding_window_rate_limiter& operator=(const keyed_sliding_window_rate_limiter&) = delete;
+    keyed_sliding_window_rate_limiter(keyed_sliding_window_rate_limiter&&) = delete;
+    keyed_sliding_window_rate_limiter& operator=(keyed_sliding_window_rate_limiter&&) = delete;
+    ~keyed_sliding_window_rate_limiter();
+
+    [[nodiscard]] bool has_default_rule() const noexcept;
+    [[nodiscard]] std::size_t capacity() const noexcept;
+
+    [[nodiscard]] rate_limit_decision decide(std::string_view key, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+    [[nodiscard]] rate_limit_decision decide(std::string_view key, const rate_limit_rule& rule, std::uintptr_t scope = 1, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+
+private:
+    mutable std::mutex mutex_;
+    sliding_window_rate_limiter limiter_;
 };
 struct rate_limit_options final {
     std::size_t max_requests_{0};

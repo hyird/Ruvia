@@ -94,6 +94,21 @@ websocket::~websocket() {
 task<std::optional<websocket_message>> websocket::read(operation_options operation) & {
     return require_websocket(state_.get()).read(std::move(operation));
 }
+namespace {
+task<std::optional<websocket_owned_message>> read_owned_websocket_message(task<std::optional<websocket_message>> pending) {
+    const auto message = co_await std::move(pending);
+    if (!message) {
+        co_return std::nullopt;
+    }
+    co_return websocket_owned_message{
+        .opcode_ = message->opcode(),
+        .payload_ = std::string(message->text()),
+    };
+}
+}  // namespace
+task<std::optional<websocket_owned_message>> websocket::read_owned(operation_options operation) & {
+    return read_owned_websocket_message(read(std::move(operation)));
+}
 task<void> websocket::text(outbound_bytes payload, websocket_send_options options, operation_options operation) & {
     return require_websocket(state_.get()).write(websocket_opcode::text, std::move(payload), options.compress_, std::move(operation));
 }

@@ -165,6 +165,13 @@ std::string https_served_name(asio::io_context& io, asio::ssl::context& cli, con
     }
 }
 
+ruvia::http_server_callbacks hello_callbacks(const ruvia::worker_ref&) {
+    return {.request_stream_ = [](ruvia::request_stream& stream) -> ruvia::task<void> {
+        stream.respond(stream.text(std::string_view("hello")));
+        co_return;
+    }};
+}
+
 class fragmented_tcp final {
 public:
     using lowest_layer_type = asio::ip::tcp::socket;
@@ -232,6 +239,29 @@ bool http3_serves(std::uint16_t port, const ruvia::test::tls_identity& id, std::
     } catch (const std::exception&) {
         return false;
     }
+}
+
+TEST(Ruvia, replacing_http3_preserves_established_sessions_and_switches_new_handshakes) {
+    const ruvia::test::tls_identity first("before-switch", "DNS:localhost,IP:127.0.0.1"), second("after-switch", "DNS:localhost,IP:127.0.0.1");
+    asio::io_context io;
+    ruvia::test::tcp_port_reservation tcp(io);
+    ruvia::test::udp_port_reservation udp(io);
+    asio::ip::udp::socket busy(io, {asio::ip::address_v4::loopback(), 0});
+    const auto port = tcp.endpoint().port();
+    const auto quic = udp.endpoint().port();
+    const ruvia::listener_endpoint target{.address_ = "127.0.0.1", .port_ = port};
+    group_host host(2, &hello_callbacks, {tls_listener_cfg("127.0.0.1", port, quic, first)});
+    ruvia::test::http3_test_client established(udp.endpoint(), first.ca_file_, "localhost", 5s);
+    ASSERT_TRUE(serves_hello(established));
+
+    auto& runtime = host.rt();
+    EXPECT_THROW(runtime.call0(host.group().replace_listener(runtime.w0(), target, tls_listener_cfg("127.0.0.1", port, busy.local_endpoint().port(), second), {.close_connections_ = true})), std::system_error);
+    EXPECT_TRUE(serves_hello(established));
+    EXPECT_TRUE(http3_serves(quic, first));
+
+    runtime.call0(host.group().replace_listener(runtime.w0(), target, tls_listener_cfg("127.0.0.1", port, quic, second)));
+    EXPECT_TRUE(http3_serves(quic, second));
+    EXPECT_TRUE(serves_hello(established));
 }
 
 TEST(Ruvia, readded_http3_listener_serves_new_and_retired_connections_on_every_worker) {
@@ -654,6 +684,57 @@ TEST(Ruvia, listeners_are_added_while_running_and_kept_for_later_runs) {
 #if defined(RUVIA_ENABLE_HTTP3)
     EXPECT_TRUE(http3_serves(http3, second));
 #endif
+}
+
+TEST(Ruvia, replacing_listeners_rolls_back_every_bind_before_closing_connections) {
+    const ruvia::test::tls_identity id("switched", "DNS:localhost,IP:127.0.0.1");
+    asio::io_context io;
+    asio::ip::tcp::acceptor busy(io, {asio::ip::address_v4::loopback(), 0});
+    auto initial = ruvia::bind_ephemeral_tcp_listener("127.0.0.1", 2);
+    const auto endpoint = loopback(initial.port().value());
+    const ruvia::listener_endpoint target{.address_ = "127.0.0.1", .port_ = endpoint.port()};
+    auto config = plain_cfg(endpoint.port());
+    config.inherited_sockets_ = std::move(initial).take_http_sockets();
+#if !defined(_WIN32)
+    EXPECT_EQ(config.inherited_sockets_->http_.size(), 2U);
+    for (const auto fd : config.inherited_sockets_->http_) {
+        EXPECT_TRUE(close_on_exec(fd));
+    }
+#endif
+    group_host host(2, &hello_callbacks, {std::move(config)});
+    auto& runtime = host.rt();
+    const auto replace = [&runtime, &host, &target](ruvia::listen_config next, bool force) {
+        runtime.call0(host.group().replace_listener(runtime.w0(), target, std::move(next), {.close_connections_ = force}));
+    };
+    asio::ip::tcp::socket established(io);
+    established.connect(endpoint);
+    ASSERT_TRUE(serves_hello(established));
+
+    // First fail a different bind, then fail the second bind after the
+    // candidate has already prepared the live queue for its plaintext half.
+    const auto occupied = busy.local_endpoint().port();
+    EXPECT_THROW(replace(plain_cfg(occupied), true), std::system_error);
+    EXPECT_TRUE(serves_hello(established));
+    EXPECT_EQ(plain_body(io, endpoint, "/hello"), "hello");
+    EXPECT_THROW(replace(tls_listener_cfg("127.0.0.1", occupied, 0, id, endpoint.port()), true), std::system_error);
+    EXPECT_TRUE(serves_hello(established));
+    EXPECT_EQ(plain_body(io, endpoint, "/hello"), "hello");
+
+    replace(tls_listener_cfg("127.0.0.1", endpoint.port(), 0, id, endpoint.port()), true);
+    EXPECT_TRUE(peer_closed(established));
+    auto context = make_tls_client_ctx(&id.ca_file_);
+    auto secure = connect_tls(io, context, endpoint);
+    ASSERT_TRUE(serves_hello(*secure));
+    EXPECT_EQ(plain_body(io, endpoint, "/hello"), "hello");
+
+    auto moved = ruvia::bind_ephemeral_tcp_listener("127.0.0.1", 2);
+    const auto destination = loopback(moved.port().value());
+    auto next = plain_cfg(destination.port());
+    next.inherited_sockets_ = std::move(moved).take_http_sockets();
+    replace(std::move(next), false);
+    EXPECT_TRUE(refuses_connect(io, endpoint));
+    EXPECT_TRUE(serves_hello(*secure));
+    EXPECT_EQ(plain_body(io, destination, "/hello"), "hello");
 }
 
 TEST(Ruvia, removed_listeners_refuse_new_connections_and_serve_established_ones) {

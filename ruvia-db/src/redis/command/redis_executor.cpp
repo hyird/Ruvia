@@ -569,7 +569,7 @@ detail::redis_pool& redis_executor::pool() const noexcept {
     return runtime_->general();
 }
 
-detail::redis_pool& redis_executor::blocking_pool() const noexcept {
+detail::redis_pool& redis_executor::blocking_pool() const {
     return runtime_->blocking();
 }
 
@@ -619,6 +619,25 @@ task<redis_value> redis_executor::eval_script(const redis_script& script, std::s
         throw std::logic_error("redis script has been moved from");
     }
     return registration_.attach(execute_script(script, detail::make_redis_encoded_script_call(script.sha1(), keys, args)));
+}
+
+task<std::int64_t> redis_executor::incr_with_expire(std::string_view key, timeout_duration ttl, std::int64_t delta) const {
+    registration_.require_active();
+    require_positive_redis_ttl(ttl, "redis incr_with_expire TTL must be greater than zero");
+    // Lua numbers cannot represent every INCRBY result. Read the stored
+    // decimal bytes before the script releases its atomic execution window.
+    static const redis_script script(
+        "redis.call('INCRBY', KEYS[1], ARGV[1]);"
+        "if redis.call('PTTL', KEYS[1]) < 0 then redis.call('PEXPIRE', KEYS[1], ARGV[2]) end;"
+        "return redis.call('GET', KEYS[1])");
+    std::array<char, max_decimal_size> delta_buf{};
+    std::array<char, max_decimal_size> ttl_buf{};
+    const std::array<std::string_view, 1> keys{key};
+    const std::array<std::string_view, 2> args{
+        format_decimal(delta_buf, delta),
+        format_decimal(ttl_buf, ceil_milliseconds(ttl.value()).count()),
+    };
+    return script_mapped<std::int64_t>(script, detail::make_redis_encoded_script_call(script.sha1(), keys, args), detail::decode_redis_counter_text);
 }
 
 template <typename result_type, typename mapper_type>
@@ -736,6 +755,13 @@ void redis_batch<mode>::expire_capability() noexcept {
     io_metrics_ = nullptr;
     wire_ = {};
     decoders_ = {};
+}
+
+template <redis_batch_mode mode>
+redis_batch<mode>& redis_batch<mode>::eval_script(const redis_script& script, std::span<const std::string_view> keys, std::span<const std::string_view> args) &
+    requires(mode == redis_batch_mode::pipeline)
+{
+    return this->eval(script.body(), keys, args);
 }
 
 template <redis_batch_mode mode>

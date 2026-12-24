@@ -265,6 +265,12 @@ void append_db_type_name(std::string& output, db_data_type type, std::string_vie
         case db_data_type::text:
             output += maria_cast ? "CHAR" : "TEXT";
             break;
+        case db_data_type::medium_text:
+            output += maria_cast ? "CHAR" : (policy.supports_pg_extensions_ ? "TEXT" : "MEDIUMTEXT");
+            break;
+        case db_data_type::long_text:
+            output += maria_cast ? "CHAR" : (policy.supports_pg_extensions_ ? "TEXT" : "LONGTEXT");
+            break;
         case db_data_type::char_:
             output += "CHAR(";
             append_db_number(output, static_cast<std::uint64_t>(length));

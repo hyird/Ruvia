@@ -408,10 +408,10 @@ public:
     http3_endpoint(const http3_endpoint&) = delete;
     http3_endpoint& operator=(const http3_endpoint&) = delete;
 
-    // POSIX binds the UDP socket (SO_REUSEADDR and SO_REUSEPORT), or claims
-    // it from `inherited` when that holds the service's sockets; on Windows
-    // the acceptor binds it. Either way the endpoint joins the directory.
-    void open(inherited_listener_sockets* inherited);
+    // On POSIX, bind, inherit or share a serving generation's receive queue.
+    // On Windows the acceptor owns that queue. All generations register
+    // separately so a retiring connection keeps its own session and IDs.
+    void open(inherited_listener_sockets* inherited, http3_endpoint* previous = nullptr);
     // Starts admitting connections, and on POSIX receiving.
     void start() noexcept;
     // The listener was removed: no connection is admitted any more, while
@@ -424,7 +424,7 @@ public:
     void close() noexcept;
 #if !defined(_WIN32)
     // A dup() of the open socket, for application::duplicate_listener_sockets().
-    [[nodiscard]] native_socket duplicate_socket();
+    [[nodiscard]] socket_owner duplicate_socket();
 #endif
 
     // A datagram another thread received for this worker.

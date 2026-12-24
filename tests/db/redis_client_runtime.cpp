@@ -239,7 +239,8 @@ ruvia::task<void> check_commands(ruvia::redis_client& client) {
     const auto redis = client.executor();
     co_await redis.ping();
     const auto retained = co_await redis.get("retained");
-    const auto user = co_await redis.repository<client_user>().find_first({.where_ = client_user::column<"id">() == "1"});
+    const auto repo = redis.repository<client_user>();
+    const auto user = co_await repo.find_first({.where_ = client_user::column<"id">() == "1"});
     EXPECT_TRUE(retained.has_value() && user.has_value());
     std::string mutable_ping(128, 'm');
     auto cold_ping = redis.ping(mutable_ping);
@@ -257,6 +258,7 @@ ruvia::task<void> check_commands(ruvia::redis_client& client) {
     co_await client.shutdown();
     co_await client.shutdown();
     EXPECT_THROW((void)redis.get("closed"), std::logic_error);
+    EXPECT_THROW((void)repo.key_prefix(), std::logic_error);
     EXPECT_EQ(*retained, std::string(128, 'v'));
 }
 

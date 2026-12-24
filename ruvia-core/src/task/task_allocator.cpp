@@ -62,10 +62,29 @@ void free_task_storage(void* block) noexcept {
 #endif
 }
 
-void collect_task_allocator() noexcept {
+void collect_task_allocator(bool force) noexcept {
 #if !defined(RUVIA_CORE_SYSTEM_ALLOCATOR)
-    // mi_collect() serves the calling thread's heap; forcing also purges the shared arenas.
-    mi_collect(true);
+    mi_collect(force);
+#else
+    (void)force;
+#endif
+}
+
+void configure_task_allocator_purge(std::optional<long> purge_delay_ms, std::optional<long> arena_purge_mult, std::optional<bool> page_reclaim_on_free) noexcept {
+#if !defined(RUVIA_CORE_SYSTEM_ALLOCATOR)
+    if (purge_delay_ms.has_value()) {
+        mi_option_set(mi_option_purge_delay, *purge_delay_ms);
+    }
+    if (arena_purge_mult.has_value()) {
+        mi_option_set(mi_option_arena_purge_mult, *arena_purge_mult);
+    }
+    if (page_reclaim_on_free.has_value()) {
+        mi_option_set(mi_option_page_reclaim_on_free, *page_reclaim_on_free ? 1L : 0L);
+    }
+#else
+    (void)purge_delay_ms;
+    (void)arena_purge_mult;
+    (void)page_reclaim_on_free;
 #endif
 }
 

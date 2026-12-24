@@ -250,22 +250,66 @@ task<db_stream_result> db_executor::query_stream_prepared(detail::db_pool_ref_ty
     co_return result_value;
 }
 
-task<db_transaction> db_executor::begin_transaction(db_transaction_options options) const {
-    registration_.require_active();
-    auto& scope = registration_.scope();
-    return begin_transaction_prepared(query_backend(), scope, options_, request_stop_, std::move(options), statement_policy_);
+namespace {
+
+task<std::shared_ptr<detail::db_transaction_state>> begin_db_lease(detail::db_query_backend backend, capability_scope& scope, operation_options options, stop_token request_stop, std::optional<db_transaction_options> transaction) {
+    scoped_request_io_timer timer(backend.io_metrics_, "db");
+    auto request_link = make_operation_link(options, request_stop);
+    auto linked = request_link ? request_link->options() : bound_operation_options(options, request_stop);
+    // Session cancellation bounds every child, even one with a local token.
+    if (!transaction) {
+        request_stop = linked.stop_token_;
+    }
+    auto state = co_await detail::visit_db_pool(backend.pool_, [&](auto& pool) {
+        return pool.begin_lease(std::move(linked), std::move(transaction), backend.cache_);
+    });
+    state->request_link_ = std::move(request_link);
+    state->request_stop_ = std::move(request_stop);
+    state->io_metrics_ = backend.io_metrics_;
+    state->registration_.bind(scope, *state);
+    co_return state;
 }
 
-task<db_transaction> db_executor::begin_transaction_prepared(detail::db_query_backend backend, ::ruvia::capability_scope& capability_scope, operation_options operation_options_value, stop_token request_stop, db_transaction_options transaction_options, db_statement_policy statement_policy) {
-    scoped_request_io_timer timer(backend.io_metrics_, "db");
-    // The transaction outlives this call, so it owns the link its statements use.
-    auto request_link = make_operation_link(operation_options_value, request_stop);
-    auto transaction_operation_options = request_link ? request_link->options() : bound_operation_options(operation_options_value, request_stop);
-    auto transaction = co_await detail::visit_db_pool(backend.pool_, [&](auto& pool) {
-        return pool.begin_transaction(std::move(transaction_operation_options), std::move(transaction_options), backend.cache_, statement_policy);
-    });
-    transaction.bind_capability_scope(capability_scope, backend.io_metrics_, std::move(request_link), std::move(request_stop));
-    co_return transaction;
+}  // namespace
+
+task<void> db_executor::execute_in_session(
+    const db_executor& executor,
+    function_ref<task<void>(db_session&)> callback,
+    operation_options session_options) {
+    const auto driver = executor.query_driver();
+    auto options = override_operation_options(executor.options_, std::move(session_options));
+    options.timeout_ = operation_deadline(options.timeout_).timeout();
+
+    // Destroy escaped cold operations before their lease, even on unwind.
+    std::shared_ptr<detail::db_transaction_state> state;
+    capability_scope scope(executor.worker());
+    state = co_await begin_db_lease(executor.query_backend(), scope, std::move(options), executor.request_stop_, std::nullopt);
+    const operation_deadline deadline(state->operation_.preparation_payload().options_.timeout_);
+    const auto require_live = [&] {
+        if (state->request_stop_.stop_requested()) {
+            throw db_error(backend_error_code::cancelled, driver, "database session cancelled");
+        }
+        if (deadline.expired()) {
+            throw db_error(backend_error_code::timeout, driver, "database session timed out");
+        }
+    };
+    std::exception_ptr failure;
+    try {
+        auto idle_stop = detail::visit_db_pool(executor.client_, [&](auto& pool) {
+            return pool.watch_session_stop(*state);
+        });
+        require_live();
+        db_session session(state, executor.statement_policy_);
+        co_await callback(session);
+        require_live();
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    auto cleanup = state->finish_session(std::move(failure));
+    scope.close();
+    if (cleanup) {
+        co_await std::move(*cleanup);
+    }
 }
 
 #ifdef RUVIA_ENABLE_POSTGRESQL
@@ -326,12 +370,11 @@ task<void> db_executor::execute_in_transaction(
             throw db_error(backend_error_code::timeout, driver, "database transaction timed out");
         }
 
-        auto attempt_executor = executor;
+        auto options = executor.options_;
         if (overall_deadline) {
-            attempt_executor.options_.timeout_ = overall_deadline->timeout();
+            options.timeout_ = overall_deadline->timeout();
         }
-
-        auto tx = co_await attempt_executor.begin_transaction(tx_options);
+        db_transaction tx(co_await begin_db_lease(executor.query_backend(), executor.registration_.scope(), std::move(options), executor.request_stop_, tx_options), executor.statement_policy_);
         std::exception_ptr failure;
         bool retryable_failure = false;
         try {

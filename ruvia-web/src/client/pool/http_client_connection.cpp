@@ -367,8 +367,8 @@ void http_client_connection::cancel(std::uint64_t generation, client_abort_reaso
 #endif
 }
 
-task<bool> http_client_connection::ensure_connected(client_exchange_deadline_tracker& deadlines, const operation_deadline& acquire_timeout, stop_token stop_token_value, http_client_response_state& response) {
-    const auto acquired = co_await connect_scheduler_.acquire({.timeout_ = acquire_timeout.timeout(), .stop_token_ = stop_token_value});
+task<bool> http_client_connection::ensure_connected(client_exchange_deadline_tracker& deadlines, stop_token stop_token_value, http_client_response_state& response) {
+    const auto acquired = co_await connect_scheduler_.acquire({.timeout_ = deadlines.active_deadline().timeout(), .stop_token_ = stop_token_value});
     if (!acquired.has_value()) {
         throw_http_client_wait_failure(acquired.status(), "HTTP client connect wait");
     }
@@ -416,7 +416,7 @@ task<bool> http_client_connection::ensure_connected(client_exchange_deadline_tra
         if (http2_streams_.empty()) {
             close_http2_session();
         }
-        co_await wait_for_http2_session_stop(acquire_timeout, stop_token_value, response);
+        co_await wait_for_http2_session_stop(deadlines.active_deadline(), stop_token_value, response);
         if (retired_) {
             throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client connection is retired");
         }
@@ -483,26 +483,23 @@ task<bool> http_client_connection::ensure_connected(client_exchange_deadline_tra
     connected_ = true;
     address_retired_ = false;
 #ifdef RUVIA_ENABLE_HTTP2
-    if (protocol_ != protocol_type::http2) {
-        attempt.committed_ = true;
-        co_return false;
+    if (protocol_ == protocol_type::http2) {
+        const auto started = co_await http2_.start({.enable_push_ = config.push_.enabled_, .receive_origin_advertisements_ = config.advertisements_.receive_origins_, .request_target_policy_ = config.request_target_policy_}, timeout);
+        switch (started.status_) {
+            case http2_client_session_start_status::started:
+                http2_session_requests_ = 0;
+                break;
+            case http2_client_session_start_status::transport_failed:
+                throw_http_client_transport_error(started.transport_, "upstream closed during HTTP/2 preface");
+            case http2_client_session_start_status::protocol_failed:
+                throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid HTTP/2 connection preface");
+        }
     }
-    const auto started = co_await http2_.start({.enable_push_ = config.push_.enabled_, .receive_origin_advertisements_ = config.advertisements_.receive_origins_, .request_target_policy_ = config.request_target_policy_}, timeout);
-    switch (started.status_) {
-        case http2_client_session_start_status::started:
-            http2_session_requests_ = 0;
-            attempt.committed_ = true;
-            co_return false;
-        case http2_client_session_start_status::transport_failed:
-            throw_http_client_transport_error(started.transport_, "upstream closed during HTTP/2 preface");
-        case http2_client_session_start_status::protocol_failed:
-            throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid HTTP/2 connection preface");
-    }
-    std::terminate();
-#else
+    // ALPN may transfer this request to either protocol's admission queue.
+    deadlines.begin_acquire();
+#endif
     attempt.committed_ = true;
     co_return false;
-#endif
 }
 
 }  // namespace ruvia::detail

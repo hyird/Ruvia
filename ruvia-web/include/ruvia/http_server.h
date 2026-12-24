@@ -81,11 +81,21 @@ public:
     // keeps the listener for later runs.
     [[nodiscard]] task<void> add_listener(worker_ref caller, listen_config config) &;
     // Completes once every worker stopped admitting the TCP service
-    // `endpoint` names (and its HTTP/3 service), closed its sockets and its
-    // accept loop exited. Established connections are served until they end
-    // or the host stops; close_connections_ closes them now, their sessions
+    // `endpoint` names (and its HTTP/3 service), closed the TCP listener and
+    // exited its accept loop. Established connections keep their transports
+    // (including QUIC's UDP socket) until they end or the host stops;
+    // close_connections_ closes them now, their sessions
     // retiring independently (a connection's own handler may remove it).
     [[nodiscard]] task<void> remove_listener(worker_ref caller, const listener_endpoint& endpoint, listener_remove_options options = {}) &;
+    // Atomically replaces the serving listener `endpoint` names with `config`
+    // under one serialized runtime-control gate (e.g. switching between http,
+    // https, and mixed mode). The old service and its connections remain live
+    // until every replacement endpoint, TLS context and owner is ready. A
+    // failure rolls back the entire candidate, even with close_connections_.
+    // Matching endpoints with unchanged bind policy reuse the listening queue
+    // unless explicit sockets were provided. Existing connections (including
+    // QUIC) continue on the old generation unless close_connections_ is set.
+    [[nodiscard]] task<void> replace_listener(worker_ref caller, const listener_endpoint& endpoint, listen_config config, listener_remove_options options = {}) &;
     // Completes once the serving or latest removed listener `endpoint` names
     // has no live TCP/TLS or QUIC connection (at once when it has none). A
     // timeout or stop in `options`, or the host stopping, throws
@@ -244,10 +254,12 @@ public:
     // and have services added later.
     [[nodiscard]] task<void> start() &;
     // Owner loop, while running. Completes after admission stopped, listening
-    // sockets closed and the accept loop exited, as listener_controls does.
+    // TCP sockets closed and the accept loop exited, as listener_controls does.
     // Existing sessions continue unless close_connections_ is set; their
     // retirement is independent, so a handler may remove its own listener.
     [[nodiscard]] task<void> remove_listener(const listener_endpoint& endpoint, listener_remove_options options = {}) &;
+    // Same transactional switch and connection policy as listener_controls.
+    [[nodiscard]] task<void> replace_listener(const listener_endpoint& endpoint, listen_config config, listener_remove_options options = {}) &;
     // Owner loop, while running. Completes once the listener `endpoint` names
     // -- serving, or the latest removed one still holding connections -- has
     // no live connection (listener_stats::active_connections_ reached zero),

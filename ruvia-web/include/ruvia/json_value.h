@@ -223,6 +223,10 @@ public:
         return has_recorded_issues_;
     }
 
+    [[nodiscard]] bool reject_duplicate_keys() const noexcept {
+        return reject_duplicate_keys_;
+    }
+
     [[nodiscard]] bool consume_bytes(std::size_t bytes_value) noexcept;
     [[nodiscard]] bool consume_owned_text(std::size_t bytes, json_text_charge charge = json_text_charge::once, bool first_chunk = true) noexcept;
     [[nodiscard]] std::optional<json_string_token> parse_string(std::string_view& input, std::string& decoded, json_text_charge charge = json_text_charge::once);
@@ -293,6 +297,7 @@ private:
     std::size_t scanned_tokens_;
     bool exhausted_{false};
     bool reject_unknown_fields_;
+    bool reject_duplicate_keys_;
     bool has_recorded_issues_{false};
     unknown_field_filter_type ignore_top_level_unknown_{nullptr};
     std::vector<validation_issue>* issues_;
@@ -419,7 +424,9 @@ public:
     }
 
     [[nodiscard]] json_node_kind kind() const noexcept;
+    [[nodiscard]] std::string_view view() const noexcept;
     [[nodiscard]] std::uint32_t child_count() const noexcept;
+    [[nodiscard]] bool has_duplicate_members() const noexcept;
     [[nodiscard]] indexed_json_cursor array_element(std::uint32_t position) const noexcept;
     [[nodiscard]] bool visit_members(function_ref<bool(std::string_view, indexed_json_cursor)> visitor) const;
     [[nodiscard]] unique_lookup<indexed_json_cursor> find_member(std::string_view field) const noexcept;
@@ -958,6 +965,7 @@ struct json_token_options_access final {
             .max_representation_bytes_ = (std::min)(requested.max_representation_bytes_, bound.max_representation_bytes_),
             .max_scanned_tokens_ = (std::min)(requested.max_scanned_tokens_, bound.max_scanned_tokens_),
             .reject_unknown_fields_ = requested.reject_unknown_fields_ || bound.reject_unknown_fields_,
+            .reject_duplicate_keys_ = requested.reject_duplicate_keys_ || bound.reject_duplicate_keys_,
         };
     }
 };

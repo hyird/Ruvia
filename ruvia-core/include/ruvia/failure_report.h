@@ -80,4 +80,20 @@ void report_unhandled_failure_detail(std::string_view context_value, std::string
 // same dynamic type with the same what(): the same fault seen by several units.
 [[nodiscard]] bool equivalent_failures(const std::exception_ptr& left, const std::exception_ptr& right) noexcept;
 
+// Classifies normal peer disconnects (EOF, broken pipe, connection reset or
+// aborted across POSIX, Winsock and Asio) without exposing Asio error headers.
+[[nodiscard]] bool is_peer_disconnect_error(const std::error_code& error) noexcept;
+
+// Classifies local operation cancellations (std::errc::operation_canceled,
+// Asio operation_aborted, Winsock WSA_OPERATION_ABORTED).
+[[nodiscard]] bool is_cancellation_error(const std::error_code& error) noexcept;
+
+// True when `error` is either a peer disconnect or a local cancellation.
+[[nodiscard]] bool is_peer_disconnect_or_cancellation(const std::error_code& error) noexcept;
+
+// True when `exception` is a std::system_error classified as peer disconnect
+// or cancellation, or a blocking_operation_rejected caused by cancellation or
+// worker/pool stop.
+[[nodiscard]] bool is_peer_disconnect_or_cancellation(const std::exception_ptr& exception) noexcept;
+
 }  // namespace ruvia

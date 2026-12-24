@@ -423,6 +423,11 @@ public:
     void append_to(std::string& output) const;
     [[nodiscard]] std::string to_string() const;
 
+    // Generates a time-ordered RFC 9562 UUIDv7 using 48-bit Unix epoch
+    // milliseconds and 74 bits of CSPRNG entropy. Throws std::runtime_error if
+    // the CSPRNG fails.
+    [[nodiscard]] static uuid generate_v7();
+
     [[nodiscard]] friend constexpr auto operator<=>(const uuid& left, const uuid& right) noexcept = default;
     [[nodiscard]] friend constexpr bool operator==(const uuid& left, const uuid& right) noexcept = default;
 

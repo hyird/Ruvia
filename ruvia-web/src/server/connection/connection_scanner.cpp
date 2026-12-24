@@ -1,5 +1,7 @@
 #include "server/connection/connection_scanner.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -99,6 +101,38 @@ void connection_scanner::entry::note_transport_write() noexcept {
 void connection_scanner::entry::begin_next_write() noexcept {
     note_write_progress();
     write_started_ms_ = write_progress_ms_;
+}
+std::optional<std::int64_t> connection_scanner::entry::write_deadline_ms() const noexcept {
+    if (scanner_ == nullptr || !write_pending()) {
+        return std::nullopt;
+    }
+    const auto& options = scanner_->impl_->options_;
+    std::optional<std::int64_t> deadline;
+    if (options.write_timeout_) {
+        deadline = steady_deadline_ms(write_progress_ms_, options.write_timeout_->value());
+    }
+    if (options.write_completion_timeout_) {
+        const auto completion = steady_deadline_ms(write_started_ms_, options.write_completion_timeout_->value());
+        deadline = deadline ? (std::min)(*deadline, completion) : completion;
+    }
+    return deadline;
+}
+operation_deadline connection_scanner::entry::write_deadline() const noexcept {
+    if (const auto deadline = write_deadline_ms()) {
+        return operation_deadline(std::chrono::steady_clock::time_point(saturating_duration_cast(std::chrono::milliseconds(*deadline))));
+    }
+    return {};
+}
+void connection_scanner::entry::expire_write() noexcept {
+    // An overdue write cannot carry a graceful end. A bounded offload can
+    // notice the same deadline before the scanner's next round.
+    if (scanner_ == nullptr) {
+        return;
+    }
+    if (record_ != nullptr) {
+        record_->set_reason(connection_close_reason::timeout);
+    }
+    transport_.close();
 }
 void connection_scanner::entry::set_phase(phase next_phase) noexcept {
     if (scanner_ == nullptr) {
@@ -522,6 +556,10 @@ bool connection_scanner::impl_type::active_since(const entry& entry_value, std::
     return entry_value.last_active_ms_ >= interval_start || entry_value.write_pending() || (!entry_value.reading_request_head_ && entry_value.phase_ != phase::long_lived && entry_value.phase_ != phase::awaiting_stream);
 }
 void connection_scanner::impl_type::expire(entry& entry_value) noexcept {
+    if (write_overdue(entry_value, cached_now_ms_)) {
+        entry_value.expire_write();
+        return;
+    }
     if (entry_value.record_ != nullptr) {
         entry_value.record_->set_reason(connection_close_reason::timeout);
     }
@@ -531,9 +569,7 @@ void connection_scanner::impl_type::expire(entry& entry_value) noexcept {
             request_close(entry_value, steady_deadline_ms(now, options_.scan_interval_.value()));
             return;
         }
-        // An overdue write cannot carry a graceful end (GOAWAY, close alert);
-        // a write still within its limits is followed by the drain's own output.
-        if (entry_value.phase_ != phase::writing && !write_overdue(entry_value, now) && entry_value.has_drain_check()) {
+        if (entry_value.phase_ != phase::writing && entry_value.has_drain_check()) {
             // The callback may retire the entry; record the request first.
             record_close_request(entry_value, steady_deadline_ms(now, connection_close_grace));
             entry_value.notify_drain();
@@ -586,7 +622,8 @@ bool connection_scanner::impl_type::is_timed_out(const entry& entry_value, std::
     }
 }
 bool connection_scanner::impl_type::write_overdue(const entry& entry_value, std::int64_t now) const noexcept {
-    return entry_value.write_pending() && (timeout_expired(options_.write_timeout_, now - entry_value.write_progress_ms_) || timeout_expired(options_.write_completion_timeout_, now - entry_value.write_started_ms_));
+    const auto deadline = entry_value.write_deadline_ms();
+    return deadline && now >= *deadline;
 }
 
 }  // namespace ruvia::detail

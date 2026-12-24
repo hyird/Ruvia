@@ -115,6 +115,9 @@ flowchart LR
 | --- | --- | --- | --- |
 | `ruvia/task.h` | 协程 | `task`、`task_awaiter` | [3.1](#api-task-h) |
 | `ruvia/task_group.h` | 结构化并发 | `task_group`、`task_group::join_operation` | [3.2](#api-task-group-h) |
+| `ruvia/task_combinators.h` | 协程组合原语 | `yield`、`run_task_group`、`when_all`、`when_any`、`call_on`、`sync_wait` | [3.7](#api-task-combinators-h) |
+| `ruvia/worker_channel.h` | 跨线程 / 跨 Worker 通道 | `channel_send_status`、`worker_channel`、`worker_channel_sender`、`worker_wakeup`、`worker_oneshot`、`make_worker_oneshot` | [7.7](#api-worker-channel-h) |
+| `ruvia/process_signal.h` | 进程信号回调与停止请求 | `process_signal_watcher` | [7.8](#api-process-signal-h) |
 | `ruvia/asio_completion.h` | Asio 完成结果 | `asio_completion` | [3.3](#api-asio-completion-h) |
 | `ruvia/asio_bridge.h` | Asio 互操作 | `task_completion_result`、`asio_abandoned_completion`、`asio_completion_awaiter`、`async_asio`、`asio_executor`、`asio_context`、`event_loop_attachment_options`、`event_loop_attachment`、`event_loop_runner_guard`、`async_start`、`as_awaitable` | [3.4](#api-asio-bridge-h) |
 | `ruvia/capability_scope.h` | 宿主操作域 | `capability_expire_member`、`capability_member_owner`、`capability_scope`、`capability_scope::join_operation`、`capability_link`、`capability_registration` | [3.5](#api-capability-scope-h) |
@@ -123,8 +126,8 @@ flowchart LR
 | `ruvia/worker_pool.h` | 自管事件循环池 | `worker_pool_options`、`worker_pool` | [4.2](#api-worker-pool-h) |
 | `ruvia/worker_completion_node.h` | 侵入式完成节点 | `worker_completion_node` | [4.3](#api-worker-completion-node-h) |
 | `ruvia/worker_ref.h` | 派发端点 | `worker_id`、`worker_selection_hash`、`worker_shutdown_observer`、`worker_shutdown_registration`、`worker_ref` | [4.4](#api-worker-ref-h) |
-| `ruvia/worker_runtime.h` | 底层 Worker 生命周期 | `worker_runtime_state`、`worker_io_policy`、`worker_runtime_options`、`worker_runtime_hooks`、`worker_runtime`、`worker_group`、`collect_thread_heap` | [4.5](#api-worker-runtime-h) |
-| `ruvia/failure_report.h` | 失败文本与上报 | `error_code_text`、`system_error_text`、`unhandled_failure_sink`、`set_unhandled_failure_sink`、`get_unhandled_failure_sink`、`report_unhandled_failure`、`equivalent_failures` | [4.6](#api-failure-report-h) |
+| `ruvia/worker_runtime.h` | 底层 Worker 生命周期 | `worker_runtime_state`、`worker_io_policy`、`allocator_purge_options`、`worker_runtime_options`、`worker_runtime_hooks`、`worker_runtime`、`worker_group`、`configure_allocator_purge`、`collect_thread_heap` | [4.5](#api-worker-runtime-h) |
+| `ruvia/failure_report.h` | 失败文本与上报 | `error_code_text`、`system_error_text`、`is_peer_disconnect_error`、`is_cancellation_error`、`is_peer_disconnect_or_cancellation`、`unhandled_failure_sink`、`set_unhandled_failure_sink`、`get_unhandled_failure_sink`、`report_unhandled_failure`、`equivalent_failures` | [4.6](#api-failure-report-h) |
 | `ruvia/lifetimebound.h` | 生命周期属性 | `RUVIA_LIFETIMEBOUND`、`RUVIA_LIFETIME_CAPTURE_BY_THIS` | [5.1](#api-lifetimebound-h) |
 | `ruvia/delivery_result.h` | 投递结果 | `delivery_result`、`post_status`、`post_result` | [5.2](#api-delivery-result-h) |
 | `ruvia/move_only_function.h` | 拥有型可调用包装 | `move_only_function_inline_size`、`move_only_function_inline_alignment`、`move_only_function_fits_inline`、`move_only_function_target`、`convertible_move_only_function_signature`、`move_only_function` | [5.3](#api-move-only-function-h) |
@@ -1630,6 +1633,60 @@ flowchart LR
 - **认领后与 `run_blocking_joined` 返回契约**：无法中断已开始执行的 `fn`。`run_blocking` 在取消、超时或 Worker 停机后立即停止等待并以相应状态返回，迟到结果在池线程丢弃；**`run_blocking_joined` 中 `options.timeout_`、`options.stop_token_` 与 `worker_value` 停机仅在池线程认领 `fn` 之前能以 `timed_out` / `cancelled` / `worker_stopping` 结束调用——一旦池线程已认领开始执行 `fn`，即使等待期间发生超时、取消或 Worker 停机，调用方仍挂起等待 `fn` 执行完毕且其闭包捕获在池线程完全析构后再返回 `fn` 的实际执行结果（`completed` 持值或 `failed` 持异常），而非 `timed_out` / `cancelled` / `worker_stopping`**（仅当等待基础设施如定时器分配抛异常时，在排空已启动的 `fn` 及闭包析构后重抛该基础设施异常），从而防止调用方清理路径与运行中的 `fn` 并发访问独占文件、缓冲或租约。
 - **结果**：从不为拒绝抛出，状态说明发生了什么；`fn` 的异常保存在结果中；结果在接收 Worker 上移动失败时以 `from_error` 返回。用 `std::move(result).take_value()` 把拒绝转为异常并重抛 `fn` 自身的异常。
 - **池来源**：默认重载在任务启动时使用 `worker_ref::blocking_pool()`（见 [`worker_pool_options`](#api-worker-pool-h)）。显式传入 `blocking_pool&` 时，创建冷任务即固定目标，不延长池寿命；通过上述预判后，原池已停止或析构则返回 `pool_stopped`，不改投 Worker 绑定池或同址新池。
+
+---
+
+<a id="api-task-combinators-h"></a>
+
+### 3.7 `task_combinators.h`
+
+源码：[../ruvia-core/include/ruvia/task_combinators.h](../ruvia-core/include/ruvia/task_combinators.h)
+
+提供建立在 `task<T>`、`task_group`、`worker_ref` 与 `event_loop_ref` 之上的协程组合原语：
+- `yield(const worker_ref& worker)`：借用当前 Worker 的左值句柄，让出事件循环一轮。以下返回冷任务的组合器则按值持有 Worker 句柄。
+- `run_task_group(worker_ref worker, body[, on_error])`：在绑定 Worker 上等待 `body(task_group&)`。主体失败时回调 `on_error()` 并请求组停止；所有出口都先等待已启动子任务退休，再传播失败。
+- `when_all(worker_ref worker, task<Ts>...)`：等待所有任务，按输入顺序返回元组；`void` 占位为 `std::monostate`，全部为 `void` 时返回 `task<void>`。
+- `when_any(worker_ref worker, factories...)`：每个工厂接收共同的 `stop_token` 并返回 `task<T>`。首个结果按输入下标写入 `std::variant`，`void` 占位为 `std::monostate`。成功、子任务失败或存放结果失败都会请求其余任务停止并等待它们退出；兄弟任务须协作响应取消。
+- `call_on(worker_ref caller, worker_ref target, fn, operation_options options = {})`：在 `caller` 上等待 `target` 执行 `fn()`（返回 `T` 或 `task<T>`），结果或异常交还调用方。同 Worker 直接启动，不另行投递。期限从冷任务启动时起算，含排队和等待；开始前已取消或过期不调用 `fn`。等待超时、取消或停机、队列满分别抛 `std::system_error`，错误码为 `timed_out`、`operation_canceled`、`resource_unavailable_try_again`。停止等待不撤销已经开始的工作，回调应持有其使用的数据。
+- `sync_wait(factory, worker_pool_options options = {})` / `sync_wait(task<T>&&, worker_pool_options options = {})`：仅供非 Worker 线程。创建临时池（未指定时一个循环），在首个循环上运行 `factory(event_loop_ref)` 返回的任务或传入的冷任务，等待池退出后返回值或重抛异常。
+
+```cpp
+#include <variant>
+#include "ruvia/task_combinators.h"
+
+int first_value() {
+    return ruvia::sync_wait([](ruvia::event_loop_ref loop) -> ruvia::task<int> {
+        const auto worker = loop.worker();
+        auto value = co_await ruvia::when_any(worker,
+            [](ruvia::stop_token) -> ruvia::task<int> { co_return 7; },
+            [](ruvia::stop_token stop) -> ruvia::task<int> { co_return stop.stop_requested() ? 0 : 8; });
+        const int first = std::visit([](int v) { return v; }, value);
+        const auto result = co_await ruvia::call_on(worker, worker, [first] { return first * 2; });
+        co_return result;
+    });
+}
+```
+
+<a id="api-worker-channel-h"></a>
+
+### 7.7 `worker_channel.h`
+
+源码：[../ruvia-core/include/ruvia/worker_channel.h](../ruvia-core/include/ruvia/worker_channel.h)
+
+提供跨线程 / 跨 Worker 的 MPSC 有界队列与一次性通道原语：
+- `channel_send_status`：`sent`、`full`、`closed`、`worker_stopping`、`timed_out`、`cancelled`。
+- `worker_channel<T>(worker, capacity)` 绑定单消费者 Worker。`sender().try_send(value)` 不阻塞；`sender().send(caller, value, options)` 在满队列上挂起，接收用 `receive(options)`。任一端停机都会结束相关挂起发送；目标停机后不再接纳新值。已交付的值不因发送方同时取消而撤回。
+- `worker_wakeup::sender().notify()` 可从任意线程触发，多次唤醒自动合并。`wait(options)` 返回的冷任务绑定创建时的通道，移动唤醒器不改变等待目标。
+- `auto [receiver, sender] = make_worker_oneshot<T>(worker)`：一次性交付一个值（`void` 用无参 `send()`）。发送用 `std::move(sender).send(value)`，接收用 `co_await std::move(receiver).receive(options)`，得到 `wait_result<T>`。接收端已结束则发送返回 `false`；发送端放弃、关闭或构造载荷失败会关闭等待，构造异常原样交还发送方，不能重试。
+
+<a id="api-process-signal-h"></a>
+
+### 7.8 `process_signal.h`
+
+源码：[../ruvia-core/include/ruvia/process_signal.h](../ruvia-core/include/ruvia/process_signal.h)
+
+- `process_signal_watcher(loop, callback)` 在绑定循环上监听 `SIGINT` 和 `SIGTERM`，每次收到信号调用 `callback(int)`；`process_signal_watcher(loop, signals, callback)` 可用 `std::span<const int>` 指定非空信号列表。
+- `process_signal_watcher(loop, stop_source&)` 和 `process_signal_watcher(loop, worker_pool&)` 改为请求相应对象停止。被借用的停止源或池须活过回调。`cancel()`、析构或循环停止会取消监听。
 
 ---
 

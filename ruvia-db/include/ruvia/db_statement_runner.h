@@ -13,6 +13,7 @@
 #include "ruvia/db_config.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/db_result.h"
+#include "ruvia/db_session.h"
 #include "ruvia/db_stream_result.h"
 #include "ruvia/db_transaction.h"
 #include "ruvia/task.h"
@@ -38,10 +39,11 @@ task<result_type> map_db_query(task<db_rows> query, mapper_type mapper) {
     co_return mapper(std::move(rows));
 }
 
-template <typename result_type, typename mapper_type>
-task<std::pair<result_type, std::uint64_t>> map_db_query_and_count(task<std::pair<db_rows, std::uint64_t>> query, mapper_type mapper) {
-    auto rows = co_await std::move(query);
-    co_return std::pair{mapper(std::move(rows.first)), rows.second};
+// Both a counted pair and a page start with the mapped rows and the total.
+template <typename result_type, typename mapper_type, typename... page_fields>
+task<result_type> map_db_query_and_count(task<std::pair<db_rows, std::uint64_t>> query, mapper_type mapper, page_fields... page) {
+    auto [rows, total] = co_await std::move(query);
+    co_return result_type{mapper(std::move(rows)), total, page...};
 }
 }  // namespace detail
 
@@ -56,6 +58,10 @@ public:
     db_statement_runner(db_transaction&&) = delete;
     db_statement_runner(const db_transaction&&) = delete;
     explicit db_statement_runner(const db_transaction_operations& transaction) noexcept;
+    explicit db_statement_runner(db_session& session);
+    db_statement_runner(db_session&&) = delete;
+    db_statement_runner(const db_session&&) = delete;
+    explicit db_statement_runner(const db_session_operations& session) noexcept;
     db_statement_runner(const db_statement_runner&) noexcept = default;
     db_statement_runner& operator=(const db_statement_runner&) = delete;
     db_statement_runner(db_statement_runner&&) noexcept = default;
@@ -76,7 +82,7 @@ public:
     template <typename result_type, typename mapper_type>
     [[nodiscard]] task<std::pair<result_type, std::uint64_t>> query_mapped_and_count(const db_query& query, const db_query& count, mapper_type mapper) const {
         auto [scope, prepared] = start_query_and_count_task(query, count);
-        auto mapped = detail::map_db_query_and_count<result_type>(std::move(prepared), std::move(mapper));
+        auto mapped = detail::map_db_query_and_count<std::pair<result_type, std::uint64_t>>(std::move(prepared), std::move(mapper));
         return scope.attach(std::move(mapped));
     }
 
@@ -102,7 +108,7 @@ private:
     [[nodiscard]] detail::db_pending_read<db_rows> start_query_task(const db_query& query, detail::db_cache_shape shape = detail::db_cache_shape::rows) const;
     [[nodiscard]] detail::db_pending_read<std::pair<db_rows, std::uint64_t>> start_query_and_count_task(const db_query& query, const db_query& count) const;
 
-    std::variant<db_executor, db_transaction_operations> target_;
+    std::variant<db_executor, db_transaction_operations, db_session_operations> target_;
     std::shared_ptr<const detail::db_cache_policy> cache_;
 };
 

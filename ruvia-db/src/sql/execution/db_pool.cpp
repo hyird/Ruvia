@@ -32,6 +32,7 @@
 #include "ruvia/timeout_duration.h"
 #include "sql/cache/db_query_cache.h"
 #include "sql/query/db_sql_lexer.h"
+#include "sql/transaction/db_transaction_state.h"
 
 namespace ruvia::detail {
 namespace {
@@ -581,10 +582,10 @@ void db_pool<driver_type>::release_slot(std::size_t index) noexcept {
 }
 
 template <typename driver_type>
-void db_pool<driver_type>::start_lease(std::size_t index) {
+void db_pool<driver_type>::start_lease(std::size_t index, const operation_deadline& outer) {
     auto& leased = slot(index);
     leased.lease_busy_ = true;
-    leased.lease_timeout_ = operation_deadline(config_.transaction_timeout_);
+    leased.lease_timeout_ = outer.constrained_by(config_.transaction_timeout_);
     if (const auto deadline = leased.lease_timeout_.deadline(); deadline.has_value()) {
         (void)leased.lease_timer_.schedule(worker_, *deadline, [this, index](worker_timer_status outcome) noexcept {
             if (outcome == worker_timer_status::expired) {
@@ -644,7 +645,7 @@ void db_pool<driver_type>::expire_idle_lease(std::size_t index) noexcept {
 
 template <typename driver_type>
 db_error db_pool<driver_type>::lease_timed_out() const {
-    return db_error(backend_error_code::timeout, driver_type::driver, std::string(driver_type::name).append(" transaction or stream exceeded transaction_timeout"),
+    return db_error(backend_error_code::timeout, driver_type::driver, std::string(driver_type::name).append(" database lease timed out"),
         db_error_info{.kind_ = db_error_kind::statement_timeout});
 }
 
@@ -980,6 +981,16 @@ public:
         if (!slot.connected_ || !db_slot_reusable_after(failure) || pool_.leases_.closing() || slot.close_requested_) {
             co_return;
         }
+        if (statement_.recovery_ == db_transaction_recovery::session_keep_alive) {
+            try {
+                pool_.leave_lease_operation(index);
+            } catch (...) {
+                failure = std::current_exception();
+                co_return;
+            }
+            statement_.state_ = lease_state::retained;
+            co_return;
+        }
         std::optional<bool> open;
         try {
             if constexpr (driver_type::driver == db_driver::mariadb) {
@@ -1037,59 +1048,65 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
     auto commit = db_statement_commit::none;
     bool started_outside_transaction = false;
     auto pg_boundary = postgresql_single_boundary::none;
+    const bool session = transaction.recovery_ == db_transaction_recovery::session_keep_alive;
+    // Keep the current autocommit separate until the driver reports progress:
+    // a locally rejected command must not pollute this or a later boundary.
+    db_write_set session_writes;
+    std::optional<result_type> result;
     try {
+        db_statement_commit* progress = nullptr;
         if (transaction.tracks_writes()) {
             if constexpr (driver_type::driver == db_driver::postgresql) {
                 pg_boundary = driver_type::classify_transaction_boundary(sql);
-            }
-            statement.collect_writes(*transaction.pending_, driver_type::driver);
-            if constexpr (driver_type::driver == db_driver::mariadb) {
+            } else {
                 started_outside_transaction = !driver_type::transaction_open(*slot(index).connection_);
             }
+            statement.collect_writes(session ? session_writes : *transaction.pending_, driver_type::driver);
+            if ((session || driver_type::driver == db_driver::mariadb) && (!session_writes.empty() || !transaction.pending_->empty())) {
+                progress = &commit;
+            }
         }
-        auto result_value = co_await [&] {
-            if constexpr (driver_type::driver == db_driver::mariadb) {
-                auto* progress = transaction.tracks_writes() && !transaction.pending_->empty() ? &commit : nullptr;
-                if constexpr (exec_statement) {
-                    return driver_type::execute(*this, index, sql, params, command_timeout, policy, progress);
-                } else {
-                    return driver_type::query(*this, index, sql, params, command_timeout, policy, progress);
-                }
-            } else if constexpr (exec_statement) {
-                return driver_type::execute(*this, index, sql, params, command_timeout, policy);
+        result.emplace(co_await [&] {
+            if constexpr (exec_statement) {
+                return driver_type::execute(*this, index, sql, params, command_timeout, policy, progress);
             } else {
-                return driver_type::query(*this, index, sql, params, command_timeout, policy);
+                return driver_type::query(*this, index, sql, params, command_timeout, policy, progress);
             }
-        }();
-        if constexpr (driver_type::driver == db_driver::mariadb) {
-            if (commit == db_statement_commit::confirmed) {
-                transaction.record_boundary(true);
-            }
-        } else if (transaction.tracks_writes()) {
-            if (pg_boundary == postgresql_single_boundary::commit) {
-                transaction.record_boundary(true);
-            } else if (pg_boundary == postgresql_single_boundary::rollback) {
-                transaction.discard_pending();
-            }
-        }
-        if (is_ddl_sql(sql, driver_type::driver)) {
-            increment_ddl_epoch();
-        }
-        operation.deliver();
-        co_return result_value;
+        }());
     } catch (...) {
         failure = std::current_exception();
     }
     try {
-        if constexpr (driver_type::driver == db_driver::mariadb) {
-            if (commit == db_statement_commit::confirmed) {
-                transaction.record_boundary(true);
-            } else if (commit == db_statement_commit::possible && (started_outside_transaction || possible_maria_commit_on_error(sql))) {
+        if ((!failure || commit != db_statement_commit::none) && !session_writes.empty()) {
+            transaction.pending_->merge_from(std::move(session_writes));
+        }
+        if (pg_boundary == postgresql_single_boundary::rollback && (!failure || commit == db_statement_commit::confirmed)) {
+            transaction.discard_pending();
+        } else if (commit == db_statement_commit::confirmed || (!failure && pg_boundary == postgresql_single_boundary::commit)) {
+            transaction.record_boundary();
+        } else if constexpr (driver_type::driver == db_driver::mariadb) {
+            if (commit == db_statement_commit::possible && (started_outside_transaction || possible_maria_commit_on_error(sql))) {
                 transaction.record_boundary(false);
             }
-        } else if (transaction.tracks_writes() && pg_boundary == postgresql_single_boundary::commit && is_ambiguous_db_commit_failure(failure)) {
+        } else if (commit == db_statement_commit::possible || (!session && failure && pg_boundary == postgresql_single_boundary::commit && is_ambiguous_db_commit_failure(failure))) {
             transaction.record_boundary(false);
         }
+    } catch (...) {
+        // Losing precision after delivery cannot make a committed write vanish.
+        transaction.committed_.wildcard_ = true;
+        if (!failure) {
+            throw;
+        }
+        report_unhandled_failure("collecting writes after failed database statement", std::current_exception());
+    }
+    if (!failure) {
+        if (is_ddl_sql(sql, driver_type::driver)) {
+            increment_ddl_epoch();
+        }
+        operation.deliver();
+        co_return std::move(*result);
+    }
+    try {
         std::string().swap(sql);
         std::vector<db_value>().swap(params);
         co_await operation.recover(failure);
@@ -1131,12 +1148,12 @@ task<std::vector<db_pipeline_result>> db_pool<driver_type>::execute_pipeline_on_
     }
     observe_batch_ddl(*this, batch);
     if (!failure) {
-        transaction.settle_batch(batch, driver_type::driver, started_outside_transaction, false);
+        transaction.settle_batch(batch, driver_type::driver, started_outside_transaction || transaction.recovery_ == db_transaction_recovery::session_keep_alive, false);
         operation.deliver();
         co_return results;
     }
     try {
-        transaction.settle_batch(batch, driver_type::driver, started_outside_transaction, true);
+        transaction.settle_batch(batch, driver_type::driver, started_outside_transaction || transaction.recovery_ == db_transaction_recovery::session_keep_alive, true);
         co_await operation.recover(failure);
     } catch (...) {
         report_unhandled_failure("recovering failed transaction pipeline", std::current_exception());
@@ -1145,33 +1162,46 @@ task<std::vector<db_pipeline_result>> db_pool<driver_type>::execute_pipeline_on_
 }
 
 template <typename driver_type>
-task<db_transaction> db_pool<driver_type>::begin_transaction(operation_options operation_options_value, db_transaction_options transaction_options, db_query_cache_state* cache, db_statement_policy statement_policy) {
-    const auto plan = make_db_transaction_start_plan(driver_type::driver, transaction_options);
-    const operation_deadline timeout(operation_options_value.timeout_);
-    const auto index = co_await lease_acquire(*this, timeout, operation_options_value.stop_token_);
-    typename leases_type::cancellation_guard cancellation(leases_, index, operation_options_value.stop_token_);
-    std::exception_ptr failure;
+task<std::shared_ptr<db_transaction_state>> db_pool<driver_type>::begin_lease(operation_options options, std::optional<db_transaction_options> transaction, db_query_cache_state* cache) {
+    const auto plan = transaction ? make_db_transaction_start_plan(driver_type::driver, *transaction) : db_transaction_start_plan{};
+    const operation_deadline timeout(options.timeout_);
+    const auto index = co_await lease_acquire(*this, timeout, options.stop_token_);
     try {
-        start_lease(index);
+        typename leases_type::cancellation_guard cancellation(leases_, index, options.stop_token_);
+        start_lease(index, transaction ? operation_deadline{} : timeout);
         const auto start_timeout = lease_operation_timeout(index, timeout);
         leases_.throw_if_aborted(index);
         if (!slot(index).connected_) {
             co_await connect_slot(index, start_timeout);
         }
-        const auto command_timeout = start_timeout.constrained_by(config_.command_timeout_);
-        if (!plan.configure_.empty()) {
-            (void)co_await driver_type::execute(*this, index, plan.configure_, {}, command_timeout, config_.statement_policy_);
+        if (transaction) {
+            const auto command_timeout = start_timeout.constrained_by(config_.command_timeout_);
+            if (!plan.configure_.empty()) {
+                (void)co_await driver_type::execute(*this, index, plan.configure_, {}, command_timeout, config_.statement_policy_);
+            }
+            (void)co_await driver_type::execute(*this, index, plan.begin_, {}, command_timeout, config_.statement_policy_);
+        } else {
+            options.timeout_ = start_timeout.timeout();
         }
-        (void)co_await driver_type::execute(*this, index, plan.begin_, {}, command_timeout, config_.statement_policy_);
         leave_lease_operation(index);
-        co_return db_transaction(db_pool_ref_type{this}, index, std::move(operation_options_value), cache, statement_policy);
+        co_return std::make_shared<db_transaction_state>(db_transaction_state::lease_type{db_pool_ref_type{this}, index, std::move(options), cache, !transaction});
     } catch (...) {
-        failure = std::current_exception();
+        abort_transaction(index);
+        throw;
     }
-    close_slot(index);
-    cancellation.finish();
-    release_slot(index);
-    std::rethrow_exception(failure);
+}
+
+template <typename driver_type>
+operation_abort_guard db_pool<driver_type>::watch_session_stop(db_transaction_state& state) {
+    try {
+        return operation_abort_guard::bind<&db_transaction_state::cancel_idle_session>(
+            session_stops_, worker_, {.stop_token_ = state.request_stop_}, state, "database session");
+    } catch (const std::system_error& error) {
+        if (error.code() == std::errc::operation_canceled) {
+            slot_policy::throw_aborted(*this, pool_slot_abort_reason::cancelled);
+        }
+        throw;
+    }
 }
 
 template <typename driver_type>

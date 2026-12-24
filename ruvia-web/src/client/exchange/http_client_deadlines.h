@@ -50,19 +50,12 @@ public:
     [[nodiscard]] const operation_deadline& total_deadline() const noexcept {
         return total_deadline_;
     }
-    [[nodiscard]] const operation_deadline& acquire_deadline() const noexcept {
-        return acquire_deadline_;
-    }
-    [[nodiscard]] const operation_deadline& connect_deadline() const noexcept {
-        return connect_deadline_;
-    }
     [[nodiscard]] const operation_deadline& active_deadline() const noexcept;
     [[nodiscard]] operation_deadline single_write_deadline() const noexcept;
     [[nodiscard]] operation_deadline single_read_deadline(bool apply_inactivity = true) const noexcept;
     [[nodiscard]] std::optional<timeout_duration> active_inactivity_duration() const noexcept;
 
-    const operation_deadline& begin_acquire() noexcept;
-    const operation_deadline& begin_acquire(operation_deadline existing_acquire) noexcept;
+    void begin_acquire() noexcept;
     const operation_deadline& begin_connect() noexcept;
     void begin_exchange(bool arm_read_inactivity = false, time_point now = std::chrono::steady_clock::now()) noexcept;
     void on_final_head(bool accepted_tunnel, bool suppress_read_inactivity = false, time_point now = std::chrono::steady_clock::now()) noexcept;
@@ -87,8 +80,8 @@ private:
     void arm_inactivity(time_point now) noexcept;
 
     operation_deadline total_deadline_{};
-    operation_deadline acquire_deadline_{};
-    operation_deadline connect_deadline_{};
+    // Admission and connection establishment never run concurrently.
+    operation_deadline phase_deadline_{};
     client_exchange_timeouts timeouts_{};
     std::optional<time_point> read_deadline_{};
     std::optional<time_point> write_deadline_{};

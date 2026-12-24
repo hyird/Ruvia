@@ -41,8 +41,8 @@ struct http_cors_policy_options final {
     std::vector<std::string> allowed_headers_{};
     bool reflect_request_headers_{false};
     std::vector<std::string> expose_headers_{};
-    // Requires explicit origins or suffixes; with any origin the policy
-    // constructor throws std::invalid_argument.
+    // Credentials require explicit origins or domain suffixes. An unrestricted
+    // origin rule, including "*", is rejected at policy construction.
     bool allow_credentials_{false};
     std::optional<std::chrono::seconds> max_age_{};
 };

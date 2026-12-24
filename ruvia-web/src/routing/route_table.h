@@ -159,6 +159,11 @@ public:
         return protocol_byte_limit::limited(local && *local < server_limit ? *local : server_limit);
     }
 
+    [[nodiscard]] protocol_byte_limit send_message_limit(std::size_t server_limit) const {
+        const auto local = config_.max_send_message_bytes_.maximum();
+        return local ? protocol_byte_limit::limited(*local) : protocol_byte_limit::limited(server_limit);
+    }
+
 private:
     route_stream_handler::invoke_type invoke_;
     websocket_route_config config_;

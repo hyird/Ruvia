@@ -662,6 +662,15 @@ constexpr std::uint32_t document_root_method_mask = (1U << static_cast<unsigned>
     return path ? detail::static_root_access::resolve(root, path->substr(1)).entry_ : nullptr;
 }
 
+[[nodiscard]] const detail::static_root_entry* probe_document_root_spa_fallback(const static_root_snapshot& root, const http_request& request) {
+    if (!request.path().starts_with('/') || request.path().find("//") != std::string_view::npos) {
+        return nullptr;
+    }
+    std::string decoded;
+    const auto path = decode_url_component(request.path(), decoded, url_decode_mode::path);
+    return path ? detail::static_root_access::resolve_spa_fallback(root, *path) : nullptr;
+}
+
 }  // namespace
 
 task<std::optional<http_response>> detail::route_table::dispatch_response_stream(const http_request& request, const resolved_route& resolved, detail::response_stream_channel& response_stream, const context_services& services) const {
@@ -689,14 +698,16 @@ task<void> detail::route_table::dispatch_buffered_response(const http_request& r
             // like every other answer to a request no route matched. A
             // rejected target is answered by the not-found path alone.
             const auto* root = document_root.root();
-            const auto* fallback = resolution.rejected() != nullptr || root == nullptr ? nullptr : probe_document_root_resource(*root, request);
             const auto method = request.known_method();
+            const auto* fallback = resolution.rejected() != nullptr || root == nullptr ? nullptr : probe_document_root_resource(*root, request);
+            const auto* spa_fallback = fallback == nullptr && resolution.rejected() == nullptr && resolution.method_not_allowed() == nullptr && root != nullptr && (method == http_known_method::get || method == http_known_method::head) ? probe_document_root_spa_fallback(*root, request) : nullptr;
+            const auto* static_entry = fallback != nullptr ? fallback : spa_fallback;
             std::optional<detail::context_request_storage> unmatched_scoped;
-            if (fallback != nullptr && (method == http_known_method::get || method == http_known_method::head)) {
+            if (static_entry != nullptr && (method == http_known_method::get || method == http_known_method::head)) {
                 auto& context_value = unmatched_scoped.emplace(request, services).buffered_;
                 detail::context_access::services(context_value).bind_routes(*this);
-                const auto terminal = [root, fallback, static_file_mode](context& terminal_context) {
-                    return detail::context_access::static_file_resolved(terminal_context, *root, *fallback, {}, static_file_mode, http_response{});
+                const auto terminal = [root, static_entry, static_file_mode](context& terminal_context) {
+                    return detail::context_access::static_file_resolved(terminal_context, *root, *static_entry, {}, static_file_mode, http_response{});
                 };
                 response = co_await run_unmatched_chain(context_value, route_handler(terminal));
                 co_return;

@@ -54,6 +54,8 @@ enum class db_data_type : unsigned char { inferred,
     real,
     double_,
     text,
+    medium_text,
+    long_text,
     char_,
     varchar,
     numeric,
@@ -651,6 +653,39 @@ public:
     }
     [[nodiscard]] static db_expr unary(db_unary_operator op, const db_expr& operand) {
         return db_expr(detail::db_owned_expression::make_unary(op, operand.owned_));
+    }
+    // Combines non-empty predicates with AND; returns an empty predicate if none.
+    [[nodiscard]] static db_predicate all(argument_list<db_predicate> predicates) {
+        db_predicate result;
+        for (const auto& predicate : predicates.span()) {
+            if (predicate.empty()) {
+                continue;
+            }
+            result = result.empty() ? predicate : (result && predicate);
+        }
+        return result;
+    }
+    // Combines non-empty predicates with OR; returns an empty predicate if none.
+    [[nodiscard]] static db_predicate any(argument_list<db_predicate> predicates) {
+        db_predicate result;
+        for (const auto& predicate : predicates.span()) {
+            if (predicate.empty()) {
+                continue;
+            }
+            result = result.empty() ? predicate : (result || predicate);
+        }
+        return result;
+    }
+    // Convenience `column IN (values...)` helper over a dynamic span of db_value.
+    [[nodiscard]] static db_predicate in(const db_expr& column, std::span<const db_value> values) {
+        return db_predicate(detail::db_owned_expression::make_in_list(
+            column.owned_,
+            detail::db_binary_op::in,
+            values.size(),
+            values.data(),
+            [](const void* context, std::size_t index) {
+            return static_cast<const db_value*>(context)[index];
+        }));
     }
     // A parenthesized expression list, the right operand of IN / NOT IN.
     [[nodiscard]] static db_expr list(argument_list<db_expr> elements) {

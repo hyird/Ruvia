@@ -523,12 +523,12 @@ struct http_client_connection::pending_http2_head final {
     http_request_head_view head_;
 };
 
-bool http_client_connection::submit_http2_head(const http_client_request_storage& request, http2_client_stream& stream, const operation_deadline& acquire, std::optional<pending_http2_head>& pending) {
+bool http_client_connection::submit_http2_head(const http_client_request_storage& request, http2_client_stream& stream, std::optional<pending_http2_head>& pending) {
     const auto submit = [&](const http_request_head_view& head) {
         if (stream.failed()) {
             return true;
         }
-        if (acquire.expired()) {
+        if (stream.deadlines_.expired()) {
             stream.error_ = std::make_error_code(std::errc::timed_out);
             return true;
         }
@@ -565,23 +565,23 @@ bool http_client_connection::submit_http2_head(const http_client_request_storage
     return false;
 }
 
-task<bool> http_client_connection::execute_http2(const http_client_request_storage& request, const client_exchange_deadline_tracker& initial_deadlines, const operation_deadline& acquire_timeout, stop_token stop_token_value, http_client_response_state& state_value) {
+task<bool> http_client_connection::execute_http2(const http_client_request_storage& request, client_exchange_deadline_tracker& deadlines, stop_token stop_token_value, http_client_response_state& state_value) {
     if (request.is_upgrade()) {
         throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "HTTP Upgrade requires HTTP/1.1");
     }
     auto& ex = *state_value.exchange_control();
     for (int attempt_value = 0; attempt_value < 2; ++attempt_value) {
-        client_exchange_deadline_tracker attempt_deadlines = initial_deadlines;
-        const auto attempt_acquire = attempt_value == 0 ? attempt_deadlines.begin_acquire(acquire_timeout) : attempt_deadlines.begin_acquire();
+        if (attempt_value != 0) {
+            deadlines.begin_acquire();
+        }
         if (!http2_.usable()) {
-            (void)co_await ensure_connected(attempt_deadlines, attempt_acquire, stop_token_value, state_value);
+            (void)co_await ensure_connected(deadlines, stop_token_value, state_value);
             if (protocol_ != protocol_type::http2) {
                 co_return false;
             }
-            (void)attempt_deadlines.begin_acquire(attempt_acquire);
         }
 
-        http2_client_stream stream(*this, pool_.worker(), state_value, attempt_deadlines);
+        http2_client_stream stream(*this, pool_.worker(), state_value, deadlines);
         stream.request_target_ = request.target();
         stream.websocket_ = request.websocket();
         stream.addresses_origin_ = pool_.policy().addresses_origin(request);
@@ -612,7 +612,7 @@ task<bool> http_client_connection::execute_http2(const http_client_request_stora
 
         {
             std::optional<pending_http2_head> pending;
-            while (!submit_http2_head(request, stream, attempt_acquire, pending)) {
+            while (!submit_http2_head(request, stream, pending)) {
                 co_await http2_.capacity_signal().wait();
             }
         }
@@ -660,7 +660,7 @@ task<bool> http_client_connection::execute_http2(const http_client_request_stora
         const auto failure = stream.failure_;
         const auto submitted_stream_id = stream.stream_id_;
         registration.reset();
-        const auto& total_timeout = initial_deadlines.total_deadline();
+        const auto& total_timeout = deadlines.total_deadline();
         const bool may_retry = attempt_value == 0 && !total_timeout.expired() && !stop_token_value.stop_requested();
         if (http11_required) {
             if (alpn_ == client_alpn::negotiate && pool_.prefers_http11() && !state_value.has_output() && may_retry) {

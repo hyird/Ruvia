@@ -1,8 +1,10 @@
 #include "ruvia/tcp_client.h"
 
 #include <array>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -13,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include <asio/buffer.hpp>
 #include <asio/ssl/context.hpp>
 
 #include "ruvia/asio_bridge.h"
@@ -91,6 +94,12 @@ namespace {
     throw std::system_error(error, "TCP client operation failed");
 }
 
+void require_transport_success(const client_transport_result& result) {
+    if (!result.ok()) {
+        throw_transport_error(result);
+    }
+}
+
 class tcp_client_backend final {
 public:
     tcp_client_backend(event_loop_ref& loop, const worker_ref& worker, const tcp_client_config& config) :
@@ -123,10 +132,7 @@ public:
             tls_config_.trust_store_ = std::move(prepared.trust_store_);
             tls_config_.certificate_ = std::move(prepared.certificate_);
         }
-        const auto result = co_await transport_.connect(timeout);
-        if (!result.ok()) {
-            throw_transport_error(result);
-        }
+        require_transport_success(co_await transport_.connect(timeout));
     }
 
     void close_now() noexcept {
@@ -202,9 +208,9 @@ public:
         lifecycle_->require_ready();
         return lifecycle_->capability_scope().attach(read_owned(shared_from_this(), std::move(options)));
     }
-    [[nodiscard]] task<void> write(outbound_bytes bytes, operation_options options) {
+    [[nodiscard]] task<void> write(auto&& bytes, operation_options options) {
         lifecycle_->require_ready();
-        return lifecycle_->capability_scope().attach(write_owned(shared_from_this(), std::move(bytes), std::move(options)));
+        return lifecycle_->capability_scope().attach(write_owned(shared_from_this(), std::forward<decltype(bytes)>(bytes), std::move(options)));
     }
     [[nodiscard]] task<void> finish(operation_options options) {
         lifecycle_->require_ready();
@@ -261,7 +267,7 @@ private:
             throw;
         }
     }
-    [[nodiscard]] static task<void> write_owned(std::shared_ptr<tcp_client_state> state, outbound_bytes bytes, operation_options options) {
+    [[nodiscard]] static task<void> write_owned(std::shared_ptr<tcp_client_state> state, auto bytes, operation_options options) {
         state->lifecycle_->require_ready();
         auto& backend = state->backend_;
         auto lease = acquire_lane(backend.write_active_, "TCP client write already in progress");
@@ -272,9 +278,24 @@ private:
         try {
             worker_cancellation_registration cancellation(backend.cancellation_, backend.write_id_);
             cancellation.arm(options.stop_token_);
-            const auto result = co_await backend.transport_.write(bytes.text(), timeout);
-            if (!result.ok()) {
-                throw_transport_error(result);
+            if constexpr (std::same_as<decltype(bytes), outbound_bytes>) {
+                require_transport_success(co_await backend.transport_.write(bytes.text(), timeout));
+            } else {
+                std::span<const outbound_bytes> pending(bytes);
+                // Keep the descriptors and their owners alive through partial
+                // writes, without allocating a second array proportional to N.
+                std::array<asio::const_buffer, 16> buffers;
+                do {
+                    std::size_t count = 0;
+                    while (!pending.empty() && count < buffers.size()) {
+                        const auto chunk = pending.front().text();
+                        pending = pending.subspan(1);
+                        if (!chunk.empty()) {
+                            buffers[count++] = asio::buffer(chunk);
+                        }
+                    }
+                    require_transport_success(co_await backend.transport_.write(std::span(buffers).first(count), timeout));
+                } while (!pending.empty());
             }
         } catch (...) {
             state->request_stop();
@@ -292,10 +313,7 @@ private:
         try {
             worker_cancellation_registration cancellation(backend.cancellation_, backend.write_id_);
             cancellation.arm(options.stop_token_);
-            const auto result = co_await backend.transport_.finish_send(timeout);
-            if (!result.ok()) {
-                throw_transport_error(result);
-            }
+            require_transport_success(co_await backend.transport_.finish_send(timeout));
             backend.send_ended_ = true;
         } catch (...) {
             state->request_stop();
@@ -352,22 +370,34 @@ task<void> tcp_client::write(outbound_bytes bytes, operation_options operation) 
 
 task<void> tcp_client::write(argument_list<byte_view> chunks, operation_options operation) & {
     std::size_t total = 0;
+    std::size_t count = 0;
+    byte_view single;
     for (const auto chunk : chunks) {
+        if (chunk.empty()) {
+            continue;
+        }
         if ((std::numeric_limits<std::size_t>::max)() - total < chunk.size()) {
             throw std::length_error("TCP client write chunks exceed size_t range");
         }
         total += chunk.size();
+        ++count;
+        single = chunk;
     }
-    std::string owned;
-    owned.resize(total);
-    std::size_t offset = 0;
+    if (count < 2) {
+        return write(outbound_bytes(single), std::move(operation));
+    }
+    std::vector<outbound_bytes> owned;
+    owned.reserve(count);
     for (const auto chunk : chunks) {
         if (!chunk.empty()) {
-            std::memcpy(owned.data() + offset, chunk.data(), chunk.size());
-            offset += chunk.size();
+            owned.emplace_back(chunk);
         }
     }
-    return state_->write(outbound_bytes(std::move(owned)), std::move(operation));
+    return writev(std::move(owned), std::move(operation));
+}
+
+task<void> tcp_client::writev(std::vector<outbound_bytes> chunks, operation_options operation) & {
+    return state_->write(std::move(chunks), std::move(operation));
 }
 
 task<void> tcp_client::finish(operation_options operation) & {

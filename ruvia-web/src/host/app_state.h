@@ -146,6 +146,7 @@ struct application_config final {
     std::optional<blocking_pool_options> blocking_pool_{std::in_place};
     std::vector<callback_registration<app_hook>> on_start_hooks_;
     std::vector<callback_registration<app_hook>> on_stop_hooks_;
+    std::vector<callback_registration<app_background_task>> background_tasks_;
     worker_capability_catalog capability_extensions_;
     env env_{env::from_process()};
 };

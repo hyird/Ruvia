@@ -19,10 +19,29 @@
 #include <gtest/gtest.h>
 #include <tl/expected.hpp>
 
+#include "ruvia/controller.h"
+#include "ruvia/json_builder.h"
 #include "ruvia/json_codec.h"
+#include "ruvia/model_binding.h"
 #include "ruvia/model_form.h"
+#include "ruvia/test_app.h"
 
 namespace {
+
+class json_builder_controller final {
+public:
+    RUVIA_CONTROLLER_GROUP("/json")
+    RUVIA_ROUTES_BEGIN(json_builder_controller)
+    RUVIA_POST("/annotate", annotate, ruvia::json_body<ruvia::json_object>);
+    RUVIA_ROUTES_END
+
+private:
+    ruvia::http_response annotate(ruvia::buffered_context& context, const ruvia::json_object& body) {
+        auto result = ruvia::mutable_json::from_json(body);
+        result.set("accepted", true);
+        return context.json(result);
+    }
+};
 
 RUVIA_MODEL(accessor_surface_request, RUVIA_OPTIONAL_FIELD(message, ruvia::model_string));
 RUVIA_MODEL(nested_model_item, RUVIA_REQUIRED_FIELD(id, std::uint32_t), RUVIA_OPTIONAL_FIELD(label, ruvia::model_string));
@@ -1121,4 +1140,35 @@ TEST(Ruvia, zero_copy_take_self_aliasing_append_nested_validator_skip_and_single
     }
     const auto arr_holder = ruvia::json_object::parse(R"({"value":[1,2,3],"object":{}})").value();
     EXPECT_TRUE(extracted_owned.get<"object">().get<ruvia::model_string>("k").take_value()->view() == "retained" && !ruvia::from_json<codec_dynamic>(arr_holder, {.max_array_elements_ = 2}).has_value() && ruvia::from_json<codec_dynamic>(arr_holder, {.max_array_elements_ = 3}).has_value());
+}
+
+TEST(Ruvia, json_builder_serializes_request_and_response_payloads) {
+    static_assert(ruvia::json_serializable<ruvia::mutable_json>);
+    ruvia::test_app app;
+    app.controllers<json_builder_controller>();
+    const auto object = ruvia::json_object::parse(" \n {\"id\":9007199254740993.0} \t").value();
+    const auto response = app.dispatch(ruvia::test_request::post("/json/annotate").json(ruvia::mutable_json(object)));
+    EXPECT_EQ(response.header("Content-Type"), "application/json");
+    EXPECT_EQ(response.body(), R"({"id":9007199254740993.0,"accepted":true})");
+}
+
+TEST(Ruvia, from_json_tightens_duplicate_policy_for_indexed_dynamic_subtrees) {
+    constexpr ruvia::model_parse_options strict{.reject_duplicate_keys_ = true};
+    for (const auto wire : {R"({"value":[{"a":1,"\u0061":2}],"object":{}})", R"({"value":true,"object":{"nested":{"z":1,"a":2,"b":3,"c":4,"d":5,"e":6,"f":7,"g":8,"\u0061":9}}})"}) {
+        const auto object = ruvia::json_object::parse(wire).value();
+        const auto value = ruvia::json_value::parse(wire).value();
+        EXPECT_TRUE(ruvia::from_json<codec_dynamic>(object).has_value());
+        EXPECT_FALSE(ruvia::parse_json<codec_dynamic>(wire, strict).has_value());
+        EXPECT_FALSE(ruvia::from_json<codec_dynamic>(object, strict).has_value());
+        EXPECT_FALSE(ruvia::from_json<codec_dynamic>(value, strict).has_value());
+    }
+
+    std::string wide = R"({"value":true,"object":{"z":0)";
+    for (int i = 0; i < 65; ++i) {
+        wide.append(",\"k").append(std::to_string(i)).append("\":0");
+    }
+    const auto unique = ruvia::json_object::parse(wide + "}}").value();
+    EXPECT_TRUE(ruvia::from_json<codec_dynamic>(unique, strict).has_value());
+    const auto repeated = ruvia::json_object::parse(wide + R"(,"\u007a":1}})").value();
+    EXPECT_FALSE(ruvia::from_json<codec_dynamic>(repeated, strict).has_value());
 }

@@ -316,6 +316,21 @@ application& application::clear_stop_hooks() & {
     });
 }
 
+application& application::add_background_task(app_background_task task_value) & {
+    if (!task_value) {
+        throw std::invalid_argument("background task must not be null");
+    }
+    return detail::mutate_stopped_app(*this, *state_, "cannot register background task while app is running", [task_ptr = std::make_unique<app_background_task>(std::move(task_value))](detail::application_config& configuration) mutable {
+        configuration.background_tasks_.emplace_back(std::move(task_ptr));
+    });
+}
+
+application& application::clear_background_tasks() & {
+    return detail::mutate_stopped_app(*this, *state_, "cannot register background task while app is running", [retired = std::vector<detail::callback_registration<app_background_task>>{}](detail::application_config& configuration) mutable {
+        retired.swap(configuration.background_tasks_);
+    });
+}
+
 application& application::set_trusted_proxies(trusted_proxy_config config) & {
     require_stopped("cannot change trusted proxies while app is running");
     detail::http_server_options validated;

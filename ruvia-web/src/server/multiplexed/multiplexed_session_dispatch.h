@@ -224,6 +224,12 @@ public:
         }
     }
 
+    // Multiplexed bodies must go through the protocol's DATA frames.
+    task<std::size_t> write_file_some(int, std::uint64_t, std::size_t) {
+        state_.ensure_body_allowed();
+        co_return 0;
+    }
+
     task<std::size_t> wait_writable() {
         throw_if_terminated();
         throw_if_body_failed();

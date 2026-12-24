@@ -502,12 +502,12 @@ inline void close_response_file_descriptor(http_response_file_descriptor::native
 
 // The one reader for file response bodies (a whole file, a byte range, or
 // multipart/byteranges parts interleaved with in-memory boundaries) on every
-// transport. Only a single large range on Windows plain TCP leaves through a
-// kernel TransmitFile instead (http1_file_response_body).
+// transport. HTTP/1 plain TCP can transfer a single range with sendfile on
+// Linux or TransmitFile on Windows (http1_file_response_body).
 //
 // Opens and snapshot checks run on the blocking pool. Positional reads use
-// the worker's io_uring (after Linux page-cache hits) or overlapped IOCP;
-// the pool handles unsupported systems and files. Neither path copies the
+// overlapped IOCP on Windows, or Linux page-cache hits (preadv2 RWF_NOWAIT)
+// backed by the bounded blocking pool. Neither path copies the
 // read buffer. A worker without a pool cannot open a file body.
 //
 // A response framed from an open handle (context::file, static_root_snapshot) is read
@@ -632,7 +632,25 @@ public:
     // means a file could not be opened or read, ended early, changed
     // identity, or the read did not complete; failure() says why. Once the
     // head is committed the connection (HTTP/1) or stream (HTTP/2) must end.
-    [[nodiscard]] task<response_body_chunk> next(std::size_t max_bytes = response_file_read_ahead_bytes);
+    [[nodiscard]] task<response_body_chunk> next(std::size_t max_bytes = response_file_read_ahead_bytes, operation_deadline deadline = {});
+
+#if defined(__linux__)
+    // A joined native send borrows the selected handle. Only successful
+    // bytes advance the same cursor used by next() on fallback.
+    struct native_range final {
+        int input_;
+        std::uint64_t offset_;
+        std::size_t length_;
+        http_response_file_identity identity_{http_response_file_identity::unchecked()};
+        std::uint64_t size_{};
+    };
+    [[nodiscard]] std::optional<native_range> pending_native_range(std::size_t max_bytes) const noexcept;
+    void consume_native(std::size_t bytes) noexcept;
+    [[nodiscard]] const response_file_io& io() const& noexcept RUVIA_LIFETIMEBOUND {
+        return io_;
+    }
+    const response_file_io& io() const&& = delete;
+#endif
 
     // After a data chunk, consume just the immediately following memory
     // segment for a gather write without invalidating the current buffer.
@@ -698,7 +716,7 @@ private:
     struct native_reader;
 
     static void read_ahead(read_state& state, std::size_t bytes, bool completes_range);
-    [[nodiscard]] std::variant<bool, task<bool>> fill(std::size_t bytes, bool completes_range);
+    [[nodiscard]] std::variant<bool, task<bool>> fill(std::size_t bytes, bool completes_range, operation_deadline deadline = {});
     [[nodiscard]] task<bool> fill_native(std::size_t bytes, bool completes_range, operation_deadline deadline);
     [[nodiscard]] task<bool> fill_offloaded(std::size_t bytes, bool completes_range, operation_deadline deadline);
     [[nodiscard]] bool settle_read();

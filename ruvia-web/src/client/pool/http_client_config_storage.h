@@ -63,6 +63,10 @@ inline void validate_http_client_versions(const http_client_versions& versions, 
     }
 }
 
+[[nodiscard]] constexpr bool authenticated_https(http_scheme scheme, client_tls_mode mode) noexcept {
+    return scheme == http_scheme::https && mode == client_tls_mode::verify_identity;
+}
+
 [[nodiscard]] inline http_client_origin_spec validate_http_client_config(const http_client_config& config) {
     auto url = config.base_url_.view();
     const bool tls = http_ascii_equals_ignore_case(url.substr(0, 8), "https://");
@@ -105,7 +109,7 @@ inline void validate_http_client_versions(const http_client_versions& versions, 
     if (config.advertisements_.max_queued_advertisements_ == 0 || config.advertisements_.max_retained_bytes_ == 0) {
         throw std::invalid_argument("HTTP advertisement bounds must be positive");
     }
-    if (config.advertisements_.receive_origins_ && scheme != http_scheme::https) {
+    if (config.advertisements_.receive_origins_ && !authenticated_https(scheme, config.tls_.mode_)) {
         throw std::invalid_argument("ORIGIN advertisements require authenticated HTTPS");
     }
     validate_http_client_versions(config.versions_, scheme);
@@ -145,7 +149,7 @@ inline void validate_http_client_versions(const http_client_versions& versions, 
     detail::ensure_positive_size(config.max_response_bytes_, "http client response byte limit must be greater than zero");
     detail::ensure_positive_size(config.max_decompression_ratio_, "http client max decompression ratio must be greater than zero");
     detail::ensure_positive_size(config.max_decompressed_response_bytes_, "http client max decompressed response byte limit must be greater than zero");
-    detail::ensure_positive_optional_durations("configured http client timeouts must be greater than zero", std::optional{config.connect_timeout_}, config.write_timeout_, config.read_timeout_, config.request_timeout_, config.acquire_timeout_, config.idle_timeout_, config.http2_ping_interval_);
+    detail::ensure_positive_optional_durations("configured http client timeouts must be greater than zero", config.connect_timeout_, config.write_timeout_, config.read_timeout_, config.request_timeout_, config.acquire_timeout_, config.idle_timeout_, config.http2_ping_interval_);
     validate_client_user_agent(config.user_agent_.view());
     validate_client_tcp_config(config.tcp_);
     return result;
@@ -194,7 +198,7 @@ struct http_client_config_storage final {
     http_client_connection_limits connection_limits_;
     std::size_t max_concurrent_http2_streams_per_connection_;
     std::size_t max_buffered_requests_;
-    timeout_duration connect_timeout_;
+    std::optional<timeout_duration> connect_timeout_;
     std::optional<timeout_duration> write_timeout_;
     std::optional<timeout_duration> read_timeout_;
     std::optional<timeout_duration> request_timeout_;

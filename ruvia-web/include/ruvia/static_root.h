@@ -75,6 +75,13 @@ struct static_root_options final {
     // the next snapshot, even after a disk edit.
     std::optional<std::size_t> resident_max_bytes_{std::size_t{64} * 1024};
     std::optional<std::size_t> resident_budget_bytes_{std::size_t{16} * 1024 * 1024};
+    // Optional SPA fallback file (relative to root, e.g. "index.html") served
+    // for unmatched GET/HEAD navigation paths that have no file extension in
+    // their final segment and do not start with any excluded prefix.
+    std::optional<std::string> spa_fallback_file_{};
+    // URL path prefixes excluded from SPA fallback (e.g. "/api", "/ws"). Each
+    // prefix must start with '/'. Matches exact prefix or prefix + '/'.
+    std::vector<std::string> spa_fallback_exclude_prefixes_{};
 };
 
 namespace detail {

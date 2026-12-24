@@ -14,6 +14,7 @@ ruvia_feature(CORE
         src/event_loop/asio_bridge.cpp
         src/event_loop/event_loop.cpp
         src/event_loop/failure_report.cpp
+        src/event_loop/process_signal.cpp
 
         src/resource/pool_lease.cpp
 
@@ -60,14 +61,17 @@ ruvia_feature(CORE
         include/ruvia/operation_abort.h
         include/ruvia/operation_options.h
         include/ruvia/pool_lease.h
+        include/ruvia/process_signal.h
         include/ruvia/slot_pool.h
         include/ruvia/stop_token.h
         include/ruvia/suspend_race.h
         include/ruvia/task.h
+        include/ruvia/task_combinators.h
         include/ruvia/task_group.h
         include/ruvia/timeout_duration.h
         include/ruvia/wait_result.h
         include/ruvia/worker_cancellation.h
+        include/ruvia/worker_channel.h
         include/ruvia/worker_completion_node.h
         include/ruvia/worker_pool.h
         include/ruvia/worker_ref.h

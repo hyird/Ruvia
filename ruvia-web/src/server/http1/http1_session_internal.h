@@ -18,6 +18,7 @@
 #include <asio/buffer.hpp>
 #include <asio/cancellation_signal.hpp>
 
+#include "context/context_transport.h"
 #include "context/http_request_admission.h"
 #include "context/response_send_tracker.h"
 #include "context/response_stream_state.h"
@@ -55,7 +56,7 @@
 // Internal declarations shared by the HTTP/1 server session translation units:
 //   - http1_body_reader.cpp: connection read buffer, streaming & lazy request
 //     body readers, peer EOF monitor
-//   - http1_response_writer.cpp: deferred access log, buffered/file/TransmitFile
+//   - http1_response_writer.cpp: deferred access log, buffered/native file
 //     output, interim & streaming response sinks
 //   - http1_server_session.cpp: connection loop, keep-alive handoff, and
 //     route / upgrade dispatch
@@ -92,8 +93,12 @@ public:
     http1_request_sequence(http1_request_sequence&&) = delete;
     http1_request_sequence& operator=(http1_request_sequence&&) = delete;
 
+    void bind_close_policy(context_request_transport& transport) noexcept {
+        transport.close_after_response_ = &close_after_response_;
+    }
+
     [[nodiscard]] http1_close_policy next_response_close_policy() const noexcept {
-        return budget_ends_with_next_response() || !http_server_worker_running(worker_state_) ? http1_close_policy::close_after_response : http1_close_policy::allow_reuse;
+        return close_after_response_ || budget_ends_with_next_response() || !http_server_worker_running(worker_state_) ? http1_close_policy::close_after_response : http1_close_policy::allow_reuse;
     }
 
     // Buffered response bytes have not been committed yet, so the request
@@ -105,14 +110,14 @@ public:
         return close_policy == http1_close_policy::close_after_response ? connection_plan.require_close() : connection_plan;
     }
 
-    // A streamed head already carries the pre-commit close policy. Once bytes
-    // are committed the plan cannot be tightened; fail fast if a caller tries
-    // to complete a limit-ending response whose wire plan still permits reuse.
-    void complete_committed_response(http1_request_connection_plan connection_plan) noexcept {
+    // The budget was known at commit, but a body drain can still fail after
+    // the head left. In that case only the transport can enforce the close.
+    [[nodiscard]] http1_request_connection_plan complete_committed_response(http1_request_connection_plan connection_plan) noexcept {
         if (budget_ends_with_next_response() && connection_plan.close_policy() != http1_close_policy::close_after_response) {
             std::terminate();
         }
         record_completion();
+        return close_after_response_ ? connection_plan.require_close() : connection_plan;
     }
 
     // A streamed response observed the peer's request-direction end (RFC 9112
@@ -141,6 +146,7 @@ private:
     std::optional<std::size_t> requests_until_close_;
     const http_server_worker_state& worker_state_;
     bool request_input_ended_{false};
+    bool close_after_response_{false};
 };
 
 // The pipelined suffix either remains in the connection buffer or also
@@ -623,12 +629,12 @@ struct http1_response_write_start final {
 // The body of a file or multipart/byteranges response. start() runs before
 // any byte of the head leaves: it reads the first chunk, which validates the
 // first file range, or for a kernel transfer validates the response's
-// handle. finish() writes the head with the first chunk in the same send,
-// then the rest of the body.
+// handle. finish() writes the head with any prefetched bytes, then resumes
+// the file cursor until the representation has been sent.
 class http1_file_response_body final {
 public:
     // `response` is borrowed until finish() completes.
-    http1_file_response_body(const http_response& response, const response_file_io& file_io, bool is_tls, response_send_tracker& tracker);
+    http1_file_response_body(const http_response& response, const response_file_io& file_io, const server_byte_stream& stream, response_send_tracker& tracker);
 
     http1_file_response_body(const http1_file_response_body&) = delete;
     http1_file_response_body& operator=(const http1_file_response_body&) = delete;
@@ -651,10 +657,14 @@ private:
     response_send_tracker& tracker_;
     bool has_file_;
     response_body_chunk first_{response_body_chunk::end()};
-#if defined(_WIN32)
-    std::optional<http_response_file_view> transmit_file_;
+#if defined(_WIN32) || defined(__linux__)
     std::optional<response_file_failure> transmit_failure_;
     bool transmit_{false};
+#endif
+#if defined(_WIN32)
+    std::optional<http_response_file_view> transmit_file_;
+#elif defined(__linux__)
+    bool open_before_transmit_{false};
 #endif
 };
 
@@ -746,9 +756,7 @@ private:
 // slow reader and not the time a handler spends waiting for its next event.
 class response_stream_sink final {
 public:
-    response_stream_sink(server_byte_stream& stream, worker_codecs& codecs, http_response_head_buffer& head, connection_scanner::entry& scanner_entry, const worker_ref& worker_value, const http_cors_policy* cors, http1_response_stream_plan plan, http1_response_stream_plan consumed_plan, stream_body_reader& request_body, http_response_coding_selection response_coding, const compression_config* compression, stop_source& request_stop, bool request_pipelined, response_send_tracker& tracker) noexcept;
-
-    response_stream_sink(server_byte_stream&, worker_codecs&, http_response_head_buffer&, connection_scanner::entry&, worker_ref&&, const http_cors_policy*, http1_response_stream_plan, http1_response_stream_plan, stream_body_reader&, http_response_coding_selection, const compression_config*, stop_source&, bool, response_send_tracker&) = delete;
+    response_stream_sink(http1_route_dispatch& dispatch, http_response_head_buffer& head, stream_body_reader& request_body, stop_source& request_stop, http1_request_connection_plan connection_plan, http1_request_body_consumption unread_consumption) noexcept;
 
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND {
         return worker_;
@@ -809,6 +817,7 @@ public:
     [[nodiscard]] task<void> commit();
     [[nodiscard]] task<void> send_response(http_response& response, http_buffered_response_write_plan plan);
     [[nodiscard]] task<void> writev(std::span<const outbound_bytes> chunks);
+    [[nodiscard]] task<std::size_t> write_file_some(int fd, std::uint64_t offset, std::size_t length);
     [[nodiscard]] task<std::size_t> wait_writable();
 
     template <typename sink>
@@ -834,6 +843,7 @@ private:
     task<void> write_frame(std::array<asio::const_buffer, buffer_count> buffers, std::size_t size, bool coalesce);
     void coalesce_tls_frame(std::array<asio::const_buffer, 3>& buffers, std::string_view first, std::string_view second, std::string_view third) noexcept;
     static void arm_peer_monitor_on_body_completion(void* target);
+    [[nodiscard]] http1_response_stream_plan stream_plan() const;
     task<void> commit_head(http_response_trailer_intent trailer_intent);
     task<sleep_status> sleep(timeout_duration duration, stop_token stop_token_value);
     task<void> write(std::string_view chunk, const shared_bytes* shared);
@@ -851,8 +861,8 @@ private:
     // route dispatch. Streaming must not acquire shared ownership per request.
     const worker_ref& worker_;
     const http_cors_policy* cors_;
-    http1_response_stream_plan plan_;
-    http1_response_stream_plan consumed_plan_;
+    const http1_request_sequence& request_sequence_;
+    http1_request_body_consumption unread_consumption_;
     http1_framing_kind framing_{http1_framing_kind::chunked};
     stream_body_reader& request_body_;
     http1_request_connection_plan connection_plan_;

@@ -720,6 +720,29 @@ task<void> context::discard_body(operation_options operation) & {
     return operation_scope().attach(request_storage_.body_stream_.discard(std::move(operation)));
 }
 
+namespace {
+
+task<bool> discard_body_or_close_task(context& request, operation_options operation) {
+    try {
+        co_await detail::context_access::request_body_stream(request).discard(std::move(operation));
+        co_return true;
+    } catch (const std::system_error&) {
+    } catch (const http_protocol_error&) {
+    } catch (const inbound_buffer_limit_error&) {
+    } catch (const http_content_codec_error&) {
+    }
+    // A cancelled read may be resumed, or the entire body already buffered.
+    // Neither can revoke the close promised by this particular operation.
+    detail::context_access::services(request).io().require_close_after_response();
+    co_return false;
+}
+
+}  // namespace
+
+task<bool> context::discard_body_or_close(operation_options operation) & {
+    return operation_scope().attach(discard_body_or_close_task(*this, std::move(operation)));
+}
+
 body_reader& context::body_stream() & {
     return request_storage_.body_stream_.facade();
 }

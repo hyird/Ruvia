@@ -26,6 +26,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_protocol.h"
+#include "security/asymmetric_verifier.h"
 #include "transport/tls/openssl_raii.h"
 
 namespace ruvia {
@@ -315,7 +316,9 @@ int reject_pem_passphrase(char*, int, int, void*) noexcept {
     return key;
 }
 
-[[nodiscard]] tl::expected<detail::openssl_pkey_ptr, asymmetric_crypto_error> load_public_key_pem(asymmetric_signature_algorithm algorithm, std::string_view pem) noexcept {
+}  // namespace
+
+tl::expected<detail::asymmetric_verifier, asymmetric_crypto_error> detail::asymmetric_verifier::from_pem(asymmetric_signature_algorithm algorithm, std::string_view pem) noexcept {
     if (pem.empty() || !std::in_range<int>(pem.size())) {
         return tl::unexpected(asymmetric_crypto_error::invalid_key);
     }
@@ -340,8 +343,10 @@ int reject_pem_passphrase(char*, int, int, void*) noexcept {
     if (!matches_asymmetric_key_type(key.get(), algorithm)) {
         return tl::unexpected(asymmetric_crypto_error::invalid_key);
     }
-    return key;
+    return asymmetric_verifier(algorithm, std::move(key));
 }
+
+namespace {
 
 [[nodiscard]] tl::expected<std::string, asymmetric_crypto_error> encode_ecdsa_p1363(const unsigned char* der, std::size_t der_size) {
     if (der_size > static_cast<std::size_t>((std::numeric_limits<long>::max)())) {
@@ -438,14 +443,18 @@ tl::expected<void, asymmetric_crypto_error> verify_asymmetric(asymmetric_signatu
     if (signature.empty()) {
         return tl::unexpected(asymmetric_crypto_error::invalid_signature);
     }
-    auto key = load_public_key_pem(algorithm, public_key_pem);
-    if (!key) {
-        return tl::unexpected(key.error());
+    auto verifier = detail::asymmetric_verifier::from_pem(algorithm, public_key_pem);
+    if (!verifier) {
+        return tl::unexpected(verifier.error());
     }
+    return verifier->verify(message, signature);
+}
+
+tl::expected<void, asymmetric_crypto_error> detail::asymmetric_verifier::verify(byte_view message, byte_view signature) const {
     detail::openssl_bytes_ptr der_storage;
     const unsigned char* sig_ptr = reinterpret_cast<const unsigned char*>(signature.data());
     std::size_t sig_len = signature.size();
-    if (algorithm == asymmetric_signature_algorithm::es256) {
+    if (algorithm_ == asymmetric_signature_algorithm::es256) {
         auto encoded = encode_ecdsa_der(signature);
         if (!encoded) {
             return tl::unexpected(encoded.error());
@@ -453,7 +462,7 @@ tl::expected<void, asymmetric_crypto_error> verify_asymmetric(asymmetric_signatu
         der_storage = std::move(encoded->first);
         sig_ptr = der_storage.get();
         sig_len = static_cast<std::size_t>(encoded->second);
-    } else if (algorithm == asymmetric_signature_algorithm::eddsa && signature.size() != 64) {
+    } else if (algorithm_ == asymmetric_signature_algorithm::eddsa && signature.size() != 64) {
         return tl::unexpected(asymmetric_crypto_error::invalid_signature);
     }
 
@@ -462,8 +471,8 @@ tl::expected<void, asymmetric_crypto_error> verify_asymmetric(asymmetric_signatu
         ERR_clear_error();
         return tl::unexpected(asymmetric_crypto_error::crypto_failure);
     }
-    const EVP_MD* const md = algorithm == asymmetric_signature_algorithm::eddsa ? nullptr : EVP_sha256();
-    if (EVP_DigestVerifyInit(ctx.get(), nullptr, md, nullptr, key->get()) != 1) {
+    const EVP_MD* const md = algorithm_ == asymmetric_signature_algorithm::eddsa ? nullptr : EVP_sha256();
+    if (EVP_DigestVerifyInit(ctx.get(), nullptr, md, nullptr, key_.get()) != 1) {
         ERR_clear_error();
         return tl::unexpected(asymmetric_crypto_error::crypto_failure);
     }

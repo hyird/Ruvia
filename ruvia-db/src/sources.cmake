@@ -27,6 +27,7 @@ ruvia_feature(DB FEATURE POSTGRESQL PUBLIC
     MODULES "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ruvia_postgresql_link_group.cmake"
     SOURCES
         src/postgresql/db_pg_transaction.cpp
+        src/postgresql/pg_listener.cpp
         src/postgresql/postgresql_driver.cpp
         src/postgresql/postgresql_pipeline.cpp
     NO_PCH
@@ -34,6 +35,7 @@ ruvia_feature(DB FEATURE POSTGRESQL PUBLIC
         src/postgresql/db_schema_pg.cpp
         src/postgresql/postgresql_codec.cpp
     PUBLIC_HEADERS
+        include/ruvia/db_pg_listener.h
         include/ruvia/db_pg_query.h
         include/ruvia/db_pg_repository.h
         include/ruvia/db_pg_schema.h
