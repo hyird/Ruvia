@@ -20,6 +20,7 @@
 
 #include <ngtcp2/ngtcp2.h>
 
+#include "http3/http3_connection_impl.h"
 #include "http3/http3_options.h"
 #include "http3_quic_output_access.h"
 #include "multiplexed/http_c_library_memory.h"
@@ -767,6 +768,9 @@ public:
             }
             if (accepted >= 0) {
                 const auto bytes = static_cast<std::size_t>(accepted);
+                if (write != nullptr && written > 0) {
+                    write->data_bytes_ = http3_.impl_->count_accepted_data(stream_output, bytes);
+                }
                 if (http3_.commit_output(stream_output.stream_id_, bytes) != http3_transport_status::accepted) {
                     return fail_application_packet();
                 }

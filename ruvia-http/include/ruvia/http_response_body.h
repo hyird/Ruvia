@@ -10,6 +10,7 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_message.h"
@@ -178,13 +179,13 @@ private:
 class http_response;
 
 // A borrowed view of one response-body segment (either bytes or a file slice).
-// Any bytes and file path remain valid only while the owning http_response is
-// alive and unmodified.
+// Bytes, shared owners and file paths are borrowed from the owning response
+// or sequence and remain valid only while it is alive and unmodified.
 class http_response_body_segment_view final {
 public:
     constexpr http_response_body_segment_view() noexcept = default;
     constexpr explicit http_response_body_segment_view(std::string_view bytes) noexcept :
-        value_(bytes) {}
+        http_response_body_segment_view(bytes, nullptr) {}
     constexpr explicit http_response_body_segment_view(http_response_file_view file) noexcept :
         value_(file) {}
 
@@ -192,8 +193,13 @@ public:
         return std::holds_alternative<http_response_file_view>(value_);
     }
     [[nodiscard]] constexpr std::string_view bytes() const noexcept {
-        const auto* value = std::get_if<std::string_view>(&value_);
-        return value != nullptr ? *value : std::string_view{};
+        const auto* value = std::get_if<byte_segment>(&value_);
+        return value != nullptr ? value->bytes_ : std::string_view{};
+    }
+    // Copy *shared() to retain a shared range independently of its owner.
+    [[nodiscard]] constexpr const shared_bytes* shared() const noexcept {
+        const auto* value = std::get_if<byte_segment>(&value_);
+        return value != nullptr ? value->shared_ : nullptr;
     }
     [[nodiscard]] constexpr const http_response_file_view* file() const& noexcept RUVIA_LIFETIMEBOUND {
         return std::get_if<http_response_file_view>(&value_);
@@ -201,7 +207,18 @@ public:
     const http_response_file_view* file() const&& = delete;
 
 private:
-    std::variant<std::string_view, http_response_file_view> value_{std::string_view{}};
+    friend class http_response;
+    friend class response_body_sequence;
+
+    struct byte_segment final {
+        std::string_view bytes_;
+        const shared_bytes* shared_;
+    };
+
+    constexpr http_response_body_segment_view(std::string_view bytes, const shared_bytes* shared) noexcept :
+        value_(byte_segment{bytes, shared}) {}
+
+    std::variant<byte_segment, http_response_file_view> value_{byte_segment{}};
 };
 
 enum class http_response_content_semantics : std::uint8_t {
@@ -359,33 +376,60 @@ private:
 
 class http_owned_response_file final {
 public:
+    http_owned_response_file(http_native_path_string&& native_path, http_file_slice slice, http_response_file_identity identity, http_response_file_descriptor&& opened);
+
     [[nodiscard]] constexpr std::uint64_t length() const noexcept {
-        return length_;
+        return slice_.length_.value();
     }
 
     [[nodiscard]] http_response_file_view view() const& noexcept RUVIA_LIFETIMEBOUND {
-        return http_response_file_view(native_path_.c_str(), {.size_ = http_content_length(size_), .offset_ = http_content_length(offset_), .length_ = http_content_length(length_)}, identity_, &opened_);
+        return http_response_file_view(native_path_.c_str(), slice_, identity_, &opened_);
     }
     [[nodiscard]] http_response_file_view view() const&& = delete;
 
 private:
-    friend class http_response_body;
-
-    http_owned_response_file(http_native_path_string&& native_path, std::uint64_t size, std::uint64_t offset, std::uint64_t length, http_response_file_identity identity, http_response_file_descriptor opened) noexcept :
-        native_path_(std::move(native_path)),
-        size_(size),
-        offset_(offset),
-        length_(length),
-        identity_(identity),
-        opened_(std::move(opened)) {}
-
     http_native_path_string native_path_;
-    std::uint64_t size_;
-    std::uint64_t offset_;
-    std::uint64_t length_;
+    http_file_slice slice_;
     http_response_file_identity identity_;
     http_response_file_descriptor opened_;
 };
+
+}  // namespace detail
+
+// A fixed-length representation in send order. Moving leaves the source empty
+// and reusable. Appending may invalidate earlier segment views.
+class response_body_sequence final {
+public:
+    response_body_sequence() noexcept = default;
+    response_body_sequence(const response_body_sequence&) = delete;
+    response_body_sequence& operator=(const response_body_sequence&) = delete;
+    response_body_sequence(response_body_sequence&& other) noexcept;
+    response_body_sequence& operator=(response_body_sequence&& other) noexcept;
+
+    // Empty byte ranges are ignored. File slices retain their snapshot and
+    // optional descriptor even at length zero. Length overflow throws
+    // std::length_error; a failed append leaves existing segments unchanged.
+    void append(outbound_bytes bytes);
+    void append_file(http_native_path_string file, http_file_slice slice, http_response_file_identity identity, http_response_file_descriptor opened = {});
+
+    [[nodiscard]] std::uint64_t size() const noexcept {
+        return size_;
+    }
+    [[nodiscard]] std::size_t segment_count() const noexcept {
+        return segments_.size();
+    }
+    [[nodiscard]] http_response_body_segment_view segment(std::size_t index) const& RUVIA_LIFETIMEBOUND;
+    http_response_body_segment_view segment(std::size_t index) const&& = delete;
+
+private:
+    friend class detail::http_response_body;
+
+    std::vector<std::variant<outbound_bytes, detail::http_owned_response_file>> segments_;
+    std::uint64_t size_{0};
+    bool has_file_{false};
+};
+
+namespace detail {
 
 class http_multipart_response_body final {
 public:
@@ -467,6 +511,24 @@ public:
     }
     [[nodiscard]] const http_multipart_response_body* multipart_body() const&& = delete;
 
+    [[nodiscard]] const response_body_sequence* sequence_body() const& noexcept RUVIA_LIFETIMEBOUND {
+        return std::get_if<response_body_sequence>(&value_);
+    }
+    [[nodiscard]] const response_body_sequence* sequence_body() const&& = delete;
+
+    [[nodiscard]] bool segmented() const noexcept {
+        return owned_file() != nullptr || multipart_body() != nullptr || sequence_body() != nullptr;
+    }
+
+    // File representations and explicit sequences are authoritative even at
+    // length zero. Only ordinary empty bytes can stand in for missing content.
+    [[nodiscard]] bool has_representation() const noexcept {
+        if (const auto* body = owned_bytes()) {
+            return body->file_representation() || !body->bytes().empty();
+        }
+        return !std::holds_alternative<http_empty_response_body>(value_);
+    }
+
     [[nodiscard]] std::string_view bytes() const& noexcept RUVIA_LIFETIMEBOUND {
         if (const auto* body = static_bytes()) {
             return body->bytes();
@@ -493,6 +555,9 @@ public:
         if (const auto* body = owned_bytes()) {
             return body->file_representation();
         }
+        if (const auto* body = sequence_body()) {
+            return body->has_file_;
+        }
         return owned_file() != nullptr || multipart_body() != nullptr;
     }
 
@@ -510,6 +575,9 @@ public:
         if (const auto* body = multipart_body()) {
             return body->content_length();
         }
+        if (const auto* body = sequence_body()) {
+            return body->size();
+        }
         return static_cast<std::uint64_t>(bytes().size());
     }
 
@@ -517,7 +585,7 @@ private:
     friend class ::ruvia::http_response;
     friend struct http_response_body_access;
 
-    using value_type = std::variant<http_empty_response_body, http_static_response_bytes, http_owned_response_bytes, http_owned_response_file, http_multipart_response_body>;
+    using value_type = std::variant<http_empty_response_body, http_static_response_bytes, http_owned_response_bytes, http_owned_response_file, http_multipart_response_body, response_body_sequence>;
     static_assert(std::is_nothrow_move_constructible_v<value_type>);
 
     template <typename body_type>
@@ -536,8 +604,8 @@ private:
     }
 
     [[nodiscard]] outbound_bytes* extractable_bytes() {
-        if (owned_file() != nullptr || multipart_body() != nullptr) {
-            throw std::logic_error("file response body requires a transport");
+        if (segmented()) {
+            throw std::logic_error("segmented response body requires a transport");
         }
         auto* owned = std::get_if<http_owned_response_bytes>(&value_);
         return owned != nullptr ? &owned->bytes_ : nullptr;
@@ -553,11 +621,6 @@ private:
 
     void set_owned(outbound_bytes&& bytes_value, bool file_representation = false) noexcept {
         http_owned_response_bytes body(std::move(bytes_value), file_representation);
-        replace(std::move(body));
-    }
-
-    void set_owned_file(http_native_path_string&& file, std::uint64_t size, std::uint64_t offset, std::uint64_t length, http_response_file_identity identity, http_response_file_descriptor opened) noexcept {
-        http_owned_response_file body(std::move(file), size, offset, length, identity, std::move(opened));
         replace(std::move(body));
     }
 

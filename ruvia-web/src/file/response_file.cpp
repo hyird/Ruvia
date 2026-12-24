@@ -20,12 +20,17 @@
 #endif
 #endif
 
+#include "file/response_file_async.h"
+#include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_response.h"
+#include "ruvia/operation_abort.h"
+#include "ruvia/operation_options.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
+#include "ruvia/worker_signal.h"
 
 namespace ruvia::detail {
 
@@ -169,14 +174,22 @@ response_file_source::response_file_source(const http_response& response, respon
 void response_file_source::select_file(http_response_file_view file) {
     // Multipart byte ranges name the same file view: keep its validated
     // handle and only reposition.
-    if (current_path_ != file.native_path_c_str() || state_.identity_ != file.identity() || state_.size_ != file.size()) {
-        const auto* const opened = file.opened_file();
+    const auto* const opened = file.opened_file();
+    if (current_path_ != file.native_path_c_str() || current_opened_ != opened || state_.identity_ != file.identity() || state_.size_ != file.size()) {
         if (opened == nullptr) {
             state_.path_.assign(file.native_path_c_str());
         } else {
             http_native_path_string().swap(state_.path_);
         }
         current_path_ = file.native_path_c_str();
+        current_opened_ = opened;
+        reader_.reset();
+        native_disabled_ = false;
+#if defined(__linux__)
+        state_.cached_read_supported_ = true;
+#elif defined(_WIN32)
+        state_.overlapped_.reset();
+#endif
         state_.size_ = file.size();
         state_.identity_ = file.identity();
         state_.validated_ = false;
@@ -204,6 +217,15 @@ void response_file_source::read_ahead(read_state& state, std::size_t bytes, bool
             return;
         }
         state.validated_ = true;
+#if defined(RUVIA_WEB_FILE_IOCP)
+        if (bytes == 0 && state.size_ != 0) {
+            // An independent OVERLAPPED handle can join this worker's IOCP
+            // without changing the framing handle or repeating a path lookup.
+            // Keep the original for validation and synchronous pool fallback.
+            constexpr DWORD flags = FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS;
+            state.overlapped_ = native_file_descriptor(::ReOpenFile(state.input_.get(), GENERIC_READ, native_file_share_mode, flags));
+        }
+#endif
     }
     const auto remaining = bytes - state.filled_;
     if (remaining != 0) {
@@ -230,29 +252,139 @@ std::variant<bool, task<bool>> response_file_source::fill(std::size_t bytes, boo
     if (!settle_read()) {
         return false;
     }
+    if (io_.stop_.stop_requested() || !io_.worker_.accepting()) {
+        failure_.emplace(response_file_failure::read_not_completed(blocking_status::cancelled));
+        return false;
+    }
+    const operation_deadline deadline(io_.timeout_);
     state_.filled_ = 0;
 #if defined(__linux__)
-    // A validated handle first takes what the page cache already holds; only
-    // a remainder waits on the pool.
-    if (bytes != 0 && state_.validated_) {
+    // A partial cache hit is the prefix of this very read. Snapshot checks
+    // can block on metadata I/O even for a full hit, so never do them here.
+    if (bytes != 0 && state_.validated_ && state_.cached_read_supported_) {
         state_.filled_ = read_native_file_cached(state_.input_.get(), state_.position_, state_.buffer_.prepare(bytes), bytes, state_.cached_read_supported_);
         state_.position_ += state_.filled_;
-        if (state_.filled_ == bytes) {
-            if (completes_range) {
-                state_.error_ = validate_native_file(state_.input_.get(), state_.identity_, state_.size_);
-            }
-            return settle_read();
+        if (state_.filled_ == bytes && !(completes_range && state_.identity_.requires_validation())) {
+            return true;
         }
     }
 #endif
-    return fill_offloaded(bytes, completes_range);
+#if defined(RUVIA_WEB_FILE_URING) || defined(RUVIA_WEB_FILE_IOCP)
+    if (state_.filled_ < bytes && !native_disabled_) {
+#if defined(RUVIA_WEB_FILE_URING)
+        if (!reader_) {
+            auto& ring = asio::use_service<native_reader::ring>(asio_executor(io_.worker_).context());
+            if (!ring.available()) {
+                native_disabled_ = true;
+                return fill_offloaded(bytes, completes_range, deadline);
+            }
+            reader_ = std::make_shared<native_reader>(ring);
+        }
+#endif
+        return fill_native(bytes, completes_range, deadline);
+    }
+#endif
+    return fill_offloaded(bytes, completes_range, deadline);
 }
 
-task<bool> response_file_source::fill_offloaded(std::size_t bytes, bool completes_range) {
+#if defined(RUVIA_WEB_FILE_URING) || defined(RUVIA_WEB_FILE_IOCP)
+task<bool> response_file_source::fill_native(std::size_t bytes, bool completes_range, operation_deadline deadline) {
+    // Open, every short read, possible pool fallback and final validation
+    // consume the same absolute budget, not a fresh timeout per phase.
+    if (!state_.validated_ && !(co_await fill_offloaded(0, false, deadline))) {
+        co_return false;
+    }
+#if defined(RUVIA_WEB_FILE_IOCP)
+    if (!reader_) {
+        if (state_.overlapped_) {
+            reader_ = std::make_shared<native_reader>(io_.worker_);
+            if (!reader_->assign(std::move(state_.overlapped_))) {
+                reader_.reset();
+            }
+        }
+        if (!reader_) {
+            native_disabled_ = true;
+            co_return co_await fill_offloaded(bytes, completes_range, deadline);
+        }
+    }
+#endif
+
+    worker_signal ready(io_.worker_);
+    // An otherwise unbounded native wait still observes worker timer shutdown.
+    const operation_options options{
+        .timeout_ = operation_timeout(deadline.deadline().value_or((operation_deadline::clock_type::time_point::max)())),
+        .stop_token_ = io_.stop_,
+    };
+    try {
+        auto& reader = *reader_;
+        const auto guard = operation_abort_guard::bind<&native_reader::interrupt>(reader.abort_, io_.worker_, options, reader, "file response read");
+        reader.input_ = std::move(state_.input_);
+        reader.buffer_ = std::move(state_.buffer_);
+        auto* const output = reader.buffer_.prepare(bytes);
+        while (!guard.interrupted() && state_.filled_ < bytes) {
+            if (!native_reader::submit(reader_, state_.position_, output + state_.filled_, bytes - state_.filled_)) {
+                break;
+            }
+            // Neither backend can invoke a completion inline. Both the native
+            // completion and the guard detach the signal before notifying it.
+            reader.waiting_ = &ready;
+            co_await ready.wait();
+            if (guard.interrupted()) {
+                break;
+            }
+            // The native callback may run ahead of a queued timer or stop.
+            if (io_.stop_.stop_requested() || !io_.worker_.accepting()) {
+                failure_.emplace(response_file_failure::read_not_completed(blocking_status::cancelled));
+                co_return false;
+            }
+            if (deadline.expired()) {
+                failure_.emplace(response_file_failure::read_not_completed(blocking_status::timed_out));
+                co_return false;
+            }
+            if (reader.error_) {
+                if (reader.error_ == std::errc::interrupted) {
+                    continue;
+                }
+                if (reader.unsupported()) {
+                    native_disabled_ = true;
+                    break;
+                }
+                state_.error_ = reader.error_;
+                co_return settle_read();
+            }
+            if (reader.count_ == 0) {
+                state_.error_ = std::make_error_code(std::errc::state_not_recoverable);
+                co_return settle_read();
+            }
+            state_.position_ += reader.count_;
+            state_.filled_ += reader.count_;
+        }
+        if (guard.interrupted()) {
+            failure_.emplace(response_file_failure::read_not_completed(guard.cause() == operation_abort_cause::timed_out ? blocking_status::timed_out : blocking_status::cancelled));
+            co_return false;
+        }
+        state_.input_ = std::move(reader.input_);
+        state_.buffer_ = std::move(reader.buffer_);
+    } catch (const std::system_error& error) {
+        // A pre-expired deadline or pre-cancelled token rejects guard setup.
+        if (error.code() != std::errc::timed_out && error.code() != std::errc::operation_canceled) {
+            throw;
+        }
+        failure_.emplace(response_file_failure::read_not_completed(error.code() == std::errc::timed_out ? blocking_status::timed_out : blocking_status::cancelled));
+        co_return false;
+    }
+    if (state_.filled_ < bytes || (completes_range && state_.identity_.requires_validation())) {
+        co_return co_await fill_offloaded(bytes, completes_range, deadline);
+    }
+    co_return true;
+}
+#endif
+
+task<bool> response_file_source::fill_offloaded(std::size_t bytes, bool completes_range, operation_deadline deadline) {
     auto result = co_await run_blocking(io_.worker_, [state = std::move(state_), bytes, completes_range]() mutable {
         read_ahead(state, bytes, completes_range);
         return std::move(state);
-    }, {.timeout_ = io_.timeout_, .stop_token_ = io_.stop_});
+    }, {.timeout_ = deadline.timeout(), .stop_token_ = io_.stop_});
     if (result.failed()) {
         // A throwing read retired its owned state on the pool thread.
         failure_.emplace(response_file_failure::read_threw(result.error()));
@@ -323,13 +455,28 @@ task<response_body_chunk> response_file_source::next(std::size_t max_bytes) {
             continue;
         }
         if (const auto bytes = segment.bytes(); !bytes.empty()) {
-            co_return response_body_chunk::data(bytes);
+            co_return response_body_chunk::data(bytes, segment.shared());
         }
     }
 }
 
+std::string_view response_file_source::take_next_memory() noexcept {
+    if (range_remaining_ != 0 || next_segment_ >= segment_count_) {
+        return {};
+    }
+    const auto bytes = response_.body_segment(next_segment_).bytes();
+    if (!bytes.empty()) {
+        ++next_segment_;
+    }
+    return bytes;
+}
+
 void response_file_source::release_buffer() noexcept {
     state_.buffer_.reset();
+}
+
+bool response_file_source::file_io_pending() const noexcept {
+    return range_remaining_ != 0 || (next_segment_ < segment_count_ && response_.body_segment(next_segment_).is_file());
 }
 
 bool response_file_source::file_bytes_pending() const noexcept {

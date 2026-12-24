@@ -476,6 +476,7 @@ TEST(Ruvia, access_log_record_exposes_observability_fields_and_outbound_io_metri
         ruvia::http_status_code status_{ruvia::http_status::ok};
         std::size_t io_entries_{0}, search_count_{0}, db_count_{0}, missing_count_{99};
         std::vector<std::pair<std::string, std::string>> attributes_;
+        ruvia::response_send_progress progress_;
     };
     std::mutex mutex;
     std::vector<captured_access> logs;
@@ -500,7 +501,7 @@ TEST(Ruvia, access_log_record_exposes_observability_fields_and_outbound_io_metri
     },
         {.callbacks_ = {.access_ = [&](const ruvia::access_log_record& rec) noexcept {
         try {
-            captured_access e{std::string(rec.method()), std::string(rec.path()), std::string(rec.route_pattern()), rec.status(), rec.outbound_io().size(), rec.outbound_io("search").count_, rec.outbound_io("db").count_, rec.outbound_io("missing").count_, {}};
+            captured_access e{std::string(rec.method()), std::string(rec.path()), std::string(rec.route_pattern()), rec.status(), rec.outbound_io().size(), rec.outbound_io("search").count_, rec.outbound_io("db").count_, rec.outbound_io("missing").count_, {}, rec.send_progress()};
             for (const auto& a : rec.attributes()) {
                 e.attributes_.emplace_back(std::string(a.key_), std::string(a.value_));
             }
@@ -519,6 +520,9 @@ TEST(Ruvia, access_log_record_exposes_observability_fields_and_outbound_io_metri
     std::lock_guard lock(mutex);
     ASSERT_EQ(logs.size(), 2U);
     EXPECT_TRUE(logs[0].method_ == "GET" && logs[0].path_ == "/users/42" && logs[0].status_ == ruvia::http_status::ok && (logs[0].route_pattern_.empty() || logs[0].route_pattern_ == "/users/:id"));
+    const auto& sent = logs[0].progress_;
+    EXPECT_TRUE(sent.state_ == ruvia::response_send_state::completed && sent.expected_body_bytes_ == 7 && sent.body_bytes_ == 7 && sent.first_body_micros_ && *sent.first_body_micros_ <= sent.prepare_micros_ + sent.send_micros_);
+    EXPECT_EQ(logs[1].progress_.body_bytes_, 2U);
     for (const auto& [k, v] : logs[0].attributes_) {
         EXPECT_FALSE(k.empty());
         (void)v;

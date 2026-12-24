@@ -25,9 +25,11 @@
 #include <asio/ip/tcp.hpp>
 #include <asio/socket_base.hpp>
 
+#include "context/response_send_tracker.h"
 #include "routing/route_table.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/event_loop_ref.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http1_server_request.h"
 #include "ruvia/http1_server_response.h"
@@ -138,9 +140,10 @@ struct connection_write_outcome final {
 template <typename stream_type, std::size_t buffer_count>
 class connection_gather_write final {
 public:
-    connection_gather_write(stream_type& stream, std::array<asio::const_buffer, buffer_count> buffers) noexcept :
+    connection_gather_write(stream_type& stream, std::array<asio::const_buffer, buffer_count> buffers, function_ref<void(std::size_t) noexcept> progress) noexcept :
         stream_(stream),
-        buffers_(buffers) {}
+        buffers_(buffers),
+        progress_(progress) {}
 
     connection_gather_write(const connection_gather_write&) = delete;
     connection_gather_write& operator=(const connection_gather_write&) = delete;
@@ -167,6 +170,7 @@ public:
             written_.error_ = completion.code();
             written_.bytes_ += completion.value();
         }
+        progress_(written_.bytes_);
         return written_;
     }
 
@@ -176,12 +180,17 @@ private:
 
         template <typename handler_type>
         void operator()(handler_type&& handler) const {
-            async_write_after(owner_.stream_, owner_.buffers_, owner_.written_.bytes_, std::forward<handler_type>(handler));
+            const auto condition = [progress = owner_.progress_, prefix = owner_.written_.bytes_](const std::error_code& error, std::size_t bytes) noexcept {
+                progress(prefix + bytes);
+                return asio::transfer_all()(error, bytes);
+            };
+            async_write_after(owner_.stream_, owner_.buffers_, owner_.written_.bytes_, std::forward<handler_type>(handler), condition);
         }
     };
 
     stream_type& stream_;
     std::array<asio::const_buffer, buffer_count> buffers_;
+    function_ref<void(std::size_t) noexcept> progress_;
     connection_write_outcome written_;
     std::optional<asio_completion_awaiter<std::size_t, remainder_initiation>> remainder_;
 };
@@ -263,7 +272,7 @@ public:
 
     // Keeps the record of a response whose head completes at output offset
     // `head_end`. Duration is measured when the record is reported.
-    void defer(std::size_t head_end, const http_request& request, ip_address client_address, std::chrono::steady_clock::time_point start, http_status_code status, const request_io_metrics& io_metrics = {});
+    void defer(std::size_t head_end, const http_request& request, ip_address client_address, std::chrono::steady_clock::time_point start, http_status_code status, const request_io_metrics& io_metrics, const response_send_tracker& tracker);
     // Reports every kept response whose head lies within the first `written`
     // output bytes (in output order), then forgets all of them.
     void complete(const access_log_sink& access_log, ip_address remote_address, std::size_t written) noexcept;
@@ -279,6 +288,7 @@ private:
         ip_address client_address_;
         std::chrono::steady_clock::time_point start_;
         request_io_metrics io_metrics_{};
+        response_send_tracker tracker_;
         http_known_method known_method_;
         http_protocol_version protocol_version_;
         http_status_code status_;

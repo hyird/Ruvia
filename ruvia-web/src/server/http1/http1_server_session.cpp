@@ -202,7 +202,7 @@ template <typename concrete_stream_type>
     d.base_route_services_.io().bind_stop_token(request_stop_token, peer_stop);
     http_response_head_buffer refusal_head;
     const auto refusal_plan = plan_http1_response_stream(d.parsed_, http1_close_policy::close_after_response, http1_request_body_consumption::complete);
-    response_stream_sink refusal_sink(d.stream_, *d.options_.codecs_, refusal_head, d.scanner_entry_, d.base_route_services_.worker(), tail.cors(d.options_), refusal_plan, refusal_plan, body_state.reader(), *tail.coding_policy().selection(), d.options_.compression(), peer_stop, d.request_pipelined_);
+    response_stream_sink refusal_sink(d.stream_, *d.options_.codecs_, refusal_head, d.scanner_entry_, d.base_route_services_.worker(), tail.cors(d.options_), refusal_plan, refusal_plan, body_state.reader(), *tail.coding_policy().selection(), d.options_.compression(), peer_stop, d.request_pipelined_, tail.send_tracker());
     auto refusal_writer = make_response_stream_channel(refusal_sink, tail, d.options_, d.routes_);
     if (is_request_stream_tunnel_route(resolved.route())) {
         d.base_route_services_.bind_response_stream(refusal_writer);
@@ -380,7 +380,7 @@ http_response make_auto_https_redirect_response(const http_request& request, std
     return error == asio::error::eof || scanner_entry.close_requested() ? http_connection_close::notify : http_connection_close::abort;
 }
 
-[[nodiscard]] http1_route_dispatch make_http1_route_dispatch(http1_connection_session& session, const http1_server_request_parser& parsed_value, const context_services& services, const http_response_tail& tail, const route_table& routes_value, const http_server_options& options, http_response& response, bool request_pipelined) {
+[[nodiscard]] http1_route_dispatch make_http1_route_dispatch(http1_connection_session& session, const http1_server_request_parser& parsed_value, const context_services& services, http_response_tail& tail, const route_table& routes_value, const http_server_options& options, http_response& response, bool request_pipelined) {
     return http1_route_dispatch{
         .stream_ = session.stream_,
         .scanner_entry_ = session.scanner_entry_,
@@ -466,7 +466,7 @@ struct slow_http1_buffered_write final {
 };
 
 [[nodiscard]] std::variant<fast_http1_buffered_write, slow_http1_buffered_write> prepare_http1_buffered_response_write(connection_work_set& work_set, const http_server_options& options, const http_server_worker_state& worker_state, const context_services& services, const http_response_tail& tail, http_response& response, const http1_session_request_completion& request_completion, const http1_request_connection_plan& connection_plan, bool plain_tcp) {
-    if (response.file_body() || response.has_multipart_file_body()) {
+    if (response.has_segmented_body()) {
         return slow_http1_buffered_write{};
     }
     auto preparation = tail.prepare(response, options, services.worker());
@@ -499,6 +499,7 @@ void defer_held_http1_response(http_response_tail& tail, const access_log_sink& 
 
 [[nodiscard]] bool finish_http1_buffered_write(http_response_tail& tail, const access_log_sink& access_log, connection_scanner::entry& scanner_entry, http1_buffered_response_write_result write_result) noexcept {
     scanner_entry.set_phase(connection_scanner::phase::idle);
+    tail.send_tracker().finish(!write_result.error_);
     if (const auto committed_status = write_result.committed_status_) {
         tail.record_access(access_log, *committed_status);
     }
@@ -507,6 +508,9 @@ void defer_held_http1_response(http_response_tail& tail, const access_log_sink& 
 
 [[nodiscard]] bool complete_http1_response_output(http1_response_output& response_output, http_response_tail& tail, const access_log_sink& access_log, connection_scanner::entry& scanner_entry, const http1_response_head_plan& plan, std::size_t head_bytes) noexcept {
     const auto written = response_output.complete();
+    if (written.bytes_ > head_bytes) {
+        tail.send_tracker().written(written.bytes_ - head_bytes);
+    }
     return finish_http1_buffered_write(tail, access_log, scanner_entry, classify_http1_buffered_response_write(plan, head_bytes, written.error_, written.bytes_));
 }
 
@@ -541,7 +545,7 @@ void defer_held_http1_response(http_response_tail& tail, const access_log_sink& 
                 connection_plan = request_completion->connection_plan();
             }
             planned_response.emplace(plan_http1_buffered_response_head(prepared.write_plan_, connection_plan));
-            file_response = response.file_body() || response.has_multipart_file_body();
+            file_response = response.has_segmented_body();
             if (file_response && !response_output.empty()) {
                 if (co_await response_output.flush()) {
                     co_return false;
@@ -551,7 +555,7 @@ void defer_held_http1_response(http_response_tail& tail, const access_log_sink& 
             const bool next_request_buffered = connection_plan.close_policy() == http1_close_policy::allow_reuse && compaction != nullptr && compaction->consumed_bytes() < work_set.read_buffer_.pending().size() && http_server_worker_running(worker_state);
             head_failure.exception_ = try_start_buffered_response_write(response_head, response, *planned_response, next_request_buffered, started_write, !plain_tcp);
             if (!head_failure && file_response) {
-                file_body.emplace(response, session.file_output_, !plain_tcp);
+                file_body.emplace(response, session.file_output_, !plain_tcp, tail.send_tracker());
                 if (!(co_await file_body->start(*planned_response))) {
                     const auto& file_failure = *file_body->failure();
                     options.connection_failure_.invoke(session.remote_address_, file_failure.fault());
@@ -588,6 +592,7 @@ void defer_held_http1_response(http_response_tail& tail, const access_log_sink& 
 
     const auto& response_plan = *planned_response;
     const auto& write_start = *started_write;
+    tail.send_tracker().sending(response_plan.send_body() ? response_plan.framing().content_length() : 0);
     if (write_start.held_) {
         defer_held_http1_response(tail, options.access_log_, work_set.deferred_access_, scanner_entry, response_plan, write_start);
         co_return true;
@@ -602,6 +607,7 @@ void defer_held_http1_response(http_response_tail& tail, const access_log_sink& 
         co_return finish_http1_buffered_write(tail, options.access_log_, scanner_entry, write_result);
     }
     if (!start_http1_response_output(response_output, write_start.body_, connection_plan, stop_token_value)) {
+        const auto waiting = tail.send_tracker().backpressure();
         const auto completion = co_await response_output.async_write_remaining();
         response_output.finish(completion.code(), completion.value());
     }
@@ -960,24 +966,33 @@ task<std::optional<http_connection_close>> worker_connections::serve_requests(ht
 
         auto connection_plan = request_completion->connection_plan();
         if (request_completion->buffered_response() != nullptr) {
+            if (options_.access_log_.callback_) {
+                tail.send_tracker().begin();
+            }
             auto write_step = prepare_http1_buffered_response_write(work_set, options_, state_, request_services, tail, response, *request_completion, connection_plan, plain_tcp);
             if (auto* slow = std::get_if<slow_http1_buffered_write>(&write_step)) {
                 if (!co_await write_slow_http1_buffered_response(session, work_set, routes_value, options_, state_, stop_token_, response_output, request_services, tail, std::move(*slow), response, request_completion, connection_plan)) {
                     co_return http_connection_close::abort;
                 }
-            } else if (const auto& fast = std::get<fast_http1_buffered_write>(write_step); fast.start_.held_) {
-                defer_held_http1_response(tail, options_.access_log_, work_set.deferred_access_, scanner_entry, fast.plan_, fast.start_);
             } else {
-                if (!start_http1_response_output(response_output, fast.start_.body_, connection_plan, stop_token_)) {
-                    const auto completion = co_await response_output.async_write_remaining();
-                    response_output.finish(completion.code(), completion.value());
-                }
-                if (!complete_http1_response_output(response_output, tail, options_.access_log_, scanner_entry, fast.plan_, fast.start_.head_bytes_)) {
-                    co_return http_connection_close::abort;
+                const auto& fast = std::get<fast_http1_buffered_write>(write_step);
+                tail.send_tracker().sending(fast.plan_.send_body() ? fast.plan_.framing().content_length() : 0);
+                if (fast.start_.held_) {
+                    defer_held_http1_response(tail, options_.access_log_, work_set.deferred_access_, scanner_entry, fast.plan_, fast.start_);
+                } else {
+                    if (!start_http1_response_output(response_output, fast.start_.body_, connection_plan, stop_token_)) {
+                        const auto waiting = tail.send_tracker().backpressure();
+                        const auto completion = co_await response_output.async_write_remaining();
+                        response_output.finish(completion.code(), completion.value());
+                    }
+                    if (!complete_http1_response_output(response_output, tail, options_.access_log_, scanner_entry, fast.plan_, fast.start_.head_bytes_)) {
+                        co_return http_connection_close::abort;
+                    }
                 }
             }
         } else if (const auto* committed = request_completion->committed_stream()) {
             scanner_entry.set_phase(connection_scanner::phase::idle);
+            tail.send_tracker().finish(!committed->truncated());
             tail.record_access(options_.access_log_, committed->status());
             if (committed->truncated()) {
                 co_return http_connection_close::abort;

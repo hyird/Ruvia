@@ -2,6 +2,7 @@
 
 #if defined(RUVIA_ENABLE_HTTP2)
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -31,7 +32,9 @@
 #include "routing/route_table.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/byte_view.h"
 #include "ruvia/http2_connection.h"
+#include "ruvia/http2_frame.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
@@ -96,7 +99,10 @@ task<void> run_http2_sans_io_writer(stream_type& stream, http2_sans_io_session_e
                 // RFC 8441 tunnel); this clock lets write_timeout close a peer
                 // that stopped reading regardless. Every transfer renews it.
                 const connection_scanner::entry::write_scope write_stall_clock(engine.scanner_entry());
-                const auto write_result = co_await connection_gather_write(stream, std::array<asio::const_buffer, 1>{asio::buffer(write_scratch)});
+                const auto progress = [&engine, &write_scratch](std::size_t written) noexcept {
+                    engine.note_output_progress(write_scratch, written);
+                };
+                const auto write_result = co_await connection_gather_write(stream, std::array<asio::const_buffer, 1>{asio::buffer(write_scratch)}, progress);
                 write_error = write_result.error_;
             }
             if (write_error) {
@@ -257,7 +263,37 @@ void http2_sans_io_session_engine::take_output(std::string& output) {
     (void)connection_.drain_output_batch(http2_data_output_credit_slots * http2_data_output_credit_bytes + 4096, output, [](void* context_value, http_stream_id stream_id, std::size_t payload_bytes) noexcept {
         static_cast<http2_data_output_budget*>(context_value)->note_data_output(stream_id, payload_bytes);
     }, &output_budget_);
+    batch_frame_ = 0;
+    batch_written_ = 0;
     output_budget_.begin_socket_write(output.size());
+}
+
+void http2_sans_io_session_engine::note_output_progress(std::string_view batch, std::size_t written) noexcept {
+    // The codec drains whole frames, whereas TCP/TLS may stop anywhere.
+    // Walk only newly accepted bytes; a partial frame keeps its header.
+    while (batch_frame_ < written && batch_written_ < written) {
+        const auto frame = *parse_http2_frame_header(as_bytes(batch.substr(batch_frame_)));
+        auto begin = batch_frame_ + http2_frame_header_bytes;
+        const auto end = begin + frame.length_;
+        if (frame.type_ == static_cast<std::uint8_t>(http2_frame_type::data)) {
+            std::size_t padding = 0;
+            if ((frame.flags_ & 0x08U) != 0) {
+                padding = static_cast<unsigned char>(batch[begin++]);
+            }
+            const auto first = (std::max)(begin, batch_written_);
+            const auto last = (std::min)(end - padding, written);
+            if (last > first) {
+                if (auto* stream = stream_runtimes_.find(frame.stream_id_)) {
+                    stream->note_response_body_written(last - first);
+                }
+            }
+        }
+        if (end > written) {
+            break;
+        }
+        batch_frame_ = end;
+    }
+    batch_written_ = written;
 }
 
 bool http2_sans_io_session_engine::write_failed() const noexcept {

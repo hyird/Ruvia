@@ -362,6 +362,7 @@ public:
 
     [[nodiscard]] bool wants_write() const noexcept;
     void take_output(std::string& output);
+    void note_output_progress(std::string_view batch, std::size_t written) noexcept;
     [[nodiscard]] bool write_failed() const noexcept;
     [[nodiscard]] bool writer_should_exit() const noexcept;
     [[nodiscard]] worker_signal::wait_operation wait_for_write();
@@ -446,6 +447,8 @@ private:
     ruvia::http2_connection connection_;
     worker_signal write_signal_;
     http2_data_output_budget output_budget_;
+    std::size_t batch_frame_{};
+    std::size_t batch_written_{};
     worker_signal handler_finished_;
     worker_signal writer_finished_;
     http2_sans_io_session_lifecycle lifecycle_;
@@ -512,6 +515,7 @@ private:
     [[nodiscard]] bool stream_aborted() const noexcept;
     void wake_writer() noexcept;
     [[nodiscard]] http_response_stream_commit_plan submit_streaming_head(http_response&& response, http_response_trailer_intent trailer_intent);
+    [[nodiscard]] task<std::size_t> await_send_capacity();
     [[nodiscard]] task<http2_stream_data_write_status> write_encoded_data(std::string_view chunk, const shared_bytes*);
     void check_encoded_data_write(http2_stream_data_write_status status);
     [[nodiscard]] task<void> finish_stream_response(const http_response_trailer_section& trailer_section);

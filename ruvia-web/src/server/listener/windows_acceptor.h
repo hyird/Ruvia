@@ -31,6 +31,7 @@ namespace ruvia::detail {
 class connection_count;
 #if defined(RUVIA_ENABLE_HTTP3)
 class http3_worker_directory;
+struct http3_datagram_writes;
 #endif
 
 // An accepted TCP SOCKET that no I/O completion port owns yet: the acceptor
@@ -165,7 +166,7 @@ public:
     // socket of HTTP/3 listener `http3_listener_index`. False when it was
     // dropped (the worker's bound is full or the acceptor stopped).
     // A tracked response counts only successful WSASendMsg calls, not posts.
-    [[nodiscard]] bool transmit(std::size_t worker_index, std::size_t http3_listener_index, const asio::ip::udp::endpoint& remote, std::span<const std::byte> bytes, const asio::ip::udp::endpoint& local, std::uint32_t interface_index, runtime_control_completion* writes) noexcept;
+    [[nodiscard]] bool transmit(std::size_t worker_index, std::size_t http3_listener_index, const asio::ip::udp::endpoint& remote, std::span<const std::byte> bytes, const asio::ip::udp::endpoint& local, std::uint32_t interface_index, std::shared_ptr<http3_datagram_writes> writes, std::size_t data_bytes) noexcept;
     // Any thread: one business worker's endpoint of a removed HTTP/3
     // listener served its last connection. The last worker releases this
     // listener's claim; the socket closes once no listener still needs it.

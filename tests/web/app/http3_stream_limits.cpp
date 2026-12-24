@@ -143,9 +143,12 @@ void register_routes(ruvia::router& routes, observation& state) {
         // peer must consume DATA before the last packet can leave.
         auto body = std::make_shared<const std::string>(slow_connection_window_bytes + 1, 's');
         try {
-            (void)co_await c.send(c.response_body(std::move(body)));
+            const auto sent = co_await c.send(c.response_body(std::move(body)));
+            EXPECT_EQ(sent.body_bytes_, slow_connection_window_bytes + 1);
             state.send_completed_ = true;
         } catch (const std::system_error&) {
+            const auto progress = c.send_progress();
+            EXPECT_TRUE(progress.state_ == ruvia::response_send_state::failed && progress.first_body_micros_ && progress.body_bytes_ > 0 && progress.body_bytes_ < slow_connection_window_bytes + 1);
             state.send_failed_ = true;
         }
     });

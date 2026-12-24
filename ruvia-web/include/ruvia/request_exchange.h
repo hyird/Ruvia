@@ -1,9 +1,11 @@
 #pragma once
 
+#include <concepts>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/context_response.h"
@@ -29,12 +31,41 @@ class response_stream_head;
 class sse_head;
 class static_root_snapshot;
 
-// The request exchange context and request_stream share, declared once: the
-// connection and worker handles, interim and connection-scoped output, the
-// request trailers and streamed multipart content, the cross-replacement
-// policy, the streamed response, and the response builders. Each host adds
-// respond() and body_stream(), whose preconditions differ. Members are
-// defined in the library and instantiated there for both hosts.
+// Only streaming terminals can commit a final response during dispatch.
+// Keep these names out of the common context, including in requires-expressions.
+template <typename host_type>
+class stream_response_access {
+public:
+    // 一次性发送完整响应，等待本地写出（非对端确认）。与流写入共用输出通道；
+    // 提交后不能再选响应。超时或停止中断本请求，传输失败不返回成功计数。
+    [[nodiscard]] task<response_send_result> send(http_response&& response, operation_options operation = {}) &;
+    // 和 file() 一样在调用点拥有化参数；打开文件及发送都在启动后执行。
+    [[nodiscard]] task<response_send_result> send_file(file_response_options options, response_options head = {}, operation_options operation = {}) &;
+
+    // 同一 Worker 可在等待期间及失败后读取；只计本地传输确认的编码后正文。
+    [[nodiscard]] response_send_progress send_progress() const noexcept;
+
+    // 暂存流头，选项验证失败不改动已暂存的头。提交后不可重取流头。
+    // request_stream 可用它拒绝隧道请求；成功的 CONNECT 或 101 必须改用 accept。
+    [[nodiscard]] response_stream_head stream(response_options head = {}) &;
+
+    // Sends text/plain; charset=UTF-8 and X-Content-Type-Options: nosniff,
+    // like text(): a Content-Type or X-Content-Type-Options in `head` is kept.
+    [[nodiscard]] response_stream_head stream_text(response_options head = {}) &;
+
+    // Content-Type is text/event-stream; one in `head` throws
+    // std::invalid_argument. Cache-Control defaults to no-cache.
+    [[nodiscard]] sse_head stream_sse(response_options head = {}) &;
+
+private:
+    friend host_type;
+    stream_response_access() = default;
+    stream_response_access(const stream_response_access&) = delete;
+    stream_response_access& operator=(const stream_response_access&) = delete;
+};
+
+// Shared by context and request_stream. Each host adds respond() and
+// body_stream(), whose preconditions differ.
 template <typename host_type>
 class request_exchange {
 public:
@@ -120,26 +151,6 @@ public:
     // 提交后任何修改均抛 logic_error。
     [[nodiscard]] context_response_editor response_overrides() & noexcept;
 
-protected:
-    // 一次性发送完整响应，等待本地写出（非对端确认）。与流写入共用输出通道；
-    // 提交后不能再选响应。超时或停止中断本请求，传输失败不返回成功计数。
-    [[nodiscard]] task<response_send_result> send(http_response&& response, operation_options operation = {}) &;
-    // 和 file() 一样在调用点拥有化参数；打开文件及发送都在启动后执行。
-    [[nodiscard]] task<response_send_result> send_file(file_response_options options, response_options head = {}, operation_options operation = {}) &;
-
-    // 暂存流头，选项验证失败不改动已暂存的头。提交后不可重取流头。
-    // request_stream 可用它拒绝隧道请求；成功的 CONNECT 或 101 必须改用 accept。
-    [[nodiscard]] response_stream_head stream(response_options head = {}) &;
-
-    // Sends text/plain; charset=UTF-8 and X-Content-Type-Options: nosniff,
-    // like text(): a Content-Type or X-Content-Type-Options in `head` is kept.
-    [[nodiscard]] response_stream_head stream_text(response_options head = {}) &;
-
-    // Content-Type is text/event-stream; one in `head` throws
-    // std::invalid_argument. Cache-Control defaults to no-cache.
-    [[nodiscard]] sse_head stream_sse(response_options head = {}) &;
-
-public:
     // Body builders copy views, keep shared_bytes alive, take owned buffers
     // and borrow static_text without copying. The trailing
     // response_options set status, header lines, cookies and priority of the
@@ -148,6 +159,12 @@ public:
     [[nodiscard]] http_response response_body(response_options options = {}) const;
     [[nodiscard]] http_response response_body(outbound_bytes body, response_options options = {}) const;
     [[nodiscard]] http_response response_body(static_text body, response_options options = {}) const;
+    template <std::same_as<response_body_sequence> sequence_type>
+    [[nodiscard]] http_response response_body(sequence_type&& body, response_options options = {}) const {
+        auto response = response_body(options);
+        response.body(std::move(body));
+        return response;
+    }
 
     // text/plain; charset=UTF-8 with X-Content-Type-Options: nosniff, like
     // stream_text(); a Content-Type or X-Content-Type-Options in options is kept.

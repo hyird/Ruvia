@@ -30,6 +30,7 @@
 #include "host/worker_io_completion.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/asio_ip_endpoint.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
@@ -569,8 +570,8 @@ using server_byte_stream_completion = duplex_io_completion;
 // completes within its initiation continues inline under the stream's
 // cooperative budget and nesting bound, rather than taking a turn of the
 // worker queue; TLS reaches the socket through the same stream.
-template <typename stream_type, std::size_t buffer_count, typename handler_type>
-void async_write_after(stream_type& stream, std::array<asio::const_buffer, buffer_count> buffers, std::size_t written, handler_type&& handler) {
+template <typename stream_type, typename buffers_type, typename handler_type, typename condition_type = decltype(asio::transfer_all())>
+void async_write_after(stream_type& stream, buffers_type buffers, std::size_t written, handler_type&& handler, condition_type condition = asio::transfer_all()) {
     for (auto& buffer : buffers) {
         if (written == 0) {
             break;
@@ -590,10 +591,10 @@ void async_write_after(stream_type& stream, std::array<asio::const_buffer, buffe
             return stream.next_layer().immediate_executor();
         }
     }();
-    if constexpr (buffer_count == 1) {
-        asio::async_write(stream, buffers[0], asio::bind_immediate_executor(completion_executor, std::forward<handler_type>(handler)));
+    if constexpr (std::is_same_v<buffers_type, std::array<asio::const_buffer, 1>>) {
+        asio::async_write(stream, buffers[0], condition, asio::bind_immediate_executor(completion_executor, std::forward<handler_type>(handler)));
     } else {
-        asio::async_write(stream, buffers, asio::bind_immediate_executor(completion_executor, std::forward<handler_type>(handler)));
+        asio::async_write(stream, buffers, condition, asio::bind_immediate_executor(completion_executor, std::forward<handler_type>(handler)));
     }
 }
 
@@ -674,9 +675,10 @@ public:
     void async_write_some(asio::const_buffer buffer, server_byte_stream_completion completion);
     void async_write(asio::const_buffer buffer, server_byte_stream_completion completion);
     void async_write(std::span<const asio::const_buffer> buffers, server_byte_stream_completion completion);
-    void async_write_after(std::array<asio::const_buffer, 1> buffers, std::size_t written, server_byte_stream_completion completion);
     void async_write_after(std::array<asio::const_buffer, 2> buffers, std::size_t written, server_byte_stream_completion completion);
-    void async_write_after(std::array<asio::const_buffer, 3> buffers, std::size_t written, server_byte_stream_completion completion);
+    // The caller owns the mutable descriptors and the progress target until
+    // completion. Progress is the cumulative prefix after the initial send.
+    void async_write_after(std::span<asio::const_buffer> buffers, std::size_t written, server_byte_stream_completion completion, function_ref<void(std::size_t) noexcept> progress);
 
     [[nodiscard]] auto read_some(std::span<char> buffer, asio::cancellation_slot slot = {}) & noexcept {
         return worker_io_awaiter([this, buffer, slot](duplex_io_completion completion) {

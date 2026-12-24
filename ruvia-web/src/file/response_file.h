@@ -21,6 +21,8 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_response.h"
+#include "ruvia/operation_options.h"
+#include "ruvia/outbound_bytes.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
@@ -47,7 +49,7 @@
 
 // Native file I/O behind file response bodies: owning descriptors, opens that
 // stay beneath a static root, identity snapshots, positional reads, and the
-// blocking-pool reader every transport streams file bodies from.
+// worker-affine reader every transport streams file bodies from.
 namespace ruvia::detail {
 
 // Native file-open primitive for the web-layer server drivers. This performs real
@@ -503,12 +505,10 @@ inline void close_response_file_descriptor(http_response_file_descriptor::native
 // transport. Only a single large range on Windows plain TCP leaves through a
 // kernel TransmitFile instead (http1_file_response_body).
 //
-// Opening and blocking reads run on the worker's blocking pool, never on the
-// worker. Each round trip reads ahead up to response_file_read_ahead_bytes;
-// Linux tries later reads with RWF_NOWAIT first. The owned read state moves
-// through the pool, without copying its buffered bytes. A worker without a
-// pool (application::blocking_pool(nullptr)) cannot produce a file body: the
-// read fails with blocking_status::unavailable on every platform.
+// Opens and snapshot checks run on the blocking pool. Positional reads use
+// the worker's io_uring (after Linux page-cache hits) or overlapped IOCP;
+// the pool handles unsupported systems and files. Neither path copies the
+// read buffer. A worker without a pool cannot open a file body.
 //
 // A response framed from an open handle (context::file, static_root_snapshot) is read
 // through a duplicate of that handle, so the path is never resolved again.
@@ -519,17 +519,16 @@ inline void close_response_file_descriptor(http_response_file_descriptor::native
 // before anything is yielded, so a transport can answer a failure with an
 // error response while its head is still unsent.
 
-// Maximum bytes read per blocking round trip.
+// Maximum bytes read per chunk.
 inline constexpr std::size_t response_file_read_ahead_bytes = 64 * 1024;
 
-// Where a file body's blocking reads run -- the worker's blocking pool -- and
-// what bounds or abandons them.
+// Where a file body's reads run and what bounds or abandons them.
 struct response_file_io final {
     worker_ref worker_;
     stop_token stop_;
     // Bounds each read the response waits on. Servers pass write_timeout_: the
-    // next write waits for the read. An abandoned read keeps running on the
-    // pool and frees its own handle and buffer; the response does not wait.
+    // next write waits for the read. Late completions retain their own
+    // storage; the response does not wait for them.
     std::optional<timeout_duration> timeout_;
 };
 
@@ -538,7 +537,7 @@ class response_file_failure final {
 public:
     // The read ran: the open, read or snapshot validation failed with `error`.
     [[nodiscard]] static response_file_failure read_failed(std::error_code error);
-    // The read never completed: the pool refused, timed out or abandoned it.
+    // The pool refused the work, or a stop or deadline ended the wait.
     [[nodiscard]] static response_file_failure read_not_completed(blocking_status status);
     // The read threw on the pool thread.
     [[nodiscard]] static response_file_failure read_threw(std::exception_ptr exception) noexcept;
@@ -575,8 +574,8 @@ public:
         failed,
     };
 
-    [[nodiscard]] static constexpr response_body_chunk data(std::string_view bytes) noexcept {
-        return response_body_chunk(kind_type::data, bytes);
+    [[nodiscard]] static constexpr response_body_chunk data(std::string_view bytes, const shared_bytes* shared = nullptr) noexcept {
+        return response_body_chunk(kind_type::data, bytes, shared);
     }
 
     [[nodiscard]] static constexpr response_body_chunk end() noexcept {
@@ -597,12 +596,19 @@ public:
         return bytes_;
     }
 
+    // Borrowed from the response, never from a reusable file read buffer.
+    [[nodiscard]] constexpr const shared_bytes* shared() const noexcept {
+        return shared_;
+    }
+
 private:
-    constexpr response_body_chunk(kind_type kind, std::string_view bytes) noexcept :
+    constexpr response_body_chunk(kind_type kind, std::string_view bytes, const shared_bytes* shared = nullptr) noexcept :
         bytes_(bytes),
+        shared_(shared),
         kind_(kind) {}
 
     std::string_view bytes_;
+    const shared_bytes* shared_;
     kind_type kind_;
 };
 
@@ -628,10 +634,17 @@ public:
     // head is committed the connection (HTTP/1) or stream (HTTP/2) must end.
     [[nodiscard]] task<response_body_chunk> next(std::size_t max_bytes = response_file_read_ahead_bytes);
 
+    // After a data chunk, consume just the immediately following memory
+    // segment for a gather write without invalidating the current buffer.
+    [[nodiscard]] std::string_view take_next_memory() noexcept;
+
     // Returns the read buffer once the last chunk's bytes were consumed, so a
     // body waiting for flow-control credit holds none; the next file chunk
     // allocates again.
     void release_buffer() noexcept;
+
+    // A zero-length slice needs a read slot for validation but no DATA credit.
+    [[nodiscard]] bool file_io_pending() const noexcept;
 
     // Whether the next chunk next() yields will be read from a file, so a
     // flow-controlled transport can wait for credit before reading it.
@@ -643,8 +656,7 @@ public:
     const response_file_failure* failure() const&& = delete;
 
 private:
-    // Owned by exactly one thread at a time: it moves into the blocking
-    // callable and back, so an abandoned read frees it on the pool thread.
+    // Travels with either the pool job or the native request until completion.
     class read_buffer final {
     public:
         read_buffer() noexcept = default;
@@ -668,6 +680,10 @@ private:
         // A duplicate of the response's handle, or empty until the pool opens
         // path_ for a body framed without one.
         native_file_descriptor input_;
+#if defined(_WIN32)
+        // Reopened by handle on the pool, then transferred to the worker's IOCP.
+        native_file_descriptor overlapped_;
+#endif
         read_buffer buffer_;
         std::uint64_t position_{};
         std::size_t filled_{};
@@ -679,22 +695,27 @@ private:
 #endif
     };
 
+    struct native_reader;
+
     static void read_ahead(read_state& state, std::size_t bytes, bool completes_range);
-    // A ready cached read or failure needs no task; only a pool read suspends.
     [[nodiscard]] std::variant<bool, task<bool>> fill(std::size_t bytes, bool completes_range);
-    [[nodiscard]] task<bool> fill_offloaded(std::size_t bytes, bool completes_range);
+    [[nodiscard]] task<bool> fill_native(std::size_t bytes, bool completes_range, operation_deadline deadline);
+    [[nodiscard]] task<bool> fill_offloaded(std::size_t bytes, bool completes_range, operation_deadline deadline);
     [[nodiscard]] bool settle_read();
     void select_file(http_response_file_view file);
 
     const http_response& response_;
     response_file_io io_;
     read_state state_;
+    std::shared_ptr<native_reader> reader_;
     std::optional<response_file_failure> failure_;
     const http_native_path_char* current_path_{};
+    const http_response_file_descriptor* current_opened_{};
     std::uint64_t range_remaining_{};
     std::size_t next_segment_{};
     std::size_t segment_count_{};
     bool first_file_opened_{false};
+    bool native_disabled_{false};
 };
 
 }  // namespace ruvia::detail

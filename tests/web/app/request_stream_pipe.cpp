@@ -379,6 +379,146 @@ ruvia::task<void> run_stream_tunnel_and_pipe_bounds(asio::io_context& io, const 
     }
 }
 
+struct proxy_scenario final {
+    ruvia::stop_source cancel_;
+    ruvia::stop_source cut_;
+    bool rejected_{false};
+    bool resumed_{false};
+    bool interrupted_{false};
+    std::optional<ruvia::task<tl::expected<void, ruvia::http_client_failure>>> cold_;
+
+    ruvia::task<void> origin(ruvia::request_stream& req) {
+        const auto path = req.request().path();
+        if (path == "/reject") {
+            EXPECT_EQ(co_await read_stream_at_least(req.body_stream(), 5), "first");
+            req.respond(req.text("refused", {.status_ = ruvia::http_status::forbidden}));
+        } else if (path == "/duplex") {
+            EXPECT_EQ(co_await read_stream_at_least(req.body_stream(), 5), "first");
+            auto writer = co_await req.stream().commit();
+            co_await writer.value().write("ready");
+            EXPECT_EQ(co_await read_all_text(req.body_stream()), "last");
+            const std::array trailers{ruvia::http_header_view{"x-accepted", "9"}};
+            co_await std::move(*writer).finish(trailers);
+        } else if (path == "/cut") {
+            (void)co_await read_all_text(req.body_stream());
+            auto writer = co_await req.stream().commit();
+            co_await writer.value().write("prefix");
+            (void)co_await writer->sleep(5s);
+        } else {
+            if (path == "/cancel") {
+                cancel_.request_stop();
+            }
+            (void)co_await read_all_text(req.body_stream());
+            ADD_FAILURE() << "cancelled upstream request ended cleanly";
+        }
+    }
+
+    ruvia::task<void> relay(ruvia::http_client& upstream, ruvia::request_stream& req) {
+        const auto path = req.request().path();
+        auto request = upstream.executor().post(path);
+        if (path == "/cold") {
+            cold_.emplace(std::move(request).proxy_to(req));
+            req.respond(req.text("unused"));
+            co_return;
+        }
+        if (path == "/duplex") {
+            request.configure({.versions_ = ruvia::http_client_versions{.http1_ = false}});
+        }
+        const bool timeout = path == "/timeout";
+        ruvia::operation_options operation{.timeout_ = timeout ? 100ms : 5s};
+        if (path == "/cancel") {
+            operation.stop_token_ = cancel_.token();
+        } else if (path == "/cut") {
+            operation.stop_token_ = cut_.token();
+        }
+        const auto result = co_await std::move(request).proxy_to(req, {.max_chunk_bytes_ = 2}, operation);
+        const auto stats = upstream.executor().stats();
+        EXPECT_EQ(stats.in_flight_requests_, 0U);
+        EXPECT_EQ(stats.buffered_requests_, 0U);
+        if (path == "/reject" || path == "/duplex") {
+            EXPECT_TRUE(result);
+            if (path == "/reject") {
+                rejected_ = true;
+            }
+            co_return;
+        }
+        EXPECT_FALSE(result);
+        if (!result) {
+            EXPECT_EQ(result.error().code(), timeout ? std::errc::timed_out : std::errc::operation_canceled);
+        }
+        if (path == "/cut") {
+            interrupted_ = true;
+            co_return;
+        }
+        // Once proxy_to returns, nobody else can be reading this lane.
+        resumed_ = true;
+        EXPECT_EQ(co_await read_all_text(req.body_stream()), "tail");
+        req.respond(req.text("recovered"));
+    }
+
+    ruvia::task<void> exercise(ruvia::http_client& downstream) {
+        const auto client = downstream.executor().with_options({.timeout_ = 5s});
+        auto unused = unwrap_client(co_await client.get("/cold").send());
+        EXPECT_EQ(co_await read_response_text(unused), "unused");
+        EXPECT_TRUE(co_await throws_as<std::logic_error>(std::move(cold_.value())));
+        {
+            auto ex = unwrap_client(co_await client.post("/reject").upload());
+            check_client(co_await ex.body().write("first"));
+            auto reply = unwrap_client(co_await ex.response());
+            EXPECT_EQ(reply.status(), ruvia::http_status::forbidden);
+            EXPECT_EQ(co_await read_response_text(reply), "refused");
+            EXPECT_TRUE(co_await await_condition(downstream.worker(), [this] {
+                return rejected_;
+            }));
+        }
+        for (const auto path : {"/timeout", "/cancel"}) {
+            resumed_ = false;
+            auto ex = unwrap_client(co_await client.post(path).upload());
+            EXPECT_TRUE(co_await await_condition(downstream.worker(), [this] {
+                return resumed_;
+            }));
+            check_client(co_await ex.body().write("tail"));
+            check_client(co_await ex.body().finish());
+            auto reply = unwrap_client(co_await ex.response());
+            EXPECT_EQ(co_await read_response_text(reply), "recovered");
+        }
+        {
+            auto reply = unwrap_client(co_await client.post("/cut").send());
+            EXPECT_EQ(co_await read_client_at_least(reply.body(), 6), "prefix");
+            cut_.request_stop();
+            EXPECT_TRUE(co_await expect_client_body_truncated(reply.body()));
+            EXPECT_TRUE(co_await await_condition(downstream.worker(), [this] {
+                return interrupted_;
+            }));
+        }
+#if defined(RUVIA_ENABLE_HTTP2)
+        auto ex = unwrap_client(co_await client.post("/duplex").configure({.versions_ = ruvia::http_client_versions{.http1_ = false}}).upload());
+        check_client(co_await ex.body().write("first"));
+        auto reply = unwrap_client(co_await ex.response());
+        EXPECT_EQ(co_await read_client_at_least(reply.body(), 5), "ready");
+        check_client(co_await ex.body().write("last"));
+        check_client(co_await ex.body().finish());
+        EXPECT_EQ(co_await read_response_text(reply), "");
+        EXPECT_EQ(reply.trailer("x-accepted"), "9");
+#endif
+    }
+};
+
+ruvia::task<void> run_duplex_proxy(asio::io_context& io, const ruvia::event_loop_ref& loop) {
+    proxy_scenario scenario;
+    co_await with_h1_server(io, loop, {.request_stream_ = [&scenario](ruvia::request_stream& req) {
+        return scenario.origin(req);
+    }},
+        {}, [&io, &loop, &scenario](ruvia::http_client& upstream, const asio::ip::tcp::endpoint&, ruvia::http_server&) {
+        return with_h1_server(io, loop, {.request_stream_ = [&scenario, &upstream](ruvia::request_stream& req) {
+            return scenario.relay(upstream, req);
+        }},
+            {}, [&scenario](ruvia::http_client& downstream, const asio::ip::tcp::endpoint&, ruvia::http_server&) {
+            return scenario.exercise(downstream);
+        });
+    });
+}
+
 ruvia::task<void> run_pipe_forwarding_builders_and_sse(asio::io_context& io, const ruvia::event_loop_ref& loop) {
     ruvia::test::tcp_port_reservation port(io);
     const auto origin = "http://127.0.0.1:" + std::to_string(port.endpoint().port());
@@ -753,6 +893,9 @@ ruvia::task<void> run_blocked_pipe_shutdown(asio::io_context& io, const ruvia::e
 
 TEST(Ruvia, request_stream_tunnel_and_response_pipe_operation_options_bound_each_wait) {
     run_with_prep<&run_stream_tunnel_and_pipe_bounds>();
+}
+TEST(Ruvia, duplex_proxy_forwards_early_responses_and_joins_interrupted_uploads) {
+    run_io_loop<&run_duplex_proxy>();
 }
 TEST(Ruvia, response_pipe_truncation_forwarding_builders_and_sse) {
     run_io_loop<&run_pipe_forwarding_builders_and_sse>();

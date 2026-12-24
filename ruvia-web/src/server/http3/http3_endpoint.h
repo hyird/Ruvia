@@ -28,6 +28,10 @@
 #include <ngtcp2/ngtcp2_crypto.h>
 #include <openssl/ssl.h>
 
+#if defined(_WIN32)
+#include "context/response_send_tracker.h"
+#include "host/runtime_control.h"
+#endif
 #include "indexed_stream_table.h"
 #include "ruvia/http3_quic_connection.h"
 #include "ruvia/http_server.h"
@@ -90,6 +94,22 @@ class http3_endpoint;
 
 #if defined(_WIN32)
 class windows_acceptor;
+
+// One receipt group per awaited response, including its live DATA counter.
+struct http3_datagram_writes final {
+    explicit http3_datagram_writes(const worker_ref& worker) :
+        completion_(worker) {}
+
+    [[nodiscard]] static std::shared_ptr<http3_datagram_writes> start(const worker_ref& worker, response_send_tracker& tracker) {
+        auto writes = std::make_shared<http3_datagram_writes>(worker);
+        tracker.observe_datagrams({writes, &writes->progress_});
+        return writes;
+    }
+
+    runtime_control_completion completion_;
+    std::size_t submitted_{};
+    response_send_tracker::datagram_progress progress_;
+};
 #endif
 
 // Inline payload capacity covering standard <= 1500B Ethernet MTU QUIC packets
@@ -336,7 +356,6 @@ struct http3_worker_placement final {
 };
 
 class http3_session;
-class runtime_control_completion;
 class route_table;
 class worker_capabilities;
 
@@ -441,7 +460,7 @@ public:
     // Windows the datagram is queued to the acceptor, or lost when that
     // bounded queue is full (no_buffer_space).
 #if defined(_WIN32)
-    [[nodiscard]] std::error_code send(const asio::ip::udp::endpoint& remote, std::span<const std::byte> bytes, const asio::ip::udp::endpoint& local, std::uint32_t interface_index, runtime_control_completion* writes = nullptr) noexcept;
+    [[nodiscard]] std::error_code send(const asio::ip::udp::endpoint& remote, std::span<const std::byte> bytes, const asio::ip::udp::endpoint& local, std::uint32_t interface_index, std::shared_ptr<http3_datagram_writes> writes = {}, std::size_t data_bytes = 0) noexcept;
 #else
     [[nodiscard]] std::error_code send(const asio::ip::udp::endpoint& remote, std::span<const std::byte> bytes, const asio::ip::udp::endpoint& local, std::uint32_t interface_index) noexcept;
     // Completes once the socket can send again, or with the error that ended

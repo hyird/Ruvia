@@ -146,9 +146,9 @@ native_socket http3_endpoint::duplicate_socket() {
 #endif
 
 #if defined(_WIN32)
-std::error_code http3_endpoint::send(const asio::ip::udp::endpoint& remote, std::span<const std::byte> bytes, const asio::ip::udp::endpoint& local, std::uint32_t interface_index, runtime_control_completion* writes) noexcept {
+std::error_code http3_endpoint::send(const asio::ip::udp::endpoint& remote, std::span<const std::byte> bytes, const asio::ip::udp::endpoint& local, std::uint32_t interface_index, std::shared_ptr<http3_datagram_writes> writes, std::size_t data_bytes) noexcept {
     const auto& placement = services_.placement_;
-    if (!placement.acceptor_->transmit(placement.worker_index_, listener_index_, remote, bytes, local, interface_index, writes)) {
+    if (!placement.acceptor_->transmit(placement.worker_index_, listener_index_, remote, bytes, local, interface_index, std::move(writes), data_bytes)) {
         return asio::error::no_buffer_space;
     }
     return {};

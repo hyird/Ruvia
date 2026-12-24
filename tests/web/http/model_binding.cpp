@@ -52,7 +52,10 @@ concept has_unchecked_model_lookup = requires(req r) { r.template validated<patc
 
 template <typename host>
 concept can_stream_response = requires(host& c) { c.stream(); } || requires(host& c) { c.stream_text(); } || requires(host& c) { c.stream_sse(); };
+template <typename host>
+concept can_send_response = requires(host& c) { c.send(ruvia::http_response{}); } || requires(host& c) { c.send_file({}); } || requires(host& c) { c.send_progress(); };
 static_assert(!can_stream_response<ruvia::buffered_context> && !can_stream_response<ruvia::context> && !can_stream_response<ruvia::upgraded_context>);
+static_assert(!can_send_response<ruvia::buffered_context> && !can_send_response<ruvia::context> && !can_send_response<ruvia::upgraded_context>);
 static_assert(can_stream_response<ruvia::stream_context> && accepts_post<ruvia::task<void> (*)(ruvia::stream_context&)>);
 static_assert(!accepts_post<void (*)(ruvia::buffered_context&)> && !accepts_post<ruvia::http_response (*)(ruvia::stream_context&)>);
 static_assert(!accepts_post<ruvia::http_response (*)(ruvia::context&)> && !accepts_post<ruvia::task<void> (*)(ruvia::context&)>);

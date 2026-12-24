@@ -13,6 +13,7 @@
 #include "ruvia/http_priority.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_status.h"
+#include "ruvia/response_send.h"
 
 namespace ruvia {
 
@@ -65,12 +66,6 @@ struct response_options final {
     borrowed_http_headers headers_{};
     borrowed_span<set_cookie_options> cookies_{};
     std::optional<http_priority_fields> priority_{};
-};
-
-// 成功写入本地传输的最终响应。正文计数含编码、分段边界，不含协议帧和首部。
-struct response_send_result final {
-    http_status_code status_;
-    std::uint64_t body_bytes_;
 };
 
 // 显式选择已选响应或跨替换 policy 的元数据编辑能力；不暴露可绕过提交检查的引用。

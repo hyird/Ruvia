@@ -306,19 +306,19 @@ void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, 
                 if (!uni_scanners_) {
                     uni_scanners_ = std::make_unique<uni_scanner_table>();
                 }
-                (void)uni_scanners_->try_emplace(stream_id, http3_received_frame_scanner::mode::ignored);
+                (void)uni_scanners_->try_emplace(stream_id, http3_frame_scanner::mode::ignored);
                 return;
             }
             if (!uni_scanners_) {
                 uni_scanners_ = std::make_unique<uni_scanner_table>();
             }
-            scanner = uni_scanners_->try_emplace(stream_id, http3_received_frame_scanner::mode::unidirectional_qpack_only).first;
+            scanner = uni_scanners_->try_emplace(stream_id, http3_frame_scanner::mode::unidirectional_qpack_only).first;
         }
         scanner->scan(
             bytes,
             [](std::uint64_t, std::uint64_t) noexcept {},
             [this, stream_id](std::uint64_t type, std::span<const std::byte> payload, bool) {
-            if (type == http3_received_frame_scanner::qpack_encoder_payload_type) {
+            if (type == http3_frame_scanner::qpack_encoder_payload_type) {
                 if (!qpack_encoder_stream_id_) {
                     qpack_encoder_stream_id_ = stream_id;
                 }
@@ -339,13 +339,13 @@ void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, 
     }
     auto* scanner = uni_scanners_->find(stream_id);
     if (scanner == nullptr) {
-        scanner = uni_scanners_->try_emplace(stream_id, http3_received_frame_scanner::mode::unidirectional_observe_control).first;
+        scanner = uni_scanners_->try_emplace(stream_id, http3_frame_scanner::mode::unidirectional_observe_control).first;
     }
     const auto frame_callback = [this, stream_id](std::uint64_t type, std::uint64_t length) noexcept {
         observe_frame(stream_id, type, length);
     };
     scanner->scan(bytes, frame_callback, [this, stream_id](std::uint64_t type, std::span<const std::byte> payload, bool) {
-        if (type == http3_received_frame_scanner::qpack_encoder_payload_type && qpack_max_dtable_capacity_ != 0) {
+        if (type == http3_frame_scanner::qpack_encoder_payload_type && qpack_max_dtable_capacity_ != 0) {
             if (!qpack_encoder_stream_id_) {
                 qpack_encoder_stream_id_ = stream_id;
             }

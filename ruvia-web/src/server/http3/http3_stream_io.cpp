@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <span>
@@ -25,20 +26,20 @@ namespace {
     return stream == nullptr || stream->aborted();
 }
 
-// Waits until acknowledgements free output budget; false when the stream or
+// Waits until acknowledgements free output budget; zero when the stream or
 // connection ended first.
-[[nodiscard]] task<bool> await_output_budget(http3_session& session, http_stream_id stream_id, multiplexed_stream_signal& signal) {
+[[nodiscard]] task<std::size_t> await_output_budget(http3_session& session, http_stream_id stream_id, multiplexed_stream_signal& signal) {
     std::optional<multiplexed_stream_signal::output_wait_guard> waiting;
-    while (session.codec().available_output_bytes(stream_id) == 0) {
+    while (!signal.stopped() && !stream_aborted(session, stream_id)) {
+        if (const auto available = session.codec().available_output_bytes(stream_id)) {
+            co_return available;
+        }
         if (!waiting) {
             waiting.emplace(signal);
         }
-        if (signal.stopped() || stream_aborted(session, stream_id)) {
-            co_return false;
-        }
         co_await signal.wait();
     }
-    co_return !signal.stopped() && !stream_aborted(session, stream_id);
+    co_return std::size_t{0};
 }
 
 [[nodiscard]] bool http3_stream_ended(http3_session& session, http_stream_id stream_id) noexcept {
@@ -91,7 +92,7 @@ struct http3_buffered_response_adapter final {
     void on_file_body_start() const noexcept {
         session_.wake_writer();
     }
-    [[nodiscard]] task<bool> await_send_capacity() const {
+    [[nodiscard]] task<std::size_t> await_send_capacity() const {
         return await_output_budget(session_, stream_id_, *signal_);
     }
     [[nodiscard]] std::optional<std::size_t> available_send_capacity() const noexcept {
@@ -106,8 +107,8 @@ struct http3_buffered_response_adapter final {
     [[nodiscard]] bool stream_aborted_before_chunk() const noexcept {
         return false;
     }
-    [[nodiscard]] task<http3_data_write_status> write_file_chunk(std::string_view bytes) const {
-        return write_http3_stream_data(session_, stream_id_, *signal_, bytes);
+    [[nodiscard]] task<http3_data_write_status> write_file_chunk(std::string_view bytes, const shared_bytes* shared) const {
+        return write_http3_stream_data(session_, stream_id_, *signal_, bytes, shared);
     }
     [[nodiscard]] static bool file_chunk_written(http3_data_write_status status) noexcept {
         return status == http3_data_write_status::completed;
@@ -230,31 +231,73 @@ http3_response_stream_sink::http3_response_stream_sink(http3_session& session, h
 
 task<multiplexed_buffered_response_write_result> http3_response_stream_sink::write_response(http_response& response, http_buffered_response_write_plan plan) {
 #if defined(_WIN32)
-    stream_.writes_ = std::make_unique<http3_stream::datagram_writes>(signal_.worker());
-#endif
+    stream_.writes_ = http3_datagram_writes::start(signal_.worker(), state_.tracker());
+    multiplexed_buffered_response_write_result result;
+    std::exception_ptr failure;
+    try {
+        result = co_await session_.writer().write(stream_.id(), response, std::move(plan), &state_);
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    // A failed source or submission skips await_response_write(). Stop new
+    // submissions and settle the successful prefix before reporting failure.
+    if ((failure || result.file_failure_) && stream_.response_write_pending()) {
+        co_await settle_aborted_response();
+    }
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+    co_return result;
+#else
     return session_.writer().write(stream_.id(), response, std::move(plan), &state_);
+#endif
 }
 
 task<void> http3_response_stream_sink::await_response_write() {
+    return settle_response_write(false);
+}
+
+task<void> http3_response_stream_sink::settle_aborted_response() {
+    return settle_response_write(true);
+}
+
+task<void> http3_response_stream_sink::settle_response_write(bool abort_response) {
     const multiplexed_stream_signal::output_wait_guard waiting(signal_);
-    for (;;) {
-        throw_if_terminated();
-        if (signal_.stopped() || stream_.aborted()) {
-            throw inbound_transport_error(std::make_error_code(std::errc::connection_reset), reset_error_message);
-        }
-        if (!stream_.response_write_pending()) {
-#if defined(_WIN32)
-            auto writes = std::move(stream_.writes_);
-            co_await writes->completion_.wait();
-            throw_if_terminated();
-            if (signal_.stopped() || stream_.aborted() || writes->completion_.completed() != writes->submitted_) {
-                throw inbound_transport_error(std::make_error_code(std::errc::io_error), "HTTP/3 response datagram write failed");
-            }
-#endif
-            co_return;
-        }
+    while (!abort_response && stream_.response_write_pending() && !signal_.stopped() && !stream_.aborted()) {
         co_await signal_.wait();
     }
+    if (stream_.response_write_pending() && !stream_.aborted()) {
+        session_.reset_stream(stream_.id(), http3_error_code::internal_error);
+    }
+#if defined(_WIN32)
+    // A queued write is not a local handoff. Take the receipt group only
+    // once: a failed send and its dispatch cleanup can both settle the stream.
+    auto writes = std::move(stream_.writes_);
+    if (writes) {
+        co_await writes->completion_.wait();
+    }
+#endif
+    if (abort_response) {
+        co_return;
+    }
+    throw_if_terminated();
+    if (signal_.stopped() || stream_.aborted()) {
+        throw inbound_transport_error(std::make_error_code(std::errc::connection_reset), reset_error_message);
+    }
+#if defined(_WIN32)
+    if (writes->completion_.completed() != writes->submitted_) {
+        throw inbound_transport_error(std::make_error_code(std::errc::io_error), "HTTP/3 response datagram write failed");
+    }
+#endif
+}
+
+task<std::size_t> http3_response_stream_sink::await_send_capacity() {
+    const auto available = co_await await_output_budget(session_, stream_.id(), signal_);
+    if (available == 0) {
+        throw_if_terminated();
+        throw inbound_transport_error(std::make_error_code(std::errc::connection_reset), reset_error_message);
+    }
+    co_return available;
 }
 
 bool http3_response_stream_sink::stream_aborted() const noexcept {
@@ -266,8 +309,12 @@ void http3_response_stream_sink::wake_writer() noexcept {
 }
 
 http_response_stream_commit_plan http3_response_stream_sink::submit_streaming_head(http_response&& response, http_response_trailer_intent trailer_intent) {
+#if defined(_WIN32)
+    stream_.writes_ = http3_datagram_writes::start(signal_.worker(), state_.tracker());
+#endif
     const auto head_result = session_.codec().submit_streaming_response_head(stream_.id(), std::move(response), trailer_intent, detail::current_http_date_seconds());
     if (head_result) {
+        stream_.begin_response_write();
         return *head_result;
     }
     if (head_result.error() == http_response_head_error::closed) {
@@ -370,11 +417,9 @@ task<http3_data_write_status> write_http3_stream_data(http3_session& session, ht
         }
         auto available = session.codec().available_output_bytes(stream_id);
         if (available == 0) {
-            if (!(co_await await_output_budget(session, stream_id, signal))) {
+            available = co_await await_output_budget(session, stream_id, signal);
+            if (available == 0) {
                 co_return signal.terminated() ? http3_data_write_status::terminated : http3_data_write_status::stream_aborted;
-            }
-            if (shared) {
-                available = session.codec().available_output_bytes(stream_id);
             }
         } else if (signal.stopped() || stream_aborted(session, stream_id)) {
             co_return signal.terminated() ? http3_data_write_status::terminated : http3_data_write_status::stream_aborted;

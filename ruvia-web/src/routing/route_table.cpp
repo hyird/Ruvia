@@ -1054,7 +1054,9 @@ task<std::optional<http_response>> detail::route_table::dispatch_bound_stream(co
         try {
             // Finish while the caller still owns the bound context, after
             // middleware has had its chance to adjust an uncommitted head.
-            if (bound_writer != nullptr && (!output_committed || bound_writer->committed())) {
+            // A handler may have caught a failed send after commit. Never
+            // finish that truncated response or invent a second failure.
+            if (bound_writer != nullptr && (!output_committed || (bound_writer->committed() && !bound_writer->aborted()))) {
                 co_await bound_writer->finish();
             }
             co_return std::nullopt;

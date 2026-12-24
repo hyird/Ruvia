@@ -22,6 +22,7 @@
 #include "http3/http3_connection_impl.h"
 #include "multiplexed/http_c_library_memory.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/http3_observation.h"
 #include "ruvia/quic_varint.h"
 
 namespace ruvia {
@@ -470,6 +471,31 @@ http3_transport_result http3_connection::peek_output(std::size_t max_bytes, http
         impl_->set_write_phase(stream, stream.write_phase_ == impl::write_phase::blocked ? impl::write_phase::fin_blocked : impl::write_phase::fin_ready);
     }
     return {};
+}
+
+// Only the prefix newly accepted by QUIC advances this scanner. A packet can
+// straddle frame boundaries or split even a frame header across datagrams.
+std::size_t http3_connection::impl::count_accepted_data(const http3_stream_output& output, std::size_t bytes) noexcept {
+    if (bytes == 0 || (output.stream_id_ & 2U) != 0) {
+        return 0;
+    }
+    auto* stream = find_stream(static_cast<std::int64_t>(output.stream_id_));
+    if (stream == nullptr) {
+        return 0;
+    }
+    std::size_t data_bytes = 0;
+    const auto count_payload = [&data_bytes](std::uint64_t type, std::span<const std::byte> payload, bool) noexcept {
+        if (type == static_cast<std::uint64_t>(http3_frame_type::data)) {
+            data_bytes += payload.size();
+        }
+    };
+    for (std::size_t i = 0; bytes != 0; ++i) {
+        const auto buffer = output.buffers_[i];
+        const auto take = (std::min)(bytes, buffer.size());
+        stream->output_scanner_.scan(buffer.first(take), [](std::uint64_t, std::uint64_t) noexcept {}, count_payload);
+        bytes -= take;
+    }
+    return data_bytes;
 }
 
 http3_transport_status http3_connection::commit_output(http_stream_id stream_id, std::size_t bytes) {

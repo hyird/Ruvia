@@ -330,8 +330,14 @@ public:
     [[nodiscard]] task<tl::expected<void, http_client_failure>> pipe_to(request_stream& output, operation_options operation = {}) &;
 
 private:
-    // The one forwarding chain of both pipe_to() destinations.
-    [[nodiscard]] task<tl::expected<void, http_client_failure>> pipe_to_destination(context& output, ::ruvia::capability_scope& destination, operation_options operation);
+    // Keep the callback's lifetime distinct from the context it wraps.
+    struct pipe_destination final {
+        explicit pipe_destination(stream_context& stream) noexcept;
+        explicit pipe_destination(request_stream& stream) noexcept;
+        stream_context& stream_;
+        ::ruvia::capability_scope& scope_;
+    };
+    [[nodiscard]] task<tl::expected<void, http_client_failure>> pipe_to_destination(pipe_destination destination, operation_options operation);
     [[nodiscard]] ::ruvia::capability_scope& body_scope() &;
     // Invokes parse synchronously on the read lane; it must not retain its input.
     [[nodiscard]] static tl::expected<bool, http_client_failure> try_parse_ready_response_body(detail::http_client_response_state& state, std::size_t max_bytes, const operation_options& operation, detail::http_client_json_parser parse);
@@ -770,8 +776,8 @@ private:
 // builder's value category, so chains on a temporary end in a terminal
 // directly; a named builder is consumed with std::move(builder).send().
 // Terminals: send() yields the response, upload() a streaming request body
-// exchange, upgrade() an HTTP/1.1 Upgrade tunnel. Response bodies are one
-// linear stream, not replayable.
+// exchange, proxy_to() relays both directions, upgrade() an HTTP/1.1 Upgrade
+// tunnel. Response bodies are one linear stream, not replayable.
 class http_client_request final : public detail::http_client_request_builder<http_client_request> {
 public:
     http_client_request(const http_client_request&) = delete;
@@ -801,6 +807,12 @@ public:
     RUVIA_DETAIL_CLIENT_BUILDER_SETTER(http_client_request, redirects, (std::size_t maximum), (maximum))
     [[nodiscard]] task<tl::expected<http_client_response, http_client_failure>> send() &&;
     [[nodiscard]] task<tl::expected<http_client_exchange, http_client_failure>> upload(http_client_upload_config config = {}) &&;
+    // 使用本请求的方法、目标、字段和上传配置；只从 downstream 读取剩余正文，
+    // 不自动复制请求头或请求 Trailer。并发转发最终响应（同 response.pipe_to）。
+    // 共享调用方、请求宿主和下游的取消及最早时限。响应提前结束时停止剩余上传；
+    // 返回前收回读取通道。提交前失败可另选响应，提交后失败中止下游。
+    [[nodiscard]] task<tl::expected<void, http_client_failure>> proxy_to(stream_context& downstream, http_client_upload_config config = {}, operation_options operation = {}) &&;
+    [[nodiscard]] task<tl::expected<void, http_client_failure>> proxy_to(request_stream& downstream, http_client_upload_config config = {}, operation_options operation = {}) &&;
     [[nodiscard]] task<tl::expected<http_client_tunnel_result, http_client_failure>> upgrade(http_client_tunnel_config config = {}) &&;
 
 private:
@@ -811,6 +823,9 @@ private:
     [[nodiscard]] std::shared_ptr<http_client_informational_callback>* informational_slot() noexcept {
         return &informational_callback_;
     }
+    void require_upload(const http_client_upload_config& config) const;
+    [[nodiscard]] task<tl::expected<void, http_client_failure>> proxy_to_destination(http_client_response::pipe_destination downstream, http_client_upload_config config, operation_options operation);
+    static task<tl::expected<void, http_client_failure>> proxy_owned(http_client_request request, http_client_response::pipe_destination downstream, http_client_upload_config config, operation_options operation);
     static task<tl::expected<http_client_exchange, http_client_failure>> upload_owned(http_client_request request, http_client_upload_config config);
     static task<tl::expected<http_client_response, http_client_failure>> follow_redirects(http_client_request request, std::optional<http_client_response> initial_response, std::optional<operation_deadline> initial_deadline);
     std::string method_;

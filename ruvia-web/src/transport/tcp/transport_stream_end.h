@@ -49,11 +49,12 @@ public:
 // close_notify), reset or aborted it, the network gave up on a vanished peer,
 // or this server ended the I/O itself. Cancellation may carry Asio's native
 // operation_aborted code or the generic operation_canceled condition used by
-// the TLS output pump; bad_descriptor is I/O started after our own close
+// the TLS output pump. Multiplexed drivers also report resets, aborts and
+// timeouts in the generic category; bad_descriptor is I/O after our own close
 // (stop, drain, or a timeout). Only this server closes an inbound socket, so
 // these codes cannot come from anything else on the inbound transport.
 [[nodiscard]] inline bool is_inbound_connection_end(const std::error_code& error) noexcept {
-    return is_stream_read_end(error) || error == asio::error::connection_reset || error == asio::error::connection_aborted || error == asio::error::broken_pipe || error == asio::error::operation_aborted || error == std::errc::operation_canceled || error == asio::error::bad_descriptor || error == asio::error::timed_out || error == asio::error::not_connected || error == asio::error::shut_down;
+    return is_stream_read_end(error) || error == asio::error::connection_reset || error == std::errc::connection_reset || error == asio::error::connection_aborted || error == std::errc::connection_aborted || error == asio::error::broken_pipe || error == asio::error::operation_aborted || error == std::errc::operation_canceled || error == asio::error::bad_descriptor || error == asio::error::timed_out || error == std::errc::timed_out || error == asio::error::not_connected || error == asio::error::shut_down;
 }
 
 // The next step of `steps`; throws the operation's timeout, naming

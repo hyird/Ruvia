@@ -31,6 +31,7 @@
 #include "ruvia/http_response.h"
 #include "ruvia/router.h"
 #include "ruvia/stop_token.h"
+#include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
 #include "ruvia/worker_signal.h"
 #include "support/http2_hpack_fixture.h"
@@ -256,15 +257,29 @@ TEST(Ruvia, http2_awaited_file_waits_for_end_stream_and_fails_on_cancel_or_mutat
         [&](ruvia::router& routes) {
         routes.get("/send/:case", [&cancel, &sent, &cancelled, &changed](ruvia::stream_context& c) -> ruvia::task<void> {
             const auto mode = c.request().param("case").value_or("");
+            if (mode == "credit") {
+                auto writer = co_await c.stream().commit();
+                EXPECT_EQ(co_await writer->wait_writable(), 3U);
+                co_await writer->write("abc");
+                EXPECT_EQ(co_await writer->wait_writable(), 1U);
+                const auto progress = c.send_progress();
+                EXPECT_TRUE(progress.state_ == ruvia::response_send_state::sending && progress.body_bytes_ == 3 && progress.first_body_micros_);
+                co_await std::move(*writer).finish();
+                co_return;
+            }
             try {
                 const auto result = co_await c.send_file({.path_ = file_path()}, {}, {.stop_token_ = mode == "stop" ? cancel.token() : ruvia::stop_token{}});
                 EXPECT_TRUE(mode == "ok" && result.status_ == ruvia::http_status::ok && result.body_bytes_ == file_size);
                 sent = true;
             } catch (const std::system_error& e) {
                 EXPECT_TRUE(mode == "stop" && e.code() == std::errc::operation_canceled);
+                const auto progress = c.send_progress();
+                EXPECT_TRUE(progress.state_ == ruvia::response_send_state::failed && progress.expected_body_bytes_ == file_size && progress.body_bytes_ == 0 && !progress.first_body_micros_);
                 cancelled = true;
             } catch (const ruvia::http_protocol_error& e) {
                 EXPECT_TRUE(mode == "change" && e.code() == "file_read_failed");
+                const auto progress = c.send_progress();
+                EXPECT_TRUE(progress.state_ == ruvia::response_send_state::failed && progress.expected_body_bytes_ == file_size && progress.body_bytes_ == 7 && progress.first_body_micros_);
                 changed = true;
             }
         });
@@ -299,12 +314,26 @@ TEST(Ruvia, http2_awaited_file_waits_for_end_stream_and_fails_on_cancel_or_mutat
         EXPECT_TRUE(ok.ended_ && !ok.reset_ && ok.body_ == std::string(file_size, 'f'));
         co_await send_bytes(s, get_headers_frame(5, "/send/change"));
         const auto failed = co_await collect_stream(s, dec, 5, [&](const received_frame&, stream_result&) -> ruvia::task<void> {
-            std::filesystem::resize_file(file_path(), 1);
-            co_await send_window_update(s, 5, std::string_view("\0\0\xff\xff", 4));
-        }, noop);
-        EXPECT_TRUE(failed.status_ == "200" && failed.reset_ && failed.body_.empty());
+            co_await send_window_update(s, 5, std::string_view("\0\0\0\7", 4));
+        }, [&](const received_frame&, stream_result& result) -> ruvia::task<void> {
+            if (result.body_.size() == 7) {
+                std::filesystem::resize_file(file_path(), 1);
+                co_await send_window_update(s, 5, std::string_view("\0\0\xff\xff", 4));
+            }
+        });
+        EXPECT_TRUE(failed.status_ == "200" && failed.reset_ && failed.body_ == "fffffff");
+        co_await send_bytes(s, get_headers_frame(7, "/send/credit"));
+        const auto credit = co_await collect_stream(s, dec, 7, [&](const received_frame&, stream_result&) -> ruvia::task<void> {
+            co_await send_window_update(s, 7, std::string_view("\0\0\0\3", 4));
+        }, [&](const received_frame&, stream_result& result) -> ruvia::task<void> {
+            if (!result.ended_) {
+                co_await send_window_update(s, 7, std::string_view("\0\0\0\1", 4));
+            }
+        });
+        EXPECT_TRUE(credit.ended_ && !credit.reset_ && credit.body_ == "abc");
     });
     EXPECT_TRUE(cancelled && sent && changed);
+    EXPECT_EQ(server.stats().connection_failures_, 0U);
 }
 
 TEST(Ruvia, http2_file_and_buffered_flow_control_mutation_and_empty_validation) {

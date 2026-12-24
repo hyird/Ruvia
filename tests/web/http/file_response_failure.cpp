@@ -23,6 +23,7 @@
 #include "ruvia/blocking_pool_options.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
+#include "ruvia/http_response.h"
 #include "ruvia/http_server.h"
 #include "ruvia/router.h"
 #include "worker_task_fixture.h"
@@ -31,6 +32,9 @@ namespace file_response_failure_test {
 
 using namespace std::chrono_literals;
 constexpr auto write_timeout = 300ms;
+constexpr std::size_t slice_size = 143179;
+constexpr std::size_t slice_offset = 83;
+constexpr std::size_t slice_length = slice_size - slice_offset - 37;
 
 const std::filesystem::path& failure_dir() {
     static const ruvia::test::scoped_temp_directory dir("ruvia-file-response-failure");
@@ -52,6 +56,7 @@ class file_failure_routes final {
     RUVIA_GET("/file-failure/file", file);
     RUVIA_GET("/file-failure/static", static_file);
     RUVIA_GET("/file-failure/changed", changed);
+    RUVIA_GET("/file-failure/slice", slice);
     RUVIA_ROUTES_END
 
     ruvia::task<ruvia::http_response> hold_pool(ruvia::buffered_context& c) {
@@ -71,6 +76,11 @@ class file_failure_routes final {
     }
     ruvia::task<ruvia::http_response> static_file(ruvia::buffered_context& c) {
         co_return co_await c.static_file(*static_files, {.relative_path_ = "asset.txt"});
+    }
+    ruvia::http_response slice(ruvia::buffered_context&) {
+        ruvia::http_response response;
+        response.file_body((failure_dir() / "slice.bin").native(), {.size_ = slice_size, .offset_ = slice_offset, .length_ = slice_length}, ruvia::http_response_file_identity::unchecked());
+        return response;
     }
     ruvia::task<ruvia::http_response> changed(ruvia::buffered_context& c) {
         const auto p = failure_dir() / "changed.bin";
@@ -126,6 +136,24 @@ TEST(Ruvia, file_failures_before_the_head_get_an_error_response_and_stalled_open
 
         const auto ch = get_to_close(ep, "/file-failure/changed");
         EXPECT_TRUE(ch && ch->starts_with("HTTP/1.1 500 ") && ch->find(std::string(64, 'c')) == std::string::npos && reported_failures.load() == 0U);
+
+        // A path-only slice has no framing handle. A premature EOF after a
+        // positive short read must not release a partial first chunk. A later
+        // unaligned multi-chunk read must advance by the actual byte counts.
+        const auto path = failure_dir() / "slice.bin";
+        write_file(path, std::string(slice_offset + 37, 'p'));
+        const auto short_read = get_to_close(ep, "/file-failure/slice");
+        EXPECT_TRUE(short_read && short_read->starts_with("HTTP/1.1 500 ") && short_read->find("file_read_failed") != std::string::npos && short_read->find(std::string(37, 'p')) == std::string::npos && reported_failures.load() == 0U);
+        std::string payload(slice_size, '\0');
+        for (std::size_t i = 0; i < payload.size(); ++i) {
+            payload[i] = static_cast<char>(i % 127);
+        }
+        write_file(path, payload);
+        const auto slice = get_to_close(ep, "/file-failure/slice");
+        ASSERT_TRUE(slice && slice->starts_with("HTTP/1.1 200 "));
+        const auto split = slice->find("\r\n\r\n");
+        ASSERT_NE(split, std::string::npos);
+        EXPECT_TRUE(std::string_view(*slice).substr(split + 4) == std::string_view(payload).substr(slice_offset, slice_length));
 
         asio::io_context holder_io;
         asio::ip::tcp::socket holder(holder_io);

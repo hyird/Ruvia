@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -539,6 +540,11 @@ void http3_session::on_stream_abort(const http3_transport_action_event& event) n
         }
     }
     if (stream != nullptr) {
+        // A peer RESET_STREAM only closes the request half. Stop generating
+        // new response packets before its handler settles local handoffs.
+        if (stream->response_write_pending() && !stream->aborted() && event.origin() == http3_transport_action_origin::peer && event.action() == http3_transport_action::reset_stream) {
+            connection_->reset_send_stream(stream_id, http3_error_code::request_cancelled);
+        }
         stream->mark_aborted();
         if (!stream->dispatched() || stream->handler_done()) {
             reset_stream(stream_id, http3_error_code::request_cancelled);
@@ -860,7 +866,7 @@ task<void> http3_session::flush() {
     bool pending_output_wake = false;
     while (lifecycle_ == lifecycle_type::open) {
         // The codec commits offsets while constructing the packet. Retain
-        // only its stream id across UDP backpressure: a reset may retire the
+        // only values across UDP backpressure: a reset may retire the
         // handler (and its stream) while the socket is blocked.
         http3_quic_output_access::packet_write write{this, [](void* context_value, http_stream_id id) noexcept {
             auto* stream = static_cast<http3_session*>(context_value)->find_stream(id);
@@ -880,15 +886,17 @@ task<void> http3_session::flush() {
             const auto interface_index = static_cast<std::uint32_t>(result.path_.user_data_);
             const auto payload = std::span<const std::byte>(datagram_bytes_.data(), result.written_bytes_);
 #if defined(_WIN32)
-            runtime_control_completion* completion = nullptr;
-            if (auto* stream = write.stream_ ? find_stream(*write.stream_) : nullptr; stream && stream->response_write_pending() && !stream->aborted()) {
-                ++stream->writes_->submitted_;
-                completion = &stream->writes_->completion_;
+            auto* stream = write.stream_ ? find_stream(*write.stream_) : nullptr;
+            std::shared_ptr<http3_datagram_writes> writes;
+            if (stream && stream->response_write_pending() && !stream->aborted()) {
+                writes = stream->writes_;
+                ++writes->submitted_;
             }
-            const auto error = endpoint_.send(destination, payload, source, interface_index, completion);
+            const auto error = endpoint_.send(destination, payload, source, interface_index, std::move(writes), write.data_bytes_);
 #else
             auto error = endpoint_.send(destination, payload, source, interface_index);
             std::optional<connection_scanner::entry::write_scope> write_stall_clock;
+            bool awaiting_handoff = false;
             while (error == asio::error::would_block || error == asio::error::try_again) {
                 if (pending_output_wake) {
                     pending_output_wake = false;
@@ -898,6 +906,8 @@ task<void> http3_session::flush() {
                 // write clock bounds it like a blocked TCP write.
                 if (!write_stall_clock) {
                     write_stall_clock.emplace(scanner_entry_);
+                    const auto* pending = write.stream_ ? find_stream(*write.stream_) : nullptr;
+                    awaiting_handoff = pending && pending->response_write_pending();
                 }
                 if (const auto wait_error = co_await endpoint_.wait_writable()) {
                     // The socket closed: the datagram is lost, as UDP may lose any.
@@ -907,10 +917,23 @@ task<void> http3_session::flush() {
                 if (lifecycle_ != lifecycle_type::open) {
                     co_return;
                 }
+                // A reset can finish an awaited send while UDP is blocked.
+                // Never hand off that stale packet after reporting its total.
+                if (awaiting_handoff) {
+                    const auto* pending = find_stream(*write.stream_);
+                    if (!pending || pending->aborted()) {
+                        error = asio::error::operation_aborted;
+                        break;
+                    }
+                }
                 error = endpoint_.send(destination, payload, source, interface_index);
                 if (!error) {
                     scanner_entry_.note_write_progress();
                 }
+            }
+            auto* stream = write.stream_ && (write.data_bytes_ != 0 || write.fin_ || error) ? find_stream(*write.stream_) : nullptr;
+            if (!error && stream && write.data_bytes_ != 0) {
+                stream->note_response_body_written(write.data_bytes_);
             }
 #endif
             if (!error) {
@@ -918,13 +941,11 @@ task<void> http3_session::flush() {
             }
             // Ordinary UDP losses are left to QUIC recovery. A handler
             // awaiting this response must see a failed local handoff.
-            if (write.stream_ && (write.fin_ || error)) {
-                if (auto* stream = find_stream(*write.stream_); stream && stream->response_write_pending() && !stream->aborted()) {
-                    if (error) {
-                        reset_stream(*write.stream_, http3_error_code::internal_error);
-                    } else {
-                        stream->complete_response_write();
-                    }
+            if ((write.fin_ || error) && stream && stream->response_write_pending() && !stream->aborted()) {
+                if (error) {
+                    reset_stream(*write.stream_, http3_error_code::internal_error);
+                } else {
+                    stream->complete_response_write();
                 }
             }
             pending_output_wake = true;

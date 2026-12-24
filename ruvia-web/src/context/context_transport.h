@@ -9,6 +9,7 @@
 #include <string_view>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/capability_scope.h"
@@ -49,6 +50,8 @@ public:
     using send_type = task<void> (*)(void*, http_response&, http_buffered_response_write_plan);
     using commit_type = task<void> (*)(void*);
     using write_type = task<void> (*)(void*, std::string_view, const shared_bytes*);
+    using writev_type = task<void> (*)(void*, std::span<const outbound_bytes>);
+    using writable_type = task<std::size_t> (*)(void*);
     using end_type = task<void> (*)(void*, detail::http_field_snapshot&&);
     using sleep_type = task<sleep_status> (*)(void*, timeout_duration, const stop_token&);
     using bind_context_type = void (*)(void*, context*);
@@ -56,7 +59,7 @@ public:
     using aborted_type = bool (*)(void*) noexcept;
 
     // `interrupts` is the sink's; it routes stop requests to output operations.
-    response_stream_channel(const worker_ref& worker_value, void* target, operation_abort_source& interrupts, const http_response_tail& tail, const http_server_options& options, const route_table& routes, send_type send, commit_type commit, write_type write, end_type end, sleep_type sleep, bind_context_type bind_context, release_context_type release_context, const response_stream_state& state, aborted_type aborted) noexcept :
+    response_stream_channel(const worker_ref& worker_value, void* target, operation_abort_source& interrupts, const http_response_tail& tail, const http_server_options& options, const route_table& routes, send_type send, commit_type commit, write_type write, writev_type writev, writable_type writable, end_type end, sleep_type sleep, bind_context_type bind_context, release_context_type release_context, const response_stream_state& state, aborted_type aborted) noexcept :
         target_(target),
         interrupts_(interrupts),
         tail_(tail),
@@ -65,6 +68,8 @@ public:
         send_(send),
         commit_(commit),
         write_(write),
+        writev_(writev),
+        writable_(writable),
         end_(end),
         sleep_(sleep),
         bind_context_(bind_context),
@@ -82,6 +87,10 @@ public:
     template <typename writer_type>
     [[nodiscard]] task<std::optional<writer_type>> commit(operation_options operation, function_ref<void()> prepare = {});
     [[nodiscard]] task<void> write(outbound_bytes&& chunk, operation_options operation);
+    [[nodiscard]] task<void> writev(std::vector<outbound_bytes>&& chunks, operation_options operation);
+    [[nodiscard]] task<http_io_buffer> write_reusable(http_io_buffer&& buffer, operation_options operation);
+    [[nodiscard]] task<std::size_t> wait_writable(operation_options operation);
+    [[nodiscard]] response_send_progress send_progress() const noexcept;
     [[nodiscard]] task<sleep_status> sleep(timeout_duration duration, stop_token stop);
     enum class finish_from { head,
         body_or_dispatch };
@@ -114,6 +123,8 @@ private:
     send_type send_;
     commit_type commit_;
     write_type write_;
+    writev_type writev_;
+    writable_type writable_;
     end_type end_;
     sleep_type sleep_;
     bind_context_type bind_context_;

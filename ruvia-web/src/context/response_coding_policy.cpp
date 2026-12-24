@@ -118,7 +118,7 @@ http_response_compression_decision prepare_response_compression(const http_respo
     // A file's bytes are served as the representation their validators and
     // HEAD response describe, whether the transport reads the file or the
     // context already carries them in memory.
-    if (source_value == http_response_compression_source::buffered && response.has_file_representation()) {
+    if (source_value == http_response_compression_source::buffered && (response.has_file_representation() || response.has_sequence_body())) {
         return http_response_compression_decision::fixed_representation;
     }
     if (!plan_http_response_body(request_method, response.status()).status_allows_body()) {

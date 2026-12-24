@@ -50,6 +50,7 @@ template <typename check_live_type, typename submit_head_type>
         if (context_access::output_committed(context_value)) {
             throw std::logic_error("the request's tunnel is already established");
         }
+        state.tracker().begin();
         auto* const interim_output = context_access::interim_output(context_value);
         co_await context_access::prepare_stream_commit(context_value);
         auto response = context_access::streaming_head(context_value);
@@ -63,11 +64,13 @@ template <typename check_live_type, typename submit_head_type>
         }
         apply_alternative_service(response, context_access::services(context_value).alternative_service());
         compression.prepare(request, response);
+        const auto length = declared_content_length(response);
         const auto commit_plan = submit_head(std::move(response));
         if (interim_output != nullptr) {
             interim_output->commit_final();
         }
         state.mark_committed(commit_plan);
+        state.begin_stream(length);
     } catch (...) {
         if (!state.committed()) {
             compression.abort();

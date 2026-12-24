@@ -38,7 +38,7 @@ namespace {
 // Classify the terminal value against the wire plan, independently of the
 // transport. A buffered fallback and a committed head are mutually exclusive.
 [[nodiscard]] response_stream_dispatch_result settle_stream_response(const response_stream_state& state, bool aborted, std::optional<http_response>&& response) {
-    if (aborted) {
+    if (aborted || (state.committed() && state.aborted())) {
         return aborted_stream(state);
     }
     if (response) {

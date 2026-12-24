@@ -175,9 +175,9 @@ using http_framed_response_head_plan_result = tl::expected<http_framed_response_
 // Callers first match the plan to the response they are committing.
 [[nodiscard]] inline http_framed_response_head_plan_result plan_framed_buffered_response_fields(http_response_body_plan body_plan, std::uint64_t content_length, const http_response& response) noexcept {
     // A HEAD response without a materialized representation can describe the
-    // GET representation through an explicit length. A file representation
-    // remains authoritative even when it has zero bytes (RFC 9110 §8.6).
-    if (body_plan.body_suppressed() && body_plan.status_allows_body() && body_plan.explicit_content_length_allowed() && content_length == 0 && !response.has_file_representation() && (response.has_head_metadata_only() || response_has_known_header(response, response_header_content_length))) {
+    // GET representation through an explicit length. File representations and
+    // sequences remain authoritative even at zero bytes (RFC 9110 §8.6).
+    if (body_plan.body_suppressed() && body_plan.status_allows_body() && body_plan.explicit_content_length_allowed() && content_length == 0 && !http_response_body_access::body(response).has_representation() && (response.has_head_metadata_only() || response_has_known_header(response, response_header_content_length))) {
         return http_framed_response_head_plan::preserve_explicit(body_plan, response);
     }
     if (body_plan.auto_content_length_allowed()) {
@@ -256,7 +256,7 @@ struct http_binary_streaming_response_head final {
 // A successful CONNECT opens a tunnel and carries no Content-Length (RFC 9110
 // §9.3.6); any other outcome must take the generic final-response path.
 [[nodiscard]] inline http_framed_response_head_plan_result plan_http_binary_connect_response_head(const http_response& response) noexcept {
-    if (!response.status().is_successful() || response.has_file_representation() || !response.body_bytes().empty() || response_has_known_header(response, binary_connection_fields | response_header_content_length | response_header_transfer_encoding | response_header_trailer)) {
+    if (!response.status().is_successful() || http_response_body_access::body(response).has_representation() || response_has_known_header(response, binary_connection_fields | response_header_content_length | response_header_transfer_encoding | response_header_trailer)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     return http_framed_response_head_plan::omit(plan_http_response_body(http_known_method::connect, response.status()));

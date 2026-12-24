@@ -12,6 +12,7 @@
 #include <system_error>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "context/context_access.h"
 #include "context/http_field_snapshot.h"
@@ -25,6 +26,7 @@
 #include "ruvia/function_ref.h"
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_io_buffer.h"
 #include "ruvia/http_multipart.h"
 #include "ruvia/http_server_sent_events.h"
 #include "ruvia/lane_lease.h"
@@ -123,33 +125,50 @@ void detail::response_stream_channel::require_uncommitted() const {
     }
 }
 
+response_send_progress detail::response_stream_channel::send_progress() const noexcept {
+    auto progress = state_.tracker().snapshot();
+    if (progress.state_ == response_send_state::sending && aborted()) {
+        progress.state_ = response_send_state::failed;
+    }
+    return progress;
+}
+
 task<response_send_result> detail::response_stream_channel::send(send_source source, operation_options operation) {
     return operation_scope_.attach(run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, interrupts_, worker_, std::move(operation), context_, &context_access::reset_interrupted_request, "send response", [this, source = std::move(source)]() mutable -> task<response_send_result> {
         require_uncommitted();
         if (context_access::has_response(*context_)) {
             throw std::logic_error("a complete response is already selected");
         }
-        if (auto* building = std::get_if<task<http_response>>(&source)) {
-            auto built = co_await std::move(*building);
-            source.emplace<http_response>(std::move(built));
+        auto& tracker = state_.tracker();
+        tracker.begin();
+        try {
+            if (auto* building = std::get_if<task<http_response>>(&source)) {
+                const auto opening = tracker.file_io();
+                auto built = co_await std::move(*building);
+                source.emplace<http_response>(std::move(built));
+            }
+            co_await context_access::prepare_stream_commit(*context_);
+            auto& response = std::get<http_response>(source);
+            context_access::apply_stream_policy(*context_, response);
+            const auto& services = context_access::services(*context_);
+            const auto preparation = tail_.prepare(response, options_, worker_);
+            const auto* ready = preparation.ready();
+            const auto prepared = ready != nullptr ? *ready : co_await tail_.finish_prepare(preparation, response, options_, routes_, services);
+            validate_response_stream_status(context_access::request(*context_), response);
+            if (aborted() || services.connection_aborted() || services.io().request_reset() || services.stop_token().stop_requested()) {
+                throw inbound_transport_error(std::make_error_code(std::errc::operation_canceled), "response send interrupted");
+            }
+            if (auto* interim = context_access::interim_output(*context_)) {
+                interim->commit_final();
+            }
+            const auto plan = prepared.write_plan_;
+            tracker.sending(plan.send_body() ? plan.content_length() : 0);
+            co_await send_(target_, response, plan);
+            co_return response_send_result{plan.body_plan().response_status(), tracker.snapshot().body_bytes_};
+        } catch (...) {
+            tracker.finish(false);
+            throw;
         }
-        co_await context_access::prepare_stream_commit(*context_);
-        auto& response = std::get<http_response>(source);
-        context_access::apply_stream_policy(*context_, response);
-        const auto& services = context_access::services(*context_);
-        const auto preparation = tail_.prepare(response, options_, worker_);
-        const auto* ready = preparation.ready();
-        const auto prepared = ready != nullptr ? *ready : co_await tail_.finish_prepare(preparation, response, options_, routes_, services);
-        validate_response_stream_status(context_access::request(*context_), response);
-        if (aborted() || services.connection_aborted() || services.io().request_reset() || services.stop_token().stop_requested()) {
-            throw inbound_transport_error(std::make_error_code(std::errc::operation_canceled), "response send interrupted");
-        }
-        if (auto* interim = context_access::interim_output(*context_)) {
-            interim->commit_final();
-        }
-        const auto plan = prepared.write_plan_;
-        co_await send_(target_, response, plan);
-        co_return response_send_result{plan.body_plan().response_status(), plan.send_body() ? plan.content_length() : 0};
     }));
 }
 
@@ -190,6 +209,26 @@ task<void> detail::response_stream_channel::write(outbound_bytes&& chunk, operat
     }));
 }
 
+task<void> detail::response_stream_channel::writev(std::vector<outbound_bytes>&& chunks, operation_options operation) {
+    return operation_scope_.attach(run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, interrupts_, worker_, std::move(operation), context_, &context_access::reset_interrupted_request, "response stream writev", [this, chunks = std::move(chunks)] {
+        return writev_(target_, chunks);
+    }));
+}
+
+task<http_io_buffer> detail::response_stream_channel::write_reusable(http_io_buffer&& buffer, operation_options operation) {
+    return operation_scope_.attach(run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, interrupts_, worker_, std::move(operation), context_, &context_access::reset_interrupted_request, "response stream write", [this, buffer = std::move(buffer)]() mutable -> task<http_io_buffer> {
+        co_await write_(target_, buffer.view(), nullptr);
+        buffer.clear();
+        co_return std::move(buffer);
+    }));
+}
+
+task<std::size_t> detail::response_stream_channel::wait_writable(operation_options operation) {
+    return operation_scope_.attach(run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, interrupts_, worker_, std::move(operation), context_, &context_access::reset_interrupted_request, "response stream wait writable", [this] {
+        return writable_(target_);
+    }));
+}
+
 task<void> detail::streaming_access::write_borrowed(response_stream_channel& writer, borrowed_text chunk, operation_options operation) {
     return writer.operation_scope_.attach(run_interrupted_write_lane(writer.output_active_, response_stream_lane_in_progress, writer.interrupts_, writer.worker_, std::move(operation), writer.context_, &context_access::reset_interrupted_request, "response stream write", [&writer, chunk] {
         return writer.write_(writer.target_, chunk.view(), nullptr);
@@ -204,6 +243,18 @@ void detail::streaming_access::abort_committed(response_stream_channel& writer) 
 
 task<void> response_stream_writer::write(outbound_bytes chunk, operation_options operation) & {
     return handle_.channel().write(std::move(chunk), std::move(operation));
+}
+
+task<void> response_stream_writer::writev(std::vector<outbound_bytes> chunks, operation_options operation) & {
+    return handle_.channel().writev(std::move(chunks), std::move(operation));
+}
+
+task<http_io_buffer> response_stream_writer::write_reusable(http_io_buffer buffer, operation_options operation) & {
+    return handle_.channel().write_reusable(std::move(buffer), std::move(operation));
+}
+
+task<std::size_t> response_stream_writer::wait_writable(operation_options operation) & {
+    return handle_.channel().wait_writable(std::move(operation));
 }
 
 task<void> response_stream_writer::writeln(outbound_bytes chunk, operation_options operation) & {

@@ -2,12 +2,14 @@
 #include <initializer_list>
 #include <semaphore>
 #include <utility>
+#include <vector>
 
 #include <asio/ip/v6_only.hpp>
 
 #include "request_stream_fixture.h"
 #include "ruvia/connection_info.h"
 #include "ruvia/event_loop_ref.h"
+#include "ruvia/http_io_buffer.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/server_connection.h"
 #include "ruvia/streaming.h"
@@ -678,6 +680,7 @@ ruvia::task<void> run_awaited_sends(asio::io_context& io, const ruvia::event_loo
     write_file(empty, {});
     std::optional<ruvia::response_send_result> sent;
     std::optional<ruvia::task<ruvia::response_send_result>> stale;
+    std::optional<ruvia::response_send_progress> logged;
     bool done = false;
 
     (void)co_await request_stream_test::with_multi_proto_server(
@@ -685,7 +688,54 @@ ruvia::task<void> run_awaited_sends(asio::io_context& io, const ruvia::event_loo
         {.request_stream_ = [&bytes, &dir, &empty, &path, &sent, &stale, &done](ruvia::request_stream& stream) -> ruvia::task<void> {
         const auto target = stream.request().path();
         stream.response_overrides().header("x-send", "final");
-        if (target == "/shared" || target == "/write") {
+        if (target == "/sequence") {
+            ruvia::response_body_sequence body;
+            body.append("prefix:");
+            auto cache = std::make_shared<const std::string>("(" + bytes + ")");
+            body.append(ruvia::shared_bytes(cache, 1, bytes.size()));
+            body.append_file(path.native(), {bytes.size(), 7, 90000}, ruvia::http_response_file_identity::unchecked());
+            body.append(std::string(":"));
+            body.append_file(empty.native(), {}, ruvia::http_response_file_identity::unchecked());
+            body.append_file(path.native(), {bytes.size(), 3, 5}, ruvia::http_response_file_identity::unchecked());
+            body.append("!");
+            auto sending = stream.send(stream.response_body(std::move(body)));
+            cache.reset();
+            sent = co_await std::move(sending);
+        } else if (target == "/invalid-empty") {
+            ruvia::response_body_sequence body;
+            body.append_file(empty.native(), {}, ruvia::http_response_file_identity::unchecked());
+            body.append_file((dir.path() / "absent").native(), {}, ruvia::http_response_file_identity::unchecked());
+            EXPECT_TRUE(co_await throws_as<ruvia::http_protocol_error>(stream.send(stream.response_body(std::move(body)))));
+            const auto failed = stream.send_progress();
+            EXPECT_TRUE(failed.state_ == ruvia::response_send_state::failed && failed.body_bytes_ == 0 && !failed.first_body_micros_);
+            sent = co_await stream.send(stream.text("recovered"));
+        } else if (target == "/batch") {
+            const std::array headers{ruvia::http_header_view{"content-length", "31"}};
+            auto writer = co_await stream.stream({.headers_ = headers}).commit();
+            std::vector<ruvia::outbound_bytes> chunks;
+            auto cache = std::make_shared<const std::string>("[ab]");
+            chunks.emplace_back(ruvia::shared_bytes(cache, 1, 2));
+            chunks.emplace_back();
+            for (int i = 0; i < 20; ++i) {
+                chunks.emplace_back("x");
+            }
+            chunks.emplace_back(std::string("Z"));
+            auto batch = writer->writev(std::move(chunks));
+            cache.reset();
+            co_await std::move(batch);
+            const auto capacity = co_await writer->wait_writable();
+            EXPECT_TRUE(capacity > 0 && capacity <= 8);
+            ruvia::http_io_buffer buffer;
+            buffer.append("discard1234");
+            buffer.consume(7);
+            const auto reserved = buffer.capacity();
+            buffer = co_await writer->write_reusable(std::move(buffer));
+            EXPECT_TRUE(buffer.empty() && buffer.capacity() == reserved);
+            buffer.append("tail");
+            (void)co_await writer->write_reusable(std::move(buffer));
+            EXPECT_EQ(co_await writer->wait_writable(), 0U);
+            co_await std::move(*writer).finish();
+        } else if (target == "/shared" || target == "/write") {
             auto cache = std::make_shared<const std::string>("[" + bytes + bytes + bytes + "]");
             const auto length = cache->size() - 2;
             if (target == "/write") {
@@ -715,18 +765,35 @@ ruvia::task<void> run_awaited_sends(asio::io_context& io, const ruvia::event_loo
             type.clear();
             sent = co_await std::move(sending);
         }
+        const auto progress = stream.send_progress();
+        EXPECT_EQ(progress.state_, ruvia::response_send_state::completed);
+        EXPECT_EQ(progress.first_body_micros_.has_value(), progress.body_bytes_ != 0);
+        if (target == "/write") {
+            EXPECT_FALSE(progress.expected_body_bytes_);
+            EXPECT_EQ(progress.body_bytes_, 3 * bytes.size());
+        } else {
+            const auto length = sent ? sent->body_bytes_ : 31U;
+            EXPECT_TRUE(progress.expected_body_bytes_ == length && progress.body_bytes_ == length);
+        }
         EXPECT_THROW(stream.respond(stream.text("too late")), std::logic_error);
         done = true;
+    },
+            .access_ = [&logged](const ruvia::access_log_record& record) noexcept {
+        logged = record.send_progress();
     }},
         true, 5s, [&](ruvia::http_server&, std::uint16_t, ruvia::http_client& client, const request_stream_test::client_target& tgt) -> ruvia::task<void> {
         SCOPED_TRACE(tgt.label_);
-        const auto receive = [&](ruvia::http_client_response& response, ruvia::http_status_code expected) -> ruvia::task<std::string> {
+        const auto receive = [&](ruvia::http_client_response& response, ruvia::http_status_code expected, bool streamed = false) -> ruvia::task<std::string> {
             auto body = co_await read_response_text(response);
             EXPECT_TRUE(co_await request_stream_test::await_condition(client.worker(), [&] {
-                return done;
+                return done && logged.has_value();
             }));
             EXPECT_TRUE(response.protocol_version() == tgt.version_ && response.status() == expected && response.header("x-send") == "final");
-            EXPECT_TRUE(sent && sent->status_ == expected && sent->body_bytes_ == body.size());
+            EXPECT_TRUE(logged && logged->state_ == ruvia::response_send_state::completed && logged->body_bytes_ == body.size());
+            if (!streamed) {
+                EXPECT_TRUE(sent && sent->status_ == expected && sent->body_bytes_ == body.size());
+            }
+            logged.reset();
             sent.reset();
             done = false;
             co_return body;
@@ -753,12 +820,14 @@ ruvia::task<void> run_awaited_sends(asio::io_context& io, const ruvia::event_loo
         EXPECT_NE((co_await receive(missing, ruvia::http_status::not_found)).find("not_found"), std::string::npos);
         auto shared = unwrap_client(co_await client.executor().get("/shared").send());
         EXPECT_EQ(co_await receive(shared, ruvia::http_status::ok), bytes + bytes + bytes);
+        auto sequence = unwrap_client(co_await client.executor().get("/sequence").send());
+        EXPECT_EQ(co_await receive(sequence, ruvia::http_status::ok), "prefix:" + bytes + bytes.substr(7, 90000) + ":" + bytes.substr(3, 5) + "!");
+        auto invalid = unwrap_client(co_await client.executor().get("/invalid-empty").send());
+        EXPECT_EQ(co_await receive(invalid, ruvia::http_status::ok), "recovered");
+        auto batch = unwrap_client(co_await client.executor().get("/batch").send());
+        EXPECT_EQ(co_await receive(batch, ruvia::http_status::ok, true), "ab" + std::string(20, 'x') + "Z1234tail");
         auto chunks = unwrap_client(co_await client.executor().get("/write").send());
-        EXPECT_EQ(co_await read_response_text(chunks), bytes + bytes + bytes);
-        EXPECT_TRUE(co_await request_stream_test::await_condition(client.worker(), [&] {
-            return done;
-        }));
-        done = false;
+        EXPECT_EQ(co_await receive(chunks, ruvia::http_status::ok, true), bytes + bytes + bytes);
         auto owned = unwrap_client(co_await client.executor().get("/owned").send());
         EXPECT_EQ(co_await receive(owned, ruvia::http_status::created), "still open");
     });

@@ -298,7 +298,7 @@ tl::expected<void, http_connect_udp_error> validate_http_connect_udp_request(con
     return validate_http_connect_udp_request(request.protocol_version(), {.method_ = request.method(), .protocol_ = request.protocol(), .scheme_ = request.scheme(), .authority_ = request.authority().empty() ? detail::http_request_access::known_header(request, detail::http_field_kind::host) : request.authority(), .target_ = path, .headers_ = request.headers()}, target_policy);
 }
 tl::expected<http_response, http_connect_udp_error> prepare_http_connect_udp_response(http_response response, http_protocol_version version) {
-    if (!detail::is_valid_http_protocol_version(version) || version == http_protocol_version::http10 || !response.status().is_successful() || forbids_capsule_protocol(response.status()) || response.has_file_representation() || !response.body_bytes().empty()) {
+    if (!detail::is_valid_http_protocol_version(version) || version == http_protocol_version::http10 || !response.status().is_successful() || forbids_capsule_protocol(response.status()) || detail::http_response_body_access::body(response).has_representation()) {
         return tl::unexpected(http_connect_udp_error::invalid_response);
     }
     // The response's own fields go through the one CONNECT-UDP handshake walk;
@@ -326,7 +326,7 @@ tl::expected<http_response, http_connect_udp_error> prepare_http_connect_udp_res
     return response;
 }
 tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_connect_udp_response_head(const http_response& response) noexcept {
-    if (response.status() != http_status::switching_protocols || response.has_file_representation() || !response.body_bytes().empty() || !validate_http_connect_udp_response(http_protocol_version::http11, response.status(), response.headers()).has_value()) {
+    if (response.status() != http_status::switching_protocols || detail::http_response_body_access::body(response).has_representation() || !validate_http_connect_udp_response(http_protocol_version::http11, response.status(), response.headers()).has_value()) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     return plan_http1_response_stream_head(plan_http_response_body(http_known_method::get, response.status()), http1_request_connection_plan::http11_close(), http1_message_framing::close_delimited());

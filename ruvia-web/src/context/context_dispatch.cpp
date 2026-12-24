@@ -149,7 +149,7 @@ task<dispatch_response> context::dispatch_task(std::string method, std::string t
     }
     // The error handler answers the 406 with any response shape, so the file
     // check covers whichever response is final.
-    if (response.file_body() || response.has_multipart_file_body()) {
+    if (response.has_segmented_body()) {
         throw std::logic_error("dispatch requires a buffered response");
     }
     const auto known_method = request.known_method();

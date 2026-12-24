@@ -15,6 +15,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/capability_scope.h"
+#include "ruvia/context.h"
 #include "ruvia/http_capsule.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_types.h"
@@ -26,10 +27,12 @@
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/outbound_bytes.h"
+#include "ruvia/request_stream.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
+#include "ruvia/task_group.h"
 #include "transport/tcp/transport_stream_end.h"
 
 namespace ruvia::detail {
@@ -206,9 +209,61 @@ struct upload_output_policy final {
         throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP request upload stopped");
     }
 };
-task<void> await_attached_transfer(task<void> transfer) {
-    co_await std::move(transfer);
+// One cold frame per distinct endpoint scope.
+template <typename result_type>
+task<result_type> await_attached_transfer(task<result_type> transfer) {
+    co_return co_await std::move(transfer);
 }
+
+struct proxy_transfer final {
+    explicit proxy_transfer(const worker_ref& worker) :
+        tasks_(worker) {}
+
+    void fail(http_client_failure&& error) {
+        if (!failure_) {
+            failure_.emplace(std::move(error));
+            tasks_.request_stop();
+        }
+    }
+
+    void fail_downstream(const std::system_error& error, const detail::http_client_response_state& state) {
+        // Preserve the server driver's transport exception for disconnects.
+        if (error.code() != std::errc::timed_out && error.code() != std::errc::operation_canceled) {
+            throw;
+        }
+        fail(http_client_failure(error.code(), error.what(), std::nullopt, state.bound_connection_info(), state.flags_.request_written_));
+    }
+
+    task<void> upload(body_reader& input, http_client_request_body_writer& output, detail::http_client_response_state& state, const operation_options& operation) {
+        // A stopped queue can be the protocol's early response signal, or an
+        // independent HTTP/1 write failure with a valid reply still in flight.
+        // In both cases let the response leg decide the exchange's outcome.
+        const auto defer_to_response = [&state](std::error_code code) {
+            return state.upload()->output_.stopped_ && code != std::errc::timed_out;
+        };
+        try {
+            co_await input.pipe_to(output, operation);
+            auto end = co_await output.finish({}, operation);
+            if (!end && !defer_to_response(end.error().code())) {
+                fail(std::move(end.error()));
+            }
+        } catch (const http_client_error& error) {
+            if (!defer_to_response(error.code())) {
+                fail(http_client_failure::from_error(error));
+            }
+        } catch (const std::system_error& error) {
+            if (!tasks_.stop_requested()) {
+                fail_downstream(error, state);
+            }
+        } catch (...) {
+            tasks_.request_stop();
+            throw;
+        }
+    }
+
+    task_group tasks_;
+    std::optional<http_client_failure> failure_;
+};
 
 }  // namespace
 
@@ -281,6 +336,101 @@ task<void> http_client_request_body_writer::relay_body(http_client_response pin,
             bytes.remove_prefix(count);
         }
     }
+}
+
+task<tl::expected<void, http_client_failure>> http_client_request::proxy_to(stream_context& downstream, http_client_upload_config config, operation_options operation) && {
+    return proxy_to_destination(http_client_response::pipe_destination(downstream), config, std::move(operation));
+}
+
+task<tl::expected<void, http_client_failure>> http_client_request::proxy_to(request_stream& downstream, http_client_upload_config config, operation_options operation) && {
+    if (downstream.tunnel_requested()) {
+        throw std::logic_error("a tunnel request cannot be proxied as an HTTP upload");
+    }
+    return proxy_to_destination(http_client_response::pipe_destination(downstream), config, std::move(operation));
+}
+
+task<tl::expected<void, http_client_failure>> http_client_request::proxy_to_destination(http_client_response::pipe_destination downstream, http_client_upload_config config, operation_options operation) {
+    require_upload(config);
+    auto& client_scope = client_.registration_.scope();
+    auto proxy = client_scope.attach(proxy_owned(std::move(*this), downstream, config, std::move(operation)));
+    if (&client_scope == &downstream.scope_) {
+        return proxy;
+    }
+    return downstream.scope_.attach(await_attached_transfer(std::move(proxy)));
+}
+
+task<tl::expected<void, http_client_failure>> http_client_request::proxy_owned(http_client_request request, http_client_response::pipe_destination downstream, http_client_upload_config config, operation_options operation) {
+    const auto deadline = operation_deadline(operation.timeout_).constrained_by(request.client_.options_.timeout_).constrained_by(request.client_.pool_->config().request_timeout_);
+    operation.timeout_ = deadline.timeout();
+    proxy_transfer transfer(downstream.stream_.worker());
+    const linked_operation_options linked(operation, request.client_.options_.stop_token_, request.client_.host_stop_token_, downstream.stream_.stop_token(), transfer.tasks_.token());
+    const auto& options = linked.options();
+    if (options.stop_token_.stop_requested() || deadline.expired()) {
+        const auto reason = options.stop_token_.stop_requested() ? std::errc::operation_canceled : std::errc::timed_out;
+        co_return tl::unexpected(http_client_failure(std::make_error_code(reason), "HTTP proxy could not start", std::nullopt, nullptr, false));
+    }
+
+    auto& input = downstream.stream_.body_stream();
+    request.client_.options_ = options;
+    auto exchange = co_await upload_owned(std::move(request), config);
+    if (!exchange) {
+        co_return tl::unexpected(std::move(exchange.error()));
+    }
+    auto& output = exchange->body();
+    auto& state = *output.state_;
+    std::optional<http_client_response> response;
+    std::exception_ptr failure;
+    try {
+        transfer.tasks_.spawn(transfer.upload(input, output, state, options));
+        auto head = co_await exchange->response(options);
+        if (!head) {
+            transfer.fail(std::move(head.error()));
+        } else {
+            response.emplace(std::move(*head));
+            auto sent = co_await response->pipe_to_destination(downstream, options);
+            if (!sent) {
+                transfer.fail(std::move(sent.error()));
+            }
+        }
+    } catch (...) {
+        failure = std::current_exception();
+        transfer.tasks_.request_stop();
+    }
+
+    // A final head alone is not an instruction to stop uploading. After
+    // response EOF, abandon just the remaining send half. An incomplete
+    // HTTP/1 write can still hold a borrowed input span in the socket.
+    output.abandon();
+    // A bodyless redirect can hand back a different response. Keep both
+    // owners pinned until their drivers signal retirement, including when
+    // a suppressed downstream body leaves unread data at the origin.
+    auto* redirected = response && response->state_ != &state ? response->state_ : nullptr;
+    for (auto* pending : {&state, redirected}) {
+        if (pending == nullptr) {
+            continue;
+        }
+        const bool interrupted_write = pending == &state && !output.complete() && pending->transport() == detail::http_client_response_transport::http1;
+        if (pending->pool_ && (!pending->flags_.complete_ || interrupted_write)) {
+            pending->pool_->abandon_response(*pending);
+        }
+        while (pending->exchange_control()) {
+            co_await pending->head_signal_.wait();
+        }
+    }
+    co_await transfer.tasks_.join();
+    if (failure) {
+        try {
+            std::rethrow_exception(failure);
+        } catch (const http_client_error& error) {
+            transfer.fail(http_client_failure::from_error(error));
+        } catch (const std::system_error& error) {
+            transfer.fail_downstream(error, state);
+        }
+    }
+    if (transfer.failure_) {
+        co_return tl::unexpected(std::move(*transfer.failure_));
+    }
+    co_return tl::expected<void, http_client_failure>{};
 }
 
 http_client_exchange::http_client_exchange(http_client_response response) noexcept :

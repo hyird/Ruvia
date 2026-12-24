@@ -86,6 +86,8 @@ private:
     friend class worker_services_access<context>;
     template <typename host_type>
     friend class request_exchange;
+    template <typename host_type>
+    friend class stream_response_access;
     friend class request_stream;
     friend class upgraded_context;
     friend class context_response_editor;
@@ -238,15 +240,7 @@ class buffered_context final : public context {
         context(storage) {}
 };
 
-class stream_context final : public context {
-public:
-    using request_exchange<context>::send;
-    using request_exchange<context>::send_file;
-    using request_exchange<context>::stream;
-    using request_exchange<context>::stream_sse;
-    using request_exchange<context>::stream_text;
-
-private:
+class stream_context final : public context, public stream_response_access<stream_context> {
     friend class detail::context_request_storage;
     explicit stream_context(detail::context_request_storage& storage) noexcept :
         context(storage) {}

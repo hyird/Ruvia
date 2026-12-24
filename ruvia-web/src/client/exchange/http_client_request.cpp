@@ -808,7 +808,7 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
     }
 }
 
-task<tl::expected<http_client_exchange, http_client_failure>> http_client_request::upload(http_client_upload_config config) && {
+void http_client_request::require_upload(const http_client_upload_config& config) const {
     if (has_body_) {
         throw std::invalid_argument("streamed upload cannot also have a buffered body");
     }
@@ -816,6 +816,10 @@ task<tl::expected<http_client_exchange, http_client_failure>> http_client_reques
     if (config.max_chunk_bytes_ == 0 || config.continue_timeout_.value() <= std::chrono::milliseconds::zero() || (config.expectation_ != http_client_request_expectation::none && config.expectation_ != http_client_request_expectation::continue_)) {
         throw std::invalid_argument("streaming upload requires a bodyless head and valid upload policy");
     }
+}
+
+task<tl::expected<http_client_exchange, http_client_failure>> http_client_request::upload(http_client_upload_config config) && {
+    require_upload(config);
     return client_.registration_.attach(upload_owned(std::move(*this), config));
 }
 

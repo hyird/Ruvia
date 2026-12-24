@@ -255,6 +255,7 @@ public:
         std::uint64_t committed_unacked_{0};
         fin_ready_list::link fin_link_;
         body_output body_;
+        detail::http3_frame_scanner output_scanner_;
         // One section at a time. Completed trailers retain their budget until FIN.
         std::variant<std::monostate, head_section, trailer_section> section_;
         std::size_t building_field_count_{0};
@@ -411,6 +412,7 @@ public:
         }
         return nullptr;
     }
+    [[nodiscard]] std::size_t count_accepted_data(const http3_stream_output& output, std::size_t bytes) noexcept;
     void discard_output_offer(std::int64_t stream_id) noexcept {
         if (output_offer_ && output_offer_->id_ == stream_id) {
             output_offer_.reset();

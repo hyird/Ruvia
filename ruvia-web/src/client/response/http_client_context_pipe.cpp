@@ -319,6 +319,11 @@ task<tl::expected<void, http_client_failure>> http_client_response_state::consum
             streaming_access::abort_committed(output.writer_);
         }
         co_return tl::unexpected(http_client_failure::from_error(error));
+    } catch (...) {
+        if (forwarded_head) {
+            streaming_access::abort_committed(output.writer_);
+        }
+        throw;
     }
 }
 
@@ -335,27 +340,36 @@ task<tl::expected<void, http_client_failure>> http_client_response_body::pipe_to
     return destination.attach(pipe_response_in_destination(http_client_response(&state_value), std::move(source)));
 }
 
+http_client_response::pipe_destination::pipe_destination(stream_context& stream) noexcept :
+    stream_(stream),
+    scope_(detail::context_access::capability_scope(stream)) {}
+
+http_client_response::pipe_destination::pipe_destination(request_stream& stream) noexcept :
+    stream_(stream.context_),
+    scope_(stream.operation_scope_) {}
+
 task<tl::expected<void, http_client_failure>> http_client_response::pipe_to(stream_context& output, operation_options operation) & {
-    return pipe_to_destination(output, detail::context_access::capability_scope(output), std::move(operation));
+    return pipe_to_destination(pipe_destination(output), std::move(operation));
 }
 
 task<tl::expected<void, http_client_failure>> http_client_response::pipe_to(request_stream& output, operation_options operation) & {
-    return pipe_to_destination(output.context_, output.operation_scope_, std::move(operation));
+    return pipe_to_destination(pipe_destination(output), std::move(operation));
 }
 
-task<tl::expected<void, http_client_failure>> http_client_response::pipe_to_destination(context& output, ::ruvia::capability_scope& destination, operation_options operation) {
+task<tl::expected<void, http_client_failure>> http_client_response::pipe_to_destination(pipe_destination destination, operation_options operation) {
     if (state_ == nullptr) {
         throw std::logic_error("response owner has moved");
     }
     state_->require_owner_worker("HTTP response requires its owner worker");
-    if (!state_->body_operation_scope_.active() || !destination.active()) {
+    if (!state_->body_operation_scope_.active() || !destination.scope_.active()) {
         throw std::logic_error("HTTP response pipe_to scope is closed");
     }
+    auto& output = destination.stream_;
     detail::http_client_response_output target{
         output.stage_stream_head({}), detail::http_client_forwarded_response{output, output.request().known_method(), output.request().protocol_version()}
     };
     auto source = state_->body_operation_scope_.attach(state_->consume_body<void>(std::move(operation), target));
-    return destination.attach(pipe_response_in_destination(http_client_response(state_), std::move(source)));
+    return destination.scope_.attach(pipe_response_in_destination(http_client_response(state_), std::move(source)));
 }
 
 }  // namespace ruvia

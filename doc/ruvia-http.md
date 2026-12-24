@@ -3167,6 +3167,8 @@ public:
     [[nodiscard]] std::optional<http_response_file_view> file_body() const& noexcept RUVIA_LIFETIMEBOUND;
     [[nodiscard]] std::optional<http_response_file_view> file_body() const&& = delete;
     [[nodiscard]] bool has_multipart_file_body() const noexcept;
+    [[nodiscard]] bool has_sequence_body() const noexcept;
+    [[nodiscard]] bool has_segmented_body() const noexcept;
     [[nodiscard]] bool has_file_representation() const noexcept;
     void mark_head_metadata_only() noexcept;
     [[nodiscard]] bool has_head_metadata_only() const noexcept;
@@ -3184,6 +3186,8 @@ public:
     void body(string_type&& value) noexcept;
     template <std::same_as<outbound_bytes> payload_type>
     void body(payload_type&& value) noexcept;
+    template <std::same_as<response_body_sequence> sequence_type>
+    void body(sequence_type&& value) noexcept;
     void body(shared_bytes value) noexcept;
     void static_body(static_text value) noexcept;
     void static_body(static_bytes value) noexcept;
@@ -3224,18 +3228,20 @@ public:
 
 | 成员 | 语义 |
 | --- | --- |
-| `body()` / `body_bytes()` | 字节正文（复制、独占、共享、静态借用或 `file_representation_body`）的文本视图（`std::string_view`）或字节视图（`std::span<const std::byte>`，同一存储）；文件、multipart 文件与空正文返回空视图。 |
+| `body()` / `body_bytes()` | 连续字节正文的文本视图（`std::string_view`）或字节视图（`std::span<const std::byte>`，同一存储）；分段正文和空正文返回空视图。 |
 | `shared_body() const&` | 借用共享字节正文（包含共享的 `file_representation_body` 及零长度共享区间）；其他正文返回 `nullptr`。复制 `*response.shared_body()` 可独立保活，指针本身不延长寿命。 |
 | `file_body() const&` | 文件正文或 multipart 文件正文时返回 [`http_response_file_view`](#api-http-response-body-h)（multipart 时描述整个文件 `[0, size)`），否则 `std::nullopt`。 |
 | `has_multipart_file_body()` | 正文为 `multipart_file_body()` 设置的 `multipart/byteranges` 文件正文时为 `true`。 |
-| `has_file_representation()` | 正文来自 `file_body()`、`multipart_file_body()` 或 `file_representation_body()` 时为 `true`：这些字节是文件的表示，发送方原样传送（例如不再做动态内容编码）。 |
+| `has_sequence_body()` | 显式设置了 [`response_body_sequence`](#api-response-body-sequence)，即使只有一段或没有片段也为 `true`。 |
+| `has_segmented_body()` | 单文件、multipart 文件或显式序列，均须按 `body_segment()` 遍历。 |
+| `has_file_representation()` | 单文件、multipart 文件、`file_representation_body()` 或至少含一个文件片段的序列。Web 对文件表示和所有显式序列均不做动态内容编码。 |
 | `has_head_metadata_only()` | 当前正文由 `mark_head_metadata_only()` 设置时为 `true`。 |
 | `body_segment_count()` | 表示的存储片段数，不等于待发送字节数：空字节正文为 `0`；字节正文为 `1`；文件正文即使长度为零也为 `1`（保留路径、描述符与 identity）；multipart 文件正文为计划中的文件区间与边界元数据片段总数。 |
 | `body_segment(index) const&` | 返回第 `index` 个片段的 `http_response_body_segment_view`（字节片段由 `bytes()` 读取，文件片段由 `is_file()` / `file()` 读取）；越界抛 `std::out_of_range`。 |
 
 长度为零的文件片段仍然存在，调用方必须完成适用的文件校验（打开、identity 验证），不能因写计划 `send_body() == false` 就丢弃它；`send_body()` 只表示方法/状态允许且正文长度非零时需要传送 payload（见 [`http_buffered_response_write_plan`](#api-http-response-body-h)）。
 
-`take_body_bytes() &&` 以 `outbound_bytes` 移出独占或共享正文（O(1)），静态正文则复制。`take_body() &&` 返回 `std::string`，仅独占字符串可直接移出，其他字节表示需复制。两者成功后清空正文、保留状态码及首部；分配失败时响应不变。文件和 multipart 文件计划须由驱动读取，调用任一提取入口均抛 `std::logic_error`，不改变响应。
+`take_body_bytes() &&` 以 `outbound_bytes` 移出独占或共享正文（O(1)），静态正文则复制。`take_body() &&` 返回 `std::string`，仅独占字符串可直接移出，其他字节表示需复制。两者成功后清空正文、保留状态码及首部；分配失败时响应不变。分段正文（包括纯内存序列）调用任一提取入口均抛 `std::logic_error`，不改变响应。
 
 正文设置（每次设置都替换整个正文：先发布完整的新表示，再释放旧正文资源；释放回调中重入替换的结果保留。重新设置正文会清除 HEAD 元数据标记）：
 
@@ -3243,6 +3249,7 @@ public:
 | --- | --- |
 | `body(std::string_view)` / `body(bytes_type&&)` | 复制文本或任意可转 `byte_view` 的字节切片（含 `std::vector<std::byte>`、`byte_view`）；空输入得到空正文（无 segment）。分配失败抛分配异常且正文不变。 |
 | `body(std::string&&) noexcept` / `body(outbound_bytes&&) noexcept` | 直接接管非 `const` 右值的独占或共享缓冲，不转换为字符串，也不标记为文件表示。 |
+| `body(response_body_sequence&&) noexcept` | 移入定长组合正文，不拼接。序列的总长度用于分帧和 HEAD 元数据。 |
 | `body(shared_bytes) noexcept` | 共享不可变区间，不复制正文，按普通非文件字节处理。可直接传入 `std::shared_ptr<const std::string>` 或 `std::shared_ptr<const std::vector<std::byte>>`；构造 `shared_bytes` 时所有者无效会抛 `std::invalid_argument`，原响应不变。 |
 | `static_body(static_text) noexcept` / `static_body(static_bytes) noexcept` | 零拷贝借用经编译期检查的[静态文本或字节](#api-borrowed-text-h)；空输入得到空正文。 |
 | `file_representation_body(std::string&&) noexcept` | 接管从文件读取的字节（整个文件、一个字节范围或 multipart byteranges 负载）。与 `body()` 的设置重载不同，即使为空也保持文件表示（`has_file_representation() == true`）。 |
@@ -3522,6 +3529,7 @@ public:
 
     [[nodiscard]] constexpr bool is_file() const noexcept;
     [[nodiscard]] constexpr std::string_view bytes() const noexcept;
+    [[nodiscard]] constexpr const shared_bytes* shared() const noexcept;
     [[nodiscard]] constexpr const http_response_file_view* file() const& noexcept RUVIA_LIFETIMEBOUND;
     const http_response_file_view* file() const&& = delete;
 };
@@ -3529,7 +3537,20 @@ public:
 
 `http_response_file_view` 是响应文件的只读描述：路径与已打开文件均借用，有效期等于取得它的响应正文的生命周期。`native_path_c_str()` 为 NUL 结尾原生路径；`native_path()` 返回原生路径视图（`http_native_path_view`）；`size()` 为文件总长，`[offset(), offset() + length())` 为待发送区间；`identity()` 为运行时 identity；`opened_file()` 为分帧时的描述符，未占用时为 `nullptr`，此时传输层须自行打开 `native_path_c_str()` 并校验 `identity()`。构造时传入未占用的描述符等同于 `nullptr`。
 
-`http_response_body_segment_view` 是一个正文片段的借用视图（由 `http_response::body_segment()` 返回），内部以 `std::variant<std::string_view, http_response_file_view>` 互斥保存字节片段或文件片段：文件片段时 `is_file() == true`、`file()` 返回指向 `http_response_file_view` 的非空指针、`bytes()` 为空；字节片段时 `is_file() == false`、`file() == nullptr`、`bytes()` 返回片段字节。其中的字节与路径仅在所属 `http_response` 存活且未被修改期间有效。
+`http_response_body_segment_view` 借用序列或响应中的片段。文件片段的 `is_file()` 为 `true`，`file()` 指向视图内的文件描述，`bytes()` 为空。字节片段的 `file()` 为空，`bytes()` 返回该段字节。仅共享字节片段的 `shared()` 非空；复制 `*segment.shared()` 可独立保活。追加片段、移动、替换或销毁所有者后须重新取视图。
+
+<a id="api-response-body-sequence"></a>
+
+**`class response_body_sequence final`**：固定长度、按追加顺序发送的正文。默认构造为空，不可复制；移动构造和赋值为 `noexcept`，移后为空且可重用。
+
+| 成员 | 语义 |
+| --- | --- |
+| `void append(outbound_bytes bytes)` | 复制借用输入、接管独占右值或共用不可变区间。忽略空字节段。 |
+| `void append_file(http_native_path_string file, http_file_slice slice, http_response_file_identity identity, http_response_file_descriptor opened = {})` | 与 `file_body()` 一样接管原生路径、区间、快照和可选描述符。零长度区间仍保留。路径为空、含 NUL 或区间越界抛 `std::invalid_argument`。 |
+| `std::uint64_t size() const noexcept` / `std::size_t segment_count() const noexcept` | 正文总字节数 / 片段数。不包括协议分帧。 |
+| `http_response_body_segment_view segment(std::size_t index) const&` | 从零开始，越界抛 `std::out_of_range`；删除 `const&&`。 |
+
+追加导致总长度超出 `std::uint64_t` 抛 `std::length_error`；追加失败不改变已有片段。序列不自动插入分隔符、不生成 Range 元数据，不能用作升级或隧道握手正文。文件打开及校验由驱动完成，见 [Web 发送接口](ruvia-web.md#api-response-send-h)。
 
 #### 6.3.5 正文计划与缓冲写计划
 

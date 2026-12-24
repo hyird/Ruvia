@@ -64,14 +64,14 @@ public:
     // Publish a header-only transaction staged from headers().clone() without
     // allocation. The staged block is left empty and independent.
     void commit_headers(http_response_headers&& staged) noexcept;
-    // Borrowed byte representation; file and empty bodies return an empty view.
+    // Borrowed contiguous representation; segmented and empty bodies return an empty view.
     [[nodiscard]] std::string_view body() const& noexcept RUVIA_LIFETIMEBOUND;
     std::string_view body() const&& = delete;
     [[nodiscard]] std::span<const std::byte> body_bytes() const& noexcept RUVIA_LIFETIMEBOUND {
         return std::as_bytes(std::span<const char>(body()));
     }
     [[nodiscard]] std::span<const std::byte> body_bytes() const&& = delete;
-    // Both extractions empty the body on success. File plans require a driver
+    // Both extractions empty the body on success. Segmented bodies require a driver
     // and throw without changing the response.
     // Transfers an owned string; copies other byte representations.
     [[nodiscard]] std::string take_body() &&;
@@ -83,8 +83,12 @@ public:
     [[nodiscard]] std::optional<http_response_file_view> file_body() const& noexcept RUVIA_LIFETIMEBOUND;
     [[nodiscard]] std::optional<http_response_file_view> file_body() const&& = delete;
     [[nodiscard]] bool has_multipart_file_body() const noexcept;
-    // True for file_body(), multipart_file_body() and file_representation_body() bodies:
-    // the bytes are a file's representation, which a sender transmits as is.
+    [[nodiscard]] bool has_sequence_body() const noexcept;
+    // A file, multipart file or explicit sequence requires segment traversal
+    // rather than body(), including when its representation length is zero.
+    [[nodiscard]] bool has_segmented_body() const noexcept;
+    // True for file bodies, bytes marked as a file representation, and
+    // sequences containing at least one file slice.
     [[nodiscard]] bool has_file_representation() const noexcept;
     // Replaces the body with an empty head-metadata-only body describing a
     // HEAD representation, preserving headers and releasing previous body
@@ -95,7 +99,8 @@ public:
     [[nodiscard]] bool has_head_metadata_only() const noexcept;
     // File segments retain their path and identity even when their length is
     // zero. Empty byte bodies have no segments; multipart bodies retain their
-    // planned sequence of file ranges and boundary bytes.
+    // planned sequence of file ranges and boundary bytes. An index outside
+    // [0, body_segment_count()) throws std::out_of_range.
     [[nodiscard]] std::size_t body_segment_count() const noexcept;
     [[nodiscard]] http_response_body_segment_view body_segment(std::size_t index) const& RUVIA_LIFETIMEBOUND;
     http_response_body_segment_view body_segment(std::size_t index) const&& = delete;
@@ -114,6 +119,11 @@ public:
     template <std::same_as<outbound_bytes> payload_type>
     void body(payload_type&& value) noexcept {
         body_.set_owned(std::move(value));
+    }
+    // Transfer a complete fixed-length sequence without flattening it.
+    template <std::same_as<response_body_sequence> sequence_type>
+    void body(sequence_type&& value) noexcept {
+        body_.replace(std::move(value));
     }
     // Keep immutable cache bytes alive without marking a file representation.
     void body(shared_bytes value) noexcept {

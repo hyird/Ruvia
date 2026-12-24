@@ -13,6 +13,7 @@
 #include <variant>
 #include <vector>
 
+#include "context/response_send_tracker.h"
 #include "file/response_file.h"
 #include "routing/route_table.h"
 #include "ruvia/function_ref.h"
@@ -177,6 +178,33 @@ private:
 // always re-check their own readiness after a wake.
 class multiplexed_stream_signal final {
 public:
+    // The stream can survive dispatch (QUIC ACKs and late resets). Transport
+    // completions must not keep a pointer into the retired request frame.
+    class observation_scope final {
+    public:
+        observation_scope(multiplexed_stream_signal& signal, response_send_tracker& tracker) noexcept :
+            signal_(signal) {
+            signal_.tracker_ = &tracker;
+        }
+        observation_scope(const observation_scope&) = delete;
+        observation_scope& operator=(const observation_scope&) = delete;
+        ~observation_scope() {
+            signal_.tracker_ = nullptr;
+        }
+
+    private:
+        multiplexed_stream_signal& signal_;
+    };
+
+    [[nodiscard]] response_send_tracker& tracker() const noexcept {
+        return *tracker_;
+    }
+    void note_response_body_written(std::size_t bytes) noexcept {
+        if (tracker_) {
+            tracker_->written(bytes);
+        }
+    }
+
     class output_wait_guard final {
     public:
         explicit output_wait_guard(multiplexed_stream_signal& signal) noexcept;
@@ -186,6 +214,7 @@ public:
 
     private:
         multiplexed_stream_signal& signal_;
+        response_send_tracker::interval elapsed_;
     };
 
     // Spans one write operation (one DATA or datagram submission call) across
@@ -256,6 +285,7 @@ public:
 private:
     worker_signal signal_;
     multiplexed_session_termination& termination_;
+    response_send_tracker* tracker_{};
     std::optional<stop_source> stop_source_;
     std::optional<stop_token> combined_token_;
     bool stopped_{false};
@@ -402,6 +432,12 @@ public:
     }
     const std::optional<http_request_body_failure>& body_failure() const&& = delete;
 
+    void note_response_body_written(std::size_t bytes) noexcept {
+        if (signal_) {
+            signal_->note_response_body_written(bytes);
+        }
+    }
+
     void mark_response_committed() noexcept {
         response_committed_ = true;
     }
@@ -546,7 +582,7 @@ public:
     // Admission and its return obligation travel as one move-only value.
     [[nodiscard]] task<std::optional<slot>> acquire(multiplexed_stream_signal& signal);
 
-    [[nodiscard]] task<std::optional<multiplexed_buffered_response_write_result>> open_file_body(std::optional<response_file_source>& source, const http_response& response, const response_file_io& file_io, multiplexed_stream_signal& signal);
+    [[nodiscard]] task<std::optional<multiplexed_buffered_response_write_result>> open_file_body(std::optional<response_file_source>& source, const http_response& response, bool send_body, const response_file_io& file_io, multiplexed_stream_signal& signal);
 
 private:
     struct waiter;

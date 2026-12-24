@@ -271,35 +271,43 @@ context_response_editor request_exchange<host_type>::response_overrides() & noex
 }
 
 template <typename host_type>
-task<response_send_result> request_exchange<host_type>::send(http_response&& response, operation_options operation) & {
-    return exchange().stage_stream_head({}).send(std::move(response), std::move(operation));
+response_send_progress stream_response_access<host_type>::send_progress() const noexcept {
+    const auto* channel = static_cast<const host_type&>(*this).exchange_context().response_output().response_stream();
+    return channel ? channel->send_progress() : response_send_progress{};
 }
 
 template <typename host_type>
-task<response_send_result> request_exchange<host_type>::send_file(file_response_options options, response_options head, operation_options operation) & {
-    auto& context_value = exchange();
+task<response_send_result> stream_response_access<host_type>::send(http_response&& response, operation_options operation) & {
+    auto& context_value = static_cast<host_type&>(*this).exchange_context();
+    return context_value.stage_stream_head({}).send(std::move(response), std::move(operation));
+}
+
+template <typename host_type>
+task<response_send_result> stream_response_access<host_type>::send_file(file_response_options options, response_options head, operation_options operation) & {
+    auto& context_value = static_cast<host_type&>(*this).exchange_context();
     return context_value.stage_stream_head({}).send(detail::context_access::file(context_value, options, head), std::move(operation));
 }
 
 template <typename host_type>
-response_stream_head request_exchange<host_type>::stream(response_options head) & {
-    return response_stream_head(exchange().stage_stream_head(head));
+response_stream_head stream_response_access<host_type>::stream(response_options head) & {
+    auto& context_value = static_cast<host_type&>(*this).exchange_context();
+    return response_stream_head(context_value.stage_stream_head(head));
 }
 
 template <typename host_type>
-response_stream_head request_exchange<host_type>::stream_text(response_options head) & {
-    auto& context_value = exchange();
+response_stream_head stream_response_access<host_type>::stream_text(response_options head) & {
+    auto& context_value = static_cast<host_type&>(*this).exchange_context();
     auto& channel = context_value.stage_stream_head(head);
     detail::http_response_header_batch_access::set_plain_text(context_value.response_state().stream_head());
     return response_stream_head(channel);
 }
 
 template <typename host_type>
-sse_head request_exchange<host_type>::stream_sse(response_options head) & {
+sse_head stream_response_access<host_type>::stream_sse(response_options head) & {
     if (detail::response_options_carry_header(head, "Content-Type")) {
         throw std::invalid_argument("stream_sse() owns the Content-Type field");
     }
-    auto& context_value = exchange();
+    auto& context_value = static_cast<host_type&>(*this).exchange_context();
     auto& channel = context_value.stage_stream_head(head);
     auto& staged = context_value.response_state().stream_head();
     staged.header("Content-Type", sse_media_type);
@@ -712,5 +720,7 @@ multipart_reader request_exchange<host_type>::multipart_stream() & {
 
 template class request_exchange<context>;
 template class request_exchange<request_stream>;
+template class stream_response_access<stream_context>;
+template class stream_response_access<request_stream>;
 
 }  // namespace ruvia

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <coroutine>
 #include <cstddef>
@@ -18,6 +19,7 @@
 #include <asio/cancellation_signal.hpp>
 
 #include "context/http_request_admission.h"
+#include "context/response_send_tracker.h"
 #include "context/response_stream_state.h"
 #include "file/response_file.h"
 #include "host/worker_io_completion.h"
@@ -167,9 +169,13 @@ struct body_pipeline_handover final {
 template <std::size_t buffer_count>
 class server_byte_stream_gather_write final {
 public:
-    server_byte_stream_gather_write(server_byte_stream& stream, std::array<asio::const_buffer, buffer_count> buffers) noexcept :
+    server_byte_stream_gather_write(server_byte_stream& stream, std::array<asio::const_buffer, buffer_count> buffers, response_send_tracker& tracker, std::size_t prefix, std::size_t body_bytes, std::size_t count = buffer_count) noexcept :
         stream_(stream),
-        buffers_(buffers) {}
+        buffers_(buffers),
+        count_(count),
+        tracker_(tracker),
+        prefix_(prefix),
+        body_bytes_(body_bytes) {}
 
     server_byte_stream_gather_write(const server_byte_stream_gather_write&) = delete;
     server_byte_stream_gather_write& operator=(const server_byte_stream_gather_write&) = delete;
@@ -184,31 +190,53 @@ public:
         if constexpr (buffer_count == 1) {
             return try_plain_tcp_sync_write(stream_.plain(), buffers_[0], buffers_[0].size(), 0, written_.error_, written_.bytes_);
         } else {
-            return try_plain_tcp_sync_write(stream_.plain(), buffers_, asio::buffer_size(buffers_), 0, written_.error_, written_.bytes_);
+            const auto buffers = std::span(buffers_).first(count_);
+            return try_plain_tcp_sync_write(stream_.plain(), buffers, asio::buffer_size(buffers), 0, written_.error_, written_.bytes_);
         }
     }
 
     [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
-        started_async_ = true;
+        report(written_.bytes_);
+        waiting_.emplace(tracker_.backpressure());
         return state_.start_and_suspend(continuation, [this](duplex_io_completion completion) {
-            stream_.async_write_after(buffers_, written_.bytes_, completion);
+            stream_.async_write_after(std::span(buffers_).first(count_), written_.bytes_, completion, *this);
         });
     }
 
+    // Asio's completion condition sees intermediate writes, but need not
+    // run on the last one. Always reconcile the final (possibly short) prefix.
+    void operator()(std::size_t bytes) noexcept {
+        report(written_.bytes_ + bytes);
+    }
+
     [[nodiscard]] connection_write_outcome await_resume() {
-        if (started_async_) {
+        if (waiting_) {
             const auto completion = state_.take_value();
             written_.error_ = completion.code();
             written_.bytes_ += completion.value();
         }
+        report(written_.bytes_);
         return written_;
     }
 
 private:
+    void report(std::size_t bytes) noexcept {
+        if (bytes > prefix_) {
+            const auto sent = (std::min)(bytes - prefix_, body_bytes_);
+            tracker_.written(sent - reported_);
+            reported_ = sent;
+        }
+    }
+
     server_byte_stream& stream_;
     std::array<asio::const_buffer, buffer_count> buffers_;
+    std::size_t count_;
+    response_send_tracker& tracker_;
+    std::size_t prefix_;
+    std::size_t body_bytes_;
+    std::size_t reported_{};
     connection_write_outcome written_;
-    bool started_async_{false};
+    std::optional<response_send_tracker::interval> waiting_;
     worker_io_completion state_;
 };
 
@@ -379,7 +407,7 @@ struct http1_route_dispatch final {
     server_byte_stream& stream_;
     connection_scanner::entry& scanner_entry_;
     const http1_server_request_parser& parsed_;
-    const http_response_tail& tail_;
+    http_response_tail& tail_;
     const route_table& routes_;
     context_services base_route_services_;
     const http_server_options& options_;
@@ -600,7 +628,7 @@ struct http1_response_write_start final {
 class http1_file_response_body final {
 public:
     // `response` is borrowed until finish() completes.
-    http1_file_response_body(const http_response& response, const response_file_io& file_io, bool is_tls);
+    http1_file_response_body(const http_response& response, const response_file_io& file_io, bool is_tls, response_send_tracker& tracker);
 
     http1_file_response_body(const http1_file_response_body&) = delete;
     http1_file_response_body& operator=(const http1_file_response_body&) = delete;
@@ -620,6 +648,8 @@ private:
 #endif
 
     response_file_source source_;
+    response_send_tracker& tracker_;
+    bool has_file_;
     response_body_chunk first_{response_body_chunk::end()};
 #if defined(_WIN32)
     std::optional<http_response_file_view> transmit_file_;
@@ -716,9 +746,9 @@ private:
 // slow reader and not the time a handler spends waiting for its next event.
 class response_stream_sink final {
 public:
-    response_stream_sink(server_byte_stream& stream, worker_codecs& codecs, http_response_head_buffer& head, connection_scanner::entry& scanner_entry, const worker_ref& worker_value, const http_cors_policy* cors, http1_response_stream_plan plan, http1_response_stream_plan consumed_plan, stream_body_reader& request_body, http_response_coding_selection response_coding, const compression_config* compression, stop_source& request_stop, bool request_pipelined) noexcept;
+    response_stream_sink(server_byte_stream& stream, worker_codecs& codecs, http_response_head_buffer& head, connection_scanner::entry& scanner_entry, const worker_ref& worker_value, const http_cors_policy* cors, http1_response_stream_plan plan, http1_response_stream_plan consumed_plan, stream_body_reader& request_body, http_response_coding_selection response_coding, const compression_config* compression, stop_source& request_stop, bool request_pipelined, response_send_tracker& tracker) noexcept;
 
-    response_stream_sink(server_byte_stream&, worker_codecs&, http_response_head_buffer&, connection_scanner::entry&, worker_ref&&, const http_cors_policy*, http1_response_stream_plan, http1_response_stream_plan, stream_body_reader&, http_response_coding_selection, const compression_config*, stop_source&, bool) = delete;
+    response_stream_sink(server_byte_stream&, worker_codecs&, http_response_head_buffer&, connection_scanner::entry&, worker_ref&&, const http_cors_policy*, http1_response_stream_plan, http1_response_stream_plan, stream_body_reader&, http_response_coding_selection, const compression_config*, stop_source&, bool, response_send_tracker&) = delete;
 
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND {
         return worker_;
@@ -778,6 +808,8 @@ public:
 
     [[nodiscard]] task<void> commit();
     [[nodiscard]] task<void> send_response(http_response& response, http_buffered_response_write_plan plan);
+    [[nodiscard]] task<void> writev(std::span<const outbound_bytes> chunks);
+    [[nodiscard]] task<std::size_t> wait_writable();
 
     template <typename sink>
     friend task<void> response_stream_write_thunk(void*, std::string_view, const shared_bytes*);
@@ -797,7 +829,9 @@ private:
     void bind_context(context* context_value);
     void release_context() noexcept;
     template <std::size_t buffer_count>
-    [[nodiscard]] server_byte_stream_gather_write<buffer_count> write_to_stream(std::array<asio::const_buffer, buffer_count> buffers);
+    [[nodiscard]] server_byte_stream_gather_write<buffer_count> write_to_stream(std::array<asio::const_buffer, buffer_count> buffers, std::size_t prefix = 0, std::size_t body_bytes = 0);
+    template <std::size_t buffer_count>
+    task<void> write_frame(std::array<asio::const_buffer, buffer_count> buffers, std::size_t size, bool coalesce);
     void coalesce_tls_frame(std::array<asio::const_buffer, 3>& buffers, std::string_view first, std::string_view second, std::string_view third) noexcept;
     static void arm_peer_monitor_on_body_completion(void* target);
     task<void> commit_head(http_response_trailer_intent trailer_intent);
@@ -819,10 +853,7 @@ private:
     const http_cors_policy* cors_;
     http1_response_stream_plan plan_;
     http1_response_stream_plan consumed_plan_;
-    // The committed head's framing, and the bytes its Content-Length still
-    // admits when that length delimits the stream.
     http1_framing_kind framing_{http1_framing_kind::chunked};
-    std::uint64_t remaining_content_length_{0};
     stream_body_reader& request_body_;
     http1_request_connection_plan connection_plan_;
     http_streaming_response_compression compression_;

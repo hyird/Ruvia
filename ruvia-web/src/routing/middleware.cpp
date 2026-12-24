@@ -341,7 +341,7 @@ namespace {
 
 task<http_response> mark_explicit_head_route_response(task<http_response> operation) {
     auto response = co_await std::move(operation);
-    if (!response.has_file_representation() && response.body().empty() && !response.status().is_redirection() && !response.status().is_error()) {
+    if (!response.has_file_representation() && !response.has_sequence_body() && response.body().empty() && !response.status().is_redirection() && !response.status().is_error()) {
         response.mark_head_metadata_only();
     }
     co_return response;

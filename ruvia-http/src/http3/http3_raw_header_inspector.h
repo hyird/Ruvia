@@ -21,11 +21,11 @@
 namespace ruvia::detail {
 
 // Reads HTTP/3 frame headers (RFC 9114 §7.1) and optional frame/QPACK-encoder
-// payload slices off one received stream without buffering: a varint split
+// payload slices off one stream without buffering: a varint split
 // across inputs is accumulated in place. Unidirectional streams other than
 // control (0x00, when observed) and QPACK encoder (0x02) are ignored after
 // their stream type.
-class http3_received_frame_scanner final {
+class http3_frame_scanner final {
 public:
     enum class mode : std::uint8_t {
         bidirectional,
@@ -36,7 +36,7 @@ public:
 
     static constexpr std::uint64_t qpack_encoder_payload_type = (~std::uint64_t{0});
 
-    explicit http3_received_frame_scanner(mode scan_mode = mode::bidirectional) noexcept :
+    explicit http3_frame_scanner(mode scan_mode = mode::bidirectional) noexcept :
         phase_(scan_mode == mode::bidirectional ? phase::frame_type : (scan_mode == mode::ignored ? phase::ignored : phase::stream_type)),
         observe_control_(scan_mode == mode::unidirectional_observe_control) {}
 
@@ -163,7 +163,7 @@ public:
     [[nodiscard]] rejection_report consume_rejection(std::int64_t stream_id) noexcept;
 
 private:
-    using uni_scanner_table = indexed_stream_table<std::int64_t, http3_received_frame_scanner>;
+    using uni_scanner_table = indexed_stream_table<std::int64_t, http3_frame_scanner>;
 
     struct qpack_decoder_deleter final {
         void operator()(nghttp3_qpack_decoder* decoder) const noexcept {
@@ -188,7 +188,7 @@ private:
             id_(id) {}
 
         const std::int64_t id_;
-        http3_received_frame_scanner frame_scanner_{http3_received_frame_scanner::mode::bidirectional};
+        http3_frame_scanner frame_scanner_{http3_frame_scanner::mode::bidirectional};
         std::unique_ptr<nghttp3_qpack_stream_context, qpack_sctx_deleter> qpack_sctx_;
         std::string blocked_headers_;
         std::size_t blocked_offset_{0};

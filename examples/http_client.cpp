@@ -2,7 +2,7 @@
 // HTTP/2 client exercising streaming uploads, 100-continue, trailers, interim
 // heads, push, advertisements, manual redirects, and retained result budgets.
 // Run ruvia_example_http_server (localhost:8080 or TLS 8444) first, then:
-//   ruvia_example_http_client          -> gateway on 127.0.0.1:8099 (/api/forward, /api/forward-stream)
+//   ruvia_example_http_client          -> gateway on 127.0.0.1:8099 (/api/forward, /api/forward-stream, /api/duplex)
 //   ruvia_example_http_client 1 | 2    -> standalone HTTP/1.1 or HTTP/2 exercise
 
 #include "ruvia/http_client.h"
@@ -76,6 +76,7 @@ public:
     RUVIA_ROUTES_BEGIN(gateway_controller)
     RUVIA_POST("/forward", forward);
     RUVIA_GET("/forward-stream", forward_stream);
+    RUVIA_POST("/duplex", duplex);
     RUVIA_ROUTES_END
 
 private:
@@ -106,6 +107,19 @@ private:
             co_return c.error_response({.status_ = status, .code_ = "upstream_error", .message_ = msg});
         }
         co_return c.response_body(body->bytes(), {.status_ = resp->status(), .headers_ = std::span(out_headers).first(out_n)});
+    }
+
+    task<void> duplex(stream_context& c) {
+        // Forward only the fields allowed for this origin. The upstream can
+        // reply before the request body has been uploaded in full.
+        const auto type = c.request().header("content-type").value_or("application/octet-stream");
+        const auto result = co_await c.http_client().post("/api/upload/raw").set_header("content-type", type).proxy_to(c, {}, {.timeout_ = std::chrono::seconds(5)});
+        if (!result) {
+            if (c.committed()) {
+                throw_client_error(result.error());
+            }
+            co_await write_stream_error(c, result.error());
+        }
     }
 
     task<void> forward_stream(stream_context& c) {

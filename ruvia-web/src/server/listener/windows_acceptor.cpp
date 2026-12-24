@@ -1012,7 +1012,7 @@ void windows_acceptor::steer(const udp_listener& listener, std::span<const std::
     (void)directory_->hand_off(*owner, listener_index, bytes, remote, local, interface_index);
 }
 
-bool windows_acceptor::transmit(std::size_t worker_index, std::size_t http3_listener_index, const asio::ip::udp::endpoint& remote, std::span<const std::byte> bytes, const asio::ip::udp::endpoint& local, std::uint32_t interface_index, runtime_control_completion* writes) noexcept {
+bool windows_acceptor::transmit(std::size_t worker_index, std::size_t http3_listener_index, const asio::ip::udp::endpoint& remote, std::span<const std::byte> bytes, const asio::ip::udp::endpoint& local, std::uint32_t interface_index, std::shared_ptr<http3_datagram_writes> writes, std::size_t data_bytes) noexcept {
     auto token = http3_in_flight_token::reserve(workers_[worker_index]->egress_in_flight_);
     if (!token) {
         return false;
@@ -1020,9 +1020,10 @@ bool windows_acceptor::transmit(std::size_t worker_index, std::size_t http3_list
     try {
         const auto status = runtime_.worker().post_factory([&]() -> move_only_function<void()> {
             std::vector<std::byte> owned(bytes.begin(), bytes.end());
-            auto receipt = writes ? std::optional(writes->make_receipt()) : std::nullopt;
-            return [this, http3_listener_index, remote, local, interface_index, owned = std::move(owned), token = std::move(token), receipt = std::move(receipt)]() noexcept {
+            auto receipt = writes ? std::optional(writes->completion_.make_receipt()) : std::nullopt;
+            return [this, http3_listener_index, remote, local, interface_index, owned = std::move(owned), token = std::move(token), receipt = std::move(receipt), writes = std::move(writes), data_bytes]() noexcept {
                 if (send_datagram(http3_listener_index, remote, owned, local, interface_index) && receipt) {
+                    writes->progress_.written(data_bytes);
                     receipt->complete();
                 }
             };

@@ -383,7 +383,7 @@ struct test_app::impl_type final {
         // either. Writer-synthesized fields (Content-Length, Date, Connection)
         // are framing concerns and stay absent here.
         if (!prepared.write_plan_.body_plan().body_suppressed()) {
-            if (response.file_body() || response.has_multipart_file_body()) {
+            if (response.has_segmented_body()) {
                 detail::response_file_source source(response, {.worker_ = worker_, .stop_ = stop_token_, .timeout_ = options_.server_.write_timeout_});
                 for (;;) {
                     const auto chunk = co_await source.next();

@@ -172,7 +172,11 @@ private:
         }
     }
 
-    static constexpr bool native_task = std::same_as<decltype(invoke(std::declval<target_type&>(), std::declval<context_type&>())), task_type>;
+    // Probe the adapter only after valid() accepted the exact handler signature.
+    // A data member initializer can instantiate invoke() during constraint checks.
+    static consteval bool native_task() {
+        return std::same_as<decltype(invoke(std::declval<target_type&>(), std::declval<context_type&>())), task_type>;
+    }
 
     static task_type adapt_http(target_type& target, context_type& c) {
         using result = decltype(invoke(target, c));
@@ -193,14 +197,14 @@ public:
         if constexpr (upgraded) {
             return false;
         } else {
-            return native_task && !consumes_models<context_type>;
+            return native_task() && !consumes_models<context_type>;
         }
     }
 
     // Forward native tasks as-is. Only synchronous results and JSON
     // serialization need an adapter coroutine.
     [[nodiscard]] static task_type dispatch(target_type& target, context_type& c) {
-        if constexpr (native_task) {
+        if constexpr (native_task()) {
             return invoke(target, c);
         } else {
             return adapt_http(target, c);

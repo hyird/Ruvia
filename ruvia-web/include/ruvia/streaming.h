@@ -6,11 +6,13 @@
 #include <string_view>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/capability_scope.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_io_buffer.h"
 #include "ruvia/http_multipart.h"
 #include "ruvia/http_server_sent_events.h"
 #include "ruvia/operation_options.h"
@@ -109,6 +111,14 @@ public:
     [[nodiscard]] task<void> write(outbound_bytes chunk, operation_options operation = {}) &;
     [[nodiscard]] task<void> writeln(outbound_bytes chunk, operation_options operation = {}) &;
 
+    // 整批占用一次输出通道和一个期限；不拼接正文。保留输入顺序，忽略空段。
+    [[nodiscard]] task<void> writev(std::vector<outbound_bytes> chunks, operation_options operation = {}) &;
+    // 移入可读窗口，成功后清空并返还原缓冲区（保留容量），无悬空借用。
+    [[nodiscard]] task<http_io_buffer> write_reusable(http_io_buffer buffer, operation_options operation = {}) &;
+    // 等待当前协议允许继续生产正文，返回建议块长，不预占后续写入额度。
+    // 声明的 Content-Length 用尽时返回 0，此时只能结束响应。
+    [[nodiscard]] task<std::size_t> wait_writable(operation_options operation = {}) &;
+
     /// 与请求取消令牌联动。duration 是睡眠目标，不是操作时限。
     [[nodiscard]] task<sleep_status> sleep(timeout_duration duration, stop_token stop = {}) &;
     /// 句柄已失效或已观察到实际失败/取消；false 不保证对端仍连接。
@@ -151,7 +161,7 @@ public:
 
 private:
     template <typename host_type>
-    friend class request_exchange;
+    friend class stream_response_access;
     friend class sse_head;
     explicit response_stream_head(detail::response_stream_channel& channel);
     detail::response_stream_handle handle_;
@@ -164,7 +174,7 @@ public:
 
 private:
     template <typename host_type>
-    friend class request_exchange;
+    friend class stream_response_access;
     explicit sse_head(detail::response_stream_channel& channel);
     response_stream_head head_;
 };

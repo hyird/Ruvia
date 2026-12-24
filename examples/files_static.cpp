@@ -53,7 +53,8 @@ private:
     // The result counts response content, not bytes acknowledged by the peer.
     ruvia::task<void> download(ruvia::stream_context& stream) {
         const auto sent = co_await stream.send_file({.path_ = download_path(), .content_type_ = "text/plain; charset=utf-8"});
-        std::cout << "download: " << sent.body_bytes_ << " body bytes\n";
+        const auto progress = stream.send_progress();
+        std::cout << "download: " << sent.body_bytes_ << " body bytes, file I/O " << progress.file_io_micros_ << " us, backpressure " << progress.backpressure_micros_ << " us\n";
     }
 
     ruvia::task<ruvia::http_response> asset(ruvia::buffered_context& c) {
@@ -88,8 +89,8 @@ int main() {
         // .precompress_gzip_ refresh-builds gzip variants for changed text assets.
         // Configure resident files through .static_options_.resident_max_bytes_
         // and .static_options_.resident_budget_bytes_; std::nullopt disables them.
-        // The application blocking pool is enabled by default; file opens and
-        // reads run on it.
+        // The default blocking pool handles opens, snapshot checks and the
+        // read fallback when native async file I/O is unavailable.
 
         ruvia::app().use_worker_state<asset_snapshot>([assets = std::move(assets)] {
             return assets;

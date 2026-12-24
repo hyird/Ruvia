@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -9,6 +12,7 @@
 #include <variant>
 
 #include "context/response_coding_policy.h"
+#include "context/response_send_tracker.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_error.h"
@@ -19,6 +23,7 @@
 #include "ruvia/http_response_body.h"
 #include "ruvia/http_response_stream.h"
 #include "ruvia/http_server.h"
+#include "ruvia/outbound_bytes.h"
 #include "ruvia/task.h"
 
 namespace ruvia {
@@ -31,6 +36,13 @@ namespace detail {
 
 class response_stream_state final {
 public:
+    explicit response_stream_state(response_send_tracker& tracker) noexcept :
+        tracker_(tracker) {}
+
+    [[nodiscard]] response_send_tracker& tracker() const noexcept {
+        return tracker_;
+    }
+
     [[nodiscard]] bool committed() const noexcept {
         return commit_plan() != nullptr;
     }
@@ -98,7 +110,39 @@ public:
         }
     }
 
+    void begin_stream(std::optional<std::uint64_t> length) noexcept {
+        remaining_ = ended() ? std::optional<std::uint64_t>(0) : length;
+        tracker_.sending(remaining_);
+    }
+
+    [[nodiscard]] std::optional<std::uint64_t> remaining() const noexcept {
+        return remaining_;
+    }
+
+    // Bound a gather before publishing any of its fragments. Protocol
+    // writers already enforce this bound for individual encoded writes.
+    void validate_batch(std::span<const outbound_bytes> chunks) {
+        ensure_body_allowed();
+        if (remaining_) {
+            auto left = *remaining_;
+            for (const auto& chunk : chunks) {
+                if (chunk.size() > left) {
+                    mark_aborted();
+                    throw std::length_error("response batch exceeds Content-Length");
+                }
+                left -= chunk.size();
+            }
+        }
+    }
+
+    void submitted(std::size_t bytes) noexcept {
+        if (remaining_) {
+            *remaining_ -= bytes;
+        }
+    }
+
     void mark_ended() {
+        tracker_.finish(true);
         if (ended()) {
             return;
         }
@@ -111,6 +155,7 @@ public:
     }
 
     void mark_aborted() noexcept {
+        tracker_.finish(false);
         if (aborted()) {
             return;
         }
@@ -201,6 +246,8 @@ private:
     using state_type = std::variant<unbound_type, bound_type, detached_type, body_open_type, ended_type, aborted_before_commit_type, aborted_after_commit_type>;
 
     state_type state_;
+    response_send_tracker& tracker_;
+    std::optional<std::uint64_t> remaining_;
 };
 
 }  // namespace detail

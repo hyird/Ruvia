@@ -179,7 +179,8 @@ stop_token multiplexed_session_termination::token() {
 }
 
 multiplexed_stream_signal::output_wait_guard::output_wait_guard(multiplexed_stream_signal& signal) noexcept :
-    signal_(signal) {
+    signal_(signal),
+    elapsed_(signal.tracker().backpressure()) {
     signal_.set_waiting_output(true);
 }
 
@@ -621,7 +622,7 @@ task<std::optional<multiplexed_file_read_limiter::slot>> multiplexed_file_read_l
     co_return std::optional<slot>(slot(*this));
 }
 
-task<std::optional<multiplexed_buffered_response_write_result>> multiplexed_file_read_limiter::open_file_body(std::optional<response_file_source>& source, const http_response& response, const response_file_io& file_io, multiplexed_stream_signal& signal) {
+task<std::optional<multiplexed_buffered_response_write_result>> multiplexed_file_read_limiter::open_file_body(std::optional<response_file_source>& source, const http_response& response, bool send_body, const response_file_io& file_io, multiplexed_stream_signal& signal) {
     bool opened = false;
     {
         const auto held = co_await acquire(signal);
@@ -629,9 +630,16 @@ task<std::optional<multiplexed_buffered_response_write_result>> multiplexed_file
             co_return multiplexed_buffered_response_write_result{};
         }
         source.emplace(response, response_file_io{file_io.worker_, signal.combined_stop_token(file_io.stop_), file_io.timeout_});
-        auto first = source->open_first();
-        const auto* ready = std::get_if<bool>(&first);
-        opened = ready != nullptr ? *ready : co_await std::move(std::get<task<bool>>(first));
+        const auto opening = signal.tracker().file_io();
+        if (send_body) {
+            auto first = source->open_first();
+            const auto* ready = std::get_if<bool>(&first);
+            opened = ready != nullptr ? *ready : co_await std::move(std::get<task<bool>>(first));
+        } else {
+            // The head also ends a zero-length representation. Walk every
+            // empty slice now: there will be no DATA loop after commit.
+            opened = (co_await source->next()).kind() == response_body_chunk::kind_type::end;
+        }
     }
     if (signal.stopped()) {
         co_return multiplexed_buffered_response_write_result{};
@@ -716,8 +724,8 @@ bool complete_multiplexed_response_stream_dispatch(response_stream_dispatch_resu
                 if (!request_body_failed) {
                     options.connection_failure_.invoke(remote_address, terminal.exception_);
                 }
-            } else if (request_body_failed) {
-                reset_stream(true);
+            } else if (request_body_failed || std::is_same_v<terminal_type, response_stream_aborted_after_commit>) {
+                reset_stream(request_body_failed);
             }
             tail.record_access(options.access_log_, terminal.status_);
             return true;

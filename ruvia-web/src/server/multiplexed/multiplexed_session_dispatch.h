@@ -190,24 +190,58 @@ public:
     task<void> send_response(http_response& response, http_buffered_response_write_plan plan) {
         throw_if_terminated();
         throw_if_body_failed();
+        const auto written = co_await write_and_wait(response, plan);
+        if (written.file_failure_) {
+            written.file_failure_->throw_error();
+        }
+        if (!written.committed_status_) {
+            throw_if_terminated();
+            throw inbound_transport_error(std::make_error_code(std::errc::connection_reset), derived_type::reset_error_message);
+        }
+    }
+
+    // A buffered response with a log needs the same delivery boundary as
+    // send(), but can still recover a failed first file read before commit.
+    task<multiplexed_buffered_response_write_result> write_and_wait(http_response& response, http_buffered_response_write_plan plan) {
         try {
-            const auto written = co_await derived().write_response(response, plan);
-            if (written.file_failure_) {
-                written.file_failure_->throw_error();
+            auto written = co_await derived().write_response(response, plan);
+            if (written.committed_status_) {
+                if (written.file_failure_) {
+                    state_.mark_aborted();
+                } else {
+                    // A Windows datagram receipt may still be pending even
+                    // after stop. Always settle it before publishing progress.
+                    co_await derived().await_response_write();
+                    state_.mark_ended();
+                }
             }
-            if (!written.committed_status_) {
-                throw_if_terminated();
-                throw inbound_transport_error(std::make_error_code(std::errc::connection_reset), derived_type::reset_error_message);
-            }
-            // DATA/FIN submission only handed bytes to the codec. Do not
-            // complete a terminal send until this stream's final write settles.
-            co_await derived().await_response_write();
-            state_.mark_ended();
+            co_return written;
         } catch (...) {
             if (state_.committed()) {
                 state_.mark_aborted();
             }
             throw;
+        }
+    }
+
+    task<std::size_t> wait_writable() {
+        throw_if_terminated();
+        throw_if_body_failed();
+        state_.ensure_body_allowed();
+        const auto remaining = state_.remaining();
+        if (remaining == 0) {
+            co_return std::size_t{0};
+        }
+        const auto capacity = co_await derived().await_send_capacity();
+        co_return remaining && *remaining < capacity ? static_cast<std::size_t>(*remaining) : capacity;
+    }
+
+    task<void> writev(std::span<const outbound_bytes> chunks) {
+        state_.validate_batch(chunks);
+        for (const auto& chunk : chunks) {
+            if (!chunk.empty()) {
+                co_await write(chunk.text(), chunk.shared());
+            }
         }
     }
 
@@ -237,6 +271,7 @@ public:
         }
         try {
             derived().check_encoded_data_write(co_await derived().write_encoded_data(chunk, shared));
+            state_.submitted(chunk.size());
         } catch (...) {
             state_.mark_aborted();
             throw;
@@ -285,6 +320,7 @@ public:
             } else {
                 co_await derived().finish_stream_response(trailer_section);
             }
+            co_await derived().await_response_write();
         } catch (...) {
             state_.mark_aborted();
             throw;
@@ -296,6 +332,7 @@ protected:
     multiplexed_response_stream_sink_base(stream_type& stream, multiplexed_stream_signal& signal, http_known_method request_method, worker_codecs& codecs, http_response_coding_selection response_coding, const compression_config* compression, const http_cors_policy* cors) noexcept :
         stream_(stream),
         signal_(signal),
+        state_(signal.tracker()),
         request_method_(request_method),
         cors_(cors),
         compression_(codecs, response_coding, compression) {}
@@ -351,6 +388,15 @@ private:
             return submitted_head;
         });
         derived().wake_writer();
+        if (state_.ended()) {
+            try {
+                co_await derived().await_response_write();
+                state_.mark_ended();
+            } catch (...) {
+                state_.mark_aborted();
+                throw;
+            }
+        }
     }
 };
 
@@ -556,7 +602,7 @@ struct multiplexed_sync_finish_state final {
 
 template <typename writer_type, typename reset_type>
 [[nodiscard]] bool try_finish_multiplexed_buffered_response_sync(http_stream_id stream_id, const std::optional<http_request_body_failure>& body_failure, http_response& response, const context_services& request_services, const http_server_options& options, http_response_tail& tail, writer_type& writer, reset_type& reset_stream, multiplexed_sync_finish_state& deferred) {
-    if (body_failure.has_value() || response.file_body() || response.has_multipart_file_body()) {
+    if (body_failure.has_value() || response.has_segmented_body()) {
         return false;
     }
     deferred.first_.emplace(tail.prepare(response, options, request_services.worker()));
@@ -577,14 +623,22 @@ template <typename writer_type, typename reset_type>
     return true;
 }
 
-template <typename writer_type, typename reset_type>
-[[nodiscard]] task<void> finish_multiplexed_buffered_response(http_stream_id stream_id, const std::optional<http_request_body_failure>& body_failure, bool body_failure_handled, http_response& response, const http_request& request, const route_table& routes, const context_services& request_services, const http_server_options& options, std::string_view remote_address, http_response_tail& tail, writer_type& writer, reset_type reset_stream, multiplexed_sync_finish_state deferred = {}) {
+template <typename adapter_type, typename reset_type>
+[[nodiscard]] task<void> finish_multiplexed_buffered_response(adapter_type& adapter, const std::optional<http_request_body_failure>& body_failure, bool body_failure_handled, http_response& response, const http_request& request, const route_table& routes, const context_services& request_services, const http_server_options& options, std::string_view remote_address, http_response_tail& tail, reset_type reset_stream, multiplexed_sync_finish_state deferred) {
+    const auto stream_id = adapter.stream_id();
+    auto& writer = adapter.writer();
     if (deferred.remaining_body_.has_value()) {
         const auto written = co_await writer.finish_remaining_body(stream_id, *deferred.remaining_body_, *deferred.committed_status_);
         if (written.committed_status_) {
             tail.record_access(options.access_log_, *written.committed_status_);
         }
         co_return;
+    }
+    std::optional<typename adapter_type::response_sink_type> observed;
+    if (options.access_log_.callback_) {
+        tail.send_tracker().begin();
+        const auto* selection = tail.coding_policy().selection();
+        adapter.emplace_response_sink(observed, request.known_method(), *options.codecs_, selection ? *selection : http_response_coding_selection::from_qualities({}), options.compression(), tail.cors(options));
     }
     std::optional<http_response_preparation> staging;
     bool retried_file_failure = false;
@@ -610,12 +664,28 @@ template <typename writer_type, typename reset_type>
             reset_stream(true);
             co_return;
         }
-        written = co_await writer.write(stream_id, response, preparation.write_plan_);
+        if (observed) {
+            const auto plan = preparation.write_plan_;
+            tail.send_tracker().sending(plan.send_body() ? plan.content_length() : 0);
+            try {
+                written = co_await observed->write_and_wait(response, plan);
+            } catch (...) {
+                if (observed->committed()) {
+                    tail.record_access(options.access_log_, committed_response_stream_status(*observed));
+                }
+                throw;
+            }
+        } else {
+            written = co_await writer.write(stream_id, response, preparation.write_plan_);
+        }
         if (written.file_failure_ && !written.committed_status_) {
             if (!retried_file_failure) {
                 // Nothing of the response was sent: the stream gets the error
                 // response instead of a reset.
                 retried_file_failure = true;
+                if (observed) {
+                    tail.send_tracker().begin();
+                }
                 options.connection_failure_.invoke(remote_address, written.file_failure_->fault());
                 tail.disable_response_coding();
                 response = co_await tail.effective_routes(routes).respond_error(request, written.file_failure_->response_error(), tail.effective_services(request_services));
@@ -670,8 +740,9 @@ template <typename adapter_type>
     for (;;) {
         std::optional<multiplexed_file_read_limiter::slot> slot;
         std::size_t max_bytes = response_file_read_ahead_bytes;
-        if (source.file_bytes_pending()) {
-            if (!(co_await adapter.await_send_capacity())) {
+        if (source.file_io_pending()) {
+            const bool payload = source.file_bytes_pending();
+            if (payload && !(co_await adapter.await_send_capacity())) {
                 co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status};
             }
             auto acquired = co_await file_reads.acquire(signal);
@@ -682,16 +753,22 @@ template <typename adapter_type>
             if (adapter.stream_ended()) {
                 co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status};
             }
-            const auto capacity = adapter.available_send_capacity();
-            if (!capacity.has_value()) {
-                co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status};
+            if (payload) {
+                const auto capacity = adapter.available_send_capacity();
+                if (!capacity.has_value()) {
+                    co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status};
+                }
+                if (*capacity == 0) {
+                    continue;
+                }
+                max_bytes = *capacity;
             }
-            if (*capacity == 0) {
-                continue;
-            }
-            max_bytes = *capacity;
         }
-        const auto chunk = co_await source.next(max_bytes);
+        auto chunk = response_body_chunk::end();
+        {
+            const auto reading = signal.tracker().file_io(slot.has_value());
+            chunk = co_await source.next(max_bytes);
+        }
         if (chunk.kind() == response_body_chunk::kind_type::failed) {
             adapter.reset_internal_error();
             co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status, .file_failure_ = *source.failure()};
@@ -707,7 +784,7 @@ template <typename adapter_type>
         if (adapter.stream_aborted_before_chunk()) {
             co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status};
         }
-        const auto status = co_await adapter.write_file_chunk(chunk.bytes());
+        const auto status = co_await adapter.write_file_chunk(chunk.bytes(), chunk.shared());
         const bool ok = adapter.file_chunk_written(status);
         source.release_buffer();
         if (!ok) {
@@ -722,7 +799,7 @@ template <typename adapter_type>
     if (adapter.stream_ended()) {
         return true;
     }
-    if (!write_plan.body_plan().body_suppressed() && (response.file_body() || response.has_multipart_file_body())) {
+    if (!write_plan.body_plan().body_suppressed() && response.has_segmented_body()) {
         return false;
     }
     const auto head_commit = adapter.submit_head(response, std::move(write_plan));
@@ -744,8 +821,10 @@ template <typename adapter_type>
         co_return multiplexed_buffered_response_write_result{};
     }
     std::optional<response_file_source> source;
-    if (!write_plan.body_plan().body_suppressed() && (response.file_body() || response.has_multipart_file_body())) {
-        if (const auto open_failure = co_await file_reads.open_file_body(source, response, file_io, adapter.file_signal())) {
+    if (!write_plan.body_plan().body_suppressed() && response.has_segmented_body()) {
+        if (!response.has_file_representation()) {
+            source.emplace(response, file_io);
+        } else if (const auto open_failure = co_await file_reads.open_file_body(source, response, write_plan.send_body(), file_io, adapter.file_signal())) {
             co_return *open_failure;
         }
     }
@@ -797,6 +876,7 @@ template <typename adapter_type>
 
     const auto& resolution = stream.resolution();
     http_response_tail tail(request, request_start);
+    const multiplexed_stream_signal::observation_scope observation(signal, tail.send_tracker());
     auto request_services = admission_services;
     tail.bind_services(request_services);
     const auto admission = tail.admit(
@@ -827,7 +907,9 @@ template <typename adapter_type>
     dispatch_services.io().bind_lazy_stop_token(&signal, &multiplexed_stream_signal::resolve_combined_stop_token);
 
     const auto reset_dispatch_stream = [&adapter](bool cancelled) noexcept {
-        adapter.reset_stream(cancelled);
+        if (!adapter.stream_aborted()) {
+            adapter.reset_stream(cancelled);
+        }
     };
     http_response response;
     bool body_failure_handled = false;
@@ -899,6 +981,12 @@ template <typename adapter_type>
                     return adapter.stream_aborted();
                 };
                 auto result_value = co_await dispatch_response_stream_with(response_stream, sink_value->state(), routes, request, *resolved, dispatch_services, peer_aborted);
+                if (sink_value->committed() && !sink_value->state().ended()) {
+                    if constexpr (requires { sink_value->settle_aborted_response(); }) {
+                        co_await sink_value->settle_aborted_response();
+                    }
+                    tail.send_tracker().finish(false);
+                }
                 if (complete_multiplexed_response_stream_dispatch(result_value, stream.body_failure().has_value(), options, remote_address, tail, response, body_failure_handled, reset_dispatch_stream)) {
                     co_return;
                 }
@@ -915,8 +1003,8 @@ template <typename adapter_type>
     }
 
     multiplexed_sync_finish_state sync_finish;
-    if (!try_finish_multiplexed_buffered_response_sync(adapter.stream_id(), stream.body_failure(), response, request_services, options, tail, adapter.writer(), reset_dispatch_stream, sync_finish)) {
-        co_await finish_multiplexed_buffered_response(adapter.stream_id(), stream.body_failure(), body_failure_handled, response, request, routes, request_services, options, remote_address, tail, adapter.writer(), reset_dispatch_stream, std::move(sync_finish));
+    if (options.access_log_.callback_ || !try_finish_multiplexed_buffered_response_sync(adapter.stream_id(), stream.body_failure(), response, request_services, options, tail, adapter.writer(), reset_dispatch_stream, sync_finish)) {
+        co_await finish_multiplexed_buffered_response(adapter, stream.body_failure(), body_failure_handled, response, request, routes, request_services, options, remote_address, tail, reset_dispatch_stream, std::move(sync_finish));
     }
 }
 

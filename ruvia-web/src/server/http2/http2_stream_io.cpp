@@ -344,6 +344,7 @@ task<http2_stream_data_write_status> write_http2_stream_data(ruvia::http2_connec
             acquired_slots = output_budget.try_acquire_up_to(stream_id, needed_slots);
             if (acquired_slots == 0) {
                 http2_data_output_budget::admission_wait admission(output_budget);
+                const multiplexed_stream_signal::output_wait_guard waiting(*signal);
                 while (!admission.try_acquire(stream_id)) {
                     co_await output_budget.wait();
                     if ((aborted != nullptr && *aborted) || signal->stopped() || connection.stream_aborted(stream_id)) {
@@ -443,7 +444,7 @@ struct http2_buffered_response_writer::stream_adapter final {
     [[nodiscard]] bool stream_aborted_before_chunk() const noexcept {
         return writer_.connection_.stream_aborted(stream_id_);
     }
-    [[nodiscard]] task<http2_stream_data_write_status> write_file_chunk(std::string_view bytes) const {
+    [[nodiscard]] task<http2_stream_data_write_status> write_file_chunk(std::string_view bytes, const shared_bytes*) const {
         return writer_.write_data(stream_id_, bytes, http_stream_end::keep_open);
     }
     [[nodiscard]] bool file_chunk_written(http2_stream_data_write_status status) const noexcept {
@@ -631,6 +632,33 @@ http_response_stream_commit_plan http2_sans_io_response_stream_sink::submit_stre
         throw inbound_transport_error(std::make_error_code(std::errc::connection_reset), reset_error_message);
     }
     throw std::logic_error("HTTP/2 streaming response head submission failed");
+}
+
+task<std::size_t> http2_sans_io_response_stream_sink::await_send_capacity() {
+    const multiplexed_stream_signal::output_operation_guard operation(signal_);
+    while (co_await await_http2_send_window(connection_, stream_id_, &signal_)) {
+        http2_data_output_budget::admission_wait admission(output_budget_);
+        std::optional<multiplexed_stream_signal::output_wait_guard> waiting;
+        while (!admission.try_acquire(stream_id_)) {
+            if (!waiting) {
+                waiting.emplace(signal_);
+            }
+            co_await output_budget_.wait();
+            throw_if_terminated();
+            if (stream_aborted()) {
+                throw inbound_transport_error(std::make_error_code(std::errc::connection_reset), reset_error_message);
+            }
+        }
+        // Probe with the same fairness policy as write(). Never strand a
+        // reservation with an application that elects not to produce bytes.
+        output_budget_.commit_acquired_slots(stream_id_, 1, 0);
+        const auto window = connection_.send_window_state(stream_id_);
+        if (window && window->available_ != 0) {
+            co_return (std::min<std::size_t>)(window->available_, http2_data_output_credit_bytes);
+        }
+    }
+    throw_if_terminated();
+    throw inbound_transport_error(std::make_error_code(std::errc::connection_reset), reset_error_message);
 }
 
 task<http2_stream_data_write_status> http2_sans_io_response_stream_sink::write_encoded_data(std::string_view chunk, const shared_bytes*) {

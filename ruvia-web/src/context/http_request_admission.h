@@ -9,6 +9,7 @@
 
 #include "context/context_access.h"
 #include "context/response_coding_policy.h"
+#include "context/response_send_tracker.h"
 #include "file/static_root_index.h"
 #include "routing/rate_limit.h"
 #include "routing/route_table.h"
@@ -198,6 +199,10 @@ public:
     // to prepare(). The application error handler runs at most once here.
     [[nodiscard]] task<prepared_application_response> finish_prepare(const http_response_preparation& preparation, http_response& response, const http_server_options& options, const route_table& routes, const context_services& services) const;
 
+    [[nodiscard]] response_send_tracker& send_tracker() & noexcept RUVIA_LIFETIMEBOUND {
+        return send_tracker_;
+    }
+
     // Records a terminal outcome whose final status was committed. A single
     // null check when no access log is configured.
     void record_access(const access_log_sink& access_log, http_status_code status) const noexcept;
@@ -215,6 +220,7 @@ private:
     std::chrono::steady_clock::time_point start_;
     std::string_view alternative_service_;
     request_io_metrics io_metrics_{};
+    response_send_tracker send_tracker_;
     dispatched_router_scope router_scope_{};
     std::optional<connection_info> resolved_connection_info_{};
     context_request_tail_state tail_state_{};

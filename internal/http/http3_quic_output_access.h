@@ -18,6 +18,8 @@ struct http3_quic_output_access final {
         void* context_;
         void (*rejected_)(void*, http_stream_id) noexcept;
         std::optional<http_stream_id> stream_{};
+        // Newly accepted DATA payload only, never framing or retransmission.
+        std::size_t data_bytes_{};
         bool fin_{};
     };
 

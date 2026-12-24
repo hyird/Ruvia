@@ -101,12 +101,12 @@ task<void> close_gracefully(asio::ip::tcp::socket& socket, server_tls_stream* tl
     }
 }
 
-template <std::size_t buffer_count>
-void start_byte_stream_write_after(server_byte_stream& stream, std::array<asio::const_buffer, buffer_count> buffers, std::size_t written, server_byte_stream_completion completion) {
+template <typename buffers_type, typename condition_type>
+void start_byte_stream_write_after(server_byte_stream& stream, buffers_type buffers, std::size_t written, server_byte_stream_completion completion, condition_type condition) {
     if (stream.is_tls()) {
-        async_write_after(stream.tls(), buffers, written, completion);
+        async_write_after(stream.tls(), buffers, written, completion, condition);
     } else {
-        async_write_after(stream.plain(), buffers, written, completion);
+        async_write_after(stream.plain(), buffers, written, completion, condition);
     }
 }
 
@@ -162,16 +162,15 @@ void server_byte_stream::async_write(std::span<const asio::const_buffer> buffers
     }
 }
 
-void server_byte_stream::async_write_after(std::array<asio::const_buffer, 1> buffers, std::size_t written, server_byte_stream_completion completion) {
-    start_byte_stream_write_after(*this, buffers, written, completion);
-}
-
 void server_byte_stream::async_write_after(std::array<asio::const_buffer, 2> buffers, std::size_t written, server_byte_stream_completion completion) {
-    start_byte_stream_write_after(*this, buffers, written, completion);
+    start_byte_stream_write_after(*this, buffers, written, completion, asio::transfer_all());
 }
 
-void server_byte_stream::async_write_after(std::array<asio::const_buffer, 3> buffers, std::size_t written, server_byte_stream_completion completion) {
-    start_byte_stream_write_after(*this, buffers, written, completion);
+void server_byte_stream::async_write_after(std::span<asio::const_buffer> buffers, std::size_t written, server_byte_stream_completion completion, function_ref<void(std::size_t) noexcept> progress) {
+    start_byte_stream_write_after(*this, buffers, written, completion, [progress](const std::error_code& error, std::size_t bytes) noexcept {
+        progress(bytes);
+        return asio::transfer_all()(error, bytes);
+    });
 }
 
 task<void> linger_http_connection(asio::ip::tcp::socket& socket, connection_scanner& scanner, const worker_ref& worker_value) {

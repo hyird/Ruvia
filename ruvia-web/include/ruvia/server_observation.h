@@ -17,6 +17,7 @@
 #include "ruvia/http_status.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/move_only_function.h"
+#include "ruvia/response_send.h"
 
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_observation.h"
@@ -208,7 +209,11 @@ public:
     }
 
     [[nodiscard]] constexpr std::uint64_t bytes_sent() const noexcept {
-        return bytes_sent_;
+        return send_progress_.body_bytes_;
+    }
+
+    [[nodiscard]] constexpr response_send_progress send_progress() const noexcept {
+        return send_progress_;
     }
 
     // Matched route template (for example "/users/:id"); empty when no route
@@ -236,7 +241,7 @@ private:
         http_status_code status_;
         std::uint64_t duration_micros_;
         std::span<const outbound_io_metric> outbound_io_{};
-        std::uint64_t bytes_sent_{0};
+        response_send_progress send_progress_{};
         std::string_view route_pattern_{};
         std::span<const access_log_attribute> attributes_{};
     };
@@ -250,7 +255,7 @@ private:
         remote_address_(fields.remote_address_),
         client_address_(fields.client_address_),
         duration_micros_(fields.duration_micros_),
-        bytes_sent_(fields.bytes_sent_),
+        send_progress_(fields.send_progress_),
         status_(fields.status_),
         known_method_(fields.known_method_),
         protocol_version_(fields.protocol_version_) {}
@@ -263,7 +268,7 @@ private:
     ip_address remote_address_{};
     ip_address client_address_{};
     std::uint64_t duration_micros_;
-    std::uint64_t bytes_sent_{0};
+    response_send_progress send_progress_{};
     http_status_code status_;
     http_known_method known_method_;
     http_protocol_version protocol_version_;

@@ -2,6 +2,7 @@
 
 #if defined(RUVIA_ENABLE_HTTP3)
 
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -57,6 +58,8 @@ public:
 
     [[nodiscard]] task<multiplexed_buffered_response_write_result> write_response(http_response& response, http_buffered_response_write_plan plan);
     [[nodiscard]] task<void> await_response_write();
+    [[nodiscard]] task<void> settle_aborted_response();
+    [[nodiscard]] task<std::size_t> await_send_capacity();
 
 private:
     friend class multiplexed_response_stream_sink_base<http3_response_stream_sink, http3_stream>;
@@ -66,6 +69,7 @@ private:
     static constexpr const char* reset_error_message = "HTTP/3 response stream reset";
     static constexpr const char* sleep_reset_error_message = "HTTP/3 response stream reset during sleep";
 
+    [[nodiscard]] task<void> settle_response_write(bool abort_response);
     [[nodiscard]] bool stream_aborted() const noexcept;
     void wake_writer() noexcept;
     [[nodiscard]] http_response_stream_commit_plan submit_streaming_head(http_response&& response, http_response_trailer_intent trailer_intent);

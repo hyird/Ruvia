@@ -73,17 +73,10 @@ using request_stream_websocket_accept = function_ref<task<websocket_accept_resul
 // commitment, a callback exception aborts the stream (HTTP/1: the connection)
 // and reaches connection_failure_. A callback returning without a response
 // answers 500; a committed response stream not explicitly ended is ended.
-// Worker resources come from worker_services_access and the connection,
-// streaming and response-builder members from request_exchange, as on
-// context, bound to this request's cancellation, including client abandonment.
-class request_stream final : public worker_services_access<request_stream>, public request_exchange<request_stream> {
+// Shares the exchange and output capabilities of stream_context, bound to
+// this request's cancellation, including client abandonment.
+class request_stream final : public worker_services_access<request_stream>, public request_exchange<request_stream>, public stream_response_access<request_stream> {
 public:
-    using request_exchange<request_stream>::send;
-    using request_exchange<request_stream>::send_file;
-    using request_exchange<request_stream>::stream;
-    using request_exchange<request_stream>::stream_sse;
-    using request_exchange<request_stream>::stream_text;
-
     request_stream(const request_stream&) = delete;
     request_stream& operator=(const request_stream&) = delete;
     request_stream(request_stream&&) = delete;
@@ -145,6 +138,7 @@ private:
     friend struct detail::request_stream_access;
     friend class worker_services_access<request_stream>;
     friend class request_exchange<request_stream>;
+    friend class stream_response_access<request_stream>;
     // http_client_response::pipe_to() binds its forward to operation_scope_.
     friend class http_client_response;
     friend class router;

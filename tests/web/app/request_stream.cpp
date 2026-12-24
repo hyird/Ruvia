@@ -72,6 +72,7 @@ public:
     RUVIA_GET("/ping", ping);
     RUVIA_GET("/refusal-source", refusal_source);
     RUVIA_GET("/abort-refusal-source", abort_refusal_source);
+    RUVIA_POST("/relay-route", relay_route);
     RUVIA_POST("/relay-target", relay_target);
     RUVIA_POST("/relay-stalled", relay_stalled);
     RUVIA_ROUTES_END
@@ -112,6 +113,9 @@ public:
         ++abort_src_aborted;
         c.abort_connection();
     }
+    ruvia::task<void> relay_route(ruvia::stream_context& c) {
+        check_client(co_await c.http_client().post("/relay-target").proxy_to(c, {.max_chunk_bytes_ = 1024}, {.timeout_ = 5s}));
+    }
     ruvia::task<ruvia::http_response> relay_target(ruvia::buffered_context& c) {
         co_return c.response_body(co_await read_all_text(c.body_stream()));
     }
@@ -145,7 +149,7 @@ ruvia::task<void> serve(ruvia::request_stream& stream) {
 
     if (path == "/relay" || path == "/relay-timeout") {
         const bool stalled = path == "/relay-timeout";
-        auto ex = unwrap_client(co_await stream.http_client().post(stalled ? "/relay-stalled" : "/relay-target").upload({.expectation_ = stalled ? ruvia::http_client_request_expectation::continue_ : ruvia::http_client_request_expectation::none, .max_chunk_bytes_ = 1024, .continue_timeout_ = 1s}));
+        auto ex = unwrap_client(co_await stream.http_client().post(stalled ? "/relay-stalled" : "/relay-route").upload({.expectation_ = stalled ? ruvia::http_client_request_expectation::continue_ : ruvia::http_client_request_expectation::none, .max_chunk_bytes_ = 1024, .continue_timeout_ = 1s}));
         try {
             co_await stream.body_stream().pipe_to(ex.body(), {.timeout_ = stalled ? 100ms : 5s});
         } catch (const std::system_error& e) {
@@ -766,7 +770,7 @@ TEST(Ruvia, request_stream_listeners_serve_every_protocol_beside_routes) {
     app.request_stop();
     runner.join();
     app.set_callbacks({.request_stream_ = &serve});
-    EXPECT_TRUE(middleware_runs.load() == static_cast<int>(6 * targets.size() + 1) && error_handler_runs.load() == 0);
+    EXPECT_TRUE(middleware_runs.load() == static_cast<int>(7 * targets.size() + 1) && error_handler_runs.load() == 0);
     EXPECT_TRUE(failures_with(failure_message) == targets.size() && failures_with(silent_message) == targets.size() && failures_with(abort_message) == targets.size() && failures_with(reset_failure) == targets.size());
     std::lock_guard lock(failures_mutex);
     EXPECT_EQ(recorded_failures.size(), 4 * targets.size());

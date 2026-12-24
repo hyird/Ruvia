@@ -444,7 +444,7 @@ tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_u
     if (!http1_request_offers_upgrade(request)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
-    if (response.has_file_representation() || !response.body_bytes().empty() || detail::response_has_known_header(response, detail::response_header_content_length | detail::response_header_transfer_encoding)) {
+    if (detail::http_response_body_access::body(response).has_representation() || detail::response_has_known_header(response, detail::response_header_content_length | detail::response_header_transfer_encoding)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     const auto http1_control_result = detail::http1_final_response_control_plan(response);
@@ -557,7 +557,7 @@ std::variant<prepared_http1_interim_response, http1_interim_response_buffer_too_
 }
 
 tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_connect_response_head(const http_response& response, http_protocol_version version) noexcept {
-    if ((version != http_protocol_version::http10 && version != http_protocol_version::http11) || !response.status().is_successful() || response.has_file_representation() || !response.body_bytes().empty()) {
+    if ((version != http_protocol_version::http10 && version != http_protocol_version::http11) || !response.status().is_successful() || detail::http_response_body_access::body(response).has_representation()) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     if (detail::response_has_known_header(response, detail::response_header_content_length | detail::response_header_transfer_encoding | detail::response_header_trailer)) {

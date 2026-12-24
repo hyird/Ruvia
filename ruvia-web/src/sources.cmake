@@ -112,6 +112,7 @@ ruvia_feature(WEB
         include/ruvia/request_exchange.h
         include/ruvia/request_state.h
         include/ruvia/request_stream.h
+        include/ruvia/response_send.h
         include/ruvia/route_handler.h
         include/ruvia/route_registration.h
         include/ruvia/router.h

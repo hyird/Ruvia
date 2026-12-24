@@ -24,9 +24,6 @@
 #include "context/context_access.h"
 #include "context/http_request_admission.h"
 #include "file/response_file.h"
-#if defined(_WIN32)
-#include "host/runtime_control.h"
-#endif
 #include "http3_datagram_queue.h"
 #include "indexed_stream_table.h"
 #include "routing/route_table.h"
@@ -155,8 +152,8 @@ public:
         return closed_;
     }
 
-    // Track a terminal buffered write from head submission, not just once
-    // its handler starts waiting: FIN may already have left by then.
+    // Track buffered and streaming responses from head submission, not just
+    // once the handler starts waiting: FIN may already have left by then.
     void begin_response_write() noexcept {
         response_write_pending_ = true;
     }
@@ -169,15 +166,8 @@ public:
     }
 
 #if defined(_WIN32)
-    // One receipt group per awaited response, not a worker round trip per
-    // packet. The acceptor owns only receipts, never a pointer to the stream.
-    struct datagram_writes final {
-        explicit datagram_writes(const worker_ref& worker) :
-            completion_(worker) {}
-        runtime_control_completion completion_;
-        std::size_t submitted_{};
-    };
-    std::unique_ptr<datagram_writes> writes_;
+    // Acceptor jobs share the receipts, never a pointer to the stream.
+    std::shared_ptr<http3_datagram_writes> writes_;
 #endif
 
     void mark_handler_done() noexcept {

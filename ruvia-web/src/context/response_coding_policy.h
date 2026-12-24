@@ -93,7 +93,7 @@ enum class http_response_compression_status : std::uint8_t {
     }
     // An empty 416 carries no content and so no coding to negotiate; its
     // Content-Range describes the selected representation (RFC 9110 15.5.17).
-    if (response.status() == http_status::range_not_satisfiable && response.body_bytes().empty()) {
+    if (response.status() == http_status::range_not_satisfiable && response.body_segment_count() == 0) {
         return false;
     }
     switch (evaluate_http_response_content_coding(selection, response, request)) {

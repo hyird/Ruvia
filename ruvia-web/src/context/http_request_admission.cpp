@@ -116,6 +116,7 @@ void http_response_tail::record_access(const access_log_sink& access_log, http_s
         .status_ = status,
         .duration_micros_ = access_log_record_access::duration_since(start_),
         .outbound_io_ = io_metrics_.entries(),
+        .send_progress_ = send_tracker_.snapshot(),
     }));
 }
 
@@ -123,7 +124,7 @@ void http_response_tail::defer_access(const access_log_sink& access_log, http1_d
     if (!access_log.callback_) {
         return;
     }
-    deferred.defer(head_end, *request_, client_address_, start_, status, io_metrics_);
+    deferred.defer(head_end, *request_, client_address_, start_, status, io_metrics_, send_tracker_);
 }
 
 void http_response_tail::bind_services(context_services& services) & noexcept {

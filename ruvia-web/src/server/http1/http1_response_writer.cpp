@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <new>
 #include <optional>
 #include <span>
@@ -22,6 +23,7 @@
 
 #include "context/http_exchange_dispatch.h"
 #include "context/http_field_snapshot.h"
+#include "context/response_send_tracker.h"
 #include "context/response_stream_state.h"
 #include "file/response_file.h"
 #include "routing/route_stream_dispatch.h"
@@ -55,6 +57,9 @@
 
 namespace ruvia::detail {
 namespace {
+
+// Fits WSASend and the portable Asio adapter, including framing buffers.
+constexpr std::size_t gather_limit = 16;
 
 // Framing decisions have no side effects. In particular, an overrun never
 // releases a held head or stages a partial chunk before the sink aborts.
@@ -122,7 +127,7 @@ struct http_response_file_write_result final {
 // the snapshot, and the final byte waits for that check, so a file that
 // changes while it is sent never completes its framed length. Touches
 // `progress` after every transfer.
-task<http_response_file_write_result> write_http_response_file(asio::ip::tcp::socket& socket, std::string_view head, native_file_type input, http_response_file_view file, connection_scanner::entry& progress) {
+task<http_response_file_write_result> write_http_response_file(asio::ip::tcp::socket& socket, std::string_view head, native_file_type input, http_response_file_view file, connection_scanner::entry& progress, response_send_tracker& tracker) {
     http_response_file_write_result result;
     // A null OVERLAPPED would make every TransmitFile call synchronous until
     // the peer drained the whole range, blocking this worker's event loop
@@ -147,6 +152,7 @@ task<http_response_file_write_result> write_http_response_file(asio::ip::tcp::so
         TRANSMIT_FILE_BUFFERS buffers{};
         buffers.Head = const_cast<char*>(head.data());
         buffers.HeadLength = static_cast<DWORD>(head.size());
+        const auto waiting = tracker.backpressure();
         const auto transmit_completion = co_await ruvia::async_asio<std::size_t>([&socket, &buffers, input, offset, next_send = static_cast<DWORD>(next_send)](auto handler) {
             asio::windows::overlapped_ptr operation(socket.get_executor(), std::move(handler));
             operation.get()->Offset = static_cast<DWORD>(offset & UINT64_C(0xffffffff));
@@ -168,6 +174,7 @@ task<http_response_file_write_result> write_http_response_file(asio::ip::tcp::so
         }
         const auto head_sent = (std::min)(sent, static_cast<std::uint64_t>(head.size()));
         const auto file_sent = sent - head_sent;
+        tracker.written(static_cast<std::size_t>((std::min)(file_sent, remaining)));
         head.remove_prefix(static_cast<std::size_t>(head_sent));
         const auto transmit_error = transmit_completion.code();
         if (transmit_error || sent == 0 || file_sent > remaining) {
@@ -195,7 +202,7 @@ task<http_response_file_write_result> write_http_response_file(asio::ip::tcp::so
 
 http1_deferred_access_log::http1_deferred_access_log() noexcept = default;
 
-void http1_deferred_access_log::defer(std::size_t head_end, const http_request& request, ip_address client_address, std::chrono::steady_clock::time_point start, http_status_code status, const request_io_metrics& io_metrics) {
+void http1_deferred_access_log::defer(std::size_t head_end, const http_request& request, ip_address client_address, std::chrono::steady_clock::time_point start, http_status_code status, const request_io_metrics& io_metrics, const response_send_tracker& tracker) {
     const auto method = request.method();
     const auto path = request.path();
     const auto text_begin = text_.size();
@@ -216,6 +223,7 @@ void http1_deferred_access_log::defer(std::size_t head_end, const http_request& 
         .client_address_ = client_address,
         .start_ = start,
         .io_metrics_ = io_metrics,
+        .tracker_ = tracker,
         .known_method_ = request.known_method(),
         .protocol_version_ = request.protocol_version(),
         .status_ = status,
@@ -224,10 +232,14 @@ void http1_deferred_access_log::defer(std::size_t head_end, const http_request& 
 
 void http1_deferred_access_log::complete(const access_log_sink& access_log, ip_address remote_address, std::size_t written) noexcept {
     const std::string_view text = text_;
-    for (const auto& entry : entries_) {
+    for (auto& entry : entries_) {
         if (entry.head_end_ > written) {
             break;
         }
+        const auto expected = *entry.tracker_.snapshot().expected_body_bytes_;
+        const auto delivered = (std::min<std::uint64_t>)(written - entry.head_end_, expected);
+        entry.tracker_.written(static_cast<std::size_t>(delivered));
+        entry.tracker_.finish(delivered == expected);
         const auto fields = text.substr(entry.text_begin_);
         access_log.invoke(access_log_record_access::make({
             .method_ = fields.substr(0, entry.method_bytes_),
@@ -239,6 +251,7 @@ void http1_deferred_access_log::complete(const access_log_sink& access_log, ip_a
             .status_ = entry.status_,
             .duration_micros_ = access_log_record_access::duration_since(entry.start_),
             .outbound_io_ = entry.io_metrics_.entries(),
+            .send_progress_ = entry.tracker_.snapshot(),
         }));
     }
     reset();
@@ -258,7 +271,7 @@ http1_response_write_start start_response_write(http_response_head_buffer& outpu
     }
     http1_response_write_start start;
     start.head_bytes_ = output.view().size();
-    if (response.file_body() || response.has_multipart_file_body()) {
+    if (response.has_segmented_body()) {
         return start;
     }
 
@@ -292,8 +305,10 @@ std::exception_ptr try_start_buffered_response_write(http_response_head_buffer& 
     }
 }
 
-http1_file_response_body::http1_file_response_body(const http_response& response, const response_file_io& file_io, [[maybe_unused]] bool is_tls) :
-    source_(response, file_io)
+http1_file_response_body::http1_file_response_body(const http_response& response, const response_file_io& file_io, [[maybe_unused]] bool is_tls, response_send_tracker& tracker) :
+    source_(response, file_io),
+    tracker_(tracker),
+    has_file_(response.has_file_representation())
 #if defined(_WIN32)
     ,
     transmit_file_(transmit_candidate(response, is_tls))
@@ -318,6 +333,7 @@ task<bool> http1_file_response_body::start(const http1_response_head_plan& respo
         co_return true;
     }
 #endif
+    const auto reading = tracker_.file_io(has_file_);
     first_ = co_await source_.next();
     co_return first_.kind() != response_body_chunk::kind_type::failed;
 }
@@ -326,29 +342,42 @@ task<http1_buffered_response_write_result> http1_file_response_body::finish(serv
     const auto response_head_bytes = start.head_bytes_;
 #if defined(_WIN32)
     if (!stream.is_tls() && transmit_) {
-        const auto written = co_await write_http_response_file(stream.raw_socket(), head.view(), borrowed_native_file(*transmit_file_->opened_file()), *transmit_file_, progress);
+        const auto written = co_await write_http_response_file(stream.raw_socket(), head.view(), borrowed_native_file(*transmit_file_->opened_file()), *transmit_file_, progress, tracker_);
         co_return classify_http1_buffered_response_write(response_plan, response_head_bytes, written.error_, written.head_written_ ? response_head_bytes : 0);
     }
 #endif
-    const auto first_written = co_await server_byte_stream_gather_write(stream, std::array<asio::const_buffer, 2>{asio::buffer(head.view()), asio::buffer(first_.bytes())});
-    if (first_written.error_ || !response_plan.send_body()) {
-        co_return classify_http1_buffered_response_write(response_plan, response_head_bytes, first_written.error_, first_written.bytes_);
-    }
-    if (first_.kind() == response_body_chunk::kind_type::end) {
-        co_return classify_http1_buffered_response_write(response_plan, response_head_bytes, {}, response_head_bytes);
-    }
+    auto chunk = first_;
+    auto prefix = head.view();
     for (;;) {
-        const auto chunk = co_await source_.next();
-        if (chunk.kind() == response_body_chunk::kind_type::end) {
-            co_return classify_http1_buffered_response_write(response_plan, response_head_bytes, {}, response_head_bytes);
+        std::array<asio::const_buffer, gather_limit> buffers{};
+        std::size_t count = 0;
+        if (!prefix.empty()) {
+            buffers[count++] = asio::buffer(prefix);
         }
-        if (chunk.kind() == response_body_chunk::kind_type::failed) {
-            co_return classify_http1_buffered_response_write(response_plan, response_head_bytes, std::make_error_code(std::errc::io_error), response_head_bytes);
+        if (chunk.kind() == response_body_chunk::kind_type::data) {
+            buffers[count++] = asio::buffer(chunk.bytes());
+            while (count < buffers.size()) {
+                const auto adjacent = source_.take_next_memory();
+                if (adjacent.empty()) {
+                    break;
+                }
+                buffers[count++] = asio::buffer(adjacent);
+            }
+        }
+        const auto written = co_await server_byte_stream_gather_write(stream, buffers, tracker_, prefix.size(), (std::numeric_limits<std::size_t>::max)(), count);
+        if (written.error_ || !response_plan.send_body()) {
+            co_return classify_http1_buffered_response_write(response_plan, response_head_bytes, written.error_, prefix.empty() ? response_head_bytes : written.bytes_);
+        }
+        prefix = {};
+        {
+            const auto reading = tracker_.file_io(source_.file_io_pending());
+            chunk = co_await source_.next();
+        }
+        if (chunk.kind() != response_body_chunk::kind_type::data) {
+            const auto error = chunk.kind() == response_body_chunk::kind_type::failed ? std::make_error_code(std::errc::io_error) : std::error_code{};
+            co_return classify_http1_buffered_response_write(response_plan, response_head_bytes, error, response_head_bytes);
         }
         progress.begin_next_write();
-        if (const auto written = co_await server_byte_stream_gather_write(stream, std::array<asio::const_buffer, 1>{asio::buffer(chunk.bytes())}); written.error_) {
-            co_return classify_http1_buffered_response_write(response_plan, response_head_bytes, written.error_, response_head_bytes);
-        }
     }
 }
 
@@ -460,7 +489,7 @@ task<void> http1_interim_response_sink::write(void* raw, const http_interim_resp
     }
 }
 
-response_stream_sink::response_stream_sink(server_byte_stream& stream, worker_codecs& codecs, http_response_head_buffer& head, connection_scanner::entry& scanner_entry, const worker_ref& worker_value, const http_cors_policy* cors, http1_response_stream_plan plan, http1_response_stream_plan consumed_plan, stream_body_reader& request_body, http_response_coding_selection response_coding, const compression_config* compression, stop_source& request_stop, bool request_pipelined) noexcept :
+response_stream_sink::response_stream_sink(server_byte_stream& stream, worker_codecs& codecs, http_response_head_buffer& head, connection_scanner::entry& scanner_entry, const worker_ref& worker_value, const http_cors_policy* cors, http1_response_stream_plan plan, http1_response_stream_plan consumed_plan, stream_body_reader& request_body, http_response_coding_selection response_coding, const compression_config* compression, stop_source& request_stop, bool request_pipelined, response_send_tracker& tracker) noexcept :
     stream_(stream),
     head_(head),
     trailers_(),
@@ -472,6 +501,7 @@ response_stream_sink::response_stream_sink(server_byte_stream& stream, worker_co
     request_body_(request_body),
     connection_plan_(plan.request_connection_plan().require_close()),
     compression_(codecs, response_coding, compression),
+    state_(tracker),
     request_stop_(request_stop),
     request_pipelined_(request_pipelined) {
     request_body_.observe_completion(this, &arm_peer_monitor_on_body_completion);
@@ -534,9 +564,9 @@ void response_stream_sink::release_context() noexcept {
 }
 
 template <std::size_t buffer_count>
-server_byte_stream_gather_write<buffer_count> response_stream_sink::write_to_stream(std::array<asio::const_buffer, buffer_count> buffers) {
+server_byte_stream_gather_write<buffer_count> response_stream_sink::write_to_stream(std::array<asio::const_buffer, buffer_count> buffers, std::size_t prefix, std::size_t body_bytes) {
     ensure_peer_writable();
-    return server_byte_stream_gather_write<buffer_count>(stream_, buffers);
+    return server_byte_stream_gather_write<buffer_count>(stream_, buffers, state_.tracker(), prefix, body_bytes);
 }
 
 void response_stream_sink::coalesce_tls_frame(std::array<asio::const_buffer, 3>& buffers, std::string_view first, std::string_view second, std::string_view third) noexcept {
@@ -585,9 +615,9 @@ task<void> response_stream_sink::send_response(http_response& response, http_buf
     head_.reset();
     const auto start = start_response_write(head_, response, head_plan, 0, stream_.is_tls());
     std::optional<http1_file_response_body> file;
-    if (response.file_body() || response.has_multipart_file_body()) {
+    if (response.has_segmented_body()) {
         const auto& services = context_access::services(state_.bound_context());
-        file.emplace(response, response_file_io{worker_, services.stop_token(), services.file_io_timeout()}, stream_.is_tls());
+        file.emplace(response, response_file_io{worker_, services.stop_token(), services.file_io_timeout()}, stream_.is_tls(), state_.tracker());
         if (!(co_await file->start(head_plan))) {
             file->failure()->throw_error();
         }
@@ -607,7 +637,7 @@ task<void> response_stream_sink::send_response(http_response& response, http_buf
                 fail_write(written.error_, "failed to write HTTP file response");
             }
         } else {
-            const auto written = co_await write_to_stream(std::array<asio::const_buffer, 2>{asio::buffer(head_.view()), asio::buffer(start.body_)});
+            const auto written = co_await write_to_stream(std::array<asio::const_buffer, 2>{asio::buffer(head_.view()), asio::buffer(start.body_)}, start.head_bytes_, (std::numeric_limits<std::size_t>::max)());
             if (written.error_) {
                 fail_write(written.error_, "failed to write HTTP response");
             }
@@ -646,7 +676,6 @@ task<void> response_stream_sink::commit_head(http_response_trailer_intent traile
         }
         connection_plan_ = stream_head.connection_plan();
         framing_ = stream_head.response_head_plan().framing().kind();
-        remaining_content_length_ = stream_head.response_head_plan().framing().content_length();
         return stream_head.commit_plan();
     });
     arm_peer_monitor();
@@ -655,7 +684,7 @@ task<void> response_stream_sink::commit_head(http_response_trailer_intent traile
     // in that write, which completes only once both reached the transport.
     // Every other head is sent now: unknown-length content may be produced
     // in real time, and a bodyless or empty message has already ended.
-    if (framing_ == http1_framing_kind::known_length && remaining_content_length_ != 0) {
+    if (framing_ == http1_framing_kind::known_length && !state_.ended() && state_.remaining() != 0) {
         co_return;
     }
     std::error_code ec;
@@ -666,6 +695,9 @@ task<void> response_stream_sink::commit_head(http_response_trailer_intent traile
     }
     if (ec) {
         fail_write(ec, "failed to write HTTP response stream head");
+    }
+    if (state_.ended()) {
+        state_.mark_ended();
     }
 }
 
@@ -686,48 +718,95 @@ task<void> response_stream_sink::write(std::string_view chunk, const shared_byte
     });
 }
 
-task<void> response_stream_sink::write_encoded(std::string_view chunk, bool coalesce) {
-    if (chunk.empty()) {
+task<std::size_t> response_stream_sink::wait_writable() {
+    ensure_peer_writable();
+    state_.ensure_body_allowed();
+    const auto remaining = state_.remaining();
+    if (remaining == 0) {
+        co_return std::size_t{0};
+    }
+    const connection_scanner::entry::phase_scope write_phase(scanner_entry_, connection_scanner::phase::writing);
+    const auto waiting = state_.tracker().backpressure();
+    const auto completion = co_await ruvia::async_asio([this](auto handler) {
+        stream_.raw_socket().async_wait(asio::socket_base::wait_write, std::move(handler));
+    });
+    if (completion.code()) {
+        fail_write(completion.code(), "failed to wait for HTTP response capacity");
+    }
+    ensure_peer_writable();
+    const auto hint = http_streaming_response_compression::input_slice_bytes;
+    co_return remaining && *remaining < hint ? static_cast<std::size_t>(*remaining) : hint;
+}
+
+task<void> response_stream_sink::writev(std::span<const outbound_bytes> chunks) {
+    ensure_peer_writable();
+    state_.validate_batch(chunks);
+    if (compression_.active()) {
+        for (const auto& chunk : chunks) {
+            if (!chunk.empty()) {
+                co_await write(chunk.text(), chunk.shared());
+            }
+        }
         co_return;
     }
+    while (!chunks.empty()) {
+        // Reserve one slot each for the head/chunk size and the terminator.
+        std::array<asio::const_buffer, gather_limit> buffers{};
+        std::size_t size = 0;
+        for (std::size_t i = 1; i + 1 < buffers.size() && !chunks.empty();) {
+            const auto text = chunks.front().text();
+            chunks = chunks.subspan(1);
+            if (!text.empty()) {
+                buffers[i++] = asio::buffer(text);
+                size += text.size();
+            }
+        }
+        if (size != 0) {
+            co_await write_frame(buffers, size, false);
+        }
+    }
+}
 
-    // Raw body bytes need no framing; Asio's buffer preparation drops the
-    // empty trailing views, so neither the socket gather nor TLS
-    // linearisation copies a lone chunk.
-    std::array<asio::const_buffer, 3> buffers{asio::buffer(chunk)};
-    std::optional<http1_chunk_header> chunk_header;
-    const auto payload = plan_stream_payload(framing_, remaining_content_length_, chunk.size(), !head_.view().empty());
+task<void> response_stream_sink::write_encoded(std::string_view chunk, bool coalesce) {
+    return write_frame(std::array<asio::const_buffer, 3>{{{}, asio::buffer(chunk), {}}}, chunk.size(), coalesce);
+}
+
+template <std::size_t buffer_count>
+task<void> response_stream_sink::write_frame(std::array<asio::const_buffer, buffer_count> buffers, std::size_t size, bool coalesce) {
+    if (size == 0) {
+        co_return;
+    }
+    const auto payload = plan_stream_payload(framing_, state_.remaining().value_or(0), size, !head_.view().empty());
     if (payload == http1_stream_payload::overrun) {
         state_.mark_aborted();
         throw std::length_error("HTTP/1 response exceeds Content-Length");
     }
+    std::optional<http1_chunk_header> chunk_header;
     if (payload == http1_stream_payload::head_and_data) {
-        buffers = {asio::buffer(head_.view()), asio::buffer(chunk), asio::const_buffer{}};
-        const auto first_frame_bytes = head_.view().size() + chunk.size();
-        if (coalesce && first_frame_bytes > tls_gather_coalesce_threshold && first_frame_bytes <= server_tls_max_record_plaintext_bytes) {
-            coalesce_tls_frame(buffers, head_.view(), chunk, {});
-        }
+        buffers.front() = asio::buffer(head_.view());
     } else if (payload == http1_stream_payload::chunk) {
-        chunk_header.emplace(chunk.size());
-        buffers = {asio::buffer(chunk_header->view()), asio::buffer(chunk), asio::buffer(http1_chunk_data_terminator)};
-        if (coalesce) {
-            coalesce_tls_frame(buffers, chunk_header->view(), chunk, http1_chunk_data_terminator);
+        chunk_header.emplace(size);
+        buffers.front() = asio::buffer(chunk_header->view());
+        buffers.back() = asio::buffer(http1_chunk_data_terminator);
+    }
+    const auto prefix = buffers.front().size();
+    if constexpr (buffer_count == 3) {
+        const auto frame_bytes = prefix + size;
+        if (coalesce && (payload == http1_stream_payload::chunk || (payload == http1_stream_payload::head_and_data && frame_bytes > tls_gather_coalesce_threshold && frame_bytes <= server_tls_max_record_plaintext_bytes))) {
+            const auto chunk = std::string_view(static_cast<const char*>(buffers[1].data()), size);
+            if (chunk_header) {
+                coalesce_tls_frame(buffers, chunk_header->view(), chunk, http1_chunk_data_terminator);
+            } else {
+                coalesce_tls_frame(buffers, head_.view(), chunk, {});
+            }
         }
     }
-    // A close-delimited body is written raw; the connection close (forced
-    // once the stream ends) is what delimits the message.
-    std::error_code ec;
-    {
-        const connection_scanner::entry::phase_scope write_phase(scanner_entry_, connection_scanner::phase::writing);
-        const auto write_result = co_await write_to_stream(buffers);
-        ec = write_result.error_;
+    const connection_scanner::entry::phase_scope write_phase(scanner_entry_, connection_scanner::phase::writing);
+    const auto result = co_await write_to_stream(buffers, prefix, size);
+    if (result.error_) {
+        fail_write(result.error_, "failed to write HTTP response stream body");
     }
-    if (ec) {
-        fail_write(ec, "failed to write HTTP response stream body");
-    }
-    if (framing_ == http1_framing_kind::known_length) {
-        remaining_content_length_ -= chunk.size();
-    }
+    state_.submitted(size);
     if (payload == http1_stream_payload::head_and_data) {
         head_.reset();
     }
@@ -766,7 +845,7 @@ task<void> response_stream_sink::end(http_field_snapshot trailers) {
     if (framing_ == http1_framing_kind::known_length) {
         // A stream that ends short of its Content-Length is an incomplete
         // message: the connection closes so the client sees it (RFC 9112 §8).
-        if (remaining_content_length_ != 0) {
+        if (state_.remaining() != 0) {
             state_.mark_aborted();
             throw std::invalid_argument("HTTP/1 response ended before its declared Content-Length");
         }
@@ -816,7 +895,7 @@ task<http1_session_request_completion> dispatch_http_response_stream_route(http1
     const stop_group request_stop{d.base_route_services_.stop_token(), peer_stop.token()};
     const auto request_stop_token = request_stop.token();
     d.base_route_services_.io().bind_stop_token(request_stop_token, peer_stop);
-    response_stream_sink response_sink(d.stream_, *d.options_.codecs_, response_head, d.scanner_entry_, d.base_route_services_.worker(), d.tail_.cors(d.options_), stream_plan, plan_http1_response_stream(d.parsed_, close_policy, http1_request_body_consumption::complete), body_state.reader(), *d.tail_.coding_policy().selection(), d.options_.compression(), peer_stop, d.request_pipelined_);
+    response_stream_sink response_sink(d.stream_, *d.options_.codecs_, response_head, d.scanner_entry_, d.base_route_services_.worker(), d.tail_.cors(d.options_), stream_plan, plan_http1_response_stream(d.parsed_, close_policy, http1_request_body_consumption::complete), body_state.reader(), *d.tail_.coding_policy().selection(), d.options_.compression(), peer_stop, d.request_pipelined_, d.tail_.send_tracker());
 
     // The handler stays in the session's idle deadman phase; the sink times
     // its own writes.
