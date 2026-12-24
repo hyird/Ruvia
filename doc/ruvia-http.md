@@ -162,7 +162,7 @@ if (step.holds<ruvia::decode_need_input>()) {
   - **跨表达式留存借用**：保存在选项聚合或消息视图中的入口使用 [`borrowed_text`](#api-borrowed-text-h) 或 [`borrowed_span<T>`](#api-borrowed-text-h)，以 `= delete` 重载拒绝绑定右值临时拥有型连续容器与 `std::initializer_list`；返回借用的访问器标注 [`RUVIA_LIFETIMEBOUND`](#api-byte-view-h)。
   - **当前调用同步消费序列**：仅在当前完整调用表达式内同步读取完毕的只读列表形参使用按值传递、不可拷贝/不可移动的 [`argument_list<T>`](#api-borrowed-text-h)，同时接受 `{...}` 花括号列表、具名/临时连续容器与 `std::span`；但若元素本身携带借用视图（如 [`http_header_view`](#api-http-header-h)），其指向的底层字符存储是仅在调用期内消费还是被返回值继续借用，由具体 API 契约规定。
   - **空 C 字符串指针规整**：`borrowed_text(const char*)`、`http_header_view(const char*, const char*)`、`http_forwarded_header_spec(const char*, ...)` 对带类型的空 `const char*` 均安全规整为空视图（不调用 `strlen(nullptr)`）；拥有型出站负载 [`outbound_bytes`](#api-outbound-bytes-h) 显式 `outbound_bytes(std::nullptr_t) = delete` 拒绝无类型 `nullptr` 字面量，并在运行期将带类型的空 `const char*` / `char*` 安全规整为空文本。
-  - **左值借用与右值 `take_*() &&` 提取后状态**：借用宿主内部存储的访问器及 HTTP/1 正文解码入口限定为左值（`&` / `const&`），对应右值重载为 `= delete`。右值 `take_*() &&` 提取按宿主职责分为两类：① **单次提取解析器状态机**（[`http1_server_request_parser::take_parsed_request() &&`](#api-http1-server-request-h)）一次性移出 `request_`、`body_plan_` 与 `connection_plan_` 并在原处留下默认值，解析器仍保持 `finished` 终态（再次 `parse()` 抛 `std::logic_error`），此后只应 `reset()` 或析构；② **值对象、事件载体与聚合计划对象**（`outbound_bytes::take_text()/take_bytes()`、`http_response::take_headers()/take_body()`、`multipart_part::take_name()/take_filename()/take_content_type()`、`prepared_http1_client_request::take_exchange_state()`、`http_client_resolved_redirect::take_target()/take_host()`、`http1_websocket_handshake_plan::take_subprotocol()`、`http_stream_data_event::take_bytes()/take_text()/take_credit()` 等）仅移出并腾空对应子字段，其余状态仍有效可观察，但须遵守依赖该子字段的前置条件或调用顺序（如 [`http_client_resolved_redirect::take_host()`](#api-http-client-redirect-h) 后调用 `origin()` 抛 `std::invalid_argument`，[`http1_websocket_handshake_plan::take_subprotocol()`](#api-websocket-handshake-h) 后 `for_each_response_part()` 不再输出 `Sec-WebSocket-Protocol`）。
+  - **左值借用与右值 `take_*() &&` 提取后状态**：借用宿主内部存储的访问器及 HTTP/1 正文解码入口限定为左值（`&` / `const&`），对应右值重载为 `= delete`。右值 `take_*() &&` 提取按宿主职责分为两类：① **单次提取解析器状态机**（[`http1_server_request_parser::take_parsed_request() &&`](#api-http1-server-request-h)）一次性移出 `request_`、`body_plan_` 与 `connection_plan_` 并在原处留下默认值，解析器仍保持 `finished` 终态（再次 `parse()` 抛 `std::logic_error`），此后只应 `reset()` 或析构；② **值对象、事件载体与聚合计划对象**（`outbound_bytes::take_text()/take_bytes()`、`http_response::take_headers()/take_body()/take_body_bytes()`、`multipart_part::take_name()/take_filename()/take_content_type()`、`prepared_http1_client_request::take_exchange_state()`、`http_client_resolved_redirect::take_target()/take_host()`、`http1_websocket_handshake_plan::take_subprotocol()`、`http_stream_data_event::take_bytes()/take_text()/take_credit()` 等）仅移出并腾空对应子字段，其余状态仍有效可观察，但须遵守依赖该子字段的前置条件或调用顺序（如 [`http_client_resolved_redirect::take_host()`](#api-http-client-redirect-h) 后调用 `origin()` 抛 `std::invalid_argument`，[`http1_websocket_handshake_plan::take_subprotocol()`](#api-websocket-handshake-h) 后 `for_each_response_part()` 不再输出 `Sec-WebSocket-Protocol`）。
 - **借用范围不拥有存储**：`std::span`、`borrowed_span<T>` 与 `http_header_range_view` 满足 `std::ranges::borrowed_range`，其迭代器不依赖视图对象本身存活，但底层字段、文本与容器仍须存活且不发生使视图失效的修改。返回借用的首部查找接受拥有型容器 / 消息左值、临时借用范围，以及 [`http_borrowed_header_source`](#api-http-header-views-h) 允许的借用型临时消息；拒绝临时拥有型容器 / 消息。同步只读参数 `const http_header_range_view&` 可以在一次调用内读取临时 owner，不代表从该调用返回的视图可继续借用它。
 - **线性凭证**：流控信用（[`http_received_data_credit`](#api-http-multiplexed-stream-h)）只可移动；析构时把精确字节数归还签发连接。
 - **回调三要素与异常置毒**：① **持有者与生存期**：连接状态机长期持有的函数指针 + `void* context`（`context` 借用至连接销毁或解绑；[`http3_received_data_credit_sink`](#api-http3-connection-h) 由内部引用计数账本持有并在连接析构时自动解绑）vs 仅单次同步调用期借用的模板 visitor 或函数指针（不跨调用留存）；② **执行上下文与调用次数**：全部在调用方当前线程的触发入口（`feed()` / `read_stream()` / `drain_output_batch()` / `next_event()` / `decode()` / `receive_datagram()` / `next_datagram()` / `expire_timers()` 或信用凭证析构）内同步内联执行，无后台异步投递，按具体入口区分每帧/每字段持续观察与单次事务/构造期回调；③ **重入禁令与异常后果**：标 `noexcept` 的观察器、信用回调与 QUIC 宿主回调严禁抛异常，且除明确声明的例外（[`http2_data_output_observer`](#api-http2-connection-h) 允许在游标提交后继续 `submit_*` 或 `drain_output_batch`）外，回调返回前严禁修改、重入、移动或销毁宿主；允许抛异常的 [`http_capsule_decoder::feed`](#api-http-capsule-h) 回调一旦抛错，解码器进入 `codec_state::failed`（`truncated`），直至显式 `reset()`。
@@ -220,7 +220,7 @@ if (step.holds<ruvia::decode_need_input>()) {
 | [4.14](#api-http-field-section-budget-h) | `ruvia/http_field_section_budget.h` | 无条件 | 字段区段字节与行数预算 |
 | [4.15](#api-http-date-h) | `ruvia/http_date.h` | 无条件 | IMF-fixdate 与 RFC 3339 UTC 格式化与解析 |
 | [4.16](#api-byte-view-h) | `ruvia/byte_view.h` | 无条件 | `std::byte` 只读/可写字节视图与防悬垂转换 |
-| [4.17](#api-outbound-bytes-h) | `ruvia/outbound_bytes.h` | 无条件 | 出站字节立即拥有化与右值零拷贝接管 |
+| [4.17](#api-outbound-bytes-h) | `ruvia/outbound_bytes.h` | 无条件 | 出站字节拥有者与共享不可变字节区间 |
 | [5.1](#api-http-field-syntax-h) | `ruvia/http_field_syntax.h` | 无条件 | RFC 9110 字段行词法、引号字符串、列表/参数扫描与 `Upgrade` |
 | [5.2](#api-http-header-h) | `ruvia/http_header.h` | 无条件 | 核心首部值类型与连续单块容器 |
 | [5.3](#api-http-header-views-h) | `ruvia/http_header_views.h` | 无条件 | 首部集合概念、类型擦除视图、查找与可变首部参数 |
@@ -1901,7 +1901,52 @@ std::string_view as_chars(std::initializer_list<element_type>) = delete;
 ### 4.17 `"ruvia/outbound_bytes.h"`
 <a id="api-outbound-bytes-h"></a>
 
-出站写操作（响应构建器、流式写出、WebSocket 发送、测试请求等）的统一字节拥有者：借用输入在构造期复制一次，精确右值容器零拷贝 O(1) 接管，空输入零堆分配。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h) 与 [`"ruvia/byte_view.h"`](#api-byte-view-h)。源码：[`ruvia-http/include/ruvia/outbound_bytes.h`](../ruvia-http/include/ruvia/outbound_bytes.h)
+出站写操作（响应构建器、流式写出、WebSocket 发送、测试请求等）使用 `outbound_bytes` 统一持有字节：借用输入在构造期复制一次，精确右值容器和共享不可变缓冲区以 O(1) 接管。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h) 与 [`"ruvia/byte_view.h"`](#api-byte-view-h)。源码：[`ruvia-http/include/ruvia/outbound_bytes.h`](../ruvia-http/include/ruvia/outbound_bytes.h)
+
+#### 4.17.1 `class shared_bytes`
+
+```cpp
+namespace ruvia {
+class shared_bytes final {
+public:
+    // C 限 std::string 或 std::vector<std::byte>
+    template <typename C>
+    shared_bytes(std::shared_ptr<const C> owner);
+    template <typename C>
+    shared_bytes(std::shared_ptr<const C> owner, std::size_t offset, std::size_t count);
+    template <std::same_as<const std::byte[]> array_type>
+    shared_bytes(std::shared_ptr<array_type> owner, std::size_t size);
+
+    shared_bytes(const shared_bytes&) noexcept = default;
+    shared_bytes(shared_bytes&& other) noexcept;
+    shared_bytes& operator=(shared_bytes replacement) noexcept;
+
+    [[nodiscard]] std::size_t size() const noexcept;
+    [[nodiscard]] bool empty() const noexcept;
+    [[nodiscard]] byte_view bytes() const& noexcept RUVIA_LIFETIMEBOUND;
+    byte_view bytes() const&& = delete;
+    [[nodiscard]] std::string_view text() const& noexcept RUVIA_LIFETIMEBOUND;
+    std::string_view text() const&& = delete;
+    [[nodiscard]] shared_bytes slice(std::size_t offset, std::size_t count) const;
+};
+}
+```
+
+`shared_bytes` 持有不可变字节区间。复制、赋值与 `slice()` 共享原存储，不复制正文；移动后源为空。`text()` 与 `bytes()` 仅借用该区间，需跨所有者寿命保存时应复制 `shared_bytes` 本身。`offset`、`count` 和 `size` 均以字节计，`slice()` 的偏移相对于当前区间。允许零长度（含末尾空区间）；区间越界抛 `std::invalid_argument`。
+
+即使长度为零，传入的 `shared_ptr` 也必须有控制块且 `get()` 非空，否则抛 `std::invalid_argument`。可用别名 `shared_ptr<const std::byte[]>` 引用自定义缓存中的连续字节；数组不携带长度，调用方须确保从 `get()` 起至少有 `size` 个可读字节。所有共享入口均要求底层存储随所有者保活，且在最后一个使用者释放前不得通过其他别名修改或迁移这些字节。
+
+```cpp
+auto cache = std::make_shared<const std::string>("prefix:body");
+ruvia::shared_bytes payload(cache, 7, 4);
+ruvia::http_response response;
+response.body(payload);             // 普通字节正文，共享 "body"
+auto tail = payload.slice(1, 3);   // 共享 "ody"
+```
+
+这里的零拷贝指接管或切分时不复制正文；编码、协议分帧及传输仍可能复制字节。
+
+#### 4.17.2 `class outbound_bytes`
 
 ```cpp
 namespace ruvia {
@@ -1914,6 +1959,9 @@ public:
     outbound_bytes(string_type&& owned) noexcept;
     template <std::same_as<std::vector<std::byte>> vector_type>
     outbound_bytes(vector_type&& owned) noexcept;
+    outbound_bytes(shared_bytes shared) noexcept;
+    template <typename C>  // C 限 std::string 或 std::vector<std::byte>
+    outbound_bytes(std::shared_ptr<const C> owner);
 
     template <typename source_type>
         requires /* 非 outbound_bytes、可转 std::string_view 且暴露非 const 右值 take_text() -> std::string（或 take_string() -> std::string） */
@@ -1930,9 +1978,9 @@ public:
     outbound_bytes(source_type&& raw_bytes);
 
     outbound_bytes(const outbound_bytes&) = delete;
-    outbound_bytes(outbound_bytes&&) noexcept = default;
+    outbound_bytes(outbound_bytes&& other) noexcept;
     outbound_bytes& operator=(const outbound_bytes&) = delete;
-    outbound_bytes& operator=(outbound_bytes&&) noexcept = default;
+    outbound_bytes& operator=(outbound_bytes&& other) noexcept;
     ~outbound_bytes() = default;
 
     [[nodiscard]] std::size_t size() const noexcept;
@@ -1943,6 +1991,9 @@ public:
 
     [[nodiscard]] byte_view bytes() const& noexcept RUVIA_LIFETIMEBOUND;
     byte_view bytes() const&& = delete;
+
+    [[nodiscard]] const shared_bytes* shared() const& noexcept RUVIA_LIFETIMEBOUND;
+    const shared_bytes* shared() const&& = delete;
 
     [[nodiscard]] std::string take_text() &&;
     std::string take_text() & = delete;
@@ -1957,9 +2008,10 @@ public:
 | --- | --- |
 | 默认构造、拷贝/移动与 `nullptr` | 默认构造为空 `std::string`（零堆分配）；禁拷贝（拷贝构造/赋值 `= delete`），移动构造与移动赋值均为 `noexcept`；`outbound_bytes(std::nullptr_t) = delete` 编译期拒绝无类型 `nullptr` 字面量。 |
 | 零拷贝右值接管构造 | 精确右值 `std::string&&`、`std::vector<std::byte>&&`，以及同时可转 `std::string_view` 并暴露非 `const` 右值 `take_text() -> std::string`（或兼容 `take_string() -> std::string`，两者皆有时优先 `take_text()`）、或可转 `byte_view` 并暴露非 `const` 右值 `take_bytes() -> std::vector<std::byte>` 的右值来源均以 O(1) 零拷贝接管底层缓冲；异常规格继承实际选用的提取器。 |
+| 共享不可变字节 | 隐式接管 `shared_bytes`、`std::shared_ptr<const std::string>` 或 `std::shared_ptr<const std::vector<std::byte>>`；所有者校验同 `shared_bytes`。`shared() const&` 借用当前共享区间；非共享负载返回 `nullptr`。 |
 | 借用复制构造 | 其余可转 `std::string_view` 或 `byte_view` 的来源在构造期复制一次为自有 `std::string` 存储（可能抛 `std::bad_alloc`），调用方缓冲可在构造返回后立即释放；带类型的空 `const char*` / `char*` 安全规整为空负载（零分配，不触发 `strlen(nullptr)`）。 |
 | `size()` / `empty()` / `text() const&` / `bytes() const&` | 左值只读查询与视图借用（右值 `text() const&&` 与 `bytes() const&&` 均为 `= delete`）。 |
-| `take_text() &&` / `take_bytes() &&` | 右值提取拥有型 `std::string` 或 `std::vector<std::byte>`（左值重载 `= delete`）。**非 `noexcept`**：当前底层恰持有请求表示时 O(1) 零拷贝移出；跨表示提取（从 `std::vector<std::byte>` 调 `take_text()` 或从 `std::string` 调 `take_bytes()`）在非空时需分配并复制字节（抛 `std::bad_alloc` 时具强异常安全保证，原负载保持不变）。提取成功或对象被移动后，源 `outbound_bytes` 重置为空 `std::string`（`empty() == true`、`size() == 0`），仍可安全观察、重赋值或析构。 |
+| `take_text() &&` / `take_bytes() &&` | 右值提取独占的 `std::string` 或 `std::vector<std::byte>`（左值重载 `= delete`）。底层恰好独占请求的表示时 O(1) 移出；从共享区间或不同表示提取时复制字节，成功后释放原负载，分配失败则原负载不变。提取成功或对象被移动后，源为空，仍可安全观察、再次提取或重赋值。 |
 
 ## 5. 首部与请求模型
 
@@ -3109,6 +3161,9 @@ public:
     [[nodiscard]] std::span<const std::byte> body_bytes() const& noexcept RUVIA_LIFETIMEBOUND;
     [[nodiscard]] std::span<const std::byte> body_bytes() const&& = delete;
     [[nodiscard]] std::string take_body() &&;
+    [[nodiscard]] outbound_bytes take_body_bytes() &&;
+    [[nodiscard]] const shared_bytes* shared_body() const& noexcept RUVIA_LIFETIMEBOUND;
+    const shared_bytes* shared_body() const&& = delete;
     [[nodiscard]] std::optional<http_response_file_view> file_body() const& noexcept RUVIA_LIFETIMEBOUND;
     [[nodiscard]] std::optional<http_response_file_view> file_body() const&& = delete;
     [[nodiscard]] bool has_multipart_file_body() const noexcept;
@@ -3128,7 +3183,8 @@ public:
     template <std::same_as<std::string> string_type>
     void body(string_type&& value) noexcept;
     template <std::same_as<outbound_bytes> payload_type>
-    void body(payload_type&& value);
+    void body(payload_type&& value) noexcept;
+    void body(shared_bytes value) noexcept;
     void static_body(static_text value) noexcept;
     void static_body(static_bytes value) noexcept;
     void file_representation_body(std::string&& value) noexcept;
@@ -3168,7 +3224,8 @@ public:
 
 | 成员 | 语义 |
 | --- | --- |
-| `body()` / `body_bytes()` | 字节正文（复制、拥有、静态借用或 `file_representation_body`）的文本视图（`std::string_view`）或字节视图（`std::span<const std::byte>`，同一存储）；文件、multipart 文件与空正文返回空视图。 |
+| `body()` / `body_bytes()` | 字节正文（复制、独占、共享、静态借用或 `file_representation_body`）的文本视图（`std::string_view`）或字节视图（`std::span<const std::byte>`，同一存储）；文件、multipart 文件与空正文返回空视图。 |
+| `shared_body() const&` | 借用共享字节正文（包含共享的 `file_representation_body` 及零长度共享区间）；其他正文返回 `nullptr`。复制 `*response.shared_body()` 可独立保活，指针本身不延长寿命。 |
 | `file_body() const&` | 文件正文或 multipart 文件正文时返回 [`http_response_file_view`](#api-http-response-body-h)（multipart 时描述整个文件 `[0, size)`），否则 `std::nullopt`。 |
 | `has_multipart_file_body()` | 正文为 `multipart_file_body()` 设置的 `multipart/byteranges` 文件正文时为 `true`。 |
 | `has_file_representation()` | 正文来自 `file_body()`、`multipart_file_body()` 或 `file_representation_body()` 时为 `true`：这些字节是文件的表示，发送方原样传送（例如不再做动态内容编码）。 |
@@ -3178,14 +3235,15 @@ public:
 
 长度为零的文件片段仍然存在，调用方必须完成适用的文件校验（打开、identity 验证），不能因写计划 `send_body() == false` 就丢弃它；`send_body()` 只表示方法/状态允许且正文长度非零时需要传送 payload（见 [`http_buffered_response_write_plan`](#api-http-response-body-h)）。
 
-`take_body() &&` 移出独占字节或复制静态、共享字节；成功后清空正文、保留首部。文件计划须由驱动读取；对其调用会抛 `std::logic_error`，不改变响应。
+`take_body_bytes() &&` 以 `outbound_bytes` 移出独占或共享正文（O(1)），静态正文则复制。`take_body() &&` 返回 `std::string`，仅独占字符串可直接移出，其他字节表示需复制。两者成功后清空正文、保留状态码及首部；分配失败时响应不变。文件和 multipart 文件计划须由驱动读取，调用任一提取入口均抛 `std::logic_error`，不改变响应。
 
 正文设置（每次设置都替换整个正文：先发布完整的新表示，再释放旧正文资源；释放回调中重入替换的结果保留。重新设置正文会清除 HEAD 元数据标记）：
 
 | 成员 | 语义 |
 | --- | --- |
 | `body(std::string_view)` / `body(bytes_type&&)` | 复制文本或任意可转 `byte_view` 的字节切片（含 `std::vector<std::byte>`、`byte_view`）；空输入得到空正文（无 segment）。分配失败抛分配异常且正文不变。 |
-| `body(std::string&&) noexcept` / `body(outbound_bytes&&)` | 精确的非 `const` `std::string` 右值直接零拷贝接管存储；`outbound_bytes` 右值通过 `std::move(value).take_text()` 移交缓冲（`outbound_bytes` 持有 `std::string` 时零拷贝移出，持有非空 `std::vector<std::byte>` 时需分配复制故非 `noexcept`，抛 `std::bad_alloc` 时原响应与 `value` 均保持不变）；空输入得到空正文。 |
+| `body(std::string&&) noexcept` / `body(outbound_bytes&&) noexcept` | 直接接管非 `const` 右值的独占或共享缓冲，不转换为字符串，也不标记为文件表示。 |
+| `body(shared_bytes) noexcept` | 共享不可变区间，不复制正文，按普通非文件字节处理。可直接传入 `std::shared_ptr<const std::string>` 或 `std::shared_ptr<const std::vector<std::byte>>`；构造 `shared_bytes` 时所有者无效会抛 `std::invalid_argument`，原响应不变。 |
 | `static_body(static_text) noexcept` / `static_body(static_bytes) noexcept` | 零拷贝借用经编译期检查的[静态文本或字节](#api-borrowed-text-h)；空输入得到空正文。 |
 | `file_representation_body(std::string&&) noexcept` | 接管从文件读取的字节（整个文件、一个字节范围或 multipart byteranges 负载）。与 `body()` 的设置重载不同，即使为空也保持文件表示（`has_file_representation() == true`）。 |
 | `file_representation_body(std::shared_ptr<const std::string> value)` | 保活完整的不可变缓冲，不复制字节；空字符串仍保留文件表示。指针为空或不持有所有权时抛 `std::invalid_argument`，响应不变。 |
@@ -3363,7 +3421,7 @@ response.commit_headers(std::move(staged));   // 不分配、不失败；staged 
 ### 6.3 `"ruvia/http_response_body.h"`
 <a id="api-http-response-body-h"></a>
 
-响应体的公开词汇：原生路径类型别名、文件 identity、文件描述符所有权、文件视图、正文片段视图，以及由“请求方法 × 响应状态”决定的正文计划与缓冲写计划（HEAD / `1xx` / `204` / `205` / `304` / CONNECT 规则的唯一定义处）。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_message.h"`](#api-http-message-h)（`http_known_method`）、[`"ruvia/http_range.h"`](#api-http-range-h)（`http_multipart_byte_range_plan`）、[`"ruvia/http_status.h"`](#api-http-status-h)。正文存储本身是未公开的实现类型，只能通过 [`http_response`](#api-http-response-h) 的成员设置与观察。源码：[`ruvia-http/include/ruvia/http_response_body.h`](../ruvia-http/include/ruvia/http_response_body.h)
+响应体的公开词汇：原生路径类型别名、文件 identity、文件描述符所有权、文件视图、正文片段视图，以及由“请求方法 × 响应状态”决定的正文计划与缓冲写计划（HEAD / `1xx` / `204` / `205` / `304` / CONNECT 规则的唯一定义处）。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_message.h"`](#api-http-message-h)（`http_known_method`）、[`"ruvia/http_range.h"`](#api-http-range-h)（`http_multipart_byte_range_plan`）、[`"ruvia/http_status.h"`](#api-http-status-h)、[`"ruvia/outbound_bytes.h"`](#api-outbound-bytes-h)。正文存储本身是未公开的实现类型，只能通过 [`http_response`](#api-http-response-h) 的成员设置与观察。源码：[`ruvia-http/include/ruvia/http_response_body.h`](../ruvia-http/include/ruvia/http_response_body.h)
 
 #### 6.3.1 原生路径与文件切片
 

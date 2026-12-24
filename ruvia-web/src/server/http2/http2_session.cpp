@@ -233,6 +233,9 @@ http2_sans_io_session_engine::http2_sans_io_session_engine(asio::any_io_executor
     // A plaintext handoff reuses the HTTP/1 scanner entry. It now tracks a
     // multiplexed session, not an unadmitted HTTP/1 request-head read.
     base_services_.bind_routes(routes_);
+    http_multiplex_progress_access::observe_retired_resets(connection_, [](void* target, http_stream_id stream_id) noexcept {
+        static_cast<http2_data_output_budget*>(target)->reset_pending_write(stream_id);
+    }, &output_budget_);
     session_.scanner_entry().bind_lifecycle(base_services_.connection_lifecycle_value());
     set_inactivity_phase();
     session_.scanner_entry().register_periodic_check(scanner_checks_, this, [](void* target, std::int64_t now_ms) noexcept {
@@ -254,7 +257,7 @@ void http2_sans_io_session_engine::take_output(std::string& output) {
     (void)connection_.drain_output_batch(http2_data_output_credit_slots * http2_data_output_credit_bytes + 4096, output, [](void* context_value, http_stream_id stream_id, std::size_t payload_bytes) noexcept {
         static_cast<http2_data_output_budget*>(context_value)->note_data_output(stream_id, payload_bytes);
     }, &output_budget_);
-    output_write_in_flight_ = !output.empty();
+    output_budget_.begin_socket_write(output.size());
 }
 
 bool http2_sans_io_session_engine::write_failed() const noexcept {
@@ -270,9 +273,8 @@ worker_signal::wait_operation http2_sans_io_session_engine::wait_for_write() {
 }
 
 void http2_sans_io_session_engine::output_write_completed() noexcept {
-    output_write_in_flight_ = false;
-    finish_drain_if_ready();
     output_budget_.reconcile(connection_, true);
+    finish_drain_if_ready();
 }
 
 void http2_sans_io_session_engine::writer_write_failed(std::error_code error) noexcept {
@@ -381,7 +383,7 @@ void http2_sans_io_session_engine::finish_drain_if_ready() noexcept {
         drain_finished_ = true;
         terminate(std::make_error_code(std::errc::timed_out));
     };
-    drain_timer_.finish_if_ready(!drain_finished_ && connection_.drain_final() && !output_write_in_flight_, stream_runtimes_.empty() && active_handler_tasks_ == 0 && !connection_.wants_write(), on_clean, on_timeout);
+    drain_timer_.finish_if_ready(!drain_finished_ && connection_.drain_final() && !output_budget_.socket_write_in_flight(), stream_runtimes_.empty() && active_handler_tasks_ == 0 && !connection_.wants_write(), on_clean, on_timeout);
 }
 
 void http2_sans_io_session_engine::peer_input_ended() noexcept {
@@ -557,7 +559,7 @@ struct http2_sans_io_session_engine::dispatch_adapter final {
         storage.emplace(engine_.session_.services().worker(), engine_.connection_, stream_id_, runtime_, signal_, engine_.write_signal_, continue_output);
     }
     void emplace_response_sink(std::optional<response_sink_type>& storage, http_known_method method, worker_codecs& codecs, http_response_coding_selection coding, const compression_config* compression, const http_cors_policy* cors) const {
-        storage.emplace(engine_.connection_, stream_id_, runtime_, engine_.write_signal_, signal_, engine_.output_budget_, method, codecs, coding, compression, cors);
+        storage.emplace(engine_.connection_, stream_id_, runtime_, engine_.write_signal_, signal_, engine_.output_budget_, writer(), method, codecs, coding, compression, cors);
     }
     void reset_stream(bool cancelled) const noexcept {
         engine_.reset_stream_no_throw(stream_id_, cancelled ? http2_error_code::cancel : http2_error_code::internal_error);

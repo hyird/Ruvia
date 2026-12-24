@@ -1,10 +1,10 @@
-// Static files: c.file(...), c.static_file(...), static_root_snapshot, a document root,
+// Static files: c.send_file(...), c.static_file(...), static_root_snapshot, a document root,
 // response-validator/range-request policies and gzip configuration.
 //
 // A standalone static_root_snapshot is immutable. application document roots refresh every
 // second; see the commented interval configuration below.
 // Run ruvia_example_files_static, then GET http://127.0.0.1:8083/index.html
-// or /files/assets/hello.txt. /files/download describes a file-backed response.
+// or /files/assets/hello.txt. /files/download waits for local delivery.
 // Try Range: bytes=0-4 (206), If-None-Match with the returned ETag (304), and
 // Accept-Encoding: gzip. Compression depends on type, size, and negotiation.
 // The document root refreshes; the explicitly constructed static_root_snapshot is a
@@ -30,7 +30,7 @@ std::filesystem::path examples_root() {
     return std::filesystem::path(RUVIA_EXAMPLES_SOURCE_DIR);
 }
 
-// c.file() copies its path before returning its task; still build a fixed path
+// c.send_file() copies its path before returning its task; still build a fixed path
 // once, not per request. UTF-8 text such as a std::string or a literal works too.
 const std::filesystem::path& download_path() {
     static const std::filesystem::path path = examples_root() / "public" / "hello.txt";
@@ -49,10 +49,11 @@ public:
     RUVIA_ROUTES_END
 
 private:
-    // file() and static_file() open the file on the blocking pool and
-    // complete with the settled response (status, validators, framing).
-    ruvia::task<ruvia::http_response> download(ruvia::buffered_context& c) {
-        return c.file({.path_ = download_path(), .content_type_ = "text/plain; charset=utf-8"});
+    // Unlike file(), send_file() returns only after the transport write.
+    // The result counts response content, not bytes acknowledged by the peer.
+    ruvia::task<void> download(ruvia::stream_context& stream) {
+        const auto sent = co_await stream.send_file({.path_ = download_path(), .content_type_ = "text/plain; charset=utf-8"});
+        std::cout << "download: " << sent.body_bytes_ << " body bytes\n";
     }
 
     ruvia::task<ruvia::http_response> asset(ruvia::buffered_context& c) {

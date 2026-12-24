@@ -324,6 +324,25 @@ TEST(Ruvia, http2_compression_ws_failure_and_overlapping_decode) {
 }
 #endif
 
+TEST(Ruvia, http1_awaited_shared_response_counts_the_encoded_body) {
+    ruvia::blocking_pool blocking({.thread_count_ = 1});
+    std::optional<ruvia::response_send_result> sent;
+    ruvia::test::standalone_server_runner server(
+        [&sent](ruvia::router& routes) {
+        routes.get("/cached", [&sent](ruvia::stream_context& c) -> ruvia::task<void> {
+            auto cache = std::make_shared<const std::string>(large_body + large_body);
+            sent = co_await c.send(c.text(std::move(cache)));
+        });
+    },
+        {.server_ = compressing_server(), .workers_ = {.loop_count_ = 1, .blocking_pool_ = &blocking}});
+    const auto wire = fetch(server.endpoint(), req_str("GET", "/cached", "Accept-Encoding: gzip\r\n"));
+    server.finish();
+    const auto body = response_body(wire);
+    const auto decoded = ruvia::decode_http_content(std::array{ruvia::http_content_coding::gzip}, body, {.max_decoded_bytes_ = large_body.size() * 2});
+    ASSERT_TRUE(decoded && *decoded == large_body + large_body);
+    EXPECT_TRUE(sent && sent->status_ == ruvia::http_status::ok && sent->body_bytes_ == body.size());
+}
+
 TEST(Ruvia, http1_streaming_compression_codec_reuse_and_request_decoding_offload) {
     auto server = make_compression_server();
     // 1. Streaming HEAD/GET (identity & gzip), declared CL -> chunked, peer RST recovery.

@@ -25,6 +25,7 @@
 #include "context/http_request_admission.h"
 #include "context/response_coding_policy.h"
 #include "file/response_file.h"
+#include "http3_quic_output_access.h"
 #include "http_multiplexed_stream_access.h"
 #include "http_validated_trailers_access.h"
 #include "ruvia/http3_quic_connection.h"
@@ -552,7 +553,9 @@ void http3_session::on_stream_close(const http_stream_closed_event& event) noexc
         return;
     }
     stream->mark_closed();
-    if (event.try_http3_error().value_or(http3_error_code::no_error) != http3_error_code::no_error) {
+    // Even H3_NO_ERROR can accompany a cancellation. Clean FIN+FIN
+    // retirement never interrupts an outstanding local write.
+    if (stream->response_write_pending() || event.try_http3_error().value_or(http3_error_code::no_error) != http3_error_code::no_error) {
         stream->mark_aborted();
     }
     if (auto* signal = stream->signal()) {
@@ -562,6 +565,11 @@ void http3_session::on_stream_close(const http_stream_closed_event& event) noexc
 }
 
 void http3_session::wake_output_waiters() noexcept {
+    if (connection_->closed()) {
+        // The writer can still be suspended in wait_writable().
+        terminate(std::make_error_code(std::errc::connection_aborted));
+        return;
+    }
     wake_multiplexed_output_waiters(codec(), streams_, std::exchange(datagram_output_blocked_, false));
 }
 
@@ -748,7 +756,7 @@ task<void> http3_session::dispatch_one(http_stream_id stream_id) {
                 return stream_.id();
             }
             [[nodiscard]] http3_buffered_response_writer& writer() const noexcept {
-                return session_.buffered_response_writer_;
+                return session_.writer();
             }
             void emplace_body_reader(std::optional<body_reader_binding<body_reader_type>>& storage, http_interim_response_output* continue_output) const {
                 storage.emplace(session_.services_.worker_, session_, stream_, signal_, continue_output);
@@ -851,7 +859,16 @@ task<void> http3_session::flush() {
     std::size_t burst = 0;
     bool pending_output_wake = false;
     while (lifecycle_ == lifecycle_type::open) {
-        const auto result = connection_->next_datagram(std::span(datagram_bytes_), now());
+        // The codec commits offsets while constructing the packet. Retain
+        // only its stream id across UDP backpressure: a reset may retire the
+        // handler (and its stream) while the socket is blocked.
+        http3_quic_output_access::packet_write write{this, [](void* context_value, http_stream_id id) noexcept {
+            auto* stream = static_cast<http3_session*>(context_value)->find_stream(id);
+            if (stream != nullptr && stream->response_write_pending()) {
+                stream->mark_aborted();
+            }
+        }};
+        const auto result = http3_quic_output_access::next_datagram(*connection_, std::span(datagram_bytes_), now(), &write);
         // Writing can close streams (an acknowledged final frame).
         drain_events();
         if (result.status_ == http3_quic_status::accepted && result.written_bytes_ != 0) {
@@ -863,11 +880,12 @@ task<void> http3_session::flush() {
             const auto interface_index = static_cast<std::uint32_t>(result.path_.user_data_);
             const auto payload = std::span<const std::byte>(datagram_bytes_.data(), result.written_bytes_);
 #if defined(_WIN32)
-            // The acceptor sends it from the listener's socket; a datagram past its
-            // bounded queue is lost, as UDP may lose any, and QUIC recovery resends.
-            if (!endpoint_.send(destination, payload, source, interface_index)) {
-                connection_lifecycle_.note_write(payload.size());
+            runtime_control_completion* completion = nullptr;
+            if (auto* stream = write.stream_ ? find_stream(*write.stream_) : nullptr; stream && stream->response_write_pending() && !stream->aborted()) {
+                ++stream->writes_->submitted_;
+                completion = &stream->writes_->completion_;
             }
+            const auto error = endpoint_.send(destination, payload, source, interface_index, completion);
 #else
             auto error = endpoint_.send(destination, payload, source, interface_index);
             std::optional<connection_scanner::entry::write_scope> write_stall_clock;
@@ -886,17 +904,29 @@ task<void> http3_session::flush() {
                     error = wait_error;
                     break;
                 }
+                if (lifecycle_ != lifecycle_type::open) {
+                    co_return;
+                }
                 error = endpoint_.send(destination, payload, source, interface_index);
                 if (!error) {
                     scanner_entry_.note_write_progress();
                 }
             }
+#endif
             if (!error) {
                 connection_lifecycle_.note_write(payload.size());
             }
-            // Other send errors (an ICMP-reported unreachable peer) lose the datagram
-            // too; QUIC recovery and the idle timeout handle the peer.
-#endif
+            // Ordinary UDP losses are left to QUIC recovery. A handler
+            // awaiting this response must see a failed local handoff.
+            if (write.stream_ && (write.fin_ || error)) {
+                if (auto* stream = find_stream(*write.stream_); stream && stream->response_write_pending() && !stream->aborted()) {
+                    if (error) {
+                        reset_stream(*write.stream_, http3_error_code::internal_error);
+                    } else {
+                        stream->complete_response_write();
+                    }
+                }
+            }
             pending_output_wake = true;
             if (++burst == http3_flush_burst) {
                 burst = 0;

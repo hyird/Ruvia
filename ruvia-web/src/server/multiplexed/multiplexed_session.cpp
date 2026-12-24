@@ -581,38 +581,59 @@ multiplexed_file_read_limiter::slot::~slot() noexcept {
     if (owner_ != nullptr) {
         auto* const owner = std::exchange(owner_, nullptr);
         --owner->active_;
-        owner->released_.notify();
+        owner->wake_next();
     }
 }
 
-multiplexed_file_read_limiter::multiplexed_file_read_limiter(const worker_ref& worker_value, std::size_t max_slots) :
-    released_(worker_value),
-    max_slots_(max_slots) {}
+// Wait on the stream's own signal so reset and shutdown also end a slot
+// wait, even if every slot is held by another flow-controlled stream.
+struct multiplexed_file_read_limiter::waiter final {
+    multiplexed_file_read_limiter& owner_;
+    multiplexed_stream_signal& signal_;
+    waiter* previous_{};
+    waiter* next_{};
+    bool queued_{};
 
-task<std::optional<multiplexed_file_read_limiter::slot>> multiplexed_file_read_limiter::acquire(function_ref<bool() noexcept> stream_ended) {
-    while (active_ >= max_slots_) {
-        co_await released_.wait();
-        if (stream_ended()) {
-            co_return std::nullopt;
+    ~waiter() {
+        (void)owner_.waiters_.remove(*this);
+        owner_.wake_next();
+    }
+};
+
+void multiplexed_file_read_limiter::wake_next() noexcept {
+    if (auto* next = waiters_.front(); next != nullptr && active_ < max_slots_) {
+        next->signal_.wake();
+    }
+}
+
+task<std::optional<multiplexed_file_read_limiter::slot>> multiplexed_file_read_limiter::acquire(multiplexed_stream_signal& signal) {
+    if (active_ >= max_slots_ || waiters_.front() != nullptr) {
+        waiter waiting{*this, signal};
+        waiters_.push_back(waiting);
+        while (!signal.stopped() && (active_ >= max_slots_ || waiters_.front() != &waiting)) {
+            co_await signal.wait();
         }
+    }
+    if (signal.stopped()) {
+        co_return std::nullopt;
     }
     ++active_;
     co_return std::optional<slot>(slot(*this));
 }
 
-task<std::optional<multiplexed_buffered_response_write_result>> multiplexed_file_read_limiter::open_file_body(std::optional<response_file_source>& source, const http_response& response, const response_file_io& file_io, function_ref<bool() noexcept> stream_ended) {
-    source.emplace(response, file_io);
+task<std::optional<multiplexed_buffered_response_write_result>> multiplexed_file_read_limiter::open_file_body(std::optional<response_file_source>& source, const http_response& response, const response_file_io& file_io, multiplexed_stream_signal& signal) {
     bool opened = false;
     {
-        const auto held = co_await acquire(stream_ended);
+        const auto held = co_await acquire(signal);
         if (!held) {
             co_return multiplexed_buffered_response_write_result{};
         }
+        source.emplace(response, response_file_io{file_io.worker_, signal.combined_stop_token(file_io.stop_), file_io.timeout_});
         auto first = source->open_first();
         const auto* ready = std::get_if<bool>(&first);
         opened = ready != nullptr ? *ready : co_await std::move(std::get<task<bool>>(first));
     }
-    if (stream_ended()) {
+    if (signal.stopped()) {
         co_return multiplexed_buffered_response_write_result{};
     }
     if (!opened) {

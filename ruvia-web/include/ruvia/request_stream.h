@@ -64,11 +64,12 @@ using request_stream_websocket_accept = function_ref<task<websocket_accept_resul
 // handler takes part automatically. A callback may explicitly await
 // router::dispatch() to apply its own frozen routes and middleware.
 //
-// The callback selects exactly one response: respond(), stream().commit(),
-// accept_tunnel(), accept_websocket(), or terminal reset()/abort_connection().
-// respond() transfers a complete response to the server, which sends it after
-// the callback returns; it does not commit output to the wire. Before wire commitment, callback failures
-// replace the selected response with the framework's error answer. After wire
+// The callback selects exactly one response: respond(), send()/send_file(),
+// stream().commit(), accept_tunnel(), accept_websocket(), or terminal
+// reset_stream()/abort_connection(). respond() defers delivery until the
+// callback returns; send() and send_file() await the final local write.
+// Before wire commitment, callback failures replace the selected response
+// with the framework's error answer. After wire
 // commitment, a callback exception aborts the stream (HTTP/1: the connection)
 // and reaches connection_failure_. A callback returning without a response
 // answers 500; a committed response stream not explicitly ended is ended.
@@ -77,6 +78,8 @@ using request_stream_websocket_accept = function_ref<task<websocket_accept_resul
 // context, bound to this request's cancellation, including client abandonment.
 class request_stream final : public worker_services_access<request_stream>, public request_exchange<request_stream> {
 public:
+    using request_exchange<request_stream>::send;
+    using request_exchange<request_stream>::send_file;
     using request_exchange<request_stream>::stream;
     using request_exchange<request_stream>::stream_sse;
     using request_exchange<request_stream>::stream_text;

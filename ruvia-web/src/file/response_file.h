@@ -547,6 +547,8 @@ public:
     // 503 file_read_unavailable when the read never completed, otherwise 500
     // file_read_failed. Neither names the file or the system error.
     [[nodiscard]] http_error_view response_error() const noexcept;
+    // A caller awaiting the send must observe a failed read, not a short success.
+    [[noreturn]] void throw_error() const;
 
     // The fault for the connection failure channel, or null for an expected
     // outcome: a file removed, replaced or changed since it was framed, a

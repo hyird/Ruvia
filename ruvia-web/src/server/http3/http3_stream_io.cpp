@@ -2,7 +2,9 @@
 
 #if defined(RUVIA_ENABLE_HTTP3)
 
+#include <algorithm>
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -52,9 +54,13 @@ namespace {
     if (response.body().size() > available) {
         return false;
     }
-    const auto submitted = session.codec().submit_data(stream_id, std::move(response).take_body(), http_stream_end::end_stream);
+    const auto submitted = session.codec().submit_data(stream_id, std::move(response).take_body_bytes(), http_stream_end::end_stream);
     if (submitted.status_ == http_data_submit_status::invalid_message) {
         throw std::length_error("HTTP/3 response exceeds Content-Length");
+    }
+    if (submitted.status_ == http_data_submit_status::closed) {
+        session.reset_stream(stream_id, http3_error_code::internal_error);
+        return true;
     }
     session.wake_writer();
     return true;
@@ -70,10 +76,14 @@ void finish_http3_response_stream(http3_session& session, http_stream_id stream_
 struct http3_buffered_response_adapter final {
     http3_session& session_;
     http_stream_id stream_id_;
+    bool track_write_{false};
     multiplexed_stream_signal* signal_{nullptr};
 
     [[nodiscard]] bool stream_ended() const noexcept {
         return http3_stream_ended(session_, stream_id_);
+    }
+    [[nodiscard]] multiplexed_stream_signal& file_signal() const noexcept {
+        return *session_.find_stream(stream_id_)->signal();
     }
     void reset_internal_error() const noexcept {
         session_.reset_stream(stream_id_, http3_error_code::internal_error);
@@ -116,6 +126,9 @@ struct http3_buffered_response_adapter final {
             throw std::logic_error("HTTP/3 response written for an undispatched stream");
         }
         stream->mark_response_committed();
+        if (track_write_) {
+            stream->begin_response_write();
+        }
         return multiplexed_committed_head{
             .status_ = head_result->body_plan().response_status(),
             .send_body_ = head_result->send_body(),
@@ -180,7 +193,7 @@ struct http3_buffered_response_adapter final {
             co_return;
         }
         session_.wake_writer();
-        if (co_await write_http3_stream_data(session_, stream_id_, *signal_, body) == http3_data_write_status::completed) {
+        if (co_await write_http3_stream_data(session_, stream_id_, *signal_, body, response.shared_body()) == http3_data_write_status::completed) {
             finish_http3_response_stream(session_, stream_id_);
         }
     }
@@ -215,6 +228,35 @@ http3_response_stream_sink::http3_response_stream_sink(http3_session& session, h
     multiplexed_response_stream_sink_base(stream, signal, request_method, codecs, response_coding, compression, cors),
     session_(session) {}
 
+task<multiplexed_buffered_response_write_result> http3_response_stream_sink::write_response(http_response& response, http_buffered_response_write_plan plan) {
+#if defined(_WIN32)
+    stream_.writes_ = std::make_unique<http3_stream::datagram_writes>(signal_.worker());
+#endif
+    return session_.writer().write(stream_.id(), response, std::move(plan), &state_);
+}
+
+task<void> http3_response_stream_sink::await_response_write() {
+    const multiplexed_stream_signal::output_wait_guard waiting(signal_);
+    for (;;) {
+        throw_if_terminated();
+        if (signal_.stopped() || stream_.aborted()) {
+            throw inbound_transport_error(std::make_error_code(std::errc::connection_reset), reset_error_message);
+        }
+        if (!stream_.response_write_pending()) {
+#if defined(_WIN32)
+            auto writes = std::move(stream_.writes_);
+            co_await writes->completion_.wait();
+            throw_if_terminated();
+            if (signal_.stopped() || stream_.aborted() || writes->completion_.completed() != writes->submitted_) {
+                throw inbound_transport_error(std::make_error_code(std::errc::io_error), "HTTP/3 response datagram write failed");
+            }
+#endif
+            co_return;
+        }
+        co_await signal_.wait();
+    }
+}
+
 bool http3_response_stream_sink::stream_aborted() const noexcept {
     return stream_.aborted();
 }
@@ -234,8 +276,8 @@ http_response_stream_commit_plan http3_response_stream_sink::submit_streaming_he
     throw std::logic_error("HTTP/3 streaming response head submission failed");
 }
 
-task<http3_data_write_status> http3_response_stream_sink::write_encoded_data(std::string_view chunk) {
-    return write_http3_stream_data(session_, stream_.id(), signal_, chunk);
+task<http3_data_write_status> http3_response_stream_sink::write_encoded_data(std::string_view chunk, const shared_bytes* shared) {
+    return write_http3_stream_data(session_, stream_.id(), signal_, chunk, shared);
 }
 
 void http3_response_stream_sink::check_encoded_data_write(http3_data_write_status status) {
@@ -320,26 +362,35 @@ bool http3_tunnel_transport::receive_ended() const noexcept {
     return stream_.request_ended();
 }
 
-task<http3_data_write_status> write_http3_stream_data(http3_session& session, http_stream_id stream_id, multiplexed_stream_signal& signal, std::string_view bytes) {
+task<http3_data_write_status> write_http3_stream_data(http3_session& session, http_stream_id stream_id, multiplexed_stream_signal& signal, std::string_view bytes, const shared_bytes* shared) {
     const multiplexed_stream_signal::output_operation_guard operation(signal);
     while (!bytes.empty()) {
         if (signal.terminated()) {
             co_return http3_data_write_status::terminated;
         }
-        if (session.codec().available_output_bytes(stream_id) == 0) {
+        auto available = session.codec().available_output_bytes(stream_id);
+        if (available == 0) {
             if (!(co_await await_output_budget(session, stream_id, signal))) {
                 co_return signal.terminated() ? http3_data_write_status::terminated : http3_data_write_status::stream_aborted;
+            }
+            if (shared) {
+                available = session.codec().available_output_bytes(stream_id);
             }
         } else if (signal.stopped() || stream_aborted(session, stream_id)) {
             co_return signal.terminated() ? http3_data_write_status::terminated : http3_data_write_status::stream_aborted;
         }
-        const auto submitted = session.codec().submit_data(stream_id, bytes);
+        // The codec adopts only complete submissions. Keep the cache owner
+        // pinned by each budget-sized slice until QUIC releases its bytes.
+        const auto submitted = shared
+            ? session.codec().submit_data(stream_id, outbound_bytes(shared->slice(shared->size() - bytes.size(), (std::min)(available, bytes.size()))))
+            : session.codec().submit_data(stream_id, bytes);
         if (submitted.status_ == http_data_submit_status::invalid_message) {
             throw std::length_error("HTTP/3 response exceeds Content-Length");
         }
         if (submitted.status_ == http_data_submit_status::closed) {
-            // The stream no longer accepts content: it was reset, or the
-            // connection ended.
+            // A failed codec resume need not produce a separate reset
+            // event. No FIN can complete a pending response in that case.
+            session.reset_stream(stream_id, http3_error_code::internal_error);
             co_return signal.terminated() || session.codec().connection_error().has_value() ? http3_data_write_status::terminated : http3_data_write_status::stream_aborted;
         }
         // backpressured keeps the unconsumed suffix for the next budget wait.
@@ -352,13 +403,18 @@ task<http3_data_write_status> write_http3_stream_data(http3_session& session, ht
 http3_buffered_response_writer::http3_buffered_response_writer(http3_session& session, response_file_io file_io) :
     session_(session),
     file_io_(std::move(file_io)),
-    file_reads_(file_io_.worker_, multiplexed_file_read_slots) {}
+    file_reads_(multiplexed_file_read_slots) {}
 
 bool http3_buffered_response_writer::stream_ended(http_stream_id stream_id) noexcept {
     return http3_stream_ended(session_, stream_id);
 }
 
 bool http3_buffered_response_writer::try_write_prepared_sync(http_stream_id stream_id, http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::string_view>& remaining_body, std::optional<http_status_code>& committed_status) {
+    // The deferred sync suffix is just a view. Keep a large shared body on
+    // the owner-aware path before submitting any part of the response.
+    if (write_plan.send_body() && response.body().size() > http3_stream_output_bytes && response.shared_body()) {
+        return false;
+    }
     return try_write_multiplexed_prepared_sync(http3_buffered_response_adapter{session_, stream_id}, response, std::move(write_plan), remaining_body, committed_status);
 }
 
@@ -374,8 +430,8 @@ task<multiplexed_buffered_response_write_result> http3_buffered_response_writer:
     co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status};
 }
 
-task<multiplexed_buffered_response_write_result> http3_buffered_response_writer::write(http_stream_id stream_id, http_response& response, http_buffered_response_write_plan write_plan) {
-    return write_multiplexed_buffered_response(http3_buffered_response_adapter{session_, stream_id}, file_reads_, file_io_, response, std::move(write_plan));
+task<multiplexed_buffered_response_write_result> http3_buffered_response_writer::write(http_stream_id stream_id, http_response& response, http_buffered_response_write_plan write_plan, response_stream_state* state) {
+    return write_multiplexed_buffered_response(http3_buffered_response_adapter{session_, stream_id, state != nullptr}, file_reads_, file_io_, response, std::move(write_plan), state);
 }
 
 }  // namespace ruvia::detail

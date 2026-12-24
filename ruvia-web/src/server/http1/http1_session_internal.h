@@ -38,6 +38,7 @@
 #include "ruvia/ip_address.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
+#include "ruvia/outbound_bytes.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
@@ -378,9 +379,7 @@ struct http1_route_dispatch final {
     server_byte_stream& stream_;
     connection_scanner::entry& scanner_entry_;
     const http1_server_request_parser& parsed_;
-    http_response_coding_selection response_coding_;
-    // Admission's CORS policy for this request; null when none applies.
-    const http_cors_policy* cors_;
+    const http_response_tail& tail_;
     const route_table& routes_;
     context_services base_route_services_;
     const http_server_options& options_;
@@ -564,15 +563,15 @@ inline constexpr std::size_t pipelined_output_batch_bytes = std::size_t{16} * 10
 // completes only when it also ends without error.
 struct http1_buffered_response_write_result final {
     std::optional<http_status_code> committed_status_;
-    bool completed_{false};
+    std::error_code error_;
 };
 
 // `bytes_transferred` is the composed async-write prefix accepted before `error`.
 [[nodiscard]] inline http1_buffered_response_write_result classify_http1_buffered_response_write(const http1_response_head_plan& plan, std::size_t response_head_bytes, std::error_code error, std::size_t bytes_transferred) noexcept {
     if (response_head_bytes == 0 || bytes_transferred < response_head_bytes) {
-        return {};
+        return {std::nullopt, error};
     }
-    return {plan.body_plan().response_status(), !error};
+    return {plan.body_plan().response_status(), error};
 }
 
 // A buffered response serialized into the connection's output.
@@ -778,9 +777,10 @@ public:
     }
 
     [[nodiscard]] task<void> commit();
+    [[nodiscard]] task<void> send_response(http_response& response, http_buffered_response_write_plan plan);
 
     template <typename sink>
-    friend task<void> response_stream_write_thunk(void*, std::string_view);
+    friend task<void> response_stream_write_thunk(void*, std::string_view, const shared_bytes*);
     template <typename sink>
     friend task<void> response_stream_end_thunk(void*, http_field_snapshot&&);
     template <typename sink>
@@ -802,8 +802,8 @@ private:
     static void arm_peer_monitor_on_body_completion(void* target);
     task<void> commit_head(http_response_trailer_intent trailer_intent);
     task<sleep_status> sleep(timeout_duration duration, stop_token stop_token_value);
-    task<void> write(std::string_view chunk);
-    task<void> write_encoded(std::string_view chunk);
+    task<void> write(std::string_view chunk, const shared_bytes* shared);
+    task<void> write_encoded(std::string_view chunk, bool coalesce = true);
     task<void> end(http_field_snapshot trailers);
 
     server_byte_stream& stream_;

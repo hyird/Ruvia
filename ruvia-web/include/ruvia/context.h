@@ -240,6 +240,8 @@ class buffered_context final : public context {
 
 class stream_context final : public context {
 public:
+    using request_exchange<context>::send;
+    using request_exchange<context>::send_file;
     using request_exchange<context>::stream;
     using request_exchange<context>::stream_sse;
     using request_exchange<context>::stream_text;

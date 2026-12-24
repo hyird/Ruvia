@@ -51,7 +51,8 @@ template <typename check_live_type, typename submit_head_type>
             throw std::logic_error("the request's tunnel is already established");
         }
         auto* const interim_output = context_access::interim_output(context_value);
-        auto response = co_await context_access::commit_streaming_head(context_value);
+        co_await context_access::prepare_stream_commit(context_value);
+        auto response = context_access::streaming_head(context_value);
         const auto& request = context_access::request(context_value);
         validate_response_stream_status(request, response);
         check_live();

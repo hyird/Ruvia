@@ -26,6 +26,7 @@
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
+#include "ruvia/worker_wait.h"
 #include "server/connection/connection_scanner.h"
 #include "server/connection/worker_connections.h"
 #include "server/multiplexed/multiplexed_session_dispatch.h"
@@ -81,6 +82,45 @@ public:
         bool waiting_{false};
     };
 
+    // A terminal response waits for a prefix of the entire wire output,
+    // independently of the DATA reservations (HEAD may need none). The
+    // coroutine owns this node and unlinks it on reset or session shutdown.
+    class response_write_wait final {
+    public:
+        response_write_wait(http2_data_output_budget& budget, const ruvia::http2_connection& connection, http_stream_id stream_id, multiplexed_stream_signal& signal) noexcept;
+        response_write_wait(const response_write_wait&) = delete;
+        response_write_wait& operator=(const response_write_wait&) = delete;
+        ~response_write_wait();
+
+        [[nodiscard]] bool pending() const noexcept {
+            return queued_;
+        }
+        [[nodiscard]] bool written() const noexcept {
+            return written_;
+        }
+
+    private:
+        friend class http2_data_output_budget;
+        friend class intrusive_waiter_fifo<response_write_wait>;
+
+        http2_data_output_budget& budget_;
+        multiplexed_stream_signal& signal_;
+        http_stream_id stream_id_;
+        std::size_t end_offset_;
+        response_write_wait* previous_{};
+        response_write_wait* next_{};
+        bool queued_{};
+        bool written_{};
+    };
+
+    void reset_pending_write(http_stream_id stream_id) noexcept;
+    void begin_socket_write(std::size_t bytes) noexcept {
+        in_flight_bytes_ = bytes;
+    }
+    [[nodiscard]] bool socket_write_in_flight() const noexcept {
+        return in_flight_bytes_ != 0;
+    }
+
     [[nodiscard]] bool try_acquire(http_stream_id stream_id, bool counted_waiter) noexcept;
     [[nodiscard]] std::size_t try_acquire_up_to(http_stream_id stream_id, std::size_t max_slots) noexcept;
     void commit_acquired_slots(http_stream_id stream_id, std::size_t acquired_slots, std::size_t consumed_bytes) noexcept;
@@ -118,6 +158,9 @@ private:
     std::array<std::uint8_t, http2_data_output_credit_slots> admission_order_{};
     std::size_t admission_order_size_{0};
     std::size_t waiting_streams_{0};
+    std::size_t written_bytes_{};
+    std::size_t in_flight_bytes_{};
+    intrusive_waiter_fifo<response_write_wait> write_waiters_;
 };
 
 // Web-side state of one HTTP/2 stream: the shared request stream state plus
@@ -216,7 +259,7 @@ public:
 
     [[nodiscard]] bool try_write_prepared_sync(http_stream_id stream_id, http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::string_view>& remaining_body, std::optional<http_status_code>& committed_status);
     [[nodiscard]] task<multiplexed_buffered_response_write_result> finish_remaining_body(http_stream_id stream_id, std::string_view remaining_body, http_status_code committed_status);
-    [[nodiscard]] task<multiplexed_buffered_response_write_result> write(http_stream_id stream_id, http_response& response, http_buffered_response_write_plan write_plan);
+    [[nodiscard]] task<multiplexed_buffered_response_write_result> write(http_stream_id stream_id, http_response& response, http_buffered_response_write_plan write_plan, response_stream_state* state = nullptr);
 
 private:
     struct stream_adapter;
@@ -414,8 +457,6 @@ private:
     std::size_t accepted_request_heads_{0};
     std::size_t tunnel_streams_{0};
     bool drain_finished_{};
-    // A batch removed from protocol output still belongs to the socket writer.
-    bool output_write_in_flight_{};
     bool has_pushed_streams_{};
     // The phase last given to the scanner entry. Re-entering it would renew
     // the inactivity clock (set_phase() is activity); only feed_read() decides
@@ -455,7 +496,10 @@ private:
 
 class http2_sans_io_response_stream_sink final : public multiplexed_response_stream_sink_base<http2_sans_io_response_stream_sink, http2_sans_io_stream_runtime> {
 public:
-    http2_sans_io_response_stream_sink(ruvia::http2_connection& connection, http_stream_id stream_id, http2_sans_io_stream_runtime& stream_runtime, worker_signal& write_signal, multiplexed_stream_signal& stream_signal, http2_data_output_budget& output_budget, http_known_method request_method, worker_codecs& codecs, http_response_coding_selection response_coding, const compression_config* compression, const http_cors_policy* cors) noexcept;
+    http2_sans_io_response_stream_sink(ruvia::http2_connection& connection, http_stream_id stream_id, http2_sans_io_stream_runtime& stream_runtime, worker_signal& write_signal, multiplexed_stream_signal& stream_signal, http2_data_output_budget& output_budget, http2_buffered_response_writer& buffered_writer, http_known_method request_method, worker_codecs& codecs, http_response_coding_selection response_coding, const compression_config* compression, const http_cors_policy* cors) noexcept;
+
+    [[nodiscard]] task<multiplexed_buffered_response_write_result> write_response(http_response& response, http_buffered_response_write_plan plan);
+    [[nodiscard]] task<void> await_response_write();
 
 private:
     friend class multiplexed_response_stream_sink_base<http2_sans_io_response_stream_sink, http2_sans_io_stream_runtime>;
@@ -468,7 +512,7 @@ private:
     [[nodiscard]] bool stream_aborted() const noexcept;
     void wake_writer() noexcept;
     [[nodiscard]] http_response_stream_commit_plan submit_streaming_head(http_response&& response, http_response_trailer_intent trailer_intent);
-    [[nodiscard]] task<http2_stream_data_write_status> write_encoded_data(std::string_view chunk);
+    [[nodiscard]] task<http2_stream_data_write_status> write_encoded_data(std::string_view chunk, const shared_bytes*);
     void check_encoded_data_write(http2_stream_data_write_status status);
     [[nodiscard]] task<void> finish_stream_response(const http_response_trailer_section& trailer_section);
 
@@ -476,6 +520,7 @@ private:
     http_stream_id stream_id_;
     worker_signal& write_signal_;
     http2_data_output_budget& output_budget_;
+    http2_buffered_response_writer& buffered_writer_;
 };
 
 // Duplex CONNECT transport driven by one HTTP/2 session reader and writer.

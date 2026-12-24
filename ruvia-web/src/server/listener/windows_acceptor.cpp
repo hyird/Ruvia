@@ -1012,7 +1012,7 @@ void windows_acceptor::steer(const udp_listener& listener, std::span<const std::
     (void)directory_->hand_off(*owner, listener_index, bytes, remote, local, interface_index);
 }
 
-bool windows_acceptor::transmit(std::size_t worker_index, std::size_t http3_listener_index, const asio::ip::udp::endpoint& remote, std::span<const std::byte> bytes, const asio::ip::udp::endpoint& local, std::uint32_t interface_index) noexcept {
+bool windows_acceptor::transmit(std::size_t worker_index, std::size_t http3_listener_index, const asio::ip::udp::endpoint& remote, std::span<const std::byte> bytes, const asio::ip::udp::endpoint& local, std::uint32_t interface_index, runtime_control_completion* writes) noexcept {
     auto token = http3_in_flight_token::reserve(workers_[worker_index]->egress_in_flight_);
     if (!token) {
         return false;
@@ -1020,8 +1020,11 @@ bool windows_acceptor::transmit(std::size_t worker_index, std::size_t http3_list
     try {
         const auto status = runtime_.worker().post_factory([&]() -> move_only_function<void()> {
             std::vector<std::byte> owned(bytes.begin(), bytes.end());
-            return [this, http3_listener_index, remote, local, interface_index, owned = std::move(owned), token = std::move(token)]() mutable noexcept {
-                send_datagram(http3_listener_index, remote, owned, local, interface_index);
+            auto receipt = writes ? std::optional(writes->make_receipt()) : std::nullopt;
+            return [this, http3_listener_index, remote, local, interface_index, owned = std::move(owned), token = std::move(token), receipt = std::move(receipt)]() noexcept {
+                if (send_datagram(http3_listener_index, remote, owned, local, interface_index) && receipt) {
+                    receipt->complete();
+                }
             };
         });
         return status == post_status::accepted;
@@ -1030,13 +1033,13 @@ bool windows_acceptor::transmit(std::size_t worker_index, std::size_t http3_list
     }
 }
 
-void windows_acceptor::send_datagram(std::size_t http3_listener_index, const asio::ip::udp::endpoint& remote, std::span<const std::byte> bytes, const asio::ip::udp::endpoint& local, std::uint32_t interface_index) noexcept {
+bool windows_acceptor::send_datagram(std::size_t http3_listener_index, const asio::ip::udp::endpoint& remote, std::span<const std::byte> bytes, const asio::ip::udp::endpoint& local, std::uint32_t interface_index) noexcept {
     // Errors (a full send buffer, a closed socket, an unreachable peer) lose
     // the datagram, as the network may; QUIC recovery handles the peer.
     if (const auto& listener = udp_listeners_[http3_listener_index]; listener != nullptr && listener->transport_ != nullptr) {
         auto& transport = *listener->transport_;
         if (!transport.socket_.is_open() || local.address().is_unspecified()) {
-            return;
+            return false;
         }
         auto destination = remote;
         WSABUF payload{};
@@ -1056,7 +1059,7 @@ void windows_acceptor::send_datagram(std::size_t http3_listener_index, const asi
         if (remote_v4.has_value()) {
             source_v4 = to_ipv4_address(source);
             if (!source_v4.has_value()) {
-                return;
+                return false;
             }
             const auto address = source_v4->to_bytes();
             IN_PKTINFO info{};
@@ -1070,7 +1073,7 @@ void windows_acceptor::send_datagram(std::size_t http3_listener_index, const asi
             std::memcpy(control.data() + WSA_CMSG_LEN(0), &info, sizeof(info));
         } else {
             if (!source.is_v6()) {
-                return;
+                return false;
             }
             IN6_PKTINFO info{};
             const auto address = source.to_v6().to_bytes();
@@ -1084,10 +1087,13 @@ void windows_acceptor::send_datagram(std::size_t http3_listener_index, const asi
             std::memcpy(control.data() + WSA_CMSG_LEN(0), &info, sizeof(info));
         }
         DWORD sent = 0;
-        if (transport.send_message_(transport.socket_.native_handle(), &message, 0, &sent, nullptr, nullptr) == SOCKET_ERROR && ::WSAGetLastError() == WSAEADDRNOTAVAIL && remote_v4.has_value() && source_v4.has_value() && source_v4->is_loopback() && remote_v4->is_loopback() && materialize_ipv4_loopback_source(*source_v4, *remote_v4, remote.port())) {
-            (void)transport.send_message_(transport.socket_.native_handle(), &message, 0, &sent, nullptr, nullptr);
+        auto result = transport.send_message_(transport.socket_.native_handle(), &message, 0, &sent, nullptr, nullptr);
+        if (result == SOCKET_ERROR && ::WSAGetLastError() == WSAEADDRNOTAVAIL && remote_v4.has_value() && source_v4.has_value() && source_v4->is_loopback() && remote_v4->is_loopback() && materialize_ipv4_loopback_source(*source_v4, *remote_v4, remote.port())) {
+            result = transport.send_message_(transport.socket_.native_handle(), &message, 0, &sent, nullptr, nullptr);
         }
+        return result == 0 && sent == payload.len;
     }
+    return false;
 }
 
 void windows_acceptor::release_http3_listener(std::size_t http3_listener_index) noexcept {

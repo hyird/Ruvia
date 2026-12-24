@@ -191,6 +191,8 @@ public:
     http2_abuse_budgets abuse_budgets_;
     std::uint64_t received_stream_progress_{0};
     http_multiplex_progress_tracker progress_;
+    http_multiplex_progress_access::retired_reset_observer retired_reset_observer_{};
+    void* retired_reset_context_{};
     http_received_data_target::owner credit_target_;
 };
 

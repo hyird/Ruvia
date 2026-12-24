@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -19,13 +20,17 @@
 
 #include "http_server_fixture.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http_client.h"
+#include "ruvia/http_protocol.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_response.h"
+#include "ruvia/router.h"
+#include "ruvia/stop_token.h"
 #include "ruvia/task_group.h"
 #include "ruvia/worker_signal.h"
 #include "support/http2_hpack_fixture.h"
@@ -202,9 +207,8 @@ ruvia::task<stream_result> collect_stream(asio::ip::tcp::socket& s, ruvia::test:
     co_return r;
 }
 
-template <typename fn_type>
-void run_h2_wire(fn_type&& scenario, std::chrono::seconds timeout = 5s) {
-    ruvia::test::http_server_fixture server;
+template <typename server_type, typename fn_type>
+void run_h2_wire_on(server_type& server, fn_type&& scenario, std::chrono::seconds timeout = 5s) {
     bool expired = false;
     ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::event_loop_ref&, const ruvia::worker_ref&) -> ruvia::task<void> {
         asio::ip::tcp::socket s(io);
@@ -235,6 +239,72 @@ void run_h2_wire(fn_type&& scenario, std::chrono::seconds timeout = 5s) {
         }
     });
     EXPECT_FALSE(expired);
+}
+
+template <typename fn_type>
+void run_h2_wire(fn_type&& scenario, std::chrono::seconds timeout = 5s) {
+    ruvia::test::http_server_fixture server;
+    run_h2_wire_on(server, std::forward<fn_type>(scenario), timeout);
+}
+
+TEST(Ruvia, http2_awaited_file_waits_for_end_stream_and_fails_on_cancel_or_mutation) {
+    const test_file file;
+    ruvia::blocking_pool blocking({.thread_count_ = 1});
+    ruvia::stop_source cancel;
+    std::atomic<bool> sent{}, cancelled{}, changed{};
+    ruvia::test::standalone_server_runner server(
+        [&](ruvia::router& routes) {
+        routes.get("/send/:case", [&cancel, &sent, &cancelled, &changed](ruvia::stream_context& c) -> ruvia::task<void> {
+            const auto mode = c.request().param("case").value_or("");
+            try {
+                const auto result = co_await c.send_file({.path_ = file_path()}, {}, {.stop_token_ = mode == "stop" ? cancel.token() : ruvia::stop_token{}});
+                EXPECT_TRUE(mode == "ok" && result.status_ == ruvia::http_status::ok && result.body_bytes_ == file_size);
+                sent = true;
+            } catch (const std::system_error& e) {
+                EXPECT_TRUE(mode == "stop" && e.code() == std::errc::operation_canceled);
+                cancelled = true;
+            } catch (const ruvia::http_protocol_error& e) {
+                EXPECT_TRUE(mode == "change" && e.code() == "file_read_failed");
+                changed = true;
+            }
+        });
+    },
+        {.workers_ = {.loop_count_ = 1, .blocking_pool_ = &blocking}});
+    run_h2_wire_on(server, [&](asio::ip::tcp::socket& s) -> ruvia::task<void> {
+        std::string wire(ruvia::http2_client_preface);
+        append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, std::string_view("\0\4\0\0\0\0", 6));
+        wire.append(get_headers_frame(1, "/send/stop"));
+        co_await send_bytes(s, wire);
+        ruvia::test::hpack_decoder dec;
+        const auto noop = [](const received_frame&, stream_result&) -> ruvia::task<void> {
+            co_return;
+        };
+        const auto stopped = co_await collect_stream(s, dec, 1, [&](const received_frame&, stream_result&) -> ruvia::task<void> {
+            EXPECT_FALSE(sent || cancelled);
+            cancel.request_stop();
+            co_return;
+        }, noop);
+        EXPECT_TRUE(stopped.status_ == "200" && stopped.reset_ && stopped.body_.empty());
+        co_await send_bytes(s, get_headers_frame(3, "/send/ok"));
+        const auto ok = co_await collect_stream(s, dec, 3, [&](const received_frame&, stream_result&) -> ruvia::task<void> {
+            EXPECT_FALSE(sent);
+            co_await send_window_update(s, 3, std::string_view("\0\0\xff\xff", 4));
+        }, [&](const received_frame&, stream_result& r) -> ruvia::task<void> {
+            if (!r.ended_ && r.body_.size() == file_size) {
+                EXPECT_FALSE(sent);
+                co_await send_window_update(s, 0, std::string_view("\0\1\0\0", 4));
+                co_await send_window_update(s, 3, std::string_view("\0\0\0\1", 4));
+            }
+        });
+        EXPECT_TRUE(ok.ended_ && !ok.reset_ && ok.body_ == std::string(file_size, 'f'));
+        co_await send_bytes(s, get_headers_frame(5, "/send/change"));
+        const auto failed = co_await collect_stream(s, dec, 5, [&](const received_frame&, stream_result&) -> ruvia::task<void> {
+            std::filesystem::resize_file(file_path(), 1);
+            co_await send_window_update(s, 5, std::string_view("\0\0\xff\xff", 4));
+        }, noop);
+        EXPECT_TRUE(failed.status_ == "200" && failed.reset_ && failed.body_.empty());
+    });
+    EXPECT_TRUE(cancelled && sent && changed);
 }
 
 TEST(Ruvia, http2_file_and_buffered_flow_control_mutation_and_empty_validation) {

@@ -255,6 +255,7 @@ public:
     }
     void abort_connection() const noexcept {
         origin_.connection_->abort_connection();
+        io_.stop_request_waits();
     }
     [[nodiscard]] bool connection_aborted() const noexcept {
         return origin_.connection_->connection_aborted();

@@ -189,6 +189,27 @@ TEST(Ruvia, http2_public_send_window_lifecycle_credit_reset_and_closed_updates) 
     }
 }
 
+TEST(Ruvia, http2_late_reset_does_not_reopen_retired_stream_or_discard_serialized_end) {
+    for (const bool head_only : {true, false}) {
+        auto server = server_with_request(head_only ? "HEAD" : "GET");
+        if (head_only) {
+            ASSERT_EQ(submit_buffered_response(server, 1, ruvia::http_response{}), ruvia::http_submit_status::accepted);
+        } else {
+            ASSERT_TRUE(server.submit_streaming_response_head(1, ruvia::http_response{}));
+            (void)ruvia::test::drain_output(server);
+            ASSERT_EQ(server.submit_data(1, {}, ruvia::http_stream_end::end_stream).status_, ruvia::http_data_submit_status::complete);
+        }
+        const auto reset = feed_and_log(server, rst_stream_frame(1, ruvia::http2_error_code::cancel));
+        ASSERT_EQ(reset.status_, ruvia::http2_feed_status::accepted);
+        EXPECT_TRUE(reset.log_.sequence_.empty());
+        const auto frames = take_frames(server);
+        ASSERT_EQ(frames.size(), 1U);
+        EXPECT_TRUE(frames.front().is(head_only ? ruvia::http2_frame_type::headers : ruvia::http2_frame_type::data));
+        EXPECT_EQ(frames.front().header_.stream_id_, 1U);
+        EXPECT_NE(frames.front().header_.flags_ & flag_end_stream, 0);
+    }
+}
+
 TEST(Ruvia, http2_public_server_streaming_response_commit_plan_and_finish_are_public) {
     auto server = server_with_request();
     const auto committed = server.submit_streaming_response_head(1, ruvia::http_response{}, ruvia::http_response_trailer_intent::present);

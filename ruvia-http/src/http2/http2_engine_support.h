@@ -64,6 +64,10 @@ public:
         return !bytes_.empty();
     }
 
+    [[nodiscard]] std::size_t pending_bytes() const noexcept {
+        return bytes_.size();
+    }
+
     // `prefix` is the complete control frame or preface, or just the DATA
     // header. Reservations precede mutation so failures leave state intact.
     void append_segment(std::string_view prefix, data_payload data) {

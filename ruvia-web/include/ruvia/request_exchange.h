@@ -121,6 +121,12 @@ public:
     [[nodiscard]] context_response_editor response_overrides() & noexcept;
 
 protected:
+    // 一次性发送完整响应，等待本地写出（非对端确认）。与流写入共用输出通道；
+    // 提交后不能再选响应。超时或停止中断本请求，传输失败不返回成功计数。
+    [[nodiscard]] task<response_send_result> send(http_response&& response, operation_options operation = {}) &;
+    // 和 file() 一样在调用点拥有化参数；打开文件及发送都在启动后执行。
+    [[nodiscard]] task<response_send_result> send_file(file_response_options options, response_options head = {}, operation_options operation = {}) &;
+
     // 暂存流头，选项验证失败不改动已暂存的头。提交后不可重取流头。
     // request_stream 可用它拒绝隧道请求；成功的 CONNECT 或 101 必须改用 accept。
     [[nodiscard]] response_stream_head stream(response_options head = {}) &;
@@ -134,12 +140,11 @@ protected:
     [[nodiscard]] sse_head stream_sse(response_options head = {}) &;
 
 public:
-    // Body builders copy their input into response-owned storage, except
-    // static_text, which explicitly borrows static bytes without copying, and
-    // std::string&&, which transfers existing string allocations. The trailing
+    // Body builders copy views, keep shared_bytes alive, take owned buffers
+    // and borrow static_text without copying. The trailing
     // response_options set status, header lines, cookies and priority of the
-    // built response. A builder only builds: hand the result to respond(), or
-    // return it from a buffered route handler.
+    // built response. Hand the result to respond() or send(), or return it
+    // from a buffered route handler.
     [[nodiscard]] http_response response_body(response_options options = {}) const;
     [[nodiscard]] http_response response_body(outbound_bytes body, response_options options = {}) const;
     [[nodiscard]] http_response response_body(static_text body, response_options options = {}) const;

@@ -199,11 +199,11 @@ template <typename concrete_stream_type>
     stop_source peer_stop;
     const stop_group request_stop{d.base_route_services_.stop_token(), peer_stop.token()};
     const auto request_stop_token = request_stop.token();
-    d.base_route_services_.io().bind_stop_token(request_stop_token);
+    d.base_route_services_.io().bind_stop_token(request_stop_token, peer_stop);
     http_response_head_buffer refusal_head;
     const auto refusal_plan = plan_http1_response_stream(d.parsed_, http1_close_policy::close_after_response, http1_request_body_consumption::complete);
-    response_stream_sink refusal_sink(d.stream_, *d.options_.codecs_, refusal_head, d.scanner_entry_, d.base_route_services_.worker(), d.cors_, refusal_plan, refusal_plan, body_state.reader(), d.response_coding_, d.options_.compression(), peer_stop, d.request_pipelined_);
-    auto refusal_writer = make_response_stream_channel(refusal_sink);
+    response_stream_sink refusal_sink(d.stream_, *d.options_.codecs_, refusal_head, d.scanner_entry_, d.base_route_services_.worker(), tail.cors(d.options_), refusal_plan, refusal_plan, body_state.reader(), *tail.coding_policy().selection(), d.options_.compression(), peer_stop, d.request_pipelined_);
+    auto refusal_writer = make_response_stream_channel(refusal_sink, tail, d.options_, d.routes_);
     if (is_request_stream_tunnel_route(resolved.route())) {
         d.base_route_services_.bind_response_stream(refusal_writer);
     }
@@ -385,8 +385,7 @@ http_response make_auto_https_redirect_response(const http_request& request, std
         .stream_ = session.stream_,
         .scanner_entry_ = session.scanner_entry_,
         .parsed_ = parsed_value,
-        .response_coding_ = *tail.coding_policy().selection(),
-        .cors_ = tail.cors(options),
+        .tail_ = tail,
         .routes_ = routes_value,
         .base_route_services_ = services,
         .options_ = options,
@@ -503,7 +502,7 @@ void defer_held_http1_response(http_response_tail& tail, const access_log_sink& 
     if (const auto committed_status = write_result.committed_status_) {
         tail.record_access(access_log, *committed_status);
     }
-    return write_result.completed_;
+    return write_result.committed_status_.has_value() && !write_result.error_;
 }
 
 [[nodiscard]] bool complete_http1_response_output(http1_response_output& response_output, http_response_tail& tail, const access_log_sink& access_log, connection_scanner::entry& scanner_entry, const http1_response_head_plan& plan, std::size_t head_bytes) noexcept {

@@ -21,6 +21,7 @@
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_body.h"
+#include "ruvia/outbound_bytes.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
@@ -183,9 +184,12 @@ task<http_response_compression_status> compress_response_offloaded(http_response
     try {
         const auto coding = selection.coding();
         const bool identity_accepted = selection.identity_accepted();
-        std::string plain(response.body());
+        // An abandoned encoder may outlive response. Pin shared input; only
+        // snapshot storage that otherwise cannot survive the original owner.
+        const auto* shared = response.shared_body();
+        auto plain = shared ? outbound_bytes(*shared) : outbound_bytes(response.body());
         auto result_value = co_await run_blocking(worker_value, [coding, identity_accepted, plain = std::move(plain)]() {
-            return encode_http_content(coding, plain, compressed_body_options(plain, identity_accepted));
+            return encode_http_content(coding, plain.text(), compressed_body_options(plain.text(), identity_accepted));
         }, {.stop_token_ = stop_token_value});
         if (result_value.failed()) {
             ruvia::report_unhandled_failure("response compression", result_value.error());

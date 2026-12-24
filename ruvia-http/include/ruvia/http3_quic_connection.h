@@ -30,6 +30,10 @@ namespace ruvia {
 
 class http_codec_memory;
 
+namespace detail {
+struct http3_quic_output_access;
+}
+
 // Socket addresses of one QUIC path (RFC 9000 §9) as pure value endpoints.
 struct http3_quic_path final {
     ip_endpoint local_{};
@@ -243,6 +247,7 @@ public:
     [[nodiscard]] std::size_t live_native_memory_bytes() const noexcept;
 
 private:
+    friend struct detail::http3_quic_output_access;
     struct engine_options;
     class impl;
     explicit http3_quic_connection(http_connection_role role, const engine_options& options);

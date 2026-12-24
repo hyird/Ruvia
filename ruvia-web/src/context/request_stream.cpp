@@ -149,7 +149,6 @@ body_reader& request_stream::body_stream() & {
 }
 
 void request_stream::respond(http_response&& response) & {
-    auto lease = ruvia::acquire_lane(detail::streaming_access::output_lane(response_), "response stream output operation is already in progress");
     require_unselected_response();
     if (tunnel_requested() && request().known_method() == http_known_method::connect && response.status().is_successful()) {
         throw std::logic_error("a 2xx response to CONNECT establishes the tunnel; use accept_tunnel()");

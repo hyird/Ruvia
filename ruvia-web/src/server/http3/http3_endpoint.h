@@ -336,6 +336,7 @@ struct http3_worker_placement final {
 };
 
 class http3_session;
+class runtime_control_completion;
 class route_table;
 class worker_capabilities;
 
@@ -439,8 +440,10 @@ public:
     // socket's send buffer is full (then wait with wait_writable()); on
     // Windows the datagram is queued to the acceptor, or lost when that
     // bounded queue is full (no_buffer_space).
+#if defined(_WIN32)
+    [[nodiscard]] std::error_code send(const asio::ip::udp::endpoint& remote, std::span<const std::byte> bytes, const asio::ip::udp::endpoint& local, std::uint32_t interface_index, runtime_control_completion* writes = nullptr) noexcept;
+#else
     [[nodiscard]] std::error_code send(const asio::ip::udp::endpoint& remote, std::span<const std::byte> bytes, const asio::ip::udp::endpoint& local, std::uint32_t interface_index) noexcept;
-#if !defined(_WIN32)
     // Completes once the socket can send again, or with the error that ended
     // waiting (the socket closed).
     [[nodiscard]] task<std::error_code> wait_writable();

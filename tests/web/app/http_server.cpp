@@ -669,6 +669,106 @@ ruvia::task<void> expect_file_responses(ruvia::http_client& client, std::string_
 
 const std::array<ruvia::http_header_view, 2> metadata_headers{{{"x-file", "retained"}, {"set-cookie", "file=retained; Path=/"}}};
 
+ruvia::task<void> run_awaited_sends(asio::io_context& io, const ruvia::event_loop_ref& loop) {
+    const ruvia::test::scoped_temp_directory dir("ruvia-awaited-send");
+    const auto bytes = representation();
+    const auto path = dir.path() / "body.bin";
+    const auto empty = dir.path() / "empty.bin";
+    write_file(path, bytes);
+    write_file(empty, {});
+    std::optional<ruvia::response_send_result> sent;
+    std::optional<ruvia::task<ruvia::response_send_result>> stale;
+    bool done = false;
+
+    (void)co_await request_stream_test::with_multi_proto_server(
+        io, loop,
+        {.request_stream_ = [&bytes, &dir, &empty, &path, &sent, &stale, &done](ruvia::request_stream& stream) -> ruvia::task<void> {
+        const auto target = stream.request().path();
+        stream.response_overrides().header("x-send", "final");
+        if (target == "/shared" || target == "/write") {
+            auto cache = std::make_shared<const std::string>("[" + bytes + bytes + bytes + "]");
+            const auto length = cache->size() - 2;
+            if (target == "/write") {
+                auto writer = co_await stream.stream().commit();
+                auto writing = writer->write(ruvia::shared_bytes(cache, 1, length));
+                cache.reset();
+                co_await std::move(writing);
+                co_await std::move(*writer).finish();
+            } else {
+                auto sending = stream.send(stream.response_body(ruvia::shared_bytes(cache, 1, length)));
+                cache.reset();
+                sent = co_await std::move(sending);
+            }
+        } else if (target == "/owned") {
+            ruvia::stop_source stopped;
+            stopped.request_stop();
+            EXPECT_TRUE(co_await request_stream_test::fails_with_errc(stream.send_file({.path_ = path}, {}, {.stop_token_ = stopped.token()}), std::errc::operation_canceled));
+            EXPECT_TRUE(co_await request_stream_test::fails_with_errc(stream.send_file({.path_ = path}, {}, {.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::now())}), std::errc::timed_out));
+            stale.emplace(stream.send_file({.path_ = path}));
+            sent = co_await stream.send(stream.text(std::string("still open"), {.status_ = ruvia::http_status::created}));
+        } else {
+            auto source = target == "/missing" ? dir.path() / "absent" : target == "/empty" ? empty
+                                                                                            : path;
+            std::string type = "application/octet-stream";
+            auto sending = stream.send_file({.path_ = source, .content_type_ = type}, {.headers_ = metadata_headers});
+            source.clear();
+            type.clear();
+            sent = co_await std::move(sending);
+        }
+        EXPECT_THROW(stream.respond(stream.text("too late")), std::logic_error);
+        done = true;
+    }},
+        true, 5s, [&](ruvia::http_server&, std::uint16_t, ruvia::http_client& client, const request_stream_test::client_target& tgt) -> ruvia::task<void> {
+        SCOPED_TRACE(tgt.label_);
+        const auto receive = [&](ruvia::http_client_response& response, ruvia::http_status_code expected) -> ruvia::task<std::string> {
+            auto body = co_await read_response_text(response);
+            EXPECT_TRUE(co_await request_stream_test::await_condition(client.worker(), [&] {
+                return done;
+            }));
+            EXPECT_TRUE(response.protocol_version() == tgt.version_ && response.status() == expected && response.header("x-send") == "final");
+            EXPECT_TRUE(sent && sent->status_ == expected && sent->body_bytes_ == body.size());
+            sent.reset();
+            done = false;
+            co_return body;
+        };
+        auto full = unwrap_client(co_await client.executor().get("/file").send());
+        const std::string etag(full.header("etag").value_or(""));
+        EXPECT_TRUE(!etag.empty() && full.header("x-file") == "retained" && full.header("content-type") == "application/octet-stream");
+        EXPECT_EQ(co_await receive(full, ruvia::http_status::ok), bytes);
+        auto head = unwrap_client(co_await client.executor().head("/file").send());
+        EXPECT_EQ(head.header("content-length"), std::to_string(bytes.size()));
+        EXPECT_TRUE((co_await receive(head, ruvia::http_status::ok)).empty());
+        auto unchanged = unwrap_client(co_await client.executor().get("/file").set_header("if-none-match", etag).send());
+        EXPECT_TRUE((co_await receive(unchanged, ruvia::http_status::not_modified)).empty());
+        auto range = unwrap_client(co_await client.executor().get("/file").set_header("range", "bytes=7-90006").send());
+        EXPECT_EQ(co_await receive(range, ruvia::http_status::partial_content), bytes.substr(7, 90000));
+        auto multi = unwrap_client(co_await client.executor().get("/file").set_header("range", "bytes=0-2,90000-90009").send());
+        const auto parts = co_await receive(multi, ruvia::http_status::partial_content);
+        const auto first = parts.find("\r\n\r\n" + bytes.substr(0, 3) + "\r\n");
+        const auto second = parts.find("\r\n\r\n" + bytes.substr(90000, 10) + "\r\n");
+        EXPECT_TRUE(multi.header("content-type").value_or("").starts_with("multipart/byteranges; boundary=") && first < second && second != std::string::npos && parts.ends_with("--\r\n"));
+        auto zero = unwrap_client(co_await client.executor().get("/empty").send());
+        EXPECT_TRUE((co_await receive(zero, ruvia::http_status::ok)).empty());
+        auto missing = unwrap_client(co_await client.executor().get("/missing").send());
+        EXPECT_NE((co_await receive(missing, ruvia::http_status::not_found)).find("not_found"), std::string::npos);
+        auto shared = unwrap_client(co_await client.executor().get("/shared").send());
+        EXPECT_EQ(co_await receive(shared, ruvia::http_status::ok), bytes + bytes + bytes);
+        auto chunks = unwrap_client(co_await client.executor().get("/write").send());
+        EXPECT_EQ(co_await read_response_text(chunks), bytes + bytes + bytes);
+        EXPECT_TRUE(co_await request_stream_test::await_condition(client.worker(), [&] {
+            return done;
+        }));
+        done = false;
+        auto owned = unwrap_client(co_await client.executor().get("/owned").send());
+        EXPECT_EQ(co_await receive(owned, ruvia::http_status::created), "still open");
+    });
+    EXPECT_TRUE(stale && co_await throws_as<std::logic_error>(std::move(*stale)));
+}
+
+TEST(Ruvia, awaited_sends_report_final_content_and_retain_inputs_across_protocols) {
+    request_stream_test::run_with_prep<&run_awaited_sends>();
+}
+
 TEST(Ruvia, independent_request_stream_file_static_root_revalidation_and_open_reuse) {
     const ruvia::test::scoped_temp_directory dir("ruvia-request-stream-files");
     const auto path = dir.path() / "file.bin", repl = dir.path() / "replacement.bin", chg = dir.path() / "changed.bin";

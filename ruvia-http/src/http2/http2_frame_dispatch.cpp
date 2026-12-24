@@ -460,6 +460,8 @@ void http2_engine::on_rst_stream_frame(const nghttp2_frame& frame) {
         } else {
             (void)close_stream(stream, http_stream_close_source::peer, error);
         }
+    } else if (retired_reset_observer_ != nullptr) {
+        retired_reset_observer_(retired_reset_context_, stream_id);
     }
     // Rapid reset (CVE-2023-44487): track bounded reset debt clamped at zero
     // so normal completed responses cannot bank unbounded burst reset credits.

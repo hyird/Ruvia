@@ -460,6 +460,15 @@ void http_multiplex_progress_access::clear(http2_connection& connection) noexcep
     connection.impl_->progress_.clear();
 }
 
+std::size_t http_multiplex_progress_access::pending_output_bytes(const http2_connection& connection) noexcept {
+    return connection.impl_->output_.pending_bytes();
+}
+
+void http_multiplex_progress_access::observe_retired_resets(http2_connection& connection, retired_reset_observer observer, void* context) noexcept {
+    connection.impl_->retired_reset_observer_ = observer;
+    connection.impl_->retired_reset_context_ = context;
+}
+
 }  // namespace ruvia::detail
 
 namespace ruvia {

@@ -12,6 +12,7 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/capability_scope.h"
+#include "ruvia/context_response.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_priority.h"
 #include "ruvia/http_request_head_view.h"
@@ -20,6 +21,7 @@
 #include "ruvia/lane_lease.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
+#include "ruvia/outbound_bytes.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
@@ -34,14 +36,19 @@ class http_request_trailers;
 namespace detail {
 
 class http_field_snapshot;
+class http_response_tail;
+struct http_server_options;
 class response_stream_state;
+class route_table;
 
 // One address-stable output lane per request. Public heads and writers only
 // carry revocable handles; the sink owns the authoritative protocol state.
 class response_stream_channel final {
 public:
+    using send_source = std::variant<http_response, task<http_response>>;
+    using send_type = task<void> (*)(void*, http_response&, http_buffered_response_write_plan);
     using commit_type = task<void> (*)(void*);
-    using write_type = task<void> (*)(void*, std::string_view);
+    using write_type = task<void> (*)(void*, std::string_view, const shared_bytes*);
     using end_type = task<void> (*)(void*, detail::http_field_snapshot&&);
     using sleep_type = task<sleep_status> (*)(void*, timeout_duration, const stop_token&);
     using bind_context_type = void (*)(void*, context*);
@@ -49,9 +56,13 @@ public:
     using aborted_type = bool (*)(void*) noexcept;
 
     // `interrupts` is the sink's; it routes stop requests to output operations.
-    response_stream_channel(const worker_ref& worker_value, void* target, operation_abort_source& interrupts, commit_type commit, write_type write, end_type end, sleep_type sleep, bind_context_type bind_context, release_context_type release_context, const response_stream_state& state, aborted_type aborted) noexcept :
+    response_stream_channel(const worker_ref& worker_value, void* target, operation_abort_source& interrupts, const http_response_tail& tail, const http_server_options& options, const route_table& routes, send_type send, commit_type commit, write_type write, end_type end, sleep_type sleep, bind_context_type bind_context, release_context_type release_context, const response_stream_state& state, aborted_type aborted) noexcept :
         target_(target),
         interrupts_(interrupts),
+        tail_(tail),
+        options_(options),
+        routes_(routes),
+        send_(send),
         commit_(commit),
         write_(write),
         end_(end),
@@ -67,6 +78,7 @@ public:
     [[nodiscard]] bool aborted() const noexcept {
         return aborted_(target_);
     }
+    [[nodiscard]] task<response_send_result> send(send_source source, operation_options operation);
     template <typename writer_type>
     [[nodiscard]] task<std::optional<writer_type>> commit(operation_options operation, function_ref<void()> prepare = {});
     [[nodiscard]] task<void> write(outbound_bytes&& chunk, operation_options operation);
@@ -96,6 +108,10 @@ private:
     void require_uncommitted() const;
     void* target_;
     operation_abort_source& interrupts_;
+    const http_response_tail& tail_;
+    const http_server_options& options_;
+    const route_table& routes_;
+    send_type send_;
     commit_type commit_;
     write_type write_;
     end_type end_;
@@ -301,12 +317,19 @@ public:
     // A transport that can observe the client leaving binds a request stop
     // that also fires then, on a request-local copy; `token` must observe the previous one and
     // outlive every context dispatched with these services.
-    void bind_stop_token(const ::ruvia::stop_token& token) noexcept {
+    void bind_stop_token(const ::ruvia::stop_token& token, stop_source& request_stop) noexcept {
         stop_token_ = token;
-        lazy_stop_token_fn_ = nullptr;
-        lazy_stop_target_ = nullptr;
+        request_stop_ = &request_stop;
     }
-    void bind_stop_token(::ruvia::stop_token&&) = delete;
+    void bind_stop_token(::ruvia::stop_token&&, stop_source&) = delete;
+
+    // A closed HTTP/1 socket does not itself cancel a blocking-pool wait
+    // (in particular, while the request body still owns the read lane).
+    void stop_request_waits() const noexcept {
+        if (request_stop_ != nullptr) {
+            request_stop_->request_stop();
+        }
+    }
 
     void bind_lazy_stop_token(void* target, lazy_stop_token_fn_type resolve) noexcept {
         lazy_stop_target_ = target;
@@ -371,6 +394,7 @@ private:
     const context_request_transport* transport_{};
     const context_request_body_binding* body_binding_{};
     std::reference_wrapper<const ::ruvia::stop_token> stop_token_;
+    stop_source* request_stop_{};
     lazy_stop_token_fn_type lazy_stop_token_fn_{};
     void* lazy_stop_target_{};
 };

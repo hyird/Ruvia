@@ -87,6 +87,15 @@ struct http_multiplex_progress_access final {
         return peek(connection).wake_all_;
     }
     static void clear(http2_connection& connection) noexcept;
+    // All serialized bytes still owned by the codec, including HEADERS,
+    // CONTINUATION and zero-length DATA. Drained batches belong to the writer.
+    [[nodiscard]] static std::size_t pending_output_bytes(const http2_connection& connection) noexcept;
+
+    // A peer can reset a stream after both halves retired in the codec but
+    // before the transport wrote the serialized response. This notification
+    // is private to the writer; it does not reopen the stream's event history.
+    using retired_reset_observer = void (*)(void*, http_stream_id) noexcept;
+    static void observe_retired_resets(http2_connection& connection, retired_reset_observer observer, void* context) noexcept;
 #endif
 #ifdef RUVIA_ENABLE_HTTP3
     [[nodiscard]] static http_multiplex_progress_view peek(const http3_connection& connection RUVIA_LIFETIMEBOUND) noexcept;

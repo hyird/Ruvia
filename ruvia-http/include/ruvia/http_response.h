@@ -71,9 +71,15 @@ public:
         return std::as_bytes(std::span<const char>(body()));
     }
     [[nodiscard]] std::span<const std::byte> body_bytes() const&& = delete;
-    // Transfers owned bytes or copies static/shared bytes, then empties the body.
-    // File plans require a driver and throw without changing the response.
+    // Both extractions empty the body on success. File plans require a driver
+    // and throw without changing the response.
+    // Transfers an owned string; copies other byte representations.
     [[nodiscard]] std::string take_body() &&;
+    // Transfers owned or shared bytes in O(1); copies static bytes.
+    [[nodiscard]] outbound_bytes take_body_bytes() &&;
+    // Borrow the shared owner when present. Copy *shared_body() to retain it.
+    [[nodiscard]] const shared_bytes* shared_body() const& noexcept RUVIA_LIFETIMEBOUND;
+    const shared_bytes* shared_body() const&& = delete;
     [[nodiscard]] std::optional<http_response_file_view> file_body() const& noexcept RUVIA_LIFETIMEBOUND;
     [[nodiscard]] std::optional<http_response_file_view> file_body() const&& = delete;
     [[nodiscard]] bool has_multipart_file_body() const noexcept;
@@ -106,8 +112,12 @@ public:
         body_.set_owned(std::move(value));
     }
     template <std::same_as<outbound_bytes> payload_type>
-    void body(payload_type&& value) {
-        body_.set_owned(std::move(value).take_text());
+    void body(payload_type&& value) noexcept {
+        body_.set_owned(std::move(value));
+    }
+    // Keep immutable cache bytes alive without marking a file representation.
+    void body(shared_bytes value) noexcept {
+        body_.set_owned(std::move(value));
     }
     // References static-storage bytes without copying.
     void static_body(static_text value) noexcept;

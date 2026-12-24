@@ -415,6 +415,10 @@ TEST(Ruvia, response_body_ownership_static_encoding_and_stream_status) {
     http_response st_dst(std::move(st_src));
     EXPECT_TRUE(st_dst.body().data() == st.view().data() && st_dst.body() == std::string_view(static_payload, sizeof(static_payload) - 1));
     EXPECT_TRUE(std::move(st_dst).take_body() == st.view() && st_dst.body_bytes().empty());
+    st_dst.static_body(st);
+    EXPECT_FALSE(st_dst.shared_body());
+    const auto static_copy = std::move(st_dst).take_body_bytes();
+    EXPECT_TRUE(static_copy.text() == st.view() && st_dst.body().empty());
 
     // Self-aliased coding token borrowed from replaced Content-Length; ETag weakening/dropping.
     http_response coded;
@@ -437,6 +441,126 @@ TEST(Ruvia, response_body_ownership_static_encoding_and_stream_status) {
     stream_resp.status(http_status::created);
     auto plan = ruvia::plan_http_response_stream_commit(ruvia::http1_framing_kind::chunked, ruvia::http_known_method::get, http_status::accepted, ruvia::http_response_trailer_intent::none);
     EXPECT_FALSE(ruvia::prepare_http_response_stream_head(std::move(stream_resp), std::move(plan)).has_value());
+}
+
+TEST(Ruvia, response_shared_body_preserves_storage_length_and_representation) {
+    auto cached = std::make_shared<const std::string>("a\0b", 3);
+    const auto* data = cached->data();
+    const std::weak_ptr lifetime = cached;
+    http_response response;
+    response.header("X-Test", "preserved");
+    response.mark_head_metadata_only();
+    response.body(cached);
+    cached.reset();
+    ASSERT_FALSE(lifetime.expired());
+    EXPECT_FALSE(response.has_head_metadata_only() || response.has_file_representation() || response.file_body());
+    ASSERT_EQ(response.body_segment_count(), 1U);
+    EXPECT_EQ(response.body_segment(0).bytes().data(), data);
+    EXPECT_EQ(response.body(), std::string_view("a\0b", 3));
+    const auto head = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::head, response);
+    EXPECT_TRUE(head.content_length() == 3U && !head.send_body());
+
+    http_response moved(std::move(response));
+    EXPECT_TRUE(response.body().empty() && response.headers().empty());
+    auto bytes = std::move(moved).take_body_bytes();
+    EXPECT_TRUE(moved.body().empty() && moved.header("X-Test") == "preserved");
+    ASSERT_FALSE(lifetime.expired());
+    EXPECT_EQ(bytes.text().data(), data);
+    response.body(std::move(bytes));
+    EXPECT_TRUE(bytes.empty() && response.body().data() == data && !response.has_file_representation());
+    EXPECT_EQ(std::move(response).take_body(), std::string("a\0b", 3));
+    EXPECT_TRUE(lifetime.expired());
+
+    const auto file = std::make_shared<const std::string>("file bytes");
+    response.file_representation_body(file);
+    EXPECT_TRUE(response.has_file_representation() && response.body().data() == file->data());
+    const auto shared_file = response.shared_body();
+    ASSERT_TRUE(shared_file);
+    EXPECT_EQ(shared_file->text().data(), file->data());
+    auto file_bytes = std::move(response).take_body_bytes();
+    EXPECT_TRUE(file_bytes.text().data() == file->data() && !response.has_file_representation());
+    response.file_representation_body(std::make_shared<const std::string>());
+    EXPECT_TRUE(response.has_file_representation() && response.body().empty());
+
+    auto binary = std::make_shared<const std::vector<std::byte>>(32, std::byte{0xff});
+    const std::weak_ptr binary_lifetime = binary;
+    response.body(binary);
+    EXPECT_FALSE(response.has_file_representation());
+    EXPECT_EQ(response.body_bytes().data(), binary->data());
+    ASSERT_NE(response.shared_body(), nullptr);
+    std::optional<ruvia::shared_bytes> retained = *response.shared_body();
+    EXPECT_EQ(retained->bytes().data(), binary->data());
+    binary.reset();
+    response.body(response.body().substr(1));
+    EXPECT_FALSE(response.shared_body());
+    ASSERT_FALSE(binary_lifetime.expired());
+    EXPECT_TRUE(retained->size() == 32U && retained->bytes().front() == std::byte{0xff});
+    retained.reset();
+    EXPECT_TRUE(binary_lifetime.expired() && response.body_bytes().size() == 31U && response.body_bytes().front() == std::byte{0xff});
+}
+
+TEST(Ruvia, response_body_takes_owned_and_shared_byte_ranges_without_materializing_text) {
+    http_response response;
+    std::vector<std::byte> owned(512, std::byte{'x'});
+    const auto* data = owned.data();
+    response.body(ruvia::outbound_bytes(std::move(owned)));
+    EXPECT_EQ(response.body_bytes().data(), data);
+    EXPECT_FALSE(response.shared_body());
+    auto taken = std::move(response).take_body_bytes().take_bytes();
+    EXPECT_TRUE(taken.data() == data && taken.size() == 512U);
+
+    const auto owner = std::make_shared<const std::vector<std::byte>>(std::initializer_list<std::byte>{std::byte{'a'}, std::byte{0}, std::byte{'b'}, std::byte{'c'}});
+    check_response_body_moves([&](http_response& src) {
+        src.body(ruvia::shared_bytes(owner, 1, 2));
+    }, [&](const http_response& dst) {
+        EXPECT_TRUE(!dst.has_file_representation() && dst.body_bytes().data() == owner->data() + 1);
+        EXPECT_EQ(dst.body(), std::string_view("\0b", 2));
+        const auto plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, dst);
+        EXPECT_TRUE(plan.send_body() && plan.content_length() == 2U);
+    });
+    response.body(ruvia::shared_bytes(owner, owner->size(), 0));
+    EXPECT_TRUE(!response.has_file_representation() && response.body_segment_count() == 0U);
+    EXPECT_TRUE(std::move(response).take_body_bytes().empty());
+    response.body(std::make_shared<const std::vector<std::byte>>());
+    const auto empty = response.shared_body();
+    ASSERT_TRUE(empty);
+    EXPECT_TRUE(empty->empty() && empty->slice(0, 0).empty());
+    EXPECT_TRUE(response.body().empty() && std::move(response).take_body().empty());
+}
+
+TEST(Ruvia, response_shared_body_rejects_invalid_owners_and_ranges_before_replacement) {
+    using buffer = std::vector<std::byte>;
+    const auto owner = std::make_shared<const std::string>("keep");
+    const auto raw = std::make_shared<const buffer>(2, std::byte{'x'});
+    const std::shared_ptr<const std::string> unowned(std::shared_ptr<const std::string>{}, owner.get());
+    const std::shared_ptr<const buffer> unowned_raw(std::shared_ptr<const buffer>{}, raw.get());
+    http_response response;
+    response.file_representation_body(owner);
+    EXPECT_THROW(response.body(std::shared_ptr<const std::string>{}), std::invalid_argument);
+    EXPECT_THROW(response.body(unowned), std::invalid_argument);
+    EXPECT_THROW(response.body(unowned_raw), std::invalid_argument);
+    EXPECT_THROW(response.body(std::shared_ptr<const buffer>(raw, nullptr)), std::invalid_argument);
+    EXPECT_THROW(response.body(ruvia::shared_bytes(unowned, 0, 0)), std::invalid_argument);
+    EXPECT_THROW(response.body(ruvia::shared_bytes(owner, 5, 0)), std::invalid_argument);
+    EXPECT_THROW(response.body(ruvia::shared_bytes(raw, 1, (std::numeric_limits<std::size_t>::max)())), std::invalid_argument);
+    EXPECT_TRUE(response.has_file_representation() && response.body().data() == owner->data());
+}
+
+TEST(Ruvia, response_shared_body_reentrant_release_observes_committed_state) {
+    struct cache_entry final {
+        http_response& response_;
+        std::string bytes_{"cached"};
+        ~cache_entry() {
+            EXPECT_TRUE(response_.body().empty() && !response_.has_file_representation());
+            response_.static_body(ruvia::static_text{"callback"});
+        }
+    };
+    http_response response;
+    auto entry = std::make_shared<cache_entry>(response);
+    response.file_representation_body(std::shared_ptr<const std::string>(entry, &entry->bytes_));
+    entry.reset();
+    EXPECT_EQ(std::move(response).take_body(), "cached");
+    EXPECT_EQ(response.body(), "callback");
 }
 
 TEST(Ruvia, response_file_body_validation_identity_adoption_and_moves) {
@@ -486,6 +610,7 @@ TEST(Ruvia, response_file_body_validation_identity_adoption_and_moves) {
         } else {
             r.file_body(std::move(native), {10, 2, 4}, checked);
         }
+        EXPECT_THROW((void)std::move(r).take_body_bytes(), std::logic_error);
         ASSERT_TRUE(r.file_body().has_value());
         EXPECT_TRUE(r.file_body()->native_path_c_str() == storage && r.file_body()->identity() == checked && r.has_multipart_file_body() == multipart);
     }
@@ -567,6 +692,56 @@ TEST(Ruvia, response_file_opened_handle_ownership_and_reentrant_retirement) {
         }
         EXPECT_TRUE(prev.releases_ == 1U && inc.releases_ == 1U);
     }
+}
+
+TEST(Ruvia, outbound_bytes_shared_owners_survive_moves_and_release_on_extraction) {
+    auto text = std::make_shared<const std::string>("xa\0by", 5);
+    const std::weak_ptr text_lifetime = text;
+    ruvia::outbound_bytes whole = text;
+    EXPECT_EQ(whole.text().data(), text->data());
+    ruvia::shared_bytes shared(text, 1, 3);
+    ruvia::outbound_bytes part = std::move(shared);
+    EXPECT_TRUE(shared.empty() && shared.text().empty() && shared.bytes().empty());
+    ruvia::outbound_bytes moved(std::move(part));
+    EXPECT_EQ(moved.text().data(), text->data() + 1);
+    ASSERT_NE(moved.shared(), nullptr);
+    auto subrange = moved.shared()->slice(1, 2);
+    EXPECT_EQ(subrange.text().data(), text->data() + 2);
+    EXPECT_THROW((void)moved.shared()->slice(1, 3), std::invalid_argument);
+    text.reset();
+    whole = std::move(moved);
+    for (auto* source : {&part, &moved}) {
+        EXPECT_TRUE(source->empty() && source->size() == 0U && source->text().empty() && source->bytes().empty());
+        EXPECT_TRUE(std::move(*source).take_bytes().empty() && std::move(*source).take_text().empty());
+    }
+    ASSERT_FALSE(text_lifetime.expired());
+    EXPECT_EQ(std::move(whole).take_bytes(), (std::vector<std::byte>{std::byte{'a'}, std::byte{0}, std::byte{'b'}}));
+    EXPECT_TRUE(whole.empty() && !whole.shared());
+    ASSERT_FALSE(text_lifetime.expired());
+    shared = std::move(subrange);
+    EXPECT_TRUE(subrange.empty() && subrange.text().empty() && subrange.bytes().empty());
+    EXPECT_EQ(ruvia::outbound_bytes(std::move(shared)).take_text(), std::string("\0b", 2));
+    EXPECT_TRUE(text_lifetime.expired());
+
+    auto raw = std::make_shared<const std::vector<std::byte>>(3, std::byte{'b'});
+    const std::weak_ptr raw_lifetime = raw;
+    ruvia::outbound_bytes payload = raw;
+    EXPECT_EQ(payload.bytes().data(), raw->data());
+    raw.reset();
+    ASSERT_FALSE(raw_lifetime.expired());
+    EXPECT_EQ(std::move(payload).take_text(), "bbb");
+    EXPECT_TRUE(raw_lifetime.expired() && payload.empty());
+}
+
+TEST(Ruvia, outbound_bytes_shared_array_retains_alias_and_requires_owner_even_for_empty_input) {
+    const auto backing = std::make_shared<const std::array<std::byte, 3>>(std::array{std::byte{'x'}, std::byte{0}, std::byte{'y'}});
+    const std::shared_ptr<const std::byte[]> range(backing, backing->data() + 1);
+    const std::shared_ptr<const std::byte[]> unowned(std::shared_ptr<const std::byte[]>{}, range.get());
+    EXPECT_THROW((void)ruvia::shared_bytes(unowned, 0), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::shared_bytes(std::shared_ptr<const std::byte[]>(backing, nullptr), 0), std::invalid_argument);
+    const ruvia::shared_bytes bytes(range, 2);
+    EXPECT_TRUE(bytes.bytes().data() == range.get() && bytes.text() == std::string_view("\0y", 2));
+    EXPECT_TRUE(ruvia::shared_bytes(range, 0).empty());
 }
 
 TEST(Ruvia, outbound_bytes_ownership_rvalue_empty_and_span_contracts) {

@@ -25,6 +25,7 @@
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_response.h"
 #include "ruvia/json_codec.h"
+#include "ruvia/lane_lease.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/streaming.h"
 #include "ruvia/url_encoding.h"
@@ -37,7 +38,7 @@ void apply_response_options(http_response& response, const response_options& opt
 
 constexpr std::string_view sse_media_type = "text/event-stream";
 
-[[nodiscard]] http_response make_owned_json_response(std::string&& body, const response_options& options) {
+[[nodiscard]] http_response make_owned_json_response(outbound_bytes&& body, const response_options& options) {
     auto response = detail::make_response(options, http_content_type::application_json);
     response.body(std::move(body));
     return response;
@@ -205,6 +206,11 @@ bool context::has_response() const noexcept {
 }
 
 void context::respond(http_response&& response) & {
+    if (auto* channel = response_output().response_stream()) {
+        auto lease = acquire_lane(detail::streaming_access::output_lane(*channel), "response stream output operation is already in progress");
+        store_response(std::move(response));
+        return;
+    }
     store_response(std::move(response));
 }
 
@@ -234,7 +240,7 @@ http_response request_exchange<host_type>::response_body(response_options option
 template <typename host_type>
 http_response request_exchange<host_type>::response_body(outbound_bytes body, response_options options) const {
     auto response = detail::make_response(options);
-    response.body(std::move(body).take_text());
+    response.body(std::move(body));
     return response;
 }
 
@@ -248,7 +254,7 @@ http_response request_exchange<host_type>::response_body(static_text body, respo
 template <typename host_type>
 http_response request_exchange<host_type>::text(outbound_bytes body, response_options options) const {
     auto response = detail::make_response(options, http_content_type::text_plain_utf8);
-    response.body(std::move(body).take_text());
+    response.body(std::move(body));
     return response;
 }
 
@@ -262,6 +268,17 @@ http_response request_exchange<host_type>::text(static_text body, response_optio
 template <typename host_type>
 context_response_editor request_exchange<host_type>::response_overrides() & noexcept {
     return context_response_editor(exchange(), context_response_editor::target_type::policy);
+}
+
+template <typename host_type>
+task<response_send_result> request_exchange<host_type>::send(http_response&& response, operation_options operation) & {
+    return exchange().stage_stream_head({}).send(std::move(response), std::move(operation));
+}
+
+template <typename host_type>
+task<response_send_result> request_exchange<host_type>::send_file(file_response_options options, response_options head, operation_options operation) & {
+    auto& context_value = exchange();
+    return context_value.stage_stream_head({}).send(detail::context_access::file(context_value, options, head), std::move(operation));
 }
 
 template <typename host_type>
@@ -299,7 +316,7 @@ http_response request_exchange<host_type>::json_serialized(std::string&& body, c
 
 template <typename host_type>
 http_response request_exchange<host_type>::json_raw(outbound_bytes body, response_options options) const {
-    return make_owned_json_response(std::move(body).take_text(), options);
+    return make_owned_json_response(std::move(body), options);
 }
 
 template <typename host_type>
@@ -310,7 +327,7 @@ http_response request_exchange<host_type>::json_raw(static_text body, response_o
 template <typename host_type>
 http_response request_exchange<host_type>::html(outbound_bytes body, response_options options) const {
     auto response = detail::make_response(options, http_content_type::text_html_utf8);
-    response.body(std::move(body).take_text());
+    response.body(std::move(body));
     return response;
 }
 
@@ -408,14 +425,13 @@ detail::response_stream_channel& context::stage_stream_head(const response_optio
     return *channel;
 }
 
-task<http_response> detail::context_access::commit_streaming_head(context& context_value) {
+task<void> detail::context_access::prepare_stream_commit(context& context_value) {
     if (context_access::has_response(context_value)) {
         throw std::logic_error("a complete response is already selected");
     }
     if (!context_access::try_before_commit_sync(context_value)) {
         co_await context_access::run_before_commit(context_value);
     }
-    co_return context_value.streaming_head();
 }
 
 namespace {

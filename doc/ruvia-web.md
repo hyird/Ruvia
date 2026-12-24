@@ -211,7 +211,7 @@ flowchart LR
 
 - **请求视图**：`c.request()` 的 header / query / cookie / param / body 视图借用请求存储，仅在当前请求内有效；流式读取的分片只到下一次 `read()` 前有效（[7.1](#api-context-h)、[9.2](#api-streaming-h)）。
 - **编译期借用防线**：返回借用视图的成员标注 `RUVIA_LIFETIMEBOUND` 并删除右值宿主重载；`borrowed_text` / `borrowed_span` 参数拒绝右值拥有容器与 `std::initializer_list`（契约见 [ruvia-http.md](ruvia-http.md#api-borrowed-text-h)）。
-- **响应体所有权**：`outbound_bytes` 构造即复制视图输入、零拷贝接管精确 `std::string&&` / `std::vector<std::byte>&&` / `ruvia::model_bytes&&`；响应 builder 消费已拥有字节、仅 `static_text` / `static_bytes` 借用静态存储（[7.1](#api-context-h)、[ruvia-http.md](ruvia-http.md#api-outbound-bytes-h)）。
+- **响应体所有权**：`outbound_bytes` 构造即复制视图输入、接管精确 `std::string&&` / `std::vector<std::byte>&&` / `ruvia::model_bytes&&`，或用 [`shared_bytes`](ruvia-http.md#api-outbound-bytes-h) 共享不可变缓存及其切片，不复制正文；`static_text` / `static_bytes` 只借用静态存储。
 - **异步入口拥有化**：返回冷 `task` 的出站写入、文件响应与客户端请求在返回前取得输入所有权；调用方缓冲区可在 `co_await` 前释放。
 - **源缓冲释放**：事务失败语句的 SQL/参数在回滚 I/O 前释放；缓存命令拥有参数后，写入/删除的源缓冲在 Redis I/O 前释放。
 - **协程契约**：`task<T>` 惰性、仅右值 `co_await`，已启动任务必须等待完成（[ruvia-core.md](ruvia-core.md#api-task-h)）；`operation_options` 的超时与停止令牌规则见 [ruvia-core.md](ruvia-core.md#api-operation-options-h)。
@@ -1808,7 +1808,7 @@ ruvia::http_server server(loop,
 #### 7.1.1 定位要点
 
 - **共同接口**：中间件、错误处理器与未命中处理器接收 `context&`。它提供请求元数据、请求体读取、请求状态、子请求、URL 生成、响应构造与选择；通过 [`worker_services_access`](#api-worker-services-h) 访问 `worker_state<T>()`、`run_blocking()`、`env()`、`http_client()`，数据层仍以 `ruvia::db(c)` / `ruvia::redis(c)` 获取。
-- **路由角色**：`buffered_context` 和 `stream_context` 都是 `context` 的 `final` 派生类，共享请求存储和操作作用域，不能相互转换。前者返回响应或模型；只有后者公开 `stream()`、`stream_text()`、`stream_sse()` 和整响应转发目标能力。两者均可读取流式请求体。握手后仅交付 `upgraded_context&` 和对应会话。
+- **路由角色**：`buffered_context` 和 `stream_context` 都是 `context` 的 `final` 派生类，共享请求存储和操作作用域，不能相互转换。前者返回响应或模型；后者可用 `send()` / `send_file()` 等待完整响应写出，也可用 `stream()`、`stream_text()`、`stream_sse()` 或接收整响应转发。两者均可读取流式请求体。握手后仅交付 `upgraded_context&` 和对应会话。
 - **按职责包含**：处理器包含 `"ruvia/context.h"` 即可使用上述入口。只接收 `c.request()` 的工具函数可单独包含 [`"ruvia/context_request.h"`](#api-context-request-h)，无需依赖 `context` 的完整定义。视图按值传递不会复制缓存，也不会延长请求寿命。
 - **router 内**：在 [`router::dispatch`](#api-router-h) 中，worker 资源优先使用该 router 对应的状态类型或客户端别名绑定，未命中时回退到宿主；执行器与客户端绑定本请求的操作寿命与 `stop_token()`。
 - **不可复制/移动**：上述上下文均由框架构造并按引用借用，不能复制、移动或在请求结束后使用。
@@ -2114,11 +2114,13 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 | `http_unique_field_lookup unique_trailer(std::string_view) const&& = delete` | 拒绝从右值宿主取借用结果 |
 | `multipart_reader multipart_stream() &` | 边到达边解析 `body_stream()` 的 multipart；不解码内容编码：有编码的正文 415，非法 Content-Encoding 400（[`streaming.h`](#api-streaming-h)） |
 | `context_response_editor response_overrides() & noexcept` | 跨替换策略 editor（规则见 7.1.2）；`context::response()` 观察的是未应用策略的选定响应 |
+| `task<response_send_result> send(http_response&& response, operation_options operation = {}) &` | 仅 `stream_context` 与 `request_stream` 提供。调用时移入整个响应，启动时按最终响应策略提交并等待本地写出；适用于拥有或共享的内存、文件区间和 multipart 响应 |
+| `task<response_send_result> send_file(file_response_options options, response_options head = {}, operation_options operation = {}) &` | 同上，调用时复制路径、媒体类型并构造头；启动后按 `file()` 的条件请求、范围和错误规则打开文件并发送。一次操作的期限覆盖打开、准备、流控等待和写出 |
 | `response_stream_head stream(response_options head = {}) &` | 仅 `stream_context` 与 `request_stream` 提供。暂存响应头，选项验证失败不改动已暂存头；提交后不可重取，抛 `std::logic_error`。拒绝隧道可用流式响应，成功的 CONNECT/101 必须走 accept 操作 |
 | `response_stream_head stream_text(response_options head = {}) &` | 同上，并补 `text/plain; charset=UTF-8` 与 `X-Content-Type-Options: nosniff`（`head` 中已有则保留） |
 | `sse_head stream_sse(response_options head = {}) &` | 同上，仅限流式输出；设置 `text/event-stream`（`head` 含 Content-Type 抛 `std::invalid_argument`），Cache-Control 缺省 `no-cache` |
 | `http_response response_body(response_options options = {}) const` | 无正文响应 |
-| `http_response response_body(outbound_bytes body, response_options options = {}) const` | 原始正文（[`outbound_bytes`](ruvia-http.md#api-outbound-bytes-h)：视图复制，`std::string&&` / `std::vector<std::byte>&&` / `ruvia::model_bytes&&` 接管） |
+| `http_response response_body(outbound_bytes body, response_options options = {}) const` | 原始正文（[`outbound_bytes`](ruvia-http.md#api-outbound-bytes-h)：复制视图、接管拥有型右值或保活 `shared_bytes`） |
 | `http_response response_body(static_text body, response_options options = {}) const` | 零拷贝静态正文 |
 | `http_response text(outbound_bytes body, response_options options = {}) const` | `text/plain; charset=UTF-8` + `nosniff`，options 中已有则保留 |
 | `http_response text(static_text body, response_options options = {}) const` | 同上，零拷贝 |
@@ -2134,7 +2136,27 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 | `task<http_response> static_file(const static_root_snapshot& root, static_file_response_options options, response_options head = {}) &` | 在调用点校验 `head`、固定目录索引快照并绑定请求作用域；调用返回后不再借用 `root` 对象。空 `root` 同步抛 `std::logic_error`。拒绝非法路径（含 NUL）或根目录未配置索引 → `403 invalid_path`；索引未命中 → `404 not_found`；无可接受表示 → `406 not_acceptable`；磁盘文件不再匹配索引 → `500 static_file_changed`；等待打开文件失败 → `503 file_read_unavailable`。 |
 | `task<http_response> static_file(const static_root_snapshot&&, static_file_response_options, response_options = {}) = delete` | 拒绝临时 `static_root_snapshot` |
 
-- **文件响应与错误**：两者均在调用点验证 `head`（非法状态或首部抛 `std::invalid_argument`）。`head.status_` 只决定完整文件响应的状态（缺省为 `200`）；条件和范围响应保留其状态。预条件失败返回 `412 precondition_failed`。这些请求与文件错误由 `on_error` 或默认处理器生成响应，不使用文件的 `head`；分配失败、回调等异常仍按接口边界传播。
+**等待完整响应**：`file()` / `static_file()` 只构造响应，`respond()` 只选择响应。要在处理器内获知发送结果，使用以下任一方式；每个请求只能提交一次。
+
+```cpp
+ruvia::task<std::uint64_t> send_report(ruvia::stream_context& stream) {
+    const auto sent = co_await stream.send_file({.path_ = "public/report.pdf"});
+    // 本例只统计 200 的正文，不把 404 错误页或 206 范围计入完整下载。
+    co_return sent.status_ == ruvia::http_status::ok ? sent.body_bytes_ : 0;
+}
+
+ruvia::task<void> cached(ruvia::request_stream& stream, ruvia::shared_bytes bytes) {
+    auto response = stream.response_body(std::move(bytes));
+    (void)co_await stream.send(std::move(response));
+}
+```
+
+- **结果**：`response_send_result::status_`（`http_status_code`）是最终写出的状态，包括缺失文件的 `404` 等错误响应；`body_bytes_`（`std::uint64_t`）为内容编码后的正文长度，多范围含边界和各段字段，不含响应头、传输分帧、TLS 或 QUIC 开销。HEAD、304 及其他无正文响应计零，不采用其声明的表示长度。
+- **完成点**：HTTP/1 等待 TCP/TLS 写操作完成；HTTP/2 等待含本流 END_STREAM 的 socket 写批次完成；HTTP/3 等待携带本流最终偏移及 FIN 的报文完成本地 UDP 发送。均不代表对端确认或应用已读取。QUIC 仍可为重传保留共享数据，直到确认或流释放。
+- **失败**：超时、停止或传输失败抛异常，不返回部分成功计数。启动前已停止不会提交；进行中的输出中断按 [9.2](#api-streaming-h) 处理。文件在传输中被截断或改变时中断响应，已写出的字节不能撤回，提交后不能改发错误页。
+- **缓存与文件**：`shared_bytes` 只免去应用交接与切片的正文复制，所有别名都必须保持字节不变。协议分帧、压缩、加密仍可能复制。静态索引文件用 `co_await stream.send(co_await stream.static_file(root, options))`；此时 `send()` 的操作期限不含此前的构造步骤。
+
+- **文件响应与错误**：`file()`、`static_file()` 与 `send_file()` 均在调用点验证 `head`（非法状态或首部抛 `std::invalid_argument`）。`head.status_` 只决定完整文件响应的状态（缺省为 `200`）；条件和范围响应保留其状态。预条件失败返回 `412 precondition_failed`。这些请求与文件错误由 `on_error` 或默认处理器生成响应，不使用文件的 `head`；分配失败、回调等异常仍按接口边界传播。
 - **文件条件请求**：`file()` 与 `static_file()` 按实际发布的 `ETag` / `Last-Modified` 处理预条件（RFC 9110 §13）。`Last-Modified`（包括 `head.headers_` 提供的值）不得晚于响应的 `Date`；未指定 `Date` 时以生成响应的当前时间为上限（§8.8.2.1）。
 - **文件范围**：显式 `Content-Encoding` 和自动选择的预压缩表示共用分段规则。自动生成的单段 `206` 与 `416` 的 `Content-Range` 以选定表示为准，不由 `head.headers_` 覆盖；未编码的多范围响应仅在各段携带 `Content-Range`。已编码表示的多范围返回完整表示。
 
@@ -2740,7 +2762,7 @@ ruvia::task<ruvia::http_response> login(ruvia::buffered_context& c) {
 
 #### 9.1.2 使用指引
 
-- **选择且只选择一次**：回调必须在 `respond()`、`stream().commit()` / `stream().finish()`、`accept_tunnel()`、`accept_websocket()`、终结性的 `reset_stream()` / `abort_connection()` 中选择一种；重复选择抛 `std::logic_error`。
+- **选择且只选择一次**：回调必须在 `respond()`、`send()` / `send_file()`、`stream().commit()` / `stream().finish()`、`accept_tunnel()`、`accept_websocket()`、终结性的 `reset_stream()` / `abort_connection()` 中选择一种；重复选择抛 `std::logic_error`。`respond()` 在回调返回后发送；[`send()` / `send_file()`](#api-request-exchange-h) 在回调内等待本地写出。
 - **未选择**：回调正常返回而未选择响应时回 `500`；已提交但未 `finish()` 的响应流在返回后被正常结束。
 - **失败归属**：线面提交前，回调失败用框架错误回答替换所选响应并释放其文件/正文资源；线面提交后，回调异常中止该流（HTTP/1 为整条连接）并上报到 `connection_failure_`。
 - **隧道拒绝**：拒绝隧道请求时使用同一个 `stream()` writer 作答；成功的 CONNECT 2xx 或 `101` 只能经 `accept_tunnel()` 发送。
@@ -2827,7 +2849,7 @@ ruvia::task<void> proxy(ruvia::request_stream& stream) {
 - **流式请求体**：任意路由在未触发缓冲加载前均可直接经 `c.body_stream()`（`body_reader&`）或 `c.multipart_stream()`（`multipart_reader`）按块拉取请求正文；可与缓冲响应处理器（`task<http_response>`）或流式响应处理器（`task<void>`）组合。
 - **内容编码**：`body_stream()` 按增量流式方式解码支持的 `Content-Encoding`，`multipart_stream()` 对已编码正文回 `415`、对非法 `Content-Encoding` 回 `400`。
 - **流式响应**：`c.stream()` / `c.stream_text()` 返回 `response_stream_head`，`c.stream_sse()` 返回 `sse_head`。头只能提交或直接结束空响应；`commit()` 返回非空 `optional` 才有正文写入器。
-- **线性通道**：读取方向一次只运行一个读取；输出方向 `commit` / `write` / `writeln` / `finish` 共用一条线性通道，并发启动抛 `std::logic_error`。未启动的冷任务可以共存。
+- **线性通道**：读取方向一次只运行一个读取；输出方向 `send` / `send_file` / `commit` / `write` / `writeln` / `finish` 共用一条线性通道，并发启动抛 `std::logic_error`。未启动的冷任务可以共存。
 - **多路复用分派**：HTTP/2 与 HTTP/3 先登记分派任务，再于所属 worker 的下一轮进入请求处理；沿用原任务与流的生命周期，不另建调度协程。
 - **HTTP/2 DATA 信用**：单连接保留四份 16 KiB 正文信用，在途字节直至对应 socket 写完成才归还，流移除不视为已经写出。
 - **信用竞争**：没有其他等待 DATA 信用的流时，可为同一流追加空闲槽；有竞争时，已持有信用的流不再追加，不抢占已提交的 DATA。
@@ -2912,7 +2934,7 @@ co_await std::move(*writer).finish();
 
 | 声明 | 说明 |
 | --- | --- |
-| `task<void> write(outbound_bytes chunk, operation_options operation = {}) &` | 写正文；视图输入在构造时复制，`std::string` / `std::vector<std::byte>` / `ruvia::model_bytes` 右值直接移入（见 [`outbound_bytes`](ruvia-http.md#api-outbound-bytes-h)），输出缓冲与写超时作用域保留至传输完成 |
+| `task<void> write(outbound_bytes chunk, operation_options operation = {}) &` | 写正文；复制视图、接管拥有型右值，或用 `shared_bytes` 保活共享缓存（见 [`outbound_bytes`](ruvia-http.md#api-outbound-bytes-h)）。遵循协议背压；逐块写入不等同于 `send()` 的完整响应写出确认 |
 | `task<void> writeln(outbound_bytes chunk, operation_options operation = {}) &` | 写入文本并追加 `\n` |
 | `task<sleep_status> sleep(timeout_duration duration, stop_token stop = {}) &` | 挂起生产者：到期返回 `elapsed`，请求或 `stop` 取消时返回 `cancelled` / `worker_stopping`；`duration` 是睡眠目标而非操作时限。多路复用流被对端终止时报告传输错误 |
 | `bool aborted() const noexcept` | 句柄已失效或已观察到实际失败、取消时为 `true`；`false` 不保证对端仍连接 |

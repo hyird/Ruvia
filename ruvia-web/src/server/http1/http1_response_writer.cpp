@@ -263,7 +263,7 @@ http1_response_write_start start_response_write(http_response_head_buffer& outpu
     }
 
     auto body = response_plan.send_body() ? response.body() : std::string_view{};
-    if (!body.empty()) {
+    if (!body.empty() && response.shared_body() == nullptr) {
         const bool can_hold = start.head_bytes_ < hold_limit && body.size() < hold_limit - start.head_bytes_;
         if (can_hold || (coalesce_for_tls && output.can_append_on_stack(body.size()))) {
             output.append(body);
@@ -570,6 +570,55 @@ void response_stream_sink::arm_peer_monitor_on_body_completion(void* target) {
     static_cast<response_stream_sink*>(target)->arm_peer_monitor();
 }
 
+task<void> response_stream_sink::send_response(http_response& response, http_buffered_response_write_plan plan) {
+    ensure_peer_writable();
+    const auto& stream_plan = request_body_.consumption() == http1_request_body_consumption::complete ? consumed_plan_ : plan_;
+    auto connection = stream_plan.request_connection_plan();
+    if (stream_plan.close_policy() == http1_close_policy::close_after_response) {
+        connection = connection.require_close();
+    }
+    const auto committed = commit_http1_final_response(response, connection);
+    if (!committed) {
+        throw make_http1_response_head_exception(committed.error());
+    }
+    const auto head_plan = plan_http1_buffered_response_head(plan, *committed);
+    head_.reset();
+    const auto start = start_response_write(head_, response, head_plan, 0, stream_.is_tls());
+    std::optional<http1_file_response_body> file;
+    if (response.file_body() || response.has_multipart_file_body()) {
+        const auto& services = context_access::services(state_.bound_context());
+        file.emplace(response, response_file_io{worker_, services.stop_token(), services.file_io_timeout()}, stream_.is_tls());
+        if (!(co_await file->start(head_plan))) {
+            file->failure()->throw_error();
+        }
+        ensure_peer_writable();
+    }
+    connection_plan_ = *committed;
+    arm_peer_monitor();
+    state_.mark_committed(plan_http_response_stream_commit(head_plan.framing().kind(), stream_plan.request_method(), response.status(), http_response_trailer_intent::none));
+    try {
+        const connection_scanner::entry::phase_scope write_phase(scanner_entry_, connection_scanner::phase::writing);
+        if (file) {
+            const auto written = co_await file->finish(stream_, head_, head_plan, start, scanner_entry_);
+            if (const auto* failure = file->failure()) {
+                failure->throw_error();
+            }
+            if (written.error_) {
+                fail_write(written.error_, "failed to write HTTP file response");
+            }
+        } else {
+            const auto written = co_await write_to_stream(std::array<asio::const_buffer, 2>{asio::buffer(head_.view()), asio::buffer(start.body_)});
+            if (written.error_) {
+                fail_write(written.error_, "failed to write HTTP response");
+            }
+        }
+        state_.mark_ended();
+    } catch (...) {
+        state_.mark_aborted();
+        throw;
+    }
+}
+
 task<void> response_stream_sink::commit_head(http_response_trailer_intent trailer_intent) {
     ensure_peer_writable();
 
@@ -626,18 +675,18 @@ task<sleep_status> response_stream_sink::sleep(timeout_duration duration, stop_t
     co_return co_await sleep_for(worker_, duration, std::move(stop_token_value));
 }
 
-task<void> response_stream_sink::write(std::string_view chunk) {
+task<void> response_stream_sink::write(std::string_view chunk, const shared_bytes* shared) {
     ensure_peer_writable();
     state_.ensure_body_allowed();
     if (chunk.empty() || !compression_.active()) {
-        return write_encoded(chunk);
+        return write_encoded(chunk, shared == nullptr);
     }
     return compression_.write(chunk, state_, [this](std::string_view encoded) {
         return write_encoded(encoded);
     });
 }
 
-task<void> response_stream_sink::write_encoded(std::string_view chunk) {
+task<void> response_stream_sink::write_encoded(std::string_view chunk, bool coalesce) {
     if (chunk.empty()) {
         co_return;
     }
@@ -655,13 +704,15 @@ task<void> response_stream_sink::write_encoded(std::string_view chunk) {
     if (payload == http1_stream_payload::head_and_data) {
         buffers = {asio::buffer(head_.view()), asio::buffer(chunk), asio::const_buffer{}};
         const auto first_frame_bytes = head_.view().size() + chunk.size();
-        if (first_frame_bytes > tls_gather_coalesce_threshold && first_frame_bytes <= server_tls_max_record_plaintext_bytes) {
+        if (coalesce && first_frame_bytes > tls_gather_coalesce_threshold && first_frame_bytes <= server_tls_max_record_plaintext_bytes) {
             coalesce_tls_frame(buffers, head_.view(), chunk, {});
         }
     } else if (payload == http1_stream_payload::chunk) {
         chunk_header.emplace(chunk.size());
         buffers = {asio::buffer(chunk_header->view()), asio::buffer(chunk), asio::buffer(http1_chunk_data_terminator)};
-        coalesce_tls_frame(buffers, chunk_header->view(), chunk, http1_chunk_data_terminator);
+        if (coalesce) {
+            coalesce_tls_frame(buffers, chunk_header->view(), chunk, http1_chunk_data_terminator);
+        }
     }
     // A close-delimited body is written raw; the connection close (forced
     // once the stream ends) is what delimits the message.
@@ -764,8 +815,8 @@ task<http1_session_request_completion> dispatch_http_response_stream_route(http1
     stop_source peer_stop;
     const stop_group request_stop{d.base_route_services_.stop_token(), peer_stop.token()};
     const auto request_stop_token = request_stop.token();
-    d.base_route_services_.io().bind_stop_token(request_stop_token);
-    response_stream_sink response_sink(d.stream_, *d.options_.codecs_, response_head, d.scanner_entry_, d.base_route_services_.worker(), d.cors_, stream_plan, plan_http1_response_stream(d.parsed_, close_policy, http1_request_body_consumption::complete), body_state.reader(), d.response_coding_, d.options_.compression(), peer_stop, d.request_pipelined_);
+    d.base_route_services_.io().bind_stop_token(request_stop_token, peer_stop);
+    response_stream_sink response_sink(d.stream_, *d.options_.codecs_, response_head, d.scanner_entry_, d.base_route_services_.worker(), d.tail_.cors(d.options_), stream_plan, plan_http1_response_stream(d.parsed_, close_policy, http1_request_body_consumption::complete), body_state.reader(), *d.tail_.coding_policy().selection(), d.options_.compression(), peer_stop, d.request_pipelined_);
 
     // The handler stays in the session's idle deadman phase; the sink times
     // its own writes.
@@ -778,7 +829,7 @@ task<http1_session_request_completion> dispatch_http_response_stream_route(http1
             response_sink.retire_peer_monitor();
         }
         response_sink.arm_peer_monitor();
-        auto response_stream = make_response_stream_channel(response_sink);
+        auto response_stream = make_response_stream_channel(response_sink, d.tail_, d.options_, d.routes_);
         const auto peer_aborted = [&response_sink]() noexcept {
             return response_sink.peer_aborted();
         };

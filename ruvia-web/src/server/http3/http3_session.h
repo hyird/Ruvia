@@ -24,6 +24,9 @@
 #include "context/context_access.h"
 #include "context/http_request_admission.h"
 #include "file/response_file.h"
+#if defined(_WIN32)
+#include "host/runtime_control.h"
+#endif
 #include "http3_datagram_queue.h"
 #include "indexed_stream_table.h"
 #include "routing/route_table.h"
@@ -31,6 +34,7 @@
 #include "ruvia/http3_quic_tls.h"
 #include "ruvia/http_request_body_failure.h"
 #include "ruvia/inbound_buffer.h"
+#include "ruvia/outbound_bytes.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
@@ -151,6 +155,31 @@ public:
         return closed_;
     }
 
+    // Track a terminal buffered write from head submission, not just once
+    // its handler starts waiting: FIN may already have left by then.
+    void begin_response_write() noexcept {
+        response_write_pending_ = true;
+    }
+    [[nodiscard]] bool response_write_pending() const noexcept {
+        return response_write_pending_;
+    }
+    void complete_response_write() noexcept {
+        response_write_pending_ = false;
+        wake_output_waiter();
+    }
+
+#if defined(_WIN32)
+    // One receipt group per awaited response, not a worker round trip per
+    // packet. The acceptor owns only receipts, never a pointer to the stream.
+    struct datagram_writes final {
+        explicit datagram_writes(const worker_ref& worker) :
+            completion_(worker) {}
+        runtime_control_completion completion_;
+        std::size_t submitted_{};
+    };
+    std::unique_ptr<datagram_writes> writes_;
+#endif
+
     void mark_handler_done() noexcept {
         handler_done_ = true;
     }
@@ -167,6 +196,7 @@ private:
     bool peer_abandoned_{false};
     bool handler_done_{false};
     bool dispatch_pending_{false};
+    bool response_write_pending_{false};
 };
 
 }  // namespace ruvia::detail
@@ -179,6 +209,7 @@ class http_buffered_response_write_plan;
 namespace ruvia::detail {
 
 class http3_stream;
+class response_stream_state;
 enum class http3_data_write_status : std::uint8_t {
     completed,
     // The stream was reset (by either side) or stopped.
@@ -191,7 +222,8 @@ enum class http3_data_write_status : std::uint8_t {
 // budget at a time (http3_connection::submit_data): when the budget is
 // spent it waits for the peer's acknowledgements, timed by the session
 // against write_timeout_. A Content-Length overrun throws std::length_error.
-[[nodiscard]] task<http3_data_write_status> write_http3_stream_data(http3_session& session, http_stream_id stream_id, multiplexed_stream_signal& signal, std::string_view bytes);
+// A shared owner, when present, backs the entire view through this operation.
+[[nodiscard]] task<http3_data_write_status> write_http3_stream_data(http3_session& session, http_stream_id stream_id, multiplexed_stream_signal& signal, std::string_view bytes, const shared_bytes* shared = nullptr);
 
 // Writes a buffered or file response on one request stream: the head with its
 // write plan's Content-Length, then the content within the stream's output
@@ -210,7 +242,7 @@ public:
 
     [[nodiscard]] bool try_write_prepared_sync(http_stream_id stream_id, http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::string_view>& remaining_body, std::optional<http_status_code>& committed_status);
     [[nodiscard]] task<multiplexed_buffered_response_write_result> finish_remaining_body(http_stream_id stream_id, std::string_view remaining_body, http_status_code committed_status);
-    [[nodiscard]] task<multiplexed_buffered_response_write_result> write(http_stream_id stream_id, http_response& response, http_buffered_response_write_plan write_plan);
+    [[nodiscard]] task<multiplexed_buffered_response_write_result> write(http_stream_id stream_id, http_response& response, http_buffered_response_write_plan write_plan, response_stream_state* state = nullptr);
 
 private:
     [[nodiscard]] bool stream_ended(http_stream_id stream_id) noexcept;
@@ -269,6 +301,9 @@ public:
     // body reader of this connection's handlers.
     [[nodiscard]] http3_connection& codec() noexcept {
         return connection_->http3();
+    }
+    [[nodiscard]] http3_buffered_response_writer& writer() & noexcept RUVIA_LIFETIMEBOUND {
+        return buffered_response_writer_;
     }
     [[nodiscard]] http3_stream* find_stream(http_stream_id stream_id) noexcept;
     // Queues the stream's output for the writer.

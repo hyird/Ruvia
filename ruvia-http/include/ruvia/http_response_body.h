@@ -3,7 +3,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -16,6 +15,7 @@
 #include "ruvia/http_message.h"
 #include "ruvia/http_range.h"
 #include "ruvia/http_status.h"
+#include "ruvia/outbound_bytes.h"
 
 namespace ruvia {
 
@@ -337,7 +337,7 @@ private:
 class http_owned_response_bytes final {
 public:
     [[nodiscard]] std::string_view bytes() const& noexcept RUVIA_LIFETIMEBOUND {
-        return bytes_;
+        return bytes_.text();
     }
     [[nodiscard]] std::string_view bytes() const&& = delete;
 
@@ -349,14 +349,11 @@ private:
     friend class http_response_body;
     friend class ::ruvia::http_response;
 
-    explicit http_owned_response_bytes(std::string_view bytes_value) :
-        bytes_(bytes_value) {}
-
-    http_owned_response_bytes(std::string&& bytes_value, bool file_representation) noexcept :
+    http_owned_response_bytes(outbound_bytes&& bytes_value, bool file_representation) noexcept :
         bytes_(std::move(bytes_value)),
         file_representation_(file_representation) {}
 
-    std::string bytes_;
+    outbound_bytes bytes_;
     bool file_representation_{false};
 };
 
@@ -477,9 +474,6 @@ public:
         if (const auto* body = owned_bytes()) {
             return body->bytes();
         }
-        if (const auto* body = std::get_if<std::shared_ptr<const std::string>>(&value_)) {
-            return **body;
-        }
         return {};
     }
     [[nodiscard]] std::string_view bytes() const&& = delete;
@@ -499,7 +493,7 @@ public:
         if (const auto* body = owned_bytes()) {
             return body->file_representation();
         }
-        return std::holds_alternative<std::shared_ptr<const std::string>>(value_) || owned_file() != nullptr || multipart_body() != nullptr;
+        return owned_file() != nullptr || multipart_body() != nullptr;
     }
 
     [[nodiscard]] bool head_metadata_only() const noexcept {
@@ -523,7 +517,7 @@ private:
     friend class ::ruvia::http_response;
     friend struct http_response_body_access;
 
-    using value_type = std::variant<http_empty_response_body, http_static_response_bytes, http_owned_response_bytes, std::shared_ptr<const std::string>, http_owned_response_file, http_multipart_response_body>;
+    using value_type = std::variant<http_empty_response_body, http_static_response_bytes, http_owned_response_bytes, http_owned_response_file, http_multipart_response_body>;
     static_assert(std::is_nothrow_move_constructible_v<value_type>);
 
     template <typename body_type>
@@ -541,13 +535,12 @@ private:
         replace(http_empty_response_body(true));
     }
 
-    void set_copy(std::string_view bytes_value) {
-        if (bytes_value.empty()) {
-            set_empty();
-            return;
+    [[nodiscard]] outbound_bytes* extractable_bytes() {
+        if (owned_file() != nullptr || multipart_body() != nullptr) {
+            throw std::logic_error("file response body requires a transport");
         }
-        http_owned_response_bytes body(bytes_value);
-        replace(std::move(body));
+        auto* owned = std::get_if<http_owned_response_bytes>(&value_);
+        return owned != nullptr ? &owned->bytes_ : nullptr;
     }
 
     void set_static(std::string_view bytes_value) noexcept {
@@ -558,18 +551,8 @@ private:
         replace(http_static_response_bytes(bytes_value));
     }
 
-    void set_owned(std::string&& bytes_value) noexcept {
-        if (bytes_value.empty()) {
-            set_empty();
-            return;
-        }
-        http_owned_response_bytes body(std::move(bytes_value), false);
-        replace(std::move(body));
-    }
-
-    // Kept even when empty: an empty file is still a file representation.
-    void set_file_bytes(std::string&& bytes_value) noexcept {
-        http_owned_response_bytes body(std::move(bytes_value), true);
+    void set_owned(outbound_bytes&& bytes_value, bool file_representation = false) noexcept {
+        http_owned_response_bytes body(std::move(bytes_value), file_representation);
         replace(std::move(body));
     }
 

@@ -30,13 +30,22 @@ std::string_view http_response::body() const& noexcept {
 }
 
 std::string http_response::take_body() && {
-    if (body_.file()) {
-        throw std::logic_error("file response body requires a transport");
-    }
-    auto* owned = std::get_if<detail::http_owned_response_bytes>(&body_.value_);
-    auto bytes = owned != nullptr ? std::move(owned->bytes_) : std::string(body_.bytes());
+    auto* owned = body_.extractable_bytes();
+    auto bytes = owned != nullptr ? std::move(*owned).move_or_copy_text() : std::string(body_.bytes());
     body_.set_empty();
     return bytes;
+}
+
+outbound_bytes http_response::take_body_bytes() && {
+    auto* owned = body_.extractable_bytes();
+    auto bytes = owned != nullptr ? std::move(*owned) : outbound_bytes(body_.bytes());
+    body_.set_empty();
+    return bytes;
+}
+
+const shared_bytes* http_response::shared_body() const& noexcept {
+    const auto* owned = body_.owned_bytes();
+    return owned != nullptr ? owned->bytes_.shared() : nullptr;
 }
 
 std::optional<http_response_file_view> http_response::file_body() const& noexcept {
@@ -183,7 +192,7 @@ void http_response::transfer_headers_from(const http_response& source_value, htt
 }
 
 void http_response::body(std::string_view value) {
-    body_.set_copy(value);
+    body_.set_owned(value);
 }
 
 void http_response::static_body(static_text value) noexcept {
@@ -191,14 +200,11 @@ void http_response::static_body(static_text value) noexcept {
 }
 
 void http_response::file_representation_body(std::string&& value) noexcept {
-    body_.set_file_bytes(std::move(value));
+    body_.set_owned(std::move(value), true);
 }
 
 void http_response::file_representation_body(std::shared_ptr<const std::string> value) {
-    if (!value || value.use_count() == 0) {
-        throw std::invalid_argument("file response bytes require an owner");
-    }
-    body_.replace(std::move(value));
+    body_.set_owned(std::move(value), true);
 }
 
 void http_response::apply_content_encoding(std::string_view content_encoding) {

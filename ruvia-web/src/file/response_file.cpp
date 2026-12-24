@@ -22,6 +22,7 @@
 
 #include "ruvia/blocking_pool.h"
 #include "ruvia/http_error.h"
+#include "ruvia/http_protocol.h"
 #include "ruvia/http_response.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
@@ -137,6 +138,14 @@ http_error_view response_file_failure::response_error() const noexcept {
         return http_error_view{.status_ = ruvia::http_status::service_unavailable, .code_ = "file_read_unavailable", .message_ = "file could not be read in time"};
     }
     return http_error_view{.status_ = ruvia::http_status::internal_server_error, .code_ = "file_read_failed", .message_ = "file could not be read"};
+}
+
+void response_file_failure::throw_error() const {
+    if (fault_) {
+        std::rethrow_exception(fault_);
+    }
+    const auto error = response_error();
+    throw http_protocol_error(error.status(), unavailable_ ? static_text{"file_read_unavailable"} : static_text{"file_read_failed"}, error.message());
 }
 
 char* response_file_source::read_buffer::prepare(std::size_t bytes) & {

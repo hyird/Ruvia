@@ -105,7 +105,7 @@ private:
 // 冷任务可以共存，重叠启动抛 logic_error。移后、已消费或请求结束的句柄失效。
 class response_stream_writer final {
 public:
-    /// 调用返回前拥有化正文；借用字节复制，std::string 右值直接移入输出通道。
+    /// 调用返回前拥有化正文；借用字节复制，右值缓冲移入，shared_bytes 保活至写完。
     [[nodiscard]] task<void> write(outbound_bytes chunk, operation_options operation = {}) &;
     [[nodiscard]] task<void> writeln(outbound_bytes chunk, operation_options operation = {}) &;
 

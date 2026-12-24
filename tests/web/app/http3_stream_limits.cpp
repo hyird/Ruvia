@@ -2,11 +2,13 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 #include <asio/io_context.hpp>
@@ -39,6 +41,7 @@ constexpr std::size_t large_response_bytes = 2 * 1024 * 1024;
 struct observation final {
     std::atomic<int> buffered_bodies_{}, streamed_bodies_{}, uploads_{};
     std::atomic<bool> release_held_{}, held_view_intact_{};
+    std::atomic<bool> send_completed_{}, send_failed_{};
     std::atomic<std::size_t> held_view_bytes_{}, datagrams_{}, datagram_bytes_{}, uploaded_bytes_{};
 };
 
@@ -134,6 +137,17 @@ void register_routes(ruvia::router& routes, observation& state) {
     routes.post<ruvia::body_limit<16>>("/bounded-upload", upload);
     routes.get("/brief", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         co_return c.text("brief");
+    });
+    routes.get("/await-fin", [&state](ruvia::stream_context& c) -> ruvia::task<void> {
+        // Fits the peer's receive window plus the codec budget, but the
+        // peer must consume DATA before the last packet can leave.
+        auto body = std::make_shared<const std::string>(slow_connection_window_bytes + 1, 's');
+        try {
+            (void)co_await c.send(c.response_body(std::move(body)));
+            state.send_completed_ = true;
+        } catch (const std::system_error&) {
+            state.send_failed_ = true;
+        }
     });
     routes.get("/large", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         co_return c.text(std::string(large_response_bytes, 'x'));
@@ -302,6 +316,17 @@ TEST(Ruvia, http3_timeouts_rejections_and_refused_connect_discard) {
         }, 3s));
         const auto wres = client.finish_response(withheld);
         EXPECT_TRUE(wres.status_ == 200 && wres.reset_error_ == std::optional(ruvia::http3_error_code::request_cancelled) && wres.body_.size() < large_response_bytes);
+        const auto pending = client.start_request("GET", "/await-fin");
+        EXPECT_EQ(client.wait_for_response_head(pending).status_, 200);
+        EXPECT_TRUE(client.wait_until([&] {
+            return client.request_closed(pending);
+        }, 3s));
+        const auto partial = client.finish_response(pending);
+        EXPECT_TRUE(partial.reset_error_ == ruvia::http3_error_code::request_cancelled && partial.body_.size() <= slow_connection_window_bytes);
+        ruvia::test::wait_until([&] {
+            return server.state().send_failed_ || server.state().send_completed_;
+        }, client_timeout);
+        EXPECT_TRUE(server.state().send_failed_ && !server.state().send_completed_);
         EXPECT_EQ(client.request("GET", "/brief").body_, "brief");
     }
     // 2. 413 / 417 complete error text on standalone HTTP/3 server.

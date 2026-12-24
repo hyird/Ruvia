@@ -55,6 +55,9 @@ class http3_response_stream_sink final : public multiplexed_response_stream_sink
 public:
     http3_response_stream_sink(http3_session& session, http3_stream& stream, multiplexed_stream_signal& signal, http_known_method request_method, worker_codecs& codecs, http_response_coding_selection response_coding, const compression_config* compression, const http_cors_policy* cors) noexcept;
 
+    [[nodiscard]] task<multiplexed_buffered_response_write_result> write_response(http_response& response, http_buffered_response_write_plan plan);
+    [[nodiscard]] task<void> await_response_write();
+
 private:
     friend class multiplexed_response_stream_sink_base<http3_response_stream_sink, http3_stream>;
 
@@ -66,7 +69,7 @@ private:
     [[nodiscard]] bool stream_aborted() const noexcept;
     void wake_writer() noexcept;
     [[nodiscard]] http_response_stream_commit_plan submit_streaming_head(http_response&& response, http_response_trailer_intent trailer_intent);
-    [[nodiscard]] task<http3_data_write_status> write_encoded_data(std::string_view chunk);
+    [[nodiscard]] task<http3_data_write_status> write_encoded_data(std::string_view chunk, const shared_bytes* shared);
     void check_encoded_data_write(http3_data_write_status status);
     void finish_stream_response(const http_response_trailer_section& trailer_section);
 

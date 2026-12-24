@@ -21,6 +21,7 @@
 #include <ngtcp2/ngtcp2.h>
 
 #include "http3/http3_options.h"
+#include "http3_quic_output_access.h"
 #include "multiplexed/http_c_library_memory.h"
 #include "quic/http3_quic_path.h"
 #include "ruvia/http_io_buffer.h"
@@ -730,7 +731,7 @@ public:
         return std::nullopt;
     }
 
-    [[nodiscard]] std::optional<http3_quic_datagram_result> try_write_stream_or_empty_packet(std::uint8_t* packet_buf, std::size_t capacity, ngtcp2_path_storage& path_storage, quic_timestamp timestamp, const http3_transport_result& pending, const http3_stream_output& stream_output) {
+    [[nodiscard]] std::optional<http3_quic_datagram_result> try_write_stream_or_empty_packet(std::uint8_t* packet_buf, std::size_t capacity, ngtcp2_path_storage& path_storage, quic_timestamp timestamp, const http3_transport_result& pending, const http3_stream_output& stream_output, detail::http3_quic_output_access::packet_write* write) {
         ngtcp2_pkt_info packet_info{};
         ngtcp2_ssize written = 0;
         if (pending.status_ == http3_transport_status::accepted) {
@@ -756,13 +757,23 @@ public:
                 if (http3_.shutdown_stream_write(stream_output.stream_id_) != http3_transport_status::accepted) {
                     return fail_application_packet();
                 }
+                if (write != nullptr) {
+                    write->rejected_(write->context_, stream_output.stream_id_);
+                }
                 return std::nullopt;
             }
             if (written < 0) {
                 return fail_transport_packet(static_cast<int>(written));
             }
-            if (accepted >= 0 && http3_.commit_output(stream_output.stream_id_, static_cast<std::size_t>(accepted)) != http3_transport_status::accepted) {
-                return fail_application_packet();
+            if (accepted >= 0) {
+                const auto bytes = static_cast<std::size_t>(accepted);
+                if (http3_.commit_output(stream_output.stream_id_, bytes) != http3_transport_status::accepted) {
+                    return fail_application_packet();
+                }
+                if (write != nullptr && written > 0) {
+                    write->stream_ = stream_output.stream_id_;
+                    write->fin_ = stream_output.fin_ && bytes == stream_output.byte_size();
+                }
             }
         } else if (pending.status_ == http3_transport_status::would_block) {
             written = ngtcp2_conn_write_pkt(connection_.get(), &path_storage.path, &packet_info, packet_buf, capacity, timestamp);
@@ -1060,29 +1071,34 @@ http3_quic_result http3_quic_connection::receive_datagram(const http3_quic_path&
 }
 
 http3_quic_datagram_result http3_quic_connection::next_datagram(std::span<std::byte> buffer, quic_timestamp timestamp) {
-    const std::size_t capacity = (std::min)(buffer.size(), impl_->max_udp_payload_size_);
+    return detail::http3_quic_output_access::next_datagram(*this, buffer, timestamp, nullptr);
+}
+
+http3_quic_datagram_result detail::http3_quic_output_access::next_datagram(http3_quic_connection& connection, std::span<std::byte> buffer, quic_timestamp timestamp, packet_write* write) {
+    auto& engine = *connection.impl_;
+    const std::size_t capacity = (std::min)(buffer.size(), engine.max_udp_payload_size_);
     if (capacity == 0) {
         return {.status_ = http3_quic_status::invalid_state};
     }
-    if (std::holds_alternative<quic_lifecycle_closing>(impl_->lifecycle_) || std::holds_alternative<quic_lifecycle_draining>(impl_->lifecycle_)) {
-        return to_datagram_result(impl_->closed_result());
+    if (std::holds_alternative<quic_lifecycle_closing>(engine.lifecycle_) || std::holds_alternative<quic_lifecycle_draining>(engine.lifecycle_)) {
+        return to_datagram_result(engine.closed_result());
     }
     ngtcp2_path_storage path_storage;
     ngtcp2_path_storage_zero(&path_storage);
     auto* const packet_buf = reinterpret_cast<std::uint8_t*>(buffer.data());
 
-    if (impl_->is_close_pending()) {
-        return impl_->write_close_packet(packet_buf, capacity, path_storage, timestamp);
+    if (engine.is_close_pending()) {
+        return engine.write_close_packet(packet_buf, capacity, path_storage, timestamp);
     }
 
     for (;;) {
         http3_stream_output stream_output;
-        const auto pending = impl_->is_http3_started() ? impl_->http3_.peek_output(capacity, stream_output) : http3_transport_result{.status_ = http3_transport_status::would_block};
-        if (auto datagram = impl_->try_write_queued_datagram(packet_buf, capacity, path_storage, timestamp, pending.status_ == http3_transport_status::would_block)) {
+        const auto pending = engine.is_http3_started() ? engine.http3_.peek_output(capacity, stream_output) : http3_transport_result{.status_ = http3_transport_status::would_block};
+        if (auto datagram = engine.try_write_queued_datagram(packet_buf, capacity, path_storage, timestamp, pending.status_ == http3_transport_status::would_block)) {
             return *datagram;
         }
-        impl_->datagram_turn_ = true;
-        if (auto packet = impl_->try_write_stream_or_empty_packet(packet_buf, capacity, path_storage, timestamp, pending, stream_output)) {
+        engine.datagram_turn_ = true;
+        if (auto packet = engine.try_write_stream_or_empty_packet(packet_buf, capacity, path_storage, timestamp, pending, stream_output, write)) {
             return *packet;
         }
     }

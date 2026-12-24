@@ -45,6 +45,7 @@
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
+#include "ruvia/outbound_bytes.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
@@ -186,6 +187,30 @@ public:
         return commit_head(http_response_trailer_intent::none);
     }
 
+    task<void> send_response(http_response& response, http_buffered_response_write_plan plan) {
+        throw_if_terminated();
+        throw_if_body_failed();
+        try {
+            const auto written = co_await derived().write_response(response, plan);
+            if (written.file_failure_) {
+                written.file_failure_->throw_error();
+            }
+            if (!written.committed_status_) {
+                throw_if_terminated();
+                throw inbound_transport_error(std::make_error_code(std::errc::connection_reset), derived_type::reset_error_message);
+            }
+            // DATA/FIN submission only handed bytes to the codec. Do not
+            // complete a terminal send until this stream's final write settles.
+            co_await derived().await_response_write();
+            state_.mark_ended();
+        } catch (...) {
+            if (state_.committed()) {
+                state_.mark_aborted();
+            }
+            throw;
+        }
+    }
+
     void bind_context(context* context_value) {
         state_.bind_context(context_value);
     }
@@ -194,24 +219,24 @@ public:
         state_.release_context();
     }
 
-    task<void> write(std::string_view chunk) {
+    task<void> write(std::string_view chunk, const shared_bytes* shared) {
         throw_if_terminated();
         throw_if_body_failed();
         state_.ensure_body_allowed();
         if (chunk.empty() || !compression_.active()) {
-            return write_encoded(chunk);
+            return write_encoded(chunk, shared);
         }
         return compression_.write(chunk, state_, [this](std::string_view encoded) {
             return write_encoded(encoded);
         });
     }
 
-    task<void> write_encoded(std::string_view chunk) {
+    task<void> write_encoded(std::string_view chunk, const shared_bytes* shared = nullptr) {
         if (chunk.empty()) {
             co_return;
         }
         try {
-            derived().check_encoded_data_write(co_await derived().write_encoded_data(chunk));
+            derived().check_encoded_data_write(co_await derived().write_encoded_data(chunk, shared));
         } catch (...) {
             state_.mark_aborted();
             throw;
@@ -615,7 +640,7 @@ template <typename writer_type, typename reset_type>
 // tunnel ran, or the refusal was committed on the sink.
 template <typename transport_type, typename sink_type, typename commit_upgrade_type, typename commit_websocket_type>
 [[nodiscard]] task<std::optional<http_response>> execute_multiplexed_tunnel_endpoint(sink_type& refusal_sink, const route_table& routes, const http_request& request, const resolved_route& resolved, const context_services& dispatch_services, const http_server_options& options, connection_scanner::entry& scanner_entry, inbound_buffer_account& inbound, tunnel_request_kind kind, http_response_tail& tail, commit_upgrade_type commit_upgrade, commit_websocket_type commit_websocket) {
-    auto refusal_writer = make_response_stream_channel(refusal_sink);
+    auto refusal_writer = make_response_stream_channel(refusal_sink, tail, options, routes);
     auto upgrade_services = dispatch_services;
     if (is_request_stream_tunnel_route(resolved.route())) {
         upgrade_services.bind_response_stream(refusal_writer);
@@ -641,9 +666,7 @@ struct multiplexed_committed_head final {
 template <typename adapter_type>
 [[nodiscard]] task<multiplexed_buffered_response_write_result> write_multiplexed_file_body(adapter_type adapter, multiplexed_file_read_limiter& file_reads, response_file_source& source, http_status_code committed_status) {
     adapter.on_file_body_start();
-    const auto stream_ended = [&adapter]() noexcept {
-        return adapter.stream_ended();
-    };
+    auto& signal = adapter.file_signal();
     for (;;) {
         std::optional<multiplexed_file_read_limiter::slot> slot;
         std::size_t max_bytes = response_file_read_ahead_bytes;
@@ -651,7 +674,7 @@ template <typename adapter_type>
             if (!(co_await adapter.await_send_capacity())) {
                 co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status};
             }
-            auto acquired = co_await file_reads.acquire(stream_ended);
+            auto acquired = co_await file_reads.acquire(signal);
             if (!acquired) {
                 co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status};
             }
@@ -716,24 +739,24 @@ template <typename adapter_type>
 
 // Shared asynchronous buffered/file response writer for HTTP/2 and HTTP/3.
 template <typename adapter_type>
-[[nodiscard]] task<multiplexed_buffered_response_write_result> write_multiplexed_buffered_response(adapter_type adapter, multiplexed_file_read_limiter& file_reads, const response_file_io& file_io, http_response& response, http_buffered_response_write_plan write_plan) {
+[[nodiscard]] task<multiplexed_buffered_response_write_result> write_multiplexed_buffered_response(adapter_type adapter, multiplexed_file_read_limiter& file_reads, const response_file_io& file_io, http_response& response, http_buffered_response_write_plan write_plan, response_stream_state* state) {
     if (adapter.stream_ended()) {
         co_return multiplexed_buffered_response_write_result{};
     }
     std::optional<response_file_source> source;
     if (!write_plan.body_plan().body_suppressed() && (response.file_body() || response.has_multipart_file_body())) {
-        const auto stream_ended = [&adapter]() noexcept {
-            return adapter.stream_ended();
-        };
-        if (const auto open_failure = co_await file_reads.open_file_body(source, response, file_io, stream_ended)) {
+        if (const auto open_failure = co_await file_reads.open_file_body(source, response, file_io, adapter.file_signal())) {
             co_return *open_failure;
         }
     }
-    const auto head_commit = adapter.submit_head(response, std::move(write_plan));
+    const auto head_commit = adapter.submit_head(response, write_plan);
     if (!head_commit) {
         co_return multiplexed_buffered_response_write_result{};
     }
     const auto committed_status = head_commit->status_;
+    if (state != nullptr) {
+        state->mark_committed(plan_http_response_stream_commit(http_multiplexed_frames{}, write_plan.body_plan().request_method(), committed_status, http_response_trailer_intent::none));
+    }
     if (!head_commit->send_body_) {
         adapter.on_bodyless_committed();
         co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status};
@@ -871,7 +894,7 @@ template <typename adapter_type>
                 adapter.prepare_response_stream_dispatch();
                 std::optional<response_sink_type> sink_value;
                 adapter.emplace_response_sink(sink_value, request.known_method(), *options.codecs_, *tail.coding_policy().selection(), options.compression(), tail.cors(options));
-                auto response_stream = make_response_stream_channel(*sink_value);
+                auto response_stream = make_response_stream_channel(*sink_value, tail, options, routes);
                 const auto peer_aborted = [&adapter]() noexcept {
                     return adapter.stream_aborted();
                 };

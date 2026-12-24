@@ -29,6 +29,7 @@
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
+#include "ruvia/worker_wait.h"
 #include "server/connection/connection_scanner.h"
 
 namespace ruvia {
@@ -537,18 +538,20 @@ public:
         multiplexed_file_read_limiter* owner_;
     };
 
-    explicit multiplexed_file_read_limiter(const worker_ref& worker_value, std::size_t max_slots = multiplexed_file_read_slots);
-    multiplexed_file_read_limiter(worker_ref&&, std::size_t = multiplexed_file_read_slots) = delete;
+    explicit multiplexed_file_read_limiter(std::size_t max_slots) noexcept :
+        max_slots_(max_slots) {}
     multiplexed_file_read_limiter(const multiplexed_file_read_limiter&) = delete;
     multiplexed_file_read_limiter& operator=(const multiplexed_file_read_limiter&) = delete;
 
     // Admission and its return obligation travel as one move-only value.
-    [[nodiscard]] task<std::optional<slot>> acquire(function_ref<bool() noexcept> stream_ended);
+    [[nodiscard]] task<std::optional<slot>> acquire(multiplexed_stream_signal& signal);
 
-    [[nodiscard]] task<std::optional<multiplexed_buffered_response_write_result>> open_file_body(std::optional<response_file_source>& source, const http_response& response, const response_file_io& file_io, function_ref<bool() noexcept> stream_ended);
+    [[nodiscard]] task<std::optional<multiplexed_buffered_response_write_result>> open_file_body(std::optional<response_file_source>& source, const http_response& response, const response_file_io& file_io, multiplexed_stream_signal& signal);
 
 private:
-    worker_signal released_;
+    struct waiter;
+    void wake_next() noexcept;
+    intrusive_waiter_fifo<waiter> waiters_;
     std::size_t max_slots_;
     std::size_t active_{0};
 };

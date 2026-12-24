@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <memory>
 #include <new>
 #include <optional>
 #include <span>
@@ -420,6 +421,45 @@ TEST(Ruvia, http3_submit_data_is_bounded_by_unacknowledged_output) {
     EXPECT_EQ(client.data(0), payload);
     EXPECT_TRUE(client.ended(0));
     EXPECT_EQ(peers.server_.unacknowledged_data_bytes(0), 0U);
+}
+
+TEST(Ruvia, http3_shared_response_slices_stay_pinned_until_ack_not_just_fin) {
+    http3_peers peers({.max_stream_output_bytes_ = 128}, {.qpack_max_dtable_capacity_ = 0});
+    http3_event_log request, client;
+    ASSERT_TRUE(peers.send_request(0, get_request_head, true, request));
+    auto owner = std::make_shared<const std::string>(256, 'x');
+    const std::weak_ptr<const std::string> cached = owner;
+    const auto* address = reinterpret_cast<const std::byte*>(owner->data());
+    {
+        ruvia::http_response response;
+        response.body(std::move(owner));
+        const auto plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response);
+        ASSERT_TRUE(peers.server_.submit_response_head(0, response, plan).has_value());
+        ASSERT_TRUE(peers.to_client(client));
+        const auto body = std::move(response).take_body_bytes();
+        ASSERT_NE(body.shared(), nullptr);
+        ASSERT_FALSE(cached.expired());
+        for (std::size_t offset : {0U, 128U}) {
+            const auto end = offset == 0 ? ruvia::http_stream_end::keep_open : ruvia::http_stream_end::end_stream;
+            ASSERT_EQ(peers.server_.submit_data(0, ruvia::outbound_bytes(body.shared()->slice(offset, 128)), end).consumed_bytes_, 128U);
+            ruvia::http3_stream_output output;
+            ASSERT_EQ(peers.server_.peek_output(1024, output).status_, ruvia::http3_transport_status::accepted);
+            ASSERT_EQ(output.stream_id_, 0U);
+            ASSERT_GT(output.buffer_count_, 0U);
+            EXPECT_EQ(output.buffers_[output.buffer_count_ - 1].data(), address + offset);
+            EXPECT_FALSE(peers.server_.output_flushed(0));
+            if (offset == 0) {
+                ASSERT_TRUE(peers.to_client(client));
+            }
+        }
+    }
+    std::vector<http3_withheld_acknowledgement> withheld;
+    ASSERT_TRUE(peers.to_client(client, &withheld));
+    EXPECT_TRUE(client.ended(0) && peers.server_.output_flushed(0));
+    EXPECT_EQ(client.data(0), std::string(256, 'x'));
+    EXPECT_FALSE(cached.expired());
+    ASSERT_TRUE(acknowledge_http3(peers.server_, withheld));
+    EXPECT_TRUE(cached.expired());
 }
 
 TEST(Ruvia, http3_appending_during_an_output_offer_preserves_the_borrow_and_fin) {

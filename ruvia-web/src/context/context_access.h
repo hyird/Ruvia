@@ -203,8 +203,11 @@ struct context_access final {
         return context_value.streaming_head();
     }
 
-    // Runs pre-commit hooks, then builds the head a response stream sends before its first byte.
-    [[nodiscard]] static task<http_response> commit_streaming_head(context& context_value);
+    // Both terminal sends and staged heads commit while the middleware frame is live.
+    [[nodiscard]] static task<void> prepare_stream_commit(context& context_value);
+    static void apply_stream_policy(context& context_value, http_response& response) {
+        context_value.response_state().apply_policy(response);
+    }
 };
 
 // Install the protocol facade and its restricted context as a single variant

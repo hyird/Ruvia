@@ -145,19 +145,19 @@ native_socket http3_endpoint::duplicate_socket() {
 }
 #endif
 
-std::error_code http3_endpoint::send(const asio::ip::udp::endpoint& remote, std::span<const std::byte> bytes, const asio::ip::udp::endpoint& local, std::uint32_t interface_index) noexcept {
 #if defined(_WIN32)
+std::error_code http3_endpoint::send(const asio::ip::udp::endpoint& remote, std::span<const std::byte> bytes, const asio::ip::udp::endpoint& local, std::uint32_t interface_index, runtime_control_completion* writes) noexcept {
     const auto& placement = services_.placement_;
-    if (!placement.acceptor_->transmit(placement.worker_index_, listener_index_, remote, bytes, local, interface_index)) {
+    if (!placement.acceptor_->transmit(placement.worker_index_, listener_index_, remote, bytes, local, interface_index, writes)) {
         return asio::error::no_buffer_space;
     }
     return {};
+}
 #else
+std::error_code http3_endpoint::send(const asio::ip::udp::endpoint& remote, std::span<const std::byte> bytes, const asio::ip::udp::endpoint& local, std::uint32_t interface_index) noexcept {
     return send_http3_packet(socket_, remote, bytes, local, interface_index);
-#endif
 }
 
-#if !defined(_WIN32)
 task<std::error_code> http3_endpoint::wait_writable() {
     const auto completion = co_await ruvia::async_asio([this](auto handler) {
         socket_.async_wait(asio::socket_base::wait_write, std::move(handler));
