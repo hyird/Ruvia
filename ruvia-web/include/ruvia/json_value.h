@@ -219,6 +219,10 @@ public:
         return reject_duplicate_keys_;
     }
 
+    [[nodiscard]] bool coerce_scalars() const noexcept {
+        return coerce_scalars_;
+    }
+
     [[nodiscard]] bool consume_bytes(std::size_t bytes_value) noexcept;
     [[nodiscard]] bool consume_owned_text(std::size_t bytes, json_text_charge charge = json_text_charge::once, bool first_chunk = true) noexcept;
     [[nodiscard]] std::optional<json_string_token> parse_string(std::string_view& input, std::string& decoded, json_text_charge charge = json_text_charge::once);
@@ -290,6 +294,7 @@ private:
     bool exhausted_{false};
     bool reject_unknown_fields_;
     bool reject_duplicate_keys_;
+    bool coerce_scalars_;
     bool has_recorded_issues_{false};
     unknown_field_filter_type ignore_top_level_unknown_{nullptr};
     std::vector<validation_issue>* issues_;
@@ -958,6 +963,8 @@ struct json_token_options_access final {
             .max_scanned_tokens_ = (std::min)(requested.max_scanned_tokens_, bound.max_scanned_tokens_),
             .reject_unknown_fields_ = requested.reject_unknown_fields_ || bound.reject_unknown_fields_,
             .reject_duplicate_keys_ = requested.reject_duplicate_keys_ || bound.reject_duplicate_keys_,
+            .coerce_scalars_ = requested.coerce_scalars_,
+            .bracket_notation_ = requested.bracket_notation_,
         };
     }
 };
@@ -1242,15 +1249,49 @@ template <typename field_type, bytes_encoding bin_encoding, bool allow_stringifi
         // Scratch is needed only for escaped strings. Transfer it to string fields.
         std::optional<std::string> decoded;
         std::string_view raw;
+        bool parsed_string = false;
         if constexpr (text) {
             const auto token = parse_json_string_with_budget(input, decoded, [&budget](std::size_t bytes, bool first) noexcept {
                 return budget.consume_owned_text(bytes, json_text_charge::twice, first);
             });
-            if (!token) {
-                return std::nullopt;
+            if (token) {
+                raw = token->raw();
+                parsed_string = true;
             }
-            raw = token->raw();
-        } else if (!input.read_string(budget, json_text_charge::twice, raw, decoded)) {
+        } else if (input.read_string(budget, json_text_charge::twice, raw, decoded)) {
+            parsed_string = true;
+        }
+        if (!parsed_string) {
+            if constexpr (is_ruvia_string<field_type>) {
+                if (budget.coerce_scalars() && !budget.exhausted()) {
+                    if constexpr (text) {
+                        if (consume_json_literal(input, "true")) {
+                            return budget.consume_owned_text(4) ? std::make_optional<field_type>(std::string_view("true")) : std::nullopt;
+                        }
+                        if (consume_json_literal(input, "false")) {
+                            return budget.consume_owned_text(5) ? std::make_optional<field_type>(std::string_view("false")) : std::nullopt;
+                        }
+                        skip_json_whitespace(input);
+                        const auto token = scan_json_number_token(input);
+                        if (token.length_ > 0) {
+                            const auto slice = input.substr(0, token.length_);
+                            if (!budget.consume_owned_text(slice.size())) {
+                                return std::nullopt;
+                            }
+                            input.remove_prefix(token.length_);
+                            return std::make_optional<field_type>(slice);
+                        }
+                    } else {
+                        if (const auto boolean_value = input.read_bool()) {
+                            const std::string_view literal = *boolean_value ? "true" : "false";
+                            return budget.consume_owned_text(literal.size()) ? std::make_optional<field_type>(literal) : std::nullopt;
+                        }
+                        if (const auto number = input.read_number()) {
+                            return budget.consume_owned_text(number->slice_.size()) ? std::make_optional<field_type>(number->slice_) : std::nullopt;
+                        }
+                    }
+                }
+            }
             return std::nullopt;
         }
         if (!decoded && !budget.consume_owned_text(raw.size())) {
@@ -1277,12 +1318,51 @@ template <typename field_type, bytes_encoding bin_encoding, bool allow_stringifi
             if (consume_json_literal(input, "false")) {
                 return false;
             }
+        } else if (const auto boolean_value = input.read_bool()) {
+            return boolean_value;
+        }
+        if (!budget.coerce_scalars()) {
+            return std::nullopt;
+        }
+        auto parse_bool_text = [](std::string_view text_value) noexcept -> std::optional<bool> {
+            if (text_value == "true" || text_value == "1") {
+                return true;
+            }
+            if (text_value == "false" || text_value == "0") {
+                return false;
+            }
+            return std::nullopt;
+        };
+        if constexpr (text) {
+            skip_json_whitespace(input);
+            if (input.starts_with('"')) {
+                return parse_json_string_as(input, budget, json_text_charge::once, parse_bool_text);
+            }
+            const auto token = scan_json_number_token(input);
+            if (token.length_ == 1) {
+                const char ch = input.front();
+                if (ch == '0' || ch == '1') {
+                    input.remove_prefix(1);
+                    return ch == '1';
+                }
+            }
             return std::nullopt;
         } else {
-            return input.read_bool();
+            if (input.kind() == json_node_kind::string) {
+                return parse_json_string_as(input, budget, json_text_charge::once, parse_bool_text);
+            }
+            if (const auto number = input.read_number()) {
+                if (number->slice_ == "1") {
+                    return true;
+                }
+                if (number->slice_ == "0") {
+                    return false;
+                }
+            }
+            return std::nullopt;
         }
     } else if constexpr (is_model_scalar<field_type> || is_ruvia_decimal<field_type>) {
-        if constexpr (is_ruvia_decimal<field_type> || allow_stringified_int64) {
+        if (is_ruvia_decimal<field_type> || allow_stringified_int64 || budget.coerce_scalars()) {
             bool quoted = false;
             if constexpr (text) {
                 skip_json_whitespace(input);
@@ -1293,8 +1373,27 @@ template <typename field_type, bytes_encoding bin_encoding, bool allow_stringifi
             if (quoted) {
                 if constexpr (is_ruvia_decimal<field_type>) {
                     return parse_json_string_as(input, budget, json_text_charge::once, decimal::try_parse);
+                } else if constexpr (is_model_floating<field_type>) {
+                    return parse_json_string_as(input, budget, json_text_charge::once, [](std::string_view text_value) noexcept -> std::optional<field_type> {
+                        const auto parsed = parse_decimal_number<field_type>(text_value);
+                        return parsed && std::isfinite(*parsed) ? parsed : std::nullopt;
+                    });
                 } else {
                     return parse_json_string_as(input, budget, json_text_charge::once, parse_integer<field_type>);
+                }
+            }
+        }
+        if constexpr (is_model_integer<field_type>) {
+            if (budget.coerce_scalars()) {
+                if constexpr (text) {
+                    if (consume_json_literal(input, "true")) {
+                        return field_type{1};
+                    }
+                    if (consume_json_literal(input, "false")) {
+                        return field_type{0};
+                    }
+                } else if (const auto boolean_value = input.read_bool()) {
+                    return static_cast<field_type>(*boolean_value ? 1 : 0);
                 }
             }
         }

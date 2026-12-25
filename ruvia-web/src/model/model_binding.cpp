@@ -183,5 +183,145 @@ std::optional<std::string_view> form_parse_budget::decode(std::string_view input
     return text;
 }
 
+namespace {
+
+[[nodiscard]] std::optional<std::size_t> parse_bracket_index(std::string_view segment) noexcept {
+    if (segment.empty()) {
+        return std::nullopt;
+    }
+    if (segment.size() > 1 && segment.front() == '0') {
+        return std::nullopt;
+    }
+    for (char ch : segment) {
+        if (ch < '0' || ch > '9') {
+            return std::nullopt;
+        }
+    }
+    return parse_integer<std::size_t>(segment);
+}
+
+[[nodiscard]] form_bracket_node* find_or_insert_object_member(form_bracket_node& node, std::string_view key, form_parse_budget& budget) {
+    if (node.is_empty()) {
+        node.storage_.emplace<form_bracket_node::object_entries>();
+    }
+    auto* entries = std::get_if<form_bracket_node::object_entries>(&node.storage_);
+    if (!entries) {
+        return nullptr;
+    }
+    for (auto& entry : *entries) {
+        if (entry.key_ == key) {
+            return entry.value_.get();
+        }
+    }
+    if (!budget.consume_bytes(sizeof(form_bracket_node::member) + sizeof(form_bracket_node) + key.size())) {
+        return nullptr;
+    }
+    auto child = std::make_unique<form_bracket_node>();
+    auto* raw = child.get();
+    entries->push_back(form_bracket_node::member{std::string(key), std::move(child)});
+    return raw;
+}
+
+[[nodiscard]] form_bracket_node* find_or_insert_array_slot(form_bracket_node& node, std::optional<std::size_t> explicit_index, form_parse_budget& budget) {
+    if (node.is_empty()) {
+        node.storage_.emplace<form_bracket_node::array_entries>();
+    }
+    auto* entries = std::get_if<form_bracket_node::array_entries>(&node.storage_);
+    if (!entries) {
+        return nullptr;
+    }
+    const std::size_t index = explicit_index.value_or(entries->size());
+    if (index >= entries->size()) {
+        const std::size_t added = index + 1 - entries->size();
+        if (!budget.consume_elements(added) || !budget.consume_bytes(added * sizeof(std::unique_ptr<form_bracket_node>))) {
+            return nullptr;
+        }
+        entries->resize(index + 1);
+    }
+    if (!(*entries)[index]) {
+        if (!budget.consume_bytes(sizeof(form_bracket_node))) {
+            return nullptr;
+        }
+        (*entries)[index] = std::make_unique<form_bracket_node>();
+    }
+    return (*entries)[index].get();
+}
+
+}  // namespace
+
+bool insert_form_bracket_entry(form_bracket_node& root, std::string_view key, std::string_view value, form_value_encoding encoding, form_parse_budget& budget) {
+    if (key.empty()) {
+        return false;
+    }
+    const auto first_bracket = key.find('[');
+    const auto root_key = first_bracket == std::string_view::npos ? key : key.substr(0, first_bracket);
+    if (root_key.empty()) {
+        return false;
+    }
+
+    auto* current = find_or_insert_object_member(root, root_key, budget);
+    if (!current) {
+        return false;
+    }
+
+    std::size_t pos = first_bracket;
+    std::size_t depth = 1;
+    while (pos != std::string_view::npos && pos < key.size()) {
+        if (key[pos] != '[' || ++depth > max_json_depth) {
+            return false;
+        }
+        const auto close = key.find(']', pos + 1);
+        if (close == std::string_view::npos) {
+            return false;
+        }
+        const auto segment = key.substr(pos + 1, close - pos - 1);
+        if (segment.find('[') != std::string_view::npos) {
+            return false;
+        }
+        if (segment.empty()) {
+            current = find_or_insert_array_slot(*current, std::nullopt, budget);
+        } else if (const auto index = parse_bracket_index(segment)) {
+            if (std::holds_alternative<form_bracket_node::object_entries>(current->storage_)) {
+                current = find_or_insert_object_member(*current, segment, budget);
+            } else {
+                current = find_or_insert_array_slot(*current, *index, budget);
+            }
+        } else {
+            current = find_or_insert_object_member(*current, segment, budget);
+        }
+        if (!current) {
+            return false;
+        }
+        pos = close + 1;
+    }
+
+    if (current->is_empty()) {
+        current->storage_.emplace<form_bracket_node::scalar_list>();
+    }
+    auto* scalars = std::get_if<form_bracket_node::scalar_list>(&current->storage_);
+    if (!scalars) {
+        return false;
+    }
+
+    form_decode_buffer value_buffer;
+    std::string_view decoded_value = value;
+    if (encoding == form_value_encoding::url_encoded) {
+        const auto decoded = budget.decode(value, value_buffer);
+        if (!decoded) {
+            return false;
+        }
+        decoded_value = *decoded;
+    }
+    if (!budget.consume_bytes(sizeof(std::string) + decoded_value.size())) {
+        return false;
+    }
+    if (!value_buffer.overflow_.empty()) {
+        scalars->push_back(std::move(value_buffer.overflow_));
+    } else {
+        scalars->emplace_back(decoded_value);
+    }
+    return true;
+}
+
 }  // namespace detail
 }  // namespace ruvia

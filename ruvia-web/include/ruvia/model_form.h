@@ -6,12 +6,14 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <tl/expected.hpp>
@@ -56,7 +58,8 @@ public:
         elements_(options.max_array_elements_),
         bytes_(options.max_representation_bytes_),
         scanned_tokens_(options.max_scanned_tokens_),
-        reject_unknown_fields_(options.reject_unknown_fields_) {}
+        reject_unknown_fields_(options.reject_unknown_fields_),
+        bracket_notation_(options.bracket_notation_) {}
 
     // Only transformed components need scratch. The result borrows the buffer
     // until its next decode; literal components keep borrowing the request.
@@ -79,11 +82,15 @@ public:
     }
 
     [[nodiscard]] bool consume_element() noexcept {
-        if (elements_ == 0) {
+        return consume_elements(1);
+    }
+
+    [[nodiscard]] bool consume_elements(std::size_t count) noexcept {
+        if (count > elements_) {
             exhausted_ = true;
             return false;
         }
-        --elements_;
+        elements_ -= count;
         return true;
     }
 
@@ -100,6 +107,10 @@ public:
         return reject_unknown_fields_;
     }
 
+    [[nodiscard]] bool bracket_notation() const noexcept {
+        return bracket_notation_;
+    }
+
     [[nodiscard]] bool exhausted() const noexcept {
         return exhausted_;
     }
@@ -109,13 +120,42 @@ private:
     std::size_t bytes_;
     std::size_t scanned_tokens_;
     bool reject_unknown_fields_{false};
+    bool bracket_notation_{false};
     bool exhausted_{false};
+};
+
+struct form_bracket_node final {
+    struct member final {
+        std::string key_;
+        std::unique_ptr<form_bracket_node> value_;
+    };
+
+    using scalar_list = std::vector<std::string>;
+    using object_entries = std::vector<member>;
+    using array_entries = std::vector<std::unique_ptr<form_bracket_node>>;
+
+    std::variant<std::monostate, scalar_list, object_entries, array_entries> storage_{};
+
+    [[nodiscard]] bool is_empty() const noexcept {
+        return std::holds_alternative<std::monostate>(storage_);
+    }
+    [[nodiscard]] const scalar_list* as_scalars() const noexcept {
+        return std::get_if<scalar_list>(&storage_);
+    }
+    [[nodiscard]] const object_entries* as_object() const noexcept {
+        return std::get_if<object_entries>(&storage_);
+    }
+    [[nodiscard]] const array_entries* as_array() const noexcept {
+        return std::get_if<array_entries>(&storage_);
+    }
 };
 
 enum class form_value_encoding : std::uint8_t {
     url_encoded,
     decoded,
 };
+
+[[nodiscard]] bool insert_form_bracket_entry(form_bracket_node& root, std::string_view key, std::string_view value, form_value_encoding encoding, form_parse_budget& budget);
 
 [[nodiscard]] std::optional<bool> parse_request_bool(std::string_view decoded) noexcept;
 
@@ -188,6 +228,25 @@ private:
         budget_(options) {}
 
     [[nodiscard]] bool read(std::string_view body) {
+        if (budget_.bracket_notation()) {
+            form_bracket_node root;
+            form_decode_buffer names;
+            const bool built = visit_url_encoded_pairs(body, [this, &root, &names](std::string_view name, std::string_view value) {
+                if (!budget_.consume_scanned_token()) {
+                    return false;
+                }
+                const auto decoded = budget_.decode(name, names);
+                if (!decoded || !budget_.can_afford_bytes(decoded->size())) {
+                    return false;
+                }
+                return insert_form_bracket_entry(root, *decoded, value, form_value_encoding::url_encoded, budget_);
+            });
+            if (!built) {
+                return false;
+            }
+            const model_path root_path;
+            return bind_bracket_model(root, value_, root_path, false, 0);
+        }
         form_decode_buffer names;
         return visit_url_encoded_pairs(body, [this, &names](std::string_view name, std::string_view value) {
             if (!budget_.consume_scanned_token()) {
@@ -202,6 +261,19 @@ private:
     }
 
     [[nodiscard]] bool read(request_fields_input input) {
+        if (budget_.bracket_notation()) {
+            form_bracket_node root;
+            for (const auto& field : input.fields_) {
+                if (!budget_.consume_scanned_token()) {
+                    return false;
+                }
+                if (!insert_form_bracket_entry(root, field.name(), field.value(), form_value_encoding::decoded, budget_)) {
+                    return false;
+                }
+            }
+            const model_path root_path;
+            return bind_bracket_model(root, value_, root_path, input.case_insensitive_names_, 0);
+        }
         for (const auto& field : input.fields_) {
             if (!budget_.consume_scanned_token()) {
                 return false;
@@ -216,7 +288,7 @@ private:
         return true;
     }
 
-    [[nodiscard]] bool record_unknown(std::string_view key) {
+    [[nodiscard]] bool record_unknown(const model_path& prefix, std::string_view key) {
         if (!budget_.rejects_unknown_fields()) {
             return true;
         }
@@ -224,9 +296,247 @@ private:
         if (!budget_.consume_bytes(sizeof(validation_issue) + key_bytes)) {
             return false;
         }
-        const model_path root;
-        const model_path path(root, key);
+        const model_path path(prefix, key);
         issues_.push_back(path.make_issue("unknown_field", "is not declared"));
+        return true;
+    }
+
+    [[nodiscard]] bool record_unknown(std::string_view key) {
+        const model_path root;
+        return record_unknown(root, key);
+    }
+
+    template <typename value_type, bytes_encoding bin_encoding>
+    [[nodiscard]] bool parse_bracket_value(const form_bracket_node& node, std::optional<value_type>& out, const model_path& path, std::size_t depth) {
+        if (depth > max_json_depth) {
+            return false;
+        }
+        if constexpr (is_form_scalar_or_text<value_type>) {
+            const auto* scalars = node.as_scalars();
+            if (!scalars || scalars->empty()) {
+                issues_.push_back(path.make_issue("invalid_type", expected_type_name<value_type, bin_encoding>()));
+                return true;
+            }
+            if (scalars->size() > 1) {
+                issues_.push_back(path.make_issue("duplicate", "is duplicated"));
+                return true;
+            }
+            auto parsed = parse_form_value<value_type>((*scalars)[0], form_value_encoding::decoded, budget_);
+            if (budget_.exhausted()) {
+                return false;
+            }
+            if (!parsed) {
+                issues_.push_back(path.make_issue("invalid_type", expected_type_name<value_type, bin_encoding>()));
+                return true;
+            }
+            out.emplace(std::move(*parsed));
+            return true;
+        } else if constexpr (is_ruvia_bytes<value_type>) {
+            const auto* scalars = node.as_scalars();
+            if (!scalars || scalars->empty()) {
+                issues_.push_back(path.make_issue("invalid_type", expected_type_name<value_type, bin_encoding>()));
+                return true;
+            }
+            if (scalars->size() > 1) {
+                issues_.push_back(path.make_issue("duplicate", "is duplicated"));
+                return true;
+            }
+            if (!budget_.consume_bytes(sizeof(std::vector<std::byte>) + (*scalars)[0].size())) {
+                return false;
+            }
+            auto decoded = decode_model_binary((*scalars)[0], bin_encoding);
+            if (!decoded) {
+                issues_.push_back(path.make_issue("invalid_type", expected_type_name<value_type, bin_encoding>()));
+                return true;
+            }
+            out.emplace(std::move(*decoded));
+            return true;
+        } else if constexpr (is_ruvia_array<value_type> || is_ruvia_boxed_array<value_type>) {
+            using elem_type = typename value_type::value_type;
+            constexpr auto element_bytes = 4 * (sizeof(elem_type) + sizeof(elem_type*));
+            value_type array;
+            bool ok = true;
+            if (const auto* items = node.as_array()) {
+                std::size_t out_index = 0;
+                for (const auto& item : *items) {
+                    if (!item || item->is_empty()) {
+                        continue;
+                    }
+                    if (!budget_.consume_element() || !budget_.consume_bytes(element_bytes)) {
+                        return false;
+                    }
+                    const model_path item_path(path, out_index++);
+                    std::optional<elem_type> parsed_elem;
+                    if (!parse_bracket_value<elem_type, bin_encoding>(*item, parsed_elem, item_path, depth + 1)) {
+                        return false;
+                    }
+                    if (parsed_elem) {
+                        array.push_back(std::move(*parsed_elem));
+                    } else {
+                        ok = false;
+                    }
+                }
+            } else if (const auto* scalars = node.as_scalars()) {
+                if constexpr (is_form_scalar_or_text<elem_type> || is_ruvia_bytes<elem_type>) {
+                    for (std::size_t i = 0; i < scalars->size(); ++i) {
+                        if (!budget_.consume_element() || !budget_.consume_bytes(element_bytes)) {
+                            return false;
+                        }
+                        form_bracket_node leaf;
+                        leaf.storage_.emplace<form_bracket_node::scalar_list>().push_back((*scalars)[i]);
+                        const model_path item_path(path, i);
+                        std::optional<elem_type> parsed_elem;
+                        if (!parse_bracket_value<elem_type, bin_encoding>(leaf, parsed_elem, item_path, depth + 1)) {
+                            return false;
+                        }
+                        if (parsed_elem) {
+                            array.push_back(std::move(*parsed_elem));
+                        } else {
+                            ok = false;
+                        }
+                    }
+                } else {
+                    issues_.push_back(path.make_issue("invalid_type", expected_type_name<value_type, bin_encoding>()));
+                    return true;
+                }
+            } else {
+                issues_.push_back(path.make_issue("invalid_type", expected_type_name<value_type, bin_encoding>()));
+                return true;
+            }
+            if (ok) {
+                out.emplace(std::move(array));
+            }
+            return true;
+        } else if constexpr (is_ruvia_map<value_type>) {
+            using mapped_type = typename value_type::mapped_type;
+            constexpr auto entry_bytes = 2 * sizeof(typename value_type::value_type);
+            value_type map_value;
+            bool ok = true;
+            if (const auto* entries = node.as_object()) {
+                for (const auto& entry : *entries) {
+                    if (!entry.value_ || entry.value_->is_empty()) {
+                        continue;
+                    }
+                    if (!budget_.consume_element() || !budget_.consume_bytes(entry_bytes + entry.key_.size())) {
+                        return false;
+                    }
+                    if (entry.key_.find('\0') != std::string::npos || !is_valid_utf8(entry.key_)) {
+                        return false;
+                    }
+                    const model_path entry_path(path, entry.key_);
+                    std::optional<mapped_type> parsed_elem;
+                    if (!parse_bracket_value<mapped_type, bytes_encoding::base64>(*entry.value_, parsed_elem, entry_path, depth + 1)) {
+                        return false;
+                    }
+                    if (parsed_elem) {
+                        map_value.insert_or_assign(entry.key_, std::move(*parsed_elem));
+                    } else {
+                        ok = false;
+                    }
+                }
+            } else if (const auto* items = node.as_array()) {
+                for (std::size_t i = 0; i < items->size(); ++i) {
+                    if (!(*items)[i] || (*items)[i]->is_empty()) {
+                        continue;
+                    }
+                    const auto key_text = std::to_string(i);
+                    if (!budget_.consume_element() || !budget_.consume_bytes(entry_bytes + key_text.size())) {
+                        return false;
+                    }
+                    const model_path entry_path(path, key_text);
+                    std::optional<mapped_type> parsed_elem;
+                    if (!parse_bracket_value<mapped_type, bytes_encoding::base64>(*(*items)[i], parsed_elem, entry_path, depth + 1)) {
+                        return false;
+                    }
+                    if (parsed_elem) {
+                        map_value.insert_or_assign(key_text, std::move(*parsed_elem));
+                    } else {
+                        ok = false;
+                    }
+                }
+            } else {
+                issues_.push_back(path.make_issue("invalid_type", expected_type_name<value_type, bin_encoding>()));
+                return true;
+            }
+            if (ok) {
+                out.emplace(std::move(map_value));
+            }
+            return true;
+        } else if constexpr (is_model<value_type>) {
+            if (!node.as_object()) {
+                issues_.push_back(path.make_issue("invalid_type", expected_type_name<value_type, bin_encoding>()));
+                return true;
+            }
+            if (!budget_.consume_bytes(sizeof(value_type))) {
+                return false;
+            }
+            auto nested = model_access::empty<value_type>();
+            const auto before_issues = issues_.size();
+            if (!bind_bracket_model(node, nested, path, false, depth + 1)) {
+                return false;
+            }
+            if constexpr (model_access::has_default<value_type>()) {
+                if (issues_.size() == before_issues && model_validation_access::structure_valid(nested)) {
+                    visit_model_fields(nested, [](const auto&, auto& slot) {
+                        slot.apply_default();
+                    });
+                }
+            }
+            out.emplace(std::move(nested));
+            return true;
+        } else {
+            issues_.push_back(path.make_issue("invalid_type", expected_type_name<value_type, bin_encoding>()));
+            return true;
+        }
+    }
+
+    template <typename nested_model_type>
+    [[nodiscard]] bool bind_bracket_model(const form_bracket_node& object_node, nested_model_type& target, const model_path& prefix, bool case_insensitive, std::size_t depth) {
+        const auto* entries = object_node.as_object();
+        if (!entries) {
+            return true;
+        }
+        for (const auto& entry : *entries) {
+            if (!entry.value_ || entry.value_->is_empty()) {
+                continue;
+            }
+            bool result = true;
+            bool matched = false;
+            auto bind_target_slot = [&](auto& slot) -> bool {
+                using slot_type = std::remove_cvref_t<decltype(slot)>;
+                using field_value_type = typename slot_type::value_type;
+                const model_path field_path(prefix, slot.wire_name());
+                if (slot.is_present()) {
+                    issues_.push_back(field_path.make_issue("duplicate", "is duplicated"));
+                    slot.mark_present_without_value();
+                    return true;
+                }
+                std::optional<field_value_type> parsed_value;
+                if (!parse_bracket_value<field_value_type, slot_type::binary_encoding>(*entry.value_, parsed_value, field_path, depth + 1)) {
+                    return false;
+                }
+                if (parsed_value) {
+                    slot.emplace_parsed(std::move(*parsed_value));
+                } else {
+                    slot.mark_present_without_value();
+                }
+                return true;
+            };
+            if (case_insensitive) {
+                visit_model_fields(target, [&](const auto&, auto& slot) {
+                    using slot_type = std::remove_cvref_t<decltype(slot)>;
+                    if (!matched && slot_type::matches_wire_or_alias(entry.key_, true)) {
+                        matched = true;
+                        result = bind_target_slot(slot);
+                    }
+                });
+            } else {
+                matched = visit_model_field_by_wire_name(target, model_access::schema<nested_model_type>(), entry.key_, result, bind_target_slot);
+            }
+            if (!(matched ? result : record_unknown(prefix, entry.key_))) {
+                return false;
+            }
+        }
         return true;
     }
 

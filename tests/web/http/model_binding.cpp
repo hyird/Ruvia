@@ -333,4 +333,62 @@ TEST(Ruvia, http_error_value_and_validator_copy_move_preserve_owned_issues) {
     check(make_err(v_move), 2);
 }
 
+RUVIA_MODEL(body_model_payload, RUVIA_REQUIRED_FIELD(name, ruvia::model_string));
+
+class body_model_controller final {
+public:
+    RUVIA_ROUTES_BEGIN(body_model_controller)
+    RUVIA_POST("/auto", auto_bind, ruvia::strict_body_model<body_model_payload, status::unprocessable_content>);
+    RUVIA_POST("/manual", manual_bind);
+    RUVIA_POST("/manual-if", manual_if_bind);
+    RUVIA_ROUTES_END
+
+private:
+    ruvia::task<ruvia::http_response> auto_bind(ruvia::buffered_context& c, const body_model_payload& payload) {
+        co_return c.text(payload.get<"name">().view());
+    }
+
+    ruvia::task<ruvia::http_response> manual_bind(ruvia::buffered_context& c) {
+        const ruvia::request_model_parse_options opts{
+            .parse_ = {.reject_unknown_fields_ = true, .coerce_scalars_ = true, .bracket_notation_ = true},
+            .validation_error_status_ = status::unprocessable_content,
+        };
+        auto parsed = co_await c.read_body_model<body_model_payload>({}, opts);
+        if (!parsed) {
+            co_return c.error_response(parsed.error().view());
+        }
+        co_return c.text(parsed->get<"name">().view());
+    }
+
+    ruvia::task<ruvia::http_response> manual_if_bind(ruvia::buffered_context& c) {
+        auto parsed = co_await c.read_body_model_if<body_model_payload>();
+        if (!parsed) {
+            co_return c.error_response(parsed.error().view());
+        }
+        co_return c.text(parsed->has_value() ? (**parsed).get<"name">().view() : "skipped");
+    }
+};
+
+TEST(Ruvia, body_model_and_read_body_model_dispatch_json_and_form_without_mixing_query) {
+    ruvia::test_app app;
+    app.controllers<body_model_controller>();
+
+    expect_ok(app.dispatch(test_request::post("/auto").json(R"({"name":"Alice"})")), "Alice");
+    expect_ok(app.dispatch(test_request::post("/auto").form("name=Bob")), "Bob");
+    expect_err(app.dispatch(test_request::post("/auto").body("name=Bob", "text/plain")), status::unsupported_media_type, "unsupported_media_type");
+    // Query parameters are never merged into body_model.
+    expect_err(app.dispatch(test_request::post("/auto?name=FromQuery").json(R"({})")), status::unprocessable_content, "required");
+    expect_err(app.dispatch(test_request::post("/auto").json(R"({"name":"Alice","extra":1})")), status::unprocessable_content, "unknown_field");
+
+    // Manual read_body_model passes coerce_scalars_ to JSON and rejects unsupported media types.
+    expect_ok(app.dispatch(test_request::post("/manual").json(R"({"name":12345})")), "12345");
+    expect_ok(app.dispatch(test_request::post("/manual").form("name=Charlie")), "Charlie");
+    expect_err(app.dispatch(test_request::post("/manual").body("raw", "text/plain")), status::unsupported_media_type, "unsupported_media_type");
+
+    // Conditional read_body_model_if skips unmatched media types.
+    expect_ok(app.dispatch(test_request::post("/manual-if").json(R"({"name":"Dana"})")), "Dana");
+    expect_ok(app.dispatch(test_request::post("/manual-if").form("name=Erin")), "Erin");
+    expect_ok(app.dispatch(test_request::post("/manual-if").body("raw", "text/plain")), "skipped");
+}
+
 }  // namespace model_binding_tests

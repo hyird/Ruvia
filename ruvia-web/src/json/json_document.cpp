@@ -40,6 +40,7 @@ json_parse_budget::json_parse_budget(remaining_budget_tag, model_parse_options o
     scanned_tokens_(options.max_scanned_tokens_),
     reject_unknown_fields_(options.reject_unknown_fields_),
     reject_duplicate_keys_(options.reject_duplicate_keys_),
+    coerce_scalars_(options.coerce_scalars_),
     issues_(issues) {}
 
 void json_parse_budget::restore_issues(std::size_t count, bool prev_has_recorded_issues) noexcept {

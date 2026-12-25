@@ -145,10 +145,16 @@ public:
         requires requires { typename t_type::ruvia_model_schema_type; }
     [[nodiscard]] task<tl::expected<t_type, request_bind_error>> read_form(operation_options operation = {}, request_model_parse_options parse_options = {}) &;
     template <json_parsable t_type>
+        requires requires { typename t_type::ruvia_model_schema_type; }
+    [[nodiscard]] task<tl::expected<t_type, request_bind_error>> read_body_model(operation_options operation = {}, request_model_parse_options parse_options = {}) &;
+    template <json_parsable t_type>
     [[nodiscard]] task<tl::expected<std::optional<t_type>, request_bind_error>> read_json_if(operation_options operation = {}, request_model_parse_options parse_options = {}) &;
     template <json_parsable t_type>
         requires requires { typename t_type::ruvia_model_schema_type; }
     [[nodiscard]] task<tl::expected<std::optional<t_type>, request_bind_error>> read_form_if(operation_options operation = {}, request_model_parse_options parse_options = {}) &;
+    template <json_parsable t_type>
+        requires requires { typename t_type::ruvia_model_schema_type; }
+    [[nodiscard]] task<tl::expected<std::optional<t_type>, request_bind_error>> read_body_model_if(operation_options operation = {}, request_model_parse_options parse_options = {}) &;
 
     // Buffered multipart body reader; decodes supported Content-Encoding.
     // Streamed alternatives are body_stream() and multipart_stream().

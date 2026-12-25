@@ -1246,3 +1246,141 @@ TEST(Ruvia, from_json_tightens_duplicate_policy_for_indexed_dynamic_subtrees) {
     const auto repeated = ruvia::json_object::parse(wide + R"(,"\u007a":1}})").value();
     EXPECT_FALSE(ruvia::from_json<codec_dynamic>(repeated, strict).has_value());
 }
+
+namespace {
+
+RUVIA_MODEL(coerce_nested_item,
+    RUVIA_REQUIRED_FIELD(key, ruvia::model_string),
+    RUVIA_REQUIRED_FIELD(count, std::int64_t),
+    RUVIA_REQUIRED_FIELD(enabled, bool));
+
+RUVIA_MODEL(coerce_test_model,
+    RUVIA_REQUIRED_FIELD(name, ruvia::model_string),
+    RUVIA_REQUIRED_FIELD(flag_str, ruvia::model_string),
+    RUVIA_REQUIRED_FIELD(age, std::int64_t),
+    RUVIA_REQUIRED_FIELD(flag_int, std::int64_t),
+    RUVIA_REQUIRED_FIELD(ratio, double),
+    RUVIA_REQUIRED_FIELD(active, bool),
+    RUVIA_REQUIRED_FIELD(muted, bool),
+    RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<std::int64_t>),
+    RUVIA_OPTIONAL_FIELD(nested, coerce_nested_item),
+    RUVIA_OPTIONAL_FIELD(meta, ruvia::model_map<ruvia::model_string>));
+
+RUVIA_MODEL(bracket_filter_item,
+    RUVIA_REQUIRED_FIELD(key, ruvia::model_string),
+    RUVIA_REQUIRED_FIELD(condition, ruvia::model_string),
+    RUVIA_OPTIONAL_FIELD(value, ruvia::model_string));
+
+RUVIA_MODEL(bracket_tls_config,
+    RUVIA_REQUIRED_FIELD(sni, ruvia::model_string),
+    RUVIA_OPTIONAL_FIELD(allow_insecure, bool, RUVIA_DEFAULT(false)));
+
+RUVIA_MODEL(bracket_form_model,
+    RUVIA_OPTIONAL_FIELD(filter, ruvia::model_array<bracket_filter_item>),
+    RUVIA_OPTIONAL_FIELD(group_id, ruvia::model_array<std::int64_t>),
+    RUVIA_OPTIONAL_FIELD(tls, bracket_tls_config),
+    RUVIA_OPTIONAL_FIELD(meta, ruvia::model_map<ruvia::model_string>));
+
+}  // namespace
+
+TEST(Ruvia, json_coerce_scalars_supports_safe_opt_in_conversion_and_rejects_invalid_values) {
+    constexpr std::string_view wire = R"({
+        "name": 42,
+        "flag_str": true,
+        "age": "123",
+        "flag_int": true,
+        "ratio": "3.25",
+        "active": "1",
+        "muted": 0,
+        "tags": ["10", false, 30],
+        "nested": {"key": 99, "count": "7", "enabled": "false"},
+        "meta": {"a": 1, "b": false}
+    })";
+    // Strict by default.
+    EXPECT_FALSE(ruvia::parse_json<coerce_test_model>(wire).has_value());
+
+    constexpr ruvia::model_parse_options coerce{.coerce_scalars_ = true};
+    const auto parsed = ruvia::parse_json<coerce_test_model>(wire, coerce);
+    ASSERT_TRUE(parsed.has_value()) << parsed.error().message();
+    EXPECT_EQ(parsed->get<"name">().view(), "42");
+    EXPECT_EQ(parsed->get<"flag_str">().view(), "true");
+    EXPECT_EQ(parsed->get<"age">(), 123);
+    EXPECT_EQ(parsed->get<"flag_int">(), 1);
+    EXPECT_DOUBLE_EQ(parsed->get<"ratio">(), 3.25);
+    EXPECT_TRUE(parsed->get<"active">());
+    EXPECT_FALSE(parsed->get<"muted">());
+    ASSERT_TRUE(parsed->get<"tags">().has_value());
+    ASSERT_EQ(parsed->get<"tags">()->size(), 3U);
+    EXPECT_EQ((*parsed->get<"tags">())[0], 10);
+    EXPECT_EQ((*parsed->get<"tags">())[1], 0);
+    EXPECT_EQ((*parsed->get<"tags">())[2], 30);
+    ASSERT_TRUE(parsed->get<"nested">().has_value());
+    EXPECT_EQ(parsed->get<"nested">()->get<"key">().view(), "99");
+    EXPECT_EQ(parsed->get<"nested">()->get<"count">(), 7);
+    EXPECT_FALSE(parsed->get<"nested">()->get<"enabled">());
+    ASSERT_TRUE(parsed->get<"meta">().has_value());
+    EXPECT_EQ(parsed->get<"meta">()->at("a").view(), "1");
+    EXPECT_EQ(parsed->get<"meta">()->at("b").view(), "false");
+
+    // Indexed from_json also honors explicit coerce_scalars_.
+    const auto obj = ruvia::json_object::parse(wire).value();
+    EXPECT_FALSE(ruvia::from_json<coerce_test_model>(obj).has_value());
+    const auto from_indexed = ruvia::from_json<coerce_test_model>(obj, coerce);
+    ASSERT_TRUE(from_indexed.has_value());
+    EXPECT_EQ(*from_indexed, *parsed);
+
+    // Invalid coercions still fail with invalid_type.
+    expect_parse_issue(ruvia::parse_json<coerce_test_model>(R"({"name":"a","flag_str":"b","age":"12abc","flag_int":1,"ratio":1.0,"active":true,"muted":false})", coerce), parse_code::invalid_format, "age", "invalid_type");
+    expect_parse_issue(ruvia::parse_json<coerce_test_model>(R"({"name":"a","flag_str":"b","age":"1.5","flag_int":1,"ratio":1.0,"active":true,"muted":false})", coerce), parse_code::invalid_format, "age", "invalid_type");
+    expect_parse_issue(ruvia::parse_json<coerce_test_model>(R"({"name":"a","flag_str":"b","age":1,"flag_int":1,"ratio":"NaN","active":true,"muted":false})", coerce), parse_code::invalid_format, "ratio", "invalid_type");
+    expect_parse_issue(ruvia::parse_json<coerce_test_model>(R"({"name":"a","flag_str":"b","age":1,"flag_int":1,"ratio":1.0,"active":"yes","muted":false})", coerce), parse_code::invalid_format, "active", "invalid_type");
+    expect_parse_issue(ruvia::parse_json<coerce_test_model>(R"({"name":"a","flag_str":"b","age":1,"flag_int":1,"ratio":1.0,"active":2,"muted":false})", coerce), parse_code::invalid_format, "active", "invalid_type");
+}
+
+TEST(Ruvia, form_bracket_notation_parses_nested_structures_and_enforces_budgets) {
+    constexpr std::string_view body =
+        "filter[0][key]=email&filter[0][condition]=like&filter[0][value]=alice%40example.com"
+        "&filter[1][key]=status&filter[1][condition]=%3D"
+        "&group_id[]=10&group_id[]=20"
+        "&tls[sni]=a.example.com&tls[allow_insecure]=1"
+        "&meta[env]=prod&meta[region]=us";
+
+    // Disabled by default: bracketed keys are treated as unknown literal keys.
+    EXPECT_FALSE(ruvia::parse_form<bracket_form_model>(body, {.reject_unknown_fields_ = true}).has_value());
+
+    constexpr ruvia::model_parse_options bracket_opts{.reject_unknown_fields_ = true, .bracket_notation_ = true};
+    const auto parsed = ruvia::parse_form<bracket_form_model>(body, bracket_opts);
+    ASSERT_TRUE(parsed.has_value()) << parsed.error().message();
+    ASSERT_TRUE(parsed->get<"filter">().has_value());
+    ASSERT_EQ(parsed->get<"filter">()->size(), 2U);
+    EXPECT_EQ((*parsed->get<"filter">())[0].get<"key">().view(), "email");
+    EXPECT_EQ((*parsed->get<"filter">())[0].get<"condition">().view(), "like");
+    EXPECT_EQ((*parsed->get<"filter">())[0].get<"value">()->view(), "alice@example.com");
+    EXPECT_EQ((*parsed->get<"filter">())[1].get<"key">().view(), "status");
+    EXPECT_EQ((*parsed->get<"filter">())[1].get<"condition">().view(), "=");
+    EXPECT_FALSE((*parsed->get<"filter">())[1].get<"value">().has_value());
+    ASSERT_TRUE(parsed->get<"group_id">().has_value());
+    ASSERT_EQ(parsed->get<"group_id">()->size(), 2U);
+    EXPECT_EQ((*parsed->get<"group_id">())[0], 10);
+    EXPECT_EQ((*parsed->get<"group_id">())[1], 20);
+    ASSERT_TRUE(parsed->get<"tls">().has_value());
+    EXPECT_EQ(parsed->get<"tls">()->get<"sni">().view(), "a.example.com");
+    EXPECT_TRUE(parsed->get<"tls">()->get<"allow_insecure">());
+    ASSERT_TRUE(parsed->get<"meta">().has_value());
+    EXPECT_EQ(parsed->get<"meta">()->at("env").view(), "prod");
+    EXPECT_EQ(parsed->get<"meta">()->at("region").view(), "us");
+
+    // Flat repeated keys remain compatible when bracket_notation_ is enabled.
+    const auto flat_arr = ruvia::parse_form<bracket_form_model>("group_id=3&group_id=4", bracket_opts);
+    ASSERT_TRUE(flat_arr.has_value());
+    ASSERT_EQ(flat_arr->get<"group_id">()->size(), 2U);
+    EXPECT_EQ((*flat_arr->get<"group_id">())[0], 3);
+    EXPECT_EQ((*flat_arr->get<"group_id">())[1], 4);
+
+    // Fail-Closed on malformed syntax, conflicting path kinds, and sparse index overflow.
+    EXPECT_FALSE(ruvia::parse_form<bracket_form_model>("[0]=bad", bracket_opts).has_value());
+    EXPECT_FALSE(ruvia::parse_form<bracket_form_model>("tls[sni=bad", bracket_opts).has_value());
+    EXPECT_FALSE(ruvia::parse_form<bracket_form_model>("tls=flat&tls[sni]=nested", bracket_opts).has_value());
+    EXPECT_FALSE(ruvia::parse_form<bracket_form_model>("group_id[999999]=1", {.max_array_elements_ = 16, .bracket_notation_ = true}).has_value());
+    expect_parse_issue(ruvia::parse_form<bracket_form_model>("tls[sni]=ok&tls[extra]=1", bracket_opts), parse_code::invalid_format, "tls.extra", "unknown_field");
+}

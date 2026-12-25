@@ -93,6 +93,12 @@ struct model_parse_options final {
     // Reject duplicate decoded member names at any depth in dynamic JSON,
     // including json_value/json_object fields extracted from a looser token.
     bool reject_duplicate_keys_{false};
+    // Opt-in safe scalar coercion between string, bool, and numbers during JSON
+    // model parsing (invalid conversions still fail with invalid_type).
+    bool coerce_scalars_{false};
+    // Opt-in qs/PHP/Express bracket-notation decoding for URL-encoded forms and
+    // query fields (e.g. `filter[0][key]=email`, `ids[]=1`, `tls[sni]=a.com`).
+    bool bracket_notation_{false};
 };
 
 class model_parse_error final {
