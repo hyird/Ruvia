@@ -15,8 +15,7 @@
 
 namespace {
 
-// Notes scenario adapted from v1.3.0's examples/testing.cpp, using only the
-// installed ruvia::web target and in-memory dispatch.
+// Notes scenario exercising the installed ruvia::web target and in-memory dispatch.
 RUVIA_MODEL(note_request, RUVIA_OPTIONAL_FIELD(text, ruvia::model_string));
 
 class audit_middleware final {
@@ -51,8 +50,6 @@ private:
         co_return context.response_body(text.has_value() ? text->view() : "empty", {.status_ = ruvia::http_status::created});
     }
 
-    // Port of v1.3.0's examples/api_surface.cpp replace_item: the buffered
-    // body reader moved from c.request().body_text() to c.read_body_text_view().
     ruvia::task<ruvia::http_response> replace_note(ruvia::buffered_context& context) {
         const auto body = co_await context.read_body_text_view();
         std::string output = "replace id=";

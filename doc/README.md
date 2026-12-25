@@ -39,6 +39,7 @@
 | `RUVIA_BUILD_WEB` | `ON` | — | 构建 `ruvia::web`（需开启 `CORE` 与 `HTTP`；零 DB/Redis 依赖与宏） |
 | `RUVIA_BUILD_EXAMPLES` | `OFF` | — | 构建 `examples/` 下的示例程序（需开启 `WEB`） |
 | `RUVIA_BUILD_TESTS` | `OFF` | — | 构建 `tests/` 测试套件 |
+| `RUVIA_USE_SPLIT_DWARF` | `ON`（仅 Linux Debug） | — | Linux Debug 构建下启用 `-gsplit-dwarf` 以加快编译链接速度 |
 | `RUVIA_ENABLE_HTTP2` | `ON` | `RUVIA_ENABLE_HTTP2`（`ruvia::http`，经链接传递给 `ruvia::web`） | 启用 nghttp2 会话与 HTTP/2 公开 API；与 `RUVIA_ENABLE_HTTP3` 相互独立 |
 | `RUVIA_ENABLE_HTTP3` | `ON` | `RUVIA_ENABLE_HTTP3`（`ruvia::http`，经链接传递给 `ruvia::web`） | 启用 nghttp3/ngtcp2 协议层与 Web QUIC TLS 接入；与 `RUVIA_ENABLE_HTTP2` 相互独立 |
 | `RUVIA_ENABLE_MARIADB` | `OFF` | `RUVIA_ENABLE_MARIADB`、`RUVIA_ENABLE_DATABASE`（`ruvia::db`） | MariaDB 驱动与可移植 SQL/ORM |
@@ -148,10 +149,10 @@ ruvia_link_controllers(my_service user_controllers)
 | --- | --- | --- | --- |
 | [http_server.cpp](../examples/http_server.cpp) | `ruvia_example_http_server` | 默认 | 控制器与嵌套路由组、中间件职责链与短路拦截、请求体限制 `body_limit<N>` / `c.state()` / `c.dispatch()` / `csrf_middleware`、多方法路由 `RUVIA_ALL` / `RUVIA_ON`、`negotiate` 内容协商、签名 Cookie、流式请求体/Multipart/分块响应/SSE、以及 `103 Early Hints` / RFC 9218 优先级 / HTTP/2 Server Push / `ORIGIN` & `ALTSVC` 通告 |
 | [runtime_ops.cpp](../examples/runtime_ops.cpp) | `ruvia_example_runtime_ops` | 默认 | `.env` 加载、全局与前缀中间件、连接与缓冲预算限制、协商压缩、CORS、TLS / mTLS / SNI / 自动跳转 HTTPS、`security_headers_middleware`、全局与路由级 `rate_limit`、健康与就绪探针、`trusted_proxies`、`stats()`、生命周期与日志钩子 |
-| [models.cpp](../examples/models.cpp) | `ruvia_example_models` | 默认 | 默认运行离线 `parse_json` / `to_json` / `append_json` / `parse_form`、`model_string` / `model_bytes` / `model_array` / `model_boxed_array`、`json_value` / `json_object` / `visit_pointer` 演示；`--serve` 启动 `RUVIA_MODEL` 声明校验、`json_body` / `form_body` / `query_model` / `path_model` / `header_model` / `cookie_model` 路由绑定与 `read_json_if` / `read_form_if` 服务 |
+| [models.cpp](../examples/models.cpp) | `ruvia_example_models` | 默认 | 默认运行离线 `parse_json` / `to_json` / `parse_form`、`model_string` / `model_bytes` / `model_array` / `model_boxed_array`、`json_value` / `json_object` 演示；`--serve` 启动 `RUVIA_MODEL` 声明校验、`json_body` / `form_body` / `query_model` / `path_model` / `header_model` / `cookie_model` 路由绑定与 `read_json_if` / `read_form_if` 服务 |
 | [http_client.cpp](../examples/http_client.cpp) | `ruvia_example_http_client` | 默认 | 默认启动控制器内 `c.http_client()` 网关，演示 `pipe_to` 响应转发及 `proxy_to` 双向流式代理；传入 `1` 或 `2` 在独立 `worker_pool` 上演练 HTTP/1.1 或 HTTP/2 流式上传、Trailer、`100-continue`、Server Push、`ORIGIN` / `ALTSVC` 通告、手动重定向与 `result_budget_` |
 | [realtime_tunnels.cpp](../examples/realtime_tunnels.cpp) | `ruvia_example_realtime_tunnels` | 默认 | 默认启动 WebSocket 服务端路由（`RUVIA_GET_WS`、子协议协商、心跳与回显）、HTTP/1.1 & HTTP/2 `CONNECT` 字节流隧道与 RFC 9298 `CONNECT-UDP` 数据报隧道；`--client [1\|2]` 在独立 `worker_pool` 上运行出站 WebSocket 客户端 |
-| [auth_jwt.cpp](../examples/auth_jwt.cpp) | `ruvia_example_auth_jwt` | 默认 | HMAC-SHA256/384/512 JWT 签发 `sign_jwt` / `sign_jwt_claims`、Bearer 提取 `extract_bearer_token`、值语义校验 `verify_jwt` / `verify_jwt_claims` 与鉴权中间件 |
+| [auth_jwt.cpp](../examples/auth_jwt.cpp) | `ruvia_example_auth_jwt` | 默认 | HMAC-SHA256 JWT 签发 `sign_jwt`、Bearer 提取 `extract_bearer_token`、值语义校验 `verify_jwt` 与鉴权中间件 |
 | [files_static.cpp](../examples/files_static.cpp) | `ruvia_example_files_static` | 默认 | 等待文件写出 `c.send_file()`、观察发送耗时 `c.send_progress()`、不可变静态快照 `static_root_snapshot` 与 `c.static_file()`、定时刷新 `static_root_publisher`、Range、ETag 与预压缩 |
 | [testing.cpp](../examples/testing.cpp) | `ruvia_example_testing` | 默认 | 使用 `test_app`、`test_request`、`dispatch_response` 在内存内无 Socket 测试完整路由与中间件管线 |
 | [workers_blocking.cpp](../examples/workers_blocking.cpp) | `ruvia_example_workers_blocking` | 默认 | Worker 局部状态 `use_worker_state<T>()`、跨 Worker 任务投递 `worker.post(...)` 与 `c.run_blocking(...)` 阻塞池卸载 |

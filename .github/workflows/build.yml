@@ -472,7 +472,7 @@ jobs:
         uses: actions/cache/restore@v6.1.0
         with:
           path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
-          key: vcpkg-binaries-${{ runner.os }}-${{ runner.arch }}-msvc-x64-windows-static-${{ needs.prepare.outputs.vcpkg_commit }}-${{ hashFiles('vcpkg.json', 'CMakeLists.txt', '.github/workflows/build.yml', 'cmake/triplets/x64-windows-static.cmake') }}
+          key: vcpkg-binaries-${{ runner.os }}-${{ runner.arch }}-msvc-x64-windows-static-${{ needs.prepare.outputs.vcpkg_commit }}-${{ hashFiles('vcpkg.json', 'CMakeLists.txt', 'cmake/ruvia_targets.cmake', 'ruvia-*/src/**/sources.cmake', '.github/workflows/build.yml', 'cmake/triplets/x64-windows-static.cmake') }}
           restore-keys: |
             vcpkg-binaries-${{ runner.os }}-${{ runner.arch }}-msvc-x64-windows-static-${{ needs.prepare.outputs.vcpkg_commit }}-
             vcpkg-binaries-${{ runner.os }}-${{ runner.arch }}-msvc-x64-windows-static-

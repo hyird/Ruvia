@@ -165,11 +165,11 @@ struct model_validate_option final {
 
 }  // namespace ruvia
 
-namespace ruvia::detail::model {
+namespace ruvia::detail {
 
 template <typename t_type>
 [[nodiscard]] bool is_empty_value(const t_type& value) noexcept {
-    if constexpr (detail::is_ruvia_string<t_type> || detail::is_ruvia_bytes<t_type> || detail::is_ruvia_array<t_type> || detail::is_ruvia_boxed_array<t_type> || detail::is_ruvia_map<t_type>) {
+    if constexpr (detail::is_model_text<t_type> || detail::is_ruvia_bytes<t_type> || detail::is_ruvia_array<t_type> || detail::is_ruvia_boxed_array<t_type> || detail::is_ruvia_map<t_type>) {
         return value.empty();
     } else {
         return false;
@@ -302,7 +302,7 @@ void run_model_level_validators(const model_type& model_value, const model_path&
     }
 }
 
-}  // namespace ruvia::detail::model
+}  // namespace ruvia::detail
 
 namespace ruvia {
 
@@ -310,30 +310,29 @@ namespace ruvia {
 // field's required_field / optional_field type; `slot` is the field storage, const for a const model.
 template <ruvia_model model_type, typename visitor_type>
 constexpr void visit_model_fields(model_type& model, visitor_type&& visitor) {
-    detail::model::visit_model_fields_impl(model, detail::model::model_access::schema<model_type>(), visitor);
+    detail::visit_model_fields_impl(model, detail::model_access::schema<model_type>(), visitor);
 }
 
 }  // namespace ruvia
 
 namespace ruvia::detail {
 
-// Stop schema inspection at a back edge; runtime traversal still visits every
-// element of a recursive model whose schema can reach dynamic JSON.
-template <typename model_type, typename... ancestors>
+// Stop schema inspection at a back edge; sibling fields still participate.
+template <model_borrow kind, typename model_type, typename... ancestors>
     requires is_model<model_type>
-inline constexpr bool contains_borrowable_json<model_type, ancestors...> = [] {
+inline constexpr bool contains_model_borrow<kind, model_type, ancestors...> = [] {
     if constexpr ((std::same_as<model_type, ancestors> || ...)) {
         return false;
     } else {
-        return []<typename... fields>(model::model_schema<fields...>) {
-            return (contains_borrowable_json<typename fields::value_type, ancestors..., model_type> || ...);
+        return []<typename... fields>(model_schema<fields...>) {
+            return (contains_model_borrow<kind, std::remove_cvref_t<typename fields::value_type>, ancestors..., model_type> || ...);
         }(typename model_type::ruvia_model_schema_type{});
     }
 }();
 
-template <naming_convention model_naming, typename... descriptor_types, typename... ancestors>
-inline constexpr bool contains_borrowable_json<model::model_storage<model_naming, descriptor_types...>, ancestors...> =
-    (contains_borrowable_json<typename descriptor_types::value_type, ancestors...> || ...);
+template <model_borrow kind, naming_convention model_naming, typename... descriptor_types, typename... ancestors>
+inline constexpr bool contains_model_borrow<kind, model_storage<model_naming, descriptor_types...>, ancestors...> =
+    (contains_model_borrow<kind, std::remove_cvref_t<typename descriptor_types::value_type>, ancestors...> || ...);
 
 struct model_validation_access final {
     static void prepend_issues(validator& out, std::vector<validation_issue>&& earlier) {
@@ -348,7 +347,7 @@ struct model_validation_access final {
     template <typename model_type>
     static void validate_model(const model_type& model_value, validator& validator_value) {
         model_issue_sink sink(validator_value);
-        const model::model_path root;
+        const model_path root;
         (void)validate_structure(model_value, root, sink);
         validate_field_rules(model_value, root, sink, true);
     }
@@ -376,7 +375,7 @@ struct model_validation_access final {
     };
 
     template <typename... descriptor_types>
-    [[nodiscard]] static consteval bool schema_has_non_recursive_rules(model::model_schema<descriptor_types...>) noexcept {
+    [[nodiscard]] static consteval bool schema_has_non_recursive_rules(model_schema<descriptor_types...>) noexcept {
         return ((descriptor_types::has_field_rules || has_non_recursive_rules<typename descriptor_types::value_type>()) || ... || false);
     }
 
@@ -404,7 +403,7 @@ struct model_validation_access final {
     template <typename value_type>
     [[nodiscard]] static bool validate_value(const value_type& value, validator& validator_value, bool allow_model_validators = true) {
         model_issue_sink sink(validator_value);
-        const model::model_path root;
+        const model_path root;
         const bool struct_ok = validate_value_structure(value, root, sink);
         if constexpr (has_non_recursive_rules<value_type>()) {
             validate_nested_field_rules(value, root, sink, allow_model_validators);
@@ -418,8 +417,8 @@ struct model_validation_access final {
             return true;
         } else {
             bool valid = true;
-            const model::model_path root;
-            auto sink = model::model_issue_sink_access::boolean_sink(valid, root);
+            const model_path root;
+            auto sink = model_issue_sink_access::boolean_sink(valid, root);
             validate_nested_field_rules(value, root, sink, true);
             return valid;
         }
@@ -486,14 +485,14 @@ private:
     }
 
     template <typename model_type, typename sink_type>
-    [[nodiscard]] static bool validate_structure(const model_type& model_value, const model::model_path& prefix, sink_type& sink) {
+    [[nodiscard]] static bool validate_structure(const model_type& model_value, const model_path& prefix, sink_type& sink) {
         bool valid = true;
         visit_model_fields(model_value, [&](const auto&, const auto& slot) {
             using slot_type = std::remove_cvref_t<decltype(slot)>;
             if constexpr (slot_type::required) {
                 if (!slot.has_value() && !(slot_type::nullable && slot.is_null())) {
                     if (!slot.is_present()) {
-                        const model::model_path path(prefix, slot.wire_name());
+                        const model_path path(prefix, slot.wire_name());
                         sink.add_at_path(path, "required", "is required");
                     }
                     valid = false;
@@ -502,7 +501,7 @@ private:
             }
             if constexpr (contains_model<typename slot_type::value_type>()) {
                 if (slot.has_value()) {
-                    const model::model_path path(prefix, slot.wire_name());
+                    const model_path path(prefix, slot.wire_name());
                     if (!validate_value_structure(*slot.value(), path, sink)) {
                         valid = false;
                     }
@@ -513,12 +512,12 @@ private:
     }
 
     template <typename model_type, typename sink_type>
-    static void validate_field_rules(const model_type& model_value, const model::model_path& prefix, sink_type& sink, bool allow_model_validators) {
+    static void validate_field_rules(const model_type& model_value, const model_path& prefix, sink_type& sink, bool allow_model_validators) {
         visit_model_fields(model_value, [&](const auto& descriptor, const auto& slot) {
             using descriptor_type = std::remove_cvref_t<decltype(descriptor)>;
             using value_type = typename descriptor_type::value_type;
             if constexpr (descriptor_type::has_field_rules || has_non_recursive_rules<value_type>()) {
-                const model::model_path path(prefix, slot.wire_name());
+                const model_path path(prefix, slot.wire_name());
                 if constexpr (descriptor_type::has_field_rules) {
                     typename descriptor_type::rules_type{}.validate(slot.has_value(), slot.value(), path, sink);
                 }
@@ -531,13 +530,13 @@ private:
         });
         if constexpr (std::tuple_size_v<typename std::remove_cvref_t<model_type>::ruvia_model_validators_type> > 0) {
             if (allow_model_validators && structure_valid_impl<true>(model_value)) {
-                model::run_model_level_validators(model_value, prefix, sink, model::model_access::model_validators<model_type>());
+                run_model_level_validators(model_value, prefix, sink, model_access::model_validators<model_type>());
             }
         }
     }
 
     template <typename value_type, typename sink_type>
-    [[nodiscard]] static bool validate_value_structure(const value_type& value, const model::model_path& path, sink_type& sink) {
+    [[nodiscard]] static bool validate_value_structure(const value_type& value, const model_path& path, sink_type& sink) {
         using t_type = std::remove_cvref_t<value_type>;
         if constexpr (is_model<t_type>) {
             return validate_structure(value, path, sink);
@@ -551,7 +550,7 @@ private:
             if constexpr (contains_model<element_type>()) {
                 std::size_t index = 0;
                 for (const auto& element : value) {
-                    const model::model_path item_path(path, index++);
+                    const model_path item_path(path, index++);
                     if (!validate_value_structure(element, item_path, sink)) {
                         valid = false;
                     }
@@ -563,7 +562,7 @@ private:
             bool valid = true;
             if constexpr (contains_model<element_type>()) {
                 for (const auto& entry : value) {
-                    const model::model_path entry_path(path, entry.key_.view());
+                    const model_path entry_path(path, entry.key_.view());
                     if (!validate_value_structure(entry.value_, entry_path, sink)) {
                         valid = false;
                     }
@@ -576,7 +575,7 @@ private:
     }
 
     template <typename value_type, typename sink_type>
-    static void validate_nested_field_rules(const value_type& value, const model::model_path& path, sink_type& sink, bool allow_model_validators) {
+    static void validate_nested_field_rules(const value_type& value, const model_path& path, sink_type& sink, bool allow_model_validators) {
         if constexpr (!has_non_recursive_rules<value_type>()) {
             return;
         } else {
@@ -592,7 +591,7 @@ private:
                 if constexpr (has_non_recursive_rules<element_type>()) {
                     std::size_t index = 0;
                     for (const auto& element : value) {
-                        const model::model_path item_path(path, index++);
+                        const model_path item_path(path, index++);
                         validate_nested_field_rules(element, item_path, sink, allow_model_validators);
                     }
                 }
@@ -600,7 +599,7 @@ private:
                 using element_type = typename t_type::mapped_type;
                 if constexpr (has_non_recursive_rules<element_type>()) {
                     for (const auto& entry : value) {
-                        const model::model_path entry_path(path, entry.key_.view());
+                        const model_path entry_path(path, entry.key_.view());
                         validate_nested_field_rules(entry.value_, entry_path, sink, allow_model_validators);
                     }
                 }
@@ -611,7 +610,7 @@ private:
 
 }  // namespace ruvia::detail
 
-namespace ruvia::detail::model {
+namespace ruvia::detail {
 
 template <typename... option_types>
 class model_options final {
@@ -745,7 +744,7 @@ private:
     }
 };
 
-}  // namespace ruvia::detail::model
+}  // namespace ruvia::detail
 
 namespace ruvia {
 
@@ -794,7 +793,7 @@ class model_field_slot;
 
 }  // namespace ruvia
 
-namespace ruvia::detail::model {
+namespace ruvia::detail {
 
 template <typename field_value_type>
 [[nodiscard]] field_value_type init_empty_raw_field() noexcept(detail::is_model<field_value_type> || detail::is_tagged_variant<field_value_type> || std::is_nothrow_default_constructible_v<field_value_type>) {
@@ -822,6 +821,8 @@ void store_field_value(value_type&& value, store_type&& store) {
         } else {
             static_assert(detail::always_false<raw_input_type>, "floating-point model fields require an arithmetic value");
         }
+    } else if constexpr (std::same_as<field_type, model_string_view>) {
+        store(model_string_view(std::forward<value_type>(value)));
     } else if constexpr (detail::is_ruvia_string<field_type> && std::is_same_v<raw_input_type, std::string> && std::is_rvalue_reference_v<value_type&&>) {
         field_type field;
         field.assign(std::forward<value_type>(value));
@@ -951,14 +952,14 @@ private:
     storage_value_type value_{};
 };
 
-}  // namespace ruvia::detail::model
+}  // namespace ruvia::detail
 
 namespace ruvia {
 
 template <bool is_const, typename field_type, std::size_t field_count, std::size_t field_index>
 class model_field_slot final {
     using field_ref_type = std::conditional_t<is_const, const field_type&, field_type&>;
-    using bitsets_ref_type = std::conditional_t<is_const, const detail::model::model_bitsets<field_count>&, detail::model::model_bitsets<field_count>&>;
+    using bitsets_ref_type = std::conditional_t<is_const, const detail::model_bitsets<field_count>&, detail::model_bitsets<field_count>&>;
 
 public:
     using value_type = typename field_type::value_type;
@@ -1053,7 +1054,7 @@ public:
     = delete;
 
     template <typename input_type>
-        requires(!is_const)
+        requires(!is_const && (!std::same_as<value_type, model_string_view> || std::constructible_from<value_type, input_type&&>))
     void assign(input_type&& input) {
         if constexpr (std::is_null_pointer_v<std::remove_cvref_t<input_type>>) {
             static_assert(nullable, "setting null requires RUVIA_NULLABLE");
@@ -1073,7 +1074,7 @@ public:
                 detail::adopts_model_argument<value_type, input_type>) {
                 detail::model_move_guard::reject_owned(input, std::addressof(field_));
             }
-            detail::model::store_field_value<value_type>(std::forward<input_type>(input), [this](value_type&& converted) {
+            detail::store_field_value<value_type>(std::forward<input_type>(input), [this](value_type&& converted) {
                 if constexpr (raw_storage) {
                     field_.value_ = std::move(converted);
                     bitsets_.state_[field_index] = true;
@@ -1098,7 +1099,7 @@ public:
     {
         if constexpr (raw_storage) {
             bitsets_.state_[field_index] = false;
-            field_.value_ = detail::model::init_empty_raw_field<value_type>();
+            field_.value_ = detail::init_empty_raw_field<value_type>();
         } else {
             field_.value_.reset();
             if constexpr (nullable) {
@@ -1200,7 +1201,7 @@ private:
 
 }  // namespace ruvia
 
-namespace ruvia::detail::model {
+namespace ruvia::detail {
 
 template <typename t_type>
 using field_option_tuple_type = std::conditional_t<is_model_option<t_type>(), std::tuple<t_type>, std::tuple<>>;
@@ -1238,24 +1239,24 @@ template <fixed_string fallback, typename item_type, typename... rest_types>
     }
 }
 
-}  // namespace ruvia::detail::model
+}  // namespace ruvia::detail
 
 namespace ruvia {
 
 // Shared base of required_field / optional_field; all members are static schema metadata.
 template <bool is_required, fixed_string field_source_name, typename field_value_type, typename... item_types>
 class field_descriptor {
-    static_assert(((detail::model::is_model_option<item_types>() || validation_rule<item_types>) && ... && true),
+    static_assert(((detail::is_model_option<item_types>() || validation_rule<item_types>) && ... && true),
         "required_field/optional_field (RUVIA_REQUIRED_FIELD/RUVIA_OPTIONAL_FIELD) accept field options and validation rules");
 
 public:
     using value_type = field_value_type;
-    using options_type = typename detail::model::tuple_model_options<decltype(std::tuple_cat(std::tuple<>{}, std::declval<detail::model::field_option_tuple_type<item_types>>()...))>::type;
-    using rules_type = typename detail::model::tuple_rules<decltype(std::tuple_cat(std::tuple<>{}, std::declval<detail::model::field_rule_tuple_type<item_types>>()...))>::type;
+    using options_type = typename detail::tuple_model_options<decltype(std::tuple_cat(std::tuple<>{}, std::declval<detail::field_option_tuple_type<item_types>>()...))>::type;
+    using rules_type = typename detail::tuple_rules<decltype(std::tuple_cat(std::tuple<>{}, std::declval<detail::field_rule_tuple_type<item_types>>()...))>::type;
 
     static constexpr auto source_name = field_source_name;
-    static constexpr bool explicit_wire = (detail::model::is_wire_name_option<item_types>() || ... || false);
-    static constexpr auto wire_name = detail::model::resolve_field_wire_name<field_source_name, item_types...>();
+    static constexpr bool explicit_wire = (detail::is_wire_name_option<item_types>() || ... || false);
+    static constexpr auto wire_name = detail::resolve_field_wire_name<field_source_name, item_types...>();
 
     template <naming_convention model_naming>
     static constexpr auto effective_wire_name_value = [] {
@@ -1267,12 +1268,12 @@ public:
     }();
 
     template <naming_convention model_naming>
-    using field_for_naming = detail::model::model_field<field_value_type, is_required, options_type, effective_wire_name_value<model_naming>>;
+    using field_for_naming = detail::model_field<field_value_type, is_required, options_type, effective_wire_name_value<model_naming>>;
 
     static constexpr bool required = is_required;
     static constexpr bool nullable = options_type::nullable;
     static constexpr bool guaranteed_value = (is_required || options_type::has_default) && !options_type::nullable;
-    static constexpr bool has_field_rules = !std::is_same_v<rules_type, detail::model::rules<>>;
+    static constexpr bool has_field_rules = !std::is_same_v<rules_type, detail::rules<>>;
 
     static_assert(!has_field_rules || !(detail::is_ruvia_json_value<field_value_type> || detail::is_ruvia_json_object<field_value_type>), "json_value/json_object are dynamic content, not typed field validation schemas");
 };
@@ -1285,7 +1286,7 @@ struct optional_field final : field_descriptor<false, field_name, field_value_ty
 
 }  // namespace ruvia
 
-namespace ruvia::detail::model {
+namespace ruvia::detail {
 
 template <typename item_type>
 [[nodiscard]] constexpr bool is_field_descriptor() noexcept {
@@ -1528,6 +1529,9 @@ public:
     }
 
     template <fixed_string field, typename value_type>
+        requires requires(model_field_slot<false, std::tuple_element_t<model_field_index<field, descriptor_types...>(), field_tuple>, field_count_value, model_field_index<field, descriptor_types...>()>& s, value_type&& value) {
+            s.assign(std::forward<value_type>(value));
+        }
     void set(value_type&& value) & {
         constexpr auto index = model_field_index<field, descriptor_types...>();
         slot<index>().assign(std::forward<value_type>(value));
@@ -1685,7 +1689,7 @@ private:
     [[no_unique_address]] model_bitsets<field_count_value> bitsets_{};
 };
 
-}  // namespace ruvia::detail::model
+}  // namespace ruvia::detail
 
 namespace ruvia {
 
@@ -1694,8 +1698,8 @@ namespace ruvia {
 // type adds no data members or constructors so it stays an aggregate over this base.
 template <typename derived_type, typename... item_types>
 class model_base {
-    using extracted_type = detail::model::extract_model_schema<item_types...>;
-    using storage_type = typename detail::model::make_model_storage_from_tuple<typename extracted_type::descriptors_tuple, extracted_type::naming>::type;
+    using extracted_type = detail::extract_model_schema<item_types...>;
+    using storage_type = typename detail::make_model_storage_from_tuple<typename extracted_type::descriptors_tuple, extracted_type::naming>::type;
 
 public:
     static constexpr naming_convention ruvia_model_naming = extracted_type::naming;
@@ -1760,6 +1764,7 @@ public:
     }
 
     template <fixed_string field, typename value_type>
+        requires requires(storage_type& storage, value_type&& value) { storage.template set<field>(std::forward<value_type>(value)); }
     derived_type& set(value_type&& value) & RUVIA_LIFETIMEBOUND {
         fields_.template set<field>(std::forward<value_type>(value));
         return static_cast<derived_type&>(*this);
@@ -1786,7 +1791,7 @@ public:
     }
 
 private:
-    friend struct detail::model::model_access;
+    friend struct detail::model_access;
     friend struct detail::model_move_guard;
 
     [[nodiscard]] bool owns_model_address(const void* address) const noexcept
@@ -1795,7 +1800,7 @@ private:
         return detail::model_move_guard::owns(fields_, address);
     }
 
-    explicit model_base(detail::model::empty_model_tag) noexcept(std::is_nothrow_default_constructible_v<storage_type>) {
+    explicit model_base(detail::empty_model_tag) noexcept(std::is_nothrow_default_constructible_v<storage_type>) {
         check_schema();
     }
 
@@ -1806,11 +1811,11 @@ private:
     static void check_schema() noexcept {
         static_assert(std::is_base_of_v<model_base, derived_type> && std::is_aggregate_v<derived_type> && sizeof(derived_type) == sizeof(model_base),
             "model_base requires `struct name final : model_base<name, ...> {};` without data members or constructors");
-        detail::model::validate_model_schema(ruvia_model_schema_type{});
+        detail::validate_model_schema(ruvia_model_schema_type{});
     }
 
     [[nodiscard]] static derived_type make_empty() noexcept(std::is_nothrow_default_constructible_v<storage_type>) {
-        return derived_type{model_base(detail::model::empty_model_tag{})};
+        return derived_type{model_base(detail::empty_model_tag{})};
     }
 
     [[nodiscard]] static derived_type from_storage(storage_type&& fields) {
@@ -1848,7 +1853,7 @@ template <typename t_type>
 
 }  // namespace detail
 
-namespace detail::model {
+namespace detail {
 
 template <typename t_type>
 struct default_constant_provider final {
@@ -1878,7 +1883,7 @@ template <std::size_t n>
     return default_text_provider<n>{fixed_string<n>(text)};
 }
 
-}  // namespace detail::model
+}  // namespace detail
 
 }  // namespace ruvia
 
@@ -1887,9 +1892,9 @@ template <std::size_t n>
 // type, avoiding cross-TU ODR/subobject-linkage issues in headers). Supports
 // scalars, enums, nullptr, and string literals.
 #define RUVIA_DEFAULT_VALUE(value) \
-    ::ruvia::field_default<::ruvia::detail::model::make_constant_default_provider(value)>
+    ::ruvia::field_default<::ruvia::detail::make_constant_default_provider(value)>
 #define RUVIA_INITIAL_VALUE(value) \
-    ::ruvia::field_initial<::ruvia::detail::model::make_constant_default_provider(value)>
+    ::ruvia::field_initial<::ruvia::detail::make_constant_default_provider(value)>
 #define RUVIA_DEFAULT(value)      \
     ::ruvia::field_default<[]() { \
         return value;             \

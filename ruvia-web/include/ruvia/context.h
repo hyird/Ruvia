@@ -139,13 +139,15 @@ public:
     // with request_bind_error_code::unsupported_media_type on a different
     // Content-Type; read_json_if()/read_form_if() return nullopt on media-type
     // mismatch. Include model_binding.h where these templates are called.
-    template <typename t_type>
+    template <json_parsable t_type>
     [[nodiscard]] task<tl::expected<t_type, request_bind_error>> read_json(operation_options operation = {}, request_model_parse_options parse_options = {}) &;
-    template <typename t_type>
+    template <json_parsable t_type>
+        requires requires { typename t_type::ruvia_model_schema_type; }
     [[nodiscard]] task<tl::expected<t_type, request_bind_error>> read_form(operation_options operation = {}, request_model_parse_options parse_options = {}) &;
-    template <typename t_type>
+    template <json_parsable t_type>
     [[nodiscard]] task<tl::expected<std::optional<t_type>, request_bind_error>> read_json_if(operation_options operation = {}, request_model_parse_options parse_options = {}) &;
-    template <typename t_type>
+    template <json_parsable t_type>
+        requires requires { typename t_type::ruvia_model_schema_type; }
     [[nodiscard]] task<tl::expected<std::optional<t_type>, request_bind_error>> read_form_if(operation_options operation = {}, request_model_parse_options parse_options = {}) &;
 
     // Buffered multipart body reader; decodes supported Content-Encoding.

@@ -10,7 +10,7 @@
 
 #include "ruvia/model_schema.h"
 
-namespace ruvia::detail::model {
+namespace ruvia::detail {
 
 enum class parse_slot_state : std::uint8_t {
     absent,
@@ -153,4 +153,4 @@ template <typename model_type, typename... descriptor_types, typename visitor_ty
     }
 }
 
-}  // namespace ruvia::detail::model
+}  // namespace ruvia::detail

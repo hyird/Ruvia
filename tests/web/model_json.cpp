@@ -106,6 +106,44 @@ RUVIA_MODEL(codec_dynamic_sequences, RUVIA_REQUIRED_FIELD(dense, ruvia::model_ar
 using dynamic_sequence_case = ruvia::tagged_variant<"type", ruvia::tagged_case<"items", codec_dynamic_sequences>>;
 RUVIA_MODEL(codec_dynamic_dictionary, RUVIA_REQUIRED_FIELD(entries, ruvia::model_map<dynamic_sequence_case>));
 RUVIA_MODEL(codec_empty);
+RUVIA_MODEL(view_endpoint,
+    RUVIA_REQUIRED_FIELD(name, ruvia::model_string_view),
+    RUVIA_REQUIRED_FIELD(server, ruvia::model_string_view),
+    RUVIA_OPTIONAL_FIELD(uuid, ruvia::model_string_view, RUVIA_NULLABLE),
+    RUVIA_OPTIONAL_FIELD(comment, ruvia::model_string_view, RUVIA_OMIT_EMPTY));
+RUVIA_MODEL(view_tree,
+    RUVIA_OPTIONAL_FIELD(children, ruvia::model_boxed_array<view_tree>),
+    RUVIA_REQUIRED_FIELD(endpoints, ruvia::model_map<ruvia::model_array<view_endpoint>>));
+using view_variant = ruvia::tagged_variant<"kind", ruvia::tagged_case<"plain", codec_empty>, ruvia::tagged_case<"tree", view_tree>>;
+
+template <typename source>
+concept can_set_view = requires(view_endpoint& item, source&& text) { item.set<"name">(std::forward<source>(text)); };
+
+template <typename value>
+concept accepts_input = requires { ruvia::parse_json<value>(""); } ||
+    requires { ruvia::parse_form<value>(""); } ||
+    requires(const ruvia::json_value& token) { ruvia::from_json<value>(token); } ||
+    requires(const ruvia::json_value& token) { token.get<value>(); } ||
+    requires(const ruvia::json_object& object) { object.get<value>("name"); } ||
+    requires(ruvia::context& c) { c.read_json<value>(); } ||
+    requires(ruvia::context& c) { c.read_form<value>(); } ||
+    requires { typename ruvia::json_body<value>; } ||
+    ruvia::json_parsable<value>;
+
+static_assert(can_set_view<std::string&> && can_set_view<const std::string&> && can_set_view<std::string_view>);
+static_assert(!can_set_view<std::string> && !can_set_view<const std::string> && !can_set_view<ruvia::model_string>);
+static_assert(!std::constructible_from<ruvia::model_string_view, std::string&&>);
+static_assert(can_set_view<ruvia::model_string&> && can_set_view<const ruvia::model_string&>);
+template <typename source>
+concept can_emplace_view = requires(ruvia::model_array<ruvia::model_string_view>& items, source&& text) { items.emplace_back(std::forward<source>(text)); };
+static_assert(can_emplace_view<std::string&> && !can_emplace_view<std::string>);
+static_assert(ruvia::json_serializable<ruvia::model_string_view> && !accepts_input<ruvia::model_string_view>);
+static_assert(ruvia::json_serializable<view_endpoint> && !accepts_input<view_endpoint>);
+static_assert(ruvia::json_serializable<view_variant> && !accepts_input<view_variant>);
+static_assert(!accepts_input<ruvia::model_boxed_array<view_endpoint>> && !accepts_input<ruvia::model_map<ruvia::model_string_view>>);
+static_assert(!accepts_input<ruvia::model_boxed_array<const ruvia::model_string_view>>);
+static_assert(!ruvia::model_input_field<ruvia::model_map<const ruvia::model_boxed_array<const view_endpoint>>>);
+static_assert(ruvia::json_parsable<codec_node> && ruvia::json_parsable<dynamic_sequence_case>);
 RUVIA_MODEL(codec_root_nested, RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_REQUIRED_FIELD(values, ruvia::model_array<ruvia::model_string>));
 RUVIA_MODEL(codec_root_types, RUVIA_REQUIRED_FIELD(child, codec_root_nested), RUVIA_REQUIRED_FIELD(flag, bool));
 RUVIA_MODEL(codec_array_default, RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_OPTIONAL_FIELD(value, ruvia::model_string, RUVIA_DEFAULT(nested_default())));
@@ -241,6 +279,42 @@ void check_character_class_rule(std::string_view value, bool matches) {
 }
 
 }  // namespace
+
+TEST(Ruvia, model_string_view_borrows_sources_until_json_encoding) {
+    const std::string name = "香港 \"A\"\\B\n";
+    const std::string server(128, 's');
+    const std::string uuid = "00000000-0000-4000-8000-000000000001";
+    view_endpoint endpoint;
+    endpoint.set<"name">(name).set<"server">(std::string_view(server).substr(1)).set<"uuid">(uuid).set<"comment">("");
+    EXPECT_EQ(endpoint.get<"name">().data(), name.data());
+    EXPECT_EQ(endpoint.get<"server">().data(), server.data() + 1);
+    EXPECT_EQ(endpoint.get<"uuid">()->data(), uuid.data());
+    auto copy = endpoint.clone();
+    EXPECT_EQ(copy.get<"server">().data(), server.data() + 1);
+    copy.set_null<"uuid">();
+    const std::string expected = R"({"name":"香港 \"A\"\\B\n","server":")" + server.substr(1) + R"(","uuid":null})";
+    EXPECT_EQ(ruvia::to_json(copy), expected);
+    const ruvia::json_value indexed(copy);
+    EXPECT_EQ(indexed.view(), expected);
+    std::string response = "prefix:";
+    ruvia::append_json(response, copy);
+    EXPECT_EQ(response, "prefix:" + expected);
+    EXPECT_EQ(ruvia::to_json(ruvia::model_string_view(std::string_view("x\0y", 3))), R"("x\u0000y")");
+
+    ruvia::model_array<view_endpoint> entries;
+    entries.push_back(std::move(endpoint));
+    view_tree tree;
+    tree.ensure<"endpoints">().insert_or_assign("all", std::move(entries));
+    const auto wire = ruvia::to_json(view_variant(std::move(tree)));
+    const auto parsed = ruvia::json_value::parse(wire).value();
+    expect_ptr(parsed, "/endpoints/all/0/uuid", "\"" + uuid + "\"");
+
+    const ruvia::model_string owned(server);
+    ruvia::model_array<ruvia::model_string_view> aliases;
+    aliases.emplace_back(owned);
+    EXPECT_EQ(aliases[0].data(), owned.data());
+    EXPECT_EQ(ruvia::to_json(aliases), "[\"" + server + "\"]");
+}
 
 TEST(Ruvia, model_parse_expected_separates_owned_values_structure_rules_and_allocation_failures) {
     std::string input(R"("retained")");

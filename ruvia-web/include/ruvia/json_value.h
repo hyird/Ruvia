@@ -77,12 +77,8 @@ struct tagged_variant_traits<tagged_variant<discriminator, case_types...>> final
     using alternatives_type = type_list<typename case_types::type...>;
 };
 
-template <typename... ancestors>
-inline constexpr bool contains_borrowable_json<json_value, ancestors...> = true;
-template <typename... ancestors>
-inline constexpr bool contains_borrowable_json<json_object, ancestors...> = true;
-template <fixed_string tag, typename... cases, typename... ancestors>
-inline constexpr bool contains_borrowable_json<tagged_variant<tag, cases...>, ancestors...> = (contains_borrowable_json<typename cases::type, ancestors...> || ...);
+template <model_borrow kind, fixed_string tag, typename... cases, typename... ancestors>
+inline constexpr bool contains_model_borrow<kind, tagged_variant<tag, cases...>, ancestors...> = (contains_model_borrow<kind, std::remove_cvref_t<typename cases::type>, ancestors...> || ...);
 
 template <typename t_type>
 inline constexpr bool is_schema_json_leaf = is_model<t_type> || is_ruvia_enum<t_type> || is_tagged_variant<t_type>;
@@ -120,8 +116,6 @@ concept json_object_model = ruvia_tagged_variant<t_type> || ruvia_model<t_type>;
 
 namespace detail {
 
-namespace model {
-
 template <typename t_type, bytes_encoding bin_encoding = bytes_encoding::base64>
 [[nodiscard]] constexpr std::string_view expected_type_name() noexcept {
     using value_type = std::remove_cvref_t<t_type>;
@@ -133,7 +127,7 @@ template <typename t_type, bytes_encoding bin_encoding = bytes_encoding::base64>
         } else {
             return "must be a padded base64 string";
         }
-    } else if constexpr (detail::is_ruvia_string<value_type>) {
+    } else if constexpr (detail::is_model_text<value_type>) {
         return "must be a string";
     } else if constexpr (detail::is_ruvia_uuid<value_type>) {
         return "must be a UUID string";
@@ -160,8 +154,6 @@ template <typename t_type, bytes_encoding bin_encoding = bytes_encoding::base64>
     }
 }
 
-}  // namespace model
-
 enum class json_text_charge : std::uint8_t {
     once,
     twice,
@@ -184,7 +176,7 @@ public:
 
     class path_scope final {
     public:
-        path_scope(json_parse_budget& budget, const model::model_path& path) noexcept :
+        path_scope(json_parse_budget& budget, const model_path& path) noexcept :
             budget_(budget),
             previous_(std::exchange(budget.path_, &path)) {}
         path_scope(const path_scope&) = delete;
@@ -195,10 +187,10 @@ public:
 
     private:
         json_parse_budget& budget_;
-        const model::model_path* previous_;
+        const model_path* previous_;
     };
 
-    [[nodiscard]] const model::model_path& path() const noexcept {
+    [[nodiscard]] const model_path& path() const noexcept {
         return *path_;
     }
 
@@ -211,7 +203,7 @@ public:
     }
 
     void restore_issues(std::size_t count, bool prev_has_recorded_issues) noexcept;
-    void add_issue(const model::model_path& target, std::string_view code, std::string_view message);
+    void add_issue(const model_path& target, std::string_view code, std::string_view message);
 
     void set_ignore_top_level_unknown(unknown_field_filter_type predicate) noexcept {
         ignore_top_level_unknown_ = predicate;
@@ -301,8 +293,8 @@ private:
     bool has_recorded_issues_{false};
     unknown_field_filter_type ignore_top_level_unknown_{nullptr};
     std::vector<validation_issue>* issues_;
-    model::model_path root_path_;
-    const model::model_path* path_{&root_path_};
+    model_path root_path_;
+    const model_path* path_{&root_path_};
 };
 
 // Charge vector storage before it grows, including unused capacity, without
@@ -651,7 +643,7 @@ void append_json_scalar(output_type& output, const value_type& value) {
         } else {
             append_json_string(output, require_enum_name(value));
         }
-    } else if constexpr (is_ruvia_string<t_type>) {
+    } else if constexpr (is_model_text<t_type>) {
         if constexpr (indexing) {
             output.append_string_value(value.view());
         } else {
@@ -781,7 +773,7 @@ public:
     template <typename visitor_type>
     bool for_each_field(visitor_type&&) const&& = delete;
 
-    template <model_field_type t_type>
+    template <model_input_field t_type>
     [[nodiscard]] json_field_lookup<t_type> get(std::string_view field) const& {
         if constexpr (!object_only) {
             if (storage_.kind(json_node_kind::null) != json_node_kind::object) {
@@ -790,7 +782,7 @@ public:
         }
         return lookup_indexed_json_field<t_type>(storage_, field);
     }
-    template <model_field_type t_type>
+    template <model_input_field t_type>
     json_field_lookup<t_type> get(std::string_view) const&& = delete;
 
     [[nodiscard]] friend bool operator==(const derived_type& left, const derived_type& right) noexcept {
@@ -874,9 +866,9 @@ public:
         return kind() == kind_type::null;
     }
 
-    template <model_field_type t_type>
+    template <model_input_field t_type>
     [[nodiscard]] std::optional<t_type> get() const&;
-    template <model_field_type t_type>
+    template <model_input_field t_type>
     std::optional<t_type> get() const&& = delete;
 
     template <typename visitor_type>
@@ -1154,7 +1146,7 @@ template <typename collection_type, bytes_encoding bin_encoding, typename input_
             if (charge_per_item && !budget.consume_collection_items<collection_type>()) {
                 return false;
             }
-            const model::model_path path(budget.path(), key);
+            const model_path path(budget.path(), key);
             const json_parse_budget::path_scope scope(budget, path);
             const auto position = model_collection_parse_access<collection_type>::prepare_map_key(value, key);
             if (position.index_ != value.size()) {
@@ -1170,7 +1162,7 @@ template <typename collection_type, bytes_encoding bin_encoding, typename input_
             auto element = parse_json_value<mapped_type>(child, depth + 1, budget, &inner_issue);
             if (!element) {
                 any_issue = true;
-                return recover_invalid_json_element(child, depth + 1, budget, checkpoint, inner_issue, model::expected_type_name<mapped_type>());
+                return recover_invalid_json_element(child, depth + 1, budget, checkpoint, inner_issue, expected_type_name<mapped_type>());
             }
             any_issue = any_issue || inner_issue;
             if (!budget.consume_owned_text(key.size())) {
@@ -1189,14 +1181,14 @@ template <typename collection_type, bytes_encoding bin_encoding, typename input_
             if (charge_per_item && !budget.consume_collection_items<collection_type>()) {
                 return false;
             }
-            const model::model_path path(budget.path(), index++);
+            const model_path path(budget.path(), index++);
             const json_parse_budget::path_scope scope(budget, path);
             const auto checkpoint = budget.element_checkpoint();
             bool inner_issue = false;
             auto element = parse_json_value<element_type, bin_encoding>(child, depth + 1, budget, &inner_issue);
             if (!element) {
                 any_issue = true;
-                return recover_invalid_json_element(child, depth + 1, budget, checkpoint, inner_issue, model::expected_type_name<element_type, bin_encoding>());
+                return recover_invalid_json_element(child, depth + 1, budget, checkpoint, inner_issue, expected_type_name<element_type, bin_encoding>());
             }
             any_issue = any_issue || inner_issue;
             model_collection_parse_access<collection_type>::emplace_parsed(value, std::move(*element));
@@ -1428,7 +1420,7 @@ template <typename t_type>
 
 }  // namespace detail
 
-template <model_field_type t_type>
+template <model_input_field t_type>
 [[nodiscard]] inline std::optional<t_type> json_value::get() const& {
     if constexpr (detail::is_ruvia_json_value<t_type>) {
         return clone();

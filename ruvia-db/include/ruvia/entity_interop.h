@@ -164,6 +164,7 @@ template <any_entity entity_type>
 }
 
 template <ruvia_model model_type, any_entity entity_type>
+    requires model_input_field<model_type>
 [[nodiscard]] model_type from_entity(const entity_type& source);
 
 namespace detail {
@@ -245,12 +246,14 @@ template <typename field_type, typename source_type>
 
 }  // namespace detail
 
-// Two-phase transactional patch from a RUVIA_MODEL onto an entity:
+// Two-phase transactional patch from an input RUVIA_MODEL (satisfying model_input_field,
+// i.e. without output-only model_string_view fields) onto an entity:
 // - Missing model fields leave the entity column untouched.
 // - Explicit `null` model fields call `set_null()` (or throw std::invalid_argument if non-nullable).
 // - Present values convert and assign onto matching writable entity columns.
 // On any exception, `target` remains completely unchanged.
 template <writable_entity entity_type, ruvia_model model_type>
+    requires model_input_field<model_type>
 void apply_model_patch(entity_type& target, const model_type& patch) {
     using columns_type = typename entity_type::columns_type;
     using staged_storage_type = typename detail::entity_storage_from_tuple<columns_type>::type;
@@ -300,6 +303,7 @@ void apply_model_patch(entity_type& target, const model_type& patch) {
 // Maps set columns (and loaded relations on db_entity) of `source` into a RUVIA_MODEL.
 // Unset columns/unloaded relations leave the corresponding model fields unset.
 template <ruvia_model model_type, any_entity entity_type>
+    requires model_input_field<model_type>
 [[nodiscard]] model_type from_entity(const entity_type& source) {
     model_type result{};
     visit_model_fields(result, [&](const auto& descriptor, auto& slot) {

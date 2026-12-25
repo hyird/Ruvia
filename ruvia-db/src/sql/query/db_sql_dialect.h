@@ -8,7 +8,7 @@
 
 #include "ruvia/db_query.h"
 #include "ruvia/db_result.h"
-#include "ruvia/db_sql_literal.h"
+#include "ruvia/detail/db_sql_literal.h"
 
 namespace ruvia::detail {
 

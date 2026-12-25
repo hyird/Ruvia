@@ -17,7 +17,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/db_query.h"
 #include "ruvia/db_result.h"
-#include "ruvia/db_sql_literal.h"
+#include "ruvia/detail/db_sql_literal.h"
 #include "sql/query/db_compiled_plan.h"
 #include "sql/query/db_query_storage.h"
 #include "sql/query/db_query_writer.h"

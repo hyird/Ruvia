@@ -16,7 +16,7 @@
 #include "ruvia/db_command_set.h"
 #include "ruvia/db_config.h"
 #include "ruvia/db_result.h"
-#include "ruvia/db_sql_literal.h"
+#include "ruvia/detail/db_sql_literal.h"
 #include "ruvia/fixed_string.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"

@@ -111,7 +111,7 @@ struct model_validation_access;
 
 }  // namespace ruvia::detail
 
-namespace ruvia::detail::model {
+namespace ruvia::detail {
 
 enum class pattern_atom_kind : unsigned char {
     literal,
@@ -413,7 +413,7 @@ template <typename t_type>
 }
 
 template <typename t_type>
-[[nodiscard]] std::string_view model_string(const t_type& value) noexcept {
+[[nodiscard]] std::string_view model_text_view(const t_type& value) noexcept {
     if constexpr (requires { value.view(); }) {
         return value.view();
     } else {
@@ -421,9 +421,9 @@ template <typename t_type>
     }
 }
 
-// Text accepted by the standalone text rules: ruvia::model_string fields or any value viewable as std::string_view.
+// Text accepted by the standalone text rules: ruvia::model_string / ruvia::model_string_view fields or any value viewable as std::string_view.
 template <typename t_type>
-inline constexpr bool is_rule_text = detail::is_ruvia_string<t_type> || std::is_convertible_v<const std::remove_cvref_t<t_type>&, std::string_view>;
+inline constexpr bool is_rule_text = detail::is_model_text<t_type> || std::is_convertible_v<const std::remove_cvref_t<t_type>&, std::string_view>;
 
 // D4: min_rule / max_rule apply to numbers, bytes, arrays, and maps.
 // Strings use explicit min_bytes_rule / max_bytes_rule or min_chars_rule / max_chars_rule.
@@ -450,7 +450,7 @@ template <auto bound_type>
 
 template <auto bound_type, typename value_type, typename compare_type>
 [[nodiscard]] bool beyond_model_bound(const value_type& value, compare_type beyond) {
-    static_assert(!detail::is_ruvia_string<value_type>, "min_rule/max_rule (RUVIA_MIN/RUVIA_MAX) do not accept ruvia::model_string; use min_bytes_rule/max_bytes_rule or min_chars_rule/max_chars_rule");
+    static_assert(!detail::is_model_text<value_type>, "min_rule/max_rule (RUVIA_MIN/RUVIA_MAX) do not accept ruvia::model_string or ruvia::model_string_view; use min_bytes_rule/max_bytes_rule or min_chars_rule/max_chars_rule");
     if constexpr (model_has_container_size_rule<value_type>()) {
         static_assert(valid_model_size_bound<bound_type>(), "container size rules require a nonnegative integral bound representable as size_t");
         return beyond(model_size(value), bound_type);
@@ -510,7 +510,7 @@ concept optional_like_validation_input = requires(const t_type& value) {
     *value;
 };
 
-}  // namespace ruvia::detail::model
+}  // namespace ruvia::detail
 
 namespace ruvia {
 
@@ -519,17 +519,17 @@ namespace ruvia {
 [[nodiscard]] bool is_email_like(std::string_view value) noexcept;
 
 // Whole-string match against a pattern compiled and validated at compile time. Backtracking is
-// bounded by detail::model::max_pattern_match_steps; exhausting the budget reports no match.
+// bounded by detail::max_pattern_match_steps; exhausting the budget reports no match.
 template <fixed_string pattern>
 [[nodiscard]] bool matches_pattern(std::string_view value) noexcept {
-    constexpr const auto& plan = detail::model::compiled_pattern_plan<pattern>::value;
-    return detail::model::match_pattern_atoms(std::span<const detail::model::pattern_atom>(plan.atoms_.data(), plan.count_), value);
+    constexpr const auto& plan = detail::compiled_pattern_plan<pattern>::value;
+    return detail::match_pattern_atoms(std::span<const detail::pattern_atom>(plan.atoms_.data(), plan.count_), value);
 }
 
 template <typename... inner_rule_types>
 struct each_rule;
 
-namespace detail::model {
+namespace detail {
 
 template <typename rule_type>
 inline constexpr bool is_each_rule = false;
@@ -537,7 +537,7 @@ inline constexpr bool is_each_rule = false;
 template <typename... inner_rule_types>
 inline constexpr bool is_each_rule<each_rule<inner_rule_types...>> = true;
 
-}  // namespace detail::model
+}  // namespace detail
 
 // A leaf rule is a stateless type with static `code`, `message`, and `accepts(value)`;
 // `each_rule` applies leaf or nested rules to every container element.
@@ -554,7 +554,7 @@ struct min_rule final {
 
     template <typename value_type>
     [[nodiscard]] static bool accepts(const value_type& value) {
-        return !detail::model::beyond_model_bound<bound>(value, [](const auto& left, const auto& right) {
+        return !detail::beyond_model_bound<bound>(value, [](const auto& left, const auto& right) {
             return detail::validation_less(left, right);
         });
     }
@@ -567,7 +567,7 @@ struct max_rule final {
 
     template <typename value_type>
     [[nodiscard]] static bool accepts(const value_type& value) {
-        return !detail::model::beyond_model_bound<bound>(value, [](const auto& left, const auto& right) {
+        return !detail::beyond_model_bound<bound>(value, [](const auto& left, const auto& right) {
             return detail::validation_greater(left, right);
         });
     }
@@ -580,7 +580,7 @@ struct gt_rule final {
 
     template <typename value_type>
     [[nodiscard]] static bool accepts(const value_type& value) {
-        return !detail::model::beyond_strict_number_bound<bound>(value, [](const auto& left, const auto& right) {
+        return !detail::beyond_strict_number_bound<bound>(value, [](const auto& left, const auto& right) {
             return detail::validation_less_equal(left, right);
         });
     }
@@ -593,7 +593,7 @@ struct lt_rule final {
 
     template <typename value_type>
     [[nodiscard]] static bool accepts(const value_type& value) {
-        return !detail::model::beyond_strict_number_bound<bound>(value, [](const auto& left, const auto& right) {
+        return !detail::beyond_strict_number_bound<bound>(value, [](const auto& left, const auto& right) {
             return detail::validation_greater_equal(left, right);
         });
     }
@@ -606,11 +606,11 @@ struct min_bytes_rule final {
 
     template <typename value_type>
     [[nodiscard]] static bool accepts(const value_type& value) {
-        static_assert(detail::model::is_rule_text<value_type> || detail::is_ruvia_bytes<value_type>, "min_bytes_rule (RUVIA_MIN_BYTES) requires text or ruvia::model_bytes");
+        static_assert(detail::is_rule_text<value_type> || detail::is_ruvia_bytes<value_type>, "min_bytes_rule (RUVIA_MIN_BYTES) requires text or ruvia::model_bytes");
         if constexpr (detail::is_ruvia_bytes<value_type>) {
             return value.size() >= bound;
         } else {
-            return detail::model::model_string(value).size() >= bound;
+            return detail::model_text_view(value).size() >= bound;
         }
     }
 };
@@ -622,11 +622,11 @@ struct max_bytes_rule final {
 
     template <typename value_type>
     [[nodiscard]] static bool accepts(const value_type& value) {
-        static_assert(detail::model::is_rule_text<value_type> || detail::is_ruvia_bytes<value_type>, "max_bytes_rule (RUVIA_MAX_BYTES) requires text or ruvia::model_bytes");
+        static_assert(detail::is_rule_text<value_type> || detail::is_ruvia_bytes<value_type>, "max_bytes_rule (RUVIA_MAX_BYTES) requires text or ruvia::model_bytes");
         if constexpr (detail::is_ruvia_bytes<value_type>) {
             return value.size() <= bound;
         } else {
-            return detail::model::model_string(value).size() <= bound;
+            return detail::model_text_view(value).size() <= bound;
         }
     }
 };
@@ -638,8 +638,8 @@ struct min_chars_rule final {
 
     template <typename value_type>
     [[nodiscard]] static bool accepts(const value_type& value) {
-        static_assert(detail::model::is_rule_text<value_type>, "min_chars_rule (RUVIA_MIN_CHARS) requires text");
-        return utf8_codepoint_count(detail::model::model_string(value)) >= bound;
+        static_assert(detail::is_rule_text<value_type>, "min_chars_rule (RUVIA_MIN_CHARS) requires text");
+        return utf8_codepoint_count(detail::model_text_view(value)) >= bound;
     }
 };
 
@@ -650,8 +650,8 @@ struct max_chars_rule final {
 
     template <typename value_type>
     [[nodiscard]] static bool accepts(const value_type& value) {
-        static_assert(detail::model::is_rule_text<value_type>, "max_chars_rule (RUVIA_MAX_CHARS) requires text");
-        return utf8_codepoint_count(detail::model::model_string(value)) <= bound;
+        static_assert(detail::is_rule_text<value_type>, "max_chars_rule (RUVIA_MAX_CHARS) requires text");
+        return utf8_codepoint_count(detail::model_text_view(value)) <= bound;
     }
 };
 
@@ -662,8 +662,8 @@ struct not_empty_rule final {
 
     template <typename value_type>
     [[nodiscard]] static bool accepts(const value_type& value) {
-        if constexpr (detail::model::is_rule_text<value_type>) {
-            return !detail::model::model_string(value).empty();
+        if constexpr (detail::is_rule_text<value_type>) {
+            return !detail::model_text_view(value).empty();
         } else {
             static_assert(detail::is_ruvia_bytes<value_type> || detail::is_ruvia_array<value_type> || detail::is_ruvia_boxed_array<value_type> || detail::is_ruvia_map<value_type>, "not_empty_rule (RUVIA_NOT_EMPTY) requires text, bytes, array, or map");
             return !value.empty();
@@ -678,8 +678,8 @@ struct uuid_rule final {
 
     template <typename value_type>
     [[nodiscard]] static bool accepts(const value_type& value) {
-        static_assert(detail::model::is_rule_text<value_type>, "uuid_rule (RUVIA_UUID) requires text (or use ruvia::uuid as the field type)");
-        return uuid::try_parse(detail::model::model_string(value)).has_value();
+        static_assert(detail::is_rule_text<value_type>, "uuid_rule (RUVIA_UUID) requires text (or use ruvia::uuid as the field type)");
+        return uuid::try_parse(detail::model_text_view(value)).has_value();
     }
 };
 
@@ -690,7 +690,7 @@ struct one_of_rule final {
 
     template <typename value_type>
     [[nodiscard]] static bool accepts(const value_type& value) {
-        const auto actual = detail::model::model_string(value);
+        const auto actual = detail::model_text_view(value);
         return ((actual == values.view()) || ...);
     }
 };
@@ -702,14 +702,14 @@ struct email_rule final {
 
     template <typename value_type>
     [[nodiscard]] static bool accepts(const value_type& value) {
-        return is_email_like(detail::model::model_string(value));
+        return is_email_like(detail::model_text_view(value));
     }
 };
 
 template <fixed_string pattern, fixed_string error_message>
 struct pattern_rule final {
 private:
-    static_assert(detail::model::compiled_pattern_plan<pattern>::value.valid_, "pattern_rule (RUVIA_PATTERN) requires a valid pattern");
+    static_assert(detail::compiled_pattern_plan<pattern>::value.valid_, "pattern_rule (RUVIA_PATTERN) requires a valid pattern");
 
 public:
     static constexpr std::string_view code = "pattern";
@@ -717,7 +717,7 @@ public:
 
     template <typename value_type>
     [[nodiscard]] static bool accepts(const value_type& value) {
-        return matches_pattern<pattern>(detail::model::model_string(value));
+        return matches_pattern<pattern>(detail::model_text_view(value));
     }
 };
 
@@ -742,11 +742,11 @@ struct each_rule final {
         auto element_accepted = [](const auto& element, const auto&) {
             return (inner_rule_types::accepts(element) && ... && true);
         };
-        return detail::model::visit_rule_elements(value, element_accepted);
+        return detail::visit_rule_elements(value, element_accepted);
     }
 };
 
-namespace detail::model {
+namespace detail {
 
 // Single application path shared by field descriptors and validator::check.
 #if defined(_MSC_VER)
@@ -794,7 +794,7 @@ public:
 
 struct model_issue_sink_access;
 
-}  // namespace detail::model
+}  // namespace detail
 
 class validator;
 
@@ -822,7 +822,7 @@ public:
 
     template <typename value_or_optional_type, typename min_type, typename max_type>
     model_issue_sink& range(const value_or_optional_type& value, std::string_view field, min_type min_value, max_type max_value, std::string_view message = "is out of range") & RUVIA_LIFETIMEBOUND {
-        if constexpr (detail::model::optional_like_validation_input<value_or_optional_type>) {
+        if constexpr (detail::optional_like_validation_input<value_or_optional_type>) {
             if (value) {
                 check_range_value(*value, field, min_value, max_value, message);
             }
@@ -834,7 +834,7 @@ public:
 
     template <typename value_or_optional_type>
     model_issue_sink& one_of(const value_or_optional_type& value, std::string_view field, std::initializer_list<std::string_view> allowed, std::string_view message = "is not allowed") & RUVIA_LIFETIMEBOUND {
-        if constexpr (detail::model::optional_like_validation_input<value_or_optional_type>) {
+        if constexpr (detail::optional_like_validation_input<value_or_optional_type>) {
             if (value) {
                 check_one_of_value(*value, field, allowed, message);
             }
@@ -846,14 +846,14 @@ public:
 
     template <typename value_or_optional_type, validation_rule... rule_types>
     model_issue_sink& check(const value_or_optional_type& value, std::string_view field, rule_types...) & RUVIA_LIFETIMEBOUND {
-        if constexpr (detail::model::optional_like_validation_input<value_or_optional_type>) {
+        if constexpr (detail::optional_like_validation_input<value_or_optional_type>) {
             if (value) {
-                const detail::model::model_path path(prefix_, field);
-                (detail::model::apply_validation_rule(*value, path, *this, rule_types{}), ...);
+                const detail::model_path path(prefix_, field);
+                (detail::apply_validation_rule(*value, path, *this, rule_types{}), ...);
             }
         } else {
-            const detail::model::model_path path(prefix_, field);
-            (detail::model::apply_validation_rule(value, path, *this, rule_types{}), ...);
+            const detail::model_path path(prefix_, field);
+            (detail::apply_validation_rule(value, path, *this, rule_types{}), ...);
         }
         return *this;
     }
@@ -861,16 +861,16 @@ public:
 private:
     friend class validator;
     friend struct detail::model_validation_access;
-    friend struct detail::model::model_issue_sink_access;
+    friend struct detail::model_issue_sink_access;
     template <typename v_type, typename s_type, validation_rule r_type>
-        requires(!detail::model::is_each_rule<r_type>)
-    friend void detail::model::apply_validation_rule(const v_type&, const detail::model::model_path&, s_type&, r_type);
+        requires(!detail::is_each_rule<r_type>)
+    friend void detail::apply_validation_rule(const v_type&, const detail::model_path&, s_type&, r_type);
     template <typename v_type, typename s_type, typename... inner_types>
-    friend void detail::model::apply_validation_rule(const v_type&, const detail::model::model_path&, s_type&, each_rule<inner_types...>);
+    friend void detail::apply_validation_rule(const v_type&, const detail::model_path&, s_type&, each_rule<inner_types...>);
 
-    static constexpr detail::model::model_path root_path_{};
+    static constexpr detail::model_path root_path_{};
 
-    model_issue_sink(validator* out, bool* valid_flag, const detail::model::model_path& prefix) noexcept :
+    model_issue_sink(validator* out, bool* valid_flag, const detail::model_path& prefix) noexcept :
         validator_(out),
         valid_flag_(valid_flag),
         prefix_(prefix) {}
@@ -886,7 +886,7 @@ private:
 
     template <typename actual_type>
     void check_one_of_value(const actual_type& actual_value, std::string_view field, std::initializer_list<std::string_view> allowed, std::string_view message) {
-        const auto actual = detail::model::model_string(actual_value);
+        const auto actual = detail::model_text_view(actual_value);
         for (const auto option : allowed) {
             if (actual == option) {
                 return;
@@ -895,11 +895,11 @@ private:
         add(field, "one_of", message);
     }
 
-    void add_at_path(const detail::model::model_path& path, std::string_view code, std::string_view message);
+    void add_at_path(const detail::model_path& path, std::string_view code, std::string_view message);
 
     validator* validator_{nullptr};
     bool* valid_flag_{nullptr};
-    const detail::model::model_path& prefix_;
+    const detail::model_path& prefix_;
     std::optional<std::string> path_{};
 };
 
@@ -965,7 +965,7 @@ private:
     issue_list_type issues_;
 };
 
-namespace detail::model {
+namespace detail {
 
 struct model_issue_sink_access final {
     [[nodiscard]] static ::ruvia::model_issue_sink boolean_sink(bool& valid_flag, const model_path& prefix) noexcept {
@@ -977,7 +977,7 @@ struct model_issue_sink_access final {
     }
 };
 
-}  // namespace detail::model
+}  // namespace detail
 
 }  // namespace ruvia
 

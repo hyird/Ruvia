@@ -9,8 +9,8 @@
 #include <string_view>
 
 #include "ruvia/binary_text_encoding.h"
-#include "ruvia/db_sql_literal.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/detail/db_sql_literal.h"
 #include "ruvia/model_scalars.h"
 #include "ruvia/utf8.h"
 

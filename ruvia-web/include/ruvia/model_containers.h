@@ -36,12 +36,12 @@ struct model_value_factory;
 [[nodiscard]] std::uint64_t hash_map_key(std::string_view key) noexcept;
 [[nodiscard]] std::size_t model_map_bucket_size(std::size_t needed_entries);
 
-template <typename value_type, typename... ancestors>
-inline constexpr bool contains_borrowable_json<model_array<value_type>, ancestors...> = contains_borrowable_json<value_type, ancestors...>;
-template <typename value_type, typename... ancestors>
-inline constexpr bool contains_borrowable_json<model_boxed_array<value_type>, ancestors...> = contains_borrowable_json<value_type, ancestors...>;
-template <typename value_type, typename... ancestors>
-inline constexpr bool contains_borrowable_json<model_map<value_type>, ancestors...> = contains_borrowable_json<value_type, ancestors...>;
+template <model_borrow kind, typename value_type, typename... ancestors>
+inline constexpr bool contains_model_borrow<kind, model_array<value_type>, ancestors...> = contains_model_borrow<kind, std::remove_cvref_t<value_type>, ancestors...>;
+template <model_borrow kind, typename value_type, typename... ancestors>
+inline constexpr bool contains_model_borrow<kind, model_boxed_array<value_type>, ancestors...> = contains_model_borrow<kind, std::remove_cvref_t<value_type>, ancestors...>;
+template <model_borrow kind, typename value_type, typename... ancestors>
+inline constexpr bool contains_model_borrow<kind, model_map<value_type>, ancestors...> = contains_model_borrow<kind, std::remove_cvref_t<value_type>, ancestors...>;
 
 template <typename value_type>
 inline constexpr bool model_field_value<model_array<value_type>> = model_field_value<std::remove_cvref_t<value_type>>;
@@ -317,6 +317,7 @@ public:
     }
 
     template <typename... args_type>
+        requires(!std::same_as<t_type, model_string_view> || std::constructible_from<t_type, args_type&&...>)
     reference emplace_back(args_type&&... args) & RUVIA_LIFETIMEBOUND {
         auto prepared = detail::prepare_model_element<t_type>(*this, std::forward<args_type>(args)...);
         if (this->size() == capacity()) {
@@ -532,6 +533,7 @@ public:
     }
 
     template <typename... args_type>
+        requires(!std::same_as<t_type, model_string_view> || std::constructible_from<t_type, args_type&&...>)
     t_type& emplace_back(args_type&&... args) & RUVIA_LIFETIMEBOUND {
         return emplace_parsed(detail::prepare_model_element<t_type>(*this, std::forward<args_type>(args)...));
     }
@@ -850,6 +852,7 @@ public:
     const v_type& at(std::string_view) const&& = delete;
 
     template <typename... args_type>
+        requires(!std::same_as<v_type, model_string_view> || std::constructible_from<v_type, args_type&&...>)
     v_type& insert_or_assign(std::string_view key, args_type&&... args) & RUVIA_LIFETIMEBOUND {
         const auto position = locate_key(key);
         if (position.index_ < entries_.size()) {

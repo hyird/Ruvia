@@ -49,7 +49,7 @@ void json_parse_budget::restore_issues(std::size_t count, bool prev_has_recorded
     has_recorded_issues_ = prev_has_recorded_issues;
 }
 
-void json_parse_budget::add_issue(const model::model_path& target, std::string_view code, std::string_view message) {
+void json_parse_budget::add_issue(const model_path& target, std::string_view code, std::string_view message) {
     has_recorded_issues_ = true;
     if (issues_ != nullptr) {
         issues_->push_back(target.make_issue(code, message));
@@ -63,7 +63,7 @@ void json_parse_budget::record_unknown_field(std::size_t depth, std::string_view
     if (depth == 0 && ignore_top_level_unknown_ != nullptr && ignore_top_level_unknown_(key)) {
         return;
     }
-    add_issue(model::model_path(path(), key), "unknown_field", "is not declared");
+    add_issue(model_path(path(), key), "unknown_field", "is not declared");
 }
 
 bool json_parse_budget::consume_bytes(std::size_t bytes_value) noexcept {

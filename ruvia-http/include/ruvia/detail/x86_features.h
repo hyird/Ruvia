@@ -1,12 +1,13 @@
 #pragma once
 
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && (defined(__x86_64__) || defined(_M_X64))
 #include <intrin.h>
 #endif
 
 namespace ruvia::detail {
 
 [[nodiscard]] inline bool has_avx2() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
 #if defined(_MSC_VER)
     static const bool supported = [] {
         int regs[4];
@@ -26,6 +27,9 @@ namespace ruvia::detail {
     return supported;
 #else
     return __builtin_cpu_supports("avx2");
+#endif
+#else
+    return false;
 #endif
 }
 

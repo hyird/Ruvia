@@ -161,8 +161,6 @@ template <json_serializable value_type>
 
 void validate_model_parse_options(const model_parse_options& options);
 
-namespace model {
-
 class model_path final {
 public:
     constexpr model_path() noexcept = default;
@@ -223,7 +221,6 @@ private:
     bool indexed_{false};
 };
 
-}  // namespace model
 }  // namespace detail
 
 }  // namespace ruvia

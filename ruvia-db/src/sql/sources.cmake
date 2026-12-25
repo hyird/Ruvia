@@ -56,7 +56,7 @@ ruvia_feature(DB FEATURE DATABASE PUBLIC
         include/ruvia/db_result.h
         include/ruvia/db_schema.h
         include/ruvia/db_session.h
-        include/ruvia/db_sql_literal.h
+        include/ruvia/detail/db_sql_literal.h
         include/ruvia/db_statement_runner.h
         include/ruvia/db_stream_result.h
         include/ruvia/db_transaction.h

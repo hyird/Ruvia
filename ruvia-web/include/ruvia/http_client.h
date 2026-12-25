@@ -579,7 +579,7 @@ private:
 // from the peer: response() remains consumable, while the failed upload is
 // reported independently and its connection is not reused.
 // A write()/finish() timeout or stop request in its operation_options aborts the
-// exchange with http_client_error (errc::timed_out / operation_canceled), since a partly sent
+// exchange and fails with http_client_failure (errc::timed_out / operation_canceled), since a partly sent
 // chunk cannot be withdrawn; an already-stopped token fails before queuing.
 class http_client_request_body_writer final {
 public:

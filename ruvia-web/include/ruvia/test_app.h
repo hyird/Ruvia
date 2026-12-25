@@ -15,6 +15,7 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/context.h"
+#include "ruvia/detail/route_registration.h"
 #include "ruvia/dispatch_configuration.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_client_types.h"
@@ -26,7 +27,6 @@
 #include "ruvia/middleware.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/rate_limiting.h"
-#include "ruvia/route_registration.h"
 #include "ruvia/validation_issue.h"
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_pool.h"

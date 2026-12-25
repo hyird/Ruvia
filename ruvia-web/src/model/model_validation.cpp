@@ -48,7 +48,7 @@ model_parse_error make_model_validation_error(bool structure_valid, std::vector<
 
 }  // namespace detail
 
-namespace detail::model {
+namespace detail {
 
 namespace {
 
@@ -147,7 +147,7 @@ void model_path::append_to_buffer(std::span<char> buffer, std::size_t& length) c
     }
 }
 
-}  // namespace detail::model
+}  // namespace detail
 
 bool is_email_like(std::string_view value) noexcept {
     const auto at = value.find('@');
@@ -168,12 +168,12 @@ bool is_email_like(std::string_view value) noexcept {
 }
 
 model_issue_sink& model_issue_sink::add(std::string_view field, std::string_view code, std::string_view message) & {
-    const detail::model::model_path target(prefix_, field);
+    const detail::model_path target(prefix_, field);
     add_at_path(target, code, message);
     return *this;
 }
 
-void model_issue_sink::add_at_path(const detail::model::model_path& path, std::string_view code, std::string_view message) {
+void model_issue_sink::add_at_path(const detail::model_path& path, std::string_view code, std::string_view message) {
     if (valid_flag_ != nullptr) {
         *valid_flag_ = false;
     }

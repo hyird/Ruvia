@@ -89,6 +89,7 @@ void validate_request_model_parse_options(const request_model_parse_options& opt
 }  // namespace detail
 
 template <validation_target target, typename body_type, unknown_field_policy unknown_fields = unknown_field_policy::ignore, validation_error_status error_status = http_status::bad_request>
+    requires model_input_field<body_type>
 class request_model_binder final {
 public:
     using ruvia_validation_body_type = body_type;
@@ -181,6 +182,7 @@ template <validation_target target>
 }  // namespace detail
 
 template <validation_target target, typename body_type, unknown_field_policy unknown_fields, validation_error_status error_status>
+    requires model_input_field<body_type>
 task<void> request_model_binder<target, body_type, unknown_fields, error_status>::invoke(context& c, next& next_value) {
     static_assert(error_status.status().is_error(), "validation_error_status must be a 4xx or 5xx HTTP status code");
     const request_model_parse_options parse_options{
@@ -211,30 +213,32 @@ task<void> request_model_binder<target, body_type, unknown_fields, error_status>
     }
 }
 
-template <typename t_type>
+template <json_parsable t_type>
 task<tl::expected<t_type, request_bind_error>> context::read_json(operation_options operation, request_model_parse_options parse_options) & {
-    static_assert(model_field_type<t_type>, "JSON body type must be a RUVIA_MODEL, tagged_variant, array, json_value, or json_object");
+    static_assert(model_input_field<t_type>, "JSON body type must be a readable model field without model_string_view");
     detail::validate_request_model_parse_options(parse_options);
     return operation_scope().attach(detail::read_request_model<validation_target::json, t_type>(*this, std::move(operation), parse_options));
 }
 
-template <typename t_type>
+template <json_parsable t_type>
+    requires requires { typename t_type::ruvia_model_schema_type; }
 task<tl::expected<t_type, request_bind_error>> context::read_form(operation_options operation, request_model_parse_options parse_options) & {
-    static_assert(ruvia_model<t_type>, "form body type must use RUVIA_MODEL");
+    static_assert(ruvia_model<t_type> && model_input_field<t_type>, "form body type must be a readable RUVIA_MODEL without model_string_view");
     detail::validate_request_model_parse_options(parse_options);
     return operation_scope().attach(detail::read_request_model<validation_target::form, t_type>(*this, std::move(operation), parse_options));
 }
 
-template <typename t_type>
+template <json_parsable t_type>
 task<tl::expected<std::optional<t_type>, request_bind_error>> context::read_json_if(operation_options operation, request_model_parse_options parse_options) & {
-    static_assert(model_field_type<t_type>, "JSON body type must be a RUVIA_MODEL, tagged_variant, array, json_value, or json_object");
+    static_assert(model_input_field<t_type>, "JSON body type must be a readable model field without model_string_view");
     detail::validate_request_model_parse_options(parse_options);
     return operation_scope().attach(detail::read_request_model<validation_target::json, t_type, std::optional<t_type>>(*this, std::move(operation), parse_options));
 }
 
-template <typename t_type>
+template <json_parsable t_type>
+    requires requires { typename t_type::ruvia_model_schema_type; }
 task<tl::expected<std::optional<t_type>, request_bind_error>> context::read_form_if(operation_options operation, request_model_parse_options parse_options) & {
-    static_assert(ruvia_model<t_type>, "form body type must use RUVIA_MODEL");
+    static_assert(ruvia_model<t_type> && model_input_field<t_type>, "form body type must be a readable RUVIA_MODEL without model_string_view");
     detail::validate_request_model_parse_options(parse_options);
     return operation_scope().attach(detail::read_request_model<validation_target::form, t_type, std::optional<t_type>>(*this, std::move(operation), parse_options));
 }

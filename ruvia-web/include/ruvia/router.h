@@ -16,6 +16,7 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/context.h"
+#include "ruvia/detail/route_registration.h"
 #include "ruvia/dispatch_configuration.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_response.h"
@@ -24,7 +25,6 @@
 #include "ruvia/middleware.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/route_handler.h"
-#include "ruvia/route_registration.h"
 #include "ruvia/task.h"
 #include "ruvia/websocket.h"
 #include "ruvia/worker_ref.h"

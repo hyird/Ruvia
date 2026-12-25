@@ -17,12 +17,12 @@
 #include <tl/expected.hpp>
 
 #include "ruvia/decimal_text.h"
+#include "ruvia/detail/model_wire_dispatch.h"
 #include "ruvia/http_header.h"
 #include "ruvia/json_codec.h"
 #include "ruvia/json_value.h"
 #include "ruvia/model_containers.h"
 #include "ruvia/model_schema.h"
-#include "ruvia/model_wire_dispatch.h"
 #include "ruvia/url_encoding.h"
 #include "ruvia/utf8.h"
 #include "ruvia/validation_issue.h"
@@ -224,8 +224,8 @@ private:
         if (!budget_.consume_bytes(sizeof(validation_issue) + key_bytes)) {
             return false;
         }
-        const model::model_path root;
-        const model::model_path path(root, key);
+        const model_path root;
+        const model_path path(root, key);
         issues_.push_back(path.make_issue("unknown_field", "is not declared"));
         return true;
     }
@@ -254,10 +254,10 @@ private:
                 slot.mark_present();
                 return true;
             }
-            const model::model_path root;
-            const model::model_path field_p(root, slot.wire_name());
-            const model::model_path item_p(field_p, elem_index);
-            issues_.push_back(item_p.make_issue("invalid_type", model::expected_type_name<elem_type>()));
+            const model_path root;
+            const model_path field_p(root, slot.wire_name());
+            const model_path item_p(field_p, elem_index);
+            issues_.push_back(item_p.make_issue("invalid_type", expected_type_name<elem_type>()));
         } else {
             const bool duplicate = slot.is_present();
             if constexpr (is_form_scalar_or_text<value_type>) {
@@ -275,7 +275,7 @@ private:
             if (!scalar_errors_) {
                 scalar_errors_.emplace();
             }
-            (*scalar_errors_)[slot_type::index] = duplicate ? model::parse_slot_state::duplicate : model::parse_slot_state::invalid_type;
+            (*scalar_errors_)[slot_type::index] = duplicate ? parse_slot_state::duplicate : parse_slot_state::invalid_type;
         }
         slot.mark_present_without_value();
         return true;
@@ -283,7 +283,7 @@ private:
 
     [[nodiscard]] bool bind(std::string_view key, std::string_view field_value, form_value_encoding encoding) {
         bool result = true;
-        const bool matched = model::visit_model_field_by_wire_name(value_, model::model_access::schema<model_type>(), key, result, [&](auto& slot) {
+        const bool matched = visit_model_field_by_wire_name(value_, model_access::schema<model_type>(), key, result, [&](auto& slot) {
             return bind_slot(slot, field_value, encoding);
         });
         return matched ? result : record_unknown(key);
@@ -309,18 +309,18 @@ private:
             visit_model_fields(value_, [&](const auto&, const auto& slot) {
                 using slot_type = std::remove_cvref_t<decltype(slot)>;
                 const auto state = (*scalar_errors_)[slot_type::index];
-                if (state == model::parse_slot_state::duplicate || state == model::parse_slot_state::invalid_type) {
-                    const model::model_path root;
-                    const model::model_path path(root, slot.wire_name());
-                    if (state == model::parse_slot_state::duplicate) {
+                if (state == parse_slot_state::duplicate || state == parse_slot_state::invalid_type) {
+                    const model_path root;
+                    const model_path path(root, slot.wire_name());
+                    if (state == parse_slot_state::duplicate) {
                         issues_.push_back(path.make_issue("duplicate", "is duplicated"));
                     } else {
-                        issues_.push_back(path.make_issue("invalid_type", model::expected_type_name<typename slot_type::value_type, slot_type::binary_encoding>()));
+                        issues_.push_back(path.make_issue("invalid_type", expected_type_name<typename slot_type::value_type, slot_type::binary_encoding>()));
                     }
                 }
             });
         }
-        if constexpr (model::model_access::has_default<model_type>()) {
+        if constexpr (model_access::has_default<model_type>()) {
             if (issues_.empty() && model_validation_access::structure_valid(value_)) {
                 visit_model_fields(value_, [](const auto&, auto& slot) {
                     slot.apply_default();
@@ -331,8 +331,8 @@ private:
     }
 
     form_parse_budget budget_;
-    model_type value_ = model::model_access::empty<model_type>();
-    std::optional<std::array<model::parse_slot_state, model::model_access::field_count<model_type>()>> scalar_errors_;
+    model_type value_ = model_access::empty<model_type>();
+    std::optional<std::array<parse_slot_state, model_access::field_count<model_type>()>> scalar_errors_;
     std::vector<validation_issue> issues_;
 };
 
@@ -341,6 +341,7 @@ private:
 namespace ruvia {
 
 template <ruvia_model t_type>
+    requires model_input_field<t_type>
 [[nodiscard]] tl::expected<t_type, model_parse_error> parse_form(std::string_view body, model_parse_options options = {}) {
     detail::validate_model_parse_options(options);
     return detail::form_model_parser<t_type>::parse(body, options);

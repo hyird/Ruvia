@@ -589,8 +589,8 @@ private:
 };
 
 // Extracts an http_client_failure if `error` holds an http_client_error (for
-// example thrown by http_tunnel or legacy throwing helpers); returns nullopt
-// for null or unrelated exception types.
+// example thrown by http_tunnel); returns nullopt for null or unrelated
+// exception types.
 [[nodiscard]] std::optional<http_client_failure> classify_http_client_exception(const std::exception_ptr& error) noexcept;
 
 struct http_client_stats final {

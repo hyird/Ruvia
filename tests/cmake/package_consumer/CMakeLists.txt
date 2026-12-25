@@ -67,7 +67,7 @@ expect_boundary(QUIC_TLS PACKAGES ngtcp2 TARGETS ngtcp2::ngtcp2_crypto_ossl ngtc
 expect_boundary(DATABASE HEADERS db_client db_executor db_query db_repository TYPES db_client db_query)
 expect_boundary(MARIADB PACKAGES unofficial-libmariadb TARGETS unofficial::libmariadb)
 expect_boundary(POSTGRESQL PACKAGES PostgreSQL TARGETS PostgreSQL::PostgreSQL
-    HEADERS db_pg_query db_pg_types db_pg_schema db_pg_repository TYPES pg_query)
+    HEADERS db_pg_listener db_pg_query db_pg_types db_pg_schema db_pg_repository TYPES pg_query)
 expect_boundary(REDIS PACKAGES hiredis TARGETS hiredis::hiredis
     HEADERS redis_config redis_entity redis_executor redis_repository redis_session redis_subscription redis_value TYPES redis_client)
 

@@ -11,12 +11,12 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/context.h"
+#include "ruvia/detail/route_registration.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_tunnel.h"
 #include "ruvia/middleware.h"
 #include "ruvia/route_handler.h"
-#include "ruvia/route_registration.h"
 #include "ruvia/task.h"
 #include "ruvia/websocket.h"
 

@@ -14,7 +14,7 @@
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
-#include "ruvia/db_sql_literal.h"
+#include "ruvia/detail/db_sql_literal.h"
 
 namespace ruvia::detail {
 namespace {

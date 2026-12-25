@@ -87,7 +87,6 @@ flowchart TB
 | [`"ruvia/entity_storage.h"`](../ruvia-db/include/ruvia/entity_storage.h) | 任一驱动 | 后端错误码、排序方向、`conversion_error`、`query_row_count`、`text_scalar`、实体值存储 `entity_value_storage` 与 CRTP 宿主 `entity_owner`、`entity_rows<T>`（包含 [`"ruvia/checked_integer.h"`](ruvia-http.md#api-checked-integer-h)；零 JSON / `model_schema` 依赖） | [3.1](#api-entity-storage-h) |
 | [`"ruvia/entity_interop.h"`](../ruvia-db/include/ruvia/entity_interop.h) | 任一驱动 | `any_entity` / `writable_entity` 概念、实体与行集 JSON 序列化（`append_json` / `to_json`）与 `RUVIA_MODEL` 双向互操作（`apply_model_patch` / `from_entity`） | [3.2](#api-entity-interop-h) |
 | [`"ruvia/db_result.h"`](../ruvia-db/include/ruvia/db_result.h) | `RUVIA_ENABLE_DATABASE` | 纯同步值/结果叶子头（零协程、零事件循环、零 `db_executor.h`）：`db_error_kind`、`db_error_info`、`db_error`、`db_value_type`、`db_value`、`db_parameter` / `db_parameter_pack`、`db_mapped_value`、`db_field` / `db_field_lookup`、`db_row`、`db_rows`、`db_exec_result` | [4.1](#api-db-executor-h) |
-| [`"ruvia/db_sql_literal.h"`](../ruvia-db/include/ruvia/db_sql_literal.h) | `RUVIA_ENABLE_DATABASE` | 纯编译期 SQL 词法跳读与占位符校验叶子头（`constexpr` 词法跳读与 `fixed_string` 占位符数/方言静态校验） | [4.1](#api-db-executor-h) |
 | [`"ruvia/db_command_set.h"`](../ruvia-db/include/ruvia/db_command_set.h) | `RUVIA_ENABLE_DATABASE` | `db_command_set`、`db_copyable_surface`：执行器、事务与选项视图的统一 SQL 命令面 | [4.1](#api-db-executor-h) |
 | [`"ruvia/db_executor.h"`](../ruvia-db/include/ruvia/db_executor.h) | `RUVIA_ENABLE_DATABASE` | `db_executor` / `db_cached_executor`：池化执行、查询结果缓存、流式查询、事务回调与重试 | [4.1](#api-db-executor-h) |
 | [`"ruvia/db_client.h"`](../ruvia-db/include/ruvia/db_client.h) | `RUVIA_ENABLE_DATABASE` | `db_client`：独立连接池与生命周期 | [4.1](#api-db-executor-h) |
@@ -485,6 +484,7 @@ ruvia::task<void> list_page(ruvia::db_executor db) {
 安装条件：启用任一 SQL 或 Redis 驱动（公开包含 [`"ruvia/entity_storage.h"`](#api-entity-storage-h)、[`"ruvia/json_codec.h"`](ruvia-web.md#api-json-codec-h)、[`"ruvia/json_value.h"`](ruvia-web.md#api-json-value-h) 与 [`"ruvia/model_schema.h"`](ruvia-web.md#api-model-schema-h)；未包含本头的纯实体/存储调用方不承担 JSON 与模型 Schema 模板解析开销）。
 
 - **统一 JSON 与模型互转**：`to_json` / `append_json` 直接序列化任意 SQL 实体、SQL 投影、Redis 实体及其 `entity_rows<E>`（含已预加载的关系树与原样校验输出的 JSON/JSONB 列），因此可直接传入 `c.json(entity)` / `c.json(rows)`；`apply_model_patch`（仅暂存补丁实际出现的列，不克隆未触碰列与已预加载关系）与 `from_entity` 提供与 [`RUVIA_MODEL`](ruvia-web.md#api-model-schema-h) 的两阶段事务补丁和结构化映射。
+- **借用查询结果**：`from_entity` 和 `apply_model_patch` 只接受满足 `model_input_field` 的模型。仅序列化时可以声明 `RUVIA_REQUIRED_FIELD(name, ruvia::model_string_view)`，用 `proxy.set<"name">(row.get<"name">())` 借用稳定的字符串列；在 `to_json(proxy)` 完成前不要修改、移动或释放行及其存储。
 
 | 符号 / 声明 | 说明 |
 | --- | --- |
@@ -510,7 +510,7 @@ ruvia::task<void> list_page(ruvia::db_executor db) {
 
 ### 4.1 SQL 执行 API —— 查询结果、编译期 SQL 校验、执行器、独占会话、事务、流水线与流式查询
 
-按使用点选择公开头：独立客户端用 [`db_client.h`](../ruvia-db/include/ruvia/db_client.h)，宿主集成用 [`db_installer.h`](../ruvia-db/include/ruvia/db_installer.h)，池化执行器用 [`db_executor.h`](../ruvia-db/include/ruvia/db_executor.h)。接收独占会话、事务、流水线或流式结果的函数可分别包含 [`db_session.h`](../ruvia-db/include/ruvia/db_session.h)、[`db_transaction.h`](../ruvia-db/include/ruvia/db_transaction.h)、[`db_pipeline.h`](../ruvia-db/include/ruvia/db_pipeline.h)、[`db_stream_result.h`](../ruvia-db/include/ruvia/db_stream_result.h)。结果与编译期 SQL 校验分别见 [`db_result.h`](../ruvia-db/include/ruvia/db_result.h)、[`db_sql_literal.h`](../ruvia-db/include/ruvia/db_sql_literal.h)。
+按使用点选择公开头：独立客户端用 [`db_client.h`](../ruvia-db/include/ruvia/db_client.h)，宿主集成用 [`db_installer.h`](../ruvia-db/include/ruvia/db_installer.h)，池化执行器用 [`db_executor.h`](../ruvia-db/include/ruvia/db_executor.h)。接收独占会话、事务、流水线或流式结果的函数可分别包含 [`db_session.h`](../ruvia-db/include/ruvia/db_session.h)、[`db_transaction.h`](../ruvia-db/include/ruvia/db_transaction.h)、[`db_pipeline.h`](../ruvia-db/include/ruvia/db_pipeline.h)、[`db_stream_result.h`](../ruvia-db/include/ruvia/db_stream_result.h)。查询结果类型见 [`db_result.h`](../ruvia-db/include/ruvia/db_result.h)。
 
 编译门槛：启用 `RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL` 中的任一个即定义 `RUVIA_ENABLE_DATABASE`。配置见 [`"ruvia/db_config.h"`](#api-db-config-h)，实现自定义缓存存储需单独包含 [`"ruvia/db_query_cache_store.h"`](#api-db-query-cache-store-h)。`db_query_result_cache`、`db_executor::query_result_cache()` 与 `db_client` 接受自定义 `db_query_cache_store` 的构造重载随 `RUVIA_ENABLE_DATABASE` 始终可用；`db_client` 直接借用 `redis_executor` 的缓存构造重载需 `RUVIA_ENABLE_REDIS`。
 

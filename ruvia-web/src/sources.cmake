@@ -113,14 +113,14 @@ ruvia_feature(WEB
         include/ruvia/model_rules.h
         include/ruvia/model_scalars.h
         include/ruvia/model_schema.h
-        include/ruvia/model_wire_dispatch.h
+        include/ruvia/detail/model_wire_dispatch.h
         include/ruvia/rate_limiting.h
         include/ruvia/request_exchange.h
         include/ruvia/request_state.h
         include/ruvia/request_stream.h
         include/ruvia/response_send.h
         include/ruvia/route_handler.h
-        include/ruvia/route_registration.h
+        include/ruvia/detail/route_registration.h
         include/ruvia/router.h
         include/ruvia/security_middleware.h
         include/ruvia/server_config.h

@@ -26,7 +26,7 @@
 #include "ruvia/utf8.h"
 
 // Model scalar value types shared by RUVIA_MODEL, SQL entities and Redis entities.
-// Pure Sans-I/O owning values: native C++ scalars (bool, int8_t..int64_t,
+// Owning values (except output-only model_string_view): native C++ scalars (bool, int8_t..int64_t,
 // uint8_t..uint64_t, float, double), ruvia::model_string, ruvia::model_bytes (std::byte),
 // ruvia::uuid (RFC 9562), ruvia::decimal, std::chrono time/date aliases, and RUVIA_ENUM.
 
@@ -196,6 +196,40 @@ template <typename value_type, typename... argument_types>
 }  // namespace ruvia::detail
 
 namespace ruvia {
+
+// Output only. Moving or cloning a model copies this view, never the referenced bytes.
+// The caller keeps the external storage stable until serialization completes.
+class model_string_view final {
+public:
+    constexpr model_string_view() noexcept = default;
+    constexpr explicit model_string_view(borrowed_text text) noexcept :
+        value_(text.view()) {}
+
+    template <typename source>
+        requires(std::same_as<std::remove_cvref_t<source>, model_string> && std::is_lvalue_reference_v<source&&>)
+    explicit model_string_view(source&& text) noexcept :
+        value_(text.view()) {}
+
+    [[nodiscard]] constexpr std::string_view view() const noexcept {
+        return value_;
+    }
+    [[nodiscard]] constexpr const char* data() const noexcept {
+        return value_.data();
+    }
+    [[nodiscard]] constexpr std::size_t size() const noexcept {
+        return value_.size();
+    }
+    [[nodiscard]] constexpr bool empty() const noexcept {
+        return value_.empty();
+    }
+    constexpr operator std::string_view() const noexcept {
+        return value_;
+    }
+    friend constexpr bool operator==(model_string_view, model_string_view) noexcept = default;
+
+private:
+    std::string_view value_;
+};
 
 class model_string final {
 public:
@@ -715,6 +749,9 @@ template <typename t_type>
 inline constexpr bool is_ruvia_string = std::is_same_v<std::remove_cvref_t<t_type>, model_string>;
 
 template <typename t_type>
+inline constexpr bool is_model_text = is_ruvia_string<t_type> || std::same_as<std::remove_cvref_t<t_type>, model_string_view>;
+
+template <typename t_type>
 inline constexpr bool is_ruvia_bytes = std::is_same_v<std::remove_cvref_t<t_type>, model_bytes>;
 
 template <typename t_type>
@@ -726,7 +763,7 @@ inline constexpr bool is_ruvia_decimal = std::is_same_v<std::remove_cvref_t<t_ty
 // Leaf types whose move-assignment cannot throw (excludes dynamic JSON types
 // that may retain borrowed text on replacement).
 template <typename t_type>
-inline constexpr bool nothrow_model_move_leaf = std::is_scalar_v<t_type> || std::same_as<t_type, model_string> || std::same_as<t_type, model_bytes> ||
+inline constexpr bool nothrow_model_move_leaf = std::is_scalar_v<t_type> || is_model_text<t_type> || std::same_as<t_type, model_bytes> ||
     std::same_as<t_type, uuid> || std::same_as<t_type, decimal> || is_chrono_timestamp<t_type> || is_civil_date<t_type>;
 
 // Moving a leaf cannot move a containing model. Its address can still be
@@ -734,10 +771,18 @@ inline constexpr bool nothrow_model_move_leaf = std::is_scalar_v<t_type> || std:
 template <typename t_type>
 inline constexpr bool model_move_leaf = nothrow_model_move_leaf<t_type>;
 
-// Specialized by model_containers.h, json_value.h and model_schema.h for types
-// that can hold borrowed dynamic JSON tokens.
-template <typename value_type, typename... ancestors>
-inline constexpr bool contains_borrowable_json = false;
+// Share one recursive schema walk, but never treat an external output view as
+// a dynamic token: only the latter can be promoted to owned storage.
+enum class model_borrow { json_token,
+    output_text };
+
+template <model_borrow kind, typename value_type, typename... ancestors>
+inline constexpr bool contains_model_borrow = kind == model_borrow::output_text
+    ? std::same_as<value_type, model_string_view>
+    : is_ruvia_json_value<value_type> || is_ruvia_json_object<value_type>;
+
+template <typename value_type>
+inline constexpr bool contains_borrowable_json = contains_model_borrow<model_borrow::json_token, value_type>;
 
 template <typename value_type, typename arg_type>
 inline constexpr bool adopts_model_argument = std::same_as<value_type, arg_type>;
@@ -746,7 +791,7 @@ template <typename collection_type>
 struct model_collection_parse_access;
 
 template <typename t_type>
-inline constexpr bool model_field_value = is_ruvia_string<t_type> || is_ruvia_bytes<t_type> || is_model_scalar<t_type> || is_ruvia_enum<t_type> || is_ruvia_uuid<t_type> || is_ruvia_decimal<t_type> || is_chrono_timestamp<t_type> || is_civil_date<t_type> || is_ruvia_json_value<t_type> || is_ruvia_json_object<t_type> || is_model<t_type> || is_tagged_variant<t_type>;
+inline constexpr bool model_field_value = is_model_text<t_type> || is_ruvia_bytes<t_type> || is_model_scalar<t_type> || is_ruvia_enum<t_type> || is_ruvia_uuid<t_type> || is_ruvia_decimal<t_type> || is_chrono_timestamp<t_type> || is_civil_date<t_type> || is_ruvia_json_value<t_type> || is_ruvia_json_object<t_type> || is_model<t_type> || is_tagged_variant<t_type>;
 
 template <typename t_type>
 inline constexpr bool is_model_field = model_field_value<std::remove_cvref_t<t_type>>;
@@ -851,5 +896,8 @@ void retain_model_prefix(sequence_type& values, std::size_t count) {
 
 template <typename t_type>
 concept model_field_type = detail::is_model_field<t_type>;
+
+template <typename t_type>
+concept model_input_field = model_field_type<t_type> && !detail::contains_model_borrow<detail::model_borrow::output_text, std::remove_cvref_t<t_type>>;
 
 }  // namespace ruvia

@@ -17,18 +17,16 @@
 
 #include <tl/expected.hpp>
 
+#include "ruvia/detail/model_wire_dispatch.h"
 #include "ruvia/fixed_string.h"
 #include "ruvia/json_codec.h"
 #include "ruvia/json_value.h"
 #include "ruvia/model_containers.h"
 #include "ruvia/model_schema.h"
-#include "ruvia/model_wire_dispatch.h"
 #include "ruvia/utf8.h"
 #include "ruvia/validation_issue.h"
 
 namespace ruvia::detail {
-
-namespace model {
 
 struct json_member_key_size_sink final {
     std::size_t size_{0};
@@ -78,14 +76,11 @@ template <fixed_string wire_name>
     return leading_comma ? key : key.substr(1);
 }
 
-}  // namespace model
-
 template <typename variant_type>
 struct variant_discriminator;
 
 template <typename slot_type, typename input_type>
-[[nodiscard]] bool parse_json_field_slot(slot_type& slot, model::parse_slot_state& state, input_type& input, std::size_t depth, json_parse_budget& budget) {
-    using model::parse_slot_state;
+[[nodiscard]] bool parse_json_field_slot(slot_type& slot, parse_slot_state& state, input_type& input, std::size_t depth, json_parse_budget& budget) {
     if (slot.is_present()) {
         state = parse_slot_state::duplicate;
         slot.mark_present_without_value();
@@ -140,8 +135,7 @@ template <typename slot_type, typename input_type>
 
 template <typename model_type, typename reader_type>
 [[nodiscard]] bool parse_json_fields(model_type& value, std::size_t depth, json_parse_budget& budget, std::optional<std::string_view> discriminator, const reader_type& read_members) {
-    using model::parse_slot_state;
-    std::array<parse_slot_state, model::model_access::field_count<model_type>()> states{};
+    std::array<parse_slot_state, model_access::field_count<model_type>()> states{};
     const auto visit = [&](std::string_view key, auto& input) {
         // Tagged variants have already paid for each key while finding their tag.
         if (!discriminator && !budget.consume_scanned_token()) {
@@ -149,7 +143,7 @@ template <typename model_type, typename reader_type>
         }
         const bool is_discriminator = discriminator == key;
         bool result = true;
-        const bool matched = model::visit_model_field_by_wire_name(value, model::model_access::schema<model_type>(), key, result, [&](auto& slot) {
+        const bool matched = visit_model_field_by_wire_name(value, model_access::schema<model_type>(), key, result, [&](auto& slot) {
             if (is_discriminator && slot.wire_name() != key) {
                 return budget.skip_value(input, depth + 1);
             }
@@ -157,7 +151,7 @@ template <typename model_type, typename reader_type>
             using field_type = typename slot_type::value_type;
             auto& state = states[slot_type::index];
             if constexpr (json_object_model<field_type> || is_ruvia_array<field_type> || is_ruvia_boxed_array<field_type> || is_ruvia_map<field_type>) {
-                const model::model_path path(budget.path(), slot.wire_name());
+                const model_path path(budget.path(), slot.wire_name());
                 const json_parse_budget::path_scope scope(budget, path);
                 return parse_json_field_slot(slot, state, input, depth + 1, budget);
             } else {
@@ -187,12 +181,12 @@ template <typename model_type, typename reader_type>
             using slot_type = std::remove_cvref_t<decltype(slot)>;
             const auto state = states[slot_type::index];
             if (state == parse_slot_state::duplicate) {
-                budget.add_issue(model::model_path(budget.path(), slot.wire_name()), "duplicate", "is duplicated");
+                budget.add_issue(model_path(budget.path(), slot.wire_name()), "duplicate", "is duplicated");
             } else if (state == parse_slot_state::invalid_type) {
-                budget.add_issue(model::model_path(budget.path(), slot.wire_name()), "invalid_type", model::expected_type_name<typename slot_type::value_type, slot_type::binary_encoding>());
+                budget.add_issue(model_path(budget.path(), slot.wire_name()), "invalid_type", expected_type_name<typename slot_type::value_type, slot_type::binary_encoding>());
             }
         });
-    } else if constexpr (model::model_access::has_default<model_type>()) {
+    } else if constexpr (model_access::has_default<model_type>()) {
         if (!budget.has_recorded_issues() && model_validation_access::structure_valid(value)) {
             visit_model_fields(value, [](const auto&, auto& slot) {
                 slot.apply_default();
@@ -217,7 +211,7 @@ struct json_schema_field_codec<field_type> final {
                     return std::nullopt;
                 }
             }
-            auto value = model::model_access::empty<field_type>();
+            auto value = model_access::empty<field_type>();
             const auto read_members = [&](const auto& visit) {
                 return visit_json_members(input, depth, budget, visit);
             };
@@ -331,8 +325,6 @@ void append_json_value(output_type& output, const value_type& value) {
     }
 }
 
-namespace model {
-
 enum class serialized_field_kind : std::uint8_t {
     value,
     null,
@@ -362,16 +354,14 @@ void visit_serialized_fields(const model_type& value, visitor_type&& visitor, bo
     });
 }
 
-}  // namespace model
-
 template <typename model_type, typename output_type>
 void model_json_access::append_members_only(output_type& output, const model_type& value, std::optional<json_discriminator> discriminator) {
-    model::visit_serialized_fields(value, [&](const auto& slot, auto kind, bool comma) {
+    visit_serialized_fields(value, [&](const auto& slot, auto kind, bool comma) {
         using slot_type = std::remove_cvref_t<decltype(slot)>;
         if (discriminator && discriminator->name_ == slot.wire_name()) {
-            if (kind == model::serialized_field_kind::value) {
+            if (kind == serialized_field_kind::value) {
                 const auto& discriminator_value = slot.direct_value();
-                if constexpr (is_ruvia_string<typename slot_type::value_type>) {
+                if constexpr (is_model_text<typename slot_type::value_type>) {
                     if (discriminator_value.view() == discriminator->tag_) {
                         return;
                     }
@@ -384,15 +374,15 @@ void model_json_access::append_members_only(output_type& output, const model_typ
             throw std::invalid_argument("model discriminator field does not match the tagged variant");
         }
         if constexpr (std::same_as<output_type, json_indexing_wire_sink>) {
-            output.append_compiled_member_key(model::json_member_key<slot_type::wire_name_literal>(comma), slot.wire_name());
-            if (kind == model::serialized_field_kind::value) {
+            output.append_compiled_member_key(json_member_key<slot_type::wire_name_literal>(comma), slot.wire_name());
+            if (kind == serialized_field_kind::value) {
                 append_json_value<typename slot_type::value_type, slot_type::binary_encoding, slot_type::stringify_int64, slot_type::decimal_number>(output, slot.direct_value());
             } else {
                 output.append_null();
             }
         } else {
-            output.append(model::json_member_key<slot_type::wire_name_literal>(comma));
-            if (kind == model::serialized_field_kind::value) {
+            output.append(json_member_key<slot_type::wire_name_literal>(comma));
+            if (kind == serialized_field_kind::value) {
                 append_json_value<typename slot_type::value_type, slot_type::binary_encoding, slot_type::stringify_int64, slot_type::decimal_number>(output, slot.direct_value());
             } else {
                 output.append(std::string_view("null"));
@@ -423,7 +413,7 @@ template <fixed_string discriminator_field, typename... case_types>
 class tagged_variant final {
     static_assert(sizeof...(case_types) > 0, "tagged_variant requires at least one tagged_case");
     static_assert((detail::is_model<typename case_types::type> && ...), "tagged_case alternatives must be RUVIA_MODEL types");
-    static_assert(detail::model::json_member_key_size<discriminator_field>() != 0, "tagged_variant discriminator must be well-formed UTF-8");
+    static_assert(detail::json_member_key_size<discriminator_field>() != 0, "tagged_variant discriminator must be well-formed UTF-8");
 
     using variant_type = std::variant<typename case_types::type...>;
     static constexpr std::array<std::string_view, sizeof...(case_types)> tags_{case_types::tag.view()...};
@@ -531,7 +521,7 @@ public:
     friend bool operator==(const tagged_variant& left, const tagged_variant& right) = default;
 
 private:
-    friend struct detail::model::model_access;
+    friend struct detail::model_access;
     friend struct detail::variant_discriminator<tagged_variant>;
     friend struct detail::model_move_guard;
     template <typename v_type, bytes_encoding, bool, bool, typename output_type>
@@ -540,7 +530,7 @@ private:
     using first_case_type = std::variant_alternative_t<0, variant_type>;
 
     [[nodiscard]] static tagged_variant make_empty() noexcept {
-        return tagged_variant(empty_tag{}, std::in_place_index<0>, detail::model::model_access::empty<first_case_type>());
+        return tagged_variant(empty_tag{}, std::in_place_index<0>, detail::model_access::empty<first_case_type>());
     }
 
     [[nodiscard]] bool owns_model_address(const void* address) const noexcept {
@@ -551,7 +541,7 @@ private:
 
     template <typename output_type>
     void append_json(output_type& output) const {
-        const std::string_view disc_key = detail::model::json_member_key<discriminator_field>(false);
+        const std::string_view disc_key = detail::json_member_key<discriminator_field>(false);
         const auto active_tag = tag();
         if constexpr (std::same_as<output_type, detail::json_indexing_wire_sink>) {
             output.begin_object();
@@ -618,7 +608,7 @@ struct variant_discriminator<tagged_variant<discriminator, case_types...>> final
         if (tag == tagged_type::tags_[idx]) {
             matched = true;
             using alt_type = std::variant_alternative_t<idx, typename tagged_type::variant_type>;
-            auto alt = model::model_access::empty<alt_type>();
+            auto alt = model_access::empty<alt_type>();
             if (!parse_json_fields(alt, depth, budget, name, read_members)) {
                 return std::nullopt;
             }
@@ -633,7 +623,7 @@ struct variant_discriminator<tagged_variant<discriminator, case_types...>> final
 
     [[nodiscard]] static std::optional<tagged_type> reject(json_parse_budget& budget, bool* element_had_issue, std::string_view code, std::string_view message) {
         if (budget.has_issue_sink()) {
-            budget.add_issue(model::model_path(budget.path(), name), code, message);
+            budget.add_issue(model_path(budget.path(), name), code, message);
             if (element_had_issue) {
                 *element_had_issue = true;
             }
@@ -838,7 +828,7 @@ struct json_parse_policy final {
 
 // The caller validated the initial quotas. A nested token's remaining
 // allowance can legitimately be zero and must not be reset or revalidated.
-template <model_field_type t_type, typename input_type>
+template <model_input_field t_type, typename input_type>
 [[nodiscard]] tl::expected<t_type, model_parse_error> parse_json_with_budget(const input_type& body, model_parse_options options, json_parse_policy policy = {}) {
     std::vector<validation_issue> issues;
     bool had_recorded_issues = false;
@@ -871,20 +861,20 @@ template <model_field_type t_type>
     return std::move(sink).finish();
 }
 
-template <model_field_type t_type>
+template <model_input_field t_type>
 [[nodiscard]] tl::expected<t_type, model_parse_error> parse_json(std::string_view body, model_parse_options options = {}) {
     detail::validate_model_parse_options(options);
     return detail::parse_json_with_budget<t_type>(body, options);
 }
 
 template <typename model_type, typename token_type>
-    requires((ruvia_model<model_type> || ruvia_tagged_variant<model_type>) && (std::same_as<token_type, json_value> || std::same_as<token_type, json_object>))
+    requires(model_input_field<model_type> && json_object_model<model_type> && (std::same_as<token_type, json_value> || std::same_as<token_type, json_object>))
 [[nodiscard]] tl::expected<model_type, model_parse_error> from_json(const token_type& value) {
     return detail::parse_json_with_budget<model_type>(detail::json_token_options_access::cursor(value), detail::json_token_options_access::effective_options(value));
 }
 
 template <typename model_type, typename token_type>
-    requires((ruvia_model<model_type> || ruvia_tagged_variant<model_type>) && (std::same_as<token_type, json_value> || std::same_as<token_type, json_object>))
+    requires(model_input_field<model_type> && json_object_model<model_type> && (std::same_as<token_type, json_value> || std::same_as<token_type, json_object>))
 [[nodiscard]] tl::expected<model_type, model_parse_error> from_json(const token_type& value, model_parse_options options) {
     detail::validate_model_parse_options(options);
     return detail::parse_json_with_budget<model_type>(detail::json_token_options_access::cursor(value), detail::json_token_options_access::tighten(options, detail::json_token_options_access::effective_options(value)));
@@ -896,7 +886,9 @@ struct json_model_codec<t_type> final {
     [[nodiscard]] static std::string serialize(const t_type& value) {
         return to_json(value);
     }
-    [[nodiscard]] static tl::expected<t_type, model_parse_error> parse(std::string_view text) {
+    [[nodiscard]] static tl::expected<t_type, model_parse_error> parse(std::string_view text)
+        requires model_input_field<t_type>
+    {
         return parse_json<t_type>(text);
     }
 };

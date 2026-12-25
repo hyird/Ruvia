@@ -8,7 +8,7 @@
 
 | 维度 | 契约保证 |
 | --- | --- |
-| **公开范围** | 各组件 `src/sources.cmake` 功能组中以 `PUBLIC_HEADERS` 声明且安装的头文件定义公开入口；`detail` 声明、`RUVIA_DETAIL_*` 宏、`src/` 与 `internal/` 头不属于公开契约。安装头可用 `detail` 实现模板或表达约束；调用方不应显式命名或依赖这些实现符号。 |
+| **公开范围** | 各组件 `src/sources.cmake` 功能组中以 `PUBLIC_HEADERS` 声明且安装的顶层头文件（`include/ruvia/*.h`）定义公开入口；`include/ruvia/detail/*.h`、`detail` 声明、`RUVIA_DETAIL_*` 宏与 `src/` 头不属于公开契约。安装头可用 `detail` 实现模板或表达约束；调用方不应显式命名或依赖这些实现符号。 |
 | **命名空间** | 公开 C++ 符号位于 `ruvia`，包括 `ruvia::http_status`、`ruvia::websocket_close_status` 等常量域。 |
 | **独立无 PCH 自包含** | 已安装头须能在独立 C++20 翻译单元中通过所属的 `ruvia::<component>` target 编译，不依赖 PCH 或调用方先包含其他头。Windows 的安装包检查另外在未定义 `NOMINMAX` 时先包含 `<winsock2.h>` 和 `<windows.h>`，检验 `min`/`max` 宏兼容。公开头不向下游引入协议、压缩、TLS 或数据库的第三方 C 头。 |
 | **四库严格单向分层** | `ruvia::http` 纯 Sans-I/O 协议与值计划（公开仅依赖 `tl::expected`，零 `core`/Asio/时钟/OpenSSL/mimalloc）；`ruvia::core` 纯协程/事件循环/同步/阻塞卸载（零协议/Web 语义）；`ruvia::web` 驱动 `http` + `core` + OpenSSL（零 DB/Redis 依赖与宏）；`ruvia::db` 可选 SQL/ORM/Redis，仅经 `host.install(...)` 挂载至 `web`，其中可移植 SQL/ORM 头与 [`"ruvia/db_pg_*.h"`](ruvia-db.md#api-db-pg-h) 执行真编译期方言隔离。 |

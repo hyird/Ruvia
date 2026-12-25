@@ -20,7 +20,14 @@
 
 namespace ruvia {
 
-template <ruvia_model claims_type>
+namespace detail {
+
+template <typename claims_type>
+concept jwt_input_claims = ruvia_model<claims_type> && model_input_field<claims_type>;
+
+}  // namespace detail
+
+template <detail::jwt_input_claims claims_type>
 class jwt_claims_value final {
 public:
     jwt_claims_value(jwt_payload payload, claims_type claims) noexcept(std::is_nothrow_move_constructible_v<claims_type>) :
@@ -59,11 +66,11 @@ template <ruvia_model claims_type>
 [[nodiscard]] tl::expected<std::string, jwt_error> sign_jwt_claims(const claims_type& custom_claims, const jwt_sign_options& options) {
     detail::json_wire_sink custom_members;
     std::vector<std::string_view> custom_names;
-    detail::model::visit_serialized_fields(custom_claims, [&](const auto& slot, auto kind, bool comma) {
+    detail::visit_serialized_fields(custom_claims, [&](const auto& slot, auto kind, bool comma) {
         using slot_type = std::remove_cvref_t<decltype(slot)>;
         custom_names.push_back(slot.wire_name());
-        custom_members.append(detail::model::json_member_key<slot_type::wire_name_literal>(comma));
-        if (kind == detail::model::serialized_field_kind::value) {
+        custom_members.append(detail::json_member_key<slot_type::wire_name_literal>(comma));
+        if (kind == detail::serialized_field_kind::value) {
             detail::append_json_value<typename slot_type::value_type, slot_type::binary_encoding, slot_type::stringify_int64, slot_type::decimal_number>(custom_members, *slot.value());
         } else {
             custom_members.append(std::string_view("null"));
@@ -76,7 +83,7 @@ namespace detail {
 
 using verified_jwt = tl::expected<std::pair<jwt_payload, std::string>, jwt_error>;
 
-template <ruvia_model claims_type>
+template <jwt_input_claims claims_type>
 [[nodiscard]] tl::expected<jwt_claims_value<claims_type>, jwt_error> parse_jwt_claims(verified_jwt&& verified, const model_parse_options& parse_options) {
     if (!verified) {
         return tl::unexpected(std::move(verified).error());
@@ -107,7 +114,7 @@ template <ruvia_model claims_type>
 // Authenticate before parsing the typed claims. Registered claims are exempt
 // from reject_unknown_fields_ at the top level. Validation failures preserve
 // structured issues and distinguish missing claims from invalid payloads.
-template <ruvia_model claims_type>
+template <detail::jwt_input_claims claims_type>
 [[nodiscard]] tl::expected<jwt_claims_value<claims_type>, jwt_error> verify_jwt_claims(const jwt_verify_options& options, model_parse_options parse_options = {}) {
     detail::validate_model_parse_options(parse_options);
     return detail::parse_jwt_claims<claims_type>(detail::verify_jwt_with_raw_payload(options), parse_options);
@@ -158,7 +165,7 @@ struct jwt_auth_state;
 // claims and binds `jwt_claims_value<claims_type>` into `c.state()`.
 // Missing, repeated, or invalid tokens respond 401 with WWW-Authenticate.
 template <typename claims_type = void>
-    requires(std::is_void_v<claims_type> || ruvia_model<claims_type>)
+    requires(std::is_void_v<claims_type> || detail::jwt_input_claims<claims_type>)
 class jwt_auth_middleware final {
 public:
     explicit jwt_auth_middleware(jwt_auth_config config) :
@@ -203,7 +210,7 @@ private:
     return c.state().try_get<jwt_payload>();
 }
 
-template <ruvia_model claims_type>
+template <detail::jwt_input_claims claims_type>
 [[nodiscard]] inline const jwt_claims_value<claims_type>* try_jwt_claims(const context& c RUVIA_LIFETIMEBOUND) noexcept {
     return c.state().try_get<jwt_claims_value<claims_type>>();
 }

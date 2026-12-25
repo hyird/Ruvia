@@ -7,7 +7,7 @@ Format with `clang-format` (managed by `mise`) using the root `.clang-format` (`
 column limit: `ColumnLimit` stays 0.
 
 ```bash
-git ls-files '*.h' '*.hpp' '*.inl' '*.cpp' | xargs -n 80 clang-format -i
+git ls-files '*.h' '*.cpp' | xargs -n 80 clang-format -i
 clang-format --dry-run --Werror path/to/file.cpp
 ```
 
@@ -38,9 +38,6 @@ blank lines by hand inside a group.
 Public headers include only what the header itself needs. Forward-declare
 pointer or reference members whose definitions are not part of the application
 API; keep those includes in the `.cpp` or in a `detail` access header.
-
-`.inl` implementation fragments must include the headers they use. Do not rely
-on sibling `.inl` include order to make a helper visible.
 
 Shared test fixture headers define free helpers as `inline`, with attributes
 before the declaration specifiers (`[[nodiscard]] inline`). Coroutine fixture
