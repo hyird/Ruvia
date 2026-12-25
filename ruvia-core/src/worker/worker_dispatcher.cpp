@@ -12,11 +12,11 @@
 #include <asio/bind_allocator.hpp>
 #include <asio/post.hpp>
 
+#include "ruvia/detail/worker_capacity.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/move_only_function.h"
 #include "task/join_dependency.h"
-#include "worker_capacity.h"
 
 namespace ruvia::detail {
 

@@ -22,9 +22,9 @@
 
 #include "http3/http3_connection_impl.h"
 #include "http3/http3_options.h"
-#include "http3_quic_output_access.h"
 #include "multiplexed/http_c_library_memory.h"
 #include "quic/http3_quic_path.h"
+#include "ruvia/detail/http3_quic_output_access.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/quic_varint.h"
 

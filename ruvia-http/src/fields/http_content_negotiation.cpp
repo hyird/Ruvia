@@ -14,8 +14,8 @@
 #include "fields/http_field_text.h"
 #include "fields/http_negotiation_common.h"
 #include "message/http_message_access.h"
-#include "request_negotiation.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/detail/request_negotiation.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_request.h"
 

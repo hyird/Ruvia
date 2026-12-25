@@ -413,4 +413,134 @@ task<std::optional<multipart_stream_part>> multipart_reader::read_task(operation
     }
 }
 
+namespace detail {
+
+const http_response_stream_commit_plan* response_stream_state::commit_plan() const& noexcept {
+    if (const auto* value = std::get_if<body_open_type>(&state_)) {
+        return &value->plan_;
+    }
+    if (const auto* value = std::get_if<ended_type>(&state_)) {
+        return &value->plan_;
+    }
+    if (const auto* value = std::get_if<aborted_after_commit_type>(&state_)) {
+        return &value->plan_;
+    }
+    return nullptr;
+}
+
+void response_stream_state::bind_context(context* context_value) {
+    if (!std::holds_alternative<unbound_type>(state_)) {
+        throw std::logic_error("response stream context is already bound");
+    }
+    if (context_value == nullptr) {
+        throw std::invalid_argument("response stream context binding is incomplete");
+    }
+    state_.emplace<bound_type>(context_value);
+}
+
+void response_stream_state::release_context() noexcept {
+    if (std::holds_alternative<bound_type>(state_)) {
+        state_.emplace<detached_type>();
+    }
+}
+
+context& response_stream_state::bound_context() const {
+    const auto* bound = std::get_if<bound_type>(&state_);
+    if (bound == nullptr) {
+        if (committed()) {
+            throw std::logic_error("response stream is already committed");
+        }
+        throw std::logic_error("response stream context is not bound");
+    }
+    return *bound->context_;
+}
+
+void response_stream_state::mark_committed(http_response_stream_commit_plan plan) {
+    if (committed() || aborted()) {
+        throw std::logic_error("response stream is already committed");
+    }
+    switch (plan.head_disposition()) {
+        case http_response_stream_head_disposition::body_open:
+            state_.emplace<body_open_type>(plan);
+            break;
+        case http_response_stream_head_disposition::message_ended:
+            state_.emplace<ended_type>(plan);
+            break;
+    }
+}
+
+void response_stream_state::validate_batch(std::span<const outbound_bytes> chunks) {
+    ensure_body_allowed();
+    if (remaining_) {
+        auto left = *remaining_;
+        for (const auto& chunk : chunks) {
+            if (chunk.size() > left) {
+                mark_aborted();
+                throw std::length_error("response batch exceeds Content-Length");
+            }
+            left -= chunk.size();
+        }
+    }
+}
+
+void response_stream_state::mark_ended() {
+    tracker_.finish(true);
+    if (ended()) {
+        return;
+    }
+    if (auto* value = std::get_if<body_open_type>(&state_)) {
+        auto plan = value->plan_;
+        state_.emplace<ended_type>(plan);
+        return;
+    }
+    throw std::logic_error("response stream is not committed");
+}
+
+void response_stream_state::mark_aborted() noexcept {
+    tracker_.finish(false);
+    if (aborted()) {
+        return;
+    }
+    if (const auto* committed_plan = commit_plan()) {
+        const auto plan = *committed_plan;
+        state_.emplace<aborted_after_commit_type>(plan);
+        return;
+    }
+    state_.emplace<aborted_before_commit_type>();
+}
+
+void response_stream_state::ensure_body_allowed() const {
+    if (aborted()) {
+        throw std::logic_error("response stream is aborted");
+    }
+    if (ended()) {
+        throw std::logic_error("response stream is already ended");
+    }
+    if (!std::holds_alternative<body_open_type>(state_)) {
+        throw std::logic_error("response does not allow a stream body");
+    }
+}
+
+response_stream_state::finish_step response_stream_state::plan_finish(bool has_trailers) const {
+    if (aborted()) {
+        throw std::logic_error("response stream is aborted");
+    }
+    if (ended()) {
+        if (has_trailers) {
+            throw std::logic_error("response stream is already ended");
+        }
+        return finish_step::complete;
+    }
+    const auto* plan = commit_plan();
+    if (plan == nullptr) {
+        return finish_step::commit_head;
+    }
+    if (has_trailers && !plan->status_permits_trailers()) {
+        throw std::logic_error("response status does not permit trailers");
+    }
+    return finish_step::finish_body;
+}
+
+}  // namespace detail
+
 }  // namespace ruvia

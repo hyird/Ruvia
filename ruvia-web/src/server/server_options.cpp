@@ -9,7 +9,7 @@
 #include <string_view>
 #include <utility>
 
-#include "config_validation.h"
+#include "ruvia/detail/config_validation.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http_client_ip.h"
 #include "ruvia/http_cors.h"

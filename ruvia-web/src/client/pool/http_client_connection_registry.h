@@ -14,7 +14,7 @@
 #include "client/exchange/http_client_deadlines.h"
 #include "client/pool/http_client_config_storage.h"
 #include "client/pool/http_client_idle_lru.h"
-#include "fnv1a.h"
+#include "ruvia/detail/fnv1a.h"
 #include "ruvia/http_message.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"

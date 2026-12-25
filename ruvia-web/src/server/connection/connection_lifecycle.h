@@ -24,10 +24,10 @@
 #include <asio/ip/address.hpp>
 #include <asio/ssl/error.hpp>
 
-#include "indexed_stream_table.h"
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/connection_transport.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/detail/indexed_stream_table.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_protocol.h"
@@ -121,95 +121,16 @@ public:
         idle_waiter(idle_waiter&&) = delete;
         idle_waiter& operator=(idle_waiter&&) = delete;
         void operator&() const = delete;
-        ~idle_waiter() {
-            wait_.reset_stop();
-            const std::lock_guard lock(count_->mutex_);
-            if (wait_.completion().unconsumed_after_suspend()) {
-                std::terminate();
-            }
-            if (previous_ != nullptr) {
-                unlink();
-            }
-        }
+        ~idle_waiter();
 
-        [[nodiscard]] bool await_ready() {
-            wait_.bounds().start(caller_, "connection wait must run on its caller worker");
-            const std::lock_guard lock(count_->mutex_);
-            if (count_->active() == 0) {
-                (void)wait_.completion().complete(wait_result<void>::from_value());
-                return true;
-            }
-            if (const auto ended = wait_.bounds().ended()) {
-                (void)wait_.completion().complete(wait_result<void>::from_status(*ended));
-                return true;
-            }
-            if (!caller_.accepting()) {
-                (void)wait_.completion().complete(wait_result<void>::from_status(wait_status::worker_stopping));
-                return true;
-            }
-            previous_ = &count_->waiters_;
-            next_ = count_->waiters_;
-            if (next_ != nullptr) {
-                next_->previous_ = &next_;
-            }
-            count_->waiters_ = this;
-            return false;
-        }
-
-        [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
-            return suspend_bounded_wait<idle_waiter, &idle_waiter::on_end>(
-                wait_,
-                *this,
-                continuation,
-                bounded_wait_arm_mode::regular,
-                [this](std::coroutine_handle<>) -> bool {
-                const std::lock_guard lock(count_->mutex_);
-                if (previous_ != nullptr) {
-                    unlink();
-                    throw;
-                }
-                return false;
-            },
-                [this](bool armed, auto&& suspend_here) noexcept -> bool {
-                const std::lock_guard lock(count_->mutex_);
-                if (!armed && previous_ != nullptr) {
-                    unlink();
-                    (void)wait_.completion().complete(wait_result<void>::from_status(wait_status::worker_stopping));
-                }
-                const bool still_bounded = previous_ != nullptr;
-                suspend_here();
-                return still_bounded;
-            });
-        }
-
-        [[nodiscard]] wait_result<void> await_resume() noexcept {
-            wait_.reset_stop();
-            return wait_.completion().take_value();
-        }
+        [[nodiscard]] bool await_ready();
+        [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation);
+        [[nodiscard]] wait_result<void> await_resume() noexcept;
 
     private:
         friend class connection_count;
-        void unlink() noexcept {
-            *previous_ = next_;
-            if (next_ != nullptr) {
-                next_->previous_ = previous_;
-            }
-            previous_ = nullptr;
-            next_ = nullptr;
-        }
-        void on_end(wait_status status) noexcept {
-            bool should_wake = false;
-            {
-                const std::lock_guard lock(count_->mutex_);
-                if (previous_ != nullptr) {
-                    unlink();
-                    should_wake = wait_.completion().complete(wait_result<void>::from_status(status));
-                }
-            }
-            if (should_wake) {
-                wait_.wake(caller_);
-            }
-        }
+        void unlink() noexcept;
+        void on_end(wait_status status) noexcept;
         connection_count* count_;
         worker_ref caller_;
         idle_waiter** previous_{nullptr};

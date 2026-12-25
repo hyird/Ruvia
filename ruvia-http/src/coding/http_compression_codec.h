@@ -20,8 +20,8 @@
 #include <zlib.h>
 #include <zstd.h>
 
-#include "http_content_decode.h"
 #include "multiplexed/http_c_library_memory.h"
+#include "ruvia/detail/http_content_decode.h"
 #include "ruvia/http_content_codec.h"
 
 // Compression library bindings shared by content codings, transfer codings and

@@ -14,12 +14,12 @@
 
 #include "http2/http2_engine_support.h"
 #include "http2/http2_stream_state.h"
-#include "http_multiplexed_stream_access.h"
 #include "message/http_response_framing.h"
 #include "multiplexed/http_binary_message.h"
 #include "multiplexed/http_c_library_memory.h"
 #include "multiplexed/http_received_data_target.h"
 #include "multiplexed/http_stream_event_queue.h"
+#include "ruvia/detail/http_multiplexed_stream_access.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_frame.h"
 #include "ruvia/http_client_response_head.h"

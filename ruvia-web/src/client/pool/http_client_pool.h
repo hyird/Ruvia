@@ -30,9 +30,9 @@
 #include "client/pool/http_client_connection_registry.h"
 #include "client/pool/http_client_idle_lru.h"
 #include "client/response/http_client_response_state.h"
-#include "indexed_waiter_directory.h"
 #include "ruvia/client_tcp_transport.h"
 #include "ruvia/client_tls.h"
+#include "ruvia/detail/indexed_waiter_directory.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/failure_report.h"
 #ifdef RUVIA_ENABLE_HTTP2
@@ -61,97 +61,12 @@
 
 namespace ruvia::detail {
 
-[[nodiscard]] inline std::error_code http_client_abort_error(client_abort_reason reason) noexcept {
-    switch (reason) {
-        case client_abort_reason::timeout:
-            return std::make_error_code(std::errc::timed_out);
-        case client_abort_reason::cancelled:
-            return std::make_error_code(std::errc::operation_canceled);
-        case client_abort_reason::none:
-        case client_abort_reason::closing:
-            break;
-    }
-    return make_error_code(http_client_errc::closing);
-}
-
-[[nodiscard]] inline std::error_code http_client_transport_error(const client_transport_result& result) noexcept {
-    switch (result.status_) {
-        case client_transport_status::aborted:
-            return http_client_abort_error(result.abort_);
-        case client_transport_status::resolve_failed:
-            return result.error_ == asio::error::no_buffer_space ? make_error_code(http_client_errc::queue_full) : make_error_code(http_client_errc::resolve_failed);
-        case client_transport_status::connect_failed:
-            return make_error_code(http_client_errc::connect_failed);
-        case client_transport_status::tls_failed:
-            return make_error_code(http_client_errc::tls_failed);
-        case client_transport_status::ok:
-        case client_transport_status::eof:
-        case client_transport_status::io_failed:
-            break;
-    }
-    return result.error_ == std::errc::protocol_error ? make_error_code(http_client_errc::protocol_error) : make_error_code(http_client_errc::io_error);
-}
-
-[[nodiscard]] inline std::string_view http_client_error_message(std::error_code code) noexcept {
-    if (code == std::make_error_code(std::errc::timed_out)) {
-        return "HTTP client request timed out";
-    }
-    if (code == std::make_error_code(std::errc::operation_canceled)) {
-        return "HTTP client request cancelled";
-    }
-    if (code == make_error_code(http_client_errc::closing)) {
-        return "HTTP client pool is closing";
-    }
-    if (code == make_error_code(http_client_errc::response_too_large)) {
-        return "HTTP response exceeds configured byte limit";
-    }
-    if (code == make_error_code(http_client_errc::tls_failed)) {
-        return "HTTP client TLS connection failed";
-    }
-    if (code == make_error_code(http_client_errc::io_error)) {
-        return "HTTP client connection failed";
-    }
-    if (code == make_error_code(http_client_errc::protocol_error)) {
-        return "HTTP protocol failed";
-    }
-    if (code == make_error_code(http_client_errc::handshake_rejected)) {
-        return "WebSocket handshake was rejected";
-    }
-    if (code == make_error_code(http_client_errc::message_too_large)) {
-        return "WebSocket message exceeds configured byte limit";
-    }
-    return "HTTP request failed";
-}
-
-[[noreturn]] inline void throw_http_client_abort(client_abort_reason reason) {
-    const auto code = http_client_abort_error(reason);
-    throw http_client_error(code, http_client_error_message(code));
-}
-
-[[noreturn]] inline void throw_http_client_wait_failure(wait_status status, std::string_view operation) {
-    switch (status) {
-        case wait_status::timed_out:
-            throw http_client_error(std::make_error_code(std::errc::timed_out), std::string(operation).append(" timed out"));
-        case wait_status::cancelled:
-            throw http_client_error(std::make_error_code(std::errc::operation_canceled), std::string(operation).append(" cancelled"));
-        case wait_status::closed:
-        case wait_status::worker_stopping:
-            throw http_client_error(make_error_code(http_client_errc::closing), http_client_error_message(make_error_code(http_client_errc::closing)));
-        case wait_status::value:
-            break;
-    }
-    std::terminate();
-}
-
-[[nodiscard]] inline std::optional<std::error_code> http_client_failure_code(const std::exception_ptr& failure) noexcept {
-    try {
-        std::rethrow_exception(failure);
-    } catch (const http_client_error& error) {
-        return error.code();
-    } catch (...) {
-        return std::nullopt;
-    }
-}
+[[nodiscard]] std::error_code http_client_abort_error(client_abort_reason reason) noexcept;
+[[nodiscard]] std::error_code http_client_transport_error(const client_transport_result& result) noexcept;
+[[nodiscard]] std::string_view http_client_error_message(std::error_code code) noexcept;
+[[noreturn]] void throw_http_client_abort(client_abort_reason reason);
+[[noreturn]] void throw_http_client_wait_failure(wait_status status, std::string_view operation);
+[[nodiscard]] std::optional<std::error_code> http_client_failure_code(const std::exception_ptr& failure) noexcept;
 
 [[noreturn]] inline void throw_http_client_transport_error(const client_transport_result& result, std::string_view eof_message) {
     if (result.status_ == client_transport_status::aborted) {

@@ -12,11 +12,11 @@
 #include <utility>
 #include <vector>
 
-#include "fnv1a.h"
 #include "ruvia/db_entity.h"
 #include "ruvia/db_migration.h"
 #include "ruvia/db_query.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/detail/fnv1a.h"
 #include "sql/query/db_sql_dialect.h"
 #include "sql/schema/db_schema_internal.h"
 

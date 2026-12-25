@@ -12,9 +12,9 @@
 
 #include <nghttp3/nghttp3.h>
 
-#include "indexed_stream_table.h"
 #include "multiplexed/http_binary_message.h"
 #include "multiplexed/http_c_library_memory.h"
+#include "ruvia/detail/indexed_stream_table.h"
 #include "ruvia/http3_observation.h"
 #include "ruvia/http_multiplexed_stream.h"
 

@@ -79,4 +79,7 @@ ruvia_feature(CORE
         include/ruvia/worker_signal.h
         include/ruvia/worker_timer.h
         include/ruvia/worker_wait.h
+        include/ruvia/detail/indexed_waiter_directory.h
+        include/ruvia/detail/worker_capacity.h
+        include/ruvia/detail/worker_io_timer.h
 )

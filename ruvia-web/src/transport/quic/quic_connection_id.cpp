@@ -13,8 +13,8 @@
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2/ngtcp2_crypto.h>
 
-#include "fnv1a.h"
 #include "ruvia/crypto.h"
+#include "ruvia/detail/fnv1a.h"
 #include "transport/quic/quic_connection_id_internal.h"
 
 namespace ruvia {

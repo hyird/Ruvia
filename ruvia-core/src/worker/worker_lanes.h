@@ -9,10 +9,10 @@
 #include <vector>
 
 #include "ruvia/delivery_result.h"
+#include "ruvia/detail/worker_capacity.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/worker_completion_node.h"
 #include "ruvia/worker_ref.h"
-#include "worker_capacity.h"
 
 namespace ruvia::detail {
 

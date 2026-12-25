@@ -10,11 +10,11 @@
 #include <asio/io_context.hpp>
 
 #include "cancellation/worker_stop_chain.h"
+#include "ruvia/detail/worker_capacity.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_runtime.h"
 #include "worker/worker_dispatcher.h"
-#include "worker_capacity.h"
 
 namespace ruvia::detail {
 

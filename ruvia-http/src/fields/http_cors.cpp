@@ -15,11 +15,11 @@
 
 #include "fields/http_field_kind.h"
 #include "fields/http_field_text.h"
-#include "fnv1a.h"
 #include "message/http_message_access.h"
-#include "response_header_batch.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/detail/fnv1a.h"
+#include "ruvia/detail/response_header_batch.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"

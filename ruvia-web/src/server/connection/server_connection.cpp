@@ -27,6 +27,7 @@
 #include "ruvia/worker_ref.h"
 #include "server/connection/connection_lifecycle.h"
 #include "server/connection/connection_scanner.h"
+#include "server/connection/inbound_buffer_ops.h"
 #include "server/connection/worker_connections.h"
 #include "server/server_options.h"
 #include "transport/tcp/duplex_byte_lane.h"
@@ -265,5 +266,150 @@ task<void> worker_connections::serve_connection(stream_type& stream, tcp_socket_
 
 template task<void> worker_connections::serve_connection<inbound_socket_stream>(inbound_socket_stream&, tcp_socket_type&, server_connection_fields);
 template task<void> worker_connections::serve_connection<server_tls_stream>(server_tls_stream&, tcp_socket_type&, server_connection_fields);
+
+connection_count::idle_waiter::~idle_waiter() {
+    wait_.reset_stop();
+    const std::lock_guard lock(count_->mutex_);
+    if (wait_.completion().unconsumed_after_suspend()) {
+        std::terminate();
+    }
+    if (previous_ != nullptr) {
+        unlink();
+    }
+}
+
+bool connection_count::idle_waiter::await_ready() {
+    wait_.bounds().start(caller_, "connection wait must run on its caller worker");
+    const std::lock_guard lock(count_->mutex_);
+    if (count_->active() == 0) {
+        (void)wait_.completion().complete(wait_result<void>::from_value());
+        return true;
+    }
+    if (const auto ended = wait_.bounds().ended()) {
+        (void)wait_.completion().complete(wait_result<void>::from_status(*ended));
+        return true;
+    }
+    if (!caller_.accepting()) {
+        (void)wait_.completion().complete(wait_result<void>::from_status(wait_status::worker_stopping));
+        return true;
+    }
+    previous_ = &count_->waiters_;
+    next_ = count_->waiters_;
+    if (next_ != nullptr) {
+        next_->previous_ = &next_;
+    }
+    count_->waiters_ = this;
+    return false;
+}
+
+bool connection_count::idle_waiter::await_suspend(std::coroutine_handle<> continuation) {
+    return suspend_bounded_wait<idle_waiter, &idle_waiter::on_end>(
+        wait_,
+        *this,
+        continuation,
+        bounded_wait_arm_mode::regular,
+        [this](std::coroutine_handle<>) -> bool {
+        const std::lock_guard lock(count_->mutex_);
+        if (previous_ != nullptr) {
+            unlink();
+            throw;
+        }
+        return false;
+    },
+        [this](bool armed, auto&& suspend_here) noexcept -> bool {
+        const std::lock_guard lock(count_->mutex_);
+        if (!armed && previous_ != nullptr) {
+            unlink();
+            (void)wait_.completion().complete(wait_result<void>::from_status(wait_status::worker_stopping));
+        }
+        const bool still_bounded = previous_ != nullptr;
+        suspend_here();
+        return still_bounded;
+    });
+}
+
+wait_result<void> connection_count::idle_waiter::await_resume() noexcept {
+    wait_.reset_stop();
+    return wait_.completion().take_value();
+}
+
+void connection_count::idle_waiter::unlink() noexcept {
+    *previous_ = next_;
+    if (next_ != nullptr) {
+        next_->previous_ = previous_;
+    }
+    previous_ = nullptr;
+    next_ = nullptr;
+}
+
+void connection_count::idle_waiter::on_end(wait_status status) noexcept {
+    bool should_wake = false;
+    {
+        const std::lock_guard lock(count_->mutex_);
+        if (previous_ != nullptr) {
+            unlink();
+            should_wake = wait_.completion().complete(wait_result<void>::from_status(status));
+        }
+    }
+    if (should_wake) {
+        wait_.wake(caller_);
+    }
+}
+
+void inbound_append(std::string& target, inbound_buffer_reservation& reservation, std::string_view bytes) {
+    if (bytes.empty()) {
+        return;
+    }
+    if (bytes.size() > target.max_size() - target.size()) {
+        throw std::length_error("inbound buffer length overflow");
+    }
+    const auto needed = target.size() + bytes.size();
+    if (needed > target.capacity()) {
+        const auto heap = inbound_string_heap_bytes(target);
+        const auto doubled = heap > target.max_size() / 2 ? target.max_size() : heap * 2;
+        grow_inbound_string(target, reservation, (std::max)(needed, doubled), [bytes](std::string& replacement) {
+            replacement.append(bytes);
+        });
+    } else {
+        target.append(bytes);
+    }
+}
+
+void inbound_append_bytes(std::vector<std::byte>& target, inbound_buffer_reservation& reservation, byte_view bytes) {
+    if (bytes.empty()) {
+        return;
+    }
+    if (bytes.size() > target.max_size() - target.size()) {
+        throw std::length_error("inbound buffer length overflow");
+    }
+    const auto needed = target.size() + bytes.size();
+    if (needed <= target.capacity()) {
+        target.insert(target.end(), bytes.begin(), bytes.end());
+        return;
+    }
+    const auto previous = reservation.bytes();
+    const auto current_capacity = target.capacity();
+    const auto doubled = current_capacity > target.max_size() / 2 ? target.max_size() : current_capacity * 2;
+    const auto capacity = (std::max)(needed, doubled);
+    if (capacity > previous) {
+        reservation.resize_to(capacity);
+    }
+    try {
+        std::vector<std::byte> replacement;
+        replacement.reserve(capacity);
+        replacement.insert(replacement.end(), target.begin(), target.end());
+        replacement.insert(replacement.end(), bytes.begin(), bytes.end());
+        const auto final_capacity = replacement.capacity();
+        if (final_capacity > reservation.bytes()) {
+            reservation.resize_to(final_capacity);
+        }
+        target.swap(replacement);
+        std::vector<std::byte>{}.swap(replacement);
+        reservation.shrink_to(final_capacity);
+    } catch (...) {
+        reservation.shrink_to(previous);
+        throw;
+    }
+}
 
 }  // namespace ruvia::detail

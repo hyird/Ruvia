@@ -99,24 +99,7 @@ inline void inbound_append_retiring(std::string& target, inbound_buffer_reservat
     }
 }
 
-inline void inbound_append(std::string& target, inbound_buffer_reservation& reservation, std::string_view bytes) {
-    if (bytes.empty()) {
-        return;
-    }
-    if (bytes.size() > target.max_size() - target.size()) {
-        throw std::length_error("inbound buffer length overflow");
-    }
-    const auto needed = target.size() + bytes.size();
-    if (needed > target.capacity()) {
-        const auto heap = inbound_string_heap_bytes(target);
-        const auto doubled = heap > target.max_size() / 2 ? target.max_size() : heap * 2;
-        grow_inbound_string(target, reservation, (std::max)(needed, doubled), [bytes](std::string& replacement) {
-            replacement.append(bytes);
-        });
-    } else {
-        target.append(bytes);
-    }
-}
+void inbound_append(std::string& target, inbound_buffer_reservation& reservation, std::string_view bytes);
 
 inline void inbound_clear_retaining_small(std::string& target, inbound_buffer_reservation& reservation, std::size_t retained_bytes = http_retained_string_bytes) noexcept {
     http_clear_string_retaining_small(target, retained_bytes);
@@ -128,42 +111,7 @@ inline void inbound_discard(std::string& target, inbound_buffer_reservation& res
     reservation.clear();
 }
 
-inline void inbound_append_bytes(std::vector<std::byte>& target, inbound_buffer_reservation& reservation, byte_view bytes) {
-    if (bytes.empty()) {
-        return;
-    }
-    if (bytes.size() > target.max_size() - target.size()) {
-        throw std::length_error("inbound buffer length overflow");
-    }
-    const auto needed = target.size() + bytes.size();
-    if (needed <= target.capacity()) {
-        target.insert(target.end(), bytes.begin(), bytes.end());
-        return;
-    }
-    const auto previous = reservation.bytes();
-    const auto current_capacity = target.capacity();
-    const auto doubled = current_capacity > target.max_size() / 2 ? target.max_size() : current_capacity * 2;
-    const auto capacity = (std::max)(needed, doubled);
-    if (capacity > previous) {
-        reservation.resize_to(capacity);
-    }
-    try {
-        std::vector<std::byte> replacement;
-        replacement.reserve(capacity);
-        replacement.insert(replacement.end(), target.begin(), target.end());
-        replacement.insert(replacement.end(), bytes.begin(), bytes.end());
-        const auto final_capacity = replacement.capacity();
-        if (final_capacity > reservation.bytes()) {
-            reservation.resize_to(final_capacity);
-        }
-        target.swap(replacement);
-        std::vector<std::byte>{}.swap(replacement);
-        reservation.shrink_to(final_capacity);
-    } catch (...) {
-        reservation.shrink_to(previous);
-        throw;
-    }
-}
+void inbound_append_bytes(std::vector<std::byte>& target, inbound_buffer_reservation& reservation, byte_view bytes);
 
 template <typename write_type>
 inline decltype(auto) with_inbound_io_capacity(inbound_buffer_reservation& reservation, std::size_t capacity, write_type write) {

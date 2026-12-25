@@ -23,7 +23,6 @@
 #include "client/pool/http_client_idle_lru.h"
 #include "client/pool/http_client_pool.h"
 #include "client/response/http_client_response_state.h"
-#include "http3_datagram_queue.h"
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http3_connection.h"
@@ -37,6 +36,7 @@
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_timer.h"
+#include "transport/quic/http3_datagram_queue.h"
 #include "transport/quic/http3_quic_driver.h"
 
 namespace ruvia::detail {

@@ -87,33 +87,7 @@ enum class http_response_compression_status : std::uint8_t {
 // identity, or a handler supplied a pre-encoded representation the client
 // excluded. Bodyless statuses are representation-free and therefore never
 // need a content-coding fallback.
-[[nodiscard]] inline bool http_response_coding_fallback_forbidden(const http_response_coding_selection& selection, http_known_method request_method, const http_response& response, const http_request* request = nullptr) {
-    if (!plan_http_response_body(request_method, response.status()).status_allows_body()) {
-        return false;
-    }
-    // An empty 416 carries no content and so no coding to negotiate; its
-    // Content-Range describes the selected representation (RFC 9110 15.5.17).
-    if (response.status() == http_status::range_not_satisfiable && response.body_segment_count() == 0) {
-        return false;
-    }
-    switch (evaluate_http_response_content_coding(selection, response, request)) {
-        case http_response_content_coding_status::accepted:
-            return false;
-        case http_response_content_coding_status::not_acceptable:
-        case http_response_content_coding_status::invalid:
-            return true;
-        case http_response_content_coding_status::absent:
-            break;
-    }
-    if (!selection.acceptable()) {
-        return true;
-    }
-    if (selection.coding() == http_content_coding::identity || selection.identity_accepted()) {
-        return false;
-    }
-    // This guard targets only the framework's silent identity fallback.
-    return true;
-}
+[[nodiscard]] bool http_response_coding_fallback_forbidden(const http_response_coding_selection& selection, http_known_method request_method, const http_response& response, const http_request* request = nullptr);
 
 // Outcome of the synchronous compression phase for an in-memory body. An
 // eligible body above sync_bytes_ on a worker with a blocking pool is left as
@@ -198,29 +172,9 @@ private:
 // incompressible media, or an existing file body can leave the response as
 // identity. If the client explicitly excluded identity, that policy fallback
 // is a 406 outcome; an encoder failure is surfaced separately as a 500.
-[[nodiscard]] inline bool http_response_needs_not_acceptable(const http_response_coding_policy& policy, const http_request& request, const http_response& response) {
-    const auto* selection = policy.selection();
-    if (selection == nullptr) {
-        return false;
-    }
-    return http_response_coding_fallback_forbidden(*selection, request.known_method(), response, &request);
-}
+[[nodiscard]] bool http_response_needs_not_acceptable(const http_response_coding_policy& policy, const http_request& request, const http_response& response);
 
-[[nodiscard]] inline std::optional<http_error_view> http_buffered_response_preparation_error(const http_response_coding_policy& policy, const http_request& request, const http_response& response, http_response_compression_status compression) {
-    const auto* selection = policy.selection();
-    if (selection != nullptr && selection->coding() != http_content_coding::identity && !selection->identity_accepted() && plan_http_response_body(request.known_method(), response.status()).status_allows_body()) {
-        if (compression == http_response_compression_status::failed) {
-            return http_error_view{.status_ = http_status::internal_server_error, .code_ = "response_compression_failed", .message_ = "response compression failed"};
-        }
-        if (compression == http_response_compression_status::unavailable) {
-            return http_error_view{.status_ = http_status::service_unavailable, .code_ = "blocking_pool_unavailable", .message_ = "blocking pool cannot accept the operation"};
-        }
-    }
-    if (http_response_needs_not_acceptable(policy, request, response)) {
-        return http_not_acceptable_coding_error();
-    }
-    return std::nullopt;
-}
+[[nodiscard]] std::optional<http_error_view> http_buffered_response_preparation_error(const http_response_coding_policy& policy, const http_request& request, const http_response& response, http_response_compression_status compression);
 
 enum class buffered_response_recovery_action : std::uint8_t { ready,
     respond_error,
@@ -243,22 +197,7 @@ public:
         return stage_ != stage::application;
     }
 
-    [[nodiscard]] buffered_response_recovery_step advance(http_response_coding_policy& policy, const http_request& request, const http_response& response, http_response_compression_status compression) {
-        if (stage_ == stage::terminal) {
-            return {};
-        }
-        auto error = http_buffered_response_preparation_error(policy, request, response, compression);
-        if (!error.has_value()) {
-            return {};
-        }
-        if (stage_ == stage::application && !response.status().is_error()) {
-            stage_ = stage::negotiated_error;
-            return {buffered_response_recovery_action::respond_error, std::move(error)};
-        }
-        policy = http_response_coding_policy::disabled();
-        stage_ = stage::terminal;
-        return {buffered_response_recovery_action::prepare_terminal, std::nullopt};
-    }
+    [[nodiscard]] buffered_response_recovery_step advance(http_response_coding_policy& policy, const http_request& request, const http_response& response, http_response_compression_status compression);
 
 private:
     enum class stage : std::uint8_t { application,

@@ -108,21 +108,7 @@ template <typename socket_type, typename const_buffer_sequence_type>
 // gather write of the same parts is equivalent on the wire, so failing to
 // allocate only selects that fallback: false leaves `output` unchanged. The
 // reservation is the only allocation; the appends then fit.
-[[nodiscard]] inline bool try_coalesce_tls_frame(http_response_head_buffer& output, std::initializer_list<std::string_view> parts) noexcept {
-    std::size_t total = 0;
-    for (const auto part : parts) {
-        total += part.size();
-    }
-    try {
-        output.reserve_additional(total);
-    } catch (const std::bad_alloc&) {
-        return false;
-    }
-    for (const auto part : parts) {
-        output.append(part);
-    }
-    return true;
-}
+[[nodiscard]] bool try_coalesce_tls_frame(http_response_head_buffer& output, std::initializer_list<std::string_view> parts) noexcept;
 
 // A write either accepts every byte or ends with an error.
 struct connection_write_outcome final {
@@ -419,20 +405,7 @@ private:
     bool truncated_;
 };
 
-[[nodiscard]] inline std::invalid_argument make_http1_response_head_exception(::ruvia::http_response_head_error error) {
-    switch (error) {
-        case ::ruvia::http_response_head_error::response_plan_mismatch:
-            return std::invalid_argument("HTTP/1 response write plan does not match response");
-        case ::ruvia::http_response_head_error::invalid_state:
-            return std::invalid_argument("HTTP/1 response head is not valid for the current state");
-        case ::ruvia::http_response_head_error::closed:
-            return std::invalid_argument("HTTP/1 connection is closed");
-        case ::ruvia::http_response_head_error::peer_stream_limit_reached:
-        case ::ruvia::http_response_head_error::invalid_message:
-            return std::invalid_argument("HTTP/1 response head cannot be serialized");
-    }
-    return std::invalid_argument("HTTP/1 response head cannot be serialized");
-}
+[[nodiscard]] std::invalid_argument make_http1_response_head_exception(::ruvia::http_response_head_error error);
 
 // A route's buffered response broke the HTTP/1 final-response rules, so it
 // cannot be committed. The session replaces it through the exception handler

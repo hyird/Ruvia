@@ -20,10 +20,10 @@
 #include <vector>
 
 #include "context/context_access.h"
-#include "http_content_decode.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/context.h"
+#include "ruvia/detail/http_content_decode.h"
 #include "ruvia/http_codec_memory.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_content_coding.h"

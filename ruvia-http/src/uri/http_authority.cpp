@@ -9,11 +9,11 @@
 #include <string>
 #include <string_view>
 
-#include "fnv1a.h"
-#include "http_uri_host.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/detail/fnv1a.h"
+#include "ruvia/detail/http_uri_host.h"
 #include "ruvia/url_encoding.h"
 #include "uri/http_uri_syntax.h"
 

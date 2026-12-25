@@ -15,9 +15,9 @@
 #include <vector>
 
 #include "file/response_file.h"
-#include "fnv1a.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/detail/fnv1a.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_date.h"
@@ -224,101 +224,7 @@ template <typename char_value_type>
     return {};
 }
 
-[[nodiscard]] inline std::string_view guess_static_file_content_type_from_extension(std::string_view lower_extension) noexcept {
-    switch (lower_extension.size()) {
-        case 3U:
-            if (lower_extension == ".js") {
-                return "text/javascript; charset=utf-8";
-            }
-            break;
-        case 4U:
-            if (lower_extension == ".htm") {
-                return "text/html; charset=utf-8";
-            }
-            if (lower_extension == ".css") {
-                return "text/css; charset=utf-8";
-            }
-            if (lower_extension == ".mjs") {
-                return "text/javascript; charset=utf-8";
-            }
-            if (lower_extension == ".txt" || lower_extension == ".log") {
-                return "text/plain; charset=utf-8";
-            }
-            if (lower_extension == ".png") {
-                return "image/png";
-            }
-            if (lower_extension == ".jpg") {
-                return "image/jpeg";
-            }
-            if (lower_extension == ".gif") {
-                return "image/gif";
-            }
-            if (lower_extension == ".svg") {
-                return "image/svg+xml";
-            }
-            if (lower_extension == ".bmp") {
-                return "image/bmp";
-            }
-            if (lower_extension == ".ico" || lower_extension == ".cur") {
-                return "image/vnd.microsoft.icon";
-            }
-            if (lower_extension == ".ttf") {
-                return "font/ttf";
-            }
-            if (lower_extension == ".otf") {
-                return "font/otf";
-            }
-            if (lower_extension == ".eot") {
-                return "application/vnd.ms-fontobject";
-            }
-            if (lower_extension == ".xml" || lower_extension == ".xsl") {
-                return "text/xml; charset=utf-8";
-            }
-            if (lower_extension == ".map") {
-                return "application/json; charset=utf-8";
-            }
-            break;
-        case 5U:
-            if (lower_extension == ".html") {
-                return "text/html; charset=utf-8";
-            }
-            if (lower_extension == ".json") {
-                return "application/json; charset=utf-8";
-            }
-            if (lower_extension == ".jpeg") {
-                return "image/jpeg";
-            }
-            if (lower_extension == ".wasm") {
-                return "application/wasm";
-            }
-            if (lower_extension == ".apng") {
-                return "image/apng";
-            }
-            if (lower_extension == ".avif") {
-                return "image/avif";
-            }
-            if (lower_extension == ".webp") {
-                return "image/webp";
-            }
-            if (lower_extension == ".woff") {
-                return "font/woff";
-            }
-            break;
-        case 6U:
-            if (lower_extension == ".woff2") {
-                return "font/woff2";
-            }
-            break;
-        case 12U:
-            if (lower_extension == ".webmanifest") {
-                return "application/manifest+json; charset=utf-8";
-            }
-            break;
-        default:
-            break;
-    }
-    return "application/octet-stream";
-}
+[[nodiscard]] std::string_view guess_static_file_content_type_from_extension(std::string_view lower_extension) noexcept;
 
 template <typename char_value_type>
 [[nodiscard]] inline std::string_view guess_static_file_content_type_from_path_view(std::basic_string_view<char_value_type> path) noexcept {
@@ -342,25 +248,7 @@ template <typename char_value_type>
 // representation) content coding, so any change to one of them yields a new
 // ETag. Hashing keeps the field short and does not disclose the volume and
 // file index the identity words carry.
-[[nodiscard]] inline std::array<char, static_file_etag_size> format_static_file_snapshot_etag(std::uint64_t size, std::uint64_t modified_token, http_response_file_identity identity, http_content_coding coding = http_content_coding::identity) noexcept {
-    auto hash = fnv1a_accumulate_integer(fnv1a_offset_basis, size);
-    hash = fnv1a_accumulate_integer(hash, modified_token);
-    for (const auto word : identity.words()) {
-        hash = fnv1a_accumulate_integer(hash, word);
-    }
-    if (coding != http_content_coding::identity) {
-        hash = fnv1a_accumulate(hash, http_content_coding_token(coding));
-    }
-    std::array<std::byte, sizeof(hash)> digest{};
-    for (std::size_t i = 0; i < digest.size(); ++i) {
-        digest[i] = static_cast<std::byte>(hash >> ((digest.size() - 1 - i) * 8U));
-    }
-    std::array<char, static_file_etag_size> output{};
-    output.front() = '"';
-    (void)encode_lower_hex(std::span<char>(output).subspan(1, 2U * digest.size()), digest);
-    output.back() = '"';
-    return output;
-}
+[[nodiscard]] std::array<char, static_file_etag_size> format_static_file_snapshot_etag(std::uint64_t size, std::uint64_t modified_token, http_response_file_identity identity, http_content_coding coding = http_content_coding::identity) noexcept;
 
 [[nodiscard]] constexpr static_root_resident_options make_static_root_resident_options(const static_root_options& options) noexcept {
     if (!options.resident_max_bytes_.has_value() || !options.resident_budget_bytes_.has_value()) {

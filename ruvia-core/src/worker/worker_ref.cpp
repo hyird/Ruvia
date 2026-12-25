@@ -11,11 +11,11 @@
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/delivery_result.h"
+#include "ruvia/detail/worker_io_timer.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/worker_completion_node.h"
 #include "worker/worker_dispatcher.h"
-#include "worker_io_timer.h"
 
 namespace ruvia {
 

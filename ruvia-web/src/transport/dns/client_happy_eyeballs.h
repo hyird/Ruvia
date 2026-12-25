@@ -10,6 +10,7 @@
 
 #include <asio/ip/tcp.hpp>
 
+#include "ruvia/detail/worker_io_timer.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
@@ -17,7 +18,6 @@
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
-#include "worker_io_timer.h"
 
 namespace ruvia::detail {
 

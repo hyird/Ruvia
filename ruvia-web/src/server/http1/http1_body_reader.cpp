@@ -13,9 +13,9 @@
 
 #include <asio/error.hpp>
 
-#include "http_validated_trailers_access.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/detail/http_validated_trailers_access.h"
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http1_message_body.h"
 #include "ruvia/http_error.h"

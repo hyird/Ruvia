@@ -21,7 +21,7 @@
 
 #include "coding/http_compression_codec.h"
 #include "fields/http_field_text.h"
-#include "http_content_decode.h"
+#include "ruvia/detail/http_content_decode.h"
 #include "ruvia/http_content_coding.h"
 
 namespace ruvia {

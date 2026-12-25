@@ -10,11 +10,11 @@
 #include <asio/io_context.hpp>
 #include <asio/ssl/context.hpp>
 
-#include "indexed_waiter_directory.h"
 #include "redis/connection/redis_config_storage.h"
 #include "redis/connection/redis_connection.h"
 #include "ruvia/capability_scope.h"
 #include "ruvia/client_tcp_transport.h"
+#include "ruvia/detail/indexed_waiter_directory.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/redis_executor.h"

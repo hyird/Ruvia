@@ -15,7 +15,7 @@
 #include <utility>
 
 #include "context/response_coding_policy.h"
-#include "http_multiplexed_stream_access.h"
+#include "ruvia/detail/http_multiplexed_stream_access.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_stream.h"
 #include "transport/tcp/server_socket_stream.h"

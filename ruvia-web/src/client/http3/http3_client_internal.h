@@ -22,7 +22,7 @@
 #include "client/exchange/http_client_deadlines.h"
 #include "client/http3/http3_client_connection.h"
 #include "client/pool/http_client_idle_lru.h"
-#include "indexed_stream_table.h"
+#include "ruvia/detail/indexed_stream_table.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/http3_connection.h"
 #include "ruvia/http3_quic_connection.h"

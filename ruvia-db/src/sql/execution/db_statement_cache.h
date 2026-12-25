@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-#include "fnv1a.h"
+#include "ruvia/detail/fnv1a.h"
 
 namespace ruvia::detail {
 

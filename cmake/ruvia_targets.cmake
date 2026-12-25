@@ -135,7 +135,7 @@ endfunction()
 
 function(ruvia_assert_component_header_path component relative_path)
     set(_ruvia_expected_header_root "include/ruvia")
-    if(NOT relative_path MATCHES "^${_ruvia_expected_header_root}/[^/]+\\.h$")
+    if(NOT relative_path MATCHES "^${_ruvia_expected_header_root}/(detail/)?[^/]+\\.h$")
         message(FATAL_ERROR
             "${component} cannot install a header outside ${_ruvia_expected_header_root}: ${relative_path}")
     endif()
@@ -156,9 +156,11 @@ endfunction()
 function(ruvia_install_public_headers component)
     foreach(_ruvia_header IN LISTS ARGN)
         ruvia_assert_component_header_path(${component} "${_ruvia_header}")
+        cmake_path(GET _ruvia_header PARENT_PATH _ruvia_header_dir)
+        cmake_path(RELATIVE_PATH _ruvia_header_dir BASE_DIRECTORY "include" OUTPUT_VARIABLE _ruvia_install_subdir)
         install(
             FILES "${CMAKE_CURRENT_SOURCE_DIR}/${_ruvia_header}"
-            DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ruvia"
+            DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/${_ruvia_install_subdir}"
             COMPONENT ${component}
         )
     endforeach()

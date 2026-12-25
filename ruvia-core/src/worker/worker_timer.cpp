@@ -20,13 +20,13 @@
 #include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
 
+#include "ruvia/detail/worker_io_timer.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/worker_ref.h"
 #include "worker/worker_dispatcher.h"
-#include "worker_io_timer.h"
 
 namespace ruvia {
 

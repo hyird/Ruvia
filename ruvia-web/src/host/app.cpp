@@ -17,7 +17,6 @@
 
 #include <openssl/ssl.h>
 
-#include "config_validation.h"
 #include "file/static_root_publisher.h"
 #include "host/app_state.h"
 #include "host/locked_vector_ops.h"
@@ -25,6 +24,8 @@
 #include "host/web_worker_runtime.h"
 #include "routing/route_table.h"
 #include "ruvia/controller.h"
+#include "ruvia/detail/config_validation.h"
+#include "ruvia/detail/worker_capacity.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_server.h"
 #include "ruvia/middleware.h"
@@ -34,7 +35,6 @@
 #include "ruvia/worker_ref.h"
 #include "server/connection/connection_lifecycle.h"
 #include "server/server_options.h"
-#include "worker_capacity.h"
 #if defined(_WIN32)
 #include "server/listener/windows_acceptor.h"
 #endif

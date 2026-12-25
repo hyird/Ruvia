@@ -14,6 +14,7 @@
 
 #include "event_loop/event_loop_state.h"
 #include "ruvia/blocking_pool.h"
+#include "ruvia/detail/worker_capacity.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/function_ref.h"
@@ -24,7 +25,6 @@
 #include "ruvia/worker_runtime.h"
 #include "task/join_dependency.h"
 #include "worker/worker_dispatcher.h"
-#include "worker_capacity.h"
 
 namespace ruvia {
 

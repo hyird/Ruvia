@@ -151,6 +151,20 @@ ruvia_feature(HTTP
         include/ruvia/websocket_frame.h
         include/ruvia/websocket_handshake.h
         include/ruvia/websocket_handshake_common.h
+        include/ruvia/detail/civil_date.h
+        include/ruvia/detail/fnv1a.h
+        include/ruvia/detail/form_url_encoding.h
+        include/ruvia/detail/http1_client_output.h
+        include/ruvia/detail/http_content_decode.h
+        include/ruvia/detail/http_multipart_ranges.h
+        include/ruvia/detail/http_multiplexed_stream_access.h
+        include/ruvia/detail/http_uri_host.h
+        include/ruvia/detail/http_validated_trailers_access.h
+        include/ruvia/detail/indexed_stream_table.h
+        include/ruvia/detail/request_cookie.h
+        include/ruvia/detail/request_negotiation.h
+        include/ruvia/detail/response_header_batch.h
+        include/ruvia/detail/x86_features.h
 )
 
 ruvia_feature(HTTP FEATURE HTTP2 PUBLIC
@@ -195,4 +209,5 @@ ruvia_feature(HTTP FEATURE HTTP3 PUBLIC
         include/ruvia/http3_observation.h
         include/ruvia/http3_quic_connection.h
         include/ruvia/quic_types.h
+        include/ruvia/detail/http3_quic_output_access.h
 )

@@ -10,10 +10,10 @@
 #include <asio/io_context.hpp>
 
 #include "event_loop/event_loop_state.h"
+#include "ruvia/detail/worker_capacity.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/move_only_function.h"
 #include "worker/worker_dispatcher.h"
-#include "worker_capacity.h"
 
 namespace ruvia {
 

@@ -15,13 +15,13 @@
 #include "capability/worker_state.h"
 #include "context/context_services.h"
 #include "routing/rate_limit.h"
+#include "ruvia/detail/worker_io_timer.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
-#include "worker_io_timer.h"
 
 // The application capabilities one worker owns: HTTP clients, worker state,
 // the rate limiter, and optional type-erased capability extensions, from

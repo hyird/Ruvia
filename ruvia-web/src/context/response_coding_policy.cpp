@@ -210,4 +210,70 @@ task<http_response_compression_status> compress_response_offloaded(http_response
     }
 }
 
+bool http_response_coding_fallback_forbidden(const http_response_coding_selection& selection, http_known_method request_method, const http_response& response, const http_request* request) {
+    if (!plan_http_response_body(request_method, response.status()).status_allows_body()) {
+        return false;
+    }
+    if (response.status() == http_status::range_not_satisfiable && response.body_segment_count() == 0) {
+        return false;
+    }
+    switch (evaluate_http_response_content_coding(selection, response, request)) {
+        case http_response_content_coding_status::accepted:
+            return false;
+        case http_response_content_coding_status::not_acceptable:
+        case http_response_content_coding_status::invalid:
+            return true;
+        case http_response_content_coding_status::absent:
+            break;
+    }
+    if (!selection.acceptable()) {
+        return true;
+    }
+    if (selection.coding() == http_content_coding::identity || selection.identity_accepted()) {
+        return false;
+    }
+    return true;
+}
+
+bool http_response_needs_not_acceptable(const http_response_coding_policy& policy, const http_request& request, const http_response& response) {
+    const auto* selection = policy.selection();
+    if (selection == nullptr) {
+        return false;
+    }
+    return http_response_coding_fallback_forbidden(*selection, request.known_method(), response, &request);
+}
+
+std::optional<http_error_view> http_buffered_response_preparation_error(const http_response_coding_policy& policy, const http_request& request, const http_response& response, http_response_compression_status compression) {
+    const auto* selection = policy.selection();
+    if (selection != nullptr && selection->coding() != http_content_coding::identity && !selection->identity_accepted() && plan_http_response_body(request.known_method(), response.status()).status_allows_body()) {
+        if (compression == http_response_compression_status::failed) {
+            return http_error_view{.status_ = http_status::internal_server_error, .code_ = "response_compression_failed", .message_ = "response compression failed"};
+        }
+        if (compression == http_response_compression_status::unavailable) {
+            return http_error_view{.status_ = http_status::service_unavailable, .code_ = "blocking_pool_unavailable", .message_ = "blocking pool cannot accept the operation"};
+        }
+    }
+    if (http_response_needs_not_acceptable(policy, request, response)) {
+        return http_not_acceptable_coding_error();
+    }
+    return std::nullopt;
+}
+
+buffered_response_recovery_step buffered_response_recovery::advance(http_response_coding_policy& policy, const http_request& request, const http_response& response, http_response_compression_status compression) {
+    if (stage_ == stage::terminal) {
+        return {};
+    }
+    auto error = http_buffered_response_preparation_error(policy, request, response, compression);
+    if (!error.has_value()) {
+        return {};
+    }
+    if (stage_ == stage::application && !response.status().is_error()) {
+        stage_ = stage::negotiated_error;
+        return {buffered_response_recovery_action::respond_error, std::move(error)};
+    }
+    policy = http_response_coding_policy::disabled();
+    stage_ = stage::terminal;
+    return {buffered_response_recovery_action::prepare_terminal, std::nullopt};
+}
+
 }  // namespace ruvia::detail

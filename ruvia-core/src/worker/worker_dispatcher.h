@@ -19,6 +19,7 @@
 #include <asio/io_context.hpp>
 #include <asio/post.hpp>
 
+#include "ruvia/detail/worker_capacity.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/move_only_function.h"
@@ -27,7 +28,6 @@
 #include "worker/worker_lanes.h"
 #include "worker/worker_shutdown_registry.h"
 #include "worker/worker_timer_queue.h"
-#include "worker_capacity.h"
 
 namespace ruvia::detail {
 

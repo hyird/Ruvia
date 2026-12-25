@@ -16,10 +16,10 @@
 
 #include "context/context_access.h"
 #include "file/static_root_index.h"
-#include "fnv1a.h"
 #include "routing/route_path_segment.h"
 #include "ruvia/context.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/detail/fnv1a.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_connect_udp.h"

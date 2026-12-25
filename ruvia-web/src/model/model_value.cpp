@@ -15,10 +15,10 @@
 #include <utility>
 #include <vector>
 
-#include "civil_date.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/crypto.h"
+#include "ruvia/detail/civil_date.h"
 #include "ruvia/model_containers.h"
 #include "ruvia/model_scalars.h"
 #include "security/siphash.h"

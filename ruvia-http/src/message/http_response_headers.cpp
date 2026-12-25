@@ -22,9 +22,9 @@
 #include "message/http_connection_fields.h"
 #include "message/http_message_access.h"
 #include "message/http_wire_writer.h"
-#include "response_header_batch.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/detail/response_header_batch.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_cors.h"
 #include "ruvia/http_field_syntax.h"
@@ -1326,5 +1326,79 @@ void merge_http_vary_token(editable_http_headers headers, std::string_view token
 void http_response_headers::add_vary_token(std::string_view token) {
     merge_http_vary_token(*this, token);
 }
+
+namespace detail {
+
+bool http_connection_option_conflicts_with_managed_field(std::string_view option) noexcept {
+    const auto& field = classify_http_field_name(option);
+    switch (field.kind_) {
+        case http_field_kind::other:
+            if (http_ascii_equals_ignore_case(option, "X-Forwarded-Host")) {
+                return true;
+            }
+            break;
+        case http_field_kind::connection:
+        case http_field_kind::upgrade:
+        case http_field_kind::sec_websocket_extensions:
+        case http_field_kind::te:
+        case http_field_kind::proxy_authorization:
+            return false;
+        case http_field_kind::forwarded:
+        case http_field_kind::x_forwarded_for:
+        case http_field_kind::x_forwarded_proto:
+        case http_field_kind::accept:
+        case http_field_kind::accept_encoding:
+        case http_field_kind::access_control_request_headers:
+        case http_field_kind::access_control_request_method:
+        case http_field_kind::authorization:
+        case http_field_kind::content_encoding:
+        case http_field_kind::content_length:
+        case http_field_kind::content_type:
+        case http_field_kind::transfer_encoding:
+        case http_field_kind::cookie:
+        case http_field_kind::expect:
+        case http_field_kind::host:
+        case http_field_kind::if_match:
+        case http_field_kind::if_modified_since:
+        case http_field_kind::if_none_match:
+        case http_field_kind::if_range:
+        case http_field_kind::if_unmodified_since:
+        case http_field_kind::origin:
+        case http_field_kind::range:
+        case http_field_kind::sec_websocket_key:
+        case http_field_kind::sec_websocket_protocol:
+        case http_field_kind::sec_websocket_version:
+        case http_field_kind::user_agent:
+        case http_field_kind::trailer:
+            return true;
+    }
+    const auto known_bit = field.response_bit_;
+    return (known_bit & ~(response_header_connection | response_header_upgrade | response_header_keep_alive | response_header_proxy_connection)) != 0;
+}
+
+http_field_list_parse_status http_connection_options::parse_field(std::string_view field_value, http_connection_field_role role) noexcept {
+    auto parsed_bits = state_;
+    const auto status = http_visit_token_list(field_value, role == http_connection_field_role::sender ? http_field_list_role::sender : http_field_list_role::recipient, [&parsed_bits, role](std::string_view option) noexcept {
+        if (role == http_connection_field_role::sender ? http_connection_option_conflicts_with_managed_field(option) : http_connection_option_names_protected_field(option, role)) {
+            return false;
+        }
+        if (http_ascii_equals_ignore_case(option, "close")) {
+            parsed_bits |= bit(http_connection_option::close);
+        } else if (http_ascii_equals_ignore_case(option, http_connection_keep_alive_option)) {
+            parsed_bits |= bit(http_connection_option::keep_alive);
+        } else if (http_ascii_equals_ignore_case(option, http_connection_upgrade_option)) {
+            parsed_bits |= bit(http_connection_option::upgrade);
+        } else if (http_ascii_equals_ignore_case(option, "TE")) {
+            parsed_bits |= bit(http_connection_option::te);
+        }
+        return true;
+    });
+    if (status == http_field_list_parse_status::ok) {
+        state_ = static_cast<std::uint8_t>(parsed_bits | field_present_bit);
+    }
+    return status;
+}
+
+}  // namespace detail
 
 }  // namespace ruvia

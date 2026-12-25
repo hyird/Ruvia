@@ -24,9 +24,9 @@
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2/ngtcp2_crypto.h>
 
-#include "fnv1a.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/crypto.h"
+#include "ruvia/detail/fnv1a.h"
 #include "ruvia/failure_report.h"
 #include "server/connection/connection_lifecycle.h"
 #include "server/http3/http3_session.h"

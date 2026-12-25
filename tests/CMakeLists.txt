@@ -56,7 +56,7 @@ if(RUVIA_BUILD_WEB)
         ${RUVIA_OPENSSL_DEFINITIONS}
         RUVIA_TEST_TEMP_ROOT="${PROJECT_BINARY_DIR}/test-tmp")
     ruvia_configure_development_target(ruvia_test_pch_web)
-    target_precompile_headers(ruvia_test_pch_web PRIVATE support/test_pch.h)
+    target_precompile_headers(ruvia_test_pch_web PRIVATE support/test_pch_web.h)
 endif()
 
 if("db" IN_LIST _ruvia_components)
@@ -104,7 +104,7 @@ if("db" IN_LIST _ruvia_components)
         ${RUVIA_OPENSSL_DEFINITIONS}
         RUVIA_TEST_TEMP_ROOT="${PROJECT_BINARY_DIR}/test-tmp")
     ruvia_configure_development_target(ruvia_test_pch_db)
-    target_precompile_headers(ruvia_test_pch_db PRIVATE support/test_pch.h)
+    target_precompile_headers(ruvia_test_pch_db PRIVATE support/test_pch_db.h)
 endif()
 
 function(ruvia_add_test name lib)

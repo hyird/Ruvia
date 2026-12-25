@@ -24,9 +24,8 @@
 #include "context/context_access.h"
 #include "context/http_request_admission.h"
 #include "file/response_file.h"
-#include "http3_datagram_queue.h"
-#include "indexed_stream_table.h"
 #include "routing/route_table.h"
+#include "ruvia/detail/indexed_stream_table.h"
 #include "ruvia/http3_quic_connection.h"
 #include "ruvia/http3_quic_tls.h"
 #include "ruvia/http_request_body_failure.h"
@@ -44,6 +43,7 @@
 #include "server/http3/http3_endpoint.h"
 #include "server/listener/server_listener.h"
 #include "server/multiplexed/multiplexed_stream_state.h"
+#include "transport/quic/http3_datagram_queue.h"
 #include "transport/quic/http3_quic_driver.h"
 #include "transport/tls/tls_server.h"
 

@@ -7,7 +7,7 @@
 #include <span>
 #include <string_view>
 
-#include "civil_date.h"
+#include "ruvia/detail/civil_date.h"
 #include "ruvia/http_date.h"
 
 namespace ruvia::detail {

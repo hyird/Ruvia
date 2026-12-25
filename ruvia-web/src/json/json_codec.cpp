@@ -23,7 +23,7 @@
 #endif
 
 #ifdef RUVIA_AVX2_DISPATCH
-#include "x86_features.h"
+#include "ruvia/detail/x86_features.h"
 #endif
 
 namespace ruvia::detail {

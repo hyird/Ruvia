@@ -10,6 +10,7 @@ ruvia_feature(WEB
         src/server/connection/worker_connections.cpp
 
         src/server/http1/http1_body_reader.cpp
+        src/server/http1/http1_request_dispatch.cpp
         src/server/http1/http1_response_writer.cpp
         src/server/http1/http1_server_session.cpp
 

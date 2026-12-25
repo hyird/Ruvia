@@ -21,10 +21,10 @@
 
 #include "redis/command/redis_codec.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/detail/worker_io_timer.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/worker_signal.h"
-#include "worker_io_timer.h"
 
 namespace ruvia::detail {
 namespace {

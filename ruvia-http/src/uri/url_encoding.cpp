@@ -9,8 +9,8 @@
 #include <utility>
 
 #include "fields/http_field_text.h"
-#include "form_url_encoding.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/detail/form_url_encoding.h"
 #include "uri/http_uri_syntax.h"
 
 namespace ruvia {

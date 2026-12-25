@@ -9,13 +9,13 @@
 #include <utility>
 
 #include "ruvia/blocking_pool.h"
+#include "ruvia/detail/worker_io_timer.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/wait_result.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_wait.h"
-#include "worker_io_timer.h"
 
 namespace ruvia {
 

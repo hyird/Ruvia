@@ -9,8 +9,8 @@
 #include <string_view>
 #include <utility>
 
-#include "form_url_encoding.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/detail/form_url_encoding.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_field_syntax.h"

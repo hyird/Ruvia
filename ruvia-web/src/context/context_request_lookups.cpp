@@ -15,14 +15,14 @@
 #include <vector>
 
 #include "context/context_request_storage.h"
-#include "request_cookie.h"
-#include "request_negotiation.h"
 #include "routing/route_table.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/context_request.h"
 #include "ruvia/crypto.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/detail/request_cookie.h"
+#include "ruvia/detail/request_negotiation.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_error.h"

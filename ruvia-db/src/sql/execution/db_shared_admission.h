@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-#include "indexed_waiter_directory.h"
+#include "ruvia/detail/indexed_waiter_directory.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/slot_pool.h"

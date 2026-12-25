@@ -38,6 +38,7 @@
 #include "ruvia/asio_bridge.h"
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/client_tls.h"
+#include "ruvia/detail/worker_io_timer.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
@@ -46,7 +47,6 @@
 #include "transport/tcp/transport_stream_end.h"
 #include "transport/tls/openssl_raii.h"
 #include "transport/tls/tls.h"
-#include "worker_io_timer.h"
 
 namespace ruvia {
 

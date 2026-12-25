@@ -1,11 +1,6 @@
 add_library(ruvia-db STATIC)
 
 ruvia_configure_library(ruvia-db db)
-target_include_directories(ruvia-db PRIVATE
-    "${PROJECT_SOURCE_DIR}/internal/common"
-    "${PROJECT_SOURCE_DIR}/internal/core"
-    "${PROJECT_SOURCE_DIR}/internal/web"
-)
 
 if(RUVIA_ENABLE_MARIADB AND APPLE AND PROJECT_IS_TOP_LEVEL AND VCPKG_INSTALLED_DIR AND VCPKG_TARGET_TRIPLET)
     # vcpkg repeats static archives by path. Reuse HTTP/Web's targets so

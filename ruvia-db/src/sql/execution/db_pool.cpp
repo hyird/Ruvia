@@ -18,12 +18,12 @@
 #include <variant>
 #include <vector>
 
-#include "config_validation.h"
 #include "ruvia/client_tls.h"
 #include "ruvia/db_pipeline.h"
 #include "ruvia/db_stream_result.h"
 #include "ruvia/db_transaction.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/detail/config_validation.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/failure_report.h"

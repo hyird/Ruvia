@@ -8,6 +8,7 @@ ruvia_feature(WEB
         src/client/http1/http1_client_exchange.cpp
 
         src/client/pool/http_client_advertisement.cpp
+        src/client/pool/http_client_config_storage.cpp
         src/client/pool/http_client_connection.cpp
         src/client/pool/http_client_dns.cpp
         src/client/pool/http_client_pool.cpp

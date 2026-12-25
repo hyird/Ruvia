@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <utility>
 
-#include "indexed_waiter_directory.h"
+#include "ruvia/detail/indexed_waiter_directory.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"

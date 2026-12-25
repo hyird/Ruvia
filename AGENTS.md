@@ -51,7 +51,7 @@
   - 事务独占连接且禁读写查询缓存，缓存失效在释放槽位后执行。
   - 流式查询各出口精确归还连接一次，Redis 流水线池与阻塞池隔离。
 - **工程与构建**
-  - 公开头单层放 `include/ruvia/*.h`（跨库私有放 `internal/` 属 `ruvia::detail`），无 PCH 独立自包含且最小 `#include`。
+  - 公开头单层放 `include/ruvia/*.h`，跨库私有头放归属库 `include/ruvia/detail/*.h`（属 `ruvia::detail`，禁建顶层 `internal/` 目录），单库私有头放各自 `src/`；无 PCH 独立自包含且最小 `#include`。
   - 第三方 C 头仅在 `src/` 包含，纯非模板实现下沉 `.cpp`。
   - 影响公开布局/模板/`inline` 的宏由 CMake `PUBLIC` 导出，公开宏统一 `RUVIA_`、`__VA_OPT__` 与 `::ruvia::`。
   - 依赖与编译选项由 `vcpkg` 与仓库 CMake 统一管理，禁 `FetchContent`、`GLOB`、`gmock`、`gtest_discover_tests`。

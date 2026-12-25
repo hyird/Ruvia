@@ -20,8 +20,8 @@
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 
-#include "fnv1a.h"
 #include "ruvia/blocking_pool.h"
+#include "ruvia/detail/fnv1a.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"

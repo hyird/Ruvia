@@ -4,11 +4,6 @@ add_library(ruvia-core STATIC)
 
 ruvia_configure_library(ruvia-core core)
 
-target_include_directories(ruvia-core PRIVATE
-    "${PROJECT_SOURCE_DIR}/internal/common"
-    "${PROJECT_SOURCE_DIR}/internal/core"
-)
-
 # A prebuilt Core must not have references to mi_*: mimalloc's static archive
 # can define these and the allocator overrides in the same object file.
 # Only the final link chooses which backend resolves Core's allocator calls.

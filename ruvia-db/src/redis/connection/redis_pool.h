@@ -16,12 +16,12 @@
 #include <asio/io_context.hpp>
 #include <asio/ssl/context.hpp>
 
-#include "indexed_waiter_directory.h"
 #include "redis/command/redis_codec.h"
 #include "redis/connection/redis_config_storage.h"
 #include "redis/connection/redis_connection.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/client_tcp_transport.h"
+#include "ruvia/detail/indexed_waiter_directory.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/redis_executor.h"

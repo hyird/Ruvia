@@ -19,7 +19,7 @@
 
 #include "fields/http_field_text.h"
 #include "http2/http2_stream_state.h"
-#include "indexed_stream_table.h"
+#include "ruvia/detail/indexed_stream_table.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_frame.h"
 #include "ruvia/http_io_buffer.h"
@@ -70,115 +70,9 @@ public:
 
     // `prefix` is the complete control frame or preface, or just the DATA
     // header. Reservations precede mutation so failures leave state intact.
-    void append_segment(std::string_view prefix, data_payload data) {
-        const auto size = prefix.size() + data.bytes_.size() + data.padding_;
-        if (!std::in_range<std::uint32_t>(size)) {
-            throw std::length_error("HTTP/2 output buffer size overflow");
-        }
-        if (segments_.size() == segments_.capacity()) {
-            // Only observers borrow segment indices. Byte compaction is independent.
-            if (observer_depth_ == 0 && segment_offset_ != 0 && segment_offset_ >= segments_.size() - segment_offset_) {
-                segments_.erase(segments_.begin(), segments_.begin() + static_cast<std::ptrdiff_t>(segment_offset_));
-                segment_offset_ = 0;
-            } else {
-                reserve_geometric(segments_, segments_.size() + 1);
-            }
-        }
-        const std::size_t data_payload_bytes = data.stream_id_ != 0 ? size - http2_frame_header_bytes : 0;
-        std::size_t* pending_counter = nullptr;
-        bool inserted_counter = false;
-        if (data_payload_bytes != 0) {
-            auto [counter, inserted] = pending_data_by_stream_.try_emplace(data.stream_id_, std::size_t{0});
-            pending_counter = counter;
-            inserted_counter = inserted;
-        }
-        std::span<char> dst;
-        try {
-            dst = bytes_.prepare(size);
-        } catch (...) {
-            if (inserted_counter) {
-                pending_data_by_stream_.erase(data.stream_id_);
-            }
-            throw;
-        }
-        char* cursor = dst.data();
-        if (!prefix.empty()) {
-            std::memcpy(cursor, prefix.data(), prefix.size());
-            cursor += prefix.size();
-        }
-        if (data.padding_ != 0) {
-            *cursor++ = static_cast<char>(data.padding_ - 1);
-        }
-        if (!data.bytes_.empty()) {
-            std::memcpy(cursor, data.bytes_.data(), data.bytes_.size());
-            cursor += data.bytes_.size();
-        }
-        if (data.padding_ > 1) {
-            std::memset(cursor, 0, data.padding_ - 1);
-        }
-        bytes_.commit(size);
-        segments_.push_back({static_cast<std::uint32_t>(size), data.stream_id_});
-        if (pending_counter != nullptr) {
-            *pending_counter += data_payload_bytes;
-        }
-    }
+    void append_segment(std::string_view prefix, data_payload data);
 
-    [[nodiscard]] http2_output_batch_result drain_batch(std::size_t max_bytes, std::string& into, http2_data_output_observer observer, void* observer_context) {
-        if (!wants_write()) {
-            return {http2_output_batch_status::empty, 0};
-        }
-        const auto first = segment_offset_;
-        auto last = segments_.size();
-        auto batch_bytes = bytes_.size();
-        if (batch_bytes > max_bytes) {
-            // Even a zero budget takes the first whole segment. Every sum is
-            // bounded by the live suffix, not by the caller's budget.
-            batch_bytes = segments_[first].wire_bytes_;
-            last = first + 1;
-            while (last < segments_.size() && batch_bytes + segments_[last].wire_bytes_ <= max_bytes) {
-                batch_bytes += segments_[last].wire_bytes_;
-                ++last;
-            }
-        }
-        into.append(bytes_.data(), batch_bytes);
-        bytes_.consume(batch_bytes);
-        if (bytes_.empty()) {
-            bytes_.clear_retaining_small();
-        }
-        // Commit cursor and per-stream DATA totals before notifying. A nested
-        // drain can consume the remainder and an append may reallocate, so keep
-        // only indices across callbacks.
-        segment_offset_ = last;
-        for (auto index = first; index < last; ++index) {
-            const auto segment = segments_[index];
-            if (segment.data_stream_id_ != 0) {
-                const auto payload_bytes = segment.wire_bytes_ - http2_frame_header_bytes;
-                if (payload_bytes != 0) {
-                    if (auto* counter = pending_data_by_stream_.find(segment.data_stream_id_)) {
-                        *counter -= payload_bytes;
-                        if (*counter == 0) {
-                            pending_data_by_stream_.erase(segment.data_stream_id_);
-                        }
-                    }
-                }
-            }
-        }
-        if (observer != nullptr) {
-            ++observer_depth_;
-            for (auto index = first; index < last; ++index) {
-                const auto segment = segments_[index];
-                if (segment.data_stream_id_ != 0) {
-                    observer(observer_context, segment.data_stream_id_, segment.wire_bytes_ - http2_frame_header_bytes);
-                }
-            }
-            --observer_depth_;
-        }
-        if (observer_depth_ == 0 && segment_offset_ == segments_.size()) {
-            segments_.clear();
-            segment_offset_ = 0;
-        }
-        return {http2_output_batch_status::drained, batch_bytes};
-    }
+    [[nodiscard]] http2_output_batch_result drain_batch(std::size_t max_bytes, std::string& into, http2_data_output_observer observer, void* observer_context);
 
     [[nodiscard]] std::size_t pending_data_bytes(std::uint32_t stream_id) const noexcept {
         if (stream_id == 0) {
@@ -230,19 +124,7 @@ struct http2_engine_options final {
     bool receive_frame_metadata_{false};
 };
 
-inline void validate_http2_engine_options(const http2_engine_options& options) {
-    // Even a peer's first WINDOW_UPDATE would end a connection without budget.
-    if (options.max_non_progress_frames_ == 0) {
-        throw std::invalid_argument("HTTP/2 non-progress frame budget must be positive");
-    }
-    if (options.max_native_memory_bytes_ == 0) {
-        throw std::invalid_argument("HTTP/2 native memory budget must be positive");
-    }
-    const auto& s = options.settings_;
-    if (s.max_concurrent_streams_ == 0 || s.max_concurrent_streams_ > 65536 || s.initial_window_size_ > 0x7fffffffU || s.max_frame_size_ < http2_default_max_frame_size || s.max_frame_size_ > http2_max_frame_size || s.max_header_list_size_ == 0 || !is_valid_http_request_target_policy(options.request_target_policy_)) {
-        throw std::invalid_argument("invalid HTTP/2 local SETTINGS options");
-    }
-}
+void validate_http2_engine_options(const http2_engine_options& options);
 
 class http2_stream_table final {
 public:

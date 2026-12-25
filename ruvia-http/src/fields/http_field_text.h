@@ -20,8 +20,8 @@
 #include <emmintrin.h>
 #endif
 
-#include "fnv1a.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/detail/fnv1a.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_status.h"
 

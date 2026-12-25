@@ -7,8 +7,8 @@
 #include <string_view>
 #include <utility>
 
-#include "http_uri_host.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/detail/http_uri_host.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_field_syntax.h"
 #include "uri/http_uri_syntax.h"

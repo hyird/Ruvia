@@ -18,9 +18,9 @@
 
 #include "fields/http_content_range_wire.h"
 #include "fields/http_field_text.h"
-#include "http_multipart_ranges.h"
 #include "message/http_wire_writer.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/detail/http_multipart_ranges.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_multipart.h"

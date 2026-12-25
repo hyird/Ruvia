@@ -359,4 +359,58 @@ http_response_trailer_section validate_http_response_trailers(std::span<const ht
     return http_response_trailer_section(trailers, section_size.bytes() - empty_section_bytes);
 }
 
+namespace detail {
+
+http_request_trailer_status charge_http_request_trailer_field(http_field_section_budget& budget, std::string_view name, std::string_view value) noexcept {
+    if (!is_valid_http_header_name(name) || !is_valid_http_header_value(value)) {
+        return http_request_trailer_status::invalid_field;
+    }
+    if (is_forbidden_http_request_trailer_field_name(name)) {
+        return http_request_trailer_status::forbidden_field;
+    }
+    if (!budget.add_field(name, value)) {
+        return http_request_trailer_status::section_too_large;
+    }
+    return http_request_trailer_status::accepted;
+}
+
+const http_field_classification* http_interim_response_sender_validator::validate(std::string_view name, std::string_view value) noexcept {
+    const auto& field = classify_http_field_name(name);
+    if (!field.valid_name(name) || !is_valid_http_header_value(value)) {
+        return nullptr;
+    }
+    const auto kind = field.kind_;
+    if (kind == http_field_kind::content_length || kind == http_field_kind::transfer_encoding || kind == http_field_kind::trailer) {
+        return nullptr;
+    }
+    if (validate_response_field(kind, value, fields_) != response_field_status::ok) {
+        return nullptr;
+    }
+    const auto bit = field.response_bit_;
+    if ((known_bits_ & bit) != 0 && response_header_append_forbidden(bit)) {
+        return nullptr;
+    }
+    known_bits_ |= bit;
+    return &field;
+}
+
+std::size_t http_scan_etag_prefix(std::string_view value) noexcept {
+    const std::size_t quote = http_is_weak_etag(value) ? 2 : 0;
+    if (quote >= value.size() || value[quote] != '"') {
+        return 0;
+    }
+    for (std::size_t i = quote + 1; i < value.size(); ++i) {
+        const auto byte = static_cast<unsigned char>(value[i]);
+        if (byte == '"') {
+            return i + 1;
+        }
+        if (byte != 0x21 && !(byte >= 0x23 && byte <= 0x7e) && byte < 0x80) {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+}  // namespace detail
+
 }  // namespace ruvia

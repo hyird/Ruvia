@@ -15,13 +15,12 @@
 #include <vector>
 
 #include "event_loop/event_loop_state.h"
-#include "fnv1a.h"
 #include "ruvia/blocking_pool.h"
+#include "ruvia/detail/worker_capacity.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_runtime.h"
-#include "worker_capacity.h"
 
 namespace ruvia {
 
@@ -198,7 +197,11 @@ event_loop_ref worker_pool::loop_for(std::uint64_t key) const noexcept {
 }
 
 std::uint64_t worker_selection_hash(std::string_view key) noexcept {
-    return detail::fnv1a_accumulate(detail::fnv1a_offset_basis, key);
+    std::uint64_t hash = 14695981039346656037ULL;
+    for (const char byte : key) {
+        hash = (hash ^ static_cast<unsigned char>(byte)) * 1099511628211ULL;
+    }
+    return hash;
 }
 
 event_loop_ref worker_pool::loop_for(std::string_view key) const noexcept {

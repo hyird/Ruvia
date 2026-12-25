@@ -140,6 +140,8 @@ ruvia_feature(WEB
         include/ruvia/websocket_runtime.h
         include/ruvia/worker_capability.h
         include/ruvia/worker_services.h
+        include/ruvia/detail/config_validation.h
+        include/ruvia/detail/retained_io_access.h
 )
 
 include("${CMAKE_CURRENT_LIST_DIR}/client/sources.cmake")

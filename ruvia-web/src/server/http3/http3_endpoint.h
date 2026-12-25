@@ -32,7 +32,7 @@
 #include "context/response_send_tracker.h"
 #include "host/runtime_control.h"
 #endif
-#include "indexed_stream_table.h"
+#include "ruvia/detail/indexed_stream_table.h"
 #include "ruvia/http3_quic_connection.h"
 #include "ruvia/http_server.h"
 #include "ruvia/quic_connection_id.h"
