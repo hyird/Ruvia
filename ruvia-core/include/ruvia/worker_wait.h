@@ -210,4 +210,37 @@ private:
     waiter_type* tail_{nullptr};
 };
 
+namespace detail {
+
+// Declare before the queue lock: commit the outcomes under that lock, then
+// publish the resumptions after unlocking. Only suspended waiters are linked;
+// their tasks keep them alive until wake() publishes the sole resumption.
+template <typename waiter_type>
+class bounded_wait_batch final {
+public:
+    ~bounded_wait_batch() {
+        while (auto* node = ready_.try_pop_front()) {
+            node->wait_.wake(node->worker_);
+        }
+    }
+
+    void complete(waiter_type& node, wait_status status) noexcept {
+        (void)node.wait_.completion().complete(std::move(status));
+        ready_.push_back(node);
+    }
+
+    void complete_all(intrusive_waiter_fifo<waiter_type>& queue, wait_status status) noexcept {
+        while (auto* node = queue.front()) {
+            (void)queue.remove(*node);
+            complete(*node, status);
+        }
+    }
+
+private:
+    // Reuse next_ after unlinking; draining a shutdown batch cannot allocate.
+    intrusive_fifo<waiter_type, &waiter_type::next_> ready_;
+};
+
+}  // namespace detail
+
 }  // namespace ruvia

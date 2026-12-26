@@ -4,7 +4,6 @@
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
-#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -61,12 +60,13 @@ namespace detail {
 // values have a single, stable owner transferred without invoking T.
 template <worker_channel_value t_type>
 class worker_channel_state final {
-    struct wake_batch;
     static constexpr bool inline_item = sizeof(t_type) <= sizeof(void*) &&
         std::is_trivially_move_constructible_v<t_type> && std::is_trivially_move_assignable_v<t_type> &&
         std::is_trivially_destructible_v<t_type> && std::is_nothrow_move_constructible_v<t_type> && std::is_nothrow_move_assignable_v<t_type>;
 
 public:
+    struct waiter;
+    using wake_batch = bounded_wait_batch<waiter>;
     using item_type = std::conditional_t<inline_item, std::optional<t_type>, std::unique_ptr<t_type>>;
 
     template <typename u_type>
@@ -146,7 +146,6 @@ public:
 
     // A receiver lives in its structured task. Only a contended sender needs
     // a separate owner, pinned by its caller's shutdown registry during a stop.
-    struct waiter;
     using wait_queue = intrusive_waiter_fifo<waiter>;
 
     struct waiter final {
@@ -268,24 +267,6 @@ public:
     worker_shutdown_registration shutdown_registration_;
 
 private:
-    // Only suspended waiters are linked. Removal arbitrates completion, and
-    // their tasks keep them alive until wake() publishes the sole resumption.
-    // Reuse next_ after unlinking; draining a shutdown batch cannot allocate.
-    struct wake_batch final {
-        ~wake_batch() {
-            while (auto* node = ready_.try_pop_front()) {
-                node->wait_.wake(node->worker_);
-            }
-        }
-
-        void complete(waiter& node, wait_status status) noexcept {
-            (void)node.wait_.completion().complete(std::move(status));
-            ready_.push_back(node);
-        }
-
-        intrusive_fifo<waiter, &waiter::next_> ready_;
-    };
-
     [[nodiscard]] std::optional<wait_status> terminal_locked() const noexcept {
         if (!terminal_ && !worker_.accepting()) {
             return wait_status::worker_stopping;
@@ -363,12 +344,8 @@ private:
             return;
         }
         terminal_ = status;
-        for (auto* queue : {&receivers_, &senders_}) {
-            while (auto* node = queue->front()) {
-                (void)queue->remove(*node);
-                ready.complete(*node, status);
-            }
-        }
+        ready.complete_all(receivers_, status);
+        ready.complete_all(senders_, status);
     }
 
     worker_ref worker_;

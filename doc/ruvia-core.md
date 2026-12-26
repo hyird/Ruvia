@@ -24,7 +24,7 @@
 - [4. 事件循环与 Worker](#4-事件循环与-worker)：`event_loop_ref.h`、`worker_pool.h`、`worker_completion_node.h`、`worker_ref.h`、`worker_runtime.h`、`failure_report.h`
 - [5. 生命周期标注、投递结果与可调用包装](#5-生命周期标注投递结果与可调用包装)：`lifetimebound.h`、`delivery_result.h`、`move_only_function.h`、`function_ref.h`
 - [6. 取消、时长、定时与操作中断](#6-取消时长定时与操作中断)：`stop_token.h`、`timeout_duration.h`、`operation_options.h`、`worker_timer.h`、`worker_cancellation.h`、`lane_lease.h`、`operation_abort.h`
-- [7. Worker 等待与槽位池原语](#7-worker-等待与槽位池原语)：`wait_result.h`、`worker_signal.h`、`pool_lease.h`、`slot_pool.h`、`worker_wait.h`、`suspend_race.h`、`worker_channel.h`、`process_signal.h`
+- [7. Worker 等待与槽位池原语](#7-worker-等待与槽位池原语)：`wait_result.h`、`worker_signal.h`、`pool_lease.h`、`slot_pool.h`、`worker_wait.h`、`suspend_race.h`、`worker_channel.h`、`process_signal.h`、`async_semaphore.h`
 - [8. 阻塞卸载](#8-阻塞卸载)：`blocking_pool_options.h`、`blocking_pool.h`
 - [9. 示例索引](#9-示例索引)
 
@@ -145,6 +145,7 @@ flowchart LR
 | `ruvia/suspend_race.h` | 挂起竞争裁决 | `suspend_race_value`、`suspend_race_state` | [7.6](#api-suspend-race-h) |
 | `ruvia/worker_channel.h` | 跨线程 / 跨 Worker 通道 | `channel_send_status`、`worker_channel`、`worker_channel_sender`、`worker_wakeup`、`worker_oneshot`、`make_worker_oneshot` | [7.7](#api-worker-channel-h) |
 | `ruvia/process_signal.h` | 进程信号回调与停止请求 | `process_signal_watcher` | [7.8](#api-process-signal-h) |
+| `ruvia/async_semaphore.h` | 跨 Worker 并发配额 | `async_semaphore`、`async_semaphore::permit` | [7.9](#api-async-semaphore-h) |
 | `ruvia/blocking_pool_options.h` | 阻塞池配置 | `blocking_pool_options` | [8.1](#api-blocking-pool-options-h) |
 | `ruvia/blocking_pool.h` | 阻塞卸载 | `blocking_result_value`、`blocking_pool_stats`、`blocking_pool`、`blocking_status`、`describe_blocking_status`、`blocking_operation_rejected`、`blocking_result`、`blocking_callable`、`run_blocking`、`run_blocking_joined` | [8.2](#api-blocking-pool-h) |
 
@@ -171,9 +172,9 @@ flowchart LR
 - **Worker 亲和与校验时机切分**：
   - **构造期预检**：`task_group`、`capability_scope`、`worker_signal`、`pool_lease_scheduler`、`slot_pool` 在构造时仅校验 `worker_ref.valid()`（空句柄同步抛 `std::invalid_argument`），可在非绑定线程预构造；非空 `task_group`、`capability_scope` 或仍链入作用域的 `capability_link` / 冷 `task` 在非绑定 Worker 线程关闭或析构触发 `std::terminate()`。
   - **调用期同步校验 `worker.is_current()`（异线程立即同步抛 `std::logic_error`）**：创建冷等待物的 `task_group::join()`、`worker_signal::wait()`（二者在 `await_ready()` 再次校验），以及同步亲和入口 `task_group::spawn`、`capability_scope::attach`、`capability_link` / `capability_registration` 有参构造与 `bind`、`client_lifecycle::require_ready`、`worker_signal::notify`、`worker_timer_registration::schedule`、`wait_bounds::start`、`worker_cancellation_target::next_operation_id`、`worker_cancellation_registration` 有参构造 / `bind`、`operation_abort_guard` 构造 / `bind`、`slot_pool::cancellation_guard` 构造与 `slot_pool::arm_deadline`。
-  - **`co_await` 启动期校验（创建冷等待物或冷 `task` 时不检亲和，推迟至 `await_ready` / `await_suspend` / 协程体首部抛 `std::logic_error`）**：`capability_scope::close_and_join()`、`sleep_for` / `sleep_until`、`pool_lease_scheduler::acquire`、`slot_pool::acquire`、`run_blocking` / `run_blocking_joined`、`worker_runtime::async_join`、`client_lifecycle::connect` / `shutdown`、`async_asio(worker, initiate)`，以及经 `capability_scope::attach` 绑定的冷 `task<T>`。
+  - **`co_await` 启动期校验（创建冷等待物或冷 `task` 时不检亲和，推迟至 `await_ready` / `await_suspend` / 协程体首部抛 `std::logic_error`）**：`capability_scope::close_and_join()`、`sleep_for` / `sleep_until`、`pool_lease_scheduler::acquire`、`slot_pool::acquire`、`async_semaphore::acquire`、`run_blocking` / `run_blocking_joined`、`worker_runtime::async_join`、`client_lifecycle::connect` / `shutdown`、`async_asio(worker, initiate)`，以及经 `capability_scope::attach` 绑定的冷 `task<T>`。
   - **单 Worker 无锁同步成员（跨线程并发调用无运行时检查、属数据竞争 UB）**：`pool_lease_scheduler` 与 `slot_pool` 的 `try_acquire()`、`release()`、`close()`、`closed()` / `closing()`、`leased_count()` 及槽位状态方法，以及 `task_group` 的 `size()`、`empty()` 与停止控制。
-- **跨线程安全入口**：`worker_ref` 的投递与延迟/侵入式完成方法、`event_loop_ref` 的提交/上报/清理/停机注册、`stop_source::request_stop`、`blocking_pool::post`、`worker_pool::request_stop`、`event_loop_attachment::request_stop`，以及非 Worker 线程上的 `root_task::wait` / `wait_for` / `take_value`。
+- **跨线程安全入口**：`worker_ref` 的投递与延迟/侵入式完成方法、`event_loop_ref` 的提交/上报/清理/停机注册、`stop_source::request_stop`、`async_semaphore` 的获取、查询与关闭、`blocking_pool::post`、`worker_pool::request_stop`、`event_loop_attachment::request_stop`，以及非 Worker 线程上的 `root_task::wait` / `wait_for` / `take_value`。
 - **跨线程数据**：只传独立所有权数据或不可变快照；不得把 Worker 局部状态的引用交给其他线程。
 - **停止回调线程**：停止回调在请求停止的线程执行；影响 Worker 状态时只投递操作 id / 代际，由 Worker 自行校验（见 [`worker_cancellation.h`](#api-worker-cancellation-h)）。
 - **阻塞卸载**：阻塞或 CPU 密集型调用必须经 [`run_blocking`](#api-blocking-pool-h) 卸载；闭包按值或移动拥有全部输入，严禁访问 Worker 局部状态。Web 请求上下文的封装入口见 [ruvia-web.md](ruvia-web.md#api-context-h)。
@@ -208,6 +209,7 @@ flowchart LR
 | 事件源 | 唤醒方式 |
 | --- | --- |
 | `pool_lease_scheduler::release` / `close` | 在调用返回前提交槽位或 `closed`，协程经完成通道在后续轮次恢复 |
+| `async_semaphore::permit::release` / `async_semaphore::close` | 在调用返回前提交许可或 `closed`，挂起者在各自 Worker 的后续轮次恢复 |
 | `worker_signal::notify` | 摘下全部等待者，按 FIFO 顺序经完成通道在后续轮次恢复 |
 | `task_group` 子任务完成 | 在后续轮次结算失败、回收帧；最后一个子任务结算后，另行投递已挂起的 `join`。若外部循环已解除挂载，则在当前的子任务结算轮次完成 `join` |
 | `capability_scope::close_and_join` | 最后一个已启动挂接操作与能力清理回调退役后，经完成通道在后续轮次恢复（外部循环已脱离上下文时内联恢复） |
@@ -279,15 +281,16 @@ flowchart LR
 | `task_group` | `join` 正常返回 | 重抛首个子任务失败，其余不等价失败上报 | 首个失败自动 `request_stop()` | 子任务帧在结算轮次回收，先于 `join` 恢复 |
 | `sleep_operation` | `elapsed` | 误用抛 `std::logic_error` | `cancelled` / `worker_stopping` | 定时器注册随操作析构 |
 | `pool_lease_acquire_operation` | 槽位下标 | 误用抛 `std::logic_error` | `closed` / `cancelled` / `worker_stopping` / `timed_out` | 槽位由调用方 `release()` 归还 |
+| `async_semaphore::acquire` | 独占 `permit` | 亲和误用抛 `std::logic_error` | `closed` / `cancelled` / `worker_stopping` / `timed_out` | 许可析构或 `release()` 自动归还 |
 | `run_blocking` | `blocking_result` 持值 | 结果 `failed()`，`value()` 重抛 | `queue_full` / `pool_stopped` / `worker_stopping` / `cancelled` / `timed_out` / `unavailable` | 迟到结果在池线程上丢弃 |
 | `worker_signal` 等待 | 返回 | 误用抛 `std::logic_error` | 无取消；必须由 `notify()` 完成 | 信号析构前所有等待必须完成 |
 
 ### 2.7 超时与取消输入
 
-- **唯一入参**：有上限的操作以末位 `operation_options options = {}` 作控制参数，没有截止期平行重载；参数顺序为 `(worker, 对象…, 控制)`。适用：`pool_lease_scheduler::acquire`、`run_blocking`、`run_blocking_joined`、`client_lifecycle::connect`。
+- **唯一入参**：有上限的操作以末位 `operation_options options = {}` 作控制参数，没有截止期平行重载；参数顺序为 `(worker, 对象…, 控制)`。适用：`pool_lease_scheduler::acquire`、`async_semaphore::acquire`、`run_blocking`、`run_blocking_joined`、`client_lifecycle::connect`。
 - **上限与目标**：上限（bound）一律是 [`operation_timeout`](#api-operation-options-h)，非正相对值在构造时即抛 `std::invalid_argument`；睡眠时长是目标（target）而非上限，`sleep_for` / `sleep_until` 末位为 `stop_token = {}`，非正时长立即 `elapsed`。
 - **计时起点**：相对上限自 `co_await` 启动计时；绝对截止期原样使用，可与调用方其他阶段共享。
-- **已取消 / 已过期**：已过期的绝对截止期不是错误。等待已有可交付结果时仍优先交付，无结果才以 `cancelled` / `timed_out` 结束；准入型操作 `run_blocking` 则在投递工作前检查启动时已请求的取消与已过期的截止期，拒绝新工作。
+- **已取消 / 已过期**：已过期的绝对截止期不是错误。等待已有可交付结果时仍优先交付，无结果才以 `cancelled` / `timed_out` 结束；准入型操作 `async_semaphore::acquire` 与 `run_blocking` 则在发放许可或投递工作前检查启动时已请求的取消与已过期的截止期，拒绝新工作。
 - **嵌套预算**：已启动操作把剩余预算交给嵌套操作时传 `{.timeout_ = deadline.timeout()}`（同一绝对截止期），不重新折算为相对时长。
 - **合并**：`override_operation_options` 只收紧上限并以显式 token 替换原 token；合并时仅复制实际继承的 token，覆盖值直接移入。累计取消只经 `linked_operation_options`。出站客户端的 `with_options` 沿用同一规则，见 [ruvia-web.md](ruvia-web.md#api-http-client-h)。
 - **配置时长**：配置输入（超时、心跳、探活）使用 [`timeout_duration`](#api-timeout-duration-h)；未配置用 `std::nullopt` 表示，零或负值不能代替未配置。缓存 TTL、会话有效期与限流窗口不属于该契约。
@@ -1577,6 +1580,53 @@ int first_value() {
 
 - `process_signal_watcher(loop, callback)` 在绑定循环上监听 `SIGINT` 和 `SIGTERM`，每次收到信号调用 `callback(int)`；`process_signal_watcher(loop, signals, callback)` 可用 `std::span<const int>` 指定非空信号列表。
 - `process_signal_watcher(loop, stop_source&)` 和 `process_signal_watcher(loop, worker_pool&)` 请求相应对象停止。被借用的停止源或池须活过回调。`cancel()`、析构或循环停止会取消监听。
+
+<a id="api-async-semaphore-h"></a>
+### 7.9 `async_semaphore.h`
+
+源码：[../ruvia-core/include/ruvia/async_semaphore.h](../ruvia-core/include/ruvia/async_semaphore.h)。多个 Worker 共享同一个固定配额。与单 Worker 的 `pool_lease_scheduler` 不同，它不分配槽位下标，排队只挂起协程，不向 `blocking_pool` 投递等待任务。
+
+| 声明 | 契约 |
+| --- | --- |
+| `explicit async_semaphore(std::size_t capacity);` | 初始有 `capacity` 份许可；零容量抛 `std::invalid_argument`。不可复制或移动，可在任意线程上调用下列成员 |
+| `std::size_t capacity() const noexcept;`、`std::size_t available() const noexcept;`、`bool closed() const noexcept;` | 固定上限、当前可立即获取的数量（关闭后为零）和关闭状态；快照不预留许可 |
+| `std::optional<permit> try_acquire() const noexcept;` | 即时尝试，满额或已关闭时返回 `std::nullopt`，不插队 |
+| `task<wait_result<permit>> acquire(worker_ref worker, operation_options options = {}) const&;`、`acquire(worker_ref, operation_options = {}) const&& = delete;` | 冷任务拥有状态、Worker 端点与选项，不借用信号量对象。启动时须在指定 Worker（否则抛 `std::logic_error`）；可立即准入时同步完成，满额时按入队顺序等待 |
+| `void close() noexcept;`、`~async_semaphore();` | 关闭幂等，不等待持有者；析构也关闭。排队者和其后启动的冷任务得到 `wait_status::closed`，不撤销已提交的许可 |
+| `permit(permit&&) noexcept;`、`permit& operator=(permit&&) noexcept;`、`~permit();` | `async_semaphore::permit` 只能移动。移动赋值先归还目标原有的许可；析构自动归还。许可可比信号量对象活得更久 |
+| `bool permit::valid() const noexcept;`、`void permit::release() noexcept;` | 可在任意线程提前归还；归还或移出后 `valid()` 为 `false`，重复归还无效。同一许可对象由单一持有者操作 |
+
+- **交接**：取消、超时或调用方 Worker 停机分别以 `cancelled`、`timed_out`、`worker_stopping` 结束该等待，不影响其他 Worker。归还时跳过已失效的等待者，直接把许可留给最早的有效等待者；已提交的交接不会被之后的取消、超时或关闭撤销。挂起者通过原 Worker 的完成通道恢复，归还线程不内联执行它。FIFO 保证准入顺序，不保证不同 Worker 的执行顺序。
+- **持有**：成功的 `wait_result<permit>` 本身就占用一份许可，直到结果销毁或将许可移出。需要限制实际阻塞调用时，把许可移入工作闭包。只在等待协程中持有许可会在 `run_blocking` 提前返回时过早放行后继；若选择 `run_blocking_joined`，也可在等待协程中持有到调用结束。
+
+例如，启动时创建 `auto files = std::make_shared<ruvia::async_semaphore>(2);`，所有 Worker 调用下列函数时传入同一个 `files`。它限制同时排队或执行的文件操作总数，其他类别可用独立配额；不为任何类别预留专用线程。
+
+```cpp
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <utility>
+
+#include "ruvia/async_semaphore.h"
+#include "ruvia/blocking_pool.h"
+
+ruvia::task<ruvia::wait_result<std::uintmax_t>> limited_file_size(
+    ruvia::worker_ref worker, std::shared_ptr<ruvia::async_semaphore> files,
+    std::filesystem::path path, ruvia::operation_options options = {}) {
+    // 排队和执行共享一个截止期，不在准入后重新计时。
+    options.timeout_ = ruvia::operation_deadline(options.timeout_).timeout();
+    auto admitted = co_await files->acquire(worker, options);
+    if (!admitted.ok()) {
+        co_return ruvia::wait_result<std::uintmax_t>::from_status(admitted.status());
+    }
+    auto work = [permit = std::move(admitted).take_value(), path = std::move(path)] {
+        return std::filesystem::file_size(path);
+    };
+    auto result = co_await ruvia::run_blocking(worker, std::move(work), std::move(options));
+    // 准入失败以上面的等待状态返回；阻塞池拒绝与文件异常在这里抛出。
+    co_return ruvia::wait_result<std::uintmax_t>::from_value(std::move(result).take_value());
+}
+```
 
 ---
 

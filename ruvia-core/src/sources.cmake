@@ -16,6 +16,7 @@ ruvia_feature(CORE
         src/event_loop/failure_report.cpp
         src/event_loop/process_signal.cpp
 
+        src/resource/async_semaphore.cpp
         src/resource/pool_lease.cpp
 
         src/task/task.cpp
@@ -47,6 +48,7 @@ ruvia_feature(CORE
     PUBLIC_HEADERS
         include/ruvia/asio_bridge.h
         include/ruvia/asio_completion.h
+        include/ruvia/async_semaphore.h
         include/ruvia/blocking_pool.h
         include/ruvia/blocking_pool_options.h
         include/ruvia/capability_scope.h

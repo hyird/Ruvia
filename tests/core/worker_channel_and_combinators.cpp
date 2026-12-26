@@ -1,18 +1,22 @@
 #include <barrier>
 #include <chrono>
 #include <exception>
+#include <future>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
 #include <gtest/gtest.h>
 
 #include "handoff_fixture.h"
+#include "ruvia/async_semaphore.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/move_only_function.h"
@@ -30,6 +34,204 @@
 namespace ruvia_core_combinators_test {
 
 using namespace std::chrono_literals;
+
+TEST(RuviaCoreSemaphoreTest, CapacityFollowsUniquePermitsAcrossMovesAndEarlyRelease) {
+    using permit = ruvia::async_semaphore::permit;
+    static_assert(!std::is_copy_constructible_v<permit> && !std::is_copy_assignable_v<permit>);
+    static_assert(std::is_nothrow_move_constructible_v<permit> && std::is_nothrow_move_assignable_v<permit>);
+
+    EXPECT_THROW(ruvia::async_semaphore{0}, std::invalid_argument);
+    ruvia::async_semaphore gate(2);
+    auto first = gate.try_acquire();
+    auto second = gate.try_acquire();
+    ASSERT_TRUE(first && second);
+    EXPECT_FALSE(gate.try_acquire());
+    auto moved = std::move(*first);
+    EXPECT_FALSE(first->valid());
+    first->release();
+    EXPECT_EQ(gate.available(), 0U);
+    moved = std::move(*second);
+    EXPECT_FALSE(second->valid());
+    EXPECT_EQ(gate.available(), 1U);
+    moved.release();
+    moved.release();
+    EXPECT_FALSE(moved.valid());
+    EXPECT_EQ(gate.available(), gate.capacity());
+
+    EXPECT_THROW([&gate] {
+        auto held = gate.try_acquire();
+        EXPECT_TRUE(held);
+        throw std::domain_error("failed with a permit");
+    }(), std::domain_error);
+    EXPECT_EQ(gate.available(), 2U);
+}
+
+ruvia::task<ruvia::wait_result<ruvia::async_semaphore::permit>> acquire_on(const ruvia::async_semaphore& gate, ruvia::worker_ref worker, ruvia::operation_options options = {}) {
+    auto result = co_await gate.acquire(worker, std::move(options));
+    EXPECT_TRUE(worker.is_current());
+    co_return result;
+}
+
+TEST(RuviaCoreSemaphoreTest, ForeignReleaseSkipsCancellationAndReservesInFifoOrderEvenOnFullWorker) {
+    ruvia::blocking_pool pool({.thread_count_ = 1});
+    ruvia::test::handoff_worker left(1, &pool);
+    ruvia::test::handoff_worker right(1, &pool);
+    ruvia::async_semaphore gate(1);
+    auto held = gate.try_acquire();
+    ASSERT_TRUE(held);
+    ruvia::stop_source before;
+    ruvia::stop_source after;
+    auto cancelled = left.loop_.submit(acquire_on(gate, left.worker_, {.stop_token_ = before.token()})).take_value();
+    left.poll_as_runner();
+    auto first = right.loop_.submit(acquire_on(gate, right.worker_, {.stop_token_ = after.token()})).take_value();
+    right.poll_as_runner();
+    auto last = left.loop_.submit(acquire_on(gate, left.worker_)).take_value();
+    left.poll_as_runner();
+    const auto stats = pool.stats();
+    EXPECT_EQ(stats.queued_ + stats.running_ + stats.completed_, 0U);
+    EXPECT_TRUE(right.worker_.post([] {}).ok());
+    EXPECT_EQ(right.worker_.post([] {}).status(), ruvia::post_status::queue_full);
+
+    std::jthread release([slot = std::move(*held), &before, &after]() mutable {
+        before.request_stop();
+        slot.release();
+        after.request_stop();
+    });
+    release.join();
+    EXPECT_FALSE(first.ready());
+    EXPECT_FALSE(gate.try_acquire());
+    left.poll_as_runner();
+    EXPECT_TRUE(cancelled.ready());
+    EXPECT_FALSE(last.ready());
+    right.poll_as_runner();
+    EXPECT_TRUE(first.ready());
+    if (first.ready()) {
+        const auto granted = std::move(first).take_value();
+        EXPECT_TRUE(granted.ok());
+        EXPECT_FALSE(gate.try_acquire());
+    }
+    // The first result's destructor committed the second grant, not a free slot.
+    EXPECT_FALSE(gate.try_acquire());
+    gate.close();
+    left.stop_and_run();
+    right.stop_and_run();
+    EXPECT_EQ(std::move(cancelled).take_value().status(), ruvia::wait_status::cancelled);
+    EXPECT_TRUE(std::move(last).take_value().ok());
+}
+
+TEST(RuviaCoreSemaphoreTest, InactiveAdmissionAndTimerExpiryNeverConsumeCapacity) {
+    ruvia::sync_wait([](ruvia::event_loop_ref loop) -> ruvia::task<void> {
+        const auto worker = loop.worker();
+        ruvia::async_semaphore gate(1);
+        ruvia::stop_source stop;
+        auto cold = gate.acquire(worker, {.stop_token_ = stop.token()});
+        EXPECT_EQ(gate.available(), 1U);
+        stop.request_stop();
+        EXPECT_EQ((co_await std::move(cold)).status(), ruvia::wait_status::cancelled);
+        const ruvia::operation_timeout past(std::chrono::steady_clock::time_point::min());
+        EXPECT_EQ((co_await gate.acquire(worker, {.timeout_ = past})).status(), ruvia::wait_status::timed_out);
+        EXPECT_THROW((void)co_await gate.acquire({}), std::logic_error);
+        auto held = (co_await gate.acquire(worker)).take_value();
+        EXPECT_EQ((co_await gate.acquire(worker, {.timeout_ = 5ms})).status(), ruvia::wait_status::timed_out);
+        held.release();
+        EXPECT_TRUE(gate.try_acquire());
+        gate.close();
+        EXPECT_TRUE(gate.closed());
+        EXPECT_FALSE(gate.try_acquire());
+        EXPECT_EQ((co_await gate.acquire(worker)).status(), ruvia::wait_status::closed);
+    });
+}
+
+TEST(RuviaCoreSemaphoreTest, ReleaseSkipsExpiredHeadBeforeItsWorkerDispatchesTimers) {
+    ruvia::test::handoff_worker paused;
+    ruvia::async_semaphore gate(1);
+    auto held = gate.try_acquire();
+    ASSERT_TRUE(held);
+    const ruvia::operation_timeout deadline(std::chrono::steady_clock::now() + 10ms);
+    auto expired = paused.loop_.submit(gate.acquire(paused.worker_, {.timeout_ = deadline})).take_value();
+    auto live = paused.loop_.submit(gate.acquire(paused.worker_)).take_value();
+    paused.poll_as_runner();
+    // The same deadline expires on a different worker while the first is idle.
+    ruvia::sync_wait([&gate, deadline](ruvia::event_loop_ref loop) -> ruvia::task<void> {
+        const auto result = co_await gate.acquire(loop.worker(), {.timeout_ = deadline});
+        EXPECT_EQ(result.status(), ruvia::wait_status::timed_out);
+    });
+    held->release();
+    paused.stop_and_run();
+    EXPECT_EQ(std::move(expired).take_value().status(), ruvia::wait_status::timed_out);
+    EXPECT_TRUE(std::move(live).take_value().ok());
+    EXPECT_EQ(gate.available(), 1U);
+}
+
+TEST(RuviaCoreSemaphoreTest, WorkerShutdownRetiresOnlyItsOwnQueueEntry) {
+    ruvia::test::handoff_worker stopping;
+    ruvia::test::handoff_worker live;
+    ruvia::async_semaphore gate(1);
+    auto held = gate.try_acquire();
+    ASSERT_TRUE(held);
+    auto retired = stopping.loop_.submit(gate.acquire(stopping.worker_)).take_value();
+    stopping.poll_as_runner();
+    auto next = live.loop_.submit(gate.acquire(live.worker_)).take_value();
+    live.poll_as_runner();
+    stopping.stop_and_run();
+    EXPECT_EQ(std::move(retired).take_value().status(), ruvia::wait_status::worker_stopping);
+    EXPECT_FALSE(next.ready());
+    held->release();
+    live.stop_and_run();
+    EXPECT_TRUE(std::move(next).take_value().ok());
+    EXPECT_EQ(gate.available(), 1U);
+}
+
+TEST(RuviaCoreSemaphoreTest, OwnerDestructionClosesColdAndQueuedRequestsButNotCommittedGrants) {
+    ruvia::test::handoff_worker caller;
+    auto gate = std::make_unique<ruvia::async_semaphore>(1);
+    auto cold = gate->acquire(caller.worker_);
+    auto held = gate->try_acquire();
+    ASSERT_TRUE(held);
+    auto granted = caller.loop_.submit(gate->acquire(caller.worker_)).take_value();
+    auto queued = caller.loop_.submit(gate->acquire(caller.worker_)).take_value();
+    caller.poll_as_runner();
+    held->release();
+    gate.reset();
+    auto late = caller.loop_.submit(std::move(cold)).take_value();
+    caller.poll_as_runner();
+    caller.stop_and_run();
+    EXPECT_EQ(std::move(queued).take_value().status(), ruvia::wait_status::closed);
+    EXPECT_EQ(std::move(late).take_value().status(), ruvia::wait_status::closed);
+    auto permit = std::move(granted).take_value().take_value();
+    EXPECT_TRUE(permit.valid());
+    permit.release();
+    EXPECT_FALSE(permit.valid());
+}
+
+TEST(RuviaCoreSemaphoreTest, PermitFollowsBlockingWorkThroughCancellationAndPoolRejection) {
+    ruvia::blocking_pool pool({.thread_count_ = 1});
+    ruvia::sync_wait([&pool](ruvia::event_loop_ref loop) -> ruvia::task<void> {
+        ruvia::async_semaphore gate(1);
+        auto stop = std::make_shared<ruvia::stop_source>();
+        std::promise<void> finish;
+        auto acquired = co_await gate.acquire(loop.worker());
+        auto job = [permit = std::move(acquired).take_value(), stop, done = finish.get_future()] {
+            stop->request_stop();
+            (void)done.wait_for(2s);
+            throw std::domain_error("late failure");
+        };
+        const auto result = co_await ruvia::run_blocking(pool, loop.worker(), std::move(job), {.stop_token_ = stop->token()});
+        EXPECT_EQ(result.status(), ruvia::blocking_status::cancelled);
+        EXPECT_FALSE(gate.try_acquire());
+        finish.set_value();
+        auto next = co_await gate.acquire(loop.worker(), {.timeout_ = 2s});
+        EXPECT_TRUE(next.ok());
+
+        pool.request_stop();
+        auto rejected = [permit = std::move(next).take_value()] {
+            return permit.valid();
+        };
+        const auto refused = co_await ruvia::run_blocking(pool, loop.worker(), std::move(rejected));
+        EXPECT_EQ(refused.status(), ruvia::blocking_status::pool_stopped);
+        EXPECT_TRUE(gate.try_acquire());
+    });
+}
 
 // Move construction is the only transfer this payload supports. The hooks
 // exercise arbitrary user code both before and after admission.
