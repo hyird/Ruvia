@@ -1755,7 +1755,7 @@ routes.get("/health", [](ruvia::stream_context& c) -> ruvia::task<void> {
 });
 routes.websocket("/ws", [](ruvia::upgraded_context&, ruvia::websocket& ws) -> ruvia::task<void> {
     while (auto message = co_await ws.read()) {
-        co_await ws.send_borrowed(std::move(*message));
+        co_await ws.send_borrowed(*message);
     }
 });
 routes.freeze();
@@ -3132,13 +3132,13 @@ inline const ruvia::websocket_route_config chat_ws_options{
 
 ruvia::task<void> echo(ruvia::upgraded_context&, ruvia::websocket& ws) {
     while (auto message = co_await ws.read()) {
-        co_await ws.send_borrowed(std::move(*message));  // 零拷贝回显，保持 opcode
+        co_await ws.send_borrowed(*message);  // 零拷贝回显，保持 opcode
     }
     co_await ws.close({.code_ = ruvia::websocket_close_status::normal_closure, .reason_ = "bye"});
 }
 ```
 
-- **通道与 `send_borrowed(websocket_message&&)` 同步锁读车道**：同一时刻最多一个读取与一个输出操作，同方向重叠启动同步抛 `std::logic_error`；读者可与写者重叠并在消息边界轮询控制帧。注意：普通 `text()` / `binary()` 未启动的冷任务不占用通道，但 **`send_borrowed(std::move(message))` 因零拷贝借用底层读缓冲，在构造冷 `task<void>` 返回前即同步锁定读车道**——在该冷任务 `co_await` 完成或销毁前发起 `read()` 或 `close()`（或在已有挂起读取时调用 `send_borrowed`）会立即同步抛 `std::logic_error`。
+- **通道与 `send_borrowed(websocket_message)` 同步锁读车道**：同一时刻最多一个读取与一个输出操作，同方向重叠启动同步抛 `std::logic_error`；读者可与写者重叠并在消息边界轮询控制帧。注意：普通 `text()` / `binary()` 未启动的冷任务不占用通道，但 **`send_borrowed(message)` 因零拷贝借用底层读缓冲，在构造冷 `task<void>` 返回前即同步锁定读车道**——在该冷任务 `co_await` 完成或销毁前发起 `read()` 或 `close()`（或在已有挂起读取时调用 `send_borrowed`）会立即同步抛 `std::logic_error`。
 - **结束信号**：服务端会话（路由参数 `websocket&`、`accept_websocket()`）的 `read()` 返回 `nullopt` 是唯一结束：双方关闭握手完成、传输 EOF（未收到 Close 帧，`termination()` 为 `eof`）、拒收帧、`abort()`、心跳或关闭超时；原因由 `termination()` 区分，首个原因胜出。
 - **客户端 EOF**：`http_client_websocket_request::connect()` 返回的会话在对端未发送 Close 帧即结束传输（`termination()` 为 `eof`）时，观察到该结束的 `read()` 不返回 `nullopt`，而抛 `http_client_error`（`code()` 为 `http_client_errc::websocket_eof_before_close`，[11.2.11](#api-http-client-types-h)）；`close()` 完成时若 `termination()` 为 `eof` 同样抛出。其余结束原因与服务端相同，`read()` 返回 `nullopt`。
 - **优雅关闭**：`close()` 只占写通道，可与挂起的 `read()` 并发——对端应答后该读取返回 `nullopt`（`local_close`），关闭握手超时则返回 `nullopt`（`timeout`）且 `close()` 抛 `timed_out`；无挂起读取时 `close()` 自己读到对端 Close，期间启动的 `read()` 抛 `std::logic_error`。
@@ -3228,7 +3228,7 @@ ruvia::task<void> echo(ruvia::upgraded_context&, ruvia::websocket& ws) {
 | `task<void> binary(outbound_bytes payload, websocket_send_options options = {}, operation_options operation = {}) &` | 发送二进制消息，契约同 `text` |
 | `task<void> pong(outbound_bytes payload = {}, operation_options operation = {}) &` | 发送 Pong 控制帧 |
 | `task<void> ping(outbound_bytes payload = {}, operation_options operation = {}) &` | 发送 Ping 控制帧 |
-| `task<void> send_borrowed(websocket_message&& message, websocket_send_options options = {}, operation_options operation = {}) &` | 以消息自身 opcode 零拷贝发送本连接 `read()` 返回的消息（如回显）；帧借用读存储，因此立即占用读通道直到操作完成或销毁，期间 `read()`、`close()` 抛 `std::logic_error`，有挂起读取时本调用抛 `std::logic_error`；用 `websocket_message::borrow` 构造的消息须保持源存储不变直至完成 |
+| `task<void> send_borrowed(websocket_message message, websocket_send_options options = {}, operation_options operation = {}) &` | 以消息自身 opcode 零拷贝发送本连接 `read()` 返回的消息（直接传 `*message` 无需 `std::move`）；帧借用读存储，因此立即占用读通道直到操作完成或销毁，期间 `read()`、`close()` 抛 `std::logic_error`，有挂起读取时本调用抛 `std::logic_error`；用 `websocket_message::borrow` 构造的消息须保持源存储不变直至完成 |
 | `task<void> close(websocket_close_options options = {}, operation_options operation = {}) &` | 发起或完成关闭握手，只占写通道；行为见使用指引（含客户端 EOF）；握手超时抛 `std::system_error`（`timed_out`）；`operation` 像输出操作一样约束整个关闭 |
 | `void abort() & noexcept` | 立即中止传输，不执行关闭握手 |
 | `websocket_message_writer begin_text(websocket_send_options options = {}) &` | 开始一条分片发送的文本消息；已有未完成的分片消息时抛 `std::logic_error` |
@@ -3485,7 +3485,7 @@ ruvia::task<void> echo(asio::ip::tcp::socket& socket, std::string_view pending, 
     std::exception_ptr failure;
     try {
         while (auto message = co_await ws.read()) {
-            co_await ws.send_borrowed(std::move(*message));
+            co_await ws.send_borrowed(*message);
         }
     } catch (...) {
         failure = std::current_exception();

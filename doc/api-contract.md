@@ -88,7 +88,7 @@ Ruvia 遵循 **Parse, don't validate（三阶段前移，信任边界单次校�
    - 区分句柄有效性、Worker 是否仍准入以及 `worker.is_current()`。亲和检查可能在同步调用点，也可能在冷任务启动时；作用域的销毁要求见 [Core 手册](ruvia-core.md)，不从句柄是否可拷贝推导。
    - **阻塞卸载隔离**：不要在 Worker 上同步执行阻塞 I/O 或耗时计算；需要卸载时用 [`blocking_pool`](ruvia-core.md#api-blocking-pool-h)，工作项拥有自己的输入，不访问 `context` 或其他 Worker 局部对象。
 2. **独占会话与流单车道（Single-Lane）并发契约**：
-   - 某些会话串行执行所有操作（如 `db_transaction`），另一些允许同一 Worker 上一读一写（如 `redis_subscription`）。车道可能在同步入口保留，也可能在启动冷任务时取得：`websocket::send_borrowed(websocket_message&&)` 在返回前保留读车道，而 Redis 订阅读取在协程启动后取得读车道。按具体接口约定避免重叠，并区分调用点与等待时报告的错误。
+   - 某些会话串行执行所有操作（如 `db_transaction`），另一些允许同一 Worker 上一读一写（如 `redis_subscription`）。车道可能在同步入口保留，也可能在启动冷任务时取得：`websocket::send_borrowed(websocket_message)` 在返回前保留读车道，而 Redis 订阅读取在协程启动后取得读车道。按具体接口约定避免重叠，并区分调用点与等待时报告的错误。
 3. **回调三要素契约**：
    - 每个公开回调入口由所属头手册明确声明三项契约：
      1. **持有者与所有权**：同步借用回调可用 [`function_ref<Sig>`](ruvia-core.md#api-function-ref-h)；独占留存回调用 [`move_only_function<Sig>`](ruvia-core.md#api-move-only-function-h)。是否允许空回调由入口决定；跨 Worker 工厂可按宿主要求拷贝。

@@ -53,7 +53,7 @@ private:
 
     ruvia::task<void> ws_echo(ruvia::upgraded_context&, ruvia::websocket& ws) {
         while (auto message = co_await ws.read()) {
-            co_await ws.send_borrowed(std::move(*message));
+            co_await ws.send_borrowed(*message);
         }
     }
 
@@ -61,7 +61,7 @@ private:
         co_await ws.text("welcome");
         while (auto message = co_await ws.read()) {
             if (message->is_text()) {
-                co_await ws.send_borrowed(std::move(*message));
+                co_await ws.send_borrowed(*message);
             }
         }
         co_await ws.close({.code_ = ruvia::websocket_close_status::normal_closure, .reason_ = "bye"});

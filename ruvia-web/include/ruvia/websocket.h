@@ -198,7 +198,7 @@ public:
     /// call throws std::logic_error while a read is pending. A message built
     /// with websocket_message::borrow over caller storage must keep that
     /// storage alive and unchanged until the operation completes.
-    [[nodiscard]] task<void> send_borrowed(websocket_message&& message, websocket_send_options options = {}, operation_options operation = {}) &;
+    [[nodiscard]] task<void> send_borrowed(websocket_message message, websocket_send_options options = {}, operation_options operation = {}) &;
 
     /// Claims the write lane only, so it may start while a read is pending:
     /// that read returns nullopt once the peer answers (termination()

@@ -145,7 +145,7 @@ public:
         lane_.require_active("websocket lifetime has expired");
     }
     [[nodiscard]] task<std::optional<websocket_message>> read(operation_options) &;
-    task<void> send(websocket_message&&, websocket_send_options, operation_options) &;
+    task<void> send(websocket_message, websocket_send_options, operation_options) &;
     task<void> close(websocket_close_options, operation_options) &;
     void abort() & noexcept;
     websocket_message_writer begin_text(websocket_send_options) &;

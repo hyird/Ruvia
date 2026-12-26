@@ -61,6 +61,12 @@ template <typename source_type>
 concept entity_source = any_entity<source_type> ||
     (requires { typename source_type::value_type; } && any_entity<typename source_type::value_type> && std::same_as<source_type, entity_rows<typename source_type::value_type>>);
 
+template <typename source_type>
+concept entity_span_source = is_model_span<source_type> && any_entity<typename source_type::value_type>;
+
+template <typename source_type>
+concept borrowable_entity_source = entity_source<source_type> || entity_span_source<source_type>;
+
 template <typename column_type>
 consteval bool is_raw_json_entity_column() noexcept {
     if constexpr (requires { column_type::data_type; }) {
@@ -442,6 +448,65 @@ template <ruvia_model model_type, any_entity entity_type>
 template <ruvia_model model_type, any_entity entity_type>
 model_type from_entity_view(const entity_type&&) = delete;
 
+// Borrowed zero-copy projection view for immediate encoding (e.g. c.json(project_as<Out>(rows)))
+// without std::move; rejected as a deferred handler return type via is_model_output_view.
+template <ruvia_model model_type, detail::borrowable_entity_source source_type>
+class entity_projection_view final {
+    static constexpr bool span_source = detail::entity_span_source<source_type>;
+    using storage_type = std::conditional_t<span_source, source_type, const source_type*>;
+
+public:
+    explicit entity_projection_view(const source_type& source RUVIA_LIFETIMEBOUND) noexcept
+        requires(!span_source)
+        :
+        source_(std::addressof(source)) {}
+
+    entity_projection_view(const source_type&&)
+        requires(!span_source)
+    = delete;
+
+    explicit constexpr entity_projection_view(source_type source) noexcept
+        requires span_source
+        :
+        source_(source) {}
+
+    [[nodiscard]] decltype(auto) source() const noexcept {
+        if constexpr (span_source) {
+            return (source_);
+        } else {
+            return *source_;
+        }
+    }
+
+    [[nodiscard]] bool empty() const noexcept
+        requires(!any_entity<source_type>)
+    {
+        return source().empty();
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept
+        requires(!any_entity<source_type>)
+    {
+        return source().size();
+    }
+
+    friend bool operator==(entity_projection_view left, entity_projection_view right) {
+        const auto equal = [](const auto& a, const auto& b) {
+            return from_entity_view<model_type>(a) == from_entity_view<model_type>(b);
+        };
+        if constexpr (any_entity<source_type>) {
+            return equal(left.source(), right.source());
+        } else {
+            const auto& lhs = left.source();
+            const auto& rhs = right.source();
+            return std::equal(lhs.begin(), lhs.end(), rhs.begin(), rhs.end(), equal);
+        }
+    }
+
+private:
+    storage_type source_;
+};
+
 // Only the owner travels through return values and coroutine frames. Build
 // each short-lived view at its final address, immediately before encoding it.
 template <ruvia_model model_type, detail::entity_source source_type>
@@ -487,11 +552,45 @@ private:
 };
 
 template <ruvia_model model_type, detail::entity_source source_type>
-[[nodiscard]] auto project_as(source_type&& source) {
-    return entity_projection<model_type, source_type>(std::move(source));
+[[nodiscard]] entity_projection_view<model_type, source_type> project_as(const source_type& source RUVIA_LIFETIMEBOUND) noexcept {
+    return entity_projection_view<model_type, source_type>(source);
+}
+
+template <ruvia_model model_type, typename arg_type>
+    requires(!std::is_lvalue_reference_v<arg_type> &&
+        !std::is_const_v<std::remove_reference_t<arg_type>> &&
+        detail::entity_source<std::remove_cvref_t<arg_type>>)
+[[nodiscard]] entity_projection<model_type, std::remove_cvref_t<arg_type>> project_as(arg_type&& source) noexcept(std::is_nothrow_move_constructible_v<std::remove_cvref_t<arg_type>>) {
+    return entity_projection<model_type, std::remove_cvref_t<arg_type>>(std::move(source));
+}
+
+template <ruvia_model model_type, detail::entity_source source_type>
+void project_as(const source_type&&) = delete;
+
+template <ruvia_model model_type, any_entity entity_type, std::size_t extent>
+[[nodiscard]] constexpr entity_projection_view<model_type, std::span<const entity_type, extent>> project_as(std::span<const entity_type, extent> source) noexcept {
+    return entity_projection_view<model_type, std::span<const entity_type, extent>>(source);
 }
 
 namespace detail {
+
+template <ruvia_model model_type, borrowable_entity_source source_type>
+inline constexpr bool is_model_output_view<entity_projection_view<model_type, source_type>> = true;
+
+template <ruvia_model model_type, borrowable_entity_source source_type>
+struct model_output_traits<entity_projection_view<model_type, source_type>> final : std::true_type {
+    template <typename output_type>
+    static void append(output_type& output, entity_projection_view<model_type, source_type> projection) {
+        const auto write = [&output](const auto& row) {
+            append_json_value(output, from_entity_view<model_type>(row));
+        };
+        if constexpr (any_entity<source_type>) {
+            write(projection.source());
+        } else {
+            append_json_sequence(output, projection.source(), write);
+        }
+    }
+};
 
 template <ruvia_model model_type, entity_source source_type>
 struct model_output_traits<entity_projection<model_type, source_type>> final : std::true_type {

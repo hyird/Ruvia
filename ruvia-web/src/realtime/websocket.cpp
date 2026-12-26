@@ -121,8 +121,8 @@ task<void> websocket::ping(outbound_bytes payload, operation_options operation) 
 task<void> websocket::pong(outbound_bytes payload, operation_options operation) & {
     return require_websocket(state_.get()).write(websocket_opcode::pong, std::move(payload), true, std::move(operation));
 }
-task<void> websocket::send_borrowed(websocket_message&& message, websocket_send_options options, operation_options operation) & {
-    return require_websocket(state_.get()).send(std::move(message), options, std::move(operation));
+task<void> websocket::send_borrowed(websocket_message message, websocket_send_options options, operation_options operation) & {
+    return require_websocket(state_.get()).send(message, options, std::move(operation));
 }
 task<void> websocket::close(websocket_close_options options, operation_options operation) & {
     return require_websocket(state_.get()).close(options, std::move(operation));
@@ -179,7 +179,7 @@ task<std::optional<websocket_message>> detail::websocket_state::read(operation_o
     }
     return lane_.attach(core_.read(std::move(operation), &lane_));
 }
-task<void> detail::websocket_state::send(websocket_message&& message, websocket_send_options options, operation_options operation) & {
+task<void> detail::websocket_state::send(websocket_message message, websocket_send_options options, operation_options operation) & {
     require_active();
     operation = override_operation_options(defaults_, std::move(operation));
     if (fragmented_message_active_) {

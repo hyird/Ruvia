@@ -113,6 +113,8 @@ template <typename value_type>
 RUVIA_TEMPLATE_MODEL(data_response, data_response<value_type>, RUVIA_REQUIRED_FIELD(data, value_type));
 using account_rows = ruvia::entity_rows<surface_account_entity>;
 using projected_account = ruvia::entity_projection<account_output, surface_account_entity>;
+using projected_account_view = ruvia::entity_projection_view<account_output, surface_account_entity>;
+using projected_account_rows_view = ruvia::entity_projection_view<account_output, account_rows>;
 
 template <typename source_type>
 concept can_borrow_account = requires(source_type&& value) { ruvia::from_entity_view<account_output>(std::forward<source_type>(value)); };
@@ -125,6 +127,8 @@ static_assert(can_embed_rows<const account_rows&> && !can_embed_rows<account_row
 static_assert(!std::constructible_from<projected_account, const surface_account_entity&>);
 static_assert(!ruvia::valid_http_handler_return<account_page> && !ruvia::valid_http_handler_return<ruvia::task<department_output>>);
 static_assert(ruvia::valid_http_handler_return<projected_account> && !ruvia::model_input_field<projected_account>);
+static_assert(!ruvia::valid_http_handler_return<projected_account_view> && !ruvia::valid_http_handler_return<data_response<projected_account_rows_view>>);
+static_assert(!std::constructible_from<projected_account_view, surface_account_entity&&> && !std::constructible_from<projected_account_rows_view, account_rows&&>);
 static_assert(ruvia::valid_http_handler_return<data_response<account_rows>> && !ruvia::model_input_field<data_response<account_rows>>);
 
 class account_view_controller final {
@@ -515,6 +519,13 @@ TEST(Ruvia, db_entity_return_values_own_rows_and_only_project_selected_fields_at
     EXPECT_EQ(full.get<"data">().data(), address);
     EXPECT_EQ(full, full.clone());
     EXPECT_EQ(to_json(full), R"({"data":[{"handle":"ada","metadata":{"n":2},"audit_seq":99},{"handle":"lin","metadata":{"n":2},"audit_seq":99}]})");
+    // Borrowed lvalue / span zero-copy projection without std::move:
+    EXPECT_EQ(to_json(project_as<account_output>(full.get<"data">())), R"([{"handle":"ada","metadata":{"n":2}},{"handle":"lin","metadata":{"n":2}}])");
+    EXPECT_EQ(to_json(project_as<account_output>(full.get<"data">().rows().subspan(0, 1))), R"([{"handle":"ada","metadata":{"n":2}}])");
+    data_response<projected_account_rows_view> borrowed_filtered;
+    borrowed_filtered.set<"data">(full.get<"data">());
+    EXPECT_EQ(to_json(borrowed_filtered), R"({"data":[{"handle":"ada","metadata":{"n":2}},{"handle":"lin","metadata":{"n":2}}]})");
+
     data_response<entity_projection<account_output, account_rows>> filtered;
     filtered.set<"data">(project_as<account_output>(std::move(full).take<"data">()));
     EXPECT_EQ(filtered.get<"data">().source().data(), address);

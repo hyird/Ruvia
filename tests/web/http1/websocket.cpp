@@ -72,7 +72,7 @@ class http1_websocket_routes final {
 
     ruvia::task<void> echo_all(ruvia::upgraded_context&, ruvia::websocket& ws) {
         while (auto m = co_await ws.read()) {
-            co_await ws.send_borrowed(std::move(*m));
+            co_await ws.send_borrowed(*m);
         }
     }
     ruvia::task<void> accept_only(ruvia::upgraded_context&, ruvia::websocket&) {
