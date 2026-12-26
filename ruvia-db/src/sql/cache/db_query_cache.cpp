@@ -589,7 +589,6 @@ task<void> db_query_cache_state::invalidate(
     stop_token request_stop) {
     const linked_operation_options linked(caller_options, stop_.token(), request_stop);
     const operation_options& options = linked.options();
-    scoped_request_io_timer timer(tracks_redis_io_metrics_ ? io_metrics : nullptr, "redis");
     const operation_deadline deadline(options.timeout_);
     require_running(options.stop_token_);
     if (deadline.expired()) {
@@ -598,6 +597,7 @@ task<void> db_query_cache_state::invalidate(
     if (keys && keys->empty()) {
         co_return;
     }
+    scoped_request_io_timer timer(tracks_redis_io_metrics_ ? io_metrics : nullptr, "redis");
     {
         std::vector<fill_pointer> writes;
         const auto invalidate_fill = [this, &writes](const fill_pointer& listed) {
@@ -678,18 +678,17 @@ task<void> db_query_cache_state::advance_generations(std::vector<std::string> ge
     if (ordinary) {
         require_open();
     }
-    if (gen_keys.empty()) {
-        co_return;
-    }
     const linked_operation_options linked(caller_options, ordinary ? stop_.token() : stop_token{}, request_stop);
     const operation_options& options = linked.options();
-    scoped_request_io_timer timer(tracks_redis_io_metrics_ ? io_metrics : nullptr, "redis");
     const operation_deadline deadline(options.timeout_);
     require_running(options.stop_token_);
     if (deadline.expired()) {
         throw_db_cache_timeout();
     }
-
+    if (gen_keys.empty()) {
+        co_return;
+    }
+    scoped_request_io_timer timer(tracks_redis_io_metrics_ ? io_metrics : nullptr, "redis");
     invalidate_fills_by_generation_keys(gen_keys);
 
     const std::vector<std::string_view> key_views(gen_keys.begin(), gen_keys.end());

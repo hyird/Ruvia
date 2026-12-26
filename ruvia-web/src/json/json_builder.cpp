@@ -16,7 +16,6 @@ namespace ruvia {
 namespace {
 
 using detail::indexed_json_cursor;
-using detail::json_token_options_access;
 
 // Materialization preserves repeated names. Only an explicit mutation may
 // collapse them. Compare against the first retained key, since the argument
@@ -103,16 +102,18 @@ void append_merge_patch(std::string& output, indexed_json_cursor target, indexed
     output.push_back('}');
 }
 
+}  // namespace
+
+namespace detail {
+
 template <typename token_type>
-[[nodiscard]] token_type merge_patch(const token_type& target, const token_type& patch, model_parse_options options) {
-    detail::json_parse_budget budget(options);
-    const auto source = json_token_options_access::cursor(target);
-    const auto changes = json_token_options_access::cursor(patch);
+[[nodiscard]] token_type merge_json_documents(indexed_json_cursor source, indexed_json_cursor changes, model_parse_options options) {
+    json_parse_budget budget(options);
     if (changes.kind() != json_node_kind::object || changes.child_count() == 0) {
         // A replacement or no-op already has a complete index. Copy it under
         // the output budget instead of cloning the source's policy as well.
         const auto& result = changes.kind() == json_node_kind::object && source.kind() == json_node_kind::object ? source : changes;
-        auto owned = detail::parse_json_view_value<token_type>(result, 0, budget);
+        auto owned = detail::parse_dynamic_json_token<token_type>(result, 0, budget);
         if (!owned) {
             throw std::runtime_error("JSON merge result violates parse options");
         }
@@ -123,13 +124,10 @@ template <typename token_type>
     return parse_output<token_type>(std::move(output), options);
 }
 
-}  // namespace
+template json_value merge_json_documents<json_value>(indexed_json_cursor, indexed_json_cursor, model_parse_options);
+template json_object merge_json_documents<json_object>(indexed_json_cursor, indexed_json_cursor, model_parse_options);
 
-mutable_json::mutable_json(const json_value& value) :
-    mutable_json(raw_token{std::string(value.view()), value.kind()}) {}
-
-mutable_json::mutable_json(const json_object& value) :
-    mutable_json(raw_token{std::string(value.view()), json_node_kind::object}) {}
+}  // namespace detail
 
 mutable_json mutable_json::materialize(indexed_json_cursor cursor) {
     const auto kind = cursor.kind();
@@ -153,14 +151,6 @@ mutable_json mutable_json::materialize(indexed_json_cursor cursor) {
         return mutable_json(std::move(members));
     }
     return mutable_json(raw_token{std::string(cursor.view()), kind});
-}
-
-mutable_json mutable_json::from_json(const json_value& value) {
-    return materialize(json_token_options_access::cursor(value));
-}
-
-mutable_json mutable_json::from_json(const json_object& value) {
-    return materialize(json_token_options_access::cursor(value));
 }
 
 json_node_kind mutable_json::kind() const noexcept {
@@ -342,14 +332,6 @@ json_object mutable_json::to_json_object(model_parse_options options) const {
         throw std::logic_error("mutable_json value is not a JSON object");
     }
     return parse_output<json_object>(to_json_string(), options);
-}
-
-json_value json_merge_patch(const json_value& target, const json_value& patch, model_parse_options options) {
-    return merge_patch(target, patch, options);
-}
-
-json_object json_merge_patch(const json_object& target, const json_object& patch, model_parse_options options) {
-    return merge_patch(target, patch, options);
 }
 
 }  // namespace ruvia

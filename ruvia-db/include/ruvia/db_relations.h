@@ -641,9 +641,7 @@ template <typename source_type, typename relation_type, typename key_columns>
         };
         if constexpr (!mapping_type::through_join_table) {
             result.process_direct_batch_ = [](const db_rows& rows, void* raw_roots, std::size_t root_count, const db_preload_owner_index& owners, std::span<const std::size_t> previous, void* raw_targets) -> std::size_t {
-                std::array<bool, std::tuple_size_v<typename target_type::columns_type>> selected{};
-                selected.fill(true);
-                db_entity_row_decoder<target_type> decoder(selected);
+                const db_entity_row_decoder<target_type> decoder(rows.column_names());
                 if (raw_targets != nullptr) {
                     auto& targets = *static_cast<entity_rows<target_type>*>(raw_targets);
                     if (targets.empty()) {
@@ -682,16 +680,15 @@ template <typename source_type, typename relation_type, typename key_columns>
             };
         } else {
             result.process_junction_batch_ = [](const db_rows& rows, void* raw_roots, std::size_t root_count, const db_preload_owner_index& owners, std::span<const std::size_t> previous, void* raw_targets, db_preload_junction_index* junction) {
-                std::array<bool, std::tuple_size_v<typename target_type::columns_type>> selected{};
-                selected.fill(true);
-                db_entity_row_decoder<target_type> decoder(selected);
+                const db_entity_row_decoder<target_type> decoder(rows.column_names());
                 auto* const roots = static_cast<source_type*>(raw_roots);
                 std::string key;
                 for (const auto& row : rows) {
                     key.clear();
                     for_each_descriptor<key_columns>([&]<typename column_type, std::size_t i> {
                         using value_type = typename source_type::template field_value_type<column_type::local>;
-                        append_select_in_key_part(key, decode_db_field<value_type>(row[selected.size() + i]));
+                        constexpr auto target_columns = std::tuple_size_v<typename target_type::columns_type>;
+                        append_select_in_key_part(key, decode_db_field<value_type>(row[target_columns + i]));
                     });
                     const auto match = preload_owner_find(owners, key);
                     if (match == root_count) {

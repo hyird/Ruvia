@@ -63,8 +63,9 @@ public:
         storage_(std::move(items)) {}
     explicit mutable_json(object_type members) noexcept :
         storage_(std::move(members)) {}
-    explicit mutable_json(const json_value& value);
-    explicit mutable_json(const json_object& value);
+    template <bool object_only, bool borrowed>
+    explicit mutable_json(const basic_json_token<object_only, borrowed>& value) :
+        mutable_json(raw_token{std::string(value.view()), value.kind()}) {}
 
     template <ruvia_model model_type>
     explicit mutable_json(const model_type& model) :
@@ -80,8 +81,10 @@ public:
 
     // Unlike direct embedding, materialize editable containers. Scalar tokens
     // keep their validated spelling, without typed extraction or rounding.
-    [[nodiscard]] static mutable_json from_json(const json_value& value);
-    [[nodiscard]] static mutable_json from_json(const json_object& value);
+    template <bool object_only, bool borrowed>
+    [[nodiscard]] static mutable_json from_json(const basic_json_token<object_only, borrowed>& value) {
+        return materialize(detail::json_token_options_access::cursor(value));
+    }
 
     [[nodiscard]] json_node_kind kind() const noexcept;
     [[nodiscard]] bool is_null() const noexcept {
@@ -148,12 +151,21 @@ template <std::same_as<mutable_json> value_type>
     return value.to_json_string();
 }
 
+namespace detail {
+
+template <typename token_type>
+[[nodiscard]] token_type merge_json_documents(indexed_json_cursor target, indexed_json_cursor patch, model_parse_options options);
+
+}  // namespace detail
+
 // RFC 7396 JSON Merge Patch. A non-object patch replaces the target. Objects
 // merge recursively, with null deleting a member and non-object targets
 // treated as {}. Output limits apply even to replacements and empty patches.
 // Ambiguous updates (duplicate patch names or multiple targets for one name)
 // and results outside the requested limits throw std::runtime_error.
-[[nodiscard]] json_value json_merge_patch(const json_value& target, const json_value& patch, model_parse_options options = {});
-[[nodiscard]] json_object json_merge_patch(const json_object& target, const json_object& patch, model_parse_options options = {});
+template <bool object_only, bool target_borrowed, bool patch_borrowed>
+[[nodiscard]] basic_json_token<object_only, false> json_merge_patch(const basic_json_token<object_only, target_borrowed>& target, const basic_json_token<object_only, patch_borrowed>& patch, model_parse_options options = {}) {
+    return detail::merge_json_documents<basic_json_token<object_only, false>>(detail::json_token_options_access::cursor(target), detail::json_token_options_access::cursor(patch), options);
+}
 
 }  // namespace ruvia

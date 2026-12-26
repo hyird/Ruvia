@@ -32,8 +32,6 @@ enum class naming_convention : std::uint8_t {
 
 namespace detail {
 
-class json_retention;
-
 template <fixed_string input>
 [[nodiscard]] consteval std::size_t camel_case_length() noexcept {
     const auto text = input.view();
@@ -278,19 +276,6 @@ struct model_access final {
     [[nodiscard]] static model_type empty() noexcept(noexcept(model_type::make_empty())) {
         return model_type::make_empty();
     }
-
-    // For fresh output fields whose backing storage is external and stable.
-    // Ordinary set()/assignment must still retain potentially aliased JSON.
-    template <typename slot_type>
-    static void initialize_view(slot_type& slot, typename slot_type::value_type&& value) {
-        if constexpr (is_ruvia_json_value<typename slot_type::value_type>) {
-            if (value.is_null()) {
-                slot.assign(std::move(value));
-                return;
-            }
-        }
-        slot.template store_value<true>(std::move(value));
-    }
 };
 
 template <typename model_type, typename... descriptor_types, typename visitor_type, std::size_t... indices>
@@ -342,10 +327,6 @@ inline constexpr bool contains_model_property<kind, model_type, ancestors...> = 
         }(typename model_type::ruvia_model_schema_type{});
     }
 }();
-
-template <model_property kind, naming_convention model_naming, typename... descriptor_types, typename... ancestors>
-inline constexpr bool contains_model_property<kind, model_storage<model_naming, descriptor_types...>, ancestors...> =
-    (contains_model_property<kind, std::remove_cvref_t<typename descriptor_types::value_type>, ancestors...> || ...);
 
 struct model_validation_access final {
     static void prepend_issues(validator& out, std::vector<validation_issue>&& earlier) {
@@ -820,20 +801,8 @@ template <typename field_value_type>
 template <typename field_type, typename value_type, typename store_type>
 void store_field_value(value_type&& value, store_type&& store) {
     using raw_input_type = std::remove_cvref_t<value_type>;
-    if constexpr (std::is_same_v<field_type, bool>) {
-        static_assert(std::is_same_v<raw_input_type, bool>, "bool model fields require an exact bool value");
-        store(static_cast<bool>(value));
-    } else if constexpr (detail::is_model_integer<field_type>) {
-        static_assert(detail::is_model_integer<raw_input_type>, "integer model fields require an integer value");
-        store(detail::checked_model_integer<field_type>(value));
-    } else if constexpr (detail::is_model_floating<field_type>) {
-        if constexpr (std::is_floating_point_v<raw_input_type>) {
-            store(detail::checked_model_float<field_type>(value));
-        } else if constexpr (detail::is_model_integer<raw_input_type>) {
-            store(static_cast<field_type>(value));
-        } else {
-            static_assert(detail::always_false<raw_input_type>, "floating-point model fields require an arithmetic value");
-        }
+    if constexpr (is_model_scalar<field_type>) {
+        store(checked_model_scalar<field_type>(value));
     } else if constexpr (is_model_output_only<field_type> && !std::same_as<raw_input_type, field_type>) {
         store(field_type(std::forward<value_type>(value)));
     } else if constexpr (detail::is_ruvia_string<field_type> && std::is_same_v<raw_input_type, std::string> && std::is_rvalue_reference_v<value_type&&>) {
@@ -1174,40 +1143,14 @@ public:
     }
 
 private:
-    friend class detail::json_retention;
-    friend struct detail::model_access;
-
-    template <bool initialize = false>
-    void store_value(value_type&& value) noexcept(raw_storage && !initialize ? std::is_nothrow_move_assignable_v<value_type> : std::is_nothrow_move_constructible_v<value_type>) {
+    void store_value(value_type&& value) noexcept(raw_storage ? std::is_nothrow_move_assignable_v<value_type> : std::is_nothrow_move_constructible_v<value_type>) {
         if constexpr (raw_storage) {
-            if constexpr (initialize) {
-                // Move construction preserves borrowed leaves, whereas replacing
-                // an existing aggregate must first promote them to owned text.
-                static_assert(std::is_nothrow_move_constructible_v<value_type>);
-                auto* destination = std::addressof(field_.value_);
-                std::destroy_at(destination);
-                std::construct_at(destination, std::move(value));
-            } else {
-                field_.value_ = std::move(value);
-            }
+            field_.value_ = std::move(value);
             bitsets_.state_[field_index] = true;
         } else {
             field_.value_.emplace(std::move(value));
             if constexpr (nullable) {
                 bitsets_.state_[field_index] = false;
-            }
-        }
-    }
-
-    template <typename retention_type>
-    void retain_json(retention_type& retention)
-        requires(!is_const)
-    {
-        if (has_value()) {
-            if constexpr (raw_storage) {
-                retention.visit(field_.value_);
-            } else {
-                retention.visit(*field_.value_);
             }
         }
     }
@@ -1421,7 +1364,6 @@ class model_storage final {
     static constexpr std::size_t field_count_value = sizeof...(descriptor_types);
 
 public:
-    using ruvia_model_storage_marker_type = void;
     static constexpr bool has_initial = (descriptor_types::options_type::has_initial || ... || false);
     static constexpr bool has_default = (descriptor_types::options_type::has_default || ... || false);
 
@@ -1446,7 +1388,6 @@ public:
     model_storage& operator=(model_storage&& other) {
         if (this != &other) {
             detail::model_move_guard::reject_owned(other, this);
-            other.retain_borrowed_json();
             model_storage moved(std::move(other));
             fields_ = std::move(moved.fields_);
             bitsets_ = moved.bitsets_;
@@ -1501,10 +1442,6 @@ public:
                 source.reset();
                 return std::optional<value_type>{};
             }
-        }
-        if constexpr (!std::is_scalar_v<value_type>) {
-            // Either side of the split may borrow text or decoded keys from the other.
-            retain_borrowed_json();
         }
         auto& stored = std::get<index>(fields_).value_;
         if constexpr (slot_type::guaranteed_value && !slot_type::raw_storage) {
@@ -1602,18 +1539,6 @@ public:
 
 private:
     friend struct detail::model_move_guard;
-    friend class detail::json_retention;
-
-    template <typename retention_type>
-    void retain_slots(retention_type& retention) {
-        [&]<std::size_t... indices>(std::index_sequence<indices...>) {
-            (retention.visit_slot(slot<indices>()), ...);
-        }(std::index_sequence_for<descriptor_types...>{});
-    }
-
-    void retain_borrowed_json() {
-        detail::retain_model_text(*this);
-    }
 
     [[nodiscard]] bool owns_model_address(const void* address) const noexcept
         requires((detail::model_move_guard::can_own<typename descriptor_types::value_type> || ...))

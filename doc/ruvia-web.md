@@ -104,7 +104,7 @@ target_link_libraries(my_service PRIVATE ruvia::web)
 | `"ruvia/model_scalars.h"` | [12.1](#api-model-scalars-h) | — | 模型与 ORM 标量/富值叶子头（`model_string`、`model_string_view`、`model_bytes`、`uuid`、`decimal`、时间、`RUVIA_ENUM` / `enum_model`、`ruvia_model` / `model_field_type` / `model_input_field`） |
 | `"ruvia/model_containers.h"` | [12.2](#api-model-containers-h) | — | 模型仅移动容器（`model_array`、`model_boxed_array`、`model_map`） |
 | `"ruvia/json_codec.h"` | [12.3](#api-json-codec-h) | — | RFC 8259 JSON 词法扫描、转义与单遍对象/数组遍历 |
-| `"ruvia/json_value.h"` | [12.4](#api-json-value-h) | — | 动态 JSON token（`json_value`、`json_object`、`visit_pointer`、`json_field_lookup`、`tagged_case`）与轻量 JSON 序列化入口（零容器与 schema 依赖） |
+| `"ruvia/json_value.h"` | [12.4](#api-json-value-h) | — | 动态 JSON（`json_value`、`json_object`、`json_value_view`、`json_object_view`、`visit_pointer`、`json_field_lookup`、`tagged_case`）与轻量 JSON 序列化入口（零容器与 schema 依赖） |
 | `"ruvia/model_rules.h"` | [12.5](#api-model-rules-h) | — | 声明式与命令式校验规则原语（`validation_rule`、15 种 `*_rule`、`rules<...>`、`RUVIA_MIN..RUVIA_EACH`、`is_email_like`、`matches_pattern`、`model_issue_sink`、`validator`） |
 | `"ruvia/model_schema.h"` | [12.6](#api-model-schema-h) | — | 声明式模型 schema 构件（`model_base`、`field_descriptor`、`required_field` / `optional_field`、`visit_model_fields`、`validate_model`；零 JSON/Form 依赖） |
 | `"ruvia/model_json.h"` | [12.7](#api-model-json-h) | — | `tagged_variant` 与声明式模型 JSON 编解码（`to_json`、`append_json`、`parse_json`、`from_json` 及 `json_value`/`json_object::get<T>`） |
@@ -1807,11 +1807,11 @@ ruvia::http_server server(loop,
 | --- | --- |
 | `router_handler` | 拥有型缓冲响应回调 `move_only_function<task<http_response>(buffered_context&)>` |
 | `router_stream_handler` | 拥有型流式响应回调 `move_only_function<task<void>(stream_context&)>` |
-| `valid_http_handler_return<T>` | 编译期检查 HTTP 处理器的返回类型：`void`、`http_response`、可由框架在处理器返回后编码的 JSON 值，或这三类结果的 `task`。禁止直接返回声明了外部借用字段的模型或容器（包括嵌套视图） |
+| `valid_http_handler_return<T>` | 编译期检查 HTTP 处理器的返回类型：`void`、`http_response`、可在处理器返回后编码的拥有型 JSON 值，或这三类结果的 `task`。隐式 JSON 响应拒绝所有引用返回（包括 `const T&` 和 `T&&`），也拒绝视图及递归包含借用字段的模型、容器与联合体 |
 
 调用方可只包含此头来持有处理器或约束其返回类型，无需创建宿主。控制器与显式路由器按外层组到内层组再到路由的顺序合并模型校验器；处理器可按此顺序接收全部模型的 `const&`，也可只执行校验而不接收模型。模型引用只在相应中间件的下游调用期间有效。
 
-**响应寿命**：`return c.json(view);` 会在局部所有者销毁前同步完成编码，返回的响应独立拥有正文。`return model;` / `co_return model;` 则由框架稍后编码，返回值必须持有其数据。`model_string_view`、`std::span<const T>` 和外部实体视图可用前一种写法；需要延后编码时，移动数据到拥有型字段，或使用[持有数据的实体投影](ruvia-db.md#api-entity-interop-h)。动态 JSON 的借用状态由运行期决定，静态检查无法发现；隐式返回前须确保它已拥有原文。
+**响应寿命**：`return c.json(view);` 在局部所有者销毁前同步完成编码，响应独立拥有正文。`model_string_view`、只读 `span`、`json_value_view` / `json_object_view` 和外部实体视图都适用。`return model;` / `co_return model;` 则由框架稍后编码；按值返回拥有型模型、`json_value` / `json_object` 或[持有数据的实体投影](ruvia-db.md#api-entity-interop-h)。从动态视图提取独立结果可用 `view.get<ruvia::json_value>()`，须处理预算不足等导致的空值。
 
 ---
 
@@ -4611,7 +4611,7 @@ co_await client.shutdown();
 | `ruvia::decimal` | 128 位定点十进制值类型（`max_digits = 28`、`max_text_size = 31`，标度 `0..28`）：`explicit decimal(std::string_view)`（语法非法或有效位数/小数位超过 28 时抛 `std::invalid_argument`）/ `decimal::try_parse(text) noexcept`、`template <standard_integer integer_type> explicit constexpr decimal(integer_type) noexcept`、`from_scaled(unscaled, scale)` / `decimal::try_from_scaled(unscaled, scale) noexcept`（`!std::in_range<std::int64_t>(unscaled)`、有符号负标度 **`scale < 0`** 或 `scale > 28` 时 `from_scaled` 抛 `std::out_of_range`、`try_from_scaled` 返回 `std::nullopt`）、`is_zero()`、`is_negative()`、`scale()`、`format_to(span<char>)`、`append_to(std::string&) const`、`to_string()`、`<=>` / `==`（比较时正规化尾随零，`-0.00 == 0`、`1.20 == 1.2`）；JSON 输出规范十进制字符串（可选 `RUVIA_DECIMAL_NUMBER` 输出数字）并同时接受 JSON 字符串或无精度损失的 JSON 数字字面量，Form 接受十进制字符串 |
 | `civil_date`（`std::chrono::year_month_day`）、`utc_seconds`、`utc_milliseconds`、`utc_microseconds`（`std::chrono::sys_time<...>`） | RFC 3339 / ISO-8601 日期（`YYYY-MM-DD`）与 UTC 时间戳。Model 的日期及按偏移换算后的 UTC 年份须在 `0000..9999` 内：超界输入在 JSON/Form 解析时拒绝；**序列化（`to_json` / `append_json`）时若 `civil_date` 不满足 `ymd.ok()` 或年份不在 `0000..9999`、或 `utc_*` 时间戳 UTC 年份不在 `0000..9999`，同步抛 `std::invalid_argument`**。时间戳序列化固定以 `Z` 结尾；小数秒位数不限，解析时向下截断至目标精度 |
 | `template <typename E> struct enum_entry final { E value_; std::string_view name_; };`<br>`RUVIA_ENUM(enum_type, RUVIA_ENUM_VALUE(enum_type::val, "wire"), ...);` | 非侵入式 ADL 枚举字符串映射（调用点加末尾 `;`，与 `RUVIA_MODEL` 一致；编译期 `consteval` 强制**至少包含 1 个 `RUVIA_ENUM_VALUE`**、映射名非空、`is_valid_utf8(name_)` 且枚举值与映射名均互不重复）：满足公开概念 `enum_model<E>`，提供 `try_parse_enum<E>(text) noexcept`、`try_format_enum(val) noexcept`（未映射值返回 `std::nullopt`）；JSON、Form、SQL ORM 与 Redis ORM 统一按映射名读写，**序列化未在 `RUVIA_ENUM` 中映射的枚举值时同步抛 `std::invalid_argument("unmapped RUVIA_ENUM value")`** |
-| `concept ruvia_model`、`concept model_field_type`、`concept model_input_field` | 声明式模型与合法模型字段值类型的开放概念（容器与动态 JSON 类型分别在 `model_containers.h` 与 `json_value.h` 中扩展对应 trait）；`model_input_field` 递归排除仅供输出的类型。只供输出不等于借用：`model_string_view` 和只读 `span` 借用外部数据；实体、行集及 `project_as` 的结果持有数据 |
+| `concept ruvia_model`、`concept model_field_type`、`concept model_input_field` | 声明式模型与合法模型字段值类型的开放概念（容器与动态 JSON 类型分别在 `model_containers.h` 与 `json_value.h` 中扩展对应 trait）；`model_input_field` 递归排除仅供输出的类型。只供输出不等于借用：`model_string_view`、只读 `span`、`json_value_view` 和 `json_object_view` 借用外部数据；实体、行集及 `project_as` 的结果持有数据 |
 | `static uuid uuid::generate_v7()` | 生成 UUIDv7：前 48 位为 Unix 毫秒时间戳，另有 74 个随机位；同一毫秒内不保证生成顺序。随机源失败抛 `std::runtime_error`（[RFC 9562 §5.7](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.7)） |
 
 ```cpp
@@ -4636,7 +4636,7 @@ const auto body = ruvia::to_json(response);  // {"data":["Ada","Lin"]}
 | `ruvia::model_array<T>`、`ruvia::model_boxed_array<T>` | 仅移动（提供 `.clone()` 与事务性移动赋值，检测到源树拥有目标节点自包含移动时**同步抛 `std::invalid_argument("model move source owns its destination")`** 防 UB）：非 `bool` `model_array<T>` 支持 `std::vector<T>&&` O(1) 零拷贝接管与 `take_items() &&`；`model_array<bool>` 显式全特化为 `std::unique_ptr<bool[]>` 真实连续存储（提供真实 `bool&` / `const bool&` 与 `std::span<const bool>`，无位代理引用泄露；从 `std::vector<bool>&&` 构造/`assign` 逐元素复制并清空源向量，`take_items() &&` 重新打包返回 `std::vector<bool>`）。`model_boxed_array<T>` 支持未完成类型的自引用递归模型并提供随机访问 `iterator` / `const_iterator`；Form / Query / Header / Cookie 中标量 `model_array<T>` 自动按出现顺序聚合同名重复键 |
 | `ruvia::model_map<V>` | 保留插入顺序的唯一键映射，仅移动，提供 `.clone()`（自包含移动同样抛 `std::invalid_argument`）。公开嵌套只读键包装 `entry_key`（`model_map_key`）与元素 `entry_type`（`entry_key key_`、`V value_`）及按插入顺序遍历的随机访问 `iterator` / `const_iterator`；增删键用 `insert_or_assign(key, args...) &`、`erase(key) &`，查找用 `find(key)`、`at(key)`（未命中抛 `std::out_of_range`）、`contains(key)`，支持 `reserve()`、`clear()`（借用访问器删除 `const&&` 重载，修改器为 `&` 限定）；**`operator==` 按键值集合相等比较（与插入顺序无关）** |
 
-`model_array` 和 `model_boxed_array` 缩短时，先复制保留元素所借用的动态 JSON，再销毁尾部。`model_array` 或 `model_map` 扩容、`model_map` 替换或删除条目、把元素移回同一容器时，也会在搬移可能使借用失效前保留相关令牌。保留失败时不截短数组或删除键。连续存储扩容后须重新获取迭代器、引用和视图；`model_map` 删除后须重新获取删除位置及其后的借用。
+`json_value` 和 `json_object` 在解析时就持有原文。容器移动、扩容、缩短或删除元素不会把显式视图转为拥有型值；不要让视图借用同一容器或模型里可能搬移、修改或销毁的字段。连续存储扩容后须重新获取迭代器、引用和视图；`model_map` 删除后须重新获取删除位置及其后的借用。
 
 把已有元素移到数组末尾或 `model_map` 的新键时，容器先为新元素和索引分配空间，再移走源值。分配失败时不追加元素，原值仍可用于重试。
 
@@ -4663,7 +4663,7 @@ RFC 8259 单遍词法扫描、字符串快速跳读、Copy-on-Unescape 转义解
 
 ### 12.4 `"ruvia/json_value.h"`
 
-动态 JSON token 与轻量解析结果叶子头：仅包含标量、视图、词法编解码与校验诊断头（`"ruvia/model_scalars.h"`、`"ruvia/json_codec.h"`、`"ruvia/validation_issue.h"` 等），零容器头（`model_containers.h`）与声明式 schema 模板（`model_schema.h` / `model_json.h`）依赖，可直接序列化、解析与类型化提取 `json_value` 与 `json_object`。源码：[`ruvia-web/include/ruvia/json_value.h`](../ruvia-web/include/ruvia/json_value.h)
+动态 JSON 叶子头：仅包含标量、视图、词法编解码与校验诊断头，不依赖模型容器或声明式 schema。`json_value` / `json_object` 持有原文，`json_value_view` / `json_object_view` 借用原文；前者适合留存或返回，后者适合在输入有效期间查询或立即编码。源码：[`ruvia-web/include/ruvia/json_value.h`](../ruvia-web/include/ruvia/json_value.h)
 
 | 声明 | 契约 |
 | --- | --- |
@@ -4671,13 +4671,18 @@ RFC 8259 单遍词法扫描、字符串快速跳读、Copy-on-Unescape 转义解
 | `template <fixed_string tag_name, typename model_type> struct tagged_case final` | `tagged_variant` 的编译期分支描述符（`tag`、`type`；定义于本头，配合 `model_json.h` 中的 `tagged_variant` 使用） |
 | `concept ruvia_tagged_variant`、`concept json_object_model` | 可辨识联合体与 JSON 对象模型概念（`ruvia_model` 与 `model_field_type` 定义于 [`"ruvia/model_scalars.h"`](#api-model-scalars-h)） |
 | `template <typename T> class json_field_lookup final` | 三态字段查找结果（`status()` 返回 `unique_lookup_status`，`value() const&` / `take_value() &&` 返回 `std::optional<T>`） |
-| `class json_value final`、`class json_object final` | 均提供仅移动语义（跨借用文档自包含移动自动克隆子树防悬垂）、`view() const& noexcept RUVIA_LIFETIMEBOUND`（`const&& = delete`）、`clone() const`、`take_owned() &&`、`take_string() &&`。`json_value`（默认 `"null"`）与 `json_object`（默认 `"{}"`）的 `parse(borrowed_text \| std::string&&, model_parse_options = {})` 返回 `tl::expected<..., model_parse_error>`（`model_parse_options` 任一数值配额为 `0` **同步抛 `std::invalid_argument`**）；支持从满足 `json_object_model` 的 `RUVIA_MODEL` / `tagged_variant` 构造、`for_each_field(visitor)`；`json_value` 另提供 `kind()` / `is_*()`、`for_each_element(visitor)` 与 RFC 6901 `visit_pointer(pointer, visitor)`（`const&& = delete`） |
+| `template <bool object_only, bool borrowed> class basic_json_token final` | 以下四种具名类型共用的动态令牌。`value` 接受任意 JSON 值，默认为 `null`；`object` 只接受对象，默认为 `{}`。均提供 `kind()`、`is_*()`、`view() const& noexcept RUVIA_LIFETIMEBOUND`（`const&& = delete`）。`parse` 返回 `tl::expected<令牌类型, model_parse_error>`，任一数值配额为 `0` 同步抛 `std::invalid_argument` |
+| `json_value`、`json_object` | 仅移动。`parse(std::string_view \| std::string&&, model_parse_options = {})` 复制或接管根令牌，不含首尾空白。可从 `json_object_model` 构造。`clone() const` 深复制；`take_string() &&` 取出原文，独占完整根时可接管缓冲，否则复制当前切片 |
+| `json_value_view`、`json_object_view` | `parse(borrowed_text, model_parse_options = {})` 保留输入的首尾空白，拒绝临时拥有型字符串。视图可复制，副本共享索引，不延长输入寿命。原文须保持有效、地址稳定且内容不变，直到最后一次使用 |
+| `for_each_field(visitor)`、`for_each_element(visitor)`、`visit_pointer(pointer, visitor)` | 四类令牌均可遍历对象字段；仅 `json_value` 和 `json_value_view` 支持数组遍历与 RFC 6901 指针访问。访问者接收 `const json_value&` 或 `const json_value_view&`，与来源的所有权一致。回调参数引用只在调用期间有效 |
 | `static json_value json_value::from(const T& value)` | 直接构造拥有数据的动态 JSON。接受 `model_field_type`、文本（含字符串字面量、`std::string` 和 `std::string_view`）、`nullptr` 及上述值的 `std::optional<T>`。空可选值和 `nullptr` 生成 `null`；文本始终生成字符串，不把内容当作 JSON 解析 |
-| `template <model_input_field T> std::optional<T> json_value::get() const&`<br>`template <model_input_field T> json_field_lookup<T> json_value::get(std::string_view field) const&`<br>`template <model_input_field T> json_field_lookup<T> json_object::get(std::string_view field) const&` | 严格读取。仅包含本头即可提取标量、`model_string`、`model_bytes`、`uuid`、`decimal`、时间、`json_value`、`json_object`；使用 `model_array` / `model_boxed_array` / `model_map` 时按需包含 [`"ruvia/model_containers.h"`](#api-model-containers-h)；当 `T` 含声明式 schema 类型（`RUVIA_MODEL` / `RUVIA_ENUM` / `tagged_variant`）时包含 [`"ruvia/model_json.h"`](#api-model-json-h)。`from` 和 `get_coerced` 也可按此选择头文件 |
-| `std::optional<T> json_value::get_coerced<T>() const&`<br>`json_field_lookup<T> json_value::get_coerced<T>(std::string_view field) const&`<br>`json_field_lookup<T> json_object::get_coerced<T>(std::string_view field) const&` | 仅本次读取开启 `coerce_scalars_`，也适用于模型和容器中的标量。`T` 可为 `model_input_field` 或 `std::string`。与 `get` 一样，只能在左值上调用，沿用原解析预算和模型校验，转换失败返回空值 |
-| `append_json(output, json_value \| json_object)`、`to_json(json_value \| json_object)`、`parse_json<json_value \| json_object>(std::string&&, model_parse_options = {})`<br>`struct json_model_codec<json_value>`、`struct json_model_codec<json_object>` | 动态 JSON token 的序列化、拥有型解析入口与公开 `json_model_codec` 特化（使其直接满足 `json_serializable` / `json_parsable`） |
+| `std::optional<T> get<T>() const&`、`json_field_lookup<T> get<T>(std::string_view field) const&` | 严格读取根或字段。`T` 可为 `model_input_field` 或 `std::string`，后者只接受 JSON 字符串并解码转义，不是可声明的模型字段类型 |
+| `std::optional<T> get_coerced<T>() const&`、`json_field_lookup<T> get_coerced<T>(std::string_view field) const&` | 读取目标与 `get` 相同，仅本次读取开启标量转换，也适用于模型和容器中的标量。两种读取都只接受左值，沿用来源预算和模型校验 |
+| `append_json(output, token)`、`to_json(token)`、`json_model_codec<T>` | 四类令牌均满足 `json_serializable`；只有拥有型满足 `json_parsable`，可用 `parse_json<json_value>` / `parse_json<json_object>` |
 
-`parse_json<json_value>` 和 `parse_json<json_object>` 从文本视图复制或从右值字符串接管时，按同一份 `max_representation_bytes_` 预算判断是否接受。两者均只保留根令牌，不含首尾空白。若接管原缓冲会因多余容量超出预算，则只复制令牌。直接调用 `json_value::parse` 或 `json_object::parse` 的借用重载时，`view()` 保留原输入的首尾空白；输入须在借用期间保持有效且不变。
+拥有型 `parse` 与 `parse_json` 对文本视图和右值字符串采用相同的 `max_representation_bytes_` 预算。若接管缓冲会因多余容量超出预算，则只复制令牌。视图不复制原文，但索引与读取仍受预算约束。`get<json_value>()` / `get<json_object>()` 和对应的字段读取总是返回拥有型结果：拥有型来源可共享不可变文档，视图来源复制所选子树；类型不符或预算不足时值为空。
+
+仅包含本头即可读取标量、文本、`model_bytes`、`uuid`、`decimal`、时间和动态令牌。使用模型容器时包含 [`"ruvia/model_containers.h"`](#api-model-containers-h)；使用 `RUVIA_MODEL`、`RUVIA_ENUM` 或 `tagged_variant` 时包含 [`"ruvia/model_json.h"`](#api-model-json-h)。`json_value::from` 同理。
 
 `json_value::from` 与模型构造函数都在序列化时建立索引，无需先 `to_json` 再 `parse`。序列化使用正式字段名而非输入别名，遵循 `RUVIA_STRINGIFY_INT64`、`RUVIA_OMIT_EMPTY`、`RUVIA_EMIT_NULL` 等字段策略；非有限浮点数写为 `null`。必填字段未赋值抛 `std::logic_error`，枚举值未映射或日期年份越界抛 `std::invalid_argument`，超过索引深度或偏移范围抛 `std::length_error`。
 
@@ -4737,9 +4742,10 @@ struct signup final : ruvia::model_base<signup,
 - **模板模型**：在 `template <typename T>` 后用 `RUVIA_TEMPLATE_MODEL(name, name<T>, ...)` 声明模型模板；第二个实参是完整的派生类型，后续字段声明与 `RUVIA_MODEL` 相同。
 - **常量默认值与初值**：`RUVIA_DEFAULT_VALUE("ok")` 在解析时补齐缺失字段，`RUVIA_INITIAL_VALUE(3U)` 在默认构造时提供初值。支持标量、枚举、`nullptr` 和字符串字面量，适用于多个翻译单元共用的模型头。
 - **线面字段名**：`RUVIA_REQUIRED_FIELD_NAME(wire_name, field, type, ...)` 与 `RUVIA_OPTIONAL_FIELD_NAME(wire_name, field, type, ...)` 分别声明必填、可选字段，并显式指定线面名（`field_wire_name`）。
-- **模型宿主、描述符与取值/抛错契约**：`model_base<Derived, Items...>`（`RUVIA_MODEL(...);`，调用点末尾加 `;`）、`field_descriptor`（`required_field` / `optional_field`）、`field_value_view<T>`、`model_field_slot`、`visit_model_fields(model, visitor)` 与 `validate_model(model, out)`。`model_base` 提供 `.clone()`、事务性移动（自包含移动抛 `std::invalid_argument`）、`operator==`（只读 `span` 按元素比较）、`is_present<"f">()`、`is_null<"f">()`、`has_value<"f">()`、`optional<"f">() const&`（对 `required && !nullable` 返回 `field_value_view<T>`，其余返回 `const std::optional<T>&`）、`set<"f">(v)`、`set_null<"f">()` / `set<"f">(nullptr)`（编译期要求 `RUVIA_NULLABLE`；对非可空 `json_value` 字段运行期 `set` 一个 `is_null()` 的 `json_value` 同步抛 `std::invalid_argument`）、`ensure<"f">()`（编译期禁止用于 `json_value`、只读 `span` 和实体视图字段）、`reset<"f">()`（编译期仅限 `!required` 可选字段）、`get<"f">() const&` 与 `take<"f">() &&`。
+- **模型宿主、描述符与取值/抛错契约**：`model_base<Derived, Items...>`（`RUVIA_MODEL(...);`，调用点末尾加 `;`）、`field_descriptor`（`required_field` / `optional_field`）、`field_value_view<T>`、`model_field_slot`、`visit_model_fields(model, visitor)` 与 `validate_model(model, out)`。`model_base` 提供 `.clone()`、事务性移动（自包含移动抛 `std::invalid_argument`）、`operator==`（只读 `span` 按元素比较）、`is_present<"f">()`、`is_null<"f">()`、`has_value<"f">()`、`optional<"f">() const&`（对 `required && !nullable` 返回 `field_value_view<T>`，其余返回 `const std::optional<T>&`）、`set<"f">(v)`、`set_null<"f">()` / `set<"f">(nullptr)`（编译期要求 `RUVIA_NULLABLE`；对非可空字段设置 JSON `null` 令牌同步抛 `std::invalid_argument`）、`ensure<"f">()`（编译期禁止用于 `json_value`、动态 JSON 视图、只读 `span` 和实体视图字段）、`reset<"f">()`（编译期仅限 `!required` 可选字段）、`get<"f">() const&` 与 `take<"f">() &&`。
   - **`RUVIA_DEFAULT` vs `RUVIA_INITIAL` 与 `get<"f">()` / `take<"f">()` 契约**：当字段满足 `(required || has_default) && !nullable` 时，`get<"f">() const&` 返回 `const T&`、`take<"f">() &&` 返回 `T`——**但 `RUVIA_DEFAULT` 仅在解析缺失线面字段时回填，默认构造时不填充**！因此对**默认构造但尚未赋值的 `RUVIA_REQUIRED_FIELD`（无 `RUVIA_INITIAL`）、默认构造的带 `RUVIA_DEFAULT` 的 `RUVIA_OPTIONAL_FIELD`、或 `std::move(m).take<"f">()` 移走之后的字段**调用 `get<"f">()` 或 `take<"f">()`，**一律同步抛 `std::logic_error("model field has no value")`**（序列化未赋值的必填非空字段同样抛 `std::logic_error`）。反之，`RUVIA_REQUIRED_FIELD` + `RUVIA_INITIAL` 在默认构造时即填入初值且 `get<"f">()` 返回 `const T&`；`RUVIA_OPTIONAL_FIELD` + `RUVIA_INITIAL` 在默认构造时填入初值（`has_value() == true`），但因解析缺失线面字段时不触发 `RUVIA_INITIAL`，其 `get<"f">()` 返回 `const std::optional<T>&`。
-  - **取出字段的所有权**：`std::move(m).take<"f">()` 分离字段前，会保留取出值和其余字段中可能失效的动态 JSON 借用，包括嵌套容器中的令牌和借用其他字段解码键的令牌。已拥有的 JSON 不复制。保留失败时不移走字段；调用后应重新获取借用令牌的视图。
+  - **输入出现性**：`is_present<"f">()` 表示解析输入时是否提供了该字段，显式 `null` 也算出现；`has_value<"f">()` 才表示当前有非空值。`set`、`set_null`、`ensure`、`reset` 不改变出现位，`RUVIA_DEFAULT` 和 `RUVIA_INITIAL` 也不产生输入出现记录。
+  - **取出字段的所有权**：`std::move(m).take<"f">()` 移出拥有型值；对视图只移出视图，不复制外部数据或延长其寿命。
 - **命名枚举、字段与模型级选项及编译期互斥约束**：`enum class naming_convention : std::uint8_t { identity, camel_case }`；`field_default`（`RUVIA_DEFAULT`）、`field_initial`（`RUVIA_INITIAL`）、`field_nullable`（`RUVIA_NULLABLE`）、`field_omit_empty`（`RUVIA_OMIT_EMPTY`）、`field_emit_null`（`RUVIA_EMIT_NULL`）、`field_stringify_int64`（`RUVIA_STRINGIFY_INT64`）、`field_decimal_number`（`RUVIA_DECIMAL_NUMBER`）、`field_bytes_encoding`（`RUVIA_BYTES_BASE64` / `_BASE64URL` / `_HEX`）、`field_aliases`（`RUVIA_ALIAS`）、`field_wire_name`、`model_naming_option`（`RUVIA_MODEL_NAMING`）、`model_validate_option`（`RUVIA_MODEL_VALIDATE`，回调接收 `(const Model&, validator&)` 或 `(const Model&, model_issue_sink&)`）。**编译期 `static_assert` 约束**：`RUVIA_DEFAULT` 禁止用于 `RUVIA_REQUIRED_FIELD` 且禁止与 `RUVIA_INITIAL` 同设；`RUVIA_EMIT_NULL` 禁止与 `RUVIA_OMIT_EMPTY` 同设；同一字段上任一选项宏最多出现一次；同一模型最多一个 `RUVIA_MODEL_NAMING`（允许多个 `RUVIA_MODEL_VALIDATE`）；`RUVIA_STRINGIFY_INT64` 仅限 `int64_t`/`uint64_t`；`RUVIA_DECIMAL_NUMBER` 仅限 `decimal`；`RUVIA_BYTES_*` 仅限 `model_bytes`、`model_array<model_bytes>` 或只读 `model_bytes` 的 `span`；`json_value`/`json_object` 字段禁止附加字段级校验规则；全部有效线面字段名与 `RUVIA_ALIAS` 别名须非空、良构 UTF-8 且全模型互不重复。
 
 <a id="api-model-json-h"></a>
@@ -4751,10 +4757,10 @@ struct signup final : ruvia::model_base<signup,
 | 声明 | 契约 |
 | --- | --- |
 | `ruvia::tagged_variant<TagField, tagged_case<Tag, Model>...>` | 基于内嵌鉴别器字段 `TagField`（如 `"type"`）的单遍可辨识联合体：默认构造首分支，提供 `explicit tagged_variant(alt_type&&)`、仅移动语义（自包含移动同步抛 `std::invalid_argument`）、`.clone()`、`index()`、`tag()`、`is<M>()`、`get_if<M>() &` / `get_if<M>() const&`、`get<M>() &` / `get<M>() const&`、`emplace<M>(args...) &`、`visit(fn) &` / `visit(fn) const&`（`get_if` / `get` / `visit` 删除 `const&&` 重载，`emplace` 为 `&` 限定）与默认 `operator==`；JSON 解析按鉴别器值路由到具体 `RUVIA_MODEL` 分支，序列化自动注入鉴别器字段（若模型自身声明了同名字段则强制其值与活跃分支 `tag()` 一致，否则抛 `std::invalid_argument`） |
-| `to_json(value)`、`append_json(std::string& out, value)` | 序列化任意 `model_field_type`（模型、`tagged_variant`、标量、富值类型、`model_array`、`model_boxed_array`、只读 `span`、`model_map`、`json_value`、`json_object`）；未赋值必填字段抛 `std::logic_error`，未映射 `RUVIA_ENUM` 或越界年份 `civil_date` / `utc_*` 抛 `std::invalid_argument` |
+| `to_json(value)`、`append_json(std::string& out, value)` | 序列化任意 `model_field_type`（模型、`tagged_variant`、标量、富值类型、`model_array`、`model_boxed_array`、只读 `span`、`model_map`、动态 JSON 令牌及视图）；未赋值必填字段抛 `std::logic_error`，未映射 `RUVIA_ENUM` 或越界年份 `civil_date` / `utc_*` 抛 `std::invalid_argument` |
 | `parse_json<T>(std::string_view, model_parse_options = {})` | 拥有型解析：本地 `options` 含 `0` 配额同步抛 `std::invalid_argument`；否则返回 `tl::expected<T, model_parse_error>`（未知字段拒绝模式收集对象内**全部**未知字段路径；遇到 JSON 语法错误或耗尽解析预算时返回 `invalid_format` 且不返回中途结构诊断） |
-| `from_json<Model>(const json_value& \| const json_object&)`<br>`from_json<Model>(const json_value& \| const json_object&, model_parse_options options)` | 从动态 JSON token 解析 `RUVIA_MODEL` 或 `tagged_variant`：单参重载继承 token 自身的剩余解析预算；双参重载同步校验 `options`（`0` 配额抛 `std::invalid_argument`）并与 token 剩余预算按**只紧不松（`min` / `\|\|`）**合并 |
-| `json_model_codec<T>`（`model_field_type<T>`） | 支持序列化；仅 `model_input_field<T>` 支持解析。仅供输出的视图（如 `model_string_view` 和只读 `span`）以及含有它们的模型、容器或 `tagged_variant`（包括嵌套成员）不能用于 `parse_json`、`from_json`、动态 JSON 的 `get<T>` / `get_coerced<T>`、表单解析或请求绑定。 |
+| `from_json<Model>(token[, model_parse_options options])` | 从 `json_value`、`json_object` 或其视图解析拥有型 `RUVIA_MODEL` 或 `tagged_variant`。单参重载继承令牌的剩余解析预算；双参重载同步校验 `options`（`0` 配额抛 `std::invalid_argument`）并与剩余预算按**只紧不松（`min` / `\|\|`）**合并 |
+| `json_model_codec<T>`（`model_field_type<T>`） | 支持序列化；仅 `model_input_field<T>` 支持解析。仅供输出的视图（如 `model_string_view`、只读 `span` 和动态 JSON 视图）以及递归含有它们的模型、容器或 `tagged_variant` 不能作为 `parse_json`、`from_json`、`get<T>` / `get_coerced<T>`、表单解析或请求绑定的目标。 |
 
 <a id="api-model-form-h"></a>
 
@@ -4874,9 +4880,9 @@ co_return c.json(*page);
 
 源码：[../ruvia-web/include/ruvia/json_builder.h](../ruvia-web/include/ruvia/json_builder.h)
 
-- **构造与修改**：`mutable_json::object()` 和 `mutable_json::array()` 创建拥有数据的对象与数组。对象用 `set()`、`set_null()`、`erase()` 修改，`contains()`、`find()` 查找；数组用 `push_back()` 追加。`from_json()` 将 `json_value` 或 `json_object` 转为可编辑节点，保留原始数值的文本精度。
+- **构造与修改**：`mutable_json::object()` 和 `mutable_json::array()` 创建拥有数据的对象与数组。对象用 `set()`、`set_null()`、`erase()` 修改，`contains()`、`find()` 查找；数组用 `push_back()` 追加。构造函数可嵌入动态 JSON 令牌或视图，`from_json()` 将其转为独立的可编辑节点，保留原始数值的文本精度。
 - **输出**：`to_json_string()` 返回字符串，`append_to(output)` 追加到已有缓冲，也可以使用 `to_json()` 与 `append_json()`。`to_json_value(options)` 与 `to_json_object(options)` 生成可读取的动态 JSON。
-- **合并补丁**：`json_merge_patch(target, patch, options = {})` 接受一对 `json_value` 或一对 `json_object`，返回同类型结果。对象递归合并，值为 `null` 的成员删除对应键，数组等非对象补丁整体替换目标（[RFC 7396 §2](https://www.rfc-editor.org/rfc/rfc7396.html#section-2)）。补丁键重复、目标中待修改的键不唯一或结果超出预算时抛 `std::runtime_error`。完整替换和空补丁也检查预算。宽松模式保留未修改的重复键，严格模式见 [`model_parse_options`](#api-validation-issue-h)。
+- **合并补丁**：`json_merge_patch(target, patch, options = {})` 接受同一根类别的一对令牌，拥有型与视图可混用，返回拥有型 `json_value` 或 `json_object`。对象递归合并，值为 `null` 的成员删除对应键，数组等非对象补丁整体替换目标（[RFC 7396 §2](https://www.rfc-editor.org/rfc/rfc7396.html#section-2)）。补丁键重复、目标中待修改的键不唯一或结果超出预算时抛 `std::runtime_error`。完整替换和空补丁也检查预算。宽松模式保留未修改的重复键，严格模式见 [`model_parse_options`](#api-validation-issue-h)。
 
 ---
 

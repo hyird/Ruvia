@@ -97,22 +97,22 @@ class db_entity_row_decoder final {
     static constexpr auto column_count = std::tuple_size_v<columns_type>;
     static constexpr auto missing_column = (std::numeric_limits<std::size_t>::max)();
 
+    static constexpr auto all_columns = [] {
+        std::array<bool, column_count> selected{};
+        selected.fill(true);
+        return selected;
+    }();
+
 public:
-    db_entity_row_decoder() {
-        selected_.fill(true);
-    }
-
-    explicit db_entity_row_decoder(const std::array<bool, column_count>& selected, bool wildcard = false) :
-        selected_(selected),
-        wildcard_(wildcard) {}
-
-    void bind(std::span<const std::string> names) {
+    // Bind the result schema before looking at the row count. Only offsets
+    // survive construction; the decoder never borrows column-name storage.
+    explicit db_entity_row_decoder(std::span<const std::string> names, const std::array<bool, column_count>& selected = all_columns, bool wildcard = false) {
         bool ordered = names.size() == column_count;
         for_each_descriptor<columns_type>([&]<typename column_type, std::size_t i> {
             ordered = ordered && names[i] == column_type::name.view();
         });
         for_each_descriptor<columns_type>([&]<typename column_type, std::size_t i> {
-            if (!selected_[i] && !wildcard_) {
+            if (!selected[i] && !wildcard) {
                 indices_[i] = missing_column;
                 return;
             }
@@ -129,12 +129,11 @@ public:
                     match_index = j;
                 }
             }
-            if (selected_[i] && match_index == missing_column) {
+            if (selected[i] && match_index == missing_column) {
                 throw conversion_error(conversion_error::code_type::missing_column, "database result has no such column");
             }
             indices_[i] = match_index;
         });
-        schema_ = names;
     }
 
     template <typename target_type>
@@ -146,23 +145,23 @@ public:
         });
     }
 
-    [[nodiscard]] e_type decode(const db_row& row) {
-        const auto names = row.column_names();
-        if (!schema_ || schema_->data() != names.data() || schema_->size() != names.size()) {
-            bind(names);
-        }
+    [[nodiscard]] e_type decode(const db_row& row) const {
         e_type result;
         decode_into(result, row);
         result.clear_dirty();
         return result;
     }
 
+    [[nodiscard]] auto decode_all(const db_rows& rows) const {
+        auto result = db_result_access::make_entity_rows<e_type>(rows.size());
+        for (const auto row : rows) {
+            result.push_back(decode(row));
+        }
+        return result;
+    }
+
 private:
-    std::array<bool, column_count> selected_{};
-    std::array<std::size_t, column_count> indices_{};
-    bool wildcard_{false};
-    // Used only while synchronously mapping a live, immutable db_rows result.
-    std::optional<std::span<const std::string>> schema_{};
+    std::array<std::size_t, column_count> indices_;
 };
 
 inline void append_postgresql_array_quoted(std::string& output, std::string_view remaining) {
@@ -270,8 +269,7 @@ template <typename projection_type, typename callback_type>
     requires detail::db_borrowed_visit<projection_type, callback_type>
 void db_rows::for_each_borrowed(callback_type&& visit) const& {
     using view_type = db_projection_view<projection_type>;
-    detail::db_entity_row_decoder<view_type> decoder;
-    decoder.bind(column_names());
+    const detail::db_entity_row_decoder<view_type> decoder(column_names());
     for (const auto row : *this) {
         view_type view;
         decoder.decode_into(view.storage(), row);
@@ -298,19 +296,13 @@ template <db_mapped_value value_type>
 template <typename entity_type>
     requires(db_entity<entity_type> || db_projection<entity_type>)
 [[nodiscard]] entity_type decode_db_row(const db_row& row) {
-    detail::db_entity_row_decoder<entity_type> decoder;
-    return decoder.decode(row);
+    return detail::db_entity_row_decoder<entity_type>(row.column_names()).decode(row);
 }
 
 template <typename entity_type>
     requires(db_entity<entity_type> || db_projection<entity_type>)
 [[nodiscard]] entity_rows<entity_type> decode_db_rows(const db_rows& rows) {
-    auto result = detail::db_result_access::make_entity_rows<entity_type>(rows.size());
-    detail::db_entity_row_decoder<entity_type> decoder;
-    for (const auto& row : rows) {
-        result.push_back(decoder.decode(row));
-    }
-    return result;
+    return detail::db_entity_row_decoder<entity_type>(rows.column_names()).decode_all(rows);
 }
 
 template <typename entity_type>

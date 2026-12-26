@@ -19,7 +19,7 @@ namespace {
 
 template <typename value_type>
 std::optional<value_type> parse_get(std::string_view wire, ruvia::model_parse_options options = {}) {
-    const auto parsed = ruvia::json_value::parse(wire, options);
+    const auto parsed = ruvia::json_value_view::parse(wire, options);
     return parsed ? parsed.value().get<value_type>() : std::nullopt;
 }
 
@@ -51,12 +51,14 @@ TEST(Ruvia, json_value_from_owns_text_and_indexes_scalars_and_containers) {
     const auto text = json_value::from(std::string_view(source));
     source.clear();
     EXPECT_TRUE(text.is_string());
+    EXPECT_EQ(text.get<std::string>(), "雪\n\"\\\0end"sv);
     EXPECT_EQ(text.get_coerced<std::string>(), "雪\n\"\\\0end"sv);
     const auto literal = json_value::from("false");
     EXPECT_TRUE(literal.is_string());
     EXPECT_EQ(literal.get_coerced<bool>(), false);
     const auto integer = json_value::from(std::numeric_limits<std::uint64_t>::max());
     EXPECT_EQ(integer.get<std::uint64_t>(), std::numeric_limits<std::uint64_t>::max());
+    EXPECT_FALSE(integer.get<std::string>());
     EXPECT_EQ(integer.get_coerced<std::string>(), "18446744073709551615");
     const auto zero = json_value::from(-0.0);
     const auto number = zero.get<double>();
@@ -97,6 +99,7 @@ TEST(Ruvia, json_value_get_coerced_is_local_and_preserves_scalar_spelling) {
     for (const bool flag : {false, true}) {
         const auto boolean = json_value::from(flag);
         EXPECT_EQ(boolean.get_coerced<int>(), flag ? 1 : 0);
+        EXPECT_FALSE(boolean.get<std::string>());
         EXPECT_EQ(boolean.get_coerced<std::string>(), flag ? "true" : "false");
         EXPECT_FALSE(boolean.get<int>());
         EXPECT_FALSE(boolean.get_coerced<double>());
@@ -134,6 +137,13 @@ TEST(Ruvia, json_value_get_coerced_rejects_partial_out_of_range_and_non_scalars)
 
 TEST(Ruvia, json_value_get_coerced_fields_respect_uniqueness_and_remaining_budget) {
     const auto obj = ruvia::json_object::parse(R"({"v":"12","bad":{},"dup":"1","d\u0075p":0})").value();
+    EXPECT_EQ(obj.get<std::string>("v").take_value(), "12");
+    EXPECT_EQ(obj.get<std::string>("dup").status(), ruvia::unique_lookup_status::repeated);
+    EXPECT_EQ(obj.get<std::string>("missing").status(), ruvia::unique_lookup_status::absent);
+    const auto fields = ruvia::json_value::parse(R"({"text":"a\u0000b","number":42})", {.coerce_scalars_ = true}).value();
+    EXPECT_EQ(fields.get<std::string>("text").take_value(), std::string("a\0b", 3));
+    EXPECT_FALSE(fields.get<std::string>("number").take_value());
+    EXPECT_EQ(fields.get_coerced<std::string>("number").take_value(), "42");
     EXPECT_EQ(obj.get_coerced<int>("v").take_value(), 12);
     EXPECT_FALSE(obj.get<int>("v").take_value());
     EXPECT_EQ(obj.get_coerced<int>("missing").status(), ruvia::unique_lookup_status::absent);
@@ -142,7 +152,9 @@ TEST(Ruvia, json_value_get_coerced_fields_respect_uniqueness_and_remaining_budge
     EXPECT_EQ(mismatch.status(), ruvia::unique_lookup_status::found);
     EXPECT_FALSE(mismatch.value());
     const std::string body = R"({"n":1)" + std::string(1024, '0') + "}";
-    const auto tight = ruvia::json_value::parse(body, {.max_representation_bytes_ = 768}).value();
+    EXPECT_FALSE(ruvia::json_value::parse(body, {.max_representation_bytes_ = 768}));
+    const auto tight = ruvia::json_value_view::parse(body, {.max_representation_bytes_ = 768}).value();
+    EXPECT_FALSE(tight.get<ruvia::json_value>("n").take_value());
     EXPECT_FALSE(tight.get_coerced<std::string>("n").take_value());
 }
 
@@ -255,7 +267,11 @@ TEST(Ruvia, json_value_parse_enforces_representation_padding_index_and_element_q
         wide_arr += ",0";
         wide_obj.append(",\"").append(std::to_string(i)).append("\":0");
     }
-    EXPECT_TRUE(ruvia::json_value::parse("[0]", idx_opts).has_value() && ruvia::json_object::parse(R"({"0":0})", idx_opts).has_value() && !ruvia::json_value::parse(wide_arr + ']', idx_opts).has_value() && !ruvia::json_object::parse(wide_obj + '}', idx_opts).has_value());
+    wide_arr += ']';
+    wide_obj += '}';
+    EXPECT_TRUE(ruvia::json_value_view::parse("[0]", idx_opts).has_value() && ruvia::json_object_view::parse(R"({"0":0})", idx_opts).has_value());
+    EXPECT_FALSE(ruvia::json_value_view::parse(wide_arr, idx_opts));
+    EXPECT_FALSE(ruvia::json_object_view::parse(wide_obj, idx_opts));
 
     using counts = ruvia::model_map<ruvia::model_array<int>>;
     constexpr std::string_view nested_wire = R"({"a":[1,2],"b":[3]})";
@@ -290,12 +306,14 @@ TEST(Ruvia, json_value_iteration_swap_and_indexed_object_lookup_budgets) {
         body.append(i ? ",\"k" : "\"k").append(std::to_string(i)).append("\":").append(std::to_string(i * 10));
     }
     body.append(R"(,"es\u0063":77,"payload":"0123456789abcdef","items":[1,2,3],"dup":1,"\u0064up":2})");
-    const auto obj = ruvia::json_object::parse(body, {.max_array_elements_ = 3, .max_representation_bytes_ = 4096, .max_scanned_tokens_ = 128}).value();
+    const auto obj = ruvia::json_object_view::parse(body, {.max_array_elements_ = 3, .max_representation_bytes_ = 4096, .max_scanned_tokens_ = 128}).value();
     auto dup = obj.get<int>("dup");
     EXPECT_TRUE(obj.get<int>("k0").take_value() == 0 && obj.get<int>("k31").take_value() == 310 && obj.get<int>("esc").take_value() == 77 && obj.get<int>("missing").status() == ruvia::unique_lookup_status::absent && dup.status() == ruvia::unique_lookup_status::repeated && !std::move(dup).take_value() && obj.get<ruvia::model_array<int>>("items").take_value()->size() == 3U && obj.get<ruvia::json_value>("items").take_value()->get<ruvia::model_array<int>>().has_value());
 
     const std::string tight_text = std::string(R"({"small":"abc","long":")") + std::string(1024, 'z') + R"("})";
-    const auto tight_obj = ruvia::json_object::parse(tight_text, {.max_representation_bytes_ = 768}).value();
+    const auto tight_obj = ruvia::json_object_view::parse(tight_text, {.max_representation_bytes_ = 768}).value();
+    EXPECT_EQ(tight_obj.get<std::string>("small").take_value(), "abc");
+    EXPECT_FALSE(tight_obj.get<std::string>("long").take_value());
     EXPECT_TRUE(tight_obj.get<ruvia::model_string>("small").take_value().has_value() && !tight_obj.get<ruvia::model_string>("long").take_value().has_value());
 
     for (const auto wire : {R"({"a":0,"b":1,"c":2,"d":3,"e":4,"\u0065":5,"f":6,"g":7,"h":8,"i":9})", R"({"a":0,"b":1,"c":2,"d":3,"da":4,"e":5,"\u0065":6,"g":7,"h":8,"i":9})"}) {
@@ -346,7 +364,7 @@ TEST(Ruvia, json_value_clones_and_rebases_nested_wide_containers_and_escaped_key
     }));
     EXPECT_EQ(count, 66);
 
-    // Wide 256-element array rows, nested wide siblings, independent subtree take_owned, and trimmed root clone.
+    // Wide 256-element array rows, nested wide siblings, and independent subtree extraction.
     std::string prefix = "[";
     for (int i = 0; i < 256; ++i) {
         prefix.append("0,");
@@ -367,8 +385,8 @@ TEST(Ruvia, json_value_clones_and_rebases_nested_wide_containers_and_escaped_key
     constexpr std::string_view subtree = R"({"z":[],"a":{},"\u0062":[{"a\/b":{"m~n":42}},null],"":3,"d":4,"\u00e9/z":5,"f":6,"x/y":7,"x\u002fy":8})";
     const auto owned_sub = [&] {
         std::string in = R"({"before":[{"\u0061":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"i":9}],"target":)" + std::string(subtree) + R"(,"after":{"\u0061":[10]}})";
-        const auto doc_in = ruvia::json_value::parse(in).value();
-        return std::move(*doc_in.get<ruvia::json_value>("target").take_value()).take_owned();
+        const auto doc_in = ruvia::json_value_view::parse(in).value();
+        return doc_in.get<ruvia::json_value>("target").take_value().value();
     }();
     EXPECT_TRUE(owned_sub.view() == subtree && owned_sub.get<int>("").take_value() == 3 && owned_sub.get<int>("x/y").status() == ruvia::unique_lookup_status::repeated && !owned_sub.visit_pointer("/x~1y", [](const auto&) {
         ADD_FAILURE();
@@ -387,6 +405,37 @@ TEST(Ruvia, json_value_clones_and_rebases_nested_wide_containers_and_escaped_key
     const auto full = padded.clone();
     const auto trimmed_obj = padded.get<ruvia::json_object>()->clone();
     EXPECT_TRUE(full.view() == padded.view() && full.get<int>("b").take_value() == 2 && trimmed_obj.view() == R"({"a":1,"\u0062":2})" && trimmed_obj.get<int>("a").take_value() == 1 && trimmed_obj.get<int>("b").take_value() == 2);
+}
+
+TEST(Ruvia, json_views_keep_visitors_borrowed_and_materialize_owning_results) {
+    ruvia::json_object extracted;
+    ruvia::json_value element, root, encoded;
+    {
+        const std::string source = " \n {\"rows\":[{\"n\":7}],\"flag\":true} \t";
+        const auto view = ruvia::json_value_view::parse(source).value();
+        EXPECT_EQ(view.view(), source);
+        EXPECT_EQ(view.view().data(), source.data());
+        root = view.get<ruvia::json_value>().value();
+        encoded = ruvia::json_value::from(view);
+        ASSERT_TRUE(view.visit_pointer("/rows", [&](const ruvia::json_value_view& rows) {
+            EXPECT_EQ(rows.view().data(), source.data() + source.find('['));
+            EXPECT_TRUE(rows.for_each_element([&](const ruvia::json_value_view& item) {
+                extracted = item.get<ruvia::json_object>().value();
+                return true;
+            }));
+        }));
+        ASSERT_TRUE(view.for_each_field([&](std::string_view key, const ruvia::json_value_view& field) {
+            if (key == "flag") {
+                element = field.get_coerced<ruvia::json_value>().value();
+            }
+            return true;
+        }));
+    }
+    EXPECT_EQ(extracted.get<int>("n").take_value(), 7);
+    EXPECT_EQ(element.get<bool>(), true);
+    EXPECT_EQ(root.view(), R"({"rows":[{"n":7}],"flag":true})");
+    EXPECT_EQ(encoded, root);
+    expect_pointer_text(encoded.clone(), "/rows/0/n", "7");
 }
 
 TEST(Ruvia, json_value_visit_pointer_reads_targets_without_copy_and_append_json_avoids_reallocation) {
@@ -430,8 +479,8 @@ TEST(Ruvia, json_builder_preserves_tokens_under_tight_extraction_budgets) {
     const std::string text(1024, 'z');
     const std::string wire = R"({"text":")" + text + R"(","values":[9007199254740993.0,18446744073709551616,0.12345678901234567890123456789,-0.0E+01,1e9999,"\u0061\n",true]})";
     constexpr ruvia::model_parse_options tight{.max_representation_bytes_ = 768};
-    const auto object = ruvia::json_object::parse(wire, tight).value();
-    const auto value = ruvia::json_value::parse(wire, tight).value();
+    const auto object = ruvia::json_object_view::parse(wire, tight).value();
+    const auto value = ruvia::json_value_view::parse(wire, tight).value();
     ASSERT_FALSE(object.get<ruvia::model_string>("text").take_value());
     auto editable = ruvia::mutable_json::from_json(object);
     EXPECT_EQ(ruvia::to_json(editable), wire);
@@ -483,13 +532,13 @@ TEST(Ruvia, json_merge_patch_checks_replacement_and_combined_output_limits) {
 }
 
 TEST(Ruvia, json_builder_embeds_padded_tokens_without_guessing_their_kind) {
-    const auto object = ruvia::json_object::parse(" \n {\"id\":9007199254740993.0} \t").value();
+    const auto object = ruvia::json_object_view::parse(" \n {\"id\":9007199254740993.0} \t").value();
     const ruvia::mutable_json embedded(object);
     EXPECT_TRUE(embedded.is_object());
     const auto extracted = embedded.to_json_object();
     EXPECT_EQ(extracted.view(), R"({"id":9007199254740993.0})");
     for (const auto& [wire, kind] : {std::pair{" \n {} ", ruvia::json_node_kind::object}, std::pair{"\r [1] ", ruvia::json_node_kind::array}, std::pair{"\t null ", ruvia::json_node_kind::null}, std::pair{"\n false ", ruvia::json_node_kind::boolean}, std::pair{" \t \"hi\" ", ruvia::json_node_kind::string}, std::pair{" \r 1e999 ", ruvia::json_node_kind::number}}) {
-        const ruvia::mutable_json token(ruvia::json_value::parse(wire).value());
+        const ruvia::mutable_json token(ruvia::json_value_view::parse(wire).value());
         EXPECT_EQ(token.kind(), kind);
         std::string output = "prefix:";
         ruvia::append_json(output, token);

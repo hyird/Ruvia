@@ -225,17 +225,17 @@ template <detail::entity_source source_type>
 
 namespace detail {
 
-template <ruvia_model model_type, bool borrow, typename source_type>
+template <ruvia_model model_type, typename source_type>
 [[nodiscard]] model_type map_entity(source_type&& source);
 
-template <typename field_type, bool borrow, typename input_type>
+template <typename field_type, typename input_type>
 [[nodiscard]] field_type convert_entity_to_model_value(input_type&& value) {
     using source_type = std::remove_cvref_t<input_type>;
     constexpr bool moving = !std::is_lvalue_reference_v<input_type>;
     if constexpr (is_model<field_type> && any_entity<source_type>) {
-        return map_entity<field_type, borrow>(std::forward<input_type>(value));
+        return map_entity<field_type>(std::forward<input_type>(value));
     } else if constexpr (is_model_span<field_type>) {
-        static_assert(borrow && !moving);
+        static_assert(!moving);
         if constexpr (field_type::extent != std::dynamic_extent) {
             if (value.size() != field_type::extent) {
                 throw conversion_error(conversion_error::code_type::out_of_range, "entity array length does not match model span");
@@ -251,21 +251,19 @@ template <typename field_type, bool borrow, typename input_type>
             result.reserve(value.size());
             for (auto&& item : value) {
                 if constexpr (std::same_as<source_type, std::vector<bool>>) {
-                    model_value_factory::emplace_parsed(result, convert_entity_to_model_value<element_type, borrow>(static_cast<bool>(item)));
+                    model_value_factory::emplace_parsed(result, convert_entity_to_model_value<element_type>(static_cast<bool>(item)));
                 } else if constexpr (moving) {
-                    model_value_factory::emplace_parsed(result, convert_entity_to_model_value<element_type, borrow>(std::move(item)));
+                    model_value_factory::emplace_parsed(result, convert_entity_to_model_value<element_type>(std::move(item)));
                 } else {
-                    model_value_factory::emplace_parsed(result, convert_entity_to_model_value<element_type, borrow>(item));
+                    model_value_factory::emplace_parsed(result, convert_entity_to_model_value<element_type>(item));
                 }
             }
             return result;
         }
     } else if constexpr (is_ruvia_json_value<field_type> || is_ruvia_json_object<field_type>) {
         auto parsed = [&] {
-            if constexpr (borrow) {
+            if constexpr (!moving) {
                 return field_type::parse(std::string_view(value));
-            } else if constexpr (!moving) {
-                return field_type::parse(std::string(std::string_view(value)));
             } else if constexpr (std::same_as<source_type, model_string>) {
                 return field_type::parse(std::move(value).take_string());
             } else {
@@ -280,16 +278,11 @@ template <typename field_type, bool borrow, typename input_type>
         return model_string(std::string_view(value));
     } else if constexpr (!moving && std::same_as<field_type, model_bytes>) {
         return value.clone();
-    } else if constexpr (is_model_integer<field_type> && is_model_integer<source_type>) {
-        if (!std::in_range<field_type>(value)) {
-            throw conversion_error(conversion_error::code_type::out_of_range, "entity integer value is out of range for model field");
-        }
-        return static_cast<field_type>(value);
-    } else if constexpr (is_model_floating<field_type> && (is_model_integer<source_type> || std::is_floating_point_v<source_type>)) {
-        if constexpr (std::is_floating_point_v<source_type>) {
-            return checked_model_float<field_type>(value);
-        } else {
-            return static_cast<field_type>(value);
+    } else if constexpr (is_model_scalar<field_type>) {
+        try {
+            return checked_model_scalar<field_type>(value);
+        } catch (const std::out_of_range&) {
+            throw conversion_error(conversion_error::code_type::out_of_range, "entity numeric value is out of range for model field");
         }
     } else if constexpr (is_chrono_timestamp<field_type> && is_chrono_timestamp<source_type>) {
         if (!timestamp_fits<field_type>(value)) {
@@ -313,11 +306,11 @@ consteval bool has_entity_member() {
     return false;
 }
 
-template <ruvia_model model_type, bool borrow, typename source_type>
+template <ruvia_model model_type, typename source_type>
 [[nodiscard]] model_type map_entity(source_type&& source) {
     using entity_type = std::remove_cvref_t<source_type>;
     constexpr bool moving = !std::is_lvalue_reference_v<source_type>;
-    static_assert(!borrow || !moving);
+    static_assert(!moving || !json_model_codec<model_type>::borrows_storage);
     model_type result{};
     visit_model_fields(result, [&](const auto& descriptor, auto& slot) {
         constexpr auto name = std::remove_cvref_t<decltype(descriptor)>::source_name;
@@ -339,18 +332,16 @@ template <ruvia_model model_type, bool borrow, typename source_type>
                 return;
             }
             if constexpr (moving) {
-                slot.assign(convert_entity_to_model_value<field_type, false>(std::move(source).template take<name>()));
-            } else if constexpr (borrow) {
-                model_access::initialize_view(slot, convert_entity_to_model_value<field_type, true>(source.template get<name>()));
+                slot.assign(convert_entity_to_model_value<field_type>(std::move(source).template take<name>()));
             } else {
-                slot.assign(convert_entity_to_model_value<field_type, false>(source.template get<name>()));
+                slot.assign(convert_entity_to_model_value<field_type>(source.template get<name>()));
             }
         }
     });
     return result;
 }
 
-// Stage conversions (including any ownership promotion) before touching target.
+// Stage conversions before touching the target.
 // Only already converted, same-type values and explicit nulls reach the commit.
 template <writable_entity entity_type, typename patch_type>
 void patch_entity(entity_type& target, patch_type&& patch) {
@@ -399,6 +390,8 @@ void patch_entity(entity_type& target, patch_type&& patch) {
 
 }  // namespace detail
 
+// Only fields present in the parsed input express update intent. A default,
+// initial value or manual assignment alone does not make a field present.
 template <writable_entity entity_type, ruvia_model model_type>
     requires model_input_field<model_type>
 void apply_model_patch(entity_type& target, const model_type& patch) {
@@ -414,18 +407,26 @@ void apply_model_patch(entity_type& target, model_type&& patch) {
 template <ruvia_model model_type, any_entity entity_type>
     requires model_input_field<model_type>
 [[nodiscard]] model_type from_entity(const entity_type& source) {
-    return detail::map_entity<model_type, false>(source);
+    return detail::map_entity<model_type>(source);
 }
 
 template <ruvia_model model_type, any_entity entity_type>
     requires model_input_field<model_type>
 [[nodiscard]] model_type from_entity(entity_type&& source) {
-    return detail::map_entity<model_type, false>(std::move(source));
+    return detail::map_entity<model_type>(std::move(source));
+}
+
+// Only output types with borrowed fields depend on the source's lifetime.
+template <ruvia_model model_type, any_entity entity_type>
+    requires json_model_codec<model_type>::borrows_storage
+[[nodiscard]] model_type from_entity_view(const entity_type& source RUVIA_LIFETIMEBOUND) {
+    return detail::map_entity<model_type>(source);
 }
 
 template <ruvia_model model_type, any_entity entity_type>
-[[nodiscard]] model_type from_entity_view(const entity_type& source RUVIA_LIFETIMEBOUND) {
-    return detail::map_entity<model_type, true>(source);
+    requires(!json_model_codec<model_type>::borrows_storage)
+[[nodiscard]] model_type from_entity_view(const entity_type& source) {
+    return detail::map_entity<model_type>(source);
 }
 
 template <ruvia_model model_type, any_entity entity_type>

@@ -154,19 +154,19 @@ int run_offline_demo() {
         return 1;
     }
     auto owned = std::move(*parsed);
-    if (auto obj = ruvia::json_object::parse(input); !obj) {
+    if (auto obj = ruvia::json_object_view::parse(input); !obj) {
         print_parse_error(obj.error());
         return 1;
     } else {
-        (void)obj->for_each_field([](std::string_view name, const ruvia::json_value& value) {
+        (void)obj->for_each_field([](std::string_view name, const ruvia::json_value_view& value) {
             std::cout << name << '=' << value.view() << '\n';
             return true;
         });
         const auto labels = obj->get<ruvia::json_value>("labels");
         if (labels.status() != ruvia::unique_lookup_status::found || !labels.value() || !labels.value()->for_each_element([](const ruvia::json_value& elem) {
-            const auto label = elem.get<ruvia::model_string>();
+            const auto label = elem.get<std::string>();
             if (label) {
-                std::cout << "label=" << label->view() << '\n';
+                std::cout << "label=" << *label << '\n';
             }
             return label.has_value();
         })) {

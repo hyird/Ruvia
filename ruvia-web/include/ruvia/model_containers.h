@@ -265,22 +265,12 @@ public:
     }
 
     void reserve(size_type count) & {
-        if (count > capacity()) {
-            retain_before_relocation();
-            items_.reserve(count);
-        }
+        items_.reserve(count);
     }
 
     void resize(size_type count) &
         requires detail::safe_model_arguments<t_type>
     {
-        if (count < this->size()) {
-            truncate(count);
-            return;
-        }
-        if (count > capacity()) {
-            retain_before_relocation();
-        }
         items_.resize(count);
     }
 
@@ -295,8 +285,8 @@ public:
     {
         const auto old_size = this->size();
         if (count <= old_size) {
-            if (count < old_size) {
-                truncate(count);
+            while (this->size() > count) {
+                items_.pop_back();
             }
             return;
         }
@@ -322,7 +312,7 @@ public:
 
     template <std::same_as<std::vector<t_type>> vector_type>
     void assign(vector_type&& value) & noexcept(nothrow_move_assign) {
-        detail::model_move_guard::prepare_replacement(value, *this);
+        detail::model_move_guard::reject_owned(value, this);
         auto moved = std::exchange(value, {});
         items_ = std::move(moved);
     }
@@ -335,9 +325,6 @@ public:
         requires detail::safe_model_arguments<t_type, args_type&&...>
     reference emplace_back(args_type&&... args) & RUVIA_LIFETIMEBOUND {
         auto prepared = detail::prepare_model_element<t_type>(*this, std::forward<args_type>(args)...);
-        if (this->size() == capacity()) {
-            retain_before_relocation();
-        }
         return items_.emplace_back(std::move(prepared));
     }
 
@@ -345,20 +332,6 @@ private:
     friend class detail::model_sequence_mixin<model_array<t_type>, t_type>;
     friend struct detail::model_value_factory;
     friend struct detail::model_move_guard;
-
-    void truncate(size_type count) {
-        detail::retain_model_prefix(*this, count);
-        while (this->size() > count) {
-            items_.pop_back();
-        }
-    }
-
-    void retain_before_relocation() {
-        // JSON leaf documents live outside the vector; a model's short text does not.
-        if constexpr (!detail::model_move_leaf<t_type> && detail::contains_borrowable_json<t_type>) {
-            detail::retain_model_text(*this);
-        }
-    }
 
     [[nodiscard]] bool owns_model_address(const void* address) const noexcept
         requires(!detail::nothrow_model_move_leaf<t_type>)
@@ -515,7 +488,7 @@ public:
 
     model_boxed_array& operator=(model_boxed_array&& other) noexcept(nothrow_move_assign) {
         if (this != &other) {
-            detail::model_move_guard::prepare_replacement(other, *this);
+            detail::model_move_guard::reject_owned(other, this);
             std::vector<std::unique_ptr<t_type>> moved(std::move(other.items_));
             other.items_.clear();
             items_ = std::move(moved);
@@ -534,7 +507,6 @@ public:
     {
         const auto old_size = this->size();
         if (count < old_size) {
-            detail::retain_model_prefix(*this, count);
             items_.resize(count);
             return;
         }
@@ -770,7 +742,7 @@ public:
 
     model_map& operator=(model_map&& other) noexcept(nothrow_move_assign) {
         if (this != &other) {
-            detail::model_move_guard::prepare_replacement(other, *this);
+            detail::model_move_guard::reject_owned(other, this);
             auto moved_entries = std::move(other.entries_);
             auto moved_buckets = std::move(other.buckets_);
             other.entries_.clear();
@@ -811,10 +783,7 @@ public:
 
     void reserve(size_type count) & {
         ensure_bucket_capacity_for_insert(count);
-        if (count > entries_.capacity()) {
-            detail::retain_model_text(*this);
-            entries_.reserve(count);
-        }
+        entries_.reserve(count);
     }
 
     void clear() & noexcept {
@@ -875,16 +844,12 @@ public:
         if (position.index_ < entries_.size()) {
             auto prepared = detail::prepare_model_element<v_type>(*this, std::forward<args_type>(args)...);
             auto& existing = entries_[position.index_].value_;
-            retain_survivors(existing);
             existing = std::move(prepared);
             return existing;
         }
         // Unlike parser input, this key may alias a value consumed by insertion.
         model_string owned_key(key);
         auto prepared = detail::prepare_model_element<v_type>(*this, std::forward<args_type>(args)...);
-        if (entries_.size() == entries_.capacity()) {
-            detail::retain_model_text(*this);
-        }
         return append_unique(std::move(owned_key), std::move(prepared), position);
     }
 
@@ -894,7 +859,6 @@ public:
         if (index == entries_.size()) {
             return false;
         }
-        retain_survivors(entries_[index].value_);
         if constexpr (std::is_nothrow_move_assignable_v<stored_entry>) {
             entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(index));
         } else {
@@ -971,13 +935,6 @@ private:
 
     static constexpr size_type small_map_limit = 8;
     static constexpr std::uint32_t empty_bucket = (std::numeric_limits<std::uint32_t>::max)();
-
-    // Even an earlier entry can borrow a later key, value or decoded JSON name.
-    void retain_survivors(const v_type& removed) {
-        if constexpr (detail::contains_borrowable_json<v_type>) {
-            detail::model_text_retention<model_map>::own(*this, removed);
-        }
-    }
 
     // A miss identifies the insertion slot until the index grows.
     struct key_position final {

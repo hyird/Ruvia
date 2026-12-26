@@ -216,13 +216,11 @@ struct db_map_projection final {
             selected_columns_[index] = std::ranges::find(selected, c_type::name.view()) != selected.end();
         });
     }
+    [[nodiscard]] db_entity_row_decoder<e_type> bind(const db_rows& rows) const {
+        return db_entity_row_decoder<e_type>(rows.column_names(), selected_columns_, wildcard_);
+    }
     entity_rows<e_type> operator()(const db_rows& rows) const {
-        auto result_value = db_result_access::make_entity_rows<e_type>(rows.size());
-        db_entity_row_decoder<e_type> decoder(selected_columns_, wildcard_);
-        for (const auto& row : rows) {
-            result_value.push_back(decoder.decode(row));
-        }
-        return result_value;
+        return bind(rows).decode_all(rows);
     }
     entity_rows<e_type> operator()(db_rows&& rows) const {
         return (*this)(std::as_const(rows));
@@ -236,10 +234,10 @@ template <typename e_type>
 struct db_map_first_projection final {
     db_map_projection<e_type> mapper_;
     std::optional<e_type> operator()(db_rows&& rows) const {
+        const auto decoder = mapper_.bind(rows);
         if (rows.empty()) {
             return std::nullopt;
         }
-        db_entity_row_decoder<e_type> decoder(mapper_.selected_columns_, mapper_.wildcard_);
         return decoder.decode(rows[0]);
     }
 };

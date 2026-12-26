@@ -411,20 +411,10 @@ template <typename t_type, typename v_type>
 void assign_entity_value(t_type& out, v_type&& value) {
     using raw_v_type = std::remove_cvref_t<v_type>;
     constexpr bool movable_rvalue = !std::is_lvalue_reference_v<v_type> && !std::is_const_v<std::remove_reference_t<v_type>>;
-    if constexpr (std::is_same_v<t_type, bool>) {
-        static_assert(std::is_same_v<raw_v_type, bool>, "bool entity columns require an exact bool value");
-        out = value;
-    } else if constexpr (is_model_integer<t_type>) {
-        static_assert(is_model_integer<raw_v_type>, "integer entity columns require an integer value");
-        out = checked_model_integer<t_type>(value);
-    } else if constexpr (std::is_floating_point_v<t_type> && (is_model_integer<raw_v_type> || std::is_floating_point_v<raw_v_type>)) {
-        if constexpr (std::is_floating_point_v<raw_v_type>) {
-            out = checked_model_float<t_type>(value);
-        } else {
-            out = static_cast<t_type>(value);
-        }
+    if constexpr (is_model_scalar<t_type>) {
+        out = checked_model_scalar<t_type>(value);
     } else if constexpr ((std::same_as<t_type, std::string> || std::same_as<t_type, model_string>) && (is_ruvia_json_value<raw_v_type> || is_ruvia_json_object<raw_v_type>)) {
-        if constexpr (movable_rvalue) {
+        if constexpr (movable_rvalue && !is_model_output_view<raw_v_type>) {
             assign_entity_value(out, std::move(value).take_string());
         } else {
             assign_entity_value(out, value.view());

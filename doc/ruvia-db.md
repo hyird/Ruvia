@@ -513,8 +513,8 @@ auto public_page(ruvia::entity_rows<user> rows) {
 
 - **完整输出**：`E` 和 `entity_rows<E>` 本身可作输出字段。`data_response<ruvia::entity_rows<user>> result; result.set<"data">(std::move(rows));` 移交整批存储，**所有已设置的列和已加载的关系都会输出**，包括 `internal_note`。只想输出白名单字段时用上例的投影。借用已有对象而不转移所有权时，单个实体用 `entity_view<E>`，连续行集用 `std::span<const E>`，可直接传 `rows` 左值。
 - **只选部分字段**：`return ruvia::project_as<user_out>(std::move(row));` 或 `return ruvia::project_as<user_out>(std::move(rows));`；分别返回一个对象或一个数组的拥有型投影。移动返回值不会保存指向旧地址的视图，短字符串也可安全跨越挂起点。映射与格式错误在编码时报告。投影只控制输出，不改变 SQL 选列。
-- **立即借用**：`from_entity_view<Out>(row)` 返回实际 `Out`。`model_string_view`、只读 `span`、`entity_view`、`json_value` / `json_object` 的原文及嵌套关系可借用；拥有型字符串和模型容器仍构造自己的值，解析动态 JSON 仍需索引。必须保持源及所借用的存储存活、地址稳定且内容不变，直到最后一次使用。实体右值不可借用。不要把含借用 JSON 的结果当成独立快照。
-- **独立 DTO**：`from_entity<Model>(row)` 复制，`from_entity<Model>(std::move(row))` 移出匹配成员。`from_entity` 与 `apply_model_patch` 只接受 `model_input_field` 模型。`std::string` 与 `model_string` 之间可转移长文本；字节、同元素类型的连续数组和独占、完整的 JSON 原文可以交接缓冲区。元素布局不同的数组仍须逐个转换；位压缩的 `std::vector<bool>`、共享或借用的 JSON 切片不保证转移原地址。
+- **立即借用**：`from_entity_view<Out>(row)` 返回实际 `Out`。`model_string_view`、只读 `span`、`entity_view`、`json_value_view` / `json_object_view` 可借用列或嵌套关系；即使用这个入口，`json_value` / `json_object` 仍持有原文。动态 JSON 两种模式都要建立索引。实体右值不可借用；源及借用的存储须存活、地址稳定且内容不变，直到最后一次使用。可用 `return c.json(from_entity_view<Out>(row));` 在源销毁前编码。
+- **独立 DTO**：`from_entity<Model>(row)` 复制，`from_entity<Model>(std::move(row))` 移出匹配成员。`from_entity` 与 `apply_model_patch` 只接受 `model_input_field` 模型。`std::string` 与 `model_string` 之间可转移长文本；字节、同元素类型的连续数组和独占、完整的 JSON 原文可以交接缓冲区。元素布局不同的数组仍须逐个转换；位压缩的 `std::vector<bool>`、共享文档或 JSON 子树不保证转移原地址。
 
 | 符号 / 声明 | 说明 |
 | --- | --- |
@@ -523,8 +523,10 @@ auto public_page(ruvia::entity_rows<user> rows) {
 | `append_json(output, source[, binary_encoding])` / `to_json(source[, binary_encoding])` | `source` 为 SQL 实体、SQL 投影、Redis 实体或其 `entity_rows<E>`。对象按声明顺序输出已设置列及已加载关系，`null` 写 `null`，未设置成员省略；行集输出数组。JSON/JSONB 字符串校验为单个 JSON 值后嵌入，非法时抛 `std::invalid_argument`；字节默认 Base64。默认编码与 `c.json`、`json_value::from`、嵌套字段相同 |
 | `entity_view<E>(const E& source)` | 只读借用单个实体；`get()` 返回 `const E&`；禁止临时所有者。行集直接借用 `rows.rows()` 或 `std::span<const E>` |
 | `project_as<Out>(Source&& source)` / `entity_projection<Out, Source>` | 只接收非 const 右值 `E` 或 `entity_rows<E>`；持有源、编码时逐个调用 `from_entity_view<Out>`。`source() const&` 只读访问源；`.clone()` 深拷贝源。可作为响应根值或嵌套在模型、容器中 |
-| `apply_model_patch(E& target, const Model& patch)` / `apply_model_patch(E& target, Model&& patch)` | 只更新输入中实际出现、同名且可写的列；跳过只读和计算列。缺失不变，显式 `null` 置空，非空列收到 `null` 抛 `std::invalid_argument`。左值复制，右值可移出已匹配的值。先暂存所有转换再提交，失败保证目标列、脏位及关系不变；不保证恢复右值源 |
+| `apply_model_patch(E& target, const Model& patch)` / `apply_model_patch(E& target, Model&& patch)` | 只更新输入中实际出现（`is_present`）、同名且可写的列；跳过只读和计算列。手工赋值或置空、`RUVIA_DEFAULT`、`RUVIA_INITIAL` 都不会让缺席字段参与更新。已出现的字段使用业务修改后的当前值；`reset` 后无值则跳过，显式 `null` 置空，非空列收到 `null` 抛 `std::invalid_argument`。左值复制，右值可移出已匹配的值。先暂存所有转换再提交，失败保证目标列、脏位及关系不变；不保证恢复右值源 |
 | `from_entity<Model>(const E& source)` / `from_entity<Model>(E&& source)` / `from_entity_view<Out>(const E& source)` | 按模型成员名递归映射列、已加载关系与数组，不按线名匹配。跳过未设置或未加载的成员；`NULL` 映射到非空字段报 `conversion_error(unexpected_null)`，动态 JSON 格式错误报 `invalid_format`，固定长度 `span` 长度不符报 `out_of_range`。右值源的已移出成员复位，未匹配成员保留；失败时源可能已部分移出 |
+
+**实体到模型的数值转换**：标量和数组元素采用相同规则。`bool` 只接受 `bool`，整数只接受标准整数，浮点接受标准整数或浮点；不合规的来源在编译期拒绝。整数越界或有限浮点缩窄溢出抛 `conversion_error`，`code()` 为 `conversion_error::code_type::out_of_range`。非有限浮点仍按 JSON 规则输出 `null`。`project_as` 在编码时执行相同检查。
 
 ---
 
@@ -920,7 +922,7 @@ auto page = co_await cached.repository<user>().find_and_count({.limit_ = 20});
 | `std::optional<db_table_generation> table_generation(std::string_view table) const` | 在当前数据库、别名和 `key_prefix_` 的命名空间内，同步读取全局和指定表标签的代际快照。Redis 等不支持同步快照的存储返回 `std::nullopt`。与 `invalidate_tags` 一样只折叠 ASCII 大小写，不解析 SQL 引号；空名称抛 `std::invalid_argument` |
 | `task<void> remove(std::span<const std::string_view> ids) const` | 删除以这些 `db_cache_options::id_` 缓存的条目，含仓储 Builder 由其派生的 `get_first` / `get_exists` / `get_count` 结果；空集合不访问存储，但仍服从取消和截止期 |
 | `template <typename... ids_type> requires (sizeof...(ids_type) > 0 && (std::convertible_to<ids_type&&, std::string_view> && ...)) task<void> remove(ids_type&&... ids) const` | 变参形式；与 span 形式一样，返回前已取得所有键的自有副本（`initializer_list` 重载 `= delete`） |
-| `task<void> invalidate_tags(std::span<const std::string_view> tags) const` / `template <typename... tags_type> task<void> invalidate_tags(tags_type&&... tags) const` | 推进匹配标签的缓存代数（ASCII 大小写不敏感）；返回前已拥有输入副本，丢弃冷任务不修改缓存（`initializer_list` 重载 `= delete`） |
+| `task<void> invalidate_tags(std::span<const std::string_view> tags) const` / `template <typename... tags_type> task<void> invalidate_tags(tags_type&&... tags) const` | 推进匹配标签的缓存代数（ASCII 大小写不敏感）；忽略空标签并去重。空集合或全部为空的标签仍检查取消和截止期，但不访问存储。返回前已拥有输入副本，丢弃冷任务不修改缓存（`initializer_list` 重载 `= delete`） |
 | `task<void> clear() const` | 清空本别名（`key_prefix_` 下）的全部缓存条目 |
 
 - **读依赖**：回填前以 `compare_and_set` 校验全局代际和所有依赖标签。依赖包括 `FROM` / `JOIN` 读取的表（含 CTE 定义中的实际表，不含 CTE 别名）和 `db_cache_options::tags_`。
@@ -2152,7 +2154,7 @@ constexpr auto rel = employee::relation<"department">(); // 编译期校验的�
   - 一对一：拥有方 `RUVIA_DB_ONE_TO_ONE(field, Target, RUVIA_DB_JOIN_COLUMN(...)...)`（或一个 `RUVIA_DB_JOIN_COLUMNS(...)`）；反向方 `RUVIA_DB_ONE_TO_ONE(field, Target, RUVIA_DB_INVERSE(owner_field))`，`owner_field` 须为拥有方一对一。
   - 多对多：拥有方 `RUVIA_DB_MANY_TO_MANY(field, Target, RUVIA_DB_JOIN_TABLE("join_table", RUVIA_DB_JOIN_COLUMNS(RUVIA_DB_JOIN_COLUMN(owner_fk, id)), RUVIA_DB_JOIN_COLUMNS(RUVIA_DB_JOIN_COLUMN(target_fk, id))))`；反向方 `RUVIA_DB_MANY_TO_MANY(field, Target, RUVIA_DB_INVERSE(owner_field))`。
 - **关系值访问与构造**：关系成员既可由预加载（[`"ruvia/db_repository.h"`](#api-db-repository-h) 的 `with<>()` / `with_relations(...)` Select-IN 批预加载或 `*_join_and_select` 单查询 JOIN 装配）填充，也可在内存组装或测试中经 `emplace_relation<"rel">()`（to-one）、`set_relation_null<"rel">()`（to-one 置 null）与 `ensure_relation_collection<"rel">()`（集合）直接构造，并经 `mutable_relation<"rel">()` 可变访问已加载关系；`get<"rel">()` 对 to-one 返回只读目标实体引用，对集合返回 `const entity_rows<Target>&`，未加载时抛 `std::logic_error("database entity relation is not loaded")`；to-one 无匹配时状态为 null。`set<"rel">()` 编译失败。静态 `Entity::relation<"a.b">()` 专用于构造编译期校验的 `db_relation_reference`。
-- **数值输入**：`set<"x">()` 先检查整数范围与有限浮点溢出，超界抛 `std::out_of_range` 并保留原值与 unset/null 状态；数组与 optional 元素递归同一规则，部分失败不发布新数组。整数列不隐式接受浮点（含数组元素）。此检查不拦截经显式转换自行完成的赋值。
+- **数值输入**：`set<"x">()` 的 `bool` 列只接受 `bool`，整数列只接受标准整数，浮点列接受标准整数或浮点。数组与 optional 元素递归应用同一规则。整数越界与有限浮点溢出抛 `std::out_of_range`，保留原值与 unset/null 状态，部分失败不发布新数组。先自行显式转换会绕过对原值的检查。
 - **生命周期列**：每个实体至多一个 `create_date_`、`update_date_`、`delete_date_`、`version_` 列。`create_date_` 只选择 Schema 默认值；`update_date_` 写 `now()`、`version_` 加 1 由 Repository 生成的 `UPDATE` 与冲突更新统一盖章（同语句显式赋值该列时以显式值为准）；`delete_date_` 启用软删除过滤与 `soft_delete` / `restore`，且自动视为可空。
 - **计算列与只读列**：`.generated_type_ != none`（计算列）与 `.read_only_` 列不进入 ORM 生成的 `INSERT` / `UPDATE`，字段引用上的 `set` / `increment` 等写入成员对它们编译失败；计算列值经 `RETURNING`（如 `insert_builder(...).returning(...)`）回填。`.identity_`（自增标识）列仍可写：unset 时 `INSERT` 不写该列，由数据库生成。
 
@@ -2392,7 +2394,7 @@ constexpr auto rel = employee::relation<"department">(); // 编译期校验的�
 
 - **不依赖 Repository**：把直接查询或流式查询得到的 `db_field` / `db_row` / `db_rows`（见 [`"ruvia/db_result.h"`](#api-db-executor-h)）映射为拥有型值、实体或投影。
 - **保留结果或就地消费**：`decode_db_*` 拥有文本与数组元素，解码结果可脱离原 `db_rows` 存活；只需在回调中读取时，用 `db_rows::for_each_borrowed` 直接借用结果中的文本。
-- **形状规则**：映射类型声明的每一列都必需且在结果中唯一；结果中多余的列忽略；需要子集时声明 `RUVIA_DB_PROJECTION`。结果列名恰好按声明顺序排列时直接按位置映射。
+- **形状规则**：`decode_db_rows` 和 `for_each_borrowed` 都先校验结果列，再处理行。即使零行，映射类型声明的每一列也必须存在且唯一；允许乱序，忽略额外列。需要子集时声明 `RUVIA_DB_PROJECTION`。结果列名恰好按声明顺序排列时直接按位置映射。
 - **错误**：缺列 `conversion_error::missing_column`；需要映射的列重名 `invalid_format`；非空列遇 `NULL` `unexpected_null`；数值越界 `out_of_range`；语法错误 `invalid_format`（见 [`"ruvia/entity_storage.h"`](#api-entity-storage-h)）。
 - **PostgreSQL 数组**：接受一维数组文本及可选的 `[upper]=` 或 `[lower:upper]=` 前缀；保留元素顺序、丢弃下界。边界允许正负号，声明的长度先受实际文本长度约束再预留容量。忽略 `=` 和元素周围的语法空白，保留引号内、转义及元素内部的空白。解码 `bytea` 元素的十六进制形式时，允许在完整字节之间放置空白，不允许拆分一对十六进制数字。未引用、未转义的 `NULL`（不区分大小写）只允许映射到 `std::optional` 元素；多维或畸形文本抛 `conversion_error(invalid_format)`。
 
@@ -2415,7 +2417,7 @@ while (auto row = co_await stream.read()) {
 | --- | --- |
 | `template <db_mapped_value value_type> value_type decode_db_field(const db_field& field)` | 解码单字段：标量、`std::string` / `ruvia::model_string`、一维数组；`value_type` 为 `std::optional<T>` 时 SQL `NULL` 得 `std::nullopt`，否则抛 `conversion_error(unexpected_null)`。SQL 空数组不是 `NULL` |
 | `template <typename entity_type> requires(db_entity<entity_type> \|\| db_projection<entity_type>) entity_type decode_db_row(const db_row& row)` | 映射一行为实体或投影；可空列 `NULL` 置 null 态，非空列 `NULL` 抛 `unexpected_null`；关系成员保持未加载，解码完成后自动调用 `clear_dirty()` 保持干净基态 |
-| `template <typename entity_type> requires(db_entity<entity_type> \|\| db_projection<entity_type>) entity_rows<entity_type> decode_db_rows(const db_rows& rows)` | 批量映射，结果集内复用列索引解析 |
+| `template <typename entity_type> requires(db_entity<entity_type> \|\| db_projection<entity_type>) entity_rows<entity_type> decode_db_rows(const db_rows& rows)` | 批量映射，按结果集绑定一次列名。零行且列校验通过时返回空行集 |
 | `template <typename entity_type> requires(db_entity<entity_type> \|\| db_projection<entity_type>) entity_rows<entity_type> decode_db_rows(db_rows&& rows)` | 右值便捷重载：直接转调 `decode_db_rows<entity_type>(std::as_const(rows))` 批量映射（接受临时 `db_rows` 右值；若对左值调用 `std::move(rows)` 传入，**不会移空或提前释放调用方左值 `db_rows`**） |
 
 #### 5.2.4 同步借用投影
@@ -2510,7 +2512,7 @@ auto changed = co_await w.get_first<employee_summary>();
 - **CTE 组合**：写 Builder 的 `query()` 可作为外层 `db_query::with()` 或读 Builder `with()` 的来源，消费者在返回前克隆输入；DTO 映射（`get_many<P>()` / `get_first<P>()`）要求显式投影且不能带关系预加载。
 - **关系路径与互斥规则**：`with<>()` / `with(db_relation_reference...)` / `with_relations()` 与 `*_join_and_select` 均接受点分路径（`"department.employees"`）。Select-IN 批预加载不改写主查询 `FROM`/`JOIN` 与分页行数，可与显式 `select()` 共用（须包含关联键与主键列）；`*_join_and_select` 与显式 `select()` 互斥（抛 `std::invalid_argument`），且路径首段若同时是关系名又是根别名或已加载关系的别名时抛 `std::invalid_argument`，同一路径以不同别名、连接种类或附加条件重复加载被拒绝。两类关系预加载均与子查询、`query()`、`combine`、写入 CTE 互斥（抛 `std::invalid_argument`）。
 - **关系解码错误**：映射列缺失 `missing_column`，投影名重复 `invalid_format`，根主键或复合主键部分为 `NULL` `unexpected_null`，to-one 返回多个目标或单实体查询返回多个根 `unexpected_row_count`。
-- **通配投影**：`select()` / `returning()` 可含 `db_selection::star(...)`；按结果列名映射，通配未返回的字段保持 unset，额外列留在 raw rows；具名项在映射类型中声明时为必需列。
+- **部分与通配投影**：`select()` / `returning()` 按结果列名映射。只选部分列时，未选择的字段保持 unset；含 `db_selection::star(...)` 时，通配未返回的字段保持 unset，额外列留在 raw rows。映射类型中声明的具名项是必需列。`get_many` / `get_first` 即使零行也检查必需列缺失和映射列重名，校验通过才返回空行集 / `std::nullopt`。
 
 #### 5.3.3 软删除枚举、概念与 `struct db_find_options final`
 

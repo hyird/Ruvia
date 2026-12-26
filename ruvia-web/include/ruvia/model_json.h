@@ -357,7 +357,6 @@ public:
     tagged_variant& operator=(tagged_variant&& other) {
         if (this != &other) {
             detail::model_move_guard::reject_owned(other, this);
-            detail::retain_model_text(other);
             tagged_variant moved(std::move(other));
             value_ = std::move(moved.value_);
         }
@@ -778,20 +777,20 @@ template <model_input_field t_type>
 }
 
 template <typename model_type, typename token_type>
-    requires(model_input_field<model_type> && json_object_model<model_type> && (std::same_as<token_type, json_value> || std::same_as<token_type, json_object>))
+    requires(model_input_field<model_type> && json_object_model<model_type> && (detail::is_ruvia_json_value<token_type> || detail::is_ruvia_json_object<token_type>))
 [[nodiscard]] tl::expected<model_type, model_parse_error> from_json(const token_type& value) {
     return detail::parse_json_with_budget<model_type>(detail::json_token_options_access::cursor(value), detail::json_token_options_access::effective_options(value));
 }
 
 template <typename model_type, typename token_type>
-    requires(model_input_field<model_type> && json_object_model<model_type> && (std::same_as<token_type, json_value> || std::same_as<token_type, json_object>))
+    requires(model_input_field<model_type> && json_object_model<model_type> && (detail::is_ruvia_json_value<token_type> || detail::is_ruvia_json_object<token_type>))
 [[nodiscard]] tl::expected<model_type, model_parse_error> from_json(const token_type& value, model_parse_options options) {
     detail::validate_model_parse_options(options);
     return detail::parse_json_with_budget<model_type>(detail::json_token_options_access::cursor(value), detail::json_token_options_access::tighten(options, detail::json_token_options_access::effective_options(value)));
 }
 
 template <typename t_type>
-    requires(model_field_type<t_type> && !std::same_as<t_type, json_value> && !std::same_as<t_type, json_object>)
+    requires(model_field_type<t_type> && !detail::is_ruvia_json_value<t_type> && !detail::is_ruvia_json_object<t_type>)
 struct json_model_codec<t_type> final {
     static constexpr bool borrows_storage = detail::contains_model_property<detail::model_property::output_view, t_type>;
 

@@ -98,10 +98,11 @@ RUVIA_MODEL(account_transfer,
     RUVIA_OPTIONAL_FIELD(department, surface_department_dto, RUVIA_NULLABLE));
 RUVIA_MODEL(department_transfer, RUVIA_REQUIRED_FIELD(accounts, ruvia::model_array<account_transfer>));
 RUVIA_MODEL(checked_account_patch, RUVIA_REQUIRED_FIELD(handle, ruvia::model_string), RUVIA_REQUIRED_FIELD(department_id, std::uint64_t));
+RUVIA_MODEL(account_metadata, RUVIA_REQUIRED_FIELD(metadata, ruvia::json_object));
 RUVIA_MODEL(account_output,
     RUVIA_REQUIRED_FIELD(handle, ruvia::model_string_view),
     RUVIA_OPTIONAL_FIELD(display, ruvia::model_string_view),
-    RUVIA_OPTIONAL_FIELD(metadata, ruvia::json_object, RUVIA_NULLABLE),
+    RUVIA_OPTIONAL_FIELD(metadata, ruvia::json_object_view, RUVIA_NULLABLE),
     RUVIA_OPTIONAL_FIELD(tags, std::span<const std::string>),
     RUVIA_OPTIONAL_FIELD(department, ruvia::entity_view<surface_department_entity>, RUVIA_NULLABLE));
 RUVIA_MODEL(department_output, RUVIA_REQUIRED_FIELD(accounts, ruvia::model_array<account_output>));
@@ -129,6 +130,8 @@ static_assert(ruvia::valid_http_handler_return<data_response<account_rows>> && !
 class account_view_controller final {
     RUVIA_ROUTES_BEGIN(account_view_controller)
     RUVIA_GET("/account-view", immediate);
+    RUVIA_GET("/account-metadata", metadata);
+    RUVIA_GET("/account-metadata-async", deferred_metadata);
     RUVIA_GET("/account-page", deferred);
     RUVIA_GET("/account-public", projected);
     RUVIA_ROUTES_END
@@ -137,6 +140,18 @@ class account_view_controller final {
         surface_account_entity account;
         account.set<"handle">("local").set<"metadata">(R"({"enabled":true})");
         return c.json(ruvia::from_entity_view<account_output>(account));
+    }
+
+    account_metadata metadata(ruvia::buffered_context&) {
+        surface_account_entity local;
+        local.set<"metadata">(R"({"plan":"owned after returning from the handler"})");
+        return ruvia::from_entity_view<account_metadata>(local);
+    }
+
+    ruvia::task<account_metadata> deferred_metadata(ruvia::buffered_context& c) {
+        auto result = metadata(c);
+        co_await ruvia::yield(c.worker());
+        co_return result;
     }
 
     static data_response<account_rows> make_page() {
@@ -201,6 +216,12 @@ static_assert(!accepts_in_transaction<db_executor, async_tx_fn, operation_option
 static_assert(!accepts_in_transaction<db_executor, async_tx_fn, db_transaction_options, operation_options>);
 
 RUVIA_DB_ENTITY(ent_user, "users", db_column<"id", int>, db_column<"name", std::string, db_column_options{.nullable_ = true}>);
+RUVIA_MODEL(user_patch,
+    RUVIA_OPTIONAL_FIELD(id, int, RUVIA_INITIAL(42)),
+    RUVIA_OPTIONAL_FIELD(name, model_string, RUVIA_DEFAULT("fallback"), RUVIA_NULLABLE));
+RUVIA_DB_PROJECTION(wide_numbers, RUVIA_DB_COLUMN(count, std::int64_t), RUVIA_DB_COLUMN(counts, std::vector<std::int64_t>), RUVIA_DB_COLUMN(ratio, double), RUVIA_DB_COLUMN(ratios, std::vector<double>));
+RUVIA_MODEL(narrow_numbers, RUVIA_OPTIONAL_FIELD(count, std::uint8_t), RUVIA_OPTIONAL_FIELD(counts, model_array<std::uint8_t>), RUVIA_OPTIONAL_FIELD(ratio, float), RUVIA_OPTIONAL_FIELD(ratios, model_boxed_array<float>));
+RUVIA_MODEL(floating_counts, RUVIA_REQUIRED_FIELD(count, double), RUVIA_REQUIRED_FIELD(counts, model_array<float>));
 RUVIA_DB_ENTITY(ent_owned, "owned", db_column<"text", model_string>, db_column<"values", std::vector<std::optional<std::string>>>);
 RUVIA_DB_ENTITY(ent_numeric, "numeric_input", db_column<"signed_value", std::int32_t, db_column_options{.nullable_ = true}>, db_column<"unsigned_value", std::uint32_t, db_column_options{.nullable_ = true}>, db_column<"real_value", float, db_column_options{.nullable_ = true}>, db_column<"values", std::vector<std::int32_t>>, db_column<"optional_values", std::vector<std::optional<std::int32_t>>>, db_column<"real_values", std::vector<float>>);
 #ifdef RUVIA_ENABLE_POSTGRESQL
@@ -298,6 +319,81 @@ TEST(Ruvia, db_entity_rvalue_transfer_reuses_payloads_and_outlives_both_sources)
     EXPECT_FALSE(transferred.get<"flags">()->back());
 }
 
+TEST(Ruvia, db_model_patch_updates_only_fields_present_in_the_original_input) {
+    ent_user target;
+    target.set<"id">(7).set<"name">("original").clear_dirty();
+    user_patch manual;
+    manual.set_null<"name">();
+    apply_model_patch(target, manual);
+    EXPECT_EQ(target.get<"id">(), 7);
+    EXPECT_EQ(target.get<"name">(), "original");
+    EXPECT_FALSE(target.is_dirty<"id">() || target.is_dirty<"name">());
+
+    auto omitted = parse_json<user_patch>("{}").value();
+    ASSERT_EQ(omitted.get<"name">()->view(), "fallback");
+    omitted.set<"id">(9);
+    apply_model_patch(target, std::move(omitted));
+    EXPECT_EQ(target.get<"id">(), 7);
+    EXPECT_EQ(target.get<"name">(), "original");
+    EXPECT_FALSE(target.is_dirty<"id">() || target.is_dirty<"name">());
+
+    auto supplied = parse_json<user_patch>(R"({"name":"input"})").value();
+    supplied.reset<"name">();
+    apply_model_patch(target, supplied);
+    EXPECT_FALSE(target.is_dirty<"name">());
+    supplied.set<"name">("normalized");
+    apply_model_patch(target, supplied);
+    EXPECT_EQ(target.get<"name">(), "normalized");
+    EXPECT_TRUE(target.is_dirty<"name">());
+    target.clear_dirty();
+    apply_model_patch(target, parse_json<user_patch>(R"({"name":null})").value());
+    EXPECT_TRUE(target.is_null<"name">() && target.is_dirty<"name">());
+    EXPECT_FALSE(target.is_dirty<"id">());
+}
+
+TEST(Ruvia, db_entity_projection_checks_scalar_and_array_numeric_ranges_at_conversion) {
+    const auto expect_range = [](auto convert) {
+        try {
+            convert();
+            ADD_FAILURE() << "expected an out-of-range conversion";
+        } catch (const conversion_error& error) {
+            EXPECT_EQ(error.code(), conversion_error::code_type::out_of_range);
+        }
+    };
+    const auto check = [&](const wide_numbers& source) {
+        expect_range([&] {
+            (void)from_entity<narrow_numbers>(source);
+        });
+        expect_range([&] {
+            (void)from_entity<narrow_numbers>(source.clone());
+        });
+        expect_range([&] {
+            (void)from_entity_view<narrow_numbers>(source);
+        });
+        expect_range([&] {
+            (void)to_json(project_as<narrow_numbers>(source.clone()));
+        });
+    };
+    const auto maximum = (std::numeric_limits<double>::max)();
+    wide_numbers numbers;
+    for (const auto outside : {-1, 256}) {
+        check(numbers.set<"count">(outside));
+        check(numbers.reset<"count">().set<"counts">(std::vector<std::int64_t>{0, outside}));
+        numbers.reset<"counts">();
+    }
+    for (const auto outside : {-maximum, maximum}) {
+        check(numbers.set<"ratio">(outside));
+        check(numbers.reset<"ratio">().set<"ratios">(std::vector<double>{1, outside}));
+        numbers.reset<"ratios">();
+    }
+
+    numbers.set<"count">(255).set<"counts">(std::vector<std::int64_t>{0, 255}).set<"ratio">(1.25).set<"ratios">(std::vector<double>{2.5, std::numeric_limits<double>::infinity()});
+    EXPECT_EQ(to_json(from_entity<narrow_numbers>(numbers)), R"({"count":255,"counts":[0,255],"ratio":1.25,"ratios":[2.5,null]})");
+    const auto counts = from_entity<floating_counts>(std::move(numbers));
+    EXPECT_EQ(counts.get<"count">(), 255.0);
+    EXPECT_EQ(counts.get<"counts">().back(), 255.0F);
+}
+
 TEST(Ruvia, db_entity_rvalue_patch_rolls_back_earlier_moves_and_preserves_dirty_state) {
     using namespace db_entity_interop_test;
     surface_account_entity target;
@@ -332,6 +428,9 @@ TEST(Ruvia, db_entity_view_borrows_nested_text_spans_and_json_without_promoting_
         EXPECT_EQ(item.get<"display">()->data(), row.get<"display">().data());
         EXPECT_EQ(item.get<"tags">()->data(), row.get<"tags">().data());
         EXPECT_EQ(item.get<"metadata">()->view().data(), row.get<"metadata">().data());
+        const auto independent = from_entity_view<account_metadata>(row);
+        EXPECT_NE(independent.get<"metadata">().view().data(), row.get<"metadata">().data());
+        EXPECT_EQ(independent.get<"metadata">().view(), row.get<"metadata">());
         EXPECT_TRUE(item.is_null<"department">());
         EXPECT_EQ(item.get<"metadata">()->get<bool>("active").take_value(), true);
     }
@@ -430,6 +529,10 @@ TEST(Ruvia, db_entity_http_views_survive_request_suspension_and_return_owned_res
     app.controllers<account_view_controller>();
     const auto local = app.dispatch(test_request::get("/account-view"));
     EXPECT_EQ(local.body(), R"({"handle":"local","metadata":{"enabled":true}})");
+    for (const auto* path : {"/account-metadata", "/account-metadata-async"}) {
+        const auto response = app.dispatch(test_request::get(path));
+        EXPECT_EQ(response.body(), R"({"metadata":{"plan":"owned after returning from the handler"}})");
+    }
     const auto page = app.dispatch(test_request::get("/account-page"));
     EXPECT_EQ(page.status(), http_status::ok);
     EXPECT_EQ(page.header("Content-Type"), "application/json");

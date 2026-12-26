@@ -33,7 +33,7 @@ struct unwrapped_task<task<t_type>> final {
 
 template <typename t_type>
 concept json_route_model =
-    (!std::is_void_v<t_type>) &&
+    (!std::is_void_v<t_type> && !std::is_reference_v<t_type>) &&
     (!std::same_as<std::remove_cvref_t<t_type>, http_response>) &&
     (!unwrapped_task<std::remove_cvref_t<t_type>>::is_task) &&
     json_serializable<std::remove_cvref_t<t_type>> &&

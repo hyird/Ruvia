@@ -150,6 +150,45 @@ TEST_P(repository_live_test, borrowed_projections_reuse_raw_text_and_write_csv) 
     });
 }
 
+TEST_P(repository_live_test, empty_projections_validate_mapped_columns_before_iteration) {
+    exercise([](db_client& client) -> task<void> {
+        const auto db = client.executor();
+        using code = conversion_error::code_type;
+        const auto check = [](const db_rows& rows, code expected) {
+            EXPECT_TRUE(rows.empty());
+            for (const bool borrowed : {false, true}) {
+                try {
+                    if (borrowed) {
+                        rows.for_each_borrowed<narrow_basket>([](const db_projection_view<narrow_basket>&) {
+                            ADD_FAILURE();
+                        });
+                    } else {
+                        (void)decode_db_rows<narrow_basket>(rows);
+                    }
+                    ADD_FAILURE() << "expected a schema error";
+                } catch (const conversion_error& error) {
+                    EXPECT_EQ(error.code(), expected);
+                }
+            }
+        };
+        check(co_await db.query("SELECT 1 AS id WHERE 1 = 0"), code::missing_column);
+        check(co_await db.query("SELECT 1 AS id, 'x' AS label, 'y' AS label WHERE 1 = 0"), code::invalid_format);
+        const auto empty = co_await db.query("SELECT label, tenant, id FROM repo_live_baskets WHERE tenant = 77");
+        EXPECT_TRUE(decode_db_rows<live_basket_card>(empty).empty());
+        empty.for_each_borrowed<live_basket_card>([](const live_basket_view&) {
+            ADD_FAILURE();
+        });
+
+        auto query = db.repository<live_basket>().query_builder("b");
+        query.where(live_basket::column<"tenant">() == 77).select({"id"});
+        EXPECT_TRUE((co_await query.get_many<live_basket_card>()).empty());
+        EXPECT_FALSE(co_await query.get_first<live_basket_card>());
+        query.select({db_selection::star("b"), "id"});
+        EXPECT_THROW((void)co_await query.get_many<live_basket_card>(), conversion_error);
+        EXPECT_THROW((void)co_await query.get_first<live_basket_card>(), conversion_error);
+    });
+}
+
 TEST_P(repository_live_test, borrowed_projections_report_schema_value_and_callback_errors) {
     exercise([](db_client& client) -> task<void> {
         const auto db = client.executor();
@@ -166,7 +205,6 @@ TEST_P(repository_live_test, borrowed_projections_report_schema_value_and_callba
             }
             EXPECT_EQ(visited, prior_rows);
         };
-        expect_error(co_await db.query("SELECT 1 AS id WHERE 1 = 0"), code::missing_column);
         expect_error(co_await db.query("SELECT 1 AS id, 'x' AS label, 'y' AS label"), code::invalid_format);
         expect_error(co_await db.query("SELECT NULL AS id, 'x' AS label"), code::unexpected_null);
         expect_error(co_await db.query("SELECT 'bad' AS id, 'x' AS label"), code::invalid_format);

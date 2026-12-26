@@ -850,32 +850,32 @@ struct json_subtree_index final {
     return doc;
 }
 
-[[nodiscard]] std::shared_ptr<json_document> parse_owned_json_document(std::string& body, std::size_t token_struct_size, model_parse_options options, bool require_object, bool strip_whitespace, std::string_view& out_slice) {
+[[nodiscard]] std::shared_ptr<json_document> parse_owned_json_document(std::string_view body, std::size_t token_struct_size, model_parse_options options, bool require_object, std::string* transfer, std::string_view& out_slice) {
     json_parse_budget budget(options);
     auto doc = index_complete_json_document(body, token_struct_size, require_object, budget);
     if (!doc) {
         return nullptr;
     }
-    const auto slice = strip_whitespace ? doc->node_slice(doc->nodes_.front()) : std::string_view(body);
+    const auto slice = doc->node_slice(doc->nodes_.front());
     if (!budget.consume_owned_text(slice.size())) {
         return nullptr;
     }
-    const auto prefix = static_cast<std::size_t>(doc->base_ptr_ - slice.data());
     // Trimming the size alone retains the entire input allocation. Only take
     // the original buffer when its spare capacity fits the remaining budget.
-    if (body.capacity() - slice.size() > budget.effective_options().max_representation_bytes_) {
-        doc->storage_ = std::string(slice);
-        std::string{}.swap(body);
-    } else {
+    if (transfer && transfer->capacity() - slice.size() <= budget.effective_options().max_representation_bytes_) {
         const auto start = static_cast<std::size_t>(slice.data() - body.data());
-        body.resize(start + slice.size());
+        transfer->resize(start + slice.size());
         if (start != 0) {
-            body.erase(0, start);
+            transfer->erase(0, start);
         }
-        doc->storage_ = std::move(body);
+        doc->storage_ = std::move(*transfer);
+    } else {
+        doc->storage_.assign(slice);
+        if (transfer) {
+            std::string{}.swap(*transfer);
+        }
     }
-    doc->base_ptr_ = doc->storage_.data() + prefix;
-    doc->owns_storage_ = true;
+    doc->base_ptr_ = doc->storage_.data();
     out_slice = doc->storage_;
     return doc;
 }
@@ -888,7 +888,6 @@ struct json_subtree_index final {
     }
     doc->storage_.assign(doc->node_slice(doc->nodes_.front()));
     doc->base_ptr_ = doc->storage_.data();
-    doc->owns_storage_ = true;
     input = remaining;
     out_slice = doc->storage_;
     return doc;
@@ -896,15 +895,10 @@ struct json_subtree_index final {
 
 [[nodiscard]] std::shared_ptr<json_document> clone_json_document_subtree(const json_document& source, std::uint32_t node_index, std::string_view slice, std::string_view& out_slice) {
     auto doc = std::make_shared<json_document>();
-    doc->owns_storage_ = true;
     doc->options_ = source.options_;
     doc->storage_.assign(slice);
     doc->base_ptr_ = doc->storage_.data();
     json_subtree_index(source, node_index).append_to(*doc, 0);
-    if (node_index == 0) {
-        // A borrowed root may include the original leading whitespace.
-        doc->base_ptr_ += source.base_ptr_ - slice.data();
-    }
     out_slice = std::string_view(doc->storage_);
     return doc;
 }
@@ -1103,16 +1097,8 @@ json_token_storage::json_token_storage(json_token_storage&& other, std::string_v
 
 json_token_storage::~json_token_storage() noexcept = default;
 
-void json_token_storage::move_assign(json_token_storage&& other, std::string_view default_token) {
+void json_token_storage::move_assign(json_token_storage&& other, std::string_view default_token) noexcept {
     if (this != &other) {
-        // A separate parse can borrow any slice of our document, not just
-        // this node. Escaped member names are owned even by borrowed documents.
-        if (doc_ && other.doc_ && !other.doc_->owns_storage_ && doc_ != other.doc_ &&
-            (address_within_range(other.slice_.data(), doc_->storage_.data(), doc_->storage_.size()) ||
-                address_within_range(other.slice_.data(), doc_->decoded_keys_.data(), doc_->decoded_keys_.size()))) {
-            other.doc_ = clone_json_document_subtree(*other.doc_, other.node_index_, other.slice_, other.slice_);
-            other.node_index_ = 0;
-        }
         doc_ = std::move(other.doc_);
         node_index_ = std::exchange(other.node_index_, 0);
         slice_ = std::exchange(other.slice_, default_token);
@@ -1128,29 +1114,8 @@ json_token_storage json_token_storage::clone(std::string_view default_token) con
     return json_token_storage(std::move(cloned_doc), 0, cloned_slice);
 }
 
-json_token_storage json_token_storage::take_owned(std::string_view default_token) {
-    if (!doc_) {
-        return json_token_storage(default_token);
-    }
-    if (doc_->owns_storage_) {
-        return json_token_storage(std::move(*this), default_token);
-    }
-    auto owned = clone(default_token);
-    doc_.reset();
-    node_index_ = 0;
-    slice_ = default_token;
-    return owned;
-}
-
 std::string json_token_storage::take_string(std::string_view default_token) {
-    if (doc_ && doc_.use_count() == 1 && doc_->owns_storage_ && node_index_ == 0 && slice_ == std::string_view(doc_->storage_)) {
-        std::string taken(std::move(doc_->storage_));
-        doc_.reset();
-        node_index_ = 0;
-        slice_ = default_token;
-        return taken;
-    }
-    std::string taken(slice_);
+    std::string taken = doc_ && doc_.use_count() == 1 && node_index_ == 0 ? std::move(doc_->storage_) : std::string(slice_);
     doc_.reset();
     node_index_ = 0;
     slice_ = default_token;
@@ -1183,14 +1148,7 @@ std::optional<json_token_storage> json_token_storage::resolve_pointer(std::strin
     return json_token_storage(doc_, *target_node, doc_->node_slice(doc_->nodes_[*target_node]));
 }
 
-std::optional<json_token_storage> json_token_storage::as_object() const noexcept {
-    if (!doc_ || doc_->nodes_[node_index_].kind() != json_node_kind::object) {
-        return std::nullopt;
-    }
-    return json_token_storage(doc_, node_index_, doc_->node_slice(doc_->nodes_[node_index_]));
-}
-
-bool json_token_storage::visit_elements(function_ref<bool(const json_value&)> visitor) const {
+bool json_token_storage::visit_elements(function_ref<bool(json_token_storage&&)> visitor) const {
     if (!doc_) {
         return false;
     }
@@ -1203,15 +1161,14 @@ bool json_token_storage::visit_elements(function_ref<bool(const json_value&)> vi
     const auto count = node.child_count();
     for (std::uint32_t i = 0; i < count; ++i) {
         const auto child_idx = doc->array_element(array_node, i);
-        const json_value element(json_token_storage(doc, child_idx, doc->node_slice(doc->nodes_[child_idx])));
-        if (!visitor(element)) {
+        if (!visitor(json_token_storage(doc, child_idx, doc->node_slice(doc->nodes_[child_idx])))) {
             return false;
         }
     }
     return true;
 }
 
-bool json_token_storage::visit_fields(bool empty_is_object, function_ref<bool(std::string_view, const json_value&)> visitor) const {
+bool json_token_storage::visit_fields(bool empty_is_object, function_ref<bool(std::string_view, json_token_storage&&)> visitor) const {
     if (!doc_) {
         return empty_is_object;
     }
@@ -1221,8 +1178,7 @@ bool json_token_storage::visit_fields(bool empty_is_object, function_ref<bool(st
         return false;
     }
     for (const auto& member : doc->object_members(node)) {
-        const json_value val(json_token_storage(doc, member.value_node_, doc->node_slice(doc->nodes_[member.value_node_])));
-        if (!visitor(doc->member_key(member), val)) {
+        if (!visitor(doc->member_key(member), json_token_storage(doc, member.value_node_, doc->node_slice(doc->nodes_[member.value_node_])))) {
             return false;
         }
     }
@@ -1240,9 +1196,9 @@ tl::expected<json_token_storage, model_parse_error> json_token_storage::parse_bo
 }
 
 tl::expected<json_token_storage, model_parse_error> json_token_storage::parse_owned(
-    std::string&& body, std::size_t token_struct_size, model_parse_options options, bool require_object, const char* error_message, bool strip_whitespace) {
+    std::string_view body, std::size_t token_struct_size, model_parse_options options, bool require_object, const char* error_message, std::string* transfer) {
     std::string_view slice;
-    auto doc = parse_owned_json_document(body, token_struct_size, options, require_object, strip_whitespace, slice);
+    auto doc = parse_owned_json_document(body, token_struct_size, options, require_object, transfer, slice);
     if (!doc) {
         return tl::unexpected(model_parse_error(model_parse_error::code_type::invalid_format, error_message));
     }
@@ -1274,7 +1230,6 @@ std::optional<json_token_storage> json_token_storage::extract_indexed_subtree(
             return std::nullopt;
         }
         auto doc = std::make_shared<json_document>();
-        doc->owns_storage_ = true;
         doc->options_ = options;
         doc->storage_.assign(text);
         doc->base_ptr_ = doc->storage_.data();
@@ -1295,41 +1250,12 @@ std::optional<json_token_storage> json_token_storage::extract_indexed_subtree(
         }
     }
     auto doc = std::make_shared<json_document>();
-    doc->owns_storage_ = true;
     doc->options_ = options;
     doc->storage_.assign(cursor.view());
     doc->base_ptr_ = doc->storage_.data();
     subtree.append_to(*doc, 0);
     const std::string_view slice(doc->storage_);
     return json_token_storage(std::move(doc), 0, slice);
-}
-
-json_retention::json_retention() noexcept = default;
-json_retention::~json_retention() noexcept = default;
-
-void json_retention::retain_token(json_token_storage& token) {
-    if (token.doc_ && !token.doc_->owns_storage_) {
-        std::string_view slice;
-        auto owned = clone_json_document_subtree(*token.doc_, token.node_index_, token.slice_, slice);
-        if (token.doc_->decoded_keys_.empty()) {
-            token.doc_ = std::move(owned);
-            token.node_index_ = 0;
-            token.slice_ = slice;
-        } else {
-            // A sibling token can borrow a decoded key from this document.
-            // Keep it intact until every borrowed slice has been copied.
-            deferred_.push_back(replacement{.target_ = &token, .owned_ = std::move(owned), .owned_slice_ = slice});
-        }
-    }
-}
-
-void json_retention::finish() noexcept {
-    for (auto& change : deferred_) {
-        change.target_->doc_ = std::move(change.owned_);
-        change.target_->node_index_ = 0;
-        change.target_->slice_ = change.owned_slice_;
-    }
-    deferred_.clear();
 }
 
 json_indexing_wire_sink::json_indexing_wire_sink() :
@@ -1519,9 +1445,10 @@ void json_indexing_wire_sink::append_binary(byte_view value, bytes_encoding enco
 void json_indexing_wire_sink::append_indexed_token(const json_token_storage& token, json_node_kind empty_kind) {
     auto& doc = block_->doc_;
     auto& state = *block_->builder_;
-    const std::string_view raw_view = token.slice_;
     const json_document* const source_doc = token.doc_.get();
     const std::uint32_t source_node_index = token.node_index_;
+    // An owning root starts at its first token. Embedded views retain padding.
+    const auto raw_view = state.depth_ == 0 && source_doc ? source_doc->node_slice(source_doc->nodes_[source_node_index]) : token.slice_;
     const std::size_t wire_start = prepare_indexing_value_slot(wire_, *block_);
     wire_.append(raw_view);
     if (source_doc == nullptr) {
@@ -1702,44 +1629,4 @@ void json_wire_sink::append_slow(const char* data, std::size_t count) {
 }
 
 }  // namespace detail
-
-namespace {
-
-template <typename token_type>
-[[nodiscard]] tl::expected<token_type, model_parse_error> parse_json_token_codec(std::string_view text, const char* error_message) {
-    bool had_recorded_issues = false;
-    detail::json_parse_budget budget(model_parse_options{}, nullptr);
-    auto parsed = detail::parse_complete_json_value<token_type>(text, budget, had_recorded_issues);
-    if (!parsed) {
-        return tl::unexpected(model_parse_error(model_parse_error::code_type::invalid_format, error_message));
-    }
-    return std::move(*parsed);
-}
-
-}  // namespace
-
-tl::expected<json_value, model_parse_error> json_model_codec<json_value>::parse(std::string_view text) {
-    return parse_json_token_codec<json_value>(text, "invalid JSON value");
-}
-
-tl::expected<json_object, model_parse_error> json_model_codec<json_object>::parse(std::string_view text) {
-    return parse_json_token_codec<json_object>(text, "invalid JSON object");
-}
-
-void append_json(std::string& output, const json_value& value) {
-    output.append(value.view());
-}
-
-void append_json(std::string& output, const json_object& value) {
-    output.append(value.view());
-}
-
-std::string to_json(const json_value& value) {
-    return std::string(value.view());
-}
-
-std::string to_json(const json_object& value) {
-    return std::string(value.view());
-}
-
 }  // namespace ruvia

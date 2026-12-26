@@ -843,7 +843,32 @@ TEST(Ruvia, db_query_result_cache_store_tags_cte_drain_and_decimal_roundtrip) {
             read_outcome cancel;
             co_await read_many_into(db.with_options({.stop_token_ = stopped.token()}), cancel);
             EXPECT_EQ(cancel.error_, backend_error_code::cancelled);
-            EXPECT_THROW(co_await db.with_options({.stop_token_ = stopped.token()}).query_result_cache().remove(std::span<const std::string_view>{}), db_error);
+            const auto expect_failure = [](task<void> operation, backend_error_code expected) -> task<void> {
+                try {
+                    co_await std::move(operation);
+                    ADD_FAILURE() << "expected the cache operation to honor its bounds";
+                } catch (const db_error& error) {
+                    EXPECT_EQ(error.code(), expected);
+                }
+            };
+            constexpr std::span<const std::string_view> empty;
+            const auto cancelled = db.with_options({.stop_token_ = stopped.token()}).query_result_cache();
+            const auto expired = db.with_options({.timeout_ = operation_timeout(std::chrono::steady_clock::now())}).query_result_cache();
+            co_await expect_failure(cancelled.remove(empty), backend_error_code::cancelled);
+            co_await expect_failure(cancelled.invalidate_tags(empty), backend_error_code::cancelled);
+            co_await expect_failure(cancelled.invalidate_tags(""), backend_error_code::cancelled);
+            co_await expect_failure(expired.remove(empty), backend_error_code::timeout);
+            co_await expect_failure(expired.invalidate_tags(empty), backend_error_code::timeout);
+            co_await expect_failure(expired.invalidate_tags("", ""), backend_error_code::timeout);
+            const auto removes = store->remove_count_;
+            store->before_next_advance_ = [](const operation_options&) {
+                ADD_FAILURE() << "empty tags reached the store";
+            };
+            co_await db.query_result_cache().remove(empty);
+            co_await db.query_result_cache().invalidate_tags(empty);
+            co_await db.query_result_cache().invalidate_tags("");
+            store->before_next_advance_ = {};
+            EXPECT_EQ(store->remove_count_, removes);
 
             store->max_entry_bytes_ = 0;
             const auto sb = store->set_count_, gb = store->get_count_;
@@ -1029,7 +1054,7 @@ TEST(Ruvia, db_query_result_cache_store_tags_cte_drain_and_decimal_roundtrip) {
         });
     }
     {
-        peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {{.rows_ = {"keep"}, .deferred_ = true}, {.rows_ = {"drop"}, .deferred_ = true}, {.rows_ = {"fresh"}}}, 2);
+        peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {{.rows_ = {"a"}, .deferred_ = true}, {.rows_ = {"b"}, .deferred_ = true}, {.rows_ = {"fresh"}}}, 2);
         auto cfg = peer.config();
         cfg.pool_size_per_worker_ = 2;
         auto store = std::make_shared<memory_query_cache_store>();
@@ -1051,11 +1076,18 @@ TEST(Ruvia, db_query_result_cache_store_tags_cte_drain_and_decimal_roundtrip) {
             co_await wait_until(c.worker(), [&] {
                 return peer.postgres_parses().size() == 2U && store->get_count_ >= 2U;
             });
+            co_await db.query_result_cache().remove(std::span<const std::string_view>{});
+            co_await db.query_result_cache().invalidate_tags("");
             co_await db.query_result_cache().invalidate_tags("other_records");
             peer.release_replies();
             co_await g.join();
-            EXPECT_TRUE(r1.value_ == "keep" && r2.value_ == "keep" && ol.value_ == "drop");
-            EXPECT_TRUE(co_await read_many(db) == (std::vector<std::string>{"keep"}) && first_cell_str(co_await db.with_cache({.duration_ = cache_lifetime}).query(oq)) == "fresh");
+            // Both connections resume together. Only the coalesced readers
+            // share a result; only their table should retain it in the cache.
+            const std::array<std::string_view, 2> initial{r1.value_, ol.value_};
+            EXPECT_TRUE(std::ranges::is_permutation(initial, std::array<std::string_view, 2>{"a", "b"}));
+            EXPECT_EQ(r2.value_, r1.value_);
+            EXPECT_EQ(co_await read_many(db), std::vector{r1.value_});
+            EXPECT_EQ(first_cell_str(co_await db.with_cache({.duration_ = cache_lifetime}).query(oq)), "fresh");
         });
     }
 }

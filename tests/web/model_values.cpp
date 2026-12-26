@@ -147,7 +147,7 @@ static_assert(model_offers_has_value<nullable_response> && !model_offers_is_set<
 using compact_tagged_union = ruvia::tagged_variant<"kind", ruvia::tagged_case<"a", resource_parent>, ruvia::tagged_case<"b", resource_node>>;
 static_assert(!std::is_copy_constructible_v<resource_parent> && !std::is_move_assignable_v<ruvia::json_field_lookup<ruvia::model_string>>);
 static_assert(std::is_nothrow_move_constructible_v<ruvia::model_string> && std::is_nothrow_move_assignable_v<ruvia::model_string> && std::is_nothrow_move_constructible_v<ruvia::model_bytes> && std::is_nothrow_move_assignable_v<ruvia::model_bytes> && std::is_nothrow_move_constructible_v<ruvia::model_array<ruvia::model_string>> && std::is_nothrow_move_assignable_v<ruvia::model_array<ruvia::model_string>> && std::is_nothrow_move_constructible_v<ruvia::model_parse_error> && std::is_nothrow_move_assignable_v<ruvia::model_parse_error>);
-static_assert(std::is_nothrow_move_constructible_v<ruvia::model_boxed_array<resource_node>> && !std::is_nothrow_move_assignable_v<ruvia::model_boxed_array<resource_node>> && std::is_nothrow_move_constructible_v<ruvia::model_map<resource_parent>> && !std::is_nothrow_move_assignable_v<ruvia::model_map<resource_parent>> && std::is_nothrow_move_constructible_v<resource_parent> && !std::is_nothrow_move_assignable_v<resource_parent> && std::is_nothrow_move_constructible_v<ruvia::json_value> && !std::is_nothrow_move_assignable_v<ruvia::json_value> && std::is_nothrow_move_constructible_v<ruvia::json_object> && !std::is_nothrow_move_assignable_v<ruvia::json_object> && std::is_nothrow_move_constructible_v<compact_tagged_union> && !std::is_nothrow_move_assignable_v<compact_tagged_union>);
+static_assert(std::is_nothrow_move_constructible_v<ruvia::model_boxed_array<resource_node>> && !std::is_nothrow_move_assignable_v<ruvia::model_boxed_array<resource_node>> && std::is_nothrow_move_constructible_v<ruvia::model_map<resource_parent>> && !std::is_nothrow_move_assignable_v<ruvia::model_map<resource_parent>> && std::is_nothrow_move_constructible_v<resource_parent> && !std::is_nothrow_move_assignable_v<resource_parent> && std::is_nothrow_move_constructible_v<compact_tagged_union> && !std::is_nothrow_move_assignable_v<compact_tagged_union>);
 
 template <typename c, typename arg>
 concept offers_rvalue_assign = requires(c x, arg a) { std::move(x).assign(std::move(a)); };
@@ -621,7 +621,7 @@ TEST(Ruvia, model_dynamic_fields_nullability_setters_and_owned_token_rebinding) 
     EXPECT_TRUE(retained.get<"value">()->get<ruvia::model_string>("text").take_value()->view() == text && invalid_format(ruvia::parse_json<owned_values>(prefix + ",\"value\":null}")) && invalid_format(ruvia::parse_json<owned_values>(prefix + ",\"note\":42}")) && retained.get<"object">()->get<ruvia::model_string>("text").take_value()->view() == text);
 }
 
-TEST(Ruvia, model_ownership_borrows_take_and_container_replacement_safety) {
+TEST(Ruvia, model_ownership_take_and_container_replacement_safety) {
     const std::string text(160, 'a'), jtext = R"({"value":17})";
     resource_parent target, moved_parent;
     {
@@ -638,7 +638,7 @@ TEST(Ruvia, model_ownership_borrows_take_and_container_replacement_safety) {
     moved_parent = std::move(target);
     EXPECT_TRUE(moved_parent.get<"title">().data() == title_ptr && moved_parent.get<"children">()->front().get<"name">().data() == child_ptr && moved_parent.get<"child">()->get<"tags">()->front().view() == text && moved_parent.get<"boxed">()->front().get<"name">().view() == text);
 
-    // take<> separates borrowed json from its sibling in both directions.
+    // Parsing a sibling's text must make the fields independent before take().
     owned_values om;
     om.set<"note">(R"({"n":7})");
     om.ensure<"object">() = ruvia::json_object::parse(om.get<"note">().view()).value();
@@ -699,8 +699,8 @@ TEST(Ruvia, model_ownership_borrows_take_and_container_replacement_safety) {
     self_fill.resize(fill_n, self_fill.front());
     EXPECT_TRUE(self_fill.size() == fill_n && self_fill.back().view() == text);
 
-    // Container/map/node/variant replacement owns nested borrows before releasing destination.
-    const auto set_borrow = [](resource_json_node& node, std::string_view in) {
+    // Replacing a destination must not invalidate tokens parsed from its old contents.
+    const auto parse_child = [](resource_json_node& node, std::string_view in) {
         node.ensure<"children">().emplace_back().ensure<"tokens">().emplace_back() = ruvia::json_object::parse(in).value();
         return reinterpret_cast<std::uintptr_t>(in.data());
     };
@@ -711,7 +711,7 @@ TEST(Ruvia, model_ownership_borrows_take_and_container_replacement_safety) {
     const auto check_seq_replace = [&]<typename seq>() {
         seq dst_s, src_s;
         dst_s.emplace_back().template set<"text">(jtext);
-        const auto orig = set_borrow(src_s.emplace_back(), dst_s.front().template get<"text">()->view());
+        const auto orig = parse_child(src_s.emplace_back(), dst_s.front().template get<"text">()->view());
         dst_s = std::move(src_s);
         check_owned(dst_s.front(), orig);
     };
@@ -721,7 +721,7 @@ TEST(Ruvia, model_ownership_borrows_take_and_container_replacement_safety) {
     ruvia::model_array<resource_json_node> vec_target;
     vec_target.emplace_back().set<"text">(jtext);
     std::vector<resource_json_node> native(1);
-    const auto orig_v = set_borrow(native.front(), vec_target.front().get<"text">()->view());
+    const auto orig_v = parse_child(native.front(), vec_target.front().get<"text">()->view());
     const auto* native_ptr = native.data();
     vec_target.assign(std::move(native));
     EXPECT_EQ(vec_target.items().data(), native_ptr);
@@ -729,20 +729,20 @@ TEST(Ruvia, model_ownership_borrows_take_and_container_replacement_safety) {
 
     ruvia::model_map<resource_json_node> m_dst, m_src;
     m_dst.insert_or_assign(jtext);
-    const auto orig_k = set_borrow(m_src.insert_or_assign("new"), m_dst.begin()->key_.view());
+    const auto orig_k = parse_child(m_src.insert_or_assign("new"), m_dst.begin()->key_.view());
     m_dst = std::move(m_src);
     check_owned(m_dst.at("new"), orig_k);
 
     resource_json_node n_dst, n_src;
     n_dst.set<"text">(jtext);
-    const auto orig_f = set_borrow(n_src, n_dst.get<"text">()->view());
+    const auto orig_f = parse_child(n_src, n_dst.get<"text">()->view());
     n_dst = std::move(n_src);
     check_owned(n_dst, orig_f);
 
     using choice = ruvia::tagged_variant<"kind", ruvia::tagged_case<"text", resource_child>, ruvia::tagged_case<"json", resource_json_node>>;
     choice ch1, ch2;
     ch1.get<resource_child>().set<"name">(jtext);
-    const auto orig_c = set_borrow(ch2.emplace<resource_json_node>(), ch1.get<resource_child>().get<"name">().view());
+    const auto orig_c = parse_child(ch2.emplace<resource_json_node>(), ch1.get<resource_child>().get<"name">().view());
     ch1 = std::move(ch2);
     check_owned(ch1.get<resource_json_node>(), orig_c);
 }
@@ -828,7 +828,7 @@ TEST(Ruvia, model_recursive_moves_promote_children_and_reject_owned_ancestors) {
     EXPECT_TRUE(arr.back().data() == orig_ptr && arr.front().empty());
 }
 
-TEST(Ruvia, model_map_borrows_order_exception_safety_and_readonly_keys) {
+TEST(Ruvia, model_map_ownership_order_exception_safety_and_readonly_keys) {
     ruvia::model_map<resource_json_node> m;
     m.reserve(4);
     m.insert_or_assign("reader");

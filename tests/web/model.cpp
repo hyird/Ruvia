@@ -385,10 +385,10 @@ TEST(RuviaHttpModel, json_document_ownership_and_representation_limit_agreement)
     const auto* const transferred = moved_input.data();
     auto moved = ruvia::parse_json<ruvia::json_object>(std::move(moved_input)).value();
     const auto owned = ruvia::parse_json<ruvia::json_object>(input).value();
-    const auto borrowed = ruvia::json_object::parse(token).value();
+    const auto borrowed = ruvia::json_object_view::parse(token).value();
     EXPECT_EQ(ruvia::to_json(moved), token);
     EXPECT_EQ(moved, owned);
-    EXPECT_EQ(moved, borrowed);
+    EXPECT_EQ(moved.view(), borrowed.view());
     EXPECT_EQ(moved.view().data(), transferred);
     EXPECT_EQ(borrowed.view().data(), token.data());
     EXPECT_EQ(moved.get<std::uint64_t>("count").take_value(), (std::numeric_limits<std::uint64_t>::max)());
@@ -408,8 +408,11 @@ TEST(RuviaHttpModel, json_document_ownership_and_representation_limit_agreement)
             }
         }
         const ruvia::model_parse_options limit{.max_representation_bytes_ = low};
-        EXPECT_EQ(ruvia::parse_json<token_type>(std::string(wire), limit).value(), ruvia::parse_json<token_type>(wire, limit).value());
+        const auto accepted = ruvia::parse_json<token_type>(wire, limit).value();
+        EXPECT_EQ(ruvia::parse_json<token_type>(std::string(wire), limit).value(), accepted);
+        EXPECT_EQ(token_type::parse(wire, limit).value(), accepted);
         EXPECT_FALSE(ruvia::parse_json<token_type>(wire, {.max_representation_bytes_ = low - 1}));
+        EXPECT_FALSE(token_type::parse(wire, {.max_representation_bytes_ = low - 1}));
     };
     check_limit.template operator()<ruvia::json_value>(" \t[1,[true,2],{}] \n");
     check_limit.template operator()<ruvia::json_object>(R"( {"id":1,"\u0062":[false]} )");

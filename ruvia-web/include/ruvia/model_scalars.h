@@ -102,7 +102,7 @@ template <typename t_type>
 inline constexpr bool is_model_output_view = is_model_span<std::remove_cvref_t<t_type>>;
 
 template <typename t_type>
-inline constexpr bool is_model_output_only = std::same_as<std::remove_cvref_t<t_type>, model_string_view> || is_model_span<std::remove_cvref_t<t_type>> || model_output_traits<std::remove_cvref_t<t_type>>::value;
+inline constexpr bool is_model_output_only = std::same_as<std::remove_cvref_t<t_type>, model_string_view> || is_model_output_view<std::remove_cvref_t<t_type>> || model_output_traits<std::remove_cvref_t<t_type>>::value;
 
 // Check the source before an implicit conversion can hide a temporary owner.
 // Requiring an implicit span conversion also avoids unchecked narrowing to a fixed extent.
@@ -179,14 +179,22 @@ template <typename target_type, std::floating_point input_type>
     }
 }
 
-// Specialized by the dynamic JSON codec for aggregate types with borrowable leaves.
-template <typename value_type>
-struct model_text_retention {};
-
-template <typename value_type>
-void retain_model_text(value_type& value) {
-    if constexpr (requires { model_text_retention<value_type>::own(value); }) {
-        model_text_retention<value_type>::own(value);
+template <typename target_type, typename input_type>
+[[nodiscard]] target_type checked_model_scalar(input_type input) {
+    if constexpr (std::same_as<target_type, bool>) {
+        static_assert(std::same_as<input_type, bool>, "bool fields require an exact bool value");
+        return input;
+    } else if constexpr (is_model_integer<target_type>) {
+        static_assert(is_model_integer<input_type>, "integer fields require a standard integer value");
+        return checked_model_integer<target_type>(input);
+    } else {
+        static_assert(std::floating_point<target_type>);
+        if constexpr (std::floating_point<input_type>) {
+            return checked_model_float<target_type>(input);
+        } else {
+            static_assert(is_model_integer<input_type>, "floating-point fields require a floating-point or standard integer value");
+            return static_cast<target_type>(input);
+        }
     }
 }
 
@@ -199,10 +207,7 @@ template <typename t_type>
         } else {
             return value;
         }
-    } else if constexpr (requires(value_type&& source) { std::move(source).take_owned(); }) {
-        return std::move(value).take_owned();
     } else {
-        retain_model_text(value);
         return std::move(value);
     }
 }
@@ -214,24 +219,13 @@ template <typename value_type, typename... argument_types>
         return clone_model_value(std::forward<argument_types>(arguments)...);
     } else if constexpr (sizeof...(argument_types) == 0 && std::default_initializable<value_type>) {
         return value_type();
-    } else if constexpr (sizeof...(argument_types) == 1 && is_model_integer<value_type>) {
-        static_assert((is_model_integer<argument_types> && ...), "integer model elements require a standard integer value");
-        return checked_model_integer<value_type>(std::forward<argument_types>(arguments)...);
-    } else if constexpr (sizeof...(argument_types) == 1 && is_model_floating<value_type>) {
-        if constexpr ((std::floating_point<std::remove_cvref_t<argument_types>> && ...)) {
-            return checked_model_float<value_type>(std::forward<argument_types>(arguments)...);
-        } else if constexpr ((is_model_integer<argument_types> && ...)) {
-            return (static_cast<value_type>(std::forward<argument_types>(arguments)), ...);
-        } else {
-            static_assert((is_model_integer<argument_types> && ...), "floating-point model elements require a floating-point or standard integer value");
-        }
-    } else if constexpr (sizeof...(argument_types) == 1 && std::same_as<value_type, bool>) {
-        static_assert(((std::same_as<std::remove_cvref_t<argument_types>, bool> ||
-                           std::same_as<std::remove_cvref_t<argument_types>, std::vector<bool>::reference> ||
-                           std::same_as<std::remove_cvref_t<argument_types>, std::vector<bool>::const_reference>) &&
-                          ...),
-            "bool model elements require a bool value");
-        return value_type(std::forward<argument_types>(arguments)...);
+    } else if constexpr (sizeof...(argument_types) == 1 && std::same_as<value_type, bool> &&
+        ((std::same_as<std::remove_cvref_t<argument_types>, std::vector<bool>::reference> ||
+             std::same_as<std::remove_cvref_t<argument_types>, std::vector<bool>::const_reference>) &&
+            ...)) {
+        return (static_cast<bool>(arguments), ...);
+    } else if constexpr (sizeof...(argument_types) == 1 && is_model_scalar<value_type>) {
+        return checked_model_scalar<value_type>(std::forward<argument_types>(arguments)...);
     } else {
         return value_type(std::forward<argument_types>(arguments)...);
     }
@@ -804,19 +798,14 @@ inline constexpr bool is_ruvia_uuid = std::is_same_v<std::remove_cvref_t<t_type>
 template <typename t_type>
 inline constexpr bool is_ruvia_decimal = std::is_same_v<std::remove_cvref_t<t_type>, decimal>;
 
-// Leaf types whose move-assignment cannot throw (excludes dynamic JSON types
-// that may retain borrowed text on replacement).
-template <typename t_type>
-inline constexpr bool nothrow_model_move_leaf = std::is_scalar_v<t_type> || is_model_text<t_type> || is_model_output_view<t_type> || std::same_as<t_type, model_bytes> ||
-    std::same_as<t_type, uuid> || std::same_as<t_type, decimal> || is_chrono_timestamp<t_type> || is_civil_date<t_type>;
-
 // Moving a leaf cannot move a containing model. Its address can still be
 // the source of an insertion back into its own container.
 template <typename t_type>
-inline constexpr bool model_move_leaf = nothrow_model_move_leaf<t_type>;
+inline constexpr bool nothrow_model_move_leaf = std::is_scalar_v<t_type> || is_model_text<t_type> || is_model_output_view<t_type> || std::same_as<t_type, model_bytes> ||
+    is_ruvia_json_value<t_type> || is_ruvia_json_object<t_type> || std::same_as<t_type, uuid> || std::same_as<t_type, decimal> || is_chrono_timestamp<t_type> || is_civil_date<t_type>;
 
-// These are independent: an output-only field can own its storage, and a
-// dynamic token can promote its backing text without changing its schema.
+// Output-only fields can own their storage. Dynamic tokens independently
+// affect the order in which indexed collection parsing charges its budget.
 enum class model_property { json_token,
     output_view,
     output_only };
@@ -833,7 +822,7 @@ inline constexpr bool contains_model_property = [] {
 }();
 
 template <typename value_type>
-inline constexpr bool contains_borrowable_json = contains_model_property<model_property::json_token, value_type>;
+inline constexpr bool contains_dynamic_json = contains_model_property<model_property::json_token, value_type>;
 
 template <typename value_type, typename arg_type>
 inline constexpr bool adopts_model_argument = std::same_as<value_type, arg_type>;
@@ -889,16 +878,6 @@ struct model_move_guard final {
             throw_model_move_source_owns_destination();
         }
     }
-
-    template <typename source_type, typename container_type>
-    static void prepare_replacement(source_type& source, const container_type& destination) {
-        reject_owned(source, std::addressof(destination));
-        if constexpr (requires { model_text_retention<source_type>::own(source); }) {
-            if (!destination.empty()) {
-                retain_model_text(source);
-            }
-        }
-    }
 };
 
 // Pass the borrow through emplace_back/make_unique, not the aliased element
@@ -918,18 +897,10 @@ template <typename value_type, typename container_type, typename source_type>
             (std::same_as<value_type, model_string> && std::same_as<source_type, std::string>) ||
             (std::same_as<value_type, model_bytes> && std::same_as<source_type, std::vector<std::byte>>)))
 [[nodiscard]] pending_element_move<value_type, source_type> prepare_model_element(container_type& container, source_type&& source) {
-    if constexpr (!model_move_leaf<value_type> && !model_move_leaf<source_type>) {
+    if constexpr (!nothrow_model_move_leaf<value_type> && !nothrow_model_move_leaf<source_type>) {
         const auto* destination = std::addressof(container);
         if (address_within_range(destination, std::addressof(source), sizeof(source_type)) || model_move_guard::owns(source, destination)) {
             throw_model_move_source_owns_destination();
-        }
-    }
-    if constexpr (contains_borrowable_json<value_type>) {
-        // A sibling may borrow inline text or a decoded key released by the move.
-        if (model_move_guard::owns(container, std::addressof(source))) {
-            retain_model_text(container);
-        } else {
-            retain_model_text(source);
         }
     }
     return {source};
@@ -938,13 +909,6 @@ template <typename value_type, typename container_type, typename source_type>
 template <typename value_type, typename container_type, typename... args_type>
 [[nodiscard]] value_type prepare_model_element(container_type&, args_type&&... args) {
     return make_model_value<value_type>(std::forward<args_type>(args)...);
-}
-
-template <typename sequence_type>
-void retain_model_prefix(sequence_type& values, std::size_t count) {
-    if constexpr (contains_borrowable_json<sequence_type>) {
-        model_text_retention<sequence_type>::own_prefix(values, count);
-    }
 }
 
 }  // namespace detail
