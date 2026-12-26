@@ -82,6 +82,14 @@ struct request_model_reader final {
     static constexpr bool json_input = std::same_as<model_type, std::remove_cvref_t<model_type>> && model_input_field<model_type>;
     static constexpr bool object_input = json_input && ruvia_model<model_type>;
 
+    template <validation_target target>
+        requires(!reads_request_body<target>)
+    [[nodiscard]] static tl::expected<model_type, request_bind_error> read_fields_sync(context_request request, const request_model_parse_options& options) {
+        validate_request_model_parse_options(options);
+        input<target> source(request);
+        return source.parse(options);
+    }
+
     template <validation_target target, typename result_type = model_type>
     [[nodiscard]] static auto read_scoped(context& c, capability_scope& scope, operation_options operation, const request_model_parse_options& options) {
         validate_request_model_parse_options(options);
@@ -124,6 +132,11 @@ private:
                 }
                 if constexpr (target == validation_target::input) {
                     type_ = body_->empty() ? validation_target::query : request_body_media_type(request_, target);
+                    if constexpr (std::same_as<result_type, std::optional<model_type>>) {
+                        if (!type_) {
+                            return std::nullopt;
+                        }
+                    }
                 }
                 if (!type_) {
                     return tl::unexpected(invalid_content_type_bind_error(target));
@@ -161,7 +174,12 @@ private:
     template <validation_target target, typename result_type>
     [[nodiscard]] static task<tl::expected<result_type, request_bind_error>> read(context& c, operation_options operation, request_model_parse_options options) {
         input<target> source(c.request());
-        if (source.type_) {
+        if constexpr (target == validation_target::input && std::same_as<result_type, std::optional<model_type>>) {
+            // If Content-Type is explicitly present and neither JSON nor form,
+            // only an empty decoded body can match query; a non-empty unmatched
+            // body stays cached on context for downstream readers.
+            source.body_ = co_await try_read_unscoped_request_body_text(c, std::move(operation));
+        } else if (source.type_) {
             source.body_ = co_await try_read_unscoped_request_body_text(c, std::move(operation));
         } else if constexpr (std::same_as<result_type, std::optional<model_type>>) {
             // A conditional miss must leave the body untouched for the next reader.
@@ -243,6 +261,31 @@ task<tl::expected<std::optional<t_type>, request_bind_error>> context::read_form
 template <detail::request_object_input t_type>
 task<tl::expected<std::optional<t_type>, request_bind_error>> context::read_body_model_if(operation_options operation, request_model_parse_options parse_options) & {
     return detail::request_model_reader<t_type>::template read_scoped<validation_target::body, std::optional<t_type>>(*this, operation_scope(), std::move(operation), parse_options);
+}
+
+template <detail::request_object_input t_type>
+task<tl::expected<std::optional<t_type>, request_bind_error>> context::read_input_if(operation_options operation, request_model_parse_options parse_options) & {
+    return detail::request_model_reader<t_type>::template read_scoped<validation_target::input, std::optional<t_type>>(*this, operation_scope(), std::move(operation), parse_options);
+}
+
+template <detail::request_object_input t_type>
+tl::expected<t_type, request_bind_error> context::read_query(request_model_parse_options parse_options) const {
+    return detail::request_model_reader<t_type>::template read_fields_sync<validation_target::query>(request(), parse_options);
+}
+
+template <detail::request_object_input t_type>
+tl::expected<t_type, request_bind_error> context::read_params(request_model_parse_options parse_options) const {
+    return detail::request_model_reader<t_type>::template read_fields_sync<validation_target::param>(request(), parse_options);
+}
+
+template <detail::request_object_input t_type>
+tl::expected<t_type, request_bind_error> context::read_headers(request_model_parse_options parse_options) const {
+    return detail::request_model_reader<t_type>::template read_fields_sync<validation_target::header>(request(), parse_options);
+}
+
+template <detail::request_object_input t_type>
+tl::expected<t_type, request_bind_error> context::read_cookies(request_model_parse_options parse_options) const {
+    return detail::request_model_reader<t_type>::template read_fields_sync<validation_target::cookie>(request(), parse_options);
 }
 
 }  // namespace ruvia

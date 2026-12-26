@@ -412,9 +412,12 @@ TEST(Ruvia, redis_search_mapping_and_predicate_compilation) {
     }());
     EXPECT_TRUE(owned_args.size() == 11U && owned_args[1] == "query-user:idx" && owned_args[2] == "((@__ruvia_tag_email:{x617c7b207d00} @age:[18 65]) (@age:[21 21]|@age:[42 42]))" && owned_args[4] == "2" && owned_args[5] == "3" && owned_args[7] == "__ruvia_sort_email" && owned_args[8] == "DESC");
 
-    for (const ruvia::redis_repository_config& bad : {ruvia::redis_repository_config{.indexes_ = {{.column_ = "missing"}}}, ruvia::redis_repository_config{.indexes_ = {{.column_ = "age", .kind_ = redis_index_kind::tag}}}, ruvia::redis_repository_config{.indexes_ = {{.column_ = "email"}, {.column_ = "email"}}}}) {
+    for (const ruvia::redis_repository_config& bad : {ruvia::redis_repository_config{.indexes_ = {{.column_ = "missing"}}}, ruvia::redis_repository_config{.indexes_ = {{.column_ = "email"}, {.column_ = "email"}}}}) {
         EXPECT_THROW((void)ruvia::redis_search_mapping::create<redis_query_user>(bad), std::invalid_argument);
     }
+    EXPECT_THROW((void)ruvia::redis_search_mapping::create<numeric_redis_entity>({.indexes_ = {{.column_ = "score", .kind_ = redis_index_kind::tag}}}), std::invalid_argument);
+    const auto int_tag_map = ruvia::redis_search_mapping::create<test_redis_unsigned_pk_user>({.indexes_ = {{.column_ = "id", .kind_ = redis_index_kind::tag}}});
+    EXPECT_EQ(args_of(int_tag_map.compile_find({.where_ = test_redis_unsigned_pk_user::column<"id">() == std::uint64_t{18446744073709551615ULL}}))[2], "@__ruvia_tag_id:{x3138343436373434303733373039353531363135}");
     EXPECT_THROW((void)tag_map.compile_find({.where_ = redis_query_user::column<"id">() == "id"}), std::invalid_argument);
     EXPECT_THROW((void)tag_map.compile_find({.where_ = redis_signed_pk_entity::column<"id">() == 1}), std::invalid_argument);
     EXPECT_THROW((void)tag_map.compile_find({.where_ = age == true}), std::invalid_argument);
@@ -634,7 +637,7 @@ TEST(Ruvia, redis_repository_live_projection_owns_order_and_checks_hidden_identi
         const auto projected = co_await [&] {
             std::string f = "name";
             const std::array<ruvia::borrowed_text, 2> proj{"score", f};
-            return repo.find_first({.where_ = redis_projection_row::column<"id">() == id, .select_ = proj});
+            return repo.find_first({.select_ = proj, .where_ = redis_projection_row::column<"id">() == id});
         }();
         constexpr std::array<std::string_view, 2> explicit_key{"score", "id"};
         constexpr std::array<std::string_view, 1> name_only{"name"};
@@ -715,7 +718,7 @@ TEST(Ruvia, redis_repository_live_tag_predicates_match_whole_binary_values) {
         }
         constexpr std::array<ruvia::borrowed_text, 2> proj{"id", "text"};
         for (std::size_t i = 0; i < values.size(); ++i) {
-            const auto [rows, cnt] = co_await search.find_and_count({.where_ = col == values[i], .select_ = proj});
+            const auto [rows, cnt] = co_await search.find_and_count({.select_ = proj, .where_ = col == values[i]});
             EXPECT_TRUE(cnt == 1U && rows.size() == 1U && rows[0].get<"id">() == static_cast<std::int64_t>(i) && rows[0].get<"text">().view() == values[i]) << i;
         }
         const std::array<std::string_view, 2> inc{values[0], values.back()};

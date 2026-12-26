@@ -482,7 +482,7 @@ TEST(Ruvia, json_builder_preserves_tokens_under_tight_extraction_budgets) {
     const auto object = ruvia::json_object_view::parse(wire, tight).value();
     const auto value = ruvia::json_value_view::parse(wire, tight).value();
     ASSERT_FALSE(object.get<ruvia::model_string>("text").take_value());
-    auto editable = ruvia::mutable_json::from_json(object);
+    auto editable = ruvia::mutable_json(object);
     EXPECT_EQ(ruvia::to_json(editable), wire);
     ASSERT_NE(editable.find("values"), nullptr);
     editable.find("values")->push_back(false);
@@ -506,7 +506,7 @@ TEST(Ruvia, json_merge_patch_preserves_untouched_subtrees_and_rejects_ambiguity)
     EXPECT_THROW((void)ruvia::json_merge_patch(target, ambiguous), std::runtime_error);
     EXPECT_THROW((void)ruvia::json_merge_patch(ambiguous, target), std::runtime_error);
 
-    auto editable = ruvia::mutable_json::from_json(target);
+    auto editable = ruvia::mutable_json(target);
     auto* nested = editable.find("unaffected");
     ASSERT_NE(nested, nullptr);
     EXPECT_EQ(nested->as_object().size(), 2U);
@@ -533,15 +533,16 @@ TEST(Ruvia, json_merge_patch_checks_replacement_and_combined_output_limits) {
 
 TEST(Ruvia, json_builder_embeds_padded_tokens_without_guessing_their_kind) {
     const auto object = ruvia::json_object_view::parse(" \n {\"id\":9007199254740993.0} \t").value();
-    const ruvia::mutable_json embedded(object);
-    EXPECT_TRUE(embedded.is_object());
+    ruvia::mutable_json embedded(object);
+    EXPECT_TRUE(embedded.is_object() && embedded.contains("id"));
+    embedded.set("label", ruvia::model_string("owned"));
     const auto extracted = embedded.to_json_object();
-    EXPECT_EQ(extracted.view(), R"({"id":9007199254740993.0})");
-    for (const auto& [wire, kind] : {std::pair{" \n {} ", ruvia::json_node_kind::object}, std::pair{"\r [1] ", ruvia::json_node_kind::array}, std::pair{"\t null ", ruvia::json_node_kind::null}, std::pair{"\n false ", ruvia::json_node_kind::boolean}, std::pair{" \t \"hi\" ", ruvia::json_node_kind::string}, std::pair{" \r 1e999 ", ruvia::json_node_kind::number}}) {
+    EXPECT_EQ(extracted.view(), R"({"id":9007199254740993.0,"label":"owned"})");
+    for (const auto& [wire, trimmed, kind] : {std::tuple{" \n {} ", "{}", ruvia::json_node_kind::object}, std::tuple{"\r [1] ", "[1]", ruvia::json_node_kind::array}, std::tuple{"\t null ", "null", ruvia::json_node_kind::null}, std::tuple{"\n false ", "false", ruvia::json_node_kind::boolean}, std::tuple{" \t \"hi\" ", "\"hi\"", ruvia::json_node_kind::string}, std::tuple{" \r 1e999 ", "1e999", ruvia::json_node_kind::number}}) {
         const ruvia::mutable_json token(ruvia::json_value_view::parse(wire).value());
         EXPECT_EQ(token.kind(), kind);
         std::string output = "prefix:";
         ruvia::append_json(output, token);
-        EXPECT_EQ(output, std::string("prefix:") + wire);
+        EXPECT_EQ(output, std::string("prefix:") + trimmed);
     }
 }

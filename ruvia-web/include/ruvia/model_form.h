@@ -32,7 +32,7 @@
 namespace ruvia::detail {
 
 template <typename t_type>
-inline constexpr bool is_form_scalar_or_text = is_ruvia_string<t_type> || is_model_scalar<t_type> || is_ruvia_enum<t_type> || is_ruvia_uuid<t_type> || is_ruvia_decimal<t_type> || is_chrono_timestamp<t_type> || is_civil_date<t_type>;
+inline constexpr bool is_form_scalar_or_text = is_ruvia_string<t_type> || is_model_scalar<t_type> || is_ruvia_bytes<t_type> || is_ruvia_enum<t_type> || is_ruvia_uuid<t_type> || is_ruvia_decimal<t_type> || is_chrono_timestamp<t_type> || is_civil_date<t_type>;
 
 template <typename t_type>
 inline constexpr bool is_form_field = is_form_scalar_or_text<t_type> || (is_ruvia_array<t_type> && [] {
@@ -159,7 +159,7 @@ enum class form_value_encoding : std::uint8_t {
 
 [[nodiscard]] std::optional<bool> parse_request_bool(std::string_view decoded) noexcept;
 
-template <typename field_type>
+template <typename field_type, bytes_encoding bin_encoding = bytes_encoding::base64>
     requires is_form_scalar_or_text<field_type>
 [[nodiscard]] std::optional<field_type> parse_form_value(std::string_view input, form_value_encoding encoding, form_parse_budget& budget) {
     if constexpr (is_ruvia_string<field_type>) {
@@ -183,6 +183,11 @@ template <typename field_type>
             return field_type(std::move(buffer.overflow_));
         }
         return field_type(input);
+    } else if constexpr (is_ruvia_bytes<field_type>) {
+        if (!budget.consume_bytes(sizeof(std::vector<std::byte>) + input.size())) {
+            return std::nullopt;
+        }
+        return decode_model_binary(input, bin_encoding);
     } else if constexpr (std::same_as<field_type, bool>) {
         return parse_request_bool(input);
     } else if constexpr (is_model_integer<field_type>) {
@@ -212,14 +217,18 @@ public:
     // Both the public parser and the request readers validate options at entry.
     template <typename input_type>
     [[nodiscard]] static tl::expected<model_type, model_parse_error> parse(input_type input, model_parse_options options) {
-        if (options.max_representation_bytes_ >= sizeof(model_type)) {
+        bool exhausted = options.max_representation_bytes_ < sizeof(model_type);
+        if (!exhausted) {
             options.max_representation_bytes_ -= sizeof(model_type);
             form_model_parser parser(options);
             if (parser.read(input)) {
                 return parser.finish();
             }
+            exhausted = parser.budget_.exhausted();
         }
-        constexpr std::string_view message = std::same_as<input_type, std::string_view> ? "invalid form body" : "request field quota exceeded";
+        const std::string_view message = std::same_as<input_type, std::string_view>
+            ? (exhausted ? std::string_view("form body quota exceeded") : std::string_view("invalid form body"))
+            : (exhausted ? std::string_view("request field quota exceeded") : std::string_view("invalid request fields"));
         return tl::unexpected(model_parse_error(model_parse_error::code_type::invalid_format, message));
     }
 
@@ -321,7 +330,7 @@ private:
                 issues_.push_back(path.make_issue("duplicate", "is duplicated"));
                 return true;
             }
-            auto parsed = parse_form_value<value_type>((*scalars)[0], form_value_encoding::decoded, budget_);
+            auto parsed = parse_form_value<value_type, bin_encoding>((*scalars)[0], form_value_encoding::decoded, budget_);
             if (budget_.exhausted()) {
                 return false;
             }
@@ -330,26 +339,6 @@ private:
                 return true;
             }
             out.emplace(std::move(*parsed));
-            return true;
-        } else if constexpr (is_ruvia_bytes<value_type>) {
-            const auto* scalars = node.as_scalars();
-            if (!scalars || scalars->empty()) {
-                issues_.push_back(path.make_issue("invalid_type", expected_type_name<value_type, bin_encoding>()));
-                return true;
-            }
-            if (scalars->size() > 1) {
-                issues_.push_back(path.make_issue("duplicate", "is duplicated"));
-                return true;
-            }
-            if (!budget_.consume_bytes(sizeof(std::vector<std::byte>) + (*scalars)[0].size())) {
-                return false;
-            }
-            auto decoded = decode_model_binary((*scalars)[0], bin_encoding);
-            if (!decoded) {
-                issues_.push_back(path.make_issue("invalid_type", expected_type_name<value_type, bin_encoding>()));
-                return true;
-            }
-            out.emplace(std::move(*decoded));
             return true;
         } else if constexpr (is_ruvia_array<value_type> || is_ruvia_boxed_array<value_type>) {
             using elem_type = typename value_type::value_type;
@@ -555,7 +544,7 @@ private:
                 return true;
             }
             const std::size_t elem_index = slot.has_value() ? slot.value()->size() : 0;
-            auto parsed_elem = parse_form_value<elem_type>(field_value, encoding, budget_);
+            auto parsed_elem = parse_form_value<elem_type, slot_type::binary_encoding>(field_value, encoding, budget_);
             if (budget_.exhausted()) {
                 return false;
             }
@@ -567,12 +556,12 @@ private:
             const model_path root;
             const model_path field_p(root, slot.wire_name());
             const model_path item_p(field_p, elem_index);
-            issues_.push_back(item_p.make_issue("invalid_type", expected_type_name<elem_type>()));
+            issues_.push_back(item_p.make_issue("invalid_type", expected_type_name<elem_type, slot_type::binary_encoding>()));
         } else {
             const bool duplicate = slot.is_present();
             if constexpr (is_form_scalar_or_text<value_type>) {
                 if (!duplicate) {
-                    auto parsed_value = parse_form_value<value_type>(field_value, encoding, budget_);
+                    auto parsed_value = parse_form_value<value_type, slot_type::binary_encoding>(field_value, encoding, budget_);
                     if (budget_.exhausted()) {
                         return false;
                     }
@@ -648,7 +637,124 @@ private:
 
 }  // namespace ruvia::detail
 
+namespace ruvia::detail {
+
+template <typename t_type>
+inline constexpr bool is_form_output_scalar = is_model_text<t_type> || is_model_scalar<t_type> || is_ruvia_bytes<t_type> || is_ruvia_enum<t_type> || is_ruvia_uuid<t_type> || is_ruvia_decimal<t_type> || is_chrono_timestamp<t_type> || is_civil_date<t_type>;
+
+template <typename t_type>
+inline constexpr bool is_form_output_field = is_form_output_scalar<t_type> || (is_model_sequence<t_type> && [] {
+    if constexpr (is_model_sequence<t_type>) {
+        return is_form_output_scalar<typename std::remove_cvref_t<t_type>::value_type>;
+    }
+    return false;
+}());
+
+template <typename... descriptor_types>
+[[nodiscard]] consteval bool all_schema_fields_form_serializable(model_schema<descriptor_types...>) noexcept {
+    return (is_form_output_field<typename descriptor_types::value_type> && ...);
+}
+
+template <typename model_type>
+inline constexpr bool is_form_serializable_model = ruvia_model<model_type> && all_schema_fields_form_serializable(model_access::schema<std::remove_cvref_t<model_type>>());
+
+inline void append_url_encoded_form_pair(std::string& out, std::string_view key, std::string_view value, std::string& scratch) {
+    if (!out.empty()) {
+        out.push_back('&');
+    }
+    out.append(percent_encode_url_component(key, scratch, {.space_as_plus_ = true}));
+    out.push_back('=');
+    out.append(percent_encode_url_component(value, scratch, {.space_as_plus_ = true}));
+}
+
+template <typename field_type, bytes_encoding bin_encoding>
+void append_form_scalar_pair(std::string& out, std::string_view key, const field_type& value, std::string& encode_scratch, std::string& value_scratch) {
+    if constexpr (is_model_text<field_type>) {
+        append_url_encoded_form_pair(out, key, value.view(), encode_scratch);
+    } else if constexpr (std::same_as<field_type, bool>) {
+        append_url_encoded_form_pair(out, key, value ? std::string_view("true") : std::string_view("false"), encode_scratch);
+    } else if constexpr (is_model_integer<field_type>) {
+        std::array<char, max_decimal_size> buffer{};
+        append_url_encoded_form_pair(out, key, format_decimal(buffer, value), encode_scratch);
+    } else if constexpr (is_model_floating<field_type>) {
+        if (!std::isfinite(value)) {
+            throw std::invalid_argument("form floating-point field must be finite");
+        }
+        std::array<char, 64> buffer{};
+        const auto [end, ec] = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value);
+        if (ec != std::errc{}) {
+            throw std::runtime_error("failed to format floating-point form field");
+        }
+        append_url_encoded_form_pair(out, key, std::string_view(buffer.data(), static_cast<std::size_t>(end - buffer.data())), encode_scratch);
+    } else if constexpr (is_ruvia_bytes<field_type>) {
+        value_scratch.clear();
+        append_model_binary(value_scratch, value.view(), bin_encoding);
+        append_url_encoded_form_pair(out, key, value_scratch, encode_scratch);
+    } else if constexpr (is_ruvia_enum<field_type>) {
+        append_url_encoded_form_pair(out, key, require_enum_name(value), encode_scratch);
+    } else if constexpr (is_ruvia_uuid<field_type>) {
+        std::array<char, uuid::text_size> buffer{};
+        append_url_encoded_form_pair(out, key, value.format_to(buffer), encode_scratch);
+    } else if constexpr (is_ruvia_decimal<field_type>) {
+        std::array<char, decimal::max_text_size> buffer{};
+        append_url_encoded_form_pair(out, key, value.format_to(buffer), encode_scratch);
+    } else if constexpr (is_chrono_timestamp<field_type>) {
+        std::array<char, rfc3339_utc_max_size> buffer{};
+        append_url_encoded_form_pair(out, key, format_model_timestamp(value, buffer), encode_scratch);
+    } else if constexpr (is_civil_date<field_type>) {
+        std::array<char, civil_date_wire_size> buffer{};
+        format_model_civil_date(value, buffer);
+        append_url_encoded_form_pair(out, key, std::string_view(buffer.data(), buffer.size()), encode_scratch);
+    }
+}
+
+}  // namespace ruvia::detail
+
 namespace ruvia {
+
+template <ruvia_model t_type>
+    requires detail::is_form_serializable_model<t_type>
+inline void append_form(std::string& output, const t_type& value) {
+    std::string encode_scratch;
+    std::string value_scratch;
+    visit_model_fields(value, [&](const auto&, const auto& slot) {
+        using slot_type = std::remove_cvref_t<decltype(slot)>;
+        using field_type = typename slot_type::value_type;
+        const auto& field_value = slot.value();
+        if constexpr (slot_type::required) {
+            if (!field_value && !(slot_type::nullable && slot.is_null())) {
+                throw std::logic_error("cannot serialize unset required model field");
+            }
+        }
+        if (!field_value || (slot.omit_empty() && detail::is_empty_value(*field_value))) {
+            return;
+        }
+        if constexpr (detail::is_model_sequence<field_type>) {
+            using elem_type = typename field_type::value_type;
+            for (const auto& elem : *field_value) {
+                detail::append_form_scalar_pair<elem_type, slot_type::binary_encoding>(output, slot.wire_name(), elem, encode_scratch, value_scratch);
+            }
+        } else {
+            detail::append_form_scalar_pair<field_type, slot_type::binary_encoding>(output, slot.wire_name(), *field_value, encode_scratch, value_scratch);
+        }
+    });
+}
+
+template <ruvia_model t_type>
+    requires detail::is_form_serializable_model<t_type>
+[[nodiscard]] inline std::string to_form(const t_type& value) {
+    std::string out;
+    append_form(out, value);
+    return out;
+}
+
+template <typename t_type>
+    requires detail::is_form_serializable_model<t_type>
+struct form_model_codec<t_type> final {
+    [[nodiscard]] static std::string serialize(const t_type& value) {
+        return to_form(value);
+    }
+};
 
 template <ruvia_model t_type>
     requires model_input_field<t_type>

@@ -416,13 +416,16 @@ public:
         requires(!std::is_void_v<t_type>)
     {
         rethrow_if_not_completed();
-        return std::move(std::get<0>(payload_.outcome_));
+        auto extracted = std::move(std::get<0>(payload_.outcome_));
+        payload_.outcome_.template emplace<2>(blocking_status::moved_from);
+        return extracted;
     }
 
     void take_value() &&
         requires std::is_void_v<t_type>
     {
         rethrow_if_not_completed();
+        payload_.outcome_.template emplace<2>(blocking_status::moved_from);
     }
 
     // The callable completed with this value.

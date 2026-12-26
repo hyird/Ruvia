@@ -181,16 +181,16 @@ public:
     // Views borrow connection-owned storage and remain valid for every context
     // created while that connection is dispatched. `connection_id` is the
     // worker's connection_info::connection_id() for the connection, zero without one.
-    [[nodiscard]] connection_context_services with_plain_transport(std::uint64_t connection_id, std::string_view remote_address, std::uint16_t remote_port) const noexcept {
+    [[nodiscard]] connection_context_services with_plain_transport(std::uint64_t connection_id, std::string_view remote_address, std::uint16_t remote_port, http_scheme scheme = http_scheme::http) const noexcept {
         auto copy = *this;
-        copy.info_ = connection_info::plain(transport_endpoints(connection_id, remote_address, remote_port), remote_address);
+        copy.info_ = connection_info::plain(transport_endpoints(connection_id, remote_address, remote_port), remote_address, scheme);
         copy.peer_trusted_ = trusts_peer(copy.info_.remote().address());
         copy.served_certificate_ = nullptr;
         return copy;
     }
 
     template <typename traits_type, typename allocator_type>
-    connection_context_services with_plain_transport(std::uint64_t, std::basic_string<char, traits_type, allocator_type>&&, std::uint16_t) const = delete;
+    connection_context_services with_plain_transport(std::uint64_t, std::basic_string<char, traits_type, allocator_type>&&, std::uint16_t, http_scheme = http_scheme::http) const = delete;
 
     // The transport's views borrow the connection's SSL, which outlives it.
     [[nodiscard]] connection_context_services with_tls_transport(std::uint64_t connection_id, std::string_view remote_address, std::uint16_t remote_port, const tls_connection_transport& transport, tls_served_certificate& served_certificate) const noexcept {

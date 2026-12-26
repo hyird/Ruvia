@@ -76,20 +76,22 @@ task<dispatch_response> context::dispatch(dispatch_options options) & {
     if (runtime_services().dispatch_depth() >= 8) {
         throw std::logic_error("subrequest nesting limit exceeded");
     }
-    if (!is_valid_http_method_token(options.method_) || classify_http_method(options.method_) == http_known_method::connect || !is_valid_http_origin_form_target(options.target_, runtime_services().worker_policy().request_target_policy_)) {
+    const auto method_view = options.method_.view();
+    const auto target_view = options.target_.view();
+    if (!is_valid_http_method_token(method_view) || classify_http_method(method_view) == http_known_method::connect || !is_valid_http_origin_form_target(target_view, runtime_services().worker_policy().request_target_policy_)) {
         throw std::invalid_argument("dispatch requires a valid method and origin-form target");
     }
     if (options.body_.size() > runtime_services().worker_policy().max_decoded_body_bytes_) {
         throw std::invalid_argument("subrequest body exceeds the configured limit");
     }
-    if (options.method_.size() > max_subrequest_header_bytes || options.target_.size() > max_subrequest_header_bytes - options.method_.size()) {
+    if (method_view.size() > max_subrequest_header_bytes || target_view.size() > max_subrequest_header_bytes - method_view.size()) {
         throw std::invalid_argument("subrequest headers exceed the configured limit");
     }
     // Freeze all borrowed slices before moving the body they may refer to.
-    const auto field_limit = max_subrequest_header_bytes - options.method_.size() - options.target_.size();
+    const auto field_limit = max_subrequest_header_bytes - method_view.size() - target_view.size();
     auto headers = detail::http_field_snapshot::subrequest(options.headers_.view(), field_limit);
-    std::string method(options.method_);
-    std::string target(options.target_);
+    std::string method(method_view);
+    std::string target(target_view);
     return operation_scope().attach(dispatch_task(std::move(method), std::move(target), std::move(options.body_), std::move(headers), std::move(options.stop_token_)));
 }
 

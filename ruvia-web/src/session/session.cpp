@@ -73,7 +73,10 @@ public:
     void regenerate();
 
     [[nodiscard]] std::string_view id() const& noexcept {
-        return change_ == change::clear ? std::string_view{} : loaded_id_;
+        if (change_ == change::clear) {
+            return {};
+        }
+        return !pending_id_.empty() ? std::string_view(pending_id_) : loaded_id_;
     }
     [[nodiscard]] std::optional<std::string_view> get_entry(std::string_view key) const&;
     [[nodiscard]] std::size_t entry_count() const;
@@ -119,6 +122,7 @@ private:
     void require_mutable() const;
     void ensure_entries_parsed() const;
     void clear_payload() noexcept;
+    void prepare_write_identity();
 
     const session_cookie_policy& policy_;
     session_store_resolver resolve_store_;
@@ -126,8 +130,10 @@ private:
     phase_type phase_{phase_type::active};
     std::exception_ptr failure_;
     // Borrows the request cookie for the duration of run_session. Only a
-    // successful load grants authority to rotate or destroy this ID.
+    // successful load grants authority to update, rotate or destroy this ID.
     std::string_view loaded_id_;
+    std::string pending_id_;
+    bool rotate_requested_{false};
     change change_{change::none};
     std::string raw_;
     mutable payload_form form_{payload_form::raw};
@@ -267,8 +273,24 @@ void context_session_state::clear_payload() noexcept {
     std::vector<entry>().swap(entries_);
     std::string().swap(raw_);
     std::string().swap(serialized_);
+    pending_id_.clear();
+    rotate_requested_ = false;
     form_ = payload_form::raw;
     change_ = change::clear;
+}
+
+void context_session_state::prepare_write_identity() {
+    if (loaded_id_.empty()) {
+        if (pending_id_.empty()) {
+            pending_id_ = session_cookie_policy::generate_id();
+        }
+    } else if (change_ == change::clear || rotate_requested_) {
+        rotate_requested_ = true;
+        if (pending_id_.empty()) {
+            pending_id_ = session_cookie_policy::generate_id();
+        }
+    }
+    change_ = change::write;
 }
 
 template <typename text_type>
@@ -283,7 +305,7 @@ void context_session_state::set(text_type&& payload) {
     entries_.clear();
     serialized_.clear();
     form_ = payload_form::raw;
-    change_ = change::write;
+    prepare_write_identity();
 }
 
 template <typename text_type>
@@ -313,8 +335,8 @@ void context_session_state::set_entry(std::string_view key, text_type&& value) {
         it->owned_->value_.assign(std::forward<text_type>(value));
         it->value_ = it->owned_->value_;
     }
-    // Even an equal-value write rotates the ID and requests map serialization.
-    change_ = change::write;
+    // Even an equal-value write refreshes the session and requests serialization.
+    prepare_write_identity();
     form_ = payload_form::dirty;
 }
 
@@ -332,7 +354,7 @@ bool context_session_state::remove_entry(std::string_view key) {
         clear_payload();
     } else {
         entries_.erase(it);
-        change_ = change::write;
+        prepare_write_identity();
         form_ = payload_form::dirty;
     }
     return true;
@@ -345,9 +367,21 @@ void context_session_state::clear() {
 
 void context_session_state::regenerate() {
     require_mutable();
-    if (change_ == change::none && !loaded_id_.empty()) {
-        change_ = raw_.empty() ? change::clear : change::write;
+    if (loaded_id_.empty()) {
+        if (change_ == change::write) {
+            pending_id_ = session_cookie_policy::generate_id();
+        }
+        return;
     }
+    if (change_ == change::clear || is_empty()) {
+        pending_id_.clear();
+        rotate_requested_ = false;
+        change_ = change::clear;
+        return;
+    }
+    pending_id_ = session_cookie_policy::generate_id();
+    rotate_requested_ = true;
+    change_ = change::write;
 }
 
 std::optional<std::string_view> context_session_state::get_entry(std::string_view key) const& {
@@ -586,7 +620,7 @@ const session_config& validate_cookie_config(const session_config& source_value)
     return factory();
 }
 
-[[nodiscard]] task<void> run_session_coro(const session_cookie_policy& policy, session_store_resolver resolve_store, context& c, next& next_value) {
+[[nodiscard]] task<void> run_session_coro(session_cookie_policy policy, session_store_resolver resolve_store, context& c, next& next_value) {
     detail::context_session_state state_value(policy, std::move(resolve_store));
     const detail::session_access::binding_guard binding(c, state_value);
     // A repeated session cookie is treated as absent: loading either occurrence
@@ -701,14 +735,24 @@ task<void> detail::session_access::commit(context& context_value, context_sessio
             }
         } else {
             const auto& payload = state_value.payload();
-            auto new_id = session_cookie_policy::generate_id();
-            {
+            auto& store = state_value.store(context_value);
+            std::optional<task<bool>> operation;
+            if (loaded_id.empty()) {
+                auto new_id = !state_value.pending_id_.empty() ? std::move(state_value.pending_id_) : session_cookie_policy::generate_id();
                 const auto cookie = policy.format_cookie_value(new_id);
                 staged.set_cookie(set_cookie_plan(cookie_name, cookie, policy.cookie_attributes(scheme)));
+                operation.emplace(store.save(std::move(new_id), payload, policy.ttl(), store_options));
+            } else if (state_value.rotate_requested_) {
+                auto new_id = !state_value.pending_id_.empty() ? std::move(state_value.pending_id_) : session_cookie_policy::generate_id();
+                const auto cookie = policy.format_cookie_value(new_id);
+                staged.set_cookie(set_cookie_plan(cookie_name, cookie, policy.cookie_attributes(scheme)));
+                operation.emplace(store.rotate(std::string(loaded_id), std::move(new_id), payload, policy.ttl(), store_options));
+            } else {
+                const auto cookie = policy.format_cookie_value(loaded_id);
+                staged.set_cookie(set_cookie_plan(cookie_name, cookie, policy.cookie_attributes(scheme)));
+                operation.emplace(store.update(std::string(loaded_id), payload, policy.ttl(), store_options));
             }
-            auto& store = state_value.store(context_value);
-            auto operation = loaded_id.empty() ? store.save(std::move(new_id), payload, policy.ttl(), store_options) : store.rotate(std::string(loaded_id), std::move(new_id), payload, policy.ttl(), store_options);
-            if (!(co_await std::move(operation))) {
+            if (!(co_await std::move(*operation))) {
                 const http_protocol_error conflict(http_status::conflict, static_text{"session_conflict"}, "session expired or was revoked; retry with a new session");
                 if (target == commit_target::stream_or_upgrade_head) {
                     // Let the head transaction render the failure before sending bytes.
@@ -728,15 +772,15 @@ task<void> detail::session_access::commit(context& context_value, context_sessio
     co_return;
 }
 
-task<void> run_session(const session_cookie_policy& policy, session_store_resolver resolve_store, context& c, next& next_value) {
+task<void> run_session(session_cookie_policy policy, session_store_resolver resolve_store, context& c, next& next_value) {
     if (!resolve_store) {
         throw std::invalid_argument("session store resolver must not be null");
     }
-    return detail::context_access::capability_scope(c).attach(run_session_coro(policy, std::move(resolve_store), c, next_value));
+    return detail::context_access::capability_scope(c).attach(run_session_coro(std::move(policy), std::move(resolve_store), c, next_value));
 }
 
-task<void> run_session(const session_cookie_policy& policy, session_store& store, context& c, next& next_value) {
-    return run_session(policy, session_store_resolver([&store](context&) noexcept -> session_store& {
+task<void> run_session(session_cookie_policy policy, session_store& store, context& c, next& next_value) {
+    return run_session(std::move(policy), session_store_resolver([&store](context&) noexcept -> session_store& {
         return store;
     }),
         c, next_value);
@@ -753,7 +797,7 @@ session_middleware::session_middleware(std::shared_ptr<session_store> store, con
 session_middleware::session_middleware(const session_store_factory& store_factory, const session_config& config) :
     session_middleware(invoke_session_store_factory(store_factory), config) {}
 
-task<void> session_middleware::invoke(context& c, next& next_value) {
+task<void> session_middleware::invoke(context& c, next& next_value) const {
     return run_session(cookie_policy_, *store_, c, next_value);
 }
 

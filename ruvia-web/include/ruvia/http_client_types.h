@@ -404,6 +404,8 @@ struct http_client_config final {
 };
 
 class application;
+class http_client;
+class router;
 class test_app;
 class worker_capability_catalog;
 
@@ -427,8 +429,30 @@ private:
     std::optional<http_client_config> config_;
 };
 
+// Immediate host installer for `host.install(bind_http_client(alias, client))`.
+class borrowed_http_client_installer final {
+public:
+    void operator()(router& target) &&;
+    void operator()(test_app& target) &&;
+    void operator&() const = delete;
+
+private:
+    friend borrowed_http_client_installer bind_http_client(borrowed_text alias, const http_client& client) noexcept;
+
+    borrowed_http_client_installer(borrowed_text alias, const http_client& client) noexcept :
+        alias_(alias),
+        client_(&client) {}
+
+    borrowed_text alias_;
+    const http_client* client_;
+};
+
 [[nodiscard]] http_client_installer use_http_client(http_client_config config);
 [[nodiscard]] http_client_installer clear_http_clients() noexcept;
+[[nodiscard]] inline borrowed_http_client_installer bind_http_client(borrowed_text alias, const http_client& client RUVIA_LIFETIMEBOUND) noexcept {
+    return borrowed_http_client_installer(alias, client);
+}
+borrowed_http_client_installer bind_http_client(borrowed_text, const http_client&&) = delete;
 
 // Protocol and connection-pool failures of the HTTP client. An operation's
 // timeout or cancellation is not among them: the client reports it as

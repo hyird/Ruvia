@@ -227,7 +227,7 @@ http1_client_response_parser exchange_parser(const ruvia::http_origin_view& orig
 }
 
 http1_client_response_parse_result parse_wire(std::string_view method, std::string_view wire, http1_close_policy close_policy, std::span<const ruvia::http_header_view> request_headers) {
-    const auto origin = ruvia::http_origin_view::https({.host_ = "example.test"});
+    const auto origin = ruvia::http_origin_view(ruvia::http_scheme::https, {.host_ = "example.test"});
     const http1_client_request_wire_policy policy{.close_policy_ = close_policy};
     if (method == "CONNECT") {
         std::array<char, 2048> request_head;

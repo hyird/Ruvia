@@ -75,12 +75,15 @@ void validate_error_response_options(const response_options& extra) {
         if (!owned_info.accepted_codings().empty() && !outcome.response_.header("Accept-Encoding")) {
             outcome.response_.header("Accept-Encoding", owned_info.accepted_codings());
         }
+        if (outcome.response_.status() == http_status::method_not_allowed && owned_info.has_allowed_methods() && !outcome.response_.header("Allow")) {
+            outcome.response_.allow_methods(owned_info.allowed_methods(), owned_info.extension_methods());
+        }
     }
     co_return outcome;
 }
 
-[[nodiscard]] task<http_response> make_error_response_owned(context& context_value, http_error_value owned_info) {
-    auto outcome = co_await make_error_response_outcome_owned(context_value, std::move(owned_info));
+[[nodiscard]] task<http_response> make_error_response_owned(context& context_value, http_error_value owned_info, http_response_headers extra_headers = {}) {
+    auto outcome = co_await make_error_response_outcome_owned(context_value, std::move(owned_info), std::move(extra_headers));
     co_return std::move(outcome.response_);
 }
 
@@ -371,6 +374,18 @@ http_response request_exchange<host_type>::error_response(http_status_code statu
 }
 
 template <typename host_type>
+task<http_response> request_exchange<host_type>::invoke_error(http_error_view info, response_options extra) & {
+    auto& context_value = exchange();
+    validate_error_response_options(extra);
+    return static_cast<host_type&>(*this).operation_scope().attach(make_error_response_owned(context_value, info.to_owned(), detail::make_response(extra).take_headers()));
+}
+
+template <typename host_type>
+task<http_response> request_exchange<host_type>::invoke_error(http_status_code status, response_options extra) & {
+    return invoke_error(http_error_view{.status_ = status}, extra);
+}
+
+template <typename host_type>
 task<void> request_exchange<host_type>::respond_error(http_error_view info, response_options extra) & {
     auto& context_value = exchange();
     validate_error_response_options(extra);
@@ -448,12 +463,12 @@ namespace {
 void write_cookie(http_response& response, const set_cookie_options& options) {
     const auto name = options.name_.view();
     const auto value = options.value_.view();
-    const auto secret = options.secret_.view();
-    if (secret.empty()) {
+    if (!options.secret_.has_value()) {
         const set_cookie_plan plan(name, value, options.attributes_);
         response.set_cookie(plan);
         return;
     }
+    const auto secret = options.secret_->view();
     const auto prefix = options.attributes_.prefix_ ? std::string_view(ruvia::http_cookie_prefix_text(*options.attributes_.prefix_)) : std::string_view{};
     const detail::inline_text_concat<128> wire_name({prefix, name});
     std::array<char, cookie_signature_size> signature;

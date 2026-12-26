@@ -338,16 +338,17 @@ TEST(Ruvia, db_query_result_cache_memory_fences_delayed_writes_and_keeps_generat
     using namespace ruvia;
     test::run_on_loop([](const event_loop_ref&) -> task<void> {
         const auto store = make_memory_query_cache_store({.capacity_ = 1});
-        const std::string_view keys[]{"table:a", "table:b"};
-        const db_cache_generation_expectation original[]{{keys[0], 0}, {keys[1], 0}};
+        const std::string_view key_views[]{"table:a", "table:b"};
+        const std::vector<std::string> keys{"table:a", "table:b"};
+        const std::vector<db_cache_generation_expectation> original{{keys[0], 0}, {keys[1], 0}};
         auto stale = store->compare_and_set("page", "stale", cache_lifetime, original);
-        co_await store->advance_generations(std::span(keys).last(1));
+        co_await store->advance_generations({keys[1]});
         co_await store->clear_prefix("");
         EXPECT_FALSE(co_await std::move(stale));
-        const auto missed = store->get_shared("page", keys).value();
+        const auto missed = store->get_shared("page", key_views).value();
         EXPECT_FALSE(missed.value_);
         EXPECT_EQ(missed.generations_, (std::vector<std::uint64_t>{0, 1}));
-        const db_cache_generation_expectation current[]{{keys[0], 0}, {keys[1], 1}};
+        const std::vector<db_cache_generation_expectation> current{{keys[0], 0}, {keys[1], 1}};
         EXPECT_TRUE(co_await store->compare_and_set("page", "fresh", cache_lifetime, current));
         EXPECT_FALSE(co_await store->compare_and_set("page", "stale", cache_lifetime, original));
         const auto fresh = co_await store->get("page", keys);
@@ -370,11 +371,9 @@ TEST(Ruvia, db_query_result_cache_memory_cold_snapshot_owns_inputs_and_observes_
         auto store = make_memory_query_cache_store();
         auto pending = [&] {
             const std::string name = "records", key = "page";
-            const std::string_view keys[]{name, "missing", name};
-            return store->get(key, keys);
+            return store->get(key, {name, "missing", name});
         }();
-        const std::string_view keys[]{"records"};
-        co_await store->advance_generations(keys);
+        co_await store->advance_generations({"records"});
         EXPECT_TRUE(co_await store->set("page", "latest", cache_lifetime));
         const auto held = store->get_shared("page").value().value_;
         store.reset();
@@ -387,15 +386,16 @@ TEST(Ruvia, db_query_result_cache_memory_cold_snapshot_owns_inputs_and_observes_
 TEST(Ruvia, db_query_result_cache_memory_cross_worker_atomic_snapshots) {
     using namespace ruvia;
     const auto store = make_memory_query_cache_store();
-    const std::string_view keys[]{"first", "second"};
+    const std::string_view key_views[]{"first", "second"};
+    const std::vector<std::string> keys{"first", "second"};
     std::barrier<> start(2);
-    const auto writer = [&start, &store, &keys] {
+    const auto writer = [&start, &store, &keys, &key_views] {
         start.arrive_and_wait();
         bool consistent = true;
-        test::run_on_loop([&store, &keys, &consistent](const event_loop_ref&) -> task<void> {
+        test::run_on_loop([&store, &keys, &key_views, &consistent](const event_loop_ref&) -> task<void> {
             for (std::size_t index = 0; index < 64; ++index) {
                 co_await store->advance_generations(keys);
-                const auto snapshot = store->get_shared(std::nullopt, keys).value();
+                const auto snapshot = store->get_shared(std::nullopt, key_views).value();
                 if (snapshot.generations_.at(0) != snapshot.generations_.at(1)) {
                     consistent = false;
                 }
@@ -406,7 +406,7 @@ TEST(Ruvia, db_query_result_cache_memory_cross_worker_atomic_snapshots) {
     auto concurrent = std::async(std::launch::async, writer);
     EXPECT_TRUE(writer());
     EXPECT_TRUE(concurrent.get());
-    EXPECT_EQ(store->get_shared(std::nullopt, keys).value().generations_, (std::vector<std::uint64_t>{128, 128}));
+    EXPECT_EQ(store->get_shared(std::nullopt, key_views).value().generations_, (std::vector<std::uint64_t>{128, 128}));
 }
 
 #if defined(RUVIA_ENABLE_POSTGRESQL) && defined(RUVIA_ENABLE_REDIS)
@@ -438,12 +438,12 @@ TEST(Ruvia, db_query_result_cache_redis_store_faults_fencing_and_affinity) {
             EXPECT_FALSE(db.executor().query_result_cache().table_generation("records"));
             constexpr std::string_view pfx = R"(tenant?[*]\:)";
             const std::string m = std::string(pfx) + "item";
-            constexpr std::string_view u = R"(tenantA[*]\:item)";
+            const std::string u = R"(tenantA[*]\:item)";
             EXPECT_TRUE(co_await store->set(m, "m", cache_lifetime, {}) && co_await store->set(u, "u", cache_lifetime, {}));
-            co_await store->clear_prefix(pfx, {});
+            co_await store->clear_prefix(std::string(pfx), {});
             EXPECT_FALSE(store->get_shared(u));
-            const std::string_view counters[]{"records", "other"};
-            co_await store->advance_generations(std::span(counters).first(1));
+            const std::vector<std::string> counters{"records", "other"};
+            co_await store->advance_generations({"records"});
             const auto miss = co_await store->get(m, counters);
             const auto hit = co_await store->get(u, counters);
             EXPECT_FALSE(miss.value_);
@@ -457,8 +457,8 @@ TEST(Ruvia, db_query_result_cache_redis_store_faults_fencing_and_affinity) {
         peer_type dp(peer_type::protocol::postgresql, false);
         run_with_redis_cache(rp, dp.config(), [&](db_client&, redis_executor& r) -> task<void> {
             const auto store = make_redis_query_cache_store(r);
-            const std::string_view keys[]{"generation"};
-            const db_cache_generation_expectation exp[]{{keys[0], 0}};
+            const std::vector<std::string> keys{"generation"};
+            const std::vector<db_cache_generation_expectation> exp{{keys[0], 0}};
             try {
                 co_await store->advance_generations(keys);
                 ADD_FAILURE();

@@ -162,6 +162,10 @@ public:
         address_(address),
         port_(port) {}
 
+    // "<ipv4>:<port>" or "[<ipv6>]:<port>" (including optional numeric "%zone").
+    [[nodiscard]] static std::optional<ip_endpoint> try_parse(std::string_view text) noexcept;
+    explicit ip_endpoint(std::string_view text);
+
     [[nodiscard]] constexpr ip_address address() const noexcept {
         return address_;
     }
@@ -170,7 +174,13 @@ public:
         return port_;
     }
 
+    static constexpr std::size_t max_text_size = ip_address::max_text_size + 8;
+
+    [[nodiscard]] std::string_view format_to(std::span<char, max_text_size> output RUVIA_LIFETIMEBOUND) const noexcept;
+    [[nodiscard]] std::string to_string() const;
+
     friend constexpr bool operator==(const ip_endpoint&, const ip_endpoint&) noexcept = default;
+    friend constexpr auto operator<=>(const ip_endpoint&, const ip_endpoint&) noexcept = default;
 
 private:
     ip_address address_{};
@@ -192,6 +202,29 @@ public:
 
     explicit ip_cidr(std::string_view text);
 
+    template <standard_integer integer_type>
+    [[nodiscard]] static std::optional<ip_cidr> try_from_value(const ip_address& address, integer_type prefix_length) noexcept {
+        if (!std::in_range<std::uint8_t>(prefix_length)) {
+            return std::nullopt;
+        }
+        return try_build(address, static_cast<std::uint8_t>(prefix_length));
+    }
+
+    template <standard_integer integer_type>
+    ip_cidr(const ip_address& address, integer_type prefix_length) {
+        if (!std::in_range<std::uint8_t>(prefix_length)) {
+            throw std::invalid_argument("invalid IP CIDR block");
+        }
+        const auto built = try_build(address, static_cast<std::uint8_t>(prefix_length));
+        if (!built.has_value()) {
+            throw std::invalid_argument("invalid IP CIDR block");
+        }
+        *this = *built;
+    }
+
+    [[nodiscard]] constexpr ip_address_family family() const noexcept {
+        return family_;
+    }
     [[nodiscard]] ip_address network_address() const noexcept;
     [[nodiscard]] constexpr std::uint8_t prefix_length() const noexcept {
         return prefix_length_;
@@ -214,6 +247,8 @@ public:
     friend constexpr bool operator==(const ip_cidr&, const ip_cidr&) noexcept = default;
 
 private:
+    [[nodiscard]] static std::optional<ip_cidr> try_build(const ip_address& address, std::uint8_t prefix_length) noexcept;
+
     std::array<std::uint8_t, 16> network_{};
     std::uint8_t prefix_length_{128};
     ip_address_family family_{ip_address_family::ipv6};
@@ -230,7 +265,7 @@ static_assert(std::is_trivially_copyable_v<ip_cidr>);
 // IPv4 prefixes.
 class ip_prefix final {
 public:
-    // 0.0.0.0/0
+    // 0.0.0.0/32
     constexpr ip_prefix() noexcept = default;
 
     [[nodiscard]] static std::optional<ip_prefix> try_parse(std::string_view text) noexcept;
@@ -256,6 +291,9 @@ public:
         *this = *built;
     }
 
+    [[nodiscard]] constexpr ip_address_family family() const noexcept {
+        return address_.family();
+    }
     [[nodiscard]] constexpr ip_address address() const noexcept {
         return address_;
     }
@@ -299,7 +337,7 @@ private:
         prefix_length_(prefix_length) {}
 
     ip_address address_{};
-    std::uint8_t prefix_length_{0};
+    std::uint8_t prefix_length_{32};
 };
 
 static_assert(std::is_trivially_copyable_v<ip_prefix>);

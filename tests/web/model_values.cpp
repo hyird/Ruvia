@@ -208,10 +208,12 @@ TEST(Ruvia, model_numeric_boundaries_syntax_overflow_and_nonfinite_emission) {
     EXPECT_THROW(b.set<"u16">(65536), std::out_of_range);
 
     narrow_nullable narrow;
+    EXPECT_EQ(narrow.optional<"value">().value_or(std::uint8_t{99}), 99U);
     narrow.set<"value">(7);
+    EXPECT_EQ(narrow.optional<"value">().value_or(std::uint8_t{99}), 7U);
     const auto reject_narrow = [&](auto v) {
         EXPECT_THROW(narrow.set<"value">(v), std::out_of_range);
-        EXPECT_TRUE(narrow.get<"value">() == 7 && !narrow.is_null<"value">() && !narrow.is_present<"value">());
+        EXPECT_TRUE(narrow.get<"value">() == 7 && !narrow.is_null<"value">() && narrow.is_present<"value">());
     };
     reject_narrow(-1);
     reject_narrow(256);
@@ -479,8 +481,8 @@ TEST(Ruvia, model_defaults_evaluation_lifecycle_nullability_and_exception_unwind
 
     evaluations = 0;
     const auto nd_sup = ruvia::parse_json<null_default>(R"({"value":9})").value();
-    EXPECT_TRUE(ruvia::parse_json<null_default>("{}").value().is_null<"value">() && nd_sup.get<"value">() == 9 && ruvia::parse_json<nullable_dynamic_default>("{}").value().is_null<"value">() && !ruvia::parse_json<nonnullable_dynamic_default>(R"({"value":1})").value().is_null<"value">());
-    EXPECT_THROW((void)ruvia::parse_json<nonnullable_dynamic_default>("{}"), std::invalid_argument);
+    const auto nnd_def = ruvia::parse_json<nonnullable_dynamic_default>("{}").value();
+    EXPECT_TRUE(ruvia::parse_json<null_default>("{}").value().is_null<"value">() && nd_sup.get<"value">() == 9 && ruvia::parse_json<nullable_dynamic_default>("{}").value().is_null<"value">() && !ruvia::parse_json<nonnullable_dynamic_default>(R"({"value":1})").value().is_null<"value">() && !nnd_def.is_null<"value">() && nnd_def.get<"value">().is_null());
     EXPECT_EQ(evaluations, 2U);
 
     evaluations = 0;
@@ -516,18 +518,20 @@ TEST(Ruvia, model_presence_nullability_patch_form_and_256_state_emission) {
     EXPECT_TRUE(ndv_j.get<"value">()->view() == "fallback" && dv_f.get<"value">().view() == "fallback" && ruvia::parse_form<invalid_default_value>("").error().code() == ruvia::model_parse_error::code_type::validation_failed);
 
     auto absent = ruvia::parse_json<nullable_default_value>("{}").value(), present = ruvia::parse_json<nullable_default_value>(R"({"value":null})").value();
+    EXPECT_TRUE(!absent.is_present<"value">() && present.is_present<"value">());
     absent.set<"value">("app");
     present.ensure<"value">().assign("repl");
+    EXPECT_TRUE(absent.is_present<"value">() && present.is_present<"value">() && !present.is_null<"value">());
     present.reset<"value">();
-    EXPECT_TRUE(!absent.is_present<"value">() && present.is_present<"value">() && !present.is_null<"value">());
+    EXPECT_TRUE(!present.is_present<"value">() && !present.has_value<"value">());
     present.set<"value">(nullptr);
     nullable_default_value moved(std::move(present));
     EXPECT_TRUE(moved.is_present<"value">() && moved.is_null<"value">() && !present.is_present<"value">());
 
     const auto nested = ruvia::parse_json<nested_values>(R"({"children":[{},{"value":null},{"value":"note"}]})").value();
     const auto named_f = ruvia::parse_form<named_value>("wire_value=null").value();
-    const auto tags_f = ruvia::parse_form<form_unrepresentable_values>("tags=a&tags=b").value();
-    EXPECT_TRUE(ruvia::parse_json<named_value>(R"({"wire_value":null})").value().is_null<"value">() && named_f.get<"value">()->view() == "null" && invalid_format(ruvia::parse_form<named_value>("wire_value=a&wire_value=b")) && !nested.get<"children">()[0].is_present<"value">() && nested.get<"children">()[1].is_null<"value">() && !nested.get<"children">()[2].is_null<"value">() && tags_f.get<"tags">()->size() == 2U);
+    const auto tags_f = ruvia::parse_form<form_unrepresentable_values>("tags=a&tags=b&data=YQ%3D%3D").value();
+    EXPECT_TRUE(ruvia::parse_json<named_value>(R"({"wire_value":null})").value().is_null<"value">() && named_f.get<"value">()->view() == "null" && invalid_format(ruvia::parse_form<named_value>("wire_value=a&wire_value=b")) && !nested.get<"children">()[0].is_present<"value">() && nested.get<"children">()[1].is_null<"value">() && !nested.get<"children">()[2].is_null<"value">() && tags_f.get<"tags">()->size() == 2U && tags_f.get<"data">()->size() == 1U);
     for (const auto body : {"children=a", "children=a&children=b", "boxed=a", "data=a", "child=a", "payload=1", "object=%7B%7D"}) {
         EXPECT_TRUE(invalid_format(ruvia::parse_form<form_unrepresentable_values>(body))) << body;
     }
@@ -568,34 +572,38 @@ TEST(Ruvia, model_dynamic_fields_nullability_setters_and_owned_token_rebinding) 
     const auto bag = ruvia::parse_json<json_bag_request>(R"({"payload":[1,{"k":null}],"object":{"a":true},"items":[null,"x",{"z":2}]})").value();
     const auto nulls = ruvia::parse_json<nullable_kinds>(R"({"flag":null,"number":null,"child":null,"items":null,"boxes":null,"payload":null,"object":null})").value();
     EXPECT_TRUE(bag.get<"payload">()->is_array() && bag.get<"object">()->view() == R"({"a":true})" && (*bag.get<"items">())[2].get<int>("z").take_value() == 2 && nulls.is_null<"flag">() && nulls.is_null<"number">() && nulls.is_null<"child">() && nulls.is_null<"items">() && nulls.is_null<"boxes">() && nulls.is_null<"payload">() && nulls.is_null<"object">());
-    EXPECT_TRUE(invalid_format(ruvia::parse_json<dynamic_value>(R"({"value":null})")) && invalid_format(ruvia::parse_json<dynamic_object>(R"({"value":null})")) && invalid_format(ruvia::parse_json<dynamic_object>(R"({"value":[]})")) && ruvia::parse_json<dynamic_value>(R"({"value":{"nested":null}})").has_value());
+    const auto dyn_null = ruvia::parse_json<dynamic_value>(R"({"value":null})");
+    EXPECT_TRUE(dyn_null.has_value() && !dyn_null->is_null<"value">() && dyn_null->get<"value">()->is_null() && invalid_format(ruvia::parse_json<dynamic_object>(R"({"value":null})")) && invalid_format(ruvia::parse_json<dynamic_object>(R"({"value":[]})")) && ruvia::parse_json<dynamic_value>(R"({"value":{"nested":null}})").has_value());
 
     auto dyn = ruvia::parse_json<dynamic_value>(R"({"value":1})").value();
     auto null_tok = ruvia::json_value::parse("null").value();
-    EXPECT_THROW(dyn.set<"value">(std::move(null_tok)), std::invalid_argument);
-    EXPECT_TRUE(dyn.get<"value">()->view() == "1" && null_tok.is_null());
+    dyn.set<"value">(std::move(null_tok));
+    EXPECT_TRUE(dyn.get<"value">()->is_null() && dyn.get<"value">()->view() == "null" && null_tok.is_null());
     dynamic_value empty_dyn;
-    EXPECT_THROW(empty_dyn.set<"value">(ruvia::json_value::parse("null").value()), std::invalid_argument);
+    empty_dyn.set<"value">(ruvia::json_value::parse("null").value());
+    EXPECT_EQ(ruvia::to_json(empty_dyn), R"({"value":null})");
+    empty_dyn.reset<"value">();
     EXPECT_EQ(ruvia::to_json(empty_dyn), "{}");
     empty_dyn.set<"value">(ruvia::json_value::parse(R"({"nested":null})").value());
     EXPECT_EQ(ruvia::to_json(empty_dyn), R"({"value":{"nested":null}})");
 
     for (const auto input : {"{}", R"({"value":null})"}) {
         auto m = ruvia::parse_json<nullable_dynamic_value>(input).value();
-        const bool present = m.is_present<"value">();
         m.reset<"value">();
-        EXPECT_TRUE(!m.is_null<"value">() && m.is_present<"value">() == present && ruvia::to_json(m) == "{}");
+        EXPECT_TRUE(!m.is_null<"value">() && !m.is_present<"value">() && ruvia::to_json(m) == "{}");
         m.set<"value">(nullptr);
-        EXPECT_TRUE(m.is_null<"value">() && m.is_present<"value">() == present && ruvia::to_json(m) == R"({"value":null})");
+        EXPECT_TRUE(m.is_null<"value">() && m.is_present<"value">() && ruvia::to_json(m) == R"({"value":null})");
         m.set<"value">(ruvia::json_value::parse("[null,false,1]").value());
         EXPECT_EQ(ruvia::to_json(m), R"({"value":[null,false,1]})");
         m.set<"value">(ruvia::json_value::parse("null").value());
-        EXPECT_TRUE(m.is_null<"value">() && m.is_present<"value">() == present);
+        EXPECT_TRUE(m.is_null<"value">() && m.is_present<"value">());
     }
 
-    EXPECT_TRUE(invalid_format(ruvia::parse_json<required_dynamic_value>("{}")) && invalid_format(ruvia::parse_json<required_dynamic_value>(R"({"value":null})")) && invalid_format(ruvia::parse_json<required_nullable_dynamic_value>("{}")));
+    const auto parsed_req_null = ruvia::parse_json<required_dynamic_value>(R"({"value":null})");
+    EXPECT_TRUE(invalid_format(ruvia::parse_json<required_dynamic_value>("{}")) && parsed_req_null.has_value() && parsed_req_null->get<"value">().is_null() && invalid_format(ruvia::parse_json<required_nullable_dynamic_value>("{}")));
     auto req_dyn = ruvia::parse_json<required_dynamic_value>(R"({"value":1})").value();
-    EXPECT_THROW(req_dyn.set<"value">(ruvia::json_value::parse("null").value()), std::invalid_argument);
+    req_dyn.set<"value">(ruvia::json_value::parse("null").value());
+    EXPECT_EQ(ruvia::to_json(req_dyn), R"({"value":null})");
     req_dyn.set<"value">(ruvia::json_value::parse("false").value());
     EXPECT_EQ(ruvia::to_json(req_dyn), R"({"value":false})");
 

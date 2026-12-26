@@ -304,7 +304,7 @@ TEST(Ruvia, http_connect_udp_request_and_response_preparation) {
     std::array<char, 4096> buf{};
     const std::array req_f{http_header_view{"Capsule-Protocol", "?1"}, http_header_view{"X-Proxy", "test"}}, with_host{req_f[0], http_header_view{"Host", "[::1]:8443"}};
     const std::array dis_cap{http_header_view{"Capsule-Protocol", "?0"}};
-    const auto origin = http_origin_view::https({.host_ = "[::1]", .port_ = 8443});
+    const auto origin = http_origin_view(ruvia::http_scheme::https, {.host_ = "[::1]", .port_ = 8443});
     const auto run_req = [&](std::string_view tgt, std::span<const http_header_view> hdrs) {
         return prepare_http1_client_request(origin, {.protocol_ = "connect-udp", .target_ = tgt, .headers_ = hdrs}, buf);
     };

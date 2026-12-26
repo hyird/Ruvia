@@ -472,7 +472,7 @@ task<db_rows> db_query_cache_state::query(
     for (;;) {
         if (!read.generations_) {
             try {
-                auto snapshot = co_await store_->get(key, gen_key_views, remaining_cache_options(options, deadline));
+                auto snapshot = co_await store_->get(key, gen_keys, remaining_cache_options(options, deadline));
                 if (auto rows = consume_snapshot(read, std::move(snapshot), entry_tags, options, deadline)) {
                     co_return std::move(*rows);
                 }
@@ -540,7 +540,7 @@ task<db_rows> db_query_cache_state::query(
         try {
             auto snapshot = store_->get_shared(std::nullopt, gen_key_views);
             if (!snapshot) {
-                snapshot = co_await store_->get(std::nullopt, gen_key_views, remaining_cache_options(options, deadline));
+                snapshot = co_await store_->get(std::nullopt, filled.gen_keys_, remaining_cache_options(options, deadline));
             }
             require_generation_count(*snapshot, read_gens.size());
             current = snapshot->generations_ == read_gens;
@@ -567,7 +567,7 @@ task<db_rows> db_query_cache_state::query(
     filled.phase_ = fill::phase::writing;
     bool stored = false;
     try {
-        stored = co_await store_->compare_and_set(filled.key_, std::move(encoded_bytes), duration - elapsed, expectations, remaining_cache_options(options, deadline));
+        stored = co_await store_->compare_and_set(filled.key_, std::move(encoded_bytes), duration - elapsed, std::move(expectations), remaining_cache_options(options, deadline));
     } catch (...) {
         rethrow_unless_ignorable_cache_store_error(std::current_exception(), deadline, ignore_errors_);
     }
@@ -635,20 +635,17 @@ task<void> db_query_cache_state::invalidate(
     require_running(options.stop_token_);
     try {
         if (keys) {
-            const std::vector<std::string_view> id_gen_views(id_gen_keys.begin(), id_gen_keys.end());
-            co_await store_->advance_generations(id_gen_views, remaining_cache_options(options, deadline));
+            co_await store_->advance_generations(std::move(id_gen_keys), remaining_cache_options(options, deadline));
             require_running(options.stop_token_);
             if (remove_batch_ != nullptr) {
                 co_await remove_batch_(*store_, *keys, options, deadline);
             } else {
-                for (const auto& key : *keys) {
-                    co_await store_->remove(key, remaining_cache_options(options, deadline));
+                for (auto& key : *keys) {
+                    co_await store_->remove(std::move(key), remaining_cache_options(options, deadline));
                 }
             }
         } else {
-            const auto global_key = db_cache_generation_key(prefix_, db_cache_global_generation_tag);
-            const std::string_view global_view[]{global_key};
-            co_await store_->advance_generations(std::span<const std::string_view>(global_view), remaining_cache_options(options, deadline));
+            co_await store_->advance_generations({db_cache_generation_key(prefix_, db_cache_global_generation_tag)}, remaining_cache_options(options, deadline));
             // Generation keys are permanent: deleting even the global counter
             // would let a remote fill that observed zero pass its CAS again.
             std::string entry_prefix;
@@ -691,10 +688,8 @@ task<void> db_query_cache_state::advance_generations(std::vector<std::string> ge
     scoped_request_io_timer timer(tracks_redis_io_metrics_ ? io_metrics : nullptr, "redis");
     invalidate_fills_by_generation_keys(gen_keys);
 
-    const std::vector<std::string_view> key_views(gen_keys.begin(), gen_keys.end());
-
     try {
-        co_await store_->advance_generations(key_views, remaining_cache_options(options, deadline));
+        co_await store_->advance_generations(std::move(gen_keys), remaining_cache_options(options, deadline));
     } catch (...) {
         rethrow_unless_ignorable_cache_store_error(std::current_exception(), deadline, ignore_errors);
     }

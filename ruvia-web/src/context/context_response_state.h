@@ -46,6 +46,11 @@ public:
         }
     }
 
+    [[nodiscard]] bool carries_header(std::string_view name) const noexcept {
+        const auto* source = snapshot_ ? snapshot_.get() : local_.get();
+        return source != nullptr && source->header(name).has_value();
+    }
+
 private:
     [[nodiscard]] http_response& ensure_local();
     std::shared_ptr<const http_response> snapshot_;
@@ -101,6 +106,9 @@ public:
             response.remove_header("Strict-Transport-Security");
         }
         if (policy_status_) {
+            if (response.status() == http_status::method_not_allowed && *policy_status_ != http_status::method_not_allowed && !policy_.carries_header("Allow")) {
+                response.remove_header("Allow");
+            }
             response.status(*policy_status_);
         }
     }

@@ -341,6 +341,32 @@ std::size_t db_relation_plan::find(std::size_t parent_value, std::size_t relatio
     return root;
 }
 
+bool db_relation_plan::has_soft_deletable_targets() const noexcept {
+    return std::ranges::any_of(nodes_, [](const node_type& node) {
+        return !node.delete_date_column_.empty();
+    });
+}
+
+void db_relation_plan::apply_soft_delete_filters(db_query& query) const {
+    auto& joins = query.storage().joins_;
+    for (const auto& node : nodes_) {
+        if (node.delete_date_column_.empty()) {
+            continue;
+        }
+        for (auto& join : joins) {
+            if (join.source_.alias_ == node.alias_) {
+                const auto active = query.unary(db_unary_operator::is_null, query.column(node.delete_date_column_, node.alias_));
+                if (join.on_ == no_db_node) {
+                    join.on_ = query.require_expression(active);
+                } else {
+                    join.on_ = query.require_expression(query.binary(db_expression(&query.storage(), join.on_), db_binary_op::and_, active));
+                }
+                break;
+            }
+        }
+    }
+}
+
 std::pair<std::string_view, std::string_view> db_relation_plan::split_relation_path(std::string_view path, std::size_t depth) {
     if (path.empty() || depth >= max_db_query_depth) {
         throw std::invalid_argument("relation path is empty or exceeds query nesting depth");
@@ -380,7 +406,16 @@ void db_relation_plan::require_available_alias(const db_query& query, std::strin
     }
 }
 
-std::string_view db_relation_plan::parse_join_relation_path(const db_query& query, std::string_view root_alias, std::string_view relation_path, std::string_view alias) {
+void db_relation_plan::join_relation_from_directory(
+    db_query& query,
+    std::string_view root_alias,
+    const db_entity_relation_directory& root_directory,
+    std::vector<db_joined_relation_alias>& joined_aliases,
+    const db_relation_plan* hydrated,
+    std::string_view relation_path,
+    std::string_view alias,
+    db_join_type join,
+    db_expression condition) {
     if (alias.empty() || alias.find('.') != std::string_view::npos || alias.find('\0') != std::string_view::npos) {
         throw std::invalid_argument("a relation join alias must be one identifier");
     }
@@ -393,13 +428,38 @@ std::string_view db_relation_plan::parse_join_relation_path(const db_query& quer
     if (source_alias.empty() || relation_name.empty() || relation_name.find('.') != std::string_view::npos) {
         throw std::invalid_argument("relation join path requires a direct relation or alias.relation");
     }
-    if (source_alias != root_alias) {
+    const db_entity_relation_directory* source_directory = nullptr;
+    if (source_alias == root_alias) {
+        source_directory = &root_directory;
+    } else {
+        for (const auto& entry : joined_aliases) {
+            if (entry.alias_ == source_alias) {
+                source_directory = entry.directory_;
+                break;
+            }
+        }
+        if (source_directory == nullptr && hydrated != nullptr) {
+            for (const auto& node : hydrated->nodes_) {
+                if (node.alias_ == source_alias) {
+                    source_directory = node.directory_;
+                    break;
+                }
+            }
+        }
+    }
+    if (source_directory == nullptr) {
         throw std::invalid_argument("unknown database entity relation");
     }
     if (uses_source_name(query, alias)) {
         throw std::invalid_argument("relation join alias is already in use");
     }
-    return relation_name;
+    db_relation_join_spec spec{};
+    const db_entity_relation_directory* target_directory = nullptr;
+    if (!source_directory->resolve_(relation_name, spec, target_directory)) {
+        throw std::invalid_argument("unknown database entity relation");
+    }
+    join_relation_spec(query, source_alias, alias, join, condition, spec);
+    joined_aliases.push_back({std::string(alias), target_directory});
 }
 
 void db_relation_plan::join_relation_spec(db_query& query, std::string_view source_alias, std::string_view alias, db_join_type join, db_expression condition, const db_relation_join_spec& spec) {
@@ -690,7 +750,8 @@ std::size_t db_relation_plan::ensure_node(
     db_join_type requested_join,
     db_expression condition,
     const db_relation_join_spec& spec,
-    const db_entity_runtime_meta& target_meta) {
+    const db_entity_runtime_meta& target_meta,
+    const db_entity_relation_directory& target_directory) {
     auto index = find(parent_value, relation_index);
     if (index == root) {
         node_type node;
@@ -698,6 +759,8 @@ std::size_t db_relation_plan::ensure_node(
         node.relation_ = relation_index;
         node.offset_ = column_count_;
         node.join_ = is_terminal ? requested_join : db_join_type::left;
+        node.delete_date_column_ = target_meta.delete_date_column_;
+        node.directory_ = &target_directory;
         if (parent_value != root) {
             node.path_.reserve(nodes_[parent_value].path_.size() + 1U + name.size());
             node.path_.append(nodes_[parent_value].path_);

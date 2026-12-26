@@ -68,13 +68,13 @@ namespace {
         return *age <= 0 ? now : compute_cookie_expiration(now, *age);
     }
     if (const auto expires = cookie.expires()) {
-        const auto expiration = sys_seconds{seconds{*expires}};
+        const auto expiration = floor<seconds>(*expires);
         if (expiration <= floor<seconds>(now)) {
             return now;
         }
         // Compare in seconds before narrowing a distant date to clock ticks.
         const auto limit = compute_cookie_expiration(now, max_cookie_age_seconds);
-        return expiration > floor<seconds>(limit) ? limit : time_point_cast<system_clock::duration>(expiration);
+        return expiration > floor<seconds>(limit) ? limit : *expires;
     }
     return std::nullopt;
 }

@@ -159,7 +159,7 @@ public:
     context_services bind_subrequest(const context_services&, stop_token&&) & = delete;
 
     [[nodiscard]] http_request_admission admit(const http_request_admission_input& input, const http_request_admission_policy& policy, context_services& services) &;
-    [[nodiscard]] task<void> dispatch_buffered(const route_table& routes, const http_request_admission_input& input, const http_request_admission_policy& policy, context_services& services, http_response& response) &;
+    [[nodiscard]] task<void> dispatch_buffered(const route_table& routes, const http_request_admission_input& input, const http_request_admission_policy& policy, context_services& services, http_response& response, document_root_binding document_root = document_root_binding::none()) &;
 
     [[nodiscard]] const http_response_coding_policy& coding_policy() const& noexcept RUVIA_LIFETIMEBOUND {
         static constexpr http_response_coding_policy disabled = http_response_coding_policy::disabled();

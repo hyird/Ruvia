@@ -97,25 +97,24 @@ public:
     explicit memory_query_cache_store(std::optional<std::size_t> max_bytes = std::nullopt) noexcept :
         max_entry_bytes_(max_bytes) {}
 
-    ruvia::task<ruvia::db_cache_snapshot> get(std::optional<std::string_view> key, std::span<const std::string_view> keys, ruvia::operation_options) override {
-        return read(std::optional<std::string>(key), std::vector<std::string>(keys.begin(), keys.end()));
+    ruvia::task<ruvia::db_cache_snapshot> get(std::optional<std::string> key, std::vector<std::string> keys, ruvia::operation_options) override {
+        return read(std::move(key), std::move(keys));
     }
 
-    ruvia::task<bool> set(std::string_view key, std::string value, std::chrono::milliseconds ttl, ruvia::operation_options options) override {
-        return compare_and_set(key, std::move(value), ttl, {}, std::move(options));
+    ruvia::task<bool> set(std::string key, std::string value, std::chrono::milliseconds ttl, ruvia::operation_options options) override {
+        return compare_and_set(std::move(key), std::move(value), ttl, {}, std::move(options));
     }
 
-    ruvia::task<void> remove(std::string_view key, ruvia::operation_options) override {
+    ruvia::task<void> remove(std::string key, ruvia::operation_options) override {
         ++remove_count_;
-        std::string k(key);
         if (before_next_remove_) {
             co_await std::exchange(before_next_remove_, {})();
         }
-        entries_.erase(k);
+        entries_.erase(key);
     }
 
-    ruvia::task<void> clear_prefix(std::string_view prefix, ruvia::operation_options) override {
-        std::erase_if(entries_, [prefix](const auto& item) {
+    ruvia::task<void> clear_prefix(std::string prefix, ruvia::operation_options) override {
+        std::erase_if(entries_, [&prefix](const auto& item) {
             return item.first.starts_with(prefix);
         });
         co_return;
@@ -125,39 +124,33 @@ public:
         return !max_entry_bytes_ || bytes <= *max_entry_bytes_;
     }
 
-    ruvia::task<bool> compare_and_set(std::string_view key, std::string value, std::chrono::milliseconds ttl, std::span<const ruvia::db_cache_generation_expectation> expected, ruvia::operation_options) override {
+    ruvia::task<bool> compare_and_set(std::string key, std::string value, std::chrono::milliseconds ttl, std::vector<ruvia::db_cache_generation_expectation> expected, ruvia::operation_options) override {
         ++set_count_;
         if (ttl.count() <= 0) {
             throw std::invalid_argument("cache ttl must be positive");
         }
-        std::string k(key);
-        std::vector<std::pair<std::string, std::uint64_t>> exp;
-        exp.reserve(expected.size());
-        for (const auto& item : expected) {
-            exp.emplace_back(std::string(item.generation_key_), item.expected_generation_);
-        }
         if (before_next_set_) {
             co_await std::exchange(before_next_set_, {})();
         }
-        for (const auto& [gk, gv] : exp) {
+        for (const auto& [gk, gv] : expected) {
             const auto it = generations_.find(gk);
             if ((it == generations_.end() ? 0 : it->second) != gv) {
                 co_return false;
             }
         }
-        entries_[std::move(k)] = std::make_shared<const std::string>(std::move(value));
+        entries_[std::move(key)] = std::make_shared<const std::string>(std::move(value));
         if (after_next_cas_) {
             co_await std::exchange(after_next_cas_, {})();
         }
         co_return true;
     }
 
-    ruvia::task<void> advance_generations(std::span<const std::string_view> keys, ruvia::operation_options opts) override {
+    ruvia::task<void> advance_generations(std::vector<std::string> keys, ruvia::operation_options opts) override {
         if (before_next_advance_) {
             std::exchange(before_next_advance_, {})(opts);
         }
-        for (const auto key : keys) {
-            ++generations_[std::string(key)];
+        for (auto& key : keys) {
+            ++generations_[std::move(key)];
         }
         co_return;
     }

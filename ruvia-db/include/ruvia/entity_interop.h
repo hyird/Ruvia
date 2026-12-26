@@ -318,6 +318,9 @@ template <ruvia_model model_type, typename source_type>
             using slot_type = std::remove_cvref_t<decltype(slot)>;
             using field_type = typename slot_type::value_type;
             if (!source.template is_set<name>()) {
+                if constexpr (slot_type::field_options_type::has_default) {
+                    slot.apply_default();
+                }
                 return;
             }
             if (source.template is_null<name>()) {
@@ -325,6 +328,13 @@ template <ruvia_model model_type, typename source_type>
                     slot.set_null();
                     if constexpr (moving) {
                         source.template reset<name>();
+                    }
+                } else if constexpr (!slot_type::required) {
+                    if constexpr (moving) {
+                        source.template reset<name>();
+                    }
+                    if constexpr (slot_type::field_options_type::has_default) {
+                        slot.apply_default();
                     }
                 } else {
                     throw conversion_error(conversion_error::code_type::unexpected_null, "NULL entity member cannot map to non-nullable model field");

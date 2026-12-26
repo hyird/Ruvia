@@ -600,11 +600,11 @@ flowchart LR
 
 | 入口 | 行为 |
 | --- | --- |
-| `yield(worker)` | 让出事件循环一轮。 |
+| `yield(worker)` | 让出事件循环一轮（返回私有构造的冷等待物 `yield_operation`）。 |
 | `run_task_group(worker, body[, on_error])` | 调用 `body(task_group&)`。主体失败时调用 `on_error()` 并请求组停止；所有出口先等待已启动的子任务退出，再传播失败。 |
 | `when_all(worker, tasks...)` | 按输入顺序返回结果元组。`void` 用 `std::monostate` 占位，全部为 `void` 时返回 `task<void>`。 |
-| `when_any(worker, factories...)` | 每个工厂接收同一个 `stop_token` 并返回 `task<T>`。首个结果按输入下标存入 `std::variant`，`void` 用 `std::monostate` 占位。成功、子任务失败或存放结果失败均请求其余任务停止并等待退出；兄弟任务须协作响应取消。 |
-| `call_on(caller, target, fn, options = {})` | 在 `target` 执行返回 `T` 或 `task<T>` 的 `fn()`，在 `caller` 接收结果或异常。目标和调用方相同时直接启动，不另行投递。 |
+| `when_any(worker, factories...)` | 每个工厂接收同一个 `stop_token` 并返回 `task<T>`。首个结果按输入下标存入 `std::variant`，`void` 用 `std::monostate` 占位。成功、子任务失败或存放结果失败均请求其余任务停止并等待退出；兄弟任务须协作响应取消，请求停止后落后分支若抛出非取消异常则经 `report_unhandled_failure` 上报。 |
+| `call_on(caller, target, fn, options = {})` | 在 `target` 执行返回 `T` 或 `task<T>` 的 `fn()`，在 `caller` 接收结果或异常（`!target.valid()` 或空可调用对象同步抛 `std::invalid_argument`）。目标和调用方相同时直接启动，不另行投递。 |
 | `sync_wait(factory, options = {})` / `sync_wait(std::move(task), options = {})` | 仅供非 Worker 线程。按 `worker_pool_options` 创建临时池，默认一个循环。在首个循环上运行 `factory(event_loop_ref)` 返回的任务或传入的冷任务，等待池退出后返回值或重抛异常。 |
 
 `call_on` 的 `operation_options` 期限从冷任务启动时起算，包含排队和等待。在 `fn` 开始前已取消或过期则不调用它。超时、取消或停机、队列满分别抛出错误码为 `timed_out`、`operation_canceled`、`resource_unavailable_try_again` 的 `std::system_error`。停止等待不会撤销已经开始的工作，回调应持有其使用的数据。
@@ -1390,18 +1390,19 @@ int first_value() {
 | `timed_out` | `operation_options::timeout_` 到期 |
 | `cancelled` | `operation_options::stop_token_` 触发 |
 
-**`template <typename T> class wait_result final`**：类别在构造后固定。
+**`template <typename T> class wait_result final`**：类别在构造后固定；移动构造或 `take_value() &&` 转移结果并将源置为移后空态（`valid() == false`）。
 
 | 声明 | 契约 |
 | --- | --- |
-| `wait_result(const wait_result&) = default;`<br>`wait_result(wait_result&&) noexcept(std::is_void_v<T> \|\| std::is_nothrow_move_constructible_v<T>) = default;` | 跟随负载的复制/移动语义；移动构造或 `take_value()` 后源对象的 `status()` / `has_value()` / `ok()` 保持不变（区别于移后置空的 `delivery_result`），持值时源内 `T` 处于其自身的移动后状态 |
+| `wait_result(const wait_result&) = default;`<br>`wait_result(wait_result&& other) noexcept(std::is_void_v<T> \|\| std::is_nothrow_move_constructible_v<T>);` | 跟随负载的复制/移动语义；移动构造将源显式置为移后空态（`valid() == false`、`has_value() == false`、`ok() == false`，在移后源上调用 `status()` / `value()` / `take_value()` 抛 `std::logic_error`） |
 | `wait_result& operator=(const wait_result&) = delete;`、`wait_result& operator=(wait_result&&) = delete;` | 不可重新赋值；替换时用新局部变量或 `std::optional::emplace()` |
-| `[[nodiscard]] wait_status status() const noexcept;` | 总是可用于穷举处理 |
-| `[[nodiscard]] bool has_value() const noexcept;` | `status() == wait_status::value` |
+| `[[nodiscard]] bool valid() const noexcept;` | 是否仍持有有效等待结果（未处于移后空态） |
+| `[[nodiscard]] wait_status status() const noexcept;` | 有效时总是可用于穷举处理；移后空态抛 `std::logic_error` |
+| `[[nodiscard]] bool has_value() const noexcept;` | `valid() && status() == wait_status::value` |
 | `[[nodiscard]] bool ok() const noexcept;` | 统一成功谓词，等价于 `has_value()` |
-| `[[nodiscard]] std::add_lvalue_reference_t<const T> value() const& RUVIA_LIFETIMEBOUND requires(!std::is_void_v<T>);`<br>`void value() const& requires std::is_void_v<T>;` | 借出负载或校验单元完成；无值抛 `std::logic_error` |
+| `[[nodiscard]] std::add_lvalue_reference_t<const T> value() const& RUVIA_LIFETIMEBOUND requires(!std::is_void_v<T>);`<br>`void value() const& requires std::is_void_v<T>;` | 借出负载或校验单元完成；无值或移后空态抛 `std::logic_error` |
 | `std::add_lvalue_reference_t<const T> value() const&& requires(!std::is_void_v<T>) = delete;`<br>`void value() const&& requires std::is_void_v<T> = delete;` | 右值只能提取 |
-| `[[nodiscard]] T take_value() && requires(!std::is_void_v<T>);`<br>`void take_value() && requires std::is_void_v<T>;` | 提取负载（`T = void` 时不带 `[[nodiscard]]`，校验完成并返回 `void`）；无值抛 `std::logic_error`；不改变源的类别 |
+| `[[nodiscard]] T take_value() && requires(!std::is_void_v<T>);`<br>`void take_value() && requires std::is_void_v<T>;` | 提取负载并将源置为移后空态（`valid() == false`；`T = void` 时不带 `[[nodiscard]]`）；无值或移后空态抛 `std::logic_error` |
 | `template <typename u_type> requires(!std::is_void_v<T> && std::constructible_from<T, u_type&&>) [[nodiscard]] static wait_result from_value(u_type&& value) noexcept(std::is_nothrow_constructible_v<T, u_type&&>);`<br>`[[nodiscard]] static wait_result from_value() noexcept requires std::is_void_v<T>;` | 供组合等待产生同类结果（统一主模板支持 `T` 与 `void`） |
 | `[[nodiscard]] static wait_result from_status(wait_status status);` | 仅接受 `closed`、`worker_stopping`、`timed_out`、`cancelled`；`value` 或未定义的枚举值抛 `std::invalid_argument` |
 
@@ -1422,6 +1423,7 @@ int first_value() {
 | `worker_signal(const worker_signal&) = delete;`、`worker_signal& operator=(const worker_signal&) = delete;`、`worker_signal(worker_signal&&) = delete;`、`worker_signal& operator=(worker_signal&&) = delete;` | 地址固定 |
 | `[[nodiscard]] wait_operation wait() & RUVIA_LIFETIMEBOUND;` | 须在绑定 Worker（否则 `std::logic_error`）；冷等待从创建起占用信号直到完成或析构 |
 | `wait_operation wait() && = delete;` | 拒绝临时信号 |
+| `[[nodiscard]] task<void> wait_task() & RUVIA_LIFETIMEBOUND;`<br>`task<void> wait_task() && = delete;` | 在返回冷 `task<void>` 前同步构造 `wait()` 占用信号（供 `when_all` 等任务组合器安全观察创建与 `co_await` 之间的 `notify()`） |
 | `[[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;` | 绑定 Worker |
 | `const worker_ref& worker() const&& = delete;` | 拒绝从临时信号借出 |
 | `void notify() &;` | 须在绑定 Worker（否则 `std::logic_error`）；按 FIFO 顺序经完成通道唤醒全部等待者，无人等待时留下一次待消费唤醒；摘下等待者后入队失败时 `std::terminate()` |
@@ -1569,17 +1571,17 @@ int first_value() {
 
 源码：[../ruvia-core/include/ruvia/worker_channel.h](../ruvia-core/include/ruvia/worker_channel.h)
 
-- **有界队列**：`worker_channel<T>(worker, capacity)` 允许多个线程发送，只有绑定的 Worker 消费。`sender().try_send(value)` 不阻塞，`sender().send(caller, value, options)` 在队列满时挂起，接收端调用 `receive(options)`。发送结果 `channel_send_status` 为 `sent`、`full`、`closed`、`worker_stopping`、`timed_out` 或 `cancelled`。任一端停机都会结束相关挂起发送；目标停机后不再接纳新值。已交付的值不因发送方同时取消而撤回。
-- **合并唤醒**：`worker_wakeup::sender().notify()` 可从任意线程触发，多次唤醒自动合并。`wait(options)` 返回的冷任务绑定创建时的通道，移动唤醒器不改变等待目标。
-- **一次性交付**：`auto [receiver, sender] = make_worker_oneshot<T>(worker)`。发送用 `std::move(sender).send(value)`（`void` 用无参 `send()`），接收用 `co_await std::move(receiver).receive(options)`，得到 `wait_result<T>`。接收端已结束则发送返回 `false`；发送端放弃、关闭或构造载荷失败会关闭等待，构造异常原样交还发送方，不能重试。
+- **有界队列**：`worker_channel<T>(worker, capacity)` 允许多个线程发送，只有绑定的 Worker 消费；移后空态调用 `.worker()` 安全返回空 `worker_ref{}`。`sender().try_send(value)` 不阻塞，`sender().send(caller, value, options)` 在队列满时挂起，接收端调用 `receive(options)`。发送结果 `channel_send_status` 为 `sent`、`full`、`closed`、`worker_stopping`、`timed_out` 或 `cancelled`。任一端停机都会结束相关挂起发送；目标停机后不再接纳新值。已交付的值不因发送方同时取消而撤回。
+- **合并唤醒**：`worker_wakeup::sender().notify()` 可从任意线程触发，多次唤醒自动合并；提供 `closed()` 状态查询与非挂起消费 `try_wait()`（仅绑定 Worker 左值可调用），移后空态 `.worker()` 返回空 `worker_ref{}`。`wait(options)` 返回的冷任务绑定创建时的通道，移动唤醒器不改变等待目标。
+- **一次性交付**：`auto [receiver, sender] = make_worker_oneshot<T>(worker)`。发送用 `std::move(sender).send(value)`（`void` 用无参 `send()`），接收用 `co_await std::move(receiver).receive(options)`，得到 `wait_result<T>`；接收端另提供 `valid()`、`closed()` 与 `close()`（主动拒绝后续交付，移后空态 `.worker()` 返回空 `worker_ref{}`）。接收端已结束则发送返回 `false`；发送端放弃、关闭或构造载荷失败会关闭等待，构造异常原样交还发送方，不能重试。
 
 <a id="api-process-signal-h"></a>
 ### 7.8 `process_signal.h`
 
 源码：[../ruvia-core/include/ruvia/process_signal.h](../ruvia-core/include/ruvia/process_signal.h)
 
-- `process_signal_watcher(loop, callback)` 在绑定循环上监听 `SIGINT` 和 `SIGTERM`，每次收到信号调用 `callback(int)`；`process_signal_watcher(loop, signals, callback)` 可用 `std::span<const int>` 指定非空信号列表。
-- `process_signal_watcher(loop, stop_source&)` 和 `process_signal_watcher(loop, worker_pool&)` 请求相应对象停止。被借用的停止源或池须活过回调。`cancel()`、析构或循环停止会取消监听。
+- `process_signal_watcher(loop, callback)` 在绑定循环上监听 `SIGINT` 和 `SIGTERM`，每次收到信号调用 `callback(int)`；`process_signal_watcher(loop, signals, callback)` 可用 `std::span<const int>` 或 `std::initializer_list<int>` 指定非空信号列表。底层 `asio::signal_set` 的构造、挂装、取消与销毁严格在 `loop.worker()` 上执行，异线程构造、`cancel()` 与析构均与在途回调同步且不与 `single_owner` 循环产生数据竞争。
+- `process_signal_watcher(loop, [signals,] stop_source& RUVIA_LIFETIMEBOUND)` 和 `process_signal_watcher(loop, [signals,] worker_pool& RUVIA_LIFETIMEBOUND)` 请求相应对象停止（拒绝绑定右值临时对象）。被借用的停止源或池须活过 watcher 析构。`cancel()`、析构或循环停止会取消监听。
 
 <a id="api-async-semaphore-h"></a>
 ### 7.9 `async_semaphore.h`
@@ -1715,7 +1717,7 @@ ruvia::task<ruvia::wait_result<std::uintmax_t>> limited_file_size(
 | `[[nodiscard]] std::exception_ptr error() const noexcept;` | 按值返回保存的异常（非失败结果返回空指针） |
 | `template <typename self_type = T> requires(std::same_as<self_type, T> && !std::is_void_v<self_type>) [[nodiscard]] const self_type& value() const& RUVIA_LIFETIMEBOUND;`<br>`void value() const& requires std::is_void_v<T>;` | 非 `void` 借出 `const T&`，`void` 校验成功完成；失败时重抛保存的异常，移后源（`moved_from`）抛 `std::logic_error`，其余拒绝状态抛 `blocking_operation_rejected` |
 | `template <typename self_type = T> requires(std::same_as<self_type, T> && !std::is_void_v<self_type>) const self_type& value() const&& = delete;`<br>`void value() const&& requires std::is_void_v<T> = delete;` | 右值统一使用 `take_value()` |
-| `[[nodiscard]] T take_value() && requires(!std::is_void_v<T>);`<br>`void take_value() && requires std::is_void_v<T>;` | 右值提取结果（`void` 重载无 `[[nodiscard]]`）；异常规则同 `value()` |
+| `[[nodiscard]] T take_value() && requires(!std::is_void_v<T>);`<br>`void take_value() && requires std::is_void_v<T>;` | 右值提取结果并将源显式置为 `blocking_status::moved_from`（`valid() == false`；`void` 重载无 `[[nodiscard]]`）；异常规则同 `value()` |
 | `template <typename u_type> requires(!std::is_void_v<T> && std::constructible_from<T, u_type&&>) [[nodiscard]] static blocking_result from_value(u_type&& value) noexcept(std::is_nothrow_constructible_v<T, u_type&&>);` | 构造成功结果 |
 | `[[nodiscard]] static blocking_result from_value() noexcept requires std::is_void_v<T>;` | 仅 `void` |
 | `[[nodiscard]] static blocking_result from_error(std::exception_ptr error);` | 空异常抛 `std::invalid_argument` |

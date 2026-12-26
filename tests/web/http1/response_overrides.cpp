@@ -64,6 +64,9 @@ public:
     ruvia::task<bool> save(std::string, std::string, std::chrono::seconds, ruvia::operation_options) override {
         co_return true;
     }
+    ruvia::task<bool> update(std::string, std::string, std::chrono::seconds, ruvia::operation_options) override {
+        co_return true;
+    }
     ruvia::task<bool> rotate(std::string, std::string, std::string, std::chrono::seconds, ruvia::operation_options) override {
         co_return true;
     }

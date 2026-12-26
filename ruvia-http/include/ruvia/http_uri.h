@@ -85,6 +85,8 @@ public:
         return path_.empty() ? std::array<std::string_view, 2>{"/", raw_target_} : std::array<std::string_view, 2>{raw_target_, {}};
     }
 
+    friend constexpr bool operator==(const http_url_view&, const http_url_view&) noexcept = default;
+
 private:
     friend std::optional<http_url_view> parse_http_url(borrowed_text value RUVIA_LIFETIMEBOUND, http_url_parse_options) noexcept;
     friend std::optional<http_url_view> parse_http_url(borrowed_text value RUVIA_LIFETIMEBOUND, http_authority_policy) noexcept;

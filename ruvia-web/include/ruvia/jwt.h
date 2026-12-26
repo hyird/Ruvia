@@ -73,6 +73,9 @@ public:
     [[nodiscard]] constexpr jwt_error_code code() const noexcept {
         return code_;
     }
+    [[nodiscard]] constexpr bool is_local_error() const noexcept {
+        return code_ == jwt_error_code::invalid_key || code_ == jwt_error_code::invalid_options || code_ == jwt_error_code::crypto_failure;
+    }
     [[nodiscard]] std::string_view message() const& noexcept RUVIA_LIFETIMEBOUND {
         return message_;
     }
@@ -311,6 +314,8 @@ struct jwt_sign_options final {
     borrowed_text issuer_{};
     borrowed_text subject_{};
     borrowed_text audience_{};
+    // Multi-audience "aud" array (RFC 7519 §4.1.3). Mutually exclusive with audience_.
+    borrowed_span<borrowed_text> audiences_{};
     borrowed_text id_{};
     std::optional<std::chrono::seconds> expires_in_{std::chrono::hours(1)};
     std::optional<std::chrono::seconds> not_before_delay_{};
@@ -322,10 +327,12 @@ struct jwt_verify_options final {
     jwt_verifier key_{};
     borrowed_text issuer_{};
     borrowed_text subject_{};
-    // The audience this verifier identifies itself with. A token that carries
-    // "aud" is rejected unless this value is one of its audiences (RFC 7519
-    // §4.1.3); when empty, any token that carries "aud" is rejected.
+    // The audience(s) this verifier identifies itself with. A token that carries
+    // "aud" is rejected unless at least one accepted audience matches (RFC 7519
+    // §4.1.3); when both audience_ and audiences_ are empty, any token carrying
+    // "aud" is rejected. audience_ and audiences_ are mutually exclusive.
     borrowed_text audience_{};
+    borrowed_span<borrowed_text> audiences_{};
     std::chrono::seconds leeway_{0};
     jwt_expiration_claim_policy expiration_claim_{jwt_expiration_claim_policy::require};
     // Pre-verification wire size ceiling; 0 throws std::invalid_argument.

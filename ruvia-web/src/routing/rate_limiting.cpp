@@ -241,24 +241,42 @@ void validate_rate_limit_config(const rate_limit_config& config) {
 template <rate_limit_use use>
 rate_limit_table<use>::rate_limit_table(std::size_t capacity) :
     slots_(capacity) {
-    if (capacity != 0 && !fill_random_bytes(std::as_writable_bytes(std::span(hash_key_)))) {
-        throw std::runtime_error("rate limit hash key generation failed");
+    if (capacity != 0) {
+        if (!fill_random_bytes(std::as_writable_bytes(std::span(hash_key_)))) {
+            throw std::runtime_error("rate limit hash key generation failed");
+        }
+        if constexpr (use == rate_limit_use::standalone) {
+            if (!fill_random_bytes(digest_key_)) {
+                throw std::runtime_error("rate limit digest key generation failed");
+            }
+        }
     }
 }
 
 template <rate_limit_use use>
 rate_limit_decision rate_limit_table<use>::decide(rate_limit_scope scope, std::string_view key, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now) noexcept {
+    if (slots_.empty()) {
+        return overflow_rate_limit_decision(rule);
+    }
+    std::array<std::byte, sha256_digest_size> key_digest{};
+    std::string_view stored_key = key;
+    std::uint8_t stored_key_size = static_cast<std::uint8_t>(key.size());
     if constexpr (use == rate_limit_use::standalone) {
         if (key.size() > key_capacity) {
-            return overflow_rate_limit_decision(rule);
+            if (!compute_hmac(hmac_digest::sha256, digest_key_, as_bytes(key), key_digest)) {
+                return overflow_rate_limit_decision(rule);
+            }
+            stored_key = as_chars(byte_view(key_digest));
+            stored_key_size = hashed_key_sentinel;
         }
-    } else if (slots_.empty()) {
-        return overflow_rate_limit_decision(rule);
     }
     siphash_1_3 hasher(hash_key_);
     hasher.append_word(scope.route_);
     hasher.append_word(scope.rule_);
-    const auto hash = hasher.finish(key);
+    if constexpr (use == rate_limit_use::standalone) {
+        hasher.append_word(stored_key_size == hashed_key_sentinel ? 1U : 0U);
+    }
+    const auto hash = hasher.finish(stored_key);
     const auto mask = slots_.size() - 1;
     const auto start = static_cast<std::size_t>(hash) & mask;
     const auto window_ms = window_length_ms(rule);
@@ -275,7 +293,7 @@ rate_limit_decision rate_limit_table<use>::decide(rate_limit_scope scope, std::s
             }
             break;
         }
-        if (entry.key_hash_ == hash && entry.scope_ == scope && std::string_view(entry.key_.data(), entry.key_size_) == key) {
+        if (entry.key_hash_ == hash && entry.scope_ == scope && entry.key_size_ == stored_key_size && std::string_view(entry.key_.data(), stored_key.size()) == stored_key) {
             const auto elapsed = roll_window(entry.window_, rule, window_ms, now);
             return consume_decision(entry.window_, rule, window_ms, window_ms - elapsed, use);
         }
@@ -288,8 +306,8 @@ rate_limit_decision rate_limit_table<use>::decide(rate_limit_scope scope, std::s
     }
     available->key_hash_ = hash;
     available->scope_ = scope;
-    available->key_size_ = static_cast<std::uint8_t>(key.size());
-    std::ranges::copy(key, available->key_.begin());
+    available->key_size_ = stored_key_size;
+    std::ranges::copy(stored_key, available->key_.begin());
     available->window_ = {.window_start_ = now};
     return consume_decision(available->window_, rule, window_ms, window_ms, use);
 }

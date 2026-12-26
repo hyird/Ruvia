@@ -325,6 +325,7 @@ public:
     void join_query(db_join_type type, const db_query& source, std::string_view alias, const db_predicate& on, const db_source_options& options);
     void join_cte(db_join_type type, std::string_view name, std::string_view alias, const db_predicate& on);
     void join_cte_using(db_join_type type, std::string_view name, std::string_view alias, std::span<const std::string_view> using_columns);
+    void with_builder(std::string_view name, const db_query_builder_core& source, const db_cte_options& options);
     void with_query(std::string_view name, const db_query& source, const db_cte_options& options);
     void with_values(std::string_view name, const db_values_builder& values);
     void from_cte(std::string_view name);
@@ -412,6 +413,9 @@ public:
     [[nodiscard]] const std::optional<db_relation_plan>& relations() const noexcept {
         return relations_;
     }
+    [[nodiscard]] std::vector<db_joined_relation_alias>& joined_relation_aliases() noexcept {
+        return joined_relation_aliases_;
+    }
     [[nodiscard]] std::vector<db_preload_node>& preloads() noexcept {
         return preloads_;
     }
@@ -429,6 +433,7 @@ private:
     std::string alias_;
     db_selected_projection selected_;
     std::optional<db_relation_plan> relations_{};
+    std::vector<db_joined_relation_alias> joined_relation_aliases_{};
     std::vector<db_preload_node> preloads_;
     bool with_deleted_{false};
 };
@@ -462,6 +467,7 @@ public:
     void insert_from_builder(std::span<const std::string_view> columns, const db_query_builder_core& source);
     void insert_from_query(std::span<const std::string_view> columns, const db_query& source);
     void on_conflict(const db_conflict_options& options);
+    void with_builder(std::string_view name, const db_query_builder_core& source, const db_cte_options& options);
     void with_query(std::string_view name, const db_query& source, const db_cte_options& options);
     void with_values(std::string_view name, const db_values_builder& values);
     void returning(std::span<const db_selection> fields);
@@ -553,8 +559,8 @@ public:
     RUVIA_DETAIL_REPO_FLUENT(db_query_builder, join, (db_join_type type, const db_query& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}), core_.join_query(type, source_value, alias, on, options))
     RUVIA_DETAIL_REPO_FLUENT(db_query_builder, join_cte, (db_join_type type, std::string_view name, std::string_view alias, const db_predicate& on = {}), core_.join_cte(type, name, alias, on))
     RUVIA_DETAIL_REPO_FLUENT(db_query_builder, join_cte_using, (db_join_type type, std::string_view name, std::string_view alias, argument_list<std::string_view> using_columns), core_.join_cte_using(type, name, alias, using_columns.span()))
-    RUVIA_DETAIL_REPO_FLUENT(db_query_builder, left_join, (std::string_view relation, std::string_view alias, const db_predicate& condition = {}), detail::db_relation_plan::template join_relation<entity_type>(core_.raw_query(), core_.alias(), relation, alias, db_join_type::left, core_.import_predicate(condition)))
-    RUVIA_DETAIL_REPO_FLUENT(db_query_builder, inner_join, (std::string_view relation, std::string_view alias, const db_predicate& condition = {}), detail::db_relation_plan::template join_relation<entity_type>(core_.raw_query(), core_.alias(), relation, alias, db_join_type::inner, core_.import_predicate(condition)))
+    RUVIA_DETAIL_REPO_FLUENT(db_query_builder, left_join, (std::string_view relation, std::string_view alias, const db_predicate& condition = {}), detail::db_relation_plan::template join_relation<entity_type>(core_.raw_query(), core_.alias(), core_.joined_relation_aliases(), core_.relations() ? std::addressof(*core_.relations()) : nullptr, relation, alias, db_join_type::left, core_.import_predicate(condition)))
+    RUVIA_DETAIL_REPO_FLUENT(db_query_builder, inner_join, (std::string_view relation, std::string_view alias, const db_predicate& condition = {}), detail::db_relation_plan::template join_relation<entity_type>(core_.raw_query(), core_.alias(), core_.joined_relation_aliases(), core_.relations() ? std::addressof(*core_.relations()) : nullptr, relation, alias, db_join_type::inner, core_.import_predicate(condition)))
     RUVIA_DETAIL_REPO_FLUENT_T((template <typename joined_type>), db_query_builder, left_join, (std::string_view alias, const db_predicate& on = {}), (void)join<joined_type>(db_join_type::left, alias, on))
     RUVIA_DETAIL_REPO_FLUENT_T((template <typename joined_type>), db_query_builder, inner_join, (std::string_view alias, const db_predicate& on = {}), (void)join<joined_type>(db_join_type::inner, alias, on))
     RUVIA_DETAIL_REPO_FLUENT_T((template <typename source, typename source_executor>), db_query_builder, left_join, (const db_query_builder<source, source_executor>& source_value, std::string_view alias, const db_predicate& on = {}, const db_source_options& options = {}), (void)join(db_join_type::left, source_value, alias, on, options))
@@ -580,6 +586,7 @@ public:
     db_query_builder&& with_relations(argument_list<std::string_view> paths) && RUVIA_LIFETIMEBOUND {
         return std::move(with_relations(paths.span()));
     }
+    RUVIA_DETAIL_REPO_FLUENT_T((template <typename source, typename source_executor>), db_query_builder, with, (std::string_view name, const db_query_builder<source, source_executor>& source_value, const db_cte_options& options = {}), core_.with_builder(name, source_value.core_, options))
     RUVIA_DETAIL_REPO_FLUENT_T((template <typename source_type> requires requires(const source_type& source) { { source.query() } -> std::same_as<const db_query&>; }), db_query_builder, with, (std::string_view name, const source_type& source, const db_cte_options& options = {}), core_.with_query(name, source.query(), options))
     RUVIA_DETAIL_REPO_FLUENT(db_query_builder, with, (std::string_view name, const db_query& source_value, const db_cte_options& options = {}), core_.with_query(name, source_value, options))
     RUVIA_DETAIL_REPO_FLUENT(db_query_builder, with, (std::string_view name, const db_values_builder& values), core_.with_values(name, values))
@@ -842,6 +849,7 @@ public:
     RUVIA_DETAIL_REPO_FLUENT_T((template <typename source, typename source_executor>), db_write_query_builder, insert_from, (argument_list<std::string_view> column_list, const db_query_builder<source, source_executor>& source_value), core_.insert_from_builder(column_list.span(), source_value.core_))
     RUVIA_DETAIL_REPO_FLUENT(db_write_query_builder, insert_from, (argument_list<std::string_view> column_list, const db_query& source_value), core_.insert_from_query(column_list.span(), source_value))
     RUVIA_DETAIL_REPO_FLUENT(db_write_query_builder, on_conflict, (const db_conflict_options& options), core_.on_conflict(options))
+    RUVIA_DETAIL_REPO_FLUENT_T((template <typename source, typename source_executor>), db_write_query_builder, with, (std::string_view name, const db_query_builder<source, source_executor>& source_value, const db_cte_options& options = {}), core_.with_builder(name, source_value.core_, options))
     RUVIA_DETAIL_REPO_FLUENT_T((template <typename source_type> requires requires(const source_type& source) { { source.query() } -> std::same_as<const db_query&>; }), db_write_query_builder, with, (std::string_view name, const source_type& source, const db_cte_options& options = {}), core_.with_query(name, source.query(), options))
     RUVIA_DETAIL_REPO_FLUENT(db_write_query_builder, with, (std::string_view name, const db_query& source_value, const db_cte_options& options = {}), core_.with_query(name, source_value, options))
     RUVIA_DETAIL_REPO_FLUENT(db_write_query_builder, with, (std::string_view name, const db_values_builder& values), core_.with_values(name, values))
@@ -997,8 +1005,9 @@ public:
     [[nodiscard]] task<db_exec_result> insert(std::span<const entity_type> entities) const {
         return insert_builder(entities).execute();
     }
-    // Incremental dirty-field UPDATE keyed by primary key; short-circuits
-    // without touching the database when no writable non-key column is dirty.
+    // Incremental dirty-field UPDATE keyed by primary key (and optimistic-lock
+    // version column when declared); short-circuits without touching the
+    // database when no writable non-key/non-version column is dirty.
     [[nodiscard]] task<db_exec_result> update(const entity_type& entity) const {
         if constexpr (detail::db_primary_key_count<entity_type>() == 0) {
             throw std::invalid_argument("repository update requires an entity primary key");
@@ -1011,12 +1020,17 @@ public:
                     throw std::invalid_argument("repository update requires all primary key values");
                 }
                 query.and_where(query.binary(query.column(c_type::name.view()), detail::db_binary_op::equal, detail::entity_column_value<entity_type, c_type>(query, entity)));
+            } else if constexpr (c_type::options.version_) {
+                if (!entity.template is_set<c_type::name>() || entity.template is_null<c_type::name>()) {
+                    throw std::invalid_argument("repository update requires loaded version column value");
+                }
+                query.and_where(query.binary(query.column(c_type::name.view()), detail::db_binary_op::equal, detail::entity_column_value<entity_type, c_type>(query, entity)));
             }
         });
         std::array<db_assignment, column_capacity> dirty_assignments{};
         std::size_t dirty_count = 0;
         detail::for_each_descriptor<typename entity_type::columns_type>([&]<typename c_type, std::size_t> {
-            if constexpr (!c_type::options.primary_key_ && detail::is_writable_db_column<c_type>()) {
+            if constexpr (!c_type::options.primary_key_ && !c_type::options.version_ && detail::is_writable_db_column<c_type>()) {
                 if (entity.template is_dirty<c_type::name>()) {
                     dirty_assignments[dirty_count++] = {c_type::name.view(), db_expr(detail::entity_column_value<entity_type, c_type>(query, entity), {}, db_qualifier_binding::explicit_alias)};
                 }

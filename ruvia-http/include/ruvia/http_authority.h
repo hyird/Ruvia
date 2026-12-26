@@ -74,6 +74,8 @@ public:
         return port_kind_ == http_authority_port_kind::value ? port_number(port_) : default_port;
     }
 
+    friend constexpr bool operator==(const http_authority_view&, const http_authority_view&) noexcept = default;
+
 private:
     friend struct detail::http_authority_view_access;
 
@@ -122,13 +124,10 @@ public:
     // the scheme default.
     http_origin_view(http_scheme scheme, http_origin_options options);
 
-    [[nodiscard]] static http_origin_view http(http_origin_options options) {
-        return http_origin_view(http_scheme::http, options);
-    }
-
-    [[nodiscard]] static http_origin_view https(http_origin_options options) {
-        return http_origin_view(http_scheme::https, options);
-    }
+    // Parses an HTTP(S) origin ("http://host[:port]" or "https://host[:port]")
+    // without userinfo, path, query or fragment, borrowing the host slice.
+    [[nodiscard]] static std::optional<http_origin_view> try_parse(borrowed_text value RUVIA_LIFETIMEBOUND) noexcept;
+    explicit http_origin_view(borrowed_text value RUVIA_LIFETIMEBOUND);
 
     [[nodiscard]] constexpr http_scheme scheme() const noexcept {
         return scheme_;
@@ -143,7 +142,14 @@ public:
         return port_;
     }
 
+    friend bool operator==(const http_origin_view& left, const http_origin_view& right) noexcept;
+
 private:
+    constexpr http_origin_view(http_scheme scheme, std::string_view host, port_number port) noexcept :
+        host_(host),
+        port_(port),
+        scheme_(scheme) {}
+
     std::string_view host_;
     port_number port_;
     http_scheme scheme_;
@@ -153,5 +159,8 @@ private:
 // includes the port only when it differs from the scheme's default. The
 // returned string owns its bytes; the origin remains borrowed.
 [[nodiscard]] std::string format_http_origin_authority(const http_origin_view& origin);
+
+// Serializes "<scheme>://<authority>" (lowercase scheme, default port omitted).
+[[nodiscard]] std::string format_http_origin(const http_origin_view& origin);
 
 }  // namespace ruvia

@@ -241,6 +241,10 @@ std::optional<std::string_view> http_response::header(std::string_view name) con
     return headers_.header(name);
 }
 
+http_unique_field_lookup http_response::unique_header(std::string_view name) const& noexcept {
+    return headers_.unique_header(name);
+}
+
 void http_response::header(std::string_view key, std::string_view value, http_response_header_mode mode) {
     headers_.header(key, value, mode);
 }
@@ -255,6 +259,10 @@ void http_response::allow_methods(std::uint32_t method_mask, argument_list<std::
 
 void http_response::remove_header(std::string_view key) {
     headers_.remove_header(key);
+}
+
+void http_response::clear_headers() noexcept {
+    headers_.clear();
 }
 
 void http_response::set_cookie(const set_cookie_plan& plan) {
@@ -277,10 +285,6 @@ void http_response::status(http_status_code status_code) {
 
 void http_response::transfer_headers_from(const http_response& source_value, http_response_header_transfer mode) {
     headers_.transfer_from(source_value.headers_, mode);
-}
-
-void http_response::body(std::string_view value) {
-    body_.set_owned(value);
 }
 
 void http_response::static_body(static_text value) noexcept {

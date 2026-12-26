@@ -244,6 +244,76 @@ private:
     bool awaiting_nearest_trusted_{false};
 };
 
+[[nodiscard]] std::optional<http_scheme> resolve_x_forwarded_proto_single(const http_header_range_view& headers) noexcept {
+    std::string_view single_value{};
+    std::size_t line_count = 0;
+    for (const auto& field : headers) {
+        if (http_ascii_equals_ignore_case(field.name(), "X-Forwarded-Proto")) {
+            single_value = field.value();
+            ++line_count;
+        }
+    }
+    if (line_count != 1) {
+        return std::nullopt;
+    }
+    const auto trimmed = http_trim_ows(single_value);
+    if (trimmed.empty() || trimmed.find(',') != std::string_view::npos) {
+        return std::nullopt;
+    }
+    return parse_forwarded_http_scheme(trimmed);
+}
+
+[[nodiscard]] std::optional<http_scheme> resolve_x_forwarded_proto_chain(const http_header_range_view& headers, std::size_t hops_from_right) noexcept {
+    std::size_t proto_count = 0;
+    for (const auto& field : headers) {
+        if (!http_ascii_equals_ignore_case(field.name(), "X-Forwarded-Proto")) {
+            continue;
+        }
+        http_visit_comma_separated_quoted_field_items(field.value(), [&](std::string_view item) noexcept {
+            if (!item.empty()) {
+                ++proto_count;
+            }
+            return true;
+        });
+    }
+    if (proto_count == 0) {
+        return std::nullopt;
+    }
+    // A single X-Forwarded-Proto value represents the edge protocol set by the
+    // trusted gateway; multi-hop lists right-align with trusted XFF hops so
+    // client-prepended entries cannot force a scheme downgrade or upgrade.
+    std::size_t target_proto_index = 0;
+    if (proto_count > 1) {
+        if (proto_count <= hops_from_right) {
+            return std::nullopt;
+        }
+        target_proto_index = proto_count - 1 - hops_from_right;
+    }
+    std::size_t current_index = 0;
+    std::optional<http_scheme> matched_scheme{};
+    for (const auto& field : headers) {
+        if (!http_ascii_equals_ignore_case(field.name(), "X-Forwarded-Proto")) {
+            continue;
+        }
+        http_visit_comma_separated_quoted_field_items(field.value(), [&](std::string_view item) noexcept {
+            if (item.empty()) {
+                return true;
+            }
+            if (current_index == target_proto_index) {
+                matched_scheme = parse_forwarded_http_scheme(item);
+                ++current_index;
+                return false;
+            }
+            ++current_index;
+            return true;
+        });
+        if (current_index > target_proto_index) {
+            break;
+        }
+    }
+    return matched_scheme;
+}
+
 [[nodiscard]] std::optional<http_client_ip_result> resolve_from_header(const http_client_ip_extractor& extractor, const ip_address& normalized_peer, std::string_view header_name, http_forwarded_header_kind kind, const http_header_range_view& headers) noexcept {
     if (kind == http_forwarded_header_kind::single_ip) {
         std::string_view single_value{};
@@ -265,7 +335,8 @@ private:
         if (!parsed.has_value() || extractor.is_trusted_proxy(*parsed)) {
             return std::nullopt;
         }
-        return http_client_ip_result{.address_ = *parsed, .from_forwarded_header_ = true, .scheme_ = std::nullopt};
+        const auto scheme = extractor.trust_x_forwarded_proto() ? resolve_x_forwarded_proto_single(headers) : std::nullopt;
+        return http_client_ip_result{.address_ = *parsed, .from_forwarded_header_ = true, .scheme_ = scheme};
     }
 
     forwarding_chain chain;
@@ -290,27 +361,8 @@ private:
     }
     auto resolved = chain.client();
     if (kind == http_forwarded_header_kind::comma_separated_list && extractor.trust_x_forwarded_proto() && http_ascii_equals_ignore_case(header_name, "X-Forwarded-For")) {
-        std::size_t proto_count = 0;
-        std::optional<http_scheme> matched_scheme{};
-        const auto target_index = chain.client_index();
-        for (const auto& field : headers) {
-            if (!http_ascii_equals_ignore_case(field.name(), "X-Forwarded-Proto")) {
-                continue;
-            }
-            http_visit_comma_separated_quoted_field_items(field.value(), [&](std::string_view item) noexcept {
-                if (item.empty()) {
-                    return true;
-                }
-                if (proto_count == target_index) {
-                    matched_scheme = parse_forwarded_http_scheme(item);
-                }
-                ++proto_count;
-                return true;
-            });
-        }
-        if (proto_count == chain.size()) {
-            resolved.scheme_ = matched_scheme;
-        }
+        const auto hops_from_right = chain.size() - 1 - chain.client_index();
+        resolved.scheme_ = resolve_x_forwarded_proto_chain(headers, hops_from_right);
     }
     if (!resolved.address_.has_value() && !resolved.scheme_.has_value()) {
         return std::nullopt;

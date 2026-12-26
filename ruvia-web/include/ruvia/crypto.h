@@ -127,6 +127,9 @@ inline constexpr std::size_t secure_token_size = 48;
 // returns a view into `buffer`; throws std::runtime_error on CSPRNG failure.
 [[nodiscard]] std::string_view generate_secure_token(std::span<char, secure_token_size> buffer RUVIA_LIFETIMEBOUND);
 
+// Minimum HMAC-SHA256 secret size required for signed cookies (256 bits).
+inline constexpr std::size_t min_cookie_secret_bytes = 32;
+
 // Base64(HMAC-SHA256) character width of a signed cookie signature.
 inline constexpr std::size_t cookie_signature_size = 44;
 

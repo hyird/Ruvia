@@ -43,7 +43,7 @@ namespace ruvia::detail {
 
 // Keep writes through the default (unindexed) mapping searchable too.
 [[nodiscard]] constexpr bool redis_has_tag_shadow(redis_column_kind kind) noexcept {
-    return kind == redis_column_kind::text || kind == redis_column_kind::bool_;
+    return kind == redis_column_kind::text || kind == redis_column_kind::bool_ || kind == redis_column_kind::signed_value || kind == redis_column_kind::unsigned_value;
 }
 
 class redis_orm_write_builder final {
@@ -213,11 +213,11 @@ inline constexpr std::uint64_t redis_find_default_limit = 100;
 
 // Redis filters, projection and pagination.
 struct redis_find_options final {
+    borrowed_span<borrowed_text> select_{};
     redis_predicate where_{};
     std::optional<redis_order_term> order_{};
     std::optional<query_row_count> offset_{};
     std::optional<query_row_count> limit_{};
-    borrowed_span<borrowed_text> select_{};
 };
 
 enum class redis_index_kind : std::uint8_t {

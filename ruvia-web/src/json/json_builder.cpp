@@ -153,6 +153,19 @@ mutable_json mutable_json::materialize(indexed_json_cursor cursor) {
     return mutable_json(raw_token{std::string(cursor.view()), kind});
 }
 
+mutable_json mutable_json::from_serialized_object(std::string wire) {
+    model_parse_options unbounded{
+        .max_array_elements_ = (std::numeric_limits<std::size_t>::max)(),
+        .max_representation_bytes_ = (std::numeric_limits<std::size_t>::max)(),
+        .max_scanned_tokens_ = (std::numeric_limits<std::size_t>::max)(),
+    };
+    const auto parsed = json_object_view::parse(wire, unbounded);
+    if (!parsed) {
+        throw std::runtime_error(std::string(parsed.error().message()));
+    }
+    return materialize(detail::json_token_options_access::cursor(*parsed));
+}
+
 json_node_kind mutable_json::kind() const noexcept {
     if (std::holds_alternative<std::nullptr_t>(storage_)) {
         return json_node_kind::null;

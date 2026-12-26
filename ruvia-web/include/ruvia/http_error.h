@@ -35,8 +35,10 @@ struct http_error_view final {
     borrowed_text status_text_{};
     borrowed_validation_issues validation_issues_{};
     borrowed_text accepted_codings_{};
-    // The router's complete Allow field value, including extension methods.
-    borrowed_text allowed_methods_{};
+    // Known-method bitmask (http_known_method_bit) and registered extension
+    // method tokens allowed on the target resource for 405 Method Not Allowed.
+    std::uint32_t allowed_methods_{0};
+    borrowed_span<std::string_view> extension_methods_{};
 
     [[nodiscard]] constexpr http_status_code status() const noexcept {
         return status_;
@@ -66,8 +68,16 @@ struct http_error_view final {
         return accepted_codings_.view();
     }
 
-    [[nodiscard]] constexpr std::string_view allowed_methods() const noexcept {
-        return allowed_methods_.view();
+    [[nodiscard]] constexpr std::uint32_t allowed_methods() const noexcept {
+        return allowed_methods_;
+    }
+
+    [[nodiscard]] constexpr std::span<const std::string_view> extension_methods() const noexcept {
+        return extension_methods_.view();
+    }
+
+    [[nodiscard]] constexpr bool has_allowed_methods() const noexcept {
+        return allowed_methods_ != 0 || !extension_methods_.empty();
     }
 
     [[nodiscard]] http_error_value to_owned() const;
@@ -80,6 +90,7 @@ struct http_error_view final {
 class http_error_value final {
 public:
     http_error_value() noexcept = default;
+    ~http_error_value() = default;
 
     explicit http_error_value(http_status_code status) noexcept :
         status_(status) {}
@@ -92,9 +103,18 @@ public:
         details_(view_value.details()),
         validation_issues_(view_value.validation_issues().begin(), view_value.validation_issues().end()),
         accepted_codings_(view_value.accepted_codings()),
-        allowed_methods_(view_value.allowed_methods()) {}
+        allowed_methods_(view_value.allowed_methods()) {
+        const auto extensions = view_value.extension_methods();
+        if (!extensions.empty()) {
+            extension_methods_.reserve(extensions.size());
+            for (const auto token : extensions) {
+                extension_methods_.emplace_back(token);
+            }
+            rebuild_extension_method_views();
+        }
+    }
 
-    explicit http_error_value(http_status_code status, std::string code, std::string message = {}, std::string details = {}, std::string status_text = {}, std::vector<validation_issue> validation_issues = {}, std::string accepted_codings = {}, std::string allowed_methods = {}) noexcept :
+    explicit http_error_value(http_status_code status, std::string code, std::string message = {}, std::string details = {}, std::string status_text = {}, std::vector<validation_issue> validation_issues = {}, std::string accepted_codings = {}, std::uint32_t allowed_methods = 0, std::vector<std::string> extension_methods = {}) :
         status_(status),
         status_text_(std::move(status_text)),
         code_(std::move(code)),
@@ -102,7 +122,64 @@ public:
         details_(std::move(details)),
         validation_issues_(std::move(validation_issues)),
         accepted_codings_(std::move(accepted_codings)),
-        allowed_methods_(std::move(allowed_methods)) {}
+        allowed_methods_(allowed_methods),
+        extension_methods_(std::move(extension_methods)) {
+        rebuild_extension_method_views();
+    }
+
+    http_error_value(const http_error_value& other) :
+        status_(other.status_),
+        status_text_(other.status_text_),
+        code_(other.code_),
+        message_(other.message_),
+        details_(other.details_),
+        validation_issues_(other.validation_issues_),
+        accepted_codings_(other.accepted_codings_),
+        allowed_methods_(other.allowed_methods_),
+        extension_methods_(other.extension_methods_) {
+        rebuild_extension_method_views();
+    }
+
+    http_error_value& operator=(const http_error_value& other) {
+        if (this != &other) {
+            http_error_value copy(other);
+            *this = std::move(copy);
+        }
+        return *this;
+    }
+
+    http_error_value(http_error_value&& other) noexcept :
+        status_(other.status_),
+        status_text_(std::move(other.status_text_)),
+        code_(std::move(other.code_)),
+        message_(std::move(other.message_)),
+        details_(std::move(other.details_)),
+        validation_issues_(std::move(other.validation_issues_)),
+        accepted_codings_(std::move(other.accepted_codings_)),
+        allowed_methods_(std::exchange(other.allowed_methods_, 0)),
+        extension_methods_(std::move(other.extension_methods_)),
+        extension_method_views_(std::move(other.extension_method_views_)) {
+        other.extension_methods_.clear();
+        other.extension_method_views_.clear();
+    }
+
+    http_error_value& operator=(http_error_value&& other) noexcept {
+        if (this != &other) {
+            status_ = other.status_;
+            status_text_ = std::move(other.status_text_);
+            code_ = std::move(other.code_);
+            message_ = std::move(other.message_);
+            details_ = std::move(other.details_);
+            validation_issues_ = std::move(other.validation_issues_);
+            accepted_codings_ = std::move(other.accepted_codings_);
+            allowed_methods_ = std::exchange(other.allowed_methods_, 0);
+            extension_methods_ = std::move(other.extension_methods_);
+            extension_method_views_ = std::move(other.extension_method_views_);
+            other.extension_methods_.clear();
+            other.extension_method_views_.clear();
+        }
+        return *this;
+    }
 
     [[nodiscard]] http_error_view view() const& noexcept RUVIA_LIFETIMEBOUND {
         return {
@@ -114,6 +191,7 @@ public:
             .validation_issues_ = validation_issues_,
             .accepted_codings_ = accepted_codings_,
             .allowed_methods_ = allowed_methods_,
+            .extension_methods_ = extension_method_views_,
         };
     }
     http_error_view view() const&& = delete;
@@ -157,12 +235,30 @@ public:
     }
     std::string_view accepted_codings() const&& = delete;
 
-    [[nodiscard]] std::string_view allowed_methods() const& noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] constexpr std::uint32_t allowed_methods() const noexcept {
         return allowed_methods_;
     }
-    std::string_view allowed_methods() const&& = delete;
+
+    [[nodiscard]] std::span<const std::string_view> extension_methods() const& noexcept RUVIA_LIFETIMEBOUND {
+        return extension_method_views_;
+    }
+    std::span<const std::string_view> extension_methods() const&& = delete;
+
+    [[nodiscard]] constexpr bool has_allowed_methods() const noexcept {
+        return allowed_methods_ != 0 || !extension_method_views_.empty();
+    }
 
 private:
+    void rebuild_extension_method_views() {
+        extension_method_views_.clear();
+        if (!extension_methods_.empty()) {
+            extension_method_views_.reserve(extension_methods_.size());
+            for (const auto& token : extension_methods_) {
+                extension_method_views_.emplace_back(token);
+            }
+        }
+    }
+
     http_status_code status_{http_status::internal_server_error};
     std::string status_text_{};
     std::string code_{};
@@ -170,7 +266,9 @@ private:
     std::string details_{};
     std::vector<validation_issue> validation_issues_{};
     std::string accepted_codings_{};
-    std::string allowed_methods_{};
+    std::uint32_t allowed_methods_{0};
+    std::vector<std::string> extension_methods_{};
+    std::vector<std::string_view> extension_method_views_{};
 };
 
 inline http_error_value http_error_view::to_owned() const {

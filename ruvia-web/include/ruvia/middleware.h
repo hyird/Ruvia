@@ -411,7 +411,7 @@ template <typename middleware_type>
 }
 
 template <typename middleware_type>
-concept scoped_middleware = middleware<middleware_type> && !is_model_validator_modifier<middleware_type> && !middleware_runs_on_unmatched_requests<middleware_type>();
+concept scoped_middleware = middleware<middleware_type> && !is_model_validator_modifier<middleware_type>;
 
 // A request-body ceiling this middleware declares for the routes it is on, or 0
 // for none. Read by the server BEFORE the body is accepted, which is why it

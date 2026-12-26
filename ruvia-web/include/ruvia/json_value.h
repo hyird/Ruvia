@@ -1537,10 +1537,10 @@ struct json_model_codec<basic_json_token<object_only, borrowed>> final {
     [[nodiscard]] static std::string serialize(const token_type& value) {
         return to_json(value);
     }
-    [[nodiscard]] static tl::expected<token_type, model_parse_error> parse(std::string_view text)
+    [[nodiscard]] static tl::expected<token_type, model_parse_error> parse(std::string_view text, model_parse_options options = {})
         requires(!borrowed)
     {
-        return token_type::parse(text);
+        return token_type::parse(text, options);
     }
 };
 

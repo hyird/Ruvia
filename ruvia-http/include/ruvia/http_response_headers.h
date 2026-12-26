@@ -125,12 +125,15 @@ public:
 
     [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const& noexcept RUVIA_LIFETIMEBOUND;
     [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const&& = delete;
+    [[nodiscard]] unique_lookup<std::string_view> unique_header(std::string_view name) const& noexcept RUVIA_LIFETIMEBOUND;
+    unique_lookup<std::string_view> unique_header(std::string_view name) const&& = delete;
     // Copies caller bytes, or uses a library constant with the same content.
     // Inputs may borrow current header storage. Refresh views after mutation.
     void header(std::string_view key, std::string_view value, http_response_header_mode mode = http_response_header_mode::replace);
     // Replaces Content-Type with a library constant.
     void content_type(http_content_type type);
     void remove_header(std::string_view key);
+    void clear() noexcept;
     // Replace cookies with the same name, Domain/Path scope, and Partitioned
     // state; partitioned and unpartitioned cookies may coexist.
     void set_cookie(const set_cookie_plan& plan);
@@ -213,7 +216,6 @@ private:
     // already be released.
     void truncate(iterator new_end) noexcept;
     http_response_header& append_prepared_header(http_response_header header) noexcept;
-    void clear() noexcept;
     void move_from(http_response_headers&& other) noexcept;
 
     std::vector<http_response_header> heap_;

@@ -262,8 +262,8 @@ void require_redis_exact_number(double value) {
 void require_index_fits_column(redis_index_kind index_kind, redis_column_kind column_kind) {
     switch (index_kind) {
         case redis_index_kind::tag:
-            if (column_kind != redis_column_kind::text && column_kind != redis_column_kind::bool_) {
-                throw std::invalid_argument("Redis TAG indexes require string or boolean columns");
+            if (column_kind != redis_column_kind::text && column_kind != redis_column_kind::bool_ && column_kind != redis_column_kind::signed_value && column_kind != redis_column_kind::unsigned_value) {
+                throw std::invalid_argument("Redis TAG indexes require string, boolean or integer columns");
             }
             return;
         case redis_index_kind::text:
@@ -343,13 +343,28 @@ using redis_numeric_bound_buffer = std::array<char, redis_scalar_scratch_size + 
     return std::string_view(buffer.data() + offset - 1, number.size() + 1);
 }
 
-// TAG indexes only cover text and boolean columns.
-[[nodiscard]] std::string_view raw_tag_value(const redis_literal& value, redis_column_kind column_kind) {
+// TAG indexes cover text, boolean, and exact 64-bit integer columns.
+[[nodiscard]] std::string_view raw_tag_value(const redis_literal& value, redis_column_kind column_kind, std::span<char, redis_scalar_scratch_size> scratch) {
     if (value.kind() == redis_literal_kind::string && column_kind == redis_column_kind::text) {
         return value.text();
     }
     if (value.kind() == redis_literal_kind::boolean && column_kind == redis_column_kind::bool_) {
         return value.boolean_value() ? std::string_view("1") : std::string_view("0");
+    }
+    if (column_kind == redis_column_kind::signed_value || column_kind == redis_column_kind::unsigned_value) {
+        constexpr auto max_signed = static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)());
+        if (value.kind() == redis_literal_kind::signed_integer) {
+            if (column_kind == redis_column_kind::unsigned_value && value.signed_value() < 0) {
+                throw std::invalid_argument("Redis TAG integer predicate value is out of range for unsigned column");
+            }
+            return encode_redis_number(value.signed_value(), scratch);
+        }
+        if (value.kind() == redis_literal_kind::unsigned_integer) {
+            if (column_kind == redis_column_kind::signed_value && value.unsigned_value() > max_signed) {
+                throw std::invalid_argument("Redis TAG integer predicate value is out of range for signed column");
+            }
+            return encode_redis_number(value.unsigned_value(), scratch);
+        }
     }
     throw std::invalid_argument("Redis TAG predicate value type does not match column");
 }
@@ -636,7 +651,8 @@ void append_tag_comparison(std::string& output, std::string_view field, const re
         append_null_comparison(output, field, redis_index_kind::tag, operation, "unsupported NULL TAG comparison");
         return;
     }
-    const auto raw = raw_tag_value(value, column_kind);
+    redis_scalar_scratch_type scratch{};
+    const auto raw = raw_tag_value(value, column_kind, scratch);
     if (operation == redis_predicate_op::equal) {
         append_tag_term(output, field, raw);
     } else if (operation == redis_predicate_op::not_equal) {
@@ -823,7 +839,8 @@ private:
                 throw std::invalid_argument("Redis primary key cannot be empty");
             }
             if (kind == redis_index_kind::tag) {
-                append_tag_term(output, field, raw_tag_value(value, comparison.column_.kind_));
+                redis_scalar_scratch_type scratch{};
+                append_tag_term(output, field, raw_tag_value(value, comparison.column_.kind_, scratch));
             } else if (kind == redis_index_kind::text) {
                 if (value.kind() != redis_literal_kind::string) {
                     throw std::invalid_argument("Redis TEXT IN list requires string values");

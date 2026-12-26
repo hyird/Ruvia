@@ -49,6 +49,12 @@ TEST(RuviaHttp, ip_address_value_semantics_formatting_and_endpoints) {
     EXPECT_TRUE(endpoint.address() == v4 && endpoint.port() == 65535 && endpoint == ip_endpoint(v4, 65535));
     EXPECT_NE(endpoint, ip_endpoint(v4, 0));
     EXPECT_TRUE(ip_endpoint{}.port() == 0 && ip_address{}.to_string() == "0.0.0.0");
+    EXPECT_EQ(ip_endpoint("192.0.2.1:8080").to_string(), "192.0.2.1:8080");
+    EXPECT_EQ(ip_endpoint("[2001:db8::1]:443").to_string(), "[2001:db8::1]:443");
+    EXPECT_EQ(ip_endpoint("[fe80::1%12]:8443").to_string(), "[fe80::1%12]:8443");
+    EXPECT_FALSE(ip_endpoint::try_parse("192.0.2.1").has_value());
+    EXPECT_FALSE(ip_endpoint::try_parse("[192.0.2.1]:80").has_value());
+    EXPECT_FALSE(ip_endpoint::try_parse("2001:db8::1:80").has_value());
 
     constexpr std::array<std::uint8_t, 16> v6_bytes{0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
     const auto v6 = ip_address::ipv6(v6_bytes, 12);
@@ -119,9 +125,12 @@ TEST(RuviaHttp, ip_cidr_parsing_endpoints_containment_and_rejection) {
         EXPECT_FALSE(ip_cidr::try_parse(bad)) << bad;
     }
     EXPECT_THROW((void)ip_cidr("10.0.0.0/08"), std::invalid_argument);
+    EXPECT_EQ(ip_cidr(ip_address("10.0.0.0"), 8).family(), ip_address_family::ipv4);
+    EXPECT_FALSE(ip_cidr::try_from_value(ip_address("10.0.0.1"), 8).has_value());
 }
 
 TEST(RuviaHttp, ip_prefix_masking_containment_and_validation) {
+    EXPECT_TRUE(ip_prefix{}.prefix_length() == 32U && ip_prefix{}.family() == ip_address_family::ipv4 && !ip_prefix{}.contains("192.0.2.1"));
     for (const auto& [text, masked_text, last, inside, outside] : std::array<std::tuple<std::string_view, std::string_view, std::string_view, std::string_view, std::string_view>, 4>{{{"192.0.2.5/24", "192.0.2.0/24", "192.0.2.255", "192.0.2.0", "192.0.3.1"}, {"0.0.0.1/0", "0.0.0.0/0", "255.255.255.255", "203.0.113.9", "2001:db8::1"}, {"2001:db8:0:0:8000::5/65", "2001:db8::8000:0:0:0/65", "2001:db8::ffff:ffff:ffff:ffff", "2001:db8::ffff:ffff:ffff:ffff", "2001:db8::7fff:ffff:ffff:ffff"}, {"::1/0", "::/0", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "fe80::1%2", "192.0.2.1"}}}) {
         const auto parsed = ip_prefix::try_parse(text);
         ASSERT_TRUE(parsed) << text;

@@ -98,8 +98,8 @@ public:
     RUVIA_GET("/redirect", redirect);
     RUVIA_GET("/label", label);
     RUVIA_GET("/dispatch", dispatch);
-    RUVIA_GET("/csrf", csrf, csrf_middleware);
-    RUVIA_POST("/csrf", csrf, csrf_middleware);
+    RUVIA_GET("/csrf", csrf);
+    RUVIA_POST("/csrf", csrf);
     RUVIA_ALL("/any", on_item);
     RUVIA_ON((::ruvia::http_known_method::put, ::ruvia::http_known_method::delete_), ("/items/:id", "/legacy/:id"), on_item);
     RUVIA_POST("/upload/raw", upload_raw, body_limit<1024 * 1024>);
@@ -256,7 +256,8 @@ private:
         std::array<http_header_view, 1> push_hdr{};
         std::size_t n = 0;
         if (proto == http_protocol_version::http2) {
-            const bool pushed = c.push({.scheme_ = conn.tls() ? "https" : "http", .authority_ = c.request().header("host").value_or(conn.tls() ? "localhost:8444" : "localhost:8080"), .target_ = "/api/features/asset"});
+            const auto host = c.request().host();
+            const bool pushed = c.push({.scheme_ = conn.tls() ? "https" : "http", .authority_ = !host.empty() ? host : (conn.tls() ? "localhost:8444" : "localhost:8080"), .target_ = "/api/features/asset"});
             push_hdr[n++] = {"X-Push-Accepted", pushed ? "yes" : "no"};
         }
         co_return c.text("interim, priorities, advertisements, and push\n", {.headers_ = std::span(push_hdr).first(n), .priority_ = http_priority_fields{.urgency_ = 2, .incremental_ = true}});
@@ -284,6 +285,7 @@ int main() {
         app.append_listener(std::move(listener))
             .set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
             .set_server_config({.max_buffered_body_bytes_ = 16 * 1024 * 1024, .max_stream_body_bytes_ = std::nullopt, .compression_ = ruvia::compression_config{.min_bytes_ = 16}})
+            .use_at<ruvia::csrf_middleware>({.prefix_ = "/api/csrf"}, ruvia::csrf_config{.secret_ = std::string(example::signing_key())})
             .on_error(&app_error_handler)
             .on_error_at({.prefix_ = "/api", .handler_ = &api_error})
             .on_not_found_at({.prefix_ = "/api", .handler_ = &api_not_found})

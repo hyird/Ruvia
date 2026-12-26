@@ -104,6 +104,10 @@ template <typename slot_type, typename input_type>
             slot.mark_null();
             state = parse_slot_state::valid;
             return true;
+        } else if constexpr (is_ruvia_json_value<typename slot_type::value_type>) {
+            slot.emplace_parsed(typename slot_type::value_type{});
+            state = parse_slot_state::valid;
+            return true;
         }
     } else {
         const auto checkpoint = budget.element_checkpoint();
@@ -776,17 +780,17 @@ template <model_input_field t_type>
     return detail::parse_json_with_budget<t_type>(body, options);
 }
 
-template <typename model_type, typename token_type>
-    requires(model_input_field<model_type> && json_object_model<model_type> && (detail::is_ruvia_json_value<token_type> || detail::is_ruvia_json_object<token_type>))
-[[nodiscard]] tl::expected<model_type, model_parse_error> from_json(const token_type& value) {
-    return detail::parse_json_with_budget<model_type>(detail::json_token_options_access::cursor(value), detail::json_token_options_access::effective_options(value));
+template <typename value_type, typename token_type>
+    requires(model_input_field<value_type> && (detail::is_ruvia_json_value<token_type> || detail::is_ruvia_json_object<token_type>))
+[[nodiscard]] tl::expected<value_type, model_parse_error> from_json(const token_type& value) {
+    return detail::parse_json_with_budget<value_type>(detail::json_token_options_access::cursor(value), detail::json_token_options_access::effective_options(value));
 }
 
-template <typename model_type, typename token_type>
-    requires(model_input_field<model_type> && json_object_model<model_type> && (detail::is_ruvia_json_value<token_type> || detail::is_ruvia_json_object<token_type>))
-[[nodiscard]] tl::expected<model_type, model_parse_error> from_json(const token_type& value, model_parse_options options) {
+template <typename value_type, typename token_type>
+    requires(model_input_field<value_type> && (detail::is_ruvia_json_value<token_type> || detail::is_ruvia_json_object<token_type>))
+[[nodiscard]] tl::expected<value_type, model_parse_error> from_json(const token_type& value, model_parse_options options) {
     detail::validate_model_parse_options(options);
-    return detail::parse_json_with_budget<model_type>(detail::json_token_options_access::cursor(value), detail::json_token_options_access::tighten(options, detail::json_token_options_access::effective_options(value)));
+    return detail::parse_json_with_budget<value_type>(detail::json_token_options_access::cursor(value), detail::json_token_options_access::tighten(options, detail::json_token_options_access::effective_options(value)));
 }
 
 template <typename t_type>
@@ -797,10 +801,10 @@ struct json_model_codec<t_type> final {
     [[nodiscard]] static std::string serialize(const t_type& value) {
         return to_json(value);
     }
-    [[nodiscard]] static tl::expected<t_type, model_parse_error> parse(std::string_view text)
+    [[nodiscard]] static tl::expected<t_type, model_parse_error> parse(std::string_view text, model_parse_options options = {})
         requires model_input_field<t_type>
     {
-        return parse_json<t_type>(text);
+        return parse_json<t_type>(text, options);
     }
 };
 

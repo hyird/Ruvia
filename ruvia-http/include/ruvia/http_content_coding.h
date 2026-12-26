@@ -143,6 +143,13 @@ public:
     http_content_coding_field_result& operator=(const http_content_coding_field_result&) = delete;
     http_content_coding_field_result& operator=(http_content_coding_field_result&&) = delete;
 
+    [[nodiscard]] bool supported() const noexcept {
+        return std::holds_alternative<http_content_codings>(value_);
+    }
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return supported();
+    }
+
     [[nodiscard]] std::span<const http_content_coding> codings() const& noexcept RUVIA_LIFETIMEBOUND {
         if (const auto* codings = std::get_if<http_content_codings>(&value_)) {
             return std::span<const http_content_coding>(codings->data(), codings->size());

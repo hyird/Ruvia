@@ -138,6 +138,9 @@ template <typename t_type>
 struct json_model_codec;
 
 template <typename t_type>
+struct form_model_codec;
+
+template <typename t_type>
 concept json_serializable =
     requires(const std::remove_cvref_t<t_type>& value) {
         { json_model_codec<std::remove_cvref_t<t_type>>::serialize(value) } -> std::same_as<std::string>;
@@ -150,6 +153,15 @@ template <typename t_type>
 concept json_parsable = std::same_as<t_type, std::remove_cvref_t<t_type>> && requires(std::string_view text) {
     { json_model_codec<t_type>::parse(text) } -> std::same_as<tl::expected<t_type, model_parse_error>>;
 };
+
+template <typename t_type>
+concept form_serializable =
+    requires(const std::remove_cvref_t<t_type>& value) {
+        { form_model_codec<std::remove_cvref_t<t_type>>::serialize(value) } -> std::same_as<std::string>;
+    } ||
+    requires(const std::remove_cvref_t<t_type>& value) {
+        { to_form(value) } -> std::same_as<std::string>;
+    };
 
 namespace detail {
 
@@ -165,7 +177,31 @@ template <json_serializable value_type>
     }
 }
 
+template <form_serializable value_type>
+[[nodiscard]] std::string serialize_form_value(const value_type& value) {
+    using raw_type = std::remove_cvref_t<value_type>;
+    if constexpr (requires(const raw_type& v) {
+                      { form_model_codec<raw_type>::serialize(v) } -> std::same_as<std::string>;
+                  }) {
+        return form_model_codec<raw_type>::serialize(value);
+    } else {
+        return to_form(value);
+    }
+}
+
 void validate_model_parse_options(const model_parse_options& options);
+
+template <json_parsable value_type>
+[[nodiscard]] tl::expected<value_type, model_parse_error> parse_json_value_with_options(std::string_view text, model_parse_options options = {}) {
+    if constexpr (requires {
+                      { json_model_codec<value_type>::parse(text, options) } -> std::same_as<tl::expected<value_type, model_parse_error>>;
+                  }) {
+        return json_model_codec<value_type>::parse(text, options);
+    } else {
+        validate_model_parse_options(options);
+        return json_model_codec<value_type>::parse(text);
+    }
+}
 
 class model_path final {
 public:

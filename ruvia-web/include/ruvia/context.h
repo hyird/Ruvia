@@ -161,6 +161,16 @@ public:
     [[nodiscard]] task<tl::expected<std::optional<t_type>, request_bind_error>> read_form_if(operation_options operation = {}, request_model_parse_options parse_options = {}) &;
     template <detail::request_object_input t_type>
     [[nodiscard]] task<tl::expected<std::optional<t_type>, request_bind_error>> read_body_model_if(operation_options operation = {}, request_model_parse_options parse_options = {}) &;
+    template <detail::request_object_input t_type>
+    [[nodiscard]] task<tl::expected<std::optional<t_type>, request_bind_error>> read_input_if(operation_options operation = {}, request_model_parse_options parse_options = {}) &;
+    template <detail::request_object_input t_type>
+    [[nodiscard]] tl::expected<t_type, request_bind_error> read_query(request_model_parse_options parse_options = {}) const;
+    template <detail::request_object_input t_type>
+    [[nodiscard]] tl::expected<t_type, request_bind_error> read_params(request_model_parse_options parse_options = {}) const;
+    template <detail::request_object_input t_type>
+    [[nodiscard]] tl::expected<t_type, request_bind_error> read_headers(request_model_parse_options parse_options = {}) const;
+    template <detail::request_object_input t_type>
+    [[nodiscard]] tl::expected<t_type, request_bind_error> read_cookies(request_model_parse_options parse_options = {}) const;
 
     // Buffered multipart body reader; decodes supported Content-Encoding.
     // Streamed alternatives are body_stream() and multipart_stream().

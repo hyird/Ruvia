@@ -88,6 +88,7 @@ class http_client_websocket_transport;
 void set_client_request_header(std::vector<http_header>& headers, std::string_view name, std::string_view value);
 void set_client_basic_auth_header(std::vector<http_header>& headers, std::string_view username, std::string_view password);
 void set_client_bearer_auth_header(std::vector<http_header>& headers, std::string_view token);
+void append_client_request_cookie(std::vector<http_header>& headers, std::string_view name, std::string_view value);
 void append_client_request_headers(std::vector<http_header>& headers, std::span<const http_header_view> fields);
 void configure_client_request_options(http_client_request_options& target, std::shared_ptr<http_client_informational_callback>* informational_callback, http_client_request_options&& options);
 }  // namespace detail
@@ -178,6 +179,15 @@ public:
         return value_;
     }
     const value_type& value() const&& = delete;
+
+    [[nodiscard]] value_type take_value() && noexcept(std::is_nothrow_move_constructible_v<value_type>) {
+        auto extracted = std::move(value_);
+        lease_ = {};
+        return extracted;
+    }
+    value_type take_value() & = delete;
+    value_type take_value() const& = delete;
+    value_type take_value() const&& = delete;
 
 private:
     friend class http_client_response;
@@ -317,9 +327,10 @@ public:
     // Transport, budget, and payload errors return http_client_failure.
     // Include model_json.h or json_value.h where json<T>() is called.
     template <json_parsable value_type>
-    [[nodiscard]] task<tl::expected<http_client_response_json<value_type>, http_client_failure>> json(std::size_t max_bytes = default_max_buffered_body_bytes, operation_options operation = {}) & {
+    [[nodiscard]] task<tl::expected<http_client_response_json<value_type>, http_client_failure>> json(std::size_t max_bytes = default_max_buffered_body_bytes, operation_options operation = {}, model_parse_options parse_options = {}) & {
+        detail::validate_model_parse_options(parse_options);
         auto& scope = body_scope();
-        return scope.attach(decode_json<value_type>(*state_, max_bytes, std::move(operation)));
+        return scope.attach(decode_json<value_type>(*state_, max_bytes, std::move(operation), parse_options));
     }
     // Forwards status, end-to-end fields, unread body and trailers. The cold
     // operation expires with either this response or the destination. Hop-by-hop
@@ -346,11 +357,11 @@ private:
     [[nodiscard]] static task<tl::expected<void, http_client_failure>> parse_response_body(detail::http_client_response_state& state, std::size_t max_bytes, operation_options operation, detail::http_client_json_parser parse);
     [[nodiscard]] static http_client_failure make_invalid_json_failure(std::string_view message, std::vector<validation_issue> issues);
     template <json_parsable value_type>
-    static task<tl::expected<http_client_response_json<value_type>, http_client_failure>> decode_json(detail::http_client_response_state& state, std::size_t max_bytes, operation_options operation) {
+    static task<tl::expected<http_client_response_json<value_type>, http_client_failure>> decode_json(detail::http_client_response_state& state, std::size_t max_bytes, operation_options operation, model_parse_options parse_options) {
         using result_type = tl::expected<http_client_response_json<value_type>, http_client_failure>;
         std::optional<result_type> result;
-        auto parse = [&result](std::string_view text, detail::http_client_result_budget_lease&& lease) {
-            auto parsed = json_model_codec<value_type>::parse(text);
+        auto parse = [&result, &parse_options](std::string_view text, detail::http_client_result_budget_lease&& lease) {
+            auto parsed = detail::parse_json_value_with_options<value_type>(text, parse_options);
             if (parsed) {
                 result.emplace(http_client_response_json<value_type>(std::move(*parsed), std::move(lease)));
             } else {
@@ -732,6 +743,14 @@ public:
     derived_type&& bearer_auth(std::string_view token) && RUVIA_LIFETIMEBOUND {
         return std::move(bearer_auth(token));
     }
+    derived_type& cookie(std::string_view name, std::string_view value) & RUVIA_LIFETIMEBOUND {
+        derived().before_edit();
+        append_client_request_cookie(headers_, name, value);
+        return derived();
+    }
+    derived_type&& cookie(std::string_view name, std::string_view value) && RUVIA_LIFETIMEBOUND {
+        return std::move(cookie(name, value));
+    }
     derived_type& append_header(std::string_view name, std::string_view value) & RUVIA_LIFETIMEBOUND {
         derived().before_edit();
         headers_.emplace_back(name, value);
@@ -821,6 +840,17 @@ public:
     template <json_serializable value_type>
     http_client_request&& json(const value_type& value) && RUVIA_LIFETIMEBOUND {
         return std::move(json(value));
+    }
+    RUVIA_DETAIL_CLIENT_BUILDER_SETTER(http_client_request, form, (outbound_bytes url_encoded), (std::move(url_encoded)))
+    template <typename value_type>
+        requires(!std::convertible_to<const value_type&, outbound_bytes> && form_serializable<value_type>)
+    http_client_request& form(const value_type& value) & RUVIA_LIFETIMEBOUND {
+        return form(outbound_bytes(detail::serialize_form_value(value)));
+    }
+    template <typename value_type>
+        requires(!std::convertible_to<const value_type&, outbound_bytes> && form_serializable<value_type>)
+    http_client_request&& form(const value_type& value) && RUVIA_LIFETIMEBOUND {
+        return std::move(form(value));
     }
     RUVIA_DETAIL_CLIENT_BUILDER_SETTER(http_client_request, redirects, (std::size_t maximum), (maximum))
     [[nodiscard]] task<tl::expected<http_client_response, http_client_failure>> send() &&;

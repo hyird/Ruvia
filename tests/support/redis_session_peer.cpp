@@ -101,7 +101,28 @@ struct redis_session_store_peer::impl final {
             return it == store_.end() ? "$-1\r\n" : redis_bulk_reply(it->second);
         }
         if (args.size() >= 3 && args[0] == "SET") {
-            return store_.emplace(args[1], args[2]).second ? "+OK\r\n" : "$-1\r\n";
+            bool nx = false;
+            bool xx = false;
+            for (std::size_t i = 3; i < args.size(); ++i) {
+                if (args[i] == "NX") {
+                    nx = true;
+                } else if (args[i] == "XX") {
+                    xx = true;
+                }
+            }
+            if (xx) {
+                const auto it = store_.find(args[1]);
+                if (it == store_.end()) {
+                    return "$-1\r\n";
+                }
+                it->second = args[2];
+                return "+OK\r\n";
+            }
+            if (nx) {
+                return store_.emplace(args[1], args[2]).second ? "+OK\r\n" : "$-1\r\n";
+            }
+            store_[args[1]] = args[2];
+            return "+OK\r\n";
         }
         if (args.size() == 2 && args[0] == "DEL") {
             return ":" + std::to_string(store_.erase(args[1])) + "\r\n";

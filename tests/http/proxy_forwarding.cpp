@@ -139,7 +139,7 @@ TEST(RuviaHttpPublicApi, proxy_target_normalization_and_max_forwards) {
             EXPECT_EQ(storage, "unchanged");
         }
         std::array<char, 1024> fwd_buf{};
-        forward_h1(http_origin_view::http({.host_ = "example.test", .port_ = 8080}), {.method_ = proxy.request().method(), .target_ = target}, fwd_buf, origin);
+        forward_h1(http_origin_view(http_scheme::http, {.host_ = "example.test", .port_ = 8080}), {.method_ = proxy.request().method(), .target_ = target}, fwd_buf, origin);
         EXPECT_EQ(origin.request().target(), expected);
     }
 
@@ -167,7 +167,7 @@ TEST(RuviaHttpPublicApi, forwarded_preserves_wire_values_and_decodes_quoted_pair
         const std::array fields{http_header_view{"Forwarded", value}, http_header_view{"forwarded", trailing}};
         std::array<char, 1024> wire_buf{};
         http1_server_request_parser upstream;
-        forward_h1(http_origin_view::https({.host_ = "example.test"}), {.headers_ = fields}, wire_buf, upstream, "\r\nForwarded: " + std::string(value) + "\r\nforwarded: " + std::string(trailing) + "\r\n");
+        forward_h1(http_origin_view(http_scheme::https, {.host_ = "example.test"}), {.headers_ = fields}, wire_buf, upstream, "\r\nForwarded: " + std::string(value) + "\r\nforwarded: " + std::string(trailing) + "\r\n");
         const auto resolved = extractor.resolve("127.0.0.1", upstream.request().headers());
         ASSERT_TRUE(resolved);
         EXPECT_EQ(resolved->address().to_string(), address);
@@ -176,7 +176,7 @@ TEST(RuviaHttpPublicApi, forwarded_preserves_wire_values_and_decodes_quoted_pair
 }
 
 TEST(RuviaHttpPublicApi, proxy_via_forwarding_and_list_field_combination) {
-    const auto peer = http_origin_view::http({.host_ = "example.test"});
+    const auto peer = http_origin_view(http_scheme::http, {.host_ = "example.test"});
     http1_server_request_parser incoming, next_hop, origin;
     ASSERT_TRUE(incoming.parse("GET / HTTP/1.0\r\nHost: example.test\r\nVia: example+relay/v1-beta\tedge.test:8080\t(edge, east (build \\) 7)), 2 regional\r\nvia: 1.1 ingress.test\r\n\r\n").holds<decode_complete>());
     ASSERT_EQ(incoming.request().protocol_version(), http_protocol_version::http10);
@@ -246,7 +246,7 @@ TEST(RuviaHttpPublicApi, proxy_records_received_http2_in_via_on_an_http1_forward
     const auto fields = with_via(request.headers(), "2 relay");
     std::array<char, 1024> h2_buf{};
     http1_server_request_parser origin;
-    forward_h1(http_origin_view::http({.host_ = "example.test"}), {.headers_ = fields}, h2_buf, origin);
+    forward_h1(http_origin_view(http_scheme::http, {.host_ = "example.test"}), {.headers_ = fields}, h2_buf, origin);
     EXPECT_TRUE(origin.request().protocol_version() == http_protocol_version::http11 && via_lines(origin.request().headers()) == (std::vector<std::string_view>{"1.0 legacy, 1.1 edge", "1.1 regional:8080", "2 relay"}));
 }
 #endif

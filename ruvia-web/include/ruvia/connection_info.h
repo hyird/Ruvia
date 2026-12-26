@@ -86,8 +86,8 @@ private:
         transport_(transport),
         scheme_(scheme) {}
 
-    [[nodiscard]] static connection_info plain(const connection_endpoints& endpoints, std::string_view remote_text) noexcept {
-        return connection_info(endpoints, remote_text, plain_connection_transport{}, http_scheme::http);
+    [[nodiscard]] static connection_info plain(const connection_endpoints& endpoints, std::string_view remote_text, http_scheme scheme = http_scheme::http) noexcept {
+        return connection_info(endpoints, remote_text, plain_connection_transport{}, scheme);
     }
 
     [[nodiscard]] static connection_info tls(const connection_endpoints& endpoints, std::string_view remote_text, const tls_connection_transport& transport) noexcept {

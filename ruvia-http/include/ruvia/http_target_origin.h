@@ -58,7 +58,7 @@ public:
     // dns_name: the host text (percent-encoded unreserved octets decoded, a
     // single trailing dot stripped, letter case preserved). ipv4/ipv6: empty.
     [[nodiscard]] constexpr std::string_view host() const& noexcept RUVIA_LIFETIMEBOUND {
-        return decoded_host_size_ != 0 ? std::string_view(decoded_host_.data(), decoded_host_size_) : host_;
+        return std::string_view(host_.data(), host_size_);
     }
     std::string_view host() const&& = delete;
 
@@ -77,24 +77,14 @@ public:
         return http_target_origin(http_target_origin_action::misdirected);
     }
 
-    [[nodiscard]] static constexpr http_target_origin dns_name(borrowed_text host_text RUVIA_LIFETIMEBOUND) noexcept {
-        const auto host = host_text.view();
+    [[nodiscard]] static constexpr http_target_origin dns_name(std::string_view host) noexcept {
         if (host.empty() || host.size() > max_dns_name_size) {
             return misdirected();
         }
         auto origin = http_target_origin(http_target_origin_action::verify_certificate);
-        origin.host_ = host;
-        return origin;
-    }
-
-    [[nodiscard]] static constexpr http_target_origin decoded_dns_name(std::string_view host) noexcept {
-        if (host.empty() || host.size() > max_dns_name_size) {
-            return misdirected();
-        }
-        auto origin = http_target_origin(http_target_origin_action::verify_certificate);
-        origin.decoded_host_size_ = static_cast<std::uint8_t>(host.size());
+        origin.host_size_ = static_cast<std::uint8_t>(host.size());
         for (std::size_t i = 0; i < host.size(); ++i) {
-            origin.decoded_host_[i] = host[i];
+            origin.host_[i] = host[i];
         }
         return origin;
     }
@@ -118,10 +108,9 @@ private:
     explicit constexpr http_target_origin(http_target_origin_action action) noexcept :
         action_(action) {}
 
-    std::string_view host_;
-    std::array<char, max_dns_name_size> decoded_host_{};
+    std::array<char, max_dns_name_size> host_{};
     std::array<std::uint8_t, 16> address_{};
-    std::uint8_t decoded_host_size_{0};
+    std::uint8_t host_size_{0};
     std::uint8_t address_size_{0};
     http_target_origin_action action_;
     http_target_host_kind host_kind_{http_target_host_kind::dns_name};
@@ -147,7 +136,6 @@ private:
 //   empty authority, which RFC 9112 §3.3 completes with the server's
 //   configured default rather than a client-chosen name.
 // The port is not compared: certificates name hosts, not ports. Allocation free.
-[[nodiscard]] http_target_origin plan_http_target_origin(const http_request& request RUVIA_LIFETIMEBOUND, http_target_origin_connection connection) noexcept;
-http_target_origin plan_http_target_origin(const http_request&&, http_target_origin_connection) = delete;
+[[nodiscard]] http_target_origin plan_http_target_origin(const http_request& request, http_target_origin_connection connection) noexcept;
 
 }  // namespace ruvia

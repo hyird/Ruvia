@@ -40,14 +40,17 @@ private:
     const std::shared_ptr<const http_cors_policy> policy_;
 };
 
+inline constexpr std::size_t min_csrf_secret_bytes = 32;
+
 struct csrf_config final {
     std::string cookie_name_{"XSRF-TOKEN"};
     // Must be a script-supplied custom request header field; construction rejects
     // CORS-safelisted, forbidden browser, and ambient/proxy-injected names
     // (case-insensitively).
     std::string header_name_{"X-XSRF-TOKEN"};
-    // Optional HMAC-SHA256 signing key (>= 32 bytes). When empty, an instance-local
-    // 32-byte CSPRNG key is generated immediately at construction.
+    // Required HMAC-SHA256 signing key (>= min_csrf_secret_bytes) shared across
+    // all workers and routes serving the same CSRF boundary. Use
+    // csrf_config::generate_secret() once at startup for an ephemeral secret.
     std::string secret_{};
     // Optional previous HMAC-SHA256 key accepted during secret rotation.
     std::string previous_secret_{};
@@ -71,6 +74,9 @@ struct csrf_config final {
     // Explicit additional trusted origins ("https://app.example.com") allowed
     // alongside exact same-origin requests.
     std::vector<std::string> trusted_origins_{};
+
+    // Generates a 32-byte CSPRNG HMAC key suitable for `secret_`.
+    [[nodiscard]] static std::string generate_secret();
 };
 
 // Stateless CSRF protection combining:
@@ -87,10 +93,10 @@ struct csrf_config final {
 // Fail-Open shell.
 class csrf_middleware final {
 public:
-    csrf_middleware();
     explicit csrf_middleware(const csrf_config& config);
 
     csrf_middleware(const csrf_middleware&) = default;
+    csrf_middleware(csrf_middleware&&) noexcept = default;
     csrf_middleware& operator=(const csrf_middleware&) = delete;
     csrf_middleware& operator=(csrf_middleware&&) = delete;
 
@@ -104,7 +110,6 @@ private:
     };
 
     [[nodiscard]] static const csrf_config& validate(const csrf_config& source);
-    [[nodiscard]] static std::string resolve_primary_secret(const csrf_config& source);
     [[nodiscard]] static std::vector<parsed_origin> parse_trusted_origins(const csrf_config& source);
 
     const std::string cookie_name_;

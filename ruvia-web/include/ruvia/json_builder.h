@@ -25,13 +25,6 @@ public:
     using member_type = std::pair<std::string, mutable_json>;
     using object_type = std::vector<member_type>;
 
-    // Pre-encoded validated JSON token (used when embedding json_value /
-    // json_object / RUVIA_MODEL directly without re-parsing).
-    struct raw_token final {
-        std::string text_;
-        json_node_kind kind_;
-    };
-
     mutable_json() noexcept :
         storage_(std::nullptr_t{}) {}
     mutable_json(std::nullptr_t) noexcept :
@@ -55,6 +48,10 @@ public:
         storage_(static_cast<double>(value)) {}
     mutable_json(std::string value) noexcept :
         storage_(std::move(value)) {}
+    mutable_json(model_string&& value) noexcept :
+        storage_(std::move(value).take_string()) {}
+    mutable_json(const model_string& value) :
+        storage_(std::string(value.view())) {}
     mutable_json(std::string_view value) :
         storage_(std::string(value)) {}
     mutable_json(const char* value) :
@@ -65,11 +62,11 @@ public:
         storage_(std::move(members)) {}
     template <bool object_only, bool borrowed>
     explicit mutable_json(const basic_json_token<object_only, borrowed>& value) :
-        mutable_json(raw_token{std::string(value.view()), value.kind()}) {}
+        mutable_json(materialize(detail::json_token_options_access::cursor(value))) {}
 
     template <ruvia_model model_type>
     explicit mutable_json(const model_type& model) :
-        storage_(raw_token{detail::serialize_json_value(model), json_node_kind::object}) {}
+        mutable_json(from_serialized_object(detail::serialize_json_value(model))) {}
 
     [[nodiscard]] static mutable_json object() noexcept {
         return mutable_json(object_type{});
@@ -77,13 +74,6 @@ public:
 
     [[nodiscard]] static mutable_json array() noexcept {
         return mutable_json(array_type{});
-    }
-
-    // Unlike direct embedding, materialize editable containers. Scalar tokens
-    // keep their validated spelling, without typed extraction or rounding.
-    template <bool object_only, bool borrowed>
-    [[nodiscard]] static mutable_json from_json(const basic_json_token<object_only, borrowed>& value) {
-        return materialize(detail::json_token_options_access::cursor(value));
     }
 
     [[nodiscard]] json_node_kind kind() const noexcept;
@@ -131,9 +121,15 @@ public:
     [[nodiscard]] json_object to_json_object(model_parse_options options = {}) const;
 
 private:
+    struct raw_token final {
+        std::string text_;
+        json_node_kind kind_;
+    };
+
     explicit mutable_json(raw_token token) noexcept :
         storage_(std::move(token)) {}
     [[nodiscard]] static mutable_json materialize(detail::indexed_json_cursor cursor);
+    [[nodiscard]] static mutable_json from_serialized_object(std::string wire);
 
     using storage_type = std::variant<std::nullptr_t, bool, std::int64_t, std::uint64_t, double, std::string, array_type, object_type, raw_token>;
     storage_type storage_;

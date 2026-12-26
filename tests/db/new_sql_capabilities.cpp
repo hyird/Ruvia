@@ -139,6 +139,85 @@ TEST(NewSqlCapabilities, DbClientRejectsInsecureSkipVerify) {
     EXPECT_THROW((void)db_client(attachment.loop(), config), std::invalid_argument);
 }
 
+struct hop_org_entity;
+struct hop_author_entity;
+struct hop_article_entity;
+
+struct hop_org_entity final : db_entity_base<hop_org_entity, "orgs",
+                                  RUVIA_DB_COLUMN(id, std::int64_t, {.primary_key_ = true}),
+                                  RUVIA_DB_COLUMN(name, std::string),
+                                  RUVIA_DB_COLUMN(deleted_at, std::string, {.nullable_ = true, .delete_date_ = true})> {};
+
+struct hop_author_entity final : db_entity_base<hop_author_entity, "authors",
+                                     RUVIA_DB_COLUMN(id, std::int64_t, {.primary_key_ = true}),
+                                     RUVIA_DB_COLUMN(org_id, std::int64_t),
+                                     RUVIA_DB_COLUMN(deleted_at, std::string, {.nullable_ = true, .delete_date_ = true}),
+                                     db_many_to_one<"org", hop_org_entity, db_join_column<"org_id", "id">>> {};
+
+struct hop_article_entity final : db_entity_base<hop_article_entity, "articles",
+                                      RUVIA_DB_COLUMN(id, std::int64_t, {.primary_key_ = true}),
+                                      RUVIA_DB_COLUMN(author_id, std::int64_t),
+                                      RUVIA_DB_COLUMN(title, std::string),
+                                      RUVIA_DB_COLUMN(revision, std::int64_t, {.version_ = true}),
+                                      RUVIA_DB_COLUMN(deleted_at, std::string, {.nullable_ = true, .delete_date_ = true}),
+                                      db_many_to_one<"author", hop_author_entity, db_join_column<"author_id", "id">>> {};
+
+TEST(NewSqlCapabilities, OptimisticLockSoftDeleteCteHydrationAndMultiHopJoinCompilation) {
+    test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false, test::backend_startup_peer::after_startup::idle,
+        {{.column_ = "", .command_ = "UPDATE 1"}});
+    query_cache_test::run_cached_client(peer.config(), [&](db_client& client) -> task<void> {
+        const auto cached = client.executor().with_cache().with_options({.timeout_ = std::chrono::seconds(5)}).with_statement_policy(db_statement_policy::unnamed_one_shot);
+        EXPECT_EQ(cached.statement_policy(), db_statement_policy::unnamed_one_shot);
+        EXPECT_TRUE(cached.worker().is_current());
+
+        auto articles = client.executor().repository<hop_article_entity>();
+
+        // 1. Multi-hop non-hydrated join (.left_join("author", "a").left_join("a.org", "o"))
+        auto hop_q = articles.query_builder("art");
+        hop_q.left_join("author", "a").left_join("a.org", "o").select({hop_article_entity::column<"id">("art").select(), hop_org_entity::column<"name">("o").as("org_name")});
+        const auto hop_compiled = hop_q.compile();
+        const auto hop_sql = hop_compiled.sql();
+        EXPECT_NE(hop_sql.find(R"(LEFT JOIN "authors" AS "a" ON ("art"."author_id" = "a"."id"))"), std::string_view::npos) << hop_sql;
+        EXPECT_NE(hop_sql.find(R"(LEFT JOIN "orgs" AS "o" ON ("a"."org_id" = "o"."id"))"), std::string_view::npos) << hop_sql;
+
+        // 2. Hydrated join soft-delete filtering on target ON clause (and opt-out via with_deleted())
+        auto hyd_q = articles.query_builder("art");
+        hyd_q.left_join_and_select("author", "a");
+        const auto hyd_active_compiled = hyd_q.compile();
+        const auto hyd_active_sql = hyd_active_compiled.sql();
+        EXPECT_NE(hyd_active_sql.find(R"("a"."deleted_at" IS NULL)"), std::string_view::npos) << hyd_active_sql;
+        EXPECT_NE(hyd_active_sql.find(R"("art"."deleted_at" IS NULL)"), std::string_view::npos) << hyd_active_sql;
+        hyd_q.with_deleted();
+        const auto hyd_all_compiled = hyd_q.compile();
+        const auto hyd_all_sql = hyd_all_compiled.sql();
+        EXPECT_EQ(hyd_all_sql.find(R"(IS NULL)"), std::string_view::npos) << hyd_all_sql;
+
+        // 3. CTE with("cte", qb) embeds soft-delete filter unless qb.with_deleted() was set
+        auto cte_src = client.executor().repository<hop_org_entity>().query_builder("org_src");
+        cte_src.select({"id"});
+        auto cte_outer = articles.query_builder("art");
+        cte_outer.with("active_orgs", cte_src);
+        const auto cte_compiled = cte_outer.compile();
+        const auto cte_sql = cte_compiled.sql();
+        EXPECT_NE(cte_sql.find(R"("org_src"."deleted_at" IS NULL)"), std::string_view::npos) << cte_sql;
+
+        // 4. Optimistic locking: repo.update(entity) requires loaded version and appends WHERE ... AND revision = $...
+        hop_article_entity missing_rev;
+        missing_rev.set<"id">(7).set<"title">("draft");
+        EXPECT_THROW((void)articles.update(missing_rev), std::invalid_argument);
+
+        hop_article_entity loaded;
+        loaded.set<"id">(7).set<"revision">(3).clear_dirty().set<"title">("published");
+        const auto updated = co_await articles.update(loaded);
+        EXPECT_EQ(updated.affected_rows(), 1U);
+    });
+    const auto parses = peer.postgres_parses();
+    ASSERT_EQ(parses.size(), 1U);
+    EXPECT_NE(parses[0].sql_.find(R"(WHERE (("id" = $)"), std::string::npos) << parses[0].sql_;
+    EXPECT_NE(parses[0].sql_.find(R"(AND ("revision" = $)"), std::string::npos) << parses[0].sql_;
+    EXPECT_NE(parses[0].sql_.find(R"("revision" = ("articles"."revision" + $)"), std::string::npos) << parses[0].sql_;
+}
+
 #ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(NewSqlCapabilities, PgUnnestBatchSqlFormatting) {
     pg_unnest_batch batch;

@@ -23,7 +23,7 @@ class redis_executor;
 #endif
 
 struct db_cache_generation_expectation final {
-    std::string_view generation_key_{};
+    std::string generation_key_{};
     std::uint64_t expected_generation_{0};
 };
 
@@ -54,29 +54,30 @@ public:
         return std::nullopt;
     }
 
-    // Capture borrowed inputs before returning any cold task.
+    // Owning asynchronous inputs prevent cold-coroutine overrides from dangling
+    // across suspension points.
     [[nodiscard]] virtual task<db_cache_snapshot> get(
-        std::optional<std::string_view> key,
-        std::span<const std::string_view> generation_keys = {},
+        std::optional<std::string> key,
+        std::vector<std::string> generation_keys = {},
         operation_options options = {}) = 0;
-    [[nodiscard]] virtual task<bool> set(std::string_view key, std::string value, std::chrono::milliseconds ttl, operation_options options = {}) = 0;
-    [[nodiscard]] virtual task<void> remove(std::string_view key, operation_options options = {}) = 0;
-    [[nodiscard]] virtual task<void> clear_prefix(std::string_view prefix, operation_options options = {}) = 0;
+    [[nodiscard]] virtual task<bool> set(std::string key, std::string value, std::chrono::milliseconds ttl, operation_options options = {}) = 0;
+    [[nodiscard]] virtual task<void> remove(std::string key, operation_options options = {}) = 0;
+    [[nodiscard]] virtual task<void> clear_prefix(std::string prefix, operation_options options = {}) = 0;
     // Account for the entire read reply, including the generation counters.
     [[nodiscard]] virtual bool accepts_entry_size(std::size_t size, std::size_t generation_count = 0) const noexcept = 0;
 
     // Atomically stores `(key, value, ttl)` only if every `(generation_key_, expected_generation_)`
     // matches the current generation in the backing store. Returns false on CAS mismatch.
     [[nodiscard]] virtual task<bool> compare_and_set(
-        std::string_view key,
+        std::string key,
         std::string value,
         std::chrono::milliseconds ttl,
-        std::span<const db_cache_generation_expectation> expected_generations,
+        std::vector<db_cache_generation_expectation> expected_generations,
         operation_options options = {}) = 0;
 
     // Atomically advances the generation counter for each generation key in `generation_keys`.
     [[nodiscard]] virtual task<void> advance_generations(
-        std::span<const std::string_view> generation_keys,
+        std::vector<std::string> generation_keys,
         operation_options options = {}) = 0;
 
 protected:

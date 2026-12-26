@@ -118,28 +118,29 @@ public:
             "end; "
             "return #KEYS") {}
 
-    task<db_cache_snapshot> get(std::optional<std::string_view> key, std::span<const std::string_view> generation_keys, operation_options options) override {
+    task<db_cache_snapshot> get(std::optional<std::string> key, std::vector<std::string> generation_keys, operation_options options) override {
         if (!key && generation_keys.empty()) {
             return empty_snapshot();
         }
         // MGET snapshots the payload and its fences in one Redis operation.
         std::vector<std::string_view> keys;
+        keys.reserve((key ? 1U : 0U) + generation_keys.size());
         if (key) {
-            keys.reserve(1 + generation_keys.size());
-            keys.push_back(*key);
-            keys.insert(keys.end(), generation_keys.begin(), generation_keys.end());
-            generation_keys = keys;
+            keys.emplace_back(*key);
         }
-        auto op = redis_.with_options(std::move(options)).mget(generation_keys);
-        return finish_get(std::move(op), generation_keys.size(), key.has_value());
+        for (const auto& gen_key : generation_keys) {
+            keys.emplace_back(gen_key);
+        }
+        auto op = redis_.with_options(std::move(options)).mget(keys);
+        return finish_get(std::move(op), keys.size(), key.has_value());
     }
 
-    task<bool> set(std::string_view key, std::string value, std::chrono::milliseconds ttl, operation_options options) override {
+    task<bool> set(std::string key, std::string value, std::chrono::milliseconds ttl, operation_options options) override {
         auto op = redis_.with_options(std::move(options)).set(key, value, {.expiration_ = redis_set_expiration::expires_after(ttl)});
         return finish_set(std::move(op));
     }
 
-    task<void> remove(std::string_view key, operation_options options) override {
+    task<void> remove(std::string key, operation_options options) override {
         const std::string_view keys[]{key};
         return discard_redis_result(redis_.with_options(std::move(options)).del(std::span<const std::string_view>(keys)));
     }
@@ -151,8 +152,8 @@ public:
         return discard_redis_result(start_redis_delete_batch(redis_, keys, options, deadline_value));
     }
 
-    task<void> clear_prefix(std::string_view prefix, operation_options options) override {
-        return clear_redis_pattern(redis_, redis_prefix_pattern(std::string(prefix)), std::move(options));
+    task<void> clear_prefix(std::string prefix, operation_options options) override {
+        return clear_redis_pattern(redis_, redis_prefix_pattern(std::move(prefix)), std::move(options));
     }
 
     bool accepts_entry_size(std::size_t encoded_bytes, std::size_t generation_count) const noexcept override {
@@ -171,16 +172,16 @@ public:
     }
 
     task<bool> compare_and_set(
-        std::string_view key,
+        std::string key,
         std::string value,
         std::chrono::milliseconds ttl,
-        std::span<const db_cache_generation_expectation> expected_generations,
+        std::vector<db_cache_generation_expectation> expected_generations,
         operation_options options) override {
         std::vector<std::string_view> keys;
         keys.reserve(1 + expected_generations.size());
-        keys.push_back(key);
+        keys.emplace_back(key);
         for (const auto& expectation : expected_generations) {
-            keys.push_back(expectation.generation_key_);
+            keys.emplace_back(expectation.generation_key_);
         }
 
         std::vector<std::string> owned_numbers;
@@ -192,20 +193,25 @@ public:
 
         std::vector<std::string_view> args;
         args.reserve(2 + expected_generations.size());
-        args.push_back(value);
-        args.push_back(owned_numbers[0]);
+        args.emplace_back(value);
+        args.emplace_back(owned_numbers[0]);
         for (std::size_t i = 0; i < expected_generations.size(); ++i) {
-            args.push_back(owned_numbers[1 + i]);
+            args.emplace_back(owned_numbers[1 + i]);
         }
         auto op = redis_.with_options(std::move(options)).eval_script(cas_script_, keys, args);
         return finish_cas(std::move(op));
     }
 
-    task<void> advance_generations(std::span<const std::string_view> generation_keys, operation_options options) override {
+    task<void> advance_generations(std::vector<std::string> generation_keys, operation_options options) override {
         if (generation_keys.empty()) {
             return completed_void_task();
         }
-        auto op = redis_.with_options(std::move(options)).eval_script(advance_script_, generation_keys, std::span<const std::string_view>{});
+        std::vector<std::string_view> key_views;
+        key_views.reserve(generation_keys.size());
+        for (const auto& key : generation_keys) {
+            key_views.emplace_back(key);
+        }
+        auto op = redis_.with_options(std::move(options)).eval_script(advance_script_, key_views, std::span<const std::string_view>{});
         return finish_advance(std::move(op), generation_keys.size());
     }
 

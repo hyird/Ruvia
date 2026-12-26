@@ -218,31 +218,106 @@ std::string ip_address::to_string() const {
     return std::string(format_to(buffer));
 }
 
-std::optional<ip_cidr> ip_cidr::try_parse(std::string_view text) noexcept {
-    const auto parsed = parse_ip_prefix(text, prefix_length_policy::optional);
-    if (!parsed) {
+std::optional<ip_endpoint> ip_endpoint::try_parse(std::string_view text) noexcept {
+    if (text.empty()) {
         return std::nullopt;
     }
-    const auto family = parsed->address_.family();
+    std::string_view address_text;
+    std::string_view port_text;
+    bool bracketed = false;
+    if (text.front() == '[') {
+        const auto close = text.find(']');
+        if (close == std::string_view::npos || close + 2 > text.size() || text[close + 1] != ':') {
+            return std::nullopt;
+        }
+        address_text = text.substr(1, close - 1);
+        port_text = text.substr(close + 2);
+        bracketed = true;
+    } else {
+        const auto colon = text.find(':');
+        if (colon == std::string_view::npos || text.find(':', colon + 1) != std::string_view::npos) {
+            return std::nullopt;
+        }
+        address_text = text.substr(0, colon);
+        port_text = text.substr(colon + 1);
+    }
+    if (port_text.empty() || port_text.size() > 5 || (port_text.size() > 1 && port_text.front() == '0')) {
+        return std::nullopt;
+    }
+    const auto parsed_port = parse_integer<std::uint16_t>(port_text);
+    const auto parsed_address = ip_address::try_parse(address_text);
+    if (!parsed_port || !parsed_address || (parsed_address->family() == ip_address_family::ipv6) != bracketed) {
+        return std::nullopt;
+    }
+    return ip_endpoint(*parsed_address, port_number(*parsed_port));
+}
+
+ip_endpoint::ip_endpoint(std::string_view text) {
+    const auto parsed = try_parse(text);
+    if (!parsed.has_value()) {
+        throw std::invalid_argument("invalid IP endpoint literal");
+    }
+    *this = *parsed;
+}
+
+std::string_view ip_endpoint::format_to(std::span<char, max_text_size> output) const noexcept {
+    char* cursor = output.data();
+    char* const end = output.data() + output.size();
+    const bool ipv6 = address_.family() == ip_address_family::ipv6;
+    if (ipv6) {
+        *cursor++ = '[';
+    }
+    std::array<char, ip_address::max_text_size> addr_buf;
+    const auto addr = address_.format_to(addr_buf);
+    cursor = std::copy(addr.begin(), addr.end(), cursor);
+    if (ipv6) {
+        *cursor++ = ']';
+    }
+    *cursor++ = ':';
+    cursor = std::to_chars(cursor, end, static_cast<unsigned>(port_.value()), 10).ptr;
+    return {output.data(), static_cast<std::size_t>(cursor - output.data())};
+}
+
+std::string ip_endpoint::to_string() const {
+    std::array<char, max_text_size> buffer;
+    return std::string(format_to(buffer));
+}
+
+std::optional<ip_cidr> ip_cidr::try_build(const ip_address& address, std::uint8_t prefix_length) noexcept {
+    if (address.scope_id() != 0) {
+        return std::nullopt;
+    }
+    const auto family = address.family();
+    const auto max_bits = max_prefix_bits(family);
+    if (prefix_length > max_bits) {
+        return std::nullopt;
+    }
     const bool was_v4 = family == ip_address_family::ipv4;
-    const auto bits = parsed->bits_;
     ip_cidr result;
-    const auto bytes = parsed->address_.bytes();
+    const auto bytes = address.bytes();
     if (was_v4) {
         result.network_[10] = 0xff;
         result.network_[11] = 0xff;
     }
     std::copy(bytes.begin(), bytes.end(), result.network_.begin() + (was_v4 ? 12 : 0));
-    const unsigned mapped_bits = was_v4 ? bits + 96U : bits;
+    const unsigned mapped_bits = was_v4 ? prefix_length + 96U : prefix_length;
     for (unsigned index = mapped_bits / 8U; index < result.network_.size(); ++index) {
         const auto host_mask = static_cast<std::uint8_t>(index == mapped_bits / 8U && mapped_bits % 8U != 0 ? 0xffU >> (mapped_bits % 8U) : 0xffU);
         if ((result.network_[index] & host_mask) != 0) {
             return std::nullopt;
         }
     }
-    result.prefix_length_ = bits;
+    result.prefix_length_ = prefix_length;
     result.family_ = family;
     return result;
+}
+
+std::optional<ip_cidr> ip_cidr::try_parse(std::string_view text) noexcept {
+    const auto parsed = parse_ip_prefix(text, prefix_length_policy::optional);
+    if (!parsed) {
+        return std::nullopt;
+    }
+    return try_build(parsed->address_, parsed->bits_);
 }
 
 ip_cidr::ip_cidr(std::string_view text) {

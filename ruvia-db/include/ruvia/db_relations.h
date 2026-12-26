@@ -67,6 +67,15 @@ struct db_relation_join_spec final {
     std::span<const db_join_column_pair> target_columns_{};
 };
 
+struct db_entity_relation_directory final {
+    bool (*resolve_)(std::string_view relation_name, db_relation_join_spec& out_spec, const db_entity_relation_directory*& out_target) noexcept;
+};
+
+struct db_joined_relation_alias final {
+    std::string alias_;
+    const db_entity_relation_directory* directory_{nullptr};
+};
+
 struct db_preload_query_spec final {
     const db_entity_runtime_meta* target_meta_;
     std::string_view junction_table_{};
@@ -88,6 +97,8 @@ public:
         db_join_type join_{db_join_type::left};
         std::string path_;
         std::string alias_;
+        std::string_view delete_date_column_{};
+        const db_entity_relation_directory* directory_{nullptr};
         std::vector<std::string> columns_;
     };
 
@@ -111,6 +122,8 @@ public:
     }
     std::span<const node_type> nodes() const&& = delete;
     [[nodiscard]] std::size_t find(std::size_t parent_value, std::size_t relation) const noexcept;
+    [[nodiscard]] bool has_soft_deletable_targets() const noexcept;
+    void apply_soft_delete_filters(db_query& query) const;
     [[nodiscard]] static std::pair<std::string_view, std::string_view> split_relation_path(std::string_view path, std::size_t depth);
     [[nodiscard]] static db_query build_preload_query(const db_preload_query_spec& spec, std::span<const db_value> values, db_soft_delete_filter filter);
 
@@ -140,20 +153,36 @@ public:
     }
 
     template <typename entity_type>
-    static void join_relation(db_query& query, std::string_view root_alias, std::string_view relation_path, std::string_view alias, db_join_type join, db_expression condition = {}) {
-        const auto relation_name = parse_join_relation_path(query, root_alias, relation_path, alias);
-        bool found = false;
-        for_each_descriptor<typename entity_type::relations_type>([&]<typename relation_type, std::size_t> {
-            if (relation_name != relation_type::name.view()) {
-                return;
-            }
-            found = true;
-            validate_db_relation<entity_type, relation_type>();
-            join_relation_spec(query, root_alias, alias, join, condition, relation_join_spec<entity_type, relation_type>());
-        });
-        if (!found) {
-            throw std::invalid_argument("unknown database entity relation");
-        }
+    [[nodiscard]] static const db_entity_relation_directory& relation_directory() noexcept {
+        static constexpr db_entity_relation_directory dir{
+            .resolve_ = [](std::string_view relation_name, db_relation_join_spec& out_spec, const db_entity_relation_directory*& out_target) noexcept -> bool {
+            bool matched = false;
+            for_each_descriptor<typename entity_type::relations_type>([&]<typename relation_type, std::size_t> {
+                if (!matched && relation_name == relation_type::name.view()) {
+                    validate_db_relation<entity_type, relation_type>();
+                    using target_type = typename relation_type::target_entity_type;
+                    out_spec = relation_join_spec<entity_type, relation_type>();
+                    out_target = &relation_directory<target_type>();
+                    matched = true;
+                }
+            });
+            return matched;
+        },
+        };
+        return dir;
+    }
+
+    template <typename entity_type>
+    static void join_relation(
+        db_query& query,
+        std::string_view root_alias,
+        std::vector<db_joined_relation_alias>& joined_aliases,
+        const db_relation_plan* hydrated,
+        std::string_view relation_path,
+        std::string_view alias,
+        db_join_type join,
+        db_expression condition = {}) {
+        join_relation_from_directory(query, root_alias, relation_directory<entity_type>(), joined_aliases, hydrated, relation_path, alias, join, condition);
     }
 
     template <typename entity_type>
@@ -167,7 +196,16 @@ private:
     static void validate_add_alias(std::string_view alias);
     [[nodiscard]] bool has_alias_prefix(std::string_view root_alias, std::string_view head) const noexcept;
     void require_available_alias(const db_query& query, std::string_view normalized, std::string_view alias, db_join_type join, bool no_condition) const;
-    [[nodiscard]] static std::string_view parse_join_relation_path(const db_query& query, std::string_view root_alias, std::string_view relation_path, std::string_view alias);
+    static void join_relation_from_directory(
+        db_query& query,
+        std::string_view root_alias,
+        const db_entity_relation_directory& root_directory,
+        std::vector<db_joined_relation_alias>& joined_aliases,
+        const db_relation_plan* hydrated,
+        std::string_view relation_path,
+        std::string_view alias,
+        db_join_type join,
+        db_expression condition);
     static void join_relation_spec(db_query& query, std::string_view source_alias, std::string_view alias, db_join_type join, db_expression condition, const db_relation_join_spec& spec);
     [[nodiscard]] std::string normalize(std::string_view root_alias, std::string_view path) const;
     [[nodiscard]] static bool uses_source_name(const db_query& query, std::string_view name);
@@ -181,7 +219,7 @@ private:
     static void conjunction(db_query& query, db_expression& predicate, db_expression term);
     [[nodiscard]] static db_expression join_condition(db_query& query, std::string_view local, std::string_view referenced, std::span<const db_join_column_pair> columns);
     static void append_relation_joins(db_query& query, std::string_view source_alias, std::string_view target_alias, std::string_view junction_alias, db_join_type join, db_expression extra_condition, const db_relation_join_spec& spec);
-    [[nodiscard]] std::size_t ensure_node(db_query& query, std::string_view root_alias, std::size_t parent_value, std::size_t relation_index, std::string_view name, bool is_terminal, std::string_view requested_alias, db_join_type requested_join, db_expression condition, const db_relation_join_spec& spec, const db_entity_runtime_meta& target_meta);
+    [[nodiscard]] std::size_t ensure_node(db_query& query, std::string_view root_alias, std::size_t parent_value, std::size_t relation_index, std::string_view name, bool is_terminal, std::string_view requested_alias, db_join_type requested_join, db_expression condition, const db_relation_join_spec& spec, const db_entity_runtime_meta& target_meta, const db_entity_relation_directory& target_directory);
 
     template <typename entity_type, typename relation_type>
     [[nodiscard]] static constexpr db_relation_join_spec relation_join_spec() noexcept {
@@ -254,7 +292,8 @@ private:
                 requested_join,
                 rest.empty() ? condition : db_expression{},
                 relation_join_spec<entity_type, relation_type>(),
-                db_entity_meta<target_type>);
+                db_entity_meta<target_type>,
+                relation_directory<target_type>());
             if (!rest.empty()) {
                 add_path<target_type>(query, root_alias, rest, index, requested_alias, requested_join, condition);
             }

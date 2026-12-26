@@ -326,16 +326,17 @@ TEST(Ruvia, db_model_patch_updates_only_fields_present_in_the_original_input) {
     manual.set_null<"name">();
     apply_model_patch(target, manual);
     EXPECT_EQ(target.get<"id">(), 7);
-    EXPECT_EQ(target.get<"name">(), "original");
-    EXPECT_FALSE(target.is_dirty<"id">() || target.is_dirty<"name">());
+    EXPECT_TRUE(target.is_null<"name">() && target.is_dirty<"name">() && !target.is_dirty<"id">());
+    target.set<"name">("original").clear_dirty();
 
     auto omitted = parse_json<user_patch>("{}").value();
-    ASSERT_EQ(omitted.get<"name">()->view(), "fallback");
+    ASSERT_TRUE(omitted.get<"name">()->view() == "fallback" && !omitted.is_present<"name">());
     omitted.set<"id">(9);
     apply_model_patch(target, std::move(omitted));
-    EXPECT_EQ(target.get<"id">(), 7);
+    EXPECT_EQ(target.get<"id">(), 9);
     EXPECT_EQ(target.get<"name">(), "original");
-    EXPECT_FALSE(target.is_dirty<"id">() || target.is_dirty<"name">());
+    EXPECT_TRUE(target.is_dirty<"id">() && !target.is_dirty<"name">());
+    target.clear_dirty();
 
     auto supplied = parse_json<user_patch>(R"({"name":"input"})").value();
     supplied.reset<"name">();
@@ -349,6 +350,16 @@ TEST(Ruvia, db_model_patch_updates_only_fields_present_in_the_original_input) {
     apply_model_patch(target, parse_json<user_patch>(R"({"name":null})").value());
     EXPECT_TRUE(target.is_null<"name">() && target.is_dirty<"name">());
     EXPECT_FALSE(target.is_dirty<"id">());
+
+    // from_entity maps SQL NULL on non-RUVIA_NULLABLE optional fields to unset (or RUVIA_DEFAULT when declared).
+    ent_user null_name_user;
+    null_name_user.set<"id">(15).set_null<"name">();
+    RUVIA_MODEL(user_optional_dto, RUVIA_REQUIRED_FIELD(id, std::int64_t), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string));
+    RUVIA_MODEL(user_default_dto, RUVIA_REQUIRED_FIELD(id, std::int64_t), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string, RUVIA_DEFAULT_VALUE("guest")));
+    const auto opt_dto = from_entity<user_optional_dto>(null_name_user);
+    EXPECT_TRUE(opt_dto.get<"id">() == 15 && !opt_dto.has_value<"name">() && to_json(opt_dto) == R"({"id":15})");
+    const auto def_dto = from_entity<user_default_dto>(null_name_user);
+    EXPECT_TRUE(def_dto.get<"id">() == 15 && def_dto.get<"name">().view() == "guest");
 }
 
 TEST(Ruvia, db_entity_projection_checks_scalar_and_array_numeric_ranges_at_conversion) {

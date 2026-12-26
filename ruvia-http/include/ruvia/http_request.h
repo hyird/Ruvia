@@ -63,6 +63,19 @@ public:
     http_request_trailers() noexcept = default;
     http_request_trailers(const http_request_trailers&) = delete;
     http_request_trailers& operator=(const http_request_trailers&) = delete;
+    http_request_trailers(http_request_trailers&& other) noexcept :
+        fields_(std::move(other.fields_)),
+        budget_(std::exchange(other.budget_, http_trailer_section_budget())) {
+        other.fields_.clear();
+    }
+    http_request_trailers& operator=(http_request_trailers&& other) noexcept {
+        if (this != &other) {
+            fields_ = std::move(other.fields_);
+            budget_ = std::exchange(other.budget_, http_trailer_section_budget());
+            other.fields_.clear();
+        }
+        return *this;
+    }
     // Appends one field or a span of fields all-or-nothing. A name not permitted
     // in request trailers (RFC 9110 section 6.5.1) reports forbidden_field.
     [[nodiscard]] http_request_trailer_status append(std::string_view name, std::string_view value);

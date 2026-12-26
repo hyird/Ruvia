@@ -119,6 +119,25 @@ public:
         co_return result_value.applied();
     }
 
+    task<bool> update(std::string session_id, std::string payload, std::chrono::seconds ttl, operation_options options) override {
+        if (!session_cookie_policy::is_valid_id(session_id) || payload.empty()) {
+            co_return false;
+        }
+        validate_redis_session_ttl(ttl);
+        auto set_task = [&] {
+            const session_key key(key_prefix_, session_id);
+            redis_set_options set_opts;
+            set_opts.condition_ = redis_set_condition::if_present;
+            set_opts.expiration_ = redis_set_expiration::expires_after(ttl);
+            if (has_operation_overrides(options)) {
+                return redis_.with_options(std::move(options)).set(key.view(), payload, std::move(set_opts));
+            }
+            return redis_.set(key.view(), payload, std::move(set_opts));
+        }();
+        const auto result_value = co_await std::move(set_task);
+        co_return result_value.applied();
+    }
+
     task<bool> rotate(std::string old_session_id, std::string new_session_id, std::string payload, std::chrono::seconds ttl, operation_options options) override {
         if (!session_cookie_policy::is_valid_id(old_session_id) || !session_cookie_policy::is_valid_id(new_session_id) || payload.empty()) {
             co_return false;

@@ -173,7 +173,7 @@ void expect_following_get_response(std::string_view wire) {
 }
 
 http1_client_response_parser https_parser(const http_request_head_view& req, http1_client_request_wire_policy pol = {}) {
-    return exchange_parser(http_origin_view::https({.host_ = "example.test"}), req, pol);
+    return exchange_parser(http_origin_view(ruvia::http_scheme::https, {.host_ = "example.test"}), req, pol);
 }
 
 constexpr std::size_t repeated_field_count = 160;
@@ -761,7 +761,7 @@ TEST(Ruvia, http_client_expect_continue_signals_and_timeout_release) {
     const http_request_head_view post_req{.method_ = "POST", .content_ = http_request_content_plan::bytes("payload"), .expectation_ = ruvia::http_client_request_expectation::continue_};
 
     std::array<char, 512> buf{};
-    auto prep = ruvia::prepare_http1_client_request(http_origin_view::https({.host_ = "example.test"}), post_req, buf);
+    auto prep = ruvia::prepare_http1_client_request(http_origin_view(ruvia::http_scheme::https, {.host_ = "example.test"}), post_req, buf);
     auto* prepared = std::get_if<ruvia::prepared_http1_client_request>(&prep);
     ASSERT_TRUE(prepared != nullptr && prepared->continue_gated());
     http1_client_response_parser lc(std::move(*prepared).take_exchange_state());
@@ -833,13 +833,13 @@ TEST(Ruvia, http_client_upgrade_content_completion_and_continue_interaction) {
     EXPECT_TRUE(parse_plan(done, sw101).protocol_upgrade());
 
     // HTTP/1.0 informational with Transfer-Encoding latches faulty-framing close & blocks 101.
-    auto post_p = exchange_parser(http_origin_view::http({.host_ = "example.test"}), {.method_ = "POST", .target_ = "/upload", .content_ = http_request_content_plan::bytes("hello"), .expectation_ = ruvia::http_client_request_expectation::continue_});
+    auto post_p = exchange_parser(http_origin_view(ruvia::http_scheme::http, {.host_ = "example.test"}), {.method_ = "POST", .target_ = "/upload", .content_ = http_request_content_plan::bytes("hello"), .expectation_ = ruvia::http_client_request_expectation::continue_});
     (void)parse_plan(post_p, "HTTP/1.0 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\n");
     EXPECT_EQ(post_p.complete_request_content(), http1_client_request_content_completion_status::completed);
     const auto fin = parse_plan(post_p, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
     EXPECT_TRUE(has_framing(fin, http1_framing_kind::known_length) && fin.close_policy() == http1_close_policy::close_after_response);
 
-    auto ws_p = exchange_parser(http_origin_view::http({.host_ = "example.test"}), {.method_ = "GET", .target_ = "/ws", .headers_ = up_hdrs});
+    auto ws_p = exchange_parser(http_origin_view(ruvia::http_scheme::http, {.host_ = "example.test"}), {.method_ = "GET", .target_ = "/ws", .headers_ = up_hdrs});
     (void)parse_plan(ws_p, "HTTP/1.0 103 Early Hints\r\nTransfer-Encoding: chunked\r\n\r\n");
     expect_parse_err(ws_p.parse(sw101), http1_client_response_parse_error::invalid_protocol_switch);
 }
@@ -911,7 +911,7 @@ TEST(Ruvia, http_client_connect_tunnel_exchange_ownership_and_prefix_guards) {
     // Exchange state owns HEAD method and Upgrade tokens after caller mutates source strings.
     std::array<char, 512> wire{};
     std::string method = "HEAD";
-    auto prep_h = ruvia::prepare_http1_client_request(http_origin_view::https({.host_ = "example.test"}), {.method_ = method, .target_ = "/resource"}, wire);
+    auto prep_h = ruvia::prepare_http1_client_request(http_origin_view(ruvia::http_scheme::https, {.host_ = "example.test"}), {.method_ = method, .target_ = "/resource"}, wire);
     auto head_state = std::move(std::get<ruvia::prepared_http1_client_request>(prep_h)).take_exchange_state();
     method.assign("GET");
     http1_client_response_parser head_parser(std::move(head_state));
@@ -920,7 +920,7 @@ TEST(Ruvia, http_client_connect_tunnel_exchange_ownership_and_prefix_guards) {
     std::string conn = "Upgrade";
     std::string proto = "websocket";
     const http_header_view hdrs[] = {{"Connection", conn}, {"Upgrade", proto}};
-    auto prep_u = ruvia::prepare_http1_client_request(http_origin_view::https({.host_ = "example.test"}), {.method_ = "GET", .target_ = "/socket", .headers_ = hdrs}, wire);
+    auto prep_u = ruvia::prepare_http1_client_request(http_origin_view(ruvia::http_scheme::https, {.host_ = "example.test"}), {.method_ = "GET", .target_ = "/socket", .headers_ = hdrs}, wire);
     auto up_state = std::move(std::get<ruvia::prepared_http1_client_request>(prep_u)).take_exchange_state();
     conn.assign("close");
     proto.assign("not-websocket");

@@ -383,7 +383,9 @@ task<http_response> detail::route_table::respond_through_chain(middleware_chain 
 }
 
 task<http_response> detail::route_table::run_unmatched_chain(buffered_context& context_value, route_handler terminal) const {
-    return respond_through_chain(middleware_chain{.table_ = *this, .frames_ = std::span<const route_middleware>(middleware_frames_).subspan(plan_->unmatched_middleware_offset_, plan_->unmatched_middleware_count_), .scopes_ = {}, .terminal_ = {}}, context_value, terminal);
+    const auto offset = plan_->unmatched_middleware_offset_;
+    const auto count = plan_->unmatched_middleware_count_;
+    return respond_through_chain(middleware_chain{.table_ = *this, .frames_ = std::span<const route_middleware>(middleware_frames_).subspan(offset, count), .scopes_ = plan_->unmatched_conditional_middleware_ ? std::span<const std::string_view>(plan_->middleware_scopes_).subspan(offset, count) : std::span<const std::string_view>{}, .terminal_ = {}}, context_value, terminal);
 }
 
 template <typename result_type>

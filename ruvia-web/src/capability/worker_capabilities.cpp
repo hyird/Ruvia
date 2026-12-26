@@ -238,10 +238,6 @@ std::span<const worker_capability_slot> borrowed_clients::host_extensions() cons
     return host_extensions_;
 }
 
-void borrowed_clients::bind_http_client(const worker_ref& worker, std::string_view alias, const http_client& client) {
-    bind_extension(type_key<http_client>(), worker, client.worker(), alias, &client);
-}
-
 void borrowed_clients::bind_extension(const void* kind_key, const worker_ref& router_worker, const worker_ref& client_worker, std::string_view alias, const void* client) {
     require_borrowed_client_worker(router_worker, client_worker);
     validate_capability_alias(alias, "borrowed client alias must not be empty");

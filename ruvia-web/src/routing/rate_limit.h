@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <optional>
 #include <string_view>
+#include <type_traits>
+#include <variant>
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
@@ -64,6 +66,7 @@ public:
 
 private:
     static constexpr std::size_t key_capacity = use == rate_limit_use::request ? scoped_address_bytes : 64;
+    static constexpr std::uint8_t hashed_key_sentinel = 0xff;
     struct slot final {
         // Zero marks an empty slot. Hash hits still compare the full identity.
         std::uint64_t key_hash_{0};
@@ -76,6 +79,7 @@ private:
 
     std::vector<slot> slots_;
     std::array<std::uint64_t, 2> hash_key_{};
+    std::conditional_t<use == rate_limit_use::standalone, std::array<std::byte, 32>, std::monostate> digest_key_{};
 };
 
 // The one validation of a configured app-wide or router-wide rule: a

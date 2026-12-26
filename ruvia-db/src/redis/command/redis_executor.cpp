@@ -861,13 +861,16 @@ RUVIA_DETAIL_REDIS_TYPED(std::int64_t, hset, (std::string_view key, std::span<co
 RUVIA_DETAIL_REDIS_TYPED(std::vector<std::optional<std::string>>, hmget, (std::string_view key, std::span<const std::string_view> fields), detail::decode_redis_optional_string_array, detail::redis_command_with_key_fields("HMGET", key, fields))
 RUVIA_DETAIL_REDIS_TYPED(std::vector<redis_key_value>, hget_all, (std::string_view key), decode_redis_hgetall_reply, detail::make_owned_redis_command({"HGETALL", key}))
 RUVIA_DETAIL_REDIS_TYPED(std::int64_t, hdel, (std::string_view key, std::string_view field), detail::decode_redis_integer, detail::make_owned_redis_command({"HDEL", key, field}))
+RUVIA_DETAIL_REDIS_TYPED(std::int64_t, hdel, (std::string_view key, std::span<const std::string_view> fields), detail::decode_redis_integer, detail::redis_command_with_key_fields("HDEL", key, fields))
 RUVIA_DETAIL_REDIS_TYPED(bool, hexists, (std::string_view key, std::string_view field), detail::decode_redis_integer_bool, detail::make_owned_redis_command({"HEXISTS", key, field}))
 RUVIA_DETAIL_REDIS_TYPED(std::int64_t, hlen, (std::string_view key), detail::decode_redis_integer, detail::make_owned_redis_command({"HLEN", key}))
 RUVIA_DETAIL_REDIS_TYPED(std::vector<std::string>, hkeys, (std::string_view key), detail::decode_redis_string_array, detail::make_owned_redis_command({"HKEYS", key}))
 RUVIA_DETAIL_REDIS_TYPED(std::vector<std::string>, hvals, (std::string_view key), detail::decode_redis_string_array, detail::make_owned_redis_command({"HVALS", key}))
 RUVIA_DETAIL_REDIS_IMPL(std::int64_t, hincr_by, (std::string_view key, std::string_view field, std::int64_t value), std::array<char, max_decimal_size> value_scratch{}; return typed<std::int64_t, detail::decode_redis_integer>(self, detail::make_owned_redis_command({"HINCRBY", key, field, format_decimal(value_scratch, value)}));)
 RUVIA_DETAIL_REDIS_TYPED(std::int64_t, lpush, (std::string_view key, std::string_view value), detail::decode_redis_integer, detail::make_owned_redis_command({"LPUSH", key, value}))
+RUVIA_DETAIL_REDIS_TYPED(std::int64_t, lpush, (std::string_view key, std::span<const std::string_view> values), detail::decode_redis_integer, detail::redis_command_with_key_fields("LPUSH", key, values))
 RUVIA_DETAIL_REDIS_TYPED(std::int64_t, rpush, (std::string_view key, std::string_view value), detail::decode_redis_integer, detail::make_owned_redis_command({"RPUSH", key, value}))
+RUVIA_DETAIL_REDIS_TYPED(std::int64_t, rpush, (std::string_view key, std::span<const std::string_view> values), detail::decode_redis_integer, detail::redis_command_with_key_fields("RPUSH", key, values))
 RUVIA_DETAIL_REDIS_TYPED(std::optional<std::string>, lpop, (std::string_view key), detail::decode_redis_optional_string, detail::make_owned_redis_command({"LPOP", key}))
 RUVIA_DETAIL_REDIS_TYPED(std::optional<std::string>, rpop, (std::string_view key), detail::decode_redis_optional_string, detail::make_owned_redis_command({"RPOP", key}))
 RUVIA_DETAIL_REDIS_TYPED(std::int64_t, llen, (std::string_view key), detail::decode_redis_integer, detail::make_owned_redis_command({"LLEN", key}))
@@ -877,7 +880,9 @@ RUVIA_DETAIL_REDIS_IMPL(void, lset, (std::string_view key, std::int64_t index, s
 RUVIA_DETAIL_REDIS_TYPED(void, ltrim, (std::string_view key, std::int64_t start, std::int64_t stop), detail::decode_redis_ok, detail::make_redis_range_command("LTRIM", key, start, stop))
 RUVIA_DETAIL_REDIS_IMPL(std::int64_t, lrem, (std::string_view key, std::int64_t count, std::string_view value), std::array<char, max_decimal_size> count_scratch{}; return typed<std::int64_t, detail::decode_redis_integer>(self, detail::make_owned_redis_command({"LREM", key, format_decimal(count_scratch, count), value}));)
 RUVIA_DETAIL_REDIS_TYPED(std::int64_t, sadd, (std::string_view key, std::string_view member), detail::decode_redis_integer, detail::make_owned_redis_command({"SADD", key, member}))
+RUVIA_DETAIL_REDIS_TYPED(std::int64_t, sadd, (std::string_view key, std::span<const std::string_view> members), detail::decode_redis_integer, detail::redis_command_with_key_fields("SADD", key, members))
 RUVIA_DETAIL_REDIS_TYPED(std::int64_t, srem, (std::string_view key, std::string_view member), detail::decode_redis_integer, detail::make_owned_redis_command({"SREM", key, member}))
+RUVIA_DETAIL_REDIS_TYPED(std::int64_t, srem, (std::string_view key, std::span<const std::string_view> members), detail::decode_redis_integer, detail::redis_command_with_key_fields("SREM", key, members))
 RUVIA_DETAIL_REDIS_TYPED(std::vector<std::string>, smembers, (std::string_view key), detail::decode_redis_string_array, detail::make_owned_redis_command({"SMEMBERS", key}))
 RUVIA_DETAIL_REDIS_TYPED(std::int64_t, scard, (std::string_view key), detail::decode_redis_integer, detail::make_owned_redis_command({"SCARD", key}))
 RUVIA_DETAIL_REDIS_TYPED(bool, sis_member, (std::string_view key, std::string_view member), detail::decode_redis_integer_bool, detail::make_owned_redis_command({"SISMEMBER", key, member}))
@@ -887,7 +892,9 @@ RUVIA_DETAIL_REDIS_TYPED(std::vector<std::string>, sinter, (std::span<const std:
 RUVIA_DETAIL_REDIS_TYPED(std::vector<std::string>, sunion, (std::span<const std::string_view> keys), detail::decode_redis_string_array, detail::redis_command_with_keys("SUNION", keys))
 RUVIA_DETAIL_REDIS_TYPED(std::vector<std::string>, sdiff, (std::span<const std::string_view> keys), detail::decode_redis_string_array, detail::redis_command_with_keys("SDIFF", keys))
 RUVIA_DETAIL_REDIS_TYPED(std::int64_t, zadd, (std::string_view key, double score, std::string_view member), detail::decode_redis_integer, detail::make_redis_zadd_command(key, score, member))
+RUVIA_DETAIL_REDIS_TYPED(std::int64_t, zadd, (std::string_view key, std::span<const std::pair<double, std::string_view>> members), detail::decode_redis_integer, detail::make_redis_zadd_command(key, members))
 RUVIA_DETAIL_REDIS_TYPED(std::int64_t, zrem, (std::string_view key, std::string_view member), detail::decode_redis_integer, detail::make_owned_redis_command({"ZREM", key, member}))
+RUVIA_DETAIL_REDIS_TYPED(std::int64_t, zrem, (std::string_view key, std::span<const std::string_view> members), detail::decode_redis_integer, detail::redis_command_with_key_fields("ZREM", key, members))
 RUVIA_DETAIL_REDIS_TYPED(std::vector<std::string>, zrange, (std::string_view key, std::int64_t start, std::int64_t stop), detail::decode_redis_string_array, detail::make_redis_range_command("ZRANGE", key, start, stop))
 RUVIA_DETAIL_REDIS_TYPED(std::vector<redis_scored_value>, zrange_with_scores, (std::string_view key, std::int64_t start, std::int64_t stop), detail::decode_redis_scored_array, detail::make_redis_range_command("ZRANGE", key, start, stop, true))
 RUVIA_DETAIL_REDIS_TYPED(std::optional<double>, zscore, (std::string_view key, std::string_view member), decode_redis_zscore_reply, detail::make_owned_redis_command({"ZSCORE", key, member}))
@@ -1021,6 +1028,21 @@ redis_owned_command make_redis_range_command(std::string_view command, std::stri
 redis_owned_command make_redis_zadd_command(std::string_view key, double score, std::string_view member) {
     std::array<char, redis_score_scratch_size> score_scratch{};
     return make_owned_redis_command({"ZADD", key, format_redis_score(score_scratch, score), member});
+}
+
+redis_owned_command make_redis_zadd_command(std::string_view key, std::span<const std::pair<double, std::string_view>> members) {
+    if (members.empty()) {
+        throw std::invalid_argument("redis zadd requires at least one member");
+    }
+    return encode_redis_command([&](const auto& emit) {
+        emit("ZADD");
+        emit(key);
+        std::array<char, redis_score_scratch_size> score_scratch{};
+        for (const auto& [score, member] : members) {
+            emit(format_redis_score(score_scratch, score));
+            emit(member);
+        }
+    });
 }
 
 bool redis_set_returns_previous(redis_set_previous_value_policy policy) {

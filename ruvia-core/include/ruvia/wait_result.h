@@ -47,11 +47,21 @@ template <typename t_type>
 class wait_result final {
 public:
     wait_result(const wait_result&) = default;
-    wait_result(wait_result&&) noexcept(std::is_void_v<t_type> || std::is_nothrow_move_constructible_v<t_type>) = default;
+    wait_result(wait_result&& other) noexcept(std::is_void_v<t_type> || std::is_nothrow_move_constructible_v<t_type>) :
+        result_(std::move(other.result_)) {
+        other.result_.template emplace<std::monostate>();
+    }
     wait_result& operator=(const wait_result&) = delete;
     wait_result& operator=(wait_result&&) = delete;
 
-    [[nodiscard]] wait_status status() const noexcept {
+    [[nodiscard]] bool valid() const noexcept {
+        return !std::holds_alternative<std::monostate>(result_);
+    }
+
+    [[nodiscard]] wait_status status() const {
+        if (!valid()) {
+            throw std::logic_error("worker wait result was moved from");
+        }
         return std::holds_alternative<detail::wait_value<t_type>>(result_) ? wait_status::value : std::get<wait_status>(result_);
     }
 
@@ -95,7 +105,9 @@ public:
         if (result_value == nullptr) {
             throw std::logic_error("worker wait result has no value");
         }
-        return std::move(result_value->value_);
+        t_type extracted(std::move(result_value->value_));
+        result_.template emplace<std::monostate>();
+        return extracted;
     }
 
     void take_value() &&
@@ -104,6 +116,7 @@ public:
         if (!has_value()) {
             throw std::logic_error("worker wait result has no value");
         }
+        result_.template emplace<std::monostate>();
     }
 
     template <typename u_type>
@@ -132,7 +145,7 @@ public:
     }
 
 private:
-    using result_type = std::variant<detail::wait_value<t_type>, wait_status>;
+    using result_type = std::variant<detail::wait_value<t_type>, wait_status, std::monostate>;
 
     template <typename... args_type>
     explicit wait_result(std::in_place_type_t<detail::wait_value<t_type>>, args_type&&... args) noexcept(std::is_nothrow_constructible_v<detail::wait_value<t_type>, args_type&&...>) :

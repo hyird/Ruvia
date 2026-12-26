@@ -344,6 +344,16 @@ TEST(Ruvia, KeyedSlidingWindowRateLimiterThreadSafe) {
     EXPECT_EQ(allowed.load(), 5);
     EXPECT_EQ(denied.load(), 11);
     EXPECT_TRUE(limiter.decide("user:bob", now).allowed());
+
+    // Keys > 64 bytes (long RFC 5321 emails / tenant+user UUIDs / Bearer digests) are hashed cleanly without hitting the overflow cliff.
+    const std::string long_key_a = "tenant:018f3b5c-7d8e-7000-8000-112233445566:email:very.long.enterprise.account.alpha@subdomain.example.org";
+    const std::string long_key_b = "tenant:018f3b5c-7d8e-7000-8000-112233445566:email:very.long.enterprise.account.bravo@subdomain.example.org";
+    ASSERT_GT(long_key_a.size(), 64U);
+    const ruvia::rate_limit_rule allow_overflow_rule{.max_requests_ = 2, .window_ = std::chrono::seconds(60), .overflow_policy_ = ruvia::rate_limit_overflow_policy::allow};
+    EXPECT_TRUE(limiter.decide(long_key_a, allow_overflow_rule, 7, now).allowed());
+    EXPECT_TRUE(limiter.decide(long_key_a, allow_overflow_rule, 7, now).allowed());
+    EXPECT_FALSE(limiter.decide(long_key_a, allow_overflow_rule, 7, now).allowed());
+    EXPECT_TRUE(limiter.decide(long_key_b, allow_overflow_rule, 7, now).allowed());
 }
 
 TEST(Ruvia, LoggerLevelFilterCategoryAndSink) {
@@ -423,6 +433,10 @@ TEST(Ruvia, JwtAuthMiddlewareTypedClaimsAndRejection) {
     const auto ok = app.dispatch(ruvia::test_request::get("/protected").set_header("Authorization", "Bearer " + *token));
     EXPECT_EQ(ok.status(), ruvia::http_status::ok);
     EXPECT_EQ(ok.body(), "admin:99");
+    // Typed jwt_auth_middleware<auth_claims> also binds jwt_payload for generic downstream observers.
+    const auto subject_obs = app.dispatch(ruvia::test_request::get("/subject").set_header("Authorization", "Bearer " + *token));
+    EXPECT_EQ(subject_obs.status(), ruvia::http_status::ok);
+    EXPECT_EQ(subject_obs.body(), "u1");
     const auto spaces = app.dispatch(ruvia::test_request::get("/protected").set_header("Authorization", "bEaReR   " + *token));
     EXPECT_EQ(spaces.body(), "admin:99");
     const auto tab = app.dispatch(ruvia::test_request::get("/protected").set_header("Authorization", "Bearer\t" + *token));

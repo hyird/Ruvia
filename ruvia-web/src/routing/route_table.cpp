@@ -730,23 +730,18 @@ task<void> detail::route_table::dispatch_buffered_response(const http_request& r
                 const auto* denied = resolution.method_not_allowed();
                 const auto methods = (denied ? denied->allowed_methods() : 0U) | (fallback ? document_root_method_mask : 0U);
                 const auto extensions = denied ? denied->extension_methods() : std::span<const std::string_view>{};
-                // Format once. The staged line backs the borrowed error view
-                // across suspension and can be transferred to the final 405.
-                auto& staged = unmatched_response.emplace();
-                staged.allow_methods(methods, extensions);
                 if (method == http_known_method::options) {
                     services.cors().automatic_options(methods, extensions);
+                    auto& staged = unmatched_response.emplace();
+                    staged.allow_methods(methods, extensions);
                     staged.status(http_status::no_content);
                 } else {
-                    error = http_error_view{.status_ = http_status::method_not_allowed, .message_ = "method not allowed", .allowed_methods_ = *staged.header("Allow")};
+                    error = http_error_view{.status_ = http_status::method_not_allowed, .message_ = "method not allowed", .allowed_methods_ = methods, .extension_methods_ = extensions};
                 }
             }
 
             if (error) {
                 auto outcome = co_await respond_error_outcome(request, *error, services);
-                if (unmatched_response && !outcome.handler_failed_ && outcome.response_.status() == http_status::method_not_allowed && !outcome.response_.header("Allow")) {
-                    http_response_header_batch_access::apply_owned(outcome.response_, std::move(*unmatched_response).take_headers());
-                }
                 response = std::move(outcome.response_);
                 co_return;
             }

@@ -190,6 +190,12 @@ public:
     [[nodiscard]] http_response error_response(http_error_view info, response_options extra = {}) const;
 
     // Formats `info` through the active scoped/global on_error handler (or
+    // default problem+json fallback) and returns the resulting response without
+    // storing it on the context, for buffered handlers returning http_response.
+    [[nodiscard]] task<http_response> invoke_error(http_status_code status, response_options extra = {}) &;
+    [[nodiscard]] task<http_response> invoke_error(http_error_view info, response_options extra = {}) &;
+
+    // Formats `info` through the active scoped/global on_error handler (or
     // default JSON/text fallback) and stores the resulting response on the
     // context, ready for the caller to return / co_return directly.
     [[nodiscard]] task<void> respond_error(http_status_code status, response_options extra = {}) &;

@@ -141,6 +141,7 @@ struct redis_encoded_script_call final {
 [[nodiscard]] redis_owned_command make_redis_integer_command(std::string_view command, std::string_view key, std::int64_t value);
 [[nodiscard]] redis_owned_command make_redis_range_command(std::string_view command, std::string_view key, std::int64_t start, std::int64_t stop, bool with_scores = false);
 [[nodiscard]] redis_owned_command make_redis_zadd_command(std::string_view key, double score, std::string_view member);
+[[nodiscard]] redis_owned_command make_redis_zadd_command(std::string_view key, std::span<const std::pair<double, std::string_view>> members);
 
 // Adjacent inline commands share a chunk. A heap-backed command keeps its
 // allocation until the complete request size is known.
@@ -682,13 +683,16 @@ private:                                                                        
     RUVIA_DETAIL_REDIS_COMMAND(std::vector<std::optional<std::string>>, hmget, (std::string_view key, std::span<const std::string_view> fields), (std::string_view key, std::span<const std::string_view> fields), (key, fields))
     RUVIA_DETAIL_REDIS_COMMAND(std::vector<redis_key_value>, hget_all, (std::string_view key), (std::string_view key), (key))
     RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, hdel, (std::string_view key, std::string_view field), (std::string_view key, std::string_view field), (key, field))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, hdel, (std::string_view key, std::span<const std::string_view> fields), (std::string_view key, std::span<const std::string_view> fields), (key, fields))
     RUVIA_DETAIL_REDIS_COMMAND(bool, hexists, (std::string_view key, std::string_view field), (std::string_view key, std::string_view field), (key, field))
     RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, hlen, (std::string_view key), (std::string_view key), (key))
     RUVIA_DETAIL_REDIS_COMMAND(std::vector<std::string>, hkeys, (std::string_view key), (std::string_view key), (key))
     RUVIA_DETAIL_REDIS_COMMAND(std::vector<std::string>, hvals, (std::string_view key), (std::string_view key), (key))
     RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, hincr_by, (std::string_view key, std::string_view field, std::int64_t value), (std::string_view key, std::string_view field, std::int64_t value), (key, field, value))
     RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, lpush, (std::string_view key, std::string_view value), (std::string_view key, std::string_view value), (key, value))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, lpush, (std::string_view key, std::span<const std::string_view> values), (std::string_view key, std::span<const std::string_view> values), (key, values))
     RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, rpush, (std::string_view key, std::string_view value), (std::string_view key, std::string_view value), (key, value))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, rpush, (std::string_view key, std::span<const std::string_view> values), (std::string_view key, std::span<const std::string_view> values), (key, values))
     RUVIA_DETAIL_REDIS_COMMAND(std::optional<std::string>, lpop, (std::string_view key), (std::string_view key), (key))
     RUVIA_DETAIL_REDIS_COMMAND(std::optional<std::string>, rpop, (std::string_view key), (std::string_view key), (key))
     RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, llen, (std::string_view key), (std::string_view key), (key))
@@ -698,7 +702,9 @@ private:                                                                        
     RUVIA_DETAIL_REDIS_COMMAND(void, ltrim, (std::string_view key, std::int64_t start, std::int64_t stop), (std::string_view key, std::int64_t start, std::int64_t stop), (key, start, stop))
     RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, lrem, (std::string_view key, std::int64_t count, std::string_view value), (std::string_view key, std::int64_t count, std::string_view value), (key, count, value))
     RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, sadd, (std::string_view key, std::string_view member), (std::string_view key, std::string_view member), (key, member))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, sadd, (std::string_view key, std::span<const std::string_view> members), (std::string_view key, std::span<const std::string_view> members), (key, members))
     RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, srem, (std::string_view key, std::string_view member), (std::string_view key, std::string_view member), (key, member))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, srem, (std::string_view key, std::span<const std::string_view> members), (std::string_view key, std::span<const std::string_view> members), (key, members))
     RUVIA_DETAIL_REDIS_COMMAND(std::vector<std::string>, smembers, (std::string_view key), (std::string_view key), (key))
     RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, scard, (std::string_view key), (std::string_view key), (key))
     RUVIA_DETAIL_REDIS_COMMAND(bool, sis_member, (std::string_view key, std::string_view member), (std::string_view key, std::string_view member), (key, member))
@@ -708,7 +714,9 @@ private:                                                                        
     RUVIA_DETAIL_REDIS_COMMAND(std::vector<std::string>, sunion, (std::span<const std::string_view> keys), (std::span<const std::string_view> keys), (keys))
     RUVIA_DETAIL_REDIS_COMMAND(std::vector<std::string>, sdiff, (std::span<const std::string_view> keys), (std::span<const std::string_view> keys), (keys))
     RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, zadd, (std::string_view key, double score, std::string_view member), (std::string_view key, double score, std::string_view member), (key, score, member))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, zadd, (std::string_view key, std::span<const std::pair<double, std::string_view>> members), (std::string_view key, std::span<const std::pair<double, std::string_view>> members), (key, members))
     RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, zrem, (std::string_view key, std::string_view member), (std::string_view key, std::string_view member), (key, member))
+    RUVIA_DETAIL_REDIS_COMMAND(std::int64_t, zrem, (std::string_view key, std::span<const std::string_view> members), (std::string_view key, std::span<const std::string_view> members), (key, members))
     RUVIA_DETAIL_REDIS_COMMAND(std::vector<std::string>, zrange, (std::string_view key, std::int64_t start, std::int64_t stop), (std::string_view key, std::int64_t start, std::int64_t stop), (key, start, stop))
     RUVIA_DETAIL_REDIS_COMMAND(std::vector<redis_scored_value>, zrange_with_scores, (std::string_view key, std::int64_t start, std::int64_t stop), (std::string_view key, std::int64_t start, std::int64_t stop), (key, start, stop))
     RUVIA_DETAIL_REDIS_COMMAND(std::optional<double>, zscore, (std::string_view key, std::string_view member), (std::string_view key, std::string_view member), (key, member))
@@ -733,6 +741,13 @@ public:
     reply<std::int64_t> unlink(std::initializer_list<std::string_view> keys) const = delete;
     reply<std::int64_t> hset(std::string_view key, std::initializer_list<std::pair<std::string_view, std::string_view>> fields) const = delete;
     reply<std::vector<std::optional<std::string>>> hmget(std::string_view key, std::initializer_list<std::string_view> fields) const = delete;
+    reply<std::int64_t> hdel(std::string_view key, std::initializer_list<std::string_view> fields) const = delete;
+    reply<std::int64_t> lpush(std::string_view key, std::initializer_list<std::string_view> values) const = delete;
+    reply<std::int64_t> rpush(std::string_view key, std::initializer_list<std::string_view> values) const = delete;
+    reply<std::int64_t> sadd(std::string_view key, std::initializer_list<std::string_view> members) const = delete;
+    reply<std::int64_t> srem(std::string_view key, std::initializer_list<std::string_view> members) const = delete;
+    reply<std::int64_t> zadd(std::string_view key, std::initializer_list<std::pair<double, std::string_view>> members) const = delete;
+    reply<std::int64_t> zrem(std::string_view key, std::initializer_list<std::string_view> members) const = delete;
     reply<std::vector<std::string>> sinter(std::initializer_list<std::string_view> keys) const = delete;
     reply<std::vector<std::string>> sunion(std::initializer_list<std::string_view> keys) const = delete;
     reply<std::vector<std::string>> sdiff(std::initializer_list<std::string_view> keys) const = delete;
@@ -778,6 +793,12 @@ private:                                                                        
     RUVIA_DETAIL_REDIS_VARIADIC(void, mset, args_type, (redis_pair_argument_pack<args_type...>), (args_type && ... args), (std::forward<args_type>(args)...), const auto items = pair_arguments(std::string_view(args)...); return self.mset(std::span<const std::pair<std::string_view, std::string_view>>(items));)
     RUVIA_DETAIL_REDIS_VARIADIC(std::int64_t, hset, args_type, ((redis_pair_argument_pack<args_type...> && sizeof...(args_type) >= 4)), (std::string_view key, args_type&&... args), (key, std::forward<args_type>(args)...), const auto fields = pair_arguments(std::string_view(args)...); return self.hset(key, std::span<const std::pair<std::string_view, std::string_view>>(fields));)
     RUVIA_DETAIL_REDIS_VARIADIC(std::vector<std::optional<std::string>>, hmget, fields_type, (redis_argument_pack<fields_type...>), (std::string_view key, fields_type&&... fields), (key, std::forward<fields_type>(fields)...), const std::string_view views[]{std::string_view(fields)...}; return self.hmget(key, std::span<const std::string_view>(views));)
+    RUVIA_DETAIL_REDIS_VARIADIC(std::int64_t, hdel, fields_type, ((redis_argument_pack<fields_type...> && sizeof...(fields_type) >= 2)), (std::string_view key, fields_type&&... fields), (key, std::forward<fields_type>(fields)...), const std::string_view views[]{std::string_view(fields)...}; return self.hdel(key, std::span<const std::string_view>(views));)
+    RUVIA_DETAIL_REDIS_VARIADIC(std::int64_t, lpush, values_type, ((redis_argument_pack<values_type...> && sizeof...(values_type) >= 2)), (std::string_view key, values_type&&... values), (key, std::forward<values_type>(values)...), const std::string_view views[]{std::string_view(values)...}; return self.lpush(key, std::span<const std::string_view>(views));)
+    RUVIA_DETAIL_REDIS_VARIADIC(std::int64_t, rpush, values_type, ((redis_argument_pack<values_type...> && sizeof...(values_type) >= 2)), (std::string_view key, values_type&&... values), (key, std::forward<values_type>(values)...), const std::string_view views[]{std::string_view(values)...}; return self.rpush(key, std::span<const std::string_view>(views));)
+    RUVIA_DETAIL_REDIS_VARIADIC(std::int64_t, sadd, members_type, ((redis_argument_pack<members_type...> && sizeof...(members_type) >= 2)), (std::string_view key, members_type&&... members), (key, std::forward<members_type>(members)...), const std::string_view views[]{std::string_view(members)...}; return self.sadd(key, std::span<const std::string_view>(views));)
+    RUVIA_DETAIL_REDIS_VARIADIC(std::int64_t, srem, members_type, ((redis_argument_pack<members_type...> && sizeof...(members_type) >= 2)), (std::string_view key, members_type&&... members), (key, std::forward<members_type>(members)...), const std::string_view views[]{std::string_view(members)...}; return self.srem(key, std::span<const std::string_view>(views));)
+    RUVIA_DETAIL_REDIS_VARIADIC(std::int64_t, zrem, members_type, ((redis_argument_pack<members_type...> && sizeof...(members_type) >= 2)), (std::string_view key, members_type&&... members), (key, std::forward<members_type>(members)...), const std::string_view views[]{std::string_view(members)...}; return self.zrem(key, std::span<const std::string_view>(views));)
     RUVIA_DETAIL_REDIS_VARIADIC(std::vector<std::string>, sinter, keys_type, (redis_argument_pack<keys_type...>), (keys_type && ... keys), (std::forward<keys_type>(keys)...), const std::string_view views[]{std::string_view(keys)...}; return self.sinter(std::span<const std::string_view>(views));)
     RUVIA_DETAIL_REDIS_VARIADIC(std::vector<std::string>, sunion, keys_type, (redis_argument_pack<keys_type...>), (keys_type && ... keys), (std::forward<keys_type>(keys)...), const std::string_view views[]{std::string_view(keys)...}; return self.sunion(std::span<const std::string_view>(views));)
     RUVIA_DETAIL_REDIS_VARIADIC(std::vector<std::string>, sdiff, keys_type, (redis_argument_pack<keys_type...>), (keys_type && ... keys), (std::forward<keys_type>(keys)...), const std::string_view views[]{std::string_view(keys)...}; return self.sdiff(std::span<const std::string_view>(views));)

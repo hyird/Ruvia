@@ -25,6 +25,29 @@ struct http_header_access;
 struct http_header_block_access;
 }  // namespace detail
 
+class http_header_view final {
+public:
+    constexpr http_header_view() noexcept = default;
+
+    constexpr http_header_view(borrowed_text name, borrowed_text value) noexcept :
+        name_(name.view()),
+        value_(value.view()) {}
+
+    [[nodiscard]] constexpr std::string_view name() const noexcept {
+        return name_;
+    }
+
+    [[nodiscard]] constexpr std::string_view value() const noexcept {
+        return value_;
+    }
+
+    friend constexpr bool operator==(const http_header_view&, const http_header_view&) noexcept = default;
+
+private:
+    std::string_view name_;
+    std::string_view value_;
+};
+
 // An owned field returned by protocol parsers and events. The same value type
 // represents initial fields and trailers for requests and responses.
 class http_header final {
@@ -91,6 +114,20 @@ public:
     }
     std::string_view value() const&& = delete;
 
+    [[nodiscard]] http_header_view view() const& noexcept RUVIA_LIFETIMEBOUND {
+        return http_header_view(name(), value());
+    }
+    http_header_view view() const&& = delete;
+
+    [[nodiscard]] operator http_header_view() const& noexcept RUVIA_LIFETIMEBOUND {
+        return view();
+    }
+    operator http_header_view() const&& = delete;
+
+    friend bool operator==(const http_header& left, const http_header& right) noexcept {
+        return left.name() == right.name() && left.value() == right.value();
+    }
+
 private:
     friend struct detail::http_header_access;
 
@@ -155,27 +192,6 @@ private:
     std::size_t name_size_{};
     std::size_t value_size_{};
     bool owned_{false};
-};
-
-class http_header_view final {
-public:
-    constexpr http_header_view() noexcept = default;
-
-    constexpr http_header_view(borrowed_text name, borrowed_text value) noexcept :
-        name_(name.view()),
-        value_(value.view()) {}
-
-    [[nodiscard]] constexpr std::string_view name() const noexcept {
-        return name_;
-    }
-
-    [[nodiscard]] constexpr std::string_view value() const noexcept {
-        return value_;
-    }
-
-private:
-    std::string_view name_;
-    std::string_view value_;
 };
 
 // Zero-copy HTTP header-view span held by a request, response, handshake, or

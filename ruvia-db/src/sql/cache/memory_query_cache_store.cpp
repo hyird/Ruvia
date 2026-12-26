@@ -28,7 +28,7 @@ namespace {
 
 using clock_type = std::chrono::steady_clock;
 using counters = std::map<std::string, std::uint64_t, std::less<>>;
-using expectations = std::vector<std::pair<std::string, std::uint64_t>>;
+using expectations = std::vector<db_cache_generation_expectation>;
 
 struct entry final {
     std::string key_;
@@ -191,24 +191,24 @@ public:
         return cache_->read(key, keys);
     }
 
-    task<db_cache_snapshot> get(std::optional<std::string_view> key, std::span<const std::string_view> keys, operation_options options) override {
-        return run(cache_, std::move(options), [key = std::optional<std::string>(key), keys = std::vector<std::string>(keys.begin(), keys.end())](memory_cache& cache) {
+    task<db_cache_snapshot> get(std::optional<std::string> key, std::vector<std::string> keys, operation_options options) override {
+        return run(cache_, std::move(options), [key = std::move(key), keys = std::move(keys)](memory_cache& cache) {
             return cache.read(key, std::span<const std::string>(keys));
         });
     }
 
-    task<bool> set(std::string_view key, std::string value, std::chrono::milliseconds ttl, operation_options options) override {
-        return compare_and_set(key, std::move(value), ttl, {}, std::move(options));
+    task<bool> set(std::string key, std::string value, std::chrono::milliseconds ttl, operation_options options) override {
+        return compare_and_set(std::move(key), std::move(value), ttl, {}, std::move(options));
     }
 
-    task<void> remove(std::string_view key, operation_options options) override {
-        return run(cache_, std::move(options), [key = std::string(key)](memory_cache& cache) {
+    task<void> remove(std::string key, operation_options options) override {
+        return run(cache_, std::move(options), [key = std::move(key)](memory_cache& cache) {
             cache.remove(key);
         });
     }
 
-    task<void> clear_prefix(std::string_view prefix, operation_options options) override {
-        return run(cache_, std::move(options), [prefix = std::string(prefix)](memory_cache& cache) {
+    task<void> clear_prefix(std::string prefix, operation_options options) override {
+        return run(cache_, std::move(options), [prefix = std::move(prefix)](memory_cache& cache) {
             cache.clear_prefix(prefix);
         });
     }
@@ -217,7 +217,7 @@ public:
         return size <= max_entry_bytes_;
     }
 
-    task<bool> compare_and_set(std::string_view key, std::string value, std::chrono::milliseconds ttl, std::span<const db_cache_generation_expectation> expected, operation_options options) override {
+    task<bool> compare_and_set(std::string key, std::string value, std::chrono::milliseconds ttl, std::vector<db_cache_generation_expectation> expected, operation_options options) override {
         if (ttl <= std::chrono::milliseconds::zero()) {
             throw std::invalid_argument("database query cache TTL must be positive");
         }
@@ -226,20 +226,15 @@ public:
                 return false;
             });
         }
-        expectations owned;
-        owned.reserve(expected.size());
-        for (const auto& item : expected) {
-            owned.emplace_back(item.generation_key_, item.expected_generation_);
-        }
-        return run(cache_, std::move(options), [key = std::string(key), value = std::make_shared<const std::string>(std::move(value)), ttl, owned = std::move(owned)](memory_cache& cache) mutable {
+        return run(cache_, std::move(options), [key = std::move(key), value = std::make_shared<const std::string>(std::move(value)), ttl, owned = std::move(expected)](memory_cache& cache) mutable {
             return cache.store(std::move(key), std::move(value), ttl, owned);
         });
     }
 
-    task<void> advance_generations(std::span<const std::string_view> keys, operation_options options) override {
+    task<void> advance_generations(std::vector<std::string> keys, operation_options options) override {
         counters increments;
-        for (const auto key : keys) {
-            ++increments[std::string(key)];
+        for (auto& key : keys) {
+            ++increments[std::move(key)];
         }
         return run(cache_, std::move(options), [increments = std::move(increments)](memory_cache& cache) mutable {
             cache.advance(increments);

@@ -478,6 +478,7 @@ private:
     // that declared they also run when no route matched.
     std::size_t unmatched_middleware_offset_{0};
     std::size_t unmatched_middleware_count_{0};
+    bool unmatched_conditional_middleware_{false};
     std::vector<std::string_view> param_names_;
     // Sorted by case-sensitive method token, then canonical path.
     std::vector<std::size_t> extension_route_indices_;

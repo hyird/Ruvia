@@ -1001,15 +1001,23 @@ class ip_endpoint final {
 public:
     constexpr ip_endpoint() noexcept = default;
     constexpr ip_endpoint(ip_address address, port_number port) noexcept;
+    [[nodiscard]] static std::optional<ip_endpoint> try_parse(std::string_view text) noexcept;
+    explicit ip_endpoint(std::string_view text);
     [[nodiscard]] constexpr ip_address address() const noexcept;
     [[nodiscard]] constexpr port_number port() const noexcept;
+
+    static constexpr std::size_t max_text_size = ip_address::max_text_size + 8;
+    [[nodiscard]] std::string_view format_to(std::span<char, max_text_size> output RUVIA_LIFETIMEBOUND) const noexcept;
+    [[nodiscard]] std::string to_string() const;
+
     friend constexpr bool operator==(const ip_endpoint&, const ip_endpoint&) noexcept = default;
+    friend constexpr auto operator<=>(const ip_endpoint&, const ip_endpoint&) noexcept = default;
 };
 static_assert(std::is_trivially_copyable_v<ip_endpoint>);
 }
 ```
 
-一个传输端点的地址与受检端口 `port_number`（默认 `0.0.0.0`、端口 `0`）。端口 `0` 表示端口未知（例如未记录端口的转发客户端地址）。`operator==` 逐成员比较。
+一个传输端点的地址与受检端口 `port_number`（默认 `0.0.0.0`、端口 `0`）。端口 `0` 表示端口未知（例如未记录端口的转发客户端地址）。`try_parse` / `ip_endpoint(text)` 解析 `"<ipv4>:<port>"` 或 `"[<ipv6>]:<port>"`（含可选数值 `%zone`），`format_to` / `to_string` 格式化回对应规范文本；`operator==` 与 `operator<=>` 逐成员比较。
 
 #### 4.7.4 `class ip_cidr`
 
@@ -1020,6 +1028,14 @@ public:
     constexpr ip_cidr() noexcept = default;
     [[nodiscard]] static std::optional<ip_cidr> try_parse(std::string_view text) noexcept;
     explicit ip_cidr(std::string_view text);
+
+    template <standard_integer integer_type>
+    [[nodiscard]] static std::optional<ip_cidr> try_from_value(const ip_address& address, integer_type prefix_length) noexcept;
+
+    template <standard_integer integer_type>
+    ip_cidr(const ip_address& address, integer_type prefix_length);
+
+    [[nodiscard]] constexpr ip_address_family family() const noexcept;
     [[nodiscard]] ip_address network_address() const noexcept;
     [[nodiscard]] constexpr std::uint8_t prefix_length() const noexcept;
     [[nodiscard]] ip_address first_address() const noexcept;
@@ -1043,10 +1059,11 @@ IPv4 或 IPv6 CIDR 前缀块（或不带前缀的单个地址，视为全宽前�
 | --- | --- |
 | 默认构造 | 网络全零、前缀 128 位，即只匹配 `::`。 |
 | `try_parse(text)` / `ip_cidr(text)` | 解析 `address` 或 `address/prefix`；前缀不超过 32（IPv4）或 128（IPv6），拒绝多位前缀的前导零、非零主机位及全部 IPv6 zone 拼写（含 `%0`）。非法时 `try_parse` 返回 `nullopt`，构造函数抛 `std::invalid_argument`。 |
+| `try_from_value(address, prefix_length)` / `ip_cidr(address, prefix_length)` | 受检标准整数前缀宽度构造；拒绝非零主机位、非零 IPv6 zone 及越界或负整数，非法时分别返回 `nullopt` 或抛 `std::invalid_argument`。 |
 | `contains(address)` | 是否落在块内；IPv6 块匹配时忽略对端 scope，IPv4 块保持上述映射规则。 |
 | `contains(address_text)` | 先 `ip_address::try_parse`；无法解析时返回 `false`。 |
 | `operator==` | 按保存的网络与前缀长度比较。 |
-| `network_address()` / `prefix_length()` | 原地址族的网络地址与前缀长度（位），无需重新切分文本。 |
+| `family()` / `network_address()` / `prefix_length()` | 原地址族、网络地址与前缀长度（位），无需重新切分文本。 |
 | `first_address()` / `last_address()` | 包含两端的完整地址区间，不扣除网络地址或广播地址；`/0` 与全宽前缀同样适用。 |
 | `format_to(output)` / `to_string()` | 格式化为 `<network_address>/<prefix_length>` 规范文本。 |
 
@@ -1066,6 +1083,7 @@ public:
     template <standard_integer integer_type>
     constexpr ip_prefix(const ip_address& address, integer_type prefix_length);
 
+    [[nodiscard]] constexpr ip_address_family family() const noexcept;
     [[nodiscard]] constexpr ip_address address() const noexcept;
     [[nodiscard]] constexpr std::uint8_t prefix_length() const noexcept;
     [[nodiscard]] ip_address network_address() const noexcept;
@@ -1090,10 +1108,10 @@ static_assert(std::is_trivially_copyable_v<ip_prefix>);
 
 | 成员 | 语义 |
 | --- | --- |
-| 默认构造 | `0.0.0.0/0`。 |
+| 默认构造 | `0.0.0.0/32`（Fail-Closed 单地址前缀，不匹配全网 IPv4）。 |
 | `try_parse(text)` / `ip_prefix(text)` | 要求显式 `address/prefix_length` 后缀，保留非零主机位，拒绝全部 IPv6 zone 拼写（含 `%0`）；非法时 `try_parse` 返回 `nullopt`，构造函数抛 `std::invalid_argument`。 |
 | `try_from_value(address, prefix_length)` / `ip_prefix(address, prefix_length)` | 受检标准整数（`standard_integer`，编译期拒绝 `bool`、字符类型 `char`/`wchar_t`/`char8_t`/`char16_t`/`char32_t` 与浮点）前缀宽度构造；拒绝非零 IPv6 zone 及越界或负整数，非法时分别返回 `nullopt` 或抛 `std::invalid_argument`。 |
-| `address()` / `prefix_length()` / `has_host_bits()` / `masked()` | 原始地址、前缀长度、是否含非零主机位、主机位清零后的规范网络前缀。 |
+| `family()` / `address()` / `prefix_length()` / `has_host_bits()` / `masked()` | 地址族、原始地址、前缀长度、是否含非零主机位、主机位清零后的规范网络前缀。 |
 | `network_address()` / `first_address()` / `last_address()` | 屏蔽主机位后的网络首地址与网段末地址（与 `ip_cidr` 对称）。 |
 | `contains(address)` / `contains(address_text)` | 同地址族前缀包含判定（忽略本前缀主机位与对端 IPv6 scope；IPv4-mapped IPv6 若需匹配 IPv4 前缀须先调 `address.normalized_ipv4()`）。 |
 | `format_to(output)` / `to_string()` | 格式化为 `<address>/<prefix_length>` 规范文本。 |
@@ -2194,6 +2212,11 @@ public:
     std::string_view name() const&& = delete;
     [[nodiscard]] std::string_view value() const& noexcept RUVIA_LIFETIMEBOUND;
     std::string_view value() const&& = delete;
+    [[nodiscard]] http_header_view view() const& noexcept RUVIA_LIFETIMEBOUND;
+    http_header_view view() const&& = delete;
+    [[nodiscard]] operator http_header_view() const& noexcept RUVIA_LIFETIMEBOUND;
+    operator http_header_view() const&& = delete;
+    friend bool operator==(const http_header& left, const http_header& right) noexcept;
 };
 
 class http_header_view final {
@@ -2203,6 +2226,7 @@ public:
 
     [[nodiscard]] constexpr std::string_view name() const noexcept;
     [[nodiscard]] constexpr std::string_view value() const noexcept;
+    friend constexpr bool operator==(const http_header_view&, const http_header_view&) noexcept = default;
 };
 
 using borrowed_http_headers = borrowed_span<http_header_view>;
@@ -2506,9 +2530,9 @@ namespace ruvia {
 
 class editable_http_headers final {
 public:
-    editable_http_headers(std::vector<http_header>& fields) noexcept;
-    editable_http_headers(http_response_headers& block) noexcept;
-    editable_http_headers(http_response& response) noexcept;
+    editable_http_headers(std::vector<http_header>& fields RUVIA_LIFETIMEBOUND) noexcept;
+    editable_http_headers(http_response_headers& block RUVIA_LIFETIMEBOUND) noexcept;
+    editable_http_headers(http_response& response RUVIA_LIFETIMEBOUND) noexcept;
 
     [[nodiscard]] http_header_range_view headers() const noexcept;
     void remove(std::string_view name) noexcept;
@@ -2697,6 +2721,8 @@ public:
     http_request_trailers() noexcept = default;
     http_request_trailers(const http_request_trailers&) = delete;
     http_request_trailers& operator=(const http_request_trailers&) = delete;
+    http_request_trailers(http_request_trailers&&) noexcept = default;
+    http_request_trailers& operator=(http_request_trailers&&) noexcept = default;
 
     [[nodiscard]] http_request_trailer_status append(std::string_view name, std::string_view value);
     [[nodiscard]] http_request_trailer_status append(argument_list<http_header_view> fields);
@@ -2722,7 +2748,7 @@ public:
 | `forbidden_field` (2) | `append` 时名称不允许出现在请求 Trailer 中（RFC 9110 §6.5.1）。 |
 | `section_too_large` (3) | 加入后超出 Trailer 字段节的字节或行数预算。 |
 
-`http_request_trailers` 独立于初始请求头拥有解码后的终止请求字段；驱动在报告请求体成功结束之前填充它。字段节必须符合 [`http_field_section_budget`](#api-http-field-section-budget-h) 的字节与行数规则，起点为 `http_trailer_section_budget()`。无论经哪个重载或协议加入，保留的字段名一律为小写。不可拷贝；隐式移动不可用（拷贝被删除），通常由驱动以引用传递。
+`http_request_trailers` 独立于初始请求头拥有解码后的终止请求字段；驱动在报告请求体成功结束之前填充它。字段节必须符合 [`http_field_section_budget`](#api-http-field-section-budget-h) 的字节与行数规则，起点为 `http_trailer_section_budget()`。无论经哪个重载或协议加入，保留的字段名一律为小写。不可拷贝、支持 `noexcept` 移动构造与移动赋值。
 
 | 成员 | 语义 |
 | --- | --- |
@@ -3167,12 +3193,15 @@ public:
     [[nodiscard]] http_response_headers take_headers() && noexcept;
     [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const& noexcept RUVIA_LIFETIMEBOUND;
     [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const&& = delete;
+    [[nodiscard]] http_unique_field_lookup unique_header(std::string_view name) const& noexcept RUVIA_LIFETIMEBOUND;
+    http_unique_field_lookup unique_header(std::string_view name) const&& = delete;
 
     void status(http_status_code status_code);
     void header(std::string_view key, std::string_view value, http_response_header_mode mode = http_response_header_mode::replace);
     void content_type(http_content_type type);
     void allow_methods(std::uint32_t method_mask, argument_list<std::string_view> extension_methods = {});
     void remove_header(std::string_view key);
+    void clear_headers() noexcept;
     void set_cookie(const set_cookie_plan& plan);
     void transfer_headers_from(const http_response& source, http_response_header_transfer mode);
     void commit_headers(http_response_headers&& staged) noexcept;
@@ -3185,6 +3214,8 @@ public:
     [[nodiscard]] outbound_bytes take_body_bytes() &&;
     [[nodiscard]] const shared_bytes* shared_body() const& noexcept RUVIA_LIFETIMEBOUND;
     const shared_bytes* shared_body() const&& = delete;
+    [[nodiscard]] bool has_body() const noexcept;
+    [[nodiscard]] std::uint64_t body_size() const noexcept;
     [[nodiscard]] std::optional<http_response_file_view> file_body() const& noexcept RUVIA_LIFETIMEBOUND;
     [[nodiscard]] std::optional<http_response_file_view> file_body() const&& = delete;
     [[nodiscard]] bool has_multipart_file_body() const noexcept;
@@ -3197,19 +3228,9 @@ public:
     [[nodiscard]] http_response_body_segment_view body_segment(std::size_t index) const& RUVIA_LIFETIMEBOUND;
     http_response_body_segment_view body_segment(std::size_t index) const&& = delete;
 
-    void body(std::string_view value);
-    template <typename bytes_type>
-        requires(!std::same_as<std::remove_cvref_t<bytes_type>, outbound_bytes> &&
-            !std::convertible_to<bytes_type&&, std::string_view> &&
-            std::convertible_to<bytes_type&&, byte_view>)
-    void body(bytes_type&& value);
-    template <std::same_as<std::string> string_type>
-    void body(string_type&& value) noexcept;
-    template <std::same_as<outbound_bytes> payload_type>
-    void body(payload_type&& value) noexcept;
+    void body(outbound_bytes value) noexcept;
     template <std::same_as<response_body_sequence> sequence_type>
     void body(sequence_type&& value) noexcept;
-    void body(shared_bytes value) noexcept;
     void static_body(static_text value) noexcept;
     void static_body(static_bytes value) noexcept;
     void file_representation_body(std::string&& value) noexcept;
@@ -3239,8 +3260,8 @@ public:
 | `status(http_status_code)` | 设置最终状态。仅接受 `200..599`；`101` 抛 `std::invalid_argument`（协议切换必须由专用协议驱动处理），其他非最终状态码同样抛 `std::invalid_argument`。临时 `1xx` 响应使用 `http_interim_response_head`。 |
 | `headers() const&` | 借用整个首部块（只读），有效至本响应下一次首部变更或销毁；右值重载被删除，拒绝从临时响应取得悬垂引用。 |
 | `take_headers() && noexcept` | 移交首部块，不复制字段字节；源首部为空，状态与正文不变。迭代器应从结果重新获取。 |
-| `header(name) const&` | 按名称大小写不敏感查找，语义同 [`http_response_headers::header`](#api-http-response-headers-h)；返回视图借用本响应。右值重载删除。 |
-| `header(key, value, mode = replace)` / `content_type` / `allow_methods` / `remove_header` / `set_cookie` / `content_range` / `content_range_unsatisfied` / `add_vary_token` | 转发到同名 `http_response_headers` 成员，校验与所有权规则见 [6.2](#api-http-response-headers-h)。`allow_methods` 先按 `method_mask` 写出已知方法，再追加 `argument_list<std::string_view>` 扩展方法；扩展方法须为非空 HTTP token，可借用当前首部存储。 |
+| `header(name) const&` / `unique_header(name) const&` | 按名称大小写不敏感首行查找或三态唯一查找，语义同 [`http_response_headers::header` / `unique_header`](#api-http-response-headers-h)；返回视图借用本响应。右值重载删除。 |
+| `header(key, value, mode = replace)` / `content_type` / `allow_methods` / `remove_header` / `clear_headers` / `set_cookie` / `content_range` / `content_range_unsatisfied` / `add_vary_token` | 转发到同名 `http_response_headers` 成员（`clear_headers()` 转发至 `http_response_headers::clear()`），校验与所有权规则见 [6.2](#api-http-response-headers-h)。`allow_methods` 先按 `method_mask` 写出已知方法，再追加 `argument_list<std::string_view>` 扩展方法；扩展方法须为非空 HTTP token，可借用当前首部存储。 |
 | `reserve_headers(count)` | 转发到 `http_response_headers::reserve`。 |
 | `transfer_headers_from(source, mode)` | 按 `mode` 把 `source` 的应用首部复制进本响应，规则见 `http_response_headers::transfer_from`；`assign` 保留目的端 `Content-Type`。 |
 | `commit_headers(staged) noexcept` | 发布一个由 `headers().clone()` 起始、在外部操作期间编辑的首部事务；发布不分配、不失败，`staged` 被置为空且独立。 |
@@ -3251,6 +3272,7 @@ public:
 | --- | --- |
 | `body()` / `body_bytes()` | 连续字节正文的文本视图（`std::string_view`）或字节视图（`std::span<const std::byte>`，同一存储）；分段正文和空正文返回空视图。 |
 | `shared_body() const&` | 借用共享字节正文（包含共享的 `file_representation_body` 及零长度共享区间）；其他正文返回 `nullptr`。复制 `*response.shared_body()` 可独立保活，指针本身不延长寿命。 |
+| `has_body()` / `body_size()` | 是否存在任意非空或显式正文表示（含零长度文件/序列表示），以及表示总字节数（`std::uint64_t`）。 |
 | `file_body() const&` | 文件正文或 multipart 文件正文时返回 [`http_response_file_view`](#api-http-response-body-h)（multipart 时描述整个文件 `[0, size)`），否则 `std::nullopt`。 |
 | `has_multipart_file_body()` | 正文为 `multipart_file_body()` 设置的 `multipart/byteranges` 文件正文时为 `true`。 |
 | `has_sequence_body()` | 显式设置了 [`response_body_sequence`](#api-response-body-sequence)，即使只有一段或没有片段也为 `true`。 |
@@ -3268,10 +3290,8 @@ public:
 
 | 成员 | 语义 |
 | --- | --- |
-| `body(std::string_view)` / `body(bytes_type&&)` | 复制文本或任意可转 `byte_view` 的字节切片（含 `std::vector<std::byte>`、`byte_view`）；空输入得到空正文（无 segment）。分配失败抛分配异常且正文不变。 |
-| `body(std::string&&) noexcept` / `body(outbound_bytes&&) noexcept` | 直接接管非 `const` 右值的独占或共享缓冲，不转换为字符串，也不标记为文件表示。 |
+| `body(outbound_bytes) noexcept` | 统一接收 [`outbound_bytes`](#api-outbound-bytes-h)：视图输入（`std::string_view`、`byte_view`、`const char*`）复制字节（分配失败在构造参数时抛出且响应不变），非 `const` 右值 `std::string&&`、`std::vector<std::byte>&&`、`outbound_bytes&&` 零拷贝直接接管，`shared_bytes` 零拷贝共享不可变区间；不标记为文件表示。 |
 | `body(response_body_sequence&&) noexcept` | 移入定长组合正文，不拼接。序列的总长度用于分帧和 HEAD 元数据。 |
-| `body(shared_bytes) noexcept` | 共享不可变区间，不复制正文，按普通非文件字节处理。可直接传入 `std::shared_ptr<const std::string>` 或 `std::shared_ptr<const std::vector<std::byte>>`；构造 `shared_bytes` 时所有者无效会抛 `std::invalid_argument`，原响应不变。 |
 | `static_body(static_text) noexcept` / `static_body(static_bytes) noexcept` | 零拷贝借用经编译期检查的[静态文本或字节](#api-borrowed-text-h)；空输入得到空正文。 |
 | `file_representation_body(std::string&&) noexcept` | 接管从文件读取的字节（整个文件、一个字节范围或 multipart byteranges 负载）。与 `body()` 的设置重载不同，即使为空也保持文件表示（`has_file_representation() == true`）。 |
 | `file_representation_body(std::shared_ptr<const std::string> value)` | 保活完整的不可变缓冲，不复制字节；空字符串仍保留文件表示。指针为空或不持有所有权时抛 `std::invalid_argument`，响应不变。 |
@@ -3398,10 +3418,13 @@ public:
     [[nodiscard]] bool empty() const noexcept;
     [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const& noexcept RUVIA_LIFETIMEBOUND;
     [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const&& = delete;
+    [[nodiscard]] http_unique_field_lookup unique_header(std::string_view name) const& noexcept RUVIA_LIFETIMEBOUND;
+    http_unique_field_lookup unique_header(std::string_view name) const&& = delete;
 
     void header(std::string_view key, std::string_view value, http_response_header_mode mode = http_response_header_mode::replace);
     void content_type(http_content_type type);
     void remove_header(std::string_view key);
+    void clear() noexcept;
     void set_cookie(const set_cookie_plan& plan);
     void allow_methods(std::uint32_t method_mask, argument_list<std::string_view> extension_methods = {});
     void content_range(http_content_range_spec range);
@@ -3421,7 +3444,7 @@ public:
 | --- | --- |
 | `begin` / `end` / `cbegin` / `cend` | 按插入顺序遍历 `http_response_header`。 |
 | `size()` / `empty()` | 字段行数 / 是否无字段。 |
-| `header(name) const&` | 大小写不敏感查找第一行的值；不存在返回 `std::nullopt`。 |
+| `header(name) const&` / `unique_header(name) const&` | 大小写不敏感查找第一行的值或三态唯一查找；右值重载删除。 |
 
 变更（输入可以借用当前首部存储；变更后须刷新先前取得的视图。除注明外，失败时抛异常且首部块不变）：
 
@@ -3430,6 +3453,7 @@ public:
 | `header(key, value, mode = replace)` | 复制调用方的名称和值，或复用内容相同的库常量；不保留调用方视图。校验字段名、字段值及已知字段的发送方语义（如 `Connection`、`Upgrade`，以及响应禁止的 `TE`）；非法字段或模式抛 `std::invalid_argument`。默认 `replace`，`mode == append` 时追加（见 `http_response_header_mode`）；超出描述符可表示长度抛 `std::length_error`。 |
 | `content_type(type)` | 以库常量替换 `Content-Type`。 |
 | `remove_header(key)` | 删除所有同名行；字段名非法抛 `std::invalid_argument`；不存在时无操作。匹配键的存储保留到描述符表截短与索引重建完成之后。 |
+| `clear()` | 清空全部字段行与已知字段位掩码，不释放已分配描述符容量。 |
 | `set_cookie(plan)` | 追加一行 `Set-Cookie`；已有同名、同 `Domain`/`Path` 作用域且 `Partitioned` 状态相同的 cookie 时替换之。省略或非绝对 `Path` 共用默认路径键，不与显式绝对路径合并（RFC 6265 §5.2.4）。 |
 | `allow_methods(mask, extension_methods = {})` | 写出 `Allow`，规则见 [6.1.1](#api-http-response-h)；扩展方法非 token 时抛 `std::invalid_argument`。 |
 | `content_range(range)` | 按 `http_content_range_spec{.offset_, .length_, .total_}` 写出 `Content-Range: bytes offset-(offset+length-1)/total`。`length_ == 0` 或范围超出 `total_` 时抛 `std::logic_error`。 |
@@ -3894,6 +3918,8 @@ public:
     const http_unsupported_content_coding* unsupported() const&& = delete;
     [[nodiscard]] const http_invalid_content_coding_field* invalid() const& noexcept RUVIA_LIFETIMEBOUND;
     const http_invalid_content_coding_field* invalid() const&& = delete;
+    [[nodiscard]] bool supported() const noexcept;
+    [[nodiscard]] explicit operator bool() const noexcept;
 };
 
 [[nodiscard]] http_content_coding_field_result parse_http_content_coding(std::string_view value) noexcept;
@@ -3906,7 +3932,7 @@ public:
 
 | 状态 | 观察 | 含义 |
 | --- | --- | --- |
-| 可解码栈 | `unsupported() == nullptr && invalid() == nullptr`；`codings()` 按应用顺序列出（空 span 即 identity） | 本库可解码的编码栈。 |
+| 可解码栈 | `supported() == true`（`static_cast<bool>(result) == true`，即 `unsupported() == nullptr && invalid() == nullptr`）；`codings()` 按应用顺序列出（空 span 即 identity） | 本库可解码的编码栈。 |
 | 不支持 | `unsupported() != nullptr`，`codings()` 为空 | 语法合法但含不支持的 coding，或栈深超过 `max_content_codings`（`depth_exceeded() == true`）。`status()` 为 `415 Unsupported Media Type`。 |
 | 非法 | `invalid() != nullptr`，`codings()` 为空 | 字段语法错误；`status()` 为 `400 Bad Request`。 |
 
@@ -4582,6 +4608,7 @@ public:
     [[nodiscard]] constexpr http_authority_port_kind port_kind() const noexcept;
     [[nodiscard]] constexpr std::optional<port_number> port() const noexcept;
     [[nodiscard]] constexpr port_number effective_port(port_number default_port) const noexcept;
+    friend constexpr bool operator==(const http_authority_view&, const http_authority_view&) noexcept = default;
 };
 
 [[nodiscard]] std::optional<http_authority_view> parse_http_authority(borrowed_text value RUVIA_LIFETIMEBOUND, http_authority_policy policy = http_authority_policy::rfc) noexcept;
@@ -4610,7 +4637,7 @@ public:
 
 端口约定：本头所有端口输入与已解析端口输出均使用 `port_number`（受检整数，见 [`"ruvia/checked_integer.h"`](#api-checked-integer-h)），合法标准整数可直接传入，窄化前按原始宽度检查 `0..65535`，越界抛出 `std::invalid_argument`；无异常探测用 `port_number::try_from_value()`。零端口与缺省端口语义不同。
 
-#### 8.1.2 `class http_origin_view` 与 `format_http_origin_authority`
+#### 8.1.2 `class http_origin_view`、`format_http_origin_authority` 与 `format_http_origin`
 
 ```cpp
 namespace ruvia {
@@ -4622,15 +4649,17 @@ struct http_origin_options final {
 class http_origin_view final {
 public:
     http_origin_view(http_scheme scheme, http_origin_options options);
-    [[nodiscard]] static http_origin_view http(http_origin_options options);
-    [[nodiscard]] static http_origin_view https(http_origin_options options);
+    [[nodiscard]] static std::optional<http_origin_view> try_parse(borrowed_text value RUVIA_LIFETIMEBOUND) noexcept;
+    explicit http_origin_view(borrowed_text value RUVIA_LIFETIMEBOUND);
 
     [[nodiscard]] constexpr http_scheme scheme() const noexcept;
     [[nodiscard]] constexpr std::string_view host() const noexcept;
     [[nodiscard]] constexpr port_number port() const noexcept;
+    friend bool operator==(const http_origin_view& left, const http_origin_view& right) noexcept;
 };
 
 [[nodiscard]] std::string format_http_origin_authority(const http_origin_view& origin);
+[[nodiscard]] std::string format_http_origin(const http_origin_view& origin);
 }
 ```
 
@@ -4639,13 +4668,15 @@ public:
 | `http_origin_options::host_` | 借用的 RFC 3986 `uri-host`，IP-literal 必须带方括号（如 `"[::1]"`）；存储须在源站值被使用期间存活且不变。 |
 | `http_origin_options::port_` | 可选端口；缺省时回填 scheme 默认端口（`http` 80，`https` 443）。 |
 | `http_origin_view(scheme, options)` | 按运行期 `http_scheme` 构造源站。非 `http` / `https` 的方案、空主机或非法主机语法抛 `std::invalid_argument`。 |
-| `http(options)` / `https(options)` | 等价于 `http_origin_view(http_scheme::http / https, options)`。 |
-| `scheme()` / `host()` / `port()` | 访问器；`host()` 只含 `uri-host`（借用 `options.host_`），端口单独由 `port()` 给出（已回填默认值）。 |
-| `format_http_origin_authority(origin)` | 返回拥有型 RFC 3986 authority：保留 IP-literal 方括号，仅当端口不等于 scheme 默认端口时附加 `:port`。返回值拥有字节，源站本身仍是借用。 |
+| `try_parse(value)` / `http_origin_view(value)` | 解析借用型 HTTP(S) origin（`"http://host[:port]"` 或 `"https://host[:port]"`，不含 userinfo、path、query 或 fragment），借用输入中的主机切片；非法时分别返回 `nullopt` 或抛 `std::invalid_argument`。 |
+| `scheme()` / `host()` / `port()` / `operator==` | 访问器与源站语义等价比较（scheme、大小写无关主机 / IP 地址值与有效端口）；`host()` 只含 `uri-host`，端口由 `port()` 给出（已回填默认值）。 |
+| `format_http_origin_authority(origin)` | 返回拥有型 RFC 3986 authority：保留 IP-literal 方括号，仅当端口不等于 scheme 默认端口时附加 `:port`。 |
+| `format_http_origin(origin)` | 返回拥有型 `"<scheme>://<authority>"` 序列化 origin（小写 scheme，默认端口省略）。 |
 
 ```cpp
-auto origin = ruvia::http_origin_view::https({.host_ = "example.com", .port_ = 8443});
+ruvia::http_origin_view origin(ruvia::http_scheme::https, {.host_ = "example.com", .port_ = 8443});
 std::string authority = ruvia::format_http_origin_authority(origin); // "example.com:8443"
+std::string serialized = ruvia::format_http_origin(origin);          // "https://example.com:8443"
 ```
 
 ### 8.2 `"ruvia/http_target_origin.h"`
@@ -4689,13 +4720,11 @@ public:
 
     [[nodiscard]] static constexpr http_target_origin accepted() noexcept;
     [[nodiscard]] static constexpr http_target_origin misdirected() noexcept;
-    [[nodiscard]] static constexpr http_target_origin dns_name(borrowed_text host_text RUVIA_LIFETIMEBOUND) noexcept;
-    [[nodiscard]] static constexpr http_target_origin decoded_dns_name(std::string_view host) noexcept;
+    [[nodiscard]] static constexpr http_target_origin dns_name(std::string_view host) noexcept;
     [[nodiscard]] static constexpr http_target_origin from_ip_address(http_target_host_kind kind, std::span<const std::uint8_t> address) noexcept;
 };
 
-[[nodiscard]] http_target_origin plan_http_target_origin(const http_request& request RUVIA_LIFETIMEBOUND, http_target_origin_connection connection) noexcept;
-http_target_origin plan_http_target_origin(const http_request&&, http_target_origin_connection) = delete;
+[[nodiscard]] http_target_origin plan_http_target_origin(const http_request& request, http_target_origin_connection connection) noexcept;
 }
 ```
 
@@ -4710,11 +4739,10 @@ http_target_origin plan_http_target_origin(const http_request&&, http_target_ori
 | `http_target_host_kind::ipv4` / `ipv6` | IP 地址主机。 |
 | `max_dns_name_size` | DNS 名最大长度 253。 |
 | `action()` / `host_kind()` | 判定结果与主机种类；主机数据仅在 `verify_certificate` 时有意义。 |
-| `host()` | `dns_name`：主机文本（已解码百分号编码的 unreserved 八位组，去掉单个末尾点，保留大小写）；`ipv4`/`ipv6` 为空。视图借用本对象（由 `decoded_dns_name` 构造时）或 `dns_name` 的输入；右值重载删除，禁止从临时结果取视图。 |
+| `host()` | `dns_name`：主机文本（已解码百分号编码的 unreserved 八位组，去掉单个末尾点，保留大小写）；`ipv4`/`ipv6` 为空。视图借用本对象内联存储（对象本身自包含，不依赖输入请求存活）；右值重载删除，禁止从临时结果取视图。 |
 | `address()` | `ipv4`/`ipv6`：网络字节序地址（4 或 16 字节）；`dns_name` 为空。借用本对象，右值重载删除。 |
 | `accepted()` / `misdirected()` | 构造对应判定。 |
-| `dns_name(host_text)` | 通过 `borrowed_text` 借用 `host_text` 构造 `verify_certificate` 并编译期拒绝临时拥有型字符串（如 `std::string` 右值）；空或超过 253 字节返回 `misdirected()`。 |
-| `decoded_dns_name(host)` | 把 `host` 复制进对象内部存储（用于解码后的临时文本）；长度规则同 `dns_name`。 |
+| `dns_name(host)` | 把 `host` 复制进对象内部 253 字节内联存储构造 `verify_certificate`；空或超过 253 字节返回 `misdirected()`。 |
 | `from_ip_address(kind, address)` | 复制地址字节；`kind` 非 `ipv4`/`ipv6` 或长度不符（4/16）返回 `misdirected()`。 |
 | `plan_http_target_origin(request, connection)` | 判定规则见下。 |
 
@@ -4975,7 +5003,7 @@ struct http_client_ip_result final {
 | `http_client_ip_options::enabled_` | 关闭时 `resolve` 始终返回对端地址。 |
 | `trusted_proxies_` | 按 [`ip_cidr::try_parse`](#api-ip-address-h) 解析受信代理地址或 CIDR。要求主机位为零，不接受 IPv6 zone；不自动扩大受信网段。 |
 | `forwarding_headers_` | 按优先级排列的转发头；为空时默认 `{"X-Forwarded-For", "Forwarded"}`。 |
-| `trust_x_forwarded_proto_` | 是否把与 `X-Forwarded-For` 对齐的 `X-Forwarded-Proto` 项作为 scheme；仅当每个受信代理都清洗并追加匹配的 `X-Forwarded-For` / `X-Forwarded-Proto` 元素时开启。 |
+| `trust_x_forwarded_proto_` | 是否在受信转发头命中时提取 `X-Forwarded-Proto` 作为客户端到达 `scheme_`（单值应用于边缘受信网关，多值与右侧受信代理跳对齐，防止客户端伪造前置 `X-Forwarded-For` 导致 `https` 被静默降级为缺省 `http`）。 |
 | `http_client_ip_result::address_` / `address()` | 解析出的客户端地址（IPv4 映射地址已规范化为 IPv4）。 |
 | `from_forwarded_header_` / `from_forwarded_header()` | 结果是否来自转发头。 |
 | `scheme_` / `scheme()` | 转发头给出的 `http` / `https`；无可信来源时为空。 |
@@ -5013,7 +5041,7 @@ public:
 | `resolve(peer_ip, headers)` | 对端不受信、提取器禁用或为空时返回对端地址（`from_forwarded_header_ == false`）。否则按优先级取第一个存在且能给出结果的转发头：从右向左跳过受信代理跳，取最右的不受信跳为客户端；该跳地址不可解析时回退到其右侧最近的受信代理地址；所有跳都受信时取最左跳。全部转发头都无结果时返回对端地址。只给出 scheme 而无地址时以对端地址补全。 |
 | `resolve(std::string_view peer_ip, headers)` | 对端文本无法解析时返回 `std::nullopt`，否则同上。 |
 
-`X-Forwarded-Proto` 仅在 `trust_x_forwarded_proto_`、头种类为 `comma_separated_list` 且名称为 `X-Forwarded-For` 时参与：其项数必须与 `X-Forwarded-For` 链长度相同，取与客户端跳同位置的项。对象构造后无状态，可在多线程中并发调用 `const` 成员。
+`X-Forwarded-Proto` 在 `trust_x_forwarded_proto_` 开启且命中的转发头种类为 `comma_separated_list`（名称为 `X-Forwarded-For`）或 `single_ip` 时参与：若 `X-Forwarded-Proto` 仅有单个合法协议值（`http` / `https`），作为边缘网关终止协议采纳；若含多个逗号分隔项，则从右向左与受信代理跳数对齐取客户端入站跳的协议（项数不足或语法非法时不采信）。对象构造后无状态，可在多线程中并发调用 `const` 成员。
 
 ### 8.5 `"ruvia/proxy_protocol.h"`
 <a id="api-proxy-protocol-h"></a>
@@ -5449,6 +5477,7 @@ public:
     [[nodiscard]] constexpr std::optional<std::string_view> query() const noexcept;
     [[nodiscard]] constexpr std::optional<std::string_view> fragment() const noexcept;
     [[nodiscard]] constexpr std::array<std::string_view, 2> target() const noexcept;
+    friend constexpr bool operator==(const http_url_view&, const http_url_view&) noexcept = default;
 };
 
 struct http_url_parse_options final {
@@ -6434,10 +6463,12 @@ public:
     [[nodiscard]] constexpr std::string_view value() const noexcept;
     [[nodiscard]] constexpr std::string_view path() const noexcept;
     [[nodiscard]] constexpr std::string_view domain() const noexcept;
-    [[nodiscard]] constexpr std::optional<std::time_t> expires() const noexcept;
+    [[nodiscard]] constexpr std::optional<std::chrono::system_clock::time_point> expires() const noexcept;
     [[nodiscard]] constexpr std::optional<std::int64_t> max_age_seconds() const noexcept;
     [[nodiscard]] constexpr bool has(http_set_cookie_attribute attribute) const noexcept;
+    [[nodiscard]] constexpr bool secure() const noexcept;
     [[nodiscard]] constexpr bool http_only() const noexcept;
+    [[nodiscard]] constexpr bool partitioned() const noexcept;
     [[nodiscard]] constexpr bool same_site_none() const noexcept;
     [[nodiscard]] constexpr std::optional<cookie_same_site> same_site() const noexcept;
 };
@@ -6462,7 +6493,7 @@ std::optional<http_set_cookie_view> parse_set_cookie(value_type&&) = delete;
 | `expires()` | 最后一个可解析的 `Expires`，按 RFC 6265 §5.1.1 cookie-date 算法（含其允许的后缀，及勘误 4148），两位年份映射 70–99 → 19xx、0–69 → 20xx，早于 1601 年无效；无效值被忽略。该算法不放宽另行定义的 HTTP-date 语法 |
 | `max_age_seconds()` | 最后一个有效的 `Max-Age`：十进制校验与转换单遍完成，非法值（空、非数字、`+` 号等）不覆盖此前有效值；正值封顶为 `max_cookie_age_seconds`，仅对完整数字应用饱和（正溢出为上限，负溢出为 `INT64_MIN`）；可能为零或负数，由存储方判定为立即过期 |
 | `has(attribute)` | 单一位掩码查询，非单一位返回 `false` |
-| `http_only()` | `has(http_set_cookie_attribute::http_only)` |
+| `secure()` / `http_only()` / `partitioned()` | 分别等价于 `has(http_set_cookie_attribute::secure / http_only / partitioned)` |
 | `same_site()` | 最后一个 `SameSite`：`Strict` / `Lax` / `None`（大小写不敏感）；其他值把结果重置为空 |
 | `same_site_none()` | `same_site() == cookie_same_site::none` |
 

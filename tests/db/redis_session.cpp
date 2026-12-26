@@ -143,11 +143,14 @@ ruvia::task<void> check_store_contracts(const std::shared_ptr<ruvia::session_sto
     EXPECT_TRUE(co_await store->save(a, "payload-a", ttl));
     EXPECT_FALSE(co_await store->save(a, "overwrite", ttl));
     EXPECT_EQ(co_await store->load(a), "payload-a");
+    EXPECT_TRUE(co_await store->update(a, "payload-a-updated", ttl));
+    EXPECT_EQ(co_await store->load(a), "payload-a-updated");
+    EXPECT_FALSE(co_await store->update(miss, "missing-update", ttl));
     EXPECT_FALSE(co_await store->rotate(miss, c, "from-missing", ttl));
     EXPECT_FALSE((co_await store->load(c)).has_value());
     EXPECT_TRUE(co_await store->save(b, "payload-b", ttl));
     EXPECT_FALSE(co_await store->rotate(a, b, "collision", ttl));
-    EXPECT_EQ(co_await store->load(a), "payload-a");
+    EXPECT_EQ(co_await store->load(a), "payload-a-updated");
     EXPECT_EQ(co_await store->load(b), "payload-b");
     EXPECT_TRUE(co_await store->rotate(a, c, "rotated-a", ttl));
     EXPECT_FALSE((co_await store->load(a)).has_value());

@@ -332,6 +332,7 @@ void db_query_builder_core::add_select(std::span<const db_selection> fields) {
 
 void db_query_builder_core::from_nothing() {
     require_plain_projection();
+    joined_relation_aliases_.clear();
     query_.clear_source();
 }
 
@@ -359,6 +360,12 @@ void db_query_builder_core::join_cte_using(db_join_type type, std::string_view n
     query_.join_using(type, name, alias, using_columns);
 }
 
+void db_query_builder_core::with_builder(std::string_view name, const db_query_builder_core& source, const db_cte_options& options) {
+    source.require_plain_projection();
+    std::optional<db_query> scratch;
+    with_query(name, source.target(scratch), options);
+}
+
 void db_query_builder_core::with_query(std::string_view name, const db_query& source, const db_cte_options& options) {
     if (source.has_writes()) {
         require_plain_projection();
@@ -372,6 +379,7 @@ void db_query_builder_core::with_values(std::string_view name, const db_values_b
 
 void db_query_builder_core::from_cte(std::string_view name) {
     require_plain_projection();
+    joined_relation_aliases_.clear();
     query_.from(name, alias_);
 }
 
@@ -624,13 +632,23 @@ db_query db_query_builder_core::unpaged_source() const {
 }
 
 std::optional<db_query> db_query_builder_core::effective_query() const {
-    if (!meta_->delete_date_column_.empty() && !with_deleted_) {
-        auto filtered = query_.clone();
+    if (with_deleted_) {
+        return std::nullopt;
+    }
+    const bool filter_root = !meta_->delete_date_column_.empty();
+    const bool filter_relations = relations_ && relations_->has_soft_deletable_targets();
+    if (!filter_root && !filter_relations) {
+        return std::nullopt;
+    }
+    auto filtered = query_.clone();
+    if (filter_root) {
         const auto qualifier = alias_.empty() ? meta_->table_name_ : std::string_view(alias_);
         filtered.and_where(filtered.unary(db_unary_operator::is_null, filtered.column(meta_->delete_date_column_, qualifier)));
-        return filtered;
     }
-    return std::nullopt;
+    if (filter_relations) {
+        relations_->apply_soft_delete_filters(filtered);
+    }
+    return filtered;
 }
 
 std::optional<db_query> db_query_builder_core::prepare_relation_query(const db_query& target_query) const {
@@ -805,6 +823,12 @@ void db_write_builder_core::on_conflict(const db_conflict_options& options) {
         updates = heap_updates;
     }
     apply_entity_upsert(query_, meta_->columns_, updates, inserted, options, runner_.query_driver(), meta_->table_name_, qualifier(), meta_->update_date_column_, meta_->version_column_);
+}
+
+void db_write_builder_core::with_builder(std::string_view name, const db_query_builder_core& source, const db_cte_options& options) {
+    source.require_plain_projection();
+    std::optional<db_query> scratch;
+    query_.with(name, source.target(scratch), options);
 }
 
 void db_write_builder_core::with_query(std::string_view name, const db_query& source, const db_cte_options& options) {

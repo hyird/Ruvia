@@ -485,13 +485,34 @@ TEST(Ruvia, route_shapes_precedence_trailing_slash_scopes_dot_segments_and_url_f
     EXPECT_TRUE(double_app.dispatch(ruvia::test_request::get("/admin/panel")).status() == ruvia::http_status::internal_server_error && body_of(double_app, "/other/panel") == "panel:other" && unfin_app.dispatch(ruvia::test_request::get("/missing").set_header("Accept-Encoding", "*;q=0")).status() == ruvia::http_status::internal_server_error && body_of(fb_app, "/%61pi/missing") == "api-miss" && body_of(fb_app, "/api/private/missing") == "private-miss" && body_of(fb_app, "/api%2fprivate/missing") == "encoded-slash-miss");
 }
 
+struct observe_unmatched_allow final {
+    static constexpr bool ruvia_runs_on_unmatched_requests = true;
+    std::optional<std::string>* observed_{nullptr};
+    explicit observe_unmatched_allow(std::optional<std::string>* out) noexcept :
+        observed_(out) {}
+    ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) const {
+        co_await next();
+        if (const auto* r = c.response()) {
+            if (const auto allow = r->header("Allow")) {
+                *observed_ = std::string(*allow);
+            } else {
+                observed_->reset();
+            }
+        }
+    }
+};
+
 TEST(Ruvia, route_405_exposes_methods_and_respects_the_final_response) {
+    constexpr std::uint32_t stream_allowed = ruvia::http_known_method_bit(ruvia::http_known_method::get) | ruvia::http_known_method_bit(ruvia::http_known_method::head) | ruvia::http_known_method_bit(ruvia::http_known_method::options);
     ruvia::http_error_value saved;
+    std::optional<std::string> unmatched_seen_allow;
     ruvia::test_app app;
-    app.controllers<route_shapes_equivalence_controller>().on_error([&saved](ruvia::context& c, ruvia::http_error_view error) -> ruvia::task<ruvia::http_response> {
+    app.controllers<route_shapes_equivalence_controller>()
+        .use<observe_unmatched_allow>(&unmatched_seen_allow)
+        .on_error([&saved](ruvia::context& c, ruvia::http_error_view error) -> ruvia::task<ruvia::http_response> {
         saved = error.to_owned();
         const auto policy = c.request().header("X-Method-Policy");
-        if (policy == "hide" && error.allowed_methods() == "GET, HEAD, OPTIONS") {
+        if (policy == "hide" && error.allowed_methods() == stream_allowed && error.extension_methods().empty()) {
             co_return c.error_response(ruvia::http_status::not_found);
         }
         auto response = c.error_response(error);
@@ -507,7 +528,9 @@ TEST(Ruvia, route_405_exposes_methods_and_respects_the_final_response) {
     const auto denied = app.dispatch(ruvia::test_request::post("/equiv/stream"));
     EXPECT_EQ(denied.status(), ruvia::http_status::method_not_allowed);
     EXPECT_EQ(denied.header("Allow"), "GET, HEAD, OPTIONS");
-    EXPECT_EQ(saved.allowed_methods(), "GET, HEAD, OPTIONS");
+    EXPECT_EQ(unmatched_seen_allow, "GET, HEAD, OPTIONS");
+    EXPECT_EQ(saved.allowed_methods(), stream_allowed);
+    EXPECT_TRUE(saved.extension_methods().empty());
     const auto custom = app.dispatch(ruvia::test_request::post("/equiv/stream").set_header("X-Method-Policy", "custom"));
     EXPECT_EQ(custom.header("Allow"), "GET");
     const auto disabled = app.dispatch(ruvia::test_request::post("/equiv/stream").set_header("X-Method-Policy", "disabled"));
@@ -518,11 +541,15 @@ TEST(Ruvia, route_405_exposes_methods_and_respects_the_final_response) {
         EXPECT_FALSE(hidden.header("Allow"));
     }
     const auto extension = app.dispatch(ruvia::test_request::get("/indexed/a%2Fb"));
-    EXPECT_EQ(saved.view().allowed_methods(), "OPTIONS, A-INDEX, Z-INDEX");
-    EXPECT_EQ(extension.header("Allow"), saved.allowed_methods());
+    const auto saved_copy = saved;
+    EXPECT_EQ(saved_copy.view().allowed_methods(), ruvia::http_known_method_bit(ruvia::http_known_method::options));
+    ASSERT_EQ(saved_copy.view().extension_methods().size(), 2U);
+    EXPECT_EQ(saved_copy.view().extension_methods()[0], "A-INDEX");
+    EXPECT_EQ(saved_copy.view().extension_methods()[1], "Z-INDEX");
+    EXPECT_EQ(extension.header("Allow"), "OPTIONS, A-INDEX, Z-INDEX");
     const auto unknown = app.dispatch(ruvia::test_request::method("UNREGISTERED", "/equiv/stream"));
     EXPECT_EQ(unknown.status(), ruvia::http_status::not_implemented);
-    EXPECT_TRUE(saved.allowed_methods().empty());
+    EXPECT_FALSE(saved.has_allowed_methods());
     EXPECT_FALSE(unknown.header("Allow"));
 }
 

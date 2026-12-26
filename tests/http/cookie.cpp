@@ -79,7 +79,10 @@ std::optional<std::time_t> parse_cookie_expires(std::string_view date_expr) {
     const std::string input = "sid=abc; Expires=" + std::string(date_expr);
     const auto parsed = ruvia::parse_set_cookie(input);
     EXPECT_TRUE(parsed.has_value()) << date_expr;
-    return parsed ? parsed->expires() : std::nullopt;
+    if (!parsed || !parsed->expires()) {
+        return std::nullopt;
+    }
+    return system_clock::to_time_t(*parsed->expires());
 }
 
 bool has_header_value(const ruvia::http_response& resp, std::string_view value) {
@@ -95,7 +98,7 @@ void with_wire_response_head(const ruvia::http_response& response, std::string_v
     ruvia::http_response_head_buffer wire;
     ASSERT_TRUE(ruvia::append_http1_response_head(response, wire, ruvia::plan_http1_buffered_response_head(write_plan, conn)).has_value());
     std::array<char, 256> req_buf;
-    auto prepared = ruvia::prepare_http1_client_request(ruvia::http_origin_view::http({.host_ = "shop.example.test"}), {.target_ = target}, req_buf);
+    auto prepared = ruvia::prepare_http1_client_request(ruvia::http_origin_view(ruvia::http_scheme::http, {.host_ = "shop.example.test"}), {.target_ = target}, req_buf);
     auto* req = std::get_if<ruvia::prepared_http1_client_request>(&prepared);
     ASSERT_NE(req, nullptr);
     ruvia::http1_client_response_parser parser(std::move(*req).take_exchange_state());
@@ -341,7 +344,7 @@ TEST(Ruvia, set_cookie_parser_grammar_attributes_dates_and_fuzz) {
     // Client storage fields, UA grammar, equals preservation, and rejection rules.
     const auto full = ruvia::parse_set_cookie("sid=abc; pAtH=/Api/%2f; dOmAiN=.MiXeD.Example; mAx-aGe=120; eXpIrEs=Thu, 29 fEb 2024 12:00:03 GMT; sEcUrE; hTtPoNlY");
     ASSERT_TRUE(full.has_value());
-    EXPECT_TRUE(full->name() == "sid" && full->value() == "abc" && full->path() == "/Api/%2f" && full->domain() == "MiXeD.Example" && full->max_age_seconds() == 120 && full->expires() == std::time_t{1'709'208'003} && full->has(attr::secure) && full->has(attr::http_only) && full->http_only() && !full->same_site() && !full->same_site_none() && !full->has(combined_mask));
+    EXPECT_TRUE(full->name() == "sid" && full->value() == "abc" && full->path() == "/Api/%2f" && full->domain() == "MiXeD.Example" && full->max_age_seconds() == 120 && full->expires() == sys_seconds{seconds{1'709'208'003}} && full->has(attr::secure) && full->secure() && !full->partitioned() && full->has(attr::http_only) && full->http_only() && !full->same_site() && !full->same_site_none() && !full->has(combined_mask));
     EXPECT_TRUE(ruvia::parse_set_cookie("bad name=value")->name() == "bad name" && ruvia::parse_set_cookie("name=bad value")->value() == "bad value");
     const auto eq_p = ruvia::parse_set_cookie(" \tsid = part=one \t;; Path = /v=a ; Secure;");
     EXPECT_TRUE(eq_p && eq_p->name() == "sid" && eq_p->value() == "part=one" && eq_p->path() == "/v=a" && eq_p->has(attr::secure));
@@ -387,7 +390,7 @@ TEST(Ruvia, set_cookie_parser_grammar_attributes_dates_and_fuzz) {
 }
 
 TEST(RuviaHttpPublicApi, cookie_jar_origins_ip_literals_prefixes_and_partitioning) {
-    const auto origin = ruvia::http_origin_view::https({.host_ = "example.test"});
+    const auto origin = ruvia::http_origin_view(ruvia::http_scheme::https, {.host_ = "example.test"});
     for (const auto& [scheme, host] : std::array<std::pair<http_scheme, std::string_view>, 5>{{{static_cast<http_scheme>(2), "example.test"}, {http_scheme::http, ""}, {http_scheme::http, "example.test:443"}, {http_scheme::https, "[not-an-ip]"}, {http_scheme::https, std::string_view("example.test\0", 13)}}}) {
         EXPECT_THROW((http_cookie_jar(scheme, host)), std::invalid_argument);
     }
@@ -405,7 +408,7 @@ TEST(RuviaHttpPublicApi, cookie_jar_origins_ip_literals_prefixes_and_partitionin
         http_cookie_jar v6(http_scheme::https, host);
         EXPECT_TRUE(v6.apply_set_cookie("/", "sid=v6; Secure", t0) && v6.format_cookie_header("/", true, t0) == "sid=v6");
     }
-    http_cookie_jar v6m(ruvia::http_origin_view::https({.host_ = "[::ffff:192.0.2.1]"}));
+    http_cookie_jar v6m(ruvia::http_origin_view(ruvia::http_scheme::https, {.host_ = "[::ffff:192.0.2.1]"}));
     ASSERT_TRUE(v6m.apply_set_cookie("/", "sid=first; Secure", t0) && v6m.apply_set_cookie("/", "sid=second; Domain=0:0:0:0:0:FFFF:C000:0201; Secure", t0));
     EXPECT_TRUE(v6m.format_cookie_header("/", true, t0) == "sid=second" && v6m.storage_bytes() == std::string_view("sidsecond/0:0:0:0:0:FFFF:C000:0201").size());
     EXPECT_TRUE(!v6m.apply_set_cookie("/", "sid=wrong; Domain=[::ffff:192.0.2.2]; Secure", t0) && !v6m.apply_set_cookie("/", "sid=wrong; Domain=0.2.1; Secure", t0));

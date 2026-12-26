@@ -474,6 +474,7 @@ public:
     RUVIA_POST("/auto", auto_bind, ruvia::body_model<body_model_payload, reject_unknown, status::unprocessable_content>);
     RUVIA_POST("/manual", manual_bind);
     RUVIA_POST("/manual-if", manual_if_bind);
+    RUVIA_POST("/manual-fields/:id", manual_fields_bind);
     RUVIA_ROUTES_END
 
 private:
@@ -500,6 +501,22 @@ private:
         }
         co_return c.text(parsed->has_value() ? (**parsed).get<"name">().view() : "skipped");
     }
+
+    ruvia::task<ruvia::http_response> manual_fields_bind(ruvia::buffered_context& c) {
+        const auto q = c.read_query<body_model_payload>();
+        const auto p = c.read_params<request_binding_params>();
+        const auto h = c.read_headers<header_only_input>();
+        const auto ck = c.read_cookies<cookie_prefs_input>();
+        if (!q || !p || !h || !ck) {
+            co_return c.error_response(!q ? q.error().view() : (!p ? p.error().view() : (!h ? h.error().view() : ck.error().view())));
+        }
+        const auto in_if = co_await c.read_input_if<body_model_payload>();
+        if (!in_if) {
+            co_return c.error_response(in_if.error().view());
+        }
+        const std::string suffix = in_if->has_value() ? std::string((**in_if).get<"name">().view()) : std::string("skipped");
+        co_return c.text(std::string(p->get<"id">().view()) + ":" + std::string(q->get<"name">().view()) + ":" + std::string(h->get<"client">().view()) + ":" + std::string(ck->get<"theme">().view()) + ":" + suffix);
+    }
 };
 
 TEST(Ruvia, body_model_and_read_body_model_dispatch_json_and_form_without_mixing_query) {
@@ -524,6 +541,11 @@ TEST(Ruvia, body_model_and_read_body_model_dispatch_json_and_form_without_mixing
     expect_ok(app.dispatch(test_request::post("/manual-if").json(R"({"name":"Dana"})")), "Dana");
     expect_ok(app.dispatch(test_request::post("/manual-if").form("name=Erin")), "Erin");
     expect_ok(app.dispatch(test_request::post("/manual-if").body("raw", "text/plain")), "skipped");
+
+    // Imperative read_query / read_params / read_headers / read_cookies / read_input_if.
+    expect_ok(app.dispatch(test_request::post("/manual-fields/u42?name=QName").set_header("X-Api-Client", "sdk").cookie("theme", "dark").body("raw", "text/plain")), "u42:QName:sdk:dark:skipped");
+    expect_ok(app.dispatch(test_request::post("/manual-fields/u42?name=QName").set_header("X-Api-Client", "sdk").cookie("theme", "dark")), "u42:QName:sdk:dark:QName");
+    expect_ok(app.dispatch(test_request::post("/manual-fields/u42?name=QName").set_header("X-Api-Client", "sdk").cookie("theme", "dark").json(R"({"name":"BodyName"})")), "u42:QName:sdk:dark:BodyName");
 }
 
 }  // namespace model_binding_tests

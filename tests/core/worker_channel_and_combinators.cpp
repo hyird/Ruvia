@@ -692,6 +692,18 @@ TEST(RuviaCoreRuntimeHelpersTest, SignalWatcherDisconnectClassificationAndAlloca
         watcher.cancel();
         co_return;
     });
+
+    // Off-loop construction and destruction of process_signal_watcher on single_owner worker_pool.
+    {
+        ruvia::worker_pool sig_pool({.loop_count_ = 1});
+        sig_pool.start();
+        ruvia::stop_source stop;
+        {
+            ruvia::process_signal_watcher watcher(sig_pool.loop(0), stop);
+            watcher.cancel();
+        }
+        sig_pool.join();
+    }
 }
 
 struct throwing_winner final {
@@ -787,9 +799,11 @@ TEST(RuviaCoreCombinatorsTest, ColdCallsRejectInactiveWorkAndBoundSameWorkerWait
     ruvia::worker_pool pool({.loop_count_ = 2});
     pool.start();
     const auto target_loop = pool.loop(1);
-    auto submitted = pool.loop(0).submit(verify_call_bounds(target_loop.worker()));
+    const auto caller_loop = pool.loop(0);
+    auto submitted = caller_loop.submit(verify_call_bounds(target_loop.worker()));
     ASSERT_TRUE(submitted.ok());
     std::move(submitted).take_value().take_value();
+    EXPECT_THROW((void)ruvia::call_on(caller_loop.worker(), target_loop.worker(), ruvia::move_only_function<void()>{}), std::invalid_argument);
     pool.join();
 }
 

@@ -110,20 +110,25 @@ TEST(Ruvia, crypto_sha256_hmac_ct_eq_random_and_provider_error_cleanup) {
 }
 
 TEST(Ruvia, crypto_signed_cookies_and_session_cookie_policy) {
-    const std::string sc = ruvia::sign_cookie_value("super-secret-key", "sid", "payload-123");
-    EXPECT_EQ(ruvia::verify_signed_cookie_value("super-secret-key", "sid", sc), "payload-123");
-    EXPECT_FALSE(ruvia::verify_signed_cookie_value("super-secret-key", "other", sc).has_value());
-    EXPECT_FALSE(ruvia::verify_signed_cookie_value("wrong-key", "sid", sc).has_value());
+    constexpr std::string_view key_a = "super-secret-cookie-signing-key!";
+    constexpr std::string_view key_b = "wrong-secret-cookie-signing-key!";
+    const std::string sc = ruvia::sign_cookie_value(key_a, "sid", "payload-123");
+    EXPECT_EQ(ruvia::verify_signed_cookie_value(key_a, "sid", sc), "payload-123");
+    EXPECT_FALSE(ruvia::verify_signed_cookie_value(key_a, "other", sc).has_value());
+    EXPECT_FALSE(ruvia::verify_signed_cookie_value(key_b, "sid", sc).has_value());
     const std::string over_sc(ruvia::max_http_header_bytes + 1, 'x');
-    EXPECT_FALSE(ruvia::verify_signed_cookie_value("cookie-secret-key", "sid", over_sc).has_value());
+    EXPECT_FALSE(ruvia::verify_signed_cookie_value(key_a, "sid", over_sc).has_value());
 
-    const std::string valid_sc = ruvia::sign_cookie_value("cookie-secret-key", "sid", "val");
-    EXPECT_THROW((void)ruvia::verify_signed_cookie_value("", "sid", valid_sc), std::invalid_argument);
-    EXPECT_THROW((void)ruvia::sign_cookie_value("", "sid", "val"), std::invalid_argument);
+    const std::string valid_sc = ruvia::sign_cookie_value(key_a, "sid", "val");
+    for (const std::size_t len : {std::size_t{0}, std::size_t{1}, std::size_t{16}, ruvia::min_cookie_secret_bytes - 1}) {
+        const std::string short_key(len, 'k');
+        EXPECT_THROW((void)ruvia::verify_signed_cookie_value(short_key, "sid", valid_sc), std::invalid_argument);
+        EXPECT_THROW((void)ruvia::sign_cookie_value(short_key, "sid", "val"), std::invalid_argument);
+    }
     const std::string big_name(ruvia::max_http_header_bytes + 1, 'n');
     for (const std::string_view bad : {std::string_view{}, std::string_view("bad;name"), std::string_view("bad name"), std::string_view("bad=name"), std::string_view(big_name)}) {
-        EXPECT_THROW((void)ruvia::verify_signed_cookie_value("cookie-secret-key", bad, valid_sc), std::invalid_argument);
-        EXPECT_THROW((void)ruvia::sign_cookie_value("cookie-secret-key", bad, "val"), std::invalid_argument);
+        EXPECT_THROW((void)ruvia::verify_signed_cookie_value(key_a, bad, valid_sc), std::invalid_argument);
+        EXPECT_THROW((void)ruvia::sign_cookie_value(key_a, bad, "val"), std::invalid_argument);
     }
 
     const std::string id(48, 'a');

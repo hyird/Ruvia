@@ -207,7 +207,7 @@ private:
 
 class session_controller final {
 public:
-    RUVIA_CONTROLLER_GROUP("/session", csrf_middleware)
+    RUVIA_CONTROLLER_GROUP("/session")
     RUVIA_ROUTES_BEGIN(session_controller)
     RUVIA_GET("/", read);
     RUVIA_POST("/", write, body_limit<1024>);
@@ -247,6 +247,7 @@ int main() {
         ruvia::update_worker_capabilities(app, [&config](ruvia::worker_capability_catalog& catalog) {
             catalog.install(ruvia::use_redis(config)).install(ruvia::use_redis({.alias_ = "cache", .config_ = config}));
         }).use_at<ruvia::redis_session_middleware>({.prefix_ = "/session"}, ruvia::redis_session_config{})
+            .use_at<ruvia::csrf_middleware>({.prefix_ = "/session"}, ruvia::csrf_config{.secret_ = ruvia::csrf_config::generate_secret()})
             .append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = env.get<std::uint16_t>("RUVIA_PORT").value_or(8090)}})
             .set_workers({.worker_count_ = env.get<std::uint32_t>("RUVIA_WORKERS").value_or(2), .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
             .run();

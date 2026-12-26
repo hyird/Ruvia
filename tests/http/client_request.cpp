@@ -48,7 +48,7 @@ concept content_bytes_binds_braced = requires(element_type byte) { http_request_
 static_assert(!content_bytes_binds_braced<std::byte>);
 
 http_origin_view origin_for(std::string_view host, std::uint16_t port, http_scheme scheme = http_scheme::http) {
-    return scheme == http_scheme::https ? http_origin_view::https({.host_ = host, .port_ = port}) : http_origin_view::http({.host_ = host, .port_ = port});
+    return scheme == http_scheme::https ? http_origin_view(http_scheme::https, {.host_ = host, .port_ = port}) : http_origin_view(http_scheme::http, {.host_ = host, .port_ = port});
 }
 
 bool all_eq(std::span<const char> buf, char expected) {
@@ -68,7 +68,7 @@ struct prepared_fixture final {
 
 [[nodiscard]] http1_client_request_prepare_error prepare_error(const http_request_head_view& request, http1_client_request_wire_policy policy = {}) {
     std::array<char, 512> buffer{};
-    const auto result = prepare_http1_client_request(http_origin_view::https({.host_ = "example.test"}), request, buffer, policy);
+    const auto result = prepare_http1_client_request(http_origin_view(http_scheme::https, {.host_ = "example.test"}), request, buffer, policy);
     const auto* failure = std::get_if<http1_client_request_prepare_error>(&result);
     if (failure == nullptr) {
         throw std::runtime_error("test expected request preparation to fail");
@@ -77,7 +77,7 @@ struct prepared_fixture final {
 }
 
 auto prepare_field_request(unsigned entry, std::span<const http_header_view> fields, std::span<char> output, http_request_field_source source) {
-    const auto origin = http_origin_view::https({.host_ = "example.test"});
+    const auto origin = http_origin_view(http_scheme::https, {.host_ = "example.test"});
     const http_request_head_view req = entry == 0 ? http_request_head_view{.headers_ = fields, .field_source_ = source} : (entry == 1 ? http_request_head_view{.method_ = "POST", .headers_ = fields, .content_ = http_request_content_plan::streaming(0), .field_source_ = source} : http_request_head_view{.method_ = "CONNECT", .authority_ = "example.test:443", .headers_ = fields, .field_source_ = source});
     return prepare_http1_client_request(origin, req, output);
 }
@@ -107,7 +107,7 @@ void check_resolved_redirect(const http_origin_view& origin, std::string_view cu
 
 http1_request_content_writer chunked_request_writer() {
     std::array<char, 1024> head{};
-    auto prepared = prepare_http1_client_request(http_origin_view::http({.host_ = "example.com"}), {.method_ = "POST", .content_ = http_request_content_plan::streaming()}, head);
+    auto prepared = prepare_http1_client_request(http_origin_view(http_scheme::http, {.host_ = "example.com"}), {.method_ = "POST", .content_ = http_request_content_plan::streaming()}, head);
     return http1_request_content_writer(std::get<prepared_http1_client_request>(prepared));
 }
 
@@ -133,13 +133,13 @@ TEST(Ruvia, http_client_origin_target_and_authority_validation) {
         EXPECT_FALSE(ruvia::is_valid_http_serialized_origin(bad)) << bad;
     }
 
-    for (const auto& [origin, expected] : {std::pair{http_origin_view::http({.host_ = "example.com"}), std::string_view("example.com")}, {http_origin_view::https({.host_ = "example.com"}), "example.com"}, {origin_for("example.com", 8080), "example.com:8080"}, {origin_for("example.com", 80, http_scheme::https), "example.com:80"}, {origin_for("example.com", 443), "example.com:443"}, {origin_for("[::1]", 80), "[::1]"}, {origin_for("[::1]", 8080), "[::1]:8080"}, {origin_for("[2001:db8::1]", 443, http_scheme::https), "[2001:db8::1]"}, {origin_for("[v1.future]", 8080), "[v1.future]:8080"}, {origin_for("example.com", 0), "example.com:0"}}) {
+    for (const auto& [origin, expected] : {std::pair{http_origin_view(http_scheme::http, {.host_ = "example.com"}), std::string_view("example.com")}, {http_origin_view(http_scheme::https, {.host_ = "example.com"}), "example.com"}, {origin_for("example.com", 8080), "example.com:8080"}, {origin_for("example.com", 80, http_scheme::https), "example.com:80"}, {origin_for("example.com", 443), "example.com:443"}, {origin_for("[::1]", 80), "[::1]"}, {origin_for("[::1]", 8080), "[::1]:8080"}, {origin_for("[2001:db8::1]", 443, http_scheme::https), "[2001:db8::1]"}, {origin_for("[v1.future]", 8080), "[v1.future]:8080"}, {origin_for("example.com", 0), "example.com:0"}}) {
         EXPECT_EQ(format_http_origin_authority(origin), expected);
     }
 }
 
 TEST(Ruvia, http1_client_request_preparation_canonical_plan_content_and_close) {
-    const auto origin = http_origin_view::https({.host_ = "example.test"});
+    const auto origin = http_origin_view(http_scheme::https, {.host_ = "example.test"});
     const http_header_view headers[] = {{"X-Test", "one"}};
     const prepared_fixture gated_fix(origin, {.method_ = "POST", .target_ = "/items?q=1", .headers_ = headers, .content_ = http_request_content_plan::bytes("payload"), .expectation_ = ruvia::http_client_request_expectation::continue_});
     const auto* prepared = std::get_if<prepared_http1_client_request>(&gated_fix.result_);
@@ -183,7 +183,7 @@ TEST(Ruvia, http1_client_request_preparation_canonical_plan_content_and_close) {
 // RFC 9110 §9.1: extension methods are case-sensitive tokens.
 TEST(Ruvia, http_client_serializes_extension_method_case_and_origin_target) {
     constexpr std::string_view target = "/Reports/Weekly?format=Full";
-    const auto origin = http_origin_view::https({.host_ = "example.test"});
+    const auto origin = http_origin_view(http_scheme::https, {.host_ = "example.test"});
 #if defined(RUVIA_ENABLE_HTTP2)
     auto client = ruvia::http2_connection::client();
     auto server = ruvia::http2_connection::server();
@@ -214,7 +214,7 @@ TEST(Ruvia, http_client_serializes_extension_method_case_and_origin_target) {
 TEST(Ruvia, http1_client_request_preparation_target_forms_proxy_and_connect) {
     constexpr http1_client_request_wire_policy absolute{.target_form_ = ruvia::http1_request_target_form::absolute};
 
-    const prepared_fixture ext(http_origin_view::https({.host_ = "example.test", .port_ = 8443}), {.method_ = "PROPFIND", .target_ = "/dav"});
+    const prepared_fixture ext(http_origin_view(http_scheme::https, {.host_ = "example.test", .port_ = 8443}), {.method_ = "PROPFIND", .target_ = "/dav"});
     ASSERT_TRUE(std::holds_alternative<prepared_http1_client_request>(ext.result_) && std::get<prepared_http1_client_request>(ext.result_).head().starts_with("PROPFIND /dav HTTP/1.1\r\nHost: example.test:8443\r\n"));
 
     EXPECT_EQ(prepare_error({.method_ = "GET", .target_ = "*"}), http1_client_request_prepare_error::invalid_target);
@@ -225,15 +225,15 @@ TEST(Ruvia, http1_client_request_preparation_target_forms_proxy_and_connect) {
     EXPECT_EQ(prepare_error({.method_ = "CONNECT", .authority_ = "example.test:443"}, absolute), http1_client_request_prepare_error::invalid_target_form);
 
     // CONNECT authority-form (host & IPv6).
-    const prepared_fixture conn_host(http_origin_view::https({.host_ = "example.test"}), {.method_ = "CONNECT", .authority_ = "example.test:443"});
+    const prepared_fixture conn_host(http_origin_view(http_scheme::https, {.host_ = "example.test"}), {.method_ = "CONNECT", .authority_ = "example.test:443"});
     ASSERT_TRUE(std::holds_alternative<prepared_http1_client_request>(conn_host.result_));
     const auto& conn = std::get<prepared_http1_client_request>(conn_host.result_);
     EXPECT_TRUE(conn.head() == "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n" && conn.content().without_content() != nullptr);
-    const prepared_fixture conn_v6(http_origin_view::https({.host_ = "[::1]"}), {.method_ = "CONNECT", .authority_ = "[::1]:443"});
+    const prepared_fixture conn_v6(http_origin_view(http_scheme::https, {.host_ = "[::1]"}), {.method_ = "CONNECT", .authority_ = "[::1]:443"});
     ASSERT_TRUE(std::holds_alternative<prepared_http1_client_request>(conn_v6.result_) && std::get<prepared_http1_client_request>(conn_v6.result_).head().starts_with("CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n"));
 
     // OPTIONS target scope & forward-proxy absolute-form (RFC 9112 §§3.2.1-3.2.4).
-    const auto v6_origin = http_origin_view::http({.host_ = "[::1]", .port_ = 8001});
+    const auto v6_origin = http_origin_view(http_scheme::http, {.host_ = "[::1]", .port_ = 8001});
     for (const auto& [target, policy, expected] : {std::tuple<std::string_view, http1_client_request_wire_policy, std::string_view>{"*", {}, "OPTIONS * HTTP/1.1\r\nHost: [::1]:8001\r\n\r\n"}, {"/items?q=red%20fox", {}, "OPTIONS /items?q=red%20fox HTTP/1.1\r\nHost: [::1]:8001\r\n\r\n"}, {"*", absolute, "OPTIONS http://[::1]:8001 HTTP/1.1\r\nHost: [::1]:8001\r\n\r\n"}, {"/items?q=red%20fox", absolute, "OPTIONS http://[::1]:8001/items?q=red%20fox HTTP/1.1\r\nHost: [::1]:8001\r\n\r\n"}}) {
         const prepared_fixture fix(v6_origin, {.method_ = "OPTIONS", .target_ = target}, policy);
         ASSERT_TRUE(std::holds_alternative<prepared_http1_client_request>(fix.result_));
@@ -241,10 +241,10 @@ TEST(Ruvia, http1_client_request_preparation_target_forms_proxy_and_connect) {
     }
 
     const http_request_head_view item_req{.target_ = "/items?q=1"};
-    const prepared_fixture default_port(http_origin_view::http({.host_ = "example.test"}), item_req, absolute);
-    const prepared_fixture origin_form(http_origin_view::http({.host_ = "example.test"}), item_req);
-    const prepared_fixture explicit_port(http_origin_view::https({.host_ = "[::1]", .port_ = 8443}), item_req, absolute);
-    const prepared_fixture streaming_abs(http_origin_view::https({.host_ = "example.test"}), {.method_ = "POST", .target_ = "/upload", .content_ = http_request_content_plan::streaming(3)}, absolute);
+    const prepared_fixture default_port(http_origin_view(http_scheme::http, {.host_ = "example.test"}), item_req, absolute);
+    const prepared_fixture origin_form(http_origin_view(http_scheme::http, {.host_ = "example.test"}), item_req);
+    const prepared_fixture explicit_port(http_origin_view(http_scheme::https, {.host_ = "[::1]", .port_ = 8443}), item_req, absolute);
+    const prepared_fixture streaming_abs(http_origin_view(http_scheme::https, {.host_ = "example.test"}), {.method_ = "POST", .target_ = "/upload", .content_ = http_request_content_plan::streaming(3)}, absolute);
     EXPECT_EQ(std::get<prepared_http1_client_request>(default_port.result_).head(), "GET http://example.test/items?q=1 HTTP/1.1\r\nHost: example.test\r\n\r\n");
     EXPECT_EQ(std::get<prepared_http1_client_request>(origin_form.result_).head(), "GET /items?q=1 HTTP/1.1\r\nHost: example.test\r\n\r\n");
     const auto explicit_head = std::get<prepared_http1_client_request>(explicit_port.result_).head();
@@ -255,7 +255,7 @@ TEST(Ruvia, http1_client_request_preparation_target_forms_proxy_and_connect) {
     ASSERT_TRUE(received.complete() && received.state_.request().target_form() == ruvia::http_request_target_form::absolute && received.state_.request().authority() == "[::1]:8443" && received.state_.request().path() == "/items");
 
     std::array<char, 40> small{};
-    const auto too_small = prepare_http1_client_request(http_origin_view::http({.host_ = "example.test"}), item_req, small, absolute);
+    const auto too_small = prepare_http1_client_request(http_origin_view(http_scheme::http, {.host_ = "example.test"}), item_req, small, absolute);
     const auto* req_bytes = std::get_if<http1_client_request_buffer_too_small>(&too_small);
     ASSERT_TRUE(req_bytes != nullptr && req_bytes->required_head_bytes() == std::get<prepared_http1_client_request>(default_port.result_).head().size());
 }
@@ -276,7 +276,7 @@ TEST(Ruvia, http1_client_request_preparation_field_ownership_and_syntax) {
         EXPECT_EQ(prepare_error({.method_ = "POST", .headers_ = hdr, .content_ = http_request_content_plan::bytes("body")}), http1_client_request_prepare_error::invalid_header) << bad.name();
     }
 
-    const auto origin = http_origin_view::https({.host_ = "example.test"});
+    const auto origin = http_origin_view(http_scheme::https, {.host_ = "example.test"});
     const http_header_view valid_cors[] = {{"Origin", "https://first.test https://second.test"}, {"Access-Control-Request-Method", "GET"}, {"Access-Control-Request-Headers", "X-First"}, {"Access-Control-Request-Headers", "X-Second, X-Third"}};
     EXPECT_TRUE(std::holds_alternative<prepared_http1_client_request>(prepared_fixture(origin, {.headers_ = valid_cors}).result_));
     for (const auto& ok : {http_header_view{"Content-Type", "text/plain; charset=\"utf-8\""}, {"Content-Encoding", "deflate"}, {"Content-Encoding", "gzip, br"}}) {
@@ -300,7 +300,7 @@ TEST(Ruvia, http1_client_request_preparation_hop_by_hop_and_te_contracts) {
         EXPECT_EQ(prepare_error({.method_ = "POST", .headers_ = hdr, .content_ = http_request_content_plan::bytes("payload")}), http1_client_request_prepare_error::invalid_connection) << opt;
     }
 
-    const auto origin = http_origin_view::https({.host_ = "example.test"});
+    const auto origin = http_origin_view(http_scheme::https, {.host_ = "example.test"});
     const http_header_view valid_hop[] = {{"Connection", "keep-alive"}, {"Connection", "Upgrade, TE, X-Hop, Proxy-Authorization"}, {"Upgrade", "custom/1, websocket"}, {"TE", "trailers"}, {"X-Hop", "value"}, {"X-Forwarded-For", "192.0.2.1"}};
     EXPECT_TRUE(std::holds_alternative<prepared_http1_client_request>(prepared_fixture(origin, {.headers_ = valid_hop}).result_));
 
@@ -323,7 +323,7 @@ TEST(Ruvia, http1_client_request_preparation_hop_by_hop_and_te_contracts) {
 }
 
 TEST(Ruvia, http1_client_request_preparation_expect_policy_and_method_content) {
-    const auto origin = http_origin_view::https({.host_ = "example.test"});
+    const auto origin = http_origin_view(http_scheme::https, {.host_ = "example.test"});
     const http_header_view raw_expect[] = {{"Expect", "100-Continue"}};
     EXPECT_EQ(prepare_error({.method_ = "POST", .headers_ = raw_expect, .content_ = http_request_content_plan::bytes("x")}), http1_client_request_prepare_error::expect_header_managed_by_writer);
     EXPECT_EQ(prepare_error({.method_ = "POST", .expectation_ = ruvia::http_client_request_expectation::continue_}), http1_client_request_prepare_error::expectation_without_content);
@@ -348,17 +348,17 @@ TEST(Ruvia, http1_client_request_preparation_expect_policy_and_method_content) {
     ASSERT_TRUE(std::holds_alternative<prepared_http1_client_request>(opt_ok.result_) && std::get<prepared_http1_client_request>(opt_ok.result_).content().known_length_content()->text() == "options body");
 
     for (const std::string_view method : {"OPTIONS", "TRACE"}) {
-        const prepared_fixture empty_bytes(http_origin_view::http({.host_ = "example.test"}), {.method_ = method, .content_ = http_request_content_plan::bytes("")});
+        const prepared_fixture empty_bytes(http_origin_view(http_scheme::http, {.host_ = "example.test"}), {.method_ = method, .content_ = http_request_content_plan::bytes("")});
         const auto* b = std::get_if<prepared_http1_client_request>(&empty_bytes.result_);
         ASSERT_TRUE(b != nullptr && b->head().find("Content-Length: 0\r\n") != std::string_view::npos && b->content().known_length_content() != nullptr && b->content().known_length_content()->text() == "");
-        const prepared_fixture empty_stream(http_origin_view::http({.host_ = "example.test"}), {.method_ = method, .content_ = http_request_content_plan::streaming(0)});
+        const prepared_fixture empty_stream(http_origin_view(http_scheme::http, {.host_ = "example.test"}), {.method_ = method, .content_ = http_request_content_plan::streaming(0)});
         const auto* s = std::get_if<prepared_http1_client_request>(&empty_stream.result_);
         ASSERT_TRUE(s != nullptr && s->head().find("Content-Length: 0\r\n") != std::string_view::npos && s->content().streaming_content() != nullptr && s->content().streaming_content()->expected_length() == ruvia::http_content_length{0});
     }
 }
 
 TEST(Ruvia, http1_client_request_preparation_buffer_limits_and_atomicity) {
-    const auto origin = http_origin_view::https({.host_ = "example.test"});
+    const auto origin = http_origin_view(http_scheme::https, {.host_ = "example.test"});
     const http_request_head_view upload{.method_ = "POST", .target_ = "/upload", .content_ = http_request_content_plan::bytes("body")};
     std::array<char, 8> small{};
     small.fill('z');
@@ -407,7 +407,7 @@ TEST(Ruvia, http1_client_request_preparation_buffer_limits_and_atomicity) {
 }
 
 TEST(Ruvia, http1_client_connect_udp_errors_proxy_utf8_and_forwarding) {
-    const auto origin = http_origin_view::https({.host_ = "example.test", .port_ = 443});
+    const auto origin = http_origin_view(http_scheme::https, {.host_ = "example.test", .port_ = 443});
     constexpr http_header_view capsule{"Capsule-Protocol", "?1"};
     std::array<char, 256> untouched{};
     untouched.fill('z');
@@ -506,7 +506,7 @@ TEST(Ruvia, http1_client_forwarding_preserves_received_fields_and_security) {
     // Forwarding OPTIONS content without inventing Content-Type across known/streaming/chunked entries.
     const auto incoming = ruvia::test::parse_http1_request_message("OPTIONS / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 4\r\n\r\nbody");
     ASSERT_TRUE(incoming.complete() && incoming.body_ == "body");
-    const auto origin = http_origin_view::https({.host_ = "example.test"});
+    const auto origin = http_origin_view(http_scheme::https, {.host_ = "example.test"});
     for (unsigned entry = 0; entry != 3; ++entry) {
         const auto prep = [&](std::string_view method, ruvia::http_request_field_source src) {
             const auto content = entry == 0 ? http_request_content_plan::bytes(incoming.body_) : http_request_content_plan::streaming(entry == 1 ? std::optional<ruvia::http_content_length>{4} : std::nullopt);
@@ -570,7 +570,7 @@ TEST(Ruvia, http_client_authority_classification_and_ipv6_equivalence) {
     EXPECT_EQ(classify_http_client_origin_authority(non_default, "user@example.com:8080"), status::invalid_authority);
     EXPECT_EQ(classify_http_client_origin_authority(non_default, "example.com:99999"), status::invalid_authority);
 
-    for (const auto& [orig, auth, expected] : {std::tuple{http_origin_view::http({.host_ = "example.com"}), std::string_view("example.com"), status::same_origin}, {http_origin_view::http({.host_ = "example.com"}), "EXAMPLE.com:", status::same_origin}, {http_origin_view::http({.host_ = "example.com"}), "exa%6dple.com", status::same_origin}, {http_origin_view::http({.host_ = "!example"}), "%21example", status::different_origin}, {http_origin_view::https({.host_ = "example.com"}), "example.com", status::same_origin}, {http_origin_view::http({.host_ = "example.com", .port_ = 0}), "example.com:0", status::same_origin}, {http_origin_view::http({.host_ = "example.com", .port_ = 0}), "example.com", status::different_origin}, {origin_for("[::1]", 8080), "[::1]:8080", status::same_origin}, {origin_for("[::1]", 8080), "[::2]:8080", status::different_origin}, {origin_for("[::1]", 8080), "[::1]:", status::different_origin}, {http_origin_view::http({.host_ = "[v1.future]"}), "[V1.FUTURE]:", status::same_origin}}) {
+    for (const auto& [orig, auth, expected] : {std::tuple{http_origin_view(http_scheme::http, {.host_ = "example.com"}), std::string_view("example.com"), status::same_origin}, {http_origin_view(http_scheme::http, {.host_ = "example.com"}), "EXAMPLE.com:", status::same_origin}, {http_origin_view(http_scheme::http, {.host_ = "example.com"}), "exa%6dple.com", status::same_origin}, {http_origin_view(http_scheme::http, {.host_ = "!example"}), "%21example", status::different_origin}, {http_origin_view(http_scheme::https, {.host_ = "example.com"}), "example.com", status::same_origin}, {http_origin_view(http_scheme::http, {.host_ = "example.com", .port_ = 0}), "example.com:0", status::same_origin}, {http_origin_view(http_scheme::http, {.host_ = "example.com", .port_ = 0}), "example.com", status::different_origin}, {origin_for("[::1]", 8080), "[::1]:8080", status::same_origin}, {origin_for("[::1]", 8080), "[::2]:8080", status::different_origin}, {origin_for("[::1]", 8080), "[::1]:", status::different_origin}, {http_origin_view(http_scheme::http, {.host_ = "[v1.future]"}), "[V1.FUTURE]:", status::same_origin}}) {
         EXPECT_EQ(classify_http_client_origin_authority(orig, auth), expected) << auth;
     }
 
@@ -578,13 +578,13 @@ TEST(Ruvia, http_client_authority_classification_and_ipv6_equivalence) {
         for (const bool rev : {false, true}) {
             const auto src = rev ? expanded : compressed;
             const auto dst = rev ? compressed : expanded;
-            const auto orig = http_origin_view::http({.host_ = src});
+            const auto orig = http_origin_view(http_scheme::http, {.host_ = src});
             EXPECT_EQ(classify_http_client_origin_authority(orig, dst), status::same_origin);
             check_resolved_target(orig, "/previous", "http://" + std::string(dst) + "/next", "/next");
             EXPECT_EQ(classify_http_client_origin_authority(orig, std::string(dst) + ":81"), status::different_origin);
         }
     }
-    const auto v4mapped = http_origin_view::http({.host_ = "[::ffff:192.0.2.1]"});
+    const auto v4mapped = http_origin_view(http_scheme::http, {.host_ = "[::ffff:192.0.2.1]"});
     for (const std::string_view diff : {"[::ffff:192.0.2.2]", "[::192.0.2.1]", "192.0.2.1", "[v1.future]"}) {
         EXPECT_EQ(classify_http_client_origin_authority(v4mapped, diff), status::different_origin);
     }
@@ -593,7 +593,7 @@ TEST(Ruvia, http_client_authority_classification_and_ipv6_equivalence) {
 }
 
 TEST(Ruvia, http_client_redirect_resolution_rfc3986_and_validation) {
-    const auto rfc_origin = http_origin_view::http({.host_ = "a"});
+    const auto rfc_origin = http_origin_view(http_scheme::http, {.host_ = "a"});
     constexpr std::string_view base = "/b/c/d;p?q";
     for (const auto& [ref, target] : {std::pair<std::string_view, std::string_view>{"g", "/b/c/g"}, {"./g", "/b/c/g"}, {"g/", "/b/c/g/"}, {"/g", "/g"}, {"?y", "/b/c/d;p?y"}, {"g?y", "/b/c/g?y"}, {"#s", "/b/c/d;p?q"}, {"g#s", "/b/c/g"}, {"g?y#s", "/b/c/g?y"}, {";x", "/b/c/;x"}, {"g;x", "/b/c/g;x"}, {"g;x?y#s", "/b/c/g;x?y"}, {"", "/b/c/d;p?q"}, {".", "/b/c/"}, {"./", "/b/c/"}, {"..", "/b/"}, {"../", "/b/"}, {"../g", "/b/g"}, {"../..", "/"}, {"../../", "/"}, {"../../g", "/g"}, {"../../../g", "/g"}, {"../../../../g", "/g"}, {"/./g", "/g"}, {"/../g", "/g"}, {"g.", "/b/c/g."}, {".g", "/b/c/.g"}, {"g..", "/b/c/g.."}, {"..g", "/b/c/..g"}, {"./../g", "/b/g"}, {"./g/.", "/b/c/g/"}, {"g/./h", "/b/c/g/h"}, {"g/../h", "/b/c/h"}, {"g;x=1/./y", "/b/c/g;x=1/y"}, {"g;x=1/../y", "/b/c/y"}, {"g?y/./x", "/b/c/g?y/./x"}, {"g?y/../x", "/b/c/g?y/../x"}, {"g#s/./x", "/b/c/g"}, {"g#s/../x", "/b/c/g"}, {"/a//.", "/a//"}, {"g//.", "/b/c/g//"}, {"/a//../b", "/a/b"}, {"../spec/./%2e/%2E%2e/a%2Fb?", "/b/spec/%2e/%2E%2e/a%2Fb?"}}) {
         check_resolved_target(rfc_origin, base, ref, target);
@@ -602,7 +602,7 @@ TEST(Ruvia, http_client_redirect_resolution_rfc3986_and_validation) {
     check_redirect_failure(rfc_origin, base, "g:h", http_client_redirect_resolution_error::unsupported_scheme);
     check_redirect_failure(rfc_origin, base, "http:g", http_client_redirect_resolution_error::invalid_location);
 
-    const auto origin = http_origin_view::http({.host_ = "example.com"});
+    const auto origin = http_origin_view(http_scheme::http, {.host_ = "example.com"});
     constexpr std::string_view current = "/base/dir/page?old=1";
     for (const auto& [loc, expected] : {std::pair<std::string_view, std::string_view>{"/new/path", "/new/path"}, {"http://example.com/next", "/next"}, {"//example.com/rel", "/rel"}, {"http://EXA%6dPLE.com:/normalized", "/normalized"}, {"next", "/base/dir/next"}, {"../other/./item", "/base/other/item"}, {"?new=2", "/base/dir/page?new=2"}, {"#fragment", current}, {"/next#part/one?x=%2F:@!$&'()*+,;=", "/next"}, {"", current}, {"/a/../b#section", "/b"}, {"//example.com?#", "/?"}, {"http://example.com?#", "/?"}, {"./chapter:2", "/base/dir/chapter:2"}}) {
         check_resolved_target(origin, current, loc, expected);
@@ -635,7 +635,7 @@ TEST(Ruvia, http_client_redirect_resolution_rfc3986_and_validation) {
 }
 
 TEST(Ruvia, http_client_redirect_cross_origin_storage_and_proxy_utf8) {
-    const auto https_origin = http_origin_view::https({.host_ = "example.test"});
+    const auto https_origin = http_origin_view(http_scheme::https, {.host_ = "example.test"});
     for (const auto len : {24U, 320U}) {
         const auto dir = "/catalog/" + std::string(len, 'a');
         const auto cur = dir + "/index;lang=en?old=yes";
@@ -655,7 +655,7 @@ TEST(Ruvia, http_client_redirect_cross_origin_storage_and_proxy_utf8) {
     constexpr std::string_view pct_loc = "http://%62%C3%BcCHER.example?";
     const auto link = ruvia::parse_http_url(pct_loc);
     ASSERT_TRUE(link && link->authority().host_kind() == ruvia::http_host_kind::reg_name && link->authority().host() == "%62%C3%BcCHER.example" && link->query() && link->query()->empty() && link->target()[0] == "/" && link->target()[1] == "?");
-    check_resolved_redirect(http_origin_view::http({.host_ = "b%c3%bccher.example"}), "/previous?old=1", pct_loc, {http_scheme::http, "%62%C3%BcCHER.example", 80, "/?", false});
+    check_resolved_redirect(http_origin_view(http_scheme::http, {.host_ = "b%c3%bccher.example"}), "/previous?old=1", pct_loc, {http_scheme::http, "%62%C3%BcCHER.example", 80, "/?", false});
 
     // Zero-copy take_target() storage transfer and named-owner copy independence.
     const std::string long_target = "/" + std::string(512, 'x') + "?q=1";
@@ -692,7 +692,7 @@ TEST(Ruvia, http_client_redirect_cross_origin_storage_and_proxy_utf8) {
 
 TEST(Ruvia, http1_streaming_request_chunked_upload_and_trailers) {
     std::array<char, 4096> head{};
-    const auto prepared = prepare_http1_client_request(http_origin_view::https({.host_ = "example.com"}), {.method_ = "POST", .content_ = http_request_content_plan::streaming()}, head);
+    const auto prepared = prepare_http1_client_request(http_origin_view(http_scheme::https, {.host_ = "example.com"}), {.method_ = "POST", .content_ = http_request_content_plan::streaming()}, head);
     const auto* req = std::get_if<prepared_http1_client_request>(&prepared);
     ASSERT_TRUE(req != nullptr && req->content().streaming_content() != nullptr && req->head() == "POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n");
 
@@ -718,7 +718,7 @@ TEST(Ruvia, http1_streaming_request_chunked_upload_and_trailers) {
 
 // RFC 9110 §6.6.2: Trailer declarations require chunked framing and reject forbidden fields.
 TEST(Ruvia, http1_streaming_request_declares_and_validates_trailers) {
-    const auto origin = http_origin_view::http({.host_ = "example.com"});
+    const auto origin = http_origin_view(http_scheme::http, {.host_ = "example.com"});
     const http_header_view declared[] = {{"Trailer", "Digest"}};
     std::array<char, 1024> head{};
     const auto chunked = prepare_http1_client_request(origin, {.method_ = "POST", .headers_ = declared, .content_ = http_request_content_plan::streaming()}, head);
@@ -740,7 +740,7 @@ TEST(Ruvia, http1_streaming_request_declares_and_validates_trailers) {
 
 TEST(Ruvia, http1_streaming_request_known_length_and_continue_gate) {
     std::array<char, 4096> head{};
-    const auto prepared = prepare_http1_client_request(http_origin_view::http({.host_ = "example.com"}), {.method_ = "PUT", .content_ = http_request_content_plan::streaming(3), .expectation_ = ruvia::http_client_request_expectation::continue_}, head);
+    const auto prepared = prepare_http1_client_request(http_origin_view(http_scheme::http, {.host_ = "example.com"}), {.method_ = "PUT", .content_ = http_request_content_plan::streaming(3), .expectation_ = ruvia::http_client_request_expectation::continue_}, head);
     const auto* req = std::get_if<prepared_http1_client_request>(&prepared);
     ASSERT_TRUE(req != nullptr && req->head().find("Content-Length: 3\r\n") != std::string_view::npos);
     ruvia::http1_request_content_writer writer(*req);
@@ -833,7 +833,7 @@ TEST(Ruvia, http_content_length_and_chunk_header_primitives) {
         EXPECT_THROW((void)http_request_content_plan::streaming(invalid), std::exception);
     }
     std::array<char, 256> head{};
-    const auto prepared = prepare_http1_client_request(http_origin_view::http({.host_ = "example.com"}), request, head);
+    const auto prepared = prepare_http1_client_request(http_origin_view(http_scheme::http, {.host_ = "example.com"}), request, head);
     const auto* retained = std::get_if<prepared_http1_client_request>(&prepared);
     ASSERT_TRUE(retained != nullptr && retained->content().streaming_content() != nullptr && retained->content().streaming_content()->expected_length() == ruvia::http_content_length(3) && retained->head().find("Content-Length: 3\r\n") != std::string_view::npos);
 

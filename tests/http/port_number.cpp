@@ -42,10 +42,10 @@ TEST(Ruvia, checked_integer_scalars_and_origin_authority_port_rules) {
     ASSERT_TRUE(authority.has_value());
     const auto check_rejected_port = [&](auto input) {
         EXPECT_FALSE(ruvia::port_number::try_from_value(input).has_value());
-        EXPECT_THROW((void)ruvia::http_origin_view::https({.host_ = "example.test", .port_ = input}), std::invalid_argument);
+        EXPECT_THROW((void)ruvia::http_origin_view(ruvia::http_scheme::https, {.host_ = "example.test", .port_ = input}), std::invalid_argument);
         ruvia::http_origin_options options{.host_ = "example.test", .port_ = 8443};
         EXPECT_THROW(options.port_ = input, std::invalid_argument);
-        EXPECT_EQ(ruvia::format_http_origin_authority(ruvia::http_origin_view::https(options)), "example.test:8443");
+        EXPECT_EQ(ruvia::format_http_origin_authority(ruvia::http_origin_view(ruvia::http_scheme::https, options)), "example.test:8443");
         EXPECT_THROW((void)authority->effective_port(input), std::invalid_argument);
         EXPECT_THROW((void)ruvia::http_authorities_equal("example.test", "example.test:443", input), std::invalid_argument);
     };
@@ -61,10 +61,15 @@ TEST(Ruvia, checked_integer_scalars_and_origin_authority_port_rules) {
     EXPECT_FALSE(ruvia::parse_http_url("http://example.test/", static_cast<ruvia::http_authority_policy>(99)).has_value());
 
     for (const auto& [port, expected] : std::array<std::pair<std::uint64_t, std::string_view>, 3>{{{0, "[::1]:0"}, {443, "[::1]"}, {65535, "[::1]:65535"}}}) {
-        EXPECT_EQ(ruvia::format_http_origin_authority(ruvia::http_origin_view::https({.host_ = "[::1]", .port_ = port})), expected);
+        EXPECT_EQ(ruvia::format_http_origin_authority(ruvia::http_origin_view(ruvia::http_scheme::https, {.host_ = "[::1]", .port_ = port})), expected);
     }
-    EXPECT_EQ(ruvia::format_http_origin_authority(ruvia::http_origin_view::http({.host_ = "example.test"})), "example.test");
-    EXPECT_EQ(ruvia::format_http_origin_authority(ruvia::http_origin_view::http({.host_ = "example.test", .port_ = 0})), "example.test:0");
+    EXPECT_EQ(ruvia::format_http_origin_authority(ruvia::http_origin_view(ruvia::http_scheme::http, {.host_ = "example.test"})), "example.test");
+    EXPECT_EQ(ruvia::format_http_origin_authority(ruvia::http_origin_view(ruvia::http_scheme::http, {.host_ = "example.test", .port_ = 0})), "example.test:0");
+    EXPECT_EQ(ruvia::format_http_origin(ruvia::http_origin_view("https://example.test:8443")), "https://example.test:8443");
+    EXPECT_EQ(ruvia::format_http_origin(ruvia::http_origin_view("https://example.test:443")), "https://example.test");
+    EXPECT_EQ(ruvia::http_origin_view("HTTP://EXAMPLE.TEST:80"), ruvia::http_origin_view(ruvia::http_scheme::http, {.host_ = "example.test"}));
+    EXPECT_FALSE(ruvia::http_origin_view::try_parse("https://example.test/path").has_value());
+    EXPECT_FALSE(ruvia::http_origin_view::try_parse("https://example.test:").has_value());
 
     const auto absent = ruvia::parse_http_authority("[::1]");
     const auto empty = ruvia::parse_http_authority("[::1]:");

@@ -592,7 +592,24 @@ TEST(Ruvia, jwt_asymmetric_key_set_routing_and_algorithm_confusion_defense) {
         EXPECT_EQ(ruvia::verify_jwt({.token_ = *tok, .key_ = jwt_verifier::asymmetric(alg, k2->pub_)}).error(), jwt_error_code::signature_mismatch);
     }
     const auto weak_rsa = export_jwt_keypair(EVP_RSA_gen(1024));
-    EXPECT_EQ(sign_jwt({.key_ = jwt_signing_key::rs256(weak_rsa.priv_), .subject_ = "u"}).error(), jwt_error_code::invalid_key);
+    const auto weak_res = sign_jwt({.key_ = jwt_signing_key::rs256(weak_rsa.priv_), .subject_ = "u"});
+    EXPECT_EQ(weak_res.error(), jwt_error_code::invalid_key);
+    EXPECT_TRUE(weak_res.error().is_local_error());
+
+    // Multi-audience signing & verification.
+    const std::array<ruvia::borrowed_text, 2> sign_auds{"api-primary", "api-billing"};
+    const std::array<ruvia::borrowed_text, 2> verify_auds{"api-other", "api-billing"};
+    const std::array<ruvia::borrowed_text, 1> miss_auds{"api-unrelated"};
+    const auto multi_tok = sign_jwt({.key_ = jwt_signing_key::hs256(secret), .subject_ = "u-aud", .audiences_ = sign_auds});
+    ASSERT_TRUE(multi_tok.has_value());
+    const auto multi_ok = ruvia::verify_jwt({.token_ = *multi_tok, .key_ = jwt_verifier::hs256(secret), .audiences_ = verify_auds});
+    ASSERT_TRUE(multi_ok.has_value());
+    EXPECT_TRUE(multi_ok->audiences().size() == 2U && multi_ok->has_audience("api-primary") && multi_ok->has_audience("api-billing"));
+    const auto multi_miss = ruvia::verify_jwt({.token_ = *multi_tok, .key_ = jwt_verifier::hs256(secret), .audiences_ = miss_auds});
+    ASSERT_FALSE(multi_miss.has_value());
+    EXPECT_TRUE(multi_miss.error() == jwt_error_code::claim_mismatch && !multi_miss.error().is_local_error());
+    EXPECT_EQ(sign_jwt({.key_ = jwt_signing_key::hs256(secret), .audience_ = "a", .audiences_ = sign_auds}).error(), jwt_error_code::invalid_options);
+    EXPECT_EQ(ruvia::verify_jwt({.token_ = *multi_tok, .key_ = jwt_verifier::hs256(secret), .audience_ = "a", .audiences_ = verify_auds}).error(), jwt_error_code::invalid_options);
 
     // Key-set routing by kid + unknown/missing kid + RS256->HS256 and ES256->RS256 confusion attacks.
     const std::array<jwt_verification_key, 4> ring{{jwt_verification_key::hs256(secret, "hmac-1"), jwt_verification_key::rs256(rsa1.pub_, "rsa-1"), jwt_verification_key::es256(ec1.pub_, "ec-1"), jwt_verification_key::eddsa(ed1.pub_, "ed-1")}};

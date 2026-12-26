@@ -25,6 +25,7 @@
 #include "ruvia/middleware.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/route_handler.h"
+#include "ruvia/static_root.h"
 #include "ruvia/task.h"
 #include "ruvia/websocket.h"
 #include "ruvia/worker_ref.h"
@@ -205,6 +206,42 @@ public:
         return add<modifiers...>("OPTIONS", path, std::forward<args_types>(args)...);
     }
 
+    template <route_modifier... modifiers, typename... args_types>
+        requires(route_arguments<void, prefix_models_type, std::tuple<const std::decay_t<args_types>&...>, modifiers...>::valid() && (std::copy_constructible<std::decay_t<args_types>> && ...))
+    derived_type& on(argument_list<http_known_method> methods, std::string_view path, args_types&&... args) & RUVIA_LIFETIMEBOUND {
+        if (methods.empty()) {
+            throw std::invalid_argument("router::on requires at least one HTTP method");
+        }
+        for (const auto method : methods) {
+            const auto token = known_http_method_token(method);
+            if (token.empty() || method == http_known_method::connect) {
+                throw std::invalid_argument("router::on requires routable HTTP methods");
+            }
+        }
+        std::tuple<std::decay_t<args_types>...> owned(std::forward<args_types>(args)...);
+        const auto count = methods.size();
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto token = known_http_method_token(methods[i]);
+            if (i + 1 == count) {
+                std::apply([&](auto&... values) {
+                    (void)add<modifiers...>(token, path, std::move(values)...);
+                }, owned);
+            } else {
+                std::apply([&](const auto&... values) {
+                    (void)add<modifiers...>(token, path, values...);
+                }, owned);
+            }
+        }
+        return self();
+    }
+
+    template <route_modifier... modifiers, typename... args_types>
+        requires(route_arguments<void, prefix_models_type, std::tuple<const std::decay_t<args_types>&...>, modifiers...>::valid() && (std::copy_constructible<std::decay_t<args_types>> && ...))
+    derived_type& all(std::string_view path, args_types&&... args) & RUVIA_LIFETIMEBOUND {
+        static constexpr std::array methods{http_known_method::get, http_known_method::post, http_known_method::put, http_known_method::patch, http_known_method::delete_, http_known_method::options};
+        return on<modifiers...>(methods, path, std::forward<args_types>(args)...);
+    }
+
     // The WebSocket route of `path`: `(upgraded_context&, websocket&, const Models&...) -> task<void>`.
     template <route_modifier... modifiers, typename fn_type>
         requires(route_arguments<::ruvia::websocket, prefix_models_type, std::tuple<fn_type&&>, modifiers...>::valid())
@@ -335,7 +372,8 @@ public:
     // owner worker until freeze().
 
     // Lend caller-owned clients and per-worker state to the requests this
-    // router dispatches, so worker_services_access::http_client(alias),
+    // router dispatches, so worker_services_access::http_client(alias) (via
+    // routes.install(ruvia::bind_http_client(alias, client))),
     // worker_state<T>() and extension capabilities (such as ruvia::db() /
     // ruvia::redis() bound via ruvia::bind_db() / ruvia::bind_redis()) can use
     // them. Explicit bindings take precedence for the matching client kind
@@ -345,9 +383,6 @@ public:
     // otherwise) and, like each state, outlive every dispatch: shut it down
     // only after the host serving this router has shut down. Aliases are
     // unique per kind; "default" is what alias-less lookups name.
-    // alias names this client's default configuration in this router.
-    router& bind_http_client(std::string_view alias, const http_client& client RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND;
-    router& bind_http_client(std::string_view, const http_client&&) = delete;
     template <typename client_type>
     router& bind_client_extension(const worker_ref& client_worker, borrowed_text alias, const client_type& client RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND {
         return bind_erased_client_extension(type_key<client_type>(), client_worker, alias.view(), std::addressof(client));
@@ -361,11 +396,12 @@ public:
         return add_worker_state(detail::worker_state_definition::borrow(state));
     }
 
-    // Mounts a static-root publisher onto this standalone router before
-    // freeze(). Unmatched requests check the publisher's latest snapshot before
-    // falling back to on_not_found(); snapshot updates take effect atomically
-    // between requests. Call clear_static_root() to clear.
+    // Mounts a static-root publisher (or builds one from config) onto this
+    // standalone router before freeze(). Unmatched requests check the
+    // publisher's latest snapshot before falling back to on_not_found();
+    // snapshot updates take effect atomically between requests.
     router& set_static_root(static_root_publisher publisher) & RUVIA_LIFETIMEBOUND;
+    router& set_static_root(static_root_publisher_config config) & RUVIA_LIFETIMEBOUND;
     router& clear_static_root() & RUVIA_LIFETIMEBOUND;
 
     // Compiles the shared route/method/parameter/middleware engine and creates

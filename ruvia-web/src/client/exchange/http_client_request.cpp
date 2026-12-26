@@ -87,6 +87,18 @@ void set_client_bearer_auth_header(std::vector<http_header>& headers, std::strin
     set_client_request_header(headers, "Authorization", header_value);
 }
 
+void append_client_request_cookie(std::vector<http_header>& headers, std::string_view name, std::string_view value) {
+    if (!is_valid_http_header_name(name) || !is_valid_cookie_value(value)) {
+        throw std::invalid_argument("HTTP client cookie name or value is invalid");
+    }
+    std::string pair;
+    pair.reserve(name.size() + 1U + value.size());
+    pair.append(name);
+    pair.push_back('=');
+    pair.append(value);
+    headers.emplace_back("Cookie", std::move(pair));
+}
+
 void append_client_request_headers(std::vector<http_header>& headers, std::span<const http_header_view> fields) {
     const auto old_size = headers.size();
     const auto available = headers.max_size() - old_size;
@@ -559,6 +571,13 @@ http_client_request& http_client_request::query(std::string_view name, std::stri
 }
 http_client_request& http_client_request::body(outbound_bytes value) & {
     body_ = std::move(value).take_text();
+    has_body_ = true;
+    return *this;
+}
+http_client_request& http_client_request::form(outbound_bytes url_encoded) & {
+    std::string encoded = std::move(url_encoded).take_text();
+    set_header("Content-Type", "application/x-www-form-urlencoded");
+    body_.swap(encoded);
     has_body_ = true;
     return *this;
 }

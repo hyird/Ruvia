@@ -657,7 +657,7 @@ TEST(Ruvia, http1_head_chunked_and_proxy_parsers_handle_allocation_failure) {
     {
         const http_request_head_view req{.method_ = "POST", .content_ = http_request_content_plan::bytes("x"), .expectation_ = http_client_request_expectation::continue_};
         const std::string wire = "HTTP/1.1 100 Continue\r\nX-First: one\r\n two\r\n" + repeat_text("X-Trace: trace\r\n", 100) + "X-Last: a-long-value\r\n continued\r\n\r\n";
-        auto parser = test::exchange_parser(http_origin_view::https({.host_ = "example.test"}), req);
+        auto parser = test::exchange_parser(http_origin_view(http_scheme::https, {.host_ = "example.test"}), req);
         ASSERT_TRUE(parser.parse(std::string_view(wire).substr(0, wire.size() - 1)).holds<decode_need_input>());
         const auto out = retry_http1_head(parser, wire);
         const auto* interim = out.get_if<http1_parsed_client_response_head>();

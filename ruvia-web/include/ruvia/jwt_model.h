@@ -139,6 +139,7 @@ struct jwt_auth_config final {
     std::string issuer_{};
     std::string subject_{};
     std::string audience_{};
+    std::vector<std::string> audiences_{};
     std::chrono::seconds leeway_{0};
     jwt_expiration_claim_policy expiration_claim_{jwt_expiration_claim_policy::require};
     std::size_t max_token_bytes_{default_max_jwt_token_bytes};
@@ -187,8 +188,14 @@ private:
             co_await detail::reject_jwt_request(*policy.state_, c, verified.error());
             co_return;
         }
-        const auto binding = c.state().bind(*verified);
-        co_await next_value();
+        if constexpr (std::is_void_v<claims_type>) {
+            const auto binding = c.state().bind(*verified);
+            co_await next_value();
+        } else {
+            const auto claims_binding = c.state().bind(*verified);
+            const auto payload_binding = c.state().bind(verified->payload());
+            co_await next_value();
+        }
     }
 
     [[nodiscard]] auto verify(const context& c) const {
@@ -209,10 +216,23 @@ private:
 [[nodiscard]] inline const jwt_payload* try_jwt_payload(const context& c RUVIA_LIFETIMEBOUND) noexcept {
     return c.state().try_get<jwt_payload>();
 }
+[[nodiscard]] inline const jwt_payload* try_jwt_payload(const upgraded_context& c RUVIA_LIFETIMEBOUND) noexcept {
+    return c.state().try_get<jwt_payload>();
+}
+const jwt_payload* try_jwt_payload(const context&&) = delete;
+const jwt_payload* try_jwt_payload(const upgraded_context&&) = delete;
 
 template <detail::jwt_input_claims claims_type>
 [[nodiscard]] inline const jwt_claims_value<claims_type>* try_jwt_claims(const context& c RUVIA_LIFETIMEBOUND) noexcept {
     return c.state().try_get<jwt_claims_value<claims_type>>();
 }
+template <detail::jwt_input_claims claims_type>
+[[nodiscard]] inline const jwt_claims_value<claims_type>* try_jwt_claims(const upgraded_context& c RUVIA_LIFETIMEBOUND) noexcept {
+    return c.state().try_get<jwt_claims_value<claims_type>>();
+}
+template <detail::jwt_input_claims claims_type>
+const jwt_claims_value<claims_type>* try_jwt_claims(const context&&) = delete;
+template <detail::jwt_input_claims claims_type>
+const jwt_claims_value<claims_type>* try_jwt_claims(const upgraded_context&&) = delete;
 
 }  // namespace ruvia

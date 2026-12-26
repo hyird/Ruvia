@@ -16,7 +16,7 @@
 namespace ruvia {
 namespace {
 
-[[nodiscard]] http_target_origin classify_reg_name(std::string_view host, bool decoded) noexcept {
+[[nodiscard]] http_target_origin classify_reg_name(std::string_view host) noexcept {
     if (const auto address = detail::parse_ipv4_address(host)) {
         return http_target_origin::from_ip_address(http_target_host_kind::ipv4, *address);
     }
@@ -26,7 +26,7 @@ namespace {
     if (!is_valid_dns_domain_name(name) || (trailing_dot && detail::parse_ipv4_address(name).has_value())) {
         return http_target_origin::misdirected();
     }
-    return decoded ? http_target_origin::decoded_dns_name(name) : http_target_origin::dns_name(name);
+    return http_target_origin::dns_name(name);
 }
 
 [[nodiscard]] http_target_origin certificate_check(std::string_view authority) noexcept {
@@ -51,7 +51,7 @@ namespace {
         return http_target_origin::from_ip_address(http_target_host_kind::ipv6, address);
     }
     if (host.find('%') == std::string_view::npos) {
-        return classify_reg_name(host, false);
+        return classify_reg_name(host);
     }
     // RFC 3986 §3.2.2 / §6.2.2.2 and RFC 9110 §4.2.3: percent-encoded
     // unreserved octets in reg-name are equivalent to their decoded characters.
@@ -76,9 +76,9 @@ namespace {
         decoded[size++] = host[i++];
     }
     if (!decoded_any) {
-        return classify_reg_name(host, false);
+        return classify_reg_name(host);
     }
-    return classify_reg_name(std::string_view(decoded.data(), size), true);
+    return classify_reg_name(std::string_view(decoded.data(), size));
 }
 
 }  // namespace

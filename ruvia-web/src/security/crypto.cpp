@@ -52,8 +52,8 @@ inline constexpr unsigned char empty_openssl_byte = 0;
 }
 
 void validate_signed_cookie_config(std::string_view secret, std::string_view name) {
-    if (secret.empty()) {
-        throw std::invalid_argument("signed cookie secret must not be empty");
+    if (secret.size() < min_cookie_secret_bytes) {
+        throw std::invalid_argument("signed cookie secret must be at least 32 bytes");
     }
     if (secret.size() > hmac_max_input_size) {
         throw std::invalid_argument("signed cookie secret exceeds maximum HMAC input size");

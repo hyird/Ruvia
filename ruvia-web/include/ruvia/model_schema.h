@@ -768,6 +768,12 @@ public:
         return *value_;
     }
 
+    template <typename fallback_type>
+        requires(std::copy_constructible<t_type> && std::convertible_to<fallback_type&&, t_type>)
+    [[nodiscard]] constexpr t_type value_or(fallback_type&& fallback) const {
+        return value_ != nullptr ? *value_ : static_cast<t_type>(std::forward<fallback_type>(fallback));
+    }
+
     friend bool operator==(const field_value_view& left, const field_value_view& right) {
         if (left.has_value() != right.has_value()) {
             return false;
@@ -1024,6 +1030,7 @@ public:
                 field_.value_ = value_type{};
                 bitsets_.state_[field_index] = true;
             }
+            bitsets_.present_[field_index] = true;
             return field_.value_;
         } else {
             if (!field_.value_) {
@@ -1032,6 +1039,7 @@ public:
             if constexpr (nullable) {
                 bitsets_.state_[field_index] = false;
             }
+            bitsets_.present_[field_index] = true;
             return *field_.value_;
         }
     }
@@ -1042,55 +1050,28 @@ public:
     template <typename input_type>
         requires(!is_const && (detail::safe_model_arguments<value_type, input_type&&> || (nullable && std::is_null_pointer_v<std::remove_cvref_t<input_type>>)))
     void assign(input_type&& input) {
-        if constexpr (std::is_null_pointer_v<std::remove_cvref_t<input_type>>) {
-            static_assert(nullable, "setting null requires RUVIA_NULLABLE");
-            assign_null();
-        } else {
-            if constexpr (detail::is_ruvia_json_value<input_type>) {
-                if (input.is_null()) {
-                    if constexpr (nullable) {
-                        assign_null();
-                        return;
-                    } else {
-                        throw std::invalid_argument("setting JSON null requires RUVIA_NULLABLE");
-                    }
-                }
-            }
-            if constexpr (!std::is_lvalue_reference_v<input_type> && !std::is_const_v<input_type> &&
-                detail::adopts_model_argument<value_type, input_type>) {
-                detail::model_move_guard::reject_owned(input, std::addressof(field_));
-            }
-            detail::store_field_value<value_type>(std::forward<input_type>(input), [this](value_type&& converted) {
-                store_value(std::move(converted));
-            });
-        }
+        assign_impl<true>(std::forward<input_type>(input));
     }
 
     void set_null() noexcept
         requires(!is_const && nullable)
     {
+        bitsets_.present_[field_index] = true;
         assign_null();
     }
 
     void reset() noexcept
         requires(!is_const)
     {
-        if constexpr (raw_storage) {
-            bitsets_.state_[field_index] = false;
-            field_.value_ = detail::init_empty_raw_field<value_type>();
-        } else {
-            field_.value_.reset();
-            if constexpr (nullable) {
-                bitsets_.state_[field_index] = false;
-            }
-        }
+        bitsets_.present_[field_index] = false;
+        reset_value();
     }
 
     void apply_initial()
         requires(!is_const)
     {
         field_options_type::apply_initial([this]<typename input_type>(input_type&& value) {
-            this->assign(std::forward<input_type>(value));
+            this->assign_impl<false>(std::forward<input_type>(value));
         });
     }
 
@@ -1102,7 +1083,7 @@ public:
                 return;
             }
             field_options_type::apply_default([this]<typename input_type>(input_type&& value) {
-                this->assign(std::forward<input_type>(value));
+                this->assign_impl<false>(std::forward<input_type>(value));
             });
         }
     }
@@ -1125,7 +1106,7 @@ public:
         requires(!is_const)
     {
         bitsets_.present_[field_index] = true;
-        reset();
+        reset_value();
     }
 
     void mark_null() noexcept
@@ -1143,6 +1124,54 @@ public:
     }
 
 private:
+    template <bool track_presence, typename input_type>
+    void assign_impl(input_type&& input) {
+        if constexpr (std::is_null_pointer_v<std::remove_cvref_t<input_type>>) {
+            static_assert(nullable, "setting null requires RUVIA_NULLABLE");
+            if constexpr (track_presence) {
+                bitsets_.present_[field_index] = true;
+            }
+            assign_null();
+        } else {
+            if constexpr (detail::is_ruvia_json_value<input_type>) {
+                if (input.is_null()) {
+                    if constexpr (nullable) {
+                        if constexpr (track_presence) {
+                            bitsets_.present_[field_index] = true;
+                        }
+                        assign_null();
+                        return;
+                    } else if constexpr (!detail::is_ruvia_json_value<value_type>) {
+                        throw std::invalid_argument("setting JSON null requires RUVIA_NULLABLE");
+                    }
+                }
+            }
+            if constexpr (!std::is_lvalue_reference_v<input_type> && !std::is_const_v<input_type> &&
+                detail::adopts_model_argument<value_type, input_type>) {
+                detail::model_move_guard::reject_owned(input, std::addressof(field_));
+            }
+            detail::store_field_value<value_type>(std::forward<input_type>(input), [this](value_type&& converted) {
+                store_value(std::move(converted));
+                if constexpr (track_presence) {
+                    bitsets_.present_[field_index] = true;
+                }
+            });
+        }
+    }
+
+    void reset_value() noexcept
+        requires(!is_const)
+    {
+        if constexpr (raw_storage) {
+            bitsets_.state_[field_index] = false;
+            field_.value_ = detail::init_empty_raw_field<value_type>();
+        } else {
+            field_.value_.reset();
+            if constexpr (nullable) {
+                bitsets_.state_[field_index] = false;
+            }
+        }
+    }
     void store_value(value_type&& value) noexcept(raw_storage ? std::is_nothrow_move_assignable_v<value_type> : std::is_nothrow_move_constructible_v<value_type>) {
         if constexpr (raw_storage) {
             field_.value_ = std::move(value);

@@ -413,13 +413,17 @@ void detail::router::build_middleware_frames(std::span<const owned_middleware_de
     // The unmatched-request block, appended once after every route's range so
     // it stays contiguous and no route can accidentally include it.
     plan.unmatched_middleware_offset_ = plan.middleware_frame_instances_.size();
+    bool unmatched_conditional = false;
     for (std::size_t i = 0; i < global_count; ++i) {
         if (plan.middleware_instances_[i].runs_on_unmatched_requests()) {
+            const std::string_view scope = registrations[i].prefix_;
+            unmatched_conditional = unmatched_conditional || !scope.empty();
             plan.middleware_frame_instances_.push_back(i);
-            plan.middleware_scopes_.emplace_back();
+            plan.middleware_scopes_.push_back(scope);
         }
     }
     plan.unmatched_middleware_count_ = plan.middleware_frame_instances_.size() - plan.unmatched_middleware_offset_;
+    plan.unmatched_conditional_middleware_ = unmatched_conditional;
 }
 
 void detail::router::build_url_patterns() {

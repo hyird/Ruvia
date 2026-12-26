@@ -497,7 +497,7 @@ std::optional<int> parse_cookie_date_month(std::string_view value) noexcept {
     return std::nullopt;
 }
 
-std::optional<std::time_t> parse_cookie_date(std::string_view value) noexcept {
+std::optional<std::chrono::system_clock::time_point> parse_cookie_date(std::string_view value) noexcept {
     std::optional<cookie_date_time> time;
     std::optional<int> day;
     std::optional<int> month;
@@ -550,7 +550,12 @@ std::optional<std::time_t> parse_cookie_date(std::string_view value) noexcept {
     if (*year < 1601 || *day < 1 || *day > 31 || time->hour_ > 23 || time->minute_ > 59 || time->second_ > 59) {
         return std::nullopt;
     }
-    return detail::http_civil_to_time_t(*year, *month, *day, time->hour_, time->minute_, time->second_);
+    const auto parsed_time = detail::http_civil_to_time_t(*year, *month, *day, time->hour_, time->minute_, time->second_);
+    if (!parsed_time.has_value()) {
+        return std::nullopt;
+    }
+    const auto expiration = std::chrono::sys_seconds{std::chrono::seconds{*parsed_time}};
+    return std::chrono::time_point_cast<std::chrono::system_clock::duration>(expiration);
 }
 
 }  // namespace

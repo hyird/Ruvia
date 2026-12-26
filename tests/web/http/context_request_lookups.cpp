@@ -241,15 +241,28 @@ TEST(Ruvia, context_request_cookies_set_cookie_and_signed_cookies) {
         });
         return pair;
     };
+    constexpr std::string_view cookie_secret = "0123456789abcdef0123456789abcdef";
     const std::string large_val(2048, 'v');
-    const auto large_pair = mint_cookie({.name_ = "session", .value_ = large_val, .secret_ = "secret"});
-    const auto host_pair = mint_cookie({.name_ = "session", .value_ = "user-1", .secret_ = "secret", .attributes_ = {.path_ = "/", .prefix_ = ruvia::cookie_prefix::host, .secure_ = ruvia::cookie_attribute_policy::emit}});
-    const auto plain_pair = mint_cookie({.name_ = "plain", .value_ = "user-2", .secret_ = "secret"});
+    const auto large_pair = mint_cookie({.name_ = "session", .value_ = large_val, .secret_ = cookie_secret});
+    const auto host_pair = mint_cookie({.name_ = "session", .value_ = "user-1", .secret_ = cookie_secret, .attributes_ = {.path_ = "/", .prefix_ = ruvia::cookie_prefix::host, .secure_ = ruvia::cookie_attribute_policy::emit}});
+    const auto plain_pair = mint_cookie({.name_ = "plain", .value_ = "user-2", .secret_ = cookie_secret});
     EXPECT_TRUE(host_pair.starts_with("__Host-session="));
+    (void)ruvia::test::with_context(ruvia::test_request::get("/").set_header("Host", "localhost:8080"), [](ruvia::context& c) -> ruvia::task<void> {
+        EXPECT_EQ(c.request().host(), "localhost:8080");
+        const std::array empty_secret{ruvia::set_cookie_options{.name_ = "session", .value_ = "user-1", .secret_ = ""}};
+        const std::array short_secret{ruvia::set_cookie_options{.name_ = "session", .value_ = "user-1", .secret_ = "short"}};
+        EXPECT_THROW((void)c.text("ok", {.cookies_ = empty_secret}), std::invalid_argument);
+        EXPECT_THROW((void)c.text("ok", {.cookies_ = short_secret}), std::invalid_argument);
+        co_return;
+    });
+    (void)ruvia::test::with_context(ruvia::test_request::get("https://api.example.com:8443/v1").set_header("Host", "ignored.example.com"), [](ruvia::context& c) -> ruvia::task<void> {
+        EXPECT_EQ(c.request().host(), "api.example.com:8443");
+        co_return;
+    });
 
-    const auto check_signed = [](const ruvia::test_request& r, std::string_view name, std::optional<std::string_view> expected) {
+    const auto check_signed = [cookie_secret](const ruvia::test_request& r, std::string_view name, std::optional<std::string_view> expected) {
         (void)ruvia::test::with_context(r, [&](ruvia::context& c) -> ruvia::task<void> {
-            EXPECT_EQ(c.request().signed_cookie({.name_ = name, .secret_ = "secret"}), expected);
+            EXPECT_EQ(c.request().signed_cookie({.name_ = name, .secret_ = cookie_secret}), expected);
             co_return;
         });
     };
@@ -260,10 +273,11 @@ TEST(Ruvia, context_request_cookies_set_cookie_and_signed_cookies) {
     check_signed(ruvia::test_request::get("/").append_header("Cookie", "plain=forged").append_header("Cookie", plain_pair), "plain", std::nullopt);
 
     for (const auto& r : {ruvia::test_request::get("/"), ruvia::test_request::get("/").set_header("Cookie", "session=one; session=two")}) {
-        (void)ruvia::test::with_context(r, [](ruvia::context& c) -> ruvia::task<void> {
-            EXPECT_FALSE(c.request().signed_cookie({.name_ = "session", .secret_ = "secret"}));
+        (void)ruvia::test::with_context(r, [cookie_secret](ruvia::context& c) -> ruvia::task<void> {
+            EXPECT_FALSE(c.request().signed_cookie({.name_ = "session", .secret_ = cookie_secret}));
             EXPECT_THROW((void)c.request().signed_cookie({.name_ = "session", .secret_ = ""}), std::invalid_argument);
-            EXPECT_THROW((void)c.request().signed_cookie({.name_ = "bad name", .secret_ = "secret"}), std::invalid_argument);
+            EXPECT_THROW((void)c.request().signed_cookie({.name_ = "session", .secret_ = "short"}), std::invalid_argument);
+            EXPECT_THROW((void)c.request().signed_cookie({.name_ = "bad name", .secret_ = cookie_secret}), std::invalid_argument);
             co_return;
         });
     }

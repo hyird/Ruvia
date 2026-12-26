@@ -6,7 +6,10 @@
 #include "client/pool/http_client_pool.h"
 #include "client/pool/http_client_registry.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/http_client.h"
 #include "ruvia/http_client_types.h"
+#include "ruvia/router.h"
+#include "ruvia/test_app.h"
 #include "ruvia/worker_capability.h"
 
 namespace ruvia {
@@ -39,6 +42,14 @@ void http_client_installer::operator()(worker_capability_catalog& catalog) const
     detail::http_client_definition_type replacement{std::string(config_->alias_.view()), detail::http_client_config_storage(*config_)};
     auto definitions = catalog.updated_definitions<detail::http_client_registry, http_registry_factory>(std::move(replacement));
     catalog.provide<detail::http_client_registry>(http_registry_factory{std::move(definitions)});
+}
+
+void borrowed_http_client_installer::operator()(router& target) && {
+    target.bind_client_extension(client_->worker(), alias_, *client_);
+}
+
+void borrowed_http_client_installer::operator()(test_app& target) && {
+    target.bind_client_extension(client_->worker(), alias_, *client_);
 }
 
 }  // namespace ruvia

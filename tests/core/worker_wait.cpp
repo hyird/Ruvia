@@ -243,18 +243,27 @@ TEST(Ruvia, worker_completion_lane_bypasses_full_queue) {
 }
 
 TEST(Ruvia, worker_wait_result_and_suspend_race_contracts) {
-    const auto value = ruvia::wait_result<int>::from_value(7);
+    auto value = ruvia::wait_result<int>::from_value(7);
+    EXPECT_TRUE(value.valid());
     EXPECT_EQ(value.status(), ruvia::wait_status::value);
     EXPECT_EQ(value.value(), 7);
+    EXPECT_EQ(std::move(value).take_value(), 7);
+    EXPECT_FALSE(value.valid());
+    EXPECT_FALSE(value.has_value());
+    EXPECT_FALSE(value.ok());
+    EXPECT_THROW((void)value.status(), std::logic_error);
+
     const auto timed_out = ruvia::wait_result<int>::from_status(ruvia::wait_status::timed_out);
     EXPECT_EQ(timed_out.status(), ruvia::wait_status::timed_out);
     EXPECT_FALSE(timed_out.has_value());
     EXPECT_THROW(static_cast<void>(ruvia::wait_result<int>::from_status(ruvia::wait_status::value)), std::invalid_argument);
 
     auto ok_void = ruvia::wait_result<void>::from_value();
-    EXPECT_TRUE(ok_void.ok());
+    EXPECT_TRUE(ok_void.valid() && ok_void.ok());
     ok_void.value();
     std::move(ok_void).take_value();
+    EXPECT_FALSE(ok_void.valid() || ok_void.ok());
+    EXPECT_THROW((void)ok_void.status(), std::logic_error);
     const auto cancelled_void = ruvia::wait_result<void>::from_status(ruvia::wait_status::cancelled);
     EXPECT_FALSE(cancelled_void.has_value());
     EXPECT_THROW(cancelled_void.value(), std::logic_error);

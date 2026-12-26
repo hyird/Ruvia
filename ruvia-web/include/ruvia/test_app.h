@@ -17,6 +17,7 @@
 #include "ruvia/context.h"
 #include "ruvia/detail/route_registration.h"
 #include "ruvia/dispatch_configuration.h"
+#include "ruvia/env.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_error.h"
@@ -27,6 +28,7 @@
 #include "ruvia/middleware.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/rate_limiting.h"
+#include "ruvia/static_root.h"
 #include "ruvia/validation_issue.h"
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_pool.h"
@@ -91,6 +93,23 @@ public:
         return std::move(append_headers(headers.span()));
     }
 
+    test_request& query(std::string_view name, std::string_view value) & RUVIA_LIFETIMEBOUND;
+    test_request&& query(std::string_view name, std::string_view value) && RUVIA_LIFETIMEBOUND {
+        return std::move(query(name, value));
+    }
+
+    test_request& scheme(http_scheme value) & RUVIA_LIFETIMEBOUND;
+    test_request&& scheme(http_scheme value) && RUVIA_LIFETIMEBOUND {
+        return std::move(scheme(value));
+    }
+
+    test_request& https() & RUVIA_LIFETIMEBOUND {
+        return scheme(http_scheme::https);
+    }
+    test_request&& https() && RUVIA_LIFETIMEBOUND {
+        return std::move(https());
+    }
+
     test_request& body(outbound_bytes bytes_value) & RUVIA_LIFETIMEBOUND;
     test_request&& body(outbound_bytes bytes_value) && RUVIA_LIFETIMEBOUND {
         return std::move(body(std::move(bytes_value)));
@@ -121,6 +140,16 @@ public:
     test_request& form(outbound_bytes url_encoded) & RUVIA_LIFETIMEBOUND;
     test_request&& form(outbound_bytes url_encoded) && RUVIA_LIFETIMEBOUND {
         return std::move(form(std::move(url_encoded)));
+    }
+    template <typename t_type>
+        requires(!std::convertible_to<const t_type&, outbound_bytes> && form_serializable<t_type>)
+    test_request& form(const t_type& value) & RUVIA_LIFETIMEBOUND {
+        return form(outbound_bytes(detail::serialize_form_value(value)));
+    }
+    template <typename t_type>
+        requires(!std::convertible_to<const t_type&, outbound_bytes> && form_serializable<t_type>)
+    test_request&& form(const t_type& value) && RUVIA_LIFETIMEBOUND {
+        return std::move(form(value));
     }
 
     // Appends one pair to the request's single Cookie header, building it the
@@ -156,6 +185,7 @@ private:
     std::string body_;
     std::string remote_address_{"127.0.0.1"};
     std::optional<port_number> remote_port_{};
+    http_scheme scheme_{http_scheme::http};
     std::optional<std::chrono::steady_clock::time_point> arrival_{};
 };
 
@@ -194,6 +224,10 @@ public:
     }
 
     test_app& set_server_config(server_config config) & RUVIA_LIFETIMEBOUND;
+    test_app& set_env(ruvia::env environment) & RUVIA_LIFETIMEBOUND;
+    test_app& set_static_root(static_root_publisher publisher) & RUVIA_LIFETIMEBOUND;
+    test_app& set_static_root(static_root_publisher_config config) & RUVIA_LIFETIMEBOUND;
+    test_app& clear_static_root() & RUVIA_LIFETIMEBOUND;
     test_app& set_trusted_proxies(trusted_proxy_config config) & RUVIA_LIFETIMEBOUND;
     test_app& clear_trusted_proxies() & RUVIA_LIFETIMEBOUND;
     void require_stopped(const char* running_message = "test_app must be configured before its first dispatch()") const;
@@ -203,15 +237,13 @@ public:
     // The worker event loop and handle this test_app executes on (its private
     // loop for the default constructor, or the borrowed external loop), so
     // tests can construct and connect standalone http_client (or ruvia::db
-    // clients bound via ruvia::bind_db() / ruvia::bind_redis()) on the exact
-    // worker that executes test_app requests and lend them below.
+    // clients bound via ruvia::bind_http_client() / ruvia::bind_db() /
+    // ruvia::bind_redis()) on the exact worker that executes test_app requests.
     [[nodiscard]] event_loop_ref loop() const& noexcept RUVIA_LIFETIMEBOUND;
     event_loop_ref loop() const&& = delete;
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;
     const worker_ref& worker() const&& = delete;
 
-    test_app& bind_http_client(std::string_view alias, const ruvia::http_client& client RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND;
-    test_app& bind_http_client(std::string_view, const ruvia::http_client&&) = delete;
     template <typename client_type>
     test_app& bind_client_extension(const worker_ref& client_worker, borrowed_text alias, const client_type& client RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND {
         return bind_erased_client_extension(type_key<client_type>(), client_worker, alias.view(), std::addressof(client));

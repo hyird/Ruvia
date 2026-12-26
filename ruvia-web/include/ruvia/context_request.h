@@ -146,6 +146,10 @@ public:
     [[nodiscard]] std::string_view path() const noexcept;
     [[nodiscard]] std::string_view scheme() const noexcept;
     [[nodiscard]] std::string_view authority() const noexcept;
+    // Effective request host/authority across HTTP/1.1, HTTP/2 and HTTP/3:
+    // returns authority() when present, else the unique Host header value,
+    // else empty when absent or repeated.
+    [[nodiscard]] std::string_view host() const noexcept;
     [[nodiscard]] std::string_view target() const noexcept;
     // Borrowed query without the leading '?', before form decoding.
     [[nodiscard]] std::string_view raw_query() const noexcept;

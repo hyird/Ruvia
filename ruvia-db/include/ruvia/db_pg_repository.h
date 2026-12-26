@@ -38,11 +38,13 @@ void pg_with_values(db_query& query, std::string_view name, const db_values_buil
 void pg_qb_from_function(db_query_builder_core& core, const db_expr& function, std::string_view alias, const pg_source_options& options);
 void pg_qb_distinct_on(db_query_builder_core& core, std::span<const db_expr> expressions);
 void pg_qb_lock(db_query_builder_core& core, const pg_lock_options& options);
+void pg_qb_with_builder(db_query_builder_core& core, std::string_view name, const db_query_builder_core& source, const pg_cte_options& options);
 void pg_qb_with_query(db_query_builder_core& core, std::string_view name, const db_query& source, const pg_cte_options& options);
 void pg_qb_combine(db_query_builder_core& core, pg_set_operation operation, const db_query_builder_core& source);
 
 void pg_wb_source_table(db_write_builder_core& core, bool is_delete, std::string_view table, std::string_view alias);
 void pg_wb_source_builder(db_write_builder_core& core, bool is_delete, const db_query_builder_core& source, std::string_view alias);
+void pg_wb_with_builder(db_write_builder_core& core, std::string_view name, const db_query_builder_core& source, const pg_cte_options& options);
 void pg_wb_on_conflict(db_write_builder_core& core, pg_conflict_options&& options);
 
 }  // namespace detail
@@ -106,6 +108,11 @@ public:
     }
     pg_query_builder lock(const pg_lock_options& options) const {
         detail::pg_qb_lock(builder_->core_, options);
+        return *this;
+    }
+    template <typename source, typename source_executor>
+    pg_query_builder with(std::string_view name, const db_query_builder<source, source_executor>& source_value, const pg_cte_options& options = {}) const {
+        detail::pg_qb_with_builder(builder_->core_, name, source_value.core_, options);
         return *this;
     }
     template <typename source_type>
@@ -207,6 +214,11 @@ public:
     }
     pg_write_query_builder on_conflict(pg_conflict_options options) const {
         detail::pg_wb_on_conflict(builder_->core_, std::move(options));
+        return *this;
+    }
+    template <typename source, typename source_executor>
+    pg_write_query_builder with(std::string_view name, const db_query_builder<source, source_executor>& source_value, const pg_cte_options& options = {}) const {
+        detail::pg_wb_with_builder(builder_->core_, name, source_value.core_, options);
         return *this;
     }
     template <typename source_type>

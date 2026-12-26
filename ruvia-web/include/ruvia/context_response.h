@@ -49,12 +49,12 @@ struct redirect_response_options final {
     http_status_code status_{http_status::found};
 };
 
-// secret_ 非空时写入 HMAC 签名值，由 context_request::signed_cookie() 读回。
+// secret_ 设置时写入 HMAC-SHA256 签名值（要求 >= min_cookie_secret_bytes），由 context_request::signed_cookie() 读回。
 // 删除 cookie：attributes_.max_age_ = 0s（写为 Expires=cookie_deletion_expires）。
 struct set_cookie_options final {
     borrowed_text name_{};
     borrowed_text value_{};
-    borrowed_text secret_{};
+    std::optional<borrowed_text> secret_{};
     cookie_options attributes_{};
 };
 

@@ -400,7 +400,7 @@ struct measured_request_head final {
     if (!parsed_value || parsed_value->port_kind() != http_authority_port_kind::value) {
         return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::invalid_connect_authority);
     }
-    const auto tunnel_origin = http_origin_view::http({.host_ = parsed_value->host(), .port_ = *parsed_value->port()});
+    const auto tunnel_origin = http_origin_view(http_scheme::http, {.host_ = parsed_value->host(), .port_ = *parsed_value->port()});
     if (tunnel_origin.port() == 0) {
         return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::invalid_connect_authority);
     }

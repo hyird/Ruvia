@@ -32,9 +32,6 @@ namespace ruvia {
 // continuations and I/O completions run before this coroutine resumes.
 class yield_operation final {
 public:
-    explicit yield_operation(const worker_ref& worker_value RUVIA_LIFETIMEBOUND) noexcept :
-        worker_(&worker_value) {}
-
     yield_operation(const yield_operation&) = delete;
     yield_operation& operator=(const yield_operation&) = delete;
     yield_operation(yield_operation&& other) noexcept :
@@ -65,6 +62,11 @@ public:
     void await_resume() noexcept {}
 
 private:
+    friend yield_operation yield(const worker_ref& worker_value) noexcept;
+
+    explicit yield_operation(const worker_ref& worker_value) noexcept :
+        worker_(&worker_value) {}
+
     const worker_ref* worker_;
     bool awaited_{false};
 };
@@ -149,10 +151,14 @@ template <std::size_t index, typename variant_type, typename factory_type>
             winner.emplace(std::in_place_index<index>, std::move(value));
         }
     } catch (...) {
+        auto child_failure = std::current_exception();
         if (group.stop_requested()) {
+            if (!is_peer_disconnect_or_cancellation(child_failure) && (!failure || !equivalent_failures(child_failure, failure))) {
+                report_unhandled_failure("when_any cancelled child", std::move(child_failure));
+            }
             co_return;
         }
-        failure = std::current_exception();
+        failure = std::move(child_failure);
     }
     group.request_stop();
 }
@@ -331,10 +337,13 @@ template <typename fn_type>
     -> task<typename detail::remote_task_traits<std::invoke_result_t<fn_type&>>::value_type> {
     using traits = detail::remote_task_traits<std::invoke_result_t<fn_type&>>;
     using value_type = typename traits::value_type;
+    if (!target.valid()) {
+        throw std::invalid_argument("call_on requires a valid target worker");
+    }
+    if (detail::is_null_callable(fn)) {
+        throw std::invalid_argument("call_on requires a callable");
+    }
     return detail::dispatch_worker_call<value_type>(std::move(caller), std::move(options), [target = std::move(target), fn = std::move(fn)](auto reply, operation_options bounds) mutable {
-        if (!target.valid()) {
-            throw std::invalid_argument("call_on requires a valid target worker");
-        }
         auto run = [target, fn = std::move(fn), reply = std::move(reply), bounds = std::move(bounds)]() mutable {
             if constexpr (traits::is_task) {
                 detail::root_task_state<void>::launch_worker_task(target,

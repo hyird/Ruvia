@@ -52,7 +52,6 @@ task<void> cors_middleware::invoke(context& c, next& next_value) const {
 
 namespace {
 
-inline constexpr std::size_t csrf_min_secret_size = 32;
 inline constexpr std::size_t csrf_nonce_bytes = 16;
 inline constexpr std::size_t csrf_nonce_hex_size = csrf_nonce_bytes * 2;
 inline constexpr std::size_t csrf_mac_b64url_size = 43;
@@ -227,14 +226,10 @@ const csrf_config& csrf_middleware::validate(const csrf_config& source_value) {
     if (!is_csrf_token_header(source_value.header_name_)) {
         throw std::invalid_argument("CSRF token requires a script-supplied custom request field");
     }
-    if (!source_value.secret_.empty()) {
-        if (source_value.secret_.size() < csrf_min_secret_size || source_value.secret_.size() > hmac_max_input_size) {
-            throw std::invalid_argument("CSRF HMAC secret must be between 32 bytes and hmac_max_input_size");
-        }
-    } else if (!source_value.previous_secret_.empty()) {
-        throw std::invalid_argument("CSRF previous_secret_ requires a primary secret_");
+    if (source_value.secret_.size() < min_csrf_secret_bytes || source_value.secret_.size() > hmac_max_input_size) {
+        throw std::invalid_argument("CSRF HMAC secret must be between 32 bytes and hmac_max_input_size");
     }
-    if (!source_value.previous_secret_.empty() && (source_value.previous_secret_.size() < csrf_min_secret_size || source_value.previous_secret_.size() > hmac_max_input_size)) {
+    if (!source_value.previous_secret_.empty() && (source_value.previous_secret_.size() < min_csrf_secret_bytes || source_value.previous_secret_.size() > hmac_max_input_size)) {
         throw std::invalid_argument("CSRF previous_secret_ must be between 32 bytes and hmac_max_input_size");
     }
     if (source_value.ttl_.count() <= 0) {
@@ -257,13 +252,10 @@ const csrf_config& csrf_middleware::validate(const csrf_config& source_value) {
     return source_value;
 }
 
-std::string csrf_middleware::resolve_primary_secret(const csrf_config& source_value) {
-    if (!source_value.secret_.empty()) {
-        return source_value.secret_;
-    }
-    std::string generated(csrf_min_secret_size, '\0');
+std::string csrf_config::generate_secret() {
+    std::string generated(min_csrf_secret_bytes, '\0');
     if (!fill_random_bytes(std::as_writable_bytes(std::span(generated.data(), generated.size())))) {
-        throw std::runtime_error("failed to initialize CSRF HMAC key");
+        throw std::runtime_error("failed to generate CSRF HMAC key");
     }
     return generated;
 }
@@ -281,14 +273,11 @@ std::vector<csrf_middleware::parsed_origin> csrf_middleware::parse_trusted_origi
     return origins;
 }
 
-csrf_middleware::csrf_middleware() :
-    csrf_middleware(csrf_config{}) {}
-
 csrf_middleware::csrf_middleware(const csrf_config& config) :
     cookie_name_(validate(config).cookie_name_),
     https_wire_cookie_name_("__Host-" + cookie_name_),
     header_name_(config.header_name_),
-    secret_(resolve_primary_secret(config)),
+    secret_(config.secret_),
     previous_secret_(config.previous_secret_),
     ttl_(config.ttl_),
     max_clock_skew_(config.max_clock_skew_),

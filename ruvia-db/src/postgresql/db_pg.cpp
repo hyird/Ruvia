@@ -198,6 +198,12 @@ void pg_qb_lock(db_query_builder_core& core, const pg_lock_options& options) {
     db_dialect_access::lock(core.raw_query(), options);
 }
 
+void pg_qb_with_builder(db_query_builder_core& core, std::string_view name, const db_query_builder_core& source, const pg_cte_options& options) {
+    source.require_plain_projection();
+    std::optional<db_query> scratch;
+    pg_qb_with_query(core, name, source.target(scratch), options);
+}
+
 void pg_qb_with_query(db_query_builder_core& core, std::string_view name, const db_query& source, const pg_cte_options& options) {
     if (source.has_writes()) {
         core.require_plain_projection();
@@ -220,6 +226,12 @@ void pg_wb_source_builder(db_write_builder_core& core, bool is_delete, const db_
     source.require_plain_projection();
     std::optional<db_query> scratch;
     db_dialect_access::write_source(core.raw_query(), is_delete, source.target(scratch), alias);
+}
+
+void pg_wb_with_builder(db_write_builder_core& core, std::string_view name, const db_query_builder_core& source, const pg_cte_options& options) {
+    source.require_plain_projection();
+    std::optional<db_query> scratch;
+    pg_with_query(core.raw_query(), name, source.target(scratch), options);
 }
 
 void pg_wb_on_conflict(db_write_builder_core& core, pg_conflict_options&& options) {

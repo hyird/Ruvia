@@ -37,8 +37,8 @@ template <typename p>
 concept run_session_accepts_resolver_policy = requires(p&& pol, ruvia::session_store_resolver res, ruvia::context& c, ruvia::next& n) { ruvia::run_session(std::forward<p>(pol), std::move(res), c, n); };
 
 static_assert(!session_allows_rvalue_payload<ruvia::request_session> && session_allows_lvalue_set_raw_owned<ruvia::request_session> && session_allows_lvalue_set_entry_owned<ruvia::request_session>);
-static_assert(run_session_accepts_store_policy<const ruvia::session_cookie_policy&> && !run_session_accepts_store_policy<ruvia::session_cookie_policy> && !run_session_accepts_store_policy<const ruvia::session_cookie_policy>);
-static_assert(run_session_accepts_resolver_policy<const ruvia::session_cookie_policy&> && !run_session_accepts_resolver_policy<ruvia::session_cookie_policy> && !run_session_accepts_resolver_policy<const ruvia::session_cookie_policy>);
+static_assert(run_session_accepts_store_policy<const ruvia::session_cookie_policy&> && run_session_accepts_store_policy<ruvia::session_cookie_policy> && std::is_copy_constructible_v<ruvia::session_middleware>);
+static_assert(run_session_accepts_resolver_policy<const ruvia::session_cookie_policy&> && run_session_accepts_resolver_policy<ruvia::session_cookie_policy>);
 
 }  // namespace
 
@@ -74,6 +74,16 @@ public:
         last_ttl_ = ttl;
         co_return entries_.emplace(std::move(id), std::move(payload)).second;
     }
+    ruvia::task<bool> update(std::string id, std::string payload, std::chrono::seconds ttl, ruvia::operation_options) override {
+        ++update_count_;
+        last_ttl_ = ttl;
+        const auto it = entries_.find(id);
+        if (it == entries_.end()) {
+            co_return false;
+        }
+        it->second = std::move(payload);
+        co_return true;
+    }
     ruvia::task<bool> rotate(std::string old_id, std::string new_id, std::string payload, std::chrono::seconds ttl, ruvia::operation_options) override {
         ++rotate_count_;
         last_ttl_ = ttl;
@@ -91,7 +101,7 @@ public:
     }
     std::map<std::string, std::string> entries_{};
     std::chrono::seconds last_ttl_{0};
-    std::size_t load_count_{0}, save_count_{0}, rotate_count_{0}, destroy_count_{0};
+    std::size_t load_count_{0}, save_count_{0}, update_count_{0}, rotate_count_{0}, destroy_count_{0};
 };
 
 struct wire_session final {
@@ -149,7 +159,9 @@ private:
         co_return c.text(s.empty() ? "empty" : s.payload());
     }
     ruvia::task<ruvia::http_response> write(ruvia::buffered_context& c) {
-        ruvia::session(c).set_raw_payload(co_await c.read_body_text_view());
+        auto& s = ruvia::session(c);
+        s.set_raw_payload(co_await c.read_body_text_view());
+        EXPECT_TRUE(ruvia::session_cookie_policy::is_valid_id(s.id()));
         co_return c.text("written");
     }
     ruvia::task<ruvia::http_response> promote(ruvia::buffered_context& c) {
@@ -213,7 +225,7 @@ TEST(Ruvia, csrf_rejects_repeated_token_cookie_or_header) {
         app.use<forward_csrf>(&csrf).use<csrf_accepted>();
         return app.dispatch(req);
     };
-    ruvia::csrf_middleware csrf;
+    ruvia::csrf_middleware csrf({.secret_ = ruvia::csrf_config::generate_secret()});
     const auto issued = dispatch(csrf, ruvia::test_request::get("/"));
     const auto tok = set_cookie_val(issued, "XSRF-TOKEN");
     ASSERT_TRUE(issued.status() == ruvia::http_status::ok && tok && !tok->empty());
@@ -228,7 +240,7 @@ TEST(Ruvia, session_middleware_lifecycle_csrf_buffered_conflict_and_factory) {
     auto store = std::make_shared<memory_session_store>();
     const ruvia::session_config cfg{.cookie_name_ = "mem_sid", .ttl_ = std::chrono::seconds(600), .secret_ = "0123456789abcdef0123456789abcdef"};
     ruvia::test_app app;
-    app.controllers<memory_session_controller>().bind_worker_state(store).use<ruvia::session_middleware>(store, cfg).use<ruvia::csrf_middleware>();
+    app.controllers<memory_session_controller>().bind_worker_state(store).use(ruvia::session_middleware(store, cfg)).use(ruvia::csrf_middleware({.secret_ = ruvia::csrf_config::generate_secret()}));
 
     // Initial GET + CSRF rejection + signed session creation + read + tampered cookie bypasses store.
     const auto init = app.dispatch(ruvia::test_request::get("/mem-session/read"));
@@ -259,17 +271,17 @@ TEST(Ruvia, session_middleware_lifecycle_csrf_buffered_conflict_and_factory) {
     const auto rt = app.dispatch(ruvia::test_request::get("/mem-session/read").cookie("mem_sid", tampered));
     EXPECT_TRUE(rt.body() == "empty" && store->load_count_ == loads0);
 
-    // Auto-rotate on write, explicit regenerate, 409 conflict on stale rotate, clear/expire.
+    // In-place update on write (preserves session ID across concurrent requests), explicit regenerate rotates, 409 conflict on stale rotate, clear/expire.
     const auto ck2 = set_cookie_val(authed("/mem-session/write", *ck1, "alice-admin"), "mem_sid");
-    ASSERT_TRUE(ck2 && *ck2 != *ck1 && store->rotate_count_ == 1U);
-    const auto stale_r1 = app.dispatch(ruvia::test_request::get("/mem-session/read").cookie("mem_sid", *ck1));
-    const auto r2 = app.dispatch(ruvia::test_request::get("/mem-session/read").cookie("mem_sid", *ck2));
-    EXPECT_TRUE(stale_r1.body() == "empty" && r2.body() == "alice-admin");
+    ASSERT_TRUE(ck2 && *ck2 == *ck1 && store->update_count_ == 1U && store->rotate_count_ == 0U);
+    const auto r2 = app.dispatch(ruvia::test_request::get("/mem-session/read").cookie("mem_sid", *ck1));
+    EXPECT_EQ(r2.body(), "alice-admin");
 
     const auto ck3 = set_cookie_val(authed("/mem-session/rotate", *ck2), "mem_sid");
-    ASSERT_TRUE(ck3 && *ck3 != *ck2 && store->rotate_count_ == 2U);
+    ASSERT_TRUE(ck3 && *ck3 != *ck2 && store->rotate_count_ == 1U);
+    const auto stale_r1 = app.dispatch(ruvia::test_request::get("/mem-session/read").cookie("mem_sid", *ck1));
     const auto r3 = app.dispatch(ruvia::test_request::get("/mem-session/read").cookie("mem_sid", *ck3));
-    EXPECT_EQ(r3.body(), "alice-admin");
+    EXPECT_TRUE(stale_r1.body() == "empty" && r3.body() == "alice-admin");
 
     const auto conflict = authed("/mem-session/stale", *ck3);
     EXPECT_TRUE(conflict.status() == ruvia::http_status::conflict && !set_cookie_val(conflict, "mem_sid"));
@@ -370,28 +382,31 @@ TEST(Ruvia, session_dictionary_semantics_and_startup_config_validation) {
             std::string val = "key and a transferred value longer than inline storage";
             const auto key = std::string_view(val).substr(0, 3);
             s.set(key, std::move(val));
+            EXPECT_TRUE(ruvia::session_cookie_policy::is_valid_id(s.id()) && s.id() != id);
+            const std::string after_clear_id(s.id());
             s.regenerate();
-            EXPECT_EQ(s.id(), id);
+            EXPECT_TRUE(ruvia::session_cookie_policy::is_valid_id(s.id()) && s.id() != id && s.id() != after_clear_id);
             c.respond(c.text("edited"));
             co_return;
         };
         const auto resp = with_loaded_session(store, id, edit);
         const auto rot = set_cookie_val(resp, "sid");
-        ASSERT_TRUE(resp.body() == "edited" && rot);
+        ASSERT_TRUE(resp.body() == "edited" && rot && *rot != id);
         EXPECT_TRUE(!store->entries_.contains(id) && store->rotate_count_ == 1U && store->entries_.at(*rot) == R"({"key":"key and a transferred value longer than inline storage"})");
     }
     {
         const auto store = std::make_shared<memory_session_store>();
         const auto id = ruvia::session_cookie_policy::generate_id();
         store->entries_.emplace(id, R"({"user":"alice"})");
-        auto rw = [](ruvia::context& c) -> ruvia::task<void> {
+        auto rw = [&id](ruvia::context& c) -> ruvia::task<void> {
             auto& s = ruvia::session(c);
             s.set("user", s.get("user").value());
+            EXPECT_EQ(s.id(), id);
             c.respond(c.text("ok"));
             co_return;
         };
-        const auto rot = set_cookie_val(with_loaded_session(store, id, rw), "sid");
-        ASSERT_TRUE(rot && !store->entries_.contains(id) && store->entries_.at(*rot) == R"({"user":"alice"})");
+        const auto refreshed = set_cookie_val(with_loaded_session(store, id, rw), "sid");
+        ASSERT_TRUE(refreshed && *refreshed == id && store->update_count_ == 1U && store->entries_.at(id) == R"({"user":"alice"})");
     }
     {
         const auto store = std::make_shared<memory_session_store>();

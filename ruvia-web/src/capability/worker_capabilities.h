@@ -131,8 +131,6 @@ public:
     void set_host_extensions(std::span<const worker_capability_slot> slots) noexcept;
     [[nodiscard]] std::span<const worker_capability_slot> host_extensions() const noexcept;
 
-    void bind_http_client(const worker_ref& worker, std::string_view alias, const http_client& client);
-
     void bind_extension(const void* kind_key, const worker_ref& router_worker, const worker_ref& client_worker, std::string_view alias, const void* client);
     [[nodiscard]] const void* find_extension(const void* kind_key, std::string_view alias) const noexcept;
 

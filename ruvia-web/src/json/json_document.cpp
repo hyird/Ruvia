@@ -145,6 +145,7 @@ model_parse_options json_parse_budget::effective_options() const noexcept {
         .max_scanned_tokens_ = scanned_tokens_,
         .reject_unknown_fields_ = reject_unknown_fields_,
         .reject_duplicate_keys_ = reject_duplicate_keys_,
+        .coerce_scalars_ = coerce_scalars_,
     };
 }
 

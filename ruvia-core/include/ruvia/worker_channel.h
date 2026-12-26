@@ -486,7 +486,8 @@ public:
     }
 
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND {
-        return state_->worker();
+        static const worker_ref empty;
+        return state_ ? state_->worker() : empty;
     }
     const worker_ref& worker() const&& = delete;
 
@@ -620,9 +621,17 @@ public:
     }
     const worker_ref& worker() const&& = delete;
 
+    [[nodiscard]] bool closed() const noexcept {
+        return channel_.closed();
+    }
+
     bool notify() const noexcept {
         const auto status = channel_.try_send(std::monostate{});
         return status == channel_send_status::sent || status == channel_send_status::full;
+    }
+
+    [[nodiscard]] bool try_wait() const {
+        return channel_.try_receive().has_value();
     }
 
     [[nodiscard]] task<wait_status> wait(operation_options options = {}) & {
@@ -864,9 +873,24 @@ public:
     }
 
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND {
-        return state_->worker();
+        static const worker_ref empty;
+        return state_ ? state_->worker() : empty;
     }
     const worker_ref& worker() const&& = delete;
+
+    [[nodiscard]] bool valid() const noexcept {
+        return state_ != nullptr;
+    }
+
+    [[nodiscard]] bool closed() const noexcept {
+        return !state_ || state_->expired();
+    }
+
+    void close() noexcept {
+        if (auto state = std::exchange(state_, nullptr)) {
+            state->finish(wait_status::closed);
+        }
+    }
 
     [[nodiscard]] task<wait_result<t_type>> receive(operation_options options = {}) && {
         if (!state_) {

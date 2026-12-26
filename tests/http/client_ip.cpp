@@ -33,6 +33,27 @@ TEST(RuviaHttpPublicApi, trusted_proxy_client_ip_extractor) {
     expect_resolved("192.0.2.1", xff, false, ruvia::ip_address_family::ipv4, "192.0.2.1");
     expect_resolved("::ffff:127.0.0.1", xff, true, ruvia::ip_address_family::ipv4, "203.0.113.9");
     expect_resolved("127.0.0.1", fwd, true, ruvia::ip_address_family::ipv6, "2001:db8:2::42");
+
+    // X-Forwarded-Proto: single edge value resists client-injected XFF downgrade; multi-hop right-aligns; single_ip extracts proto.
+    config.trust_x_forwarded_proto_ = true;
+    const ruvia::http_client_ip_extractor proto_extractor(config);
+    const std::array<ruvia::http_header_view, 2> spoofed_xff{{{"X-Forwarded-For", "1.1.1.1, 203.0.113.9"}, {"X-Forwarded-Proto", "https"}}};
+    const auto single_proto = proto_extractor.resolve("127.0.0.1", spoofed_xff);
+    ASSERT_TRUE(single_proto.has_value());
+    EXPECT_EQ(single_proto->address().to_string(), "203.0.113.9");
+    EXPECT_EQ(single_proto->scheme(), ruvia::http_scheme::https);
+
+    const std::array<ruvia::http_header_view, 2> multi_hop{{{"X-Forwarded-For", "1.1.1.1, 203.0.113.9, 10.1.2.3"}, {"X-Forwarded-Proto", "http, https, http"}}};
+    const auto right_aligned = proto_extractor.resolve("127.0.0.1", multi_hop);
+    ASSERT_TRUE(right_aligned.has_value());
+    EXPECT_EQ(right_aligned->address().to_string(), "203.0.113.9");
+    EXPECT_EQ(right_aligned->scheme(), ruvia::http_scheme::https);
+
+    const std::array<ruvia::http_header_view, 2> real_ip_proto{{{"X-Real-IP", "203.0.113.9"}, {"X-Forwarded-Proto", "https"}}};
+    const auto single_ip_res = proto_extractor.resolve("127.0.0.1", real_ip_proto);
+    ASSERT_TRUE(single_ip_res.has_value());
+    EXPECT_EQ(single_ip_res->address().to_string(), "203.0.113.9");
+    EXPECT_EQ(single_ip_res->scheme(), ruvia::http_scheme::https);
 }
 
 TEST(Ruvia, client_ip_extractor_rejects_invalid_kind_and_malformed_forwarded_nodes) {

@@ -141,14 +141,19 @@ template <typename signature_type, typename fn_type, typename plain_signature = 
 inline constexpr bool is_move_only_function_target_v = false;
 
 template <typename signature_type, typename fn_type, typename result_type, typename... args_type>
-inline constexpr bool is_move_only_function_target_v<signature_type, fn_type, result_type(args_type...)> =
-    std::constructible_from<std::decay_t<fn_type>, fn_type&&> &&
-    move_only_function_invocable<
-        result_type,
-        std::decay_t<fn_type>,
-        function_signature<signature_type>::is_const,
-        function_signature<signature_type>::is_noexcept,
-        args_type...>;
+inline constexpr bool is_move_only_function_target_v<signature_type, fn_type, result_type(args_type...)> = []() consteval {
+    using decayed_type = std::decay_t<fn_type>;
+    if constexpr (move_only_function_invocable<
+                      result_type,
+                      decayed_type,
+                      function_signature<signature_type>::is_const,
+                      function_signature<signature_type>::is_noexcept,
+                      args_type...>) {
+        return std::constructible_from<decayed_type, fn_type&&>;
+    } else {
+        return false;
+    }
+}();
 
 template <typename signature_type, typename fn_type>
 inline constexpr bool move_only_function_borrow_safe_input =

@@ -711,6 +711,14 @@ tl::expected<std::string, jwt_error> sign_jwt_with_custom_members(std::string_vi
     if ((options.expires_in_.has_value() && options.expires_in_->count() < 0) || (options.not_before_delay_.has_value() && options.not_before_delay_->count() < 0)) {
         return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT signing time offsets must not be negative"));
     }
+    if (!options.audience_.empty() && !options.audiences_.empty()) {
+        return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT signing accepts either audience_ or audiences_, not both"));
+    }
+    for (const auto& aud : options.audiences_) {
+        if (aud.empty()) {
+            return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT audience entry must not be empty"));
+        }
+    }
     if (!options.key_id_.empty() && !::ruvia::is_valid_utf8(options.key_id_.view())) {
         return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT key_id must be well-formed UTF-8"));
     }
@@ -747,6 +755,9 @@ tl::expected<std::string, jwt_error> sign_jwt_with_custom_members(std::string_vi
     const auto now = std::chrono::system_clock::now();
 
     std::size_t payload_reserve = 64U + options.issuer_.size() + options.subject_.size() + options.audience_.size() + options.id_.size() + (options.expires_in_.has_value() ? 20U : 0U) + (options.not_before_delay_.has_value() ? 20U : 0U) + custom_members.size();
+    for (const auto& aud : options.audiences_) {
+        payload_reserve += aud.size() + 4U;
+    }
     for (const auto& claim : options.claims_) {
         payload_reserve += claim.name_.size() + claim.value_.size() + 8U;
     }
@@ -761,6 +772,20 @@ tl::expected<std::string, jwt_error> sign_jwt_with_custom_members(std::string_vi
     }
     if (!options.audience_.empty()) {
         jwt_append_json_member(payload, first, "aud", options.audience_);
+    } else if (!options.audiences_.empty()) {
+        if (!first) {
+            payload.push_back(',');
+        }
+        first = false;
+        append_json_string(payload, "aud");
+        payload.append(":[");
+        for (std::size_t i = 0; i < options.audiences_.size(); ++i) {
+            if (i != 0) {
+                payload.push_back(',');
+            }
+            append_json_string(payload, options.audiences_[i].view());
+        }
+        payload.push_back(']');
     }
     if (!options.id_.empty()) {
         jwt_append_json_member(payload, first, "jti", options.id_);
@@ -935,6 +960,14 @@ constexpr std::size_t fixed_p1363_or_ed25519_signature_bytes = 64;
     if (options.leeway_.count() < 0) {
         return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT verification leeway must not be negative"));
     }
+    if (!options.audience_.empty() && !options.audiences_.empty()) {
+        return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT verification accepts either audience_ or audiences_, not both"));
+    }
+    for (const auto& aud : options.audiences_) {
+        if (aud.empty()) {
+            return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT verification audience entry must not be empty"));
+        }
+    }
     if (options.expiration_claim_ != jwt_expiration_claim_policy::require && options.expiration_claim_ != jwt_expiration_claim_policy::allow_missing) {
         return tl::unexpected(jwt_error(jwt_error_code::invalid_options, "JWT expiration claim policy is invalid"));
     }
@@ -1060,7 +1093,14 @@ constexpr std::size_t fixed_p1363_or_ed25519_signature_bytes = 64;
     if (!options.subject_.empty() && payload_value->subject() != options.subject_.view()) {
         return tl::unexpected(jwt_error(jwt_error_code::claim_mismatch, "JWT subject mismatch"));
     }
-    if (options.audience_.empty() ? !payload_value->audiences().empty() : !payload_value->has_audience(options.audience_.view())) {
+    const bool audience_matched = !options.audience_.empty()
+        ? payload_value->has_audience(options.audience_.view())
+        : (!options.audiences_.empty()
+                  ? std::ranges::any_of(options.audiences_.view(), [&](borrowed_text expected) noexcept {
+        return payload_value->has_audience(expected.view());
+    })
+                  : payload_value->audiences().empty());
+    if (!audience_matched) {
         return tl::unexpected(jwt_error(jwt_error_code::claim_mismatch, "JWT audience mismatch"));
     }
 
@@ -1196,7 +1236,11 @@ struct jwt_auth_state final {
                 keys.push_back(jwt_verification_key::asymmetric(pub.algorithm_, pub.public_key_pem_, pub.key_id_));
             }
         }
-        options_ = {.issuer_ = config_.issuer_, .subject_ = config_.subject_, .audience_ = config_.audience_, .leeway_ = config_.leeway_, .expiration_claim_ = config_.expiration_claim_, .max_token_bytes_ = config_.max_token_bytes_};
+        audiences_.reserve(config_.audiences_.size());
+        for (const auto& aud : config_.audiences_) {
+            audiences_.emplace_back(aud);
+        }
+        options_ = {.issuer_ = config_.issuer_, .subject_ = config_.subject_, .audience_ = config_.audience_, .audiences_ = audiences_, .leeway_ = config_.leeway_, .expiration_claim_ = config_.expiration_claim_, .max_token_bytes_ = config_.max_token_bytes_};
         auto inputs = options_;
         if (keys.size() == 1 && keys.front().key_id().empty()) {
             inputs.key_ = std::visit([](const auto& key) {
@@ -1239,6 +1283,7 @@ struct jwt_auth_state final {
     }
 
     jwt_auth_config config_;
+    std::vector<borrowed_text> audiences_;
     std::string challenge_;
     jwt_verify_options options_;
     jwt_verification_plan plan_;
@@ -1259,7 +1304,7 @@ verified_jwt verify_jwt_request(const jwt_auth_state& state, const context& c) {
 }
 
 task<void> reject_jwt_request(const jwt_auth_state& state, context& c, const jwt_error& error) {
-    if (error == jwt_error_code::invalid_key || error == jwt_error_code::invalid_options || error == jwt_error_code::crypto_failure) {
+    if (error.is_local_error()) {
         throw std::runtime_error("JWT verification failed locally");
     }
     const std::array<http_header_view, 1> headers{http_header_view{"WWW-Authenticate", state.challenge_}};

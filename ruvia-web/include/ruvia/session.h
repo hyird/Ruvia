@@ -54,8 +54,9 @@ public:
     request_session(request_session&&) = delete;
     request_session& operator=(request_session&&) = delete;
 
-    // Active loaded session ID (48 lowercase hex chars), or empty when no
-    // persistent session exists yet or after clear().
+    // Active session ID (48 lowercase hex chars) -- either the loaded session
+    // ID, or the newly minted ID after a write on a new session or regenerate()
+    // -- or empty when no session exists yet or after clear().
     [[nodiscard]] std::string_view id() const& noexcept RUVIA_LIFETIMEBOUND;
     std::string_view id() const&& = delete;
 
@@ -78,8 +79,9 @@ public:
     std::string_view payload() const&& = delete;
     [[nodiscard]] bool empty() const noexcept;
 
-    // Every non-empty write replaces an existing session identity at commit.
-    // Repeated writes in one request publish one new ID; reads keep the ID.
+    // Non-empty writes update an existing loaded session in place (preserving
+    // its ID across concurrent requests) or mint one new ID for an anonymous
+    // session; call regenerate() to rotate the ID on privilege transitions.
     void set_raw_payload(std::string_view payload);
     void set_raw_payload(byte_view payload);
     template <std::same_as<std::string> string_type>
@@ -205,6 +207,11 @@ public:
     // false on ID collision.
     [[nodiscard]] virtual task<bool> save(std::string session_id, std::string payload, std::chrono::seconds ttl, operation_options options = {}) = 0;
 
+    // Updates an existing `session_id` in place with `payload` and refreshed
+    // positive `ttl` without changing its identity. Returns false if
+    // `session_id` already expired or was revoked.
+    [[nodiscard]] virtual task<bool> update(std::string session_id, std::string payload, std::chrono::seconds ttl, operation_options options = {}) = 0;
+
     // Atomically replaces an existing `old_session_id` with `new_session_id`
     // carrying `payload` and positive `ttl`. Returns false if `old_session_id`
     // already expired or was revoked, or if `new_session_id` already exists.
@@ -223,32 +230,31 @@ protected:
 using session_store_factory = move_only_function<std::shared_ptr<session_store>() const>;
 using session_store_resolver = move_only_function<session_store&(context&)>;
 
-// Executes one server-side session exchange around `next`: verifies the
-// incoming cookie via `policy`, loads recognized sessions from `resolve_store`
-// (owned synchronously before suspension and invoked lazily at most once per
-// request), and persists mutations or deletions before the response head commits.
-[[nodiscard]] task<void> run_session(const session_cookie_policy& policy RUVIA_LIFETIMEBOUND, session_store_resolver resolve_store, context& c RUVIA_LIFETIMEBOUND, next& next RUVIA_LIFETIMEBOUND);
-task<void> run_session(const session_cookie_policy&&, session_store_resolver, context&, next&) = delete;
-[[nodiscard]] task<void> run_session(const session_cookie_policy& policy RUVIA_LIFETIMEBOUND, session_store& store RUVIA_LIFETIMEBOUND, context& c RUVIA_LIFETIMEBOUND, next& next RUVIA_LIFETIMEBOUND);
-task<void> run_session(const session_cookie_policy&&, session_store&, context&, next&) = delete;
+// Executes one server-side session exchange around `next`: owns `policy` and
+// `resolve_store` synchronously before returning its cold task, verifies the
+// incoming cookie, loads recognized sessions lazily at most once per request,
+// and persists mutations or deletions before the response head commits.
+[[nodiscard]] task<void> run_session(session_cookie_policy policy, session_store_resolver resolve_store, context& c RUVIA_LIFETIMEBOUND, next& next RUVIA_LIFETIMEBOUND);
+[[nodiscard]] task<void> run_session(session_cookie_policy policy, session_store& store RUVIA_LIFETIMEBOUND, context& c RUVIA_LIFETIMEBOUND, next& next RUVIA_LIFETIMEBOUND);
 
 // Server-side session middleware backed by a caller-supplied session_store or
 // worker-local factory. Reads the configured cookie only when its ID is
 // exactly 48 lowercase hexadecimal characters; other IDs are treated as absent.
-// Before the response head is sent, persists changes with the configured TTL or
-// deletes the session. A new or mutated session mints a random ID in an
-// HttpOnly cookie.
+// Before the response head is sent, persists changes in place with the
+// configured TTL (or rotates the ID when regenerate() was called) or deletes
+// a cleared session. Copy-constructible so value registration across workers
+// or route groups shares immutable policy and store handle cleanly.
 class session_middleware final {
 public:
     explicit session_middleware(std::shared_ptr<session_store> store, const session_config& config = {});
     explicit session_middleware(const session_store_factory& store_factory, const session_config& config = {});
 
-    session_middleware(const session_middleware&) = delete;
+    session_middleware(const session_middleware&) = default;
+    session_middleware(session_middleware&&) noexcept = default;
     session_middleware& operator=(const session_middleware&) = delete;
-    session_middleware(session_middleware&&) = delete;
     session_middleware& operator=(session_middleware&&) = delete;
 
-    [[nodiscard]] task<void> invoke(context& c, next& next);
+    [[nodiscard]] task<void> invoke(context& c, next& next) const;
 
 private:
     session_cookie_policy cookie_policy_;

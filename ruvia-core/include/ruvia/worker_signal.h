@@ -3,6 +3,7 @@
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 
 #include "ruvia/lifetimebound.h"
 #include "ruvia/task.h"
@@ -65,8 +66,9 @@ public:
     wait_operation wait() && = delete;
 
     // Coroutine adapter for wait(), suitable for task_group, when_all or as_awaitable.
+    // Reserves this signal and validates worker affinity synchronously at the call.
     [[nodiscard]] task<void> wait_task() & RUVIA_LIFETIMEBOUND {
-        co_await wait();
+        return await_operation(wait());
     }
     task<void> wait_task() && = delete;
 
@@ -83,6 +85,9 @@ public:
     void notify() && = delete;
 
 private:
+    [[nodiscard]] static task<void> await_operation(wait_operation operation) {
+        co_await std::move(operation);
+    }
     [[nodiscard]] static const worker_ref& require_worker(const worker_ref& worker_value);
     void require_current_worker() const;
     void resume_scheduled(wait_operation* waiter, std::coroutine_handle<> continuation);

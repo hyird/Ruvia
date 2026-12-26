@@ -199,6 +199,9 @@ struct noop_session_store final : ruvia::session_store {
     ruvia::task<bool> save(std::string, std::string, std::chrono::seconds, ruvia::operation_options) override {
         co_return true;
     }
+    ruvia::task<bool> update(std::string, std::string, std::chrono::seconds, ruvia::operation_options) override {
+        co_return true;
+    }
     ruvia::task<bool> rotate(std::string, std::string, std::string, std::chrono::seconds, ruvia::operation_options) override {
         co_return true;
     }
@@ -496,7 +499,7 @@ template <typename mw>
 concept can_scope_type = requires(ruvia::test_app& app) { app.use_at<mw>({.prefix_ = "/t"}); };
 template <typename mw>
 concept can_scope_value = requires(ruvia::test_app& app, mw v) { app.use_at({.prefix_ = "/t"}, v); };
-static_assert(!can_scope_type<always_mw> && !can_scope_value<always_mw> && !can_scope_type<ruvia::json_body<testing_facade_echo>> && !can_scope_value<ruvia::json_body<testing_facade_echo>>);
+static_assert(can_scope_type<always_mw> && can_scope_value<always_mw> && !can_scope_type<ruvia::json_body<testing_facade_echo>> && !can_scope_value<ruvia::json_body<testing_facade_echo>>);
 
 TEST(Ruvia, testing_facade_routing_params_head_reverse_urls_captures_and_typed_inputs) {
     const auto all_before = all_path_evals, on_before = on_path_evals;
@@ -510,6 +513,9 @@ TEST(Ruvia, testing_facade_routing_params_head_reverse_urls_captures_and_typed_i
     EXPECT_TRUE(body_of(app, ruvia::test_request::get("/t/greet?name=ada").cookie("sid", "s-1")) == "ada/s-1" && body_of(app, ruvia::test_request::get("http://example.test/t/hello").set_header("Host", "stale.example")) == "hello" && app.dispatch(ruvia::test_request::options("http://example.test").set_header("Host", "stale.example")).status() == ruvia::http_status::no_content && body_of(app, ruvia::test_request::method("PROPFIND", "/t/files")) == "PROPFIND" && body_of(app, ruvia::test_request::method("PURGE", "/t/files")) == "PURGE" && body_of(app, ruvia::test_request::get("/t/whoami").set_header("X-User", "ada")) == "ada/2" && body_of(app, ruvia::test_request::get("/t/whoami-unbound").set_header("X-User", "ada")) == "unbound");
 
     const auto rep = app.dispatch(ruvia::test_request::get("/t/report"));
+    const auto rep_parsed = rep.json<testing_facade_report>();
+    ASSERT_TRUE(rep.ok() && rep_parsed.has_value());
+    EXPECT_TRUE(rep_parsed->get<"path">().view() == "/t/report" && rep_parsed->get<"count">() == 2U);
     const auto head = app.dispatch(ruvia::test_request::head("/t/head/42"));
     EXPECT_TRUE(rep.body() == R"({"path":"/t/report","count":2,"tags":["a\"quoted","b"]})" && rep.header("Content-Type") == "application/json");
     EXPECT_TRUE(head.status() == ruvia::http_status::ok && head.body().empty() && head.header("X-Handler-Method") == "HEAD" && head.header("X-Middleware-Method") == "HEAD" && head.header("X-Route-Param") == "42" && head.header("X-Test-Stamp") == "on");

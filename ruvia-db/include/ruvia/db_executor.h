@@ -184,6 +184,15 @@ class db_cached_executor final {
 public:
     db_cached_executor(const db_cached_executor&) noexcept = default;
     db_cached_executor& operator=(const db_cached_executor&) = delete;
+    [[nodiscard]] db_cached_executor with_options(operation_options options) const;
+    [[nodiscard]] db_cached_executor with_statement_policy(db_statement_policy policy) const;
+    [[nodiscard]] db_statement_policy statement_policy() const noexcept {
+        return executor_.statement_policy();
+    }
+    [[nodiscard]] const worker_ref& worker() const& RUVIA_LIFETIMEBOUND {
+        return executor_.worker();
+    }
+    const worker_ref& worker() const&& = delete;
     [[nodiscard]] task<db_rows> query(const db_query& query) const;
     [[nodiscard]] task<std::pair<db_rows, std::uint64_t>> query_and_count(const db_query& query, const db_query& count) const;
     template <typename entity_type>
@@ -193,6 +202,7 @@ private:
     friend class db_executor;
     friend class db_statement_runner;
     db_cached_executor(const db_executor& executor, db_cache_options options);
+    db_cached_executor(db_executor executor, std::shared_ptr<const detail::db_cache_policy> policy) noexcept;
     db_executor executor_;
     std::shared_ptr<const detail::db_cache_policy> policy_;
 };

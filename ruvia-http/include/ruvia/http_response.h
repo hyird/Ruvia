@@ -46,6 +46,8 @@ public:
     [[nodiscard]] http_response_headers take_headers() && noexcept;
     [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const& noexcept RUVIA_LIFETIMEBOUND;
     [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const&& = delete;
+    [[nodiscard]] http_unique_field_lookup unique_header(std::string_view name) const& noexcept RUVIA_LIFETIMEBOUND;
+    http_unique_field_lookup unique_header(std::string_view name) const&& = delete;
     // A generic http_response is always final (200..599). Interim 1xx progress
     // messages use http_interim_response_head; 101 uses a dedicated protocol driver.
     void status(http_status_code status_code);
@@ -57,6 +59,7 @@ public:
     // The resulting field is owned by this response; refresh views after mutation.
     void allow_methods(std::uint32_t method_mask, argument_list<std::string_view> extension_methods = {});
     void remove_header(std::string_view key);
+    void clear_headers() noexcept;
     void set_cookie(const set_cookie_plan& plan);
     // Copy the source's application headers with RFC-aware append and cookie semantics.
     // Assignment preserves the destination Content-Type.
@@ -80,6 +83,12 @@ public:
     // Borrow the shared owner when present. Copy *shared_body() to retain it.
     [[nodiscard]] const shared_bytes* shared_body() const& noexcept RUVIA_LIFETIMEBOUND;
     const shared_bytes* shared_body() const&& = delete;
+    [[nodiscard]] bool has_body() const noexcept {
+        return body_.has_representation();
+    }
+    [[nodiscard]] std::uint64_t body_size() const noexcept {
+        return body_.size();
+    }
     [[nodiscard]] std::optional<http_response_file_view> file_body() const& noexcept RUVIA_LIFETIMEBOUND;
     [[nodiscard]] std::optional<http_response_file_view> file_body() const&& = delete;
     [[nodiscard]] bool has_multipart_file_body() const noexcept;
@@ -104,30 +113,13 @@ public:
     [[nodiscard]] std::size_t body_segment_count() const noexcept;
     [[nodiscard]] http_response_body_segment_view body_segment(std::size_t index) const& RUVIA_LIFETIMEBOUND;
     http_response_body_segment_view body_segment(std::size_t index) const&& = delete;
-    void body(std::string_view value);
-    template <typename bytes_type>
-        requires(!std::same_as<std::remove_cvref_t<bytes_type>, outbound_bytes> &&
-            !std::convertible_to<bytes_type&&, std::string_view> &&
-            std::convertible_to<bytes_type&&, byte_view>)
-    void body(bytes_type&& value) {
-        body(as_chars(byte_view(std::forward<bytes_type>(value))));
-    }
-    template <std::same_as<std::string> string_type>
-    void body(string_type&& value) noexcept {
-        body_.set_owned(std::move(value));
-    }
-    template <std::same_as<outbound_bytes> payload_type>
-    void body(payload_type&& value) noexcept {
+    void body(outbound_bytes value) noexcept {
         body_.set_owned(std::move(value));
     }
     // Transfer a complete fixed-length sequence without flattening it.
     template <std::same_as<response_body_sequence> sequence_type>
     void body(sequence_type&& value) noexcept {
         body_.replace(std::move(value));
-    }
-    // Keep immutable cache bytes alive without marking a file representation.
-    void body(shared_bytes value) noexcept {
-        body_.set_owned(std::move(value));
     }
     // References static-storage bytes without copying.
     void static_body(static_text value) noexcept;

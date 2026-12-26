@@ -126,6 +126,18 @@ db_cached_executor::db_cached_executor(const db_executor& executor, db_cache_opt
     executor_(executor),
     policy_(std::make_shared<const detail::db_cache_policy>(options)) {}
 
+db_cached_executor::db_cached_executor(db_executor executor, std::shared_ptr<const detail::db_cache_policy> policy) noexcept :
+    executor_(std::move(executor)),
+    policy_(std::move(policy)) {}
+
+db_cached_executor db_cached_executor::with_options(operation_options options) const {
+    return db_cached_executor(executor_.with_options(std::move(options)), policy_);
+}
+
+db_cached_executor db_cached_executor::with_statement_policy(db_statement_policy policy) const {
+    return db_cached_executor(executor_.with_statement_policy(policy), policy_);
+}
+
 task<db_rows> db_cached_executor::query(const db_query& query) const {
     return db_command_set<db_executor>::query_compiled(executor_, query, policy_.get()).attach();
 }

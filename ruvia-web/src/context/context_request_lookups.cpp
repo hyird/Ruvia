@@ -689,6 +689,15 @@ std::string_view context_request::authority() const noexcept {
     return storage_->request_.authority();
 }
 
+std::string_view context_request::host() const noexcept {
+    const auto auth = storage_->request_.authority();
+    if (!auth.empty()) {
+        return auth;
+    }
+    const auto host_header = storage_->request_.unique_header("Host");
+    return host_header.status_ == unique_lookup_status::found ? host_header.value_ : std::string_view{};
+}
+
 std::string_view context_request::target() const noexcept {
     return storage_->request_.target();
 }

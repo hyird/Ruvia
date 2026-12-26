@@ -282,6 +282,7 @@ void http_response_headers::clear() noexcept {
         heap_.clear();
     }
     size_ = 0;
+    known_header_bits_ = 0;
 }
 
 void http_response_headers::move_from(http_response_headers&& other) noexcept {
@@ -582,6 +583,28 @@ std::optional<std::string_view> http_response_headers::header(std::string_view n
         return data()[*index].value();
     }
     return std::nullopt;
+}
+
+unique_lookup<std::string_view> http_response_headers::unique_header(std::string_view name) const& noexcept {
+    unique_lookup<std::string_view> result;
+    const auto known_bit = detail::classify_http_field_name(name).response_bit_;
+    const auto first = find_header_index(name, known_bit);
+    if (!first.has_value()) {
+        return result;
+    }
+    const auto* const items = data();
+    const auto& first_item = items[*first];
+    result.add_occurrence(first_item.value());
+    if (!first_item.append_) {
+        return result;
+    }
+    for (std::size_t index = *first + 1, count = size(); index < count; ++index) {
+        if (detail::response_header_matches(items[index], name, known_bit)) {
+            result.add_occurrence(items[index].value());
+            break;
+        }
+    }
+    return result;
 }
 
 void http_response_headers::rebuild_known_header_index() noexcept {

@@ -269,7 +269,7 @@ public:
         return domain_;
     }
 
-    [[nodiscard]] constexpr std::optional<std::time_t> expires() const noexcept {
+    [[nodiscard]] constexpr std::optional<std::chrono::system_clock::time_point> expires() const noexcept {
         return expires_;
     }
 
@@ -280,6 +280,14 @@ public:
     [[nodiscard]] constexpr bool has(http_set_cookie_attribute attribute) const noexcept {
         const auto mask = static_cast<std::uint8_t>(attribute);
         return mask != 0U && (mask & (mask - 1U)) == 0U && (attributes_ & mask) != 0U;
+    }
+
+    [[nodiscard]] constexpr bool secure() const noexcept {
+        return has(http_set_cookie_attribute::secure);
+    }
+
+    [[nodiscard]] constexpr bool partitioned() const noexcept {
+        return has(http_set_cookie_attribute::partitioned);
     }
 
     [[nodiscard]] constexpr bool http_only() const noexcept {
@@ -309,7 +317,7 @@ private:
     std::string_view value_;
     std::string_view path_;
     std::string_view domain_;
-    std::optional<std::time_t> expires_;
+    std::optional<std::chrono::system_clock::time_point> expires_;
     std::optional<std::int64_t> max_age_seconds_;
     std::optional<cookie_same_site> same_site_{};
     std::uint8_t attributes_{0};

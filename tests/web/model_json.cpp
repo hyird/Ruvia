@@ -39,7 +39,7 @@ public:
 
 private:
     ruvia::http_response annotate(ruvia::buffered_context& context, const ruvia::json_object& body) {
-        auto result = ruvia::mutable_json::from_json(body);
+        auto result = ruvia::mutable_json(body);
         result.set("accepted", true);
         return context.json(result);
     }
@@ -1325,6 +1325,20 @@ TEST(Ruvia, zero_copy_take_self_aliasing_append_nested_validator_skip_and_single
     }
     const auto arr_holder = ruvia::json_object::parse(R"({"value":[1,2,3],"object":{}})").value();
     EXPECT_TRUE(extracted_owned.get<"object">().get<ruvia::model_string>("k").take_value()->view() == "retained" && !ruvia::from_json<codec_dynamic>(arr_holder, {.max_array_elements_ = 2}).has_value() && ruvia::from_json<codec_dynamic>(arr_holder, {.max_array_elements_ = 3}).has_value());
+
+    // from_json supports model containers/scalars and inherits coerce_scalars_ from the parsed token.
+    const auto coerced_tok = ruvia::json_value::parse(R"([{"id":"7","label":99}])", {.coerce_scalars_ = true}).value();
+    const auto coerced_items = ruvia::from_json<ruvia::model_array<nested_model_item>>(coerced_tok);
+    ASSERT_TRUE(coerced_items.has_value());
+    EXPECT_TRUE(coerced_items->size() == 1U && (*coerced_items)[0].get<"id">() == 7U && (*coerced_items)[0].get<"label">()->view() == "99");
+
+    // mutable_json(model) materializes an editable object directly.
+    nested_model_item item_model;
+    item_model.set<"id">(12).set<"label">("seed");
+    ruvia::mutable_json editable_model(item_model);
+    EXPECT_TRUE(editable_model.is_object() && editable_model.contains("id") && editable_model.erase("label"));
+    editable_model.set("extra", ruvia::model_string("ok"));
+    EXPECT_EQ(editable_model.to_json_string(), R"({"id":12,"extra":"ok"})");
 }
 
 TEST(Ruvia, json_builder_serializes_request_and_response_payloads) {

@@ -437,11 +437,11 @@ TEST(Ruvia, request_lookups_body_status_and_protocol_errors) {
 // --- Target origin planning ---
 
 TEST(Ruvia, target_origin_copies_and_dns_boundaries) {
-    constexpr auto origin = http_target_origin::decoded_dns_name("a.example");
+    constexpr auto origin = http_target_origin::dns_name("a.example");
     constexpr auto constant_copy = origin;
     static_assert(constant_copy.host() == "a.example");
 
-    auto original = http_target_origin::decoded_dns_name("b.example");
+    auto original = http_target_origin::dns_name("b.example");
     auto copy = original;
     original = http_target_origin::misdirected();
     auto assigned = http_target_origin::accepted();

@@ -129,6 +129,30 @@ TEST(NewRedisCapabilities, LivePipelineScriptPreservesSameKeyOrderColdAndWarm) {
             EXPECT_EQ(after_second, "13");
             EXPECT_EQ(removed, 1);
         }
+
+        // Batch collection commands: sadd/srem, lpush/rpush, hdel, zadd/zrem.
+        const auto set_k = test::isolated_name("ruvia:test:batch_set");
+        const auto list_k = test::isolated_name("ruvia:test:batch_list");
+        const auto hash_k = test::isolated_name("ruvia:test:batch_hash");
+        const auto zset_k = test::isolated_name("ruvia:test:batch_zset");
+        EXPECT_EQ(co_await redis.sadd(set_k, "m1", "m2", "m3"), 3);
+        EXPECT_EQ(co_await redis.srem(set_k, "m1", "m3"), 2);
+        EXPECT_EQ(co_await redis.scard(set_k), 1);
+
+        EXPECT_EQ(co_await redis.rpush(list_k, "a", "b"), 2);
+        EXPECT_EQ(co_await redis.lpush(list_k, "z", "y"), 4);
+        EXPECT_EQ(co_await redis.lrange(list_k, 0, -1), (std::vector<std::string>{"y", "z", "a", "b"}));
+
+        EXPECT_EQ(co_await redis.hset(hash_k, "f1", "1", "f2", "2", "f3", "3"), 3);
+        EXPECT_EQ(co_await redis.hdel(hash_k, "f1", "f3"), 2);
+        EXPECT_EQ(co_await redis.hlen(hash_k), 1);
+
+        const std::array<std::pair<double, std::string_view>, 3> zitems{{{1.0, "one"}, {2.0, "two"}, {3.0, "three"}}};
+        EXPECT_EQ(co_await redis.zadd(zset_k, zitems), 3);
+        EXPECT_EQ(co_await redis.zrem(zset_k, "one", "three"), 2);
+        EXPECT_EQ(co_await redis.zcard(zset_k), 1);
+
+        (void)co_await redis.del(set_k, list_k, hash_k, zset_k);
     });
 }
 

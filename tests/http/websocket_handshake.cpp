@@ -116,7 +116,7 @@ public:
     }
     [[nodiscard]] http1_client_response_parser parser() const {
         std::array<char, 2048> buffer{};
-        auto prepared = prepare(http_origin_view::https({.host_ = "example.com"}), "/", buffer);
+        auto prepared = prepare(http_origin_view(ruvia::http_scheme::https, {.host_ = "example.com"}), "/", buffer);
         if (prepared.index() != 0) {
             throw std::runtime_error("expected prepared handshake request");
         }
@@ -154,7 +154,7 @@ struct negotiated_pair final {
 
 void negotiate_deflate(const client_handshake& offer, websocket_server_handshake_options srv_opts, negotiated_pair& out) {
     std::array<char, 2048> buf{};
-    const auto prep = offer.prepare(http_origin_view::https({.host_ = "example.com"}), "/", buf);
+    const auto prep = offer.prepare(http_origin_view(ruvia::http_scheme::https, {.host_ = "example.com"}), "/", buf);
     const auto* req = std::get_if<prepared_http1_client_request>(&prep);
     ASSERT_NE(req, nullptr);
     out.req_wire_.assign(req->head());
@@ -374,7 +374,7 @@ TEST(Ruvia, ws_client_handshake_request_response_and_subprotocol_matrix) {
     const std::array headers{http_header_view{"X-Trace", "one"}, http_header_view{"User-Agent", "RuviaTest/1"}};
     const client_handshake handshake(headers, offered), case_client({}, case_protos), chat_client({}, chat_only), plain;
     std::array<char, 2048> buffer{};
-    const auto prepared = handshake.prepare(http_origin_view::https({.host_ = "example.com"}), "/chat", buffer);
+    const auto prepared = handshake.prepare(http_origin_view(ruvia::http_scheme::https, {.host_ = "example.com"}), "/chat", buffer);
     const auto* prepared_req = std::get_if<prepared_http1_client_request>(&prepared);
     ASSERT_TRUE(prepared_req && prepared_req->head().starts_with("GET /chat HTTP/1.1\r\n"));
     for (const std::string_view line : {"Host: example.com\r\n", "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n", "sec-websocket-version: 13\r\n", "sec-websocket-protocol: Redfish, mqtt\r\n", "User-Agent: RuviaTest/1\r\n", "X-Trace: one\r\n"}) {
@@ -415,7 +415,7 @@ TEST(Ruvia, ws_client_handshake_request_response_and_subprotocol_matrix) {
     expect_reject(chat_client, valid_response("Sec-WebSocket-Protocol: chat\r\nSec-WebSocket-Protocol: chat\r\n"), websocket_client_handshake_error::subprotocol);
 
     constexpr std::array ver_fields{http_header_view{"Connection", "Upgrade"}, http_header_view{"Upgrade", "websocket/13"}};
-    auto ver_prep = prepare_http1_client_request(http_origin_view::https({.host_ = "example.com"}), {.method_ = "GET", .target_ = "/", .headers_ = ver_fields}, buffer);
+    auto ver_prep = prepare_http1_client_request(http_origin_view(ruvia::http_scheme::https, {.host_ = "example.com"}), {.method_ = "GET", .target_ = "/", .headers_ = ver_fields}, buffer);
     ASSERT_TRUE(std::holds_alternative<prepared_http1_client_request>(ver_prep));
     http1_client_response_parser ver_parser(std::get<prepared_http1_client_request>(std::move(ver_prep)).take_exchange_state());
     std::string ver_wire = valid_response();

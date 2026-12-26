@@ -489,8 +489,11 @@ TEST(Ruvia, security_headers_defaults_policies_hsts_stacking_and_copy) {
 }
 
 TEST(Ruvia, csrf_format_config_validation_double_submit_ipv6_and_secret_isolation) {
+    static_assert(!std::is_default_constructible_v<ruvia::csrf_middleware>);
+    const std::string primary_secret = ruvia::csrf_config::generate_secret();
+    const std::string secondary_secret = ruvia::csrf_config::generate_secret();
     // 1. Signed format (1a.<digits>.<32hex>.<43b64url>) & unpredictability.
-    ruvia::csrf_middleware base;
+    ruvia::csrf_middleware base({.secret_ = primary_secret});
     const auto tok1 = issue_csrf(base), tok2 = issue_csrf(base);
     EXPECT_TRUE(tok1 != tok2 && tok1.size() >= 80U && tok1.size() == tok2.size());
     const std::string_view sv(tok1);
@@ -508,20 +511,22 @@ TEST(Ruvia, csrf_format_config_validation_double_submit_ipv6_and_secret_isolatio
         return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
     }));
 
-    // 2. Construction validation: bad cookie/header names, bad origins, and all 20 safelisted/ambient fields.
-    EXPECT_THROW((void)ruvia::csrf_middleware({.cookie_name_ = ""}), std::invalid_argument);
-    EXPECT_THROW((void)ruvia::csrf_middleware({.cookie_name_ = "bad;name"}), std::invalid_argument);
-    EXPECT_THROW((void)ruvia::csrf_middleware({.header_name_ = "Bad Header"}), std::invalid_argument);
+    // 2. Construction validation: missing/short secret, bad cookie/header names, bad origins, and all 20 safelisted/ambient fields.
+    EXPECT_THROW((void)ruvia::csrf_middleware({}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::csrf_middleware({.secret_ = "too-short"}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::csrf_middleware({.cookie_name_ = "", .secret_ = primary_secret}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::csrf_middleware({.cookie_name_ = "bad;name", .secret_ = primary_secret}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::csrf_middleware({.header_name_ = "Bad Header", .secret_ = primary_secret}), std::invalid_argument);
     for (const std::string_view bad_o : {"https://[::not-an-ip]", "https://bad\\host", "https://example.com:0", "https://example.com:", "https://user@example.com", "https://example.com/path"}) {
-        EXPECT_THROW((void)ruvia::csrf_middleware({.trusted_origins_ = {std::string(bad_o)}}), std::invalid_argument) << bad_o;
+        EXPECT_THROW((void)ruvia::csrf_middleware({.secret_ = primary_secret, .trusted_origins_ = {std::string(bad_o)}}), std::invalid_argument) << bad_o;
     }
     for (const std::string_view bad_h : {"Accept", "aCcEpT-LaNgUaGe", "Content-Language", "CONTENT-TYPE", "Range", "Origin", "Host", "Content-Length", "Cookie", "uSeR-aGeNt", "Sec-Fetch-Site", "sEc-Ch-Ua", "Proxy-Authorization", "Access-Control-Request-Headers", "X-Forwarded-For", "Forwarded", "X-Real-IP", "Save-Data", "DPR", "X-Requested-With"}) {
-        EXPECT_THROW((void)ruvia::csrf_middleware({.header_name_ = std::string(bad_h)}), std::invalid_argument) << bad_h;
+        EXPECT_THROW((void)ruvia::csrf_middleware({.header_name_ = std::string(bad_h), .secret_ = primary_secret}), std::invalid_argument) << bad_h;
     }
 
     // 3. Custom fields & owned long names after source destruction.
     for (const std::string_view name : {"X-App-Csrf", "Csrf-Token", "Security-Token"}) {
-        ruvia::csrf_middleware c({.cookie_name_ = "APP-XSRF", .header_name_ = std::string(name)});
+        ruvia::csrf_middleware c({.cookie_name_ = "APP-XSRF", .header_name_ = std::string(name), .secret_ = primary_secret});
         const auto t = issue_csrf(c, "APP-XSRF", name);
         EXPECT_TRUE(run_csrf(c, "APP-XSRF", name, http_known_method::post, true, t, true, t).accepted_);
         EXPECT_EQ(run_csrf(c, "APP-XSRF", name, http_known_method::post, true, t, false, {}).status_, 403U);
@@ -531,7 +536,7 @@ TEST(Ruvia, csrf_format_config_validation_double_submit_ipv6_and_secret_isolatio
         const std::string cn(80, 'c'), hn(80, 'h');
         std::unique_ptr<ruvia::csrf_middleware> owned;
         {
-            ruvia::csrf_config cfg{.cookie_name_ = cn, .header_name_ = hn};
+            ruvia::csrf_config cfg{.cookie_name_ = cn, .header_name_ = hn, .secret_ = primary_secret};
             owned = std::make_unique<ruvia::csrf_middleware>(cfg);
         }
         const auto t = issue_csrf(*owned, cn, hn);
@@ -550,10 +555,10 @@ TEST(Ruvia, csrf_format_config_validation_double_submit_ipv6_and_secret_isolatio
 
     const auto plain_sc = run_csrf(base, "XSRF-TOKEN", "X-XSRF-TOKEN", http_known_method::get, false, {}, false, {}).set_cookie_;
     EXPECT_TRUE(plain_sc.find("; Secure") == std::string::npos && plain_sc.find("; HttpOnly") == std::string::npos);
-    ruvia::csrf_middleware ho_csrf({.http_only_ = true});
+    ruvia::csrf_middleware ho_csrf({.secret_ = primary_secret, .http_only_ = true});
     EXPECT_NE(run_csrf(ho_csrf, "XSRF-TOKEN", "X-XSRF-TOKEN", http_known_method::get, false, {}, false, {}).set_cookie_.find("; HttpOnly"), std::string::npos);
 
-    ruvia::csrf_middleware second, copy(base);
+    ruvia::csrf_middleware second({.secret_ = secondary_secret}), copy(base);
     const auto tok_s = issue_csrf(second), tok_c = issue_csrf(copy);
     EXPECT_EQ(run_csrf(second, "XSRF-TOKEN", "X-XSRF-TOKEN", http_known_method::post, true, tok1, true, tok1).status_, 403U);
     EXPECT_TRUE(run_csrf(second, "XSRF-TOKEN", "X-XSRF-TOKEN", http_known_method::get, true, tok1, false, {}).reseeded_);
@@ -563,7 +568,7 @@ TEST(Ruvia, csrf_format_config_validation_double_submit_ipv6_and_secret_isolatio
     EXPECT_EQ(run_csrf(second, "XSRF-TOKEN", "X-XSRF-TOKEN", http_known_method::post, true, tok_c, true, tok_c).status_, 403U);
 
     {
-        ruvia::csrf_middleware ipv6_csrf({.trusted_origins_ = {"http://[0:0:0:0:0:0:0:1]:8080"}});
+        ruvia::csrf_middleware ipv6_csrf({.secret_ = primary_secret, .trusted_origins_ = {"http://[0:0:0:0:0:0:0:1]:8080"}});
         const auto t = issue_csrf(ipv6_csrf);
         std::string seen_code;
         ruvia::test_app app;
@@ -576,6 +581,25 @@ TEST(Ruvia, csrf_format_config_validation_double_submit_ipv6_and_secret_isolatio
         EXPECT_EQ(app.dispatch(ruvia::test_request::post("/").cookie("XSRF-TOKEN", t).set_header("X-XSRF-TOKEN", t).set_header("Host", "[0:0:0:0:0:0:0:2]:9090").set_header("Origin", "http://[::2]:9090")).status(), ruvia::http_status::ok);
         const auto rej = app.dispatch(ruvia::test_request::post("/").cookie("XSRF-TOKEN", "bad").set_header("X-XSRF-TOKEN", "diff"));
         EXPECT_TRUE(rej.status() == ruvia::http_status::forbidden && rej.body() == "handled" && seen_code == "csrf_token_mismatch");
+    }
+
+    // 5. Path-scoped cors_middleware and security_headers_middleware via use_at cover automatic OPTIONS and 404 under prefix only.
+    {
+        ruvia::test_app app;
+        app.use_at<ruvia::cors_middleware>({.prefix_ = "/api"}, ruvia::http_cors_policy_options{.allowed_origins_ = {"https://api.example.test"}, .allowed_methods_ = {"GET", "POST"}})
+            .use_at<ruvia::cors_middleware>({.prefix_ = "/public"}, ruvia::http_cors_policy_options{.allow_any_origin_ = true, .allowed_methods_ = {"GET"}})
+            .use_at<ruvia::security_headers_middleware>({.prefix_ = "/api"}, ruvia::security_headers_config{.content_security_policy_ = "default-src 'none'"});
+        const auto api_miss = app.dispatch(ruvia::test_request::get("/api/missing").https().set_header("Origin", "https://api.example.test"));
+        EXPECT_EQ(api_miss.status(), ruvia::http_status::not_found);
+        EXPECT_EQ(api_miss.header("Access-Control-Allow-Origin"), "https://api.example.test");
+        EXPECT_EQ(api_miss.header("Content-Security-Policy"), "default-src 'none'");
+        EXPECT_EQ(api_miss.header(sts_name), default_sts);
+        const auto pub_miss = app.dispatch(ruvia::test_request::get("/public/missing").set_header("Origin", "https://anywhere.test"));
+        EXPECT_EQ(pub_miss.header("Access-Control-Allow-Origin"), "*");
+        EXPECT_FALSE(pub_miss.header("Content-Security-Policy").has_value());
+        const auto other_miss = app.dispatch(ruvia::test_request::get("/other/missing").set_header("Origin", "https://api.example.test"));
+        EXPECT_FALSE(other_miss.header("Access-Control-Allow-Origin").has_value());
+        EXPECT_FALSE(other_miss.header("Content-Security-Policy").has_value());
     }
 }
 

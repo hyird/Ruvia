@@ -484,12 +484,6 @@ router::registration_guard::~registration_guard() {
     return *this;
 }
 
-::ruvia::router& ::ruvia::router::bind_http_client(std::string_view alias, const http_client& clients) & {
-    auto& state = editable_state();
-    state.clients_.bind_http_client(state.worker_, alias, clients);
-    return *this;
-}
-
 ::ruvia::router& ::ruvia::router::set_static_root(static_root_publisher publisher) & {
     auto& state = editable_state();
     auto publisher_state = detail::document_root_publisher_access::state(publisher);
@@ -498,6 +492,11 @@ router::registration_guard::~registration_guard() {
     }
     state.document_root_ = std::move(publisher_state);
     return *this;
+}
+
+::ruvia::router& ::ruvia::router::set_static_root(static_root_publisher_config config) & {
+    editable_state();
+    return set_static_root(static_root_publisher(std::move(config)));
 }
 
 ::ruvia::router& ::ruvia::router::clear_static_root() & {

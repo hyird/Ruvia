@@ -314,14 +314,14 @@ http_request_admission http_response_tail::admit(const http_request_admission_in
     return admission;
 }
 
-task<void> http_response_tail::dispatch_buffered(const route_table& routes, const http_request_admission_input& input, const http_request_admission_policy& policy, context_services& services, http_response& response) & {
+task<void> http_response_tail::dispatch_buffered(const route_table& routes, const http_request_admission_input& input, const http_request_admission_policy& policy, context_services& services, http_response& response, document_root_binding document_root) & {
     const auto admission = admit(input, policy, services);
     if (const auto* rejection = admission.rejection()) {
         // As in the server: a rejection does not inherit the coding promise.
         disable_response_coding();
         response = co_await respond_http_request_rejection(routes, *request_, *rejection, services);
     } else {
-        co_await routes.dispatch_buffered_response(*request_, input.resolution_, document_root_binding::none(), services, admission.static_file_mode(), response);
+        co_await routes.dispatch_buffered_response(*request_, input.resolution_, std::move(document_root), services, admission.static_file_mode(), response);
     }
 }
 

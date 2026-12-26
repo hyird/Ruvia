@@ -114,6 +114,9 @@ namespace {
     if (!error.accepted_codings().empty()) {
         response.header("Accept-Encoding", error.accepted_codings());
     }
+    if (error.status() == http_status::method_not_allowed && error.has_allowed_methods()) {
+        response.allow_methods(error.allowed_methods(), error.extension_methods());
+    }
     response.body(serialize_error_response(error));
     return response;
 }
@@ -155,6 +158,9 @@ struct classified_error final {
 void apply_error_response_metadata(http_response& response, http_error_view error) {
     if (!error.accepted_codings().empty() && !response.header("Accept-Encoding")) {
         response.header("Accept-Encoding", error.accepted_codings());
+    }
+    if (response.status() == http_status::method_not_allowed && error.has_allowed_methods() && !response.header("Allow")) {
+        response.allow_methods(error.allowed_methods(), error.extension_methods());
     }
 }
 

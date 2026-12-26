@@ -297,11 +297,11 @@ template <http_borrowed_header_source source_type>
 // goes through transact().
 class editable_http_headers final {
 public:
-    editable_http_headers(std::vector<http_header>& fields) noexcept :
+    editable_http_headers(std::vector<http_header>& fields RUVIA_LIFETIMEBOUND) noexcept :
         target_(&fields) {}
-    editable_http_headers(http_response_headers& block) noexcept :
+    editable_http_headers(http_response_headers& block RUVIA_LIFETIMEBOUND) noexcept :
         target_(&block) {}
-    editable_http_headers(http_response& response) noexcept;
+    editable_http_headers(http_response& response RUVIA_LIFETIMEBOUND) noexcept;
 
     // Current field lines. Any mutation below invalidates the view.
     [[nodiscard]] http_header_range_view headers() const noexcept;

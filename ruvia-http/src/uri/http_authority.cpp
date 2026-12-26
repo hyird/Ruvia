@@ -493,6 +493,42 @@ http_origin_view::http_origin_view(http_scheme scheme, http_origin_options optio
     port_ = options.port_.has_value() ? *options.port_ : port_number(detail::http_scheme_default_port(scheme));
 }
 
+std::optional<http_origin_view> http_origin_view::try_parse(borrowed_text text) noexcept {
+    const auto value = text.view();
+    const auto scheme_end = value.find("://");
+    if (scheme_end == std::string_view::npos) {
+        return std::nullopt;
+    }
+    const auto scheme_text = value.substr(0, scheme_end);
+    http_scheme scheme = http_scheme::http;
+    if (http_ascii_equals_ignore_case(scheme_text, "http")) {
+        scheme = http_scheme::http;
+    } else if (http_ascii_equals_ignore_case(scheme_text, "https")) {
+        scheme = http_scheme::https;
+    } else {
+        return std::nullopt;
+    }
+    const auto authority_text = value.substr(scheme_end + 3);
+    const auto authority = parse_http_authority(authority_text);
+    if (!authority.has_value() || authority->port_kind() == http_authority_port_kind::empty) {
+        return std::nullopt;
+    }
+    const auto resolved_port = authority->effective_port(port_number(detail::http_scheme_default_port(scheme)));
+    return http_origin_view(scheme, authority->host(), resolved_port);
+}
+
+http_origin_view::http_origin_view(borrowed_text value) {
+    const auto parsed = try_parse(value);
+    if (!parsed.has_value()) {
+        throw std::invalid_argument("invalid HTTP origin");
+    }
+    *this = *parsed;
+}
+
+bool operator==(const http_origin_view& left, const http_origin_view& right) noexcept {
+    return left.scheme_ == right.scheme_ && left.port_ == right.port_ && detail::http_uri_host_equals(left.host_, right.host_);
+}
+
 std::string format_http_origin_authority(const http_origin_view& origin) {
     const auto host = origin.host();
     const auto port = origin.port().value();
@@ -508,6 +544,16 @@ std::string format_http_origin_authority(const http_origin_view& origin) {
     authority.push_back(':');
     authority.append(digits);
     return authority;
+}
+
+std::string format_http_origin(const http_origin_view& origin) {
+    const std::string_view prefix = origin.scheme() == http_scheme::https ? "https://" : "http://";
+    const auto authority = format_http_origin_authority(origin);
+    std::string result;
+    result.reserve(prefix.size() + authority.size());
+    result.append(prefix);
+    result.append(authority);
+    return result;
 }
 
 }  // namespace ruvia
