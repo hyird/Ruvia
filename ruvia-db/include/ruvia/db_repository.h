@@ -196,9 +196,11 @@ void append_entity_insert_rows(db_query& query, std::span<const e_type> entities
     query.insert_rows(std::span<const std::string_view>(columns.data(), column_count), values, entities.size());
 }
 
-template <typename e_type>
+template <typename output_type>
+concept db_owned_output = db_entity<output_type> || db_projection<output_type>;
+
+template <db_owned_output e_type>
 struct db_map_projection final {
-    static_assert(::ruvia::db_entity<e_type> || ::ruvia::db_projection<e_type>, "SQL results require a DB entity or a db_projection");
     explicit db_map_projection(std::span<const std::string> selected, bool allow_extra_columns = false, bool wildcard = false) :
         wildcard_(wildcard) {
         if (!wildcard && selected.empty()) {
@@ -634,7 +636,7 @@ public:
     RUVIA_DETAIL_REPO_FLUENT(db_query_builder, lock, (const db_lock_options& options), core_.lock(options))
     RUVIA_DETAIL_REPO_FLUENT(db_query_builder, clear_lock, (), core_.clear_lock())
 
-    template <typename output_type = entity_type>
+    template <detail::db_owned_output output_type = entity_type>
     [[nodiscard]] task<entity_rows<output_type>> get_many() const {
         auto mapper = projection_mapper<output_type>();
         std::optional<db_query> active_query;
@@ -649,7 +651,7 @@ public:
         }
         return core_.runner().template query_mapped<entity_rows<output_type>>(target_query, std::move(mapper));
     }
-    template <typename output_type = entity_type>
+    template <detail::db_owned_output output_type = entity_type>
     [[nodiscard]] task<std::optional<output_type>> get_first() const {
         auto mapper = projection_mapper<output_type>();
         auto query = core_.single_row_query();
@@ -666,7 +668,7 @@ public:
     [[nodiscard]] task<db_rows> get_raw_many() const {
         return core_.get_raw_many();
     }
-    template <typename output_type = entity_type>
+    template <detail::db_owned_output output_type = entity_type>
     [[nodiscard]] task<std::pair<entity_rows<output_type>, db_rows>> get_raw_and_entities() const {
         std::optional<db_query> active_query;
         const auto& target_query = core_.target(active_query);
@@ -708,7 +710,7 @@ public:
     [[nodiscard]] task<bool> get_exists() const {
         return core_.get_exists();
     }
-    template <typename output_type = entity_type>
+    template <detail::db_owned_output output_type = entity_type>
     [[nodiscard]] task<std::pair<entity_rows<output_type>, std::uint64_t>> get_many_and_count() const {
         using result_type = std::pair<entity_rows<output_type>, std::uint64_t>;
         auto [pending, mapper] = prepare_many_and_count<output_type>();
@@ -852,12 +854,12 @@ public:
     [[nodiscard]] task<db_exec_result> execute() const {
         return core_.execute();
     }
-    template <typename output_type = entity_type>
+    template <detail::db_owned_output output_type = entity_type>
     [[nodiscard]] task<entity_rows<output_type>> get_many() const {
         core_.require_returning("get_many requires RETURNING", !std::same_as<output_type, entity_type>);
         return core_.runner().template query_mapped<entity_rows<output_type>>(core_.raw_query(), detail::db_map_projection<output_type>(core_.selected().columns_, false, core_.selected().wildcard_));
     }
-    template <typename output_type = entity_type>
+    template <detail::db_owned_output output_type = entity_type>
     [[nodiscard]] task<std::optional<output_type>> get_first() const {
         core_.require_returning("get_first requires RETURNING", !std::same_as<output_type, entity_type>);
         return core_.runner().template query_mapped<std::optional<output_type>>(core_.raw_query(), detail::db_map_first_projection<output_type>{detail::db_map_projection<output_type>(core_.selected().columns_, false, core_.selected().wildcard_)});

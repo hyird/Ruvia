@@ -1048,6 +1048,52 @@ public:
     using db_projection_type = derived_type;
 };
 
+namespace detail {
+
+// A projection declares column names and NULL policy once. Only the text
+// representation changes when a result is visited rather than materialized.
+template <typename column>
+struct borrowed_db_column final {
+    static constexpr auto name = column::name;
+    static constexpr auto options = column::options;
+    using value_type = entity_in_value_type<typename column::value_type>;
+};
+
+template <typename columns>
+struct borrowed_projection_storage;
+
+template <typename... columns>
+    requires((text_scalar<typename columns::value_type> && !std::same_as<typename columns::value_type, model_bytes> &&
+                 !std::same_as<typename columns::value_type, long double>) &&
+        ...)
+struct borrowed_projection_storage<std::tuple<columns...>> final {
+    using type = entity_value_storage<borrowed_db_column<columns>...>;
+};
+
+template <typename projection_type>
+using borrowed_projection_storage_t = typename borrowed_projection_storage<typename projection_type::columns_type>::type;
+
+}  // namespace detail
+
+// No clone(), get_or(), move or mutation can escape the synchronous callback.
+template <db_projection projection_type>
+    requires requires { typename detail::borrowed_projection_storage_t<projection_type>; }
+class db_projection_view<projection_type> final : private entity_owner<db_projection_view<projection_type>, detail::borrowed_projection_storage_t<projection_type>> {
+    using owner = entity_owner<db_projection_view, detail::borrowed_projection_storage_t<projection_type>>;
+    friend class db_rows;
+    db_projection_view() = default;
+
+public:
+    using owner::get;
+    using owner::has_value;
+    using owner::is_null;
+    using owner::try_get;
+    using typename owner::columns_type;
+
+    db_projection_view(const db_projection_view&) = delete;
+    db_projection_view& operator=(const db_projection_view&) = delete;
+};
+
 #define RUVIA_DB_ENTITY(name, table, ...) \
     struct name final : ::ruvia::db_entity_base<name, ::ruvia::fixed_string{table} __VA_OPT__(, ) __VA_ARGS__> {}
 

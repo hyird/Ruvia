@@ -1,0 +1,260 @@
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <list>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "ruvia/db_query_cache_store.h"
+#include "ruvia/db_result.h"
+#include "ruvia/timeout_duration.h"
+
+namespace ruvia {
+namespace {
+
+using clock_type = std::chrono::steady_clock;
+using counters = std::map<std::string, std::uint64_t, std::less<>>;
+using expectations = std::vector<std::pair<std::string, std::uint64_t>>;
+
+struct entry final {
+    std::string key_;
+    std::shared_ptr<const std::string> value_;
+    clock_type::time_point expires_;
+};
+
+struct shard final {
+    using entries = std::list<entry>;
+    using index = std::unordered_map<std::string_view, entries::iterator>;
+
+    void retire(index::iterator it, entries& retired) {
+        retired.splice(retired.end(), lru_, it->second);
+        index_.erase(it);
+    }
+
+    std::mutex mutex_;
+    std::size_t capacity_{};
+    entries lru_;
+    index index_;  // Keys borrow the stable list nodes, including across splice.
+};
+
+// The generation lock always precedes a shard lock. A snapshot or CAS holds
+// it shared through the entry operation; one advance covers the whole batch.
+// Retired nodes and replaced payloads are released outside both locks.
+class memory_cache final {
+public:
+    explicit memory_cache(db_memory_query_cache_options options) :
+        shards_((std::min)(options.shard_count_.value(), options.capacity_.value())) {
+        const auto capacity = options.capacity_.value();
+        for (std::size_t index = 0; index < shards_.size(); ++index) {
+            shards_[index].capacity_ = capacity / shards_.size() + (index < capacity % shards_.size() ? 1U : 0U);
+        }
+    }
+
+    template <typename key_type>
+    [[nodiscard]] db_cache_snapshot read(std::optional<std::string_view> key, std::span<const key_type> keys) {
+        db_cache_snapshot result;
+        result.generations_.reserve(keys.size());
+        shard::entries retired;
+        const std::shared_lock guard(generation_mutex_);
+        for (const auto& name : keys) {
+            result.generations_.push_back(generation(name));
+        }
+        if (key) {
+            auto& bucket = select(*key);
+            const std::lock_guard lock(bucket.mutex_);
+            const auto it = bucket.index_.find(*key);
+            if (it != bucket.index_.end()) {
+                if (it->second->expires_ <= clock_type::now()) {
+                    bucket.retire(it, retired);
+                } else {
+                    result.value_ = it->second->value_;
+                    bucket.lru_.splice(bucket.lru_.begin(), bucket.lru_, it->second);
+                }
+            }
+        }
+        return result;
+    }
+
+    [[nodiscard]] bool store(std::string key, std::shared_ptr<const std::string> value, std::chrono::milliseconds ttl, const expectations& expected) {
+        auto& bucket = select(key);
+        shard::entries pending;
+        auto& item = pending.emplace_back(std::move(key), std::move(value), clock_type::time_point{});
+        const std::shared_lock guard(generation_mutex_);
+        for (const auto& [name, version] : expected) {
+            if (generation(name) != version) {
+                return false;
+            }
+        }
+        const std::lock_guard lock(bucket.mutex_);
+        item.expires_ = deadline_after(ttl);
+        const auto [it, inserted] = bucket.index_.try_emplace(item.key_, pending.begin());
+        if (!inserted) {
+            it->second->value_.swap(item.value_);
+            it->second->expires_ = item.expires_;
+            bucket.lru_.splice(bucket.lru_.begin(), bucket.lru_, it->second);
+        } else {
+            bucket.lru_.splice(bucket.lru_.begin(), pending);
+            if (bucket.lru_.size() > bucket.capacity_) {
+                bucket.retire(bucket.index_.find(bucket.lru_.back().key_), pending);
+            }
+        }
+        return true;
+    }
+
+    void remove(std::string_view key) {
+        auto& bucket = select(key);
+        shard::entries retired;
+        const std::shared_lock guard(generation_mutex_);
+        const std::lock_guard lock(bucket.mutex_);
+        if (const auto it = bucket.index_.find(key); it != bucket.index_.end()) {
+            bucket.retire(it, retired);
+        }
+    }
+
+    void clear_prefix(std::string_view prefix) {
+        shard::entries retired;
+        const std::unique_lock guard(generation_mutex_);
+        for (auto& bucket : shards_) {
+            for (auto it = bucket.index_.begin(); it != bucket.index_.end();) {
+                if (it->first.starts_with(prefix)) {
+                    bucket.retire(it++, retired);
+                } else {
+                    ++it;
+                }
+            }
+        }
+    }
+
+    void advance(counters& increments) {
+        const std::unique_lock guard(generation_mutex_);
+        for (const auto& [name, count] : increments) {
+            if (generation(name) > (std::numeric_limits<std::uint64_t>::max)() - count) {
+                throw std::overflow_error("database query cache generation overflow");
+            }
+        }
+        // New nodes are already allocated. No partial advance on allocation failure.
+        generations_.merge(increments);
+        for (const auto& [name, count] : increments) {
+            generations_.find(name)->second += count;
+        }
+    }
+
+private:
+    [[nodiscard]] shard& select(std::string_view key) noexcept {
+        return shards_[std::hash<std::string_view>{}(key) % shards_.size()];
+    }
+
+    [[nodiscard]] std::uint64_t generation(std::string_view key) const {
+        const auto it = generations_.find(key);
+        return it == generations_.end() ? 0 : it->second;
+    }
+
+    std::vector<shard> shards_;
+    std::shared_mutex generation_mutex_;
+    counters generations_;
+};
+
+// The plugin API returns cold tasks. Own all borrowed inputs and keep the
+// backing state alive until the task starts, even if its handle was dropped.
+template <typename action_type>
+task<std::invoke_result_t<action_type, memory_cache&>> run(std::shared_ptr<memory_cache> cache, operation_options options, action_type action) {
+    if (options.stop_token_.stop_requested()) {
+        throw db_error(backend_error_code::cancelled, std::nullopt, "database query cache operation cancelled");
+    }
+    if (operation_deadline(options.timeout_).expired()) {
+        throw db_error(backend_error_code::timeout, std::nullopt, "database query cache operation timed out");
+    }
+    co_return action(*cache);
+}
+
+class memory_query_cache_store final : public db_query_cache_store {
+public:
+    explicit memory_query_cache_store(db_memory_query_cache_options options) :
+        cache_(std::make_shared<memory_cache>(options)),
+        max_entry_bytes_(options.max_entry_bytes_.value()) {}
+
+    std::optional<db_cache_snapshot> get_shared(std::optional<std::string_view> key, std::span<const std::string_view> keys) const override {
+        return cache_->read(key, keys);
+    }
+
+    task<db_cache_snapshot> get(std::optional<std::string_view> key, std::span<const std::string_view> keys, operation_options options) override {
+        return run(cache_, std::move(options), [key = std::optional<std::string>(key), keys = std::vector<std::string>(keys.begin(), keys.end())](memory_cache& cache) {
+            return cache.read(key, std::span<const std::string>(keys));
+        });
+    }
+
+    task<bool> set(std::string_view key, std::string value, std::chrono::milliseconds ttl, operation_options options) override {
+        return compare_and_set(key, std::move(value), ttl, {}, std::move(options));
+    }
+
+    task<void> remove(std::string_view key, operation_options options) override {
+        return run(cache_, std::move(options), [key = std::string(key)](memory_cache& cache) {
+            cache.remove(key);
+        });
+    }
+
+    task<void> clear_prefix(std::string_view prefix, operation_options options) override {
+        return run(cache_, std::move(options), [prefix = std::string(prefix)](memory_cache& cache) {
+            cache.clear_prefix(prefix);
+        });
+    }
+
+    bool accepts_entry_size(std::size_t size, std::size_t) const noexcept override {
+        return size <= max_entry_bytes_;
+    }
+
+    task<bool> compare_and_set(std::string_view key, std::string value, std::chrono::milliseconds ttl, std::span<const db_cache_generation_expectation> expected, operation_options options) override {
+        if (ttl <= std::chrono::milliseconds::zero()) {
+            throw std::invalid_argument("database query cache TTL must be positive");
+        }
+        if (!accepts_entry_size(value.size(), expected.size())) {
+            return run(cache_, std::move(options), [](memory_cache&) {
+                return false;
+            });
+        }
+        expectations owned;
+        owned.reserve(expected.size());
+        for (const auto& item : expected) {
+            owned.emplace_back(item.generation_key_, item.expected_generation_);
+        }
+        return run(cache_, std::move(options), [key = std::string(key), value = std::make_shared<const std::string>(std::move(value)), ttl, owned = std::move(owned)](memory_cache& cache) mutable {
+            return cache.store(std::move(key), std::move(value), ttl, owned);
+        });
+    }
+
+    task<void> advance_generations(std::span<const std::string_view> keys, operation_options options) override {
+        counters increments;
+        for (const auto key : keys) {
+            ++increments[std::string(key)];
+        }
+        return run(cache_, std::move(options), [increments = std::move(increments)](memory_cache& cache) mutable {
+            cache.advance(increments);
+        });
+    }
+
+private:
+    std::shared_ptr<memory_cache> cache_;
+    std::size_t max_entry_bytes_;
+};
+
+}  // namespace
+
+std::shared_ptr<db_query_cache_store> make_memory_query_cache_store(db_memory_query_cache_options options) {
+    return std::make_shared<memory_query_cache_store>(options);
+}
+
+}  // namespace ruvia

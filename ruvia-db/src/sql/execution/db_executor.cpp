@@ -86,7 +86,7 @@ auto start_observed_statement(const operation_options& options, const stop_token
     return complete_write<exec_statement>(options, request_stop, backend, std::move(statement.sql_), std::move(statement.params_), policy, std::move(writes));
 }
 
-task<db_rows> start_cached_query(detail::db_query_step& step, detail::db_query_backend backend, std::optional<db_statement_policy> policy, operation_options options, const operation_deadline& deadline) {
+auto start_cached_query(detail::db_query_step& step, detail::db_query_backend backend, std::optional<db_statement_policy> policy, operation_options options, const operation_deadline& deadline) {
     auto database = detail::db_cache_query(backend, std::move(step.statement_.sql_), std::move(step.statement_.params_), policy, detail::db_pool_driver(backend.pool_));
     return backend.cache_->wrap(step.cache_duration_, std::move(*step.cache_key_), std::move(step.cache_tags_), std::move(database), std::move(options), deadline, std::move(step.precomputed_read_tags_));
 }
@@ -197,9 +197,8 @@ task<db_rows> db_executor::query_task(const db_query& query, db_statement_policy
     const auto backend = query_backend();
     auto plan = detail::db_query_plan::prepare(query, nullptr, backend, cache, shape);
     if (plan.first_.cache_key_.has_value()) {
-        return start_linked_operation(options_, request_stop_, [step = std::move(plan.first_), backend, policy](const operation_options& options) mutable {
-            const operation_deadline deadline_value(options.timeout_);
-            return start_cached_query(step, backend, policy, detail::db_remaining_options(options, deadline_value), deadline_value);
+        return start_linked_operation(options_, request_stop_, [plan = std::move(plan), backend, policy](const operation_options& options) mutable {
+            return detail::execute_db_query_plan<false>(std::move(plan), backend, options, nullptr, policy);
         });
     }
     return start_observed_statement<false>(options_, request_stop_, backend, std::move(plan.first_.statement_), policy);
@@ -473,7 +472,12 @@ task<db_query_result<with_count>> execute_db_query_plan(db_query_plan plan, db_q
         }
         auto step_options = db_remaining_options(options, deadline_value);
         if (step.cache_key_.has_value()) {
-            results[index].emplace(co_await start_cached_query(step, backend, policy, std::move(step_options), deadline_value));
+            auto result = start_cached_query(step, backend, policy, std::move(step_options), deadline_value);
+            if (auto* ready = std::get_if<db_rows>(&result)) {
+                results[index].emplace(std::move(*ready));
+            } else {
+                results[index].emplace(co_await std::get<task<db_rows>>(std::move(result)));
+            }
         } else if (backend.cache_ != nullptr && transaction == nullptr) {
             results[index].emplace(co_await start_observed_statement<false>(step_options, {}, backend, std::move(step.statement_), policy));
         } else {

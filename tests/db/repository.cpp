@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -23,6 +24,7 @@
 #include "db/repository_test_support.h"
 #include "ruvia/db_query.h"
 #include "ruvia/db_repository.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/stop_token.h"
 #include "worker_task_fixture.h"
 
@@ -35,6 +37,29 @@ struct live_entry;
 RUVIA_DB_ENTITY(live_basket, "repo_live_baskets", db_column<"tenant", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"label", std::string, db_column_options{.nullable_ = true}>, db_one_to_many<"entries", live_entry, "basket">);
 RUVIA_DB_ENTITY(live_entry, "repo_live_entries", db_column<"tenant", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"basket_id", std::int64_t, db_column_options{.nullable_ = true}>, db_column<"rank", std::int64_t>, db_many_to_one<"basket", live_basket, db_join_column<"tenant", "tenant">, db_join_column<"basket_id", "id">>);
 RUVIA_DB_PROJECTION(live_basket_card, RUVIA_DB_COLUMN(id, std::int64_t), RUVIA_DB_COLUMN(label, std::string, db_column_options{.nullable_ = true}));
+RUVIA_DB_PROJECTION(narrow_basket, RUVIA_DB_COLUMN(id, std::uint8_t), RUVIA_DB_COLUMN(label, std::string, db_column_options{.nullable_ = true}));
+RUVIA_DB_PROJECTION(user_csv,
+    RUVIA_DB_COLUMN(id, std::int64_t),
+    RUVIA_DB_COLUMN(uuid, model_string),
+    RUVIA_DB_COLUMN(speed_limit, std::uint32_t),
+    RUVIA_DB_COLUMN(device_limit, std::uint16_t, db_column_options{.nullable_ = true}));
+using live_basket_view = db_projection_view<live_basket_card>;
+
+template <typename rows_type, typename callback_type>
+concept can_visit_baskets = requires(rows_type&& rows, callback_type visit) {
+    std::forward<rows_type>(rows).template for_each_borrowed<live_basket_card>(visit);
+};
+
+template <typename builder_type>
+concept can_retain_basket_views = requires(const builder_type& builder) {
+    builder.template get_many<live_basket_view>();
+};
+
+static_assert(!db_mapped_value<std::string_view> && !db_projection<live_basket_view>);
+static_assert(!std::move_constructible<live_basket_view>);
+static_assert(!can_visit_baskets<db_rows, void (*)(const live_basket_view&)>);
+static_assert(!can_visit_baskets<const db_rows&, void (*)(live_basket_view&)>);
+static_assert(!can_visit_baskets<const db_rows&, task<void> (*)(const live_basket_view&)>);
 
 using live_membership = db_join_table<"repo_live_links", db_join_columns<db_join_column<"basket_tenant", "tenant">, db_join_column<"basket_id", "id">>, db_join_columns<db_join_column<"label_id", "id">>>;
 struct tagged_basket;
@@ -77,6 +102,87 @@ protected:
 private:
     db_config config_{.username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia"};
 };
+
+TEST_P(repository_live_test, borrowed_projections_reuse_raw_text_and_write_csv) {
+    exercise([](db_client& client) -> task<void> {
+        auto query = client.executor().repository<live_basket>().query_builder();
+        static_assert(!can_retain_basket_views<decltype(query)>);
+        static_assert(!can_retain_basket_views<db_write_query_builder<live_basket>>);
+        query.select({"label", "tenant", "id"}).order_by(live_basket::column<"tenant">()).add_order_by(live_basket::column<"id">());
+        const auto baskets = co_await query.get_raw_many();
+        std::size_t visited = 0;
+        baskets.for_each_borrowed<live_basket_card>([&](const live_basket_view& basket) {
+            const auto text = baskets[visited].at("label").raw_text();
+            EXPECT_EQ(basket.is_null<"label">(), visited == 0);
+            EXPECT_EQ(basket.get<"id">(), visited % 2 + 1);
+            ++visited;
+            const auto* label = basket.try_get<"label">();
+            ASSERT_EQ(label != nullptr, text.has_value());
+            if (label != nullptr) {
+                EXPECT_EQ(label->data(), text->data());
+                EXPECT_EQ(label->size(), text->size());
+                EXPECT_EQ(label->empty(), visited == 2);
+            }
+        });
+        EXPECT_EQ(visited, 4U);
+
+        const auto rows = co_await client.executor().query(
+            "SELECT 11 AS id, 'ba88184c-71e4-4d4f-a2f3-530267d11ff9' AS uuid, 500 AS speed_limit, NULL AS device_limit "
+            "UNION ALL SELECT 12, '86631cdf-6914-4205-a979-1955088d5795', 75, 3 ORDER BY id");
+        std::string csv;
+        rows.for_each_borrowed<user_csv>([&](const db_projection_view<user_csv>& user) {
+            const auto uuid_text = user.get<"uuid">();
+            const auto raw = rows[csv.empty() ? 0 : 1].at("uuid").raw_text();
+            ASSERT_TRUE(raw);
+            EXPECT_EQ(uuid_text.data(), raw->data());
+            append_decimal(csv, user.get<"id">());
+            csv.push_back(',');
+            csv.append(uuid_text);
+            csv.push_back(',');
+            append_decimal(csv, user.get<"speed_limit">());
+            csv.push_back(',');
+            if (const auto* limit = user.try_get<"device_limit">()) {
+                append_decimal(csv, *limit);
+            }
+            csv.push_back('\n');
+        });
+        EXPECT_EQ(csv, "11,ba88184c-71e4-4d4f-a2f3-530267d11ff9,500,\n12,86631cdf-6914-4205-a979-1955088d5795,75,3\n");
+    });
+}
+
+TEST_P(repository_live_test, borrowed_projections_report_schema_value_and_callback_errors) {
+    exercise([](db_client& client) -> task<void> {
+        const auto db = client.executor();
+        using code = conversion_error::code_type;
+        const auto expect_error = [](const db_rows& rows, code expected, std::size_t prior_rows = 0) {
+            std::size_t visited = 0;
+            try {
+                rows.for_each_borrowed<narrow_basket>([&](const db_projection_view<narrow_basket>&) {
+                    ++visited;
+                });
+                ADD_FAILURE() << "expected a projection conversion error";
+            } catch (const conversion_error& error) {
+                EXPECT_EQ(error.code(), expected);
+            }
+            EXPECT_EQ(visited, prior_rows);
+        };
+        expect_error(co_await db.query("SELECT 1 AS id WHERE 1 = 0"), code::missing_column);
+        expect_error(co_await db.query("SELECT 1 AS id, 'x' AS label, 'y' AS label"), code::invalid_format);
+        expect_error(co_await db.query("SELECT NULL AS id, 'x' AS label"), code::unexpected_null);
+        expect_error(co_await db.query("SELECT 'bad' AS id, 'x' AS label"), code::invalid_format);
+        expect_error(co_await db.query("SELECT 1 AS id, CAST(1.2 AS DECIMAL(5,1)) AS label"), code::invalid_format);
+        expect_error(co_await db.query("SELECT 1 AS id, 'x' AS label UNION ALL SELECT 256, 'y' ORDER BY id"), code::out_of_range, 1);
+
+        const auto rows = co_await db.query("SELECT id, label FROM repo_live_baskets ORDER BY tenant, id");
+        std::size_t visited = 0;
+        EXPECT_THROW(rows.for_each_borrowed<live_basket_card>([&](const live_basket_view&) {
+            ++visited;
+            throw std::logic_error("stop");
+        }),
+            std::logic_error);
+        EXPECT_EQ(visited, 1U);
+    });
+}
 
 TEST_P(repository_live_test, projections_relation_graphs_paging_and_bounds) {
     exercise([](db_client& client) -> task<void> {

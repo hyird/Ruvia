@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -173,6 +174,74 @@ ruvia::task<void> reopen_mariadb_transaction(ruvia::db_transaction& tx, const st
 #endif
 
 }  // namespace
+
+TEST(Ruvia, db_query_result_cache_memory_live_shared_rows_and_table_generation) {
+    using namespace ruvia;
+    bool exercised = false;
+    for (const auto driver : test::database_drivers) {
+        const auto config = test::live_db_config(driver == db_driver::postgresql ? "RUVIA_PG_PREPARED_PORT" : "RUVIA_MARIA_PREPARED_PORT", driver);
+        if (!config) {
+            continue;
+        }
+        exercised = true;
+        const auto store = make_memory_query_cache_store();
+        run_cached_client(*config, store, {.duration_ = cache_lifetime, .key_prefix_ = "tenant:a"}, [driver](db_client& connected) -> task<void> {
+            const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+            const auto cache = db.query_result_cache();
+            EXPECT_EQ(cache.table_generation("records"), db_table_generation{});
+            EXPECT_THROW((void)cache.table_generation(""), std::invalid_argument);
+            if (driver == db_driver::postgresql) {
+                (void)co_await db.execute("CREATE TEMPORARY TABLE records (v VARCHAR(32) NOT NULL, b BYTEA NOT NULL)");
+                (void)co_await db.execute("INSERT INTO records VALUES ('before', decode('0001ff', 'hex'))");
+            } else {
+                (void)co_await db.execute("CREATE TEMPORARY TABLE records (v VARCHAR(32) NOT NULL, b BLOB NOT NULL) ENGINE=InnoDB");
+                (void)co_await db.execute("INSERT INTO records VALUES ('before', X'0001ff')");
+            }
+            const auto initial = cache.table_generation("Records").value();
+            EXPECT_GT(initial.table_, 0U);
+            db_query rows, count;
+            rows.select(db_selection::star()).from("records");
+            count.select(db_expr::count().as("count")).from("records");
+            const auto cached = db.with_cache({});
+            expect_single_v(co_await cached.query(rows), "before");
+            const auto held = co_await cached.query(rows);
+            const auto [page, total] = co_await cached.query_and_count(rows, count);
+            EXPECT_EQ(total, 1U);
+            EXPECT_EQ(page.front().at("v").raw_text().value().data(), held.front().at("v").raw_text().value().data());
+            EXPECT_EQ(page.front().at("b").raw_bytes().value().data(), held.front().at("b").raw_bytes().value().data());
+            EXPECT_EQ(co_await read_one(db), "before");
+            const auto missing = db.with_cache({.id_ = cache_id}).repository<record>();
+            EXPECT_TRUE(co_await missing.find_first({.where_ = record::column<"v">() == "absent"}));
+            co_await db.in_transaction([](db_transaction& tx) -> task<void> {
+                (void)co_await tx.execute("UPDATE records SET v = 'rolled back'");
+                co_await tx.rollback();
+            });
+            EXPECT_EQ(cache.table_generation("records"), initial);
+            auto pending = cached.query(rows);
+            co_await db.in_transaction([](db_transaction& tx) -> task<void> {
+                (void)co_await tx.execute("UPDATE records SET v = 'after'");
+            });
+            EXPECT_EQ(cache.table_generation("RECORDS"), (db_table_generation{initial.global_, initial.table_ + 1}));
+            expect_single_v(co_await std::move(pending), "after");
+            EXPECT_EQ(co_await read_one(db), "after");
+            co_await cache.invalidate_tags("RECORDS");
+            EXPECT_EQ(cache.table_generation("records"), (db_table_generation{initial.global_, initial.table_ + 2}));
+            co_await cache.clear();
+            EXPECT_EQ(cache.table_generation("records"), (db_table_generation{initial.global_ + 1, initial.table_ + 2}));
+            expect_single_v(held, "before");
+            EXPECT_TRUE(std::ranges::equal(held.front().at("b").raw_bytes().value(), as_bytes(std::string_view("\0\1\xff", 3))));
+        });
+        run_cached_client(*config, store, {.key_prefix_ = "tenant:b"}, [](db_client& connected) -> task<void> {
+            const auto cache = connected.executor().query_result_cache();
+            EXPECT_EQ(cache.table_generation("records"), db_table_generation{});
+            co_await cache.invalidate_tags("records");
+            EXPECT_EQ(cache.table_generation("records"), (db_table_generation{0, 1}));
+        });
+    }
+    if (!exercised) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT or RUVIA_MARIA_PREPARED_PORT";
+    }
+}
 
 TEST(Ruvia, db_query_result_cache_live_policy_is_bound_to_executor_not_sql) {
     using namespace ruvia;
@@ -388,7 +457,7 @@ TEST(Ruvia, db_query_result_cache_postgresql_explicit_batch_keeps_committed_pref
                     ADD_FAILURE();
                     co_return;
                 }
-                const auto sz = store->entries_.begin()->second.size();
+                const auto sz = store->entries_.begin()->second->size();
                 co_await db.query_result_cache().clear();
                 store->max_entry_bytes_ = sz;
                 (void)co_await outside.execute("UPDATE " + mixed + " SET label = $1", "fits");

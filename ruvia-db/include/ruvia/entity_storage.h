@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <ratio>
 #include <span>
 #include <stdexcept>
@@ -422,6 +423,12 @@ void assign_entity_value(t_type& out, v_type&& value) {
         } else {
             out = static_cast<t_type>(value);
         }
+    } else if constexpr ((std::same_as<t_type, std::string> || std::same_as<t_type, model_string>) && (is_ruvia_json_value<raw_v_type> || is_ruvia_json_object<raw_v_type>)) {
+        if constexpr (movable_rvalue) {
+            assign_entity_value(out, std::move(value).take_string());
+        } else {
+            assign_entity_value(out, value.view());
+        }
     } else if constexpr (std::is_same_v<t_type, model_string>) {
         if constexpr (movable_rvalue && std::is_same_v<raw_v_type, model_string>) {
             commit_entity_value(out, std::move(value));
@@ -481,33 +488,20 @@ void assign_entity_value(t_type& out, v_type&& value) {
         if constexpr (movable_rvalue && std::is_same_v<raw_v_type, t_type>) {
             t_type owned(std::move(value));
             commit_entity_value(out, std::move(owned));
+        } else if constexpr (movable_rvalue && is_ruvia_array<raw_v_type> && requires { { std::move(value).take_items() } -> std::same_as<t_type>; }) {
+            commit_entity_value(out, std::move(value).take_items());
         } else if constexpr (std::is_arithmetic_v<element_type> && is_exact_element_range<v_type, element_type>()) {
             t_type owned(value.begin(), value.end());
             commit_entity_value(out, std::move(owned));
-        } else if constexpr (std::is_same_v<element_type, std::string>) {
-            auto owned = entity_value_slot<t_type>::make_value();
-            owned.reserve(value.size());
-            if constexpr (movable_rvalue && std::is_same_v<std::remove_cvref_t<decltype(*value.begin())>, std::string>) {
-                for (auto& item : value) {
-                    owned.emplace_back(std::move(item));
-                }
-            } else {
-                for (const auto& item : value) {
-                    owned.emplace_back(std::string_view(item));
-                }
-            }
-            commit_entity_value(out, std::move(owned));
         } else {
-            auto owned = entity_value_slot<t_type>::make_value();
+            t_type owned;
             owned.reserve(value.size());
-            for (auto& item : value) {
-                auto element = entity_value_slot<element_type>::make_value();
-                if constexpr (movable_rvalue) {
-                    assign_entity_value(element, std::move(item));
+            for (auto&& item : value) {
+                if constexpr (movable_rvalue && !std::ranges::borrowed_range<v_type>) {
+                    assign_entity_value(owned.emplace_back(), std::move(item));
                 } else {
-                    assign_entity_value(element, item);
+                    assign_entity_value(owned.emplace_back(), item);
                 }
-                owned.push_back(std::move(element));
             }
             commit_entity_value(out, std::move(owned));
         }

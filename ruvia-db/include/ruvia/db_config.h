@@ -106,7 +106,7 @@ struct db_config final {
     db_statement_policy statement_policy_{db_statement_policy::cached};
 };
 
-// Query-result caching stores rows in Redis or a caller-supplied
+// Query-result caching stores rows in memory, Redis or a custom
 // db_query_cache_store. The types are declared in every build so the public
 // layout does not depend on feature macros. A result whose entry the store
 // rejects via accepts_entry_size() is returned but not stored. Concurrent
@@ -119,7 +119,7 @@ struct db_cache_config final {
     std::string key_prefix_{"ruvia:query-result-cache"};
 };
 
-// 字符串表示本 Worker 已注册的 Redis 别名；自定义存储不能为 nullptr。
+// 字符串表示本 Worker 已注册的 Redis 别名；内存或自定义存储不能为 nullptr。
 using db_query_cache_backend = std::variant<std::string, std::shared_ptr<db_query_cache_store>>;
 
 struct db_query_cache_registration final {
@@ -140,7 +140,7 @@ struct db_cache_options final {
 struct db_registration_config final {
     borrowed_text alias_{"default"};
     db_config config_{};
-    // 未启用 Redis 时，注册查询缓存必须选择自定义存储。
+    // 未启用 Redis 时，注册查询缓存必须选择内存或自定义存储。
     std::optional<db_query_cache_registration> query_cache_{};
 };
 

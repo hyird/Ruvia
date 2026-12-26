@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -117,11 +118,23 @@ public:
             "end; "
             "return #KEYS") {}
 
-    task<std::optional<std::string>> get(std::string_view key, operation_options options) override {
-        return redis_.with_options(std::move(options)).get(key);
+    task<db_cache_snapshot> get(std::optional<std::string_view> key, std::span<const std::string_view> generation_keys, operation_options options) override {
+        if (!key && generation_keys.empty()) {
+            return empty_snapshot();
+        }
+        // MGET snapshots the payload and its fences in one Redis operation.
+        std::vector<std::string_view> keys;
+        if (key) {
+            keys.reserve(1 + generation_keys.size());
+            keys.push_back(*key);
+            keys.insert(keys.end(), generation_keys.begin(), generation_keys.end());
+            generation_keys = keys;
+        }
+        auto op = redis_.with_options(std::move(options)).mget(generation_keys);
+        return finish_get(std::move(op), generation_keys.size(), key.has_value());
     }
 
-    task<bool> set(std::string_view key, std::string_view value, std::chrono::milliseconds ttl, operation_options options) override {
+    task<bool> set(std::string_view key, std::string value, std::chrono::milliseconds ttl, operation_options options) override {
         auto op = redis_.with_options(std::move(options)).set(key, value, {.expiration_ = redis_set_expiration::expires_after(ttl)});
         return finish_set(std::move(op));
     }
@@ -142,25 +155,24 @@ public:
         return clear_redis_pattern(redis_, redis_prefix_pattern(std::string(prefix)), std::move(options));
     }
 
-    bool accepts_entry_size(std::size_t encoded_bytes) const noexcept override {
-        if (!max_entry_reply_bytes_.has_value()) {
+    bool accepts_entry_size(std::size_t encoded_bytes, std::size_t generation_count) const noexcept override {
+        if (!max_entry_reply_bytes_) {
             return true;
         }
-        const auto reply_bytes = try_resp_bulk_serialized_size(encoded_bytes);
-        return reply_bytes.has_value() && *reply_bytes <= *max_entry_reply_bytes_;
-    }
-
-    task<std::vector<std::uint64_t>> get_generations(std::span<const std::string_view> generation_keys, operation_options options) override {
-        if (generation_keys.empty()) {
-            return empty_generations_task();
+        const auto payload = try_resp_bulk_serialized_size(encoded_bytes);
+        if (!payload || *payload > *max_entry_reply_bytes_ || generation_count == (std::numeric_limits<std::size_t>::max)()) {
+            return false;
         }
-        auto op = redis_.with_options(std::move(options)).mget(generation_keys);
-        return finish_get_generations(std::move(op), generation_keys.size());
+        // A counter can grow before the next read, even for a stale entry.
+        const auto remaining = *max_entry_reply_bytes_ - *payload;
+        const auto header = resp_header_serialized_size(1 + generation_count);
+        const auto counter = resp_bulk_serialized_size(std::numeric_limits<std::uint64_t>::digits10 + 1);
+        return header <= remaining && generation_count <= (remaining - header) / counter;
     }
 
     task<bool> compare_and_set(
         std::string_view key,
-        std::string_view value,
+        std::string value,
         std::chrono::milliseconds ttl,
         std::span<const db_cache_generation_expectation> expected_generations,
         operation_options options) override {
@@ -203,27 +215,32 @@ private:
         co_return result.applied();
     }
 
-    static task<std::vector<std::uint64_t>> empty_generations_task() {
-        co_return std::vector<std::uint64_t>{};
+    static task<db_cache_snapshot> empty_snapshot() {
+        co_return db_cache_snapshot{};
     }
 
-    static task<std::vector<std::uint64_t>> finish_get_generations(task<std::vector<std::optional<std::string>>> op, std::size_t expected_size) {
-        const auto values = co_await std::move(op);
+    static task<db_cache_snapshot> finish_get(task<std::vector<std::optional<std::string>>> op, std::size_t expected_size, bool has_key) {
+        auto values = co_await std::move(op);
         if (values.size() != expected_size) {
-            throw db_error(backend_error_code::protocol_error, std::nullopt, "Redis MGET generation count mismatch");
+            throw db_error(backend_error_code::protocol_error, std::nullopt, "Redis MGET snapshot size mismatch");
         }
-        std::vector<std::uint64_t> result;
-        result.reserve(values.size());
-        for (const auto& item : values) {
-            if (!item.has_value()) {
-                result.push_back(0);
+        db_cache_snapshot result;
+        if (has_key && values.front()) {
+            result.value_ = std::make_shared<const std::string>(std::move(*values.front()));
+        }
+        const std::size_t first = has_key ? 1U : 0U;
+        result.generations_.reserve(values.size() - first);
+        for (std::size_t index = first; index < values.size(); ++index) {
+            const auto& item = values[index];
+            if (!item) {
+                result.generations_.push_back(0);
                 continue;
             }
             const auto parsed = parse_integer<std::uint64_t>(*item);
-            if (!parsed.has_value()) {
+            if (!parsed) {
                 throw db_error(backend_error_code::protocol_error, std::nullopt, "Redis query cache generation value is invalid");
             }
-            result.push_back(*parsed);
+            result.generations_.push_back(*parsed);
         }
         co_return result;
     }

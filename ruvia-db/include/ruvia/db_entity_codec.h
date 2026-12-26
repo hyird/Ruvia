@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -43,7 +44,8 @@ template <db_mapped_value t_type>
     }
 }
 
-template <db_mapped_value t_type>
+template <typename t_type>
+    requires(db_mapped_value<t_type> || std::same_as<t_type, std::string_view>)
 [[nodiscard]] t_type decode_non_null_field(const db_field& field) {
     if constexpr (is_optional<t_type>::value) {
         using value_type = typename is_optional<t_type>::value_type;
@@ -96,49 +98,61 @@ class db_entity_row_decoder final {
     static constexpr auto missing_column = (std::numeric_limits<std::size_t>::max)();
 
 public:
+    db_entity_row_decoder() {
+        selected_.fill(true);
+    }
+
     explicit db_entity_row_decoder(const std::array<bool, column_count>& selected, bool wildcard = false) :
         selected_(selected),
         wildcard_(wildcard) {}
 
+    void bind(std::span<const std::string> names) {
+        bool ordered = names.size() == column_count;
+        for_each_descriptor<columns_type>([&]<typename column_type, std::size_t i> {
+            ordered = ordered && names[i] == column_type::name.view();
+        });
+        for_each_descriptor<columns_type>([&]<typename column_type, std::size_t i> {
+            if (!selected_[i] && !wildcard_) {
+                indices_[i] = missing_column;
+                return;
+            }
+            if (ordered) {
+                indices_[i] = i;
+                return;
+            }
+            std::size_t match_index = missing_column;
+            for (std::size_t j = 0; j < names.size(); ++j) {
+                if (names[j] == column_type::name.view()) {
+                    if (match_index != missing_column) {
+                        throw conversion_error(conversion_error::code_type::invalid_format, "database result has ambiguous mapped column names");
+                    }
+                    match_index = j;
+                }
+            }
+            if (selected_[i] && match_index == missing_column) {
+                throw conversion_error(conversion_error::code_type::missing_column, "database result has no such column");
+            }
+            indices_[i] = match_index;
+        });
+        schema_ = names;
+    }
+
+    template <typename target_type>
+    void decode_into(target_type& result, const db_row& row) const {
+        for_each_descriptor<columns_type>([&]<typename column_type, std::size_t i> {
+            if (indices_[i] != missing_column) {
+                decode_entity_field<target_type, column_type>(result, row[indices_[i]]);
+            }
+        });
+    }
+
     [[nodiscard]] e_type decode(const db_row& row) {
         const auto names = row.column_names();
         if (!schema_ || schema_->data() != names.data() || schema_->size() != names.size()) {
-            bool ordered = names.size() == column_count;
-            for_each_descriptor<columns_type>([&]<typename column_type, std::size_t i> {
-                ordered = ordered && names[i] == column_type::name.view();
-            });
-            for_each_descriptor<columns_type>([&]<typename column_type, std::size_t i> {
-                if (ordered) {
-                    indices_[i] = i;
-                    return;
-                }
-                if (!selected_[i] && !wildcard_) {
-                    indices_[i] = missing_column;
-                    return;
-                }
-                std::size_t match_index = missing_column;
-                for (std::size_t j = 0; j < names.size(); ++j) {
-                    if (names[j] == column_type::name.view()) {
-                        if (match_index != missing_column) {
-                            throw conversion_error(conversion_error::code_type::invalid_format, "database result has ambiguous mapped column names");
-                        }
-                        match_index = j;
-                    }
-                }
-                indices_[i] = match_index;
-            });
-            schema_ = names;
+            bind(names);
         }
         e_type result;
-        for_each_descriptor<columns_type>([&]<typename column_type, std::size_t i> {
-            if (!selected_[i] && (!wildcard_ || indices_[i] == missing_column)) {
-                return;
-            }
-            if (indices_[i] == missing_column) {
-                throw conversion_error(conversion_error::code_type::missing_column, "database result has no such column");
-            }
-            decode_entity_field<e_type, column_type>(result, row[indices_[i]]);
-        });
+        decode_into(result, row);
         result.clear_dirty();
         return result;
     }
@@ -252,6 +266,19 @@ db_value entity_db_value(const t_type& value) {
 
 namespace ruvia {
 
+template <typename projection_type, typename callback_type>
+    requires detail::db_borrowed_visit<projection_type, callback_type>
+void db_rows::for_each_borrowed(callback_type&& visit) const& {
+    using view_type = db_projection_view<projection_type>;
+    detail::db_entity_row_decoder<view_type> decoder;
+    decoder.bind(column_names());
+    for (const auto row : *this) {
+        view_type view;
+        decoder.decode_into(view.storage(), row);
+        visit(std::as_const(view));
+    }
+}
+
 // Decoding owns every text/array element independently of db_rows. SQL NULL
 // requires an optional destination; malformed values keep conversion_error.
 template <db_mapped_value value_type>
@@ -271,9 +298,7 @@ template <db_mapped_value value_type>
 template <typename entity_type>
     requires(db_entity<entity_type> || db_projection<entity_type>)
 [[nodiscard]] entity_type decode_db_row(const db_row& row) {
-    std::array<bool, std::tuple_size_v<typename entity_type::columns_type>> selected;
-    selected.fill(true);
-    detail::db_entity_row_decoder<entity_type> decoder(selected);
+    detail::db_entity_row_decoder<entity_type> decoder;
     return decoder.decode(row);
 }
 
@@ -281,9 +306,7 @@ template <typename entity_type>
     requires(db_entity<entity_type> || db_projection<entity_type>)
 [[nodiscard]] entity_rows<entity_type> decode_db_rows(const db_rows& rows) {
     auto result = detail::db_result_access::make_entity_rows<entity_type>(rows.size());
-    std::array<bool, std::tuple_size_v<typename entity_type::columns_type>> selected;
-    selected.fill(true);
-    detail::db_entity_row_decoder<entity_type> decoder(selected);
+    detail::db_entity_row_decoder<entity_type> decoder;
     for (const auto& row : rows) {
         result.push_back(decoder.decode(row));
     }

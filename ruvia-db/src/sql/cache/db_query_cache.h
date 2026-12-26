@@ -13,10 +13,12 @@
 #include <string_view>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "ruvia/db_query.h"
 #include "ruvia/db_query_cache_store.h"
+#include "ruvia/db_query_result_cache.h"
 #include "ruvia/db_result.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
@@ -46,14 +48,13 @@ inline constexpr std::array<std::string_view, db_cache_shapes.size()> db_cache_s
 // The key prefix of one alias's cache entries.
 [[nodiscard]] std::string db_cache_prefix(std::string_view name_space, std::string_view alias, const db_config_storage& config);
 
-// Builds the backing-store generation counter key for a normalized tag (`__global__` for namespace-wide invalidation).
+// Builds a backing-store counter key from a normalized dependency tag.
 [[nodiscard]] std::string db_cache_generation_key(std::string_view prefix, std::string_view normalized_tag);
 
 // Normalized table tags modified by a DDL or DML statement.
 void extract_sql_write_tags(std::string_view sql, std::vector<std::string>& out_tags, bool& out_wildcard, db_driver dialect = db_driver::unspecified);
 
 // Key functions take the immutable prefix already built for this cache owner.
-void append_db_cache_id_keys(std::vector<std::string>& keys, std::string_view prefix, std::string_view id);
 [[nodiscard]] std::string db_cache_key(std::string_view prefix, std::string_view id, db_cache_shape shape, std::string_view sql, std::span<const db_value> params, db_driver driver);
 
 // The deferred database statement behind a cached step.
@@ -124,8 +125,9 @@ public:
     // even when ordinary cache operations have been stopped.
     [[nodiscard]] task<void> invalidate_committed_writes(const db_write_set& writes, request_io_metrics* io_metrics);
     [[nodiscard]] std::string key(std::string_view id, db_cache_shape shape, const db_statement& statement, db_driver driver) const;
-    // Serves the step from the cache if generations match, or reads from `database` and stores via atomic CAS.
-    [[nodiscard]] task<db_rows> wrap(std::optional<std::chrono::milliseconds> duration, std::string key, std::vector<std::string> tags, db_cache_query database, operation_options options, operation_deadline deadline, std::optional<std::vector<std::string>> precomputed_read_tags = std::nullopt);
+    [[nodiscard]] std::optional<db_table_generation> table_generation(std::string_view table) const;
+    // Called only by a running plan. A shared hit doesn't start a cache task.
+    [[nodiscard]] std::variant<db_rows, task<db_rows>> wrap(std::optional<std::chrono::milliseconds> duration, std::string key, std::vector<std::string> tags, db_cache_query database, operation_options options, operation_deadline deadline, std::optional<std::vector<std::string>> precomputed_read_tags);
     [[nodiscard]] task<void> remove(std::span<const std::string_view> ids, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
     [[nodiscard]] task<void> invalidate_tags(std::span<const std::string_view> tags, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
     [[nodiscard]] task<void> clear(request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
@@ -162,7 +164,16 @@ private:
     void require_open() const;
     void require_running(const stop_token& stop) const;
     void check_wait(sleep_status status, const stop_source& signal, const stop_token& stop, const operation_deadline& deadline) const;
-    task<db_rows> query(std::string key, std::chrono::milliseconds duration, std::vector<std::string> entry_tags, std::optional<std::vector<std::string>> precomputed_read_tags, db_cache_query database, operation_options options, operation_deadline deadline);
+    struct lookup final {
+        std::chrono::steady_clock::time_point started_{std::chrono::steady_clock::now()};
+        std::vector<std::string> gen_keys_;
+        std::vector<std::string_view> gen_key_views_;
+        // Disengaged only when the asynchronous lookup is still required.
+        std::optional<std::vector<std::uint64_t>> generations_;
+    };
+    [[nodiscard]] std::optional<db_rows> consume_snapshot(lookup& read, db_cache_snapshot snapshot, std::span<const std::string> tags, const operation_options& options, const operation_deadline& deadline) const;
+    [[nodiscard]] std::optional<db_rows> read_shared(lookup& read, std::string_view key, std::span<const std::string> tags, const operation_options& options, const operation_deadline& deadline) const;
+    task<db_rows> query(std::string key, std::chrono::milliseconds duration, std::vector<std::string> entry_tags, lookup read, db_cache_query database, operation_options options, operation_deadline deadline);
     void index_fill_dependencies(fill& listed);
     void unindex_fill_dependencies(const fill& ended) noexcept;
     void unlist_fill(const fill& ended) noexcept;

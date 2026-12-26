@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -16,17 +17,17 @@
 
 namespace ruvia::detail {
 
+inline constexpr std::string_view db_cache_generation_prefix = "gen:";
 inline constexpr std::string_view db_cache_global_generation_tag = "__global__";
 inline constexpr std::string_view db_cache_id_generation_tag_prefix = "id:";
 // Keep generation counters shared across deployments, but never read an
 // entry written by a deployment with different wire/dependency semantics.
-inline constexpr std::string_view db_cache_id_entry_prefix = "v4:id:";
-inline constexpr std::string_view db_cache_sql_entry_prefix = "v4:sql:";
+inline constexpr std::string_view db_cache_id_entry_prefix = "v5:id:";
+inline constexpr std::string_view db_cache_sql_entry_prefix = "v5:sql:";
 inline constexpr std::size_t db_cache_digest_text_bytes = 64U;
 
 struct validated_cache_frame final {
     bool tags_match_{false};
-    std::vector<std::uint64_t> generations_{};
     std::size_t row_count_{0};
     std::size_t col_count_{0};
     std::string_view columns_bytes_{};
@@ -72,9 +73,10 @@ inline void dedup_sorted_tags(std::vector<std::string>& tags) {
 
 [[nodiscard]] std::optional<validated_cache_frame> validate_db_cache_frame(
     std::string_view raw_bytes,
-    std::span<const std::string> expected_tags);
+    std::span<const std::string> expected_tags,
+    std::span<const std::uint64_t> current_generations);
 
-[[nodiscard]] db_rows materialize_cached_rows(const validated_cache_frame& frame);
+[[nodiscard]] db_rows materialize_cached_rows(const validated_cache_frame& frame, std::shared_ptr<const std::string> shared_frame);
 
 [[nodiscard]] std::optional<std::string> try_extract_id_generation_tag(
     std::string_view prefix,

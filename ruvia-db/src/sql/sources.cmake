@@ -3,6 +3,7 @@ ruvia_feature(DB FEATURE DATABASE PUBLIC
         src/integration/worker_capabilities_db.cpp
 
         src/sql/cache/db_query_cache.cpp
+        src/sql/cache/memory_query_cache_store.cpp
 
         src/sql/execution/db_client.cpp
         src/sql/execution/db_command_set.cpp

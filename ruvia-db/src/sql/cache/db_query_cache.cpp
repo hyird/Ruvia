@@ -14,6 +14,7 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
@@ -33,6 +34,23 @@ task<db_rows> db_cache_query::operator()(operation_options options) && {
 
 namespace {
 
+// External tags (including SQL identifiers) must never alias the namespace
+// or id fences. Escape the escape prefix itself to keep this mapping injective.
+void escape_external_tag(std::string& text, std::size_t offset = 0) {
+    const auto tag = std::string_view(text).substr(offset);
+    if (tag == db_cache_global_generation_tag || tag.starts_with(db_cache_id_generation_tag_prefix) || tag.starts_with(':')) {
+        text.insert(offset, 1, ':');
+    }
+}
+
+[[nodiscard]] std::string normalized_generation_key(std::string_view prefix, std::string_view tag) {
+    auto key = db_cache_generation_key(prefix, tag);
+    const auto offset = key.size() - tag.size();
+    http_ascii_lowercase_in_place(key.data() + offset, tag.size());
+    escape_external_tag(key, offset);
+    return key;
+}
+
 // Snapshot borrowed tags as final store keys before creating a cold task.
 template <typename text_type>
 std::vector<std::string> generation_keys(std::string_view prefix, std::span<const text_type> tags, bool include_global) {
@@ -43,8 +61,7 @@ std::vector<std::string> generation_keys(std::string_view prefix, std::span<cons
     }
     for (const auto& tag : tags) {
         if (!tag.empty()) {
-            auto& key = keys.emplace_back(db_cache_generation_key(prefix, tag));
-            http_ascii_lowercase_in_place(key.data() + (key.size() - tag.size()), tag.size());
+            keys.push_back(normalized_generation_key(prefix, tag));
         }
     }
     dedup_sorted_tags(keys);
@@ -72,25 +89,10 @@ void rethrow_unless_ignorable_cache_store_error(const std::exception_ptr& failur
     }
 }
 
-[[nodiscard]] std::optional<validated_cache_frame> validate_cached_frame(
-    std::string_view bytes_value,
-    std::span<const std::string> expected_tags,
-    const operation_deadline& deadline,
-    bool ignore_errors) {
-    auto validated = validate_db_cache_frame(bytes_value, expected_tags);
-    if (deadline.expired()) {
-        throw_db_cache_timeout();
+void require_generation_count(const db_cache_snapshot& snapshot, std::size_t count) {
+    if (snapshot.generations_.size() != count) {
+        throw db_error(backend_error_code::protocol_error, std::nullopt, "database query cache generation count mismatch");
     }
-    if (!validated.has_value()) {
-        if (!ignore_errors) {
-            throw conversion_error(conversion_error::code_type::invalid_format, "invalid database query cache entry");
-        }
-        return std::nullopt;
-    }
-    if (!validated->tags_match_) {
-        return std::nullopt;
-    }
-    return validated;
 }
 
 }  // namespace
@@ -249,7 +251,7 @@ void db_query_cache_state::check_wait(sleep_status status, const stop_source& si
 }
 
 void db_query_cache_state::index_fill_dependencies(fill& listed) {
-    const std::size_t tag_offset = prefix_.size() + 4U;
+    const auto tag_offset = prefix_.size() + db_cache_generation_prefix.size();
     std::size_t indexed_count = 0;
     try {
         for (const auto& gk : listed.gen_keys_) {
@@ -283,7 +285,7 @@ void db_query_cache_state::index_fill_dependencies(fill& listed) {
 }
 
 void db_query_cache_state::unindex_fill_dependencies(const fill& ended) noexcept {
-    const std::size_t tag_offset = prefix_.size() + 4U;
+    const auto tag_offset = prefix_.size() + db_cache_generation_prefix.size();
     for (const auto& gk : ended.gen_keys_) {
         const auto tag = std::string_view(gk).substr(tag_offset);
         if (tag == db_cache_global_generation_tag) {
@@ -319,7 +321,7 @@ void db_query_cache_state::invalidate_fills_by_generation_keys(std::span<const s
     if (fills_.empty()) {
         return;
     }
-    const std::size_t tag_offset = prefix_.size() + 4U;
+    const auto tag_offset = prefix_.size() + db_cache_generation_prefix.size();
     for (const auto& gk : gen_keys) {
         if (gk.size() >= tag_offset && std::string_view(gk).substr(tag_offset) == db_cache_global_generation_tag) {
             for (auto& [key_view, listed] : fills_) {
@@ -346,40 +348,80 @@ std::string db_query_cache_state::key(std::string_view id, db_cache_shape shape,
     return db_cache_key(prefix_, id, shape, statement.sql(), statement.params(), driver);
 }
 
-task<db_rows> db_query_cache_state::wrap(
+std::optional<db_table_generation> db_query_cache_state::table_generation(std::string_view table) const {
+    require_open();
+    if (table.empty()) {
+        throw std::invalid_argument("database query cache table must not be empty");
+    }
+    const auto global = db_cache_generation_key(prefix_, db_cache_global_generation_tag);
+    const auto key = normalized_generation_key(prefix_, table);
+    const std::string_view keys[]{global, key};
+    const auto snapshot = store_->get_shared(std::nullopt, keys);
+    if (!snapshot) {
+        return std::nullopt;
+    }
+    require_generation_count(*snapshot, std::size(keys));
+    return db_table_generation{snapshot->generations_[0], snapshot->generations_[1]};
+}
+
+std::optional<db_rows> db_query_cache_state::consume_snapshot(lookup& read, db_cache_snapshot snapshot, std::span<const std::string> tags, const operation_options& options, const operation_deadline& deadline) const {
+    require_running(options.stop_token_);
+    if (deadline.expired()) {
+        throw_db_cache_timeout();
+    }
+    require_generation_count(snapshot, tags.size());
+    // A miss or stale entry still fences the fill with this very same read.
+    read.generations_.emplace(std::move(snapshot.generations_));
+    if (!snapshot.value_) {
+        return std::nullopt;
+    }
+    const auto frame = validate_db_cache_frame(*snapshot.value_, tags, *read.generations_);
+    if (deadline.expired()) {
+        throw_db_cache_timeout();
+    }
+    if (!frame) {
+        if (!ignore_errors_) {
+            throw conversion_error(conversion_error::code_type::invalid_format, "invalid database query cache entry");
+        }
+        return std::nullopt;
+    }
+    if (!frame->tags_match_) {
+        return std::nullopt;
+    }
+    return materialize_cached_rows(*frame, std::move(snapshot.value_));
+}
+
+std::optional<db_rows> db_query_cache_state::read_shared(lookup& read, std::string_view key, std::span<const std::string> tags, const operation_options& options, const operation_deadline& deadline) const {
+    read.generations_.reset();
+    try {
+        if (auto snapshot = store_->get_shared(key, read.gen_key_views_)) {
+            return consume_snapshot(read, std::move(*snapshot), tags, options, deadline);
+        }
+    } catch (...) {
+        rethrow_unless_ignorable_cache_store_error(std::current_exception(), deadline, ignore_errors_);
+        // An ignored failure is not a request for a second, asynchronous read.
+        read.generations_.emplace();
+    }
+    return std::nullopt;
+}
+
+std::variant<db_rows, task<db_rows>> db_query_cache_state::wrap(
     std::optional<std::chrono::milliseconds> duration,
     std::string key,
-    std::vector<std::string> tags,
+    std::vector<std::string> entry_tags,
     db_cache_query database,
     operation_options options,
     operation_deadline deadline,
     std::optional<std::vector<std::string>> precomputed_read_tags) {
     require_open();
-    return query(std::move(key), duration.value_or(duration_), std::move(tags), std::move(precomputed_read_tags), std::move(database), std::move(options), deadline);
-}
-
-task<db_rows> db_query_cache_state::query(
-    std::string key,
-    std::chrono::milliseconds duration,
-    std::vector<std::string> entry_tags,
-    std::optional<std::vector<std::string>> precomputed_read_tags,
-    db_cache_query database,
-    operation_options caller_options,
-    operation_deadline deadline) {
-    const linked_operation_options linked(caller_options, stop_.token());
-    const operation_options& options = linked.options();
     require_running(options.stop_token_);
-    const auto started = std::chrono::steady_clock::now();
+    lookup read;
 
     std::erase_if(entry_tags, [](const std::string& tag) {
         return tag.empty();
     });
     for (auto& tag : entry_tags) {
         http_ascii_lowercase_in_place(tag.data(), tag.size());
-    }
-    entry_tags.emplace_back(db_cache_global_generation_tag);
-    if (auto id_tag = try_extract_id_generation_tag(prefix_, key); id_tag.has_value()) {
-        entry_tags.push_back(std::move(*id_tag));
     }
     if (precomputed_read_tags.has_value()) {
         entry_tags.insert(
@@ -389,40 +431,57 @@ task<db_rows> db_query_cache_state::query(
         dedup_sorted_tags(entry_tags);
     } else if (!extract_sql_read_tags(database.sql(), entry_tags, database.driver())) {
         // Explicit tags add dependencies; they cannot make ambiguous SQL cacheable.
+        return query(std::move(key), duration.value_or(duration_), {}, std::move(read), std::move(database), std::move(options), deadline);
+    }
+
+    for (auto& tag : entry_tags) {
+        escape_external_tag(tag);
+    }
+    entry_tags.emplace_back(db_cache_global_generation_tag);
+    if (auto id_tag = try_extract_id_generation_tag(prefix_, key)) {
+        entry_tags.push_back(std::move(*id_tag));
+    }
+    read.gen_keys_.reserve(entry_tags.size());
+    read.gen_key_views_.reserve(entry_tags.size());
+    for (const auto& tag : entry_tags) {
+        read.gen_keys_.push_back(db_cache_generation_key(prefix_, tag));
+        read.gen_key_views_.emplace_back(read.gen_keys_.back());
+    }
+    if (auto rows = read_shared(read, key, entry_tags, options, deadline)) {
+        return std::move(*rows);
+    }
+    return query(std::move(key), duration.value_or(duration_), std::move(entry_tags), std::move(read), std::move(database), std::move(options), deadline);
+}
+
+task<db_rows> db_query_cache_state::query(
+    std::string key,
+    std::chrono::milliseconds duration,
+    std::vector<std::string> entry_tags,
+    lookup read,
+    db_cache_query database,
+    operation_options caller_options,
+    operation_deadline deadline) {
+    const linked_operation_options linked(caller_options, stop_.token());
+    const operation_options& options = linked.options();
+    require_running(options.stop_token_);
+    if (entry_tags.empty()) {
         co_return co_await std::move(database)(options);
     }
-
-    std::vector<std::string> gen_keys;
-    gen_keys.reserve(entry_tags.size());
-    for (const auto& tag : entry_tags) {
-        gen_keys.push_back(db_cache_generation_key(prefix_, tag));
-    }
-    const std::vector<std::string_view> gen_key_views(gen_keys.begin(), gen_keys.end());
-
+    auto& gen_keys = read.gen_keys_;
+    const auto& gen_key_views = read.gen_key_views_;
     for (;;) {
-        std::optional<std::string> bytes_value;
-        bool store_read_ok = true;
-        try {
-            bytes_value = co_await store_->get(key, remaining_cache_options(options, deadline));
-        } catch (...) {
-            store_read_ok = false;
-            rethrow_unless_ignorable_cache_store_error(std::current_exception(), deadline, ignore_errors_);
-        }
-        require_running(options.stop_token_);
-        if (store_read_ok && bytes_value.has_value()) {
-            if (const auto frame = validate_cached_frame(*bytes_value, entry_tags, deadline, ignore_errors_)) {
-                bool gen_match = false;
-                try {
-                    gen_match = (co_await store_->get_generations(gen_key_views, remaining_cache_options(options, deadline))) == frame->generations_;
-                } catch (...) {
-                    rethrow_unless_ignorable_cache_store_error(std::current_exception(), deadline, ignore_errors_);
+        if (!read.generations_) {
+            try {
+                auto snapshot = co_await store_->get(key, gen_key_views, remaining_cache_options(options, deadline));
+                if (auto rows = consume_snapshot(read, std::move(snapshot), entry_tags, options, deadline)) {
+                    co_return std::move(*rows);
                 }
-                require_running(options.stop_token_);
-                if (gen_match) {
-                    co_return materialize_cached_rows(*frame);
-                }
+            } catch (...) {
+                rethrow_unless_ignorable_cache_store_error(std::current_exception(), deadline, ignore_errors_);
+                read.generations_.emplace();
             }
         }
+        require_running(options.stop_token_);
         const auto running = fills_.find(key);
         if (running == fills_.end()) {
             break;
@@ -444,6 +503,9 @@ task<db_rows> db_query_cache_state::query(
             }
             co_return clone_db_rows(*joined->shared_rows_);
         }
+        if (auto rows = read_shared(read, key, entry_tags, options, deadline)) {
+            co_return std::move(*rows);
+        }
     }
 
     // Moving the vector into the fill preserves its elements and gen_key_views.
@@ -452,29 +514,21 @@ task<db_rows> db_query_cache_state::query(
         throw_db_cache_timeout();
     }
 
-    // Record read-time generations BEFORE reading the database so concurrent commits advance CAS and prevent stale writes.
-    std::vector<std::uint64_t> read_gens;
-    try {
-        read_gens = co_await store_->get_generations(gen_key_views, remaining_cache_options(options, deadline));
-    } catch (...) {
-        rethrow_unless_ignorable_cache_store_error(std::current_exception(), deadline, ignore_errors_);
-    }
-    require_running(options.stop_token_);
-
+    const auto& read_gens = *read.generations_;
     auto rows = co_await std::move(database)(db_remaining_options(options, deadline));
     require_running(options.stop_token_);
     if (deadline.expired()) {
         throw_db_cache_timeout();
     }
 
-    const auto elapsed = std::chrono::floor<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
+    const auto elapsed = std::chrono::floor<std::chrono::milliseconds>(std::chrono::steady_clock::now() - read.started_);
     auto& filled = lead.get();
     if (filled.invalidated_ || read_gens.size() != filled.gen_keys_.size() || (elapsed >= duration && !filled.awaited_)) {
         co_return rows;
     }
 
     const std::size_t exact_entry_size = compute_db_cache_entry_size(entry_tags, rows);
-    const bool write_to_store = elapsed < duration && store_->accepts_entry_size(exact_entry_size);
+    const bool write_to_store = elapsed < duration && store_->accepts_entry_size(exact_entry_size, read_gens.size());
     if (!write_to_store) {
         if (!filled.awaited_) {
             co_return rows;
@@ -484,7 +538,12 @@ task<db_rows> db_query_cache_state::query(
         filled.phase_ = fill::phase::checking;
         bool current = false;
         try {
-            current = (co_await store_->get_generations(gen_key_views, remaining_cache_options(options, deadline))) == read_gens;
+            auto snapshot = store_->get_shared(std::nullopt, gen_key_views);
+            if (!snapshot) {
+                snapshot = co_await store_->get(std::nullopt, gen_key_views, remaining_cache_options(options, deadline));
+            }
+            require_generation_count(*snapshot, read_gens.size());
+            current = snapshot->generations_ == read_gens;
         } catch (...) {
             rethrow_unless_ignorable_cache_store_error(std::current_exception(), deadline, ignore_errors_);
         }
@@ -499,7 +558,7 @@ task<db_rows> db_query_cache_state::query(
         co_return rows;
     }
 
-    const auto encoded_bytes = encode_db_cache_entry(entry_tags, read_gens, rows, exact_entry_size);
+    auto encoded_bytes = encode_db_cache_entry(entry_tags, read_gens, rows, exact_entry_size);
     std::vector<db_cache_generation_expectation> expectations;
     expectations.reserve(filled.gen_keys_.size());
     for (std::size_t index = 0; index < filled.gen_keys_.size(); ++index) {
@@ -508,7 +567,7 @@ task<db_rows> db_query_cache_state::query(
     filled.phase_ = fill::phase::writing;
     bool stored = false;
     try {
-        stored = co_await store_->compare_and_set(filled.key_, encoded_bytes, duration - elapsed, expectations, remaining_cache_options(options, deadline));
+        stored = co_await store_->compare_and_set(filled.key_, std::move(encoded_bytes), duration - elapsed, expectations, remaining_cache_options(options, deadline));
     } catch (...) {
         rethrow_unless_ignorable_cache_store_error(std::current_exception(), deadline, ignore_errors_);
     }
@@ -686,6 +745,11 @@ void db_query_result_cache::expire_capability() noexcept {
     io_metrics_ = nullptr;
     options_ = {};
     request_stop_ = {};
+}
+
+std::optional<db_table_generation> db_query_result_cache::table_generation(std::string_view table) const {
+    registration_.require_active();
+    return state_->table_generation(table);
 }
 
 task<void> db_query_result_cache::remove(std::span<const std::string_view> ids) const {

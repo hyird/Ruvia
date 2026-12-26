@@ -85,7 +85,7 @@ flowchart TB
 | 公开头（`ruvia-db/include/ruvia/`） | 安装条件 | 职责摘要 | 对应章节 |
 | :--- | :--- | :--- | :--- |
 | [`"ruvia/entity_storage.h"`](../ruvia-db/include/ruvia/entity_storage.h) | 任一驱动 | 后端错误码、排序方向、`conversion_error`、`query_row_count`、`text_scalar`、实体值存储 `entity_value_storage` 与 CRTP 宿主 `entity_owner`、`entity_rows<T>`（包含 [`"ruvia/checked_integer.h"`](ruvia-http.md#api-checked-integer-h)；零 JSON / `model_schema` 依赖） | [3.1](#api-entity-storage-h) |
-| [`"ruvia/entity_interop.h"`](../ruvia-db/include/ruvia/entity_interop.h) | 任一驱动 | `any_entity` / `writable_entity` 概念、实体与行集 JSON 序列化（`append_json` / `to_json`）与 `RUVIA_MODEL` 双向互操作（`apply_model_patch` / `from_entity`） | [3.2](#api-entity-interop-h) |
+| [`"ruvia/entity_interop.h"`](../ruvia-db/include/ruvia/entity_interop.h) | 任一驱动 | 实体、行集与响应投影（`entity_view`、`entity_projection`、`project_as`）、JSON 序列化，以及 `RUVIA_MODEL` 互转（`apply_model_patch`、`from_entity`、`from_entity_view`） | [3.2](#api-entity-interop-h) |
 | [`"ruvia/db_result.h"`](../ruvia-db/include/ruvia/db_result.h) | `RUVIA_ENABLE_DATABASE` | 纯同步值/结果叶子头（零协程、零事件循环、零 `db_executor.h`）：`db_error_kind`、`db_error_info`、`db_error`、`db_value_type`、`db_value`、`db_parameter` / `db_parameter_pack`、`db_mapped_value`、`db_field` / `db_field_lookup`、`db_row`、`db_rows`、`db_exec_result` | [4.1](#api-db-executor-h) |
 | [`"ruvia/db_command_set.h"`](../ruvia-db/include/ruvia/db_command_set.h) | `RUVIA_ENABLE_DATABASE` | `db_command_set`、`db_copyable_surface`：执行器、事务与选项视图的统一 SQL 命令面 | [4.1](#api-db-executor-h) |
 | [`"ruvia/db_executor.h"`](../ruvia-db/include/ruvia/db_executor.h) | `RUVIA_ENABLE_DATABASE` | `db_executor` / `db_cached_executor`：池化执行、查询结果缓存、流式查询、事务回调与重试 | [4.1](#api-db-executor-h) |
@@ -107,7 +107,7 @@ flowchart TB
 | [`"ruvia/db_pg_schema.h"`](../ruvia-db/include/ruvia/db_pg_schema.h) | `RUVIA_ENABLE_POSTGRESQL` | PostgreSQL 专有 DDL、PL/pgSQL 与 TimescaleDB 扩展（`pg_schema`、`pg_procedure`、`pg_timescale` 及 DDL 选项结构，零 `db_pg_query.h` / `db_executor.h` 依赖） | [4.5](#api-db-pg-h) |
 | [`"ruvia/db_pg_repository.h"`](../ruvia-db/include/ruvia/db_pg_repository.h) | `RUVIA_ENABLE_POSTGRESQL` | PostgreSQL 专有 ORM 读写 Builder 非拥有适配器（`pg_query_builder<T>`、`pg_write_query_builder<T>`） | [4.5](#api-db-pg-h) |
 | [`"ruvia/db_config.h"`](../ruvia-db/include/ruvia/db_config.h) | `RUVIA_ENABLE_DATABASE` | `db_statement_policy`、`db_transaction_options`、`db_config`、`db_registration_config`、`db_cache_config`、`db_query_cache_registration`、`db_cache_options` 配置叶子头 | [4.6](#api-db-config-h) |
-| [`"ruvia/db_query_cache_store.h"`](../ruvia-db/include/ruvia/db_query_cache_store.h) | `RUVIA_ENABLE_DATABASE` | 可插拔数据库查询结果缓存后端接口 `db_query_cache_store` 与代际 CAS 期望 `db_cache_generation_expectation` | [4.7](#api-db-query-cache-store-h) |
+| [`"ruvia/db_query_cache_store.h"`](../ruvia-db/include/ruvia/db_query_cache_store.h) | `RUVIA_ENABLE_DATABASE` | 进程内查询缓存 `make_memory_query_cache_store`、可插拔存储 `db_query_cache_store` 与代际 CAS | [4.7](#api-db-query-cache-store-h) |
 | [`"ruvia/db_entity.h"`](../ruvia-db/include/ruvia/db_entity.h) | `RUVIA_ENABLE_DATABASE` | 声明式关系型实体宏（`RUVIA_DB_ENTITY`、`RUVIA_DB_RELATIONS`）、`db_relation_pack`、`valid_db_column_options`、实体存储 `db_entity_storage` 与 CRTP 宿主 `db_entity_base` / `db_projection_base`、列/关系描述符与类型安全引用 `db_field_reference` / `db_relation_reference`（纯同步，零 `db_executor.h` / `db_query.h` 依赖） | [5.1](#api-db-entity-h) |
 | [`"ruvia/db_entity_codec.h"`](../ruvia-db/include/ruvia/db_entity_codec.h) | `RUVIA_ENABLE_DATABASE` | 纯同步独立字段编解码与 `db_row` / `db_rows` 到实体映射（零 `db_executor.h` 依赖） | [5.2](#api-db-entity-codec-h) |
 | [`"ruvia/db_relations.h"`](../ruvia-db/include/ruvia/db_relations.h) | `RUVIA_ENABLE_DATABASE` | ORM 关联图规划、JOIN 解码与 Select-IN 批预加载引擎（`db_soft_delete_filter`） | [5.3](#api-db-repository-h) |
@@ -483,18 +483,48 @@ ruvia::task<void> list_page(ruvia::db_executor db) {
 
 安装条件：启用任一 SQL 或 Redis 驱动（公开包含 [`"ruvia/entity_storage.h"`](#api-entity-storage-h)、[`"ruvia/json_codec.h"`](ruvia-web.md#api-json-codec-h)、[`"ruvia/json_value.h"`](ruvia-web.md#api-json-value-h) 与 [`"ruvia/model_schema.h"`](ruvia-web.md#api-model-schema-h)；未包含本头的纯实体/存储调用方不承担 JSON 与模型 Schema 模板解析开销）。
 
-- **统一 JSON 与模型互转**：`to_json` / `append_json` 直接序列化任意 SQL 实体、SQL 投影、Redis 实体及其 `entity_rows<E>`（含已预加载的关系树与原样校验输出的 JSON/JSONB 列），因此可直接传入 `c.json(entity)` / `c.json(rows)`；`apply_model_patch`（仅暂存补丁实际出现的列，不克隆未触碰列与已预加载关系）与 `from_entity` 提供与 [`RUVIA_MODEL`](ruvia-web.md#api-model-schema-h) 的两阶段事务补丁和结构化映射。
-- **借用查询结果**：`from_entity` 和 `apply_model_patch` 只接受满足 `model_input_field` 的模型。仅序列化时可以声明 `RUVIA_REQUIRED_FIELD(name, ruvia::model_string_view)`，用 `proxy.set<"name">(row.get<"name">())` 借用稳定的字符串列；在 `to_json(proxy)` 完成前不要修改、移动或释放行及其存储。
+**先选返回值的寿命，再选字段。** `c.json(...)` 在调用时编码完成，返回的正文独立拥有字节。处理器如果直接返回模型或 `task<模型>`，框架会在处理器返回后才编码；这时让返回值持有实体或行集，不要借用局部变量。
+
+```cpp
+RUVIA_DB_ENTITY(user, "users",
+    RUVIA_DB_COLUMN(id, std::int64_t),
+    RUVIA_DB_COLUMN(name, std::string),
+    RUVIA_DB_COLUMN(internal_note, std::string));
+RUVIA_MODEL(user_out,
+    RUVIA_REQUIRED_FIELD(id, std::int64_t),
+    RUVIA_REQUIRED_FIELD(name, ruvia::model_string_view));
+
+template <typename T>
+RUVIA_TEMPLATE_MODEL(data_response, data_response<T>, RUVIA_REQUIRED_FIELD(data, T));
+
+// 同步编码，只输出 user_out 所声明的字段。
+ruvia::http_response show(ruvia::buffered_context& c, const user& row) {
+    return c.json(ruvia::from_entity_view<user_out>(row));
+}
+
+// 返回值持有原始行集。框架编码时才逐行投影，不建立第二份 DTO 数组。
+auto public_page(ruvia::entity_rows<user> rows) {
+    using page = ruvia::entity_projection<user_out, ruvia::entity_rows<user>>;
+    data_response<page> result;
+    result.set<"data">(std::move(rows));
+    return result;
+}
+```
+
+- **完整输出**：`E` 和 `entity_rows<E>` 本身可作输出字段。`data_response<ruvia::entity_rows<user>> result; result.set<"data">(std::move(rows));` 移交整批存储，**所有已设置的列和已加载的关系都会输出**，包括 `internal_note`。只想输出白名单字段时用上例的投影。借用已有对象而不转移所有权时，单个实体用 `entity_view<E>`，连续行集用 `std::span<const E>`，可直接传 `rows` 左值。
+- **只选部分字段**：`return ruvia::project_as<user_out>(std::move(row));` 或 `return ruvia::project_as<user_out>(std::move(rows));`；分别返回一个对象或一个数组的拥有型投影。移动返回值不会保存指向旧地址的视图，短字符串也可安全跨越挂起点。映射与格式错误在编码时报告。投影只控制输出，不改变 SQL 选列。
+- **立即借用**：`from_entity_view<Out>(row)` 返回实际 `Out`。`model_string_view`、只读 `span`、`entity_view`、`json_value` / `json_object` 的原文及嵌套关系可借用；拥有型字符串和模型容器仍构造自己的值，解析动态 JSON 仍需索引。必须保持源及所借用的存储存活、地址稳定且内容不变，直到最后一次使用。实体右值不可借用。不要把含借用 JSON 的结果当成独立快照。
+- **独立 DTO**：`from_entity<Model>(row)` 复制，`from_entity<Model>(std::move(row))` 移出匹配成员。`from_entity` 与 `apply_model_patch` 只接受 `model_input_field` 模型。`std::string` 与 `model_string` 之间可转移长文本；字节、同元素类型的连续数组和独占、完整的 JSON 原文可以交接缓冲区。元素布局不同的数组仍须逐个转换；位压缩的 `std::vector<bool>`、共享或借用的 JSON 切片不保证转移原地址。
 
 | 符号 / 声明 | 说明 |
 | --- | --- |
 | `template <typename t_type> concept any_entity` | 有 `columns_type`，且 `db_entity_type`、`db_projection_type` 或 `redis_entity_type` 之一等于自身的无 cvref 类型；即 `db_entity_base`、`db_projection_base` 或 `redis_entity_base` 的派生宿主（含对应宏） |
 | `template <typename t_type> concept writable_entity` | 除 `db_projection` 外的可写实体（`db_entity_base` 或 `redis_entity_base` 派生宿主） |
-| `template <any_entity entity_type> void append_json(std::string& output, const entity_type& entity, bytes_encoding binary_encoding = bytes_encoding::base64)` | 将已设置（`is_set`）的列与已加载的 SQL 关系追加序列化为 JSON 对象；`null` 态写 `null`，unset 列与未加载关系省略；标记为 `db_data_type::json` / `jsonb` 的字符串列经单值 JSON 语法校验后原样嵌入（非法 JSON 抛 `std::invalid_argument`） |
-| `template <any_entity entity_type> void append_json(std::string& output, const entity_rows<entity_type>& rows, bytes_encoding binary_encoding = bytes_encoding::base64)` | 将实体行集序列化为 JSON 数组 |
-| `template <any_entity entity_type> std::string to_json(const entity_type& entity, bytes_encoding binary_encoding = bytes_encoding::base64)` / `to_json(const entity_rows<entity_type>& rows, bytes_encoding binary_encoding = bytes_encoding::base64)` | 返回独立拥有的 JSON 字符串（可直接用于 `context::json(...)` 与 `test_request::json(...)`） |
-| `template <writable_entity entity_type, ruvia_model model_type> void apply_model_patch(entity_type& target, const model_type& patch)` | 从 [`RUVIA_MODEL`](ruvia-web.md#api-model-schema-h)（概念 `ruvia_model`）到实体的两阶段事务补丁：先在临时列存储中暂存补丁涉及的列——缺失模型字段保持原列不变，显式 `null` 调用 `set_null()`（目标列不可空抛 `std::invalid_argument`），有值字段按范围检查转换写入可写列（自动跳过 `read_only_` 与计算列）；全部通过后再提交至 `target`（不克隆未触碰列与已预加载关系，任一步抛异常时 `target` 原封不动） |
-| `template <ruvia_model model_type, any_entity entity_type> [[nodiscard]] model_type from_entity(const entity_type& source)` | 将实体/投影中已设置的列及已加载的 SQL 关系递归映射为 `RUVIA_MODEL`（含嵌套关系模型、数组与 `json_value` / `json_object` 解析）；unset 列与未加载关系保持模型对应字段未设置，不可空模型字段遇到实体 `null` 抛 `conversion_error(unexpected_null)` |
+| `append_json(output, source[, binary_encoding])` / `to_json(source[, binary_encoding])` | `source` 为 SQL 实体、SQL 投影、Redis 实体或其 `entity_rows<E>`。对象按声明顺序输出已设置列及已加载关系，`null` 写 `null`，未设置成员省略；行集输出数组。JSON/JSONB 字符串校验为单个 JSON 值后嵌入，非法时抛 `std::invalid_argument`；字节默认 Base64。默认编码与 `c.json`、`json_value::from`、嵌套字段相同 |
+| `entity_view<E>(const E& source)` | 只读借用单个实体；`get()` 返回 `const E&`；禁止临时所有者。行集直接借用 `rows.rows()` 或 `std::span<const E>` |
+| `project_as<Out>(Source&& source)` / `entity_projection<Out, Source>` | 只接收非 const 右值 `E` 或 `entity_rows<E>`；持有源、编码时逐个调用 `from_entity_view<Out>`。`source() const&` 只读访问源；`.clone()` 深拷贝源。可作为响应根值或嵌套在模型、容器中 |
+| `apply_model_patch(E& target, const Model& patch)` / `apply_model_patch(E& target, Model&& patch)` | 只更新输入中实际出现、同名且可写的列；跳过只读和计算列。缺失不变，显式 `null` 置空，非空列收到 `null` 抛 `std::invalid_argument`。左值复制，右值可移出已匹配的值。先暂存所有转换再提交，失败保证目标列、脏位及关系不变；不保证恢复右值源 |
+| `from_entity<Model>(const E& source)` / `from_entity<Model>(E&& source)` / `from_entity_view<Out>(const E& source)` | 按模型成员名递归映射列、已加载关系与数组，不按线名匹配。跳过未设置或未加载的成员；`NULL` 映射到非空字段报 `conversion_error(unexpected_null)`，动态 JSON 格式错误报 `invalid_format`，固定长度 `span` 长度不符报 `out_of_range`。右值源的已移出成员复位，未匹配成员保留；失败时源可能已部分移出 |
 
 ---
 
@@ -512,7 +542,7 @@ ruvia::task<void> list_page(ruvia::db_executor db) {
 
 按使用点选择公开头：独立客户端用 [`db_client.h`](../ruvia-db/include/ruvia/db_client.h)，宿主集成用 [`db_installer.h`](../ruvia-db/include/ruvia/db_installer.h)，池化执行器用 [`db_executor.h`](../ruvia-db/include/ruvia/db_executor.h)。接收独占会话、事务、流水线或流式结果的函数可分别包含 [`db_session.h`](../ruvia-db/include/ruvia/db_session.h)、[`db_transaction.h`](../ruvia-db/include/ruvia/db_transaction.h)、[`db_pipeline.h`](../ruvia-db/include/ruvia/db_pipeline.h)、[`db_stream_result.h`](../ruvia-db/include/ruvia/db_stream_result.h)。查询结果类型见 [`db_result.h`](../ruvia-db/include/ruvia/db_result.h)。
 
-编译门槛：启用 `RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL` 中的任一个即定义 `RUVIA_ENABLE_DATABASE`。配置见 [`"ruvia/db_config.h"`](#api-db-config-h)，实现自定义缓存存储需单独包含 [`"ruvia/db_query_cache_store.h"`](#api-db-query-cache-store-h)。`db_query_result_cache`、`db_executor::query_result_cache()` 与 `db_client` 接受自定义 `db_query_cache_store` 的构造重载随 `RUVIA_ENABLE_DATABASE` 始终可用；`db_client` 直接借用 `redis_executor` 的缓存构造重载需 `RUVIA_ENABLE_REDIS`。
+编译门槛：启用 `RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL` 中的任一个即定义 `RUVIA_ENABLE_DATABASE`。配置见 [`"ruvia/db_config.h"`](#api-db-config-h)，使用内存缓存或实现自定义存储需单独包含 [`"ruvia/db_query_cache_store.h"`](#api-db-query-cache-store-h)。`db_query_result_cache`、`db_executor::query_result_cache()` 与 `db_client` 接受 `db_query_cache_store` 的构造重载随 `RUVIA_ENABLE_DATABASE` 始终可用；`db_client` 直接借用 `redis_executor` 的缓存构造重载需 `RUVIA_ENABLE_REDIS`。
 
 #### 4.1.1 定位与使用指引
 
@@ -577,7 +607,7 @@ ruvia::task<void> handler(ruvia::db_executor db, std::int64_t id) {
 - **事务**：`db_executor::in_transaction(...)` 为唯一公开事务入口；未 `commit()` 即析构（遗弃事务）时，若连接处于干净空闲态则自动向连接池排入异步 `ROLLBACK` 回收连接，否则直接关闭淘汰连接。语句与完成操作都是惰性的；冷操作可在语句运行时准备，只有“启动重叠操作”抛 `std::logic_error`，且被拒绝的操作不中止已持有事务的语句。
 - **逐次事务选项**：`tx.with_options(options)` 与 `tx.with_statement_policy(policy)` 派生 `db_transaction_operations` 视图，支持全部 `query` / `execute` 形式、`.pipeline()` 与 `.repository<E>()`；视图按值复制选项与策略，随事务状态移动，不延长租约。原事务结束后，使用视图发起操作会抛 `std::logic_error`，不会重新取池连接。
 - **PostgreSQL 专属执行扩展**：`NOTIFY`、事务级咨询锁（`pg_advisory_xact_lock`）与服务端游标（`DECLARE` / `FETCH` / `CLOSE`）定义于 [`"ruvia/db_pg_query.h"`](#api-db-pg-h) 的 `pg_executor`（按值持有 `db_executor`）与 `pg_transaction`（弱引用活跃事务状态），在构造期即校验连接池驱动为 `postgresql`（MariaDB 连接上抛 `std::invalid_argument`）。
-- **查询结果缓存**：注册时经 [`db_query_cache_registration`](#api-db-config-h) 指向已注册的 Redis 别名（需 `RUVIA_ENABLE_REDIS`），或提供自定义 [`db_query_cache_store`](#api-db-query-cache-store-h)。用 `db.with_cache(options).query(q)` 或 `db.with_cache(options).repository<E>()` 选择池化查询结果缓存，不改变 `db` 和 `q`。同一 Worker 上同键并发未命中只执行一次数据库查询；等待者使用各自的超时和停止令牌。条目超过存储上限时照常返回结果，不写入缓存。普通提交与隐式 DDL 提交触发远程缓存代际失效时，均在**先释放/关闭数据库连接池槽位之后**再执行缓存失效 I/O。读写标签与失效时机见下文 `db_query_result_cache`。
+- **查询结果缓存**：[`db_query_cache_registration`](#api-db-config-h) 可直接接入 [`make_memory_query_cache_store()`](#api-db-query-cache-store-h)、自定义存储或已注册的 Redis 别名（需 `RUVIA_ENABLE_REDIS`）。用 `db.with_cache(options).query(q)` 或 `db.with_cache(options).repository<E>()` 选择池化查询结果缓存，不改变 `db` 和 `q`。同一 Worker 上同键并发未命中只执行一次数据库查询；等待者使用各自的超时和停止令牌。条目超过存储上限时照常返回结果，不写入缓存。普通提交与隐式 DDL 提交均在**释放/关闭数据库连接池槽位之后**再执行缓存失效。读写标签与失效时机见下文 `db_query_result_cache`。
 
 - **SQL 词法跳读（内部实现）**：参数占位符计数与迁移单语句校验共享方言词法跳读，跳过字符串字面量、引号标识符与普通注释（MariaDB 遵循 `NO_BACKSLASH_ESCAPES` 与 `--` 后接空白规则，PostgreSQL 支持双写定界符、`E'...'`、`$$...$$`/`$tag$` 美元引号及嵌套 `/* */` 注释），其中的 `?`、`$1`、`;` 不计为语法。
 
@@ -718,6 +748,7 @@ PostgreSQL 的 ISO `DATE` 在 `civil_date` 可表示的年份内返回原生日�
 | `const_iterator begin() const& noexcept RUVIA_LIFETIMEBOUND` / `end() const& noexcept RUVIA_LIFETIMEBOUND` | 随机访问迭代器，解引用按值返回 `db_row`（`const&& = delete`） |
 | `db_row front() const& RUVIA_LIFETIMEBOUND` / `db_row back() const& RUVIA_LIFETIMEBOUND` | 首行 / 末行（`const&& = delete`） |
 | `std::span<const std::string> column_names() const& noexcept RUVIA_LIFETIMEBOUND` | 列名（`const&& = delete`） |
+| `template <typename Projection, typename F> void for_each_borrowed(F&& visit) const&` | 按结果顺序同步调用 `visit(const db_projection_view<Projection>&)`，只接受返回 `void` 的回调；`const&& = delete`。须包含 [`"ruvia/db_entity_codec.h"`](#api-db-entity-codec-h)，借用规则与示例见 5.2.4 |
 
 **`class db_exec_result final`**：无行结果的语句结果。
 
@@ -790,7 +821,7 @@ PostgreSQL 的 ISO `DATE` 在 `civil_date` 可表示的年份内返回原生日�
 | `const worker_ref& worker() const& RUVIA_LIFETIMEBOUND` | 所属 Worker（[`worker_ref.h`](ruvia-core.md#api-worker-ref-h)） |
 | `const worker_ref& worker() const&& = delete` | 禁止临时句柄 |
 | `db_cached_executor with_cache(db_cache_options options = {}) const` | 派生带查询结果缓存的池化视图；未配置缓存时抛 `db_error(not_configured)`。与语句预处理缓存相互独立 |
-| `db_query_result_cache query_result_cache() const` | 本别名的结果缓存控制器（支持自定义 `db_query_cache_store` 或 Redis 后端） |
+| `db_query_result_cache query_result_cache() const` | 本别名的结果缓存控制器（支持内存、Redis 或自定义后端） |
 | `db_pipeline pipeline(operation_options options = {}) const` | 创建绑定池化执行器的批量流水线（见 4.1.10） |
 | `template <typename entity_type> db_repository<entity_type> repository() const` | 实体仓储，见 [`db_repository.h`](#api-db-repository-h) |
 | `task<db_stream_result> query_stream(std::string_view sql, std::span<const db_value> params = {}) const` | 流式查询 |
@@ -880,19 +911,21 @@ auto page = co_await cached.repository<user>().find_and_count({.limit_ = 20});
 
 #### 4.1.11 `db_query_result_cache`
 
-`class db_query_result_cache final`：由 `db_executor::query_result_cache()` 取得的缓存控制器（作用于已配置的 Redis 或自定义 [`db_query_cache_store`](#api-db-query-cache-store-h)）。
+`class db_query_result_cache final`：由 `db_executor::query_result_cache()` 取得的缓存控制器，作用于当前数据库别名配置的[查询缓存存储](#api-db-query-cache-store-h)。
 
 | 声明 | 说明 |
 | --- | --- |
 | `db_query_result_cache(const db_query_result_cache& other) noexcept` | 复制 |
 | `db_query_result_cache& operator=(const db_query_result_cache&) = delete` | 不可赋值 |
+| `std::optional<db_table_generation> table_generation(std::string_view table) const` | 在当前数据库、别名和 `key_prefix_` 的命名空间内，同步读取全局和指定表标签的代际快照。Redis 等不支持同步快照的存储返回 `std::nullopt`。与 `invalidate_tags` 一样只折叠 ASCII 大小写，不解析 SQL 引号；空名称抛 `std::invalid_argument` |
 | `task<void> remove(std::span<const std::string_view> ids) const` | 删除以这些 `db_cache_options::id_` 缓存的条目，含仓储 Builder 由其派生的 `get_first` / `get_exists` / `get_count` 结果；空集合不访问存储，但仍服从取消和截止期 |
 | `template <typename... ids_type> requires (sizeof...(ids_type) > 0 && (std::convertible_to<ids_type&&, std::string_view> && ...)) task<void> remove(ids_type&&... ids) const` | 变参形式；与 span 形式一样，返回前已取得所有键的自有副本（`initializer_list` 重载 `= delete`） |
 | `task<void> invalidate_tags(std::span<const std::string_view> tags) const` / `template <typename... tags_type> task<void> invalidate_tags(tags_type&&... tags) const` | 推进匹配标签的缓存代数（ASCII 大小写不敏感）；返回前已拥有输入副本，丢弃冷任务不修改缓存（`initializer_list` 重载 `= delete`） |
 | `task<void> clear() const` | 清空本别名（`key_prefix_` 下）的全部缓存条目 |
 
 - **读依赖**：回填前以 `compare_and_set` 校验全局代际和所有依赖标签。依赖包括 `FROM` / `JOIN` 读取的表（含 CTE 定义中的实际表，不含 CTE 别名）和 `db_cache_options::tags_`。
-- **写入与失效（先释槽位再远程失效）**：所有自动缓存代际失效一律在**释放或关闭数据库池槽位之后**，使用独立 `5s` 清理超时预算（不因调用方 `stop_token_` 取消而跳过）远程执行。单条池化写、池化 `db_pipeline::flush()` 即使因结果形状或转换错误不能交付，也会失效已提交的写入；确定未执行的语句不失效，断连等导致提交结果不明时保守失效，不替换原错误。无法精确定位写表时推进全局代际 `__global__`。普通事务在 `commit()` 后（以及 `COMMIT` 遭遇结果未知的 I/O/超时/取消失败时）先释/关槽位再失效，纯回滚不失效；MariaDB 事务内发生隐式 DDL 提交后，即使后续失败、显式 `rollback()` 或析构遗弃，也在释放/关闭槽位后推进已隐式提交表的代际。
+- **业务侧检查**：`const auto stamp = db.query_result_cache().table_generation("users");` 返回的 `db_table_generation` 包含两个初值为 `0` 的 `std::uint64_t` 字段：`global_`（全局）和 `table_`（表标签）。两者一次读取。派生缓存只在 `stamp && stamp == saved_stamp` 时复用；不要把两个 `std::nullopt` 相等当成命中。它不是数据库快照，也不涵盖其他依赖表、额外标签或指定 id 的 `remove`。表名和业务标签不会与内部全局或 id 代际冲突。
+- **写入与失效（先释槽位再失效）**：所有自动缓存代际失效一律在**释放或关闭数据库池槽位之后**，使用独立 `5s` 清理超时预算（不因调用方 `stop_token_` 取消而跳过）执行。单条池化写、池化 `db_pipeline::flush()` 即使因结果形状或转换错误不能交付，也会失效已提交的写入；确定未执行的语句不失效，断连等导致提交结果不明时保守失效，不替换原错误。`clear()` 和无法精确定位写表的失效都会推进全局代际。普通事务在 `commit()` 后（以及 `COMMIT` 遭遇结果未知的 I/O/超时/取消失败时）先释/关槽位再失效，纯回滚不失效；MariaDB 事务内发生隐式 DDL 提交后，即使后续失败、显式 `rollback()` 或析构遗弃，也在释放/关闭槽位后推进已隐式提交表的代际。
 - **写表范围**：可确定写表的结构化 `db_query` 在普通执行、事务和流水线中使用相同的失效范围。例如 PostgreSQL `DELETE FROM target USING source` 只写入 `target`，不会因读取 `source` 而使它的缓存失效。原始 SQL 或含不透明 SQL 片段的查询按 SQL 文本保守判定。
 - **显式失效**：`remove()`、`invalidate_tags()` 和 `clear()` 的任务在执行时才生效。存储错误不是代际失配，且显式失效始终上报存储错误（不受 `ignore_errors_` 吞没）。
 
@@ -1960,10 +1993,10 @@ PostgreSQL 15 起，`regexp_replace` 的起始位置和匹配序号可直接绑�
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `backend_` | `db_query_cache_backend` | `"default"` | Redis 别名与自定义存储二选一 |
+| `backend_` | `db_query_cache_backend` | `"default"` | Redis 别名，或内存 / 自定义存储指针 |
 | `policy_` | `db_cache_config` | `{}` | 缓存策略 |
 
-`db_query_cache_backend` 是 `std::variant<std::string, std::shared_ptr<db_query_cache_store>>`。字符串必须为非空 Redis 别名，启动时解析到同一 Worker 已注册的 Redis；传入非空[自定义存储](#api-db-query-cache-store-h)则不依赖 Redis。空指针不会回退到默认别名，注册时抛 `std::invalid_argument`。
+`db_query_cache_backend` 是 `std::variant<std::string, std::shared_ptr<db_query_cache_store>>`。字符串必须为非空 Redis 别名，启动时解析到同一 Worker 已注册的 Redis；传入非空[内存或自定义存储](#api-db-query-cache-store-h)则不依赖 Redis。空指针不会回退到默认别名，注册时抛 `std::invalid_argument`。
 
 **`struct db_cache_options final`**（`db_executor::with_cache` 的输入选项）
 
@@ -1979,7 +2012,7 @@ PostgreSQL 15 起，`regexp_replace` 的起始位置和匹配序号可直接绑�
 | --- | --- | --- | --- |
 | `alias_` | `borrowed_text` | `"default"` | 连接池别名 |
 | `config_` | `db_config` | `{}` | 连接池与驱动配置 |
-| `query_cache_` | `std::optional<db_query_cache_registration>` | `{}` | 查询结果缓存注册；未启用 Redis 时，开启此项必须在 `backend_` 中提供自定义存储 |
+| `query_cache_` | `std::optional<db_query_cache_registration>` | `{}` | 查询结果缓存注册；未启用 Redis 时，开启此项必须在 `backend_` 中提供内存或自定义存储 |
 
 <a id="api-db-query-cache-store-h"></a>
 
@@ -1989,6 +2022,35 @@ PostgreSQL 15 起，`regexp_replace` 的起始位置和匹配序号可直接绑�
 
 编译门槛：`RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL`；请显式包含 `"ruvia/db_query_cache_store.h"`。`make_redis_query_cache_store` 另需 `RUVIA_ENABLE_REDIS`。
 
+**进程内查询缓存**：`std::shared_ptr<db_query_cache_store> make_memory_query_cache_store(db_memory_query_cache_options options = {})`。同一实例可由多个 Worker 和客户端并发使用，无 Redis 依赖。不同实例、不同进程之间不传播失效；绕过本存储的写入需要业务侧显式失效，或等待 TTL 到期。
+
+```cpp
+#include "ruvia/db_installer.h"
+#include "ruvia/db_query_cache_store.h"
+
+// host 为宿主，config 为 db_config。
+auto store = ruvia::make_memory_query_cache_store({
+    .capacity_ = 8192, .shard_count_ = 16, .max_entry_bytes_ = 256 * 1024});
+host.install(ruvia::use_db(ruvia::db_registration_config{
+    .config_ = config,
+    .query_cache_ = ruvia::db_query_cache_registration{
+        .backend_ = store, .policy_ = {.duration_ = std::chrono::seconds(30)}}}));
+```
+
+独立客户端可用 `ruvia::db_client client(loop, config, store, policy);`。`db.with_cache(...)` 的普通查询、查询加计数与 ORM 仓储共用相同的读取规则：调用仍返回冷任务，启动后命中内存时同步校验快照，不创建额外的缓存协程。返回的 `db_rows` 共享缓存帧中的文本和二进制数据，淘汰或失效不影响已取得的结果；列信息、单元格描述和 ORM 的拥有型字段仍按需解码。
+
+**`struct db_memory_query_cache_options final`**：三个字段均为 [`positive_size`](ruvia-http.md#api-checked-integer-h)，非正数抛 `std::invalid_argument`。
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `capacity_` | `4096` | 实例可保留的最大条目数，均分至各分片，余数分摊给前面的分片 |
+| `shard_count_` | `16` | 实际分片数不超过 `capacity_`；各片独立按最近最少使用（LRU）淘汰，热点分片可能先满 |
+| `max_entry_bytes_` | `1048576` | 单条编码结果的字节上限（含标签和行元数据）。超过时 `set` / `compare_and_set` 返回 `false`，不覆盖已有值 |
+
+内存条目使用单调时钟，读取不续期，到期即未命中并惰性回收；非正 TTL 抛 `std::invalid_argument`。容量不含外部仍持有的快照或行集。代际计数不参与淘汰，也不被 `clear_prefix` 删除，以免迟到的回填重新匹配旧代数；应控制显式失效的标签和 id 的种类数。
+
+**`struct db_cache_snapshot final`**：`value_` 为 `std::shared_ptr<const std::string>`，指向不可变的原始字节；未命中或只查代数时为空指针。`generations_` 为 `std::vector<std::uint64_t>`，与请求代际键一一对应（含重复键，缺席为 `0`）。条目和代数取自同一个原子快照，原始字节的依赖代数仍须与当前值比较。
+
 **`struct db_cache_generation_expectation final`**（传递给 `compare_and_set` 的单条代际期望）：
 
 | 字段 | 类型 | 默认值 | 说明 |
@@ -1996,18 +2058,20 @@ PostgreSQL 15 起，`regexp_replace` 的起始位置和匹配序号可直接绑�
 | `generation_key_` | `std::string_view` | `{}` | 代际键名（由缓存层按前缀与表/标签名派生） |
 | `expected_generation_` | `std::uint64_t` | `0` | 期望当前代际号（缺席视为 `0`） |
 
-`class db_query_cache_store`：数据库查询结果缓存的可插拔存储抽象基类（不可拷贝、不可移动）。接口以零拷贝非拥有 `std::string_view` / `std::span` 接收键/值参数，派生的协程存储须在首次挂起前（或同步快路径内）完成对参数字节的拥有化；`get_generations`、`compare_and_set` 与 `advance_generations` 为表级代际校验（CAS）提供原子原语。致命取消/关闭错误（`backend_error_code::cancelled` / `closing`、`std::errc::operation_canceled`）与分配失败始终传播；其余存储错误遵循 `db_cache_config::ignore_errors_`。
+`class db_query_cache_store`：数据库查询结果缓存的可插拔存储抽象基类（不可拷贝、不可移动）。键和期望值通过 `std::string_view` / `std::span` 借用，异步方法必须在**返回冷任务前**保存所需数据；写入的字节串按值接收，可直接移动。取消、关闭和分配失败始终传播；查询时其他存储错误遵循 `db_cache_config::ignore_errors_`。
+
+同步 `get_shared` 和异步 `get` 使用同一个 `db_cache_snapshot` 契约。两者均可传 `key = std::nullopt` 只读取代际。查询仅在 `get_shared` 返回 `std::nullopt`（不支持同步读取）时调用 `get`，未命中或条目过期不会触发二次读取。回填时用本次快照的代际执行 CAS；拿不到有效代际时不回填。内置 Redis 存储用一次 `MGET` 读取条目和所有代际，写入前按包含代际的完整回复估算 `max_reply_bytes_`。
 
 | 声明 | 说明 |
 | --- | --- |
 | `virtual ~db_query_cache_store() = default` | 虚析构（拷贝/移动构造与赋值均 `= delete`，默认构造为 `protected`） |
-| `virtual task<std::optional<std::string>> get(std::string_view key, operation_options options = {}) = 0` | 读取 `key` 对应的原始缓存字节；未命中返回 `std::nullopt` |
-| `virtual task<bool> set(std::string_view key, std::string_view value, std::chrono::milliseconds ttl, operation_options options = {}) = 0` | 按正 `ttl` 写入原始缓存字节；返回是否写入成功 |
+| `virtual std::optional<db_cache_snapshot> get_shared(std::optional<std::string_view> key, std::span<const std::string_view> generation_keys = {}) const` | 同步快照，不进行远程 I/O；默认返回 `std::nullopt`。支持的存储在未命中时仍返回包含代际的快照 |
+| `virtual task<db_cache_snapshot> get(std::optional<std::string_view> key, std::span<const std::string_view> generation_keys = {}, operation_options options = {}) = 0` | 任务启动时读取快照；未命中时 `value_` 为空指针，代际仍有效 |
+| `virtual task<bool> set(std::string_view key, std::string value, std::chrono::milliseconds ttl, operation_options options = {}) = 0` | 按正 `ttl` 写入原始缓存字节；返回是否写入成功 |
 | `virtual task<void> remove(std::string_view key, operation_options options = {}) = 0` | 删除指定缓存键 |
 | `virtual task<void> clear_prefix(std::string_view prefix, operation_options options = {}) = 0` | 删除所有以 `prefix` 开头的缓存条目 |
-| `virtual bool accepts_entry_size(std::size_t size) const noexcept = 0` | 判断存储能否安全写入并读回 `size` 字节条目，返回 `false` 时跳过写入但不使查询失败 |
-| `virtual task<std::vector<std::uint64_t>> get_generations(std::span<const std::string_view> generation_keys, operation_options options = {}) = 0` | 按顺序读取 `generation_keys` 的单调代际号（缺席为 `0`） |
-| `virtual task<bool> compare_and_set(std::string_view key, std::string_view value, std::chrono::milliseconds ttl, std::span<const db_cache_generation_expectation> expected_generations, operation_options options = {}) = 0` | 仅当全部 `expected_generations` 与存储当前代际号一致时原子写入；失配返回 `false` |
+| `virtual bool accepts_entry_size(std::size_t size, std::size_t generation_count = 0) const noexcept = 0` | 判断存储能否安全写入并连同 `generation_count` 个代际读回 `size` 字节条目，返回 `false` 时跳过写入但不使查询失败 |
+| `virtual task<bool> compare_and_set(std::string_view key, std::string value, std::chrono::milliseconds ttl, std::span<const db_cache_generation_expectation> expected_generations, operation_options options = {}) = 0` | 仅当全部 `expected_generations` 与存储当前代际号一致时原子写入；失配返回 `false` |
 | `virtual task<void> advance_generations(std::span<const std::string_view> generation_keys, operation_options options = {}) = 0` | 原子递增 `generation_keys` 对应的代际计数 |
 | `std::shared_ptr<db_query_cache_store> make_redis_query_cache_store(const redis_executor& redis)` | 仅 `RUVIA_ENABLE_REDIS`：创建内置 Redis 查询缓存存储，借用所属 Worker 上的 `redis` |
 
@@ -2036,7 +2100,7 @@ PostgreSQL 15 起，`regexp_replace` 的起始位置和匹配序号可直接绑�
 - **映射值必须拥有数据**：列类型受 [`db_mapped_value`](#api-db-executor-h) 约束：原生整数/浮点、`bool`、`std::string`、`ruvia::model_string`、`ruvia::model_bytes`、`uuid`、`decimal`、`civil_date`、`utc_seconds` / `utc_milliseconds` / `utc_microseconds`、`RUVIA_ENUM` 及其一维 `std::vector`；数组元素可为 `std::optional<T>` 表示元素 `NULL`。`std::string_view`、`byte_view`、引用、嵌套数组在编译期被拒绝。
 - **可空列不用 optional**：顶层列类型写值类型，在 `db_column_options` 中设 `.nullable_ = true`，以 `set_null<"x">()` / `is_null<"x">()` 表示 SQL `NULL`；顶层 `std::optional` 由 `static_assert` 拒绝。
 - **三态字段与脏位追踪**：每列处于 unset / null / value 之一，并由紧凑脏位图追踪自解码或 `clear_dirty()` 以来的写入变更。unset 列在 `INSERT` 时写 `DEFAULT`，`repo.update(entity)` 与 `set(changes)` 仅将变脏的可写列写入 `UPDATE`；`get` 只读 value 态。
-- **只移不拷与显式克隆**：实体与投影禁止隐式拷贝（`= delete`），提供移动构造、移动赋值与深拷贝 `clone() const`（同步克隆脏位图与已加载关系子树）；集合结果为 [`entity_rows<E>`](#api-entity-storage-h)。
+- **只移不拷与显式克隆**：实体与拥有型投影禁止隐式拷贝（`= delete`），提供移动构造、移动赋值与深拷贝 `clone() const`（同步克隆脏位图与已加载关系子树）；集合结果为 [`entity_rows<E>`](#api-entity-storage-h)。同一投影 `P` 可以通过 `db_rows::for_each_borrowed<P>` 同步读取，回调中的 `db_projection_view<P>` 不能移动或克隆。
 - **关系分组与惰性校验**：多个关系可用 `RUVIA_DB_RELATIONS(...)` 分组展开（便于把列声明与关系声明视觉分离）；关系目标元数据只在被消费（关系预加载、Schema 生成）时检查，因此相互引用与自引用实体可以先前置声明 `struct x;` 再定义。
 - **类型安全列引用与关系引用**：`Entity::column<"x">()` 返回 `db_field_reference`（可隐式转换为 `db_expr`，并提供与 `db_expr`、另一 `db_field_reference` 及 `db_parameter` 绑定值的比较重载与赋值工厂）；`Entity::relation<"a.b">()` 在编译期校验点分关系路径并返回 `db_relation_reference`（可隐式转为 `borrowed_text` 或直接传给 `query_builder.with(...)`）。
 
@@ -2327,7 +2391,7 @@ constexpr auto rel = employee::relation<"department">(); // 编译期校验的�
 #### 5.2.1 定位要点
 
 - **不依赖 Repository**：把直接查询或流式查询得到的 `db_field` / `db_row` / `db_rows`（见 [`"ruvia/db_result.h"`](#api-db-executor-h)）映射为拥有型值、实体或投影。
-- **结果完全拥有**：文本与数组元素逐个复制，解码结果可脱离原 `db_rows` 存活。
+- **保留结果或就地消费**：`decode_db_*` 拥有文本与数组元素，解码结果可脱离原 `db_rows` 存活；只需在回调中读取时，用 `db_rows::for_each_borrowed` 直接借用结果中的文本。
 - **形状规则**：映射类型声明的每一列都必需且在结果中唯一；结果中多余的列忽略；需要子集时声明 `RUVIA_DB_PROJECTION`。结果列名恰好按声明顺序排列时直接按位置映射。
 - **错误**：缺列 `conversion_error::missing_column`；需要映射的列重名 `invalid_format`；非空列遇 `NULL` `unexpected_null`；数值越界 `out_of_range`；语法错误 `invalid_format`（见 [`"ruvia/entity_storage.h"`](#api-entity-storage-h)）。
 - **PostgreSQL 数组**：接受一维数组文本及可选的 `[upper]=` 或 `[lower:upper]=` 前缀；保留元素顺序、丢弃下界。边界允许正负号，声明的长度先受实际文本长度约束再预留容量。忽略 `=` 和元素周围的语法空白，保留引号内、转义及元素内部的空白。解码 `bytea` 元素的十六进制形式时，允许在完整字节之间放置空白，不允许拆分一对十六进制数字。未引用、未转义的 `NULL`（不区分大小写）只允许映射到 `std::optional` 元素；多维或畸形文本抛 `conversion_error(invalid_format)`。
@@ -2354,13 +2418,48 @@ while (auto row = co_await stream.read()) {
 | `template <typename entity_type> requires(db_entity<entity_type> \|\| db_projection<entity_type>) entity_rows<entity_type> decode_db_rows(const db_rows& rows)` | 批量映射，结果集内复用列索引解析 |
 | `template <typename entity_type> requires(db_entity<entity_type> \|\| db_projection<entity_type>) entity_rows<entity_type> decode_db_rows(db_rows&& rows)` | 右值便捷重载：直接转调 `decode_db_rows<entity_type>(std::as_const(rows))` 批量映射（接受临时 `db_rows` 右值；若对左值调用 `std::move(rows)` 传入，**不会移空或提前释放调用方左值 `db_rows`**） |
 
+#### 5.2.4 同步借用投影
+
+```cpp
+#include "ruvia/db_entity_codec.h"
+#include "ruvia/decimal_text.h"
+
+RUVIA_DB_PROJECTION(user_csv,
+    RUVIA_DB_COLUMN(id, std::int64_t),
+    RUVIA_DB_COLUMN(uuid, std::string),
+    RUVIA_DB_COLUMN(speed_limit, std::uint32_t),
+    RUVIA_DB_COLUMN(device_limit, std::uint16_t, ruvia::db_column_options{.nullable_ = true}));
+
+// 在协程中；uuid 是只含标准 UUID 字符的文本列。
+auto rows = co_await users.query_builder().select({"uuid", "id", "speed_limit", "device_limit"}).get_raw_many();
+// 直接 co_await db.query(...) 得到的 db_rows 也适用。
+std::string csv;
+rows.for_each_borrowed<user_csv>([&csv](const ruvia::db_projection_view<user_csv>& user) {
+    ruvia::append_decimal(csv, user.get<"id">());
+    csv.push_back(',');
+    csv.append(user.get<"uuid">());
+    csv.push_back(',');
+    ruvia::append_decimal(csv, user.get<"speed_limit">());
+    csv.push_back(',');
+    if (const auto* limit = user.try_get<"device_limit">()) {
+        ruvia::append_decimal(csv, *limit);
+    }
+    csv.push_back('\n');
+});
+```
+
+- **借用范围**：只在 `db_rows` 左值上调用；从开始遍历到返回或抛异常，调用方和回调都不得移动、修改或销毁结果集。每次回调收到栈上只读投影的 `const&`；投影及其字段引用、指针仅当次有效。按值取出的 `std::string_view` 与对应 `db_field::raw_text()` 共用地址，不能超过原结果存储寿命。回调必须返回 `void`，不接受返回 `task` 的协程；需要异步保留时改用拥有型投影。
+- **列与取值**：每次遍历只绑定一次列名，空结果也校验列；允许乱序，忽略未声明列。缺列报 `missing_column`，映射列同名多次报 `invalid_format`。`get<"x">()` 要求非空；可空列可用 `is_null` / `has_value` 判断，或用 `try_get` 在 `NULL` 时取 `nullptr`。空文本是有值的零长度视图。
+- **类型**：复用普通 `RUVIA_DB_PROJECTION`，`std::string` / `model_string` 列在视图中自动变为 `std::string_view`；标准整数、`bool`、`float`、`double`、`uuid`、`decimal`、日期、时间戳和 `RUVIA_ENUM` 保持原类型。数组和字节列不适用。文本只借用已有切片；原生数值、二进制 UUID 等没有 `raw_text()` 的字段不能借为 `std::string_view`（`invalid_format`），可在 SQL 中显式转成文本。标量沿用 `db_field::as<T>()` 的转换与范围检查。结果集本身仍是缓冲查询。
+- **停止与错误**：非空列收到 `NULL`、类型不匹配或越界时抛 `conversion_error`，不对出错行调用回调；回调异常原样传播。两者都立即停止，之前写入的内容不回滚。需要独立结果时以同一个 `user_csv` 调用 `get_many<user_csv>()` 或 `decode_db_rows<user_csv>(rows)`，不要把 `db_projection_view<user_csv>` 传给拥有型入口。
+
 <a id="api-db-repository-h"></a>
 
 ### 5.3 `"ruvia/db_relations.h"` / `"ruvia/db_repository.h"` —— 关联预加载、Repository 与读写 Builder
 
 源码：[../ruvia-db/include/ruvia/db_relations.h](../ruvia-db/include/ruvia/db_relations.h)、[../ruvia-db/include/ruvia/db_repository.h](../ruvia-db/include/ruvia/db_repository.h)
 
-编译门槛：`RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL`；查询结果缓存（`db.with_cache(options).repository<E>()`）支持自定义 [`db_query_cache_store`](#api-db-query-cache-store-h) 或 `RUVIA_ENABLE_REDIS` 后端，配置见 [`"ruvia/db_config.h"`](#api-db-config-h)。
+编译门槛：`RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL`；查询结果缓存（`db.with_cache(options).repository<E>()`）支持[进程内或自定义存储](#api-db-query-cache-store-h)，使用 Redis 后端需 `RUVIA_ENABLE_REDIS`，配置见 [`"ruvia/db_config.h"`](#api-db-config-h)。
 
 #### 5.3.1 定位要点
 

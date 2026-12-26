@@ -232,7 +232,8 @@ std::optional<std::string_view> db_field::raw_text() const noexcept {
     if (slot == nullptr || slot->kind_ != detail::db_cell_kind::wire_text) {
         return std::nullopt;
     }
-    return std::string_view(storage_->text_arena_.data() + slot->primary_, slot->secondary_);
+    const auto& text = storage_->shared_frame_ ? *storage_->shared_frame_ : storage_->text_arena_;
+    return std::string_view(text.data() + slot->primary_, slot->secondary_);
 }
 
 std::optional<byte_view> db_field::raw_bytes() const noexcept {
@@ -240,7 +241,8 @@ std::optional<byte_view> db_field::raw_bytes() const noexcept {
     if (slot == nullptr || (slot->kind_ != detail::db_cell_kind::wire_bytes && slot->kind_ != detail::db_cell_kind::uuid)) {
         return std::nullopt;
     }
-    return byte_view(storage_->byte_arena_.data() + slot->primary_, slot->secondary_);
+    const auto bytes = storage_->shared_frame_ ? as_bytes(*storage_->shared_frame_) : byte_view(storage_->byte_arena_);
+    return bytes.subspan(slot->primary_, slot->secondary_);
 }
 
 bool db_row::empty() const noexcept {

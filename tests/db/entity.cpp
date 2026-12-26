@@ -3,6 +3,7 @@
 #include <barrier>
 #include <bit>
 #include <chrono>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -28,6 +29,8 @@
 
 #include "db_test_harness.h"
 #include "ruvia/blocking_pool.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
 #include "ruvia/db_client.h"
 #include "ruvia/db_entity.h"
 #include "ruvia/db_entity_codec.h"
@@ -42,9 +45,12 @@
 #include "ruvia/http_date.h"
 #include "ruvia/http_server.h"
 #include "ruvia/model_json.h"
+#include "ruvia/route_handler.h"
 #include "ruvia/router.h"
 #include "ruvia/stop_token.h"
+#include "ruvia/task_combinators.h"
 #include "ruvia/task_group.h"
+#include "ruvia/test_app.h"
 #include "ruvia/worker_pool.h"
 #include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
@@ -56,7 +62,8 @@ enum class account_tier : std::uint8_t { free,
     enterprise };
 RUVIA_ENUM(account_tier, RUVIA_ENUM_VALUE(account_tier::free, "free"), RUVIA_ENUM_VALUE(account_tier::pro, "pro"), RUVIA_ENUM_VALUE(account_tier::enterprise, "enterprise"));
 
-RUVIA_DB_ENTITY(surface_department_entity, "departments", RUVIA_DB_COLUMN(id, std::int64_t, {.primary_key_ = true}), RUVIA_DB_COLUMN(title, std::string));
+struct surface_account_entity;
+RUVIA_DB_ENTITY(surface_department_entity, "departments", RUVIA_DB_COLUMN(id, std::int64_t, {.primary_key_ = true}), RUVIA_DB_COLUMN(title, std::string), RUVIA_DB_ONE_TO_MANY(accounts, surface_account_entity, department));
 RUVIA_DB_ENTITY(
     surface_account_entity, "accounts",
     RUVIA_DB_COLUMN(id, ruvia::uuid, {.primary_key_ = true}),
@@ -69,6 +76,9 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(avatar, ruvia::model_bytes, {.nullable_ = true}),
     RUVIA_DB_COLUMN(metadata, std::string, {.data_type_ = ruvia::db_data_type::jsonb, .nullable_ = true}),
     RUVIA_DB_COLUMN(tags, std::vector<std::string>),
+    RUVIA_DB_COLUMN(display, ruvia::model_string),
+    RUVIA_DB_COLUMN(limits, std::vector<std::int32_t>),
+    RUVIA_DB_COLUMN(flags, std::vector<bool>),
     RUVIA_DB_COLUMN(audit_seq, std::int64_t, {.read_only_ = true}),
     RUVIA_DB_MANY_TO_ONE(department, surface_department_entity, RUVIA_DB_JOIN_COLUMN(department_id, id)));
 RUVIA_DB_PROJECTION(surface_account_summary, RUVIA_DB_COLUMN(handle, std::string), RUVIA_DB_COLUMN(balance, ruvia::decimal));
@@ -76,6 +86,86 @@ RUVIA_MODEL(surface_department_dto, RUVIA_REQUIRED_FIELD(id, std::int64_t), RUVI
 RUVIA_MODEL(surface_account_patch_dto, RUVIA_OPTIONAL_FIELD(handle, ruvia::model_string), RUVIA_OPTIONAL_FIELD(tier, account_tier), RUVIA_OPTIONAL_FIELD(balance, ruvia::decimal), RUVIA_OPTIONAL_FIELD(avatar, ruvia::model_bytes, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(metadata, ruvia::json_object, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<ruvia::model_string>), RUVIA_OPTIONAL_FIELD(audit_seq, std::int64_t));
 RUVIA_MODEL(surface_account_dto, RUVIA_REQUIRED_FIELD(id, ruvia::uuid), RUVIA_REQUIRED_FIELD(handle, ruvia::model_string), RUVIA_REQUIRED_FIELD(tier, account_tier), RUVIA_REQUIRED_FIELD(balance, ruvia::decimal), RUVIA_REQUIRED_FIELD(joined_on, ruvia::civil_date), RUVIA_REQUIRED_FIELD(updated_at, ruvia::utc_microseconds), RUVIA_OPTIONAL_FIELD(avatar, ruvia::model_bytes, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(metadata, ruvia::json_object, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(tags, ruvia::model_array<ruvia::model_string>), RUVIA_OPTIONAL_FIELD(department, surface_department_dto, RUVIA_NULLABLE));
 RUVIA_MODEL(bad_null_patch, RUVIA_OPTIONAL_FIELD(balance, ruvia::decimal), RUVIA_OPTIONAL_FIELD(handle, ruvia::model_string, RUVIA_NULLABLE));
+RUVIA_MODEL(account_transfer,
+    RUVIA_REQUIRED_FIELD(handle, ruvia::model_string),
+    RUVIA_OPTIONAL_FIELD(display, ruvia::model_string),
+    RUVIA_OPTIONAL_FIELD(avatar, ruvia::model_bytes, RUVIA_NULLABLE),
+    RUVIA_OPTIONAL_FIELD(metadata, ruvia::json_value, RUVIA_NULLABLE),
+    RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<ruvia::model_string>),
+    RUVIA_OPTIONAL_FIELD(limits, ruvia::model_array<std::int32_t>),
+    RUVIA_OPTIONAL_FIELD(flags, ruvia::model_array<bool>),
+    RUVIA_OPTIONAL_FIELD(audit_seq, std::int64_t),
+    RUVIA_OPTIONAL_FIELD(department, surface_department_dto, RUVIA_NULLABLE));
+RUVIA_MODEL(department_transfer, RUVIA_REQUIRED_FIELD(accounts, ruvia::model_array<account_transfer>));
+RUVIA_MODEL(checked_account_patch, RUVIA_REQUIRED_FIELD(handle, ruvia::model_string), RUVIA_REQUIRED_FIELD(department_id, std::uint64_t));
+RUVIA_MODEL(account_output,
+    RUVIA_REQUIRED_FIELD(handle, ruvia::model_string_view),
+    RUVIA_OPTIONAL_FIELD(display, ruvia::model_string_view),
+    RUVIA_OPTIONAL_FIELD(metadata, ruvia::json_object, RUVIA_NULLABLE),
+    RUVIA_OPTIONAL_FIELD(tags, std::span<const std::string>),
+    RUVIA_OPTIONAL_FIELD(department, ruvia::entity_view<surface_department_entity>, RUVIA_NULLABLE));
+RUVIA_MODEL(department_output, RUVIA_REQUIRED_FIELD(accounts, ruvia::model_array<account_output>));
+using limits_pair = std::span<const std::int32_t, 2>;
+RUVIA_MODEL(limits_output, RUVIA_REQUIRED_FIELD(limits, limits_pair));
+RUVIA_MODEL(account_page, RUVIA_REQUIRED_FIELD(data, std::span<const surface_account_entity>), RUVIA_OPTIONAL_FIELD(current, ruvia::entity_view<surface_account_entity>));
+template <typename value_type>
+RUVIA_TEMPLATE_MODEL(data_response, data_response<value_type>, RUVIA_REQUIRED_FIELD(data, value_type));
+using account_rows = ruvia::entity_rows<surface_account_entity>;
+using projected_account = ruvia::entity_projection<account_output, surface_account_entity>;
+
+template <typename source_type>
+concept can_borrow_account = requires(source_type&& value) { ruvia::from_entity_view<account_output>(std::forward<source_type>(value)); };
+template <typename source_type>
+concept can_embed_rows = requires(account_page& page, source_type&& value) { page.set<"data">(std::forward<source_type>(value)); };
+static_assert(!ruvia::model_input_field<account_output> && !ruvia::model_input_field<account_page>);
+static_assert(can_borrow_account<surface_account_entity&> && !can_borrow_account<surface_account_entity> && !can_borrow_account<const surface_account_entity>);
+static_assert(!std::constructible_from<ruvia::entity_view<surface_account_entity>, surface_account_entity&&>);
+static_assert(can_embed_rows<const account_rows&> && !can_embed_rows<account_rows>);
+static_assert(!std::constructible_from<projected_account, const surface_account_entity&>);
+static_assert(!ruvia::valid_http_handler_return<account_page> && !ruvia::valid_http_handler_return<ruvia::task<department_output>>);
+static_assert(ruvia::valid_http_handler_return<projected_account> && !ruvia::model_input_field<projected_account>);
+static_assert(ruvia::valid_http_handler_return<data_response<account_rows>> && !ruvia::model_input_field<data_response<account_rows>>);
+
+class account_view_controller final {
+    RUVIA_ROUTES_BEGIN(account_view_controller)
+    RUVIA_GET("/account-view", immediate);
+    RUVIA_GET("/account-page", deferred);
+    RUVIA_GET("/account-public", projected);
+    RUVIA_ROUTES_END
+
+    ruvia::http_response immediate(ruvia::buffered_context& c) {
+        surface_account_entity account;
+        account.set<"handle">("local").set<"metadata">(R"({"enabled":true})");
+        return c.json(ruvia::from_entity_view<account_output>(account));
+    }
+
+    static data_response<account_rows> make_page() {
+        account_rows rows;
+        surface_account_entity account;
+        account.set<"handle">("one").set_null<"metadata">();
+        rows.push_back(std::move(account));
+        data_response<account_rows> page;
+        page.set<"data">(std::move(rows));
+        return page;
+    }
+
+    ruvia::task<data_response<account_rows>> deferred(ruvia::buffered_context& c) {
+        auto page = make_page();
+        co_await ruvia::yield(c.worker());
+        co_return page;
+    }
+
+    ruvia::task<projected_account> projected(ruvia::buffered_context& c) {
+        auto result = [] {
+            surface_account_entity local;
+            local.set<"handle">("inline").set<"metadata">(R"({"n":1})").set<"audit_seq">(32);
+            local.emplace_relation<"department">().set<"title">("Ops");
+            return ruvia::project_as<account_output>(std::move(local));
+        }();
+        co_await ruvia::yield(c.worker());
+        co_return result;
+    }
+};
 
 }  // namespace db_entity_interop_test
 
@@ -152,6 +242,200 @@ TEST(Ruvia, db_row_missing_field_borrows_only_stable_defaults) {
     EXPECT_EQ(row.get_or<std::string_view>(0, std::string_view(text)), text);
     EXPECT_EQ(row.get_or<byte_view>("missing", byte_view(bytes)).data(), bytes.data());
     EXPECT_EQ(row.get_or<std::string>(0, std::string("owned")), "owned");
+}
+
+TEST(Ruvia, db_entity_rvalue_transfer_reuses_payloads_and_outlives_both_sources) {
+    using namespace db_entity_interop_test;
+    const std::string handle(130, 'h'), display(150, 'd'), tag(140, 't');
+    const auto text = R"({"handle":")" + handle + R"(","display":")" + display + R"(","avatar":"AQL/","metadata":{"active":true,"plan":"transfer"},"tags":[")" + tag + R"("],"limits":[3,9],"flags":[true,false],"audit_seq":41})";
+    const auto transferred = [&] {
+        auto patch = parse_json<account_transfer>(text).value();
+        const auto* name = patch.get<"handle">().data();
+        const auto* label = patch.get<"display">()->data();
+        const auto* avatar = patch.get<"avatar">()->data();
+        const auto* raw = patch.get<"metadata">()->view().data();
+        const auto* first = patch.get<"tags">()->front().data();
+        const auto* limits = patch.get<"limits">()->items().data();
+        surface_account_entity account;
+        account.set<"department_id">(11).set<"audit_seq">(42).clear_dirty();
+        account.emplace_relation<"department">().set<"id">(11).set<"title">(std::string(100, 'p'));
+        const auto* title = account.get<"department">().get<"title">().data();
+        apply_model_patch(account, std::move(patch));
+        EXPECT_EQ(account.get<"handle">().data(), name);
+        EXPECT_EQ(account.get<"display">().data(), label);
+        EXPECT_EQ(account.get<"avatar">().data(), avatar);
+        EXPECT_EQ(account.get<"metadata">().data(), raw);
+        EXPECT_EQ(account.get<"tags">().front().data(), first);
+        EXPECT_EQ(account.get<"limits">().data(), limits);
+        EXPECT_EQ(account.get<"flags">(), (std::vector<bool>{true, false}));
+        EXPECT_FALSE(patch.has_value<"handle">());
+        EXPECT_TRUE(account.is_dirty<"handle">() && !account.is_dirty<"audit_seq">());
+        EXPECT_EQ(account.get<"audit_seq">(), 42);
+        EXPECT_EQ(patch.get<"audit_seq">(), 41);
+
+        const auto copy = from_entity<account_transfer>(account);
+        EXPECT_NE(copy.get<"handle">().data(), name);
+        EXPECT_NE(copy.get<"metadata">()->view().data(), raw);
+        auto result = from_entity<account_transfer>(std::move(account));
+        EXPECT_EQ(result.get<"handle">().data(), name);
+        EXPECT_EQ(result.get<"display">()->data(), label);
+        EXPECT_EQ(result.get<"avatar">()->data(), avatar);
+        EXPECT_EQ(result.get<"metadata">()->view().data(), raw);
+        EXPECT_EQ(result.get<"tags">()->front().data(), first);
+        EXPECT_EQ(result.get<"limits">()->items().data(), limits);
+        EXPECT_EQ(result.get<"department">()->get<"title">().data(), title);
+        EXPECT_FALSE(account.is_set<"handle">() || account.is_dirty<"handle">() || account.is_loaded<"department">());
+        EXPECT_EQ(account.get<"department_id">(), 11);
+        return result;
+    }();
+    EXPECT_EQ(transferred.get<"handle">().view(), handle);
+    EXPECT_EQ(transferred.get<"display">()->view(), display);
+    EXPECT_EQ(transferred.get<"tags">()->front().view(), tag);
+    EXPECT_EQ(transferred.get<"metadata">()->get<bool>("active").take_value(), true);
+    EXPECT_EQ(transferred.get<"department">()->get<"title">().view(), std::string(100, 'p'));
+    EXPECT_EQ(transferred.get<"avatar">()->size(), 3U);
+    EXPECT_EQ(transferred.get<"limits">()->back(), 9);
+    EXPECT_FALSE(transferred.get<"flags">()->back());
+}
+
+TEST(Ruvia, db_entity_rvalue_patch_rolls_back_earlier_moves_and_preserves_dirty_state) {
+    using namespace db_entity_interop_test;
+    surface_account_entity target;
+    target.set<"handle">(std::string(96, 'a')).set_null<"department_id">().clear_dirty().set<"display">("dirty");
+    const auto* before = target.get<"handle">().data();
+    const auto* department = &target.emplace_relation<"department">().set<"id">(13);
+    auto bad = parse_json<checked_account_patch>(R"({"handle":"a replacement longer than the small string buffer","department_id":18446744073709551615})").value();
+    EXPECT_THROW(apply_model_patch(target, std::move(bad)), std::out_of_range);
+    EXPECT_EQ(target.get<"handle">().data(), before);
+    EXPECT_EQ(target.get<"handle">(), std::string(96, 'a'));
+    EXPECT_EQ(&target.get<"department">(), department);
+    EXPECT_TRUE(target.is_null<"department_id">() && target.is_dirty<"display">());
+    EXPECT_FALSE(target.is_dirty<"handle">() || target.is_dirty<"department_id">());
+    auto nullable = parse_json<surface_account_patch_dto>(R"({"avatar":null,"metadata":null})").value();
+    apply_model_patch(target, std::move(nullable));
+    EXPECT_TRUE(target.is_null<"avatar">() && target.is_dirty<"avatar">() && target.is_null<"metadata">());
+    EXPECT_EQ(target.get<"handle">().data(), before);
+}
+
+TEST(Ruvia, db_entity_view_borrows_nested_text_spans_and_json_without_promoting_the_document) {
+    using namespace db_entity_interop_test;
+    surface_department_entity department;
+    surface_account_entity account;
+    account.set<"handle">("inline").set<"display">(std::string(100, 'd')).set<"tags">(std::vector<std::string>{"net", "db"}).set<"metadata">(R"({"active":true,"plan":"nested"})").set_relation_null<"department">();
+    auto& accounts = department.ensure_relation_collection<"accounts">();
+    accounts.push_back(std::move(account));
+    const auto& row = accounts.front();
+    {
+        const auto result = from_entity_view<department_output>(department);
+        const auto& item = result.get<"accounts">().front();
+        EXPECT_EQ(item.get<"handle">().data(), row.get<"handle">().data());
+        EXPECT_EQ(item.get<"display">()->data(), row.get<"display">().data());
+        EXPECT_EQ(item.get<"tags">()->data(), row.get<"tags">().data());
+        EXPECT_EQ(item.get<"metadata">()->view().data(), row.get<"metadata">().data());
+        EXPECT_TRUE(item.is_null<"department">());
+        EXPECT_EQ(item.get<"metadata">()->get<bool>("active").take_value(), true);
+    }
+    const auto* raw = row.get<"metadata">().data();
+    const auto owned = from_entity<department_transfer>(std::move(department));
+    EXPECT_EQ(owned.get<"accounts">().front().get<"metadata">()->view().data(), raw);
+    EXPECT_TRUE(owned.get<"accounts">().front().is_null<"department">());
+    EXPECT_FALSE(department.is_loaded<"accounts">());
+
+    surface_account_entity partial;
+    partial.set<"handle">("partial");
+    const auto view = from_entity_view<account_output>(partial);
+    EXPECT_EQ(to_json(view), R"({"handle":"partial"})");
+    partial.set<"metadata">("[1,2]");
+    EXPECT_THROW((void)from_entity_view<account_output>(partial), conversion_error);
+    partial.set<"metadata">("{");
+    EXPECT_THROW((void)from_entity<account_transfer>(std::move(partial)), conversion_error);
+
+    surface_account_entity sized;
+    sized.set<"limits">(std::vector<std::int32_t>{5});
+    EXPECT_THROW((void)from_entity_view<limits_output>(sized), conversion_error);
+    sized.set<"limits">(std::vector<std::int32_t>{5, 7});
+    const auto pair = from_entity_view<limits_output>(sized);
+    EXPECT_EQ(pair.get<"limits">().data(), sized.get<"limits">().data());
+    EXPECT_EQ(to_json(pair), R"({"limits":[5,7]})");
+}
+
+TEST(Ruvia, db_entity_output_views_encode_rows_relations_and_raw_json_into_the_enclosing_document) {
+    using namespace db_entity_interop_test;
+    const auto document = [] {
+        surface_account_entity account;
+        account.set<"handle">("a\"b").set<"avatar">(std::vector<std::byte>{std::byte{0xff}}).set<"metadata">(R"(  {"ok":true}  )").set<"flags">(std::vector<bool>{false, true});
+        account.emplace_relation<"department">().set<"title">("Ops");
+        entity_rows<surface_account_entity> rows;
+        rows.push_back(std::move(account));
+        surface_account_entity other;
+        other.set_null<"metadata">();
+        rows.push_back(std::move(other));
+        account_page response;
+        response.set<"data">(rows).set<"current">(rows.back());
+        EXPECT_EQ(response.get<"data">().data(), rows.data());
+        EXPECT_EQ(&response.get<"current">()->get(), &rows.back());
+        std::string appended = "prefix:";
+        append_json(appended, response);
+        EXPECT_EQ(appended, R"(prefix:{"data":[{"handle":"a\"b","avatar":"/w==","metadata":{"ok":true},"flags":[false,true],"department":{"title":"Ops"}},{"metadata":null}],"current":{"metadata":null}})");
+        return json_value::from(response);
+    }();
+    const auto rows = document.get<model_array<json_object>>("data").take_value();
+    ASSERT_TRUE(rows && rows->size() == 2U);
+    const auto metadata = rows->front().get<json_object>("metadata").take_value();
+    ASSERT_TRUE(metadata);
+    EXPECT_EQ(metadata->get<bool>("ok").take_value(), true);
+    EXPECT_EQ(document.view(), R"({"data":[{"handle":"a\"b","avatar":"/w==","metadata":{"ok":true},"flags":[false,true],"department":{"title":"Ops"}},{"metadata":null}],"current":{"metadata":null}})");
+    surface_account_entity invalid;
+    invalid.set<"metadata">("{} false");
+    EXPECT_THROW((void)to_json(entity_view(invalid)), std::invalid_argument);
+    EXPECT_THROW((void)json_value::from(entity_view(invalid)), std::invalid_argument);
+}
+
+TEST(Ruvia, db_entity_return_values_own_rows_and_only_project_selected_fields_at_encoding) {
+    using namespace db_entity_interop_test;
+    account_rows rows;
+    for (const auto* name : {"ada", "lin"}) {
+        surface_account_entity account;
+        account.set<"handle">(name).set<"audit_seq">(99).set<"metadata">(R"({"n":2})");
+        rows.push_back(std::move(account));
+    }
+    const auto* address = rows.data();
+    data_response<account_rows> full;
+    full.set<"data">(std::move(rows));
+    EXPECT_EQ(full.get<"data">().data(), address);
+    EXPECT_EQ(full, full.clone());
+    EXPECT_EQ(to_json(full), R"({"data":[{"handle":"ada","metadata":{"n":2},"audit_seq":99},{"handle":"lin","metadata":{"n":2},"audit_seq":99}]})");
+    data_response<entity_projection<account_output, account_rows>> filtered;
+    filtered.set<"data">(project_as<account_output>(std::move(full).take<"data">()));
+    EXPECT_EQ(filtered.get<"data">().source().data(), address);
+    EXPECT_FALSE(full.has_value<"data">());
+    const auto result = json_value::from(filtered);
+    EXPECT_EQ(result.view(), R"({"data":[{"handle":"ada","metadata":{"n":2}},{"handle":"lin","metadata":{"n":2}}]})");
+    EXPECT_EQ(to_json(filtered.clone()), result.view());
+    filtered.set<"data">(account_rows{});
+    EXPECT_EQ(to_json(filtered), R"({"data":[]})");
+
+    surface_account_entity partial;
+    partial.set<"metadata">("broken");
+    const auto delayed = project_as<account_output>(std::move(partial));
+    EXPECT_THROW((void)to_json(delayed), conversion_error);
+    data_response<surface_account_entity> single;
+    single.set<"data">(surface_account_entity{}).ensure<"data">().set<"handle">("one");
+    EXPECT_EQ(to_json(single), R"({"data":{"handle":"one"}})");
+}
+
+TEST(Ruvia, db_entity_http_views_survive_request_suspension_and_return_owned_responses) {
+    using namespace db_entity_interop_test;
+    test_app app;
+    app.controllers<account_view_controller>();
+    const auto local = app.dispatch(test_request::get("/account-view"));
+    EXPECT_EQ(local.body(), R"({"handle":"local","metadata":{"enabled":true}})");
+    const auto page = app.dispatch(test_request::get("/account-page"));
+    EXPECT_EQ(page.status(), http_status::ok);
+    EXPECT_EQ(page.header("Content-Type"), "application/json");
+    EXPECT_EQ(page.body(), R"({"data":[{"handle":"one","metadata":null}]})");
+    const auto projected = app.dispatch(test_request::get("/account-public"));
+    EXPECT_EQ(projected.body(), R"({"handle":"inline","metadata":{"n":1},"department":{"title":"Ops"}})");
 }
 
 TEST(Ruvia, db_entity_state_numeric_overflow_json_patch_and_field_comparisons) {

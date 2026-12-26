@@ -8,6 +8,7 @@
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -163,8 +164,8 @@ struct reader final {
 
 [[nodiscard]] std::string make_id_generation_key_from_hex(std::string_view prefix, std::string_view digest_hex) {
     std::string result;
-    result.reserve(prefix.size() + 4U + db_cache_id_generation_tag_prefix.size() + digest_hex.size());
-    result.append(prefix).append("gen:").append(db_cache_id_generation_tag_prefix).append(digest_hex);
+    result.reserve(prefix.size() + db_cache_generation_prefix.size() + db_cache_id_generation_tag_prefix.size() + digest_hex.size());
+    result.append(prefix).append(db_cache_generation_prefix).append(db_cache_id_generation_tag_prefix).append(digest_hex);
     return result;
 }
 
@@ -343,7 +344,8 @@ std::string encode_db_cache_entry(
 
 std::optional<validated_cache_frame> validate_db_cache_frame(
     std::string_view raw_bytes,
-    std::span<const std::string> expected_tags) {
+    std::span<const std::string> expected_tags,
+    std::span<const std::uint64_t> current_generations) {
     if (!raw_bytes.starts_with(db_cache_entry_magic)) {
         return std::nullopt;
     }
@@ -353,23 +355,14 @@ std::optional<validated_cache_frame> validate_db_cache_frame(
         return std::nullopt;
     }
     bool tags_match = std::cmp_equal(*gen_count, expected_tags.size());
-    std::vector<std::uint64_t> gens;
-    if (tags_match) {
-        gens.reserve(*gen_count);
-    }
     for (std::uint32_t index = 0; index < *gen_count; ++index) {
         const auto gk = reader_value.text_u32();
         const auto gv = reader_value.number<std::uint64_t>();
         if (!gk.has_value() || gk->empty() || !gv.has_value()) {
             return std::nullopt;
         }
-        if (tags_match) {
-            if (*gk == expected_tags[index]) {
-                gens.push_back(*gv);
-            } else {
-                tags_match = false;
-                gens.clear();
-            }
+        if (tags_match && (*gk != expected_tags[index] || *gv != current_generations[index])) {
+            tags_match = false;
         }
     }
 
@@ -408,7 +401,6 @@ std::optional<validated_cache_frame> validate_db_cache_frame(
         }
         return validated_cache_frame{
             .tags_match_ = tags_match,
-            .generations_ = std::move(gens),
             .row_count_ = rows_sz,
             .col_count_ = 0U,
             .columns_bytes_ = columns_bytes,
@@ -469,7 +461,6 @@ std::optional<validated_cache_frame> validate_db_cache_frame(
 
     return validated_cache_frame{
         .tags_match_ = tags_match,
-        .generations_ = std::move(gens),
         .row_count_ = rows_sz,
         .col_count_ = cols_sz,
         .columns_bytes_ = columns_bytes,
@@ -480,7 +471,7 @@ std::optional<validated_cache_frame> validate_db_cache_frame(
     };
 }
 
-db_rows materialize_cached_rows(const validated_cache_frame& frame) {
+db_rows materialize_cached_rows(const validated_cache_frame& frame, std::shared_ptr<const std::string> shared_frame) {
     auto result_value = db_result_access::make_result();
     auto& storage = db_result_access::storage(result_value);
     storage.column_names_.reserve(frame.col_count_);
@@ -489,11 +480,9 @@ db_rows materialize_cached_rows(const validated_cache_frame& frame) {
         storage.column_names_.emplace_back(*col_reader.text_u32());
     }
     if (frame.col_count_ > 0) {
-        storage.text_arena_.assign(frame.text_arena_.data(), frame.text_arena_.size());
-        if (!frame.byte_arena_.empty()) {
-            const auto* const bytes_begin = reinterpret_cast<const std::byte*>(frame.byte_arena_.data());
-            storage.byte_arena_.assign(bytes_begin, bytes_begin + frame.byte_arena_.size());
-        }
+        const auto text_offset = static_cast<std::size_t>(frame.text_arena_.data() - shared_frame->data());
+        const auto byte_offset = static_cast<std::size_t>(frame.byte_arena_.data() - shared_frame->data());
+        storage.shared_frame_ = std::move(shared_frame);
         const std::size_t dec_count = frame.decimals_bytes_.size() / cache_decimal_wire_bytes;
         storage.decimals_.reserve(dec_count);
         for (std::size_t index = 0; index < dec_count; ++index) {
@@ -513,6 +502,12 @@ db_rows materialize_cached_rows(const validated_cache_frame& frame) {
                 .secondary_ = read_le_unchecked<std::uint32_t>(ptr + 1U + sizeof(std::uint64_t)),
                 .kind_ = static_cast<db_cell_kind>(static_cast<std::uint8_t>(static_cast<unsigned char>(ptr[0]))),
             };
+            auto& cell = storage.cells_[index];
+            if (cell.kind_ == db_cell_kind::wire_text) {
+                cell.primary_ += text_offset;
+            } else if (cell.kind_ == db_cell_kind::wire_bytes || cell.kind_ == db_cell_kind::uuid) {
+                cell.primary_ += byte_offset;
+            }
         }
     }
     db_result_access::set_row_count(storage, frame.row_count_);
@@ -572,8 +567,8 @@ db_cache_id_invalidation_keys build_db_cache_id_invalidation_keys(
 
 std::string db_cache_generation_key(std::string_view prefix, std::string_view normalized_tag) {
     std::string key;
-    key.reserve(prefix.size() + 4U + normalized_tag.size());
-    key.append(prefix).append("gen:").append(normalized_tag);
+    key.reserve(prefix.size() + db_cache_generation_prefix.size() + normalized_tag.size());
+    key.append(prefix).append(db_cache_generation_prefix).append(normalized_tag);
     return key;
 }
 
@@ -594,16 +589,6 @@ std::string db_cache_prefix(std::string_view name_space, std::string_view alias,
     append_lower_hex(result_value, identity.finish());
     result_value.push_back(':');
     return result_value;
-}
-
-void append_db_cache_id_keys(std::vector<std::string>& keys, std::string_view prefix, std::string_view id) {
-    const auto hash = sha256_of(id);
-    std::array<char, db_cache_digest_text_bytes> hex{};
-    (void)encode_lower_hex(hex, hash);
-    const std::string_view hex_view(hex.data(), hex.size());
-    for (const auto shape : db_cache_shapes) {
-        keys.push_back(make_id_key_from_hex(prefix, shape, hex_view));
-    }
 }
 
 std::string db_cache_key(std::string_view prefix, std::string_view id, db_cache_shape shape, std::string_view sql, std::span<const db_value> params, db_driver driver) {

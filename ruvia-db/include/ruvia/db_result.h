@@ -558,6 +558,8 @@ struct db_rows_storage final {
     std::vector<db_cell_slot> cells_{};
     std::string text_arena_{};
     std::vector<std::byte> byte_arena_{};
+    // Shared cache hits use frame-relative offsets instead of copying arenas.
+    std::shared_ptr<const std::string> shared_frame_{};
     std::vector<::ruvia::decimal> decimals_{};
     std::size_t row_count_{0};
 };
@@ -942,6 +944,19 @@ private:
     std::optional<std::uint64_t> last_insert_id_;
 };
 
+template <typename projection_type>
+class db_projection_view;
+
+namespace detail {
+
+template <typename projection_type, typename callback_type>
+concept db_borrowed_visit = requires(callback_type& visit, const db_projection_view<projection_type>& row) {
+    typename db_projection_view<projection_type>::columns_type;
+    { visit(row) } -> std::same_as<void>;
+};
+
+}  // namespace detail
+
 class db_rows final {
 public:
     using const_iterator = detail::db_indexed_iterator<db_rows, db_row>;
@@ -970,6 +985,14 @@ public:
     db_row back() const&& = delete;
     [[nodiscard]] std::span<const std::string> column_names() const& noexcept RUVIA_LIFETIMEBOUND;
     std::span<const std::string> column_names() const&& = delete;
+
+    // Defined in db_entity_codec.h. Keep this result alive and unmoved for
+    // the entire traversal. The projection itself lives only during visit.
+    template <typename projection_type, typename callback_type>
+        requires detail::db_borrowed_visit<projection_type, callback_type>
+    void for_each_borrowed(callback_type&& visit) const&;
+    template <typename projection_type, typename callback_type>
+    void for_each_borrowed(callback_type&&) const&& = delete;
 
 private:
     friend struct detail::db_result_access;
@@ -1019,6 +1042,7 @@ struct db_result_access final {
         result_value.storage_.cells_.clear();
         result_value.storage_.text_arena_.clear();
         result_value.storage_.byte_arena_.clear();
+        result_value.storage_.shared_frame_.reset();
         result_value.storage_.decimals_.clear();
         result_value.storage_.row_count_ = 0;
     }

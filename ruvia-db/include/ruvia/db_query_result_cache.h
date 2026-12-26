@@ -3,7 +3,9 @@
 #ifdef RUVIA_ENABLE_DATABASE
 
 #include <concepts>
+#include <cstdint>
 #include <initializer_list>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -21,10 +23,20 @@ namespace detail {
 class db_query_cache_state;
 }  // namespace detail
 
+// Compare the entire stamp: a namespace-wide invalidation also affects this table.
+struct db_table_generation final {
+    std::uint64_t global_{};
+    std::uint64_t table_{};
+
+    bool operator==(const db_table_generation&) const = default;
+};
+
 class db_query_result_cache final {
 public:
     db_query_result_cache(const db_query_result_cache& other) noexcept;
     db_query_result_cache& operator=(const db_query_result_cache&) = delete;
+    // Synchronous, scoped to this alias; nullopt if the store requires I/O.
+    [[nodiscard]] std::optional<db_table_generation> table_generation(std::string_view table) const;
     // Removes the entries cached under each id passed to with_cache(), including the
     // get_first/get_exists/get_count results a repository builder derived from it.
     // Both ids and tags are consumed before returning the cold task.

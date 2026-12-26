@@ -97,23 +97,12 @@ public:
     explicit memory_query_cache_store(std::optional<std::size_t> max_bytes = std::nullopt) noexcept :
         max_entry_bytes_(max_bytes) {}
 
-    ruvia::task<std::optional<std::string>> get(std::string_view key, ruvia::operation_options) override {
-        ++get_count_;
-        const auto it = entries_.find(key);
-        co_return it == entries_.end() ? std::nullopt : std::optional<std::string>(it->second);
+    ruvia::task<ruvia::db_cache_snapshot> get(std::optional<std::string_view> key, std::span<const std::string_view> keys, ruvia::operation_options) override {
+        return read(std::optional<std::string>(key), std::vector<std::string>(keys.begin(), keys.end()));
     }
 
-    ruvia::task<bool> set(std::string_view key, std::string_view value, std::chrono::milliseconds ttl, ruvia::operation_options) override {
-        ++set_count_;
-        if (ttl.count() <= 0) {
-            throw std::invalid_argument("cache ttl must be positive");
-        }
-        std::string k(key), v(value);
-        if (before_next_set_) {
-            co_await std::exchange(before_next_set_, {})();
-        }
-        entries_[std::move(k)] = std::move(v);
-        co_return true;
+    ruvia::task<bool> set(std::string_view key, std::string value, std::chrono::milliseconds ttl, ruvia::operation_options options) override {
+        return compare_and_set(key, std::move(value), ttl, {}, std::move(options));
     }
 
     ruvia::task<void> remove(std::string_view key, ruvia::operation_options) override {
@@ -132,29 +121,16 @@ public:
         co_return;
     }
 
-    [[nodiscard]] bool accepts_entry_size(std::size_t bytes) const noexcept override {
+    [[nodiscard]] bool accepts_entry_size(std::size_t bytes, std::size_t) const noexcept override {
         return !max_entry_bytes_ || bytes <= *max_entry_bytes_;
     }
 
-    ruvia::task<std::vector<std::uint64_t>> get_generations(std::span<const std::string_view> keys, ruvia::operation_options) override {
-        if (std::exchange(fail_next_generation_read_, false)) {
-            throw std::runtime_error("cache generations unavailable");
-        }
-        std::vector<std::uint64_t> out;
-        out.reserve(keys.size());
-        for (const auto key : keys) {
-            const auto it = generations_.find(key);
-            out.push_back(it == generations_.end() ? 0 : it->second);
-        }
-        co_return out;
-    }
-
-    ruvia::task<bool> compare_and_set(std::string_view key, std::string_view value, std::chrono::milliseconds ttl, std::span<const ruvia::db_cache_generation_expectation> expected, ruvia::operation_options) override {
+    ruvia::task<bool> compare_and_set(std::string_view key, std::string value, std::chrono::milliseconds ttl, std::span<const ruvia::db_cache_generation_expectation> expected, ruvia::operation_options) override {
         ++set_count_;
         if (ttl.count() <= 0) {
             throw std::invalid_argument("cache ttl must be positive");
         }
-        std::string k(key), v(value);
+        std::string k(key);
         std::vector<std::pair<std::string, std::uint64_t>> exp;
         exp.reserve(expected.size());
         for (const auto& item : expected) {
@@ -169,7 +145,7 @@ public:
                 co_return false;
             }
         }
-        entries_[std::move(k)] = std::move(v);
+        entries_[std::move(k)] = std::make_shared<const std::string>(std::move(value));
         if (after_next_cas_) {
             co_await std::exchange(after_next_cas_, {})();
         }
@@ -189,14 +165,34 @@ public:
     ruvia::move_only_function<ruvia::task<void>()> before_next_set_, before_next_remove_, after_next_cas_;
     ruvia::move_only_function<void(const ruvia::operation_options&)> before_next_advance_;
     bool fail_next_generation_read_{false};
-    std::map<std::string, std::string, std::less<>> entries_{};
+    std::map<std::string, std::shared_ptr<const std::string>, std::less<>> entries_{};
     std::map<std::string, std::uint64_t, std::less<>> generations_{};
     std::optional<std::size_t> max_entry_bytes_{};
     std::size_t get_count_{0}, set_count_{0}, remove_count_{0};
+
+private:
+    ruvia::task<ruvia::db_cache_snapshot> read(std::optional<std::string> key, std::vector<std::string> keys) {
+        ruvia::db_cache_snapshot result;
+        if (key) {
+            ++get_count_;
+            if (const auto it = entries_.find(*key); it != entries_.end()) {
+                result.value_ = it->second;
+            }
+        }
+        if (std::exchange(fail_next_generation_read_, false)) {
+            throw std::runtime_error("cache generations unavailable");
+        }
+        result.generations_.reserve(keys.size());
+        for (const auto& name : keys) {
+            const auto it = generations_.find(name);
+            result.generations_.push_back(it == generations_.end() ? 0 : it->second);
+        }
+        co_return result;
+    }
 };
 
 template <typename callback_type>
-inline void run_cached_client(const ruvia::db_config& cfg, std::shared_ptr<memory_query_cache_store> store, ruvia::db_cache_config cache_cfg, callback_type&& cb) {
+inline void run_cached_client(const ruvia::db_config& cfg, std::shared_ptr<ruvia::db_query_cache_store> store, ruvia::db_cache_config cache_cfg, callback_type&& cb) {
     decltype(auto) io = ruvia::test::new_test_io_context();
     ruvia::event_loop_attachment att(io);
     ruvia::db_client client(att.loop(), cfg, std::move(store), cache_cfg);

@@ -175,7 +175,7 @@ std::optional<utc_microseconds> try_parse_db_timestamp_utc(std::string_view text
     return total_micros;
 }
 
-void append_raw_entity_json(std::string& output, std::string_view raw) {
+std::string_view validated_entity_json(std::string_view raw) {
     auto cursor = raw;
     skip_json_whitespace(cursor);
     const auto start = cursor;
@@ -187,7 +187,7 @@ void append_raw_entity_json(std::string& output, std::string_view raw) {
     if (!cursor.empty()) {
         throw std::invalid_argument("entity JSON column contains trailing JSON tokens");
     }
-    output.append(token);
+    return token;
 }
 
 }  // namespace detail
