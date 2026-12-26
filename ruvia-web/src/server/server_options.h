@@ -238,6 +238,9 @@ struct http_server_options final {
     [[nodiscard]] const compression_config* compression() const noexcept {
         return server_.compression_ ? &*server_.compression_ : nullptr;
     }
+    [[nodiscard]] const http_cors_policy* cors() const noexcept {
+        return cors_ ? &*cors_ : nullptr;
+    }
     void set_trusted_proxies(const trusted_proxy_config& config);
     void clear_trusted_proxies() noexcept {
         trusted_proxies_ = http_client_ip_extractor();

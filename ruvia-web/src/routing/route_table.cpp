@@ -20,6 +20,7 @@
 #include "ruvia/context.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/detail/fnv1a.h"
+#include "ruvia/detail/response_header_batch.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_connect_udp.h"
@@ -289,27 +290,16 @@ namespace {
 }  // namespace
 
 detail::route_resolution detail::route_table::resolve(const http_request& request) const noexcept {
-    // A plain CONNECT routes by its authority-form target.
-    if (request.known_method() == http_known_method::connect) {
-        return resolve_connect({}, request.path());
-    }
-    const auto path = request.path();
-    if (!is_routable_origin_or_asterisk_path(request.known_method(), path)) {
-        return route_resolution::reject();
-    }
-    // An HTTP/1.1 `Upgrade: connect-udp` request routes by its origin-form path
-    // among the connect-udp tunnel routes. Without one, the Upgrade is ignored
-    // (RFC 9110 §7.8) and the GET routes as usual, as a WebSocket upgrade does.
-    if (is_http_connect_udp_upgrade_request(request)) {
-        auto tunnel = resolve_connect("connect-udp", path);
-        if (tunnel.resolved() != nullptr) {
-            return tunnel;
-        }
-    }
-    return request.known_method() == http_known_method::unknown ? resolve_extension_method(request.method(), path) : resolve(request.known_method(), path);
+    return resolve(route_request_view{
+        .known_method_ = request.known_method(),
+        .method_ = request.method(),
+        .path_ = request.path(),
+        .connect_target_ = request.path(),
+        .connect_udp_upgrade_ = is_http_connect_udp_upgrade_request(request),
+    });
 }
 
-detail::route_resolution detail::route_table::resolve(route_request_view request) const noexcept {
+detail::route_resolution detail::route_table::resolve(route_request_view request) const noexcept try {
     if (request.known_method_ == http_known_method::connect && request.extended_protocol_.empty()) {
         return resolve_connect({}, request.connect_target_);
     }
@@ -325,10 +315,21 @@ detail::route_resolution detail::route_table::resolve(route_request_view request
         }
         return resolve_connect(request.extended_protocol_, path);
     }
+    // Ignore an HTTP/1 Upgrade with no matching tunnel and route the GET.
+    if (request.connect_udp_upgrade_) {
+        auto tunnel = resolve_connect("connect-udp", path);
+        if (tunnel.resolved() != nullptr) {
+            return tunnel;
+        }
+    }
     return request.known_method_ == http_known_method::unknown ? resolve_extension_method(request.method_, path) : resolve(request.known_method_, path);
+} catch (...) {
+    // The drivers select a route at head arrival, before an error handler can
+    // run. Preserve the exception, never a miss that could serve a fallback.
+    return route_resolution::failed(std::current_exception());
 }
 
-detail::route_resolution detail::route_table::resolve_connect(std::string_view protocol, std::string_view target) const noexcept {
+detail::route_resolution detail::route_table::resolve_connect(std::string_view protocol, std::string_view target) const {
     const route_entry* fallback = nullptr;
     for (const auto index : plan_->connect_route_indices_) {
         const auto& route = plan_->routes_[index];
@@ -348,9 +349,8 @@ detail::route_resolution detail::route_table::resolve_connect(std::string_view p
                 continue;
             }
             route_match match;
-            const auto found = find_dynamic_node(index.root_, target, &match);
-            if (found != no_route_index) {
-                return resolved(plan_->routes_[found], match);
+            if (const auto* found = find_dynamic_node(index.root_, target, match)) {
+                return resolved(*found, match);
             }
             break;
         }
@@ -358,7 +358,7 @@ detail::route_resolution detail::route_table::resolve_connect(std::string_view p
     return fallback == nullptr ? route_resolution{} : resolved(*fallback);
 }
 
-detail::route_resolution detail::route_table::resolve_extension_method(std::string_view method_token, std::string_view path) const noexcept {
+detail::route_resolution detail::route_table::resolve_extension_method(std::string_view method_token, std::string_view path) const {
     // Not registered anywhere means the server does not know this method, which
     // is 501 and not this function's business -- dispatch decides that before
     // asking about any particular resource.
@@ -383,12 +383,8 @@ detail::route_resolution detail::route_table::resolve_extension_method(std::stri
     // The path exists under other methods, so this is 405 rather than 404. The
     // mask cannot carry extension tokens; the resolution carries them for Allow.
     const auto hash = plan_->static_method_mask_ != 0 ? path_hash(path) : 0;
-    auto method_mask = allowed_methods(path, hash);
-    const auto extension_methods = extension_methods_for(path);
-    if (method_mask != 0 || !extension_methods.empty()) {
-        method_mask |= 1U << method_index(http_known_method::options);
-    }
-    return route_resolution::method_not_allowed(method_mask, extension_methods);
+    route_match match;
+    return route_resolution::method_not_allowed(allowed_methods(path, hash, match), extension_methods_for(path));
 }
 
 bool detail::route_table::recognizes_method_token(std::string_view method_token) const noexcept {
@@ -407,7 +403,7 @@ std::span<const std::string_view> detail::route_table::extension_methods_for(std
     return found != paths.end() && uri_paths_equivalent(found->path_, path) ? found->methods_ : std::span<const std::string_view>{};
 }
 
-detail::route_resolution detail::route_table::resolve(http_known_method method, std::string_view path) const noexcept {
+detail::route_resolution detail::route_table::resolve(http_known_method method, std::string_view path) const {
     // RFC 9110 7.1 / 9.3.7: the asterisk-form target ("OPTIONS *") applies to the
     // server as a whole, not any resource, so it must not bind to a route -- a
     // catch-all such as RUVIA_ALL("/*") would otherwise capture it through the
@@ -448,15 +444,7 @@ detail::route_resolution detail::route_table::resolve(http_known_method method, 
             initial_mask |= get_bit;
         }
     }
-    auto method_mask = allowed_methods(path, hash, excluded_mask, initial_mask);
-    // A resource may be served only by extension methods. It still exists, so
-    // an unsupported known method is 405 and OPTIONS must answer with Allow --
-    // the mask alone cannot tell that apart from no resource at all.
-    const auto extension_methods = extension_methods_for(path);
-    if (method_mask != 0 || !extension_methods.empty()) {
-        method_mask |= 1U << method_index(http_known_method::options);
-    }
-    return route_resolution::method_not_allowed(method_mask, extension_methods);
+    return route_resolution::method_not_allowed(allowed_methods(path, hash, match, excluded_mask, initial_mask), extension_methods_for(path));
 }
 
 std::size_t detail::route_table::method_index(http_known_method method) noexcept {
@@ -516,13 +504,9 @@ const detail::route_entry* detail::route_table::find_static_route(http_known_met
     }
 }
 
-std::uint32_t detail::route_table::allowed_methods(std::string_view path, std::uint64_t hash, std::uint32_t excluded_mask, std::uint32_t initial_mask) const noexcept {
+std::uint32_t detail::route_table::allowed_methods(std::string_view path, std::uint64_t hash, route_match& match, std::uint32_t excluded_mask, std::uint32_t initial_mask) const {
     std::uint32_t mask = initial_mask;
-    // Keep OPTIONS in the candidate mask: a path whose only registered method is
-    // OPTIONS must yield a non-zero Allow set so resolve() answers 405 (method known
-    // but unsupported, RFC 9110 15.5.6) instead of 404. Clearing it here made such a
-    // path resolve to not-found. resolve() still ORs OPTIONS into any non-zero mask,
-    // so GET-only paths keep advertising OPTIONS.
+    // An explicit OPTIONS-only route also establishes that the resource exists.
     auto candidate_mask = (plan_->static_method_mask_ | plan_->dynamic_method_mask_) & ~excluded_mask;
     while (candidate_mask != 0) {
         const auto i = static_cast<std::size_t>(std::countr_zero(candidate_mask));
@@ -534,8 +518,7 @@ std::uint32_t detail::route_table::allowed_methods(std::string_view path, std::u
         // was cleared from the candidate mask above.
         const bool has_static_routes = (plan_->static_method_mask_ & method_bit) != 0;
         const auto* const static_route = has_static_routes ? find_static_route(method, path, hash) : nullptr;
-        const auto dynamic_route_index = static_route == nullptr && (plan_->dynamic_method_mask_ & method_bit) != 0 ? find_dynamic_node(plan_->dynamic_roots_[i], path, nullptr) : no_route_index;
-        const auto* route = static_route != nullptr ? static_route : (dynamic_route_index != no_route_index ? &plan_->routes_[dynamic_route_index] : nullptr);
+        const auto* route = static_route != nullptr ? static_route : find_dynamic_route(method, path, match);
         if (route != nullptr) {
             mask |= 1U << i;
             if (supports_head_fallback(*route)) {
@@ -546,48 +529,67 @@ std::uint32_t detail::route_table::allowed_methods(std::string_view path, std::u
     return mask;
 }
 
-std::size_t detail::route_table::find_dynamic_node(const dynamic_node_type& node_value, std::string_view path, route_match* captures) noexcept {
+bool detail::route_entry::accepts(std::span<const std::string_view> values) const {
+    std::string decoded;
+    for (const auto& binding : predicates_) {
+        const auto& rule = *binding.rule_;
+        const auto mode = rule.name_ == "*" ? url_decode_mode::path : url_decode_mode::percent;
+        const auto value = decode_url_component(values[binding.capture_], decoded, mode);
+        if (!value || !rule.test_(*value)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+const detail::route_entry* detail::route_table::select_candidate(const route_entry* candidate, const route_match& captures) {
+    const route_entry* selected = nullptr;
+    const route_entry* fallback = nullptr;
+    for (; candidate != nullptr; candidate = candidate->alternative_) {
+        if (candidate->predicates_.empty()) {
+            fallback = candidate;
+        } else if (candidate->accepts(captures.values())) {
+            // Registration order across controller translation units is not
+            // a tie breaker, even when two live predicates start overlapping.
+            if (selected != nullptr) {
+                throw std::logic_error("ambiguous route parameter predicates");
+            }
+            selected = candidate;
+        }
+    }
+    return selected != nullptr ? selected : fallback;
+}
+
+const detail::route_entry* detail::route_table::find_dynamic_node(const dynamic_node_type& node_value, std::string_view path, route_match& captures) {
     std::string_view segment;
     std::string_view rest;
     if (!split_path_segment(path, segment, rest)) {
-        if (node_value.route_index_ != no_route_index) {
-            return node_value.route_index_;
+        if (const auto* route = select_candidate(node_value.route_, captures)) {
+            return route;
         }
-        if (node_value.wildcard_route_index_ != no_route_index && (captures == nullptr || captures->add({}))) {
-            return node_value.wildcard_route_index_;
-        }
-        return no_route_index;
-    }
-
-    if (const auto* static_child = find_dynamic_static_child(node_value, segment); static_child != nullptr) {
-        if (const auto route_index = find_dynamic_node(*static_child->node_, rest, captures); route_index != no_route_index) {
-            return route_index;
-        }
-    }
-
-    if (node_value.param_child_ && !segment.empty()) {
-        const auto previous_count = captures != nullptr ? captures->size() : 0U;
-        if (captures == nullptr || captures->add(segment)) {
-            if (const auto route_index = find_dynamic_node(*node_value.param_child_, rest, captures); route_index != no_route_index) {
-                return route_index;
-            }
-            // Descendants already restored their captures on a miss.
-            if (captures != nullptr) {
-                captures->truncate(previous_count);
+    } else {
+        if (const auto* child = find_dynamic_static_child(node_value, segment)) {
+            if (const auto* route = find_dynamic_node(*child->node_, rest, captures)) {
+                return route;
             }
         }
+        if (node_value.param_child_ && !segment.empty() && captures.add(segment)) {
+            if (const auto* route = find_dynamic_node(*node_value.param_child_, rest, captures)) {
+                return route;
+            }
+            captures.truncate(captures.size() - 1);
+        }
     }
 
-    const auto wildcard = node_value.wildcard_route_index_;
-    if (wildcard == no_route_index || captures == nullptr) {
-        return wildcard;
+    // Each failed branch restores its own captures, including a rejected
+    // wildcard. An empty remainder is still a valid wildcard capture.
+    if (node_value.wildcard_ != nullptr && captures.add(path.starts_with('/') ? path.substr(1) : path)) {
+        if (const auto* route = select_candidate(node_value.wildcard_, captures)) {
+            return route;
+        }
+        captures.truncate(captures.size() - 1);
     }
-
-    auto capture = path;
-    if (capture.starts_with('/')) {
-        capture.remove_prefix(1);
-    }
-    return captures->add(capture) ? wildcard : no_route_index;
+    return nullptr;
 }
 
 const detail::route_table::dynamic_static_child_type* detail::route_table::find_dynamic_static_child(const dynamic_node_type& node_value, std::string_view segment) noexcept {
@@ -612,7 +614,7 @@ const detail::route_table::dynamic_static_child_type* detail::route_table::find_
     return nullptr;
 }
 
-const detail::route_entry* detail::route_table::find_dynamic_route(http_known_method method, std::string_view path, route_match& match) const noexcept {
+const detail::route_entry* detail::route_table::find_dynamic_route(http_known_method method, std::string_view path, route_match& match) const {
     match.clear();
     if (!is_routable_method(method)) {
         return nullptr;
@@ -622,12 +624,7 @@ const detail::route_entry* detail::route_table::find_dynamic_route(http_known_me
     if ((plan_->dynamic_method_mask_ & method_bit) == 0) {
         return nullptr;
     }
-    const auto route_index = find_dynamic_node(plan_->dynamic_roots_[method_index(method)], path, &match);
-    if (route_index == no_route_index || match.size() != plan_->routes_[route_index].param_names().size()) {
-        match.clear();
-        return nullptr;
-    }
-    return &plan_->routes_[route_index];
+    return find_dynamic_node(plan_->dynamic_roots_[method_index(method)], path, match);
 }
 
 // Choosing what answers a request: the matched route, a 405 with Allow, the
@@ -635,13 +632,6 @@ const detail::route_entry* detail::route_table::find_dynamic_route(http_known_me
 // is chosen.
 
 namespace {
-
-http_response make_allow_no_content_response(std::uint32_t method_mask, std::span<const std::string_view> extension_methods) {
-    http_response response;
-    response.status(ruvia::http_status::no_content);
-    response.allow_methods(method_mask, extension_methods);
-    return response;
-}
 
 // Methods a document-root file supports: the fallback serves GET and HEAD and
 // answers OPTIONS; every other known method is 405 with this Allow set.
@@ -693,6 +683,9 @@ task<void> detail::route_table::dispatch_buffered_response(const http_request& r
     try {
         const auto* resolved = resolution.resolved();
         if (resolved == nullptr) {
+            if (const auto* failure = resolution.failure()) {
+                std::rethrow_exception(*failure);
+            }
             // A document-root file or an automatic OPTIONS answer: complete
             // responses that still pass through the unmatched-request chain,
             // like every other answer to a request no route matched. A
@@ -718,8 +711,6 @@ task<void> detail::route_table::dispatch_buffered_response(const http_request& r
             // temporaries in the frame, so distinct inline sites would each
             // add a resident http_response-sized block.
             std::optional<http_error_view> error;
-            std::uint32_t allowed_methods = 0;
-            std::span<const std::string_view> extension_methods;
             if (request.known_method() == http_known_method::unknown && !recognizes_method_token(request.method())) {
                 // RFC 9110 15.5.6/15.6.2: 405 says the method is known here but
                 // unsupported by this resource; a token no route registered is
@@ -736,21 +727,28 @@ task<void> detail::route_table::dispatch_buffered_response(const http_request& r
                 // or built in) but this resource -- a routed path or a
                 // document-root file -- does not support it. Allow names what
                 // the routes register for this path plus what the file supports.
-                const auto* method_not_allowed = resolution.method_not_allowed();
-                if (method_not_allowed != nullptr) {
-                    extension_methods = method_not_allowed->extension_methods();
-                    allowed_methods = method_not_allowed->allowed_methods();
-                }
-                if (fallback != nullptr) {
-                    allowed_methods |= document_root_method_mask;
-                }
-                if (request.known_method() == http_known_method::options) {
-                    unmatched_response.emplace(make_allow_no_content_response(allowed_methods, extension_methods));
-                    allowed_methods = 0;
-                    extension_methods = {};
+                const auto* denied = resolution.method_not_allowed();
+                const auto methods = (denied ? denied->allowed_methods() : 0U) | (fallback ? document_root_method_mask : 0U);
+                const auto extensions = denied ? denied->extension_methods() : std::span<const std::string_view>{};
+                // Format once. The staged line backs the borrowed error view
+                // across suspension and can be transferred to the final 405.
+                auto& staged = unmatched_response.emplace();
+                staged.allow_methods(methods, extensions);
+                if (method == http_known_method::options) {
+                    services.cors().automatic_options(methods, extensions);
+                    staged.status(http_status::no_content);
                 } else {
-                    error = http_error_view{.status_ = ruvia::http_status::method_not_allowed, .message_ = "method not allowed"};
+                    error = http_error_view{.status_ = http_status::method_not_allowed, .message_ = "method not allowed", .allowed_methods_ = *staged.header("Allow")};
                 }
+            }
+
+            if (error) {
+                auto outcome = co_await respond_error_outcome(request, *error, services);
+                if (unmatched_response && !outcome.handler_failed_ && outcome.response_.status() == http_status::method_not_allowed && !outcome.response_.header("Allow")) {
+                    http_response_header_batch_access::apply_owned(outcome.response_, std::move(*unmatched_response).take_headers());
+                }
+                response = std::move(outcome.response_);
+                co_return;
             }
 
             if (unmatched_response) {
@@ -764,15 +762,6 @@ task<void> detail::route_table::dispatch_buffered_response(const http_request& r
                     return return_moved_response(std::move(*unmatched_response));
                 };
                 response = co_await run_unmatched_chain(context_value, route_handler(terminal));
-                co_return;
-            }
-
-            if (error) {
-                auto outcome = co_await respond_error_outcome(request, *error, services);
-                if (!outcome.handler_failed_ && (allowed_methods != 0 || !extension_methods.empty())) {
-                    outcome.response_.allow_methods(allowed_methods, extension_methods);
-                }
-                response = std::move(outcome.response_);
                 co_return;
             }
 

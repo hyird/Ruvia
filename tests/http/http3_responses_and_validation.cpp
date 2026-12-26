@@ -990,7 +990,7 @@ TEST(Ruvia, http3_request_target_policy_and_zero_max_field_section_size) {
         EXPECT_EQ(head->path(), utf8_path);
         const auto req = head->build_request();
         EXPECT_EQ(req.path(), "/\xE6\x96\x87\xE6\xA1\xA3/[v1]");
-        EXPECT_EQ(req.query_string(), "k=\xE5\x80\xBC|2");
+        EXPECT_EQ(req.raw_query(), "k=\xE5\x80\xBC|2");
     }
     for (const std::string_view bad : {"relative", "/a b", "/a#frag", "/a\\b", "/%ZZ", "/%00", "/\x80"}) {
         http3_peers proxy({.request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8});

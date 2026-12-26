@@ -365,8 +365,14 @@ task<http_response> detail::route_table::invoke_route(const resolved_route& reso
 }
 
 task<http_response> detail::route_table::respond_through_chain(middleware_chain chain, buffered_context& context_value, route_handler terminal) const {
-    chain.terminal_ = terminal;
-    co_await run_chain(chain, context_value);
+    if (chain.frames_.empty()) {
+        // An unmatched handler can set overrides even without middleware.
+        // Skip the coordinator, but keep the same final policy application.
+        context_access::set_response(context_value, co_await terminal(context_value));
+    } else {
+        chain.terminal_ = terminal;
+        co_await run_chain(chain, context_value);
+    }
     if (detail::context_access::has_response(context_value)) {
         co_return detail::context_access::take_response(context_value);
     }
@@ -377,9 +383,6 @@ task<http_response> detail::route_table::respond_through_chain(middleware_chain 
 }
 
 task<http_response> detail::route_table::run_unmatched_chain(buffered_context& context_value, route_handler terminal) const {
-    if (plan_->unmatched_middleware_count_ == 0) {
-        return terminal(context_value);
-    }
     return respond_through_chain(middleware_chain{.table_ = *this, .frames_ = std::span<const route_middleware>(middleware_frames_).subspan(plan_->unmatched_middleware_offset_, plan_->unmatched_middleware_count_), .scopes_ = {}, .terminal_ = {}}, context_value, terminal);
 }
 

@@ -169,7 +169,7 @@ namespace ruvia::detail {
 
 template <typename t_type>
 [[nodiscard]] bool is_empty_value(const t_type& value) noexcept {
-    if constexpr (detail::is_model_text<t_type> || detail::is_ruvia_bytes<t_type> || detail::is_ruvia_array<t_type> || detail::is_ruvia_boxed_array<t_type> || detail::is_ruvia_map<t_type>) {
+    if constexpr (detail::is_model_text<t_type> || detail::model_has_container_size_rule<t_type>()) {
         return value.empty();
     } else {
         return false;
@@ -278,6 +278,19 @@ struct model_access final {
     [[nodiscard]] static model_type empty() noexcept(noexcept(model_type::make_empty())) {
         return model_type::make_empty();
     }
+
+    // For fresh output fields whose backing storage is external and stable.
+    // Ordinary set()/assignment must still retain potentially aliased JSON.
+    template <typename slot_type>
+    static void initialize_view(slot_type& slot, typename slot_type::value_type&& value) {
+        if constexpr (is_ruvia_json_value<typename slot_type::value_type>) {
+            if (value.is_null()) {
+                slot.assign(std::move(value));
+                return;
+            }
+        }
+        slot.template store_value<true>(std::move(value));
+    }
 };
 
 template <typename model_type, typename... descriptor_types, typename visitor_type, std::size_t... indices>
@@ -318,21 +331,21 @@ constexpr void visit_model_fields(model_type& model, visitor_type&& visitor) {
 namespace ruvia::detail {
 
 // Stop schema inspection at a back edge; sibling fields still participate.
-template <model_borrow kind, typename model_type, typename... ancestors>
+template <model_property kind, typename model_type, typename... ancestors>
     requires is_model<model_type>
-inline constexpr bool contains_model_borrow<kind, model_type, ancestors...> = [] {
+inline constexpr bool contains_model_property<kind, model_type, ancestors...> = [] {
     if constexpr ((std::same_as<model_type, ancestors> || ...)) {
         return false;
     } else {
         return []<typename... fields>(model_schema<fields...>) {
-            return (contains_model_borrow<kind, std::remove_cvref_t<typename fields::value_type>, ancestors..., model_type> || ...);
+            return (contains_model_property<kind, std::remove_cvref_t<typename fields::value_type>, ancestors..., model_type> || ...);
         }(typename model_type::ruvia_model_schema_type{});
     }
 }();
 
-template <model_borrow kind, naming_convention model_naming, typename... descriptor_types, typename... ancestors>
-inline constexpr bool contains_model_borrow<kind, model_storage<model_naming, descriptor_types...>, ancestors...> =
-    (contains_model_borrow<kind, std::remove_cvref_t<typename descriptor_types::value_type>, ancestors...> || ...);
+template <model_property kind, naming_convention model_naming, typename... descriptor_types, typename... ancestors>
+inline constexpr bool contains_model_property<kind, model_storage<model_naming, descriptor_types...>, ancestors...> =
+    (contains_model_property<kind, std::remove_cvref_t<typename descriptor_types::value_type>, ancestors...> || ...);
 
 struct model_validation_access final {
     static void prepend_issues(validator& out, std::vector<validation_issue>&& earlier) {
@@ -357,7 +370,7 @@ struct model_validation_access final {
         using t_type = std::remove_cvref_t<value_type>;
         if constexpr (is_model<t_type> || is_tagged_variant<t_type>) {
             return true;
-        } else if constexpr (is_ruvia_array<t_type> || is_ruvia_boxed_array<t_type> || is_ruvia_map<t_type>) {
+        } else if constexpr (is_model_sequence<t_type> || is_ruvia_map<t_type>) {
             return contains_model<typename ruvia_container_element_type<t_type>::type>();
         } else {
             return false;
@@ -387,8 +400,8 @@ struct model_validation_access final {
     template <typename value_type>
     [[nodiscard]] static consteval bool has_non_recursive_rules() noexcept {
         using t_type = std::remove_cvref_t<value_type>;
-        if constexpr (is_ruvia_boxed_array<t_type>) {
-            return true;
+        if constexpr (is_ruvia_boxed_array<t_type> || is_model_span<t_type>) {
+            return contains_model<typename t_type::value_type>();
         } else if constexpr (is_model<t_type>) {
             return std::tuple_size_v<typename t_type::ruvia_model_validators_type> > 0 || schema_has_non_recursive_rules(typename t_type::ruvia_model_schema_type{});
         } else if constexpr (is_tagged_variant<t_type>) {
@@ -459,7 +472,7 @@ private:
             return value.visit([](const auto& alt) {
                 return structure_valid_impl<require_guaranteed>(alt);
             });
-        } else if constexpr (is_ruvia_array<t_type> || is_ruvia_boxed_array<t_type>) {
+        } else if constexpr (is_model_sequence<t_type>) {
             using element_type = typename t_type::value_type;
             if constexpr (contains_model<element_type>()) {
                 for (const auto& element : value) {
@@ -544,7 +557,7 @@ private:
             return value.visit([&](const auto& alt) {
                 return validate_structure(alt, path, sink);
             });
-        } else if constexpr (is_ruvia_array<t_type> || is_ruvia_boxed_array<t_type>) {
+        } else if constexpr (is_model_sequence<t_type>) {
             using element_type = typename t_type::value_type;
             bool valid = true;
             if constexpr (contains_model<element_type>()) {
@@ -586,7 +599,7 @@ private:
                 value.visit([&](const auto& alt) {
                     validate_field_rules(alt, path, sink, allow_model_validators);
                 });
-            } else if constexpr (is_ruvia_array<t_type> || is_ruvia_boxed_array<t_type>) {
+            } else if constexpr (is_model_sequence<t_type>) {
                 using element_type = typename t_type::value_type;
                 if constexpr (has_non_recursive_rules<element_type>()) {
                     std::size_t index = 0;
@@ -778,7 +791,7 @@ public:
         if (left.has_value() != right.has_value()) {
             return false;
         }
-        return !left.has_value() || *left.value_ == *right.value_;
+        return !left.has_value() || detail::model_values_equal(*left.value_, *right.value_);
     }
     friend bool operator==(const field_value_view& left, std::nullopt_t) noexcept {
         return !left.has_value();
@@ -821,8 +834,8 @@ void store_field_value(value_type&& value, store_type&& store) {
         } else {
             static_assert(detail::always_false<raw_input_type>, "floating-point model fields require an arithmetic value");
         }
-    } else if constexpr (std::same_as<field_type, model_string_view>) {
-        store(model_string_view(std::forward<value_type>(value)));
+    } else if constexpr (is_model_output_only<field_type> && !std::same_as<raw_input_type, field_type>) {
+        store(field_type(std::forward<value_type>(value)));
     } else if constexpr (detail::is_ruvia_string<field_type> && std::is_same_v<raw_input_type, std::string> && std::is_rvalue_reference_v<value_type&&>) {
         field_type field;
         field.assign(std::forward<value_type>(value));
@@ -877,13 +890,12 @@ class model_field final {
     static_assert(!(is_required && options_type::has_default), "RUVIA_DEFAULT applies only to a missing optional field; declare it with RUVIA_OPTIONAL_FIELD");
     static_assert(!options_type::stringify_int64 || std::is_same_v<field_value_type, std::int64_t> || std::is_same_v<field_value_type, std::uint64_t>, "RUVIA_STRINGIFY_INT64 requires std::int64_t or std::uint64_t");
     static_assert(!options_type::decimal_number || detail::is_ruvia_decimal<field_value_type>, "RUVIA_DECIMAL_NUMBER requires ruvia::decimal");
-    static_assert(!options_type::has_bytes_codec || detail::is_ruvia_bytes<field_value_type> || (detail::is_ruvia_array<field_value_type> && [] {
-        if constexpr (detail::is_ruvia_array<field_value_type>) {
+    static_assert(!options_type::has_bytes_codec || detail::is_ruvia_bytes<field_value_type> || [] {
+        if constexpr (detail::is_ruvia_array<field_value_type> || detail::is_model_span<field_value_type>) {
             return detail::is_ruvia_bytes<typename field_value_type::value_type>;
         }
         return false;
-    }()),
-        "RUVIA_BYTES_* requires ruvia::model_bytes or ruvia::model_array<ruvia::model_bytes>");
+    }(), "RUVIA_BYTES_* requires model_bytes, model_array<model_bytes> or a span of const model_bytes");
 
 public:
     using value_type = field_value_type;
@@ -891,7 +903,8 @@ public:
     static constexpr auto wire_name_literal = wire_name_value;
     static constexpr bool required = is_required;
     static constexpr bool nullable = options_type::nullable;
-    static constexpr bool raw_storage = is_required && !options_type::nullable;
+    static constexpr bool raw_storage = is_required && !options_type::nullable &&
+        (!detail::is_model_output_only<field_value_type> || std::default_initializable<field_value_type>);
     static constexpr bool guaranteed_value = (is_required || options_type::has_default) && !options_type::nullable;
     static constexpr bytes_encoding binary_encoding = options_type::binary_encoding;
     static constexpr bool stringify_int64 = options_type::stringify_int64;
@@ -1009,6 +1022,10 @@ public:
     [[nodiscard]] decltype(auto) value() const& noexcept {
         if constexpr (raw_storage) {
             return field_value_view<value_type>(has_value() ? std::addressof(field_.value_) : nullptr);
+        } else if constexpr (required && !nullable) {
+            return field_value_view<value_type>(has_value() ? std::addressof(*field_.value_) : nullptr);
+        } else if constexpr (detail::is_model_output_view<value_type>) {
+            return std::as_const(field_.value_);
         } else {
             return (field_.value_);
         }
@@ -1031,7 +1048,7 @@ public:
     void direct_value() const&& = delete;
 
     [[nodiscard]] value_type& ensure() &
-        requires(!is_const && !detail::is_ruvia_json_value<value_type>)
+        requires(!is_const && !detail::is_ruvia_json_value<value_type> && !detail::is_model_output_view<value_type> && std::default_initializable<value_type>)
     {
         if constexpr (raw_storage) {
             if (!has_value()) {
@@ -1050,11 +1067,11 @@ public:
         }
     }
     value_type& ensure() &&
-        requires(!is_const && !detail::is_ruvia_json_value<value_type>)
+        requires(!is_const && !detail::is_ruvia_json_value<value_type> && !detail::is_model_output_view<value_type> && std::default_initializable<value_type>)
     = delete;
 
     template <typename input_type>
-        requires(!is_const && (!std::same_as<value_type, model_string_view> || std::constructible_from<value_type, input_type&&>))
+        requires(!is_const && (detail::safe_model_arguments<value_type, input_type&&> || (nullable && std::is_null_pointer_v<std::remove_cvref_t<input_type>>)))
     void assign(input_type&& input) {
         if constexpr (std::is_null_pointer_v<std::remove_cvref_t<input_type>>) {
             static_assert(nullable, "setting null requires RUVIA_NULLABLE");
@@ -1075,15 +1092,7 @@ public:
                 detail::model_move_guard::reject_owned(input, std::addressof(field_));
             }
             detail::store_field_value<value_type>(std::forward<input_type>(input), [this](value_type&& converted) {
-                if constexpr (raw_storage) {
-                    field_.value_ = std::move(converted);
-                    bitsets_.state_[field_index] = true;
-                } else {
-                    field_.value_.emplace(std::move(converted));
-                    if constexpr (nullable) {
-                        bitsets_.state_[field_index] = false;
-                    }
-                }
+                store_value(std::move(converted));
             });
         }
     }
@@ -1157,23 +1166,38 @@ public:
         assign_null();
     }
 
-    void emplace_parsed(value_type&& parsed) noexcept(!raw_storage || std::is_nothrow_move_assignable_v<value_type>)
-        requires(!is_const)
+    void emplace_parsed(value_type&& parsed) noexcept(raw_storage ? std::is_nothrow_move_assignable_v<value_type> : std::is_nothrow_move_constructible_v<value_type>)
+        requires(!is_const && !detail::is_model_output_view<value_type>)
     {
-        if constexpr (raw_storage) {
-            field_.value_ = std::move(parsed);
-            bitsets_.state_[field_index] = true;
-        } else {
-            field_.value_.emplace(std::move(parsed));
-            if constexpr (nullable) {
-                bitsets_.state_[field_index] = false;
-            }
-        }
+        store_value(std::move(parsed));
         bitsets_.present_[field_index] = true;
     }
 
 private:
     friend class detail::json_retention;
+    friend struct detail::model_access;
+
+    template <bool initialize = false>
+    void store_value(value_type&& value) noexcept(raw_storage && !initialize ? std::is_nothrow_move_assignable_v<value_type> : std::is_nothrow_move_constructible_v<value_type>) {
+        if constexpr (raw_storage) {
+            if constexpr (initialize) {
+                // Move construction preserves borrowed leaves, whereas replacing
+                // an existing aggregate must first promote them to owned text.
+                static_assert(std::is_nothrow_move_constructible_v<value_type>);
+                auto* destination = std::addressof(field_.value_);
+                std::destroy_at(destination);
+                std::construct_at(destination, std::move(value));
+            } else {
+                field_.value_ = std::move(value);
+            }
+            bitsets_.state_[field_index] = true;
+        } else {
+            field_.value_.emplace(std::move(value));
+            if constexpr (nullable) {
+                bitsets_.state_[field_index] = false;
+            }
+        }
+    }
 
     template <typename retention_type>
     void retain_json(retention_type& retention)
@@ -1457,14 +1481,8 @@ public:
     template <fixed_string field>
     [[nodiscard]] decltype(auto) optional() const& noexcept RUVIA_LIFETIMEBOUND {
         constexpr auto index = model_field_index<field, descriptor_types...>();
-        using slot_type = std::tuple_element_t<index, field_tuple>;
-        const auto& stored = std::get<index>(fields_);
-        if constexpr (slot_type::raw_storage) {
-            using value_type = typename slot_type::value_type;
-            return field_value_view<value_type>(bitsets_.state_[index] ? std::addressof(stored.value_) : nullptr);
-        } else {
-            return (stored.value_);
-        }
+        const auto source = slot<index>();
+        return source.value();
     }
 
     template <fixed_string field>
@@ -1612,26 +1630,13 @@ private:
             (void)right;
             return true;
         } else {
-            using slot_type = std::tuple_element_t<index, field_tuple>;
-            if constexpr (slot_type::raw_storage) {
-                const bool left_has = left.bitsets_.state_[index];
-                if (left_has != right.bitsets_.state_[index]) {
-                    return false;
-                }
-                if (left_has && !(std::get<index>(left.fields_).value_ == std::get<index>(right.fields_).value_)) {
-                    return false;
-                }
-            } else if constexpr (slot_type::nullable) {
-                if (left.bitsets_.state_[index] != right.bitsets_.state_[index]) {
-                    return false;
-                }
-                if (!(std::get<index>(left.fields_).value_ == std::get<index>(right.fields_).value_)) {
-                    return false;
-                }
-            } else {
-                if (!(std::get<index>(left.fields_).value_ == std::get<index>(right.fields_).value_)) {
-                    return false;
-                }
+            const auto lhs = left.slot<index>();
+            const auto rhs = right.slot<index>();
+            if (lhs.is_null() != rhs.is_null() || lhs.has_value() != rhs.has_value()) {
+                return false;
+            }
+            if (lhs.has_value() && !model_values_equal(*lhs.value(), *rhs.value())) {
+                return false;
             }
             return fields_equal<index + 1>(left, right);
         }

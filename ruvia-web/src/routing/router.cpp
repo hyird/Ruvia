@@ -275,6 +275,9 @@ public:
                 co_return;
             }
         }
+        if (request.known_method() == http_known_method::options) {
+            services.cors().select_options_handler(true);
+        }
         std::exception_ptr failure;
         try {
             if (buffered != nullptr) {

@@ -325,7 +325,7 @@ http_response make_auto_https_redirect_response(const http_request& request, std
     // The raw target retains the distinction between an absent query and an
     // empty query ("/x" versus "/x?"); query_string() alone cannot express it.
     const bool has_query = (request.target().find('?') != std::string_view::npos);
-    const auto query = request.query_string();
+    const auto query = request.raw_query();
     std::array<char, max_decimal_size> port_buffer{};
     const auto port_digits = https_port == 443 ? std::string_view{} : format_decimal(port_buffer, https_port);
     static constexpr std::string_view scheme_prefix = "https://";

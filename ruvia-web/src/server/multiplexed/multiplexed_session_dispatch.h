@@ -31,7 +31,6 @@
 #include "ruvia/context.h"
 #include "ruvia/detail/http_multiplexed_stream_access.h"
 #include "ruvia/function_ref.h"
-#include "ruvia/http_cors.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_io_buffer.h"
@@ -335,12 +334,11 @@ public:
     }
 
 protected:
-    multiplexed_response_stream_sink_base(stream_type& stream, multiplexed_stream_signal& signal, http_known_method request_method, worker_codecs& codecs, http_response_coding_selection response_coding, const compression_config* compression, const http_cors_policy* cors) noexcept :
+    multiplexed_response_stream_sink_base(stream_type& stream, multiplexed_stream_signal& signal, http_known_method request_method, worker_codecs& codecs, http_response_coding_selection response_coding, const compression_config* compression) noexcept :
         stream_(stream),
         signal_(signal),
         state_(signal.tracker()),
         request_method_(request_method),
-        cors_(cors),
         compression_(codecs, response_coding, compression) {}
 
     void throw_if_terminated() const {
@@ -365,7 +363,6 @@ protected:
     multiplexed_stream_signal& signal_;
     response_stream_state state_;
     http_known_method request_method_{http_known_method::unknown};
-    const http_cors_policy* cors_;
     http_streaming_response_compression compression_;
     operation_abort_source output_interrupts_;
 
@@ -381,7 +378,7 @@ private:
         throw_if_terminated();
         throw_if_body_failed();
         co_await commit_streaming_response_head(
-            state_, compression_, cors_,
+            state_, compression_,
             [this] {
             throw_if_terminated();
             throw_if_body_failed();
@@ -644,7 +641,7 @@ template <typename adapter_type, typename reset_type>
     if (options.access_log_.callback_) {
         tail.send_tracker().begin();
         const auto* selection = tail.coding_policy().selection();
-        adapter.emplace_response_sink(observed, request.known_method(), *options.codecs_, selection ? *selection : http_response_coding_selection::from_qualities({}), options.compression(), tail.cors(options));
+        adapter.emplace_response_sink(observed, request.known_method(), *options.codecs_, selection ? *selection : http_response_coding_selection::from_qualities({}), options.compression());
     }
     std::optional<http_response_preparation> staging;
     bool retried_file_failure = false;
@@ -881,7 +878,7 @@ template <typename adapter_type>
     using tunnel_transport_type = typename adapter_type::tunnel_transport_type;
 
     const auto& resolution = stream.resolution();
-    http_response_tail tail(request, request_start);
+    http_response_tail tail(request, request_start, options.cors());
     const multiplexed_stream_signal::observation_scope observation(signal, tail.send_tracker());
     auto request_services = admission_services;
     tail.bind_services(request_services);
@@ -948,7 +945,7 @@ template <typename adapter_type>
                     return commit_multiplexed_websocket_upgrade(adapter, request, tail, context_value, endpoint, headers);
                 };
                 std::optional<response_sink_type> refusal_sink;
-                adapter.emplace_response_sink(refusal_sink, request.known_method(), *options.codecs_, *tail.coding_policy().selection(), options.compression(), tail.cors(options));
+                adapter.emplace_response_sink(refusal_sink, request.known_method(), *options.codecs_, *tail.coding_policy().selection(), options.compression());
                 auto buffered = co_await execute_multiplexed_tunnel_endpoint<tunnel_transport_type>(*refusal_sink, routes, request, *resolved, dispatch_services, options, scanner_entry, inbound_buffers, admission.tunnel_kind(), tail, commit, commit_websocket);
                 if (!buffered) {
                     co_return;
@@ -981,7 +978,7 @@ template <typename adapter_type>
             case http_request_endpoint::response_stream: {
                 adapter.prepare_response_stream_dispatch();
                 std::optional<response_sink_type> sink_value;
-                adapter.emplace_response_sink(sink_value, request.known_method(), *options.codecs_, *tail.coding_policy().selection(), options.compression(), tail.cors(options));
+                adapter.emplace_response_sink(sink_value, request.known_method(), *options.codecs_, *tail.coding_policy().selection(), options.compression());
                 auto response_stream = make_response_stream_channel(*sink_value, tail, options, routes);
                 const auto peer_aborted = [&adapter]() noexcept {
                     return adapter.stream_aborted();

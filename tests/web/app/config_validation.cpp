@@ -334,6 +334,97 @@ private:
     }
 };
 
+class constrained_routes_controller final {
+    static bool admin(std::string_view value) {
+        return value == "console" || value == "a/b+c";
+    }
+    static bool item(std::string_view value) {
+        return value == "42";
+    }
+    static bool public_tail(std::string_view value) {
+        return value.empty() || value.starts_with("public/");
+    }
+    static bool unavailable(std::string_view) {
+        throw std::runtime_error("unavailable path configuration");
+    }
+
+    RUVIA_ROUTES_BEGIN(constrained_routes_controller)
+    RUVIA_GET("/api/v1/user/order/detail", ordinary);
+    RUVIA_GROUP_BEGIN("/api/v1/:admin/order", ruvia::where<"admin", admin>)
+    RUVIA_POST("/detail", manage);
+    RUVIA_GET("/fetch", manage);
+    RUVIA_GET("/items/:id", manage, ruvia::where<"id", item>);
+    RUVIA_GROUP_END
+    RUVIA_GET("/guarded-shapes/:admin", manage, ruvia::where<"admin", admin>);
+    RUVIA_GET("/guarded-shapes/:other", ordinary);
+    RUVIA_GET("/guarded-shapes/console", ordinary);
+    RUVIA_GET("/guarded-tail/:admin/:id", manage, ruvia::where<"admin", admin>, ruvia::where<"id", item>);
+    RUVIA_GET("/guarded-tail/:admin/*", tail, ruvia::where<"*", public_tail>);
+    RUVIA_GET("/guarded-tail/*", tail);
+    RUVIA_GET("/guard-test/*", tail, ruvia::where<"*", public_tail>);
+    RUVIA_GET("/guard-failure/:admin", manage, ruvia::where<"admin", unavailable>);
+    RUVIA_GET("/guard-failure/*", tail);
+    RUVIA_ROUTES_END
+
+    ruvia::http_response ordinary(ruvia::buffered_context& c) {
+        return c.text("ordinary");
+    }
+    ruvia::http_response manage(ruvia::buffered_context& c) {
+        return c.text(c.request().param("admin").value());
+    }
+    ruvia::http_response tail(ruvia::buffered_context& c) {
+        return c.text(std::string(c.request().param("admin").value_or("-")).append(":").append(c.request().param("*").value()));
+    }
+};
+
+TEST(Ruvia, route_predicates_filter_the_candidate_set_before_method_and_options_resolution) {
+    ruvia::test_app app;
+    app.controllers<constrained_routes_controller>();
+    const auto denied = app.dispatch(ruvia::test_request::post("/api/v1/user/order/detail"));
+    EXPECT_EQ(denied.status(), ruvia::http_status::method_not_allowed);
+    EXPECT_EQ(denied.header("Allow"), "GET, HEAD, OPTIONS");
+    for (const auto method : {"GET", "HEAD", "POST", "OPTIONS"}) {
+        const auto miss = app.dispatch(ruvia::test_request::method(method, "/api/v1/disabled-admin/order/fetch"));
+        EXPECT_EQ(miss.status(), ruvia::http_status::not_found) << method;
+        EXPECT_FALSE(miss.header("Allow")) << method;
+    }
+    const auto enabled = app.dispatch(ruvia::test_request::post("/api/v1/%63onsole/order/detail"));
+    EXPECT_EQ(enabled.body(), "console");
+    const auto options = app.dispatch(ruvia::test_request::options("/api/v1/console/order/detail"));
+    EXPECT_EQ(options.status(), ruvia::http_status::no_content);
+    EXPECT_EQ(options.header("Allow"), "POST, OPTIONS");
+    const auto encoded = app.dispatch(ruvia::test_request::get("/api/v1/a%2Fb+c/order/items/%34%32"));
+    EXPECT_EQ(encoded.body(), "a/b+c");
+    EXPECT_EQ(app.dispatch(ruvia::test_request::get("/api/v1/console/order/items/43")).status(), ruvia::http_status::not_found);
+    EXPECT_EQ(app.dispatch(ruvia::test_request::get("/api/v1/user/order/items/42")).status(), ruvia::http_status::not_found);
+}
+
+TEST(Ruvia, route_predicates_preserve_precedence_restore_captures_and_fail_closed_on_exceptions) {
+    ruvia::test_app app;
+    app.controllers<constrained_routes_controller>();
+    for (const auto& [path, body] : {
+             std::pair{"/guarded-shapes/console", "ordinary"},
+             std::pair{"/guarded-shapes/a%2Fb+c", "a/b+c"},
+             std::pair{"/guarded-shapes/else", "ordinary"},
+             std::pair{"/guarded-tail/console/42", "console"},
+             std::pair{"/guarded-tail/console/43", "-:console/43"},
+             std::pair{"/guarded-tail/tenant/%70ublic/file", "tenant:public/file"},
+             std::pair{"/guarded-tail/tenant", "tenant:"},
+             std::pair{"/guard-test", "-:"},
+         }) {
+        const auto response = app.dispatch(ruvia::test_request::get(path));
+        EXPECT_EQ(response.body(), body) << path;
+    }
+    for (const auto path : {"/guard-test/public%2Ffile", "/guard-test/public/a%5Cb"}) {
+        EXPECT_EQ(app.dispatch(ruvia::test_request::get(path)).status(), ruvia::http_status::not_found);
+    }
+    for (const auto method : {"GET", "OPTIONS"}) {
+        const auto error = app.dispatch(ruvia::test_request::method(method, "/guard-failure/value"));
+        EXPECT_EQ(error.status(), ruvia::http_status::internal_server_error);
+        EXPECT_FALSE(error.header("Allow"));
+    }
+}
+
 std::multiset<std::string_view> allow_methods(std::string_view v) {
     std::multiset<std::string_view> methods;
     for (std::size_t comma = 0; !v.empty();) {
@@ -392,6 +483,47 @@ TEST(Ruvia, route_shapes_precedence_trailing_slash_scopes_dot_segments_and_url_f
         co_return c.response_body("encoded-slash-miss", {.status_ = ruvia::http_status::not_found});
     }});
     EXPECT_TRUE(double_app.dispatch(ruvia::test_request::get("/admin/panel")).status() == ruvia::http_status::internal_server_error && body_of(double_app, "/other/panel") == "panel:other" && unfin_app.dispatch(ruvia::test_request::get("/missing").set_header("Accept-Encoding", "*;q=0")).status() == ruvia::http_status::internal_server_error && body_of(fb_app, "/%61pi/missing") == "api-miss" && body_of(fb_app, "/api/private/missing") == "private-miss" && body_of(fb_app, "/api%2fprivate/missing") == "encoded-slash-miss");
+}
+
+TEST(Ruvia, route_405_exposes_methods_and_respects_the_final_response) {
+    ruvia::http_error_value saved;
+    ruvia::test_app app;
+    app.controllers<route_shapes_equivalence_controller>().on_error([&saved](ruvia::context& c, ruvia::http_error_view error) -> ruvia::task<ruvia::http_response> {
+        saved = error.to_owned();
+        const auto policy = c.request().header("X-Method-Policy");
+        if (policy == "hide" && error.allowed_methods() == "GET, HEAD, OPTIONS") {
+            co_return c.error_response(ruvia::http_status::not_found);
+        }
+        auto response = c.error_response(error);
+        if (policy == "custom") {
+            response.header("aLLoW", "GET");
+        } else if (policy == "disabled") {
+            c.response_overrides().header("Allow", "");
+        } else if (policy == "override") {
+            c.response_overrides().status(ruvia::http_status::not_found);
+        }
+        co_return response;
+    });
+    const auto denied = app.dispatch(ruvia::test_request::post("/equiv/stream"));
+    EXPECT_EQ(denied.status(), ruvia::http_status::method_not_allowed);
+    EXPECT_EQ(denied.header("Allow"), "GET, HEAD, OPTIONS");
+    EXPECT_EQ(saved.allowed_methods(), "GET, HEAD, OPTIONS");
+    const auto custom = app.dispatch(ruvia::test_request::post("/equiv/stream").set_header("X-Method-Policy", "custom"));
+    EXPECT_EQ(custom.header("Allow"), "GET");
+    const auto disabled = app.dispatch(ruvia::test_request::post("/equiv/stream").set_header("X-Method-Policy", "disabled"));
+    EXPECT_EQ(disabled.header("Allow"), "");
+    for (const auto policy : {"hide", "override"}) {
+        const auto hidden = app.dispatch(ruvia::test_request::post("/equiv/stream").set_header("X-Method-Policy", policy));
+        EXPECT_EQ(hidden.status(), ruvia::http_status::not_found);
+        EXPECT_FALSE(hidden.header("Allow"));
+    }
+    const auto extension = app.dispatch(ruvia::test_request::get("/indexed/a%2Fb"));
+    EXPECT_EQ(saved.view().allowed_methods(), "OPTIONS, A-INDEX, Z-INDEX");
+    EXPECT_EQ(extension.header("Allow"), saved.allowed_methods());
+    const auto unknown = app.dispatch(ruvia::test_request::method("UNREGISTERED", "/equiv/stream"));
+    EXPECT_EQ(unknown.status(), ruvia::http_status::not_implemented);
+    EXPECT_TRUE(saved.allowed_methods().empty());
+    EXPECT_FALSE(unknown.header("Allow"));
 }
 
 TEST(Ruvia, route_shapes_percent_encoding_equivalence_extension_methods_and_allow_sets) {

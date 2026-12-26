@@ -225,8 +225,8 @@ void http3_request_body_reader::on_credit_returned() noexcept {
     session_.wake_writer();
 }
 
-http3_response_stream_sink::http3_response_stream_sink(http3_session& session, http3_stream& stream, multiplexed_stream_signal& signal, http_known_method request_method, worker_codecs& codecs, http_response_coding_selection response_coding, const compression_config* compression, const http_cors_policy* cors) noexcept :
-    multiplexed_response_stream_sink_base(stream, signal, request_method, codecs, response_coding, compression, cors),
+http3_response_stream_sink::http3_response_stream_sink(http3_session& session, http3_stream& stream, multiplexed_stream_signal& signal, http_known_method request_method, worker_codecs& codecs, http_response_coding_selection response_coding, const compression_config* compression) noexcept :
+    multiplexed_response_stream_sink_base(stream, signal, request_method, codecs, response_coding, compression),
     session_(session) {}
 
 task<multiplexed_buffered_response_write_result> http3_response_stream_sink::write_response(http_response& response, http_buffered_response_write_plan plan) {

@@ -77,8 +77,8 @@ struct tagged_variant_traits<tagged_variant<discriminator, case_types...>> final
     using alternatives_type = type_list<typename case_types::type...>;
 };
 
-template <model_borrow kind, fixed_string tag, typename... cases, typename... ancestors>
-inline constexpr bool contains_model_borrow<kind, tagged_variant<tag, cases...>, ancestors...> = (contains_model_borrow<kind, std::remove_cvref_t<typename cases::type>, ancestors...> || ...);
+template <model_property kind, fixed_string tag, typename... cases, typename... ancestors>
+inline constexpr bool contains_model_property<kind, tagged_variant<tag, cases...>, ancestors...> = (contains_model_property<kind, std::remove_cvref_t<typename cases::type>, ancestors...> || ...);
 
 template <typename t_type>
 inline constexpr bool is_schema_json_leaf = is_model<t_type> || is_ruvia_enum<t_type> || is_tagged_variant<t_type>;
@@ -648,11 +648,11 @@ void append_json_scalar(output_type& output, const value_type& value) {
         } else {
             append_json_string(output, require_enum_name(value));
         }
-    } else if constexpr (is_model_text<t_type>) {
+    } else if constexpr (is_model_text<t_type> || std::same_as<t_type, std::string> || std::same_as<t_type, std::string_view>) {
         if constexpr (indexing) {
-            output.append_string_value(value.view());
+            output.append_string_value(std::string_view(value));
         } else {
-            append_json_string(output, value.view());
+            append_json_string(output, std::string_view(value));
         }
     } else {
         static_assert(always_false<t_type>, "unsupported JSON scalar type");
@@ -662,8 +662,8 @@ void append_json_scalar(output_type& output, const value_type& value) {
 template <typename value_type, bytes_encoding bin_encoding = bytes_encoding::base64, bool stringify_i64 = false, bool decimal_num = false, typename output_type>
 void append_json_value(output_type& output, const value_type& value);
 
-template <json_object_model model_type>
-[[nodiscard]] json_token_storage encode_json_token(const model_type& value) {
+template <model_field_type value_type>
+[[nodiscard]] json_token_storage encode_json_token(const value_type& value) {
     json_indexing_wire_sink sink;
     append_json_value(sink, value);
     return std::move(sink).finish();
@@ -680,10 +680,10 @@ class json_field_lookup;
 namespace detail {
 
 template <typename t_type>
-[[nodiscard]] json_field_lookup<t_type> lookup_indexed_json_field(const json_token_storage& storage, std::string_view field);
+concept json_coercion_target = model_input_field<t_type> || std::same_as<t_type, std::string>;
 
-template <typename derived_type, bool object_only>
-class json_token_facade;
+template <typename t_type>
+[[nodiscard]] json_field_lookup<t_type> lookup_indexed_json_field(const json_token_storage& storage, std::string_view field, bool coerce_scalars);
 
 }  // namespace detail
 
@@ -709,10 +709,8 @@ public:
     }
 
 private:
-    template <typename, bool>
-    friend class detail::json_token_facade;
     template <typename u_type>
-    friend json_field_lookup<u_type> detail::lookup_indexed_json_field(const detail::json_token_storage& storage, std::string_view field);
+    friend json_field_lookup<u_type> detail::lookup_indexed_json_field(const detail::json_token_storage& storage, std::string_view field, bool coerce_scalars);
 
     explicit json_field_lookup(unique_lookup_status status) noexcept :
         status_(status) {}
@@ -780,15 +778,17 @@ public:
 
     template <model_input_field t_type>
     [[nodiscard]] json_field_lookup<t_type> get(std::string_view field) const& {
-        if constexpr (!object_only) {
-            if (storage_.kind(json_node_kind::null) != json_node_kind::object) {
-                return json_field_lookup<t_type>(unique_lookup_status::absent);
-            }
-        }
-        return lookup_indexed_json_field<t_type>(storage_, field);
+        return lookup_indexed_json_field<t_type>(storage_, field, false);
     }
     template <model_input_field t_type>
     json_field_lookup<t_type> get(std::string_view) const&& = delete;
+
+    template <json_coercion_target t_type>
+    [[nodiscard]] json_field_lookup<t_type> get_coerced(std::string_view field) const& {
+        return lookup_indexed_json_field<t_type>(storage_, field, true);
+    }
+    template <json_coercion_target t_type>
+    json_field_lookup<t_type> get_coerced(std::string_view) const&& = delete;
 
     [[nodiscard]] friend bool operator==(const derived_type& left, const derived_type& right) noexcept {
         return left.view() == right.view();
@@ -820,7 +820,7 @@ private:
     template <typename view_type, typename input_type>
     friend std::optional<view_type> parse_json_view_value(input_type&, std::size_t, json_parse_budget&);
     template <typename u_type>
-    friend json_field_lookup<u_type> lookup_indexed_json_field(const json_token_storage&, std::string_view);
+    friend json_field_lookup<u_type> lookup_indexed_json_field(const json_token_storage&, std::string_view, bool);
 
     [[nodiscard]] static derived_type from_storage(json_token_storage&& storage) noexcept {
         return derived_type(std::move(storage));
@@ -835,6 +835,7 @@ class json_value final : public detail::json_token_facade<json_value, false> {
 public:
     using kind_type = json_node_kind;
     using base_type::get;
+    using base_type::get_coerced;
 
     json_value() noexcept = default;
 
@@ -847,6 +848,26 @@ public:
     json_value(json_value&&) noexcept = default;
     json_value& operator=(json_value&&) = default;
     ~json_value() noexcept = default;
+
+    template <typename value_type>
+        requires(model_field_type<value_type> || std::same_as<value_type, std::nullptr_t> || std::convertible_to<const value_type&, borrowed_text>)
+    [[nodiscard]] static json_value from(const value_type& value) {
+        if constexpr (std::same_as<value_type, std::nullptr_t>) {
+            return {};
+        } else if constexpr (std::same_as<value_type, json_value>) {
+            return value.clone();
+        } else if constexpr (model_field_type<value_type>) {
+            return json_value(detail::encode_json_token(value));
+        } else {
+            return from(model_string_view(value));
+        }
+    }
+
+    template <typename value_type>
+        requires requires(const value_type& item) { json_value::from(item); }
+    [[nodiscard]] static json_value from(const std::optional<value_type>& value) {
+        return value ? from(*value) : json_value{};
+    }
 
     [[nodiscard]] kind_type kind() const noexcept {
         return storage_.kind(kind_type::null);
@@ -875,6 +896,11 @@ public:
     [[nodiscard]] std::optional<t_type> get() const&;
     template <model_input_field t_type>
     std::optional<t_type> get() const&& = delete;
+
+    template <detail::json_coercion_target t_type>
+    [[nodiscard]] std::optional<t_type> get_coerced() const&;
+    template <detail::json_coercion_target t_type>
+    std::optional<t_type> get_coerced() const&& = delete;
 
     template <typename visitor_type>
     [[nodiscard]] bool for_each_element(visitor_type&& visitor) const& {
@@ -968,6 +994,100 @@ struct json_token_options_access final {
         };
     }
 };
+
+struct json_discriminator final {
+    std::string_view name_;
+    std::string_view tag_;
+};
+
+struct model_json_access final {
+    template <typename model_type, typename output_type>
+    static void append(output_type& output, const model_type& model);
+
+    template <typename model_type, typename output_type>
+    static void append_members_only(output_type& output, const model_type& model, std::optional<json_discriminator> discriminator = {});
+};
+
+template <typename output_type, typename sequence_type, typename write_type>
+void append_json_sequence(output_type& output, const sequence_type& value, const write_type& write_item) {
+    if constexpr (std::same_as<output_type, json_indexing_wire_sink>) {
+        output.begin_array();
+        for (const auto& item : value) {
+            write_item(item);
+        }
+        output.end_array();
+    } else {
+        output.push_back('[');
+        bool first = true;
+        for (const auto& item : value) {
+            if (!first) {
+                output.push_back(',');
+            }
+            first = false;
+            write_item(item);
+        }
+        output.push_back(']');
+    }
+}
+
+template <typename map_type, typename output_type>
+void append_json_map(output_type& output, const map_type& value) {
+    if constexpr (std::same_as<output_type, json_indexing_wire_sink>) {
+        output.begin_object();
+        bool first = true;
+        for (const auto& entry : value) {
+            output.append_dynamic_member_key(!first, entry.key_.view());
+            first = false;
+            append_json_value(output, entry.value_);
+        }
+        output.end_object();
+    } else {
+        output.push_back('{');
+        bool first = true;
+        for (const auto& entry : value) {
+            if (!first) {
+                output.push_back(',');
+            }
+            first = false;
+            append_json_string(output, entry.key_.view());
+            output.push_back(':');
+            append_json_value(output, entry.value_);
+        }
+        output.push_back('}');
+    }
+}
+
+template <typename value_type, bytes_encoding bin_encoding, bool stringify_i64, bool decimal_num, typename output_type>
+void append_json_value(output_type& output, const value_type& value) {
+    using t_type = std::remove_cvref_t<value_type>;
+    if constexpr (is_ruvia_bytes<t_type>) {
+        if constexpr (std::same_as<output_type, std::string>) {
+            append_model_binary(output, value.view(), bin_encoding);
+        } else {
+            output.append_binary(value.view(), bin_encoding);
+        }
+    } else if constexpr (is_model<t_type>) {
+        model_json_access::append(output, value);
+    } else if constexpr (is_tagged_variant<t_type>) {
+        value.append_json(output);
+    } else if constexpr (is_ruvia_json_value<t_type> || is_ruvia_json_object<t_type>) {
+        if constexpr (std::same_as<output_type, json_indexing_wire_sink>) {
+            output.append_indexed_token(json_token_options_access::storage(value), is_ruvia_json_object<t_type> ? json_node_kind::object : json_node_kind::null);
+        } else {
+            output.append(value.view());
+        }
+    } else if constexpr (is_model_sequence<t_type>) {
+        append_json_sequence(output, value, [&output](const auto& item) {
+            append_json_value<typename t_type::value_type, bin_encoding>(output, item);
+        });
+    } else if constexpr (model_output_traits<t_type>::value) {
+        model_output_traits<t_type>::append(output, value);
+    } else if constexpr (is_ruvia_map<t_type>) {
+        append_json_map(output, value);
+    } else {
+        append_json_scalar<stringify_i64, decimal_num>(output, value);
+    }
+}
 
 class json_retention final {
 public:
@@ -1483,10 +1603,12 @@ template <typename t_type, typename input_type>
 }
 
 template <typename t_type>
-[[nodiscard]] std::optional<t_type> decode_indexed_json_from_remaining(const indexed_json_cursor& cursor, model_parse_options options) {
+[[nodiscard]] std::optional<t_type> decode_indexed_json_from_remaining(const indexed_json_cursor& cursor, model_parse_options options, bool coerce_scalars) {
+    using decoded_type = std::conditional_t<std::same_as<t_type, std::string>, model_string, t_type>;
+    options.coerce_scalars_ = coerce_scalars;
     bool had_issues = false;
     json_parse_budget budget(json_parse_budget::remaining_budget_tag{}, options);
-    auto value = parse_complete_json_value<t_type>(cursor, budget, had_issues);
+    auto value = parse_complete_json_value<decoded_type>(cursor, budget, had_issues);
     if (!value || had_issues) {
         return std::nullopt;
     }
@@ -1495,11 +1617,15 @@ template <typename t_type>
             return std::nullopt;
         }
     }
-    return value;
+    if constexpr (std::same_as<t_type, std::string>) {
+        return std::move(*value).take_string();
+    } else {
+        return value;
+    }
 }
 
 template <typename t_type>
-[[nodiscard]] json_field_lookup<t_type> lookup_indexed_json_field(const json_token_storage& storage, std::string_view field) {
+[[nodiscard]] json_field_lookup<t_type> lookup_indexed_json_field(const json_token_storage& storage, std::string_view field, bool coerce_scalars) {
     const auto cursor = storage.cursor(json_node_kind::object);
     const auto match = cursor.find_member(field);
     if (match.status_ != unique_lookup_status::found) {
@@ -1513,7 +1639,7 @@ template <typename t_type>
         }
         return json_field_lookup<t_type>(std::optional<json_object>(json_token_facade<json_object, true>::from_storage(match.value_.to_token_storage())));
     } else {
-        return json_field_lookup<t_type>(decode_indexed_json_from_remaining<t_type>(match.value_, storage.effective_options()));
+        return json_field_lookup<t_type>(decode_indexed_json_from_remaining<t_type>(match.value_, storage.effective_options(), coerce_scalars));
     }
 }
 
@@ -1530,7 +1656,16 @@ template <model_input_field t_type>
         }
         return json_object(std::move(*object_storage));
     } else {
-        return detail::decode_indexed_json_from_remaining<t_type>(storage_.cursor(kind_type::null), storage_.effective_options());
+        return detail::decode_indexed_json_from_remaining<t_type>(storage_.cursor(kind_type::null), storage_.effective_options(), false);
+    }
+}
+
+template <detail::json_coercion_target t_type>
+[[nodiscard]] inline std::optional<t_type> json_value::get_coerced() const& {
+    if constexpr (detail::is_ruvia_json_value<t_type> || detail::is_ruvia_json_object<t_type>) {
+        return get<t_type>();
+    } else {
+        return detail::decode_indexed_json_from_remaining<t_type>(storage_.cursor(kind_type::null), storage_.effective_options(), true);
     }
 }
 

@@ -36,7 +36,10 @@ concept json_route_model =
     (!std::is_void_v<t_type>) &&
     (!std::same_as<std::remove_cvref_t<t_type>, http_response>) &&
     (!unwrapped_task<std::remove_cvref_t<t_type>>::is_task) &&
-    json_serializable<std::remove_cvref_t<t_type>>;
+    json_serializable<std::remove_cvref_t<t_type>> &&
+    // The handler's locals are already gone when the adapter calls json().
+    // Borrowed output must instead be encoded explicitly while its owner lives.
+    (!requires { requires json_model_codec<std::remove_cvref_t<t_type>>::borrows_storage; });
 
 template <typename t_type>
 inline constexpr bool is_stream_http_return = std::same_as<t_type, task<void>> || std::same_as<t_type, void>;

@@ -147,6 +147,8 @@ public:
     [[nodiscard]] std::string_view scheme() const noexcept;
     [[nodiscard]] std::string_view authority() const noexcept;
     [[nodiscard]] std::string_view target() const noexcept;
+    // Borrowed query without the leading '?', before form decoding.
+    [[nodiscard]] std::string_view raw_query() const noexcept;
     [[nodiscard]] http_protocol_version protocol_version() const noexcept;
     [[nodiscard]] http_request_target_form target_form() const noexcept;
     [[nodiscard]] std::string_view route_path() const noexcept;

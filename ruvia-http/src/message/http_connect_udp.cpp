@@ -291,7 +291,7 @@ tl::expected<void, http_connect_udp_error> validate_http_connect_udp_request(con
     if (!detail::is_valid_http_request_target_policy(target_policy)) {
         return tl::unexpected(http_connect_udp_error::invalid_request);
     }
-    if (request.target_form() == http_request_target_form::absolute && !detail::is_valid_uri_query_or_fragment(request.query_string(), target_policy)) {
+    if (request.target_form() == http_request_target_form::absolute && !detail::is_valid_uri_query_or_fragment(request.raw_query(), target_policy)) {
         return tl::unexpected(http_connect_udp_error::invalid_request);
     }
     const auto path = request.target_form() == http_request_target_form::absolute ? request.path() : request.target();

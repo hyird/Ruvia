@@ -18,6 +18,7 @@
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_server_sent_events.h"
+#include "ruvia/http_status.h"
 #include "ruvia/http_uri.h"
 #include "ruvia/url_encoding.h"
 
@@ -47,7 +48,7 @@ void expect_resp(const ruvia::http_response& resp, std::initializer_list<header_
 
 void check_apply(const http_cors_policy& policy, const ruvia::http_request& req, bool accepted, std::initializer_list<header_expect> expected) {
     ruvia::http_response resp;
-    EXPECT_EQ(policy.apply_response_headers(req, resp), accepted);
+    EXPECT_EQ(ruvia::http_cors_response_plan(req, policy).apply(resp), accepted);
     expect_resp(resp, expected);
 }
 
@@ -98,6 +99,59 @@ TEST(RuviaHttpPublicApi, cors_policy_validation_origin_matching_and_ownership) {
     expect_headers(pf.headers(), {{"Access-Control-Allow-Methods", "PUT, Get, GET"}, {"Access-Control-Allow-Headers", "X-Zone, Content-Type, x-Alfa, X-ALFA"}});
 }
 
+TEST(RuviaHttpPublicApi, cors_origin_filter_intersects_static_rules_and_validates_before_calling) {
+    EXPECT_THROW((void)http_cors_policy({.allowed_origins_ = {"https://app.test"}}, {}), std::invalid_argument);
+    EXPECT_THROW((void)http_cors_policy({.allowed_origins_ = {"*"}}, [](std::string_view) {
+        return false;
+    }),
+        std::invalid_argument);
+
+    std::vector<std::string> seen;
+    const http_cors_policy policy({.allowed_origin_suffixes_ = {"https://*.app.test"}, .allow_credentials_ = true}, [&seen](std::string_view origin) {
+        seen.emplace_back(origin);
+        return origin != "https://blocked.app.test";
+    });
+    EXPECT_FALSE(policy.allows_origin("https://unrelated.test"));
+    EXPECT_FALSE(policy.allows_origin("https://ok.app.test/path"));
+    EXPECT_FALSE(policy.allows_origin("null"));
+    EXPECT_FALSE(policy.evaluate_preflight({.origin_ = "https://blocked.app.test", .access_control_request_method_ = "POST"}));
+    const auto accepted = policy.evaluate_preflight({.origin_ = " https://ok.app.test ", .access_control_request_method_ = "POST"});
+    ASSERT_TRUE(accepted);
+    expect_headers(accepted.headers(), {{"Access-Control-Allow-Origin", "https://ok.app.test"}, {"Access-Control-Allow-Credentials", "true"}});
+    std::vector<http_header> fields{{"Access-Control-Allow-Origin", "*"}};
+    EXPECT_FALSE(policy.rewrite_response_headers("https://blocked.app.test", fields));
+    expect_headers(fields, {{"Access-Control-Allow-Origin", std::nullopt}, {"Vary", "Origin"}});
+    EXPECT_EQ(seen, (std::vector<std::string>{"https://blocked.app.test", "https://ok.app.test", "https://blocked.app.test"}));
+}
+
+TEST(RuviaHttpPublicApi, cors_response_plan_enforces_each_resource_without_reauthorizing) {
+    bool enabled = true;
+    const http_cors_policy policy({.allowed_methods_ = {"Report", "POST"}, .allow_credentials_ = true}, [&enabled](std::string_view origin) {
+        return enabled && origin == "https://app.test";
+    });
+    const auto request = make_req("OPTIONS", "/items", {{"Origin", "https://app.test"}, {"Access-Control-Request-Method", "Report"}});
+    const ruvia::http_cors_response_plan plan(request, policy);
+    enabled = false;
+    ruvia::http_response response;
+    response.header("Allow", "POST, Report, OPTIONS");
+    response.header("Access-Control-Allow-Methods", "*");
+    response.header("Vary", "*");
+    ASSERT_TRUE(plan.apply(response));
+    expect_resp(response, {{"Access-Control-Allow-Methods", "Report"}, {"Access-Control-Allow-Origin", "https://app.test"}, {"Vary", "*"}});
+    response.header("Allow", "POST, REPORT, OPTIONS");
+    EXPECT_FALSE(plan.apply(response));
+    expect_resp(response, {{"Access-Control-Allow-Methods", std::nullopt}, {"Access-Control-Allow-Origin", std::nullopt}, {"Access-Control-Allow-Credentials", std::nullopt}, {"Vary", "*"}});
+    response.header("Allow", "Report");
+    ASSERT_TRUE(plan.apply(response));
+    response.status(ruvia::http_status::method_not_allowed);
+    EXPECT_FALSE(plan.apply(response));
+    expect_resp(response, {{"Allow", "Report"}, {"Access-Control-Allow-Origin", std::nullopt}, {"Access-Control-Allow-Methods", std::nullopt}, {"Vary", "*"}});
+    response.status(ruvia::http_status::no_content);
+    ASSERT_TRUE(plan.apply(response));
+    EXPECT_FALSE(ruvia::http_cors_response_plan(request, policy).apply(response));
+    EXPECT_FALSE(response.header("Access-Control-Allow-Origin"));
+}
+
 TEST(RuviaHttpPublicApi, cors_preflight_validation_reflection_wildcards_and_caps) {
     const http_cors_policy policy({.allowed_origins_ = {"https://app.example.com"}, .allowed_origin_suffixes_ = {".trusted.example"}, .allowed_methods_ = {"GET", "POST"}, .allowed_headers_ = {"X-Custom-Auth", "Content-Type"}, .allow_credentials_ = true, .max_age_ = std::chrono::seconds{600}});
     const auto ok = policy.evaluate_preflight({.method_ = "OPTIONS", .origin_ = "https://sub.trusted.example", .access_control_request_method_ = "POST", .access_control_request_headers_ = "content-type, x-custom-auth"});
@@ -107,7 +161,7 @@ TEST(RuviaHttpPublicApi, cors_preflight_validation_reflection_wildcards_and_caps
     const auto bad = policy.evaluate_preflight({.method_ = "OPTIONS", .origin_ = "https://sub.trusted.example", .access_control_request_method_ = "POST", .access_control_request_headers_ = "X-Forbidden-Header"});
     EXPECT_TRUE(!bad.accepted() && bad.headers().empty());
 
-    // apply_response_headers emits Vary before rejecting; reflect_request_headers accepts.
+    // Even a denial varies on every preflight field.
     const auto bad_opts_req = make_req("OPTIONS", "/resource", {{"Origin", "https://app.example.com"}, {"Access-Control-Request-Method", "POST"}, {"Access-Control-Request-Headers", "X-Forbidden"}});
     check_apply(policy, bad_opts_req, false, {{"Access-Control-Allow-Origin", std::nullopt}, {"Vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"}});
     const http_cors_policy reflect_closed({.allowed_origins_ = {"https://app.example.com"}, .reflect_request_headers_ = true});
@@ -151,10 +205,10 @@ TEST(RuviaHttpPublicApi, cors_preflight_split_lines_route_grants_and_wildcard_me
     ruvia::http_response vary_resp;
     vary_resp.header("Vary", "Accept-Encoding, origin");
     vary_resp.header("Vary", "access-control-request-method, access-control-request-headers", ruvia::http_response_header_mode::append);
-    ASSERT_TRUE(split_policy.apply_response_headers(split_req, vary_resp));
+    ASSERT_TRUE(ruvia::http_cors_response_plan(split_req, split_policy).apply(vary_resp));
     EXPECT_EQ(ruvia::find_unique_http_header(vary_resp.headers(), "Vary").value_, "Accept-Encoding, origin, access-control-request-method, access-control-request-headers");
 
-    // Promotes first Allow line without overwriting route Access-Control-Allow-Headers; idempotent.
+    // Allow constrains the selected method, never grants its whole list.
     const http_cors_policy allow_policy({.allowed_origins_ = {"https://app.example.com"}, .reflect_request_headers_ = true, .allow_credentials_ = true, .max_age_ = std::chrono::seconds{60}});
     const auto post_req = make_req("OPTIONS", "/resource", {{"Origin", "https://app.example.com"}, {"Access-Control-Request-Method", "POST"}, {"Access-Control-Request-Headers", "X-Requested"}});
     for (const bool has_route : {false, true}) {
@@ -164,9 +218,10 @@ TEST(RuviaHttpPublicApi, cors_preflight_split_lines_route_grants_and_wildcard_me
         if (has_route) {
             r.header("access-control-allow-headers", "X-Route");
         }
-        ASSERT_TRUE(allow_policy.apply_response_headers(post_req, r) && allow_policy.apply_response_headers(post_req, r));
-        EXPECT_EQ(ruvia::find_unique_http_header(r.headers(), "Access-Control-Allow-Methods").value_, "GET, HEAD, POST, OPTIONS");
-        EXPECT_EQ(ruvia::find_unique_http_header(r.headers(), "Access-Control-Allow-Headers").value_, has_route ? "X-Route" : "X-Requested");
+        const ruvia::http_cors_response_plan plan(post_req, allow_policy);
+        ASSERT_TRUE(plan.apply(r) && plan.apply(r));
+        EXPECT_EQ(ruvia::find_unique_http_header(r.headers(), "Access-Control-Allow-Methods").value_, "POST");
+        EXPECT_EQ(ruvia::find_unique_http_header(r.headers(), "Access-Control-Allow-Headers").value_, "X-Requested");
         expect_resp(r, {{"Access-Control-Allow-Origin", "https://app.example.com"}, {"Access-Control-Allow-Credentials", "true"}, {"Access-Control-Max-Age", "60"}});
     }
 
@@ -184,8 +239,15 @@ TEST(RuviaHttpPublicApi, cors_preflight_split_lines_route_grants_and_wildcard_me
     }
     ruvia::http_response route_resp;
     route_resp.header("Access-Control-Allow-Headers", "X-Route");
-    EXPECT_FALSE(wild_hdrs.apply_response_headers(make_req("OPTIONS", "/", {{"Origin", "https://example.org"}, {"Access-Control-Request-Method", "GET"}, {"Access-Control-Request-Headers", "X-A"}, {"Access-Control-Request-Headers", "X-B, *"}}), route_resp));
-    expect_resp(route_resp, {{"Access-Control-Allow-Headers", "X-Route"}, {"Access-Control-Allow-Origin", std::nullopt}, {"Vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"}});
+    const auto bad_req = make_req("OPTIONS", "/", {{"Origin", "https://example.org"}, {"Access-Control-Request-Method", "GET"}, {"Access-Control-Request-Headers", "X-A"}, {"Access-Control-Request-Headers", "X-B, *"}});
+    EXPECT_FALSE(ruvia::http_cors_response_plan(bad_req, wild_hdrs).apply(route_resp));
+    expect_resp(route_resp, {{"Access-Control-Allow-Headers", std::nullopt}, {"Access-Control-Allow-Origin", std::nullopt}, {"Vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"}});
+    EXPECT_FALSE(wild_hdrs.allows_request_header("*"));
+    EXPECT_FALSE(wild_hdrs.allows_method("*"));
+    for (const auto& request : {make_req("OPTIONS", "/", {{"Origin", "https://example.org"}, {"Access-Control-Request-Method", "*"}}), make_req("OPTIONS", "*", {{"Origin", "https://example.org"}, {"Access-Control-Request-Method", "GET"}})}) {
+        EXPECT_FALSE(wild_hdrs.evaluate_preflight(request));
+        check_apply(wild_hdrs, request, false, {{"Access-Control-Allow-Origin", std::nullopt}, {"Access-Control-Allow-Methods", std::nullopt}});
+    }
 
     // Wildcard method supersedes explicit methods and reflects requested method under credentials.
     const http_cors_policy wild_method({.allowed_origins_ = {"https://app.example.com"}, .allowed_methods_ = {"GET", "*"}, .allow_credentials_ = true});
@@ -206,7 +268,7 @@ TEST(RuviaHttpPublicApi, cors_response_rewrite_credentials_ows_and_aliasing) {
     ruvia::http_response ows_resp;
     EXPECT_TRUE(policy.rewrite_response_headers(" \thttps://api.example.com\t ", ows_resp));
     expect_resp(ows_resp, {{"Access-Control-Allow-Origin", "https://api.example.com"}, {"Access-Control-Allow-Credentials", "true"}, {"Access-Control-Expose-Headers", "X-Request-Id, X-RateLimit-Remaining"}});
-    check_apply(policy, make_req("GET", "/v1", {}), true, {{"Access-Control-Allow-Origin", std::nullopt}, {"Access-Control-Allow-Credentials", std::nullopt}, {"Access-Control-Expose-Headers", std::nullopt}});
+    check_apply(policy, make_req("GET", "/v1", {}), false, {{"Access-Control-Allow-Origin", std::nullopt}, {"Access-Control-Allow-Credentials", std::nullopt}, {"Access-Control-Expose-Headers", std::nullopt}, {"Vary", "Origin"}});
     check_apply(policy, make_req("GET", "/resource", {{"Origin", "https://untrusted.example"}}), false, {{"Access-Control-Allow-Origin", std::nullopt}, {"Vary", "Origin"}});
     check_apply(policy, make_req("GET", "/resource", {{"Origin", "https://app.example.com"}}), true, {{"Access-Control-Allow-Origin", "https://app.example.com"}, {"Access-Control-Allow-Credentials", "true"}});
 

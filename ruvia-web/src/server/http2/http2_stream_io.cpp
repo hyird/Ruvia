@@ -572,8 +572,8 @@ void http2_sans_io_request_body_reader::on_credit_returned() noexcept {
     }
 }
 
-http2_sans_io_response_stream_sink::http2_sans_io_response_stream_sink(ruvia::http2_connection& connection, http_stream_id stream_id, http2_sans_io_stream_runtime& stream_runtime, worker_signal& write_signal, multiplexed_stream_signal& stream_signal, http2_data_output_budget& output_budget, http2_buffered_response_writer& buffered_writer, http_known_method request_method, worker_codecs& codecs, http_response_coding_selection response_coding, const compression_config* compression, const http_cors_policy* cors) noexcept :
-    multiplexed_response_stream_sink_base(stream_runtime, stream_signal, request_method, codecs, response_coding, compression, cors),
+http2_sans_io_response_stream_sink::http2_sans_io_response_stream_sink(ruvia::http2_connection& connection, http_stream_id stream_id, http2_sans_io_stream_runtime& stream_runtime, worker_signal& write_signal, multiplexed_stream_signal& stream_signal, http2_data_output_budget& output_budget, http2_buffered_response_writer& buffered_writer, http_known_method request_method, worker_codecs& codecs, http_response_coding_selection response_coding, const compression_config* compression) noexcept :
+    multiplexed_response_stream_sink_base(stream_runtime, stream_signal, request_method, codecs, response_coding, compression),
     connection_(connection),
     stream_id_(stream_id),
     write_signal_(write_signal),

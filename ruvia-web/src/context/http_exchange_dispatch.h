@@ -9,7 +9,6 @@
 #include "context/response_stream_state.h"
 #include "routing/route_stream_dispatch.h"
 #include "routing/route_table.h"
-#include "ruvia/http_cors.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
@@ -44,7 +43,7 @@ namespace ruvia::detail {
 // Any exception before `state.committed()` aborts both compression and state
 // so no handler retry can manufacture a second head from half-prepared state.
 template <typename check_live_type, typename submit_head_type>
-[[nodiscard]] task<void> commit_streaming_response_head(response_stream_state& state, http_streaming_response_compression& compression, const http_cors_policy* cors, check_live_type&& check_live, submit_head_type&& submit_head) {
+[[nodiscard]] task<void> commit_streaming_response_head(response_stream_state& state, http_streaming_response_compression& compression, check_live_type&& check_live, submit_head_type&& submit_head) {
     try {
         auto& context_value = state.bound_context();
         if (context_access::output_committed(context_value)) {
@@ -59,10 +58,9 @@ template <typename check_live_type, typename submit_head_type>
         check_live();
         // Same final-representation order as a buffered response: application
         // CORS policy first, then content coding.
-        if (cors != nullptr) {
-            (void)cors->apply_response_headers(request, response);
-        }
-        apply_alternative_service(response, context_access::services(context_value).alternative_service());
+        const auto& services = context_access::services(context_value);
+        services.cors().apply(response);
+        apply_alternative_service(response, services.alternative_service());
         compression.prepare(request, response);
         const auto length = declared_content_length(response);
         const auto commit_plan = submit_head(std::move(response));

@@ -24,6 +24,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
+#include "ruvia/http_cors.h"
 #include "ruvia/http_header.h"
 #include "ruvia/middleware.h"
 #include "ruvia/security_middleware.h"
@@ -71,6 +72,250 @@ void expect_single_header(const ruvia::dispatch_response& r, std::string_view na
         return ruvia::http_ascii_equals_ignore_case(f.name(), name);
     }),
         1);
+}
+
+bool active_tenant(std::string_view tenant) noexcept {
+    return tenant == "active";
+}
+
+class cors_controller final {
+public:
+    RUVIA_CONTROLLER_GROUP("/cors")
+    RUVIA_ROUTES_BEGIN(cors_controller)
+    RUVIA_GET("/data", data);
+    RUVIA_GET("/nested", nested);
+    RUVIA_GET("/tenant/:name", data, ruvia::where<"name", active_tenant>);
+    RUVIA_GET("/manual", data);
+    RUVIA_OPTIONS("/manual", data);
+    RUVIA_ROUTES_END
+
+    ruvia::task<ruvia::http_response> data(ruvia::buffered_context& c) {
+        const std::array headers{
+            ruvia::http_header_view{"Vary", "Accept-Language"},
+            ruvia::http_header_view{"vArY", "origin, Accept-Encoding"},
+            ruvia::http_header_view{"Access-Control-Allow-Origin", "*"},
+            ruvia::http_header_view{"Access-Control-Allow-Credentials", "true"},
+            ruvia::http_header_view{"X-Data", "visible"},
+        };
+        co_return c.text("data", {.headers_ = headers});
+    }
+
+    ruvia::task<ruvia::http_response> nested(ruvia::buffered_context& c) {
+        const std::array headers{ruvia::http_header_view{"Origin", "https://app.test"}};
+        auto pending = c.dispatch({.method_ = "GET", .target_ = "/cors/data", .headers_ = headers});
+        const auto child = co_await std::move(pending);
+        co_return c.text(child.header("Access-Control-Allow-Origin").value_or("denied"));
+    }
+};
+
+void configure_cors(ruvia::test_app& app, bool host, ruvia::http_cors_policy_options options) {
+    app.controllers<cors_controller>();
+    if (host) {
+        app.set_server_config({.cors_ = std::move(options)});
+    } else {
+        app.use<ruvia::cors_middleware>(std::move(options));
+    }
+}
+
+TEST(Ruvia, cors_middleware_static_enforcement_and_automatic_options) {
+    for (const bool host : {false, true}) {
+        SCOPED_TRACE(host);
+        ruvia::test_app app;
+        configure_cors(app, host, {.allowed_origins_ = {"https://app.test"}, .allowed_methods_ = {"GET", "POST"}, .allowed_headers_ = {"X-Tag"}, .expose_headers_ = {"X-Data"}});
+        const auto actual = app.dispatch(ruvia::test_request::get("/cors/data").set_header("Origin", "https://app.test"));
+        expect_single_header(actual, "Access-Control-Allow-Origin", "https://app.test");
+        expect_single_header(actual, "Access-Control-Expose-Headers", "X-Data");
+        expect_single_header(actual, "Vary", "Accept-Language, origin, Accept-Encoding");
+        EXPECT_EQ(actual.header("X-Data"), "visible");
+        EXPECT_FALSE(actual.header("Access-Control-Allow-Credentials"));
+        const auto absent = app.dispatch(ruvia::test_request::get("/cors/data"));
+        EXPECT_FALSE(absent.header("Access-Control-Allow-Origin"));
+        EXPECT_FALSE(absent.header("Access-Control-Allow-Credentials"));
+        expect_single_header(absent, "Vary", "Accept-Language, origin, Accept-Encoding");
+
+        auto preflight = ruvia::test_request::options("/cors/data").set_header("Origin", "https://app.test").set_header("Access-Control-Request-Method", "GET").set_header("Access-Control-Request-Headers", "x-tag");
+        const auto allowed = app.dispatch(preflight);
+        EXPECT_EQ(allowed.status(), ruvia::http_status::no_content);
+        ASSERT_TRUE(allowed.header("Allow"));
+        expect_single_header(allowed, "Access-Control-Allow-Methods", "GET");
+        expect_single_header(allowed, "Access-Control-Allow-Headers", "X-Tag");
+        expect_single_header(allowed, "Access-Control-Allow-Origin", "https://app.test");
+        EXPECT_FALSE(allowed.header("Access-Control-Expose-Headers"));
+        constexpr auto vary = "Origin, Access-Control-Request-Method, Access-Control-Request-Headers";
+        expect_single_header(allowed, "Vary", vary);
+
+        // POST is configured but not routed, HEAD is routed but not configured.
+        for (const auto method : {"POST", "HEAD"}) {
+            const auto refused = app.dispatch(preflight.set_header("Access-Control-Request-Method", method));
+            EXPECT_EQ(refused.status(), ruvia::http_status::no_content);
+            EXPECT_EQ(refused.header("Allow"), allowed.header("Allow"));
+            EXPECT_FALSE(refused.header("Access-Control-Allow-Origin"));
+            EXPECT_FALSE(refused.header("Access-Control-Allow-Methods"));
+            expect_single_header(refused, "Vary", vary);
+        }
+        const auto missing = app.dispatch(ruvia::test_request::options("/missing").set_header("Origin", "https://app.test").set_header("Access-Control-Request-Method", "GET"));
+        EXPECT_EQ(missing.status(), ruvia::http_status::not_found);
+        EXPECT_FALSE(missing.header("Access-Control-Allow-Origin"));
+        expect_single_header(missing, "Vary", vary);
+        const auto unsupported = app.dispatch(ruvia::test_request::post("/cors/data").set_header("Origin", "https://app.test"));
+        EXPECT_EQ(unsupported.status(), ruvia::http_status::method_not_allowed);
+        EXPECT_EQ(unsupported.header("Allow"), allowed.header("Allow"));
+        expect_single_header(unsupported, "Access-Control-Allow-Origin", "https://app.test");
+        EXPECT_FALSE(unsupported.header("Access-Control-Allow-Methods"));
+        expect_single_header(unsupported, "Vary", "Origin");
+
+        const auto early = app.dispatch(ruvia::test_request::get("/cors/data").set_header("Origin", "https://app.test").set_header("Expect", "unsupported"));
+        EXPECT_EQ(early.status(), ruvia::http_status::expectation_failed);
+        expect_single_header(early, "Access-Control-Allow-Origin", "https://app.test");
+
+        const auto nested = app.dispatch(ruvia::test_request::get("/cors/nested").set_header("Origin", "https://elsewhere.test"));
+        EXPECT_EQ(nested.body(), "https://app.test");
+        EXPECT_FALSE(nested.header("Access-Control-Allow-Origin"));
+    }
+}
+
+TEST(Ruvia, cors_middleware_preflight_respects_route_constraints_before_response_overrides) {
+    for (const bool host : {false, true}) {
+        SCOPED_TRACE(host);
+        ruvia::test_app app;
+        configure_cors(app, host, {.allowed_origins_ = {"https://app.test"}});
+        app.use<ruvia::security_headers_middleware>(security_headers_config{.custom_headers_ = {{"Allow", "GET, POST"}, {"Access-Control-Allow-Origin", "*"}}, .existing_headers_ = security_header_conflict_policy::replace_existing})
+            .on_not_found([](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+            co_return c.text("fallback");
+        });
+        app.on_error([](ruvia::context& c, ruvia::http_error_view) -> ruvia::task<ruvia::http_response> {
+            co_return c.text("rejection");
+        });
+        const auto rejected = app.dispatch(ruvia::test_request::options("/cors/manual").set_header("Origin", "https://app.test").set_header("Access-Control-Request-Method", "GET").set_header("Expect", "unsupported"));
+        EXPECT_EQ(rejected.body(), "rejection");
+        EXPECT_FALSE(rejected.header("Access-Control-Allow-Origin"));
+        EXPECT_FALSE(rejected.header("Access-Control-Allow-Methods"));
+        const auto preflight = [&app](std::string_view path, std::string_view method) {
+            return app.dispatch(ruvia::test_request::options(path).set_header("Origin", "https://app.test").set_header("Access-Control-Request-Method", method));
+        };
+        const auto valid = preflight("/cors/tenant/active", "GET");
+        expect_single_header(valid, "Access-Control-Allow-Methods", "GET");
+        const auto unsupported = preflight("/cors/tenant/active", "POST");
+        EXPECT_EQ(unsupported.header("Allow"), "GET, POST");
+        EXPECT_FALSE(unsupported.header("Access-Control-Allow-Origin"));
+        const auto missing = preflight("/cors/tenant/disabled", "GET");
+        EXPECT_EQ(missing.body(), "fallback");
+        EXPECT_FALSE(missing.header("Access-Control-Allow-Origin"));
+        const auto manual = preflight("/cors/manual", "GET");
+        EXPECT_EQ(manual.body(), "data");
+        expect_single_header(manual, "Access-Control-Allow-Methods", "GET");
+        expect_single_header(manual, "Access-Control-Allow-Origin", "https://app.test");
+        const auto restricted = preflight("/cors/manual", "PATCH");
+        EXPECT_EQ(restricted.body(), "data");
+        EXPECT_FALSE(restricted.header("Access-Control-Allow-Origin"));
+        EXPECT_FALSE(restricted.header("Access-Control-Allow-Methods"));
+        EXPECT_FALSE(restricted.header("Access-Control-Allow-Credentials"));
+    }
+}
+
+TEST(Ruvia, cors_middleware_live_origin_credentials_and_denials) {
+    bool enabled = true;
+    unsigned calls = 0;
+    ruvia::test_app app;
+    app.controllers<cors_controller>().use(ruvia::cors_middleware({.allowed_headers_ = {"X-Tag"}, .allow_credentials_ = true, .max_age_ = std::chrono::seconds(90)}, [&enabled, &calls](std::string_view origin) {
+        ++calls;
+        return enabled && origin == "https://app.test";
+    }));
+    auto actual = ruvia::test_request::get("/cors/data").set_header("Origin", "https://app.test");
+    auto preflight = ruvia::test_request::options("/cors/data").set_header("Origin", "https://app.test").set_header("Access-Control-Request-Method", "GET").set_header("Access-Control-Request-Headers", "X-Tag");
+    const auto first = app.dispatch(actual);
+    expect_single_header(first, "Access-Control-Allow-Origin", "https://app.test");
+    expect_single_header(first, "Access-Control-Allow-Credentials", "true");
+    const auto allowed = app.dispatch(preflight);
+    expect_single_header(allowed, "Access-Control-Allow-Origin", "https://app.test");
+    expect_single_header(allowed, "Access-Control-Allow-Credentials", "true");
+    expect_single_header(allowed, "Access-Control-Max-Age", "90");
+    EXPECT_EQ(calls, 2U);
+
+    enabled = false;
+    const auto refused = app.dispatch(actual);
+    EXPECT_EQ(refused.body(), "data");
+    EXPECT_FALSE(refused.header("Access-Control-Allow-Origin"));
+    EXPECT_FALSE(refused.header("Access-Control-Allow-Credentials"));
+    expect_single_header(refused, "Vary", "Accept-Language, origin, Accept-Encoding");
+    const auto denied = app.dispatch(preflight);
+    EXPECT_FALSE(denied.header("Access-Control-Allow-Origin"));
+    EXPECT_FALSE(denied.header("Access-Control-Max-Age"));
+    expect_single_header(denied, "Vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
+    EXPECT_EQ(calls, 4U);
+
+    enabled = true;
+    auto repeated = preflight;
+    const auto duplicate_preflight = app.dispatch(repeated.append_header("Origin", "https://app.test"));
+    const auto duplicate = app.dispatch(actual.append_header("oRiGin", "https://app.test"));
+    // Origin is a singleton field: duplicate lines fail admission before CORS.
+    for (const auto* response : {&duplicate_preflight, &duplicate}) {
+        EXPECT_EQ(response->status(), ruvia::http_status::bad_request);
+        EXPECT_FALSE(response->header("Access-Control-Allow-Origin"));
+        EXPECT_FALSE(response->header("Access-Control-Allow-Methods"));
+        EXPECT_FALSE(response->header("Access-Control-Allow-Credentials"));
+    }
+    const auto invalid = app.dispatch(ruvia::test_request::get("/cors/data").set_header("Origin", "https://app.test/path"));
+    const auto absent = app.dispatch(ruvia::test_request::get("/cors/data"));
+    for (const auto* response : {&invalid, &absent}) {
+        EXPECT_EQ(response->status(), ruvia::http_status::ok);
+        EXPECT_EQ(response->body(), "data");
+        EXPECT_FALSE(response->header("Access-Control-Allow-Origin"));
+        EXPECT_FALSE(response->header("Access-Control-Allow-Credentials"));
+    }
+    EXPECT_EQ(calls, 4U);
+    const auto bad_header = app.dispatch(preflight.set_header("Access-Control-Request-Headers", "X-Other"));
+    EXPECT_FALSE(bad_header.header("Access-Control-Allow-Origin"));
+    EXPECT_FALSE(bad_header.header("Access-Control-Allow-Headers"));
+
+    const auto before_nested = calls;
+    const auto nested = app.dispatch(ruvia::test_request::get("/cors/nested").set_header("Origin", "https://elsewhere.test"));
+    EXPECT_EQ(nested.body(), "https://app.test");
+    EXPECT_FALSE(nested.header("Access-Control-Allow-Origin"));
+    EXPECT_EQ(calls, before_nested + 2U);
+}
+
+TEST(Ruvia, cors_middleware_recovery_reuses_the_decision_and_callback_failure_stays_closed) {
+    unsigned calls = 0;
+    ruvia::test_app app;
+    app.controllers<cors_controller>().use<ruvia::cors_middleware>(ruvia::http_cors_policy_options{}, [&calls](std::string_view origin) {
+        ++calls;
+        if (origin == "https://error.test") {
+            throw std::runtime_error("origin lookup failed");
+        }
+        return origin == "https://app.test";
+    });
+    const auto recovered = app.dispatch(ruvia::test_request::get("/cors/data").set_header("Origin", "https://app.test").set_header("Accept-Encoding", "identity;q=0, *;q=0"));
+    EXPECT_EQ(recovered.status(), ruvia::http_status::not_acceptable);
+    expect_single_header(recovered, "Access-Control-Allow-Origin", "https://app.test");
+    EXPECT_EQ(calls, 1U);
+    const auto failed = app.dispatch(ruvia::test_request::get("/cors/data").set_header("Origin", "https://error.test"));
+    EXPECT_EQ(failed.status(), ruvia::http_status::internal_server_error);
+    EXPECT_FALSE(failed.header("Access-Control-Allow-Origin"));
+    expect_single_header(failed, "Vary", "Origin");
+    EXPECT_EQ(calls, 2U);
+}
+
+TEST(Ruvia, cors_middleware_does_not_combine_grants_with_other_policies) {
+    for (const bool host : {false, true}) {
+        ruvia::test_app app;
+        app.controllers<cors_controller>().use<ruvia::cors_middleware>(ruvia::http_cors_policy_options{}, [](std::string_view) {
+            return true;
+        });
+        if (host) {
+            app.set_server_config({.cors_ = ruvia::http_cors_policy_options{.allow_any_origin_ = true}});
+        } else {
+            app.use<ruvia::cors_middleware>(ruvia::http_cors_policy_options{.allow_any_origin_ = true});
+        }
+        const auto denied = app.dispatch(ruvia::test_request::get("/cors/data").set_header("Origin", "https://app.test"));
+        EXPECT_EQ(denied.body(), "data");
+        EXPECT_FALSE(denied.header("Access-Control-Allow-Origin"));
+        EXPECT_FALSE(denied.header("Access-Control-Allow-Credentials"));
+        expect_single_header(denied, "Vary", "Accept-Language, origin, Accept-Encoding");
+        const auto nested = app.dispatch(ruvia::test_request::get("/cors/nested").set_header("Origin", "https://app.test"));
+        EXPECT_EQ(nested.body(), "denied");
+        EXPECT_FALSE(nested.header("Access-Control-Allow-Origin"));
+    }
 }
 
 struct no_content_mw final {

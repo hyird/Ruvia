@@ -144,9 +144,10 @@ private:
 // the access-log record of the committed status.
 class http_response_tail final {
 public:
-    http_response_tail(const http_request& request, std::chrono::steady_clock::time_point start) noexcept :
+    http_response_tail(const http_request& request, std::chrono::steady_clock::time_point start, const http_cors_policy* host_cors) noexcept :
         request_(&request),
-        start_(start) {}
+        start_(start),
+        cors_policy_(request, host_cors) {}
 
     http_response_tail(const http_response_tail&) = delete;
     http_response_tail& operator=(const http_response_tail&) = delete;
@@ -184,11 +185,6 @@ public:
     void disable_response_coding() noexcept {
         coding_policy_ = http_response_coding_policy::disabled();
     }
-    // The CORS policy the response streams and buffered responses of this
-    // request apply; null when none does.
-    [[nodiscard]] static const http_cors_policy* cors(const http_server_options& options) noexcept {
-        return options.cors_.has_value() ? &*options.cors_ : nullptr;
-    }
 
     // All arguments borrow the current request owner through completion. Only
     // an uncommitted response may enter. The common response (no blocking-pool
@@ -223,6 +219,7 @@ private:
     response_send_tracker send_tracker_;
     dispatched_router_scope router_scope_{};
     std::optional<connection_info> resolved_connection_info_{};
+    context_cors_policy cors_policy_;
     context_request_tail_state tail_state_{};
 };
 

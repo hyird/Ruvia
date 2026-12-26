@@ -66,6 +66,16 @@ template <typename session_type>
 struct context_access;
 class context_services;
 
+// The schema and its recursive input constraints live in model_binding.h.
+template <typename t_type>
+struct request_model_reader;
+
+template <typename t_type>
+concept request_json_input = request_model_reader<t_type>::json_input;
+
+template <typename t_type>
+concept request_object_input = request_model_reader<t_type>::object_input;
+
 }  // namespace detail
 
 struct request_model_parse_options final {
@@ -134,26 +144,22 @@ public:
     // and returns false instead of propagating the drain error.
     [[nodiscard]] task<bool> discard_body_or_close(operation_options operation = {.timeout_ = timeout_duration(std::chrono::milliseconds(500))}) &;
 
-    // Non-throwing typed payload parsing with schema and field-rule validation,
-    // pulling incrementally from body_stream(). read_json()/read_form() fail
-    // with request_bind_error_code::unsupported_media_type on a different
-    // Content-Type; read_json_if()/read_form_if() return nullopt on media-type
-    // mismatch. Include model_binding.h where these templates are called.
-    template <json_parsable t_type>
+    // Include model_binding.h for typed readers. Conditional readers leave an
+    // unmatched body untouched. Only read_input selects query fields, and only
+    // when the successfully decoded body is empty.
+    template <detail::request_json_input t_type>
     [[nodiscard]] task<tl::expected<t_type, request_bind_error>> read_json(operation_options operation = {}, request_model_parse_options parse_options = {}) &;
-    template <json_parsable t_type>
-        requires requires { typename t_type::ruvia_model_schema_type; }
+    template <detail::request_object_input t_type>
     [[nodiscard]] task<tl::expected<t_type, request_bind_error>> read_form(operation_options operation = {}, request_model_parse_options parse_options = {}) &;
-    template <json_parsable t_type>
-        requires requires { typename t_type::ruvia_model_schema_type; }
+    template <detail::request_object_input t_type>
     [[nodiscard]] task<tl::expected<t_type, request_bind_error>> read_body_model(operation_options operation = {}, request_model_parse_options parse_options = {}) &;
-    template <json_parsable t_type>
+    template <detail::request_object_input t_type>
+    [[nodiscard]] task<tl::expected<t_type, request_bind_error>> read_input(operation_options operation = {}, request_model_parse_options parse_options = {}) &;
+    template <detail::request_json_input t_type>
     [[nodiscard]] task<tl::expected<std::optional<t_type>, request_bind_error>> read_json_if(operation_options operation = {}, request_model_parse_options parse_options = {}) &;
-    template <json_parsable t_type>
-        requires requires { typename t_type::ruvia_model_schema_type; }
+    template <detail::request_object_input t_type>
     [[nodiscard]] task<tl::expected<std::optional<t_type>, request_bind_error>> read_form_if(operation_options operation = {}, request_model_parse_options parse_options = {}) &;
-    template <json_parsable t_type>
-        requires requires { typename t_type::ruvia_model_schema_type; }
+    template <detail::request_object_input t_type>
     [[nodiscard]] task<tl::expected<std::optional<t_type>, request_bind_error>> read_body_model_if(operation_options operation = {}, request_model_parse_options parse_options = {}) &;
 
     // Buffered multipart body reader; decodes supported Content-Encoding.

@@ -439,6 +439,7 @@ TEST(Ruvia, cors_assignment_and_preflight_preserve_grants_on_allocation_failure)
     const http_cors_policy policy({.allowed_origins_ = {"https://client.example"}, .reflect_request_headers_ = true, .allow_credentials_ = true, .max_age_ = std::chrono::seconds{600}});
     const std::array fields{http_header_view{"Origin", "https://client.example"}, http_header_view{"Access-Control-Request-Method", "POST"}, http_header_view{"Access-Control-Request-Headers", "X-Token, X-Region"}};
     const auto request = make_http_request("OPTIONS", "/", fields, {}).value();
+    const http_cors_response_plan plan(request, policy);
     for (const bool cloned : {false, true}) {
         http_response response;
         response.header("Vary", "*");
@@ -449,13 +450,13 @@ TEST(Ruvia, cors_assignment_and_preflight_preserve_grants_on_allocation_failure)
             response.commit_headers(response.headers().clone());
         }
         retry_each_bad_alloc([&] {
-            (void)policy.apply_response_headers(request, response);
+            (void)plan.apply(response);
         }, [&] {
             EXPECT_TRUE(response.headers().size() == 4U && response.header("Vary") == "*" && response.header("Allow") == "GET, POST, OPTIONS");
             EXPECT_FALSE(response.header("Access-Control-Allow-Origin") || response.header("Access-Control-Allow-Credentials") || response.header("Access-Control-Allow-Methods") || response.header("Access-Control-Allow-Headers") || response.header("Access-Control-Max-Age"));
         });
         response.remove_header("Allow");
-        EXPECT_TRUE(response.header("Access-Control-Allow-Methods") == "GET, POST, OPTIONS" && response.header("Access-Control-Allow-Origin") == "https://client.example" && response.header("Access-Control-Allow-Credentials") == "true" && response.header("Access-Control-Allow-Headers") == "X-Token, X-Region" && response.header("Access-Control-Max-Age") == "600" && response.header("X-Trace") == "original" && response.header("X-Region") == "west");
+        EXPECT_TRUE(response.header("Access-Control-Allow-Methods") == "POST" && response.header("Access-Control-Allow-Origin") == "https://client.example" && response.header("Access-Control-Allow-Credentials") == "true" && response.header("Access-Control-Allow-Headers") == "X-Token, X-Region" && response.header("Access-Control-Max-Age") == "600" && response.header("X-Trace") == "original" && response.header("X-Region") == "west");
     }
 }
 

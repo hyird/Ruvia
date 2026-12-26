@@ -235,96 +235,6 @@ struct json_schema_validation_codec<value_type> final {
     }
 };
 
-struct json_discriminator final {
-    std::string_view name_;
-    std::string_view tag_;
-};
-
-struct model_json_access final {
-    template <typename model_type, typename output_type>
-    static void append(output_type& output, const model_type& model);
-
-    template <typename model_type, typename output_type>
-    static void append_members_only(output_type& output, const model_type& model, std::optional<json_discriminator> discriminator = {});
-};
-
-template <typename sequence_type, bytes_encoding bin_encoding = bytes_encoding::base64, typename output_type>
-void append_json_sequence(output_type& output, const sequence_type& value) {
-    if constexpr (std::same_as<output_type, json_indexing_wire_sink>) {
-        output.begin_array();
-        for (const auto& item : value) {
-            append_json_value<typename sequence_type::value_type, bin_encoding>(output, item);
-        }
-        output.end_array();
-    } else {
-        output.push_back('[');
-        bool first = true;
-        for (const auto& item : value) {
-            if (!first) {
-                output.push_back(',');
-            }
-            first = false;
-            append_json_value<typename sequence_type::value_type, bin_encoding>(output, item);
-        }
-        output.push_back(']');
-    }
-}
-
-template <typename map_type, typename output_type>
-void append_json_map(output_type& output, const map_type& value) {
-    if constexpr (std::same_as<output_type, json_indexing_wire_sink>) {
-        output.begin_object();
-        bool first = true;
-        for (const auto& entry : value) {
-            output.append_dynamic_member_key(!first, entry.key_.view());
-            first = false;
-            append_json_value(output, entry.value_);
-        }
-        output.end_object();
-    } else {
-        output.push_back('{');
-        bool first = true;
-        for (const auto& entry : value) {
-            if (!first) {
-                output.push_back(',');
-            }
-            first = false;
-            append_json_string(output, entry.key_.view());
-            output.push_back(':');
-            append_json_value(output, entry.value_);
-        }
-        output.push_back('}');
-    }
-}
-
-template <typename value_type, bytes_encoding bin_encoding, bool stringify_i64, bool decimal_num, typename output_type>
-void append_json_value(output_type& output, const value_type& value) {
-    using t_type = std::remove_cvref_t<value_type>;
-    if constexpr (is_ruvia_bytes<t_type>) {
-        if constexpr (std::same_as<output_type, std::string>) {
-            append_model_binary(output, value.view(), bin_encoding);
-        } else {
-            output.append_binary(value.view(), bin_encoding);
-        }
-    } else if constexpr (is_model<t_type>) {
-        model_json_access::append(output, value);
-    } else if constexpr (is_tagged_variant<t_type>) {
-        value.append_json(output);
-    } else if constexpr (is_ruvia_json_value<t_type> || is_ruvia_json_object<t_type>) {
-        if constexpr (std::same_as<output_type, json_indexing_wire_sink>) {
-            output.append_indexed_token(json_token_options_access::storage(value), is_ruvia_json_object<t_type> ? json_node_kind::object : json_node_kind::null);
-        } else {
-            output.append(value.view());
-        }
-    } else if constexpr (is_ruvia_array<t_type> || is_ruvia_boxed_array<t_type>) {
-        append_json_sequence<t_type, bin_encoding>(output, value);
-    } else if constexpr (is_ruvia_map<t_type>) {
-        append_json_map(output, value);
-    } else {
-        append_json_scalar<stringify_i64, decimal_num>(output, value);
-    }
-}
-
 enum class serialized_field_kind : std::uint8_t {
     value,
     null,
@@ -883,6 +793,8 @@ template <typename model_type, typename token_type>
 template <typename t_type>
     requires(model_field_type<t_type> && !std::same_as<t_type, json_value> && !std::same_as<t_type, json_object>)
 struct json_model_codec<t_type> final {
+    static constexpr bool borrows_storage = detail::contains_model_property<detail::model_property::output_view, t_type>;
+
     [[nodiscard]] static std::string serialize(const t_type& value) {
         return to_json(value);
     }

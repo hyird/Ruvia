@@ -113,11 +113,35 @@ bool is_form_urlencoded_media_type(std::string_view content_type) noexcept {
 
 namespace detail {
 
-request_bind_error make_request_bind_error(model_parse_error&& error, http_status_code validation_status, std::string_view invalid_format_message) {
+std::optional<validation_target> request_body_media_type(context_request request, validation_target target) {
+    if (const auto content_type = request.header("Content-Type")) {
+        if (target != validation_target::form && is_json_media_type(*content_type)) {
+            return validation_target::json;
+        }
+        if (target != validation_target::json && is_form_urlencoded_media_type(*content_type)) {
+            return validation_target::form;
+        }
+    }
+    return std::nullopt;
+}
+
+request_bind_error invalid_content_type_bind_error(validation_target target) {
+    const char* message = "request body must be application/json or application/x-www-form-urlencoded";
+    if (target == validation_target::json) {
+        message = "request body must be application/json";
+    } else if (target == validation_target::form) {
+        message = "request body must be application/x-www-form-urlencoded";
+    }
+    return request_bind_error(http_status::unsupported_media_type, request_bind_error_code::unsupported_media_type, "unsupported_media_type", message);
+}
+
+request_bind_error make_request_bind_error(model_parse_error&& error, http_status_code validation_status, validation_target source) {
+    // Schema mismatches are invalid_format with issues; syntax and budget
+    // failures carry no issues and must never inherit the validation status.
     if (error.code() == model_parse_error::code_type::validation_failed || !error.issues().empty()) {
         return request_bind_error(validation_status, request_bind_error_code::validation_failed, "validation_failed", "request validation failed", {}, std::move(error).take_issues());
     }
-    return request_bind_error(http_status::bad_request, request_bind_error_code::invalid_format, "invalid_request", invalid_format_message.empty() ? std::move(error).take_message() : std::string(invalid_format_message));
+    return request_bind_error(http_status::bad_request, request_bind_error_code::invalid_format, "invalid_request", source == validation_target::json ? "invalid json body" : std::move(error).take_message());
 }
 
 void validate_request_model_parse_options(const request_model_parse_options& options) {
@@ -232,6 +256,9 @@ namespace {
     }
     const std::size_t index = explicit_index.value_or(entries->size());
     if (index >= entries->size()) {
+        if (index >= entries->max_size()) {
+            return nullptr;
+        }
         const std::size_t added = index + 1 - entries->size();
         if (!budget.consume_elements(added) || !budget.consume_bytes(added * sizeof(std::unique_ptr<form_bracket_node>))) {
             return nullptr;

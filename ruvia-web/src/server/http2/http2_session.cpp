@@ -594,8 +594,8 @@ struct http2_sans_io_session_engine::dispatch_adapter final {
     void emplace_body_reader(std::optional<body_reader_binding<body_reader_type>>& storage, http_interim_response_output* continue_output) const {
         storage.emplace(engine_.session_.services().worker(), engine_.connection_, stream_id_, runtime_, signal_, engine_.write_signal_, continue_output);
     }
-    void emplace_response_sink(std::optional<response_sink_type>& storage, http_known_method method, worker_codecs& codecs, http_response_coding_selection coding, const compression_config* compression, const http_cors_policy* cors) const {
-        storage.emplace(engine_.connection_, stream_id_, runtime_, engine_.write_signal_, signal_, engine_.output_budget_, writer(), method, codecs, coding, compression, cors);
+    void emplace_response_sink(std::optional<response_sink_type>& storage, http_known_method method, worker_codecs& codecs, http_response_coding_selection coding, const compression_config* compression) const {
+        storage.emplace(engine_.connection_, stream_id_, runtime_, engine_.write_signal_, signal_, engine_.output_budget_, writer(), method, codecs, coding, compression);
     }
     void reset_stream(bool cancelled) const noexcept {
         engine_.reset_stream_no_throw(stream_id_, cancelled ? http2_error_code::cancel : http2_error_code::internal_error);

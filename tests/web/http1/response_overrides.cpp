@@ -222,6 +222,34 @@ std::string lower_head(std::string_view resp) {
     return h;
 }
 
+TEST(Ruvia, cors_middleware_enforces_one_dynamic_decision_at_stream_commit) {
+    std::atomic<unsigned> calls{};
+    ruvia::test::standalone_server_runner server([&](ruvia::router& routes) {
+        routes.use<ruvia::cors_middleware>(ruvia::http_cors_policy_options{}, [&calls](std::string_view origin) {
+            ++calls;
+            return origin == "https://app.test";
+        });
+        routes.get("/stream", [](ruvia::stream_context& c) -> ruvia::task<void> {
+            c.response_overrides().header("Access-Control-Allow-Origin", "*");
+            c.response_overrides().header("Access-Control-Allow-Credentials", "true");
+            if (auto writer = co_await c.stream().commit()) {
+                co_await writer->write("data");
+            }
+        });
+    });
+    for (const bool allowed : {true, false}) {
+        const auto response = exchange_http(server.endpoint(), std::string("GET /stream HTTP/1.1\r\nHost: localhost\r\nOrigin: ") + (allowed ? "https://app.test" : "https://other.test") + "\r\nConnection: close\r\n\r\n");
+        ASSERT_TRUE(response && response->starts_with("HTTP/1.1 200 ") && response->find("data") != std::string::npos);
+        const auto head = lower_head(*response);
+        EXPECT_EQ(head.find("\r\naccess-control-allow-origin: https://app.test") != std::string::npos, allowed);
+        EXPECT_EQ(head.find("\r\naccess-control-allow-origin: *"), std::string::npos);
+        EXPECT_EQ(head.find("\r\naccess-control-allow-credentials:"), std::string::npos);
+        EXPECT_NE(head.find("\r\nvary: origin"), std::string::npos);
+    }
+    server.finish();
+    EXPECT_EQ(calls.load(), 2U);
+}
+
 TEST(Ruvia, http1_response_policy_cors_trailers_head_304_connect_and_access_log) {
     ruvia::test::standalone_server_runner server(
         [](ruvia::router& r) {

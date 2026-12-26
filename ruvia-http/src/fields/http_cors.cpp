@@ -5,6 +5,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -149,6 +150,14 @@ http_cors_policy::http_cors_policy(http_cors_policy_options&& config) {
     initialize(std::move(config));
 }
 
+http_cors_policy::http_cors_policy(const http_cors_policy_options& config, std::function<bool(std::string_view)> allow_origin) :
+    allow_origin_(std::move(allow_origin)) {
+    if (!allow_origin_) {
+        throw std::invalid_argument("CORS origin filter must not be empty");
+    }
+    initialize(config);
+}
+
 http_cors_policy& http_cors_policy::operator=(const http_cors_policy& other) {
     // A failed copy must not pair one policy's grants with another's index.
     if (this != &other) {
@@ -219,13 +228,12 @@ void http_cors_policy::initialize(config_type&& config) {
     for (const auto& suffix_entry : config.allowed_origin_suffixes_) {
         add_suffix(suffix_entry);
     }
-    if (!allow_any_origin_ && exact_origins_.empty() && suffix_rules_.empty()) {
+    if (!allow_any_origin_ && !allow_origin_ && exact_origins_.empty() && suffix_rules_.empty()) {
         throw std::invalid_argument("CORS policy requires explicit allowed origins or allow_any_origin_");
     }
-    if (allow_any_origin_ && allow_credentials_) {
-        throw std::invalid_argument("CORS credentials require an explicit allowed origin list");
+    if (allow_any_origin_ && (allow_credentials_ || allow_origin_)) {
+        throw std::invalid_argument("CORS wildcard origins cannot be combined with credentials or an origin filter");
     }
-    // Preserve multiplicity: the no-Origin fallback requires exactly one entry.
     std::ranges::sort(exact_origins_);
 
     bool any_method = config.allowed_methods_.empty();
@@ -265,7 +273,14 @@ void http_cors_policy::initialize(config_type&& config) {
     }
 }
 
-bool http_cors_policy::allows_origin(std::string_view origin) const noexcept {
+bool http_cors_policy::allows_origin(std::string_view origin) const {
+    return matches_origin(origin) && (!allow_origin_ || allow_origin_(origin));
+}
+
+bool http_cors_policy::matches_origin(std::string_view origin) const noexcept {
+    if (allow_origin_ && exact_origins_.empty() && suffix_rules_.empty()) {
+        return is_valid_cors_origin_value(origin);
+    }
     // Exact entries were validated at construction and are already in
     // canonical serialized form, including the special "null" value.
     if (exact_origins_.size() == 1 ? exact_origins_.front() == origin : std::ranges::binary_search(exact_origins_, origin)) {
@@ -314,11 +329,11 @@ bool http_cors_policy::allows_origin(std::string_view origin) const noexcept {
 
 bool http_cors_policy::allows_method(std::string_view method) const noexcept {
     // Fixed lists contain only valid tokens. Methods are case-sensitive (RFC 9110 §9.1).
-    return allowed_methods_.text().empty() ? is_valid_http_method_token(method) : allowed_methods_.contains(method);
+    return allowed_methods_.text().empty() ? method != "*" && is_valid_http_method_token(method) : allowed_methods_.contains(method);
 }
 
 bool http_cors_policy::allows_request_header(std::string_view name) const noexcept {
-    return reflect_request_headers_ ? is_valid_http_header_name(name) : allowed_headers_.contains(name);
+    return reflect_request_headers_ ? name != "*" && is_valid_http_header_name(name) : allowed_headers_.contains(name);
 }
 
 namespace {
@@ -434,7 +449,7 @@ http_cors_preflight_result http_cors_policy::evaluate_preflight_fields(const pre
 }
 
 http_cors_preflight_result http_cors_policy::evaluate_preflight(const http_request& request, std::size_t max_requested_headers) const {
-    if (request.known_method() != http_known_method::options) {
+    if (request.known_method() != http_known_method::options || request.path() == "*") {
         return {};
     }
     const preflight_fields preflight{
@@ -467,7 +482,9 @@ bool http_cors_policy::rewrite_response_headers(borrowed_text request_origin, ed
     return granted;
 }
 
-bool http_cors_policy::apply_response_headers(const http_request& request, http_response& response) const {
+namespace {
+
+void merge_cors_vary(const http_request& request, http_response& response) {
     const bool options = request.known_method() == http_known_method::options;
     // Even a wildcard policy withholds the grant for an invalid Origin.
     // The requested names affect acceptance even with a fixed allowlist.
@@ -484,63 +501,95 @@ bool http_cors_policy::apply_response_headers(const http_request& request, http_
     } else {
         merge_http_vary_tokens(response, std::span(vary_tokens).first(options ? vary_tokens.size() : 1U));
     }
+}
 
-    const auto origin_field = detail::http_request_access::unique_known_header(request, detail::http_field_kind::origin);
-    if (origin_field.status_ == unique_lookup_status::repeated) {
+// An automatic OPTIONS response declares the resource's methods via Allow.
+// Never turn a broader policy list into authorization for a different method.
+[[nodiscard]] bool permits_preflight(const http_request& request, const http_response& response, std::string_view method) noexcept {
+    if (!response.status().is_successful() || request.path() == "*") {
         return false;
     }
-    const auto origin = origin_field.status_ == unique_lookup_status::found ? std::optional(http_trim_ows(origin_field.value_)) : std::nullopt;
-    if (origin.has_value() && !allows_origin(*origin)) {
+    const auto allow = response.header("Allow");
+    if (!allow) {
+        return true;  // Explicit OPTIONS handler without a resource method list.
+    }
+    auto remaining = *allow;
+    bool found = false;
+    for (;;) {
+        const auto member = detail::read_http_field_name_member(remaining);
+        if (!member.name_) {
+            return false;
+        }
+        found = found || *member.name_ == method;
+        if (!member.has_more_) {
+            return found;
+        }
+    }
+}
+
+}  // namespace
+
+http_cors_response_plan::http_cors_response_plan(const http_request& request) noexcept :
+    request_(&request) {}
+
+http_cors_response_plan::http_cors_response_plan(const http_request& request, const http_cors_policy& policy) :
+    request_(&request) {
+    const auto field = detail::http_request_access::unique_known_header(request, detail::http_field_kind::origin);
+    if (field.status_ == unique_lookup_status::found) {
+        origin_ = http_trim_ows(field.value_);
+        if (policy.allows_origin(origin_)) {
+            policy_ = &policy;
+        }
+    }
+}
+
+bool http_cors_response_plan::apply(http_response& response) const {
+    constexpr auto controlled = detail::response_header_access_control_allow_origin | detail::response_header_access_control_allow_credentials |
+        detail::response_header_access_control_allow_methods | detail::response_header_access_control_allow_headers |
+        detail::response_header_access_control_expose_headers | detail::response_header_access_control_max_age;
+    if ((detail::response_known_header_bits(response) & controlled) != 0) {
+        editable_http_headers(response).remove_if(is_http_cors_controlled_response_header);
+    }
+    merge_cors_vary(*request_, response);
+    if (!policy_) {
         return false;
     }
-    const auto method_field = options ? detail::http_request_access::unique_known_header(request, detail::http_field_kind::access_control_request_method) : http_unique_field_lookup{};
+
+    const bool options = request_->known_method() == http_known_method::options;
+    const auto method_field = options ? detail::http_request_access::unique_known_header(*request_, detail::http_field_kind::access_control_request_method) : http_unique_field_lookup{};
     if (method_field.status_ == unique_lookup_status::repeated) {
         return false;
     }
-    const auto requested_method = method_field.status_ == unique_lookup_status::found ? std::optional(http_trim_ows(method_field.value_)) : std::nullopt;
-    if (requested_method.has_value() && !allows_method(*requested_method)) {
+    const bool preflight = method_field.status_ == unique_lookup_status::found;
+    const auto requested_method = preflight ? http_trim_ows(method_field.value_) : std::string_view{};
+    if (preflight && (!policy_->allows_method(requested_method) || !permits_preflight(*request_, response, requested_method))) {
         return false;
     }
-    const bool preflight = options && origin.has_value() && requested_method.has_value();
-    const bool add_allow_headers = preflight && (existing & detail::response_header_access_control_allow_headers) == 0;
     detail::http_field_list_text reflected_headers;
-    if (options && !collect_requested_headers(*this, request, max_http_header_fields, add_allow_headers && reflect_request_headers_ ? &reflected_headers : nullptr)) {
+    if (options && !collect_requested_headers(*policy_, *request_, max_http_header_fields, preflight && policy_->reflect_request_headers_ ? &reflected_headers : nullptr)) {
         return false;
     }
 
-    // The policy, request and original Allow line own the text until publication.
+    using batch = detail::http_response_header_batch_access;
     std::array<batch::known_field, 5> additions;
     std::size_t count = 0;
     const auto add = [&](std::uint32_t bit, std::string_view name, std::string_view value) noexcept {
-        if ((existing & bit) == 0 && !value.empty()) {
+        if (!value.empty()) {
             additions[count++] = {{name, value}, bit};
         }
     };
-    auto allowed_origin = allow_any_origin_ ? std::string_view("*") : origin.value_or(std::string_view{});
-    if (allowed_origin.empty() && exact_origins_.size() == 1 && suffix_rules_.empty()) {
-        allowed_origin = exact_origins_.front();
-    }
-    const bool has_allow_origin = !allowed_origin.empty() || (existing & detail::response_header_access_control_allow_origin) != 0;
-    add(detail::response_header_access_control_allow_origin, "Access-Control-Allow-Origin", allowed_origin);
-    if (has_allow_origin && allow_credentials_) {
+    add(detail::response_header_access_control_allow_origin, "Access-Control-Allow-Origin", policy_->allow_any_origin_ ? std::string_view("*") : origin_);
+    if (policy_->allow_credentials_) {
         add(detail::response_header_access_control_allow_credentials, "Access-Control-Allow-Credentials", "true");
     }
-
     if (preflight) {
-        auto methods = allowed_methods_.text();
-        if (methods.empty() && (existing & detail::response_header_access_control_allow_methods) == 0) {
-            methods = detail::http_response_header_state_access::known_header_value(response.headers(), detail::response_header_allow);
-        }
-        add(detail::response_header_access_control_allow_methods, "Access-Control-Allow-Methods", methods.empty() ? *requested_method : methods);
-        add(detail::response_header_access_control_allow_headers, "Access-Control-Allow-Headers", reflect_request_headers_ ? reflected_headers.view() : allowed_headers_.text());
-        add(detail::response_header_access_control_max_age, "Access-Control-Max-Age", max_age_);
-    } else if (has_allow_origin) {
-        add(detail::response_header_access_control_expose_headers, "Access-Control-Expose-Headers", joined_expose_headers_);
+        add(detail::response_header_access_control_allow_methods, "Access-Control-Allow-Methods", requested_method);
+        add(detail::response_header_access_control_allow_headers, "Access-Control-Allow-Headers", policy_->reflect_request_headers_ ? reflected_headers.view() : policy_->allowed_headers_.text());
+        add(detail::response_header_access_control_max_age, "Access-Control-Max-Age", policy_->max_age_);
+    } else {
+        add(detail::response_header_access_control_expose_headers, "Access-Control-Expose-Headers", policy_->joined_expose_headers_);
     }
-
-    if (count != 0) {
-        batch::set_known(response, std::span(additions).first(count));
-    }
+    batch::set_known(response, std::span(additions).first(count));
     return true;
 }
 

@@ -153,9 +153,10 @@ struct server_config final {
     // Host-wide representation policies applied to every HTTP response this
     // host prepares: routes, router::dispatch() and request_stream callbacks
     // alike. Absence disables the policy. compression_ also enables
-    // negotiation of indexed precompressed static variants; CORS headers
-    // also follow the route engine's OPTIONS preflight answer.
+    // negotiation of indexed precompressed static variants.
     std::optional<compression_config> compression_{};
+    // Static policy, including early errors and subrequests. Owns all CORS
+    // grants just like cors_middleware; use one or the other, not both.
     std::optional<http_cors_policy_options> cors_{};
     // Validation policy applied to inbound HTTP/1, HTTP/2 and HTTP/3 request targets.
     http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};

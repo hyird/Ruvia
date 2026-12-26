@@ -693,6 +693,10 @@ std::string_view context_request::target() const noexcept {
     return storage_->request_.target();
 }
 
+std::string_view context_request::raw_query() const noexcept {
+    return storage_->request_.raw_query();
+}
+
 http_protocol_version context_request::protocol_version() const noexcept {
     return storage_->request_.protocol_version();
 }
@@ -726,12 +730,12 @@ const request_name_value_list& context_request::header_fields() const {
 }
 
 const request_name_value_list& context_request::query_fields() const {
-    const auto raw_query = storage_->request_.query_string();
+    const auto raw_query = storage_->request_.raw_query();
     return raw_query.empty() ? empty_request_fields() : ensure_query_cache(*storage_).fields(raw_query);
 }
 
 std::optional<std::string_view> context_request::query(std::string_view name) const {
-    const auto raw_query = storage_->request_.query_string();
+    const auto raw_query = storage_->request_.raw_query();
     if (raw_query.empty()) {
         return std::nullopt;
     }
@@ -740,12 +744,12 @@ std::optional<std::string_view> context_request::query(std::string_view name) co
 }
 
 std::span<const std::string_view> context_request::queries(std::string_view name) const {
-    const auto raw_query = storage_->request_.query_string();
+    const auto raw_query = storage_->request_.raw_query();
     return raw_query.empty() ? std::span<const std::string_view>{} : ensure_query_cache(*storage_).values(raw_query, name);
 }
 
 http_unique_field_lookup context_request::unique_query(std::string_view name) const {
-    const auto raw_query = storage_->request_.query_string();
+    const auto raw_query = storage_->request_.raw_query();
     return raw_query.empty() ? http_unique_field_lookup{} : detail::lookup_query(raw_query, name, *storage_, detail::query_lookup::unique);
 }
 

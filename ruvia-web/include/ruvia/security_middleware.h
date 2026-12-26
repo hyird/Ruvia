@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -9,6 +10,7 @@
 #include <vector>
 
 #include "ruvia/http_cookie.h"
+#include "ruvia/http_cors.h"
 #include "ruvia/http_header.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/middleware.h"
@@ -19,6 +21,24 @@ namespace ruvia {
 class context;
 class http_response;
 class upgraded_context;
+
+// Installs a request-local decision before dispatch. The response tail applies
+// it after route selection and response overrides, including automatic OPTIONS.
+class cors_middleware final {
+public:
+    static constexpr bool ruvia_runs_on_unmatched_requests = true;
+
+    explicit cors_middleware(const http_cors_policy_options& config);
+    cors_middleware(const http_cors_policy_options& config, std::function<bool(std::string_view)> allow_origin);
+    cors_middleware(const cors_middleware& other);
+    cors_middleware& operator=(const cors_middleware&) = delete;
+    cors_middleware& operator=(cors_middleware&&) = delete;
+
+    [[nodiscard]] task<void> invoke(context& c, next& next) const;
+
+private:
+    const std::shared_ptr<const http_cors_policy> policy_;
+};
 
 struct csrf_config final {
     std::string cookie_name_{"XSRF-TOKEN"};

@@ -53,7 +53,11 @@ namespace {
     if (message.empty()) {
         message = status_text;
     }
-    return http_error_view{.status_ = status, .code_ = code, .message_ = message, .details_ = error.details(), .status_text_ = status_text, .validation_issues_ = error.validation_issues(), .accepted_codings_ = error.accepted_codings()};
+    error.status_ = status;
+    error.code_ = code;
+    error.message_ = message;
+    error.status_text_ = status_text;
+    return error;
 }
 
 [[nodiscard]] std::string serialize_error_response(http_error_view error) {

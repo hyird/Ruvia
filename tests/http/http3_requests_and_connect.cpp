@@ -76,7 +76,7 @@ TEST(Ruvia, http3_request_head_parses_get_received_over_nghttp3) {
     EXPECT_EQ(req.target_form(), ruvia::http_request_target_form::http3);
     EXPECT_EQ(req.target(), "/search?q=h3&page=2");
     EXPECT_EQ(req.path(), "/search");
-    EXPECT_EQ(req.query_string(), "q=h3&page=2");
+    EXPECT_EQ(req.raw_query(), "q=h3&page=2");
     EXPECT_EQ(req.last_raw_query_value("page"), "2");
     EXPECT_EQ(req.header("host"), "example.test");
     EXPECT_EQ(req.header("accept"), "text/html");

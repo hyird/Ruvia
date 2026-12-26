@@ -24,6 +24,7 @@
 #include "ruvia/detail/route_registration.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_field_syntax.h"
+#include "ruvia/http_message.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_body_failure.h"
 #include "ruvia/http_response.h"
@@ -270,6 +271,11 @@ private:
     value_type value_;
 };
 
+struct route_param_predicate final {
+    std::string name_;
+    move_only_function<bool(std::string_view) const> test_;
+};
+
 class route_entry final {
 public:
     struct init_type final {
@@ -286,8 +292,6 @@ public:
         std::string_view path_;
         route_endpoint endpoint_;
         bool dynamic_{false};
-        // 0 = no route-declared ceiling; the server default applies.
-        std::size_t max_request_body_bytes_{0};
     };
 
     route_entry(init_type init) :
@@ -297,8 +301,7 @@ public:
         method_token_(init.method_token_),
         path_(init.path_),
         endpoint_(std::move(init.endpoint_)),
-        dynamic_(init.dynamic_),
-        max_request_body_bytes_(init.max_request_body_bytes_) {}
+        dynamic_(init.dynamic_) {}
     route_entry(const route_entry&) = delete;
     route_entry& operator=(const route_entry&) = delete;
     route_entry(route_entry&&) noexcept = default;
@@ -365,6 +368,14 @@ public:
 
 private:
     friend class router;
+    friend class route_table;
+
+    struct param_binding final {
+        std::shared_ptr<const route_param_predicate> rule_;
+        std::size_t capture_{};
+    };
+
+    [[nodiscard]] bool accepts(std::span<const std::string_view> values) const;
 
     std::size_t index_;
     std::size_t controller_;
@@ -375,6 +386,9 @@ private:
     bool dynamic_{false};
     std::size_t max_request_body_bytes_{0};
     std::span<const std::string_view> param_names_{};
+    std::vector<param_binding> predicates_;
+    // Same method, protocol and trie leaf. At most one unguarded fallback.
+    const route_entry* alternative_{nullptr};
     std::size_t middleware_offset_{0};
     std::size_t middleware_count_{0};
     bool conditional_middleware_{false};
@@ -438,8 +452,8 @@ private:
 
         std::vector<dynamic_static_child_type> static_children_;
         dynamic_node_type* param_child_{nullptr};
-        std::size_t route_index_{no_route_index};
-        std::size_t wildcard_route_index_{no_route_index};
+        const route_entry* route_{nullptr};
+        const route_entry* wildcard_{nullptr};
     };
 
     struct connect_protocol_index_type final {
@@ -494,8 +508,8 @@ private:
 using compiled_route_plan_ptr_type = std::unique_ptr<const compiled_route_plan>;
 
 // Lightweight, self-contained route-resolution result types. A materialized
-// resolution is exactly one of resolved, method-not-allowed, not-found, or
-// rejected; the payload for another alternative is not observable.
+// resolution is a match, method-not-allowed, not-found, rejection or a
+// predicate failure to deliver through the request's normal exception path.
 
 inline constexpr std::size_t max_route_params = 16;
 class route_entry;
@@ -632,12 +646,23 @@ public:
         if (allowed_methods == 0 && extension_methods.empty()) {
             return route_resolution();
         }
-        return route_resolution(route_method_not_allowed(allowed_methods, extension_methods));
+        // Every existing resource also has an automatic OPTIONS response,
+        // including a resource whose only registered methods are extensions.
+        return route_resolution(route_method_not_allowed(allowed_methods | http_known_method_bit(http_known_method::options), extension_methods));
     }
 
     [[nodiscard]] static route_resolution reject() noexcept {
         return route_resolution(route_rejected{});
     }
+
+    [[nodiscard]] static route_resolution failed(std::exception_ptr failure) noexcept {
+        return route_resolution(std::move(failure));
+    }
+
+    [[nodiscard]] const std::exception_ptr* failure() const& noexcept {
+        return std::get_if<std::exception_ptr>(&value_);
+    }
+    const std::exception_ptr* failure() const&& = delete;
 
     [[nodiscard]] const resolved_route* resolved() const& noexcept {
         return std::get_if<resolved_route>(&value_);
@@ -655,7 +680,7 @@ public:
     [[nodiscard]] const route_rejected* rejected() const&& = delete;
 
 private:
-    using value_type = std::variant<route_not_found, route_method_not_allowed, resolved_route, route_rejected>;
+    using value_type = std::variant<route_not_found, route_method_not_allowed, resolved_route, route_rejected, std::exception_ptr>;
 
     template <typename alternative_type>
     explicit route_resolution(alternative_type alternative) noexcept :
@@ -680,6 +705,7 @@ struct route_request_view final {
     std::string_view path_{};
     std::string_view connect_target_{};
     std::string_view extended_protocol_{};
+    bool connect_udp_upgrade_{false};
 };
 
 class controller_store;
@@ -768,13 +794,13 @@ public:
 private:
     friend class router;
 
-    [[nodiscard]] route_resolution resolve(http_known_method method, std::string_view path) const noexcept;
-    [[nodiscard]] route_resolution resolve_connect(std::string_view protocol, std::string_view target) const noexcept;
+    [[nodiscard]] route_resolution resolve(http_known_method method, std::string_view path) const;
+    [[nodiscard]] route_resolution resolve_connect(std::string_view protocol, std::string_view target) const;
     // Extension-method routing, kept off every enum-indexed structure. The
     // request's exact token is compared against a small cold list, which costs
     // a known-method request nothing: the HTTP/1 driver only reaches it when
     // classify_http_method() returned unknown.
-    [[nodiscard]] route_resolution resolve_extension_method(std::string_view method_token, std::string_view path) const noexcept;
+    [[nodiscard]] route_resolution resolve_extension_method(std::string_view method_token, std::string_view path) const;
     // Distinct tokens of the extension routes on `path`, precomputed in the
     // plan; empty when none is registered there.
     [[nodiscard]] std::span<const std::string_view> extension_methods_for(std::string_view path) const noexcept;
@@ -791,13 +817,13 @@ private:
     [[nodiscard]] static bool supports_head_fallback(const route_entry& route) noexcept;
     [[nodiscard]] static std::uint64_t path_hash(std::string_view path) noexcept;
     [[nodiscard]] static std::uint64_t route_hash(http_known_method method, std::uint64_t hash) noexcept;
-    // A null capture buffer probes for Allow without storing parameter values.
-    [[nodiscard]] static std::size_t find_dynamic_node(const dynamic_node_type& node, std::string_view path, route_match* captures) noexcept;
+    [[nodiscard]] static const route_entry* select_candidate(const route_entry* candidate, const route_match& captures);
+    [[nodiscard]] static const route_entry* find_dynamic_node(const dynamic_node_type& node, std::string_view path, route_match& captures);
     [[nodiscard]] static const dynamic_static_child_type* find_dynamic_static_child(const dynamic_node_type& node, std::string_view segment) noexcept;
 
     [[nodiscard]] const route_entry* find_static_route(http_known_method method, std::string_view path, std::uint64_t hash) const noexcept;
-    [[nodiscard]] const route_entry* find_dynamic_route(http_known_method method, std::string_view path, route_match& match) const noexcept;
-    [[nodiscard]] std::uint32_t allowed_methods(std::string_view path, std::uint64_t hash, std::uint32_t excluded_mask = 0, std::uint32_t initial_mask = 0) const noexcept;
+    [[nodiscard]] const route_entry* find_dynamic_route(http_known_method method, std::string_view path, route_match& match) const;
+    [[nodiscard]] std::uint32_t allowed_methods(std::string_view path, std::uint64_t hash, route_match& match, std::uint32_t excluded_mask = 0, std::uint32_t initial_mask = 0) const;
     // The handler is copied into the coroutine frame: callers may pass one
     // bound from the resolved route as a temporary.
     [[nodiscard]] task<std::optional<http_response>> dispatch_stream_route(const http_request& request, const resolved_route& route, route_stream_handler handler, const context_services& services, response_stream_channel* response_stream = nullptr) const;
@@ -808,9 +834,8 @@ private:
     // completion check shared by matched buffered routes and the unmatched
     // chain.
     [[nodiscard]] task<http_response> respond_through_chain(middleware_chain chain, buffered_context& context_value, route_handler terminal) const;
-    // Runs the unmatched-request middleware chain around `terminal`, which
-    // produces the 404/405/501 response. Falls straight through to the terminal
-    // when nothing declared itself for unmatched requests.
+    // Runs the unmatched-request middleware, if any, and applies the final
+    // response policy even when the terminal is the only handler.
     [[nodiscard]] task<http_response> run_unmatched_chain(buffered_context& context_value, route_handler terminal) const;
     [[nodiscard]] task<http_response> respond_not_found(const http_request& request, const context_services& services) const;
     [[nodiscard]] task<http_response> respond_exception(context& context, std::exception_ptr exception) const;
@@ -978,8 +1003,7 @@ private:
     };
 
     void validate_route_target(http_known_method method, std::string_view method_token, std::string_view path, const route_endpoint& endpoint) const;
-    void validate_no_dynamic_route_conflict() const;
-    [[nodiscard]] std::size_t append_route_middlewares(std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares);
+    void append_route_middlewares(route_entry& route, std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares);
     void build_middleware_frames(std::span<const owned_middleware_descriptor> registrations);
     void build_static_index();
     void build_extension_index();

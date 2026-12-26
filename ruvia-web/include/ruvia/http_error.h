@@ -35,6 +35,8 @@ struct http_error_view final {
     borrowed_text status_text_{};
     borrowed_validation_issues validation_issues_{};
     borrowed_text accepted_codings_{};
+    // The router's complete Allow field value, including extension methods.
+    borrowed_text allowed_methods_{};
 
     [[nodiscard]] constexpr http_status_code status() const noexcept {
         return status_;
@@ -64,13 +66,17 @@ struct http_error_view final {
         return accepted_codings_.view();
     }
 
+    [[nodiscard]] constexpr std::string_view allowed_methods() const noexcept {
+        return allowed_methods_.view();
+    }
+
     [[nodiscard]] http_error_value to_owned() const;
 };
 
 // Owning Web application error value (pure value type; never thrown). Carries
 // HTTP status, stable code, message, optional diagnostic details, status text,
-// field validation issues, and accepted content codings safely across
-// asynchronous boundaries.
+// field validation issues, accepted codings and allowed methods safely
+// across asynchronous boundaries.
 class http_error_value final {
 public:
     http_error_value() noexcept = default;
@@ -85,16 +91,18 @@ public:
         message_(view_value.message()),
         details_(view_value.details()),
         validation_issues_(view_value.validation_issues().begin(), view_value.validation_issues().end()),
-        accepted_codings_(view_value.accepted_codings()) {}
+        accepted_codings_(view_value.accepted_codings()),
+        allowed_methods_(view_value.allowed_methods()) {}
 
-    explicit http_error_value(http_status_code status, std::string code, std::string message = {}, std::string details = {}, std::string status_text = {}, std::vector<validation_issue> validation_issues = {}, std::string accepted_codings = {}) noexcept :
+    explicit http_error_value(http_status_code status, std::string code, std::string message = {}, std::string details = {}, std::string status_text = {}, std::vector<validation_issue> validation_issues = {}, std::string accepted_codings = {}, std::string allowed_methods = {}) noexcept :
         status_(status),
         status_text_(std::move(status_text)),
         code_(std::move(code)),
         message_(std::move(message)),
         details_(std::move(details)),
         validation_issues_(std::move(validation_issues)),
-        accepted_codings_(std::move(accepted_codings)) {}
+        accepted_codings_(std::move(accepted_codings)),
+        allowed_methods_(std::move(allowed_methods)) {}
 
     [[nodiscard]] http_error_view view() const& noexcept RUVIA_LIFETIMEBOUND {
         return {
@@ -105,6 +113,7 @@ public:
             .status_text_ = status_text_,
             .validation_issues_ = validation_issues_,
             .accepted_codings_ = accepted_codings_,
+            .allowed_methods_ = allowed_methods_,
         };
     }
     http_error_view view() const&& = delete;
@@ -148,6 +157,11 @@ public:
     }
     std::string_view accepted_codings() const&& = delete;
 
+    [[nodiscard]] std::string_view allowed_methods() const& noexcept RUVIA_LIFETIMEBOUND {
+        return allowed_methods_;
+    }
+    std::string_view allowed_methods() const&& = delete;
+
 private:
     http_status_code status_{http_status::internal_server_error};
     std::string status_text_{};
@@ -156,6 +170,7 @@ private:
     std::string details_{};
     std::vector<validation_issue> validation_issues_{};
     std::string accepted_codings_{};
+    std::string allowed_methods_{};
 };
 
 inline http_error_value http_error_view::to_owned() const {

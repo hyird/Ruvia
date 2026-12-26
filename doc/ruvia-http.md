@@ -2761,8 +2761,8 @@ public:
     [[nodiscard]] http_request_target_form target_form() const noexcept;
     [[nodiscard]] std::string_view path() const& noexcept RUVIA_LIFETIMEBOUND;
     std::string_view path() const&& = delete;
-    [[nodiscard]] std::string_view query_string() const& noexcept RUVIA_LIFETIMEBOUND;
-    std::string_view query_string() const&& = delete;
+    [[nodiscard]] std::string_view raw_query() const& noexcept RUVIA_LIFETIMEBOUND;
+    std::string_view raw_query() const&& = delete;
     [[nodiscard]] http_protocol_version protocol_version() const noexcept;
 
     [[nodiscard]] std::span<const http_header_view> headers() const& noexcept RUVIA_LIFETIMEBOUND;
@@ -2795,7 +2795,8 @@ public:
 | `scheme()` / `authority()` | 请求 scheme 与 authority（HTTP/2 / HTTP/3 来自伪首部）。 |
 | `protocol()` | HTTP/2 / HTTP/3 `:protocol` 伪首部（RFC 8441 / RFC 9220 Extended CONNECT）；HTTP/1 请求及未携带 `:protocol` 的请求为空。 |
 | `target_form()` | [`http_request_target_form`](#api-http-message-h)。 |
-| `path()` / `query_string()` | 由请求目标拆分得到，均借用目标原文、保持百分号编码。origin-form：`path()` 为第一个 `?` 之前的部分，`query_string()` 为其后的部分（不含 `?`，无查询时为空）。absolute-form：`path()` 为 authority 之后的路径组成部分，路径为空时为 `"/"`；但 `OPTIONS` 且路径为空、无 `?` 时为 `"*"`（RFC 9112 §3.2.4），`query_string()` 同样为 `?` 之后的部分。asterisk-form：`path()` 为 `"*"`，`query_string()` 为空。authority-form（CONNECT）：`path()` 为整个目标（即 authority），`query_string()` 为空。 |
+| `path()` | 保持百分号编码。origin-form：第一个 `?` 之前的部分。absolute-form：authority 之后的路径组成部分，路径为空时为 `"/"`；但 `OPTIONS` 且路径为空、无 `?` 时为 `"*"`（RFC 9112 §3.2.4）。asterisk-form：`"*"`。authority-form（CONNECT）：整个目标（即 authority）。 |
+| `raw_query()` | 原 `query_string()` 更名为 `raw_query()`。零拷贝借用 origin-form 或 absolute-form 目标中第一个 `?` 之后的原文，不含分隔符；保留后续 `?`、`+`、百分号编码、重复键和空段。无查询、仅有尾部 `?`、asterisk-form 或 authority-form 均返回空视图。 |
 | `protocol_version()` | [`http_protocol_version`](#api-http-message-h)。 |
 | `headers() const&` | 语义上的普通字段，不是线格式首部块的逐字节副本：HTTP/1 保留已接受的字段名拼写，但去除字段分帧 / OWS，并在 absolute-form 或 authority-form 目标下替换冲突的 `Host` 值；HTTP/2 字段名为小写，伪首部经 `method()` / `scheme()` / `authority()` / `protocol()` / `target()` 暴露，拆分的 `Cookie` 字段被合并，缺少 `Host` 时由合法 `:authority` 合成。重复普通字段保持线序。`Content-Type` 作为元数据保留、不解析媒体类型语法（解释或拒绝由应用负责）；`Content-Encoding` 在准入时同样只是元数据，内容编码解析器在选择解码器前校验完整栈；`Origin` 与 CORS 预检字段是元数据而非传输分帧，应用须先校验再推导任何跨源许可。右值重载删除。 |
 | `body() const&` / `body_bytes() const&` | 已缓冲请求体的文本 / 字节视图（同一存储）；右值重载删除。 |
@@ -2819,8 +2820,8 @@ public:
 ```cpp
 const std::array headers{ruvia::http_header_view{"host", "example.test"},
                          ruvia::http_header_view{"content-type", "text/plain"}};
-const auto request = ruvia::make_http_request("POST", "/items?id=1", headers);
-// request->path() == "/items", request->query_string() == "id=1"
+const auto request = ruvia::make_http_request("POST", "/items?id=1&q=a+b%26c", headers);
+// request->path() == "/items", request->raw_query() == "id=1&q=a+b%26c"
 // request->header("Content-Type") == "text/plain"
 ```
 
@@ -6565,7 +6566,7 @@ public:
 ### 9.6 `"ruvia/http_cors.h"`
 <a id="api-http-cors-h"></a>
 
-无状态、预先校验的 CORS 策略原语（Fetch 标准 CORS 协议）：按请求求值预检、改写代理响应的 `Access-Control-*` 首部、为服务端响应应用 CORS 首部，以及 `Vary` 令牌合并。`ruvia-web` 的宿主级 CORS 配置复用该策略，其配置入口见 [ruvia-web](ruvia-web.md)。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_field_section_budget.h"`](#api-http-field-section-budget-h)、[`"ruvia/http_header.h"`](#api-http-header-h)（`http_header`）、[`"ruvia/http_header_views.h"`](#api-http-header-views-h)（`editable_http_headers`、`http_header_range_view`）、[`"ruvia/http_message.h"`](#api-http-message-h)、[`"ruvia/http_response.h"`](#api-http-response-h) 与 [`"ruvia/ip_address.h"`](#api-ip-address-h)；以 `const http_request&` 为参数的成员需要 [`"ruvia/http_request.h"`](#api-http-request-h)。源码：[`ruvia-http/include/ruvia/http_cors.h`](../ruvia-http/include/ruvia/http_cors.h)
+预先校验的 CORS 策略原语（Fetch 标准 CORS 协议）：按请求求值预检、改写代理响应的 `Access-Control-*` 首部、为服务端响应应用 CORS 首部，以及 `Vary` 令牌合并。`ruvia-web` 的宿主级 CORS 配置与 [`cors_middleware`](ruvia-web.md#web-cors-middleware) 复用该策略。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_field_section_budget.h"`](#api-http-field-section-budget-h)、[`"ruvia/http_header.h"`](#api-http-header-h)（`http_header`）、[`"ruvia/http_header_views.h"`](#api-http-header-views-h)（`editable_http_headers`、`http_header_range_view`）、[`"ruvia/http_message.h"`](#api-http-message-h)、[`"ruvia/http_response.h"`](#api-http-response-h) 与 [`"ruvia/ip_address.h"`](#api-ip-address-h)；以 `const http_request&` 为参数的成员需要 [`"ruvia/http_request.h"`](#api-http-request-h)。源码：[`ruvia-http/include/ruvia/http_cors.h`](../ruvia-http/include/ruvia/http_cors.h)
 
 #### 9.6.1 `struct http_cors_policy_options`
 
@@ -6588,16 +6589,16 @@ struct http_cors_policy_options final {
 | `allow_any_origin_` | `false` | 允许任意合法 Origin，响应 `Access-Control-Allow-Origin: *`；不能与 `allow_credentials_` 同时开启 |
 | `allowed_origins_` | 空 | 精确 WHATWG 序列化源（如 `"https://example.com"`、`"null"`）、`"*"`（等价于任意 Origin），或以 `.` / `*.` 开头（或含 `://.` / `://*.`）的尾缀模式（按 `allowed_origin_suffixes_` 规则处理） |
 | `allowed_origin_suffixes_` | 空 | 在标签边界上匹配的域名尾缀：`"example.com"` 匹配该主机本身及其子域；`".example.com"` / `"*.example.com"` 只匹配子域；可加方案限定（`"https://.example.com"`，方案只能是 `http` / `https`）与端口限定 |
-| `allowed_methods_` | 空 | 允许的预检方法 token；有 `"*"` 时允许任意合法方法 token，不再用同列表的具体方法生成固定授权首部 |
+| `allowed_methods_` | 空 | 允许的预检方法 token；有 `"*"` 时允许任意具体方法，不再用同列表的具体方法生成固定授权首部 |
 | `allowed_headers_` | 空 | 允许的请求首部名；`"*"` 表示反射 `Access-Control-Request-Headers` |
 | `reflect_request_headers_` | `false` | 反射 `Access-Control-Request-Headers` |
 | `expose_headers_` | 空 | 写入 `Access-Control-Expose-Headers` 的字段名 |
-| `allow_credentials_` | `false` | 写出 `Access-Control-Allow-Credentials: true`；要求显式 Origin 列表或尾缀 |
+| `allow_credentials_` | `false` | 写出 `Access-Control-Allow-Credentials: true`；要求显式 Origin 列表、尾缀或动态源回调 |
 | `max_age_` | 空 | 写出 `Access-Control-Max-Age` |
 
 Fail-Closed 默认语义：
-- **源授权**：必须显式配置至少一个有效 `allowed_origins_` / `allowed_origin_suffixes_` 条目（或 `"*"`），或显式设置 `.allow_any_origin_ = true`；三者均未启用（如默认构造的 `http_cors_policy_options{}` 或仅设置了 `allowed_methods_` / `max_age_` 而遗漏源白名单）时，`http_cors_policy` 构造函数直接抛出 `std::invalid_argument`，绝不静默退化为全源放行。
-- **方法与请求首部**：`allowed_methods_` 为空时允许任意合法方法 token；`allowed_headers_` 为空且 `reflect_request_headers_ == false` 时不放行任何额外预检请求首部（反射任意请求首部必须显式设 `.reflect_request_headers_ = true` 或在 `allowed_headers_` 中包含 `"*"`）。
+- **源授权**：不传动态回调时，必须显式配置至少一个有效 `allowed_origins_` / `allowed_origin_suffixes_` 条目（或 `"*"`），或显式设置 `.allow_any_origin_ = true`；三者均未启用（如默认构造的 `http_cors_policy_options{}` 或仅设置了 `allowed_methods_` / `max_age_` 而遗漏源白名单）时，`http_cors_policy` 构造函数直接抛出 `std::invalid_argument`，绝不静默退化为全源放行。
+- **方法与请求首部**：`allowed_methods_` 为空时允许任意具体方法；`allowed_headers_` 为空且 `reflect_request_headers_ == false` 时不放行任何额外预检请求首部（反射任意请求首部必须显式设 `.reflect_request_headers_ = true` 或在 `allowed_headers_` 中包含 `"*"`）。`"*"` 只在配置中表示通配，预检请求中的方法或首部名不能是字面值 `"*"`。
 
 #### 9.6.2 `struct http_cors_preflight_input` 与 `class http_cors_preflight_result`
 
@@ -6636,11 +6637,12 @@ class http_cors_policy final {
 public:
     explicit http_cors_policy(const http_cors_policy_options& config);
     explicit http_cors_policy(http_cors_policy_options&& config);
+    http_cors_policy(const http_cors_policy_options& config, std::function<bool(std::string_view)> allow_origin);
 
     [[nodiscard]] bool allow_any_origin() const noexcept;
     [[nodiscard]] bool allow_credentials() const noexcept;
     [[nodiscard]] bool reflect_request_headers() const noexcept;
-    [[nodiscard]] bool allows_origin(std::string_view origin) const noexcept;
+    [[nodiscard]] bool allows_origin(std::string_view origin) const;
     [[nodiscard]] bool allows_method(std::string_view method) const noexcept;
     [[nodiscard]] bool allows_request_header(std::string_view name) const noexcept;
 
@@ -6649,28 +6651,41 @@ public:
     [[nodiscard]] http_cors_preflight_result evaluate_preflight(const http_request& request, std::size_t max_requested_headers = max_http_header_fields) const;
 
     [[nodiscard]] bool rewrite_response_headers(borrowed_text request_origin, editable_http_headers response_headers) const;
-    [[nodiscard]] bool apply_response_headers(const http_request& request, http_response& response) const;
 };
 ```
 
-策略独立拥有配置，可复制、移动和跨线程共享只读使用。拷贝赋值时若分配失败，目标策略保持不变。固定方法和首部列表按配置的顺序和拼写写入响应。
+策略独立拥有配置，可复制、移动。拷贝赋值时若分配失败，目标策略保持不变。`evaluate_preflight` 只判断策略，不知道资源有哪些可用方法；返回的固定方法和首部列表保留配置顺序和拼写。服务端要结合最终响应限制授权，请用 `http_cors_response_plan`。
 
-构造时校验全部配置，通配符不豁免同列表中其他条目的校验。以下情形抛出 `std::invalid_argument`：未显式配置任何有效源规则且 `!allow_any_origin_`；开启凭据时允许任意来源（包括 `allowed_origins_` 中的 `"*"`）；精确 Origin 不是 WHATWG 序列化源或 `"null"`；尾缀模式为空、方案不是 `http` / `https`、主机不是合法域名（IP 字面量、空端口、首尾为 `.` 均拒绝）；方法不是合法 token；首部名或公开首部名不是合法字段名；`max_age_` 为负。
+双参数构造要求非空 `allow_origin`，拒绝与 `allow_any_origin_` 或 `"*"` 联用。允许仅用回调授权，也可与精确源或尾缀取交集：仅在输入为合法序列化源或 `"null"` 且通过已配置的静态限制时，同步调用回调，返回 `true` 才授权。回调只借用本次输入，异常原样传播；跨线程共享策略时回调也必须支持并发调用。静态与动态策略都不会为缺少 `Origin` 的请求授权。
+
+构造时校验全部配置，通配符不豁免同列表中其他条目的校验。以下情形抛出 `std::invalid_argument`：没有任何有效源规则；动态回调为空或与通配源联用；开启凭据时允许任意来源（包括 `allowed_origins_` 中的 `"*"`）；精确 Origin 不是 WHATWG 序列化源或 `"null"`；尾缀模式为空、方案不是 `http` / `https`、主机不是合法域名（IP 字面量、空端口、首尾为 `.` 均拒绝）；方法不是合法 token；首部名或公开首部名不是合法字段名；`max_age_` 为负。
 
 | 成员 | 语义 |
 | --- | --- |
 | `allow_any_origin()` / `allow_credentials()` / `reflect_request_headers()` | 归一化后的有效设置（含上节默认推导） |
-| `allows_origin(origin)` | `origin` 必须是合法 WHATWG 序列化源或字面 `"null"`；当 `origin == "null"` 时，在精确列表包含 `"null"` **或 `allow_any_origin()` 为 `true`** 时均为真（仅在通配尾缀或未含 `"null"` 的精确列表下为假）；对普通序列化源，`allow_any_origin()` 为真时为真，否则先按方案与 authority ASCII 大小写不敏感匹配精确源列表，再按尾缀规则依次检查方案、端口、主机（非子域模式允许主机相等，子域模式要求标签边界上的 DNS 子域）；IP 字面量 Origin 不匹配尾缀规则 |
-| `allows_method(method)` | 合法方法 token，且允许任意方法或在列表中（区分大小写，RFC 9110 §9.1） |
-| `allows_request_header(name)` | 合法字段名，且反射模式或在列表中（大小写不敏感） |
+| `allows_origin(origin)` | 先检查序列化源语法及静态限制，再检查动态回调（如有）。静态规则中精确源、尾缀、通配源任一匹配即可；精确源按序列化文本匹配；尾缀检查方案、端口、主机和标签边界，不匹配 IP 或 `"null"`。没有静态限制时由回调决定是否接受合法序列化源或 `"null"` |
+| `allows_method(method)` | 合法且不为 `*` 的方法 token，且允许任意方法或在列表中（区分大小写，RFC 9110 §9.1） |
+| `allows_request_header(name)` | 合法且不为 `*` 的字段名，且反射模式或在列表中（大小写不敏感） |
 | `evaluate_preflight(input, max_requested_headers = max_http_header_fields)` | `method_` 必须精确为 `"OPTIONS"`、`origin_` 非空且被允许、`access_control_request_method_`（去除 OWS 后）非空且被允许；`access_control_request_headers_` 非空时每个名称都须被允许、列表语法完整合法（固定授权模式也一样）且元素总数不超过 `max_requested_headers`（默认 `max_http_header_fields` = 256；传 `0` **不抛异常**，而是按值拒绝任何携带 `Access-Control-Request-Headers` 元素的预检请求，未携带该请求头时仍可放行）。接受时按序生成：`Access-Control-Allow-Origin`（任意 Origin 为 `*`，否则回显 Origin）、`Access-Control-Allow-Credentials: true`（启用凭据时）、`Access-Control-Allow-Methods`（配置列表，未配置时为请求的方法）、`Access-Control-Allow-Headers`（反射模式为请求列表合并成的单一字段，否则为配置列表；为空时省略）、`Access-Control-Max-Age`（配置时）、预检 `Vary`。拒绝时返回默认结果（`accepted() == false`） |
-| `evaluate_preflight(method, headers, max_requested_headers = max_http_header_fields)` / `evaluate_preflight(request, max_requested_headers = max_http_header_fields)` | 要求唯一的 `Origin` 与 `Access-Control-Request-Method`；逐行单遍扫描 `Access-Control-Request-Headers`，不先拼接输入。所有行共享 `max_requested_headers` 名称数量上限（默认 `256`，含重复名称与空项；传 `0` 行为同上），拒绝 `*`、空行与非法列表；仅反射输出时构造合并文本。输入结构体重载复用同一主链。 |
+| `evaluate_preflight(method, headers, max_requested_headers = max_http_header_fields)` / `evaluate_preflight(request, max_requested_headers = max_http_header_fields)` | 要求唯一的 `Origin` 与 `Access-Control-Request-Method`；传入完整请求时还拒绝 `OPTIONS *`。逐行单遍扫描 `Access-Control-Request-Headers`，不先拼接输入。所有行共享 `max_requested_headers` 名称数量上限（默认 `256`，含重复名称与空项；传 `0` 行为同上），拒绝 `*`、空行与非法列表；仅反射输出时构造合并文本。输入结构体重载复用同一主链。 |
 | `rewrite_response_headers(origin, headers)` | 用于转发/代理的实际响应：在一个原子首部事务中删除全部受控 `Access-Control-*` 首部并合并 `Vary: Origin`。`origin` 非空且被允许时写入 `Access-Control-Allow-Origin`、按需 `Access-Control-Allow-Credentials` 与 `Access-Control-Expose-Headers`。允许 `origin` 借用待编辑的首部。返回是否授权。所有 `editable_http_headers` 目标均保证全部成功或保持原样 |
-| `apply_response_headers(request, response)` | 服务端响应（含 `OPTIONS` 预检）：先合并 `Vary`（`OPTIONS` 使用预检维度；其他方法合并 `Origin`，通配策略也不例外）。随后在以下情形返回 `false` 且不添加授权首部：`Origin` 重复或存在但不被允许；`OPTIONS` 的 `Access-Control-Request-Method` 重复或不被允许；`OPTIONS` 的 `Access-Control-Request-Headers` 违反列表语法、含不被允许的名称或元素总数超出固定上限 `max_http_header_fields`（`256`）。否则只补齐响应尚未设置的首部，不覆盖处理器已设置的值：`Access-Control-Allow-Origin`（任意 Origin 为 `*`；否则回显 `Origin`；没有 `Origin` 而配置恰为单个精确源且无尾缀时写该源）、`Access-Control-Allow-Credentials`；预检（`OPTIONS` 且同时携带 `Origin` 与 `Access-Control-Request-Method`）再补 `Access-Control-Allow-Methods`（配置列表；未固定时把响应已有的非空 `Allow` 提升为该字段；否则为请求的方法）、`Access-Control-Allow-Headers`（固定列表或合并后的反射列表）、`Access-Control-Max-Age`；非预检补 `Access-Control-Expose-Headers`。返回 `true` |
 
 - **预检缓存维度**：`Origin`、`Access-Control-Request-Method`、`Access-Control-Request-Headers` 均计入 `Vary`；请求字段即使不反射，也会影响是否授权。
 
-`evaluate_preflight`、`rewrite_response_headers`、`apply_response_headers` 可能抛出 `std::bad_alloc`。
+`evaluate_preflight`、`rewrite_response_headers` 和下述 `apply` 可能抛出 `std::bad_alloc`。
+
+##### `class http_cors_response_plan`：先判定源，再接管服务端响应头
+
+```cpp
+explicit http_cors_response_plan(const http_request& request) noexcept;
+http_cors_response_plan(const http_request& request, const http_cors_policy& policy);
+[[nodiscard]] bool apply(http_response& response) const;
+```
+
+计划借用请求与策略，两者在计划使用期间须存活且保持不变，拒绝右值。双参数构造只对唯一有效的 `Origin` 求值一次；单参数构造表示拒绝授权。`apply` 每次都移除已有的六个受控字段并合并 `Vary`，再按策略写入获准的字段，返回是否授权。响应被替换时可再次应用，不会重复调用源回调。
+
+- 实际请求（包括返回 405 等错误的请求）：授权时写入 `Access-Control-Allow-Origin`，按配置添加 `Access-Control-Allow-Credentials` 与 `Access-Control-Expose-Headers`。`Allow` 不会被提升为跨源授权。
+- `OPTIONS` 总是合并三个预检 `Vary` 维度并校验请求首部列表（上限 `max_http_header_fields`，即 256）；携带 `Access-Control-Request-Method` 时按预检处理。该字段必须唯一且方法获准，响应必须为 2xx、目标不是 `*`、响应的首个 `Allow`（如有）须列出该方法。只向 `Access-Control-Allow-Methods` 写入本次请求的方法，按策略生成 `Access-Control-Allow-Headers` 和 `Access-Control-Max-Age`，不写 `Access-Control-Expose-Headers`。路由层若已知资源或方法不存在，应使用拒绝计划，不应凭自定义成功响应授权。
 
 #### 9.6.4 自由函数
 

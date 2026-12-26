@@ -258,10 +258,11 @@ public:
     }
     std::string_view path() const&& = delete;
 
-    [[nodiscard]] std::string_view query_string() const& noexcept RUVIA_LIFETIMEBOUND {
+    // Bytes after the first '?', borrowing the target without decoding '%' or '+'.
+    [[nodiscard]] std::string_view raw_query() const& noexcept RUVIA_LIFETIMEBOUND {
         return query_string_;
     }
-    std::string_view query_string() const&& = delete;
+    std::string_view raw_query() const&& = delete;
 
     [[nodiscard]] http_protocol_version protocol_version() const noexcept {
         return protocol_version_;

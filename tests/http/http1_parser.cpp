@@ -262,7 +262,7 @@ TEST(Ruvia, http1_parse_request_line_versions_methods_and_targets) {
     const auto origin = parse_http1_request_message("GET /path?q=1 HTTP/1.1\r\nHost: example.com\r\n\r\n");
     ASSERT_TRUE(origin.complete());
     const auto& req = origin.state_.request();
-    EXPECT_TRUE(req.method() == "GET" && req.known_method() == http_known_method::get && req.path() == "/path" && req.query_string() == "q=1");
+    EXPECT_TRUE(req.method() == "GET" && req.known_method() == http_known_method::get && req.path() == "/path" && req.raw_query() == "q=1");
     EXPECT_TRUE(req.scheme().empty() && req.authority().empty() && req.target_form() == http_request_target_form::origin);
     EXPECT_TRUE(req.header("host") == "example.com" && req.protocol_version() == http_protocol_version::http11);
 
@@ -450,7 +450,7 @@ TEST(Ruvia, http1_parse_absolute_uri_and_authority_normalization) {
     for (const auto& [wire, path, query, host] : {std::tuple<std::string_view, std::string_view, std::string_view, std::string_view>{"GET HTTPS://a.example/p HTTP/1.1\r\nHost: x\r\n\r\n", "/p", "", "a.example"}, {"OPTIONS http://api.example HTTP/1.1\r\nHost: stale.example\r\n\r\n", "*", "", "api.example"}, {"OPTIONS http://api.example?debug=true HTTP/1.1\r\nHost: stale.example\r\n\r\n", "/", "debug=true", "api.example"}}) {
         const auto parsed = parse_http1_request_message(wire);
         ASSERT_TRUE(parsed.complete()) << wire;
-        EXPECT_TRUE(parsed.state_.request().path() == path && parsed.state_.request().query_string() == query && parsed.state_.request().header("Host") == host);
+        EXPECT_TRUE(parsed.state_.request().path() == path && parsed.state_.request().raw_query() == query && parsed.state_.request().header("Host") == host);
     }
     for (const std::string_view wire : {"GET http://EXAMPLE.com:/path HTTP/1.1\r\nHost: example.com\r\n\r\n", "GET http://exa%6Dple.com/path HTTP/1.1\r\nHost: example.com:\r\n\r\n", "GET http://[v1.future]/path HTTP/1.1\r\nHost: [V1.FUTURE]:\r\n\r\n"}) {
         EXPECT_TRUE(parse_http1_request_message(wire).complete()) << wire;
@@ -555,7 +555,7 @@ TEST(Ruvia, http1_parse_many_headers_and_relocated_prefix) {
         ASSERT_TRUE(msg.head_ready() && !msg.head_error_ && !msg.need_head() && msg.head_bytes_ == head.size());
         const auto& req = msg.state_.request();
         EXPECT_TRUE(req.known_method() == http_known_method::post && req.protocol_version() == http_protocol_version::http11 && req.target_form() == http_request_target_form::absolute);
-        EXPECT_TRUE(req.target() == "http://target.example:8080/first?part=one" && req.scheme() == "http" && req.authority() == "target.example:8080" && req.path() == "/first" && req.query_string() == "part=one");
+        EXPECT_TRUE(req.target() == "http://target.example:8080/first?part=one" && req.scheme() == "http" && req.authority() == "target.example:8080" && req.path() == "/first" && req.raw_query() == "part=one");
         EXPECT_TRUE(req.header("Host") == "target.example:8080" && req.header("X-Repeat") == "value-0");
         ASSERT_EQ(req.headers().size(), repeat_count + 2);
         for (std::size_t i = 0; i < req.headers().size(); ++i) {
@@ -777,11 +777,11 @@ TEST(Ruvia, http1_request_parser_honors_proxy_preserve_utf8_target_policy) {
 
     http1_server_request_parser proxy_parser({.request_target_policy_ = proxy_policy});
     ASSERT_TRUE(proxy_parser.parse(origin_wire).holds<ruvia::decode_complete>());
-    EXPECT_TRUE(proxy_parser.request().path() == "/\xE6\x96\x87\xE6\xA1\xA3/[v1]" && proxy_parser.request().query_string() == "k=\xE5\x80\xBC|2");
+    EXPECT_TRUE(proxy_parser.request().path() == "/\xE6\x96\x87\xE6\xA1\xA3/[v1]" && proxy_parser.request().raw_query() == "k=\xE5\x80\xBC|2");
 
     proxy_parser.reset();
     ASSERT_TRUE(proxy_parser.parse(absolute_wire).holds<ruvia::decode_complete>());
-    EXPECT_TRUE(proxy_parser.request().target_form() == http_request_target_form::absolute && proxy_parser.request().path() == "/\xE6\x96\x87\xE6\xA1\xA3/[v1]" && proxy_parser.request().query_string() == "k=\xE5\x80\xBC|2");
+    EXPECT_TRUE(proxy_parser.request().target_form() == http_request_target_form::absolute && proxy_parser.request().path() == "/\xE6\x96\x87\xE6\xA1\xA3/[v1]" && proxy_parser.request().raw_query() == "k=\xE5\x80\xBC|2");
 
     for (const std::string_view bad_target : {"/a\\b", "/a#frag", "/%ZZ", "/%00", "/\x80", "/\xE2\x82"}) {
         proxy_parser.reset();
@@ -790,5 +790,5 @@ TEST(Ruvia, http1_request_parser_honors_proxy_preserve_utf8_target_policy) {
     }
 
     const auto built = ruvia::make_http_request({.method_ = "GET", .target_ = utf8_target, .request_target_policy_ = proxy_policy}).value();
-    EXPECT_TRUE(built.path() == "/\xE6\x96\x87\xE6\xA1\xA3/[v1]" && built.query_string() == "k=\xE5\x80\xBC|2");
+    EXPECT_TRUE(built.path() == "/\xE6\x96\x87\xE6\xA1\xA3/[v1]" && built.raw_query() == "k=\xE5\x80\xBC|2");
 }

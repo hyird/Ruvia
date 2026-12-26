@@ -84,7 +84,7 @@ target_link_libraries(my_service PRIVATE ruvia::web)
 | `"ruvia/connection_info.h"` | [7.2](#api-connection-info-h) | — | 请求级连接元数据 `connection_info`（端点快照、可信代理 `client()` / `scheme()` 与本跳传输事实） |
 | `"ruvia/http_error.h"` | [7.3](#api-http-error-h) | — | 应用错误视图与值（`http_error_view` / `http_error_value`、`request_param_error`、`request_bind_error`）与错误处理器 |
 | `"ruvia/middleware.h"` | [8.1](#api-middleware-h) | — | 中间件与 `next` |
-| `"ruvia/security_middleware.h"` | [8.2](#api-security-middleware-h) | — | 安全响应头与 CSRF |
+| `"ruvia/security_middleware.h"` | [8.2](#api-security-middleware-h) | — | 安全响应头、CSRF 与 CORS |
 | `"ruvia/rate_limiting.h"` | [8.3](#api-rate-limiting-h) | — | 限流 |
 | `"ruvia/session.h"` | [8.4](#api-session-h) | — | 零 Redis 依赖的服务端会话中间件（`request_session`）、抽象 `session_store`、`run_session` 与 `session_cookie_policy` |
 | `"ruvia/request_stream.h"` | [9.1](#api-request-stream-h) | — | 请求流分发 |
@@ -110,7 +110,7 @@ target_link_libraries(my_service PRIVATE ruvia::web)
 | `"ruvia/model_json.h"` | [12.7](#api-model-json-h) | — | `tagged_variant` 与声明式模型 JSON 编解码（`to_json`、`append_json`、`parse_json`、`from_json` 及 `json_value`/`json_object::get<T>`） |
 | `"ruvia/model_form.h"` | [12.8](#api-model-form-h) | — | 声明式模型 URL 表单解析（`parse_form`） |
 | `"ruvia/validation_issue.h"` | [12.9](#api-validation-issue-h) | — | 纯值领域校验诊断与模型解析配额/概念叶子头（`validation_issue`、`model_parse_options` / `model_parse_error`、`json_serializable` / `json_parsable`） |
-| `"ruvia/model_binding.h"` | [12.10](#api-model-binding-h) | — | 请求来源绑定、校验中间件与 `context::read_json` / `read_form` / `read_json_if` / `read_form_if` 定义 |
+| `"ruvia/model_binding.h"` | [12.10](#api-model-binding-h) | — | 请求来源绑定、校验中间件与 `context::read_json` / `read_form` / `read_body_model` / `read_input` 及条件读取定义 |
 | `"ruvia/json_builder.h"` | [12.11](#api-json-builder-h) | — | 可变 JSON 构建器 `mutable_json` 与合并补丁 `json_merge_patch` |
 | `"ruvia/jwt.h"` | [13.1](#api-jwt-h) | — | 轻量 HMAC 与非对称（RS256/ES256/EdDSA）JWT 签发与多密钥 `kid` 验证（零模型 schema 依赖） |
 | `"ruvia/jwt_model.h"` | [13.2](#api-jwt-model-h) | — | 面向 `RUVIA_MODEL` 的声明载荷签发与验证（`jwt_claims_value`、`sign_jwt_claims`、`verify_jwt_claims`） |
@@ -704,7 +704,7 @@ ruvia::app()
 ```
 
 - **压缩**：`compression_` 只编码文本类媒体类型（`text/*`、JSON、XML 及 `+json`/`+xml` 后缀、JavaScript、WebAssembly、SVG、图标、未压缩字体）；缺失或其他 `Content-Type`、类型名含 zip 容器的保持 identity。文件响应（`context::file`、`context::static_file`）请求时从不编码，GET 与 HEAD 描述同一表示；静态文件使用文档根自己的预压缩阈值并优先已有的预压缩旁路文件。声明了 `Content-Length` 的流式响应遵循与缓冲体相同的 `min_bytes_`/`max_bytes_` 规则。
-- **CORS**：`cors_` 作用于宿主准备的每个 HTTP 响应（路由、`router::dispatch()`、`request_stream` 回调），并跟随路由引擎的 `OPTIONS` 预检答复；字段契约见 [`"ruvia/http_cors.h"`](ruvia-http.md#api-http-cors-h)。
+- **CORS**：`cors_` 为宿主的静态策略，覆盖宿主准备的 HTTP 响应，包括路由前的错误、`request_stream` 回调、`router::dispatch()`、流式响应头和 `c.dispatch()` 子请求。它与 [`cors_middleware`](#web-cors-middleware) 使用相同的授权和预检规则，都会接管处理器写入的授权头。需要逐请求动态判断源时改用中间件；不要同时配置两者。字段契约见 [`"ruvia/http_cors.h"`](ruvia-http.md#api-http-cors-h)。
 - **共享端口**：`mixed_http_service::http_port_` 与 `https_.port_` 同号时共享一个物理 TCP 监听：首字节 `0x16` 选 TLS，其余选明文（连接分发亦然）；探测共用 TLS 握手期限，TLS 失败不回退明文。开启 `auto_https_redirect_` 时只有明文连接重定向。
 - **HTTP/3**：需要 `RUVIA_ENABLE_HTTP3` 构建；UDP 端口可与 HTTPS 端口同号（UDP 与 TCP 端口独立）。HTTPS 监听的每个 HTTP/1.1、HTTP/2 响应自动带 `Alt-Svc: h3=":<port>"; ma=<alt_svc_max_age_>`，除非应用自设 `Alt-Svc`。
 - **PROXY 协议**：明文 HTTP 或原始连接设置 `proxy_protocol_ = true`，HTTPS 或混合 HTTP 设置 `transport_ = ruvia::proxy_protocol{}`，要求每条 TCP 连接以 HAProxy PROXY v1/v2 头开始，缺失或非法头在 TLS/HTTP 前关闭连接，仅在只有可信前置代理可达该端口时启用。
@@ -1650,7 +1650,8 @@ public:
 - **访问控制**：`RUVIA_CONTROLLER_GROUP` 与 `RUVIA_ROUTES_BEGIN` 都以 `private:` 开头，其后的成员默认私有；需要公开成员时在宏之后重新写 `public:`。处理器可为私有、可为 `const` 成员函数。
 - **宏位置**：`RUVIA_CONTROLLER_GROUP` 写在类体内（惯例在 `RUVIA_ROUTES_BEGIN` 之前，每类至多一次）；`RUVIA_ROUTES_BEGIN(本类名)` 与 `RUVIA_ROUTES_END` 成对出现，二者之间只写路由宏与组宏，每类一对。
 - **分号与局部作用域**：方法宏（`RUVIA_GET` 等）与 `RUVIA_GET_WS` / `RUVIA_CONNECT` / `RUVIA_CONNECT_PROTOCOL` 展开为表达式，需要结尾 `;`；`RUVIA_ALL`、`RUVIA_ON` 展开为语句块，`RUVIA_GROUP_BEGIN` / `RUVIA_GROUP_END` 打开/关闭无捕获 lambda 语句块（末尾自带 `});`），不需要 `;`。注意：`RUVIA_GROUP_BEGIN` 内部位于无捕获 lambda `[](...)` 的局部类成员函数中，不能直接引用在 `RUVIA_ROUTES_BEGIN` 函数体内声明的非 `constexpr` 自动局部变量。
-- **路由修饰类型**：每个路由宏末尾的 `...` 是 [`route_modifier`](#api-middleware-h) 类型列表：中间件类型（按默认构造创建，不能带构造参数）或路由策略（[`body_limit<N>`](#api-middleware-h)）；限流用模板参数配置的 [`rate_limit<N, Ms>`](#api-rate-limiting-h)；模型校验用 [`json_body<T>`](#api-model-binding-h) 等。模板实参中的逗号无需额外括号，宏会原样拼回。
+- **路由修饰类型**：每个路由宏末尾的 `...` 是 [`route_modifier`](#api-middleware-h) 类型列表：中间件类型（按默认构造创建，不能带构造参数）或路由策略（`body_limit<N>`、`where<"name", predicate>`）；限流用模板参数配置的 [`rate_limit<N, Ms>`](#api-rate-limiting-h)；模型校验用 [`json_body<T>`](#api-model-binding-h) 等。模板实参中的逗号无需额外括号，宏会原样拼回。
+- **匹配阶段约束**：例如 `RUVIA_GROUP_BEGIN("/api/v1/:admin", ruvia::where<"admin", is_admin_path>)`，其中 `is_admin_path` 是接收 `std::string_view`、返回 `bool` 的同步函数。返回 `false` 等价于该候选路由不存在，先于中间件、正文上限及升级端点选择；`HEAD` 回退、`405` 和自动 `OPTIONS` 也只考虑匹配的路由。
 - **中间件顺序**：宿主 `use<T>()` / 命中的 `use_at<T>()` → 控制器组（`RUVIA_CONTROLLER_GROUP`）→ 外层到内层 `RUVIA_GROUP_BEGIN` → 路由自身列表 → 处理器。
 - **前缀寿命**：`RUVIA_CONTROLLER_GROUP` / `RUVIA_GROUP_BEGIN` 的前缀必须可构造 [`borrowed_text`](ruvia-http.md#api-borrowed-text-h)（字符串字面量或长寿命字符串），临时 `std::string` 编译期拒绝（“prefixes must outlive route registration”）。
 - **扩展方法**：`RUVIA_METHOD` 按精确线上 token 路由（区分大小写，须为合法 method token 且不能是 `http_known_method` 已分类的方法），路径必须是静态路径；405 与 `OPTIONS` 的 `Allow` 列出该路径的扩展方法。
@@ -1766,6 +1767,7 @@ ruvia::http_server server(loop,
 - **路由分组与值传递修饰符**：`router::group(prefix, ...)` 与 `route_group::group(prefix, ...)` 支持返回保留组级模型类型列表的可链式嵌套 `route_group<GroupModels...>` 句柄（使组内路由拥有与 `RUVIA_GROUP_BEGIN` 一致的编译期模型签名校验，全部链式方法均标 `& RUVIA_LIFETIMEBOUND`）或接收 `[](auto& group) {}` 回调作用域，自动规范化路径拼接并继承组级中间件；所有路由注册与分组入口既支持模板实参修饰符（如 `add<body_limit<4096>>(...)`），也支持在 handler 前直接按值传入有状态修饰符（如 `get("/login", rate_limit({.rps_ = 5}), handler)`）。所有按值传递的中间件（宿主级、组级与单路由级）统一要求 `std::copy_constructible`，支持多 Worker 安全克隆且杜绝移后空壳，并在 `freeze()` 失败时完整回滚保留。
 - **注册与封存**：路由注册、创建分组和 `route_group::use` 仅限所属 Worker 在配置可编辑时执行，否则抛 `std::logic_error`。注册先保存路由文本和升级配置，再接管修饰符和处理器；接管期间重入同一 `router` 修改配置或调用 `freeze()` 也抛 `std::logic_error`。`freeze()` 成功后，已取得的组句柄也不能再修改配置。
 - **分组回调**：由调用方持有，`group()` 在组构造完成后于所属 Worker 同步调用一次，允许在回调中注册子路由和嵌套分组，不留存回调；空回调抛 `std::invalid_argument`。
+- **运行时路径**：`routes.get("/:page", ruvia::where("page", matches_page), handler)` 与 `routes.group("/:admin", ruvia::where("admin", matches_admin))` 可用捕获配置的闭包。每次匹配读取当前配置，修改配置不必重建路由。谓词被路由计划持有，须支持跨 Worker 并发只读调用，引用捕获必须覆盖分发寿命；不要在谓词中阻塞或保留传入的视图。
 - **升级路由**：WebSocket/隧道路由的中间件链终端经 `request_stream::accept_websocket()` / `accept_tunnel()` 握手（CONNECT 回 `200`，HTTP/1.1 Upgrade 回 `101`），再以已协商上下文与会话对象运行处理器；握手被拒绝或请求未提供升级时回答 `400`，不运行处理器。见 [`request_stream.h`](#api-request-stream-h)。
 - **借入客户端与状态**：`bind_*` 把调用方拥有的客户端/状态借给本 router 分发的请求，使 `ruvia::redis(c, alias)`、`ruvia::db(c, alias)`、`c.http_client(alias)`、`c.worker_state<T>()` 以及 [`session_middleware`](#api-session-h)（经 `ruvia::session(c)`）等基于它们的中间件在独立 `http_server` 下可用。同类客户端按别名、状态按类型优先选用 router 的显式绑定；未命中时回退到宿主注册。客户端覆盖只针对支持查找这些借入实例的能力，不替换任意扩展注册表。
 - **借入约束**：客户端必须运行在本 router 的 worker 上（否则 `std::invalid_argument`）；同类别别名唯一，`"default"` 为无别名查找所指；客户端与状态须覆盖全部分发——在服务本 router 的宿主 shutdown 完成后才关闭或销毁。
@@ -1805,9 +1807,11 @@ ruvia::http_server server(loop,
 | --- | --- |
 | `router_handler` | 拥有型缓冲响应回调 `move_only_function<task<http_response>(buffered_context&)>` |
 | `router_stream_handler` | 拥有型流式响应回调 `move_only_function<task<void>(stream_context&)>` |
-| `valid_http_handler_return<T>` | 编译期检查 HTTP 处理器的返回类型：`void`、`http_response`、可序列化的 JSON 模型，或这三类结果的 `task` |
+| `valid_http_handler_return<T>` | 编译期检查 HTTP 处理器的返回类型：`void`、`http_response`、可由框架在处理器返回后编码的 JSON 值，或这三类结果的 `task`。禁止直接返回声明了外部借用字段的模型或容器（包括嵌套视图） |
 
 调用方可只包含此头来持有处理器或约束其返回类型，无需创建宿主。控制器与显式路由器按外层组到内层组再到路由的顺序合并模型校验器；处理器可按此顺序接收全部模型的 `const&`，也可只执行校验而不接收模型。模型引用只在相应中间件的下游调用期间有效。
+
+**响应寿命**：`return c.json(view);` 会在局部所有者销毁前同步完成编码，返回的响应独立拥有正文。`return model;` / `co_return model;` 则由框架稍后编码，返回值必须持有其数据。`model_string_view`、`std::span<const T>` 和外部实体视图可用前一种写法；需要延后编码时，移动数据到拥有型字段，或使用[持有数据的实体投影](ruvia-db.md#api-entity-interop-h)。动态 JSON 的借用状态由运行期决定，静态检查无法发现；隐式返回前须确保它已拥有原文。
 
 ---
 
@@ -1833,7 +1837,7 @@ ruvia::http_server server(loop,
 - **router 内**：在 [`router::dispatch`](#api-router-h) 中，worker 资源优先使用该 router 对应的状态类型或客户端别名绑定，未命中时回退到宿主；执行器与客户端绑定本请求的操作寿命与 `stop_token()`。
 - **不可复制/移动**：上述上下文均由框架构造并按引用借用，不能复制、移动或在请求结束后使用。
 - **借用**：`request()`、`state()`、`connection()`、`worker()` 等返回值借用 context，`const&&` 重载 `= delete` 以拒绝从临时对象取借用视图。
-- **按需包含能力头**：`"ruvia/context.h"` 仅引入轻量 `validation_issue.h`，不传递包含 `<filesystem>`、`<charconv>`、`<system_error>`、`decimal_text.h`、`http_request.h`、`http_request_head_view.h`、`connection_info.h` 或模型 schema 模板；调用 `c.read_json<T>()` / `read_form<T>()` / `read_json_if<T>()` / `read_form_if<T>()` 须按需包含 [`"ruvia/model_binding.h"`](#api-model-binding-h)，调用 `c.json(value)` 须使目标类型满足 `json_serializable`（`json_model_codec<T>` 或 `to_json(value)` 可见，按需包含 [`"ruvia/model_json.h"`](#api-model-json-h) 或 [`"ruvia/json_value.h"`](#api-json-value-h)）。经 context 访问的其他能力按需包含其定义头：[`"ruvia/connection_info.h"`](#api-connection-info-h)（访问 `c.connection()` 成员）、[`"ruvia/http_request_head_view.h"`](ruvia-http.md#api-http-request-head-view-h)（调用 `c.push(...)`）、`"ruvia/http_client.h"`、`"ruvia/websocket.h"`、`"ruvia/http_tunnel.h"`、`"ruvia/streaming.h"`、`"ruvia/session.h"`（`ruvia::session(c)` / `ruvia::try_session(c)`）。
+- **按需包含能力头**：`"ruvia/context.h"` 仅引入轻量 `validation_issue.h`，不传递包含 `<filesystem>`、`<charconv>`、`<system_error>`、`decimal_text.h`、`http_request.h`、`http_request_head_view.h`、`connection_info.h` 或模型 schema 模板；调用 `c.read_json<T>()` / `read_form<T>()` / `read_body_model<T>()` / `read_input<T>()` 及条件读取方法须按需包含 [`"ruvia/model_binding.h"`](#api-model-binding-h)，调用 `c.json(value)` 须使目标类型满足 `json_serializable`（`json_model_codec<T>` 或 `to_json(value)` 可见，按需包含 [`"ruvia/model_json.h"`](#api-model-json-h) 或 [`"ruvia/json_value.h"`](#api-json-value-h)）。经 context 访问的其他能力按需包含其定义头：[`"ruvia/connection_info.h"`](#api-connection-info-h)（访问 `c.connection()` 成员）、[`"ruvia/http_request_head_view.h"`](ruvia-http.md#api-http-request-head-view-h)（调用 `c.push(...)`）、`"ruvia/http_client.h"`、`"ruvia/websocket.h"`、`"ruvia/http_tunnel.h"`、`"ruvia/streaming.h"`、`"ruvia/session.h"`（`ruvia::session(c)` / `ruvia::try_session(c)`）。
 
 #### 7.1.2 使用指引
 
@@ -1857,7 +1861,7 @@ ruvia::task<ruvia::http_response> show(ruvia::buffered_context& c) {
 
 - **类型化参数**：`param<T>` / `query<T>` 支持标准整数（`request_integer` / `standard_integer`）、`bool` 与浮点（`std::floating_point`），返回 `tl::expected<std::optional<T>, request_param_error>`；缺失为含 `std::nullopt` 的成功值，存在但非法或越界返回 `request_param_error`（可隐式转为 `http_error_view` 传入 `c.error_response(...)` / `c.respond_error(...)`，状态 `400`）。
 - **重复字段**：`header()` / `query()` / `cookie()` 取首个出现；会话 ID、CSRF 令牌等安全单值字段用 `unique_cookie()` / `unique_header()` / `unique_query()`，重复时返回 `repeated` 而不选取任何一个（[`http_unique_field_lookup`](ruvia-http.md#api-http-header-h)）。
-- **读写分离与逐次正文操作**：`c.request()` 为纯粹只读头与元数据视图；所有会推进流、触发解压与缓存的请求体读取方法均位于可变 `context&` 上（`read_body_text_view()`、`read_body_bytes_view()`、`read_body()`、`discard_body()`、`read_json()`、`read_form()`、`read_json_if()`、`read_form_if()`、`read_multipart()`）。`operation` 约束读取、内容解码或丢弃；即使正文已缓存，也在返回前检查截止期。绑定入口通过 `tl::expected<..., request_bind_error>` 报告媒体类型、编码、大小与校验失败而不抛出数据异常。超时或停止抛 `std::system_error`（`timed_out` / `operation_canceled`），保留已收字节供重试。非正相对超时或 `0` 解析配额抛 `std::invalid_argument`；服务器正文超时独立生效。
+- **读写分离与逐次正文操作**：`c.request()` 为纯粹只读头与元数据视图；所有会推进流、触发解压与缓存的请求体读取方法均位于可变 `context&` 上（`read_body_text_view()`、`read_body_bytes_view()`、`read_body()`、`discard_body()`、`read_json()`、`read_form()`、`read_body_model()`、`read_input()`、条件读取方法及 `read_multipart()`）。`operation` 约束读取、内容解码或丢弃；即使正文已缓存，也在返回前检查截止期。绑定入口通过 `tl::expected<..., request_bind_error>` 报告媒体类型、编码、大小与校验失败而不抛出数据异常。超时或停止抛 `std::system_error`（`timed_out` / `operation_canceled`），保留已收字节供重试。非正相对超时或 `0` 解析配额抛 `std::invalid_argument`；服务器正文超时独立生效。
 - **缓冲正文互斥**：加载或解码期间，只允许一个操作消费缓冲正文；重叠调用抛 `std::logic_error`。首个操作结束后可重试，后续读取复用已解码的字节。
 - **流式正文**：在未触发缓冲读取前，任意方法路由都可直接通过 `c.body_stream()` / `c.multipart_stream()`（[`streaming.h`](#api-streaming-h)）按块拉取请求体。
 
@@ -1992,7 +1996,7 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `parse_` | `model_parse_options` | `{}` | 模型/JSON/表单解析配额与 `reject_unknown_fields_`（[`"ruvia/validation_issue.h"`](#api-validation-issue-h)） |
+| `parse_` | `model_parse_options` | `{}` | 与声明式绑定相同的解析配额、未知字段、重复键、标量转换和方括号选项（[`"ruvia/validation_issue.h"`](#api-validation-issue-h)） |
 | `validation_error_status_` | `http_status_code` | `http_status::bad_request` | 字段校验失败时的响应状态码（须为 4xx/5xx，否则抛 `std::invalid_argument`） |
 
 <a id="api-context-response-h"></a>
@@ -2077,6 +2081,7 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 | `std::string_view scheme() const noexcept` | 请求 scheme |
 | `std::string_view authority() const noexcept` | 请求 authority |
 | `std::string_view target() const noexcept` | 原始请求目标 |
+| `std::string_view raw_query() const noexcept` | 零拷贝借用请求目标中第一个 `?` 之后的原文（不含分隔符），不解码 `%xx` 或 `+`。无查询或空查询返回空视图。例：`/items?q=a+b%26c` 的 `c.request().raw_query()` 是 `"q=a+b%26c"`，而 `c.request().query("q")` 是 `"a b&c"` |
 | `http_protocol_version protocol_version() const noexcept` | 协议版本 |
 | `http_request_target_form target_form() const noexcept` | 目标形式（[`http_message.h`](ruvia-http.md#api-http-message-h)） |
 | `std::string_view route_path() const noexcept` | 命中的注册路由模式 |
@@ -2224,12 +2229,13 @@ ruvia::task<void> bundle(ruvia::stream_context& stream, ruvia::shared_bytes titl
 | `task<std::string> read_body(operation_options operation = {}) &` | 返回解码后正文的拥有型拷贝并保留内部缓存，契约同 `read_body_text_view()` |
 | `task<void> discard_body(operation_options operation = {}) &` | **异常通道**：冷任务启动后丢弃剩余正文。缓冲成功后丢弃不清除缓存；重复丢弃也是空操作。实际丢弃后启动读取、与其他正文操作并发启动、或前次非中断消费失败后启动丢弃时抛 `std::logic_error` |
 | `task<bool> discard_body_or_close(operation_options operation = {.timeout_ = timeout_duration(std::chrono::milliseconds(500))}) &` | 提前拒绝请求时有界丢弃剩余正文。到达 EOF 返回 `true`；取消、超时、超限或解码失败返回 `false`，HTTP/1 响应后关闭连接，即使取消前已预读所有正文也不再复用 |
-| `template <json_parsable t_type> task<tl::expected<t_type, request_bind_error>> read_json(operation_options = {}, request_model_parse_options = {}) &` | **值错误通道**（须包含 [`"ruvia/model_binding.h"`](#api-model-binding-h)，要求满足 `model_input_field<t_type>`）：本地 `options.parse_` 含 `0` 配额或 `options.validation_error_status_` 非 4xx/5xx **同步抛 `std::invalid_argument`**。任务启动后，若需读取正文，则共享 `read_body_text_view()` 的剩余正文、缓存和单车道；并发重入、已丢弃或前次非中断消费失败抛 `std::logic_error`，超时/取消抛 `std::system_error`。`Content-Type` 不符（`415`）、`Content-Encoding` 非法/不支持（`400`/`415`）、超限（`413`）及 JSON 语法/校验失败返回 `tl::unexpected<request_bind_error>` |
-| `template <json_parsable t_type> requires requires { typename t_type::ruvia_model_schema_type; } task<tl::expected<t_type, request_bind_error>> read_form(operation_options = {}, request_model_parse_options = {}) &` | **值错误通道**（须包含 [`"ruvia/model_binding.h"`](#api-model-binding-h)，要求满足 `ruvia_model<t_type> && model_input_field<t_type>`）：`application/x-www-form-urlencoded` 表单解析与校验，同步前置异常与 `request_bind_error` 分界同 `read_json()` |
-| `template <json_parsable t_type> requires requires { typename t_type::ruvia_model_schema_type; } task<tl::expected<t_type, request_bind_error>> read_body_model(operation_options = {}, request_model_parse_options = {}) &` | **值错误通道**（须包含 [`"ruvia/model_binding.h"`](#api-model-binding-h)，要求满足 `ruvia_model<t_type> && model_input_field<t_type>`）：按 `Content-Type` 自动在 `application/json`（含 `application/*+json`）与 `application/x-www-form-urlencoded` 之间分派解码，不混入 query/path；其余媒体类型返回 `415` |
-| `template <json_parsable t_type> task<tl::expected<std::optional<t_type>, request_bind_error>> read_json_if(operation_options = {}, request_model_parse_options = {}) &` | 须包含 [`"ruvia/model_binding.h"`](#api-model-binding-h)，要求满足 `model_input_field<t_type>`；任务启动后，`Content-Type` 不匹配时不读取正文，返回含 `std::nullopt` 的成功值；其余异常与值错误分界同 `read_json()` |
-| `template <json_parsable t_type> requires requires { typename t_type::ruvia_model_schema_type; } task<tl::expected<std::optional<t_type>, request_bind_error>> read_form_if(operation_options = {}, request_model_parse_options = {}) &` | 须包含 [`"ruvia/model_binding.h"`](#api-model-binding-h)，要求满足 `ruvia_model<t_type> && model_input_field<t_type>`；同上，表单 |
-| `template <json_parsable t_type> requires requires { typename t_type::ruvia_model_schema_type; } task<tl::expected<std::optional<t_type>, request_bind_error>> read_body_model_if(operation_options = {}, request_model_parse_options = {}) &` | 须包含 [`"ruvia/model_binding.h"`](#api-model-binding-h)，要求满足 `ruvia_model<t_type> && model_input_field<t_type>`；`Content-Type` 非 JSON/Form 时不读取正文并返回 `std::nullopt` |
+| `template <typename T> task<tl::expected<T, request_bind_error>> read_json(operation_options = {}, request_model_parse_options = {}) &` | **值错误通道**：须包含 [`"ruvia/model_binding.h"`](#api-model-binding-h)。`T` 为满足 `model_input_field` 的无 cv 限定、非引用类型，可为标量或数组。解析配额含 `0` 或校验状态码非 4xx/5xx 时**同步抛 `std::invalid_argument`**。任务启动后共享 `read_body_text_view()` 的剩余正文、缓存和单车道；并发重入、已丢弃或前次非中断消费失败抛 `std::logic_error`，超时/取消抛 `std::system_error`。媒体类型不符（415）、内容编码非法或不支持（400/415）、正文超限（413）、语法或解析配额错误（400）及校验失败返回 `tl::unexpected<request_bind_error>` |
+| `template <typename T> task<tl::expected<T, request_bind_error>> read_form(operation_options = {}, request_model_parse_options = {}) &` | `application/x-www-form-urlencoded` 表单；类型及错误契约同 `read_json()`，且 `T` 必须是 `RUVIA_MODEL` |
+| `template <typename T> task<tl::expected<T, request_bind_error>> read_body_model(operation_options = {}, request_model_parse_options = {}) &` | `T` 同 `read_form()`。仅按 `Content-Type` 分派 JSON（含 `application/*+json`）或表单，其他媒体类型返回 415；不使用查询 |
+| `template <typename T> task<tl::expected<T, request_bind_error>> read_input(operation_options = {}, request_model_parse_options = {}) &` | `T` 同 `read_form()`。与 [`request_input`](#api-model-binding-h) 相同：仅成功解码到零字节正文时解析查询；非空正文只解析 JSON 或表单，任何失败都不改用查询 |
+| `template <typename T> task<tl::expected<std::optional<T>, request_bind_error>> read_json_if(operation_options = {}, request_model_parse_options = {}) &` | 同 `read_json()`，但 `Content-Type` 不匹配时不读取正文，返回含 `std::nullopt` 的成功值 |
+| `template <typename T> task<tl::expected<std::optional<T>, request_bind_error>> read_form_if(operation_options = {}, request_model_parse_options = {}) &` | 同 `read_form()`，媒体类型不匹配时不读取正文并返回 `std::nullopt` |
+| `template <typename T> task<tl::expected<std::optional<T>, request_bind_error>> read_body_model_if(operation_options = {}, request_model_parse_options = {}) &` | 同 `read_body_model()`，媒体类型不匹配时不读取正文并返回 `std::nullopt` |
 | `task<std::vector<multipart_part>> read_multipart(operation_options operation = {}) &` | **异常通道**缓冲并解析 `multipart/form-data`，解码受支持的 `Content-Encoding`（[`multipart_part`](ruvia-http.md#api-http-multipart-h)） |
 | `std::exception_ptr exception() const noexcept` | 使当前中间件/处理器分发失败的异常，无则空；与构造错误响应的 `error_response()` 无关 |
 | `ruvia::request_state& state() & noexcept RUVIA_LIFETIMEBOUND`<br>`const ruvia::request_state& state() const& noexcept RUVIA_LIFETIMEBOUND` | 请求级类型化状态绑定与查询面（`.bind(value)`、`.get<T>()`、`.try_get<T>()`；`&&` 与 `const&&` 均 `= delete`） |
@@ -2306,7 +2312,7 @@ ruvia::task<void> bundle(ruvia::stream_context& stream, ruvia::shared_bytes titl
 
 #### 7.3.1 定位要点
 
-- **纯值应用错误**：应用层以纯值类型表达业务与绑定失败：`http_error_view` 为支持指定初始化的非拥有错误视图聚合（直接传入 `context::error_response()`、`respond_error()` 与 `http_error_handler`）；`http_error_value` 为可跨异步边界传递的拥有型错误值（经 `http_error_view::to_owned()` 显式拥有化，左值可隐式转回 `http_error_view`）；另提供 `request_param_error`（`query<T>()` / `param<T>()`）与 `request_bind_error`（`read_json<T>()` / `read_form<T>()` / `read_json_if<T>()` / `read_form_if<T>()`），均可隐式转为 `http_error_view`（或调 `.view()` / `.to_owned()`）交给 `c.error_response(...)` 或 `co_await c.respond_error(...)`。
+- **纯值应用错误**：应用层以纯值类型表达业务与绑定失败：`http_error_view` 为支持指定初始化的非拥有错误视图聚合（直接传入 `context::error_response()`、`respond_error()` 与 `http_error_handler`）；`http_error_value` 为可跨异步边界传递的拥有型错误值（经 `http_error_view::to_owned()` 显式拥有化，左值可隐式转回 `http_error_view`）；另提供 `request_param_error`（`query<T>()` / `param<T>()`）与 `request_bind_error`（`read_json<T>()` / `read_form<T>()` / `read_body_model<T>()` / `read_input<T>()` 及条件读取方法），均可隐式转为 `http_error_view`（或调 `.view()` / `.to_owned()`）交给 `c.error_response(...)` 或 `co_await c.respond_error(...)`。
 - **异常到响应的分类**：底层未捕获异常或 `respond_error` 如何映射、`on_error` 自身抛错的回退等见 [错误模型](#web-errors)；本节只定义类型契约与默认正文。
 - **规范化**：生成默认错误响应与调用错误处理器前，错误信息按下表规范化：
 
@@ -2344,7 +2350,7 @@ app.on_error_at({.prefix_ = "/api", .handler_ = &api_error});
 
 `validation_issue` 与 `validation_issue_options` 定义于 [`"ruvia/validation_issue.h"`](#api-validation-issue-h) 并被本头引入：每段文本仅保留不超过 `max_validation_text_bytes` 的最长合法 UTF-8 前缀，公开收集入口为 [`validator`](#api-model-rules-h)。
 
-`struct http_error_view final`：支持指定初始化的非拥有错误元数据视图（`borrowed_text` 与 `borrowed_validation_issues` 自动拒绝临时拥有型字符串/容器）；提供 `status()`、`status_text()`、`code()`、`message()`、`details()`、`validation_issues()`、`accepted_codings()` 访问器及显式拥有化 `http_error_value to_owned() const`。
+`struct http_error_view final`：支持指定初始化的非拥有错误元数据视图（`borrowed_text` 与 `borrowed_validation_issues` 自动拒绝临时拥有型字符串/容器）；提供 `status()`、`status_text()`、`code()`、`message()`、`details()`、`validation_issues()`、`accepted_codings()`、`allowed_methods()` 访问器及显式拥有化 `http_error_value to_owned() const`。
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
@@ -2355,16 +2361,19 @@ app.on_error_at({.prefix_ = "/api", .handler_ = &api_error});
 | `status_text_` | `borrowed_text` | `{}` | 状态文本 |
 | `validation_issues_` | `borrowed_validation_issues` | `{}` | 校验诊断 |
 | `accepted_codings_` | `borrowed_text` | `{}` | `415` 不受支持内容编码时的 `Accept-Encoding` 通告值 |
+| `allowed_methods_` | `borrowed_text` | `{}` | 路由生成的 `405` 对应的完整 `Allow` 字段值，如 `"GET, HEAD, OPTIONS"`，包含隐式方法、扩展方法及静态文件支持的方法 |
+
+`on_error` 可用 `error.allowed_methods()` 直接读取当前路径的方法列表。只有最终仍返回 `405` 且没有 `Allow` 时，路由才补入默认值；业务自设的 `Allow`（包括空值）原样保留。改回 `404` 等其他状态不会自动附带 `Allow`。
 
 `class http_error_value final`：拥有型应用错误值（纯值类型，可拷贝/移动，从不作为异常抛出）。
 
 | 声明 | 说明 |
 | --- | --- |
 | `http_error_value() noexcept = default` | 默认构造（`status_ = http_status::internal_server_error`，其余字段为空） |
-| `explicit http_error_value(http_status_code status) noexcept`<br>`explicit http_error_value(http_error_view view_value)`<br>`explicit http_error_value(http_status_code status, std::string code, std::string message = {}, std::string details = {}, std::string status_text = {}, std::vector<validation_issue> validation_issues = {}, std::string accepted_codings = {}) noexcept` | 从状态码、`http_error_view`（深拷贝视图文本与 `validation_issues`）或拥有字段构造 |
+| `explicit http_error_value(http_status_code status) noexcept`<br>`explicit http_error_value(http_error_view view_value)`<br>`explicit http_error_value(http_status_code status, std::string code, std::string message = {}, std::string details = {}, std::string status_text = {}, std::vector<validation_issue> validation_issues = {}, std::string accepted_codings = {}, std::string allowed_methods = {}) noexcept` | 从状态码、`http_error_view`（深拷贝视图文本与 `validation_issues`）或拥有字段构造 |
 | `[[nodiscard]] http_error_view view() const& noexcept RUVIA_LIFETIMEBOUND`<br>`[[nodiscard]] operator http_error_view() const& noexcept RUVIA_LIFETIMEBOUND` | 借用本对象的错误视图（`const&& = delete` 防悬垂） |
 | `[[nodiscard]] constexpr http_status_code status() const noexcept` | HTTP 状态码 |
-| `status_text() const& noexcept RUVIA_LIFETIMEBOUND`、`code() const& noexcept RUVIA_LIFETIMEBOUND`、`message() const& noexcept RUVIA_LIFETIMEBOUND`、`details() const& noexcept RUVIA_LIFETIMEBOUND`、`accepted_codings() const& noexcept RUVIA_LIFETIMEBOUND`、`validation_issues() const& noexcept RUVIA_LIFETIMEBOUND` | 对应字符串视图或 `std::span<const validation_issue>` 访问器（均删除 `const&&` 重载） |
+| `status_text() const& noexcept RUVIA_LIFETIMEBOUND`、`code() const& noexcept RUVIA_LIFETIMEBOUND`、`message() const& noexcept RUVIA_LIFETIMEBOUND`、`details() const& noexcept RUVIA_LIFETIMEBOUND`、`accepted_codings() const& noexcept RUVIA_LIFETIMEBOUND`、`allowed_methods() const& noexcept RUVIA_LIFETIMEBOUND`、`validation_issues() const& noexcept RUVIA_LIFETIMEBOUND` | 对应字符串视图或 `std::span<const validation_issue>` 访问器（均删除 `const&&` 重载） |
 
 `enum class request_param_error_code : std::uint8_t { invalid_value, out_of_range }` 与 `class request_param_error final`（`query<T>()` / `param<T>()` 返回的失败值）：
 
@@ -2376,7 +2385,7 @@ app.on_error_at({.prefix_ = "/api", .handler_ = &api_error});
 | `[[nodiscard]] http_error_view view() const& noexcept RUVIA_LIFETIMEBOUND`<br>`[[nodiscard]] operator http_error_view() const& noexcept RUVIA_LIFETIMEBOUND` | 借用为 `http_error_view` 直接传入 `c.error_response(...)` / `c.respond_error(...)`（`const&& = delete`） |
 | `[[nodiscard]] http_error_value to_owned() const` | 复制构造独立 `http_error_value` |
 
-`enum class request_bind_error_code : std::uint8_t { missing_body, unsupported_media_type, unsupported_content_coding, payload_too_large, buffer_limit_exceeded, read_failed, invalid_format, validation_failed }` 与 `class request_bind_error final`（`read_json<T>()` / `read_form<T>()` / `read_json_if<T>()` / `read_form_if<T>()` 返回的失败值）：
+`enum class request_bind_error_code : std::uint8_t { missing_body, unsupported_media_type, unsupported_content_coding, payload_too_large, buffer_limit_exceeded, read_failed, invalid_format, validation_failed }` 与 `class request_bind_error final`（`read_json<T>()` / `read_form<T>()` / `read_body_model<T>()` / `read_input<T>()` 及条件读取方法返回的失败值）：
 
 | 声明 | 说明 |
 | --- | --- |
@@ -2459,14 +2468,17 @@ public:
 | `using route_stream_handler = function_ref<task<void>(stream_context&)>;` | 流式响应或升级处理器的非拥有同步调用引用 |
 | `using route_middleware = function_ref<task<void>(context&, next&)>;` | 中间件处理器的非拥有同步调用引用 |
 | `template <typename middleware_type> concept middleware` | `std::is_class_v` 且 `std::is_final_v`（不剥离 cvref），并且 `&middleware_type::invoke` 可转换为 `task<void> (middleware_type::*)(context&, next&)` 或其 `const` 版本 |
-| `template <typename policy_type> concept route_policy` | `final` 类（不剥离 cvref）、不满足 `middleware`，且声明 `ruvia_request_body_limit_bytes`（可转 `std::size_t`）；只在路由声明时生效，不作为中间件执行 |
+| `template <typename policy_type> concept route_policy` | `final` 类（不剥离 cvref）、不满足 `middleware`，且为 `where` 或声明 `ruvia_request_body_limit_bytes`（可转 `std::size_t`）；不作为中间件执行 |
 | `template <typename modifier_type> concept route_modifier` | `middleware<std::remove_cvref_t<modifier_type>> \|\| route_policy<std::remove_cvref_t<modifier_type>>`（自动剥离 cvref）；控制器宏 `...` 与 `router::add<...>` / 按值修饰符等接受的类型 |
 | `template <std::size_t max_bytes> class body_limit final` | 路由策略：`static constexpr std::size_t ruvia_request_body_limit_bytes = max_bytes`；`max_bytes > 0`（`static_assert`）；只用于控制器、组或路由列表，`use()` / `use_at()` 拒绝 |
+| `where<"name", predicate>` / `where(std::string_view name, move_only_function<bool(std::string_view) const> predicate)` | 同步匹配一个解码后的 `:name`（名称不带冒号）或尾部 `*`，解码规则同 `request().param()`；多个谓词按声明顺序全部通过才匹配。空名称、空回调、组合路径上名称不存在或重复时抛 `std::invalid_argument` |
 | `struct middleware_scope_options final` | `use_at` 的作用域，字段见下表 |
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `middleware_scope_options::prefix_` | `borrowed_text` | `{}` | 路径前缀（整段、解码比较；`"/"` 被拒绝） |
+
+路径仍按字面段、命名参数、尾部通配符的顺序匹配，约束未通过时继续回溯。相同方法和路径形状允许多个带约束的候选和至多一个无约束兜底。例如两个 `GET /:page` 可分别匹配当前后台和订阅路径。若同时命中多个带约束候选，则按歧义错误处理（默认 `500`），不依赖注册顺序，不执行任一处理器；谓词抛出的异常也走正常错误处理，不回退到静态文件。
 
 `class next final`：一次中间件跳转的单次继续句柄，由框架构造并按引用传入 `invoke`。
 
@@ -2502,7 +2514,7 @@ public:
 
 <a id="api-security-middleware-h"></a>
 
-### 8.2 `"ruvia/security_middleware.h"` —— CSRF 与安全响应头
+### 8.2 `"ruvia/security_middleware.h"` —— CSRF、安全响应头与 CORS
 
 源码：[../ruvia-web/include/ruvia/security_middleware.h](../ruvia-web/include/ruvia/security_middleware.h)
 
@@ -2572,6 +2584,48 @@ public:
 | `security_headers_middleware(const security_headers_middleware&) = default` | 可复制构造（成员全部为 `const`，支持按值注册到多 Worker，杜绝移后空串漏发安全头） |
 | `security_headers_middleware& operator=(const security_headers_middleware&) = delete`<br>`security_headers_middleware& operator=(security_headers_middleware&&) = delete` | 不可赋值 |
 | `task<void> invoke(context& context, next& next) const` | 中间件入口 |
+
+<a id="web-cors-middleware"></a>
+
+#### 8.2.3 `cors_middleware`
+
+用 `use` 全局注册在可能提前返回的中间件之前。以下两个示例分别使用纯静态规则、静态范围加动态回调：
+
+```cpp
+// 静态：只允许这个前端访问。
+host.use<ruvia::cors_middleware>(ruvia::http_cors_policy_options{
+    .allowed_origins_ = {"https://app.example.com"},
+    .allowed_methods_ = {"GET", "POST"},
+    .allowed_headers_ = {"Content-Type"},
+});
+
+// 动态：应用可以随时用 enabled->store(false) 停止向该源授权。
+auto enabled = std::make_shared<std::atomic<bool>>(true);
+other_host.use<ruvia::cors_middleware>(
+    ruvia::http_cors_policy_options{
+        .allowed_origin_suffixes_ = {"https://*.example.com:443"},
+        .allowed_methods_ = {"GET", "POST"},
+        .allowed_headers_ = {"Content-Type", "X-CSRF-Token"},
+        .expose_headers_ = {"X-Request-Id"},
+        .allow_credentials_ = true,
+    },
+    [enabled](std::string_view origin) {
+        return origin == "https://console.example.com" && enabled->load();
+    });
+```
+
+| 声明 | 说明 |
+| --- | --- |
+| `explicit cors_middleware(const http_cors_policy_options& config)` | 静态规则，要求显式设置允许源、尾缀或通配源 |
+| `cors_middleware(const http_cors_policy_options& config, std::function<bool(std::string_view)> allow_origin)` | 每次请求用当前 `Origin` 判定；未设置静态源时只查回调，设置了精确源或尾缀时取**交集**。空回调、通配源与回调并用、通配源携带凭据均抛 `std::invalid_argument` |
+| `cors_middleware(const cors_middleware&)` | 可按值注册；每个 Worker 复制独立的策略和回调，不可赋值 |
+| `static constexpr bool ruvia_runs_on_unmatched_requests = true` | 覆盖自动 `OPTIONS`、静态文件和未匹配响应，不能 `use_at` |
+| `task<void> invoke(context& c, next& next) const` | 先判定源，再运行下游；按最终响应应用[协议策略](ruvia-http.md#api-http-cors-h)，不替代路由、鉴权或 CSRF 检查 |
+
+- 中间件只覆盖实际进入它的请求；直接处理 `request_stream` 的回调不会自动运行路由中间件。只有唯一、合法、符合静态限制的 `Origin` 才进入同步回调，每请求至多一次；输入为去除首尾空白的借用视图，包括协议允许的字面值 `"null"`。不要留存视图或阻塞 Worker；跨 Worker 共享的授权表由应用同步。回调抛异常时走中间件异常处理，不授予跨源权限。
+- 两种注册方式都在最终响应（含流式提交）中接管六个受控 `Access-Control-*` 头，包括处理器和响应覆盖层已有的值，其他字段保留。响应替换沿用本请求的源判定；`c.dispatch()` 只继承宿主配置，不继承源或授权结果，子请求的中间件按自己的路由运行。缺失、重复、无效或拒绝的源均不发授权头；即使拒绝也按 `Origin` 合并 `Vary`。允许携带凭据时回显获准的具体源。CORS 只控制浏览器是否能读取响应，不阻止请求执行。
+- CORS 不改变 404/405 等错误状态。获准的实际请求可读取错误响应；405 的 `Allow` 不会变成 `Access-Control-Allow-Methods`。自动 `OPTIONS` 要求资源确实支持所请求的方法；即使自定义未命中处理器返回 200，或另一个中间件扩大了 `Allow`，也不会额外授权。显式 `OPTIONS` 处理器或直接答复的 `request_stream` 回调可自行用 `Allow` 收窄许可。预检要求响应为 2xx、请求方法符合策略且符合最终响应首个 `Allow`（如有）、预检请求头全部获准；只返回本次请求的方法。`OPTIONS *` 不授予资源预检权限。所有 `OPTIONS` 的 `Vary` 还包含 `Access-Control-Request-Method` 和 `Access-Control-Request-Headers`。动态授权变化频繁时应谨慎设置 `max_age_` 和响应缓存时间，已缓存的答复不会触发新回调。
+- 不要叠加多个 CORS 中间件，或与 `server_config::cors_` 同时使用。同一请求遇到多个策略时不合并授权，移除授权头并保留 `Vary`。
 
 <a id="api-rate-limiting-h"></a>
 
@@ -4551,13 +4605,25 @@ co_await client.shutdown();
 | 原生 C++ 标量：`bool`、`std::int8_t..std::int64_t`、`std::uint8_t..std::uint64_t`、`float`、`double` | JSON 布尔/数字（范围与有限值校验，NaN/±Inf 序列化为 `null`）；Form 支持 `true`/`1`/`false`/`0` 与十进制数值；`std::int64_t` / `std::uint64_t` 另可配 `RUVIA_STRINGIFY_INT64` 以十进制字符串或数字双输入序列化为字符串（防 JS `Number.MAX_SAFE_INTEGER` 精度丢失） |
 | `ruvia::model_string` | 仅移动拥有型文本（显式 `.clone()` 深拷贝）：从 `std::string_view` / `const char*` 构造或精确 `std::string&&` 零拷贝接管，提供 `assign`、`take_string() &&`、`view() const&` / `data() const&`（`const&& = delete`） |
 | `ruvia::model_string_view` | 仅供输出的借用文本。`set<"name">(source)` 接受字面量、`std::string` 左值和 `std::string_view`，拒绝临时拥有型字符串。复制、移动和 `.clone()` 均不延长原文寿命。调用方须保持外部存储有效且地址稳定，直到序列化结束；不要借用同一模型内可移动的字段或 `append_json` 目标缓冲。JSON 转义与 `model_string` 相同。 |
+| `std::span<const T>`、`std::span<const T, N>` | 仅供输出的只读数组，可作字段、容器元素或 JSON 根值。`T` 可以是任意合法模型字段类型（含另一层只读 `span`）、`std::string` 或 `std::string_view`。后两种文本只作为视图元素使用，不是独立模型字段。固定长度类型含逗号，传给字段宏时先用 `using` 起别名。 |
 | `ruvia::model_bytes` + `enum class bytes_encoding : std::uint8_t { base64, base64url, hex }` | `std::byte` 二进制序列（仅移动，显式 `.clone()` 深拷贝）：隐式接受 `byte_view`（复制）与精确 `std::vector<std::byte>&&`（O(1) 接管），提供 `view() const& -> byte_view`、`take_bytes() && -> std::vector<std::byte>`；默认标准填充 Base64，字段可配 `RUVIA_BYTES_BASE64`、`RUVIA_BYTES_BASE64URL` 或 `RUVIA_BYTES_HEX` |
 | `ruvia::uuid` | 16 字节 RFC 9562 UUID 值类型（`byte_size = 16`、`text_size = 36`）：默认零 UUID，`explicit constexpr uuid(std::string_view)`（语法非法抛 `std::invalid_argument`）/ `uuid::try_parse(text) noexcept`（大小写不敏感 36 字符规范格式，统一格式化为小写），`explicit constexpr uuid(std::span<const std::byte, 16>) noexcept`、`template <std::convertible_to<byte_view> bytes_type> explicit constexpr uuid(bytes_type&&)`（长度非 16 字节抛 `std::invalid_argument`）、`static constexpr std::optional<uuid> try_from_value(byte_view) noexcept`（长度非 16 返回 `std::nullopt`）、`bytes() const& noexcept RUVIA_LIFETIMEBOUND`（`const&& = delete`）、`is_nil()`、`version()`、`format_to(span<char, 36>)`、`append_to(std::string&) const`、`to_string()`、`<=>` / `==`；JSON 与 Form 均为 36 字符字符串 |
 | `ruvia::decimal` | 128 位定点十进制值类型（`max_digits = 28`、`max_text_size = 31`，标度 `0..28`）：`explicit decimal(std::string_view)`（语法非法或有效位数/小数位超过 28 时抛 `std::invalid_argument`）/ `decimal::try_parse(text) noexcept`、`template <standard_integer integer_type> explicit constexpr decimal(integer_type) noexcept`、`from_scaled(unscaled, scale)` / `decimal::try_from_scaled(unscaled, scale) noexcept`（`!std::in_range<std::int64_t>(unscaled)`、有符号负标度 **`scale < 0`** 或 `scale > 28` 时 `from_scaled` 抛 `std::out_of_range`、`try_from_scaled` 返回 `std::nullopt`）、`is_zero()`、`is_negative()`、`scale()`、`format_to(span<char>)`、`append_to(std::string&) const`、`to_string()`、`<=>` / `==`（比较时正规化尾随零，`-0.00 == 0`、`1.20 == 1.2`）；JSON 输出规范十进制字符串（可选 `RUVIA_DECIMAL_NUMBER` 输出数字）并同时接受 JSON 字符串或无精度损失的 JSON 数字字面量，Form 接受十进制字符串 |
 | `civil_date`（`std::chrono::year_month_day`）、`utc_seconds`、`utc_milliseconds`、`utc_microseconds`（`std::chrono::sys_time<...>`） | RFC 3339 / ISO-8601 日期（`YYYY-MM-DD`）与 UTC 时间戳。Model 的日期及按偏移换算后的 UTC 年份须在 `0000..9999` 内：超界输入在 JSON/Form 解析时拒绝；**序列化（`to_json` / `append_json`）时若 `civil_date` 不满足 `ymd.ok()` 或年份不在 `0000..9999`、或 `utc_*` 时间戳 UTC 年份不在 `0000..9999`，同步抛 `std::invalid_argument`**。时间戳序列化固定以 `Z` 结尾；小数秒位数不限，解析时向下截断至目标精度 |
 | `template <typename E> struct enum_entry final { E value_; std::string_view name_; };`<br>`RUVIA_ENUM(enum_type, RUVIA_ENUM_VALUE(enum_type::val, "wire"), ...);` | 非侵入式 ADL 枚举字符串映射（调用点加末尾 `;`，与 `RUVIA_MODEL` 一致；编译期 `consteval` 强制**至少包含 1 个 `RUVIA_ENUM_VALUE`**、映射名非空、`is_valid_utf8(name_)` 且枚举值与映射名均互不重复）：满足公开概念 `enum_model<E>`，提供 `try_parse_enum<E>(text) noexcept`、`try_format_enum(val) noexcept`（未映射值返回 `std::nullopt`）；JSON、Form、SQL ORM 与 Redis ORM 统一按映射名读写，**序列化未在 `RUVIA_ENUM` 中映射的枚举值时同步抛 `std::invalid_argument("unmapped RUVIA_ENUM value")`** |
-| `concept ruvia_model`、`concept model_field_type`、`concept model_input_field` | 声明式模型与合法模型字段值类型的开放概念（容器与动态 JSON 类型分别在 `model_containers.h` 与 `json_value.h` 中扩展对应 trait）；`model_input_field` 排除含仅供输出 `model_string_view`（含嵌套成员）的类型 |
+| `concept ruvia_model`、`concept model_field_type`、`concept model_input_field` | 声明式模型与合法模型字段值类型的开放概念（容器与动态 JSON 类型分别在 `model_containers.h` 与 `json_value.h` 中扩展对应 trait）；`model_input_field` 递归排除仅供输出的类型。只供输出不等于借用：`model_string_view` 和只读 `span` 借用外部数据；实体、行集及 `project_as` 的结果持有数据 |
 | `static uuid uuid::generate_v7()` | 生成 UUIDv7：前 48 位为 Unix 毫秒时间戳，另有 74 个随机位；同一毫秒内不保证生成顺序。随机源失败抛 `std::runtime_error`（[RFC 9562 §5.7](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.7)） |
+
+```cpp
+RUVIA_MODEL(list_response, RUVIA_REQUIRED_FIELD(data, std::span<const std::string>));
+
+const std::vector<std::string> names{"Ada", "Lin"};
+list_response response;
+response.set<"data">(names);
+const auto body = ruvia::to_json(response);  // {"data":["Ada","Lin"]}
+```
+
+`set` 和模型容器的插入接口接受可隐式转换为目标 `span` 的连续存储左值或借用范围（如已构造的 `span`），拒绝临时 `vector` / `array`。固定长度字段可直接传入长度匹配的 `std::array` 左值。`.clone()`、移动和 `take` 只复制视图，不复制元素，也不会把其中的动态 JSON 转为拥有型。调用方必须保证数组、元素及其借用的数据在所有视图使用完之前有效，不能在此期间使存储重新分配。不要从临时容器自行构造 `span`，也不要借用同一模型内可能搬移的字段。若需要在源销毁后使用结果，先调用 `to_json` 或 `json_value::from` 保存序列化结果。
 
 <a id="api-model-containers-h"></a>
 
@@ -4606,12 +4672,44 @@ RFC 8259 单遍词法扫描、字符串快速跳读、Copy-on-Unescape 转义解
 | `concept ruvia_tagged_variant`、`concept json_object_model` | 可辨识联合体与 JSON 对象模型概念（`ruvia_model` 与 `model_field_type` 定义于 [`"ruvia/model_scalars.h"`](#api-model-scalars-h)） |
 | `template <typename T> class json_field_lookup final` | 三态字段查找结果（`status()` 返回 `unique_lookup_status`，`value() const&` / `take_value() &&` 返回 `std::optional<T>`） |
 | `class json_value final`、`class json_object final` | 均提供仅移动语义（跨借用文档自包含移动自动克隆子树防悬垂）、`view() const& noexcept RUVIA_LIFETIMEBOUND`（`const&& = delete`）、`clone() const`、`take_owned() &&`、`take_string() &&`。`json_value`（默认 `"null"`）与 `json_object`（默认 `"{}"`）的 `parse(borrowed_text \| std::string&&, model_parse_options = {})` 返回 `tl::expected<..., model_parse_error>`（`model_parse_options` 任一数值配额为 `0` **同步抛 `std::invalid_argument`**）；支持从满足 `json_object_model` 的 `RUVIA_MODEL` / `tagged_variant` 构造、`for_each_field(visitor)`；`json_value` 另提供 `kind()` / `is_*()`、`for_each_element(visitor)` 与 RFC 6901 `visit_pointer(pointer, visitor)`（`const&& = delete`） |
-| `template <model_field_type T> std::optional<T> json_value::get() const&`<br>`template <model_field_type T> json_field_lookup<T> json_value::get(std::string_view field) const&`<br>`template <model_field_type T> json_field_lookup<T> json_object::get(std::string_view field) const&` | **内联模板定义直接位于本头**（`const&& = delete`）：仅包含 `"ruvia/json_value.h"` 即可提取标量、`ruvia::model_string`、`model_bytes`、`uuid`、`decimal`、时间、`json_value`、`json_object`；提取 `model_array` / `model_boxed_array` / `model_map` 时按需包含 [`"ruvia/model_containers.h"`](#api-model-containers-h)；当 `T` 含声明式 schema 类型（`RUVIA_MODEL` / `RUVIA_ENUM` / `tagged_variant`）时需同时包含 [`"ruvia/model_json.h"`](#api-model-json-h) |
+| `static json_value json_value::from(const T& value)` | 直接构造拥有数据的动态 JSON。接受 `model_field_type`、文本（含字符串字面量、`std::string` 和 `std::string_view`）、`nullptr` 及上述值的 `std::optional<T>`。空可选值和 `nullptr` 生成 `null`；文本始终生成字符串，不把内容当作 JSON 解析 |
+| `template <model_input_field T> std::optional<T> json_value::get() const&`<br>`template <model_input_field T> json_field_lookup<T> json_value::get(std::string_view field) const&`<br>`template <model_input_field T> json_field_lookup<T> json_object::get(std::string_view field) const&` | 严格读取。仅包含本头即可提取标量、`model_string`、`model_bytes`、`uuid`、`decimal`、时间、`json_value`、`json_object`；使用 `model_array` / `model_boxed_array` / `model_map` 时按需包含 [`"ruvia/model_containers.h"`](#api-model-containers-h)；当 `T` 含声明式 schema 类型（`RUVIA_MODEL` / `RUVIA_ENUM` / `tagged_variant`）时包含 [`"ruvia/model_json.h"`](#api-model-json-h)。`from` 和 `get_coerced` 也可按此选择头文件 |
+| `std::optional<T> json_value::get_coerced<T>() const&`<br>`json_field_lookup<T> json_value::get_coerced<T>(std::string_view field) const&`<br>`json_field_lookup<T> json_object::get_coerced<T>(std::string_view field) const&` | 仅本次读取开启 `coerce_scalars_`，也适用于模型和容器中的标量。`T` 可为 `model_input_field` 或 `std::string`。与 `get` 一样，只能在左值上调用，沿用原解析预算和模型校验，转换失败返回空值 |
 | `append_json(output, json_value \| json_object)`、`to_json(json_value \| json_object)`、`parse_json<json_value \| json_object>(std::string&&, model_parse_options = {})`<br>`struct json_model_codec<json_value>`、`struct json_model_codec<json_object>` | 动态 JSON token 的序列化、拥有型解析入口与公开 `json_model_codec` 特化（使其直接满足 `json_serializable` / `json_parsable`） |
 
 `parse_json<json_value>` 和 `parse_json<json_object>` 从文本视图复制或从右值字符串接管时，按同一份 `max_representation_bytes_` 预算判断是否接受。两者均只保留根令牌，不含首尾空白。若接管原缓冲会因多余容量超出预算，则只复制令牌。直接调用 `json_value::parse` 或 `json_object::parse` 的借用重载时，`view()` 保留原输入的首尾空白；输入须在借用期间保持有效且不变。
 
-从 Model 构造动态 JSON 时，若序列化结果超出索引的嵌套深度或偏移范围，构造函数抛出 `std::length_error`，不会返回部分可读的文档。
+`json_value::from` 与模型构造函数都在序列化时建立索引，无需先 `to_json` 再 `parse`。序列化使用正式字段名而非输入别名，遵循 `RUVIA_STRINGIFY_INT64`、`RUVIA_OMIT_EMPTY`、`RUVIA_EMIT_NULL` 等字段策略；非有限浮点数写为 `null`。必填字段未赋值抛 `std::logic_error`，枚举值未映射或日期年份越界抛 `std::invalid_argument`，超过索引深度或偏移范围抛 `std::length_error`。
+
+**`get_coerced<T>` 转换表**（列为输入 JSON 类型）：
+
+| 目标 `T` | 字符串 | 数字 | 布尔值 |
+| --- | --- | --- | --- |
+| `model_string` / `std::string` | 解码后的原文 | 保留数字原文，包括指数、尾零和负号 | `"true"` / `"false"` |
+| 有符号或无符号整数 | 完整十进制整数 | 仅整数写法，不截断小数、不展开指数 | `1` / `0` |
+| `float` / `double` | 完整十进制数，可含小数和指数 | 按目标精度解析 | 不转换 |
+| `bool` | 仅 `"true"`、`"false"`、`"1"`、`"0"` | 仅原文 `1` 或 `0` | 原值 |
+
+数值文本不裁剪空白，不接受前导 `+`、残缺或多余字符；无符号整数不接受负号。越界、非有限数以及将 `null`、对象或数组读成表中标量均返回 `std::nullopt`。其他目标类型仍按各自的 JSON 规则读取。字段读取用 `status()` 区分 `absent`、`repeated` 和 `found`，找到但转换失败时为 `found` 且值为空。
+
+```cpp
+#include "ruvia/model_json.h"
+
+RUVIA_MODEL(order_summary,
+    RUVIA_REQUIRED_FIELD(id, std::uint64_t, RUVIA_STRINGIFY_INT64));
+
+int main() {
+    order_summary order;
+    order.set<"id">(9007199254740993ULL);
+    const auto token = ruvia::json_value::from(order);
+    const auto id = token.get_coerced<std::uint64_t>("id").take_value();  // 9007199254740993
+    const auto strict_id = token.get<std::uint64_t>("id").take_value();   // std::nullopt
+
+    const auto flag = ruvia::json_value::from("0");  // JSON 字符串
+    const auto enabled = flag.get_coerced<bool>();   // 含 false 的 std::optional<bool>
+    return id == 9007199254740993ULL && !strict_id && enabled == false ? 0 : 1;
+}
+```
 
 <a id="api-model-rules-h"></a>
 
@@ -4619,7 +4717,7 @@ RFC 8259 单遍词法扫描、字符串快速跳读、Copy-on-Unescape 转义解
 
 独立的声明式与命令式校验规则原语头：仅依赖 `"ruvia/validation_issue.h"`、`"ruvia/model_scalars.h"`、`"ruvia/fixed_string.h"` 与 `"ruvia/utf8.h"`，零 `json_value.h` / `json_codec.h` / `model_base` 依赖，可独立用于命令式 `validator` 校验或组合进 `model_schema.h`。源码：[`ruvia-web/include/ruvia/model_rules.h`](../ruvia-web/include/ruvia/model_rules.h)
 
-- **校验规则与命令式校验**：`validation_rule` 概念与 `min_rule` / `max_rule`（`RUVIA_MIN` / `RUVIA_MAX`，**编译期拒绝 `ruvia::model_string`**，仅限非 `bool` 数值、`decimal`、`model_bytes`、`model_array`、`model_boxed_array`、`model_map`）、`gt_rule` / `lt_rule`（`RUVIA_GT` / `RUVIA_LT`）、`min_bytes_rule` / `max_bytes_rule`（`RUVIA_MIN_BYTES` / `RUVIA_MAX_BYTES`，同时支持文本与 `ruvia::model_bytes`）、`min_chars_rule` / `max_chars_rule`（`RUVIA_MIN_CHARS` / `RUVIA_MAX_CHARS`，按 UTF-8 码点计数）、`not_empty_rule`（`RUVIA_NOT_EMPTY`）、`uuid_rule`（`RUVIA_UUID`）、`one_of_rule`（`RUVIA_ONE_OF`）、`email_rule`（`RUVIA_EMAIL`、`is_email_like`）、`pattern_rule`（`RUVIA_PATTERN`、`matches_pattern`）、`custom_rule`（`RUVIA_CUSTOM`）、`each_rule`（`RUVIA_EACH`，限 `model_array` / `model_boxed_array` / `model_map`）、`rules<...>` 与 `model_issue_sink`；`class validator final` 提供 `add(field, code, message)`、`required(opt, field, msg = ...)`、`range(value_or_opt, field, min, max, msg = ...)`、`one_of(value_or_opt, field, allowed, msg = ...)`、**`template <typename value_or_optional_type, validation_rule... rule_types> validator& check(const value_or_optional_type& value, std::string_view field, rule_types... rules_value) & RUVIA_LIFETIMEBOUND`**（注意实参顺序为 **`(value, field, rules...)`**，规则按值传入如 `v.check(name, "name", ruvia::min_chars_rule<2, "too short">{})`，`model_issue_sink::check` 签名一致）、`ok()`、`issues() const&`（`const&& = delete`）、`take_issues() &&`。
+- **校验规则与命令式校验**：`validation_rule` 概念与 `min_rule` / `max_rule`（`RUVIA_MIN` / `RUVIA_MAX`，**编译期拒绝 `ruvia::model_string`**，仅限非 `bool` 数值、`decimal`、`model_bytes`、`model_array`、`model_boxed_array`、只读 `span`、`model_map`）、`gt_rule` / `lt_rule`（`RUVIA_GT` / `RUVIA_LT`）、`min_bytes_rule` / `max_bytes_rule`（`RUVIA_MIN_BYTES` / `RUVIA_MAX_BYTES`，同时支持文本与 `ruvia::model_bytes`）、`min_chars_rule` / `max_chars_rule`（`RUVIA_MIN_CHARS` / `RUVIA_MAX_CHARS`，按 UTF-8 码点计数）、`not_empty_rule`（`RUVIA_NOT_EMPTY`）、`uuid_rule`（`RUVIA_UUID`）、`one_of_rule`（`RUVIA_ONE_OF`）、`email_rule`（`RUVIA_EMAIL`、`is_email_like`）、`pattern_rule`（`RUVIA_PATTERN`、`matches_pattern`）、`custom_rule`（`RUVIA_CUSTOM`）、`each_rule`（`RUVIA_EACH`，限 `model_array` / `model_boxed_array` / 只读 `span` / `model_map`）、`rules<...>` 与 `model_issue_sink`；`class validator final` 提供 `add(field, code, message)`、`required(opt, field, msg = ...)`、`range(value_or_opt, field, min, max, msg = ...)`、`one_of(value_or_opt, field, allowed, msg = ...)`、**`template <typename value_or_optional_type, validation_rule... rule_types> validator& check(const value_or_optional_type& value, std::string_view field, rule_types... rules_value) & RUVIA_LIFETIMEBOUND`**（注意实参顺序为 **`(value, field, rules...)`**，规则按值传入如 `v.check(name, "name", ruvia::min_chars_rule<2, "too short">{})`，`model_issue_sink::check` 签名一致）、`ok()`、`issues() const&`（`const&& = delete`）、`take_issues() &&`。
 
 <a id="api-model-schema-h"></a>
 
@@ -4639,10 +4737,10 @@ struct signup final : ruvia::model_base<signup,
 - **模板模型**：在 `template <typename T>` 后用 `RUVIA_TEMPLATE_MODEL(name, name<T>, ...)` 声明模型模板；第二个实参是完整的派生类型，后续字段声明与 `RUVIA_MODEL` 相同。
 - **常量默认值与初值**：`RUVIA_DEFAULT_VALUE("ok")` 在解析时补齐缺失字段，`RUVIA_INITIAL_VALUE(3U)` 在默认构造时提供初值。支持标量、枚举、`nullptr` 和字符串字面量，适用于多个翻译单元共用的模型头。
 - **线面字段名**：`RUVIA_REQUIRED_FIELD_NAME(wire_name, field, type, ...)` 与 `RUVIA_OPTIONAL_FIELD_NAME(wire_name, field, type, ...)` 分别声明必填、可选字段，并显式指定线面名（`field_wire_name`）。
-- **模型宿主、描述符与取值/抛错契约**：`model_base<Derived, Items...>`（`RUVIA_MODEL(...);`，调用点末尾加 `;`）、`field_descriptor`（`required_field` / `optional_field`）、`field_value_view<T>`、`model_field_slot`、`visit_model_fields(model, visitor)` 与 `validate_model(model, out)`。`model_base` 提供 `.clone()`、事务性移动（自包含移动抛 `std::invalid_argument`）、`operator==`、`is_present<"f">()`、`is_null<"f">()`、`has_value<"f">()`、`optional<"f">() const&`（对 `required && !nullable` 返回 `field_value_view<T>`，其余返回 `const std::optional<T>&`）、`set<"f">(v)`、`set_null<"f">()` / `set<"f">(nullptr)`（编译期要求 `RUVIA_NULLABLE`；对非可空 `json_value` 字段运行期 `set` 一个 `is_null()` 的 `json_value` 同步抛 `std::invalid_argument`）、`ensure<"f">()`（编译期禁止用于 `json_value` 字段）、`reset<"f">()`（编译期仅限 `!required` 可选字段）、`get<"f">() const&` 与 `take<"f">() &&`。
+- **模型宿主、描述符与取值/抛错契约**：`model_base<Derived, Items...>`（`RUVIA_MODEL(...);`，调用点末尾加 `;`）、`field_descriptor`（`required_field` / `optional_field`）、`field_value_view<T>`、`model_field_slot`、`visit_model_fields(model, visitor)` 与 `validate_model(model, out)`。`model_base` 提供 `.clone()`、事务性移动（自包含移动抛 `std::invalid_argument`）、`operator==`（只读 `span` 按元素比较）、`is_present<"f">()`、`is_null<"f">()`、`has_value<"f">()`、`optional<"f">() const&`（对 `required && !nullable` 返回 `field_value_view<T>`，其余返回 `const std::optional<T>&`）、`set<"f">(v)`、`set_null<"f">()` / `set<"f">(nullptr)`（编译期要求 `RUVIA_NULLABLE`；对非可空 `json_value` 字段运行期 `set` 一个 `is_null()` 的 `json_value` 同步抛 `std::invalid_argument`）、`ensure<"f">()`（编译期禁止用于 `json_value`、只读 `span` 和实体视图字段）、`reset<"f">()`（编译期仅限 `!required` 可选字段）、`get<"f">() const&` 与 `take<"f">() &&`。
   - **`RUVIA_DEFAULT` vs `RUVIA_INITIAL` 与 `get<"f">()` / `take<"f">()` 契约**：当字段满足 `(required || has_default) && !nullable` 时，`get<"f">() const&` 返回 `const T&`、`take<"f">() &&` 返回 `T`——**但 `RUVIA_DEFAULT` 仅在解析缺失线面字段时回填，默认构造时不填充**！因此对**默认构造但尚未赋值的 `RUVIA_REQUIRED_FIELD`（无 `RUVIA_INITIAL`）、默认构造的带 `RUVIA_DEFAULT` 的 `RUVIA_OPTIONAL_FIELD`、或 `std::move(m).take<"f">()` 移走之后的字段**调用 `get<"f">()` 或 `take<"f">()`，**一律同步抛 `std::logic_error("model field has no value")`**（序列化未赋值的必填非空字段同样抛 `std::logic_error`）。反之，`RUVIA_REQUIRED_FIELD` + `RUVIA_INITIAL` 在默认构造时即填入初值且 `get<"f">()` 返回 `const T&`；`RUVIA_OPTIONAL_FIELD` + `RUVIA_INITIAL` 在默认构造时填入初值（`has_value() == true`），但因解析缺失线面字段时不触发 `RUVIA_INITIAL`，其 `get<"f">()` 返回 `const std::optional<T>&`。
   - **取出字段的所有权**：`std::move(m).take<"f">()` 分离字段前，会保留取出值和其余字段中可能失效的动态 JSON 借用，包括嵌套容器中的令牌和借用其他字段解码键的令牌。已拥有的 JSON 不复制。保留失败时不移走字段；调用后应重新获取借用令牌的视图。
-- **命名枚举、字段与模型级选项及编译期互斥约束**：`enum class naming_convention : std::uint8_t { identity, camel_case }`；`field_default`（`RUVIA_DEFAULT`）、`field_initial`（`RUVIA_INITIAL`）、`field_nullable`（`RUVIA_NULLABLE`）、`field_omit_empty`（`RUVIA_OMIT_EMPTY`）、`field_emit_null`（`RUVIA_EMIT_NULL`）、`field_stringify_int64`（`RUVIA_STRINGIFY_INT64`）、`field_decimal_number`（`RUVIA_DECIMAL_NUMBER`）、`field_bytes_encoding`（`RUVIA_BYTES_BASE64` / `_BASE64URL` / `_HEX`）、`field_aliases`（`RUVIA_ALIAS`）、`field_wire_name`、`model_naming_option`（`RUVIA_MODEL_NAMING`）、`model_validate_option`（`RUVIA_MODEL_VALIDATE`，回调接收 `(const Model&, validator&)` 或 `(const Model&, model_issue_sink&)`）。**编译期 `static_assert` 约束**：`RUVIA_DEFAULT` 禁止用于 `RUVIA_REQUIRED_FIELD` 且禁止与 `RUVIA_INITIAL` 同设；`RUVIA_EMIT_NULL` 禁止与 `RUVIA_OMIT_EMPTY` 同设；同一字段上任一选项宏最多出现一次；同一模型最多一个 `RUVIA_MODEL_NAMING`（允许多个 `RUVIA_MODEL_VALIDATE`）；`RUVIA_STRINGIFY_INT64` 仅限 `int64_t`/`uint64_t`；`RUVIA_DECIMAL_NUMBER` 仅限 `decimal`；`RUVIA_BYTES_*` 仅限 `model_bytes` 或 `model_array<model_bytes>`；`json_value`/`json_object` 字段禁止附加字段级校验规则；全部有效线面字段名与 `RUVIA_ALIAS` 别名须非空、良构 UTF-8 且全模型互不重复。
+- **命名枚举、字段与模型级选项及编译期互斥约束**：`enum class naming_convention : std::uint8_t { identity, camel_case }`；`field_default`（`RUVIA_DEFAULT`）、`field_initial`（`RUVIA_INITIAL`）、`field_nullable`（`RUVIA_NULLABLE`）、`field_omit_empty`（`RUVIA_OMIT_EMPTY`）、`field_emit_null`（`RUVIA_EMIT_NULL`）、`field_stringify_int64`（`RUVIA_STRINGIFY_INT64`）、`field_decimal_number`（`RUVIA_DECIMAL_NUMBER`）、`field_bytes_encoding`（`RUVIA_BYTES_BASE64` / `_BASE64URL` / `_HEX`）、`field_aliases`（`RUVIA_ALIAS`）、`field_wire_name`、`model_naming_option`（`RUVIA_MODEL_NAMING`）、`model_validate_option`（`RUVIA_MODEL_VALIDATE`，回调接收 `(const Model&, validator&)` 或 `(const Model&, model_issue_sink&)`）。**编译期 `static_assert` 约束**：`RUVIA_DEFAULT` 禁止用于 `RUVIA_REQUIRED_FIELD` 且禁止与 `RUVIA_INITIAL` 同设；`RUVIA_EMIT_NULL` 禁止与 `RUVIA_OMIT_EMPTY` 同设；同一字段上任一选项宏最多出现一次；同一模型最多一个 `RUVIA_MODEL_NAMING`（允许多个 `RUVIA_MODEL_VALIDATE`）；`RUVIA_STRINGIFY_INT64` 仅限 `int64_t`/`uint64_t`；`RUVIA_DECIMAL_NUMBER` 仅限 `decimal`；`RUVIA_BYTES_*` 仅限 `model_bytes`、`model_array<model_bytes>` 或只读 `model_bytes` 的 `span`；`json_value`/`json_object` 字段禁止附加字段级校验规则；全部有效线面字段名与 `RUVIA_ALIAS` 别名须非空、良构 UTF-8 且全模型互不重复。
 
 <a id="api-model-json-h"></a>
 
@@ -4653,10 +4751,10 @@ struct signup final : ruvia::model_base<signup,
 | 声明 | 契约 |
 | --- | --- |
 | `ruvia::tagged_variant<TagField, tagged_case<Tag, Model>...>` | 基于内嵌鉴别器字段 `TagField`（如 `"type"`）的单遍可辨识联合体：默认构造首分支，提供 `explicit tagged_variant(alt_type&&)`、仅移动语义（自包含移动同步抛 `std::invalid_argument`）、`.clone()`、`index()`、`tag()`、`is<M>()`、`get_if<M>() &` / `get_if<M>() const&`、`get<M>() &` / `get<M>() const&`、`emplace<M>(args...) &`、`visit(fn) &` / `visit(fn) const&`（`get_if` / `get` / `visit` 删除 `const&&` 重载，`emplace` 为 `&` 限定）与默认 `operator==`；JSON 解析按鉴别器值路由到具体 `RUVIA_MODEL` 分支，序列化自动注入鉴别器字段（若模型自身声明了同名字段则强制其值与活跃分支 `tag()` 一致，否则抛 `std::invalid_argument`） |
-| `to_json(value)`、`append_json(std::string& out, value)` | 序列化任意 `model_field_type`（模型、`tagged_variant`、标量、富值类型、`model_array`、`model_boxed_array`、`model_map`、`json_value`、`json_object`）；未赋值必填字段抛 `std::logic_error`，未映射 `RUVIA_ENUM` 或越界年份 `civil_date` / `utc_*` 抛 `std::invalid_argument` |
+| `to_json(value)`、`append_json(std::string& out, value)` | 序列化任意 `model_field_type`（模型、`tagged_variant`、标量、富值类型、`model_array`、`model_boxed_array`、只读 `span`、`model_map`、`json_value`、`json_object`）；未赋值必填字段抛 `std::logic_error`，未映射 `RUVIA_ENUM` 或越界年份 `civil_date` / `utc_*` 抛 `std::invalid_argument` |
 | `parse_json<T>(std::string_view, model_parse_options = {})` | 拥有型解析：本地 `options` 含 `0` 配额同步抛 `std::invalid_argument`；否则返回 `tl::expected<T, model_parse_error>`（未知字段拒绝模式收集对象内**全部**未知字段路径；遇到 JSON 语法错误或耗尽解析预算时返回 `invalid_format` 且不返回中途结构诊断） |
 | `from_json<Model>(const json_value& \| const json_object&)`<br>`from_json<Model>(const json_value& \| const json_object&, model_parse_options options)` | 从动态 JSON token 解析 `RUVIA_MODEL` 或 `tagged_variant`：单参重载继承 token 自身的剩余解析预算；双参重载同步校验 `options`（`0` 配额抛 `std::invalid_argument`）并与 token 剩余预算按**只紧不松（`min` / `\|\|`）**合并 |
-| `json_model_codec<T>`（`model_field_type<T>`） | 支持序列化；仅 `model_input_field<T>` 支持解析。含 `model_string_view` 的模型、容器或 `tagged_variant`（包括嵌套成员）不能用于 `parse_json`、`from_json`、动态 JSON 的 `get<T>`、表单解析或请求绑定。 |
+| `json_model_codec<T>`（`model_field_type<T>`） | 支持序列化；仅 `model_input_field<T>` 支持解析。仅供输出的视图（如 `model_string_view` 和只读 `span`）以及含有它们的模型、容器或 `tagged_variant`（包括嵌套成员）不能用于 `parse_json`、`from_json`、动态 JSON 的 `get<T>` / `get_coerced<T>`、表单解析或请求绑定。 |
 
 <a id="api-model-form-h"></a>
 
@@ -4694,10 +4792,12 @@ struct signup final : ruvia::model_base<signup,
 
 - **绑定来源**：在控制器、路由组或显式 `router` 的路由上声明下表中的模型校验器。校验成功后，处理器在 `buffered_context&`、`stream_context&` 或升级路由的上下文和会话参数后，以 `const T&` 借用模型，引用在本次处理器调用期间有效。
 - **编译期匹配**：有多个模型时，参数顺序按控制器、外层组、内层组、路由排列，同层按修饰器的书写顺序排列（`route_group<GroupModels...>` 与 `RUVIA_GROUP_BEGIN` 具有完全一致的编译期签名校验）。仅需校验时，处理器可省略全部模型参数。
-- **请求体解码与一致约束**：JSON 与表单绑定复用 `parse_json` / `parse_form` 与请求流增量正文读取；手动调用 `c.read_json<T>()` / `read_form<T>()` / `read_json_if<T>()` / `read_form_if<T>()` 返回 `tl::expected<..., request_bind_error>`。`form` / `query` / `param` / `header` / `cookie` 绑定全面支持 `unknown_field_policy::reject`、`model_parse_options` 配额以及 `ruvia::model_string` 的合法 UTF-8 与无内嵌 `'\0'` 校验。
+- **输入类型**：声明式绑定器与手动读取均要求 `T` 为无 cv 限定、非引用的 `model_input_field`，不允许含 `model_string_view` 或只读 `span` 等仅输出字段。`json_body<T>` 和 `read_json<T>()` 可解析标量、数组等 JSON 根值；其他来源均要求 `RUVIA_MODEL`。条件读取方法沿用对应来源的类型约束。
+- **正文优先，空正文才取查询**：`request_input<T, options, status>` 与 `c.read_input<T>(operation, parse_options)` 先沿用 `read_body_text_view()` 的正文读取、解码、缓存和大小限制。成功读到的解码后正文为零字节时，不论 `Content-Type` 是否匹配，都只绑定查询；没有查询时按空字段集应用默认值和必填校验。非空正文（包括空白、`{}`）只按 `Content-Type` 解析 JSON 或表单，不用查询补字段；读取、解码、超限、媒体类型、语法或校验错误均不改用查询。不要在它之前流式消费正文，已消费的字节不会重放。只需查询时用 `query_model<T, options, status>`，它不读正文；只接受正文时用 `body_model<T, options, status>` 或 `c.read_body_model<T>()`。
+- **统一解析选项**：路由用 `constexpr` 的 [`model_parse_options`](#api-validation-issue-h) 作第二个模板实参；手动读取把同一组选项传给 `request_model_parse_options::parse_`。三项配额均须为正。默认忽略未知字段，`reject_unknown_fields_ = true` 时收集并拒绝未知字段。`coerce_scalars_` 控制 JSON 标量转换；`bracket_notation_` 控制表单和查询的嵌套键解析。默认严格请求目标策略下，查询里的 `[` 和 `]` 须分别写成 `%5B` 和 `%5D`。读取查询原文用 `c.request().raw_query()`。
 - **传输失败不是绑定错误**：请求断连、流重置和读取取消继续抛异常，不作为 `request_bind_error` 或 400 交给错误处理器。
 - **媒体类型与字符集防线**：`is_json_media_type` 同时接受 `application/json` 与结构化后缀 `application/*+json`（RFC 6838 §4.2.8，如 `application/problem+json`、`application/vnd.api+json`）；`is_form_urlencoded_media_type` 接受 `application/x-www-form-urlencoded`。两者均要求合法 `Content-Type` 语法，且显式提供 `charset` 参数时仅允许 `utf-8`（大小写不敏感），不匹配时报告 `415`（`request_bind_error_code::unsupported_media_type`）。
-- **强类型校验状态码**：NTTP `validation_error_status` 仅接受 4xx/5xx `http_status_code`（编译期 `consteval` 拦截非错误状态码），默认 `http_status::bad_request`（如可定制为 `http_status::unprocessable_content`），绑定中间件在解析/结构/字段/规则失败时构造携带 `validation_issues` 的 [`request_bind_error`](#api-http-error-h) 并经 `co_await c.respond_error(...)` 交付错误处理器与响应。
+- **强类型校验状态码**：NTTP `validation_error_status` 仅接受 4xx/5xx `http_status_code`（编译期 `consteval` 拦截非错误状态码），默认 `http_status::bad_request`。结构、字段与规则校验失败可改为 `http_status::unprocessable_content`（422）；无校验问题的格式错误仍为 400，正文超限仍为 413，不支持的媒体类型或内容编码仍为 415。绑定中间件经 `co_await c.respond_error(...)` 将 [`request_bind_error`](#api-http-error-h) 及其 `validation_issues` 交付错误处理器。
 
 ```cpp
 #include "ruvia/controller.h"
@@ -4708,13 +4808,22 @@ RUVIA_MODEL(create_user_req,
     RUVIA_OPTIONAL_FIELD(age, std::uint16_t, RUVIA_MIN(13, "underage")));
 
 RUVIA_MODEL(page_query,
-    RUVIA_OPTIONAL_FIELD(limit, std::uint32_t, RUVIA_DEFAULT(20U), RUVIA_MAX(100, "max 100")));
+    RUVIA_OPTIONAL_FIELD(limit, std::uint32_t, RUVIA_DEFAULT(20U), RUVIA_MAX(100, "max 100")),
+    RUVIA_OPTIONAL_FIELD(ids, ruvia::model_array<std::uint32_t>));
+
+constexpr ruvia::model_parse_options create_options{.reject_unknown_fields_ = true};
+constexpr ruvia::model_parse_options page_options{
+    .reject_unknown_fields_ = true,
+    .coerce_scalars_ = true,
+    .bracket_notation_ = true,
+};
 
 class user_api_controller final {
 public:
     RUVIA_ROUTES_BEGIN(user_api_controller)
-    RUVIA_POST("/users", create, ruvia::strict_json_body<create_user_req, ruvia::http_status::unprocessable_content>);
-    RUVIA_GET("/users", list, ruvia::query_model<page_query>);
+    RUVIA_POST("/users", create, ruvia::json_body<create_user_req, create_options, ruvia::http_status::unprocessable_content>);
+    RUVIA_GET("/users", list, ruvia::query_model<page_query, page_options, ruvia::http_status::unprocessable_content>);
+    RUVIA_POST("/users/search", list, ruvia::request_input<page_query, page_options, ruvia::http_status::unprocessable_content>);
     RUVIA_ROUTES_END
 
 private:
@@ -4727,22 +4836,37 @@ private:
 };
 ```
 
+例如，空正文 `POST /users/search?limit=5&ids%5B%5D=7&ids%5B%5D=8` 绑定为 `{"limit":5,"ids":[7,8]}`。同一 URL 若携带 JSON 正文 `{"limit":"10"}`，则绑定为 `{"limit":10}`，不合并查询里的 `ids`；若正文为 `{"limit":101}`，则触发上限校验，返回 422。
+
+若改由处理器手动解析，移除该路由的 `request_input` 和对应模型参数，在处理器中使用同一组选项：
+
+```cpp
+auto page = co_await c.read_input<page_query>({}, {
+    .parse_ = page_options,
+    .validation_error_status_ = ruvia::http_status::unprocessable_content,
+});
+if (!page) {
+    co_return c.error_response(page.error());
+}
+co_return c.json(*page);
+```
+
 | 符号 / 声明 | 说明 |
 | --- | --- |
-| `enum class validation_target : std::uint8_t` | `json`、`form`、`body`、`query`、`param`、`header`、`cookie` |
-| `enum class unknown_field_policy : std::uint8_t` | `ignore`（默认忽略未知字段）、`reject`（收集并拒绝全部未知字段） |
+| `enum class validation_target : std::uint8_t` | `json`、`form`、`body`、`query`、`param`、`header`、`cookie`、`input` |
 | `struct validation_error_status final` | 结构化 NTTP 包装：`std::uint16_t raw_value_{http_status::bad_request.value()}`、`consteval validation_error_status(http_status_code)`（仅允许 4xx/5xx 状态码）、`[[nodiscard]] constexpr http_status_code status() const noexcept` |
 | `struct request_model_parse_options final` | 定义于 `context.h`：`parse_`（`model_parse_options`）、`validation_error_status_`（`http_status_code`，默认 `http_status::bad_request`，非 4xx/5xx 抛 `std::invalid_argument`） |
 | `[[nodiscard]] bool is_json_media_type(std::string_view content_type) noexcept` | 判定 `application/json` 或 `application/*+json` 且无非 UTF-8 `charset` |
 | `[[nodiscard]] bool is_form_urlencoded_media_type(std::string_view content_type) noexcept` | 判定 `application/x-www-form-urlencoded` 且无非 UTF-8 `charset` |
-| `template <validation_target target, typename body_type, unknown_field_policy unknown_fields = unknown_field_policy::ignore, validation_error_status error_status = http_status::bad_request> requires model_input_field<body_type> class request_model_binder final` | 统一路由模型绑定中间件主模板：`using ruvia_validation_body_type = body_type;`、`[[nodiscard]] task<void> invoke(context& c, next& next_value);`（下方各来源绑定器均为其模板别名） |
-| `template <typename body_type, unknown_field_policy unknown_fields = unknown_field_policy::ignore, validation_error_status error_status = http_status::bad_request> using json_body`<br>`template <typename body_type, validation_error_status error_status = http_status::bad_request> using strict_json_body` | JSON 请求体绑定中间件；支持全部 `model_input_field<body_type>`（`RUVIA_MODEL`、`tagged_variant`、`model_array`、`model_boxed_array`、`model_map`、`json_value`、`json_object`、标量、`ruvia::model_string`、`model_bytes`、`uuid`、`decimal`、`RUVIA_ENUM`、时间类型，不含 `model_string_view`，与 `c.read_json<T>()` 一致） |
-| `template <typename body_type, unknown_field_policy unknown_fields = unknown_field_policy::ignore, validation_error_status error_status = http_status::bad_request> using form_body`<br>`template <typename body_type, validation_error_status error_status = http_status::bad_request> using strict_form_body` | `application/x-www-form-urlencoded` 表单绑定中间件（要求 `RUVIA_MODEL`） |
-| `template <typename body_type, unknown_field_policy unknown_fields = unknown_field_policy::ignore, validation_error_status error_status = http_status::bad_request> using body_model`<br>`template <typename body_type, validation_error_status error_status = http_status::bad_request> using strict_body_model` | 按 `Content-Type` 自动分派 `application/json`（含 `application/*+json`）与 `application/x-www-form-urlencoded` 的请求体绑定中间件（要求 `RUVIA_MODEL`，不混入 query/path，其余媒体类型返回 `415`） |
-| `template <typename body_type, unknown_field_policy unknown_fields = unknown_field_policy::ignore, validation_error_status error_status = http_status::bad_request> using query_model`<br>`template <typename body_type, validation_error_status error_status = http_status::bad_request> using strict_query_model` | URL 查询参数绑定中间件（要求 `RUVIA_MODEL`） |
-| `template <typename body_type, unknown_field_policy unknown_fields = unknown_field_policy::ignore, validation_error_status error_status = http_status::bad_request> using path_model`<br>`template <typename body_type, validation_error_status error_status = http_status::bad_request> using strict_path_model` | 路由路径参数绑定中间件（要求 `RUVIA_MODEL`） |
-| `template <typename body_type, unknown_field_policy unknown_fields = unknown_field_policy::ignore, validation_error_status error_status = http_status::bad_request> using header_model`<br>`template <typename body_type, validation_error_status error_status = http_status::bad_request> using strict_header_model` | 请求头绑定中间件（字段名 ASCII 大小写无关匹配，要求 `RUVIA_MODEL`） |
-| `template <typename body_type, unknown_field_policy unknown_fields = unknown_field_policy::ignore, validation_error_status error_status = http_status::bad_request> using cookie_model`<br>`template <typename body_type, validation_error_status error_status = http_status::bad_request> using strict_cookie_model` | 请求 Cookie 绑定中间件（字段名区分大小写，要求 `RUVIA_MODEL`） |
+| `template <validation_target target, typename T, model_parse_options options = model_parse_options{}, validation_error_status error_status = http_status::bad_request> class request_model_binder final` | 统一路由模型绑定中间件主模板：`using ruvia_validation_body_type = T;`、`[[nodiscard]] task<void> invoke(context& c, next& next_value);`。以下别名共享后三个模板参数及默认值，输入类型不符合来源要求或解析配额含零时编译失败 |
+| `json_body<T, options, error_status>` | 仅 JSON 请求体，允许标量、数组、模型、`tagged_variant`、`json_value`、`json_object` 等满足输入约束的根值 |
+| `form_body<T, options, error_status>` | 仅 `application/x-www-form-urlencoded` 请求体 |
+| `body_model<T, options, error_status>` | 按 `Content-Type` 分派 JSON（含 `application/*+json`）或表单，不使用查询，其他媒体类型返回 415 |
+| `request_input<T, options, error_status>` | 非空正文同 `body_model`，成功解码到空正文时按 `query_model` 解析。两种来源共用解析选项和校验状态码 |
+| `query_model<T, options, error_status>` | URL 查询参数 |
+| `path_model<T, options, error_status>` | 路由路径参数 |
+| `header_model<T, options, error_status>` | 请求头，字段名按 ASCII 大小写无关匹配 |
+| `cookie_model<T, options, error_status>` | 请求 Cookie，字段名区分大小写 |
 
 <a id="api-json-builder-h"></a>
 

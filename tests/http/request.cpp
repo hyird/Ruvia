@@ -47,7 +47,7 @@ template <typename method_type, typename target_type, typename body_type>
 concept make_parsed_request_accepts = requires(method_type&& method, target_type&& target, body_type&& body) { make_http_request(std::forward<method_type>(method), std::forward<target_type>(target), std::span<const http_header_view>{}, std::forward<body_type>(body)); };
 
 template <typename req_type>
-concept req_rvalue_borrows_any = requires(const req_type req) { std::move(req).body(); } || requires(const req_type req) { std::move(req).method(); } || requires(const req_type req) { std::move(req).target(); } || requires(const req_type req) { std::move(req).scheme(); } || requires(const req_type req) { std::move(req).authority(); } || requires(const req_type req) { std::move(req).protocol(); } || requires(const req_type req) { std::move(req).path(); } || requires(const req_type req) { std::move(req).query_string(); } || requires(const req_type req) { std::move(req).header("host"); } || requires(const req_type req) { std::move(req).unique_header("host"); } || requires(const req_type req) { std::move(req).last_raw_query_value("a"); } || requires(const req_type req) { std::move(req).cookie("sid"); };
+concept req_rvalue_borrows_any = requires(const req_type req) { std::move(req).body(); } || requires(const req_type req) { std::move(req).method(); } || requires(const req_type req) { std::move(req).target(); } || requires(const req_type req) { std::move(req).scheme(); } || requires(const req_type req) { std::move(req).authority(); } || requires(const req_type req) { std::move(req).protocol(); } || requires(const req_type req) { std::move(req).path(); } || requires(const req_type req) { std::move(req).raw_query(); } || requires(const req_type req) { std::move(req).header("host"); } || requires(const req_type req) { std::move(req).unique_header("host"); } || requires(const req_type req) { std::move(req).last_raw_query_value("a"); } || requires(const req_type req) { std::move(req).cookie("sid"); };
 
 template <typename origin_type>
 concept origin_rvalue_borrows_any = requires(const origin_type origin) { std::move(origin).host(); } || requires(const origin_type origin) { std::move(origin).address(); };
@@ -343,7 +343,7 @@ TEST(Ruvia, request_lifecycle_parsing_and_recipient_field_rules) {
     const auto rebound = make_http_request("GET", "https://example.test/path", conflicting_host, {}).value();
     EXPECT_EQ(rebound.header("Host").value_or(""), "example.test");
     request.reset();
-    EXPECT_TRUE(request.method().empty() && request.target().empty() && request.scheme().empty() && request.authority().empty() && request.path().empty() && request.query_string().empty() && request.headers().empty() && !request.header("Host").has_value() && request.body_bytes().empty() && request.body().empty() && request.protocol_version() == http_protocol_version::http11 && request.target_form() == http_request_target_form::origin);
+    EXPECT_TRUE(request.method().empty() && request.target().empty() && request.scheme().empty() && request.authority().empty() && request.path().empty() && request.raw_query().empty() && request.headers().empty() && !request.header("Host").has_value() && request.body_bytes().empty() && request.body().empty() && request.protocol_version() == http_protocol_version::http11 && request.target_form() == http_request_target_form::origin);
     const auto bad_ver = make_http_request({.method_ = "GET", .target_ = "/", .protocol_version_ = static_cast<http_protocol_version>(255)});
     EXPECT_TRUE(!bad_ver && bad_ver.error() == http_parse_error::unsupported_http_version);
 
@@ -371,6 +371,20 @@ TEST(Ruvia, request_lifecycle_parsing_and_recipient_field_rules) {
     const http_header_view ce_headers[]{{"Content-Encoding", ","}, {"Content-Encoding", "gzip"}};
     const auto coding = parse_http_request_content_coding(make_http_request("POST", "/", ce_headers, {}).value());
     EXPECT_TRUE(coding.invalid() == nullptr && coding.unsupported() == nullptr && coding.codings().size() == 1U && coding.codings().front() == http_content_coding::gzip);
+}
+
+TEST(Ruvia, request_raw_query_borrows_the_undecoded_target_suffix) {
+    for (const std::string_view target : {"/a%3Fb?x=a+b%26c%3Dd?&&x=%2B&", "https://example.test?x=a+b%26c%3Dd?&&x=%2B&"}) {
+        const auto request = make_http_request("GET", target);
+        ASSERT_TRUE(request);
+        EXPECT_EQ(request->raw_query(), "x=a+b%26c%3Dd?&&x=%2B&");
+        EXPECT_EQ(request->raw_query().data(), target.data() + target.find('?') + 1);
+    }
+    for (const std::string_view target : {"/a%3Fb", "/a?", "https://example.test?"}) {
+        const auto request = make_http_request("GET", target);
+        ASSERT_TRUE(request);
+        EXPECT_TRUE(request->raw_query().empty());
+    }
 }
 
 TEST(Ruvia, request_lookups_body_status_and_protocol_errors) {

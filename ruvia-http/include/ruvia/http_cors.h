@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -21,10 +22,11 @@
 namespace ruvia {
 
 class http_request;
+class http_cors_response_plan;
 
 struct http_cors_policy_options final {
-    // At least one allowed origin/suffix or allow_any_origin_ = true (or "*")
-    // is required; empty origin configuration throws std::invalid_argument.
+    // Without a dynamic filter, at least one allowed origin/suffix or
+    // allow_any_origin_ = true (or "*") is required.
     bool allow_any_origin_{false};
     // Exact WHATWG serialized origins ("https://example.com", "null"), "*", or
     // suffix domain patterns starting with "." or "*." (e.g. ".example.com").
@@ -33,7 +35,7 @@ struct http_cors_policy_options final {
     // "*.example.com", or scheme-qualified "https://.example.com").
     std::vector<std::string> allowed_origin_suffixes_{};
     // Allowed preflight methods (e.g. "GET", "POST", "OPTIONS"). A "*" entry
-    // selects any valid method token instead of a fixed response list.
+    // or empty list allows any concrete method, never a requested literal "*".
     std::vector<std::string> allowed_methods_{};
     // Allowed request header names, or "*" to reflect Access-Control-Request-Headers.
     // An empty list without reflect_request_headers_ = true permits no
@@ -41,7 +43,7 @@ struct http_cors_policy_options final {
     std::vector<std::string> allowed_headers_{};
     bool reflect_request_headers_{false};
     std::vector<std::string> expose_headers_{};
-    // Credentials require explicit origins or domain suffixes. An unrestricted
+    // Credentials require explicit origins, suffixes or a filter. An unrestricted
     // origin rule, including "*", is rejected at policy construction.
     bool allow_credentials_{false};
     std::optional<std::chrono::seconds> max_age_{};
@@ -89,12 +91,15 @@ private:
     bool accepted_{false};
 };
 
-// Stateless, pre-validated CORS policy primitive for per-request preflight
+// Pre-validated CORS policy primitive for per-request preflight
 // evaluation and actual response header rewriting.
 class http_cors_policy final {
 public:
     explicit http_cors_policy(const http_cors_policy_options& config);
     explicit http_cors_policy(http_cors_policy_options&& config);
+    // A nonempty filter can supply the whole origin rule or further restrict
+    // exact/suffix entries. Never combine a filter with a wildcard origin.
+    http_cors_policy(const http_cors_policy_options& config, std::function<bool(std::string_view)> allow_origin);
     http_cors_policy(const http_cors_policy&) = default;
     http_cors_policy(http_cors_policy&&) noexcept = default;
     http_cors_policy& operator=(const http_cors_policy& other);
@@ -109,7 +114,7 @@ public:
     [[nodiscard]] bool reflect_request_headers() const noexcept {
         return reflect_request_headers_;
     }
-    [[nodiscard]] bool allows_origin(std::string_view origin) const noexcept;
+    [[nodiscard]] bool allows_origin(std::string_view origin) const;
     [[nodiscard]] bool allows_method(std::string_view method) const noexcept;
     [[nodiscard]] bool allows_request_header(std::string_view name) const noexcept;
 
@@ -124,13 +129,12 @@ public:
     // writes computed CORS headers when the origin is permitted, and merges
     // Vary tokens (such as Origin) without duplicates.
     [[nodiscard]] bool rewrite_response_headers(borrowed_text request_origin, editable_http_headers response_headers) const;
-    // Applies server-side CORS headers (including OPTIONS preflight and Allow
-    // promotion) without overwriting headers already set by the route handler.
-    [[nodiscard]] bool apply_response_headers(const http_request& request, http_response& response) const;
 
 private:
+    friend class http_cors_response_plan;
     template <typename config_type>
     void initialize(config_type&& config);
+    [[nodiscard]] bool matches_origin(std::string_view origin) const noexcept;
 
     struct preflight_fields final {
         http_unique_field_lookup origin_;
@@ -181,9 +185,32 @@ private:
     allow_list<token_kind::field_name> allowed_headers_;
     std::string joined_expose_headers_;
     std::string max_age_;
+    std::function<bool(std::string_view)> allow_origin_;
     bool allow_any_origin_{false};
     bool reflect_request_headers_{false};
     bool allow_credentials_{false};
+};
+
+// Authorize once before dispatch, then enforce the decision on the final
+// response, including replacements. Both inputs must remain alive and unchanged.
+// Without a policy this is a denial, not an unrestricted grant.
+class http_cors_response_plan final {
+public:
+    explicit http_cors_response_plan(const http_request& request RUVIA_LIFETIMEBOUND) noexcept;
+    http_cors_response_plan(const http_request& request RUVIA_LIFETIMEBOUND, const http_cors_policy& policy RUVIA_LIFETIMEBOUND);
+    http_cors_response_plan(const http_request&&) = delete;
+    http_cors_response_plan(const http_request&&, const http_cors_policy&) = delete;
+    http_cors_response_plan(const http_request&, const http_cors_policy&&) = delete;
+
+    // Replace controlled fields and merge Vary even on denial. Preflight
+    // grants only the requested method on a successful resource response,
+    // subject to its Allow field when present.
+    [[nodiscard]] bool apply(http_response& response) const;
+
+private:
+    const http_request* request_;
+    const http_cors_policy* policy_{};
+    std::string_view origin_{};
 };
 
 [[nodiscard]] bool is_http_cors_controlled_response_header(std::string_view name) noexcept;

@@ -430,7 +430,8 @@ inline constexpr bool is_rule_text = detail::is_model_text<t_type> || std::is_co
 template <typename t_type>
 [[nodiscard]] constexpr bool model_has_container_size_rule() noexcept {
     using value_type = std::remove_cvref_t<t_type>;
-    return detail::is_ruvia_bytes<value_type> || detail::is_ruvia_array<value_type> || detail::is_ruvia_boxed_array<value_type> || detail::is_ruvia_map<value_type>;
+    return detail::is_ruvia_bytes<value_type> || detail::is_model_sequence<value_type> || detail::is_ruvia_map<value_type> ||
+        (model_output_traits<value_type>::value && requires(const value_type& value) { value.size(); value.empty(); });
 }
 
 template <typename t_type>
@@ -484,7 +485,7 @@ template <auto bound_type, typename value_type, typename compare_type>
 // Calls `visitor(element, segment)` for each array index or map key until it returns false.
 template <typename value_type, typename visitor_type>
 [[nodiscard]] bool visit_rule_elements(const value_type& value, visitor_type& visitor) {
-    if constexpr (detail::is_ruvia_array<value_type> || detail::is_ruvia_boxed_array<value_type>) {
+    if constexpr (detail::is_model_sequence<value_type>) {
         std::size_t index = 0;
         for (const typename value_type::value_type& element : value) {
             if (!visitor(element, index++)) {
@@ -500,7 +501,7 @@ template <typename value_type, typename visitor_type>
         }
         return true;
     } else {
-        static_assert(detail::always_false<value_type>, "each_rule (RUVIA_EACH) requires an array, model_boxed_array, or map value");
+        static_assert(detail::always_false<value_type>, "each_rule (RUVIA_EACH) requires a model sequence or map");
     }
 }
 
@@ -665,7 +666,7 @@ struct not_empty_rule final {
         if constexpr (detail::is_rule_text<value_type>) {
             return !detail::model_text_view(value).empty();
         } else {
-            static_assert(detail::is_ruvia_bytes<value_type> || detail::is_ruvia_array<value_type> || detail::is_ruvia_boxed_array<value_type> || detail::is_ruvia_map<value_type>, "not_empty_rule (RUVIA_NOT_EMPTY) requires text, bytes, array, or map");
+            static_assert(detail::model_has_container_size_rule<value_type>(), "not_empty_rule (RUVIA_NOT_EMPTY) requires text, bytes, array, or map");
             return !value.empty();
         }
     }

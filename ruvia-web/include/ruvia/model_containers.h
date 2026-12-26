@@ -36,12 +36,12 @@ struct model_value_factory;
 [[nodiscard]] std::uint64_t hash_map_key(std::string_view key) noexcept;
 [[nodiscard]] std::size_t model_map_bucket_size(std::size_t needed_entries);
 
-template <model_borrow kind, typename value_type, typename... ancestors>
-inline constexpr bool contains_model_borrow<kind, model_array<value_type>, ancestors...> = contains_model_borrow<kind, std::remove_cvref_t<value_type>, ancestors...>;
-template <model_borrow kind, typename value_type, typename... ancestors>
-inline constexpr bool contains_model_borrow<kind, model_boxed_array<value_type>, ancestors...> = contains_model_borrow<kind, std::remove_cvref_t<value_type>, ancestors...>;
-template <model_borrow kind, typename value_type, typename... ancestors>
-inline constexpr bool contains_model_borrow<kind, model_map<value_type>, ancestors...> = contains_model_borrow<kind, std::remove_cvref_t<value_type>, ancestors...>;
+template <model_property kind, typename value_type, typename... ancestors>
+inline constexpr bool contains_model_property<kind, model_array<value_type>, ancestors...> = contains_model_property<kind, std::remove_cvref_t<value_type>, ancestors...>;
+template <model_property kind, typename value_type, typename... ancestors>
+inline constexpr bool contains_model_property<kind, model_boxed_array<value_type>, ancestors...> = contains_model_property<kind, std::remove_cvref_t<value_type>, ancestors...>;
+template <model_property kind, typename value_type, typename... ancestors>
+inline constexpr bool contains_model_property<kind, model_map<value_type>, ancestors...> = contains_model_property<kind, std::remove_cvref_t<value_type>, ancestors...>;
 
 template <typename value_type>
 inline constexpr bool model_field_value<model_array<value_type>> = model_field_value<std::remove_cvref_t<value_type>>;
@@ -143,14 +143,19 @@ public:
     }
 
     void push_back(const element_type& value) &
-        requires(!is_bool)
+        requires(!is_bool && !is_model_output_view<element_type>)
     {
         (void)derived().emplace_back(value);
     }
     void push_back(element_type&& value) &
-        requires(!is_bool)
+        requires(!is_bool && !is_model_output_view<element_type>)
     {
         (void)derived().emplace_back(std::move(value));
+    }
+    template <typename source_type>
+        requires(is_model_output_view<element_type> && safe_model_arguments<element_type, source_type&&>)
+    void push_back(source_type&& value) & {
+        (void)derived().emplace_back(std::forward<source_type>(value));
     }
     template <std::same_as<bool> bool_type>
     void push_back(bool_type value) &
@@ -163,7 +168,7 @@ public:
         if constexpr (is_bool) {
             return left.equals(right);
         } else {
-            return left.size() == right.size() && std::equal(left.begin(), left.end(), right.begin());
+            return left.size() == right.size() && std::equal(left.begin(), left.end(), right.begin(), model_values_equal<element_type>);
         }
     }
 
@@ -266,7 +271,9 @@ public:
         }
     }
 
-    void resize(size_type count) & {
+    void resize(size_type count) &
+        requires detail::safe_model_arguments<t_type>
+    {
         if (count < this->size()) {
             truncate(count);
             return;
@@ -277,7 +284,15 @@ public:
         items_.resize(count);
     }
 
-    void resize(size_type count, const t_type& value) & {
+    template <typename source_type>
+        requires(detail::is_model_output_view<t_type> && detail::safe_model_arguments<t_type, source_type&&>)
+    void resize(size_type count, source_type&& value) & {
+        items_.resize(count, t_type(std::forward<source_type>(value)));
+    }
+
+    void resize(size_type count, const t_type& value) &
+        requires(!detail::is_model_output_view<t_type>)
+    {
         const auto old_size = this->size();
         if (count <= old_size) {
             if (count < old_size) {
@@ -317,7 +332,7 @@ public:
     }
 
     template <typename... args_type>
-        requires(!std::same_as<t_type, model_string_view> || std::constructible_from<t_type, args_type&&...>)
+        requires detail::safe_model_arguments<t_type, args_type&&...>
     reference emplace_back(args_type&&... args) & RUVIA_LIFETIMEBOUND {
         auto prepared = detail::prepare_model_element<t_type>(*this, std::forward<args_type>(args)...);
         if (this->size() == capacity()) {
@@ -514,7 +529,9 @@ public:
         items_.reserve(count);
     }
 
-    void resize(std::size_t count) & {
+    void resize(std::size_t count) &
+        requires detail::safe_model_arguments<t_type>
+    {
         const auto old_size = this->size();
         if (count < old_size) {
             detail::retain_model_prefix(*this, count);
@@ -533,7 +550,7 @@ public:
     }
 
     template <typename... args_type>
-        requires(!std::same_as<t_type, model_string_view> || std::constructible_from<t_type, args_type&&...>)
+        requires detail::safe_model_arguments<t_type, args_type&&...>
     t_type& emplace_back(args_type&&... args) & RUVIA_LIFETIMEBOUND {
         return emplace_parsed(detail::prepare_model_element<t_type>(*this, std::forward<args_type>(args)...));
     }
@@ -645,7 +662,7 @@ public:
         v_type value_;
 
         friend bool operator==(const entry_type& left, const entry_type& right) {
-            return left.key_ == right.key_ && left.value_ == right.value_;
+            return left.key_ == right.key_ && detail::model_values_equal(left.value_, right.value_);
         }
     };
 
@@ -852,7 +869,7 @@ public:
     const v_type& at(std::string_view) const&& = delete;
 
     template <typename... args_type>
-        requires(!std::same_as<v_type, model_string_view> || std::constructible_from<v_type, args_type&&...>)
+        requires detail::safe_model_arguments<v_type, args_type&&...>
     v_type& insert_or_assign(std::string_view key, args_type&&... args) & RUVIA_LIFETIMEBOUND {
         const auto position = locate_key(key);
         if (position.index_ < entries_.size()) {
@@ -925,7 +942,7 @@ public:
         }
         for (const auto& entry : left.entries_) {
             const auto* found = right.find(entry.key_.view());
-            if (found == nullptr || !(*found == entry.value_)) {
+            if (found == nullptr || !detail::model_values_equal(*found, entry.value_)) {
                 return false;
             }
         }

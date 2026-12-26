@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -41,6 +42,108 @@ TEST(Ruvia, json_value_header_is_self_contained_for_document_parsing_and_extract
     std::string nested_wire;
     ruvia::append_json(nested_wire, *nested);
     EXPECT_TRUE(obj.get<std::int64_t>("id").take_value() == 42 && obj.get<ruvia::model_string>("name").take_value()->view() == "ruvia" && (*tags)[0].view() == "http" && (*tags)[1].view() == "db" && nested->get<bool>("ok").take_value() == true && nested_wire == R"({"ok":true})" && parse_get<std::uint32_t>("125") == 125U);
+}
+
+TEST(Ruvia, json_value_from_owns_text_and_indexes_scalars_and_containers) {
+    using namespace std::string_view_literals;
+    using ruvia::json_value;
+    std::string source("雪\n\"\\\0end"sv);
+    const auto text = json_value::from(std::string_view(source));
+    source.clear();
+    EXPECT_TRUE(text.is_string());
+    EXPECT_EQ(text.get_coerced<std::string>(), "雪\n\"\\\0end"sv);
+    const auto literal = json_value::from("false");
+    EXPECT_TRUE(literal.is_string());
+    EXPECT_EQ(literal.get_coerced<bool>(), false);
+    const auto integer = json_value::from(std::numeric_limits<std::uint64_t>::max());
+    EXPECT_EQ(integer.get<std::uint64_t>(), std::numeric_limits<std::uint64_t>::max());
+    EXPECT_EQ(integer.get_coerced<std::string>(), "18446744073709551615");
+    const auto zero = json_value::from(-0.0);
+    const auto number = zero.get<double>();
+    ASSERT_TRUE(number);
+    EXPECT_TRUE(std::signbit(*number));
+    EXPECT_TRUE(json_value::from(std::numeric_limits<double>::infinity()).is_null());
+    EXPECT_TRUE(json_value::from(std::numeric_limits<float>::quiet_NaN()).is_null());
+    EXPECT_TRUE(json_value::from(nullptr).is_null());
+    EXPECT_TRUE(json_value::from(std::optional<int>{}).is_null());
+
+    ruvia::model_array<json_value> items;
+    items.push_back(json_value::from(std::optional<bool>{false}));
+    items.push_back(json_value::from(ruvia::decimal("12.50")));
+    ruvia::model_map<ruvia::model_array<json_value>> fields;
+    fields.insert_or_assign("a/b", std::move(items));
+    const auto result = json_value::from(fields);
+    expect_pointer_text(result, "/a~1b/0", "false");
+    EXPECT_TRUE(result.visit_pointer("/a~1b/1", [](const json_value& item) {
+        EXPECT_TRUE(item.is_string());
+        EXPECT_EQ(item.get<ruvia::decimal>(), ruvia::decimal("12.50"));
+    }));
+}
+
+TEST(Ruvia, json_value_get_coerced_is_local_and_preserves_scalar_spelling) {
+    using ruvia::json_value;
+    const auto digits = json_value::parse(R"("1844674407370955161\u0035")").value();
+    EXPECT_EQ(digits.get_coerced<std::uint64_t>(), std::numeric_limits<std::uint64_t>::max());
+    EXPECT_FALSE(digits.get<std::uint64_t>());
+    EXPECT_FALSE(digits.get_coerced<std::int64_t>());
+    const auto exponent = json_value::parse(" \t -1.250E+02\n").value();
+    const auto spelling = exponent.get_coerced<ruvia::model_string>();
+    ASSERT_TRUE(spelling);
+    EXPECT_EQ(spelling->view(), "-1.250E+02");
+    EXPECT_FALSE(exponent.get_coerced<int>());
+    const auto number = json_value::from(std::string("-1.250E+02"));
+    EXPECT_EQ(number.get_coerced<double>(), -125.0);
+    EXPECT_FALSE(number.get<double>());
+    for (const bool flag : {false, true}) {
+        const auto boolean = json_value::from(flag);
+        EXPECT_EQ(boolean.get_coerced<int>(), flag ? 1 : 0);
+        EXPECT_EQ(boolean.get_coerced<std::string>(), flag ? "true" : "false");
+        EXPECT_FALSE(boolean.get<int>());
+        EXPECT_FALSE(boolean.get_coerced<double>());
+        const auto numeric = json_value::from(flag ? 1 : 0);
+        EXPECT_EQ(numeric.get_coerced<bool>(), flag);
+        EXPECT_FALSE(numeric.get<bool>());
+        const auto quoted = json_value::from(flag ? "1" : "0");
+        EXPECT_EQ(quoted.get_coerced<bool>(), flag);
+    }
+}
+
+TEST(Ruvia, json_value_get_coerced_rejects_partial_out_of_range_and_non_scalars) {
+    using ruvia::json_value;
+    for (const auto input : {"", " 1", "1 ", "1x", "1e", "1e+", "1.", "inf", "NaN", "1e999", "1e-999"}) {
+        const auto value = json_value::from(input);
+        EXPECT_FALSE(value.get_coerced<double>()) << input;
+        EXPECT_FALSE(value.get_coerced<int>()) << input;
+    }
+    for (const auto input : {"-1", "256", "1.0", "1e0", "18446744073709551616"}) {
+        const auto value = json_value::from(input);
+        EXPECT_FALSE(value.get_coerced<std::uint8_t>()) << input;
+        EXPECT_FALSE(value.get_coerced<bool>()) << input;
+    }
+    for (const auto wire : {"2", "-1", "1.0", "0e0", R"("TRUE")", R"("yes")", R"("true\u0000")"}) {
+        const auto value = json_value::parse(wire).value();
+        EXPECT_FALSE(value.get_coerced<bool>()) << wire;
+    }
+    for (const auto wire : {"null", "[]", R"({"n":1})"}) {
+        const auto value = json_value::parse(wire).value();
+        EXPECT_FALSE(value.get_coerced<bool>());
+        EXPECT_FALSE(value.get_coerced<int>());
+        EXPECT_FALSE(value.get_coerced<std::string>());
+    }
+}
+
+TEST(Ruvia, json_value_get_coerced_fields_respect_uniqueness_and_remaining_budget) {
+    const auto obj = ruvia::json_object::parse(R"({"v":"12","bad":{},"dup":"1","d\u0075p":0})").value();
+    EXPECT_EQ(obj.get_coerced<int>("v").take_value(), 12);
+    EXPECT_FALSE(obj.get<int>("v").take_value());
+    EXPECT_EQ(obj.get_coerced<int>("missing").status(), ruvia::unique_lookup_status::absent);
+    EXPECT_EQ(obj.get_coerced<int>("dup").status(), ruvia::unique_lookup_status::repeated);
+    const auto mismatch = obj.get_coerced<int>("bad");
+    EXPECT_EQ(mismatch.status(), ruvia::unique_lookup_status::found);
+    EXPECT_FALSE(mismatch.value());
+    const std::string body = R"({"n":1)" + std::string(1024, '0') + "}";
+    const auto tight = ruvia::json_value::parse(body, {.max_representation_bytes_ = 768}).value();
+    EXPECT_FALSE(tight.get_coerced<std::string>("n").take_value());
 }
 
 TEST(Ruvia, json_value_extracts_numeric_boundaries_and_exact_decimals) {

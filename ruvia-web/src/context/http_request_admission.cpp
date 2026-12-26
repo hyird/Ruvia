@@ -1,7 +1,11 @@
 #include "context/http_request_admission.h"
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <utility>
 #include <variant>
@@ -15,6 +19,8 @@
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_cors.h"
 #include "ruvia/http_error.h"
+#include "ruvia/http_field_syntax.h"
+#include "ruvia/http_message.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_body_failure.h"
 #include "ruvia/http_response.h"
@@ -55,13 +61,11 @@ namespace {
     return false;
 }
 
-// One synchronous representation pass: apply CORS (`cors`, when set) and the
+// One synchronous representation pass: apply CORS and the
 // listener's Alt-Svc, and run the compression policy up to its offload
 // boundary, which only a worker with a blocking pool can cross.
-[[nodiscard]] http_buffered_compression_step prepare_representation(const http_request& request, const http_response_coding_policy& policy, std::string_view alternative_service, const http_cors_policy* cors, http_response& response, const http_server_options& options, const worker_ref& worker) {
-    if (cors != nullptr) {
-        (void)cors->apply_response_headers(request, response);
-    }
+[[nodiscard]] http_buffered_compression_step prepare_representation(const http_request& request, const http_response_coding_policy& policy, std::string_view alternative_service, const context_cors_policy& cors, http_response& response, const http_server_options& options, const worker_ref& worker) {
+    cors.apply(response);
     apply_alternative_service(response, alternative_service);
     if (const auto* compression = options.compression()) {
         if (const auto* selection = policy.selection()) {
@@ -72,6 +76,50 @@ namespace {
 }
 
 }  // namespace
+
+void context_cors_policy::automatic_options(std::uint32_t methods, std::span<const std::string_view> extensions) noexcept {
+    // Preserve the route's decision even if middleware later replaces Allow.
+    // The protocol plan also checks duplicate fields and the final Allow.
+    const auto field = request_.header("Access-Control-Request-Method");
+    if (!field) {
+        resource_options_ = true;
+        return;
+    }
+    const auto token = http_trim_ows(*field);
+    const auto method = classify_http_method(token);
+    resource_options_ = method == http_known_method::unknown
+        ? std::ranges::find(extensions, token) != extensions.end()
+        : (methods & http_known_method_bit(method)) != 0;
+}
+
+void context_cors_policy::decide(const http_cors_policy& policy) const {
+    // Start closed so even a throwing callback leaves a reusable denial.
+    plan_.emplace(request_);
+    if (request_.known_method() != http_known_method::options || resource_options_) {
+        *plan_ = http_cors_response_plan(request_, policy);
+    }
+}
+
+void context_cors_policy::bind(const std::shared_ptr<const http_cors_policy>& policy) {
+    if (host_ || (owner_ && owner_ != policy)) {
+        // Never combine grants from independent policies. Re-entry of the
+        // original middleware during error recovery cannot undo this denial.
+        plan_.emplace(request_);
+    } else if (!owner_) {
+        owner_ = policy;
+        decide(*owner_);
+    }
+}
+
+void context_cors_policy::apply(http_response& response) const {
+    if (!plan_ && host_) {
+        decide(*host_);
+    }
+    if (plan_) {
+        (void)plan_->apply(response);
+    }
+}
+
 http_request_admission_policy http_request_admission_policy::server(const http_server_options& options) noexcept {
     return {
         .max_stream_body_bytes_ = options.server_.max_stream_body_bytes_,
@@ -93,6 +141,11 @@ http_request_rejection http_request_rejection::rate_limited(rate_limit_decision 
 }
 
 task<http_response> respond_http_request_rejection(const route_table& routes, const http_request& request, http_request_rejection rejection, const context_services& services) {
+    // A body rejection can follow head admission. The error handler is not
+    // the selected OPTIONS endpoint, even if it answers with a 2xx status.
+    if (request.known_method() == http_known_method::options) {
+        services.cors().select_options_handler(false);
+    }
     auto outcome = co_await routes.respond_error_outcome(request, rejection.error(), services);
     if (!outcome.handler_failed_) {
         if (const auto* rate_limit = rejection.rate_limit()) {
@@ -130,6 +183,7 @@ void http_response_tail::defer_access(const access_log_sink& access_log, http1_d
 void http_response_tail::bind_services(context_services& services) & noexcept {
     tail_state_.lineage_.io_metrics_ = &io_metrics_;
     tail_state_.router_scope_ = &router_scope_;
+    tail_state_.cors_ = &cors_policy_;
     services.tail_ = &tail_state_;
     remote_address_ = services.get_connection_info().remote().address();
     client_address_ = remote_address_;
@@ -221,6 +275,11 @@ http_request_admission http_response_tail::admit(const http_request_admission_in
         admission.endpoint_ = http_request_endpoint::buffered;
         return admission;
     }
+    if (request.known_method() == http_known_method::options) {
+        // An explicit handler (including a direct request_stream callback)
+        // answers for its resource. Automatic OPTIONS is selected later.
+        cors_policy_.select_options_handler(true);
+    }
     if (const auto* tunnel = endpoint->tunnel()) {
         admission.tunnel_kind_ = tunnel->kind();
         if (request_stream) {
@@ -269,7 +328,7 @@ task<void> http_response_tail::dispatch_buffered(const route_table& routes, cons
 http_response_preparation http_response_tail::prepare(http_response& response, const http_server_options& options, const worker_ref& worker) const {
     const auto& request = *request_;
     const auto& active_policy = coding_policy();
-    const auto first_pass = prepare_representation(request, active_policy, alternative_service_, cors(options), response, options, worker);
+    const auto first_pass = prepare_representation(request, active_policy, alternative_service_, cors_policy_, response, options, worker);
     if (!first_pass.offload_) {
         auto policy = active_policy;
         buffered_response_recovery recovery;
@@ -307,7 +366,7 @@ task<prepared_application_response> http_response_tail::finish_prepare(const htt
         if (step.action_ == buffered_response_recovery_action::respond_error) {
             response = co_await effective_routes(routes).respond_error(request, *step.error_, effective_services(services));
         }
-        pass = prepare_representation(request, policy, alternative_service_, cors(options), response, options, services.worker());
+        pass = prepare_representation(request, policy, alternative_service_, cors_policy_, response, options, services.worker());
     }
 }
 

@@ -10,6 +10,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -34,6 +35,7 @@ namespace ruvia {
 
 class model_bytes;
 class model_string;
+class model_string_view;
 
 enum class bytes_encoding : std::uint8_t {
     base64,
@@ -83,6 +85,47 @@ struct ruvia_boxed_array_traits final : std::false_type {};
 
 template <typename t_type>
 inline constexpr bool is_ruvia_boxed_array = ruvia_boxed_array_traits<std::remove_cvref_t<t_type>>::value;
+
+template <typename t_type>
+struct model_output_traits : std::false_type {};
+
+template <typename t_type>
+inline constexpr bool is_model_span = false;
+
+template <typename element_type, std::size_t extent>
+inline constexpr bool is_model_span<std::span<const element_type, extent>> = true;
+
+template <typename t_type>
+inline constexpr bool is_model_sequence = is_ruvia_array<t_type> || is_ruvia_boxed_array<t_type> || is_model_span<std::remove_cvref_t<t_type>>;
+
+template <typename t_type>
+inline constexpr bool is_model_output_view = is_model_span<std::remove_cvref_t<t_type>>;
+
+template <typename t_type>
+inline constexpr bool is_model_output_only = std::same_as<std::remove_cvref_t<t_type>, model_string_view> || is_model_span<std::remove_cvref_t<t_type>> || model_output_traits<std::remove_cvref_t<t_type>>::value;
+
+// Check the source before an implicit conversion can hide a temporary owner.
+// Requiring an implicit span conversion also avoids unchecked narrowing to a fixed extent.
+template <typename value_type, typename source_type>
+concept model_view_source = (is_model_span<value_type> && std::ranges::borrowed_range<source_type> && std::convertible_to<source_type, value_type>) ||
+    (!is_model_span<value_type> && (std::is_lvalue_reference_v<source_type> || std::same_as<std::remove_cvref_t<source_type>, value_type>) && std::constructible_from<value_type, source_type>);
+
+template <typename value_type, typename... args>
+concept safe_model_arguments = (!is_model_output_only<value_type> || std::constructible_from<value_type, args...> ||
+                                   (sizeof...(args) == 1 && (std::same_as<std::remove_cvref_t<args>, value_type> && ...))) &&
+    (!is_model_output_view<value_type> || (sizeof...(args) == 0 && std::default_initializable<value_type>) ||
+        (sizeof...(args) == 1 && (model_view_source<value_type, args> && ...)));
+
+template <typename t_type>
+[[nodiscard]] bool model_values_equal(const t_type& left, const t_type& right) {
+    if constexpr (is_model_span<t_type>) {
+        return std::equal(left.begin(), left.end(), right.begin(), right.end(), model_values_equal<typename t_type::value_type>);
+    } else if constexpr (requires { model_output_traits<t_type>::equal(left, right); }) {
+        return model_output_traits<t_type>::equal(left, right);
+    } else {
+        return left == right;
+    }
+}
 
 template <typename t_type>
 struct ruvia_map_traits final : std::false_type {};
@@ -165,6 +208,7 @@ template <typename t_type>
 }
 
 template <typename value_type, typename... argument_types>
+    requires safe_model_arguments<value_type, argument_types&&...>
 [[nodiscard]] value_type make_model_value(argument_types&&... arguments) {
     if constexpr (sizeof...(argument_types) == 1 && (std::same_as<std::remove_cvref_t<argument_types>, value_type> && ...)) {
         return clone_model_value(std::forward<argument_types>(arguments)...);
@@ -763,7 +807,7 @@ inline constexpr bool is_ruvia_decimal = std::is_same_v<std::remove_cvref_t<t_ty
 // Leaf types whose move-assignment cannot throw (excludes dynamic JSON types
 // that may retain borrowed text on replacement).
 template <typename t_type>
-inline constexpr bool nothrow_model_move_leaf = std::is_scalar_v<t_type> || is_model_text<t_type> || std::same_as<t_type, model_bytes> ||
+inline constexpr bool nothrow_model_move_leaf = std::is_scalar_v<t_type> || is_model_text<t_type> || is_model_output_view<t_type> || std::same_as<t_type, model_bytes> ||
     std::same_as<t_type, uuid> || std::same_as<t_type, decimal> || is_chrono_timestamp<t_type> || is_civil_date<t_type>;
 
 // Moving a leaf cannot move a containing model. Its address can still be
@@ -771,18 +815,25 @@ inline constexpr bool nothrow_model_move_leaf = std::is_scalar_v<t_type> || is_m
 template <typename t_type>
 inline constexpr bool model_move_leaf = nothrow_model_move_leaf<t_type>;
 
-// Share one recursive schema walk, but never treat an external output view as
-// a dynamic token: only the latter can be promoted to owned storage.
-enum class model_borrow { json_token,
-    output_text };
+// These are independent: an output-only field can own its storage, and a
+// dynamic token can promote its backing text without changing its schema.
+enum class model_property { json_token,
+    output_view,
+    output_only };
 
-template <model_borrow kind, typename value_type, typename... ancestors>
-inline constexpr bool contains_model_borrow = kind == model_borrow::output_text
-    ? std::same_as<value_type, model_string_view>
-    : is_ruvia_json_value<value_type> || is_ruvia_json_object<value_type>;
+template <model_property kind, typename value_type, typename... ancestors>
+inline constexpr bool contains_model_property = [] {
+    if constexpr (kind == model_property::json_token) {
+        return is_ruvia_json_value<value_type> || is_ruvia_json_object<value_type>;
+    } else if constexpr (kind == model_property::output_view) {
+        return std::same_as<value_type, model_string_view> || is_model_output_view<value_type>;
+    } else {
+        return is_model_output_only<value_type>;
+    }
+}();
 
 template <typename value_type>
-inline constexpr bool contains_borrowable_json = contains_model_borrow<model_borrow::json_token, value_type>;
+inline constexpr bool contains_borrowable_json = contains_model_property<model_property::json_token, value_type>;
 
 template <typename value_type, typename arg_type>
 inline constexpr bool adopts_model_argument = std::same_as<value_type, arg_type>;
@@ -791,7 +842,11 @@ template <typename collection_type>
 struct model_collection_parse_access;
 
 template <typename t_type>
-inline constexpr bool model_field_value = is_model_text<t_type> || is_ruvia_bytes<t_type> || is_model_scalar<t_type> || is_ruvia_enum<t_type> || is_ruvia_uuid<t_type> || is_ruvia_decimal<t_type> || is_chrono_timestamp<t_type> || is_civil_date<t_type> || is_ruvia_json_value<t_type> || is_ruvia_json_object<t_type> || is_model<t_type> || is_tagged_variant<t_type>;
+inline constexpr bool model_field_value = is_model_text<t_type> || is_ruvia_bytes<t_type> || is_model_scalar<t_type> || is_ruvia_enum<t_type> || is_ruvia_uuid<t_type> || is_ruvia_decimal<t_type> || is_chrono_timestamp<t_type> || is_civil_date<t_type> || is_ruvia_json_value<t_type> || is_ruvia_json_object<t_type> || is_model<t_type> || is_tagged_variant<t_type> || model_output_traits<t_type>::value;
+
+template <typename element_type, std::size_t extent>
+inline constexpr bool model_field_value<std::span<const element_type, extent>> = !std::is_volatile_v<element_type> &&
+    (model_field_value<element_type> || std::same_as<element_type, std::string> || std::same_as<element_type, std::string_view>);
 
 template <typename t_type>
 inline constexpr bool is_model_field = model_field_value<std::remove_cvref_t<t_type>>;
@@ -898,6 +953,6 @@ template <typename t_type>
 concept model_field_type = detail::is_model_field<t_type>;
 
 template <typename t_type>
-concept model_input_field = model_field_type<t_type> && !detail::contains_model_borrow<detail::model_borrow::output_text, std::remove_cvref_t<t_type>>;
+concept model_input_field = model_field_type<t_type> && !detail::contains_model_property<detail::model_property::output_only, std::remove_cvref_t<t_type>>;
 
 }  // namespace ruvia

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -12,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "context/context_access.h"
@@ -22,6 +24,7 @@
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_cookie.h"
+#include "ruvia/http_cors.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_request.h"
@@ -31,6 +34,22 @@
 #include "ruvia/task.h"
 
 namespace ruvia {
+
+cors_middleware::cors_middleware(const http_cors_policy_options& config) :
+    policy_(std::make_shared<const http_cors_policy>(config)) {}
+
+cors_middleware::cors_middleware(const http_cors_policy_options& config, std::function<bool(std::string_view)> allow_origin) :
+    policy_(std::make_shared<const http_cors_policy>(config, std::move(allow_origin))) {}
+
+// Value registration still gives each worker its own callable.
+cors_middleware::cors_middleware(const cors_middleware& other) :
+    policy_(std::make_shared<const http_cors_policy>(*other.policy_)) {}
+
+task<void> cors_middleware::invoke(context& c, next& next_value) const {
+    detail::context_access::services(c).cors().bind(policy_);
+    co_await next_value();
+}
+
 namespace {
 
 inline constexpr std::size_t csrf_min_secret_size = 32;

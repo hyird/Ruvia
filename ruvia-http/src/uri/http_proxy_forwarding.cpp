@@ -95,7 +95,7 @@ std::string_view normalize_http_proxy_request_target(const http_request& request
         return request.authority();
     }
     const auto path = request.path();
-    const auto query = request.query_string();
+    const auto query = request.raw_query();
     const auto target = request.target();
     // An empty query is distinct from an absent query (RFC 3986 §6.2.3).
     if (query.empty() && !target.ends_with('?')) {

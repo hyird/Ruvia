@@ -6,6 +6,7 @@
 #include <exception>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <utility>
 
@@ -15,6 +16,7 @@
 #include "ruvia/context.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_content_negotiation.h"
+#include "ruvia/http_cors.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
@@ -47,9 +49,43 @@ struct context_request_lineage final {
     std::optional<std::chrono::steady_clock::time_point> pinned_arrival_{};
 };
 
+// The request tail, not a context or a middleware frame, spans every response
+// replacement. Pin the policy snapshot and borrow only the tail's own request.
+class context_cors_policy final {
+public:
+    context_cors_policy(const http_request& request, const http_cors_policy* host) noexcept :
+        request_(request),
+        host_(host) {}
+
+    [[nodiscard]] const http_cors_policy* host() const noexcept {
+        return host_;
+    }
+    void select_options_handler(bool selected) noexcept {
+        if (resource_options_ && !selected && plan_) {
+            plan_.emplace(request_);
+        }
+        resource_options_ = selected;
+    }
+    void automatic_options(std::uint32_t methods, std::span<const std::string_view> extensions) noexcept;
+    void bind(const std::shared_ptr<const http_cors_policy>& policy);
+    void apply(http_response& response) const;
+
+private:
+    void decide(const http_cors_policy& policy) const;
+
+    const http_request& request_;
+    const http_cors_policy* host_;
+    std::shared_ptr<const http_cors_policy> owner_;
+    // A tail may predate the parsed request (HTTP/1). Cache the host decision
+    // on first use, after dispatch has identified the OPTIONS resource.
+    mutable std::optional<http_cors_response_plan> plan_;
+    bool resource_options_{};
+};
+
 struct context_request_tail_state final {
     context_request_lineage lineage_{};
     dispatched_router_scope* router_scope_{};
+    context_cors_policy* cors_{};
     std::optional<http_response_coding_selection> response_coding_{};
 };
 
@@ -125,6 +161,8 @@ public:
             auto& scope = *tail_->router_scope_;
             scope.owner_ = std::move(owner);
             scope.router_ = router;
+            // The router takes over the callback's target, including misses.
+            tail_->cors_->select_options_handler(false);
         }
         bind_router(router);
     }
@@ -152,6 +190,10 @@ public:
 
     [[nodiscard]] request_io_metrics* io_metrics() const noexcept {
         return tail_ != nullptr ? tail_->lineage_.io_metrics_ : nullptr;
+    }
+
+    [[nodiscard]] context_cors_policy& cors() const noexcept {
+        return *tail_->cors_;
     }
 
     void disable_response_coding() const noexcept {

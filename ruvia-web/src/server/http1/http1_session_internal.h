@@ -32,7 +32,6 @@
 #include "ruvia/http1_server_request.h"
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http_content_negotiation.h"
-#include "ruvia/http_cors.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
@@ -860,7 +859,6 @@ private:
     // The connection/server owns an address-stable handle for the complete
     // route dispatch. Streaming must not acquire shared ownership per request.
     const worker_ref& worker_;
-    const http_cors_policy* cors_;
     const http1_request_sequence& request_sequence_;
     http1_request_body_consumption unread_consumption_;
     http1_framing_kind framing_{http1_framing_kind::chunked};

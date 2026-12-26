@@ -151,7 +151,7 @@ task<std::optional<http_connection_close>> worker_connections::serve_requests(ht
         // The active request's first bytes have arrived, even if reserving
         // space to retain them failed.
         const auto request_start = options_.access_log_.callback_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        http_response_tail tail(parsed_value.request(), request_start);
+        http_response_tail tail(parsed_value.request(), request_start, options_.cors());
         auto request_services = base_route_services.make_request_services();
         tail.bind_services(request_services);
         http_response response;

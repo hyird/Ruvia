@@ -244,7 +244,7 @@ TEST(Ruvia, http2_public_streaming_known_length_and_repeated_push_leases) {
             const auto pushed = peers.server_.submit_push_request(parent_id, {.authority_ = "example.test", .target_ = "/asset?version=1", .headers_ = headers});
             ASSERT_TRUE(pushed.has_value());
             const auto req = pushed->build_request();
-            EXPECT_TRUE(req.path() == "/asset" && req.query_string() == "version=1" && req.header("cookie") == "a=1" && req.header("host") == "EXAMPLE.test:443");
+            EXPECT_TRUE(req.path() == "/asset" && req.raw_query() == "version=1" && req.header("cookie") == "a=1" && req.header("host") == "EXAMPLE.test:443");
             ASSERT_EQ(submit_buffered_response(peers.server_, pushed->stream_id(), ruvia::http_response{}), ruvia::http_submit_status::accepted);
             peers.to_client();
             const auto clog = drain_log(peers.client_);

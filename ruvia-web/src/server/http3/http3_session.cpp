@@ -767,8 +767,8 @@ task<void> http3_session::dispatch_one(http_stream_id stream_id) {
             void emplace_body_reader(std::optional<body_reader_binding<body_reader_type>>& storage, http_interim_response_output* continue_output) const {
                 storage.emplace(session_.services_.worker_, session_, stream_, signal_, continue_output);
             }
-            void emplace_response_sink(std::optional<response_sink_type>& storage, http_known_method method, worker_codecs& codecs, http_response_coding_selection coding, const compression_config* compression, const http_cors_policy* cors) const {
-                storage.emplace(session_, stream_, signal_, method, codecs, coding, compression, cors);
+            void emplace_response_sink(std::optional<response_sink_type>& storage, http_known_method method, worker_codecs& codecs, http_response_coding_selection coding, const compression_config* compression) const {
+                storage.emplace(session_, stream_, signal_, method, codecs, coding, compression);
             }
             void reset_stream(bool cancelled) const noexcept {
                 session_.reset_stream(stream_.id(), cancelled ? http3_error_code::request_cancelled : http3_error_code::internal_error);

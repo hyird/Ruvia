@@ -44,7 +44,6 @@
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http_content_negotiation.h"
-#include "ruvia/http_cors.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
@@ -715,7 +714,6 @@ response_stream_sink::response_stream_sink(http1_route_dispatch& dispatch, http_
     head_(head),
     scanner_entry_(dispatch.scanner_entry_),
     worker_(dispatch.base_route_services_.worker()),
-    cors_(dispatch.tail_.cors(dispatch.options_)),
     request_sequence_(dispatch.request_sequence_),
     unread_consumption_(unread_consumption),
     request_body_(request_body),
@@ -880,7 +878,7 @@ task<void> response_stream_sink::commit_head(http_response_trailer_intent traile
     ensure_peer_writable();
 
     co_await commit_streaming_response_head(
-        state_, compression_, cors_,
+        state_, compression_,
         [this] {
         ensure_peer_writable();
     },

@@ -24,33 +24,13 @@
 #include "ruvia/websocket_protocol.h"
 
 namespace ruvia::detail {
-namespace {
 
-// Without parameter names, equality means the same trie slot: literal children
-// compare canonically, parameters share one child, and wildcards share one slot.
-// Other overlaps have a deterministic literal-before-parameter-before-wildcard
-// winner and are not conflicts.
-[[nodiscard]] bool route_patterns_equivalent(std::string_view left, std::string_view right, bool compare_param_names) noexcept {
-    for (;;) {
-        std::string_view left_segment;
-        std::string_view left_rest;
-        std::string_view right_segment;
-        std::string_view right_rest;
-        const auto has_left = split_path_segment(left, left_segment, left_rest);
-        const auto has_right = split_path_segment(right, right_segment, right_rest);
-        if (!has_left || !has_right) {
-            return has_left == has_right;
-        }
-        const auto kind = classify_route_segment(left_segment);
-        if (kind != classify_route_segment(right_segment) || ((kind == route_segment_kind::literal || compare_param_names) && !uri_paths_equivalent(left_segment, right_segment))) {
-            return false;
-        }
-        left = left_rest;
-        right = right_rest;
+std::shared_ptr<const route_param_predicate> make_route_param_predicate(std::string_view name, move_only_function<bool(std::string_view) const> test) {
+    if (name.empty() || !test) {
+        throw std::invalid_argument("where requires a parameter name and a predicate");
     }
+    return std::make_shared<const route_param_predicate>(std::string(name), std::move(test));
 }
-
-}  // namespace
 
 websocket_route_endpoint::websocket_route_endpoint(route_stream_handler::invoke_type invoke, websocket_route_config&& config) :
     invoke_(invoke),
@@ -86,11 +66,18 @@ detail::router::router() :
 
 detail::router::~router() = default;
 
-std::size_t detail::router::append_route_middlewares(std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares) {
+void detail::router::append_route_middlewares(route_entry& route, std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares) {
     const auto offset = route_middleware_descriptors_.size();
     std::size_t body_limit = 0;
     for (const auto middlewares : {controller_middlewares, route_middlewares}) {
         for (const auto& descriptor : middlewares) {
+            if (const auto& rule = descriptor.matcher()) {
+                if (!route.dynamic()) {
+                    throw std::invalid_argument("where requires a dynamic route");
+                }
+                route.predicates_.push_back({rule});
+                continue;
+            }
             // Body policies take effect before any request middleware runs.
             const auto declared_limit = descriptor.request_body_limit();
             if (declared_limit != 0 && (body_limit == 0 || declared_limit < body_limit)) {
@@ -110,7 +97,7 @@ std::size_t detail::router::append_route_middlewares(std::span<const controller_
         }
     }
     route_middleware_ranges_.push_back({offset, route_middleware_descriptors_.size() - offset});
-    return body_limit;
+    route.max_request_body_bytes_ = body_limit;
 }
 
 void detail::router::declare_controllers(std::span<const controller_registrar> registrars) {
@@ -158,7 +145,6 @@ void detail::router::validate_route_target(http_known_method method, std::string
 }
 
 detail::compiled_route_plan_ptr_type detail::router::compile(const app_configuration& configuration) {
-    validate_no_dynamic_route_conflict();
     build_middleware_frames(configuration.middlewares_);
     auto& plan = *plan_;
     if (configuration.error_handler_) {
@@ -203,32 +189,36 @@ void detail::router::register_endpoint(std::size_t slot, http_known_method metho
 
     auto& routes = plan_->routes_;
     const auto* tunnel = endpoint.tunnel();
-    auto hash = route_table::route_hash(method, route_table::path_hash(tunnel == nullptr ? std::string_view(path) : tunnel->protocol()));
-    if (!method_token.empty()) {
-        hash ^= route_table::path_hash(method_token);
-    }
-    for (std::size_t i = 0; i < route_hashes_.size(); ++i) {
-        if (route_hashes_[i] != hash) {
-            continue;
+    const bool dynamic = (tunnel == nullptr || !tunnel->protocol().empty()) && is_dynamic_path(path);
+    std::uint64_t hash = 0;
+    if (!dynamic) {
+        // Dynamic conflicts are checked where their canonical trie paths meet.
+        hash = route_table::route_hash(method, route_table::path_hash(tunnel == nullptr ? path : tunnel->protocol()));
+        if (!method_token.empty()) {
+            hash ^= route_table::path_hash(method_token);
         }
-        const auto& registered = routes[i];
-        if (registered.method() != method || registered.method_token() != method_token) {
-            continue;
-        }
-        if (tunnel != nullptr) {
-            const auto* registered_tunnel = registered.endpoint().tunnel();
-            if (registered_tunnel != nullptr && registered_tunnel->protocol() == tunnel->protocol() && (tunnel->protocol().empty() ? registered.path() == path || http_authorities_equal(path, registered.path(), std::nullopt) : route_patterns_equivalent(registered.path(), path, /*compare_param_names=*/true))) {
-                throw std::invalid_argument("duplicate CONNECT route registration");
+        for (std::size_t i = 0; i < route_hashes_.size(); ++i) {
+            if (route_hashes_[i] != hash) {
+                continue;
             }
-        } else if (route_patterns_equivalent(registered.path(), path, /*compare_param_names=*/true)) {
-            throw std::invalid_argument("duplicate route registration");
+            const auto& registered = routes[i];
+            if (registered.dynamic() || registered.method() != method || registered.method_token() != method_token) {
+                continue;
+            }
+            if (tunnel != nullptr) {
+                const auto* registered_tunnel = registered.endpoint().tunnel();
+                if (registered_tunnel != nullptr && registered_tunnel->protocol() == tunnel->protocol() && (tunnel->protocol().empty() ? registered.path() == path || http_authorities_equal(path, registered.path(), std::nullopt) : uri_paths_equivalent(registered.path(), path))) {
+                    throw std::invalid_argument("duplicate CONNECT route registration");
+                }
+            } else if (uri_paths_equivalent(registered.path(), path)) {
+                throw std::invalid_argument("duplicate route registration");
+            }
         }
     }
 
-    const bool dynamic = (tunnel == nullptr || !tunnel->protocol().empty()) && is_dynamic_path(path);
     const auto index = routes.size();
-    const auto max_request_body_bytes = append_route_middlewares(controller_middlewares, route_middlewares);
-    routes.emplace_back(route_entry::init_type{.index_ = index, .controller_ = slot, .method_ = method, .method_token_ = method_token, .path_ = path, .endpoint_ = std::move(endpoint), .dynamic_ = dynamic, .max_request_body_bytes_ = max_request_body_bytes});
+    auto& route = routes.emplace_back(route_entry::init_type{.index_ = index, .controller_ = slot, .method_ = method, .method_token_ = method_token, .path_ = path, .endpoint_ = std::move(endpoint), .dynamic_ = dynamic});
+    append_route_middlewares(route, controller_middlewares, route_middlewares);
     route_hashes_.push_back(hash);
 }
 
@@ -362,33 +352,6 @@ enum class middleware_scope_coverage : std::uint8_t {
 }
 
 }  // namespace
-
-void detail::router::validate_no_dynamic_route_conflict() const {
-    const auto& routes = plan_->routes_;
-    for (std::size_t i = 0; i < routes.size(); ++i) {
-        const auto& left = routes[i];
-        if (!left.dynamic()) {
-            continue;
-        }
-        const auto* left_tunnel = left.endpoint().tunnel();
-        for (std::size_t j = i + 1; j < routes.size(); ++j) {
-            const auto& right = routes[j];
-            if (!right.dynamic() || left.method() != right.method()) {
-                continue;
-            }
-            // Upgrade-protocol tunnel routes (connect-udp) share one lookup trie
-            // per protocol; every other dynamic route shares one per method.
-            // Routes in different tries never compete for a request.
-            const auto* right_tunnel = right.endpoint().tunnel();
-            if ((left_tunnel == nullptr) != (right_tunnel == nullptr) || (left_tunnel != nullptr && left_tunnel->protocol() != right_tunnel->protocol())) {
-                continue;
-            }
-            if (route_patterns_equivalent(left.path(), right.path(), /*compare_param_names=*/false)) {
-                throw std::invalid_argument(("conflicting dynamic routes match the same requests with equal precedence: " + describe_route(left.method(), left.path()) + " and " + describe_route(right.method(), right.path())).c_str());
-            }
-        }
-    }
-}
 
 void detail::router::build_middleware_frames(std::span<const owned_middleware_descriptor> registrations) {
     auto& plan = *plan_;
@@ -599,11 +562,34 @@ void detail::router::insert_dynamic(compiled_route_plan::dynamic_node_type& root
     auto* node_value = &root;
     auto& plan = *plan_;
 
+    // All entries have their final addresses. Bind names to capture slots once,
+    // not on each request, and keep equal-shape predicates at the same leaf.
+    const auto bind = [&route](const route_entry*& head) {
+        for (auto& binding : route.predicates_) {
+            const auto names = route.param_names();
+            const auto& name = binding.rule_->name_;
+            const auto it = std::ranges::find(names, name);
+            if (it == names.end() || std::find(it + 1, names.end(), name) != names.end()) {
+                throw std::invalid_argument("where requires exactly one route parameter named " + name);
+            }
+            binding.capture_ = static_cast<std::size_t>(it - names.begin());
+        }
+        if (route.predicates_.empty()) {
+            for (auto* other = head; other; other = other->alternative_) {
+                if (other->predicates_.empty()) {
+                    throw std::invalid_argument("conflicting dynamic routes match the same requests with equal precedence: " + describe_route(other->method(), other->path()) + " and " + describe_route(route.method(), route.path()));
+                }
+            }
+        }
+        route.alternative_ = head;
+        head = &route;
+    };
+
     while (true) {
         std::string_view segment;
         std::string_view rest;
         if (!split_path_segment(path, segment, rest)) {
-            node_value->route_index_ = route.index();
+            bind(node_value->route_);
             return;
         }
         const auto kind = classify_route_segment(segment);
@@ -612,7 +598,7 @@ void detail::router::insert_dynamic(compiled_route_plan::dynamic_node_type& root
                 throw std::invalid_argument("wildcard route segment must be final");
             }
             append_dynamic_param_name(route, "*");
-            node_value->wildcard_route_index_ = route.index();
+            bind(node_value->wildcard_);
             return;
         }
         if (kind == route_segment_kind::param) {
@@ -642,7 +628,7 @@ void detail::router::insert_dynamic(compiled_route_plan::dynamic_node_type& root
         }
 
         if (rest.empty()) {
-            node_value->route_index_ = route.index();
+            bind(node_value->route_);
             return;
         }
         path = rest;

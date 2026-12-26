@@ -293,8 +293,70 @@ template <typename m>
 concept any_mw_value_accepted = requires(ruvia::application& a, m&& v) { a.use(std::move(v)); } || requires(ruvia::router& r, m&& v) { r.use(std::move(v)); } || requires(ruvia::router& r, m&& v) { r.get("/api", std::move(v), &parameter); } || requires(ruvia::route_group<>& g, m&& v) { g.use(std::move(v)); } || requires(ruvia::route_group<>& g, m&& v) { g.get("/items", std::move(v), &parameter); } || requires(ruvia::router& r, m&& v) { r.group("/api", std::move(v)); } || requires(ruvia::route_group<>& g, m&& v) { g.group("/v1", std::move(v)); };
 static_assert(!any_mw_value_accepted<move_only_header_middleware> && mw_value_accepted<conditional_throw_copyable_middleware>);
 
+ruvia::task<void> run_live_route_predicates(asio::io_context& io, const ruvia::event_loop_ref& loop) {
+    std::string_view admin = "console", subscription = "feed";
+    ruvia::router routes(loop.worker());
+    auto group = routes.group("/:path", ruvia::where("path", [&admin](std::string_view value) {
+        return value == admin;
+    }));
+    group.get("/", [](ruvia::buffered_context& c) {
+        return c.text("admin");
+    });
+    group.get("/items/:id", &parameter);
+    routes.get("/:path", ruvia::where("path", [&subscription](std::string_view value) {
+        return value == subscription;
+    }),
+        [](ruvia::buffered_context& c) {
+        return c.text("subscription");
+    });
+    routes.freeze();
+    co_await with_h1_server(io, loop, {.request_stream_ = [&routes](ruvia::request_stream& stream) {
+        return routes.dispatch(stream);
+    }},
+        {}, [&admin, &subscription](ruvia::http_client& client, asio::ip::tcp::endpoint, ruvia::http_server&) -> ruvia::task<void> {
+        co_await check(client, "GET", "/console", ruvia::http_status::ok, "admin");
+        co_await check(client, "GET", "/feed", ruvia::http_status::ok, "subscription");
+        co_await check(client, "GET", "/console/items/42", ruvia::http_status::ok, "42");
+        admin = "dashboard";
+        subscription = "updates";
+        for (const auto path : {"/console", "/feed", "/console/items/42"}) {
+            for (const auto method : {"GET", "HEAD", "POST", "OPTIONS"}) {
+                auto response = unwrap_client(co_await client.executor().request(method, path).send());
+                EXPECT_EQ(response.status(), ruvia::http_status::not_found) << method << " " << path;
+                EXPECT_FALSE(response.header("Allow"));
+                (void)unwrap_client(co_await response.bytes());
+            }
+        }
+        co_await check(client, "GET", "/dashboard", ruvia::http_status::ok, "admin");
+        co_await check(client, "GET", "/updates", ruvia::http_status::ok, "subscription");
+        co_await check(client, "GET", "/dashboard/items/87", ruvia::http_status::ok, "87");
+        for (const auto path : {"/dashboard", "/updates"}) {
+            co_await check(client, "HEAD", path, ruvia::http_status::ok, "");
+            for (const auto method : {"POST", "OPTIONS"}) {
+                auto response = unwrap_client(co_await client.executor().request(method, path).send());
+                EXPECT_EQ(response.status(), std::string_view(method) == "OPTIONS" ? ruvia::http_status::no_content : ruvia::http_status::method_not_allowed);
+                EXPECT_EQ(response.header("Allow"), "GET, HEAD, OPTIONS");
+                (void)unwrap_client(co_await response.bytes());
+            }
+        }
+        subscription = admin;
+        auto ambiguous = unwrap_client(co_await client.executor().get("/dashboard").send());
+        EXPECT_EQ(ambiguous.status(), ruvia::http_status::internal_server_error);
+        (void)unwrap_client(co_await ambiguous.bytes());
+    });
+}
+
 ruvia::task<void> run_freeze_ambiguity_and_rollback(asio::io_context& io, const ruvia::event_loop_ref& loop) {
     const auto worker = loop.worker();
+    EXPECT_THROW((void)ruvia::where("id", nullptr), std::invalid_argument);
+    for (const auto path : {"/items", "/items/:other", "/items/:id/:id"}) {
+        ruvia::router invalid(worker);
+        invalid.get(path, ruvia::where("id", [](std::string_view value) {
+            return value == "allowed";
+        }),
+            &parameter);
+        EXPECT_THROW(invalid.freeze(), std::invalid_argument) << path;
+    }
     for (const auto other : {"/items/:second", "/%69tems/:first"}) {
         ruvia::router c(worker);
         c.add("GET", "/items/:first", &parameter);
@@ -436,6 +498,10 @@ ruvia::task<void> run_representation_policy_and_rate_limit(asio::io_context& io,
         co_return select(c);
     };
     def_routes.get("/def/plain", buffered);
+    def_routes.options("/def/manual", buffered);
+    def_routes.on_not_found([](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+        co_return c.text("fallback");
+    });
     def_routes.add<scoped_header>("GET", "/def/middleware", buffered);
     def_routes.add("GET", "/def/stream", [&](ruvia::stream_context& c) -> ruvia::task<void> {
         c.respond(select(c));
@@ -452,13 +518,20 @@ ruvia::task<void> run_representation_policy_and_rate_limit(asio::io_context& io,
             EXPECT_TRUE(r.status() == ruvia::http_status::ok && r.header("Content-Encoding") == "gzip" && r.header("Access-Control-Allow-Origin") == "*" && unwrap_client(co_await r.bytes()).size() < text_body.size()) << path;
         }
         auto pf = unwrap_client(co_await client.executor().request("OPTIONS", "/text").set_header("Origin", "https://site.test").set_header("Access-Control-Request-Method", "GET").send());
-        EXPECT_TRUE(pf.status() == ruvia::http_status::no_content && pf.header("Access-Control-Allow-Origin") == "*");
+        EXPECT_TRUE(pf.status() == ruvia::http_status::no_content && pf.header("Access-Control-Allow-Origin") == "*" && pf.header("Access-Control-Allow-Methods") == "GET");
         (void)unwrap_client(co_await pf.bytes());
         co_await check(client, "GET", "/text", ruvia::http_status::ok, text_body);
         auto r406 = unwrap_client(co_await client.executor().get("/text").set_header("Accept-Encoding", "unknown-coding;q=1, gzip;q=0, deflate;q=0, br;q=0, zstd;q=0, identity;q=0").send());
         EXPECT_TRUE(r406.status() == ruvia::http_status::not_acceptable && co_await read_response_text(r406) == "custom-406:router-owned");
         auto lim = unwrap_client(co_await client.executor().get("/missing").send());
         EXPECT_TRUE(lim.status() == ruvia::http_status::too_many_requests && lim.header("Retry-After").has_value() && co_await read_response_text(lim) == "router error");
+        for (const bool matched : {true, false}) {
+            auto preflight = unwrap_client(co_await client.executor().request("OPTIONS", matched ? "/def/manual" : "/def/missing").set_header("Origin", "https://site.test").set_header("Access-Control-Request-Method", "PUT").send());
+            EXPECT_EQ(preflight.status(), ruvia::http_status::ok);
+            EXPECT_EQ(preflight.header("Access-Control-Allow-Origin").has_value(), matched);
+            EXPECT_EQ(preflight.header("Access-Control-Allow-Methods") == "PUT", matched);
+            EXPECT_EQ(co_await read_response_text(preflight), matched ? "selected" : "fallback");
+        }
         for (const auto p : {"/def/plain", "/def/middleware", "/def/stream"}) {
             auto r = unwrap_client(co_await client.executor().get(p).send());
             EXPECT_TRUE(r.status() == ruvia::http_status::ok && !r.header("X-Temporary-Policy").has_value() && r.header("X-Published-Policy") == "later" && co_await read_response_text(r) == "selected") << p;
@@ -942,6 +1015,9 @@ ruvia::task<void> run_group_level_models(asio::io_context& io, const ruvia::even
 
 TEST(Ruvia, public_router_dispatches_parameters_bodies_streams_methods_middleware_and_client_aliases) {
     request_stream_test::run_io_loop<&public_router_test::run_dispatch_and_client_aliases>();
+}
+TEST(Ruvia, public_router_uses_live_predicates_for_sibling_paths_groups_and_method_probes) {
+    request_stream_test::run_io_loop<&public_router_test::run_live_route_predicates>();
 }
 TEST(Ruvia, public_router_freeze_rejects_ambiguity_and_rolls_back_lifetimes) {
     request_stream_test::run_io_loop<&public_router_test::run_freeze_ambiguity_and_rollback>();

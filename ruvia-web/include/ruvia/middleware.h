@@ -8,12 +8,15 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <utility>
 
 #include "ruvia/borrowed_text.h"
+#include "ruvia/fixed_string.h"
 #include "ruvia/function_ref.h"
+#include "ruvia/move_only_function.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_services.h"
 
@@ -39,6 +42,36 @@ public:
     static constexpr std::size_t ruvia_request_body_limit_bytes = max_bytes;
 };
 
+namespace detail {
+
+class controller_middleware_descriptor;
+struct route_param_predicate;
+
+[[nodiscard]] std::shared_ptr<const route_param_predicate> make_route_param_predicate(std::string_view name, move_only_function<bool(std::string_view) const> test);
+
+}  // namespace detail
+
+// A controller declares where<"name", predicate>; an explicit router can
+// also supply where("name", closure). The plan shares the immutable predicate
+// across workers. Its argument is the decoded capture, borrowed for the call.
+template <fixed_string name = "", auto predicate = nullptr>
+class where final {
+public:
+    where()
+        requires(!name.empty())
+        :
+        rule_(detail::make_route_param_predicate(name.view(), predicate)) {}
+
+    where(std::string_view parameter, move_only_function<bool(std::string_view) const> test)
+        requires(name.empty() && std::same_as<decltype(predicate), std::nullptr_t>)
+        :
+        rule_(detail::make_route_param_predicate(parameter, std::move(test))) {}
+
+private:
+    friend class detail::controller_middleware_descriptor;
+    std::shared_ptr<const detail::route_param_predicate> rule_;
+};
+
 struct middleware_scope_options final {
     borrowed_text prefix_{};
 };
@@ -46,6 +79,12 @@ struct middleware_scope_options final {
 namespace detail {
 struct next_access;
 struct pipeline_coordinator_state;
+
+template <typename policy_type>
+inline constexpr bool is_route_matcher = false;
+
+template <fixed_string name, auto predicate>
+inline constexpr bool is_route_matcher<where<name, predicate>> = true;
 
 struct next_state final {
     enum class invocation_type : std::uint8_t {
@@ -187,17 +226,15 @@ private:
 template <typename middleware_type>
 concept middleware = std::is_class_v<middleware_type> && std::is_final_v<middleware_type> && (requires { static_cast<task<void> (middleware_type::*)(context&, next&)>(&middleware_type::invoke); } || requires { static_cast<task<void> (middleware_type::*)(context&, next&) const>(&middleware_type::invoke); });
 template <typename policy_type>
-concept route_policy = std::is_class_v<policy_type> && std::is_final_v<policy_type> && !middleware<policy_type> && requires {
+concept route_policy = std::is_class_v<policy_type> && std::is_final_v<policy_type> && !middleware<policy_type> && (detail::is_route_matcher<policy_type> || requires {
     { policy_type::ruvia_request_body_limit_bytes } -> std::convertible_to<std::size_t>;
-};
+});
 
 template <typename modifier_type>
 concept route_modifier = middleware<std::remove_cvref_t<modifier_type>> || route_policy<std::remove_cvref_t<modifier_type>>;
 
 // Internal startup-time middleware descriptor.
 namespace detail {
-
-class controller_middleware_descriptor;
 
 template <middleware middleware_type, typename args_type>
 [[nodiscard]] controller_middleware_descriptor describe_middleware(const void* args) noexcept;
@@ -215,6 +252,18 @@ public:
     // retained middleware snapshot, or is null when default-constructed.
     using create_type = void* (*)(const void* args);
     using destroy_type = void (*)(void*) noexcept;
+
+    template <fixed_string name, auto predicate>
+    explicit controller_middleware_descriptor(where<name, predicate> policy) :
+        matcher_(std::move(policy.rule_)) {
+        if (!matcher_) {
+            throw std::invalid_argument("empty route parameter predicate");
+        }
+    }
+
+    [[nodiscard]] const std::shared_ptr<const route_param_predicate>& matcher() const noexcept {
+        return matcher_;
+    }
 
     [[nodiscard]] invoke_type invoke() const noexcept {
         return invoke_;
@@ -278,6 +327,7 @@ private:
     bool uses_route_rate_limit_{false};
     bool runs_on_unmatched_requests_{false};
     std::shared_ptr<const void> retained_state_{};
+    std::shared_ptr<const route_param_predicate> matcher_{};
 };
 
 // Only host registrations have a path scope. The configuration outlives all
@@ -398,9 +448,11 @@ template <route_policy policy_type>
 }
 
 template <route_modifier modifier_type>
-[[nodiscard]] controller_middleware_descriptor make_route_modifier_descriptor() noexcept {
+[[nodiscard]] controller_middleware_descriptor make_route_modifier_descriptor() {
     using raw_type = std::remove_cvref_t<modifier_type>;
-    if constexpr (route_policy<raw_type>) {
+    if constexpr (is_route_matcher<raw_type>) {
+        return controller_middleware_descriptor(raw_type{});
+    } else if constexpr (route_policy<raw_type>) {
         return describe_route_policy<raw_type>();
     } else {
         return make_middleware_descriptor<raw_type>();
@@ -422,7 +474,9 @@ template <typename modifier_type>
 [[nodiscard]] controller_middleware_descriptor make_route_modifier_descriptor_value(modifier_type&& value) {
     using raw_type = std::remove_cvref_t<modifier_type>;
     static_assert(route_modifier<raw_type>, "route modifier value must satisfy middleware or route_policy");
-    if constexpr (route_policy<raw_type>) {
+    if constexpr (is_route_matcher<raw_type>) {
+        return controller_middleware_descriptor(std::forward<modifier_type>(value));
+    } else if constexpr (route_policy<raw_type>) {
         return describe_route_policy<raw_type>();
     } else if constexpr (elide_middleware_snapshot<modifier_type>()) {
         return make_middleware_descriptor<raw_type>();

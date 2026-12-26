@@ -34,6 +34,31 @@ RUVIA_MODEL(url_binary_model, RUVIA_REQUIRED_FIELD(value, ruvia::model_bytes, RU
 RUVIA_MODEL(comparable_model, RUVIA_OPTIONAL_FIELD(number, std::int32_t, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(text, ruvia::model_string, RUVIA_NULLABLE));
 RUVIA_MODEL(comparable_tree, RUVIA_REQUIRED_FIELD(value, std::int32_t), RUVIA_OPTIONAL_FIELD(items, ruvia::model_array<comparable_model>), RUVIA_OPTIONAL_FIELD(children, ruvia::model_boxed_array<comparable_tree>));
 
+using number_view = std::span<const int>;
+using fixed_number_view = std::span<const int, 2>;
+RUVIA_MODEL(number_views,
+    RUVIA_REQUIRED_FIELD(pair, fixed_number_view),
+    RUVIA_OPTIONAL_FIELD(data, number_view, RUVIA_MIN(2, "too few"), RUVIA_EACH(RUVIA_MIN(0, "negative"))));
+
+template <typename source>
+concept can_set_numbers = requires(number_views& item, source&& value) { item.set<"data">(std::forward<source>(value)); };
+template <typename source>
+concept can_set_pair = requires(number_views& item, source&& value) { item.set<"pair">(std::forward<source>(value)); };
+template <typename model>
+concept can_ensure_numbers = requires(model& item) { item.template ensure<"data">(); };
+template <typename source>
+concept can_insert_number_view = requires(ruvia::model_array<number_view>& a, source&& v) { a.push_back(std::forward<source>(v)); } ||
+    requires(ruvia::model_array<number_view>& a, source&& v) { a.emplace_back(std::forward<source>(v)); } ||
+    requires(ruvia::model_array<number_view>& a, source&& v) { a.resize(2, std::forward<source>(v)); } ||
+    requires(ruvia::model_boxed_array<number_view>& a, source&& v) { a.emplace_back(std::forward<source>(v)); } ||
+    requires(ruvia::model_map<number_view>& m, source&& v) { m.insert_or_assign("a", std::forward<source>(v)); };
+
+static_assert(can_set_numbers<std::vector<int>&> && can_set_numbers<const std::vector<int>&> && can_set_numbers<std::span<int>>);
+static_assert(!can_set_numbers<std::vector<int>> && !can_set_numbers<const std::vector<int>> && !can_set_numbers<std::array<int, 2>>);
+static_assert(can_set_pair<std::array<int, 2>&> && !can_set_pair<std::array<int, 2>> && !can_set_pair<std::vector<int>&>);
+static_assert(!can_ensure_numbers<number_views>);
+static_assert(!can_insert_number_view<std::vector<int>> && !can_insert_number_view<std::array<int, 2>>);
+
 bool invalid_format(const auto& r) {
     return !r.has_value() && r.error().code() == ruvia::model_parse_error::code_type::invalid_format;
 }
@@ -293,6 +318,43 @@ TEST(Ruvia, model_bytes_and_string_ownership_aliasing_and_json_encoding) {
     bm.set<"bytes">(std::vector<std::byte>(128, std::byte{7}));
     bm.ensure<"bytes">().assign(bm.get<"bytes">().view().subspan(1));
     EXPECT_EQ(bm.get<"bytes">().size(), 127U);
+}
+
+TEST(Ruvia, model_span_fields_preserve_presence_and_borrowed_elements_across_copy_and_take) {
+    std::array pair{3, 4};
+    const std::array other{3, 4};
+    const std::vector<int> numbers{-1};
+    number_views source;
+    EXPECT_FALSE(source.optional<"pair">());
+    EXPECT_THROW((void)source.get<"pair">(), std::logic_error);
+    source.set<"pair">(pair).set<"data">(numbers);
+    ruvia::validator checks;
+    ruvia::validate_model(source, checks);
+    ASSERT_EQ(checks.issues().size(), 2U);
+    EXPECT_EQ(checks.issues()[0].field(), "data");
+    EXPECT_EQ(checks.issues()[1].field(), "data[0]");
+
+    auto copy = source.clone();
+    copy.set<"pair">(other);
+    EXPECT_EQ(copy, source);
+    pair[1] = 7;
+    EXPECT_NE(copy, source);
+    const auto taken = std::move(source).take<"pair">();
+    EXPECT_EQ(taken.data(), pair.data());
+    EXPECT_FALSE(source.has_value<"pair">());
+    EXPECT_EQ(ruvia::to_json(taken), "[3,7]");
+    ASSERT_TRUE(copy.has_value<"data">());
+    EXPECT_EQ(copy.get<"data">()->data(), numbers.data());
+
+    ruvia::model_array<number_view> groups;
+    groups.push_back(taken);
+    groups.emplace_back(numbers);
+    groups.resize(3, other);
+    ruvia::model_map<ruvia::model_array<number_view>> by_name;
+    by_name.insert_or_assign("group", std::move(groups));
+    const auto borrowed = by_name.clone();
+    EXPECT_EQ(borrowed.at("group").front().data(), pair.data());
+    EXPECT_EQ(ruvia::to_json(borrowed), R"({"group":[[3,7],[-1],[3,4]]})");
 }
 
 TEST(Ruvia, model_containers_lifecycle_ranges_bool_span_and_zero_copy_contracts) {
