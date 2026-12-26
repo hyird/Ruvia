@@ -572,9 +572,7 @@ TEST_P(maria_query_live_test, correlated_exists_subquery_and_union_shadowing_pag
 INSTANTIATE_TEST_SUITE_P(database, maria_query_live_test, ::testing::Values(db_driver::mariadb));
 #endif
 
-INSTANTIATE_TEST_SUITE_P(database, query_live_test, ::testing::ValuesIn(test::database_drivers), [](const auto& info) {
-    return info.param == db_driver::postgresql ? "PostgreSQL" : "MariaDB";
-});
+INSTANTIATE_TEST_SUITE_P(database, query_live_test, ::testing::ValuesIn(test::database_drivers), test::database_driver_name);
 
 }  // namespace
 }  // namespace db_query_test

@@ -14,6 +14,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -393,9 +394,7 @@ TEST_P(migration_live_test, serializes_deployers_and_releases_session_locks) {
     use_database(take_gate);
 }
 
-INSTANTIATE_TEST_SUITE_P(database, migration_live_test, ::testing::ValuesIn(database_drivers), [](const auto& info) {
-    return info.param == db_driver::postgresql ? "PostgreSQL" : "MariaDB";
-});
+INSTANTIATE_TEST_SUITE_P(database, migration_live_test, ::testing::ValuesIn(database_drivers), test::database_driver_name);
 }  // namespace db_migration_live_tests
 
 TEST(Ruvia, db_statement_io_mid_result_drop_idle_close_and_error_redaction) {
@@ -554,7 +553,7 @@ TEST(Ruvia, db_postgresql_prepared_cache_reuse_and_stale_revalidation) {
     }
 
     // 2. Outside tx: 0A000/RevalidateCachedQuery and 26000/FetchPreparedStatement auto-retry; ExecInitNode 0A000 does NOT retry.
-    for (const auto [st, routine, should_retry] : std::array{std::tuple{"0A000", "RevalidateCachedQuery", true}, std::tuple{"26000", "FetchPreparedStatement", true}, std::tuple{"0A000", "ExecInitNode", false}}) {
+    for (const auto& [st, routine, should_retry] : std::array{std::tuple{"0A000", "RevalidateCachedQuery", true}, std::tuple{"26000", "FetchPreparedStatement", true}, std::tuple{"0A000", "ExecInitNode", false}}) {
         peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {{.rows_ = {"a"}}, {.rows_ = {"b"}}, {.error_ = "err", .sql_state_ = st, .routine_ = routine}, {.rows_ = {"c"}}});
         test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& c) -> task<void> {
             auto ex = c.executor();

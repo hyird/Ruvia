@@ -367,7 +367,10 @@ TEST(Ruvia, http1_native_file_write_bounds_the_queue_and_preserves_accepted_byte
     const ruvia::test::scoped_temp_directory dir("ruvia-joined-file-write");
     const auto path = dir.path() / "input";
     write_file(path, "AxyB");
-    const std::unique_ptr<std::FILE, decltype(&std::fclose)> input(std::fopen(path.c_str(), "rb"), &std::fclose);
+    const auto close_file = [](std::FILE* file) noexcept {
+        std::fclose(file);
+    };
+    const std::unique_ptr<std::FILE, decltype(close_file)> input(std::fopen(path.c_str(), "rb"));
     ASSERT_NE(input, nullptr);
     for (const auto scenario : {native_write_case::stall, native_write_case::completion, native_write_case::cancel_after_send, native_write_case::fallback}) {
         SCOPED_TRACE(static_cast<int>(scenario));

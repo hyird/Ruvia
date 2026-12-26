@@ -39,6 +39,10 @@ inline constexpr std::array database_drivers{
 #endif
 };
 
+inline constexpr auto database_driver_name = [](const auto& info) {
+    return info.param == db_driver::postgresql ? "PostgreSQL" : "MariaDB";
+};
+
 template <typename callback_type>
 inline void with_connected_db_client(db_driver driver, callback_type&& callback, backend_startup_peer::after_startup behavior = backend_startup_peer::after_startup::idle) {
     backend_startup_peer peer(driver == db_driver::postgresql ? backend_startup_peer::protocol::postgresql : backend_startup_peer::protocol::mariadb, false, behavior);

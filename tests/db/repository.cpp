@@ -513,10 +513,7 @@ TEST_P(repository_live_test, macro_free_hosts_composite_save_and_typed_returning
     });
 }
 
-INSTANTIATE_TEST_SUITE_P(database, repository_live_test, ::testing::ValuesIn(test::database_drivers),
-    [](const auto& info) {
-        return info.param == db_driver::postgresql ? "PostgreSQL" : "MariaDB";
-    });
+INSTANTIATE_TEST_SUITE_P(database, repository_live_test, ::testing::ValuesIn(test::database_drivers), test::database_driver_name);
 
 TEST(Ruvia, db_entity_get_or_clones_relations_and_defaults) {
     child item;
