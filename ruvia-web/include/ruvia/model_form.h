@@ -656,7 +656,7 @@ template <typename... descriptor_types>
 }
 
 template <typename model_type>
-inline constexpr bool is_form_serializable_model = ruvia_model<model_type> && all_schema_fields_form_serializable(model_access::schema<std::remove_cvref_t<model_type>>());
+concept is_form_serializable_model = ruvia_model<model_type> && all_schema_fields_form_serializable(model_access::schema<std::remove_cvref_t<model_type>>());
 
 inline void append_url_encoded_form_pair(std::string& out, std::string_view key, std::string_view value, std::string& scratch) {
     if (!out.empty()) {

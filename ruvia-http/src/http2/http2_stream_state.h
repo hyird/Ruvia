@@ -208,10 +208,24 @@ public:
         return true;
     }
     [[nodiscard]] bool hold_peer_concurrency_slot() noexcept {
-        return !std::exchange(peer_concurrency_slot_held_, true);
+        const bool held = peer_concurrency_slot_held_;
+        peer_concurrency_slot_held_ = true;
+        return !held;
     }
     [[nodiscard]] bool release_peer_concurrency_slot() noexcept {
-        return std::exchange(peer_concurrency_slot_held_, false);
+        const bool held = peer_concurrency_slot_held_;
+        peer_concurrency_slot_held_ = false;
+        return held;
+    }
+    [[nodiscard]] bool hold_local_concurrency_slot() noexcept {
+        const bool held = local_concurrency_slot_held_;
+        local_concurrency_slot_held_ = true;
+        return !held;
+    }
+    [[nodiscard]] bool release_local_concurrency_slot() noexcept {
+        const bool held = local_concurrency_slot_held_;
+        local_concurrency_slot_held_ = false;
+        return held;
     }
     [[nodiscard]] bool has_informational_response() const noexcept {
         return has_informational_response_;
@@ -241,7 +255,8 @@ private:
     http2_send_phase send_{http2_send_phase::head_pending};
     http2_receive_phase receive_{http2_receive_phase::head_pending};
     http2_push_reservation push_reservation_{http2_push_reservation::none};
-    bool peer_concurrency_slot_held_{false};
+    bool peer_concurrency_slot_held_ : 1 {false};
+    bool local_concurrency_slot_held_ : 1 {false};
     bool websocket_requested_ : 1 {false};
     bool saw_tunnel_data_ : 1 {false};
     bool has_informational_response_ : 1 {false};

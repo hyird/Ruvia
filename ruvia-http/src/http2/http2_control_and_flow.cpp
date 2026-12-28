@@ -48,6 +48,10 @@ void http2_engine::finish_drain_round_trip() {
     (void)local_connection_state_.finish_round_trip_drain(last_peer_stream_id_);
 }
 
+std::uint32_t http2_engine::local_setting(nghttp2_settings_id id) const noexcept {
+    return nghttp2_session_get_local_settings(session_.get(), id);
+}
+
 std::uint32_t http2_engine::peer_setting(nghttp2_settings_id id) const noexcept {
     return nghttp2_session_get_remote_settings(session_.get(), id);
 }
@@ -108,6 +112,9 @@ void http2_engine::retire_stream_if_complete(http2_stream_state& stream) noexcep
     }
     if (stream.release_peer_concurrency_slot()) {
         --active_local_request_streams_;
+    }
+    if (stream.release_local_concurrency_slot()) {
+        --active_peer_request_streams_;
     }
     if (stream.remote_head_pending()) {
         return;
@@ -225,6 +232,7 @@ http_submit_status http2_connection::submit_max_concurrent_streams(std::uint32_t
     }
     const nghttp2_settings_entry entry{NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, limit};
     engine.check_nghttp2(nghttp2_submit_settings(engine.session_.get(), NGHTTP2_FLAG_NONE, &entry, 1));
+    engine.pending_local_max_concurrent_streams_ = limit;
     engine.flush_session();
     return http_submit_status::accepted;
 }

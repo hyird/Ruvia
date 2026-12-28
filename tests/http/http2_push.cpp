@@ -471,9 +471,36 @@ TEST(Ruvia, http2_priority_update_and_snapshot_wire_order) {
             peers.to_server();
             EXPECT_EQ(drain_log(peers.server_).sequence_, "Y");
         }
+        ASSERT_EQ(peers.client_.submit_priority_update(255, {.urgency_ = 2}), ruvia::http_submit_status::accepted);
+        peers.to_server();
+        EXPECT_EQ(drain_log(peers.server_).sequence_, "Y");
         ASSERT_EQ(peers.client_.submit_priority_update(257, {}), ruvia::http_submit_status::accepted);
         EXPECT_EQ(peers.feed_to_server(), ruvia::http2_feed_status::protocol_failure);
         EXPECT_EQ(peers.server_.connection_error(), ruvia::http2_error_code::protocol_error);
+    }
+    {
+        http2_pair active_peers({}, {.max_concurrent_streams_ = 2});
+        ASSERT_EQ(active_peers.send_request(), 1U);
+        EXPECT_EQ(drain_log(active_peers.server_).sequence_, "RE");
+        ASSERT_EQ(active_peers.client_.submit_priority_update(3, {.urgency_ = 2}), ruvia::http_submit_status::accepted);
+        active_peers.to_server();
+        EXPECT_EQ(drain_log(active_peers.server_).sequence_, "Y");
+        ASSERT_EQ(active_peers.client_.submit_priority_update(5, {}), ruvia::http_submit_status::accepted);
+        EXPECT_EQ(active_peers.feed_to_server(), ruvia::http2_feed_status::protocol_failure);
+        EXPECT_EQ(active_peers.server_.connection_error(), ruvia::http2_error_code::protocol_error);
+
+        http2_pair released_peers({}, {.max_concurrent_streams_ = 2});
+        ASSERT_EQ(released_peers.send_request(), 1U);
+        EXPECT_EQ(drain_log(released_peers.server_).sequence_, "RE");
+        ASSERT_EQ(released_peers.client_.submit_priority_update(3, {.urgency_ = 2}), ruvia::http_submit_status::accepted);
+        released_peers.to_server();
+        EXPECT_EQ(drain_log(released_peers.server_).sequence_, "Y");
+        ASSERT_EQ(submit_buffered_response(released_peers.server_, 1, {}), ruvia::http_submit_status::accepted);
+        released_peers.to_client();
+        EXPECT_EQ(drain_log(released_peers.client_).sequence_, "HE");
+        ASSERT_EQ(released_peers.client_.submit_priority_update(5, {.urgency_ = 1}), ruvia::http_submit_status::accepted);
+        released_peers.to_server();
+        EXPECT_EQ(drain_log(released_peers.server_).sequence_, "Y");
     }
     for (const auto id : {0U, 2U}) {
         http2_pair peers;

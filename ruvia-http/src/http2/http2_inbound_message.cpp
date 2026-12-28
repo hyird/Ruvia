@@ -69,6 +69,9 @@ int http2_engine::begin_request_headers(const nghttp2_frame& frame) {
         }
         last_peer_stream_id_ = stream_id;
         highest_peer_stream_id_ = (std::max)(highest_peer_stream_id_, stream_id);
+        if (stream->hold_local_concurrency_slot()) {
+            ++active_peer_request_streams_;
+        }
         if (end_stream) {
             stream->record_remote_head_end_stream();
         }
@@ -316,6 +319,9 @@ void http2_engine::emit_request_headers(http2_stream_state& stream, http_stream_
     const auto stream_id = stream.id();
     discard_idle_priorities_before(stream_id);
     if (!idle_priorities_.empty() && idle_priorities_.back().stream_id_ == stream_id) {
+        const auto priority = idle_priorities_.back().fields_.request_priority();
+        const nghttp2_extpri native_priority{priority.urgency_.value(), priority.incremental_ ? 1 : 0};
+        check_nghttp2(nghttp2_session_change_extpri_stream_priority(session_.get(), static_cast<std::int32_t>(stream_id), &native_priority, 0));
         http_stream_request_head_access::set_priority_update(head_event, idle_priorities_.back().fields_);
         idle_priorities_.pop_back();
     }

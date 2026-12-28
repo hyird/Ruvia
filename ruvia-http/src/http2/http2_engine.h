@@ -132,6 +132,7 @@ public:
     void return_received_data(std::uint32_t stream_id, std::uint32_t bytes) noexcept;
     static void return_credit(void* context, http_stream_id stream_id, std::size_t bytes) noexcept;
     [[nodiscard]] http2_send_window_state native_send_window(std::uint32_t stream_id) const noexcept;
+    [[nodiscard]] std::uint32_t local_setting(nghttp2_settings_id id) const noexcept;
     [[nodiscard]] std::uint32_t peer_setting(nghttp2_settings_id id) const noexcept;
     void submit_owner_reset(http2_stream_state* stream, std::uint32_t stream_id, http2_error_code error);
     void reset_stream_for_peer_error(std::uint32_t stream_id, http2_error_code error);
@@ -167,6 +168,7 @@ public:
 
     http2_local_connection_state local_connection_state_;
     http2_local_settings local_settings_{};
+    std::uint32_t pending_local_max_concurrent_streams_{128};
     http_connection_role role_{http_connection_role::server};
     http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
     bool enable_push_{false};
@@ -186,6 +188,7 @@ public:
     std::uint32_t last_peer_stream_id_{0};
     std::uint32_t highest_peer_stream_id_{0};
     std::uint32_t active_local_request_streams_{0};
+    std::uint32_t active_peer_request_streams_{0};
     std::optional<http2_goaway_event> peer_goaway_;
 
     http2_abuse_budgets abuse_budgets_;

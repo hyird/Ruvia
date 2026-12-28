@@ -178,6 +178,7 @@ http2_engine::http2_engine(http_connection_role role, const http2_engine_options
     memory_table_(make_c_library_mem_table<nghttp2_mem>(memory_)),
     streams_(options.settings_.max_concurrent_streams_),
     local_settings_(options.settings_),
+    pending_local_max_concurrent_streams_(options.settings_.max_concurrent_streams_),
     role_(role),
     request_target_policy_(options.request_target_policy_),
     enable_push_(options.enable_push_),

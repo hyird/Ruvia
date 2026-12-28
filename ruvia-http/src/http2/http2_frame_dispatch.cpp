@@ -408,8 +408,8 @@ void http2_engine::on_advertisement_frame(const nghttp2_frame_hd& header) {
 
 void http2_engine::on_priority_update_frame(const nghttp2_frame& frame) {
     // nghttp2 accepts PRIORITY_UPDATE only on a server and already enforced its
-    // push-stream and idle-stream rules; a Prioritized Stream ID of zero is left
-    // to this layer (RFC 9218 §7.1).
+    // idle push-stream rule; a Prioritized Stream ID of zero and the combined
+    // prioritized-idle + active request-stream limit are enforced here (RFC 9218 §7.1).
     const auto& update = *static_cast<const nghttp2_ext_priority_update*>(frame.ext.payload);
     const auto id = static_cast<std::uint32_t>(update.stream_id);
     if (id == 0) {
@@ -427,7 +427,12 @@ void http2_engine::on_priority_update_frame(const nghttp2_frame& frame) {
         if (entry != idle_priorities_.end() && entry->stream_id_ == id) {
             entry->fields_ = *parsed;
         } else {
-            if (idle_priorities_.size() >= local_settings_.max_concurrent_streams_) {
+            const auto prioritized_and_active = idle_priorities_.size() + active_peer_request_streams_;
+            if (prioritized_and_active >= local_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS)) {
+                fail_connection(http2_error_code::protocol_error);
+                return;
+            }
+            if (prioritized_and_active >= pending_local_max_concurrent_streams_) {
                 return;
             }
             idle_priorities_.insert(entry, {id, *parsed});
