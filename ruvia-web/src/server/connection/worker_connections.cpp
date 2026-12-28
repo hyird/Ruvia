@@ -798,13 +798,14 @@ task<void> worker_connections::run_tls_session(http_server_session_config& liste
         auto& native_tls = *tls_stream.native_handle();
         const auto alpn = tls_selected_alpn(native_tls);
         const auto server_name = tls_server_name(native_tls);
+        const tls_connection_transport tls_transport(client_subject, alpn, server_name, tls_stream.ktls_send(), tls_stream.ktls_recv());
         if (listener_value.connection_.has_value()) {
-            co_await serve_connection(tls_stream, socket, server_connection_fields{.endpoints_ = lifecycle.endpoint_snapshot(), .tls_ = tls_connection_transport(client_subject, alpn, server_name), .state_ = &lifecycle.state(), .lifecycle_ = &lifecycle});
+            co_await serve_connection(tls_stream, socket, server_connection_fields{.endpoints_ = lifecycle.endpoint_snapshot(), .tls_ = tls_transport, .state_ = &lifecycle.state(), .lifecycle_ = &lifecycle});
             ruvia::close_socket(socket);
             co_return;
         }
         tls_served_certificate served_certificate(SSL_get_certificate(&native_tls));
-        const auto services = capabilities_.make_connection_context_services(stop_token_).with_tls_transport(connection_id, remote_address, remote_port, tls_connection_transport(client_subject, alpn, server_name), served_certificate).with_connection_lifecycle(lifecycle).with_alternative_service(listener_value.alternative_service_).with_request_stream(listener_value.request_stream_ ? options_.request_stream_ : request_stream_callback_ref{});
+        const auto services = capabilities_.make_connection_context_services(stop_token_).with_tls_transport(connection_id, remote_address, remote_port, tls_transport, served_certificate).with_connection_lifecycle(lifecycle).with_alternative_service(listener_value.alternative_service_).with_request_stream(listener_value.request_stream_ ? options_.request_stream_ : request_stream_callback_ref{});
         server_byte_stream byte_stream(tls_stream);
 #if defined(RUVIA_ENABLE_HTTP2)
         const auto close_mode = alpn == "h2" ? co_await run_http2(tls_stream, socket, services) : co_await run_stream(listener_value, byte_stream, socket, services);

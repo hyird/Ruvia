@@ -55,6 +55,7 @@ http_server_listener_definition::tls clone_tls(const http_server_listener_defini
         });
     }
     result_value.max_outgoing_records_ = source_value.max_outgoing_records_;
+    result_value.ktls_ = source_value.ktls_;
     result_value.session_ticket_keys_ = source_value.session_ticket_keys_;
     result_value.tcp_mode_ = source_value.tcp_mode_;
     result_value.plaintext_redirect_ = source_value.plaintext_redirect_;

@@ -646,6 +646,11 @@ void configure_family(http_server_session_config& session, tls_context_family fa
     } else {
         context_value.set_options(asio::ssl::context::default_workarounds | asio::ssl::context::no_sslv2 | asio::ssl::context::no_sslv3 | asio::ssl::context::no_tlsv1 | asio::ssl::context::single_dh_use);
         apply_tls_protocol_policy(*native, tls->max_outgoing_records_);
+#if defined(__linux__) && defined(SSL_OP_ENABLE_KTLS) && !defined(OPENSSL_NO_KTLS)
+        if (tls->ktls_) {
+            SSL_CTX_set_options(native, SSL_OP_ENABLE_KTLS);
+        }
+#endif
         SSL_CTX_set_alpn_select_cb(native, select_tcp_alpn_protocol, session.connection_ ? &session.connection_->alpn_ : nullptr);
     }
     if (observe_client_hello) {
@@ -963,13 +968,15 @@ http_server_tls_plan::http_server_tls_plan(const tls_config& config) :
     identities_(config),
     client_ca_(client_ca_file(config)),
     requirement_(config.client_certificates_.requirement_),
-    max_outgoing_records_(config.max_outgoing_records_) {
+    max_outgoing_records_(config.max_outgoing_records_),
+    ktls_(config.ktls_) {
     validate_tls_record_limit(max_outgoing_records_);
 }
 
 http_server_listener_definition::tls load_http_server_tls(http_server_tls_plan&& plan) {
     http_server_listener_definition::tls tls(plan.identities_.load());
     tls.max_outgoing_records_ = plan.max_outgoing_records_;
+    tls.ktls_ = plan.ktls_;
     if (plan.client_ca_) {
         auto trust_store = load_tls_trust_store(*plan.client_ca_);
         tls.client_certificates_.emplace(http_server_listener_definition::tls_client_certificate_policy{
@@ -988,6 +995,9 @@ std::shared_ptr<const http_server_tls_identities> load_http_server_tls_identitie
 void ensure_same_http_server_tls_policy(const http_server_listener_definition::tls& current, const tls_config& config) {
     if (config.max_outgoing_records_ != current.max_outgoing_records_) {
         throw std::invalid_argument("replacing TLS identities must keep the listener's outgoing record limit");
+    }
+    if (config.ktls_ != current.ktls_) {
+        throw std::invalid_argument("replacing TLS identities must keep the listener's kTLS policy");
     }
     const auto& client = config.client_certificates_;
     const auto& policy = current.client_certificates_;

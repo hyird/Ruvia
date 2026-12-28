@@ -129,11 +129,13 @@ public:
         stream_(stream),
         tls_output_(tls_output),
         write_scanner_entry_(write_scanner_entry) {
+#if defined(_WIN32)
         if constexpr (requires { stream_.next_layer(); }) {
             if (tls_output_ == nullptr) {
                 throw std::logic_error("TLS tunnel requires its ciphertext writer");
             }
         }
+#endif
     }
     // A cancellation emitted on `slot` ends only this transport read (a TLS
     // stream shields its record writes), after which `check` may throw to
@@ -197,7 +199,7 @@ public:
                     co_return result_value.code();
                 }
             }
-        } else {
+        } else if (tls_output != nullptr) {
             // The ciphertext writer drains each chunk before the next is
             // encrypted, so a flushed chunk is the unit of progress.
             while (!bytes_value.empty()) {
@@ -219,6 +221,26 @@ public:
                 }
                 bytes_value.remove_prefix(chunk.size());
             }
+        } else if (!bytes_value.empty()) {
+#if !defined(_WIN32)
+            const std::array<asio::const_buffer, 1> single{asio::buffer(bytes_value)};
+            const auto result_value = co_await async_asio<std::size_t>([&](auto handler) {
+                if constexpr (requires { stream.async_write_all(single, std::size_t{0}, std::move(handler)); }) {
+                    stream.async_write_all(single, std::size_t{0}, std::move(handler));
+                } else {
+                    asio::async_write(stream, asio::buffer(bytes_value), std::move(handler));
+                }
+            });
+            if (completed_bytes != nullptr) {
+                *completed_bytes = result_value.value();
+            }
+            if (result_value.value() != 0 && write_scanner_entry != nullptr && write_scanner_entry->lifecycle() == nullptr) {
+                write_scanner_entry->note_write_progress();
+            }
+            if (result_value.code()) {
+                co_return result_value.code();
+            }
+#endif
         }
         if (end == http_stream_end::end_stream) {
             if constexpr (requires { stream.next_layer(); }) {
@@ -226,10 +248,28 @@ public:
                     // RFC 8446 §6.1 / RFC 9846 §6.1: the peer truncated TLS
                     // without close_notify, so close TCP without emitting a
                     // clean close_notify alert in reply.
+#if defined(_WIN32)
                     tls_output->abort();
+#else
+                    if (tls_output != nullptr) {
+                        tls_output->abort();
+                    } else {
+                        close_socket(stream.lowest_layer());
+                    }
+#endif
                     co_return std::error_code{};
                 }
+#if defined(_WIN32)
                 co_return co_await tls_output->finish();
+#else
+                if (tls_output != nullptr) {
+                    co_return co_await tls_output->finish();
+                }
+                const auto shutdown_result = co_await async_asio([&](auto handler) {
+                    stream.async_shutdown(std::move(handler));
+                });
+                co_return shutdown_result.code();
+#endif
             } else {
                 std::error_code error;
                 stream.shutdown(asio::ip::tcp::socket::shutdown_send, error);
@@ -242,7 +282,18 @@ public:
     // connection like any other abort.
     void abort(duplex_abort_mode /*mode*/ = duplex_abort_mode::normal) noexcept {
         if constexpr (requires { stream_.next_layer(); }) {
+#if defined(_WIN32)
             tls_output_->abort();
+#else
+            if (tls_output_ != nullptr) {
+                tls_output_->abort();
+            } else {
+                if constexpr (requires { stream_.engine().mark_cancelled(); }) {
+                    stream_.engine().mark_cancelled();
+                }
+                close_socket(stream_.lowest_layer());
+            }
+#endif
         } else {
             close_socket(stream_.lowest_layer());
         }

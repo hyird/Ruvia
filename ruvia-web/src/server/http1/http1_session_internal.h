@@ -190,6 +190,12 @@ public:
 
     [[nodiscard]] bool await_ready() noexcept {
         if (stream_.is_tls()) {
+#if !defined(_WIN32)
+            if (stream_.ktls_send()) {
+                const auto buffers = std::span<const asio::const_buffer>(buffers_.data(), count_);
+                return stream_.tls().try_sync_gather_write(buffers, asio::buffer_size(buffers), written_.error_, written_.bytes_);
+            }
+#endif
             return false;
         }
         if constexpr (buffer_count == 1) {

@@ -245,7 +245,7 @@ task<std::optional<http_connection_close>> worker_connections::serve_requests(ht
             if (options_.access_log_.callback_) {
                 tail.send_tracker().begin();
             }
-            auto write_step = prepare_http1_buffered_response_write(work_set, options_, state_, request_services, tail, response, *request_completion, connection_plan, plain_tcp);
+            auto write_step = prepare_http1_buffered_response_write(work_set, options_, state_, request_services, tail, response, *request_completion, connection_plan, !plain_tcp && !stream.ktls_send());
             if (auto* slow = std::get_if<slow_http1_buffered_write>(&write_step)) {
                 if (!co_await write_slow_http1_buffered_response(session, work_set, routes_value, options_, state_, stop_token_, response_output, request_services, tail, std::move(*slow), response, request_completion, connection_plan)) {
                     co_return http_connection_close::abort;

@@ -62,6 +62,7 @@
 #include "server/http1/http1_session_state.h"
 #include "server/server_options.h"
 #include "transport/tcp/server_socket_stream.h"
+#include "transport/tls/tls.h"
 
 namespace ruvia::detail {
 namespace {
@@ -179,6 +180,7 @@ struct native_file_writer final {
     const stop_token& stop_;
     connection_scanner::entry& progress_;
     response_send_tracker& tracker_;
+    SSL* ktls_ssl_{nullptr};
     native_file_descriptor output_{};
     operation_abort_source interrupts_{};
 
@@ -203,10 +205,18 @@ task<native_file_write_result> native_file_writer::write_some(response_file_sour
     }
     native_file_write_result written;
     for (;;) {
+        auto send_range = range;
+        if (ktls_ssl_ != nullptr) {
+            const std::size_t allowed = remaining_ktls_write_bytes(*ktls_ssl_, send_range.length_);
+            if (allowed == 0) {
+                co_return native_file_write_result{.error_ = make_tls_record_limit_error()};
+            }
+            send_range.length_ = allowed;
+        }
         {
             const auto sending = tracker_.file_io();
-            const auto result = co_await run_blocking_joined(worker_, [out = output_.get(), range] {
-                return send_file_some(out, range);
+            const auto result = co_await run_blocking_joined(worker_, [out = output_.get(), send_range] {
+                return send_file_some(out, send_range);
             }, {.timeout_ = deadline.timeout(), .stop_token_ = stop_});
             switch (result.status()) {
                 case blocking_status::queue_full:
@@ -224,6 +234,12 @@ task<native_file_write_result> native_file_writer::write_some(response_file_sour
                 default:
                     written = result.value();
                     break;
+            }
+        }
+        if (ktls_ssl_ != nullptr && written.bytes_ != 0) {
+            const std::size_t records = (written.bytes_ + server_tls_max_record_plaintext_bytes - 1) / server_tls_max_record_plaintext_bytes;
+            if (!charge_ktls_outgoing_records(*ktls_ssl_, records) && !written.error_) {
+                written.error_ = make_tls_record_limit_error();
             }
         }
         // A claimed job can finish between cancellation and resumption.
@@ -483,7 +499,7 @@ http1_file_response_body::http1_file_response_body(const http_response& response
 #endif
 {
 #if defined(__linux__)
-    if (has_file_ && !stream.is_tls() && stream.raw_socket().non_blocking() && response.body_segment_count() == 1) {
+    if (has_file_ && (!stream.is_tls() || stream.ktls_send()) && stream.raw_socket().non_blocking() && response.body_segment_count() == 1) {
         const auto segment = response.body_segment(0);
         if (const auto* file = segment.file()) {
             // A checked handle can be validated before sending the head.
@@ -563,7 +579,8 @@ task<http1_buffered_response_write_result> http1_file_response_body::finish(serv
 #if defined(__linux__)
         if (std::exchange(transmit_, false)) {
             const auto& io = source_.io();
-            native_file_writer sender{stream.raw_socket(), io.worker_, io.stop_, progress, tracker_};
+            SSL* const ktls_ssl = stream.ktls_send() ? stream.tls().native_handle() : nullptr;
+            native_file_writer sender{stream.raw_socket(), io.worker_, io.stop_, progress, tracker_, ktls_ssl};
             for (;;) {
                 const auto range = source_.pending_native_range(slice_left);
                 if (!range) {
@@ -637,6 +654,14 @@ bool http1_response_output::start(std::string_view body, bool finish_connection)
         }
         return completed;
     }
+#if !defined(_WIN32)
+    if (stream_.ktls_send()) {
+        const auto output = output_.view();
+        const std::array<asio::const_buffer, 2> buffers{asio::buffer(output), asio::buffer(body)};
+        const std::size_t count = body.empty() ? 1 : 2;
+        return stream_.tls().try_sync_gather_write(std::span<const asio::const_buffer>(buffers.data(), count), output.size() + body.size(), written_.error_, written_.bytes_);
+    }
+#endif
     return false;
 }
 
@@ -788,7 +813,7 @@ server_byte_stream_gather_write<buffer_count> response_stream_sink::write_to_str
 }
 
 void response_stream_sink::coalesce_tls_frame(std::array<asio::const_buffer, 3>& buffers, std::string_view first, std::string_view second, std::string_view third) noexcept {
-    if (!stream_.is_tls()) {
+    if (!stream_.is_tls() || stream_.ktls_send()) {
         return;
     }
     const auto total_bytes = first.size() + second.size() + third.size();
@@ -838,7 +863,7 @@ task<void> response_stream_sink::send_response(http_response& response, http_buf
     }
     const auto head_plan = plan_http1_buffered_response_head(plan, *committed);
     head_.reset();
-    const auto start = start_response_write(head_, response, head_plan, 0, stream_.is_tls());
+    const auto start = start_response_write(head_, response, head_plan, 0, stream_.is_tls() && !stream_.ktls_send());
     std::optional<http1_file_response_body> file;
     if (response.has_segmented_body()) {
         const auto& services = context_access::services(state_.bound_context());
@@ -943,7 +968,7 @@ task<std::size_t> response_stream_sink::write_file_some([[maybe_unused]] int fd,
     state_.ensure_body_allowed();
 #if defined(__linux__)
     auto& socket = stream_.raw_socket();
-    if (framing_ != http1_framing_kind::known_length || compression_.active() || stream_.is_tls() || !head_.view().empty() || !socket.non_blocking() || length == 0) {
+    if (framing_ != http1_framing_kind::known_length || compression_.active() || (stream_.is_tls() && !stream_.ktls_send()) || !head_.view().empty() || !socket.non_blocking() || length == 0) {
         co_return 0;
     }
     if (length > *state_.remaining()) {
@@ -952,7 +977,8 @@ task<std::size_t> response_stream_sink::write_file_some([[maybe_unused]] int fd,
     }
     const connection_scanner::entry::phase_scope write_phase(scanner_entry_, connection_scanner::phase::writing);
     const auto stop = request_stop_.token();
-    native_file_writer sender{socket, worker_, stop, scanner_entry_, state_.tracker()};
+    SSL* const ktls_ssl = stream_.ktls_send() ? stream_.tls().native_handle() : nullptr;
+    native_file_writer sender{socket, worker_, stop, scanner_entry_, state_.tracker(), ktls_ssl};
     const auto written = co_await sender.write_some({fd, offset, length});
     state_.submitted(written.bytes_);
     if (written.error_) {

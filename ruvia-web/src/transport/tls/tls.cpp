@@ -327,6 +327,80 @@ void count_tls_records(int writing, int, int content_type, const void*, std::siz
 }
 
 namespace detail {
+
+namespace {
+
+[[nodiscard]] tls_record_state* ensure_tls_record_state(SSL& ssl) noexcept {
+    try {
+        const int index = tls_record_state_index();
+        auto* state = static_cast<tls_record_state*>(SSL_get_ex_data(&ssl, index));
+        if (state != nullptr) {
+            return state;
+        }
+        const auto* policy = static_cast<const tls_context_policy*>(SSL_CTX_get_ex_data(SSL_get_SSL_CTX(&ssl), tls_context_policy_index()));
+        if (policy == nullptr) {
+            block_ssl_write_bio(&ssl);
+            return nullptr;
+        }
+        auto owner = std::make_unique<tls_record_state>(tls_record_state{policy->record_limit_});
+        if (SSL_set_ex_data(&ssl, index, owner.get()) != 1) {
+            ERR_clear_error();
+            block_ssl_write_bio(&ssl);
+            return nullptr;
+        }
+        return owner.release();
+    } catch (...) {
+        block_ssl_write_bio(&ssl);
+        return nullptr;
+    }
+}
+
+}  // namespace
+
+std::size_t remaining_ktls_write_bytes(SSL& ssl, std::size_t requested) noexcept {
+    if (requested == 0) {
+        return 0;
+    }
+    auto* const state = ensure_tls_record_state(ssl);
+    if (state == nullptr || state->blocked_ || state->records_ >= state->limit_) {
+        if (state != nullptr) {
+            state->blocked_ = true;
+        }
+        block_ssl_write_bio(&ssl);
+        return 0;
+    }
+    constexpr std::size_t max_record_bytes = SSL3_RT_MAX_PLAIN_LENGTH;
+    const std::uint64_t remaining_records = state->limit_ - state->records_;
+    if (remaining_records >= (std::numeric_limits<std::size_t>::max)() / max_record_bytes) {
+        return requested;
+    }
+    const auto allowed = static_cast<std::size_t>(remaining_records) * max_record_bytes;
+    return (std::min)(requested, allowed);
+}
+
+bool charge_ktls_outgoing_records(SSL& ssl, std::size_t records) noexcept {
+    if (records == 0) {
+        return true;
+    }
+    auto* const state = ensure_tls_record_state(ssl);
+    if (state == nullptr || state->blocked_ || records > state->limit_ - state->records_) {
+        if (state != nullptr) {
+            state->blocked_ = true;
+        }
+        block_ssl_write_bio(&ssl);
+        return false;
+    }
+    state->records_ += records;
+    return true;
+}
+
+std::error_code make_tls_record_limit_error() noexcept {
+    return {static_cast<int>(ERR_PACK(ERR_LIB_SSL, 0, ERR_R_OPERATION_FAIL)), asio::error::get_ssl_category()};
+}
+
+}  // namespace detail
+
+namespace detail {
 namespace {
 
 int accept_verified_chain(int valid, X509_STORE_CTX*) noexcept {

@@ -9,6 +9,7 @@ ruvia_feature(WEB
         src/transport/tcp/tcp_client.cpp
 
         src/transport/tls/client_tls.cpp
+        src/transport/tls/posix_tls_stream.cpp
         src/transport/tls/tls.cpp
         src/transport/tls/tls_server.cpp
     NO_PCH

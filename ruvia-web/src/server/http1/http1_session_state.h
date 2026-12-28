@@ -141,12 +141,19 @@ public:
             } else {
                 return try_plain_tcp_sync_write(stream_, buffers_, asio::buffer_size(buffers_), 0, written_.error_, written_.bytes_);
             }
+#if !defined(_WIN32)
+        } else if constexpr (std::is_same_v<std::remove_cvref_t<stream_type>, server_tls_stream>) {
+            return stream_.try_sync_gather_write(buffers_, asio::buffer_size(buffers_), written_.error_, written_.bytes_);
+#endif
         } else {
             return false;
         }
     }
 
     [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
+        if (written_.bytes_ != 0) {
+            progress_(written_.bytes_);
+        }
         return remainder_.emplace(remainder_initiation{*this}).await_suspend(continuation);
     }
 
@@ -166,6 +173,19 @@ private:
 
         template <typename handler_type>
         void operator()(handler_type&& handler) const {
+#if !defined(_WIN32)
+            if constexpr (std::is_same_v<std::remove_cvref_t<stream_type>, server_tls_stream>) {
+                const auto progress = [cb = owner_.progress_, prefix = owner_.written_.bytes_](std::size_t bytes) noexcept {
+                    cb(prefix + bytes);
+                };
+                owner_.stream_.async_write_all_borrowed(
+                    owner_.buffers_,
+                    owner_.written_.bytes_,
+                    progress,
+                    asio::bind_immediate_executor(owner_.stream_.next_layer().immediate_executor(), std::forward<handler_type>(handler)));
+                return;
+            }
+#endif
             const auto condition = [progress = owner_.progress_, prefix = owner_.written_.bytes_](const std::error_code& error, std::size_t bytes) noexcept {
                 progress(prefix + bytes);
                 return asio::transfer_all()(error, bytes);

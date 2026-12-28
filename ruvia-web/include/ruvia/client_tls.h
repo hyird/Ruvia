@@ -204,6 +204,7 @@ struct client_tls_config_storage final {
 
     client_tls_mode mode_;
     tls_version minimum_version_;
+    bool ktls_{true};
     std::uint64_t max_outgoing_records_;
     std::optional<tls_file_name> ca_file_;
     std::optional<tls_identity_files> identity_;

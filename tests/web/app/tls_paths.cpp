@@ -10,6 +10,12 @@
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/x509v3.h>
+#if defined(__linux__)
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -17,10 +23,11 @@
 #include "request_stream_fixture.h"
 #include "ruvia/client_tls.h"
 #include "ruvia/connection_info.h"
-#include "ruvia/streaming.h"
-#if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http_client.h"
-#endif
+#include "ruvia/server_connection.h"
+#include "ruvia/streaming.h"
+#include "ruvia/tcp_client.h"
+#include "ruvia/websocket.h"
 
 namespace tls_paths_test {
 
@@ -496,6 +503,393 @@ TEST(Ruvia, default_trust_store_loads_unicode_cert_dir_and_deduplicates_crl) {
     const std::unique_ptr<X509_STORE_CTX, decltype(&X509_STORE_CTX_free)> store_ctx(X509_STORE_CTX_new(), &X509_STORE_CTX_free);
     ASSERT_TRUE(store_ctx && X509_STORE_CTX_init(store_ctx.get(), SSL_CTX_get_cert_store(verify_ctx.native_handle()), ca_cert, nullptr) == 1);
     EXPECT_EQ(X509_verify_cert(store_ctx.get()), 1);
+}
+
+bool linux_kernel_supports_ktls() {
+#if defined(__linux__) && !defined(OPENSSL_NO_KTLS)
+    asio::io_context io;
+    asio::error_code ec;
+    asio::ip::tcp::acceptor acceptor(io);
+    acceptor.open(asio::ip::tcp::v4(), ec);
+    if (ec) {
+        return false;
+    }
+    acceptor.bind(asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), 0), ec);
+    if (ec) {
+        return false;
+    }
+    acceptor.listen(1, ec);
+    if (ec) {
+        return false;
+    }
+    asio::ip::tcp::socket client(io);
+    client.connect(acceptor.local_endpoint(), ec);
+    if (ec) {
+        return false;
+    }
+    asio::ip::tcp::socket server = acceptor.accept(ec);
+    if (ec) {
+        return false;
+    }
+    (void)server;
+#ifndef TCP_ULP
+#define TCP_ULP 31
+#endif
+    return ::setsockopt(client.native_handle(), IPPROTO_TCP, TCP_ULP, "tls", sizeof("tls")) == 0;
+#else
+    return false;
+#endif
+}
+
+std::string make_patterned_bytes(std::size_t size, unsigned seed) {
+    std::string out(size, '\0');
+    for (std::size_t i = 0; i < size; ++i) {
+        out[i] = static_cast<char>('A' + ((i * 7U + seed) % 26U));
+    }
+    return out;
+}
+
+std::string format_ktls_flags(const ruvia::tls_connection_transport* tls) {
+    if (tls == nullptr) {
+        return "plain";
+    }
+    std::string s = "ks=";
+    s.push_back(tls->ktls_send() ? '1' : '0');
+    s.append(",kr=");
+    s.push_back(tls->ktls_recv() ? '1' : '0');
+    return s;
+}
+
+TEST(Ruvia, ktls_offload_zero_copy_sendfile_opt_out_and_record_budget) {
+    using ruvia::http_client_test::unwrap_client;
+
+    const bool expect_ktls = linux_kernel_supports_ktls();
+    ruvia::test::tls_identity identity("localhost", "DNS:localhost,IP:127.0.0.1");
+    ruvia::test::scoped_temp_directory temp_dir("ruvia-ktls-e2e");
+    const auto file_path = temp_dir.path() / "large-payload.bin";
+    const auto stream_file_path = temp_dir.path() / "stream-slice.bin";
+    const std::string file_payload = make_patterned_bytes(180 * 1024 + 37, 3);
+    const std::string stream_slice = make_patterned_bytes(24 * 1024 + 19, 11);
+    const std::string large_payload = make_patterned_bytes(40 * 1024 + 13, 5);
+    const std::string ws_large = make_patterned_bytes(36 * 1024 + 7, 9);
+    const std::string tunnel_large = make_patterned_bytes(36 * 1024 + 29, 17);
+    write_file(file_path, file_payload);
+    write_file(stream_file_path, stream_slice);
+
+    worker_pool_fixture rt(2, 2, 64);
+    asio::io_context port_io;
+    ruvia::test::tcp_port_reservation on_res(port_io), off_res(port_io), lim_res(port_io), raw_res(port_io);
+    const auto on_port = on_res.endpoint().port();
+    const auto off_port = off_res.endpoint().port();
+    const auto lim_port = lim_res.endpoint().port();
+    const auto raw_port = raw_res.endpoint().port();
+
+    std::shared_ptr<ruvia::router> router_ptr;
+    std::optional<ruvia::http_server> server;
+    rt.call0([&]() -> ruvia::task<void> {
+        router_ptr = std::make_shared<ruvia::router>(rt.w0());
+        router_ptr->get("/ktls-state", [&large_payload](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+            co_return c.text(format_ktls_flags(c.connection().tls()) + "|" + large_payload);
+        });
+        router_ptr->get("/ktls-file", [file_path](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+            co_return co_await c.file({.path_ = file_path});
+        });
+        router_ptr->get("/ktls-stream", [&stream_file_path, &stream_slice](ruvia::stream_context& c) -> ruvia::task<void> {
+            const auto prefix = format_ktls_flags(c.connection().tls()) + "|";
+            const std::string tail_a(9000, 'M');
+            const std::string tail_b(9000, 'N');
+            const std::size_t total = prefix.size() + stream_slice.size() + tail_a.size() + tail_b.size();
+            const auto len_str = std::to_string(total);
+            const std::array<ruvia::http_header_view, 1> headers{ruvia::http_header_view{"Content-Length", len_str}};
+            auto writer = co_await c.stream({.headers_ = headers}).commit();
+            if (!writer) {
+                co_return;
+            }
+            co_await writer->write(prefix);
+            std::size_t sent_from_file = 0;
+#if defined(__linux__)
+            const int fd = ::open(stream_file_path.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd < 0) {
+                throw std::runtime_error("cannot open stream slice file");
+            }
+            struct close_fd final {
+                int fd_;
+                ~close_fd() {
+                    ::close(fd_);
+                }
+            } guard{fd};
+            const bool server_ktls_tx = c.connection().tls() != nullptr && c.connection().tls()->ktls_send();
+            const bool is_h1 = c.request().protocol_version() == ruvia::http_protocol_version::http11;
+            while (sent_from_file < stream_slice.size()) {
+                const auto step = co_await writer->write_file_some(fd, sent_from_file, stream_slice.size() - sent_from_file);
+                if (step == 0) {
+                    break;
+                }
+                sent_from_file += step;
+            }
+            if (is_h1 && server_ktls_tx) {
+                EXPECT_EQ(sent_from_file, stream_slice.size());
+            } else {
+                EXPECT_EQ(sent_from_file, 0U);
+            }
+#endif
+            std::vector<ruvia::outbound_bytes> chunks;
+            if (sent_from_file < stream_slice.size()) {
+                chunks.emplace_back(std::string_view(stream_slice).substr(sent_from_file));
+            }
+            chunks.emplace_back(tail_a);
+            chunks.emplace_back(tail_b);
+            co_await writer->writev(std::move(chunks));
+            co_await std::move(*writer).finish();
+        });
+        router_ptr->websocket("/ktls-ws", [](ruvia::upgraded_context& c, ruvia::websocket& ws) -> ruvia::task<void> {
+            co_await ws.text(format_ktls_flags(c.connection().tls()));
+            while (auto msg = co_await ws.read()) {
+                if (msg->is_text()) {
+                    co_await ws.text(msg->text());
+                } else {
+                    co_await ws.binary(msg->bytes());
+                }
+            }
+            co_await ws.close();
+        });
+        router_ptr->connect("echo.test:443", [](ruvia::upgraded_context& c, ruvia::http_tunnel& tunnel) -> ruvia::task<void> {
+            co_await tunnel.write(format_ktls_flags(c.connection().tls()) + "|");
+            while (auto chunk = co_await tunnel.read()) {
+                co_await tunnel.write(*chunk);
+            }
+            co_await tunnel.finish();
+        });
+        router_ptr->freeze();
+
+        auto make_tls_local = [&](bool ktls, std::uint64_t record_limit = ruvia::max_outgoing_tls_records) {
+            auto cfg = tls_cfg(identity);
+            cfg.ktls_ = ktls;
+            cfg.max_outgoing_records_ = record_limit;
+            return cfg;
+        };
+
+        server.emplace(
+            rt.primary(),
+            ruvia::http_server_callbacks{
+                .request_stream_ = [router_ptr](ruvia::request_stream& s) {
+            return router_ptr->dispatch(s);
+        },
+                .connection_ = [](ruvia::server_connection& conn) -> ruvia::task<void> {
+            std::string acc;
+            while (auto chunk = co_await conn.read_text()) {
+                acc.append(*chunk);
+            }
+            acc.push_back('|');
+            acc.append(format_ktls_flags(conn.tls()));
+            co_await conn.write(std::move(acc));
+            co_await conn.finish();
+        },
+            });
+        server->append_listener({.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = on_port, .tls_ = make_tls_local(true), .dispatch_ = ruvia::http_dispatch::request_stream}});
+        server->append_listener({.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = off_port, .tls_ = make_tls_local(false), .dispatch_ = ruvia::http_dispatch::request_stream}});
+        server->append_listener({.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = lim_port, .tls_ = make_tls_local(true, 6), .dispatch_ = ruvia::http_dispatch::request_stream}});
+        server->append_listener({.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = raw_port, .tls_ = ruvia::connection_tls{.config_ = make_tls_local(true), .alpn_ = {"ktls-raw/1"}}}});
+        co_await server->start();
+    }());
+
+    auto make_tls = [&](bool ktls, std::uint64_t record_limit = ruvia::max_outgoing_tls_records) {
+        auto cfg = tls_cfg(identity);
+        cfg.ktls_ = ktls;
+        cfg.max_outgoing_records_ = record_limit;
+        return cfg;
+    };
+
+    // replace_tls_identities rejects mutating ktls_ at runtime.
+    const ruvia::listener_endpoint on_listener{.address_ = "127.0.0.1", .port_ = on_port};
+    EXPECT_THROW(rt.call0(server->replace_tls_identities(on_listener, make_tls(false))), std::invalid_argument);
+    EXPECT_NO_THROW(rt.call0(server->replace_tls_identities(on_listener, make_tls(true))));
+
+    // Also verify ChaCha20-Poly1305 negotiates and serves seamlessly (automatic user-space fallback if kernel/headers lack ChaCha20 kTLS).
+    {
+        asio::io_context raw_io;
+        auto chacha_ctx = make_tls_client_ctx(&identity.ca_file_, TLS1_2_VERSION, "ECDHE-RSA-CHACHA20-POLY1305");
+        asio::error_code ec;
+        auto s = dial_tls(raw_io, chacha_ctx, asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), on_port), "localhost", true, "\x08http/1.1", ec);
+        ASSERT_FALSE(ec);
+        asio::write(s, asio::buffer(std::string_view("GET /ktls-state HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")), ec);
+        ASSERT_FALSE(ec);
+        const auto resp = ruvia::test::read_to_end(s, ec);
+        EXPECT_TRUE(ec == asio::error::eof && resp.find("|" + large_payload) != std::string::npos);
+    }
+
+    const auto expected_flag_str = [](bool ktls) {
+        return ktls ? std::string("ks=1,kr=1") : std::string("ks=0,kr=0");
+    };
+
+    const auto client_loop = rt.loops_[1];
+    auto run_client = [&](auto&& fn) {
+        client_loop.submit(fn()).take_value().take_value();
+    };
+
+    const auto verify_http_suite = [&](std::uint16_t port, bool client_ktls, bool server_ktls, ruvia::http_client_versions versions, ruvia::http_protocol_version expected_proto) {
+        run_client([&]() -> ruvia::task<void> {
+            const auto origin = "https://localhost:" + std::to_string(port);
+            ruvia::http_client_config cfg{
+                .base_url_ = origin,
+                .versions_ = versions,
+            };
+            cfg.tls_.ca_file_ = identity.ca_file_;
+            cfg.tls_.ktls_ = client_ktls;
+            ruvia::http_client client(client_loop, cfg);
+
+            const bool exp_cli = client_ktls && expect_ktls;
+            const bool exp_srv = server_ktls && expect_ktls;
+
+            // 1. Buffered large multi-record response.
+            {
+                auto resp = unwrap_client(co_await client.executor().get("/ktls-state").send());
+                EXPECT_EQ(resp.protocol_version(), expected_proto);
+                EXPECT_EQ(resp.connection_info().ktls_send_, exp_cli);
+                EXPECT_EQ(resp.connection_info().ktls_recv_, exp_cli);
+                const auto body = unwrap_client(co_await resp.bytes());
+                EXPECT_EQ(body.text(), expected_flag_str(exp_srv) + "|" + large_payload);
+            }
+
+            // 2. Large file response (triggers Linux sendfile directly into SOL_TLS on HTTP/1.1 + kTLS TX) over reused connection.
+            {
+                auto resp = unwrap_client(co_await client.executor().get("/ktls-file").send());
+                EXPECT_EQ(resp.protocol_version(), expected_proto);
+                EXPECT_TRUE(resp.connection_info().reused_);
+                EXPECT_EQ(resp.connection_info().ktls_send_, exp_cli);
+                EXPECT_EQ(resp.connection_info().ktls_recv_, exp_cli);
+                const auto body = unwrap_client(co_await resp.bytes());
+                EXPECT_EQ(body.text(), file_payload);
+            }
+
+            // 3. Streamed response combining write_file_some (kTLS sendfile) + scattered writev.
+            {
+                auto resp = unwrap_client(co_await client.executor().get("/ktls-stream").send());
+                EXPECT_EQ(resp.protocol_version(), expected_proto);
+                EXPECT_EQ(resp.connection_info().ktls_send_, exp_cli);
+                EXPECT_EQ(resp.connection_info().ktls_recv_, exp_cli);
+                const auto body = unwrap_client(co_await resp.bytes());
+                const std::string expected_stream = expected_flag_str(exp_srv) + "|" + stream_slice + std::string(9000, 'M') + std::string(9000, 'N');
+                EXPECT_EQ(body.text(), expected_stream);
+            }
+
+            // 4. WebSocket over TLS (small + >32 KiB zero-copy gather frames).
+            {
+                auto ws = unwrap_client(co_await client.executor().websocket("/ktls-ws").connect());
+                const auto banner = co_await ws.read();
+                EXPECT_TRUE(banner.has_value());
+                if (banner) {
+                    EXPECT_EQ(banner->text(), expected_flag_str(exp_srv));
+                }
+
+                co_await ws.text("small-ktls-frame");
+                const auto small_echo = co_await ws.read();
+                EXPECT_TRUE(small_echo && small_echo->is_text());
+                if (small_echo) {
+                    EXPECT_EQ(small_echo->text(), "small-ktls-frame");
+                }
+
+                co_await ws.binary(bytes_of(ws_large));
+                const auto large_echo = co_await ws.read();
+                EXPECT_TRUE(large_echo && large_echo->is_binary());
+                if (large_echo) {
+                    EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(large_echo->bytes().data()), large_echo->bytes().size()), ws_large);
+                }
+
+                co_await ws.close();
+                EXPECT_FALSE((co_await ws.read()).has_value());
+            }
+
+            // 5. CONNECT tunnel over TLS (full-duplex write + send half-close + read to EOF).
+            {
+                auto opened = unwrap_client(co_await client.executor().connect("echo.test:443").open());
+                auto* tun = opened.tunnel();
+                EXPECT_NE(tun, nullptr);
+                if (tun != nullptr) {
+                    EXPECT_EQ(tun->connection_info().ktls_send_, exp_cli);
+                    EXPECT_EQ(tun->connection_info().ktls_recv_, exp_cli);
+                    co_await tun->stream().write(std::string_view(tunnel_large));
+                    co_await tun->stream().finish();
+                    std::string received;
+                    while (auto chunk = co_await tun->stream().read_text()) {
+                        received.append(*chunk);
+                    }
+                    EXPECT_EQ(received, expected_flag_str(exp_srv) + "|" + tunnel_large);
+                }
+            }
+
+            co_await client.shutdown();
+        });
+    };
+
+    // HTTP/1.1: both enabled, server disabled, client disabled.
+    verify_http_suite(on_port, true, true, {.http1_ = true, .http2_ = false}, ruvia::http_protocol_version::http11);
+    verify_http_suite(off_port, true, false, {.http1_ = true, .http2_ = false}, ruvia::http_protocol_version::http11);
+    verify_http_suite(on_port, false, true, {.http1_ = true, .http2_ = false}, ruvia::http_protocol_version::http11);
+
+#if defined(RUVIA_ENABLE_HTTP2)
+    // HTTP/2 over TLS: both enabled and asymmetric opt-out.
+    verify_http_suite(on_port, true, true, {.http1_ = false, .http2_ = true}, ruvia::http_protocol_version::http2);
+    verify_http_suite(off_port, false, false, {.http1_ = false, .http2_ = true}, ruvia::http_protocol_version::http2);
+#endif
+
+    // Raw tcp_client <-> server_connection with writev + half-close finish(), kTLS on and off.
+    for (const bool cli_ktls : {true, false}) {
+        run_client([&]() -> ruvia::task<void> {
+            ruvia::tcp_client_config tcp_cfg{
+                .host_ = "127.0.0.1",
+                .port_ = ruvia::port_number(raw_port),
+                .alpn_ = {"ktls-raw/1"},
+            };
+            tcp_cfg.tls_.ca_file_ = identity.ca_file_;
+            tcp_cfg.tls_.server_name_ = "localhost";
+            tcp_cfg.tls_.ktls_ = cli_ktls;
+            ruvia::tcp_client raw_client(client_loop, tcp_cfg);
+            EXPECT_THROW((void)raw_client.ktls_send(), std::system_error);
+            EXPECT_THROW((void)raw_client.ktls_recv(), std::system_error);
+
+            co_await raw_client.connect();
+            EXPECT_EQ(raw_client.alpn(), "ktls-raw/1");
+            EXPECT_EQ(raw_client.ktls_send(), cli_ktls && expect_ktls);
+            EXPECT_EQ(raw_client.ktls_recv(), cli_ktls && expect_ktls);
+
+            std::vector<ruvia::outbound_bytes> parts;
+            parts.emplace_back(std::string_view(tunnel_large).substr(0, 5000));
+            parts.emplace_back(std::string_view(tunnel_large).substr(5000));
+            co_await raw_client.writev(std::move(parts));
+            co_await raw_client.finish();
+
+            std::string echoed;
+            while (auto chunk = co_await raw_client.read_text()) {
+                echoed.append(*chunk);
+            }
+            EXPECT_EQ(echoed, tunnel_large + "|" + expected_flag_str(expect_ktls));
+            co_await raw_client.shutdown();
+        });
+    }
+
+    // Outgoing TLS record budget enforcement under active kTLS + sendfile.
+    run_client([&]() -> ruvia::task<void> {
+        const auto lim_origin = "https://localhost:" + std::to_string(lim_port);
+        ruvia::http_client_config cfg{
+            .base_url_ = lim_origin,
+            .versions_ = {.http1_ = true, .http2_ = false},
+        };
+        cfg.tls_.ca_file_ = identity.ca_file_;
+        ruvia::http_client client(client_loop, cfg);
+        auto resp = co_await client.executor().get("/ktls-file").send();
+        if (resp) {
+            const auto body = co_await resp->bytes();
+            EXPECT_FALSE(body.has_value());
+        }
+        co_await client.shutdown();
+    });
+
+    rt.call0([&]() -> ruvia::task<void> {
+        co_await server->shutdown();
+        server.reset();
+        router_ptr.reset();
+    }());
 }
 
 }  // namespace tls_paths_test

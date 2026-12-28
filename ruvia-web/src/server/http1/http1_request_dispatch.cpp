@@ -147,8 +147,10 @@ struct http1_tunnel_upgrade_commit final {
 
     [[nodiscard]] transport_type make_transport() const {
         if constexpr (std::is_same_v<concrete_stream_type, server_tls_stream>) {
+#if defined(_WIN32)
             tls_output_.emplace(*concrete_stream_.native_handle(), concrete_stream_.lowest_layer(), dispatch_.base_route_services_.worker(), dispatch_.base_route_services_.connection_lifecycle_value());
             tls_output_->start();
+#endif
         }
         return transport_type(concrete_stream_, tls_output_ ? &*tls_output_ : nullptr, &dispatch_.scanner_entry_);
     }
@@ -447,7 +449,7 @@ http_response make_auto_https_redirect_response(const http_request& request, std
     co_return std::move(*request_completion);
 }
 
-[[nodiscard]] std::variant<fast_http1_buffered_write, slow_http1_buffered_write> prepare_http1_buffered_response_write(connection_work_set& work_set, const http_server_options& options, const http_server_worker_state& worker_state, const context_services& services, const http_response_tail& tail, http_response& response, const http1_session_request_completion& request_completion, const http1_request_connection_plan& connection_plan, bool plain_tcp) {
+[[nodiscard]] std::variant<fast_http1_buffered_write, slow_http1_buffered_write> prepare_http1_buffered_response_write(connection_work_set& work_set, const http_server_options& options, const http_server_worker_state& worker_state, const context_services& services, const http_response_tail& tail, http_response& response, const http1_session_request_completion& request_completion, const http1_request_connection_plan& connection_plan, bool coalesce_for_tls) {
     if (response.has_segmented_body()) {
         return slow_http1_buffered_write{};
     }
@@ -460,7 +462,7 @@ http_response make_auto_https_redirect_response(const http_request& request, std
     const auto* const compaction = request_completion.buffer_completion().compaction();
     const bool next_request_buffered = connection_plan.close_policy() == http1_close_policy::allow_reuse && compaction != nullptr && compaction->consumed_bytes() < work_set.read_buffer_.pending().size() && http_server_worker_running(worker_state);
     std::optional<http1_response_write_start> started_write;
-    if (auto head_failure = try_start_buffered_response_write(work_set.response_head_, response, planned_response, next_request_buffered, started_write, !plain_tcp)) {
+    if (auto head_failure = try_start_buffered_response_write(work_set.response_head_, response, planned_response, next_request_buffered, started_write, coalesce_for_tls)) {
         return slow_http1_buffered_write{.head_failure_ = {.exception_ = std::move(head_failure)}};
     }
     return fast_http1_buffered_write{
@@ -502,7 +504,7 @@ void defer_held_http1_response(http_response_tail& tail, const access_log_sink& 
     auto& stream = session.stream_;
     auto& scanner_entry = session.scanner_entry_;
     auto& response_head = work_set.response_head_;
-    const bool plain_tcp = !stream.is_tls();
+    const bool coalesce_for_tls = stream.is_tls() && !stream.ktls_send();
 
     std::optional<http1_response_head_plan> planned_response;
     std::optional<http1_response_write_start> started_write;
@@ -535,7 +537,7 @@ void defer_held_http1_response(http_response_tail& tail, const access_log_sink& 
             }
             const auto* const compaction = request_completion->buffer_completion().compaction();
             const bool next_request_buffered = connection_plan.close_policy() == http1_close_policy::allow_reuse && compaction != nullptr && compaction->consumed_bytes() < work_set.read_buffer_.pending().size() && http_server_worker_running(worker_state);
-            head_failure.exception_ = try_start_buffered_response_write(response_head, response, *planned_response, next_request_buffered, started_write, !plain_tcp);
+            head_failure.exception_ = try_start_buffered_response_write(response_head, response, *planned_response, next_request_buffered, started_write, coalesce_for_tls);
             if (!head_failure && file_response) {
                 file_body.emplace(response, session.file_output_, stream, tail.send_tracker());
                 if (!(co_await file_body->start(*planned_response))) {

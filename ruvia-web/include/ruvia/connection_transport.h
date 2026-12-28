@@ -62,17 +62,19 @@ class plain_connection_transport final {};
 // callback the connection serves.
 class tls_connection_transport final {
 public:
-    constexpr tls_connection_transport(std::optional<borrowed_text> client_certificate_subject, borrowed_text alpn, borrowed_text server_name) noexcept :
+    constexpr tls_connection_transport(std::optional<borrowed_text> client_certificate_subject, borrowed_text alpn, borrowed_text server_name, bool ktls_send = false, bool ktls_recv = false) noexcept :
         client_certificate_subject_(client_certificate_subject ? std::optional{client_certificate_subject->view()} : std::nullopt),
         alpn_(alpn.view()),
-        server_name_(server_name.view()) {}
+        server_name_(server_name.view()),
+        ktls_send_(ktls_send),
+        ktls_recv_(ktls_recv) {}
 
     template <typename string_type>
         requires(!std::is_lvalue_reference_v<string_type> && std::convertible_to<const string_type&, std::string_view> && !std::constructible_from<borrowed_text, string_type&&>)
-    tls_connection_transport(std::optional<string_type>&&, borrowed_text, borrowed_text) = delete;
+    tls_connection_transport(std::optional<string_type>&&, borrowed_text, borrowed_text, bool = false, bool = false) = delete;
     template <typename string_type>
         requires(!std::is_lvalue_reference_v<string_type> && std::convertible_to<const string_type&, std::string_view> && !std::constructible_from<borrowed_text, string_type&&>)
-    tls_connection_transport(const std::optional<string_type>&&, borrowed_text, borrowed_text) = delete;
+    tls_connection_transport(const std::optional<string_type>&&, borrowed_text, borrowed_text, bool = false, bool = false) = delete;
 
     // Verified client certificate subject DN. Absence means no certificate;
     // an engaged empty value is a certificate with an empty Subject (RFC 5280
@@ -93,10 +95,21 @@ public:
         return server_name_;
     }
 
+    // Whether the kernel TLS (kTLS) transmit or receive data path is active on
+    // this TCP TLS connection; always false for QUIC or user-space TLS.
+    [[nodiscard]] constexpr bool ktls_send() const noexcept {
+        return ktls_send_;
+    }
+    [[nodiscard]] constexpr bool ktls_recv() const noexcept {
+        return ktls_recv_;
+    }
+
 private:
     std::optional<std::string_view> client_certificate_subject_;
     std::string_view alpn_;
     std::string_view server_name_;
+    bool ktls_send_{false};
+    bool ktls_recv_{false};
 };
 
 }  // namespace ruvia

@@ -193,4 +193,10 @@ enum class tls_identity_source_kind : std::uint8_t {
 
 [[nodiscard]] tls_identity_source_kind validate_tls_identity_source(const tls_identity_config& identity);
 
+// Enforces max_outgoing_records_ for kernel TLS sends and sendfile, which
+// bypass OpenSSL's user-space record framing and SSL3_RT_HEADER msg_callback.
+[[nodiscard]] std::size_t remaining_ktls_write_bytes(SSL& ssl, std::size_t requested) noexcept;
+[[nodiscard]] bool charge_ktls_outgoing_records(SSL& ssl, std::size_t records) noexcept;
+[[nodiscard]] std::error_code make_tls_record_limit_error() noexcept;
+
 }  // namespace ruvia::detail

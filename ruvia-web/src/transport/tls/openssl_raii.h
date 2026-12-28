@@ -34,6 +34,7 @@ using openssl_md_ctx_ptr = openssl_ptr<EVP_MD_CTX, &EVP_MD_CTX_free>;
 using openssl_x509_ptr = openssl_ptr<X509, &X509_free>;
 using openssl_x509_store_ptr = openssl_ptr<X509_STORE, &X509_STORE_free>;
 using openssl_ssl_ctx_ptr = openssl_ptr<SSL_CTX, &SSL_CTX_free>;
+using openssl_ssl_ptr = openssl_ptr<SSL, &SSL_free>;
 using openssl_bytes_ptr = openssl_ptr<unsigned char, &openssl_free_bytes>;
 
 static_assert(sizeof(openssl_bio_ptr) == sizeof(void*));

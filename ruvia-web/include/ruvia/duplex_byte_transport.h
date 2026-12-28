@@ -271,7 +271,15 @@ public:
     }
 
     [[nodiscard]] duplex_byte_transport transport() & noexcept RUVIA_LIFETIMEBOUND {
-        return duplex_byte_transport(detail::duplex_native_transport_ref{std::addressof(stream_), &ops_}, make_traits());
+        auto resolved_traits = make_traits();
+        if constexpr (requires(const stream_type& value) {
+                          { value.ktls_send() } -> std::convertible_to<bool>;
+                      }) {
+            if (stream_.ktls_send()) {
+                resolved_traits.write_borrow_policy_ = duplex_write_borrow_policy::always;
+            }
+        }
+        return duplex_byte_transport(detail::duplex_native_transport_ref{std::addressof(stream_), &ops_}, resolved_traits);
     }
 
     [[nodiscard]] explicit operator duplex_byte_transport() & noexcept RUVIA_LIFETIMEBOUND {
@@ -288,11 +296,20 @@ private:
     }
 
     static void start_write_buffers_thunk(void* raw, std::array<asio::const_buffer, 2> buffers, duplex_io_completion completion) {
-        asio::async_write(*static_cast<stream_type*>(raw), buffers, std::move(completion));
+        auto& stream = *static_cast<stream_type*>(raw);
+        if constexpr (requires { stream.async_write_all(buffers, std::size_t{0}, std::move(completion)); }) {
+            stream.async_write_all(buffers, std::size_t{0}, std::move(completion));
+        } else {
+            asio::async_write(stream, buffers, std::move(completion));
+        }
     }
 
     static void abort_thunk(void* raw, duplex_abort_mode /*mode*/) noexcept {
-        auto& socket = static_cast<stream_type*>(raw)->lowest_layer();
+        auto& stream = *static_cast<stream_type*>(raw);
+        if constexpr (requires { stream.engine().mark_cancelled(); }) {
+            stream.engine().mark_cancelled();
+        }
+        auto& socket = stream.lowest_layer();
         std::error_code ignored;
         socket.cancel(ignored);
         socket.shutdown(asio::socket_base::shutdown_both, ignored);

@@ -54,6 +54,11 @@ struct client_tls_config final {
     std::optional<std::string> server_name_{};
     // 1..max_outgoing_tls_records；也适用于数据库连接。
     std::uint64_t max_outgoing_records_{max_outgoing_tls_records};
+    // Opportunistically offloads outbound TCP TLS record encryption and
+    // decryption to the Linux kernel (kTLS) when supported; falls back to
+    // user-space OpenSSL otherwise. Ignored for QUIC, native database drivers
+    // and platforms without kTLS.
+    bool ktls_{true};
 };
 
 enum class tcp_no_delay_policy : std::uint8_t {

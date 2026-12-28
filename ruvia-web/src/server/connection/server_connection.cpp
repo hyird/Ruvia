@@ -221,10 +221,12 @@ task<void> worker_connections::serve_connection(stream_type& stream, tcp_socket_
         : fallback_buffers.emplace(*options_.inbound_budget_, options_.server_.max_inbound_buffer_bytes_per_connection_);
     const adopted_prefix_account_scope prefix_scope(stream, connection_buffers);
     std::optional<tls_tunnel_output> tls_output;
+#if defined(_WIN32)
     if constexpr (requires { stream.next_layer(); }) {
         tls_output.emplace(*stream.native_handle(), socket, worker_, fields.lifecycle_);
         tls_output->start();
     }
+#endif
     std::exception_ptr failure;
     {
         server_connection_session<stream_type> session(stream, tls_output.has_value() ? &*tls_output : nullptr, scanner_entry, connection_buffers, worker_, stop_token_, fields);

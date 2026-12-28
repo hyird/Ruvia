@@ -143,7 +143,7 @@ void http_client_connection::on_http2_stopped() noexcept {
 #endif
 
 void http_client_connection::capture_connection_info(http_client_response_state& response, bool reused) const {
-    capture_http_client_connection_info(response, connection_id_, peer_ip_, transport_.peer_endpoint().port(), transport_.connect_duration(), transport_.tls_duration(), reused);
+    capture_http_client_connection_info(response, connection_id_, peer_ip_, transport_.peer_endpoint().port(), transport_.connect_duration(), transport_.tls_duration(), reused, transport_.ktls_send(), transport_.ktls_recv());
 }
 
 void http_client_connection::retire_addresses() noexcept {

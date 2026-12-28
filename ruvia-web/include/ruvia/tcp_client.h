@@ -68,6 +68,12 @@ public:
     // The view borrows this connection until request_stop, shutdown or I/O failure.
     [[nodiscard]] std::string_view alpn() const& RUVIA_LIFETIMEBOUND;
     std::string_view alpn() const&& = delete;
+    // Owner loop, after connect(). Whether kernel TLS (kTLS) offloads this
+    // connection's transmit or receive path; false for plain TCP or user-space TLS.
+    [[nodiscard]] bool ktls_send() const&;
+    bool ktls_send() const&& = delete;
+    [[nodiscard]] bool ktls_recv() const&;
+    bool ktls_recv() const&& = delete;
     // Owner loop, after connect().
     [[nodiscard]] ip_endpoint local_endpoint() const&;
     ip_endpoint local_endpoint() const&& = delete;

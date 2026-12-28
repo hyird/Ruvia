@@ -214,6 +214,7 @@ template <typename value_type>
     std::uint64_t hash = detail::fnv1a_offset_basis;
     hash = fnv1a_mix_scalar(hash, config.mode_);
     hash = fnv1a_mix_scalar(hash, config.minimum_version_);
+    hash = fnv1a_mix_scalar(hash, config.ktls_);
     hash = fnv1a_mix_scalar(hash, config.max_outgoing_records_);
     hash = fnv1a_mix_scalar(hash, ca_file.has_value());
     if (ca_file.has_value()) {
@@ -292,6 +293,7 @@ void validate_client_tls_config(const client_tls_config& config) {
 client_tls_config_storage::client_tls_config_storage(const client_tls_config& source_value) :
     mode_(source_value.mode_),
     minimum_version_(source_value.minimum_version_),
+    ktls_(source_value.ktls_),
     max_outgoing_records_(source_value.max_outgoing_records_),
     has_identity_(source_value.identity_.has_value()) {
     validate_client_tls_config(source_value);
@@ -407,6 +409,11 @@ void configure_client_tls_context(SSL_CTX& context_value, const client_tls_confi
         throw std::invalid_argument("client TLS context requires TLS to be enabled");
     }
     apply_tls_protocol_policy(context_value, config.max_outgoing_records_);
+#if defined(__linux__) && defined(SSL_OP_ENABLE_KTLS) && !defined(OPENSSL_NO_KTLS)
+    if (config.ktls_) {
+        SSL_CTX_set_options(&context_value, SSL_OP_ENABLE_KTLS);
+    }
+#endif
     if (SSL_CTX_set_min_proto_version(&context_value, static_cast<int>(config.minimum_version_)) != 1) {
         ERR_clear_error();
         throw std::runtime_error("failed to configure client TLS minimum version");

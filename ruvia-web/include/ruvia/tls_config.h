@@ -214,6 +214,12 @@ struct tls_config final {
     tls_client_certificate_config client_certificates_{};
     // 1..max_outgoing_tls_records.
     std::uint64_t max_outgoing_records_{max_outgoing_tls_records};
+    // Opportunistically offloads TCP TLS record framing and encryption to the
+    // Linux kernel (kTLS) when supported by OpenSSL, the running kernel and
+    // the negotiated cipher suite, enabling kernel sendfile for HTTP/1 file
+    // responses; falls back to user-space OpenSSL otherwise. Ignored for QUIC
+    // and on platforms without kTLS.
+    bool ktls_{true};
 };
 
 }  // namespace ruvia

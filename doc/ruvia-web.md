@@ -892,7 +892,7 @@ co_await std::move(prepared).activate();
 | `task<void> replace_listener(worker_ref caller, const listener_endpoint& endpoint, listen_config config, listener_remove_options options = {}) &` | 整组新端点、TLS 身份及各 Worker 都准备就绪后才切换。任一准备失败保留原监听和既有连接，即使指定 `close_connections_`。成功后默认让既有连接（含 QUIC）沿用原服务至结束，开启该选项则立即关闭旧连接。绑定策略未变且未显式提供 socket 时，同端点复用监听队列 |
 | `task<void> remove_listener(worker_ref caller, const listener_endpoint& endpoint, listener_remove_options options = {}) &` | 所有 worker 停止接入该 TCP 服务（及其 HTTP/3）、关闭 socket 且 accept 循环退出后完成；既有连接服务到结束或宿主停止，`close_connections_` 则立即关闭（会话独立退役，连接自己的处理器可移除其监听） |
 | `task<void> wait_connections_closed(worker_ref caller, const listener_endpoint& endpoint, operation_options options = {}) &` | 该端点的服务中或最近移除的监听不再有 TCP/TLS 或 QUIC 连接时完成（无连接则立即）；`options` 超时/停止或宿主停止抛 `std::system_error`（`timed_out` / `operation_canceled`），不动连接 |
-| `task<void> replace_tls_identities(worker_ref caller, const listener_endpoint& endpoint, tls_config config) &` | 替换该 HTTPS 监听（TCP TLS 与其 HTTP/3）的身份来源 `identities_`；`client_certificates_` 与 `max_outgoing_records_` 须与监听一致，否则 `std::invalid_argument`；凭据在 caller 阻塞池加载；之后处理的 ClientHello 从新集合选择，既有连接保留身份，会话缓存与票据密钥不变 |
+| `task<void> replace_tls_identities(worker_ref caller, const listener_endpoint& endpoint, tls_config config) &` | 替换该 HTTPS 监听（TCP TLS 与其 HTTP/3）的身份来源 `identities_`；`client_certificates_`、`max_outgoing_records_` 与 `ktls_` 须与监听一致，否则 `std::invalid_argument`；凭据在 caller 阻塞池加载；之后处理的 ClientHello 从新集合选择，既有连接保留身份，会话缓存与票据密钥不变 |
 | `task<bool> close_connection(worker_ref caller, std::uint64_t connection_id) &` | 关闭该连接的全部协议流；`false` 表示无此存活连接；ID 不会指向其他连接。`true` 表示已请求关闭，不代表已回收 |
 | `task<listener_sockets> duplicate_listener_sockets(worker_ref caller, const listener_endpoint& endpoint) const&` | 仅非 `_WIN32`：按 worker 顺序 `dup()` 该 TCP 服务及其 HTTP/3 的每个 worker socket 到 `http_` 或 `https_` 与 `http3_`；副本非 close-on-exec，归调用方；QUIC 连接不随 UDP socket 迁移 |
 | `task<listener_sockets> duplicate_listener_sockets(worker_ref, const listener_endpoint&) const&& = delete` | 仅非 `_WIN32`；禁止对右值宿主发起 |
@@ -1059,10 +1059,12 @@ loops[0].submit(startup()).take_value().take_value();  // 仅外部控制线程�
 
 | 声明 | 说明 |
 | --- | --- |
-| `constexpr tls_connection_transport(std::optional<borrowed_text> client_certificate_subject, borrowed_text alpn, borrowed_text server_name) noexcept` | 借用 TLS 文本，拒绝临时拥有型字符串及临时拥有型可选字符串 |
+| `constexpr tls_connection_transport(std::optional<borrowed_text> client_certificate_subject, borrowed_text alpn, borrowed_text server_name, bool ktls_send = false, bool ktls_recv = false) noexcept` | 借用 TLS 文本，拒绝临时拥有型字符串及临时拥有型可选字符串 |
 | `constexpr std::optional<std::string_view> client_certificate_subject() const noexcept` | 已验证客户端证书主题 DN；无值表示无证书，有值的空串是 Subject 为空的证书（RFC 5280 §4.1.2.6），并非未认证 |
 | `constexpr std::string_view alpn() const noexcept` | 握手选定的应用协议（RFC 7301）；客户端未提供 ALPN 时为空 |
 | `constexpr std::string_view server_name() const noexcept` | 客户端 `server_name` 中的 host_name（RFC 6066 §3）；未发送时为空 |
+| `[[nodiscard]] constexpr bool ktls_send() const noexcept` | 该连接的出站 TLS 记录加密是否已卸载至 Linux 内核 `SOL_TLS`；非 Linux、显式关闭或回退用户态时为 `false` |
+| `[[nodiscard]] constexpr bool ktls_recv() const noexcept` | 该连接的入站 TLS 记录解密是否已卸载至 Linux 内核 `SOL_TLS`；非 Linux、显式关闭、存在未消费预读密文前缀或回退用户态时为 `false` |
 
 <a id="api-server-connection-h"></a>
 
@@ -1298,6 +1300,7 @@ ruvia::app().set_callbacks({
 **定位要点**
 
 - **协议**：监听协商 TLS 1.2 或 1.3；TLS 1.2 套件仅 ECDHE + AEAD，按服务器偏好；拒绝重协商。托管 HTTP 监听只在启用 HTTP/2 的构建中选择 ALPN `h2`，否则只协商 `http/1.1` 或 `http/1.0`。配对 HTTP/3 用相同身份，TLS 1.3 与 ALPN `h3`。
+- **Linux kTLS 与零缓冲复制**：在非 Windows 平台，TCP TLS 直接在非阻塞套接字上驱动 OpenSSL 并释放空闲记录缓冲，消除中间内存 BIO 环形缓冲拷贝。`tls_config::ktls_` 默认 `true`：在 Linux 且运行内核与协商密码套件支持时自动激活内核 `SOL_TLS`（入站应用数据直读至调用方缓冲、出站 gather 直写及 HTTP/1 单文件响应走内核 `sendfile`，并继续严格执行 `max_outgoing_records_` 上限）；内核或套件不支持、接管连接仍有未消费内存密文前缀或非 Linux 平台自动无损回退至用户态 OpenSSL。设为 `false` 显式禁用。
 - **会话**：会话在同一监听的各 worker 间恢复，且只在建立时的 `server_name`（ASCII 大小写无关）下恢复，跨 `replace_tls_identities()` 有效；票据密钥按单调时钟每两小时（会话寿命）轮换，最后一次用于新票据后一个周期销毁。轮换与重试截止时间超出时钟范围时饱和到最大时间点。
 - **票据续发**：TLS 1.3 恢复成功后仍签发新票据，支持客户端单次消费票据后连续恢复；TLS 1.2 仅在旧密钥解密时续发。避免复用同一票据的隐私建议见 [RFC 9846 §C.4](https://www.rfc-editor.org/rfc/rfc9846.html#appendix-C.4)。
 - **421 检查（RFC 9110 §7.4）**：目标为 `https` 资源的请求，若本连接出示的证书的 subjectAltName DNS/IP 项（仅整标签通配；忽略 subject CN）不含其主机，则回 421；HTTP/2 只拒绝该流。明文监听对 `https` 目标回 421。`trusted_proxy_config` 中的对端豁免两项检查。
@@ -1434,6 +1437,7 @@ ruvia::tls_config tls{
 | `identities_` | `std::variant<tls_fixed_identities, tls_stored_identity, tls_selected_identities>` | `{}`（即空的 `tls_fixed_identities`） | 唯一身份来源 |
 | `client_certificates_` | `tls_client_certificate_config` | `{}` | 客户端证书验证 |
 | `max_outgoing_records_` | `std::uint64_t` | `max_outgoing_tls_records` | 取值 `1..max_outgoing_tls_records` |
+| `ktls_` | `bool` | `true` | Linux TCP TLS 机会性启用内核 `SOL_TLS`（不支持或非 Linux 平台自动回退用户态 OpenSSL；`false` 显式关闭；仅作用于 TCP TLS，不影响 HTTP/3 QUIC） |
 
 托管 HTTP 服务自行协商 HTTP 版本。自定义 ALPN 属于原始连接的 [`connection_tls`](#api-listen-config-h)，更换 TLS 身份不改变 ALPN。
 
@@ -3052,6 +3056,7 @@ co_await std::move(*writer).finish();
 | `task<void> write(outbound_bytes chunk, operation_options operation = {}) &` | 写正文；复制视图、接管拥有型右值，或用 `shared_bytes` 保活共享缓存（见 [`outbound_bytes`](ruvia-http.md#api-outbound-bytes-h)）。遵循协议背压；逐块写入不等同于 `send()` 的完整响应写出确认 |
 | `task<void> writev(std::vector<outbound_bytes> chunks, operation_options operation = {}) &` | 移入整批，忽略空段，保序写出，共用一次操作期限。定长越界在本批首段写出前拒绝。HTTP/1 可分批聚集写；压缩和多路复用按各自的分帧及额度处理，不保证单次系统调用或失败原子性 |
 | `task<http_io_buffer> write_reusable(http_io_buffer buffer, operation_options operation = {}) &` | 移入 [`http_io_buffer`](ruvia-http.md#api-http-io-buffer-h)，只写可读窗口；成功后返回清空但保留容量的原缓冲。不要保留移动前的视图；失败不返还缓冲 |
+| `task<std::size_t> write_file_some(int fd, std::uint64_t offset, std::size_t length, operation_options operation = {}) &` | 仅 `__linux__`：调用方在完成前保持 `fd` 有效；当 HTTP/1 定长响应头已落线、未启用内容压缩且底层为明文 TCP 或 kTLS 发送已激活时经内核 `sendfile` 发送文件切片，短写推进偏移，返回 `0` 表示需由调用方从同偏移回退缓冲写入 |
 | `task<std::size_t> wait_writable(operation_options operation = {}) &` | 等待底层可写，返回建议的下一块大小。HTTP/1 等待 socket，HTTP/2 检查流控窗口与连接额度，HTTP/3 检查输出预算。结果不预留额度；定长写足时返回 0，此时应结束响应 |
 | `task<void> writeln(outbound_bytes chunk, operation_options operation = {}) &` | 写入文本并追加 `\n` |
 | `task<sleep_status> sleep(timeout_duration duration, stop_token stop = {}) &` | 挂起生产者：到期返回 `elapsed`，请求或 `stop` 取消时返回 `cancelled` / `worker_stopping`；`duration` 是睡眠目标而非操作时限。多路复用流被对端终止时报告传输错误 |
@@ -3452,7 +3457,7 @@ RFC 9297 数据报通道：可用时使用原生 QUIC DATAGRAM，否则回退可
 | --- | --- |
 | `template <typename stream_type> concept asio_duplex_stream` | 具备 `get_executor()`，且 `lowest_layer()` 可 `cancel(std::error_code&)`、`shutdown(asio::socket_base::shutdown_both, std::error_code&)`、`close(std::error_code&)` 的 Asio 流 |
 | `template <typename transport_type> concept task_duplex_transport` | 可移动构造；`write_bytes(std::string_view, http_stream_end)` 返回 `task<std::error_code>`；`abort()` 为 `noexcept`；`read_more(http_io_buffer&, duplex_read_check, asio::cancellation_slot, inbound_buffer_reservation*)` 或省略预留参数的同名函数返回 `task<bool>`。可选成员：`abort(duplex_abort_mode)`、`read_datagram()` / `write_datagram()`、`on_eof_before_close() const`、`static constexpr duplex_write_borrow_policy write_borrow_policy`（缺省 `always`） |
-| `template <asio_duplex_stream stream_type> class native_duplex_byte_transport final` | 借用 Asio 流（须长于适配器与衍生句柄，不可复制或移动），无协程帧与协议状态：`explicit native_duplex_byte_transport(stream_type& stream RUVIA_LIFETIMEBOUND) noexcept`；带 `next_layer()` 的流取 `above_retained_threshold`；公开 `[[nodiscard]] static constexpr duplex_byte_transport_traits traits() noexcept`、`start_read_some(buffer, slot, completion)`、`start_write_buffers(buffers, completion)`、`abort(mode = normal) noexcept`（取消、双向关闭并关闭最底层套接字，不发 TLS `close_notify`），以及 `transport() & noexcept RUVIA_LIFETIMEBOUND` / `explicit operator duplex_byte_transport() & noexcept RUVIA_LIFETIMEBOUND` / `underlying() & noexcept RUVIA_LIFETIMEBOUND` |
+| `template <asio_duplex_stream stream_type> class native_duplex_byte_transport final` | 借用 Asio 流（须长于适配器与衍生句柄，不可复制或移动），无协程帧与协议状态：`explicit native_duplex_byte_transport(stream_type& stream RUVIA_LIFETIMEBOUND) noexcept`；带 `next_layer()` 的流静态取 `above_retained_threshold`（若底层流提供 `ktls_send()` 且运行期为 `true`，`transport()` 将其提升为 `always` 以消除负载复制），写出时优先调用底层 `async_write_all` 聚集发送；公开 `[[nodiscard]] static constexpr duplex_byte_transport_traits traits() noexcept`、`start_read_some(buffer, slot, completion)`、`start_write_buffers(buffers, completion)`、`abort(mode = normal) noexcept`（取消、双向关闭并关闭最底层套接字，不发 TLS `close_notify`），以及 `transport() & noexcept RUVIA_LIFETIMEBOUND` / `explicit operator duplex_byte_transport() & noexcept RUVIA_LIFETIMEBOUND` / `underlying() & noexcept RUVIA_LIFETIMEBOUND` |
 | `template <task_duplex_transport transport_type> class task_duplex_byte_transport final` | 固定地址拥有协程传输并经静态操作表转发（不可复制或移动），不加包装帧：`explicit task_duplex_byte_transport(transport_type transport) noexcept(std::is_nothrow_move_constructible_v<transport_type>)`；公开 `[[nodiscard]] static constexpr duplex_byte_transport_traits traits() noexcept`、`read_more(buffer, check, slot, reservation)`、`write_bytes(bytes, end)`、`read_datagram(check, slot)` / `write_datagram(bytes)`（底层未实现时 `std::terminate()`）、`abort(mode = normal) noexcept`、`on_eof_before_close() const`，以及 `transport() & noexcept RUVIA_LIFETIMEBOUND` / `explicit operator duplex_byte_transport() & noexcept RUVIA_LIFETIMEBOUND` / `underlying() & noexcept RUVIA_LIFETIMEBOUND` |
 | `template <typename stream_type> using duplex_byte_transport_adapter` | 满足 `asio_duplex_stream` 取 `native_duplex_byte_transport<stream_type>`，否则取 `task_duplex_byte_transport<stream_type>` |
 
@@ -3700,6 +3705,7 @@ ruvia::task<ruvia::http_response> serve_asset(ruvia::buffered_context& c) {
 | `identity_` | `std::optional<tls_identity_config>` | `{}` | 双向 TLS 时本端出示的证书（OpenSSL 客户端同时支持文件路径与内存 PEM） |
 | `server_name_` | `std::optional<std::string>` | `{}` | SNI 与校验名（IP 字面量或 ASCII DNS 名）；`nullopt` 用配置的主机；IP 字面量匹配 IP SAN |
 | `max_outgoing_records_` | `std::uint64_t` | `max_outgoing_tls_records` | 出站 TLS 记录数上限，取值 `1..max_outgoing_tls_records`；也适用于数据库连接 |
+| `ktls_` | `bool` | `true` | Linux 出站 TCP TLS 连接机会性启用内核 `SOL_TLS`（内核/套件不支持或非 Linux 平台自动回退用户态 OpenSSL；`false` 显式关闭；计入客户端 TLS 配置指纹） |
 
 `enum class tcp_no_delay_policy : std::uint8_t` / `enum class tcp_keep_alive_policy : std::uint8_t`：
 
@@ -3836,6 +3842,8 @@ ruvia::app().install(ruvia::use_http_client({
 | `reused_` | `bool` | `false` | 是否复用连接 |
 | `connect_duration_` | `std::chrono::steady_clock::duration` | `{}` | 建连耗时 |
 | `tls_duration_` | `std::chrono::steady_clock::duration` | `{}` | TLS 握手耗时 |
+| `ktls_send_` | `bool` | `false` | 该物理连接的出站 TLS 记录是否已卸载至 Linux 内核 `SOL_TLS`（明文、QUIC、未启用或回退用户态时为 `false`） |
+| `ktls_recv_` | `bool` | `false` | 该物理连接的入站 TLS 记录是否已卸载至 Linux 内核 `SOL_TLS`（明文、QUIC、未启用或回退用户态时为 `false`） |
 
 #### 11.2.7 `class http_client_redirect_hop final`
 
@@ -4508,13 +4516,15 @@ co_await client.shutdown();
 | `tcp_client& operator=(tcp_client&&) = delete` | 禁止移动赋值：已绑定的状态与借用不能被替换 |
 | `task<void> connect(operation_options operation = {}) &` | 异步准备凭据与默认 CA 后建立连接（含 TLS 握手）；全程共用建连预算与取消范围 |
 | `std::string_view alpn() const& RUVIA_LIFETIMEBOUND` / `alpn() const&& = delete` | 所属循环上、`connect()` 之后读取协商的 ALPN；TCP 或对端未选 ALPN 时为空；视图借用连接直至 `request_stop`、`shutdown` 或 I/O 失败 |
+| `bool ktls_send() const&` / `ktls_send() const&& = delete` | 所属循环上、`connect()` 之后查询出站 TLS 记录是否已卸载至 Linux 内核 `SOL_TLS`（明文或用户态 TLS 为 `false`） |
+| `bool ktls_recv() const&` / `ktls_recv() const&& = delete` | 所属循环上、`connect()` 之后查询入站 TLS 记录是否已卸载至 Linux 内核 `SOL_TLS`（明文或用户态 TLS 为 `false`） |
 | `ip_endpoint local_endpoint() const&` / `local_endpoint() const&& = delete` | 所属循环上、`connect()` 之后读取本端套接字端点 |
 | `ip_endpoint peer_endpoint() const&` / `peer_endpoint() const&& = delete` | 所属循环上、`connect()` 之后读取对端套接字端点 |
 | `task<std::optional<std::span<const std::byte>>> read(operation_options operation = {}) &` | 至多 4 KiB；`nullopt` 为 EOF（TCP FIN、TLS `close_notify` 或截断）；字节在下一次读取启动或 `shutdown` join 前有效；EOF 不结束写方向 |
 | `task<std::optional<std::string_view>> read_text(operation_options operation = {}) &` | 同一读通道，以字符视图返回，不做字符集转换或 UTF-8 校验 |
 | `task<void> write(outbound_bytes bytes, operation_options operation = {}) &` | 返回冷任务前拥有输入（精确 `std::string` / `std::vector<std::byte>` / `ruvia::model_bytes` 右值不复制），全部写完后完成；失败可能已发出前缀并总会退役流 |
 | `task<void> write(argument_list<byte_view> chunks, operation_options operation = {}) &` | 借用切片在返回冷任务前逐段复制，再按序写出；无需调用方维持输入寿命 |
-| `task<void> writev(std::vector<outbound_bytes> chunks, operation_options operation = {}) &` | Scatter/gather 发送：移入拥有型分段或 `shared_bytes` 切片，不将正文拼成连续缓冲。忽略空段，整批占用一次写通道、共用一个期限。明文 TCP 可分批聚集写，TLS 按记录加密；不保证单次系统调用或失败原子性 |
+| `task<void> writev(std::vector<outbound_bytes> chunks, operation_options operation = {}) &` | Scatter/gather 发送：移入拥有型分段或 `shared_bytes` 切片，不将正文拼成连续缓冲。忽略空段，整批占用一次写通道、共用一个期限。明文 TCP 与 Linux kTLS 发送可分批聚集写，用户态 TLS 按记录加密；不保证单次系统调用或失败原子性 |
 | `task<void> finish(operation_options operation = {}) &` | 结束发送方向（TCP FIN 或 TLS 出站 `close_notify`），同时保持 `read()` 可继续读取直至对端 EOF；完成后幂等，后续 `write()` / `writev()` 抛 `std::logic_error` |
 | `void request_stop() & noexcept` | 立即拆除整条连接（不是发送半关闭）；TLS 先尽力有界发送 `close_notify` |
 | `task<void> shutdown() &` | 中止并等待操作与套接字退役；不是 TLS 优雅关闭或半关闭；须在 `worker()` 上运行 |
@@ -4595,7 +4605,7 @@ co_await client.shutdown();
 | `[[nodiscard]] bool is_tls_error(const std::error_code& error) noexcept` | 判定 `error` 是否属于 OpenSSL / 客户端 TLS 建立错误类别 |
 | `enum class client_abort_reason : std::uint8_t { none, timeout, cancelled, closing }`<br>`enum class client_transport_status : std::uint8_t { ok, eof, aborted, resolve_failed, connect_failed, tls_failed, io_failed }`<br>`struct client_transport_result final` | `client_transport_result` 含 `status_{ok}`、`abort_{none}`、`bytes_{0}`、`error_{}` 与 `[[nodiscard]] bool ok() const noexcept`；部分完成后出错或超时也保留实际已传输字节数 |
 | `struct client_wire_counters final { std::size_t sent_{}; std::size_t received_{}; };`<br>`enum class client_idle_transport_status : std::uint8_t { reusable, closed, pending_input }`<br>`struct client_tcp_endpoint final` | 线上收发字节计数、空闲连接可复用性探测状态，以及拨号端点描述（`host_`、`port_number port_{}`、`const client_tls_config_storage* tls_`、`client_tcp_config tcp_`、`alpn_`、`identity_host_`、`resolve_context_`、`resolve_`） |
-| `class client_tcp_transport final` | 单 Worker 独占传输（`client_tcp_transport(asio::io_context&, asio::ssl::context&, const worker_ref&, client_tcp_endpoint, client_wire_counters&)`，删除右值 `worker_ref&&` 及拷贝/移动）：提供 `secure() const noexcept`、`endpoint() const& noexcept RUVIA_LIFETIMEBOUND`、`offer_alpn(client_alpn) noexcept`、`connect(operation_deadline) &`、`local_endpoint() const& noexcept RUVIA_LIFETIMEBOUND` / `peer_endpoint() const& noexcept RUVIA_LIFETIMEBOUND`、`connect_duration() const noexcept` / `tls_duration() const noexcept`、`alpn() & noexcept RUVIA_LIFETIMEBOUND`、`read_some(std::span<char>, operation_deadline) &`、`write(std::string_view, operation_deadline) &` / `write(std::span<const asio::const_buffer>, operation_deadline) &`、`finish_send(operation_deadline) &`、`abort_reason() const noexcept`、`reset_abort() noexcept`、`abort(client_abort_reason) noexcept`、`close() noexcept`、`idle_status() noexcept`、`wait_readable() & -> readable_wait_awaiter`、`cancel_wait() noexcept`（`endpoint()`、`local_endpoint()` 与 `peer_endpoint()` 删除 `const&&` 重载，异步与 `alpn()` 方法均为 `&` 限定） |
+| `class client_tcp_transport final` | 单 Worker 独占传输（`client_tcp_transport(asio::io_context&, asio::ssl::context&, const worker_ref&, client_tcp_endpoint, client_wire_counters&)`，删除右值 `worker_ref&&` 及拷贝/移动）：提供 `secure() const noexcept`、`ktls_send() const noexcept`、`ktls_recv() const noexcept`、`endpoint() const& noexcept RUVIA_LIFETIMEBOUND`、`offer_alpn(client_alpn) noexcept`、`connect(operation_deadline) &`、`local_endpoint() const& noexcept RUVIA_LIFETIMEBOUND` / `peer_endpoint() const& noexcept RUVIA_LIFETIMEBOUND`、`connect_duration() const noexcept` / `tls_duration() const noexcept`、`alpn() & noexcept RUVIA_LIFETIMEBOUND`、`read_some(std::span<char>, operation_deadline) &`、`write(std::string_view, operation_deadline) &` / `write(std::span<const asio::const_buffer>, operation_deadline) &`、`finish_send(operation_deadline) &`、`abort_reason() const noexcept`、`reset_abort() noexcept`、`abort(client_abort_reason) noexcept`、`close() noexcept`、`idle_status() noexcept`、`wait_readable() & -> readable_wait_awaiter`、`cancel_wait() noexcept`（`endpoint()`、`local_endpoint()` 与 `peer_endpoint()` 删除 `const&&` 重载，异步与 `alpn()` 方法均为 `&` 限定） |
 
 ---
 

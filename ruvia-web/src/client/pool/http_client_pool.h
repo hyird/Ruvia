@@ -150,13 +150,15 @@ private:
     std::size_t slot_;
 };
 
-inline void capture_http_client_connection_info(http_client_response_state& response, std::uint64_t connection_id, ip_address peer_ip, std::uint16_t peer_port, std::chrono::steady_clock::duration connect_duration, std::chrono::steady_clock::duration tls_duration, bool reused) noexcept {
+inline void capture_http_client_connection_info(http_client_response_state& response, std::uint64_t connection_id, ip_address peer_ip, std::uint16_t peer_port, std::chrono::steady_clock::duration connect_duration, std::chrono::steady_clock::duration tls_duration, bool reused, bool ktls_send = false, bool ktls_recv = false) noexcept {
     auto& info = response.head_.connection_info_;
     if (info.id_ != connection_id) {
         info.remote_ = ip_endpoint(peer_ip, peer_port);
         info.id_ = connection_id;
     }
     info.reused_ = reused;
+    info.ktls_send_ = ktls_send;
+    info.ktls_recv_ = ktls_recv;
     info.connect_duration_ = reused ? std::chrono::steady_clock::duration{} : connect_duration;
     info.tls_duration_ = reused ? std::chrono::steady_clock::duration{} : tls_duration;
 }

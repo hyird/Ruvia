@@ -104,7 +104,7 @@ public:
     [[nodiscard]] task<void> wait_connections_closed(worker_ref caller, const listener_endpoint& endpoint, operation_options options = {}) &;
     // Replaces the identity source (tls_config::identities_) of the
     // HTTPS listener `endpoint` names, for TLS over TCP and its HTTP/3
-    // service; client_certificates_ and max_outgoing_records_ must equal the
+    // service; client_certificates_, max_outgoing_records_ and ktls_ must equal the
     // listener's (std::invalid_argument otherwise). Credentials load on
     // caller's blocking pool. Handshakes whose ClientHello a worker processes
     // afterwards select from the new set; established connections keep their

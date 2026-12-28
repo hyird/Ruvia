@@ -13,4 +13,6 @@ if(PORT STREQUAL "brotli")
 elseif(PORT STREQUAL "mimalloc")
     # MI_LIBC_MUSL selects mimalloc's musl TLS model and thread-pointer access.
     list(APPEND VCPKG_CMAKE_CONFIGURE_OPTIONS "-DMI_LIBC_MUSL=ON" "-DMI_NO_THP=ON")
+elseif(PORT STREQUAL "openssl")
+    list(APPEND VCPKG_CONFIGURE_MAKE_OPTIONS "enable-ktls")
 endif()

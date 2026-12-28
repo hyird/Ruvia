@@ -24,7 +24,10 @@
 #include <asio/ip/tcp.hpp>
 #include <asio/post.hpp>
 #include <asio/require.hpp>
+#include <asio/ssl/context.hpp>
+#if defined(_WIN32)
 #include <asio/ssl/stream.hpp>
+#endif
 #include <asio/write.hpp>
 
 #include "host/worker_io_completion.h"
@@ -36,6 +39,9 @@
 #include "ruvia/worker_ref.h"
 #include "server/connection/connection_lifecycle.h"
 #include "server/connection/connection_scanner.h"
+#if !defined(_WIN32)
+#include "transport/tls/posix_tls_stream.h"
+#endif
 
 // The accepted server socket as a stream: prefix replay, lifecycle byte
 // accounting and native write progress, bounded inline completion of its
@@ -346,6 +352,7 @@ public:
 
 private:
     friend class inbound_immediate_executor;
+    friend class server_tls_stream;
     template <typename, bool>
     friend struct inbound_socket_completion;
 
@@ -522,12 +529,20 @@ private:
 // Maximum plaintext bytes in one TLS record (RFC 8446 §5.1 / SSL3_RT_MAX_PLAIN_LENGTH).
 inline constexpr std::size_t server_tls_max_record_plaintext_bytes = 16384;
 
+#if defined(_WIN32)
 // Server TLS stream over tls_socket_transport, encapsulating OpenSSL
 // buffered-plaintext draining so protocol sessions do not touch SSL_* directly.
 class server_tls_stream final : public asio::ssl::stream<tls_socket_transport> {
 public:
     using base_type = asio::ssl::stream<tls_socket_transport>;
     using base_type::base_type;
+
+    [[nodiscard]] constexpr bool ktls_send() const noexcept {
+        return false;
+    }
+    [[nodiscard]] constexpr bool ktls_recv() const noexcept {
+        return false;
+    }
 
     [[nodiscard]] inbound_buffer_account* rebind_prefix_account(inbound_buffer_account* target) {
         return next_layer().rebind_prefix_account(target);
@@ -562,6 +577,146 @@ private:
     [[nodiscard]] std::size_t pending_decrypted_bytes() noexcept;
     [[nodiscard]] std::size_t read_pending_decrypted(std::span<char> buffer) noexcept;
 };
+#else
+// Direct POSIX/kTLS server stream: bypasses Asio's 2x17 KiB BIO-pair copy
+// pipeline, offloads TCP TLS records to Linux SOL_TLS when negotiated, reads
+// kTLS plaintext directly into caller buffers, and gathers kTLS writes via
+// sendmsg(2) without user-space coalescing.
+class server_tls_stream final {
+public:
+    using executor_type = asio::ip::tcp::socket::executor_type;
+    using lowest_layer_type = asio::ip::tcp::socket;
+    using next_layer_type = tls_socket_transport;
+
+    server_tls_stream(inbound_socket_stream& input, asio::ssl::context& context) :
+        transport_(input),
+        engine_(input.lowest_layer(), *context.native_handle(), &input.prefix_, input.record_, &input.remaining_inline_writes_, inbound_socket_stream::max_inline_writes) {}
+
+    server_tls_stream(const server_tls_stream&) = delete;
+    server_tls_stream& operator=(const server_tls_stream&) = delete;
+
+    [[nodiscard]] SSL* native_handle() noexcept {
+        return engine_.native_handle();
+    }
+    [[nodiscard]] const SSL* native_handle() const noexcept {
+        return engine_.native_handle();
+    }
+    [[nodiscard]] executor_type get_executor() noexcept {
+        return transport_.get_executor();
+    }
+    [[nodiscard]] next_layer_type& next_layer() noexcept {
+        return transport_;
+    }
+    [[nodiscard]] const next_layer_type& next_layer() const noexcept {
+        return transport_;
+    }
+    [[nodiscard]] lowest_layer_type& lowest_layer() noexcept {
+        return transport_.lowest_layer();
+    }
+    [[nodiscard]] const lowest_layer_type& lowest_layer() const noexcept {
+        return transport_.lowest_layer();
+    }
+    [[nodiscard]] bool ktls_send() const noexcept {
+        return engine_.ktls_send();
+    }
+    [[nodiscard]] bool ktls_recv() const noexcept {
+        return engine_.ktls_recv();
+    }
+    [[nodiscard]] bool inline_write_available() const noexcept {
+        return engine_.inline_write_available();
+    }
+    [[nodiscard]] posix_tls_engine& engine() noexcept {
+        return engine_;
+    }
+
+    [[nodiscard]] inbound_buffer_account* rebind_prefix_account(inbound_buffer_account* target) {
+        return transport_.rebind_prefix_account(target);
+    }
+
+    template <typename handler_type>
+    void async_handshake(asio::ssl::stream_base::handshake_type type, handler_type&& handler) {
+        posix_tls_handshake_op<std::decay_t<handler_type>>{&engine_, type, std::forward<handler_type>(handler)}.start();
+    }
+
+    template <typename handler_type>
+    void async_shutdown(handler_type&& handler) {
+        posix_tls_shutdown_op<std::decay_t<handler_type>>{&engine_, std::forward<handler_type>(handler)}.start();
+    }
+
+    template <typename mutable_buffers_type, typename handler_type>
+    void async_read_some(const mutable_buffers_type& buffers, handler_type&& handler) {
+        posix_tls_read_op<std::decay_t<handler_type>>{&engine_, first_mutable_span(buffers), std::forward<handler_type>(handler)}.start();
+    }
+
+    template <typename const_buffers_type, typename handler_type>
+    void async_write_some(const const_buffers_type& buffers, handler_type&& handler) {
+        posix_tls_write_some_op<std::decay_t<handler_type>>{&engine_, first_const_buffer(buffers), 0, true, std::forward<handler_type>(handler)}.start();
+    }
+
+    // Gathers all buffers directly without splitting into per-buffer TLS records
+    // when kTLS TX is active.
+    template <std::size_t count, typename handler_type>
+    void async_write_all(std::array<asio::const_buffer, count> buffers, std::size_t skip, handler_type&& handler) {
+        const auto remaining = remaining_buffer_bytes(buffers, skip);
+        posix_tls_write_all_op<owned_const_buffers<count>, no_write_progress, std::decay_t<handler_type>>{&engine_, owned_const_buffers<count>{buffers}, skip, remaining, 0, true, no_write_progress{}, std::forward<handler_type>(handler)}.start();
+    }
+
+    template <typename progress_type, typename handler_type>
+    void async_write_all_borrowed(std::span<const asio::const_buffer> buffers, std::size_t skip, progress_type progress, handler_type&& handler) {
+        const auto remaining = remaining_buffer_bytes(buffers, skip);
+        posix_tls_write_all_op<borrowed_const_buffers, progress_type, std::decay_t<handler_type>>{&engine_, borrowed_const_buffers{buffers}, skip, remaining, 0, true, std::move(progress), std::forward<handler_type>(handler)}.start();
+    }
+
+    // Synchronous non-blocking gather attempt for kTLS TX fast paths. Returns
+    // true when the entire payload settled or failed with a hard error.
+    [[nodiscard]] bool try_sync_gather_write(std::span<const asio::const_buffer> buffers, std::size_t total_bytes, std::error_code& ec, std::size_t& bytes_written) noexcept {
+        ec.clear();
+        bytes_written = 0;
+        if (!ktls_send() || !inline_write_available() || !lowest_layer().non_blocking()) {
+            return false;
+        }
+        if (total_bytes == 0) {
+            return true;
+        }
+        const posix_tls_engine::write_flight_scope flight(engine_);
+        const auto step = engine_.try_write_buffers(buffers, 0, bytes_written, ec);
+        if (step == posix_tls_step::failed) {
+            return true;
+        }
+        if (step == posix_tls_step::want_write || step == posix_tls_step::want_read) {
+            ec.clear();
+            return false;
+        }
+        return bytes_written == total_bytes;
+    }
+
+    template <typename prepare_type, typename commit_type>
+    std::size_t drain_buffered_into(prepare_type&& prepare, commit_type&& commit) noexcept(noexcept(prepare()) && noexcept(commit(std::size_t{}))) {
+        std::size_t total = 0;
+        for (;;) {
+            const auto pending = engine_.pending_decrypted_bytes();
+            if (pending == 0) {
+                break;
+            }
+            const std::span<char> space = prepare();
+            if (space.empty()) {
+                break;
+            }
+            const auto read_bytes = engine_.read_pending_decrypted(space.first((std::min)(space.size(), pending)));
+            if (read_bytes == 0) {
+                break;
+            }
+            commit(read_bytes);
+            total += read_bytes;
+        }
+        return total;
+    }
+
+private:
+    tls_socket_transport transport_;
+    posix_tls_engine engine_;
+};
+#endif
 
 using server_byte_stream_completion = duplex_io_completion;
 
@@ -616,6 +771,14 @@ public:
 
     [[nodiscard]] bool is_tls() const noexcept {
         return std::holds_alternative<server_tls_stream*>(stream_);
+    }
+
+    [[nodiscard]] bool ktls_send() const noexcept {
+        return is_tls() && tls().ktls_send();
+    }
+
+    [[nodiscard]] bool ktls_recv() const noexcept {
+        return is_tls() && tls().ktls_recv();
     }
 
     [[nodiscard]] inbound_socket_stream& plain() const noexcept {

@@ -196,6 +196,14 @@ public:
         lifecycle_->require_ready();
         return backend_.transport_.alpn();
     }
+    [[nodiscard]] bool ktls_send() {
+        lifecycle_->require_ready();
+        return backend_.transport_.ktls_send();
+    }
+    [[nodiscard]] bool ktls_recv() {
+        lifecycle_->require_ready();
+        return backend_.transport_.ktls_recv();
+    }
     [[nodiscard]] ip_endpoint local_endpoint() {
         lifecycle_->require_ready();
         return to_ip_endpoint(backend_.transport_.local_endpoint());
@@ -346,6 +354,14 @@ task<void> tcp_client::connect(operation_options operation) & {
 
 std::string_view tcp_client::alpn() const& {
     return state_->alpn();
+}
+
+bool tcp_client::ktls_send() const& {
+    return state_->ktls_send();
+}
+
+bool tcp_client::ktls_recv() const& {
+    return state_->ktls_recv();
 }
 
 ip_endpoint tcp_client::local_endpoint() const& {

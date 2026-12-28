@@ -69,6 +69,7 @@ task<void> close_gracefully(asio::ip::tcp::socket& socket, server_tls_stream* tl
         co_return;
     }
     if (tls != nullptr) {
+#if defined(_WIN32)
         // RFC 9846 §6.1: send our alert, without waiting for the peer's.
         // Recording its alert as received makes SSL_shutdown finish after our
         // write; this terminal session never reads the TLS stream afterward.
@@ -83,6 +84,16 @@ task<void> close_gracefully(asio::ip::tcp::socket& socket, server_tls_stream* tl
                 co_return;
             }
         }
+#else
+        if ((SSL_get_shutdown(tls->native_handle()) & SSL_SENT_SHUTDOWN) == 0) {
+            const auto completion = co_await async_asio([tls](auto handler) {
+                tls->async_shutdown(std::move(handler));
+            });
+            if (completion.code()) {
+                co_return;
+            }
+        }
+#endif
     }
     if (mode != http_connection_close::linger) {
         co_return;
@@ -114,6 +125,7 @@ void start_byte_stream_write_after(server_byte_stream& stream, buffers_type buff
 
 static_assert(server_tls_max_record_plaintext_bytes == static_cast<std::size_t>(SSL3_RT_MAX_PLAIN_LENGTH));
 
+#if defined(_WIN32)
 std::size_t server_tls_stream::pending_decrypted_bytes() noexcept {
     const int pending = SSL_pending(native_handle());
     return pending > 0 ? static_cast<std::size_t>(pending) : 0;
@@ -129,6 +141,7 @@ std::size_t server_tls_stream::read_pending_decrypted(std::span<char> buffer) no
     }
     return bytes_read;
 }
+#endif
 
 void server_byte_stream::async_read_some(std::span<char> buffer, server_byte_stream_completion completion, asio::cancellation_slot slot) {
     if (is_tls()) {
@@ -148,7 +161,11 @@ void server_byte_stream::async_write_some(asio::const_buffer buffer, server_byte
 
 void server_byte_stream::async_write(asio::const_buffer buffer, server_byte_stream_completion completion) {
     if (is_tls()) {
+#if !defined(_WIN32)
+        tls().async_write_all(std::array<asio::const_buffer, 1>{buffer}, 0, asio::bind_immediate_executor(tls().next_layer().immediate_executor(), completion));
+#else
         asio::async_write(tls(), buffer, completion);
+#endif
     } else {
         asio::async_write(plain(), buffer, completion);
     }
@@ -156,17 +173,33 @@ void server_byte_stream::async_write(asio::const_buffer buffer, server_byte_stre
 
 void server_byte_stream::async_write(std::span<const asio::const_buffer> buffers, server_byte_stream_completion completion) {
     if (is_tls()) {
+#if !defined(_WIN32)
+        tls().async_write_all_borrowed(buffers, 0, no_write_progress{}, asio::bind_immediate_executor(tls().next_layer().immediate_executor(), completion));
+#else
         asio::async_write(tls(), buffers, completion);
+#endif
     } else {
         asio::async_write(plain(), buffers, completion);
     }
 }
 
 void server_byte_stream::async_write_after(std::array<asio::const_buffer, 2> buffers, std::size_t written, server_byte_stream_completion completion) {
+#if !defined(_WIN32)
+    if (is_tls()) {
+        tls().async_write_all(buffers, written, asio::bind_immediate_executor(tls().next_layer().immediate_executor(), completion));
+        return;
+    }
+#endif
     start_byte_stream_write_after(*this, buffers, written, completion, asio::transfer_all());
 }
 
 void server_byte_stream::async_write_after(std::span<asio::const_buffer> buffers, std::size_t written, server_byte_stream_completion completion, function_ref<void(std::size_t) noexcept> progress) {
+#if !defined(_WIN32)
+    if (is_tls()) {
+        tls().async_write_all_borrowed(std::span<const asio::const_buffer>(buffers.data(), buffers.size()), written, progress, asio::bind_immediate_executor(tls().next_layer().immediate_executor(), completion));
+        return;
+    }
+#endif
     start_byte_stream_write_after(*this, buffers, written, completion, [progress](const std::error_code& error, std::size_t bytes) noexcept {
         progress(bytes);
         return asio::transfer_all()(error, bytes);

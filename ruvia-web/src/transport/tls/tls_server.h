@@ -199,6 +199,7 @@ struct http_server_tls_plan final {
     std::optional<tls_file_name> client_ca_;
     tls_client_certificate_requirement requirement_;
     std::uint64_t max_outgoing_records_;
+    bool ktls_{true};
 };
 
 // Attaches the local address a connection arrived at, which identity

@@ -139,6 +139,8 @@ public:
     [[nodiscard]] std::chrono::steady_clock::duration tls_duration() const noexcept {
         return tls_duration_;
     }
+    [[nodiscard]] bool ktls_send() const noexcept;
+    [[nodiscard]] bool ktls_recv() const noexcept;
     [[nodiscard]] std::string_view alpn() & noexcept RUVIA_LIFETIMEBOUND;
     [[nodiscard]] task<client_transport_result> read_some(std::span<char> bytes, operation_deadline timeout) &;
     [[nodiscard]] task<client_transport_result> write(std::string_view bytes, operation_deadline timeout) &;

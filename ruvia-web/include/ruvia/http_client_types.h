@@ -122,6 +122,8 @@ struct http_client_connection_info final {
     // 本连接的对端（服务器）地址与端口。
     ip_endpoint remote_{};
     bool reused_{false};
+    bool ktls_send_{false};
+    bool ktls_recv_{false};
     std::chrono::steady_clock::duration connect_duration_{};
     std::chrono::steady_clock::duration tls_duration_{};
 };
