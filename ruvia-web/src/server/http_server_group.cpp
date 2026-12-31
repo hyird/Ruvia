@@ -167,7 +167,7 @@ void http_server_group_state::stage(listen_config_source source, listener_stage 
         listener_staging_target{
             .mutex_ = config_mutex_,
             .staged_ = staged_,
-            .loaded_ = nullptr,
+            .loaded_ = &listeners_,
             .owns_socket_ = owns_socket,
             .check_stageable_ = check_stageable,
             .default_dispatch_ = http_dispatch::request_stream,
@@ -544,12 +544,19 @@ task<void> http_server_group_state::add_connection_service_owned(std::shared_ptr
         co_return;
     }
     co_await self->build_callbacks(caller);
-    self->listeners_.check_conflict(input);
+    {
+        std::lock_guard lock(self->config_mutex_);
+        self->listeners_.check_conflict(input);
+        check_listener_endpoint_conflict(self->staged_, input);
+    }
     auto candidate = co_await self->prepare_addition_candidate({*self}, caller, std::move(input), true);
     self->require_open();
     require_caller_accepting(caller);
     self->listeners_.allocate(candidate.entries_);
-    self->listeners_.commit(candidate.entries_);
+    {
+        std::lock_guard lock(self->config_mutex_);
+        self->listeners_.commit(candidate.entries_);
+    }
 }
 
 task<void> http_server_group_state::adopt_owned(std::shared_ptr<http_server_group_state> self, worker_ref caller, std::size_t index, owned_endpoint endpoint, socket_owner socket, owned_adopt_options options) {

@@ -38,9 +38,11 @@ public:
         inbound_(tunnel.inbound_),
         input_reservation_(inbound_),
         payload_reservation_(inbound_),
+        held_capsules_reservation_(inbound_),
         lane_(worker_) {
         if (tunnel.client_ != nullptr) {
             memory_pin_.emplace(http_client_response(tunnel.client_));
+            client_held_capsules_reservation_ = http_client_in_flight_reservation(&memory_pin_->state_->memory_domain());
         }
     }
     // A client tunnel whose owner was destroyed (which closes its output
@@ -72,8 +74,53 @@ public:
         if (--references_ != 0) {
             return;
         }
+        if (memory_pin_) {
+            client_held_capsules_reservation_.clear();
+        }
         auto pin = std::move(memory_pin_);
         delete this;
+    }
+    [[nodiscard]] std::size_t adopt_capsule_bytes(const std::string& payload_value, bool from_input_reservation) {
+        const auto bytes = inbound_string_heap_bytes(payload_value);
+        if (memory_pin_) {
+            const auto next = held_capsule_bytes_ > (std::numeric_limits<std::size_t>::max)() - bytes ? (std::numeric_limits<std::size_t>::max)() : held_capsule_bytes_ + bytes;
+            client_held_capsules_reservation_.resize_to(next);
+            held_capsule_bytes_ = next;
+            if (from_input_reservation) {
+                input_reservation_.clear();
+            } else {
+                payload_reservation_.clear();
+            }
+            return bytes;
+        }
+        if (inbound_ != nullptr && !server_budget_detached_) {
+            if (from_input_reservation) {
+                input_reservation_.clear();
+            } else {
+                payload_reservation_.clear();
+            }
+            const auto next = held_capsule_bytes_ > (std::numeric_limits<std::size_t>::max)() - bytes ? (std::numeric_limits<std::size_t>::max)() : held_capsule_bytes_ + bytes;
+            held_capsules_reservation_.resize_to(next);
+            held_capsule_bytes_ = next;
+            return bytes;
+        }
+        if (from_input_reservation) {
+            input_reservation_.clear();
+        } else {
+            payload_reservation_.clear();
+        }
+        return 0;
+    }
+    void release_capsule_bytes(std::size_t bytes) noexcept {
+        if (bytes == 0) {
+            return;
+        }
+        held_capsule_bytes_ = bytes >= held_capsule_bytes_ ? 0 : held_capsule_bytes_ - bytes;
+        if (memory_pin_) {
+            client_held_capsules_reservation_.shrink_to(held_capsule_bytes_);
+        } else if (!server_budget_detached_) {
+            held_capsules_reservation_.shrink_to(held_capsule_bytes_);
+        }
     }
     void abort() noexcept {
         abort_input(false);
@@ -116,6 +163,8 @@ public:
         payload_reservation_.release();
         clear_input();
         input_reservation_.release();
+        held_capsules_reservation_.release();
+        server_budget_detached_ = true;
         inbound_ = nullptr;
         tunnel_ = nullptr;
     }
@@ -222,6 +271,10 @@ public:
     inbound_buffer_reservation input_reservation_{};
     std::string payload_;
     inbound_buffer_reservation payload_reservation_{};
+    inbound_buffer_reservation held_capsules_reservation_{};
+    http_client_in_flight_reservation client_held_capsules_reservation_{};
+    std::size_t held_capsule_bytes_{0};
+    bool server_budget_detached_{false};
     std::uint64_t type_{};
     bool closed_{};
     std::size_t references_{1};
@@ -305,15 +358,17 @@ void http_tunnel::abort() & noexcept {
     abort_(target_, false);
 }
 
-http_capsule::http_capsule(detail::http_capsule_stream_state& state_value, std::uint64_t type, std::string payload_value) noexcept :
+http_capsule::http_capsule(detail::http_capsule_stream_state& state_value, std::uint64_t type, std::string payload_value, std::size_t reserved_bytes) noexcept :
     state_(&state_value),
     type_(type),
+    reserved_bytes_(reserved_bytes),
     payload_(std::move(payload_value)) {
     state_->retain();
 }
 http_capsule::http_capsule(http_capsule&& other) noexcept :
     state_(std::exchange(other.state_, nullptr)),
     type_(other.type_),
+    reserved_bytes_(std::exchange(other.reserved_bytes_, 0)),
     payload_(std::move(other.payload_)) {
     other.payload_.reset();
 }
@@ -322,6 +377,7 @@ http_capsule& http_capsule::operator=(http_capsule&& other) noexcept {
         release();
         state_ = std::exchange(other.state_, nullptr);
         type_ = other.type_;
+        reserved_bytes_ = std::exchange(other.reserved_bytes_, 0);
         if (other.payload_) {
             payload_.emplace(std::move(*other.payload_));
             other.payload_.reset();
@@ -343,7 +399,9 @@ void http_capsule::release() noexcept {
         std::terminate();
     }
     payload_.reset();
+    const auto bytes = std::exchange(reserved_bytes_, 0);
     if (auto* state = std::exchange(state_, nullptr)) {
+        state->release_capsule_bytes(bytes);
         state->release();
     }
 }
@@ -411,8 +469,8 @@ task<std::optional<http_capsule>> http_capsule_stream::read_owned(detail::capsul
             if (state_value.poll_capsule(fin, http_capsule_retention::all)) {
                 auto payload_value = std::move(state_value.payload_);
                 state_value.payload_ = std::string{};
-                state_value.payload_reservation_.clear();
-                co_return http_capsule(state_value, state_value.type_, std::move(payload_value));
+                const auto reserved = state_value.adopt_capsule_bytes(payload_value, false);
+                co_return http_capsule(state_value, state_value.type_, std::move(payload_value), reserved);
             }
             if (state_value.lane_.receive_ended()) {
                 co_return std::nullopt;
@@ -568,13 +626,13 @@ task<std::optional<http_datagram>> http_datagram_stream::read_owned(detail::caps
                 throw std::runtime_error("oversized HTTP Datagram");
             }
             auto result_value = std::move(owned);
+            const auto reserved = state_value.adopt_capsule_bytes(result_value, native);
             if (native) {
                 state_value.clear_input();
             } else {
                 state_value.payload_ = std::string{};
-                state_value.payload_reservation_.clear();
             }
-            co_return http_datagram(http_capsule(state_value, http_datagram_capsule_type, std::move(result_value)), offset);
+            co_return http_datagram(http_capsule(state_value, http_datagram_capsule_type, std::move(result_value), reserved), offset);
         }
     } catch (...) {
         if (detail::http_capsule_stream_state::interrupted(steps)) {

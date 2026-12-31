@@ -44,7 +44,13 @@ task<http_connection_close> worker_connections::run_stream(http_server_session_c
         .stop_ = stop_token_,
         .timeout_ = options_.server_.write_timeout_,
     };
-    inbound_buffer_account connection_buffers(*options_.inbound_budget_, options_.server_.max_inbound_buffer_bytes_per_connection_);
+    std::optional<inbound_buffer_account> fallback_buffers;
+    auto* lifecycle_buffers = base_connection_services.connection_lifecycle_value() != nullptr ? base_connection_services.connection_lifecycle_value()->inbound_buffers() : nullptr;
+    if (lifecycle_buffers == nullptr) {
+        fallback_buffers.emplace(*options_.inbound_budget_, options_.server_.max_inbound_buffer_bytes_per_connection_);
+        lifecycle_buffers = &*fallback_buffers;
+    }
+    auto& connection_buffers = *lifecycle_buffers;
     const adopted_prefix_account_scope prefix_scope(stream, connection_buffers);
     base_connection_services.bind_inbound_buffers(connection_buffers);
     base_connection_services.bind_routes(routes_);

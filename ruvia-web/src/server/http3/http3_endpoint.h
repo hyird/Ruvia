@@ -370,6 +370,7 @@ struct http3_worker_services final {
     http_server_options& options_;
     connection_scanner& scanner_;
     connection_count& connection_count_;
+    const std::size_t& pending_preparations_;
     connection_id_sequence& connection_ids_;
     connection_registry& registry_;
     const stop_token& stop_token_;

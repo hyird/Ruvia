@@ -233,7 +233,7 @@ http_client_pool::http_client_pool(asio::io_context& io_context, const worker_re
     if (!config_.dial_host_.empty()) {
         require_client_host_lookup(config_.dial_host_, worker_);
     }
-    if (config_.scheme_ == http_scheme::https && (config_.tls_.trust_store_.has_value() || (config_.tls_.mode_ == client_tls_mode::insecure_skip_verify && !config_.tls_.has_identity_))) {
+    if (config_.scheme_ == http_scheme::https && (config_.tls_.trust_store_.has_value() || (config_.tls_.insecure_skip_verify_ && !config_.tls_.has_identity_))) {
         configure_client_tls_context(*tls_context_.native_handle(), config_.tls_);
         tls_ready_ = true;
     }

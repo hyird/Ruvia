@@ -163,16 +163,16 @@ TEST(Ruvia, crypto_asymmetric_sign_verify_and_key_confusion_matrix) {
 
     for (const auto& [alg, k1, k2, sz] : {std::tuple{alg_t::rs256, &rsa1, &rsa2, std::size_t{256}}, std::tuple{alg_t::es256, &ec1, &ec2, std::size_t{64}}, std::tuple{alg_t::eddsa, &ed1, &ed2, std::size_t{64}}}) {
         const auto sig = ruvia::sign_asymmetric(alg, k1->priv_, as_bytes(msg));
-        ASSERT_TRUE(sig && sig->size() == sz);
-        EXPECT_TRUE(ruvia::verify_asymmetric(alg, k1->pub_, as_bytes(msg), as_bytes(*sig)).has_value());
+        ASSERT_EQ(sig.size(), sz);
+        EXPECT_TRUE(ruvia::verify_asymmetric(alg, k1->pub_, as_bytes(msg), as_bytes(sig)).has_value());
         const auto esig = ruvia::sign_asymmetric(alg, k1->priv_, ruvia::byte_view{});
-        EXPECT_TRUE(esig && ruvia::verify_asymmetric(alg, k1->pub_, ruvia::byte_view{}, as_bytes(*esig)).has_value());
-        std::string tmsg(msg), tsig(*sig);
+        EXPECT_TRUE(ruvia::verify_asymmetric(alg, k1->pub_, ruvia::byte_view{}, as_bytes(esig)).has_value());
+        std::string tmsg(msg), tsig(sig);
         tmsg[0] ^= 0x01;
         tsig.back() = static_cast<char>(static_cast<unsigned char>(tsig.back()) ^ 0x01U);
-        EXPECT_EQ(ruvia::verify_asymmetric(alg, k1->pub_, as_bytes(tmsg), as_bytes(*sig)).error(), asymmetric_crypto_error::verification_failed);
+        EXPECT_EQ(ruvia::verify_asymmetric(alg, k1->pub_, as_bytes(tmsg), as_bytes(sig)).error(), asymmetric_crypto_error::verification_failed);
         EXPECT_EQ(ruvia::verify_asymmetric(alg, k1->pub_, as_bytes(msg), as_bytes(tsig)).error(), asymmetric_crypto_error::verification_failed);
-        EXPECT_EQ(ruvia::verify_asymmetric(alg, k2->pub_, as_bytes(msg), as_bytes(*sig)).error(), asymmetric_crypto_error::verification_failed);
+        EXPECT_EQ(ruvia::verify_asymmetric(alg, k2->pub_, as_bytes(msg), as_bytes(sig)).error(), asymmetric_crypto_error::verification_failed);
         EXPECT_EQ(ruvia::verify_asymmetric(alg, k1->pub_, as_bytes(msg), ruvia::byte_view{}).error(), asymmetric_crypto_error::invalid_signature);
     }
 
@@ -181,14 +181,14 @@ TEST(Ruvia, crypto_asymmetric_sign_verify_and_key_confusion_matrix) {
     const auto p384 = export_pem(EVP_EC_gen("P-384")), weak_rsa = export_pem(EVP_RSA_gen(1024));
     for (const auto& [alg, kp] : {std::pair{alg_t::rs256, &ec1}, std::pair{alg_t::rs256, &ed1}, std::pair{alg_t::rs256, &weak_rsa}, std::pair{alg_t::es256, &rsa1}, std::pair{alg_t::es256, &ed1}, std::pair{alg_t::es256, &p384}, std::pair{alg_t::eddsa, &rsa1}, std::pair{alg_t::eddsa, &ec1}}) {
         const auto& dsig = alg == alg_t::rs256 ? d256 : d64;
-        EXPECT_EQ(ruvia::sign_asymmetric(alg, kp->priv_, as_bytes("msg")).error(), asymmetric_crypto_error::invalid_key);
-        EXPECT_EQ(ruvia::verify_asymmetric(alg, kp->pub_, as_bytes("msg"), as_bytes(dsig)).error(), asymmetric_crypto_error::invalid_key);
+        EXPECT_THROW((void)ruvia::sign_asymmetric(alg, kp->priv_, as_bytes("msg")), std::invalid_argument);
+        EXPECT_THROW((void)ruvia::verify_asymmetric(alg, kp->pub_, as_bytes("msg"), as_bytes(dsig)), std::invalid_argument);
     }
     for (const auto alg : {alg_t::rs256, alg_t::es256, alg_t::eddsa}) {
         const auto& dsig = alg == alg_t::rs256 ? d256 : d64;
         for (const std::string_view bad : {std::string_view{}, std::string_view("not-a-pem"), std::string_view("-----BEGIN PUBLIC KEY-----\ncorrupted\n-----END PUBLIC KEY-----\n")}) {
-            EXPECT_EQ(ruvia::sign_asymmetric(alg, bad, as_bytes("msg")).error(), asymmetric_crypto_error::invalid_key);
-            EXPECT_EQ(ruvia::verify_asymmetric(alg, bad, as_bytes("msg"), as_bytes(dsig)).error(), asymmetric_crypto_error::invalid_key);
+            EXPECT_THROW((void)ruvia::sign_asymmetric(alg, bad, as_bytes("msg")), std::invalid_argument);
+            EXPECT_THROW((void)ruvia::verify_asymmetric(alg, bad, as_bytes("msg"), as_bytes(dsig)), std::invalid_argument);
         }
     }
 }

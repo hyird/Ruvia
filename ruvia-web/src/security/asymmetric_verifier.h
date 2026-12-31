@@ -15,7 +15,7 @@ namespace ruvia::detail {
 // Verification creates a fresh digest context; the key remains immutable.
 class asymmetric_verifier final {
 public:
-    [[nodiscard]] static tl::expected<asymmetric_verifier, asymmetric_crypto_error> from_pem(asymmetric_signature_algorithm algorithm, std::string_view pem) noexcept;
+    [[nodiscard]] static asymmetric_verifier from_pem(asymmetric_signature_algorithm algorithm, std::string_view pem);
     [[nodiscard]] tl::expected<void, asymmetric_crypto_error> verify(byte_view message, byte_view signature) const;
 
 private:

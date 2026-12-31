@@ -1058,7 +1058,7 @@ TEST(Ruvia, standalone_router_mounts_macro_controllers_and_test_app_exposes_work
     ruvia::test_app app;
     EXPECT_TRUE(app.loop().valid() && app.worker().valid());
     const std::string base_url = "http://127.0.0.1:" + std::to_string(server.endpoint().port());
-    ruvia::http_client up(app.loop(), {.alias_ = "upstream", .base_url_ = base_url, .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}});
+    ruvia::http_client up(app.loop(), {.alias_ = "upstream", .base_url_ = base_url, .tls_ = {.mode_ = ruvia::http_client_tls_mode::disabled}});
     app.controllers<public_surface_controller>().install(ruvia::bind_http_client("upstream", up));
     const auto ping = app.dispatch(ruvia::test_request::get("/public-api-surface/ping"));
     const auto proxy = app.dispatch(ruvia::test_request::get("/public-api-surface/proxy"));

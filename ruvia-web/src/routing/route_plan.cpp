@@ -83,7 +83,7 @@ void detail::router::append_route_middlewares(route_entry& route, std::span<cons
             if (declared_limit != 0 && (body_limit == 0 || declared_limit < body_limit)) {
                 body_limit = declared_limit;
             }
-            if (declared_limit != 0) {
+            if (descriptor.invoke() == nullptr) {
                 continue;
             }
             const auto* const key = descriptor.validated_model_type_key();

@@ -67,10 +67,11 @@ public:
 private:
     friend class http_capsule_stream;
     friend class http_datagram_stream;
-    http_capsule(detail::http_capsule_stream_state& state_value, std::uint64_t type, std::string payload_value) noexcept;
+    http_capsule(detail::http_capsule_stream_state& state_value, std::uint64_t type, std::string payload_value, std::size_t reserved_bytes) noexcept;
     void release() noexcept;
     detail::http_capsule_stream_state* state_{};
     std::uint64_t type_{};
+    std::size_t reserved_bytes_{0};
     std::optional<std::string> payload_;
 };
 

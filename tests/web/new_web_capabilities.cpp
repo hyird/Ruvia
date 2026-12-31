@@ -176,7 +176,7 @@ ruvia::task<void> run_insecure_tls_client_test(const ruvia::test::tls_identity& 
                                         .alias_ = "selfsigned",
                                         .base_url_ = base,
                                         .connect_timeout_ = std::nullopt,
-                                        .tls_ = {.mode_ = ruvia::client_tls_mode::insecure_skip_verify},
+                                        .tls_ = {.mode_ = ruvia::http_client_tls_mode::insecure_skip_verify},
                                     });
     auto r1 = co_await client.executor("selfsigned").get("/check").basic_auth("alice", "s3cr3t").configure({.allow_replay_ = false}).send();
     EXPECT_TRUE(r1.has_value());
@@ -429,17 +429,16 @@ TEST(Ruvia, JwtAuthMiddlewareTypedClaimsAndRejection) {
                                                           .issuer_ = "ruvia-test",
                                                           .subject_ = "u1",
                                                       });
-    ASSERT_TRUE(token.has_value());
-    const auto ok = app.dispatch(ruvia::test_request::get("/protected").set_header("Authorization", "Bearer " + *token));
+    const auto ok = app.dispatch(ruvia::test_request::get("/protected").set_header("Authorization", "Bearer " + token));
     EXPECT_EQ(ok.status(), ruvia::http_status::ok);
     EXPECT_EQ(ok.body(), "admin:99");
     // Typed jwt_auth_middleware<auth_claims> also binds jwt_payload for generic downstream observers.
-    const auto subject_obs = app.dispatch(ruvia::test_request::get("/subject").set_header("Authorization", "Bearer " + *token));
+    const auto subject_obs = app.dispatch(ruvia::test_request::get("/subject").set_header("Authorization", "Bearer " + token));
     EXPECT_EQ(subject_obs.status(), ruvia::http_status::ok);
     EXPECT_EQ(subject_obs.body(), "u1");
-    const auto spaces = app.dispatch(ruvia::test_request::get("/protected").set_header("Authorization", "bEaReR   " + *token));
+    const auto spaces = app.dispatch(ruvia::test_request::get("/protected").set_header("Authorization", "bEaReR   " + token));
     EXPECT_EQ(spaces.body(), "admin:99");
-    const auto tab = app.dispatch(ruvia::test_request::get("/protected").set_header("Authorization", "Bearer\t" + *token));
+    const auto tab = app.dispatch(ruvia::test_request::get("/protected").set_header("Authorization", "Bearer\t" + token));
     EXPECT_EQ(tab.status(), ruvia::http_status::unauthorized);
 
     // Invalid token -> 401.
@@ -448,8 +447,8 @@ TEST(Ruvia, JwtAuthMiddlewareTypedClaimsAndRejection) {
 
     // Repeated Authorization headers -> fail-closed 400 at HTTP parser boundary.
     const auto repeated = app.dispatch(ruvia::test_request::get("/protected")
-            .append_header("Authorization", "Bearer " + *token)
-            .append_header("Authorization", "Bearer " + *token));
+            .append_header("Authorization", "Bearer " + token)
+            .append_header("Authorization", "Bearer " + token));
     EXPECT_EQ(repeated.status(), ruvia::http_status::bad_request);
 }
 
@@ -460,7 +459,7 @@ TEST(Ruvia, JwtAuthCustomSchemeAndQueryRequireOneSource) {
     policy.header_name_ = "X-Token";
     policy.scheme_ = "Token";
     policy.allow_query_token_ = true;
-    const auto token = ruvia::sign_jwt({.key_ = ruvia::jwt_signing_key::hs256(secret), .key_id_ = "active", .subject_ = "u1"}).value();
+    const auto token = ruvia::sign_jwt({.key_ = ruvia::jwt_signing_key::hs256(secret), .key_id_ = "active", .subject_ = "u1"});
     ruvia::test_app app;
     app.controllers<jwt_test_controller>();
     app.use(ruvia::jwt_auth_middleware<>(std::move(policy)));

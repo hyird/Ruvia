@@ -63,7 +63,7 @@ private:
 // supporting numbers, booleans, arrays, nested objects, enums, UUIDs, etc.)
 // alongside standard registered claims in `options`.
 template <ruvia_model claims_type>
-[[nodiscard]] tl::expected<std::string, jwt_error> sign_jwt_claims(const claims_type& custom_claims, const jwt_sign_options& options) {
+[[nodiscard]] std::string sign_jwt_claims(const claims_type& custom_claims, const jwt_sign_options& options) {
     detail::json_wire_sink custom_members;
     std::vector<std::string_view> custom_names;
     detail::visit_serialized_fields(custom_claims, [&](const auto& slot, auto kind, bool comma) {

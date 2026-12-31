@@ -393,8 +393,9 @@ void inbound_append_bytes(std::vector<std::byte>& target, inbound_buffer_reserva
     const auto current_capacity = target.capacity();
     const auto doubled = current_capacity > target.max_size() / 2 ? target.max_size() : current_capacity * 2;
     const auto capacity = (std::max)(needed, doubled);
-    if (capacity > previous) {
-        reservation.resize_to(capacity);
+    const auto peak = capacity > (std::numeric_limits<std::size_t>::max)() - previous ? (std::numeric_limits<std::size_t>::max)() : previous + capacity;
+    if (peak > previous) {
+        reservation.resize_to(peak);
     }
     try {
         std::vector<std::byte> replacement;

@@ -395,7 +395,7 @@ public:
         return session_.scanner_entry();
     }
     [[nodiscard]] inbound_buffer_account& inbound_buffers() noexcept {
-        return inbound_buffers_;
+        return *inbound_buffers_;
     }
     void wake_writer() noexcept;
     void terminate(std::error_code error) noexcept;
@@ -441,7 +441,8 @@ private:
     asio::ip::tcp::socket& socket_;
     const route_table& routes_;
     http2_sans_io_session_context session_;
-    inbound_buffer_account inbound_buffers_;
+    std::optional<inbound_buffer_account> fallback_inbound_buffers_;
+    inbound_buffer_account* inbound_buffers_;
     connection_context_services base_services_;
     std::string_view remote_address_;
     ruvia::http2_connection connection_;

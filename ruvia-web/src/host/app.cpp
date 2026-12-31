@@ -19,12 +19,12 @@
 
 #include "file/static_root_publisher.h"
 #include "host/app_state.h"
+#include "host/config_validation.h"
 #include "host/locked_vector_ops.h"
 #include "host/runtime_control.h"
 #include "host/web_worker_runtime.h"
 #include "routing/route_table.h"
 #include "ruvia/controller.h"
-#include "host/config_validation.h"
 #include "ruvia/detail/worker_capacity.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_server.h"
@@ -317,12 +317,31 @@ application& application::clear_stop_hooks() & {
 }
 
 application& application::add_background_task(app_background_task task_value) & {
-    if (!task_value) {
+    auto& state_value = *state_;
+    {
+        std::lock_guard lock(state_value.mutex_);
+        detail::ensure_app_not_running(state_value.lifecycle_.active(), "cannot register background task while app is running");
+    }
+    auto owned = detail::own_callback(std::move(task_value));
+    if (!owned) {
         throw std::invalid_argument("background task must not be null");
     }
-    return detail::mutate_stopped_app(*this, *state_, "cannot register background task while app is running", [task_ptr = std::make_unique<app_background_task>(std::move(task_value))](detail::application_config& configuration) mutable {
-        configuration.background_tasks_.emplace_back(std::move(task_ptr));
-    });
+    const auto ensure_stopped = [&state_value] {
+        detail::ensure_app_not_running(state_value.lifecycle_.active(), "cannot register background task while app is running");
+    };
+    detail::with_locked_vector_capacity(
+        state_value.mutex_, state_value.config_.background_tasks_,
+        [&]() -> std::size_t {
+        ensure_stopped();
+        auto& tasks = state_value.config_.background_tasks_;
+        if (tasks.size() < tasks.capacity()) {
+            tasks.push_back(std::move(owned));
+            return 0;
+        }
+        return detail::locked_vector_growth_capacity(tasks.capacity());
+    },
+        ensure_stopped);
+    return *this;
 }
 
 application& application::clear_background_tasks() & {

@@ -394,7 +394,7 @@ private:
     std::array<std::byte, http3_max_datagram_bytes> datagram_bytes_{};
     std::string client_certificate_;
     std::optional<tls_served_certificate> served_certificate_;
-    inbound_buffer_account inbound_buffers_;
+    inbound_buffer_account& inbound_buffers_;
     std::optional<connection_context_services> base_services_;
     http_request_admission_policy admission_policy_;
     multiplexed_session_termination termination_;

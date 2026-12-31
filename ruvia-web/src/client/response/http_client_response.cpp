@@ -476,11 +476,15 @@ void http_client_response_state::retain_informational(http_client_response_head&
     const auto capacity = head_.informational_.capacity();
     if (capacity == head_.informational_.size()) {
         const auto target = (std::max)(capacity + 1, (std::min)(head_.informational_.max_size(), saturating_mul(capacity, 2)));
-        head_.informational_charge_.resize_to(memory_domain_, saturating_add(saturating_mul(target, entry_bytes), heap));
+        const auto peak_entries = saturating_add(capacity, target);
+        head_.informational_charge_.resize_to(memory_domain_, saturating_add(saturating_mul(peak_entries, entry_bytes), heap));
         try {
             head_.informational_.reserve(target);
-            if (head_.informational_.capacity() != target) {
-                head_.informational_charge_.resize_to(memory_domain_, saturating_add(saturating_mul(head_.informational_.capacity(), entry_bytes), heap));
+            const auto final_bytes = saturating_add(saturating_mul(head_.informational_.capacity(), entry_bytes), heap);
+            if (final_bytes < head_.informational_charge_.bytes()) {
+                head_.informational_charge_.shrink_to(memory_domain_, final_bytes);
+            } else if (final_bytes > head_.informational_charge_.bytes()) {
+                head_.informational_charge_.resize_to(memory_domain_, final_bytes);
             }
         } catch (...) {
             head_.informational_charge_.shrink_to(memory_domain_, saturating_add(saturating_mul(head_.informational_.capacity(), entry_bytes), current.informational_heap_));

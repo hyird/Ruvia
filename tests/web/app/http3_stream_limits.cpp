@@ -256,7 +256,7 @@ TEST(Ruvia, http3_inbound_budgets_bodies_held_views_tunnels_and_datagrams) {
         EXPECT_EQ(client.wait_for_response_head(tun).status_, 200);
         client.send_stream_data(tun, byte_view(std::string(2 * inbound_budget_bytes, 't')));
         EXPECT_EQ(client.finish_response(tun).reset_error_, std::optional(ruvia::http3_error_code::request_cancelled));
-        const std::string ok_body(inbound_budget_bytes / 2, 'b');
+        const std::string ok_body(inbound_budget_bytes / 4, 'b');
         const auto recovered = client.request("POST", "/inbound-buffered", {}, ok_body);
         EXPECT_TRUE(recovered.status_ == 200 && recovered.body_ == std::to_string(ok_body.size()));
         server.state().release_held_ = true;

@@ -46,7 +46,7 @@ namespace inbound_memory_tests {
 using namespace std::chrono_literals;
 
 constexpr auto scan_interval = 10ms;
-constexpr std::size_t connection_budget = 8 * 1024, worker_budget = 21000;
+constexpr std::size_t connection_budget = 12 * 1024, worker_budget = 21000;
 constexpr auto no_overload = (std::numeric_limits<std::uint64_t>::max)();
 
 std::atomic<std::uint64_t> overload_duration{no_overload};
@@ -282,9 +282,9 @@ TEST(Ruvia, inbound_buffer_budget_and_http1_head_pipeline_body_tunnel_limits) {
     // 3. Pipeline handover (preread + monitored) + lookahead budget truncation + chunked/stream 503 + tunnel budgets.
     {
         test_client c(io, server.endpoint());
-        c.send("GET /inbound-stream-response HTTP/1.1\r\nHost: localhost\r\nX-Padding: " + std::string(620, 'p') + "\r\n\r\nPOST /inbound-buffered HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nConnection: close\r\nX-Padding: " + std::string(2300, 'q'));
+        c.send("GET /inbound-stream-response HTTP/1.1\r\nHost: localhost\r\nX-Padding: " + std::string(620, 'p') + "\r\n\r\nPOST /inbound-buffered HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nConnection: close\r\nX-Padding: " + std::string(1500, 'q'));
         ASSERT_TRUE(c.read_until("first-stream-chunk\r\n"));
-        c.send(std::string(1500, 'r') + "\r\n\r\nx");
+        c.send(std::string(1000, 'r') + "\r\n\r\nx");
         c.finish_sending();
         const auto r = c.read_to_end();
         EXPECT_TRUE(r.find("last-stream-chunk\r\n") != std::string::npos && r.ends_with("\r\n\r\n1"));
@@ -293,7 +293,7 @@ TEST(Ruvia, inbound_buffer_budget_and_http1_head_pipeline_body_tunnel_limits) {
         test_client c(io, server.endpoint());
         c.send("GET /inbound-stream-response HTTP/1.1\r\nHost: localhost\r\nX-Large: " + std::string(4500, 'x') + "\r\n\r\n");
         ASSERT_TRUE(c.read_until("first-stream-chunk\r\n"));
-        c.send(small_req);
+        c.send("POST /inbound-buffered HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nConnection: close\r\nX-Pad: " + std::string(4200, 'y') + "\r\n\r\nx");
         const auto trunc = c.read_to_end();
         EXPECT_TRUE(trunc.find("last-stream-chunk\r\n") == std::string::npos && trunc.find("HTTP/1.1 503 ") == std::string::npos);
     }
@@ -303,7 +303,7 @@ TEST(Ruvia, inbound_buffer_budget_and_http1_head_pipeline_body_tunnel_limits) {
         EXPECT_TRUE(c1.read_to_end().starts_with("HTTP/1.1 503 "));
         c2.send("POST /inbound-stream HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\nConnection: close\r\n\r\n0123456789abcdef");
         EXPECT_TRUE(c2.read_to_end().ends_with("\r\n\r\n16"));
-        c3.send("POST /inbound-stream HTTP/1.1\r\nHost: localhost\r\nContent-Length: 20000\r\nConnection: close\r\n\r\n" + std::string(20000, 'b'));
+        c3.send("POST /inbound-stream HTTP/1.1\r\nHost: localhost\r\nX-Pad: " + std::string(4500, 'p') + "\r\nContent-Length: 20000\r\nConnection: close\r\n\r\n" + std::string(20000, 'b'));
         EXPECT_TRUE(c3.read_to_end().starts_with("HTTP/1.1 503 "));
     }
     {
@@ -355,7 +355,7 @@ TEST(Ruvia, http1_offloaded_decoding_and_proxy_adopted_prefix_budgets) {
         ruvia::http_server server(loop, {.request_stream_ = [&routes](ruvia::request_stream& s) {
             return routes.dispatch(s);
         }},
-            {.max_buffered_body_bytes_ = 512 * 1024, .max_inbound_buffer_bytes_per_worker_ = 512 * 1024, .max_inbound_buffer_bytes_per_connection_ = 192 * 1024});
+            {.max_buffered_body_bytes_ = 512 * 1024, .max_inbound_buffer_bytes_per_worker_ = 512 * 1024, .max_inbound_buffer_bytes_per_connection_ = 224 * 1024});
         server.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port(), .dispatch_ = ruvia::http_dispatch::request_stream}});
         const std::string url = "http://127.0.0.1:" + std::to_string(port.endpoint().port());
         ruvia::http_client client(loop, {.base_url_ = url, .versions_ = {.http2_ = false}});
@@ -435,8 +435,8 @@ TEST(Ruvia, http2_inbound_budgets_tunnel_transfer_body_503_and_held_view) {
     {
         release_tunnel_read = false;
         auto cfg = inbound_cfg();
-        constexpr std::size_t psz = connection_budget / 2;
-        cfg.max_inbound_buffer_bytes_per_connection_ = 2 * psz - 1;
+        constexpr std::size_t psz = 4 * 1024;
+        cfg.max_inbound_buffer_bytes_per_connection_ = 2 * psz;
         auto server = make_inbound_server(cfg);
         decltype(auto) io = ruvia::test::new_test_io_context();
         asio::ip::tcp::socket sock(io);
@@ -478,7 +478,7 @@ TEST(Ruvia, http2_inbound_budgets_tunnel_transfer_body_503_and_held_view) {
     ruvia::test::run_on_loop([&](const ruvia::event_loop_ref& loop) -> ruvia::task<void> {
         const std::string url = "http://127.0.0.1:" + std::to_string(server.endpoint().port());
         ruvia::http_client client(loop, {.base_url_ = url, .versions_ = {.http1_ = false, .http2_ = true}});
-        const std::string payload(12000, 'h');
+        const std::string payload(16000, 'h');
         for (const std::string_view p : {"/inbound-buffered", "/inbound-stream"}) {
             auto r = (co_await client.executor().post(p).body(payload).send()).value();
             const auto b = (co_await r.bytes()).value();

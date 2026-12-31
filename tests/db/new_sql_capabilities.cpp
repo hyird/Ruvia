@@ -125,18 +125,9 @@ TEST(NewSqlCapabilities, DbExprAllAnyAndInHelpers) {
     EXPECT_TRUE(db_expr::any(only_empty).empty());
 }
 
-TEST(NewSqlCapabilities, DbClientRejectsInsecureSkipVerify) {
-    decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment attachment(io, {.queue_capacity_ = 8});
-    db_config config{
-        .driver_ = db_driver::postgresql,
-        .host_ = "127.0.0.1",
-        .port_ = port_number(5432),
-        .username_ = "ruvia",
-        .tls_ = {.mode_ = client_tls_mode::insecure_skip_verify},
-        .database_ = "ruvia",
-    };
-    EXPECT_THROW((void)db_client(attachment.loop(), config), std::invalid_argument);
+TEST(NewSqlCapabilities, DbClientTlsModeHasNoInsecureSkipVerify) {
+    static_assert(!std::same_as<decltype(db_config{}.tls_), http_client_tls_config>);
+    static_assert(std::same_as<decltype(db_config{}.tls_.mode_), client_tls_mode>);
 }
 
 struct hop_org_entity;

@@ -296,84 +296,84 @@ int reject_pem_passphrase(char*, int, int, void*) noexcept {
     return false;
 }
 
-[[nodiscard]] tl::expected<detail::openssl_pkey_ptr, asymmetric_crypto_error> load_private_key_pem(asymmetric_signature_algorithm algorithm, std::string_view pem) noexcept {
+[[nodiscard]] detail::openssl_pkey_ptr load_private_key_pem(asymmetric_signature_algorithm algorithm, std::string_view pem) {
     if (pem.empty() || !std::in_range<int>(pem.size())) {
-        return tl::unexpected(asymmetric_crypto_error::invalid_key);
+        throw std::invalid_argument("invalid PEM private key for asymmetric signing");
     }
     const auto bio = detail::try_open_readonly_bio(pem);
     if (!bio) {
         ERR_clear_error();
-        return tl::unexpected(asymmetric_crypto_error::crypto_failure);
+        throw std::runtime_error("OpenSSL BIO creation failed");
     }
     detail::openssl_pkey_ptr key(PEM_read_bio_PrivateKey(bio.get(), nullptr, &reject_pem_passphrase, nullptr));
     if (!key) {
         ERR_clear_error();
-        return tl::unexpected(asymmetric_crypto_error::invalid_key);
+        throw std::invalid_argument("invalid PEM private key for asymmetric signing");
     }
     if (!matches_asymmetric_key_type(key.get(), algorithm)) {
-        return tl::unexpected(asymmetric_crypto_error::invalid_key);
+        throw std::invalid_argument("PEM private key does not match selected algorithm");
     }
     return key;
 }
 
 }  // namespace
 
-tl::expected<detail::asymmetric_verifier, asymmetric_crypto_error> detail::asymmetric_verifier::from_pem(asymmetric_signature_algorithm algorithm, std::string_view pem) noexcept {
+detail::asymmetric_verifier detail::asymmetric_verifier::from_pem(asymmetric_signature_algorithm algorithm, std::string_view pem) {
     if (pem.empty() || !std::in_range<int>(pem.size())) {
-        return tl::unexpected(asymmetric_crypto_error::invalid_key);
+        throw std::invalid_argument("invalid PEM public key for asymmetric verification");
     }
     const auto bio = detail::try_open_readonly_bio(pem);
     if (!bio) {
         ERR_clear_error();
-        return tl::unexpected(asymmetric_crypto_error::crypto_failure);
+        throw std::runtime_error("OpenSSL BIO creation failed");
     }
     EVP_PKEY* raw_key = nullptr;
     const decoder_ctx_ptr dctx(OSSL_DECODER_CTX_new_for_pkey(&raw_key, "PEM", nullptr, nullptr, EVP_PKEY_PUBLIC_KEY, nullptr, nullptr));
     if (!dctx) {
         ERR_clear_error();
-        return tl::unexpected(asymmetric_crypto_error::crypto_failure);
+        throw std::runtime_error("OpenSSL decoder context creation failed");
     }
     static_cast<void>(OSSL_DECODER_CTX_set_pem_password_cb(dctx.get(), &reject_pem_passphrase, nullptr));
     const int decoded = OSSL_DECODER_from_bio(dctx.get(), bio.get());
     detail::openssl_pkey_ptr key(raw_key);
     if (decoded != 1 || !key) {
         ERR_clear_error();
-        return tl::unexpected(asymmetric_crypto_error::invalid_key);
+        throw std::invalid_argument("invalid PEM public key for asymmetric verification");
     }
     if (!matches_asymmetric_key_type(key.get(), algorithm)) {
-        return tl::unexpected(asymmetric_crypto_error::invalid_key);
+        throw std::invalid_argument("PEM public key does not match selected algorithm");
     }
     return asymmetric_verifier(algorithm, std::move(key));
 }
 
 namespace {
 
-[[nodiscard]] tl::expected<std::string, asymmetric_crypto_error> encode_ecdsa_p1363(const unsigned char* der, std::size_t der_size) {
+[[nodiscard]] std::string encode_ecdsa_p1363(const unsigned char* der, std::size_t der_size) {
     if (der_size > static_cast<std::size_t>((std::numeric_limits<long>::max)())) {
-        return tl::unexpected(asymmetric_crypto_error::crypto_failure);
+        throw std::runtime_error("OpenSSL ECDSA signature exceeds DER length bounds");
     }
     const unsigned char* cursor = der;
     const ecdsa_sig_ptr sig(d2i_ECDSA_SIG(nullptr, &cursor, static_cast<long>(der_size)));
     if (!sig || cursor != der + der_size) {
         ERR_clear_error();
-        return tl::unexpected(asymmetric_crypto_error::crypto_failure);
+        throw std::runtime_error("OpenSSL produced malformed DER ECDSA signature");
     }
     const BIGNUM* r = nullptr;
     const BIGNUM* s = nullptr;
     ECDSA_SIG_get0(sig.get(), &r, &s);
     if (r == nullptr || s == nullptr || BN_num_bytes(r) > 32 || BN_num_bytes(s) > 32) {
-        return tl::unexpected(asymmetric_crypto_error::crypto_failure);
+        throw std::runtime_error("OpenSSL ECDSA signature component exceeds P-256 size");
     }
     std::string out(64, '\0');
     auto* const dest = reinterpret_cast<unsigned char*>(out.data());
     if (BN_bn2binpad(r, dest, 32) != 32 || BN_bn2binpad(s, dest + 32, 32) != 32) {
         ERR_clear_error();
-        return tl::unexpected(asymmetric_crypto_error::crypto_failure);
+        throw std::runtime_error("OpenSSL ECDSA P1363 encoding failed");
     }
     return out;
 }
 
-[[nodiscard]] tl::expected<std::pair<detail::openssl_bytes_ptr, int>, asymmetric_crypto_error> encode_ecdsa_der(byte_view p1363) noexcept {
+[[nodiscard]] tl::expected<std::pair<detail::openssl_bytes_ptr, int>, asymmetric_crypto_error> encode_ecdsa_der(byte_view p1363) {
     if (p1363.size() != 64) {
         return tl::unexpected(asymmetric_crypto_error::invalid_signature);
     }
@@ -383,11 +383,11 @@ namespace {
     const ecdsa_sig_ptr sig(ECDSA_SIG_new());
     if (!r || !s || !sig) {
         ERR_clear_error();
-        return tl::unexpected(asymmetric_crypto_error::crypto_failure);
+        throw std::runtime_error("OpenSSL ECDSA signature allocation failed");
     }
     if (ECDSA_SIG_set0(sig.get(), r.get(), s.get()) != 1) {
         ERR_clear_error();
-        return tl::unexpected(asymmetric_crypto_error::crypto_failure);
+        throw std::runtime_error("OpenSSL ECDSA signature assembly failed");
     }
     (void)r.release();
     (void)s.release();
@@ -403,51 +403,45 @@ namespace {
 
 }  // namespace
 
-tl::expected<std::string, asymmetric_crypto_error> sign_asymmetric(asymmetric_signature_algorithm algorithm, std::string_view private_key_pem, byte_view message) {
+std::string sign_asymmetric(asymmetric_signature_algorithm algorithm, std::string_view private_key_pem, byte_view message) {
     auto key = load_private_key_pem(algorithm, private_key_pem);
-    if (!key) {
-        return tl::unexpected(key.error());
-    }
     const detail::openssl_md_ctx_ptr ctx(EVP_MD_CTX_new());
     if (!ctx) {
         ERR_clear_error();
-        return tl::unexpected(asymmetric_crypto_error::crypto_failure);
+        throw std::runtime_error("OpenSSL digest context allocation failed");
     }
     const EVP_MD* const md = algorithm == asymmetric_signature_algorithm::eddsa ? nullptr : EVP_sha256();
-    if (EVP_DigestSignInit(ctx.get(), nullptr, md, nullptr, key->get()) != 1) {
+    if (EVP_DigestSignInit(ctx.get(), nullptr, md, nullptr, key.get()) != 1) {
         ERR_clear_error();
-        return tl::unexpected(asymmetric_crypto_error::crypto_failure);
+        throw std::runtime_error("OpenSSL asymmetric sign initialization failed");
     }
     const auto* const msg_bytes = openssl_input_ptr(message);
     std::size_t sig_len = 0;
     if (EVP_DigestSign(ctx.get(), nullptr, &sig_len, msg_bytes, message.size()) != 1 || sig_len == 0) {
         ERR_clear_error();
-        return tl::unexpected(asymmetric_crypto_error::crypto_failure);
+        throw std::runtime_error("OpenSSL asymmetric sign sizing failed");
     }
     std::string raw_sig(sig_len, '\0');
     if (EVP_DigestSign(ctx.get(), reinterpret_cast<unsigned char*>(raw_sig.data()), &sig_len, msg_bytes, message.size()) != 1) {
         ERR_clear_error();
-        return tl::unexpected(asymmetric_crypto_error::crypto_failure);
+        throw std::runtime_error("OpenSSL asymmetric signing failed");
     }
     raw_sig.resize(sig_len);
     if (algorithm == asymmetric_signature_algorithm::es256) {
         return encode_ecdsa_p1363(reinterpret_cast<const unsigned char*>(raw_sig.data()), raw_sig.size());
     }
     if (algorithm == asymmetric_signature_algorithm::eddsa && raw_sig.size() != 64) {
-        return tl::unexpected(asymmetric_crypto_error::crypto_failure);
+        throw std::runtime_error("OpenSSL Ed25519 signature has unexpected size");
     }
     return raw_sig;
 }
 
 tl::expected<void, asymmetric_crypto_error> verify_asymmetric(asymmetric_signature_algorithm algorithm, std::string_view public_key_pem, byte_view message, byte_view signature) {
+    auto verifier = detail::asymmetric_verifier::from_pem(algorithm, public_key_pem);
     if (signature.empty()) {
         return tl::unexpected(asymmetric_crypto_error::invalid_signature);
     }
-    auto verifier = detail::asymmetric_verifier::from_pem(algorithm, public_key_pem);
-    if (!verifier) {
-        return tl::unexpected(verifier.error());
-    }
-    return verifier->verify(message, signature);
+    return verifier.verify(message, signature);
 }
 
 tl::expected<void, asymmetric_crypto_error> detail::asymmetric_verifier::verify(byte_view message, byte_view signature) const {
@@ -469,19 +463,22 @@ tl::expected<void, asymmetric_crypto_error> detail::asymmetric_verifier::verify(
     const detail::openssl_md_ctx_ptr ctx(EVP_MD_CTX_new());
     if (!ctx) {
         ERR_clear_error();
-        return tl::unexpected(asymmetric_crypto_error::crypto_failure);
+        throw std::runtime_error("OpenSSL digest context allocation failed");
     }
     const EVP_MD* const md = algorithm_ == asymmetric_signature_algorithm::eddsa ? nullptr : EVP_sha256();
     if (EVP_DigestVerifyInit(ctx.get(), nullptr, md, nullptr, key_.get()) != 1) {
         ERR_clear_error();
-        return tl::unexpected(asymmetric_crypto_error::crypto_failure);
+        throw std::runtime_error("OpenSSL asymmetric verify initialization failed");
     }
     const int verified = EVP_DigestVerify(ctx.get(), sig_ptr, sig_len, openssl_input_ptr(message), message.size());
     if (verified == 1) {
         return {};
     }
     ERR_clear_error();
-    return tl::unexpected(verified == 0 ? asymmetric_crypto_error::verification_failed : asymmetric_crypto_error::crypto_failure);
+    if (verified == 0) {
+        return tl::unexpected(asymmetric_crypto_error::verification_failed);
+    }
+    throw std::runtime_error("OpenSSL asymmetric verification failed");
 }
 
 }  // namespace ruvia

@@ -12,9 +12,9 @@
 #include <utility>
 #include <variant>
 
+#include "host/config_validation.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/client_lifecycle.h"
-#include "host/config_validation.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/task_group.h"
@@ -81,9 +81,6 @@ db_config_storage::db_config_storage(const db_config& config) :
     }
     if (statement_policy_ != db_statement_policy::cached && statement_policy_ != db_statement_policy::unnamed_one_shot) {
         throw std::invalid_argument("database statement policy is invalid");
-    }
-    if (config.tls_.mode_ == client_tls_mode::insecure_skip_verify) {
-        throw std::invalid_argument("database client TLS does not support insecure_skip_verify");
     }
     validate_client_origin_host(config.host_, "database host must not be empty", "database host is invalid");
     // Both drivers pass these to C APIs as NUL-terminated strings.

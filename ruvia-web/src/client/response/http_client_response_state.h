@@ -205,6 +205,9 @@ public:
     http_client_in_flight_charge(const http_client_in_flight_charge&) = delete;
     http_client_in_flight_charge& operator=(const http_client_in_flight_charge&) = delete;
 
+    [[nodiscard]] std::size_t bytes() const noexcept {
+        return bytes_;
+    }
     [[nodiscard]] bool try_resize_to(http_client_response_memory_domain& domain, std::size_t target_bytes) noexcept;
     void resize_to(http_client_response_memory_domain& domain, std::size_t target_bytes);
     void shrink_to(http_client_response_memory_domain& domain, std::size_t target_bytes) noexcept;
@@ -819,6 +822,9 @@ public:
     }
     [[nodiscard]] bool receive_complete() const noexcept {
         return flags_.complete_ || tunnel_receive_ended();
+    }
+    [[nodiscard]] http_client_response_memory_domain& memory_domain() noexcept {
+        return memory_domain_;
     }
 
     worker_signal head_signal_;

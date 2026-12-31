@@ -168,32 +168,45 @@ private:
     mutable std::mutex mutex_;
     sliding_window_rate_limiter limiter_;
 };
+enum class rate_limit_scope_mode : std::uint8_t {
+    per_route,
+    shared,
+};
+
 struct rate_limit_options final {
     std::size_t max_requests_{0};
     std::size_t rps_{0};
     timeout_duration window_{std::chrono::seconds(1)};
     rate_limit_overflow_policy overflow_policy_{rate_limit_overflow_policy::deny};
+    rate_limit_scope_mode scope_{rate_limit_scope_mode::per_route};
 };
 
 namespace detail {
 [[nodiscard]] rate_limit_rule make_rate_limit_rule(const rate_limit_options& options);
 [[nodiscard]] rate_limit_rule validate_route_rate_limit_rule(const rate_limit_rule& rule);
+[[nodiscard]] constexpr bool valid_rate_limit_scope_mode(rate_limit_scope_mode scope) noexcept {
+    return scope == rate_limit_scope_mode::per_route || scope == rate_limit_scope_mode::shared;
+}
 // `declaration` identifies the rule's declaration: stacked rules on one route
-// each count in their own window. Returns the refusal decision when rejected.
-[[nodiscard]] std::optional<rate_limit_decision> check_route_rate_limit(context& context_value, const void* declaration, const rate_limit_rule& rule) noexcept;
+// each count in their own window. When `shared_scope` is true, every route
+// inheriting the same rule shares a single counter bucket per worker and client
+// address instead of isolating per route. Returns the refusal decision when rejected.
+[[nodiscard]] std::optional<rate_limit_decision> check_route_rate_limit(context& context_value, const void* declaration, const rate_limit_rule& rule, bool shared_scope = false) noexcept;
 [[nodiscard]] task<void> respond_rate_limit_rejected(context& context_value, rate_limit_decision decision);
 
 }  // namespace detail
 
-// A per-route rate limit, configurable either via template arguments:
-//     RUVIA_GET("/ready", ready, ruvia::rate_limit<10, 1000>);
-// or as a parameterized middleware value instance on a router or group:
-//     routes.get("/login", ruvia::rate_limit({.rps_ = 5}), handler);
+// A per-route or group-shared rate limit, configurable either via template arguments:
+//     ruvia::rate_limit<10, 1000>{}
+// or as a parameterized middleware value instance on a route or group:
+//     routes.get("/login", handler, ruvia::rate_limit({.rps_ = 5}));
+//     auto api = routes.group("/api", ruvia::rate_limit({.rps_ = 20, .scope_ = ruvia::rate_limit_scope_mode::shared}));
 //
-// Each declaration counts independently per route and client address using the
-// same sliding-window estimate as application::rate_limit(); both apply, so the
-// stricter wins. A refused request triggers respond_error (429 through on_error)
-// with Retry-After and X-RateLimit-* headers.
+// Each declaration counts independently per route (or across all routes in a
+// group when `scope_ == rate_limit_scope_mode::shared`) and client address using
+// the same sliding-window estimate as application::rate_limit(); both apply, so
+// the stricter wins. A refused request triggers respond_error (429 through
+// on_error) with Retry-After and X-RateLimit-* headers.
 template <std::size_t max_requests = 0, std::int64_t window_ms = 0, rate_limit_overflow_policy overflow_policy = rate_limit_overflow_policy::deny>
 class rate_limit final {
 public:
@@ -214,15 +227,22 @@ public:
     explicit rate_limit(rate_limit_options options)
         requires(max_requests == 0 && window_ms == 0)
         :
-        rule_(detail::make_rate_limit_rule(options)) {}
+        rule_(detail::make_rate_limit_rule(options)),
+        shared_scope_(options.scope_ == rate_limit_scope_mode::shared ? std::make_shared<const std::uint8_t>(0) : nullptr) {}
 
-    explicit rate_limit(rate_limit_rule rule)
+    explicit rate_limit(rate_limit_rule rule, rate_limit_scope_mode scope = rate_limit_scope_mode::per_route)
         requires(max_requests == 0 && window_ms == 0)
         :
-        rule_(detail::validate_route_rate_limit_rule(rule)) {}
+        rule_(detail::validate_route_rate_limit_rule(rule)),
+        shared_scope_(scope == rate_limit_scope_mode::shared ? std::make_shared<const std::uint8_t>(0) : nullptr) {
+        if (!detail::valid_rate_limit_scope_mode(scope)) {
+            throw std::invalid_argument("rate limit scope mode is invalid");
+        }
+    }
 
     [[nodiscard]] task<void> invoke(context& context_value, next& next_value) {
-        if (const auto rejection = detail::check_route_rate_limit(context_value, this, rule_)) {
+        const void* const declaration = shared_scope_ ? static_cast<const void*>(shared_scope_.get()) : static_cast<const void*>(this);
+        if (const auto rejection = detail::check_route_rate_limit(context_value, declaration, rule_, shared_scope_ != nullptr)) {
             co_await detail::respond_rate_limit_rejected(context_value, *rejection);
             co_return;
         }
@@ -231,9 +251,10 @@ public:
 
 private:
     rate_limit_rule rule_;
+    std::shared_ptr<const std::uint8_t> shared_scope_{};
 };
 
 rate_limit(rate_limit_options) -> rate_limit<0, 0, rate_limit_overflow_policy::deny>;
-rate_limit(rate_limit_rule) -> rate_limit<0, 0, rate_limit_overflow_policy::deny>;
+rate_limit(rate_limit_rule, rate_limit_scope_mode = rate_limit_scope_mode::per_route) -> rate_limit<0, 0, rate_limit_overflow_policy::deny>;
 
 }  // namespace ruvia

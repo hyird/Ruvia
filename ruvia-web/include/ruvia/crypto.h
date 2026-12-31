@@ -151,18 +151,21 @@ enum class asymmetric_signature_algorithm : std::uint8_t {
 };
 
 enum class asymmetric_crypto_error : std::uint8_t {
-    invalid_key,
     invalid_signature,
     verification_failed,
-    crypto_failure,
 };
 
 // Signs `message` with a PEM-encoded private key.
 // Produces PKCS#1 v1.5 SHA-256 (rs256), IEEE P1363 64-byte (r||s) (es256),
 // or raw 64-byte Ed25519 (eddsa) signatures.
-[[nodiscard]] tl::expected<std::string, asymmetric_crypto_error> sign_asymmetric(asymmetric_signature_algorithm algorithm, std::string_view private_key_pem, byte_view message);
+// Throws std::invalid_argument on an invalid key, or std::runtime_error on an
+// OpenSSL failure.
+[[nodiscard]] std::string sign_asymmetric(asymmetric_signature_algorithm algorithm, std::string_view private_key_pem, byte_view message);
 
 // Verifies `signature` against `message` using a PEM-encoded public key.
+// Throws std::invalid_argument on an invalid public key, or std::runtime_error
+// on an OpenSSL failure; returns asymmetric_crypto_error only for remote
+// signature format or verification mismatches.
 [[nodiscard]] tl::expected<void, asymmetric_crypto_error> verify_asymmetric(asymmetric_signature_algorithm algorithm, std::string_view public_key_pem, byte_view message, byte_view signature);
 
 }  // namespace ruvia

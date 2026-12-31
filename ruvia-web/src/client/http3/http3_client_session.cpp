@@ -1280,7 +1280,9 @@ task<bool> http3_client_connection::session::send_body(stream& item, std::string
 }
 
 task<bool> http3_client_connection::session::finish_upload(stream& item) {
-    if (const auto* upload = item.response_.upload(); upload && !upload->trailers_.empty()) {
+    if (item.response_.tunnel() != nullptr) {
+        require_http3_accepted(quic_->finish_stream(*item.id_));
+    } else if (const auto* upload = item.response_.upload(); upload && !upload->trailers_.empty()) {
         const inline_http_header_views trailers(upload->trailers_);
         require_http3_accepted(quic_->finish_request(*item.id_, trailers.view()));
     } else {

@@ -376,12 +376,12 @@ void http3_endpoint::accept(std::span<const std::byte> bytes, const asio::ip::ud
     }
     const auto& max_connections = services_.options_.server_.max_connections_per_worker_;
     // At the cap the connection idle longest gives up its slot, as for TCP.
-    if (max_connections.has_value() && services_.connection_count_.active() >= *max_connections && !services_.scanner_.evict_oldest_reusable()) {
+    if (max_connections.has_value() && saturating_add(services_.connection_count_.active(), services_.pending_preparations_) >= *max_connections && !services_.scanner_.evict_oldest_reusable()) {
         services_.refused_.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     try {
-        connection_lifecycle lifecycle(services_.registry_, &session_, std::move(event), services_.options_.connection_open_, services_.options_.connection_close_, interface_index);
+        connection_lifecycle lifecycle(services_.registry_, &session_, std::move(event), services_.options_.connection_open_, services_.options_.connection_close_, interface_index, connection_transport{}, services_.options_.inbound_budget_, services_.options_.server_.max_inbound_buffer_bytes_per_connection_);
         auto session = std::make_unique<http3_session>(*this, connection_slot(listener_connections_), header, remote, original_dcid, retry_scid, retry_token, std::move(lifecycle));
         session->receive(bytes, remote, local, interface_index);
         tasks_.spawn(serve(std::move(session)));

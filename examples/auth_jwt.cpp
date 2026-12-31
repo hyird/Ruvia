@@ -98,11 +98,7 @@ private:
     ruvia::task<ruvia::http_response> token(ruvia::buffered_context& c) {
         auto options = sign_options();
         options.subject_ = c.request().query("sub").value_or("example-user");
-        auto jwt = ruvia::sign_jwt(options);
-        if (!jwt.has_value()) {
-            co_return c.error_response({.status_ = ruvia::http_status::internal_server_error, .code_ = "token_issue_failed", .message_ = "could not issue bearer token"});
-        }
-        co_return c.text(std::move(*jwt));
+        co_return c.text(ruvia::sign_jwt(options));
     }
 
     // The middleware published the verified identity as request state; the

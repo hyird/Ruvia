@@ -73,7 +73,7 @@ struct client_tls_material final {
     void parse(const client_tls_config_storage& config) noexcept {
         try {
             std::optional<tls_trust_store> trust;
-            if (config.mode_ == client_tls_mode::verify_identity) {
+            if (config.mode_ == client_tls_mode::verify_identity && !config.insecure_skip_verify_) {
                 trust = config.ca_file_
                     ? load_tls_trust_store(*config.ca_file_)
                     : (!ca_pem_.empty() ? tls_trust_store::load_pem(ca_pem_) : tls_trust_store::load_default());
@@ -207,12 +207,13 @@ template <typename value_type>
     return fnv1a_mix(hash, std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
 }
 
-[[nodiscard]] std::uint64_t compute_client_tls_profile_id(const client_tls_config& config, const std::optional<tls_file_name>& ca_file, const std::optional<tls_identity_files>& identity_files) noexcept {
-    if (config.mode_ == client_tls_mode::disabled) {
+template <typename tls_config_type>
+[[nodiscard]] std::uint64_t compute_client_tls_profile_id(const tls_config_type& config, bool disabled, bool insecure_skip_verify, const std::optional<tls_file_name>& ca_file, const std::optional<tls_identity_files>& identity_files) noexcept {
+    if (disabled) {
         return 0;
     }
     std::uint64_t hash = detail::fnv1a_offset_basis;
-    hash = fnv1a_mix_scalar(hash, config.mode_);
+    hash = fnv1a_mix_scalar(hash, insecure_skip_verify);
     hash = fnv1a_mix_scalar(hash, config.minimum_version_);
     hash = fnv1a_mix_scalar(hash, config.ktls_);
     hash = fnv1a_mix_scalar(hash, config.max_outgoing_records_);
@@ -239,26 +240,9 @@ template <typename value_type>
     return hash == 0 ? 1ULL : hash;
 }
 
-}  // namespace
-[[nodiscard]] std::span<const unsigned char> client_alpn_bytes(client_alpn mode) noexcept {
-    switch (mode) {
-        case client_alpn::none:
-            return {};
-        case client_alpn::http11:
-            return http11_alpn;
-        case client_alpn::http2:
-            return http2_alpn;
-        case client_alpn::negotiate:
-            return negotiated_http_alpn;
-    }
-    std::terminate();
-}
-
-void validate_client_tls_config(const client_tls_config& config) {
+template <typename tls_config_type>
+void validate_client_tls_common(const tls_config_type& config, bool disabled, bool insecure_skip_verify) {
     validate_tls_record_limit(config.max_outgoing_records_);
-    if (config.mode_ != client_tls_mode::verify_identity && config.mode_ != client_tls_mode::disabled && config.mode_ != client_tls_mode::insecure_skip_verify) {
-        throw std::invalid_argument("invalid client TLS mode");
-    }
     switch (config.minimum_version_) {
         case tls_version::tls_1_2:
         case tls_version::tls_1_3:
@@ -275,10 +259,10 @@ void validate_client_tls_config(const client_tls_config& config) {
     if (config.ca_file_.has_value() && !config.ca_pem_.empty()) {
         throw std::invalid_argument("client TLS must not specify both CA file and CA PEM");
     }
-    if (config.mode_ == client_tls_mode::disabled && (config.ca_file_.has_value() || !config.ca_pem_.empty() || config.identity_.has_value() || config.server_name_.has_value())) {
+    if (disabled && (config.ca_file_.has_value() || !config.ca_pem_.empty() || config.identity_.has_value() || config.server_name_.has_value())) {
         throw std::invalid_argument("disabled TLS must not have TLS credentials or a server name");
     }
-    if (config.mode_ == client_tls_mode::insecure_skip_verify && (config.ca_file_.has_value() || !config.ca_pem_.empty())) {
+    if (insecure_skip_verify && (config.ca_file_.has_value() || !config.ca_pem_.empty())) {
         throw std::invalid_argument("insecure_skip_verify TLS must not specify a CA bundle");
     }
     if (config.identity_.has_value()) {
@@ -290,8 +274,38 @@ void validate_client_tls_config(const client_tls_config& config) {
     }
 }
 
+}  // namespace
+[[nodiscard]] std::span<const unsigned char> client_alpn_bytes(client_alpn mode) noexcept {
+    switch (mode) {
+        case client_alpn::none:
+            return {};
+        case client_alpn::http11:
+            return http11_alpn;
+        case client_alpn::http2:
+            return http2_alpn;
+        case client_alpn::negotiate:
+            return negotiated_http_alpn;
+    }
+    std::terminate();
+}
+
+void validate_client_tls_config(const client_tls_config& config) {
+    if (config.mode_ != client_tls_mode::verify_identity && config.mode_ != client_tls_mode::disabled) {
+        throw std::invalid_argument("invalid client TLS mode");
+    }
+    validate_client_tls_common(config, config.mode_ == client_tls_mode::disabled, false);
+}
+
+void validate_http_client_tls_config(const http_client_tls_config& config) {
+    if (config.mode_ != http_client_tls_mode::verify_identity && config.mode_ != http_client_tls_mode::disabled && config.mode_ != http_client_tls_mode::insecure_skip_verify) {
+        throw std::invalid_argument("invalid HTTP client TLS mode");
+    }
+    validate_client_tls_common(config, config.mode_ == http_client_tls_mode::disabled, config.mode_ == http_client_tls_mode::insecure_skip_verify);
+}
+
 client_tls_config_storage::client_tls_config_storage(const client_tls_config& source_value) :
     mode_(source_value.mode_),
+    insecure_skip_verify_(false),
     minimum_version_(source_value.minimum_version_),
     ktls_(source_value.ktls_),
     max_outgoing_records_(source_value.max_outgoing_records_),
@@ -306,7 +320,39 @@ client_tls_config_storage::client_tls_config_storage(const client_tls_config& so
     if (source_value.server_name_.has_value()) {
         server_name_.emplace(*source_value.server_name_);
     }
-    profile_id_ = compute_client_tls_profile_id(source_value, ca_file_, identity_);
+    profile_id_ = compute_client_tls_profile_id(source_value, mode_ == client_tls_mode::disabled, false, ca_file_, identity_);
+    if (mode_ != client_tls_mode::disabled) {
+        material_ = std::make_shared<client_tls_material>();
+        if (!source_value.ca_pem_.empty()) {
+            material_->has_ca_pem_ = true;
+            material_->ca_pem_.assign(source_value.ca_pem_);
+        }
+        if (source_value.identity_) {
+            material_->certificate_chain_pem_.assign(source_value.identity_->certificate_chain_pem_);
+            material_->private_key_pem_.assign(source_value.identity_->private_key_pem_);
+            material_->password_.assign(source_value.identity_->private_key_password_);
+        }
+    }
+}
+
+client_tls_config_storage::client_tls_config_storage(const http_client_tls_config& source_value) :
+    mode_(source_value.mode_ == http_client_tls_mode::disabled ? client_tls_mode::disabled : client_tls_mode::verify_identity),
+    insecure_skip_verify_(source_value.mode_ == http_client_tls_mode::insecure_skip_verify),
+    minimum_version_(source_value.minimum_version_),
+    ktls_(source_value.ktls_),
+    max_outgoing_records_(source_value.max_outgoing_records_),
+    has_identity_(source_value.identity_.has_value()) {
+    validate_http_client_tls_config(source_value);
+    if (source_value.ca_file_.has_value()) {
+        ca_file_.emplace(make_tls_file_name(*source_value.ca_file_));
+    }
+    if (source_value.identity_.has_value() && source_value.identity_->certificate_chain_pem_.empty()) {
+        identity_.emplace(make_tls_identity_files(*source_value.identity_));
+    }
+    if (source_value.server_name_.has_value()) {
+        server_name_.emplace(*source_value.server_name_);
+    }
+    profile_id_ = compute_client_tls_profile_id(source_value, mode_ == client_tls_mode::disabled, insecure_skip_verify_, ca_file_, identity_);
     if (mode_ != client_tls_mode::disabled) {
         material_ = std::make_shared<client_tls_material>();
         if (!source_value.ca_pem_.empty()) {
@@ -325,7 +371,7 @@ bool client_tls_config_storage::requires_filesystem_io() const noexcept {
     if (mode_ == client_tls_mode::disabled || material_ == nullptr) {
         return false;
     }
-    if (mode_ == client_tls_mode::insecure_skip_verify) {
+    if (insecure_skip_verify_) {
         return identity_.has_value();
     }
     // File-backed CA, system trust directory walk (neither ca_file_ nor ca_pem_),
@@ -373,22 +419,18 @@ task<client_tls_config_storage> prepare_client_tls_config(worker_ref worker, cli
         leading = material->start_flight(flight);
     }
     if (leading) {
-        if (!config.requires_filesystem_io() && worker.blocking_pool() == nullptr) {
-            client_tls_flight_lead lead(material);
+        // Always offload PEM parsing and file I/O to the blocking pool so
+        // OpenSSL parsing never stalls the Worker event loop. Do not cancel
+        // the blocking wait: OpenSSL cannot interrupt a file read, and
+        // retiring the owner must join that read before reporting completion.
+        // The read settles the material for every follower even if this caller
+        // stopped meanwhile.
+        auto result = co_await run_blocking_joined(std::move(worker), [config = std::move(config), lead = client_tls_flight_lead(material)]() mutable {
             lead.parse(config);
-            check();
-        } else {
-            // Do not cancel the blocking wait: OpenSSL cannot interrupt a file read,
-            // and retiring the owner must join that read before reporting
-            // completion. The read settles the material for every follower even if
-            // this caller stopped meanwhile.
-            auto result = co_await run_blocking_joined(std::move(worker), [config = std::move(config), lead = client_tls_flight_lead(material)]() mutable {
-                lead.parse(config);
-                return std::move(config);
-            });
-            check();
-            config = std::move(result).take_value();
-        }
+            return std::move(config);
+        });
+        check();
+        config = std::move(result).take_value();
     }
     if (material->failure_) {
         std::rethrow_exception(material->failure_);
@@ -405,7 +447,7 @@ task<client_tls_config_storage> prepare_client_tls_config(worker_ref worker, cli
 client_tls_config_storage::client_tls_config_storage(const client_tls_config_storage&) = default;
 
 void configure_client_tls_context(SSL_CTX& context_value, const client_tls_config_storage& config) {
-    if (config.mode_ != client_tls_mode::verify_identity && config.mode_ != client_tls_mode::insecure_skip_verify) {
+    if (config.mode_ == client_tls_mode::disabled) {
         throw std::invalid_argument("client TLS context requires TLS to be enabled");
     }
     apply_tls_protocol_policy(context_value, config.max_outgoing_records_);
@@ -418,7 +460,7 @@ void configure_client_tls_context(SSL_CTX& context_value, const client_tls_confi
         ERR_clear_error();
         throw std::runtime_error("failed to configure client TLS minimum version");
     }
-    if (config.mode_ == client_tls_mode::verify_identity) {
+    if (!config.insecure_skip_verify_) {
         SSL_CTX_set_verify(&context_value, SSL_VERIFY_PEER, nullptr);
         if (!config.trust_store_.has_value()) {
             throw std::logic_error("client TLS trust store was not parsed");

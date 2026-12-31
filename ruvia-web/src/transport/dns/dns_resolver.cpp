@@ -365,10 +365,11 @@ public:
         }
         cached.lru_.key_ = &entry->first;
         link_front(cached.lru_);
-        if (entries_.size() > options.max_entries_ && now >= earliest_expiry_) {
+        max_entries_ = (std::max)(max_entries_, options.max_entries_);
+        if (entries_.size() > max_entries_ && now >= earliest_expiry_) {
             purge_expired(now);
         }
-        while (entries_.size() > options.max_entries_) {
+        while (entries_.size() > max_entries_) {
             auto* oldest = lru_head_.prev_;
             unlink_node(*oldest);
             entries_.erase(*oldest->key_);
@@ -449,6 +450,7 @@ private:
 
     std::shared_ptr<bool> alive_;
     dns_lru_node lru_head_{};
+    std::size_t max_entries_{0};
     // A lower bound: erasing or refreshing the earliest entry can cause an
     // early sweep under pressure, never eviction ahead of an expired entry.
     std::chrono::steady_clock::time_point earliest_expiry_{(std::chrono::steady_clock::time_point::max)()};

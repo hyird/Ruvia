@@ -76,7 +76,7 @@ jwt_verify_options verify_options(std::string_view s) {
 }
 
 std::string sign(const jwt_sign_options& o) {
-    return sign_jwt(o).value();
+    return sign_jwt(o);
 }
 
 tl::expected<ruvia::jwt_payload, ruvia::jwt_error> verify_token(std::string_view tok, jwt_verify_options o) {
@@ -169,7 +169,7 @@ TEST(Ruvia, jwt_hmac_keys_claims_move_and_take_semantics) {
     for (const auto& bad : std::array<std::vector<jwt_claim_view>, 3>{{{{"role", "a"}, {"role", "b"}}, {{"iss", "x"}}, {{"a\xFF", "1"}, {"a\xFE", "2"}}}}) {
         auto bo = sign_options(secret);
         bo.claims_ = bad;
-        EXPECT_EQ(sign_jwt(bo).error(), jwt_error_code::invalid_options);
+        EXPECT_THROW((void)sign_jwt(bo), std::invalid_argument);
     }
 
     // 2. HMAC key lengths (HS256/384/512) with embedded NULs.
@@ -188,8 +188,8 @@ TEST(Ruvia, jwt_hmac_keys_claims_move_and_take_semantics) {
                 const std::string_view sk(raw_key.data(), bad_sz);
                 so.key_ = jwt_signing_key::hmac(alg, sk);
                 vo.key_ = jwt_verifier::hmac(alg, sk);
-                EXPECT_EQ(sign_jwt(so).error(), jwt_error_code::invalid_key);
-                EXPECT_EQ(verify_token(t, vo).error(), jwt_error_code::invalid_key);
+                EXPECT_THROW((void)sign_jwt(so), std::invalid_argument);
+                EXPECT_THROW((void)verify_token(t, vo), std::invalid_argument);
             }
         }
     }
@@ -310,18 +310,18 @@ TEST(Ruvia, jwt_header_payload_security_non_string_claims_and_size_caps) {
         auto vo = verify_options(secret);
         vo.token_ = bad_tok;
         vo.leeway_ = std::chrono::seconds{-1};
-        EXPECT_EQ(ruvia::verify_jwt(vo).error(), jwt_error_code::invalid_options);
+        EXPECT_THROW((void)ruvia::verify_jwt(vo), std::invalid_argument);
         vo.leeway_ = std::chrono::seconds{0};
         vo.expiration_claim_ = static_cast<jwt_expiration_claim_policy>(0xFF);
-        EXPECT_EQ(ruvia::verify_jwt(vo).error(), jwt_error_code::invalid_options);
+        EXPECT_THROW((void)ruvia::verify_jwt(vo), std::invalid_argument);
         vo.expiration_claim_ = jwt_expiration_claim_policy::require;
         vo.key_ = jwt_verifier::hmac(static_cast<jwt_hmac_algorithm>(0xFF), secret);
-        EXPECT_EQ(ruvia::verify_jwt(vo).error(), jwt_error_code::invalid_options);
+        EXPECT_THROW((void)ruvia::verify_jwt(vo), std::invalid_argument);
         vo.key_ = jwt_verifier::asymmetric(static_cast<ruvia::asymmetric_signature_algorithm>(0xFF), "pem");
-        EXPECT_EQ(ruvia::verify_jwt(vo).error(), jwt_error_code::invalid_options);
+        EXPECT_THROW((void)ruvia::verify_jwt(vo), std::invalid_argument);
         for (const auto alg : {jwt_hmac_algorithm::hs256, jwt_hmac_algorithm::hs384, jwt_hmac_algorithm::hs512}) {
             vo.key_ = jwt_verifier::hmac(alg, "short");
-            EXPECT_EQ(ruvia::verify_jwt(vo).error(), jwt_error_code::invalid_key);
+            EXPECT_THROW((void)ruvia::verify_jwt(vo), std::invalid_argument);
         }
     }
 
@@ -343,7 +343,7 @@ TEST(Ruvia, jwt_header_payload_security_non_string_claims_and_size_caps) {
     EXPECT_EQ(verify_token(sign(hso), verify_options(secret)).error(), jwt_error_code::malformed_token);
 
     const std::string huge_kid(ruvia::max_jwt_header_bytes, 'x');
-    EXPECT_EQ(sign_jwt({.key_ = jwt_signing_key::hs256(secret), .key_id_ = huge_kid, .subject_ = "u1"}).error(), jwt_error_code::invalid_options);
+    EXPECT_THROW((void)sign_jwt({.key_ = jwt_signing_key::hs256(secret), .key_id_ = huge_kid, .subject_ = "u1"}), std::invalid_argument);
     const std::string big_hdr_tok = wire_base64url(R"({"alg":"HS256","kid":")" + std::string(ruvia::max_jwt_header_bytes + 64, 'a') + R"("})") + "." + wire_base64url(R"({"exp":4102444800})") + "." + std::string(43, 'A');
     EXPECT_EQ(ruvia::verify_jwt({.token_ = big_hdr_tok, .key_ = jwt_verifier::hs256(secret), .max_token_bytes_ = 65536}).error(), jwt_error_code::invalid_header);
 }
@@ -395,10 +395,10 @@ TEST(Ruvia, jwt_time_claims_numeric_dates_leeway_and_large_offsets) {
 
     auto neg = sign_options(secret);
     neg.expires_in_ = seconds(-1);
-    EXPECT_EQ(sign_jwt(neg).error(), jwt_error_code::invalid_options);
+    EXPECT_THROW((void)sign_jwt(neg), std::invalid_argument);
     neg = sign_options(secret);
     neg.not_before_delay_ = seconds(-1);
-    EXPECT_EQ(sign_jwt(neg).error(), jwt_error_code::invalid_options);
+    EXPECT_THROW((void)sign_jwt(neg), std::invalid_argument);
 
     // 2. Extreme/fractional epochs & large leeway without host-clock saturation.
     EXPECT_EQ(verify_sub(signed_payload(secret, R"({"sub":"u","exp":9223372036854775807})"), verify_options(secret)), "u");
@@ -537,7 +537,7 @@ TEST(Ruvia, jwt_typed_model_claims_strict_unknown_fields_and_move_assignment) {
     ca.ensure<"scopes">().emplace_back(long_scope);
 
     // Sign with all 7 RFC 7519 registered claims & verify in strict mode.
-    const auto tok_a = ruvia::sign_jwt_claims(ca, {.key_ = jwt_signing_key::hs256(secret), .issuer_ = "ruvia-auth", .subject_ = "user-42", .audience_ = "api", .id_ = "jti-001", .expires_in_ = std::chrono::hours(1), .not_before_delay_ = std::chrono::seconds(0)}).value();
+    const auto tok_a = ruvia::sign_jwt_claims(ca, {.key_ = jwt_signing_key::hs256(secret), .issuer_ = "ruvia-auth", .subject_ = "user-42", .audience_ = "api", .id_ = "jti-001", .expires_in_ = std::chrono::hours(1), .not_before_delay_ = std::chrono::seconds(0)});
     auto va = ruvia::verify_jwt_claims<jwt_custom_claims_model>({.token_ = tok_a, .key_ = jwt_verifier::hs256(secret), .issuer_ = "ruvia-auth", .subject_ = "user-42", .audience_ = "api"}, {.reject_unknown_fields_ = true});
     ASSERT_TRUE(va.has_value());
     EXPECT_TRUE(va->payload().issuer() == "ruvia-auth" && va->payload().subject() == "user-42" && va->payload().audience() == "api" && va->payload().id() == "jti-001" && va->payload().expires_at() && va->payload().not_before() && va->payload().issued_at());
@@ -547,7 +547,7 @@ TEST(Ruvia, jwt_typed_model_claims_strict_unknown_fields_and_move_assignment) {
 
     // Move assignment on jwt_claims_value<M>.
     cb.set<"tenant_id">(tb).set<"tier">(account_tier::pro).set<"quota">(900);
-    const auto tok_b = ruvia::sign_jwt_claims(cb, {.key_ = jwt_signing_key::hs256(secret), .subject_ = "sub-b"}).value();
+    const auto tok_b = ruvia::sign_jwt_claims(cb, {.key_ = jwt_signing_key::hs256(secret), .subject_ = "sub-b"});
     auto vb = ruvia::verify_jwt_claims<jwt_custom_claims_model>({.token_ = tok_b, .key_ = jwt_verifier::hs256(secret)}, {.reject_unknown_fields_ = true});
     ASSERT_TRUE(vb.has_value());
     auto assigned = std::move(*va);
@@ -557,11 +557,11 @@ TEST(Ruvia, jwt_typed_model_claims_strict_unknown_fields_and_move_assignment) {
     // Reserved claim conflict, missing custom claims, validation rule failure, and strict rogue field rejection + take_issues().
     jwt_reserved_claim_model res_m;
     res_m.set<"sub">("conflict");
-    EXPECT_EQ(ruvia::sign_jwt_claims(res_m, {.key_ = jwt_signing_key::hs256(secret)}).error(), jwt_error_code::invalid_options);
+    EXPECT_THROW((void)ruvia::sign_jwt_claims(res_m, {.key_ = jwt_signing_key::hs256(secret)}), std::invalid_argument);
     const auto plain_t = sign(sign_options(secret));
     EXPECT_EQ(ruvia::verify_jwt_claims<jwt_custom_claims_model>({.token_ = plain_t, .key_ = jwt_verifier::hs256(secret)}).error(), jwt_error_code::missing_claim);
     bad_q.set<"tenant_id">(ta).set<"tier">(account_tier::free).set<"quota">(0);
-    const auto bad_q_tok = ruvia::sign_jwt_claims(bad_q, {.key_ = jwt_signing_key::hs256(secret)}).value();
+    const auto bad_q_tok = ruvia::sign_jwt_claims(bad_q, {.key_ = jwt_signing_key::hs256(secret)});
     EXPECT_EQ(ruvia::verify_jwt_claims<jwt_custom_claims_model>({.token_ = bad_q_tok, .key_ = jwt_verifier::hs256(secret)}).error(), jwt_error_code::invalid_payload);
 
     const auto rogue = signed_payload(secret, R"({"iss":"ruvia-auth","sub":"u","aud":["api","other"],"exp":4102444800,"nbf":0,"iat":1700000000,"jti":"j","tenant_id":"018f3b5c-7d8e-7000-8000-112233445566","tier":"pro","quota":50,"rogue":1})");
@@ -580,57 +580,53 @@ TEST(Ruvia, jwt_asymmetric_key_set_routing_and_algorithm_confusion_defense) {
 
     for (const auto& [alg, name, k1, k2] : {std::tuple{ruvia::asymmetric_signature_algorithm::rs256, "RS256", &rsa1, &rsa2}, std::tuple{ruvia::asymmetric_signature_algorithm::es256, "ES256", &ec1, &ec2}, std::tuple{ruvia::asymmetric_signature_algorithm::eddsa, "EdDSA", &ed1, &ed2}}) {
         const auto tok = sign_jwt({.key_ = jwt_signing_key::asymmetric(alg, k1->priv_), .key_id_ = "k-primary", .issuer_ = "ruvia-asym", .subject_ = "user-asym"});
-        ASSERT_TRUE(tok.has_value()) << name;
-        const auto ok = ruvia::verify_jwt({.token_ = *tok, .key_ = jwt_verifier::asymmetric(alg, k1->pub_), .issuer_ = "ruvia-asym"});
+        const auto ok = ruvia::verify_jwt({.token_ = tok, .key_ = jwt_verifier::asymmetric(alg, k1->pub_), .issuer_ = "ruvia-asym"});
         ASSERT_TRUE(ok.has_value()) << name;
         EXPECT_TRUE(ok->subject() == "user-asym" && ok->algorithm() == name && ok->key_id() == "k-primary");
-        for (const auto pos : {tok->find('.') + 2, tok->rfind('.') + 2}) {
-            std::string bad = *tok;
+        for (const auto pos : {tok.find('.') + 2, tok.rfind('.') + 2}) {
+            std::string bad = tok;
             bad[pos] = bad[pos] == 'A' ? 'B' : 'A';
             EXPECT_EQ(ruvia::verify_jwt({.token_ = bad, .key_ = jwt_verifier::asymmetric(alg, k1->pub_)}).error(), jwt_error_code::signature_mismatch);
         }
-        EXPECT_EQ(ruvia::verify_jwt({.token_ = *tok, .key_ = jwt_verifier::asymmetric(alg, k2->pub_)}).error(), jwt_error_code::signature_mismatch);
+        EXPECT_EQ(ruvia::verify_jwt({.token_ = tok, .key_ = jwt_verifier::asymmetric(alg, k2->pub_)}).error(), jwt_error_code::signature_mismatch);
     }
     const auto weak_rsa = export_jwt_keypair(EVP_RSA_gen(1024));
-    const auto weak_res = sign_jwt({.key_ = jwt_signing_key::rs256(weak_rsa.priv_), .subject_ = "u"});
-    EXPECT_EQ(weak_res.error(), jwt_error_code::invalid_key);
-    EXPECT_TRUE(weak_res.error().is_local_error());
+    EXPECT_THROW((void)sign_jwt({.key_ = jwt_signing_key::rs256(weak_rsa.priv_), .subject_ = "u"}), std::invalid_argument);
 
     // Multi-audience signing & verification.
     const std::array<ruvia::borrowed_text, 2> sign_auds{"api-primary", "api-billing"};
     const std::array<ruvia::borrowed_text, 2> verify_auds{"api-other", "api-billing"};
     const std::array<ruvia::borrowed_text, 1> miss_auds{"api-unrelated"};
     const auto multi_tok = sign_jwt({.key_ = jwt_signing_key::hs256(secret), .subject_ = "u-aud", .audiences_ = sign_auds});
-    ASSERT_TRUE(multi_tok.has_value());
-    const auto multi_ok = ruvia::verify_jwt({.token_ = *multi_tok, .key_ = jwt_verifier::hs256(secret), .audiences_ = verify_auds});
+    const auto multi_ok = ruvia::verify_jwt({.token_ = multi_tok, .key_ = jwt_verifier::hs256(secret), .audiences_ = verify_auds});
     ASSERT_TRUE(multi_ok.has_value());
     EXPECT_TRUE(multi_ok->audiences().size() == 2U && multi_ok->has_audience("api-primary") && multi_ok->has_audience("api-billing"));
-    const auto multi_miss = ruvia::verify_jwt({.token_ = *multi_tok, .key_ = jwt_verifier::hs256(secret), .audiences_ = miss_auds});
+    const auto multi_miss = ruvia::verify_jwt({.token_ = multi_tok, .key_ = jwt_verifier::hs256(secret), .audiences_ = miss_auds});
     ASSERT_FALSE(multi_miss.has_value());
-    EXPECT_TRUE(multi_miss.error() == jwt_error_code::claim_mismatch && !multi_miss.error().is_local_error());
-    EXPECT_EQ(sign_jwt({.key_ = jwt_signing_key::hs256(secret), .audience_ = "a", .audiences_ = sign_auds}).error(), jwt_error_code::invalid_options);
-    EXPECT_EQ(ruvia::verify_jwt({.token_ = *multi_tok, .key_ = jwt_verifier::hs256(secret), .audience_ = "a", .audiences_ = verify_auds}).error(), jwt_error_code::invalid_options);
+    EXPECT_EQ(multi_miss.error(), jwt_error_code::claim_mismatch);
+    EXPECT_THROW((void)sign_jwt({.key_ = jwt_signing_key::hs256(secret), .audience_ = "a", .audiences_ = sign_auds}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::verify_jwt({.token_ = multi_tok, .key_ = jwt_verifier::hs256(secret), .audience_ = "a", .audiences_ = verify_auds}), std::invalid_argument);
 
     // Key-set routing by kid + unknown/missing kid + RS256->HS256 and ES256->RS256 confusion attacks.
     const std::array<jwt_verification_key, 4> ring{{jwt_verification_key::hs256(secret, "hmac-1"), jwt_verification_key::rs256(rsa1.pub_, "rsa-1"), jwt_verification_key::es256(ec1.pub_, "ec-1"), jwt_verification_key::eddsa(ed1.pub_, "ed-1")}};
     for (const auto& [tok, sub, kid] : {
-             std::tuple{sign_jwt({.key_ = jwt_signing_key::hs256(secret), .key_id_ = "hmac-1", .subject_ = "s-hmac"}).value(), "s-hmac", "hmac-1"},
-             std::tuple{sign_jwt({.key_ = jwt_signing_key::rs256(rsa1.priv_), .key_id_ = "rsa-1", .subject_ = "s-rsa"}).value(), "s-rsa", "rsa-1"},
-             std::tuple{sign_jwt({.key_ = jwt_signing_key::es256(ec1.priv_), .key_id_ = "ec-1", .subject_ = "s-ec"}).value(), "s-ec", "ec-1"},
-             std::tuple{sign_jwt({.key_ = jwt_signing_key::eddsa(ed1.priv_), .key_id_ = "ed-1", .subject_ = "s-ed"}).value(), "s-ed", "ed-1"},
+             std::tuple{sign_jwt({.key_ = jwt_signing_key::hs256(secret), .key_id_ = "hmac-1", .subject_ = "s-hmac"}), "s-hmac", "hmac-1"},
+             std::tuple{sign_jwt({.key_ = jwt_signing_key::rs256(rsa1.priv_), .key_id_ = "rsa-1", .subject_ = "s-rsa"}), "s-rsa", "rsa-1"},
+             std::tuple{sign_jwt({.key_ = jwt_signing_key::es256(ec1.priv_), .key_id_ = "ec-1", .subject_ = "s-ec"}), "s-ec", "ec-1"},
+             std::tuple{sign_jwt({.key_ = jwt_signing_key::eddsa(ed1.priv_), .key_id_ = "ed-1", .subject_ = "s-ed"}), "s-ed", "ed-1"},
          }) {
         const auto v = ruvia::verify_jwt({.token_ = tok, .key_ = jwt_verifier::key_set(ring)});
         ASSERT_TRUE(v.has_value()) << kid;
         EXPECT_TRUE(v->subject() == sub && v->key_id() == kid);
     }
-    const auto no_kid_t = sign_jwt({.key_ = jwt_signing_key::rs256(rsa1.priv_), .subject_ = "u"}).value();
-    const auto unk_kid_t = sign_jwt({.key_ = jwt_signing_key::rs256(rsa1.priv_), .key_id_ = "unknown", .subject_ = "u"}).value();
+    const auto no_kid_t = sign_jwt({.key_ = jwt_signing_key::rs256(rsa1.priv_), .subject_ = "u"});
+    const auto unk_kid_t = sign_jwt({.key_ = jwt_signing_key::rs256(rsa1.priv_), .key_id_ = "unknown", .subject_ = "u"});
     EXPECT_EQ(ruvia::verify_jwt({.token_ = no_kid_t, .key_ = jwt_verifier::key_set(ring)}).error(), jwt_error_code::unknown_key_id);
     EXPECT_EQ(ruvia::verify_jwt({.token_ = unk_kid_t, .key_ = jwt_verifier::key_set(ring)}).error(), jwt_error_code::unknown_key_id);
 
-    const auto forged_hs = sign_jwt({.key_ = jwt_signing_key::hs256(rsa1.pub_), .key_id_ = "rsa-1", .subject_ = "admin"}).value();
+    const auto forged_hs = sign_jwt({.key_ = jwt_signing_key::hs256(rsa1.pub_), .key_id_ = "rsa-1", .subject_ = "admin"});
     EXPECT_EQ(ruvia::verify_jwt({.token_ = forged_hs, .key_ = jwt_verifier::key_set(ring)}).error(), jwt_error_code::algorithm_mismatch);
     EXPECT_EQ(ruvia::verify_jwt({.token_ = forged_hs, .key_ = jwt_verifier::rs256(rsa1.pub_)}).error(), jwt_error_code::signature_mismatch);
-    const auto forged_ec = sign_jwt({.key_ = jwt_signing_key::es256(ec1.priv_), .key_id_ = "rsa-1", .subject_ = "admin"}).value();
+    const auto forged_ec = sign_jwt({.key_ = jwt_signing_key::es256(ec1.priv_), .key_id_ = "rsa-1", .subject_ = "admin"});
     EXPECT_EQ(ruvia::verify_jwt({.token_ = forged_ec, .key_ = jwt_verifier::key_set(ring)}).error(), jwt_error_code::algorithm_mismatch);
 }

@@ -13,8 +13,8 @@
 #include <vector>
 
 #include "file/static_root_index.h"
-#include "ruvia/blocking_pool.h"
 #include "host/config_validation.h"
+#include "ruvia/blocking_pool.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/static_root.h"
 #include "ruvia/stop_token.h"
@@ -340,8 +340,15 @@ task<bool> standalone_document_root_publisher_state::refresh_async(std::shared_p
                         if (rebuilt.failed()) {
                             self->record_failure(rebuilt.error());
                             lead.complete(refresh_flight_outcome::failed);
-                        } else {
+                        } else if (rebuilt.status() == blocking_status::cancelled || rebuilt.status() == blocking_status::worker_stopping) {
                             lead.complete(refresh_flight_outcome::cancelled);
+                        } else {
+                            try {
+                                (void)std::move(rebuilt).take_value();
+                            } catch (...) {
+                                self->record_failure(std::current_exception());
+                            }
+                            lead.complete(refresh_flight_outcome::failed);
                         }
                         co_return false;
                     }

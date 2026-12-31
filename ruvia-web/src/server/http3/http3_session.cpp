@@ -118,7 +118,7 @@ http3_session::http3_session(http3_endpoint& endpoint, connection_slot slot, con
     tls_(http3_quic_tls_session::server(quic_tls_context(endpoint))),
     datagram_bytes_{},
     client_certificate_(),
-    inbound_buffers_(*services_.options_.inbound_budget_, services_.options_.server_.max_inbound_buffer_bytes_per_connection_),
+    inbound_buffers_(*connection_lifecycle_.inbound_buffers()),
     admission_policy_(http_request_admission_policy::server(services_.options_)),
     write_signal_(services_.worker_),
     handler_finished_(services_.worker_),

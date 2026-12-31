@@ -178,6 +178,7 @@ struct tls_identity_files final {
 
 // File paths are validated when the storage is built, before any file is read.
 void validate_client_tls_config(const client_tls_config& config);
+void validate_http_client_tls_config(const http_client_tls_config& config);
 
 namespace detail {
 struct client_tls_material;
@@ -187,6 +188,7 @@ struct client_tls_material;
 // preparation and its parsed credentials; secrets are wiped after parsing.
 struct client_tls_config_storage final {
     explicit client_tls_config_storage(const client_tls_config& source_value);
+    explicit client_tls_config_storage(const http_client_tls_config& source_value);
 
     client_tls_config_storage(const client_tls_config_storage& source_value);
     client_tls_config_storage(client_tls_config_storage&&) noexcept = default;
@@ -203,6 +205,7 @@ struct client_tls_config_storage final {
     }
 
     client_tls_mode mode_;
+    bool insecure_skip_verify_{false};
     tls_version minimum_version_;
     bool ktls_{true};
     std::uint64_t max_outgoing_records_;

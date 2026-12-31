@@ -312,15 +312,19 @@ void response_body_buffer::append_in_flight(http_client_response_memory_domain& 
             target = static_cast<std::size_t>(*content_length);
         }
         const auto buffered_heap = buffered_.heap_bytes();
-        charge_.resize_to(domain, saturating_add(buffered_heap, target));
+        const auto peak_pending = saturating_add(pending_.heap_bytes(), target);
+        charge_.resize_to(domain, saturating_add(buffered_heap, peak_pending));
         try {
             pending_.reserve(target);
         } catch (...) {
             shrink_charge(domain);
             throw;
         }
-        if (pending_.heap_bytes() != target) {
-            charge_.resize_to(domain, saturating_add(buffered_heap, pending_.heap_bytes()));
+        const auto final_charge = saturating_add(buffered_heap, pending_.heap_bytes());
+        if (final_charge < charge_.bytes()) {
+            charge_.shrink_to(domain, final_charge);
+        } else if (final_charge > charge_.bytes()) {
+            charge_.resize_to(domain, final_charge);
         }
     }
     pending_.append(chunk);

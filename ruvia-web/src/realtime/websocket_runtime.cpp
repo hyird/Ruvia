@@ -847,7 +847,7 @@ task<void> websocket_runtime_core::detach_and_drain_writes() {
     require_current_worker();
     join_operations_.seal();
     close_operations_.seal();
-    if (facade_ && !facade_->owner_) {
+    if (facade_) {
         facade_->lane_.scope().seal();
     }
     periodic_check_.reset();
@@ -870,11 +870,9 @@ task<void> websocket_runtime_core::detach_and_drain_writes() {
     }
     co_await background_tasks_.join();
     co_await close_operations_.close_and_join();
-    if (facade_ && !facade_->owner_) {
+    if (facade_) {
         auto facade = std::exchange(facade_, nullptr);
         co_await facade->lane_.scope().close_and_join();
-    } else {
-        facade_.reset();
     }
 }
 

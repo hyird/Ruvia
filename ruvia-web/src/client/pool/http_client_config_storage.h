@@ -36,8 +36,11 @@ struct http_client_origin_spec final {
 // A nonempty set of compiled-in versions; HTTP/3 only over https.
 void validate_http_client_versions(const http_client_versions& versions, http_scheme scheme);
 
-[[nodiscard]] constexpr bool authenticated_https(http_scheme scheme, client_tls_mode mode) noexcept {
-    return scheme == http_scheme::https && mode == client_tls_mode::verify_identity;
+[[nodiscard]] constexpr bool authenticated_https(http_scheme scheme, http_client_tls_mode mode) noexcept {
+    return scheme == http_scheme::https && mode == http_client_tls_mode::verify_identity;
+}
+[[nodiscard]] constexpr bool authenticated_https(http_scheme scheme, const client_tls_config_storage& tls) noexcept {
+    return scheme == http_scheme::https && tls.mode_ == client_tls_mode::verify_identity && !tls.insecure_skip_verify_;
 }
 
 [[nodiscard]] http_client_origin_spec validate_http_client_config(const http_client_config& config);

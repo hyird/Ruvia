@@ -31,10 +31,10 @@ namespace ruvia {
 
 namespace {
 
-[[nodiscard]] http_error_view normalize_http_error_view(http_error_view error) noexcept {
+[[nodiscard]] http_error_view normalize_http_error_view(http_error_view error) {
     auto status = error.status();
     if (!status.is_error()) {
-        status = http_status::internal_server_error;
+        throw std::invalid_argument("HTTP error status must be 4xx or 5xx");
     }
     auto status_text = error.status_text();
     if (status_text.empty() || !is_valid_http_header_value(status_text)) {

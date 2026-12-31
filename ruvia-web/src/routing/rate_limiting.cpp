@@ -340,7 +340,7 @@ std::optional<rate_limit_decision> rate_limiter::admit(rate_limit_scope scope, c
     return decision;
 }
 
-std::optional<rate_limit_decision> check_route_rate_limit(context& context_value, const void* declaration, const rate_limit_rule& rule) noexcept {
+std::optional<rate_limit_decision> check_route_rate_limit(context& context_value, const void* declaration, const rate_limit_rule& rule, bool shared_scope) noexcept {
     auto* limiter = context_access::rate_limiter(context_value);
     if (limiter == nullptr) {
         return std::nullopt;
@@ -348,8 +348,11 @@ std::optional<rate_limit_decision> check_route_rate_limit(context& context_value
 
     // The client, not the hop -- same as the app-wide limiter. Behind a trusted
     // proxy, remote() is the proxy and every caller would share one key.
-    const auto route = context_access::route_rate_limit_scope(context_value);
-    const rate_limit_scope scope{.route_ = route == 0 ? fallback_route_scope : route, .rule_ = reinterpret_cast<std::uintptr_t>(declaration)};
+    const std::uintptr_t route = shared_scope ? 0 : [&context_value] {
+        const auto id = context_access::route_rate_limit_scope(context_value);
+        return id == 0 ? fallback_route_scope : id;
+    }();
+    const rate_limit_scope scope{.route_ = route, .rule_ = reinterpret_cast<std::uintptr_t>(declaration)};
     return limiter->admit(scope, context_value.connection().client().address(), rule, rate_limit_instant(context_access::rate_limit_arrival(context_value)));
 }
 
@@ -363,6 +366,9 @@ void set_unsigned_header(http_response& response, std::string_view name, std::ui
 }  // namespace
 
 rate_limit_rule make_rate_limit_rule(const rate_limit_options& options) {
+    if (!valid_rate_limit_scope_mode(options.scope_)) {
+        throw std::invalid_argument("rate limit scope mode is invalid");
+    }
     if (options.rps_ > 0 && options.max_requests_ > 0) {
         throw std::invalid_argument("rate_limit requires either rps_ or max_requests_, not both");
     }

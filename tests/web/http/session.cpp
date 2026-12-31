@@ -307,22 +307,18 @@ TEST(Ruvia, session_middleware_lifecycle_csrf_buffered_conflict_and_factory) {
         EXPECT_TRUE(r.status() == ruvia::http_status::conflict && r.body() == "session_conflict" && !r.header("Set-Cookie").has_value());
     }
 
-    // Store factory validation & single invocation.
+    // Store & resolver validation.
     EXPECT_THROW((void)ruvia::session_middleware(std::shared_ptr<ruvia::session_store>{}), std::invalid_argument);
-    EXPECT_THROW((void)ruvia::session_middleware(ruvia::session_store_factory{}), std::invalid_argument);
-    EXPECT_THROW((void)ruvia::session_middleware(ruvia::session_store_factory([] {
-        return std::shared_ptr<ruvia::session_store>{};
-    })),
-        std::invalid_argument);
+    EXPECT_THROW((void)ruvia::session_middleware(ruvia::session_store_resolver{}), std::invalid_argument);
     {
         auto s3 = std::make_shared<memory_session_store>();
         std::size_t calls = 0;
         ruvia::test_app a3;
-        a3.controllers<memory_session_controller>().use<ruvia::session_middleware>(ruvia::session_store_factory([s3, &calls]() -> std::shared_ptr<ruvia::session_store> {
+        a3.controllers<memory_session_controller>().use(ruvia::session_middleware(ruvia::session_store_resolver([s3, &calls](ruvia::context&) -> ruvia::session_store& {
             ++calls;
-            return s3;
+            return *s3;
         }),
-            ruvia::session_config{.cookie_name_ = "factory_sid"});
+            ruvia::session_config{.cookie_name_ = "factory_sid"}));
         const auto w = a3.dispatch(ruvia::test_request::post("/mem-session/write").body("from-factory", "text/plain"));
         const auto sid = set_cookie_val(w, "factory_sid");
         ASSERT_TRUE(w.status() == ruvia::http_status::ok && calls == 1U && sid);

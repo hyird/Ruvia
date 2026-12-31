@@ -89,8 +89,8 @@ TEST(Ruvia, http1_known_length_body_grows_to_its_declared_length_within_budget) 
     },
         {.server_ = {
              .connection_scan_interval_ = std::chrono::milliseconds(10),
-             .max_inbound_buffer_bytes_per_worker_ = 120000,
-             .max_inbound_buffer_bytes_per_connection_ = 120000,
+             .max_inbound_buffer_bytes_per_worker_ = 160000,
+             .max_inbound_buffer_bytes_per_connection_ = 160000,
          }});
     asio::ip::tcp::socket socket(io);
     socket.connect(server.endpoint());

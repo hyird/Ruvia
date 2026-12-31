@@ -593,9 +593,9 @@ TEST(Ruvia, http_client_tls_rejects_invalid_config_and_tcp_client_defers_credent
             EXPECT_THROW((void)ruvia::http_client(loop, cfg), std::invalid_argument);
         }
         for (const auto& tls : std::array{
-                 ruvia::client_tls_config{.ca_file_ = std::filesystem::path{}},
-                 ruvia::client_tls_config{.identity_ = ruvia::tls_identity_config{.certificate_chain_file_ = "client.pem"}},
-                 ruvia::client_tls_config{.identity_ = ruvia::tls_identity_config{.private_key_file_ = "client.key"}},
+                 ruvia::http_client_tls_config{.ca_file_ = std::filesystem::path{}},
+                 ruvia::http_client_tls_config{.identity_ = ruvia::tls_identity_config{.certificate_chain_file_ = "client.pem"}},
+                 ruvia::http_client_tls_config{.identity_ = ruvia::tls_identity_config{.private_key_file_ = "client.key"}},
              }) {
             EXPECT_THROW((void)ruvia::http_client(loop, {.base_url_ = "https://127.0.0.1:443", .tls_ = tls}), std::invalid_argument);
         }

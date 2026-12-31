@@ -11,12 +11,12 @@
 
 #include <asio/ssl/context.hpp>
 
+#include "host/config_validation.h"
 #include "redis/connection/redis_registry.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/client_lifecycle.h"
 #include "ruvia/client_tls.h"
 #include "ruvia/client_transport_config.h"
-#include "host/config_validation.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/worker_capability.h"
@@ -39,9 +39,6 @@ redis_config_storage::redis_config_storage(const redis_config& config) :
     protocol_version_(config.protocol_version_) {
     validate_client_origin_host(config.host_, "redis host must not be empty", "redis host is invalid");
     ensure_non_zero_port(port_.value(), "redis port must not be zero");
-    if (tls_.mode_ == client_tls_mode::insecure_skip_verify) {
-        throw std::invalid_argument("redis TLS requires server identity verification");
-    }
     ensure_positive_optional_durations("configured redis timeouts must be greater than zero", connect_timeout_, command_timeout_, acquire_timeout_);
     validate_client_tcp_config(tcp_);
     ensure_positive_optional_duration(subscription_ping_interval_, "redis subscription ping interval must be greater than zero");

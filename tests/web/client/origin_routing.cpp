@@ -561,7 +561,7 @@ TEST(Ruvia, http_client_unauthenticated_https_never_dials_alt_svc) {
         return candidates.back() == "127.0.0.1";
     }),
         .versions_ = {.http2_ = false, .http3_ = true},
-        .tls_ = {.mode_ = ruvia::client_tls_mode::insecure_skip_verify},
+        .tls_ = {.mode_ = ruvia::http_client_tls_mode::insecure_skip_verify},
     };
     run_client(att, {&peer}, cfg, [&peer](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
         auto first = unwrap_client(co_await client.executor().get("/learn").send());
@@ -589,7 +589,7 @@ TEST(Ruvia, http3_direct_dial_excludes_admission_timeout_from_quic_handshake) {
     ruvia::test::run_on_loop([&udp, &url](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
         for (const bool limit_connect : {false, true}) {
             asio::ip::udp::socket relay(io, {asio::ip::address_v4::loopback(), 0});
-            const ruvia::http_client_config config{.base_url_ = url, .dial_port_ = relay.local_endpoint().port(), .connect_timeout_ = std::nullopt, .request_timeout_ = 3s, .acquire_timeout_ = 50ms, .versions_ = {.http1_ = false, .http2_ = false, .http3_ = true}, .tls_ = {.mode_ = ruvia::client_tls_mode::insecure_skip_verify}};
+            const ruvia::http_client_config config{.base_url_ = url, .dial_port_ = relay.local_endpoint().port(), .connect_timeout_ = std::nullopt, .request_timeout_ = 3s, .acquire_timeout_ = 50ms, .versions_ = {.http1_ = false, .http2_ = false, .http3_ = true}, .tls_ = {.mode_ = ruvia::http_client_tls_mode::insecure_skip_verify}};
             ruvia::task_group tasks(worker);
             tasks.spawn(relay_delayed_quic(worker, relay, udp.endpoint()));
             std::exception_ptr failure;

@@ -451,7 +451,11 @@ bool worker_dispatcher::fail_work_item(const std::exception_ptr& failure, bool b
 }
 
 bool worker_dispatcher::is_current() const noexcept {
-    return g_current_worker == this;
+    if (g_current_worker != nullptr || !external_runner_.load(std::memory_order_acquire)) {
+        return g_current_worker == this;
+    }
+    const std::lock_guard lock(mutex_);
+    return attached_locked() && io_context_.get_executor().running_in_this_thread();
 }
 
 void worker_dispatcher::enable_external_runner(move_only_function<void(std::exception_ptr) noexcept> failure_handler) {

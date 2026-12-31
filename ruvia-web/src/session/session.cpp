@@ -613,13 +613,6 @@ const session_config& validate_cookie_config(const session_config& source_value)
     return source_value;
 }
 
-[[nodiscard]] std::shared_ptr<session_store> invoke_session_store_factory(const session_store_factory& factory) {
-    if (!factory) {
-        throw std::invalid_argument("session store factory must not be null");
-    }
-    return factory();
-}
-
 [[nodiscard]] task<void> run_session_coro(session_cookie_policy policy, session_store_resolver resolve_store, context& c, next& next_value) {
     detail::context_session_state state_value(policy, std::move(resolve_store));
     const detail::session_access::binding_guard binding(c, state_value);
@@ -738,15 +731,19 @@ task<void> detail::session_access::commit(context& context_value, context_sessio
             auto& store = state_value.store(context_value);
             std::optional<task<bool>> operation;
             if (loaded_id.empty()) {
-                auto new_id = !state_value.pending_id_.empty() ? std::move(state_value.pending_id_) : session_cookie_policy::generate_id();
-                const auto cookie = policy.format_cookie_value(new_id);
+                if (state_value.pending_id_.empty()) {
+                    state_value.pending_id_ = session_cookie_policy::generate_id();
+                }
+                const auto cookie = policy.format_cookie_value(state_value.pending_id_);
                 staged.set_cookie(set_cookie_plan(cookie_name, cookie, policy.cookie_attributes(scheme)));
-                operation.emplace(store.save(std::move(new_id), payload, policy.ttl(), store_options));
+                operation.emplace(store.save(std::string(state_value.pending_id_), payload, policy.ttl(), store_options));
             } else if (state_value.rotate_requested_) {
-                auto new_id = !state_value.pending_id_.empty() ? std::move(state_value.pending_id_) : session_cookie_policy::generate_id();
-                const auto cookie = policy.format_cookie_value(new_id);
+                if (state_value.pending_id_.empty()) {
+                    state_value.pending_id_ = session_cookie_policy::generate_id();
+                }
+                const auto cookie = policy.format_cookie_value(state_value.pending_id_);
                 staged.set_cookie(set_cookie_plan(cookie_name, cookie, policy.cookie_attributes(scheme)));
-                operation.emplace(store.rotate(std::string(loaded_id), std::move(new_id), payload, policy.ttl(), store_options));
+                operation.emplace(store.rotate(std::string(loaded_id), std::string(state_value.pending_id_), payload, policy.ttl(), store_options));
             } else {
                 const auto cookie = policy.format_cookie_value(loaded_id);
                 staged.set_cookie(set_cookie_plan(cookie_name, cookie, policy.cookie_attributes(scheme)));
@@ -794,11 +791,23 @@ session_middleware::session_middleware(std::shared_ptr<session_store> store, con
     }
 }
 
-session_middleware::session_middleware(const session_store_factory& store_factory, const session_config& config) :
-    session_middleware(invoke_session_store_factory(store_factory), config) {}
+session_middleware::session_middleware(session_store_resolver resolve_store, const session_config& config) :
+    cookie_policy_(config),
+    resolver_(resolve_store ? std::make_shared<const session_store_resolver>(std::move(resolve_store)) : nullptr) {
+    if (!resolver_) {
+        throw std::invalid_argument("session store resolver must not be null");
+    }
+}
 
 task<void> session_middleware::invoke(context& c, next& next_value) const {
-    return run_session(cookie_policy_, *store_, c, next_value);
+    if (store_) {
+        return run_session(cookie_policy_, *store_, c, next_value);
+    }
+    const auto resolver = resolver_;
+    return run_session(cookie_policy_, session_store_resolver([resolver](context& req) -> session_store& {
+        return (*resolver)(req);
+    }),
+        c, next_value);
 }
 
 }  // namespace ruvia

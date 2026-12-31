@@ -219,8 +219,9 @@ http2_sans_io_session_engine::http2_sans_io_session_engine(asio::any_io_executor
     socket_(socket),
     routes_(routes_value),
     session_(std::move(session_value)),
-    inbound_buffers_(*session_.options().inbound_budget_, session_.options().server_.max_inbound_buffer_bytes_per_connection_),
-    base_services_(session_.services().with_inbound_buffers(inbound_buffers_)),
+    fallback_inbound_buffers_(session_.services().connection_lifecycle_value() != nullptr && session_.services().connection_lifecycle_value()->inbound_buffers() != nullptr ? std::nullopt : std::optional<inbound_buffer_account>(std::in_place, *session_.options().inbound_budget_, session_.options().server_.max_inbound_buffer_bytes_per_connection_)),
+    inbound_buffers_(fallback_inbound_buffers_.has_value() ? &*fallback_inbound_buffers_ : session_.services().connection_lifecycle_value()->inbound_buffers()),
+    base_services_(session_.services().with_inbound_buffers(*inbound_buffers_)),
     remote_address_(session_.services().remote_address()),
     connection_(ruvia::http2_connection::server({.frame_observer_ = session_.options().http2_frame_ ? +[](void* target, const http2_frame_metadata& metadata) noexcept {
                                                      auto& self = *static_cast<http2_sans_io_session_engine*>(target);
@@ -738,7 +739,7 @@ task<void> http2_sans_io_session_engine::dispatch_one(http_stream_id stream_id) 
                 .signal_ = *stream_signal,
                 .connect_pending_ = initial.connect_pending_,
             },
-            *stream_runtime, *stream_signal, request, expectation_plan, request_start, initial.connect_pending_, admission_policy_, admission_services, interim_output, routes_, options, session_.scanner_entry(), inbound_buffers_, remote_address_);
+            *stream_runtime, *stream_signal, request, expectation_plan, request_start, initial.connect_pending_, admission_policy_, admission_services, interim_output, routes_, options, session_.scanner_entry(), *inbound_buffers_, remote_address_);
     } catch (...) {
         const auto failure = std::current_exception();
         if (!connection_.stream_aborted(stream_id)) {
@@ -803,7 +804,7 @@ void http2_sans_io_session_engine::reset_event_stream(http_stream_id stream_id, 
 
 http2_sans_io_stream_runtime* http2_sans_io_session_engine::resolve_stream_route(http_stream_request_head_event&& message_head) {
     const auto id = message_head.stream_id();
-    auto& runtime = *stream_runtimes_.try_emplace(id, id, &inbound_buffers_).first;
+    auto& runtime = *stream_runtimes_.try_emplace(id, id, inbound_buffers_).first;
     if (!runtime.hold_request_head(std::move(message_head))) {
         return nullptr;
     }

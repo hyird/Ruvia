@@ -55,10 +55,7 @@ enum class jwt_error_code : std::uint8_t {
     not_yet_valid,
     missing_claim,
     claim_mismatch,
-    invalid_key,
     unknown_key_id,
-    invalid_options,
-    crypto_failure,
 };
 
 class jwt_error final {
@@ -72,9 +69,6 @@ public:
 
     [[nodiscard]] constexpr jwt_error_code code() const noexcept {
         return code_;
-    }
-    [[nodiscard]] constexpr bool is_local_error() const noexcept {
-        return code_ == jwt_error_code::invalid_key || code_ == jwt_error_code::invalid_options || code_ == jwt_error_code::crypto_failure;
     }
     [[nodiscard]] std::string_view message() const& noexcept RUVIA_LIFETIMEBOUND {
         return message_;
@@ -439,11 +433,16 @@ private:
 
 namespace detail {
 [[nodiscard]] bool jwt_is_reserved_claim(std::string_view name) noexcept;
-[[nodiscard]] tl::expected<std::string, jwt_error> sign_jwt_with_custom_members(std::string_view custom_members, std::span<const std::string_view> custom_member_names, const jwt_sign_options& options);
+[[nodiscard]] std::string sign_jwt_with_custom_members(std::string_view custom_members, std::span<const std::string_view> custom_member_names, const jwt_sign_options& options);
 [[nodiscard]] tl::expected<std::pair<jwt_payload, std::string>, jwt_error> verify_jwt_with_raw_payload(const jwt_verify_options& options);
 }  // namespace detail
 
-[[nodiscard]] tl::expected<std::string, jwt_error> sign_jwt(const jwt_sign_options& options);
+// Signs a JWT. Throws std::invalid_argument on invalid keys/options or
+// std::runtime_error on an OpenSSL cryptographic failure.
+[[nodiscard]] std::string sign_jwt(const jwt_sign_options& options);
+// Verifies a JWT. Throws std::invalid_argument on invalid local keys/options
+// or std::runtime_error on an OpenSSL failure; returns jwt_error only for
+// remote token validation failures.
 [[nodiscard]] tl::expected<jwt_payload, jwt_error> verify_jwt(const jwt_verify_options& options);
 // Decodes and validates the three-part token structure, JOSE header (requiring
 // a non-empty "alg" string and rejecting duplicate keys / "crit" / "b64"), and

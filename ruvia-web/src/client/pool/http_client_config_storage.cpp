@@ -7,8 +7,8 @@
 #include <string>
 #include <string_view>
 
-#include "ruvia/borrowed_text.h"
 #include "host/config_validation.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/http_field_syntax.h"
 
@@ -100,8 +100,8 @@ http_client_origin_spec validate_http_client_config(const http_client_config& co
     if (config.http3_.max_datagram_bytes_ < 1200 || config.http3_.max_datagram_bytes_ > 65527 || config.http3_.max_concurrent_streams_ > (std::numeric_limits<std::uint32_t>::max)()) {
         throw std::invalid_argument("HTTP/3 transport limits exceed QUIC bounds");
     }
-    validate_client_tls_config(config.tls_);
-    if (scheme == http_scheme::https && config.tls_.mode_ == client_tls_mode::disabled) {
+    validate_http_client_tls_config(config.tls_);
+    if (scheme == http_scheme::https && config.tls_.mode_ == http_client_tls_mode::disabled) {
         throw std::invalid_argument("HTTPS client requires TLS; use the http scheme for plaintext");
     }
     if (config.received_cookies_ != http_client_received_cookie_policy::ignore && config.received_cookies_ != http_client_received_cookie_policy::retain_and_send) {

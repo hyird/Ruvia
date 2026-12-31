@@ -150,61 +150,69 @@ struct csrf_token_binding final {
     return token;
 }
 
-[[nodiscard]] bool verify_csrf_token_hmac(byte_view primary_key, byte_view previous_key, std::string_view token, std::chrono::seconds ttl, std::chrono::seconds max_clock_skew) {
+enum class csrf_verification_result : std::uint8_t {
+    invalid,
+    valid_primary,
+    valid_previous,
+};
+
+[[nodiscard]] csrf_verification_result verify_csrf_token_hmac(byte_view primary_key, byte_view previous_key, std::string_view token, std::chrono::seconds ttl, std::chrono::seconds max_clock_skew) {
     if (token.size() < 3 + 1 + 1 + csrf_nonce_hex_size + 1 + csrf_mac_b64url_size || !token.starts_with("1a.")) {
-        return false;
+        return csrf_verification_result::invalid;
     }
     const auto dot2 = token.find('.', 3);
     if (dot2 == std::string_view::npos) {
-        return false;
+        return csrf_verification_result::invalid;
     }
     const auto ts_text = token.substr(3, dot2 - 3);
     if (ts_text.empty() || ts_text.size() > max_decimal_size) {
-        return false;
+        return csrf_verification_result::invalid;
     }
     std::int64_t issued_seconds = 0;
     const auto [ts_ptr, ts_ec] = std::from_chars(ts_text.data(), ts_text.data() + ts_text.size(), issued_seconds, 10);
     if (ts_ec != std::errc{} || ts_ptr != ts_text.data() + ts_text.size() || issued_seconds < 0) {
-        return false;
+        return csrf_verification_result::invalid;
     }
     const auto dot3 = token.find('.', dot2 + 1);
     if (dot3 == std::string_view::npos) {
-        return false;
+        return csrf_verification_result::invalid;
     }
     const auto nonce_hex = token.substr(dot2 + 1, dot3 - dot2 - 1);
     if (nonce_hex.size() != csrf_nonce_hex_size) {
-        return false;
+        return csrf_verification_result::invalid;
     }
     for (const char ch : nonce_hex) {
         if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) {
-            return false;
+            return csrf_verification_result::invalid;
         }
     }
     const auto provided_mac = token.substr(dot3 + 1);
     if (provided_mac.size() != csrf_mac_b64url_size) {
-        return false;
+        return csrf_verification_result::invalid;
     }
 
     const auto raw_now_seconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     const auto now_seconds = raw_now_seconds < 0 ? std::int64_t{0} : raw_now_seconds;
     if (issued_seconds > now_seconds) {
         if (issued_seconds - now_seconds > max_clock_skew.count()) {
-            return false;
+            return csrf_verification_result::invalid;
         }
     } else if (now_seconds - issued_seconds > ttl.count()) {
-        return false;
+        return csrf_verification_result::invalid;
     }
 
     std::array<char, csrf_mac_b64url_size> expected_buf{};
     const auto expected_primary = compute_csrf_mac_b64url(primary_key, ts_text, nonce_hex, expected_buf);
     if (constant_time_bytes_equal(provided_mac, expected_primary)) {
-        return true;
+        return csrf_verification_result::valid_primary;
     }
     if (!previous_key.empty()) {
         const auto expected_prev = compute_csrf_mac_b64url(previous_key, ts_text, nonce_hex, expected_buf);
-        return constant_time_bytes_equal(provided_mac, expected_prev);
+        if (constant_time_bytes_equal(provided_mac, expected_prev)) {
+            return csrf_verification_result::valid_previous;
+        }
     }
-    return false;
+    return csrf_verification_result::invalid;
 }
 
 [[nodiscard]] task<void> reject_csrf(context& c, std::string_view code, std::string_view message) {
@@ -375,7 +383,7 @@ task<void> csrf_middleware::invoke(context& c, next& next_value) const {
 
         const auto header_value = c.request().unique_header(header_name_);
         const bool cookie_valid = cookie.status_ == unique_lookup_status::found &&
-            verify_csrf_token_hmac(primary_key, previous_key, cookie.value_, ttl_, max_clock_skew_);
+            verify_csrf_token_hmac(primary_key, previous_key, cookie.value_, ttl_, max_clock_skew_) != csrf_verification_result::invalid;
         if (!cookie_valid || header_value.status_ != unique_lookup_status::found || header_value.value_.empty() || !constant_time_bytes_equal(cookie.value_, header_value.value_)) {
             co_await reject_csrf(c, "csrf_token_mismatch", "CSRF token missing, expired, or invalid");
             co_return;
@@ -389,8 +397,10 @@ task<void> csrf_middleware::invoke(context& c, next& next_value) const {
 
     std::string minted_token;
     std::string_view active_token;
+    // Rotate tokens signed with previous_secret_ onto primary_key on safe
+    // requests so clients seamlessly migrate before previous_secret_ is retired.
     if (cookie.status_ == unique_lookup_status::found &&
-        verify_csrf_token_hmac(primary_key, previous_key, cookie.value_, ttl_, max_clock_skew_)) {
+        verify_csrf_token_hmac(primary_key, previous_key, cookie.value_, ttl_, max_clock_skew_) == csrf_verification_result::valid_primary) {
         active_token = cookie.value_;
     } else {
         minted_token = mint_csrf_token(primary_key);

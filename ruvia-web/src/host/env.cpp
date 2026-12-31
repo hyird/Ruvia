@@ -247,6 +247,9 @@ env env::load(const std::filesystem::path& path, dotenv_options options) {
 }
 
 env& env::load_process(dotenv_existing_variable_policy policy) & {
+    if (!state_) {
+        throw std::logic_error("cannot mutate moved-from env");
+    }
     detail::validate_existing_policy(policy);
     auto captured = detail::capture_process_variables();
     state_->variables_ = detail::env_access::build_merged_snapshot(state_->variables_, captured, policy);
@@ -255,6 +258,9 @@ env& env::load_process(dotenv_existing_variable_policy policy) & {
 }
 
 env& env::set(std::string_view name, std::string_view value, dotenv_existing_variable_policy policy) & {
+    if (!state_) {
+        throw std::logic_error("cannot mutate moved-from env");
+    }
     detail::validate_existing_policy(policy);
     if (name.empty() || name.find('=') != std::string_view::npos || name.find('\0') != std::string_view::npos || !::ruvia::is_valid_utf8(name)) {
         throw std::invalid_argument("env variable name is invalid");
@@ -360,6 +366,9 @@ env& env::load_dotenv(dotenv_options options) & {
 }
 
 env& env::load_dotenv(const std::filesystem::path& path, dotenv_options options) & {
+    if (!state_) {
+        throw std::logic_error("cannot mutate moved-from env");
+    }
     auto entries = detail::env_access::parse_dotenv(path, options);
     if (!entries.has_value()) {
         return *this;

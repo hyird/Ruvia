@@ -387,8 +387,8 @@ struct http_client_config final {
     http_client_advertisement_config advertisements_{};
     http_client_push_config push_{};
     http_client_http3_config http3_{};
-    // Used for https; client_tls_mode::disabled is rejected (select http instead).
-    client_tls_config tls_{};
+    // Used for https; http_client_tls_mode::disabled is rejected (select http instead).
+    http_client_tls_config tls_{};
     client_tcp_config tcp_{};
     http_client_received_cookie_policy received_cookies_{http_client_received_cookie_policy::ignore};
     http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
