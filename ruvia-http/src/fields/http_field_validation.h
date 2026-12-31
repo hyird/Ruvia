@@ -21,6 +21,11 @@ namespace ruvia::detail {
     return status == http_status::no_content || status == http_status::reset_content || status == http_status::partial_content;
 }
 
+[[nodiscard]] bool valid_generated_http_date(std::string_view value) noexcept;
+
+// RFC 10025 §4.1.1: the server grammar, not the user-agent parser.
+[[nodiscard]] bool valid_generated_set_cookie(std::string_view value) noexcept;
+
 // Per-field grammar checked before insertion. The owning block and the
 // unframed writer enforce singletons across the complete field section.
 [[nodiscard]] bool valid_response_field_value(const http_field_classification& field, std::string_view value, http_field_list_role role = http_field_list_role::sender) noexcept;
@@ -76,6 +81,9 @@ public:
     [[nodiscard]] bool accept(std::uint32_t bit, std::string_view value, http_field_list_role role = http_field_list_role::sender) noexcept;
     [[nodiscard]] bool has_etag() const noexcept {
         return (seen_ & response_header_etag) != 0;
+    }
+    [[nodiscard]] bool has_set_cookie() const noexcept {
+        return (seen_ & response_header_set_cookie) != 0;
     }
     [[nodiscard]] bool valid_range_units() const noexcept {
         return (seen_ & response_header_accept_ranges) == 0 || has_range_unit_;

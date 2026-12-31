@@ -191,8 +191,11 @@ int http2_engine::on_begin_frame(const nghttp2_frame_hd& header) {
     }
     switch (header.type) {
         case NGHTTP2_HEADERS:
-            if (role_ == http_connection_role::server && (header.stream_id & 1) != 0) {
-                highest_peer_stream_id_ = (std::max)(highest_peer_stream_id_, static_cast<std::uint32_t>(header.stream_id));
+            if ((header.stream_id & 1) != 0) {
+                // A response crossing a client reset still contradicts a lower
+                // GOAWAY, even if its field block is discarded (§§5.1, 8.7).
+                auto& highest = role_ == http_connection_role::server ? highest_peer_stream_id_ : highest_processed_request_id_;
+                highest = (std::max)(highest, static_cast<std::uint32_t>(header.stream_id));
             }
             break;
         case NGHTTP2_PUSH_PROMISE:

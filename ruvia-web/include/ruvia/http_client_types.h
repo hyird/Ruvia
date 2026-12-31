@@ -378,7 +378,7 @@ struct http_client_config final {
     // none. Must be a valid header field value.
     std::string user_agent_{"Ruvia"};
     // Client-stored like retained cookies: never sent with TRACE (RFC 9110
-    // §9.3.8) or with a tunnel to another authority (RFC 6265 §5.4). A later
+    // §9.3.8) or with a tunnel to another authority (RFC 10025 §5.8). A later
     // entry replaces an earlier one of the same name; max_cookies_ and
     // max_cookie_bytes_ bound the result. Explicit caller Cookie fields are
     // combined independently of the stored jar.

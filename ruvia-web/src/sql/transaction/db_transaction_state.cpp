@@ -21,6 +21,7 @@
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/server_observation.h"
+#include "ruvia/value_or_task.h"
 #include "sql/cache/db_query_cache.h"
 #include "sql/execution/db_pool.h"
 #include "sql/query/db_sql_dialect.h"
@@ -159,7 +160,7 @@ void apply_savepoint_transition(std::vector<std::string>& savepoints, std::strin
 
 // Destroy the connection owner before starting any remote invalidation.
 // Pending writes become durable only after a successful or ambiguous COMMIT.
-std::optional<task<void>> retire_transaction(auto& operation, request_io_metrics* io_metrics, std::exception_ptr failure, const char* context = "invalidating cache after failed transaction statement", bool include_pending = false) {
+value_or_task<void> retire_transaction(auto& operation, request_io_metrics* io_metrics, std::exception_ptr failure, const char* context = "invalidating cache after failed transaction statement", bool include_pending = false) {
     auto& lease = operation.lease();
     auto* cache = lease.cache_;
     auto committed = std::move(lease.committed_writes_);
@@ -183,7 +184,7 @@ std::optional<task<void>> retire_transaction(auto& operation, request_io_metrics
     return detail::settle_db_writes(cache, committed, io_metrics, std::move(failure), context);
 }
 
-std::optional<task<void>> settle_transaction_statement(auto& operation, const detail::db_transaction_statement& transaction, request_io_metrics* io_metrics, std::exception_ptr failure) {
+value_or_task<void> settle_transaction_statement(auto& operation, const detail::db_transaction_statement& transaction, request_io_metrics* io_metrics, std::exception_ptr failure) {
     if (failure && !transaction.retain_on_failure_) {
         return retire_transaction(operation, io_metrics, std::move(failure));
     }
@@ -191,7 +192,7 @@ std::optional<task<void>> settle_transaction_statement(auto& operation, const de
     if (failure) {
         std::rethrow_exception(failure);
     }
-    return std::nullopt;
+    return {};
 }
 
 detail::db_transaction_statement transaction_statement(auto& lease, bool track = true) {
@@ -268,9 +269,7 @@ task<detail::db_query_result<with_count>> detail::db_transaction_state::query_pl
     } catch (...) {
         failure = std::current_exception();
     }
-    if (auto cleanup = settle_transaction_statement(operation, transaction, backend.io_metrics_, std::move(failure))) {
-        co_await std::move(*cleanup);
-    }
+    co_await settle_transaction_statement(operation, transaction, backend.io_metrics_, std::move(failure));
     co_return std::move(*result);
 }
 
@@ -355,9 +354,7 @@ task<result_type> detail::db_transaction_state::statement_task(db_transaction_st
     } catch (...) {
         failure = std::current_exception();
     }
-    if (auto cleanup = settle_transaction_statement(operation, transaction, io_metrics, failure)) {
-        co_await std::move(*cleanup);
-    }
+    co_await settle_transaction_statement(operation, transaction, io_metrics, std::move(failure));
     if constexpr (!std::is_void_v<result_type>) {
         co_return std::move(*result);
     }
@@ -383,9 +380,7 @@ task<void> detail::db_transaction_state::finish_task(db_transaction_state& state
         failure = std::current_exception();
     }
     const bool include_pending = commit_lease && finish_started && (!failure || is_ambiguous_db_commit_failure(failure));
-    if (auto cleanup = retire_transaction(operation, io_metrics, std::move(failure), "invalidating cache after failed transaction finish", include_pending)) {
-        co_await std::move(*cleanup);
-    }
+    co_await retire_transaction(operation, io_metrics, std::move(failure), "invalidating cache after failed transaction finish", include_pending);
 }
 
 task<std::vector<db_pipeline_result>> db_pipeline::flush_transaction_task(std::weak_ptr<detail::db_transaction_state> transaction_state, std::vector<detail::db_pipeline_command> commands, operation_options options) {
@@ -416,10 +411,9 @@ task<std::vector<db_pipeline_result>> db_pipeline::flush_transaction_task(std::w
     } catch (...) {
         failure = std::current_exception();
     }
-    if (auto cleanup = settle_transaction_statement(operation, transaction, io_metrics, failure)) {
-        commands.clear();
-        co_await std::move(*cleanup);
-    }
+    auto cleanup = settle_transaction_statement(operation, transaction, io_metrics, std::move(failure));
+    commands.clear();
+    co_await cleanup;
     co_return results;
 }
 
@@ -446,13 +440,13 @@ void detail::db_transaction_state::cancel_idle_session() noexcept {
     }
 }
 
-std::optional<task<void>> detail::db_transaction_state::finish_session(std::exception_ptr failure) {
+value_or_task<void> detail::db_transaction_state::finish_session(std::exception_ptr failure) {
     if (operation_.finished()) {
         // A terminal statement already released the slot and settled writes.
         if (failure) {
             std::rethrow_exception(failure);
         }
-        return std::nullopt;
+        return {};
     }
     operation_guard_type operation(operation_);
     operation.start();
@@ -466,7 +460,7 @@ task<void> detail::db_transaction_state::recover_savepoint(std::string_view name
     co_await run_identifier_command("RELEASE SAVEPOINT ", name, {}, savepoint_op::release, statement_context::savepoint_recovery);
 }
 
-std::optional<task<void>> detail::db_transaction_state::retire_after_savepoint_failure(operation_guard_type& operation, std::exception_ptr failure) {
+value_or_task<void> detail::db_transaction_state::retire_after_savepoint_failure(operation_guard_type& operation, std::exception_ptr failure) {
     operation.start();
     return retire_transaction(operation, io_metrics_, std::move(failure));
 }

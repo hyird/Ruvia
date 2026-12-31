@@ -2175,7 +2175,7 @@ public:
 | --- | --- |
 | `http_find_unquoted_delimiter(value, start, delimiter)` | 返回 `start` 及其后第一个位于 RFC 9110 §5.6.4 quoted-string 之外的 `delimiter` 下标；没有时返回 `value.size()`（`start >= value.size()` 时同样返回 `value.size()`）。引号状态从 `value` 开头扫描；quoted-pair（如 `\"`）不结束字符串。这是唯一的引号感知分隔符扫描，下面所有遍历器均基于它。 |
 | `http_visit_comma_separated_quoted_field_items(value, visitor)` | 按逗号切分字段成员，引号内（含转义引号）的逗号视为数据。每个成员先裁剪 OWS 再以 `std::string_view` 传给 `visitor`；空成员也会报告（对分帧敏感的调用方可据此拒绝）。`visitor` 返回 `false` 时停止遍历。视图借用输入字段。 |
-| `http_visit_semicolon_parameters_quoted_field(value, visitor)` | 按分号切分参数，引号内分号视为数据；每段裁剪 OWS 后按第一个 `=` 拆分，名称与值再各自裁剪 OWS，以 `visitor(name, value)` 调用；无 `=` 的段被跳过。值保留引号。`visitor` 返回 `false` 时停止。不得用于 `Cookie`：RFC 6265 中 `"` 无特殊含义（Cookie 解析见 [`"ruvia/http_cookie.h"`](#api-http-cookie-h)）。视图借用输入。 |
+| `http_visit_semicolon_parameters_quoted_field(value, visitor)` | 按分号切分参数，引号内分号视为数据；每段裁剪 OWS 后按第一个 `=` 拆分，名称与值再各自裁剪 OWS，以 `visitor(name, value)` 调用；无 `=` 的段被跳过。值保留引号。`visitor` 返回 `false` 时停止。不得用于 `Cookie`：RFC 10025 中 `"` 不转义分号（Cookie 解析见 [`"ruvia/http_cookie.h"`](#api-http-cookie-h)）。视图借用输入。 |
 | `http_trim_quoted_field_value(text)` | 若两端恰为一对 DQUOTE 则去除，不反转义 quoted-pair；结果借用输入。 |
 | `http_all_parameters(value, predicate)` | 引号感知地遍历字段值首段之后的全部 `;` 分隔参数（每段裁剪 OWS）；全部满足 `predicate` 时返回 `true`。 |
 | `http_quoted_string_cursor` | 无分配的 quoted-string 读取器。输入须以开引号开始，否则构造即进入失败态。`next(out)` 每次校验并解码一个内容字节（qdtext 或 quoted-pair 的被转义字节，须为 HTAB、SP、VCHAR 或 obs-text），成功时写入 `out` 并返回 `true`；遇闭引号或畸形输入（缺闭引号、`\` 位于末尾、非法字节）返回 `false`。`closed()` 区分两种结束：`true` 表示正常遇到闭引号。`consumed()` 为已读取字节数（含两侧引号）。闭引号之后的字节永不读取。 |
@@ -3439,10 +3439,10 @@ static_assert(sizeof(http_response_header) <= 24);
 | 枚举成员 | 含义 |
 | --- | --- |
 | `http_response_header_mode::replace`（0） | 默认。替换同名字段：保留第一行位置写入新值，并折叠其余同名行。 |
-| `http_response_header_mode::append`（1） | 追加一行同名字段；`Allow`、`Accept-Ranges` 等列表字段可保留多行（RFC 9110 §5.2）。提交时 `ETag` 须为单个实体标签；本地生成的 `Allow`、`Vary` 和 `Accept-Ranges` 按发送方 token 列表校验。转发或从 `304` 刷新的列表按接收方规则忽略空成员，但 `Accept-Ranges` 合并后仍须至少有一个单位；生成 `none` 时不能有其他成员或同名行（§§5.6.1、14.3、18.7）。生成 `Allow`、`Vary`、`Trailer`、`Accept`、`Accept-Encoding`、`Cache-Control`、`Content-Language` 时空列表只能单独一行。追加会产生空成员的 `Content-Language` 或以 `append` 写入单值字段（如 `Content-Type`、`Content-Length`、`Age`、`Expires`、`Retry-After`）时抛 `std::invalid_argument`；`Set-Cookie` 的 `append` 按 cookie 身份替换或追加（见 `set_cookie`）。 |
-| `http_response_header_transfer::merge`（0） | 合并：单值字段仅在目的端缺失时复制；以追加方式加入的多行字段按出现次数补齐；`Set-Cookie` 按 cookie 身份替换或追加。 |
+| `http_response_header_mode::append`（1） | 追加一行同名字段；`Allow`、`Accept-Ranges` 等列表字段可保留多行（RFC 9110 §5.2）。提交时 `ETag` 须为单个实体标签；本地生成的 `Allow`、`Vary` 和 `Accept-Ranges` 按发送方 token 列表校验。转发或从 `304` 刷新的列表按接收方规则忽略空成员，但 `Accept-Ranges` 合并后仍须至少有一个单位；生成 `none` 时不能有其他成员或同名行（§§5.6.1、14.3、18.7）。生成 `Allow`、`Vary`、`Trailer`、`Accept`、`Accept-Encoding`、`Cache-Control`、`Content-Language` 时空列表只能单独一行。追加会产生空成员的 `Content-Language` 或以 `append` 写入单值字段（如 `Content-Type`、`Content-Length`、`Age`、`Expires`、`Retry-After`）时抛 `std::invalid_argument`；`Set-Cookie` 按区分大小写的 Cookie 名称替换或追加（见 `set_cookie`）。 |
+| `http_response_header_transfer::merge`（0） | 合并：单值字段仅在目的端缺失时复制；以追加方式加入的多行字段按出现次数补齐；`Set-Cookie` 按 Cookie 名称替换或追加，来自接收端的同名行按原顺序全部保留。 |
 | `http_response_header_transfer::assign`（1） | 赋值：源端 `Content-Type` 被跳过（保留目的端 `Content-Type`）；源端有 `Set-Cookie` 时先移除目的端全部 `Set-Cookie` 再写入源端的；其他单值字段覆盖目的端。 |
-| `http_response_header_transfer::apply`（2） | 应用：单值字段（含 `Content-Type`）覆盖目的端；`Set-Cookie` 按 cookie 身份替换或追加，不清除目的端其他 cookie。 |
+| `http_response_header_transfer::apply`（2） | 应用：单值字段（含 `Content-Type`）覆盖目的端；`Set-Cookie` 与 `merge` 相同，不清除目的端其他名称的 Cookie。 |
 | `http_content_type::text_plain_utf8`（0） | `text/plain; charset=UTF-8`。 |
 | `http_content_type::text_html_utf8`（1） | `text/html; charset=UTF-8`。 |
 | `http_content_type::application_json`（2） | `application/json`。 |
@@ -3452,6 +3452,8 @@ static_assert(sizeof(http_response_header) <= 24);
 HTTP/1、HTTP/2、HTTP/3 写出本地生成的 `Last-Modified` 时，如果它晚于显式或自动生成的 `Date`，线上使用该 `Date` 的值（RFC 9110 §8.8.2.1）。没有日期基准时保持原值。此处理不改动响应对象，也不改写转发或缓存刷新保留的 `Last-Modified`。
 
 提交新生成的 `Cache-Control` 时，`max-age`、`s-maxage`、`stale-if-error`、`stale-while-revalidate` 必须使用不加引号的十进制秒数；`no-store`、`immutable` 等不接受参数。响应 `private` 和 `no-cache` 可用字段名列表限定，如 `private="Set-Cookie, X-User"`。原样转发和 `304` 刷新保留收到的语法，应用替换后重新检查（RFC 9111 §5.2、RFC 5861 §§3–4、RFC 8246 §2）。
+
+本地生成的 `Set-Cookie` 按 [RFC 10025 §4.1.1](https://www.rfc-editor.org/rfc/rfc10025.html#section-4.1.1) 校验：名称须为非空 token，值须符合 `cookie-value`，属性名大小写不敏感且不得重复。原始字段也不能写 `Max-Age=0`；删除请使用过去的 `Expires` 或 `cookie_options.max_age_ = 0s`。同一响应中按区分大小写的完整 Cookie 名称替换；临时响应和 WebSocket 握手的借用字段无法替换，因此拒绝重名。代理转发、`304` 刷新保留收到的各行及其顺序，不做逗号合并。
 
 新生成的 `Location` 和 `Content-Location` 在写入字段时校验 URI 引用：只有 `Location` 允许片段，但 `ws` / `wss` URI 连空片段 `#` 也不允许。HTTP(S)、WS(S) 和 `//` 引用不得带用户信息或空主机（RFC 9110 §§4.2、8.7、10.2.2，[RFC 6455 §3](https://www.rfc-editor.org/rfc/rfc6455.html#section-3)）。两者和 `Capsule-Protocol` 均不允许 `append`。`Capsule-Protocol` 写入时检查布尔项，提交时检查响应状态。
 
@@ -3524,7 +3526,7 @@ public:
 | `content_type(type)` | 以库常量替换 `Content-Type`。 |
 | `remove_header(key)` | `noexcept` 删除所有同名行；字段名非法、超长或不存在时均静默无操作。匹配键的存储保留到描述符表截短与索引重建完成之后。 |
 | `clear()` | 清空全部字段行与已知字段位掩码，不释放已分配描述符容量。 |
-| `set_cookie(plan)` | 追加一行 `Set-Cookie`；已有同名、同 `Domain`/`Path` 作用域且 `Partitioned` 状态相同的 cookie 时替换之。省略或非绝对 `Path` 共用默认路径键，不与显式绝对路径合并（RFC 6265 §5.2.4）。 |
+| `set_cookie(plan)` | 追加 `Set-Cookie`；若已有同名 Cookie，在首个位置替换并删除其余同名行。比较包含前缀的完整线路名称，区分大小写，与 `Domain`、`Path`、`Partitioned` 无关（RFC 10025 §4.1.1）。 |
 | `allow_methods(mask, extension_methods = {})` | 写出 `Allow`，规则见 [6.1.1](#api-http-response-h)；扩展方法非 token 时抛 `std::invalid_argument`。 |
 | `content_range(range)` | 按 `http_content_range_spec{.offset_, .length_, .total_}` 写出 `Content-Range: bytes offset-(offset+length-1)/total`。`length_ == 0` 或范围超出 `total_` 时抛 `std::logic_error`。 |
 | `content_range_unsatisfied(total)` | 写出 `416` 用的 `Content-Range: bytes */total`。 |
@@ -6314,7 +6316,7 @@ public:
 ### 9.4 `"ruvia/http_cookie.h"`
 <a id="api-http-cookie-h"></a>
 
-Cookie 协议规则（RFC 6265，部分策略参考 [6265bis 草案](https://datatracker.ietf.org/doc/draft-ietf-httpbis-rfc6265bis/)）：属性枚举与常量、`Cookie` 请求对写出、Cookie 值与名称前缀校验、`Cookie` 字段遍历、服务端 `Set-Cookie` 写出计划 `set_cookie_plan`，以及面向出站客户端的 `Set-Cookie` 借用解析 `parse_set_cookie()`。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/http_field_syntax.h"`](#api-http-field-syntax-h)（`http_trim_ows`）与 [`"ruvia/http_header.h"`](#api-http-header-h)（`http_header_view`）。Web 层如何在响应上设置或删除 Cookie 见 [ruvia-web](ruvia-web.md)。源码：[`ruvia-http/include/ruvia/http_cookie.h`](../ruvia-http/include/ruvia/http_cookie.h)
+Cookie 协议规则（[RFC 10025](https://www.rfc-editor.org/rfc/rfc10025.html)）：属性枚举与常量、`Cookie` 请求对写出、Cookie 值与名称前缀校验、`Cookie` 字段遍历、服务端 `Set-Cookie` 写出计划 `set_cookie_plan`，以及面向出站客户端的 `Set-Cookie` 借用解析 `parse_set_cookie()`。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/http_field_syntax.h"`](#api-http-field-syntax-h)（`http_trim_ows`）与 [`"ruvia/http_header.h"`](#api-http-header-h)（`http_header_view`）。Web 层如何在响应上设置或删除 Cookie 见 [ruvia-web](ruvia-web.md)。源码：[`ruvia-http/include/ruvia/http_cookie.h`](../ruvia-http/include/ruvia/http_cookie.h)
 
 #### 9.4.1 枚举与常量
 
@@ -6349,6 +6351,7 @@ enum class http_set_cookie_attribute : std::uint8_t {
     secure = 1U << 0,
     partitioned = 1U << 1,
     http_only = 1U << 2,
+    path = 1U << 3,
 };
 ```
 
@@ -6364,9 +6367,10 @@ enum class http_set_cookie_attribute : std::uint8_t {
 | `http_set_cookie_attribute::secure` | `1U << 0`：解析到 `Secure` |
 | `http_set_cookie_attribute::partitioned` | `1U << 1`：解析到 `Partitioned` |
 | `http_set_cookie_attribute::http_only` | `1U << 2`：解析到 `HttpOnly` |
+| `http_set_cookie_attribute::path` | `1U << 3`：解析到 `Path`，包括显式选用默认路径的情形 |
 
-- `cookie_deletion_expires`：删除 Cookie 用的 `Expires` 值（`Thu, 01 Jan 1970 00:00:00 GMT`，即 `system_clock` 纪元）。RFC 6265 §4.1.1 要求 `max-age-av` 首位非零，因此删除采用过去的 `Expires`（§3.1）而非 `Max-Age=0`。
-- `max_cookie_age_seconds`：接收侧（`parse_set_cookie()` 与 [`http_cookie_jar`](#api-http-cookie-jar-h)）采用 6265bis 草案 §5.5 建议的 400 天寿命上限；`Set-Cookie` 写出方不强制。
+- `cookie_deletion_expires`：删除 Cookie 用的 `Expires` 值（`Thu, 01 Jan 1970 00:00:00 GMT`，即 `system_clock` 纪元）。RFC 10025 §4.1.1 要求 `max-age-av` 首位非零，因此删除采用过去的 `Expires` 而非 `Max-Age=0`。
+- `max_cookie_age_seconds`：接收侧（`parse_set_cookie()` 与 [`http_cookie_jar`](#api-http-cookie-jar-h)）采用 RFC 10025 §5.5 建议的 400 天寿命上限；`Set-Cookie` 写出方不强制。
 
 #### 9.4.2 `Cookie` 请求对
 
@@ -6381,9 +6385,9 @@ void append_cookie_request_pair(string& header_value, std::string_view name, std
 
 | 函数 | 语义 |
 | --- | --- |
-| `cookie_request_pair_size(name, value)` | `name.size() + 1 + value.size()`：一个 `name=value` 对的字节数。`=` 总会写出（包括空名），使形似 cookie-pair 的无名值仍位于 `=` 之后；多个对由调用方以 `"; "` 连接（RFC 6265 §4.2.1） |
-| `write_cookie_request_pair(out, name, value)` | 在 `out` 开头受界写入恰好 `cookie_request_pair_size()` 字节并返回该写入切片（借用 `out`）。`out.size() < cookie_request_pair_size(name, value)` 时在写入前抛 `std::invalid_argument`。不校验内容。只有与写入区重叠的输入需要快照：重叠部分合计不超过 256 字节时使用栈缓冲，否则堆分配；未重叠输入不占临时内存，名称与值同时重叠时共享一份快照。分配失败抛出 `std::bad_alloc` 且输出未被修改 |
-| `append_cookie_request_pair(header_value, name, value)` | 向字符串类容器追加一个对，非空时先追加 `"; "` 分隔符。`name` / `value` 可以借用 `header_value` 自身（包括其结尾 NUL）。长度不可表示时抛出 `std::length_error`；任何失败都恢复原内容（容量可能已增长）。扩容可能重新分配，使先前取得的 `header_value` 视图失效，重试时须重新获取 |
+| `cookie_request_pair_size(name, value)` | 名称非空时写出 `name=value`，空名时只写 `value`，不加 `=`。返回写出的字节数（RFC 10025 §5.8.3） |
+| `write_cookie_request_pair(out, name, value)` | 在 `out` 开头受界写入恰好 `cookie_request_pair_size()` 字节并返回该写入切片（借用 `out`）。缓冲区过小时在写入前抛 `std::invalid_argument`。不校验内容。允许输入与输出重叠；仅当两个输入会相互覆盖时暂存较短者，分配失败抛 `std::bad_alloc` 且输出未被修改 |
+| `append_cookie_request_pair(header_value, name, value)` | 向字符串类容器追加一个对，已有内容时先追加 `"; "` 分隔符。名称和值均为空时不追加。`name` / `value` 可以借用 `header_value` 自身（包括其结尾 NUL）。长度不可表示时抛出 `std::length_error`；任何失败都恢复原内容（容量可能已增长）。扩容可能重新分配，使先前取得的 `header_value` 视图失效，重试时须重新获取 |
 
 #### 9.4.3 校验、前缀与 `Cookie` 字段遍历
 
@@ -6399,9 +6403,9 @@ inline void http_visit_cookie_pairs(std::string_view value, visitor_type&& visit
 
 | 函数 | 语义 |
 | --- | --- |
-| `is_valid_cookie_value` | RFC 6265 §4.1.1 `cookie-value`：`*cookie-octet`，或一对 DQUOTE 包围的 `*cookie-octet`（引号属于值本身）。`cookie-octet` 排除控制字符、SP、`"`、`,`、`;`、`\` 与 `0x7F` 及以上字节；空值合法 |
-| `cookie_name_prefix(name)` | 线路名称以 `__Host-` 或 `__Secure-` 开头时（按 6265bis 草案 §5.4 的用户代理规则，ASCII 大小写不敏感）返回对应前缀，否则 `std::nullopt` |
-| `cookie_prefix_requirements_met(prefix, secure, path, domain)` | 6265bis 草案 §4.1.3：`secure` 前缀要求 `secure`；`host` 前缀还要求 `path == "/"` 且 `domain` 为空。`path` 为 `Path` 属性值，缺失时传空 |
+| `is_valid_cookie_value` | RFC 10025 §4.1.1 `cookie-value`：`*cookie-octet`，或一对 DQUOTE 包围的 `*cookie-octet`（引号属于值本身）。`cookie-octet` 排除控制字符、SP、`"`、`,`、`;`、`\` 与 `0x7F` 及以上字节；空值合法 |
+| `cookie_name_prefix(name)` | 线路名称以 `__Host-` 或 `__Secure-` 开头时（按 RFC 10025 §5.4 的用户代理规则，ASCII 大小写不敏感）返回对应前缀，否则 `std::nullopt` |
+| `cookie_prefix_requirements_met(prefix, secure, path, domain)` | RFC 10025 §4.1.3：`secure` 前缀要求 `secure`；`host` 前缀还要求 `path == "/"` 且 `domain` 为空。`path` 为 `Path` 属性值，缺失时传空 |
 | `http_cookie_prefix_text(prefix)` | 返回静态字面量 `"__Secure-"` 或 `"__Host-"`；未定义枚举值返回空 |
 | `http_visit_cookie_pairs(value, visitor)` | 单遍识别 `;` 分段和段内第一个 `=`；引号无特殊含义，不含 `=` 的段跳过。名称与值去除首尾 OWS；`visitor(name, value)` 返回 `false` 时停止。视图借用 `value` |
 
@@ -6428,7 +6432,7 @@ struct cookie_options final {
 | `domain_` | 空 | `Domain` 属性；为空时不写出（host-only） |
 | `same_site_` | 空 | `SameSite` 属性 |
 | `priority_` | 空 | `Priority` 属性 |
-| `expires_` | 空 | `Expires`：按 UTC 向下取整到秒，年份须不早于 1601；寿命上限属于用户代理 |
+| `expires_` | 空 | `Expires`：按 UTC 向下取整到秒，写出 IMF-fixdate（年份 1900–9999）；寿命上限属于用户代理 |
 | `max_age_` | 空 | `Max-Age`：正值照写；`0` 表示立即过期，写为 `Expires=cookie_deletion_expires`（替代 `expires_`）且不写 `Max-Age`；负值在转为无符号计数前被拒绝 |
 | `prefix_` | 空 | 类型化名称前缀，写在名称之前 |
 | `http_only_` / `secure_` / `partitioned_` | `omit` | `HttpOnly` / `Secure` / `Partitioned` 布尔属性 |
@@ -6455,9 +6459,9 @@ public:
 构造函数先计算完整线路长度（防止超长视图进入语法扫描或使后续写入长度回绕；`std::size_t` 无法表示时抛出 `std::length_error`），再校验，失败抛出 `std::invalid_argument`：
 
 - 名称不是 token，或值不满足 `is_valid_cookie_value()`；
-- 前缀 + 名称 + 值超过 4096 字节（采用 6265bis 草案 §5.6 的接收上限）；
+- 前缀 + 名称 + 值超过 4096 字节（采用 RFC 10025 §5.6 的接收上限）；
 - `path_` 含 `%x20-7E` 以外字节或 `;`、超过 1024 字节、或带首尾空白；`domain_` 非空且不是 LDH 域名（每标签不超过 63 字节、总长不超过 253）；
-- `expires_`（或 `max_age_ == 0` 产生的删除日期）早于 1601 年或无法表示为 HTTP-date；`max_age_` 为负；
+- `expires_`（或 `max_age_ == 0` 产生的删除日期）无法表示为 IMF-fixdate（RFC 9110 §5.6.7、RFC 5322 §3.3）；`max_age_` 为负；
 - 枚举字段为未定义值；
 - `SameSite=None` 或 `Partitioned` 未同时 `Secure`；
 - 名称前缀约束未满足：类型化 `prefix_` 优先；未设置时对字面名称按大小写不敏感检测 `__Host-` / `__Secure-`，使写出的每个 Cookie 都能被用户代理实际存储。
@@ -6508,18 +6512,18 @@ template </* 临时拥有型 char 连续容器右值 */ typename value_type>
 std::optional<http_set_cookie_view> parse_set_cookie(value_type&&) = delete;
 ```
 
-面向出站客户端运行时、按 RFC 6265 §5.2 用户代理算法得到的借用型、零分配 `Set-Cookie` 视图。只能由 `parse_set_cookie()` 产生；所有视图借用传入的字段值，因此拒绝任何元素为 `char` 的右值临时拥有型连续容器（含 `std::string`、`std::vector<char>`、`std::array<char, N>`）的重载为 `= delete`。
+面向出站客户端运行时、按 [RFC 10025 §5.6](https://www.rfc-editor.org/rfc/rfc10025.html#section-5.6) 用户代理算法得到的借用型、零分配 `Set-Cookie` 视图。只能由 `parse_set_cookie()` 产生；所有视图借用传入的字段值，因此拒绝任何元素为 `char` 的右值临时拥有型连续容器（含 `std::string`、`std::vector<char>`、`std::array<char, N>`）的重载为 `= delete`。
 
 分段时同一遍识别 `;`、段内首个 `=` 并校验控制字节；后续 `=` 保留在值内。
 
-`parse_set_cookie(value)` 返回 `std::nullopt` 的情形：首个 `;` 之前的 cookie-pair 不含 `=`、名称为空、名称加值超过 4096 字节、或名称、值、任一属性名或属性值含 HTAB 以外的控制字节（`0x00-0x08`、`0x0A-0x1F`、`0x7F`）。名称与值去除首尾 OWS。属性名大小写不敏感。`Expires`、`Max-Age`、`Domain`、`Path`、`Secure` 和 `HttpOnly` 按 RFC 6265 §5.2 分别解析，不因属性值超过 1024 字节而忽略。未知属性及值超过 1024 字节的扩展属性被忽略。
+首段没有 `=` 时，名称为空，整段作为值；`=value` 也表示无名 Cookie。名称和值去除首尾 SP / HTAB 后都为空、合计超过 4096 字节，或字段任意位置含 HTAB 以外的控制字节（`0x00-0x08`、`0x0A-0x1F`、`0x7F`）时，`parse_set_cookie(value)` 返回 `std::nullopt`。属性名大小写不敏感。任何属性的值去除首尾空白后超过 1024 字节时，只忽略该属性，先前有效值及后续属性不受影响。
 
 | 成员 | 语义 |
 | --- | --- |
 | `name()` / `value()` | cookie-pair 的名称与值 |
-| `path()` | 最后一个 `Path` 的值；若最后一个值为空或不以 `/` 开头则为空，表示由调用方使用 default-path（RFC 6265 §5.2.4） |
-| `domain()` | 最后一个非空 `Domain` 值，去掉一个前导 `.`，因此可能为空（host-only，例如 `Domain=.`）；空 `Domain` 被忽略。除调用方的域匹配外不做进一步校验 |
-| `expires()` | 最后一个可解析的 `Expires`，按 RFC 6265 §5.1.1 cookie-date 算法（含其允许的后缀，及勘误 4148），两位年份映射 70–99 → 19xx、0–69 → 20xx，早于 1601 年无效；无效值被忽略。超出系统时钟表示范围的合法日期钳制到对应的最早或最晚时刻（§5.2.1）。该算法不放宽另行定义的 HTTP-date 语法 |
+| `path()` | 最后一个未忽略的 `Path` 值；缺失、空值或不以 `/` 开头时返回空，表示由调用方使用 default-path。可用 `has(http_set_cookie_attribute::path)` 区分缺失和显式回退（RFC 10025 §5.6.4） |
+| `domain()` | 最后一个未忽略的 `Domain` 值，去掉一个前导 `.`，保留原始大小写供借用。空 `Domain` 或 `Domain=.` 均覆盖此前的域并选择 host-only |
+| `expires()` | 最后一个可解析的 `Expires`，按 RFC 10025 §5.1.1 cookie-date 算法（含其允许的后缀），两位年份映射 70–99 → 19xx、0–69 → 20xx，早于 1601 年无效；无效值被忽略。超出系统时钟表示范围的合法日期钳制到对应的最早或最晚时刻（§5.6.1）。该算法不放宽发送端 IMF-fixdate 语法 |
 | `max_age_seconds()` | 最后一个有效的 `Max-Age`：十进制校验与转换单遍完成，非法值（空、非数字、`+` 号等）不覆盖此前有效值；正值封顶为 `max_cookie_age_seconds`，仅对完整数字应用饱和（正溢出为上限，负溢出为 `INT64_MIN`）；可能为零或负数，由存储方判定为立即过期 |
 | `has(attribute)` | 单一位掩码查询，非单一位返回 `false` |
 | `secure()` / `http_only()` / `partitioned()` | 分别等价于 `has(http_set_cookie_attribute::secure / http_only / partitioned)` |
@@ -6531,7 +6535,7 @@ std::optional<http_set_cookie_view> parse_set_cookie(value_type&&) = delete;
 ### 9.5 `"ruvia/http_cookie_jar.h"`
 <a id="api-http-cookie-jar-h"></a>
 
-固定源站的 Sans-I/O RFC 6265 客户端 Cookie 容器：吸收响应 `Set-Cookie`、按请求目标生成出站 `Cookie` 首部，执行域、路径、`Secure`、`SameSite=None`、`Partitioned` 与 `__Secure-` / `__Host-` 前缀校验，`Max-Age` / `Expires` 400 天封顶、过期淘汰与数量/字节预算。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_header_views.h"`](#api-http-header-views-h) 与 [`"ruvia/http_message.h"`](#api-http-message-h)（`http_scheme`）；以源站构造需要 [`"ruvia/http_authority.h"`](#api-http-authority-h) 的 `http_origin_view`；解析规则来自 [`"ruvia/http_cookie.h"`](#api-http-cookie-h)。源码：[`ruvia-http/include/ruvia/http_cookie_jar.h`](../ruvia-http/include/ruvia/http_cookie_jar.h)
+固定源站的 Sans-I/O RFC 10025 客户端 Cookie 容器：吸收响应 `Set-Cookie`、按请求目标生成出站 `Cookie` 首部，执行域、路径、`Secure`、`SameSite=None`、`Partitioned` 与 `__Secure-` / `__Host-` 前缀校验，`Max-Age` / `Expires` 400 天封顶、过期淘汰与数量/字节预算。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_header_views.h"`](#api-http-header-views-h) 与 [`"ruvia/http_message.h"`](#api-http-message-h)（`http_scheme`）；以源站构造需要 [`"ruvia/http_authority.h"`](#api-http-authority-h) 的 `http_origin_view`；解析规则来自 [`"ruvia/http_cookie.h"`](#api-http-cookie-h)。源码：[`ruvia-http/include/ruvia/http_cookie_jar.h`](../ruvia-http/include/ruvia/http_cookie_jar.h)
 
 #### 9.5.1 `struct http_cookie_jar_options`
 
@@ -6594,7 +6598,7 @@ public:
 };
 ```
 
-容器对视图参数复制存储，对右值 `std::string&&`（构造函数的 `host` 与 `set_cookie` 的 `name` / `value`）零复制接管；可拷贝、可移动，内部无同步，同一实例的并发调用需由调用方串行化。时间参数 `now` 由调用方显式传入（保持纯 Sans-I/O 无隐式系统时钟调用）。`request_target` 可为 origin-form 或 `http(s)` absolute-form。固定源站的 jar 只对方案和主机均匹配的绝对 URI 收发 Cookie；不匹配时拒绝写入，也不发送配置或接收的 Cookie。方案匹配是本容器的限制，Cookie 不按端口隔离（RFC 6265 §§5.3–5.4、8.5）。
+容器对视图参数复制存储，对右值 `std::string&&`（构造函数的 `host` 与 `set_cookie` 的 `name` / `value`）零复制接管；可拷贝、可移动，内部无同步，同一实例的并发调用需由调用方串行化。时间参数 `now` 由调用方显式传入（保持纯 Sans-I/O 无隐式系统时钟调用）。`request_target` 可为 origin-form 或 `http(s)` absolute-form。固定源站的 jar 只对方案和主机均匹配的绝对 URI 收发 Cookie；不匹配时拒绝写入，也不发送配置或接收的 Cookie。方案匹配是本容器的限制，Cookie 不按端口隔离（RFC 10025 §§5.7–5.8、8.5）。
 
 | 成员 | 语义 |
 | --- | --- |
@@ -6602,25 +6606,25 @@ public:
 | `set_cookie(name, value)` | 追加或同名覆盖一个应用配置的 Cookie：固定路径 `"/"`、空域（host-only）、非 `Secure`、永不过期。校验条件为 `is_valid_http_header_name(name) && is_valid_cookie_value(value)`（不受 `parse_set_cookie` 单条 4096 字节上限约束），每条计入 `max_cookie_bytes_` 的精确存储字节数为 **`name.size() + value.size() + 1`**（含固定 `path_ = "/"`，覆盖已有同名配置项时先扣减旧条目的字节与计数）；名称/值非法，或仅配置 Cookie 自身即超出 `max_cookies_`（默认 256）/ `max_cookie_bytes_`（默认 32768）时抛出 `std::invalid_argument` 且容器保持原状（对比 `apply_set_cookie` 超限时返回 `false` 不修改容器）；若配置项与已有接收项合计超出配额，则优先淘汰最久未访问的接收 Cookie 直至满足预算。配置 Cookie 不会被接收的同名 Cookie 替换，且总会发送（与 `include_received` 无关） |
 | `apply_set_cookie(target, value, now)` | 吸收一个 `Set-Cookie` 值。先淘汰已过期条目；再以 `parse_set_cookie()` 解析；以下情形拒绝并返回 `false`：解析失败、非 `https` 源站收到 `Secure`、`Domain` 与主机不域匹配、`SameSite=None` 或 `Partitioned` 缺少 `Secure`、名称前缀约束不满足、新增或替换后超出容量。返回 `true` 表示已存储、已替换或已按删除处理 |
 | `apply_response_cookies(target, headers, now)` | 对首部块中每个 `Set-Cookie` 行（大小写不敏感）执行与 `apply_set_cookie` 相同的处理，被拒绝的行静默忽略；即使没有 `Set-Cookie` 也清除已过期的 Cookie |
-| `format_cookie_header(target, include_received, now)` | 生成出站 `Cookie` 字段值（以 `"; "` 连接，经 `append_cookie_request_pair()` 写出）；没有匹配时返回空字符串 |
+| `format_cookie_header(target, include_received, now)` | 生成出站 `Cookie` 字段值（以 `"; "` 连接，无名项仅写值）；没有匹配时返回空字符串 |
 | `visit_matching_cookies(target, include_received, now, fn)` | 淘汰到期条目，按发送顺序为每个匹配项同步调用一次 `fn(std::string_view name, std::string_view value)`，不留存回调。配置项始终参与匹配，接收项仅在 `include_received` 为真时参与；均要求 `cookie_path_matches(request_path_only(target), path)`。参与发送的接收项将最后访问时间更新为 `now`。回调期间不得修改容器；视图借用容器存储，在下一次修改前有效，可作为下一次调用的输入 |
 | `size()` / `empty()` | 条目数（含配置 Cookie） |
 | `storage_bytes()` | 全部条目名称、值、路径、域字节数之和 |
 | `clear()` | 删除全部条目（含配置 Cookie） |
-| `cookie_domain_matches(host, domain)` | `domain` 为空、或与 `host` 大小写不敏感相等时为真。IPv6 可带方括号，不同拼写按地址精确比较。仅 DNS 主机名（字母、数字、连字符标签）可在标签边界匹配后缀，尾点须双方一致。IP 字面量和其他 URI reg-name 不匹配后缀（RFC 6265 §5.1.3）。不内置公共后缀列表 |
-| `cookie_path_matches(request_path, cookie_path)` | RFC 6265 §5.1.4：Cookie 路径为空或 `/` 时匹配任何以 `/` 开头的路径；否则要求请求路径以 Cookie 路径开头，且二者相等、Cookie 路径以 `/` 结尾、或请求路径在该前缀之后紧接 `/` |
+| `cookie_domain_matches(host, domain)` | `domain` 为空、或与 `host` 大小写不敏感相等时为真。IPv6 可带方括号，不同拼写按地址精确比较。仅 DNS 主机名（字母、数字、连字符标签）可在标签边界匹配后缀，尾点须双方一致。IP 字面量和其他 URI reg-name 不匹配后缀（RFC 10025 §5.1.3）。不内置公共后缀列表 |
+| `cookie_path_matches(request_path, cookie_path)` | RFC 10025 §5.1.4：Cookie 路径为空或 `/` 时匹配任何以 `/` 开头的路径；否则要求请求路径以 Cookie 路径开头，且二者相等、Cookie 路径以 `/` 结尾、或请求路径在该前缀之后紧接 `/` |
 | `request_path_only(target)` | 由绝对 URI 提取路径；普通路径截去第一个 `?` 或 `#` 及之后的部分；视图借用 `target` 或静态字面量 |
-| `default_cookie_path(target)` | RFC 6265 §5.1.4 default-path：路径为空、不以 `/` 开头或只有一个 `/` 时为 `"/"`，否则为最后一个 `/` 之前的部分（不含该 `/`）；视图借用 `target` 或静态字面量 |
+| `default_cookie_path(target)` | RFC 10025 §5.1.4 default-path：路径为空、不以 `/` 开头或只有一个 `/` 时为 `"/"`，否则为最后一个 `/` 之前的部分（不含该 `/`）；视图借用 `target` 或静态字面量 |
 
 `request_path_only()` 与 `default_cookie_path()` 在编译期拒绝临时拥有型字符串和字符初始化列表。
 
 接收 Cookie 的存储规则：
 
-- 路径取 `Set-Cookie` 的 `Path`，缺失或无效时取 `default_cookie_path(target)`。
+- 路径取 `Set-Cookie` 的 `Path`，缺失或无效时取 `default_cookie_path(target)`。`__Host-` 要求 `Secure`、host-only、出现 `Path` 且最终路径是 `/`。无名 Cookie 的值以 `__Host-` 或 `__Secure-` 开头时拒收。前缀均按 ASCII 大小写不敏感比较。
 - **过期**：`Max-Age` 优先于 `Expires`，两者均缺省则为会话 Cookie。有效 `Max-Age` 在解析时封顶为 `max_cookie_age_seconds`；`Expires` 最晚为 `now + 400 天`。期限计算保留时钟精度，超出可表示范围时饱和到时钟上界。期限已到（包括饱和后等于 `now`）或 `Max-Age <= 0` 时只删除同一标识，不占配额；没有对应条目也返回 `true`。
-- 标识为（名称、路径、`Partitioned` 标志、域）：域为空时以源站主机代替；域比较大小写不敏感，等价的 IPv6 拼写属于同一标识。命中时更新值、过期时间和域字节数；域按本次解析出的拼写长度计费，省略时计零。值缩至原缓冲容量一半以下（含一半）时释放过大的堆缓冲。
-- **配额淘汰（RFC 6265 §§5.3–5.4）**：新增或替换接收项会刷新最后访问时间。配置项挤占配额时先淘汰最久未访问的接收项，时间相同则按创建时间、首次接收顺序淘汰，与路径长度无关。
-- **发送顺序（RFC 6265 §5.4）**：路径更长者优先，同长度时按创建时间由早到晚排列；同一创建时间保持插入顺序。替换 Cookie 保留原创建时间。
+- **替换与删除**按名称、域、host-only 标志、路径和 `Partitioned` 标志匹配（[RFC 10025 §5.7](https://www.rfc-editor.org/rfc/rfc10025.html#section-5.7) 及分区扩展）。省略 `Domain` 与显式指定本机域名是两个独立条目。显式域名大小写不敏感，等价的 IPv6 拼写属于同一标识；按本次解析出的拼写长度计费，host-only 计零。
+- **配额淘汰（RFC 10025 §§5.7–5.8）**：新增或替换接收项会刷新最后访问时间。配置项挤占配额时先淘汰最久未访问的接收项，时间相同则按创建时间、首次接收顺序淘汰，与路径长度无关。
+- **发送顺序（RFC 10025 §5.8.3）**：路径更长者优先，同长度时按创建时间由早到晚排列；同一创建时间保持插入顺序。替换 Cookie 保留原创建时间。
 - 接收容量：新增条目在条目数已达 `max_cookies_` 时被拒绝；新增或替换后字节总数超过 `max_cookie_bytes_` 时被拒绝。接收新 Cookie 不会挤掉未过期的条目；过期条目在吸收或生成首部时惰性淘汰。
 
 ### 9.6 `"ruvia/http_cors.h"`
@@ -8006,7 +8010,7 @@ HTTP/1.1 CONNECT-UDP 在暂存字段前先检查字段数量，为自动生成�
 生成规则：
 
 - 请求行之后依次写 `Host`、调用方字段（按原顺序）、内容分帧字段（`Content-Length` 或 `Transfer-Encoding: chunked`）、`Expect: 100-continue`（`expectation_` 要求时）、生成的 `Connection: close`、结束空行。生成的端口与 `Content-Length` token 由度量与写出共用。
-- 多行 `Cookie` 按原顺序用 `; ` 合并为一行，跳过空片段，按实际写出的字段计量（RFC 6265 §5.4、RFC 9113 §8.2.3）。
+- 多行 `Cookie` 按原顺序用 `; ` 合并为一行，跳过空片段，按实际写出的字段计量（RFC 10025 §5.8.1、RFC 9113 §8.2.3）。
 - `Expect` 归写出器所有（`request.expectation_`），因此写出的字段与得到的内容门控不会不一致。
 - `Keep-Alive`、`Proxy-Connection` 必须在 `Connection` 中各自列出同名选项；`keep-alive` 不能代替 `Proxy-Connection`（RFC 9110 §7.6.1）。不建议生成 `Proxy-Connection`（RFC 9112 附录 C.2.2）。
 - 字段来源 `request.field_source_`（`generated` / `forwarded`）的值语义见 [`"ruvia/http_request_head_view.h"`](#api-http-request-head-view-h)；`forwarded` 时 `Upgrade` 按接收方规则容忍空列表成员，OPTIONS 内容不要求 `Content-Type`（该要求只针对新生成的请求），写出器也不补造该字段。
@@ -9095,7 +9099,7 @@ public:
 
 - `request_head()`（[`http_stream_request_head_event`](#api-http-multiplexed-stream-h)）：已验证的 HTTP/2 服务端请求头（RFC 9113 §8.3）。`next_event()` 取出时刷新 `content()` / `snapshot().content_` 以反映同一批次输入中已收齐内容的 `no_content` 态；`pseudo_header_order()` / `request_view().pseudo_header_order_` 保留线上伪首部解码顺序（本地合成推送请求为空）；`snapshot().priority_update_` 含流打开前针对空闲流收到的合法 `PRIORITY_UPDATE`。
 - `tunnel_end()`（[`http_stream_tunnel_end_event`](#api-http-multiplexed-stream-h)）：服务端已建立隧道的接收方向结束（对端 `END_STREAM`）；在 2xx 接受之后、所有先到达的 `kind() == tunnel` 的 `data` 事件之后发布。
-- `http2_goaway_event`：对端 GOAWAY（RFC 9113 §6.8）：`last_stream_id()` 为其已处理或可能仍处理的最后流号。`received_error()` 保留帧中的原始码，`error()` 将未知码解释为 `internal_error`。编号更高且尚未收到任何响应头或关联推送承诺的请求流随后以 request-unprocessed 事件报告。若截止流号低于已有响应头或关联推送承诺的请求流号，即使该请求已退役，客户端也按连接级 `PROTOCOL_ERROR` 处理，不据此通知重试。
+- `http2_goaway_event`：对端 GOAWAY（RFC 9113 §6.8）：`last_stream_id()` 为其已处理或可能仍处理的最后流号。`received_error()` 保留帧中的原始码，`error()` 将未知码解释为 `internal_error`。编号更高且尚未收到任何响应头或关联推送承诺的请求流随后以 request-unprocessed 事件报告。若截止流号低于已有响应 HEADERS 或关联推送承诺的请求流号，客户端按连接级 `PROTOCOL_ERROR` 处理，不据此通知重试。已退役请求以及本端取消后才到达的在途响应 HEADERS 也计入判断。
 - `http2_event`：`next_event()` 产出的单一事件，只可移动构造。每个访问器在事件为该种类时返回指向内部值的指针，否则返回 `nullptr`；指针借用事件对象。部分访问器有非 const `&` 重载以便移出对象或取凭证（如 `std::move(*ev->data()).take_credit()`、`std::move(*ev->response_head()).take_head()`、`std::move(*ev->request_head())`）。`const&&` 重载均被删除。
 
 | 访问器 | 事件 |
@@ -9796,7 +9800,7 @@ struct http3_codec_options final {
 | --- | --- | --- | --- |
 | `max_field_section_size_` | `settings_` | `64 * 1024` | 本端接受的字段节上限（通告为 SETTINGS_MAX_FIELD_SECTION_SIZE）；为 0 时构造抛 `std::invalid_argument`。出站字段节同时受本地与已知对端上限约束，按每个名称、值加 32 字节计 |
 | `max_concurrent_streams_` | `settings_` | `128` | 并发请求流上限；为 0 时构造抛 `std::invalid_argument` |
-| `qpack_max_dtable_capacity_` | `settings_` | `4096` | 本端 QPACK 解码器动态表容量；超过 `std::size_t` 范围时抛 `std::invalid_argument` |
+| `qpack_max_dtable_capacity_` | `settings_` | `4096` | 本端 QPACK 解码器动态表容量上限；超过 `std::size_t` 范围时抛 `std::invalid_argument`。上限为零时对端仍可建立编码器流，但发送任何编码指令（包括设容量为零）都会触发 `QPACK_ENCODER_STREAM_ERROR`（[RFC 9204 §3.2.3](https://www.rfc-editor.org/rfc/rfc9204.html#section-3.2.3)、§4.2） |
 | `qpack_blocked_streams_` | `settings_` | `16` | 允许被 QPACK 阻塞的流数；超过 `std::size_t` 范围时抛 `std::invalid_argument` |
 | `max_stream_output_bytes_` | `settings_` | `256 * 1024` | 每条流从 `submit_data()` 到对端确认之间持有的 DATA 载荷上限；`submit_data()` 只接受放得下的前缀，停滞的对端不能使输出无界排队。为 0 时抛 `std::invalid_argument` |
 | `enable_connect_protocol_` | `http3_server_options` | `true` | 服务端通告 SETTINGS_ENABLE_CONNECT_PROTOCOL（RFC 9220 §3）；关闭时带 `:protocol` 的请求是畸形请求 |
@@ -10433,7 +10437,7 @@ HTTP/1.1 Upgrade 交换期间，调用方拥有 base64 编码的 16 字节随机
 | 函数 | 语义 |
 | --- | --- |
 | `validate_websocket_client_handshake_headers(headers)` | `headers` 采用单次调用同步消费的 [`argument_list<http_header_view>`](#api-borrowed-text-h)（接受 `{...}` 初始化列表与临时连续容器）：拒绝握手或请求写入器自行生成的应用首部（`Host`、分帧字段、`Expect`、`Upgrade` / `Connection` 及任何 `Sec-WebSocket-*`），以及请求写入器会拒绝的任何首部；失败抛 `std::invalid_argument`。与 HTTP 版本无关，可在确定交换版本前调用 |
-| `prepare_http1_websocket_client_request(..., headers, head_buffer, source, target_policy)` | 在 `head_buffer` 中写出 `GET target HTTP/1.1` Upgrade 请求头：`Host` 由 `origin` 生成，附加 `Upgrade: websocket`、`Connection: Upgrade`、`Sec-WebSocket-Key: <encoded_key>`、协商字段与应用首部 `headers`（此处 `headers` 为可留存借用型 [`borrowed_http_headers`](#api-http-header-h)，编译期拒绝 `{...}` 初始化列表与临时拥有型容器，区别于上面的 `validate_websocket_client_handshake_headers`）。返回 [`http1_client_request_prepare_result`](#api-http1-client-request-h)；`encoded_key` 不是 16 字节随机数的规范 base64 编码或 `headers` 含保留首部时返回 `http1_client_request_prepare_error::invalid_header`。其他首部、目标策略与缓冲区错误按 HTTP/1 请求写出器的结果报告。`source` 含义同 [`http_request_field_source`](#api-http1-client-request-h) |
+| `prepare_http1_websocket_client_request(..., headers, head_buffer, source, target_policy)` | 在 `head_buffer` 中写出 `GET target HTTP/1.1` Upgrade 请求头。新建握手省略空查询的 `?`（`/chat?` → `/chat`），保留非空查询和转发请求的原始目标（RFC 6455 §§3、4.1，RFC 9110 §7.7）。`Host` 由 `origin` 生成，附加 `Upgrade: websocket`、`Connection: Upgrade`、`Sec-WebSocket-Key: <encoded_key>`、协商字段与应用首部 `headers`（此处 `headers` 为可留存借用型 [`borrowed_http_headers`](#api-http-header-h)，编译期拒绝 `{...}` 初始化列表与临时拥有型容器，区别于上面的 `validate_websocket_client_handshake_headers`）。返回 [`http1_client_request_prepare_result`](#api-http1-client-request-h)；`encoded_key` 不是 16 字节随机数的规范 base64 编码或 `headers` 含保留首部时返回 `http1_client_request_prepare_error::invalid_header`。其他首部、目标策略与缓冲区错误按 HTTP/1 请求写出器的结果报告。`source` 含义同 [`http_request_field_source`](#api-http1-client-request-h) |
 | `validate_http1_websocket_client_response(key, negotiation, response)` | 先按密钥校验 101 响应（状态、`Upgrade`、`Connection`、`Sec-WebSocket-Accept`），再按协商校验服务端选择。结果视图借用 `response`；右值响应头重载删除 |
 | `validate_extended_connect_websocket_client_response(negotiation, head, end_stream)` | Extended CONNECT（HTTP/2、HTTP/3）：校验 2xx 最终响应、`end_stream == http_stream_end::keep_open`（若 `end_stream == http_stream_end::end_stream` 则返回 `stream_closed`）、无连接专用字段，再校验选择。结果视图借用 `head`；右值响应头重载删除 |
 
@@ -11410,7 +11414,7 @@ using websocket_handshake_validation_result = tl::expected<void, websocket_hands
 | 字段 | 默认值 | 语义 |
 | --- | --- | --- |
 | `supported_subprotocols_` | 空 | 服务端偏好顺序的子协议列表。每项必须是非空、唯一的 HTTP token；按此顺序选择客户端提议中第一个出现者。列表本身无效（非 token 或重复）时不选择任何子协议 |
-| `response_headers_` | 空 | 附加响应字段，在返回响应计划前复制。HTTP/1.1 与 Extended CONNECT 均校验字段语法、`Content-Type` 和 `Content-Encoding`，拒绝重复 `Date`、`Content-Type` 等单值字段，允许多行 `Set-Cookie`。分帧、连接相关字段与任何 `Sec-WebSocket-*` 字段由握手自身生成，应用提供时抛 `std::invalid_argument`；整个 HTTP/1.1 响应头（含 101 状态行、`Sec-WebSocket-Accept`、协商字段与空行）超过字段节上限时抛 `std::length_error` |
+| `response_headers_` | 空 | 附加响应字段，在返回响应计划前复制。HTTP/1.1 与 Extended CONNECT 均校验字段语法、`Content-Type` 和 `Content-Encoding`，拒绝重复 `Date`、`Content-Type` 等单值字段，允许多行名称各异的 `Set-Cookie`。分帧、连接相关字段与任何 `Sec-WebSocket-*` 字段由握手自身生成，应用提供时抛 `std::invalid_argument`；整个 HTTP/1.1 响应头（含 101 状态行、`Sec-WebSocket-Accept`、协商字段与空行）超过字段节上限时抛 `std::length_error` |
 | `deflate_` | 见 [`websocket_server_deflate_options`](#api-websocket-protocol-h) | 服务端 `permessage-deflate` 策略；其 `deflater_` 经 `validate_websocket_zlib_options()` 校验，越界抛 `std::invalid_argument`。客户端在多行 `Sec-WebSocket-Extensions` 中的扩展列表整体校验，按顺序采用第一个可接受的 `permessage-deflate` 提议；列表非法时不启用压缩 |
 
 直接构造 Extended CONNECT WebSocket 请求时，发送方逐项检查 `permessage-deflate` 提议，拒绝未知、重复或取值非法的参数。服务端收到扩展列表时，参数不受支持的提议不参与协商，仍可选择后续合法提议（RFC 7692 §7）。

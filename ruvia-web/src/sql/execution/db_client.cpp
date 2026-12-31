@@ -147,7 +147,7 @@ db_client_runtime::db_client_runtime(asio::io_context& io_context, const worker_
     }
     const db_cache_config_storage policy_storage(policy);
     auto prefix = db_cache_prefix(policy_storage.key_prefix_, pool_config(pool_));
-    cache_ = make_redis_query_cache_state(worker_value, redis, policy_storage, std::move(prefix));
+    cache_ = make_redis_query_cache_state(worker_value, redis, policy_storage, std::move(prefix), redis_cache_binding::borrowed);
 }
 #endif
 
@@ -383,7 +383,7 @@ task<void> detail::db_registry::connect(operation_options options) {
             auto& pending = *entry.pending_cache_;
             pending.runtime_.general().retain_dns_during_shutdown();
             const auto executor = pending.runtime_.executor(cache_scope_, nullptr);
-            entry.cache_ = make_redis_query_cache_state(pending.runtime_.worker(), executor, pending.policy_, std::move(pending.prefix_));
+            entry.cache_ = make_redis_query_cache_state(pending.runtime_.worker(), executor, pending.policy_, std::move(pending.prefix_), redis_cache_binding::hosted);
             entry.pending_cache_.reset();
         }
 #endif

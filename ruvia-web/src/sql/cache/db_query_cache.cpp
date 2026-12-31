@@ -14,7 +14,6 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
@@ -23,7 +22,8 @@
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
-#include "ruvia/worker_timer.h"
+#include "ruvia/value_or_task.h"
+#include "ruvia/wait_result.h"
 #include "sql/cache/db_query_cache_internal.h"
 
 namespace ruvia::detail {
@@ -101,13 +101,15 @@ db_query_cache_state::db_query_cache_state(
     const worker_ref& worker_value,
     std::shared_ptr<db_query_cache_store> store,
     const db_cache_config_storage& config,
-    std::string prefix) :
+    std::string prefix,
+    const redis_operations* redis) :
     worker_(worker_value),
     duration_(config.duration_),
     invalidation_timeout_(config.invalidation_timeout_),
     ignore_errors_(config.ignore_errors_),
     prefix_(std::move(prefix)),
     store_(std::move(store)),
+    redis_(redis),
     fills_(),
     fills_by_tag_(),
     maintenance_scope_(worker_value) {
@@ -135,7 +137,7 @@ public:
     fill_lead& operator=(const fill_lead&) = delete;
     ~fill_lead() {
         release_from_tables();
-        fill_->done_.request_stop();
+        fill_->done_.set();
     }
 
     [[nodiscard]] fill& get() const noexcept {
@@ -188,7 +190,7 @@ task<void> invalidate_after_failure(task<void> cleanup, std::exception_ptr failu
 
 }  // namespace
 
-std::optional<task<void>> settle_db_writes(db_query_cache_state* cache, const db_write_set& writes, request_io_metrics* io_metrics, std::exception_ptr failure, const char* context) {
+value_or_task<void> settle_db_writes(db_query_cache_state* cache, const db_write_set& writes, request_io_metrics* io_metrics, std::exception_ptr failure, const char* context) {
     if (cache && !writes.empty()) {
         if (!failure) {
             return cache->invalidate_committed_writes(writes, io_metrics);
@@ -202,7 +204,7 @@ std::optional<task<void>> settle_db_writes(db_query_cache_state* cache, const db
     if (failure) {
         std::rethrow_exception(failure);
     }
-    return std::nullopt;
+    return {};
 }
 
 task<void> db_query_cache_state::run_scheduled_write_invalidation(db_query_cache_state& self, db_write_set owned_writes) {
@@ -237,12 +239,12 @@ void db_query_cache_state::require_running(const stop_token& stop) const {
     }
 }
 
-void db_query_cache_state::check_wait(sleep_status status, const stop_source& signal, const stop_token& stop, const operation_deadline& deadline) const {
+void db_query_cache_state::check_wait(wait_status status, const async_event& done, const stop_token& stop, const operation_deadline& deadline) const {
     require_running(stop);
     if (deadline.expired()) {
         throw_db_cache_timeout();
     }
-    if (status == sleep_status::worker_stopping && !signal.stop_requested()) {
+    if (status == wait_status::worker_stopping && !done.is_set()) {
         throw db_error(backend_error_code::closing, std::nullopt, "database query cache is closing");
     }
 }
@@ -386,7 +388,7 @@ std::optional<db_rows> db_query_cache_state::read_shared(lookup& read, std::stri
     return std::nullopt;
 }
 
-std::variant<db_rows, task<db_rows>> db_query_cache_state::wrap(
+value_or_task<db_rows> db_query_cache_state::wrap(
     std::optional<std::chrono::milliseconds> duration,
     std::string key,
     std::vector<std::string> entry_tags,
@@ -474,10 +476,8 @@ task<db_rows> db_query_cache_state::query(
         if (may_share) {
             joined->awaited_ = true;
         }
-        const auto& signal = joined->done_;
-        const stop_group wake{options.stop_token_, signal.token()};
-        const auto woken = co_await sleep_until(worker_, deadline.deadline().value_or((std::chrono::steady_clock::time_point::max)()), wake.token());
-        check_wait(woken, signal, options.stop_token_, deadline);
+        const auto woken = co_await joined->done_.wait(worker_, {.timeout_ = deadline.timeout(), .stop_token_ = options.stop_token_});
+        check_wait(woken, joined->done_, options.stop_token_, deadline);
         if (may_share && !joined->invalidated_ && joined->shared_rows_.has_value() && joined->gen_keys_ == gen_keys) {
             if (joined.use_count() == 1) {
                 co_return std::move(*joined->shared_rows_);
@@ -605,12 +605,8 @@ task<void> db_query_cache_state::invalidate(
             });
         }
         for (const auto& writer : writes) {
-            const auto& signal = writer->done_;
-            if (!signal.stop_requested()) {
-                const stop_group wake{options.stop_token_, signal.token()};
-                const auto woken = co_await sleep_until(worker_, deadline.deadline().value_or((std::chrono::steady_clock::time_point::max)()), wake.token());
-                check_wait(woken, signal, options.stop_token_, deadline);
-            }
+            const auto woken = co_await writer->done_.wait(worker_, {.timeout_ = deadline.timeout(), .stop_token_ = options.stop_token_});
+            check_wait(woken, writer->done_, options.stop_token_, deadline);
         }
     }
     require_running(options.stop_token_);
@@ -664,7 +660,12 @@ task<void> db_query_cache_state::advance_generations(std::vector<std::string> ge
     invalidate_fills_by_generation_keys(gen_keys);
 
     try {
-        co_await store_->advance_generations(std::move(gen_keys), remaining_cache_options(options, deadline));
+        auto remaining = remaining_cache_options(options, deadline);
+        if (!ordinary && redis_ && redis_->advance_committed_) {
+            co_await redis_->advance_committed_(*store_, std::move(gen_keys), std::move(remaining));
+        } else {
+            co_await store_->advance_generations(std::move(gen_keys), std::move(remaining));
+        }
     } catch (...) {
         rethrow_unless_ignorable_cache_store_error(std::current_exception(), deadline, ignore_errors);
     }

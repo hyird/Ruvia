@@ -156,9 +156,7 @@ task<std::vector<db_pipeline_result>> db_pipeline::flush_pooled_task(detail::db_
         }
         commands.clear();  // Release SQL and bound values before waiting on the cache.
     }
-    if (auto cleanup = detail::settle_db_writes(cache, writes, io_metrics, std::move(failure), "invalidating cache after failed database pipeline")) {
-        co_await std::move(*cleanup);
-    }
+    co_await detail::settle_db_writes(cache, writes, io_metrics, std::move(failure), "invalidating cache after failed database pipeline");
     co_return results;
 }
 

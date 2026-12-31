@@ -279,15 +279,15 @@ TEST(Ruvia, response_header_multiplicity_removal_set_cookie_and_take_headers) {
     spilled.header("LINK", "</final>");
     EXPECT_EQ(header_values(spilled, "Link"), (std::vector<std::string_view>{"</final>"}));
 
-    // Set-Cookie upsert replaces same case-sensitive name & normalized scope, collapses on plain set.
+    // Set-Cookie append replaces the case-sensitive wire name; plain set collapses all lines.
     http_response cookies;
     cookies.header("Set-Cookie", "session=root-old; Path=/");
     cookies.header("Set-Cookie", "Session=upper; Path=/", http_response_header_mode::append);
     cookies.header("Set-Cookie", "session=admin; Path=/admin", http_response_header_mode::append);
-    cookies.header("Set-Cookie", "session=domain-old; Path=/; Domain=.Example.COM", http_response_header_mode::append);
+    cookies.header("Set-Cookie", "session=domain-old; Path=/; Domain=Example.COM", http_response_header_mode::append);
     cookies.header("Set-Cookie", "session=root-new; Path=/", http_response_header_mode::append);
     cookies.header("Set-Cookie", "session=domain-new; Domain=example.com; Path=/", http_response_header_mode::append);
-    EXPECT_EQ(header_values(cookies, "Set-Cookie"), (std::vector<std::string_view>{"session=root-new; Path=/", "Session=upper; Path=/", "session=admin; Path=/admin", "session=domain-new; Domain=example.com; Path=/"}));
+    EXPECT_EQ(header_values(cookies, "Set-Cookie"), (std::vector<std::string_view>{"session=domain-new; Domain=example.com; Path=/", "Session=upper; Path=/"}));
     cookies.header("Set-Cookie", "c=3");
     EXPECT_EQ(header_values(cookies, "Set-Cookie"), (std::vector<std::string_view>{"c=3"}));
 

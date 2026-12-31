@@ -23,7 +23,7 @@ struct http_cookie_jar_options final {
     std::size_t max_cookie_bytes_{std::size_t{32} * 1024};
 };
 
-// Sans-I/O RFC 6265 client cookie jar for a fixed origin. Validates Domain,
+// Sans-I/O RFC 10025 client cookie jar for a fixed origin. Validates Domain,
 // Path, Secure, SameSite=None, Partitioned, and __Secure-/__Host- prefixes,
 // caps Max-Age/Expires at 400 days, evicts expired entries, and enforces
 // count and byte budgets. An absolute request target must match the fixed
@@ -106,7 +106,7 @@ private:
         std::string value_;
         std::string path_{"/"};
         // At a fixed origin each accepted DNS suffix length identifies one
-        // domain. Keep the wire length for accounting, including IP spellings.
+        // domain. Zero denotes host-only; keep explicit IP lengths for accounting.
         std::size_t domain_bytes_{0};
         std::optional<std::chrono::system_clock::time_point> expires_{};
         receipt_key receipt_{};

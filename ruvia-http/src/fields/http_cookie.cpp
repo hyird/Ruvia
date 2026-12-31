@@ -18,9 +18,11 @@
 
 #include "fields/http_date_parts.h"
 #include "fields/http_field_text.h"
+#include "fields/http_field_validation.h"
 #include "message/http_wire_writer.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/http_date.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_request.h"
 #include "uri/http_uri_syntax.h"
@@ -29,13 +31,12 @@ namespace ruvia::detail {
 
 namespace {
 
-// Local limits based on the 6265bis draft. The attribute limit applies to
-// emitted paths and received extensions, not RFC 6265 section 5.2 attributes.
+// RFC 10025 §5.6: limits are measured after trimming WSP.
 inline constexpr std::size_t max_cookie_name_value_bytes = 4096;
 inline constexpr std::size_t max_cookie_attribute_value_bytes = 1024;
 
 [[nodiscard]] inline bool is_valid_cookie_attribute(std::string_view value) noexcept {
-    // RFC 6265bis path-value is *av-octet: ASCII %x20-3A / %x3C-7E.
+    // RFC 10025 §4.1.1: path-value is *av-octet: ASCII %x20-3A / %x3C-7E.
     // HTTP field values can carry HTAB and obs-text, but emitting either inside
     // Path produces a Set-Cookie value outside the server grammar.
     for (const auto c : value) {
@@ -48,7 +49,7 @@ inline constexpr std::size_t max_cookie_attribute_value_bytes = 1024;
 }
 
 [[nodiscard]] inline bool is_valid_cookie_domain(std::string_view value) noexcept {
-    // RFC 6265bis domain-value is an RFC 1034 subdomain as relaxed by RFC 1123:
+    // RFC 10025 domain-value is an RFC 1034 subdomain as relaxed by RFC 1123:
     // ASCII LDH labels, each at most 63 octets, with a letter or digit at both
     // ends. The root separators consume the remaining two octets of DNS's
     // 255-octet wire limit, so an unqualified textual name is at most 253.
@@ -105,20 +106,16 @@ set_cookie_plan::set_cookie_plan(borrowed_text name, borrowed_text value, const 
     http_only_(detail::cookie_attribute_emitted(options.http_only_)),
     secure_(detail::cookie_attribute_emitted(options.secure_)),
     partitioned_(detail::cookie_attribute_emitted(options.partitioned_)) {
-    // max-age-av starts with a non-zero digit (RFC 6265 section 4.1.1);
+    // max-age-av starts with a non-zero digit (RFC 10025 §4.1.1);
     // an immediate expiry is written as the past deletion Expires instead.
     const bool expire_now = options.max_age_.has_value() && options.max_age_->count() == 0;
     if (expire_now || options.expires_.has_value()) {
         const auto expires = expire_now ? cookie_deletion_expires : *options.expires_;
         const auto seconds = std::chrono::floor<std::chrono::seconds>(expires.time_since_epoch()).count();
-        constexpr auto minimum = std::chrono::sys_days{std::chrono::year{1601} / std::chrono::January / 1};
-        if (seconds < std::chrono::duration_cast<std::chrono::seconds>(minimum.time_since_epoch()).count()) {
-            throw std::invalid_argument("cookie Expires must not precede year 1601");
-        }
         if (!std::in_range<std::time_t>(seconds)) {
             throw std::invalid_argument("cookie Expires is not representable");
         }
-        const auto date = detail::format_cookie_expires(static_cast<std::time_t>(seconds));
+        const auto date = format_http_date(static_cast<std::time_t>(seconds));
         if (!date) {
             throw std::invalid_argument("cookie Expires is not representable");
         }
@@ -225,18 +222,23 @@ set_cookie_plan::set_cookie_plan(borrowed_text name, borrowed_text value, const 
 }
 
 std::string_view write_cookie_request_pair(std::span<char> out, std::string_view name, std::string_view value) {
-    if (out.size() < 1 || name.size() > out.size() - 1 || value.size() > out.size() - 1 - name.size()) {
+    const auto separator_bytes = static_cast<std::size_t>(!name.empty());
+    if (out.size() < separator_bytes || name.size() > out.size() - separator_bytes || value.size() > out.size() - separator_bytes - name.size()) {
         throw std::invalid_argument("cookie request pair buffer is too small");
     }
     char* const begin = out.data();
-    const std::size_t pair_size = cookie_request_pair_size(name, value);
-    char* const separator = begin + name.size();
-    char* const value_out = separator + 1;
     const auto copy = [](char* destination, std::string_view source) noexcept {
         if (!source.empty() && source.data() != destination) {
             std::memmove(destination, source.data(), source.size());
         }
     };
+    if (name.empty()) {
+        copy(begin, value);
+        return {begin, value.size()};
+    }
+    const std::size_t pair_size = cookie_request_pair_size(name, value);
+    char* const separator = begin + name.size();
+    char* const value_out = separator + 1;
     const auto write_pair = [&](bool value_first) noexcept {
         if (value_first) {
             copy(value_out, value);
@@ -346,7 +348,7 @@ inline constexpr auto cookie_octet_table = make_cookie_octet_table();
 
 bool is_valid_cookie_value(std::string_view value) noexcept {
     // cookie-value = *cookie-octet / ( DQUOTE *cookie-octet DQUOTE ); the quotes
-    // are part of the value (RFC 6265 section 4.1.1).
+    // are part of the value (RFC 10025 §4.1.1).
     if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
         value = value.substr(1, value.size() - 2);
     }
@@ -389,6 +391,64 @@ std::string_view http_cookie_prefix_text(cookie_prefix prefix) noexcept {
 }
 
 namespace {
+
+[[nodiscard]] std::optional<cookie_same_site> parse_cookie_same_site(std::string_view argument) noexcept {
+    if (http_ascii_equals_ignore_case(argument, "Strict")) {
+        return cookie_same_site::strict;
+    }
+    if (http_ascii_equals_ignore_case(argument, "Lax")) {
+        return cookie_same_site::lax;
+    }
+    if (http_ascii_equals_ignore_case(argument, "None")) {
+        return cookie_same_site::none;
+    }
+    return std::nullopt;
+}
+
+// Each unconsumed attribute starts with ';'. Only the OWS immediately
+// after that delimiter is allowed on generation (RFC 9110 §5.6.3).
+[[nodiscard]] std::string_view take_cookie_attribute(std::string_view& remaining) noexcept {
+    remaining.remove_prefix(1);
+    while (!remaining.empty() && is_http_ows_char(remaining.front())) {
+        remaining.remove_prefix(1);
+    }
+    const auto member = remaining.substr(0, remaining.find(';'));
+    remaining.remove_prefix(member.size());
+    return member;
+}
+
+[[nodiscard]] std::string_view cookie_attribute_name(std::string_view member) noexcept {
+    return http_trim_ows(member.substr(0, member.find('=')));
+}
+
+[[nodiscard]] bool valid_generated_attribute(std::string_view name, std::string_view member) noexcept {
+    if (member.empty() || member.back() == ' ' || !detail::is_valid_cookie_attribute(member)) {
+        return false;
+    }
+    // BWS around '=' is forbidden for the standard attributes. In an
+    // extension-av the same spaces are ordinary interior av-octets.
+    const bool assigned = name.size() < member.size() && member[name.size()] == '=';
+    const auto argument = assigned ? member.substr(name.size() + 1) : std::string_view{};
+    if (http_ascii_equals_ignore_case(name, "Path")) {
+        return assigned && !argument.starts_with(' ');
+    }
+    if (http_ascii_equals_ignore_case(name, "Domain")) {
+        return !argument.empty() && detail::is_valid_cookie_domain(argument);
+    }
+    if (http_ascii_equals_ignore_case(name, "Expires")) {
+        return detail::valid_generated_http_date(argument);
+    }
+    if (http_ascii_equals_ignore_case(name, "Max-Age")) {
+        return !argument.starts_with('0') && parse_saturating_decimal(argument).has_value();
+    }
+    if (http_ascii_equals_ignore_case(name, "SameSite")) {
+        return parse_cookie_same_site(argument).has_value();
+    }
+    if (http_ascii_equals_ignore_case(name, "Secure") || http_ascii_equals_ignore_case(name, "HttpOnly")) {
+        return name.size() == member.size();
+    }
+    return true;  // extension-av
+}
 
 struct set_cookie_member final {
     std::string_view name_;
@@ -441,7 +501,7 @@ bool is_cookie_date_delimiter(unsigned char byte) noexcept {
 }
 
 // Consume only on success. Any remaining suffix starts with a non-digit,
-// as required by RFC 6265 section 5.1.1 and verified erratum 4148.
+// as required by RFC 10025 §5.1.1.
 std::optional<int> consume_cookie_date_digits(std::string_view& value, std::size_t minimum_digits, std::size_t maximum_digits) noexcept {
     std::size_t digits = 0;
     int result_value = 0;
@@ -553,7 +613,7 @@ std::optional<std::chrono::system_clock::time_point> parse_cookie_date(std::stri
     if (!parsed_time.has_value()) {
         return std::nullopt;
     }
-    // RFC 6265 section 5.2.1: clamp valid dates outside the clock's range
+    // RFC 10025 §5.6.1: clamp valid dates outside the clock's range
     // before scaling seconds to the clock's finer ticks.
     using clock_type = std::chrono::system_clock;
     const auto expiration = std::chrono::sys_seconds{std::chrono::seconds{*parsed_time}};
@@ -568,15 +628,52 @@ std::optional<std::chrono::system_clock::time_point> parse_cookie_date(std::stri
 
 }  // namespace
 
+bool detail::valid_generated_set_cookie(std::string_view value) noexcept {
+    const auto pair = value.substr(0, value.find(';'));
+    const auto equals = pair.find('=');
+    if (equals == std::string_view::npos || !is_valid_http_header_name(pair.substr(0, equals)) || !is_valid_cookie_value(pair.substr(equals + 1))) {
+        return false;
+    }
+
+    // Reject duplicate attribute names, including extensions. Rescan earlier
+    // names only on a hash hit, keeping single-field validation allocation-free.
+    const auto attributes = value.substr(pair.size());
+    auto remaining = attributes;
+    std::uint64_t seen = 0;
+    while (!remaining.empty()) {
+        const auto offset = attributes.size() - remaining.size();
+        const auto member = take_cookie_attribute(remaining);
+        const auto name = cookie_attribute_name(member);
+        if (!valid_generated_attribute(name, member)) {
+            return false;
+        }
+        const auto bit = std::uint64_t{1} << (http_ascii_case_insensitive_hash(name) & 63U);
+        if ((seen & bit) != 0) {
+            auto earlier = attributes.substr(0, offset);
+            while (!earlier.empty()) {
+                if (http_ascii_equals_ignore_case(name, cookie_attribute_name(take_cookie_attribute(earlier)))) {
+                    return false;
+                }
+            }
+        }
+        seen |= bit;
+    }
+    return true;
+}
+
 std::optional<http_set_cookie_view> parse_set_cookie(std::string_view value) noexcept {
-    // RFC 6265 section 5.2 steps 2 and 5: a pair without '=' or with an empty
-    // name makes the user agent ignore the whole set-cookie-string.
     const auto pair = scan_set_cookie_member(value);
-    if (!pair || !pair->value_ || pair->name_.empty() || pair->name_.size() > detail::max_cookie_name_value_bytes || pair->value_->size() > detail::max_cookie_name_value_bytes - pair->name_.size()) {
+    if (!pair) {
+        return std::nullopt;
+    }
+    // RFC 10025 §5.6: without '=', the whole first segment is the value.
+    const auto name = pair->value_ ? pair->name_ : std::string_view{};
+    const auto content = pair->value_.value_or(pair->name_);
+    if ((name.empty() && content.empty()) || name.size() > detail::max_cookie_name_value_bytes || content.size() > detail::max_cookie_name_value_bytes - name.size()) {
         return std::nullopt;
     }
 
-    http_set_cookie_view result(pair->name_, *pair->value_);
+    http_set_cookie_view result(name, content);
     while (!value.empty()) {
         const auto member = scan_set_cookie_member(value);
         if (!member) {
@@ -584,22 +681,22 @@ std::optional<http_set_cookie_view> parse_set_cookie(std::string_view value) noe
         }
         const auto attribute = member->name_;
         const auto argument = member->value_.value_or(std::string_view{});
-        // RFC 6265 section 5.2 permits ignoring a whole field, not dropping
-        // a recognized attribute merely because its value is long.
+        if (argument.size() > detail::max_cookie_attribute_value_bytes) {
+            continue;
+        }
         switch (attribute.size()) {
             case 4U:
                 if (http_ascii_equals_ignore_case(attribute, "Path")) {
                     // A missing leading slash selects the default-path; last Path wins.
+                    result.set(http_set_cookie_attribute::path);
                     result.path_ = argument.starts_with('/') ? argument : std::string_view{};
                 }
                 break;
             case 6U:
                 if (http_ascii_equals_ignore_case(attribute, "Domain")) {
-                    // Ignore an empty value; remove one leading dot. The borrowed
-                    // spelling is case-folded during domain matching, unlike Path.
-                    if (!argument.empty()) {
-                        result.domain_ = argument.front() == '.' ? argument.substr(1) : argument;
-                    }
+                    // Fold the borrowed spelling at comparison time. An empty
+                    // final Domain selects host-only, overriding any earlier one.
+                    result.domain_ = argument.starts_with('.') ? argument.substr(1) : argument;
                 } else if (http_ascii_equals_ignore_case(attribute, "Secure")) {
                     result.set(http_set_cookie_attribute::secure);
                 }
@@ -618,20 +715,12 @@ std::optional<http_set_cookie_view> parse_set_cookie(std::string_view value) noe
             case 8U:
                 if (http_ascii_equals_ignore_case(attribute, "HttpOnly")) {
                     result.set(http_set_cookie_attribute::http_only);
-                } else if (argument.size() <= detail::max_cookie_attribute_value_bytes && http_ascii_equals_ignore_case(attribute, "SameSite")) {
-                    if (http_ascii_equals_ignore_case(argument, "Strict")) {
-                        result.same_site_ = cookie_same_site::strict;
-                    } else if (http_ascii_equals_ignore_case(argument, "Lax")) {
-                        result.same_site_ = cookie_same_site::lax;
-                    } else if (http_ascii_equals_ignore_case(argument, "None")) {
-                        result.same_site_ = cookie_same_site::none;
-                    } else {
-                        result.same_site_.reset();
-                    }
+                } else if (http_ascii_equals_ignore_case(attribute, "SameSite")) {
+                    result.same_site_ = parse_cookie_same_site(argument);
                 }
                 break;
             case 11U:
-                if (argument.size() <= detail::max_cookie_attribute_value_bytes && http_ascii_equals_ignore_case(attribute, "Partitioned")) {
+                if (http_ascii_equals_ignore_case(attribute, "Partitioned")) {
                     result.set(http_set_cookie_attribute::partitioned);
                 }
                 break;

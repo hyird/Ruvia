@@ -31,6 +31,7 @@
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
+#include "ruvia/value_or_task.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 
@@ -250,7 +251,7 @@ bool response_file_source::settle_read() {
     return !failure_;
 }
 
-std::variant<bool, task<bool>> response_file_source::fill(std::size_t bytes, bool completes_range, operation_deadline deadline) {
+value_or_task<bool> response_file_source::fill(std::size_t bytes, bool completes_range, operation_deadline deadline) {
     if (!settle_read()) {
         return false;
     }
@@ -393,7 +394,7 @@ task<bool> response_file_source::fill_offloaded(std::size_t bytes, bool complete
     co_return settle_read();
 }
 
-std::variant<bool, task<bool>> response_file_source::open_first() {
+value_or_task<bool> response_file_source::open_first() {
     if (first_file_opened_) {
         return !failure_;
     }
@@ -438,9 +439,7 @@ task<response_body_chunk> response_file_source::next(std::size_t max_bytes, oper
     // its first file range validated before anything is yielded. A body that
     // opens with a file validates it on the read that yields its first chunk.
     if (!first_file_opened_ && next_segment_ < segment_count_ && !response_.body_segment(next_segment_).is_external()) {
-        auto opened = open_first();
-        const auto* ready = std::get_if<bool>(&opened);
-        if (!(ready != nullptr ? *ready : co_await std::move(std::get<task<bool>>(opened)))) {
+        if (!(co_await open_first())) {
             co_return response_body_chunk::failed();
         }
     }
@@ -448,9 +447,7 @@ task<response_body_chunk> response_file_source::next(std::size_t max_bytes, oper
     for (;;) {
         if (range_remaining_ != 0) {
             const auto bytes = static_cast<std::size_t>((std::min<std::uint64_t>)((std::min)(max_bytes, response_file_read_ahead_bytes), range_remaining_));
-            auto filled = fill(bytes, bytes == range_remaining_, deadline);
-            const auto* ready = std::get_if<bool>(&filled);
-            if (!(ready != nullptr ? *ready : co_await std::move(std::get<task<bool>>(filled)))) {
+            if (!(co_await fill(bytes, bytes == range_remaining_, deadline))) {
                 co_return response_body_chunk::failed();
             }
             range_remaining_ -= bytes;
@@ -471,9 +468,7 @@ task<response_body_chunk> response_file_source::next(std::size_t max_bytes, oper
             // Empty files still complete a range: validate their snapshot
             // through the same owned I/O state before releasing the head.
             if (range_remaining_ == 0) {
-                auto filled = fill(0, true, deadline);
-                const auto* ready = std::get_if<bool>(&filled);
-                if (!(ready != nullptr ? *ready : co_await std::move(std::get<task<bool>>(filled)))) {
+                if (!(co_await fill(0, true, deadline))) {
                     co_return response_body_chunk::failed();
                 }
             }

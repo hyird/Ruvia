@@ -320,6 +320,11 @@ http1_client_request_prepare_result prepare_http1_websocket_client_request(const
 }
 
 http1_client_request_prepare_result detail::encode_http1_websocket_request(const http_origin_view& origin, std::string_view target, std::span<const char, 24> encoded_key, const websocket_client_negotiation& negotiation, borrowed_http_headers headers, const http1_client_head_output& output, http_request_field_source source, http_request_target_policy target_policy) {
+    // RFC 6455 §§3, 4.1: the resource name includes '?' only for a nonempty
+    // query. A proxy preserves the received target instead (RFC 9110 §7.7).
+    if (source == http_request_field_source::generated && target.ends_with('?') && target.find('?') == target.size() - 1) {
+        target.remove_suffix(1);
+    }
     const auto negotiation_fields = negotiation.request_fields();
     detail::http_header_descriptor_storage<http_header_view> staged_headers;
     staged_headers.reserve(headers.size() + 3U + negotiation_fields.size());

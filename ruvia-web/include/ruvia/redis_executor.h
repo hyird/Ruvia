@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "ruvia/capability_scope.h"
+#include "ruvia/detail/worker_io_timer.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/redis_pipeline.h"
@@ -248,7 +249,7 @@ private:
     [[nodiscard]] task<redis_value> command_owned(detail::redis_owned_command&& command) const;
     // ORM scripts run as EVALSHA; a NOSCRIPT reply loads the body through
     // EVAL within the same operation.
-    [[nodiscard]] task<redis_value> execute_script(redis_script script, detail::redis_encoded_script_call&& call) const;
+    [[nodiscard]] task<redis_value> execute_script(redis_script script, detail::redis_encoded_script_call&& call, detail::retained_io_token retained_io = {}) const;
 
     template <typename result_type, typename mapper_type>
     [[nodiscard]] task<result_type> command_mapped(std::vector<std::string>&& args, mapper_type mapper) const {

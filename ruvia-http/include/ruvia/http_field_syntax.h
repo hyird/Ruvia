@@ -191,7 +191,7 @@ inline void http_visit_comma_separated_quoted_field_items(std::string_view value
 // Visits semicolon-separated field parameters while treating semicolons inside
 // quoted strings (including escaped quotes) as data. Parameter names and values
 // are trimmed of OWS; segments without '=' are ignored. Values keep their
-// quotes. Do not use for Cookie: RFC 6265 gives '"' no special meaning there.
+// quotes. Do not use for Cookie: RFC 10025 gives '"' no special meaning there.
 // Views borrow the input.
 template <typename visitor_type>
 inline void http_visit_semicolon_parameters_quoted_field(std::string_view value, visitor_type&& visitor) {

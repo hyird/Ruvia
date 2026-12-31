@@ -28,6 +28,7 @@
 #include "ruvia/http_cache.h"
 #include "ruvia/http_client_response_head.h"
 #include "ruvia/http_cookie.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_header_views.h"
 #include "ruvia/http_request.h"
@@ -1237,10 +1238,10 @@ TEST(Ruvia, response_header_staging_vary_transfer_and_self_aliasing) {
     }
     ruvia::http_response_headers self_f, pdst, psrc;
     self_f.header("Set-Cookie", "a=first; Path=/");
-    self_f.header("Set-Cookie", "opaque", http_response_header_mode::append);
+    self_f.header("Set-Cookie", "b=second", http_response_header_mode::append);
     for (const auto mode : {http_response_header_transfer::merge, http_response_header_transfer::assign, http_response_header_transfer::apply}) {
         self_f.transfer_from(self_f, mode);
-        EXPECT_TRUE(self_f.size() == 2U && self_f.begin()[1].value() == "opaque");
+        EXPECT_TRUE(self_f.size() == 2U && self_f.begin()[1].value() == "b=second");
     }
     EXPECT_THROW(self_f.transfer_from(self_f, static_cast<http_response_header_transfer>(255)), std::invalid_argument);
 
@@ -1272,7 +1273,7 @@ TEST(Ruvia, response_header_staging_vary_transfer_and_self_aliasing) {
     }
     for (const auto mode : {http_response_header_transfer::merge, http_response_header_transfer::apply}) {
         ruvia::http_response_headers cd, cs;
-        for (const auto v : {"sid2=long; Path=/", "sid =old; Path=/", "sid=local; Path=/shop", "sid=prior; Domain=.EXAMPLE.test"}) {
+        for (const auto v : {"sid2=long; Path=/", "sid=old; Path=/", "sid=local; Path=/shop", "sid=prior; Domain=EXAMPLE.test"}) {
             cd.header("Set-Cookie", v, http_response_header_mode::append);
         }
         for (const auto v : {"sid=fresh; Path=/", "sid=next; Domain=example.test", "sid=separate; Path=/; Secure; Partitioned"}) {
@@ -1280,7 +1281,9 @@ TEST(Ruvia, response_header_staging_vary_transfer_and_self_aliasing) {
         }
         cd.transfer_from(cs, mode);
         cs.remove_header("Set-Cookie");
-        EXPECT_TRUE(cd.size() == 5U && cd.begin()[1].value() == "sid=fresh; Path=/" && cd.begin()[2].value() == "sid=local; Path=/shop" && cd.begin()[3].value() == "sid=next; Domain=example.test" && cd.begin()[4].value() == "sid=separate; Path=/; Secure; Partitioned");
+        ASSERT_EQ(cd.size(), 2U);
+        EXPECT_EQ(cd.begin()[0].value(), "sid2=long; Path=/");
+        EXPECT_EQ(cd.begin()[1].value(), "sid=separate; Path=/; Secure; Partitioned");
     }
 
     alias.header("X-Owned", "X-CopyValue");
@@ -1346,8 +1349,44 @@ TEST(Ruvia, allow_header_and_cookie_plan_formatting_limits_and_validation) {
     part.set_cookie(ruvia::set_cookie_plan("session", "p2", p_opt));
     part.header("Set-Cookie", "session=o-final; Path=/; Secure", http_response_header_mode::append);
     part.header("Set-Cookie", "session=p-final; Path=/; Secure; Partitioned", http_response_header_mode::append);
-    ASSERT_EQ(part.headers().size(), 2U);
-    EXPECT_TRUE(ruvia::parse_set_cookie(part.headers().begin()[0].value())->value() == "p-final" && ruvia::parse_set_cookie(part.headers().begin()[1].value())->value() == "o-final");
+    ASSERT_EQ(part.headers().size(), 1U);
+    EXPECT_EQ(part.header("Set-Cookie"), "session=p-final; Path=/; Secure; Partitioned");
+}
+
+TEST(Ruvia, set_cookie_sender_grammar_and_received_lines_remain_distinct) {
+    http_response generated;
+    constexpr std::string_view valid = R"(sid="a=b"; Path=/my path; Max-Age=10; Expires=Wed, 09 Jun 2027 10:18:14 GMT; Domain=example.test; Secure; HttpOnly; SameSite=None; Priority=High; X = some value)";
+    generated.header("Set-Cookie", valid);
+    for (const auto bad : {"opaque", "=value", "a =b", "a= value", "a=b c", "a=1;", "a=b; Path =/", "a=b; Path= /", "a=b; Path=/; PATH=/x", "a=b; Domain=.example.test", "a=b; Secure=1", "a=b; Secure =1", "a=b; HttpOnly; httponly", "a=b; SameSite=maybe", "a=b; Max-Age=0", "a=b; Max-Age=010", "a=b; Expires=01 Jan 1970 0:0:0", "a=b; X=A; x = B", "a=b; X=\x80"}) {
+        EXPECT_FALSE(ruvia::is_valid_http_response_field("Set-Cookie", bad)) << bad;
+        EXPECT_THROW(generated.header("set-cookie", bad, http_response_header_mode::append), std::invalid_argument) << bad;
+    }
+    ASSERT_EQ(generated.headers().size(), 1U);
+    EXPECT_EQ(generated.header("Set-Cookie"), valid);
+    constexpr std::array distinct{http_header_view{"Set-Cookie", "a=1"}, http_header_view{"set-cookie", "A=2"}};
+    std::array<char, 64> buffer{};
+    const auto interim = ruvia::prepare_http1_interim_response_head(http_interim_response_head(http_status::early_hints, distinct), buffer);
+    const auto* head = std::get_if<ruvia::prepared_http1_interim_response>(&interim);
+    ASSERT_NE(head, nullptr);
+    EXPECT_NE(head->head().find("a=1\r\nset-cookie: A=2\r\n"), std::string_view::npos);
+    constexpr std::array duplicate{http_header_view{"Set-Cookie", "a=1"}, http_header_view{"set-cookie", "a=2"}};
+    EXPECT_TRUE(interim_rejects_untouched(duplicate, '#'));
+
+    http_response cached;
+    constexpr std::array received{http_header_view{"Set-Cookie", "sid =old; Path=/"}, http_header_view{"Set-Cookie", "opaque"}, http_header_view{"Set-Cookie", "sid=other; Path=/app"}};
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, received));
+    http_response copy;
+    copy.header("Set-Cookie", "sid=local");
+    copy.transfer_headers_from(cached, http_response_header_transfer::apply);
+    EXPECT_NE(emit_buffered(copy).find("Set-Cookie: sid =old; Path=/\r\nSet-Cookie: opaque\r\nSet-Cookie: sid=other; Path=/app\r\n"), std::string::npos);
+    copy.set_cookie(ruvia::set_cookie_plan("sid", "new"));
+    cached.transfer_headers_from(generated, http_response_header_transfer::merge);
+    ASSERT_EQ(copy.headers().size(), 2U);
+    ASSERT_EQ(cached.headers().size(), 2U);
+    EXPECT_EQ(copy.header("Set-Cookie"), "sid=new; Path=/");
+    EXPECT_EQ(cached.header("Set-Cookie"), valid);
+    EXPECT_EQ(copy.headers().begin()[1].value(), "opaque");
+    EXPECT_EQ(cached.headers().begin()[1].value(), "opaque");
 }
 
 TEST(Ruvia, http1_connect_and_upgrade_head_preparation) {

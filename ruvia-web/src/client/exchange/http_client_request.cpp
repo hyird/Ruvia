@@ -436,7 +436,7 @@ http_request_head_view client_request_policy::prepare_request(const http_client_
 
     // RFC 9110 §9.3.8: never add stored credentials to TRACE. The protocol
     // writer also rejects explicit credentials in newly generated requests.
-    // Stored cookies belong to the fixed origin (RFC 6265 §5.4): a tunnel to
+    // Stored cookies belong to the fixed origin (RFC 10025 §5.8): a tunnel to
     // another authority carries none.
     const auto* fixed = std::get_if<std::string>(&cookies_);
     if ((!fixed || !fixed->empty()) && request.method() != "TRACE" && addresses_origin(request)) {
@@ -449,8 +449,10 @@ http_request_head_view client_request_policy::prepare_request(const http_client_
         } else if (auto& jar = std::get<http_cookie_jar>(cookies_); !jar.empty()) {
             jar.visit_matching_cookies(request.target(), true, std::chrono::system_clock::now(), [&](std::string_view name, std::string_view value) {
                 begin_cookie();
-                cookies.append(name);
-                cookies.push_back('=');
+                if (!name.empty()) {
+                    cookies.append(name);
+                    cookies.push_back('=');
+                }
                 cookies.append(value);
             });
         }
@@ -1026,13 +1028,7 @@ namespace {
         ? (pool->config().dial_port_ != 0 ? pool->config().dial_port_ : (pool->config().scheme_ == http_scheme::https ? std::uint16_t{443} : std::uint16_t{80}))
         : std::uint16_t{80};
     const port_number validator_port(raw_port);
-    auto pending = resolver.resolve(std::move(host), validator_port, timeout, stop);
-    dns_resolve_result result;
-    if (auto* immediate = std::get_if<dns_resolve_result>(&pending)) {
-        result = std::move(*immediate);
-    } else {
-        result = co_await std::move(std::get<task<dns_resolve_result>>(pending));
-    }
+    const auto result = co_await resolver.resolve(std::move(host), validator_port, timeout, stop);
     if (stop.stop_requested() || result.error_ == asio::error::operation_aborted) {
         co_return tl::unexpected(http_client_failure(std::make_error_code(std::errc::operation_canceled), "HTTP DNS resolution cancelled", std::nullopt, nullptr, false));
     }

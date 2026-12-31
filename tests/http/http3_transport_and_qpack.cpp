@@ -464,6 +464,30 @@ TEST(Ruvia, http3_critical_stream_termination_and_transport_feedback) {
     }
 }
 
+TEST(Ruvia, http3_qpack_zero_maximum_allows_encoder_stream_but_not_capacity_updates) {
+    for (const bool server : {false, true}) {
+        for (const bool split : {false, true}) {
+            http3_peers peers({.settings_ = {.qpack_max_dtable_capacity_ = 0}}, {.settings_ = {.qpack_max_dtable_capacity_ = 0}});
+            auto& receiver = server ? peers.server_ : peers.client_;
+            const auto stream = server ? 6U : 7U;
+            http3_event_log log;
+            // Non-minimal stream type 0x02, then Set Dynamic Table Capacity(0).
+            constexpr std::string_view wire = "\x40\x02\x20";
+            if (split) {
+                for (const char& byte : wire.substr(0, 2)) {
+                    const auto read = receive_http3_wire(receiver, stream, std::string_view(&byte, 1), false, peers.timestamp_, log);
+                    ASSERT_EQ(read.status_, ruvia::http3_transport_status::accepted);
+                    EXPECT_EQ(read.credit_bytes_, 1U);
+                }
+            }
+            const auto result = receive_http3_wire(receiver, stream, split ? wire.substr(2) : wire, false, peers.timestamp_, log);
+            EXPECT_EQ(result.status_, ruvia::http3_transport_status::protocol_error);
+            EXPECT_EQ(result.error_code_, ruvia::http3_error_code::qpack_encoder_stream_error);
+            EXPECT_EQ(receiver.connection_error(), result.error_code_);
+        }
+    }
+}
+
 TEST(Ruvia, http3_qpack_deferred_data_is_owned_when_direct_data_is_borrowed) {
     http3_peers peers;
     ASSERT_TRUE(peers.exchange_settings());

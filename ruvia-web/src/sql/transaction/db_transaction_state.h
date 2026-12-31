@@ -17,6 +17,7 @@
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
+#include "ruvia/value_or_task.h"
 #include "sql/execution/db_connection_lease.h"
 #include "sql/query/db_query_plan.h"
 #include "sql/transaction/db_operation_state.h"
@@ -79,12 +80,12 @@ public:
     template <bool commit_lease>
     [[nodiscard]] task<void> start_finish(operation_options options);
     void cancel_idle_session() noexcept;
-    [[nodiscard]] std::optional<task<void>> finish_session(std::exception_ptr failure);
+    [[nodiscard]] value_or_task<void> finish_session(std::exception_ptr failure);
     template <typename result_type, bool exec_statement>
     [[nodiscard]] task<result_type> run_statement(prepared_db_statement statement, db_statement_policy policy, operation_options options = {}, savepoint_op sp_op = savepoint_op::none, std::string savepoint_name = {}, statement_context context = statement_context::direct);
     [[nodiscard]] task<void> run_identifier_command(std::string_view prefix, std::string_view name, operation_options options, savepoint_op sp_op = savepoint_op::none, statement_context context = statement_context::direct);
     [[nodiscard]] task<void> recover_savepoint(std::string_view name);
-    [[nodiscard]] std::optional<task<void>> retire_after_savepoint_failure(operation_guard_type& operation, std::exception_ptr failure);
+    [[nodiscard]] value_or_task<void> retire_after_savepoint_failure(operation_guard_type& operation, std::exception_ptr failure);
 
     // The linked token must outlive the operation carrying it. Registration is
     // bound once to this address, never to a movable transaction facade.

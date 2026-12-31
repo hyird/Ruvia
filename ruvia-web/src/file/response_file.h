@@ -15,7 +15,6 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
-#include <variant>
 
 #include "ruvia/blocking_pool.h"
 #include "ruvia/borrowed_text.h"
@@ -28,6 +27,7 @@
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
+#include "ruvia/value_or_task.h"
 #include "ruvia/worker_ref.h"
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -854,7 +854,7 @@ public:
     // Validates the first file range without reading any payload bytes, so a
     // transport can commit its head before acquiring flow-control credit.
     // Starts once; an unsettled result must be awaited before using the source.
-    [[nodiscard]] std::variant<bool, task<bool>> open_first();
+    [[nodiscard]] value_or_task<bool> open_first();
 
     // Yields the body in order: in-memory segments as borrowed views, file
     // ranges as read-ahead buffers of at most `max_bytes` (nonzero). `failed`
@@ -949,7 +949,7 @@ private:
     struct native_reader;
 
     static void read_ahead(read_state& state, std::size_t bytes, bool completes_range);
-    [[nodiscard]] std::variant<bool, task<bool>> fill(std::size_t bytes, bool completes_range, operation_deadline deadline = {});
+    [[nodiscard]] value_or_task<bool> fill(std::size_t bytes, bool completes_range, operation_deadline deadline = {});
     [[nodiscard]] task<bool> fill_native(std::size_t bytes, bool completes_range, operation_deadline deadline);
     [[nodiscard]] task<bool> fill_offloaded(std::size_t bytes, bool completes_range, operation_deadline deadline);
     [[nodiscard]] bool settle_read();

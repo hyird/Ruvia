@@ -14,7 +14,6 @@
 #include <system_error>
 #include <type_traits>
 #include <utility>
-#include <variant>
 
 #include <asio/append.hpp>
 #include <asio/associator.hpp>
@@ -622,12 +621,7 @@ task<client_transport_result> client_tcp_transport::connect_socket(operation_dea
     } else if (literal_endpoint_) {
         resolved.literal_ = literal_endpoint_;
     } else {
-        auto pending = resolver_.resolve_impl(endpoint_.host_, endpoint_.port_, timeout, {}, {}, retain_dns_io_);
-        if (auto* immediate = std::get_if<dns_resolve_result>(&pending)) {
-            resolved = std::move(*immediate);
-        } else {
-            resolved = co_await std::move(std::get<task<dns_resolve_result>>(pending));
-        }
+        resolved = co_await resolver_.resolve_impl(endpoint_.host_, endpoint_.port_, timeout, {}, {}, retain_dns_io_);
     }
     if (abort_reason_ != client_abort_reason::none || read_.deadline_.expired() || timeout.expired()) {
         co_return finish(read_, timeout, {}, 0, client_transport_status::resolve_failed);

@@ -435,7 +435,7 @@ TEST(Ruvia, http_client_retains_final_head_cookies_and_ignores_slow_body_rollbac
         auto s1 = co_await origin.acceptor().async_accept(asio::use_awaitable);
         auto w1 = origin.watch_scoped(s1.lowest_layer());
         replacement_reqs[0] = co_await read_http_head(s1);
-        co_await write_bytes(s1, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\nSet-Cookie: sid=new; Path=/scope\r\n\r\n");
+        co_await write_bytes(s1, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\nSet-Cookie: sid=new; Path=/scope\r\nSet-Cookie: legacy; Path=/\r\n\r\n");
         co_await origin.wait_for_release();
         co_await write_bytes(s0, "x");
         auto s2 = co_await origin.acceptor().async_accept(asio::use_awaitable);
@@ -458,7 +458,7 @@ TEST(Ruvia, http_client_retains_final_head_cookies_and_ignores_slow_body_rollbac
         EXPECT_TRUE(unwrap_client(co_await chk.bytes()).empty());
     });
     EXPECT_NE(replacement_reqs[0].find("sid=old"), std::string::npos);
-    EXPECT_NE(replacement_reqs[1].find("sid=new"), std::string::npos);
+    EXPECT_NE(replacement_reqs[1].find("\r\ncookie: sid=new; legacy\r\n"), std::string::npos);
     EXPECT_EQ(replacement_reqs[1].find("sid=old"), std::string::npos);
 }
 

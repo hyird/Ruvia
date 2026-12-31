@@ -514,6 +514,23 @@ TEST(Ruvia, ws_client_handshake_request_response_and_subprotocol_matrix) {
     }
 }
 
+TEST(Ruvia, ws_http1_client_omits_only_an_empty_query_from_the_resource_name) {
+    const http_origin_view origin(http_scheme::https, {.host_ = "example.test"});
+    const websocket_client_negotiation negotiation({});
+    std::array<char, 24> key{};
+    (void)base64_encode(key, as_bytes(sample_nonce));
+    std::array<char, 1024> buffer{};
+    const auto expect_target = [&](std::string_view target, std::string_view request_line, http_request_field_source source = http_request_field_source::generated) {
+        const auto result = prepare_http1_websocket_client_request(origin, target, key, negotiation, {}, buffer, source);
+        const auto* request = std::get_if<prepared_http1_client_request>(&result);
+        ASSERT_NE(request, nullptr);
+        EXPECT_TRUE(request->head().starts_with(request_line)) << request->head();
+    };
+    expect_target("/chat?", "GET /chat HTTP/1.1\r\n");
+    expect_target("/chat??", "GET /chat?? HTTP/1.1\r\n");
+    expect_target("/chat?", "GET /chat? HTTP/1.1\r\n", http_request_field_source::forwarded);
+}
+
 TEST(Ruvia, ws_client_request_rejects_noncanonical_nonce_and_extra_offers) {
     const http_origin_view origin(http_scheme::https, {.host_ = "example.test"});
     const websocket_client_negotiation neg({});

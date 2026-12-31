@@ -13,7 +13,6 @@
 #include <system_error>
 #include <type_traits>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <asio/error.hpp>
@@ -27,6 +26,7 @@
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
+#include "ruvia/value_or_task.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
@@ -163,8 +163,6 @@ struct dns_resolve_result final {
     std::error_code error_{};
 };
 
-using dns_resolve_operation = std::variant<dns_resolve_result, task<dns_resolve_result>>;
-
 // Offloads blocking system `getaddrinfo` queries onto the worker's bounded
 // blocking pool with worker-local singleflight coalescing and bounded
 // positive/negative TTL caching, while resolving numeric IP literals and fresh
@@ -181,12 +179,12 @@ public:
 
     template <typename host_type>
         requires(std::constructible_from<std::string_view, const std::remove_reference_t<host_type>&> && std::constructible_from<std::string, host_type&&>)
-    [[nodiscard]] dns_resolve_operation resolve(host_type&& host, port_number port, const operation_deadline& timeout, stop_token stop = {}) & RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] value_or_task<dns_resolve_result> resolve(host_type&& host, port_number port, const operation_deadline& timeout, stop_token stop = {}) & RUVIA_LIFETIMEBOUND {
         return resolve(std::forward<host_type>(host), port, timeout, dns_resolve_options{}, std::move(stop));
     }
     template <typename host_type>
         requires(std::constructible_from<std::string_view, const std::remove_reference_t<host_type>&> && std::constructible_from<std::string, host_type&&>)
-    [[nodiscard]] dns_resolve_operation resolve(host_type&& host, port_number port, const operation_deadline& timeout, dns_resolve_options resolve_options, stop_token stop = {}) & RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] value_or_task<dns_resolve_result> resolve(host_type&& host, port_number port, const operation_deadline& timeout, dns_resolve_options resolve_options, stop_token stop = {}) & RUVIA_LIFETIMEBOUND {
         return resolve_impl(std::forward<host_type>(host), port, timeout, resolve_options, std::move(stop), false);
     }
 
@@ -198,7 +196,7 @@ private:
     friend class client_tcp_transport;
 
     template <typename host_type>
-    [[nodiscard]] dns_resolve_operation resolve_impl(host_type&& host, port_number port, const operation_deadline& timeout, dns_resolve_options resolve_options, stop_token stop, bool retain_io) {
+    [[nodiscard]] value_or_task<dns_resolve_result> resolve_impl(host_type&& host, port_number port, const operation_deadline& timeout, dns_resolve_options resolve_options, stop_token stop, bool retain_io) {
         require_valid_resolve_call(resolve_options);
         if (stop.stop_requested()) {
             return dns_resolve_result{.error_ = asio::error::operation_aborted};

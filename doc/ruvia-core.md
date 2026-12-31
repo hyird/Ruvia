@@ -20,11 +20,11 @@
   - [2.6 成功、错误、取消与回收](#26-成功错误取消与回收)
   - [2.7 超时与取消输入](#27-超时与取消输入)
   - [2.8 内存与分配器](#28-内存与分配器)
-- [3. 协程与任务](#3-协程与任务)：`task.h`、`task_group.h`、`asio_completion.h`、`asio_bridge.h`、`capability_scope.h`、`task_combinators.h`
+- [3. 协程与任务](#3-协程与任务)：`task.h`、`task_group.h`、`asio_completion.h`、`asio_bridge.h`、`capability_scope.h`、`task_combinators.h`、`value_or_task.h`
 - [4. 事件循环与 Worker](#4-事件循环与-worker)：`root_task.h`、`worker_pool.h`、`worker_completion_node.h`、`worker_ref.h`、`worker_runtime.h`、`allocator.h`、`failure_report.h`
 - [5. 生命周期标注、投递结果与可调用包装](#5-生命周期标注投递结果与可调用包装)：`lifetimebound.h`、`delivery_result.h`、`move_only_function.h`、`function_ref.h`
 - [6. 取消、时长、定时与操作中断](#6-取消时长定时与操作中断)：`stop_token.h`、`timeout_duration.h`、`operation_options.h`、`worker_timer.h`、`worker_cancellation.h`、`lane_lease.h`、`operation_abort.h`
-- [7. Worker 等待与同步原语](#7-worker-等待与同步原语)：`wait_result.h`、`worker_signal.h`、`pool_lease.h`、`worker_wait.h`、`suspend_race.h`、`worker_channel.h`、`process_signal.h`、`async_semaphore.h`
+- [7. Worker 等待与同步原语](#7-worker-等待与同步原语)：`wait_result.h`、`worker_signal.h`、`pool_lease.h`、`worker_wait.h`、`suspend_race.h`、`worker_channel.h`、`process_signal.h`、`async_semaphore.h`、`async_event.h`
 - [8. 阻塞卸载](#8-阻塞卸载)：`blocking_pool_options.h`、`blocking_pool.h`
 - [9. 示例索引](#9-示例索引)
 
@@ -119,6 +119,7 @@ flowchart LR
 | `ruvia/asio_bridge.h` | Asio 互操作 | `task_completion_result`、`asio_abandoned_completion`、`asio_completion_awaiter`、`async_asio`、`asio_executor`、`asio_context`、`worker_attachment_options`、`worker_attachment`、`worker_runner_guard`、`async_start`、`as_awaitable` | [3.4](#api-asio-bridge-h) |
 | `ruvia/capability_scope.h` | 宿主操作域 | `capability_expire_member`、`capability_member_owner`、`capability_scope`、`capability_scope::join_operation`、`capability_link`、`capability_registration` | [3.5](#api-capability-scope-h) |
 | `ruvia/task_combinators.h` | 协程组合原语 | `run_task_group`、`when_all`、`when_any`、`call_on`、`sync_wait` | [3.6](#api-task-combinators-h) |
+| `ruvia/value_or_task.h` | 立即值或冷任务 | `value_or_task` | [3.7](#api-value-or-task-h) |
 | `ruvia/root_task.h` | 根任务与停机回调 | `root_task`、`worker_submit_rejected`、`worker_submit_result`、`worker_stop_registration` | [4.1](#api-root-task-h) |
 | `ruvia/worker_pool.h` | 自管 Worker 池 | `worker_pool_options`、`worker_pool` | [4.2](#api-worker-pool-h) |
 | `ruvia/worker_completion_node.h` | 侵入式完成节点 | `worker_completion_node` | [4.3](#api-worker-completion-node-h) |
@@ -145,6 +146,7 @@ flowchart LR
 | `ruvia/worker_channel.h` | 跨线程 / 跨 Worker 通道 | `channel_send_status`、`channel_send_result`、`worker_channel_value`、`worker_oneshot_value`、`worker_channel_sender`、`worker_channel`、`worker_oneshot_sender`、`worker_oneshot`、`make_worker_oneshot` | [7.6](#api-worker-channel-h) |
 | `ruvia/process_signal.h` | 进程信号回调与停止请求 | `process_signal_watcher` | [7.7](#api-process-signal-h) |
 | `ruvia/async_semaphore.h` | 跨 Worker 并发配额 | `async_semaphore`、`async_semaphore::permit` | [7.8](#api-async-semaphore-h) |
+| `ruvia/async_event.h` | 跨 Worker 一次性完成广播 | `async_event`、`async_event::wait_operation` | [7.9](#api-async-event-h) |
 | `ruvia/blocking_pool_options.h` | 阻塞池配置 | `blocking_pool_options` | [8.1](#api-blocking-pool-options-h) |
 | `ruvia/blocking_pool.h` | 阻塞卸载 | `blocking_result_value`、`blocking_pool_stats`、`blocking_pool`、`blocking_status`、`describe_blocking_status`、`blocking_operation_rejected`、`blocking_result`、`blocking_callable`、`run_blocking`、`run_blocking_joined` | [8.2](#api-blocking-pool-h) |
 
@@ -171,9 +173,9 @@ flowchart LR
 - **Worker 亲和与校验时机切分**：
   - **构造期预检**：`task_group`、`capability_scope`、`worker_signal`、`pool_lease_scheduler` 在构造时仅校验 `worker_ref.valid()`（空句柄同步抛 `std::invalid_argument`），可在非绑定线程预构造；非空 `task_group`、`capability_scope` 或仍链入作用域的 `capability_link` / 冷 `task` 在非绑定 Worker 线程关闭或析构触发 `std::terminate()`。
   - **调用期同步校验 `worker.is_current()`（异线程立即同步抛 `std::logic_error`）**：创建冷等待物的 `task_group::join()`、`worker_signal::wait()`（二者在 `await_ready()` 再次校验），以及同步亲和入口 `pool_lease_scheduler::try_acquire`、`task_group::spawn`、`capability_scope::attach`、`capability_link` / `capability_registration` 有参构造与 `bind`、`worker_signal::notify`、`worker_timer_registration::schedule`、`wait_bounds::start`、`worker_cancellation_registration` 有参构造 / `arm`、`operation_abort_guard` 构造、`process_signal_watcher` 构造。
-  - **`co_await` 启动期校验（创建冷等待物或冷 `task` 时不检亲和，推迟至 `await_ready` / `await_suspend` / 协程体首部抛 `std::logic_error`）**：`capability_scope::close_and_join()`、`yield`、`run_task_group`、`when_all`、`when_any`、`sleep_for` / `sleep_until`、`pool_lease_scheduler::acquire`、`async_semaphore::acquire`、`run_blocking` / `run_blocking_joined`、`worker_runtime::async_join`、`async_asio(worker, initiate)`，以及经 `capability_scope::attach` 绑定的冷 `task<T>`。
+  - **`co_await` 启动期校验（创建冷等待物或冷 `task` 时不检亲和，推迟至 `await_ready` / `await_suspend` / 协程体首部抛 `std::logic_error`）**：`capability_scope::close_and_join()`、`yield`、`run_task_group`、`when_all`、`when_any`、`sleep_for` / `sleep_until`、`pool_lease_scheduler::acquire`、`async_semaphore::acquire`、`async_event::wait`、`run_blocking` / `run_blocking_joined`、`worker_runtime::async_join`、`async_asio(worker, initiate)`，以及经 `capability_scope::attach` 绑定的冷 `task<T>`。
   - **单 Worker 无锁同步成员（跨线程并发调用无运行时检查、属数据竞争 UB）**：`pool_lease_scheduler` 的 `close()`、`closed()`、`leased_count()`，以及 `task_group` 的 `size()`、`empty()` 与停止控制。有效 `pool_lease` 只能在绑定 Worker 上归还，包括析构和移动赋值归还被覆盖的租约；违约触发 `std::terminate()`。
-- **跨线程安全入口**：`worker_ref` 的投递、提交、上报、清理、停机注册与延迟/侵入式完成方法、`stop_source::request_stop`、`async_semaphore` 的获取、查询与关闭、`blocking_pool::post`、`worker_pool::request_stop`、`worker_attachment::request_stop`、`process_signal_watcher::cancel()` 与析构，以及非 Worker 线程上的 `root_task::wait` / `wait_for` / `take_value`。
+- **跨线程安全入口**：`worker_ref` 的投递、提交、上报、清理、停机注册与延迟/侵入式完成方法、`stop_source::request_stop`、`async_semaphore` 的获取、查询与关闭、`async_event` 的发布、查询与创建等待、`blocking_pool::post`、`worker_pool::request_stop`、`worker_attachment::request_stop`、`process_signal_watcher::cancel()` 与析构，以及非 Worker 线程上的 `root_task::wait` / `wait_for` / `take_value`。
 - **跨线程数据**：只传独立所有权数据或不可变快照；不得把 Worker 局部状态的引用交给其他线程。
 - **停止回调线程**：普通停止回调在请求停止的线程执行。操作 Worker 局部状态时，用 [`worker_cancellation_registration`](#api-worker-cancellation-h) 将回调限定在所属 Worker。
 - **阻塞卸载**：阻塞或 CPU 密集型调用必须经 [`run_blocking`](#api-blocking-pool-h) 卸载；闭包按值或移动拥有全部输入，严禁访问 Worker 局部状态。Web 请求上下文的封装入口见 [ruvia-web.md](ruvia-web.md#api-context-h)。
@@ -194,7 +196,7 @@ flowchart LR
 - **协作式取消**：取消只能经停止令牌、`task_group::request_stop()` 或 `operation_options::stop_token_` 请求；请求后仍必须 `co_await` 或 `join` 等待任务退出。
 - **放弃根任务**：析构未 `take_value()` 的 `root_task` 不销毁挂起帧。事件循环继续拥有任务直到完成，并在停机退役前销毁仍由循环独占的结果，使结果析构提交的 `defer_cleanup` 得以执行。未观察的失败交给循环失败出口。
 - **宿主绑定任务**：Web 请求、客户端、数据库与 Redis 等宿主通过 [`capability_scope::attach`](#api-capability-scope-h) 将冷任务挂接到操作域并返回同一 `task<T>`，保持全库统一单指针任务句柄（`sizeof(task<T>) == sizeof(void*)`）。
-- **冷操作等待物**：`task_group::join_operation`、`capability_scope::join_operation`、`yield_operation`、`sleep_operation`、`worker_signal::wait_operation`、`pool_lease_acquire_operation` 遵循同一规则（[`asio_completion_awaiter`](#api-asio-bridge-h) 除**不可移动**外共享同套单次、禁取址与挂起析构守卫规则）：
+- **冷操作等待物**：`value_or_task<T>`、`task_group::join_operation`、`capability_scope::join_operation`、`yield_operation`、`sleep_operation`、`worker_signal::wait_operation`、`pool_lease_acquire_operation` 遵循同一规则（[`asio_completion_awaiter`](#api-asio-bridge-h) 和 [`async_event::wait_operation`](#api-async-event-h) 除**不可移动**外共享同套单次、禁取址与挂起析构守卫规则）：
   - **单次**：首次进入 `await_ready()` 即消耗启动机会（`asio_completion_awaiter` 在 `await_suspend()` 消耗）。即使亲和校验失败也不可重试；重复启动或启动移后源抛 `std::logic_error`。亲和失败不消费待决通知、租约槽位或作用域的汇合权。
   - **移动**：只能移动尚未尝试启动的等待物；移动已启动（含校验失败或同步完成）的等待物或再次移动移后源触发 `std::terminate()`。
   - **取址**：一元 `operator&` 已删除，防止保存已发布的等待物地址。
@@ -209,6 +211,7 @@ flowchart LR
 | --- | --- |
 | `pool_lease::release` / `pool_lease_scheduler::close` | 在调用返回前提交租约或 `closed`，协程经完成通道在后续轮次恢复 |
 | `async_semaphore::permit::release` / `async_semaphore::close` | 在调用返回前提交许可或 `closed`，挂起者在各自 Worker 的后续轮次恢复 |
+| `async_event::set` / 析构 | 一次提交全部在等结果，挂起者在各自 Worker 的后续轮次恢复 |
 | `worker_signal::notify` | 摘下全部等待者，按 FIFO 顺序经完成通道在后续轮次恢复 |
 | `task_group` 子任务完成 | 在后续轮次结算失败、回收帧；最后一个子任务结算后，另行投递已挂起的 `join`。若外部循环已解除挂载，则在当前的子任务结算轮次完成 `join` |
 | `capability_scope::close_and_join` | 最后一个已启动挂接操作与能力清理回调退役后，经完成通道在后续轮次恢复（外部循环已脱离上下文时内联恢复） |
@@ -591,6 +594,20 @@ int first_value() {
     });
 }
 ```
+
+<a id="api-value-or-task-h"></a>
+### 3.7 `value_or_task.h`
+
+源码：[../ruvia-core/include/ruvia/value_or_task.h](../ruvia-core/include/ruvia/value_or_task.h)。`value_or_task<T>` 用于既可能立即给出结果、也可能需要启动冷任务的接口。两条路径都写成 `auto result = co_await operation;`，不需要创建包装协程。它本身是[单次等待物](#22-惰性任务与冷操作)，不是可提交给 `spawn` 或 `submit` 的 `task`。
+
+| 声明 / 操作 | 契约 |
+| --- | --- |
+| `using value_type = T;` | `T` 为 `void` 或非 cv 限定的可移动构造对象 |
+| 从 `T` 构造；`value_or_task<void>() noexcept` | 直接持有结果；`void` 默认构造表示已经完成。立即路径不挂起，不分配协程帧 |
+| `value_or_task(task<T>&&) noexcept` | 接管冷任务，不启动它。任务仍受原有 Worker、作用域、借用与销毁约束 |
+| `value_or_task(value_or_task&&)` | 只能转移冷等待物，不可复制或赋值；移动负载抛出时源也已消费 |
+| `bool ready() const noexcept` | 只判断是否持有立即结果，不启动、不消费；任务分支、移后或已消费均为 `false`。不表示成功与否 |
+| `await_ready()` / `await_suspend(continuation)` / `await_resume()` | 直接 `co_await` 临时量或具名等待物。立即分支移出 `T`，任务分支对称转移并返回 `T`，`void` 不返回值；任务失败或提取抛出均传播异常并退役结果。移后或重复等待抛 `std::logic_error` |
 
 ---
 
@@ -1533,6 +1550,21 @@ ruvia::task<ruvia::wait_result<std::uintmax_t>> limited_file_size(
     co_return ruvia::wait_result<std::uintmax_t>::from_value(std::move(result).take_value());
 }
 ```
+
+<a id="api-async-event-h"></a>
+### 7.9 `async_event.h`
+
+源码：[../ruvia-core/include/ruvia/async_event.h](../ruvia-core/include/ruvia/async_event.h)。`async_event` 表示一次共享工作的完成。与可反复通知的 `worker_signal` 不同，完成后不可复位，所有等待者都能观察同一次发布。新一轮工作使用新事件。
+
+| 声明 | 契约 |
+| --- | --- |
+| `async_event()` / `~async_event()` | 初始未发布，不可复制或移动。未发布就析构时，仍在等待的操作收到 `closed`；已经创建的冷等待物也能安全启动，已发布结果不被撤销 |
+| `void set() noexcept` | 任意线程发布，重复调用无副作用。先写好共享结果再发布；返回 `value` 的等待者可读取发布前的写入。已挂起者只在各自 Worker 恢复 |
+| `bool is_set() const noexcept` | 任意线程查询是否已经发布，不消费通知 |
+| `wait_operation wait(worker_ref worker, operation_options options = {}) const&` | 返回不可复制、不可移动的冷等待物，持有等待状态、Worker 和选项。`co_await event.wait(worker, options)` 返回 [`wait_status`](#api-wait-result-h)，在 `worker` 上启动；不接受临时事件 |
+
+- 每个等待独立处理 `cancelled`、`timed_out` 和 `worker_stopping`，不取消共享工作或其他等待者。未设截止期时不启动定时器。
+- 启动和发布时先检查该等待者是否已中断；未中断的迟到等待者立即得到 `value`。已经提交的结果不因恢复前发生的取消或停机而改变。
 
 ---
 

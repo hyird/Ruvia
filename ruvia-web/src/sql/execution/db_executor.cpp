@@ -14,7 +14,6 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include "sql/cache/db_query_cache.h"
@@ -68,9 +67,7 @@ task<std::conditional_t<exec_statement, db_exec_result, db_rows>> complete_write
         failure = std::current_exception();
     }
     auto* cache = commit == detail::db_statement_commit::none ? nullptr : backend.cache_;
-    if (auto cleanup = detail::settle_db_writes(cache, writes, backend.io_metrics_, std::move(failure), "invalidating cache after failed database statement")) {
-        co_await std::move(*cleanup);
-    }
+    co_await detail::settle_db_writes(cache, writes, backend.io_metrics_, std::move(failure), "invalidating cache after failed database statement");
     co_return std::move(*result);
 }
 
@@ -268,9 +265,7 @@ task<db_stream_result> db_executor::query_stream_prepared(detail::db_pool_ref_ty
         failure = std::current_exception();
     }
     if (failure != nullptr) {
-        if (auto cleanup = detail::settle_db_writes(cache, writes, io_metrics, std::move(failure), "invalidating cache after failed streaming database statement")) {
-            co_await std::move(*cleanup);
-        }
+        co_await detail::settle_db_writes(cache, writes, io_metrics, std::move(failure), "invalidating cache after failed streaming database statement");
         std::terminate();  // unreachable: settle_db_writes rethrows non-null failure
     }
     result_value->bind_capability_scope(capability_scope, io_metrics, std::move(request_link), std::move(request_stop));
@@ -336,9 +331,7 @@ task<void> db_executor::execute_in_connection(
     auto cleanup = state->finish_session(std::move(failure));
     scope.close();
     state.reset();
-    if (cleanup) {
-        co_await std::move(*cleanup);
-    }
+    co_await cleanup;
 }
 
 #ifdef RUVIA_ENABLE_POSTGRESQL
@@ -527,12 +520,7 @@ task<db_query_result<with_count>> execute_db_query_plan(db_query_plan plan, db_q
         }
         auto step_options = db_remaining_options(options, deadline_value);
         if (step.cache_key_.has_value()) {
-            auto result = start_cached_query(step, backend, policy, std::move(step_options), deadline_value);
-            if (auto* ready = std::get_if<db_rows>(&result)) {
-                results[index].emplace(std::move(*ready));
-            } else {
-                results[index].emplace(co_await std::get<task<db_rows>>(std::move(result)));
-            }
+            results[index].emplace(co_await start_cached_query(step, backend, policy, std::move(step_options), deadline_value));
         } else if (backend.cache_ != nullptr && transaction == nullptr) {
             results[index].emplace(co_await start_observed_statement<false>(step_options, {}, backend, std::move(step.statement_), policy));
         } else {

@@ -22,6 +22,7 @@
 #include "redis/connection/redis_config_storage.h"
 #include "redis/connection/redis_connection.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/detail/worker_io_timer.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/redis_executor.h"
@@ -74,7 +75,7 @@ public:
         return slots_.worker();
     }
 
-    task<void> execute_wire(redis_request_wire wire, redis_reply_target target, const operation_deadline& deadline, stop_token stop, std::optional<timeout_duration> reply_timeout = std::nullopt);
+    task<void> execute_wire(redis_request_wire wire, redis_reply_target target, const operation_deadline& deadline, stop_token stop, std::optional<timeout_duration> reply_timeout = std::nullopt, retained_io_token retained_io = {});
     task<void> execute_direct(redis_owned_command command, redis_direct_sink& sink, operation_options options, request_io_metrics* io_metrics);
     task<bool> execute_watched_transaction(redis_owned_command watch_command, function_ref<task<void>(redis_watch_session&)> callback, redis_watch_options watch_options, operation_options options, request_io_metrics* io_metrics);
     task<std::vector<redis_value>> execute_pipeline(redis_batch_wire commands, operation_options options, request_io_metrics* io_metrics, redis_batch_mode mode);
@@ -147,7 +148,7 @@ private:
     };
     task<transaction_reply> execute_transaction(std::size_t slot, redis_batch_wire& commands, const operation_deadline& deadline);
     task<void> execute_exclusive_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, std::optional<timeout_duration> reply_timeout, stop_token stop_token_value);
-    task<void> execute_shared_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, stop_token stop_token_value);
+    task<void> execute_shared_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, stop_token stop_token_value, retained_io_token retained_io);
 
     void join_shared_slot(shared_member& member);
     void sync_shared_slot_load(std::size_t slot) noexcept;
@@ -184,7 +185,6 @@ task<result_type> redis_pool::execute_decoded(source_type source, decoder_type d
 
 // Pre-encoded EVALSHA call plus its trailing argument offset (see
 // redis_encoded_script_call). `io_metrics` is null outside a request.
-[[nodiscard]] task<redis_value> execute_redis_script(redis_pool& pool, redis_script script, redis_encoded_script_call call, request_io_metrics* io_metrics, operation_options options);
+[[nodiscard]] task<redis_value> execute_redis_script(redis_pool& pool, redis_script script, redis_encoded_script_call call, request_io_metrics* io_metrics, operation_options options, retained_io_token retained_io = {});
 [[nodiscard]] task<void> execute_redis_script_direct(redis_pool& pool, redis_script script, redis_encoded_script_call call, redis_direct_sink& sink, request_io_metrics* io_metrics, operation_options options);
-
 }  // namespace ruvia::detail

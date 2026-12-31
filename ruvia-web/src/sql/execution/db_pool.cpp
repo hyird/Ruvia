@@ -15,7 +15,6 @@
 #include <system_error>
 #include <type_traits>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include "host/config_validation.h"
@@ -737,13 +736,7 @@ task<db_resolved_addresses_type> db_pool<driver_type>::resolve_host(std::size_t 
     db_slot_active_wait_guard active_resolve(slot_ref);
     // dns_resolver already bounds the lookup and every singleflight follower
     // by this absolute deadline. The slot only needs to route cancellation.
-    auto pending = slot_ref.resolver_.resolve(config_.host_, port_number(config_.port_), deadline_value);
-    dns_resolve_result completion;
-    if (auto* immediate = std::get_if<dns_resolve_result>(&pending)) {
-        completion = std::move(*immediate);
-    } else {
-        completion = co_await std::move(std::get<task<dns_resolve_result>>(pending));
-    }
+    const auto completion = co_await slot_ref.resolver_.resolve(config_.host_, port_number(config_.port_), deadline_value);
     leases_.throw_if_aborted(index);
     if (slot_ref.close_requested_) {
         throw closing_error();

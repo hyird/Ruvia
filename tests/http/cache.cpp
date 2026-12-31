@@ -667,11 +667,10 @@ TEST(RuviaHttpPublicApi, cache_304_freshening_header_merge_aliasing_and_atomicit
         target.set("Age", "56");
         ASSERT_TRUE(ruvia::merge_http_304_response_headers(target, pos_val));
         const auto res = target.headers();
-        ASSERT_GE(res.size(), 7U);
-        EXPECT_TRUE(res[0].value() == "preserved" && res[1].value() == "Sun, 06 Nov 1994 08:51:37 GMT" && res[2].value() == "first" && res[3].value() == "/current" && res[5].value() == "second" && res[6].value() == "sid=other; Path=/other");
+        ASSERT_EQ(res.size(), 8U);
+        EXPECT_TRUE(res[0].value() == "preserved" && res[1].value() == "Sun, 06 Nov 1994 08:51:37 GMT" && res[2].value() == "first" && res[3].value() == "/current" && res[5].value() == "second");
+        EXPECT_TRUE(res[4].value() == "sid=first; Path=/" && res[6].value() == "sid=other; Path=/other" && res[7].value() == "sid=last; Path=/");
     }
-    EXPECT_TRUE(raw_t.size() == 8U && raw_t[4].value() == "sid=first; Path=/" && raw_t[7].value() == "sid=last; Path=/");
-    EXPECT_TRUE(resp_t.size() == 7U && resp_t.begin()[4].value() == "sid=last; Path=/");
     resp_t.header("x-list", "collapsed");
     EXPECT_EQ(ruvia::find_unique_http_header(resp_t, "X-List").value_, "collapsed");
 

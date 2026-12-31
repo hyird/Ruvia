@@ -1,9 +1,7 @@
 #include <algorithm>
-#include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <new>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -11,7 +9,6 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <asio/ip/tcp.hpp>
@@ -34,55 +31,6 @@
 
 namespace ruvia::detail {
 namespace {
-
-// Zero-allocation awaiter unpacking dns_resolve_operation without introducing
-// an extra coroutine frame on the asynchronous path.
-class await_dns_resolve final {
-public:
-    explicit await_dns_resolve(dns_resolve_operation&& operation) :
-        immediate_(std::holds_alternative<dns_resolve_result>(operation)) {
-        if (immediate_) {
-            ::new (static_cast<void*>(std::addressof(storage_.immediate_))) dns_resolve_result(std::move(std::get<dns_resolve_result>(operation)));
-        } else {
-            ::new (static_cast<void*>(std::addressof(storage_.pending_))) task_awaiter<dns_resolve_result>(std::move(std::get<task<dns_resolve_result>>(operation)).operator co_await());
-        }
-    }
-    await_dns_resolve(const await_dns_resolve&) = delete;
-    await_dns_resolve& operator=(const await_dns_resolve&) = delete;
-    await_dns_resolve(await_dns_resolve&&) = delete;
-    await_dns_resolve& operator=(await_dns_resolve&&) = delete;
-    ~await_dns_resolve() {
-        if (immediate_) {
-            storage_.immediate_.~dns_resolve_result();
-        } else {
-            storage_.pending_.~task_awaiter();
-        }
-    }
-
-    [[nodiscard]] bool await_ready() const noexcept {
-        return immediate_ || storage_.pending_.await_ready();
-    }
-    [[nodiscard]] std::coroutine_handle<> await_suspend(std::coroutine_handle<> continuation) {
-        return storage_.pending_.await_suspend(continuation);
-    }
-    [[nodiscard]] dns_resolve_result await_resume() {
-        if (immediate_) {
-            return std::move(storage_.immediate_);
-        }
-        return storage_.pending_.await_resume();
-    }
-
-private:
-    union storage_type {
-        storage_type() noexcept {}
-        ~storage_type() {}
-        dns_resolve_result immediate_;
-        task_awaiter<dns_resolve_result> pending_;
-    };
-
-    bool immediate_;
-    storage_type storage_;
-};
 
 [[nodiscard]] bool is_primary_dial(const http_client_config_storage& config, std::string_view host, std::uint16_t port) noexcept {
     return port == config.dial_port_ && http_ascii_equals_ignore_case(host, config.dial_host_);
@@ -245,7 +193,7 @@ task<dns_resolve_result> http_client_pool::resolve_addresses(std::string_view ho
         result = dns_addresses_;
     } else {
         const auto revision = dns_revision_;
-        result = co_await await_dns_resolve(resolver.resolve(host, port, timeout, dns_stop_.token()));
+        result = co_await resolver.resolve(host, port, timeout, dns_stop_.token());
         if (primary && revision != dns_revision_) {
             validate_addresses(dns_addresses_);
             result = dns_addresses_;
@@ -292,7 +240,7 @@ task<tl::expected<void, http_client_failure>> http_client_pool::refresh_dns(std:
         const stop_token& cancellation = linked.options().stop_token_;
         const operation_deadline timeout(options.timeout_.has_value() ? options.timeout_ : self->config_.connect_timeout_);
         const auto revision = self->dns_revision_;
-        auto result = co_await await_dns_resolve(resolver.resolve(self->config_.dial_host_, port_number(self->config_.dial_port_), timeout, {.mode_ = dns_resolve_mode::refresh}, cancellation));
+        auto result = co_await resolver.resolve(self->config_.dial_host_, port_number(self->config_.dial_port_), timeout, {.mode_ = dns_resolve_mode::refresh}, cancellation);
         if (cancellation.stop_requested()) {
             co_return tl::unexpected(http_client_failure(std::make_error_code(std::errc::operation_canceled), "HTTP DNS refresh cancelled", std::nullopt, nullptr, false));
         }
@@ -368,7 +316,7 @@ task<void> http_client_pool::background_refresh_dns() {
             dns_resolver resolver(worker_);
             const operation_deadline timeout(config_.connect_timeout_);
             const auto revision = dns_revision_;
-            auto result = co_await await_dns_resolve(resolver.resolve(host, port, timeout, {.mode_ = dns_resolve_mode::refresh}, dns_stop_.token()));
+            auto result = co_await resolver.resolve(host, port, timeout, {.mode_ = dns_resolve_mode::refresh}, dns_stop_.token());
             if (closing_ || result.error_ || (!result.literal_ && result.addresses_.empty())) {
                 continue;
             }
