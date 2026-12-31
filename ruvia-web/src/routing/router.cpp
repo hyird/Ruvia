@@ -32,6 +32,7 @@
 #include "ruvia/http_tunnel.h"
 #include "ruvia/rate_limiting.h"
 #include "ruvia/request_stream.h"
+#include "ruvia/routes.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
 #include "ruvia/websocket.h"
@@ -224,7 +225,7 @@ public:
     borrowed_clients clients_;
 
 private:
-    friend class ::ruvia::router;
+    friend class route_registration_sink::guard;
     enum class phase : std::uint8_t { editable,
         registering,
         freezing,
@@ -312,6 +313,20 @@ private:
     std::optional<worker_state_registry> worker_states_;
 };
 
+route_registration_sink::guard::guard(router_state* owner) :
+    owner_(owner) {
+    if (owner_) {
+        owner_->require_editable();
+        owner_->phase_ = router_state::phase::registering;
+    }
+}
+
+route_registration_sink::guard::~guard() {
+    if (owner_) {
+        owner_->phase_ = router_state::phase::editable;
+    }
+}
+
 }  // namespace ruvia::detail
 
 namespace ruvia {
@@ -326,39 +341,12 @@ detail::router_state& router::editable_state() {
 }
 
 detail::route_registration_sink router::registration_sink() noexcept {
-    return detail::route_registration_sink(
-        state_->routes_,
-        detail::route_registration_hooks{
-            .context_ = state_.get(),
-            .require_editable_ =
-                [](void* raw) {
-        static_cast<detail::router_state*>(raw)->require_editable();
-    },
-            .begin_register_ =
-                [](void* raw) {
-        auto& state = *static_cast<detail::router_state*>(raw);
-        state.require_editable();
-        state.phase_ = detail::router_state::phase::registering;
-    },
-            .end_register_ =
-                [](void* raw) noexcept {
-        static_cast<detail::router_state*>(raw)->phase_ = detail::router_state::phase::editable;
-    },
-        });
+    return detail::route_registration_sink(state_->routes_, state_.get());
 }
 
 ::ruvia::router& ::ruvia::router::apply_routes(route_configurator configure) & {
-    auto& state = editable_state();
-    if (!configure) {
-        throw std::invalid_argument("route configurator must not be empty");
-    }
-    detail::route_collection staged;
-    {
-        [[maybe_unused]] auto guard = registration_sink().make_guard();
-        auto builder = detail::routes_access::make(staged);
-        configure(builder);
-    }
-    state.routes_.merge_from(std::move(staged));
+    auto guard = registration_sink().make_guard();
+    state_->routes_.merge_from(detail::stage_routes(configure));
     return *this;
 }
 

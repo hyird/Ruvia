@@ -3,12 +3,14 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -109,67 +111,60 @@ std::string_view require_extended_connect_protocol(std::string_view protocol) {
     return protocol;
 }
 
-std::size_t route_collection::ensure_controller(controller_descriptor descriptor) {
-    for (std::size_t index = 0; index < controllers_.size(); ++index) {
-        if (controllers_[index].type_key_ == descriptor.type_key_) {
-            return index;
+route_methods::route_methods(std::string_view token) :
+    route_methods(classify_http_method(token)) {
+    if (methods_[0] == http_known_method::connect) {
+        throw std::invalid_argument("CONNECT routes must use connect() or connect_protocol()");
+    }
+    if (methods_[0] == http_known_method::unknown) {
+        if (!is_valid_http_method_token(token)) {
+            throw std::invalid_argument("route method must be a valid HTTP token");
         }
+        extension_ = token;
     }
-    const auto slot = controllers_.size();
-    controllers_.push_back(descriptor);
-    return slot;
 }
 
-std::size_t route_collection::add_callable(callable_descriptor descriptor) {
-    const auto slot = callables_.size();
-    callables_.push_back(std::move(descriptor));
-    return slot;
+route_methods::route_methods(std::span<const http_known_method> methods) :
+    count_(0) {
+    if (methods.empty()) {
+        throw std::invalid_argument("routes::on requires at least one HTTP method");
+    }
+    std::uint32_t seen = 0;
+    for (const auto method : methods) {
+        if (static_cast<std::size_t>(method) >= routable_count) {
+            throw std::invalid_argument("routes::on requires routable HTTP methods");
+        }
+        const auto bit = http_known_method_bit(method);
+        if ((seen & bit) != 0) {
+            throw std::invalid_argument("routes::on requires distinct HTTP methods");
+        }
+        seen |= bit;
+        methods_[count_++] = method;
+    }
 }
 
-void route_collection::append_route(staged_route route) {
-    if (!is_valid_http_method_token(route.method_)) {
-        throw std::invalid_argument("route method must be a valid HTTP token");
-    }
-    routes_.push_back(std::move(route));
+route_collection stage_routes(route_configurator configure) {
+    route_collection batch;
+    routes builder(batch);
+    configure(builder);
+    return batch;
 }
 
 void route_collection::merge_from(route_collection&& other) {
-    if (other.routes_.empty()) {
+    if (routes_.empty()) {
+        routes_.swap(other.routes_);
         return;
     }
-    if (routes_.empty() && controllers_.empty() && callables_.empty()) {
-        *this = std::move(other);
-        return;
-    }
-    // Reserve the entire batch before publishing any descriptor. A failed
-    // registration must not leave an unreferenced factory in the next plan.
-    std::vector<std::size_t> controller_remap;
-    controller_remap.reserve(other.controllers_.size());
-    controllers_.reserve(controllers_.size() + other.controllers_.size());
-    const auto callable_offset = callables_.size();
-    callables_.reserve(callable_offset + other.callables_.size());
-    routes_.reserve(routes_.size() + other.routes_.size());
-    for (const auto& ctrl : other.controllers_) {
-        controller_remap.push_back(ensure_controller(ctrl));
-    }
-    for (auto& callable : other.callables_) {
-        callables_.push_back(std::move(callable));
+    // No user objects move: the declarations only transfer their owners.
+    // Grow before publishing the first route, including for repeated modules.
+    static_assert(std::is_nothrow_move_constructible_v<staged_route>);
+    const auto required = routes_.size() + other.routes_.size();
+    if (required > routes_.capacity()) {
+        routes_.reserve((std::max)(required, routes_.size() * 2));
     }
     for (auto& route : other.routes_) {
-        if (route.is_controller_) {
-            route.target_slot_ = controller_remap[route.target_slot_];
-        } else {
-            route.target_slot_ += callable_offset;
-        }
         routes_.push_back(std::move(route));
     }
-    other.clear();
-}
-
-void route_collection::clear() noexcept {
-    routes_.clear();
-    callables_.clear();
-    controllers_.clear();
 }
 
 std::string_view normalize_fallback_prefix(std::string_view prefix) {

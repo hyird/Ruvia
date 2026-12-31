@@ -5,9 +5,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -22,7 +22,6 @@
 #include "ruvia/context.h"
 #include "ruvia/detail/route_registration.h"
 #include "ruvia/http_error.h"
-#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_body_failure.h"
@@ -119,7 +118,7 @@ private:
         kind_(kind),
         config_(config) {}
     route_stream_handler::invoke_type invoke_;
-    std::string protocol_;
+    std::string_view protocol_;
     tunnel_request_kind kind_;
     http_tunnel_route_config config_;
 };
@@ -214,14 +213,6 @@ public:
     }
 
     [[nodiscard]] static route_endpoint tunnel(route_stream_handler::invoke_type invoke, std::string_view protocol, http_tunnel_route_config config) {
-        if (!protocol.empty()) {
-            if (!is_valid_http_header_name(protocol)) {
-                throw std::invalid_argument("CONNECT protocol must be an HTTP token");
-            }
-            if (http_ascii_equals_ignore_case(protocol, "websocket")) {
-                throw std::invalid_argument("websocket routes must use websocket()");
-            }
-        }
         const auto kind = classify_connect_tunnel(protocol);
         config = validate_tunnel_config(kind, config);
         return route_endpoint(tunnel_route_endpoint(invoke, protocol, kind, config));
@@ -262,8 +253,6 @@ public:
     }
 
 private:
-    friend class router;
-
     using value_type = std::variant<buffered_route_endpoint, response_stream_route_endpoint, websocket_route_endpoint, tunnel_route_endpoint>;
 
     template <typename endpoint_type>
@@ -282,9 +271,6 @@ class route_entry final {
 public:
     struct init_type final {
         std::size_t index_{0};
-        bool is_controller_{true};
-        std::size_t target_slot_{0};
-        inline_member_action member_action_{};
         http_known_method method_;
         // Non-empty only for an extension-method route, where it is the exact,
         // case-sensitive wire token (RFC 9110 9.1) and `method` is unknown.
@@ -298,9 +284,6 @@ public:
 
     route_entry(init_type init) :
         index_(init.index_),
-        is_controller_(init.is_controller_),
-        target_slot_(init.target_slot_),
-        member_action_(init.member_action_),
         method_(init.method_),
         method_token_(init.method_token_),
         path_(init.path_),
@@ -313,18 +296,6 @@ public:
 
     [[nodiscard]] std::size_t index() const noexcept {
         return index_;
-    }
-
-    [[nodiscard]] bool is_controller() const noexcept {
-        return is_controller_;
-    }
-
-    [[nodiscard]] std::size_t target_slot() const noexcept {
-        return target_slot_;
-    }
-
-    [[nodiscard]] const inline_member_action& member_action() const noexcept {
-        return member_action_;
     }
 
     [[nodiscard]] http_known_method method() const noexcept {
@@ -379,23 +350,20 @@ public:
     }
 
 private:
-    friend class router;
+    friend class route_plan_compiler;
     friend class route_table;
 
     struct param_binding final {
-        std::shared_ptr<const route_param_predicate> rule_;
+        const route_param_predicate* rule_;
         std::size_t capture_{};
     };
 
     [[nodiscard]] bool accepts(std::span<const std::string_view> values) const;
 
     std::size_t index_;
-    bool is_controller_;
-    std::size_t target_slot_;
-    inline_member_action member_action_;
     http_known_method method_;
-    std::string method_token_;
-    std::string path_;
+    std::string_view method_token_;
+    std::string_view path_;
     route_endpoint endpoint_;
     bool dynamic_{false};
     std::size_t max_request_body_bytes_{0};
@@ -407,6 +375,58 @@ private:
     std::size_t middleware_count_{0};
     bool conditional_middleware_{false};
 };
+
+// One open-addressed index owns static route identity. Compilation and
+// dispatch probe the same key, including extension tokens and CONNECT.
+class static_route_index final {
+public:
+    void build(std::span<const route_entry> routes);
+
+    [[nodiscard]] static std::uint64_t path_hash(std::string_view path) noexcept;
+    [[nodiscard]] std::uint32_t method_mask() const noexcept {
+        return method_mask_;
+    }
+    [[nodiscard]] const route_entry* find(http_known_method method, std::string_view path, std::uint64_t hash, std::string_view extension = {}) const noexcept;
+    [[nodiscard]] const route_entry* find_connect(std::string_view protocol, std::string_view target) const noexcept;
+    [[nodiscard]] bool recognizes_method_token(std::string_view token) const noexcept;
+    [[nodiscard]] std::span<const std::string_view> extension_methods_for(std::string_view path) const noexcept;
+
+private:
+    struct key final {
+        http_known_method method_;
+        std::string_view target_;
+        // Exact extension token or extended CONNECT protocol, otherwise empty.
+        std::string_view qualifier_;
+        std::uint64_t hash_;
+
+        [[nodiscard]] static key path(http_known_method method, std::string_view target, std::uint64_t hash, std::string_view qualifier) noexcept;
+        [[nodiscard]] static key connect(std::string_view protocol, std::string_view target) noexcept;
+        [[nodiscard]] bool matches(const route_entry& route) const noexcept;
+    };
+
+    struct slot final {
+        std::uint64_t hash_{};
+        const route_entry* route_{nullptr};
+    };
+
+    struct extension_path final {
+        std::string_view path_;
+        std::span<const std::string_view> methods_;
+    };
+
+    [[nodiscard]] std::size_t probe(const key& lookup) const noexcept;
+    void build_extension_methods(std::vector<const route_entry*>& extensions);
+
+    std::vector<slot> slots_;
+    std::uint32_t method_mask_{};
+    bool has_static_connect_{};
+    const route_entry* connect_fallback_{nullptr};
+    // Distinct registered tokens for 501; sorted per-path tokens for Allow.
+    std::vector<std::string_view> extension_tokens_;
+    std::vector<extension_path> extension_paths_;
+    std::vector<std::string_view> extension_methods_;
+};
+
 class route_table;
 
 template <typename callback_type>
@@ -438,20 +458,14 @@ public:
 
 private:
     friend class route_table;
-    friend class router;
+    friend class route_plan_compiler;
 
-    static constexpr std::size_t routable_method_count = 7;
-    static constexpr std::size_t no_route_index = (std::numeric_limits<std::size_t>::max)();
-
-    struct static_route_slot final {
-        std::uint64_t hash_{};
-        std::size_t route_index_{no_route_index};
+    struct controller_binding final {
+        std::size_t slot_;
+        const inline_member_action* member_;
     };
 
-    struct extension_path_type final {
-        std::string_view path_;
-        std::span<const std::string_view> methods_;
-    };
+    using target_binding = std::variant<controller_binding, const callable_descriptor*>;
 
     struct dynamic_node_type;
 
@@ -473,17 +487,20 @@ private:
     struct connect_protocol_index_type final {
         explicit connect_protocol_index_type(std::string_view value) :
             protocol_(value) {}
-        std::string protocol_;
+        std::string_view protocol_;
         dynamic_node_type root_;
     };
 
-    std::vector<controller_descriptor> controllers_;
-    std::vector<callable_descriptor> callables_;
+    // Cold worker construction data. Prototypes, actions, middleware, predicates
+    // and route text borrow the host's sealed declarations, never a worker.
+    std::vector<controller_action::factory_type> controllers_;
+    std::vector<target_binding> targets_;
+    std::size_t callable_instance_count_{};
     std::vector<route_entry> routes_;
     // One descriptor per middleware instance a worker materializes. Frames
     // name their instance by index, so an app-wide middleware is one instance
     // shared by every route of a worker.
-    std::vector<controller_middleware_descriptor> middleware_instances_;
+    std::vector<const controller_middleware_descriptor*> middleware_instances_;
     std::vector<std::size_t> middleware_frame_instances_;
     // Parallel to middleware_frame_instances_: the path scope a conditional
     // frame checks at dispatch, or empty for an unconditional frame. Only
@@ -496,17 +513,9 @@ private:
     std::size_t unmatched_middleware_count_{0};
     bool unmatched_conditional_middleware_{false};
     std::vector<std::string_view> param_names_;
-    // Sorted by case-sensitive method token, then canonical path.
-    std::vector<std::size_t> extension_route_indices_;
-    // Sorted distinct canonical paths, naming every registered token for
-    // 405/OPTIONS Allow in registration order. The spans slice
-    // extension_methods_ and borrow the routes' own path and token storage.
-    std::vector<extension_path_type> extension_paths_;
-    std::vector<std::string_view> extension_methods_;
-    std::vector<std::size_t> connect_route_indices_;
+    static_route_index static_routes_;
     std::vector<connect_protocol_index_type> connect_protocols_;
-    std::vector<static_route_slot> static_slots_;
-    std::array<dynamic_node_type, routable_method_count> dynamic_roots_;
+    std::array<dynamic_node_type, route_methods::routable_count> dynamic_roots_;
     std::vector<dynamic_node_type> dynamic_node_arena_;
     // Distinct registered route patterns, sorted, so url_for finds its pattern
     // by binary search.
@@ -517,9 +526,7 @@ private:
     // Sealed host registrations outlive the plan, descendants before ancestors.
     std::span<const scoped_fallback<http_error_handler>> prefix_error_handlers_;
     std::span<const scoped_fallback<http_not_found_handler>> prefix_not_found_handlers_;
-    std::uint32_t static_method_mask_{0};
     std::uint32_t dynamic_method_mask_{0};
-    std::size_t static_slot_mask_{};
     bool has_route_rate_limit_{false};
 };
 
@@ -752,10 +759,6 @@ public:
     [[nodiscard]] route_resolution resolve(const http_request& request) const noexcept;
     [[nodiscard]] route_resolution resolve(route_request_view request) const noexcept;
 
-    // Whether ANY route in the table uses this exact token. RFC 9110 15.5.6
-    // makes 405 conditional on the method being "known by the origin server",
-    // so a token nobody registered is 501 no matter what the target path holds.
-    [[nodiscard]] bool recognizes_method_token(std::string_view method_token) const noexcept;
     // Canonical buffered-response application dispatch for unresolved requests
     // and callers that need it to own the route context. An unresolved route
     // first consults the configured document root, then falls through to
@@ -799,36 +802,20 @@ public:
     [[nodiscard]] task<result_type> finalize_failure(context& context, std::exception_ptr exception) const;
 
 private:
-    friend class router;
-
     [[nodiscard]] route_resolution resolve(http_known_method method, std::string_view path) const;
     [[nodiscard]] route_resolution resolve_connect(std::string_view protocol, std::string_view target) const;
-    // Extension-method routing, kept off every enum-indexed structure. The
-    // request's exact token is compared against a small cold list, which costs
-    // a known-method request nothing: the HTTP/1 driver only reaches it when
-    // classify_http_method() returned unknown.
     [[nodiscard]] route_resolution resolve_extension_method(std::string_view method_token, std::string_view path) const;
-    // Distinct tokens of the extension routes on `path`, precomputed in the
-    // plan; empty when none is registered there.
-    [[nodiscard]] std::span<const std::string_view> extension_methods_for(std::string_view path) const noexcept;
     [[nodiscard]] route_resolution resolved(const route_entry& route) const noexcept;
     [[nodiscard]] route_resolution resolved(const route_entry& route, const route_match& match) const noexcept;
 
-    static constexpr std::size_t routable_method_count = compiled_route_plan::routable_method_count;
-    static constexpr std::size_t no_route_index = compiled_route_plan::no_route_index;
     using dynamic_node_type = compiled_route_plan::dynamic_node_type;
     using dynamic_static_child_type = compiled_route_plan::dynamic_static_child_type;
 
-    [[nodiscard]] static std::size_t method_index(http_known_method method) noexcept;
-    [[nodiscard]] static bool is_routable_method(http_known_method method) noexcept;
     [[nodiscard]] static bool supports_head_fallback(const route_entry& route) noexcept;
-    [[nodiscard]] static std::uint64_t path_hash(std::string_view path) noexcept;
-    [[nodiscard]] static std::uint64_t route_hash(http_known_method method, std::uint64_t hash) noexcept;
     [[nodiscard]] static const route_entry* select_candidate(const route_entry* candidate, const route_match& captures);
     [[nodiscard]] static const route_entry* find_dynamic_node(const dynamic_node_type& node, std::string_view path, route_match& captures);
     [[nodiscard]] static const dynamic_static_child_type* find_dynamic_static_child(const dynamic_node_type& node, std::string_view segment) noexcept;
 
-    [[nodiscard]] const route_entry* find_static_route(http_known_method method, std::string_view path, std::uint64_t hash) const noexcept;
     [[nodiscard]] const route_entry* find_dynamic_route(http_known_method method, std::string_view path, route_match& match) const;
     [[nodiscard]] std::uint32_t allowed_methods(std::string_view path, std::uint64_t hash, route_match& match, std::uint32_t excluded_mask = 0, std::uint32_t initial_mask = 0) const;
     // The handler is copied into the coroutine frame: callers may pass one
@@ -940,7 +927,7 @@ public:
     const std::optional<rate_limit_config>& rate_limit() const&& = delete;
 
 private:
-    friend class router;
+    friend class route_plan_compiler;
     template <typename>
     friend class ::ruvia::dispatch_configuration;
 
@@ -956,7 +943,8 @@ private:
     std::optional<rate_limit_config> rate_limit_;
 };
 
-// No worker or controller instances exist while validating declarations.
+// Both sealed inputs must outlive the plan. No worker or controller instances
+// exist while validating declarations.
 [[nodiscard]] compiled_route_plan_ptr_type compile_route_plan(const route_collection& routes, const app_configuration& configuration, std::shared_ptr<static_root_publisher_state> static_root, bool multi_worker);
 
 // Pin configured callables before entering the application lock: publication
@@ -968,48 +956,5 @@ template <typename signature_type>
     }
     return std::make_unique<move_only_function<signature_type>>(std::move(callback));
 }
-
-// Startup builder shared by all hosts via detail::route_collection.
-class router final {
-public:
-    router();
-    ~router();
-
-    router(const router&) = delete;
-    router& operator=(const router&) = delete;
-    router(router&&) = delete;
-    router& operator=(router&&) = delete;
-
-    void declare_routes(const route_collection& routes, bool multi_worker = true);
-    void register_endpoint(bool is_controller, std::size_t target_slot, inline_member_action member_action, http_known_method method, std::string_view method_token, std::string_view path, route_endpoint endpoint, std::span<const controller_middleware_descriptor> route_middlewares);
-
-    [[nodiscard]] compiled_route_plan_ptr_type compile(const app_configuration& configuration, std::shared_ptr<static_root_publisher_state> static_root);
-
-private:
-    // A route's own (controller + route) middleware descriptors, as a slice of
-    // route_middleware_descriptors_. Parallel to the plan's routes.
-    struct route_middleware_range_type final {
-        std::size_t offset_{0};
-        std::size_t count_{0};
-    };
-
-    void validate_route_target(http_known_method method, std::string_view method_token, std::string_view path, const route_endpoint& endpoint) const;
-    void append_route_middlewares(route_entry& route, std::span<const controller_middleware_descriptor> route_middlewares);
-    void build_middleware_frames(std::span<const owned_middleware_descriptor> registrations);
-    void build_static_index();
-    void build_extension_index();
-    void build_dynamic_routes();
-    void append_dynamic_param_name(route_entry& route, std::string_view name);
-    void insert_dynamic(compiled_route_plan::dynamic_node_type& root, route_entry& route);
-    void build_url_patterns();
-
-    [[nodiscard]] static bool is_dynamic_path(std::string_view path) noexcept;
-
-    std::unique_ptr<compiled_route_plan> plan_;
-    // Indexed by registration order; ordinary static routes reuse their hash when sealing.
-    std::vector<std::uint64_t> route_hashes_;
-    std::vector<controller_middleware_descriptor> route_middleware_descriptors_;
-    std::vector<route_middleware_range_type> route_middleware_ranges_;
-};
 
 }  // namespace ruvia::detail

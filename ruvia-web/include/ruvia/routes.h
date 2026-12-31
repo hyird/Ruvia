@@ -4,6 +4,8 @@
 #include <concepts>
 #include <cstddef>
 #include <functional>
+#include <iterator>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -30,6 +32,7 @@
 namespace ruvia {
 
 class routes;
+using route_configurator = function_ref<void(routes&)>;
 template <typename... group_models>
 class route_group;
 
@@ -37,56 +40,38 @@ namespace detail {
 
 struct route_body_bound_tag final {};
 
-struct route_registration_hooks final {
-    void* context_{nullptr};
-    void (*require_editable_)(void*){nullptr};
-    void (*begin_register_)(void*){nullptr};
-    void (*end_register_)(void*) noexcept {nullptr};
-};
+class router_state;
 
+// Only a standalone router exposes its live catalog to individual calls.
+// Module builders always write into a private batch.
 class route_registration_sink final {
 public:
-    explicit route_registration_sink(route_collection& collection, route_registration_hooks hooks = {}) noexcept :
-        collection_(&collection),
-        hooks_(hooks) {}
+    explicit route_registration_sink(route_collection& collection, router_state* owner = nullptr) noexcept :
+        collection_(collection),
+        owner_(owner) {}
 
     class guard final {
     public:
-        explicit guard(route_registration_hooks hooks) :
-            hooks_(hooks) {
-            if (hooks_.begin_register_ != nullptr) {
-                hooks_.begin_register_(hooks_.context_);
-            }
-        }
+        explicit guard(router_state* owner);
         guard(const guard&) = delete;
         guard& operator=(const guard&) = delete;
-        ~guard() {
-            if (hooks_.end_register_ != nullptr) {
-                hooks_.end_register_(hooks_.context_);
-            }
-        }
+        ~guard();
 
     private:
-        route_registration_hooks hooks_;
+        router_state* owner_;
     };
 
-    void require_editable() const {
-        if (hooks_.require_editable_ != nullptr) {
-            hooks_.require_editable_(hooks_.context_);
-        }
-    }
-
     [[nodiscard]] guard make_guard() const {
-        return guard(hooks_);
+        return guard(owner_);
     }
 
-    [[nodiscard]] route_collection& collection() const noexcept {
-        return *collection_;
+    void publish(staged_route&& route) const {
+        collection_.routes_.push_back(std::move(route));
     }
 
 private:
-    route_collection* collection_;
-    route_registration_hooks hooks_;
+    route_collection& collection_;
+    router_state* owner_;
 };
 
 template <typename modifier_type>
@@ -136,10 +121,11 @@ constexpr auto merged_trailing_models(std::index_sequence<indices...>) noexcept 
     return (route_models<template_modifiers...>() + ... + single_trailing_models<config_type, std::tuple_element_t<indices, tuple_type>>());
 }
 
-template <typename config_type, typename... template_modifiers, typename tuple_type, std::size_t... indices>
-[[nodiscard]] std::vector<controller_middleware_descriptor> build_trailing_descriptors(std::span<const controller_middleware_descriptor> group_descriptors, tuple_type& args, std::index_sequence<indices...>) {
+template <typename config_type, typename auto_body_type, typename... template_modifiers, typename tuple_type, std::size_t... indices>
+[[nodiscard]] std::vector<controller_middleware_descriptor> build_trailing_descriptors(std::span<const controller_middleware_descriptor> group_descriptors, tuple_type& args, std::index_sequence<indices...> sequence) {
     std::vector<controller_middleware_descriptor> result;
-    result.reserve(group_descriptors.size() + sizeof...(template_modifiers) + sizeof...(indices) + 1U);
+    const auto modifier_count = sizeof...(template_modifiers) + sizeof...(indices) - count_upgrade_configs<config_type, tuple_type>(sequence) + !std::is_void_v<auto_body_type>;
+    result.reserve(group_descriptors.size() + modifier_count);
     result.insert(result.end(), group_descriptors.begin(), group_descriptors.end());
     (result.push_back(make_route_modifier_descriptor<template_modifiers>()), ...);
     auto append_one = [&]<std::size_t i>() {
@@ -150,6 +136,9 @@ template <typename config_type, typename... template_modifiers, typename tuple_t
         }
     };
     (append_one.template operator()<indices>(), ...);
+    if constexpr (!std::is_void_v<auto_body_type>) {
+        result.push_back(make_route_modifier_descriptor<json_body<auto_body_type>>());
+    }
     return result;
 }
 
@@ -236,43 +225,11 @@ struct group_models_to_arguments<route_body_bound_tag, group_models...> final {
 template <typename callback_type, typename group_type>
 concept valid_group_callback = std::invocable<callback_type&, group_type&> && (!route_modifier<std::remove_cvref_t<callback_type>>);
 
-// Shared registration mechanics binding any handler (member pointer or
-// callable) into a detail::route_registration_sink.
-struct route_sink_registrar final {
-    template <bool allow_auto_json_body, typename prefix_models, route_modifier... template_modifiers, typename fn_type, typename... trailing_types>
-    static void register_http(route_registration_sink sink, std::span<const controller_middleware_descriptor> prefix_descriptors, std::string method, std::string path, fn_type&& handler, trailing_types&&... trailing) {
-        [[maybe_unused]] auto guard = sink.make_guard();
-        auto tuple = std::forward_as_tuple(std::forward<trailing_types>(trailing)...);
-        using call = route_call_binding<void, allow_auto_json_body, prefix_models, fn_type&&, decltype(tuple), template_modifiers...>;
-        using binding = decltype(call::binding());
-        auto descriptors = build_trailing_descriptors<void, template_modifiers...>(prefix_descriptors, tuple, call::trailing_indices);
-        if constexpr (!std::is_void_v<typename binding::auto_body_model_type>) {
-            descriptors.push_back(make_route_modifier_descriptor<json_body<typename binding::auto_body_model_type>>());
-        }
-        append_bound<binding>(sink.collection(), std::move(method), std::move(path), std::forward<fn_type>(handler), std::move(descriptors), std::monostate{});
-    }
-
-    template <typename prefix_models, route_modifier... template_modifiers, typename fn_type, typename... trailing_types>
-    static void register_websocket(route_registration_sink sink, std::span<const controller_middleware_descriptor> prefix_descriptors, std::string path, fn_type&& handler, trailing_types&&... trailing) {
-        [[maybe_unused]] auto guard = sink.make_guard();
-        auto tuple = std::forward_as_tuple(std::forward<trailing_types>(trailing)...);
-        using call = route_call_binding<::ruvia::websocket, false, prefix_models, fn_type&&, decltype(tuple), template_modifiers...>;
-        using binding = decltype(call::binding());
-        auto config = extract_upgrade_config<websocket_route_config>(tuple, call::trailing_indices);
-        auto descriptors = build_trailing_descriptors<websocket_route_config, template_modifiers...>(prefix_descriptors, tuple, call::trailing_indices);
-        append_bound<binding>(sink.collection(), "GET", std::move(path), std::forward<fn_type>(handler), std::move(descriptors), std::move(config));
-    }
-
-    template <typename prefix_models, route_modifier... template_modifiers, typename fn_type, typename... trailing_types>
-    static void register_tunnel(route_registration_sink sink, std::span<const controller_middleware_descriptor> prefix_descriptors, std::string protocol, std::string target, fn_type&& handler, trailing_types&&... trailing) {
-        [[maybe_unused]] auto guard = sink.make_guard();
-        auto tuple = std::forward_as_tuple(std::forward<trailing_types>(trailing)...);
-        using call = route_call_binding<http_tunnel, false, prefix_models, fn_type&&, decltype(tuple), template_modifiers...>;
-        using binding = decltype(call::binding());
-        auto config = extract_upgrade_config<http_tunnel_route_config>(tuple, call::trailing_indices);
-        auto descriptors = build_trailing_descriptors<http_tunnel_route_config, template_modifiers...>(prefix_descriptors, tuple, call::trailing_indices);
-        append_bound<binding>(sink.collection(), "CONNECT", std::move(target), std::forward<fn_type>(handler), std::move(descriptors), staged_tunnel_upgrade{.protocol_ = std::move(protocol), .config_ = config});
-    }
+// All five hosts use the same capture order and the same publication point.
+template <typename derived_type, typename prefix_models_type>
+class route_registration_api {
+    template <typename tuple_type, std::size_t count, route_modifier... modifiers>
+    using child_group_type = route_group_for_prefix_t<prefix_models_type, tuple_type, count, modifiers...>;
 
     template <typename child_type, route_modifier... modifiers, typename tuple_type, std::size_t... indices>
     static auto make_group(route_registration_sink sink, std::span<const controller_middleware_descriptor> inherited, std::string_view parent, std::string_view prefix, tuple_type& args, std::index_sequence<indices...> sequence) {
@@ -286,7 +243,7 @@ struct route_sink_registrar final {
                 }
             }
             auto joined = join_route_group_path(parent, prefix);
-            return child_type(sink, std::move(joined), build_trailing_descriptors<void, modifiers...>(inherited, args, sequence));
+            return child_type(sink, std::move(joined), build_trailing_descriptors<void, void, modifiers...>(inherited, args, sequence));
         }();
         if constexpr (has_callback) {
             std::invoke(std::get<count>(args), child);
@@ -295,61 +252,40 @@ struct route_sink_registrar final {
         }
     }
 
-private:
-    template <typename binding, typename fn_type, typename upgrade_type>
-    static void append_bound(route_collection& target, std::string&& method, std::string&& path, fn_type&& handler, std::vector<controller_middleware_descriptor>&& modifiers, upgrade_type&& upgrade) {
-        if constexpr (binding::is_member) {
-            if (handler == nullptr) {
-                throw std::invalid_argument("route handler must not be empty");
-            }
-            const auto slot = target.ensure_controller(binding::controller_type_descriptor());
-            target.append_route(staged_route{
-                .method_ = std::move(method),
-                .path_ = std::move(path),
-                .is_controller_ = true,
-                .target_slot_ = slot,
-                .member_action_ = inline_member_action::make(handler),
-                .invoke_ = binding::thunk(),
-                .upgrade_ = std::forward<upgrade_type>(upgrade),
-                .modifiers_ = std::move(modifiers),
-            });
-        } else {
-            if (is_null_callable(handler)) {
-                throw std::invalid_argument("route handler must not be empty");
-            }
-            const auto slot = target.add_callable(callable_descriptor::make(std::forward<fn_type>(handler)));
-            target.append_route(staged_route{
-                .method_ = std::move(method),
-                .path_ = std::move(path),
-                .is_controller_ = false,
-                .target_slot_ = slot,
-                .member_action_ = {},
-                .invoke_ = binding::thunk(),
-                .upgrade_ = std::forward<upgrade_type>(upgrade),
-                .modifiers_ = std::move(modifiers),
-            });
-        }
-    }
-};
-
-// Shared route registration surface inherited by ruvia::routes,
-// ruvia::route_group, and ruvia::router so every host shares one registration
-// implementation with zero duplication.
-template <typename derived_type, typename prefix_models_type>
-class route_registration_api {
-    template <typename tuple_type, std::size_t count, route_modifier... modifiers>
-    using child_group_type = route_group_for_prefix_t<prefix_models_type, tuple_type, count, modifiers...>;
-
-    template <bool allow_auto_json_body, route_modifier... modifiers, typename fn_type, typename... trailing_types>
-    derived_type& add_impl(std::string_view method, std::string_view path, fn_type&& handler, trailing_types&&... trailing) & RUVIA_LIFETIMEBOUND {
+    template <typename session_type, bool allow_auto_json_body, route_modifier... modifiers, typename method_type, typename fn_type, typename... trailing_types>
+    derived_type& add_impl(method_type method, std::string_view path, std::optional<std::string_view> protocol, fn_type&& handler, trailing_types&&... trailing) & RUVIA_LIFETIMEBOUND {
         auto& derived = self();
-        route_sink_registrar::template register_http<allow_auto_json_body, prefix_models_type, modifiers...>(
-            derived.registration_sink(),
-            derived.registration_descriptors(),
-            std::string(method),
-            derived.resolve_registration_path(path),
-            std::forward<fn_type>(handler),
-            std::forward<trailing_types>(trailing)...);
+        auto sink = derived.registration_sink();
+        auto guard = sink.make_guard();
+        auto args = std::forward_as_tuple(std::forward<trailing_types>(trailing)...);
+        using call = route_call_binding<session_type, allow_auto_json_body, prefix_models_type, fn_type&&, decltype(args), modifiers...>;
+        using binding = decltype(call::binding());
+        using config = typename call::config_type;
+
+        // Every borrowed input may alias the handler or a modifier. Finish
+        // reading them before invoking any user copy/move constructor.
+        route_methods methods(method);
+        auto target = std::same_as<session_type, http_tunnel> && !protocol ? std::string(path) : derived.resolve_registration_path(path);
+        auto endpoint = [&]() -> staged_endpoint {
+            if constexpr (std::same_as<session_type, http_tunnel>) {
+                return staged_tunnel_upgrade{
+                    .invoke_ = binding::thunk(),
+                    .protocol_ = protocol ? std::string(require_extended_connect_protocol(*protocol)) : std::string{},
+                    .config_ = extract_upgrade_config<config>(args, call::trailing_indices),
+                };
+            } else if constexpr (std::same_as<session_type, ::ruvia::websocket>) {
+                return staged_websocket_upgrade{binding::thunk(), extract_upgrade_config<config>(args, call::trailing_indices)};
+            } else {
+                return binding::thunk();
+            }
+        }();
+        sink.publish(staged_route{
+            .methods_ = std::move(methods),
+            .path_ = std::move(target),
+            .endpoint_ = std::move(endpoint),
+            .modifiers_ = build_trailing_descriptors<config, typename binding::auto_body_model_type, modifiers...>(derived.registration_descriptors(), args, call::trailing_indices),
+            .target_ = binding::bind_target(std::forward<fn_type>(handler)),
+        });
         return derived;
     }
 
@@ -357,85 +293,61 @@ public:
     template <route_modifier... modifiers, typename fn_type, typename... trailing_types>
         requires(route_call_binding<void, false, prefix_models_type, fn_type&&, std::tuple<trailing_types&&...>, modifiers...>::valid())
     derived_type& add(std::string_view method, std::string_view path, fn_type&& handler, trailing_types&&... trailing) & RUVIA_LIFETIMEBOUND {
-        return add_impl<false, modifiers...>(method, path, std::forward<fn_type>(handler), std::forward<trailing_types>(trailing)...);
+        return add_impl<void, false, modifiers...>(method, path, std::nullopt, std::forward<fn_type>(handler), std::forward<trailing_types>(trailing)...);
     }
 
     template <route_modifier... modifiers, typename fn_type, typename... trailing_types>
         requires(route_call_binding<void, false, prefix_models_type, fn_type&&, std::tuple<trailing_types&&...>, modifiers...>::valid())
     derived_type& get(std::string_view path, fn_type&& handler, trailing_types&&... trailing) & RUVIA_LIFETIMEBOUND {
-        return add_impl<false, modifiers...>("GET", path, std::forward<fn_type>(handler), std::forward<trailing_types>(trailing)...);
+        return add_impl<void, false, modifiers...>(http_known_method::get, path, std::nullopt, std::forward<fn_type>(handler), std::forward<trailing_types>(trailing)...);
     }
 
     template <route_modifier... modifiers, typename fn_type, typename... trailing_types>
         requires(route_call_binding<void, true, prefix_models_type, fn_type&&, std::tuple<trailing_types&&...>, modifiers...>::valid())
     derived_type& post(std::string_view path, fn_type&& handler, trailing_types&&... trailing) & RUVIA_LIFETIMEBOUND {
-        return add_impl<true, modifiers...>("POST", path, std::forward<fn_type>(handler), std::forward<trailing_types>(trailing)...);
+        return add_impl<void, true, modifiers...>(http_known_method::post, path, std::nullopt, std::forward<fn_type>(handler), std::forward<trailing_types>(trailing)...);
     }
 
     template <route_modifier... modifiers, typename fn_type, typename... trailing_types>
         requires(route_call_binding<void, true, prefix_models_type, fn_type&&, std::tuple<trailing_types&&...>, modifiers...>::valid())
     derived_type& put(std::string_view path, fn_type&& handler, trailing_types&&... trailing) & RUVIA_LIFETIMEBOUND {
-        return add_impl<true, modifiers...>("PUT", path, std::forward<fn_type>(handler), std::forward<trailing_types>(trailing)...);
+        return add_impl<void, true, modifiers...>(http_known_method::put, path, std::nullopt, std::forward<fn_type>(handler), std::forward<trailing_types>(trailing)...);
     }
 
     template <route_modifier... modifiers, typename fn_type, typename... trailing_types>
         requires(route_call_binding<void, true, prefix_models_type, fn_type&&, std::tuple<trailing_types&&...>, modifiers...>::valid())
     derived_type& patch(std::string_view path, fn_type&& handler, trailing_types&&... trailing) & RUVIA_LIFETIMEBOUND {
-        return add_impl<true, modifiers...>("PATCH", path, std::forward<fn_type>(handler), std::forward<trailing_types>(trailing)...);
+        return add_impl<void, true, modifiers...>(http_known_method::patch, path, std::nullopt, std::forward<fn_type>(handler), std::forward<trailing_types>(trailing)...);
     }
 
     template <route_modifier... modifiers, typename fn_type, typename... trailing_types>
         requires(route_call_binding<void, false, prefix_models_type, fn_type&&, std::tuple<trailing_types&&...>, modifiers...>::valid())
     derived_type& del(std::string_view path, fn_type&& handler, trailing_types&&... trailing) & RUVIA_LIFETIMEBOUND {
-        return add_impl<false, modifiers...>("DELETE", path, std::forward<fn_type>(handler), std::forward<trailing_types>(trailing)...);
+        return add_impl<void, false, modifiers...>(http_known_method::delete_, path, std::nullopt, std::forward<fn_type>(handler), std::forward<trailing_types>(trailing)...);
     }
 
     template <route_modifier... modifiers, typename fn_type, typename... trailing_types>
         requires(route_call_binding<void, false, prefix_models_type, fn_type&&, std::tuple<trailing_types&&...>, modifiers...>::valid())
     derived_type& head(std::string_view path, fn_type&& handler, trailing_types&&... trailing) & RUVIA_LIFETIMEBOUND {
-        return add_impl<false, modifiers...>("HEAD", path, std::forward<fn_type>(handler), std::forward<trailing_types>(trailing)...);
+        return add_impl<void, false, modifiers...>(http_known_method::head, path, std::nullopt, std::forward<fn_type>(handler), std::forward<trailing_types>(trailing)...);
     }
 
     template <route_modifier... modifiers, typename fn_type, typename... trailing_types>
         requires(route_call_binding<void, false, prefix_models_type, fn_type&&, std::tuple<trailing_types&&...>, modifiers...>::valid())
     derived_type& options(std::string_view path, fn_type&& handler, trailing_types&&... trailing) & RUVIA_LIFETIMEBOUND {
-        return add_impl<false, modifiers...>("OPTIONS", path, std::forward<fn_type>(handler), std::forward<trailing_types>(trailing)...);
+        return add_impl<void, false, modifiers...>(http_known_method::options, path, std::nullopt, std::forward<fn_type>(handler), std::forward<trailing_types>(trailing)...);
     }
 
     template <route_modifier... modifiers, typename fn_type, typename... trailing_types>
-        requires(route_call_binding<void, false, prefix_models_type, const std::decay_t<fn_type>&, std::tuple<const std::decay_t<trailing_types>&...>, modifiers...>::valid() &&
-            std::copy_constructible<std::decay_t<fn_type>> && (std::copy_constructible<std::decay_t<trailing_types>> && ...))
+        requires(std::copy_constructible<std::decay_t<fn_type>> &&
+            route_call_binding<void, false, prefix_models_type, fn_type&&, std::tuple<trailing_types&&...>, modifiers...>::valid())
     derived_type& on(argument_list<http_known_method> methods, std::string_view path, fn_type&& handler, trailing_types&&... trailing) & RUVIA_LIFETIMEBOUND {
-        if (methods.empty()) {
-            throw std::invalid_argument("routes::on requires at least one HTTP method");
-        }
-        for (const auto method : methods) {
-            const auto token = known_http_method_token(method);
-            if (token.empty() || method == http_known_method::connect) {
-                throw std::invalid_argument("routes::on requires routable HTTP methods");
-            }
-        }
-        std::decay_t<fn_type> owned_handler(std::forward<fn_type>(handler));
-        std::tuple<std::decay_t<trailing_types>...> owned_trailing(std::forward<trailing_types>(trailing)...);
-        const auto count = methods.size();
-        for (std::size_t i = 0; i < count; ++i) {
-            const auto token = known_http_method_token(methods[i]);
-            if (i + 1 == count) {
-                std::apply([&](auto&... values) {
-                    (void)add_impl<false, modifiers...>(token, path, std::move(owned_handler), std::move(values)...);
-                }, owned_trailing);
-            } else {
-                std::apply([&](const auto&... values) {
-                    (void)add_impl<false, modifiers...>(token, path, owned_handler, values...);
-                }, owned_trailing);
-            }
-        }
-        return self();
+        return add_impl<void, false, modifiers...>(methods.span(), path, std::nullopt, std::forward<fn_type>(handler), std::forward<trailing_types>(trailing)...);
     }
 
     template <route_modifier... modifiers, typename fn_type, typename... trailing_types>
-        requires(route_call_binding<void, false, prefix_models_type, const std::decay_t<fn_type>&, std::tuple<const std::decay_t<trailing_types>&...>, modifiers...>::valid() &&
-            std::copy_constructible<std::decay_t<fn_type>> && (std::copy_constructible<std::decay_t<trailing_types>> && ...))
+        requires(std::copy_constructible<std::decay_t<fn_type>> &&
+            route_call_binding<void, false, prefix_models_type, fn_type&&, std::tuple<trailing_types&&...>, modifiers...>::valid())
     derived_type& all(std::string_view path, fn_type&& handler, trailing_types&&... trailing) & RUVIA_LIFETIMEBOUND {
         static constexpr std::array methods{http_known_method::get, http_known_method::post, http_known_method::put, http_known_method::patch, http_known_method::delete_, http_known_method::options};
         return on<modifiers...>(methods, path, std::forward<fn_type>(handler), std::forward<trailing_types>(trailing)...);
@@ -445,92 +357,39 @@ public:
         requires(!first_is_upgrade_config_v<websocket_route_config, trailing_types...> &&
             route_call_binding<::ruvia::websocket, false, prefix_models_type, fn_type&&, std::tuple<trailing_types&&...>, modifiers...>::valid())
     derived_type& websocket(std::string_view path, fn_type&& handler, trailing_types&&... trailing) & RUVIA_LIFETIMEBOUND {
-        auto& derived = self();
-        route_sink_registrar::template register_websocket<prefix_models_type, modifiers...>(
-            derived.registration_sink(),
-            derived.registration_descriptors(),
-            derived.resolve_registration_path(path),
-            std::forward<fn_type>(handler),
-            std::forward<trailing_types>(trailing)...);
-        return derived;
+        return add_impl<::ruvia::websocket, false, modifiers...>(http_known_method::get, path, std::nullopt, std::forward<fn_type>(handler), std::forward<trailing_types>(trailing)...);
     }
 
     template <route_modifier... modifiers, typename fn_type, typename... trailing_types>
         requires(route_call_binding<::ruvia::websocket, false, prefix_models_type, fn_type&&, std::tuple<websocket_route_config&&, trailing_types&&...>, modifiers...>::valid())
     derived_type& websocket(std::string_view path, fn_type&& handler, websocket_route_config config, trailing_types&&... trailing) & RUVIA_LIFETIMEBOUND {
-        auto& derived = self();
-        route_sink_registrar::template register_websocket<prefix_models_type, modifiers...>(
-            derived.registration_sink(),
-            derived.registration_descriptors(),
-            derived.resolve_registration_path(path),
-            std::forward<fn_type>(handler),
-            std::move(config),
-            std::forward<trailing_types>(trailing)...);
-        return derived;
+        return add_impl<::ruvia::websocket, false, modifiers...>(http_known_method::get, path, std::nullopt, std::forward<fn_type>(handler), std::move(config), std::forward<trailing_types>(trailing)...);
     }
 
     template <route_modifier... modifiers, typename fn_type, typename... trailing_types>
         requires(!first_is_upgrade_config_v<http_tunnel_route_config, trailing_types...> &&
             route_call_binding<http_tunnel, false, prefix_models_type, fn_type&&, std::tuple<trailing_types&&...>, modifiers...>::valid())
     derived_type& connect(std::string_view authority, fn_type&& handler, trailing_types&&... trailing) & RUVIA_LIFETIMEBOUND {
-        auto& derived = self();
-        route_sink_registrar::template register_tunnel<prefix_models_type, modifiers...>(
-            derived.registration_sink(),
-            derived.registration_descriptors(),
-            {},
-            std::string(authority),
-            std::forward<fn_type>(handler),
-            std::forward<trailing_types>(trailing)...);
-        return derived;
+        return add_impl<http_tunnel, false, modifiers...>(http_known_method::connect, authority, std::nullopt, std::forward<fn_type>(handler), std::forward<trailing_types>(trailing)...);
     }
 
     template <route_modifier... modifiers, typename fn_type, typename... trailing_types>
         requires(route_call_binding<http_tunnel, false, prefix_models_type, fn_type&&, std::tuple<http_tunnel_route_config&&, trailing_types&&...>, modifiers...>::valid())
     derived_type& connect(std::string_view authority, fn_type&& handler, http_tunnel_route_config config, trailing_types&&... trailing) & RUVIA_LIFETIMEBOUND {
-        auto& derived = self();
-        route_sink_registrar::template register_tunnel<prefix_models_type, modifiers...>(
-            derived.registration_sink(),
-            derived.registration_descriptors(),
-            {},
-            std::string(authority),
-            std::forward<fn_type>(handler),
-            std::move(config),
-            std::forward<trailing_types>(trailing)...);
-        return derived;
+        return add_impl<http_tunnel, false, modifiers...>(http_known_method::connect, authority, std::nullopt, std::forward<fn_type>(handler), std::move(config), std::forward<trailing_types>(trailing)...);
     }
 
     template <route_modifier... modifiers, typename fn_type, typename... trailing_types>
         requires(!first_is_upgrade_config_v<http_tunnel_route_config, trailing_types...> &&
             route_call_binding<http_tunnel, false, prefix_models_type, fn_type&&, std::tuple<trailing_types&&...>, modifiers...>::valid())
     derived_type& connect_protocol(std::string_view protocol, std::string_view path, fn_type&& handler, trailing_types&&... trailing) & RUVIA_LIFETIMEBOUND {
-        auto& derived = self();
-        auto sink = derived.registration_sink();
-        sink.require_editable();
-        route_sink_registrar::template register_tunnel<prefix_models_type, modifiers...>(
-            sink,
-            derived.registration_descriptors(),
-            std::string(require_extended_connect_protocol(protocol)),
-            derived.resolve_registration_path(path),
-            std::forward<fn_type>(handler),
-            std::forward<trailing_types>(trailing)...);
-        return derived;
+        return add_impl<http_tunnel, false, modifiers...>(http_known_method::connect, path, protocol, std::forward<fn_type>(handler), std::forward<trailing_types>(trailing)...);
     }
 
     template <route_modifier... modifiers, typename fn_type, typename... trailing_types>
         requires(route_call_binding<http_tunnel, false, prefix_models_type, fn_type&&, std::tuple<http_tunnel_route_config&&, trailing_types&&...>, modifiers...>::valid())
     derived_type& connect_protocol(std::string_view protocol, std::string_view path, fn_type&& handler, http_tunnel_route_config config, trailing_types&&... trailing) & RUVIA_LIFETIMEBOUND {
-        auto& derived = self();
-        auto sink = derived.registration_sink();
-        sink.require_editable();
-        route_sink_registrar::template register_tunnel<prefix_models_type, modifiers...>(
-            sink,
-            derived.registration_descriptors(),
-            std::string(require_extended_connect_protocol(protocol)),
-            derived.resolve_registration_path(path),
-            std::forward<fn_type>(handler),
-            std::move(config),
-            std::forward<trailing_types>(trailing)...);
-        return derived;
+        return add_impl<http_tunnel, false, modifiers...>(http_known_method::connect, path, protocol, std::forward<fn_type>(handler), std::move(config), std::forward<trailing_types>(trailing)...);
     }
 
     template <route_modifier... modifiers, typename... args_types>
@@ -539,7 +398,7 @@ public:
         using child_type = child_group_type<std::tuple<args_types&&...>, sizeof...(args_types), modifiers...>;
         auto& derived = self();
         auto tuple = std::forward_as_tuple(std::forward<args_types>(group_modifiers)...);
-        return route_sink_registrar::template make_group<child_type, modifiers...>(
+        return make_group<child_type, modifiers...>(
             derived.registration_sink(),
             derived.registration_descriptors(),
             derived.registration_prefix(),
@@ -559,7 +418,7 @@ public:
         using child_type = child_group_type<std::tuple<args_types&&...>, mod_count, modifiers...>;
         auto& derived = self();
         auto tuple = std::forward_as_tuple(std::forward<args_types>(args)...);
-        route_sink_registrar::template make_group<child_type, modifiers...>(
+        make_group<child_type, modifiers...>(
             derived.registration_sink(),
             derived.registration_descriptors(),
             derived.registration_prefix(),
@@ -583,7 +442,7 @@ private:
     }
 };
 
-struct routes_access;
+[[nodiscard]] route_collection stage_routes(route_configurator configure);
 
 }  // namespace detail
 
@@ -598,7 +457,7 @@ public:
     routes& operator=(routes&&) = delete;
 
 private:
-    friend struct detail::routes_access;
+    friend detail::route_collection detail::stage_routes(route_configurator configure);
     template <typename, typename>
     friend class detail::route_registration_api;
 
@@ -638,11 +497,9 @@ public:
     template <route_modifier... modifiers>
         requires((!detail::is_model_validator_modifier<modifiers>) && ...)
     route_group& use() & RUVIA_LIFETIMEBOUND {
-        sink_.require_editable();
-        if constexpr (sizeof...(modifiers) > 1) {
-            descriptors_.reserve(descriptors_.size() + sizeof...(modifiers));
-        }
-        (descriptors_.push_back(detail::make_route_modifier_descriptor<modifiers>()), ...);
+        auto guard = sink_.make_guard();
+        std::array<detail::controller_middleware_descriptor, sizeof...(modifiers)> batch{detail::make_route_modifier_descriptor<modifiers>()...};
+        descriptors_.insert(descriptors_.end(), std::make_move_iterator(batch.begin()), std::make_move_iterator(batch.end()));
         return *this;
     }
 
@@ -655,7 +512,6 @@ public:
     }
 
 private:
-    friend struct detail::route_sink_registrar;
     template <typename, typename>
     friend class detail::route_registration_api;
     template <typename...>
@@ -683,18 +539,6 @@ private:
     std::string prefix_;
     std::vector<detail::controller_middleware_descriptor> descriptors_;
 };
-
-namespace detail {
-
-struct routes_access final {
-    [[nodiscard]] static routes make(route_collection& collection) noexcept {
-        return routes(collection);
-    }
-};
-
-}  // namespace detail
-
-using route_configurator = function_ref<void(routes&)>;
 
 namespace detail {
 

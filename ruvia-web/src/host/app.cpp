@@ -28,6 +28,7 @@
 #include "ruvia/http_server.h"
 #include "ruvia/middleware.h"
 #include "ruvia/request_stream.h"
+#include "ruvia/routes.h"
 #include "ruvia/server_connection.h"
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
@@ -267,12 +268,7 @@ application& application::load_dotenv(const std::filesystem::path& path, dotenv_
 
 application& application::apply_routes(route_configurator configure) & {
     require_stopped("cannot register routes while app is running");
-    if (!configure) {
-        throw std::invalid_argument("route configurator must not be empty");
-    }
-    detail::route_collection staged;
-    auto builder = detail::routes_access::make(staged);
-    configure(builder);
+    auto staged = detail::stage_routes(configure);
     return detail::mutate_stopped_app(*this, *state_, "cannot register routes while app is running", [&staged](detail::application_config& configuration) {
         configuration.routes_.merge_from(std::move(staged));
     });
@@ -281,8 +277,7 @@ application& application::apply_routes(route_configurator configure) & {
 application& application::clear_routes() & {
     detail::route_collection retired;
     return detail::mutate_stopped_app(*this, *state_, "cannot clear routes while app is running", [&retired](detail::application_config& configuration) {
-        retired = std::move(configuration.routes_);
-        configuration.routes_.clear();
+        retired = std::exchange(configuration.routes_, {});
     });
 }
 

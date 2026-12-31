@@ -266,6 +266,8 @@ private:
     void require_open() const;
     void require_running() const;
 
+    // The sealed declarations outlive the plan and every worker borrowing it.
+    std::optional<route_collection> staged_routes_;
     compiled_route_plan_ptr_type route_plan_;
     std::vector<std::shared_ptr<http_server_state>> workers_;
     http_server_callbacks_factory callbacks_factory_;
@@ -281,7 +283,6 @@ private:
     std::vector<std::unique_ptr<owned_listen_configs>> staged_;
     std::vector<std::unique_ptr<owned_listen_configs>> staged_external_;
     std::optional<std::vector<http_client_ip_extractor>> staged_trusted_proxies_;
-    std::optional<route_collection> staged_routes_;
     bool startup_requested_{};
     std::mutex failure_mutex_;
     std::exception_ptr failure_;

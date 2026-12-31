@@ -27,6 +27,7 @@
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_expectation.h"
 #include "ruvia/http_response.h"
+#include "ruvia/routes.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/url_encoding.h"
@@ -182,6 +183,7 @@ test_request& test_request::arrival(std::chrono::steady_clock::time_point instan
 // response tail) on one core event loop. Only the transport is absent.
 struct test_app::impl_type final {
     enum class lifecycle_type : std::uint8_t { configuring,
+        registering,
         initializing,
         ready,
         failed };
@@ -301,8 +303,8 @@ struct test_app::impl_type final {
         if (lifecycle_ == lifecycle_type::ready) {
             return;
         }
-        if (lifecycle_ == lifecycle_type::initializing) {
-            throw std::logic_error("test_app dispatch() cannot be reentered during startup");
+        if (lifecycle_ == lifecycle_type::registering || lifecycle_ == lifecycle_type::initializing) {
+            throw std::logic_error("test_app dispatch() cannot be reentered during route registration or startup");
         }
         if (lifecycle_ == lifecycle_type::failed) {
             std::rethrow_exception(startup_failure_);
@@ -506,19 +508,20 @@ void test_app::edit_configuration(function_ref<void(detail::app_configuration&)>
 
 test_app& test_app::apply_routes(route_configurator configure) & {
     impl_->require_configurable();
-    if (!configure) {
-        throw std::invalid_argument("route configurator must not be empty");
-    }
-    detail::route_collection staged;
-    auto builder = detail::routes_access::make(staged);
-    configure(builder);
-    impl_->route_declarations_.merge_from(std::move(staged));
+    struct registration_guard final {
+        impl_type& host_;
+        ~registration_guard() {
+            host_.lifecycle_ = impl_type::lifecycle_type::configuring;
+        }
+    } guard{*impl_};
+    impl_->lifecycle_ = impl_type::lifecycle_type::registering;
+    impl_->route_declarations_.merge_from(detail::stage_routes(configure));
     return *this;
 }
 
 test_app& test_app::clear_routes() & {
     impl_->require_configurable();
-    impl_->route_declarations_.clear();
+    auto retired = std::exchange(impl_->route_declarations_, {});
     return *this;
 }
 

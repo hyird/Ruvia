@@ -161,10 +161,6 @@ void http_server_group_state::clear_staged() {
 }
 
 void http_server_group_state::register_routes(route_configurator configure) {
-    require_open();
-    if (!configure) {
-        throw std::invalid_argument("route configurator must not be empty");
-    }
     {
         std::lock_guard lock(config_mutex_);
         require_open();
@@ -172,9 +168,7 @@ void http_server_group_state::register_routes(route_configurator configure) {
             throw std::logic_error("routes() is only available before HTTP server group startup");
         }
     }
-    route_collection staged;
-    auto builder = routes_access::make(staged);
-    configure(builder);
+    auto staged = stage_routes(configure);
     std::lock_guard lock(config_mutex_);
     require_open();
     if (startup_requested_) {

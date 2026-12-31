@@ -1,5 +1,6 @@
 #include <barrier>
 #include <future>
+#include <memory>
 #include <semaphore>
 #include <utility>
 #include <variant>
@@ -275,6 +276,36 @@ TEST(Ruvia, independent_group_adopts_connected_sockets_and_owns_cold_adoption_in
         const auto resp = request_on(peer, "/");
         EXPECT_TRUE(resp.find(" 200 ") != std::string::npos && resp.find(std::to_string(group.worker(idx).id()) + ":") != std::string::npos);
     }
+    rt.call0(group.shutdown(rt.w0()));
+}
+
+TEST(Ruvia, independent_group_checks_worker_sharing_only_for_published_callables) {
+    external_loops rt;
+    asio::io_context io;
+    ruvia::test::tcp_port_reservation port(io);
+    const ruvia::listen_config listener{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port()}};
+    const auto single_worker = [] {
+        return [value = std::make_unique<int>(42)](ruvia::buffered_context&) {
+            return ruvia::response::text(std::to_string(*value));
+        };
+    };
+
+    ruvia::http_server_group rejected(rt.loops_);
+    rejected.append_listener(listener).routes([&](ruvia::routes& r) {
+        r.get("/single", single_worker());
+    });
+    EXPECT_THROW(rt.call0(rejected.start(rt.w0())), std::invalid_argument);
+    rt.call0(rejected.shutdown(rt.w0()));
+
+    ruvia::http_server_group group(rt.loops_);
+    group.append_listener(listener).routes([&](ruvia::routes& r) {
+        EXPECT_THROW(r.add("invalid method", "/ok", single_worker()), std::invalid_argument);
+        r.get("/ok", [](ruvia::buffered_context&) {
+            return ruvia::response::text("published");
+        });
+    });
+    rt.call0(group.start(rt.w0()));
+    EXPECT_TRUE(request(port.endpoint().port(), "/ok").ends_with("published"));
     rt.call0(group.shutdown(rt.w0()));
 }
 

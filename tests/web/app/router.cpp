@@ -419,6 +419,8 @@ ruvia::task<void> run_freeze_ambiguity_and_rollback(asio::io_context& io, const 
         };
         const freeze_on_copy h(routes);
         EXPECT_THROW(routes.get("/items/:id", h), std::logic_error);
+        EXPECT_THROW(routes.on({ruvia::http_known_method::get, ruvia::http_known_method::post}, "/items/:id", h), std::logic_error);
+        EXPECT_THROW(routes.all("/items/:id", h), std::logic_error);
         routes.use<counted_middleware>(first).use<counted_middleware>(second).add("GET", "/items/:id", &parameter);
         EXPECT_THROW(routes.freeze(), std::runtime_error);
         EXPECT_TRUE(first->live_ == 0U && first->destroyed_ == 1U && second->live_ == 0U);
@@ -440,8 +442,8 @@ ruvia::task<void> run_freeze_ambiguity_and_rollback(asio::io_context& io, const 
         co_return ruvia::response::text("ok");
     },
         copyable_header_middleware{"preserved"});
-    retry_routes.get(
-        "/second",
+    retry_routes.on(
+        {ruvia::http_known_method::get, ruvia::http_known_method::post}, "/second",
         [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
         co_return ruvia::response::text("second");
     },
@@ -458,6 +460,8 @@ ruvia::task<void> run_freeze_ambiguity_and_rollback(asio::io_context& io, const 
         {}, [](ruvia::http_client& client, asio::ip::tcp::endpoint, ruvia::http_server&) -> ruvia::task<void> {
         auto r = unwrap_client(co_await client.executor().get("/copyable").send());
         EXPECT_TRUE(r.status() == ruvia::http_status::ok && r.header("X-Copyable") == "preserved" && co_await read_response_text(r) == "ok");
+        co_await check(client, "GET", "/second", ruvia::http_status::ok, "second");
+        co_await check(client, "POST", "/second", ruvia::http_status::ok, "second");
         auto ws = unwrap_client(co_await client.executor().websocket("/retry").subprotocol("retry.v1").connect());
         EXPECT_EQ(ws.subprotocol(), "retry.v1");
         co_await ws.close();
@@ -611,7 +615,7 @@ ruvia::task<void> run_upgrades(asio::io_context& io, const ruvia::event_loop_ref
     };
     plain_route tun_h;
     const auto& tun_opts = tun_h.config_;
-    routes.connect("echo.test:443", std::move(tun_h), marker, tun_opts);
+    routes.connect("ECHO.test:0443", std::move(tun_h), marker, tun_opts);
     routes.group("/.well-known", upgrade_marker{calls, 'G'}, [&calls](auto& g) {
         g.group("/masque", upgrade_marker{calls, 'M'}, [&calls](auto& n) {
             n.connect_protocol("connect-udp", "/udp/:host/:port/", &echo_udp_route, upgrade_marker{calls, 'U'});
@@ -663,6 +667,29 @@ ruvia::task<void> run_upgrades(asio::io_context& io, const ruvia::event_loop_ref
         co_await check(client, "GET", "/ws/lobby", ruvia::http_status::bad_request, "router error");
         EXPECT_EQ(errors, before + 1) << tgt.label_;
     });
+
+    // Exact authorities take precedence even when the fallback was declared first.
+    calls.clear();
+    ruvia::router tunnels(loop.worker());
+    tunnels.connect("*", &echo_tunnel_route, upgrade_marker{calls, 'F'});
+    tunnels.connect("echo.test:443", &echo_tunnel_route, upgrade_marker{calls, 'E'});
+    tunnels.freeze();
+    co_await with_h1_server(io, loop, {.request_stream_ = [&tunnels](ruvia::request_stream& stream) {
+        return tunnels.dispatch(stream);
+    }},
+        {}, [](ruvia::http_client& client, asio::ip::tcp::endpoint, ruvia::http_server&) -> ruvia::task<void> {
+        for (const std::string_view authority : {"echo.test:443", "other.test:443"}) {
+            auto opened = unwrap_client(co_await client.executor().connect(authority).open());
+            if (auto* tunnel = opened.tunnel()) {
+                co_await tunnel->stream().write(authority);
+                co_await tunnel->stream().finish();
+                EXPECT_EQ(co_await read_all_text(tunnel->stream()), authority);
+            } else {
+                ADD_FAILURE() << authority;
+            }
+        }
+    });
+    EXPECT_EQ(calls, "EF");
 }
 
 ruvia::task<void> run_buffered_body_operations(asio::io_context& io, const ruvia::event_loop_ref& loop) {
@@ -771,6 +798,7 @@ ruvia::task<void> run_connect_protocol_validation_and_body_quota_accounting(asio
     });
     routes.freeze();
     EXPECT_THROW(routes.connect_protocol("", "/ws", noop_tunnel), std::logic_error);
+    EXPECT_THROW(routes.on({}, "/sealed", &parameter), std::logic_error);
     EXPECT_THROW(grp.connect_protocol("", "/ws", noop_tunnel), std::logic_error);
 
     const auto chunk_wire = [](std::string_view s) {
@@ -1191,10 +1219,14 @@ TEST(Ruvia, controller_instances_are_shared_within_host_worker_and_isolated_acro
     {
         ruvia::test_app host_a;
         ruvia::test_app host_b;
-        host_a.routes(tracked_routes);
+        host_a.routes(tracked_routes).routes([](ruvia::routes& r) {
+            r.on({ruvia::http_known_method::get, ruvia::http_known_method::post}, "/module", &tracked_controller::ping_b);
+        });
         host_b.routes(tracked_routes);
         const auto a1 = host_a.dispatch(ruvia::test_request::get("/g1/a"));
         const auto a2 = host_a.dispatch(ruvia::test_request::get("/g2/b"));
+        const auto a3 = host_a.dispatch(ruvia::test_request::post("/module"));
+        const auto a4 = host_a.dispatch(ruvia::test_request::get("/module"));
         const auto b1 = host_b.dispatch(ruvia::test_request::get("/g1/a"));
         const auto parse_addr = [](std::string_view s) {
             return s.substr(0, s.find(':'));
@@ -1208,6 +1240,8 @@ TEST(Ruvia, controller_instances_are_shared_within_host_worker_and_isolated_acro
         EXPECT_EQ(parse_addr(a1.body()), parse_addr(a2.body()));
         EXPECT_EQ(parse_hits(a1.body()), "1");
         EXPECT_EQ(parse_hits(a2.body()), "2");
+        EXPECT_EQ(parse_hits(a3.body()), "3");
+        EXPECT_EQ(parse_hits(a4.body()), "4");
         EXPECT_NE(parse_addr(a1.body()), parse_addr(b1.body()));
         EXPECT_EQ(parse_hits(b1.body()), "1");
         EXPECT_EQ(g_constructed.load(), 2);
