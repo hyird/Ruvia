@@ -685,6 +685,8 @@ TEST(Ruvia, testing_facade_request_validation_headers_expect_and_media_type_spli
     for (int i = 0; i < 80; ++i) {
         many.append_header("X-Test", "v");
     }
+    const auto early = app.dispatch(ruvia::test_request::post("/t/echo").json(R"({"value":"unsafe"})").append_header("early-data", "").append_header("Early-Data", "0"));
+    EXPECT_EQ(early.status(), ruvia::http_status::too_early);
     auto req = ruvia::test_request::post("/t/echo").json(R"({"value":"ready"})").set_header("Expect", "100-continue");
     EXPECT_TRUE(ind.status() == ruvia::http_status::ok && ind.body() == "header/body" && app.dispatch(many).status() == ruvia::http_status::ok && body_of(app, req) == "ready");
     req.append_header("eXpEcT", "preferred-report");
@@ -1047,6 +1049,8 @@ TEST(Ruvia, testing_facade_subrequests_files_and_static_file_traversal_guards) {
 
     ruvia::test_app app;
     app.routes(facade_routes).use<unmatched_reject_mw>();
+    const auto marked = app.dispatch(ruvia::test_request::get("/t/sub-json").set_header("Early-Data", "1"));
+    EXPECT_EQ(marked.status(), ruvia::http_status::too_early);
     const auto head = app.dispatch(ruvia::test_request::get("/t/subrequest?method=HEAD&target=/t/hello"));
     EXPECT_TRUE(app.dispatch(ruvia::test_request::get("/t/subrequest?target=/guarded/missing")).status() == ruvia::http_status::unauthorized && app.dispatch(ruvia::test_request::get("/t/subrequest?method=OPTIONS&target=/guarded/missing")).status() == ruvia::http_status::unauthorized && head.status() == ruvia::http_status::ok && head.body().empty() && body_of(app, ruvia::test_request::get("/t/sub-json")) == "retained/from byte storage" && body_of(app, ruvia::test_request::get("/t/subrequest?target=/t/large")) == std::string(1024 * 1024, 'x') && body_of(app, ruvia::test_request::get("/t/sub-checks")) == "1111");
     for (const auto target : {"/t/users/42", "/t/boom", "/missing"}) {

@@ -376,27 +376,34 @@ task<tl::expected<void, http_client_failure>> http_client_request::proxy_owned(h
     }
 
     const auto& received = detail::context_access::request(downstream.stream_);
-    // RFC 9110 §§7.6.2, 9.3.7: the received request controls the hop
-    // limit, even when the gateway rewrites the method or request fields.
-    if (received.method() == "OPTIONS" || received.method() == "TRACE") {
+    std::optional<http_status_code> local_status;
+    if (downstream.stream_.transport().early_data()) {
+        // RFC 8470 §6.1: the gateway has no assurance that the selected
+        // origin understands Early-Data. Ask for a non-early retry locally.
+        local_status = http_status::too_early;
+    } else if (received.method() == "OPTIONS" || received.method() == "TRACE") {
+        // RFC 9110 §§7.6.2, 9.3.7: the received request controls the hop
+        // limit, even when the gateway rewrites the method or request fields.
         const auto hops = parse_http_max_forwards(received.headers());
-        if (hops.is_invalid() || hops.exhausted()) {
+        if (hops.is_invalid()) {
+            local_status = http_status::bad_request;
+        } else if (hops.exhausted()) {
             // Do not automatically reflect TRACE fields or request targets.
-            const auto exhausted_status = received.method() == "OPTIONS" ? http_status::no_content : http_status::forbidden;
-            const auto status = hops.is_invalid() ? http_status::bad_request : exhausted_status;
-            try {
-                co_await downstream.stream_.response().stream({.status_ = status}).finish({}, options);
-            } catch (const std::system_error& error) {
-                co_return tl::unexpected(proxy_transfer::downstream_failure(error, nullptr));
-            }
-            co_return tl::expected<void, http_client_failure>{};
-        }
-        if (const auto next = hops.decremented()) {
+            local_status = received.method() == "OPTIONS" ? http_status::no_content : http_status::forbidden;
+        } else if (const auto next = hops.decremented()) {
             std::array<char, max_decimal_size> digits;
             request.set_header("Max-Forwards", format_decimal(digits, *next));
         } else {
             editable_http_headers(request.headers_).remove("Max-Forwards");
         }
+    }
+    if (local_status) {
+        try {
+            co_await downstream.stream_.response().stream({.status_ = *local_status}).finish({}, options);
+        } catch (const std::system_error& error) {
+            co_return tl::unexpected(proxy_transfer::downstream_failure(error, nullptr));
+        }
+        co_return tl::expected<void, http_client_failure>{};
     }
     auto& input = downstream.stream_.body().stream();
     request.append_header("Via", detail::http_gateway_via(received.protocol_version()));

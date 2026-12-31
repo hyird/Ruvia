@@ -1223,6 +1223,53 @@ TEST(Ruvia, http3_quic_connection_options_credit_sink_and_initial_datagram) {
     EXPECT_FALSE(ruvia::decode_quic_initial_packet(ruvia::byte_view(hs_hdr.data(), init.written_bytes_)));
 }
 
+TEST(Ruvia, http3_quic_initial_length_is_bounded_by_the_packet_not_coalesced_data) {
+    // v1 Initial, eight-byte DCID, empty SCID, non-minimal token length.
+    const std::string prefix(
+        "\xc0\0\0\0\x01\x08"
+        "abcdefgh\0\x40\x03xyz",
+        20);
+    constexpr std::size_t datagram_size = 1200;
+    const auto available = datagram_size - prefix.size() - 2;
+    const auto decode = [&](std::size_t length) {
+        std::string wire = prefix;
+        wire.push_back(static_cast<char>(0x40 | (length >> 8)));
+        wire.push_back(static_cast<char>(length & 0xff));
+        wire.resize(datagram_size, '\0');
+        const auto initial = ruvia::decode_quic_initial_packet(ruvia::as_bytes(wire));
+        return initial && ruvia::as_chars(initial->token_) == "xyz";
+    };
+    EXPECT_FALSE(decode(19));
+    EXPECT_TRUE(decode(20));
+    EXPECT_TRUE(decode(available));
+    EXPECT_FALSE(decode(available + 1));
+}
+
+TEST(Ruvia, http3_quic_requests_require_an_allocated_stream_with_an_open_send_side) {
+    auto options = ruvia::test::quic_client_options();
+    auto server_options = ruvia::test::quic_server_options(options);
+    server_options.transport_.initial_max_streams_bidi_ = 2;
+    const auto server = ruvia::http3_quic_connection::server(server_options);
+    std::array<std::byte, 512> params{};
+    const auto size = server.encode_early_transport_parameters(params);
+    ASSERT_TRUE(size);
+    auto client = ruvia::http3_quic_connection::client(options);
+    ASSERT_EQ(client.start_early_http3(ruvia::byte_view(params).first(*size), {}), ruvia::http3_quic_status::accepted);
+    EXPECT_EQ(client.submit_request_head(8, get_request_head), ruvia::http_submit_status::invalid_state);
+    EXPECT_EQ(client.submit_priority_update(8, {}), ruvia::http_submit_status::invalid_state);
+    EXPECT_EQ(client.submit_request_head(0, get_request_head), ruvia::http_submit_status::invalid_state);
+    ASSERT_EQ(client.open_request_stream(), 0U);
+    ASSERT_EQ(client.open_request_stream(), 4U);
+    EXPECT_FALSE(client.open_request_stream());
+    ASSERT_EQ(client.submit_request_head(4, get_request_head), ruvia::http_submit_status::accepted);
+    client.reset_send_stream(0, ruvia::http3_error_code::request_cancelled);
+    EXPECT_EQ(client.submit_request_head(0, get_request_head), ruvia::http_submit_status::invalid_state);
+    EXPECT_FALSE(client.closed());
+    client.reset_send_stream(2, ruvia::http3_error_code::no_error);
+    EXPECT_TRUE(client.closed());
+    EXPECT_EQ(client.application_error(), ruvia::http3_error_code::closed_critical_stream);
+}
+
 TEST(Ruvia, http3_stop_sending_and_reset_callbacks_abort_partial_header_block_and_writes) {
     http3_peers peers;
     http3_event_log server_log, client_log;

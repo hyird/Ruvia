@@ -758,7 +758,6 @@ template <typename adapter_type>
             {
                 .resolution_ = resolution,
                 .expectation_ = &expectation_plan,
-                .reject_unsafe_early_data_ = stream.reject_unsafe_early_data(),
             },
             session.admission_policy_, request_services);
         const auto* resolved = admission.resolved();
@@ -795,10 +794,7 @@ template <typename adapter_type>
                     response = co_await respond_http_request_rejection(routes, request, *admission.rejection(), request_services);
                     break;
                 case http_request_endpoint::too_early:
-                    tail.disable_response_coding();
-                    // Replay rejection bypasses application and error handlers alike.
-                    response.status(http_status::too_early);
-                    response.static_body(static_text{"Replay-unsafe request requires a completed handshake"});
+                    tail.respond_too_early(response);
                     body_failure_handled = true;
                     break;
                 case http_request_endpoint::tunnel: {

@@ -1192,6 +1192,9 @@ TEST(Ruvia, http3_outbound_alt_svc_isolation_425_retry_origin_reprioritize_and_s
             auto once = route_options(auth_a);
             once.allow_replay_ = false;
             EXPECT_FALSE((co_await after_idle(std::move(once))).early_);
+            auto forwarded = route_options(auth_a);
+            forwarded.field_source_ = ruvia::http_request_field_source::forwarded;
+            EXPECT_FALSE((co_await after_idle(std::move(forwarded))).early_);
             EXPECT_FALSE((co_await after_idle(route_options(auth_a, std::nullopt, "127.0.0.1"))).early_);
             EXPECT_FALSE((co_await after_idle(route_options("b.localhost:" + std::to_string(udp_port)))).early_);
 
@@ -1200,6 +1203,10 @@ TEST(Ruvia, http3_outbound_alt_svc_isolation_425_retry_origin_reprioritize_and_s
             const auto before = early_retries.load();
             auto r425 = (co_await c.get("/resumption/retry").query("slow", "1").configure({.timeouts_ = {.acquire_ = 150ms}}).send()).value();
             EXPECT_TRUE(co_await read_text(r425) == "retried" && early_retries.load() - before == 1U);
+            (void)co_await ruvia::sleep_for(owner.worker(), 250ms);
+            auto previous_hop = (co_await c.get("/resumption/retry").set_header("Early-Data", "1").send()).value();
+            EXPECT_EQ(previous_hop.status(), ruvia::http_status::too_early);
+            EXPECT_TRUE(co_await read_text(previous_hop) == "retry" && early_retries.load() - before == 2U);
             (void)co_await ruvia::sleep_for(owner.worker(), 250ms);
             auto rbody = (co_await c.get("/resumption/body").body("buffered").send()).value();
             EXPECT_EQ(co_await read_text(rbody), "one-rtt:buffered");

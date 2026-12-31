@@ -199,6 +199,11 @@ task<std::optional<http_connection_close>> worker_connections::serve_requests(ht
                     base_route_services.note_connection_request();
                     const auto admission = admit_http1_request_head(parsed_value, route_resolution_value, admission_policy, tail, request_services, request_transport, scanner_entry);
                     body_limit = admission.body_limit();
+                    if (admission.endpoint() == http_request_endpoint::too_early) {
+                        tail.respond_too_early(response);
+                        request_completion.emplace(close_with_framework_response(response, parsed_value.connection_plan()));
+                        break;
+                    }
                     if (redirect != nullptr) {
                         evaluate_http1_auto_https_redirect(parsed_value, admission, tail, redirect->https_port_, response, request_completion, request_rejection, scanner_entry);
                         break;

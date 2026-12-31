@@ -188,8 +188,8 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
             }
             continue;
         }
-        // RFC 7239 §4 also prohibits proxies from sending Forwarded in responses.
-        if (!is_http_hop_by_hop_or_nominated_field(name, nominated) && !http_ascii_equals_ignore_case(name, "forwarded") && !describes_original_bytes(name, change)) {
+        // RFC 7239 §4 and RFC 8470 §5.1 prohibit these fields in responses.
+        if (!is_http_hop_by_hop_or_nominated_field(name, nominated) && !http_ascii_equals_ignore_case(name, "forwarded") && !http_ascii_equals_ignore_case(name, "early-data") && !describes_original_bytes(name, change)) {
             auto value = field.value();
             // Content codings are part of the representation, so the wire
             // validator cannot remain strong after decoding (RFC 9110 §8.8.3.3).

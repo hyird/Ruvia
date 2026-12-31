@@ -458,6 +458,14 @@ ruvia::task<void> exercise_target(ruvia::http_executor client, ruvia::http_proto
     }
     const std::string_view relayed(payload.data(), 32 * 1024);
     {
+        auto early = unwrap_client(co_await client.get("/echo").set_header("Early-Data", "1").send());
+        EXPECT_TRUE(early.status() == ruvia::http_status::ok && early.header("x-early-data") == "yes") << label;
+        EXPECT_EQ(co_await read_response_text(early), "");
+        auto unsafe = unwrap_client(co_await client.post("/echo").set_header("Early-Data", "1").send());
+        EXPECT_TRUE(unsafe.status() == ruvia::http_status::too_early && !unsafe.header("x-connection-id")) << label;
+        (void)co_await read_response_text(unsafe);
+    }
+    {
         auto r1 = unwrap_client(co_await client.post("/relay").body(relayed).send());
         auto r2 = unwrap_client(co_await client.post("/relay-timeout").body(relayed).send());
         EXPECT_TRUE(co_await read_response_text(r1) == relayed && co_await read_response_text(r2) == "relay timed out") << label;

@@ -348,11 +348,10 @@ enum class http_cache_validator_match : std::uint8_t { none,
     weak,
     strong };
 
-// RFC 9111 section 4.3.4 identification for one stored response. Conflicting
-// tags reject the update. A strong Last-Modified in the 304 takes precedence
-// over a weak ETag match and must match a strong stored Last-Modified.
-// A shared strong date (Date at least 60 seconds later in both responses)
-// also allows a valid new ETag to be adopted when no tag was stored.
+// RFC 9111 section 4.3.4: either a matching strong tag or a shared strong
+// Last-Modified (Date at least 60 seconds later in both responses) identifies
+// the stored response, even if the other validator changes. Invalid or repeated
+// tags reject the update. A weak tag match cannot override a strong validator.
 // With no new ETag or strong date, a matching Last-Modified uses the
 // stored Date to determine strength (RFC 9110 section 8.8.2.2).
 // An explicitly supplied Content-Encoding must match the stored coding stack;

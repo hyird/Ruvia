@@ -2335,7 +2335,7 @@ ruvia::task<void> bundle(ruvia::stream_context& stream, ruvia::shared_bytes titl
 | --- | --- |
 | `const connection_info& connection() const noexcept` | 请求级连接元数据（访问成员按需包含 [`"ruvia/connection_info.h"`](#api-connection-info-h)） |
 | `std::shared_ptr<void> connection_state() const noexcept` | 复制 `connection_open_` 返回状态的共享所有权 |
-| `bool early_data() const noexcept` | 请求是否携带 0-RTT 早期数据 |
+| `bool early_data() const noexcept` | 请求是否可能被重放：本跳实际使用 0-RTT，或请求头出现 `Early-Data`（即使为空、非法或重复）。子请求继承该标记。它不是本跳 TLS 握手状态的证明。除 `GET`、`HEAD`、`OPTIONS`、`TRACE` 外，框架在进入应用前直接返回 `425`，不调用错误处理器（[RFC 8470 §5.1](https://www.rfc-editor.org/rfc/rfc8470.html#section-5.1)） |
 | `void abort() const noexcept` | 立即关闭整个底层传输（含 HTTP/2、HTTP/3 全部流） |
 | `task<void> inform(const http_interim_response_head& response, operation_options operation = {}) const` | 仅 `http_context_transport`：发送 1xx 临时响应头（如 `103 Early Hints`）；传输写失败抛 `std::system_error`（不经 `on_error`），HTTP/2、HTTP/3 的单流复位不结束连接 |
 | `bool push(http_request_head_view request) const` | 仅 `http_context_transport`：在本 HTTP/2 连接排入推送承诺；对端禁用推送或本端无可用流槽时返回 `false`。请求非法、指示 `Cache-Control: no-store` 或超过当前出站字段上限时抛 `std::invalid_argument`。首次响应头（含 1xx）未取得对端并发额度时仅取消该推送流，不影响父请求，`inform()` 报告 `connection_reset`（见[推送提交规则](ruvia-http.md#api-http2-connection-h)） |
@@ -2945,7 +2945,7 @@ ruvia::task<ruvia::http_response> login(ruvia::buffered_context& c) {
 #### 9.1.1 定位要点
 
 - **入口**：选择 `http_dispatch::request_stream` 的 HTTP 服务把每个 HTTP/1.1、HTTP/2、HTTP/3 请求交给宿主的 `http_server_callbacks::request_stream_`（类型 `request_stream_callback`），不经过路由；监听与回调配置见 [`"ruvia/http_server.h"`](#api-http-server-h)。`app.h` 已包含本头。
-- **保留的服务器语义**：分帧与校验、无法在本连接承载的目标回 `421`、不支持的 `Expect` 回 `417`、声明正文超过 `server_config::max_stream_body_bytes_` 回 `413`、流控、服务器超时与 HTTP/3 0-RTT `425` 规则照常生效，这些回答使用框架默认错误表示。
+- **保留的服务器语义**：分帧与校验、无法在本连接承载的目标回 `421`、不安全的早期请求回 `425`（含任意 HTTP 版本的 `Early-Data` 标记）、不支持的 `Expect` 回 `417`、声明正文超过 `server_config::max_stream_body_bytes_` 回 `413`、流控和服务器超时照常生效，这些回答使用框架默认错误表示。
 - **宿主表示策略**：`server_config::cors_` 与 `compression_` 同样作用于回调选择的每个响应。
 - **跳过的应用层**：宿主路由、中间件、`static_root`、限流、错误和未命中回退不自动参与。回调可显式 `co_await rt.dispatch(stream)` 使用已冻结的本地 [`router`](#api-router-h) 的分发配置。两种路径都可使用宿主在本 Worker 上装配的状态与能力。
 - **寿命**：对象由服务器拥有，不可复制或移动；只在回调任务运行期间有效，所有成员在该回调的 worker 上执行。多个 worker 可能共享同一回调目标（`application`）；`http_server_group` 为每个 worker 构建一个目标。
@@ -3833,7 +3833,7 @@ ruvia::app().install(ruvia::use_http_client({
   - 复用连接发生 I/O 故障，尚未收到响应，且方法幂等。只收到部分 HTTP/1.1 响应头或正在解码本流的 HTTP/2、HTTP/3 `HEADERS` 时也不重发；单流重置不算连接故障。
   - HTTP/2 `REFUSED_STREAM`、HTTP/3 `H3_REQUEST_REJECTED` 或 `GOAWAY` 明确排除本请求，保证未处理，此时非幂等请求也可重发。
   - HTTP/2 `HTTP_1_1_REQUIRED` 要求改用 HTTP/1.1，且本请求允许该版本。单独的流重置不保证未处理，只有幂等请求可据此重发；不改变其他请求的协议选择。
-  - HTTP/3 早期数据被拒或收到 `425`，握手后重发，不再使用早期数据。
+  - 本次 HTTP/3 请求实际使用 0-RTT，早期数据被拒或收到 `425` 时，握手后重发，不再使用早期数据。带有上游 `Early-Data` 标记的请求收到 `425` 时直接交付，不代为重发（RFC 8470 §5.2）。
 
 #### 11.2.3 版本、Cookie 与超时收紧
 
@@ -4012,7 +4012,7 @@ ruvia::app().install(ruvia::use_http_client({
 | --- | --- | --- | --- |
 | `max_concurrent_streams_` | `std::size_t` | `100` | 每连接并发流 |
 | `max_alt_svc_entries_` | `std::size_t` | `16` | 跨路由 Alt-Svc 缓存容量。单批通告超出容量时优先保留靠前候选；跨路由最久未用先淘汰。重新通告时移动旧记录并保留失败退避。过期与退避均使用单调时钟，超出时钟范围时饱和到最大时间点 |
-| `enable_early_data_` | `bool` | `false` | 启用 0-RTT；仅在首次尝试时，对允许重放、无正文、非上传、非隧道且未指定 `fresh_connection_` 的 `GET` / `HEAD` / `OPTIONS` / `TRACE` 提前发送 |
+| `enable_early_data_` | `bool` | `false` | 启用 0-RTT；仅在首次尝试时，对允许重放、无正文、非上传、非隧道且未指定 `fresh_connection_` 的 `GET` / `HEAD` / `OPTIONS` / `TRACE` 提前发送。`field_source_ == forwarded` 或带 `Early-Data` 字段时不提前发送 |
 | `max_datagram_bytes_` | `std::size_t` | `1350` | 数据报大小上限 |
 | `max_stream_output_bytes_` | `std::size_t` | `256 * 1024` | 每流待确认输出上限 |
 
@@ -4185,10 +4185,11 @@ co_return ruvia::response::text(std::move(*body).take_text());
 
 - **重定向**：默认最多 5 跳，只跟随同一 origin 或当前拥有者已注册的其他 origin，未知 origin 或 HTTPS → HTTP 降级返回原响应。跟随后仍为 `OPTIONS` 时，空路径且无查询的目标发送 `OPTIONS *`，显式 `/` 发送 `OPTIONS /`，带查询的空路径发送 `OPTIONS /?...`；`303` 改写为 `GET` 后不使用 `*`（RFC 9110 §4.2.3、RFC 9112 §3.2.4）。`on_redirect` 可在每一跳观察实际目标与保留片段的 URL 并停止；后续跳的期限与首跳共用同一绝对截止期。
 - **跨源选池**：按 scheme、URI 主机和有效端口匹配固定 origin；IPv6 按地址比较，主机名忽略 ASCII 大小写，未保留字符的百分号编码与原字符等价。多个 alias 匹配时，HTTPS 优先沿用当前 TLS 配置，再按注册先后选择；原地替换保留顺序，删除后重新注册排在末尾。
-- **全文转发**：`response.pipe_to(c)` 与 `response.pipe_to(request_stream)` 共用提交、正文消费与结束主链；转发状态、端到端字段、未读正文与 Trailer，移除逐跳与 `Connection` 命名字段。不转发仅限请求的 `Forwarded`（RFC 7239 §4），`Trailer` 声明只保留可转发的字段名。
+- **全文转发**：`response.pipe_to(c)` 与 `response.pipe_to(request_stream)` 共用提交、正文消费与结束主链；转发状态、端到端字段、未读正文与 Trailer，移除逐跳与 `Connection` 命名字段。不转发仅限请求的 `Forwarded` 和 `Early-Data`（RFC 7239 §4、RFC 8470 §5.1），`Trailer` 声明只保留可转发的字段名。
 - **转发日期**：保留上游的 `Date`；上游未提供时，以收到最终响应头的时刻补写，替换下游预设的日期，不以开始转发的时刻重新计时（[RFC 9110 §6.6.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-6.6.1)）。
 - **上游字段**：转发 `Allow`、`Vary`、`Accept-Ranges`、`Content-Encoding` 及认证质询时，校验忽略列表空成员，不放宽非空成员语法。`Allow` 和 `WWW-Authenticate` 保留原字段值；质询参数 `=` 两侧的空白只在解析时忽略。保留上游 `Authentication-Info` 头或尾部字段的原值，不转发逐跳的 `Proxy-Authentication-Info`。本地生成字段仍用严格语法，合并 `Vary` 时去除空成员（RFC 9110 §§5.6.1、5.6.3、10.2.1、11.6.1、11.6.3、11.7.3）。
 - **双向代理**：`co_await c.http_client().post("/upload").proxy_to(c)` 在同一 Worker 上并发上传下游剩余正文、按全文转发规则回送上游最终响应。方法、目标和普通字段由构建器指定；除网关管理的 `Via` 和 `Max-Forwards` 外，不自动复制请求头或请求 Trailer，不可同时设置缓冲正文。共享调用方、请求宿主和下游的取消信号与最早期限。上游响应提前结束会停止剩余上传，返回前回收子任务并释放读取通道。提交前失败可另选响应，提交后失败中断下游，不追加错误页。见 [网关示例](../examples/http_client.cpp)。
+- **早期数据**：`proxy_to()` 不假设上游能识别 `Early-Data` 和正确返回 `425`。下游请求的 `transport().early_data()` 为真时，即使方法安全，也在本跳直接回 `425`，不打开上游交换（[RFC 8470 §6.1](https://www.rfc-editor.org/rfc/rfc8470.html#section-6.1)）。
 - **转发次数**：下游方法为 `OPTIONS` 或 `TRACE` 时，`proxy_to()` 以收到的 `Max-Forwards` 为准，覆盖构建器设置。缺席则不发送；正数减一，上限为 `UINT64_MAX`。值为零时本跳回答 `OPTIONS`（204），拒绝自动回显 `TRACE`（403）；字段重复或非法时回答 400。以上本地答复不打开上游交换，成功写出即返回成功。其他方法不改写该字段。代理无正文的请求可显式指定 `{.content_length_ = http_content_length(0)}`，避免按未知长度发起上传（[RFC 9110 §7.6.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.2)、§§9.3.7–8）。
 - **网关标识**：`proxy_to()` 在构建器已有的 `Via` 之后追加本跳，全文 `response.pipe_to()` 在可转发的上游 `Via` 之后追加本跳。使用接收消息时的 HTTP 版本和化名 `ruvia`，例如把 HTTP/2 响应转给 HTTP/1.1 客户端时追加 `Via: 2.0 ruvia`。普通 `send()`、`upload()` 和仅复制正文的 `body().pipe_to()` 不生成该字段（[RFC 9110 §7.6.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.3)）。
 - **透明中继**：上游有 `Cache-Control: no-transform` 时，完整 `pipe_to()` 不得把自动解码后的正文或读走部分字节后的剩余正文作为原响应转发（[RFC 9110 §7.7](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.7)）。即使已取出响应头，也会在提交下游前抛 `std::logic_error`。要原样转发，请设置上游请求 `decode_content_ = false` 并保留完整正文；普通客户端读取仍按配置解码。

@@ -251,6 +251,25 @@ TEST(Ruvia, trailer_sections_enforce_representation_and_negotiation_field_rules)
     EXPECT_EQ(checked.fields()[2].value(), "pages, items");
 }
 
+TEST(Ruvia, early_data_and_end_to_end_controls_are_header_only) {
+    EXPECT_TRUE(is_valid_http_request_application_field("Early-Data", "1"));
+    for (const auto value : {"", "0", "01", "1, 1", "?1"}) {
+        EXPECT_FALSE(is_valid_http_request_application_field("early-data", value)) << value;
+    }
+    EXPECT_FALSE(is_valid_http_response_field("EARLY-DATA", "1"));
+    http_response response;
+    EXPECT_THROW(response.header("Early-Data", "1"), std::invalid_argument);
+    for (const auto field : {http_header_view{"early-data", "1"}, {"Priority", "u=2"}, {"Want-Content-Digest", "sha-256=1"}, {"want-repr-digest", "sha-512=10"}}) {
+        SCOPED_TRACE(field.name());
+        http_request_trailers request;
+        EXPECT_EQ(request.append(field.name(), field.value()), http_request_trailer_status::forbidden_field);
+        const std::array trailers{field};
+        EXPECT_TRUE(rejects_response_trailers(trailers));
+        EXPECT_FALSE(is_valid_http_response_field("Trailer", field.name()));
+        EXPECT_THROW(response.header("Connection", field.name()), std::invalid_argument);
+    }
+}
+
 TEST(Ruvia, authentication_info_is_a_response_parameter_list_including_in_trailers) {
     for (const auto name : {"Authentication-Info", "proxy-authentication-info"}) {
         SCOPED_TRACE(name);
@@ -428,6 +447,10 @@ TEST(Ruvia, request_lifecycle_parsing_and_recipient_field_rules) {
     const http_header_view repeated[]{{"Accept", "text/plain"}, {"Accept", "text/html"}, {"User-Agent", "first/1"}, {"User-Agent", "second/2"}};
     const auto repeated_req = make_http_request("GET", "/", repeated, {}).value();
     EXPECT_EQ(repeated_req.headers().size(), 4U);
+    const http_header_view markers[]{{"Early-Data", ""}, {"early-data", "0"}};
+    const auto marked = make_http_request("GET", "/", markers, {}).value();
+    EXPECT_EQ(marked.header("early-data"), "");
+    EXPECT_EQ(marked.unique_header("Early-Data").status_, unique_lookup_status::repeated);
     const http_header_view ce_headers[]{{"Content-Encoding", ","}, {"Content-Encoding", "gzip"}};
     const auto coding = parse_http_request_content_coding(make_http_request("POST", "/", ce_headers, {}).value());
     EXPECT_TRUE(coding.invalid() == nullptr && coding.unsupported() == nullptr && coding.codings().size() == 1U && coding.codings().front() == http_content_coding::gzip);
@@ -739,6 +762,9 @@ TEST(Ruvia, generated_uri_fields_distinguish_fragments_schemes_and_userinfo) {
 
 TEST(Ruvia, generated_forwarded_fields_validate_each_element_after_unescaping) {
     EXPECT_FALSE(is_valid_http_response_field("Forwarded", "for=unknown"));
+    // Forwarded host imports Host syntax; only node-port has a five-digit limit.
+    EXPECT_TRUE(is_valid_http_request_application_field("Forwarded", R"(host="example.test:123456";for="unknown:99999")"));
+    EXPECT_FALSE(is_valid_http_request_application_field("Forwarded", R"(host="example.test:123456";for="unknown:123456")"));
     for (const auto value : {"for=192.0.2.43;proto=http;by=203.0.113.43", R"(FoR="\[2001:db8::1\]\:8443";By="_edge:_tls";proto="ht\tps")", R"(;for=unknown;;host="[::1]:443";,  for="_a-b.C_0:00001";host=example.test)", R"(for="UNKNOWN:_p";proto=coap+tcp;ext="a,b;ext=x";other="")"}) {
         EXPECT_TRUE(is_valid_http_request_application_field("Forwarded", value)) << value;
     }

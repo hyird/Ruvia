@@ -51,8 +51,19 @@ quic_packet_version_cid decode_quic_packet_version_cid(byte_view packet, std::si
 }
 
 std::optional<quic_initial_packet_header> decode_quic_initial_packet(byte_view packet) noexcept {
+    if (packet.size() < NGTCP2_MAX_UDP_PAYLOAD_SIZE) {
+        return std::nullopt;
+    }
+    // Unlike ngtcp2_accept, the long-header decoder also returns the wire
+    // offset of the packet number, including non-minimal varint encodings.
     ngtcp2_pkt_hd header{};
-    if (ngtcp2_accept(&header, reinterpret_cast<const std::uint8_t*>(packet.data()), packet.size()) != 0) {
+    const auto offset = ngtcp2_pkt_decode_hd_long(&header, reinterpret_cast<const std::uint8_t*>(packet.data()), packet.size());
+    if (offset < 0 || header.type != NGTCP2_PKT_INITIAL || (header.tokenlen == 0 && header.dcid.datalen < quic_min_initial_dcid_bytes)) {
+        return std::nullopt;
+    }
+    // RFC 9000 §12.2, RFC 9001 §5.4.2: the sample must fit in this
+    // packet, not in a following packet coalesced in the same datagram.
+    if (header.len < 4 + NGTCP2_HP_SAMPLELEN || header.len > packet.size() - static_cast<std::size_t>(offset)) {
         return std::nullopt;
     }
     return quic_initial_packet_header{

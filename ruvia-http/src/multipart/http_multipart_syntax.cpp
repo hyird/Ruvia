@@ -8,10 +8,6 @@
 #include <string_view>
 #include <utility>
 
-// The MIME entity grammar multipart bodies are validated against (RFC 2045
-// sections 5.1 and 5.3): which characters form a token, what a field name, field
-// body, parameter and media type may contain, and the duplicate-parameter guard
-// a media type needs.
 #include "fields/http_field_text.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_field_syntax.h"
@@ -199,17 +195,42 @@ std::optional<multipart_boundary> multipart_boundary_from_parameters(std::string
     return boundary;
 }
 
-std::optional<mime_encoding_limit> parse_mime_media_type(std::string_view value, const multipart_boundary& enclosing_boundary) noexcept {
+std::optional<mime_transfer_encoding> parse_mime_transfer_encoding(std::string_view value) noexcept {
+    // RFC 2045 §§6.1, 6.4: a malformed field and an unknown mechanism
+    // have different consequences for the part.
     if (!http_consume_mime_spacing(value)) {
         return std::nullopt;
     }
+    const auto mechanism = http_consume_mime_token(value);
+    if (mechanism.empty() || !http_consume_mime_spacing(value) || !value.empty()) {
+        return std::nullopt;
+    }
+    if (http_ascii_equals_ignore_case(mechanism, "7bit")) {
+        return mime_transfer_encoding::seven_bit;
+    }
+    if (http_ascii_equals_ignore_case(mechanism, "8bit")) {
+        return mime_transfer_encoding::eight_bit;
+    }
+    if (http_ascii_equals_ignore_case(mechanism, "binary")) {
+        return mime_transfer_encoding::binary;
+    }
+    if (http_ascii_equals_ignore_case(mechanism, "base64") || http_ascii_equals_ignore_case(mechanism, "quoted-printable")) {
+        return mime_transfer_encoding::encoded;
+    }
+    return mime_transfer_encoding::unknown;
+}
+
+bool valid_mime_media_type(std::string_view value, const multipart_boundary& enclosing_boundary, std::optional<mime_transfer_encoding> encoding) noexcept {
+    if (!http_consume_mime_spacing(value)) {
+        return false;
+    }
     const auto type = http_consume_mime_token(value);
     if (type.empty() || type == "*" || !http_consume_mime_spacing(value) || !http_consume_mime_separator(value, '/')) {
-        return std::nullopt;
+        return false;
     }
     const auto subtype = http_consume_mime_token(value);
     if (subtype.empty() || subtype == "*") {
-        return std::nullopt;
+        return false;
     }
     // RFC 2046 §§5.1–5.1.1: every multipart subtype needs a boundary,
     // and an enclosing delimiter cannot be a prefix of the nested one.
@@ -224,34 +245,36 @@ std::optional<mime_encoding_limit> parse_mime_media_type(std::string_view value,
         return consume_mime_parameter_value(remaining).has_value();
     });
     if (!valid || (multipart && !has_boundary)) {
-        return std::nullopt;
-    }
-    if (multipart) {
-        return mime_encoding_limit::identity;
-    }
-    // RFC 2046 §§5.2–5.2.3. Do not generalize the message restrictions
-    // to newer subtypes such as message/global (RFC 6532 §3.5).
-    if (http_ascii_equals_ignore_case(type, "message")) {
-        if (http_ascii_equals_ignore_case(subtype, "rfc822")) {
-            return mime_encoding_limit::identity;
-        }
-        if (http_ascii_equals_ignore_case(subtype, "partial") || http_ascii_equals_ignore_case(subtype, "external-body")) {
-            return mime_encoding_limit::seven_bit;
-        }
-    }
-    return mime_encoding_limit::unrestricted;
-}
-
-bool http_valid_mime_transfer_encoding(std::string_view value, mime_encoding_limit limit) noexcept {
-    // RFC 2045 §6.1: a single mechanism token, including extension tokens.
-    if (!http_consume_mime_spacing(value)) {
         return false;
     }
-    const auto mechanism = http_consume_mime_token(value);
-    if (mechanism.empty() || !http_consume_mime_spacing(value) || !value.empty()) {
-        return false;
+    // HTTP form data normally omits this field (RFC 7578 §4.7). An
+    // unrecognized encoding makes even a declared message opaque (§6.4).
+    if (!encoding || *encoding == mime_transfer_encoding::unknown || (!multipart && !http_ascii_equals_ignore_case(type, "message"))) {
+        return true;
     }
-    return limit == mime_encoding_limit::unrestricted || http_ascii_equals_ignore_case(mechanism, "7bit") || (limit == mime_encoding_limit::identity && (http_ascii_equals_ignore_case(mechanism, "8bit") || http_ascii_equals_ignore_case(mechanism, "binary")));
+    const auto is = [subtype](std::string_view name) noexcept {
+        return http_ascii_equals_ignore_case(subtype, name);
+    };
+    using mechanism = mime_transfer_encoding;
+    // RFC 2046 §§5.1–5.2, RFC 9112 §10.1 and RFC 9292 §7.
+    const bool eight_bit_or_binary = *encoding == mechanism::eight_bit || *encoding == mechanism::binary;
+    if (multipart || is("rfc822") || is("http")) {
+        return *encoding == mechanism::seven_bit || eight_bit_or_binary;
+    }
+    if (is("bhttp")) {
+        return eight_bit_or_binary;
+    }
+    // RFC 2046 §§5.2.2–5.2.3, RFC 3464 §2.1, RFC 3886 §3.1,
+    // RFC 5965 §7.1 and RFC 8098 §3.1 require 7bit for these subtypes.
+    if (is("partial") || is("external-body") || is("delivery-status") || is("tracking-status") || is("feedback-report") || is("disposition-notification")) {
+        return *encoding == mechanism::seven_bit;
+    }
+    // RFC 6533 §§6.4–6.5 allow base64/quoted-printable on 7-bit transports.
+    if (is("global-delivery-status") || is("global-disposition-notification")) {
+        return *encoding == mechanism::eight_bit || *encoding == mechanism::encoded;
+    }
+    // New message subtypes can permit other encodings (RFC 6532 §3.5).
+    return true;
 }
 
 http_multipart_delimiter_result http_multipart_scan_state::find(std::string_view input, const multipart_boundary& boundary) const noexcept {
@@ -375,10 +398,18 @@ std::string_view mime_field::text(std::string& scratch) const {
 
 std::optional<mime_field> read_mime_field(std::string_view& headers) noexcept {
     const auto colon = headers.find(':');
-    if (colon == std::string_view::npos || !http_valid_mime_field_name(headers.substr(0, colon))) {
+    if (colon == std::string_view::npos) {
         return std::nullopt;
     }
-    const auto name = headers.substr(0, colon);
+    // RFC 5322 §§4, 4.5.8: receive obsolete WSP before the colon in
+    // MIME fields only. Leading or embedded whitespace is not field-name.
+    auto name = headers.substr(0, colon);
+    while (!name.empty() && is_http_ows_char(name.back())) {
+        name.remove_suffix(1);
+    }
+    if (!http_valid_mime_field_name(name)) {
+        return std::nullopt;
+    }
     headers.remove_prefix(colon + 1);
     const auto value = headers;
     const auto first_line_size = http_field_value_prefix_size(headers);

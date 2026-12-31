@@ -93,7 +93,8 @@ std::string_view normalize_http_proxy_request_target(http_known_method method, b
     // by discarding an invalid authority (RFC 9112 §3.2, RFC 9110 §4.2).
     const auto remainder = target.substr(scheme_sep + 3U);
     const auto authority = remainder.substr(0, remainder.find_first_of("/?"));
-    if (authority.empty() || !detail::is_valid_uri_authority_for_scheme(scheme, authority)) {
+    // An empty authority is scheme-dependent (e.g. file:///path).
+    if (!detail::is_valid_uri_authority_for_scheme(scheme, authority)) {
         return target;
     }
     const auto suffix = remainder.substr(authority.size());

@@ -924,6 +924,8 @@ TEST(Ruvia, http1_parse_cleartext_request_line_classification) {
         cleartext_case{"GET / HTTP/9.0\r\nHost: x\r\n", http_parse_error::unsupported_http_version, false, true},
         cleartext_case{"GET / HTTP/1.1 extra\r\n", http_parse_error::invalid_request_line, false, true},
         cleartext_case{"GET /\nHTTP/1.1\r\nHost: x\r\n\r\n", http_parse_error::invalid_request_line, false, false},
+        cleartext_case{"GET /path\vHTTP/1.1\r\nHost: x\r\n\r\n", http_parse_error::invalid_request_line, false, true},
+        cleartext_case{"GET /path\fHTTP/1.1\r\nHost: x\r\n\r\n", http_parse_error::invalid_request_line, false, true},
         cleartext_case{" GET /hello HTTP/1.1\r\nHost: x\r\n\r\n", http_parse_error::invalid_request_line, false, true},
         cleartext_case{"GET /hello http/1.1\r\nHost: x\r\n\r\n", http_parse_error::invalid_request_line, false, true},
         cleartext_case{"GET /hello FOO/1.1\r\nHost: x\r\n\r\n", http_parse_error::invalid_request_line, false, true},

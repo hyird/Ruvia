@@ -137,10 +137,7 @@ int http2_engine::begin_push_promise(const nghttp2_frame& frame) {
     const auto promised_id = static_cast<std::uint32_t>(frame.push_promise.promised_stream_id);
     last_peer_stream_id_ = promised_id;
     highest_peer_stream_id_ = (std::max)(highest_peer_stream_id_, promised_id);
-    auto* parent = streams_.find(associated_id);
-    if (parent != nullptr) {
-        parent->mark_request_processed();
-    }
+    const auto* parent = streams_.find(associated_id);
     auto& block = header_block_.emplace(nullptr, local_settings_.max_header_list_size_);
     block.associated_stream_id_ = associated_id;
     block.promised_stream_id_ = promised_id;
@@ -240,13 +237,12 @@ void http2_engine::finish_header_block() {
 }
 
 void http2_engine::submit_rejected_connect_fin(http2_stream_state& stream) {
-    // nghttp2 holds an empty DATA(END_STREAM) until flow control admits it.
     nghttp2_data_provider2 provider{};
     provider.read_callback = &http2_engine::read_outbound_data;
     check_nghttp2(nghttp2_submit_data2(session_.get(), NGHTTP2_FLAG_END_STREAM, static_cast<std::int32_t>(stream.id()), &provider));
-    if (native_send_window(stream.id()).available_ == 0) {
-        stream.defer_fin();
-    }
+    // A later SETTINGS in this feed can still shrink the window before
+    // nghttp2 sends the FIN. Keep the concurrency slot until on_frame_send.
+    stream.defer_fin();
 }
 
 void http2_engine::finish_push_promise(header_block_type& block) {

@@ -317,7 +317,11 @@ TEST(Ruvia, http1_client_checks_combined_lists_and_if_range_before_writing) {
     constexpr http_header_view duplicate_location[]{{"Content-Location", "/v1"}, {"Content-location", "/v2"}};
     constexpr http_header_view duplicate_range[]{{"Content-Range", "bytes 0-1/4"}, {"content-range", "bytes 2-3/4"}};
     constexpr http_header_view duplicate_capsule[]{{"capsule-protocol", "?0"}, {"Capsule-Protocol", "?1"}};
-    for (const auto fields : {std::span{duplicate_limit}, std::span{duplicate_date}, std::span{duplicate_referer}, std::span{duplicate_location}, std::span{duplicate_range}, std::span{duplicate_capsule}}) {
+    constexpr http_header_view invalid_early[]{{"Early-Data", "0"}};
+    reject(invalid_early);
+    EXPECT_TRUE(std::holds_alternative<http1_client_request_prepare_error>(prepare_field_request(0, invalid_early, output, http_request_field_source::forwarded)));
+    constexpr http_header_view duplicate_early[]{{"Early-Data", "1"}, {"early-data", "1"}};
+    for (const auto fields : {std::span{duplicate_limit}, std::span{duplicate_date}, std::span{duplicate_referer}, std::span{duplicate_location}, std::span{duplicate_range}, std::span{duplicate_capsule}, std::span{duplicate_early}}) {
         reject(fields);
         EXPECT_TRUE(std::holds_alternative<http1_client_request_prepare_error>(prepare_field_request(0, fields, output, http_request_field_source::forwarded)));
     }
@@ -397,7 +401,7 @@ TEST(Ruvia, http1_client_request_preparation_hop_by_hop_and_te_contracts) {
         EXPECT_EQ(prepare_error({.headers_ = std::span(item.headers_.data(), item.count_)}), item.err_);
     }
 
-    for (const std::string_view opt : {"Host", "close, content-length", "EXPECT, keep-alive", "Cache-Control", "Trailer", "Authorization", "Cookie", "Range", "Transfer-Encoding", "close, transfer-encoding", "Forwarded", "close, X-Forwarded-For", "x-forwarded-proto", "keep-alive, X-FORWARDED-HOST", "www-authenticate", "X-Hop, Authentication-Info", "CONTENT-LANGUAGE", "Content-Location", "Via", "Content-Digest", "repr-digest", "Want-Content-Digest", "want-repr-digest"}) {
+    for (const std::string_view opt : {"Host", "close, content-length", "EXPECT, keep-alive", "Cache-Control", "Trailer", "Authorization", "Cookie", "Range", "Transfer-Encoding", "close, transfer-encoding", "Forwarded", "close, X-Forwarded-For", "x-forwarded-proto", "keep-alive, X-FORWARDED-HOST", "www-authenticate", "X-Hop, Authentication-Info", "CONTENT-LANGUAGE", "Content-Location", "Via", "Content-Digest", "repr-digest", "Want-Content-Digest", "want-repr-digest", "Priority", "close, EARLY-DATA"}) {
         const http_header_view hdr[] = {{"Connection", opt}};
         EXPECT_EQ(prepare_error({.method_ = "POST", .headers_ = hdr, .content_ = http_request_content_plan::bytes("payload")}), http1_client_request_prepare_error::invalid_connection) << opt;
     }

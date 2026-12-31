@@ -287,6 +287,7 @@ private:
     int protocol_error_{0};
     http3_frame_scanner control_scanner_;
     http3_varint_reader control_integer_;
+    std::uint64_t max_push_id_{0};
     std::uint64_t client_stream_limit_{0};
     std::uint64_t setting_ids_{0};
     settings_phase settings_phase_{settings_phase::identifier};

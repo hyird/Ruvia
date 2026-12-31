@@ -489,15 +489,17 @@ bool is_valid_uri_authority_for_scheme(std::string_view scheme, std::string_view
         }
         host_and_port = value.substr(delimiter + 1);
     }
+    return is_valid_uri_host_port(host_and_port, requires_host_authority(scheme));
+}
 
+bool is_valid_uri_host_port(std::string_view value, bool require_host) noexcept {
     std::string_view host;
     std::string_view port;
     bool has_port = false;
-    if (!split_uri_host_port(host_and_port, host, port, has_port)) {
+    if (!split_uri_host_port(value, host, port, has_port)) {
         return false;
     }
-
-    return (host.empty() ? !requires_host_authority(scheme) : is_valid_http_host(host)) && (!has_port || std::ranges::all_of(port, is_decimal_digit));
+    return (host.empty() ? !require_host : is_valid_http_host(host)) && (!has_port || std::ranges::all_of(port, is_decimal_digit));
 }
 
 std::optional<std::size_t> decode_uri_host_unreserved(std::string_view host, std::span<char> output) noexcept {

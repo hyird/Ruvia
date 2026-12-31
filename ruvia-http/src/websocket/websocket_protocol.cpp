@@ -210,7 +210,7 @@ public:
     }
 
     [[nodiscard]] close_phase_type handshake_complete_phase() const noexcept {
-        const bool output_queued = !out_buffer_.empty() || !borrowed_output_.empty();
+        const bool output_queued = required_output_bytes_ != 0;
         if (role_ == websocket_protocol_role::client && !eof_received_) {
             return output_queued ? close_phase_type::handshake_output_queued : close_phase_type::awaiting_peer_eof;
         }
@@ -224,12 +224,10 @@ public:
     }
 
     void finish_at_eof() noexcept {
-        // A read half-close leaves the write side available for a Close
-        // reply or failure Close (RFC 6455 §§5.5.1, 7.1.7; RFC 8441 §5).
-        if (close_phase_ == close_phase_type::handshake_output_queued) {
-            close_phase_ = close_phase_type::final_output_queued;
-        } else if (close_phase_ != close_phase_type::final_output_queued && close_phase_ != close_phase_type::closed) {
-            close_phase_ = close_phase_type::transport_end_ready;
+        // A read half-close still allows us to finish a Close or a required
+        // Pong (RFC 6455 §§5.5.1–2, 7.1.2, 7.1.7; RFC 8441 §5).
+        if (close_phase_ != close_phase_type::closed && close_phase_ != close_phase_type::transport_end_ready) {
+            close_phase_ = required_output_bytes_ != 0 ? close_phase_type::final_output_queued : close_phase_type::transport_end_ready;
         }
         record_termination(websocket_termination::eof);
     }
@@ -307,18 +305,21 @@ public:
         borrowed_output_ = borrow ? payload_value : std::string_view{};
     }
 
+    void append_required_control(websocket_opcode opcode, std::string_view payload) {
+        append_frame(opcode, payload);
+        // The control frame and everything ahead of it are now owned.
+        // Later application frames need not be flushed on an abnormal EOF.
+        required_output_bytes_ = out_buffer_.size();
+    }
+
     void fail(websocket_close_code code) {
         if (close_phase_ == close_phase_type::open) {
             const auto payload_value = encode_websocket_close_payload(code, {});
-            append_frame(websocket_opcode::close, payload_value->text());
+            append_required_control(websocket_opcode::close, payload_value->text());
             close_phase_ = close_phase_type::final_output_queued;
             return;
         }
-        if (close_phase_ == close_phase_type::local_close_queued) {
-            close_phase_ = close_phase_type::final_output_queued;
-        } else if (close_phase_ == close_phase_type::awaiting_peer_close) {
-            close_phase_ = !out_buffer_.empty() || !borrowed_output_.empty() ? close_phase_type::final_output_queued : close_phase_type::transport_end_ready;
-        }
+        close_phase_ = required_output_bytes_ != 0 ? close_phase_type::final_output_queued : close_phase_type::transport_end_ready;
     }
 
     [[nodiscard]] bool retain_fragments(std::span<char>& batch, std::string_view tail = {}) {
@@ -352,7 +353,7 @@ public:
     [[nodiscard]] websocket_event receive_control(const websocket_frame_view& frame) {
         const auto payload = frame.text();
         if (frame.kind() == websocket_frame_kind::ping) {
-            append_frame(websocket_opcode::pong, payload);
+            append_required_control(websocket_opcode::pong, payload);
             return websocket_event::ping(payload);
         }
         if (frame.kind() == websocket_frame_kind::pong) {
@@ -366,7 +367,7 @@ public:
         const bool peer_initiated = close_phase_ == close_phase_type::open;
         if (peer_initiated) {
             const auto reply = code && detail::can_send_websocket_close_code(role_, code->value()) ? payload : std::string_view{};
-            append_frame(websocket_opcode::close, reply);
+            append_required_control(websocket_opcode::close, reply);
         }
         close_phase_ = handshake_complete_phase();
         record_termination(peer_initiated ? websocket_termination::peer_close : websocket_termination::local_close);
@@ -475,6 +476,7 @@ public:
     std::size_t needed_input_bytes_{0};
     std::size_t stalled_input_size_{0};
     http_io_buffer out_buffer_;
+    std::size_t required_output_bytes_{0};
     std::string_view borrowed_output_;
     std::string reassembly_;
     detail::websocket_receive_storage receive_storage_;
@@ -702,8 +704,10 @@ websocket_output_plan websocket_protocol::output_plan() const& noexcept {
         return websocket_output_plan({}, {}, impl_->close_phase_ == close_phase_type::transport_end_ready ? websocket_transport_disposition::end_transport : websocket_transport_disposition::keep_open);
     }
     const auto bytes_value = impl_->out_buffer_.view();
-    const auto disposition = impl_->close_phase_ == close_phase_type::final_output_queued ? websocket_transport_disposition::end_transport : websocket_transport_disposition::keep_open;
-    return websocket_output_plan(bytes_value, impl_->borrowed_output_, disposition);
+    if (impl_->close_phase_ == close_phase_type::final_output_queued) {
+        return websocket_output_plan(bytes_value.substr(0, impl_->required_output_bytes_), {}, websocket_transport_disposition::end_transport);
+    }
+    return websocket_output_plan(bytes_value, impl_->borrowed_output_, websocket_transport_disposition::keep_open);
 }
 
 websocket_output_consume_status websocket_protocol::consume_output(std::size_t bytes_value) noexcept {
@@ -716,20 +720,24 @@ websocket_output_consume_status websocket_protocol::consume_output(std::size_t b
         return websocket_output_consume_status::out_of_range;
     }
     impl_->bytes_sent_ = saturating_add<std::uint64_t>(impl_->bytes_sent_, bytes_value);
-    if (bytes_value < owned) {
+    impl_->required_output_bytes_ -= (std::min)(bytes_value, impl_->required_output_bytes_);
+    const bool final_output = impl_->close_phase_ == close_phase_type::final_output_queued;
+    if (final_output && impl_->required_output_bytes_ == 0) {
+        // Keep storage intact until the write is acknowledged: it may have
+        // started before EOF, when the plan still included later frames.
+        impl_->close_phase_ = close_phase_type::transport_end_ready;
+    } else if (bytes_value < owned) {
         impl_->out_buffer_.consume(bytes_value);
         return websocket_output_consume_status::pending;
     }
     impl_->out_buffer_.clear_retaining_small(websocket_retained_buffer_bytes);
-    if (bytes_value - owned < impl_->borrowed_output_.size()) {
+    if (!final_output && bytes_value - owned < impl_->borrowed_output_.size()) {
         impl_->borrowed_output_.remove_prefix(bytes_value - owned);
         return websocket_output_consume_status::pending;
     }
     impl_->borrowed_output_ = {};
     if (impl_->close_phase_ == close_phase_type::local_close_queued) {
         impl_->close_phase_ = close_phase_type::awaiting_peer_close;
-    } else if (impl_->close_phase_ == close_phase_type::final_output_queued) {
-        impl_->close_phase_ = close_phase_type::transport_end_ready;
     } else if (impl_->close_phase_ == close_phase_type::handshake_output_queued) {
         impl_->close_phase_ = close_phase_type::awaiting_peer_eof;
     }
@@ -770,7 +778,7 @@ websocket_close_submit_status websocket_protocol::submit_close(websocket_close_c
                 return websocket_close_submit_status::reason_too_large;
         }
     }
-    impl_->append_frame(websocket_opcode::close, payload_value->text());
+    impl_->append_required_control(websocket_opcode::close, payload_value->text());
     impl_->close_phase_ = close_phase_type::local_close_queued;
     return websocket_close_submit_status::accepted;
 }

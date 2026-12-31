@@ -939,16 +939,30 @@ TEST(Ruvia, http2_connect_fin_before_response_keeps_the_client_send_half_closed)
 }
 
 TEST(Ruvia, http2_public_rejected_connect_deferred_fin_and_invalid_terminal_length) {
-    // 1. Rejected CONNECT with zero send window releases capacity only once deferred DATA(END_STREAM) leaves.
-    {
+    // 1. A SETTINGS reduction may arrive before the rejection or later in
+    // the same feed. Neither releases the slot before DATA(END_STREAM).
+    for (const bool shrink_after_response : {false, true}) {
         auto client = ruvia::http2_connection::client();
-        ASSERT_EQ(feed_wire(client, settings_frame(setting_payload(ruvia::http2_setting_id::initial_window_size, 0))), ruvia::http2_feed_status::accepted);
+        const auto zero_window = setting_payload(ruvia::http2_setting_id::initial_window_size, 0);
+        auto settings = setting_payload(ruvia::http2_setting_id::max_concurrent_streams, 1);
+        if (!shrink_after_response) {
+            settings += zero_window;
+        }
+        ASSERT_EQ(feed_wire(client, settings_frame(settings)), ruvia::http2_feed_status::accepted);
         const auto id = client.submit_request_head({.method_ = "CONNECT", .authority_ = "example.test:443"}).value();
         (void)ruvia::test::drain_output(client);
-        const auto fed = feed_and_log(client, make_frame(ruvia::http2_frame_type::headers, flag_end_headers | flag_end_stream, id, status_block("403")));
+        auto wire = make_frame(ruvia::http2_frame_type::headers, flag_end_headers | flag_end_stream, id, status_block("403"));
+        if (shrink_after_response) {
+            wire += settings_frame(zero_window);
+        }
+        const auto fed = feed_and_log(client, wire);
+        ASSERT_EQ(fed.status_, ruvia::http2_feed_status::accepted);
         ASSERT_EQ(fed.log_.sequence_, "HE");
-        EXPECT_FALSE(client.wants_write());
+        EXPECT_EQ(ruvia::test::drain_output(client), shrink_after_response ? make_frame(ruvia::http2_frame_type::settings, flag_ack, 0) : std::string{});
         EXPECT_EQ(client.available_request_streams(1), 0U);
+        const auto next = client.submit_request_head({.authority_ = "example.test"});
+        ASSERT_FALSE(next);
+        EXPECT_EQ(next.error(), ruvia::http_submit_status::peer_stream_limit_reached);
         ASSERT_EQ(feed_wire(client, window_update_frame(id, 1)), ruvia::http2_feed_status::accepted);
         const auto frames = take_frames(client);
         ASSERT_EQ(frames.size(), 1U);
@@ -1030,6 +1044,33 @@ TEST(Ruvia, http2_client_push_promise_precludes_replay_of_parent_request) {
         if (goaway) {
             EXPECT_EQ(result.status_, ruvia::http2_feed_status::protocol_failure);
             EXPECT_EQ(peers.client_.connection_error(), ruvia::http2_error_code::protocol_error);
+        } else {
+            EXPECT_EQ(result.status_, ruvia::http2_feed_status::accepted);
+            ASSERT_EQ(result.log_.closes_.size(), 1U);
+            EXPECT_EQ(result.log_.closes_.front().stream_id(), parent);
+            EXPECT_EQ(result.log_.closes_.front().error(), ruvia::http2_error_code::refused_stream);
+        }
+    }
+}
+
+TEST(Ruvia, http2_canceled_push_before_settings_ack_precludes_parent_replay) {
+    for (const bool goaway : {false, true}) {
+        auto client = client_without_preface({.enable_push_ = false});
+        const auto parent = client.submit_request_head({.method_ = "POST", .authority_ = "example.test"}).value();
+        (void)ruvia::test::drain_output(client);
+        // Before the peer acknowledges ENABLE_PUSH=0 the promise is canceled,
+        // not delivered. It still demonstrates processing of the POST.
+        const auto promise = feed_and_log(client, settings_frame() + push_promise_frame(parent, 2, request_block("GET", "/asset")));
+        ASSERT_EQ(promise.status_, ruvia::http2_feed_status::accepted);
+        EXPECT_TRUE(promise.log_.pushes_.empty());
+        EXPECT_TRUE(has_frame(take_frames(client), ruvia::http2_frame_type::rst_stream, 2));
+
+        const auto wire = goaway ? goaway_frame_wire(0) : rst_stream_frame(parent, ruvia::http2_error_code::refused_stream);
+        const auto result = feed_and_log(client, wire);
+        EXPECT_TRUE(result.log_.unprocessed_.empty());
+        if (goaway) {
+            EXPECT_EQ(result.status_, ruvia::http2_feed_status::protocol_failure);
+            EXPECT_EQ(client.connection_error(), ruvia::http2_error_code::protocol_error);
         } else {
             EXPECT_EQ(result.status_, ruvia::http2_feed_status::accepted);
             ASSERT_EQ(result.log_.closes_.size(), 1U);

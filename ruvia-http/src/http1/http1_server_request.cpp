@@ -92,7 +92,9 @@ using ruvia::detail::parsed_request_header_block;
 // "HTTP/" in any case, or token "/" 1*DIGIT "." 1*DIGIT.
 [[nodiscard]] bool names_http_version(std::string_view line) noexcept {
     while (!line.empty()) {
-        const auto word_end = line.find_first_of(" \t\r\n");
+        // RFC 9112 §3 includes VT and FF among possible word boundaries.
+        // Recognize the peer as HTTP without relaxing request-line parsing.
+        const auto word_end = line.find_first_of(" \t\v\f\r\n");
         const auto word = line.substr(0, word_end);
         if (word.size() >= 5 && http_ascii_equals_ignore_case(word.substr(0, 5), "HTTP/")) {
             return true;

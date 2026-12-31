@@ -57,6 +57,7 @@ constexpr auto http_field_definitions = std::to_array<http_field_classification>
     {"location", http_field_kind::other, response_header_location},
     {"forwarded", http_field_kind::forwarded, 0},
     {"connection", http_field_kind::connection, response_header_connection},
+    {"early-data", http_field_kind::early_data, 0},
     {"keep-alive", http_field_kind::other, response_header_keep_alive},
     {"set-cookie", http_field_kind::other, response_header_set_cookie},
     {"user-agent", http_field_kind::user_agent, 0},

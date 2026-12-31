@@ -170,6 +170,19 @@ public:
         return std::holds_alternative<h3_startup_early>(h3_startup_);
     }
 
+    [[nodiscard]] http_submit_status request_stream_status(http_stream_id stream_id) const noexcept {
+        if (!is_open() || http3_.draining() || http3_.connection_error()) {
+            return http_submit_status::closed;
+        }
+        // An unallocated stream must not acquire an HTTP request and then
+        // send PRIORITY_UPDATE or Datagrams ahead of QUIC stream credit.
+        const auto id = detail::try_http3_stream_id(stream_id);
+        if (!id || ngtcp2_conn_get_stream_user_data2(connection_.get(), *id) == nullptr) {
+            return http_submit_status::invalid_state;
+        }
+        return http_submit_status::accepted;
+    }
+
     // QUIC Datagram Data budget, including the HTTP/3 Quarter Stream ID.
     [[nodiscard]] std::size_t datagram_payload_limit() const noexcept {
         // RFC 9221 §3: this limit is directional. A peer can exchange
@@ -434,10 +447,16 @@ public:
         }
         try {
             if (side != shutdown_side::receive) {
+                if (role_ == http_connection_role::client && (*native_id & 3) == 0) {
+                    (void)ngtcp2_conn_set_stream_user_data(connection_.get(), *native_id, nullptr);
+                }
                 (void)http3_.shutdown_stream_write(stream_id);
             }
             if (side != shutdown_side::send) {
                 (void)http3_.shutdown_stream_read(stream_id);
+            }
+            if (const auto failure = http3_.connection_error()) {
+                (void)fail_application(*failure);
             }
         } catch (...) {
             keep_current_failure();
@@ -586,6 +605,9 @@ public:
         if (result != 0 && result != NGTCP2_ERR_STREAM_NOT_FOUND) {
             value.fail_transport(result);
             return NGTCP2_ERR_CALLBACK_FAILURE;
+        }
+        if (value.role_ == http_connection_role::client && (stream_id & 3) == 0) {
+            (void)ngtcp2_conn_set_stream_user_data(connection, stream_id, nullptr);
         }
         return callback_guard(value, [&] {
             return value.http3_.shutdown_stream_write(static_cast<http_stream_id>(stream_id), static_cast<http3_error_code>(app_error_code)) == http3_transport_status::accepted ? 0 : value.fail_from_http3();
@@ -893,7 +915,8 @@ std::optional<http_stream_id> http3_quic_connection::open_request_stream() {
         return std::nullopt;
     }
     std::int64_t stream_id = -1;
-    const int result = ngtcp2_conn_open_bidi_stream(impl_->connection_.get(), &stream_id, nullptr);
+    // Use the stable owner as a non-null marker until send shutdown or retirement.
+    const int result = ngtcp2_conn_open_bidi_stream(impl_->connection_.get(), &stream_id, impl_.get());
     if (result == NGTCP2_ERR_STREAM_ID_BLOCKED) {
         return std::nullopt;
     }
@@ -1167,10 +1190,16 @@ const http3_connection& http3_quic_connection::http3() const& noexcept {
 }
 
 http_submit_status http3_quic_connection::submit_request_head(http_stream_id stream_id, const http_request_head_view& request) {
+    if (const auto status = impl_->request_stream_status(stream_id); status != http_submit_status::accepted) {
+        return status;
+    }
     return impl_->http3_.submit_request_head(stream_id, request);
 }
 
 http_submit_status http3_quic_connection::submit_websocket_request_head(http_stream_id stream_id, const websocket_client_negotiation& negotiation, std::string_view scheme, std::string_view authority, std::string_view target, borrowed_http_headers headers, http_request_field_source source) {
+    if (const auto status = impl_->request_stream_status(stream_id); status != http_submit_status::accepted) {
+        return status;
+    }
     return impl_->http3_.submit_websocket_request_head(stream_id, negotiation, scheme, authority, target, headers, source);
 }
 

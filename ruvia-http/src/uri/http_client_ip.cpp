@@ -171,8 +171,14 @@ template <typename visitor_type>
         if (http_ascii_equals_ignore_case(name, "by") && !valid_forwarded_node(value)) {
             return false;
         }
-        if (http_ascii_equals_ignore_case(name, "host") && !visit_forwarded_value(value, detail::is_valid_host_header)) {
-            return false;
+        if (http_ascii_equals_ignore_case(name, "host")) {
+            // RFC 7239 §5.3 imports Host ABNF, not a TCP endpoint or
+            // the distinct 1*5DIGIT node-port grammar of "for" and "by".
+            if (!visit_forwarded_value(value, [](std::string_view host) noexcept {
+                return detail::is_valid_uri_host_port(host, false);
+            })) {
+                return false;
+            }
         }
         if (!visitor(name, value)) {
             return false;
@@ -235,6 +241,29 @@ template <typename visitor_type>
     });
     // Keep a malformed element as an unidentified hop rather than skipping it.
     return valid ? hop : forwarded_hop{};
+}
+
+// RFC 9110 §5.2: a field-line boundary inside a quoted value contributes
+// a comma, not a new hop. Only a fragmented element needs contiguous storage.
+[[nodiscard]] forwarded_hop parse_split_forwarded_element(std::string_view header_name, http_header_range_view::iterator line, std::string_view first, http_header_range_view::iterator last_line, std::string_view last) noexcept {
+    std::array<char, max_http_header_bytes> buffer;
+    if (first.size() >= buffer.size()) {
+        return {};
+    }
+    auto size = first.copy(buffer.data(), first.size());
+    while (line != last_line) {
+        const auto field = *++line;
+        if (!http_ascii_equals_ignore_case(field.name(), header_name)) {
+            continue;
+        }
+        const auto part = line == last_line ? last : http_trim_ows(field.value());
+        if (part.size() >= buffer.size() - size) {
+            return {};
+        }
+        buffer[size++] = ',';
+        size += part.copy(buffer.data() + size, part.size());
+    }
+    return parse_rfc7239_element({buffer.data(), size});
 }
 
 class forwarding_chain final {
@@ -382,21 +411,35 @@ private:
     }
 
     forwarding_chain chain;
-    for (const auto& field : headers) {
+    bool quoted = false;
+    std::string_view first_part;
+    auto first_line = headers.begin();
+    for (auto line = first_line; line != headers.end(); ++line) {
+        const auto field = *line;
         if (!http_ascii_equals_ignore_case(field.name(), header_name)) {
             continue;
         }
-        http_visit_comma_separated_quoted_field_items(field.value(), [&](std::string_view item) noexcept {
-            if (item.empty()) {
+        if (kind == http_forwarded_header_kind::rfc7239_forwarded) {
+            detail::visit_http_list_line(field.value(), quoted, [&](std::string_view part, bool continued) noexcept {
+                if (!quoted) {
+                    chain.append(extractor, continued ? parse_split_forwarded_element(header_name, first_line, first_part, line, part) : parse_rfc7239_element(part));
+                } else if (!continued) {
+                    first_line = line;
+                    first_part = part;
+                }
                 return true;
-            }
-            if (kind == http_forwarded_header_kind::rfc7239_forwarded) {
-                chain.append(extractor, parse_rfc7239_element(item));
-            } else {
-                chain.append(extractor, {.address_ = parse_hop_address(item), .scheme_ = std::nullopt});
-            }
-            return true;
-        });
+            });
+        } else {
+            http_visit_comma_separated_quoted_field_items(field.value(), [&](std::string_view item) noexcept {
+                if (!item.empty()) {
+                    chain.append(extractor, {.address_ = parse_hop_address(item), .scheme_ = std::nullopt});
+                }
+                return true;
+            });
+        }
+    }
+    if (quoted) {
+        chain.append(extractor, {});
     }
     if (chain.size() == 0) {
         return std::nullopt;

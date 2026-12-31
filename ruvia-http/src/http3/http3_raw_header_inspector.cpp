@@ -445,6 +445,11 @@ void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, 
         input.resume_ = control_scanner_.deferred_push_length_;
         const auto frame_callback = [this, stream_id, &input](std::uint64_t type, std::uint64_t length) noexcept {
             observe_frame(stream_id, type, length);
+            // Let nghttp3 check the first frame before deferring any push ID
+            // or interpreting an extension payload (RFC 9114 §6.2.1).
+            if (settings_phase_ != settings_phase::complete) {
+                return;
+            }
             priority_id_pending_ = role_ == http_connection_role::server && type == static_cast<std::uint64_t>(http3_frame_type::priority_update_request);
             const bool cancel = type == static_cast<std::uint64_t>(http3_frame_type::cancel_push);
             if (!cancel && type != static_cast<std::uint64_t>(http3_frame_type::priority_update_push)) {
@@ -458,9 +463,35 @@ void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, 
                 input.defer_ = true;
             }
         };
-        input.trailing_bytes_ = control_scanner_.scan(bytes, frame_callback, [this, &input](std::uint64_t type, std::span<const std::byte> payload, bool ended) {
+        std::size_t rejected_bytes = 0;
+        input.trailing_bytes_ = control_scanner_.scan(bytes, frame_callback, [this, &input, &rejected_bytes](std::uint64_t type, std::span<const std::byte> payload, bool ended) {
             if (type == static_cast<std::uint64_t>(http3_frame_type::settings)) {
                 inspect_settings(payload, ended);
+            } else if (settings_phase_ != settings_phase::complete) {
+                return false;
+            } else if (type == static_cast<std::uint64_t>(http3_frame_type::goaway) ||
+                (role_ == http_connection_role::server && type == static_cast<std::uint64_t>(http3_frame_type::max_push_id))) {
+                // RFC 9114 §§7.1, 7.2.6–7: exactly one varint. nghttp3
+                // otherwise dispatches GOAWAY and parses extra bytes as frames.
+                const auto size = payload.size();
+                const auto id = control_integer_.take(payload);
+                if (!id && !ended) {
+                    return true;
+                }
+                if (!id || !ended || !payload.empty()) {
+                    record_protocol_error(NGHTTP3_ERR_H3_FRAME_ERROR);
+                } else if (type == static_cast<std::uint64_t>(http3_frame_type::max_push_id)) {
+                    if (*id < max_push_id_) {
+                        record_protocol_error(NGHTTP3_ERR_H3_ID_ERROR);
+                    } else {
+                        max_push_id_ = *id;
+                    }
+                }
+                if (protocol_error_ < 0) {
+                    // Deliver valid preceding frames but withhold this ID.
+                    rejected_bytes = size;
+                    return false;
+                }
             } else if (priority_id_pending_) {
                 // Validate the element even if nghttp3 skips a long Priority Field Value.
                 if (const auto id = control_integer_.take(payload)) {
@@ -481,6 +512,7 @@ void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, 
             }
             return true;
         });
+        input.trailing_bytes_ += rejected_bytes;
         if (input.defer_) {
             control_scanner_.deferred_push_length_ = bytes.back();
         }

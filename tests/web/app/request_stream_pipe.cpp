@@ -946,6 +946,16 @@ TEST(Ruvia, proxy_max_forwards_is_controlled_by_the_received_request) {
                     const auto reply = co_await raw_tcp_exchange(io, endpoint, wire);
                     EXPECT_TRUE(reply.starts_with("HTTP/1.1 400 ")) << reply;
                 }
+                // A gateway with no knowledge of origin support must not forward
+                // early data. Even invalid and repeated markers count as "1".
+                for (const auto fields : {"1", "0", "", "invalid\r\neArLy-DaTa: 0"}) {
+                    const auto wire = std::string("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nEarly-Data: ") + fields + "\r\n\r\n";
+                    const auto reply = co_await raw_tcp_exchange(io, endpoint, wire);
+                    EXPECT_TRUE(reply.starts_with("HTTP/1.1 425 ")) << reply;
+                }
+                const auto rejected = co_await raw_tcp_exchange(io, endpoint, "POST / HTTP/1.1\r\nHost: localhost\r\nConnection: Early-Data\r\nEarly-Data: 1\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n");
+                EXPECT_TRUE(rejected.starts_with("HTTP/1.1 425 ")) << rejected;
+                EXPECT_NE(rejected.find("Connection: close\r\n"), std::string::npos);
                 EXPECT_EQ(forwarded, 0U);
 
                 auto last = unwrap_client(co_await send.options("/").set_header("Max-Forwards", "1").send());
@@ -968,7 +978,7 @@ TEST(Ruvia, proxy_max_forwards_is_controlled_by_the_received_request) {
 
 TEST(Ruvia, response_pipe_strips_request_only_fields_and_preserves_received_products) {
     ruvia::test::run_on_loop([](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
-        constexpr std::string_view wire = "HTTP/1.1 200 OK\r\nFoRwArDeD: for=192.0.2.1\r\nVia: 2.0 origin-edge\r\nCache-Control: max-age=\"60\"\r\nServer: legacy/\r\nAuthentication-Info: nextnonce = \"one,two\"\r\nProxy-Authentication-Info: qop=auth\r\nTransfer-Encoding: chunked\r\nTrailer: Forwarded, X-Checksum, Authentication-Info\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\nForwarded: for=unknown\r\nX-Checksum: verified\r\nAuthentication-Info: , qop = auth,,\r\n\r\n";
+        constexpr std::string_view wire = "HTTP/1.1 200 OK\r\nFoRwArDeD: for=192.0.2.1\r\nEarly-Data: 1\r\nVia: 2.0 origin-edge\r\nCache-Control: max-age=\"60\"\r\nServer: legacy/\r\nAuthentication-Info: nextnonce = \"one,two\"\r\nProxy-Authentication-Info: qop=auth\r\nTransfer-Encoding: chunked\r\nTrailer: Forwarded, Early-Data, X-Checksum, Authentication-Info\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\nForwarded: for=unknown\r\nearly-data: 1\r\nX-Checksum: verified\r\nAuthentication-Info: , qop = auth,,\r\n\r\n";
         constexpr std::string_view challenge = "HTTP/1.1 401 Unauthorized\r\ndAtE: Sun, 06 Nov 1994 08:49:37 GMT\r\nWWW-Authenticate: , Basic realm = \"one,two\",,\r\nAllow: , GET,, HEAD,\r\nContent-Encoding: , example,,\r\nVary: , Origin,,\r\nContent-Length: 3\r\nConnection: close\r\n\r\nraw";
         ruvia::http_client_test::scripted_head_peer peer(io, worker, {wire, challenge});
         const auto url = peer.url();
@@ -988,6 +998,7 @@ TEST(Ruvia, response_pipe_strips_request_only_fields_and_preserves_received_prod
                 const auto date = ruvia::parse_http_date(response.unique_header("Date").value_);
                 EXPECT_TRUE(date && *date >= before && *date <= std::time(nullptr));
                 EXPECT_FALSE(response.header("Forwarded"));
+                EXPECT_FALSE(response.header("Early-Data"));
                 EXPECT_EQ(via_chain(response), (std::vector<std::string_view>{"2.0 origin-edge", "1.1 ruvia"}));
                 EXPECT_EQ(response.header("Cache-Control"), R"(max-age="60")");
                 EXPECT_EQ(response.header("Server"), "legacy/");
@@ -996,6 +1007,7 @@ TEST(Ruvia, response_pipe_strips_request_only_fields_and_preserves_received_prod
                 EXPECT_EQ(response.header("Trailer"), "X-Checksum, Authentication-Info");
                 EXPECT_EQ(co_await read_response_text(response), "ok");
                 EXPECT_FALSE(response.trailer("Forwarded"));
+                EXPECT_FALSE(response.trailer("Early-Data"));
                 EXPECT_EQ(response.trailer("X-Checksum"), "verified");
                 EXPECT_EQ(response.trailer("Authentication-Info"), ", qop = auth,,");
 

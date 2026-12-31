@@ -6,6 +6,7 @@
 #include <limits>
 #include <string_view>
 
+#include "ruvia/borrowed_text.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_message.h"
 
@@ -32,6 +33,7 @@ enum class http_field_kind : std::uint8_t { other,
     content_type,
     cookie,
     date,
+    early_data,
     expect,
     host,
     if_match,
@@ -87,6 +89,7 @@ inline constexpr std::size_t http_field_kind_count = static_cast<std::uint8_t>(h
         case http_field_kind::content_type:
         case http_field_kind::referer:
         case http_field_kind::date:
+        case http_field_kind::early_data:
         case http_field_kind::if_modified_since:
         case http_field_kind::if_range:
         case http_field_kind::if_unmodified_since:
@@ -179,6 +182,13 @@ inline constexpr std::uint32_t last_response_header_bit = response_header_capsul
         response_header_access_control_allow_origin | response_header_access_control_allow_credentials | response_header_access_control_max_age | response_header_content_range |
         response_header_etag | response_header_last_modified | response_header_location | response_header_age | response_header_expires | response_header_retry_after | response_header_capsule_protocol;
     return (bit & singletons) != 0;
+}
+
+// These control fields are end-to-end and have no trailer semantics.
+// Unlike the integrity fields themselves, digest preferences belong in
+// the head (RFC 9110 §§6.5.1, 7.6.1; RFC 9218 §5; RFC 9530 §§2–4).
+[[nodiscard]] inline bool is_header_only_end_to_end_extension(std::string_view name) noexcept {
+    return http_ascii_equals_ignore_case(name, "Priority") || http_ascii_equals_ignore_case(name, "Want-Content-Digest") || http_ascii_equals_ignore_case(name, "Want-Repr-Digest");
 }
 
 [[nodiscard]] constexpr bool is_request_credential_field(http_field_kind kind) noexcept {

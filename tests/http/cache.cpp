@@ -616,10 +616,11 @@ TEST(RuviaHttpPublicApi, cache_304_freshening_header_merge_aliasing_and_atomicit
 
     // 304 merge into raw vector ignores forbidden headers & preserves Content-Type / Content-Length.
     std::vector<http_header> raw_cached{{"Content-Type", "text/plain"}, {"Content-Length", "1024"}, {"ETag", "\"v1\""}, {"Cache-Control", "max-age=60"}};
-    const std::array nm{http_header_view{"ETag", "\"v1\""}, http_header_view{"Cache-Control", "max-age=300"}, http_header_view{"Content-Length", "0"}, http_header_view{"Connection", "keep-alive"}, http_header_view{"Proxy-Authentication-Info", "nextnonce=\"abc\""}, http_header_view{"forwarded", "for=192.0.2.1"}};
+    const std::array nm{http_header_view{"ETag", "\"v1\""}, http_header_view{"Cache-Control", "max-age=300"}, http_header_view{"Content-Length", "0"}, http_header_view{"Connection", "keep-alive"}, http_header_view{"Proxy-Authentication-Info", "nextnonce=\"abc\""}, http_header_view{"forwarded", "for=192.0.2.1"}, http_header_view{"Early-Data", "1"}};
     ASSERT_TRUE(ruvia::merge_http_304_response_headers(raw_cached, nm));
     EXPECT_EQ(ruvia::find_unique_http_header(raw_cached, "Proxy-Authentication-Info").status_, ruvia::unique_lookup_status::absent);
     EXPECT_EQ(ruvia::find_unique_http_header(raw_cached, "Forwarded").status_, ruvia::unique_lookup_status::absent);
+    EXPECT_EQ(ruvia::find_unique_http_header(raw_cached, "Early-Data").status_, ruvia::unique_lookup_status::absent);
     EXPECT_TRUE(ruvia::parse_cache_control(raw_cached).max_age() == 300U && ruvia::find_unique_http_header(raw_cached, "Content-Type").value_ == "text/plain" && ruvia::find_unique_http_header(raw_cached, "Content-Length").value_ == "1024" && ruvia::find_unique_http_header(raw_cached, "ETag").value_ == "\"v1\"");
 
     // Received metadata updates the stored response without changing its body.
@@ -862,8 +863,11 @@ TEST(RuviaHttpPublicApi, cache_validators_etags_content_encoding_and_dates) {
         EXPECT_EQ(match_validators(c, {{"Date", "Wed, 21 Oct 2015 07:27:00 GMT"}, {"Last-Modified", "Wed, 21 Oct 2015 07:26:00 GMT"}, {"ETag", etag}, {"Cache-Control", "max-age=300"}}), http_cache_validator_match::strong);
         ASSERT_TRUE(merge_304(c, {{"Date", "Wed, 21 Oct 2015 07:27:00 GMT"}, {"Last-Modified", "Wed, 21 Oct 2015 07:26:00 GMT"}, {"ETag", etag}, {"Cache-Control", "max-age=300"}}));
         EXPECT_TRUE(c.header("ETag") == etag && c.header("Cache-Control") == "max-age=300");
-        EXPECT_FALSE(merge_304(c, {{"Date", "Wed, 21 Oct 2015 07:27:00 GMT"}, {"Last-Modified", "Wed, 21 Oct 2015 07:26:00 GMT"}, {"ETag", "\"v2\""}, {"Cache-Control", "max-age=900"}}));
+        // Each strong validator identifies the response independently (RFC 9111 §4.3.4).
+        EXPECT_FALSE(merge_304(c, {{"Date", "Wed, 21 Oct 2015 07:26:59 GMT"}, {"Last-Modified", "Wed, 21 Oct 2015 07:26:00 GMT"}, {"ETag", "\"v2\""}, {"Cache-Control", "max-age=900"}}));
         EXPECT_TRUE(c.header("ETag") == etag && c.header("Cache-Control") == "max-age=300");
+        ASSERT_TRUE(merge_304(c, {{"Date", "Wed, 21 Oct 2015 07:27:00 GMT"}, {"Last-Modified", "Wed, 21 Oct 2015 07:26:00 GMT"}, {"ETag", "\"v2\""}, {"Cache-Control", "max-age=900"}}));
+        EXPECT_TRUE(c.header("ETag") == "\"v2\"" && c.header("Cache-Control") == "max-age=900");
     }
 
     // A weak ETag match cannot override a conflicting strong Last-Modified in a 304.
@@ -885,6 +889,18 @@ TEST(RuviaHttpPublicApi, cache_validators_etags_content_encoding_and_dates) {
     validation[2] = {"Date", "Sun, 06 Nov 1994 08:50:37 GMT"};
     ASSERT_TRUE(ruvia::merge_http_304_response_headers(tagged, validation));
     EXPECT_EQ(tagged.header("ETag"), R"("v1")");
+
+    validation[0] = {"ETag", R"(W/"new")"};
+    EXPECT_EQ(ruvia::match_http_cache_validators(tagged, validation), http_cache_validator_match::strong);
+    const auto changed = validation;
+    validation[0] = {"ETag", "unquoted"};
+    EXPECT_FALSE(ruvia::merge_http_304_response_headers(tagged, validation));
+    EXPECT_EQ(ruvia::match_http_cache_validators(validation, changed), http_cache_validator_match::none);
+    EXPECT_FALSE(merge_304(tagged, {changed[0], changed[1], changed[2], {"ETag", R"("v1")"}}));
+    EXPECT_FALSE(merge_304(tagged, {changed[0], changed[1], changed[2], {"Content-Encoding", "br"}}));
+    EXPECT_EQ(tagged.header("ETag"), R"("v1")");
+    ASSERT_TRUE(merge_304(tagged, {{"ETag", R"("v1")"}, {"Last-Modified", "Sun, 06 Nov 1994 08:49:36 GMT"}, validation[2]}));
+    EXPECT_EQ(tagged.header("Last-Modified"), "Sun, 06 Nov 1994 08:49:36 GMT");
 
     // Leap second stays distinct from midnight and counts as 1s toward 60s validator strength.
     constexpr std::string_view leap = "Sat, 31 Dec 2016 23:59:60 GMT";

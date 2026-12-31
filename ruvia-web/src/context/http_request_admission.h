@@ -55,7 +55,6 @@ struct http_request_admission_input final {
     // replays requests at chosen instants (test_app); empty reads the steady
     // clock at each decision.
     std::optional<std::chrono::steady_clock::time_point> pinned_arrival_{};
-    bool reject_unsafe_early_data_{false};
 };
 
 // Effective request-body ceiling for protocol admission. A route may only tighten the deployment limit.
@@ -158,6 +157,7 @@ public:
     context_services bind_subrequest(const context_services&, stop_token&&, operation_deadline) & = delete;
 
     [[nodiscard]] http_request_admission admit(const http_request_admission_input& input, const http_request_admission_policy& policy, context_services& services) &;
+    void respond_too_early(http_response& response) &;
     [[nodiscard]] task<void> dispatch_buffered(const route_table& routes, const http_request_admission_input& input, const http_request_admission_policy& policy, context_services& services, http_response& response) &;
 
     [[nodiscard]] const http_response_coding_policy& coding_policy() const& noexcept RUVIA_LIFETIMEBOUND {

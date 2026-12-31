@@ -116,6 +116,9 @@ void append_normalized_uri_path(std::string& output, std::string_view directory,
 }
 
 [[nodiscard]] std::uint16_t http_uri_scheme_default_port(std::string_view scheme) noexcept;
+// RFC 3986 §3.2: host [ ":" port ] syntax, independent of a transport's
+// numeric port range. The scheme determines whether a host is required.
+[[nodiscard]] bool is_valid_uri_host_port(std::string_view value, bool require_host) noexcept;
 // An omitted scheme inherits HTTP(S) for a network-path reference.
 [[nodiscard]] bool is_valid_uri_authority_for_scheme(std::string_view scheme, std::string_view value) noexcept;
 

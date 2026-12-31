@@ -10,7 +10,9 @@
 #include "client/pool/http_client_config_storage.h"
 #include "client/response/http_client_response_state.h"
 #include "ruvia/http_client_types.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_message.h"
+#include "ruvia/http_request_head_view.h"
 
 namespace ruvia::detail {
 namespace {
@@ -79,7 +81,10 @@ bool client_request_execution::may_replay() const noexcept {
 
 #ifdef RUVIA_ENABLE_HTTP3
 bool client_request_execution::may_send_early() const noexcept {
-    return !retried_ && request_.options_.allow_replay_ && !request_.options_.fresh_connection_ && is_http_method_safe(request_.method()) && !request_.has_body() && !response_.has_output();
+    // RFC 8470 §§4–5: don't introduce 0-RTT on a forwarded request or
+    // consume a 425 intended for a client on a previous hop.
+    return !retried_ && request_.options_.allow_replay_ && !request_.options_.fresh_connection_ && is_http_method_safe(request_.method()) && !request_.has_body() && !response_.has_output() &&
+        request_.options_.field_source_ == http_request_field_source::generated && !find_first_http_header(request_.headers(), "Early-Data");
 }
 #endif
 

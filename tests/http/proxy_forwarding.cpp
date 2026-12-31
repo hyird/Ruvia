@@ -131,7 +131,7 @@ TEST(RuviaHttpPublicApi, proxy_rebuild_omits_prohibited_connection_options_but_s
     EXPECT_EQ(received.rebuild_connection_field(), "x-hop");
     EXPECT_EQ(received.rebuild_connection_field({.upgrade_ = http_upgrade_field_policy::retain}), "Upgrade, x-hop");
     EXPECT_TRUE(parse_http_connection_nominated_fields("Cache-Control, Content-Type").rebuild_connection_field().empty());
-    EXPECT_EQ(parse_http_connection_nominated_fields("via, content-digest, X-Hop, REPR-DIGEST, Want-Content-Digest, Want-Repr-Digest").rebuild_connection_field(), "x-hop");
+    EXPECT_EQ(parse_http_connection_nominated_fields("via, content-digest, X-Hop, REPR-DIGEST, Want-Content-Digest, Want-Repr-Digest, pRiOrItY, Early-Data").rebuild_connection_field(), "x-hop");
 }
 
 TEST(RuviaHttpPublicApi, proxy_target_normalization_does_not_repair_invalid_absolute_form) {
@@ -145,6 +145,10 @@ TEST(RuviaHttpPublicApi, proxy_target_normalization_does_not_repair_invalid_abso
     EXPECT_EQ(normalize_http_proxy_request_target("GET", "wss://[::1]:443/chat?room=1"), "/chat?room=1");
     EXPECT_EQ(normalize_http_proxy_request_target("GET", "ftp://user@[::1]:21/file"), "/file");
     EXPECT_EQ(normalize_http_proxy_request_target("GET", "custom://user@example.test/a?"), "/a?");
+    EXPECT_EQ(normalize_http_proxy_request_target("GET", "file:///Shared/Report%20A"), "/Shared/Report%20A");
+    EXPECT_EQ(normalize_http_proxy_request_target("OPTIONS", "custom://?"), "/?");
+    EXPECT_EQ(normalize_http_proxy_request_target("OPTIONS", "custom://"), "*");
+    EXPECT_EQ(normalize_http_proxy_request_target("GET", "https:///path"), "https:///path");
 }
 
 TEST(RuviaHttpPublicApi, proxy_target_normalization_and_max_forwards) {

@@ -200,6 +200,8 @@ struct http_age_field final {
             return http_ascii_equals_ignore_case(field_name, "Trailer");
         case 9U:
             return http_ascii_equals_ignore_case(field_name, "Forwarded");
+        case 10U:
+            return http_ascii_equals_ignore_case(field_name, "Early-Data");
         case 12U:
             return http_ascii_equals_ignore_case(field_name, "Content-Type");
         case 13U:
@@ -450,25 +452,21 @@ http_cache_validator_match match_http_cache_validators(const http_header_range_v
         return http_cache_validator_match::none;
     }
     const bool has_etag = validating.etag_.status_ == unique_lookup_status::found;
+    const bool has_stored_etag = cached.etag_.status_ == unique_lookup_status::found;
+    const auto stored_tag = cached.etag_.value_;
+    const auto validating_tag = validating.etag_.value_;
     auto tag_match = http_cache_validator_match::none;
-    if (has_etag && cached.etag_.status_ == unique_lookup_status::found) {
-        const auto stored_tag = cached.etag_.value_;
-        const auto validating_tag = validating.etag_.value_;
-        const bool weak = detail::http_is_weak_etag(validating_tag);
-        if (!weak && !detail::http_is_weak_etag(stored_tag)) {
-            return http_strong_etag_equals(stored_tag, validating_tag) ? http_cache_validator_match::strong : http_cache_validator_match::none;
-        }
-        if (!http_weak_etag_equals(stored_tag, validating_tag)) {
-            return http_cache_validator_match::none;
-        }
-        // A new strong tag cannot match a stored weak tag on its own.
-        // RFC 9111 §4.3.4 still allows another strong validator to match.
-        if (weak) {
+    if (has_etag && has_stored_etag && http_weak_etag_equals(stored_tag, validating_tag)) {
+        if (detail::http_is_weak_etag(validating_tag)) {
             tag_match = http_cache_validator_match::weak;
+        } else if (!detail::http_is_weak_etag(stored_tag)) {
+            return http_cache_validator_match::strong;
         }
-    } else if (has_etag && !is_valid_http_entity_tag(validating.etag_.value_)) {
+    } else if ((has_etag && !is_valid_http_entity_tag(validating_tag)) || (has_stored_etag && !is_valid_http_entity_tag(stored_tag))) {
         return http_cache_validator_match::none;
     }
+    // A changed tag does not veto an independent strong date match
+    // (RFC 9111 §4.3.4). A strong tag can change with metadata alone.
     if (cached.modified_.status_ == unique_lookup_status::repeated || validating.modified_.status_ == unique_lookup_status::repeated) {
         return http_cache_validator_match::none;
     }

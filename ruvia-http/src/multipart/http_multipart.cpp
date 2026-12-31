@@ -354,10 +354,8 @@ multipart_parser::step_result_type multipart_parser::consume_headers() {
     }
     auto headers = buffer.substr(0, headers_end);
     std::optional<detail::mime_field> disposition;
-    std::optional<detail::mime_field> transfer_encoding;
-    std::optional<std::string_view> content_type;
-    auto encoding_limit = detail::mime_encoding_limit::unrestricted;
-    bool folded_type = false;
+    std::optional<detail::mime_field> type_field;
+    std::optional<detail::mime_transfer_encoding> transfer_encoding;
     bool unfolded = false;
     while (!headers.empty()) {
         // RFC 2046 §5.1.1 reserves the dash-boundary at the start of
@@ -380,41 +378,42 @@ multipart_parser::step_result_type multipart_parser::consume_headers() {
             if (transfer_encoding) {
                 return multipart_parse_error::invalid_part_headers;
             }
-            transfer_encoding = *field;
+            transfer_encoding = detail::parse_mime_transfer_encoding(field->text(current_headers_));
+            if (!transfer_encoding) {
+                return multipart_parse_error::invalid_part_headers;
+            }
         } else if (http_ascii_equals_ignore_case(field->name_, "Content-Type")) {
-            if (content_type) {
+            if (type_field) {
                 return multipart_parse_error::invalid_part_headers;
             }
-            folded_type = field->folded();
-            content_type = field->text(current_headers_);
-            const auto limit = detail::parse_mime_media_type(*content_type, boundary_);
-            if (!limit) {
-                return multipart_parse_error::invalid_part_headers;
-            }
-            encoding_limit = *limit;
+            type_field = *field;
         }
     }
     if (!disposition) {
         return multipart_parse_error::invalid_content_disposition;
     }
 
-    // Retire the Content-Type view before unfolding other fields into the
-    // same scratch. A folded block never lends metadata to the result.
+    // Retire the Content-Type view before unfolding Content-Disposition
+    // into the same scratch. A folded block never lends metadata to the result.
+    const auto content_type = type_field ? type_field->text(current_headers_) : std::string_view{};
+    if (type_field && !detail::valid_mime_media_type(content_type, boundary_, transfer_encoding)) {
+        return multipart_parse_error::invalid_part_headers;
+    }
     const bool borrowed_headers = std::holds_alternative<std::string_view>(input_) && !unfolded;
-    if (!content_type || borrowed_headers) {
-        current_content_type_ = content_type.value_or(std::string_view{});
-    } else if (folded_type && content_type->size() > http_retained_string_bytes) {
+    if (transfer_encoding == detail::mime_transfer_encoding::unknown) {
+        // RFC 2045 §6.4: opaque bytes, regardless of the declared type.
+        current_content_type_ = std::string_view("application/octet-stream");
+    } else if (!type_field || borrowed_headers) {
+        current_content_type_ = content_type;
+    } else if (type_field->folded() && content_type.size() > http_retained_string_bytes) {
         // Transfer the large unfolded value instead of copying it just to
         // discard the scratch allocation. Keep small scratch reusable.
-        if (content_type->size() != current_headers_.size()) {
-            current_headers_.assign(*content_type);
+        if (content_type.size() != current_headers_.size()) {
+            current_headers_.assign(content_type);
         }
         current_content_type_ = std::exchange(current_headers_, {});
     } else {
-        emplace_owned_multipart_text(current_content_type_, content_type->size()).assign(*content_type);
-    }
-    if (transfer_encoding && !detail::http_valid_mime_transfer_encoding(transfer_encoding->text(current_headers_), encoding_limit)) {
-        return multipart_parse_error::invalid_part_headers;
+        emplace_owned_multipart_text(current_content_type_, content_type.size()).assign(content_type);
     }
     const auto fields = detail::parse_multipart_disposition(disposition->text(current_headers_));
     if (!fields) {

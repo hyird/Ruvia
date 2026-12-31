@@ -532,6 +532,10 @@ bool request_field_state::valid_value(http_field_kind kind, std::string_view val
             return application_role_ == http_field_list_role::recipient || valid_generated_via(value);
         case http_field_kind::alt_used:
             return application_role_ == http_field_list_role::recipient || parse_http_authority(value).has_value();
+        case http_field_kind::early_data:
+            // RFC 8470 §5.1: any received instance signals early data,
+            // but a sender, including an intermediary, can emit only "1".
+            return role_ == http_field_list_role::recipient || value == "1";
         case http_field_kind::alt_svc:
         case http_field_kind::authentication_info:
         case http_field_kind::proxy_authentication_info:
@@ -629,6 +633,7 @@ request_field_status request_field_state::validate_known(http_field_kind kind, s
     if (role_ == http_field_list_role::recipient) {
         switch (kind) {
             case http_field_kind::alt_used:
+            case http_field_kind::early_data:
             case http_field_kind::if_modified_since:
             case http_field_kind::if_unmodified_since:
             case http_field_kind::date:
@@ -719,6 +724,7 @@ bool is_forbidden_trailer_name_in_either_direction(std::string_view name, const 
         case http_field_kind::content_language:
         case http_field_kind::content_type:
         case http_field_kind::cookie:
+        case http_field_kind::early_data:
         case http_field_kind::expect:
         case http_field_kind::if_match:
         case http_field_kind::if_modified_since:
@@ -764,7 +770,7 @@ bool is_forbidden_trailer_name_in_either_direction(std::string_view name, const 
     }
 
     constexpr auto forbidden = response_header_keep_alive | response_header_set_cookie | response_header_proxy_connection;
-    return (field.response_bit_ & forbidden) != 0 || http_ascii_equals_ignore_case(name, "Proxy-Authenticate");
+    return (field.response_bit_ & forbidden) != 0 || http_ascii_equals_ignore_case(name, "Proxy-Authenticate") || is_header_only_end_to_end_extension(name);
 }
 
 }  // namespace
@@ -915,7 +921,8 @@ bool response_metadata_state::accept(std::uint32_t bit, std::string_view value, 
 bool valid_response_field_value(const http_field_classification& field, std::string_view value, http_field_list_role role) noexcept {
     switch (field.kind_) {
         case http_field_kind::forwarded:
-            return false;  // RFC 7239 §4: requests only, including at proxies.
+        case http_field_kind::early_data:
+            return false;  // RFC 7239 §4, RFC 8470 §5.1: requests only, even at proxies.
         case http_field_kind::via:
             return role == http_field_list_role::recipient || valid_generated_via(value);
         case http_field_kind::alt_svc:
