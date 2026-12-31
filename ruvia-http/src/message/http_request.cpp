@@ -315,14 +315,14 @@ namespace {
         return tl::unexpected(http_parse_error::invalid_request_target);
     }
     if (!explicit_scheme.empty()) {
-        if (!detail::is_valid_uri_scheme(explicit_scheme.view())) {
+        if (!detail::is_valid_uri_scheme(explicit_scheme.view()) || (!explicit_protocol.empty() && !detail::is_valid_extended_connect_scheme(explicit_protocol.view(), explicit_scheme.view()))) {
             return tl::unexpected(http_parse_error::invalid_request_target);
         }
         target_view.scheme_ = explicit_scheme.view();
     }
     if (!explicit_authority.empty()) {
-        const bool http_or_default_scheme = target_view.scheme_.empty() || http_ascii_equals_ignore_case(target_view.scheme_, "http") || http_ascii_equals_ignore_case(target_view.scheme_, "https");
-        if (http_or_default_scheme ? !detail::is_valid_host_header(explicit_authority.view()) : !detail::is_valid_uri_authority(explicit_authority.view())) {
+        const bool host_required = target_view.scheme_.empty() || detail::requires_host_authority(target_view.scheme_);
+        if (host_required ? !detail::is_valid_host_header(explicit_authority.view()) : !detail::is_valid_uri_authority(explicit_authority.view())) {
             return tl::unexpected(http_parse_error::invalid_host);
         }
         target_view.authority_ = explicit_authority.view();

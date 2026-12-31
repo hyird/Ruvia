@@ -110,6 +110,28 @@ TEST(Ruvia, http2_push_requires_explicit_authority_and_resets_only_the_promise) 
     EXPECT_EQ(feed_and_log(peers.client_, response).log_.sequence_, "HE");
 }
 
+TEST(Ruvia, http2_push_rejects_no_store_without_rejecting_no_cache_or_the_parent) {
+    http2_pair peers({.enable_push_ = true});
+    const auto parent = peers.send_request();
+    drain_events(peers.server_);
+    constexpr std::array fields{ruvia::http_header_view{"Cache-Control", "max-age=0"}, ruvia::http_header_view{"cache-control", "No-Store"}};
+    EXPECT_TRUE(rejected_with(peers.server_.submit_push_request(parent, {.authority_ = "example.test", .headers_ = fields}), ruvia::http2_push_submit_error::invalid_request));
+
+    constexpr std::array cacheable{ruvia::http_header_view{"Cache-Control", "no-cache, custom=\"x,no-store,y\""}};
+    const auto promise = peers.server_.submit_push_request(parent, {.authority_ = "example.test", .headers_ = cacheable});
+    ASSERT_TRUE(promise);
+    EXPECT_EQ(promise->stream_id(), 2U);
+    peers.to_client();
+    EXPECT_EQ(drain_log(peers.client_).sequence_, "P");
+
+    const auto block = request_block("HEAD", "/private", {{"cache-control", "max-age=0"}, {"cache-control", "No-Store"}});
+    ASSERT_EQ(feed_wire(peers.client_, push_promise_frame(parent, 4, block)), ruvia::http2_feed_status::accepted);
+    EXPECT_FALSE(peers.client_.next_event());
+    EXPECT_EQ(ruvia::test::drain_output(peers.client_), rst_stream_frame(4, ruvia::http2_error_code::protocol_error));
+    const auto response = make_frame(ruvia::http2_frame_type::headers, flag_end_headers | flag_end_stream, parent, status_block("200"));
+    EXPECT_EQ(feed_and_log(peers.client_, response).log_.sequence_, "HE");
+}
+
 TEST(Ruvia, http2_malformed_push_on_connected_stream_resets_both_streams) {
     http2_pair peers({.enable_push_ = true});
     const auto tunnel = peers.send_request({.method_ = "CONNECT", .authority_ = "example.test:443"});

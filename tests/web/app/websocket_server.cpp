@@ -40,6 +40,7 @@ struct session_record final {
 
 struct observation final {
     unsigned entered_{}, retired_{}, refused_{}, exclusive_{}, cancelled_{};
+    bool opening_received_{}, release_opening_{};
     std::string_view scenario_{"startup"};
     std::optional<ruvia::task<std::optional<ruvia::websocket_message>>> expired_read_;
     std::optional<ruvia::websocket> expired_session_;
@@ -142,7 +143,13 @@ ruvia::task<void> close_under_pending_read(ruvia::websocket& ws, const ruvia::wo
 ruvia::task<void> serve(ruvia::request_stream& req, observation& obs) {
     request_retirement guard(obs);
     const auto path = req.request().path();
-    if (path == "/forbidden" || path == "/cold") {
+    if (path == "/hold-opening") {
+        obs.opening_received_ = true;
+        EXPECT_TRUE(co_await await_condition(req.worker(), [&obs] {
+            return obs.release_opening_;
+        }, req.stop_token()));
+    }
+    if (path == "/forbidden" || path == "/cold" || path == "/hold-opening" || path == "/ordinary") {
         if (path == "/cold") {
             obs.expired_accept_.emplace(req.accept_websocket());
         }
@@ -511,6 +518,35 @@ ruvia::task<void> exercise(ruvia::http_client& client, const target& dst, ruvia:
         EXPECT_TRUE(close && close->opcode_ == 8U && !close->compressed_ && close->payload_ == std::string("\x03\xf1", 2));
         co_await await_retirement(server, obs);
         EXPECT_EQ(obs.session("/limit").termination_, ruvia::websocket_termination::message_too_large);
+    }
+
+    if (dst.version_ != ruvia::http_protocol_version::http11) {
+        // A new Extended CONNECT on a reused session waits for the previous
+        // handshake, without sending HEADERS or blocking ordinary streams.
+        obs.scenario_ = "/hold-opening";
+        ruvia::task_group pending(server.worker());
+        pending.spawn([](ruvia::http_executor executor) -> ruvia::task<void> {
+            const auto held = co_await executor.websocket("/hold-opening").connect();
+            EXPECT_TRUE(!held && held.error().code() == ruvia::http_client_errc::handshake_rejected && held.error().status() == ruvia::http_status::forbidden);
+        }(client.executor()));
+        std::exception_ptr failure;
+        try {
+            EXPECT_TRUE(co_await await_condition(server.worker(), [&obs] {
+                return obs.opening_received_;
+            }));
+            const auto blocked = co_await client.executor().websocket("/forbidden").configure({.timeouts_ = {.connect_ = 50ms}}).connect();
+            EXPECT_TRUE(!blocked && blocked.error().code() == std::errc::timed_out && !blocked.error().request_written());
+            auto ordinary = unwrap_client(co_await client.executor().get("/ordinary").send());
+            EXPECT_TRUE(ordinary.status() == ruvia::http_status::forbidden && ordinary.connection_info().reused_);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        obs.release_opening_ = true;
+        co_await pending.join();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+        co_await await_retirement(server, obs);
     }
 
     // 2) Fragmented text/binary + deflate + interleaved Ping + abandoned message + expired moved session.

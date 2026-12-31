@@ -204,7 +204,7 @@ public:
     [[nodiscard]] task<void> run_candidate(std::size_t index, std::string_view host, operation_deadline bound, const bool* abandoned);
     struct adapter;
     [[nodiscard]] task<std::unique_ptr<session>> retire_session(std::unique_ptr<session>& active_session, stop_token stop, const http_client_response_state& response);
-    [[nodiscard]] task<void> resolve_and_run(std::string_view host, std::uint16_t port, std::unique_ptr<session>& retained, const operation_deadline& bound, stop_token stop, http_client_response_state& response);
+    [[nodiscard]] task<void> resolve_and_run(std::string_view host, std::uint16_t port, std::unique_ptr<session>& retained, const operation_deadline& bound, client_request_execution& execution);
     void finalize_selection(http3_client_connection& owner, std::unique_ptr<session>& active_session, std::unique_ptr<session>& retained, std::chrono::steady_clock::time_point selection_started, std::exception_ptr failure, stop_token stop, const http_client_response_state& response);
 
     http_client_pool& pool_;

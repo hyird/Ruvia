@@ -57,6 +57,7 @@
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
+#include "ruvia/worker_wait.h"
 
 namespace ruvia::detail {
 
@@ -78,7 +79,7 @@ namespace ruvia::detail {
 
 // Worker-affine bounds shared by every HTTP client alias of one owner:
 // intrusive O(1) LRU lists partitioned by HTTP/1 vs multiplexed idle
-// connections across aliases, and concurrent background DNS refreshes.
+// connections across aliases, DNS refreshes and WebSocket openings.
 class http_client_worker_limits final {
 public:
     explicit http_client_worker_limits(const http_client_worker_config& config);
@@ -102,6 +103,7 @@ public:
     void enforce_idle_limits() noexcept;
     [[nodiscard]] bool try_begin_dns_refresh() noexcept;
     void end_dns_refresh() noexcept;
+    intrusive_waiter_fifo<client_websocket_opening> websocket_openings_;
 
 private:
     using worker_idle_list = http_client_idle_lru_list<&http_client_idle_node::worker_link_>;
@@ -160,7 +162,9 @@ public:
     [[nodiscard]] static task<tl::expected<void, http_client_failure>> refresh_dns(std::shared_ptr<http_client_pool> self, operation_options options, stop_token host_stop);
     [[nodiscard]] bool close_connection(std::uint64_t id) noexcept;
     [[nodiscard]] std::uint64_t next_connection_id() noexcept;
-    [[nodiscard]] task<dns_resolve_result> resolve_addresses(std::string_view host, port_number port, dns_resolver& resolver, const operation_deadline& timeout);
+    [[nodiscard]] task<dns_resolve_result> resolve_addresses(std::string_view host, port_number port, dns_resolver& resolver, const operation_deadline& timeout, const client_request_execution& execution);
+    [[nodiscard]] task<void> acquire_websocket_opening(client_websocket_opening& opening, const dns_resolve_result& endpoints, const client_request_execution& execution);
+    void release_websocket_opening(client_websocket_opening& opening) noexcept;
     [[nodiscard]] task<void> prepare_tls(const operation_deadline& timeout, stop_token stop);
     [[nodiscard]] std::optional<http_client_advertisement> next_advertisement() {
         return advertisement_inbox_.next();

@@ -84,6 +84,25 @@ void append_normalized_uri_path(std::string& output, std::string_view directory,
 // RFC 3986 scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
 [[nodiscard]] bool is_valid_uri_scheme(std::string_view value) noexcept;
 
+[[nodiscard]] constexpr bool is_http_request_scheme(std::string_view scheme) noexcept {
+    return http_ascii_equals_ignore_case(scheme, "http") || http_ascii_equals_ignore_case(scheme, "https");
+}
+
+[[nodiscard]] constexpr bool is_websocket_uri_scheme(std::string_view scheme) noexcept {
+    return http_ascii_equals_ignore_case(scheme, "ws") || http_ascii_equals_ignore_case(scheme, "wss");
+}
+
+// RFC 9110 §4.2 and RFC 6455 §3: a nonempty host, with no userinfo.
+[[nodiscard]] constexpr bool requires_host_authority(std::string_view scheme) noexcept {
+    return is_http_request_scheme(scheme) || is_websocket_uri_scheme(scheme);
+}
+
+// RFC 8441 §4 / RFC 9220 §3: WebSocket extended CONNECT uses the
+// corresponding HTTP(S) scheme, not the ws(s) URI scheme.
+[[nodiscard]] constexpr bool is_valid_extended_connect_scheme(std::string_view protocol, std::string_view scheme) noexcept {
+    return http_canonical_extended_connect_protocol(protocol) != "websocket" || is_http_request_scheme(scheme);
+}
+
 [[nodiscard]] constexpr std::uint16_t http_scheme_default_port(http_scheme scheme) noexcept {
     return scheme == http_scheme::https ? std::uint16_t{443} : std::uint16_t{80};
 }

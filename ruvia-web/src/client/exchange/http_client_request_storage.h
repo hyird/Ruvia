@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "context/inline_storage.h"
+#include "ruvia/dns_resolver.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_header.h"
@@ -22,6 +23,7 @@
 #include "ruvia/timeout_duration.h"
 #include "ruvia/websocket_client_handshake.h"
 #include "ruvia/websocket_protocol.h"
+#include "ruvia/worker_channel.h"
 
 namespace ruvia::detail {
 
@@ -151,8 +153,20 @@ struct http_client_route final {
     http_client_versions versions_{};
 };
 
+// Held only from address selection through the opening handshake. The DNS
+// result shares Asio's immutable resolver list, or holds one literal inline.
+struct client_websocket_opening final {
+    dns_resolve_result endpoints_{};
+    client_websocket_opening* previous_{};
+    client_websocket_opening* next_{};
+    bool queued_{};
+    client_websocket_opening* blocked_by_{};
+    worker_oneshot_sender<void> ready_;
+};
+
 struct http_client_websocket_handshake final {
     http_client_websocket_handshake(websocket_client_negotiation_config_view config);
+    client_websocket_opening opening_;
     websocket_client_negotiation negotiation_;
     std::array<char, 24> key_;
     std::string selected_subprotocol_;

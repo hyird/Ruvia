@@ -25,6 +25,7 @@
 #include "ruvia/decimal_text.h"
 #include "ruvia/http1_chunked_body.h"
 #include "ruvia/http1_connection_plan.h"
+#include "ruvia/http_connect_udp.h"
 #include "ruvia/http_content_length.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
@@ -51,14 +52,17 @@ inline constexpr std::string_view content_length_name = "Content-Length";
 // Every field line was validated when it was inserted into the response
 // (name, value, per-field grammar, forbidden fields, singletons). Only the
 // rules that span several lines or depend on this head's framing remain.
-[[nodiscard]] bool is_valid_http1_emitted_response_header(std::uint32_t known_bit, std::string_view value, bool trailer_header_allowed, http_connection_options& connection_options, http_upgrade_protocols& upgrade_protocols) noexcept {
+[[nodiscard]] bool is_valid_http1_emitted_response_header(std::uint32_t known_bit, std::string_view value, bool trailer_header_allowed, http_connection_options& connection_options, http_upgrade_protocols& upgrade_protocols, bool& has_connect_udp) noexcept {
     switch (known_bit) {
         case response_header_trailer:
             return trailer_header_allowed || http_trim_ows(value).empty();
         case response_header_connection:
             return connection_options.parse_field(value, http_connection_field_role::sender) == http_field_list_parse_status::ok;
         case response_header_upgrade:
-            return upgrade_protocols.parse_field(value, http_field_list_role::sender) == http_field_list_parse_status::ok;
+            return upgrade_protocols.parse_field(value, http_field_list_role::sender, [&has_connect_udp](const http_upgrade_protocol& protocol) noexcept {
+                has_connect_udp = has_connect_udp || http_upgrade_protocol_equals(protocol, {"connect-udp", {}});
+                return true;
+            }) == http_field_list_parse_status::ok;
         default:
             return true;
     }
@@ -185,13 +189,14 @@ tl::expected<void, http_response_head_error> append_http1_response_head(const ht
     }
     detail::http_connection_options connection_options;
     http_upgrade_protocols upgrade_protocols;
+    bool has_connect_udp = false;
     const bool check_control_headers = (known_bits & (detail::response_header_trailer | detail::response_header_connection | detail::response_header_upgrade)) != 0;
     for (const auto& header : response.headers()) {
         const auto known_bit = detail::http_response_header_access::known_bit(header);
         if (known_bit == detail::response_header_transfer_encoding || known_bit == detail::response_header_content_length) {
             continue;
         }
-        if (check_control_headers && !detail::is_valid_http1_emitted_response_header(known_bit, header.value(), emit_chunked_transfer_encoding, connection_options, upgrade_protocols)) {
+        if (check_control_headers && !detail::is_valid_http1_emitted_response_header(known_bit, header.value(), emit_chunked_transfer_encoding, connection_options, upgrade_protocols, has_connect_udp)) {
             return tl::unexpected(http_response_head_error::invalid_message);
         }
         if (!head_budget.add_field(header.name(), header.value())) {
@@ -205,6 +210,12 @@ tl::expected<void, http_response_head_error> append_http1_response_head(const ht
     }
     const bool switching = response_status == http_status::switching_protocols;
     if ((switching || response_status == http_status::upgrade_required) && !upgrade_protocols.has_protocol()) {
+        return tl::unexpected(http_response_head_error::invalid_message);
+    }
+    // A 101 selects rather than advertises the protocol. Check the current
+    // fields even for a generic Upgrade plan or a response changed since
+    // preparation (RFC 9298 §3.3, RFC 9297 §3.2).
+    if (switching && has_connect_udp && !prepare_http1_connect_udp_response_head(response)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     // RFC 9112 §9.6: a sender of close must initiate shutdown after

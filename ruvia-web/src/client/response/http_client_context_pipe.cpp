@@ -45,6 +45,23 @@
 #include "ruvia/task.h"
 
 namespace ruvia {
+
+// RFC 9110 §7.6.3: identify the received protocol, not the next hop.
+// A pseudonym avoids publishing the gateway's internal hostname or port.
+std::string_view detail::http_gateway_via(http_protocol_version received) noexcept {
+    switch (received) {
+        case http_protocol_version::http10:
+            return "1.0 ruvia";
+        case http_protocol_version::http11:
+            return "1.1 ruvia";
+        case http_protocol_version::http2:
+            return "2.0 ruvia";
+        case http_protocol_version::http3:
+            return "3.0 ruvia";
+    }
+    std::terminate();
+}
+
 namespace {
 
 detail::http_client_response_state& require_response_body_state(detail::http_client_response_state* state_value) {
@@ -148,7 +165,7 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
     if (nominated.status() != http_connection_fields_status::valid) {
         throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid or oversized HTTP response Connection field");
     }
-    detail::inline_http_header_views<> forwarded(fields.size());
+    detail::inline_http_header_views<> forwarded(fields.size() + 1);
     // The batch borrows every rewritten line, including inline string bytes.
     std::forward_list<std::string> rewritten;
     bool saw_content_length = false;
@@ -203,6 +220,7 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
     if (length) {
         forwarded.push_back({"content-length", format_decimal(digits, *length)});
     }
+    forwarded.push_back({"Via", detail::http_gateway_via(state.head_.protocol_version_)});
     auto staged = detail::http_response_header_batch_access::forwarded_fields(head.headers(), forwarded.view());
     head.status(status);
     head.commit_headers(std::move(staged));

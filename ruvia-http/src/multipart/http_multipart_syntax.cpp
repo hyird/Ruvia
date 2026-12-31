@@ -113,6 +113,7 @@ private:
     return http_consume_mime_spacing(input);
 }
 
+// As with consume_http_parameters, the visitor consumes one value after '='.
 template <typename visitor_type>
 [[nodiscard]] bool http_visit_mime_parameters(std::string_view input, visitor_type&& visit) noexcept {
     http_mime_parameter_names parameter_names;
@@ -127,28 +128,33 @@ template <typename visitor_type>
         if (name.empty() || !parameter_names.record(name) || !http_consume_mime_spacing(input) || !http_consume_mime_separator(input, '=')) {
             return false;
         }
-        mime_parameter_value value;
-        if (input.starts_with('"')) {
-            http_quoted_string_cursor quoted(input);
-            unsigned char byte = 0;
-            while (quoted.next(byte)) {
-                ++value.decoded_size_;
-            }
-            if (!quoted.closed()) {
-                return false;
-            }
-            value.text_ = input.substr(1, quoted.consumed() - 2);
-            input.remove_prefix(quoted.consumed());
-        } else {
-            value.text_ = http_consume_mime_token(input);
-            if (value.text_.empty()) {
-                return false;
-            }
-            value.decoded_size_ = value.text_.size();
+        if (!visit(name, input)) {
+            return false;
         }
-        visit(name, value);
     }
     return false;
+}
+
+[[nodiscard]] std::optional<mime_parameter_value> consume_mime_parameter_value(std::string_view& input) noexcept {
+    if (!input.starts_with('"')) {
+        const auto token = http_consume_mime_token(input);
+        if (token.empty()) {
+            return std::nullopt;
+        }
+        return mime_parameter_value{token, token.size()};
+    }
+    http_quoted_string_cursor quoted(input);
+    unsigned char byte = 0;
+    std::size_t size = 0;
+    while (quoted.next(byte)) {
+        ++size;
+    }
+    if (!quoted.closed()) {
+        return std::nullopt;
+    }
+    const auto text = input.substr(1, quoted.consumed() - 2);
+    input.remove_prefix(quoted.consumed());
+    return mime_parameter_value{text, size};
 }
 
 [[nodiscard]] std::optional<multipart_boundary> consume_multipart_boundary(std::string_view& input) noexcept {
@@ -193,7 +199,7 @@ std::optional<multipart_boundary> multipart_boundary_from_parameters(std::string
     return boundary;
 }
 
-std::optional<mime_encoding_limit> parse_mime_media_type(std::string_view value) noexcept {
+std::optional<mime_encoding_limit> parse_mime_media_type(std::string_view value, const multipart_boundary& enclosing_boundary) noexcept {
     if (!http_consume_mime_spacing(value)) {
         return std::nullopt;
     }
@@ -202,14 +208,29 @@ std::optional<mime_encoding_limit> parse_mime_media_type(std::string_view value)
         return std::nullopt;
     }
     const auto subtype = http_consume_mime_token(value);
-    if (subtype.empty() || subtype == "*" || !http_visit_mime_parameters(value, [](std::string_view, const mime_parameter_value&) noexcept {})) {
+    if (subtype.empty() || subtype == "*") {
         return std::nullopt;
     }
-    // RFC 2046 §§5.1–5.2.3. Do not generalize the message restrictions
-    // to newer subtypes such as message/global (RFC 6532 §3.5).
-    if (http_ascii_equals_ignore_case(type, "multipart")) {
+    // RFC 2046 §§5.1–5.1.1: every multipart subtype needs a boundary,
+    // and an enclosing delimiter cannot be a prefix of the nested one.
+    const bool multipart = http_ascii_equals_ignore_case(type, "multipart");
+    bool has_boundary = false;
+    const bool valid = http_visit_mime_parameters(value, [&](std::string_view key, std::string_view& remaining) noexcept {
+        if (multipart && http_ascii_equals_ignore_case(key, "boundary")) {
+            const auto boundary = consume_multipart_boundary(remaining);
+            has_boundary = true;
+            return boundary && !boundary->value().starts_with(enclosing_boundary.value());
+        }
+        return consume_mime_parameter_value(remaining).has_value();
+    });
+    if (!valid || (multipart && !has_boundary)) {
+        return std::nullopt;
+    }
+    if (multipart) {
         return mime_encoding_limit::identity;
     }
+    // RFC 2046 §§5.2–5.2.3. Do not generalize the message restrictions
+    // to newer subtypes such as message/global (RFC 6532 §3.5).
     if (http_ascii_equals_ignore_case(type, "message")) {
         if (http_ascii_equals_ignore_case(subtype, "rfc822")) {
             return mime_encoding_limit::identity;
@@ -385,7 +406,11 @@ tl::expected<multipart_disposition, multipart_parse_error> parse_multipart_dispo
 
     std::optional<mime_parameter_value> name;
     std::optional<mime_parameter_value> filename;
-    const bool valid = http_visit_mime_parameters(disposition, [&](std::string_view key, const mime_parameter_value& value) noexcept {
+    const bool valid = http_visit_mime_parameters(disposition, [&](std::string_view key, std::string_view& remaining) noexcept {
+        const auto value = consume_mime_parameter_value(remaining);
+        if (!value) {
+            return false;
+        }
         // RFC 7578 section 4.2 forbids senders to use filename*; recipients get no
         // reject rule, so it falls through with the other unknown parameters.
         if (http_ascii_equals_ignore_case(key, "name")) {
@@ -393,6 +418,7 @@ tl::expected<multipart_disposition, multipart_parse_error> parse_multipart_dispo
         } else if (http_ascii_equals_ignore_case(key, "filename")) {
             filename = value;
         }
+        return true;
     });
     if (!valid) {
         return tl::unexpected(multipart_parse_error::invalid_content_disposition);

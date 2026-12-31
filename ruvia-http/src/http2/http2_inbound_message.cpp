@@ -251,9 +251,7 @@ void http2_engine::finish_push_promise(header_block_type& block) {
     if (block.reject_connected_tunnel_) {
         reset_stream_for_peer_error(associated_id, http2_error_code::protocol_error);
     }
-    const auto& head = decoder.head();
-    const auto authority = http_stream_request_head_access::raw_authority(head);
-    if (authority.empty() || (decoder.known_method() != http_known_method::get && decoder.known_method() != http_known_method::head) || !decoder.finalize({.stream_ended_ = true, .enable_connect_protocol_ = false})) {
+    if (!decoder.finalize_push()) {
         reset_stream_for_peer_error(promised_id, http2_error_code::protocol_error);
         return;
     }
@@ -262,10 +260,11 @@ void http2_engine::finish_push_promise(header_block_type& block) {
         reset_stream_for_peer_error(promised_id, block.reject_connected_tunnel_ ? http2_error_code::cancel : http2_error_code::enhance_your_calm);
         return;
     }
+    const auto& head = decoder.head();
     http2_push_request request;
     request.method_ = head.method();
     request.scheme_ = head.scheme();
-    request.authority_ = authority;
+    request.authority_ = head.authority();
     request.target_ = head.path();
     request.headers_ = decoder.extract_push_headers();
     stream->reserve_push(http2_push_reservation::remote, decoder.known_method());

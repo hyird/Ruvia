@@ -6,6 +6,7 @@
 
 #include "request_stream_fixture.h"
 #include "ruvia/event_loop_ref.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_server_sent_events.h"
 #include "ruvia/model_json.h"
@@ -24,6 +25,16 @@ using namespace std::chrono_literals;
 using namespace request_stream_test;
 using ruvia::http_client_test::check_client;
 using ruvia::http_client_test::unwrap_client;
+
+std::vector<std::string_view> via_chain(const auto& message) {
+    std::vector<std::string_view> values;
+    for (const auto& field : message.headers()) {
+        if (ruvia::http_ascii_equals_ignore_case(field.name(), "via")) {
+            values.push_back(field.value());
+        }
+    }
+    return values;
+}
 
 template <typename read_fn>
 ruvia::task<void> run_captured_read(read_fn fn, ruvia::stop_token tok, std::exception_ptr& out) {
@@ -391,9 +402,11 @@ struct proxy_scenario final {
     ruvia::task<void> origin(ruvia::request_stream& req) {
         const auto path = req.request().path();
         if (path == "/reject") {
+            EXPECT_EQ(via_chain(req.request()), (std::vector<std::string_view>{"1.0 previous", "1.1 ruvia"}));
             EXPECT_EQ(co_await read_stream_at_least(req.body().stream(), 5), "first");
             req.response().set(ruvia::response::text("refused", {.status_ = ruvia::http_status::forbidden}));
         } else if (path == "/duplex") {
+            EXPECT_EQ(req.request().header("Via"), "2.0 ruvia");
             EXPECT_EQ(co_await read_stream_at_least(req.body().stream(), 5), "first");
             auto writer = co_await req.response().stream().commit();
             co_await writer.value().write("ready");
@@ -424,6 +437,8 @@ struct proxy_scenario final {
         }
         if (path == "/duplex") {
             request.configure({.versions_ = ruvia::http_client_versions{.http1_ = false}});
+        } else if (path == "/reject") {
+            request.append_header("via", "1.0 previous");
         }
         const bool timeout = path == "/timeout";
         ruvia::operation_options operation{.timeout_ = timeout ? 100ms : 5s};
@@ -721,6 +736,7 @@ ruvia::task<void> run_pipe_forwarding_builders_and_sse(asio::io_context& io, con
             EXPECT_TRUE(cond.status() == ruvia::http_status::not_modified && cond.header("etag") == "\"fixed\"" && cond.content_length() == 14U && unwrap_client(co_await cond.bytes()).empty());
 #if defined(RUVIA_ENABLE_HTTP2)
             auto mux = unwrap_client(co_await downstream.executor().get("/proxy-fwd-mux").configure({.versions_ = h1}).send());
+            EXPECT_EQ(mux.header("Via"), "2.0 ruvia");
             EXPECT_TRUE(!mux.content_length() && mux.header("trailer") == "x-checksum" && mux.framing() == ruvia::http_client_response_framing::chunked && co_await read_response_text(mux) == "forwarded-body" && mux.trailer("x-checksum") == "complete");
 #endif
         }
@@ -900,7 +916,7 @@ TEST(Ruvia, duplex_proxy_forwards_early_responses_and_joins_interrupted_uploads)
 }
 TEST(Ruvia, response_pipe_strips_request_only_fields_and_preserves_received_products) {
     ruvia::test::run_on_loop([](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
-        constexpr std::string_view wire = "HTTP/1.1 200 OK\r\nFoRwArDeD: for=192.0.2.1\r\nServer: legacy/\r\nTransfer-Encoding: chunked\r\nTrailer: Forwarded, X-Checksum\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\nForwarded: for=unknown\r\nX-Checksum: verified\r\n\r\n";
+        constexpr std::string_view wire = "HTTP/1.1 200 OK\r\nFoRwArDeD: for=192.0.2.1\r\nVia: 2.0 origin-edge\r\nCache-Control: max-age=\"60\"\r\nServer: legacy/\r\nTransfer-Encoding: chunked\r\nTrailer: Forwarded, X-Checksum\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\nForwarded: for=unknown\r\nX-Checksum: verified\r\n\r\n";
         constexpr std::string_view challenge = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: , Basic realm = \"one,two\",,\r\nAllow: , GET,, HEAD,\r\nContent-Encoding: , example,,\r\nVary: , Origin,,\r\nContent-Length: 3\r\nConnection: close\r\n\r\nraw";
         ruvia::http_client_test::scripted_head_peer peer(io, worker, {wire, challenge});
         const auto url = peer.url();
@@ -915,6 +931,8 @@ TEST(Ruvia, response_pipe_strips_request_only_fields_and_preserves_received_prod
                 {}, [](ruvia::http_client& client, const asio::ip::tcp::endpoint&, ruvia::http_server&) -> ruvia::task<void> {
                 auto response = unwrap_client(co_await client.executor().get("/").send());
                 EXPECT_FALSE(response.header("Forwarded"));
+                EXPECT_EQ(via_chain(response), (std::vector<std::string_view>{"2.0 origin-edge", "1.1 ruvia"}));
+                EXPECT_EQ(response.header("Cache-Control"), R"(max-age="60")");
                 EXPECT_EQ(response.header("Server"), "legacy/");
                 EXPECT_EQ(response.header("Trailer"), "X-Checksum");
                 EXPECT_EQ(co_await read_response_text(response), "ok");
@@ -937,6 +955,9 @@ TEST(Ruvia, response_pipe_strips_request_only_fields_and_preserves_received_prod
         co_await peer.wait();
         if (failure) {
             std::rethrow_exception(failure);
+        }
+        for (const auto& request : peer.requests_) {
+            EXPECT_EQ(request.find("Via:"), std::string::npos);
         }
     });
 }

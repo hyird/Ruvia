@@ -264,22 +264,91 @@ enum class uri_field { location,
     content_location,
     referer };
 
-// RFC 9110 §§4.2.1–4.2.4, 8.7, 10.1.3, 10.2.2. Network-path references
-// inherit HTTP(S); other explicit schemes use generic authority syntax.
+// Network-path references inherit HTTP(S). Even Location cannot include
+// a fragment in a WebSocket URI (RFC 9110 §§8.7, 10.1.3, 10.2.2; RFC 6455 §3).
 [[nodiscard]] bool valid_generated_uri_field(std::string_view value, uri_field field) noexcept {
     const auto ref = parse_uri_reference(value, http_request_target_policy::strict_rfc3986);
-    if (!ref || (ref->has_fragment_ && field != uri_field::location)) {
+    if (!ref || (ref->has_fragment_ && (field != uri_field::location || is_websocket_uri_scheme(ref->scheme_)))) {
         return false;
     }
-    const bool http = http_uri_scheme_default_port(ref->scheme_) != 0;
+    const bool host_required = requires_host_authority(ref->scheme_);
     if (!ref->authority_) {
-        return !http;
+        return !host_required;
     }
     const auto authority = *ref->authority_;
-    if (http || ref->scheme_.empty()) {
+    if (host_required || ref->scheme_.empty()) {
         return parse_http_authority(authority).has_value();
     }
     return (field != uri_field::referer || authority.find('@') == std::string_view::npos) && is_valid_uri_authority(authority);
+}
+
+// RFC 9111 §§5.2.2.4, 5.2.2.7: check #field-name after unescaping,
+// without imposing the recipient's storage limits on generated names.
+[[nodiscard]] bool valid_cache_field_names(std::string_view arg) noexcept {
+    if (!arg.starts_with('"')) {
+        return is_valid_http_header_name(arg);
+    }
+    http_quoted_string_cursor cursor(arg);
+    unsigned char byte = 0;
+    bool in_name = false;
+    bool trailing_ows = false;
+    while (cursor.next(byte)) {
+        if (byte == ',') {
+            if (!in_name) {
+                return false;
+            }
+            in_name = false;
+            trailing_ows = false;
+        } else if (is_http_ows_char(static_cast<char>(byte))) {
+            trailing_ows = in_name;
+        } else if (!trailing_ows && is_http_token_char(byte)) {
+            in_name = true;
+        } else {
+            return false;
+        }
+    }
+    return cursor.closed() && cursor.consumed() == arg.size() && (in_name || arg.size() == 2);
+}
+
+enum class cache_message {
+    request,
+    response,
+};
+
+[[nodiscard]] bool valid_cache_directive(std::string_view member, cache_message message) noexcept {
+    const auto size = http_token_prefix_size(member);
+    if (size == 0 || (size != member.size() && member[size] != '=')) {
+        return false;
+    }
+    const auto name = member.substr(0, size);
+    const bool has_arg = size != member.size();
+    const auto arg = has_arg ? member.substr(size + 1) : std::string_view{};
+    const bool request = message == cache_message::request;
+    const auto is = [name](std::string_view token) noexcept {
+        return http_ascii_equals_ignore_case(name, token);
+    };
+    // RFC 9111 §5.2 and RFC 5861 §§3–4: delta-seconds is 1*DIGIT,
+    // not a quoted-string. Only max-stale may omit the number.
+    if (is("max-age") || is("stale-if-error") || (request ? is("min-fresh") || (has_arg && is("max-stale")) : is("s-maxage") || is("stale-while-revalidate"))) {
+        return !arg.empty() && std::ranges::all_of(arg, is_decimal_digit);
+    }
+    if (!has_arg) {
+        return true;
+    }
+    if (!request && (is("private") || is("no-cache"))) {
+        return valid_cache_field_names(arg);
+    }
+    if (is("no-store") || is("no-transform") || is("immutable") ||
+        (request ? is("no-cache") || is("only-if-cached") : is("public") || is("must-revalidate") || is("must-understand") || is("proxy-revalidate"))) {
+        return false;
+    }
+    return is_http_token_or_quoted_string(arg);
+}
+
+[[nodiscard]] bool valid_generated_cache_control(std::string_view value, cache_message message) noexcept {
+    return value.empty() || http_visit_list_members(value, http_field_list_role::sender, [message](std::string_view member) noexcept {
+        return valid_cache_directive(member, message) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
+    }) == http_field_list_parse_status::ok;
 }
 
 [[nodiscard]] bool valid_generated_http_date(std::string_view value) noexcept {
@@ -425,6 +494,8 @@ bool request_field_state::valid_value(http_field_kind kind, std::string_view val
             return application_role_ == http_field_list_role::recipient || valid_generated_credentials(value);
         case http_field_kind::max_forwards:
             return application_role_ == http_field_list_role::recipient || parse_http_max_forwards_value(value).has_value();
+        case http_field_kind::cache_control:
+            return application_role_ == http_field_list_role::recipient || valid_generated_cache_control(value, cache_message::request);
         case http_field_kind::user_agent:
             return application_role_ == http_field_list_role::recipient || valid_generated_product_list(value);
         case http_field_kind::forwarded:
@@ -496,7 +567,8 @@ request_field_status request_field_state::validate_known(http_field_kind kind, s
     // Empty #lists and the "*" alternative to #entity-tag must stand
     // alone across field lines (RFC 9110 §§5.2, 5.6.1.1, 13.1.1–2).
     const bool etag_list = kind == http_field_kind::if_match || kind == http_field_kind::if_none_match;
-    if ((role_ == http_field_list_role::sender && (kind == http_field_kind::te || kind == http_field_kind::trailer)) || (application_role_ == http_field_list_role::sender && (etag_list || negotiation_field(kind) || kind == http_field_kind::content_language))) {
+    const bool application_list = etag_list || negotiation_field(kind) || kind == http_field_kind::content_language || kind == http_field_kind::cache_control;
+    if ((role_ == http_field_list_role::sender && (kind == http_field_kind::te || kind == http_field_kind::trailer)) || (application_role_ == http_field_list_role::sender && application_list)) {
         const auto bit = http_field_kind_known_bit(kind);
         const bool exclusive = value.empty() || (etag_list && value == "*");
         if ((exclusive_lists_ & bit) != 0 || (exclusive && (seen_ & bit) != 0)) {
@@ -627,6 +699,7 @@ bool is_forbidden_trailer_name_in_either_direction(std::string_view name, const 
         case http_field_kind::referer:
         case http_field_kind::content_location:
         case http_field_kind::content_range:
+        case http_field_kind::cache_control:
         case http_field_kind::capsule_protocol:
             return true;
         case http_field_kind::other:
@@ -642,7 +715,7 @@ bool is_forbidden_trailer_name_in_either_direction(std::string_view name, const 
             break;
     }
 
-    constexpr auto forbidden = response_header_keep_alive | response_header_set_cookie | response_header_cache_control | response_header_proxy_connection;
+    constexpr auto forbidden = response_header_keep_alive | response_header_set_cookie | response_header_proxy_connection;
     return (field.response_bit_ & forbidden) != 0 || http_ascii_equals_ignore_case(name, "Proxy-Authenticate");
 }
 
@@ -745,6 +818,7 @@ bool response_metadata_state::accept(std::uint32_t bit, std::string_view value, 
         case response_header_accept:
         case response_header_accept_encoding:
         case response_header_allow:
+        case response_header_cache_control:
         case response_header_vary:
         case response_header_trailer:
             break;
@@ -783,6 +857,9 @@ bool response_metadata_state::accept(std::uint32_t bit, std::string_view value, 
     }
     if (negotiation) {
         return received || valid_generated_negotiation_field(response_known_header(bit).kind_, value);
+    }
+    if (bit == response_header_cache_control) {
+        return received || valid_generated_cache_control(value, cache_message::response);
     }
     // Trailer names were checked on insertion. The other lists contain
     // methods or field names (including '*'), all tokens.

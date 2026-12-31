@@ -634,6 +634,89 @@ TEST(Ruvia, websocket_client_reads_large_frame_and_rejects_untrusted_tls_peer) {
     EXPECT_TRUE(handshake_rejected);
 }
 
+TEST(Ruvia, websocket_client_serializes_openings_by_resolved_endpoint_across_aliases) {
+    run_scripted(
+        [](scripted_origin& origin) -> asio::awaitable<void> {
+        auto first = co_await origin.acceptor().async_accept(asio::use_awaitable);
+        auto watch_first = origin.watch_scoped(first.lowest_layer());
+        const auto offer = co_await read_http_head(first);
+        origin.advance();
+        // The cancelled and timed-out attempts must not even dial. The next
+        // socket must be the ordinary request, before we answer the upgrade.
+        {
+            auto plain = co_await origin.acceptor().async_accept(asio::use_awaitable);
+            auto watch = origin.watch_scoped(plain.lowest_layer());
+            EXPECT_TRUE((co_await read_http_head(plain)).starts_with("GET /ordinary "));
+            co_await write_bytes(plain, http_ok("ok", true));
+        }
+        co_await origin.wait_for_release();
+        co_await write_bytes(first, make_server_handshake_response(offer));
+        {
+            auto rejected = co_await origin.acceptor().async_accept(asio::use_awaitable);
+            auto watch = origin.watch_scoped(rejected.lowest_layer());
+            EXPECT_TRUE((co_await read_http_head(rejected)).starts_with("GET /rejected "));
+            co_await write_bytes(rejected, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+        origin.advance();
+        auto last = co_await origin.acceptor().async_accept(asio::use_awaitable);
+        auto watch_last = origin.watch_scoped(last.lowest_layer());
+        const auto request = co_await read_http_head(last);
+        EXPECT_TRUE(request.starts_with("GET /last "));
+        // An OPEN connection no longer holds the endpoint.
+        co_await write_bytes(first, "\x81\x02ok");
+        EXPECT_EQ((co_await read_client_frame(first)).opcode_, 0x8);
+        co_await answer_client_close(first);
+        co_await write_bytes(last, make_server_handshake_response(request));
+        EXPECT_EQ((co_await read_client_frame(last)).opcode_, 0x8);
+        co_await answer_client_close(last);
+    },
+        [](ruvia::http_client_config& config) {
+        config.versions_.http2_ = false;
+    },
+        [](ruvia::http_client& client, scripted_origin& origin, ruvia::task_group& requests, asio::io_context& io, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        requests.spawn([](ruvia::http_executor executor) -> ruvia::task<void> {
+            auto ws = unwrap_client(co_await executor.websocket("/first").connect());
+            const auto message = co_await ws.read({.timeout_ = 3s});
+            EXPECT_TRUE(message && message->text() == "ok");
+            co_await ws.close();
+        }(client.executor()));
+        co_await origin.reach(1);
+        co_await client.upsert({.alias_ = "mirror", .base_url_ = "http://mirror.test", .dial_host_ = "127.0.0.1", .request_timeout_ = 3s, .versions_ = {.http2_ = false}});
+        const auto mirror = client.executor("mirror");
+        mirror.update_dns({{"::ffff:127.0.0.1", origin.port()}});
+        ruvia::stop_source cancel;
+        requests.spawn([](ruvia::http_executor executor) -> ruvia::task<void> {
+            const auto cancelled = co_await executor.websocket("/cancel").connect();
+            EXPECT_TRUE(!cancelled && cancelled.error().code() == std::errc::operation_canceled && !cancelled.error().request_written());
+        }(mirror.with_options({.stop_token_ = cancel.token()})));
+        co_await yield_turns(io);
+        EXPECT_EQ(mirror.stats().in_flight_requests_, 1U);
+        cancel.request_stop();
+
+        scripted_head_peer other(io, worker, {"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"});
+        // Only the second candidate overlaps, via an IPv4-mapped address.
+        mirror.update_dns({{"127.0.0.1", other.port()}, {"::ffff:127.0.0.1", origin.port()}});
+        const auto timeout = co_await mirror.websocket("/timeout").configure({.timeouts_ = {.connect_ = 30ms}}).connect();
+        EXPECT_TRUE(!timeout && timeout.error().code() == std::errc::timed_out && !timeout.error().request_written());
+        other.start();
+        const auto separate = co_await client_error_code(client.executor().websocket("/separate").configure({.dial_port_ = other.port()}).connect());
+        co_await other.wait();
+        EXPECT_EQ(separate, ruvia::make_error_code(ruvia::http_client_errc::handshake_rejected));
+        auto plain = unwrap_client(co_await client.executor().get("/ordinary").send());
+        EXPECT_EQ(response_text(unwrap_client(co_await plain.bytes())), "ok");
+
+        mirror.update_dns({{"127.0.0.1", origin.port()}});
+        requests.spawn([](ruvia::http_executor executor) -> ruvia::task<void> {
+            EXPECT_EQ(co_await client_error_code(executor.websocket("/rejected").connect()), ruvia::make_error_code(ruvia::http_client_errc::handshake_rejected));
+        }(mirror));
+        co_await yield_turns(io);
+        origin.release();
+        co_await origin.reach(2);
+        auto last = unwrap_client(co_await client.executor().websocket("/last").connect());
+        co_await last.close();
+    });
+}
+
 TEST(Ruvia, websocket_client_opening_limits_do_not_bound_messages_or_disable_http_read_timeout) {
     run_scripted(
         [](scripted_origin& origin) -> asio::awaitable<void> {
@@ -657,8 +740,9 @@ TEST(Ruvia, websocket_client_opening_limits_do_not_bound_messages_or_disable_htt
                 co_await write_bytes(socket, pong);
             }
         }
-        // Withhold both the next opening response and an ordinary HTTP head.
-        for (int i = 0; i < 2; ++i) {
+        // Withhold two opening responses (opening deadline, then read
+        // inactivity) and the following ordinary HTTP head.
+        for (int i = 0; i < 3; ++i) {
             auto socket = co_await origin.acceptor().async_accept(asio::use_awaitable);
             auto watched = origin.watch_scoped(socket.lowest_layer());
             (void)co_await read_http_head(socket);
@@ -676,6 +760,8 @@ TEST(Ruvia, websocket_client_opening_limits_do_not_bound_messages_or_disable_htt
         EXPECT_TRUE(ws.connected());
         co_await ws.close();
         const auto start = std::chrono::steady_clock::now();
+        const auto expired = co_await client.executor().websocket("/").configure({.timeouts_ = {.connect_ = 40ms}}).connect();
+        EXPECT_TRUE(!expired && expired.error().code() == std::errc::timed_out && expired.error().request_written() && expired.error().connection_info());
         EXPECT_EQ(co_await client_error_code(client.executor().websocket("/").configure({.timeouts_ = {.read_ = 40ms}}).connect()), std::make_error_code(std::errc::timed_out));
         EXPECT_EQ(co_await client_error_code(client.executor().get("/").send()), std::make_error_code(std::errc::timed_out));
         EXPECT_LT(std::chrono::steady_clock::now() - start, 1s);

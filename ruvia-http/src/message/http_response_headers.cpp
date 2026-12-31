@@ -267,7 +267,7 @@ bool http_unframed_response_sender_validator::complete(std::span<const http_head
 
 bool valid_http_response_metadata(const http_response_headers& headers, http_status_code status) {
     // 206 and 416 have their own stricter Content-Range checks.
-    const auto checked = response_header_allow | response_header_trailer | response_header_accept_ranges | response_header_etag | response_header_vary |
+    const auto checked = response_header_allow | response_header_trailer | response_header_accept_ranges | response_header_etag | response_header_vary | response_header_cache_control |
         response_header_accept | response_header_accept_encoding | response_header_date | response_header_last_modified | response_header_expires | response_header_retry_after | response_header_age | response_header_server |
         (status == http_status::partial_content || status == http_status::range_not_satisfiable ? 0U : response_header_content_range);
     const auto bits = http_response_header_state_access::known_bits(headers);
@@ -1515,9 +1515,11 @@ bool http_connection_option_conflicts_with_managed_field(std::string_view option
     const auto& field = classify_http_field_name(option);
     switch (field.kind_) {
         case http_field_kind::other:
-            // End-to-end representation metadata and origin authentication
-            // cannot be nominated for removal (RFC 9110 §§7.6.1, 8, 11.6).
-            if (http_ascii_equals_ignore_case(option, "X-Forwarded-Host") || http_ascii_equals_ignore_case(option, "WWW-Authenticate") || http_ascii_equals_ignore_case(option, "Authentication-Info")) {
+            // Routing, integrity and origin authentication fields are not
+            // connection options (RFC 9110 §§7.6.1, 7.6.3, 11.6; RFC 9530 §§2–4).
+            if (http_ascii_equals_ignore_case(option, "Via") || http_ascii_equals_ignore_case(option, "X-Forwarded-Host") ||
+                http_ascii_equals_ignore_case(option, "WWW-Authenticate") || http_ascii_equals_ignore_case(option, "Authentication-Info") ||
+                http_digest_field(option) != http_digest_scope::none || http_ascii_equals_ignore_case(option, "Want-Content-Digest") || http_ascii_equals_ignore_case(option, "Want-Repr-Digest")) {
                 return true;
             }
             break;
@@ -1534,6 +1536,7 @@ bool http_connection_option_conflicts_with_managed_field(std::string_view option
         case http_field_kind::accept_charset:
         case http_field_kind::accept_encoding:
         case http_field_kind::accept_language:
+        case http_field_kind::cache_control:
         case http_field_kind::date:
         case http_field_kind::max_forwards:
         case http_field_kind::access_control_request_headers:

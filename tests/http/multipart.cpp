@@ -341,6 +341,23 @@ TEST(Ruvia, multipart_composite_media_types_constrain_transfer_encoding) {
     expect_both_parsers(wire, options, std::array{expected_part{"files", "--inner\r\n\r\ndata\r\n--inner--", std::nullopt, "multipart/mixed; boundary=inner"}, expected_part{"mail", "aGk=", std::nullopt, "message/global"}});
 }
 
+TEST(Ruvia, multipart_nested_media_type_requires_a_distinct_valid_boundary) {
+    const auto options = make_options("outer");
+    constexpr std::string_view start = "--outer\r\nContent-Disposition: form-data; name=files\r\nContent-Type: ";
+    for (const std::string_view type : {"multipart/mixed", "multipart/alternative; charset=utf-8", "multipart/mixed; boundary=\"\"", "multipart/mixed; boundary=\"inner \"", "multipart/mixed; boundary={inner}", "multipart/mixed; boundary=outer", "multipart/mixed; boundary=\"out\\er:child\"", "multipart/mixed; boundary=01234567890123456789012345678901234567890123456789012345678901234567890"}) {
+        SCOPED_TRACE(type);
+        std::string wire(start);
+        wire.append(type).append("\r\n\r\nopaque\r\n--outer--\r\n");
+        expect_both_fail(wire, options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
+    }
+
+    // MIME comments and folds are allowed, and boundary comparison is case-sensitive.
+    constexpr std::string_view nested = "--Outer:child\r\n\r\nbytes\r\n--Outer:child--";
+    std::string wire(start);
+    wire.append("MultiPart (files) / mixed;\r\n BoUnDaRy (id) = \"Outer\\:child\"\r\n\r\n").append(nested).append("\r\n--outer--\r\n");
+    expect_both_parsers(wire, options, std::array{expected_part{"files", nested, std::nullopt, "MultiPart (files) / mixed; BoUnDaRy (id) = \"Outer\\:child\""}});
+}
+
 TEST(Ruvia, multipart_preserves_nested_payload_and_borrowed_views) {
     constexpr std::string_view nested =
         "--inner\r\nContent-Disposition: attachment; filename=one.txt\r\nContent-Type: text/plain\r\n\r\nfirst\r\n"

@@ -106,7 +106,7 @@ private:
     class session;
     class address_race;
     static void evict_idle_callback(void* owner) noexcept;
-    [[nodiscard]] task<void> select_endpoint(bool allow_early, client_exchange_deadline_tracker& deadlines, stop_token stop, http_client_response_state& response);
+    [[nodiscard]] task<void> select_endpoint(bool allow_early, client_request_execution& execution);
 
     http_client_pool& pool_;
     http3_client_tls& tls_;

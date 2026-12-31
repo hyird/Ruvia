@@ -43,6 +43,15 @@ namespace {
     return storage;
 }
 
+// RFC 9110 §7.7, RFC 9112 §§3.2.1 and 3.2.4: project an empty path
+// onto an HTTP/1.1 request target, preserving even a bare '?'.
+[[nodiscard]] std::string_view project_empty_proxy_path(http_known_method method, std::string_view query_suffix, std::string& storage) {
+    if (!query_suffix.empty()) {
+        return compose_proxy_target_with_query("/", query_suffix.substr(1), storage);
+    }
+    return method == http_known_method::options ? std::string_view("*") : std::string_view("/");
+}
+
 template <typename normalize_type>
 [[nodiscard]] std::string normalize_owned_proxy_target(normalize_type normalize) {
     std::string storage;
@@ -86,18 +95,15 @@ std::string_view normalize_http_proxy_request_target(http_known_method method, b
     const auto authority = remainder.substr(0, remainder.find_first_of("/?"));
     // WebSocket URIs likewise use host [ ":" port ], not the generic
     // authority production with optional userinfo (RFC 6455 §3).
-    const bool host_port = detail::http_uri_scheme_default_port(scheme) != 0 || http_ascii_equals_ignore_case(scheme, "ws") || http_ascii_equals_ignore_case(scheme, "wss");
+    const bool host_port = detail::requires_host_authority(scheme);
     if (authority.empty() || !(host_port ? detail::is_valid_host_header(authority) : detail::is_valid_uri_authority(authority))) {
         return target;
     }
     const auto suffix = remainder.substr(authority.size());
-    if (suffix.empty()) {
-        return method == http_known_method::options ? std::string_view("*") : std::string_view("/");
-    }
-    if (!detail::parse_uri_path_query(suffix, detail::uri_path_kind::component, http_request_target_policy::proxy_preserve_utf8)) {
+    if (!suffix.empty() && !detail::parse_uri_path_query(suffix, detail::uri_path_kind::component, http_request_target_policy::proxy_preserve_utf8)) {
         return target;
     }
-    return suffix.front() == '/' ? suffix : compose_proxy_target_with_query("/", suffix.substr(1), storage);
+    return suffix.starts_with('/') ? suffix : project_empty_proxy_path(method, suffix, storage);
 }
 
 std::string_view normalize_http_proxy_request_target(const http_request& request, std::string& storage) {
@@ -105,8 +111,13 @@ std::string_view normalize_http_proxy_request_target(const http_request& request
         return request.authority();
     }
     const auto path = request.path();
-    const auto query = request.raw_query();
     const auto target = request.target();
+    // HTTP/2 and HTTP/3 can carry an empty path for a non-HTTP scheme.
+    // Extended CONNECT has protocol-specific target semantics.
+    if (path.empty() && request.known_method() != http_known_method::connect) {
+        return project_empty_proxy_path(request.known_method(), target, storage);
+    }
+    const auto query = request.raw_query();
     // An empty query is distinct from an absent query (RFC 3986 §6.2.3).
     if (query.empty() && !target.ends_with('?')) {
         return path;

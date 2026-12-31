@@ -73,9 +73,6 @@ bool valid_host(std::string_view host) {
     return port_number(static_cast<std::uint16_t>(port));
 }
 
-[[nodiscard]] bool is_http_or_https_scheme(std::string_view scheme) noexcept {
-    return http_ascii_equals_ignore_case(scheme, "http") || http_ascii_equals_ignore_case(scheme, "https");
-}
 enum class handshake_message_role : std::uint8_t {
     request_recipient,
     request_sender,
@@ -210,8 +207,11 @@ tl::expected<http_connect_udp_target, http_connect_udp_error> parse_http_connect
         return tl::unexpected(http_connect_udp_error::invalid_path);
     }
     const auto raw_host = path.substr(0, slash);
-    // Colons in IPv6 addresses must be escaped in this URI-template variable.
-    if (raw_host.find(':') != std::string_view::npos) {
+    // RFC 6570 §3.2.2: only unreserved bytes may be literal in {target_host},
+    // even when the decoded reg-name allows sub-delimiters. The decoder checks escapes.
+    if (std::ranges::any_of(raw_host, [](unsigned char byte) noexcept {
+        return byte != '%' && !is_uri_unreserved_byte(byte);
+    })) {
         return tl::unexpected(http_connect_udp_error::invalid_target);
     }
     // RFC 9298 section 3.1: decode both extracted URI-template variables.
@@ -268,10 +268,10 @@ tl::expected<void, http_connect_udp_error> validate_request(http_protocol_versio
         }
     }
     if (version != http_protocol_version::http11) {
-        if (request.method_.view() != "CONNECT" || !request.protocol_.has_value() || request.protocol_->view() != "connect-udp" || !is_http_or_https_scheme(request.scheme_)) {
+        if (request.method_.view() != "CONNECT" || !request.protocol_.has_value() || request.protocol_->view() != "connect-udp" || !detail::is_http_request_scheme(request.scheme_)) {
             return tl::unexpected(http_connect_udp_error::invalid_request);
         }
-    } else if (request.method_.view() != "GET" || (!request.scheme_.empty() && !is_http_or_https_scheme(request.scheme_)) || !found.upgrade_ || !found.connection_ || !found.host_) {
+    } else if (request.method_.view() != "GET" || (!request.scheme_.empty() && !detail::is_http_request_scheme(request.scheme_)) || !found.upgrade_ || !found.connection_ || !found.host_) {
         return tl::unexpected(http_connect_udp_error::invalid_request);
     }
     return {};

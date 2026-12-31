@@ -16,6 +16,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/http_cache.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
@@ -170,12 +171,20 @@ http_submit_status binary_request_plan::prepare(std::uint64_t limit, http_reques
     return prepare_fields(budget, content) ? http_submit_status::accepted : invalid;
 }
 
+namespace {
+
+// RFC 9113 §8.4 requires a safe, cacheable request with explicit
+// :authority. A request's no-store precludes storage (RFC 9111 §5.2.1.5).
+[[nodiscard]] bool can_promise_request(http_known_method method, std::string_view authority, const http_header_range_view& headers) noexcept {
+    return !authority.empty() && (method == http_known_method::get || method == http_known_method::head) && !parse_cache_control(headers).no_store();
+}
+
+}  // namespace
+
 bool binary_request_plan::prepare_push(std::uint64_t limit, http_request_target_policy target_policy) noexcept {
-    // RFC 9113 §8.4 requires a promised authority even for non-HTTP schemes.
-    if (!authority_ || authority_->empty() || (method_ != http_known_method::get && method_ != http_known_method::head) || request_.protocol_ || !request_.content_.without_content()) {
-        return false;
-    }
-    return prepare(limit, target_policy, http_submit_status::accepted) == http_submit_status::accepted;
+    return authority_ && !request_.protocol_ && request_.content_.without_content() &&
+        prepare(limit, target_policy, http_submit_status::accepted) == http_submit_status::accepted &&
+        can_promise_request(method_, *authority_, request_.headers_);
 }
 
 bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http_request_content_indication content) noexcept {
@@ -236,13 +245,19 @@ bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http
     if (!binary_request_has_required_authority(version_, scheme, request_.target_, authority_.has_value() || (version_ == http_protocol_version::http3 && has_host))) {
         return false;
     }
+    // RFC 9110 §7.2: a user agent still sends Host when no :authority
+    // carries it. HTTP/3 explicitly omits both for authority-less URIs.
+    emit_empty_host_ = version_ == http_protocol_version::http2 && source == http_request_field_source::generated && !authority_ && !has_host;
+    if (emit_empty_host_ && !budget.add("host", {})) {
+        return false;
+    }
     if (connect) {
         connect_protocol_ = classify_binary_connect(protocol_, *authority_, request_.target_, request_.headers_);
         if (connect_protocol_ == binary_connect_protocol::invalid) {
             return false;
         }
     }
-    materialized += static_cast<std::size_t>(has_cookie);
+    materialized += static_cast<std::size_t>(has_cookie) + static_cast<std::size_t>(emit_empty_host_);
     if (materialized > max_http_header_fields || (materialized == max_http_header_fields && !has_host && authority_ && binary_authority_can_supply_host(scheme, *authority_)) || (websocket && !websocket->client_offers_valid())) {
         return false;
     }
@@ -435,7 +450,7 @@ bool binary_request_head_decoder::finalize(completion_options options) {
         }
     } else {
         if (scheme_value.empty() || !has_path_ ||
-            (event_.has_authority_ && (authority_value.empty() || !authority_is_host_) && is_http_request_scheme(scheme_value)) ||
+            (event_.has_authority_ && (authority_value.empty() || !authority_is_host_) && requires_host_authority(scheme_value)) ||
             !http_binary_request_path_matches_method_and_scheme(event_.known_method_, scheme_value, path_value)) {
             return false;
         }
@@ -474,6 +489,10 @@ bool binary_request_head_decoder::finalize(completion_options options) {
         .initial_end_stream_ = options.stream_ended_,
     };
     return true;
+}
+
+bool binary_request_head_decoder::finalize_push() {
+    return can_promise_request(event_.known_method_, event_.authority_, event_.headers_) && finalize({.stream_ended_ = true, .enable_connect_protocol_ = false});
 }
 
 http_header_block binary_request_head_decoder::extract_push_headers() const {

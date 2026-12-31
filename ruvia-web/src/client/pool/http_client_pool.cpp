@@ -472,6 +472,17 @@ task<void> http_client_pool::execute_into(http_client_request_storage request, o
         client_request_execution execution(request, *state_value, cancellation, timeout, config_, advertisement_inbox_);
         client_attempt_result result;
         do {
+            // An attempt can fail before publishing a final head, or switch
+            // endpoints on retry. Never carry its reservation into the next.
+            struct opening_guard final {
+                http_client_pool& pool_;
+                http_client_websocket_handshake* websocket_;
+                ~opening_guard() {
+                    if (websocket_) {
+                        pool_.release_websocket_opening(websocket_->opening_);
+                    }
+                }
+            } opening{*this, request.websocket()};
 #ifdef RUVIA_ENABLE_HTTP3
             if (execution.use_http3()) {
                 result = co_await execute_http3(execution, admission);
@@ -762,6 +773,13 @@ task<client_attempt_result> http_client_pool::execute_tcp_request(client_request
         return select_tcp_connection(request, offer, reuse_hash);
     }));
     const connection_use_guard use(*this, connection);
+    if (auto* websocket = request.websocket(); websocket && connection.connected_) {
+        const dns_resolve_result peer{.literal_ = connection.transport_.peer_endpoint()};
+        co_await acquire_websocket_opening(websocket->opening_, peer, execution);
+        if (!connection.connected_) {
+            co_return client_attempt_status::unprocessed;
+        }
+    }
     const bool reused = co_await connection.ensure_connected(execution);
 #ifdef RUVIA_ENABLE_HTTP2
     if (connection.protocol_ == http_client_connection::protocol_type::http2) {

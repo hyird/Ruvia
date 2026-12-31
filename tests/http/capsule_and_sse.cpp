@@ -202,6 +202,16 @@ TEST(Ruvia, http_connect_udp_template_format_parse_and_validation) {
     const auto target = parse_http_connect_udp_path(expanded);
     ASSERT_TRUE(target);
     EXPECT_EQ(target->host_, reg_name);
+    // A reg-name may contain sub-delimiters, but simple template expansion escapes them.
+    constexpr auto encoded = "/.well-known/masque/udp/a%2Bb%3Bc.test/53/"sv;
+    const auto expanded_name = format_http_connect_udp_path({.host_ = "a+b;c.test", .port_ = 53});
+    ASSERT_TRUE(expanded_name);
+    EXPECT_EQ(*expanded_name, encoded);
+    const auto parsed_name = parse_http_connect_udp_path(encoded);
+    ASSERT_TRUE(parsed_name);
+    EXPECT_EQ(parsed_name->host_, "a+b;c.test");
+    EXPECT_EQ(parse_http_connect_udp_path("/.well-known/masque/udp/a+b%3Bc.test/53/"), tl::unexpected(http_connect_udp_error::invalid_target));
+    EXPECT_EQ(parse_http_connect_udp_path("/.well-known/masque/udp/a%2Bb;c.test/53/"), tl::unexpected(http_connect_udp_error::invalid_target));
     EXPECT_EQ(parse_http_connect_udp_path("/.well-known/masque/udp/bad%25xy.test/53/"), tl::unexpected(http_connect_udp_error::invalid_target));
     EXPECT_EQ(parse_http_connect_udp_path("/.well-known/masque/udp/fe80%3A%3A1%2525eth0/53/"), tl::unexpected(http_connect_udp_error::invalid_target));
     const auto dec = parse_http_connect_udp_path("/.well-known/masque/udp/2001%3Adb8%3A%3A42/%344%33/"), maxp = parse_http_connect_udp_path("/.well-known/masque/udp/example.test/%306%35%35%33%35/");

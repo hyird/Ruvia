@@ -504,8 +504,8 @@ std::optional<http_url_view> parse_http_url(borrowed_text input, http_url_parse_
         return std::nullopt;
     }
     const auto scheme = value.substr(0, scheme_end);
-    const bool is_http_scheme = http_ascii_equals_ignore_case(scheme, "http") || http_ascii_equals_ignore_case(scheme, "https");
-    if (!is_http_scheme && !http_ascii_equals_ignore_case(scheme, "ws") && !http_ascii_equals_ignore_case(scheme, "wss")) {
+    const bool is_http_scheme = detail::is_http_request_scheme(scheme);
+    if (!is_http_scheme && !detail::is_websocket_uri_scheme(scheme)) {
         return std::nullopt;
     }
     const auto rest = value.substr(scheme_end + 1);

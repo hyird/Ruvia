@@ -112,8 +112,10 @@ public:
 #endif
 
 private:
+    [[nodiscard]] client_tcp_endpoint endpoint(http_client_pool& pool, std::uint16_t dial_port, client_alpn alpn) noexcept;
     std::string dial_host_;
     std::string server_name_;
+    const client_request_execution* dialing_{};
 
 public:
     client_tcp_transport transport_;

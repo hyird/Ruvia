@@ -113,7 +113,7 @@ inline constexpr std::array<bool, 256> http_field_value_char_table = [] {
 // Validates a single outbound response field: name/normalized-value syntax and
 // response-sender semantics for known fields (Content-Type, Content-Encoding,
 // Content-Language, Trailer, ETag, Allow, Accept-Ranges, Vary, Accept,
-// Accept-Encoding, Date, Last-Modified, Expires, Age, Retry-After, Server,
+// Accept-Encoding, Date, Last-Modified, Expires, Age, Cache-Control, Retry-After, Server,
 // Location, Content-Location and Capsule-Protocol), without allocating.
 // Rejects Forwarded in responses (RFC 7239 §4).
 // Does not apply request value grammar, request-managed

@@ -371,6 +371,7 @@ task<tl::expected<void, http_client_failure>> http_client_request::proxy_owned(h
     }
 
     auto& input = downstream.stream_.body().stream();
+    request.append_header("Via", detail::http_gateway_via(downstream.stream_.request().protocol_version()));
     request.client_.options_ = options;
     auto exchange = co_await upload_owned(std::move(request), config);
     if (!exchange) {

@@ -401,6 +401,40 @@ TEST(Ruvia, request_lifecycle_parsing_and_recipient_field_rules) {
     EXPECT_TRUE(coding.invalid() == nullptr && coding.unsupported() == nullptr && coding.codings().size() == 1U && coding.codings().front() == http_content_coding::gzip);
 }
 
+TEST(Ruvia, websocket_extended_connect_uses_http_schemes_in_semantic_requests) {
+    for (const auto version : {http_protocol_version::http2, http_protocol_version::http3}) {
+        http_request_options options{.method_ = "CONNECT", .target_ = "/chat", .protocol_version_ = version, .scheme_ = "HTTPS", .authority_ = "example.test", .protocol_ = "WebSocket"};
+        const auto valid = make_http_request(options);
+        ASSERT_TRUE(valid);
+        EXPECT_EQ(valid->protocol(), "websocket");
+        for (const std::string_view scheme : {"ws", "WSS", "ftp"}) {
+            options.scheme_ = scheme;
+            const auto invalid = make_http_request(options);
+            EXPECT_TRUE(!invalid && invalid.error() == http_parse_error::invalid_request_target) << scheme;
+        }
+    }
+}
+
+TEST(Ruvia, request_authority_uses_scheme_defaults_only_for_http2_host_comparison) {
+    const std::array headers{http_header_view{"Host", "EXAMPLE.test"}};
+    for (const auto& [scheme, authority] : std::array<std::pair<std::string_view, std::string_view>, 3>{{{"wS", "example.test:80"}, {"WSS", "example.test:00443"}, {"ftp", "example.test:21"}}}) {
+        SCOPED_TRACE(scheme);
+        http_request_options options{.method_ = "GET", .target_ = "/", .protocol_version_ = http_protocol_version::http2, .scheme_ = scheme, .authority_ = authority, .headers_ = headers};
+        const auto request = make_http_request(options);
+        ASSERT_TRUE(request);
+        EXPECT_EQ(request->header("Host"), authority);
+        options.protocol_version_ = http_protocol_version::http3;
+        const auto mismatch = make_http_request(options);
+        EXPECT_TRUE(!mismatch && mismatch.error() == http_parse_error::invalid_host);
+    }
+    const auto userinfo = make_http_request({.method_ = "GET", .target_ = "/", .protocol_version_ = http_protocol_version::http2, .scheme_ = "Ws", .authority_ = "user@example.test"});
+    EXPECT_TRUE(!userinfo && userinfo.error() == http_parse_error::invalid_host);
+    for (const std::string_view scheme : {"wss", "ftp", "custom"}) {
+        const auto mismatch = make_http_request({.method_ = "GET", .target_ = "/", .protocol_version_ = http_protocol_version::http2, .scheme_ = scheme, .authority_ = "example.test:80", .headers_ = headers});
+        EXPECT_TRUE(!mismatch && mismatch.error() == http_parse_error::invalid_host) << scheme;
+    }
+}
+
 TEST(Ruvia, request_raw_query_borrows_the_undecoded_target_suffix) {
     for (const std::string_view target : {"/a%3Fb?x=a+b%26c%3Dd?&&x=%2B&", "https://example.test?x=a+b%26c%3Dd?&&x=%2B&"}) {
         const auto request = make_http_request("GET", target);
@@ -617,7 +651,7 @@ TEST(Ruvia, generated_origin_rejects_only_consecutive_duplicates) {
 }
 
 TEST(Ruvia, generated_uri_fields_distinguish_fragments_schemes_and_userinfo) {
-    for (const auto value : {"", "about:blank", "?p=1", "../a@b,c?q=a%23b", "//[::1]:8443", "HTTP://example.test/path@x", "mailto:user@example.test"}) {
+    for (const auto value : {"", "about:blank", "?p=1", "../a@b,c?q=a%23b", "//[::1]:8443", "HTTP://example.test/path@x", "mailto:user@example.test", "WS://example.test", "wss://[::1]:443/chat?room=%23a"}) {
         SCOPED_TRACE(value);
         EXPECT_TRUE(is_valid_http_request_application_field("Referer", value));
         EXPECT_TRUE(is_valid_http_request_application_field("Content-Location", value));
@@ -631,7 +665,7 @@ TEST(Ruvia, generated_uri_fields_distinguish_fragments_schemes_and_userinfo) {
         EXPECT_FALSE(is_valid_http_request_application_field("Content-Location", value));
         EXPECT_FALSE(is_valid_http_response_field("Content-Location", value));
     }
-    for (const auto value : {"http:user@host", "https:///a", "HTtp://user@host/", "//@host", "//user:pass@[::1]/", "https://[::1]x/", "1x:a", "/a b", "/x%2", "/bad#frag#more"}) {
+    for (const auto value : {"http:user@host", "https:///a", "HTtp://user@host/", "//@host", "//user:pass@[::1]/", "https://[::1]x/", "1x:a", "/a b", "/x%2", "/bad#frag#more", "ws:path", "wss:///chat", "ws://user@host/", "WsS://host/#", "ws://host/chat#part"}) {
         SCOPED_TRACE(value);
         EXPECT_FALSE(is_valid_http_request_application_field("rEfErEr", value));
         EXPECT_FALSE(is_valid_http_request_application_field("Content-Location", value));

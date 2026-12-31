@@ -54,7 +54,7 @@ public:
         const bool expect_continue = request.expectation_ == http_client_request_expectation::continue_;
         const auto length = plan.content_length();
         const auto pseudo_count = standard_connect ? 2U : 3U + static_cast<unsigned>(plan.authority_.has_value()) + static_cast<unsigned>(!plan.protocol_.empty());
-        fields_.reserve(pseudo_count + plan.offer_.size() + request.headers_.size() + static_cast<std::size_t>(expect_continue) + static_cast<std::size_t>(!length.empty()));
+        fields_.reserve(pseudo_count + plan.offer_.size() + request.headers_.size() + static_cast<std::size_t>(plan.emit_empty_host_) + static_cast<std::size_t>(expect_continue) + static_cast<std::size_t>(!length.empty()));
         add(":method", request.method_, no_copy_name_flag);
         if (!plan.protocol_.empty()) {
             add(":protocol", plan.protocol_, no_copy_name_flag);
@@ -67,6 +67,9 @@ public:
         }
         if (!standard_connect) {
             add(":path", request.target_, no_copy_name_flag);
+        }
+        if (plan.emit_empty_host_) {
+            add("host", {}, no_copy_name_flag);
         }
         std::size_t index = 0;
         for (const auto& field : plan.offer_) {

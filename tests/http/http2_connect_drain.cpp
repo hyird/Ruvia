@@ -725,6 +725,48 @@ TEST(Ruvia, http2_request_path_non_http_and_target_policy_rules) {
     EXPECT_THROW((void)ruvia::http2_connection::client({.settings_ = {.request_target_policy_ = static_cast<policy>(99)}}), std::invalid_argument);
 }
 
+TEST(Ruvia, http2_request_authority_respects_scheme_and_path_in_both_directions) {
+    http2_pair peers;
+    for (const std::string_view scheme : {"ws", "WsS"}) {
+        EXPECT_TRUE(rejected_with(peers.client_.submit_request_head({.scheme_ = scheme, .authority_ = "user@example.test"}), ruvia::http_submit_status::invalid_message));
+        EXPECT_TRUE(rejected_with(peers.client_.submit_request_head({.scheme_ = scheme}), ruvia::http_submit_status::invalid_message));
+    }
+    EXPECT_TRUE(rejected_with(peers.client_.submit_request_head({.scheme_ = "custom", .target_ = "//nested"}), ruvia::http_submit_status::invalid_message));
+    EXPECT_EQ(peers.send_request({.scheme_ = "custom", .authority_ = "user@example.test", .target_ = "//nested"}), 1U);
+    const auto head = take_request_head(peers.server_);
+    ASSERT_TRUE(head);
+    EXPECT_EQ(head->authority(), "user@example.test");
+
+    std::uint32_t id = 3;
+    for (const auto& block : {encode_headers({{":method", "GET"}, {":authority", "user@example.test"}, {":scheme", "WSS"}, {":path", "/"}}), encode_headers({{":method", "GET"}, {":scheme", "ws"}, {":path", "/"}, {"host", ""}}), encode_headers({{":method", "GET"}, {":scheme", "custom"}, {":path", "//nested"}})}) {
+        ASSERT_EQ(feed_wire(peers.server_, make_frame(ruvia::http2_frame_type::headers, flag_end_headers | flag_end_stream, id, block)), ruvia::http2_feed_status::accepted);
+        EXPECT_FALSE(take_request_head(peers.server_));
+        EXPECT_EQ(ruvia::test::drain_output(peers.server_), rst_stream_frame(id, ruvia::http2_error_code::protocol_error));
+        id += 2;
+    }
+    const auto host_only = encode_headers({{":method", "GET"}, {":scheme", "ws"}, {":path", "?q=1"}, {"host", "example.test"}});
+    ASSERT_EQ(feed_wire(peers.server_, make_frame(ruvia::http2_frame_type::headers, flag_end_headers | flag_end_stream, id, host_only)), ruvia::http2_feed_status::accepted);
+    const auto fallback = take_request_head(peers.server_);
+    ASSERT_TRUE(fallback);
+    EXPECT_EQ(fallback->authority(), "example.test");
+    EXPECT_EQ(fallback->path(), "?q=1");
+}
+
+TEST(Ruvia, http2_generated_request_without_authority_budgets_and_sends_empty_host) {
+    http2_pair peers;
+    const ruvia::http_request_head_view request{.method_ = "OPTIONS", .target_ = "*"};
+    constexpr std::uint32_t limit = 4U * 32U + std::string_view(":methodOPTIONS:schemehttps:path*host").size();
+    apply_peer_header_limit(peers.client_, limit - 1);
+    EXPECT_TRUE(rejected_with(peers.client_.submit_request_head(request), ruvia::http_submit_status::invalid_message));
+    apply_peer_header_limit(peers.client_, limit);
+    EXPECT_EQ(peers.send_request(request), 1U);
+    const auto head = take_request_head(peers.server_);
+    ASSERT_TRUE(head);
+    EXPECT_EQ(request_header(*head, "host"), "");
+    EXPECT_TRUE(head->authority().empty());
+    EXPECT_EQ(head->pseudo_header_order().size(), 3U);
+}
+
 TEST(Ruvia, http2_settings_validate_overwritten_values_before_acknowledging) {
     using id = ruvia::http2_setting_id;
     using error = ruvia::http2_error_code;

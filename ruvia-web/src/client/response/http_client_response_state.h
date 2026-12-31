@@ -553,6 +553,8 @@ private:
     std::variant<std::string, byte_storage> storage_;
 };
 
+[[nodiscard]] std::string_view http_gateway_via(http_protocol_version received) noexcept;
+
 struct http_client_forwarded_response final {
     context& context_;
     http_known_method request_method_;

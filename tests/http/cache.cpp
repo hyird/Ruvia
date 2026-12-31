@@ -18,8 +18,10 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_date.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_header_views.h"
+#include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
 
 namespace {
@@ -128,6 +130,28 @@ TEST(RuviaHttpPublicApi, cache_age_parsing_and_rfc9111_freshness_calculation) {
     ASSERT_EQ(std::pair(dated_lt, undated_lt), std::pair(std::uint64_t{30}, std::uint64_t{20}));
     EXPECT_TRUE(age_of({{"Expires", expires_str}, {"Date", kOriginDate}}, sent_exp, recv_exp, recv_exp + 19) < dated_lt && age_of({{"Expires", expires_str}, {"Date", kOriginDate}}, sent_exp, recv_exp, recv_exp + 20) == dated_lt && age_of({{"Expires", expires_str}, {"Date", kOriginDate}}, sent_exp, recv_exp, recv_exp + 21) > dated_lt);
     EXPECT_TRUE(age_of({{"Expires", expires_str}}, sent_exp, recv_exp, recv_exp + 16) < undated_lt && age_of({{"Expires", expires_str}}, sent_exp, recv_exp, recv_exp + 17) == undated_lt && age_of({{"Expires", expires_str}}, sent_exp, recv_exp, recv_exp + 18) > undated_lt);
+}
+
+TEST(RuviaHttpPublicApi, cache_control_generation_checks_directive_arguments_by_direction) {
+    for (const auto value : {"", "max-age=000, no-store", "max-age=18446744073709551616", R"(Ext="a,b\"c", flag, test=ok)", "stale-if-error=10"}) {
+        SCOPED_TRACE(value);
+        EXPECT_TRUE(ruvia::is_valid_http_request_application_field("Cache-Control", value));
+        EXPECT_TRUE(ruvia::is_valid_http_response_field("cache-control", value));
+    }
+    for (const auto value : {"MAX-AGE", "max-age=", "max-age=-1", R"(max-age="60")", "no-store=yes", "no-transform=1", "stale-if-error=bad", "a,,b", ",a", "a,", "x =a", "x= a", "x=a=b", "x=\"open", "bad name"}) {
+        SCOPED_TRACE(value);
+        EXPECT_FALSE(ruvia::is_valid_http_request_application_field("cache-control", value));
+        EXPECT_FALSE(ruvia::is_valid_http_response_field("CACHE-CONTROL", value));
+    }
+
+    EXPECT_TRUE(ruvia::is_valid_http_request_application_field("Cache-Control", "max-stale, min-fresh=01, only-if-cached"));
+    for (const auto value : {"no-cache=ETag", "only-if-cached=0", "min-fresh", R"(max-stale="1")", "max-stale="}) {
+        EXPECT_FALSE(ruvia::is_valid_http_request_application_field("Cache-Control", value)) << value;
+    }
+    EXPECT_TRUE(ruvia::is_valid_http_response_field("Cache-Control", R"(s-maxage=60, private="Set-Cookie\, X-\Key", no-cache=ETag)"));
+    for (const auto value : {"s-maxage=1.5", R"(S-MAXAGE="3")", "public=1", "immutable=true", "must-understand=yes", "stale-while-revalidate", R"(private="X, ,Y")", R"(no-cache="Bad Name")", R"(private="X,")"}) {
+        EXPECT_FALSE(ruvia::is_valid_http_response_field("Cache-Control", value)) << value;
+    }
 }
 
 TEST(Ruvia, parse_cache_control_directives_quotes_whitespace_and_duplicates) {

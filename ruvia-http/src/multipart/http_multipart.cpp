@@ -387,7 +387,7 @@ multipart_parser::step_result_type multipart_parser::consume_headers() {
             }
             folded_type = field->folded();
             content_type = field->text(current_headers_);
-            const auto limit = detail::parse_mime_media_type(*content_type);
+            const auto limit = detail::parse_mime_media_type(*content_type, boundary_);
             if (!limit) {
                 return multipart_parse_error::invalid_part_headers;
             }

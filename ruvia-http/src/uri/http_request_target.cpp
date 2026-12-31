@@ -19,7 +19,7 @@ namespace {
 
 [[nodiscard]] bool parse_absolute_target(http_known_method method, std::string_view target, http_request_target_view& output, http_request_target_policy policy) noexcept {
     const auto url = parse_http_url(target, http_url_parse_options{.request_target_policy_ = policy});
-    if (!url || url->fragment() || (!http_ascii_equals_ignore_case(url->scheme(), "http") && !http_ascii_equals_ignore_case(url->scheme(), "https"))) {
+    if (!url || url->fragment() || !is_http_request_scheme(url->scheme())) {
         return false;
     }
     // RFC 9112 section 3.2.4 preserves server-wide OPTIONS semantics only

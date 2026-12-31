@@ -2338,7 +2338,7 @@ ruvia::task<void> bundle(ruvia::stream_context& stream, ruvia::shared_bytes titl
 | `bool early_data() const noexcept` | 请求是否携带 0-RTT 早期数据 |
 | `void abort() const noexcept` | 立即关闭整个底层传输（含 HTTP/2、HTTP/3 全部流） |
 | `task<void> inform(const http_interim_response_head& response, operation_options operation = {}) const` | 仅 `http_context_transport`：发送 1xx 临时响应头（如 `103 Early Hints`）；传输写失败抛 `std::system_error`（不经 `on_error`），HTTP/2、HTTP/3 的单流复位不结束连接 |
-| `bool push(http_request_head_view request) const` | 仅 `http_context_transport`：在本 HTTP/2 连接排入推送承诺；对端禁用推送或本端无可用流槽时返回 `false`，请求非法或超过当前出站字段上限抛 `std::invalid_argument`。首次响应头（含 1xx）未取得对端并发额度时仅取消该推送流，不影响父请求，`inform()` 报告 `connection_reset`（见[推送提交规则](ruvia-http.md#api-http2-connection-h)） |
+| `bool push(http_request_head_view request) const` | 仅 `http_context_transport`：在本 HTTP/2 连接排入推送承诺；对端禁用推送或本端无可用流槽时返回 `false`。请求非法、指示 `Cache-Control: no-store` 或超过当前出站字段上限时抛 `std::invalid_argument`。首次响应头（含 1xx）未取得对端并发额度时仅取消该推送流，不影响父请求，`inform()` 报告 `connection_reset`（见[推送提交规则](ruvia-http.md#api-http2-connection-h)） |
 | `bool advertise_origins(argument_list<std::string_view> origins) const` | 仅 `http_context_transport`：发送 HTTP/2 / HTTP/3 ORIGIN 帧（需 TLS） |
 | `bool advertise_alternative_service(std::string_view value) const` | 仅 `http_context_transport`：发送 HTTP/2 ALTSVC 帧 |
 
@@ -4187,6 +4187,7 @@ co_return ruvia::response::text(std::move(*body).take_text());
 - **全文转发**：`response.pipe_to(c)` 与 `response.pipe_to(request_stream)` 共用提交、正文消费与结束主链；转发状态、端到端字段、未读正文与 Trailer，移除逐跳与 `Connection` 命名字段。不转发仅限请求的 `Forwarded`（RFC 7239 §4），`Trailer` 声明只保留可转发的字段名。
 - **上游字段**：转发 `Allow`、`Vary`、`Accept-Ranges`、`Content-Encoding` 及认证质询时，校验忽略列表空成员，不放宽非空成员语法。`Allow` 和 `WWW-Authenticate` 保留原字段值；质询参数 `=` 两侧的空白只在解析时忽略。本地生成字段仍用严格语法，合并 `Vary` 时去除空成员（RFC 9110 §§5.6.1、5.6.3、10.2.1、11.6.1）。
 - **双向代理**：`co_await c.http_client().post("/upload").proxy_to(c)` 在同一 Worker 上并发上传下游剩余正文、按全文转发规则回送上游最终响应。不自动复制请求头和请求 Trailer；方法、目标、允许转发的字段由构建器指定，不可同时设置缓冲正文。共享调用方、请求宿主和下游的取消信号与最早期限。上游响应提前结束会停止剩余上传，返回前回收子任务并释放读取通道。提交前失败可另选响应，提交后失败中断下游，不追加错误页。见 [网关示例](../examples/http_client.cpp)。
+- **网关标识**：`proxy_to()` 在构建器已有的 `Via` 之后追加本跳，全文 `response.pipe_to()` 在可转发的上游 `Via` 之后追加本跳。使用接收消息时的 HTTP 版本和化名 `ruvia`，例如把 HTTP/2 响应转给 HTTP/1.1 客户端时追加 `Via: 2.0 ruvia`。普通 `send()`、`upload()` 和仅复制正文的 `body().pipe_to()` 不生成该字段（[RFC 9110 §7.6.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.3)）。
 - **透明中继**：上游有 `Cache-Control: no-transform` 时，完整 `pipe_to()` 不得把自动解码后的正文或读走部分字节后的剩余正文作为原响应转发（[RFC 9110 §7.7](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.7)）。即使已取出响应头，也会在提交下游前抛 `std::logic_error`。要原样转发，请设置上游请求 `decode_content_ = false` 并保留完整正文；普通客户端读取仍按配置解码。
 - **转发校验元数据**：`pipe_to()` 按实际发出的内容与选定表示处理头、尾字段和 `Trailer` 声明。解码时丢弃原摘要并弱化强 `ETag`；调用方已消费部分或全部正文时丢弃原正文和表示的摘要及 `ETag`。把上游正文响应转发给 HEAD 时仅移除不再适用的正文摘要；把上游 HEAD 转发成空正文时，不把原表示的摘要或 `ETag` 用于空正文（RFC 9110 §8.8.3.3、RFC 9530 §§2–3）。
 - **转发准入**：元数据在冷任务启动后、目标输出通道内从本响应当前的 `headers()` 准备，不留存冷任务构造时的响应头引用；目标已提交时抛 `std::logic_error`。
@@ -4317,6 +4318,8 @@ co_return ruvia::response::text(std::move(*body).take_text());
 #### 11.3.7 `class http_client_websocket_request final`
 
 `connect()` 返回冷任务前拥有全部输入并消费构建器；应用首部始终是普通应用字段，不得覆盖 WebSocket 握手保留字段。
+
+同一客户端拥有者在同一 Worker 上的所有 alias 共用握手限制：同一 IP 和端口一次只允许一个 WebSocket 处于建连与握手阶段（[RFC 6455 §4.1 勘误 3473](https://www.rfc-editor.org/errata/eid3473)）。新连接按实际拨号候选地址协调，复用连接按对端地址协调；IPv4 映射地址视为对应 IPv4 地址。等待计入握手期限，可被取消。握手成功或失败后释放名额，不等已建立的会话关闭；普通 HTTP 请求不受此限制。
 
 | 声明 | 说明 |
 | --- | --- |

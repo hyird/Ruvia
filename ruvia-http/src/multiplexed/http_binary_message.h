@@ -45,33 +45,21 @@
 // and content accounting. Only the submitters need native field descriptors.
 namespace ruvia::detail {
 
-[[nodiscard]] inline bool is_http_request_scheme(std::string_view scheme) noexcept {
-    return http_ascii_equals_ignore_case(scheme, "http") || http_ascii_equals_ignore_case(scheme, "https");
-}
-
-// http(s) target URIs carry a mandatory, non-empty authority with Host
-// syntax; other schemes may carry any RFC 3986 authority.
 [[nodiscard]] inline bool is_valid_binary_request_authority(std::string_view scheme, std::string_view authority) noexcept {
-    if (is_http_request_scheme(scheme)) {
+    if (requires_host_authority(scheme)) {
         return !authority.empty() && is_valid_host_header(authority);
     }
     return is_valid_uri_authority(authority);
 }
 
 // RFC 9114 §4.3.1 requires an authority or Host even for OPTIONS *.
+// Without an authority, a URI path cannot start with "//" (RFC 3986 §3.3).
 [[nodiscard]] inline bool binary_request_has_required_authority(http_protocol_version version, std::string_view scheme, std::string_view path, bool has_authority_or_host) noexcept {
-    return has_authority_or_host || (version == http_protocol_version::http2 && path == "*") || !is_http_request_scheme(scheme);
+    return has_authority_or_host || (version == http_protocol_version::http2 && path == "*") || (!requires_host_authority(scheme) && !path.starts_with("//"));
 }
 
-// HTTP(S) already uses Host syntax; other schemes can contain URI userinfo.
 [[nodiscard]] inline bool binary_authority_can_supply_host(std::string_view scheme, std::string_view authority) noexcept {
-    return is_http_request_scheme(scheme) || is_valid_host_header(authority);
-}
-
-// RFC 8441 §4 / RFC 9220 §3: websocket extended CONNECT requires an HTTP(S) URI
-// scheme; other extended protocols retain the full RFC 3986 space.
-[[nodiscard]] inline bool is_valid_extended_connect_scheme(std::string_view protocol, std::string_view scheme) noexcept {
-    return http_canonical_extended_connect_protocol(protocol) != "websocket" || is_http_request_scheme(scheme);
+    return requires_host_authority(scheme) || is_valid_host_header(authority);
 }
 
 // RFC 9113 §6.5.2 / RFC 9114 §4.2.2: decoded fields, including
@@ -203,6 +191,7 @@ struct binary_request_plan final {
     binary_connect_protocol connect_protocol_{binary_connect_protocol::none};
     std::optional<std::uint64_t> declared_length_;
     bool ends_with_head_{true};
+    bool emit_empty_host_{false};
     binary_field_names names_;
 
 private:
@@ -269,10 +258,6 @@ struct http_stream_request_head_access final {
         event.snapshot_.priority_update_ = fields;
     }
 
-    [[nodiscard]] static std::string_view raw_authority(const http_stream_request_head_event& event) noexcept {
-        return event.has_authority_ ? std::string_view(event.authority_) : std::string_view{};
-    }
-
     [[nodiscard]] static http_stream_request_head_event build_outbound_push(http_stream_id stream_id, const binary_request_plan& plan);
 };
 
@@ -289,6 +274,7 @@ public:
 
     [[nodiscard]] bool accept_header(std::string_view name, std::string_view value, http_request_target_policy target_policy);
     [[nodiscard]] bool finalize(completion_options options);
+    [[nodiscard]] bool finalize_push();
 
     [[nodiscard]] http_known_method known_method() const noexcept {
         return event_.known_method_;

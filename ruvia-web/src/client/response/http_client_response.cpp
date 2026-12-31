@@ -583,6 +583,11 @@ void publish_http_client_final_head(http_client_response_state& state_value, cli
         configure_http_client_response_decoding(state_value, body_plan);
     }
     state_value.flags_.head_ready_ = true;
+    // The driver can outlive the opening handshake by the whole tunnel
+    // lifetime. A validated final head ends CONNECTING, not tunnel EOF.
+    if (request && request->websocket()) {
+        state_value.pool_->release_websocket_opening(request->websocket()->opening_);
+    }
     if (request && request->has_body() && (state_value.attempt().body_write_complete_ || request->body().empty())) {
         request->discard_body();
     }

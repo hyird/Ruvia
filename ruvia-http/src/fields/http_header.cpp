@@ -62,7 +62,7 @@ constexpr auto http_field_definitions = std::to_array<http_field_classification>
     {"max-forwards", http_field_kind::max_forwards, 0},
     {"accept-ranges", http_field_kind::other, response_header_accept_ranges},
     {"authorization", http_field_kind::authorization, 0},
-    {"cache-control", http_field_kind::other, response_header_cache_control},
+    {"cache-control", http_field_kind::cache_control, response_header_cache_control},
     {"content-range", http_field_kind::content_range, response_header_content_range},
     {"if-none-match", http_field_kind::if_none_match, 0},
     {"last-modified", http_field_kind::other, response_header_last_modified},

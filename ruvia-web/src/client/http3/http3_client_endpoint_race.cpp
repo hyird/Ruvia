@@ -16,6 +16,7 @@
 #include <asio/ip/udp.hpp>
 
 #include "client/exchange/http_client_deadlines.h"
+#include "client/exchange/http_client_execution.h"
 #include "client/pool/http_client_idle_lru.h"
 #include "client/pool/http_client_pool.h"
 #include "client/response/http_client_response_state.h"
@@ -195,8 +196,8 @@ task<std::unique_ptr<http3_client_connection::session>> http3_client_connection:
     co_return std::move(active_session);
 }
 
-task<void> http3_client_connection::address_race::resolve_and_run(std::string_view host, std::uint16_t port, std::unique_ptr<session>& retained, const operation_deadline& bound, stop_token stop, http_client_response_state& response) {
-    auto resolved = co_await pool_.resolve_addresses(host, port_number(port), resolver_, bound);
+task<void> http3_client_connection::address_race::resolve_and_run(std::string_view host, std::uint16_t port, std::unique_ptr<session>& retained, const operation_deadline& bound, client_request_execution& execution) {
+    auto resolved = co_await pool_.resolve_addresses(host, port_number(port), resolver_, bound, execution);
     if (reason_) {
         throw http_client_error(*reason_, "HTTP/3 resolution stopped");
     }
@@ -218,7 +219,7 @@ task<void> http3_client_connection::address_race::resolve_and_run(std::string_vi
     } else {
         sequence.emplace(resolved.addresses_);
     }
-    adapter race_adapter{*this, *sequence, retained, host, bound, stop, response};
+    adapter race_adapter{*this, *sequence, retained, host, bound, execution.stop_, execution.response_};
     auto race_state = scheduler_.state();
     co_await race_state.run(race_adapter);
 }
@@ -267,7 +268,10 @@ void http3_client_connection::address_race::finalize_selection(http3_client_conn
     }
 }
 
-task<void> http3_client_connection::select_endpoint(bool allow_early, client_exchange_deadline_tracker& deadlines, stop_token stop, http_client_response_state& response) {
+task<void> http3_client_connection::select_endpoint(bool allow_early, client_request_execution& execution) {
+    auto& deadlines = execution.deadlines_;
+    const auto& stop = execution.stop_;
+    auto& response = execution.response_;
     auto& race = *race_;
     const std::string_view host = route_.host_;
     const auto port = route_.port_;
@@ -333,7 +337,7 @@ task<void> http3_client_connection::select_endpoint(bool allow_early, client_exc
         selection_started = std::chrono::steady_clock::now();
         const auto& bound = deadlines.begin_connect();
         arm_timeout(bound);
-        co_await race.resolve_and_run(host, port, retained, bound, stop, response);
+        co_await race.resolve_and_run(host, port, retained, bound, execution);
     } catch (...) {
         failure = std::current_exception();
         race.scheduler_.winner().reset();

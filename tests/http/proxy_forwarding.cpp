@@ -131,6 +131,7 @@ TEST(RuviaHttpPublicApi, proxy_rebuild_omits_prohibited_connection_options_but_s
     EXPECT_EQ(received.rebuild_connection_field(), "x-hop");
     EXPECT_EQ(received.rebuild_connection_field({.upgrade_ = http_upgrade_field_policy::retain}), "Upgrade, x-hop");
     EXPECT_TRUE(parse_http_connection_nominated_fields("Cache-Control, Content-Type").rebuild_connection_field().empty());
+    EXPECT_EQ(parse_http_connection_nominated_fields("via, content-digest, X-Hop, REPR-DIGEST, Want-Content-Digest, Want-Repr-Digest").rebuild_connection_field(), "x-hop");
 }
 
 TEST(RuviaHttpPublicApi, proxy_target_normalization_does_not_repair_invalid_absolute_form) {
@@ -255,6 +256,29 @@ TEST(RuviaHttpPublicApi, proxy_via_forwarding_and_list_field_combination) {
 }
 
 #if defined(RUVIA_ENABLE_HTTP2)
+TEST(RuviaHttpPublicApi, proxy_projects_empty_http2_paths_to_http1_request_targets) {
+    for (const auto& [method, path, expected] : std::array<std::tuple<std::string_view, std::string_view, std::string_view>, 4>{{{"GET", "", "/"}, {"OPTIONS", "", "*"}, {"OPTIONS", "?", "/?"}, {"GET", "?next=/a?b=%2F", "/?next=/a?b=%2F"}}}) {
+        SCOPED_TRACE(method);
+        SCOPED_TRACE(path);
+        test::output_relay relay;
+        auto upstream = http2_connection::client({}), proxy = http2_connection::server({});
+        relay.transfer(upstream, proxy);
+        relay.transfer(proxy, upstream);
+        relay.transfer(upstream, proxy);
+        ASSERT_TRUE(upstream.submit_request_head({.method_ = method, .scheme_ = "custom", .authority_ = "example.test", .target_ = path}).has_value());
+        relay.transfer(upstream, proxy);
+        const auto event = proxy.next_event();
+        ASSERT_TRUE(event && event->request_head());
+        const auto request = event->request_head()->build_request();
+        std::string storage;
+        const auto target = normalize_http_proxy_request_target(request, storage);
+        std::array<char, 1024> buffer{};
+        http1_server_request_parser origin;
+        forward_h1(http_origin_view("http://example.test"), {.method_ = method, .target_ = target}, buffer, origin);
+        EXPECT_EQ(origin.request().target(), expected);
+    }
+}
+
 TEST(RuviaHttpPublicApi, proxy_records_received_http2_in_via_on_an_http1_forward) {
     constexpr std::array upstream_fields{http_header_view{"via", "1.0 legacy, 1.1 edge"}, http_header_view{"via", "1.1 regional:8080"}};
     test::output_relay relay;

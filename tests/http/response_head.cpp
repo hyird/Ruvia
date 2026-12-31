@@ -700,8 +700,8 @@ TEST(Ruvia, content_language_keeps_empty_lists_separate_from_language_tags) {
     EXPECT_EQ(response.header("Content-Language"), "en_US");
 }
 
-TEST(Ruvia, response_negotiation_lists_distinguish_empty_from_repeated) {
-    for (const auto& [name, value] : {std::pair{"Accept", "application/json"}, {"Accept-Encoding", "identity"}}) {
+TEST(Ruvia, response_generated_lists_distinguish_empty_from_repeated) {
+    for (const auto& [name, value] : {std::pair{"Accept", "application/json"}, {"Accept-Encoding", "identity"}, {"Cache-Control", "no-store"}}) {
         http_response response;
         response.status(http_status::unsupported_media_type);
         response.header(name, "");
@@ -743,6 +743,20 @@ TEST(Ruvia, response_cache_refresh_preserves_received_metadata_until_replaced) {
     EXPECT_NE(emit_buffered(copy).find("Accept: text/html\r\n"), std::string::npos);
     copy.header("Expires", "1");
     EXPECT_THROW((void)emit_buffered(copy), std::invalid_argument);
+}
+
+TEST(Ruvia, response_cache_control_refresh_retains_received_syntax_until_regenerated) {
+    http_response cached;
+    const std::array received{http_header_view{"Cache-Control", R"(max-age="60")"}, http_header_view{"Cache-Control", "private"}};
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, received));
+    EXPECT_EQ(ruvia::parse_cache_control(cached).max_age(), 60U);
+    EXPECT_NE(emit_buffered(cached).find("Cache-Control: max-age=\"60\"\r\nCache-Control: private\r\n"), std::string::npos);
+
+    cached.header("Cache-Control", received.front().value());
+    EXPECT_EQ(ruvia::commit_http1_final_response(cached, conn_plan(http_protocol_version::http11)), tl::unexpected(http_response_head_error::invalid_message));
+    EXPECT_TRUE(interim_rejects_untouched(std::span(received).first(1), '#'));
+    cached.header("Cache-Control", "max-age=60");
+    EXPECT_NE(emit_buffered(cached).find("Cache-Control: max-age=60\r\n"), std::string::npos);
 }
 
 TEST(Ruvia, response_cache_refresh_checks_received_lists_as_a_field_section) {

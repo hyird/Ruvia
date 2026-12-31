@@ -224,23 +224,24 @@ using detail::parse_ipv4_address;
     return parse_integer<std::uint16_t>(value);
 }
 
-[[nodiscard]] std::optional<std::uint16_t> serialized_origin_default_port(std::string_view scheme) noexcept {
-    return detail::http_serialized_origin_default_port(scheme);
+// Unlike serialized origins, request schemes can have mixed case (RFC 3986 §3.1).
+[[nodiscard]] std::optional<std::uint16_t> known_scheme_default_port(std::string_view scheme) noexcept {
+    if (http_ascii_equals_ignore_case(scheme, "http") || http_ascii_equals_ignore_case(scheme, "ws")) {
+        return 80;
+    }
+    if (http_ascii_equals_ignore_case(scheme, "https") || http_ascii_equals_ignore_case(scheme, "wss")) {
+        return 443;
+    }
+    if (http_ascii_equals_ignore_case(scheme, "ftp")) {
+        return 21;
+    }
+    return std::nullopt;
 }
 
 }  // namespace
 
 std::optional<std::uint16_t> detail::http_serialized_origin_default_port(std::string_view scheme) noexcept {
-    if (scheme == "ftp") {
-        return 21;
-    }
-    if (scheme == "http" || scheme == "ws") {
-        return 80;
-    }
-    if (scheme == "https" || scheme == "wss") {
-        return 443;
-    }
-    return std::nullopt;
+    return known_scheme_default_port(scheme);
 }
 
 std::optional<detail::http_serialized_origin> detail::parse_http_serialized_origin(std::string_view value) noexcept {
@@ -288,7 +289,7 @@ std::optional<detail::http_serialized_origin> detail::parse_http_serialized_orig
     std::optional<std::uint16_t> port_value;
     if (has_port) {
         port_value = parse_serialized_origin_port(port);
-        if (!port_value || port_value == serialized_origin_default_port(scheme)) {
+        if (!port_value || port_value == known_scheme_default_port(scheme)) {
             return std::nullopt;
         }
     }
@@ -438,8 +439,9 @@ bool valid_binary_host(http_protocol_version version, std::string_view scheme, s
     if (version == http_protocol_version::http3) {
         return false;
     }
-    const auto default_port = http_uri_scheme_default_port(scheme);
-    return http_authorities_equal(*authority, host, default_port == 0 ? std::nullopt : std::optional<port_number>(default_port));
+    // HTTP/2 intermediaries also normalize the default port of non-HTTP
+    // schemes they recognize (RFC 9113 §8.3.1, RFC 3986 §6.2.3).
+    return http_authorities_equal(*authority, host, known_scheme_default_port(scheme));
 }
 
 }  // namespace detail

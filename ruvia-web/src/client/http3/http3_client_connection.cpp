@@ -15,6 +15,7 @@
 #include <system_error>
 #include <utility>
 
+#include <asio/ip/tcp.hpp>
 #include <asio/ip/udp.hpp>
 
 #include "client/exchange/http_client_deadlines.h"
@@ -27,6 +28,7 @@
 #include "client/response/http_client_response_state.h"
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/dns_resolver.h"
 #include "ruvia/http3_connection.h"
 #include "ruvia/http3_quic_connection.h"
 #include "ruvia/http_client_types.h"
@@ -263,7 +265,7 @@ task<client_attempt_result> http3_client_connection::execute(client_request_exec
     const bool may_send_early = execution.may_send_early();
     const bool fallback = execution.alternative() != nullptr;
     try {
-        co_await select_endpoint(may_send_early, execution.deadlines_, stop, response);
+        co_await select_endpoint(may_send_early, execution);
     } catch (...) {
         if (can_fallback_from_http3(std::current_exception(), fallback, stop, response, execution.deadlines_, race_->retired_)) {
             co_return client_attempt_status::alternative_failed;
@@ -271,6 +273,17 @@ task<client_attempt_result> http3_client_connection::execute(client_request_exec
         throw;
     }
 
+    // A reused session skipped DNS. Do not hold the selection lease while
+    // waiting, or stall unrelated HTTP streams on the same QUIC connection.
+    if (auto* websocket = request.websocket(); websocket && !websocket->opening_.queued_) {
+        const auto id = connection_id();
+        const auto& remote = session_->remote_;
+        const dns_resolve_result peer{.literal_ = asio::ip::tcp::endpoint(remote.address(), remote.port())};
+        co_await pool_.acquire_websocket_opening(websocket->opening_, peer, execution);
+        if (!session_ || !session_->usable() || connection_id() != id) {
+            co_return client_attempt_status::unprocessed;
+        }
+    }
     auto& self = *session_;
     http3_client_stream item(self, response, execution.deadlines_);
     http_client_response_cancellation cancellation(self.pool_, response, &item, +[](void* target) noexcept {

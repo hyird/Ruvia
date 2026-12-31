@@ -437,6 +437,20 @@ TEST(Ruvia, http3_http_targets_require_authority_or_nonempty_host_even_for_aster
     EXPECT_EQ(regular->authority(), "example.test");
 }
 
+TEST(Ruvia, http3_mandatory_websocket_uri_authority_is_not_generic_userinfo) {
+    http3_peers peers;
+    for (const std::string_view scheme : {"ws", "WsS"}) {
+        EXPECT_EQ(peers.client_.submit_request_head(0, {.scheme_ = scheme}), ruvia::http_submit_status::invalid_message);
+        EXPECT_EQ(peers.client_.submit_request_head(0, {.scheme_ = scheme, .authority_ = "user@example.test"}), ruvia::http_submit_status::invalid_message);
+    }
+    EXPECT_EQ(peers.client_.submit_request_head(0, {.scheme_ = "custom", .target_ = "//nested"}), ruvia::http_submit_status::invalid_message);
+    constexpr std::array host{ruvia::http_header_view{"host", "example.test"}};
+    const auto head = peers.deliver_request_head(0, {.scheme_ = "wss", .target_ = "//nested", .headers_ = host});
+    ASSERT_TRUE(head);
+    EXPECT_EQ(head->authority(), "example.test");
+    EXPECT_EQ(head->path(), "//nested");
+}
+
 TEST(Ruvia, http3_regular_request_submission_rejects_invalid_heads_without_consuming_stream_ids) {
     http3_peers peers;
     constexpr std::array forbidden{ruvia::http_header_view{"Connection", "close"}};
