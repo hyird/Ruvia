@@ -720,7 +720,7 @@ TEST(Ruvia, worker_pool_dispatch_affinity_and_external_attachment) {
         reg.reset();
         EXPECT_TRUE(stop_ran && !escaped.valid());
     }
-    {
+    for (const bool stop_first : {false, true}) {
         auto io = std::make_unique<asio::io_context>();
         {
             asio::steady_timer pre(*io);
@@ -731,9 +731,15 @@ TEST(Ruvia, worker_pool_dispatch_affinity_and_external_attachment) {
         const std::weak_ptr weak = marker;
         std::optional<ruvia::worker_timer_status> timer_outcome;
         ruvia::worker_timer_registration timer;
+        auto stop = loop.on_stop([]() -> ruvia::task<void> {
+            ADD_FAILURE() << "unstarted cleanup must not run during context destruction";
+            co_return;
+        });
         asio::post(*io, [&] {
-            EXPECT_TRUE(timer.schedule(loop.worker(), std::chrono::steady_clock::now() + std::chrono::hours(1), [&](ruvia::worker_timer_status s) noexcept {
+            EXPECT_TRUE(timer.schedule(loop.worker(), std::chrono::steady_clock::now() + std::chrono::hours(1), [&timer_outcome, &att](ruvia::worker_timer_status s) noexcept {
                 timer_outcome = s;
+                EXPECT_FALSE(att.valid());
+                att.request_stop();
             }));
             ASSERT_TRUE(loop.worker().post([m = std::move(marker)] {}).accepted());
         });
@@ -741,9 +747,11 @@ TEST(Ruvia, worker_pool_dispatch_affinity_and_external_attachment) {
             const ruvia::event_loop_runner_guard runner(att);
             io->poll_one();
         }
-        att.request_stop();
+        if (stop_first) {
+            att.request_stop();
+        }
         io.reset();
-        EXPECT_TRUE(timer_outcome == ruvia::worker_timer_status::cancelled && weak.expired() && !att.valid());
+        EXPECT_TRUE(timer_outcome == ruvia::worker_timer_status::cancelled && weak.expired() && !att.valid() && !stop.registered());
         EXPECT_THROW((void)ruvia::asio_context(loop), std::logic_error);
         EXPECT_THROW((void)ruvia::asio_executor(loop), std::logic_error);
     }

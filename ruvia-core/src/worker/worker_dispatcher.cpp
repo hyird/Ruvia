@@ -3,6 +3,7 @@
 #include <coroutine>
 #include <cstddef>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <stdexcept>
@@ -11,6 +12,7 @@
 
 #include <asio/post.hpp>
 
+#include "event_loop/event_loop_state.h"
 #include "ruvia/detail/worker_capacity.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/function_ref.h"
@@ -58,6 +60,11 @@ void worker_dispatcher::post_drain_unlocked(bool track_defer, std::size_t rollba
         }
         if (stop_orphaned) {
             abandon_after_failure(batch_active);
+            // A foreign producer has no run_context() frame to propagate
+            // this terminal failure to the runtime and its group.
+            if (const auto loop = loop_.lock()) {
+                loop->route_failure(std::current_exception());
+            }
         }
         if (notify_pending) {
             pending_changed_.notify_all();
@@ -123,21 +130,23 @@ void worker_dispatcher::publish(std::size_t index) {
 void worker_dispatcher::release_abandoned_node(std::size_t index) noexcept {
     // The caller exclusively claimed this pending node. Move its payload out
     // before returning the slot; user destruction can reenter admission or
-    // reconcile higher-level work, and must run unlocked before idle callbacks.
+    // reconcile higher-level work, and must run unlocked before sealing.
     const join_dependency reservation(*this);
     auto abandoned = std::move(task_queue_.node_at(index).task_);
     // Retire user payload unlocked while pending_count_ still blocks
-    // wait_for_reservations() and idle callbacks.
+    // wait_for_reservations() and the idle transition.
     function_access::retire_task(abandoned);
-    waiter_node_type* callbacks = nullptr;
+    std::shared_ptr<event_loop_state> idle;
     std::vector<dispatcher_node> retired_nodes;
     bool all_pending_released = false;
     {
         const std::lock_guard lock(mutex_);
         all_pending_released = task_queue_.release_abandoned_node_locked(index, !attached_locked() && !accepting_locked(), retired_nodes);
-        callbacks = take_idle_callbacks_locked();
+        idle = take_idle_loop_locked();
     }
-    notify_waiters(callbacks);
+    if (idle) {
+        idle->seal_retirement();
+    }
     if (all_pending_released) {
         pending_changed_.notify_all();
     }
@@ -179,17 +188,18 @@ bool worker_dispatcher::defer_if_attached(move_only_function<void()>&& task_valu
         });
     };
     // Local controls take the direct path in defer_or_terminate().
-    const bool local = kind == defer_kind::completion && running_on_worker();
+    const bool counted = kind != defer_kind::control;
+    const bool local = counted && running_on_worker();
     // Off the worker, admission under the mutex orders this defer before
     // detach_context(), which waits for admitted defers before the context
     // may be destroyed. The task's move into the context runs unlocked, since
     // its move constructor may reenter this worker (see post()).
     {
         const std::lock_guard lock(mutex_);
-        if (!attached_locked()) {
+        if (!attached_locked() || (kind == defer_kind::admitted_control && !accepting_locked())) {
             return false;
         }
-        if (kind == defer_kind::completion) {
+        if (counted) {
             completions_.begin_callable_completion_locked();
         }
         if (!local) {
@@ -197,10 +207,13 @@ bool worker_dispatcher::defer_if_attached(move_only_function<void()>&& task_valu
         }
     }
     const join_dependency reservation(*this);
+    if (kind == defer_kind::admitted_control && !task_value) {
+        std::terminate();
+    }
     try {
         post_task();
     } catch (...) {
-        if (kind == defer_kind::completion) {
+        if (counted) {
             finish_callable_completion(false);
         }
         if (!local) {
@@ -224,7 +237,7 @@ void worker_dispatcher::finish_defer() noexcept {
 }
 
 void worker_dispatcher::finish_callable_completion(bool on_context) noexcept {
-    waiter_node_type* callbacks = nullptr;
+    std::shared_ptr<event_loop_state> idle;
     bool wake_runner = false;
     {
         const std::lock_guard lock(mutex_);
@@ -232,12 +245,14 @@ void worker_dispatcher::finish_callable_completion(bool on_context) noexcept {
             ++defer_count_;
             wake_runner = true;
         }
-        callbacks = take_idle_callbacks_locked();
+        idle = take_idle_loop_locked();
     }
     if (wake_runner) {
         post_completion_wakeup_unlocked(true);
     }
-    notify_waiters(callbacks);
+    if (idle) {
+        idle->seal_retirement();
+    }
     if (on_context && retirement_work_) {
         try_finish_retirement(retirement_check::after_completion);
     }
@@ -252,16 +267,18 @@ void worker_dispatcher::drain() {
     bounded_task_queue::node_chain batch;
     std::size_t batch_count = 0;
     bool abandon = false;
-    waiter_node_type* callbacks = nullptr;
+    std::shared_ptr<event_loop_state> idle;
     {
         const std::lock_guard lock(mutex_);
         task_queue_.take_drain_batch_locked(max_drain_batch, batch, batch_count, abandon);
         if (batch_count == 0) {
-            callbacks = take_idle_callbacks_locked();
+            idle = take_idle_loop_locked();
         }
     }
     if (batch_count == 0) {
-        notify_waiters(callbacks);
+        if (idle) {
+            idle->seal_retirement();
+        }
         if (abandon) {
             abandon_queued();
         }
@@ -308,12 +325,14 @@ void worker_dispatcher::drain() {
         if (post_next_drain) {
             track_defer = track_defer_for_wakeup_locked();
         }
-        callbacks = take_idle_callbacks_locked();
+        idle = take_idle_loop_locked();
     }
     if (post_next_drain) {
         post_drain_unlocked(track_defer);
     }
-    notify_waiters(callbacks);
+    if (idle) {
+        idle->seal_retirement();
+    }
     if (abandon) {
         abandon_queued();
         const std::lock_guard lock(mutex_);
@@ -452,7 +471,7 @@ void worker_dispatcher::drain_completions() {
 
     bool post_next = false;
     bool track_defer = false;
-    waiter_node_type* callbacks = nullptr;
+    std::shared_ptr<event_loop_state> idle;
     std::vector<std::coroutine_handle<>> retired_resumes;
     {
         const std::lock_guard lock(mutex_);
@@ -460,13 +479,15 @@ void worker_dispatcher::drain_completions() {
         if (post_next) {
             track_defer = track_defer_for_wakeup_locked();
         } else {
-            callbacks = take_idle_callbacks_locked();
+            idle = take_idle_loop_locked();
         }
     }
     if (post_next) {
         post_completion_wakeup_unlocked(track_defer);
     }
-    notify_waiters(callbacks);
+    if (idle) {
+        idle->seal_retirement();
+    }
     const bool rethrow = failure && !fail_work_item(failure, begin_stopping(true));
     if (retirement_work_) {
         try_finish_retirement(retirement_check::after_completion);

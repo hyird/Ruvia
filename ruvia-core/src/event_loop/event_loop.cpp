@@ -10,11 +10,8 @@
 #include <variant>
 #include <vector>
 
-#include <asio/io_context.hpp>
-
 #include "event_loop/event_loop_state.h"
 #include "ruvia/blocking_pool.h"
-#include "ruvia/detail/worker_capacity.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/function_ref.h"
@@ -22,7 +19,6 @@
 #include "ruvia/task.h"
 #include "ruvia/worker_completion_node.h"
 #include "ruvia/worker_ref.h"
-#include "ruvia/worker_runtime.h"
 #include "task/join_dependency.h"
 #include "worker/worker_dispatcher.h"
 
@@ -34,12 +30,12 @@ event_loop_blocking_pool resolve_blocking_pool(const std::variant<blocking_pool_
     if (const auto* const borrowed = std::get_if<blocking_pool*>(&choice)) {
         return *borrowed;
     }
-    return std::make_shared<blocking_pool>(std::get<blocking_pool_options>(choice));
+    return event_loop_blocking_pool(std::in_place_type<blocking_pool>, std::get<blocking_pool_options>(choice));
 }
 
-blocking_pool* observe_blocking_pool(const event_loop_blocking_pool& pool) noexcept {
-    if (const auto* const owner = std::get_if<std::shared_ptr<blocking_pool>>(&pool)) {
-        return owner->get();
+blocking_pool* observe_blocking_pool(event_loop_blocking_pool& pool) noexcept {
+    if (auto* owner = std::get_if<blocking_pool>(&pool)) {
+        return owner;
     }
     return std::get<blocking_pool*>(pool);
 }
@@ -123,7 +119,7 @@ private:
             phase_ = phase::completed;
         }
         if (failure != nullptr) {
-            active_loop->route_failure(std::move(failure), "event loop stop callback");
+            active_loop->route_failure(std::move(failure));
         }
         callback_ = nullptr;
         active_loop->finish_work();
@@ -158,61 +154,18 @@ private:
     std::shared_ptr<event_loop_state> active_loop_;
 };
 
-event_loop_state::event_loop_state(std::size_t queue_capacity, worker_io_policy io_policy, event_loop_blocking_pool pool) :
-    blocking_pool_(std::move(pool)),
-    context_ownership_(std::in_place_type<worker_runtime>, worker_runtime_options{.queue_capacity_ = queue_capacity, .io_policy_ = io_policy, .blocking_pool_ = observe_blocking_pool(blocking_pool_)}),
-    io_context_(owned_runtime().dispatcher().io_context()),
-    executor_(io_context_.get_executor()),
-    dispatcher_(owned_runtime().dispatcher()),
-    worker_(owned_runtime().worker()) {}
+event_loop_state::event_loop_state(worker_ref worker, borrowed_runtime runtime) :
+    context_ownership_(std::move(runtime)),
+    worker_(std::move(worker)),
+    dispatcher_(*worker_dispatcher::of(worker_)),
+    work_(dispatcher_.executor()) {}
 
-event_loop_state::event_loop_state(worker_runtime& runtime) :
-    context_ownership_(std::in_place_type<borrowed_runtime>, runtime.impl_),
-    io_context_(runtime.dispatcher().io_context()),
-    executor_(io_context_.get_executor()),
-    dispatcher_(runtime.dispatcher()),
-    worker_(runtime.worker()) {}
-
-event_loop_state::event_loop_state(asio::io_context& external_context, worker_queue_capacity queue_capacity, event_loop_blocking_pool pool, move_only_function<void(std::exception_ptr) noexcept> failure) :
-    blocking_pool_(std::move(pool)),
-    context_ownership_(std::in_place_type<attached_context>, external_context, queue_capacity, observe_blocking_pool(blocking_pool_), std::move(failure)),
-    io_context_(external_context),
-    executor_(external_context.get_executor()),
-    dispatcher_(*std::get_if<attached_context>(&context_ownership_)->dispatcher_),
-    worker_(std::get_if<attached_context>(&context_ownership_)->worker_) {}
-
-void event_loop_state::attach(const std::shared_ptr<event_loop_state>& self) {
-    auto& attached = *std::get_if<attached_context>(&context_ownership_);
-    const auto report_failure = [weak = weak_from_this()](std::exception_ptr failure) noexcept {
-        if (const auto state = weak.lock()) {
-            state->report_attached_failure(std::move(failure));
-        } else {
-            report_unhandled_failure("attached event loop failure after retirement", std::move(failure));
-        }
-    };
-    failure_sink_ = report_failure;
-    attached.stop_.configure({
-        // Only stop() requests this chain, so its gate is already sealing.
-        // Joining it keeps the chain from finalizing before the gate drains.
-        .stop_admission_ =
-            [this]() noexcept {
-        complete_stop_admission();
-    },
-        // Releasing the claim can destroy this state together with its chain;
-        // the chain then releases its work guard on the still-running context.
-        .finalize_ = [this, &attached]() noexcept {
-        dispatcher_.retire_context([this, &attached] {
-            attached.claim_.release(this);
-        });
-    },
-    });
-    attached.claim_.retain(self);
-    try {
-        dispatcher_.enable_external_runner(report_failure);
-    } catch (...) {
-        attached.claim_.release(this);
-        throw;
+void event_loop_state::attach() {
+    auto* attached = std::get_if<attached_context>(&context_ownership_);
+    if (attached) {
+        attached->claim_.retain(shared_from_this());
     }
+    dispatcher_.bind_loop(weak_from_this(), attached != nullptr);
 }
 
 void event_loop_state::track_stop_listener(const std::shared_ptr<event_loop_stop_listener>& listener) {
@@ -245,14 +198,9 @@ void event_loop_state::cancel_unstarted_stop_listeners(attached_context& attache
 void event_loop_state::shutdown_external_context() noexcept {
     // Only attach() retains a state with this service, so it is an attached loop.
     auto& attached = *std::get_if<attached_context>(&context_ownership_);
-    {
-        const std::lock_guard lock(retirement_mutex_);
-        phase_ = retirement_phase::closed;
-    }
-    attached.stop_.abandon();
-    // Drain/abandon queued cold root tasks and unstarted stop listeners
-    // before validating remaining retirement work.
-    dispatcher_.detach_context();
+    // Retire queued cold roots and unstarted stop listeners before
+    // validating the outstanding retirement leases.
+    abandon();
     dispatcher_.wait_for_reservations();
     cancel_unstarted_stop_listeners(attached);
     {
@@ -274,27 +222,13 @@ void event_loop_state::shutdown_external_context() noexcept {
     std::terminate();
 }
 
-void event_loop_state::install_shutdown_registration() {
-    if (!worker_.register_shutdown(shared_from_this(), &event_loop_state::shutdown_registration_)) {
-        throw std::runtime_error("cannot register an event loop on a stopping worker");
-    }
-}
-
-void event_loop_state::worker_stopping_complete() noexcept {
-    stop();
-}
-
-void event_loop_state::route_failure(std::exception_ptr failure, const char* unbound_context) noexcept {
-    if (failure_sink_) {
-        failure_sink_(std::move(failure));
+void event_loop_state::route_failure(std::exception_ptr failure) noexcept {
+    if (const auto* runtime = std::get_if<borrowed_runtime>(&context_ownership_)) {
+        runtime->report_failure(std::move(failure));
         return;
     }
-    report_unhandled_failure(unbound_context, std::move(failure));
-}
-
-void event_loop_state::report_attached_failure(std::exception_ptr failure) noexcept {
-    stop();
-    auto& receiver = std::get_if<attached_context>(&context_ownership_)->failure_;
+    dispatcher_.close();
+    auto& receiver = std::get<attached_context>(context_ownership_).failure_;
     if (!receiver) {
         report_unhandled_failure("attached event loop failure", std::move(failure));
         return;
@@ -302,122 +236,9 @@ void event_loop_state::report_attached_failure(std::exception_ptr failure) noexc
     receiver(std::move(failure));
 }
 
-void event_loop_state::fail_teardown_start(std::exception_ptr failure) noexcept {
-    route_failure(std::move(failure), "event loop teardown startup");
-    std::terminate();
-}
-
-bool event_loop_state::try_begin_work(loop_work kind) noexcept {
-    if (!worker_.valid()) {
-        return false;
-    }
-    const std::lock_guard lock(retirement_mutex_);
-    if (phase_ == retirement_phase::closed ||
-        (kind == loop_work::root && phase_ != retirement_phase::open) ||
-        (kind == loop_work::stop_callback && phase_ == retirement_phase::sealed)) {
-        return false;
-    }
-    ++pending_work_;
-    return true;
-}
-
-void event_loop_state::finish_work() noexcept {
-    {
-        const std::lock_guard lock(retirement_mutex_);
-        if (pending_work_ == 0) {
-            std::terminate();
-        }
-        if (--pending_work_ != 0 || phase_ != retirement_phase::sealed) {
-            return;
-        }
-        phase_ = retirement_phase::closed;
-    }
-    defer_finalize_stop();
-}
-
-void event_loop_state::stop() noexcept {
-    {
-        const std::lock_guard lock(retirement_mutex_);
-        if (phase_ != retirement_phase::open) {
-            return;
-        }
-        phase_ = retirement_phase::stopping;
-    }
-    if (auto* attached = std::get_if<attached_context>(&context_ownership_)) {
-        attached->stop_.request_stop(weak_from_this());
-    } else if (auto* borrowed = std::get_if<borrowed_runtime>(&context_ownership_)) {
-        if (auto runtime_impl = borrowed->impl_.lock()) {
-            worker_runtime::request_stop(runtime_impl);
-        }
-    } else {
-        owned_runtime().request_stop();
-    }
-}
-
-void event_loop_state::complete_stop_admission() noexcept {
-    stop();
-    if (!worker_.valid()) {
-        return;
-    }
-    const std::weak_ptr<event_loop_state> weak = weak_from_this();
-    try {
-        // A detached context ran shutdown_external_context(), which already
-        // retired the stop chain this would seal.
-        (void)dispatcher_.when_idle([weak] {
-            if (const auto idle_state = weak.lock()) {
-                idle_state->seal_retirement();
-            }
-        });
-    } catch (...) {
-        if (!worker_.valid()) {
-            return;
-        }
-        fail_teardown_start(std::current_exception());
-    }
-}
-
-void event_loop_state::seal_retirement() noexcept {
-    {
-        const std::lock_guard lock(retirement_mutex_);
-        if (phase_ != retirement_phase::stopping) {
-            return;
-        }
-        if (pending_work_ != 0) {
-            phase_ = retirement_phase::sealed;
-            return;
-        }
-        phase_ = retirement_phase::closed;
-    }
-    defer_finalize_stop();
-}
-
-void event_loop_state::defer_finalize_stop() noexcept {
-    try {
-        // A detached context ran shutdown_external_context(), which
-        // already abandoned the stop chain this would finalize.
-        (void)worker_.defer_completion([state_value = shared_from_this()] {
-            state_value->finalize_stop();
-        });
-    } catch (...) {
-        fail_teardown_start(std::current_exception());
-    }
-}
-
-void event_loop_state::finalize_stop() noexcept {
-    if (auto* attached = std::get_if<attached_context>(&context_ownership_)) {
-        attached->stop_.finalize(weak_from_this());
-    } else if (auto* borrowed = std::get_if<borrowed_runtime>(&context_ownership_)) {
-        if (auto runtime_impl = borrowed->impl_.lock()) {
-            worker_runtime::finish_loop_stop_admission(runtime_impl);
-        }
-    } else {
-        owned_runtime().finalize();
-    }
-}
-
 void report_root_task_failure(const std::weak_ptr<event_loop_state>& loop, std::exception_ptr failure) noexcept {
     if (const auto state_value = loop.lock()) {
-        state_value->route_failure(std::move(failure), "unobserved event-loop root task");
+        state_value->route_failure(std::move(failure));
         return;
     }
     report_unhandled_failure("unobserved event-loop root task", std::move(failure));
@@ -643,7 +464,7 @@ void event_loop_ref::report_failure(std::exception_ptr failure) const noexcept {
         return;
     }
     if (const auto state_value = state_) {
-        state_value->route_failure(std::move(failure), "event loop failure");
+        state_value->route_failure(std::move(failure));
     } else {
         report_unhandled_failure("invalid event loop failure", std::move(failure));
     }

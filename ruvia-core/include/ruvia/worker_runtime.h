@@ -25,8 +25,6 @@ class worker_group;
 
 namespace detail {
 struct borrowed_runtime;
-struct event_loop_state;
-class worker_dispatcher;
 struct worker_runtime_access;
 }  // namespace detail
 
@@ -48,7 +46,7 @@ struct worker_runtime_hooks final {
     move_only_function<void()> startup_{};
     // Owner thread, once, after request_serve() follows readiness; throwing fails runtime.
     move_only_function<void()> serve_{};
-    // Owner thread after admission/shutdown close; custom policy must call finalize().
+    // Owner thread after admitted work and loop cleanup drain; custom policy must call finalize().
     move_only_function<void() noexcept> stop_admission_{};
     // Owner thread, once, before releasing the work guard; move/dtor may reenter finalize().
     move_only_function<void() noexcept> finalize_{};
@@ -86,9 +84,9 @@ public:
     void request_stop() noexcept;
     // Records first failure (returns true for winner), wakes waiters, requests stop.
     bool fail(std::exception_ptr failure) noexcept;
-    // Cold-path control serialized with finalization; false once stopping.
-    [[nodiscard]] bool post_control(move_only_function<void()> control) noexcept;
-    // Phase-two owner-thread finalization; first call wins and releases work guard.
+    // Reserves before moving the control. Rejection leaves it with the caller.
+    [[nodiscard]] bool post_control(move_only_function<void()>&& control) noexcept;
+    // Request stop and owner-thread finalization, never before stop_admission_ returns.
     void finalize() noexcept;
     // Joins owner thread (draining cold owner if needed); does not rethrow run failures.
     // Throws logic_error on self-join, shutdown-observer, or unfinished-admission stacks.
@@ -101,18 +99,14 @@ public:
     [[nodiscard]] worker_runtime_state state() const noexcept;
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;
     const worker_ref& worker() const&& = delete;
-    // Lazily created event_loop_ref borrowing this runtime (must not outlive it).
-    [[nodiscard]] event_loop_ref loop() & RUVIA_LIFETIMEBOUND;
-    event_loop_ref loop() && = delete;
+    // A stable endpoint, safe to retain after detachment or owner destruction.
+    [[nodiscard]] event_loop_ref loop() const& noexcept;
+    event_loop_ref loop() const&& = delete;
 
 private:
     friend class worker_group;
     friend struct detail::borrowed_runtime;
-    friend struct detail::event_loop_state;
     friend struct detail::worker_runtime_access;
-    static void request_stop(const std::shared_ptr<impl_type>& impl) noexcept;
-    static void finish_loop_stop_admission(const std::shared_ptr<impl_type>& impl) noexcept;
-    [[nodiscard]] detail::worker_dispatcher& dispatcher() & noexcept;
     [[nodiscard]] std::exception_ptr recorded_failure() const noexcept;
     void bind_group(worker_group& group);
     void unbind_group(worker_group& group) noexcept;

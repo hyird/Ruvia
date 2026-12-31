@@ -22,13 +22,11 @@ namespace ruvia {
 
 class event_loop_ref;
 class event_loop_runner_guard;
-class worker_pool;
 class worker_runtime;
 
 namespace detail {
 
 struct event_loop_state;
-struct event_loop_access;
 struct root_task_access;
 
 // One pending root keeps the physical loop alive from admission to retirement.
@@ -458,10 +456,10 @@ private:
     friend class event_loop_ref;
 };
 
-// A stable handle to one Ruvia runtime. event_loop_ref does not own a thread:
-// worker_pool or event_loop_attachment owns and drives the runtime that
-// produced it. For native Asio interop (asio_context, asio_executor,
-// event_loop_attachment), include "asio_bridge.h".
+// A stable endpoint, not an owner of the thread or native context. Handles
+// may outlive the worker_runtime, worker_pool or event_loop_attachment that
+// produced them and become invalid on detachment. For native Asio interop
+// include "asio_bridge.h".
 class event_loop_ref final {
 public:
     event_loop_ref() noexcept = default;
@@ -469,7 +467,7 @@ public:
     [[nodiscard]] bool valid() const noexcept;
 
     // The loop's worker endpoint: admission state, identity, posting, timers,
-    // and the completion lane. The worker_ref must not outlive its loop owner.
+    // and the completion lane. The reference borrows this handle; copies can escape.
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;
     const worker_ref& worker() const&& = delete;
 
@@ -477,7 +475,7 @@ public:
     void report_failure(std::exception_ptr failure) const noexcept;
 
     // Cold-path cleanup bypassing bounded admission under retirement protection;
-    // returns false once retirement begins without moving fn.
+    // returns false without moving fn once the cleanup gate has drained.
     template <typename fn_type>
         requires std::constructible_from<std::decay_t<fn_type>, fn_type&&> && move_only_function_target<void(), fn_type>
     [[nodiscard]] bool defer_cleanup(fn_type&& fn) const {
@@ -544,8 +542,6 @@ private:
     [[nodiscard]] bool defer_cleanup_task(function_ref<move_only_function<void()>()> prepare) const;
 
     std::shared_ptr<detail::event_loop_state> state_;
-    friend struct detail::event_loop_access;
-    friend class worker_pool;
     friend class event_loop_attachment;
     friend class event_loop_runner_guard;
     friend class worker_runtime;

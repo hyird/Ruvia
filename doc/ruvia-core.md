@@ -474,7 +474,7 @@ flowchart LR
 | `event_loop_attachment(event_loop_attachment&&) noexcept = default;` | 转移挂载，不触碰 context；移后源 `valid() == false`，析构与 `request_stop()` 安全无操作（不停止已转移给目标的挂载），`loop()` 返回无效默认 `event_loop_ref`（`noexcept`），`run()` 与 `event_loop_runner_guard` 构造抛 `std::logic_error` |
 | `event_loop_attachment& operator=(event_loop_attachment&& other) = delete;` | 移动赋值会隐式停止目标挂载，故删除 |
 | `[[nodiscard]] bool valid() const noexcept;` | 退役完成后为 `false` |
-| `[[nodiscard]] event_loop_ref loop() const& noexcept RUVIA_LIFETIMEBOUND;` | 挂载的循环句柄 |
+| `[[nodiscard]] event_loop_ref loop() const& noexcept;` | 挂载的循环句柄；可在挂载销毁后留存，退役完成后失效 |
 | `event_loop_ref loop() const&& = delete;` | 拒绝从临时挂载取句柄 |
 | `void run() &;` | 在当前线程运行 context 并安装 Worker 身份；无效或已分离时抛 `std::logic_error`；回调可在 `run()` 期间销毁挂载，context 须存活到返回 |
 | `void run() && = delete;` | 拒绝在临时挂载上运行 |
@@ -483,8 +483,8 @@ flowchart LR
 - **唯一挂载**：一个 `io_context` 只能有一个 Ruvia 挂载，重复挂载抛 `std::invalid_argument`。
 - **驱动线程**：在同一个线程上调用 `attachment.run()` 即可安装 Worker 身份。若宿主直接调用 `io_context::run()` 或 `poll()`，须在该线程上先构造 `ruvia::event_loop_runner_guard guard(attachment);` 并持有至驱动调用返回，否则普通 Asio 回调中的 `worker.is_current()` 与 `worker_ref::current()` 均无法识别该 Worker。
 - **不越权**：挂载从不调用 `io_context::stop()`，也不重启或 join 它不拥有的 context；`request_stop()` 只退役 Ruvia 管理的工作，不取消无关操作。
-- **退役序列**：与池循环相同：关闭准入 → 排空停机回调、根任务与延迟清理 → 取消定时器 → Worker 在 context 线程退役；期间挂载在 context 上保持工作，普通 `run()` 在退役与调用方自身工作都完成后返回。
-- **提前销毁 context**：仅在没有已启动未完成任务、已准入的侵入式完成/恢复、停机回调或延迟清理时合法，此时 context 关闭同步退役 Worker；否则把 `std::logic_error` 报告给无主诊断并 `std::terminate()`。
+- **退役序列**：与池循环相同：关闭准入并通知停机 → 取消普通定时器 → 等待已准入工作、停机回调、根任务与延迟清理排空 → Worker 在 context 线程退役。期间挂载在 context 上保持工作，普通 `run()` 在退役与调用方自身工作都完成后返回。
+- **提前销毁 context**：只有在没有已启动未完成的任务或停机回调、已准入的侵入式完成/恢复或延迟清理时才合法。此时同步分离 Worker，再交付定时器取消通知，未启动的停机回调不再执行。仍有上述在途工作时把 `std::logic_error` 报告给无主诊断并 `std::terminate()`。
 - **退役后**：循环句柄失效，`asio_context()` 与 `asio_executor()` 抛 `std::logic_error`；外部 context 仍归调用方。
 
 **`class event_loop_runner_guard final`**：调用方直接驱动外部 `asio::io_context`（而非经 `event_loop_attachment::run()`）期间，在当前线程安装并维持对应 Worker 身份的 RAII 守卫。
@@ -638,15 +638,15 @@ int first_value() {
 | `[[nodiscard]] bool registered() const noexcept;` | 是否仍持有未取消、未完成且所属 Worker 执行上下文尚未脱离的有效停机回调注册（回调已完成、已取消或 Worker 已退役后返回 `false`） |
 | `void reset() noexcept;` | 取消尚未开始执行 `fn()` 的回调（**即使停机已触发使回调排入延迟轮次，只要 Worker 尚未开始执行 `fn()` 仍会成功撤回且不交付**）；`fn()` 已开始执行后不再撤销且不阻塞等待，其捕获保留到异步清理完成 |
 
-**`class event_loop_ref final`**：指向一个 Ruvia 运行时的轻量句柄，不拥有线程，也不直接暴露 Asio 头依赖（需访问底层 `asio::io_context` 或执行器时包含 `"ruvia/asio_bridge.h"` 并调用 `asio_context(loop)` / `asio_executor(loop)`）。
+**`class event_loop_ref final`**：可复制、可留存的循环句柄，不拥有线程或原生上下文。`worker_runtime`、`worker_pool` 或 `event_loop_attachment` 销毁后仍可查询句柄；Worker 分离后 `valid()` 为 `false`，不再接受任务或清理。通过 [`asio_context(loop)` / `asio_executor(loop)`](#api-asio-bridge-h) 取得的原生对象仍借用宿主，留存句柄不延长该借用。
 
 | 声明 | 契约 |
 | --- | --- |
 | `event_loop_ref() noexcept = default;` | 无效句柄（移动构造/移动赋值后的源亦等同此空句柄，`valid() == false`） |
 | `[[nodiscard]] bool valid() const noexcept;` | Worker 执行上下文仍附着 |
-| `[[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;` | 循环的 Worker 端点（准入、身份、投递、定时器与完成通道）；默认构造时返回空端点；引用不得比循环宿主活得久 |
+| `[[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;` | 循环的 Worker 端点（准入、身份、投递、定时器与完成通道）；默认构造时返回空端点。引用借用当前句柄，端点副本可独立留存 |
 | `const worker_ref& worker() const&& = delete;` | 禁止从右值循环借用 Worker 端点 |
-| `void report_failure(std::exception_ptr failure) const noexcept;` | 上报终止性运行时失败，不在调用线程抛出；空指针忽略；无效句柄转 `report_unhandled_failure` |
+| `void report_failure(std::exception_ptr failure) const noexcept;` | 上报终止性运行时失败，不在调用线程抛出；空异常忽略；默认构造的句柄转 `report_unhandled_failure` |
 | `template <typename fn_type> requires std::constructible_from<std::decay_t<fn_type>, fn_type&&> && move_only_function_target<void(), fn_type> [[nodiscard]] bool defer_cleanup(fn_type&& fn) const;` | 循环级冷路径资源清理，`fn` 须为 `void()` 可调用 |
 | `template <typename T> [[nodiscard]] event_loop_submit_result<T> submit(task<T>&& task_value) const;` | 有界提交；支持 `void` 与任意可移动结果类型 `T` |
 | `template <typename fn_type> requires std::constructible_from<std::decay_t<fn_type>, fn_type&&> && std::move_constructible<std::decay_t<fn_type>> && std::invocable<std::decay_t<fn_type>&> && std::same_as<std::invoke_result_t<std::decay_t<fn_type>&>, task<void>> [[nodiscard]] event_loop_stop_registration on_stop(fn_type&& fn) const;` | 注册循环停机异步清理回调 |
@@ -657,7 +657,7 @@ int first_value() {
 - **清理通道**：`defer_cleanup` 先对全部可空可调用对象（含 `move_only_function` 各限定签名、`function_ref`、`std::function`、函数指针、成员指针及 `std::reference_wrapper`）同步判空，空回调一律同步抛 `std::invalid_argument`（即使循环已退役或为空句柄也先校验参数）；随后绕过有界准入先取得退役保护再构造回调，未取得保护时返回 `false` 且不移动或复制 `fn`。已准入回调及其输入在循环释放执行上下文前退役。与 [`worker_ref::defer_completion`](#api-worker-ref-h) 的区别是后者服务已准入操作且不取退役保护。
 - **停机回调**：`on_stop` 先把 `fn` 构造为 `move_only_function<task<void>()>`，再依次同步校验：空/已退役循环句柄抛 `std::logic_error` $\rightarrow$ 空 `fn` 抛 `std::invalid_argument` $\rightarrow$ 循环已停止接收抛 `std::runtime_error`。停机触发后在循环线程的后续轮次调用 `fn` 并运行返回的任务（不在请求停机的调用栈内执行），退役等待其完成。
 - **回调异常**：`fn` 抛出、返回的任务无法启动或任务执行失败时，异常交给循环失败出口，不跳过其他停机回调。取消未开始执行的回调时在监听锁外移动并销毁目标，这些操作可请求循环停止。
-- **失败出口**：`report_failure`、被放弃根任务的失败与失败的停机回调都进入同一循环失败出口：池中循环使整个池停止并由 `join()` 重抛；挂载循环请求退役并调用 `failure_`；`worker_runtime::loop()` 使该运行时失败。
+- **失败出口**：`report_failure`、被放弃根任务的失败与失败的停机回调都进入同一循环失败出口。挂载循环请求退役并调用 `failure_`。受管循环使所属 `worker_runtime` 失败并停止所在组；同一 Worker 首个失败之外的等价失败不重复上报，不等价失败以 `"additional event loop failure"` 上报。独立运行时 `join()` 完成或所在组开始汇总失败后，迟到的循环失败立即以 `"event loop failure after retirement"` 上报，不再调用运行时钩子或改变汇合结果。
 
 <a id="api-worker-pool-h"></a>
 ### 4.2 `worker_pool.h`
@@ -691,7 +691,7 @@ int first_value() {
 | `[[nodiscard]] event_loop_ref loop_for(std::string_view key) const noexcept;` | `loop_for(worker_selection_hash(key))` |
 
 - **启动前准入**：`start()` 前 `submit` 可被准入，线程启动后执行。
-- **失败策略**：任一循环失败使整个池停止；首个失败由 `join()` 重抛，其后不等价的失败以 `"additional event loop failure"` 上报。全部 Worker 线程退出后，`join()` 在汇总成员失败前关闭失败准入；此后经保留句柄上报的失败立即以 `"event loop failure after pool retirement"` 上报，不丢失也不留给下次 `join()`。
+- **失败策略**：任一循环失败使整个池停止。`join()` 按循环索引顺序重抛首个成员失败一次，其他成员的失败按 `worker_group::join()` 规则汇总。全部 Worker 线程退出后、汇总前关闭失败准入，迟到失败按 [`event_loop_ref`](#api-event-loop-ref-h) 的规则上报。
 
 <a id="api-worker-completion-node-h"></a>
 ### 4.3 `worker_completion_node.h`
@@ -780,7 +780,7 @@ int first_value() {
 | --- | --- |
 | `move_only_function<void()> startup_` | 拥有线程启动时调用一次；开始启动工作，完成后由拥有者调用 `mark_ready()` 发布就绪 |
 | `move_only_function<void()> serve_` | 就绪后 `request_serve()` 时在拥有线程调用一次；返回即发布服务态，抛出使运行时失败 |
-| `move_only_function<void() noexcept> stop_admission_` | 派发准入与停机通知关闭后在拥有线程运行；自定义策略须在外部生产者静默后调用 `finalize()`；为空时停止即 finalize |
+| `move_only_function<void() noexcept> stop_admission_` | 停止准入并完成两轮停机通知后，等待已准入的投递、控制、根任务、停机回调与循环清理排空，再在拥有线程运行。自定义策略须在外部生产者静默后调用 `finalize()`；未配置时自动最终化 |
 | `move_only_function<void() noexcept> finalize_` | finalize 释放工作守卫时在拥有线程调用一次，退役领域资源；之后在途 I/O 与续体仍会排空；目标移动与析构可重入 `finalize()` |
 | `move_only_function<void(std::exception_ptr) noexcept> failure_` | 只为首个失败调用一次，在报告线程上（逃逸失败为拥有线程，`fail()` 为调用方线程）锁外同步执行。回调捕获保活至调用结束；在非 Worker 线程中重入析构仍须满足 `join()` 的依赖约束。配置非空 `failure_` 时，首个失败在记录时即标记为已观察，析构不再重复上报 |
 | `move_only_function<void() noexcept> shutdown_` | 在拥有线程执行终止清理：I/O 和已接收的完成处理器已排空，派发端点已分离。此时 `worker().is_current()` 仍为真，但 `worker().valid()` 已为假，不再接收完成投递 |
@@ -800,18 +800,18 @@ int first_value() {
 | `void request_serve();` | 须已就绪，否则抛 `std::logic_error`；在拥有线程运行 `serve_` |
 | `[[nodiscard]] bool wait_until_serving();` | 规则同 `wait_until_ready()` |
 | `void request_stop() noexcept;` | 先中止待定阶段，再派发停止通知；每次返回前关闭派发准入；重复或重入请求不等待胜出的停止派发结束 |
-| `bool fail(std::exception_ptr failure) noexcept;` | 空 `failure` 直接返回 `false`（不请求停止也不调用 `failure_`）；非空时记录首个失败、唤醒阶段等待者并请求停止，只有胜出失败到达 `failure_` 并返回 `true`。Worker 组已开始汇总退役结果时不再接收成员失败，返回 `false` |
-| `[[nodiscard]] bool post_control(move_only_function<void()> control) noexcept;` | 冷路径生命周期控制，仅在 `running` 态且工作守卫未释放时接受并返回 `true`。进入函数后先登记投递再移动回调，移动触发停机不撤销本次投递。启动前或停止开始后返回 `false`，不再移动回调。接受后若 `control` 为空触发 `std::terminate()`，执行抛异常使运行时失败。 |
-| `void finalize() noexcept;` | 可靠的拥有线程二阶段控制，首次调用生效；不停止 `io_context` |
+| `bool fail(std::exception_ptr failure) noexcept;` | 空 `failure` 直接返回 `false`（不请求停止也不调用 `failure_`）；非空时记录首个失败、唤醒阶段等待者并请求停止，只有胜出失败到达 `failure_` 并返回 `true`。独立运行时已 join 或所在组已开始汇总时返回 `false` |
+| `[[nodiscard]] bool post_control(move_only_function<void()>&& control) noexcept;` | 冷路径生命周期控制。仅在 `running` 且派发准入开放时接受；拒绝返回 `false`，传入的 `move_only_function` 不被移走。接受时先预留再移动，移动触发停机不撤销本次投递；回调与其捕获在 `stop_admission_` 前退役。接受空回调触发 `std::terminate()`，执行抛异常使运行时失败 |
+| `void finalize() noexcept;` | 请求停止并在拥有线程最终化，重复调用只生效一次。提前调用或在 `stop_admission_` 内重入均不会越过循环排空和该钩子返回；随后执行 `finalize_` 并释放工作守卫，不停止 `io_context` |
 | `void join();` | 建立线程屏障：启动前即被停止时，先等待外部停止派发，再完成拥有者亲和的排空；并发 join 等待同一屏障；不重抛运行失败，所有者全部 join 后再检查或重抛；从拥有线程、`worker_shutdown_observer` 通知栈、正在当前线程执行的本运行时 `request_stop()` 派发栈（含通知所属 `worker_group` 期间重入）或持有本 Worker 未完成投递预留的调用栈调用时抛 `std::logic_error` |
 | `[[nodiscard]] task<void> async_join(const worker_ref& caller) &;` | 创建冷任务时固定目标并复制 `caller`，不延长宿主寿命。**在 `co_await` 启动时**校验 `caller.is_current()`，原目标已析构则汇合已完成；否则检查与 `join()` 相同的依赖冲突（违约均抛 `std::logic_error`）。请求停机后由共享的后台线程完成原生汇合（冷运行时按需建排空线程），释放保活状态后经 `caller.defer_resume` 恢复；不阻塞 `caller` 事件循环，可与同步 `join()` 及随后的宿主析构并发 |
 | `task<void> async_join(const worker_ref&) && = delete;` | 拒绝临时运行时 |
 | `[[nodiscard]] std::exception_ptr observe_failure() noexcept;` | 接管首个失败的上报责任，析构不再上报；重复调用返回同一失败 |
 | `[[nodiscard]] worker_runtime_state state() const noexcept;` | 当前状态 |
 | `[[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;` | Worker 端点（底层 `asio::io_context&` 经 [`asio_context(runtime)`](#api-asio-bridge-h) 访问，保持本头零 Asio 依赖） |
-| `[[nodiscard]] event_loop_ref loop() & RUVIA_LIFETIMEBOUND;` | 首次调用时创建循环，用于 `submit`、`on_stop`、`defer_cleanup` 与 `report_failure`（使本运行时失败）；循环存在后，停止准入先等待其根任务、停机回调与清理排空，再运行 `stop_admission_` 或默认 finalize；循环借用运行时，任何副本不得比运行时活得久 |
+| `[[nodiscard]] event_loop_ref loop() const& noexcept;` | 取得运行时自构造起唯一的循环句柄，用于 `submit`、`on_stop`、`defer_cleanup` 与 `report_failure`；退役后仍返回同一已失效端点 |
 | `const worker_ref& worker() const&& = delete;` | 只经具名运行时访问 |
-| `event_loop_ref loop() && = delete;` | 同上 |
+| `event_loop_ref loop() const&& = delete;` | 同上 |
 
 **`class worker_group final`**：按一个生命周期编排一组借用的 `worker_runtime`。
 

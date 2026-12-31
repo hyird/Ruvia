@@ -14,10 +14,9 @@ ruvia_feature(CORE
         ASIO_DISABLE_SMALL_BLOCK_RECYCLING
         ASIO_DISABLE_AWAITABLE_FRAME_RECYCLING
     SOURCES
-        src/cancellation/worker_stop_chain.cpp
-
         src/event_loop/asio_bridge.cpp
         src/event_loop/event_loop.cpp
+        src/event_loop/event_loop_retirement.cpp
         src/event_loop/failure_report.cpp
         src/event_loop/process_signal.cpp
 

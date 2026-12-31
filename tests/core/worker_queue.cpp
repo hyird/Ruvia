@@ -927,6 +927,49 @@ TEST(Ruvia, operation_abort_guard_past_and_stopped_contracts) {
     EXPECT_FALSE(ruvia::worker_ref::current().valid());
 }
 
+TEST(Ruvia, event_loop_distinct_and_retired_failures_are_diagnosed_once) {
+    using namespace ruvia::test::worker_queue_tests;
+    const scoped_failure_sink guard(&record_unhandled_failure);
+    for (const bool grouped : {false, true}) {
+        {
+            const std::lock_guard lock(captured_failures_mutex());
+            captured_failures().clear();
+        }
+        ruvia::event_loop_ref retained;
+        {
+            ruvia::worker_runtime runtime;
+            retained = runtime.loop();
+            const auto primary = std::make_exception_ptr(std::runtime_error("primary"));
+            {
+                ruvia::worker_group group;
+                if (grouped) {
+                    group.add(runtime);
+                }
+                retained.report_failure(primary);
+                retained.report_failure(std::make_exception_ptr(std::runtime_error("primary")));
+                retained.report_failure(std::make_exception_ptr(std::runtime_error("secondary")));
+                if (grouped) {
+                    EXPECT_EQ(group.join(), primary);
+                } else {
+                    runtime.join();
+                }
+            }
+            retained.report_failure(std::make_exception_ptr(std::runtime_error("joined")));
+            EXPECT_EQ(runtime.observe_failure(), primary);
+        }
+        retained.report_failure(std::make_exception_ptr(std::runtime_error("destroyed")));
+        const std::lock_guard lock(captured_failures_mutex());
+        const auto& reports = captured_failures();
+        ASSERT_EQ(reports.size(), 3U);
+        EXPECT_EQ(reports[0].context_, "additional event loop failure");
+        EXPECT_EQ(reports[0].detail_, "secondary");
+        EXPECT_EQ(reports[1].context_, "event loop failure after retirement");
+        EXPECT_EQ(reports[1].detail_, "joined");
+        EXPECT_EQ(reports[2].context_, "event loop failure after retirement");
+        EXPECT_EQ(reports[2].detail_, "destroyed");
+    }
+}
+
 TEST(Ruvia, unhandled_failure_sink_worker_group_collapse_and_selection_hash) {
     using namespace ruvia::test::worker_queue_tests;
     using namespace std::string_view_literals;

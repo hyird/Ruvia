@@ -5,6 +5,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <utility>
+#include <variant>
 
 #include <asio/execution_context.hpp>
 #include <asio/io_context.hpp>
@@ -12,7 +13,6 @@
 #include "event_loop/event_loop_state.h"
 #include "ruvia/detail/worker_capacity.h"
 #include "ruvia/event_loop_ref.h"
-#include "ruvia/move_only_function.h"
 #include "worker/worker_dispatcher.h"
 
 namespace ruvia {
@@ -106,45 +106,36 @@ void external_context_claim::release(event_loop_state* state_value) noexcept {
     service_->release_state(state_value);
 }
 
-attached_context::attached_context(asio::io_context& io_context, worker_queue_capacity queue_capacity, blocking_pool* pool, move_only_function<void(std::exception_ptr) noexcept> failure) :
+attached_context::attached_context(asio::io_context& io_context, worker_queue_capacity queue_capacity, event_loop_attachment_options&& options) :
     claim_(io_context),
-    dispatcher_(std::make_shared<worker_dispatcher>(io_context, queue_capacity, pool)),
-    worker_(worker_dispatcher::make_ref(dispatcher_)),
-    stop_(*dispatcher_),
-    failure_(std::move(failure)) {}
+    blocking_pool_(resolve_blocking_pool(options.blocking_pool_)),
+    dispatcher_(std::make_shared<worker_dispatcher>(io_context, queue_capacity, observe_blocking_pool(blocking_pool_))),
+    failure_(std::move(options.failure_)) {}
 
 attached_context::~attached_context() {
     dispatcher_->detach_context();
 }
 
-struct event_loop_access final {
-    static detail::event_loop_state& require_attached(const event_loop_ref& loop) {
-        if (!loop.state_) {
-            throw std::logic_error("cannot access a default-constructed event loop");
-        }
-        if (!loop.state_->worker_.valid()) {
-            throw std::logic_error("event loop execution context is detached");
-        }
-        return *loop.state_;
-    }
-};
+event_loop_state::event_loop_state(asio::io_context& external_context, worker_queue_capacity capacity, event_loop_attachment_options&& options) :
+    context_ownership_(std::in_place_type<attached_context>, external_context, capacity, std::move(options)),
+    worker_(worker_dispatcher::make_ref(std::get<attached_context>(context_ownership_).dispatcher_)),
+    dispatcher_(*worker_dispatcher::of(worker_)),
+    work_(external_context.get_executor()) {}
 
 }  // namespace detail
 
 asio::io_context& asio_context(const event_loop_ref& loop) {
-    return detail::event_loop_access::require_attached(loop).io_context_;
+    return asio_executor(loop).context();
 }
 
 asio::io_context::executor_type asio_executor(const event_loop_ref& loop) {
-    return detail::event_loop_access::require_attached(loop).executor_;
+    return asio_executor(loop.worker());
 }
 
 event_loop_attachment::event_loop_attachment(asio::io_context& io_context, event_loop_attachment_options options) {
     const detail::worker_queue_capacity capacity(options.queue_capacity_);
-    auto state_value = std::make_shared<detail::event_loop_state>(io_context, capacity, detail::resolve_blocking_pool(options.blocking_pool_), std::move(options.failure_));
-    state_value->install_shutdown_registration();
-    state_value->attach(state_value);
-    state_ = std::move(state_value);
+    state_ = std::make_shared<detail::event_loop_state>(io_context, capacity, std::move(options));
+    state_->attach();
 }
 
 event_loop_attachment::~event_loop_attachment() {
@@ -172,7 +163,7 @@ void event_loop_attachment::run() & {
 
 void event_loop_attachment::request_stop() noexcept {
     if (state_) {
-        state_->stop();
+        state_->dispatcher_.close();
     }
 }
 

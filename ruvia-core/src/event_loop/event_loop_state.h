@@ -7,20 +7,30 @@
 #include <variant>
 #include <vector>
 
+#include <asio/executor_work_guard.hpp>
 #include <asio/io_context.hpp>
 
-#include "cancellation/worker_stop_chain.h"
+#include "ruvia/blocking_pool.h"
 #include "ruvia/detail/worker_capacity.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_runtime.h"
-#include "worker/worker_dispatcher.h"
 
-namespace ruvia::detail {
+namespace ruvia {
+
+struct event_loop_attachment_options;
+
+namespace detail {
 
 class external_context_attachment_service;
 class event_loop_stop_listener;
 struct event_loop_state;
+
+// Only the physical owner holds a blocking pool. Workers borrow it until
+// detachment; retaining a loop handle never keeps a worker pool alive.
+using event_loop_blocking_pool = std::variant<blocking_pool*, blocking_pool>;
+[[nodiscard]] event_loop_blocking_pool resolve_blocking_pool(const std::variant<blocking_pool_options, blocking_pool*>& choice);
+[[nodiscard]] blocking_pool* observe_blocking_pool(event_loop_blocking_pool& pool) noexcept;
 
 // The single Ruvia attachment claim on a caller-owned io_context.
 class external_context_claim final {
@@ -31,10 +41,7 @@ public:
     external_context_claim(const external_context_claim&) = delete;
     external_context_claim& operator=(const external_context_claim&) = delete;
 
-    // Hands the state to the context service, which retires it at the latest
-    // when the context shuts down.
     void retain(std::shared_ptr<event_loop_state> state_value) noexcept;
-    // Releases the retained state and the claim once the state has retired.
     void release(event_loop_state* state_value) noexcept;
 
 private:
@@ -42,34 +49,30 @@ private:
     bool retained_{false};
 };
 
-// A caller-owned io_context bound to one loop: its claim, the worker endpoint,
-// and the same worker stop chain that a pool loop's worker_runtime owns.
 struct attached_context final {
-    attached_context(asio::io_context& io_context, worker_queue_capacity queue_capacity, blocking_pool* pool, move_only_function<void(std::exception_ptr) noexcept> failure);
+    attached_context(asio::io_context& io_context, worker_queue_capacity queue_capacity, event_loop_attachment_options&& options);
     ~attached_context();
 
     attached_context(const attached_context&) = delete;
     attached_context& operator=(const attached_context&) = delete;
 
     external_context_claim claim_;
+    event_loop_blocking_pool blocking_pool_;
     std::shared_ptr<worker_dispatcher> dispatcher_;
-    worker_ref worker_;
-    worker_stop_chain stop_;
     move_only_function<void(std::exception_ptr) noexcept> failure_;
     std::mutex stop_listeners_mutex_;
     std::vector<std::weak_ptr<event_loop_stop_listener>> stop_listeners_;
 };
 
-// A standalone worker_runtime that exposes its loop through
-// worker_runtime::loop(); the runtime outlives every handle to the loop.
+// Both pool members and standalone runtimes own their loop, never the reverse.
+// The owner joins before retiring its hooks; only failure reports can arrive later.
 struct borrowed_runtime final {
     std::weak_ptr<worker_runtime::impl_type> impl_;
+
+    void report_failure(std::exception_ptr failure) const noexcept;
+    [[nodiscard]] bool run_stop_admission() const noexcept;
+    void run_finalize() const noexcept;
 };
-
-using event_loop_blocking_pool = std::variant<blocking_pool*, std::shared_ptr<blocking_pool>>;
-
-[[nodiscard]] event_loop_blocking_pool resolve_blocking_pool(const std::variant<blocking_pool_options, blocking_pool*>& choice);
-[[nodiscard]] blocking_pool* observe_blocking_pool(const event_loop_blocking_pool& pool) noexcept;
 
 enum class loop_work : unsigned char {
     root,
@@ -77,77 +80,50 @@ enum class loop_work : unsigned char {
     cleanup,
 };
 
-// Pool, attached and borrowed loops share one retirement gate. Stop closes
-// root admission; the owner's idle notification seals stop callbacks. Cleanup
-// can still join until the sealed gate drains and claims finalization.
+// One gate per dispatcher. Shutdown closes roots, idle seals stop callbacks,
+// and the last accepted operation hands finalization back to the owner thread.
 struct event_loop_state final : std::enable_shared_from_this<event_loop_state> {
-    using context_ownership_type = std::variant<worker_runtime, attached_context, borrowed_runtime>;
+    event_loop_state(worker_ref worker, borrowed_runtime runtime);
+    event_loop_state(asio::io_context& external_context, worker_queue_capacity capacity, event_loop_attachment_options&& options);
 
-    event_loop_state(std::size_t queue_capacity, worker_io_policy io_policy, event_loop_blocking_pool pool);
-    explicit event_loop_state(worker_runtime& runtime);
-    event_loop_state(asio::io_context& external_context, worker_queue_capacity queue_capacity, event_loop_blocking_pool pool, move_only_function<void(std::exception_ptr) noexcept> failure);
+    void attach();
+    void track_stop_listener(const std::shared_ptr<event_loop_stop_listener>& listener);
+    void route_failure(std::exception_ptr failure) noexcept;
 
-    [[nodiscard]] worker_runtime& owned_runtime() noexcept {
-        return *std::get_if<worker_runtime>(&context_ownership_);
-    }
-    // Pool loops only: the runtime's first failure, without observing it.
-    [[nodiscard]] std::exception_ptr recorded_failure() noexcept {
-        return owned_runtime().recorded_failure();
-    }
-
-    // Attached loops only: hooks the stop chain and hands the state to the
-    // context service, which retires it at the latest when the context shuts
-    // down.
-    void attach(const std::shared_ptr<event_loop_state>& self);
-    void install_shutdown_registration();
-
-    void worker_stopping_complete() noexcept;
-
-    // Delivers to the bound failure sink; only a state whose sink is not yet
-    // bound (pool construction rollback) reports under `unbound_context`.
-    void route_failure(std::exception_ptr failure, const char* unbound_context) noexcept;
-    void report_attached_failure(std::exception_ptr failure) noexcept;
-    [[noreturn]] void fail_teardown_start(std::exception_ptr failure) noexcept;
-
-    void stop() noexcept;
-    void complete_stop_admission() noexcept;
     [[nodiscard]] bool try_begin_work(loop_work kind) noexcept;
     void finish_work() noexcept;
-    // Asio service shutdown of an attached context: retires the worker before
-    // the context destroys its scheduler.
+    void begin_retirement() noexcept;
+    void seal_retirement() noexcept;
+    void request_finalize() noexcept;
+    void abandon() noexcept;
     void shutdown_external_context() noexcept;
-    void track_stop_listener(const std::shared_ptr<event_loop_stop_listener>& listener);
 
-    // First member: unlinks from the worker registry after every other member is gone.
-    worker_shutdown_registration shutdown_registration_;
-    // Declared before the runtime so an owned pool outlives its worker.
-    event_loop_blocking_pool blocking_pool_{};
-    context_ownership_type context_ownership_;
-    asio::io_context& io_context_;
-    asio::io_context::executor_type executor_;
+    std::variant<borrowed_runtime, attached_context> context_ownership_;
+    // This value pins the detachable endpoint, not the owner's io_context.
+    const worker_ref worker_;
     worker_dispatcher& dispatcher_;
-    const worker_ref& worker_;
-    // Bound once before publication to the stable pool owner or weak attachment
-    // owner. Root tasks and stop callbacks borrow it through the loop state
-    // instead of copying it.
-    move_only_function<void(std::exception_ptr) noexcept> failure_sink_;
 
 private:
     enum class retirement_phase : unsigned char {
         open,
         stopping,
         sealed,
+        drained,
+        awaiting_finalize,
         closed,
     };
-    void seal_retirement() noexcept;
-    void defer_finalize_stop() noexcept;
+    void defer_stop_admission() noexcept;
+    void run_stop_admission() noexcept;
     void finalize_stop() noexcept;
+    [[noreturn]] void fail_teardown_start(std::exception_ptr failure) noexcept;
     static void cancel_unstarted_stop_listeners(attached_context& attached) noexcept;
 
-    // The stop transition and all three kinds of admission serialize here.
+    asio::executor_work_guard<asio::io_context::executor_type> work_;
     std::mutex retirement_mutex_;
     retirement_phase phase_{retirement_phase::open};
     std::size_t pending_work_{};
+    bool finalize_requested_{};
 };
 
-}  // namespace ruvia::detail
+}  // namespace detail
+}  // namespace ruvia

@@ -321,11 +321,11 @@ struct event_loop_attachment_options final {
 // The attachment never calls io_context::stop() and never restarts or joins a
 // context it does not own.
 //
-// Retirement runs the same stop/finalize sequence as an worker_pool loop.
+// Retirement runs the same stop/finalize sequence as a worker_runtime loop.
 // request_stop(), or destroying the attachment, closes admission at once, from any
-// thread, including while another thread is inside run(). Stop callbacks,
-// root tasks, and deferred cleanup then drain, timers are cancelled, and the
-// worker retires on the context's thread. Until then the attachment holds
+// thread, including while another thread is inside run(). Regular timers are
+// cancelled so stop callbacks, root tasks and deferred cleanup can drain.
+// The worker retires on the context's thread. Until then the attachment holds
 // work on the context, so the caller keeps running it: a plain run() returns
 // once retirement and the caller's own work are done. valid() turns false
 // when retirement completes, for callers whose own work keeps run() busy.
@@ -358,7 +358,7 @@ public:
     event_loop_attachment& operator=(event_loop_attachment&& other) = delete;
 
     [[nodiscard]] bool valid() const noexcept;
-    [[nodiscard]] event_loop_ref loop() const& noexcept RUVIA_LIFETIMEBOUND;
+    [[nodiscard]] event_loop_ref loop() const& noexcept;
     event_loop_ref loop() const&& = delete;
     // Runs the attached context on the current thread with Ruvia's worker
     // identity installed. A callback may destroy the attachment during run();
