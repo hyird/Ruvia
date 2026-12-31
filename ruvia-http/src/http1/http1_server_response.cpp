@@ -507,6 +507,27 @@ tl::expected<http1_request_connection_plan, http_response_head_error> commit_htt
     return commit_http1_response(response, plan, length);
 }
 
+http1_response_stream_plan plan_http1_response_stream(const http_request& request, http1_request_connection_plan connection_plan, http1_close_policy close_policy, http1_request_body_consumption consumption) noexcept {
+    const auto version = request.protocol_version();
+    const auto framing = version == http_protocol_version::http11 ? http1_framing_kind::chunked : http1_framing_kind::close_delimited;
+    connection_plan = apply_request_body_consumption(connection_plan, consumption);
+    if (connection_plan.close_policy() == http1_close_policy::allow_reuse) {
+        // A separately supplied plan might not reflect this request's Connection lines.
+        detail::http_connection_options options;
+        const bool valid = detail::http_request_access::visit_known_headers(request, detail::http_field_kind::connection, [&options](std::string_view value) noexcept {
+            return options.parse_field(value, detail::http_connection_field_role::request_recipient) == http_field_list_parse_status::ok;
+        });
+        if (!valid || plan_http1_request_connection(version, {.close_ = options.close(), .keep_alive_ = options.keep_alive()}).close_policy() == http1_close_policy::close_after_response) {
+            connection_plan = connection_plan.require_close();
+        }
+    }
+    const auto method = request.known_method();
+    if (method == http_known_method::connect) {
+        connection_plan = connection_plan.with_tunnel_request();
+    }
+    return http1_response_stream_plan(framing, connection_plan, close_policy, method);
+}
+
 tl::expected<prepared_http1_response_stream, http_response_head_error> prepare_http1_response_stream_head(http_response response, const http1_response_stream_plan& plan, http_response_trailer_intent trailer_intent) {
     // The request selects the default delimiter, while a separately supplied
     // connection plan controls persistence. Check their versions before a

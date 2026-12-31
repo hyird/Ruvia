@@ -1739,8 +1739,8 @@ namespace ruvia {
 | `classify_http_method(method)` | 按精确、大小写敏感的令牌分类；不匹配任何固定成员时返回 `unknown`（不校验令牌语法）。 |
 | `known_http_method_token(method)` | 固定成员的规范令牌（静态存储）；`unknown` 返回空视图。 |
 | `is_valid_http_method_token(method)` | 是否为非空 RFC 9110 `token`。 |
-| `is_http_method_safe(method)` | RFC 9110 §9.2.1 安全方法：`GET`、`HEAD`、`OPTIONS`、`TRACE`。 |
-| `is_http_method_idempotent(method)` | RFC 9110 §9.2.2 幂等方法：安全方法加 `PUT`、`DELETE`。未知扩展方法保守地既不安全也不幂等；`TRACE` 虽不是可路由的固定枚举成员，仍被识别。 |
+| `is_http_method_safe(method)` | 安全方法：`GET`、`HEAD`、`OPTIONS`、`TRACE`（RFC 9110 §9.2.1）以及 `QUERY`（[RFC 10008 §2](https://www.rfc-editor.org/rfc/rfc10008.html#section-2)）。 |
+| `is_http_method_idempotent(method)` | 幂等方法：安全方法加 `PUT`、`DELETE`（RFC 9110 §9.2.2）。`TRACE` 和 `QUERY` 按原始 token 识别，不属于固定枚举；其他未识别方法保守地既不安全也不幂等。 |
 
 ---
 
@@ -2596,6 +2596,7 @@ enum class http_request_head_kind : std::uint8_t {
 
 新生成的请求在 HTTP/1、HTTP/2、HTTP/3 共用以下规则；校验失败时不写入头缓冲区、不占用新流：
 
+- `QUERY` 必须带合法的 `Content-Type`，即使内容为空；转发时不补造媒体类型（[RFC 10008 §§2–2.1](https://www.rfc-editor.org/rfc/rfc10008.html#section-2)）。
 - `Accept` 检查媒体范围，`Accept-Encoding` 和 `Accept-Charset` 检查 token，`Accept-Language` 检查基本语言范围（`*` 或 1 至 8 个字母，后续每个 `-` 子段为 1 至 8 个字母或数字，RFC 4647 §2.1）。四者均可带权重（`0` 至 `1`，小数至多三位）。允许单行空列表，但不得生成空成员，包括空行与同名字段合并产生的空成员（RFC 9110 §§5.6.1、12.4.2、12.5.1–4）。
 - `Content-Language` 描述表示的目标受众所用的自然语言，不必列出内容中出现的所有语言。值为语言标签列表（如 `zh-Hant-TW, en`），不接受 `*` 或权重。空列表只能单独一行。检查标签结构、重复变体和重复扩展标识符，支持私用和历史保留标签，不查询 IANA 注册表（[RFC 9110 §8.5](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.5)、[RFC 5646 §2](https://www.rfc-editor.org/rfc/rfc5646.html#section-2)）。
 - `Cache-Control` 是指令列表，空列表只能单独一行。`max-age`、`min-fresh` 等秒数必须为不加引号的十进制数字，`max-stale` 可省略参数；请求 `no-cache`、`no-store` 等不带参数。扩展指令可带 token 或带引号字符串，`=` 两侧不得留空白。原样转发不按新生成的指令重验（[RFC 9111 §5.2](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2)）。
@@ -2970,7 +2971,7 @@ public:
 ### 5.7 `"ruvia/http_request_content_plan.h"`
 <a id="api-http-request-content-plan-h"></a>
 
-HTTP/1、HTTP/2、HTTP/3 客户端共用的唯一出站请求内容契约 `http_request_content_plan`：无内容、已知长度（可选附带借用字节）或流式。它决定生成的 `Content-Length`（HTTP/1 无长度流式即 `chunked`）以及请求头是否结束请求流。另含按方法分类的发送方内容语义与项目共用的“无内容”备选项 `http_without_content`。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/http_content_length.h"`](#api-http-content-length-h)。源码：[`ruvia-http/include/ruvia/http_request_content_plan.h`](../ruvia-http/include/ruvia/http_request_content_plan.h)
+HTTP/1、HTTP/2、HTTP/3 客户端共用的唯一出站请求内容契约 `http_request_content_plan`：无内容、已知长度（可选附带借用字节）或流式。它决定生成的 `Content-Length`（HTTP/1 无长度流式即 `chunked`）以及请求头是否结束请求流。另含按方法分类的发送方内容语义与项目共用的“无内容”备选项 `http_without_content`。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/http_content_length.h"`](#api-http-content-length-h)、[`"ruvia/http_request_expectation.h"`](#api-http-request-expectation-h)。源码：[`ruvia-http/include/ruvia/http_request_content_plan.h`](../ruvia-http/include/ruvia/http_request_content_plan.h)
 
 #### 5.7.1 内容语义分类
 
@@ -2983,18 +2984,18 @@ enum class http_request_content_semantics : std::uint8_t {
     content_type_required,
 };
 
-[[nodiscard]] constexpr http_request_content_semantics classify_http_request_content_semantics(std::string_view method) noexcept;
+[[nodiscard]] constexpr http_request_content_semantics classify_http_request_content_semantics(std::string_view method, http_request_content_indication content = http_request_content_indication::will_follow) noexcept;
 
 }  // namespace ruvia
 ```
 
-请求携带内容时的 RFC 9110 发送方要求。显式零长度分帧不构成内容（接收方另行分帧）。方法比较区分大小写。
+按区分大小写的方法和内容指示判断发送方要求。默认按携带内容判断；显式零长度分帧传 `no_content`，此时只有 `QUERY` 仍要求 `Content-Type`。
 
 | 成员 | 含义 |
 | --- | --- |
 | `no_additional_requirements` (0) | 其他方法：无额外要求。 |
 | `forbidden` (1) | `CONNECT`、`TRACE`：不得携带内容。 |
-| `content_type_required` (2) | `OPTIONS`：生成的内容须带 `Content-Type`（§9.3.7）。 |
+| `content_type_required` (2) | 新生成的 `OPTIONS` 有内容时（RFC 9110 §9.3.7）、`QUERY` 无论有无内容（RFC 10008 §2）均须带 `Content-Type`。 |
 
 #### 5.7.2 `http_request_content_plan` 及其备选项
 
@@ -6101,13 +6102,13 @@ public:
 | `status()` | 对应状态码：完整为 `full()->status_`，其余为 `304` / `412` / `416` / `206` |
 | `authorized_by_if_range()` | 当 `partial()` 或 `multipart_ranges()` 回答的请求带有匹配的 `If-Range` 时为 `true`。RFC 9110 §15.3.7：此时 `206` 不应重复必需字段（`Date`、`Cache-Control`、`ETag`、`Expires`、`Content-Location`、`Vary`，以及 `Content-Range` 或 multipart `Content-Type`）以外的表示字段；没有 `If-Range` 时 `206` 必须携带 `200` 会携带的全部表示字段 |
 
-`plan_http_representation_response()` 应在常规请求检查之后、处理请求内容或执行方法之前调用，传入目标资源的当前表示。方法必须受支持且被允许；对扩展方法，调用方须确认其选择或修改该表示，非表示类扩展与重新定义条件语义的扩展不在本 API 范围内。所有日期比较都区分闰秒与下一秒，日期型 `If-Range` 必须精确匹配。求值顺序（RFC 9110 §13.2.2）：
+`plan_http_representation_response()` 应在常规请求检查之后、执行方法之前调用，传入已选中的表示。`QUERY` 使用查询结果的元数据，不是目标 URI 本身的元数据；若缓存结果，缓存键必须包含查询内容和相关元数据（[RFC 10008 §2.7](https://www.rfc-editor.org/rfc/rfc10008.html#section-2.7)）。方法必须受支持且被允许；对其他扩展方法，调用方须确认其选择或修改该表示，非表示类扩展与重新定义条件语义的扩展不在本 API 范围内。所有日期比较都区分闰秒与下一秒，日期型 `If-Range` 必须精确匹配。求值顺序（RFC 9110 §13.2.2）：
 
 1. `options.range_policy_` 不是已定义枚举值时抛出 `std::invalid_argument`。
-2. 方法资格取自 `plan_http_conditional_method()`；未知方法（`TRACE` 除外）按 `POST` 类处理（求值前提条件，命中 `If-None-Match` 时回答 `412`）。`CONNECT`、`OPTIONS`、`TRACE` 忽略条件。方法不求值前提条件，或 `normal_status_` 既非 `2xx` 也非 `412` 时，回答完整表示。
+2. 方法资格取自 `plan_http_conditional_method()`；`QUERY` 按等价资源的 `GET` 处理，调用方须先根据查询内容与元数据确定所选表示（[RFC 10008 §§2.2、2.6、2.8](https://www.rfc-editor.org/rfc/rfc10008.html#section-2.6)）。`CONNECT`、`OPTIONS`、`TRACE` 忽略条件，其他扩展方法按 `POST` 类处理。方法不求值前提条件，或 `normal_status_` 既非 `2xx` 也非 `412` 时，回答完整表示。
 3. 存在 `If-Match` 时，`matches()` 为假（含列表无效）回答 `412`；否则在 `last_modified_` 存在且 `If-Unmodified-Since` 有效时，日期不满足回答 `412`。
-4. 存在 `If-None-Match` 时，`matches()` 为真则 `GET` / `HEAD` 回答 `304`、其他方法回答 `412`；不存在时，`GET` / `HEAD` 在 `last_modified_` 存在且 `If-Modified-Since` 满足时回答 `304`。
-5. 仅当 `normal_status_ == 200`、方法为 `GET`、`range_policy_ == honor_byte_ranges` 且 `Range` 非空时继续：`If-Range` 存在但 `http_if_range_allows()` 为假回答完整表示；按默认 [`http_byte_range_options`](#api-http-range-h)（至多 16 个区间、`coalesce`）解析 `Range`；`ignored()` 回答完整表示；`unsatisfiable()` 回答 `416`；单区间回答 `partial()`；多区间且 `content_coded_` 为真回答完整表示，否则回答 `multipart_ranges()`。
+4. 存在 `If-None-Match` 时，`matches()` 为真则 `GET` / `HEAD` / `QUERY` 回答 `304`、其他方法回答 `412`；不存在时，`GET` / `HEAD` / `QUERY` 在 `last_modified_` 存在且 `If-Modified-Since` 满足时回答 `304`。
+5. 仅当 `normal_status_ == 200`、方法为 `GET` 或 `QUERY`、`range_policy_ == honor_byte_ranges` 且 `Range` 非空时继续：`If-Range` 存在但 `http_if_range_allows()` 为假回答完整表示；按默认 [`http_byte_range_options`](#api-http-range-h)（至多 16 个区间、`coalesce`）解析 `Range`；`ignored()` 回答完整表示；`unsatisfiable()` 回答 `416`；单区间回答 `partial()`；多区间且 `content_coded_` 为真回答完整表示，否则回答 `multipart_ranges()`。
 
 可能抛出 `std::bad_alloc`（区间数超过内联容量时）。
 
@@ -7758,7 +7759,7 @@ public:
     [[nodiscard]] http_known_method request_method() const noexcept;
 };
 
-[[nodiscard]] inline http1_response_stream_plan plan_http1_response_stream(const http_request& request, http1_request_connection_plan connection_plan, http1_close_policy close_policy, http1_request_body_consumption consumption) noexcept;
+[[nodiscard]] http1_response_stream_plan plan_http1_response_stream(const http_request& request, http1_request_connection_plan connection_plan, http1_close_policy close_policy, http1_request_body_consumption consumption) noexcept;
 [[nodiscard]] inline http1_response_stream_plan plan_http1_response_stream(const http1_parsed_request& parsed_value, http1_close_policy close_policy, http1_request_body_consumption consumption) noexcept;
 [[nodiscard]] inline http1_response_stream_plan plan_http1_response_stream(const http1_server_request_parser& parsed_value, http1_close_policy close_policy, http1_request_body_consumption consumption) noexcept;
 
@@ -7796,7 +7797,7 @@ public:
 | `request_connection_plan()` | `apply_request_body_consumption(connection_plan, consumption)` 的结果。 |
 | `close_policy()` | 运行时给出的产品策略。 |
 | `request_method()` | 请求的 `http_known_method`。 |
-| `plan_http1_response_stream(...)` | 由已提取的 `(request, connection_plan)`、`http1_parsed_request` 或左值 `http1_server_request_parser` 给出计划。即使单独提供的连接计划未标明隧道，请求方法为 CONNECT 时仍按下述隧道规则提交。路由在流式输出前已读完请求体时传 `complete`；请求体未读时传 `body_plan_.consumption_if_unread()`。提交时据此区分需要关闭定界的 HTTP/1.0 带正文流与已自定界的正文被抑制响应。 |
+| `plan_http1_response_stream(...)` | 由已提取的 `(request, connection_plan)`、`http1_parsed_request` 或左值 `http1_server_request_parser` 给出计划。独立计划不能覆盖请求的 `Connection: close` 或 HTTP/1.0 未声明 `keep-alive` 时的默认关闭（[RFC 9112 §9.3](https://www.rfc-editor.org/rfc/rfc9112.html#section-9.3)）；未标明隧道时仍按 CONNECT 方法处理。路由在流式输出前已读完请求体时传 `complete`；请求体未读时传 `body_plan_.consumption_if_unread()`。提交时据此区分需要关闭定界的 HTTP/1.0 带正文流与已自定界的正文被抑制响应。 |
 
 `http1_connection_close_field_policy` 与 `mark_http1_connection_close(response, field_policy)`：运行时的关闭裁决优先于 keep-alive，在套接字生命周期决定之后把响应的全部 `Connection` 字段合并为一个。
 
@@ -9110,7 +9111,7 @@ public:
 
 - `request_head()`（[`http_stream_request_head_event`](#api-http-multiplexed-stream-h)）：已验证的 HTTP/2 服务端请求头（RFC 9113 §8.3）。`next_event()` 取出时刷新 `content()` / `snapshot().content_` 以反映同一批次输入中已收齐内容的 `no_content` 态；`pseudo_header_order()` / `request_view().pseudo_header_order_` 保留线上伪首部解码顺序（本地合成推送请求为空）；`snapshot().priority_update_` 含流打开前针对空闲流收到的合法 `PRIORITY_UPDATE`。
 - `tunnel_end()`（[`http_stream_tunnel_end_event`](#api-http-multiplexed-stream-h)）：服务端已建立隧道的接收方向结束（对端 `END_STREAM`）；在 2xx 接受之后、所有先到达的 `kind() == tunnel` 的 `data` 事件之后发布。
-- `http2_goaway_event`：对端 GOAWAY（RFC 9113 §6.8）：`last_stream_id()` 为其已处理或可能仍处理的最后流号。`received_error()` 保留帧中的原始码，`error()` 将未知码解释为 `internal_error`。编号更高且尚未收到任何响应头或关联推送承诺的请求流随后以 request-unprocessed 事件报告。
+- `http2_goaway_event`：对端 GOAWAY（RFC 9113 §6.8）：`last_stream_id()` 为其已处理或可能仍处理的最后流号。`received_error()` 保留帧中的原始码，`error()` 将未知码解释为 `internal_error`。编号更高且尚未收到任何响应头或关联推送承诺的请求流随后以 request-unprocessed 事件报告。若截止流号低于已有响应头或关联推送承诺的请求流号，即使该请求已退役，客户端也按连接级 `PROTOCOL_ERROR` 处理，不据此通知重试。
 - `http2_event`：`next_event()` 产出的单一事件，只可移动构造。每个访问器在事件为该种类时返回指向内部值的指针，否则返回 `nullptr`；指针借用事件对象。部分访问器有非 const `&` 重载以便移出对象或取凭证（如 `std::move(*ev->data()).take_credit()`、`std::move(*ev->response_head()).take_head()`、`std::move(*ev->request_head())`）。`const&&` 重载均被删除。
 
 | 访问器 | 事件 |
@@ -9374,7 +9375,7 @@ DATA 提交（双角色）：
 
 - 以下为 `PROTOCOL_ERROR` 连接错误（RFC 9113 §5.4.1 允许把流错误升级）：任意流上的零增量 WINDOW_UPDATE、长度不足以容纳填充或优先级字段的 HEADERS、依赖自身的 HEADERS 优先级、任一角色收到 0 与 1 以外的 `SETTINGS_ENABLE_CONNECT_PROTOCOL`、对端在本端 SETTINGS 已确认后超出 `SETTINGS_MAX_CONCURRENT_STREAMS` 的新流，以及非法的客户端前言。确认之前超出通告上限的流收到 `RST_STREAM(REFUSED_STREAM)`。
 - SETTINGS 按线上顺序逐项校验。客户端拒绝服务端撤回已启用的 `SETTINGS_ENABLE_CONNECT_PROTOCOL`；收到的 `SETTINGS_NO_RFC7540_PRIORITIES` 在首帧后不得改变。即使同帧后续值恢复原值也报 `PROTOCOL_ERROR`，不确认该帧（RFC 9113 §6.5.3、RFC 8441 §3、RFC 9218 §2.1）。
-- 已关闭流不被记住：`nghttp2` 在回调前忽略的已退役流上的帧不计入 `max_non_progress_frames_`，也不推进 `received_stream_progress()`，由所有者的无活动时钟约束。关联流已不存在时到达的 PUSH_PROMISE，其承诺流以 CANCEL 复位；本端 GOAWAY 之后到达的 PUSH_PROMISE 被丢弃。PRIORITY 已弃用，合法帧不参与调度；流 ID 为 0 时仍触发连接级 `PROTOCOL_ERROR`（RFC 9113 §§5.3.2、6.3）。
+- 不逐个保留已关闭流：`nghttp2` 在回调前忽略的已退役流上的帧不计入 `max_non_progress_frames_`，也不推进 `received_stream_progress()`，由所有者的无活动时钟约束。关联流已不存在时到达的 PUSH_PROMISE，其承诺流以 CANCEL 复位，承诺流号和跳过的较低空闲推送流号都视为已关闭；本端 GOAWAY 之后到达的 PUSH_PROMISE 被丢弃。PRIORITY 已弃用，合法帧不参与调度；流 ID 为 0 时仍触发连接级 `PROTOCOL_ERROR`（RFC 9113 §§5.1、5.3.2、6.3）。
 - PUSH_PROMISE 必须显式携带非空 `:authority`，不能由 `Host` 代替。承诺字段畸形时以 `PROTOCOL_ERROR` 复位承诺流，不影响普通关联流。若关联流已是隧道，完成 HPACK 解码后还会以 `PROTOCOL_ERROR` 复位该隧道；此时合法的承诺流以 `CANCEL` 取消，畸形的仍以 `PROTOCOL_ERROR` 复位（RFC 9113 §§8.4、8.5）。
 
 客户端特有：
@@ -9718,9 +9719,9 @@ public:
 
   `stream_id()`、`action()`、`received_error()`、`error()`、`origin()` 为只读访问器。执行本地动作时发送 `received_error()` 原始值；判断错误时使用 `error()`，未知码按 `no_error` 处理。畸形消息（RFC 9114 §4.1.2）通常触发本地 STOP_SENDING 与 RESET_STREAM（`H3_MESSAGE_ERROR`）；因 FIN 缺少最终响应头时只复位发送方向。此后没有消息事件提及该流。
 - `http3_deferred_consume_event`：`read_stream()` 返回后 nghttp3 自行消费的流字节——被阻塞字段节解码后释放的分帧与 QPACK 输入，以及编解码器丢弃的 DATA（nghttp3 deferred_consume 语义）。无人持有，QUIC 拥有者应像 `credit_bytes_` 一样立即归还，不转为凭证。`http3_quic_connection` 自行处理该事件，从不发布它。
-- `http3_goaway_event`：对端发送 GOAWAY（[RFC 9114 §5.2](https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2)）。客户端收到时 `id()` 是服务端不会处理的首个请求流 ID；服务端收到时是客户端不再接受的首个推送 ID。仅对应角色的最大标识用 `std::nullopt` 表示排空预告（服务端发送 2^62−4，客户端发送 2^62−1）；即使是预告，标识本身仍在截断范围内。
+- `http3_goaway_event`：对端发送 GOAWAY（[RFC 9114 §5.2](https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2)）。客户端收到时 `id()` 是服务端不会处理的首个请求流 ID；服务端收到时是客户端不再接受的首个推送 ID。仅对应角色的最大标识用 `std::nullopt` 表示排空预告（服务端发送 2^62−4，客户端发送 2^62−1）；即使是预告，标识本身仍在截断范围内。若截止范围内已有请求收到最终响应头，即使流已退役，客户端也按 `H3_ID_ERROR` 关闭连接，不据此发布排空或重试事件。
 - `http3_datagram_event`：本编解码器已解码请求头的请求流上的 HTTP/3 Datagram（RFC 9297 §2.1）。`bytes()` / `text()` 为 Quarter Stream ID 之后的载荷（`const&&` 删除）：**`own_data_events_ == false`（默认）时借用传入 `read_datagram(payload)` 的外部输入缓冲**，调用方必须保持 `payload` 底层存储存活且不变，直到 `next_event()` 取出的该事件视图被消费或经 `take_*()` 提取；开启 `own_data_events_ == true`（`http3_quic_connection` 内部固定开启）时拥有字节副本。`take_bytes() &&` / `take_text() &&` 分别提取为 `std::vector<std::byte>` 或 `std::string`（跨表示或从借用视图复制时非 `noexcept`，分配失败抛 `std::bad_alloc`；成功后原事件载荷置为空视图）。仅可移动构造，不可赋值。
-- `origin_advertisement()`：对端 ORIGIN 帧（RFC 9412），类型 `http_origin_advertisement` 见 [`"ruvia/http_connection_advertisement.h"`](#api-http-connection-advertisement-h)。空的 Origin-Entry 与其他无法解析的 origin 一样单独忽略，后续有效条目仍可交付；长度截断仍是帧错误。
+- `origin_advertisement()`：对端 ORIGIN 帧（RFC 9412），类型 `http_origin_advertisement` 见 [`"ruvia/http_connection_advertisement.h"`](#api-http-connection-advertisement-h)。空的 Origin-Entry 与其他无法解析的 origin 一样单独忽略，后续有效条目仍可交付；条目长度超出帧内剩余字节时优先报告 `H3_FRAME_ERROR`，而非本地预算超限。
 
 #### 12.1.3 设置、输出、观察与选项类型
 
@@ -10040,7 +10041,7 @@ GOAWAY 的截止流号本身也在拒绝范围内。若服务端已将最后一�
 
 入站字段节按 QPACK 解码顺序通知 `field_observer_` 并计量。每个字段（含伪首部和被 HTTP 层过滤的字段）按名称字节数、值字节数再加 32 字节计入 `max_field_section_size_`。每个 1xx、最终头和 Trailer 独立计量；即使某字段已使消息无效，同节继续解码出的字段仍计入限额。超限时 `read_stream()` 返回 `protocol_error`，以 `H3_EXCESSIVE_LOAD` 终止连接。
 
-QPACK 动态表插入计数达到字段节要求后，受阻流才继续解码；单独更新容量不增加插入计数。服务端在最终 `GOAWAY` 后拒绝新请求时，按 QPACK 规则发送 `Stream Cancellation`，释放该流的动态表引用（RFC 9204 §§2.2.1、2.2.2.2、4.4.2）。
+QPACK 动态表插入计数达到字段节要求后，受阻流才继续解码；单独更新容量不增加插入计数。即使是空的 Trailer 字段节也必须带 QPACK 前缀；零长度 `HEADERS` 载荷导致 `QPACK_DECOMPRESSION_FAILED`（[RFC 9204 §4.5.1](https://www.rfc-editor.org/rfc/rfc9204.html#section-4.5.1)）。服务端在最终 `GOAWAY` 后拒绝新请求时，按 QPACK 规则发送 `Stream Cancellation`，释放该流的动态表引用（RFC 9204 §§2.2.1、2.2.2.2、4.4.2）。
 
 本地 Trailer 字段数和字节预算也在过滤前计量，包括未交付给应用的 `Host`、`Content-Length` 等字段。超出该预算时按流级消息错误处理，不把过滤后的子集作为正常消息结束交付。
 

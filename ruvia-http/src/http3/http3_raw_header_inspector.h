@@ -63,6 +63,10 @@ public:
         return phase_ != phase::frame_type || integer_.partial();
     }
 
+    [[nodiscard]] std::uint64_t remaining_payload() const noexcept {
+        return remaining_;
+    }
+
     // nghttp3 rejects unsupported push as soon as it sees a complete
     // length. Keep its last byte until the push ID is complete.
     std::optional<std::byte> deferred_push_length_;

@@ -77,7 +77,7 @@ bool is_valid_http_method_token(std::string_view method) noexcept {
 }
 
 bool is_http_method_safe(std::string_view method) noexcept {
-    return method == "GET" || method == "HEAD" || method == "OPTIONS" || method == "TRACE";
+    return method == "GET" || method == "HEAD" || method == "OPTIONS" || method == "TRACE" || method == "QUERY";
 }
 
 bool is_http_method_idempotent(std::string_view method) noexcept {

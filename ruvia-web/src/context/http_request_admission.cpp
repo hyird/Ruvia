@@ -263,6 +263,16 @@ http_request_admission http_response_tail::admit(const http_request_admission_in
         return admission;
     }
 
+    // RFC 10008 §§2–2.1: even an empty QUERY needs a media type. The
+    // resource, not the transport, checks the query against that type.
+    if (request.method() == "QUERY") {
+        const auto type = request.header("Content-Type");
+        if (!type || !is_valid_http_content_type_field_value(*type)) {
+            mark_rejected(http_request_rejection::error(http_status::bad_request, {}, "QUERY requires a valid Content-Type"));
+            return admission;
+        }
+    }
+
     // Expect extensions are valid HTTP syntax. The protocol reports the
     // semantic fact; this product implements only 100-continue and chooses the
     // RFC 9110-permitted 417 before reading request content.

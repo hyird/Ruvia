@@ -154,6 +154,25 @@ TEST(Ruvia, http2_malformed_push_on_connected_stream_resets_both_streams) {
     EXPECT_FALSE(peers.client_.connection_error());
 }
 
+TEST(Ruvia, http2_inflight_promise_after_parent_reset_closes_skipped_push_ids) {
+    using status = ruvia::http_submit_status;
+    http2_pair peers({.enable_push_ = true});
+    const auto parent = peers.send_request();
+    ASSERT_EQ(peers.client_.submit_reset(parent, ruvia::http2_error_code::cancel), status::accepted);
+    (void)take_frames(peers.client_);
+
+    const auto promise = push_promise_frame(parent, 4, request_block("GET", "/asset"));
+    ASSERT_EQ(peers.client_.feed(promise), ruvia::http2_feed_status::accepted);
+    EXPECT_FALSE(peers.client_.next_event());
+    EXPECT_EQ(ruvia::test::drain_output(peers.client_), rst_stream_frame(4, ruvia::http2_error_code::cancel));
+    for (const auto id : {2U, 4U}) {
+        EXPECT_EQ(peers.client_.submit_reset(id, ruvia::http2_error_code::cancel), status::closed);
+        EXPECT_EQ(peers.client_.submit_priority_update(id, {}), status::closed);
+    }
+    EXPECT_EQ(peers.client_.submit_priority_update(6, {}), status::invalid_state);
+    EXPECT_FALSE(peers.client_.wants_write());
+}
+
 TEST(Ruvia, http2_parent_reset_cancels_fragmented_push_and_keeps_hpack_state) {
     const std::string block(
         "\x82\x87\x01\x01"

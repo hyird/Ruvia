@@ -262,6 +262,9 @@ int http3_connection::impl::end_headers_callback(nghttp3_conn*, std::int64_t str
                 self.reject_received_message(*stream);
                 return;
             }
+            if (result != detail::binary_response_result::informational) {
+                self.highest_final_response_id_ = (std::max)(self.highest_final_response_id_, stream_id);
+            }
             if (result == detail::binary_response_result::cancel_request) {
                 ++self.received_stream_progress_;
                 self.reject_received_message(*stream, http3_error_code::request_cancelled, fin != 0);
@@ -359,8 +362,14 @@ void http3_connection::impl::report_goaway_unprocessed(std::int64_t goaway_id) {
 
 int http3_connection::impl::shutdown_callback(nghttp3_conn*, std::int64_t id, void* user_data) noexcept {
     auto& self = *static_cast<impl*>(user_data);
+    const bool client = self.role_ == http_connection_role::client;
+    // RFC 9114 §§4.1.1, 5.2: a final response contradicts an inclusive
+    // rejection cutoff. Do not derive retry events from that GOAWAY.
+    if (client && id <= self.highest_final_response_id_) {
+        (void)self.fail(http3_error_code::id_error);
+        return NGHTTP3_ERR_CALLBACK_FAILURE;
+    }
     return callback_guard(self, [&] {
-        const bool client = self.role_ == http_connection_role::client;
         const auto cutoff = static_cast<http_stream_id>(id);
         const bool notice = cutoff == (client ? NGHTTP3_SHUTDOWN_NOTICE_STREAM_ID : NGHTTP3_SHUTDOWN_NOTICE_PUSH_ID);
         self.drain_.mark_peer_draining();

@@ -688,6 +688,26 @@ TEST(Ruvia, http1_stream_commit_rejects_mixed_request_versions) {
     EXPECT_EQ(mismatched.error(), ruvia::http_response_head_error::response_plan_mismatch);
 }
 
+TEST(Ruvia, http1_stream_independent_plan_cannot_relax_request_persistence) {
+    for (const auto& [wire, expected] : {
+             std::pair{"GET / HTTP/1.1\r\nHost: example.test\r\nConnection: keep-alive\r\nConnection: ClOsE\r\n\r\n", http1_close_policy::close_after_response},
+             std::pair{"GET / HTTP/1.0\r\n\r\n", http1_close_policy::close_after_response},
+             std::pair{"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", http1_close_policy::allow_reuse}
+         }) {
+        const auto parsed = parse_http1_request_message(wire);
+        ASSERT_TRUE(parsed.complete());
+        const auto& request = parsed.state_.request();
+        const auto independent = ruvia::plan_http1_request_connection(request.protocol_version(), {.keep_alive_ = true});
+        const auto stream = ruvia::plan_http1_response_stream(request, independent, http1_close_policy::allow_reuse, ruvia::http1_request_body_consumption::complete);
+        ruvia::http_response response;
+        response.header("Content-Length", "3");
+        const auto prepared = ruvia::prepare_http1_response_stream_head(std::move(response), stream);
+        ASSERT_TRUE(prepared);
+        EXPECT_EQ(prepared->connection_plan().close_policy(), expected);
+        EXPECT_EQ(prepared->response().header("Connection"), expected == http1_close_policy::allow_reuse ? "keep-alive" : "close");
+    }
+}
+
 TEST(Ruvia, http1_connect_independent_plans_preserve_the_tunnel_boundary) {
     const auto parsed = parse_http1_request_message("CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n");
     ASSERT_TRUE(parsed.complete());

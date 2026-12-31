@@ -524,6 +524,36 @@ TEST(Ruvia, http3_qpack_deferred_data_is_owned_when_direct_data_is_borrowed) {
     EXPECT_TRUE(server.ended(0));
 }
 
+TEST(Ruvia, http3_headers_require_a_qpack_prefix_even_for_empty_trailers) {
+    for (const bool blocked : {false, true}) {
+        http3_peers peers;
+        http3_event_log request, response;
+        ASSERT_TRUE(peers.send_request(0, get_request_head, true, request));
+        std::string wire;
+        if (blocked) {
+            // Required Insert Count 1; the next frame's prefix is independent.
+            append_http3_wire_frame(wire, 1, std::string_view("\x02\0\xd9\x80", 4));
+        } else {
+            wire = wire_headers({{":status", "200"}});
+        }
+        append_http3_wire_frame(wire, 1, {});
+        const auto result = receive_http3_wire_response(peers, 0, wire, true, response);
+        EXPECT_EQ(result.error_code_, ruvia::http3_error_code::qpack_decompression_failed);
+        EXPECT_FALSE(response.ended(0));
+    }
+
+    http3_peers peers;
+    http3_event_log request, response;
+    ASSERT_TRUE(peers.send_request(0, get_request_head, true, request));
+    const auto valid = wire_headers({{":status", "200"}}) + wire_headers({});
+    ASSERT_EQ(receive_http3_wire_response(peers, 0, valid, true, response).status_, ruvia::http3_transport_status::accepted);
+    EXPECT_TRUE(response.ended(0));
+    ASSERT_TRUE(peers.send_request(4, get_request_head, true, request));
+    ASSERT_EQ(receive_http3_wire_response(peers, 4, "\x01", false, response).status_, ruvia::http3_transport_status::accepted);
+    EXPECT_EQ(receive_http3_wire_response(peers, 4, std::string_view("\0", 1), true, response).error_code_, ruvia::http3_error_code::qpack_decompression_failed);
+    EXPECT_FALSE(response.ended(4));
+}
+
 TEST(Ruvia, http3_quic_retirement_preserves_a_complete_qpack_blocked_response) {
     http3_peers peers({.settings_ = {.enable_h3_datagram_ = true}}, {.settings_ = {.enable_h3_datagram_ = true}});
     ASSERT_TRUE(peers.exchange_settings());
@@ -1296,6 +1326,29 @@ TEST(Ruvia, http3_client_reports_requests_beyond_goaway_and_decreasing_cutoffs_a
     }
 }
 
+TEST(Ruvia, http3_goaway_cannot_exclude_a_final_response_even_after_stream_retirement) {
+    for (const bool retired : {false, true}) {
+        http3_peers peers;
+        http3_event_log server, client;
+        ASSERT_TRUE(peers.send_request(0, get_request_head, true, server));
+        ASSERT_TRUE(peers.send_request(4, get_request_head, true, server));
+        for (const auto id : {4U, 0U}) {
+            ASSERT_TRUE(submit_no_content_response(peers.server_, id));
+            ASSERT_TRUE(peers.to_client(client));
+            ASSERT_TRUE(client.ended(id));
+            if (retired) {
+                ASSERT_EQ(peers.client_.close_stream(id, std::nullopt, std::nullopt), ruvia::http3_transport_status::accepted);
+            }
+        }
+        ASSERT_EQ(peers.client_.submit_request_head(8, get_request_head), ruvia::http_submit_status::accepted);
+        client.clear();
+        const auto result = receive_http3_wire(peers.client_, 3, wire_goaway(4), false, peers.timestamp_, client);
+        EXPECT_EQ(result.status_, ruvia::http3_transport_status::protocol_error);
+        EXPECT_EQ(result.error_code_, ruvia::http3_error_code::id_error);
+        EXPECT_TRUE(client.goaways_.empty() && client.unprocessed_.empty());
+    }
+}
+
 TEST(Ruvia, http3_request_rejected_retryability_depends_on_response_head) {
     {
         http3_peers peers;
@@ -1619,6 +1672,24 @@ TEST(Ruvia, http3_origin_ignores_empty_entries_and_preserves_control_frame_order
         wire.clear();
         append_http3_wire_frame(wire, 0x0c, std::string_view("\0\x02x", 3));
         EXPECT_EQ(receive_http3_wire(peers.client_, 3, wire, false, peers.timestamp_, log).error_code_, ruvia::http3_error_code::frame_error);
+    }
+}
+
+TEST(Ruvia, http3_origin_checks_entry_length_against_frame_before_local_budget) {
+    for (const bool truncated : {false, true}) {
+        auto client = ruvia::http3_connection::client({.settings_ = {.max_field_section_size_ = 8}});
+        std::uint64_t timestamp = 1;
+        http3_event_log log;
+        // Stream type, empty SETTINGS, then ORIGIN with a split 16-bit Origin-Len.
+        std::string control("\0\x04\0", 3);
+        std::string entry("\0\x09", 2);
+        entry.append(truncated ? 8 : 9, 'x');
+        append_http3_wire_frame(control, 0x0c, entry);
+        const std::string_view wire(control);
+        ASSERT_EQ(receive_http3_wire(client, 3, wire.substr(0, 6), false, timestamp, log).status_, ruvia::http3_transport_status::accepted);
+        const auto result = receive_http3_wire(client, 3, wire.substr(6), false, timestamp, log);
+        EXPECT_EQ(result.error_code_, truncated ? ruvia::http3_error_code::frame_error : ruvia::http3_error_code::excessive_load);
+        EXPECT_TRUE(log.origins_.empty());
     }
 }
 

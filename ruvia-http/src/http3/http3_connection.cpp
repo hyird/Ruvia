@@ -378,7 +378,9 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
             // RFC 9114 §§4.1, 4.1.2: FIN is not an unexpected frame.
             // Let nghttp3 check the frames, but keep a missing request or
             // final response (even after 1xx) local to the request stream.
-            const bool at_fin = fin && bytes.empty();
+            // nghttp3 skips zero-length trailers. Never let it publish a
+            // successful end for a field section the inspector failed to decode.
+            const bool at_fin = fin && bytes.empty() && inspector_error == 0;
             const bool missing_head = at_fin && track_bidi && !read_aborted && impl_->raw_header_inspector_.fin_before_final_headers(*native_id);
             auto* incomplete = missing_head ? (existing ? existing : &impl_->ensure_stream(*native_id)) : nullptr;
             const detail::scoped_value_guard input_scope(impl_->input_stream_id_, std::optional<std::int64_t>(*native_id));
@@ -414,6 +416,10 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
     }
     if (result < 0) {
         impl_->throw_if_no_memory(static_cast<int>(result));
+        // A missing QPACK prefix is not a decoded head missing pseudo-fields.
+        if (result == NGHTTP3_ERR_MALFORMED_HTTP_MESSAGING && inspector_error == NGHTTP3_ERR_QPACK_DECOMPRESSION_FAILED) {
+            return impl_->fail(inspector_error);
+        }
         // nghttp3 treats every push priority update as an unknown push ID,
         // even with a forbidden sender or missing ID (RFC 9218 §7.2).
         if (result == NGHTTP3_ERR_H3_ID_ERROR && (inspector_error == NGHTTP3_ERR_H3_FRAME_UNEXPECTED || inspector_error == NGHTTP3_ERR_H3_FRAME_ERROR)) {

@@ -52,9 +52,9 @@ enum class http_request_target_form : std::uint8_t {
 [[nodiscard]] std::string_view known_http_method_token(http_known_method method) noexcept;
 [[nodiscard]] bool is_valid_http_method_token(std::string_view method) noexcept;
 
-// RFC 9110 method properties over the exact, case-sensitive wire token. Unknown
-// extension methods are conservatively neither safe nor idempotent; TRACE is
-// recognized even though it is intentionally not a routable fixed enum member.
+// RFC 9110 §9.2 and RFC 10008 §2 use the exact, case-sensitive wire token.
+// TRACE and QUERY have defined properties even outside the fixed method enum.
+// Unrecognized methods are conservatively neither safe nor idempotent.
 [[nodiscard]] bool is_http_method_safe(std::string_view method) noexcept;
 [[nodiscard]] bool is_http_method_idempotent(std::string_view method) noexcept;
 

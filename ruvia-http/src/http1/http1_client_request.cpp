@@ -316,16 +316,12 @@ struct measured_request_head final {
     if (!is_valid_http_client_expectation(expectation, measured.content_indication_)) {
         return tl::unexpected(http1_client_request_prepare_error::expectation_without_content);
     }
-    if (measured.content_indication_ == http_request_content_indication::will_follow) {
-        const auto content_semantics = classify_http_request_content_semantics(method);
-        if (content_semantics == http_request_content_semantics::forbidden) {
-            return tl::unexpected(http1_client_request_prepare_error::content_forbidden_for_method);
-        }
-        // RFC 9110 section 9.3.7 requires the media description when generating
-        // OPTIONS content, not when forwarding an already received request.
-        if (field_source == http_request_field_source::generated && content_semantics == http_request_content_semantics::content_type_required && !measured.header_facts_.fields_.seen(detail::http_field_kind::content_type)) {
-            return tl::unexpected(http1_client_request_prepare_error::options_content_type_required);
-        }
+    const auto content_semantics = classify_http_request_content_semantics(method, measured.content_indication_);
+    if (content_semantics == http_request_content_semantics::forbidden) {
+        return tl::unexpected(http1_client_request_prepare_error::content_forbidden_for_method);
+    }
+    if (field_source == http_request_field_source::generated && content_semantics == http_request_content_semantics::content_type_required && !measured.header_facts_.fields_.seen(detail::http_field_kind::content_type)) {
+        return tl::unexpected(method == "OPTIONS" ? http1_client_request_prepare_error::options_content_type_required : http1_client_request_prepare_error::invalid_header);
     }
 
     measured.generate_connection_close_ = policy.close_policy_ == http1_close_policy::close_after_response && !measured.header_facts_.connection_options_.close();

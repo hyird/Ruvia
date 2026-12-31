@@ -379,6 +379,31 @@ TEST(Ruvia, http1_client_combines_cookie_fields_on_the_wire) {
     EXPECT_EQ(prepare_error({.headers_ = fields}), http1_client_request_prepare_error::header_too_large);
 }
 
+TEST(Ruvia, http_client_query_requires_media_type_even_without_content) {
+    const auto origin = http_origin_view(http_scheme::https, {.host_ = "example.test"});
+    constexpr http_header_view type[]{{"Content-Type", "application/sql"}};
+    for (const auto content : {http_request_content_plan::none(), http_request_content_plan::bytes(""), http_request_content_plan::streaming(0), http_request_content_plan::bytes("SELECT 1"), http_request_content_plan::streaming()}) {
+        http_request_head_view request{.method_ = "QUERY", .authority_ = "example.test", .content_ = content};
+        EXPECT_EQ(prepare_error(request), http1_client_request_prepare_error::invalid_header);
+#if defined(RUVIA_ENABLE_HTTP2)
+        auto client = http2_connection::client();
+        EXPECT_EQ(client.submit_request_head(request), tl::unexpected(http_submit_status::invalid_message));
+#endif
+        request.headers_ = type;
+        const prepared_fixture typed(origin, request);
+        const auto* prepared = std::get_if<prepared_http1_client_request>(&typed.result_);
+        ASSERT_NE(prepared, nullptr);
+        EXPECT_NE(prepared->head().find("\r\nContent-Type: application/sql\r\n"), std::string_view::npos);
+#if defined(RUVIA_ENABLE_HTTP2)
+        EXPECT_EQ(client.submit_request_head(request).value(), 1U);
+#endif
+    }
+    const prepared_fixture extension(origin, {.method_ = "query"});
+    const prepared_fixture forwarded(origin, {.method_ = "QUERY", .field_source_ = http_request_field_source::forwarded});
+    EXPECT_TRUE(std::holds_alternative<prepared_http1_client_request>(extension.result_));
+    EXPECT_TRUE(std::holds_alternative<prepared_http1_client_request>(forwarded.result_));
+}
+
 TEST(Ruvia, http1_client_disallows_generated_trace_credentials) {
     const auto origin = http_origin_view(http_scheme::https, {.host_ = "example.test"});
     for (const auto& field : {http_header_view{"Authorization", "Bearer example"}, {"proxy-Authorization", "Basic dGVzdA=="}, {"CoOkIe", "a=1"}}) {

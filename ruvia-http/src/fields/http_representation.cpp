@@ -216,8 +216,13 @@ http_representation_response_plan plan_http_representation_response(const http_r
         return http_representation_response_plan(http_representation_response_plan::full_type{options.normal_status_});
     };
     auto method = plan_http_conditional_method(request.known_method());
-    if (request.known_method() == http_known_method::unknown && !request.method().empty() && request.method() != "TRACE") {
-        method.evaluates_preconditions_ = true;
+    if (request.known_method() == http_known_method::unknown) {
+        if (request.method() == "QUERY") {
+            // RFC 10008 §§2.6, 2.8 and Appendix A.5: validate and slice the query result.
+            method = plan_http_conditional_method(http_known_method::get);
+        } else {
+            method.evaluates_preconditions_ = !request.method().empty() && request.method() != "TRACE";
+        }
     }
     if (!method.evaluates_preconditions_ || (!options.normal_status_.is_successful() && options.normal_status_ != http_status::precondition_failed)) {
         return make_full();

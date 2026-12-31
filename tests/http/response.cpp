@@ -161,7 +161,7 @@ TEST(Ruvia, representation_response_plan_eligibility_method_roles_and_precedence
     for (const std::string_view m : {"OPTIONS", "CONNECT", "TRACE"}) {
         EXPECT_TRUE(is_full(plan_for(m, {{"If-None-Match", "*"}, {"If-Match", R"("stale")"}, {"Range", "bytes=2-4"}}, kRep, kRangeOpts)));
     }
-    for (const std::string_view m : {"POST", "PUT", "PATCH", "DELETE", "PROPFIND", "UPDATE", "MERGE", "get", "trace"}) {
+    for (const std::string_view m : {"POST", "PUT", "PATCH", "DELETE", "PROPFIND", "UPDATE", "MERGE", "get", "trace", "query"}) {
         EXPECT_EQ(plan_for(m, {{"If-None-Match", "*"}}, {.length_ = 10}).status(), http_status::precondition_failed);
         EXPECT_EQ(plan_for(m, {{"If-None-Match", R"(W/"v1")"}}).status(), http_status::precondition_failed);
         EXPECT_EQ(plan_for(m, {{"If-Match", R"(W/"v1")"}}).status(), http_status::precondition_failed);
@@ -192,6 +192,18 @@ TEST(Ruvia, representation_response_plan_eligibility_method_roles_and_precedence
         }
     }
     EXPECT_THROW((void)ruvia::plan_http_representation_response(make_req("GET"), kRep, {.range_policy_ = static_cast<ruvia::http_range_request_policy>(99)}), std::invalid_argument);
+}
+
+TEST(Ruvia, representation_response_plan_query_validates_and_ranges_the_equivalent_resource) {
+    constexpr http_header_view type{"Content-Type", "application/sql"};
+    EXPECT_EQ(plan_for("QUERY", {type, {"If-Modified-Since", kDate}}).status(), http_status::not_modified);
+    EXPECT_EQ(plan_for("QUERY", {type, {"If-None-Match", R"(W/"v1")"}, {"Range", "bytes=2-4"}}, kRep, kRangeOpts).status(), http_status::not_modified);
+    EXPECT_EQ(plan_for("QUERY", {type, {"If-Match", R"("stale")"}}).status(), http_status::precondition_failed);
+    const auto partial = plan_for("QUERY", {type, {"Range", "bytes=2-4"}, {"If-Range", R"("v1")"}}, kRep, kRangeOpts);
+    ASSERT_NE(partial.partial(), nullptr);
+    EXPECT_TRUE(partial.authorized_by_if_range() && partial.partial()->offset_ == 2U && partial.partial()->length_ == 3U);
+    EXPECT_EQ(plan_for("QUERY", {type, {"Range", "bytes=20-"}}, kRep, kRangeOpts).status(), http_status::range_not_satisfiable);
+    EXPECT_TRUE(is_full(plan_for("QUERY", {type, {"Range", "bytes=20-"}, {"If-Range", R"("stale")"}}, kRep, kRangeOpts)));
 }
 
 TEST(Ruvia, representation_response_plan_ranges_coded_representations_if_range_and_lifetime) {

@@ -346,15 +346,9 @@ private:
 // the complete request body before streaming passes `complete`; the parser's
 // body plan still describes the original request framing, so planning for an
 // unread body passes `body_plan_.consumption_if_unread()`.
-[[nodiscard]] inline http1_response_stream_plan plan_http1_response_stream(const http_request& request, http1_request_connection_plan connection_plan, http1_close_policy close_policy, http1_request_body_consumption consumption) noexcept {
-    const auto framing = request.protocol_version() == http_protocol_version::http11 ? http1_framing_kind::chunked : http1_framing_kind::close_delimited;
-    // A separately planned connection need not have come from the parser.
-    const auto method = request.known_method();
-    if (method == http_known_method::connect) {
-        connection_plan = connection_plan.with_tunnel_request();
-    }
-    return http1_response_stream_plan(framing, apply_request_body_consumption(connection_plan, consumption), close_policy, method);
-}
+// An independent connection plan can require closure, never override a
+// request that does not permit persistence (RFC 9112 §§9.3, 9.6).
+[[nodiscard]] http1_response_stream_plan plan_http1_response_stream(const http_request& request, http1_request_connection_plan connection_plan, http1_close_policy close_policy, http1_request_body_consumption consumption) noexcept;
 
 [[nodiscard]] inline http1_response_stream_plan plan_http1_response_stream(const http1_parsed_request& parsed_value, http1_close_policy close_policy, http1_request_body_consumption consumption) noexcept {
     return plan_http1_response_stream(parsed_value.request_, parsed_value.connection_plan_, close_policy, consumption);

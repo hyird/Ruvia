@@ -191,6 +191,7 @@ public:
     bool liveness_ping_outstanding_{false};
     std::uint32_t last_peer_stream_id_{0};
     std::uint32_t highest_peer_stream_id_{0};
+    std::uint32_t highest_processed_request_id_{0};
     std::uint32_t active_local_request_streams_{0};
     std::uint32_t active_peer_request_streams_{0};
 
