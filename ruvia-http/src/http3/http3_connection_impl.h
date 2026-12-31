@@ -86,6 +86,7 @@ public:
         normal,
         rejected_message,
         rejected_datagram,
+        incomplete_request,
         unprocessed,
     };
 
@@ -209,6 +210,9 @@ public:
             return disposition_ == stream_disposition::unprocessed;
         }
         [[nodiscard]] std::optional<http3_error_code> rejection_error() const noexcept {
+            if (disposition_ == stream_disposition::incomplete_request) {
+                return http3_error_code::request_incomplete;
+            }
             if (disposition_ == stream_disposition::rejected_datagram) {
                 return http3_error_code::datagram_error;
             }

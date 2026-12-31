@@ -487,6 +487,16 @@ bool http3_raw_header_inspector::incomplete_stream_type(std::int64_t stream_id) 
     return reader && reader->partial();
 }
 
+bool http3_raw_header_inspector::fin_before_request_headers(std::int64_t stream_id) const noexcept {
+    if (role_ != http_connection_role::server || (stream_id & 3) != 0) {
+        return false;
+    }
+    const auto* stream = bidi_streams_.find(stream_id);
+    // Complete HEADERS can still be waiting for QPACK instructions. A
+    // truncated frame, on the other hand, is a connection error (§7.1).
+    return !stream || (stream->phase_ == section_phase::head && !stream->blocked_ && !stream->rejected_ && !stream->read_aborted_ && !stream->frame_scanner_.partial_frame());
+}
+
 int http3_raw_header_inspector::inspect_fin(std::int64_t stream_id) const noexcept {
     if ((stream_id & 2) != 0) {
         // Includes FIN on the last byte of the type (RFC 9114 §6.2.1, RFC 9204 §4.2).

@@ -363,8 +363,9 @@ enum class http_cache_validator_match : std::uint8_t { none,
 // syntax do not match. Otherwise atomically replaces eligible stored fields.
 // Content-Language can be updated without changing the stored content
 // (RFC 9111 sections 3.2 and 4.3.4).
+// The RFC 850 reference applies to both responses, as in match_http_cache_validators.
 // Inputs may alias wholly or in part. No CDN policy is inferred.
-[[nodiscard]] bool merge_http_304_response_headers(editable_http_headers cached_headers, const http_header_range_view& not_modified_headers);
+[[nodiscard]] bool merge_http_304_response_headers(editable_http_headers cached_headers, const http_header_range_view& not_modified_headers, std::optional<std::time_t> rfc850_reference = std::nullopt);
 
 // Reuses representation ETag semantics when a cache transforms content coding.
 // Invalid or repeated tags reject without mutation; absence is a no-op success.

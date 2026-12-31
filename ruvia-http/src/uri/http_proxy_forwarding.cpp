@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "fields/http_field_text.h"
+#include "message/http_connection_fields.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_field_syntax.h"
@@ -53,9 +54,11 @@ template <typename normalize_type>
 }
 
 template <typename next_output_type>
-void write_non_standard_connection_options(std::span<const std::string_view> tokens, next_output_type next_output) {
+void write_non_standard_connection_options(std::span<const std::string_view> tokens, http_field_list_role role, next_output_type next_output) {
     for (const auto token : tokens) {
-        if (is_http_standard_connection_option(token)) {
+        // Keep every received nomination for stripping, but never generate
+        // an option that the sender would reject (RFC 9110 §7.6.1).
+        if (is_http_standard_connection_option(token) || (role == http_field_list_role::sender && detail::http_connection_option_conflicts_with_managed_field(token))) {
             continue;
         }
         auto& output = next_output(token.size());
@@ -73,21 +76,26 @@ std::string_view normalize_http_proxy_request_target(http_known_method method, b
         return target;
     }
     const auto scheme_sep = target.find("://");
-    if (scheme_sep == std::string_view::npos || !detail::is_valid_uri_scheme(target.substr(0, scheme_sep))) {
+    const auto scheme = target.substr(0, scheme_sep);
+    if (scheme_sep == std::string_view::npos || !detail::is_valid_uri_scheme(scheme)) {
         return target;
     }
+    // Do not turn a malformed absolute-form into a usable path or "*"
+    // by discarding an invalid authority (RFC 9112 §3.2, RFC 9110 §4.2).
     const auto remainder = target.substr(scheme_sep + 3U);
-    const auto path_or_query = remainder.find_first_of("/?");
-    if (remainder.empty() || path_or_query == 0) {
+    const auto authority = remainder.substr(0, remainder.find_first_of("/?"));
+    const bool http = detail::http_uri_scheme_default_port(scheme) != 0;
+    if (authority.empty() || !(http ? detail::is_valid_host_header(authority) : detail::is_valid_uri_authority(authority))) {
         return target;
     }
-    if (path_or_query == std::string_view::npos) {
+    const auto suffix = remainder.substr(authority.size());
+    if (suffix.empty()) {
         return method == http_known_method::options ? std::string_view("*") : std::string_view("/");
     }
-    if (remainder[path_or_query] == '/') {
-        return remainder.substr(path_or_query);
+    if (!detail::parse_uri_path_query(suffix, detail::uri_path_kind::component, http_request_target_policy::proxy_preserve_utf8)) {
+        return target;
     }
-    return compose_proxy_target_with_query("/", remainder.substr(path_or_query + 1), storage);
+    return suffix.front() == '/' ? suffix : compose_proxy_target_with_query("/", suffix.substr(1), storage);
 }
 
 std::string_view normalize_http_proxy_request_target(const http_request& request, std::string& storage) {
@@ -255,7 +263,7 @@ bool http_connection_nominated_fields::contains(std::string_view field_name) con
 
 std::vector<std::string> http_connection_nominated_fields::non_standard_options() const {
     std::vector<std::string> result;
-    write_non_standard_connection_options(tokens(), [&result](std::size_t size) -> std::string& {
+    write_non_standard_connection_options(tokens(), http_field_list_role::recipient, [&result](std::size_t size) -> std::string& {
         auto& option = result.emplace_back();
         option.reserve(size);
         return option;
@@ -269,7 +277,7 @@ std::string http_connection_nominated_fields::rebuild_connection_field(http_conn
         output.append("Upgrade");
     }
     if (options.include_non_standard_) {
-        write_non_standard_connection_options(tokens(), [&output](std::size_t) -> std::string& {
+        write_non_standard_connection_options(tokens(), http_field_list_role::sender, [&output](std::size_t) -> std::string& {
             if (!output.empty()) {
                 output.append(", ");
             }

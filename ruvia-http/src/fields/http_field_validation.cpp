@@ -217,6 +217,25 @@ template <typename forbidden_name_type>
     return false;
 }
 
+[[nodiscard]] bool valid_generated_credentials(std::string_view value) noexcept {
+    // RFC 9110 §11.4: exactly one scheme, with either token68 or a parameter list.
+    const auto scheme = http_token_prefix_size(value);
+    if (scheme == 0 || scheme == value.size()) {
+        return scheme != 0;
+    }
+    if (value[scheme] != ' ') {
+        return false;
+    }
+    const auto start = value.find_first_not_of(' ', scheme);
+    if (start == std::string_view::npos || value[start] == '\t') {
+        return false;
+    }
+    value.remove_prefix(start);
+    return is_valid_http_token68(value) || http_visit_list_members(value, http_field_list_role::sender, [](std::string_view member) noexcept {
+        return generated_auth_param_name(member).empty() ? http_field_list_parse_status::malformed : http_field_list_parse_status::ok;
+    }) == http_field_list_parse_status::ok;
+}
+
 // User-Agent and Server share product *( RWS ( product / comment ) )
 // (RFC 9110 §§10.1.5, 10.2.4).
 [[nodiscard]] bool valid_generated_product_list(std::string_view value) noexcept {
@@ -355,6 +374,16 @@ http_etag_list_match_result http_parse_etag_list(std::string_view values, http_f
     return {true, matched};
 }
 
+std::string_view generated_auth_param_name(std::string_view member) noexcept {
+    // Generators must not include BWS around '=' (RFC 9110 §5.6.3).
+    const auto equals = member.find('=');
+    const auto name = member.substr(0, equals);
+    if (equals == std::string_view::npos || !is_valid_http_header_name(name) || !is_http_token_or_quoted_string(member.substr(equals + 1))) {
+        return {};
+    }
+    return name;
+}
+
 bool is_valid_http_origin_field_value(std::string_view value, http_field_list_role role) noexcept {
     value = http_trim_ows(value);
     if (value == "null") {
@@ -380,6 +409,9 @@ bool request_field_state::valid_value(http_field_kind kind, std::string_view val
         return application_role_ == http_field_list_role::recipient || valid_generated_negotiation_field(kind, value);
     }
     switch (kind) {
+        case http_field_kind::authorization:
+        case http_field_kind::proxy_authorization:
+            return application_role_ == http_field_list_role::recipient || valid_generated_credentials(value);
         case http_field_kind::max_forwards:
             return application_role_ == http_field_list_role::recipient || parse_http_max_forwards_value(value).has_value();
         case http_field_kind::user_agent:

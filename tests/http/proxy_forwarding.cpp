@@ -122,6 +122,25 @@ TEST(RuviaHttpPublicApi, hop_by_hop_fields_and_connection_nomination) {
     EXPECT_EQ(parse_http_connection_nominated_fields(over_padded).status(), http_connection_fields_status::budget_exceeded);
 }
 
+TEST(RuviaHttpPublicApi, proxy_rebuild_omits_prohibited_connection_options_but_still_strips_nominated_fields) {
+    const auto received = parse_http_connection_nominated_fields("Cache-Control, X-Hop, aUtHoRiZaTiOn, Upgrade, Content-Length, Host, Forwarded");
+    ASSERT_EQ(received.status(), http_connection_fields_status::valid);
+    for (const auto name : {"cache-control", "Authorization", "Content-Length", "Host", "Forwarded", "X-Hop"}) {
+        EXPECT_TRUE(is_http_hop_by_hop_or_nominated_field(name, received)) << name;
+    }
+    EXPECT_EQ(received.rebuild_connection_field(), "x-hop");
+    EXPECT_EQ(received.rebuild_connection_field({.upgrade_ = http_upgrade_field_policy::retain}), "Upgrade, x-hop");
+    EXPECT_TRUE(parse_http_connection_nominated_fields("Cache-Control, Content-Type").rebuild_connection_field().empty());
+}
+
+TEST(RuviaHttpPublicApi, proxy_target_normalization_does_not_repair_invalid_absolute_form) {
+    for (const std::string_view target : {"http://:8080/a", "HTTPS://:443?x", "https://user@example.test/ok", "http://[::1/ok", "http://example.test:bad/", "https://example.test#part", "http://example.test/p?#", "http://example.test/%zz"}) {
+        EXPECT_EQ(normalize_http_proxy_request_target("OPTIONS", target), target) << target;
+    }
+    EXPECT_EQ(normalize_http_proxy_request_target("GET", "https://[::1]:00443/a/../[raw]?q=%23"), "/a/../[raw]?q=%23");
+    EXPECT_EQ(normalize_http_proxy_request_target("GET", "custom://user@example.test/a?"), "/a?");
+}
+
 TEST(RuviaHttpPublicApi, proxy_target_normalization_and_max_forwards) {
     for (const auto& [method, input, expected] : std::array<std::tuple<std::string_view, std::string_view, std::string_view>, 11>{{{"GET", "http://example.com:8080/a/b?x=1", "/a/b?x=1"}, {"GET", "https://example.com", "/"}, {"GET", "https://example.com?foo=bar", "/?foo=bar"}, {"GET", "/already/origin", "/already/origin"}, {"OPTIONS", "/path?", "/path?"}, {"OPTIONS", "http://example.com/path?", "/path?"}, {"OPTIONS", "http://example.test:8080", "*"}, {"OPTIONS", "http://example.test:8080/", "/"}, {"OPTIONS", "http://example.test:8080?", "/?"}, {"OPTIONS", "http://example.test:8080/?mode=status", "/?mode=status"}, {"options", "http://example.test:8080", "/"}}}) {
         EXPECT_EQ(normalize_http_proxy_request_target(method, input), expected);

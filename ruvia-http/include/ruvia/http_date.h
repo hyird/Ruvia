@@ -42,7 +42,9 @@ inline constexpr std::size_t rfc3339_utc_max_size = 27;
 
 // Parses an RFC 3339 date-time (UTC 'Z'/'z' or explicit ±HH:MM offset). A
 // fractional part may contain any positive number of digits; the result is
-// floored to UTC microseconds. Returns std::nullopt for invalid input.
+// floored to UTC microseconds. Announced positive leap seconds map to the
+// last microsecond before the following UTC midnight, as in utc_clock::to_sys.
+// Returns std::nullopt for invalid input.
 [[nodiscard]] std::optional<std::chrono::sys_time<std::chrono::microseconds>> parse_rfc3339_utc(std::string_view value) noexcept;
 
 // Formats a UTC timestamp in RFC 3339 form ("YYYY-MM-DDTHH:MM:SS[.fff[fff]]Z")

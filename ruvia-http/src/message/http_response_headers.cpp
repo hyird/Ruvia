@@ -215,12 +215,11 @@ bool has_http_response_challenge(const http_response_headers& headers, std::stri
                 // Neither a bare scheme nor token68 can take more parameters.
                 return http_field_list_parse_status::malformed;
             }
-            // Generators must not include BWS around '=' (§5.6.3).
-            const auto equals = member.find('=');
-            if (equals == std::string_view::npos || !is_valid_http_header_name(member.substr(0, equals)) || !is_http_token_or_quoted_string(member.substr(equals + 1))) {
+            const auto parameter = generated_auth_param_name(member);
+            if (parameter.empty()) {
                 return http_field_list_parse_status::malformed;
             }
-            parameters.append(member.substr(0, equals));
+            parameters.append(parameter);
             return http_field_list_parse_status::ok;
         });
         if (status != http_field_list_parse_status::ok) {

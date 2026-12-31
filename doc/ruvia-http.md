@@ -1855,7 +1855,7 @@ inline constexpr std::size_t civil_date_wire_size = 10;
 | `parse_http_date(value, rfc850_reference)` | 解析 IMF-fixdate、RFC 850 与 asctime（RFC 9110 §5.6.7）。年份不得早于 1900，星期须与日期一致，秒值 `60` 只在 `23:59:60` 接受。RFC 850 的两位年份需要调用方提供 `rfc850_reference` 作为未来 50 年滚动窗口基准（取不晚于 `*rfc850_reference + 50 年` 的最晚有效匹配日期，跨世纪按公历闰年校验）；默认不提供时拒绝 RFC 850 输入，不读取系统时钟。日期无效或超出 `time_t` 范围返回 `std::nullopt`。 |
 | `enum class rfc3339_subsecond_precision : std::uint8_t` | `seconds`（0 位）、`milliseconds`（3 位）、`microseconds`（6 位）。 |
 | `rfc3339_utc_max_size` | `27`：4 位年份微秒精度 RFC 3339 UTC 时间戳（`YYYY-MM-DDTHH:MM:SS.ffffffZ`）的最大线上字节宽度。 |
-| `parse_rfc3339_utc(std::string_view)` | 解析 RFC 3339 日期时间（UTC `Z`/`z` 或 `±HH:MM` 偏移），向下截断至 `std::chrono::sys_time<std::chrono::microseconds>`，非法返回 `std::nullopt`。 |
+| `parse_rfc3339_utc(std::string_view)` | 解析 RFC 3339 日期时间（UTC `Z`/`z` 或 `±HH:MM` 偏移），向下截断至 `std::chrono::sys_time<std::chrono::microseconds>`，非法返回 `std::nullopt`。秒值 `60` 按偏移换算后须对应[已公布的正闰秒](https://hpiers.obspm.fr/iers/bul/bulc/Leap_Second.dat)（内置至 IERS 公告 C 72，[RFC 3339 §5.7](https://www.rfc-editor.org/rfc/rfc3339.html#section-5.7)）。`sys_time` 无法表示闰秒，整个闰秒按 `utc_clock::to_sys` 规则映射到次日 UTC 零点前的最后一微秒。 |
 | `format_rfc3339_utc_to(tp, std::span<char, rfc3339_utc_max_size>, precision)` / `format_rfc3339_utc(tp, precision)` | 无分配或拥有式格式化年份 `0000..9999` 的 UTC 时间戳（含从更粗粒度 `sys_time<duration_type>` 重载转换前的源域范围校验）；越界或精度非法返回 `std::nullopt`。 |
 | `civil_date_wire_size` / `try_parse_civil_date(text)` | 精确解析 10 字节 `YYYY-MM-DD` 公历日期（年份 `0000..9999`，按该年公历校验月份与天数）；非法返回 `std::nullopt`。 |
 
@@ -2600,6 +2600,7 @@ enum class http_request_head_kind : std::uint8_t {
 - `Content-Language` 描述表示的目标受众所用的自然语言，不必列出内容中出现的所有语言。值为语言标签列表（如 `zh-Hant-TW, en`），不接受 `*` 或权重。空列表只能单独一行。检查标签结构、重复变体和重复扩展标识符，支持私用和历史保留标签，不查询 IANA 注册表（[RFC 9110 §8.5](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.5)、[RFC 5646 §2](https://www.rfc-editor.org/rfc/rfc5646.html#section-2)）。
 - `Date` 和 `Max-Forwards` 各只允许一行；前者使用 IMF-fixdate，后者为非空十进制数字串，允许前导零（§§5.3、5.6.7、6.6.1、7.6.2）。
 - `User-Agent` 以产品名开头，可紧跟 `/版本`，名称与版本均为非空 token。后续产品或注释前至少有一个 SP 或 HTAB；括号注释可嵌套并支持反斜线转义（RFC 9110 §§5.6.5、10.1.5）。
+- `Authorization`、`Proxy-Authorization` 必须是单个认证方案名，可用一个或多个 SP 后接 `token68` 或逗号分隔的 `名称=值` 列表。值为 token 或带引号字符串，等号两侧不得有空白。这里只检查通用语法，不解释具体方案；转发时保留原值（[RFC 9110 §§11.2、11.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-11.4)）。
 - `Origin` 为 `null` 或以单个空格分隔的序列化来源列表，不得连续重复同一来源（RFC 6454 §§7.1、7.3）。
 - `Forwarded` 各行是非空的逗号列表。每个元素可用分号分隔参数，同一元素内参数名不得重复（不区分大小写）。校验 `for` / `by` 节点、`host` 和 `proto`，保留合法扩展参数（RFC 7239 §§4–6）。
 - `Referer`、`Content-Location` 各只允许一行，值为绝对或相对 URI 引用，不得带片段。HTTP(S) 及继承方案的 `//` 引用要求非空主机且不得带用户信息；`Referer` 对其他方案也禁止用户信息（RFC 9110 §§4.2、8.7、10.1.3）。`Capsule-Protocol` 只允许一个结构化布尔项（RFC 9297 §3.4）。
@@ -4804,7 +4805,7 @@ void normalize_http_proxy_request_target(const http_request&& request, std::stri
 }
 ```
 
-- 文本重载：absolute-form（`scheme://authority...`，scheme 合法且 authority 非空）转为 origin-form，路径为空时补 `/`；`OPTIONS` 且路径和查询都未指定时转为 `*`。空目标、`/` 开头、`*`、`CONNECT` 方法以及其他形式原样保留。字符串方法先经 `classify_http_method` 分类。
+- 文本重载：将合法的 `scheme://authority...` 转为 origin-form，路径为空时补 `/`；`OPTIONS` 且路径和查询都未指定时转为 `*`。路径和查询按 `proxy_preserve_utf8` 检查。非法 authority、片段或错误转义原样返回，不能把返回值当作已验证的目标；转发前须拒绝非法目标（[RFC 9112 §3.2](https://www.rfc-editor.org/rfc/rfc9112.html#section-3.2)）。空目标、`/` 开头、`*`、`CONNECT` 方法以及其他形式原样保留。字符串方法先经 `classify_http_method` 分类。
 - `http_request` 重载：authority-form 请求返回 `authority()`；否则返回 `path()` 并保留查询。两种重载均保留显式的空查询分隔符 `?`（RFC 3986 §6.2.3）。
 - 返回拥有型字符串；可能因分配抛出 `std::bad_alloc`。
 - 带 `storage` 参数的重载返回借用视图。路径和查询已相邻时直接借用输入，不修改 `storage`；需要补 `/` 或重新拼接时借用 `storage`。对应存储失效后不得继续使用视图。
@@ -4944,7 +4945,7 @@ http_connection_nominated_fields parse_http_connection_nominated_fields(std::ini
 | `has_close()` / `has_keep_alive()` / `has_upgrade()` / `has_te()` | 是否出现 `close` / `keep-alive` / `Upgrade` / `TE`。 |
 | `empty()` / `size()` / `tokens()` | token 集合；`tokens()` 借用本对象，右值重载删除。 |
 | `non_standard_options()` | 不属于标准连接选项（见 `is_http_standard_connection_option`）的 token 的 ASCII 小写副本。 |
-| `rebuild_connection_field(options)` | 生成转发用的 `Connection` 值：`options.upgrade_ == http_upgrade_field_policy::retain` 且提名了 `Upgrade` 时以 `Upgrade` 开头；`options.include_non_standard_` 时追加非标准 token 的 ASCII 小写形式（`", "` 分隔）。可能返回空串。 |
+| `rebuild_connection_field(options)` | 生成转发用的 `Connection` 值：`options.upgrade_ == http_upgrade_field_policy::retain` 且提名了 `Upgrade` 时以 `Upgrade` 开头；`options.include_non_standard_` 时追加允许发送的非标准 token 的 ASCII 小写形式（`", "` 分隔）。不再提名端到端、分帧和路由等受保护字段；接收时仍按全部提名剥离字段（[RFC 9110 §7.6.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.1)）。可能返回空串。 |
 | `parse_http_connection_nominated_fields(...)` | 以默认构造的集合调用 `update(value)` 或 `update_headers(headers)` 后返回；左值来源标注 `RUVIA_LIFETIMEBOUND`，临时拥有型来源与 `initializer_list` 重载 `= delete`。 |
 | `is_http_hop_by_hop_field_name(name)` | 转发时移除的逐跳字段：`Connection`、`Keep-Alive`、`Proxy-Connection`、`TE`、`Transfer-Encoding`、`Trailer`、`Upgrade`、`Proxy-Authenticate`、`Proxy-Authorization`、`Proxy-Authentication-Info`（大小写不敏感）。`Authentication-Info` 仍为端到端字段。 |
 | `is_http_standard_connection_option(option)` | `close` 或上述逐跳字段名（含 `keep-alive`）。 |
@@ -5843,7 +5844,7 @@ void sanitize_http_304_response_headers(editable_http_headers headers) noexcept;
 
 enum class http_cache_validator_match : std::uint8_t { none, unvalidated, weak, strong };
 [[nodiscard]] http_cache_validator_match match_http_cache_validators(const http_header_range_view& cached_headers, const http_header_range_view& validating_headers, std::optional<std::time_t> rfc850_reference = std::nullopt) noexcept;
-[[nodiscard]] bool merge_http_304_response_headers(editable_http_headers cached_headers, const http_header_range_view& not_modified_headers);
+[[nodiscard]] bool merge_http_304_response_headers(editable_http_headers cached_headers, const http_header_range_view& not_modified_headers, std::optional<std::time_t> rfc850_reference = std::nullopt);
 [[nodiscard]] bool weaken_http_cache_etag(editable_http_headers headers);
 ```
 
@@ -5851,7 +5852,7 @@ enum class http_cache_validator_match : std::uint8_t { none, unvalidated, weak, 
 | --- | --- |
 | `is_http_304_forbidden_header(name)` | 大小写不敏感地判断本库发送 `304` 时排除的字段：`Content-Type`、`Content-Length`、`Content-Range`、`Content-Encoding`、`Content-Language`、`Content-Disposition`、`Content-MD5`、`Content-Digest`、`Repr-Digest`、`Digest`、`Transfer-Encoding`、`Trailer`、`Forwarded`。该列表是本库发送策略，不是 RFC 对所有 `304` 的通用字段禁令。 |
 | `sanitize_http_304_response_headers(headers)` | 删除上述全部字段；不会失败 |
-| `merge_http_304_response_headers(cached, not_modified)` | RFC 9111 §3.2、§4.3.4 刷新：只采用名称与值合法、非逐跳、未被 `Connection` 提名（见 [`"ruvia/http_proxy_forwarding.h"`](#api-http-proxy-forwarding-h)）的字段。缓存合并继续保护上表中除 `Content-Language` 外的字段；`Content-Language` 可更新而不改动正文。出现的字段名替换存储块的全部同名行；列表按 `304` 的原顺序写回，未出现的字段保留（`Age` 除外）。重复 `Expires` 只取首行（§4.2.1）；`Date`、`ETag`、`Content-Location`、`Last-Modified`、`Retry-After` 只保留末行。输入可整体或部分借用存储块。所有支持的目标均保证全部成功或原子回滚至原样；可能抛出 `std::bad_alloc`。 |
+| `merge_http_304_response_headers(cached, not_modified, rfc850_reference = std::nullopt)` | RFC 9111 §3.2、§4.3.4 刷新：按下一行的 `rfc850_reference` 解释两方的日期校验器。只采用名称与值合法、非逐跳、未被 `Connection` 提名（见 [`"ruvia/http_proxy_forwarding.h"`](#api-http-proxy-forwarding-h)）的字段。缓存合并继续保护上表中除 `Content-Language` 外的字段；`Content-Language` 可更新而不改动正文。出现的字段名替换存储块的全部同名行；列表按 `304` 的原顺序写回，未出现的字段保留（`Age` 除外）。重复 `Expires` 只取首行（§4.2.1）；`Date`、`ETag`、`Content-Location`、`Last-Modified`、`Retry-After` 只保留末行。输入可整体或部分借用存储块。所有支持的目标均保证全部成功或原子回滚至原样；可能抛出 `std::bad_alloc`。 |
 | `match_http_cache_validators(cached, validating, rfc850_reference = std::nullopt)` | 双方都有 ETag 时，opaque-tag 不同则拒绝。新强标签与存储强标签精确匹配即可；存储的是同值弱标签时，须另有匹配的强 `Last-Modified`。新弱标签须通过弱比较；若 `304` 同时提供强 `Last-Modified`，还须匹配存储的强日期，匹配强度为 `strong`。存储响应无 ETag 时，若 `304` 新增合法 ETag（强或弱），双方相同且均以 `Date` 证实为强校验器的 `Last-Modified` 可识别该表示（RFC 9111 §4.3.4）。无新 ETag 时按 `Last-Modified` 匹配；`304` 的强日期不能仅凭存储的弱日期刷新响应。`rfc850_reference` 为回退解析 `Last-Modified` / `Date` HTTP-date 时传给 [`parse_http_date`](#api-http-date-h) 的 RFC 850 两位年份 50 年滚动窗口基准（默认 `std::nullopt` 拒绝 RFC 850 日期）；闰秒与下一秒不相等，库以 60 秒为时钟安全余量并计入闰秒（RFC 9110 §8.8.2.2）。显式 Content-Encoding 须按存储编码栈的顺序匹配；`x-gzip` / `gzip`、`x-compress` / `compress` 各自等价，缺省则保留存储编码。返回 `none` 表示不匹配，`unvalidated` 表示双方均无校验器。 |
 | `weaken_http_cache_etag(headers)` | 编码转换后复用实体标签规则弱化 ETag；重复或非法标签拒绝且不修改，缺省或已经弱化成功。 |
 
@@ -9911,6 +9912,7 @@ public:
 | `next_event()` | 取出下一个事件；无事件时返回 `std::nullopt`。传输动作事件以 `origin()` 区分须执行的本地命令与已应用的对端通知。 |
 
 - 在收全单向流类型之前收到 FIN 不报错。控制流或 QPACK 流一经识别，关闭即为 `closed_critical_stream`；HTTP 帧在类型、长度或载荷未收全时正常结束则为 `frame_error`（RFC 9114 §§6.2、7.1；RFC 9204 §4.2）。
+- 服务端在请求 `HEADERS` 前收到 FIN，且流为空或只收到完整的未知帧时，仅以 `request_incomplete`（`H3_REQUEST_INCOMPLETE`）复位该流的响应方向，其他流可继续。截断帧和非法帧顺序仍属连接错误；已收到完整 `HEADERS` 但等待 QPACK 解阻不算缺失请求头（[RFC 9114 §4.1](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1)、[§7.2.8](https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.8)）。
 - 同一 SETTINGS 帧内重复已知标识符触发 `H3_SETTINGS_ERROR`，即使两次的整数编码长度不同。未知设置忽略；第二个 SETTINGS 帧触发 `H3_FRAME_UNEXPECTED`，不改变首帧已公布的限制（RFC 9114 §§7.2.4、9）。
 - 客户端收到服务端发起的双向流即报 `stream_creation_error`，即使先到达的是 `RESET_STREAM` 或 `STOP_SENDING` 而非数据（RFC 9114 §6.1、RFC 9000 §3.2）。
 - 推送流、`PUSH_PROMISE`、`CANCEL_PUSH` 或推送型 `PRIORITY_UPDATE` 引用未获准的推送 ID 时触发 `id_error`。请求型 `PRIORITY_UPDATE` 必须指向累计额度内的客户端双向请求流，否则也报 `id_error`，即使优先级字段过长而被忽略。推送 ID 的变长整数超出帧载荷边界，或 `CANCEL_PUSH` 在 ID 后还有多余字节时为 `frame_error`；分片输入与整帧相同。流方向非法为 `stream_creation_error`，帧方向或位置非法为 `frame_unexpected`；两种 `PRIORITY_UPDATE` 均只允许出现在客户端控制流上（RFC 9114 §§4.6、6.2.2、7.1、7.2，RFC 9218 §7.2）。
@@ -11634,7 +11636,7 @@ inline void consume_websocket_read_frame(http_io_buffer& buffer, std::size_t& pe
 | `websocket_close_payload_failure(payload)` | 校验对端发来的 Close 载荷（空载荷合法；1 字节、超过 125 字节或非法状态码返回 `protocol_error`，非 UTF-8 原因返回 `invalid_payload_data`，合法返回 `std::nullopt`） |
 | `websocket_frame_view`、`websocket_frame_need_input`、`websocket_frame_read_failure`、`websocket_frame_read_result` | 复用 [`decode_step`](#api-decode-step-h) 单步结果模型：`websocket_frame_need_input::missing_bytes()` 在帧头已完整且未超限时给出尚缺字节数（帧头自身不完整时为 `0`）；`websocket_frame_view` 暴露借用 `buffer` 的已解掩码帧（`kind()`、`text()`、`bytes()`、`final()`、`compressed()`）；`websocket_frame_read_failure` 携带 `websocket_protocol_failure` |
 | `consume_websocket_read_frame(buffer, pending_consume)` | 消费上一帧占用的 `pending_consume` 前缀字节并清零 `pending_consume`；`buffer` 排空后按 `websocket_retained_buffer_bytes`（16 KiB）收缩容量 |
-| `websocket_try_read_frame(buffer, pending_consume, message_limit, options)` | 先调用 `consume_websocket_read_frame` 释放上一帧，再单遍校验帧头、控制帧 125 字节上限、数据帧 `message_limit`、Close 载荷并原地解掩码。载荷长度必须使用最短编码（RFC 6455 §5.2），否则报告 `protocol_error`。控制帧分片、使用 126/127 长度标记或 Close 长度为 1 时，只需前两字节即可报告该错误。成功时将整帧线上字节数写入 `pending_consume`（等于 `consumed_bytes()`），返回的 `websocket_frame_view` 借用 `buffer` 直到下一次调用或 `consume_websocket_read_frame()` |
+| `websocket_try_read_frame(buffer, pending_consume, message_limit, options)` | 先调用 `consume_websocket_read_frame` 释放上一帧，再单遍校验帧头、控制帧 125 字节上限、数据帧 `message_limit`、Close 载荷并原地解掩码。非法 opcode、保留位、控制帧分片及续帧顺序在首字节即可报告 `protocol_error`；控制帧使用 126/127 长度标记或 Close 长度为 1 时在第二字节判错。载荷长度须用最短编码（RFC 6455 §5.2）；64 位长度的高六字节全零时不再等待低两字节。成功时将整帧线上字节数写入 `pending_consume`（等于 `consumed_bytes()`），返回的 `websocket_frame_view` 借用 `buffer` 直到下一次调用或 `consume_websocket_read_frame()` |
 
 ### 13.7 `"ruvia/websocket_handshake_common.h"`
 <a id="api-websocket-handshake-common-h"></a>

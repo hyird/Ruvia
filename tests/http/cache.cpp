@@ -693,6 +693,24 @@ TEST(RuviaHttpPublicApi, cache_304_freshening_header_merge_aliasing_and_atomicit
     EXPECT_TRUE(ruvia::http_vary_requests_match(ov_vary, en_req, en_req) && !ruvia::http_vary_requests_match(ov_vary, en_req, fr_req));
 }
 
+TEST(RuviaHttpPublicApi, cache_304_freshening_uses_the_same_rfc850_window_for_both_responses) {
+    constexpr std::string_view modified = "Sunday, 06-Nov-94 08:49:37 GMT";
+    constexpr std::string_view date = "Sunday, 06-Nov-94 08:50:37 GMT";
+    constexpr std::string_view imf_date = "Sun, 06 Nov 1994 08:50:37 GMT";
+    auto cached = make_resp({{"Last-Modified", kOriginDate}, {"Date", imf_date}, {"Cache-Control", "max-age=30"}, {"Age", "20"}});
+    constexpr std::array update{http_header_view{"Last-Modified", modified}, http_header_view{"Date", date}, http_header_view{"Cache-Control", "max-age=90"}};
+    EXPECT_FALSE(ruvia::merge_http_304_response_headers(cached, update));
+    EXPECT_FALSE(ruvia::merge_http_304_response_headers(cached, update, std::time_t{4'102'444'800}));  // 2100
+    EXPECT_TRUE(cached.header("Cache-Control") == "max-age=30" && cached.header("Age") == "20");
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, update, kOriginTime));
+    EXPECT_TRUE(cached.header("Cache-Control") == "max-age=90" && !cached.header("Age"));
+
+    // A new ETag requires matching strong dates, including the stored RFC 850 Date.
+    constexpr std::array tagged{http_header_view{"Last-Modified", kOriginDate}, http_header_view{"Date", imf_date}, http_header_view{"ETag", R"("v1")"}};
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, tagged, kOriginTime));
+    EXPECT_EQ(cached.header("ETag"), R"("v1")");
+}
+
 TEST(RuviaHttpPublicApi, cache_304_freshening_age_epoch_and_saturation) {
     constexpr std::time_t val_t{784111897};
     for (const bool has_age : {false, true}) {

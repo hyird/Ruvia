@@ -204,6 +204,50 @@ TEST(Ruvia, http3_fin_distinguishes_incomplete_stream_types_from_critical_stream
     }
 }
 
+TEST(Ruvia, http3_fin_before_request_headers_resets_only_the_response) {
+    std::string padding;
+    append_http3_wire_frame(padding, 0x21, "ignored");
+    const std::string_view frame = padding;
+    using chunks = std::pair<std::string_view, std::string_view>;
+    for (const auto& [prefix, suffix] : {chunks{}, chunks{{}, frame}, chunks{frame.substr(0, 1), frame.substr(1)}, chunks{frame, {}}}) {
+        http3_peers peers;
+        ASSERT_TRUE(peers.exchange_settings());
+        http3_event_log log;
+        std::size_t credit = 0;
+        if (!prefix.empty()) {
+            const auto first = receive_http3_wire(peers.server_, 0, prefix, false, peers.timestamp_, log);
+            ASSERT_EQ(first.status_, ruvia::http3_transport_status::accepted);
+            EXPECT_TRUE(log.transport_actions_.empty());
+            credit = first.credit_bytes_;
+        }
+        const auto last = receive_http3_wire(peers.server_, 0, suffix, true, peers.timestamp_, log);
+        ASSERT_EQ(last.status_, ruvia::http3_transport_status::accepted);
+        EXPECT_EQ(credit + last.credit_bytes_, prefix.size() + suffix.size());
+        EXPECT_FALSE(log.names_message(0));
+        ASSERT_EQ(log.transport_actions_.size(), 1U);
+        EXPECT_TRUE(has_local_action(log, 0, ruvia::http3_error_code::request_incomplete, ruvia::http3_transport_action::reset_stream));
+        ASSERT_EQ(peers.server_.close_stream(0, std::nullopt, std::nullopt), ruvia::http3_transport_status::accepted);
+        drain_events(peers.server_, log);
+        ASSERT_EQ(log.closes_.size(), 1U);
+        EXPECT_EQ(log.closes_.front().source(), ruvia::http_stream_close_source::local);
+        EXPECT_EQ(log.closes_.front().error(), ruvia::http3_error_code::request_incomplete);
+        ASSERT_TRUE(peers.send_request(4, get_request_head, true, log));
+        EXPECT_TRUE(log.ended(4));
+    }
+
+    // Neither a truncated extension nor an illegal frame sequence is an
+    // incomplete request at a clean frame boundary.
+    for (const bool truncated : {false, true}) {
+        http3_peers peers;
+        http3_event_log log;
+        const auto wire = truncated ? padding.substr(0, padding.size() - 1) : wire_data("before headers");
+        const auto result = receive_http3_wire(peers.server_, 0, wire, true, peers.timestamp_, log);
+        EXPECT_EQ(result.status_, ruvia::http3_transport_status::protocol_error);
+        EXPECT_EQ(result.error_code_, truncated ? ruvia::http3_error_code::frame_error : ruvia::http3_error_code::frame_unexpected);
+        EXPECT_TRUE(log.transport_actions_.empty());
+    }
+}
+
 TEST(Ruvia, http3_push_errors_distinguish_invalid_ids_from_forbidden_streams_and_frames) {
     using error = ruvia::http3_error_code;
     // On an unknown stream, a payload resembling a push stream header is opaque.

@@ -1,5 +1,6 @@
 #include "ruvia/http_date.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -71,6 +72,42 @@ std::optional<std::time_t> http_civil_to_time_t(int year, int month, int day, in
 
 namespace ruvia {
 namespace {
+
+// UTC midnights immediately after positive leap seconds. IERS Bulletin C 72:
+// https://hpiers.obspm.fr/iers/bul/bulc/Leap_Second.dat (1972-01-01 is the baseline).
+[[nodiscard]] bool follows_positive_leap_second(std::chrono::sys_seconds utc) noexcept {
+    using namespace std::chrono;
+    static constexpr std::array<sys_days, 27> boundaries{
+        1972y / July / 1,
+        1973y / January / 1,
+        1974y / January / 1,
+        1975y / January / 1,
+        1976y / January / 1,
+        1977y / January / 1,
+        1978y / January / 1,
+        1979y / January / 1,
+        1980y / January / 1,
+        1981y / July / 1,
+        1982y / July / 1,
+        1983y / July / 1,
+        1985y / July / 1,
+        1988y / January / 1,
+        1990y / January / 1,
+        1991y / January / 1,
+        1992y / July / 1,
+        1993y / July / 1,
+        1994y / July / 1,
+        1996y / January / 1,
+        1997y / July / 1,
+        1999y / January / 1,
+        2006y / January / 1,
+        2009y / January / 1,
+        2012y / July / 1,
+        2015y / July / 1,
+        2017y / January / 1,
+    };
+    return std::ranges::binary_search(boundaries, utc);
+}
 
 // IMF-fixdate day names (RFC 9110 section 5.6.7), indexed by tm_wday.
 constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
@@ -310,7 +347,7 @@ std::optional<std::chrono::sys_time<std::chrono::microseconds>> parse_rfc3339_ut
     int hour = 0;
     int minute = 0;
     int second = 0;
-    if (!date || !detail::parse_fixed_digits(value, 11, 2, hour) || !detail::parse_fixed_digits(value, 14, 2, minute) || !detail::parse_fixed_digits(value, 17, 2, second) || hour > 23 || minute > 59 || second > 59) {
+    if (!date || !detail::parse_fixed_digits(value, 11, 2, hour) || !detail::parse_fixed_digits(value, 14, 2, minute) || !detail::parse_fixed_digits(value, 17, 2, second) || hour > 23 || minute > 59 || second > 60) {
         return std::nullopt;
     }
     std::size_t pos = 19;
@@ -354,9 +391,16 @@ std::optional<std::chrono::sys_time<std::chrono::microseconds>> parse_rfc3339_ut
     if (pos != value.size()) {
         return std::nullopt;
     }
-    const auto day_micros = std::chrono::time_point_cast<std::chrono::microseconds>(std::chrono::sys_days{*date});
-    const auto offset_seconds = static_cast<std::int64_t>(hour) * 3600 + static_cast<std::int64_t>(minute) * 60 + static_cast<std::int64_t>(second - tz_offset_seconds);
-    return day_micros + std::chrono::microseconds{offset_seconds * 1'000'000 + subsecond_micros};
+    const auto utc = std::chrono::sys_days{*date} + std::chrono::seconds{hour * 3600 + minute * 60 + second - tz_offset_seconds};
+    if (second == 60) {
+        // RFC 3339 §5.7: validate the instant after applying the offset.
+        // sys_time has no leap second; use the utc_clock::to_sys mapping.
+        if (!follows_positive_leap_second(utc)) {
+            return std::nullopt;
+        }
+        return utc - std::chrono::microseconds{1};
+    }
+    return utc + std::chrono::microseconds{subsecond_micros};
 }
 
 std::optional<std::string_view> format_rfc3339_utc_to(std::chrono::sys_time<std::chrono::microseconds> value, std::span<char, rfc3339_utc_max_size> output, rfc3339_subsecond_precision precision) noexcept {

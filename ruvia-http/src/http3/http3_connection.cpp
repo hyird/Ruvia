@@ -375,13 +375,21 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
                 chunk = chunk.first(chunk.size() - 1);
                 ++credit;
             }
+            // RFC 9114 §4.1: nghttp3 treats FIN before HEADERS as an
+            // unexpected frame. Let it check every frame, but handle this
+            // FIN locally so an incomplete request only loses its response.
+            const bool at_fin = fin && bytes.empty();
+            auto* incomplete = at_fin && !read_aborted && impl_->raw_header_inspector_.fin_before_request_headers(*native_id) ? &impl_->ensure_stream(*native_id) : nullptr;
             const detail::scoped_value_guard input_scope(impl_->input_stream_id_, std::optional<std::int64_t>(*native_id));
-            result = nghttp3_conn_read_stream2(impl_->connection_.get(), *native_id, reinterpret_cast<const std::uint8_t*>(chunk.data()), chunk.size(), fin && bytes.empty() ? 1 : 0, ts_nanoseconds);
+            result = nghttp3_conn_read_stream2(impl_->connection_.get(), *native_id, reinterpret_cast<const std::uint8_t*>(chunk.data()), chunk.size(), at_fin && !incomplete ? 1 : 0, ts_nanoseconds);
             impl_->rethrow_callback_error();
             if (result < 0 || inspector_error < 0) {
                 break;
             }
             credit += static_cast<std::size_t>(result);
+            if (incomplete) {
+                impl_->reject_received_message(*incomplete, http3_error_code::request_incomplete);
+            }
             if (input.origin_) {
                 impl_->events_.push(http3_event(std::move(*input.origin_)));
             }

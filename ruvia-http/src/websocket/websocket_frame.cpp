@@ -110,7 +110,14 @@ websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer, std
     consume_websocket_read_frame(buffer, pending_consume);
     const auto raw = buffer.mutable_bytes();
     const auto available = raw.size();
+    const bool masked = options.masking_ == websocket_frame_masking::masked;
     if (available < 2) {
+        // Every legal first octet admits a zero-length payload with the
+        // expected mask bit. Fail on impossible flags or opcodes now, even
+        // if the peer never sends the length (RFC 6455 §§5.2, 5.4–5.5).
+        if (available == 1 && !decode_websocket_frame_start(raw[0], masked ? std::byte{0x80} : std::byte{}, options)) {
+            return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
+        }
         return {0, websocket_frame_need_input{}};
     }
     std::uint64_t length = std::to_integer<unsigned int>(raw[1]) & 0x7FU;
@@ -135,16 +142,22 @@ websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer, std
         if (available > header_size && (raw[header_size] & std::byte{0x80}) != std::byte{}) {
             return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
         }
-        if (available < header_size + 8) {
+        // Six leading zero octets already prove that a 16-bit length
+        // would suffice, regardless of the last two octets (§5.2).
+        if (available < header_size + 6) {
             return {0, websocket_frame_need_input{}};
         }
         length = 0;
-        for (const auto byte : raw.subspan(header_size, 8)) {
+        for (const auto byte : raw.subspan(header_size, 6)) {
             length = (length << 8) | std::to_integer<unsigned int>(byte);
         }
-        if (length <= 0xFFFFU) {
+        if (length == 0) {
             return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
         }
+        if (available < header_size + 8) {
+            return {0, websocket_frame_need_input{}};
+        }
+        length = (length << 16) | detail::read_websocket_uint16(raw.subspan(header_size + 6, 2));
         header_size += 8;
     }
     // A continuation has only the remaining message budget. Interleaved
@@ -156,7 +169,6 @@ websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer, std
             return {0, websocket_frame_read_failure(websocket_protocol_failure::message_too_large)};
         }
     }
-    const bool masked = options.masking_ == websocket_frame_masking::masked;
     const auto mask_bytes = masked ? std::size_t{4} : std::size_t{0};
     // header_size is at most 10, so only the payload length can overflow.
     if (length > static_cast<std::uint64_t>((std::numeric_limits<std::size_t>::max)() - header_size - mask_bytes)) {

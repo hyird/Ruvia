@@ -320,7 +320,7 @@ TEST(Ruvia, http1_client_checks_combined_lists_and_if_range_before_writing) {
         reject(fields);
         EXPECT_TRUE(std::holds_alternative<http1_client_request_prepare_error>(prepare_field_request(0, fields, output, http_request_field_source::forwarded)));
     }
-    for (const auto field : {http_header_view{"Referer", "/old#fragment"}, {"Content-Location", "bad escape%"}, {"Content-Language", "en_US"}, {"Capsule-Protocol", "1"}, {"User-Agent", "agent/"}, {"Forwarded", "for=192.0.2.1;FoR=unknown"}, {"Origin", "https://a.test https://a.test"}}) {
+    for (const auto field : {http_header_view{"Referer", "/old#fragment"}, {"Content-Location", "bad escape%"}, {"Content-Language", "en_US"}, {"Capsule-Protocol", "1"}, {"User-Agent", "agent/"}, {"Forwarded", "for=192.0.2.1;FoR=unknown"}, {"Origin", "https://a.test https://a.test"}, {"Authorization", "Digest realm = \"old\""}, {"Proxy-Authorization", "Custom a=b,"}}) {
         const std::array fields{field};
         reject(fields);
         const auto forwarded = prepare_field_request(0, fields, output, http_request_field_source::forwarded);

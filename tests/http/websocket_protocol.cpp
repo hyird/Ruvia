@@ -577,14 +577,44 @@ TEST(Ruvia, ws_frame_errors_entropy_termination_and_non_minimal_lengths) {
         EXPECT_EQ(drain(server), "\x88\x02\x03\xea"sv);
     }
 
-    // The last length octet alone establishes the violation, before any payload arrives.
-    for (const auto header : {"\x82\x7e\x00\x7d"sv, "\x82\x7f\0\0\0\0\0\0\xff\xff"sv}) {
+    // Stop at the first prefix that cannot encode a minimal length.
+    for (const auto header : {"\x82\x7e\x00\x7d"sv, "\x82\x7f\0\0\0\0\0\0"sv}) {
         websocket_protocol client_rx({.role_ = websocket_protocol_role::client, .mask_key_generator_ = &zero_mask});
         feed_ok(client_rx, header.substr(0, header.size() - 1));
         ASSERT_FALSE(client_rx.next_event());
         feed_ok(client_rx, header.substr(header.size() - 1));
         expect_error(client_rx, 1002, websocket_termination::protocol_error);
     }
+    websocket_protocol nonminimal({.role_ = websocket_protocol_role::client, .mask_key_generator_ = &zero_mask});
+    feed_ok(nonminimal, "\x82\x7f\0\0\0\0\0\0\xff\xff"sv);
+    expect_error(nonminimal, 1002, websocket_termination::protocol_error);
+
+    websocket_protocol minimal({.role_ = websocket_protocol_role::client, .mask_key_generator_ = &zero_mask});
+    feed_ok(minimal, "\x82\x7f\0\0\0\0\0\x01"sv);
+    ASSERT_FALSE(minimal.next_event());
+    feed_ok(minimal, "\0\0"sv);
+    ASSERT_FALSE(minimal.next_event());
+    EXPECT_EQ(minimal.needed_input_bytes(), 65536U);
+}
+
+TEST(Ruvia, ws_rejects_invalid_first_octet_without_waiting_for_length) {
+    for (const auto first : {"\x83"sv, "\x8b"sv, "\xa1"sv, "\xc2"sv, "\x09"sv, "\x80"sv}) {
+        websocket_protocol receiver;
+        feed_ok(receiver, first);
+        expect_error(receiver, 1002, websocket_termination::protocol_error);
+        EXPECT_EQ(drain(receiver), "\x88\x02\x03\xea"sv);
+        expect_transport_end(receiver);
+    }
+
+    websocket_protocol receiver({.compression_ = {.enabled_ = true}, .role_ = websocket_protocol_role::client, .mask_key_generator_ = &zero_mask});
+    feed_ok(receiver, "\x41"sv);
+    ASSERT_FALSE(receiver.next_event());
+    feed_ok(receiver, "\x00\x80"sv);
+    ASSERT_FALSE(receiver.next_event());
+    feed_ok(receiver, "\x01\x00"sv);
+    expect_message(receiver, "", websocket_opcode::text);
+    feed_ok(receiver, "\xc9"sv);
+    expect_error(receiver, 1002, websocket_termination::protocol_error);
 }
 
 TEST(Ruvia, ws_rejects_impossible_data_headers_before_payload) {

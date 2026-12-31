@@ -504,8 +504,8 @@ bool weaken_http_cache_etag(editable_http_headers headers) {
     return true;
 }
 
-bool merge_http_304_response_headers(editable_http_headers cached_headers, const http_header_range_view& not_modified_headers) {
-    if (match_http_cache_validators(cached_headers.headers(), not_modified_headers) == http_cache_validator_match::none) {
+bool merge_http_304_response_headers(editable_http_headers cached_headers, const http_header_range_view& not_modified_headers, std::optional<std::time_t> rfc850_reference) {
+    if (match_http_cache_validators(cached_headers.headers(), not_modified_headers, rfc850_reference) == http_cache_validator_match::none) {
         return false;
     }
     const auto nominated = parse_http_connection_nominated_fields(not_modified_headers);

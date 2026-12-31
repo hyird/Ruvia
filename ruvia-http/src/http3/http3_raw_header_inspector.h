@@ -181,6 +181,7 @@ public:
     // Returns 0 or a negative nghttp3 error code from frame or QPACK inspection.
     [[nodiscard]] int inspect_stream(std::int64_t stream_id, std::span<const std::byte> bytes, bool track_bidi_stream, bool read_aborted, stream_input& input);
     [[nodiscard]] bool incomplete_stream_type(std::int64_t stream_id) const noexcept;
+    [[nodiscard]] bool fin_before_request_headers(std::int64_t stream_id) const noexcept;
     [[nodiscard]] int inspect_fin(std::int64_t stream_id) const noexcept;
     [[nodiscard]] bool receiving_headers(std::int64_t stream_id) const noexcept;
     [[nodiscard]] bool qpack_blocked(std::int64_t stream_id) const noexcept;

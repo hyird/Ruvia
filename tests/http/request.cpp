@@ -736,6 +736,18 @@ TEST(Ruvia, outbound_range_checks_bounds_without_a_representation_length) {
     }
 }
 
+TEST(Ruvia, generated_credentials_allow_one_scheme_with_token68_or_parameters) {
+    for (const auto name : {"Authorization", "pRoXy-Authorization"}) {
+        SCOPED_TRACE(name);
+        for (const auto value : {"Negotiate", "Basic  YQ==", "Custom abc+/~", R"(Digest username="a,b", realm="a\"b", qop=auth)", "Custom a=1\t,\tb=\"\""}) {
+            EXPECT_TRUE(is_valid_http_request_application_field(name, value)) << value;
+        }
+        for (const auto value : {"", "@scheme", "Basic\tYQ==", "Digest \ta=b", "Basic ==", "Basic YQ==, a=b", "Digest a =b", "Digest a= b", "Digest a=b,", "Digest a=b,,c=d", "Digest a=\"open", "Digest a=b, Bearer xyz"}) {
+            EXPECT_FALSE(is_valid_http_request_application_field(name, value)) << value;
+        }
+    }
+}
+
 TEST(Ruvia, http_token68_distinguishes_data_and_padding) {
     for (const auto value : {"a", "09AZaz-._~+/", "a=", "A.b/9+===="}) {
         EXPECT_TRUE(is_valid_http_token68(value)) << value;
@@ -1226,6 +1238,19 @@ TEST(Ruvia, http_date_rfc850_rolling_century_and_leap_seconds) {
     constexpr std::time_t midnight{1'483'228'800};
     for (const auto date : {"Saturday, 31-Dec-16 23:59:60 GMT", "Sat Dec 31 23:59:60 2016"}) {
         EXPECT_TRUE(parse_http_date(date, midnight) == midnight && http_date_not_modified(date, midnight - 1, midnight) && !http_date_not_modified(date, midnight, midnight) && !http_if_range_allows(date, {}, midnight, true, midnight));
+    }
+}
+
+TEST(Ruvia, rfc3339_leap_seconds_are_checked_after_applying_the_offset) {
+    using namespace std::chrono;
+    constexpr auto last_1990 = sys_days{year{1991} / January / 1} - microseconds{1};
+    for (const auto wire : {"1990-12-31T23:59:60Z", "1990-12-31T15:59:60-08:00", "1991-01-01T05:29:60.1234567+05:30"}) {
+        EXPECT_EQ(parse_rfc3339_utc(wire), last_1990) << wire;
+    }
+    EXPECT_EQ(parse_rfc3339_utc("1972-06-30T23:59:60Z"), sys_days{year{1972} / July / 1} - microseconds{1});
+    EXPECT_EQ(parse_rfc3339_utc("2016-12-31T23:59:60.999999Z"), sys_days{year{2017} / January / 1} - microseconds{1});
+    for (const auto wire : {"1971-12-31T23:59:60Z", "1990-12-31T23:59:60+00:01", "1990-12-31T23:59:61Z", "2016-06-30T23:59:60Z", "2024-12-31T23:59:60Z"}) {
+        EXPECT_FALSE(parse_rfc3339_utc(wire)) << wire;
     }
 }
 

@@ -46,11 +46,21 @@ void http3_connection::impl::reject_received_message(stream_state& stream, http3
     }
     const auto id = stream.id_;
     const bool reset = error == http3_error_code::message_error || stream.write_open_on_transport();
-    stream.disposition_ = error == http3_error_code::datagram_error ? stream_disposition::rejected_datagram : stream_disposition::rejected_message;
     progress_.mark_stream(static_cast<http_stream_id>(id));
     stream.note_abort(http_stream_close_source::local);
-    abort_stream(stream, {.read_ = true, .write_ = reset});
-    publish_action(id, http3_transport_action::stop_sending, error, http3_transport_action_origin::local);
+    if (error == http3_error_code::request_incomplete) {
+        // The client already sent FIN without a field section. Neither
+        // STOP_SENDING nor a QPACK stream cancellation is needed.
+        stream.disposition_ = stream_disposition::incomplete_request;
+        mark_stream_read_aborted(stream);
+        if (reset) {
+            abort_stream(stream, {.write_ = true});
+        }
+    } else {
+        stream.disposition_ = error == http3_error_code::datagram_error ? stream_disposition::rejected_datagram : stream_disposition::rejected_message;
+        abort_stream(stream, {.read_ = true, .write_ = reset});
+        publish_action(id, http3_transport_action::stop_sending, error, http3_transport_action_origin::local);
+    }
     if (reset) {
         publish_action(id, http3_transport_action::reset_stream, error, http3_transport_action_origin::local);
     }
