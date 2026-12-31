@@ -46,6 +46,10 @@ struct http1_client_exchange_state_access final {
         return state_value.close_policy_;
     }
 
+    static void require_close(http1_client_exchange_state& state_value) noexcept {
+        state_value.close_policy_ = http1_close_policy::close_after_response;
+    }
+
     [[nodiscard]] static constexpr http1_client_initial_content_state content_state(const http1_client_exchange_state& state_value) noexcept {
         return state_value.content_state_;
     }
@@ -259,8 +263,15 @@ http1_client_response_parse_result http1_client_response_parser::parse(std::stri
 
     if (!plan.informational() || plan.close_policy() == http1_close_policy::close_after_response) {
         state_ = codec_state::finished;
-    } else if (parsed_value.status_code_ == http_status::continue_) {
-        request_content_phase_ = receive_continue(request_content_phase_);
+    } else {
+        // RFC 9112 §9.3: receipt of any HTTP/1.0 response without keep-alive
+        // precludes another request, but does not end this exchange (§9.2).
+        if (parsed_value.protocol_version_ == http_protocol_version::http10 && !parsed_value.connection_options_.keep_alive()) {
+            detail::http1_client_exchange_state_access::require_close(exchange_state_);
+        }
+        if (parsed_value.status_code_ == http_status::continue_) {
+            request_content_phase_ = receive_continue(request_content_phase_);
+        }
     }
     return detail::http1_client_response_parse_result_access::parsed(std::move(head), std::move(plan), header_bytes);
 }

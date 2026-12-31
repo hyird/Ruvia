@@ -98,7 +98,9 @@ int http2_engine::begin_response_headers(const nghttp2_frame& frame) {
     }
     if (!stream->message_.received_head()) {
         // nghttp2 already enforced SETTINGS_MAX_CONCURRENT_STREAMS for a pushed
-        // response opening its stream (RFC 9113 §5.1.2).
+        // response opening its stream (RFC 9113 §5.1.2). The first HEADERS
+        // opens it even when more CONTINUATION frames will follow.
+        stream->activate_push();
         if (end_stream) {
             stream->record_remote_head_end_stream();
         }
@@ -115,6 +117,11 @@ int http2_engine::begin_response_headers(const nghttp2_frame& frame) {
 }
 
 int http2_engine::begin_push_promise(const nghttp2_frame& frame) {
+    if (drain_.drain_final()) {
+        // A GOAWAY reply queued earlier in this feed already fixed the
+        // boundary. Let nghttp2 maintain HPACK without publishing the promise.
+        return 0;
+    }
     // RFC 9113 §8.4: push is only accepted when this client enabled it.
     if (!enable_push_) {
         fail_connection(http2_error_code::protocol_error);
@@ -198,7 +205,6 @@ void http2_engine::finish_header_block() {
             reject_header_block(stream.id(), false);
             return;
         }
-        stream.activate_push();
         if (result == binary_response_result::informational) {
             ++received_stream_progress_;
             return;
@@ -273,9 +279,7 @@ void http2_engine::emit_request_headers(http2_stream_state& stream, http_stream_
     const auto stream_id = stream.id();
     discard_idle_priorities_before(stream_id);
     if (!idle_priorities_.empty() && idle_priorities_.back().stream_id_ == stream_id) {
-        const auto priority = idle_priorities_.back().fields_.request_priority();
-        const nghttp2_extpri native_priority{priority.urgency_.value(), priority.incremental_ ? 1 : 0};
-        check_nghttp2(nghttp2_session_change_extpri_stream_priority(session_.get(), static_cast<std::int32_t>(stream_id), &native_priority, 0));
+        apply_priority(stream_id, idle_priorities_.back().fields_);
         http_stream_request_head_access::set_priority_update(head_event, idle_priorities_.back().fields_);
         idle_priorities_.pop_back();
     }

@@ -635,12 +635,8 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
 namespace {
 
 [[nodiscard]] std::string format_origin_target_url(const http_origin_view& origin, std::string_view target, std::string_view fragment_suffix) {
-    const auto authority = format_http_origin_authority(origin);
-    const std::string_view scheme_prefix = origin.scheme() == http_scheme::https ? "https://" : "http://";
-    std::string url;
-    url.reserve(scheme_prefix.size() + authority.size() + target.size() + fragment_suffix.size());
-    url.append(scheme_prefix);
-    url.append(authority);
+    auto url = format_http_origin(origin);
+    url.reserve(url.size() + target.size() + fragment_suffix.size());
     url.append(target);
     url.append(fragment_suffix);
     return url;

@@ -33,17 +33,19 @@ constexpr http_field_classification extension_field{};
 // One spelling authority for lookup, emission and compression policy.
 constexpr auto http_field_definitions = std::to_array<http_field_classification>({
     {"te", http_field_kind::te, 0},
-    {"date", http_field_kind::other, response_header_date},
+    {"age", http_field_kind::other, response_header_age},
+    {"date", http_field_kind::date, response_header_date},
     {"etag", http_field_kind::other, response_header_etag},
     {"host", http_field_kind::host, 0},
     {"vary", http_field_kind::other, response_header_vary},
     {"allow", http_field_kind::other, response_header_allow},
     {"range", http_field_kind::range, 0},
-    {"accept", http_field_kind::accept, 0},
+    {"accept", http_field_kind::accept, response_header_accept},
     {"cookie", http_field_kind::cookie, 0},
     {"expect", http_field_kind::expect, 0},
     {"origin", http_field_kind::origin, 0},
     {"server", http_field_kind::other, response_header_server},
+    {"expires", http_field_kind::other, response_header_expires},
     {"trailer", http_field_kind::trailer, response_header_trailer},
     {"upgrade", http_field_kind::upgrade, response_header_upgrade},
     {"if-match", http_field_kind::if_match, 0},
@@ -54,15 +56,19 @@ constexpr auto http_field_definitions = std::to_array<http_field_classification>
     {"keep-alive", http_field_kind::other, response_header_keep_alive},
     {"set-cookie", http_field_kind::other, response_header_set_cookie},
     {"user-agent", http_field_kind::user_agent, 0},
+    {"retry-after", http_field_kind::other, response_header_retry_after},
     {"content-type", http_field_kind::content_type, response_header_content_type},
+    {"max-forwards", http_field_kind::max_forwards, 0},
     {"accept-ranges", http_field_kind::other, response_header_accept_ranges},
     {"authorization", http_field_kind::authorization, 0},
     {"cache-control", http_field_kind::other, response_header_cache_control},
     {"content-range", http_field_kind::other, response_header_content_range},
     {"if-none-match", http_field_kind::if_none_match, 0},
     {"last-modified", http_field_kind::other, response_header_last_modified},
+    {"accept-charset", http_field_kind::accept_charset, 0},
     {"content-length", http_field_kind::content_length, response_header_content_length},
-    {"accept-encoding", http_field_kind::accept_encoding, 0},
+    {"accept-encoding", http_field_kind::accept_encoding, response_header_accept_encoding},
+    {"accept-language", http_field_kind::accept_language, 0},
     {"x-forwarded-for", http_field_kind::x_forwarded_for, 0},
     {"content-encoding", http_field_kind::content_encoding, response_header_content_encoding},
     {"proxy-connection", http_field_kind::other, response_header_proxy_connection},
@@ -137,7 +143,7 @@ constexpr auto http_field_length_offsets = [] {
 }();
 
 constexpr auto response_field_indices = [] {
-    std::array<std::uint8_t, std::bit_width(response_header_proxy_connection)> indices{};
+    std::array<std::uint8_t, std::bit_width(last_response_header_bit)> indices{};
     for (std::uint8_t i = 0; i < http_field_definitions.size(); ++i) {
         if (const auto bit = http_field_definitions[i].response_bit_; bit != 0) {
             indices[std::countr_zero(bit)] = i;
@@ -194,7 +200,7 @@ const http_field_classification* parse_binary_field_name(std::string_view name) 
 }
 
 const http_field_classification& response_known_header(std::uint32_t bit) noexcept {
-    assert(std::has_single_bit(bit) && bit <= response_header_proxy_connection);
+    assert(std::has_single_bit(bit) && bit <= last_response_header_bit);
     return http_field_definitions[response_field_indices[std::countr_zero(bit)]];
 }
 

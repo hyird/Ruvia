@@ -456,7 +456,8 @@ TEST(Ruvia, http2_client_descending_goaway_retries_only_unprocessed_requests) {
 }
 
 TEST(Ruvia, http2_enable_connect_protocol_and_connect_content_length_rules) {
-    // 1. RFC 8441 §3: client may withdraw ENABLE_CONNECT_PROTOCOL; server may not; 2 fails both; disabled server rejects extended CONNECT.
+    // 1. RFC 8441 §3: client settings have no effect on the server; the
+    // client rejects withdrawal by the server. Both reject invalid values.
     {
         auto server = server_without_preface();
         ASSERT_EQ(feed_wire(server, opening_wire() + settings_frame(setting_payload(ruvia::http2_setting_id::enable_connect_protocol, 1)) + settings_frame(setting_payload(ruvia::http2_setting_id::enable_connect_protocol, 0)) + make_frame(ruvia::http2_frame_type::headers, flag_end_headers | flag_end_stream, 1, request_block("GET", "/"))), ruvia::http2_feed_status::accepted);

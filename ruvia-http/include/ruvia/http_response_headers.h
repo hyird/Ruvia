@@ -72,6 +72,8 @@ private:
     std::uint32_t known_bit_{0};
     bool owned_{false};
     bool append_{false};
+    // Received metadata keeps its wire grammar until replaced by the application.
+    bool received_{false};
 };
 
 static_assert(std::is_trivially_copyable_v<http_response_header>);
@@ -206,6 +208,7 @@ private:
     [[nodiscard]] const http_response_header* data() const noexcept;
     [[nodiscard]] http_response_header make_header(std::string_view name, std::string_view value, std::uint32_t known_bit);
     [[nodiscard]] http_response_header make_owned_header(std::string_view name, std::string_view value, std::uint32_t known_bit);
+    [[nodiscard]] http_response_header copy_header(const http_response_header& source);
     [[nodiscard]] http_response_header make_uninitialized_header(std::string_view name, std::size_t value_size, std::uint32_t known_bit);
     [[nodiscard]] static std::optional<http_response_header> make_static_header(std::string_view name, std::string_view value, std::uint32_t known_bit) noexcept;
     http_response_header& append_header(http_response_header header);

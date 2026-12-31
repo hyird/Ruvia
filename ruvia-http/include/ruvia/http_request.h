@@ -137,9 +137,9 @@ public:
     http_request_header_block& operator=(const http_request_header_block&) = delete;
     http_request_header_block(http_request_header_block&& other) noexcept :
         storage_(std::move(other.storage_)),
-        first_(other.first_),
         present_(std::exchange(other.present_, 0)),
         repeated_(std::exchange(other.repeated_, 0)),
+        first_(other.first_),
         size_(std::exchange(other.size_, 0)) {}
     http_request_header_block& operator=(http_request_header_block&&) = delete;
     ~http_request_header_block() = default;
@@ -162,17 +162,17 @@ public:
     // Slots are known field kinds only. Index 255 is a real position, not
     // a sentinel; the presence mask distinguishes absence from position zero.
     [[nodiscard]] std::size_t first_index(std::size_t slot) const noexcept {
-        return (present_ & (std::uint32_t{1} << slot)) != 0 ? first_[slot] : size_;
+        return (present_ & (std::uint64_t{1} << slot)) != 0 ? first_[slot] : size_;
     }
 
     [[nodiscard]] bool has_repeated_known_slot(std::size_t slot) const noexcept {
-        return (repeated_ & (std::uint32_t{1} << slot)) != 0;
+        return (repeated_ & (std::uint64_t{1} << slot)) != 0;
     }
 
 private:
     friend struct http_request_access;
     static constexpr std::size_t inline_capacity = 16;
-    static constexpr std::size_t known_slots = 32;
+    static constexpr std::size_t known_slots = 36;
     static_assert(max_http_header_fields - 1 <= (std::numeric_limits<std::uint8_t>::max)());
 
     struct inline_fields final {
@@ -200,9 +200,9 @@ private:
     };
 
     std::variant<inline_fields, heap_fields> storage_;
+    std::uint64_t present_{0};
+    std::uint64_t repeated_{0};
     std::array<std::uint8_t, known_slots> first_{};
-    std::uint32_t present_{0};
-    std::uint32_t repeated_{0};
     std::uint16_t size_{0};
 };
 

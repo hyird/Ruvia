@@ -87,7 +87,7 @@ TEST(Ruvia, client_ip_extractor_rejects_invalid_kind_and_malformed_forwarded_nod
     ruvia::http_client_ip_options config;
     config.trusted_proxies_.emplace_back("127.0.0.1");
     const ruvia::http_client_ip_extractor extractor(config);
-    for (const std::string_view bad : {R"(for="192.0.2.1:garbage")", R"(for="[2001:db8::1]:notaport")", R"(for="[192.0.2.1]")", R"(for="[fe80::1%1]")", R"(for=2001:db8::1)", R"(for=192.0.2.1:8080)"}) {
+    for (const std::string_view bad : {R"(for="192.0.2.1:garbage")", R"(for="[2001:db8::1]:notaport")", R"(for="[192.0.2.1]")", R"(for="[fe80::1%0]")", R"(for="[fe80::1%1]")", R"(for=2001:db8::1)", R"(for=192.0.2.1:8080)"}) {
         const std::array<ruvia::http_header_view, 1> headers{{{"Forwarded", bad}}};
         const auto resolved = extractor.resolve("127.0.0.1", headers);
         ASSERT_TRUE(resolved.has_value()) << bad;

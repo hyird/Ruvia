@@ -1,5 +1,6 @@
 #include "fields/http_field_validation.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -12,6 +13,7 @@
 #include "fields/http_negotiation_common.h"
 #include "message/http_message_framing_fields.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/http_content_length.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_date.h"
@@ -55,6 +57,36 @@ template <typename forbidden_name_type>
     return saw_name && names.valid();
 }
 
+// RFC 4647 §2.1: only a complete "*" is a wildcard. The first subtag
+// contains letters only; subsequent subtags can also contain digits.
+[[nodiscard]] bool valid_basic_language_range(std::string_view range) noexcept {
+    if (range == "*") {
+        return true;
+    }
+    std::size_t length = 0;
+    bool first = true;
+    for (const char c : range) {
+        if (c == '-') {
+            if (length == 0) {
+                return false;
+            }
+            first = false;
+            length = 0;
+        } else if (++length > 8 || !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (!first && c >= '0' && c <= '9'))) {
+            return false;
+        }
+    }
+    return length != 0;
+}
+
+[[nodiscard]] bool negotiation_field(http_field_kind kind) noexcept {
+    return kind == http_field_kind::accept || kind == http_field_kind::accept_charset || kind == http_field_kind::accept_encoding || kind == http_field_kind::accept_language;
+}
+
+[[nodiscard]] bool valid_generated_http_date(std::string_view value) noexcept {
+    return value.size() == http_imf_fixdate_size && parse_http_date(value).has_value();
+}
+
 [[nodiscard]] bool valid_generated_negotiation_field(http_field_kind kind, std::string_view value) noexcept {
     if (value.empty()) {
         return true;
@@ -63,14 +95,15 @@ template <typename forbidden_name_type>
         if (kind == http_field_kind::accept) {
             return parse_http_media_range(member) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
         }
-        const auto [coding, suffix] = split_http_field_parameters(member);
-        return is_valid_http_header_name(coding) && parse_http_weight_parameter(suffix) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
+        const auto [range, suffix] = split_http_field_parameters(member);
+        const bool valid = kind == http_field_kind::accept_language ? valid_basic_language_range(range) : is_valid_http_header_name(range);
+        return valid && parse_http_weight_parameter(suffix) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
     }) == http_field_list_parse_status::ok;
 }
 
 // Host is a once-only field (RFC 9112 section 3.2) without a cached singleton
 // bit; use the same slot mapping as cached singleton fields.
-[[nodiscard]] constexpr std::uint32_t once_only_bit(http_field_kind kind) noexcept {
+[[nodiscard]] constexpr std::uint64_t once_only_bit(http_field_kind kind) noexcept {
     return kind == http_field_kind::host ? http_field_kind_known_bit(kind) : singleton_request_header_bit(kind);
 }
 
@@ -143,10 +176,12 @@ http_etag_list_match_result http_parse_etag_list(std::string_view values, http_f
 }
 
 bool request_field_state::valid_value(http_field_kind kind, std::string_view value) const noexcept {
+    if (negotiation_field(kind)) {
+        return application_role_ == http_field_list_role::recipient || valid_generated_negotiation_field(kind, value);
+    }
     switch (kind) {
-        case http_field_kind::accept:
-        case http_field_kind::accept_encoding:
-            return application_role_ == http_field_list_role::recipient || valid_generated_negotiation_field(kind, value);
+        case http_field_kind::max_forwards:
+            return application_role_ == http_field_list_role::recipient || parse_http_max_forwards_value(value).has_value();
         case http_field_kind::if_match:
         case http_field_kind::if_none_match:
             return application_role_ == http_field_list_role::recipient || value == "*" || http_parse_etag_list(value, application_role_).valid_;
@@ -155,9 +190,10 @@ bool request_field_state::valid_value(http_field_kind kind, std::string_view val
                 return is_strong_http_entity_tag(value);
             }
             [[fallthrough]];
+        case http_field_kind::date:
         case http_field_kind::if_modified_since:
         case http_field_kind::if_unmodified_since:
-            return application_role_ == http_field_list_role::recipient || (value.size() == http_imf_fixdate_size && parse_http_date(value).has_value());
+            return application_role_ == http_field_list_role::recipient || valid_generated_http_date(value);
         case http_field_kind::range:
             return application_role_ == http_field_list_role::recipient || valid_generated_range(value);
         case http_field_kind::origin:
@@ -203,7 +239,7 @@ request_field_status request_field_state::validate_known(http_field_kind kind, s
     // Empty #lists and the "*" alternative to #entity-tag must stand
     // alone across field lines (RFC 9110 §§5.2, 5.6.1.1, 13.1.1–2).
     const bool etag_list = kind == http_field_kind::if_match || kind == http_field_kind::if_none_match;
-    if ((role_ == http_field_list_role::sender && (kind == http_field_kind::te || kind == http_field_kind::trailer)) || (application_role_ == http_field_list_role::sender && (etag_list || kind == http_field_kind::accept || kind == http_field_kind::accept_encoding))) {
+    if ((role_ == http_field_list_role::sender && (kind == http_field_kind::te || kind == http_field_kind::trailer)) || (application_role_ == http_field_list_role::sender && (etag_list || negotiation_field(kind)))) {
         const auto bit = http_field_kind_known_bit(kind);
         const bool exclusive = value.empty() || (etag_list && value == "*");
         if ((exclusive_lists_ & bit) != 0 || (exclusive && (seen_ & bit) != 0)) {
@@ -217,10 +253,9 @@ request_field_status request_field_state::validate_known(http_field_kind kind, s
     }
     // Invalid date conditions, including repeated field lines, are ignored
     // rather than rejecting the request (RFC 9110 sections 13.1.3 and 13.1.4).
-    // A repeated User-Agent violates only the sender rule of RFC 9110 section
-    // 5.3 and controls no framing, routing or access, so recipients keep its
-    // lines. Senders still cannot generate these singleton fields more than once.
-    if (role_ == http_field_list_role::recipient && (kind == http_field_kind::if_modified_since || kind == http_field_kind::if_unmodified_since || kind == http_field_kind::user_agent)) {
+    // Leave received Date and User-Agent to the application and Max-Forwards
+    // to the proxy's method-specific check (§7.6.2). Writers enforce §5.3.
+    if (role_ == http_field_list_role::recipient && (kind == http_field_kind::if_modified_since || kind == http_field_kind::if_unmodified_since || kind == http_field_kind::date || kind == http_field_kind::user_agent || kind == http_field_kind::max_forwards)) {
         return request_field_status::ok;
     }
     if (const auto bit = once_only_bit(kind); bit != 0) {
@@ -310,8 +345,12 @@ bool is_forbidden_trailer_name_in_either_direction(std::string_view name, const 
         case http_field_kind::te:
         case http_field_kind::trailer:
         case http_field_kind::proxy_authorization:
+        case http_field_kind::date:
+        case http_field_kind::max_forwards:
         case http_field_kind::accept:
+        case http_field_kind::accept_charset:
         case http_field_kind::accept_encoding:
+        case http_field_kind::accept_language:
             return true;
         case http_field_kind::other:
         case http_field_kind::access_control_request_headers:
@@ -329,9 +368,8 @@ bool is_forbidden_trailer_name_in_either_direction(std::string_view name, const 
     }
 
     constexpr auto forbidden = response_header_keep_alive | response_header_set_cookie | response_header_cache_control | response_header_content_range | response_header_proxy_connection;
-    return (field.response_bit_ & forbidden) != 0 || http_ascii_equals_ignore_case(name, "Max-Forwards") || http_ascii_equals_ignore_case(name, "Proxy-Authenticate") ||
-        http_ascii_equals_ignore_case(name, "Content-Language") || http_ascii_equals_ignore_case(name, "Content-Location") ||
-        http_ascii_equals_ignore_case(name, "Accept-Charset") || http_ascii_equals_ignore_case(name, "Accept-Language");
+    return (field.response_bit_ & forbidden) != 0 || http_ascii_equals_ignore_case(name, "Proxy-Authenticate") ||
+        http_ascii_equals_ignore_case(name, "Content-Language") || http_ascii_equals_ignore_case(name, "Content-Location");
 }
 
 }  // namespace
@@ -353,15 +391,10 @@ bool forbidden_response_trailer(std::string_view name, const http_field_classifi
     }
 
     switch (name.size()) {
-        case 3:
-            // Response control data (RFC 9110 §7.4).
-            return http_ascii_equals_ignore_case(name, "Age");
         case 6:
             return http_ascii_equals_ignore_case(name, "Pragma");
         case 7:
-            return http_ascii_equals_ignore_case(name, "Expires") || http_ascii_equals_ignore_case(name, "Warning");
-        case 11:
-            return http_ascii_equals_ignore_case(name, "Retry-After");
+            return http_ascii_equals_ignore_case(name, "Warning");
         case 15:
             return http_ascii_equals_ignore_case(name, "X-Frame-Options") || http_ascii_equals_ignore_case(name, "Referrer-Policy") || http_ascii_equals_ignore_case(name, "Clear-Site-Data");
         case 16:
@@ -412,23 +445,52 @@ namespace {
 
 }  // namespace
 
-bool response_metadata_state::accept(std::uint32_t bit, std::string_view value) noexcept {
-    // RFC 9110 §§5.2, 5.3, 5.6.1.1: an empty #list is valid only as a
-    // single field line; combining it with another would add an empty member.
+bool response_metadata_state::accept(std::uint32_t bit, std::string_view value, http_field_list_role role) noexcept {
     const bool repeated = (seen_ & bit) != 0;
-    if (repeated && (response_header_append_forbidden(bit) || (empty_lists_ & bit) != 0)) {
+    if (repeated && response_header_append_forbidden(bit)) {
         return false;
     }
     seen_ |= bit;
-    if (bit == response_header_etag) {
-        return is_valid_http_entity_tag(value);
+    // Forwarding a received timestamp does not generate one (§§2.2, 5.6.7).
+    const bool received = role == http_field_list_role::recipient;
+    switch (bit) {
+        case response_header_date:
+        case response_header_expires:
+        case response_header_last_modified:
+            return received || valid_generated_http_date(value);
+        case response_header_retry_after:
+            return received || parse_saturating_decimal(value).has_value() || valid_generated_http_date(value);
+        case response_header_age:
+            return received || parse_saturating_decimal(value).has_value();
+        case response_header_etag:
+            return is_valid_http_entity_tag(value);
+        case response_header_accept:
+        case response_header_accept_encoding:
+        case response_header_allow:
+        case response_header_vary:
+        case response_header_accept_ranges:
+        case response_header_trailer:
+            break;
+        default:
+            return true;
     }
-    if (bit != response_header_allow && bit != response_header_vary && bit != response_header_accept_ranges && bit != response_header_trailer) {
-        return true;
+    // A generated empty #list must stand alone, including when adding a
+    // line to a forwarded list (§§5.2, 5.3, 5.6.1.1).
+    const bool negotiation = bit == response_header_accept || bit == response_header_accept_encoding;
+    if (!received || !negotiation) {
+        generated_ |= bit;
     }
     if (value.empty()) {
         empty_lists_ |= bit;
-        return !repeated && bit != response_header_accept_ranges;
+    }
+    if (repeated && (generated_ & empty_lists_ & bit) != 0) {
+        return false;
+    }
+    if (negotiation) {
+        return received || valid_generated_negotiation_field(response_known_header(bit).kind_, value);
+    }
+    if (value.empty()) {
+        return bit != response_header_accept_ranges;
     }
     // Trailer names were checked on insertion. The other lists contain
     // methods, field names (including '*'), or range units, all tokens.

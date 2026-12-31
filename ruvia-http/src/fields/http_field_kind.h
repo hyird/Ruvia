@@ -15,7 +15,9 @@ namespace ruvia::detail {
 // Other has no cache slot; the remaining identities map to compact slots.
 enum class http_field_kind : std::uint8_t { other,
     accept,
+    accept_charset,
     accept_encoding,
+    accept_language,
     access_control_request_headers,
     access_control_request_method,
     authorization,
@@ -24,6 +26,7 @@ enum class http_field_kind : std::uint8_t { other,
     content_length,
     content_type,
     cookie,
+    date,
     expect,
     host,
     if_match,
@@ -31,6 +34,7 @@ enum class http_field_kind : std::uint8_t { other,
     if_none_match,
     if_range,
     if_unmodified_since,
+    max_forwards,
     origin,
     range,
     sec_websocket_key,
@@ -54,21 +58,23 @@ inline constexpr std::size_t http_field_kind_count = static_cast<std::uint8_t>(h
     return index == 0 ? http_field_kind_count : index - 1;
 }
 
-// Only known kinds have a bit. Skipping `other` leaves all 32 slots usable.
-[[nodiscard]] inline constexpr std::uint32_t http_field_kind_known_bit(http_field_kind kind) noexcept {
-    static_assert(http_field_kind_count - 1 <= std::numeric_limits<std::uint32_t>::digits);
-    return std::uint32_t{1} << http_field_kind_known_slot(kind);
+// Only known kinds have a bit, shared by the request index and field validator.
+[[nodiscard]] inline constexpr std::uint64_t http_field_kind_known_bit(http_field_kind kind) noexcept {
+    static_assert(http_field_kind_count - 1 <= std::numeric_limits<std::uint64_t>::digits);
+    return std::uint64_t{1} << http_field_kind_known_slot(kind);
 }
 
-[[nodiscard]] inline constexpr std::uint32_t singleton_request_header_bit(http_field_kind kind) noexcept {
+[[nodiscard]] inline constexpr std::uint64_t singleton_request_header_bit(http_field_kind kind) noexcept {
     switch (kind) {
         case http_field_kind::access_control_request_method:
         case http_field_kind::authorization:
         case http_field_kind::proxy_authorization:
         case http_field_kind::content_type:
+        case http_field_kind::date:
         case http_field_kind::if_modified_since:
         case http_field_kind::if_range:
         case http_field_kind::if_unmodified_since:
+        case http_field_kind::max_forwards:
         case http_field_kind::origin:
         case http_field_kind::range:
         case http_field_kind::sec_websocket_key:
@@ -77,7 +83,9 @@ inline constexpr std::size_t http_field_kind_count = static_cast<std::uint8_t>(h
             return http_field_kind_known_bit(kind);
         case http_field_kind::other:
         case http_field_kind::accept:
+        case http_field_kind::accept_charset:
         case http_field_kind::accept_encoding:
+        case http_field_kind::accept_language:
         case http_field_kind::access_control_request_headers:
         case http_field_kind::connection:
         case http_field_kind::content_encoding:
@@ -128,6 +136,12 @@ inline constexpr std::uint32_t response_header_upgrade = 1U << 22;
 inline constexpr std::uint32_t response_header_trailer = 1U << 23;
 inline constexpr std::uint32_t response_header_keep_alive = 1U << 24;
 inline constexpr std::uint32_t response_header_proxy_connection = 1U << 25;
+inline constexpr std::uint32_t response_header_accept = 1U << 26;
+inline constexpr std::uint32_t response_header_accept_encoding = 1U << 27;
+inline constexpr std::uint32_t response_header_age = 1U << 28;
+inline constexpr std::uint32_t response_header_expires = 1U << 29;
+inline constexpr std::uint32_t response_header_retry_after = 1U << 30;
+inline constexpr std::uint32_t last_response_header_bit = response_header_retry_after;
 
 [[nodiscard]] inline constexpr std::size_t response_known_header_slot(std::uint32_t bit) noexcept {
     constexpr std::uint32_t known_mask = (1U << response_known_header_count) - 1U;
@@ -138,7 +152,10 @@ inline constexpr std::uint32_t response_header_proxy_connection = 1U << 25;
 }
 
 [[nodiscard]] inline bool response_header_append_forbidden(std::uint32_t bit) noexcept {
-    return bit == response_header_content_length || bit == response_header_content_type || bit == response_header_date || bit == response_header_server || bit == response_header_transfer_encoding || bit == response_header_access_control_allow_origin || bit == response_header_access_control_allow_credentials || bit == response_header_access_control_max_age || bit == response_header_content_range || bit == response_header_etag || bit == response_header_last_modified || bit == response_header_location;
+    constexpr auto singletons = response_header_content_length | response_header_content_type | response_header_date | response_header_server | response_header_transfer_encoding |
+        response_header_access_control_allow_origin | response_header_access_control_allow_credentials | response_header_access_control_max_age | response_header_content_range |
+        response_header_etag | response_header_last_modified | response_header_location | response_header_age | response_header_expires | response_header_retry_after;
+    return (bit & singletons) != 0;
 }
 
 [[nodiscard]] constexpr bool is_request_credential_field(http_field_kind kind) noexcept {

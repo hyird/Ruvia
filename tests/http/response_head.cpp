@@ -599,7 +599,7 @@ TEST(Ruvia, partial_stream_checks_only_the_length_kept_by_the_writer) {
 }
 
 TEST(Ruvia, response_metadata_is_checked_after_transforms_and_before_commit) {
-    for (const auto& field : std::array<http_header_view, 4>{{{"ETag", "no-quotes"}, {"ETag", R"("x", "y")"}, {"Vary", "\"Origin\""}, {"Accept-Ranges", "bytes,"}}}) {
+    for (const auto& field : {http_header_view{"ETag", "no-quotes"}, {"ETag", R"("x", "y")"}, {"Vary", "\"Origin\""}, {"Accept-Ranges", "bytes,"}, {"Accept", "text/plain,,*/*"}, {"Accept-Encoding", "gzip;q=2"}, {"Date", "Sun Nov  6 08:49:37 1994"}, {"Last-Modified", "not a date"}, {"Expires", "0"}, {"Age", "1, 2"}, {"Retry-After", "-1"}}) {
         http_response response;
         response.header(field.name(), field.value());
         EXPECT_EQ(ruvia::commit_http1_final_response(response, ruvia::http1_request_connection_plan::http11_close()), tl::unexpected(http_response_head_error::invalid_message));
@@ -616,6 +616,47 @@ TEST(Ruvia, response_metadata_is_checked_after_transforms_and_before_commit) {
     EXPECT_NE(head.find("Accept-Ranges: bytes\r\nAccept-Ranges: exampleunit\r\n"), std::string::npos);
     response.header("Vary", "Origin", http_response_header_mode::append);
     EXPECT_THROW((void)emit_buffered(response), std::invalid_argument);
+}
+
+TEST(Ruvia, response_negotiation_lists_distinguish_empty_from_repeated) {
+    for (const auto& [name, value] : {std::pair{"Accept", "application/json"}, {"Accept-Encoding", "identity"}}) {
+        http_response response;
+        response.status(http_status::unsupported_media_type);
+        response.header(name, "");
+        const std::string prefix = std::string(name) + ": ";
+        EXPECT_NE(emit_buffered(response).find(prefix + "\r\n"), std::string::npos);
+        response.header(name, value, http_response_header_mode::append);
+        EXPECT_THROW((void)emit_buffered(response), std::invalid_argument);
+        response.header(name, value);
+        response.header(name, "", http_response_header_mode::append);
+        EXPECT_THROW((void)emit_buffered(response), std::invalid_argument);
+        const http_header_view hints[]{{name, value}, {name, ""}};
+        EXPECT_TRUE(interim_rejects_untouched(hints, '#'));
+    }
+    http_response response;
+    response.header("Accept-Encoding", "gzip, deflate, br, zstd");
+    response.header("accept-encoding", "identity;q=0.2", http_response_header_mode::append);
+    EXPECT_NE(emit_buffered(response).find("Accept-Encoding: gzip, deflate, br, zstd\r\naccept-encoding: identity;q=0.2\r\n"), std::string::npos);
+}
+
+TEST(Ruvia, response_cache_refresh_preserves_received_metadata_until_replaced) {
+    http_response cached;
+    const std::array received{http_header_view{"Date", "Sun Nov  6 08:49:37 1994"}, http_header_view{"Expires", "0"}, http_header_view{"Accept", ""}, http_header_view{"accept", "text/plain"}, http_header_view{"Retry-After", "1"}, http_header_view{"retry-after", "2"}};
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, received));
+    cached.commit_headers(cached.headers().clone());
+    http_response copy;
+    copy.transfer_headers_from(cached, http_response_header_transfer::apply);
+    const auto head = emit_buffered(copy);
+    EXPECT_NE(head.find("Date: Sun Nov  6 08:49:37 1994\r\n"), std::string::npos);
+    EXPECT_NE(head.find("Expires: 0\r\n"), std::string::npos);
+    EXPECT_NE(head.find("Accept: \r\naccept: text/plain\r\n"), std::string::npos);
+    EXPECT_EQ(copy.unique_header("Retry-After").value_, "2");
+    copy.header("Accept", "image/png", http_response_header_mode::append);
+    EXPECT_THROW((void)emit_buffered(copy), std::invalid_argument);
+    copy.header("Accept", "text/html");
+    EXPECT_NE(emit_buffered(copy).find("Accept: text/html\r\n"), std::string::npos);
+    copy.header("Expires", "1");
+    EXPECT_THROW((void)emit_buffered(copy), std::invalid_argument);
 }
 
 TEST(Ruvia, required_response_fields_validate_combined_sender_lists) {

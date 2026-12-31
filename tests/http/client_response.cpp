@@ -765,6 +765,20 @@ TEST(Ruvia, http_client_informational_chains_and_closing_1xx_handling) {
         EXPECT_THROW((void)parser.parse(fin_head), std::logic_error);
     }
 
+    // A nonpersistent HTTP/1.0 interim response still permits the final
+    // response, but a later HTTP/1.1 head cannot restore connection reuse.
+    for (const bool keep_alive : {false, true}) {
+        auto parser = https_parser(expect_post);
+        const auto interim = parse_plan(parser, keep_alive ? "HTTP/1.0 100 Continue\r\nConnection: keep-alive\r\n\r\n" : "HTTP/1.0 100 Continue\r\n\r\n");
+        ASSERT_TRUE(interim.informational() && interim.close_policy() == http1_close_policy::allow_reuse);
+        EXPECT_EQ(interim.request_content_signal(), http_client_request_content_signal::continue_);
+        EXPECT_EQ(parser.complete_request_content(), http1_client_request_content_completion_status::completed);
+        ASSERT_TRUE(parse_plan(parser, p103).informational());
+        const auto final = parse_plan(parser, following_get_response);
+        EXPECT_EQ(require_known_length(final).content_length(), 2U);
+        EXPECT_EQ(final.close_policy(), keep_alive ? http1_close_policy::allow_reuse : http1_close_policy::close_after_response);
+    }
+
     auto req_close_p = https_parser({.method_ = "GET"}, {.close_policy_ = http1_close_policy::close_after_response});
     EXPECT_EQ(parse_plan(req_close_p, "HTTP/1.1 103 Early Hints\r\n\r\n").close_policy(), http1_close_policy::allow_reuse);
     const auto rc204 = parse_plan(req_close_p, "HTTP/1.1 204 No Content\r\n\r\n");

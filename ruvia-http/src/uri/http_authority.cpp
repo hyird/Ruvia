@@ -14,6 +14,7 @@
 #include "ruvia/decimal_text.h"
 #include "ruvia/detail/fnv1a.h"
 #include "ruvia/detail/http_uri_host.h"
+#include "ruvia/ip_address.h"
 #include "ruvia/url_encoding.h"
 #include "uri/http_uri_syntax.h"
 
@@ -23,6 +24,19 @@ namespace {
 using detail::is_decimal_digit;
 using detail::is_uri_lower_alpha;
 using detail::parse_ipv4_address;
+
+// RFC 5952 §§4-6 apply to IPv6 literals in generated URIs, not IPvFuture.
+[[nodiscard]] bool append_ipv6_uri_host(std::string_view host, std::string& output) {
+    if (!host.starts_with('[') || host[1] == 'v' || host[1] == 'V') {
+        return false;
+    }
+    const ip_address address(host.substr(1, host.size() - 2));
+    std::array<char, ip_address::max_text_size> text;
+    output.push_back('[');
+    output.append(address.format_to(text));
+    output.push_back(']');
+    return true;
+}
 
 [[nodiscard]] bool is_lower_alpha_numeric(char value) noexcept {
     return is_uri_lower_alpha(static_cast<unsigned char>(value)) || is_decimal_digit(value);
@@ -329,6 +343,9 @@ struct normalized_host_unit final {
 }  // namespace
 
 void append_normalized_uri_host(std::string_view host, std::string& output) {
+    if (append_ipv6_uri_host(host, output)) {
+        return;
+    }
     std::size_t cursor = 0;
     normalized_host_unit unit;
     while (next_normalized_host_unit(host, cursor, unit)) {
@@ -570,11 +587,18 @@ std::string format_http_origin_authority(const http_origin_view& origin) {
 
 std::string format_http_origin(const http_origin_view& origin) {
     const std::string_view prefix = origin.scheme() == http_scheme::https ? "https://" : "http://";
-    const auto authority = format_http_origin_authority(origin);
+    const auto port = origin.port().value();
+    const bool include_port = port != detail::http_scheme_default_port(origin.scheme());
     std::string result;
-    result.reserve(prefix.size() + authority.size());
+    result.reserve(prefix.size() + origin.host().size() + (include_port ? 1 + decimal_size(port) : 0));
     result.append(prefix);
-    result.append(authority);
+    if (!append_ipv6_uri_host(origin.host(), result)) {
+        result.append(origin.host());
+    }
+    if (include_port) {
+        result.push_back(':');
+        append_decimal(result, port);
+    }
     return result;
 }
 

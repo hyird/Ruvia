@@ -576,11 +576,11 @@ TEST(Ruvia, http3_quic_engine_handshake_datagrams_credit_and_stateless_reset) {
         ASSERT_EQ(w, 44U);
         EXPECT_TRUE(pair.client_->receive_datagram(pair.client_path_, NGTCP2_ECN_NOT_ECT, std::span<const std::byte>(pkt.data(), w), pair.now_).status_ == status::closed && pair.client_->stateless_reset_received());
     }
+    constexpr ruvia::http_request_head_view udp{.method_ = "CONNECT", .protocol_ = "connect-udp", .authority_ = "localhost", .target_ = "/.well-known/masque/udp/echo.test/53/"};
     // 2. QUIC DATAGRAM FIFO, count/byte backpressure, stream-reset capacity release, and zero initial stream credit.
     {
         constexpr std::size_t pending_bytes = 128;
         in_memory_h3_pair pair(id, {.max_request_streams_ = 0, .max_pending_datagram_bytes_ = pending_bytes, .http3_ = {.settings_ = {.enable_h3_datagram_ = true}, .enable_connect_protocol_ = true}});
-        constexpr ruvia::http_request_head_view udp{.method_ = "CONNECT", .protocol_ = "connect-udp", .authority_ = "localhost", .target_ = "/.well-known/masque/udp/echo.test/53/"};
         pair.start_h3();
         auto& client = *pair.client_;
         EXPECT_FALSE(client.open_request_stream());
@@ -611,10 +611,49 @@ TEST(Ruvia, http3_quic_engine_handshake_datagrams_credit_and_stateless_reset) {
         ASSERT_TRUE(client.submit_datagram(s0, ruvia::as_bytes(pkt)) == status::accepted && client.submit_datagram(s0, {}) == status::would_block);
         client.reset_stream(s0, ruvia::http3_error_code::request_cancelled);
         EXPECT_EQ(client.max_datagram_payload_size(s0), 0U);
+        pair.server_events_.clear();
         pair.exchange();
+        EXPECT_TRUE(std::ranges::none_of(pair.server_events_, [](const auto& event) {
+            return event.datagram() != nullptr;
+        }));
         const auto s1 = *client.open_request_stream();
         ASSERT_EQ(client.submit_request_head(s1, udp), ruvia::http_submit_status::accepted);
         EXPECT_EQ(client.submit_datagram(s1, ruvia::as_bytes(pkt)), status::accepted);
+    }
+    // 3. Unlike reset, graceful FIN must leave previously accepted datagrams
+    // sendable even when a sibling's datagram is at the front of the FIFO.
+    {
+        in_memory_h3_pair pair(id, {.http3_ = {.settings_ = {.enable_h3_datagram_ = true}, .enable_connect_protocol_ = true}});
+        pair.start_h3();
+        auto& server = *pair.server_;
+        const auto closing = pair.client_->open_request_stream().value();
+        const auto sibling = pair.client_->open_request_stream().value();
+        for (const auto stream : {closing, sibling}) {
+            ASSERT_EQ(pair.client_->submit_request_head(stream, udp), ruvia::http_submit_status::accepted);
+        }
+        pair.exchange();
+        const ruvia::http_response connected;
+        for (const auto stream : {closing, sibling}) {
+            ASSERT_TRUE(server.submit_connect_response_head(stream, connected));
+        }
+        pair.exchange();
+        ASSERT_EQ(server.submit_datagram(closing, ruvia::as_bytes("a")), status::accepted);
+        ASSERT_EQ(server.submit_datagram(sibling, ruvia::as_bytes("b")), status::accepted);
+        ASSERT_EQ(server.submit_datagram(closing, ruvia::as_bytes("c")), status::accepted);
+        ASSERT_EQ(server.finish_stream(closing), ruvia::http_finish_status::accepted);
+        EXPECT_EQ(server.submit_datagram(closing, {}), status::invalid_state);
+        pair.exchange();
+        std::string received;
+        for (const auto& event : pair.client_events_) {
+            if (const auto* data = event.datagram()) {
+                EXPECT_EQ(data->stream_id(), data->text() == "b" ? sibling : closing);
+                received.append(data->text());
+            } else if (const auto* end = event.tunnel_end()) {
+                EXPECT_EQ(end->stream_id(), closing);
+                received.push_back('!');
+            }
+        }
+        EXPECT_EQ(received, "abc!");
     }
 }
 

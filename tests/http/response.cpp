@@ -345,7 +345,7 @@ TEST(Ruvia, response_header_validation_injection_modes_and_control_lists) {
     EXPECT_TRUE(resp.headers().empty());
 
     // Single-value and framing fields forbid append; list/cookie fields allow append.
-    for (const auto& [name, val] : std::array<std::pair<std::string_view, std::string_view>, 7>{{{"Content-Length", "5"}, {"Transfer-Encoding", "chunked"}, {"Location", "/next"}, {"Content-Type", "text/plain"}, {"ETag", "\"abc\""}, {"Access-Control-Allow-Origin", "https://example.com"}, {"Server", "ruvia"}}}) {
+    for (const auto& [name, val] : std::array<std::pair<std::string_view, std::string_view>, 10>{{{"Content-Length", "5"}, {"Transfer-Encoding", "chunked"}, {"Location", "/next"}, {"Content-Type", "text/plain"}, {"ETag", "\"abc\""}, {"Access-Control-Allow-Origin", "https://example.com"}, {"Server", "ruvia"}, {"Age", "1"}, {"Expires", "Sun, 06 Nov 1994 08:49:37 GMT"}, {"Retry-After", "5"}}}) {
         EXPECT_THROW(resp.header(name, val, http_response_header_mode::append), std::invalid_argument) << name;
     }
     EXPECT_NO_THROW(resp.header("Content-Length", "5"));
@@ -382,7 +382,7 @@ TEST(Ruvia, response_header_validation_injection_modes_and_control_lists) {
     EXPECT_NO_THROW(resp.header("Trailer", "ETag, X-Checksum"));
     EXPECT_NO_THROW(resp.header("Trailer", "Server-Timing", http_response_header_mode::append));
 
-    for (const std::string_view bad : {"close,", ", Upgrade", "close;invalid", "", "Content-Length", "Date", "Trailer", "Authorization", "Cookie", "Range", "Forwarded", "X-Forwarded-For", "X-Forwarded-Proto", "close, X-Forwarded-Host"}) {
+    for (const std::string_view bad : {"close,", ", Upgrade", "close;invalid", "", "Content-Length", "Date", "Trailer", "Authorization", "Cookie", "Range", "Forwarded", "X-Forwarded-For", "X-Forwarded-Proto", "close, X-Forwarded-Host", "Accept-Charset", "Accept-Language", "Max-Forwards", "Age", "Expires", "Retry-After"}) {
         EXPECT_THROW(resp.header("Connection", bad), std::invalid_argument) << bad;
     }
     for (const std::string_view bad : {"websocket/", ", websocket", ""}) {

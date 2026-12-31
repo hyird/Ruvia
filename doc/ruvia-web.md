@@ -3322,7 +3322,7 @@ ruvia::task<void> handle_udp(ruvia::upgraded_context&, ruvia::http_tunnel& tunne
 - **读取中断**：`operation` 超时/停止只结束本次读取（`std::system_error`：`timed_out` / `operation_canceled`），不丢输入，半个 Capsule 留给下一次读取。
 - **输出中断**：`write()` / `finish()` 中的超时或停止中止隧道（部分写出无法撤回）；启动前已停止则不发送任何内容。
 - **半关闭**：`finish()` 只关闭发送方向，读取继续到对端 EOF；成功后幂等。
-- **原生数据报**：HTTP/3 在协商 `SETTINGS_H3_DATAGRAM` 与 QUIC DATAGRAM 且在路径上限内时使用原生数据报，否则使用可靠 DATAGRAM Capsule；成功 `write()` 不代表对端已收到（原生数据报不重传）。
+- **原生数据报**：HTTP/3 在协商 `SETTINGS_H3_DATAGRAM` 与 QUIC DATAGRAM 且在路径上限内时使用原生数据报，否则使用可靠 DATAGRAM Capsule。正常 `finish()` 不会让 FIN 在本地越过该流已排队的数据报；原生数据报不重传，成功 `write()` 或 `finish()` 均不代表对端已收到。
 - **畸形输入**：读取方不使用的 Capsule 类型被静默跳过；保留的 Capsule 超过上限、流在 Capsule 中途结束或 DATAGRAM 格式错误按畸形消息处理（RFC 9297 §3.3），只终止本隧道。
 - **借用顺序**：适配器借用 `http_tunnel`，须先于路由处理器返回或客户端 `http_client_tunnel` 销毁而销毁；客户端适配器晚于拥有者存活即视为已关闭（操作抛 `std::logic_error`，`abort()` 无操作），已返回的 `http_capsule` / `http_datagram` 仍有效。`abort()` 唤醒挂起 I/O，销毁前须收束已启动操作。示例见 [../examples/realtime_tunnels.cpp](../examples/realtime_tunnels.cpp)。
 
@@ -3869,7 +3869,7 @@ ruvia::app().install(ruvia::use_http_client({
 
 #### 11.2.7 `class http_client_redirect_hop final`
 
-跟随重定向前传给 `on_redirect` 的逐跳观察。`source_target()` / `target()` 是不含片段的线上请求目标；`source_url()` / `target_url()` 保留 URL 片段，`Location` 未指定片段时继承上一跳，显式 `#` 以空片段替换（RFC 9110 §10.2.2）。对象不可复制或移动；借用视图只在同步或异步回调完成前有效，需保留时在回调内复制。
+跟随重定向前传给 `on_redirect` 的逐跳观察。`source_target()` / `target()` 是不含片段的线上请求目标；`source_url()` / `target_url()` 按 RFC 5952 规范化 IPv6 字面量，保留 URL 片段，`location()` 仍返回原始字段值。`Location` 未指定片段时继承上一跳，显式 `#` 以空片段替换（RFC 9110 §10.2.2）。对象不可复制或移动；借用视图只在同步或异步回调完成前有效，需保留时在回调内复制。
 
 | 声明 | 说明 |
 | --- | --- |

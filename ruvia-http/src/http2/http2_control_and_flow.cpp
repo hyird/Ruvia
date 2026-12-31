@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <optional>
 #include <string_view>
 
@@ -30,6 +31,19 @@ constexpr std::string_view http2_drain_debug = "connection draining";
 void http2_engine::submit_final_goaway() {
     if (drain_.final_goaway_submitted()) {
         return;
+    }
+    if (role_ == http_connection_role::client && enable_push_) {
+        // GOAWAY prevents opening even an already promised stream (§§5.1,
+        // 6.8). Cancel reservations before the cutoff, but let pushes whose
+        // first HEADERS has arrived finish normally.
+        if (header_block_ && header_block_->promised_stream_id_ != 0) {
+            cancel_push_promise_on(header_block_->associated_stream_id_);
+        }
+        streams_.for_each([this](http2_stream_state& stream) {
+            if (stream.push_reservation() == http2_push_reservation::remote && !stream.is_aborted()) {
+                submit_owner_reset(&stream, stream.id(), http2_error_code::cancel);
+            }
+        });
     }
     check_nghttp2(nghttp2_submit_goaway(session_.get(), NGHTTP2_FLAG_NONE, static_cast<std::int32_t>(last_peer_stream_id_), NGHTTP2_NO_ERROR, reinterpret_cast<const std::uint8_t*>(http2_drain_debug.data()), http2_drain_debug.size()));
     drain_.mark_final_submitted();
@@ -157,6 +171,33 @@ http2_stream_state* http2_engine::find_outbound_stream(http_stream_id stream_id)
     return stream != nullptr && !stream->is_aborted() ? stream : nullptr;
 }
 
+bool http2_engine::remember_idle_priority(std::uint32_t id, http_priority_fields fields) {
+    const auto entry = std::ranges::lower_bound(idle_priorities_, id, std::ranges::greater{}, &idle_priority_entry::stream_id_);
+    if (entry != idle_priorities_.end() && entry->stream_id_ == id) {
+        entry->fields_ = fields;
+        return true;
+    }
+
+    // RFC 9218 §7.1 counts each prioritized idle request once, alongside
+    // active requests. A pending reduction isn't binding until acknowledged.
+    if (role_ == http_connection_role::client) {
+        if (idle_priorities_.size() + active_local_request_streams_ >= peer_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS)) {
+            return false;
+        }
+    } else {
+        const auto used = idle_priorities_.size() + active_peer_request_streams_;
+        if (used >= local_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS)) {
+            fail_connection(http2_error_code::protocol_error);
+            return false;
+        }
+        if (used >= pending_local_max_concurrent_streams_) {
+            return false;
+        }
+    }
+    idle_priorities_.insert(entry, {id, fields});
+    return true;
+}
+
 std::optional<http_submit_status> http2_engine::local_request_admission_error() const noexcept {
     if (role_ != http_connection_role::client) {
         return http_submit_status::invalid_state;
@@ -190,6 +231,9 @@ http_submit_status http2_connection::submit_priority_update(http_stream_id strea
     }
     if (engine.peer_setting(NGHTTP2_SETTINGS_NO_RFC7540_PRIORITIES) == 0) {
         return http_submit_status::peer_capability_unavailable;
+    }
+    if ((*native_id & 1U) != 0 && *native_id >= nghttp2_session_get_next_stream_id(engine.session_.get()) && !engine.remember_idle_priority(*native_id, fields_value)) {
+        return http_submit_status::peer_stream_limit_reached;
     }
     engine.check_nghttp2(nghttp2_submit_priority_update(engine.session_.get(), NGHTTP2_FLAG_NONE, static_cast<std::int32_t>(*native_id), reinterpret_cast<const std::uint8_t*>(encoded.data()), *size));
     engine.flush_session();
@@ -233,7 +277,8 @@ std::size_t http2_connection::available_request_streams(std::size_t local_limit)
     auto limit = (std::min)(local_limit, static_cast<std::size_t>(engine.local_settings_.max_concurrent_streams_));
     limit = (std::min)(limit, static_cast<std::size_t>(engine.peer_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS)));
     const auto active_capacity = limit > engine.active_local_request_streams_ ? limit - engine.active_local_request_streams_ : 0;
-    return (std::min)(active_capacity, engine.streams_.max_streams() - engine.streams_.size());
+    const auto remaining_ids = (detail::http2_max_stream_id - nghttp2_session_get_next_stream_id(engine.session_.get())) / 2U + 1U;
+    return (std::min)({active_capacity, engine.streams_.max_streams() - engine.streams_.size(), std::size_t{remaining_ids}});
 }
 
 std::size_t http2_connection::pending_data_output_bytes(http_stream_id stream_id) const noexcept {

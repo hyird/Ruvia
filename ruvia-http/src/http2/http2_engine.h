@@ -112,7 +112,9 @@ public:
     [[nodiscard]] std::optional<http2_error_code> overwritten_setting_error(std::span<const http2_setting_entry> settings) noexcept;
     void on_settings_frame(const nghttp2_frame& frame);
     void on_ping_frame(const nghttp2_frame& frame);
-    void on_priority_update_frame(const nghttp2_frame& frame);
+    void on_priority_update_frame(std::string_view payload);
+    [[nodiscard]] bool remember_idle_priority(std::uint32_t id, http_priority_fields fields);
+    void apply_priority(std::uint32_t id, http_priority_fields fields);
     void on_advertisement_frame(const nghttp2_frame_hd& header);
     void reject_header_block(std::uint32_t stream_id, bool malformed_request_head);
 

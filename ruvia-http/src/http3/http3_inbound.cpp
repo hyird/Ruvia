@@ -15,7 +15,6 @@
 
 #include <nghttp3/nghttp3.h>
 
-#include "fields/http_advertisement_payload.h"
 #include "fields/http_field_text.h"
 #include "fields/http_field_validation.h"
 #include "http3/http3_connection_impl.h"
@@ -77,14 +76,19 @@ void http3_connection::impl::report_unprocessed(stream_state& stream) {
 int http3_connection::impl::recv_settings_callback(nghttp3_conn*, const nghttp3_proto_settings* settings, void* user_data) noexcept {
     auto& self = *static_cast<impl*>(user_data);
     self.progress_.mark_wake_all();
+    // nghttp3 uses the largest legal varint for both omission and an
+    // explicit maximum. Only omission restores the unlimited default.
+    const auto field_limit = self.raw_header_inspector_.field_limit_present() ? settings->max_field_section_size : UINT64_MAX;
     if (self.remembered_settings_) {
         const auto& remembered = *self.remembered_settings_;
-        if ((remembered.enable_connect_protocol_ && !settings->enable_connect_protocol) || (remembered.h3_datagram_ && !settings->h3_datagram) || settings->max_field_section_size < remembered.max_field_section_size_ || settings->qpack_max_dtable_capacity < remembered.qpack_max_dtable_capacity_ || settings->qpack_blocked_streams < remembered.qpack_blocked_streams_) {
+        // RFC 9114 §7.2.4.2 also prohibits omitting a remembered non-default.
+        const bool omitted_limit = field_limit == UINT64_MAX && remembered.max_field_section_size_ != UINT64_MAX;
+        if ((remembered.enable_connect_protocol_ && !settings->enable_connect_protocol) || (remembered.h3_datagram_ && !settings->h3_datagram) || omitted_limit || field_limit < remembered.max_field_section_size_ || settings->qpack_max_dtable_capacity < remembered.qpack_max_dtable_capacity_ || settings->qpack_blocked_streams < remembered.qpack_blocked_streams_) {
             (void)self.fail(http3_error_code::settings_error);
             return NGHTTP3_ERR_CALLBACK_FAILURE;
         }
     }
-    self.peer_settings_ = http3_wire_settings{settings->enable_connect_protocol != 0, settings->h3_datagram != 0, settings->max_field_section_size, settings->qpack_max_dtable_capacity, settings->qpack_blocked_streams};
+    self.peer_settings_ = http3_wire_settings{settings->enable_connect_protocol != 0, settings->h3_datagram != 0, field_limit, settings->qpack_max_dtable_capacity, settings->qpack_blocked_streams};
     return 0;
 }
 
@@ -323,36 +327,6 @@ int http3_connection::impl::shutdown_callback(nghttp3_conn*, std::int64_t id, vo
     });
 }
 
-int http3_connection::impl::recv_origin_callback(nghttp3_conn*, const std::uint8_t* origin, std::size_t size, void* user_data) noexcept {
-    auto& self = *static_cast<impl*>(user_data);
-    if (size > self.local_settings_.max_field_section_size_ || self.building_origin_bytes_ > self.local_settings_.max_field_section_size_ - size) {
-        (void)self.fail(http3_error_code::excessive_load);
-        return NGHTTP3_ERR_CALLBACK_FAILURE;
-    }
-    return callback_guard(self, [&] {
-        if (!self.building_origins_) {
-            self.building_origins_.emplace();
-        }
-        self.building_origin_bytes_ += size;
-        const std::string_view candidate(reinterpret_cast<const char*>(origin), size);
-        if (is_valid_http_serialized_origin(candidate)) {
-            self.building_origins_->origins_.emplace_back(candidate);
-        }
-    });
-}
-
-int http3_connection::impl::end_origin_callback(nghttp3_conn*, void* user_data) noexcept {
-    auto& self = *static_cast<impl*>(user_data);
-    return callback_guard(self, [&] {
-        if (!self.building_origins_) {
-            self.building_origins_.emplace();
-        }
-        self.events_.push(http3_event(std::move(*self.building_origins_)));
-        self.building_origins_.reset();
-        self.building_origin_bytes_ = 0;
-    });
-}
-
 int http3_connection::impl::stream_close_callback(nghttp3_conn*, std::uint32_t flags, std::int64_t stream_id, std::uint64_t receive_error, std::uint64_t send_error, void* user_data, void* stream_user_data) noexcept {
     auto& self = *static_cast<impl*>(user_data);
     const auto* stream = stream_user_data != nullptr ? static_cast<const stream_state*>(stream_user_data) : self.find_stream(stream_id);
@@ -388,6 +362,9 @@ int http3_connection::impl::stream_close_callback(nghttp3_conn*, std::uint32_t f
 }
 
 http3_transport_status http3_connection::impl::shutdown_stream(std::int64_t stream_id, std::optional<http3_error_code> peer_error, http3_transport_action action) {
+    if (peer_error && !accept_peer_stream(stream_id)) {
+        return http3_transport_status::protocol_error;
+    }
     const stream_halves halves{.read_ = action == http3_transport_action::reset_stream, .write_ = action == http3_transport_action::stop_sending};
     auto* stream = stream_for_shutdown(stream_id);
     if (stream) {

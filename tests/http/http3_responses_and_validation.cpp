@@ -1127,6 +1127,11 @@ TEST(Ruvia, http3_quic_connection_options_credit_sink_and_initial_datagram) {
     auto server_opts = ruvia::test::quic_server_options(client_opts);
     client_opts.transport_.handshake_timeout_ = client_opts.transport_.idle_timeout_ = std::nullopt;
     server_opts.transport_.handshake_timeout_ = server_opts.transport_.idle_timeout_ = std::nullopt;
+    // One control stream and two QPACK streams, even without a dynamic table.
+    client_opts.transport_.initial_max_streams_uni_ = 3;
+    server_opts.transport_.initial_max_streams_uni_ = 3;
+    client_opts.http3_.settings_.qpack_max_dtable_capacity_ = 0;
+    server_opts.http3_.settings_.qpack_max_dtable_capacity_ = 0;
     auto client_conn = ruvia::http3_quic_connection::client(client_opts);
     const auto server_conn = ruvia::http3_quic_connection::server(server_opts);
     EXPECT_FALSE(client_conn.handshake_completed() || server_conn.handshake_completed());
@@ -1137,10 +1142,14 @@ TEST(Ruvia, http3_quic_connection_options_credit_sink_and_initial_datagram) {
         bad.transport_.max_udp_payload_size_ = size;
         EXPECT_THROW((void)ruvia::http3_quic_connection::client(bad), std::invalid_argument);
     }
+    for (const auto count : std::array<std::uint64_t, 3>{0, 2, (std::uint64_t{1} << 60) + 1}) {
+        auto c = client_opts;
+        auto s = server_opts;
+        c.transport_.initial_max_streams_uni_ = s.transport_.initial_max_streams_uni_ = count;
+        EXPECT_THROW((void)ruvia::http3_quic_connection::client(c), std::invalid_argument);
+        EXPECT_THROW((void)ruvia::http3_quic_connection::server(s), std::invalid_argument);
+    }
     auto bad = client_opts;
-    bad.transport_.initial_max_streams_uni_ = (std::uint64_t{1} << 60) + 1;
-    EXPECT_THROW((void)ruvia::http3_quic_connection::client(bad), std::invalid_argument);
-    bad = client_opts;
     bad.transport_.initial_max_data_ = std::uint64_t{1} << 62;
     EXPECT_THROW((void)ruvia::http3_quic_connection::client(bad), std::invalid_argument);
     bad = client_opts;

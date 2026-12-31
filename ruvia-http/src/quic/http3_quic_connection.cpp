@@ -81,6 +81,15 @@ public:
         return front_view{entry.stream_id_, payload_bytes_.bytes().first(entry.size_)};
     }
 
+    [[nodiscard]] bool contains(http_stream_id stream_id) const noexcept {
+        for (unsigned i = 0; i < count_; ++i) {
+            if (entries_[(head_ + i) & (max_count - 1)].stream_id_ == stream_id) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void pop_front() noexcept {
         const auto size = entries_[head_].size_;
         payload_bytes_.consume(size);
@@ -208,6 +217,11 @@ public:
             return v.owner_callbacks_.handshake_confirmed_(v.callback_context_) ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
         } : nullptr;
         callbacks_.recv_stateless_reset2 = recv_stateless_reset_callback;
+        // A peer can open a stream before sending any STREAM data (RFC 9000 §3.2).
+        callbacks_.stream_open = role_ == http_connection_role::client ? +[](ngtcp2_conn*, std::int64_t stream_id, void* u) noexcept -> int {
+            auto& value = self(u);
+            return value.http3_.impl_->accept_peer_stream(stream_id) ? 0 : value.fail_from_http3();
+        } : nullptr;
         callbacks_.recv_stream_data = recv_stream_data_callback;
         callbacks_.acked_stream_data_offset = acked_stream_data_callback;
         callbacks_.extend_max_stream_data = extend_max_stream_data_callback;
@@ -608,15 +622,19 @@ public:
         };
     }
 
-    [[nodiscard]] std::optional<http3_quic_datagram_result> try_write_queued_datagram(std::uint8_t* packet_buf, std::size_t capacity, ngtcp2_path_storage& path_storage, quic_timestamp timestamp, bool stream_would_block) {
-        auto queued = is_http3_started() ? datagrams_.front() : std::nullopt;
-        // A queued stream can retire before its turn. Recheck liveness, not
-        // the Quarter Stream ID already encoded in the packet.
-        while (queued && !http3_.can_send_datagram(queued->stream_id_)) {
+    [[nodiscard]] std::optional<http3_quic_datagram_result> try_write_queued_datagram(std::uint8_t* packet_buf, std::size_t capacity, ngtcp2_path_storage& path_storage, quic_timestamp timestamp, const http3_stream_output* output) {
+        auto queued = datagrams_.front();
+        while (queued && !http3_.impl_->can_flush_datagram(queued->stream_id_)) {
             datagrams_.pop_front();
             queued = datagrams_.front();
         }
-        if (!queued || (!datagram_turn_ && !stream_would_block)) {
+        if (!queued) {
+            return std::nullopt;
+        }
+        // RFC 9297 §2.1: the peer must discard datagrams after FIN. Keep
+        // FIFO order and defer only a FIN that would overtake its datagrams.
+        const bool before_fin = output && output->fin_ && datagrams_.contains(output->stream_id_);
+        if (output && !datagram_turn_ && !before_fin) {
             return std::nullopt;
         }
         const ngtcp2_vec vector{const_cast<std::uint8_t*>(reinterpret_cast<const std::uint8_t*>(queued->bytes_.data())), queued->bytes_.size()};
@@ -633,6 +651,9 @@ public:
         }
         if (written > 0) {
             return accepted_packet(static_cast<std::size_t>(written), path_storage.path, packet_info, timestamp);
+        }
+        if (before_fin) {
+            return http3_quic_datagram_result{.status_ = http3_quic_status::would_block};
         }
         return std::nullopt;
     }
@@ -730,7 +751,8 @@ namespace {
 
 void validate_quic_transport(const http3_quic_transport_options& options) {
     constexpr auto max_stream_count = std::uint64_t{1} << 60;  // RFC 9000 §4.6
-    if (options.initial_max_streams_bidi_ > max_stream_count || options.initial_max_streams_uni_ > max_stream_count ||
+    // RFC 9114 §6.2: reserve credit for control and both QPACK streams.
+    if (options.initial_max_streams_bidi_ > max_stream_count || options.initial_max_streams_uni_ < 3 || options.initial_max_streams_uni_ > max_stream_count ||
         options.initial_max_data_ > NGTCP2_MAX_VARINT || options.initial_max_stream_data_ > NGTCP2_MAX_VARINT ||
         options.active_connection_id_limit_ < 2 || options.active_connection_id_limit_ > NGTCP2_MAX_VARINT ||
         options.max_udp_payload_size_ < NGTCP2_MAX_UDP_PAYLOAD_SIZE || options.max_udp_payload_size_ > NGTCP2_MAX_TX_UDP_PAYLOAD_SIZE ||
@@ -1028,7 +1050,7 @@ http3_quic_datagram_result detail::http3_quic_output_access::next_datagram(http3
     for (;;) {
         http3_stream_output stream_output;
         const auto pending = engine.is_http3_started() ? engine.http3_.peek_output(capacity, stream_output) : http3_transport_result{.status_ = http3_transport_status::would_block};
-        if (auto datagram = engine.try_write_queued_datagram(packet_buf, capacity, path_storage, timestamp, pending.status_ == http3_transport_status::would_block)) {
+        if (auto datagram = engine.try_write_queued_datagram(packet_buf, capacity, path_storage, timestamp, pending.status_ == http3_transport_status::accepted ? &stream_output : nullptr)) {
             return *datagram;
         }
         engine.datagram_turn_ = true;

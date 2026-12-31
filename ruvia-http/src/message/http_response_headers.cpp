@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -47,7 +48,7 @@ template <std::size_t n>
     if (name.empty() || name.size() > n - 1 || bytes_value[n - 1] != '\0' || !std::string_view(bytes_value, n - 1).starts_with(name)) {
         throw std::logic_error("invalid static response header storage");
     }
-    if (known_bit != 0 && known_bit != response_header_upgrade && response_known_header_slot(known_bit) == response_known_header_count) {
+    if (known_bit != 0 && (!std::has_single_bit(known_bit) || known_bit > last_response_header_bit)) {
         throw std::logic_error("static response header requires one known header bit");
     }
     return http_response_header_access::make(bytes_value, static_cast<std::uint32_t>(name.size()), static_cast<std::uint32_t>(n - 1 - name.size()), known_bit, false);
@@ -66,6 +67,9 @@ inline constexpr std::array builtin_known_headers{
     static_response_header("Connection", "Connectionkeep-alive", response_header_connection),
     static_response_header("Connection", "ConnectionUpgrade", response_header_connection),
     static_response_header("Accept-Ranges", "Accept-Rangesbytes", response_header_accept_ranges),
+    static_response_header("Accept-Encoding", "Accept-Encodinggzip, deflate, br, zstd", response_header_accept_encoding),
+    static_response_header("Accept-Encoding", "Accept-Encodingidentity", response_header_accept_encoding),
+    static_response_header("Retry-After", "Retry-After1", response_header_retry_after),
     static_response_header("Content-Encoding", "Content-Encodinggzip", response_header_content_encoding),
     static_response_header("Content-Encoding", "Content-Encodingbr", response_header_content_encoding),
     static_response_header("Content-Encoding", "Content-Encodingzstd", response_header_content_encoding),
@@ -88,13 +92,10 @@ inline constexpr std::array builtin_known_headers{
 };
 
 inline constexpr std::array builtin_custom_headers{
-    static_response_header("Retry-After", "Retry-After1", 0),
     static_response_header("X-Frame-Options", "X-Frame-OptionsDENY", 0),
     static_response_header("X-Frame-Options", "X-Frame-OptionsSAMEORIGIN", 0),
     static_response_header("Referrer-Policy", "Referrer-Policystrict-origin-when-cross-origin", 0),
     static_response_header("Referrer-Policy", "Referrer-Policyno-referrer", 0),
-    static_response_header("Accept-Encoding", "Accept-Encodinggzip, deflate, br, zstd", 0),
-    static_response_header("Accept-Encoding", "Accept-Encodingidentity", 0),
     static_response_header("X-XSS-Protection", "X-XSS-Protection0", 0),
     static_response_header("Capsule-Protocol", "Capsule-Protocol?1", 0),
     static_response_header("X-RateLimit-Reset", "X-RateLimit-Reset1", 0),
@@ -219,14 +220,15 @@ bool has_http_response_challenge(const http_response_headers& headers, std::stri
 }
 
 bool valid_http_response_metadata(const http_response_headers& headers) noexcept {
-    constexpr auto checked = response_header_allow | response_header_trailer | response_header_accept_ranges | response_header_etag | response_header_vary;
+    constexpr auto checked = response_header_allow | response_header_trailer | response_header_accept_ranges | response_header_etag | response_header_vary |
+        response_header_accept | response_header_accept_encoding | response_header_date | response_header_last_modified | response_header_expires | response_header_retry_after | response_header_age;
     if (!response_has_known_header(headers, checked)) {
         return true;
     }
     response_metadata_state state;
     for (const auto& header : headers) {
         const auto bit = http_response_header_access::known_bit(header);
-        if ((bit & checked) != 0 && !state.accept(bit, header.value())) {
+        if ((bit & checked) != 0 && !state.accept(bit, header.value(), http_response_header_access::field_role(header))) {
             return false;
         }
     }
@@ -399,6 +401,16 @@ http_response_header http_response_headers::make_owned_header(std::string_view n
     return header_value;
 }
 
+http_response_header http_response_headers::copy_header(const http_response_header& source) {
+    if (!source.owned_) {
+        return source;
+    }
+    auto copy = make_owned_header(source.name(), source.value(), source.known_bit_);
+    copy.append_ = source.append_;
+    copy.received_ = source.received_;
+    return copy;
+}
+
 http_response_header http_response_headers::make_uninitialized_header(std::string_view name, std::size_t value_size, std::uint32_t known_bit) {
     detail::validate_response_header_storage_size(name.size(), value_size);
     const auto total = name.size() + value_size;
@@ -448,6 +460,7 @@ void http_response_headers::release_header(http_response_header& header_value) n
     header_value.value_size_ = 0;
     header_value.known_bit_ = 0;
     header_value.append_ = false;
+    header_value.received_ = false;
     if (owned && bytes != nullptr) {
         const std::unique_ptr<const char[]> retired(bytes);
     }
@@ -477,6 +490,7 @@ http_response_header& http_response_headers::assign_uninitialized_value(http_res
         header_value.value_size_ = static_cast<std::uint32_t>(value_size);
         header_value.known_bit_ = known_bit;
         header_value.append_ = false;
+        header_value.received_ = false;
         return header_value;
     }
     const auto replacement = make_uninitialized_header(name, value_size, known_bit);
@@ -867,9 +881,7 @@ http_response_headers http_response_headers::clone(std::size_t additional_header
     http_response_headers copy;
     copy.reserve(existing + additional_headers);
     for (const auto& field : *this) {
-        auto cloned = field.owned_ ? copy.make_owned_header(field.name(), field.value(), field.known_bit_) : field;
-        cloned.append_ = field.append_;
-        (void)copy.append_prepared_header(cloned);
+        (void)copy.append_prepared_header(copy.copy_header(field));
     }
     copy.known_header_bits_ = known_header_bits_;
     if (known_header_bits_ != 0) {
@@ -964,6 +976,7 @@ struct http_response_headers::batch_builder final {
             const auto first = incoming.find_header_index(field.name(), bit);
             if (!first) {
                 auto prepared = builtin ? *builtin : incoming.make_owned_header(field.name(), field.value(), bit);
+                prepared.received_ = batch_mode != mode::apply;
                 const auto pos = incoming.size();
                 (void)incoming.append_header(prepared);
                 incoming.record_known_header_index(bit, pos);
@@ -973,6 +986,7 @@ struct http_response_headers::batch_builder final {
             auto& retained = incoming.data()[*first];
             const auto name = bit == detail::response_header_set_cookie ? std::string_view("Set-Cookie") : field.name();
             auto prepared = builtin && builtin->name() == name ? *builtin : incoming.make_owned_header(name, field.value(), bit);
+            prepared.received_ = batch_mode != mode::apply;
             prepared.append_ = true;
             retained.append_ = true;
             if (bit == detail::response_header_set_cookie) {
@@ -1022,8 +1036,7 @@ struct http_response_headers::batch_builder final {
                 }
                 continue;
             }
-            auto copy = field.owned_ ? staged.make_owned_header(field.name(), field.value(), field.known_bit_) : field;
-            copy.append_ = field.append_;
+            const auto copy = staged.copy_header(field);
             const auto pos = staged.size();
             (void)staged.append_header(copy);
             staged.record_known_header_index(copy.known_bit_, pos);
@@ -1164,7 +1177,7 @@ void http_response_headers::transfer_from_impl(const http_response_headers& sour
         }
 
         target_slots.append(target_slot);
-        http_response_header field = donor != nullptr ? std::exchange(donor->data()[src_idx], http_response_header{}) : (src.owned_ ? make_owned_header(src.name(), src.value(), bit) : src);
+        http_response_header field = donor != nullptr ? std::exchange(donor->data()[src_idx], http_response_header{}) : copy_header(src);
         field.append_ |= bit == detail::response_header_set_cookie;
         (void)prepared.append_header(field);
         if (target_slot == original_size) {
@@ -1454,7 +1467,11 @@ bool http_connection_option_conflicts_with_managed_field(std::string_view option
         case http_field_kind::x_forwarded_for:
         case http_field_kind::x_forwarded_proto:
         case http_field_kind::accept:
+        case http_field_kind::accept_charset:
         case http_field_kind::accept_encoding:
+        case http_field_kind::accept_language:
+        case http_field_kind::date:
+        case http_field_kind::max_forwards:
         case http_field_kind::access_control_request_headers:
         case http_field_kind::access_control_request_method:
         case http_field_kind::authorization:

@@ -28,7 +28,6 @@
 #include "ruvia/detail/http_multiplexed_stream_access.h"
 #include "ruvia/detail/indexed_stream_table.h"
 #include "ruvia/http3_connection.h"
-#include "ruvia/http_connection_advertisement.h"
 #include "ruvia/http_field_section_budget.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
@@ -249,6 +248,14 @@ public:
         }
         return *native_id;
     }
+    [[nodiscard]] bool accept_peer_stream(std::int64_t stream_id) noexcept {
+        // No extension for server-initiated bidirectional streams (RFC 9114 §6.1).
+        if (role_ == http_connection_role::client && (stream_id & 3) == 1) {
+            (void)fail(http3_error_code::stream_creation_error);
+            return false;
+        }
+        return true;
+    }
     [[nodiscard]] std::uint64_t* unidirectional_unacked(std::int64_t stream_id) noexcept {
         for (auto& stream : local_unidirectional_output_) {
             if (stream.id_ == stream_id) {
@@ -319,12 +326,20 @@ public:
 
     [[nodiscard]] bool can_send_datagram(http_stream_id stream_id) const noexcept {
         const auto& settings = peer_settings_ ? peer_settings_ : remembered_settings_;
-        if (connection_error_ || !local_settings_.enable_h3_datagram_ || !settings || !settings->h3_datagram_ || (stream_id & 3U) != 0) {
+        if (connection_error_ || !local_settings_.enable_h3_datagram_ || !settings_output_.sent() || !settings || !settings->h3_datagram_ || (stream_id & 3U) != 0) {
             return false;
         }
         const auto native_id = detail::try_http3_stream_id(stream_id);
         const auto* stream = native_id ? find_stream(*native_id) : nullptr;
         return stream && stream->write_open_on_transport() && stream->message_.can_send_datagram();
+    }
+
+    // Admission already checked the ID, settings and Datagram semantics.
+    // A local finish bars new submissions, but QUIC can still send queued
+    // datagrams until FIN. A rejected CONNECT or reset invalidates them.
+    [[nodiscard]] bool can_flush_datagram(http_stream_id stream_id) const noexcept {
+        const auto* stream = find_stream(static_cast<std::int64_t>(stream_id));
+        return !connection_error_ && stream && stream->write_open_on_transport() && (!stream->message_.received_head() || stream->message_.tunnel_established());
     }
 
     void abandon_header_block(stream_state& stream) noexcept;
@@ -352,8 +367,6 @@ public:
     static int reset_stream_callback(nghttp3_conn*, std::int64_t stream_id, std::uint64_t error, void* user_data, void*) noexcept;
     static int end_stream_callback(nghttp3_conn*, std::int64_t stream_id, void* user_data, void* stream_user_data) noexcept;
     static int shutdown_callback(nghttp3_conn*, std::int64_t id, void* user_data) noexcept;
-    static int recv_origin_callback(nghttp3_conn*, const std::uint8_t* origin, std::size_t size, void* user_data) noexcept;
-    static int end_origin_callback(nghttp3_conn*, void* user_data) noexcept;
     static int stream_close_callback(nghttp3_conn*, std::uint32_t flags, std::int64_t stream_id, std::uint64_t receive_error, std::uint64_t send_error, void* user_data, void* stream_user_data) noexcept;
 
     // --- outbound submission & pull body (http3_submit.cpp) -------------------
@@ -414,8 +427,18 @@ public:
     std::optional<std::int64_t> input_stream_id_;
     std::vector<stream_shutdown> deferred_shutdowns_;
     detail::http3_control_extension_output control_output_;
-    std::optional<http_origin_advertisement> building_origins_;
-    std::uint64_t building_origin_bytes_{0};
+    // RFC 9297 §2.1.1: track the first control frame, not later ORIGIN
+    // or PRIORITY_UPDATE frames that might share its output buffers.
+    struct settings_output final {
+        void offer(const http3_stream_output& output) noexcept;
+        [[nodiscard]] bool sent() const noexcept {
+            return header_integers_ == 0 && pending_ == 0;
+        }
+
+        detail::http3_varint_reader integer_;
+        std::size_t pending_{0};
+        unsigned header_integers_{3};  // stream type, frame type, frame length
+    } settings_output_;
     std::uint64_t received_stream_progress_{0};
     std::size_t active_header_blocks_{0};
     std::optional<http3_error_code> connection_error_;

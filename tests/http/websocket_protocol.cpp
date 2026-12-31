@@ -559,13 +559,21 @@ TEST(Ruvia, ws_frame_errors_entropy_termination_and_non_minimal_lengths) {
         }
     }
 
-    websocket_protocol nm_srv;
-    for (const auto wire : {"\x81\xfe\x00\x05\0\0\0\0hello"sv, "\x81\xff\0\0\0\0\0\0\0\x05\0\0\0\0hello"sv}) {
-        feed_ok(nm_srv, wire);
-        expect_message(nm_srv, "hello");
+    for (const auto wire : {"\x81\xfe\x00\x05\0\0\0\0hello"sv, "\x81\xff\0\0\0\0\0\0\0\x05\0\0\0\0hello"sv, "\x89\xfe\x00\x02\0\0\0\0hi"sv}) {
+        websocket_protocol server;
+        feed_ok(server, wire);
+        expect_error(server, 1002, websocket_termination::protocol_error);
+        EXPECT_EQ(drain(server), "\x88\x02\x03\xea"sv);
     }
-    feed_ok(nm_srv, "\x89\xfe\x00\x02\0\0\0\0hi"sv);
-    expect_ping(nm_srv, "hi");
+
+    // The last length octet alone establishes the violation, before any payload arrives.
+    for (const auto header : {"\x82\x7e\x00\x7d"sv, "\x82\x7f\0\0\0\0\0\0\xff\xff"sv}) {
+        websocket_protocol client_rx({.role_ = websocket_protocol_role::client, .mask_key_generator_ = &zero_mask});
+        feed_ok(client_rx, header.substr(0, header.size() - 1));
+        ASSERT_FALSE(client_rx.next_event());
+        feed_ok(client_rx, header.substr(header.size() - 1));
+        expect_error(client_rx, 1002, websocket_termination::protocol_error);
+    }
 }
 
 TEST(Ruvia, ws_control_header_rejects_fragmentation_and_one_byte_close) {
@@ -586,7 +594,7 @@ TEST(Ruvia, ws_control_header_rejects_fragmentation_and_one_byte_close) {
     }
 
     // Reject the header alone, without waiting for an impossible body or masking key.
-    for (const auto wire : {"\x88\x81"sv, "\x09\xfe"sv, "\x08\xff"sv, "\x0a\xfe"sv}) {
+    for (const auto wire : {"\x88\x81"sv, "\x09\xfe"sv, "\x08\xff"sv, "\x0a\xfe"sv, "\x88\xff"sv, "\x89\xfe"sv, "\x8a\xff"sv}) {
         websocket_protocol receiver;
         feed_ok(receiver, wire);
         expect_error(receiver, 1002, websocket_termination::protocol_error);

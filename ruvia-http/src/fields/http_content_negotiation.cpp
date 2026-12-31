@@ -538,21 +538,18 @@ std::optional<std::string_view> negotiate_request_media_type(const http_request&
 }
 
 std::optional<std::string_view> negotiate_request_token(const http_request& request, std::span<const std::string_view> offers, http_accept_token_match_mode mode) noexcept {
-    const std::string_view name = mode == http_accept_token_match_mode::language_prefix ? "Accept-Language" : "Accept-Charset";
+    const auto kind = mode == http_accept_token_match_mode::language_prefix ? http_field_kind::accept_language : http_field_kind::accept_charset;
+    if (!http_request_access::has_known_header(request, kind)) {
+        return offers.front();
+    }
     offer_selection selection;
     while (!offers.empty() && selection.quality_ < 1000) {
         std::array<token_score, offer_batch_size> scores;
         const auto batch = offers.first((std::min)(scores.size(), offers.size()));
-        bool present = false;
-        for (const auto& header : request.headers()) {
-            if (http_ascii_equals_ignore_case(header.name(), name)) {
-                present = true;
-                http_accumulate_token_acceptance(header.value(), batch, scores, mode);
-            }
-        }
-        if (!present) {
-            return offers.front();
-        }
+        (void)http_request_access::visit_known_headers(request, kind, [batch, &scores, mode](std::string_view value) noexcept {
+            http_accumulate_token_acceptance(value, batch, scores, mode);
+            return true;
+        });
         for (std::size_t i = 0; i < batch.size(); ++i) {
             selection.consider(batch[i], scores[i].quality_);
         }

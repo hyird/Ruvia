@@ -45,6 +45,10 @@ namespace {
     return size == 0 ? std::string_view{} : std::string_view(reinterpret_cast<const char*>(data), size);
 }
 
+[[nodiscard]] std::uint32_t read_u32(byte_view bytes) noexcept {
+    return (std::to_integer<std::uint32_t>(bytes[0]) << 24) | (std::to_integer<std::uint32_t>(bytes[1]) << 16) | (std::to_integer<std::uint32_t>(bytes[2]) << 8) | std::to_integer<std::uint32_t>(bytes[3]);
+}
+
 // Frame types that cannot advance a stream, judged from the header alone:
 // empty DATA without END_STREAM is charged here because nghttp2 completes a
 // zero-length frame only once later input arrives. Padding-only DATA is judged
@@ -135,18 +139,16 @@ void http2_wire_observer::observe_frame_payload(std::string_view input) noexcept
         if (scalar_size_ != scalar_bytes) {
             continue;
         }
-        const auto read_u32 = [this](std::size_t start) noexcept {
-            return (std::uint32_t{scalar_[start]} << 24) | (std::uint32_t{scalar_[start + 1]} << 16) | (std::uint32_t{scalar_[start + 2]} << 8) | std::uint32_t{scalar_[start + 3]};
-        };
+        const auto scalar = std::as_bytes(std::span(scalar_));
         if (settings) {
             if (frame_.settings_count_ < frame_.settings_.size()) {
-                frame_.settings_[frame_.settings_count_++] = {static_cast<http2_setting_id>((std::uint16_t{scalar_[0]} << 8) | scalar_[1]), read_u32(2)};
+                frame_.settings_[frame_.settings_count_++] = {static_cast<http2_setting_id>((std::uint16_t{scalar_[0]} << 8) | scalar_[1]), read_u32(scalar.subspan(2))};
             }
             scalar_size_ = 0;
         } else if (window) {
-            frame_.window_increment_ = read_u32(0) & 0x7fffffffU;
+            frame_.window_increment_ = read_u32(scalar) & 0x7fffffffU;
         } else {
-            const auto dependency = read_u32(0);
+            const auto dependency = read_u32(scalar);
             frame_.priority_ = http2_received_priority{.stream_id_ = frame_.stream_id_, .stream_dependency_ = dependency & 0x7fffffffU, .weight_ = static_cast<std::uint16_t>(scalar_[4] + 1), .exclusive_ = (dependency & 0x80000000U) != 0};
         }
     }
@@ -192,6 +194,13 @@ int http2_engine::on_begin_frame(const nghttp2_frame_hd& header) {
                 highest_peer_stream_id_ = (std::max)(highest_peer_stream_id_, static_cast<std::uint32_t>(header.stream_id));
             }
             break;
+        case NGHTTP2_PRIORITY_UPDATE:
+            if (role_ != http_connection_role::server || header.stream_id != 0) {
+                fail_connection(http2_error_code::protocol_error);
+            } else if (header.length < 4) {
+                fail_connection(http2_error_code::frame_size_error);
+            }
+            break;
         case static_cast<std::uint8_t>(http2_frame_type::alternative_service):
         case static_cast<std::uint8_t>(http2_frame_type::origin):
             extension_payload_.clear();
@@ -203,8 +212,20 @@ int http2_engine::on_begin_frame(const nghttp2_frame_hd& header) {
 }
 
 int http2_engine::on_extension_chunk(const nghttp2_frame_hd& header, std::string_view data) {
-    if (role_ == http_connection_role::client && (header.type == static_cast<std::uint8_t>(http2_frame_type::alternative_service) || (header.type == static_cast<std::uint8_t>(http2_frame_type::origin) && receive_origin_advertisements_))) {
-        extension_payload_.append(data.data(), data.size());
+    if (header.type == NGHTTP2_PRIORITY_UPDATE) {
+        // The ID is mandatory, so the last chunk always completes this frame.
+        // Only fragmented updates need storage beyond the current feed().
+        if (data.size() != header.length) {
+            extension_payload_.append(data);
+            if (extension_payload_.size() != header.length) {
+                return 0;
+            }
+            data = extension_payload_;
+        }
+        on_priority_update_frame(data);
+        http_clear_string_retaining_small(extension_payload_);
+    } else if (role_ == http_connection_role::client && (header.type == static_cast<std::uint8_t>(http2_frame_type::alternative_service) || (header.type == static_cast<std::uint8_t>(http2_frame_type::origin) && receive_origin_advertisements_))) {
+        extension_payload_.append(data);
     }
     return 0;
 }
@@ -264,9 +285,6 @@ int http2_engine::on_frame_recv(const nghttp2_frame& frame) {
             if (receive_frame_metadata_) {
                 events_.push(http2_received_window_update{.stream_id_ = static_cast<std::uint32_t>(frame.hd.stream_id), .increment_ = static_cast<std::uint32_t>(frame.window_update.window_size_increment)});
             }
-            break;
-        case NGHTTP2_PRIORITY_UPDATE:
-            on_priority_update_frame(frame);
             break;
         case static_cast<std::uint8_t>(http2_frame_type::alternative_service):
         case static_cast<std::uint8_t>(http2_frame_type::origin):
@@ -351,8 +369,9 @@ void http2_engine::on_settings_frame(const nghttp2_frame& frame) {
     progress_.mark_wake_all();
     // nghttp2 applied the frame before this callback; later reads cost nothing.
     peer_settings_ = http2_peer_settings{
-        .enable_connect_protocol_ = peer_setting(NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL) == 1,
-        .enable_push_ = peer_setting(NGHTTP2_SETTINGS_ENABLE_PUSH) != 0,
+        // These capabilities are directional (RFC 8441 §3, RFC 9113 §6.5.2).
+        .enable_connect_protocol_ = role_ == http_connection_role::client && peer_setting(NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL) == 1,
+        .enable_push_ = role_ == http_connection_role::server && peer_setting(NGHTTP2_SETTINGS_ENABLE_PUSH) != 0,
         .no_rfc7540_priorities_ = peer_setting(NGHTTP2_SETTINGS_NO_RFC7540_PRIORITIES) != 0,
         .max_concurrent_streams_ = peer_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS),
         .max_frame_size_ = peer_setting(NGHTTP2_SETTINGS_MAX_FRAME_SIZE),
@@ -419,8 +438,15 @@ void http2_engine::on_goaway_frame(const nghttp2_frame& frame) {
         }
     } else {
         streams_.for_each([&](http2_stream_state& stream) {
-            if ((stream.id() & 1U) == 0 && stream.id() > goaway.last_stream_id() && !stream.closed()) {
+            if ((stream.id() & 1U) != 0 || stream.closed()) {
+                return;
+            }
+            if (stream.id() > goaway.last_stream_id()) {
                 candidates.append(stream.id());
+            } else if (stream.push_reservation() == http2_push_reservation::local && !stream.owner_reset_pending()) {
+                // The promise was seen, but GOAWAY forbids opening its
+                // response stream (RFC 9113 §§5.1, 6.8, 8.4.2).
+                submit_owner_reset(&stream, stream.id(), http2_error_code::cancel);
             }
         });
     }
@@ -490,36 +516,29 @@ void http2_engine::on_advertisement_frame(const nghttp2_frame_hd& header) {
     events_.push(http2_event(std::move(*advertisement)));
 }
 
-void http2_engine::on_priority_update_frame(const nghttp2_frame& frame) {
-    // nghttp2 accepts PRIORITY_UPDATE only on a server and already enforced its
-    // idle push-stream rule; a Prioritized Stream ID of zero and the combined
-    // prioritized-idle + active request-stream limit are enforced here (RFC 9218 §7.1).
-    const auto& update = *static_cast<const nghttp2_ext_priority_update*>(frame.ext.payload);
-    const auto id = static_cast<std::uint32_t>(update.stream_id);
-    if (id == 0) {
+void http2_engine::apply_priority(std::uint32_t id, http_priority_fields fields) {
+    const auto priority = fields.request_priority();
+    const nghttp2_extpri native_priority{priority.urgency_.value(), priority.incremental_ ? 1 : 0};
+    check_nghttp2(nghttp2_session_change_extpri_stream_priority(session_.get(), static_cast<std::int32_t>(id), &native_priority, 0));
+}
+
+void http2_engine::on_priority_update_frame(std::string_view payload) {
+    // RFC 9218 §7.1: invalid targets are errors even with unparseable fields.
+    const auto id = read_u32(as_bytes(payload)) & 0x7fffffffU;
+    const bool push = (id & 1U) == 0;
+    if (id == 0 || (push && id >= nghttp2_session_get_next_stream_id(session_.get()))) {
         fail_connection(http2_error_code::protocol_error);
         return;
     }
-    const auto parsed = parse_http_priority(bytes_view(update.field_value, update.field_value_len));
+    const auto parsed = parse_http_priority(payload.substr(4));
     if (!parsed) {
         return;  // A malformed Priority field does not prioritize a stream.
     }
-    if ((id & 1U) != 0 && id > highest_peer_stream_id_) {
+    if (!push && id > highest_peer_stream_id_) {
         // Rejected HEADERS advance the high-water mark without publishing a head.
         discard_idle_priorities_before(highest_peer_stream_id_ + 1U);
-        const auto entry = std::ranges::lower_bound(idle_priorities_, id, std::ranges::greater{}, &idle_priority_entry::stream_id_);
-        if (entry != idle_priorities_.end() && entry->stream_id_ == id) {
-            entry->fields_ = *parsed;
-        } else {
-            const auto prioritized_and_active = idle_priorities_.size() + active_peer_request_streams_;
-            if (prioritized_and_active >= local_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS)) {
-                fail_connection(http2_error_code::protocol_error);
-                return;
-            }
-            if (prioritized_and_active >= pending_local_max_concurrent_streams_) {
-                return;
-            }
-            idle_priorities_.insert(entry, {id, *parsed});
+        if (!remember_idle_priority(id, *parsed)) {
+            return;
         }
     } else {
         // A PRIORITY_UPDATE cannot interrupt a field block (RFC 9113 §4.3).
@@ -528,9 +547,10 @@ void http2_engine::on_priority_update_frame(const nghttp2_frame& frame) {
         if (stream == nullptr || stream->is_aborted() || stream->message_.send_ended()) {
             return;
         }
+        apply_priority(id, *parsed);
     }
     progress_.mark_stream(id);
-    events_.push(http_priority_update{id, (id & 1U) == 0, *parsed});
+    events_.push(http_priority_update{id, push, *parsed});
 }
 
 void http2_engine::on_rst_stream_frame(const nghttp2_frame& frame) {
@@ -576,8 +596,8 @@ int http2_engine::on_stream_close(std::uint32_t stream_id, std::uint32_t error_c
     if (stream == nullptr || stream->closed() || connection_error_) {
         return 0;
     }
-    // nghttp2 ended a stream Ruvia still considers open: a stream error it
-    // detected itself (flow control, frame on a closed half, refused stream).
+    // The native close completes a reservation canceled during drain, or
+    // reports a stream error that nghttp2 detected itself.
     (void)close_stream(stream, http_stream_close_source::local, static_cast<http2_error_code>(error_code));
     return 0;
 }

@@ -289,6 +289,32 @@ TEST(Ruvia, http_client_options_redirect_preserves_server_wide_and_resource_targ
     });
 }
 
+TEST(Ruvia, http_client_redirect_url_normalizes_ipv6_without_rewriting_location) {
+    run_scripted(
+        [](scripted_origin& origin) -> asio::awaitable<void> {
+        auto sock = co_await origin.acceptor().async_accept(asio::use_awaitable);
+        auto watched = origin.watch_scoped(sock.lowest_layer());
+        (void)co_await read_http_head(sock);
+        co_await write_bytes(sock, "HTTP/1.1 302 Found\r\nLocation: https://[2001:0DB8:0:0:0:0:0:1]:8443/next?q=1#part\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    },
+        [](ruvia::http_client_config& config) {
+        config.versions_ = {.http2_ = false};
+    },
+        [](ruvia::http_client& client) -> ruvia::task<void> {
+        std::string target_url;
+        auto request = client.executor().get("/old");
+        request.redirects(1).on_redirect([&target_url](const ruvia::http_client_redirect_hop& hop) {
+            EXPECT_EQ(hop.location(), "https://[2001:0DB8:0:0:0:0:0:1]:8443/next?q=1#part");
+            EXPECT_EQ(hop.target(), "/next?q=1");
+            target_url = hop.target_url();
+            return false;
+        });
+        auto response = unwrap_client(co_await std::move(request).send());
+        EXPECT_EQ(response.status(), ruvia::http_status::found);
+        EXPECT_EQ(target_url, "https://[2001:db8::1]:8443/next?q=1#part");
+    });
+}
+
 TEST(Ruvia, http_client_redirect_policy_retains_responses_and_resolves_empty_absolute_paths) {
     constexpr std::string_view source_target = "/start?old=1";
     constexpr std::string_view cached_target = "/cached";

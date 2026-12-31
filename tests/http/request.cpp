@@ -229,7 +229,7 @@ TEST(Ruvia, request_trailers_append_received_atomic_order_and_zero_copy) {
 }
 
 TEST(Ruvia, trailer_sections_enforce_representation_and_negotiation_field_rules) {
-    for (const auto name : {"Content-Language", "content-location", "Accept", "Accept-Charset", "Accept-Encoding", "accept-language"}) {
+    for (const auto name : {"Content-Language", "content-location", "Accept", "Accept-Charset", "Accept-Encoding", "accept-language", "Date", "Max-Forwards"}) {
         SCOPED_TRACE(name);
         http_request_trailers request;
         EXPECT_EQ(request.append(name, "en"), http_request_trailer_status::forbidden_field);
@@ -600,6 +600,47 @@ TEST(Ruvia, outbound_negotiation_and_preconditions_validate_single_field_grammar
     for (const auto& field : {http_header_view{"Accept", "text/html,,text/plain"}, {"Accept", "text/plain;q=0.1234"}, {"Accept", "text/plain;q=0;q=1"}, {"Accept-Encoding", "gzip; q=1.001"}, {"Accept-Encoding", "gzip;level=9"}, {"Accept-Encoding", "br,"}, {"If-Match", R"(,"v1")"}, {"If-None-Match", R"("v1",)"}, {"If-Match", R"("v1",, "v2")"}, {"If-None-Match", R"("v1", *)"}, {"If-Match", R"("v1" "v2")"}, {"If-None-Match", "unquoted"}, {"If-Range", R"(W/"weak")"}, {"If-Range", "*"}, {"If-Range", "Sun Nov  6 08:49:37 1994"}, {"If-Modified-Since", "Sunday, 06-Nov-94 08:49:37 GMT"}, {"If-Unmodified-Since", "Mon, 06 Nov 1994 08:49:37 GMT"}}) {
         EXPECT_FALSE(is_valid_http_request_application_field(field.name(), field.value())) << field.name() << ": " << field.value();
     }
+}
+
+TEST(Ruvia, outbound_language_ranges_charsets_and_forwarding_limits) {
+    for (const auto value : {"", "*", "en, es-419; q=0.75, *;Q=0", "zh-Hant-TW", "abcdefgh-01234567-X"}) {
+        EXPECT_TRUE(is_valid_http_request_application_field("Accept-Language", value)) << value;
+    }
+    for (const auto value : {"1en", "en1", "abcdefghi", "en-123456789", "en-", "-it", "de--DE", "en_US", "en-*", "*-US", "fr-\xE9", "en, ,de", "en; q=.5", "fr; q=1.001"}) {
+        EXPECT_FALSE(is_valid_http_request_application_field("accept-language", value)) << value;
+    }
+    EXPECT_TRUE(is_valid_http_request_application_field("Accept-Charset", "utf-8, iso-8859-5;q=0.875, *;q=0"));
+    for (const auto value : {"utf-8,", "us ascii", "utf-8;level=1", "utf-8;q=0.1234", "utf-8;q=1;q=0"}) {
+        EXPECT_FALSE(is_valid_http_request_application_field("Accept-Charset", value)) << value;
+    }
+    for (const auto value : {"0", "007", "184467440737095516160"}) {
+        EXPECT_TRUE(is_valid_http_request_application_field("Max-Forwards", value)) << value;
+    }
+    for (const auto value : {"", "+1", "-1", "1, 2", "184467440737095516160x"}) {
+        EXPECT_FALSE(is_valid_http_request_application_field("max-forwards", value)) << value;
+    }
+}
+
+TEST(Ruvia, outbound_dates_durations_and_response_negotiation_use_sender_grammar) {
+    constexpr std::string_view date = "Sun, 06 Nov 1994 08:49:37 GMT";
+    EXPECT_TRUE(is_valid_http_request_application_field("Date", date));
+    EXPECT_FALSE(is_valid_http_request_application_field("Date", "Mon, 06 Nov 1994 08:49:37 GMT"));
+    EXPECT_FALSE(is_valid_http_request_application_field("Date", "Sunday, 06-Nov-94 08:49:37 GMT"));
+    for (const auto name : {"Date", "Last-Modified", "Expires", "Retry-After"}) {
+        EXPECT_TRUE(is_valid_http_response_field(name, date)) << name;
+        EXPECT_FALSE(is_valid_http_response_field(name, "Sun Nov  6 08:49:37 1994")) << name;
+        EXPECT_FALSE(is_valid_http_response_field(name, "Sunday, 06-Nov-94 08:49:37 GMT")) << name;
+    }
+    for (const auto name : {"Age", "Retry-After"}) {
+        EXPECT_TRUE(is_valid_http_response_field(name, "000184467440737095516160")) << name;
+        EXPECT_FALSE(is_valid_http_response_field(name, "1, 2")) << name;
+        EXPECT_FALSE(is_valid_http_response_field(name, "-1")) << name;
+    }
+    EXPECT_FALSE(is_valid_http_response_field("Expires", "0"));
+    EXPECT_TRUE(is_valid_http_response_field("Accept", R"(application/json;profile="v1,v2";q=0.5, text/*)"));
+    EXPECT_FALSE(is_valid_http_response_field("Accept", "text/plain, application"));
+    EXPECT_TRUE(is_valid_http_response_field("Accept-Encoding", "identity, gzip;q=1.000"));
+    EXPECT_FALSE(is_valid_http_response_field("Accept-Encoding", "br; q=0.1234"));
 }
 
 TEST(Ruvia, outbound_range_checks_bounds_without_a_representation_length) {

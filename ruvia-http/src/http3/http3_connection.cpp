@@ -71,8 +71,6 @@ http3_connection::impl::impl(const detail::http3_engine_options& options, const 
         value.end_stream = end_stream_callback;
         value.reset_stream = reset_stream_callback;
         value.shutdown = shutdown_callback;
-        value.recv_origin = recv_origin_callback;
-        value.end_origin = end_origin_callback;
         value.stream_close2 = stream_close_callback;
         value.recv_settings2 = recv_settings_callback;
         return value;
@@ -348,42 +346,50 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
     if (!native_id) {
         return {.status_ = http3_transport_status::invalid_state};
     }
+    const bool fin = http_stream_ends(end_stream);
     int inspector_error = 0;
-    detail::http3_raw_header_inspector::push_input push;
+    nghttp3_ssize result = 0;
+    std::size_t credit = 0;
     try {
-        const auto* existing = (*native_id & 3) == 0 ? impl_->find_stream(*native_id) : nullptr;
-        const bool track_bidi = impl_->role_ == http_connection_role::server || existing != nullptr;
-        const bool read_aborted = existing != nullptr && existing->message_.read_aborted();
-        inspector_error = impl_->raw_header_inspector_.inspect_stream(*native_id, bytes, track_bidi, read_aborted, push);
+        do {
+            detail::http3_raw_header_inspector::stream_input input;
+            const auto* existing = (*native_id & 3) == 0 ? impl_->find_stream(*native_id) : nullptr;
+            const bool track_bidi = impl_->role_ == http_connection_role::server || existing != nullptr;
+            const bool read_aborted = existing != nullptr && existing->message_.read_aborted();
+            inspector_error = impl_->raw_header_inspector_.inspect_stream(*native_id, bytes, track_bidi, read_aborted, input);
+            // RFC 9114 §6.2 permits FIN before a complete stream type.
+            if (fin && (*native_id & 2) != 0 && impl_->raw_header_inspector_.incomplete_stream_type(*native_id)) {
+                return {.credit_bytes_ = bytes.size()};
+            }
+            // Do not let nghttp3 downgrade a field budget violation to a stream reset.
+            if (inspector_error == NGHTTP3_ERR_H3_EXCESSIVE_LOAD) {
+                return impl_->fail(inspector_error);
+            }
+            auto chunk = bytes.first(bytes.size() - input.trailing_bytes_);
+            bytes = bytes.last(input.trailing_bytes_);
+            // Defer the last length byte until the push ID's width is known.
+            // Resuming always fails; replay it for native frame-order checks.
+            if (input.resume_) {
+                chunk = {&*input.resume_, 1};
+            } else if (input.defer_) {
+                chunk = chunk.first(chunk.size() - 1);
+                ++credit;
+            }
+            const detail::scoped_value_guard input_scope(impl_->input_stream_id_, std::optional<std::int64_t>(*native_id));
+            result = nghttp3_conn_read_stream2(impl_->connection_.get(), *native_id, reinterpret_cast<const std::uint8_t*>(chunk.data()), chunk.size(), fin && bytes.empty() ? 1 : 0, ts_nanoseconds);
+            impl_->rethrow_callback_error();
+            if (result < 0 || inspector_error < 0) {
+                break;
+            }
+            credit += static_cast<std::size_t>(result);
+            if (input.origin_) {
+                impl_->events_.push(http3_event(std::move(*input.origin_)));
+            }
+        } while (!bytes.empty());
     } catch (...) {
         (void)impl_->fail(http3_error_code::internal_error);
         throw;
     }
-    const bool fin = http_stream_ends(end_stream);
-    // RFC 9114 §6.2 permits FIN before a complete stream type. Do not
-    // pass that FIN to nghttp3; close_stream() retires any partial input.
-    if (fin && (*native_id & 2) != 0 && impl_->raw_header_inspector_.incomplete_stream_type(*native_id)) {
-        return {.credit_bytes_ = bytes.size()};
-    }
-    // Do not let nghttp3 downgrade a local field budget violation to a
-    // stream reset, or publish the oversized section on the callback path.
-    if (inspector_error == NGHTTP3_ERR_H3_EXCESSIVE_LOAD) {
-        return impl_->fail(inspector_error);
-    }
-    // A split push header needs one payload byte to distinguish a malformed
-    // ID from an unauthorized one. Resuming always ends in a connection
-    // error; replay only the held byte so native frame-order checks still run.
-    if (push.resume_) {
-        bytes = {&*push.resume_, 1};
-    } else if (push.defer_) {
-        bytes = bytes.first(bytes.size() - 1);
-    }
-    nghttp3_ssize result = 0;
-    {
-        const detail::scoped_value_guard input_scope(impl_->input_stream_id_, std::optional<std::int64_t>(*native_id));
-        result = nghttp3_conn_read_stream2(impl_->connection_.get(), *native_id, reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size(), fin ? 1 : 0, ts_nanoseconds);
-    }
-    impl_->rethrow_callback_error();
     // A FIN can coincide with the last byte of a critical stream type or
     // cut short a frame type. nghttp3 misses the former and generalizes the latter.
     if (fin && (result >= 0 || result == NGHTTP3_ERR_H3_GENERAL_PROTOCOL_ERROR)) {
@@ -422,7 +428,7 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
     if (const auto reply = impl_->reply_to_goaway(); reply.status_ != http3_transport_status::accepted) {
         return reply;
     }
-    return {.credit_bytes_ = static_cast<std::size_t>(result) + (push.defer_ ? 1U : 0U)};
+    return {.credit_bytes_ = credit};
 }
 
 std::optional<http3_event> http3_connection::next_event() & {
@@ -436,6 +442,28 @@ std::optional<http3_event> http3_connection::next_event() & {
 
 void http3_connection::rethrow_if_failed() {
     impl_->rethrow_callback_error();
+}
+
+void http3_connection::impl::settings_output::offer(const http3_stream_output& output) noexcept {
+    // A repeated or partially committed offer starts with bytes already scanned.
+    auto skip = pending_;
+    for (const auto buffer : std::span(output.buffers_).first(output.buffer_count_)) {
+        if (skip >= buffer.size()) {
+            skip -= buffer.size();
+            continue;
+        }
+        auto bytes = buffer.subspan(skip);
+        skip = 0;
+        while (!bytes.empty()) {
+            const auto before = bytes.size();
+            const auto value = integer_.take(bytes);
+            pending_ += before - bytes.size();
+            if (value && --header_integers_ == 0) {
+                pending_ += static_cast<std::size_t>(*value);
+                return;
+            }
+        }
+    }
 }
 
 http3_transport_result http3_connection::peek_output(std::size_t max_bytes, http3_stream_output& output) {
@@ -499,6 +527,9 @@ http3_transport_result http3_connection::peek_output(std::size_t max_bytes, http
     }
     output.stream_id_ = static_cast<http_stream_id>(stream_id);
     output.fin_ = fin != 0;
+    if (impl_->local_settings_.enable_h3_datagram_ && impl_->settings_output_.header_integers_ != 0 && impl_->control_stream_id_ == stream_id) {
+        impl_->settings_output_.offer(output);
+    }
     impl_->output_offer_.emplace(stream_id, offered, output.fin_ ? impl::output_kind::native_fin : impl::output_kind::native);
     if (output.fin_ && offered == 0) {
         auto& stream = *impl_->find_stream(stream_id);
@@ -522,6 +553,7 @@ std::size_t http3_connection::impl::count_accepted_data(const http3_stream_outpu
         if (type == static_cast<std::uint64_t>(http3_frame_type::data)) {
             data_bytes += payload.size();
         }
+        return true;
     };
     for (std::size_t i = 0; bytes != 0; ++i) {
         const auto buffer = output.buffers_[i];
@@ -553,6 +585,9 @@ http3_transport_status http3_connection::commit_output(http_stream_id stream_id,
         auto& unacked = *impl_->unidirectional_unacked(*native_id);
         if (offer.kind_ == impl::output_kind::origin) {
             impl_->control_output_.commit(bytes, unacked);
+        } else if (impl_->control_stream_id_ == *native_id) {
+            auto& pending = impl_->settings_output_.pending_;
+            pending -= (std::min)(pending, bytes);
         }
         unacked += bytes;
     } else if (auto* stream = impl_->find_stream(*native_id)) {
@@ -751,6 +786,9 @@ http3_transport_status http3_connection::close_stream(http_stream_id stream_id, 
     const auto native_id = impl_->transport_stream_id(stream_id);
     if (!native_id) {
         return native_id.error();
+    }
+    if (!impl_->accept_peer_stream(*native_id)) {
+        return http3_transport_status::protocol_error;
     }
     impl_->discard_output_offer(*native_id);
     std::uint32_t flags = 0;

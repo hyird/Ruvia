@@ -54,7 +54,7 @@ private:
 // transforms have replaced or removed staged metadata.
 class response_metadata_state final {
 public:
-    [[nodiscard]] bool accept(std::uint32_t bit, std::string_view value) noexcept;
+    [[nodiscard]] bool accept(std::uint32_t bit, std::string_view value, http_field_list_role role = http_field_list_role::sender) noexcept;
     [[nodiscard]] bool has_etag() const noexcept {
         return (seen_ & response_header_etag) != 0;
     }
@@ -62,6 +62,7 @@ public:
 private:
     std::uint32_t seen_{0};
     std::uint32_t empty_lists_{0};
+    std::uint32_t generated_{0};
 };
 
 // Interim and WebSocket handshake responses share the same unframed
@@ -185,8 +186,8 @@ private:
     [[nodiscard]] bool valid_value(http_field_kind kind, std::string_view value) const noexcept;
     [[nodiscard]] request_field_status validate_known(http_field_kind kind, std::string_view value) noexcept;
 
-    std::uint32_t seen_{0};
-    std::uint32_t exclusive_lists_{0};
+    std::uint64_t seen_{0};
+    std::uint64_t exclusive_lists_{0};
     request_field_framing framing_;
     http_field_list_role role_;
     http_field_list_role application_role_;

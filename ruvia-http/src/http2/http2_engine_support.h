@@ -177,8 +177,8 @@ private:
 };
 
 // The local SETTINGS frame of the connection preface. Only a client may
-// advertise ENABLE_PUSH=1 (RFC 9113 §6.5.2), and only a server may advertise
-// ENABLE_CONNECT_PROTOCOL (RFC 8441 §3).
+// advertise ENABLE_PUSH=1 (RFC 9113 §6.5.2), and only a server's
+// ENABLE_CONNECT_PROTOCOL takes effect (RFC 8441 §3).
 [[nodiscard]] inline std::size_t http2_local_settings_entries(http_connection_role role, bool enable_push, bool enable_connect, const http2_settings& settings, std::array<nghttp2_settings_entry, 8>& out) noexcept {
     std::size_t count = 0;
     out[count++] = {NGHTTP2_SETTINGS_HEADER_TABLE_SIZE, settings.header_table_size_};

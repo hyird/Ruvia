@@ -144,7 +144,17 @@ tl::expected<http_stream_id, http_submit_status> http2_engine::submit_request_he
     if (active_local_request_streams_ >= local_settings_.max_concurrent_streams_) {
         return tl::unexpected(http_submit_status::local_stream_capacity_reached);
     }
-    const auto stream_id = static_cast<std::uint32_t>(nghttp2_session_get_next_stream_id(session_.get()));
+    const auto next_id = nghttp2_session_get_next_stream_id(session_.get());
+    auto stream_id = next_id;
+    if (!idle_priorities_.empty()) {
+        // With no free priority slot, open a prioritized stream rather than
+        // exceeding the combined limit. Skipping lower idle IDs closes them
+        // (RFC 9113 §5.1.1), including after a reduction of the peer's limit.
+        const auto slots = peer_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS) - active_local_request_streams_;
+        if (slots <= idle_priorities_.size()) {
+            stream_id = idle_priorities_[slots - 1].stream_id_;
+        }
+    }
     auto* stream = streams_.create(stream_id);
     if (stream == nullptr) {
         return tl::unexpected(http_submit_status::local_stream_capacity_reached);
@@ -155,6 +165,9 @@ tl::expected<http_stream_id, http_submit_status> http2_engine::submit_request_he
         section.prepare_request(plan);
         const auto fields = section.nv();
         const auto flags = plan.ends_with_head_ ? NGHTTP2_FLAG_END_STREAM : NGHTTP2_FLAG_NONE;
+        if (stream_id != next_id) {
+            check_nghttp2(nghttp2_session_set_next_stream_id(session_.get(), static_cast<std::int32_t>(stream_id)));
+        }
         submitted = nghttp2_submit_headers(session_.get(), static_cast<std::uint8_t>(flags), -1, nullptr, fields.data(), fields.size(), nullptr);
         check_nghttp2(submitted);
     } catch (...) {
@@ -164,6 +177,7 @@ tl::expected<http_stream_id, http_submit_status> http2_engine::submit_request_he
     if (static_cast<std::uint32_t>(submitted) != stream_id) {
         std::terminate();
     }
+    discard_idle_priorities_before(stream_id + 1U);
     stream->message_.send_request_head(plan);
     if (stream->hold_peer_concurrency_slot()) {
         ++active_local_request_streams_;

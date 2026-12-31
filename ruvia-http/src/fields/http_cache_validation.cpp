@@ -60,13 +60,12 @@ public:
         if (!fold_separators_) {
             return std::exchange(line_, {});
         }
-        bool quoted = false;
         std::size_t size = 0;
         for (; size < line_.size(); ++size) {
             const char ch = line_[size];
             if (ch == '"') {
-                quoted = !quoted;
-            } else if (quoted) {
+                quoted_ = !quoted_;
+            } else if (quoted_) {
                 if (ch == '\\' && size + 1 < line_.size()) {
                     ++size;
                 }
@@ -96,7 +95,8 @@ public:
     }
 
     [[nodiscard]] bool matches(vary_header_value_cursor& other) noexcept {
-        // Equal whole lines also have equal normalization and line boundaries.
+        // A quote can change how subsequent lines normalize. Start scanning
+        // at that line even when both sides have exactly the same prefix.
         for (;;) {
             const bool present = next_line();
             if (present != other.next_line()) {
@@ -105,7 +105,7 @@ public:
             if (!present) {
                 return true;
             }
-            if (line_ != other.line_) {
+            if (line_ != other.line_ || (fold_separators_ && line_.find('"') != std::string_view::npos)) {
                 break;
             }
         }
@@ -146,6 +146,7 @@ private:
     std::string_view field_name_;
     std::string_view line_;
     bool fold_separators_;
+    bool quoted_{false};
 };
 
 struct http_age_field final {
@@ -513,7 +514,7 @@ bool merge_http_304_response_headers(editable_http_headers cached_headers, const
     detail::http_header_descriptor_storage<http_header_view> lines;
     // Keep the last value in the first occurrence's position. All other
     // list fields pass through in wire order, without scanning earlier lines.
-    constexpr std::array<std::string_view, 4> singletons{"Date", "ETag", "Content-Location", "Last-Modified"};
+    constexpr std::array<std::string_view, 5> singletons{"Date", "ETag", "Content-Location", "Last-Modified", "Retry-After"};
     std::array<std::size_t, singletons.size()> positions{};
     bool age_seen = false;
     bool expires_seen = false;

@@ -429,6 +429,18 @@ TEST(RuviaHttpPublicApi, vary_parsing_normalization_key_formatting_and_matching)
     EXPECT_EQ(ruvia::format_http_vary_cache_key(v_acc, q_req), ruvia::format_http_vary_cache_key(v_acc, q_eq));
     EXPECT_NE(ruvia::format_http_vary_cache_key(v_acc, q_req), ruvia::format_http_vary_cache_key(v_acc, q_ne));
 
+    // The same first line opens a quoted-string on both sides. A backslash
+    // at a line boundary quotes the inserted comma, not the next line's quote.
+    const std::array multiline{http_header_view{"Accept", R"(text/plain;profile="a)"}, http_header_view{"Accept", R"(b   c\";d,\)"}, http_header_view{"accept", R"(" ;q=0.5)"}};
+    const std::array same_value{http_header_view{"Accept", R"(text/plain; profile="a, b   c\";d,\, "; q=0.5)"}};
+    auto changed = multiline;
+    changed[1] = {"Accept", R"(b c\";d,\)"};
+    const auto original = ruvia::format_http_vary_cache_key(v_acc, multiline);
+    EXPECT_EQ(original, ruvia::format_http_vary_cache_key(v_acc, same_value));
+    EXPECT_TRUE(ruvia::http_vary_requests_match(v_acc, multiline, same_value));
+    EXPECT_NE(original, ruvia::format_http_vary_cache_key(v_acc, changed));
+    EXPECT_FALSE(ruvia::http_vary_requests_match(v_acc, multiline, changed));
+
     const auto v_all_acc = ruvia::parse_http_vary("Accept, Accept-Charset, Accept-Encoding, Accept-Language");
     const std::array acc_split{http_header_view{"Accept", R"(text/plain;profile="x, ;y")"}, http_header_view{"Accept", "text/html;q=0.5"}, http_header_view{"Accept-Charset", "utf-8, us-ascii"}, http_header_view{"Accept-Encoding", "br;q=0.9, gzip"}, http_header_view{"Accept-Language", "en, de;q=0.4"}};
     std::array acc_join{http_header_view{"Accept", "text/plain \t; \tprofile=\"x, ;y\"\t,text/html \t; q=0.5"}, http_header_view{"Accept-Charset", "utf-8,us-ascii"}, http_header_view{"Accept-Encoding", "br \t; q=0.9 ,gzip"}, http_header_view{"Accept-Language", "en,de \t;q=0.4"}};
@@ -623,12 +635,11 @@ TEST(RuviaHttpPublicApi, cache_304_freshening_header_merge_aliasing_and_atomicit
     EXPECT_EQ(ruvia::find_unique_http_header(resp_t, "X-List").value_, "collapsed");
 
     constexpr std::array bad_age_val{http_header_view{"Age", "invalid"}, http_header_view{"age", "10"}, http_header_view{"Content-Type", "text/html"}};
-    std::vector<http_header> raw_a;
+    std::vector<http_header> raw_a{{"AGE", "80"}, {"aGe", "90"}};
     ruvia::http_response_headers resp_a;
+    resp_a.header("Age", "80");
     for (auto target : {ruvia::editable_http_headers(raw_a), ruvia::editable_http_headers(resp_a)}) {
-        target.set("AGE", "80");
         target.set("Content-Type", "text/plain");
-        target.append("aGe", "90");
         target.set("X-Keep", "preserved");
         ASSERT_TRUE(ruvia::merge_http_304_response_headers(target, bad_age_val));
         const auto res = target.headers();

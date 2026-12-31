@@ -312,7 +312,7 @@ TEST(Ruvia, chunked_body_decoder_trailer_filtering_obs_fold_and_fuzz) {
     struct filter_case final {
         std::string_view trailers_, req_, resp_;
     };
-    for (const auto& [trailers, req, resp] : {filter_case{"Content-Length: 1", "", ""}, filter_case{"Accept-Ranges: bytes", "", "accept-ranges=bytes;"}, filter_case{"Date: Sun, 06 Nov 1994 08:49:37 GMT", "date=Sun, 06 Nov 1994 08:49:37 GMT;", ""}, filter_case{"Cache-Control: no-cache\r\nX-Trace: abc\r\nETag: \"v\"", "x-trace=abc;etag=\"v\";", "x-trace=abc;etag=\"v\";"}}) {
+    for (const auto& [trailers, req, resp] : {filter_case{"Content-Length: 1", "", ""}, filter_case{"Accept-Ranges: bytes", "", "accept-ranges=bytes;"}, filter_case{"Date: Sun, 06 Nov 1994 08:49:37 GMT\r\nX-Trace: ok", "x-trace=ok;", "x-trace=ok;"}, filter_case{"Cache-Control: no-cache\r\nX-Trace: abc\r\nETag: \"v\"", "x-trace=abc;etag=\"v\";", "x-trace=abc;etag=\"v\";"}}) {
         const std::string wire = "0\r\n" + std::string(trailers) + "\r\n\r\nNEXT";
         for (const auto msg : {ruvia::http1_trailer_message::request, ruvia::http1_trailer_message::response}) {
             http1_chunked_body_decoder dec({.trailer_message_ = msg});

@@ -117,17 +117,19 @@ websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer, std
     std::size_t header_size = 2;
 
     const auto frame_start = decode_websocket_frame_start(raw[0], raw[1], options);
-    if (!frame_start.has_value()) {
+    // RFC 6455 §§5.2, 5.5, 6.2: lengths use the shortest encoding, so
+    // neither extended-length marker can start a valid control frame.
+    if (!frame_start || detail::is_invalid_websocket_control_frame(frame_start->kind(), length)) {
         return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
     }
-    // RFC 6455 section 5.2 obliges the sender to use the minimal length form;
-    // the frame stays unambiguous either way, so a receiver does not reject a
-    // longer form (sender MUST, not recipient rule).
     if (length == 126) {
         if (available < header_size + 2) {
             return {0, websocket_frame_need_input{}};
         }
         length = detail::read_websocket_uint16(raw.subspan(header_size, 2));
+        if (length < 126) {
+            return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
+        }
         header_size += 2;
     } else if (length == 127) {
         if (available < header_size + 8) {
@@ -138,11 +140,10 @@ websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer, std
             return {0, websocket_frame_read_failure(decoded_length.error())};
         }
         length = *decoded_length;
+        if (length <= 0xFFFFU) {
+            return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
+        }
         header_size += 8;
-    }
-
-    if (detail::is_invalid_websocket_control_frame(frame_start->kind(), length)) {
-        return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
     }
     if (detail::websocket_frame_exceeds_message_limit(frame_start->kind(), length, message_limit)) {
         return {0, websocket_frame_read_failure(websocket_protocol_failure::message_too_large)};
