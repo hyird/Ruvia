@@ -494,8 +494,8 @@ bool http3_raw_header_inspector::incomplete_stream_type(std::int64_t stream_id) 
     return reader && reader->partial();
 }
 
-bool http3_raw_header_inspector::fin_before_request_headers(std::int64_t stream_id) const noexcept {
-    if (role_ != http_connection_role::server || (stream_id & 3) != 0) {
+bool http3_raw_header_inspector::fin_before_final_headers(std::int64_t stream_id) const noexcept {
+    if ((stream_id & 3) != 0) {
         return false;
     }
     const auto* stream = bidi_streams_.find(stream_id);

@@ -207,7 +207,7 @@ tl::expected<void, http_response_head_error> append_http1_response_head(const ht
     }
     // This API also accepts directly planned heads and responses whose
     // control fields changed after preparation (RFC 9110 §§7.6.1, 7.8).
-    if (!detail::http_response_upgrade_pair_valid(connection_options, upgrade_protocols) || ((known_bits & detail::response_header_keep_alive) != 0 && !connection_options.keep_alive())) {
+    if (!detail::http_response_upgrade_pair_valid(connection_options, upgrade_protocols) || !connection_options.covers_persistence_fields(known_bits)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     const bool switching = response_status == http_status::switching_protocols;
@@ -618,7 +618,7 @@ struct http1_interim_header_facts final {
 };
 
 [[nodiscard]] bool analyze_http1_fields(const http_interim_response_head& response, http1_interim_header_facts& facts) {
-    bool has_keep_alive = false;
+    std::uint32_t known_bits = 0;
     for (const auto& header : response.headers()) {
         const auto name = header.name();
         const auto value = header.value();
@@ -626,12 +626,12 @@ struct http1_interim_header_facts final {
         if (!field || detail::parse_http_response_control_field(field->kind_, value, facts.connection_options_, facts.upgrade_protocols_) != detail::http_response_control_field_status::ok) {
             return false;
         }
-        has_keep_alive = has_keep_alive || field->response_bit_ == detail::response_header_keep_alive;
+        known_bits |= field->response_bit_;
         if (!facts.section_.add_field(name, value)) {
             return false;
         }
     }
-    return (!has_keep_alive || facts.connection_options_.keep_alive()) && detail::http_response_upgrade_pair_valid(facts.connection_options_, facts.upgrade_protocols_) && facts.validator_.complete(response.headers());
+    return facts.connection_options_.covers_persistence_fields(known_bits) && detail::http_response_upgrade_pair_valid(facts.connection_options_, facts.upgrade_protocols_) && facts.validator_.complete(response.headers());
 }
 
 [[nodiscard]] char* write_interim_response_head(char* output, const http_interim_response_head& response, std::string_view reason_phrase, const detail::http_unframed_response_sender_validator& validator) noexcept {

@@ -34,11 +34,16 @@ namespace ruvia::detail {
 [[nodiscard]] bool forbidden_request_trailer(std::string_view name, const http_field_classification& field) noexcept;
 [[nodiscard]] bool forbidden_response_trailer(std::string_view name, const http_field_classification& field) noexcept;
 
-// These #lists are checked on insertion, before a response has a status.
-// A generated empty line must be the entire list (RFC 9110 §§5.2, 5.6.1.1).
+// These lists are checked on insertion, before a response has a status.
 [[nodiscard]] constexpr bool response_list_checked_on_insertion(http_field_kind kind) noexcept {
     return kind == http_field_kind::content_language || kind == http_field_kind::content_encoding || kind == http_field_kind::via ||
-        kind == http_field_kind::authentication_info || kind == http_field_kind::proxy_authentication_info;
+        kind == http_field_kind::authentication_info || kind == http_field_kind::proxy_authentication_info || kind == http_field_kind::alt_svc;
+}
+
+// No generated empty members (RFC 9110 §5.6.1.1). Alt-Svc's "clear" is
+// an alternative to the entire list, never a member (RFC 7838 §3).
+[[nodiscard]] constexpr bool exclusive_response_list_line(http_field_kind kind, std::string_view value) noexcept {
+    return value.empty() || (kind == http_field_kind::alt_svc && value == "clear");
 }
 
 class generated_response_lists final {
@@ -48,19 +53,20 @@ public:
             return true;
         }
         const auto bit = http_field_kind_known_bit(kind);
-        if ((empty_ & bit) != 0 || (value.empty() && (seen_ & bit) != 0)) {
+        const bool exclusive = exclusive_response_list_line(kind, value);
+        if ((exclusive_ & bit) != 0 || (exclusive && (seen_ & bit) != 0)) {
             return false;
         }
         seen_ |= bit;
-        if (value.empty()) {
-            empty_ |= bit;
+        if (exclusive) {
+            exclusive_ |= bit;
         }
         return true;
     }
 
 private:
     std::uint64_t seen_{0};
-    std::uint64_t empty_{0};
+    std::uint64_t exclusive_{0};
 };
 
 // Validate a section at the point of emission, after any representation

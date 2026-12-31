@@ -163,9 +163,10 @@ void require_appendable_header(const http_field_classification& field, const htt
         throw std::invalid_argument("HTTP response header cannot be appended");
     }
     if (response_list_checked_on_insertion(field.kind_)) {
+        const bool exclusive = exclusive_response_list_line(field.kind_, value);
         for (const auto& prior : headers) {
-            if ((value.empty() || prior.value().empty()) && http_ascii_equals_ignore_case(prior.name(), field.name_) && (role == http_field_list_role::sender || http_response_header_access::field_role(prior) == http_field_list_role::sender)) {
-                throw std::invalid_argument("empty HTTP list field must stand alone");
+            if ((exclusive || exclusive_response_list_line(field.kind_, prior.value())) && http_ascii_equals_ignore_case(prior.name(), field.name_) && (role == http_field_list_role::sender || http_response_header_access::field_role(prior) == http_field_list_role::sender)) {
+                throw std::invalid_argument("HTTP list field value must stand alone");
             }
         }
     }
@@ -1528,6 +1529,8 @@ bool http_connection_option_conflicts_with_managed_field(std::string_view option
         case http_field_kind::proxy_authentication_info:
             return false;
         case http_field_kind::via:
+        case http_field_kind::alt_svc:
+        case http_field_kind::alt_used:
         case http_field_kind::authentication_info:
         case http_field_kind::forwarded:
         case http_field_kind::x_forwarded_for:
@@ -1586,6 +1589,8 @@ http_field_list_parse_status http_connection_options::parse_field(std::string_vi
             parsed_bits |= bit(http_connection_option::upgrade);
         } else if (http_ascii_equals_ignore_case(option, "TE")) {
             parsed_bits |= bit(http_connection_option::te);
+        } else if (role == http_connection_field_role::sender && http_ascii_equals_ignore_case(option, "Proxy-Connection")) {
+            parsed_bits |= bit(http_connection_option::proxy_connection);
         }
         return true;
     });

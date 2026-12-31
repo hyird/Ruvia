@@ -248,6 +248,27 @@ TEST(Ruvia, http3_fin_before_request_headers_resets_only_the_response) {
     }
 }
 
+TEST(Ruvia, http3_fin_before_final_response_rejects_only_the_incomplete_exchange) {
+    for (const bool interim : {false, true}) {
+        http3_peers peers;
+        http3_event_log server, client;
+        ASSERT_TRUE(peers.send_request(0, get_request_head, false, server));
+        ASSERT_TRUE(peers.send_request(4, get_request_head, true, server));
+        if (interim) {
+            const auto hints = wire_headers({{":status", "103"}});
+            ASSERT_EQ(receive_http3_wire_response(peers, 0, hints, false, client).status_, ruvia::http3_transport_status::accepted);
+            ASSERT_EQ(client.headers_.size(), 1U);
+            EXPECT_EQ(client.headers_.front().status_, ruvia::http_received_status{103});
+        }
+        ASSERT_EQ(receive_http3_wire_response(peers, 0, {}, true, client).status_, ruvia::http3_transport_status::accepted);
+        ASSERT_EQ(client.transport_actions_.size(), 1U);
+        EXPECT_TRUE(has_local_action(client, 0, ruvia::http3_error_code::message_error, ruvia::http3_transport_action::reset_stream));
+        EXPECT_FALSE(client.ended(0));
+        ASSERT_EQ(receive_http3_wire_response(peers, 4, wire_headers({{":status", "204"}}), true, client).status_, ruvia::http3_transport_status::accepted);
+        EXPECT_TRUE(client.ended(4));
+    }
+}
+
 TEST(Ruvia, http3_push_errors_distinguish_invalid_ids_from_forbidden_streams_and_frames) {
     using error = ruvia::http3_error_code;
     // On an unknown stream, a payload resembling a push stream header is opaque.

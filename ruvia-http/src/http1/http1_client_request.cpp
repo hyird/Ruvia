@@ -623,6 +623,7 @@ bool analyze_http1_client_request_field(http_header_view header, const http_fiel
             error = kind == detail::http_field_kind::expect ? http1_client_request_prepare_error::expect_header_managed_by_writer : http1_client_request_prepare_error::content_length_managed_by_writer;
             return false;
     }
+    facts.known_bits_ |= field.response_bit_;
     if (kind == detail::http_field_kind::connection) {
         if (facts.connection_options_.parse_field(value, detail::http_connection_field_role::sender) != http_field_list_parse_status::ok) {
             error = http1_client_request_prepare_error::invalid_connection;
@@ -659,8 +660,6 @@ bool analyze_http1_client_request_field(http_header_view header, const http_fiel
         facts.has_cookie_ = true;
     } else if (kind == detail::http_field_kind::te) {
         facts.has_te_ = true;
-    } else if (field.response_bit_ == response_header_keep_alive) {
-        facts.has_keep_alive_ = true;
     } else if (kind == detail::http_field_kind::trailer && !http_trim_ows(value).empty()) {
         // An empty #field-name list declares no trailers (RFC 9110 §6.6.2).
         facts.has_trailer_ = true;
@@ -686,7 +685,7 @@ bool finish_http1_client_request_fields(const http1_client_request_field_facts& 
         error = http1_client_request_prepare_error::te_connection_option_required;
         return false;
     }
-    if (facts.has_keep_alive_ && !facts.connection_options_.keep_alive()) {
+    if (!facts.connection_options_.covers_persistence_fields(facts.known_bits_)) {
         error = http1_client_request_prepare_error::invalid_connection;
         return false;
     }

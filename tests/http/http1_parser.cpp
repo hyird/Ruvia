@@ -514,6 +514,22 @@ TEST(Ruvia, http1_masque_switch_validates_the_request_before_selecting) {
     }
 }
 
+TEST(Ruvia, http1_connect_udp_checks_persistence_fields_only_when_sending) {
+    constexpr auto version = http_protocol_version::http11;
+    for (const std::string_view name : {"Proxy-Connection", "Keep-Alive"}) {
+        const ruvia::http_header_view fields[]{{"Host", "proxy.test"}, {"Connection", "Upgrade"}, {"Upgrade", "connect-udp"}, {"Capsule-Protocol", "?1"}, {name, "keep-alive"}};
+        const ruvia::http_request_head_view request{.method_ = "GET", .authority_ = "proxy.test", .target_ = "/udp", .headers_ = fields};
+        EXPECT_TRUE(ruvia::validate_http_connect_udp_request(version, request));
+        EXPECT_EQ(ruvia::validate_http_connect_udp_request_to_send(version, request), tl::unexpected(ruvia::http_connect_udp_error::invalid_request));
+
+        ruvia::http_response response;
+        response.header(name, "keep-alive");
+        const auto prepared = ruvia::prepare_http_connect_udp_response(std::move(response), version);
+        ASSERT_FALSE(prepared);
+        EXPECT_EQ(prepared.error(), ruvia::http_connect_udp_error::invalid_response);
+    }
+}
+
 TEST(Ruvia, http1_connect_udp_switch_rechecks_wire_fields_after_planning) {
     auto response = ruvia::prepare_http_connect_udp_response(ruvia::http_response{}, http_protocol_version::http11);
     ASSERT_TRUE(response);

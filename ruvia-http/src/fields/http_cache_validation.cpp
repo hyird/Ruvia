@@ -49,7 +49,7 @@ public:
     }
 
     // RFC 9111 §4.1: borrow up to the next edit. Only Accept-family
-    // fields fold OWS; quoted bytes and canonical separators stay intact.
+    // fields fold OWS and token case. The view lasts until the next call.
     [[nodiscard]] std::string_view next_part() noexcept {
         if (line_.empty()) {
             if (!next_line()) {
@@ -77,6 +77,19 @@ public:
                 ++size;
             } else if (is_http_ows_char(ch)) {
                 break;
+            } else if (ch == '=') {
+                // Parameter names are case-insensitive, but values need not
+                // be (RFC 9110 §5.6.6). Quoted values use the branch above.
+                while (size + 1 < line_.size() && is_http_token_char(static_cast<unsigned char>(line_[size + 1]))) {
+                    ++size;
+                }
+            } else if (ch >= 'A' && ch <= 'Z') {
+                if (size != 0) {
+                    break;
+                }
+                folded_ = static_cast<char>(http_ascii_to_lower(static_cast<unsigned char>(ch)));
+                line_.remove_prefix(1);
+                return {&folded_, 1};
             }
         }
         if (size != 0) {
@@ -148,6 +161,7 @@ private:
     std::string_view line_;
     bool fold_separators_;
     bool quoted_{false};
+    char folded_{};
 };
 
 struct http_age_field final {
@@ -199,8 +213,6 @@ struct http_age_field final {
             return http_ascii_equals_ignore_case(field_name, "Content-Encoding");
         case 17U:
             return http_ascii_equals_ignore_case(field_name, "Transfer-Encoding");
-        case 19U:
-            return http_ascii_equals_ignore_case(field_name, "Content-Disposition");
     }
     return detail::http_digest_field(field_name) != detail::http_digest_scope::none;
 }
@@ -424,7 +436,7 @@ std::uint64_t compute_http_cache_age(const http_header_range_view& response_head
 }
 
 bool is_http_304_forbidden_header(std::string_view field_name) noexcept {
-    return is_http_304_cache_merge_excluded_header(field_name) || http_ascii_equals_ignore_case(field_name, "Content-Language");
+    return is_http_304_cache_merge_excluded_header(field_name) || http_ascii_equals_ignore_case(field_name, "Content-Language") || http_ascii_equals_ignore_case(field_name, "Content-Disposition");
 }
 
 void sanitize_http_304_response_headers(editable_http_headers headers) noexcept {

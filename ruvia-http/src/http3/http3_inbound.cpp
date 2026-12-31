@@ -55,7 +55,7 @@ void http3_connection::impl::reject_received_message(stream_state& stream, http3
     } else {
         stream.disposition_ = error == http3_error_code::datagram_error ? stream_disposition::rejected_datagram : stream_disposition::rejected_message;
     }
-    if (fin || error == http3_error_code::request_incomplete) {
+    if (fin) {
         // After FIN neither STOP_SENDING nor a QPACK stream cancellation is needed.
         mark_stream_read_aborted(stream);
         if (reset) {

@@ -100,6 +100,7 @@ tl::expected<handshake_fields, http_connect_udp_error> scan_handshake_fields(con
     detail::http_connection_options connection_options;
     detail::request_field_state request_fields(binary ? detail::request_field_framing::binary : detail::request_field_framing::http1, list_role);
     bool has_te = false;
+    std::uint32_t known_bits = 0;
     const auto upgrade_mode = role == handshake_message_role::request_recipient ? detail::http_upgrade_match_mode::any_member : detail::http_upgrade_match_mode::single_target;
     detail::http_upgrade_protocol_matcher upgrade_matcher({protocol, {}}, upgrade_mode);
     for (const auto& field : headers) {
@@ -108,6 +109,7 @@ tl::expected<handshake_fields, http_connect_udp_error> scan_handshake_fields(con
         }
         const auto& classification = detail::classify_http_field_name(field.name());
         const auto kind = classification.kind_;
+        known_bits |= classification.response_bit_;
         if (binary && classification.connection_specific()) {
             return tl::unexpected(syntax_error);
         }
@@ -156,8 +158,8 @@ tl::expected<handshake_fields, http_connect_udp_error> scan_handshake_fields(con
             found.forbidden_ = true;
         }
     }
-    // RFC 9112 §7.4: TE is hop-by-hop on HTTP/1.1.
-    if (!binary && role == handshake_message_role::request_sender && has_te && !connection_options.te()) {
+    // RFC 9110 §7.6.1, RFC 9112 §7.4: only send paired control fields.
+    if (!binary && connection_role == detail::http_connection_field_role::sender && (!connection_options.covers_persistence_fields(known_bits) || (has_te && !connection_options.te()))) {
         return tl::unexpected(syntax_error);
     }
     found.connection_field_ = connection_options.has_field();

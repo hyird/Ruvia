@@ -25,7 +25,8 @@ inline constexpr std::string_view http_connection_keep_alive_option = "keep-aliv
 enum class http_connection_option : std::uint8_t { close = 1U << 0,
     keep_alive = 1U << 1,
     upgrade = 1U << 2,
-    te = 1U << 3 };
+    te = 1U << 3,
+    proxy_connection = 1U << 4 };
 
 // A sender must not send an option naming a field intended for all recipients
 // of the content (RFC 9110 section 7.6.1), nor one naming a field that frames
@@ -103,6 +104,13 @@ public:
         return contains(http_connection_option::te);
     }
 
+    // RFC 9110 §7.6.1: a sender must name each connection-control field
+    // in Connection. Neither legacy field is a substitute for the other.
+    [[nodiscard]] bool covers_persistence_fields(std::uint32_t known_bits) const noexcept {
+        return ((known_bits & response_header_keep_alive) == 0 || keep_alive()) &&
+            ((known_bits & response_header_proxy_connection) == 0 || contains(http_connection_option::proxy_connection));
+    }
+
 private:
     static constexpr std::uint8_t field_present_bit = 1U << 7;
 
@@ -110,7 +118,7 @@ private:
         return static_cast<std::uint8_t>(option);
     }
 
-    // Connection owns four recognised-token bits plus one orthogonal field
+    // Connection owns five recognised-token bits plus one orthogonal field
     // presence bit. Keeping them in one committed byte makes absent, present
     // empty/unknown, and present with recognised options impossible to tear.
     std::uint8_t state_{0};

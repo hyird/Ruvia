@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string_view>
 
 #include "fields/http_field_kind.h"
@@ -31,9 +32,9 @@ struct http1_client_request_field_facts final {
     std::string_view first_upgrade_value_{};
     std::size_t upgrade_value_bytes_{0};
     std::size_t upgrade_field_count_{0};
+    std::uint32_t known_bits_{0};
     bool offers_masque_{false};
     bool has_te_{false};
-    bool has_keep_alive_{false};
     bool has_cookie_{false};
     bool has_cookie_value_{false};
     bool join_cookies_{false};

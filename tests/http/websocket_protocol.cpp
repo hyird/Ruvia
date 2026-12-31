@@ -179,7 +179,11 @@ TEST(Ruvia, ws_eof_close_and_transport_end_semantics) {
     expect_ping(pp1.cli_, "p");
     expect_close(pp1.cli_, websocket_close_code(4001), "server done");
     expect_transport_end(pp1.cli_, websocket_termination::local_close);
-    EXPECT_TRUE(pp1.cli_.output_plan().size() == 0U && pp1.cli_.output_plan().disposition() == websocket_transport_disposition::end_transport);
+    EXPECT_EQ(pp1.cli_.output_plan().disposition(), websocket_transport_disposition::end_transport);
+    websocket_protocol pong_reader;
+    relay(pp1.cli_, pong_reader);
+    expect_pong(pong_reader, "p");
+    EXPECT_EQ(pp1.cli_.output_plan().size(), 0U);
 
     send_ok(pp2.srv_, websocket_opcode::text, "part ", {.final_ = false});
     send_ok(pp2.srv_, websocket_opcode::ping, "p");
@@ -189,6 +193,47 @@ TEST(Ruvia, ws_eof_close_and_transport_end_semantics) {
     expect_ping(pp2.cli_, "p");
     expect_message(pp2.cli_, "part two");
     expect_transport_end(pp2.cli_, websocket_termination::eof);
+}
+
+TEST(Ruvia, ws_read_eof_preserves_close_reply_until_drained) {
+    for (const bool client_first : {false, true}) {
+        for (const bool buffered_close : {false, true}) {
+            peer_pair p;
+            auto &sender = p.init(client_first), &receiver = p.resp(client_first);
+            feed_ok(receiver, close_drain(sender, websocket_close_status::normal_closure, "done"));
+            if (buffered_close) {
+                receiver.notify_transport_eof();
+            }
+            expect_close(receiver, websocket_close_status::normal_closure, "done");
+            if (!buffered_close) {
+                feed_ok(sender, receiver.output_plan().frame_text().substr(0, 1));
+                ASSERT_EQ(receiver.consume_output(1), websocket_output_consume_status::pending);
+                receiver.notify_transport_eof();
+            }
+            EXPECT_EQ(receiver.consume_output(0), websocket_output_consume_status::pending);
+            EXPECT_EQ(receiver.output_plan().disposition(), websocket_transport_disposition::end_transport);
+            relay(receiver, sender);
+            expect_close(sender, websocket_close_status::normal_closure, "done");
+            expect_transport_end(receiver, websocket_termination::peer_close);
+            receiver.commit_transport_end();
+            EXPECT_EQ(receiver.abort(), websocket_abort_disposition::no_transport_action);
+        }
+    }
+}
+
+TEST(Ruvia, ws_read_eof_discards_borrowed_output_on_incomplete_close) {
+    const std::string payload = "pending";
+    websocket_protocol receiver;
+    ASSERT_EQ(receiver.submit_frame(websocket_opcode::binary, websocket_borrowed_payload(payload)), websocket_frame_submit_status::accepted);
+    feed_ok(receiver, "\x88\x82\0\0\0\0\x03"sv);
+    receiver.notify_transport_eof();
+    // No drain is reported while a buffered frame may still require a reply.
+    EXPECT_EQ(receiver.consume_output(0), websocket_output_consume_status::pending);
+    EXPECT_EQ(receiver.output_plan().borrowed_payload_text(), payload);
+    expect_transport_end(receiver, websocket_termination::eof);
+    EXPECT_EQ(receiver.output_plan().disposition(), websocket_transport_disposition::end_transport);
+    EXPECT_EQ(receiver.output_plan().size(), 0U);
+    EXPECT_EQ(receiver.consume_output(0), websocket_output_consume_status::drained);
 }
 
 TEST(Ruvia, ws_client_server_roundtrip_partial_output_and_masking_matrix) {

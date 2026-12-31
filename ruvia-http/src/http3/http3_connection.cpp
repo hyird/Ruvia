@@ -353,7 +353,7 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
     try {
         do {
             detail::http3_raw_header_inspector::stream_input input;
-            const auto* existing = (*native_id & 3) == 0 ? impl_->find_stream(*native_id) : nullptr;
+            auto* existing = (*native_id & 3) == 0 ? impl_->find_stream(*native_id) : nullptr;
             const bool track_bidi = impl_->role_ == http_connection_role::server || existing != nullptr;
             const bool read_aborted = existing != nullptr && existing->message_.read_aborted();
             inspector_error = impl_->raw_header_inspector_.inspect_stream(*native_id, bytes, track_bidi, read_aborted, input);
@@ -375,11 +375,12 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
                 chunk = chunk.first(chunk.size() - 1);
                 ++credit;
             }
-            // RFC 9114 §4.1: nghttp3 treats FIN before HEADERS as an
-            // unexpected frame. Let it check every frame, but handle this
-            // FIN locally so an incomplete request only loses its response.
+            // RFC 9114 §§4.1, 4.1.2: FIN is not an unexpected frame.
+            // Let nghttp3 check the frames, but keep a missing request or
+            // final response (even after 1xx) local to the request stream.
             const bool at_fin = fin && bytes.empty();
-            auto* incomplete = at_fin && !read_aborted && impl_->raw_header_inspector_.fin_before_request_headers(*native_id) ? &impl_->ensure_stream(*native_id) : nullptr;
+            const bool missing_head = at_fin && track_bidi && !read_aborted && impl_->raw_header_inspector_.fin_before_final_headers(*native_id);
+            auto* incomplete = missing_head ? (existing ? existing : &impl_->ensure_stream(*native_id)) : nullptr;
             const detail::scoped_value_guard input_scope(impl_->input_stream_id_, std::optional<std::int64_t>(*native_id));
             result = nghttp3_conn_read_stream2(impl_->connection_.get(), *native_id, reinterpret_cast<const std::uint8_t*>(chunk.data()), chunk.size(), at_fin && !incomplete ? 1 : 0, ts_nanoseconds);
             impl_->rethrow_callback_error();
@@ -388,7 +389,8 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
             }
             credit += static_cast<std::size_t>(result);
             if (incomplete) {
-                impl_->reject_received_message(*incomplete, http3_error_code::request_incomplete);
+                const auto error = impl_->role_ == http_connection_role::server ? http3_error_code::request_incomplete : http3_error_code::message_error;
+                impl_->reject_received_message(*incomplete, error, true);
             }
             if (input.origin_) {
                 impl_->events_.push(http3_event(std::move(*input.origin_)));

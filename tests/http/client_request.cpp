@@ -426,6 +426,35 @@ TEST(Ruvia, http1_client_request_preparation_hop_by_hop_and_te_contracts) {
     }
 }
 
+TEST(Ruvia, http1_client_alt_used_is_singleton_and_forwarded_values_keep_their_grammar) {
+    constexpr http_header_view repeated[]{{"Alt-Used", "first.example"}, {"alt-used", "second.example:8443"}};
+    EXPECT_EQ(prepare_error({.headers_ = repeated}), http1_client_request_prepare_error::invalid_header);
+    constexpr http_header_view legacy[]{{"Alt-Used", "invalid host"}};
+    const auto origin = http_origin_view(http_scheme::https, {.host_ = "example.test"});
+    const prepared_fixture forwarded(origin, {.headers_ = legacy, .field_source_ = http_request_field_source::forwarded});
+    const auto* request = std::get_if<prepared_http1_client_request>(&forwarded.result_);
+    ASSERT_NE(request, nullptr);
+    EXPECT_NE(request->head().find("\r\nAlt-Used: invalid host\r\n"), std::string_view::npos);
+}
+
+TEST(Ruvia, http1_client_proxy_connection_requires_its_own_connection_option) {
+    constexpr http_header_view unpaired[]{{"pRoXy-Connection", "keep-alive"}, {"Connection", "keep-alive"}};
+    const auto origin = http_origin_view(http_scheme::http, {.host_ = "example.test"});
+    std::array<char, 256> head{};
+    for (const auto source : {http_request_field_source::generated, http_request_field_source::forwarded}) {
+        head.fill('#');
+        const auto result = prepare_http1_client_request(origin, {.headers_ = unpaired, .field_source_ = source}, head);
+        EXPECT_EQ(std::get<http1_client_request_prepare_error>(result), http1_client_request_prepare_error::invalid_connection);
+        EXPECT_TRUE(all_eq(head, '#'));
+    }
+    constexpr http_header_view paired[]{unpaired[0], unpaired[1], {"Connection", "X-Hop, PrOxY-CoNnEcTiOn"}};
+    const auto result = prepare_http1_client_request(origin, {.headers_ = paired}, head);
+    const auto* request = std::get_if<prepared_http1_client_request>(&result);
+    ASSERT_NE(request, nullptr);
+    EXPECT_NE(request->head().find("\r\npRoXy-Connection: keep-alive\r\n"), std::string_view::npos);
+    EXPECT_NE(request->head().find("\r\nConnection: X-Hop, PrOxY-CoNnEcTiOn\r\n"), std::string_view::npos);
+}
+
 TEST(Ruvia, http1_client_request_preparation_expect_policy_and_method_content) {
     const auto origin = http_origin_view(http_scheme::https, {.host_ = "example.test"});
     const http_header_view raw_expect[] = {{"Expect", "100-Continue"}};
@@ -748,10 +777,10 @@ TEST(Ruvia, http_client_redirect_resolution_rfc3986_and_validation) {
         ASSERT_TRUE(resolved) << reference;
         EXPECT_EQ(resolved->has_path(), has_path) << reference;
     }
-    for (const std::string_view location : {"g:h", "foo:", "file:///path", "custom://user:pw@[::1]:123456/x?"}) {
+    for (const std::string_view location : {"g:h", "foo:", "file:///path", "custom://user:pw@[::1]:123456/x?", "ws://example.test/chat%23room", "WsS://[::1]:443/chat?room=%23a"}) {
         check_redirect_failure(rfc_origin, base, location, http_client_redirect_resolution_error::unsupported_scheme);
     }
-    for (const std::string_view location : {"custom://[broken/path", "urn:example:%zz", "custom:/path?q=%", "custom://host:nan/"}) {
+    for (const std::string_view location : {"custom://[broken/path", "urn:example:%zz", "custom:/path?q=%", "custom://host:nan/", "ws:chat", "wss:///chat", "ws://user@host/", "WsS://host/#", "ws://host/chat#part"}) {
         check_redirect_failure(rfc_origin, base, location, http_client_redirect_resolution_error::invalid_location);
     }
     check_redirect_failure(rfc_origin, base, "http:g", http_client_redirect_resolution_error::invalid_location);

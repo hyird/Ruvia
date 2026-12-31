@@ -115,9 +115,9 @@ tl::expected<http_client_resolved_redirect, http_client_redirect_resolution_erro
     if (!scheme.empty()) {
         const bool is_https = http_ascii_equals_ignore_case(scheme, "https");
         if (!is_https && !http_ascii_equals_ignore_case(scheme, "http")) {
-            // An unsupported Location must still be a URI-reference (RFC 9110
-            // §10.2.2). Only HTTP(S) requires a nonempty, connectable host.
-            if (authority && !detail::is_valid_uri_authority(*authority)) {
+            // An unsupported Location must still be a valid URI-reference
+            // for its scheme (RFC 9110 §10.2.2, RFC 3986 §3.1).
+            if (!detail::is_valid_uri_reference_for_scheme(*reference)) {
                 return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
             }
             return tl::unexpected(http_client_redirect_resolution_error::unsupported_scheme);

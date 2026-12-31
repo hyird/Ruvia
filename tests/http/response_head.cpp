@@ -700,6 +700,27 @@ TEST(Ruvia, content_language_keeps_empty_lists_separate_from_language_tags) {
     EXPECT_EQ(response.header("Content-Language"), "en_US");
 }
 
+TEST(Ruvia, alt_svc_clear_stands_alone_only_when_generating_responses) {
+    constexpr std::string_view alt = R"(h3=":443")";
+    constexpr std::string_view clear = "clear";
+    for (const auto& [first, second] : {std::pair{clear, alt}, std::pair{alt, clear}, std::pair{clear, clear}}) {
+        const http_header_view fields[]{{"Alt-Svc", first}, {"alt-svc", second}};
+        EXPECT_TRUE(interim_rejects_untouched(fields, '#'));
+        http_response response;
+        response.header("Alt-Svc", first);
+        EXPECT_THROW(response.header("alt-svc", second, http_response_header_mode::append), std::invalid_argument);
+        EXPECT_EQ(response.unique_header("Alt-Svc").value_, first);
+    }
+    http_response response;
+    response.header("Alt-Svc", alt);
+    response.header("alt-svc", R"(h2=":8443")", http_response_header_mode::append);
+    EXPECT_NE(emit_buffered(response).find("Alt-Svc: h3=\":443\"\r\nalt-svc: h2=\":8443\"\r\n"), std::string::npos);
+    EXPECT_THROW(response.header("Alt-Svc", "h3"), std::invalid_argument);
+    const http_header_view received[]{{"Alt-Svc", alt}, {"alt-svc", "clear"}};
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(response, received));
+    EXPECT_NE(emit_buffered(response).find("alt-svc: clear\r\n"), std::string::npos);
+}
+
 TEST(Ruvia, response_generated_lists_distinguish_empty_from_repeated) {
     for (const auto& [name, value] : {std::pair{"Accept", "application/json"}, {"Accept-Encoding", "identity"}, {"Cache-Control", "no-store"}}) {
         http_response response;
@@ -1051,6 +1072,34 @@ TEST(Ruvia, response_head_framing_canonicalization_transfer_encoding_bodyless_an
         const auto committed = ruvia::commit_http1_final_response(r, close_cp);
         EXPECT_TRUE(committed && committed->close_policy() == ruvia::http1_close_policy::close_after_response && r.header("Connection") == exp_conn);
     }
+}
+
+TEST(Ruvia, http1_response_proxy_connection_pair_survives_close_and_is_rechecked) {
+    const auto close = ruvia::http1_request_connection_plan::http11_close();
+    http_response response;
+    response.header("Proxy-Connection", "close");
+    response.header("Connection", "keep-alive");
+    const auto unpaired = ruvia::commit_http1_final_response(response, close);
+    ASSERT_FALSE(unpaired);
+    EXPECT_EQ(unpaired.error(), http_response_head_error::invalid_message);
+    EXPECT_EQ(response.header("Connection"), "keep-alive");
+
+    response.header("Connection", "pRoXy-CoNnEcTiOn", http_response_header_mode::append);
+    const auto committed = ruvia::commit_http1_final_response(response, close);
+    ASSERT_TRUE(committed);
+    const auto plan = ruvia::plan_http1_buffered_response_head(ruvia::plan_buffered_http_response_write(http_known_method::get, response), *committed);
+    const auto wire = emit_head(response, plan);
+    EXPECT_NE(wire.find("\r\nConnection: close, pRoXy-CoNnEcTiOn\r\n"), std::string::npos);
+    EXPECT_NE(wire.find("\r\nProxy-Connection: close\r\n"), std::string::npos);
+
+    response.header("Connection", "close");
+    ruvia::http_response_head_buffer head;
+    head.append("prefix");
+    EXPECT_EQ(ruvia::append_http1_response_head(response, head, plan), tl::unexpected(http_response_head_error::invalid_message));
+    EXPECT_EQ(head.view(), "prefix");
+
+    constexpr http_header_view fields[]{{"Proxy-Connection", "keep-alive"}};
+    EXPECT_TRUE(interim_rejects_untouched(fields, '#'));
 }
 
 TEST(Ruvia, http1_stream_preparation_length_matching_and_trailer_commit_rules) {

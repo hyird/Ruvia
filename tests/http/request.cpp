@@ -229,7 +229,7 @@ TEST(Ruvia, request_trailers_append_received_atomic_order_and_zero_copy) {
 }
 
 TEST(Ruvia, trailer_sections_enforce_representation_and_negotiation_field_rules) {
-    for (const auto name : {"Content-Language", "content-location", "Accept", "Accept-Charset", "Accept-Encoding", "accept-language", "Date", "Max-Forwards", "User-Agent", "fOrWaRdEd", "referer", "Capsule-Protocol", "vIa"}) {
+    for (const auto name : {"Content-Language", "content-location", "Accept", "Accept-Charset", "Accept-Encoding", "accept-language", "Date", "Max-Forwards", "User-Agent", "fOrWaRdEd", "referer", "Capsule-Protocol", "vIa", "alt-svc", "Alt-Used"}) {
         SCOPED_TRACE(name);
         http_request_trailers request;
         EXPECT_EQ(request.append(name, "en"), http_request_trailer_status::forbidden_field);
@@ -730,6 +730,23 @@ TEST(Ruvia, generated_forwarded_fields_validate_each_element_after_unescaping) {
     }
     for (const auto value : {"", "for=unknown,", ",for=unknown", "for=unknown,,by=_edge", "for=unknown; proto=https", "for =unknown", "flag", "for=", "for=unknown;FOR=192.0.2.1", "ext=a;for=unknown;EXT=b", R"(by=unknown;By="unknown")", "for=proxy", "by=_", "for=_bad+", "for=192.0.2.1:443", R"(for="[192.0.2.1]")", R"(by="[fe80::1%0]")", R"(for="unknown:123456")", R"(by="_edge:_")", R"(proto="ht\/tp")", "proto=1http", R"(host="user\@example.test")", R"(host="example.test:bad")", R"(for=unknown;ext="unfinished)"}) {
         EXPECT_FALSE(is_valid_http_request_application_field("fOrWaRdEd", value)) << value;
+    }
+}
+
+TEST(Ruvia, generated_alternative_service_fields_enforce_direction_and_whole_lists) {
+    EXPECT_FALSE(is_valid_http_request_application_field("Alt-Svc", "clear"));
+    EXPECT_FALSE(is_valid_http_response_field("Alt-Used", "alt.example"));
+    for (const auto value : {"alt.example", "[::1]:8443", "alt%2Eexample:443"}) {
+        EXPECT_TRUE(is_valid_http_request_application_field("aLt-uSeD", value)) << value;
+    }
+    for (const auto value : {"", ":443", "user@alt.example", "alt.example/path", "[::1", "alt.example:http"}) {
+        EXPECT_FALSE(is_valid_http_request_application_field("Alt-Used", value)) << value;
+    }
+    for (const auto value : {"clear", R"(h3=":1", h2="alt.example:65535"; ma=0; persist=1)", R"(http%2F1.1="[::1]:80"; x="a,b;c\"d")", R"(h3=":443"; ma="3\60"; persist="\1")", R"(clear=":80")"}) {
+        EXPECT_TRUE(is_valid_http_response_field("aLt-SvC", value)) << value;
+    }
+    for (const auto value : {"", "CLEAR", "clear, clear", "h3", R"(clear, h3=":443")", R"(h3=":443",)", R"(h3=":443", , h2=":80")", R"(%68%33=":443")", R"(http%2f1.1=":80")", R"(h3 =":443")", "h3=:443", R"(h3="host")", R"(h3=":0")", R"(h3=":65536")", R"(h3="a@b:443")", R"(h3="al%tx:443")", R"(h3="[1:2]:443")", R"(h3="[v2.]:443")", R"(h3="[vF.a:443")", R"(h3="[::1]x:443")", R"(h3=":443"; ma=-1)", R"(h3=":443"; ma=1; MA=2)", R"(h3=":443"; persist=2)", R"(h3=":443"; flag)", R"(h3=":443"; ext="unfinished)"}) {
+        EXPECT_FALSE(is_valid_http_response_field("Alt-Svc", value)) << value;
     }
 }
 

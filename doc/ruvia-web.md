@@ -2340,7 +2340,7 @@ ruvia::task<void> bundle(ruvia::stream_context& stream, ruvia::shared_bytes titl
 | `task<void> inform(const http_interim_response_head& response, operation_options operation = {}) const` | 仅 `http_context_transport`：发送 1xx 临时响应头（如 `103 Early Hints`）；传输写失败抛 `std::system_error`（不经 `on_error`），HTTP/2、HTTP/3 的单流复位不结束连接 |
 | `bool push(http_request_head_view request) const` | 仅 `http_context_transport`：在本 HTTP/2 连接排入推送承诺；对端禁用推送或本端无可用流槽时返回 `false`。请求非法、指示 `Cache-Control: no-store` 或超过当前出站字段上限时抛 `std::invalid_argument`。首次响应头（含 1xx）未取得对端并发额度时仅取消该推送流，不影响父请求，`inform()` 报告 `connection_reset`（见[推送提交规则](ruvia-http.md#api-http2-connection-h)） |
 | `bool advertise_origins(argument_list<std::string_view> origins) const` | 仅 `http_context_transport`：发送 HTTP/2 / HTTP/3 ORIGIN 帧（需 TLS） |
-| `bool advertise_alternative_service(std::string_view value) const` | 仅 `http_context_transport`：发送 HTTP/2 ALTSVC 帧 |
+| `bool advertise_alternative_service(std::string_view value) const` | 仅 `http_context_transport`：发送 HTTP/2 ALTSVC 帧。提交时若值不符合 [`Alt-Svc` 生成规则](ruvia-http.md#api-http-alt-svc-h)或超过帧载荷上限，抛 `std::invalid_argument`；不支持通告或当前无法排队时返回 `false` |
 
 > 会话访问通过自由函数 [`ruvia::session(c)` / `ruvia::try_session(c)`](#api-session-h) 统一作用于 `context` 与 `upgraded_context`；命令式模型读取通过 [`"ruvia/model_binding.h"`](#api-model-binding-h) 中的自由函数 `ruvia::read_json<T>(c)`、`read_form<T>(c)`、`read_query<T>(c)` 等执行。
 
@@ -3839,7 +3839,7 @@ ruvia::app().install(ruvia::use_http_client({
 
 `struct http_client_versions final`：请求可用的 HTTP 版本集合，至少一个且须已编译进库（否则 `std::invalid_argument`）。https：TCP 连接的 TLS ALPN 报价 `http1_` / `http2_`；只有 `http3_` 时直连 QUIC；`http3_` 与 TCP 版本并存时，跟随同一路由已认证响应通告的 Alt-Svc `h3` 升级；无 `http3_` 时 Alt-Svc 从不升级请求。http：`http1_` 用 HTTP/1.1，只有 `http2_` 为 prior-knowledge h2c，`http3_` 需要 https。
 
-- **替代服务**：缓存按逻辑源站（方案、主机、有效端口）和实际路由（拨号主机、拨号端口、TLS 校验名）隔离。不同源站即使复用同一连接，也不会共用或清除彼此的通告。响应通告的 `ma` 扣除响应的当前年龄（RFC 7838 §§2、3.1）。使用通告的端点时，请求携带该端点的 `Alt-Used`，不改变原始 `:authority`，也不覆盖调用方提供的 `Alt-Used`。HTTP/3 直连不自动添加该字段。
+- **替代服务**：缓存按逻辑源站（方案、主机、有效端口）和实际路由（拨号主机、拨号端口、TLS 校验名）隔离。不同源站即使复用同一连接，也不会共用或清除彼此的通告。响应通告的 `ma` 扣除响应的当前年龄（RFC 7838 §§2、3.1）。使用通告的端点时，请求携带该端点的 `Alt-Used`，不改变原始 `:authority`，也不覆盖调用方提供的 `Alt-Used`。调用方只能提供一行，值为主机和可选端口。HTTP/3 直连不自动添加该字段。
 - **`421 Misdirected Request`**：忽略该响应的 `Alt-Svc`（包括 `clear`），不自动重发。若本次请求实际使用了替代服务，收到响应头时就移除该源站和路由下的对应候选，保留其他候选。调用方填写的 `Alt-Used` 不影响此判断（[RFC 7838 §6](https://www.rfc-editor.org/rfc/rfc7838.html#section-6)）。
 
 | 字段 | 类型 | 默认值 | 说明 |

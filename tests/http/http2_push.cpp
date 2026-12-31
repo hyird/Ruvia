@@ -826,7 +826,8 @@ TEST(Ruvia, http2_cleartext_preface_frame_header_and_advertisement_codecs) {
     EXPECT_TRUE(ruvia::decode_http_origin_advertisement(bad_orig)->origins_.empty());
     EXPECT_FALSE(ruvia::decode_http_origin_advertisement(std::span(bad_orig).first(4)).has_value());
 
-    const std::string big_alt(ruvia::http2_max_frame_size - 1, 'a');
+    std::string big_alt = R"(h3=":443"; ext=)";
+    big_alt.resize(ruvia::http2_max_frame_size - 1, 'a');
     EXPECT_EQ(ruvia::encode_http2_alternative_service_frame(1, "", big_alt, ruvia::http2_max_frame_size).error(), ruvia::http_connection_advertisement_error::limit);
     const auto alt = ruvia::encode_http2_alternative_service_frame(0, "https://[::1]:8443", R"(h3=":443"; ma=60)", 37);
     ASSERT_TRUE(alt.has_value());
@@ -837,6 +838,16 @@ TEST(Ruvia, http2_cleartext_preface_frame_header_and_advertisement_codecs) {
     EXPECT_FALSE(ruvia::decode_http2_alternative_service(1, std::span(*alt).subspan(ruvia::http2_frame_header_bytes)).has_value());
     EXPECT_FALSE(ruvia::encode_http2_alternative_service_frame(0, "", "clear").has_value());
     EXPECT_FALSE(ruvia::encode_http2_alternative_service_frame(1, "", "clear\r\n").has_value());
+    std::array<std::byte, 32> payload{};
+    payload.fill(std::byte{'#'});
+    const auto before = payload;
+    const auto invalid = ruvia::encode_http2_alternative_service_payload(payload, 1, "", R"(h3=":443", clear)");
+    ASSERT_FALSE(invalid.has_value());
+    EXPECT_EQ(invalid.error(), ruvia::http_connection_advertisement_error::invalid_field);
+    EXPECT_EQ(payload, before);
+    const auto received = ruvia::decode_http2_alternative_service(1, ruvia::as_bytes(std::string_view("\0\0h3", 4)));
+    ASSERT_TRUE(received.has_value());
+    EXPECT_EQ(received->field_value_, "h3");
 }
 
 #endif  // defined(RUVIA_ENABLE_HTTP2)

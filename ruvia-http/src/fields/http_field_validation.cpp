@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string_view>
 
+#include "fields/http_advertisement_payload.h"
 #include "fields/http_content_range_wire.h"
 #include "fields/http_date_parts.h"
 #include "fields/http_field_kind.h"
@@ -306,22 +307,13 @@ enum class uri_field { location,
     content_location,
     referer };
 
-// Network-path references inherit HTTP(S). Even Location cannot include
-// a fragment in a WebSocket URI (RFC 9110 §§8.7, 10.1.3, 10.2.2; RFC 6455 §3).
+// RFC 9110 §§8.7, 10.1.3, 10.2.2: only Location can carry a
+// fragment, and Referer excludes userinfo even for non-HTTP schemes.
 [[nodiscard]] bool valid_generated_uri_field(std::string_view value, uri_field field) noexcept {
     const auto ref = parse_uri_reference(value, http_request_target_policy::strict_rfc3986);
-    if (!ref || (ref->has_fragment_ && (field != uri_field::location || is_websocket_uri_scheme(ref->scheme_)))) {
-        return false;
-    }
-    const bool host_required = requires_host_authority(ref->scheme_);
-    if (!ref->authority_) {
-        return !host_required;
-    }
-    const auto authority = *ref->authority_;
-    if (host_required || ref->scheme_.empty()) {
-        return parse_http_authority(authority).has_value();
-    }
-    return (field != uri_field::referer || authority.find('@') == std::string_view::npos) && is_valid_uri_authority(authority);
+    return ref && (field == uri_field::location || !ref->has_fragment_) &&
+        (field != uri_field::referer || !ref->authority_ || ref->authority_->find('@') == std::string_view::npos) &&
+        is_valid_uri_reference_for_scheme(*ref);
 }
 
 // RFC 9111 §§5.2.2.4, 5.2.2.7: check #field-name after unescaping,
@@ -538,6 +530,9 @@ bool request_field_state::valid_value(http_field_kind kind, std::string_view val
             return application_role_ == http_field_list_role::recipient || parse_http_max_forwards_value(value).has_value();
         case http_field_kind::via:
             return application_role_ == http_field_list_role::recipient || valid_generated_via(value);
+        case http_field_kind::alt_used:
+            return application_role_ == http_field_list_role::recipient || parse_http_authority(value).has_value();
+        case http_field_kind::alt_svc:
         case http_field_kind::authentication_info:
         case http_field_kind::proxy_authentication_info:
             return application_role_ == http_field_list_role::recipient;
@@ -633,6 +628,7 @@ request_field_status request_field_state::validate_known(http_field_kind kind, s
     // Capsule-Protocol is equivalent to absence (RFC 9297 §3.4).
     if (role_ == http_field_list_role::recipient) {
         switch (kind) {
+            case http_field_kind::alt_used:
             case http_field_kind::if_modified_since:
             case http_field_kind::if_unmodified_since:
             case http_field_kind::date:
@@ -737,6 +733,8 @@ bool is_forbidden_trailer_name_in_either_direction(std::string_view name, const 
         case http_field_kind::proxy_authorization:
         case http_field_kind::date:
         case http_field_kind::max_forwards:
+        case http_field_kind::alt_svc:
+        case http_field_kind::alt_used:
         case http_field_kind::accept:
         case http_field_kind::accept_charset:
         case http_field_kind::accept_encoding:
@@ -920,6 +918,10 @@ bool valid_response_field_value(const http_field_classification& field, std::str
             return false;  // RFC 7239 §4: requests only, including at proxies.
         case http_field_kind::via:
             return role == http_field_list_role::recipient || valid_generated_via(value);
+        case http_field_kind::alt_svc:
+            return role == http_field_list_role::recipient || is_valid_generated_alt_svc(value);
+        case http_field_kind::alt_used:
+            return role == http_field_list_role::recipient;
         case http_field_kind::authentication_info:
         case http_field_kind::proxy_authentication_info:
             // RFC 9110 §§11.6.3, 11.7.3: only auth-param, no scheme or token68.

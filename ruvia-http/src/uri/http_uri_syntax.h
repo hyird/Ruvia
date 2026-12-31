@@ -16,6 +16,7 @@
 
 namespace ruvia {
 class http_authority_view;
+class http_quoted_string_cursor;
 }  // namespace ruvia
 
 // RFC 3986 syntax and the HTTP rules built directly on it: URI components,
@@ -79,6 +80,8 @@ void append_normalized_uri_path(std::string& output, std::string_view directory,
 [[nodiscard]] std::optional<std::array<std::uint8_t, 4>> parse_ipv4_address(std::string_view value) noexcept;
 [[nodiscard]] std::optional<std::array<std::uint16_t, 8>> parse_ipv6_address(std::string_view literal) noexcept;
 [[nodiscard]] bool is_valid_ipv_future(std::string_view literal) noexcept;
+// After the opening '[', consume a quoted IP-literal through its closing ']'.
+[[nodiscard]] bool consume_quoted_ip_literal(http_quoted_string_cursor& cursor) noexcept;
 [[nodiscard]] bool is_valid_reg_name(std::string_view value) noexcept;
 
 // RFC 3986 scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
@@ -120,6 +123,9 @@ struct uri_reference final {
 };
 
 [[nodiscard]] std::optional<uri_reference> parse_uri_reference(borrowed_text input, http_request_target_policy policy) noexcept;
+// Network-path references inherit HTTP(S). Known schemes can further
+// restrict the authority and fragment syntax (RFC 3986 §3.1).
+[[nodiscard]] bool is_valid_uri_reference_for_scheme(const uri_reference& ref) noexcept;
 
 // Decode only unreserved escapes, preserving case and all other bytes. The
 // output may start at host.data(); nullopt means the buffer was too small.

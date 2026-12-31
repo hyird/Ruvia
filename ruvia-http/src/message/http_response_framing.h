@@ -131,6 +131,11 @@ private:
             }
         }
     }
+    // Ordinary commit can add or remove Keep-Alive, but it never generates
+    // a Proxy-Connection option. Reject an unpaired field before mutation.
+    if (!connection_options.covers_persistence_fields(response_known_header_bits(response) & ~response_header_keep_alive)) {
+        return tl::unexpected(http_response_head_error::invalid_message);
+    }
     // RFC 9110 §15.5.22: a 426 response MUST send an Upgrade field.
     if (status_code == http_status::upgrade_required && !upgrade_protocols.has_protocol()) {
         return tl::unexpected(http_response_head_error::invalid_message);

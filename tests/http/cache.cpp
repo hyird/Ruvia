@@ -523,6 +523,20 @@ TEST(RuviaHttpPublicApi, vary_parsing_normalization_key_formatting_and_matching)
     EXPECT_TRUE(taken.data() == ptr && taken.size() == 2U && movable.empty());
 }
 
+TEST(RuviaHttpPublicApi, vary_folds_negotiation_tokens_but_preserves_parameter_values) {
+    const auto vary = ruvia::parse_http_vary("Accept, Accept-Charset, Accept-Encoding, Accept-Language");
+    const std::array original{http_header_view{"Accept", R"(Text/Plain;Profile=Blue;Title="Mixed")"}, http_header_view{"Accept-Charset", "UTF-8"}, http_header_view{"Accept-Encoding", "GZip"}, http_header_view{"Accept-Encoding", "BR;Q=0.5"}, http_header_view{"Accept-Language", "en-US"}};
+    std::array other{http_header_view{"Accept", R"(text/plain; profile=Blue; title="Mixed")"}, http_header_view{"Accept-Charset", "utf-8"}, http_header_view{"Accept-Encoding", "gzip, br;q=0.5"}, http_header_view{"Accept-Language", "EN-us"}};
+    const auto key = ruvia::format_http_vary_cache_key(vary, original);
+    EXPECT_TRUE(ruvia::http_vary_requests_match(vary, original, other));
+    EXPECT_EQ(ruvia::format_http_vary_cache_key(vary, other), key);
+    for (const auto value : {R"(text/plain;profile=blue;title="Mixed")", R"(text/plain;profile=Blue;title="mixed")"}) {
+        other[0] = {"Accept", value};
+        EXPECT_FALSE(ruvia::http_vary_requests_match(vary, original, other));
+        EXPECT_NE(ruvia::format_http_vary_cache_key(vary, other), key);
+    }
+}
+
 TEST(RuviaHttpPublicApi, browser_ttl_max_age_rewriting_removal_and_304_sanitization) {
     std::vector<http_header> vec{{"Cache-Control", "public, s-maxage=300, max-age=120, must-revalidate"}, {"Expires", "Wed, 21 Oct 2015 07:28:00 GMT"}};
     ruvia::rewrite_http_response_cache_max_age(vec, 45);
@@ -608,13 +622,14 @@ TEST(RuviaHttpPublicApi, cache_304_freshening_header_merge_aliasing_and_atomicit
     EXPECT_EQ(ruvia::find_unique_http_header(raw_cached, "Forwarded").status_, ruvia::unique_lookup_status::absent);
     EXPECT_TRUE(ruvia::parse_cache_control(raw_cached).max_age() == 300U && ruvia::find_unique_http_header(raw_cached, "Content-Type").value_ == "text/plain" && ruvia::find_unique_http_header(raw_cached, "Content-Length").value_ == "1024" && ruvia::find_unique_http_header(raw_cached, "ETag").value_ == "\"v1\"");
 
-    // Content-Language updated without touching body; outgoing sanitize still strips it.
-    auto cl = make_resp({{"ETag", R"("menu-v1")"}, {"Content-Language", "en"}}, "Menu");
-    ASSERT_TRUE(merge_304(cl, {{"ETag", R"("menu-v1")"}, {"content-language", "en, fr"}}));
+    // Received metadata updates the stored response without changing its body.
+    auto cl = make_resp({{"ETag", R"("menu-v1")"}, {"Content-Language", "en"}, {"Content-Disposition", "attachment; filename=old.txt"}}, "Menu");
+    ASSERT_TRUE(merge_304(cl, {{"ETag", R"("menu-v1")"}, {"content-language", "en, fr"}, {"content-disposition", "attachment; filename=menu.txt"}}));
     EXPECT_TRUE(cl.header("Content-Language") == "en, fr" && cl.body() == "Menu");
+    EXPECT_EQ(cl.header("Content-Disposition"), "attachment; filename=menu.txt");
     auto cl_out = cl.headers().clone();
     ruvia::sanitize_http_304_response_headers(cl_out);
-    EXPECT_TRUE(!cl_out.header("Content-Language") && cl_out.header("ETag") == R"("menu-v1")");
+    EXPECT_TRUE(!cl_out.header("Content-Language") && !cl_out.header("Content-Disposition") && cl_out.header("ETag") == R"("menu-v1")");
 
     // Self-aliasing: partial view into cached vector, and full self-merge of http_response_headers.
     std::vector<http_header> aliased{{"X-First", "1"}, {"ETag", "\"v1\""}, {"Cache-Control", "max-age=60"}, {"X-Refresh", "old-value-borrowed-from-the-cached-header"}};

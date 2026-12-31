@@ -28,6 +28,7 @@
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_priority.h"
+#include "ruvia/http_protocol.h"
 #include "ruvia/http_range.h"
 #include "ruvia/http_response.h"
 #include "ruvia/outbound_bytes.h"
@@ -304,6 +305,21 @@ TEST(RuviaHttpPrimitives, http_framing_syntax_connect_and_alt_svc_primitives) {
     const auto cleared = ruvia::parse_http_alt_svc(R"(h3=":443", clear)"), wrong_case = ruvia::parse_http_alt_svc("CLEAR");
     const auto multi = ruvia::parse_http_alt_svc(std::array{ruvia::http_header_view{"Alt-Svc", R"(h3=":443"; ma=3600)"}, ruvia::http_header_view{"alt-svc", "clear"}});
     EXPECT_TRUE(cleared.present_ && cleared.clear_ && cleared.entries_.empty() && wrong_case.present_ && !wrong_case.clear_ && wrong_case.entries_.empty() && multi.present_ && multi.clear_ && multi.entries_.empty());
+}
+
+TEST(RuviaHttpPrimitives, alt_svc_decodes_quoted_host_and_port_before_validation) {
+    constexpr std::string_view value = R"(h3="al\t%\32Eexample\:\443", h2="\[::1\]:080", x="[v\F.a:b]:9")";
+    const auto alternatives = ruvia::parse_http_alt_svc(value);
+    ASSERT_EQ(alternatives.entries_.size(), 3U);
+    EXPECT_EQ(alternatives.entries_[0].host_, "alt%32Eexample");
+    EXPECT_EQ(alternatives.entries_[0].port_.value(), 443U);
+    EXPECT_EQ(alternatives.entries_[1].host_, "[::1]");
+    EXPECT_EQ(alternatives.entries_[1].port_.value(), 80U);
+    EXPECT_EQ(alternatives.entries_[2].host_, "[vF.a:b]");
+    EXPECT_TRUE(ruvia::is_valid_http_response_field("Alt-Svc", value));
+
+    const auto extended = R"(h3="[v1.)" + std::string(ruvia::max_http_header_bytes, 'x') + R"(\a]:443")";
+    EXPECT_EQ(ruvia::http2_alternative_service_payload_size(1, {}, extended, 100000).value(), extended.size() + 2);
 }
 
 TEST(RuviaHttpPrimitives, alt_svc_quotes_span_field_lines_without_promoting_clear) {

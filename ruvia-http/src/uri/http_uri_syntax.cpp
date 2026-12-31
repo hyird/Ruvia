@@ -11,6 +11,7 @@
 
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/url_encoding.h"
 #include "ruvia/utf8.h"
 
@@ -325,31 +326,79 @@ std::optional<std::array<std::uint16_t, 8>> parse_ipv6_address(std::string_view 
     return groups;
 }
 
-[[nodiscard]] bool is_valid_ipv_future(std::string_view literal) noexcept {
-    if (literal.size() < 4 || (literal.front() != 'v' && literal.front() != 'V')) {
-        return false;
-    }
+namespace {
 
-    std::size_t cursor_value = 1;
-    const auto version_begin = cursor_value;
-    while (cursor_value < literal.size() && decode_hex_nibble(literal[cursor_value]) >= 0) {
-        ++cursor_value;
-    }
-    if (cursor_value == version_begin || cursor_value >= literal.size() || literal[cursor_value] != '.') {
+// RFC 3986 §3.2.2: neither the version nor the address of an IPvFuture
+// literal has a length bound. Consume decoded bytes without a scratch copy.
+template <typename next_type>
+[[nodiscard]] bool valid_ipv_future_suffix(next_type next) noexcept {
+    unsigned char byte = 0;
+    if (!next(byte) || decode_hex_nibble(static_cast<char>(byte)) < 0) {
         return false;
     }
-    ++cursor_value;
-    if (cursor_value == literal.size()) {
+    do {
+        if (!next(byte)) {
+            return false;
+        }
+    } while (decode_hex_nibble(static_cast<char>(byte)) >= 0);
+    if (byte != '.' || !next(byte)) {
         return false;
     }
-
-    literal.remove_prefix(cursor_value);
-    for (const unsigned char byte : literal) {
+    do {
         if ((uri_component_mask_table[byte] & uri_mask_userinfo) == 0) {
             return false;
         }
-    }
+    } while (next(byte));
     return true;
+}
+
+}  // namespace
+
+bool is_valid_ipv_future(std::string_view literal) noexcept {
+    if (!literal.starts_with('v') && !literal.starts_with('V')) {
+        return false;
+    }
+    literal.remove_prefix(1);
+    return valid_ipv_future_suffix([&literal](unsigned char& byte) noexcept {
+        if (literal.empty()) {
+            return false;
+        }
+        byte = static_cast<unsigned char>(literal.front());
+        literal.remove_prefix(1);
+        return true;
+    });
+}
+
+bool consume_quoted_ip_literal(http_quoted_string_cursor& cursor) noexcept {
+    unsigned char first = 0;
+    if (!cursor.next(first)) {
+        return false;
+    }
+    if (first == 'v' || first == 'V') {
+        bool closed = false;
+        return valid_ipv_future_suffix([&](unsigned char& byte) noexcept {
+            if (!cursor.next(byte)) {
+                return false;
+            }
+            closed = byte == ']';
+            return !closed;
+        }) &&
+            closed;
+    }
+    // Six h16 groups with colons followed by a dotted IPv4 address.
+    std::array<char, 6 * 5 + 15> literal;
+    std::size_t size = 0;
+    auto byte = first;
+    while (byte != ']') {
+        if (size == literal.size()) {
+            return false;
+        }
+        literal[size++] = static_cast<char>(byte);
+        if (!cursor.next(byte)) {
+            return false;
+        }
+    }
+    return parse_ipv6_address({literal.data(), size}).has_value();
 }
 
 [[nodiscard]] bool is_valid_reg_name(std::string_view value) noexcept {
@@ -419,6 +468,21 @@ std::optional<uri_reference> parse_uri_reference(borrowed_text input, http_reque
         return std::nullopt;
     }
     return uri_reference{scheme, authority, *target, hash != std::string_view::npos};
+}
+
+bool is_valid_uri_reference_for_scheme(const uri_reference& ref) noexcept {
+    // RFC 6455 §3 forbids even an empty fragment on a WebSocket URI.
+    if (ref.has_fragment_ && is_websocket_uri_scheme(ref.scheme_)) {
+        return false;
+    }
+    const bool host_required = requires_host_authority(ref.scheme_);
+    if (!ref.authority_) {
+        return !host_required;
+    }
+    if (host_required || ref.scheme_.empty()) {
+        return parse_http_authority(*ref.authority_).has_value();
+    }
+    return is_valid_uri_authority(*ref.authority_);
 }
 
 bool is_valid_uri_authority(std::string_view value) noexcept {

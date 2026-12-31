@@ -58,9 +58,11 @@ enum class http_field_kind : std::uint8_t { other,
     via,
     authentication_info,
     proxy_authentication_info,
-    proxy_authorization };
+    proxy_authorization,
+    alt_svc,
+    alt_used };
 
-inline constexpr std::size_t http_field_kind_count = static_cast<std::uint8_t>(http_field_kind::proxy_authorization) + 1;
+inline constexpr std::size_t http_field_kind_count = static_cast<std::uint8_t>(http_field_kind::alt_used) + 1;
 
 [[nodiscard]] inline constexpr std::size_t http_field_kind_known_slot(http_field_kind kind) noexcept {
     const auto index = static_cast<std::size_t>(kind);
@@ -76,6 +78,7 @@ inline constexpr std::size_t http_field_kind_count = static_cast<std::uint8_t>(h
 [[nodiscard]] inline constexpr std::uint64_t singleton_request_header_bit(http_field_kind kind) noexcept {
     switch (kind) {
         case http_field_kind::access_control_request_method:
+        case http_field_kind::alt_used:
         case http_field_kind::authorization:
         case http_field_kind::proxy_authorization:
         case http_field_kind::capsule_protocol:
@@ -100,6 +103,7 @@ inline constexpr std::size_t http_field_kind_count = static_cast<std::uint8_t>(h
         case http_field_kind::accept_encoding:
         case http_field_kind::accept_language:
         case http_field_kind::access_control_request_headers:
+        case http_field_kind::alt_svc:
         case http_field_kind::cache_control:
         case http_field_kind::connection:
         case http_field_kind::content_encoding:
