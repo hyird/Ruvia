@@ -366,7 +366,7 @@ task<tl::expected<void, http_client_failure>> http_client_response::pipe_to_dest
     }
     auto& output = destination.stream_;
     detail::http_client_response_output target{
-        output.stage_stream_head({}), detail::http_client_forwarded_response{output, output.request().known_method(), output.request().protocol_version()}
+        detail::context_access::stage_stream_head(output, {}), detail::http_client_forwarded_response{detail::context_access::middleware(output), output.request().known_method(), output.request().protocol_version()}
     };
     auto source = state_->body_operation_scope_.attach(state_->consume_body<void>(std::move(operation), target));
     return destination.scope_.attach(pipe_response_in_destination(http_client_response(state_), std::move(source)));

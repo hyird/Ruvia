@@ -31,9 +31,11 @@ using http_native_path_char = char;
 using http_native_path_string = std::basic_string<http_native_path_char>;
 using http_native_path_view = std::basic_string_view<http_native_path_char>;
 
+class buffered_context_response;
 class context;
 class context_response;
 class request_stream_response;
+class stream_context_response;
 
 namespace detail {
 
@@ -82,7 +84,7 @@ struct response_options final {
     std::optional<http_priority_fields> priority_{};
 };
 
-// 显式选择已选响应或跨替换 policy 的元数据编辑能力；不暴露可绕过提交检查的引用。
+// 显式编辑已选缓冲响应的元数据（状态码、头、优先级、Cookie）；不暴露可绕过提交检查的引用。
 // 每次修改都检查尚未提交，保存 editor 也不能在提交后修改头。
 class context_response_editor final {
 public:
@@ -95,16 +97,33 @@ public:
 private:
     friend class context;
     friend class context_response;
-    friend class request_stream_response;
     friend struct detail::context_access;
-    enum class target_type : std::uint8_t { selected,
-        policy };
-    context_response_editor(context& owner, target_type target) noexcept :
-        owner_(&owner),
-        target_(target) {}
+    explicit context_response_editor(context& owner) noexcept :
+        owner_(&owner) {}
     [[nodiscard]] http_response& target() const;
     context* owner_;
-    target_type target_;
+};
+
+// 显式跨替换响应头/优先级/Cookie 覆盖策略，仅在最终交付/流提交/升级握手时应用一次，也覆盖错误响应。
+// 状态码修改只能通过 context_response::edit() 作用于已选响应，禁止覆盖下游 4xx/5xx 状态码。
+class context_response_overrides final {
+public:
+    void header(std::string_view name, std::string_view value, http_response_header_mode mode = http_response_header_mode::replace);
+    void priority(http_priority_fields fields);
+    void remove_header(std::string_view name);
+    void set_cookie(set_cookie_options options);
+
+private:
+    friend class buffered_context_response;
+    friend class context;
+    friend class context_response;
+    friend class request_stream_response;
+    friend class stream_context_response;
+    friend struct detail::context_access;
+    explicit context_response_overrides(context& owner) noexcept :
+        owner_(&owner) {}
+    [[nodiscard]] http_response& target() const;
+    context* owner_;
 };
 
 // Read only by the static_file() call: the relative path is resolved and the

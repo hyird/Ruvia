@@ -457,6 +457,13 @@ void apply_rate_limit_headers(context_response_editor& response, const rate_limi
     write_rate_limit_headers(target, decision, forbid_storage);
 }
 
+void apply_rate_limit_headers(context_response_overrides& response, const rate_limit_decision& decision) {
+    auto& target = detail::context_access::editor_target(response);
+    const auto effective_status = detail::context_access::editor_effective_status(response);
+    const bool forbid_storage = !decision.allowed() && effective_status.has_value() && *effective_status == http_status::too_many_requests;
+    write_rate_limit_headers(target, decision, forbid_storage);
+}
+
 struct sliding_window_rate_limiter::state final {
     state(std::optional<rate_limit_rule> rule, std::size_t capacity) :
         default_rule_(rule),

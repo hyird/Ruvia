@@ -449,13 +449,14 @@ TEST(Ruvia, http2_tunnel_held_read_views_count_against_inbound_budgets) {
                 }
                 ++entered;
                 try {
-                    auto* t = co_await req.accept_tunnel();
+                    auto accepted = co_await req.accept_tunnel();
+                    auto& t = accepted.tunnel();
                     co_await permit.wait();
-                    if (!stopping && t) {
+                    if (!stopping) {
                         std::optional<std::span<const std::byte>> view;
                         bool limited = false;
                         try {
-                            if (const auto res = co_await t->read({.timeout_ = 5s})) {
+                            if (const auto res = co_await t.read({.timeout_ = 5s})) {
                                 view = *res;
                             } else {
                                 limited = true;
@@ -466,9 +467,9 @@ TEST(Ruvia, http2_tunnel_held_read_views_count_against_inbound_budgets) {
                         reads.emplace_back(view ? view->size() : 0, limited);
                         read_ready.notify();
                         if (limited) {
-                            req.reset_stream();
+                            req.transport().reset_stream();
                         } else if (view) {
-                            check_client(co_await t->write("held", {.timeout_ = 5s}));
+                            check_client(co_await t.write("held", {.timeout_ = 5s}));
                             if (!releasing) {
                                 co_await release.wait();
                             }
@@ -477,11 +478,11 @@ TEST(Ruvia, http2_tunnel_held_read_views_count_against_inbound_budgets) {
                                 return b == 'v';
                             }));
                             ++intact;
-                            check_client(co_await t->finish({.timeout_ = 5s}));
+                            check_client(co_await t.finish({.timeout_ = 5s}));
                         }
                     }
                 } catch (...) {
-                    req.reset_stream();
+                    req.transport().reset_stream();
                 }
                 ++retired;
                 exit_ready.notify();

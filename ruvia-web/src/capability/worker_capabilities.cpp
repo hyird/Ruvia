@@ -346,6 +346,10 @@ http_executor worker_services_access<host_type>::http_client(std::string_view al
 
 template http_executor worker_services_access<context>::http_client() const&;
 template http_executor worker_services_access<context>::http_client(std::string_view) const&;
+template http_executor worker_services_access<buffered_context>::http_client() const&;
+template http_executor worker_services_access<buffered_context>::http_client(std::string_view) const&;
+template http_executor worker_services_access<stream_context>::http_client() const&;
+template http_executor worker_services_access<stream_context>::http_client(std::string_view) const&;
 template http_executor worker_services_access<upgraded_context>::http_client() const&;
 template http_executor worker_services_access<upgraded_context>::http_client(std::string_view) const&;
 template http_executor worker_services_access<request_stream>::http_client() const&;

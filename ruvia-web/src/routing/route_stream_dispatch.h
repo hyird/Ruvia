@@ -201,6 +201,12 @@ struct websocket_accept_access final {
     }
 };
 
+struct http_tunnel_accept_access final {
+    [[nodiscard]] static http_tunnel_accept_result accepted(http_tunnel& tunnel) noexcept {
+        return http_tunnel_accept_result(tunnel);
+    }
+};
+
 [[nodiscard]] http_response prepare_tunnel_upgrade_response_head(context& context_value, http_protocol_version version, tunnel_request_kind kind, const http_tunnel_route_config& config);
 
 // The factory and optional session live in this frame; the operation may
@@ -366,11 +372,11 @@ struct tunnel_upgrade_session_operation final {
         co_return;
     }
 
-    [[nodiscard]] task<http_tunnel*> accept_request_stream_tunnel(context& context_value, http_tunnel_route_config config) {
+    [[nodiscard]] task<http_tunnel_accept_result> accept_request_stream_tunnel(context& context_value, http_tunnel_route_config config) {
         config_ = route_endpoint::validate_tunnel_config(kind_, config);
         co_await establish(context_value);
         scanner_entry_.enter_long_lived();
-        co_return &session_->tunnel();
+        co_return http_tunnel_accept_access::accepted(session_->tunnel());
     }
 
     [[nodiscard]] websocket_accept_result accept_websocket_attempt(const websocket_route_endpoint& websocket_endpoint, websocket_upgrade_attempt<transport_type>&& attempt) {
@@ -394,13 +400,14 @@ struct tunnel_upgrade_session_operation final {
     }
 
     [[nodiscard]] task<void> operator()(stream_context& context_value) {
+        auto& base_context = context_access::middleware(context_value);
         if (is_request_stream_tunnel_route(resolved_.route())) {
-            auto accept = [this, &context_value](http_status_code, http_tunnel_route_config config) {
-                return accept_request_stream_tunnel(context_value, config);
+            auto accept = [this, &base_context](http_status_code, http_tunnel_route_config config) {
+                return accept_request_stream_tunnel(base_context, config);
             };
             const request_stream_tunnel_accept accept_ref(accept);
-            auto accept_websocket = [this, &context_value](const websocket_route_endpoint& endpoint) {
-                return accept_request_stream_websocket(context_value, endpoint);
+            auto accept_websocket = [this, &base_context](const websocket_route_endpoint& endpoint) {
+                return accept_request_stream_websocket(base_context, endpoint);
             };
             const request_stream_websocket_accept websocket_accept_ref(accept_websocket);
             std::exception_ptr failure;
@@ -419,8 +426,8 @@ struct tunnel_upgrade_session_operation final {
             }
             co_return;
         }
-        co_await establish(context_value);
-        context_upgrade_binding binding(context_value, session_->tunnel());
+        co_await establish(base_context);
+        context_upgrade_binding binding(base_context, session_->tunnel());
         scanner_entry_.enter_long_lived();
         co_await resolved_.stream_handler()(context_value);
     }
@@ -466,16 +473,17 @@ struct websocket_upgrade_session_operation final {
     std::optional<session_type>& session_;
 
     [[nodiscard]] task<void> operator()(stream_context& context_value) {
-        const auto response_headers_value = websocket_response_headers(context_value);
+        auto& base_context = context_access::middleware(context_value);
+        const auto response_headers_value = websocket_response_headers(base_context);
         std::optional<websocket_upgrade_commit<stream_type>> committed;
-        if constexpr (requires { commit_upgrade_(context_value, response_headers_value).operator co_await(); }) {
-            committed.emplace(co_await commit_upgrade_(context_value, response_headers_value));
+        if constexpr (requires { commit_upgrade_(base_context, response_headers_value).operator co_await(); }) {
+            committed.emplace(co_await commit_upgrade_(base_context, response_headers_value));
         } else {
-            committed.emplace(commit_upgrade_(context_value, response_headers_value));
+            committed.emplace(commit_upgrade_(base_context, response_headers_value));
         }
         open_server_websocket_session(session_, *committed, services_, options_, websocket_endpoint_, scanner_entry_, inbound_, pending_frames_);
         auto websocket_value = session_->session().open();
-        context_upgrade_binding websocket_binding(context_value, websocket_value);
+        context_upgrade_binding websocket_binding(base_context, websocket_value);
         scanner_entry_.enter_long_lived();
         co_await resolved_.stream_handler()(context_value);
     }

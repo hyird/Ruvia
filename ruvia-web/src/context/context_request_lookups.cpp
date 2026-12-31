@@ -915,4 +915,12 @@ std::optional<std::string_view> context_request::signed_cookie(signed_cookie_loo
     return verify_signed_cookie_value(secret, name, stored.status_ == unique_lookup_status::found ? stored.value_ : std::string_view{});
 }
 
+const http_request& context_request::raw() const noexcept {
+    return storage_->request_;
+}
+
+std::string_view context_request::protocol() const noexcept {
+    return storage_->request_.protocol();
+}
+
 }  // namespace ruvia

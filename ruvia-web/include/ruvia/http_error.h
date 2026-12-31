@@ -361,7 +361,9 @@ enum class request_bind_error_code : std::uint8_t {
 };
 
 // Non-throwing request payload / model binding failure returned by
-// context::read_json<T>(), read_form<T>(), read_json_if<T>(), and read_form_if<T>().
+// `ruvia::read_json<T>()`, `read_form<T>()`, `read_body_model<T>()`,
+// `read_input<T>()`, `read_query<T>()`, `read_params<T>()`,
+// `read_headers<T>()`, `read_cookies<T>()`, and their `_if` variants.
 class request_bind_error final {
 public:
     request_bind_error() noexcept = default;

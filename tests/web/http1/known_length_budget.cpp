@@ -31,7 +31,8 @@ void register_body_routes(ruvia::routes& r) {
     r.post("/body", &body_routes::read_body);
 }
 
-ruvia::task<bool> cancelled_discard(ruvia::context& request) {
+template <typename context_type>
+ruvia::task<bool> cancelled_discard(context_type& request) {
     ruvia::stop_source stop;
     stop.request_stop();
     return request.body().discard_or_close({.stop_token_ = stop.token()});

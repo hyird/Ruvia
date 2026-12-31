@@ -18,8 +18,10 @@
 
 namespace ruvia {
 
+class buffered_context;
 class context;
 class http_response;
+class stream_context;
 class upgraded_context;
 
 // Installs a request-local decision before dispatch. The response tail applies
@@ -108,8 +110,12 @@ private:
 // Returns the active CSRF token minted or verified for `c`, if csrf_middleware
 // ran on the request.
 [[nodiscard]] std::optional<std::string_view> try_csrf_token(const context& c RUVIA_LIFETIMEBOUND) noexcept;
+[[nodiscard]] std::optional<std::string_view> try_csrf_token(const buffered_context& c RUVIA_LIFETIMEBOUND) noexcept;
+[[nodiscard]] std::optional<std::string_view> try_csrf_token(const stream_context& c RUVIA_LIFETIMEBOUND) noexcept;
 [[nodiscard]] std::optional<std::string_view> try_csrf_token(const upgraded_context& c RUVIA_LIFETIMEBOUND) noexcept;
 std::optional<std::string_view> try_csrf_token(const context&&) = delete;
+std::optional<std::string_view> try_csrf_token(const buffered_context&&) = delete;
+std::optional<std::string_view> try_csrf_token(const stream_context&&) = delete;
 std::optional<std::string_view> try_csrf_token(const upgraded_context&&) = delete;
 
 // Legacy browser XSS filters can introduce vulnerabilities in otherwise safe

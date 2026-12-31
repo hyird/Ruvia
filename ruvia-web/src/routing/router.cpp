@@ -145,27 +145,31 @@ public:
             throw std::logic_error("dispatch requires a frozen router on the request's worker");
         }
         auto& context_value = stream.context_;
+        auto& base_context = context_access::middleware(context_value);
         if (stream.routed_) {
             throw std::logic_error("request routing has already begun");
         }
         stream.require_unselected_response();
         stream.routed_ = true;
         const auto& table = *self->table_;
-        const auto& request = stream.request();
+        const auto& request = stream.request().raw();
         const auto resolution = resolve_dispatched_request(table, request);
         const auto* resolved = resolution.resolved();
-        context_access::route_binding binding(context_value, resolved ? resolved->context_match() : context_route_match{});
-        auto& services = context_access::services(context_value);
+        context_access::route_binding binding(base_context, resolved ? resolved->context_match() : context_route_match{});
+        auto& services = context_access::services(base_context);
         const auto* const clients = self->clients_.empty() ? nullptr : &self->clients_;
         const auto* const states = self->worker_states_ ? &*self->worker_states_ : nullptr;
         services.dispatch_router(self, {&table, self->limiter_.get(), clients, states});
+        if (resolved != nullptr) {
+            services.set_route_pattern(resolved->route().path());
+        }
         // Only this router's own rule: the host's application-wide rule never
         // covers a request stream.
         if (const auto rejection = decide_request_rate_limit(self->limiter_.get(), context_value.transport().connection().client().address(), services.pinned_arrival())) {
             services.disable_response_coding();
             // Retire the by-value call arguments before the symmetric transfer.
             auto pending_response = respond_http_request_rejection(table, request, http_request_rejection::rate_limited(*rejection), services);
-            context_access::set_response(context_value, co_await std::move(pending_response));
+            context_access::set_response(base_context, co_await std::move(pending_response));
             co_return;
         }
         if (resolved == nullptr) {
@@ -201,7 +205,7 @@ public:
             if (declared_too_large || buffered_too_large) {
                 services.disable_response_coding();
                 auto pending_response = respond_http_request_rejection(table, request, http_request_rejection::error(make_http_protocol_error(http_request_body_failure::too_large)), services);
-                context_access::set_response(context_value, co_await std::move(pending_response));
+                context_access::set_response(base_context, co_await std::move(pending_response));
                 co_return;
             }
         }
@@ -214,24 +218,24 @@ public:
                 http_response response;
                 {
                     const scoped_response_output buffered_output(services.response_output());
-                    response = co_await table.dispatch_bound_buffered(*resolved, context_access::buffered(context_value));
+                    response = co_await table.dispatch_bound_buffered(*resolved, context_access::buffered(base_context));
                 }
-                context_access::set_response(context_value, std::move(response));
+                context_access::set_response(base_context, std::move(response));
             } else {
                 auto response = co_await table.dispatch_bound_stream(*resolved, context_value, resolved->stream_handler());
                 if (response) {
-                    context_access::set_response(context_value, std::move(*response));
+                    context_access::set_response(base_context, std::move(*response));
                 }
             }
             co_return;
         } catch (...) {
             failure = std::current_exception();
         }
-        if (stream.response_.committed() || context_access::output_committed(context_value)) {
+        if (stream.response_.committed() || context_access::output_committed(base_context)) {
             std::rethrow_exception(failure);
         }
         auto response = co_await table.respond_exception(request, failure, services);
-        context_access::set_response(context_value, std::move(response));
+        context_access::set_response(base_context, std::move(response));
     }
 
     worker_ref worker_;
@@ -277,6 +281,7 @@ private:
     // through the request stream, binds the session to the context and runs
     // the handler on it; the transport finishes the session afterwards.
     static task<void> run_upgrade_terminal(request_stream& stream, const resolved_route& resolved, stream_context& context_value) {
+        auto& base_context = context_access::middleware(context_value);
         const auto& endpoint = resolved.route().endpoint();
         if (const auto* websocket_endpoint = endpoint.websocket()) {
             std::optional<websocket_accept_result> accepted;
@@ -290,19 +295,20 @@ private:
             if (session == nullptr) {
                 co_return;
             }
-            context_upgrade_binding session_binding(context_value, *session);
+            context_upgrade_binding session_binding(base_context, *session);
             co_await resolved.stream_handler()(context_value);
             co_return;
         }
         const auto status = stream.request().known_method() == http_known_method::connect ? http_status::ok : http_status::switching_protocols;
-        auto& tunnel = *(co_await stream.accept_tunnel_impl(status, endpoint.tunnel()->config()));
-        context_upgrade_binding tunnel_binding(context_value, tunnel);
+        auto accepted_tunnel = co_await stream.accept_tunnel_impl(status, endpoint.tunnel()->config());
+        context_upgrade_binding tunnel_binding(base_context, accepted_tunnel.tunnel());
         co_await resolved.stream_handler()(context_value);
     }
 
     static task<void> dispatch_upgrade(const route_table& table, request_stream& stream, const resolved_route& resolved, const context_services& services) {
         auto& context_value = stream.context_;
-        const auto& request = stream.request();
+        auto& base_context = context_access::middleware(context_value);
+        const auto& request = stream.request().raw();
         const bool websocket_route = resolved.route().endpoint().websocket() != nullptr;
         // The route exists only for the upgrade its endpoint names: a plain
         // GET, or an upgrade request carrying content, cannot reach it.
@@ -315,14 +321,14 @@ private:
                     http_error_view{.status_ = protocol_error.status(), .code_ = protocol_error.code(), .message_ = std::string_view(protocol_error.what())},
                     services);
                 apply_websocket_handshake_error_headers(websocket_handshake_error::invalid_request, response);
-                context_access::set_response(context_value, std::move(response));
+                context_access::set_response(base_context, std::move(response));
                 co_return;
             }
             auto response = co_await table.respond_error(
                 request,
                 http_error_view{.status_ = http_status::bad_request, .message_ = "tunnel route requires a CONNECT or upgrade request without content"},
                 services);
-            context_access::set_response(context_value, std::move(response));
+            context_access::set_response(base_context, std::move(response));
             co_return;
         }
         auto terminal = [&stream, &resolved](stream_context& terminal_context) {
@@ -332,7 +338,7 @@ private:
         try {
             auto response = co_await table.dispatch_bound_stream(resolved, context_value, route_stream_handler(terminal));
             if (response) {
-                context_access::set_response(context_value, std::move(*response));
+                context_access::set_response(base_context, std::move(*response));
             }
             co_return;
         } catch (...) {
@@ -340,11 +346,11 @@ private:
         }
         // A failure after the upgrade head ends the established session; the
         // transport reports it.
-        if (stream.response_.committed() || context_access::output_committed(context_value)) {
+        if (stream.response_.committed() || context_access::output_committed(base_context)) {
             std::rethrow_exception(failure);
         }
         auto response = co_await table.respond_exception(request, failure, services);
-        context_access::set_response(context_value, std::move(response));
+        context_access::set_response(base_context, std::move(response));
     }
 
     phase phase_{phase::editable};
@@ -419,15 +425,10 @@ detail::route_registration_sink router::registration_sink() noexcept {
     auto& state = editable_state();
     auto publisher_state = detail::document_root_publisher_access::state(publisher);
     if (!publisher_state) {
-        throw std::invalid_argument("document root publisher must be valid");
+        throw std::invalid_argument("static root publisher must be valid");
     }
     state.document_root_ = std::move(publisher_state);
     return *this;
-}
-
-::ruvia::router& ::ruvia::router::set_static_root(static_root_publisher_config config) & {
-    editable_state();
-    return set_static_root(static_root_publisher(std::move(config)));
 }
 
 ::ruvia::router& ::ruvia::router::clear_static_root() & {

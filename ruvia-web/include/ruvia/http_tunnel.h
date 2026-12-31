@@ -27,6 +27,7 @@ class inbound_buffer_account;
 namespace detail {
 class http_capsule_stream_state;
 class capsule_state_pin;
+struct http_tunnel_accept_access;
 class http_client_response_state;
 class http_client_tunnel_state;
 class http_tunnel_session_core;
@@ -331,6 +332,27 @@ private:
     detail::http_client_response_state* client_{};
     negotiation negotiated_;
     bool adapted_{false};
+};
+
+// Outcome of accepting a CONNECT or HTTP/1.1 Upgrade tunnel on a
+// request_stream: borrows the established http_tunnel until the request
+// callback ends.
+class http_tunnel_accept_result final {
+public:
+    http_tunnel_accept_result(const http_tunnel_accept_result&) = delete;
+    http_tunnel_accept_result& operator=(const http_tunnel_accept_result&) = delete;
+    http_tunnel_accept_result(http_tunnel_accept_result&&) noexcept = default;
+    http_tunnel_accept_result& operator=(http_tunnel_accept_result&&) = delete;
+
+    [[nodiscard]] http_tunnel& tunnel() const noexcept {
+        return *tunnel_;
+    }
+
+private:
+    friend struct detail::http_tunnel_accept_access;
+    explicit http_tunnel_accept_result(http_tunnel& tunnel_value) noexcept :
+        tunnel_(&tunnel_value) {}
+    http_tunnel* tunnel_;
 };
 
 }  // namespace ruvia

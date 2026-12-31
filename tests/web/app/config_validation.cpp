@@ -519,11 +519,12 @@ TEST(Ruvia, route_405_exposes_methods_and_respects_the_final_response) {
             response.header("aLLoW", "GET");
         } else if (policy == "disabled") {
             c.response().overrides().header("Allow", "");
-        } else if (policy == "override") {
-            c.response().overrides().status(ruvia::http_status::not_found);
         }
         co_return response;
     });
+    static_assert(![]<typename t>(t* = nullptr) {
+        return requires(t overrides) { overrides.status(ruvia::http_status::not_found); };
+    }.template operator()<ruvia::context_response_overrides>());
     const auto denied = app.dispatch(ruvia::test_request::post("/equiv/stream"));
     EXPECT_EQ(denied.status(), ruvia::http_status::method_not_allowed);
     EXPECT_EQ(denied.header("Allow"), "GET, HEAD, OPTIONS");
@@ -534,11 +535,9 @@ TEST(Ruvia, route_405_exposes_methods_and_respects_the_final_response) {
     EXPECT_EQ(custom.header("Allow"), "GET");
     const auto disabled = app.dispatch(ruvia::test_request::post("/equiv/stream").set_header("X-Method-Policy", "disabled"));
     EXPECT_EQ(disabled.header("Allow"), "");
-    for (const auto policy : {"hide", "override"}) {
-        const auto hidden = app.dispatch(ruvia::test_request::post("/equiv/stream").set_header("X-Method-Policy", policy));
-        EXPECT_EQ(hidden.status(), ruvia::http_status::not_found);
-        EXPECT_FALSE(hidden.header("Allow"));
-    }
+    const auto hidden = app.dispatch(ruvia::test_request::post("/equiv/stream").set_header("X-Method-Policy", "hide"));
+    EXPECT_EQ(hidden.status(), ruvia::http_status::not_found);
+    EXPECT_FALSE(hidden.header("Allow"));
     const auto extension = app.dispatch(ruvia::test_request::get("/indexed/a%2Fb"));
     const auto saved_copy = saved;
     EXPECT_EQ(saved_copy.view().allowed_methods(), ruvia::http_known_method_bit(ruvia::http_known_method::options));

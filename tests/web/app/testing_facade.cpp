@@ -408,8 +408,7 @@ public:
         co_return co_await c.response().static_file(*facade_static_root(), {.relative_path_ = c.request().param("name").value_or("asset.txt")});
     }
     ruvia::task<void> sub_stream(ruvia::stream_context& c) {
-        c.response().set(ruvia::response::text("stream"));
-        co_return;
+        (void)co_await c.response().send(ruvia::response::text("stream"));
     }
     ruvia::task<ruvia::http_response> sub_checks(ruvia::buffered_context& c) {
         bool stream_rej = false, multi_rej = false, conn_rej = true;
@@ -1100,7 +1099,7 @@ public:
         co_return ruvia::response::text(std::move(out));
     }
     ruvia::task<ruvia::http_response> read_const_state(ruvia::buffered_context& c) {
-        const ruvia::context& cc = c;
+        const ruvia::buffered_context& cc = c;
         co_return ruvia::response::text(std::to_string(cc.worker_services().worker_state<const_worker_state>().count_));
     }
     ruvia::task<void> ws_h(ruvia::upgraded_context&, ruvia::websocket&) {

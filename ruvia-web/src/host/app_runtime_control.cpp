@@ -166,7 +166,7 @@ private:
         }
         auto total = aggregate_stats(pin);
         if (pin.runtime().document_root_) {
-            total.document_root_refresh_failures_ = pin.runtime().document_root_->failures();
+            total.static_root_refresh_failures_ = pin.runtime().document_root_->failures();
         }
         return total;
     }

@@ -699,27 +699,43 @@ task<std::string_view> read_unscoped_request_body_text(context& context_value, o
 
 }  // namespace detail
 
+void context_body::require_non_tunnel() const {
+    if (tunnel_request_) {
+        throw std::logic_error("a tunnel request carries no content: its bytes belong to accept_tunnel()");
+    }
+}
+
+request_body_state context_body::state() const noexcept {
+    return detail::context_access::services(*owner_).io().body_state();
+}
+
 task<std::string_view> context_body::read_text(operation_options operation) const {
+    require_non_tunnel();
     return owner_->operation_scope().attach(detail::read_unscoped_request_body_text(*owner_, std::move(operation)));
 }
 
 task<std::span<const std::byte>> context_body::read_bytes(operation_options operation) const {
+    require_non_tunnel();
     return owner_->operation_scope().attach(read_request_body<std::span<const std::byte>>(*owner_, std::move(operation)));
 }
 
 task<std::string> context_body::read_string(operation_options operation) const {
+    require_non_tunnel();
     return owner_->operation_scope().attach(read_request_body<std::string>(*owner_, std::move(operation)));
 }
 
 task<std::vector<multipart_part>> context_body::multipart(operation_options operation) const {
+    require_non_tunnel();
     return owner_->operation_scope().attach(read_request_multipart(*owner_, std::move(operation)));
 }
 
 multipart_reader context_body::multipart_stream() const {
+    require_non_tunnel();
     return detail::make_request_multipart_reader(detail::context_access::request(*owner_), stream());
 }
 
 task<void> context_body::discard(operation_options operation) const {
+    require_non_tunnel();
     return owner_->operation_scope().attach(owner_->request_storage_.body_stream_.discard(std::move(operation)));
 }
 
@@ -743,10 +759,12 @@ task<bool> discard_body_or_close_task(context& request, operation_options operat
 }  // namespace
 
 task<bool> context_body::discard_or_close(operation_options operation) const {
+    require_non_tunnel();
     return owner_->operation_scope().attach(discard_body_or_close_task(*owner_, std::move(operation)));
 }
 
 body_reader& context_body::stream() const {
+    require_non_tunnel();
     return owner_->request_storage_.body_stream_.facade();
 }
 

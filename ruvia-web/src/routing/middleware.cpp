@@ -366,19 +366,20 @@ task<http_response> detail::route_table::invoke_route(const resolved_route& reso
 }
 
 task<http_response> detail::route_table::respond_through_chain(middleware_chain chain, buffered_context& context_value, route_handler terminal) const {
+    auto& base_context = detail::context_access::middleware(context_value);
     if (chain.frames_.empty()) {
         // An unmatched handler can set overrides even without middleware.
         // Skip the coordinator, but keep the same final policy application.
-        context_access::set_response(context_value, co_await terminal(context_value));
+        context_access::set_response(base_context, co_await terminal(context_value));
     } else {
         chain.terminal_ = terminal;
-        co_await run_chain(chain, context_value);
+        co_await run_chain(chain, base_context);
     }
-    if (detail::context_access::has_response(context_value)) {
-        co_return detail::context_access::take_response(context_value);
+    if (detail::context_access::has_response(base_context)) {
+        co_return detail::context_access::take_response(base_context);
     }
-    if (auto exception = context_value.exception()) {
-        co_return co_await finalize_failure(context_value, exception);
+    if (auto exception = base_context.exception()) {
+        co_return co_await finalize_failure(base_context, exception);
     }
     throw std::logic_error("context is not finalized; middleware must set a response or await next()");
 }

@@ -24,7 +24,9 @@
 
 namespace ruvia {
 
+class buffered_context;
 class context;
+class stream_context;
 class upgraded_context;
 
 namespace detail {
@@ -508,8 +510,12 @@ private:
 };
 
 [[nodiscard]] const jwt_payload* try_jwt_payload(const context& c RUVIA_LIFETIMEBOUND) noexcept;
+[[nodiscard]] const jwt_payload* try_jwt_payload(const buffered_context& c RUVIA_LIFETIMEBOUND) noexcept;
+[[nodiscard]] const jwt_payload* try_jwt_payload(const stream_context& c RUVIA_LIFETIMEBOUND) noexcept;
 [[nodiscard]] const jwt_payload* try_jwt_payload(const upgraded_context& c RUVIA_LIFETIMEBOUND) noexcept;
 const jwt_payload* try_jwt_payload(const context&&) = delete;
+const jwt_payload* try_jwt_payload(const buffered_context&&) = delete;
+const jwt_payload* try_jwt_payload(const stream_context&&) = delete;
 const jwt_payload* try_jwt_payload(const upgraded_context&&) = delete;
 
 }  // namespace ruvia

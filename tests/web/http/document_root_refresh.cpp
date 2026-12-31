@@ -150,7 +150,11 @@ ruvia::task<void> race_superseded_refresh(ruvia::worker_ref loop, ruvia::static_
     if (posted && scanned.try_acquire_for(observation_timeout)) {
         std::error_code ec;
         fs::rename(staged, file, ec);
-        EXPECT_TRUE(!ec && publisher.refresh_now());
+        bool refreshed = false;
+        std::thread([&publisher, &refreshed] {
+            refreshed = publisher.refresh_now();
+        }).join();
+        EXPECT_TRUE(!ec && refreshed);
     } else {
         ADD_FAILURE() << "async refresh did not scan the intermediate version";
     }

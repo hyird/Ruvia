@@ -165,11 +165,23 @@ template <detail::jwt_input_claims claims_type>
     return c.state().try_get<jwt_claims_value<claims_type>>();
 }
 template <detail::jwt_input_claims claims_type>
+[[nodiscard]] inline const jwt_claims_value<claims_type>* try_jwt_claims(const buffered_context& c RUVIA_LIFETIMEBOUND) noexcept {
+    return c.state().try_get<jwt_claims_value<claims_type>>();
+}
+template <detail::jwt_input_claims claims_type>
+[[nodiscard]] inline const jwt_claims_value<claims_type>* try_jwt_claims(const stream_context& c RUVIA_LIFETIMEBOUND) noexcept {
+    return c.state().try_get<jwt_claims_value<claims_type>>();
+}
+template <detail::jwt_input_claims claims_type>
 [[nodiscard]] inline const jwt_claims_value<claims_type>* try_jwt_claims(const upgraded_context& c RUVIA_LIFETIMEBOUND) noexcept {
     return c.state().try_get<jwt_claims_value<claims_type>>();
 }
 template <detail::jwt_input_claims claims_type>
 const jwt_claims_value<claims_type>* try_jwt_claims(const context&&) = delete;
+template <detail::jwt_input_claims claims_type>
+const jwt_claims_value<claims_type>* try_jwt_claims(const buffered_context&&) = delete;
+template <detail::jwt_input_claims claims_type>
+const jwt_claims_value<claims_type>* try_jwt_claims(const stream_context&&) = delete;
 template <detail::jwt_input_claims claims_type>
 const jwt_claims_value<claims_type>* try_jwt_claims(const upgraded_context&&) = delete;
 

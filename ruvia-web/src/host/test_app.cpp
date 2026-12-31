@@ -210,7 +210,6 @@ struct test_app::impl_type final {
     worker_capability_catalog capability_extensions_;
     detail::borrowed_clients clients_;
     std::shared_ptr<detail::standalone_document_root_publisher_state> document_root_;
-    std::optional<static_root_publisher_config> staged_document_root_config_;
     std::uint64_t adopted_document_root_generation_{0};
     std::unique_ptr<detail::document_root_generation> current_document_root_;
     std::vector<std::unique_ptr<detail::document_root_generation>> retired_document_roots_;
@@ -344,11 +343,6 @@ struct test_app::impl_type final {
         lifecycle_ = lifecycle_type::initializing;
 
         try {
-            if (staged_document_root_config_) {
-                auto publisher = static_root_publisher(std::move(*staged_document_root_config_));
-                staged_document_root_config_.reset();
-                document_root_ = detail::document_root_publisher_access::state(publisher);
-            }
             const detail::worker_capability_definitions definitions{
                 .plan_ = capability_extensions_.compile(),
                 .worker_states_ = configuration_.worker_states(),
@@ -506,23 +500,14 @@ test_app& test_app::set_static_root(static_root_publisher publisher) & {
     impl_->require_configurable();
     auto state = detail::document_root_publisher_access::state(publisher);
     if (!state) {
-        throw std::invalid_argument("document root publisher must be valid");
+        throw std::invalid_argument("static root publisher must be valid");
     }
-    impl_->staged_document_root_config_.reset();
     impl_->document_root_ = std::move(state);
-    return *this;
-}
-
-test_app& test_app::set_static_root(static_root_publisher_config config) & {
-    impl_->require_configurable();
-    impl_->document_root_.reset();
-    impl_->staged_document_root_config_.emplace(std::move(config));
     return *this;
 }
 
 test_app& test_app::clear_static_root() & {
     impl_->require_configurable();
-    impl_->staged_document_root_config_.reset();
     impl_->document_root_.reset();
     return *this;
 }

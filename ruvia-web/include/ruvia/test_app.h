@@ -231,7 +231,6 @@ public:
     test_app& set_server_config(server_config config) & RUVIA_LIFETIMEBOUND;
     test_app& set_env(ruvia::env environment) & RUVIA_LIFETIMEBOUND;
     test_app& set_static_root(static_root_publisher publisher) & RUVIA_LIFETIMEBOUND;
-    test_app& set_static_root(static_root_publisher_config config) & RUVIA_LIFETIMEBOUND;
     test_app& clear_static_root() & RUVIA_LIFETIMEBOUND;
     test_app& set_trusted_proxies(trusted_proxy_config config) & RUVIA_LIFETIMEBOUND;
     test_app& clear_trusted_proxies() & RUVIA_LIFETIMEBOUND;

@@ -1053,12 +1053,12 @@ TEST(Ruvia, http3_client_tunnels_preserve_request_timeout_while_websockets_are_e
                         }
                     }
                 } else if (s.tunnel_requested()) {
-                    if (auto* t = co_await s.accept_tunnel()) {
-                        while (const auto c = (co_await t->read_text()).value()) {
-                            check_client(co_await t->write(std::string(*c)));
-                        }
-                        check_client(co_await t->finish());
+                    auto accepted = co_await s.accept_tunnel();
+                    auto& t = accepted.tunnel();
+                    while (const auto c = (co_await t.read_text()).value()) {
+                        check_client(co_await t.write(std::string(*c)));
                     }
+                    check_client(co_await t.finish());
                 }
             }});
             server.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = https_port.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}}}, .dispatch_ = ruvia::http_dispatch::request_stream, .transport_ = ruvia::http3_service{.port_ = http3_port.endpoint().port()}}});

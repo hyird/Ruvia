@@ -211,7 +211,7 @@ private:
 
 std::atomic<std::size_t> unsafe_requests{0}, early_retries{0};
 
-ruvia::http_response make_route_response(ruvia::context& c) {
+ruvia::http_response make_route_response(ruvia::buffered_context& c) {
     const auto* tls = c.transport().connection().tls();
     std::string out(tls ? tls->server_name() : std::string_view());
     out.append("|").append(c.request().authority()).append("|").append(std::to_string(c.transport().connection().connection_id())).append("|").append(c.transport().early_data() ? "early" : "one-rtt");

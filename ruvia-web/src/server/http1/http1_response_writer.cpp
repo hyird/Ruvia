@@ -385,16 +385,39 @@ task<http_response_file_write_result> write_http_response_file(asio::ip::tcp::so
 
 http1_deferred_access_log::http1_deferred_access_log() noexcept = default;
 
-void http1_deferred_access_log::defer(std::size_t head_end, const http_request& request, ip_address client_address, std::chrono::steady_clock::time_point start, http_status_code status, const request_io_metrics& io_metrics, const response_send_tracker& tracker) {
+void http1_deferred_access_log::defer(std::size_t head_end, const http_request& request, ip_address client_address, std::chrono::steady_clock::time_point start, http_status_code status, const request_io_metrics& io_metrics, const response_send_tracker& tracker, std::string_view route_pattern, std::span<const access_log_attribute> attributes) {
     const auto method = request.method();
     const auto path = request.path();
     const auto text_begin = text_.size();
-    const auto required_text = text_begin + method.size() + path.size();
+    std::size_t attr_text_bytes = 0;
+    for (const auto& attr : attributes) {
+        attr_text_bytes += attr.key_.size() + attr.value_.size();
+    }
+    const auto required_text = text_begin + method.size() + path.size() + route_pattern.size() + attr_text_bytes;
     if (required_text > text_.capacity()) {
         text_.reserve((std::max)(required_text, (std::max)(std::size_t{256}, text_.capacity() * 2)));
     }
     text_.append(method);
     text_.append(path);
+    text_.append(route_pattern);
+    const auto attr_begin = attributes_.size();
+    if (!attributes.empty()) {
+        if (attributes_.size() + attributes.size() > attributes_.capacity()) {
+            attributes_.reserve((std::max)(attributes_.size() + attributes.size(), attributes_.capacity() * 2));
+        }
+        for (const auto& attr : attributes) {
+            const auto key_offset = text_.size();
+            text_.append(attr.key_);
+            const auto value_offset = text_.size();
+            text_.append(attr.value_);
+            attributes_.push_back({
+                .key_offset_ = key_offset,
+                .key_bytes_ = attr.key_.size(),
+                .value_offset_ = value_offset,
+                .value_bytes_ = attr.value_.size(),
+            });
+        }
+    }
     if (entries_.size() == entries_.capacity()) {
         entries_.reserve((std::max)(std::size_t{8}, entries_.capacity() * 2));
     }
@@ -403,6 +426,9 @@ void http1_deferred_access_log::defer(std::size_t head_end, const http_request& 
         .text_begin_ = text_begin,
         .method_bytes_ = method.size(),
         .path_bytes_ = path.size(),
+        .route_pattern_bytes_ = route_pattern.size(),
+        .attr_begin_ = attr_begin,
+        .attr_count_ = attributes.size(),
         .client_address_ = client_address,
         .start_ = start,
         .io_metrics_ = io_metrics,
@@ -415,6 +441,7 @@ void http1_deferred_access_log::defer(std::size_t head_end, const http_request& 
 
 void http1_deferred_access_log::complete(const access_log_sink& access_log, ip_address remote_address, std::size_t written) noexcept {
     const std::string_view text = text_;
+    std::array<access_log_attribute, request_log_attributes::max_attributes> attr_views{};
     for (auto& entry : entries_) {
         if (entry.head_end_ > written) {
             break;
@@ -424,6 +451,14 @@ void http1_deferred_access_log::complete(const access_log_sink& access_log, ip_a
         entry.tracker_.written(static_cast<std::size_t>(delivered));
         entry.tracker_.finish(delivered == expected);
         const auto fields = text.substr(entry.text_begin_);
+        const auto attr_count = (std::min)(entry.attr_count_, attr_views.size());
+        for (std::size_t i = 0; i < attr_count; ++i) {
+            const auto& stored = attributes_[entry.attr_begin_ + i];
+            attr_views[i] = access_log_attribute{
+                .key_ = text.substr(stored.key_offset_, stored.key_bytes_),
+                .value_ = text.substr(stored.value_offset_, stored.value_bytes_),
+            };
+        }
         access_log.invoke(access_log_record_access::make({
             .method_ = fields.substr(0, entry.method_bytes_),
             .known_method_ = entry.known_method_,
@@ -435,6 +470,8 @@ void http1_deferred_access_log::complete(const access_log_sink& access_log, ip_a
             .duration_micros_ = access_log_record_access::duration_since(entry.start_),
             .outbound_io_ = entry.io_metrics_.entries(),
             .send_progress_ = entry.tracker_.snapshot(),
+            .route_pattern_ = fields.substr(entry.method_bytes_ + entry.path_bytes_, entry.route_pattern_bytes_),
+            .attributes_ = std::span<const access_log_attribute>(attr_views.data(), attr_count),
         }));
     }
     reset();
@@ -442,8 +479,12 @@ void http1_deferred_access_log::complete(const access_log_sink& access_log, ip_a
 
 void http1_deferred_access_log::reset() noexcept {
     entries_.clear();
+    attributes_.clear();
     if (entries_.capacity() > retained_deferred_access_entries) {
         std::vector<entry_type>(entries_.get_allocator()).swap(entries_);
+    }
+    if (attributes_.capacity() > retained_deferred_access_entries * 4) {
+        std::vector<deferred_attribute>(attributes_.get_allocator()).swap(attributes_);
     }
     http_clear_string_retaining_small(text_);
 }

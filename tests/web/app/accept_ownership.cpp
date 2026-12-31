@@ -34,7 +34,7 @@ struct worker_state final {
             ++observed_->destroyed_;
         }
     }
-    void check(const ruvia::context& context) const {
+    void check(const ruvia::buffered_context& context) const {
         if (owner_ != std::this_thread::get_id() || !context.worker().is_current()) {
             ++observed_->wrong_owner_;
             throw std::logic_error("connection resumed on another worker");

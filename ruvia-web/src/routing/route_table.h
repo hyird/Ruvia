@@ -910,18 +910,23 @@ struct resolved_route_invocation final {
     }
     buffered_context& route_context() && = delete;
 
+    [[nodiscard]] context& middleware_context() & noexcept RUVIA_LIFETIMEBOUND {
+        return storage_.context_;
+    }
+    context& middleware_context() && = delete;
+
     void complete_response(const resolved_route& resolved, const std::optional<http_request_body_failure>* body_failure, http_response&& route_response, http_response& out) {
-        if (body_failure != nullptr && body_failure->has_value() && storage_.buffered_.exception() == nullptr) {
+        if (body_failure != nullptr && body_failure->has_value() && storage_.context_.exception() == nullptr) {
             throw make_http_protocol_error(**body_failure);
         }
         if (!resolved.route().has_middleware()) {
-            context_access::apply_response_policy(storage_.buffered_, route_response);
+            context_access::apply_response_policy(storage_.context_, route_response);
         }
         out = std::move(route_response);
     }
 
     [[nodiscard]] bool body_failure_handled(const std::optional<http_request_body_failure>* body_failure) const noexcept {
-        return body_failure != nullptr && body_failure->has_value() && storage_.buffered_.exception() != nullptr;
+        return body_failure != nullptr && body_failure->has_value() && storage_.context_.exception() != nullptr;
     }
 };
 

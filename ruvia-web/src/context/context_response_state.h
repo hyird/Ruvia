@@ -88,12 +88,6 @@ public:
     [[nodiscard]] response_header_policy& defaults() noexcept {
         return defaults_;
     }
-    void policy_status(http_status_code status) {
-        policy_status_ = status;
-    }
-    [[nodiscard]] std::optional<http_status_code> policy_status() const noexcept {
-        return policy_status_;
-    }
     void omit_strict_transport_security() noexcept {
         omit_strict_transport_security_ = true;
     }
@@ -104,12 +98,6 @@ public:
         // if the application supplied the field itself.
         if (omit_strict_transport_security_) {
             response.remove_header("Strict-Transport-Security");
-        }
-        if (policy_status_) {
-            if (response.status() == http_status::method_not_allowed && *policy_status_ != http_status::method_not_allowed && !policy_.carries_header("Allow")) {
-                response.remove_header("Allow");
-            }
-            response.status(*policy_status_);
         }
     }
 
@@ -186,7 +174,6 @@ private:
     response_header_policy policy_;
     response_header_policy defaults_;
     std::optional<http_response> final_;
-    std::optional<http_status_code> policy_status_;
     bool defer_buffered_policy_{false};
     bool omit_strict_transport_security_{false};
     context_before_commit_hook* before_commit_head_{nullptr};

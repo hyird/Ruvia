@@ -57,6 +57,31 @@ struct context_access final {
         context_route_match match_;
     };
 
+    [[nodiscard]] static context& middleware(context& value) noexcept {
+        return value;
+    }
+    [[nodiscard]] static const context& middleware(const context& value) noexcept {
+        return value;
+    }
+    [[nodiscard]] static context& middleware(buffered_context& value) noexcept {
+        return exchange_context(value);
+    }
+    [[nodiscard]] static const context& middleware(const buffered_context& value) noexcept {
+        return exchange_context(value);
+    }
+    [[nodiscard]] static context& middleware(stream_context& value) noexcept {
+        return exchange_context(value);
+    }
+    [[nodiscard]] static const context& middleware(const stream_context& value) noexcept {
+        return exchange_context(value);
+    }
+    [[nodiscard]] static context& middleware(upgraded_context& value) noexcept {
+        return exchange_context(value);
+    }
+    [[nodiscard]] static const context& middleware(const upgraded_context& value) noexcept {
+        return exchange_context(value);
+    }
+
     [[nodiscard]] static buffered_context& buffered(context& value) noexcept {
         return value.request_storage_.buffered_;
     }
@@ -71,6 +96,9 @@ struct context_access final {
 
     [[nodiscard]] static ::ruvia::capability_scope& capability_scope(context& context_value) noexcept {
         return context_value.request_storage_.operation_scope_;
+    }
+    [[nodiscard]] static ::ruvia::capability_scope& capability_scope(stream_context& context_value) noexcept {
+        return capability_scope(exchange_context(context_value));
     }
 
     [[nodiscard]] static task<http_response> make_error_response(context& context_value, http_error_view info);
@@ -110,12 +138,19 @@ struct context_access final {
         return editor.target();
     }
 
+    [[nodiscard]] static http_response& editor_target(context_response_overrides& overrides) {
+        return overrides.target();
+    }
+
     [[nodiscard]] static std::optional<http_status_code> editor_effective_status(const context_response_editor& editor) noexcept {
-        const auto& state = editor.owner_->response_state();
-        if (state.policy_status().has_value()) {
-            return state.policy_status();
+        if (const auto* selected = editor.owner_->response_state().final()) {
+            return selected->status();
         }
-        if (const auto* selected = state.final()) {
+        return std::nullopt;
+    }
+
+    [[nodiscard]] static std::optional<http_status_code> editor_effective_status(const context_response_overrides& overrides) noexcept {
+        if (const auto* selected = overrides.owner_->response_state().final()) {
             return selected->status();
         }
         return std::nullopt;
@@ -201,6 +236,10 @@ struct context_access final {
 
     [[nodiscard]] static http_response streaming_head(context& context_value) {
         return context_value.streaming_head();
+    }
+
+    [[nodiscard]] static detail::response_stream_channel& stage_stream_head(stream_context& context_value, const response_options& head) {
+        return exchange_context(context_value).stage_stream_head(head);
     }
 
     // Both terminal sends and staged heads commit while the middleware frame is live.

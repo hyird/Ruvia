@@ -230,7 +230,7 @@ ruvia::task<void> run_stream_tunnel_and_pipe_bounds(asio::io_context& io, const 
                 check_client(co_await src.body().pipe_to(*out));
                 co_await std::move(*out).finish();
             } else if (path == "/op-capsules") {
-                auto ch = (co_await req.accept_tunnel(ruvia::http_status::ok, {.datagrams_ = true}))->capsules();
+                auto ch = (co_await req.accept_tunnel(ruvia::http_status::ok, {.datagrams_ = true})).tunnel().capsules();
                 rejected += throws_invalid_arg([&] {
                     (void)ch.read({.timeout_ = 0ms});
                 });
@@ -247,7 +247,7 @@ ruvia::task<void> run_stream_tunnel_and_pipe_bounds(asio::io_context& io, const 
                 }
                 check_client(co_await ch.finish());
             } else if (head.protocol() == "connect-udp" || path.starts_with("/.well-known/masque/udp/")) {
-                auto ch = (co_await req.accept_tunnel(head.known_method() == ruvia::http_known_method::connect ? ruvia::http_status::ok : ruvia::http_status::switching_protocols))->udp();
+                auto ch = (co_await req.accept_tunnel(head.known_method() == ruvia::http_known_method::connect ? ruvia::http_status::ok : ruvia::http_status::switching_protocols)).tunnel().udp();
                 rejected += throws_invalid_arg([&] {
                     (void)ch.write(std::string_view("x"), {.timeout_ = 0ms});
                 });
@@ -261,25 +261,26 @@ ruvia::task<void> run_stream_tunnel_and_pipe_bounds(asio::io_context& io, const 
                 }
                 check_client(co_await ch.finish());
             } else {
-                auto* tun = co_await req.accept_tunnel();
+                auto accepted_tun = co_await req.accept_tunnel();
+                auto& tun = accepted_tun.tunnel();
                 if (head.target() == "read.test:443") {
                     rejected += throws_invalid_arg([&] {
-                        (void)tun->read({.timeout_ = 0ms});
+                        (void)tun.read({.timeout_ = 0ms});
                     }) + throws_invalid_arg([&] {
-                        (void)tun->write(std::string_view("x"), {.timeout_ = -1ms});
+                        (void)tun.write(std::string_view("x"), {.timeout_ = -1ms});
                     }) + throws_invalid_arg([&] {
-                        (void)tun->finish({.timeout_ = 0ms});
+                        (void)tun.finish({.timeout_ = 0ms});
                     });
-                    auto recv = co_await exercise_read_bounds(*tun, w, phase, read_int);
-                    prestopped += co_await fails_with_errc(tun->write(std::string_view("x"), stopped), std::errc::operation_canceled);
-                    prestopped += co_await fails_with_errc(tun->finish(stopped), std::errc::operation_canceled);
+                    auto recv = co_await exercise_read_bounds(tun, w, phase, read_int);
+                    prestopped += co_await fails_with_errc(tun.write(std::string_view("x"), stopped), std::errc::operation_canceled);
+                    prestopped += co_await fails_with_errc(tun.finish(stopped), std::errc::operation_canceled);
                     phase = 2;
-                    recv += co_await read_all_text(*tun);
-                    check_client(co_await tun->write(std::string_view(recv)));
-                    check_client(co_await tun->finish());
+                    recv += co_await read_all_text(tun);
+                    check_client(co_await tun.write(std::string_view(recv)));
+                    check_client(co_await tun.finish());
                 } else {
-                    write_int += co_await exercise_stalled_write(w, *tun, head.target() == "write-timeout.test:443");
-                    EXPECT_FALSE((co_await tun->write(std::string_view("after"))).has_value());
+                    write_int += co_await exercise_stalled_write(w, tun, head.target() == "write-timeout.test:443");
+                    EXPECT_FALSE((co_await tun.write(std::string_view("after"))).has_value());
                     phase = 3;
                 }
             }
@@ -552,7 +553,8 @@ ruvia::task<void> run_pipe_forwarding_builders_and_sse(asio::io_context& io, con
     ruvia::http_server server(loop, {.request_stream_ = [&](ruvia::request_stream& req) -> ruvia::task<void> {
         if (req.tunnel_requested()) {
             req.response().overrides().header("x-tunnel-policy", "applied");
-            co_await echo_tunnel(*co_await req.accept_tunnel(ruvia::http_status::ok));
+            auto accepted = co_await req.accept_tunnel(ruvia::http_status::ok);
+            co_await echo_tunnel(accepted.tunnel());
             co_return;
         }
         const auto path = req.request().path();
@@ -562,7 +564,7 @@ ruvia::task<void> run_pipe_forwarding_builders_and_sse(asio::io_context& io, con
                 co_await w->write("prefix");
                 (void)co_await w->sleep(3s, stop);
             }
-            req.reset_stream();
+            req.transport().reset_stream();
         } else if (path == "/ping") {
             co_await req.response().stream().finish();
         } else if (path == "/preflight" || path == "/body" || path == "/full") {

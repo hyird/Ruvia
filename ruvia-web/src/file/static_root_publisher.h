@@ -174,6 +174,10 @@ struct document_root_publisher_access final {
     [[nodiscard]] static std::shared_ptr<standalone_document_root_publisher_state> state(const ::ruvia::static_root_publisher& publisher) noexcept {
         return publisher.state_;
     }
+
+    [[nodiscard]] static ::ruvia::static_root_publisher make(std::shared_ptr<standalone_document_root_publisher_state> state) noexcept {
+        return ::ruvia::static_root_publisher(std::move(state));
+    }
 };
 
 }  // namespace ruvia::detail

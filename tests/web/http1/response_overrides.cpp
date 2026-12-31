@@ -122,9 +122,9 @@ public:
             auto err = [&c] {
                 const std::string val = "owned before the error task starts";
                 const std::array extra{ruvia::http_header_view{"X-Error", val}, ruvia::http_header_view{"X-Reason", "conflict"}};
-                return c.response().respond_error({.status_ = ruvia::http_status::conflict}, {.headers_ = extra});
+                return c.response().invoke_error({.status_ = ruvia::http_status::conflict}, {.headers_ = extra});
             }();
-            co_await std::move(err);
+            (void)co_await c.response().send(co_await std::move(err));
             co_return;
         }
         if (auto writer = co_await c.response().stream().commit()) {
@@ -175,7 +175,7 @@ public:
         co_return;
     }
     ruvia::task<void> tunnel(ruvia::upgraded_context&, ruvia::http_tunnel& t) {
-        co_await t.finish();
+        (void)co_await t.finish();
     }
 };
 

@@ -1295,6 +1295,14 @@ const jwt_payload* try_jwt_payload(const context& c) noexcept {
     return c.state().try_get<jwt_payload>();
 }
 
+const jwt_payload* try_jwt_payload(const buffered_context& c) noexcept {
+    return c.state().try_get<jwt_payload>();
+}
+
+const jwt_payload* try_jwt_payload(const stream_context& c) noexcept {
+    return c.state().try_get<jwt_payload>();
+}
+
 const jwt_payload* try_jwt_payload(const upgraded_context& c) noexcept {
     return c.state().try_get<jwt_payload>();
 }

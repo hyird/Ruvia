@@ -146,9 +146,6 @@ http_response& context_response_editor::target() const {
     if (owner_->response_output().committed()) {
         throw std::logic_error("response metadata is already committed");
     }
-    if (target_ == target_type::policy) {
-        return owner_->response_state().policy().edit();
-    }
     auto* response = owner_->response_state().final();
     if (response == nullptr) {
         throw std::logic_error("no selected response to edit");
@@ -158,9 +155,6 @@ http_response& context_response_editor::target() const {
 
 void context_response_editor::status(http_status_code status_code) {
     target().status(status_code);
-    if (target_ == target_type::policy) {
-        owner_->response_state().policy_status(status_code);
-    }
 }
 
 void context_response_editor::remove_header(std::string_view name) {
@@ -168,6 +162,21 @@ void context_response_editor::remove_header(std::string_view name) {
 }
 
 void context_response_editor::header(std::string_view name, std::string_view value, http_response_header_mode mode) {
+    target().header(name, value, mode);
+}
+
+http_response& context_response_overrides::target() const {
+    if (owner_->response_output().committed()) {
+        throw std::logic_error("response metadata is already committed");
+    }
+    return owner_->response_state().policy().edit();
+}
+
+void context_response_overrides::remove_header(std::string_view name) {
+    target().remove_header(name);
+}
+
+void context_response_overrides::header(std::string_view name, std::string_view value, http_response_header_mode mode) {
     target().header(name, value, mode);
 }
 
@@ -322,6 +331,42 @@ task<void> context_response::respond_error(http_status_code status, response_opt
     return respond_error(http_error_view{.status_ = status}, extra);
 }
 
+task<http_response> buffered_context_response::file(file_response_options options, response_options head) const {
+    return owner_->response().file(options, head);
+}
+
+task<http_response> buffered_context_response::static_file(const static_root_snapshot& root, static_file_response_options options, response_options head) const {
+    return owner_->response().static_file(root, options, head);
+}
+
+task<http_response> buffered_context_response::invoke_error(http_error_view info, response_options extra) const {
+    return owner_->response().invoke_error(info, extra);
+}
+
+task<http_response> buffered_context_response::invoke_error(http_status_code status, response_options extra) const {
+    return owner_->response().invoke_error(status, extra);
+}
+
+bool stream_context_response::committed() const noexcept {
+    return owner_->response().committed();
+}
+
+task<http_response> stream_context_response::file(file_response_options options, response_options head) const {
+    return owner_->response().file(options, head);
+}
+
+task<http_response> stream_context_response::static_file(const static_root_snapshot& root, static_file_response_options options, response_options head) const {
+    return owner_->response().static_file(root, options, head);
+}
+
+task<http_response> stream_context_response::invoke_error(http_error_view info, response_options extra) const {
+    return owner_->response().invoke_error(info, extra);
+}
+
+task<http_response> stream_context_response::invoke_error(http_status_code status, response_options extra) const {
+    return owner_->response().invoke_error(status, extra);
+}
+
 response_send_progress stream_context_response::send_progress() const noexcept {
     const auto* channel = owner_->response_output().response_stream();
     return channel ? channel->send_progress() : response_send_progress{};
@@ -333,6 +378,10 @@ task<response_send_result> stream_context_response::send(http_response&& respons
 
 task<response_send_result> stream_context_response::send_file(file_response_options options, response_options head, operation_options operation) const {
     return owner_->stage_stream_head({}).send(detail::context_access::file(*owner_, options, head), std::move(operation));
+}
+
+task<response_send_result> stream_context_response::send_static_file(const static_root_snapshot& root, static_file_response_options options, response_options head, operation_options operation) const {
+    return owner_->stage_stream_head({}).send(detail::context_access::static_file(*owner_, root, options, head), std::move(operation));
 }
 
 response_stream_head stream_context_response::stream(response_options head) const {
@@ -518,6 +567,14 @@ void context_response_editor::priority(http_priority_fields fields_value) {
     write_priority(target(), fields_value);
 }
 
+void context_response_overrides::set_cookie(set_cookie_options options) {
+    write_cookie(target(), options);
+}
+
+void context_response_overrides::priority(http_priority_fields fields_value) {
+    write_priority(target(), fields_value);
+}
+
 http_response response::redirect(redirect_response_options options, response_options extra) {
     const auto location = options.location_.view();
     const auto status_code = options.status_;
@@ -632,6 +689,24 @@ task<void> http_context_transport::inform(const http_interim_response_head& resp
         throw std::logic_error("this dispatch has no transport response output");
     }
     return owner_->runtime_services().io().interim_output()->inform(response_head, std::move(operation), *owner_);
+}
+
+void http_context_transport::reset_stream() const {
+    owner_->runtime_services().reset_request({});
+}
+
+void http_context_transport::reset_stream(http2_error_code error) const {
+    if (owner_->request().protocol_version() != http_protocol_version::http2) {
+        throw std::invalid_argument("HTTP/2 reset code requires HTTP/2");
+    }
+    owner_->runtime_services().reset_request(error);
+}
+
+void http_context_transport::reset_stream(http3_error_code error) const {
+    if (owner_->request().protocol_version() != http_protocol_version::http3) {
+        throw std::invalid_argument("HTTP/3 reset code requires HTTP/3");
+    }
+    owner_->runtime_services().reset_request(error);
 }
 
 }  // namespace ruvia

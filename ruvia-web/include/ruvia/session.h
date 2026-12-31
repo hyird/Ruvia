@@ -22,7 +22,9 @@
 
 namespace ruvia {
 
+class buffered_context;
 class context;
+class stream_context;
 class upgraded_context;
 class request_session;
 
@@ -109,19 +111,35 @@ private:
 
 [[nodiscard]] request_session* try_session(context& c RUVIA_LIFETIMEBOUND) noexcept;
 [[nodiscard]] const request_session* try_session(const context& c RUVIA_LIFETIMEBOUND) noexcept;
+[[nodiscard]] request_session* try_session(buffered_context& c RUVIA_LIFETIMEBOUND) noexcept;
+[[nodiscard]] const request_session* try_session(const buffered_context& c RUVIA_LIFETIMEBOUND) noexcept;
+[[nodiscard]] request_session* try_session(stream_context& c RUVIA_LIFETIMEBOUND) noexcept;
+[[nodiscard]] const request_session* try_session(const stream_context& c RUVIA_LIFETIMEBOUND) noexcept;
 [[nodiscard]] request_session* try_session(upgraded_context& c RUVIA_LIFETIMEBOUND) noexcept;
 [[nodiscard]] const request_session* try_session(const upgraded_context& c RUVIA_LIFETIMEBOUND) noexcept;
 request_session* try_session(context&&) = delete;
 const request_session* try_session(const context&&) = delete;
+request_session* try_session(buffered_context&&) = delete;
+const request_session* try_session(const buffered_context&&) = delete;
+request_session* try_session(stream_context&&) = delete;
+const request_session* try_session(const stream_context&&) = delete;
 request_session* try_session(upgraded_context&&) = delete;
 const request_session* try_session(const upgraded_context&&) = delete;
 
 [[nodiscard]] request_session& session(context& c RUVIA_LIFETIMEBOUND);
 [[nodiscard]] const request_session& session(const context& c RUVIA_LIFETIMEBOUND);
+[[nodiscard]] request_session& session(buffered_context& c RUVIA_LIFETIMEBOUND);
+[[nodiscard]] const request_session& session(const buffered_context& c RUVIA_LIFETIMEBOUND);
+[[nodiscard]] request_session& session(stream_context& c RUVIA_LIFETIMEBOUND);
+[[nodiscard]] const request_session& session(const stream_context& c RUVIA_LIFETIMEBOUND);
 [[nodiscard]] request_session& session(upgraded_context& c RUVIA_LIFETIMEBOUND);
 [[nodiscard]] const request_session& session(const upgraded_context& c RUVIA_LIFETIMEBOUND);
 request_session& session(context&&) = delete;
 const request_session& session(const context&&) = delete;
+request_session& session(buffered_context&&) = delete;
+const request_session& session(const buffered_context&&) = delete;
+request_session& session(stream_context&&) = delete;
+const request_session& session(const stream_context&&) = delete;
 request_session& session(upgraded_context&&) = delete;
 const request_session& session(const upgraded_context&&) = delete;
 

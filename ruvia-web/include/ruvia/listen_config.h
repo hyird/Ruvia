@@ -249,13 +249,13 @@ struct http_server_stats final {
     std::size_t accept_failures_{0};
     // Failures that escaped to the worker's io_context and stopped it.
     std::size_t worker_failures_{0};
-    // Document-root refresh passes whose replacement index could not be built
+    // Static-root refresh passes whose replacement index could not be built
     // or adopted. The application runs one refresher however many workers it
     // has, so each failed pass counts once. The previous complete snapshot
     // remains active; this counter makes filesystem/permission failures
     // observable without taking a worker down, and each failure's cause goes
     // to the rate-limited unhandled-failure report (stderr).
-    std::size_t document_root_refresh_failures_{0};
+    std::size_t static_root_refresh_failures_{0};
 };
 
 }  // namespace ruvia

@@ -472,34 +472,32 @@ TEST(Ruvia, independent_http3_connect_retained_read_views_obey_inbound_budget) {
                     ++ex_;
                 }
             } g{held_views, exited, idx};
-            auto* t = co_await req.accept_tunnel();
-            if (!t) {
-                throw std::runtime_error("tunnel rejected");
-            }
+            auto accepted = co_await req.accept_tunnel();
+            auto& t = accepted.tunnel();
             if (stopping) {
-                if (const auto b = (co_await t->read_text()).value()) {
-                    check_client(co_await t->write(*b));
+                if (const auto b = (co_await t.read_text()).value()) {
+                    check_client(co_await t.write(*b));
                 }
-                check_client(co_await t->finish());
+                check_client(co_await t.finish());
                 co_return;
             }
             co_await read_sig.wait();
             if (stopping) {
-                t->abort();
+                t.abort();
                 co_return;
             }
             try {
-                const auto b = co_await t->read_text();
+                const auto b = co_await t.read_text();
                 if (!b) {
-                    req.reset_stream();
+                    req.transport().reset_stream();
                     co_return;
                 }
                 held_views[idx] = **b;
-                check_client(co_await t->write("held"));
+                check_client(co_await t.write("held"));
                 co_await rel_sig.wait();
-                check_client(co_await t->finish());
+                check_client(co_await t.finish());
             } catch (const std::bad_alloc&) {
-                req.reset_stream();
+                req.transport().reset_stream();
             }
         }},
             {.max_inbound_buffer_bytes_per_worker_ = inbound_limit, .max_inbound_buffer_bytes_per_connection_ = inbound_limit});
@@ -829,11 +827,10 @@ TEST(Ruvia, http3_client_udp_tunnel_shutdown_and_reused_connection_retry) {
             {.request_stream_ = [&](ruvia::request_stream& s) -> ruvia::task<void> {
             const auto path = s.request().path();
             if (s.tunnel_requested()) {
-                if (auto* t = co_await s.accept_tunnel()) {
-                    auto udp = t->udp();
-                    while (const auto pkt = (co_await udp.read()).value()) {
-                        check_client(co_await udp.write(pkt->text()));
-                    }
+                auto accepted = co_await s.accept_tunnel();
+                auto udp = accepted.tunnel().udp();
+                while (const auto pkt = (co_await udp.read()).value()) {
+                    check_client(co_await udp.write(pkt->text()));
                 }
                 co_return;
             }
@@ -843,7 +840,7 @@ TEST(Ruvia, http3_client_udp_tunnel_shutdown_and_reused_connection_retry) {
                 ++retry_attempts == 1 ? s.transport().abort() : s.response().set(ruvia::response::text("retried-ok"));
             } else if (path == "/single-reset") {
                 ++reset_attempts;
-                s.reset_stream();
+                s.transport().reset_stream();
             } else if (path == "/no-retry") {
                 ++post_attempts;
                 s.transport().abort();

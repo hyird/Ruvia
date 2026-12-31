@@ -465,6 +465,20 @@ std::optional<std::string_view> try_csrf_token(const context& c) noexcept {
     return std::nullopt;
 }
 
+std::optional<std::string_view> try_csrf_token(const buffered_context& c) noexcept {
+    if (const auto* binding = c.state().try_get<csrf_token_binding>()) {
+        return binding->token_;
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string_view> try_csrf_token(const stream_context& c) noexcept {
+    if (const auto* binding = c.state().try_get<csrf_token_binding>()) {
+        return binding->token_;
+    }
+    return std::nullopt;
+}
+
 std::optional<std::string_view> try_csrf_token(const upgraded_context& c) noexcept {
     if (const auto* binding = c.state().try_get<csrf_token_binding>()) {
         return binding->token_;

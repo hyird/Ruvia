@@ -159,6 +159,7 @@ void http_response_tail::record_access(const access_log_sink& access_log, http_s
     if (!access_log.callback_) {
         return;
     }
+    const auto attributes = tail_state_.log_attributes_ ? tail_state_.log_attributes_->entries() : std::span<const access_log_attribute>{};
     access_log.invoke(access_log_record_access::make({
         .method_ = request_->method(),
         .known_method_ = request_->known_method(),
@@ -170,6 +171,8 @@ void http_response_tail::record_access(const access_log_sink& access_log, http_s
         .duration_micros_ = access_log_record_access::duration_since(start_),
         .outbound_io_ = io_metrics_.entries(),
         .send_progress_ = send_tracker_.snapshot(),
+        .route_pattern_ = tail_state_.route_pattern_,
+        .attributes_ = attributes,
     }));
 }
 
@@ -177,7 +180,8 @@ void http_response_tail::defer_access(const access_log_sink& access_log, http1_d
     if (!access_log.callback_) {
         return;
     }
-    deferred.defer(head_end, *request_, client_address_, start_, status, io_metrics_, send_tracker_);
+    const auto attributes = tail_state_.log_attributes_ ? tail_state_.log_attributes_->entries() : std::span<const access_log_attribute>{};
+    deferred.defer(head_end, *request_, client_address_, start_, status, io_metrics_, send_tracker_, tail_state_.route_pattern_, attributes);
 }
 
 void http_response_tail::bind_services(context_services& services) & noexcept {
@@ -235,6 +239,7 @@ http_request_admission http_response_tail::admit(const http_request_admission_in
     }
     if (resolved != nullptr) {
         services.bind_route_body_limit(resolved->route().max_request_body_bytes());
+        tail_state_.route_pattern_ = resolved->route().path();
     }
     admission.resolved_ = resolved;
     const auto* endpoint = resolved != nullptr ? &resolved->route().endpoint() : nullptr;

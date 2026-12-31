@@ -142,7 +142,7 @@ public:
         }
         ruvia::stop_source stop;
         ruvia::task_group reads(ctx.worker());
-        reads.spawn([](ruvia::context& c, ruvia::stop_token tok) -> ruvia::task<void> {
+        reads.spawn([](ruvia::buffered_context& c, ruvia::stop_token tok) -> ruvia::task<void> {
             try {
                 (void)co_await c.body().read_bytes({.stop_token_ = std::move(tok)});
                 ADD_FAILURE();

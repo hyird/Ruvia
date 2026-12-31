@@ -43,8 +43,9 @@ namespace {
 }
 
 [[nodiscard]] task<void> invoke_bound_stream_terminal(bool check_before_commit, bool& handler_invoked, route_stream_handler handler, stream_context& terminal_context) {
-    if (check_before_commit && !detail::context_access::try_before_commit_sync(terminal_context)) {
-        co_await detail::context_access::run_before_commit(terminal_context);
+    auto& base_context = detail::context_access::middleware(terminal_context);
+    if (check_before_commit && !detail::context_access::try_before_commit_sync(base_context)) {
+        co_await detail::context_access::run_before_commit(base_context);
     }
     handler_invoked = true;
     co_await handler(terminal_context);
@@ -726,12 +727,12 @@ task<void> detail::route_table::dispatch_buffered_response(const http_request& r
             const auto* static_entry = fallback != nullptr ? fallback : spa_fallback;
             std::optional<detail::context_request_storage> unmatched_scoped;
             if (static_entry != nullptr && (method == http_known_method::get || method == http_known_method::head)) {
-                auto& context_value = unmatched_scoped.emplace(request, services).buffered_;
-                detail::context_access::services(context_value).bind_routes(*this);
-                const auto terminal = [root, static_entry, static_file_mode](context& terminal_context) {
-                    return detail::context_access::static_file_resolved(terminal_context, *root, *static_entry, {}, static_file_mode, http_response{});
+                auto& scoped = unmatched_scoped.emplace(request, services);
+                detail::context_access::services(scoped.context_).bind_routes(*this);
+                const auto terminal = [root, static_entry, static_file_mode](buffered_context& terminal_context) {
+                    return detail::context_access::static_file_resolved(detail::context_access::middleware(terminal_context), *root, *static_entry, {}, static_file_mode, http_response{});
                 };
-                response = co_await run_unmatched_chain(context_value, route_handler(terminal));
+                response = co_await run_unmatched_chain(scoped.buffered_, route_handler(terminal));
                 co_return;
             }
             std::optional<http_response> unmatched_response;
@@ -780,12 +781,12 @@ task<void> detail::route_table::dispatch_buffered_response(const http_request& r
                     response = std::move(*unmatched_response);
                     co_return;
                 }
-                auto& context_value = unmatched_scoped.emplace(request, services).buffered_;
-                detail::context_access::services(context_value).bind_routes(*this);
-                auto terminal = [&unmatched_response](context&) {
+                auto& scoped = unmatched_scoped.emplace(request, services);
+                detail::context_access::services(scoped.context_).bind_routes(*this);
+                auto terminal = [&unmatched_response](buffered_context&) {
                     return return_moved_response(std::move(*unmatched_response));
                 };
-                response = co_await run_unmatched_chain(context_value, route_handler(terminal));
+                response = co_await run_unmatched_chain(scoped.buffered_, route_handler(terminal));
                 co_return;
             }
 
@@ -817,7 +818,7 @@ task<bool> detail::route_table::dispatch_resolved_route(const http_request& requ
             route_exception = std::current_exception();
         }
         if (route_exception != nullptr) {
-            response = co_await finalize_failure(invocation.route_context(), route_exception);
+            response = co_await finalize_failure(invocation.middleware_context(), route_exception);
         }
         body_failure_handled = invocation.body_failure_handled(body_failure);
     } catch (...) {
@@ -833,20 +834,21 @@ task<bool> detail::route_table::dispatch_resolved_route(const http_request& requ
 }
 
 task<http_response> detail::route_table::dispatch_bound_buffered(const resolved_route& resolved, buffered_context& context_value, const std::optional<http_request_body_failure>* body_failure) const {
+    auto& base_context = detail::context_access::middleware(context_value);
     std::exception_ptr exception;
     try {
         auto response = co_await invoke_route(resolved, context_value);
-        if (body_failure != nullptr && body_failure->has_value() && context_value.exception() == nullptr) {
+        if (body_failure != nullptr && body_failure->has_value() && base_context.exception() == nullptr) {
             throw make_http_protocol_error(**body_failure);
         }
         if (!resolved.route().has_middleware()) {
-            detail::context_access::apply_response_policy(context_value, response);
+            detail::context_access::apply_response_policy(base_context, response);
         }
         co_return response;
     } catch (...) {
         exception = std::current_exception();
     }
-    co_return co_await finalize_failure(context_value, exception);
+    co_return co_await finalize_failure(base_context, exception);
 }
 
 task<detail::error_handler_outcome> detail::route_table::respond_error_outcome(const http_request& request, http_error_view error, const context_services& services) const {
@@ -860,11 +862,11 @@ task<detail::error_handler_outcome> detail::route_table::respond_error_outcome(c
     }
 
     detail::context_request_storage scoped(request, services);
-    auto& context_value = scoped.buffered_;
-    detail::context_access::services(context_value).bind_routes(*this);
+    auto& base_context = scoped.context_;
+    detail::context_access::services(base_context).bind_routes(*this);
     bool handler_failed = false;
-    auto terminal = [error, error_handler, &handler_failed](context& terminal_context) -> task<http_response> {
-        auto outcome = co_await invoke_error_handler_outcome(terminal_context, error, error_handler);
+    auto terminal = [error, error_handler, &handler_failed](buffered_context& terminal_context) -> task<http_response> {
+        auto outcome = co_await invoke_error_handler_outcome(detail::context_access::middleware(terminal_context), error, error_handler);
         handler_failed = outcome.handler_failed_;
         co_return std::move(outcome.response_);
     };
@@ -874,12 +876,12 @@ task<detail::error_handler_outcome> detail::route_table::respond_error_outcome(c
     // is answered the way dispatch answers it, without re-entering the chain.
     std::exception_ptr exception;
     try {
-        auto response = co_await run_unmatched_chain(context_value, route_handler(terminal));
+        auto response = co_await run_unmatched_chain(scoped.buffered_, route_handler(terminal));
         co_return detail::error_handler_outcome{.response_ = std::move(response), .handler_failed_ = handler_failed};
     } catch (...) {
         exception = std::current_exception();
     }
-    co_return detail::error_handler_outcome{.response_ = co_await finalize_failure(context_value, exception), .handler_failed_ = true};
+    co_return detail::error_handler_outcome{.response_ = co_await finalize_failure(base_context, exception), .handler_failed_ = true};
 }
 
 task<http_response> detail::route_table::respond_error(const http_request& request, http_error_view error, const context_services& services) const {
@@ -905,10 +907,10 @@ task<http_response> detail::route_table::respond_exception(const http_request& r
     }
 
     detail::context_request_storage scoped(request, services);
-    auto& context_value = scoped.buffered_;
-    detail::context_access::services(context_value).bind_routes(*this);
-    auto response = co_await respond_exception(context_value, exception, error_handler);
-    detail::context_access::apply_response_policy(context_value, response);
+    auto& base_context = scoped.context_;
+    detail::context_access::services(base_context).bind_routes(*this);
+    auto response = co_await respond_exception(base_context, exception, error_handler);
+    detail::context_access::apply_response_policy(base_context, response);
     co_return response;
 }
 
@@ -919,20 +921,20 @@ task<http_response> detail::route_table::respond_not_found(const http_request& r
     }
 
     detail::context_request_storage scoped(request, services);
-    auto& context_value = scoped.buffered_;
-    detail::context_access::services(context_value).bind_routes(*this);
+    auto& base_context = scoped.context_;
+    detail::context_access::services(base_context).bind_routes(*this);
     // The handler's own failure keeps going through respond_exception, exactly as
     // before; wrapping it in the chain must not change which layer answers it.
-    auto terminal = [this, not_found_handler](context& terminal_context) {
-        return invoke_not_found_terminal(*this, not_found_handler, terminal_context);
+    auto terminal = [this, not_found_handler](buffered_context& terminal_context) {
+        return invoke_not_found_terminal(*this, not_found_handler, detail::context_access::middleware(terminal_context));
     };
     std::exception_ptr exception;
     try {
-        co_return co_await run_unmatched_chain(context_value, route_handler(terminal));
+        co_return co_await run_unmatched_chain(scoped.buffered_, route_handler(terminal));
     } catch (...) {
         exception = std::current_exception();
     }
-    co_return co_await finalize_failure(context_value, exception);
+    co_return co_await finalize_failure(base_context, exception);
 }
 
 task<http_response> detail::route_table::respond_exception(context& context_value, std::exception_ptr exception) const {
@@ -999,8 +1001,9 @@ private:
 task<std::optional<http_response>> detail::route_table::dispatch_stream_route(const http_request& request, const resolved_route& resolved, route_stream_handler handler, const context_services& services, detail::response_stream_channel* response_stream) const {
     const auto& route = resolved.route();
     detail::context_request_storage scoped(request, services, resolved.context_match());
+    auto& base_context = scoped.context_;
     auto& context_value = scoped.stream_;
-    auto& context_services_value = detail::context_access::services(context_value);
+    auto& context_services_value = detail::context_access::services(base_context);
     context_services_value.bind_routes(*this);
     context_services_value.bind_route_body_limit(route.max_request_body_bytes());
     if (response_stream != nullptr) {
@@ -1009,14 +1012,15 @@ task<std::optional<http_response>> detail::route_table::dispatch_stream_route(co
     auto* const bound_writer = context_services_value.response_output().response_stream();
     response_stream_context_binding stream_context_binding(bound_writer);
     if (bound_writer != nullptr) {
-        detail::streaming_access::bind_context(*bound_writer, context_value, context_value.stop_token());
+        detail::streaming_access::bind_context(*bound_writer, base_context, base_context.stop_token());
     }
     co_return co_await dispatch_bound_stream(resolved, context_value, handler);
 }
 
 task<std::optional<http_response>> detail::route_table::dispatch_bound_stream(const resolved_route& resolved, stream_context& context_value, route_stream_handler handler) const {
     const auto& route = resolved.route();
-    auto& context_services_value = detail::context_access::services(context_value);
+    auto& base_context = detail::context_access::middleware(context_value);
+    auto& context_services_value = detail::context_access::services(base_context);
     auto* const bound_writer = context_services_value.response_output().response_stream();
 
     // Records that next() reached the handler even when it emitted no bytes.
@@ -1037,12 +1041,12 @@ task<std::optional<http_response>> detail::route_table::dispatch_bound_stream(co
             };
             auto chain = route_chain(route);
             chain.terminal_ = route_stream_handler(terminal);
-            co_await run_chain(chain, context_value);
-            if (!detail::context_access::has_response(context_value)) {
-                if (auto context_exception = context_value.exception()) {
+            co_await run_chain(chain, base_context);
+            if (!detail::context_access::has_response(base_context)) {
+                if (auto context_exception = base_context.exception()) {
                     std::rethrow_exception(context_exception);
                 }
-                if (!handler_invoked && !detail::context_access::output_committed(context_value)) {
+                if (!handler_invoked && !detail::context_access::output_committed(base_context)) {
                     throw std::logic_error(
                         "context is not finalized; stream middleware must select a response, "
                         "commit the stream, or await next()");
@@ -1059,7 +1063,7 @@ task<std::optional<http_response>> detail::route_table::dispatch_bound_stream(co
         if (exception != nullptr) {
             std::rethrow_exception(exception);
         }
-        if (auto context_exception = context_value.exception()) {
+        if (auto context_exception = base_context.exception()) {
             std::rethrow_exception(context_exception);
         }
         co_return std::nullopt;
@@ -1069,13 +1073,13 @@ task<std::optional<http_response>> detail::route_table::dispatch_bound_stream(co
         // The middleware chain records downstream failures in context.exception().
         // Middleware can replace an uncommitted response, but a clean terminator
         // after a committed failure would frame a truncated body as complete.
-        const bool output_committed = detail::context_access::output_committed(context_value);
+        const bool output_committed = detail::context_access::output_committed(base_context);
         if (output_committed) {
-            if (auto context_exception = context_value.exception()) {
+            if (auto context_exception = base_context.exception()) {
                 std::rethrow_exception(context_exception);
             }
-        } else if (detail::context_access::has_response(context_value)) {
-            co_return detail::context_access::take_response(context_value);
+        } else if (detail::context_access::has_response(base_context)) {
+            co_return detail::context_access::take_response(base_context);
         }
         if (!handler_invoked && !output_committed) {
             throw std::logic_error("stream route completed without a response or handled output");
@@ -1095,10 +1099,10 @@ task<std::optional<http_response>> detail::route_table::dispatch_bound_stream(co
         }
     }
 
-    if (detail::context_access::output_committed(context_value)) {
+    if (detail::context_access::output_committed(base_context)) {
         std::rethrow_exception(exception);
     }
-    co_return co_await finalize_failure(context_value, exception);
+    co_return co_await finalize_failure(base_context, exception);
 }
 
 }  // namespace ruvia

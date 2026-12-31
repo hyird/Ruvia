@@ -72,7 +72,6 @@ public:
     }
 
     router& set_static_root(static_root_publisher publisher) & RUVIA_LIFETIMEBOUND;
-    router& set_static_root(static_root_publisher_config config) & RUVIA_LIFETIMEBOUND;
     router& clear_static_root() & RUVIA_LIFETIMEBOUND;
 
     // Compiles the shared route/method/parameter/middleware engine and creates

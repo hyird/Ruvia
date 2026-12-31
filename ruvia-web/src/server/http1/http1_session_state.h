@@ -278,7 +278,7 @@ public:
 
     // Keeps the record of a response whose head completes at output offset
     // `head_end`. Duration is measured when the record is reported.
-    void defer(std::size_t head_end, const http_request& request, ip_address client_address, std::chrono::steady_clock::time_point start, http_status_code status, const request_io_metrics& io_metrics, const response_send_tracker& tracker);
+    void defer(std::size_t head_end, const http_request& request, ip_address client_address, std::chrono::steady_clock::time_point start, http_status_code status, const request_io_metrics& io_metrics, const response_send_tracker& tracker, std::string_view route_pattern = {}, std::span<const access_log_attribute> attributes = {});
     // Reports every kept response whose head lies within the first `written`
     // output bytes (in output order), then forgets all of them.
     void complete(const access_log_sink& access_log, ip_address remote_address, std::size_t written) noexcept;
@@ -286,11 +286,21 @@ public:
     void reset() noexcept;
 
 private:
+    struct deferred_attribute final {
+        std::size_t key_offset_;
+        std::size_t key_bytes_;
+        std::size_t value_offset_;
+        std::size_t value_bytes_;
+    };
+
     struct entry_type final {
         std::size_t head_end_;
         std::size_t text_begin_;
         std::size_t method_bytes_;
         std::size_t path_bytes_;
+        std::size_t route_pattern_bytes_;
+        std::size_t attr_begin_;
+        std::size_t attr_count_;
         ip_address client_address_;
         std::chrono::steady_clock::time_point start_;
         request_io_metrics io_metrics_{};
@@ -301,6 +311,7 @@ private:
     };
 
     std::vector<entry_type> entries_;
+    std::vector<deferred_attribute> attributes_;
     std::string text_;
 };
 

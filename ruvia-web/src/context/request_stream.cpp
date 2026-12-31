@@ -10,6 +10,8 @@
 #include "ruvia/context.h"
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http_error.h"
+#include "ruvia/http_field_syntax.h"
+#include "ruvia/http_protocol.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_tunnel.h"
@@ -59,8 +61,9 @@ void complete_request_stream(context& context_value, std::exception_ptr failure)
 struct request_stream_access final {
     static task<void> run(stream_context& context_value, const request_stream_tunnel_accept* accept_tunnel = nullptr, const request_stream_websocket_accept* accept_websocket = nullptr) {
         std::exception_ptr failure;
+        auto& base_context = context_access::middleware(context_value);
         {
-            auto& services = context_access::services(context_value);
+            auto& services = context_access::services(base_context);
             request_stream stream(context_value, *services.response_output().response_stream(), accept_tunnel, accept_websocket);
             const auto callback = services.request_stream();
             try {
@@ -70,7 +73,7 @@ struct request_stream_access final {
             }
             co_await stream.operation_scope_.close_and_join();
         }
-        complete_request_stream(context_value, std::move(failure));
+        complete_request_stream(base_context, std::move(failure));
     }
 };
 
@@ -118,10 +121,6 @@ task<void> serve_request_stream_tunnel(stream_context& context_value, const requ
 
 namespace ruvia {
 
-const http_request& request_stream::request() const& noexcept {
-    return detail::context_access::request(context_);
-}
-
 const worker_ref& request_stream::worker() const& noexcept {
     return context_.worker();
 }
@@ -134,51 +133,6 @@ const worker_ref& request_stream::worker() const& noexcept {
     return context_.worker_stop_token();
 }
 
-void request_stream::reset_stream() & {
-    detail::context_access::services(context_).reset_request({});
-}
-
-void request_stream::reset_stream(http2_error_code error) & {
-    if (request().protocol_version() != http_protocol_version::http2) {
-        throw std::invalid_argument("HTTP/2 reset code requires HTTP/2");
-    }
-    detail::context_access::services(context_).reset_request(error);
-}
-
-void request_stream::reset_stream(http3_error_code error) & {
-    if (request().protocol_version() != http_protocol_version::http3) {
-        throw std::invalid_argument("HTTP/3 reset code requires HTTP/3");
-    }
-    detail::context_access::services(context_).reset_request(error);
-}
-
-body_reader& request_stream_body::stream() const {
-    if (owner_->accept_tunnel_ != nullptr) {
-        throw std::logic_error("a tunnel request carries no content: its bytes belong to accept_tunnel()");
-    }
-    return owner_->context_.body().stream();
-}
-
-request_body_state request_stream_body::state() const noexcept {
-    return detail::context_access::services(owner_->context_).io().body_state();
-}
-
-multipart_reader request_stream_body::multipart_stream() const {
-    return detail::make_request_multipart_reader(detail::context_access::request(owner_->context_), stream());
-}
-
-const http_header_block& request_stream_body::trailers() const noexcept {
-    return owner_->context_.body().trailers();
-}
-
-std::optional<std::string_view> request_stream_body::trailer(std::string_view name) const noexcept {
-    return owner_->context_.body().trailer(name);
-}
-
-http_unique_field_lookup request_stream_body::unique_trailer(std::string_view name) const noexcept {
-    return owner_->context_.body().unique_trailer(name);
-}
-
 void request_stream_response::set(http_response&& response_value) const {
     owner_->require_unselected_response();
     if (owner_->tunnel_requested() && owner_->request().known_method() == http_known_method::connect && response_value.status().is_successful()) {
@@ -187,10 +141,10 @@ void request_stream_response::set(http_response&& response_value) const {
     if (response_value.status() == http_status::switching_protocols) {
         throw std::logic_error("a 101 response requires accept_tunnel() or accept_websocket()");
     }
-    owner_->context_.response().set(std::move(response_value));
+    owner_->exchange_context().response().set(std::move(response_value));
 }
 
-context_response_editor request_stream_response::overrides() const noexcept {
+context_response_overrides request_stream_response::overrides() const noexcept {
     return owner_->context_.response().overrides();
 }
 
@@ -199,28 +153,11 @@ bool request_stream_response::committed() const noexcept {
 }
 
 task<http_response> request_stream_response::file(file_response_options options, response_options head) const {
-    return owner_->operation_scope_.attach(detail::context_access::file(owner_->context_, options, head));
+    return owner_->operation_scope_.attach(detail::context_access::file(owner_->exchange_context(), options, head));
 }
 
 task<http_response> request_stream_response::static_file(const static_root_snapshot& root, static_file_response_options options, response_options head) const {
-    return owner_->operation_scope_.attach(detail::context_access::static_file(owner_->context_, root, options, head));
-}
-
-task<http_response> request_stream_response::invoke_error(http_status_code status, response_options extra) const {
-    return invoke_error(http_error_view{.status_ = status}, extra);
-}
-
-task<http_response> request_stream_response::invoke_error(http_error_view info, response_options extra) const {
-    return owner_->operation_scope_.attach(owner_->context_.response().invoke_error(info, extra));
-}
-
-task<void> request_stream_response::respond_error(http_status_code status, response_options extra) const {
-    return respond_error(http_error_view{.status_ = status}, extra);
-}
-
-task<void> request_stream_response::respond_error(http_error_view info, response_options extra) const {
-    owner_->require_unselected_response();
-    return owner_->operation_scope_.attach(owner_->context_.response().respond_error(info, extra));
+    return owner_->operation_scope_.attach(detail::context_access::static_file(owner_->exchange_context(), root, options, head));
 }
 
 task<response_send_result> request_stream_response::send(http_response&& response_value, operation_options operation) const {
@@ -231,6 +168,11 @@ task<response_send_result> request_stream_response::send(http_response&& respons
 task<response_send_result> request_stream_response::send_file(file_response_options options, response_options head, operation_options operation) const {
     owner_->require_unselected_response();
     return owner_->context_.response().send_file(options, head, std::move(operation));
+}
+
+task<response_send_result> request_stream_response::send_static_file(const static_root_snapshot& root, static_file_response_options options, response_options head, operation_options operation) const {
+    owner_->require_unselected_response();
+    return owner_->context_.response().send_static_file(root, options, head, std::move(operation));
 }
 
 response_send_progress request_stream_response::send_progress() const noexcept {
@@ -253,11 +195,41 @@ bool request_stream::tunnel_requested() const noexcept {
     return accept_tunnel_ != nullptr;
 }
 
-task<http_tunnel*> request_stream::accept_tunnel(http_status_code status, http_tunnel_route_config config) & {
+bool request_stream::websocket_requested() const noexcept {
+    if (accept_websocket_ == nullptr) {
+        return false;
+    }
+    const auto& raw = detail::context_access::request(exchange_context());
+    const auto version = raw.protocol_version();
+    if (version == http_protocol_version::http2 || version == http_protocol_version::http3) {
+        return raw.known_method() == http_known_method::connect && http_canonical_extended_connect_protocol(raw.protocol()) == "websocket";
+    }
+    if (raw.known_method() != http_known_method::get || !http1_request_offers_upgrade(raw)) {
+        return false;
+    }
+    bool offered_websocket = false;
+    for (const auto& field : raw.headers()) {
+        if (!http_ascii_equals_ignore_case(field.name(), "Upgrade")) {
+            continue;
+        }
+        http_upgrade_protocols parsed;
+        if (parsed.parse_field(field.value(), http_field_list_role::recipient, [&offered_websocket](const http_upgrade_protocol& protocol) noexcept {
+            if (protocol.version_.empty() && http_ascii_equals_ignore_case(protocol.name_, "websocket")) {
+                offered_websocket = true;
+            }
+            return true;
+        }) != http_field_list_parse_status::ok) {
+            return false;
+        }
+    }
+    return offered_websocket;
+}
+
+task<http_tunnel_accept_result> request_stream::accept_tunnel(http_status_code status, http_tunnel_route_config config) & {
     return operation_scope_.attach(accept_tunnel_impl(status, config));
 }
 
-task<http_tunnel*> request_stream::accept_tunnel_impl(http_status_code status, http_tunnel_route_config config) {
+task<http_tunnel_accept_result> request_stream::accept_tunnel_impl(http_status_code status, http_tunnel_route_config config) {
     auto lease = ruvia::acquire_lane(detail::streaming_access::output_lane(response_), "response stream output operation is already in progress");
     if (accept_tunnel_ == nullptr) {
         throw std::logic_error("accept_tunnel() requires a CONNECT or HTTP/1.1 Upgrade request");
@@ -267,7 +239,7 @@ task<http_tunnel*> request_stream::accept_tunnel_impl(http_status_code status, h
         if (!status.is_successful()) {
             throw std::invalid_argument("a CONNECT tunnel is accepted with a 2xx status");
         }
-        detail::context_access::stream_head(context_).status(status);
+        detail::context_access::stream_head(exchange_context()).status(status);
     } else if (status != http_status::switching_protocols) {
         throw std::invalid_argument("an HTTP/1.1 Upgrade is accepted with 101 (Switching Protocols)");
     }
@@ -295,7 +267,8 @@ lane_lease request_stream::claim_websocket_accept() {
 }
 
 void request_stream::require_unselected_response() const {
-    if (detail::context_access::services(context_).io().request_reset() || detail::context_access::services(context_).connection_aborted() || response_.committed() || detail::context_access::output_committed(context_) || detail::context_access::has_response(context_)) {
+    auto& base = exchange_context();
+    if (detail::context_access::services(base).io().request_reset() || detail::context_access::services(base).connection_aborted() || response_.committed() || detail::context_access::output_committed(base) || detail::context_access::has_response(base)) {
         throw std::logic_error("the request's response is already selected or committed");
     }
 }

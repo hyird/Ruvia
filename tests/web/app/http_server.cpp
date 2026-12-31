@@ -961,7 +961,7 @@ TEST(Ruvia, independent_request_stream_response_forms_exclusivity_cold_retiremen
     write_file(path, "cold");
     ruvia::static_root_snapshot root(dir.path(), {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}});
     std::array<std::optional<ruvia::task<ruvia::http_response>>, 2> files;
-    std::optional<ruvia::task<ruvia::http_tunnel*>> tunnel;
+    std::optional<ruvia::task<ruvia::http_tunnel_accept_result>> tunnel;
     std::optional<ruvia::task<ruvia::websocket_accept_result>> ws;
     std::optional<ruvia::response_stream_head> expired_head;
     std::optional<ruvia::response_stream_writer> expired_writer;
@@ -1034,7 +1034,7 @@ TEST(Ruvia, independent_request_stream_response_forms_exclusivity_cold_retiremen
         } else {
             EXPECT_THROW(s.response().set(ruvia::http_response{}), std::logic_error);
             EXPECT_TRUE(co_await throws_as<std::logic_error>([&] {
-                return s.response().respond_error(ruvia::http_status::bad_request);
+                return s.response().send(ruvia::response::error(ruvia::http_status::bad_request));
             }));
             refused = true;
         }

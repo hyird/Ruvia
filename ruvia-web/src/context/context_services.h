@@ -7,8 +7,10 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "context/context_connection.h"
 #include "context/context_response_output.h"
@@ -107,6 +109,58 @@ private:
     worker_timer_registration timer_;
 };
 
+// Bounded, lazily-allocated table of request-scoped access-log attributes.
+class request_log_attributes final {
+public:
+    static constexpr std::size_t max_attributes = 16;
+    static constexpr std::size_t max_total_bytes = 4096;
+
+    void set(std::string_view key, std::string_view value) {
+        if (key.empty()) {
+            return;
+        }
+        for (std::size_t i = 0; i < owned_.size(); ++i) {
+            if (owned_[i].first == key) {
+                const auto old_len = owned_[i].second.size();
+                const auto base_bytes = total_bytes_ - old_len;
+                if (value.size() > max_total_bytes || base_bytes > max_total_bytes - value.size()) {
+                    return;
+                }
+                owned_[i].second.assign(value);
+                total_bytes_ = base_bytes + value.size();
+                rebuild_views();
+                return;
+            }
+        }
+        if (owned_.size() >= max_attributes) {
+            return;
+        }
+        if (key.size() > max_total_bytes || value.size() > max_total_bytes - key.size() || total_bytes_ > max_total_bytes - (key.size() + value.size())) {
+            return;
+        }
+        owned_.emplace_back(std::string(key), std::string(value));
+        total_bytes_ += key.size() + value.size();
+        rebuild_views();
+    }
+
+    [[nodiscard]] std::span<const access_log_attribute> entries() const noexcept {
+        return views_;
+    }
+
+private:
+    void rebuild_views() {
+        views_.clear();
+        views_.reserve(owned_.size());
+        for (const auto& [key, value] : owned_) {
+            views_.push_back(access_log_attribute{.key_ = key, .value_ = value});
+        }
+    }
+
+    std::vector<std::pair<std::string, std::string>> owned_{};
+    std::vector<access_log_attribute> views_{};
+    std::size_t total_bytes_{0};
+};
+
 struct context_request_tail_state final {
     context_request_lineage lineage_{};
     operation_deadline handler_deadline_{};
@@ -114,6 +168,8 @@ struct context_request_tail_state final {
     dispatched_router_scope* router_scope_{};
     context_cors_policy* cors_{};
     std::optional<http_response_coding_selection> response_coding_{};
+    std::string_view route_pattern_{};
+    std::unique_ptr<request_log_attributes> log_attributes_{};
 };
 
 // The listener's route selection can be shadowed for one router dispatch.
@@ -234,6 +290,33 @@ public:
 
     [[nodiscard]] request_io_metrics* io_metrics() const noexcept {
         return tail_ != nullptr ? tail_->lineage_.io_metrics_ : nullptr;
+    }
+
+    void set_route_pattern(std::string_view pattern) const noexcept {
+        if (tail_ != nullptr) {
+            tail_->route_pattern_ = pattern;
+        }
+    }
+
+    [[nodiscard]] std::string_view route_pattern() const noexcept {
+        return tail_ != nullptr ? tail_->route_pattern_ : std::string_view{};
+    }
+
+    void set_log_attribute(std::string_view key, std::string_view value) const {
+        if (tail_ == nullptr || key.empty()) {
+            return;
+        }
+        if (!tail_->log_attributes_) {
+            tail_->log_attributes_ = std::make_unique<request_log_attributes>();
+        }
+        tail_->log_attributes_->set(key, value);
+    }
+
+    [[nodiscard]] std::span<const access_log_attribute> log_attributes() const noexcept {
+        if (tail_ == nullptr || !tail_->log_attributes_) {
+            return {};
+        }
+        return tail_->log_attributes_->entries();
     }
 
     [[nodiscard]] context_cors_policy& cors() const noexcept {

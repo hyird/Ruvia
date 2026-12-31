@@ -50,9 +50,9 @@ namespace {
 }
 
 [[nodiscard]] static_root_precompression_options make_precompression_options(const static_root_publisher_config& options) {
-    ensure_positive_size(options.precompress_min_bytes_, "document root precompression minimum size must be greater than zero");
+    ensure_positive_size(options.precompress_min_bytes_, "static root precompression minimum size must be greater than zero");
     if (options.precompress_max_bytes_ < options.precompress_min_bytes_) {
-        throw std::invalid_argument("document root precompression maximum size must not be smaller than the minimum size");
+        throw std::invalid_argument("static root precompression maximum size must not be smaller than the minimum size");
     }
     return static_root_precompression_options{
         .gzip_ = options.precompress_gzip_,
@@ -72,9 +72,9 @@ document_root_config_storage::document_root_config_storage(static_root_publisher
     precompression_(make_precompression_options(config)),
     resident_(make_static_root_resident_options(config.static_options_)) {
     if (root_.empty()) {
-        throw std::invalid_argument("document root must not be empty");
+        throw std::invalid_argument("static root must not be empty");
     }
-    ensure_positive_optional_duration(refresh_interval_, "document root refresh interval must be greater than zero");
+    ensure_positive_optional_duration(refresh_interval_, "static root refresh interval must be greater than zero");
 }
 
 static_root_publisher::static_root_publisher(const std::filesystem::path& root, const static_root_config_storage& config, std::optional<timeout_duration> interval, static_root_precompression_options precompression, static_root_resident_options resident, std::size_t worker_count) :
@@ -412,14 +412,38 @@ namespace {
 void require_publisher_worker(detail::standalone_document_root_publisher_state* state, const worker_ref& worker) {
     (void)require_publisher_state(state);
     if (!worker.valid()) {
-        throw std::invalid_argument("document root refresh requires a valid worker");
+        throw std::invalid_argument("static root refresh requires a valid worker");
     }
+}
+
+[[nodiscard]] task<static_root_publisher> open_publisher_offloaded(task<blocking_result<std::shared_ptr<detail::standalone_document_root_publisher_state>>> opening) {
+    auto result = co_await std::move(opening);
+    co_return detail::document_root_publisher_access::make(std::move(result).take_value());
 }
 
 }  // namespace
 
+static_root_publisher::static_root_publisher(std::shared_ptr<detail::standalone_document_root_publisher_state> state) noexcept :
+    state_(std::move(state)) {}
+
 static_root_publisher::static_root_publisher(static_root_publisher_config config) :
-    state_(std::make_shared<detail::standalone_document_root_publisher_state>(detail::document_root_config_storage(std::move(config)))) {}
+    state_([&] {
+        if (worker_ref::current().valid()) {
+            throw std::logic_error("synchronous static_root_publisher construction must not run on an active worker; use static_root_publisher::open_async()");
+        }
+        return std::make_shared<detail::standalone_document_root_publisher_state>(detail::document_root_config_storage(std::move(config)));
+    }()) {}
+
+task<static_root_publisher> static_root_publisher::open_async(const worker_ref& worker, static_root_publisher_config config, operation_options options) {
+    if (!worker.valid()) {
+        throw std::invalid_argument("static_root_publisher::open_async requires a valid worker");
+    }
+    // Validate and own all borrowed options before returning the cold task.
+    detail::document_root_config_storage stored(std::move(config));
+    return open_publisher_offloaded(ruvia::run_blocking(worker, [cfg = std::move(stored)]() mutable {
+        return std::make_shared<detail::standalone_document_root_publisher_state>(std::move(cfg));
+    }, std::move(options)));
+}
 
 static_root_publisher::~static_root_publisher() = default;
 
@@ -444,7 +468,11 @@ std::shared_ptr<const static_root_snapshot> static_root_publisher::snapshot() co
 }
 
 bool static_root_publisher::refresh_now() {
-    return require_publisher_state(state_.get()).refresh_sync();
+    auto& state = require_publisher_state(state_.get());
+    if (worker_ref::current().valid()) {
+        throw std::logic_error("synchronous static_root_publisher::refresh_now() must not run on an active worker; use refresh_now(worker, stop)");
+    }
+    return state.refresh_sync();
 }
 
 task<bool> static_root_publisher::refresh_now(const worker_ref& worker, const stop_token& stop) {

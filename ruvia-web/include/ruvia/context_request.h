@@ -23,6 +23,7 @@
 namespace ruvia {
 
 class context;
+class http_request;
 
 template <typename t_type>
 concept request_integer = std::integral<t_type> && !std::same_as<std::remove_cv_t<t_type>, bool> && !std::same_as<std::remove_cv_t<t_type>, char> && !std::same_as<std::remove_cv_t<t_type>, wchar_t> && !std::same_as<std::remove_cv_t<t_type>, char8_t> && !std::same_as<std::remove_cv_t<t_type>, char16_t> && !std::same_as<std::remove_cv_t<t_type>, char32_t>;
@@ -138,9 +139,12 @@ struct signed_cookie_lookup_options final {
 
 // Pure read-only request metadata and header/query/cookie/param lookup view.
 // Returned field views belong to context, not this by-value facade. Request
-// body consumption lives on mutable context& (read_body_*, read_json, etc.).
+// body consumption lives on context::body(), and typed model readers
+// (`read_json`, `read_form`, `read_query`, ...) live in `ruvia/model_binding.h`.
 class context_request final {
 public:
+    // The underlying parsed HTTP request head owned by this exchange.
+    [[nodiscard]] const http_request& raw() const noexcept;
     [[nodiscard]] std::string_view method() const noexcept;
     [[nodiscard]] http_known_method known_method() const noexcept;
     [[nodiscard]] std::string_view path() const noexcept;
@@ -153,6 +157,8 @@ public:
     [[nodiscard]] std::string_view target() const noexcept;
     // Borrowed query without the leading '?', before form decoding.
     [[nodiscard]] std::string_view raw_query() const noexcept;
+    // Extended CONNECT `:protocol` pseudo-header (RFC 8441/9220); empty otherwise.
+    [[nodiscard]] std::string_view protocol() const noexcept;
     [[nodiscard]] http_protocol_version protocol_version() const noexcept;
     [[nodiscard]] http_request_target_form target_form() const noexcept;
     [[nodiscard]] std::string_view route_path() const noexcept;
@@ -206,6 +212,7 @@ public:
 
 private:
     friend class context;
+    class http_request;
     explicit constexpr context_request(detail::context_request_storage& storage RUVIA_LIFETIMEBOUND) noexcept :
         storage_(&storage) {}
 

@@ -223,7 +223,7 @@ public:
         auto head = c.response().stream_text();
         auto duplicate = c.response().stream().commit();
         auto stale_end = c.response().stream().finish();
-        auto policy = c.response().overrides(), selected = c.response().edit();
+        auto policy = c.response().overrides();
         auto commit = std::move(head).commit();
         EXPECT_THROW((void)std::move(head).finish(), std::logic_error);
         auto writer = co_await std::move(commit);
@@ -232,11 +232,9 @@ public:
         }
         obs.repeated_commit_rejected_ = co_await co_throws<std::logic_error>(std::move(duplicate));
         EXPECT_TRUE(co_await co_throws<std::logic_error>(std::move(stale_end)));
-        for (auto ed : {policy, selected}) {
-            obs.committed_metadata_rejected_ += throws_ex<std::logic_error>([&] {
-                ed.header("X-Too-Late", "forbidden");
-            });
-        }
+        obs.committed_metadata_rejected_ += throws_ex<std::logic_error>([&] {
+            policy.header("X-Too-Late", "forbidden");
+        });
         std::string payload = "first" + std::string(pending_stream_bytes, 'f');
         auto first = writer->write(payload), last = writer->writeln("second");
         auto w = std::move(*writer);
@@ -456,7 +454,7 @@ TEST(Ruvia, response_stream_lane_reset_fault_continue_and_pipelined_head_contrac
         ASSERT_TRUE(resp.starts_with("HTTP/1.1 200 ") && first != std::string::npos);
         EXPECT_EQ(std::string_view(resp).substr(first, response_stream_test::pending_stream_bytes + 5), "first" + std::string(response_stream_test::pending_stream_bytes, 'f'));
         EXPECT_NE(resp.find("second\n", first), std::string::npos);
-        EXPECT_TRUE(stream_lane_observed->write_overlap_rejected_ && stream_lane_observed->end_overlap_rejected_ && stream_lane_observed->completed_ && stream_lane_observed->moved_writer_rejected_ && stream_lane_observed->repeated_commit_rejected_ && stream_lane_observed->committed_metadata_rejected_.load() == 2);
+        EXPECT_TRUE(stream_lane_observed->write_overlap_rejected_ && stream_lane_observed->end_overlap_rejected_ && stream_lane_observed->completed_ && stream_lane_observed->moved_writer_rejected_ && stream_lane_observed->repeated_commit_rejected_ && stream_lane_observed->committed_metadata_rejected_.load() == 1);
     }
 
     // 2. Peer RST is not a connection failure; post-commit handler transport error IS a connection failure.
@@ -999,7 +997,7 @@ public:
         const bool discard = c.request().param("operation") == "discard";
         std::string_view buffered;
         ruvia::task_group consumers(c.worker());
-        consumers.spawn([](ruvia::context& ctx, bool disc, std::string_view& out) -> ruvia::task<void> {
+        consumers.spawn([](ruvia::buffered_context& ctx, bool disc, std::string_view& out) -> ruvia::task<void> {
             if (disc) {
                 co_await ctx.body().discard();
             } else {

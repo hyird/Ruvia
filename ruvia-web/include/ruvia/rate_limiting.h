@@ -105,9 +105,11 @@ struct rate_limit_decision final {
 };
 
 class context_response_editor;
+class context_response_overrides;
 
 void apply_rate_limit_headers(http_response& response, const rate_limit_decision& decision);
 void apply_rate_limit_headers(context_response_editor& response, const rate_limit_decision& decision);
+void apply_rate_limit_headers(context_response_overrides& response, const rate_limit_decision& decision);
 
 namespace detail {
 [[nodiscard]] constexpr bool valid_rate_limit_overflow_policy(rate_limit_overflow_policy policy) noexcept {

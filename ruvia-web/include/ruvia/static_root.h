@@ -93,8 +93,8 @@ struct document_root_publisher_access;
 
 }  // namespace detail
 
-// An immutable index of the document root, built once by this constructor and
-// never refreshed directly. For a configured document root the application's
+// An immutable index of a static root, built once by this constructor and
+// never refreshed directly. For a configured static root the application's
 // one refresher rebuilds a replacement off the workers, and each worker adopts
 // it between requests.
 // Relative URL keys use the generic UTF-8 form on every platform; filesystem
@@ -175,7 +175,7 @@ private:
     std::shared_ptr<detail::static_root_state> state_;
 };
 
-// Shared document-root configuration for both application::document_root() and
+// Shared static-root configuration for both application::set_static_root() and
 // standalone static_root_publisher. When refresh_interval_ is std::nullopt,
 // periodic full-tree rebuilds are disabled (snapshots update only when
 // refresh_now() is invoked); when set, refresh_interval_ must be > 0.
@@ -192,7 +192,7 @@ struct static_root_publisher_config final {
 
 // Composable, thread-safe publisher of immutable static_root_snapshot snapshots,
 // independent of application(). Copies share one publisher state and may be
-// mounted onto per-worker routers (router::set_document_root) or consumed
+// mounted onto per-worker routers (router::set_static_root) or consumed
 // directly via snapshot() inside http_server callbacks.
 //
 // Resident limits default to 64 KiB per file and 16 MiB total; std::nullopt
@@ -202,7 +202,15 @@ struct static_root_publisher_config final {
 // snapshot active and increment refresh_failures().
 class static_root_publisher final {
 public:
+    // Synchronous directory scan, resident preloading, and precompression.
+    // Must not be called on an active worker event loop thread (throws
+    // std::logic_error); use open_async() inside worker coroutines.
     explicit static_root_publisher(static_root_publisher_config config);
+
+    // Offloads initial directory scan, resident preloading, and precompression
+    // onto `worker`'s blocking pool and resumes on `worker`.
+    [[nodiscard]] static task<static_root_publisher> open_async(const worker_ref& worker, static_root_publisher_config config, operation_options options = {});
+
     static_root_publisher(const static_root_publisher&) noexcept = default;
     static_root_publisher& operator=(const static_root_publisher&) noexcept = default;
     static_root_publisher(static_root_publisher&&) noexcept = default;
@@ -226,6 +234,8 @@ public:
     // Rebuilds the root synchronously on the calling thread and atomically
     // publishes the new snapshot if the tree changed. Returns true when a new
     // snapshot was published, false when unchanged or when the rebuild failed.
+    // Must not be called on an active worker thread (throws std::logic_error);
+    // use refresh_now(worker, stop) inside worker coroutines.
     [[nodiscard]] bool refresh_now();
 
     // Rebuilds the root off the worker on its blocking pool and atomically
@@ -233,10 +243,11 @@ public:
     [[nodiscard]] task<bool> refresh_now(const worker_ref& worker, const stop_token& stop = {});
 
     // Periodic refresh loop for caller-managed runtimes. Returns immediately
-    // without arming a timer when refresh_interval() is zero.
+    // without arming a timer when refresh_interval() is std::nullopt.
     [[nodiscard]] task<void> run_periodic_refresh(const worker_ref& worker, const stop_token& stop = {});
 
 private:
+    explicit static_root_publisher(std::shared_ptr<detail::standalone_document_root_publisher_state> state) noexcept;
     friend struct detail::document_root_publisher_access;
 
     std::shared_ptr<detail::standalone_document_root_publisher_state> state_;

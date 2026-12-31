@@ -500,9 +500,16 @@ ruvia::task<void> run_representation_policy_and_rate_limit(asio::io_context& io,
     routes.freeze();
     EXPECT_THROW(routes.set_rate_limit({.rule_ = {.max_requests_ = 1, .window_ = 1s}}), std::logic_error);
 
-    const auto select = [](ruvia::context& c) {
+    const auto select = [](auto& c) {
         c.response().overrides().header("X-Temporary-Policy", "earlier");
         return ruvia::response::text("selected");
+    };
+    struct short_circuit_stream final {
+        ruvia::task<void> invoke(ruvia::context& c, ruvia::next&) const {
+            c.response().overrides().header("X-Temporary-Policy", "earlier");
+            c.response().set(ruvia::response::text("selected"));
+            co_return;
+        }
     };
     const auto buffered = [&](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         co_return select(c);
@@ -513,8 +520,7 @@ ruvia::task<void> run_representation_policy_and_rate_limit(asio::io_context& io,
         co_return ruvia::response::text("fallback");
     });
     def_routes.add<scoped_header>("GET", "/def/middleware", buffered);
-    def_routes.add("GET", "/def/stream", [&](ruvia::stream_context& c) -> ruvia::task<void> {
-        c.response().set(select(c));
+    def_routes.add<short_circuit_stream>("GET", "/def/stream", [](ruvia::stream_context&) -> ruvia::task<void> {
         co_return;
     });
     def_routes.freeze();
@@ -671,7 +677,7 @@ ruvia::task<void> run_buffered_body_operations(asio::io_context& io, const ruvia
         {.request_stream_ = [&](ruvia::request_stream& s) -> ruvia::task<void> {
         auto pending = routes.dispatch(s);
         if (s.request().path() == "/reset-before-route") {
-            s.reset_stream();
+            s.transport().reset_stream();
             EXPECT_THROW(co_await std::move(pending), std::logic_error);
             ++terminated_dispatches;
             co_return;

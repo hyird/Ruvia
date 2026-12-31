@@ -160,10 +160,12 @@ public:
     std::optional<request_query_cache> query_;
     std::optional<request_name_value_list> cookies_;
 
-    // The listener can hand the same exchange to a buffered or streaming
-    // router. Keep both one-reference views alive until all cold tasks retire.
-    buffered_context buffered_{*this};
-    stream_context stream_{*this};
+    // The listener can hand the same exchange to middleware, a buffered
+    // handler, or a streaming handler. Keep all three sibling views alive
+    // until all cold tasks retire.
+    context context_{*this};
+    buffered_context buffered_{context_};
+    stream_context stream_{context_};
     ::ruvia::capability_scope operation_scope_{services_.worker()};
 };
 

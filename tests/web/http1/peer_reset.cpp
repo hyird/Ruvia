@@ -29,7 +29,8 @@ constexpr auto idle_timeout = 1s;
 std::atomic<bool> peer_closed{false}, head_write_failed{false}, head_write_aborted{false};
 std::atomic<std::size_t> error_handler_calls{0}, handlers_finished{0}, tunnel_failures{0};
 
-ruvia::task<void> wait_for_peer_close(ruvia::context& c) {
+template <typename context_type>
+ruvia::task<void> wait_for_peer_close(context_type& c) {
     while (!peer_closed.load()) {
         (void)co_await ruvia::sleep_for(c.worker(), 10ms);
     }
@@ -53,11 +54,11 @@ public:
         }
         const auto parsed = co_await ruvia::read_json<ruvia::json_object>(c);
         if (!parsed) {
-            co_await c.response().respond_error(parsed.error());
+            (void)co_await c.response().send(co_await c.response().invoke_error(parsed.error()));
             co_return;
         }
         handlers_finished.fetch_add(1);
-        c.response().set(ruvia::response::text("read"));
+        (void)co_await c.response().send(ruvia::response::text("read"));
     }
     ruvia::task<void> idle_stream(ruvia::stream_context& c) {
         auto writer = co_await c.response().stream_text().commit();

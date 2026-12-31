@@ -60,40 +60,16 @@ const detail::context_services& context::runtime_services() const noexcept {
     return request_storage_.services_;
 }
 
+void context::set_log_attribute(std::string_view key, std::string_view value) {
+    runtime_services().set_log_attribute(key, value);
+}
+
 worker_services context::services() const noexcept {
     const auto& runtime = runtime_services();
     const auto& policy = runtime.worker_policy();
     const auto base = ::ruvia::worker_services(runtime.worker(), runtime.stop_token(), runtime.worker_stop_token(), policy.states_, policy.clients_, operation_scope(), runtime.io_metrics(), policy.env_, &runtime.handler_deadline());
     const auto& router = runtime.router();
     return base.overlay(router.clients_, router.states_);
-}
-
-ruvia::request_state& upgraded_context::state() & noexcept {
-    return context_->state();
-}
-
-const ruvia::request_state& upgraded_context::state() const& noexcept {
-    return context_->state();
-}
-
-const worker_ref& upgraded_context::worker() const& noexcept {
-    return context_->worker();
-}
-
-::ruvia::stop_token upgraded_context::stop_token() const noexcept {
-    return context_->stop_token();
-}
-
-::ruvia::stop_token upgraded_context::worker_stop_token() const noexcept {
-    return context_->worker_stop_token();
-}
-
-ruvia::worker_services upgraded_context::services() const noexcept {
-    return context_->services();
-}
-
-std::string upgraded_context::url_for(std::string_view pattern, argument_list<std::string_view> values) const {
-    return context_->url_for(pattern, values.span());
 }
 
 detail::request_bindings& context::request_bindings() noexcept {

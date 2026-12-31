@@ -270,15 +270,16 @@ ruvia::task<void> serve(ruvia::request_stream& stream) {
         const bool capsules = path == "/capsules", udp = req.protocol() == "connect-udp" || path.starts_with("/.well-known/masque/udp/");
         const auto ok_st = req.known_method() == ruvia::http_known_method::connect ? ruvia::http_status::ok : ruvia::http_status::switching_protocols;
         if (capsules || udp) {
-            auto* tun = co_await stream.accept_tunnel(ok_st, {.datagrams_ = capsules});
+            auto accepted = co_await stream.accept_tunnel(ok_st, {.datagrams_ = capsules});
+            auto& tun = accepted.tunnel();
             if (capsules) {
-                auto ch = tun->capsules();
+                auto ch = tun.capsules();
                 while (auto cap = unwrap_client(co_await ch.read())) {
                     check_client(co_await ch.write(cap->type(), cap->text()));
                 }
                 check_client(co_await ch.finish());
             } else {
-                auto ch = tun->udp();
+                auto ch = tun.udp();
                 while (auto dg = unwrap_client(co_await ch.read())) {
                     check_client(co_await ch.write(dg->bytes()));
                 }
@@ -291,7 +292,8 @@ ruvia::task<void> serve(ruvia::request_stream& stream) {
                 return stream.accept_tunnel(ruvia::http_status::ok, {.datagrams_ = true});
             }));
         }
-        co_await echo_tunnel(*co_await stream.accept_tunnel(ok_st));
+        auto accepted = co_await stream.accept_tunnel(ok_st);
+        co_await echo_tunnel(accepted.tunnel());
         co_return;
     }
     if (path == "/fail") {
@@ -915,7 +917,7 @@ ruvia::task<void> run_body_wait_cancel_and_reset(asio::io_context& io, const ruv
             }
             if (reset) {
                 reset_req = true;
-                pending->reset_stream();
+                pending->transport().reset_stream();
             } else {
                 stop_on_foreign_thread(*stop);
             }
@@ -950,14 +952,14 @@ ruvia::task<void> run_body_wait_cancel_and_reset(asio::io_context& io, const ruv
             reset_req = true;
 #if defined(RUVIA_ENABLE_HTTP2)
             if (tgt.version_ == ruvia::http_protocol_version::http2) {
-                EXPECT_THROW(pending->reset_stream(static_cast<ruvia::http3_error_code>(0x010c)), std::invalid_argument);
-                pending->reset_stream(ruvia::http2_error_code::internal_error);
+                EXPECT_THROW(pending->transport().reset_stream(static_cast<ruvia::http3_error_code>(0x010c)), std::invalid_argument);
+                pending->transport().reset_stream(ruvia::http2_error_code::internal_error);
             }
 #endif
 #if defined(RUVIA_ENABLE_HTTP3)
             if (tgt.version_ == ruvia::http_protocol_version::http3) {
-                EXPECT_THROW(pending->reset_stream(static_cast<ruvia::http2_error_code>(8)), std::invalid_argument);
-                pending->reset_stream(ruvia::http3_error_code::internal_error);
+                EXPECT_THROW(pending->transport().reset_stream(static_cast<ruvia::http2_error_code>(8)), std::invalid_argument);
+                pending->transport().reset_stream(ruvia::http3_error_code::internal_error);
             }
 #endif
             EXPECT_FALSE((co_await ex.response()).has_value());
