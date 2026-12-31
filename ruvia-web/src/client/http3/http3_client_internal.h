@@ -95,9 +95,8 @@ public:
 
     void unlink_owner_idle() noexcept;
     void wake_unassigned() noexcept;
-    void link_fin_flush(http3_client_stream& item) noexcept;
-    void unlink_fin_flush(http3_client_stream& item) noexcept;
     void wake_all_streams() noexcept;
+    [[nodiscard]] http3_client_stream* writable_stream(http_stream_id id) noexcept;
 
     [[nodiscard]] static int save_ticket(SSL* tls, SSL_SESSION* ticket) noexcept;
     [[nodiscard]] http3_quic_path path(const asio::ip::udp::endpoint& local, const asio::ip::udp::endpoint& remote) const noexcept;
@@ -120,7 +119,6 @@ public:
     [[nodiscard]] task<void> run_stream_exchange(http3_client_stream& item, const http_client_request_storage& request, std::string_view alt_used);
     void submit_request_head(http3_client_stream& item, const http_client_request_storage& request, std::string_view alt_used);
 
-    void check_pending_fin_flushes() noexcept;
     void dispatch_http3_progress() noexcept;
     void consume_events();
     void check_quic(http3_quic_status status);
@@ -134,7 +132,6 @@ public:
     // already own an exclusive, reset transport and share the DNS/dial budget.
     [[nodiscard]] task<void> ensure_connected(std::string_view host, bool allow_early, http3_client_stream& item, stop_token stop);
     [[nodiscard]] task<void> connect_handshake(std::string_view host, bool allow_early, const operation_deadline& connect_bound, stop_token stop, const bool* abandoned);
-    [[nodiscard]] task<void> flush_stream(http3_client_stream& item);
 
     http_client_pool& pool_;
     http3_client_connection* owner_connection_{nullptr};
@@ -145,7 +142,6 @@ public:
     worker_signal changed_;
     worker_signal writer_;
     multiplexed_client_streams<http3_client_stream> streams_;
-    intrusive_list<http3_client_stream, &http3_client_stream::fin_flush_link_> fin_flush_;
     std::string endpoint_host_;
     std::array<std::vector<std::byte>, 2> receive_buffers_;
     std::size_t active_receive_buffer_{0};
@@ -171,7 +167,6 @@ public:
     std::chrono::steady_clock::time_point tls_started_at_{};
     std::chrono::steady_clock::duration connect_duration_{};
     std::chrono::steady_clock::duration tls_duration_{};
-    bool packet_pending_{false};
     std::size_t io_tasks_{};
     std::size_t borrowed_operations_{};
     bool connecting_{false};

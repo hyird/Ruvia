@@ -1370,7 +1370,7 @@ inline constexpr std::uint32_t max_unprocessed_stream_resets = 1000;
 | `default_max_buffered_body_bytes` | 16 MiB | 缓冲正文的默认上限。 |
 | `default_max_websocket_message_bytes` | 16 MiB | WebSocket 消息的默认上限。 |
 | `default_max_sse_event_bytes` | 16 MiB | `sse_parser` 组装单个 SSE 事件时可缓冲的字节数默认上限。 |
-| `max_unprocessed_stream_resets` | 1000 | Rapid Reset（CVE-2023-44487）防线：多路复用对端放弃的请求流可领先于连接已完成响应的数量；超过时连接以 HTTP/2 `ENHANCE_YOUR_CALM` 或 HTTP/3 `H3_EXCESSIVE_LOAD` 结束。 |
+| `max_unprocessed_stream_resets` | 1000 | Rapid Reset 防线：每条连接最多容许 1000 次尚未抵消的对端复位。每条正常完成的流只抵消一次已有复位，计数不低于零，不能预存额度。超限以 HTTP/2 `ENHANCE_YOUR_CALM` 或 HTTP/3 `H3_EXCESSIVE_LOAD` 结束连接。 |
 
 #### 4.10.2 `class protocol_byte_limit`
 
@@ -8293,9 +8293,11 @@ if (auto* parsed = step.get_if<ruvia::http1_parsed_client_response_head>()) {
 
 `http2_connection` 与 `http3_connection` 共用的流级契约：HTTP/3 应用错误码 `http3_error_code`（仅 `RUVIA_ENABLE_HTTP3`）、连接角色、提交与完成结果、两种协议共用的具体流事件类型（含服务端请求头值对象与隧道结束事件）与接收流控凭证。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/byte_view.h"`](#api-byte-view-h)（`RUVIA_LIFETIMEBOUND`）、[`"ruvia/http2_frame.h"`](#api-http2-frame-h)、[`"ruvia/http_client_response_head.h"`](#api-http-client-response-head-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_priority.h"`](#api-http-priority-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)、[`"ruvia/http_request.h"`](#api-http-request-h)、[`"ruvia/http_request_content_plan.h"`](#api-http-request-content-plan-h)、[`"ruvia/http_request_expectation.h"`](#api-http-request-expectation-h)、[`"ruvia/http_request_head_view.h"`](#api-http-request-head-view-h)、[`"ruvia/http_response_head_error.h"`](#api-http-response-head-error-h)。协议独有的枚举值只由对应协议返回。源码：[`ruvia-http/include/ruvia/http_multiplexed_stream.h`](../ruvia-http/include/ruvia/http_multiplexed_stream.h)
 
-#### 11.1.1 HTTP/3 错误码、角色与提交结果
+#### 11.1.1 协议错误码、角色与提交结果
 
 ```cpp
+[[nodiscard]] constexpr http2_error_code effective_http_error(http2_error_code received) noexcept;
+
 #ifdef RUVIA_ENABLE_HTTP3
 enum class http3_error_code : std::uint64_t {
     no_error = 0x0100,
@@ -8320,6 +8322,8 @@ enum class http3_error_code : std::uint64_t {
     qpack_decoder_stream_error = 0x0202,
     datagram_error = 0x33,
 };
+
+[[nodiscard]] constexpr http3_error_code effective_http_error(http3_error_code received) noexcept;
 #endif  // RUVIA_ENABLE_HTTP3
 
 enum class http_connection_role : std::uint8_t {
@@ -8360,7 +8364,9 @@ struct http_data_submit_result final {
 };
 ```
 
-`http3_error_code`（底层 `std::uint64_t`，在 `RUVIA_ENABLE_HTTP3` 开启时定义于本头，配合 `http_stream_closed_event::try_http3_error()` 解包）覆盖 RFC 9114 §8.1 的 H3 码、RFC 9204 §6 的 QPACK 码与 RFC 9297 §5.2 的 `H3_DATAGRAM_ERROR`。收到的未知码（含保留值 `0x1f * N + 0x21`）经 `http_stream_closed_event::error_code()` 保留原始数值，`try_http3_error()` 返回 `std::nullopt`；`http3_transport_action_event::error()` 与 `http3_quic_connection::application_error()` 保留原始枚举值。按 RFC 9114 §9，未知码按 `H3_NO_ERROR` 处理。
+`effective_http_error()` 按参数的协议类型解释错误码，已定义的值保持不变。HTTP/2 未知码按 `internal_error` 处理（RFC 9113 §7）；HTTP/3 未知码（含保留值 `0x1f * N + 0x21`）按 `no_error` 处理（RFC 9114 §9）。同一数值不会跨协议解释。`http3_error_code` 覆盖 RFC 9114 §8.1 的 H3 码、RFC 9204 §6 的 QPACK 码与 RFC 9297 §5.2 的 `H3_DATAGRAM_ERROR`。
+
+流关闭事件、HTTP/2 GOAWAY 和 HTTP/3 传输动作的 `received_error()` 返回原始协议枚举值（本地动作保留本端提交或检测到的值），供诊断与原样发送；`error()` 等价于 `effective_http_error(received_error())`，用于决定行为。QUIC 的 `application_error()` 和结果中的 `application_error_code_` 保留原始枚举值。
 
 | 枚举值 | 数值 | 含义 |
 | --- | --- | --- |
@@ -8627,6 +8633,10 @@ enum class http_stream_close_source : std::uint8_t {
     peer_goaway,
 };
 
+template <typename error_type>
+    requires requires(error_type code) {
+        { ::ruvia::effective_http_error(code) } -> std::same_as<error_type>;
+    }
 class http_stream_closed_event final {
 public:
     http_stream_closed_event(const http_stream_closed_event&) noexcept = default;
@@ -8635,11 +8645,8 @@ public:
     http_stream_closed_event& operator=(http_stream_closed_event&&) = delete;
     [[nodiscard]] constexpr http_protocol_version protocol() const noexcept;
     [[nodiscard]] constexpr http_stream_id stream_id() const noexcept;
-    [[nodiscard]] constexpr std::uint64_t error_code() const noexcept;
-    [[nodiscard]] constexpr std::optional<http2_error_code> try_http2_error() const noexcept;
-#ifdef RUVIA_ENABLE_HTTP3
-    [[nodiscard]] constexpr std::optional<http3_error_code> try_http3_error() const noexcept;
-#endif  // RUVIA_ENABLE_HTTP3
+    [[nodiscard]] constexpr error_type received_error() const noexcept;
+    [[nodiscard]] constexpr error_type error() const noexcept;
     [[nodiscard]] constexpr http_stream_close_source source() const noexcept;
 };
 
@@ -8666,8 +8673,8 @@ public:
 | `http_stream_response_head_event` | 客户端：最终响应头。字段为已校验的常规字段；头内保留原始三位状态码（`received_status()`），`status()` 按 RFC 9110 §15 处理（600..999 视作 500）。`request_content_signal()` 在请求内容仍等待 `100 (Continue)` 时到达最终头则为 `exchange_complete`。`stream_ended()`：HEADERS 帧本身结束了流，之后没有内容或隧道 DATA；该值在发布时固定，之后结束流的帧不会设置它 |
 | `http_stream_data_event` | 一条流的 DATA 载荷，HTTP/2 与 HTTP/3 均经运行期 `kind()` 区分正文（`message`）与 CONNECT 隧道字节（`tunnel`）。`bytes()` / `text()` 默认借用产生该事件的引擎输入，开启 `http3_codec_options::own_data_events_` 时拥有字节；`take_bytes() &&` / `take_text() &&` 提取内容。凭证仅经右值 `std::move(ev).take_credit()` 移出（左值 `take_credit() & = delete`）；移动赋值会归还目标对象中未取走的凭证 |
 | `http_stream_message_end_event` | 对端正常结束普通请求或响应消息的发送半边（不含 CONNECT 隧道，隧道结束由 `http_stream_tunnel_end_event` 独立发布）。`trailers()` 返回 `const http_header_block&` 形式的结束前 Trailer 节，无则为空，字段名小写（RFC 9113 §8.2.2、RFC 9114 §4.2）。客户端收到的是已校验字段，且 RFC 9110 §6.5.1 禁止出现在响应 Trailer 中的字段已被丢弃；服务端应交给 `http_request_trailers::append_received()`（见 [`"ruvia/http_request.h"`](#api-http-request-h)）。引用借用事件，事件移动、销毁或 `take_trailers()` 移出后失效。`content_semantics()` 见下表 |
-| `http_stream_tunnel_end_event` | HTTP/2 与 HTTP/3 共用：对端以 `END_STREAM` / `FIN` 正常结束已建立隧道的发送半边。若 FIN 先于服务端决定到达，仅在接受后、所有先到的隧道 DATA 之后发布一次；拒绝或中断不产生此事件。可复制与移动构造，不可赋值，`stream_id()` 返回流号 |
-| `http_stream_closed_event` | **仅在流异常中止时发布**（reset / STOP_SENDING / 对端 GOAWAY 排除）；HTTP/2 与 HTTP/3 均**永不**对正常 FIN / END_STREAM 完成发布此事件。始终携带产生该事件的协议版本 `protocol()`（`http2` 或 `http3`）、线上协议错误码 `error_code()`（可为 `NO_ERROR` / `H3_NO_ERROR`，可用带协议版本与合法枚举集合双重校验的 `try_http2_error()` / `try_http3_error()` 解包——协议不匹配或未知扩展/保留码均返回 `std::nullopt`）与发起端 `source()`。此后不再有事件指名该流；已报告为 request-unprocessed 的流不发布此事件 |
+| `http_stream_tunnel_end_event` | 对端以 `END_STREAM` / `FIN` 正常结束已建立隧道的发送半边。若 FIN 先于服务端决定到达，仅在接受后、所有先到的隧道 DATA 之后发布一次；拒绝或中断不产生此事件。`stream_id()` 返回流号 |
+| `http_stream_closed_event<error_type>` | **仅在流异常中止时发布**（复位、停止发送、对端 GOAWAY 排除）。`error_type` 由连接确定为 `http2_error_code` 或 `http3_error_code`；`received_error()` 保留原始值，`error()` 给出有效值，`source()` 指明中止发起端。错误码可为 `NO_ERROR` / `H3_NO_ERROR`，不代表流以 FIN 正常完成。正常 FIN / END_STREAM 完成或已报告为 request-unprocessed 的流不发布此事件。此后不再有事件指名该流 |
 | `http_stream_request_unprocessed_event` | 仅客户端：对端报告本端打开的请求未被处理，可以重试（RFC 9113 §8.7，RFC 9114 §4.1.1 与 §5.2）。仅在尚未收到任何响应头（含 `1xx`）时发布：排除该流的 GOAWAY 事件之后，或收到流级拒绝（`RST_STREAM(REFUSED_STREAM)`、`H3_REQUEST_REJECTED`）时。流级拒绝本身不关闭连接；此后不再有该流的消息事件或关闭事件。 |
 
 | 枚举值 | 含义 |
@@ -8688,7 +8695,7 @@ public:
 
 #### 11.1.4 排空状态词汇
 
-HTTP/2 与 HTTP/3 引擎以完全对称的五个查询命名并实现排空状态机：
+HTTP/2 与 HTTP/3 共用以下排空状态。主动排空、收到对端 GOAWAY 和提交最终 GOAWAY 分别记录，连接错误不抹去已发生的事实。自动回送最终 GOAWAY 不等同于本端主动排空；此后显式请求排空仍会设置 `local_draining()`，但不会重复发送最终 GOAWAY。
 
 | 查询 | 含义 |
 | --- | --- |
@@ -8969,11 +8976,14 @@ using http2_data_output_observer = void (*)(void*, http_stream_id, std::size_t) 
 class http2_goaway_event final {
 public:
     [[nodiscard]] http_stream_id last_stream_id() const noexcept;
+    [[nodiscard]] http2_error_code received_error() const noexcept;
     [[nodiscard]] http2_error_code error() const noexcept;
 };
 
 class http2_event final {
 public:
+    using stream_closed_type = http_stream_closed_event<http2_error_code>;
+
     http2_event(const http2_event&) = delete;
     http2_event& operator=(const http2_event&) = delete;
     http2_event(http2_event&&) noexcept = default;
@@ -8996,8 +9006,8 @@ public:
     const http_stream_message_end_event* message_end() const&& = delete;
     [[nodiscard]] const http_stream_tunnel_end_event* tunnel_end() const& noexcept RUVIA_LIFETIMEBOUND;
     const http_stream_tunnel_end_event* tunnel_end() const&& = delete;
-    [[nodiscard]] const http_stream_closed_event* stream_closed() const& noexcept RUVIA_LIFETIMEBOUND;
-    const http_stream_closed_event* stream_closed() const&& = delete;
+    [[nodiscard]] const stream_closed_type* stream_closed() const& noexcept RUVIA_LIFETIMEBOUND;
+    const stream_closed_type* stream_closed() const&& = delete;
     [[nodiscard]] const http_stream_request_unprocessed_event* request_unprocessed() const& noexcept RUVIA_LIFETIMEBOUND;
     const http_stream_request_unprocessed_event* request_unprocessed() const&& = delete;
     [[nodiscard]] const http2_goaway_event* goaway() const& noexcept RUVIA_LIFETIMEBOUND;
@@ -9022,11 +9032,11 @@ public:
 };
 ```
 
-八个共享流事件（`http_stream_request_head_event`、`http_stream_informational_head_event`、`http_stream_response_head_event`、`http_stream_data_event`、`http_stream_message_end_event`、`http_stream_tunnel_end_event`、`http_stream_closed_event`、`http_stream_request_unprocessed_event`）的完整声明与通用语义见 [`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)；消息 DATA 与隧道 DATA 均经 `data()` 发布为 `http_stream_data_event`，按 `kind()`（`message` / `tunnel`）区分。HTTP/2 补充语义与专有事件：
+八个共享流事件的完整声明与通用语义见 [`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)；消息 DATA 与隧道 DATA 均经 `data()` 发布为 `http_stream_data_event`，按 `kind()`（`message` / `tunnel`）区分。HTTP/2 补充语义与专有事件：
 
 - `request_head()`（[`http_stream_request_head_event`](#api-http-multiplexed-stream-h)）：已验证的 HTTP/2 服务端请求头（RFC 9113 §8.3）。`next_event()` 取出时刷新 `content()` / `snapshot().content_` 以反映同一批次输入中已收齐内容的 `no_content` 态；`pseudo_header_order()` / `request_view().pseudo_header_order_` 保留线上伪首部解码顺序（本地合成推送请求为空）；`snapshot().priority_update_` 含流打开前针对空闲流收到的合法 `PRIORITY_UPDATE`。
 - `tunnel_end()`（[`http_stream_tunnel_end_event`](#api-http-multiplexed-stream-h)）：服务端已建立隧道的接收方向结束（对端 `END_STREAM`）；在 2xx 接受之后、所有先到达的 `kind() == tunnel` 的 `data` 事件之后发布。
-- `http2_goaway_event`：对端 GOAWAY（RFC 9113 §6.8）：`last_stream_id()` 为其已处理或可能仍处理的最后流号，`error()` 为错误码；编号更高的请求流随后以 request-unprocessed 事件报告。
+- `http2_goaway_event`：对端 GOAWAY（RFC 9113 §6.8）：`last_stream_id()` 为其已处理或可能仍处理的最后流号。`received_error()` 保留帧中的原始码，`error()` 将未知码解释为 `internal_error`。编号更高且尚未收到任何响应头的请求流随后以 request-unprocessed 事件报告。
 - `http2_event`：`next_event()` 产出的单一事件，只可移动构造。每个访问器在事件为该种类时返回指向内部值的指针，否则返回 `nullptr`；指针借用事件对象。部分访问器有非 const `&` 重载以便移出对象或取凭证（如 `std::move(*ev->data()).take_credit()`、`std::move(*ev->response_head()).take_head()`、`std::move(*ev->request_head())`）。`const&&` 重载均被删除。
 
 | 访问器 | 事件 |
@@ -9037,7 +9047,7 @@ public:
 | `data()` | 消息 DATA 或 CONNECT 隧道 DATA（`http_stream_data_event`，按 `kind()` 区分，带接收凭证） |
 | `message_end()` | 普通消息正常结束与 Trailer（`http_stream_message_end_event`） |
 | `tunnel_end()` | 隧道接收方向结束（[`http_stream_tunnel_end_event`](#api-http-multiplexed-stream-h)） |
-| `stream_closed()` | 流异常中止（`http_stream_closed_event`，仅异常中止发布，错误码与来源恒有值） |
+| `stream_closed()` | 流异常中止（`http2_event::stream_closed_type`，即 `http_stream_closed_event<http2_error_code>`，错误码与来源恒有值） |
 | `request_unprocessed()` | 客户端请求未被处理，可重试 |
 | `goaway()` | 对端 GOAWAY |
 | `origin_advertisement()` | 客户端收到 ORIGIN 帧（需 `receive_origin_advertisements_`），类型见 [`"ruvia/http_connection_advertisement.h"`](#api-http-connection-advertisement-h) |
@@ -9236,8 +9246,8 @@ DATA 提交（双角色）：
 
 排空与终止（排空查询词汇的跨协议定义见 [11.1.4](#api-http-multiplexed-stream-h)）：
 
-- `begin_drain()`：优雅排空（RFC 9113 §6.8）。服务端先发送 `GOAWAY(2^31-1, NO_ERROR)` 与一个 PING，在收到该 PING 的 ACK 或调用 `finish_drain()` 之前继续接纳对端流；随后发送携带最后对端流号的 `GOAWAY(NO_ERROR)`。高于该边界的流被丢弃、不作应答（对端从 GOAWAY 得知）。往返期间对端再开超过 128 条流（产品上限）时，超出的那条收到 `RST_STREAM(REFUSED_STREAM)` 并立即发出最终 GOAWAY。不必等待 ACK：所有者用 `finish_drain()` 为等待设定时间上限。客户端立即发送最终 GOAWAY；客户端发出 GOAWAY 后到达的 PUSH_PROMISE 被丢弃。幂等：返回 `accepted`，连接错误后返回 `closed`（终止已排队其 GOAWAY）。
-- `finish_drain()`：立即使排空成为最终：发送带最后对端流号的 `GOAWAY(NO_ERROR)` 并拒绝之后的对端流；未在排空中时直接以最终边界进入排空。适用于往返等待达到所有者时限，或对端输入已结束、不能再开流。合法的对端 GOAWAY 自行完成这一步。排空已最终时返回 `accepted` 且无效果；连接错误后返回 `closed`。
+- `begin_drain()`：优雅排空（RFC 9113 §6.8）。服务端先发送 `GOAWAY(2^31-1, NO_ERROR)` 与一个 PING，在收到该 PING 的 ACK 或调用 `finish_drain()` 之前继续接纳在途请求。往返期间的流号上界为开始排空时的最后对端流号加 `2 * max_concurrent_streams_`（默认 128 条流的跨度），最高为 `2^31-1`，跳号也占用跨度。首个越界请求收到 `RST_STREAM(REFUSED_STREAM)`，并立即触发最终 GOAWAY。客户端或已收到对端 GOAWAY 的服务端直接进入最终排空。客户端发出 GOAWAY 后到达的 PUSH_PROMISE 被丢弃。幂等，连接错误后返回 `closed`。
+- `finish_drain()`：立即发送带最后对端流号的 `GOAWAY(NO_ERROR)`，不再处理更高流号；未开始排空时直接进入最终排空。可在往返等待达到所有者时限，或对端输入已结束时调用。收到合法对端 GOAWAY 时自动回送最终 GOAWAY。显式调用记录本端主动排空，最终 GOAWAY 已排队时不重复发送；连接错误后返回 `closed`。
 - `terminate(error)`：立即关闭（RFC 9113 §6.8）：排队携带 `error` 与最后已处理对端流号的 GOAWAY，丢弃之后全部入站帧，`connection_error()` 报告 `error`（`no_error` 亦然）；仍打开的流不再有协议进展，后续提交返回 `closed`；也结束进行中的优雅排空。连接已出错时为空操作并保留原错误码。所有者在写完输出后关闭传输。
 - `local_draining()`：本端已开始自身排空（`begin_drain()` / `finish_drain()`）。
 - `peer_draining()`：收到了合法对端 GOAWAY。
@@ -9276,7 +9286,7 @@ DATA 提交（双角色）：
 
 - 非推进帧预算 `max_non_progress_frames_`：不推进任何流的入站帧各计 1 单位：非 ACK 的 PING 与 SETTINGS、不应答本端所发 PING 的 PING ACK、WINDOW_UPDATE、PRIORITY、PRIORITY_UPDATE、GOAWAY、不带 END_STREAM 的空 DATA，以及每个扩展帧。每个完整接收的字段块、携带内容或 END_STREAM 的接收 DATA、以及每个发出的 HEADERS 或 DATA 帧返还 16 单位，并按 DATA 载荷每 KiB 再返还 1，不低于 0。未偿单位超过上限的那一帧以 `GOAWAY(ENHANCE_YOUR_CALM)` 结束连接。
 - 对端诱发输出：输出未取空期间，PING ACK、SETTINGS ACK 与因对端流错误发出的 RST_STREAM 合计不超过 1000，输出完全取空后清零；连接生命周期内因对端流错误发出的 RST_STREAM 总数上限 1024，不回补。所有者主动的 `submit_reset()` 不计入。超限以 `GOAWAY(ENHANCE_YOUR_CALM)` 进入连接错误。
-- Rapid Reset：对端复位流数与已完成响应数的净差上限与 HTTP/3 共用 [`"ruvia/http_protocol.h"`](#api-http-protocol-h) 的 `max_unprocessed_stream_resets`（1000）。
+- Rapid Reset：每次对端复位计一次；正常完成的流只抵消一次已有复位，不能积攒未来额度。与 HTTP/3 共用 [`max_unprocessed_stream_resets`](#api-http-protocol-h)（1000），超限以 `GOAWAY(ENHANCE_YOUR_CALM)` 结束连接。
 - 超过 32 项的 SETTINGS 帧，或单个字段块超过 1024 个 CONTINUATION 帧，以 `GOAWAY(ENHANCE_YOUR_CALM)` 结束连接。
 - 本端 SETTINGS 未获 ACK 时不设 `SETTINGS_TIMEOUT`（RFC 9113 §6.5.3 为 MAY）；新设置在 ACK 前不生效，连接由所有者的超时约束。
 
@@ -9485,7 +9495,7 @@ struct http3_transport_result final {
 }  // namespace ruvia
 ```
 
-- `http3_error_code`（底层 `std::uint64_t`）：在 `RUVIA_ENABLE_HTTP3` 开启时定义于本头公开包含的 [`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)（完整枚举值表见 [11.1.1](#api-http-multiplexed-stream-h)），覆盖 RFC 9114 §8.1 的全部 H3 码、RFC 9204 §6 的 QPACK 码与 RFC 9297 §5.2 的 `H3_DATAGRAM_ERROR`，公开契约不暴露 nghttp3 宏或库错误码。收到的未知或保留码（`0x1f * N + 0x21`）在 `http_stream_closed_event::error_code()` 中保留原始 `std::uint64_t`（`try_http3_error()` 对未知/保留码返回 `std::nullopt`），在 `http3_transport_action_event::error()` 中原样保存在底层 `std::uint64_t` 枚举值中；按 RFC 9114 §9，未知码等价于 `H3_NO_ERROR`。
+- `http3_error_code`（底层 `std::uint64_t`）在 `RUVIA_ENABLE_HTTP3` 开启时定义于 [`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)。完整枚举值和未知码处理规则见 [11.1.1](#api-http-multiplexed-stream-h)。公开契约不暴露 nghttp3 宏或库错误码。
 - `http3_frame_type` 定义于 [`"ruvia/http3_observation.h"`](#api-http3-observation-h)（由本头公开包含）。
 
 `http3_transport_status`（底层 `std::uint8_t`）是 QUIC 拥有者驱动编解码器输入输出（`read_stream()`、`read_datagram()`、`peek_output()` 及流记账调用）的结果：
@@ -9528,6 +9538,7 @@ class http3_transport_action_event final {
 public:
     [[nodiscard]] http_stream_id stream_id() const noexcept;
     [[nodiscard]] http3_transport_action action() const noexcept;
+    [[nodiscard]] http3_error_code received_error() const noexcept;
     [[nodiscard]] http3_error_code error() const noexcept;
     [[nodiscard]] http3_transport_action_origin origin() const noexcept;
 };
@@ -9558,6 +9569,8 @@ public:
 
 class http3_event final {
 public:
+    using stream_closed_type = http_stream_closed_event<http3_error_code>;
+
     http3_event(const http3_event&) = delete;
     http3_event& operator=(const http3_event&) = delete;
     http3_event(http3_event&&) noexcept = default;
@@ -9584,8 +9597,8 @@ public:
     const http3_transport_action_event* transport_action() const&& = delete;
     [[nodiscard]] const http3_deferred_consume_event* deferred_consume() const& noexcept RUVIA_LIFETIMEBOUND;
     const http3_deferred_consume_event* deferred_consume() const&& = delete;
-    [[nodiscard]] const http_stream_closed_event* stream_closed() const& noexcept RUVIA_LIFETIMEBOUND;
-    const http_stream_closed_event* stream_closed() const&& = delete;
+    [[nodiscard]] const stream_closed_type* stream_closed() const& noexcept RUVIA_LIFETIMEBOUND;
+    const stream_closed_type* stream_closed() const&& = delete;
     [[nodiscard]] const http_stream_request_unprocessed_event* request_unprocessed() const& noexcept RUVIA_LIFETIMEBOUND;
     const http_stream_request_unprocessed_event* request_unprocessed() const&& = delete;
     [[nodiscard]] const http3_goaway_event* goaway() const& noexcept RUVIA_LIFETIMEBOUND;
@@ -9610,7 +9623,7 @@ public:
   - `http_stream_data_event`：开启 `own_data_events_` 时拥有字节；关闭时，直接解码的 DATA 借用 `read_stream()` 的输入，QPACK 解阻后补交付的 DATA 仍由事件拥有。CONNECT 隧道字节以 `kind() == http_stream_data_kind::tunnel` 交付。`std::move(ev).take_credit()` 交出 `http_received_data_credit`，其析构归还接收额度；消费方应持有到真正读完正文。
   - `http_stream_message_end_event`：普通请求或响应的对端发送半边正常结束时发布（CONNECT 隧道接收方向结束改发 `http_stream_tunnel_end_event`）。`trailers()` 借用事件自身存储；无 Trailer 时为空。客户端收到的 Trailer 已验证并丢弃仅违反发送方 trailer 限制的字段；服务端收到解码后的普通 trailer 字段（nghttp3 拒绝 trailer 中的伪首部，RFC 9114 §4.3），交 `http_request_trailers::append_received()` 吸收。
   - `http_stream_tunnel_end_event`（经 `tunnel_end()` 取得）：对端正常结束已建立隧道的发送半边。服务端接受 CONNECT 时也可能有先前收到的 FIN 等待交付，提交成功后应继续排空事件，见[共享流事件](#api-http-multiplexed-stream-h)。
-  - `http_stream_closed_event`：**仅当 QUIC 异常退役该流（任一半边携带应用错误码）时发布一次**，从不对正常 FIN+FIN 关闭或已报告 `http_stream_request_unprocessed_event` 的流发布；可通过 `try_http3_error()` 解包已定义错误码（未知码见 `error_code()`），`source()` 报告 `local` 或 `peer`。此后该流 ID 不得再用于任何提交。
+  - `http3_event::stream_closed_type`（`http_stream_closed_event<http3_error_code>`）：HTTP/3 流异常退役时发布一次，正常 FIN+FIN 或已报告 `http_stream_request_unprocessed_event` 的流不发布。`source()` 记录首次中止的发起端，不因另一方向的回显而改变。两个方向均带码时，优先使用已知且非 `no_error` 的错误，同等时接收方向优先；两者均无错误语义时，先保留未知原始码，再退到 `no_error`。退役后不得再用该流 ID 提交。
   - `http_stream_request_unprocessed_event`（客户端）：只为尚未收到任何响应头（含 `1xx`）的流发布。GOAWAY 排除的流在 `http3_goaway_event` 之后按流号升序报告；也报告以 `H3_REQUEST_REJECTED` 拒绝的流（RFC 9114 §4.1.1、§5.2）。编解码器只为该流仍开启的方向排队本地 `H3_REQUEST_CANCELLED` 传输动作；之后不再发布该流的消息或关闭事件。
 - `http3_transport_action` / `http3_transport_action_origin` / `http3_transport_action_event`：
 
@@ -9621,7 +9634,7 @@ public:
   | `http3_transport_action_origin::local` | 编解码器要求 QUIC 拥有者发送此帧（须执行）；`http3_quic_connection` 在发布事件前已执行 |
   | `http3_transport_action_origin::peer` | 对端的帧，已应用于编解码器；禁止回显 |
 
-  `stream_id()`、`action()`、`error()`（携带的 `http3_error_code`）、`origin()` 为只读访问器。畸形消息（RFC 9114 §4.1.2）由编解码器以本地 STOP_SENDING 与 RESET_STREAM（`H3_MESSAGE_ERROR`）回应，此后没有消息事件提及该流。
+  `stream_id()`、`action()`、`received_error()`、`error()`、`origin()` 为只读访问器。执行本地动作时发送 `received_error()` 原始值；判断错误时使用 `error()`，未知码按 `no_error` 处理。畸形消息（RFC 9114 §4.1.2）由编解码器以本地 STOP_SENDING 与 RESET_STREAM（`H3_MESSAGE_ERROR`）回应，此后没有消息事件提及该流。
 - `http3_deferred_consume_event`：`read_stream()` 返回后 nghttp3 自行消费的流字节——被阻塞字段节解码后释放的分帧与 QPACK 输入，以及编解码器丢弃的 DATA（nghttp3 deferred_consume 语义）。无人持有，QUIC 拥有者应像 `credit_bytes_` 一样立即归还，不转为凭证。`http3_quic_connection` 自行处理该事件，从不发布它。
 - `http3_goaway_event`：对端发送 GOAWAY（[RFC 9114 §5.2](https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2)）。客户端收到时 `id()` 是服务端不会处理的首个请求流 ID；服务端收到时是客户端不再接受的首个推送 ID。仅对应角色的最大标识用 `std::nullopt` 表示排空预告（服务端发送 2^62−4，客户端发送 2^62−1）；即使是预告，标识本身仍在截断范围内。
 - `http3_datagram_event`：本编解码器已解码请求头的请求流上的 HTTP/3 Datagram（RFC 9297 §2.1）。`bytes()` / `text()` 为 Quarter Stream ID 之后的载荷（`const&&` 删除）：**`own_data_events_ == false`（默认）时借用传入 `read_datagram(payload)` 的外部输入缓冲**，调用方必须保持 `payload` 底层存储存活且不变，直到 `next_event()` 取出的该事件视图被消费或经 `take_*()` 提取；开启 `own_data_events_ == true`（`http3_quic_connection` 内部固定开启）时拥有字节副本。`take_bytes() &&` / `take_text() &&` 分别提取为 `std::vector<std::byte>` 或 `std::string`（跨表示或从借用视图复制时非 `noexcept`，分配失败抛 `std::bad_alloc`；成功后原事件载荷置为空视图）。仅可移动构造，不可赋值。
@@ -9859,7 +9872,9 @@ public:
 | `shutdown_stream_read(id, peer_error)` | 报告本地接收半边终止。带对端错误码时发布 `peer` 来源的 RESET_STREAM 通知；客户端尚未收到任何响应头（含 `1xx`）时，`H3_REQUEST_REJECTED` 改为发布 `http_stream_request_unprocessed_event`。`std::nullopt` 应用本地终止且不发布通知。终止关键流（控制/QPACK 流）返回 `protocol_error`，码见 `connection_error()`。 |
 | `shutdown_stream_write(id, peer_error)` | 报告本地发送半边终止，带码时发布 `peer` 来源的 STOP_SENDING 通知；其余规则同上。两个 `shutdown_stream_*` 都不发送 QUIC 帧，也不关闭相反半边；最终退役仍须调用 `close_stream()`。连接错误后返回 `closed`。 |
 | `set_max_client_streams_bidi(max_streams)` | 仅服务端：QUIC 授予的客户端双向流累计绝对上限（不是增量或并发流数），由传输层单调递增提供；客户端调用无效果。 |
-| `close_stream(id, receive_error, send_error)` | QUIC 流最终退役，附带终止两个半边的 RESET_STREAM/STOP_SENDING 应用错误码（如有）。仅当任一半边携带应用错误码（异常中止）时发布 `http_stream_closed_event`；正常 FIN+FIN 关闭不发布。 |
+| `close_stream(id, receive_error, send_error)` | QUIC 流最终退役时调用一次，分别报告接收、发送半边的应用错误码（如有）。已建立的 HTTP/3 流异常退役时发布 `http3_event::stream_closed_type`；正常 FIN+FIN 不发布。 |
+
+服务端编解码器按客户端双向请求流执行 [Rapid Reset 预算](#api-http-protocol-h)。对端首次 RESET_STREAM 或 STOP_SENDING 计一次，包括尚未解码请求头、仅在退役时报告接收方向复位的流。另一方向的中止及对本地取消的回显不重复计数。请求正常结束且 QUIC 通过 `commit_output()` 完整接受响应 FIN 后，才抵消一次已有复位；不以处理函数返回、提交响应头或收到 ACK 为准。超限的调用立即返回 `protocol_error`，`connection_error()` 为 `excessive_load`，QUIC 据此发送 CONNECTION_CLOSE。
 
 `commit_output()`、`acknowledge_output()`、`unblock_stream()`、`shutdown_stream_read()`、`shutdown_stream_write()`、`close_stream()`、`begin_drain()`、`finish_drain()` 不是 `noexcept`：nghttp3 回调期间抛出的异常或分配失败（`std::bad_alloc`）先以 `internal_error` 使连接进入致命错误（见 `connection_error()`），再原样向调用方重抛。
 
@@ -9912,17 +9927,17 @@ public:
 | `submit_priority_update(stream_id, fields)` | 仅客户端：为开启中的客户端双向请求流在控制流上排队 RFC 9218 PRIORITY_UPDATE 帧；`http_priority_fields` 见 [`"ruvia/http_priority.h"`](#api-http-priority-h)。服务端的响应优先级通过响应 `Priority` 字段表达。 |
 | `stream_priority(stream_id)` | 仅服务端：开启中请求流当前的 RFC 9218 优先级（综合请求 `Priority` 字段与 PRIORITY_UPDATE）。 |
 
-排空与连接错误（RFC 9114 §5.2，与 HTTP/2 完全对称，见 [11.1.4](#api-http-multiplexed-stream-h)）：
+排空与连接错误（RFC 9114 §5.2，跨协议词汇见 [11.1.4](#api-http-multiplexed-stream-h)）：
 
 | 成员 | 说明 |
 | --- | --- |
-| `begin_drain()` | 服务端优雅关闭第一步：发送仍接纳在途请求的 shutdown-notice GOAWAY；客户端（或已收到对端 GOAWAY 的服务端）直接发出最终 GOAWAY。连接错误后返回 `closed`。 |
-| `finish_drain()` | 至少一个往返后调用：发送最终 GOAWAY，指明不会被处理的首个请求流。连接错误后返回 `closed`。 |
+| `begin_drain()` | 服务端发送仍接纳在途请求的 shutdown-notice GOAWAY；客户端或已收到对端 GOAWAY 的服务端直接进入最终排空。未绑定控制流时返回 `invalid_state`，连接错误后返回 `closed`。 |
+| `finish_drain()` | 服务端通常在至少一个往返后调用，最终 GOAWAY 指明不再处理的首个请求流。服务端收到对端 GOAWAY 时自动回送最终 GOAWAY；若控制流尚未绑定，则在绑定成功时回送。重复调用不重复发送。未绑定控制流时返回 `invalid_state`，连接错误后返回 `closed`。 |
 | `local_draining()` | 本端已开始自身排空（`begin_drain()` / `finish_drain()`）后为 `true`。 |
 | `peer_draining()` | 收到合法对端 GOAWAY 后为 `true`。 |
 | `draining()` | `local_draining() \|\| peer_draining()`。 |
 | `drain_final()` | 本端最终 GOAWAY 已排队（`finish_drain()` 或客户端 `begin_drain()`）**或**收到合法对端 GOAWAY 后为 `true`。 |
-| `drained()` | `drain_final()`、无打开的请求流且排队的 ORIGIN 已全部交给 QUIC，不等待 ACK；本地服务端 `finish_drain()` 后还须满足 `nghttp3_conn_is_drained2()` 非零。 |
+| `drained()` | 无连接错误、`drain_final()` 且无跟踪中的请求流；服务端还要求最终 GOAWAY 已提交、排队的 ORIGIN 已全部交给 QUIC 且 `nghttp3_conn_is_drained2()` 非零。不等待 ACK。 |
 | `connection_error()` | 连接失败时的 HTTP/3 错误码，供 CONNECTION_CLOSE 使用；未失败为 `std::nullopt`。 |
 | `live_native_memory_bytes()` | 当前 `nghttp3` 原生状态占用的活跃负载字节数；由 `http3_quic_connection` 持有时反映其共享的 `ngtcp2` + `nghttp3` 合计原生负载字节数。 |
 

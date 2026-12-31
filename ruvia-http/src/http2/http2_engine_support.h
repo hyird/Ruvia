@@ -12,7 +12,6 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <nghttp2/nghttp2.h>
@@ -195,148 +194,6 @@ private:
     return count;
 }
 
-class http2_local_connection_open final {};
-
-// A server drains in two phases (RFC 9113 section 6.8). During the round trip the
-// advertised boundary is 2^31-1 and peer streams are still admitted up to
-// round_trip_stream_limit(); after the PING ACK (or that limit) the boundary is the
-// real last peer stream id and is final. A client drains in the final phase at once.
-class http2_local_connection_graceful_drain final {
-public:
-    [[nodiscard]] constexpr std::uint32_t last_stream_id() const noexcept {
-        return last_stream_id_;
-    }
-    [[nodiscard]] constexpr bool awaiting_round_trip() const noexcept {
-        return awaiting_round_trip_;
-    }
-    // Highest peer stream id still admitted while awaiting the round trip.
-    [[nodiscard]] constexpr std::uint32_t round_trip_stream_limit() const noexcept {
-        return round_trip_stream_limit_;
-    }
-    [[nodiscard]] constexpr bool locally_initiated() const noexcept {
-        return locally_initiated_;
-    }
-
-private:
-    friend class http2_local_connection_state;
-
-    constexpr http2_local_connection_graceful_drain(std::uint32_t last_stream_id, bool awaiting_round_trip, std::uint32_t round_trip_stream_limit, bool locally_initiated) noexcept :
-        last_stream_id_(last_stream_id),
-        round_trip_stream_limit_(round_trip_stream_limit),
-        awaiting_round_trip_(awaiting_round_trip),
-        locally_initiated_(locally_initiated) {}
-
-    std::uint32_t last_stream_id_;
-    std::uint32_t round_trip_stream_limit_;
-    bool awaiting_round_trip_;
-    bool locally_initiated_;
-};
-
-class http2_local_connection_fatal_failure final {
-public:
-    [[nodiscard]] constexpr http2_error_code error() const noexcept {
-        return error_;
-    }
-
-private:
-    friend class http2_local_connection_state;
-
-    constexpr http2_local_connection_fatal_failure(http2_error_code error, bool prior_local_draining, bool prior_local_drain_final) noexcept :
-        error_(error),
-        prior_local_draining_(prior_local_draining),
-        prior_local_drain_final_(prior_local_drain_final) {}
-
-    http2_error_code error_;
-    bool prior_local_draining_;
-    bool prior_local_drain_final_;
-};
-
-// The locally initiated connection lifecycle owns its GOAWAY meaning and
-// monotonic drain history. A graceful drain alone carries the advertised stream
-// boundary; a fatal protocol failure alone carries an error code, atomically
-// supersedes any earlier drain, and remembers prior drain milestones so
-// local_draining() / drain_final() remain monotonic.
-// Peer GOAWAY and preface progress are directional/orthogonal state elsewhere.
-class http2_local_connection_state final {
-public:
-    [[nodiscard]] constexpr const http2_local_connection_open* open() const& noexcept {
-        return std::get_if<http2_local_connection_open>(&state_);
-    }
-    const http2_local_connection_open* open() const&& = delete;
-
-    [[nodiscard]] constexpr const http2_local_connection_graceful_drain* graceful_drain() const& noexcept {
-        return std::get_if<http2_local_connection_graceful_drain>(&state_);
-    }
-    const http2_local_connection_graceful_drain* graceful_drain() const&& = delete;
-
-    [[nodiscard]] constexpr const http2_local_connection_fatal_failure* fatal_failure() const& noexcept {
-        return std::get_if<http2_local_connection_fatal_failure>(&state_);
-    }
-    const http2_local_connection_fatal_failure* fatal_failure() const&& = delete;
-
-    [[nodiscard]] constexpr bool local_draining() const noexcept {
-        if (const auto* drain = graceful_drain()) {
-            return drain->locally_initiated();
-        }
-        if (const auto* failure = fatal_failure()) {
-            return failure->prior_local_draining_;
-        }
-        return false;
-    }
-
-    [[nodiscard]] constexpr bool local_drain_final() const noexcept {
-        if (const auto* drain = graceful_drain()) {
-            return !drain->awaiting_round_trip();
-        }
-        if (const auto* failure = fatal_failure()) {
-            return failure->prior_local_drain_final_;
-        }
-        return false;
-    }
-
-    void mark_local_drain_requested() noexcept {
-        if (auto* drain = std::get_if<http2_local_connection_graceful_drain>(&state_)) {
-            drain->locally_initiated_ = true;
-        }
-    }
-
-    [[nodiscard]] bool begin_graceful_drain(std::uint32_t last_stream_id, bool locally_initiated) noexcept {
-        if (open() == nullptr) {
-            return false;
-        }
-        state_ = state_type(http2_local_connection_graceful_drain(last_stream_id, false, last_stream_id, locally_initiated));
-        return true;
-    }
-
-    [[nodiscard]] bool begin_round_trip_drain(std::uint32_t advertised_stream_id, std::uint32_t round_trip_stream_limit) noexcept {
-        if (open() == nullptr) {
-            return false;
-        }
-        state_ = state_type(http2_local_connection_graceful_drain(advertised_stream_id, true, round_trip_stream_limit, true));
-        return true;
-    }
-
-    [[nodiscard]] bool finish_round_trip_drain(std::uint32_t last_stream_id) noexcept {
-        const auto* drain = graceful_drain();
-        if (drain == nullptr || !drain->awaiting_round_trip()) {
-            return false;
-        }
-        state_ = state_type(http2_local_connection_graceful_drain(last_stream_id, false, last_stream_id, drain->locally_initiated()));
-        return true;
-    }
-
-    void fail(http2_error_code error) noexcept {
-        const bool was_local_draining = local_draining();
-        const bool was_local_drain_final = local_drain_final();
-        state_ = state_type(http2_local_connection_fatal_failure(error, was_local_draining, was_local_drain_final));
-    }
-
-private:
-    using state_type = std::variant<http2_local_connection_open, http2_local_connection_graceful_drain, http2_local_connection_fatal_failure>;
-
-    state_type state_;
-};
-
 // Sniffs wire-order HTTP/2 frame and header metadata for diagnostic and
 // fingerprinting observers without coupling the core engine to payload parsing.
 class http2_wire_observer final {
@@ -378,11 +235,10 @@ private:
 // Clockless deterministic DoS budgets for one HTTP/2 connection. Every limit
 // exhaustion ends the connection with GOAWAY(ENHANCE_YOUR_CALM):
 // 1. Non-progress frames (refundable on stream-advancing frames and DATA).
-// 2. Rapid-reset debt (CVE-2023-44487; refunded on cleanly completed streams).
-// 3. Peer-induced outbound control frames (PING/SETTINGS ACK, error RST_STREAM)
+// 2. Peer-induced outbound control frames (PING/SETTINGS ACK, error RST_STREAM)
 //    until output drains (Go x/net/http2 maxQueuedControlFrames) plus a
 //    lifetime cap on peer-error resets (h2 max_local_error_reset_streams).
-// 4. Lifetime cap on malformed server request heads (Pingora bound).
+// 3. Lifetime cap on malformed server request heads (Pingora bound).
 class http2_abuse_budgets final {
 public:
     static constexpr std::uint32_t max_undrained_control_frames = 1000;
@@ -413,16 +269,6 @@ public:
         non_progress_frames_ = refund >= non_progress_frames_ ? 0 : non_progress_frames_ - static_cast<std::uint32_t>(refund);
     }
 
-    [[nodiscard]] constexpr bool charge_peer_reset() noexcept {
-        return ++unprocessed_reset_debt_ <= max_unprocessed_stream_resets;
-    }
-
-    constexpr void refund_completed_stream() noexcept {
-        if (unprocessed_reset_debt_ > 0) {
-            --unprocessed_reset_debt_;
-        }
-    }
-
     [[nodiscard]] constexpr bool charge_outbound_control_ack() noexcept {
         if (undrained_control_frames_ >= max_undrained_control_frames) {
             return false;
@@ -451,7 +297,6 @@ public:
 private:
     std::uint32_t max_non_progress_frames_{0};
     std::uint32_t non_progress_frames_{0};
-    std::uint64_t unprocessed_reset_debt_{0};
     std::uint32_t undrained_control_frames_{0};
     std::uint32_t peer_error_resets_{0};
     std::uint32_t malformed_request_streams_{0};

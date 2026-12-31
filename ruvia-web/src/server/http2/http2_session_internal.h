@@ -211,7 +211,7 @@ private:
     [[nodiscard]] http2_feed_status feed_read(std::string_view bytes);
     void drain_events();
     void on_message_head(http_stream_request_head_event& message_head);
-    void on_stream_closed(const http_stream_closed_event& stream_closed) noexcept;
+    void on_stream_closed(const http_stream_closed_event<http2_error_code>& stream_closed) noexcept;
     [[nodiscard]] bool push_request(const http2_sans_io_stream_runtime& parent, http_request_head_view request);
     [[nodiscard]] bool open_stream(http_stream_request_head_event&& head, http_stream_id push_parent = 0);
     void finish_stream_handler(http2_sans_io_stream_runtime& stream) noexcept;

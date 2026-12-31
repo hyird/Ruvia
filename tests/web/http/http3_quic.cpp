@@ -611,9 +611,14 @@ TEST(Ruvia, http3_quic_engine_handshake_datagrams_credit_and_stateless_reset) {
     }
 }
 
+struct quic_peer_state final {
+    bool started_{};
+    bool defer_output_{};
+};
+
 // One real QUIC session with selectable transport limits and SETTINGS.
 template <typename handler_type>
-ruvia::task<void> serve_quic_peer(asio::ip::udp::socket& socket, SSL_CTX& context, quic_pair_options options, bool& started, handler_type handle) {
+ruvia::task<void> serve_quic_peer(asio::ip::udp::socket& socket, SSL_CTX& context, quic_pair_options options, quic_peer_state& state, handler_type handle) {
     auto tls = ruvia::http3_quic_tls_session::server(context);
     std::optional<ruvia::http3_quic_connection> connection;
     const auto local = loopback_endpoint(socket.local_endpoint().port());
@@ -642,12 +647,15 @@ ruvia::task<void> serve_quic_peer(asio::ip::udp::socket& socket, SSL_CTX& contex
             co_return;
         }
         EXPECT_EQ(input.status_, ruvia::http3_quic_status::accepted);
-        if (!started && connection->handshake_completed()) {
+        if (!state.started_ && connection->handshake_completed()) {
             EXPECT_EQ(connection->start_http3(), ruvia::http3_quic_status::accepted);
-            started = true;
+            state.started_ = true;
         }
         while (auto event = connection->next_event()) {
             handle(*connection, *event);
+        }
+        if (state.defer_output_) {
+            continue;
         }
         for (;;) {
             const auto output = connection->next_datagram(packet, now);
@@ -681,17 +689,21 @@ TEST(Ruvia, http3_client_stream_admission_timeout_preserves_active_tunnel) {
         cfg.connection_limits_.max_open_ = 1;
         cfg.http3_.max_concurrent_streams_ = 2;
         cfg.tls_.ca_file_ = identity.ca_file_;
-        bool started = false;
+        quic_peer_state state;
         ruvia::task_group tasks(loop.worker());
-        tasks.spawn(serve_quic_peer(peer, *identity.context_.native_handle(), {.max_request_streams_ = 1}, started, [](ruvia::http3_quic_connection& connection, const ruvia::http3_event& event) {
+        // Withhold all packets (including ACKs) from the first DATA until
+        // FIN. A write awaiting peer acknowledgement would deadlock here.
+        tasks.spawn(serve_quic_peer(peer, *identity.context_.native_handle(), {.max_request_streams_ = 1}, state, [&state](ruvia::http3_quic_connection& connection, const ruvia::http3_event& event) {
             if (const auto* head = event.request_head()) {
                 EXPECT_EQ(head->request_view().method_, "CONNECT");
                 ruvia::http_response response;
                 response.status(ruvia::http_status::ok);
                 EXPECT_TRUE(connection.submit_connect_response_head(head->stream_id(), response).has_value());
             } else if (const auto* data = event.data()) {
+                state.defer_output_ = true;
                 EXPECT_EQ(connection.submit_data(data->stream_id(), data->text()).status_, ruvia::http_data_submit_status::complete);
             } else if (const auto* end = event.tunnel_end()) {
+                state.defer_output_ = false;
                 EXPECT_EQ(connection.finish_stream(end->stream_id()), ruvia::http_finish_status::accepted);
             }
         }));
@@ -713,13 +725,15 @@ TEST(Ruvia, http3_client_stream_admission_timeout_preserves_active_tunnel) {
                     const auto* info = waiting.error().connection_info();
                     EXPECT_TRUE(info && info->id_ == tunnel.connection_info().id_);
                 }
+                const std::string prefix(3072, 'x');
+                co_await tunnel.stream().write(prefix);
                 co_await tunnel.stream().write("still open");
                 co_await tunnel.stream().finish();
                 std::string echoed;
                 while (auto chunk = co_await tunnel.stream().read_text()) {
                     echoed.append(*chunk);
                 }
-                EXPECT_EQ(echoed, "still open");
+                EXPECT_EQ(echoed, prefix + "still open");
             });
         } catch (...) {
             failure = std::current_exception();
@@ -769,9 +783,9 @@ TEST(Ruvia, http3_websocket_reselects_tcp_without_replaying_or_disabling_alt_svc
             ruvia::http_client_config cfg{.base_url_ = url, .dial_host_ = "127.0.0.1", .request_timeout_ = 3s, .versions_ = {.http3_ = true}};
             cfg.tls_.ca_file_ = identity.ca_file_;
             cfg.connection_limits_.max_open_ = single_slot ? 1 : 2;
-            bool started = false;
+            quic_peer_state state;
             ruvia::task_group tasks(loop.worker());
-            tasks.spawn(serve_quic_peer(alternative, *identity.context_.native_handle(), {.http3_ = {.enable_connect_protocol_ = enabled}}, started, [enabled](ruvia::http3_quic_connection& connection, const ruvia::http3_event& event) {
+            tasks.spawn(serve_quic_peer(alternative, *identity.context_.native_handle(), {.http3_ = {.enable_connect_protocol_ = enabled}}, state, [enabled](ruvia::http3_quic_connection& connection, const ruvia::http3_event& event) {
                 const auto* head = event.request_head();
                 if (!head) {
                     return;
@@ -802,7 +816,7 @@ TEST(Ruvia, http3_websocket_reselects_tcp_without_replaying_or_disabling_alt_svc
                         versions.http2_ = false;
                     }
                     auto opened = co_await client.websocket("/socket?room=1").set_header("x-client", "edge").subprotocol("chat").configure({.allow_replay_ = false, .versions_ = versions}).connect();
-                    EXPECT_TRUE(started);
+                    EXPECT_TRUE(state.started_);
                     if (enabled) {
                         EXPECT_FALSE(opened);
                         if (!opened) {

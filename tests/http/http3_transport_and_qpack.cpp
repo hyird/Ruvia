@@ -23,6 +23,7 @@
 #include "ruvia/http3_connection.h"
 #include "ruvia/http3_quic_connection.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_protocol.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_response.h"
@@ -224,13 +225,14 @@ TEST(Ruvia, http3_critical_stream_termination_and_transport_feedback) {
         ASSERT_EQ(recv_reset ? p2.server_.shutdown_stream_read(0, reserved_error) : p2.server_.shutdown_stream_write(0, reserved_error), ruvia::http3_transport_status::accepted);
         drain_events(p2.server_, l2);
         ASSERT_EQ(l2.transport_actions_.size(), 1U);
-        EXPECT_EQ(static_cast<std::uint64_t>(l2.transport_actions_[0].error()), std::uint64_t{0x1f * 7 + 0x21});
+        EXPECT_EQ(l2.transport_actions_[0].received_error(), reserved_error);
+        EXPECT_EQ(l2.transport_actions_[0].error(), ruvia::http3_error_code::no_error);
         ASSERT_EQ(p2.server_.close_stream(0, reserved_error, reserved_error), ruvia::http3_transport_status::accepted);
         l2.clear();
         drain_events(p2.server_, l2);
         ASSERT_EQ(l2.closes_.size(), 1U);
-        EXPECT_EQ(l2.closes_[0].try_http3_error(), std::nullopt);
-        EXPECT_EQ(l2.closes_[0].error_code(), std::uint64_t{0x1f * 7 + 0x21});
+        EXPECT_EQ(l2.closes_[0].received_error(), reserved_error);
+        EXPECT_EQ(l2.closes_[0].error(), ruvia::http3_error_code::no_error);
         EXPECT_EQ(l2.closes_[0].source(), ruvia::http_stream_close_source::peer);
     }
 }
@@ -335,9 +337,121 @@ TEST(Ruvia, http3_exchange_headers_separate_fin_and_close_stream_events) {
         drain_events(peers.server_, closed);
         ASSERT_EQ(closed.sequence_, "C");
         EXPECT_EQ(closed.closes_[0].stream_id(), 4U);
-        EXPECT_EQ(closed.closes_[0].try_http3_error(), std::nullopt);
-        EXPECT_EQ(closed.closes_[0].error_code(), std::uint64_t{0x1f * 7 + 0x21});
+        EXPECT_EQ(closed.closes_[0].received_error(), reserved_error);
+        EXPECT_EQ(closed.closes_[0].error(), ruvia::http3_error_code::no_error);
         EXPECT_EQ(closed.closes_[0].source(), ruvia::http_stream_close_source::peer);
+    }
+}
+
+TEST(Ruvia, http3_close_prefers_known_failures_without_reinterpreting_http2_codes) {
+    using code = ruvia::http3_error_code;
+    constexpr auto unknown = static_cast<code>(0x01);  // HTTP/2 PROTOCOL_ERROR
+    struct close_case final {
+        code rx_;
+        code tx_;
+        code received_;
+        code effective_;
+    };
+    for (const auto test : std::array{
+             close_case{unknown, code::no_error, unknown, code::no_error},
+             close_case{code::no_error, unknown, unknown, code::no_error},
+             close_case{unknown, code::message_error, code::message_error, code::message_error},
+             close_case{code::request_cancelled, unknown, code::request_cancelled, code::request_cancelled},
+             close_case{code::datagram_error, code::qpack_encoder_stream_error, code::datagram_error, code::datagram_error},
+         }) {
+        http3_peers peers;
+        http3_event_log request, log;
+        ASSERT_TRUE(peers.send_request(0, get_request_head, false, request));
+        ASSERT_EQ(peers.server_.shutdown_stream_write(0, test.tx_), ruvia::http3_transport_status::accepted);
+        ASSERT_EQ(peers.server_.shutdown_stream_read(0), ruvia::http3_transport_status::accepted);
+        ASSERT_EQ(peers.server_.close_stream(0, test.rx_, test.tx_), ruvia::http3_transport_status::accepted);
+        drain_events(peers.server_, log);
+        ASSERT_EQ(log.sequence_, "TC");
+        EXPECT_EQ(log.closes_[0].received_error(), test.received_);
+        EXPECT_EQ(log.closes_[0].error(), test.effective_);
+        EXPECT_EQ(log.closes_[0].source(), ruvia::http_stream_close_source::peer);
+    }
+}
+
+TEST(Ruvia, http3_rapid_reset_debt_counts_streams_and_only_refunds_the_second_fin) {
+    using status = ruvia::http3_transport_status;
+    constexpr auto cancelled = ruvia::http3_error_code::request_cancelled;
+    for (const bool response_first : {false, true}) {
+        SCOPED_TRACE(response_first);
+        http3_peers peers({.settings_ = {.qpack_max_dtable_capacity_ = 0}}, {.settings_ = {.qpack_max_dtable_capacity_ = 0}});
+        auto& server = peers.server_;
+        server.set_max_client_streams_bidi(ruvia::max_unprocessed_stream_resets + 8);
+        http3_event_log requests, responses;
+        // A completed exchange at zero debt cannot pay for a later reset.
+        ASSERT_TRUE(peers.send_request(0, get_request_head, true, requests));
+        ASSERT_TRUE(submit_no_content_response(server, 0).has_value());
+        ASSERT_TRUE(peers.to_client(responses));
+        ASSERT_EQ(server.close_stream(0, std::nullopt, std::nullopt), status::accepted);
+
+        ASSERT_TRUE(peers.send_request(4, get_request_head, !response_first, requests));
+        ASSERT_TRUE(peers.send_request(8, get_request_head, !response_first, requests));
+        ASSERT_TRUE(peers.send_request(12, get_request_head, false, requests));
+        ASSERT_TRUE(peers.send_request(16, get_request_head, false, requests));
+        // Neither a local cancellation nor its peer echo consumes a slot.
+        ASSERT_EQ(server.shutdown_stream_read(12), status::accepted);
+        ASSERT_EQ(server.shutdown_stream_write(12, cancelled), status::accepted);
+        ASSERT_EQ(server.close_stream(12, cancelled, cancelled), status::accepted);
+        drain_events(server, requests);
+        ASSERT_EQ(requests.closes_.size(), 1U);
+        EXPECT_EQ(requests.closes_.front().source(), ruvia::http_stream_close_source::local);
+
+        // STOP_SENDING and RESET_STREAM can both precede the first header.
+        // Either order consumes just one slot, even after QUIC retirement.
+        const auto reset = [&](ruvia::http_stream_id id) {
+            if (response_first) {
+                ASSERT_EQ(server.shutdown_stream_read(id, cancelled), status::accepted);
+            }
+            ASSERT_EQ(server.shutdown_stream_write(id, cancelled), status::accepted);
+            if (!response_first) {
+                ASSERT_EQ(server.shutdown_stream_read(id, cancelled), status::accepted);
+            }
+            ASSERT_EQ(server.close_stream(id, cancelled, cancelled), status::accepted);
+            drain_events(server);
+        };
+        // No native stream exists for this reset, reported only at retirement.
+        ASSERT_EQ(server.close_stream(20, cancelled, std::nullopt), status::accepted);
+        ruvia::http_stream_id next = 24;
+        for (std::uint32_t i = 1; i < ruvia::max_unprocessed_stream_resets; ++i, next += 4) {
+            ASSERT_NO_FATAL_FAILURE(reset(next));
+        }
+
+        ASSERT_TRUE(submit_no_content_response(server, 4).has_value());
+        std::vector<http3_withheld_acknowledgement> withheld;
+        ASSERT_TRUE(peers.to_client(responses, &withheld));
+        ASSERT_TRUE(responses.ended(4));
+        if (response_first) {
+            ASSERT_FALSE(requests.ended(4));
+            ASSERT_EQ(peers.client_.finish_stream(4), ruvia::http_finish_status::accepted);
+            ASSERT_TRUE(peers.to_server(requests));
+            ASSERT_TRUE(requests.ended(4));
+        }
+        // The second FIN repays one reset, without waiting for ACK or retirement.
+        ASSERT_NO_FATAL_FAILURE(reset(next));
+        ASSERT_TRUE(acknowledge_http3(server, withheld));
+        ASSERT_EQ(server.close_stream(4, std::nullopt, std::nullopt), status::accepted);
+
+        ASSERT_TRUE(peers.to_client(responses));
+        ASSERT_TRUE(submit_no_content_response(server, 8).has_value());
+        if (response_first) {
+            ASSERT_TRUE(peers.to_client(responses));
+            ASSERT_TRUE(responses.ended(8) && !requests.ended(8));
+        } else {
+            ruvia::http3_stream_output output;
+            ASSERT_EQ(server.peek_output(4096, output).status_, status::accepted);
+            ASSERT_TRUE(output.stream_id_ == 8 && output.fin_ && output.byte_size() > 1);
+            ASSERT_EQ(server.commit_output(8, output.byte_size() - 1), status::accepted);
+        }
+        // Neither one completed direction nor a partial FIN repays a reset.
+        const auto overflow = response_first ? server.shutdown_stream_write(next + 4, cancelled) : server.close_stream(16, cancelled, std::nullopt);
+        EXPECT_EQ(overflow, status::protocol_error);
+        EXPECT_EQ(server.connection_error(), ruvia::http3_error_code::excessive_load);
+        EXPECT_EQ(server.shutdown_stream_read(next + 4, cancelled), status::closed);
+        EXPECT_EQ(server.finish_drain(), ruvia::http_submit_status::closed);
     }
 }
 
@@ -479,6 +593,30 @@ TEST(Ruvia, http3_control_bind_settings_limits_and_unbound_drain_checks) {
     ASSERT_TRUE(peers.send_request(0, get_request_head, true, server));
     EXPECT_EQ(peers.server_.begin_drain(), ruvia::http_submit_status::accepted);
     EXPECT_EQ(peers.server_.finish_drain(), ruvia::http_submit_status::accepted);
+}
+
+TEST(Ruvia, http3_peer_drain_before_binding_replies_once_and_preserves_drain_history) {
+    http3_peers peers({}, {}, http3_peers::control_streams::unbound);
+    auto& server = peers.server_;
+    ASSERT_EQ(peers.client_.bind_control_streams(2, 6, 10), ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(peers.client_.begin_drain(), ruvia::http_submit_status::accepted);
+    http3_event_log inbound, outbound;
+    ASSERT_TRUE(peers.to_server(inbound));
+    EXPECT_TRUE(server.peer_draining() && server.drain_final() && !server.local_draining() && !server.drained());
+    EXPECT_EQ(server.begin_drain(), ruvia::http_submit_status::invalid_state);
+    ASSERT_EQ(server.bind_control_streams(3, 7, 11), ruvia::http3_transport_status::accepted);
+    ASSERT_TRUE(peers.to_client(outbound));
+    EXPECT_EQ(outbound.goaways_, (std::vector<std::optional<ruvia::http_stream_id>>{0}));
+    EXPECT_TRUE(server.drained() && !server.local_draining());
+    ASSERT_EQ(server.begin_drain(), ruvia::http_submit_status::accepted);
+    ASSERT_EQ(server.finish_drain(), ruvia::http_submit_status::accepted);
+    ASSERT_TRUE(peers.to_client(outbound));
+    EXPECT_EQ(outbound.goaways_.size(), 1U);
+    EXPECT_TRUE(server.local_draining() && server.peer_draining());
+    ASSERT_EQ(server.shutdown_stream_read(2, ruvia::http3_error_code::no_error), ruvia::http3_transport_status::protocol_error);
+    EXPECT_TRUE(server.local_draining() && server.peer_draining() && server.drain_final() && !server.drained());
+    EXPECT_EQ(server.finish_drain(), ruvia::http_submit_status::closed);
+    EXPECT_EQ(server.connection_error(), ruvia::http3_error_code::closed_critical_stream);
 }
 
 TEST(Ruvia, http3_server_and_client_drain_goaway_state_machines) {

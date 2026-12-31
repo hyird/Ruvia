@@ -77,7 +77,7 @@ TEST(Ruvia, http2_public_request_submission_refused_stream_and_status_contracts)
 
         auto c2 = prepared_client();
         const auto f2 = feed_and_log(c2, client_response_wire("", false, false) + rst_stream_frame(1, ruvia::http2_error_code::refused_stream));
-        EXPECT_TRUE(f2.log_.unprocessed_.empty() && f2.log_.closes_.size() == 1U && f2.log_.closes_[0].try_http2_error() == ruvia::http2_error_code::refused_stream);
+        EXPECT_TRUE(f2.log_.unprocessed_.empty() && f2.log_.closes_.size() == 1U && f2.log_.closes_[0].error() == ruvia::http2_error_code::refused_stream);
     }
     // 3. Server head view, explicit reset, and client stream_receive_status transitions.
     {

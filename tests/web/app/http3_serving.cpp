@@ -37,6 +37,7 @@
 #include "ruvia/context.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_connect_udp.h"
+#include "ruvia/http_protocol.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_tunnel.h"
@@ -798,7 +799,7 @@ TEST(Ruvia, a_multi_worker_app_serves_http3_and_closes_it_on_stop) {
         const auto abandon = [&] {
             client.reset_request(client.start_streaming_request("POST", "/echo"), ruvia::http3_error_code::request_cancelled);
         };
-        for (int i = 0; i != 1001; ++i) {
+        for (std::uint32_t i = 0; i != ruvia::max_unprocessed_stream_resets; ++i) {
             abandon();
         }
         EXPECT_EQ(client.request("GET", "/hello").status_, 200);

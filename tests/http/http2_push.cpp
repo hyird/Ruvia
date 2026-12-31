@@ -163,7 +163,7 @@ TEST(Ruvia, http2_push_lifecycle_cancellation_batch_reset_and_disabled_peer) {
         ASSERT_EQ(peers.client_.submit_reset(c_id, ruvia::http2_error_code::cancel), ruvia::http_submit_status::accepted);
         peers.to_server();
         const auto slog = drain_log(peers.server_);
-        ASSERT_TRUE(slog.sequence_ == "C" && slog.closes_[0].stream_id() == c_id && slog.closes_[0].try_http2_error() == ruvia::http2_error_code::cancel);
+        ASSERT_TRUE(slog.sequence_ == "C" && slog.closes_[0].stream_id() == c_id && slog.closes_[0].error() == ruvia::http2_error_code::cancel);
 
         ASSERT_TRUE(peers.server_.submit_streaming_response_head(k_id, ruvia::http_response{}, ruvia::http_response_trailer_intent::present).has_value());
         ASSERT_EQ(peers.server_.submit_data(k_id, "a{}", ruvia::http_stream_end::keep_open, 65535).status_, ruvia::http_data_submit_status::complete);
@@ -225,7 +225,7 @@ TEST(Ruvia, http2_push_concurrency_reservation_abandonment_and_lease_retention) 
         // REFUSED_STREAM declines unopened p2 without releasing p1's slot.
         ASSERT_EQ(peers.client_.submit_reset(p2, ruvia::http2_error_code::refused_stream), ruvia::http_submit_status::accepted);
         peers.to_server();
-        ASSERT_EQ(drain_log(peers.server_).closes_[0].try_http2_error(), ruvia::http2_error_code::refused_stream);
+        ASSERT_EQ(drain_log(peers.server_).closes_[0].error(), ruvia::http2_error_code::refused_stream);
         EXPECT_TRUE(rejected_with(peers.server_.submit_streaming_response_head(p3, ruvia::http_response{}), ruvia::http_response_head_error::peer_stream_limit_reached));
 
         ASSERT_EQ(submit_buffered_response(peers.server_, p1, ruvia::http_response{}), ruvia::http_submit_status::accepted);

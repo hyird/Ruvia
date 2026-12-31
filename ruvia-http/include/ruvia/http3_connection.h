@@ -77,8 +77,11 @@ public:
     [[nodiscard]] http3_transport_action action() const noexcept {
         return action_;
     }
-    [[nodiscard]] http3_error_code error() const noexcept {
+    [[nodiscard]] http3_error_code received_error() const noexcept {
         return error_;
+    }
+    [[nodiscard]] http3_error_code error() const noexcept {
+        return effective_http_error(error_);
     }
     [[nodiscard]] http3_transport_action_origin origin() const noexcept {
         return origin_;
@@ -182,7 +185,7 @@ private:
     std::variant<std::vector<std::byte>, inline_payload, byte_view> payload_;
 };
 
-class http3_event final : public detail::http_stream_event_accessors<http3_event> {
+class http3_event final : public detail::http_stream_event_accessors<http3_event, http3_error_code> {
 public:
     http3_event(const http3_event&) = delete;
     http3_event& operator=(const http3_event&) = delete;
@@ -210,10 +213,10 @@ public:
     const http3_datagram_event* datagram() const&& = delete;
 
 private:
-    friend class detail::http_stream_event_accessors<http3_event>;
+    friend class detail::http_stream_event_accessors<http3_event, http3_error_code>;
     friend struct detail::http_stream_event_access;
     friend class http3_connection;
-    using value_type = std::variant<http_stream_request_head_event, http_stream_informational_head_event, http_stream_response_head_event, http_stream_data_event, http_stream_message_end_event, http_stream_tunnel_end_event, http3_transport_action_event, http3_deferred_consume_event, http_stream_closed_event, http_stream_request_unprocessed_event, http3_goaway_event, http3_datagram_event, http_origin_advertisement>;
+    using value_type = std::variant<http_stream_request_head_event, http_stream_informational_head_event, http_stream_response_head_event, http_stream_data_event, http_stream_message_end_event, http_stream_tunnel_end_event, http3_transport_action_event, http3_deferred_consume_event, stream_closed_type, http_stream_request_unprocessed_event, http3_goaway_event, http3_datagram_event, http_origin_advertisement>;
     template <typename event_type>
         requires(!std::same_as<std::remove_cvref_t<event_type>, http3_event>)
     explicit http3_event(event_type&& event) noexcept(std::is_nothrow_constructible_v<value_type, event_type&&>) :

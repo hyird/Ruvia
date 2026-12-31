@@ -116,12 +116,16 @@ http3_connection::impl::~impl() {
     connection_.reset();
 }
 
-http3_transport_result http3_connection::impl::fail(int library_error) noexcept {
+http3_transport_result http3_connection::impl::fail(http3_error_code error) noexcept {
     progress_.mark_wake_all();
     if (!connection_error_) {
-        connection_error_ = static_cast<http3_error_code>(nghttp3_err_infer_quic_app_error_code(library_error));
+        connection_error_ = error;
     }
     return {.status_ = http3_transport_status::protocol_error, .error_code_ = connection_error_};
+}
+
+http3_transport_result http3_connection::impl::fail(int library_error) noexcept {
+    return fail(static_cast<http3_error_code>(nghttp3_err_infer_quic_app_error_code(library_error)));
 }
 
 http3_transport_status http3_connection::impl::transport_status_from(int result) noexcept {
@@ -153,8 +157,7 @@ http_submit_status http3_connection::impl::submit_status_from(int result) noexce
 
 void http3_connection::impl::throw_if_no_memory(int result) {
     if (result == NGHTTP3_ERR_NOMEM || memory_->failed()) {
-        connection_error_ = http3_error_code::internal_error;
-        progress_.mark_wake_all();
+        (void)fail(http3_error_code::internal_error);
         memory_->throw_if_nomem(result, NGHTTP3_ERR_NOMEM);
         memory_->rethrow_if_failed();
     }
@@ -162,13 +165,11 @@ void http3_connection::impl::throw_if_no_memory(int result) {
 
 void http3_connection::impl::rethrow_callback_error() {
     if (callback_error_.has_failure()) {
-        connection_error_ = http3_error_code::internal_error;
-        progress_.mark_wake_all();
+        (void)fail(http3_error_code::internal_error);
         callback_error_.rethrow_if_failed();
     }
     if (memory_->failed()) {
-        connection_error_ = http3_error_code::internal_error;
-        progress_.mark_wake_all();
+        (void)fail(http3_error_code::internal_error);
         memory_->rethrow_if_failed();
     }
 }
@@ -229,21 +230,45 @@ void http3_connection::impl::set_write_phase(stream_state& stream, write_phase p
     stream.write_phase_ = phase;
 }
 
-void http3_connection::impl::abort_stream_read(stream_state& stream) {
-    mark_stream_read_aborted(stream);
-    if (input_stream_id_.has_value()) {
-        deferred_read_shutdowns_.push_back(stream.id_);
-        return;
+http3_transport_result http3_connection::impl::apply_shutdown(std::int64_t id, stream_halves halves) {
+    const detail::scoped_value_guard suppress(suppress_transport_callbacks_, true);
+    if (halves.write_) {
+        nghttp3_conn_shutdown_stream_write(connection_.get(), id);
     }
-    int result = 0;
-    {
-        const detail::scoped_value_guard suppress(suppress_transport_callbacks_, true);
-        result = nghttp3_conn_shutdown_stream_read(connection_.get(), stream.id_);
-    }
+    const int result = halves.read_ ? nghttp3_conn_shutdown_stream_read(connection_.get(), id) : 0;
+    rethrow_callback_error();
     throw_if_no_memory(result);
-    if (result != 0) {
-        (void)fail(result);
+    return result == 0 ? http3_transport_result{} : fail(result);
+}
+
+void http3_connection::impl::abort_stream(stream_state& stream, stream_halves halves) {
+    if (halves.read_) {
+        mark_stream_read_aborted(stream);
     }
+    if (halves.write_) {
+        mark_stream_write_aborted(stream);
+    }
+    // Neither native shutdown operation may re-enter nghttp3 from a callback.
+    if (input_stream_id_) {
+        deferred_shutdowns_.push_back({stream.id_, halves});
+    } else {
+        (void)apply_shutdown(stream.id_, halves);
+    }
+}
+
+void http3_connection::impl::refund_if_complete(const stream_state& stream) noexcept {
+    // Called when either FIN becomes final. Only the second transition can
+    // repay a reset; neither handler completion nor QUIC ACKs are a FIN.
+    if (role_ == http_connection_role::server && stream.message_.read_ended() && stream.write_phase_ == write_phase::fin_committed) {
+        reset_budget_.refund_completed_stream();
+    }
+}
+
+bool http3_connection::impl::accept_peer_abort(std::int64_t id, stream_state* stream) noexcept {
+    if (stream && !stream->note_abort(http_stream_close_source::peer)) {
+        return true;
+    }
+    return role_ != http_connection_role::server || (id & 3) != 0 || reset_budget_.charge_peer_reset();
 }
 
 http3_connection::http3_connection(const detail::http3_engine_options& options, const http3_codec_options& codec, detail::http_c_library_memory* shared_memory) {
@@ -306,16 +331,7 @@ http3_transport_status http3_connection::bind_control_streams(http_stream_id con
     impl_->local_unidirectional_output_[0].id_ = *native_control;
     impl_->local_unidirectional_output_[1].id_ = *native_encoder;
     impl_->local_unidirectional_output_[2].id_ = *native_decoder;
-    if (impl_->role_ == http_connection_role::server && impl_->drain_.peer_draining() && !impl_->drain_.final_goaway_submitted()) {
-        const int shutdown_result = nghttp3_conn_shutdown(impl_->connection_.get());
-        impl_->throw_if_no_memory(shutdown_result);
-        if (shutdown_result != 0) {
-            impl_->connection_error_ = http3_error_code::internal_error;
-            return impl_->transport_status_from(shutdown_result);
-        }
-        impl_->drain_.mark_final_submitted(false);
-    }
-    return http3_transport_status::accepted;
+    return impl_->reply_to_goaway().status_;
 }
 
 http3_transport_result http3_connection::read_stream(http_stream_id stream_id, std::span<const std::byte> bytes, http_stream_end end_stream, std::uint64_t ts_nanoseconds) & {
@@ -338,12 +354,8 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
         const bool track_bidi = impl_->role_ == http_connection_role::server || existing != nullptr;
         const bool read_aborted = existing != nullptr && existing->message_.read_aborted();
         inspector_error = impl_->raw_header_inspector_.inspect_stream(*native_id, bytes, track_bidi, read_aborted);
-    } catch (const std::bad_alloc&) {
-        (void)impl_->fail(NGHTTP3_ERR_NOMEM);
-        throw;
     } catch (...) {
-        impl_->connection_error_ = http3_error_code::internal_error;
-        impl_->progress_.mark_wake_all();
+        (void)impl_->fail(http3_error_code::internal_error);
         throw;
     }
     // Do not let nghttp3 downgrade a local field budget violation to a
@@ -356,29 +368,6 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
         const detail::scoped_value_guard input_scope(impl_->input_stream_id_, std::optional<std::int64_t>(*native_id));
         result = nghttp3_conn_read_stream2(impl_->connection_.get(), *native_id, reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size(), http_stream_ends(end_stream) ? 1 : 0, ts_nanoseconds);
     }
-    if (!impl_->deferred_read_shutdowns_.empty()) {
-        if (impl_->callback_error_.has_failure() || result < 0) {
-            impl_->deferred_read_shutdowns_.clear();
-        } else {
-            int shutdown_result = 0;
-            {
-                const detail::scoped_value_guard suppress(impl_->suppress_transport_callbacks_, true);
-                for (const auto aborted_id : impl_->deferred_read_shutdowns_) {
-                    const int r = nghttp3_conn_shutdown_stream_read(impl_->connection_.get(), aborted_id);
-                    if (r != 0) {
-                        shutdown_result = r;
-                        break;
-                    }
-                }
-            }
-            impl_->deferred_read_shutdowns_.clear();
-            impl_->rethrow_callback_error();
-            impl_->throw_if_no_memory(shutdown_result);
-            if (shutdown_result != 0) {
-                return impl_->fail(shutdown_result);
-            }
-        }
-    }
     impl_->rethrow_callback_error();
     if (result < 0) {
         impl_->throw_if_no_memory(static_cast<int>(result));
@@ -387,14 +376,15 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
     if (inspector_error < 0) {
         return impl_->fail(inspector_error);
     }
-    // A peer that sent GOAWAY opens no further streams (RFC 9114 §5.2), so a
-    // server queues its directional final GOAWAY immediately without a round trip.
-    if (impl_->role_ == http_connection_role::server && impl_->drain_.peer_draining() && !impl_->drain_.final_goaway_submitted() && impl_->control_streams_bound()) {
-        const int shutdown_result = nghttp3_conn_shutdown(impl_->connection_.get());
-        impl_->throw_if_no_memory(shutdown_result);
-        if (shutdown_result == 0) {
-            impl_->drain_.mark_final_submitted(false);
+    for (const auto& shutdown : impl_->deferred_shutdowns_) {
+        const auto applied = impl_->apply_shutdown(shutdown.id_, shutdown.halves_);
+        if (applied.status_ != http3_transport_status::accepted) {
+            return applied;
         }
+    }
+    impl_->deferred_shutdowns_.clear();
+    if (const auto reply = impl_->reply_to_goaway(); reply.status_ != http3_transport_status::accepted) {
+        return reply;
     }
     return {.credit_bytes_ = static_cast<std::size_t>(result)};
 }
@@ -533,6 +523,7 @@ http3_transport_status http3_connection::commit_output(http_stream_id stream_id,
         stream->committed_unacked_ += bytes;
         if (offer.kind_ == impl::output_kind::native_fin && bytes == offer.bytes_) {
             impl_->set_write_phase(*stream, impl::write_phase::fin_committed);
+            impl_->refund_if_complete(*stream);
         }
     }
     return http3_transport_status::accepted;
@@ -647,9 +638,7 @@ http3_transport_result http3_connection::read_datagram(std::span<const std::byte
     }
     const auto parsed = decode_quic_varint(payload);
     if (!impl_->local_settings_.enable_h3_datagram_ || !parsed || parsed->value_ > ((std::uint64_t{1} << 60) - 1)) {
-        impl_->connection_error_ = http3_error_code::datagram_error;
-        impl_->progress_.mark_wake_all();
-        return {.status_ = http3_transport_status::protocol_error, .error_code_ = impl_->connection_error_};
+        return impl_->fail(http3_error_code::datagram_error);
     }
     const auto id = parsed->value_ * 4;
     const auto* stream = impl_->find_stream(static_cast<std::int64_t>(id));
@@ -702,6 +691,11 @@ http3_transport_status http3_connection::close_stream(http_stream_id stream_id, 
     impl_->discard_output_offer(*native_id);
     std::uint32_t flags = 0;
     if (receive_error) {
+        // A reset can first be reported at retirement, even before nghttp3
+        // has seen this stream. In that case there will be no close callback.
+        if (!impl_->accept_peer_abort(*native_id, impl_->find_stream(*native_id))) {
+            return impl_->fail(http3_error_code::excessive_load).status_;
+        }
         flags |= NGHTTP3_STREAM_CLOSE_FLAG_RX_APP_ERROR_CODE_SET;
     }
     if (send_error) {
@@ -727,6 +721,28 @@ http3_transport_status http3_connection::close_stream(http_stream_id stream_id, 
     return impl_->transport_status_from(result);
 }
 
+http3_transport_result http3_connection::impl::submit_final_goaway() {
+    if (drain_.final_goaway_submitted()) {
+        return {};
+    }
+    const int result = nghttp3_conn_shutdown(connection_.get());
+    rethrow_callback_error();
+    throw_if_no_memory(result);
+    if (result != 0) {
+        return fail(result);
+    }
+    drain_.mark_final_submitted();
+    return {};
+}
+
+http3_transport_result http3_connection::impl::reply_to_goaway() {
+    // A peer GOAWAY can arrive before the local control stream is bound.
+    if (role_ == http_connection_role::server && drain_.peer_draining() && control_streams_bound()) {
+        return submit_final_goaway();
+    }
+    return {};
+}
+
 http_submit_status http3_connection::begin_drain() {
     if (impl_->connection_error_) {
         return http_submit_status::closed;
@@ -745,7 +761,7 @@ http_submit_status http3_connection::begin_drain() {
     impl_->throw_if_no_memory(result);
     const auto status = impl_->submit_status_from(result);
     if (status == http_submit_status::accepted) {
-        impl_->drain_.mark_notice_sent();
+        impl_->drain_.mark_local_draining();
     }
     return status;
 }
@@ -757,18 +773,11 @@ http_submit_status http3_connection::finish_drain() {
     if (!impl_->control_streams_bound()) {
         return http_submit_status::invalid_state;
     }
-    if (impl_->drain_.final_goaway_submitted()) {
-        impl_->drain_.mark_final_submitted(true);
-        return http_submit_status::accepted;
+    if (impl_->submit_final_goaway().status_ != http3_transport_status::accepted) {
+        return http_submit_status::closed;
     }
-    const int result = nghttp3_conn_shutdown(impl_->connection_.get());
-    impl_->rethrow_callback_error();
-    impl_->throw_if_no_memory(result);
-    const auto status = impl_->submit_status_from(result);
-    if (status == http_submit_status::accepted) {
-        impl_->drain_.mark_final_submitted(true);
-    }
-    return status;
+    impl_->drain_.mark_local_draining();
+    return http_submit_status::accepted;
 }
 
 bool http3_connection::local_draining() const noexcept {
@@ -830,7 +839,7 @@ http3_connection::impl::stream_state* http3_connection::impl::stream_for_shutdow
     try {
         return &ensure_stream(stream_id);
     } catch (const std::bad_alloc&) {
-        connection_error_ = http3_error_code::internal_error;
+        (void)fail(http3_error_code::internal_error);
         throw;
     }
 }
@@ -848,28 +857,7 @@ http3_transport_status http3_connection::shutdown_stream_read(http_stream_id str
             return status;
         }
     }
-    bool write_open = false;
-    if (auto* stream = impl_->stream_for_shutdown(*native_id)) {
-        impl_->mark_stream_read_aborted(*stream);
-        impl_->progress_.mark_stream(stream_id);
-        if (!stream->abort_source_) {
-            stream->abort_source_ = peer_error.has_value() ? http_stream_close_source::peer : http_stream_close_source::local;
-        }
-        write_open = stream->write_open_on_transport();
-    } else if ((*native_id & 2) == 0) {
-        impl_->raw_header_inspector_.abort_stream_read(*native_id);
-    }
-    int result = 0;
-    {
-        const detail::scoped_value_guard suppress(impl_->suppress_transport_callbacks_, true);
-        result = nghttp3_conn_shutdown_stream_read(impl_->connection_.get(), *native_id);
-    }
-    impl_->rethrow_callback_error();
-    impl_->throw_if_no_memory(result);
-    if (result != 0) {
-        return impl_->transport_status_from(result);
-    }
-    return impl_->publish_peer_termination(*native_id, peer_error, http3_transport_action::reset_stream, {.write_ = write_open});
+    return impl_->shutdown_stream(*native_id, peer_error, http3_transport_action::reset_stream);
 }
 
 http3_transport_status http3_connection::shutdown_stream_write(http_stream_id stream_id, std::optional<http3_error_code> peer_error) {
@@ -880,19 +868,7 @@ http3_transport_status http3_connection::shutdown_stream_write(http_stream_id st
     if ((*native_id & 2) != 0 && impl_->unidirectional_unacked(*native_id) != nullptr) {
         return impl_->fail(NGHTTP3_ERR_H3_CLOSED_CRITICAL_STREAM).status_;
     }
-    bool read_open = false;
-    if (auto* stream = impl_->stream_for_shutdown(*native_id)) {
-        impl_->abort_stream_write(*stream);
-        impl_->progress_.mark_stream(stream_id);
-        if (!stream->abort_source_) {
-            stream->abort_source_ = peer_error.has_value() ? http_stream_close_source::peer : http_stream_close_source::local;
-        }
-        read_open = stream->message_.read_open();
-    } else {
-        nghttp3_conn_shutdown_stream_write(impl_->connection_.get(), *native_id);
-    }
-    impl_->rethrow_callback_error();
-    return impl_->publish_peer_termination(*native_id, peer_error, http3_transport_action::stop_sending, {.read_ = read_open});
+    return impl_->shutdown_stream(*native_id, peer_error, http3_transport_action::stop_sending);
 }
 
 void http3_connection::set_max_client_streams_bidi(std::uint64_t max_streams) noexcept {

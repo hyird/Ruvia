@@ -346,7 +346,7 @@ TEST(Ruvia, http2_client_udp_tunnel_malformed_capsules_and_stale_session) {
                         .append("\x00\x00", 2);
                     EXPECT_EQ(c.submit_data(head->stream_id(), caps, ruvia::http_stream_end::keep_open, 65535).status_, ruvia::http_data_submit_status::complete);
                 } else if (const auto* cl = ev.stream_closed(); cl && cl->source() == ruvia::http_stream_close_source::peer) {
-                    rst_out = cl->try_http2_error();
+                    rst_out = cl->error();
                     s1_stop = true;
                 }
             });

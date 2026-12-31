@@ -77,6 +77,19 @@ TEST(Ruvia, http2_public_terminate_sends_goaway_with_error_code) {
     }
 }
 
+TEST(Ruvia, http2_unknown_reset_and_goaway_codes_are_not_http3_errors) {
+    // 0x010c is REQUEST_CANCELLED in HTTP/3, but undefined in HTTP/2.
+    constexpr auto wire = static_cast<ruvia::http2_error_code>(0x010c);
+    auto client = prepared_client();
+    auto [status, log] = feed_and_log(client, settings_frame() + rst_stream_frame(1, wire) + goaway_frame_wire(1, wire));
+    ASSERT_EQ(status, ruvia::http2_feed_status::accepted);
+    ASSERT_EQ(log.sequence_, "CG");
+    EXPECT_EQ(log.closes_[0].received_error(), wire);
+    EXPECT_EQ(log.closes_[0].error(), ruvia::http2_error_code::internal_error);
+    EXPECT_EQ(log.goaways_[0].received_error(), wire);
+    EXPECT_EQ(log.goaways_[0].error(), ruvia::http2_error_code::internal_error);
+}
+
 TEST(Ruvia, http2_public_peer_induced_stream_errors_end_in_enhance_your_calm) {
     const auto trailer = encode_headers({{"x-trailer", "1"}});
     for (const bool drain_each : {true, false}) {
@@ -144,6 +157,7 @@ TEST(Ruvia, http2_public_submit_ping_keeps_one_liveness_probe_outstanding) {
 
     const auto invalid = make_frame(ruvia::http2_frame_type::ping, 0, 1, "12345678");
     EXPECT_EQ(server.feed(invalid), ruvia::http2_feed_status::protocol_failure);
+    EXPECT_TRUE(server.local_draining() && !server.peer_draining() && !server.drain_final());
     EXPECT_EQ(server.submit_ping(), ruvia::http_submit_status::closed);
 }
 
@@ -474,7 +488,7 @@ TEST(Ruvia, http2_public_client_informational_response_contracts) {
         ASSERT_EQ(st, ruvia::http2_feed_status::accepted);
         ASSERT_EQ(log.sequence_, "C");
         EXPECT_EQ(log.closes_[0].source(), ruvia::http_stream_close_source::local);
-        EXPECT_EQ(log.closes_[0].try_http2_error(), ruvia::http2_error_code::protocol_error);
+        EXPECT_EQ(log.closes_[0].error(), ruvia::http2_error_code::protocol_error);
     }
 }
 
@@ -505,7 +519,7 @@ TEST(Ruvia, http2_public_response_ownership_trailers_statuses_and_semantics) {
         EXPECT_EQ(log.ends_.size(), malformed ? 0U : 1U);
         EXPECT_EQ(log.closes_.size(), malformed ? 1U : 0U);
         if (malformed) {
-            EXPECT_EQ(log.closes_[0].try_http2_error(), ruvia::http2_error_code::protocol_error);
+            EXPECT_EQ(log.closes_[0].error(), ruvia::http2_error_code::protocol_error);
         } else {
             EXPECT_TRUE(log.ends_[0].trailers_.empty());
         }

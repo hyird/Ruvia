@@ -29,8 +29,8 @@
 
 // The stream-level contract shared by http2_connection and http3_connection:
 // one stream identifier type (http_stream_id), one request head view, one set
-// of submission outcomes, one non-template concrete shape for every stream
-// event both protocols publish, and the receive flow-control credit.
+// of submission outcomes, shared events and receive flow-control credit.
+// A close event retains the error domain of its publishing connection.
 // Protocol-only enumerators are documented on the enumerator.
 // Both engines name and implement their drain state identically:
 // - local_draining(): this endpoint began its own drain (begin_drain() / finish_drain()).
@@ -39,10 +39,17 @@
 // - drain_final(): the final local GOAWAY is queued (finish_drain(), client
 //   begin_drain(), or HTTP/2 server round-trip completion) or a valid peer
 //   GOAWAY arrived; no further peer stream will be admitted.
-// - drained(): drain_final() and no tracked stream remains (HTTP/2: open
-//   streams plus streams awaiting returned DATA credit; HTTP/3: open request
-//   streams and, after local finish_drain(), nghttp3_conn_is_drained2()).
+// - drained(): drain_final() and no tracked stream remains, including HTTP/2
+//   streams awaiting DATA credit. HTTP/3 also requires a healthy connection
+//   and, on servers, the final GOAWAY, flushed ORIGIN and native drain.
+// A reply to peer GOAWAY is not a local drain request. Errors do not erase
+// either endpoint's drain history.
 namespace ruvia {
+
+// RFC 9113 §7: an unknown error must not trigger protocol-specific behavior.
+[[nodiscard]] constexpr http2_error_code effective_http_error(http2_error_code received) noexcept {
+    return received <= http2_error_code::http11_required ? received : http2_error_code::internal_error;
+}
 
 #ifdef RUVIA_ENABLE_HTTP3
 // HTTP/3 error codes (RFC 9114 §8.1), the QPACK codes (RFC 9204 §6) and
@@ -73,6 +80,12 @@ enum class http3_error_code : std::uint64_t {
     qpack_decoder_stream_error = 0x0202,
     datagram_error = 0x33,
 };
+
+[[nodiscard]] constexpr http3_error_code effective_http_error(http3_error_code received) noexcept {
+    const bool h3 = received >= http3_error_code::no_error && received <= http3_error_code::version_fallback;
+    const bool qpack = received >= http3_error_code::qpack_decompression_failed && received <= http3_error_code::qpack_decoder_stream_error;
+    return h3 || qpack || received == http3_error_code::datagram_error ? received : http3_error_code::no_error;
+}
 #endif  // RUVIA_ENABLE_HTTP3
 
 enum class http_connection_role : std::uint8_t {
@@ -593,9 +606,13 @@ enum class http_stream_close_source : std::uint8_t {
 // A stream terminated abnormally (reset / stop-sending / peer GOAWAY exclusion).
 // Both HTTP/2 and HTTP/3 publish this event ONLY for abnormally terminated
 // streams—never for a clean FIN/END_STREAM completion—and always supply both
-// the wire protocol error_code() (which may be NO_ERROR / H3_NO_ERROR) and the
-// initiating source(). No further event names the stream, and a stream reported
-// as request-unprocessed publishes no stream_closed event.
+// the original received_error() and the initiating source(). error() applies
+// the protocol's unknown-code rule. No further event names this stream, and
+// a stream reported as request-unprocessed publishes no stream_closed event.
+template <typename error_type>
+    requires requires(error_type code) {
+        { ::ruvia::effective_http_error(code) } -> std::same_as<error_type>;
+    }
 class http_stream_closed_event final {
 public:
     http_stream_closed_event(const http_stream_closed_event&) noexcept = default;
@@ -603,68 +620,27 @@ public:
     http_stream_closed_event(http_stream_closed_event&&) noexcept = default;
     http_stream_closed_event& operator=(http_stream_closed_event&&) = delete;
 
-    [[nodiscard]] constexpr http_protocol_version protocol() const noexcept {
-        return protocol_;
-    }
     [[nodiscard]] constexpr http_stream_id stream_id() const noexcept {
         return stream_id_;
     }
-    [[nodiscard]] constexpr std::uint64_t error_code() const noexcept {
-        return error_code_;
+    [[nodiscard]] constexpr error_type received_error() const noexcept {
+        return error_;
     }
-    [[nodiscard]] constexpr std::optional<http2_error_code> try_http2_error() const noexcept {
-        if (protocol_ != http_protocol_version::http2 || error_code_ > static_cast<std::uint64_t>(http2_error_code::http11_required)) {
-            return std::nullopt;
-        }
-        return static_cast<http2_error_code>(error_code_);
+    [[nodiscard]] constexpr error_type error() const noexcept {
+        return effective_http_error(error_);
     }
-#ifdef RUVIA_ENABLE_HTTP3
-    [[nodiscard]] constexpr std::optional<http3_error_code> try_http3_error() const noexcept {
-        if (protocol_ != http_protocol_version::http3) {
-            return std::nullopt;
-        }
-        switch (error_code_) {
-            case static_cast<std::uint64_t>(http3_error_code::datagram_error):
-            case static_cast<std::uint64_t>(http3_error_code::no_error):
-            case static_cast<std::uint64_t>(http3_error_code::general_protocol_error):
-            case static_cast<std::uint64_t>(http3_error_code::internal_error):
-            case static_cast<std::uint64_t>(http3_error_code::stream_creation_error):
-            case static_cast<std::uint64_t>(http3_error_code::closed_critical_stream):
-            case static_cast<std::uint64_t>(http3_error_code::frame_unexpected):
-            case static_cast<std::uint64_t>(http3_error_code::frame_error):
-            case static_cast<std::uint64_t>(http3_error_code::excessive_load):
-            case static_cast<std::uint64_t>(http3_error_code::id_error):
-            case static_cast<std::uint64_t>(http3_error_code::settings_error):
-            case static_cast<std::uint64_t>(http3_error_code::missing_settings):
-            case static_cast<std::uint64_t>(http3_error_code::request_rejected):
-            case static_cast<std::uint64_t>(http3_error_code::request_cancelled):
-            case static_cast<std::uint64_t>(http3_error_code::request_incomplete):
-            case static_cast<std::uint64_t>(http3_error_code::message_error):
-            case static_cast<std::uint64_t>(http3_error_code::connect_error):
-            case static_cast<std::uint64_t>(http3_error_code::version_fallback):
-            case static_cast<std::uint64_t>(http3_error_code::qpack_decompression_failed):
-            case static_cast<std::uint64_t>(http3_error_code::qpack_encoder_stream_error):
-            case static_cast<std::uint64_t>(http3_error_code::qpack_decoder_stream_error):
-                return static_cast<http3_error_code>(error_code_);
-            default:
-                return std::nullopt;
-        }
-    }
-#endif  // RUVIA_ENABLE_HTTP3
     [[nodiscard]] constexpr http_stream_close_source source() const noexcept {
         return source_;
     }
 
 private:
     friend struct detail::http_stream_event_access;
-    constexpr http_stream_closed_event(http_protocol_version protocol, http_stream_id stream_id, std::uint64_t error_code, http_stream_close_source source) noexcept :
+    constexpr http_stream_closed_event(http_stream_id stream_id, error_type error, http_stream_close_source source) noexcept :
         stream_id_(stream_id),
-        error_code_(error_code),
-        protocol_(protocol),
+        error_(error),
         source_(source) {}
     http_stream_id stream_id_;
-    std::uint64_t error_code_;
-    http_protocol_version protocol_;
+    error_type error_;
     http_stream_close_source source_;
 };
 
@@ -698,9 +674,10 @@ struct http_origin_advertisement;
 namespace detail {
 
 // Shared accessors for stream events common to http2_event and http3_event.
-template <typename derived_type>
+template <typename derived_type, typename error_type>
 class http_stream_event_accessors {
 public:
+    using stream_closed_type = http_stream_closed_event<error_type>;
     [[nodiscard]] http_stream_informational_head_event* informational_head() & noexcept RUVIA_LIFETIMEBOUND {
         return std::get_if<http_stream_informational_head_event>(&self().value_);
     }
@@ -746,10 +723,10 @@ public:
     }
     const http_stream_tunnel_end_event* tunnel_end() const&& = delete;
 
-    [[nodiscard]] const http_stream_closed_event* stream_closed() const& noexcept RUVIA_LIFETIMEBOUND {
-        return std::get_if<http_stream_closed_event>(&self().value_);
+    [[nodiscard]] const stream_closed_type* stream_closed() const& noexcept RUVIA_LIFETIMEBOUND {
+        return std::get_if<stream_closed_type>(&self().value_);
     }
-    const http_stream_closed_event* stream_closed() const&& = delete;
+    const stream_closed_type* stream_closed() const&& = delete;
 
     [[nodiscard]] const http_stream_request_unprocessed_event* request_unprocessed() const& noexcept RUVIA_LIFETIMEBOUND {
         return std::get_if<http_stream_request_unprocessed_event>(&self().value_);

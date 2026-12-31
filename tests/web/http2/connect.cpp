@@ -466,7 +466,7 @@ TEST(Ruvia, http2_half_closed_ws_rejected_expectation_and_truncated_capsules) {
             co_await cli.pump();
             while (auto ev = cli.conn_.next_event()) {
                 if (const auto* cl = ev->stream_closed()) {
-                    cap_rst = cl->try_http2_error();
+                    cap_rst = cl->error();
                 }
             }
             co_await cli.flush();

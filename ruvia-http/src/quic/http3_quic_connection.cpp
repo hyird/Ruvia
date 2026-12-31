@@ -1099,7 +1099,7 @@ std::optional<http3_event> http3_quic_connection::next_event() & {
         }
         if (const auto* action = event->transport_action(); action != nullptr && action->origin() == http3_transport_action_origin::local) {
             const auto native_id = static_cast<std::int64_t>(action->stream_id());
-            const auto error = static_cast<std::uint64_t>(action->error());
+            const auto error = static_cast<std::uint64_t>(action->received_error());
             const int result = action->action() == http3_transport_action::stop_sending ? ngtcp2_conn_shutdown_stream_read(impl_->connection_.get(), 0, native_id, error) : ngtcp2_conn_shutdown_stream_write(impl_->connection_.get(), 0, native_id, error);
             impl_->rethrow_if_failed(result);
             if (result != 0 && result != NGTCP2_ERR_STREAM_NOT_FOUND) {

@@ -27,25 +27,12 @@ constexpr std::string_view http2_drain_debug = "connection draining";
 
 }  // namespace
 
-void http2_engine::submit_goaway(std::uint32_t last_stream_id) {
-    check_nghttp2(nghttp2_submit_goaway(session_.get(), NGHTTP2_FLAG_NONE, static_cast<std::int32_t>(last_stream_id), NGHTTP2_NO_ERROR, reinterpret_cast<const std::uint8_t*>(http2_drain_debug.data()), http2_drain_debug.size()));
-}
-
-void http2_engine::begin_final_drain(bool locally_initiated) {
-    if (local_connection_state_.open() == nullptr) {
+void http2_engine::submit_final_goaway() {
+    if (drain_.final_goaway_submitted()) {
         return;
     }
-    submit_goaway(last_peer_stream_id_);
-    (void)local_connection_state_.begin_graceful_drain(last_peer_stream_id_, locally_initiated);
-}
-
-void http2_engine::finish_drain_round_trip() {
-    const auto* drain = local_connection_state_.graceful_drain();
-    if (drain == nullptr || !drain->awaiting_round_trip()) {
-        return;
-    }
-    submit_goaway(last_peer_stream_id_);
-    (void)local_connection_state_.finish_round_trip_drain(last_peer_stream_id_);
+    check_nghttp2(nghttp2_submit_goaway(session_.get(), NGHTTP2_FLAG_NONE, static_cast<std::int32_t>(last_peer_stream_id_), NGHTTP2_NO_ERROR, reinterpret_cast<const std::uint8_t*>(http2_drain_debug.data()), http2_drain_debug.size()));
+    drain_.mark_final_submitted();
 }
 
 std::uint32_t http2_engine::local_setting(nghttp2_settings_id id) const noexcept {
@@ -57,7 +44,7 @@ std::uint32_t http2_engine::peer_setting(nghttp2_settings_id id) const noexcept 
 }
 
 void http2_engine::consume_received(std::uint32_t stream_id, std::size_t bytes) {
-    if (bytes == 0 || local_connection_state_.fatal_failure() != nullptr) {
+    if (bytes == 0 || connection_error_) {
         return;
     }
     check_nghttp2(nghttp2_session_consume(session_.get(), static_cast<std::int32_t>(stream_id), bytes));
@@ -120,7 +107,7 @@ void http2_engine::retire_stream_if_complete(http2_stream_state& stream) noexcep
         if (!stream.message_.received_head()) {
             return;
         }
-        abuse_budgets_.refund_completed_stream();
+        reset_budget_.refund_completed_stream();
     }
     if (stream.window_debt() == 0 && !stream.owner_reset_pending()) {
         streams_.remove(stream.id());
@@ -139,7 +126,7 @@ bool http2_engine::close_stream(http2_stream_state* stream, http_stream_close_so
     progress_.mark_stream(stream_id);
     retire_stream_if_complete(*stream);
     if (notification == close_notification_type::emit_event) {
-        events_.push(http_stream_event_access::make<http_stream_closed_event>(http_protocol_version::http2, stream_id, static_cast<std::uint64_t>(error), source_value));
+        events_.push(http_stream_event_access::make<http2_event::stream_closed_type>(stream_id, error, source_value));
     }
     return true;
 }
@@ -163,7 +150,7 @@ void http2_engine::reset_stream_for_peer_error(std::uint32_t stream_id, http2_er
 
 http2_stream_state* http2_engine::find_outbound_stream(http_stream_id stream_id) noexcept {
     const auto native_id = try_http2_stream_id(stream_id);
-    if (!native_id || local_connection_state_.fatal_failure() != nullptr) {
+    if (!native_id || connection_error_) {
         return nullptr;
     }
     auto* stream = streams_.find(*native_id);
@@ -177,7 +164,7 @@ std::optional<http_submit_status> http2_engine::local_request_admission_error() 
     if (!started_) {
         std::terminate();
     }
-    if (local_connection_state_.fatal_failure() != nullptr || local_connection_state_.local_draining() || peer_goaway_.has_value() || nghttp2_session_get_next_stream_id(session_.get()) > http2_max_stream_id) {
+    if (connection_error_ || drain_.draining() || nghttp2_session_get_next_stream_id(session_.get()) > http2_max_stream_id) {
         return http_submit_status::closed;
     }
     if (active_local_request_streams_ >= peer_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS)) {
@@ -193,7 +180,7 @@ namespace ruvia {
 http_submit_status http2_connection::submit_priority_update(http_stream_id stream_id, http_priority_fields fields_value) {
     auto& engine = *impl_;
     const auto native_id = detail::try_http2_stream_id(stream_id);
-    if (!native_id || engine.role_ != http_connection_role::client || engine.local_connection_state_.open() == nullptr || *native_id == 0 || *native_id > detail::http2_max_stream_id || ((*native_id & 1U) == 0 && *native_id > engine.highest_peer_stream_id_)) {
+    if (!native_id || engine.role_ != http_connection_role::client || engine.connection_error_ || engine.drain_.draining() || *native_id == 0 || *native_id > detail::http2_max_stream_id || ((*native_id & 1U) == 0 && *native_id > engine.highest_peer_stream_id_)) {
         return http_submit_status::invalid_state;
     }
     std::array<char, 32> encoded{};
@@ -211,7 +198,7 @@ http_submit_status http2_connection::submit_priority_update(http_stream_id strea
 
 http_submit_status http2_connection::submit_ping() {
     auto& engine = *impl_;
-    if (engine.local_connection_state_.fatal_failure() != nullptr) {
+    if (engine.connection_error_) {
         return http_submit_status::closed;
     }
     if (engine.liveness_ping_outstanding_) {
@@ -225,7 +212,7 @@ http_submit_status http2_connection::submit_ping() {
 
 http_submit_status http2_connection::submit_max_concurrent_streams(std::uint32_t limit) {
     auto& engine = *impl_;
-    if (engine.local_connection_state_.fatal_failure() != nullptr) {
+    if (engine.connection_error_) {
         return http_submit_status::closed;
     }
     if (limit > engine.local_settings_.max_concurrent_streams_) {
@@ -257,7 +244,7 @@ std::size_t http2_connection::pending_data_output_bytes(http_stream_id stream_id
 std::optional<http2_send_window_state> http2_connection::send_window_state(http_stream_id stream_id) const noexcept {
     const auto& engine = *impl_;
     const auto native_id = detail::try_http2_stream_id(stream_id);
-    if (!native_id || engine.local_connection_state_.fatal_failure() != nullptr) {
+    if (!native_id || engine.connection_error_) {
         return std::nullopt;
     }
     const auto* stream = engine.streams_.find(*native_id);
@@ -274,7 +261,7 @@ std::optional<http2_send_window_state> http2_connection::send_window_state(http_
 bool http2_connection::stream_aborted(http_stream_id stream_id) const noexcept {
     const auto& engine = *impl_;
     const auto native_id = detail::try_http2_stream_id(stream_id);
-    if (!native_id || engine.local_connection_state_.fatal_failure() != nullptr) {
+    if (!native_id || engine.connection_error_) {
         return true;
     }
     const auto* stream = engine.streams_.find(*native_id);
@@ -284,7 +271,7 @@ bool http2_connection::stream_aborted(http_stream_id stream_id) const noexcept {
 http2_stream_receive_status http2_connection::stream_receive_status(http_stream_id stream_id) const noexcept {
     const auto& engine = *impl_;
     const auto native_id = detail::try_http2_stream_id(stream_id);
-    if (!native_id || engine.local_connection_state_.fatal_failure() != nullptr) {
+    if (!native_id || engine.connection_error_) {
         return http2_stream_receive_status::closed;
     }
     const auto* current = engine.streams_.find(*native_id);
@@ -296,22 +283,19 @@ http2_stream_receive_status http2_connection::stream_receive_status(http_stream_
 
 http_submit_status http2_connection::begin_drain() {
     auto& engine = *impl_;
-    if (engine.local_connection_state_.fatal_failure() != nullptr) {
+    if (engine.connection_error_) {
         return http_submit_status::closed;
     }
-    if (engine.local_connection_state_.open() == nullptr) {
-        engine.local_connection_state_.mark_local_drain_requested();
+    if (engine.role_ == http_connection_role::client || engine.drain_.peer_draining()) {
+        return finish_drain();
+    }
+    if (engine.drain_.local_draining()) {
         return http_submit_status::accepted;
     }
-    if (engine.role_ != http_connection_role::server) {
-        engine.begin_final_drain(true);
-        engine.flush_session();
-        return http_submit_status::accepted;
-    }
-    const auto stream_budget = engine.local_settings_.max_concurrent_streams_ > detail::http2_max_stream_id / 2 ? detail::http2_max_stream_id : std::uint32_t{2} * engine.local_settings_.max_concurrent_streams_;
-    const auto round_trip_limit = engine.last_peer_stream_id_ > detail::http2_max_stream_id - stream_budget ? detail::http2_max_stream_id : engine.last_peer_stream_id_ + stream_budget;
     engine.check_nghttp2(nghttp2_submit_shutdown_notice(engine.session_.get()));
-    (void)engine.local_connection_state_.begin_round_trip_drain(detail::http2_max_stream_id, round_trip_limit);
+    engine.drain_.mark_local_draining();
+    const auto limit = engine.last_peer_stream_id_ + std::uint64_t{2} * engine.local_settings_.max_concurrent_streams_;
+    engine.round_trip_stream_limit_ = static_cast<std::uint32_t>((std::min<std::uint64_t>)(limit, detail::http2_max_stream_id));
     // Flush GOAWAY before PING: nghttp2 orders queued PINGs ahead of GOAWAY.
     engine.flush_session();
     engine.check_nghttp2(nghttp2_submit_ping(engine.session_.get(), NGHTTP2_FLAG_NONE, reinterpret_cast<const std::uint8_t*>(detail::http2_drain_ping_payload.data())));
@@ -321,15 +305,11 @@ http_submit_status http2_connection::begin_drain() {
 
 http_submit_status http2_connection::finish_drain() {
     auto& engine = *impl_;
-    if (engine.local_connection_state_.fatal_failure() != nullptr) {
+    if (engine.connection_error_) {
         return http_submit_status::closed;
     }
-    if (engine.local_connection_state_.open() != nullptr) {
-        engine.begin_final_drain(true);
-    } else {
-        engine.local_connection_state_.mark_local_drain_requested();
-        engine.finish_drain_round_trip();
-    }
+    engine.submit_final_goaway();
+    engine.drain_.mark_local_draining();
     engine.flush_session();
     return http_submit_status::accepted;
 }
@@ -340,19 +320,19 @@ void http2_connection::terminate(http2_error_code error) {
 }
 
 bool http2_connection::local_draining() const noexcept {
-    return impl_->local_connection_state_.local_draining();
+    return impl_->drain_.local_draining();
 }
 
 bool http2_connection::peer_draining() const noexcept {
-    return impl_->peer_goaway_.has_value();
+    return impl_->drain_.peer_draining();
 }
 
 bool http2_connection::draining() const noexcept {
-    return impl_->local_connection_state_.local_draining() || impl_->peer_goaway_.has_value();
+    return impl_->drain_.draining();
 }
 
 bool http2_connection::drain_final() const noexcept {
-    return impl_->local_connection_state_.local_drain_final() || impl_->peer_goaway_.has_value();
+    return impl_->drain_.drain_final();
 }
 
 bool http2_connection::drained() const noexcept {
@@ -360,8 +340,7 @@ bool http2_connection::drained() const noexcept {
 }
 
 std::optional<http2_error_code> http2_connection::connection_error() const noexcept {
-    const auto* failure = impl_->local_connection_state_.fatal_failure();
-    return failure != nullptr ? std::optional<http2_error_code>(failure->error()) : std::nullopt;
+    return impl_->connection_error_;
 }
 
 }  // namespace ruvia

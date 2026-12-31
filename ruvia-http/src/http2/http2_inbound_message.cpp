@@ -31,7 +31,7 @@ namespace ruvia::detail {
 
 int http2_engine::on_begin_headers(const nghttp2_frame& frame) {
     header_block_.reset();
-    if (local_connection_state_.fatal_failure() != nullptr) {
+    if (connection_error_) {
         return 0;
     }
     wire_observer_.on_begin_headers(static_cast<std::uint32_t>(frame.hd.stream_id));
@@ -50,9 +50,8 @@ int http2_engine::begin_request_headers(const nghttp2_frame& frame) {
     const auto stream_id = static_cast<std::uint32_t>(frame.hd.stream_id);
     const bool end_stream = (frame.hd.flags & NGHTTP2_FLAG_END_STREAM) != 0;
     if (frame.headers.cat == NGHTTP2_HCAT_REQUEST) {
-        const auto* drain = local_connection_state_.graceful_drain();
-        const bool beyond_round_trip = drain != nullptr && drain->awaiting_round_trip() && stream_id > drain->round_trip_stream_limit();
-        auto* stream = beyond_round_trip || (drain != nullptr && stream_id > drain->last_stream_id()) ? nullptr : streams_.create(stream_id);
+        const bool beyond_round_trip = drain_.awaiting_round_trip() && stream_id > round_trip_stream_limit_;
+        auto* stream = beyond_round_trip || drain_.drain_final() ? nullptr : streams_.create(stream_id);
         if (stream == nullptr) {
             // RFC 9113 §8.7: refused before any processing; the client may
             // retry. The refusal is queued ahead of a final GOAWAY because
@@ -60,7 +59,7 @@ int http2_engine::begin_request_headers(const nghttp2_frame& frame) {
             check_nghttp2(nghttp2_submit_rst_stream(session_.get(), NGHTTP2_FLAG_NONE, frame.hd.stream_id, NGHTTP2_REFUSED_STREAM));
             if (beyond_round_trip) {
                 // The final boundary is the high-water mark before this stream.
-                finish_drain_round_trip();
+                submit_final_goaway();
             }
             return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
         }
@@ -137,7 +136,7 @@ int http2_engine::begin_push_promise(const nghttp2_frame& frame) {
 }
 
 int http2_engine::on_header(const nghttp2_frame& frame, std::string_view name, std::string_view value) {
-    if (!header_block_.has_value() || local_connection_state_.fatal_failure() != nullptr) {
+    if (!header_block_.has_value() || connection_error_) {
         return 0;
     }
     wire_observer_.on_header(name, value);
@@ -293,7 +292,7 @@ int http2_engine::on_data_chunk_recv(std::uint8_t, std::uint32_t stream_id, std:
         ++received_stream_progress_;
     }
     auto* stream = streams_.find(stream_id);
-    if (local_connection_state_.fatal_failure() != nullptr || stream == nullptr || stream->is_aborted()) {
+    if (connection_error_ || stream == nullptr || stream->is_aborted()) {
         // DATA already in flight when this endpoint reset the stream still
         // consumed flow-control credit; return it at once.
         consume_received(stream_id, data.size());

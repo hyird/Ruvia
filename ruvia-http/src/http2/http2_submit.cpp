@@ -217,7 +217,7 @@ tl::expected<http_stream_request_head_event, http2_push_submit_error> http2_conn
     const auto native_id = detail::try_http2_stream_id(associated_stream_id);
     const auto* parent_value = native_id ? engine.streams_.find(*native_id) : nullptr;
     const auto promised_id = static_cast<std::uint32_t>(nghttp2_session_get_next_stream_id(engine.session_.get()));
-    if (!native_id || engine.role_ != http_connection_role::server || !engine.peer_settings_.has_value() || engine.local_connection_state_.open() == nullptr || engine.peer_goaway_ || !parent_value || parent_value->is_aborted() || (*native_id & 1U) == 0 || !parent_value->message_.received_head() || parent_value->message_.is_connect() || parent_value->message_.send_ended() || promised_id > detail::http2_max_stream_id) {
+    if (!native_id || engine.role_ != http_connection_role::server || !engine.peer_settings_.has_value() || engine.connection_error_ || engine.drain_.draining() || !parent_value || parent_value->is_aborted() || (*native_id & 1U) == 0 || !parent_value->message_.received_head() || parent_value->message_.is_connect() || parent_value->message_.send_ended() || promised_id > detail::http2_max_stream_id) {
         return tl::unexpected(http2_push_submit_error::invalid_state);
     }
     if (engine.peer_setting(NGHTTP2_SETTINGS_ENABLE_PUSH) == 0) {
@@ -257,7 +257,7 @@ http_submit_status http2_connection::submit_origin_advertisement(argument_list<s
     if (engine.role_ != http_connection_role::server) {
         return http_submit_status::invalid_state;
     }
-    if (engine.local_connection_state_.fatal_failure() != nullptr || engine.peer_goaway_) {
+    if (engine.connection_error_ || engine.drain_.peer_draining()) {
         return http_submit_status::closed;
     }
     if (!engine.peer_settings_.has_value()) {
@@ -283,7 +283,7 @@ http_submit_status http2_connection::submit_alternative_service_advertisement(ht
     if (!native_id || engine.role_ != http_connection_role::server) {
         return http_submit_status::invalid_state;
     }
-    if (engine.local_connection_state_.fatal_failure() != nullptr || (engine.peer_goaway_ && (*native_id == 0 || engine.peer_goaway_->error() != http2_error_code::no_error))) {
+    if (engine.connection_error_ || engine.peer_goaway_failed_ || (*native_id == 0 && engine.drain_.peer_draining())) {
         return http_submit_status::closed;
     }
     const auto* stream = *native_id != 0 ? engine.streams_.find(*native_id) : nullptr;
@@ -323,7 +323,7 @@ http_submit_status http2_connection::submit_reset(http_stream_id stream_id, http
     if (stream->is_aborted()) {
         return http_submit_status::closed;
     }
-    if (engine.local_connection_state_.fatal_failure() != nullptr) {
+    if (engine.connection_error_) {
         return engine.close_stream(stream, http_stream_close_source::local, http2_error_code::no_error, detail::http2_engine::close_notification_type::owner_already_knows) ? http_submit_status::accepted : http_submit_status::closed;
     }
     if ((engine.role_ == http_connection_role::server && !stream->message_.received_head()) || (stream->closed() && error != http2_error_code::protocol_error)) {
