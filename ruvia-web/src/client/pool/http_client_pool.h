@@ -296,7 +296,7 @@ private:
     [[nodiscard]] task<void> background_refresh_dns();
     void retire_unresolved(std::string_view host, std::uint16_t port, const dns_resolve_result& result) noexcept;
     [[nodiscard]] task<void> execute_into(http_client_request_storage request, operation_options options, http_client_response pin, http_client_in_flight_reservation charge);
-    [[nodiscard]] task<http_client_connection*> acquire_tcp_connection(const http_client_request_storage& request, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& state, request_admission& admission);
+    [[nodiscard]] task<http_client_connection*> acquire_tcp_connection(const http_client_request_storage& request, client_alpn offer, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& state, request_admission& admission);
     [[nodiscard]] task<void> execute_tcp_request(const http_client_request_storage& request, client_exchange_deadline_tracker& deadlines, stop_token stop, http_client_response_state& state, request_admission& admission);
     template <typename connection_type>
     class connection_use_guard final {

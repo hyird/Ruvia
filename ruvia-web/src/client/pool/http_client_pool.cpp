@@ -722,9 +722,8 @@ client_alpn http_client_pool::tcp_offer(const http_client_request_storage& reque
     return config_.scheme_ == http_scheme::http || prefers_http11_ ? client_alpn::http11 : client_alpn::negotiate;
 }
 
-task<http_client_connection*> http_client_pool::acquire_tcp_connection(const http_client_request_storage& request, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& state_value, request_admission& admission) {
+task<http_client_connection*> http_client_pool::acquire_tcp_connection(const http_client_request_storage& request, client_alpn offer, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& state_value, request_admission& admission) {
     const auto& route = request.route();
-    const auto offer = tcp_offer(request);
     const bool fresh = request.options_.fresh_connection_;
     const auto reuse_hash = fresh ? std::nullopt : std::optional(transport_route_hash(route.dial_host_, route.dial_port_, route.server_name_));
 #ifdef RUVIA_ENABLE_HTTP2
@@ -798,36 +797,49 @@ task<http_client_connection*> http_client_pool::acquire_tcp_connection(const htt
 }
 
 task<void> http_client_pool::execute_tcp_request(const http_client_request_storage& request, client_exchange_deadline_tracker& deadlines, stop_token stop, http_client_response_state& state_value, request_admission& admission) {
-    auto* const connection_value = co_await acquire_tcp_connection(request, deadlines.active_deadline(), stop, state_value, admission);
-    const connection_use_guard use(*this, *connection_value, request.options_.fresh_connection_);
     auto& ex = *state_value.exchange_control();
-    ex.connection_index_ = connection_value->index();
-    ex.connection_serial_ = connection_value->serial();
-    auto& connection = *connection_value;
-    std::optional<std::uint64_t> connected_http1_generation;
+    auto offer = tcp_offer(request);
+    for (;;) {
+        auto& connection = *(co_await acquire_tcp_connection(request, offer, deadlines.active_deadline(), stop, state_value, admission));
+        const connection_use_guard use(*this, connection, request.options_.fresh_connection_);
+        ex.connection_index_ = connection.index();
+        ex.connection_serial_ = connection.serial();
+        std::optional<std::uint64_t> connected_http1_generation;
 #ifdef RUVIA_ENABLE_HTTP2
-    if (connection.protocol_ == http_client_connection::protocol_type::http2) {
-        if (co_await connection.execute_http2(request, deadlines, stop, state_value)) {
-            co_return;
+        auto result = http2_exchange_result::use_http1;
+        if (connection.protocol_ == http_client_connection::protocol_type::http2) {
+            result = co_await connection.execute_http2(request, deadlines, stop, state_value);
+            connected_http1_generation = connection.generation_;
         }
-        connected_http1_generation = connection.generation_;
-    }
+        if (result == http2_exchange_result::use_http1) {
 #endif
-    if (co_await execute_http1(connection, request, deadlines, stop, state_value, connected_http1_generation)) {
-        co_return;
-    }
+            if (co_await execute_http1(connection, request, deadlines, stop, state_value, connected_http1_generation)) {
+                co_return;
+            }
 #ifdef RUVIA_ENABLE_HTTP2
-    if (co_await connection.execute_http2(request, deadlines, stop, state_value)) {
-        co_return;
-    }
-    bool fallback_ok = false;
-    if (prefers_http11()) {
-        fallback_ok = co_await execute_http1(connection, request, deadlines, stop, state_value, connection.generation_);
-    }
-    if (!fallback_ok) {
-        throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "upstream renegotiated the protocol repeatedly");
-    }
+            result = co_await connection.execute_http2(request, deadlines, stop, state_value);
+        }
+        switch (result) {
+            case http2_exchange_result::complete:
+                co_return;
+            case http2_exchange_result::use_http1:
+                if (prefers_http11() && co_await execute_http1(connection, request, deadlines, stop, state_value, connection.generation_)) {
+                    co_return;
+                }
+                throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "upstream renegotiated the protocol repeatedly");
+            case http2_exchange_result::extended_connect_unavailable:
+                if (!request.websocket() || offer != client_alpn::negotiate) {
+                    throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "HTTP/2 peer did not enable Extended CONNECT");
+                }
+                // No HEADERS were submitted. Release this lease before acquiring
+                // HTTP/1.1, without draining HTTP/2 or changing the pool preference.
+                ex.prepare_retry();
+                deadlines.begin_acquire();
+                offer = client_alpn::http11;
+                break;
+        }
 #endif
+    }
 }
 
 task<bool> http_client_pool::execute_http1(http_client_connection& connection_value, const http_client_request_storage& request, client_exchange_deadline_tracker& deadlines, stop_token stop_token_value, http_client_response_state& state_value, std::optional<std::uint64_t> connected_http1_generation) {

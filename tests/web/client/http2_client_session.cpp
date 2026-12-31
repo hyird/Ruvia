@@ -30,6 +30,7 @@
 #include "http_server_fixture.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/function_ref.h"
+#include "ruvia/http1_server_request.h"
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_frame.h"
@@ -41,6 +42,7 @@
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
+#include "ruvia/websocket_handshake.h"
 #include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
 
@@ -414,6 +416,115 @@ TEST(Ruvia, http_client_alpn_renegotiates_after_http2_disconnect_and_closes_on_m
     });
     SSL_CTX_set_alpn_select_cb(identity.context_.native_handle(), nullptr, nullptr);
     EXPECT_TRUE(mismatch_closed);
+}
+
+TEST(Ruvia, http2_websocket_selects_upgrade_only_before_extended_connect_submission) {
+    ruvia::test::tls_identity identity("localhost");
+    std::vector<bool> offered_h2;
+    alpn_selector_state alpn{.offered_h2_ = &offered_h2};
+    SSL_CTX_set_alpn_select_cb(identity.context_.native_handle(), select_alpn_cb, &alpn);
+    const auto serve_upgrade = [&identity](scripted_origin& origin) -> asio::awaitable<void> {
+        tls_stream stream(co_await origin.acceptor().async_accept(asio::use_awaitable), identity.context_);
+        auto watched = origin.watch_scoped(stream.lowest_layer());
+        co_await stream.async_handshake(asio::ssl::stream_base::server, asio::use_awaitable);
+        const auto head = co_await read_http_head(stream);
+        ruvia::http1_server_request_parser parser;
+        if (!parser.parse(head).holds<ruvia::decode_complete>()) {
+            throw std::runtime_error("invalid HTTP/1.1 Upgrade request");
+        }
+        const auto& request = parser.request();
+        EXPECT_EQ(request.target(), "/socket?room=1");
+        EXPECT_EQ(request.header("x-client"), "edge");
+        EXPECT_TRUE(ruvia::validate_http1_websocket_handshake(request, parser.body_plan()));
+        constexpr std::array<std::string_view, 1> protocols{"chat"};
+        const auto handshake = ruvia::prepare_http1_websocket_handshake(request, {.supported_subprotocols_ = protocols});
+        std::string response;
+        handshake.for_each_response_part([&response](std::string_view part) {
+            response.append(part);
+        });
+        response.append("\x81\x05ready", 7);
+        co_await write_bytes(stream, response);
+        (void)co_await drain_until_error(stream);
+    };
+    for (const auto enabled : std::array<std::optional<bool>, 3>{std::nullopt, false, true}) {
+        SCOPED_TRACE(enabled ? (*enabled ? "enabled" : "disabled") : "omitted");
+        offered_h2.clear();
+        run_scripted(
+            [&](scripted_origin& origin) -> asio::awaitable<void> {
+            tls_stream stream(co_await origin.acceptor().async_accept(asio::use_awaitable), identity.context_);
+            co_await stream.async_handshake(asio::ssl::stream_base::server, asio::use_awaitable);
+            if (!enabled) {
+                auto watched = origin.watch_scoped(stream.lowest_layer());
+                std::string settings;
+                ruvia::test::append_frame(settings, ruvia::http2_frame_type::settings, 0, 0, {});
+                co_await write_bytes(stream, settings);
+                (void)co_await drain_until_error(stream);
+                co_await serve_upgrade(origin);
+                co_return;
+            }
+            http2_origin_connection<tls_stream> h2(origin, std::move(stream), {.enable_connect_protocol_ = *enabled});
+            if (*enabled) {
+                auto head = co_await h2.next_request();
+                EXPECT_EQ(head.request_view().protocol_, "websocket");
+                h2.respond(std::move(head), "denied", ruvia::http_status::forbidden);
+                (void)co_await h2.flush();
+            } else {
+                auto before = co_await h2.next_request();
+                EXPECT_EQ(before.stream_id(), 1U);
+                EXPECT_EQ(before.request_view().path_, "/before");
+                h2.respond(std::move(before), "first h2");
+                (void)co_await h2.flush();
+                co_await serve_upgrade(origin);
+            }
+            auto after = co_await h2.next_request();
+            EXPECT_EQ(after.request_view().method_, "GET");
+            EXPECT_EQ(after.request_view().path_, "/after");
+            h2.respond(std::move(after), "still h2");
+            co_await h2.read_until_end();
+        },
+            [&](ruvia::http_client_config& cfg, const scripted_origin& origin, std::string& url) {
+            url = origin.url(true, "localhost");
+            cfg.base_url_ = url;
+            cfg.tls_.ca_file_ = identity.ca_file_;
+            cfg.connection_limits_.max_open_ = enabled ? 2 : 1;
+        },
+            [enabled](ruvia::http_client& client) -> ruvia::task<void> {
+            if (enabled == false) {
+                const auto strict = co_await client.executor().websocket("/strict").configure({.versions_ = ruvia::http_client_versions{.http1_ = false}}).connect();
+                EXPECT_FALSE(strict);
+                if (!strict) {
+                    EXPECT_EQ(strict.error().code(), ruvia::http_client_errc::protocol_unavailable);
+                    EXPECT_FALSE(strict.error().request_written());
+                }
+                EXPECT_EQ(co_await client_error_code(client.executor().connect("proxy.test").protocol("custom").target("/tunnel").open()), ruvia::make_error_code(ruvia::http_client_errc::protocol_unavailable));
+                auto before = unwrap_client(co_await client.executor().get("/before").send());
+                EXPECT_EQ(response_text(unwrap_client(co_await before.bytes())), "first h2");
+            }
+            {
+                auto result = co_await client.executor().websocket("/socket?room=1").set_header("X-Client", "edge").subprotocol("chat").configure({.allow_replay_ = false}).connect();
+                if (enabled.value_or(false)) {
+                    EXPECT_FALSE(result);
+                    if (!result) {
+                        EXPECT_EQ(result.error().code(), ruvia::http_client_errc::handshake_rejected);
+                        EXPECT_EQ(result.error().status(), ruvia::http_status::forbidden);
+                        EXPECT_TRUE(result.error().request_written());
+                    }
+                } else {
+                    auto socket = unwrap_client(std::move(result));
+                    EXPECT_EQ(socket.subprotocol(), "chat");
+                    const auto greeting = co_await socket.read();
+                    EXPECT_TRUE(greeting && greeting->text() == "ready");
+                }
+            }
+            if (enabled) {
+                auto after = unwrap_client(co_await client.executor().get("/after").send());
+                EXPECT_TRUE(after.protocol_version() == ruvia::http_protocol_version::http2 && after.connection_info().reused_);
+                EXPECT_EQ(response_text(unwrap_client(co_await after.bytes())), "still h2");
+            }
+        });
+        EXPECT_EQ(offered_h2, enabled.value_or(false) ? std::vector<bool>{true} : (std::vector<bool>{true, false}));
+    }
+    SSL_CTX_set_alpn_select_cb(identity.context_.native_handle(), nullptr, nullptr);
 }
 
 TEST(Ruvia, http2_client_distinguishes_bodyless_requests_from_zero_length_and_streamed_uploads) {

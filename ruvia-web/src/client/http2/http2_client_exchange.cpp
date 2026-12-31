@@ -37,6 +37,13 @@
 
 #ifdef RUVIA_ENABLE_HTTP2
 namespace ruvia::detail {
+namespace {
+
+[[nodiscard]] bool waiting_for_http2_capacity(http_submit_status status) noexcept {
+    return status == http_submit_status::peer_stream_limit_reached || status == http_submit_status::local_stream_capacity_reached;
+}
+
+}  // namespace
 
 std::optional<timeout_duration> http_client_connection::http2_write_timeout() const noexcept {
     if (http2_streams_.empty()) {
@@ -523,34 +530,17 @@ struct http_client_connection::pending_http2_head final {
     http_request_head_view head_;
 };
 
-bool http_client_connection::submit_http2_head(const http_client_request_storage& request, http2_client_stream& stream, std::optional<pending_http2_head>& pending) {
+http_submit_status http_client_connection::submit_http2_head(const http_client_request_storage& request, http2_client_stream& stream, std::optional<pending_http2_head>& pending) {
     const auto submit = [&](const http_request_head_view& head) {
-        if (stream.failed()) {
-            return true;
-        }
-        if (stream.deadlines_.expired()) {
-            stream.error_ = std::make_error_code(std::errc::timed_out);
-            return true;
-        }
         auto& connection = http2_.connection();
         const auto submitted = stream.websocket_
             ? connection.submit_websocket_request_head(stream.websocket_->negotiation_, head.scheme_, *head.authority_, head.target_, head.headers_, head.field_source_)
             : connection.submit_request_head(head);
-        if (submitted) {
-            bind_http2_stream_id(stream, *submitted);
-            return true;
+        if (!submitted) {
+            return submitted.error();
         }
-        const auto error = submitted.error();
-        if (error == http_submit_status::peer_stream_limit_reached || error == http_submit_status::local_stream_capacity_reached) {
-            return false;
-        }
-        if (error == http_submit_status::closed) {
-            stream.retry_ = true;
-            http2_.mark_draining();
-        } else {
-            stream.error_ = make_error_code(http_client_errc::invalid_request);
-        }
-        return true;
+        bind_http2_stream_id(stream, *submitted);
+        return http_submit_status::accepted;
     };
     if (pending) {
         return submit(pending->head_);
@@ -558,14 +548,14 @@ bool http_client_connection::submit_http2_head(const http_client_request_storage
     client_prepared_request_scratch scratch;
     const auto* upload = stream.state_->upload();
     const auto head = pool_.policy().prepare_request(request, upload ? &upload->config_ : nullptr, scratch);
-    if (submit(head)) {
-        return true;
+    const auto status = submit(head);
+    if (waiting_for_http2_capacity(status)) {
+        pending.emplace(head, std::move(scratch));
     }
-    pending.emplace(head, std::move(scratch));
-    return false;
+    return status;
 }
 
-task<bool> http_client_connection::execute_http2(const http_client_request_storage& request, client_exchange_deadline_tracker& deadlines, stop_token stop_token_value, http_client_response_state& state_value) {
+task<http2_exchange_result> http_client_connection::execute_http2(const http_client_request_storage& request, client_exchange_deadline_tracker& deadlines, stop_token stop_token_value, http_client_response_state& state_value) {
     if (request.is_upgrade()) {
         throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "HTTP Upgrade requires HTTP/1.1");
     }
@@ -577,7 +567,7 @@ task<bool> http_client_connection::execute_http2(const http_client_request_stora
         if (!http2_.usable()) {
             (void)co_await ensure_connected(deadlines, stop_token_value, state_value);
             if (protocol_ != protocol_type::http2) {
-                co_return false;
+                co_return http2_exchange_result::use_http1;
             }
         }
 
@@ -612,8 +602,26 @@ task<bool> http_client_connection::execute_http2(const http_client_request_stora
 
         {
             std::optional<pending_http2_head> pending;
-            while (!submit_http2_head(request, stream, pending)) {
-                co_await http2_.capacity_signal().wait();
+            while (!stream.failed()) {
+                if (stream.deadlines_.expired()) {
+                    stream.error_ = std::make_error_code(std::errc::timed_out);
+                    break;
+                }
+                const auto status = submit_http2_head(request, stream, pending);
+                if (waiting_for_http2_capacity(status)) {
+                    co_await http2_.capacity_signal().wait();
+                    continue;
+                }
+                if (status == http_submit_status::peer_capability_unavailable) {
+                    co_return http2_exchange_result::extended_connect_unavailable;
+                }
+                if (status == http_submit_status::closed) {
+                    stream.retry_ = true;
+                    http2_.mark_draining();
+                } else if (status != http_submit_status::accepted) {
+                    stream.error_ = make_error_code(http_client_errc::invalid_request);
+                }
+                break;
             }
         }
 
@@ -690,7 +698,7 @@ task<bool> http_client_connection::execute_http2(const http_client_request_stora
         if (error) {
             throw http_client_error(*error, http_client_error_message(*error));
         }
-        co_return true;
+        co_return http2_exchange_result::complete;
     }
     throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP/2 request retry exhausted");
 }

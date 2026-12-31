@@ -42,6 +42,12 @@ class http_client_response_state;
 struct http_client_websocket_handshake;
 
 #ifdef RUVIA_ENABLE_HTTP2
+enum class http2_exchange_result : std::uint8_t {
+    complete,
+    use_http1,
+    extended_connect_unavailable,
+};
+
 // One registered HTTP/2 request or push stream; a stack or driver record
 // that unregisters before its response state can be released.
 struct http2_client_stream final {
@@ -151,7 +157,7 @@ public:
     void throw_if_aborted() const;
 
 #ifdef RUVIA_ENABLE_HTTP2
-    [[nodiscard]] task<bool> execute_http2(const http_client_request_storage& request, client_exchange_deadline_tracker& deadlines, stop_token stop_token_value, http_client_response_state& state_value);
+    [[nodiscard]] task<http2_exchange_result> execute_http2(const http_client_request_storage& request, client_exchange_deadline_tracker& deadlines, stop_token stop_token_value, http_client_response_state& state_value);
     void register_http2_stream(http2_client_stream& stream);
     void bind_http2_stream_id(http2_client_stream& stream, http_stream_id stream_id);
     void remove_http2_stream(http2_client_stream& stream) noexcept;
@@ -198,8 +204,7 @@ private:
 
 #ifdef RUVIA_ENABLE_HTTP2
     struct pending_http2_head;
-    // False only while waiting for capacity. All terminal outcomes are on stream.
-    [[nodiscard]] bool submit_http2_head(const http_client_request_storage& request, http2_client_stream& stream, std::optional<pending_http2_head>& pending);
+    [[nodiscard]] http_submit_status submit_http2_head(const http_client_request_storage& request, http2_client_stream& stream, std::optional<pending_http2_head>& pending);
     [[nodiscard]] bool http2_exchange_complete(const http2_client_stream& stream) noexcept;
     void fail_http2_stream(http2_client_stream& stream, std::exception_ptr failure, bool reset_stream) noexcept;
     void wake_http2_stream(http2_client_stream& stream) noexcept;
