@@ -14,6 +14,7 @@
 
 #include "http2/http2_engine_support.h"
 #include "http2/http2_stream_state.h"
+#include "multiplexed/http_binary_connection.h"
 #include "multiplexed/http_binary_message.h"
 #include "multiplexed/http_c_library_memory.h"
 #include "multiplexed/http_received_data_target.h"
@@ -78,6 +79,7 @@ public:
     void flush_output() noexcept;
     void fail_on_nghttp2_error(int error);
     void check_nghttp2(int result);
+    bool record_failure(http2_error_code error) noexcept;
     void fail_connection(http2_error_code error);
     void discard_inbound_header_block() noexcept;
     int receive_input(std::string_view input);
@@ -134,9 +136,7 @@ public:
     void submit_owner_reset(http2_stream_state* stream, std::uint32_t stream_id, http2_error_code error);
     void reset_stream_for_peer_error(std::uint32_t stream_id, http2_error_code error);
     bool close_stream(http2_stream_state* stream, http_stream_close_source source, http2_error_code error, close_notification_type notification = close_notification_type::emit_event);
-    void finish_drain_round_trip();
-    void begin_final_drain(bool locally_initiated);
-    void submit_goaway(std::uint32_t last_stream_id);
+    void submit_final_goaway();
 
     // --- outbound submission helpers (http2_submit.cpp) ------------------------
     using outbound_fields = http_binary_field_section<nghttp2_nv, NGHTTP2_NV_FLAG_NO_INDEX, NGHTTP2_NV_FLAG_NO_COPY_NAME>;
@@ -163,7 +163,10 @@ public:
     std::optional<header_block_type> header_block_;
     c_callback_failure_slot callback_failure_;
 
-    http2_local_connection_state local_connection_state_;
+    std::optional<http2_error_code> connection_error_;
+    http_drain_state drain_;
+    bool peer_goaway_failed_{false};
+    std::uint32_t round_trip_stream_limit_{0};
     const http2_settings local_settings_;
     std::uint32_t pending_local_max_concurrent_streams_;
     http_connection_role role_;
@@ -186,8 +189,8 @@ public:
     std::uint32_t highest_peer_stream_id_{0};
     std::uint32_t active_local_request_streams_{0};
     std::uint32_t active_peer_request_streams_{0};
-    std::optional<http2_goaway_event> peer_goaway_;
 
+    http_stream_reset_budget reset_budget_;
     http2_abuse_budgets abuse_budgets_;
     std::uint64_t received_stream_progress_{0};
     http_multiplex_progress_tracker progress_;

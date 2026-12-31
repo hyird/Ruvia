@@ -99,11 +99,6 @@ public:
     [[nodiscard]] bool aborted() const noexcept {
         return aborted_;
     }
-    // Counts the stream once toward the Rapid-Reset budget: false when the
-    // peer's other direction already did.
-    [[nodiscard]] bool note_peer_abandoned() noexcept {
-        return !std::exchange(peer_abandoned_, true);
-    }
 
     // Track buffered and streaming responses from head submission, not just
     // once the handler starts waiting: FIN may already have left by then.
@@ -126,7 +121,6 @@ public:
 private:
     http3_datagram_queue<inbound_buffer_reservation> datagrams_;
     bool aborted_{false};
-    bool peer_abandoned_{false};
     bool response_write_pending_{false};
 };
 
@@ -220,7 +214,7 @@ private:
     void on_request_head(http_stream_request_head_event& event);
     void on_datagram(const http3_datagram_event& event);
     void on_stream_abort(const http3_transport_action_event& event) noexcept;
-    void on_stream_close(const http_stream_closed_event& event) noexcept;
+    void on_stream_close(const http_stream_closed_event<http3_error_code>& event) noexcept;
     void wake_output_waiters() noexcept;
 
     // Requests.
@@ -275,10 +269,6 @@ private:
     std::optional<connection_context_services> base_services_;
     worker_signal write_signal_;
     http3_stream_table streams_;
-    // Rapid Reset (CVE-2023-44487), as HTTP/2 counts it: request streams the
-    // peer abandoned against responses this connection completed.
-    std::uint64_t peer_reset_streams_{0};
-    std::uint64_t completed_responses_{0};
     lifecycle_type lifecycle_{lifecycle_type::open};
     std::optional<connection_scanner::phase> inactivity_phase_{};
     bool drain_begun_{false};

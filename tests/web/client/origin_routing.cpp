@@ -230,7 +230,7 @@ private:
                 }
                 while (auto ev = conn.next_event()) {
                     if (const auto* cl = ev->stream_closed(); cl != nullptr && cl->source() == ruvia::http_stream_close_source::peer) {
-                        obs.resets_.push_back(cl->try_http2_error().value_or(ruvia::http2_error_code::internal_error));
+                        obs.resets_.push_back(cl->error());
                     }
                     if (auto* req = ev->request_head()) {
                         const auto built = req->build_request();

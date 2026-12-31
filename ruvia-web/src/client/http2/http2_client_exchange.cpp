@@ -163,11 +163,11 @@ void http2_client_stream::cancel(client_abort_reason reason, http2_error_code er
     wake();
 }
 
-void http2_client_stream::receive(const http_stream_closed_event& event) {
+void http2_client_stream::receive(const http_stream_closed_event<http2_error_code>& event) {
     if (retry_) {
         return;
     }
-    const auto error = event.try_http2_error().value_or(http2_error_code::internal_error);
+    const auto error = event.error();
     if (done_) {
         if (auto* output = response_.output()) {
             output->stop();

@@ -27,7 +27,7 @@
 #include "ruvia/detail/http3_quic_output_access.h"
 #include "ruvia/detail/http_multiplexed_stream_access.h"
 #include "ruvia/http3_quic_connection.h"
-#include "ruvia/http_protocol.h"
+#include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
 #include "ruvia/request_stream.h"
@@ -313,7 +313,7 @@ void http3_session::receive(std::span<const std::byte> datagram, const asio::ip:
     path_interface_index_ = interface_index;
     try {
         const auto result = connection_->receive_datagram(path(path_remote_), NGTCP2_ECN_NOT_ECT, datagram, now());
-        if (result.status_ == http3_quic_status::transport_error || result.status_ == http3_quic_status::application_error || (result.transport_error_code_.has_value() && *result.transport_error_code_ != 0) || (result.application_error_code_.has_value() && *result.application_error_code_ != http3_error_code::no_error)) {
+        if (result.status_ == http3_quic_status::transport_error || result.status_ == http3_quic_status::application_error || (result.transport_error_code_.has_value() && *result.transport_error_code_ != 0) || (result.application_error_code_ && effective_http_error(*result.application_error_code_) != http3_error_code::no_error)) {
             connection_lifecycle_.set_reason(connection_close_reason::protocol_error);
         } else if (result.status_ == http3_quic_status::closed) {
             connection_lifecycle_.set_reason(connection_->stateless_reset_received() ? connection_close_reason::transport_error : connection_close_reason::peer_eof);
@@ -438,21 +438,7 @@ void http3_session::on_request_head(http_stream_request_head_event& event) {
 
 void http3_session::on_stream_abort(const http3_transport_action_event& event) noexcept {
     const auto stream_id = event.stream_id();
-    auto* stream = find_stream(stream_id);
-    // The peer abandons a request with RESET_STREAM, including one whose head
-    // never decoded; once the request ended it can only STOP_SENDING the
-    // response. A tracked stream counts once for both directions.
-    const bool abandons = event.action() == http3_transport_action::reset_stream || (stream != nullptr && stream->request_ended());
-    // Counted here, where HTTP/2 counts in its core: a QUIC stream reset is a transport action, not an HTTP/3 frame the core reads.
-    if (event.origin() == http3_transport_action_origin::peer && abandons && (stream == nullptr || stream->note_peer_abandoned())) {
-        ++peer_reset_streams_;
-        if (lifecycle_ == lifecycle_type::open && !connection_->closed() && peer_reset_streams_ > saturating_add(completed_responses_, std::uint64_t{max_unprocessed_stream_resets})) {
-            connection_lifecycle_.set_reason(connection_close_reason::protocol_error);
-            connection_->close(http3_error_code::excessive_load);
-            return;
-        }
-    }
-    if (stream != nullptr) {
+    if (auto* stream = find_stream(stream_id)) {
         // A peer RESET_STREAM only closes the request half. Stop generating
         // new response packets before its handler settles local handoffs.
         if (stream->response_write_pending() && !stream->aborted() && event.origin() == http3_transport_action_origin::peer && event.action() == http3_transport_action::reset_stream) {
@@ -466,7 +452,7 @@ void http3_session::on_stream_abort(const http3_transport_action_event& event) n
     }
 }
 
-void http3_session::on_stream_close(const http_stream_closed_event& event) noexcept {
+void http3_session::on_stream_close(const http_stream_closed_event<http3_error_code>& event) noexcept {
     auto* stream = find_stream(event.stream_id());
     if (stream == nullptr) {
         finish_drain_if_ready();
@@ -478,7 +464,7 @@ void http3_session::on_stream_close(const http_stream_closed_event& event) noexc
     }
     // Even H3_NO_ERROR can accompany a cancellation. Clean FIN+FIN
     // retirement never interrupts an outstanding local write.
-    if (stream->response_write_pending() || event.try_http3_error().value_or(http3_error_code::no_error) != http3_error_code::no_error) {
+    if (stream->response_write_pending() || event.error() != http3_error_code::no_error) {
         stream->mark_aborted();
     } else {
         stream->signal()->wake();
@@ -503,9 +489,6 @@ void http3_session::remove_stream(http_stream_id stream_id) noexcept {
 }
 
 void http3_session::finish_stream_handler(http3_stream& stream) noexcept {
-    if (!stream.aborted() && !session_.terminated()) {
-        ++completed_responses_;
-    }
     if (lifecycle_ == lifecycle_type::open) {
         if (stream.aborted()) {
             connection_->reset_stream(stream.id(), http3_error_code::request_cancelled);

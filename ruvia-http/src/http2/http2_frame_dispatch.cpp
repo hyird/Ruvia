@@ -200,7 +200,7 @@ int http2_engine::on_extension_chunk(const nghttp2_frame_hd& header, std::string
 }
 
 int http2_engine::on_frame_recv(const nghttp2_frame& frame) {
-    if (local_connection_state_.fatal_failure() != nullptr) {
+    if (connection_error_) {
         return 0;
     }
     switch (frame.hd.type) {
@@ -293,11 +293,10 @@ void http2_engine::on_ping_frame(const nghttp2_frame& frame) {
         return;
     }
     const auto payload = bytes_view(frame.ping.opaque_data, sizeof(frame.ping.opaque_data));
-    const auto* drain = local_connection_state_.graceful_drain();
     // The drain PING's ACK completes the round trip that in-flight stream
     // creation was given (RFC 9113 §6.8).
-    if (payload == http2_drain_ping_payload && drain != nullptr && drain->awaiting_round_trip()) {
-        finish_drain_round_trip();
+    if (payload == http2_drain_ping_payload && drain_.awaiting_round_trip()) {
+        submit_final_goaway();
     } else if (payload == http2_liveness_ping_payload && liveness_ping_outstanding_) {
         liveness_ping_outstanding_ = false;
     } else {
@@ -350,23 +349,20 @@ void http2_engine::on_goaway_frame(const nghttp2_frame& frame) {
     // A valid peer GOAWAY is graceful shutdown, not a local connection error. Its
     // sender opens no further streams (RFC 9113 §6.8), so our directional GOAWAY
     // follows at once without a round trip.
-    if (local_connection_state_.open() != nullptr) {
-        begin_final_drain(false);
-    } else {
-        finish_drain_round_trip();
-    }
-    peer_goaway_ = goaway;
+    drain_.mark_peer_draining();
+    peer_goaway_failed_ = goaway.error() != http2_error_code::no_error;
+    submit_final_goaway();
     progress_.mark_wake_all();
     events_.push(goaway);
     for (const auto stream_id : unprocessed_stream_ids) {
         auto* stream = streams_.find(stream_id);
         if (role_ == http_connection_role::server) {
-            (void)close_stream(stream, http_stream_close_source::peer_goaway, goaway.error());
+            (void)close_stream(stream, http_stream_close_source::peer_goaway, goaway.received_error());
             continue;
         }
         // Higher locally initiated streams were never processed and can be
         // replayed on a new connection (RFC 9113 §8.7).
-        if (close_stream(stream, http_stream_close_source::peer_goaway, goaway.error(), close_notification_type::owner_already_knows)) {
+        if (close_stream(stream, http_stream_close_source::peer_goaway, goaway.received_error(), close_notification_type::owner_already_knows)) {
             events_.push(http_stream_event_access::make<http_stream_request_unprocessed_event>(stream_id));
         }
     }
@@ -469,9 +465,7 @@ void http2_engine::on_rst_stream_frame(const nghttp2_frame& frame) {
     } else if (retired_reset_observer_ != nullptr) {
         retired_reset_observer_(retired_reset_context_, stream_id);
     }
-    // Rapid reset (CVE-2023-44487): track bounded reset debt clamped at zero
-    // so normal completed responses cannot bank unbounded burst reset credits.
-    if (!abuse_budgets_.charge_peer_reset()) {
+    if (!reset_budget_.charge_peer_reset()) {
         fail_connection(http2_error_code::enhance_your_calm);
     }
 }
@@ -492,7 +486,7 @@ int http2_engine::on_stream_close(std::uint32_t stream_id, std::uint32_t error_c
     // After a connection error the owner learns of every stream's end from
     // connection_error(); nghttp2 closing streams while tearing down (for
     // example on the GOAWAY that caused the error) is not a stream event.
-    if (stream == nullptr || stream->closed() || local_connection_state_.fatal_failure() != nullptr) {
+    if (stream == nullptr || stream->closed() || connection_error_) {
         return 0;
     }
     // nghttp2 ended a stream Ruvia still considers open: a stream error it
@@ -538,10 +532,8 @@ int http2_engine::on_frame_send(const nghttp2_frame& frame) {
     }
     // A GOAWAY carrying an error is nghttp2's own connection error (or ours,
     // already recorded); graceful drain GOAWAYs carry NO_ERROR.
-    if (frame.hd.type == NGHTTP2_GOAWAY && frame.goaway.error_code != NGHTTP2_NO_ERROR && local_connection_state_.fatal_failure() == nullptr) {
-        discard_inbound_header_block();
-        local_connection_state_.fail(static_cast<http2_error_code>(frame.goaway.error_code));
-        progress_.mark_wake_all();
+    if (frame.hd.type == NGHTTP2_GOAWAY && frame.goaway.error_code != NGHTTP2_NO_ERROR) {
+        record_failure(static_cast<http2_error_code>(frame.goaway.error_code));
     } else if (frame.hd.type == NGHTTP2_DATA && frame.hd.length == 0 && (frame.hd.flags & NGHTTP2_FLAG_END_STREAM) != 0) {
         // Only a rejected client CONNECT can owe a deferred empty FIN.
         const auto stream_id = static_cast<std::uint32_t>(frame.hd.stream_id);

@@ -18,6 +18,7 @@
 #include "http3/http3_options.h"
 #include "http3/http3_output_queue.h"
 #include "http3/http3_raw_header_inspector.h"
+#include "multiplexed/http_binary_connection.h"
 #include "multiplexed/http_binary_message.h"
 #include "multiplexed/http_binary_stream.h"
 #include "multiplexed/http_c_library_memory.h"
@@ -57,69 +58,6 @@ public:
 private:
     value_type& slot_;
     value_type previous_;
-};
-
-// Monotonic HTTP/3 graceful-drain state machine (RFC 9114 §5.2).
-// Local drain progresses open -> notice_sent (server shutdown notice) ->
-// final_submitted (final GOAWAY queued). Peer GOAWAY is orthogonal and
-// immediately makes draining()/drain_final() true without marking local_draining().
-class http3_drain_state final {
-public:
-    struct open_phase final {};
-    struct notice_sent_phase final {};
-    struct final_submitted_phase final {
-        bool locally_initiated_{false};
-    };
-
-    [[nodiscard]] bool local_draining() const noexcept {
-        if (std::holds_alternative<notice_sent_phase>(local_)) {
-            return true;
-        }
-        if (const auto* final_phase = std::get_if<final_submitted_phase>(&local_)) {
-            return final_phase->locally_initiated_;
-        }
-        return false;
-    }
-
-    [[nodiscard]] bool local_drain_final() const noexcept {
-        const auto* final_phase = std::get_if<final_submitted_phase>(&local_);
-        return final_phase != nullptr && final_phase->locally_initiated_;
-    }
-
-    [[nodiscard]] bool final_goaway_submitted() const noexcept {
-        return std::holds_alternative<final_submitted_phase>(local_);
-    }
-
-    [[nodiscard]] bool peer_draining() const noexcept {
-        return peer_draining_;
-    }
-
-    [[nodiscard]] bool draining() const noexcept {
-        return local_draining() || peer_draining_;
-    }
-
-    [[nodiscard]] bool drain_final() const noexcept {
-        return local_drain_final() || peer_draining_;
-    }
-
-    void mark_notice_sent() noexcept {
-        if (std::holds_alternative<open_phase>(local_)) {
-            local_ = notice_sent_phase{};
-        }
-    }
-
-    void mark_final_submitted(bool locally_initiated) noexcept {
-        const bool initiated = locally_initiated || local_draining();
-        local_ = final_submitted_phase{.locally_initiated_ = initiated};
-    }
-
-    void mark_peer_draining() noexcept {
-        peer_draining_ = true;
-    }
-
-private:
-    std::variant<open_phase, notice_sent_phase, final_submitted_phase> local_{open_phase{}};
-    bool peer_draining_{false};
 };
 
 }  // namespace ruvia::detail
@@ -252,6 +190,15 @@ public:
         stream_disposition disposition_{stream_disposition::normal};
         bool early_data_{false};
 
+        // The first abort owns the close source, even if QUIC later reports
+        // an error on the opposite half or echoes a local cancellation.
+        bool note_abort(http_stream_close_source source) noexcept {
+            if (abort_source_) {
+                return false;
+            }
+            abort_source_ = source;
+            return true;
+        }
         [[nodiscard]] bool write_aborted() const noexcept {
             return write_phase_ == write_phase::aborted;
         }
@@ -281,7 +228,10 @@ public:
     impl& operator=(const impl&) = delete;
 
     // --- lifecycle & status mapping (http3_connection.cpp) --------------------
+    [[nodiscard]] http3_transport_result fail(http3_error_code error) noexcept;
     [[nodiscard]] http3_transport_result fail(int library_error) noexcept;
+    [[nodiscard]] http3_transport_result submit_final_goaway();
+    [[nodiscard]] http3_transport_result reply_to_goaway();
     [[nodiscard]] http3_transport_status transport_status_from(int result) noexcept;
     // The native ID for a transport stream operation, or the status it reports
     // on a failed connection or an out-of-range ID.
@@ -310,20 +260,30 @@ public:
         }
     }
     void set_write_phase(stream_state& stream, write_phase phase) noexcept;
-    void abort_stream_write(stream_state& stream) noexcept {
+    void mark_stream_write_aborted(stream_state& stream) noexcept {
         discard_output_offer(stream.id_);
         set_write_phase(stream, write_phase::aborted);
         // QUIC can still own buffers published before the reset request.
         // Only discard DATA that has never been handed to nghttp3.
         stream.body_.discard_unprovided();
-        nghttp3_conn_shutdown_stream_write(connection_.get(), stream.id_);
     }
     void mark_stream_read_aborted(stream_state& stream) noexcept {
         abandon_header_block(stream);
         stream.message_.abort_read();
         raw_header_inspector_.abort_stream_read(stream.id_);
     }
-    void abort_stream_read(stream_state& stream);
+    struct stream_halves final {
+        bool read_{false};
+        bool write_{false};
+    };
+    struct stream_shutdown final {
+        std::int64_t id_;
+        stream_halves halves_;
+    };
+    [[nodiscard]] http3_transport_result apply_shutdown(std::int64_t id, stream_halves halves);
+    void abort_stream(stream_state& stream, stream_halves halves);
+    void refund_if_complete(const stream_state& stream) noexcept;
+    [[nodiscard]] bool accept_peer_abort(std::int64_t id, stream_state* stream) noexcept;
     [[nodiscard]] http_submit_status submit_status_from(int result) noexcept;
     void throw_if_no_memory(int result);
     void rethrow_callback_error();
@@ -366,15 +326,10 @@ public:
     [[nodiscard]] stream_state* stream_for_shutdown(std::int64_t stream_id);
 
     // --- inbound decoding & callbacks (http3_inbound.cpp) ---------------------
-    struct open_stream_halves final {
-        bool read_{false};
-        bool write_{false};
-    };
-
     void reject_received_message(stream_state& stream);
-    void report_unprocessed(stream_state& stream, open_stream_halves open_halves);
+    void report_unprocessed(stream_state& stream);
     void report_goaway_unprocessed(std::int64_t goaway_id);
-    [[nodiscard]] http3_transport_status publish_peer_termination(std::int64_t stream_id, std::optional<http3_error_code> peer_error, http3_transport_action action, open_stream_halves remaining_open);
+    [[nodiscard]] http3_transport_status shutdown_stream(std::int64_t stream_id, std::optional<http3_error_code> peer_error, http3_transport_action action);
 
     static int recv_settings_callback(nghttp3_conn*, const nghttp3_proto_settings* settings, void* user_data) noexcept;
     static int recv_data_callback(nghttp3_conn*, std::int64_t stream_id, const std::uint8_t* data, std::size_t size, void* user_data, void* stream_user_data) noexcept;
@@ -448,7 +403,7 @@ public:
     fin_ready_list fin_ready_;
     detail::http_multiplex_progress_tracker progress_;
     std::optional<std::int64_t> input_stream_id_;
-    std::vector<std::int64_t> deferred_read_shutdowns_;
+    std::vector<stream_shutdown> deferred_shutdowns_;
     detail::http3_control_extension_output control_output_;
     std::optional<http_origin_advertisement> building_origins_;
     std::uint64_t building_origin_bytes_{0};
@@ -456,7 +411,8 @@ public:
     std::size_t active_header_blocks_{0};
     std::optional<http3_error_code> connection_error_;
     detail::c_callback_failure_slot callback_error_;
-    detail::http3_drain_state drain_;
+    detail::http_drain_state drain_;
+    detail::http_stream_reset_budget reset_budget_;
     bool packet_input_{false};
     bool suppress_transport_callbacks_{false};
 };

@@ -276,13 +276,20 @@ void http2_engine::discard_inbound_header_block() noexcept {
     header_block_.reset();
 }
 
+bool http2_engine::record_failure(http2_error_code error) noexcept {
+    if (connection_error_) {
+        return false;
+    }
+    connection_error_ = error;
+    discard_inbound_header_block();
+    progress_.mark_wake_all();
+    return true;
+}
+
 void http2_engine::fail_connection(http2_error_code error) {
-    if (local_connection_state_.fatal_failure() != nullptr) {
+    if (!record_failure(error)) {
         return;
     }
-    discard_inbound_header_block();
-    local_connection_state_.fail(error);
-    progress_.mark_wake_all();
     // Queues GOAWAY(error) and makes nghttp2 ignore every later inbound frame.
     // An allocation failure here only loses the GOAWAY; the state is already terminal.
     (void)nghttp2_session_terminate_session(session_.get(), static_cast<std::uint32_t>(error));
@@ -343,11 +350,7 @@ void http2_engine::flush_session() {
         }
     } catch (...) {
         // Neither the native encoder state nor its queued bytes can roll back.
-        if (local_connection_state_.fatal_failure() == nullptr) {
-            discard_inbound_header_block();
-            local_connection_state_.fail(http2_error_code::internal_error);
-            progress_.mark_wake_all();
-        }
+        record_failure(http2_error_code::internal_error);
         throw;
     }
 }
@@ -407,7 +410,7 @@ int http2_engine::receive_input(std::string_view input) {
         if (consumed < 0) {
             return static_cast<int>(consumed);
         }
-        if (local_connection_state_.fatal_failure() != nullptr) {
+        if (connection_error_) {
             break;
         }
         // No receive callback pauses nghttp2, so it consumes the entire slice.
@@ -523,7 +526,7 @@ http2_feed_status http2_connection::feed(borrowed_text input) & {
         return http2_feed_status::events_pending;
     }
     engine.progress_.clear();
-    if (engine.local_connection_state_.fatal_failure() != nullptr) {
+    if (engine.connection_error_) {
         engine.progress_.mark_wake_all();
         return http2_feed_status::protocol_failure;
     }
@@ -541,7 +544,7 @@ http2_feed_status http2_connection::feed(borrowed_text input) & {
         }
     }
     engine.flush_session();
-    return engine.local_connection_state_.fatal_failure() != nullptr ? http2_feed_status::protocol_failure : http2_feed_status::accepted;
+    return engine.connection_error_ ? http2_feed_status::protocol_failure : http2_feed_status::accepted;
 }
 
 std::optional<http2_event> http2_connection::next_event() & {

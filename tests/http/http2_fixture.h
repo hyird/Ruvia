@@ -423,7 +423,7 @@ struct http2_event_log final {
     std::vector<data_record> data_;
     std::vector<end_record> ends_;
     std::vector<http_stream_id> tunnel_ends_;
-    std::vector<http_stream_closed_event> closes_;
+    std::vector<http2_event::stream_closed_type> closes_;
     std::vector<http2_goaway_event> goaways_;
     std::vector<http_stream_id> unprocessed_;
     std::vector<http2_push_promise_event> pushes_;

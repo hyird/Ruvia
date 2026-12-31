@@ -316,7 +316,7 @@ TEST(Ruvia, http2_public_final_response_abandons_expected_upload_without_throwin
     const auto slog = drain_log(peers.server_);
     ASSERT_EQ(slog.sequence_, "C");
     EXPECT_EQ(slog.closes_[0].stream_id(), id);
-    EXPECT_EQ(slog.closes_[0].try_http2_error(), ruvia::http2_error_code::cancel);
+    EXPECT_EQ(slog.closes_[0].error(), ruvia::http2_error_code::cancel);
     EXPECT_EQ(slog.closes_[0].source(), ruvia::http_stream_close_source::peer);
 }
 
@@ -967,7 +967,7 @@ TEST(Ruvia, http2_public_rejected_connect_deferred_fin_and_invalid_terminal_leng
         const auto fed = feed_and_log(client, wire);
         ASSERT_EQ(fed.log_.sequence_, "C");
         EXPECT_EQ(fed.log_.closes_[0].stream_id(), id);
-        EXPECT_EQ(fed.log_.closes_[0].try_http2_error(), ruvia::http2_error_code::protocol_error);
+        EXPECT_EQ(fed.log_.closes_[0].error(), ruvia::http2_error_code::protocol_error);
         const auto frames = take_frames(client);
         ASSERT_EQ(frames.size(), 2U);
         EXPECT_EQ(frames[0].header_.type_, static_cast<std::uint8_t>(ruvia::http2_frame_type::settings));
@@ -987,7 +987,7 @@ TEST(Ruvia, http2_public_client_refused_stream_after_informational_is_not_unproc
     const auto fed = feed_and_log(peers.client_, rst_stream_frame(sid, ruvia::http2_error_code::refused_stream));
     ASSERT_EQ(fed.log_.sequence_, "C");
     EXPECT_TRUE(fed.log_.unprocessed_.empty());
-    EXPECT_EQ(fed.log_.closes_[0].try_http2_error(), ruvia::http2_error_code::refused_stream);
+    EXPECT_EQ(fed.log_.closes_[0].error(), ruvia::http2_error_code::refused_stream);
 }
 
 TEST(Ruvia, http2_public_connect_content_length_semantics) {

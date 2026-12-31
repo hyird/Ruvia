@@ -24,7 +24,7 @@ struct http2_client_stream final : multiplexed_client_stream {
     ~http2_client_stream();
 
     using multiplexed_client_stream::receive;
-    void receive(const http_stream_closed_event& event);
+    void receive(const http_stream_closed_event<http2_error_code>& event);
     void receive(const http_stream_request_unprocessed_event& event) noexcept;
     [[nodiscard]] bool exchange_complete() const noexcept;
     void wake() noexcept;

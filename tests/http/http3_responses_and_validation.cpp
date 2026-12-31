@@ -1285,7 +1285,7 @@ TEST(Ruvia, http3_malformed_response_with_fin_and_qpack_stream_cancellation) {
         ASSERT_EQ(peers.client_.close_stream(0, std::nullopt, std::nullopt), ruvia::http3_transport_status::accepted);
         drain_events(peers.client_, clog);
         ASSERT_EQ(clog.closes_.size(), 1U);
-        EXPECT_EQ(clog.closes_[0].try_http3_error(), ruvia::http3_error_code::message_error);
+        EXPECT_EQ(clog.closes_[0].error(), ruvia::http3_error_code::message_error);
         EXPECT_EQ(clog.closes_[0].source(), ruvia::http_stream_close_source::local);
 
         EXPECT_EQ(receive_http3_wire_response(peers, 4, bad_wire, false, open_log).status_, ruvia::http3_transport_status::accepted);

@@ -753,7 +753,7 @@ TEST(Ruvia, http2_client_drains_trailered_stream_after_dropping_sibling) {
         }
         const auto receive = [&](const ruvia::http2_event& ev) {
             if (const auto* closed = ev.stream_closed(); closed != nullptr && closed->stream_id() == dropped.stream_id() && closed->source() == ruvia::http_stream_close_source::peer) {
-                dropped_reset = closed->try_http2_error();
+                dropped_reset = closed->error();
             }
         };
         auto next = co_await peer.next_request(receive);

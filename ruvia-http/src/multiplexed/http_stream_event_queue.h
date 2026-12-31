@@ -29,7 +29,7 @@ class http_stream_event_queue final {
         http_message_content_semantics semantics_;
     };
 
-    using signal_type = std::variant<message_end, http_stream_tunnel_end_event, http_stream_closed_event, http_stream_request_unprocessed_event, protocol_signals...>;
+    using signal_type = std::variant<message_end, http_stream_tunnel_end_event, typename event_type::stream_closed_type, http_stream_request_unprocessed_event, protocol_signals...>;
 
 public:
     [[nodiscard]] bool empty() const noexcept {

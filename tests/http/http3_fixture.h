@@ -142,7 +142,7 @@ public:
     std::vector<std::pair<ruvia::http_stream_id, std::optional<std::uint64_t>>> content_lengths_;
     std::vector<http3_message_end_record> ends_;
     std::vector<ruvia::http_stream_id> tunnel_ends_;
-    std::vector<ruvia::http_stream_closed_event> closes_;
+    std::vector<ruvia::http3_event::stream_closed_type> closes_;
     std::vector<std::optional<ruvia::http_stream_id>> goaways_;
     std::vector<ruvia::http3_transport_action_event> transport_actions_;
     std::vector<ruvia::http_stream_id> unprocessed_;

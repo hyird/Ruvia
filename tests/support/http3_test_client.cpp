@@ -574,7 +574,7 @@ struct http3_test_client::impl final {
         } else if (const auto* closed = event.stream_closed()) {
             if (auto* s = find(closed->stream_id())) {
                 s->closed_ = true;
-                const auto err = closed->try_http3_error().value_or(http3_error_code::no_error);
+                const auto err = closed->error();
                 if (!s->response_.reset_error_ && err != http3_error_code::no_error) {
                     s->response_.reset_error_ = err;
                 }

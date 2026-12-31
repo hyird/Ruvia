@@ -31,6 +31,7 @@
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_priority.h"
+#include "ruvia/http_protocol.h"
 #include "ruvia/http_request.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/operation_options.h"
@@ -228,9 +229,11 @@ task<void> http3_client_connection::session::run_stream_exchange(http3_client_st
     submit_request_head(item, request, alt_used);
     response.flags_.request_written_ = true;
     response.note_alt_svc_request_start();
-    co_await flush_stream(item);
+    item.begin_write();
+    (void)co_await item.flush_output(http_stream_end::keep_open);
+    item.end_write();
     if (!request.body().empty()) {
-        if (co_await item.send_body(request.body()) && !item.write_stopped_) {
+        if (co_await item.send_body(request.body()) && !item.failed() && !item.retry_ && !item.stop_sending_error_) {
             (void)co_await item.finish_upload();
         }
         response.exchange_control()->finish_body_write();
@@ -393,6 +396,7 @@ task<void> http3_client_connection::migrate(ip_address local_address, std::uint1
         replacement->open(requested.protocol());
         replacement->bind(requested);
         replacement->connect(self.remote_);
+        replacement->non_blocking(true);
         local = replacement->local_endpoint();
     } catch (const http_client_error&) {
         throw;

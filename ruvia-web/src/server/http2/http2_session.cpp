@@ -483,7 +483,7 @@ void http2_sans_io_session_engine::on_message_head(http_stream_request_head_even
     (void)open_stream(std::move(message_head));
 }
 
-void http2_sans_io_session_engine::on_stream_closed(const http_stream_closed_event& stream_closed) noexcept {
+void http2_sans_io_session_engine::on_stream_closed(const http_stream_closed_event<http2_error_code>& stream_closed) noexcept {
     const auto stream_id = stream_closed.stream_id();
     if (has_pushed_streams_) {
         stream_runtimes_.for_each([this, stream_id](http2_sans_io_stream_runtime& child_value) {
