@@ -48,8 +48,8 @@
 #include "worker_task_fixture.h"
 
 namespace request_stream_test {
-inline ruvia::tls_config tls_cfg(const ruvia::test::tls_identity& id) {
-    return {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}}};
+inline ruvia::server_tls_config tls_cfg(const ruvia::test::tls_identity& id) {
+    return {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}}}}};
 }
 inline ruvia::listen_config plain_cfg(std::uint16_t port) {
     return {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port, .dispatch_ = ruvia::http_dispatch::request_stream}};
@@ -367,7 +367,7 @@ template <typename fn_type>
 inline ruvia::task<void> with_client_for_target(const ruvia::worker_ref& loop, const client_target& target, const std::filesystem::path& ca_file, std::chrono::seconds timeout, fn_type fn) {
     ruvia::http_client_config cfg{.base_url_ = target.base_url_, .versions_ = target.versions_};
     if (!ca_file.empty()) {
-        cfg.tls_.ca_file_ = ca_file;
+        cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = ca_file};
     }
     cfg.request_timeout_ = timeout;
     ruvia::http_client client(loop, cfg);

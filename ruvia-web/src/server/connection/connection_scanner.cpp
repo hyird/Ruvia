@@ -14,7 +14,6 @@
 
 #include "ruvia/allocator.h"
 #include "ruvia/asio_bridge.h"
-#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
@@ -22,6 +21,7 @@
 #include "ruvia/worker_runtime.h"
 #include "ruvia/worker_timer.h"
 #include "server/connection/connection_lifecycle.h"
+#include "transport/asio_ip_endpoint.h"
 
 namespace ruvia::detail {
 

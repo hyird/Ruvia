@@ -18,13 +18,12 @@
 
 #include <asio/io_context.hpp>
 
+#include "client/client_lifecycle.h"
 #include "client/pool/http_client_config_storage.h"
 #include "client/pool/http_client_pool.h"
 #include "client/pool/http_client_registry.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/capability_scope.h"
-#include "ruvia/client_lifecycle.h"
-#include "ruvia/client_tls.h"
 #include "ruvia/detail/fnv1a.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_client_redirect.h"
@@ -35,6 +34,7 @@
 #include "ruvia/task.h"
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
+#include "transport/tls/client_tls.h"
 #include "transport/tls/tls.h"
 
 namespace ruvia::detail {

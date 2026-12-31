@@ -32,13 +32,13 @@
 
 #include "host/worker_io_completion.h"
 #include "ruvia/asio_bridge.h"
-#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/function_ref.h"
-#include "ruvia/inbound_buffer.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
 #include "server/connection/connection_lifecycle.h"
 #include "server/connection/connection_scanner.h"
+#include "transport/asio_ip_endpoint.h"
+#include "transport/inbound_buffer.h"
 #if !defined(_WIN32)
 #include "transport/tls/posix_tls_stream.h"
 #endif

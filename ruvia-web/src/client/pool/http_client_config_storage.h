@@ -8,7 +8,6 @@
 #include <string_view>
 #include <variant>
 
-#include "ruvia/client_tls.h"
 #include "ruvia/client_transport_config.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_client_types.h"
@@ -18,6 +17,7 @@
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/worker_capability.h"
+#include "transport/tls/client_tls.h"
 
 namespace ruvia::detail {
 
@@ -40,7 +40,7 @@ void validate_http_client_versions(const http_client_versions& versions, http_sc
     return scheme == http_scheme::https && mode == http_client_tls_mode::verify_identity;
 }
 [[nodiscard]] constexpr bool authenticated_https(http_scheme scheme, const client_tls_config_storage& tls) noexcept {
-    return scheme == http_scheme::https && tls.mode_ == client_tls_mode::verify_identity && !tls.insecure_skip_verify_;
+    return scheme == http_scheme::https && tls.verifies_peer();
 }
 
 [[nodiscard]] http_client_origin_spec validate_http_client_config(const http_client_config& config);

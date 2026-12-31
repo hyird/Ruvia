@@ -31,13 +31,13 @@
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_body_failure.h"
 #include "ruvia/http_status.h"
-#include "ruvia/inbound_buffer.h"
 #include "ruvia/lane_lease.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
 #include "server/connection/inbound_buffer_ops.h"
+#include "transport/inbound_buffer.h"
 
 namespace ruvia {
 

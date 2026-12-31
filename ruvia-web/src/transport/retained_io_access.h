@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ruvia/client_tcp_transport.h"
+#include "transport/tcp/client_tcp_transport.h"
 
 namespace ruvia::detail {
 

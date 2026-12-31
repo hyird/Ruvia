@@ -23,9 +23,9 @@
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_tunnel.h"
-#include "ruvia/inbound_buffer.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/task.h"
+#include "transport/inbound_buffer.h"
 
 namespace ruvia {
 

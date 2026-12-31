@@ -18,14 +18,14 @@
 
 #include "ruvia/asio_bridge.h"
 #include "ruvia/capability_scope.h"
-#include "ruvia/client_tls.h"
 #include "ruvia/client_transport_config.h"
-#include "ruvia/dns_resolver.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
+#include "transport/dns/dns_resolver.h"
+#include "transport/tls/client_tls.h"
 
 namespace ruvia {
 

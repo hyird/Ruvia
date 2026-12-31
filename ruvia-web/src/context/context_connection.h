@@ -13,7 +13,6 @@
 #include "ruvia/http_client_ip.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_uri.h"
-#include "ruvia/inbound_buffer.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/timeout_duration.h"
@@ -21,6 +20,7 @@
 #include "ruvia/worker_services.h"
 #include "server/connection/connection_lifecycle.h"
 #include "server/server_options.h"
+#include "transport/inbound_buffer.h"
 
 namespace ruvia::detail {
 

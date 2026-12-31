@@ -21,7 +21,6 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/crypto.h"
 #include "ruvia/db_executor.h"
-#include "ruvia/dns_resolver.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
@@ -32,6 +31,7 @@
 #include "sql/execution/db_registry.h"
 #include "sql/query/db_sql_dialect.h"
 #include "sql/query/db_sql_lexer.h"
+#include "transport/dns/dns_resolver.h"
 
 namespace ruvia {
 namespace detail {

@@ -18,7 +18,6 @@
 #include "ruvia/http_priority.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_response.h"
-#include "ruvia/inbound_buffer.h"
 #include "ruvia/lane_lease.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
@@ -28,6 +27,7 @@
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
+#include "transport/inbound_buffer.h"
 
 namespace ruvia {
 

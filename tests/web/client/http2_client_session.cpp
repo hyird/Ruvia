@@ -399,7 +399,7 @@ TEST(Ruvia, http_client_alpn_renegotiates_after_http2_disconnect_and_closes_on_m
         [&](ruvia::http_client_config& cfg, const scripted_origin& origin, std::string& url) {
         url = origin.url(true, "localhost");
         cfg.base_url_ = url;
-        cfg.tls_.ca_file_ = identity.ca_file_;
+        cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_};
         cfg.connection_limits_.max_open_ = 1;
     },
         [&](ruvia::http_client& negotiate_client, scripted_origin& origin, const ruvia::worker_ref& loop) -> ruvia::task<void> {
@@ -409,7 +409,7 @@ TEST(Ruvia, http_client_alpn_renegotiates_after_http2_disconnect_and_closes_on_m
         EXPECT_TRUE(second.protocol_version() == ruvia::http_protocol_version::http11 && response_text(unwrap_client(co_await second.bytes())) == "h1-ok");
         const auto url = origin.url(true, "localhost");
         ruvia::http_client_config h2_only{.base_url_ = url, .connection_limits_ = {.max_open_ = 1}, .versions_ = {.http1_ = false}};
-        h2_only.tls_.ca_file_ = identity.ca_file_;
+        h2_only.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_};
         co_await with_http_client(loop, h2_only, [](ruvia::http_client& h2_client) -> ruvia::task<void> {
             EXPECT_EQ(co_await client_error_code(h2_client.executor().get("/mismatch").send()), ruvia::make_error_code(ruvia::http_client_errc::protocol_unavailable));
         });
@@ -485,7 +485,7 @@ TEST(Ruvia, http2_websocket_selects_upgrade_only_before_extended_connect_submiss
             [&](ruvia::http_client_config& cfg, const scripted_origin& origin, std::string& url) {
             url = origin.url(true, "localhost");
             cfg.base_url_ = url;
-            cfg.tls_.ca_file_ = identity.ca_file_;
+            cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_};
             cfg.connection_limits_.max_open_ = enabled ? 2 : 1;
         },
             [enabled](ruvia::http_client& client) -> ruvia::task<void> {
@@ -1204,7 +1204,7 @@ TEST(Ruvia, http2_client_retries_idempotent_only_preserves_headers_and_handles_h
         [&identity](ruvia::http_client_config& cfg, const scripted_origin& origin, std::string& url) {
         url = origin.url(true, "localhost");
         cfg.base_url_ = url;
-        cfg.tls_.ca_file_ = identity.ca_file_;
+        cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_};
         cfg.connection_limits_.max_open_ = 1;
         cfg.request_timeout_ = 5s;
     },

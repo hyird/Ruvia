@@ -10,8 +10,8 @@
 #include <openssl/ssl.h>
 
 #include "client/pool/http_client_pool.h"
-#include "ruvia/client_tls.h"
 #include "ruvia/http_client_types.h"
+#include "transport/tls/client_tls.h"
 
 namespace ruvia::detail {
 

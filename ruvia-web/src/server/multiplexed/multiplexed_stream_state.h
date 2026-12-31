@@ -23,7 +23,6 @@
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_body_failure.h"
 #include "ruvia/http_status.h"
-#include "ruvia/inbound_buffer.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -34,6 +33,7 @@
 #include "ruvia/worker_timer.h"
 #include "ruvia/worker_wait.h"
 #include "server/connection/connection_scanner.h"
+#include "transport/inbound_buffer.h"
 
 namespace ruvia {
 class http_io_buffer;

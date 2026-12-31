@@ -384,7 +384,7 @@ TEST(Ruvia, redis_request_cancellation_preserved_with_user_token) {
             co_await server.shutdown();
             done.request_stop();
             co_await safety.join();
-            ruvia::close_socket(peer);
+            ruvia::test::close_socket(peer);
             EXPECT_EQ(by_request, std::optional<bool>(true));
         });
     }
@@ -410,7 +410,7 @@ TEST(Ruvia, redis_connect_auth_eof_tls_deferral_and_owned_result_lifetime) {
 
     ruvia::test::tls_identity identity("localhost");
     ruvia::redis_config tls_cfg{.host_ = "127.0.0.1", .port_ = 6379};
-    tls_cfg.tls_.ca_file_ = identity.ca_file_.parent_path() / "absent-client-ca.pem";
+    tls_cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_.parent_path() / "absent-client-ca.pem"};
     run_redis_on_pool(tls_cfg, [](ruvia::redis_client& c) -> ruvia::task<void> {
         co_await expect_redis_error(c.connect(), ruvia::backend_error_code::connect_failed);
         co_await c.shutdown();

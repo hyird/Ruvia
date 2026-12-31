@@ -15,9 +15,9 @@
 #include "redis/command/redis_codec.h"
 #include "redis/connection/redis_pool.h"
 #include "redis/connection/redis_subscription_internal.h"
-#include "ruvia/client_tcp_transport.h"
-#include "ruvia/client_tls.h"
 #include "ruvia/lane_lease.h"
+#include "transport/tcp/client_tcp_transport.h"
+#include "transport/tls/client_tls.h"
 
 namespace ruvia::detail {
 

@@ -41,11 +41,8 @@
 #include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/asio_bridge.h"
-#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/byte_view.h"
-#include "ruvia/client_tcp_transport.h"
-#include "ruvia/dns_resolver.h"
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_types.h"
@@ -57,6 +54,9 @@
 #include "ruvia/worker_pool.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
+#include "transport/asio_ip_endpoint.h"
+#include "transport/dns/dns_resolver.h"
+#include "transport/tcp/client_tcp_transport.h"
 #include "worker_task_fixture.h"
 
 namespace ruvia::test::dynamic_origin_tests {
@@ -101,7 +101,7 @@ void exercise_origin_preparation_cancellation(cancellation_case mode) {
         return [](worker_ref loop_ref, worker_ref worker_val, cancellation_case m, const std::filesystem::path& ca, scoped_blocking_gate& g) -> task<void> {
             http_client client(loop_ref, {.base_url_ = "http://127.0.0.1:8001"});
             http_client_config config{.base_url_ = "https://localhost:8443"};
-            config.tls_.ca_file_ = ca;
+            config.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = ca};
             stop_source stop;
             bool update_done = false;
             bool shutdown_done = false;
@@ -450,16 +450,16 @@ TEST(Ruvia, http_client_tls_upsert_preparation_and_cancellation) {
             co_await with_http_client(loop_ref, {.base_url_ = "http://127.0.0.1:8001"}, [&](ruvia::http_client& client) -> ruvia::task<void> {
                 std::string alias = "secure", url = "https://localhost:8443";
                 ruvia::http_client_config cfg{.alias_ = alias, .base_url_ = url};
-                cfg.tls_.ca_file_ = ca;
-                cfg.tls_.identity_.emplace();
-                cfg.tls_.identity_->certificate_chain_file_ = ca;
-                cfg.tls_.identity_->private_key_file_ = key_path;
-                cfg.tls_.identity_->private_key_password_.assign(pwd);
+                cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = ca};
+                cfg.tls_.options_.identity_ = ruvia::tls_identity_config{
+                    .source_ = ruvia::tls_identity_files{.certificate_chain_file_ = ca, .private_key_file_ = key_path},
+                    .private_key_password_ = pwd,
+                };
                 auto update = client.upsert(cfg);
                 alias = "overwritten";
                 url = "http://127.0.0.1:8999";
-                cfg.tls_.ca_file_ = key_path.parent_path() / "missing.pem";
-                cfg.tls_.identity_->private_key_password_ = "wrong";
+                cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = key_path.parent_path() / "missing.pem"};
+                cfg.tls_.options_.identity_->private_key_password_ = "wrong";
                 co_await std::move(update);
                 EXPECT_EQ(client.executor("secure").port(), 8443);
                 cfg.alias_ = "secure";
@@ -660,7 +660,7 @@ TEST(Ruvia, tcp_client_exchanges_bytes_dns_tls_alpn_and_validation) {
     {
         worker_pool pool({.worker_count_ = 1});
         EXPECT_THROW((tcp_client(pool.worker(0), {.host_ = "127.0.0.1", .tls_ = {.mode_ = client_tls_mode::disabled}})), std::invalid_argument);
-        EXPECT_THROW((tcp_client(pool.worker(0), {.host_ = "127.0.0.1", .port_ = 443, .tls_ = {.minimum_version_ = static_cast<tls_version>(0x0301)}})), std::invalid_argument);
+        EXPECT_THROW((tcp_client(pool.worker(0), {.host_ = "127.0.0.1", .port_ = 443, .tls_ = {.options_ = {.minimum_version_ = static_cast<tls_version>(0x0301)}}})), std::invalid_argument);
         EXPECT_THROW((tcp_client(pool.worker(0), {.host_ = "127.0.0.1", .port_ = 443, .alpn_ = {""}})), std::invalid_argument);
         EXPECT_THROW((tcp_client(pool.worker(0), {.host_ = "127.0.0.1", .port_ = 443, .alpn_ = {std::string(256, 'x')}})), std::invalid_argument);
         EXPECT_THROW((tcp_client(pool.worker(0), {.host_ = "127.0.0.1", .port_ = 443, .tls_ = {.mode_ = client_tls_mode::disabled}, .alpn_ = {"embed.v1"}})), std::invalid_argument);
@@ -673,7 +673,7 @@ TEST(Ruvia, tcp_client_exchanges_bytes_dns_tls_alpn_and_validation) {
             ASSERT_EQ(SSL_CTX_set_max_proto_version(server.context_.native_handle(), version), 1);
             byte_peer peer(10000, &server.context_);
             auto cfg = peer.config();
-            cfg.tls_ = {.mode_ = client_tls_mode::verify_identity, .minimum_version_ = minimum, .ca_file_ = server.ca_file_, .server_name_ = "server.example"};
+            cfg.tls_ = {.mode_ = client_tls_mode::verify_identity, .options_ = {.minimum_version_ = minimum, .trust_ = ruvia::tls_ca_file{.path_ = server.ca_file_}, .server_name_ = "server.example"}};
             if (version >= static_cast<int>(minimum)) {
                 run_on_pool([&](worker_ref loop) {
                     return byte_exchange(loop, cfg);
@@ -700,7 +700,7 @@ TEST(Ruvia, tcp_client_exchanges_bytes_dns_tls_alpn_and_validation) {
         }, &offer);
         byte_peer peer(4, &server.context_);
         auto cfg = peer.config();
-        cfg.tls_ = {.mode_ = client_tls_mode::verify_identity, .ca_file_ = server.ca_file_, .server_name_ = "server.example"};
+        cfg.tls_ = {.mode_ = client_tls_mode::verify_identity, .options_ = {.trust_ = ruvia::tls_ca_file{.path_ = server.ca_file_}, .server_name_ = "server.example"}};
         cfg.alpn_ = {"h2", protocol};
         run_on_pool([&](worker_ref loop) -> task<void> {
             return [](worker_ref l, tcp_client_config c, std::string exp) -> task<void> {
@@ -725,7 +725,7 @@ TEST(Ruvia, tcp_client_writev_owns_segments_and_respects_half_close) {
         byte_peer peer(expected.size(), tls ? &server.context_ : nullptr);
         auto config = peer.config();
         if (tls) {
-            config.tls_ = {.mode_ = client_tls_mode::verify_identity, .ca_file_ = server.ca_file_, .server_name_ = "server.example"};
+            config.tls_ = {.mode_ = client_tls_mode::verify_identity, .options_ = {.trust_ = ruvia::tls_ca_file{.path_ = server.ca_file_}, .server_name_ = "server.example"}};
         }
         run_on_pool([&config, &expected](worker_ref loop) -> task<void> {
             tcp_client client(loop, config);
@@ -869,7 +869,7 @@ TEST(Ruvia, tcp_client_timeouts_overlap_cancellation_and_retired_owner) {
         tls_identity server("server.example");
         byte_peer peer(0, nullptr, true);
         auto cfg = peer.config();
-        cfg.tls_ = {.mode_ = client_tls_mode::verify_identity, .ca_file_ = server.ca_file_, .server_name_ = "server.example"};
+        cfg.tls_ = {.mode_ = client_tls_mode::verify_identity, .options_ = {.trust_ = ruvia::tls_ca_file{.path_ = server.ca_file_}, .server_name_ = "server.example"}};
         cfg.connect_timeout_ = cancelling ? 2s : 30ms;
         run_pool_tcp(cfg, false, true, [cancelling](worker_pool& pool, tcp_client& client) {
             stop_source stop;

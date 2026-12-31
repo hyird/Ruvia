@@ -14,6 +14,7 @@
 #include "routing/route_table.h"
 #include "ruvia/connection_info.h"
 #include "ruvia/context.h"
+#include "ruvia/cookie_signing.h"
 #include "ruvia/crypto.h"
 #include "ruvia/detail/response_header_batch.h"
 #include "ruvia/http_content_negotiation.h"

@@ -3,10 +3,10 @@
 #include <variant>
 
 #include "request_stream_fixture.h"
-#include "ruvia/client_tls.h"
 #include "ruvia/connection_info.h"
 #include "ruvia/http_request.h"
 #include "ruvia/rate_limiting.h"
+#include "transport/tls/client_tls.h"
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_connection.h"
 #include "support/http2_hpack_fixture.h"

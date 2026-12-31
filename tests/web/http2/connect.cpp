@@ -31,6 +31,7 @@
 #include "ruvia/streaming.h"
 #include "ruvia/worker_ref.h"
 #include "support/http2_hpack_fixture.h"
+#include "transport/asio_ip_endpoint.h"
 #include "worker_task_fixture.h"
 
 namespace http2_connect_tests {

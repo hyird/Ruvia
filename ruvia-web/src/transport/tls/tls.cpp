@@ -40,8 +40,8 @@
 #endif
 
 #include "ruvia/borrowed_text.h"
-#include "ruvia/dns_resolver.h"
 #include "ruvia/http_request.h"
+#include "transport/dns/dns_resolver.h"
 #include "transport/tls/openssl_raii.h"
 
 namespace ruvia::detail {
@@ -127,11 +127,12 @@ int enforce_security(const SSL*, const SSL_CTX*, int, int, int, void*, void*) no
 void guard_native_handshake(const SSL*, int, int) noexcept;
 
 struct tls_context_policy final {
-    tls_context_policy(SSL_CTX& context, std::string_view host, std::uint64_t limit, const client_tls_config_storage* tls_config = nullptr) :
+    tls_context_policy(SSL_CTX& context, std::string_view host, std::uint64_t limit, tls_version minimum_version = tls_version::tls_1_2, const client_tls_config_storage* tls_config = nullptr) :
         host_(host),
         record_limit_(limit),
         has_tls_config_(tls_config != nullptr),
-        minimum_version_(tls_config != nullptr ? tls_config->minimum_version_ : tls_version::tls_1_2),
+        ktls_(tls_config != nullptr && tls_config->ktls_),
+        minimum_version_(tls_config != nullptr ? tls_config->minimum_version_ : minimum_version),
         trust_store_(tls_config != nullptr ? tls_config->trust_store_ : std::nullopt),
         certificate_(tls_config != nullptr ? tls_config->certificate_ : std::nullopt),
         original_security_(SSL_CTX_get_security_callback(&context)),
@@ -149,6 +150,7 @@ struct tls_context_policy final {
     std::string host_;
     std::uint64_t record_limit_;
     bool has_tls_config_{false};
+    bool ktls_{false};
     tls_version minimum_version_{tls_version::tls_1_2};
     std::optional<tls_trust_store> trust_store_;
     std::optional<tls_certificate> certificate_;
@@ -262,6 +264,11 @@ void guard_native_handshake(const SSL* ssl, int where, int result) noexcept {
         auto* const mutable_ssl = const_cast<SSL*>(ssl);
         SSL_set_options(mutable_ssl, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
         if (policy != nullptr && policy->has_tls_config_) {
+#if defined(__linux__) && defined(SSL_OP_ENABLE_KTLS) && !defined(OPENSSL_NO_KTLS)
+            if (policy->ktls_) {
+                SSL_set_options(mutable_ssl, SSL_OP_ENABLE_KTLS);
+            }
+#endif
             bool ok = SSL_set_min_proto_version(mutable_ssl, static_cast<int>(policy->minimum_version_)) == 1 && SSL_set_max_proto_version(mutable_ssl, 0) == 1 && SSL_set_cipher_list(mutable_ssl, tls_cipher_suites) == 1;
             SSL_set_verify(mutable_ssl, SSL_VERIFY_PEER, nullptr);
             if (ok && !policy->host_.empty() && !is_client_ip_address(policy->host_)) {
@@ -483,9 +490,9 @@ native_tls_context_scope::native_tls_context_scope(borrowed_text host, std::uint
 }
 
 native_tls_context_scope::native_tls_context_scope(borrowed_text host, const client_tls_config_storage& tls_config) :
-    host_(tls_config.mode_ == client_tls_mode::verify_identity ? tls_config.tls_host(host.view()) : std::string_view{}),
+    host_(tls_config.verifies_peer() ? tls_config.tls_host(host.view()) : std::string_view{}),
     record_limit_(tls_config.max_outgoing_records_),
-    tls_config_(tls_config.mode_ == client_tls_mode::verify_identity ? &tls_config : nullptr),
+    tls_config_(tls_config.verifies_peer() ? &tls_config : nullptr),
     previous_(current_) {
     validate_tls_record_limit(record_limit_);
     if (tls_config_ == nullptr) {
@@ -524,7 +531,7 @@ void native_tls_context_scope::new_context(void* parent, void*, CRYPTO_EX_DATA* 
     }
     auto* context = static_cast<SSL_CTX*>(parent);
     try {
-        auto owner = std::make_unique<tls_context_policy>(*context, current_->host_, current_->record_limit_, current_->tls_config_);
+        auto owner = std::make_unique<tls_context_policy>(*context, current_->host_, current_->record_limit_, tls_version::tls_1_2, current_->tls_config_);
         if (CRYPTO_set_ex_data(storage, index, owner.get()) != 1) {
             ERR_clear_error();
             throw std::bad_alloc();
@@ -544,12 +551,15 @@ void validate_tls_record_limit(std::uint64_t limit) {
     }
 }
 
-void apply_tls_protocol_policy(SSL_CTX& context, std::uint64_t record_limit) {
+void apply_tls_protocol_policy(SSL_CTX& context, std::uint64_t record_limit, tls_version minimum_version) {
     using namespace detail;
     validate_tls_record_limit(record_limit);
+    if (minimum_version != tls_version::tls_1_2 && minimum_version != tls_version::tls_1_3) {
+        throw std::invalid_argument("invalid TLS minimum version");
+    }
     (void)tls_record_state_index();
     const int index = tls_context_policy_index();
-    auto owner = std::make_unique<tls_context_policy>(context, std::string_view{}, record_limit);
+    auto owner = std::make_unique<tls_context_policy>(context, std::string_view{}, record_limit, minimum_version);
     auto* previous = static_cast<tls_context_policy*>(SSL_CTX_get_ex_data(&context, index));
     if (SSL_CTX_set_ex_data(&context, index, owner.get()) != 1) {
         ERR_clear_error();
@@ -558,7 +568,7 @@ void apply_tls_protocol_policy(SSL_CTX& context, std::uint64_t record_limit) {
     const std::unique_ptr<tls_context_policy> previous_owner(previous);
     auto* policy = owner.release();
     install_context_callbacks(context, policy);
-    if (SSL_CTX_set_min_proto_version(&context, TLS1_2_VERSION) != 1 || SSL_CTX_set_max_proto_version(&context, 0) != 1) {
+    if (SSL_CTX_set_min_proto_version(&context, static_cast<int>(minimum_version)) != 1 || SSL_CTX_set_max_proto_version(&context, 0) != 1) {
         ERR_clear_error();
         throw std::runtime_error("failed to configure TLS versions");
     }
@@ -1148,26 +1158,26 @@ void detail::cleanse_secret_string(std::string& secret, bool release_capacity) n
 
 void detail::cleanse_tls_identity(tls_identity_config& identity) noexcept {
     cleanse_secret_string(identity.private_key_password_);
-    cleanse_secret_string(identity.private_key_pem_);
-    cleanse_secret_string(identity.certificate_chain_pem_);
+    if (auto* pem = std::get_if<tls_identity_pem>(&identity.source_)) {
+        cleanse_secret_string(pem->private_key_pem_);
+        cleanse_secret_string(pem->certificate_chain_pem_);
+    }
 }
 
 detail::tls_identity_source_kind detail::validate_tls_identity_source(const tls_identity_config& identity) {
-    const bool has_files = !identity.certificate_chain_file_.empty() || !identity.private_key_file_.empty();
-    const bool has_pem = !identity.certificate_chain_pem_.empty() || !identity.private_key_pem_.empty();
-    if (has_files && has_pem) {
-        throw std::invalid_argument("TLS identity must come from PEM files or in-memory PEM, not both");
+    if (const auto* files = std::get_if<tls_identity_files>(&identity.source_)) {
+        if (files->certificate_chain_file_.empty() || files->private_key_file_.empty()) {
+            throw std::invalid_argument("TLS file identity requires both certificate chain and private key");
+        }
+        (void)make_tls_file_name(files->certificate_chain_file_);
+        (void)make_tls_file_name(files->private_key_file_);
+        return tls_identity_source_kind::files;
     }
-    if (!has_files && !has_pem) {
-        throw std::invalid_argument("TLS identity requires a certificate chain and private key");
-    }
-    if (has_files && (identity.certificate_chain_file_.empty() || identity.private_key_file_.empty())) {
-        throw std::invalid_argument("TLS file identity requires both certificate chain and private key");
-    }
-    if (has_pem && (identity.certificate_chain_pem_.empty() || identity.private_key_pem_.empty())) {
+    const auto& pem = std::get<tls_identity_pem>(identity.source_);
+    if (pem.certificate_chain_pem_.empty() || pem.private_key_pem_.empty()) {
         throw std::invalid_argument("in-memory TLS identity requires both certificate chain and private key PEM");
     }
-    return has_pem ? tls_identity_source_kind::pem : tls_identity_source_kind::files;
+    return tls_identity_source_kind::pem;
 }
 
 }  // namespace ruvia

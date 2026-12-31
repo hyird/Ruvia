@@ -429,7 +429,7 @@ TEST(Ruvia, http1_stream_peer_close_stops_request_and_recycles_connections) {
         }};
     },
         {.idle_timeout_ = 15s, .connection_scan_interval_ = 5ms, .write_timeout_ = 150ms});
-    group.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = plain_ep.port(), .https_ = {.port_ = tls_ep.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = id.ca_file_, .private_key_file_ = key}}}, .dispatch_ = ruvia::http_dispatch::request_stream}}});
+    group.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = plain_ep.port(), .https_ = {.port_ = tls_ep.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = id.ca_file_, .private_key_file_ = key}}}}}, .dispatch_ = ruvia::http_dispatch::request_stream}}});
 
     const auto wait_idle = [&](std::chrono::milliseconds limit = 2s) {
         ruvia::test::wait_until([&] {

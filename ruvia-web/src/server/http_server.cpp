@@ -127,7 +127,7 @@ task<void> http_server::replace_listener(const listener_endpoint& endpoint, list
 task<void> http_server::wait_connections_closed(const listener_endpoint& endpoint, operation_options options) & {
     return state_->wait_connections(worker(), detail::listener_target(endpoint), std::move(options));
 }
-task<void> http_server::replace_tls_identities(const listener_endpoint& endpoint, tls_config config) & {
+task<void> http_server::replace_tls_identities(const listener_endpoint& endpoint, server_tls_config config) & {
     return state_->replace_tls(worker(), detail::listener_target(endpoint), detail::owned_tls_config(std::move(config)));
 }
 #ifndef _WIN32
@@ -165,7 +165,7 @@ task<void> listener_controls::replace_listener(worker_ref caller, const listener
 task<void> listener_controls::wait_connections_closed(worker_ref caller, const listener_endpoint& endpoint, operation_options options) & {
     return backend_->wait_connections(std::move(caller), detail::listener_target(endpoint), std::move(options));
 }
-task<void> listener_controls::replace_tls_identities(worker_ref caller, const listener_endpoint& endpoint, tls_config config) & {
+task<void> listener_controls::replace_tls_identities(worker_ref caller, const listener_endpoint& endpoint, server_tls_config config) & {
     return backend_->replace_tls(std::move(caller), detail::listener_target(endpoint), detail::owned_tls_config(std::move(config)));
 }
 task<bool> listener_controls::close_connection(worker_ref caller, std::uint64_t connection_id) & {

@@ -753,14 +753,14 @@ TEST(Ruvia, redis_tls_identity_verification_and_shutdown) {
     {
         redis_peer peer(redis_peer::mode_type::normal, &id.context_);
         auto cfg = peer.config();
-        cfg.tls_ = {.ca_file_ = id.ca_file_, .server_name_ = "redis.test"};
+        cfg.tls_ = {.options_ = {.trust_ = ruvia::tls_ca_file{.path_ = id.ca_file_}, .server_name_ = "redis.test"}};
         run_redis_on_pool(cfg, &check_commands);
     }
     for (const bool trust_ca : {false, true}) {
         redis_peer peer(redis_peer::mode_type::normal, &id.context_);
         auto cfg = peer.config();
         cfg.password_ = "must-not-send";
-        cfg.tls_ = {.ca_file_ = trust_ca ? std::optional<std::filesystem::path>(id.ca_file_) : std::nullopt, .server_name_ = trust_ca ? "wrong.test" : "redis.test"};
+        cfg.tls_ = {.options_ = {.trust_ = trust_ca ? ruvia::tls_trust_source(ruvia::tls_ca_file{.path_ = id.ca_file_}) : ruvia::tls_trust_source(ruvia::tls_system_trust{}), .server_name_ = trust_ca ? "wrong.test" : "redis.test"}};
         run_redis_on_pool(cfg, [](ruvia::redis_client& c) -> ruvia::task<void> {
             co_await expect_redis_error(c.connect(), ruvia::backend_error_code::connect_failed);
             co_await c.shutdown();
@@ -768,7 +768,7 @@ TEST(Ruvia, redis_tls_identity_verification_and_shutdown) {
     }
     redis_peer peer(redis_peer::mode_type::normal, &id.context_);
     auto cfg = peer.config();
-    cfg.tls_ = {.ca_file_ = id.ca_file_, .server_name_ = "redis.test"};
+    cfg.tls_ = {.options_ = {.trust_ = ruvia::tls_ca_file{.path_ = id.ca_file_}, .server_name_ = "redis.test"}};
     pool_client run(cfg);
     {
         auto cold = run.client_.connect();

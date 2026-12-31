@@ -13,10 +13,13 @@
 #include <utility>
 #include <vector>
 
+#include <openssl/crypto.h>
+
 #include "context/context_access.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/connection_info.h"
 #include "ruvia/context.h"
+#include "ruvia/cookie_signing.h"
 #include "ruvia/crypto.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/function_ref.h"
@@ -588,8 +591,16 @@ const session_config& validate_cookie_config(const session_config& source_value)
     if (!is_valid_http_header_name(source_value.cookie_name_)) {
         throw std::invalid_argument("session cookie name must be a valid HTTP token");
     }
-    if (!source_value.secret_.empty() && (source_value.secret_.size() < min_session_secret_bytes || source_value.secret_.size() > hmac_max_input_size)) {
+    if (!source_value.secret_.empty() && (source_value.secret_.size() < min_hmac_sha256_secret_bytes || source_value.secret_.size() > hmac_max_input_size)) {
         throw std::invalid_argument("session secret must be at least 32 bytes and within HMAC input limit");
+    }
+    if (!source_value.previous_secret_.empty()) {
+        if (source_value.secret_.empty()) {
+            throw std::invalid_argument("session previous_secret_ requires a primary secret_");
+        }
+        if (source_value.previous_secret_.size() < min_hmac_sha256_secret_bytes || source_value.previous_secret_.size() > hmac_max_input_size) {
+            throw std::invalid_argument("session previous_secret_ must be at least 32 bytes and within HMAC input limit");
+        }
     }
     validate_session_ttl(source_value.ttl_);
     std::array<char, signed_session_cookie_size> sample_value{};
@@ -638,19 +649,59 @@ const session_config& validate_cookie_config(const session_config& source_value)
 
 }  // namespace
 
+std::string session_config::generate_secret() {
+    return generate_secret_bytes(min_hmac_sha256_secret_bytes);
+}
+
+struct session_cookie_policy::state final {
+    explicit state(const session_config& config) :
+        cookie_name_(validate_cookie_config(config).cookie_name_),
+        ttl_(config.ttl_),
+        path_(config.path_),
+        domain_(config.domain_),
+        same_site_(config.same_site_),
+        secure_(config.secure_),
+        partitioned_(config.partitioned_),
+        secret_(config.secret_),
+        previous_secret_(config.previous_secret_) {}
+
+    ~state() {
+        if (!secret_.empty()) {
+            OPENSSL_cleanse(secret_.data(), secret_.size());
+        }
+        if (!previous_secret_.empty()) {
+            OPENSSL_cleanse(previous_secret_.data(), previous_secret_.size());
+        }
+    }
+
+    state(const state&) = delete;
+    state& operator=(const state&) = delete;
+
+    std::string cookie_name_;
+    std::chrono::seconds ttl_;
+    std::string path_;
+    std::string domain_;
+    cookie_same_site same_site_;
+    std::optional<bool> secure_;
+    cookie_attribute_policy partitioned_;
+    std::string secret_;
+    std::string previous_secret_;
+};
+
 session_cookie_policy::session_cookie_policy(const session_config& config) :
-    cookie_name_(validate_cookie_config(config).cookie_name_),
-    ttl_(config.ttl_),
-    path_(config.path_),
-    domain_(config.domain_),
-    same_site_(config.same_site_),
-    secure_(config.secure_),
-    partitioned_(config.partitioned_),
-    secret_(config.secret_) {}
+    state_(std::make_shared<const state>(config)) {}
+
+std::string_view session_cookie_policy::cookie_name() const& noexcept {
+    return state_->cookie_name_;
+}
+
+std::chrono::seconds session_cookie_policy::ttl() const noexcept {
+    return state_->ttl_;
+}
 
 std::optional<std::string_view> session_cookie_policy::verify_cookie_id(borrowed_text cookie_value_input) const {
     const std::string_view cookie_value = cookie_value_input.view();
-    if (secret_.empty()) {
+    if (state_->secret_.empty()) {
         return is_valid_id(cookie_value) ? std::optional<std::string_view>(cookie_value) : std::nullopt;
     }
     // Only the exact signed shape reaches the HMAC: an oversized or malformed
@@ -658,28 +709,28 @@ std::optional<std::string_view> session_cookie_policy::verify_cookie_id(borrowed
     if (cookie_value.size() != signed_session_cookie_size || !is_valid_id(cookie_value.substr(0, secure_token_size))) {
         return std::nullopt;
     }
-    return verify_signed_cookie_value(secret_, cookie_name_, cookie_value);
+    return verify_signed_cookie_value(state_->secret_, state_->cookie_name_, cookie_value, state_->previous_secret_);
 }
 
 std::string session_cookie_policy::format_cookie_value(std::string_view session_id) const {
     if (!is_valid_id(session_id)) {
         throw std::invalid_argument("session ID must be 48 lowercase hexadecimal characters");
     }
-    if (secret_.empty()) {
+    if (state_->secret_.empty()) {
         return std::string(session_id);
     }
-    return sign_cookie_value(secret_, cookie_name_, session_id);
+    return sign_cookie_value(state_->secret_, state_->cookie_name_, session_id);
 }
 
 cookie_options session_cookie_policy::cookie_attributes(http_scheme scheme) const {
     const bool connection_secure = is_secure_scheme(scheme);
     return cookie_options{
-        .path_ = path_,
-        .domain_ = domain_,
-        .same_site_ = same_site_,
+        .path_ = state_->path_,
+        .domain_ = state_->domain_,
+        .same_site_ = state_->same_site_,
         .http_only_ = cookie_attribute_policy::emit,
-        .secure_ = secure_.value_or(connection_secure) ? cookie_attribute_policy::emit : cookie_attribute_policy::omit,
-        .partitioned_ = partitioned_,
+        .secure_ = state_->secure_.value_or(connection_secure) ? cookie_attribute_policy::emit : cookie_attribute_policy::omit,
+        .partitioned_ = state_->partitioned_,
     };
 }
 
@@ -783,28 +834,46 @@ task<void> run_session(session_cookie_policy policy, session_store& store, conte
         c, next_value);
 }
 
-session_middleware::session_middleware(std::shared_ptr<session_store> store, const session_config& config) :
-    cookie_policy_(config),
-    store_(std::move(store)) {
-    if (!store_) {
-        throw std::invalid_argument("session store must not be null");
+struct session_middleware::state final {
+    state(std::shared_ptr<session_store> store, const session_config& config) :
+        cookie_policy_(config),
+        store_(std::move(store)) {
+        if (!store_) {
+            throw std::invalid_argument("session store must not be null");
+        }
     }
-}
+
+    state(session_store_resolver resolve_store, const session_config& config) :
+        cookie_policy_(config),
+        resolver_(resolve_store ? std::make_shared<const session_store_resolver>(std::move(resolve_store)) : nullptr) {
+        if (!resolver_) {
+            throw std::invalid_argument("session store resolver must not be null");
+        }
+    }
+
+    state(const state&) = delete;
+    state& operator=(const state&) = delete;
+
+    session_cookie_policy cookie_policy_;
+    std::shared_ptr<session_store> store_;
+    std::shared_ptr<const session_store_resolver> resolver_;
+};
+
+session_middleware::session_middleware(std::shared_ptr<session_store> store, const session_config& config) :
+    state_(std::make_shared<const state>(std::move(store), config)) {}
 
 session_middleware::session_middleware(session_store_resolver resolve_store, const session_config& config) :
-    cookie_policy_(config),
-    resolver_(resolve_store ? std::make_shared<const session_store_resolver>(std::move(resolve_store)) : nullptr) {
-    if (!resolver_) {
-        throw std::invalid_argument("session store resolver must not be null");
-    }
-}
+    state_(std::make_shared<const state>(std::move(resolve_store), config)) {}
 
 task<void> session_middleware::invoke(context& c, next& next_value) const {
-    if (store_) {
-        return run_session(cookie_policy_, *store_, c, next_value);
+    if (!state_) {
+        throw std::logic_error("moved-from session_middleware cannot be invoked");
     }
-    const auto resolver = resolver_;
-    return run_session(cookie_policy_, session_store_resolver([resolver](context& req) -> session_store& {
+    if (state_->store_) {
+        return run_session(state_->cookie_policy_, *state_->store_, c, next_value);
+    }
+    const auto resolver = state_->resolver_;
+    return run_session(state_->cookie_policy_, session_store_resolver([resolver](context& req) -> session_store& {
         return (*resolver)(req);
     }),
         c, next_value);

@@ -33,7 +33,6 @@
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
-#include "ruvia/inbound_buffer.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/task.h"
@@ -44,6 +43,7 @@
 #include "server/multiplexed/multiplexed_session_dispatch.h"
 #include "server/multiplexed/multiplexed_stream_state.h"
 #include "server/server_options.h"
+#include "transport/inbound_buffer.h"
 #include "transport/tcp/server_socket_stream.h"
 
 namespace ruvia::detail {

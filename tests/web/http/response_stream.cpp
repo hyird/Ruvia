@@ -42,6 +42,7 @@
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
 #include "ruvia/worker_pool.h"
+#include "transport/asio_ip_endpoint.h"
 #include "worker_task_fixture.h"
 
 namespace {

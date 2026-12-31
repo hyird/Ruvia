@@ -20,15 +20,15 @@
 #include "client/http3/http3_client_connection.h"
 #include "client/pool/http_client_connection.h"
 #include "client/pool/http_client_pool.h"
-#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/borrowed_text.h"
-#include "ruvia/dns_resolver.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_timer.h"
+#include "transport/asio_ip_endpoint.h"
+#include "transport/dns/dns_resolver.h"
 
 namespace ruvia::detail {
 namespace {

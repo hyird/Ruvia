@@ -1,13 +1,11 @@
 #pragma once
 
-#include <chrono>
-#include <cstddef>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <tl/expected.hpp>
@@ -74,8 +72,6 @@ template <ruvia_model claims_type>
 
 namespace detail {
 
-using verified_jwt = tl::expected<std::pair<jwt_payload, std::string>, jwt_error>;
-
 template <jwt_input_claims claims_type>
 [[nodiscard]] tl::expected<jwt_claims_value<claims_type>, jwt_error> parse_jwt_claims(verified_jwt&& verified, const json_parse_options& parse_options) {
     if (!verified) {
@@ -113,107 +109,56 @@ template <detail::jwt_input_claims claims_type>
     return detail::parse_jwt_claims<claims_type>(detail::verify_jwt_with_raw_payload(options), parse_options);
 }
 
-struct jwt_auth_hmac_key final {
-    jwt_hmac_algorithm algorithm_{jwt_hmac_algorithm::hs256};
-    std::string secret_{};
-    std::string key_id_{};
-};
-
-struct jwt_auth_public_key final {
-    asymmetric_signature_algorithm algorithm_{asymmetric_signature_algorithm::rs256};
-    std::string public_key_pem_{};
-    std::string key_id_{};
-};
-
-using jwt_auth_key = std::variant<jwt_auth_hmac_key, jwt_auth_public_key>;
-
-struct jwt_auth_config final {
-    std::vector<jwt_auth_key> keys_{};
-    std::string issuer_{};
-    std::string subject_{};
-    std::string audience_{};
-    std::vector<std::string> audiences_{};
-    std::chrono::seconds leeway_{0};
-    jwt_expiration_claim_policy expiration_claim_{jwt_expiration_claim_policy::require};
-    std::size_t max_token_bytes_{default_max_jwt_token_bytes};
-    json_parse_options parse_options_{};
-    std::string header_name_{"Authorization"};
-    std::string scheme_{"Bearer"};
-    std::string realm_{};
-    bool allow_query_token_{false};
-    std::string query_param_name_{"access_token"};
-};
-
-namespace detail {
-
-struct jwt_auth_state;
-[[nodiscard]] std::shared_ptr<const jwt_auth_state> prepare_jwt_auth(jwt_auth_config config);
-[[nodiscard]] verified_jwt verify_jwt_request(const jwt_auth_state& state, const context& c);
-[[nodiscard]] task<void> reject_jwt_request(const jwt_auth_state& state, context& c, const jwt_error& error);
-
-}  // namespace detail
-
-// Reusable Bearer JWT authentication middleware. When `claims_type` is `void`,
-// verifies registered JWT claims and binds `jwt_payload` into `c.state()`.
-// When `claims_type` is a `RUVIA_MODEL`, verifies and parses typed custom
-// claims and binds `jwt_claims_value<claims_type>` into `c.state()`.
-// Missing, repeated, or invalid tokens respond 401 with WWW-Authenticate.
-template <typename claims_type = void>
-    requires(std::is_void_v<claims_type> || detail::jwt_input_claims<claims_type>)
-class jwt_auth_middleware final {
+// Typed RUVIA_MODEL specialization of jwt_auth_middleware: verifies JWT
+// signature and registered claims, parses custom claims into `claims_type`,
+// and binds both `jwt_claims_value<claims_type>` and `jwt_payload` into
+// `c.state()`.
+template <detail::jwt_input_claims claims_type>
+class jwt_auth_middleware<claims_type> final {
 public:
-    explicit jwt_auth_middleware(jwt_auth_config config) :
-        parse_options_(config.parse_options_),
-        state_(detail::prepare_jwt_auth(std::move(config))) {}
+    explicit jwt_auth_middleware(jwt_auth_config config, json_parse_options parse_options = {}) :
+        state_(std::make_shared<const typed_state>(std::move(config), parse_options)) {}
 
     jwt_auth_middleware(const jwt_auth_middleware&) = default;
+    jwt_auth_middleware(jwt_auth_middleware&&) noexcept = default;
     jwt_auth_middleware& operator=(const jwt_auth_middleware&) = delete;
     jwt_auth_middleware& operator=(jwt_auth_middleware&&) = delete;
 
     [[nodiscard]] task<void> invoke(context& c, next& next_value) const {
-        return authenticate(*this, c, next_value);
+        if (!state_) {
+            throw std::logic_error("moved-from jwt_auth_middleware cannot be invoked");
+        }
+        return authenticate(state_, c, next_value);
     }
 
 private:
-    [[nodiscard]] static task<void> authenticate(jwt_auth_middleware policy, context& c, next& next_value) {
-        auto verified = policy.verify(c);
+    struct typed_state final {
+        typed_state(jwt_auth_config config, json_parse_options parse_options) :
+            parse_options_(parse_options),
+            auth_(detail::prepare_jwt_auth(std::move(config))) {
+            detail::validate_model_parse_limits(parse_options_.limits_);
+        }
+
+        typed_state(const typed_state&) = delete;
+        typed_state& operator=(const typed_state&) = delete;
+
+        json_parse_options parse_options_;
+        std::shared_ptr<const detail::jwt_auth_state> auth_;
+    };
+
+    [[nodiscard]] static task<void> authenticate(std::shared_ptr<const typed_state> state, context& c, next& next_value) {
+        auto verified = detail::parse_jwt_claims<claims_type>(detail::verify_jwt_request(*state->auth_, c), state->parse_options_);
         if (!verified) {
-            co_await detail::reject_jwt_request(*policy.state_, c, verified.error());
+            co_await detail::reject_jwt_request(*state->auth_, c, verified.error());
             co_return;
         }
-        if constexpr (std::is_void_v<claims_type>) {
-            const auto binding = c.state().bind(*verified);
-            co_await next_value();
-        } else {
-            const auto claims_binding = c.state().bind(*verified);
-            const auto payload_binding = c.state().bind(verified->payload());
-            co_await next_value();
-        }
+        const auto claims_binding = c.state().bind(*verified);
+        const auto payload_binding = c.state().bind(verified->payload());
+        co_await next_value();
     }
 
-    [[nodiscard]] auto verify(const context& c) const {
-        auto result = detail::verify_jwt_request(*state_, c);
-        if constexpr (std::is_void_v<claims_type>) {
-            return std::move(result).map([](auto&& verified) {
-                return std::move(verified.first);
-            });
-        } else {
-            return detail::parse_jwt_claims<claims_type>(std::move(result), parse_options_);
-        }
-    }
-
-    json_parse_options parse_options_;
-    std::shared_ptr<const detail::jwt_auth_state> state_;
+    std::shared_ptr<const typed_state> state_;
 };
-
-[[nodiscard]] inline const jwt_payload* try_jwt_payload(const context& c RUVIA_LIFETIMEBOUND) noexcept {
-    return c.state().try_get<jwt_payload>();
-}
-[[nodiscard]] inline const jwt_payload* try_jwt_payload(const upgraded_context& c RUVIA_LIFETIMEBOUND) noexcept {
-    return c.state().try_get<jwt_payload>();
-}
-const jwt_payload* try_jwt_payload(const context&&) = delete;
-const jwt_payload* try_jwt_payload(const upgraded_context&&) = delete;
 
 template <detail::jwt_input_claims claims_type>
 [[nodiscard]] inline const jwt_claims_value<claims_type>* try_jwt_claims(const context& c RUVIA_LIFETIMEBOUND) noexcept {

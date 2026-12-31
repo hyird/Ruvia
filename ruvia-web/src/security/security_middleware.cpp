@@ -16,6 +16,8 @@
 #include <utility>
 #include <vector>
 
+#include <openssl/crypto.h>
+
 #include "context/context_access.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
@@ -41,11 +43,10 @@ cors_middleware::cors_middleware(const http_cors_policy_options& config) :
 cors_middleware::cors_middleware(const http_cors_policy_options& config, std::function<bool(std::string_view)> allow_origin) :
     policy_(std::make_shared<const http_cors_policy>(config, std::move(allow_origin))) {}
 
-// Value registration still gives each worker its own callable.
-cors_middleware::cors_middleware(const cors_middleware& other) :
-    policy_(std::make_shared<const http_cors_policy>(*other.policy_)) {}
-
 task<void> cors_middleware::invoke(context& c, next& next_value) const {
+    if (!policy_) {
+        throw std::logic_error("moved-from cors_middleware cannot be invoked");
+    }
     detail::context_access::services(c).cors().bind(policy_);
     co_await next_value();
 }
@@ -219,9 +220,13 @@ enum class csrf_verification_result : std::uint8_t {
     return c.response().respond_error(http_error_view{.status_ = http_status::forbidden, .code_ = code, .message_ = message});
 }
 
-}  // namespace
+struct csrf_parsed_origin final {
+    std::string scheme_;
+    std::string host_;
+    std::uint16_t port_{0};
+};
 
-const csrf_config& csrf_middleware::validate(const csrf_config& source_value) {
+[[nodiscard]] const csrf_config& validate_csrf_config(const csrf_config& source_value) {
     if (!is_valid_http_header_name(source_value.cookie_name_)) {
         throw std::invalid_argument("CSRF cookie name must be a valid HTTP token");
     }
@@ -234,10 +239,10 @@ const csrf_config& csrf_middleware::validate(const csrf_config& source_value) {
     if (!is_csrf_token_header(source_value.header_name_)) {
         throw std::invalid_argument("CSRF token requires a script-supplied custom request field");
     }
-    if (source_value.secret_.size() < min_csrf_secret_bytes || source_value.secret_.size() > hmac_max_input_size) {
+    if (source_value.secret_.size() < min_hmac_sha256_secret_bytes || source_value.secret_.size() > hmac_max_input_size) {
         throw std::invalid_argument("CSRF HMAC secret must be between 32 bytes and hmac_max_input_size");
     }
-    if (!source_value.previous_secret_.empty() && (source_value.previous_secret_.size() < min_csrf_secret_bytes || source_value.previous_secret_.size() > hmac_max_input_size)) {
+    if (!source_value.previous_secret_.empty() && (source_value.previous_secret_.size() < min_hmac_sha256_secret_bytes || source_value.previous_secret_.size() > hmac_max_input_size)) {
         throw std::invalid_argument("CSRF previous_secret_ must be between 32 bytes and hmac_max_input_size");
     }
     if (source_value.ttl_.count() <= 0) {
@@ -260,19 +265,11 @@ const csrf_config& csrf_middleware::validate(const csrf_config& source_value) {
     return source_value;
 }
 
-std::string csrf_config::generate_secret() {
-    std::string generated(min_csrf_secret_bytes, '\0');
-    if (!fill_random_bytes(std::as_writable_bytes(std::span(generated.data(), generated.size())))) {
-        throw std::runtime_error("failed to generate CSRF HMAC key");
-    }
-    return generated;
-}
-
-std::vector<csrf_middleware::parsed_origin> csrf_middleware::parse_trusted_origins(const csrf_config& source_value) {
-    std::vector<parsed_origin> origins;
+[[nodiscard]] std::vector<csrf_parsed_origin> parse_csrf_trusted_origins(const csrf_config& source_value) {
+    std::vector<csrf_parsed_origin> origins;
     origins.reserve(source_value.trusted_origins_.size());
     for (const auto& origin : source_value.trusted_origins_) {
-        parsed_origin parsed;
+        csrf_parsed_origin parsed;
         std::string_view host;
         (void)parse_serialized_origin(origin, parsed.scheme_, host, parsed.port_);
         parsed.host_.assign(host);
@@ -281,31 +278,72 @@ std::vector<csrf_middleware::parsed_origin> csrf_middleware::parse_trusted_origi
     return origins;
 }
 
+}  // namespace
+
+std::string csrf_config::generate_secret() {
+    return generate_secret_bytes(min_hmac_sha256_secret_bytes);
+}
+
+struct csrf_middleware::state final {
+    explicit state(const csrf_config& config) :
+        cookie_name_(validate_csrf_config(config).cookie_name_),
+        https_wire_cookie_name_("__Host-" + cookie_name_),
+        header_name_(config.header_name_),
+        secret_(config.secret_),
+        previous_secret_(config.previous_secret_),
+        ttl_(config.ttl_),
+        max_clock_skew_(config.max_clock_skew_),
+        same_site_(config.same_site_),
+        host_prefix_on_https_(config.host_prefix_on_https_),
+        http_only_(config.http_only_),
+        verify_origin_(config.verify_origin_),
+        require_origin_or_fetch_site_(config.require_origin_or_fetch_site_),
+        trusted_origins_(parse_csrf_trusted_origins(config)) {}
+
+    ~state() {
+        if (!secret_.empty()) {
+            OPENSSL_cleanse(secret_.data(), secret_.size());
+        }
+        if (!previous_secret_.empty()) {
+            OPENSSL_cleanse(previous_secret_.data(), previous_secret_.size());
+        }
+    }
+
+    state(const state&) = delete;
+    state& operator=(const state&) = delete;
+
+    std::string cookie_name_;
+    std::string https_wire_cookie_name_;
+    std::string header_name_;
+    std::string secret_;
+    std::string previous_secret_;
+    std::chrono::seconds ttl_;
+    std::chrono::seconds max_clock_skew_;
+    cookie_same_site same_site_;
+    bool host_prefix_on_https_;
+    bool http_only_;
+    bool verify_origin_;
+    bool require_origin_or_fetch_site_;
+    std::vector<csrf_parsed_origin> trusted_origins_;
+};
+
 csrf_middleware::csrf_middleware(const csrf_config& config) :
-    cookie_name_(validate(config).cookie_name_),
-    https_wire_cookie_name_("__Host-" + cookie_name_),
-    header_name_(config.header_name_),
-    secret_(config.secret_),
-    previous_secret_(config.previous_secret_),
-    ttl_(config.ttl_),
-    max_clock_skew_(config.max_clock_skew_),
-    same_site_(config.same_site_),
-    host_prefix_on_https_(config.host_prefix_on_https_),
-    http_only_(config.http_only_),
-    verify_origin_(config.verify_origin_),
-    require_origin_or_fetch_site_(config.require_origin_or_fetch_site_),
-    trusted_origins_(parse_trusted_origins(config)) {}
+    state_(std::make_shared<const state>(config)) {}
 
 task<void> csrf_middleware::invoke(context& c, next& next_value) const {
+    if (!state_) {
+        throw std::logic_error("moved-from csrf_middleware cannot be invoked");
+    }
+    const auto state_ref = state_;
     const auto method = c.request().known_method();
     const bool safe = method == http_known_method::get || method == http_known_method::head || method == http_known_method::options;
     const auto connection = c.transport().connection();
     const bool secure_transport = connection.scheme() == http_scheme::https;
-    const bool use_host_prefix = secure_transport && host_prefix_on_https_;
-    const std::string_view wire_cookie_name = use_host_prefix ? std::string_view(https_wire_cookie_name_) : std::string_view(cookie_name_);
+    const bool use_host_prefix = secure_transport && state_ref->host_prefix_on_https_;
+    const std::string_view wire_cookie_name = use_host_prefix ? std::string_view(state_ref->https_wire_cookie_name_) : std::string_view(state_ref->cookie_name_);
 
-    const byte_view primary_key = as_bytes(secret_);
-    const byte_view previous_key = previous_secret_.empty() ? byte_view{} : as_bytes(previous_secret_);
+    const byte_view primary_key = as_bytes(state_ref->secret_);
+    const byte_view previous_key = state_ref->previous_secret_.empty() ? byte_view{} : as_bytes(state_ref->previous_secret_);
 
     // Repeated CSRF cookies never resolve unambiguously.
     const auto cookie = c.request().unique_cookie(wire_cookie_name);
@@ -315,7 +353,7 @@ task<void> csrf_middleware::invoke(context& c, next& next_value) const {
     }
 
     if (!safe) {
-        if (verify_origin_) {
+        if (state_ref->verify_origin_) {
             const auto origin_hdr = c.request().unique_header("Origin");
             const auto fetch_site = c.request().unique_header("Sec-Fetch-Site");
             if (origin_hdr.status_ == unique_lookup_status::repeated || fetch_site.status_ == unique_lookup_status::repeated) {
@@ -325,13 +363,13 @@ task<void> csrf_middleware::invoke(context& c, next& next_value) const {
             const bool has_origin = origin_hdr.status_ == unique_lookup_status::found;
             const bool has_fetch_site = fetch_site.status_ == unique_lookup_status::found;
             if (!has_origin && !has_fetch_site) {
-                if (require_origin_or_fetch_site_) {
+                if (state_ref->require_origin_or_fetch_site_) {
                     co_await reject_csrf(c, "csrf_origin_missing", "Origin or Sec-Fetch-Site header is required");
                     co_return;
                 }
             } else {
                 const auto is_trusted_origin = [&](std::string_view scheme, std::string_view host, std::uint16_t port) noexcept {
-                    for (const auto& trusted : trusted_origins_) {
+                    for (const auto& trusted : state_ref->trusted_origins_) {
                         if (trusted.scheme_ == scheme && trusted.port_ == port && http_authorities_equal(borrowed_text(trusted.host_), borrowed_text(host), std::nullopt)) {
                             return true;
                         }
@@ -381,9 +419,9 @@ task<void> csrf_middleware::invoke(context& c, next& next_value) const {
             }
         }
 
-        const auto header_value = c.request().unique_header(header_name_);
+        const auto header_value = c.request().unique_header(state_ref->header_name_);
         const bool cookie_valid = cookie.status_ == unique_lookup_status::found &&
-            verify_csrf_token_hmac(primary_key, previous_key, cookie.value_, ttl_, max_clock_skew_) != csrf_verification_result::invalid;
+            verify_csrf_token_hmac(primary_key, previous_key, cookie.value_, state_ref->ttl_, state_ref->max_clock_skew_) != csrf_verification_result::invalid;
         if (!cookie_valid || header_value.status_ != unique_lookup_status::found || header_value.value_.empty() || !constant_time_bytes_equal(cookie.value_, header_value.value_)) {
             co_await reject_csrf(c, "csrf_token_mismatch", "CSRF token missing, expired, or invalid");
             co_return;
@@ -400,19 +438,19 @@ task<void> csrf_middleware::invoke(context& c, next& next_value) const {
     // Rotate tokens signed with previous_secret_ onto primary_key on safe
     // requests so clients seamlessly migrate before previous_secret_ is retired.
     if (cookie.status_ == unique_lookup_status::found &&
-        verify_csrf_token_hmac(primary_key, previous_key, cookie.value_, ttl_, max_clock_skew_) == csrf_verification_result::valid_primary) {
+        verify_csrf_token_hmac(primary_key, previous_key, cookie.value_, state_ref->ttl_, state_ref->max_clock_skew_) == csrf_verification_result::valid_primary) {
         active_token = cookie.value_;
     } else {
         minted_token = mint_csrf_token(primary_key);
         active_token = minted_token;
         const cookie_options options{
             .path_ = "/",
-            .same_site_ = same_site_,
+            .same_site_ = state_ref->same_site_,
             .prefix_ = use_host_prefix ? std::optional<cookie_prefix>(cookie_prefix::host) : std::nullopt,
-            .http_only_ = http_only_ ? cookie_attribute_policy::emit : cookie_attribute_policy::omit,
+            .http_only_ = state_ref->http_only_ ? cookie_attribute_policy::emit : cookie_attribute_policy::omit,
             .secure_ = secure_transport ? cookie_attribute_policy::emit : cookie_attribute_policy::omit,
         };
-        c.response().overrides().set_cookie({.name_ = cookie_name_, .value_ = active_token, .attributes_ = options});
+        c.response().overrides().set_cookie({.name_ = state_ref->cookie_name_, .value_ = active_token, .attributes_ = options});
     }
 
     const csrf_token_binding binding{active_token};
@@ -510,23 +548,38 @@ constexpr std::string_view strict_transport_security_name = "Strict-Transport-Se
 
 }  // namespace
 
+struct security_headers_middleware::state final {
+    explicit state(const security_headers_config& config) :
+        replace_existing_(replaces_existing_security_header(config.existing_headers_)),
+        secure_(make_security_headers(config)),
+        plain_(plain_security_headers(secure_)) {}
+
+    state(const state&) = delete;
+    state& operator=(const state&) = delete;
+
+    bool replace_existing_;
+    std::shared_ptr<const http_response> secure_;
+    std::shared_ptr<const http_response> plain_;
+};
+
 security_headers_middleware::security_headers_middleware() :
     security_headers_middleware(security_headers_config{}) {}
 
 security_headers_middleware::security_headers_middleware(const security_headers_config& config) :
-    replace_existing_(replaces_existing_security_header(config.existing_headers_)),
-    secure_(make_security_headers(config)),
-    plain_(plain_security_headers(secure_)) {}
+    state_(std::make_shared<const state>(config)) {}
 
 task<void> security_headers_middleware::invoke(context& context_value, next& next_value) const {
-    auto& state = detail::context_access::response_state(context_value);
+    if (!state_) {
+        throw std::logic_error("moved-from security_headers_middleware cannot be invoked");
+    }
+    auto& response = detail::context_access::response_state(context_value);
     const bool secure = context_value.transport().connection().scheme() == http_scheme::https;
     if (!secure) {
         // The selected response or a later middleware may supply STS too.
-        state.omit_strict_transport_security();
+        response.omit_strict_transport_security();
     }
-    auto& layer = replace_existing_ ? state.policy() : state.defaults();
-    layer.overlay(secure ? secure_ : plain_);
+    auto& layer = state_->replace_existing_ ? response.policy() : response.defaults();
+    layer.overlay(secure ? state_->secure_ : state_->plain_);
     co_await next_value();
 }
 

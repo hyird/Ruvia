@@ -379,7 +379,7 @@ void exercise_request_framing(ruvia::test::tls_identity* tls) {
         cfg.versions_ = {.http2_ = false};
         cfg.user_agent_ = "";
         if (tls != nullptr) {
-            cfg.tls_.ca_file_ = tls->ca_file_;
+            cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = tls->ca_file_};
         }
     },
         [&](ruvia::http_client& client) -> ruvia::task<void> {

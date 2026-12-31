@@ -33,7 +33,7 @@
 #include <openssl/x509_vfy.h>
 #include <openssl/x509v3.h>
 
-#include "ruvia/asio_ip_endpoint.h"
+#include "transport/asio_ip_endpoint.h"
 #include "transport/quic/http3_quic_connection.h"
 #include "transport/quic/http3_quic_tls.h"
 

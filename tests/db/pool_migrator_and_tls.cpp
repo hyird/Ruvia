@@ -711,16 +711,16 @@ bool sends_startup(db_driver driver, const char* ref, const char* cn, const char
     }
     handshake_peer peer(id.context_, driver == db_driver::mariadb);
     db_config cfg{.driver_ = driver, .host_ = "127.0.0.1", .port_ = peer.port(), .username_ = "test", .database_ = "test"};
-    cfg.tls_.ca_file_ = id.ca_file_;
-    cfg.tls_.minimum_version_ = min_v;
-    cfg.tls_.max_outgoing_records_ = rec_lim;
+    cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = id.ca_file_};
+    cfg.tls_.options_.minimum_version_ = min_v;
+    cfg.tls_.options_.max_outgoing_records_ = rec_lim;
     cfg.connect_timeout_ = std::chrono::seconds(3);
     if (mtls) {
         std::filesystem::permissions(id.private_key_file(), std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
-        cfg.tls_.identity_ = {.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()};
+        cfg.tls_.options_.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}};
     }
     if (driver == db_driver::postgresql) {
-        cfg.tls_.server_name_ = ref;
+        cfg.tls_.options_.server_name_ = ref;
     }
     bool failed = false;
     try {

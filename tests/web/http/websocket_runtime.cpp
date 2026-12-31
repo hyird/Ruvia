@@ -1,4 +1,4 @@
-#include "ruvia/websocket_runtime.h"
+#include "realtime/websocket_runtime.h"
 
 #include <exception>
 #include <optional>
@@ -11,11 +11,11 @@
 #include <gtest/gtest.h>
 
 #include "ruvia/asio_bridge.h"
-#include "ruvia/duplex_byte_transport.h"
 #include "ruvia/task.h"
 #include "ruvia/websocket.h"
 #include "ruvia/websocket_protocol.h"
 #include "ruvia/worker_ref.h"
+#include "transport/duplex_byte_transport.h"
 #include "worker_task_fixture.h"
 
 namespace {

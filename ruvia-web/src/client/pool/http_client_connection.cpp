@@ -15,11 +15,7 @@
 #include "client/pool/http_client_idle_lru.h"
 #include "client/pool/http_client_pool.h"
 #include "client/response/http_client_response_state.h"
-#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/borrowed_text.h"
-#include "ruvia/client_tcp_transport.h"
-#include "ruvia/client_tls.h"
-#include "ruvia/dns_resolver.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_message.h"
 #include "ruvia/operation_options.h"
@@ -28,6 +24,10 @@
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/worker_timer.h"
+#include "transport/asio_ip_endpoint.h"
+#include "transport/dns/dns_resolver.h"
+#include "transport/tcp/client_tcp_transport.h"
+#include "transport/tls/client_tls.h"
 
 namespace ruvia::detail {
 namespace {

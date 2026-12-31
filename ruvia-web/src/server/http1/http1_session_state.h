@@ -35,12 +35,12 @@
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response_head_error.h"
-#include "ruvia/inbound_buffer.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/worker_ref.h"
 #include "server/connection/connection_scanner.h"
+#include "transport/inbound_buffer.h"
 #include "transport/tcp/server_socket_stream.h"
 
 #if defined(__linux__)

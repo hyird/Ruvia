@@ -5,7 +5,6 @@
 #include "request_stream_fixture.h"
 #include "ruvia/app.h"
 #include "ruvia/http_server.h"
-#include "ruvia/inbound_buffer.h"
 #include "ruvia/model_binding.h"
 #include "ruvia/model_json.h"
 #include "ruvia/request_stream.h"
@@ -14,6 +13,7 @@
 #include "ruvia/streaming.h"
 #include "ruvia/worker_pool.h"
 #include "ruvia/worker_signal.h"
+#include "transport/inbound_buffer.h"
 
 namespace public_router_test {
 using namespace std::chrono_literals;

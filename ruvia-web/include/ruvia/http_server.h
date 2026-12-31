@@ -102,14 +102,14 @@ public:
     // std::system_error (timed_out or operation_canceled) and leaves the
     // connections alone.
     [[nodiscard]] task<void> wait_connections_closed(worker_ref caller, const listener_endpoint& endpoint, operation_options options = {}) &;
-    // Replaces the identity source (tls_config::identities_) of the
+    // Replaces the identity source (server_tls_config::identities_) of the
     // HTTPS listener `endpoint` names, for TLS over TCP and its HTTP/3
-    // service; client_certificates_, max_outgoing_records_ and ktls_ must equal the
-    // listener's (std::invalid_argument otherwise). Credentials load on
-    // caller's blocking pool. Handshakes whose ClientHello a worker processes
-    // afterwards select from the new set; established connections keep their
-    // identity, and session caches and ticket keys stay.
-    [[nodiscard]] task<void> replace_tls_identities(worker_ref caller, const listener_endpoint& endpoint, tls_config config) &;
+    // service; client_certificates_, minimum_version_, max_outgoing_records_
+    // and ktls_ must equal the listener's (std::invalid_argument otherwise).
+    // Credentials load on caller's blocking pool. Handshakes whose ClientHello
+    // a worker processes afterwards select from the new set; established
+    // connections keep their identity, and session caches and ticket keys stay.
+    [[nodiscard]] task<void> replace_tls_identities(worker_ref caller, const listener_endpoint& endpoint, server_tls_config config) &;
     // Closes every protocol stream of the connection; false means no live
     // connection has this ID. IDs never name another connection.
     [[nodiscard]] task<bool> close_connection(worker_ref caller, std::uint64_t connection_id) &;
@@ -284,7 +284,7 @@ public:
     // host's shutdown (operation_canceled). An unknown endpoint throws
     // std::invalid_argument.
     [[nodiscard]] task<void> wait_connections_closed(const listener_endpoint& endpoint, operation_options options = {}) &;
-    [[nodiscard]] task<void> replace_tls_identities(const listener_endpoint& endpoint, tls_config config) &;
+    [[nodiscard]] task<void> replace_tls_identities(const listener_endpoint& endpoint, server_tls_config config) &;
 #ifndef _WIN32
     [[nodiscard]] task<listener_sockets> duplicate_listener_sockets(const listener_endpoint& endpoint) const&;
     task<listener_sockets> duplicate_listener_sockets(const listener_endpoint&) const&& = delete;

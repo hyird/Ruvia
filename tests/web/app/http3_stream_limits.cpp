@@ -174,7 +174,7 @@ public:
             {.server_ = std::move(config),
                 .listener_ = ruvia::listen_config{
                     .address_ = "127.0.0.1",
-                    .service_ = ruvia::https_service{.port_ = tcp_.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = shared_identity().ca_file_, .private_key_file_ = shared_identity().private_key_file()}}}, .transport_ = ruvia::http3_service{.port_ = udp_.endpoint().port()}}
+                    .service_ = ruvia::https_service{.port_ = tcp_.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = shared_identity().ca_file_, .private_key_file_ = shared_identity().private_key_file()}}}}}, .transport_ = ruvia::http3_service{.port_ = udp_.endpoint().port()}}
                 }}) {}
 
     served_case(const served_case&) = delete;

@@ -28,7 +28,6 @@
 #include "ruvia/checked_integer.h"
 #include "ruvia/crypto.h"
 #include "ruvia/decimal_text.h"
-#include "ruvia/duplex_byte_transport.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_types.h"
@@ -44,11 +43,11 @@
 #include "ruvia/websocket.h"
 #include "ruvia/websocket_client_handshake.h"
 #include "ruvia/websocket_protocol.h"
-#include "ruvia/websocket_runtime.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
 #include "server/connection/connection_scanner.h"
+#include "transport/duplex_byte_transport.h"
 #include "transport/tcp/transport_stream_end.h"
 
 namespace ruvia::detail {

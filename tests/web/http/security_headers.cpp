@@ -40,8 +40,9 @@ using ruvia::security_header_conflict_policy;
 using ruvia::security_headers_config;
 using ruvia::xss_protection_header_policy;
 
-static_assert(std::is_copy_constructible_v<ruvia::security_headers_middleware> && !std::is_copy_assignable_v<ruvia::security_headers_middleware> && !std::is_move_assignable_v<ruvia::security_headers_middleware>);
-static_assert(std::is_copy_constructible_v<ruvia::csrf_middleware> && !std::is_copy_assignable_v<ruvia::csrf_middleware> && !std::is_move_assignable_v<ruvia::csrf_middleware>);
+static_assert(std::is_copy_constructible_v<ruvia::security_headers_middleware> && std::is_nothrow_move_constructible_v<ruvia::security_headers_middleware> && !std::is_copy_assignable_v<ruvia::security_headers_middleware> && !std::is_move_assignable_v<ruvia::security_headers_middleware>);
+static_assert(std::is_copy_constructible_v<ruvia::csrf_middleware> && std::is_nothrow_move_constructible_v<ruvia::csrf_middleware> && !std::is_copy_assignable_v<ruvia::csrf_middleware> && !std::is_move_assignable_v<ruvia::csrf_middleware>);
+static_assert(std::is_copy_constructible_v<ruvia::cors_middleware> && std::is_nothrow_move_constructible_v<ruvia::cors_middleware> && !std::is_copy_assignable_v<ruvia::cors_middleware> && !std::is_move_assignable_v<ruvia::cors_middleware>);
 
 constexpr std::string_view sts_name = "Strict-Transport-Security";
 constexpr std::string_view default_sts = "max-age=31536000; includeSubDomains";

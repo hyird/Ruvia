@@ -16,11 +16,11 @@
 #include <asio/ip/address.hpp>
 #include <openssl/ssl.h>
 
-#include "ruvia/client_tls.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/tls_certificate_store.h"
 #include "ruvia/tls_config.h"
 #include "server/server_options.h"
+#include "transport/tls/client_tls.h"
 #include "transport/tls/tls.h"
 
 // Server TLS state shared by listeners and connections: session ticket keys,
@@ -155,20 +155,23 @@ struct http_server_tls_identities final {
 };
 
 // 计划仅借用已拥有的 PEM、口令和 OCSP；配置在绑定完成前保持地址稳定。
-struct tls_identity_pem final {
+struct tls_identity_pem_view final {
     std::string_view certificate_chain_;
     std::string_view private_key_;
 };
 
-struct tls_identity_source final {
-    std::variant<tls_identity_files, tls_identity_pem> location_;
+struct tls_identity_source_view final {
+    std::variant<validated_tls_identity_files, tls_identity_pem_view> location_;
     std::string_view private_key_password_;
     std::span<const std::byte> ocsp_response_;
 };
 
+// Borrowed trust source for listener startup validation before blocking load.
+using tls_client_ca_plan = std::variant<tls_system_trust, tls_file_name, std::string_view>;
+
 class tls_identity_plan final {
 public:
-    explicit tls_identity_plan(const tls_config& config);
+    explicit tls_identity_plan(const server_tls_config& config);
     [[nodiscard]] std::shared_ptr<const http_server_tls_identities> load() const;
 
 private:
@@ -176,15 +179,15 @@ private:
         // ASCII lowercase; a wildcard keeps the parent domain after its "*.".
         std::string name_;
         bool wildcard_;
-        tls_identity_source source_;
+        tls_identity_source_view source_;
     };
 
     struct addressed_source final {
         asio::ip::address address_;
-        tls_identity_source source_;
+        tls_identity_source_view source_;
     };
 
-    std::optional<tls_identity_source> primary_;
+    std::optional<tls_identity_source_view> primary_;
     std::shared_ptr<tls_certificate_store> store_;
     std::shared_ptr<const tls_certificate_selector> selector_;
     tls_certificate_id default_certificate_{};
@@ -193,11 +196,12 @@ private:
 };
 
 struct http_server_tls_plan final {
-    explicit http_server_tls_plan(const tls_config& config);
+    explicit http_server_tls_plan(const server_tls_config& config);
 
     tls_identity_plan identities_;
-    std::optional<tls_file_name> client_ca_;
+    std::optional<tls_client_ca_plan> client_ca_;
     tls_client_certificate_requirement requirement_;
+    tls_version minimum_version_{tls_version::tls_1_2};
     std::uint64_t max_outgoing_records_;
     bool ktls_{true};
 };

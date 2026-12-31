@@ -205,20 +205,36 @@ std::shared_ptr<session_store> make_redis_session_store(const redis_executor& re
     return std::make_shared<redis_session_store<std::string>>(redis, std::move(key_prefix));
 }
 
+struct redis_session_middleware::state final {
+    explicit state(const redis_session_config& config) :
+        redis_alias_(validate_redis_session_config(config).redis_alias_),
+        key_prefix_(config.key_prefix_),
+        cookie_policy_(config.session_) {}
+
+    state(const state&) = delete;
+    state& operator=(const state&) = delete;
+
+    std::string redis_alias_;
+    std::string key_prefix_;
+    session_cookie_policy cookie_policy_;
+};
+
 redis_session_middleware::redis_session_middleware(const redis_session_config& config) :
-    redis_alias_(validate_redis_session_config(config).redis_alias_),
-    key_prefix_(config.key_prefix_),
-    cookie_policy_(config.session_) {}
+    state_(std::make_shared<const state>(config)) {}
 
 task<void> redis_session_middleware::invoke(context& c, next& next_value) const {
+    if (!state_) {
+        throw std::logic_error("moved-from redis_session_middleware cannot be invoked");
+    }
+    const auto state_ref = state_;
     std::optional<redis_session_store<std::string_view>> store;
     auto resolve_store = [&](context& ctx) -> session_store& {
         if (!store.has_value()) {
-            store.emplace(ruvia::redis(ctx, redis_alias_), key_prefix_);
+            store.emplace(ruvia::redis(ctx, state_ref->redis_alias_), state_ref->key_prefix_);
         }
         return *store;
     };
-    co_await run_session(cookie_policy_, resolve_store, c, next_value);
+    co_await run_session(state_ref->cookie_policy_, resolve_store, c, next_value);
 }
 
 }  // namespace ruvia

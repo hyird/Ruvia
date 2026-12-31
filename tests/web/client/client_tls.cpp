@@ -1,4 +1,4 @@
-#include "ruvia/client_tls.h"
+#include "transport/tls/client_tls.h"
 
 #include <algorithm>
 #include <array>
@@ -36,9 +36,7 @@
 #include "http_client_fixture.h"
 #include "http_client_result.h"
 #include "http_server_fixture.h"
-#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/byte_view.h"
-#include "ruvia/dns_resolver.h"
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http_client.h"
 #include "ruvia/stop_token.h"
@@ -49,6 +47,8 @@
 #include "ruvia/worker_pool.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
+#include "transport/asio_ip_endpoint.h"
+#include "transport/dns/dns_resolver.h"
 #include "worker_task_fixture.h"
 
 namespace client_tls_tests {
@@ -127,7 +127,7 @@ void exercise_tls_response_retirement(bool join_before_reuse) {
         [&](ruvia::http_client_config& cfg, const scripted_origin& origin, std::string& url) {
         url = origin.url(true, "localhost");
         cfg.base_url_ = url;
-        cfg.tls_.ca_file_ = identity.ca_file_;
+        cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_};
         cfg.max_response_bytes_ = 8192;
     },
         [&, join_before_reuse](ruvia::http_client& client, scripted_origin&, asio::io_context& io, const ruvia::worker_ref&) -> ruvia::task<void> {
@@ -188,7 +188,7 @@ TEST(Ruvia, http1_tls_close_delimited_response_requires_close_notify) {
             [&](ruvia::http_client_config& cfg, const scripted_origin& origin, std::string& url) {
             url = origin.url(true, "localhost");
             cfg.base_url_ = url;
-            cfg.tls_.ca_file_ = identity.ca_file_;
+            cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_};
         },
             [close_notify](ruvia::http_client& client) -> ruvia::task<void> {
             auto response = unwrap_client(co_await client.executor().get("/close-delimited").send());
@@ -207,7 +207,7 @@ TEST(Ruvia, client_tls_validation_and_trust_file_errors) {
     }
     const ruvia::client_tls_config_storage unprepared_default(ruvia::client_tls_config{});
     EXPECT_THROW((ruvia::native_tls_context_scope{"example.com", unprepared_default}), std::logic_error);
-    const ruvia::client_tls_config_storage custom_ca_storage(ruvia::client_tls_config{.ca_file_ = std::filesystem::path("nonexistent-ca.pem")});
+    const ruvia::client_tls_config_storage custom_ca_storage(ruvia::client_tls_config{.options_ = {.trust_ = ruvia::tls_ca_file{.path_ = std::filesystem::path("nonexistent-ca.pem")}}});
     EXPECT_THROW((ruvia::native_tls_context_scope{"example.com", custom_ca_storage}), std::logic_error);
     const ruvia::client_tls_config_storage disabled_storage(ruvia::client_tls_config{.mode_ = ruvia::client_tls_mode::disabled});
     EXPECT_NO_THROW((ruvia::native_tls_context_scope{"example.com", disabled_storage}));
@@ -258,8 +258,8 @@ TEST(Ruvia, http_client_tls_matches_dns_names_only_against_dns_id_subject_alt_na
             [&](ruvia::http_client_config& cfg, const scripted_origin& origin, std::string& url) {
             url = origin.url(true);
             cfg.base_url_ = url;
-            cfg.tls_.ca_file_ = identity.ca_file_;
-            cfg.tls_.server_name_ = tc.sni_;
+            cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_};
+            cfg.tls_.options_.server_name_ = tc.sni_;
         },
             [&](ruvia::http_client& client) -> ruvia::task<void> {
             auto res = co_await client.executor().get("/identity").send();
@@ -491,8 +491,8 @@ TEST(Ruvia, http_client_periodic_dns_refresh_keeps_a_connection_to_a_retained_en
         cfg.base_url_ = "https://source.example";
         cfg.dial_host_ = "localhost";
         cfg.dial_port_ = bound_port;
-        cfg.tls_.ca_file_ = identity.ca_file_;
-        cfg.tls_.server_name_ = "pool.example";
+        cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_};
+        cfg.tls_.options_.server_name_ = "pool.example";
         cfg.versions_ = {.http2_ = false};
         cfg.connection_limits_.max_open_ = 1;
         cfg.dns_refresh_interval_ = 10ms;
@@ -556,9 +556,9 @@ TEST(Ruvia, http_client_tls_record_budget_covers_handshake_and_replaced_connect_
                 [&](ruvia::http_client_config& cfg, const scripted_origin& origin, std::string& url) {
                 url = origin.url(true);
                 cfg.base_url_ = url;
-                cfg.tls_.ca_file_ = identity.ca_file_;
-                cfg.tls_.server_name_ = "localhost";
-                cfg.tls_.max_outgoing_records_ = limit;
+                cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_};
+                cfg.tls_.options_.server_name_ = "localhost";
+                cfg.tls_.options_.max_outgoing_records_ = limit;
             },
                 [limit](ruvia::http_client& client) -> ruvia::task<void> {
                 unsigned completed = 0;
@@ -584,23 +584,21 @@ TEST(Ruvia, http_client_tls_record_budget_covers_handshake_and_replaced_connect_
 TEST(Ruvia, http_client_tls_rejects_invalid_config_and_tcp_client_defers_credential_io) {
     ruvia::test::tls_identity identity("localhost");
     ruvia::test::run_on_loop([&](const ruvia::worker_ref& loop) -> ruvia::task<void> {
-        ruvia::http_client_config stapled{.base_url_ = "https://127.0.0.1:443"};
-        stapled.tls_.identity_ = ruvia::tls_identity_config{.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file(), .ocsp_response_ = {std::byte{0x30}}};
-        EXPECT_THROW((void)ruvia::http_client(loop, stapled), std::invalid_argument);
         for (const std::uint64_t limit : {std::uint64_t{0}, (std::uint64_t{1} << 23) + 1}) {
             ruvia::http_client_config cfg{.base_url_ = "https://127.0.0.1:443"};
-            cfg.tls_.max_outgoing_records_ = limit;
+            cfg.tls_.options_.max_outgoing_records_ = limit;
             EXPECT_THROW((void)ruvia::http_client(loop, cfg), std::invalid_argument);
         }
         for (const auto& tls : std::array{
-                 ruvia::http_client_tls_config{.ca_file_ = std::filesystem::path{}},
-                 ruvia::http_client_tls_config{.identity_ = ruvia::tls_identity_config{.certificate_chain_file_ = "client.pem"}},
-                 ruvia::http_client_tls_config{.identity_ = ruvia::tls_identity_config{.private_key_file_ = "client.key"}},
+                 ruvia::http_client_tls_config{.options_ = {.trust_ = ruvia::tls_ca_file{.path_ = std::filesystem::path{}}}},
+                 ruvia::http_client_tls_config{.options_ = {.trust_ = ruvia::tls_ca_pem{.pem_ = ""}}},
+                 ruvia::http_client_tls_config{.options_ = {.identity_ = ruvia::tls_identity_config{.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = "client.pem"}}}},
+                 ruvia::http_client_tls_config{.options_ = {.identity_ = ruvia::tls_identity_config{.source_ = ruvia::tls_identity_files{.private_key_file_ = "client.key"}}}},
              }) {
             EXPECT_THROW((void)ruvia::http_client(loop, {.base_url_ = "https://127.0.0.1:443", .tls_ = tls}), std::invalid_argument);
         }
         ruvia::tcp_client_config tcp_cfg{.host_ = "127.0.0.1", .port_ = 443};
-        tcp_cfg.tls_.ca_file_ = identity.ca_file_.parent_path() / "absent-client-ca.pem";
+        tcp_cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_.parent_path() / "absent-client-ca.pem"};
         ruvia::tcp_client tcp(loop, tcp_cfg);
         EXPECT_TRUE((co_await system_error_code(tcp.connect())).has_value());
         co_await tcp.shutdown();
@@ -633,7 +631,7 @@ void exercise_concurrent_tls_preparation(std::optional<std::size_t> cancelled, b
                 url = origin.url(true, "localhost");
                 cfg.base_url_ = url;
                 cfg.dial_host_ = "127.0.0.1";
-                cfg.tls_.ca_file_ = invalid_ca ? identity.ca_file_.parent_path() / "absent-preparation-ca.pem" : identity.ca_file_;
+                cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = invalid_ca ? identity.ca_file_.parent_path() / "absent-preparation-ca.pem" : identity.ca_file_};
                 cfg.connection_limits_.max_open_ = 2;
                 cfg.request_timeout_ = 2s;
             },
@@ -709,7 +707,7 @@ TEST(Ruvia, tls_admission_rejection_leaves_credentials_available_for_preparation
         scoped_blocking_gate gate;
         EXPECT_TRUE(gate.block(blocking));
         ruvia::http_client_config cfg{.base_url_ = "https://127.0.0.1:443"};
-        cfg.tls_.ca_file_ = identity.ca_file_.parent_path() / "absent-after-rejection-ca.pem";
+        cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_.parent_path() / "absent-after-rejection-ca.pem"};
         auto drained = std::make_shared<ruvia::worker_signal>(worker);
         std::weak_ptr<ruvia::worker_signal> weak = drained;
         EXPECT_EQ(blocking.post([worker, weak = std::move(weak)] {
@@ -748,11 +746,11 @@ TEST(Ruvia, initial_tls_preparation_cancellation_joins_work_before_client_retire
                 std::unique_ptr<ruvia::http_client> http;
                 if (raw_tcp) {
                     ruvia::tcp_client_config cfg{.host_ = "127.0.0.1", .port_ = 443};
-                    cfg.tls_.ca_file_ = identity.ca_file_;
+                    cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_};
                     tcp = std::make_unique<ruvia::tcp_client>(loop, cfg);
                 } else {
                     ruvia::http_client_config cfg{.base_url_ = "https://127.0.0.1:443"};
-                    cfg.tls_.ca_file_ = identity.ca_file_;
+                    cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_};
                     http = std::make_unique<ruvia::http_client>(loop, cfg);
                 }
                 ruvia::stop_source stop;
@@ -816,7 +814,7 @@ TEST(Ruvia, http_client_tls_refuses_server_initiated_renegotiation) {
         [&](ruvia::http_client_config& cfg, const scripted_origin& origin, std::string& url) {
         url = origin.url(true, "localhost");
         cfg.base_url_ = url;
-        cfg.tls_.ca_file_ = identity.ca_file_;
+        cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_};
     },
         [](ruvia::http_client& client) -> ruvia::task<void> {
         auto response = unwrap_client(co_await client.executor().get("/renegotiate").send());
@@ -882,7 +880,7 @@ TEST(Ruvia, tls_client_sends_close_notify_before_closing) {
             [&, mode](ruvia::http_client_config& cfg, const scripted_origin& origin, std::string& url) {
             url = origin.url(true, "localhost");
             cfg.base_url_ = url;
-            cfg.tls_.ca_file_ = identity.ca_file_;
+            cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_};
             if (mode == peer_mode::http2) {
                 cfg.versions_ = {.http1_ = false};
             }
@@ -935,7 +933,7 @@ TEST(Ruvia, http_client_tls_idle_probe_retires_a_connection_with_unread_peer_rec
             [&](ruvia::http_client_config& cfg, const scripted_origin& origin, std::string& url) {
             url = origin.url(true, "localhost");
             cfg.base_url_ = url;
-            cfg.tls_.ca_file_ = identity.ca_file_;
+            cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_};
             cfg.connection_limits_.max_open_ = 1;
         },
             [](ruvia::http_client& client, scripted_origin& origin, const ruvia::worker_ref& worker) -> ruvia::task<void> {
@@ -1009,9 +1007,9 @@ TEST(Ruvia, asio_endpoint_conversions_dns_primitives_and_in_memory_mtls_tcp_clie
             }(tls_peer, srv_id.context_));
 
             ruvia::tcp_client_config cfg{.host_ = "127.0.0.1", .port_ = tls_peer.port()};
-            cfg.tls_.ca_pem_ = ca_pem;
-            cfg.tls_.server_name_ = "localhost";
-            cfg.tls_.identity_ = ruvia::tls_identity_config{.certificate_chain_pem_ = cert_pem, .private_key_pem_ = key_pem};
+            cfg.tls_.options_.trust_ = ruvia::tls_ca_pem{.pem_ = ca_pem};
+            cfg.tls_.options_.server_name_ = "localhost";
+            cfg.tls_.options_.identity_ = ruvia::tls_identity_config{.source_ = ruvia::tls_identity_pem{.certificate_chain_pem_ = cert_pem, .private_key_pem_ = key_pem}};
             auto owner = std::make_unique<ruvia::tcp_client>(loop_ref, cfg);
             co_await owner->connect();
             EXPECT_TRUE(owner->peer_endpoint().port().value() == tls_peer.port() && owner->local_endpoint().port().value() != 0U);

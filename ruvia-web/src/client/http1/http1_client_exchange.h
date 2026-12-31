@@ -10,12 +10,12 @@
 #include "client/exchange/http_client_request_storage.h"
 #include "client/pool/http_client_connection.h"
 #include "client/pool/http_client_pool.h"
-#include "ruvia/client_tcp_transport.h"
 #include "ruvia/http1_client_response.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_timer.h"
+#include "transport/tcp/client_tcp_transport.h"
 
 namespace ruvia {
 class http1_request_content_writer;

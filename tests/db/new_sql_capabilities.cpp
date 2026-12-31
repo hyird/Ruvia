@@ -432,7 +432,7 @@ TEST(NewSqlCapabilities, PgListenerTlsPreparationHonorsCancellationAndDeadline) 
     const test::scoped_temp_directory directory;
     const db_config config{
         .driver_ = db_driver::postgresql,
-        .tls_ = {.mode_ = client_tls_mode::verify_identity, .ca_file_ = directory.path() / "missing-ca.pem"},
+        .tls_ = {.mode_ = client_tls_mode::verify_identity, .options_ = {.trust_ = ruvia::tls_ca_file{.path_ = directory.path() / "missing-ca.pem"}}},
     };
     const auto exercise = [&config](const worker_ref& loop, const worker_ref& worker) -> task<void> {
         for (const bool cancel : {true, false}) {

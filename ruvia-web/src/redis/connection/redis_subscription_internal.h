@@ -13,7 +13,6 @@
 #include "redis/connection/redis_config_storage.h"
 #include "redis/connection/redis_connection.h"
 #include "ruvia/capability_scope.h"
-#include "ruvia/client_tcp_transport.h"
 #include "ruvia/detail/indexed_waiter_directory.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
@@ -25,6 +24,7 @@
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
+#include "transport/tcp/client_tcp_transport.h"
 
 namespace ruvia::detail {
 

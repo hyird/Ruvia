@@ -33,11 +33,9 @@
 #include "atomic_snapshot.h"
 #include "host/runtime_control.h"
 #include "ruvia/asio_bridge.h"
-#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/crypto.h"
-#include "ruvia/dns_resolver.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/task.h"
@@ -45,6 +43,8 @@
 #include "ruvia/worker_ref.h"
 #include "server/listener/server_listener.h"
 #include "server/server_options.h"
+#include "transport/asio_ip_endpoint.h"
+#include "transport/dns/dns_resolver.h"
 #include "transport/tls/openssl_raii.h"
 #include "transport/tls/tls.h"
 #include "transport/tls/tls_client_hello_wire.h"
@@ -125,15 +125,19 @@ task<void> tls_certificate_store::insert_or_assign(worker_ref caller, tls_certif
     if (id == 0) {
         throw std::invalid_argument("TLS certificate ID zero is reserved");
     }
-    // A library certificate has no staple; tls_identity_config::ocsp_response_.
-    if (!identity.ocsp_response_.empty()) {
-        throw std::invalid_argument("TLS certificate library identities must not carry an OCSP response");
-    }
     auto owned = std::make_unique<owned_identity>();
-    owned->value_.certificate_chain_file_ = std::move(identity.certificate_chain_file_);
-    owned->value_.private_key_file_ = std::move(identity.private_key_file_);
-    owned->value_.certificate_chain_pem_.assign(identity.certificate_chain_pem_);
-    owned->value_.private_key_pem_.assign(identity.private_key_pem_);
+    if (auto* files = std::get_if<tls_identity_files>(&identity.source_)) {
+        owned->value_.source_ = tls_identity_files{
+            .certificate_chain_file_ = std::move(files->certificate_chain_file_),
+            .private_key_file_ = std::move(files->private_key_file_),
+        };
+    } else {
+        const auto& pem = std::get<tls_identity_pem>(identity.source_);
+        owned->value_.source_ = tls_identity_pem{
+            .certificate_chain_pem_ = std::string(pem.certificate_chain_pem_),
+            .private_key_pem_ = std::string(pem.private_key_pem_),
+        };
+    }
     owned->value_.private_key_password_.assign(identity.private_key_password_);
     return state::insert_or_assign(std::move(owner), std::move(caller), id, std::move(owned));
 }
@@ -644,7 +648,7 @@ void configure_family(http_server_session_config& session, tls_context_family fa
 #endif
     } else {
         context_value.set_options(asio::ssl::context::default_workarounds | asio::ssl::context::no_sslv2 | asio::ssl::context::no_sslv3 | asio::ssl::context::no_tlsv1 | asio::ssl::context::single_dh_use);
-        apply_tls_protocol_policy(*native, tls->max_outgoing_records_);
+        apply_tls_protocol_policy(*native, tls->max_outgoing_records_, tls->minimum_version_);
 #if defined(__linux__) && defined(SSL_OP_ENABLE_KTLS) && !defined(OPENSSL_NO_KTLS)
         if (tls->ktls_) {
             SSL_CTX_set_options(native, SSL_OP_ENABLE_KTLS);
@@ -757,24 +761,29 @@ void validate_ocsp_response(std::span<const std::byte> bytes) {
     }
 }
 
-[[nodiscard]] tls_identity_source make_tls_identity_source(const tls_identity_config& identity) {
-    const std::span<const std::byte> ocsp_response = identity.ocsp_response_;
+[[nodiscard]] tls_identity_source_view make_tls_identity_source(const tls_identity_config& identity, std::span<const std::byte> ocsp_response = {}) {
     validate_ocsp_response(ocsp_response);
     if (validate_tls_identity_source(identity) == tls_identity_source_kind::files) {
-        return {.location_ = make_tls_identity_files(identity), .private_key_password_ = identity.private_key_password_, .ocsp_response_ = ocsp_response};
+        const auto& files = std::get<tls_identity_files>(identity.source_);
+        return {.location_ = make_tls_identity_files(files), .private_key_password_ = identity.private_key_password_, .ocsp_response_ = ocsp_response};
     }
-    return {.location_ = tls_identity_pem{.certificate_chain_ = identity.certificate_chain_pem_, .private_key_ = identity.private_key_pem_}, .private_key_password_ = identity.private_key_password_, .ocsp_response_ = ocsp_response};
+    const auto& pem = std::get<tls_identity_pem>(identity.source_);
+    return {.location_ = tls_identity_pem_view{.certificate_chain_ = pem.certificate_chain_pem_, .private_key_ = pem.private_key_pem_}, .private_key_password_ = identity.private_key_password_, .ocsp_response_ = ocsp_response};
 }
 
-[[nodiscard]] tls_certificate load_tls_identity(const tls_identity_source& source) {
-    if (const auto* files = std::get_if<tls_identity_files>(&source.location_)) {
+[[nodiscard]] tls_identity_source_view make_server_tls_identity_source(const tls_server_identity_config& identity) {
+    return make_tls_identity_source(identity.identity_, identity.ocsp_response_);
+}
+
+[[nodiscard]] tls_certificate load_tls_identity(const tls_identity_source_view& source) {
+    if (const auto* files = std::get_if<validated_tls_identity_files>(&source.location_)) {
         return load_tls_certificate(*files, source.private_key_password_);
     }
-    const auto& pem = std::get<tls_identity_pem>(source.location_);
+    const auto& pem = std::get<tls_identity_pem_view>(source.location_);
     return tls_certificate::load_pem(pem.certificate_chain_, pem.private_key_, source.private_key_password_);
 }
 
-[[nodiscard]] http_server_tls_identities::identity load_fixed_tls_identity(const tls_identity_source& source) {
+[[nodiscard]] http_server_tls_identities::identity load_fixed_tls_identity(const tls_identity_source_view& source) {
     return {load_tls_identity(source), source.ocsp_response_};
 }
 
@@ -812,7 +821,7 @@ void validate_ocsp_response(std::span<const std::byte> bytes) {
 
 }  // namespace
 
-tls_identity_plan::tls_identity_plan(const tls_config& config) {
+tls_identity_plan::tls_identity_plan(const server_tls_config& config) {
     if (const auto* stored = std::get_if<tls_stored_identity>(&config.identities_)) {
         if (!stored->store_) {
             throw std::invalid_argument("TLS stored identity requires a certificate library");
@@ -836,7 +845,7 @@ tls_identity_plan::tls_identity_plan(const tls_config& config) {
         return;
     }
     const auto& fixed = std::get<tls_fixed_identities>(config.identities_);
-    primary_.emplace(make_tls_identity_source(fixed.primary_));
+    primary_.emplace(make_server_tls_identity_source(fixed.primary_));
     names_.reserve(fixed.sni_.size());
     for (const auto& sni : fixed.sni_) {
         if (sni.host_.empty()) {
@@ -860,7 +869,7 @@ tls_identity_plan::tls_identity_plan(const tls_config& config) {
         names_.push_back(named_source{
             .name_ = std::move(name),
             .wildcard_ = wildcard,
-            .source_ = make_tls_identity_source(sni.identity_),
+            .source_ = make_server_tls_identity_source(sni.identity_),
         });
     }
     addresses_.reserve(fixed.local_addresses_.size());
@@ -873,7 +882,7 @@ tls_identity_plan::tls_identity_plan(const tls_config& config) {
         }
         addresses_.push_back(addressed_source{
             .address_ = address,
-            .source_ = make_tls_identity_source(local.identity_),
+            .source_ = make_server_tls_identity_source(local.identity_),
         });
     }
 }
@@ -911,9 +920,9 @@ namespace {
     return mode;
 }
 
-[[nodiscard]] std::optional<tls_file_name> client_ca_file(const tls_config& config) {
+[[nodiscard]] std::optional<tls_client_ca_plan> make_client_ca_plan(const server_tls_config& config) {
     const auto& client = config.client_certificates_;
-    if (!client.ca_file_.has_value() && client.requirement_ == tls_client_certificate_requirement::optional) {
+    if (!client.ca_.has_value() && client.requirement_ == tls_client_certificate_requirement::optional) {
         return std::nullopt;
     }
     switch (client.requirement_) {
@@ -923,10 +932,40 @@ namespace {
         default:
             throw std::invalid_argument("TLS client certificate requirement is invalid");
     }
-    if (!client.ca_file_.has_value()) {
+    if (!client.ca_.has_value()) {
         throw std::invalid_argument("TLS client certificates require a CA bundle");
     }
-    return make_tls_file_name(*client.ca_file_);
+    if (std::holds_alternative<tls_system_trust>(*client.ca_)) {
+        return tls_client_ca_plan(tls_system_trust{});
+    }
+    if (const auto* file = std::get_if<tls_ca_file>(&*client.ca_)) {
+        return tls_client_ca_plan(make_tls_file_name(file->path_));
+    }
+    const auto& pem = std::get<tls_ca_pem>(*client.ca_);
+    if (pem.pem_.empty()) {
+        throw std::invalid_argument("TLS client CA PEM must not be empty");
+    }
+    return tls_client_ca_plan(std::string_view(pem.pem_));
+}
+
+[[nodiscard]] http_server_listener_definition::tls_client_ca_identity make_client_ca_identity(const tls_client_ca_plan& plan) {
+    if (std::holds_alternative<tls_system_trust>(plan)) {
+        return tls_system_trust{};
+    }
+    if (const auto* file = std::get_if<tls_file_name>(&plan)) {
+        return *file;
+    }
+    return sha256_of(std::get<std::string_view>(plan));
+}
+
+[[nodiscard]] tls_trust_store load_client_ca_trust_store(const tls_client_ca_plan& plan) {
+    if (std::holds_alternative<tls_system_trust>(plan)) {
+        return tls_trust_store::load_default();
+    }
+    if (const auto* file = std::get_if<tls_file_name>(&plan)) {
+        return load_tls_trust_store(*file);
+    }
+    return tls_trust_store::load_pem(std::get<std::string_view>(plan));
 }
 
 }  // namespace
@@ -963,35 +1002,44 @@ const http_server_tls_identities::identity& http_server_tls_identities::select(s
     return *primary_;
 }
 
-http_server_tls_plan::http_server_tls_plan(const tls_config& config) :
+http_server_tls_plan::http_server_tls_plan(const server_tls_config& config) :
     identities_(config),
-    client_ca_(client_ca_file(config)),
+    client_ca_(make_client_ca_plan(config)),
     requirement_(config.client_certificates_.requirement_),
+    minimum_version_(config.minimum_version_),
     max_outgoing_records_(config.max_outgoing_records_),
     ktls_(config.ktls_) {
     validate_tls_record_limit(max_outgoing_records_);
+    if (minimum_version_ != tls_version::tls_1_2 && minimum_version_ != tls_version::tls_1_3) {
+        throw std::invalid_argument("invalid server TLS minimum version");
+    }
 }
 
 http_server_listener_definition::tls load_http_server_tls(http_server_tls_plan&& plan) {
     http_server_listener_definition::tls tls(plan.identities_.load());
+    tls.minimum_version_ = plan.minimum_version_;
     tls.max_outgoing_records_ = plan.max_outgoing_records_;
     tls.ktls_ = plan.ktls_;
     if (plan.client_ca_) {
-        auto trust_store = load_tls_trust_store(*plan.client_ca_);
+        auto trust_store = load_client_ca_trust_store(*plan.client_ca_);
+        auto ca_identity = make_client_ca_identity(*plan.client_ca_);
         tls.client_certificates_.emplace(http_server_listener_definition::tls_client_certificate_policy{
             .requirement_ = plan.requirement_,
             .client_ca_ = std::move(trust_store),
-            .ca_file_ = std::move(*plan.client_ca_),
+            .ca_identity_ = std::move(ca_identity),
         });
     }
     return tls;
 }
 
-std::shared_ptr<const http_server_tls_identities> load_http_server_tls_identities(const tls_config& config) {
+std::shared_ptr<const http_server_tls_identities> load_http_server_tls_identities(const server_tls_config& config) {
     return tls_identity_plan(config).load();
 }
 
-void ensure_same_http_server_tls_policy(const http_server_listener_definition::tls& current, const tls_config& config) {
+void ensure_same_http_server_tls_policy(const http_server_listener_definition::tls& current, const server_tls_config& config) {
+    if (config.minimum_version_ != current.minimum_version_) {
+        throw std::invalid_argument("replacing TLS identities must keep the listener's minimum TLS version");
+    }
     if (config.max_outgoing_records_ != current.max_outgoing_records_) {
         throw std::invalid_argument("replacing TLS identities must keep the listener's outgoing record limit");
     }
@@ -1000,7 +1048,10 @@ void ensure_same_http_server_tls_policy(const http_server_listener_definition::t
     }
     const auto& client = config.client_certificates_;
     const auto& policy = current.client_certificates_;
-    const bool same = policy.has_value() ? client.requirement_ == policy->requirement_ && client.ca_file_.has_value() && make_tls_file_name(*client.ca_file_) == policy->ca_file_ : client.requirement_ == tls_client_certificate_requirement::optional && !client.ca_file_.has_value();
+    const auto incoming_ca = make_client_ca_plan(config);
+    const bool same = policy.has_value()
+        ? client.requirement_ == policy->requirement_ && incoming_ca.has_value() && make_client_ca_identity(*incoming_ca) == policy->ca_identity_
+        : client.requirement_ == tls_client_certificate_requirement::optional && !incoming_ca.has_value();
     if (!same) {
         throw std::invalid_argument("replacing TLS identities must keep the listener's client certificate policy");
     }

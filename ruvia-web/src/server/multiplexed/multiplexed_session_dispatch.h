@@ -31,7 +31,6 @@
 #include "ruvia/byte_view.h"
 #include "ruvia/context.h"
 #include "ruvia/detail/http_multiplexed_stream_access.h"
-#include "ruvia/duplex_byte_transport.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_header.h"
@@ -43,7 +42,6 @@
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_head_error.h"
 #include "ruvia/http_response_stream.h"
-#include "ruvia/inbound_buffer.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
@@ -60,6 +58,8 @@
 #include "server/multiplexed/multiplexed_response_output.h"
 #include "server/multiplexed/multiplexed_stream_state.h"
 #include "server/server_options.h"
+#include "transport/duplex_byte_transport.h"
+#include "transport/inbound_buffer.h"
 #include "transport/tcp/server_socket_stream.h"
 
 // Protocol-type-dependent CRTP I/O base classes and request/response dispatch

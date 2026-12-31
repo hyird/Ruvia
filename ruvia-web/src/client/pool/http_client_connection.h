@@ -14,8 +14,6 @@
 #include "client/http2/http2_client_session.h"
 #include "client/http2/http2_client_stream.h"
 #include "client/pool/http_client_idle_lru.h"
-#include "ruvia/client_tcp_transport.h"
-#include "ruvia/client_tls.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/operation_options.h"
@@ -26,6 +24,8 @@
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
+#include "transport/tcp/client_tcp_transport.h"
+#include "transport/tls/client_tls.h"
 
 #ifdef RUVIA_ENABLE_HTTP2
 #include "ruvia/http2_connection.h"

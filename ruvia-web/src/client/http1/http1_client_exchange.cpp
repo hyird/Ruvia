@@ -26,7 +26,6 @@
 #include "context/inline_storage.h"
 #include "realtime/http_tunnel_session.h"
 #include "ruvia/borrowed_text.h"
-#include "ruvia/client_tcp_transport.h"
 #include "ruvia/detail/http1_client_output.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http1_chunked_body.h"
@@ -50,6 +49,7 @@
 #include "ruvia/websocket_client_handshake.h"
 #include "ruvia/worker_timer.h"
 #include "server/connection/connection_lifecycle.h"
+#include "transport/tcp/client_tcp_transport.h"
 
 namespace ruvia::detail {
 namespace {

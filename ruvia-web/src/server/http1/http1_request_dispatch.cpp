@@ -40,7 +40,6 @@
 #include "ruvia/http_request_body_failure.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_stream.h"
-#include "ruvia/inbound_buffer.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
@@ -51,6 +50,7 @@
 #include "server/http1/http1_session_internal.h"
 #include "server/http1/http1_session_state.h"
 #include "server/server_options.h"
+#include "transport/inbound_buffer.h"
 #include "transport/tcp/server_socket_stream.h"
 
 namespace ruvia::detail {

@@ -37,6 +37,7 @@
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "support/http2_hpack_fixture.h"
+#include "transport/asio_ip_endpoint.h"
 #include "worker_task_fixture.h"
 
 namespace http2_file_flow_control_test {

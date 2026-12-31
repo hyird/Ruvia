@@ -1,4 +1,4 @@
-#include "ruvia/dns_resolver.h"
+#include "transport/dns/dns_resolver.h"
 
 #include <algorithm>
 #include <array>

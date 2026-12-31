@@ -12,6 +12,7 @@
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/worker_ref.h"
+#include "transport/asio_ip_endpoint.h"
 #if defined(RUVIA_ENABLE_HTTP3)
 #include "http3_test_client.h"
 #endif

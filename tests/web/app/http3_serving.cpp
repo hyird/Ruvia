@@ -381,7 +381,7 @@ ruvia::task<void> exercise_mixed_protocol_worker(ruvia::worker_ref loop, std::si
         cfg.connect_timeout_ = 5s;
         cfg.acquire_timeout_ = cfg.read_timeout_ = cfg.write_timeout_ = 5s;
         cfg.request_timeout_ = 10s;
-        cfg.tls_.ca_file_ = ca_file;
+        cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = ca_file};
         cfg.push_.enabled_ = protocol == ruvia::http_client_versions{.http1_ = false};
         cfg.advertisements_.receive_origins_ = protocol != ruvia::http_client_versions{.http2_ = false};
         return cfg;
@@ -499,7 +499,7 @@ TEST(Ruvia, independent_http3_connect_retained_read_views_obey_inbound_budget) {
             }
         }},
             {.max_inbound_buffer_bytes_per_worker_ = inbound_limit, .max_inbound_buffer_bytes_per_connection_ = inbound_limit});
-        server.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = res.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}}}, .dispatch_ = ruvia::http_dispatch::request_stream, .transport_ = ruvia::http3_service{.port_ = res.port()}}});
+        server.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = res.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}}}}}, .dispatch_ = ruvia::http_dispatch::request_stream, .transport_ = ruvia::http3_service{.port_ = res.port()}}});
         std::exception_ptr err;
         try {
             co_await server.start();
@@ -566,7 +566,7 @@ TEST(Ruvia, a_multi_worker_app_serves_http3_and_closes_it_on_stop) {
         .use<refused_connect_hold>()
         .set_workers({.worker_count_ = 4})
         .set_server_config({.max_buffered_body_bytes_ = 4 * 1024 * 1024})
-        .set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = port, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}}}, .transport_ = ruvia::http3_service{.port_ = port}}}})
+        .set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = port, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}}}}}, .transport_ = ruvia::http3_service{.port_ = port}}}})
         .add_start_hook([&started] {
         started.release();
     });
@@ -760,7 +760,7 @@ TEST(Ruvia, a_multi_worker_app_serves_http3_and_closes_it_on_stop) {
         ruvia::test::run_on_loop([&](ruvia::worker_ref loop) -> ruvia::task<void> {
             const std::string base_url = "https://localhost:" + std::to_string(port);
             ruvia::http_client_config cfg{.base_url_ = base_url, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = 10s, .versions_ = {.http1_ = false, .http2_ = false, .http3_ = true}};
-            cfg.tls_.ca_file_ = id.ca_file_;
+            cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = id.ca_file_};
             ruvia::http_client owner(loop, cfg);
             for (int r = 0; r < 4; ++r) {
                 EXPECT_EQ(co_await get_text(owner.executor(), "/hello"), "hello over http/3");
@@ -847,14 +847,14 @@ TEST(Ruvia, http3_client_udp_tunnel_shutdown_and_reused_connection_retry) {
                 s.response().set(ruvia::response::text("missing", {.status_ = ruvia::http_status::not_found}));
             }
         }});
-        server.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = res.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}}}, .dispatch_ = ruvia::http_dispatch::request_stream, .transport_ = ruvia::http3_service{.port_ = res.port()}}});
+        server.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = res.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}}}}}, .dispatch_ = ruvia::http_dispatch::request_stream, .transport_ = ruvia::http3_service{.port_ = res.port()}}});
         const std::string base_url = "https://localhost:" + std::to_string(res.port());
         const auto make_cfg = [&] {
             ruvia::http_client_config cfg{.base_url_ = base_url, .connection_limits_ = {.max_open_ = 1}, .versions_ = {.http1_ = false, .http2_ = false, .http3_ = true}};
             cfg.connect_timeout_ = 5s;
             cfg.acquire_timeout_ = cfg.read_timeout_ = cfg.write_timeout_ = 5s;
             cfg.request_timeout_ = 10s;
-            cfg.tls_.ca_file_ = id.ca_file_;
+            cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = id.ca_file_};
             return cfg;
         };
         std::exception_ptr err;

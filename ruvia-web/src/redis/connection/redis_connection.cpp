@@ -27,7 +27,7 @@ namespace {
 
 // Redis has no ALPN identifier, so the TLS handshake offers none.
 [[nodiscard]] client_tcp_endpoint redis_endpoint(const redis_config_storage& config) noexcept {
-    return {.host_ = config.host_, .port_ = config.port_, .tls_ = config.tls_.mode_ == client_tls_mode::disabled ? nullptr : &config.tls_, .tcp_ = config.tcp_, .alpn_ = {}};
+    return {.host_ = config.host_, .port_ = config.port_, .tls_ = config.tls_.enabled() ? &config.tls_ : nullptr, .tcp_ = config.tcp_, .alpn_ = {}};
 }
 
 [[noreturn]] void throw_redis_abort(client_abort_reason reason, std::string_view timeout_message) {

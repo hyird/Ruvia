@@ -26,7 +26,6 @@
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_tunnel.h"
-#include "ruvia/inbound_buffer.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/request_stream.h"
@@ -39,6 +38,7 @@
 #include "server/connection/connection_lifecycle.h"
 #include "server/connection/connection_scanner.h"
 #include "server/server_options.h"
+#include "transport/inbound_buffer.h"
 
 namespace ruvia::detail {
 

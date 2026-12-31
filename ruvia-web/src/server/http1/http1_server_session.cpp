@@ -15,13 +15,13 @@
 #include "ruvia/http_error.h"
 #include "ruvia/http_request_body_failure.h"
 #include "ruvia/http_response.h"
-#include "ruvia/inbound_buffer.h"
 #include "ruvia/task.h"
 #include "server/connection/connection_scanner.h"
 #include "server/connection/worker_connections.h"
 #include "server/http1/http1_request_dispatch.h"
 #include "server/http1/http1_session_internal.h"
 #include "server/http1/http1_session_state.h"
+#include "transport/inbound_buffer.h"
 #include "transport/tcp/server_socket_stream.h"
 
 namespace ruvia::detail {

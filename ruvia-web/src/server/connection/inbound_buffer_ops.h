@@ -13,7 +13,7 @@
 #include "ruvia/byte_view.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_message.h"
-#include "ruvia/inbound_buffer.h"
+#include "transport/inbound_buffer.h"
 
 namespace ruvia::detail {
 

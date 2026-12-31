@@ -21,6 +21,7 @@
 #include "db/redis_session_peer.h"
 #include "http_server_fixture.h"
 #include "ruvia/context.h"
+#include "ruvia/crypto.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_server.h"
 #include "ruvia/http_status.h"
@@ -230,10 +231,10 @@ ruvia::task<void> exercise_prefix_and_same_name(ruvia::http_client& client, ruvi
 TEST(Ruvia, session_middleware_rejects_invalid_config_before_use) {
     static_assert(!std::is_default_constructible_v<ruvia::redis_session_middleware>);
     constexpr auto max_ttl = std::chrono::duration_cast<std::chrono::seconds>((std::chrono::milliseconds::max)());
-    for (const auto& cfg : {ruvia::redis_session_config{.redis_alias_ = ""}, ruvia::redis_session_config{.session_ = {.cookie_name_ = "bad cookie"}}, ruvia::redis_session_config{.key_prefix_ = ""}, ruvia::redis_session_config{.session_ = {.ttl_ = std::chrono::seconds::zero()}}, ruvia::redis_session_config{.session_ = {.ttl_ = max_ttl + std::chrono::seconds(1)}}, ruvia::redis_session_config{.session_ = {.ttl_ = (std::chrono::seconds::max)()}}, ruvia::redis_session_config{.session_ = {.secret_ = "short-secret"}}, ruvia::redis_session_config{.session_ = {.secret_ = std::string(ruvia::min_session_secret_bytes - 1, 'k')}}}) {
+    for (const auto& cfg : {ruvia::redis_session_config{.redis_alias_ = ""}, ruvia::redis_session_config{.session_ = {.cookie_name_ = "bad cookie"}}, ruvia::redis_session_config{.key_prefix_ = ""}, ruvia::redis_session_config{.session_ = {.ttl_ = std::chrono::seconds::zero()}}, ruvia::redis_session_config{.session_ = {.ttl_ = max_ttl + std::chrono::seconds(1)}}, ruvia::redis_session_config{.session_ = {.ttl_ = (std::chrono::seconds::max)()}}, ruvia::redis_session_config{.session_ = {.secret_ = "short-secret"}}, ruvia::redis_session_config{.session_ = {.secret_ = std::string(ruvia::min_hmac_sha256_secret_bytes - 1, 'k')}}}) {
         EXPECT_THROW((void)ruvia::redis_session_middleware(cfg), std::invalid_argument);
     }
-    EXPECT_NO_THROW((void)ruvia::redis_session_middleware({.session_ = {.secret_ = std::string(ruvia::min_session_secret_bytes, 'k')}}));
+    EXPECT_NO_THROW((void)ruvia::redis_session_middleware({.session_ = {.secret_ = std::string(ruvia::min_hmac_sha256_secret_bytes, 'k')}}));
 }
 
 TEST(Ruvia, session_ids_isolate_prefixes_and_preserve_fixed_length_lifecycle) {

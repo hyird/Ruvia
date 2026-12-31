@@ -12,10 +12,9 @@
 #include <utility>
 #include <variant>
 
+#include "client/client_lifecycle.h"
 #include "host/config_validation.h"
 #include "ruvia/asio_bridge.h"
-#include "ruvia/client_lifecycle.h"
-#include "ruvia/dns_resolver.h"
 #include "ruvia/task_group.h"
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
@@ -23,6 +22,7 @@
 #include "sql/execution/db_config_storage.h"
 #include "sql/execution/db_pool.h"
 #include "sql/execution/db_registry.h"
+#include "transport/dns/dns_resolver.h"
 #ifdef RUVIA_ENABLE_REDIS
 #include "redis/connection/redis_registry.h"
 #include "ruvia/redis_executor.h"

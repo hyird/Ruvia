@@ -23,12 +23,9 @@
 #include <openssl/ssl.h>
 
 #include "ruvia/asio_bridge.h"
-#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/capability_scope.h"
-#include "ruvia/duplex_byte_transport.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_tunnel.h"
-#include "ruvia/inbound_buffer.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/outbound_bytes.h"
@@ -40,6 +37,9 @@
 #include "server/connection/connection_scanner.h"
 #include "server/connection/inbound_buffer_ops.h"
 #include "server/server_options.h"
+#include "transport/asio_ip_endpoint.h"
+#include "transport/duplex_byte_transport.h"
+#include "transport/inbound_buffer.h"
 #include "transport/tcp/duplex_byte_lane.h"
 #include "transport/tcp/transport_stream_end.h"
 

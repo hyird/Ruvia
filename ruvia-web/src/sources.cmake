@@ -77,10 +77,6 @@ ruvia_feature(WEB
         src/security/security_middleware.cpp
     PUBLIC_HEADERS
         include/ruvia/app.h
-        include/ruvia/asio_ip_endpoint.h
-        include/ruvia/client_lifecycle.h
-        include/ruvia/client_tcp_transport.h
-        include/ruvia/client_tls.h
         include/ruvia/client_transport_config.h
         include/ruvia/connection_info.h
         include/ruvia/connection_transport.h
@@ -88,17 +84,15 @@ ruvia_feature(WEB
         include/ruvia/context_dispatch.h
         include/ruvia/context_request.h
         include/ruvia/context_response.h
+        include/ruvia/cookie_signing.h
         include/ruvia/crypto.h
         include/ruvia/dispatch_configuration.h
-        include/ruvia/dns_resolver.h
-        include/ruvia/duplex_byte_transport.h
         include/ruvia/env.h
         include/ruvia/http_client.h
         include/ruvia/http_client_types.h
         include/ruvia/http_error.h
         include/ruvia/http_server.h
         include/ruvia/http_tunnel.h
-        include/ruvia/inbound_buffer.h
         include/ruvia/json_builder.h
         include/ruvia/json_codec.h
         include/ruvia/json_value.h
@@ -138,7 +132,6 @@ ruvia_feature(WEB
         include/ruvia/validation_issue.h
         include/ruvia/web_worker.h
         include/ruvia/websocket.h
-        include/ruvia/websocket_runtime.h
         include/ruvia/worker_capability.h
         include/ruvia/worker_services.h
 )

@@ -32,7 +32,6 @@
 #include "ruvia/context.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_server.h"
-#include "ruvia/inbound_buffer.h"
 #include "ruvia/middleware.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/router.h"
@@ -42,6 +41,7 @@
 #include "ruvia/streaming.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
+#include "transport/inbound_buffer.h"
 #include "worker_task_fixture.h"
 
 namespace {
@@ -65,7 +65,7 @@ TEST(Ruvia, app_configuration_rejects_invalid_tls_worker_pool_static_compression
     constexpr auto max_sz = (std::numeric_limits<std::size_t>::max)();
     auto& app = ruvia::app();
 
-    EXPECT_THROW(app.install(ruvia::use_http_client({.alias_ = "tls-pem-identity", .base_url_ = "https://example.com", .tls_ = {.identity_ = ruvia::tls_identity_config{.certificate_chain_file_ = "client.pem", .private_key_file_ = "client.key", .certificate_chain_pem_ = "pem", .private_key_pem_ = "pem"}}})), std::invalid_argument);
+    EXPECT_THROW(app.install(ruvia::use_http_client({.alias_ = "tls-pem-identity", .base_url_ = "https://example.com", .tls_ = {.options_ = {.identity_ = ruvia::tls_identity_config{.source_ = ruvia::tls_identity_pem{.certificate_chain_pem_ = "pem"}}}}})), std::invalid_argument);
     EXPECT_THROW(app.set_workers({.worker_queue_capacity_ = 0}), std::invalid_argument);
     EXPECT_THROW(app.set_workers({.worker_queue_capacity_ = max_sz / 2 + 1}), std::invalid_argument);
     EXPECT_THROW(app.set_blocking_pool({.thread_count_ = max_sz / 64 + 1}), std::invalid_argument);
@@ -731,7 +731,7 @@ TEST(Ruvia, proxy_listener_preface_trust_timeout_http3_and_tls_preface) {
         ruvia::test::tcp_port_reservation p(io);
         const ruvia::test::tls_identity id("localhost", "DNS:localhost,IP:127.0.0.1");
         ruvia::http_server srv(rt.loop_, {.request_stream_ = &identify});
-        rt.run(start(srv, {.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = p.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}}}, .transport_ = ruvia::proxy_protocol{}}}));
+        rt.run(start(srv, {.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = p.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}}}}}, .transport_ = ruvia::proxy_protocol{}}}));
         asio::ssl::context ctx(asio::ssl::context::tls_client);
         ctx.load_verify_file(id.ca_file_.string());
         asio::ssl::stream<asio::ip::tcp::socket> peer(io, ctx);
@@ -786,7 +786,7 @@ TEST(Ruvia, adopted_prefix_split_tlvs_http_raw_tls_and_inbound_budget_accounting
         rt.run([](ruvia::http_server& hs, std::uint16_t hp, ruvia::http_server& rs, std::uint16_t rp, ruvia::http_server& ts, std::uint16_t tp, const ruvia::test::tls_identity& tid) -> ruvia::task<void> {
             co_await hs.add_connection_service({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = hp}});
             co_await rs.add_connection_service({.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = rp}});
-            co_await ts.add_connection_service({.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = tp, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = tid.ca_file_, .private_key_file_ = tid.private_key_file()}}}}});
+            co_await ts.add_connection_service({.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = tp, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = tid.ca_file_, .private_key_file_ = tid.private_key_file()}}}}}}});
             co_await hs.start();
             co_await rs.start();
             co_await ts.start();

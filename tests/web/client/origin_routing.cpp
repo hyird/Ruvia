@@ -398,7 +398,7 @@ void check_alt_svc(std::string field, std::optional<std::string_view> expected_h
     if (max_entries) {
         cfg.http3_.max_alt_svc_entries_ = *max_entries;
     }
-    cfg.tls_.ca_file_ = id.ca_file_;
+    cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = id.ca_file_};
     cfg.address_validator_ = std::make_shared<const ruvia::http_client_address_validator>([&](const ruvia::ip_address& a, ruvia::port_number p) {
         if (p == alt_port) {
             candidates.push_back(a.to_string());
@@ -432,7 +432,7 @@ TEST(Ruvia, http_client_request_routes_sni_and_dial_overrides) {
         auto att = ruvia::worker_attachment(io);
         routing_peer peer(io, &id.context_);
         ruvia::http_client_config cfg{.base_url_ = "https://alias.example", .dial_host_ = "127.0.0.1", .dial_port_ = peer.port(), .request_timeout_ = 5s, .versions_ = {.http2_ = false}};
-        cfg.tls_.ca_file_ = id.ca_file_;
+        cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = id.ca_file_};
         run_client(att, {&peer}, cfg, [&](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
             const auto a = co_await get(client, "/a1", route("a.example"), false);
             EXPECT_EQ(co_await get(client, "/a2", route("a.example"), true), a);
@@ -480,7 +480,7 @@ TEST(Ruvia, http2_stream_admission_excludes_own_tls_handshake) {
     auto att = ruvia::worker_attachment(io, {.blocking_pool_ = &prep});
     routing_peer peer(io, &identity.context_);
     peer.handshake_delay_ = 150ms;
-    const ruvia::http_client_config cfg{.base_url_ = "https://origin.example", .dial_host_ = "127.0.0.1", .dial_port_ = peer.port(), .connect_timeout_ = std::nullopt, .request_timeout_ = 3s, .acquire_timeout_ = 50ms, .versions_ = {.http1_ = false, .http2_ = true}, .tls_ = {.ca_file_ = identity.ca_file_}};
+    const ruvia::http_client_config cfg{.base_url_ = "https://origin.example", .dial_host_ = "127.0.0.1", .dial_port_ = peer.port(), .connect_timeout_ = std::nullopt, .request_timeout_ = 3s, .acquire_timeout_ = 50ms, .versions_ = {.http1_ = false, .http2_ = true}, .tls_ = {.options_ = {.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_}}}};
     run_client(att, {&peer}, cfg, [](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
         auto response = unwrap_client(co_await client.executor().get("/slow-handshake").send());
         EXPECT_EQ(response.protocol_version(), ruvia::http_protocol_version::http2);
@@ -500,7 +500,7 @@ TEST(Ruvia, http_client_h2_upgrade_version_override_abandoned_upload_and_cross_o
     const auto src_url = make_url(src.port());
     src.redirect_location_ = "https://origin.example/landing";
     const std::array configs{
-        ruvia::http_client_config{.alias_ = "default", .base_url_ = "https://origin.example", .dial_host_ = "127.0.0.1", .dial_port_ = peer.port(), .request_timeout_ = 5s, .tls_ = {.ca_file_ = id.ca_file_}},
+        ruvia::http_client_config{.alias_ = "default", .base_url_ = "https://origin.example", .dial_host_ = "127.0.0.1", .dial_port_ = peer.port(), .request_timeout_ = 5s, .tls_ = {.options_ = {.trust_ = ruvia::tls_ca_file{.path_ = id.ca_file_}}}},
         ruvia::http_client_config{.alias_ = "src", .base_url_ = src_url},
     };
     run_clients(att, {&peer, &src}, configs, {}, [&](ruvia::http_client& client, const ruvia::worker_ref& worker) -> ruvia::task<void> {
@@ -578,7 +578,7 @@ TEST(Ruvia, http3_direct_dial_excludes_admission_timeout_from_quic_handshake) {
     asio::io_context ports;
     ruvia::test::tcp_port_reservation tcp(ports);
     ruvia::test::udp_port_reservation udp(ports);
-    const ruvia::https_service service{.port_ = tcp.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}, .transport_ = ruvia::http3_service{.port_ = udp.endpoint().port()}};
+    const ruvia::https_service service{.port_ = tcp.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}}}, .transport_ = ruvia::http3_service{.port_ = udp.endpoint().port()}};
     ruvia::test::standalone_server_runner server([](ruvia::router& router) {
         router.get("/direct", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
             co_return ruvia::response::text("direct");
@@ -634,7 +634,7 @@ TEST(Ruvia, http_client_alt_svc_fallback_rest_origin_less_and_clear) {
         }
         std::vector<std::uint16_t> validated_ports;
         ruvia::http_client_config cfg{.base_url_ = mode == 1 ? "https://" : "https://origin.example", .connect_timeout_ = 300ms, .request_timeout_ = 5s, .versions_ = {.http2_ = false, .http3_ = true}};
-        cfg.tls_.ca_file_ = id.ca_file_;
+        cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = id.ca_file_};
         if (mode != 1) {
             cfg.dial_host_ = "127.0.0.1";
             cfg.dial_port_ = peer.port();
@@ -791,7 +791,7 @@ TEST(Ruvia, http_client_redirect_ranking_dynamic_host_tracking_and_origin_less_a
         routing_peer src(io, &id.context_), dst(io, &id.context_);
         src.redirect_location_ = "https://[2001:0db8:0:0:0:0:0:1]:443/landing";
         const auto mk = [&](std::string_view a, std::string_view u, const routing_peer& p, std::string_view sni) {
-            return ruvia::http_client_config{.alias_ = a, .base_url_ = u, .dial_host_ = "127.0.0.1", .dial_port_ = p.port(), .versions_ = {.http2_ = false}, .tls_ = {.ca_file_ = id.ca_file_, .server_name_ = std::string(sni)}};
+            return ruvia::http_client_config{.alias_ = a, .base_url_ = u, .dial_host_ = "127.0.0.1", .dial_port_ = p.port(), .versions_ = {.http2_ = false}, .tls_ = {.options_ = {.trust_ = ruvia::tls_ca_file{.path_ = id.ca_file_}, .server_name_ = std::string(sni)}}};
         };
         const std::array cfgs{mk("default", "https://source.example", src, "source.example"), mk("fallback", "https://[2001:0db8:0:0:0:0:0:1]", dst, "fallback.example"), mk("z-first", "https://[2001:db8::1]", dst, "source.example"), mk("a-second", "https://[2001:0db8:0:0:0:0:0:1]", dst, "source.example")};
         run_clients(att, {&src, &dst}, cfgs, {}, [&](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
@@ -1060,13 +1060,13 @@ TEST(Ruvia, http3_client_tunnels_preserve_request_timeout_while_websockets_are_e
                     }
                 }
             }});
-            server.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = https_port.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}, .dispatch_ = ruvia::http_dispatch::request_stream, .transport_ = ruvia::http3_service{.port_ = http3_port.endpoint().port()}}});
+            server.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = https_port.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}}}, .dispatch_ = ruvia::http_dispatch::request_stream, .transport_ = ruvia::http3_service{.port_ = http3_port.endpoint().port()}}});
             std::exception_ptr fail;
             try {
                 co_await server.start();
                 const auto url = make_url(http3_port.endpoint().port(), true);
                 ruvia::http_client_config cfg{.base_url_ = url, .read_timeout_ = 50ms, .request_timeout_ = 250ms, .versions_ = {.http1_ = false, .http2_ = false, .http3_ = true}};
-                cfg.tls_.ca_file_ = identity.ca_file_;
+                cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_};
                 co_await with_http_client(loop_ref, cfg, [&](ruvia::http_client& client) -> ruvia::task<void> {
                     if (auto opened = unwrap_client(co_await client.executor().connect("echo.test:443").open()); auto* t = opened.tunnel()) {
                         EXPECT_EQ(t->protocol_version(), ruvia::http_protocol_version::http3);

@@ -14,13 +14,13 @@
 
 #include "postgresql/postgresql_driver_internal.h"
 #include "ruvia/borrowed_text.h"
-#include "ruvia/client_tls.h"
 #include "ruvia/db_result.h"
-#include "ruvia/dns_resolver.h"
 #include "sql/execution/db_pipeline.h"
 #include "sql/execution/db_pool.h"
 #include "sql/execution/db_slot_socket.h"
 #include "sql/query/db_sql_lexer.h"
+#include "transport/dns/dns_resolver.h"
+#include "transport/tls/client_tls.h"
 
 namespace ruvia::detail {
 namespace {
@@ -442,7 +442,7 @@ task<void> postgresql_driver::connect(pool_type& pool, std::size_t index, const 
     if (tls_host.ends_with('.') && !is_client_ip_address(tls_host)) {
         tls_host.remove_suffix(1);
     }
-    const bool use_tls = config.tls_.mode_ == client_tls_mode::verify_identity;
+    const bool use_tls = config.tls_.verifies_peer();
     pool.require_connecting(index, deadline_value);
 
     auto resolved_hosts = make_postgresql_resolved_host_list(tls_host, co_await pool.resolve_host(index, deadline_value));

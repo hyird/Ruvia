@@ -601,7 +601,7 @@ ruvia::task<void> exercise_all_targets(const ruvia::worker_ref& loop, std::vecto
         cfg.push_.enabled_ = true;
         cfg.advertisements_.receive_origins_ = t.base_url_.starts_with("https://");
         cfg.advertisements_.receive_alternative_services_ = true;
-        cfg.tls_.ca_file_ = ca_file;
+        cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = ca_file};
         ruvia::http_client owner(loop, cfg);
         std::exception_ptr err;
         try {

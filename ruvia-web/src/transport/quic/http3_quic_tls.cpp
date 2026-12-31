@@ -18,8 +18,8 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
-#include "ruvia/client_tls.h"
 #include "ruvia/crypto.h"
+#include "transport/tls/client_tls.h"
 #include "transport/tls/tls.h"
 
 namespace ruvia {

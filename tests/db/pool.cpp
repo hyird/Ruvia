@@ -289,7 +289,7 @@ TEST(Ruvia, db_pool_config_startup_sizing_partial_failure_and_cancellation) {
             worker_attachment att(io, {.blocking_pool_ = &bp});
             const auto w = att.worker();
             auto run = [&]() -> task<void> {
-                db_client client(w, {.driver_ = driver, .host_ = "127.0.0.1", .tls_ = {.ca_file_ = "absent-startup-ca.pem"}});
+                db_client client(w, {.driver_ = driver, .host_ = "127.0.0.1", .tls_ = {.options_ = {.trust_ = ruvia::tls_ca_file{.path_ = "absent-startup-ca.pem"}}}});
                 stop_source stop;
                 bool finished = false, retired = false;
                 task_group g(w);
@@ -373,7 +373,7 @@ TEST(Ruvia, db_pool_config_startup_sizing_partial_failure_and_cancellation) {
         }(loop, ent, rel))
                         .take_value();
         ASSERT_TRUE(ent.try_acquire_for(5s));
-        db_client client(loop, {.driver_ = database_drivers.front(), .host_ = "127.0.0.1", .port_ = 1, .tls_ = {.ca_file_ = "absent-tls.pem"}, .pool_size_per_worker_ = 2, .connect_timeout_ = std::nullopt});
+        db_client client(loop, {.driver_ = database_drivers.front(), .host_ = "127.0.0.1", .port_ = 1, .tls_ = {.options_ = {.trust_ = ruvia::tls_ca_file{.path_ = "absent-tls.pem"}}}, .pool_size_per_worker_ = 2, .connect_timeout_ = std::nullopt});
         stop_source stop;
         auto conn = loop.submit([](db_client& c, stop_token tok) -> task<void> {
             try {

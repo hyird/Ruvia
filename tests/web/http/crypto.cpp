@@ -20,6 +20,7 @@
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
 
+#include "ruvia/cookie_signing.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/session.h"
 
@@ -113,18 +114,25 @@ TEST(Ruvia, crypto_signed_cookies_and_session_cookie_policy) {
     constexpr std::string_view key_a = "super-secret-cookie-signing-key!";
     constexpr std::string_view key_b = "wrong-secret-cookie-signing-key!";
     const std::string sc = ruvia::sign_cookie_value(key_a, "sid", "payload-123");
+    EXPECT_EQ(sc.size(), std::string_view("payload-123").size() + 1 + ruvia::cookie_signature_size);
+    EXPECT_EQ(sc.find_first_of("+/="), std::string::npos);
     EXPECT_EQ(ruvia::verify_signed_cookie_value(key_a, "sid", sc), "payload-123");
+    EXPECT_EQ(ruvia::verify_signed_cookie_value(key_b, "sid", sc, key_a), "payload-123");
     EXPECT_FALSE(ruvia::verify_signed_cookie_value(key_a, "other", sc).has_value());
     EXPECT_FALSE(ruvia::verify_signed_cookie_value(key_b, "sid", sc).has_value());
+    EXPECT_THROW((void)ruvia::verify_signed_cookie_value(key_b, "sid", sc, "too-short"), std::invalid_argument);
     const std::string over_sc(ruvia::max_http_header_bytes + 1, 'x');
     EXPECT_FALSE(ruvia::verify_signed_cookie_value(key_a, "sid", over_sc).has_value());
 
     const std::string valid_sc = ruvia::sign_cookie_value(key_a, "sid", "val");
-    for (const std::size_t len : {std::size_t{0}, std::size_t{1}, std::size_t{16}, ruvia::min_cookie_secret_bytes - 1}) {
+    for (const std::size_t len : {std::size_t{0}, std::size_t{1}, std::size_t{16}, ruvia::min_hmac_sha256_secret_bytes - 1}) {
         const std::string short_key(len, 'k');
         EXPECT_THROW((void)ruvia::verify_signed_cookie_value(short_key, "sid", valid_sc), std::invalid_argument);
         EXPECT_THROW((void)ruvia::sign_cookie_value(short_key, "sid", "val"), std::invalid_argument);
     }
+    EXPECT_EQ(ruvia::generate_secret_bytes().size(), ruvia::min_hmac_sha256_secret_bytes);
+    EXPECT_EQ(ruvia::session_config::generate_secret().size(), ruvia::min_hmac_sha256_secret_bytes);
+    EXPECT_THROW((void)ruvia::generate_secret_bytes(0), std::invalid_argument);
     const std::string big_name(ruvia::max_http_header_bytes + 1, 'n');
     for (const std::string_view bad : {std::string_view{}, std::string_view("bad;name"), std::string_view("bad name"), std::string_view("bad=name"), std::string_view(big_name)}) {
         EXPECT_THROW((void)ruvia::verify_signed_cookie_value(key_a, bad, valid_sc), std::invalid_argument);
@@ -149,6 +157,14 @@ TEST(Ruvia, crypto_signed_cookies_and_session_cookie_policy) {
     ruvia::session_cookie_policy long_pol({.cookie_name_ = std::string(1000, 'n'), .secret_ = std::string(1024, 'k')});
     const std::string lwire = long_pol.format_cookie_value(id);
     EXPECT_TRUE(long_pol.verify_cookie_id(lwire) == id && !pol.verify_cookie_id(lwire).has_value());
+
+    ruvia::session_cookie_policy rotated_pol({.cookie_name_ = "app_sid", .secret_ = "fedcba9876543210fedcba9876543210", .previous_secret_ = "0123456789abcdef0123456789abcdef"});
+    EXPECT_EQ(rotated_pol.verify_cookie_id(wire), id);
+    const std::string new_wire = rotated_pol.format_cookie_value(id);
+    EXPECT_NE(new_wire, wire);
+    EXPECT_EQ(rotated_pol.verify_cookie_id(new_wire), id);
+    EXPECT_THROW((void)ruvia::session_cookie_policy({.previous_secret_ = "0123456789abcdef0123456789abcdef"}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::session_cookie_policy({.secret_ = "0123456789abcdef0123456789abcdef", .previous_secret_ = "short"}), std::invalid_argument);
 }
 
 TEST(Ruvia, crypto_asymmetric_sign_verify_and_key_confusion_matrix) {

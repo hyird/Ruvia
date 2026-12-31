@@ -18,16 +18,18 @@
 #include <variant>
 #include <vector>
 
+#include <openssl/crypto.h>
+
 #include "context/inline_storage.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/context.h"
 #include "ruvia/crypto.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_status.h"
 #include "ruvia/json_codec.h"
-#include "ruvia/jwt_model.h"
 #include "ruvia/utf8.h"
 #include "security/asymmetric_verifier.h"
 #include "security/jwt_numeric_date.h"
@@ -363,25 +365,22 @@ struct jwt_decoded_section final {
     }
 };
 
-[[nodiscard]] std::optional<hmac_digest> try_hmac_digest_from_jwt(jwt_hmac_algorithm algorithm) noexcept {
-    switch (algorithm) {
-        case jwt_hmac_algorithm::hs256:
-            return hmac_digest::sha256;
-        case jwt_hmac_algorithm::hs384:
-            return hmac_digest::sha384;
-        case jwt_hmac_algorithm::hs512:
-            return hmac_digest::sha512;
-    }
-    return std::nullopt;
-}
+enum class jwt_algorithm : std::uint8_t {
+    hs256,
+    hs384,
+    hs512,
+    rs256,
+    es256,
+    eddsa,
+};
 
-[[nodiscard]] std::optional<jwt_algorithm> try_jwt_algorithm_from_hmac(jwt_hmac_algorithm algorithm) noexcept {
+[[nodiscard]] std::optional<jwt_algorithm> try_jwt_algorithm_from_hmac(hmac_digest algorithm) noexcept {
     switch (algorithm) {
-        case jwt_hmac_algorithm::hs256:
+        case hmac_digest::sha256:
             return jwt_algorithm::hs256;
-        case jwt_hmac_algorithm::hs384:
+        case hmac_digest::sha384:
             return jwt_algorithm::hs384;
-        case jwt_hmac_algorithm::hs512:
+        case hmac_digest::sha512:
             return jwt_algorithm::hs512;
     }
     return std::nullopt;
@@ -673,12 +672,11 @@ std::string sign_jwt_with_custom_members(std::string_view custom_members, std::s
 
     if (const auto* hmac_key = std::get_if<jwt_hmac_key>(&options.key_.credential())) {
         const auto alg = try_jwt_algorithm_from_hmac(hmac_key->algorithm_);
-        const auto digest = try_hmac_digest_from_jwt(hmac_key->algorithm_);
-        if (!alg || !digest) {
+        if (!alg) {
             throw std::invalid_argument("unsupported JWT HMAC signing algorithm");
         }
         algorithm = *alg;
-        hmac_digest_opt = *digest;
+        hmac_digest_opt = hmac_key->algorithm_;
         key_material = hmac_key->secret_.view();
     } else if (const auto* asym_key = std::get_if<jwt_asymmetric_private_key>(&options.key_.credential())) {
         const auto alg = try_jwt_algorithm_from_asymmetric(asym_key->algorithm_);
@@ -849,28 +847,35 @@ constexpr std::size_t min_rs256_signature_bytes = 256;
 constexpr std::size_t max_rs256_signature_bytes = 2048;
 constexpr std::size_t fixed_p1363_or_ed25519_signature_bytes = 64;
 
-[[nodiscard]] prepared_jwt_key prepare_jwt_key(const jwt_verification_key::credential_type& credential, std::string_view id = {}) {
-    if (const auto* hmac_key = std::get_if<jwt_hmac_key>(&credential)) {
-        const auto alg = try_jwt_algorithm_from_hmac(hmac_key->algorithm_);
-        const auto digest = try_hmac_digest_from_jwt(hmac_key->algorithm_);
-        if (!alg || !digest) {
-            throw std::invalid_argument("unsupported JWT HMAC verification algorithm");
-        }
-        validate_jwt_hmac_secret(hmac_digest_size(*digest), hmac_key->secret_.view());
-        return prepared_jwt_key{*alg, *hmac_key, id};
+[[nodiscard]] prepared_jwt_key prepare_jwt_hmac_key(hmac_digest algorithm, std::string_view secret, std::string_view id = {}) {
+    const auto alg = try_jwt_algorithm_from_hmac(algorithm);
+    if (!alg) {
+        throw std::invalid_argument("unsupported JWT HMAC verification algorithm");
     }
-    const auto& asym_key = std::get<jwt_asymmetric_public_key>(credential);
-    const auto alg = try_jwt_algorithm_from_asymmetric(asym_key.algorithm_);
+    validate_jwt_hmac_secret(hmac_digest_size(algorithm), secret);
+    return prepared_jwt_key{*alg, jwt_hmac_key{.algorithm_ = algorithm, .secret_ = secret}, id};
+}
+
+[[nodiscard]] prepared_jwt_key prepare_jwt_public_key(asymmetric_signature_algorithm algorithm, std::string_view public_key_pem, std::string_view id = {}) {
+    const auto alg = try_jwt_algorithm_from_asymmetric(algorithm);
     if (!alg) {
         throw std::invalid_argument("unsupported JWT asymmetric verification algorithm");
     }
-    auto verifier = asymmetric_verifier::from_pem(asym_key.algorithm_, asym_key.public_key_pem_.view());
+    auto verifier = asymmetric_verifier::from_pem(algorithm, public_key_pem);
     return prepared_jwt_key{*alg, std::move(verifier), id};
+}
+
+[[nodiscard]] prepared_jwt_key prepare_jwt_key(const jwt_verification_key::credential_type& credential, std::string_view id = {}) {
+    if (const auto* hmac_key = std::get_if<jwt_verification_key::hmac_credential>(&credential)) {
+        return prepare_jwt_hmac_key(hmac_key->algorithm_, hmac_key->secret_, id);
+    }
+    const auto& asym_key = std::get<jwt_verification_key::public_key_credential>(credential);
+    return prepare_jwt_public_key(asym_key.algorithm_, asym_key.public_key_pem_, id);
 }
 
 [[nodiscard]] tl::expected<void, jwt_error> verify_jwt_signature_credential(const prepared_jwt_key& key, std::string_view signing_input, std::string_view encoded_signature) {
     if (const auto* hmac_key = std::get_if<jwt_hmac_key>(&key.credential_)) {
-        const auto digest = *try_hmac_digest_from_jwt(hmac_key->algorithm_);
+        const auto digest = hmac_key->algorithm_;
         if (signing_input.size() > hmac_max_input_size) {
             return tl::unexpected(jwt_error(jwt_error_code::malformed_token, "JWT signing input exceeds HMAC limit"));
         }
@@ -956,8 +961,11 @@ constexpr std::size_t fixed_p1363_or_ed25519_signature_bytes = 64;
         }
         return jwt_verification_plan(std::move(ring));
     }
-    const auto* hmac = std::get_if<jwt_hmac_key>(&credential);
-    return jwt_verification_plan(hmac ? prepare_jwt_key(*hmac) : prepare_jwt_key(std::get<jwt_asymmetric_public_key>(credential)));
+    if (const auto* hmac = std::get_if<jwt_hmac_key>(&credential)) {
+        return jwt_verification_plan(prepare_jwt_hmac_key(hmac->algorithm_, hmac->secret_.view()));
+    }
+    const auto& pub = std::get<jwt_asymmetric_public_key>(credential);
+    return jwt_verification_plan(prepare_jwt_public_key(pub.algorithm_, pub.public_key_pem_.view()));
 }
 
 [[nodiscard]] verified_jwt verify_jwt_internal(const jwt_verify_options& options, const jwt_verification_plan& plan) {
@@ -1179,31 +1187,33 @@ struct jwt_auth_state final {
             }
             challenge_.append(" realm=\"").append(config_.realm_).push_back('"');
         }
-        validate_model_parse_limits(config_.parse_options_.limits_);
-        std::vector<jwt_verification_key> keys;
-        keys.reserve(config_.keys_.size());
-        for (const auto& key : config_.keys_) {
-            if (const auto* hmac = std::get_if<jwt_auth_hmac_key>(&key)) {
-                keys.push_back(jwt_verification_key::hmac(hmac->algorithm_, hmac->secret_, hmac->key_id_));
-            } else {
-                const auto& pub = std::get<jwt_auth_public_key>(key);
-                keys.push_back(jwt_verification_key::asymmetric(pub.algorithm_, pub.public_key_pem_, pub.key_id_));
-            }
-        }
         audiences_.reserve(config_.audiences_.size());
         for (const auto& aud : config_.audiences_) {
             audiences_.emplace_back(aud);
         }
         options_ = {.issuer_ = config_.issuer_, .subject_ = config_.subject_, .audience_ = config_.audience_, .audiences_ = audiences_, .leeway_ = config_.leeway_, .expiration_claim_ = config_.expiration_claim_, .max_token_bytes_ = config_.max_token_bytes_};
         auto inputs = options_;
-        if (keys.size() == 1 && keys.front().key_id().empty()) {
-            inputs.key_ = std::visit([](const auto& key) {
-                return jwt_verifier(key);
-            }, keys.front().credential());
+        if (config_.keys_.size() == 1 && config_.keys_.front().key_id().empty()) {
+            const auto& front = config_.keys_.front();
+            if (const auto* hmac = std::get_if<jwt_verification_key::hmac_credential>(&front.credential())) {
+                inputs.key_ = jwt_verifier::hmac(hmac->algorithm_, hmac->secret_);
+            } else {
+                const auto& pub = std::get<jwt_verification_key::public_key_credential>(front.credential());
+                inputs.key_ = jwt_verifier::asymmetric(pub.algorithm_, pub.public_key_pem_);
+            }
         } else {
-            inputs.key_ = jwt_verifier::key_set(borrowed_span<jwt_verification_key>(keys));
+            inputs.key_ = jwt_verifier::key_set(borrowed_span<jwt_verification_key>(config_.keys_));
         }
         plan_ = prepare_jwt_verification(inputs);
+    }
+    ~jwt_auth_state() {
+        for (auto& key : config_.keys_) {
+            if (auto* hmac = std::get_if<jwt_verification_key::hmac_credential>(&key.mutable_credential())) {
+                if (!hmac->secret_.empty()) {
+                    OPENSSL_cleanse(hmac->secret_.data(), hmac->secret_.size());
+                }
+            }
+        }
     }
     jwt_auth_state(const jwt_auth_state&) = delete;
     jwt_auth_state& operator=(const jwt_auth_state&) = delete;
@@ -1255,5 +1265,38 @@ task<void> reject_jwt_request(const jwt_auth_state& state, context& c, const jwt
     co_await c.response().respond_error(http_error_view{.status_ = http_status::unauthorized, .code_ = "unauthorized", .message_ = "missing, invalid or expired token"}, response_options{.headers_ = headers});
 }
 
+namespace {
+
+[[nodiscard]] task<void> authenticate_jwt_payload(std::shared_ptr<const jwt_auth_state> state, context& c, next& next_value) {
+    auto verified = verify_jwt_request(*state, c);
+    if (!verified) {
+        co_await reject_jwt_request(*state, c, verified.error());
+        co_return;
+    }
+    const auto binding = c.state().bind(verified->first);
+    co_await next_value();
+}
+
+}  // namespace
+
 }  // namespace detail
+
+jwt_auth_middleware<void>::jwt_auth_middleware(jwt_auth_config config) :
+    state_(detail::prepare_jwt_auth(std::move(config))) {}
+
+task<void> jwt_auth_middleware<void>::invoke(context& c, next& next_value) const {
+    if (!state_) {
+        throw std::logic_error("moved-from jwt_auth_middleware cannot be invoked");
+    }
+    return detail::authenticate_jwt_payload(state_, c, next_value);
+}
+
+const jwt_payload* try_jwt_payload(const context& c) noexcept {
+    return c.state().try_get<jwt_payload>();
+}
+
+const jwt_payload* try_jwt_payload(const upgraded_context& c) noexcept {
+    return c.state().try_get<jwt_payload>();
+}
+
 }  // namespace ruvia

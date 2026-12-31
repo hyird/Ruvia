@@ -125,8 +125,6 @@ const request_session& session(const context&&) = delete;
 request_session& session(upgraded_context&&) = delete;
 const request_session& session(const upgraded_context&&) = delete;
 
-inline constexpr std::size_t min_session_secret_bytes = 32;
-
 struct session_config final {
     std::string cookie_name_{"sid"};
     // Must be positive and representable in std::chrono::milliseconds;
@@ -140,9 +138,16 @@ struct session_config final {
     // __Secure-, SameSite=None, Partitioned) require secure_ = true at startup.
     std::optional<bool> secure_{};
     cookie_attribute_policy partitioned_{cookie_attribute_policy::omit};
-    // Optional HMAC secret (>= 32 bytes when non-empty): signs the session ID
-    // cookie and verifies incoming cookies with constant-time HMAC-SHA256.
+    // Optional HMAC secret (>= min_hmac_sha256_secret_bytes when non-empty):
+    // signs the session ID cookie and verifies incoming cookies with
+    // constant-time HMAC-SHA256.
     std::string secret_{};
+    // Optional previous HMAC secret accepted during zero-downtime key rotation
+    // (requires non-empty secret_ and >= min_hmac_sha256_secret_bytes).
+    std::string previous_secret_{};
+
+    // Generates a 32-byte CSPRNG HMAC key suitable for `secret_`.
+    [[nodiscard]] static std::string generate_secret();
 };
 
 // Cookie signing, ID validation, and attribute policy for server-side sessions.
@@ -151,14 +156,14 @@ struct session_config final {
 class session_cookie_policy final {
 public:
     explicit session_cookie_policy(const session_config& config = {});
+    session_cookie_policy(const session_cookie_policy&) = default;
+    session_cookie_policy(session_cookie_policy&&) noexcept = default;
+    session_cookie_policy& operator=(const session_cookie_policy&) = default;
+    session_cookie_policy& operator=(session_cookie_policy&&) noexcept = default;
 
-    [[nodiscard]] std::string_view cookie_name() const& noexcept RUVIA_LIFETIMEBOUND {
-        return cookie_name_;
-    }
+    [[nodiscard]] std::string_view cookie_name() const& noexcept RUVIA_LIFETIMEBOUND;
     std::string_view cookie_name() const&& = delete;
-    [[nodiscard]] std::chrono::seconds ttl() const noexcept {
-        return ttl_;
-    }
+    [[nodiscard]] std::chrono::seconds ttl() const noexcept;
 
     // Extracts and (when secret_ is configured) verifies the 48-hex session ID
     // from a raw cookie value; returns nullopt if invalid or tampered. Throws
@@ -174,14 +179,8 @@ public:
     [[nodiscard]] static bool is_valid_id(std::string_view session_id) noexcept;
 
 private:
-    std::string cookie_name_;
-    std::chrono::seconds ttl_;
-    std::string path_;
-    std::string domain_;
-    cookie_same_site same_site_;
-    std::optional<bool> secure_;
-    cookie_attribute_policy partitioned_;
-    std::string secret_;
+    struct state;
+    std::shared_ptr<const state> state_;
 };
 
 // Pluggable storage backend for server-side sessions.
@@ -254,9 +253,8 @@ public:
     [[nodiscard]] task<void> invoke(context& c, next& next) const;
 
 private:
-    session_cookie_policy cookie_policy_;
-    std::shared_ptr<session_store> store_;
-    std::shared_ptr<const session_store_resolver> resolver_;
+    struct state;
+    std::shared_ptr<const state> state_;
 };
 
 }  // namespace ruvia

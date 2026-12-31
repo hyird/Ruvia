@@ -18,15 +18,11 @@
 #include <asio/buffer.hpp>
 #include <asio/ssl/context.hpp>
 
+#include "client/client_lifecycle.h"
 #include "ruvia/asio_bridge.h"
-#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/capability_scope.h"
-#include "ruvia/client_lifecycle.h"
-#include "ruvia/client_tcp_transport.h"
-#include "ruvia/client_tls.h"
 #include "ruvia/client_transport_config.h"
-#include "ruvia/dns_resolver.h"
 #include "ruvia/lane_lease.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
@@ -34,7 +30,11 @@
 #include "ruvia/timeout_duration.h"
 #include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_ref.h"
+#include "transport/asio_ip_endpoint.h"
+#include "transport/dns/dns_resolver.h"
+#include "transport/tcp/client_tcp_transport.h"
 #include "transport/tcp/transport_stream_end.h"
+#include "transport/tls/client_tls.h"
 
 namespace ruvia::detail {
 
@@ -106,7 +106,7 @@ public:
         alpn_(owned_alpn(config)),
         tls_config_(config.tls_),
         tls_context_(asio::ssl::context::tls_client),
-        transport_(asio_context(worker), tls_context_, worker, {host_, config.port_, tls_config_.mode_ == client_tls_mode::disabled ? nullptr : &tls_config_, config.tcp_, alpn_}, counters_),
+        transport_(asio_context(worker), tls_context_, worker, {host_, config.port_, tls_config_.enabled() ? &tls_config_ : nullptr, config.tcp_, alpn_}, counters_),
         cancellation_(make_worker_cancellation_target(*this, worker)),
         worker_(worker),
         connect_timeout_(config.connect_timeout_),
@@ -122,7 +122,7 @@ public:
         worker_cancellation_registration cancellation(cancellation_, connect_id_);
         cancellation.arm(options.stop_token_);
         const linked_operation_options linked({.timeout_ = timeout.timeout(), .stop_token_ = options.stop_token_}, preparation_stop_.token());
-        if (tls_config_.mode_ != client_tls_mode::disabled) {
+        if (tls_config_.enabled()) {
             auto prepared = co_await prepare_client_tls_config(worker_, tls_config_, linked.options());
             if (transport_.abort_reason() != client_abort_reason::none) {
                 throw_transport_error({.status_ = client_transport_status::aborted, .abort_ = transport_.abort_reason()});

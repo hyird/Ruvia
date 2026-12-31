@@ -41,7 +41,7 @@ struct tls_trust_store_access;
 
 // The protocol policy of every client and server TLS context. Startup only.
 void validate_tls_record_limit(std::uint64_t limit);
-void apply_tls_protocol_policy(ssl_ctx_st& context, std::uint64_t record_limit);
+void apply_tls_protocol_policy(ssl_ctx_st& context, std::uint64_t record_limit, tls_version minimum_version = tls_version::tls_1_2);
 
 // Native drivers accepting an explicit cipher list use the same preference order.
 inline constexpr char tls_cipher_suites[] =
@@ -157,19 +157,19 @@ using tls_file_name = std::string;
 }
 const char* tls_file_name_c_str(tls_file_name&&) = delete;
 
-struct tls_identity_files final {
+struct validated_tls_identity_files final {
     tls_file_name certificate_chain_file_{};
     tls_file_name private_key_file_{};
 };
 
-[[nodiscard]] inline tls_identity_files make_tls_identity_files(const tls_identity_config& identity) {
+[[nodiscard]] inline validated_tls_identity_files make_tls_identity_files(const tls_identity_files& files) {
     return {
-        .certificate_chain_file_ = make_tls_file_name(identity.certificate_chain_file_),
-        .private_key_file_ = make_tls_file_name(identity.private_key_file_),
+        .certificate_chain_file_ = make_tls_file_name(files.certificate_chain_file_),
+        .private_key_file_ = make_tls_file_name(files.private_key_file_),
     };
 }
 
-[[nodiscard]] inline tls_certificate load_tls_certificate(const tls_identity_files& files, std::string_view private_key_password) {
+[[nodiscard]] inline tls_certificate load_tls_certificate(const validated_tls_identity_files& files, std::string_view private_key_password) {
     return tls_certificate::load(tls_file_name_c_str(files.certificate_chain_file_), tls_file_name_c_str(files.private_key_file_), private_key_password);
 }
 [[nodiscard]] inline tls_trust_store load_tls_trust_store(const tls_file_name& ca_file) {
@@ -194,6 +194,13 @@ struct client_tls_config_storage final {
     client_tls_config_storage(client_tls_config_storage&&) noexcept = default;
     client_tls_config_storage& operator=(client_tls_config_storage&&) noexcept = default;
 
+    [[nodiscard]] bool enabled() const noexcept {
+        return mode_ != http_client_tls_mode::disabled;
+    }
+    [[nodiscard]] bool verifies_peer() const noexcept {
+        return mode_ == http_client_tls_mode::verify_identity;
+    }
+
     [[nodiscard]] std::string_view tls_host(borrowed_text configured_host RUVIA_LIFETIMEBOUND) const& noexcept RUVIA_LIFETIMEBOUND {
         return server_name_.has_value() ? std::string_view(*server_name_) : configured_host.view();
     }
@@ -204,13 +211,12 @@ struct client_tls_config_storage final {
         return profile_id_;
     }
 
-    client_tls_mode mode_;
-    bool insecure_skip_verify_{false};
+    http_client_tls_mode mode_;
     tls_version minimum_version_;
     bool ktls_{true};
     std::uint64_t max_outgoing_records_;
     std::optional<tls_file_name> ca_file_;
-    std::optional<tls_identity_files> identity_;
+    std::optional<validated_tls_identity_files> identity_;
     bool has_identity_{false};
     std::optional<std::string> server_name_;
     std::optional<tls_trust_store> trust_store_;
@@ -218,6 +224,8 @@ struct client_tls_config_storage final {
     std::uint64_t profile_id_{0};
 
 private:
+    client_tls_config_storage(http_client_tls_mode mode, const client_tls_options& options);
+
     friend task<client_tls_config_storage> prepare_client_tls_config(worker_ref worker, client_tls_config_storage config, operation_options options);
 
     std::shared_ptr<detail::client_tls_material> material_;

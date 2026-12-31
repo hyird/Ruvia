@@ -42,9 +42,9 @@
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
 #include "ruvia/blocking_pool.h"
-#include "ruvia/dns_resolver.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/worker_timer.h"
+#include "transport/dns/dns_resolver.h"
 #endif
 #include "db/cache_test_support.h"
 #include "worker_task_fixture.h"

@@ -19,7 +19,6 @@
 #include <asio/error.hpp>
 #include <asio/ip/tcp.hpp>
 
-#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/capability_scope.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/ip_address.h"
@@ -30,6 +29,7 @@
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
+#include "transport/asio_ip_endpoint.h"
 
 namespace ruvia {
 

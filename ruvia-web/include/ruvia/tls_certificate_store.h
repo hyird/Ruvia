@@ -20,7 +20,7 @@ struct tls_certificate_store_access;
 // replacing/erasing its selected ID cannot invalidate that handshake.
 // Established connections retain their OpenSSL references. Cold tasks retain
 // the library state and own their inputs even after this object is destroyed.
-// Copies are deliberately disabled; tls_config retains shared ownership.
+// Copies are deliberately disabled; server_tls_config retains shared ownership.
 class tls_certificate_store final {
 public:
     tls_certificate_store();

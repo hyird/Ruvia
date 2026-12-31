@@ -32,15 +32,15 @@ public:
     explicit redis_session_middleware(const redis_session_config& config);
 
     redis_session_middleware(const redis_session_middleware&) = default;
+    redis_session_middleware(redis_session_middleware&&) noexcept = default;
     redis_session_middleware& operator=(const redis_session_middleware&) = delete;
     redis_session_middleware& operator=(redis_session_middleware&&) = delete;
 
     [[nodiscard]] task<void> invoke(context& c, next& next) const;
 
 private:
-    const std::string redis_alias_;
-    const std::string key_prefix_;
-    const session_cookie_policy cookie_policy_;
+    struct state;
+    std::shared_ptr<const state> state_;
 };
 
 }  // namespace ruvia

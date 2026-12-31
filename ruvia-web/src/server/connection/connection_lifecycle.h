@@ -24,7 +24,6 @@
 #include <asio/ip/address.hpp>
 #include <asio/ssl/error.hpp>
 
-#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/connection_transport.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/detail/indexed_stream_table.h"
@@ -32,7 +31,6 @@
 #include "ruvia/http_error.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_server.h"
-#include "ruvia/inbound_buffer.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
@@ -42,6 +40,8 @@
 #include "ruvia/worker_wait.h"
 #include "server/connection/connection_scanner.h"
 #include "server/server_options.h"
+#include "transport/asio_ip_endpoint.h"
+#include "transport/inbound_buffer.h"
 #include "transport/tcp/transport_stream_end.h"
 
 #if defined(_WIN32)

@@ -121,13 +121,13 @@ ruvia::listen_config build_listener(const example::environment& env, std::uint16
     if (password) {
         primary->private_key_password_.assign(*password);
     }
-    ruvia::tls_fixed_identities identities{.primary_ = std::move(*primary)};
+    ruvia::tls_fixed_identities identities{.primary_ = {.identity_ = std::move(*primary)}};
     if (sni) {
-        identities.sni_.push_back({.host_ = std::string(*host), .identity_ = std::move(*sni)});
+        identities.sni_.push_back({.host_ = std::string(*host), .identity_ = {.identity_ = std::move(*sni)}});
     }
     ruvia::https_service https{
         .port_ = https_port.value_or(8443),
-        .tls_ = {.identities_ = std::move(identities), .client_certificates_ = {.ca_file_ = std::move(client_ca), .requirement_ = require_client ? ruvia::tls_client_certificate_requirement::required : ruvia::tls_client_certificate_requirement::optional}},
+        .tls_ = {.identities_ = std::move(identities), .client_certificates_ = {.ca_ = client_ca ? std::optional<ruvia::tls_trust_source>(ruvia::tls_ca_file{.path_ = std::move(*client_ca)}) : std::nullopt, .requirement_ = require_client ? ruvia::tls_client_certificate_requirement::required : ruvia::tls_client_certificate_requirement::optional}},
     };
     return {.service_ = ruvia::mixed_http_service{.http_port_ = http_port, .https_ = std::move(https), .auto_https_redirect_ = redirect}};
 }

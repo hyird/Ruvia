@@ -71,8 +71,8 @@ void run_h2_peer(serve_fn&& serve_one, client_fn&& run_client, const ruvia::test
         const std::string url((identity ? "https://127.0.0.1:" : "http://127.0.0.1:") + std::to_string(peer.local_endpoint().port()));
         ruvia::http_client_config cfg{.base_url_ = url, .connection_limits_ = {.max_open_ = 1}, .connect_timeout_ = 2s, .write_timeout_ = 2s, .read_timeout_ = 2s, .request_timeout_ = 2s, .versions_ = {.http1_ = false}};
         if (identity) {
-            cfg.tls_.ca_file_ = identity->ca_file_;
-            cfg.tls_.server_name_ = "localhost";
+            cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity->ca_file_};
+            cfg.tls_.options_.server_name_ = "localhost";
         }
         ruvia::http_client client(loop, cfg);
         std::exception_ptr err;

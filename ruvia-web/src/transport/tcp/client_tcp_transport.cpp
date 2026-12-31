@@ -1,4 +1,4 @@
-#include "ruvia/client_tcp_transport.h"
+#include "transport/tcp/client_tcp_transport.h"
 
 #include <algorithm>
 #include <array>
@@ -38,18 +38,18 @@
 #include "capability/worker_capabilities.h"
 #include "realtime/http_tunnel_session.h"
 #include "ruvia/asio_bridge.h"
-#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/blocking_pool.h"
-#include "ruvia/client_tls.h"
 #include "ruvia/connection_transport.h"
 #include "ruvia/detail/worker_io_timer.h"
-#include "ruvia/dns_resolver.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
+#include "transport/asio_ip_endpoint.h"
+#include "transport/dns/dns_resolver.h"
 #include "transport/tcp/transport_stream_end.h"
+#include "transport/tls/client_tls.h"
 #include "transport/tls/openssl_raii.h"
 #if !defined(_WIN32)
 #include "transport/tls/posix_tls_stream.h"

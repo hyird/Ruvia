@@ -21,7 +21,6 @@
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_body_failure.h"
-#include "ruvia/inbound_buffer.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/server_observation.h"
@@ -33,6 +32,7 @@
 #include "server/connection/inbound_buffer_ops.h"
 #include "server/http1/http1_session_internal.h"
 #include "server/http1/http1_session_state.h"
+#include "transport/inbound_buffer.h"
 #include "transport/tcp/server_socket_stream.h"
 #include "transport/tcp/transport_stream_end.h"
 

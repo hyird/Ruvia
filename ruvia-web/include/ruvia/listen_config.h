@@ -107,7 +107,7 @@ struct http3_service final {
 
 struct https_service final {
     port_number port_{};
-    tls_config tls_{};
+    server_tls_config tls_{};
     std::optional<http_dispatch> dispatch_{};
     // 默认直接接入 TCP。强制 PROXY 前缀和配对 HTTP/3 互斥。
 #if defined(RUVIA_ENABLE_HTTP3)
@@ -127,7 +127,7 @@ struct mixed_http_service final {
 };
 
 struct connection_tls final {
-    tls_config config_{};
+    server_tls_config config_{};
     // 仅原始 TLS 可自定 ALPN，按服务器偏好排列，每个名称 1..255 字节。
     // 空列表默认 h2、http/1.1；对端提供 ALPN 却无交集时握手失败。
     std::vector<std::string> alpn_{};

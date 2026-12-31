@@ -21,13 +21,13 @@
 #endif
 
 #include "request_stream_fixture.h"
-#include "ruvia/client_tls.h"
 #include "ruvia/connection_info.h"
 #include "ruvia/http_client.h"
 #include "ruvia/server_connection.h"
 #include "ruvia/streaming.h"
 #include "ruvia/tcp_client.h"
 #include "ruvia/websocket.h"
+#include "transport/tls/client_tls.h"
 
 namespace tls_paths_test {
 
@@ -309,7 +309,7 @@ bool resumes_fresh_tls13_tickets(asio::io_context& io, const asio::ip::tcp::endp
 ruvia::task<void> verify_http2_client_get(const ruvia::worker_ref& loop, std::uint16_t port, std::filesystem::path ca_file) {
     const auto origin = "https://127.0.0.1:" + std::to_string(port);
     ruvia::http_client_config cfg{.base_url_ = origin, .versions_ = {.http1_ = false}};
-    cfg.tls_.ca_file_ = std::move(ca_file);
+    cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = std::move(ca_file)};
     ruvia::http_client client(loop, cfg);
     auto resp = co_await client.executor().get("/tls").send();
     EXPECT_TRUE(resp && resp->status() == ruvia::http_status::ok && resp->protocol_version() == ruvia::http_protocol_version::http2);
@@ -341,13 +341,13 @@ TEST(Ruvia, https_serves_credentials_from_non_ascii_paths_and_enforces_tls_polic
             .address_ = "127.0.0.1",
             .service_ = ruvia::https_service{.port_ = ep.port(), .tls_ = {
                                                                      .identities_ = ruvia::tls_fixed_identities{
-                                                                         .primary_ = {.certificate_chain_file_ = std::move(chain), .private_key_file_ = key, .private_key_password_ = std::string(pw)},
+                                                                         .primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = std::move(chain), .private_key_file_ = key}, .private_key_password_ = std::string(pw)}},
                                                                          .sni_ = {
-                                                                             {.host_ = "sni.test", .identity_ = {.certificate_chain_file_ = cert, .private_key_file_ = key, .private_key_password_ = password}},
-                                                                             {.host_ = "ecdsa.test", .identity_ = {.certificate_chain_file_ = ec_identity.ca_file_, .private_key_file_ = ec_identity.private_key_file()}},
+                                                                             {.host_ = "sni.test", .identity_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = cert, .private_key_file_ = key}, .private_key_password_ = password}}},
+                                                                             {.host_ = "ecdsa.test", .identity_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = ec_identity.ca_file_, .private_key_file_ = ec_identity.private_key_file()}}}},
                                                                          },
                                                                      },
-                                                                     .client_certificates_ = {.ca_file_ = client_ca},
+                                                                     .client_certificates_ = {.ca_ = ruvia::tls_ca_file{.path_ = client_ca}},
                                                                      .max_outgoing_records_ = 32,
                                                                  }}
         };
@@ -734,8 +734,8 @@ TEST(Ruvia, ktls_offload_zero_copy_sendfile_opt_out_and_record_budget) {
                 .base_url_ = origin,
                 .versions_ = versions,
             };
-            cfg.tls_.ca_file_ = identity.ca_file_;
-            cfg.tls_.ktls_ = client_ktls;
+            cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_};
+            cfg.tls_.options_.ktls_ = client_ktls;
             ruvia::http_client client(client_loop, cfg);
 
             const bool exp_cli = client_ktls && expect_ktls;
@@ -841,9 +841,9 @@ TEST(Ruvia, ktls_offload_zero_copy_sendfile_opt_out_and_record_budget) {
                 .port_ = ruvia::port_number(raw_port),
                 .alpn_ = {"ktls-raw/1"},
             };
-            tcp_cfg.tls_.ca_file_ = identity.ca_file_;
-            tcp_cfg.tls_.server_name_ = "localhost";
-            tcp_cfg.tls_.ktls_ = cli_ktls;
+            tcp_cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_};
+            tcp_cfg.tls_.options_.server_name_ = "localhost";
+            tcp_cfg.tls_.options_.ktls_ = cli_ktls;
             ruvia::tcp_client raw_client(client_loop, tcp_cfg);
             EXPECT_THROW((void)raw_client.ktls_send(), std::system_error);
             EXPECT_THROW((void)raw_client.ktls_recv(), std::system_error);
@@ -875,7 +875,7 @@ TEST(Ruvia, ktls_offload_zero_copy_sendfile_opt_out_and_record_budget) {
             .base_url_ = lim_origin,
             .versions_ = {.http1_ = true, .http2_ = false},
         };
-        cfg.tls_.ca_file_ = identity.ca_file_;
+        cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_};
         ruvia::http_client client(client_loop, cfg);
         auto resp = co_await client.executor().get("/ktls-file").send();
         if (resp) {

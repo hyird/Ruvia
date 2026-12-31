@@ -86,7 +86,7 @@ public:
         if (!cert) {
             return std::nullopt;
         }
-        return ruvia::tls_identity_config{.certificate_chain_file_ = std::move(*cert), .private_key_file_ = std::move(*key)};
+        return ruvia::tls_identity_config{.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = std::move(*cert), .private_key_file_ = std::move(*key)}};
     }
 
 private:
@@ -102,11 +102,13 @@ private:
     const std::string base(prefix);
     ruvia::client_tls_config config{
         .mode_ = env.get<bool>(base + "_TLS").value_or(true) ? ruvia::client_tls_mode::verify_identity : ruvia::client_tls_mode::disabled,
-        .ca_file_ = env.path(base + "_CA"),
-        .identity_ = env.identity(base + "_CERT", base + "_KEY"),
     };
+    if (auto ca = env.path(base + "_CA")) {
+        config.options_.trust_ = ruvia::tls_ca_file{.path_ = std::move(*ca)};
+    }
+    config.options_.identity_ = env.identity(base + "_CERT", base + "_KEY");
     if (auto name = env.get(base + "_SERVER_NAME")) {
-        config.server_name_.emplace(*name);
+        config.options_.server_name_.emplace(*name);
     }
     return config;
 }

@@ -8,9 +8,9 @@
 #include <utility>
 
 #include "ruvia/asio_completion.h"
-#include "ruvia/duplex_byte_transport.h"
 #include "ruvia/suspend_race.h"
 #include "ruvia/worker_ref.h"
+#include "transport/duplex_byte_transport.h"
 
 namespace ruvia::detail {
 

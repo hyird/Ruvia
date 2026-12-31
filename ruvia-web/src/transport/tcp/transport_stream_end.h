@@ -10,10 +10,10 @@
 #include <asio/error.hpp>
 #include <asio/ssl/error.hpp>
 
-#include "ruvia/duplex_byte_transport.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
+#include "transport/duplex_byte_transport.h"
 
 // Which inbound transport errors end a connection rather than report a fault.
 // http_stream_end, how a write ends a stream, belongs to the public

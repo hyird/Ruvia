@@ -126,8 +126,8 @@ TEST(Ruvia, http_client_rejects_tls10_and_tls11_without_request_bytes) {
                 cfg.connect_timeout_ = 2s;
                 cfg.request_timeout_ = 2s;
                 cfg.versions_ = protocol;
-                cfg.tls_.ca_file_ = identity.ca_file_;
-                cfg.tls_.server_name_ = "server.example";
+                cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_};
+                cfg.tls_.options_.server_name_ = "server.example";
             },
                 [](ruvia::http_client& client) -> ruvia::task<void> {
                 EXPECT_EQ(co_await client_error_code(client.executor().get("/legacy").send()), ruvia::make_error_code(ruvia::http_client_errc::tls_failed));
@@ -543,7 +543,7 @@ public:
         targets_->secure_ = make_url(secure_port_.endpoint().port(), true, "localhost");
         targets_->unregistered_ = make_url(unknown_port_.endpoint().port());
         const std::array listeners{
-            ruvia::listen_config{.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = source_port_.endpoint().port(), .https_ = {.port_ = secure_port_.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity_.ca_file_, .private_key_file_ = identity_.private_key_file()}}}}}},
+            ruvia::listen_config{.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = source_port_.endpoint().port(), .https_ = {.port_ = secure_port_.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = identity_.ca_file_, .private_key_file_ = identity_.private_key_file()}}}}}}}},
             ruvia::listen_config{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = destination_port_.endpoint().port()}},
         };
         auto& app = ruvia::app();
@@ -553,7 +553,7 @@ public:
             .set_listeners(std::span<const ruvia::listen_config>(listeners))
             .install(ruvia::use_http_client({.alias_ = "source", .base_url_ = targets_->source_, .request_timeout_ = 3s, .versions_ = {.http2_ = false}, .cookies_ = {{"configured", "source-secret"}}}))
             .install(ruvia::use_http_client({.alias_ = "destination", .base_url_ = targets_->destination_, .request_timeout_ = 3s, .versions_ = {.http2_ = false}}))
-            .install(ruvia::use_http_client({.alias_ = "secure", .base_url_ = targets_->secure_, .request_timeout_ = 3s, .versions_ = {.http2_ = false}, .tls_ = {.ca_file_ = identity_.ca_file_, .server_name_ = "localhost"}}));
+            .install(ruvia::use_http_client({.alias_ = "secure", .base_url_ = targets_->secure_, .request_timeout_ = 3s, .versions_ = {.http2_ = false}, .tls_ = {.options_ = {.trust_ = ruvia::tls_ca_file{.path_ = identity_.ca_file_}, .server_name_ = "localhost"}}}));
         app.use_worker_state<std::shared_ptr<redirect_destinations>>([targets = targets_] {
             return targets;
         });
@@ -575,7 +575,7 @@ public:
         return *targets_;
     }
     ruvia::http_client_config secure_config() const {
-        return {.alias_ = "secure", .base_url_ = targets_->secure_, .versions_ = {.http2_ = false}, .tls_ = {.ca_file_ = identity_.ca_file_, .server_name_ = "localhost"}};
+        return {.alias_ = "secure", .base_url_ = targets_->secure_, .versions_ = {.http2_ = false}, .tls_ = {.options_ = {.trust_ = ruvia::tls_ca_file{.path_ = identity_.ca_file_}, .server_name_ = "localhost"}}};
     }
     void finish() {
         ruvia::app().request_stop();

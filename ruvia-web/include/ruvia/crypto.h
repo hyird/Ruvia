@@ -5,20 +5,18 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
-#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 
 #include <tl/expected.hpp>
 
-#include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/lifetimebound.h"
 
 struct evp_md_ctx_st;
 
-// OpenSSL-backed constant-time comparison, SHA-256, HMAC, CSPRNG and signed-cookie primitives.
+// OpenSSL-backed constant-time comparison, SHA-256, HMAC, CSPRNG and asymmetric signature primitives.
 namespace ruvia {
 
 // Length-checked, data-independent (constant-time) byte comparison for secrets
@@ -96,6 +94,9 @@ enum class hmac_digest : std::uint8_t {
 inline constexpr std::size_t hmac_max_digest_size = 64;
 inline constexpr std::size_t hmac_max_input_size = static_cast<std::size_t>((std::numeric_limits<int>::max)());
 
+// Minimum HMAC-SHA256 secret size (256 bits) for signed cookies, sessions, and CSRF.
+inline constexpr std::size_t min_hmac_sha256_secret_bytes = 32;
+
 [[nodiscard]] constexpr std::size_t hmac_digest_size(hmac_digest digest) noexcept {
     switch (digest) {
         case hmac_digest::sha256:
@@ -120,29 +121,16 @@ inline constexpr std::size_t hmac_max_input_size = static_cast<std::size_t>((std
 // Fills bytes from OpenSSL's CSPRNG. Returns false when the generator fails.
 [[nodiscard]] bool fill_random_bytes(mutable_byte_view bytes) noexcept;
 
+// Generates `count` CSPRNG bytes suitable for an HMAC secret key.
+// Throws std::invalid_argument if `count == 0`, or std::runtime_error on CSPRNG failure.
+[[nodiscard]] std::string generate_secret_bytes(std::size_t count = min_hmac_sha256_secret_bytes);
+
 // Lowercase hex character width of a CSPRNG token (24 random bytes, 192 bits).
 inline constexpr std::size_t secure_token_size = 48;
 
 // Fills `buffer` with 48 lowercase hex characters from OpenSSL's CSPRNG and
 // returns a view into `buffer`; throws std::runtime_error on CSPRNG failure.
 [[nodiscard]] std::string_view generate_secure_token(std::span<char, secure_token_size> buffer RUVIA_LIFETIMEBOUND);
-
-// Minimum HMAC-SHA256 secret size required for signed cookies (256 bits).
-inline constexpr std::size_t min_cookie_secret_bytes = 32;
-
-// Base64(HMAC-SHA256) character width of a signed cookie signature.
-inline constexpr std::size_t cookie_signature_size = 44;
-
-// Writes the 44-character Base64(HMAC-SHA256) signature of length-framed
-// `(name, value)` under `secret` into `output`.
-void write_cookie_signature(std::span<char, cookie_signature_size> output, std::string_view secret, std::string_view name, std::string_view value);
-
-// Formats `"<value>.<signature>"` bound to cookie `name` under `secret`.
-[[nodiscard]] std::string sign_cookie_value(std::string_view secret, std::string_view name, std::string_view value);
-
-// Verifies `"<value>.<signature>"` in constant time and returns `<value>`
-// borrowing `signed_value`, or `std::nullopt` on mismatch/malformed/oversized input.
-[[nodiscard]] std::optional<std::string_view> verify_signed_cookie_value(std::string_view secret, std::string_view name, borrowed_text signed_value RUVIA_LIFETIMEBOUND);
 
 enum class asymmetric_signature_algorithm : std::uint8_t {
     rs256,

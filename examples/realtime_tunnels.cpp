@@ -165,7 +165,10 @@ int main(int argc, char** argv) {
                 throw std::invalid_argument("usage: ruvia_example_realtime_tunnels [--client [1|2]]");
             }
             const bool tls = env.get<bool>("RUVIA_CLIENT_TLS").value_or(false);
-            ruvia::http_client_config config{.base_url_ = tls ? "https://localhost:8445" : "http://localhost:8084", .read_timeout_ = std::chrono::seconds(5), .request_timeout_ = std::chrono::seconds(5), .versions_ = protocol == "2" ? ruvia::http_client_versions{.http1_ = false} : ruvia::http_client_versions{.http2_ = false}, .tls_ = {.ca_file_ = env.path("RUVIA_TLS_CA")}};
+            ruvia::http_client_config config{.base_url_ = tls ? "https://localhost:8445" : "http://localhost:8084", .read_timeout_ = std::chrono::seconds(5), .request_timeout_ = std::chrono::seconds(5), .versions_ = protocol == "2" ? ruvia::http_client_versions{.http1_ = false} : ruvia::http_client_versions{.http2_ = false}};
+            if (auto ca = env.path("RUVIA_TLS_CA")) {
+                config.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = std::move(*ca)};
+            }
             ruvia::worker_pool workers({.worker_count_ = 1});
             workers.start();
             std::move(workers.worker(0).submit(run_ws_client(workers.worker(0), std::move(config))).take_value()).take_value();
@@ -179,7 +182,7 @@ int main(int argc, char** argv) {
 
         ruvia::listen_config listener{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = 8084}};
         if (auto identity = env.identity("RUVIA_TLS_CERT", "RUVIA_TLS_KEY")) {
-            listener.service_ = ruvia::mixed_http_service{.http_port_ = 8084, .https_ = {.port_ = 8445, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = std::move(*identity)}}}};
+            listener.service_ = ruvia::mixed_http_service{.http_port_ = 8084, .https_ = {.port_ = 8445, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = std::move(*identity)}}}}};
         }
         app.routes(realtime_routes)
             .set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})

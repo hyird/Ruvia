@@ -26,11 +26,9 @@
 #include "client/pool/http_client_registry.h"
 #include "client/response/http_client_response_state.h"
 #include "context/inline_storage.h"
-#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/capability_scope.h"
-#include "ruvia/dns_resolver.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_redirect.h"
@@ -52,6 +50,8 @@
 #include "ruvia/url_encoding.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
+#include "transport/asio_ip_endpoint.h"
+#include "transport/dns/dns_resolver.h"
 
 namespace ruvia {
 namespace detail {

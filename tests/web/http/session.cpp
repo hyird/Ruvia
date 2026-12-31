@@ -17,6 +17,7 @@
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
 #include "ruvia/context.h"
+#include "ruvia/crypto.h"
 #include "ruvia/middleware.h"
 #include "ruvia/routes.h"
 #include "ruvia/security_middleware.h"
@@ -38,7 +39,7 @@ template <typename p>
 concept run_session_accepts_resolver_policy = requires(p&& pol, ruvia::session_store_resolver res, ruvia::context& c, ruvia::next& n) { ruvia::run_session(std::forward<p>(pol), std::move(res), c, n); };
 
 static_assert(!session_allows_rvalue_payload<ruvia::request_session> && session_allows_lvalue_set_raw_owned<ruvia::request_session> && session_allows_lvalue_set_entry_owned<ruvia::request_session>);
-static_assert(run_session_accepts_store_policy<const ruvia::session_cookie_policy&> && run_session_accepts_store_policy<ruvia::session_cookie_policy> && std::is_copy_constructible_v<ruvia::session_middleware>);
+static_assert(run_session_accepts_store_policy<const ruvia::session_cookie_policy&> && run_session_accepts_store_policy<ruvia::session_cookie_policy> && std::is_copy_constructible_v<ruvia::session_middleware> && std::is_nothrow_move_constructible_v<ruvia::session_middleware>);
 static_assert(run_session_accepts_resolver_policy<const ruvia::session_cookie_policy&> && run_session_accepts_resolver_policy<ruvia::session_cookie_policy>);
 
 }  // namespace
@@ -453,13 +454,13 @@ TEST(Ruvia, session_dictionary_semantics_and_startup_config_validation) {
 
     // 3. Startup validation: secret length (>= 32B) and secure cookie attribute invariants.
     auto store = std::make_shared<memory_session_store>();
-    for (const std::size_t len : {std::size_t{1}, std::size_t{16}, ruvia::min_session_secret_bytes - 1}) {
+    for (const std::size_t len : {std::size_t{1}, std::size_t{16}, ruvia::min_hmac_sha256_secret_bytes - 1}) {
         const ruvia::session_config bad{.secret_ = std::string(len, 's')};
         EXPECT_THROW((void)ruvia::session_cookie_policy(bad), std::invalid_argument);
         EXPECT_THROW((void)ruvia::session_middleware(store, bad), std::invalid_argument);
     }
     EXPECT_NO_THROW((void)ruvia::session_cookie_policy({.secret_ = ""}));
-    EXPECT_NO_THROW((void)ruvia::session_cookie_policy({.secret_ = std::string(ruvia::min_session_secret_bytes, 's')}));
+    EXPECT_NO_THROW((void)ruvia::session_cookie_policy({.secret_ = std::string(ruvia::min_hmac_sha256_secret_bytes, 's')}));
 
     for (const std::optional<bool> ins : {std::optional<bool>{false}, std::optional<bool>{std::nullopt}}) {
         EXPECT_THROW((void)ruvia::session_cookie_policy({.cookie_name_ = "__Host-sid", .secure_ = ins}), std::invalid_argument);

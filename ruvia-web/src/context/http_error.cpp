@@ -21,10 +21,10 @@
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_status.h"
-#include "ruvia/inbound_buffer.h"
 #include "ruvia/json_codec.h"
 #include "ruvia/task.h"
 #include "ruvia/utf8.h"
+#include "transport/inbound_buffer.h"
 #include "transport/tcp/transport_stream_end.h"
 
 namespace ruvia {

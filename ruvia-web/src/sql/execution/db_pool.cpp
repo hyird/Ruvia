@@ -19,12 +19,10 @@
 #include <vector>
 
 #include "host/config_validation.h"
-#include "ruvia/client_tls.h"
 #include "ruvia/db_pipeline.h"
 #include "ruvia/db_stream_result.h"
 #include "ruvia/db_transaction.h"
 #include "ruvia/decimal_text.h"
-#include "ruvia/dns_resolver.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
@@ -33,6 +31,8 @@
 #include "sql/cache/db_query_cache.h"
 #include "sql/query/db_sql_lexer.h"
 #include "sql/transaction/db_transaction_state.h"
+#include "transport/dns/dns_resolver.h"
+#include "transport/tls/client_tls.h"
 
 namespace ruvia::detail {
 namespace {
@@ -400,7 +400,7 @@ db_pool<driver_type>::db_pool(asio::io_context& io_context, const worker_ref& wo
     config_(validate_pool_config(std::move(config))),
     tls_storage_(config_.tls_),
     worker_(require_db_worker(worker_value)),
-    tls_prepared_(config_.tls_.mode_ == client_tls_mode::disabled),
+    tls_prepared_(!config_.tls_.enabled()),
     slots_(config_.pool_size_per_worker_, io_context_, worker_),
     leases_(*this, config_.pool_size_per_worker_, worker_),
     admission_gate_(this, [](void* owner) noexcept {
@@ -515,7 +515,7 @@ template <typename driver_type>
 task<void> db_pool<driver_type>::ensure_tls_prepared(std::size_t index, const operation_deadline& deadline) {
     while (!tls_prepared_) {
         require_connecting(index, deadline);
-        if (config_.tls_.mode_ == client_tls_mode::disabled) {
+        if (!config_.tls_.enabled()) {
             tls_prepared_ = true;
             co_return;
         }

@@ -30,11 +30,11 @@
 #include "client/pool/http_client_connection_registry.h"
 #include "client/pool/http_client_idle_lru.h"
 #include "client/response/http_client_response_state.h"
-#include "ruvia/client_tcp_transport.h"
-#include "ruvia/client_tls.h"
 #include "ruvia/detail/indexed_waiter_directory.h"
-#include "ruvia/dns_resolver.h"
 #include "ruvia/failure_report.h"
+#include "transport/dns/dns_resolver.h"
+#include "transport/tcp/client_tcp_transport.h"
+#include "transport/tls/client_tls.h"
 #ifdef RUVIA_ENABLE_HTTP2
 #include "ruvia/http2_push.h"
 #endif

@@ -1,4 +1,4 @@
-#include "ruvia/client_lifecycle.h"
+#include "client/client_lifecycle.h"
 
 #include <atomic>
 #include <exception>

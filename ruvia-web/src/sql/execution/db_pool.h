@@ -20,16 +20,14 @@
 
 #include <asio/io_context.hpp>
 
+#include "data/slot_pool.h"
 #include "mariadb/mariadb_driver.h"
 #include "postgresql/postgresql_driver.h"
-#include "ruvia/client_tls.h"
 #include "ruvia/db_pipeline.h"
 #include "ruvia/db_stream_result.h"
 #include "ruvia/db_transaction.h"
-#include "ruvia/dns_resolver.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
-#include "data/slot_pool.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
@@ -39,6 +37,8 @@
 #include "sql/execution/db_pipeline.h"
 #include "sql/execution/db_slot_socket.h"
 #include "sql/query/db_query_plan.h"
+#include "transport/dns/dns_resolver.h"
+#include "transport/tls/client_tls.h"
 
 namespace ruvia::detail {
 

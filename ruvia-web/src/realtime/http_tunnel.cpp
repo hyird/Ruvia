@@ -17,7 +17,6 @@
 #include "ruvia/byte_view.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_connect_udp.h"
-#include "ruvia/inbound_buffer.h"
 #include "ruvia/lane_lease.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/server_observation.h"
@@ -25,6 +24,7 @@
 #include "ruvia/task_group.h"
 #include "ruvia/worker_ref.h"
 #include "server/connection/inbound_buffer_ops.h"
+#include "transport/inbound_buffer.h"
 #include "transport/tcp/duplex_byte_lane.h"
 #include "transport/tcp/transport_stream_end.h"
 namespace ruvia::detail {

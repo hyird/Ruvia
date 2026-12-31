@@ -22,6 +22,7 @@
 #include <asio/ip/udp.hpp>
 #include <asio/ssl/context.hpp>
 
+#include "ruvia/crypto.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_server.h"
 #include "ruvia/stop_token.h"
@@ -170,12 +171,14 @@ struct http_server_listener_definition final {
     // Every TLS member is loaded when the listener is configured: no identity
     // file name, in-memory PEM or private-key password survives in a
     // definition or its clones.
+    using tls_client_ca_identity = std::variant<tls_system_trust, tls_file_name, sha256_digest>;
+
     struct tls_client_certificate_policy final {
         tls_client_certificate_requirement requirement_{tls_client_certificate_requirement::optional};
         tls_trust_store client_ca_;
-        // The configured bundle's name, only so replace_tls_identities() can
-        // recognize the unchanged policy it requires.
-        tls_file_name ca_file_;
+        // Normalized trust source identity, only so replace_tls_identities()
+        // can recognize the unchanged policy it requires.
+        tls_client_ca_identity ca_identity_;
     };
 
     struct redirect_http_to_https final {
@@ -196,6 +199,7 @@ struct http_server_listener_definition final {
         // Never null. A worker's copy is the set its handshakes select from
         // now; only that worker replaces it, between handshakes.
         std::shared_ptr<const http_server_tls_identities> identities_;
+        tls_version minimum_version_{tls_version::tls_1_2};
         std::uint64_t max_outgoing_records_{max_outgoing_tls_records};
         bool ktls_{true};
         std::optional<tls_client_certificate_policy> client_certificates_;
@@ -440,17 +444,17 @@ private:
 // here like a non-numeric address.
 [[nodiscard]] asio::ip::tcp::endpoint listener_target(const listener_endpoint& endpoint);
 
-// replace_tls_identities() owns its tls_config from the call on; the
+// replace_tls_identities() owns its server_tls_config from the call on; the
 // passwords and PEM copies are cleansed when the control completes or is dropped.
 struct owned_tls_config final {
-    explicit owned_tls_config(tls_config config) :
+    explicit owned_tls_config(server_tls_config config) :
         config_(std::move(config)) {}
     owned_tls_config(owned_tls_config&&) noexcept = default;
     owned_tls_config(const owned_tls_config&) = delete;
     owned_tls_config& operator=(const owned_tls_config&) = delete;
     owned_tls_config& operator=(owned_tls_config&&) = delete;
     ~owned_tls_config();
-    tls_config config_;
+    server_tls_config config_;
 };
 
 // The one runtime-control contract behind listener_controls: application and
@@ -526,12 +530,13 @@ private:
 
 // The identities of `config` alone, validated then parsed as by
 // load_http_server_tls(); for application::replace_tls_identities().
-[[nodiscard]] std::shared_ptr<const http_server_tls_identities> load_http_server_tls_identities(const tls_config& config);
+[[nodiscard]] std::shared_ptr<const http_server_tls_identities> load_http_server_tls_identities(const server_tls_config& config);
 
 // Throws std::invalid_argument unless `config` keeps the client certificate
-// policy (the same CA path and requirement) and the outgoing record limit
-// `current` was loaded with: replacing identities never changes them.
-void ensure_same_http_server_tls_policy(const http_server_listener_definition::tls& current, const tls_config& config);
+// policy (the same CA source and requirement), minimum version, kTLS policy,
+// and outgoing record limit `current` was loaded with: replacing identities
+// never changes them.
+void ensure_same_http_server_tls_policy(const http_server_listener_definition::tls& current, const server_tls_config& config);
 
 // Installs client-certificate verification into a worker's TLS context.
 // Never touches the file system.
@@ -569,7 +574,7 @@ public:
     // allocate() may grow the catalog; keep only stable slots across it.
     using position = std::vector<listener_entry>::const_iterator;
     [[nodiscard]] position find(const asio::ip::tcp::endpoint& target) const&;
-    [[nodiscard]] position validate_replace_tls(const asio::ip::tcp::endpoint& target, const tls_config& config) const&;
+    [[nodiscard]] position validate_replace_tls(const asio::ip::tcp::endpoint& target, const server_tls_config& config) const&;
     void replace_tls(position entry, std::shared_ptr<const http_server_tls_identities> identities) noexcept;
     void remove(position entry) noexcept;
 

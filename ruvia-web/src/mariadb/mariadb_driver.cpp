@@ -25,7 +25,6 @@
 
 #include "mariadb/mariadb_driver_internal.h"
 #include "ruvia/borrowed_text.h"
-#include "ruvia/client_tls.h"
 #include "ruvia/db_result.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/worker_ref.h"
@@ -33,6 +32,7 @@
 #include "sql/execution/db_pool.h"
 #include "sql/execution/db_slot_socket.h"
 #include "sql/query/db_sql_lexer.h"
+#include "transport/tls/client_tls.h"
 
 namespace ruvia::detail {
 namespace {
@@ -627,7 +627,7 @@ task<void> mariadb_driver::connect(pool_type& pool, std::size_t index, const ope
         throw mysql_error(initialized, "disabling MariaDB LOCAL INFILE", backend_error_code::connect_failed);
     }
 
-    const bool use_tls = config.tls_.mode_ == client_tls_mode::verify_identity;
+    const bool use_tls = config.tls_.verifies_peer();
     const my_bool enforce_tls = use_tls ? 1 : 0;
     const my_bool disable_mariadb_host_check = 0;
     if (mysql_optionsv(&initialized, MYSQL_OPT_SSL_ENFORCE, &enforce_tls) != 0 ||

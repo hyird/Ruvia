@@ -332,7 +332,7 @@ ruvia::task<void> run_ipv6_only_quic(asio::io_context& io, const ruvia::worker_r
     ruvia::test::tls_identity id("localhost");
     ruvia::http_server server(loop, {.request_stream_ = &answer});
     co_await server.start();
-    std::array quic{ruvia::listen_config{.address_ = "::", .ipv6_only_ = true, .service_ = ruvia::https_service{.port_ = ep.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}}}, .dispatch_ = ruvia::http_dispatch::request_stream, .transport_ = ruvia::http3_service{.port_ = ep.port()}}}};
+    std::array quic{ruvia::listen_config{.address_ = "::", .ipv6_only_ = true, .service_ = ruvia::https_service{.port_ = ep.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}}}}}, .dispatch_ = ruvia::http_dispatch::request_stream, .transport_ = ruvia::http3_service{.port_ = ep.port()}}}};
     quic.front().inherited_sockets_.emplace().http3_.push_back(sock->release());
     EXPECT_TRUE(co_await throws_as<std::invalid_argument>([&] {
         return server.prepare_listeners(quic);

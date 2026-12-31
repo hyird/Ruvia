@@ -40,11 +40,8 @@
 #include "client/response/http_client_response_state.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
-#include "ruvia/client_tcp_transport.h"
-#include "ruvia/client_tls.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/detail/fnv1a.h"
-#include "ruvia/dns_resolver.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_header.h"
@@ -65,6 +62,9 @@
 #include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
+#include "transport/dns/dns_resolver.h"
+#include "transport/tcp/client_tcp_transport.h"
+#include "transport/tls/client_tls.h"
 
 #ifdef RUVIA_ENABLE_HTTP2
 #include "ruvia/http2_frame.h"
@@ -234,7 +234,7 @@ http_client_pool::http_client_pool(asio::io_context& io_context, const worker_re
     if (!config_.dial_host_.empty()) {
         require_client_host_lookup(config_.dial_host_, worker_);
     }
-    if (config_.scheme_ == http_scheme::https && (config_.tls_.trust_store_.has_value() || (config_.tls_.insecure_skip_verify_ && !config_.tls_.has_identity_))) {
+    if (config_.scheme_ == http_scheme::https && (config_.tls_.trust_store_.has_value() || (!config_.tls_.verifies_peer() && !config_.tls_.has_identity_))) {
         configure_client_tls_context(*tls_context_.native_handle(), config_.tls_);
         tls_ready_ = true;
     }

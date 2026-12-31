@@ -13,15 +13,15 @@
 
 #include <asio/ssl/context.hpp>
 
+#include "client/client_lifecycle.h"
 #include "host/config_validation.h"
 #include "redis/connection/redis_registry.h"
 #include "ruvia/asio_bridge.h"
-#include "ruvia/client_lifecycle.h"
-#include "ruvia/client_tls.h"
 #include "ruvia/client_transport_config.h"
-#include "ruvia/dns_resolver.h"
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
+#include "transport/dns/dns_resolver.h"
+#include "transport/tls/client_tls.h"
 
 namespace ruvia::detail {
 
@@ -186,7 +186,7 @@ redis_client_runtime::~redis_client_runtime() = default;
 task<void> redis_client_runtime::connect(operation_options options) {
     const auto timeout = operation_deadline(options.timeout_).constrained_by(config_.connect_timeout_);
     const linked_operation_options linked({.timeout_ = timeout.timeout(), .stop_token_ = options.stop_token_}, preparation_stop_.token());
-    if (config_.tls_.mode_ != client_tls_mode::disabled) {
+    if (config_.tls_.enabled()) {
         std::optional<client_tls_config_storage> prepared;
         std::exception_ptr failure;
         try {

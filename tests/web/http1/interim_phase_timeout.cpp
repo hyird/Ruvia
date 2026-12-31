@@ -118,7 +118,7 @@ TEST(Ruvia, a_handler_after_its_interim_head_is_timed_as_a_handler_not_a_write) 
             r.get("/interim-phase/bulk-fixed", &interim_phase_routes::bulk);
         });
     },
-        {.server_ = {.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout}, .listener_ = ruvia::listen_config{.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = ep.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}}}}});
+        {.server_ = {.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout}, .listener_ = ruvia::listen_config{.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = ep.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}}}}}}});
 
     const auto out = exchange_tls(io, ep, "GET /interim-phase/item HTTP/1.1\r\nHost: localhost\r\n\r\nGET /interim-phase/hinted HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     const auto item = out.find("item"), interim = out.find("HTTP/1.1 103 ");
@@ -170,7 +170,7 @@ TEST(Ruvia, a_trickling_reader_cannot_hold_a_write_past_write_completion_timeout
     ruvia::worker_pool loops({.worker_count_ = 1, .blocking_pool_ = &prep});
     const auto loop = loops.worker(0);
     loops.start();
-    auto server = loop.submit([](ruvia::worker_ref l, asio::ip::tcp::socket sock, std::uint16_t port, ruvia::tls_config cfg, std::optional<ruvia::connection_close_reason>& reason) -> ruvia::task<void> {
+    auto server = loop.submit([](ruvia::worker_ref l, asio::ip::tcp::socket sock, std::uint16_t port, ruvia::server_tls_config cfg, std::optional<ruvia::connection_close_reason>& reason) -> ruvia::task<void> {
         ruvia::http_server srv(l, {.request_stream_ = [](ruvia::request_stream& s) -> ruvia::task<void> {
             ruvia::http_response r;
             r.body(std::string(body_bytes, 'w'));
@@ -186,7 +186,7 @@ TEST(Ruvia, a_trickling_reader_cannot_hold_a_write_past_write_completion_timeout
         srv.adopt(lep, sock.release());
         co_await srv.wait_connections_closed(lep, {.timeout_ = patient_timeout});
         co_await srv.shutdown();
-    }(loop, std::move(accepted), ep.port(), {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}}, close_reason))
+    }(loop, std::move(accepted), ep.port(), {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}}}}, close_reason))
                       .take_value();
 
     std::string resp;

@@ -244,10 +244,14 @@ int main(int argc, char** argv) {
         const bool tls = env.get<bool>("RUVIA_UPSTREAM_TLS").value_or(false);
         const std::string base_url = upstream_base_url(env, tls);
         if (argc == 1) {
+            ruvia::http_client_config upstream{.base_url_ = base_url, .connection_limits_ = {.max_open_ = 16, .max_idle_http1_ = 8, .max_idle_multiplexed_ = 2}};
+            if (auto ca = env.path("RUVIA_TLS_CA")) {
+                upstream.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = std::move(*ca)};
+            }
             app.routes(gateway_routes)
                 .append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = 8099}})
                 .set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
-                .install(ruvia::use_http_client({.base_url_ = base_url, .connection_limits_ = {.max_open_ = 16, .max_idle_http1_ = 8, .max_idle_multiplexed_ = 2}, .tls_ = {.ca_file_ = env.path("RUVIA_TLS_CA")}}))
+                .install(ruvia::use_http_client(std::move(upstream)))
                 .run();
             return 0;
         }
@@ -260,9 +264,11 @@ int main(int argc, char** argv) {
             .versions_ = proto == "2" ? ruvia::http_client_versions{.http1_ = false} : ruvia::http_client_versions{.http2_ = false},
             .advertisements_ = {.receive_origins_ = tls, .receive_alternative_services_ = tls},
             .push_ = {.enabled_ = true},
-            .tls_ = {.ca_file_ = env.path("RUVIA_TLS_CA")},
             .received_cookies_ = ruvia::http_client_received_cookie_policy::retain_and_send,
         };
+        if (auto ca = env.path("RUVIA_TLS_CA")) {
+            config.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = std::move(*ca)};
+        }
         ruvia::worker_pool workers({.worker_count_ = 1});
         workers.start();
         auto body = std::move(workers.worker(0).submit(exercise_standalone(workers.worker(0), std::move(config))).take_value()).take_value();

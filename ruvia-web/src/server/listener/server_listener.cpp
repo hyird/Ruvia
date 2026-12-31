@@ -27,16 +27,16 @@
 #include <openssl/crypto.h>
 
 #include "host/app_state.h"
+#include "host/config_validation.h"
 #include "host/locked_vector_ops.h"
 #include "host/runtime_control.h"
 #include "ruvia/app.h"
 #include "ruvia/asio_bridge.h"
-#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/crypto.h"
-#include "host/config_validation.h"
 #include "ruvia/http_server.h"
 #include "ruvia/tls_config.h"
 #include "server/server_options.h"
+#include "transport/asio_ip_endpoint.h"
 #include "transport/tls/tls.h"
 #include "transport/tls/tls_server.h"
 
@@ -51,9 +51,10 @@ http_server_listener_definition::tls clone_tls(const http_server_listener_defini
         result_value.client_certificates_.emplace(http_server_listener_definition::tls_client_certificate_policy{
             .requirement_ = policy->requirement_,
             .client_ca_ = policy->client_ca_,
-            .ca_file_ = tls_file_name(policy->ca_file_),
+            .ca_identity_ = policy->ca_identity_,
         });
     }
+    result_value.minimum_version_ = source_value.minimum_version_;
     result_value.max_outgoing_records_ = source_value.max_outgoing_records_;
     result_value.ktls_ = source_value.ktls_;
     result_value.session_ticket_keys_ = source_value.session_ticket_keys_;
@@ -396,7 +397,7 @@ using definition_type = detail::http_server_listener_definition;
         detail::ensure_non_zero_port(port.value(), "plaintext listen port must not be zero");
         endpoints.tcp_[0] = port.value();
     };
-    const auto secure = [&](port_number port, const tls_config& tls) {
+    const auto secure = [&](port_number port, const server_tls_config& tls) {
         detail::ensure_non_zero_port(port.value(), "TLS listen port must not be zero");
         endpoints.tcp_[1] = port.value();
         if (endpoints.tcp_[0] == port.value()) {
@@ -497,7 +498,7 @@ void bind_listener(std::vector<detail::listener_entry>& listeners, detail::liste
 // completes, fails, or the staged configuration is replaced or destroyed.
 class tls_secret_cleanser final {
 public:
-    explicit tls_secret_cleanser(tls_config& config) noexcept :
+    explicit tls_secret_cleanser(server_tls_config& config) noexcept :
         config_(config) {}
     // Only fixed identities carry secrets; a library cleanses its own copies.
     ~tls_secret_cleanser() {
@@ -505,12 +506,12 @@ public:
         if (fixed == nullptr) {
             return;
         }
-        detail::cleanse_tls_identity(fixed->primary_);
+        detail::cleanse_tls_identity(fixed->primary_.identity_);
         for (auto& sni : fixed->sni_) {
-            detail::cleanse_tls_identity(sni.identity_);
+            detail::cleanse_tls_identity(sni.identity_.identity_);
         }
         for (auto& local : fixed->local_addresses_) {
-            detail::cleanse_tls_identity(local.identity_);
+            detail::cleanse_tls_identity(local.identity_.identity_);
         }
     }
 
@@ -520,7 +521,7 @@ public:
     tls_secret_cleanser& operator=(tls_secret_cleanser&&) = delete;
 
 private:
-    tls_config& config_;
+    server_tls_config& config_;
 };
 
 class tls_secret_span_cleanser final {
@@ -761,7 +762,7 @@ detail::listener_catalog::position detail::listener_catalog::find(const asio::ip
     return result;
 }
 
-detail::listener_catalog::position detail::listener_catalog::validate_replace_tls(const asio::ip::tcp::endpoint& target, const tls_config& config) const& {
+detail::listener_catalog::position detail::listener_catalog::validate_replace_tls(const asio::ip::tcp::endpoint& target, const server_tls_config& config) const& {
     const auto entry = find(target);
     const auto* tls = std::get_if<http_server_listener_definition::tls>(&entry->definition_.transport_);
     if (tls == nullptr) {

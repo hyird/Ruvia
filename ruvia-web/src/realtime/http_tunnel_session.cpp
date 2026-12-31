@@ -25,8 +25,6 @@
 #include "ruvia/asio_bridge.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/capability_scope.h"
-#include "ruvia/duplex_byte_transport.h"
-#include "ruvia/inbound_buffer.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/server_observation.h"
@@ -37,6 +35,8 @@
 #include "server/connection/connection_scanner.h"
 #include "server/connection/inbound_buffer_ops.h"
 #include "server/server_options.h"
+#include "transport/duplex_byte_transport.h"
+#include "transport/inbound_buffer.h"
 #include "transport/tcp/transport_stream_end.h"
 #include "transport/tls/openssl_raii.h"
 

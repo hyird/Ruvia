@@ -24,6 +24,7 @@
 #include "context/inline_storage.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/cookie_signing.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_protocol.h"
 #include "security/asymmetric_verifier.h"
@@ -32,7 +33,7 @@
 namespace ruvia {
 namespace {
 
-static_assert(cookie_signature_size == base64_encoded_size(hmac_digest_size(hmac_digest::sha256)));
+static_assert(cookie_signature_size == base64_encoded_size(hmac_digest_size(hmac_digest::sha256), base64_padding::forbidden));
 inline constexpr unsigned char empty_openssl_byte = 0;
 
 [[nodiscard]] const unsigned char* openssl_input_ptr(byte_view bytes) noexcept {
@@ -51,12 +52,19 @@ inline constexpr unsigned char empty_openssl_byte = 0;
     return nullptr;
 }
 
-void validate_signed_cookie_config(std::string_view secret, std::string_view name) {
-    if (secret.size() < min_cookie_secret_bytes) {
-        throw std::invalid_argument("signed cookie secret must be at least 32 bytes");
+void validate_signed_cookie_secret(std::string_view secret, const char* label) {
+    if (secret.size() < min_hmac_sha256_secret_bytes) {
+        throw std::invalid_argument(std::string(label) + " must be at least 32 bytes");
     }
     if (secret.size() > hmac_max_input_size) {
-        throw std::invalid_argument("signed cookie secret exceeds maximum HMAC input size");
+        throw std::invalid_argument(std::string(label) + " exceeds maximum HMAC input size");
+    }
+}
+
+void validate_signed_cookie_config(std::string_view secret, std::string_view name, std::string_view previous_secret = {}) {
+    validate_signed_cookie_secret(secret, "signed cookie secret");
+    if (!previous_secret.empty()) {
+        validate_signed_cookie_secret(previous_secret, "signed cookie previous secret");
     }
     if (!is_valid_http_header_name(name) || name.size() > max_http_header_bytes) {
         throw std::invalid_argument("signed cookie name must be a valid HTTP token within max_http_header_bytes");
@@ -191,6 +199,17 @@ bool fill_random_bytes(mutable_byte_view bytes) noexcept {
     return true;
 }
 
+std::string generate_secret_bytes(std::size_t count) {
+    if (count == 0) {
+        throw std::invalid_argument("generated secret size must be greater than zero");
+    }
+    std::string generated(count, '\0');
+    if (!fill_random_bytes(std::as_writable_bytes(std::span(generated.data(), generated.size())))) {
+        throw std::runtime_error("secure random secret generation failed");
+    }
+    return generated;
+}
+
 namespace {
 
 void write_validated_cookie_signature(std::span<char, cookie_signature_size> output, std::string_view secret, std::string_view name, std::string_view value) {
@@ -210,7 +229,7 @@ void write_validated_cookie_signature(std::span<char, cookie_signature_size> out
     if (!compute_hmac(hmac_digest::sha256, secret, message.view(), mac)) {
         throw std::runtime_error("signed cookie HMAC computation failed");
     }
-    (void)base64_encode(output, mac);
+    (void)base64_encode(output, mac, base64_charset::url_safe, base64_padding::forbidden);
 }
 
 }  // namespace
@@ -231,8 +250,8 @@ std::string sign_cookie_value(std::string_view secret, std::string_view name, st
     return out;
 }
 
-std::optional<std::string_view> verify_signed_cookie_value(std::string_view secret, std::string_view name, borrowed_text signed_value) {
-    validate_signed_cookie_config(secret, name);
+std::optional<std::string_view> verify_signed_cookie_value(std::string_view secret, std::string_view name, borrowed_text signed_value, std::string_view previous_secret) {
+    validate_signed_cookie_config(secret, name, previous_secret);
     const auto wire = signed_value.view();
     if (wire.size() <= cookie_signature_size || wire.size() > max_http_header_bytes) {
         return std::nullopt;
@@ -245,10 +264,16 @@ std::optional<std::string_view> verify_signed_cookie_value(std::string_view secr
     const auto provided_signature = wire.substr(value_size + 1);
     std::array<char, cookie_signature_size> expected{};
     write_validated_cookie_signature(expected, secret, name, value);
-    if (!constant_time_bytes_equal(provided_signature, std::string_view(expected.data(), expected.size()))) {
-        return std::nullopt;
+    if (constant_time_bytes_equal(provided_signature, std::string_view(expected.data(), expected.size()))) {
+        return value;
     }
-    return value;
+    if (!previous_secret.empty()) {
+        write_validated_cookie_signature(expected, previous_secret, name, value);
+        if (constant_time_bytes_equal(provided_signature, std::string_view(expected.data(), expected.size()))) {
+            return value;
+        }
+    }
+    return std::nullopt;
 }
 
 std::string_view generate_secure_token(std::span<char, secure_token_size> buffer) {

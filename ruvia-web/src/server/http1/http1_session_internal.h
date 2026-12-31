@@ -36,7 +36,6 @@
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_stream.h"
-#include "ruvia/inbound_buffer.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
@@ -50,6 +49,7 @@
 #include "server/connection/connection_scanner.h"
 #include "server/http1/http1_session_state.h"
 #include "server/server_options.h"
+#include "transport/inbound_buffer.h"
 #include "transport/tcp/server_socket_stream.h"
 
 // Internal declarations shared by the HTTP/1 server session translation units:

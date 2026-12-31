@@ -5,12 +5,12 @@
 #include <optional>
 #include <string>
 
-#include "ruvia/client_tls.h"
 #include "ruvia/client_transport_config.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/redis_config.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/worker_capability.h"
+#include "transport/tls/client_tls.h"
 
 namespace ruvia::detail {
 

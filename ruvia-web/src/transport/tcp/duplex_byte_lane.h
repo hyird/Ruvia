@@ -8,13 +8,13 @@
 #include <asio/cancellation_signal.hpp>
 
 #include "ruvia/capability_scope.h"
-#include "ruvia/duplex_byte_transport.h"
 #include "ruvia/lane_lease.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
+#include "transport/duplex_byte_transport.h"
 
 // Shared single-reader / single-writer full-duplex operation lane controller
 // for server connections, HTTP tunnels, capsule adapters, WebSockets, and

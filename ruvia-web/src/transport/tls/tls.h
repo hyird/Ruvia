@@ -20,9 +20,9 @@
 #include <openssl/x509.h>
 
 #include "ruvia/borrowed_text.h"
-#include "ruvia/client_tls.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_target_origin.h"
+#include "transport/tls/client_tls.h"
 #include "transport/tls/openssl_raii.h"
 
 namespace ruvia::detail {

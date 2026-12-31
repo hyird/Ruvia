@@ -381,7 +381,7 @@ TEST(Ruvia, app_startup_barrier_orders_hooks_and_rolls_back) {
         ruvia::test::tcp_port_reservation res(io), tls_res(io);
         const auto ep = res.endpoint(), tls_ep = tls_res.endpoint();
         auto tls = tls_cfg(id);
-        tls.client_certificates_ = {.ca_file_ = id.ca_file_};
+        tls.client_certificates_ = {.ca_ = ruvia::tls_ca_file{.path_ = id.ca_file_}};
         app.set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = ep.port(), .https_ = {.port_ = tls_ep.port(), .tls_ = std::move(tls)}}}});
         startup_run run(app, *state);
         const auto owner = run.id();

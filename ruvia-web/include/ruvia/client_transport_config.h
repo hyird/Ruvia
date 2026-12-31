@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <filesystem>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -9,7 +8,7 @@
 #include "ruvia/tls_config.h"
 
 // The transport shape every outbound client shares: HTTP, raw TCP, Redis and
-// database clients configure TLS and TCP socket policy with these two structs.
+// database clients configure TLS and TCP socket policy with these structs.
 
 namespace ruvia {
 
@@ -31,35 +30,33 @@ enum class http_client_tls_mode : std::uint8_t {
     insecure_skip_verify,
 };
 
-// The shared client TLS shape for raw TCP, Redis and database clients.
+// Common outbound client TLS parameters shared by all client types.
 // Construction only validates and owns inputs; credential files are read during
 // asynchronous connection preparation. Clients default to TLS 1.2 or newer;
 // minimum_version_ can require TLS 1.3. TLS 1.2 offers only ECDHE with AEAD
-// suites, and every version refuses renegotiation. Every client verifies
+// suites, and every version refuses renegotiation. Every verified client checks
 // identities by subjectAltName type (RFC 9525): DNS names match DNS-ID entries,
 // IP literals match IP entries, the subject Common Name is never used, and DNS
 // wildcards cover only a complete left-most label.
-struct client_tls_config final {
-    client_tls_mode mode_{client_tls_mode::verify_identity};
+struct client_tls_options final {
     tls_version minimum_version_{tls_version::tls_1_2};
-    std::optional<std::filesystem::path> ca_file_{};
-    std::string ca_pem_{};
+    tls_trust_source trust_{tls_system_trust{}};
     std::optional<tls_identity_config> identity_{};
     std::optional<std::string> server_name_{};
     std::uint64_t max_outgoing_records_{max_outgoing_tls_records};
     bool ktls_{true};
 };
 
+// The shared client TLS shape for raw TCP, Redis and database clients.
+struct client_tls_config final {
+    client_tls_mode mode_{client_tls_mode::verify_identity};
+    client_tls_options options_{};
+};
+
 // Outbound HTTP/HTTPS client TLS shape, adding opt-in insecure_skip_verify.
 struct http_client_tls_config final {
     http_client_tls_mode mode_{http_client_tls_mode::verify_identity};
-    tls_version minimum_version_{tls_version::tls_1_2};
-    std::optional<std::filesystem::path> ca_file_{};
-    std::string ca_pem_{};
-    std::optional<tls_identity_config> identity_{};
-    std::optional<std::string> server_name_{};
-    std::uint64_t max_outgoing_records_{max_outgoing_tls_records};
-    bool ktls_{true};
+    client_tls_options options_{};
 };
 
 enum class tcp_no_delay_policy : std::uint8_t {

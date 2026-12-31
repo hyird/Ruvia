@@ -445,6 +445,7 @@ if(RUVIA_ENABLE_DATABASE OR RUVIA_ENABLE_REDIS)
             )
         endif()
         ruvia_add_db_test(ruvia_db_sql_tests 360 ${_ruvia_db_sql_sources})
+        target_include_directories(ruvia_db_sql_tests PRIVATE ${PROJECT_SOURCE_DIR}/ruvia-web/src)
     endif()
     if(RUVIA_ENABLE_REDIS)
         ruvia_add_db_test(ruvia_redis_tests 240

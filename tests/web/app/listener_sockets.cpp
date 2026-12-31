@@ -611,7 +611,7 @@ TEST(Ruvia, failed_credential_batch_keeps_existing_listeners_without_publishing_
     }
 
     app.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = added.endpoint().port()}});
-    app.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = broken.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_pem_ = "invalid", .private_key_pem_ = "invalid"}}}}});
+    app.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = broken.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_pem{.certificate_chain_pem_ = "invalid", .private_key_pem_ = "invalid"}}}}}}});
     app.clear_start_hooks().add_start_hook([&app] {
         app.request_stop();
     });

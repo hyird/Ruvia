@@ -19,6 +19,7 @@
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/context_request.h"
+#include "ruvia/cookie_signing.h"
 #include "ruvia/crypto.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_content_negotiation.h"

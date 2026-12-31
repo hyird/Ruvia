@@ -34,10 +34,16 @@ std::string read_text(const std::filesystem::path& path) {
 }
 
 ruvia::tls_identity_config file_id(const ruvia::test::tls_identity& id) {
-    return {.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()};
+    return {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}};
 }
 ruvia::tls_identity_config pem_id(const ruvia::test::tls_identity& id) {
-    return {.certificate_chain_pem_ = read_text(id.ca_file_), .private_key_pem_ = read_text(id.private_key_file())};
+    return {.source_ = ruvia::tls_identity_pem{.certificate_chain_pem_ = read_text(id.ca_file_), .private_key_pem_ = read_text(id.private_key_file())}};
+}
+ruvia::tls_server_identity_config srv_file_id(const ruvia::test::tls_identity& id) {
+    return {.identity_ = file_id(id)};
+}
+ruvia::tls_server_identity_config srv_pem_id(const ruvia::test::tls_identity& id) {
+    return {.identity_ = pem_id(id)};
 }
 asio::ssl::context tls_client(int version = 0) {
     return make_tls_client_ctx(nullptr, version);
@@ -189,7 +195,7 @@ bool http3_serves(std::uint16_t port, const std::filesystem::path& ca_file, cons
 }
 #endif
 
-ruvia::http_server_callbacks make_hello_router_callbacks(const ruvia::worker_ref& worker, ruvia::http_server_group* replace_target = nullptr, std::uint16_t replace_port = 0, const ruvia::tls_config* replacement = nullptr) {
+ruvia::http_server_callbacks make_hello_router_callbacks(const ruvia::worker_ref& worker, ruvia::http_server_group* replace_target = nullptr, std::uint16_t replace_port = 0, const ruvia::server_tls_config* replacement = nullptr) {
     auto r = std::make_shared<ruvia::router>(worker);
     r->get("/hello", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
         co_return ruvia::response::text("hello");
@@ -313,9 +319,9 @@ TEST(Ruvia, https_selects_identity_by_exact_and_wildcard_sni_then_local_address)
         .service_ = ruvia::https_service{
             .port_ = port,
             .tls_ = {.identities_ = ruvia::tls_fixed_identities{
-                         .primary_ = pem_id(primary),
-                         .sni_ = {{.host_ = "*.example.test", .identity_ = pem_id(wildcard)}, {.host_ = "api.example.test", .identity_ = file_id(exact)}},
-                         .local_addresses_ = {{.address_ = "::1", .identity_ = file_id(local)}},
+                         .primary_ = srv_pem_id(primary),
+                         .sni_ = {{.host_ = "*.example.test", .identity_ = srv_pem_id(wildcard)}, {.host_ = "api.example.test", .identity_ = srv_file_id(exact)}},
+                         .local_addresses_ = {{.address_ = "::1", .identity_ = srv_file_id(local)}},
                      }},
         },
     }});
@@ -352,7 +358,7 @@ TEST(Ruvia, https_identities_are_replaced_at_runtime_for_new_handshakes) {
     ruvia::test::tcp_port_reservation http_res(io), https_res(io);
     const auto http_ep = http_res.endpoint(), https_ep = https_res.endpoint();
     const ruvia::listener_endpoint https{.address_ = "127.0.0.1", .port_ = https_ep.port()};
-    const ruvia::tls_config worker_repl{.identities_ = ruvia::tls_fixed_identities{.primary_ = file_id(first)}};
+    const ruvia::server_tls_config worker_repl{.identities_ = ruvia::tls_fixed_identities{.primary_ = srv_file_id(first)}};
     ruvia::listen_config listener{.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = http_ep.port(), .https_ = {.port_ = https_ep.port(), .tls_ = worker_repl}}};
 #if defined(RUVIA_ENABLE_HTTP3)
     ruvia::test::udp_port_reservation udp_res(io);
@@ -368,7 +374,7 @@ TEST(Ruvia, https_identities_are_replaced_at_runtime_for_new_handshakes) {
     group.set_listeners({listener});
 
     const auto make_second = [&] {
-        return ruvia::tls_config{.identities_ = ruvia::tls_fixed_identities{.primary_ = file_id(second)}};
+        return ruvia::server_tls_config{.identities_ = ruvia::tls_fixed_identities{.primary_ = srv_file_id(second)}};
     };
     EXPECT_THROW(rt.call0(group.replace_tls_identities(rt.w0(), https, make_second())), std::logic_error);
     rt.call0(group.start(rt.w0()));
@@ -392,16 +398,17 @@ TEST(Ruvia, https_identities_are_replaced_at_runtime_for_new_handshakes) {
     for (const auto& bad_ep : std::array<ruvia::listener_endpoint, 3>{{{.address_ = "127.0.0.2", .port_ = https_ep.port()}, {.address_ = "localhost", .port_ = https_ep.port()}, {.address_ = "127.0.0.1", .port_ = http_ep.port()}}}) {
         EXPECT_THROW(rt.call0(group.replace_tls_identities(rt.w0(), bad_ep, make_second())), std::invalid_argument);
     }
-    check_bad(ruvia::tls_config{.identities_ = ruvia::tls_fixed_identities{.primary_ = file_id(second)}, .max_outgoing_records_ = 32});
-    check_bad(ruvia::tls_config{.identities_ = ruvia::tls_fixed_identities{.primary_ = file_id(second)}, .client_certificates_ = {.ca_file_ = first.ca_file_}});
-    check_bad(ruvia::tls_config{.identities_ = ruvia::tls_fixed_identities{.primary_ = file_id(second), .sni_ = {{.host_ = "*", .identity_ = file_id(exact)}}}});
-    check_bad(ruvia::tls_config{.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_pem_ = read_text(second.ca_file_)}}});
-    for (const auto& bad_sys : std::array<ruvia::tls_config, 2>{{{.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = first.ca_file_.parent_path() / "missing.pem", .private_key_file_ = first.private_key_file()}}}, {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_pem_ = read_text(second.ca_file_), .private_key_pem_ = read_text(first.private_key_file())}}}}}) {
+    check_bad(ruvia::server_tls_config{.identities_ = ruvia::tls_fixed_identities{.primary_ = srv_file_id(second)}, .minimum_version_ = ruvia::tls_version::tls_1_3});
+    check_bad(ruvia::server_tls_config{.identities_ = ruvia::tls_fixed_identities{.primary_ = srv_file_id(second)}, .max_outgoing_records_ = 32});
+    check_bad(ruvia::server_tls_config{.identities_ = ruvia::tls_fixed_identities{.primary_ = srv_file_id(second)}, .client_certificates_ = {.ca_ = ruvia::tls_ca_file{.path_ = first.ca_file_}}});
+    check_bad(ruvia::server_tls_config{.identities_ = ruvia::tls_fixed_identities{.primary_ = srv_file_id(second), .sni_ = {{.host_ = "*", .identity_ = srv_file_id(exact)}}}});
+    check_bad(ruvia::server_tls_config{.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_pem{.certificate_chain_pem_ = read_text(second.ca_file_)}}}}});
+    for (const auto& bad_sys : std::array<ruvia::server_tls_config, 2>{{{.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = first.ca_file_.parent_path() / "missing.pem", .private_key_file_ = first.private_key_file()}}}}}, {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_pem{.certificate_chain_pem_ = read_text(second.ca_file_), .private_key_pem_ = read_text(first.private_key_file())}}}}}}}) {
         EXPECT_THROW(rt.call0(group.replace_tls_identities(rt.w0(), https, bad_sys)), std::system_error);
     }
     EXPECT_EQ(served_name(io, client, https_ep, "localhost"), "first");
 
-    rt.call0(group.replace_tls_identities(rt.w0(), https, {.identities_ = ruvia::tls_fixed_identities{.primary_ = pem_id(second), .sni_ = {{.host_ = "api.example.test", .identity_ = file_id(exact)}}}}));
+    rt.call0(group.replace_tls_identities(rt.w0(), https, {.identities_ = ruvia::tls_fixed_identities{.primary_ = srv_pem_id(second), .sni_ = {{.host_ = "api.example.test", .identity_ = srv_file_id(exact)}}}}));
     EXPECT_TRUE(served_name(io, client, https_ep, "localhost") == "second" && served_name(io, client, https_ep, nullptr) == "second" && served_name(io, client, https_ep, "api.example.test") == "exact");
     EXPECT_TRUE(serves_hello(*established) && peer_cn(established->native_handle()) == "first" && resumes(io, tls12, https_ep, sess12) && resumes(io, tls13, https_ep, sess13));
 #if defined(RUVIA_ENABLE_HTTP3)
@@ -412,7 +419,7 @@ TEST(Ruvia, https_identities_are_replaced_at_runtime_for_new_handshakes) {
     }
 #endif
 
-    rt.call0(group.replace_tls_identities(rt.w0(), https, {.identities_ = ruvia::tls_fixed_identities{.primary_ = file_id(second), .local_addresses_ = {{.address_ = "127.0.0.1", .identity_ = pem_id(local)}}}}));
+    rt.call0(group.replace_tls_identities(rt.w0(), https, {.identities_ = ruvia::tls_fixed_identities{.primary_ = srv_file_id(second), .local_addresses_ = {{.address_ = "127.0.0.1", .identity_ = srv_pem_id(local)}}}}));
     EXPECT_TRUE(served_name(io, client, https_ep, nullptr) == "local" && served_name(io, client, https_ep, "localhost") == "local");
 #if defined(RUVIA_ENABLE_HTTP3)
     EXPECT_TRUE(http3_serves(http3_port, local.ca_file_, "127.0.0.1"));
@@ -432,7 +439,7 @@ TEST(Ruvia, certificate_selector_applies_tcp_policy_to_http_and_raw_alpn) {
         }
         return ruvia::tls_certificate_selection_result{1, std::nullopt, input.server_name_ == "allow.test"};
     });
-    const ruvia::tls_config tls{.identities_ = ruvia::tls_selected_identities{.store_ = store, .select_ = selector}};
+    const ruvia::server_tls_config tls{.identities_ = ruvia::tls_selected_identities{.store_ = store, .select_ = selector}};
     asio::io_context io;
     ruvia::test::tcp_port_reservation http(io), raw(io), custom(io);
     ruvia::http_server server(rt.primary(), {.request_stream_ = &answer_hello_stream, .connection_ = [](ruvia::server_connection& connection) {
@@ -533,7 +540,7 @@ TEST(Ruvia, certificate_library_mutations_selection_and_shared_hosts) {
     std::get<ruvia::https_service>(group_cfg.service_).transport_ = ruvia::http3_service{.port_ = group_udp.endpoint().port()};
     std::get<ruvia::https_service>(single_cfg.service_).transport_ = ruvia::http3_service{.port_ = single_udp.endpoint().port()};
 #endif
-    ruvia::listen_config mtls_cfg{.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = mtls_port.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_stored_identity{.store_ = store, .id_ = 1}, .client_certificates_ = {.ca_file_ = rsa.ca_file_, .requirement_ = ruvia::tls_client_certificate_requirement::required}}, .dispatch_ = ruvia::http_dispatch::request_stream}};
+    ruvia::listen_config mtls_cfg{.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = mtls_port.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_stored_identity{.store_ = store, .id_ = 1}, .client_certificates_ = {.ca_ = ruvia::tls_ca_pem{.pem_ = read_text(rsa.ca_file_)}, .requirement_ = ruvia::tls_client_certificate_requirement::required}, .minimum_version_ = ruvia::tls_version::tls_1_3}, .dispatch_ = ruvia::http_dispatch::request_stream}};
     ruvia::listen_config lim_cfg{.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = limited_port.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_stored_identity{.store_ = store, .id_ = 1}, .max_outgoing_records_ = 1}, .dispatch_ = ruvia::http_dispatch::request_stream}};
 
     ruvia::http_server_group group(rt.loops_, [](const ruvia::worker_ref& w) {
@@ -557,6 +564,11 @@ TEST(Ruvia, certificate_library_mutations_selection_and_shared_hosts) {
     mtls_c.use_certificate_chain_file(rsa.ca_file_.string());
     mtls_c.use_private_key_file(rsa.private_key_file().string(), asio::ssl::context::pem);
     EXPECT_TRUE(served_name(io, mtls_c, mtls_port.endpoint(), "localhost") == "rsa" && serves_hello(io, mtls_c, mtls_port.endpoint()));
+    // Listener configured with minimum_version_ = tls_1_3 must reject TLS 1.2 even with a valid client cert.
+    auto mtls_c12 = tls_client(TLS1_2_VERSION);
+    mtls_c12.use_certificate_chain_file(rsa.ca_file_.string());
+    mtls_c12.use_private_key_file(rsa.private_key_file().string(), asio::ssl::context::pem);
+    EXPECT_FALSE(serves_hello(io, mtls_c12, mtls_port.endpoint()));
 
     auto rsa12 = tls_client(TLS1_2_VERSION), rsa13 = tls_client(TLS1_3_VERSION);
     ASSERT_TRUE(SSL_CTX_set1_sigalgs_list(rsa12.native_handle(), "rsa_pss_rsae_sha256") == 1 && SSL_CTX_set1_sigalgs_list(rsa13.native_handle(), "rsa_pss_rsae_sha256") == 1);
@@ -626,7 +638,7 @@ TEST(Ruvia, certificate_selector_retirement_and_async_preparation_leave_worker_r
             }
         }, fail);
     };
-    const ruvia::tls_config to_third{.identities_ = ruvia::tls_stored_identity{.store_ = store, .id_ = 3}};
+    const ruvia::server_tls_config to_third{.identities_ = ruvia::tls_stored_identity{.store_ = store, .id_ = 3}};
     rt.call0(start_single_with_listeners(single, {{.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = single_ep.port_, .tls_ = {.identities_ = ruvia::tls_selected_identities{.store_ = store, .select_ = make_retiring(single_prom, single_fail, [&] {
         return single.replace_tls_identities(single_ep, to_third);
     })}},
@@ -639,7 +651,7 @@ TEST(Ruvia, certificate_selector_retirement_and_async_preparation_leave_worker_r
 
     auto client = tls_client();
     EXPECT_TRUE(served_name(io, client, single_port.endpoint(), "localhost") == "first" && served_name(io, client, group_port.endpoint(), "localhost") == "first");
-    const ruvia::tls_config to_second{.identities_ = ruvia::tls_stored_identity{.store_ = store, .id_ = 2}};
+    const ruvia::server_tls_config to_second{.identities_ = ruvia::tls_stored_identity{.store_ = store, .id_ = 2}};
     rt.call0(single.replace_tls_identities(single_ep, to_second));
     ASSERT_EQ(single_fut.wait_for(3s), std::future_status::ready);
     single_fut.get().take_value();
@@ -657,11 +669,14 @@ TEST(Ruvia, certificate_selector_retirement_and_async_preparation_leave_worker_r
         EXPECT_EQ(served_name(io, client, ep, "localhost"), expected);
     };
     const auto invalid = [&] {
-        return ruvia::tls_identity_config{.certificate_chain_pem_ = read_text(first.ca_file_), .private_key_pem_ = read_text(second.private_key_file())};
+        return ruvia::tls_identity_config{.source_ = ruvia::tls_identity_pem{.certificate_chain_pem_ = read_text(first.ca_file_), .private_key_pem_ = read_text(second.private_key_file())}};
+    };
+    const auto srv_invalid = [&] {
+        return ruvia::tls_server_identity_config{.identity_ = invalid()};
     };
     check_queued(store->insert_or_assign(rt.w0(), 3, pem_id(second)), store->insert_or_assign(rt.w0(), 3, invalid()), single_port.endpoint(), "second");
-    check_queued(single.replace_tls_identities(single_ep, {.identities_ = ruvia::tls_fixed_identities{.primary_ = file_id(first)}}), single.replace_tls_identities(single_ep, {.identities_ = ruvia::tls_fixed_identities{.primary_ = invalid()}}), single_port.endpoint(), "first");
-    check_queued(group.replace_tls_identities(rt.w0(), group_ep, {.identities_ = ruvia::tls_fixed_identities{.primary_ = pem_id(second)}}), group.replace_tls_identities(rt.w0(), group_ep, {.identities_ = ruvia::tls_fixed_identities{.primary_ = invalid()}}), group_port.endpoint(), "second");
+    check_queued(single.replace_tls_identities(single_ep, {.identities_ = ruvia::tls_fixed_identities{.primary_ = srv_file_id(first)}}), single.replace_tls_identities(single_ep, {.identities_ = ruvia::tls_fixed_identities{.primary_ = srv_invalid()}}), single_port.endpoint(), "first");
+    check_queued(group.replace_tls_identities(rt.w0(), group_ep, {.identities_ = ruvia::tls_fixed_identities{.primary_ = srv_pem_id(second)}}), group.replace_tls_identities(rt.w0(), group_ep, {.identities_ = ruvia::tls_fixed_identities{.primary_ = srv_invalid()}}), group_port.endpoint(), "second");
 
     rt.call0(group.shutdown(rt.w0()));
     rt.call0(single.shutdown());

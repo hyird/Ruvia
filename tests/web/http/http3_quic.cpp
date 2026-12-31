@@ -311,7 +311,7 @@ public:
         });
         const auto& id = shared_identity();
         const auto tls = [&id] {
-            return ruvia::tls_config{.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}}};
+            return ruvia::server_tls_config{.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}}}}};
         };
         group_->set_listeners({
             {.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = enabled_tcp_.endpoint().port(), .tls_ = tls(), .transport_ = ruvia::http3_service{.port_ = enabled_udp_.endpoint().port(), .early_data_ = true}}},
@@ -355,7 +355,7 @@ public:
     [[nodiscard]] ruvia::http_client_config outbound_config(bool early = true) const {
         ruvia::http_client_config cfg{.base_url_ = base_url_, .idle_timeout_ = 100ms, .versions_ = {.http1_ = false, .http2_ = false, .http3_ = true}};
         cfg.http3_.enable_early_data_ = early;
-        cfg.tls_.ca_file_ = shared_identity().ca_file_;
+        cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = shared_identity().ca_file_};
         return cfg;
     }
     [[nodiscard]] ruvia::http_client_config retry_outbound_config() const {
@@ -693,7 +693,7 @@ TEST(Ruvia, http3_client_stream_admission_timeout_preserves_active_tunnel) {
         ruvia::http_client_config cfg{.base_url_ = url, .dial_host_ = "127.0.0.1", .request_timeout_ = 3s, .versions_ = {.http1_ = false, .http2_ = false, .http3_ = true}};
         cfg.connection_limits_.max_open_ = 1;
         cfg.http3_.max_concurrent_streams_ = 2;
-        cfg.tls_.ca_file_ = identity.ca_file_;
+        cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_};
         quic_peer_state state;
         ruvia::task_group tasks(loop);
         // Withhold all packets (including ACKs) from the first DATA until
@@ -758,7 +758,7 @@ TEST(Ruvia, http3_websocket_reselects_tcp_without_replaying_or_disabling_alt_svc
     ruvia::configure_http3_server_tls_context(*identity.context_.native_handle(), ruvia::http3_quic_early_data::disabled);
     asio::io_context ports;
     ruvia::test::tcp_port_reservation tcp(ports);
-    const ruvia::https_service service{.port_ = tcp.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}};
+    const ruvia::https_service service{.port_ = tcp.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}}}};
     ruvia::test::standalone_server_runner origin([](ruvia::router& routes) {
         routes.get("/learn", [](ruvia::buffered_context& ctx) -> ruvia::task<ruvia::http_response> {
             co_return make_route_response(ctx);
@@ -786,7 +786,7 @@ TEST(Ruvia, http3_websocket_reselects_tcp_without_replaying_or_disabling_alt_svc
             asio::ip::udp::socket alternative(ruvia::asio_context(loop), {asio::ip::address_v4::loopback(), 0});
             const auto port = alternative.local_endpoint().port();
             ruvia::http_client_config cfg{.base_url_ = url, .dial_host_ = "127.0.0.1", .request_timeout_ = 3s, .versions_ = {.http3_ = true}};
-            cfg.tls_.ca_file_ = identity.ca_file_;
+            cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_};
             cfg.connection_limits_.max_open_ = single_slot ? 1 : 2;
             quic_peer_state state;
             ruvia::task_group tasks(loop);

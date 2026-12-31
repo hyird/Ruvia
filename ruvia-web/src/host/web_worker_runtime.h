@@ -16,7 +16,6 @@
 #include "routing/route_table.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/http_server.h"
-#include "ruvia/inbound_buffer.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -28,6 +27,7 @@
 #include "server/connection/worker_connections.h"
 #include "server/listener/server_listener.h"
 #include "server/server_options.h"
+#include "transport/inbound_buffer.h"
 #if defined(RUVIA_ENABLE_HTTP3)
 #include "server/http3/http3_endpoint.h"
 #endif

@@ -28,7 +28,6 @@
 #include "ruvia/http_client.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_server.h"
-#include "ruvia/inbound_buffer.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/router.h"
 #include "ruvia/routes.h"
@@ -36,6 +35,7 @@
 #include "ruvia/streaming.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
+#include "transport/inbound_buffer.h"
 #include "worker_task_fixture.h"
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_frame.h"

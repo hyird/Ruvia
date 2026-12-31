@@ -29,7 +29,6 @@
 #include <openssl/types.h>
 
 #include "ruvia/app.h"
-#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/context.h"
 #include "ruvia/http_server.h"
 #include "ruvia/middleware.h"
@@ -43,6 +42,13 @@
 #endif
 
 namespace ruvia::test {
+
+inline void close_socket(asio::ip::tcp::socket& socket) noexcept {
+    std::error_code ignored;
+    socket.cancel(ignored);
+    socket.shutdown(asio::ip::tcp::socket::shutdown_both, ignored);
+    socket.close(ignored);
+}
 
 class tcp_port_reservation final {
 public:

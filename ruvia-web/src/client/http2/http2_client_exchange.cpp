@@ -21,8 +21,6 @@
 #include "client/pool/http_client_pool.h"
 #include "client/response/http_client_response_state.h"
 #include "ruvia/borrowed_text.h"
-#include "ruvia/client_tcp_transport.h"
-#include "ruvia/client_tls.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_frame.h"
 #include "ruvia/http_authority.h"
@@ -36,6 +34,8 @@
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/worker_timer.h"
+#include "transport/tcp/client_tcp_transport.h"
+#include "transport/tls/client_tls.h"
 
 #ifdef RUVIA_ENABLE_HTTP2
 namespace ruvia::detail {

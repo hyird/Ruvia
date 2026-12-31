@@ -13,6 +13,7 @@
 #include "ruvia/websocket_handshake.h"
 #include "ruvia/websocket_protocol.h"
 #include "ruvia/worker_ref.h"
+#include "transport/asio_ip_endpoint.h"
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_connection.h"
 #include "support/http2_hpack_fixture.h"

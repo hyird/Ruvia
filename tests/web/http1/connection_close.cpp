@@ -74,7 +74,7 @@ TEST(Ruvia, server_closes_connections_gracefully) {
             r.websocket("/close/ws-read", &connection_close_routes::ws_read);
         });
     },
-        {.server_ = {.idle_timeout_ = idle_timeout, .connection_scan_interval_ = 5ms}, .listener_ = ruvia::listen_config{.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = plain_ep.port(), .https_ = {.port_ = tls_ep.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}}}}}});
+        {.server_ = {.idle_timeout_ = idle_timeout, .connection_scan_interval_ = 5ms}, .listener_ = ruvia::listen_config{.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = plain_ep.port(), .https_ = {.port_ = tls_ep.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}}}}}}}});
 
     // 1. Lingering close preserves final response despite unread request content.
     {

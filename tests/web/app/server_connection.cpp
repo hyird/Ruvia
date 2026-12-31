@@ -84,7 +84,7 @@ TEST(Ruvia, connection_listeners_serve_byte_streams_beside_routes) {
     asio::io_context io;
     ruvia::test::tcp_port_reservation raw_res(io), raw_tls_res(io), routes_res(io), routes_tls_res(io);
     const auto raw_ep = raw_res.endpoint(), raw_tls_ep = raw_tls_res.endpoint(), routes_ep = routes_res.endpoint(), routes_tls_ep = routes_tls_res.endpoint();
-    const ruvia::tls_identity_config srv_id{.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()};
+    const ruvia::tls_server_identity_config srv_id{.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}};
 
     const ruvia::listen_config raw_l{.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = raw_tls_ep.port(), .tls_ = ruvia::connection_tls{.config_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = srv_id}}, .alpn_ = {"echo/1", "h2"}, .plaintext_port_ = raw_ep.port()}}};
     const ruvia::listen_config routes_l{.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = routes_ep.port(), .https_ = {.port_ = routes_tls_ep.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = srv_id}}, .dispatch_ = ruvia::http_dispatch::request_stream}}};
@@ -402,7 +402,7 @@ TEST(Ruvia, connection_dispatch_configuration_is_validated) {
     ruvia::test::tcp_port_reservation res(io), tls_res(io);
     const auto port = res.endpoint().port(), tls_port = tls_res.endpoint().port();
     ruvia::test::tls_identity identity("localhost");
-    const ruvia::tls_config tls{.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}};
+    const ruvia::server_tls_config tls{.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}}};
 
     worker_pool_fixture rt(1);
     ruvia::http_server_group missing_cb(rt.loops_, [](const ruvia::worker_ref&) {

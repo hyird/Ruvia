@@ -7,9 +7,9 @@
 #include <stdexcept>
 #include <string>
 
-#include "ruvia/client_tls.h"
 #include "ruvia/db_config.h"
 #include "ruvia/timeout_duration.h"
+#include "transport/tls/client_tls.h"
 
 namespace ruvia::detail {
 

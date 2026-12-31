@@ -29,10 +29,10 @@
 namespace {
 
 using ruvia::extract_bearer_token;
+using ruvia::hmac_digest;
 using ruvia::jwt_claim_view;
 using ruvia::jwt_error_code;
 using ruvia::jwt_expiration_claim_policy;
-using ruvia::jwt_hmac_algorithm;
 using ruvia::jwt_sign_options;
 using ruvia::jwt_signing_key;
 using ruvia::jwt_verification_key;
@@ -175,7 +175,7 @@ TEST(Ruvia, jwt_hmac_keys_claims_move_and_take_semantics) {
     // 2. HMAC key lengths (HS256/384/512) with embedded NULs.
     std::string raw_key(257, '\0');
     raw_key.back() = 'k';
-    for (const auto& [alg, min_b] : {std::pair{jwt_hmac_algorithm::hs256, std::size_t{32}}, std::pair{jwt_hmac_algorithm::hs384, std::size_t{48}}, std::pair{jwt_hmac_algorithm::hs512, std::size_t{64}}}) {
+    for (const auto& [alg, min_b] : {std::pair{hmac_digest::sha256, std::size_t{32}}, std::pair{hmac_digest::sha384, std::size_t{48}}, std::pair{hmac_digest::sha512, std::size_t{64}}}) {
         for (const auto sz : {min_b, min_b + 1, raw_key.size()}) {
             const std::string_view k(raw_key.data(), sz);
             auto so = sign_options(k);
@@ -315,11 +315,11 @@ TEST(Ruvia, jwt_header_payload_security_non_string_claims_and_size_caps) {
         vo.expiration_claim_ = static_cast<jwt_expiration_claim_policy>(0xFF);
         EXPECT_THROW((void)ruvia::verify_jwt(vo), std::invalid_argument);
         vo.expiration_claim_ = jwt_expiration_claim_policy::require;
-        vo.key_ = jwt_verifier::hmac(static_cast<jwt_hmac_algorithm>(0xFF), secret);
+        vo.key_ = jwt_verifier::hmac(static_cast<hmac_digest>(0xFF), secret);
         EXPECT_THROW((void)ruvia::verify_jwt(vo), std::invalid_argument);
         vo.key_ = jwt_verifier::asymmetric(static_cast<ruvia::asymmetric_signature_algorithm>(0xFF), "pem");
         EXPECT_THROW((void)ruvia::verify_jwt(vo), std::invalid_argument);
-        for (const auto alg : {jwt_hmac_algorithm::hs256, jwt_hmac_algorithm::hs384, jwt_hmac_algorithm::hs512}) {
+        for (const auto alg : {hmac_digest::sha256, hmac_digest::sha384, hmac_digest::sha512}) {
             vo.key_ = jwt_verifier::hmac(alg, "short");
             EXPECT_THROW((void)ruvia::verify_jwt(vo), std::invalid_argument);
         }

@@ -274,7 +274,7 @@ int main() {
         const auto port = env.get<std::uint16_t>("RUVIA_PORT").value_or(8080);
         ruvia::listen_config listener{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port}};
         if (auto identity = env.identity("RUVIA_TLS_CERT", "RUVIA_TLS_KEY")) {
-            ruvia::https_service https{.port_ = env.get<std::uint16_t>("RUVIA_HTTPS_PORT").value_or(8444), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = std::move(*identity)}}};
+            ruvia::https_service https{.port_ = env.get<std::uint16_t>("RUVIA_HTTPS_PORT").value_or(8444), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = std::move(*identity)}}}};
 #if defined(RUVIA_ENABLE_HTTP3)
             https.transport_ = ruvia::http3_service{.port_ = https.port_};
 #endif

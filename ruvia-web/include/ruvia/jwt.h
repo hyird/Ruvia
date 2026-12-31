@@ -4,6 +4,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -17,28 +18,18 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/crypto.h"
+#include "ruvia/middleware.h"
+#include "ruvia/task.h"
 #include "ruvia/validation_issue.h"
 
 namespace ruvia {
 
+class context;
+class upgraded_context;
+
 namespace detail {
 struct jwt_payload_access;
 }  // namespace detail
-
-enum class jwt_hmac_algorithm : std::uint8_t {
-    hs256,
-    hs384,
-    hs512,
-};
-
-enum class jwt_algorithm : std::uint8_t {
-    hs256,
-    hs384,
-    hs512,
-    rs256,
-    es256,
-    eddsa,
-};
 
 enum class jwt_expiration_claim_policy : std::uint8_t {
     require,
@@ -133,9 +124,10 @@ private:
     std::string value_;
 };
 
-// Raw HMAC secret bound to HS256 (>= 32B), HS384 (>= 48B), or HS512 (>= 64B).
+// Raw HMAC secret bound to SHA-256 (HS256, >= 32B), SHA-384 (HS384, >= 48B),
+// or SHA-512 (HS512, >= 64B).
 struct jwt_hmac_key final {
-    jwt_hmac_algorithm algorithm_{jwt_hmac_algorithm::hs256};
+    hmac_digest algorithm_{hmac_digest::sha256};
     borrowed_text secret_{};
 };
 
@@ -163,13 +155,13 @@ public:
         credential_(key) {}
 
     [[nodiscard]] static constexpr jwt_signing_key hs256(borrowed_text secret) noexcept {
-        return jwt_signing_key(jwt_hmac_key{.algorithm_ = jwt_hmac_algorithm::hs256, .secret_ = secret});
+        return jwt_signing_key(jwt_hmac_key{.algorithm_ = hmac_digest::sha256, .secret_ = secret});
     }
     [[nodiscard]] static constexpr jwt_signing_key hs384(borrowed_text secret) noexcept {
-        return jwt_signing_key(jwt_hmac_key{.algorithm_ = jwt_hmac_algorithm::hs384, .secret_ = secret});
+        return jwt_signing_key(jwt_hmac_key{.algorithm_ = hmac_digest::sha384, .secret_ = secret});
     }
     [[nodiscard]] static constexpr jwt_signing_key hs512(borrowed_text secret) noexcept {
-        return jwt_signing_key(jwt_hmac_key{.algorithm_ = jwt_hmac_algorithm::hs512, .secret_ = secret});
+        return jwt_signing_key(jwt_hmac_key{.algorithm_ = hmac_digest::sha512, .secret_ = secret});
     }
     [[nodiscard]] static constexpr jwt_signing_key rs256(borrowed_text private_key_pem) noexcept {
         return jwt_signing_key(jwt_asymmetric_private_key{.algorithm_ = asymmetric_signature_algorithm::rs256, .private_key_pem_ = private_key_pem});
@@ -180,7 +172,7 @@ public:
     [[nodiscard]] static constexpr jwt_signing_key eddsa(borrowed_text private_key_pem) noexcept {
         return jwt_signing_key(jwt_asymmetric_private_key{.algorithm_ = asymmetric_signature_algorithm::eddsa, .private_key_pem_ = private_key_pem});
     }
-    [[nodiscard]] static constexpr jwt_signing_key hmac(jwt_hmac_algorithm algorithm, borrowed_text secret) noexcept {
+    [[nodiscard]] static constexpr jwt_signing_key hmac(hmac_digest algorithm, borrowed_text secret) noexcept {
         return jwt_signing_key(jwt_hmac_key{.algorithm_ = algorithm, .secret_ = secret});
     }
     [[nodiscard]] static constexpr jwt_signing_key asymmetric(asymmetric_signature_algorithm algorithm, borrowed_text private_key_pem) noexcept {
@@ -196,55 +188,70 @@ private:
     credential_type credential_{jwt_hmac_key{}};
 };
 
-// Named or keyless verification credential bound to its explicit algorithm to
-// prevent algorithm-confusion attacks across multi-key sets.
+// Owning named or keyless verification credential bound to its explicit
+// algorithm to prevent algorithm-confusion attacks across multi-key sets and
+// JWT authentication middleware.
 class jwt_verification_key final {
 public:
-    using credential_type = std::variant<jwt_hmac_key, jwt_asymmetric_public_key>;
+    struct hmac_credential final {
+        hmac_digest algorithm_{hmac_digest::sha256};
+        std::string secret_{};
+    };
 
-    constexpr jwt_verification_key() noexcept = default;
-    constexpr jwt_verification_key(credential_type credential, borrowed_text key_id = {}) noexcept :
-        key_id_(key_id),
-        credential_(credential) {}
+    struct public_key_credential final {
+        asymmetric_signature_algorithm algorithm_{asymmetric_signature_algorithm::rs256};
+        std::string public_key_pem_{};
+    };
 
-    [[nodiscard]] static constexpr jwt_verification_key hs256(borrowed_text secret, borrowed_text key_id = {}) noexcept {
-        return jwt_verification_key(jwt_hmac_key{.algorithm_ = jwt_hmac_algorithm::hs256, .secret_ = secret}, key_id);
+    using credential_type = std::variant<hmac_credential, public_key_credential>;
+
+    jwt_verification_key() noexcept = default;
+    jwt_verification_key(credential_type credential, std::string key_id = {}) noexcept :
+        key_id_(std::move(key_id)),
+        credential_(std::move(credential)) {}
+
+    [[nodiscard]] static jwt_verification_key hs256(std::string_view secret, std::string_view key_id = {}) {
+        return jwt_verification_key(hmac_credential{.algorithm_ = hmac_digest::sha256, .secret_ = std::string(secret)}, std::string(key_id));
     }
-    [[nodiscard]] static constexpr jwt_verification_key hs384(borrowed_text secret, borrowed_text key_id = {}) noexcept {
-        return jwt_verification_key(jwt_hmac_key{.algorithm_ = jwt_hmac_algorithm::hs384, .secret_ = secret}, key_id);
+    [[nodiscard]] static jwt_verification_key hs384(std::string_view secret, std::string_view key_id = {}) {
+        return jwt_verification_key(hmac_credential{.algorithm_ = hmac_digest::sha384, .secret_ = std::string(secret)}, std::string(key_id));
     }
-    [[nodiscard]] static constexpr jwt_verification_key hs512(borrowed_text secret, borrowed_text key_id = {}) noexcept {
-        return jwt_verification_key(jwt_hmac_key{.algorithm_ = jwt_hmac_algorithm::hs512, .secret_ = secret}, key_id);
+    [[nodiscard]] static jwt_verification_key hs512(std::string_view secret, std::string_view key_id = {}) {
+        return jwt_verification_key(hmac_credential{.algorithm_ = hmac_digest::sha512, .secret_ = std::string(secret)}, std::string(key_id));
     }
-    [[nodiscard]] static constexpr jwt_verification_key rs256(borrowed_text public_key_pem, borrowed_text key_id = {}) noexcept {
-        return jwt_verification_key(jwt_asymmetric_public_key{.algorithm_ = asymmetric_signature_algorithm::rs256, .public_key_pem_ = public_key_pem}, key_id);
+    [[nodiscard]] static jwt_verification_key rs256(std::string_view public_key_pem, std::string_view key_id = {}) {
+        return jwt_verification_key(public_key_credential{.algorithm_ = asymmetric_signature_algorithm::rs256, .public_key_pem_ = std::string(public_key_pem)}, std::string(key_id));
     }
-    [[nodiscard]] static constexpr jwt_verification_key es256(borrowed_text public_key_pem, borrowed_text key_id = {}) noexcept {
-        return jwt_verification_key(jwt_asymmetric_public_key{.algorithm_ = asymmetric_signature_algorithm::es256, .public_key_pem_ = public_key_pem}, key_id);
+    [[nodiscard]] static jwt_verification_key es256(std::string_view public_key_pem, std::string_view key_id = {}) {
+        return jwt_verification_key(public_key_credential{.algorithm_ = asymmetric_signature_algorithm::es256, .public_key_pem_ = std::string(public_key_pem)}, std::string(key_id));
     }
-    [[nodiscard]] static constexpr jwt_verification_key eddsa(borrowed_text public_key_pem, borrowed_text key_id = {}) noexcept {
-        return jwt_verification_key(jwt_asymmetric_public_key{.algorithm_ = asymmetric_signature_algorithm::eddsa, .public_key_pem_ = public_key_pem}, key_id);
+    [[nodiscard]] static jwt_verification_key eddsa(std::string_view public_key_pem, std::string_view key_id = {}) {
+        return jwt_verification_key(public_key_credential{.algorithm_ = asymmetric_signature_algorithm::eddsa, .public_key_pem_ = std::string(public_key_pem)}, std::string(key_id));
     }
-    [[nodiscard]] static constexpr jwt_verification_key hmac(jwt_hmac_algorithm algorithm, borrowed_text secret, borrowed_text key_id = {}) noexcept {
-        return jwt_verification_key(jwt_hmac_key{.algorithm_ = algorithm, .secret_ = secret}, key_id);
+    [[nodiscard]] static jwt_verification_key hmac(hmac_digest algorithm, std::string_view secret, std::string_view key_id = {}) {
+        return jwt_verification_key(hmac_credential{.algorithm_ = algorithm, .secret_ = std::string(secret)}, std::string(key_id));
     }
-    [[nodiscard]] static constexpr jwt_verification_key asymmetric(asymmetric_signature_algorithm algorithm, borrowed_text public_key_pem, borrowed_text key_id = {}) noexcept {
-        return jwt_verification_key(jwt_asymmetric_public_key{.algorithm_ = algorithm, .public_key_pem_ = public_key_pem}, key_id);
+    [[nodiscard]] static jwt_verification_key asymmetric(asymmetric_signature_algorithm algorithm, std::string_view public_key_pem, std::string_view key_id = {}) {
+        return jwt_verification_key(public_key_credential{.algorithm_ = algorithm, .public_key_pem_ = std::string(public_key_pem)}, std::string(key_id));
     }
 
-    [[nodiscard]] constexpr std::string_view key_id() const& noexcept RUVIA_LIFETIMEBOUND {
-        return key_id_.view();
+    [[nodiscard]] std::string_view key_id() const& noexcept RUVIA_LIFETIMEBOUND {
+        return key_id_;
     }
     std::string_view key_id() const&& = delete;
 
-    [[nodiscard]] constexpr const credential_type& credential() const& noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] const credential_type& credential() const& noexcept RUVIA_LIFETIMEBOUND {
         return credential_;
     }
     const credential_type& credential() const&& = delete;
 
+    [[nodiscard]] credential_type& mutable_credential() & noexcept RUVIA_LIFETIMEBOUND {
+        return credential_;
+    }
+
 private:
-    borrowed_text key_id_{};
-    credential_type credential_{jwt_hmac_key{}};
+    std::string key_id_{};
+    credential_type credential_{hmac_credential{}};
 };
 
 // Closed verification credential: a single HMAC secret, a single asymmetric
@@ -262,13 +269,13 @@ public:
         credential_(keys) {}
 
     [[nodiscard]] static constexpr jwt_verifier hs256(borrowed_text secret) noexcept {
-        return jwt_verifier(jwt_hmac_key{.algorithm_ = jwt_hmac_algorithm::hs256, .secret_ = secret});
+        return jwt_verifier(jwt_hmac_key{.algorithm_ = hmac_digest::sha256, .secret_ = secret});
     }
     [[nodiscard]] static constexpr jwt_verifier hs384(borrowed_text secret) noexcept {
-        return jwt_verifier(jwt_hmac_key{.algorithm_ = jwt_hmac_algorithm::hs384, .secret_ = secret});
+        return jwt_verifier(jwt_hmac_key{.algorithm_ = hmac_digest::sha384, .secret_ = secret});
     }
     [[nodiscard]] static constexpr jwt_verifier hs512(borrowed_text secret) noexcept {
-        return jwt_verifier(jwt_hmac_key{.algorithm_ = jwt_hmac_algorithm::hs512, .secret_ = secret});
+        return jwt_verifier(jwt_hmac_key{.algorithm_ = hmac_digest::sha512, .secret_ = secret});
     }
     [[nodiscard]] static constexpr jwt_verifier rs256(borrowed_text public_key_pem) noexcept {
         return jwt_verifier(jwt_asymmetric_public_key{.algorithm_ = asymmetric_signature_algorithm::rs256, .public_key_pem_ = public_key_pem});
@@ -279,7 +286,7 @@ public:
     [[nodiscard]] static constexpr jwt_verifier eddsa(borrowed_text public_key_pem) noexcept {
         return jwt_verifier(jwt_asymmetric_public_key{.algorithm_ = asymmetric_signature_algorithm::eddsa, .public_key_pem_ = public_key_pem});
     }
-    [[nodiscard]] static constexpr jwt_verifier hmac(jwt_hmac_algorithm algorithm, borrowed_text secret) noexcept {
+    [[nodiscard]] static constexpr jwt_verifier hmac(hmac_digest algorithm, borrowed_text secret) noexcept {
         return jwt_verifier(jwt_hmac_key{.algorithm_ = algorithm, .secret_ = secret});
     }
     [[nodiscard]] static constexpr jwt_verifier asymmetric(asymmetric_signature_algorithm algorithm, borrowed_text public_key_pem) noexcept {
@@ -431,10 +438,32 @@ private:
     std::vector<jwt_claim> claims_;
 };
 
+struct jwt_auth_config final {
+    std::vector<jwt_verification_key> keys_{};
+    std::string issuer_{};
+    std::string subject_{};
+    std::string audience_{};
+    std::vector<std::string> audiences_{};
+    std::chrono::seconds leeway_{0};
+    jwt_expiration_claim_policy expiration_claim_{jwt_expiration_claim_policy::require};
+    std::size_t max_token_bytes_{default_max_jwt_token_bytes};
+    std::string header_name_{"Authorization"};
+    std::string scheme_{"Bearer"};
+    std::string realm_{};
+    bool allow_query_token_{false};
+    std::string query_param_name_{"access_token"};
+};
+
 namespace detail {
+using verified_jwt = tl::expected<std::pair<jwt_payload, std::string>, jwt_error>;
+struct jwt_auth_state;
+
 [[nodiscard]] bool jwt_is_reserved_claim(std::string_view name) noexcept;
 [[nodiscard]] std::string sign_jwt_with_custom_members(std::string_view custom_members, std::span<const std::string_view> custom_member_names, const jwt_sign_options& options);
-[[nodiscard]] tl::expected<std::pair<jwt_payload, std::string>, jwt_error> verify_jwt_with_raw_payload(const jwt_verify_options& options);
+[[nodiscard]] verified_jwt verify_jwt_with_raw_payload(const jwt_verify_options& options);
+[[nodiscard]] std::shared_ptr<const jwt_auth_state> prepare_jwt_auth(jwt_auth_config config);
+[[nodiscard]] verified_jwt verify_jwt_request(const jwt_auth_state& state, const context& c);
+[[nodiscard]] task<void> reject_jwt_request(const jwt_auth_state& state, context& c, const jwt_error& error);
 }  // namespace detail
 
 // Signs a JWT. Throws std::invalid_argument on invalid keys/options or
@@ -455,5 +484,32 @@ namespace detail {
 // *"="), or nullopt for another scheme or a malformed token. The scheme name
 // is case-insensitive and is followed by one or more SP.
 [[nodiscard]] std::optional<std::string_view> extract_bearer_token(borrowed_text authorization RUVIA_LIFETIMEBOUND) noexcept;
+
+// Reusable Bearer JWT authentication middleware. Include `ruvia/jwt.h` for
+// `jwt_auth_middleware<>` / `jwt_auth_middleware<void>` (binds `jwt_payload`),
+// or `ruvia/jwt_model.h` for typed `RUVIA_MODEL` claims.
+template <typename claims_type = void>
+class jwt_auth_middleware;
+
+template <>
+class jwt_auth_middleware<void> final {
+public:
+    explicit jwt_auth_middleware(jwt_auth_config config);
+
+    jwt_auth_middleware(const jwt_auth_middleware&) = default;
+    jwt_auth_middleware(jwt_auth_middleware&&) noexcept = default;
+    jwt_auth_middleware& operator=(const jwt_auth_middleware&) = delete;
+    jwt_auth_middleware& operator=(jwt_auth_middleware&&) = delete;
+
+    [[nodiscard]] task<void> invoke(context& c, next& next_value) const;
+
+private:
+    std::shared_ptr<const detail::jwt_auth_state> state_;
+};
+
+[[nodiscard]] const jwt_payload* try_jwt_payload(const context& c RUVIA_LIFETIMEBOUND) noexcept;
+[[nodiscard]] const jwt_payload* try_jwt_payload(const upgraded_context& c RUVIA_LIFETIMEBOUND) noexcept;
+const jwt_payload* try_jwt_payload(const context&&) = delete;
+const jwt_payload* try_jwt_payload(const upgraded_context&&) = delete;
 
 }  // namespace ruvia

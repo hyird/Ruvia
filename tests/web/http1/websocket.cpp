@@ -29,6 +29,7 @@
 #include "ruvia/task_group.h"
 #include "ruvia/websocket_handshake.h"
 #include "ruvia/worker_ref.h"
+#include "transport/asio_ip_endpoint.h"
 #include "worker_task_fixture.h"
 
 namespace http1_websocket_test {

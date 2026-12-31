@@ -16,17 +16,17 @@
 #include <asio/io_context.hpp>
 #include <asio/ssl/context.hpp>
 
+#include "data/db_shared_admission.h"
+#include "data/slot_pool.h"
 #include "redis/command/redis_codec.h"
 #include "redis/connection/redis_config_storage.h"
 #include "redis/connection/redis_connection.h"
 #include "ruvia/borrowed_text.h"
-#include "ruvia/client_tcp_transport.h"
 #include "ruvia/detail/indexed_waiter_directory.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/redis_executor.h"
 #include "ruvia/server_observation.h"
-#include "data/slot_pool.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
@@ -34,7 +34,7 @@
 #include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
-#include "data/db_shared_admission.h"
+#include "transport/tcp/client_tcp_transport.h"
 
 namespace ruvia::detail {
 

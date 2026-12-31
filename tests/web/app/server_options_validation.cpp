@@ -53,13 +53,13 @@ concept http_dispatchable = requires(service& value) { value.dispatch_ = http_di
 template <typename service, typename transport>
 concept accepts_transport = requires(service& value, transport option) { value.transport_ = option; };
 template <typename service>
-concept accepts_tls = requires(service& value, tls_config tls) { value.tls_ = std::move(tls); };
+concept accepts_tls = requires(service& value, server_tls_config tls) { value.tls_ = std::move(tls); };
 template <typename service>
 concept allows_proxy_flag = requires(service& value) { value.proxy_protocol_ = true; };
 
 static_assert(std::constructible_from<listener_service, http_service> && std::constructible_from<listener_service, https_service> && std::constructible_from<listener_service, mixed_http_service> && std::constructible_from<listener_service, connection_service>);
 static_assert(redirects<mixed_http_service> && !redirects<http_service> && !redirects<https_service> && !redirects<connection_service> && !redirects<connection_tls>);
-static_assert(custom_alpn<connection_tls> && !custom_alpn<tls_config> && !custom_alpn<connection_service> && !custom_alpn<https_service> && !custom_alpn<http_service>);
+static_assert(custom_alpn<connection_tls> && !custom_alpn<server_tls_config> && !custom_alpn<connection_service> && !custom_alpn<https_service> && !custom_alpn<http_service>);
 static_assert(http_dispatchable<http_service> && http_dispatchable<https_service> && !http_dispatchable<connection_service>);
 static_assert(accepts_tls<https_service> && !accepts_tls<http_service> && !accepts_tls<listen_config>);
 static_assert(accepts_transport<https_service, proxy_protocol> && !allows_proxy_flag<https_service> && !allows_proxy_flag<mixed_http_service> && !allows_proxy_flag<listen_config>);
@@ -201,11 +201,11 @@ TEST(Ruvia, application_callbacks_and_hooks_retire_outside_lock_own_state_and_re
 TEST(Ruvia, listener_and_tls_config_validation_matrix) {
     auto& app = ruvia::app();
     app.clear_listeners();
-    const ruvia::tls_identity_config primary{.certificate_chain_file_ = "cert.pem", .private_key_file_ = "key.pem"}, other{.certificate_chain_file_ = "other.pem", .private_key_file_ = "other.key"};
+    const ruvia::tls_server_identity_config primary{.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = "cert.pem", .private_key_file_ = "key.pem"}}}, other{.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = "other.pem", .private_key_file_ = "other.key"}}};
     const auto reject_listen = [&](ruvia::listen_config cfg) {
         EXPECT_THROW(app.append_listener(std::move(cfg)), std::invalid_argument);
     };
-    const auto reject_tls = [&](ruvia::tls_config tls) {
+    const auto reject_tls = [&](ruvia::server_tls_config tls) {
         reject_listen({.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = 8443, .tls_ = std::move(tls)}});
     };
 
@@ -230,13 +230,13 @@ TEST(Ruvia, listener_and_tls_config_validation_matrix) {
     const auto selector = std::make_shared<const ruvia::tls_certificate_selector>([](const ruvia::tls_certificate_selection&) -> std::optional<ruvia::tls_certificate_selection_result> {
         return std::nullopt;
     });
-    for (auto tls : std::initializer_list<ruvia::tls_config>{
-             {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = "cert.pem"}}},
-             {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = "cert.pem", .private_key_file_ = "key.pem", .certificate_chain_pem_ = "pem", .private_key_pem_ = "pem"}}},
-             {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = "cert.pem", .private_key_pem_ = "pem"}}},
-             {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_pem_ = "pem"}}},
-             {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.private_key_pem_ = "pem"}}},
+    for (auto tls : std::initializer_list<ruvia::server_tls_config>{
+             {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = "cert.pem"}}}}},
+             {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_pem{.certificate_chain_pem_ = "pem"}}}}},
+             {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_pem{.private_key_pem_ = "pem"}}}}},
              {.identities_ = ruvia::tls_fixed_identities{.primary_ = primary}, .client_certificates_ = {.requirement_ = ruvia::tls_client_certificate_requirement::required}},
+             {.identities_ = ruvia::tls_fixed_identities{.primary_ = primary}, .client_certificates_ = {.ca_ = ruvia::tls_ca_pem{.pem_ = ""}}},
+             {.identities_ = ruvia::tls_fixed_identities{.primary_ = primary}, .minimum_version_ = static_cast<ruvia::tls_version>(0)},
              {.identities_ = ruvia::tls_fixed_identities{.primary_ = primary}, .max_outgoing_records_ = 0},
              {.identities_ = ruvia::tls_fixed_identities{.primary_ = primary}, .max_outgoing_records_ = (std::uint64_t{1} << 23) + 1},
              {.identities_ = ruvia::tls_fixed_identities{.primary_ = primary, .sni_ = {{.host_ = "Example.com", .identity_ = other}, {.host_ = "example.COM", .identity_ = primary}}}},
@@ -256,13 +256,13 @@ TEST(Ruvia, listener_and_tls_config_validation_matrix) {
     }
 
     const std::string expected(80, 's');
-    std::optional<ruvia::tls_config> owned;
+    std::optional<ruvia::server_tls_config> owned;
     {
         std::string pw(expected);
-        owned.emplace(ruvia::tls_config{.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = "cert.pem", .private_key_file_ = "key.pem", .private_key_password_ = pw}}});
+        owned.emplace(ruvia::server_tls_config{.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = "cert.pem", .private_key_file_ = "key.pem"}, .private_key_password_ = pw}}}});
         pw.assign(pw.size(), 'x');
     }
-    EXPECT_EQ(std::get<ruvia::tls_fixed_identities>(owned->identities_).primary_.private_key_password_, expected);
+    EXPECT_EQ(std::get<ruvia::tls_fixed_identities>(owned->identities_).primary_.identity_.private_key_password_, expected);
 }
 
 }  // namespace server_options_callback_tests
@@ -577,10 +577,10 @@ TEST(Ruvia, ocsp_stapling_selects_identity_and_replaces_certificate_status_pairs
     const asio::ip::tcp::endpoint ep1(asio::ip::make_address("127.0.0.1"), port), ep2(asio::ip::make_address("::1"), port);
     const ruvia::listener_endpoint listener{.address_ = "::", .port_ = port};
     const auto id_cfg = [](const issued_identity& id, std::vector<std::byte> ocsp = {}) {
-        return ruvia::tls_identity_config{.certificate_chain_file_ = id.cert_file_, .private_key_file_ = id.key_file_, .ocsp_response_ = std::move(ocsp)};
+        return ruvia::tls_server_identity_config{.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = id.cert_file_, .private_key_file_ = id.key_file_}}, .ocsp_response_ = std::move(ocsp)};
     };
     const auto make_cfg = [&](bool ren) {
-        return ruvia::tls_config{.identities_ = ruvia::tls_fixed_identities{.primary_ = id_cfg(ren ? ren_primary : primary, sign_ocsp(ren ? ren_primary : primary, ren ? 11 : 1)), .sni_ = {{.host_ = "api.example.test", .identity_ = id_cfg(ren ? ren_exact : exact, sign_ocsp(ren ? ren_exact : exact, ren ? 12 : 2))}, {.host_ = "*.example.test", .identity_ = id_cfg(wildcard, sign_ocsp(wildcard, ren ? 13 : 3))}, {.host_ = "empty.example.test", .identity_ = id_cfg(exact)}}, .local_addresses_ = {{.address_ = "::1", .identity_ = id_cfg(local, sign_ocsp(local, ren ? 14 : 4))}}}};
+        return ruvia::server_tls_config{.identities_ = ruvia::tls_fixed_identities{.primary_ = id_cfg(ren ? ren_primary : primary, sign_ocsp(ren ? ren_primary : primary, ren ? 11 : 1)), .sni_ = {{.host_ = "api.example.test", .identity_ = id_cfg(ren ? ren_exact : exact, sign_ocsp(ren ? ren_exact : exact, ren ? 12 : 2))}, {.host_ = "*.example.test", .identity_ = id_cfg(wildcard, sign_ocsp(wildcard, ren ? 13 : 3))}, {.host_ = "empty.example.test", .identity_ = id_cfg(exact)}}, .local_addresses_ = {{.address_ = "::1", .identity_ = id_cfg(local, sign_ocsp(local, ren ? 14 : 4))}}}};
     };
     ruvia::http_server_group srv(rt.loops_, [](const ruvia::worker_ref&) {
         return ruvia::http_server_callbacks{.request_stream_ = [](ruvia::request_stream& s) -> ruvia::task<void> {
@@ -597,7 +597,7 @@ TEST(Ruvia, ocsp_stapling_selects_identity_and_replaces_certificate_status_pairs
     const auto& orig_ids = std::get<ruvia::tls_fixed_identities>(original.identities_);
     expect_ocsp_status(retained->native_handle(), primary, orig_ids.primary_.ocsp_response_);
 
-    const auto check = [&](const ruvia::tls_config& cfg, bool ren) {
+    const auto check = [&](const ruvia::server_tls_config& cfg, bool ren) {
         const auto& ids = std::get<ruvia::tls_fixed_identities>(cfg.identities_);
         for (const int ver : {TLS1_2_VERSION, TLS1_3_VERSION}) {
             expect_ocsp_status(ocsp_connect(io, ver, ep1, nullptr)->native_handle(), ren ? ren_primary : primary, ids.primary_.ocsp_response_);
@@ -623,10 +623,6 @@ TEST(Ruvia, ocsp_stapling_selects_identity_and_replaces_certificate_status_pairs
             EXPECT_THROW(caller.submit(srv.replace_tls_identities(caller, listener, std::move(rej))).take_value().take_value(), std::invalid_argument);
         }
     }
-    auto lib = std::make_shared<ruvia::tls_certificate_store>();
-    EXPECT_THROW((void)lib->insert_or_assign(caller, 1, id_cfg(primary, sign_ocsp(primary, 1))), std::invalid_argument);
-    EXPECT_FALSE(lib->contains(1));
-
     auto& repl_ids = std::get<ruvia::tls_fixed_identities>(repl.identities_);
     repl_ids.primary_.ocsp_response_.clear();
     repl_ids.sni_[0].identity_.ocsp_response_.clear();

@@ -158,7 +158,7 @@ ruvia::task<void> run_insecure_tls_client_test(const ruvia::test::tls_identity& 
         .address_ = "127.0.0.1",
         .service_ = ruvia::https_service{
             .port_ = port,
-            .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}},
+            .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}}},
         },
         .inherited_sockets_ = std::move(ephemeral).take_https_sockets(),
     });
@@ -434,7 +434,7 @@ TEST(Ruvia, LoggerNestedCategoriesAndSinkErrors) {
 TEST(Ruvia, JwtAuthMiddlewareTypedClaimsAndRejection) {
     const std::string secret(32, 's');
     ruvia::jwt_auth_config auth_cfg;
-    auth_cfg.keys_.push_back(ruvia::jwt_auth_hmac_key{.algorithm_ = ruvia::jwt_hmac_algorithm::hs256, .secret_ = secret});
+    auth_cfg.keys_.push_back(ruvia::jwt_verification_key::hs256(secret));
     auth_cfg.issuer_ = "ruvia-test";
     auth_cfg.realm_ = "api";
 
@@ -481,7 +481,7 @@ TEST(Ruvia, JwtAuthMiddlewareTypedClaimsAndRejection) {
 TEST(Ruvia, JwtAuthCustomSchemeAndQueryRequireOneSource) {
     const std::string secret(32, 's');
     ruvia::jwt_auth_config policy;
-    policy.keys_.push_back(ruvia::jwt_auth_hmac_key{.secret_ = secret, .key_id_ = "active"});
+    policy.keys_.push_back(ruvia::jwt_verification_key::hs256(secret, "active"));
     policy.header_name_ = "X-Token";
     policy.scheme_ = "Token";
     policy.allow_query_token_ = true;
@@ -503,18 +503,18 @@ TEST(Ruvia, JwtAuthCustomSchemeAndQueryRequireOneSource) {
 
 TEST(Ruvia, JwtAuthRejectsInvalidLocalPolicyBeforeDispatch) {
     ruvia::jwt_auth_config config;
-    config.keys_.push_back(ruvia::jwt_auth_hmac_key{.secret_ = std::string(32, 's')});
+    config.keys_.push_back(ruvia::jwt_verification_key::hs256(std::string(32, 's')));
     config.leeway_ = std::chrono::seconds(-1);
     EXPECT_THROW((void)ruvia::jwt_auth_middleware<>(config), std::invalid_argument);
     config.leeway_ = std::chrono::seconds(0);
     config.expiration_claim_ = static_cast<ruvia::jwt_expiration_claim_policy>(99);
     EXPECT_THROW((void)ruvia::jwt_auth_middleware<>(config), std::invalid_argument);
     config.expiration_claim_ = ruvia::jwt_expiration_claim_policy::require;
-    config.keys_.push_back(ruvia::jwt_auth_hmac_key{.secret_ = std::string(32, 't')});
+    config.keys_.push_back(ruvia::jwt_verification_key::hs256(std::string(32, 't')));
     EXPECT_THROW((void)ruvia::jwt_auth_middleware<>(config), std::invalid_argument);
-    config.keys_ = {ruvia::jwt_auth_hmac_key{.secret_ = "short"}};
+    config.keys_ = {ruvia::jwt_verification_key::hs256("short")};
     EXPECT_THROW((void)ruvia::jwt_auth_middleware<>(config), std::invalid_argument);
-    config.keys_ = {ruvia::jwt_auth_public_key{.public_key_pem_ = "invalid PEM"}};
+    config.keys_ = {ruvia::jwt_verification_key::rs256("invalid PEM")};
     EXPECT_THROW((void)ruvia::jwt_auth_middleware<>(config), std::invalid_argument);
 }
 

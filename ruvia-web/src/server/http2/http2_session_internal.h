@@ -17,7 +17,6 @@
 #include "routing/route_table.h"
 #include "ruvia/detail/indexed_stream_table.h"
 #include "ruvia/http2_connection.h"
-#include "ruvia/inbound_buffer.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
@@ -28,6 +27,7 @@
 #include "server/multiplexed/multiplexed_response_output.h"
 #include "server/multiplexed/multiplexed_session_dispatch.h"
 #include "server/multiplexed/multiplexed_stream_state.h"
+#include "transport/inbound_buffer.h"
 
 // Internal declarations shared by the HTTP/2 server session translation units:
 //   - http2_stream_io.cpp: DATA reservations, send-window waits, socket

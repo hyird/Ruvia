@@ -17,7 +17,6 @@
 #include "client/pool/http_client_connection.h"
 #include "client/response/http_client_response_state.h"
 #include "context/inline_storage.h"
-#include "ruvia/client_tcp_transport.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_frame.h"
 #include "ruvia/http_header.h"
@@ -29,6 +28,7 @@
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
+#include "transport/tcp/client_tcp_transport.h"
 
 #ifdef RUVIA_ENABLE_HTTP2
 namespace ruvia::detail {
