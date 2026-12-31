@@ -613,6 +613,7 @@ enum class http_stream_close_source : std::uint8_t {
     peer_goaway,
 };
 
+#if defined(RUVIA_ENABLE_HTTP2) || defined(RUVIA_ENABLE_HTTP3)
 // A stream terminated abnormally (reset / stop-sending / peer GOAWAY exclusion).
 // Both HTTP/2 and HTTP/3 publish this event ONLY for abnormally terminated
 // streams—never for a clean FIN/END_STREAM completion—and always supply both
@@ -653,6 +654,7 @@ private:
     error_type error_;
     http_stream_close_source source_;
 };
+#endif
 
 // Client only: a request stream this endpoint opened that the server did not
 // process, so the request may be retried (RFC 9113 §8.7, RFC 9114 §4.1.1 and
@@ -683,6 +685,7 @@ struct http_origin_advertisement;
 
 namespace detail {
 
+#if defined(RUVIA_ENABLE_HTTP2) || defined(RUVIA_ENABLE_HTTP3)
 // Shared accessors for stream events common to http2_event and http3_event.
 template <typename derived_type, typename error_type>
 class http_stream_event_accessors {
@@ -767,6 +770,7 @@ private:
         return static_cast<const derived_type&>(*this);
     }
 };
+#endif
 
 }  // namespace detail
 
