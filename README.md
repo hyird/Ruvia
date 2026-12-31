@@ -6,8 +6,7 @@ Ruvia 是基于 C++20 协程的 HTTP/Web 框架。可以用 `ruvia::app()` 托�
 | --- | --- | --- |
 | `ruvia-core` | `ruvia::core` | 协程任务与任务组、事件循环、跨 Worker 通道、取消与超时、槽位池与阻塞卸载池；依赖 standalone Asio、`Threads::Threads` 与 mimalloc。 |
 | `ruvia-http` | `ruvia::http` | 独立 sans-I/O 的 HTTP/1.0、HTTP/1.1、可选 HTTP/2 与 HTTP/3、首部块（`http_header_block`）、Cookie/Multipart、内容压缩、Capsule 及 WebSocket 帧协议层；公开依赖 `tl::expected`（`tl-expected`），HTTP/2 会话与 HPACK 内部封装 nghttp2，HTTP/3 的 QPACK/QUIC 内部封装 nghttp3 与 ngtcp2。 |
-| `ruvia-web` | `ruvia::web` | 服务端、出站客户端、路由、中间件、声明式类型化 Model/JSON/Form/Schema 与校验、Session 抽象、TLS 与 JWT；零 DB/Redis 依赖与宏，依赖 `ruvia::core`、`ruvia::http` 与 OpenSSL 3.0+，HTTP/3 通过 ngtcp2 的 OpenSSL 适配层接入 QUIC TLS。 |
-| `ruvia-db` | `ruvia::db` | 可选数据访问层：PostgreSQL / MariaDB 连接池、事务、迁移、跨方言 SQL/DDL 与 PostgreSQL 专有方言、关系型 ORM、查询缓存、Redis / RediSearch ORM 与 Redis Session；依赖 `ruvia::web` 及按需启用的 PostgreSQL / MariaDB / hiredis 驱动。 |
+| `ruvia-web` | `ruvia::web` | 服务端、出站客户端、路由与控制器装配、中间件、统一声明式 `RUVIA_MODEL`/JSON/Form/Schema 与校验、Session/JWT、OpenSSL 3.0+ TLS/QUIC，以及按需编译期启用的 PostgreSQL/MariaDB SQL/ORM、查询缓存与 Redis/RediSearch ORM；依赖 `ruvia::core`、`ruvia::http` 与 OpenSSL 3.0+，未启用数据开关时零 DB/Redis 依赖与宏。 |
 
 ## 构建与接入
 
@@ -20,7 +19,7 @@ find_package(ruvia 2.0.0 EXACT CONFIG REQUIRED COMPONENTS web)
 target_link_libraries(my_service PRIVATE ruvia::web)
 ```
 
-使用 SQL 或 Redis 时，在构建 Ruvia 时启用相应驱动，下游请求 `db` 组件并链接 `ruvia::db`。详见[构建选项、安装与 CMake 接入](doc/README.md#2-构建安装与-cmake-接入)。
+使用 SQL 或 Redis 时，在构建 Ruvia 时启用相应驱动（`-DRUVIA_ENABLE_POSTGRESQL=ON` / `-DRUVIA_ENABLE_MARIADB=ON` / `-DRUVIA_ENABLE_REDIS=ON`），下游仍统一请求 `web` 组件并链接 `ruvia::web`。详见[构建选项、安装与 CMake 接入](doc/README.md#2-构建安装与-cmake-接入)。
 
 ## 快速开始
 
@@ -48,24 +47,23 @@ ctest --test-dir build -C Release --output-on-failure
 
 ```cpp
 #include "ruvia/app.h"
-#include "ruvia/controller.h"
+#include "ruvia/routes.h"
 
 class http_server_controller final {
 public:
-    RUVIA_CONTROLLER_GROUP("/api")
-
-    RUVIA_ROUTES_BEGIN(http_server_controller)
-    RUVIA_GET("/hello", hello);
-    RUVIA_ROUTES_END
-
-private:
-    ruvia::task<ruvia::http_response> hello(ruvia::buffered_context& c) {
-        co_return c.text(ruvia::static_text("hello from ruvia\n"));
+    ruvia::task<ruvia::http_response> hello(ruvia::buffered_context&) {
+        co_return ruvia::response::text(ruvia::static_text("hello from ruvia\n"));
     }
 };
 
+void app_routes(ruvia::routes& r) {
+    auto api = r.group("/api");
+    api.get("/hello", &http_server_controller::hello);
+}
+
 int main() {
     ruvia::app()
+        .routes(app_routes)
         .append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = 8080}})
         .run();
 }
@@ -84,7 +82,7 @@ int main() {
 - 独立入站与原始出站 TCP/TLS：见 [`http_server` 手册](doc/ruvia-web.md#api-http-server-h) 与 [`tcp_client` 手册](doc/ruvia-web.md#api-tcp-client-h)。
 - 数据库、ORM 与 Redis（需启用对应 CMake 选项）：见 [sql_core.cpp](examples/sql_core.cpp)（SQL/DDL 构建、直连查询与 `--loops` 独立 `worker_pool` 后端）、[sql_orm.cpp](examples/sql_orm.cpp)、[redis_core.cpp](examples/redis_core.cpp)（含 Streams、Pub/Sub 与 Redis Session）与 [redis_orm.cpp](examples/redis_orm.cpp)。
 - 浏览 [examples](examples) 查看全部示例源码，构建 target 列表见 [examples/CMakeLists.txt](examples/CMakeLists.txt)。
-- 跨库公开契约总纲见 [公开 API 契约规范](doc/api-contract.md)；完整公开 API 按 target 查阅：[ruvia-core](doc/ruvia-core.md)、[ruvia-http](doc/ruvia-http.md)、[ruvia-web](doc/ruvia-web.md)、[ruvia-db](doc/ruvia-db.md)；构建接入与示例索引见 [doc/README.md](doc/README.md)。
+- 跨库公开契约总纲见 [公开 API 契约规范](doc/api-contract.md)；完整公开 API 按 target 查阅：[ruvia-core](doc/ruvia-core.md)、[ruvia-http](doc/ruvia-http.md)、[ruvia-web](doc/ruvia-web.md)；构建接入与示例索引见 [doc/README.md](doc/README.md)。
 
 ## 许可证
 

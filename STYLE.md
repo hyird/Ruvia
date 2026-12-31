@@ -93,7 +93,7 @@ Use lowercase `underscore_style` consistently (NL.8 / NL.10):
 - Constants and scoped enumerators: `max_header_size`, `accepted`, `need_input`.
   Do not add a `k` prefix or use `ALL_CAPS`.
 - Data members: trailing underscore (`worker_`, `request_count_`).
-- Macros: `ALL_CAPS` (`RUVIA_MODEL`, `RUVIA_ROUTES_BEGIN`). Do not encode type
+- Macros: `ALL_CAPS` (`RUVIA_MODEL`, `RUVIA_ENUM`). Do not encode type
   information in names.
 - Standard-library customization points, third-party APIs, and protocol tokens
   retain their required spelling; these are not project-owned identifiers.

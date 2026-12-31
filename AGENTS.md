@@ -12,15 +12,15 @@
   - 至少两处真实复用才抽象，优先值语义与具体类型。
   - 禁无不变量透传壳、预设扩展点、伪异步/伪事务及为假设扩展抽虚接口。
   - 同类能力共用唯一主链，禁平行分叉与兼容开关。
-- **四库严格单向分层**（公开符号扁平置于 `namespace ruvia`，底层原语全量公开可组合，禁上层语义渗入下层）
+- **三库严格单向分层**（公开符号扁平置于 `namespace ruvia`，底层原语全量公开可组合，禁上层语义渗入下层）
   - `ruvia::http`：纯 Sans-I/O 协议与值计划；公开仅依赖 `tl::expected`，零 `core`/Asio/时钟/OpenSSL/mimalloc。
   - `ruvia::core`：协程、事件循环、通道、租约、`blocking_pool` 与 `mimalloc`；零协议/Web 语义。
-  - `ruvia::web`：路由、驱动、Model/JSON/Schema、Session/JWT、客户端与 OpenSSL 3.0+ TLS/QUIC；驱动 `http` 复用 `core`，零 DB/Redis 依赖与宏。
-  - `ruvia::db`：可选 SQL/ORM/Redis；仅经 `host.install(...)` 挂载至 `web`。
-- **宿主与声明式注册**
+  - `ruvia::web`：路由、驱动、统一 `RUVIA_MODEL`/JSON/Form/Schema、Session/JWT、客户端、OpenSSL 3.0+ TLS/QUIC，以及按编译期开关同源裁剪的可选 SQL/ORM/Redis 数据能力（`RUVIA_ENABLE_MARIADB`/`RUVIA_ENABLE_POSTGRESQL`/`RUVIA_ENABLE_REDIS`，推导 `RUVIA_ENABLE_DATABASE`）；驱动 `http` 复用 `core`，数据能力经 `host.install(...)` 挂载；未启用数据开关时零 DB/Redis 依赖与宏。
+- **宿主、路由装配与声明式模型**
   - `application`（`ruvia::app()`）为唯一进程单例，除此外禁非 `const` 全局或跨 TU 可变静态状态。
-  - 独立宿主（`http_server`/`http_server_group`/`test_app`）经 CRTP 共用配置。
-  - `final` 控制器与模型/实体经声明宏注册，禁废宏或改手工挂载。
+  - 独立宿主（`http_server`/`http_server_group`/`test_app`）与 `application` 经 CRTP 共用配置。
+  - **路由与控制器彻底分离**：路由经 `ruvia::routes` / `route_group` 在 `host.routes(fn)` 中集中声明（全宿主共用唯一主链）；控制器为普通 `final` 可默认构造类（不继承框架基类、不用路由宏、无 `main()` 前静态注册副作用、普通静态库链接即可），框架按 `(host, worker, Controller)` 唯一实例化。
+  - 模型、SQL 实体/投影与 Redis 实体统一经 `RUVIA_MODEL` 声明（叠加 `RUVIA_DB_TABLE`/`RUVIA_REDIS_PREFIX` 及列/关系选项），枚举经 `RUVIA_ENUM` 声明，禁废模型声明宏或平行实体体系。
 - **三阶段前移**
   - 编译期：静态校验与 Schema/SQL 生成。
   - 启动期：原子校验、路由编译、预分配并封存只读（运行态改配置抛 `std::logic_error`）。
@@ -88,7 +88,7 @@ GTEST_FILTER='Ruvia.*' ctest --test-dir build -C Debug -R '^ruvia_core_unit_test
 - **测试准入**
   - 仅经公开 API 断言可观察契约，确定且内存隔离，同契约只在最低层留一处。
   - 禁测内部实现、源码文本、单纯转发、mock 回声、同义反复、偶然默认值、仅断言不抛/长度增长、跨层重复及易变实现细节。
-  - 仅允许：协议单测（`ruvia-http`）、运行时单测（`ruvia-core`）、驱动 E2E（`ruvia-web`，每驱动 1 端到端加特有故障）、真实后端（`ruvia-db`）、公开 API 缺陷回归、已文档化编译期契约断言、专用进程测试。
+  - 仅允许：协议单测（`ruvia-http`）、运行时单测（`ruvia-core`）、驱动 E2E 与真实数据后端（`ruvia-web`）、公开 API 缺陷回归、已文档化编译期契约断言、专用进程测试。
 - **交付**
   - Git 用仓库账户与简短英文提交，每轮验证后仅提交推送本任务改动（禁强推或擅动 Tag/Release）。
   - 推送后不等待 CI（未取结果标“CI 未核对”）。

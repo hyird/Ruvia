@@ -1,6 +1,6 @@
 # Ruvia 公开 API 契约规范
 
-本文件是 Ruvia 四库（`ruvia::core`、`ruvia::http`、`ruvia::web`、`ruvia::db`）跨模块共享的**公开 API 契约单一事实来源**。任何公开接口的设计、实现、调用与审查均须遵守本契约；各头文件的具体签名与类型特有规则维护在对应 Target 手册（[ruvia-core.md](ruvia-core.md)、[ruvia-http.md](ruvia-http.md)、[ruvia-web.md](ruvia-web.md)、[ruvia-db.md](ruvia-db.md)），代码排版、Include 组序、错误返回形状与命名拼写见 [`../STYLE.md`](../STYLE.md)，跨文件不重复维护同一规则。
+本文件是 Ruvia 三库（`ruvia::core`、`ruvia::http`、`ruvia::web`）跨模块共享的**公开 API 契约单一事实来源**。任何公开接口的设计、实现、调用与审查均须遵守本契约；各头文件的具体签名与类型特有规则维护在对应 Target 手册（[ruvia-core.md](ruvia-core.md)、[ruvia-http.md](ruvia-http.md)、[ruvia-web.md](ruvia-web.md)），代码排版、Include 组序、错误返回形状与命名拼写见 [`../STYLE.md`](../STYLE.md)，跨文件不重复维护同一规则。
 
 ---
 
@@ -11,7 +11,7 @@
 | **公开范围** | 各组件 `src/sources.cmake` 功能组中以 `PUBLIC_HEADERS` 声明且安装的顶层头文件（`include/ruvia/*.h`）定义公开入口；`include/ruvia/detail/*.h`、`detail` 声明、`RUVIA_DETAIL_*` 宏与 `src/` 头不属于公开契约。安装头可用 `detail` 实现模板或表达约束；调用方不应显式命名或依赖这些实现符号。 |
 | **命名空间** | 公开 C++ 符号位于 `ruvia`，包括 `ruvia::http_status`、`ruvia::websocket_close_status` 等常量域。 |
 | **独立无 PCH 自包含** | 已安装头须能在独立 C++20 翻译单元中通过所属的 `ruvia::<component>` target 编译，不依赖 PCH 或调用方先包含其他头。Windows 的安装包检查另外在未定义 `NOMINMAX` 时先包含 `<winsock2.h>` 和 `<windows.h>`，检验 `min`/`max` 宏兼容。公开头不向下游引入协议、压缩、TLS 或数据库的第三方 C 头。 |
-| **四库严格单向分层** | `ruvia::http` 纯 Sans-I/O 协议与值计划（公开仅依赖 `tl::expected`，零 `core`/Asio/时钟/OpenSSL/mimalloc）；`ruvia::core` 纯协程/事件循环/同步/阻塞卸载（零协议/Web 语义）；`ruvia::web` 驱动 `http` + `core` + OpenSSL（零 DB/Redis 依赖与宏）；`ruvia::db` 可选 SQL/ORM/Redis，仅经 `host.install(...)` 挂载至 `web`，其中可移植 SQL/ORM 头与 [`"ruvia/db_pg_*.h"`](ruvia-db.md#api-db-pg-h) 执行真编译期方言隔离。 |
+| **三库严格单向分层** | `ruvia::http` 纯 Sans-I/O 协议与值计划（公开仅依赖 `tl::expected`，零 `core`/Asio/时钟/OpenSSL/mimalloc）；`ruvia::core` 纯协程/事件循环/同步/阻塞卸载（零协议/Web 语义）；`ruvia::web` 驱动 `http` + `core` + OpenSSL，并按编译期开关同源包含可选 SQL/ORM/Redis 数据特性（仅经 `host.install(...)` 挂载，未启用开关时零 DB/Redis 依赖与宏；可移植 SQL/ORM 头与 [`"ruvia/db_pg_*.h"`](ruvia-web.md#api-db-pg-h) 执行真编译期方言隔离）。 |
 | **重编译与 ABI 边界** | 提供源码级契约，不承诺跨版本、跨编译器、跨构建类型或跨功能开关（`RUVIA_ENABLE_*`）的二进制 ABI 兼容；升级或更改构建开关后须重新编译全部下游目标。 |
 
 ---
@@ -110,7 +110,7 @@ Ruvia 遵循 **Parse, don't validate（三阶段前移，信任边界单次校�
 
 ### 6.2 超时截止期、协同取消与连接淘汰契约
 
-- **无活动超时与绝对截止期**：无活动超时按实际进展计量；绝对截止期限制整个操作，即使操作仍有进展。由多步组成的调用若承诺共享截止期（如 `db_executor::in_transaction`），其各步使用剩余预算，不为每一步重新计时。保存点失败后的回滚与取消预算见 [DB 手册](ruvia-db.md)。
+- **无活动超时与绝对截止期**：无活动超时按实际进展计量；绝对截止期限制整个操作，即使操作仍有进展。由多步组成的调用若承诺共享截止期（如 `db_executor::in_transaction`），其各步使用剩余预算，不为每一步重新计时。保存点失败后的回滚与取消预算见 [Web/数据手册](ruvia-web.md)。
 - **连接归还要求**：不能将协议状态不确定、仍有未结算 I/O 或已断开的物理连接作为可复用连接归还。区分 I/O 已开始后的失败、尚未读写的取消，以及可在不关闭整个连接的情况下独立退役的多路复用流。
 - **严禁持 DB 事务或槽位等待远程网络 I/O**：`db_transaction` 存活期内严禁等待外部远程 I/O（HTTP、Redis、RPC）或重入同一数据库别名的外层 `db_executor`；仅池执行器提供 `with_cache(...)`，事务、事务选项视图和流水线不提供结果缓存入口；所有远程查询缓存失效（含隐式 DDL 提交与结果未知 `COMMIT`）一律在释放或关闭 DB 池槽位之后执行。
 
@@ -127,8 +127,8 @@ Ruvia 遵循 **Parse, don't validate（三阶段前移，信任边界单次校�
    - 留存配置的链式 setter 遵循各宿主声明的值类别限制；不要在临时宿主上建立借用。
    - 跨全宿主（`application`、`http_server`、`http_server_group`）`.append_listener(cfg)` 统一为**追加暂存监听**，`.set_listeners(argument_list)` 为整表替换，`.clear_listeners()` 为清空；所有宿主配置统一区分追加（`add_*`/`append_*`）、覆盖（`set_*`）与清空/禁用（`clear_*`/`disable_*`）；
    - 可选能力挂载统一走 `host.install(...)` 唯一主链（如 `host.install(use_db(...))`、`host.install(clear_db())`、`host.install(bind_db(alias, client))`）；多 Worker 宿主按值注册中间件实例强制要求 `std::copy_constructible`。
+   - 全宿主（`application`、`http_server`、`http_server_group`、`test_app`、`router`）经 `host.routes(fn)` 装配由 `ruvia::routes` / `route_group` 声明的路由；控制器为普通 `final` 可默认构造类，按 `(host, worker, Controller)` 唯一实例化。
 2. **声明式宏尾随分号与命名卫生**：
-   - 类型级声明宏 `RUVIA_MODEL(...);`、`RUVIA_ENUM(...);`、`RUVIA_DB_ENTITY(...);`、`RUVIA_DB_PROJECTION(...);`、`RUVIA_REDIS_ENTITY(...);` 展开末尾均不自带分号，**调用点统一在末尾书写 `;`**（`-Wpedantic -Wextra-semi` 零警告）。
-   - 类内路由宏 `RUVIA_ROUTES_BEGIN(Controller)` ... `RUVIA_ROUTES_END` 要求外围控制器声明为 `final`，宏向类内注入的内部类型与成员函数统一使用 `ruvia_` 前缀。
+   - 类型级声明宏 `RUVIA_MODEL(...);` 与 `RUVIA_ENUM(...);` 展开末尾均不自带分号，**调用点统一在末尾书写 `;`**（`-Wpedantic -Wextra-semi` 零警告）。SQL 实体（`RUVIA_DB_TABLE`）、SQL 投影与 Redis 实体（`RUVIA_REDIS_PREFIX`）均统一声明于 `RUVIA_MODEL`。
 3. **Target 手册逐头契约完备性要求**：
-   - 四份 Target 手册按头维护。以安装头的声明为准；手册补足声明不能表达的前置条件、校验时机、借用期限、移后可用操作、Worker 亲和、并发车道、回调和错误分支。不要从本文件的通用形状推导某个接口的精确签名、复杂度或异常保证。
+   - 三份 Target 手册按头维护。以安装头的声明为准；手册补足声明不能表达的前置条件、校验时机、借用期限、移后可用操作、Worker 亲和、并发车道、回调和错误分支。不要从本文件的通用形状推导某个接口的精确签名、复杂度或异常保证。

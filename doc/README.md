@@ -1,6 +1,6 @@
 # Ruvia 文档索引
 
-每个 CMake target 对应一份公开 API 手册，跨四库共享的公开契约规范统一定义于 [api-contract.md](api-contract.md)。无论通过安装包还是 `add_subdirectory` 接入，下游都只应使用目标公开的头文件和非 `detail` 符号。
+每个 CMake target 对应一份公开 API 手册，跨三库共享的公开契约规范统一定义于 [api-contract.md](api-contract.md)。无论通过安装包还是 `add_subdirectory` 接入，下游都只应使用目标公开的头文件和非 `detail` 符号。
 
 ## 1. API 契约规范与 Target 手册
 
@@ -11,17 +11,16 @@
 | `ruvia::core` | [ruvia-core.md](ruvia-core.md) | [`ruvia-core/include/ruvia/`](../ruvia-core/include/ruvia) |
 | `ruvia::http` | [ruvia-http.md](ruvia-http.md) | [`ruvia-http/include/ruvia/`](../ruvia-http/include/ruvia) |
 | `ruvia::web` | [ruvia-web.md](ruvia-web.md) | [`ruvia-web/include/ruvia/`](../ruvia-web/include/ruvia) |
-| `ruvia::db` | [ruvia-db.md](ruvia-db.md) | [`ruvia-db/include/ruvia/`](../ruvia-db/include/ruvia) |
 
 ### 按任务查阅
 
 | 任务 | 入口 |
 | --- | --- |
 | 并发执行、等待首个结果或切换 Worker | [任务组合](ruvia-core.md#api-task-combinators-h) · [有界通道与一次性交付](ruvia-core.md#api-worker-channel-h) · [进程信号](ruvia-core.md#api-process-signal-h) |
-| 接入 HTTP 服务、后台任务与日志 | [应用](ruvia-web.md#api-app-h) · [监听配置](ruvia-web.md#api-listen-config-h) · [路由签名](ruvia-web.md#api-route-handler-h) · [结构化日志](ruvia-web.md#api-log-h) |
+| 接入 HTTP 服务、路由装配、后台任务与日志 | [应用](ruvia-web.md#api-app-h) · [监听配置](ruvia-web.md#api-listen-config-h) · [路由声明与装配](ruvia-web.md#api-routes-h) · [结构化日志](ruvia-web.md#api-log-h) |
 | 编码或传输大正文 | [增量 Base64](ruvia-http.md#api-binary-text-encoding-h) · [分段正文](ruvia-http.md#api-response-body-sequence) · [等待发送](ruvia-web.md#api-response-send-h) · [流式响应与 SSE](ruvia-web.md#api-streaming-h) |
-| 解析和修改 JSON、校验身份 | [模型与字段](ruvia-web.md#api-model-schema-h) · [可变 JSON 与合并补丁](ruvia-web.md#api-json-builder-h) · [JWT 声明与鉴权](ruvia-web.md#api-jwt-model-h) |
-| 访问数据、复用连接或订阅通知 | [SQL 执行与独占会话](ruvia-db.md#api-db-executor-h) · [PostgreSQL](ruvia-db.md#api-db-pg-h) · [关系型 ORM](ruvia-db.md#api-db-repository-h) · [Redis](ruvia-db.md#api-redis-executor-h) |
+| 解析和修改 JSON、统一模型与鉴权 | [统一模型与实体](ruvia-web.md#api-model-schema-h) · [可变 JSON 与合并补丁](ruvia-web.md#api-json-builder-h) · [JWT 声明与鉴权](ruvia-web.md#api-jwt-model-h) |
+| 访问数据、复用连接或订阅通知 | [SQL 执行与独占会话](ruvia-web.md#api-db-executor-h) · [PostgreSQL](ruvia-web.md#api-db-pg-h) · [关系型 ORM](ruvia-web.md#api-db-repository-h) · [Redis](ruvia-web.md#api-redis-executor-h) |
 
 ---
 
@@ -36,19 +35,19 @@
 | `RUVIA_BUILD_CORE` | `ON` | `ASIO_STANDALONE`、`ASIO_NO_DEPRECATED`、`ASIO_DISABLE_SMALL_BLOCK_RECYCLING`、`ASIO_DISABLE_AWAITABLE_FRAME_RECYCLING`（`ruvia::core`） | 构建 `ruvia::core` |
 | `RUVIA_CORE_USE_SYSTEM_ALLOCATOR` | `OFF` | — | 用系统分配器替代 Core 默认的 mimalloc；可由最终链接目标覆盖，见下文 |
 | `RUVIA_BUILD_HTTP` | `ON` | — | 构建 `ruvia::http` |
-| `RUVIA_BUILD_WEB` | `ON` | — | 构建 `ruvia::web`（需开启 `CORE` 与 `HTTP`；零 DB/Redis 依赖与宏） |
+| `RUVIA_BUILD_WEB` | `ON` | — | 构建 `ruvia::web`（需开启 `CORE` 与 `HTTP`；未启用数据开关时零 DB/Redis 依赖与宏） |
 | `RUVIA_BUILD_EXAMPLES` | `OFF` | — | 构建 `examples/` 下的示例程序（需开启 `WEB`） |
 | `RUVIA_BUILD_TESTS` | `OFF` | — | 构建 `tests/` 测试套件 |
 | `RUVIA_USE_SPLIT_DWARF` | `ON`（仅 Linux Debug） | — | Linux Debug 构建下启用 `-gsplit-dwarf` 以加快编译链接速度 |
 | `RUVIA_ENABLE_HTTP2` | `ON` | `RUVIA_ENABLE_HTTP2`（`ruvia::http`，经链接传递给 `ruvia::web`） | 启用 nghttp2 会话与 HTTP/2 公开 API；与 `RUVIA_ENABLE_HTTP3` 相互独立 |
 | `RUVIA_ENABLE_HTTP3` | `ON` | `RUVIA_ENABLE_HTTP3`（`ruvia::http`，经链接传递给 `ruvia::web`） | 启用 nghttp3/ngtcp2 协议层与 Web QUIC TLS 接入；与 `RUVIA_ENABLE_HTTP2` 相互独立 |
-| `RUVIA_ENABLE_MARIADB` | `OFF` | `RUVIA_ENABLE_MARIADB`、`RUVIA_ENABLE_DATABASE`（`ruvia::db`） | MariaDB 驱动与可移植 SQL/ORM |
-| `RUVIA_ENABLE_POSTGRESQL` | `OFF` | `RUVIA_ENABLE_POSTGRESQL`、`RUVIA_ENABLE_DATABASE`（`ruvia::db`） | PostgreSQL 驱动、可移植 SQL/ORM 与 PostgreSQL 专有方言 |
-| `RUVIA_ENABLE_REDIS` | `OFF` | `RUVIA_ENABLE_REDIS`（`ruvia::db`） | Redis 驱动、RediSearch ORM 与 Redis Session；同时启用 SQL 时可用 Redis 查询缓存 |
+| `RUVIA_ENABLE_MARIADB` | `OFF` | `RUVIA_ENABLE_MARIADB`、`RUVIA_ENABLE_DATABASE`（`ruvia::web`） | MariaDB 驱动与可移植 SQL/ORM |
+| `RUVIA_ENABLE_POSTGRESQL` | `OFF` | `RUVIA_ENABLE_POSTGRESQL`、`RUVIA_ENABLE_DATABASE`（`ruvia::web`） | PostgreSQL 驱动、可移植 SQL/ORM 与 PostgreSQL 专有方言 |
+| `RUVIA_ENABLE_REDIS` | `OFF` | `RUVIA_ENABLE_REDIS`（`ruvia::web`） | Redis 驱动、RediSearch ORM 与 Redis Session；同时启用 SQL 时可用 Redis 查询缓存 |
 
-启用任一 SQL 或 Redis 驱动即构建并安装 [`ruvia::db`](ruvia-db.md#db-header-index)，要求 `RUVIA_BUILD_WEB=ON`。未启用驱动时不构建该组件。`RUVIA_ENABLE_DATABASE` 由 SQL 驱动推导，不是独立开关。
+SQL 与 Redis 驱动作为 [`ruvia::web`](ruvia-web.md) 的编译期可选特性启用（要求 `RUVIA_BUILD_WEB=ON`）。`RUVIA_ENABLE_DATABASE` 由 SQL 驱动推导，不是独立开关。
 
-表中“公开编译宏”均为 `PUBLIC` 编译定义，下游链接对应 target 即继承，不得取消或改写。未启用的功能宏不定义，并非定义为 `0`。此外每个组件 target（`ruvia::core`、`ruvia::http`、`ruvia::web`、`ruvia::db`）无条件传播：
+表中“公开编译宏”均为 `PUBLIC` 编译定义，下游链接对应 target 即继承，不得取消或改写。未启用的功能宏不定义，并非定义为 `0`。此外每个组件 target（`ruvia::core`、`ruvia::http`、`ruvia::web`）无条件传播：
 
 | 条件 | PUBLIC 编译定义 / 选项 | 说明 |
 | --- | --- | --- |
@@ -78,7 +77,7 @@ cmake --build build --config Release --parallel
 cmake --install build --config Release --prefix /path/to/install
 ```
 
-在下游项目的 `CMakeLists.txt` 中按需引入（纯 Web 服务无需 DB/Redis 依赖；需要 SQL/Redis 时额外请求 `db` 组件并链接 `ruvia::db`）：
+在下游项目的 `CMakeLists.txt` 中按需引入（无论是否启用 SQL/Redis，统一请求 `web` 组件并链接 `ruvia::web`）：
 
 ```cmake
 cmake_minimum_required(VERSION 3.28)
@@ -91,18 +90,16 @@ project(my_service LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# 纯 Web 服务（零 DB / Redis 依赖）：
 find_package(ruvia 2.0 CONFIG REQUIRED COMPONENTS web)
 
-add_executable(my_web_service src/main.cpp)
-target_link_libraries(my_web_service PRIVATE ruvia::web)
+add_library(business STATIC src/user_controller.cpp)
+target_link_libraries(business PUBLIC ruvia::web)
 
-# 启用数据库 / ORM / Redis 时额外请求 db 组件并链接 ruvia::db：
-# find_package(ruvia 2.0 CONFIG REQUIRED COMPONENTS db)
-# target_link_libraries(my_data_service PRIVATE ruvia::db)
+add_executable(my_web_service src/main.cpp)
+target_link_libraries(my_web_service PRIVATE business)
 ```
 
-`find_package` 只需指定所用组件，例如 `COMPONENTS core` 或 `COMPONENTS http`；`web` 自动引入 `core` 与 `http`，`db` 自动引入 `web`。使用 `cmake --install ... --component` 分组件安装时，须同时安装 `Development` 和这些传递依赖组件。
+`find_package` 只需指定所用组件，例如 `COMPONENTS core`、`COMPONENTS http` 或 `COMPONENTS web`；`web` 自动引入 `core` 与 `http`。路由通过普通 C++ 成员函数指针显式装配，业务静态库直接 `target_link_libraries` 即可，无需 `WHOLE_ARCHIVE` 或特殊链接宏。使用 `cmake --install ... --component` 分组件安装时，须同时安装 `Development` 和这些传递依赖组件。
 
 消费方提供与 Ruvia 匹配的依赖清单和工具链：非 Windows 为 mimalloc 启用普通 `override` 特性；Windows 使用普通 mimalloc 依赖与上述静态 CRT，不需要 overlay、对象导出或 EXE 后处理，也不覆盖宿主的标准分配接口。独立 HTTP 组件不依赖 mimalloc。`add_subdirectory` 宿主自行提供依赖清单和工具链。
 
@@ -116,20 +113,6 @@ set_property(TARGET my_web_service PROPERTY RUVIA_CORE_USE_SYSTEM_ALLOCATOR ON)
 
 - **重编译**：不同版本、编译器或功能开关的库、对象文件与头文件不能混用，不承诺跨版本或跨开关 ABI；版本升级或更改开关后须重新编译并链接下游。
 - **CMake 版本**：`find_package(ruvia 2.0 CONFIG REQUIRED COMPONENTS web)` 接受主版本为 `2` 且不低于请求版本的安装包。精确指定版本使用 `find_package(ruvia 2.0.0 EXACT CONFIG REQUIRED COMPONENTS web)`。
-
-<a id="ruvia-link-controllers"></a>
-#### 静态库中的控制器链接（`ruvia_link_controllers`）
-
-控制器通过 `RUVIA_ROUTES_BEGIN(Controller)` 宏在 `main()` 之前注册路由。若可执行文件未直接引用控制器符号，普通链接可能丢弃静态库中的控制器目标文件。通过 `find_package(ruvia REQUIRED COMPONENTS web)` 或启用 Web 的 `add_subdirectory` 接入后，均可用 `ruvia_link_controllers` 链接静态库或对象库，并保留其链接依赖。其他库已间接链接同一控制器静态库时，用法不变：
-
-```cmake
-add_library(user_controllers STATIC src/user_controller.cpp)
-target_link_libraries(user_controllers PUBLIC ruvia::web)
-
-add_executable(my_service src/main.cpp)
-target_link_libraries(my_service PRIVATE ruvia::web)
-ruvia_link_controllers(my_service user_controllers)
-```
 
 ---
 
@@ -147,16 +130,16 @@ ruvia_link_controllers(my_service user_controllers)
 
 | 示例文件 | CMake Target | 所需开关 | 核心演示内容 |
 | --- | --- | --- | --- |
-| [http_server.cpp](../examples/http_server.cpp) | `ruvia_example_http_server` | 默认 | 控制器与嵌套路由组、中间件职责链与短路拦截、请求体限制 `body_limit<N>` / `c.state()` / `c.dispatch()` / `csrf_middleware`、多方法路由 `RUVIA_ALL` / `RUVIA_ON`、`negotiate` 内容协商、签名 Cookie、流式请求体/Multipart/分块响应/SSE、以及 `103 Early Hints` / RFC 9218 优先级 / HTTP/2 Server Push / `ORIGIN` & `ALTSVC` 通告 |
+| [http_server.cpp](../examples/http_server.cpp) | `ruvia_example_http_server` | 默认 | `ruvia::routes` 路由声明与嵌套路由组、普通 `final` 控制器、中间件职责链与短路拦截、`body_limit<N>` / `c.state()` / `c.dispatch()` / `csrf_middleware`、多方法路由 `r.all()` / `r.match()`、`negotiate` 内容协商、签名 Cookie、流式请求体/Multipart/分块响应/SSE、以及 `103 Early Hints` / RFC 9218 优先级 / HTTP/2 Server Push / `ORIGIN` & `ALTSVC` 通告 |
 | [runtime_ops.cpp](../examples/runtime_ops.cpp) | `ruvia_example_runtime_ops` | 默认 | `.env` 加载、全局与前缀中间件、连接与缓冲预算限制、协商压缩、CORS、TLS / mTLS / SNI / 自动跳转 HTTPS、`security_headers_middleware`、全局与路由级 `rate_limit`、健康与就绪探针、`trusted_proxies`、`stats()`、生命周期与日志钩子 |
 | [models.cpp](../examples/models.cpp) | `ruvia_example_models` | 默认 | 默认运行离线 `parse_json` / `to_json` / `parse_form`、`model_string` / `model_bytes` / `model_array` / `model_boxed_array`、`json_value` / `json_object` 演示；`--serve` 启动 `RUVIA_MODEL` 声明校验、`json_body` / `form_body` / `query_model` / `path_model` / `header_model` / `cookie_model` 路由绑定与 `read_json_if` / `read_form_if` 服务 |
 | [http_client.cpp](../examples/http_client.cpp) | `ruvia_example_http_client` | 默认 | 默认启动控制器内 `c.http_client()` 网关，演示 `pipe_to` 响应转发及 `proxy_to` 双向流式代理；传入 `1` 或 `2` 在独立 `worker_pool` 上演练 HTTP/1.1 或 HTTP/2 流式上传、Trailer、`100-continue`、Server Push、`ORIGIN` / `ALTSVC` 通告、手动重定向与 `result_budget_` |
-| [realtime_tunnels.cpp](../examples/realtime_tunnels.cpp) | `ruvia_example_realtime_tunnels` | 默认 | 默认启动 WebSocket 服务端路由（`RUVIA_GET_WS`、子协议协商、心跳与回显）、HTTP/1.1 & HTTP/2 `CONNECT` 字节流隧道与 RFC 9298 `CONNECT-UDP` 数据报隧道；`--client [1\|2]` 在独立 `worker_pool` 上运行出站 WebSocket 客户端 |
+| [realtime_tunnels.cpp](../examples/realtime_tunnels.cpp) | `ruvia_example_realtime_tunnels` | 默认 | 默认启动 WebSocket 服务端路由（`r.websocket(...)`、子协议协商、心跳与回显）、HTTP/1.1 & HTTP/2 `CONNECT` 字节流隧道与 RFC 9298 `CONNECT-UDP` 数据报隧道；`--client [1\|2]` 在独立 `worker_pool` 上运行出站 WebSocket 客户端 |
 | [auth_jwt.cpp](../examples/auth_jwt.cpp) | `ruvia_example_auth_jwt` | 默认 | HMAC-SHA256 JWT 签发 `sign_jwt`、Bearer 提取 `extract_bearer_token`、值语义校验 `verify_jwt` 与鉴权中间件 |
 | [files_static.cpp](../examples/files_static.cpp) | `ruvia_example_files_static` | 默认 | 等待文件写出 `c.send_file()`、观察发送耗时 `c.send_progress()`、不可变静态快照 `static_root_snapshot` 与 `c.static_file()`、定时刷新 `static_root_publisher`、Range、ETag 与预压缩 |
 | [testing.cpp](../examples/testing.cpp) | `ruvia_example_testing` | 默认 | 使用 `test_app`、`test_request`、`dispatch_response` 在内存内无 Socket 测试完整路由与中间件管线 |
 | [workers_blocking.cpp](../examples/workers_blocking.cpp) | `ruvia_example_workers_blocking` | 默认 | Worker 局部状态 `use_worker_state<T>()`、跨 Worker 任务投递 `worker.post(...)` 与 `c.run_blocking(...)` 阻塞池卸载 |
 | [sql_core.cpp](../examples/sql_core.cpp) | `ruvia_example_sql_core` | `MARIADB` 或 `POSTGRESQL` | 默认离线生成跨方言 `db_query` / `db_schema` 与 PostgreSQL 专有 `pg_query` / `pg_schema` / `pg_procedure` / `pg_timescale` SQL；`--serve` 启动连接池、启动迁移 `db_migrator::run`、参数化查询、流式游标 `query_stream` 与显式事务服务；`--loops` 在自管 `worker_pool` 上运行独立 `db_client` / `redis_client` |
-| [sql_orm.cpp](../examples/sql_orm.cpp) | `ruvia_example_sql_orm` | `RUVIA_ENABLE_POSTGRESQL` | PostgreSQL 强类型 ORM：实体与投影宏、Upsert / FindAndCount / Update / Increment、`query_builder`、窗口函数、`RETURNING`、`STORED` 生成列、事务隔离级别与只读事务、1:N / 1:1 / M:N 关系预加载与 `left_join_and_select`、以及可选 Redis 查询缓存 |
+| [sql_orm.cpp](../examples/sql_orm.cpp) | `ruvia_example_sql_orm` | `RUVIA_ENABLE_POSTGRESQL` | PostgreSQL 强类型 ORM：统一 `RUVIA_MODEL` 实体与投影、Upsert / FindAndCount / Update / Increment、`query_builder`、窗口函数、`RETURNING`、`STORED` 生成列、事务隔离级别与只读事务、1:N / 1:1 / M:N 关系预加载与 `left_join_and_select`、以及可选 Redis 查询缓存 |
 | [redis_core.cpp](../examples/redis_core.cpp) | `ruvia_example_redis_core` | `RUVIA_ENABLE_REDIS` | Redis 默认与命名别名池、String/Hash/List/Set/ZSet、SCAN 游标、`pipeline()`、`multi()`、Lua 脚本、`blpop`、Streams 消费者组与 `xread_group`、Pub/Sub `subscription()` SSE 推送，以及 `redis_session_middleware` + `csrf_middleware` 服务端会话 |
-| [redis_orm.cpp](../examples/redis_orm.cpp) | `ruvia_example_redis_orm` | `RUVIA_ENABLE_REDIS` | `RUVIA_REDIS_ENTITY` 声明、RediSearch 索引创建、带 TTL 写入与条件/排序分页检索 |
+| [redis_orm.cpp](../examples/redis_orm.cpp) | `ruvia_example_redis_orm` | `RUVIA_ENABLE_REDIS` | `RUVIA_MODEL` + `RUVIA_REDIS_PREFIX` 声明、RediSearch 索引创建、带 TTL 写入与条件/排序分页检索 |
