@@ -68,13 +68,15 @@ private:
     [[nodiscard]] compiled_route_plan::target_binding bind_target(const staged_route& route, bool multi_worker);
     [[nodiscard]] static bool validate_target(const staged_route& route);
     [[nodiscard]] static bool is_dynamic_path(std::string_view path) noexcept;
-    void append_route_middlewares(route_entry& route, std::span<const owned_middleware_descriptor> globals, std::span<const controller_middleware_descriptor> modifiers);
+    void append_run(middleware_chain& chain, middleware_run run);
+    void append_route_middlewares(route_entry& route, std::span<const staged_route_modifier> modifiers);
     void build_dynamic_routes();
     void append_dynamic_param_name(route_entry& route, std::string_view name);
     void insert_dynamic(compiled_route_plan::dynamic_node_type& root, route_entry& route);
     void build_url_patterns();
 
     compiled_route_plan& plan_;
+    std::vector<middleware_run> host_runs_;
     std::unordered_map<const void*, std::size_t> controller_slots_;
 };
 
@@ -148,12 +150,18 @@ void route_plan_compiler::compile(const route_collection& routes, const app_conf
     plan.routes_.reserve(route_count);
     plan.targets_.reserve(route_count);
     plan.middleware_instances_.reserve(globals.size() + modifier_count);
-    const auto frame_capacity = (route_count + 1) * globals.size() + modifier_count;
-    plan.middleware_frame_instances_.reserve(frame_capacity);
-    plan.middleware_scopes_.reserve(frame_capacity);
     for (const auto& registration : globals) {
-        plan.has_route_rate_limit_ = plan.has_route_rate_limit_ || registration.descriptor_.uses_route_rate_limit();
-        plan.middleware_instances_.push_back(&registration.descriptor_);
+        const auto first = plan.middleware_instances_.size();
+        plan.has_route_rate_limit_ = plan.has_route_rate_limit_ || registration.definition_.uses_route_rate_limit();
+        plan.middleware_instances_.push_back(&registration.definition_);
+        if (host_runs_.empty() || host_runs_.back().prefix_ != registration.prefix_) {
+            host_runs_.push_back({first, 1, registration.prefix_});
+        } else {
+            ++host_runs_.back().count_;
+        }
+        if (registration.definition_.runs_on_unmatched_requests()) {
+            append_run(plan.unmatched_, {first, 1, registration.prefix_});
+        }
     }
 
     for (const auto& declaration : routes.routes()) {
@@ -169,20 +177,10 @@ void route_plan_compiler::compile(const route_collection& routes, const app_conf
                 .dynamic_ = dynamic,
             });
             plan.targets_.push_back(binding);
-            append_route_middlewares(route, globals, declaration.modifiers_);
+            append_route_middlewares(route, declaration.modifiers_);
         }
     }
 
-    plan.unmatched_middleware_offset_ = plan.middleware_frame_instances_.size();
-    for (std::size_t i = 0; i < globals.size(); ++i) {
-        if (globals[i].descriptor_.runs_on_unmatched_requests()) {
-            const std::string_view scope = globals[i].prefix_;
-            plan.unmatched_conditional_middleware_ = plan.unmatched_conditional_middleware_ || !scope.empty();
-            plan.middleware_frame_instances_.push_back(i);
-            plan.middleware_scopes_.push_back(scope);
-        }
-    }
-    plan.unmatched_middleware_count_ = plan.middleware_frame_instances_.size() - plan.unmatched_middleware_offset_;
     plan.static_root_ = std::move(static_root);
     if (configuration.error_handler_) {
         plan.error_handler_ = *configuration.error_handler_;
@@ -347,50 +345,58 @@ enum class middleware_scope_coverage : std::uint8_t {
 
 }  // namespace
 
-void detail::route_plan_compiler::append_route_middlewares(route_entry& route, std::span<const owned_middleware_descriptor> globals, std::span<const controller_middleware_descriptor> modifiers) {
-    auto& plan = plan_;
-    route.middleware_offset_ = plan.middleware_frame_instances_.size();
-    // Only a scope crossing a parameter or wildcard needs a request-time check.
-    for (std::size_t i = 0; i < globals.size(); ++i) {
-        const std::string_view scope = globals[i].prefix_;
-        const auto coverage = route_scope_coverage(route.path(), route.dynamic(), scope);
+void detail::route_plan_compiler::append_run(middleware_chain& chain, middleware_run run) {
+    auto& runs = plan_.middleware_runs_;
+    chain.max_depth_ += run.count_;
+    if (chain.empty()) {
+        chain.offset_ = runs.size();
+    } else {
+        auto& last = runs.back();
+        if (last.first_ + last.count_ == run.first_ && last.prefix_ == run.prefix_) {
+            last.count_ += run.count_;
+            return;
+        }
+    }
+    runs.push_back(run);
+    ++chain.count_;
+}
+
+void detail::route_plan_compiler::append_route_middlewares(route_entry& route, std::span<const staged_route_modifier> modifiers) {
+    for (auto run : host_runs_) {
+        const auto coverage = route_scope_coverage(route.path(), route.dynamic(), run.prefix_);
         if (coverage == middleware_scope_coverage::none) {
             continue;
         }
-        const bool conditional = coverage == middleware_scope_coverage::partial;
-        route.conditional_middleware_ = route.conditional_middleware_ || conditional;
-        plan.middleware_frame_instances_.push_back(i);
-        plan.middleware_scopes_.push_back(conditional ? scope : std::string_view{});
+        if (coverage == middleware_scope_coverage::full) {
+            run.prefix_ = {};
+        }
+        append_run(route.middleware_, run);
     }
 
-    const auto first = plan.middleware_instances_.size();
-    for (const auto& descriptor : modifiers) {
-        if (const auto& rule = descriptor.matcher()) {
+    const auto first = plan_.middleware_instances_.size();
+    for (const auto& modifier : modifiers) {
+        if (const auto* rule = std::get_if<std::shared_ptr<const route_param_predicate>>(&modifier)) {
             if (!route.dynamic()) {
                 throw std::invalid_argument("where requires a dynamic route");
             }
-            route.predicates_.push_back({rule.get()});
+            route.predicates_.push_back({rule->get()});
             continue;
         }
-        const auto limit = descriptor.request_body_limit();
+        std::size_t limit;
+        if (const auto* definition = std::get_if<middleware_definition>(&modifier)) {
+            plan_.has_route_rate_limit_ = plan_.has_route_rate_limit_ || definition->uses_route_rate_limit();
+            plan_.middleware_instances_.push_back(definition);
+            limit = definition->request_body_limit();
+        } else {
+            limit = std::get<std::size_t>(modifier);
+        }
         if (limit != 0 && (route.max_request_body_bytes_ == 0 || limit < route.max_request_body_bytes_)) {
             route.max_request_body_bytes_ = limit;
         }
-        if (!descriptor.invoke()) {
-            continue;
-        }
-        const auto* key = descriptor.validated_model_type_key();
-        if (key && std::ranges::any_of(std::span(plan.middleware_instances_).subspan(first), [key](const auto* registered) noexcept {
-            return registered->validated_model_type_key() == key;
-        })) {
-            throw std::invalid_argument("duplicate validated model type on route");
-        }
-        plan.has_route_rate_limit_ = plan.has_route_rate_limit_ || descriptor.uses_route_rate_limit();
-        plan.middleware_frame_instances_.push_back(plan.middleware_instances_.size());
-        plan.middleware_scopes_.emplace_back();
-        plan.middleware_instances_.push_back(&descriptor);
     }
-    route.middleware_count_ = plan.middleware_frame_instances_.size() - route.middleware_offset_;
+    if (const auto count = plan_.middleware_instances_.size() - first; count != 0) {
+        append_run(route.middleware_, {first, count});
+    }
 }
 
 void detail::route_plan_compiler::build_url_patterns() {

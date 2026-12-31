@@ -107,6 +107,7 @@ ruvia_feature(WEB
         include/ruvia/listen_config.h
         include/ruvia/log.h
         include/ruvia/middleware.h
+        include/ruvia/detail/middleware_registration.h
         include/ruvia/model_binding.h
         include/ruvia/model_containers.h
         include/ruvia/model_form.h

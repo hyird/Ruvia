@@ -283,13 +283,6 @@ struct response_middleware final {
     }
 };
 
-struct invalid_app_body_limit_middleware final {
-    static constexpr std::size_t ruvia_request_body_limit_bytes = 16;
-    ruvia::task<void> invoke(ruvia::context&, ruvia::next& next) {
-        co_await next();
-    }
-};
-
 struct middleware_lifetime_observation final {
     unsigned live_{}, constructed_{}, destroyed_{};
 };
@@ -357,8 +350,6 @@ TEST(Ruvia, route_middleware_type_config_body_limits_and_short_circuit_response)
     static_assert(!ruvia::middleware<ruvia::body_limit<16>> && ruvia::route_policy<ruvia::body_limit<16>>);
     ruvia::test_app app;
     app.routes(configured_by_type_routes);
-    EXPECT_THROW(app.use<invalid_app_body_limit_middleware>(), std::invalid_argument);
-    EXPECT_THROW(app.use_at<invalid_app_body_limit_middleware>({.prefix_ = "/route-config"}), std::invalid_argument);
 
     const auto one = app.dispatch(ruvia::test_request::get("/route-config/one")), two = app.dispatch(ruvia::test_request::get("/route-config/two")), mixed = app.dispatch(ruvia::test_request::post("/route-config/mixed").body("x")), answered = app.dispatch(ruvia::test_request::get("/route-config/answered"));
     EXPECT_TRUE(one.header("X-Config") == "two" && two.header("X-Config-Pair") == "ok" && mixed.status() == ruvia::http_status::ok && mixed.body() == "mixed" && mixed.header("X-Plain") == "on" && mixed.header("X-Config") == "two" && answered.status() == ruvia::http_status::accepted && answered.body() == "returned by middleware");

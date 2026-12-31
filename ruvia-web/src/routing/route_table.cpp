@@ -161,7 +161,7 @@ detail::route_table::route_table(const compiled_route_plan& plan) :
     }
     instances_.reserve(plan.controllers_.size() + plan.callable_instance_count_ + plan.middleware_instances_.size());
     route_targets_.reserve(plan.targets_.size());
-    middleware_frames_.reserve(plan.middleware_frame_instances_.size());
+    middleware_.reserve(plan.middleware_instances_.size());
     for (const auto create : plan.controllers_) {
         instances_.push_back(create());
     }
@@ -177,12 +177,9 @@ detail::route_table::route_table(const compiled_route_plan& plan) :
             route_targets_.push_back({target, nullptr});
         }
     }
-    const auto middleware_offset = instances_.size();
-    for (const auto* descriptor : plan.middleware_instances_) {
-        instances_.emplace_back(descriptor->create()(descriptor->args()), descriptor->destroy());
-    }
-    for (const auto index : plan.middleware_frame_instances_) {
-        middleware_frames_.push_back(route_middleware::from_raw(instances_[middleware_offset + index].get(), plan.middleware_instances_[index]->invoke()));
+    for (const auto* definition : plan.middleware_instances_) {
+        auto& instance = instances_.emplace_back(definition->create());
+        middleware_.push_back(definition->bind(instance.get()));
     }
 }
 
@@ -199,7 +196,7 @@ void detail::route_table::swap(route_table& other) noexcept {
     static_root_.swap(other.static_root_);
     instances_.swap(other.instances_);
     route_targets_.swap(other.route_targets_);
-    middleware_frames_.swap(other.middleware_frames_);
+    middleware_.swap(other.middleware_);
 }
 
 // Substitute parameters and percent-encode path values while preserving the
@@ -777,7 +774,7 @@ task<void> detail::route_table::dispatch_buffered_response(const http_request& r
                     const auto terminal = [&lease, entry](context& terminal_context) {
                         return response_builder(terminal_context).static_file_resolved(lease.root(), *entry, {}, std::nullopt, http_response{});
                     };
-                    response = co_await run_unmatched_chain(context_value, route_handler(terminal));
+                    response = co_await respond_through_chain(plan_->unmatched_, context_value, route_handler(terminal));
                     co_return;
                 }
                 has_file = entry != nullptr;
@@ -824,7 +821,7 @@ task<void> detail::route_table::dispatch_buffered_response(const http_request& r
             }
 
             if (unmatched_response) {
-                if (plan_->unmatched_middleware_count_ == 0) {
+                if (plan_->unmatched_.empty()) {
                     response = std::move(*unmatched_response);
                     co_return;
                 }
@@ -833,7 +830,7 @@ task<void> detail::route_table::dispatch_buffered_response(const http_request& r
                 auto terminal = [&unmatched_response](context&) {
                     return return_moved_response(std::move(*unmatched_response));
                 };
-                response = co_await run_unmatched_chain(context_value, route_handler(terminal));
+                response = co_await respond_through_chain(plan_->unmatched_, context_value, route_handler(terminal));
                 co_return;
             }
 
@@ -903,7 +900,7 @@ task<detail::error_handler_outcome> detail::route_table::respond_error_outcome(c
     const bool request_stream = static_cast<bool>(services.request_stream());
     const auto error_handler = request_stream ? nullptr : error_handler_for(request.path());
     // Nothing to wrap and no handler: the original allocation-free path.
-    if (error_handler == nullptr && (request_stream || plan_->unmatched_middleware_count_ == 0)) {
+    if (error_handler == nullptr && (request_stream || plan_->unmatched_.empty())) {
         co_return detail::error_handler_outcome{.response_ = make_default_error_response(error), .handler_failed_ = false};
     }
 
@@ -922,7 +919,7 @@ task<detail::error_handler_outcome> detail::route_table::respond_error_outcome(c
     // is answered the way dispatch answers it, without re-entering the chain.
     std::exception_ptr exception;
     try {
-        auto response = co_await run_unmatched_chain(context_value, route_handler(terminal));
+        auto response = co_await respond_through_chain(plan_->unmatched_, context_value, route_handler(terminal));
         co_return detail::error_handler_outcome{.response_ = std::move(response), .handler_failed_ = handler_failed};
     } catch (...) {
         exception = std::current_exception();
@@ -962,7 +959,7 @@ task<http_response> detail::route_table::respond_exception(const http_request& r
 
 task<http_response> detail::route_table::respond_not_found(const http_request& request, const context_services& services) const {
     const auto not_found_handler = not_found_handler_for(request.path());
-    if (not_found_handler == nullptr && plan_->unmatched_middleware_count_ == 0) {
+    if (not_found_handler == nullptr && plan_->unmatched_.empty()) {
         co_return make_route_not_found_response();
     }
 
@@ -976,7 +973,7 @@ task<http_response> detail::route_table::respond_not_found(const http_request& r
     };
     std::exception_ptr exception;
     try {
-        co_return co_await run_unmatched_chain(context_value, route_handler(terminal));
+        co_return co_await respond_through_chain(plan_->unmatched_, context_value, route_handler(terminal));
     } catch (...) {
         exception = std::current_exception();
     }
@@ -1083,9 +1080,7 @@ task<std::optional<http_response>> detail::route_table::dispatch_bound_stream(co
             auto terminal = [check_before_commit, &handler_invoked, handler](stream_context& terminal_context) {
                 return invoke_bound_stream_terminal(check_before_commit, handler_invoked, handler, terminal_context);
             };
-            auto chain = route_chain(route);
-            chain.terminal_ = route_stream_handler(terminal);
-            co_await run_chain(chain, context_value);
+            co_await run_chain(route.middleware_, context_value, route_stream_handler(terminal));
             if (!detail::context_access::has_response(context_value)) {
                 if (auto context_exception = context_value.exception()) {
                     std::rethrow_exception(context_exception);

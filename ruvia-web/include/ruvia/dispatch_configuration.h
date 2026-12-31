@@ -7,6 +7,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "ruvia/detail/middleware_registration.h"
 #include "ruvia/http_error.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/middleware.h"
@@ -76,22 +77,19 @@ public:
         return self;
     }
 
-    // Registers per-worker middleware instances in order before the matched
-    // route's controller and route middleware. Arguments are retained at
-    // registration; route model validators must be declared on their route.
-    template <middleware middleware_type, typename... args_types>
+    // Each worker shares the instance across all applicable requests.
+    // Model binding and body admission belong to route and group declarations.
+    template <typename middleware_type, typename... args_types>
+        requires detail::host_middleware_factory<middleware_type, args_types...>
     host_type& use(args_types&&... args) & RUVIA_LIFETIMEBOUND {
         require_editable();
-        return add_middleware(detail::make_owned_middleware_descriptor<middleware_type>({}, std::forward<args_types>(args)...));
+        return add_middleware({{}, detail::middleware_definition::make<middleware_type>(std::forward<args_types>(args)...)});
     }
 
-    // Registers a constructed middleware value instance directly (copyable
-    // stateful middleware such as `rate_limit({.rps_ = 5})`).
-    template <int = 0, typename modifier_type>
-        requires(middleware<std::remove_cvref_t<modifier_type>> && std::copy_constructible<std::remove_cvref_t<modifier_type>>)
+    template <int = 0, detail::host_middleware_value modifier_type>
     host_type& use(modifier_type&& modifier) & RUVIA_LIFETIMEBOUND {
         require_editable();
-        return add_middleware(detail::make_owned_value_middleware_descriptor({}, std::forward<modifier_type>(modifier)));
+        return add_middleware({{}, detail::middleware_definition::from_value(std::forward<modifier_type>(modifier))});
     }
 
     // Runs the middleware exactly on requests whose path is under the prefix:
@@ -104,17 +102,18 @@ public:
     // path at dispatch. Middleware constructor arguments cannot be confused
     // with the separately named scope. A "/" prefix throws
     // std::invalid_argument: use<T>() is the only host-wide spelling.
-    template <detail::scoped_middleware middleware_type, typename... args_types>
+    template <typename middleware_type, typename... args_types>
+        requires detail::host_middleware_factory<middleware_type, args_types...>
     host_type& use_at(const middleware_scope_options& options, args_types&&... args) & RUVIA_LIFETIMEBOUND {
         require_editable();
-        return add_middleware(detail::make_owned_middleware_descriptor<middleware_type>(std::string(detail::normalize_fallback_prefix(options.prefix_.view())), std::forward<args_types>(args)...));
+        // List initialization snapshots the prefix before a move can change it.
+        return add_middleware({std::string(detail::normalize_fallback_prefix(options.prefix_.view())), detail::middleware_definition::make<middleware_type>(std::forward<args_types>(args)...)});
     }
 
-    template <int = 0, typename modifier_type>
-        requires(detail::scoped_middleware<std::remove_cvref_t<modifier_type>> && std::copy_constructible<std::remove_cvref_t<modifier_type>>)
+    template <int = 0, detail::host_middleware_value modifier_type>
     host_type& use_at(const middleware_scope_options& options, modifier_type&& modifier) & RUVIA_LIFETIMEBOUND {
         require_editable();
-        return add_middleware(detail::make_owned_value_middleware_descriptor(std::string(detail::normalize_fallback_prefix(options.prefix_.view())), std::forward<modifier_type>(modifier)));
+        return add_middleware({std::string(detail::normalize_fallback_prefix(options.prefix_.view())), detail::middleware_definition::from_value(std::forward<modifier_type>(modifier))});
     }
 
     // The host retains one factory per type. Each worker invokes it once per
@@ -180,7 +179,7 @@ private:
     dispatch_configuration() = default;
 
     void require_editable();
-    host_type& add_middleware(detail::owned_middleware_descriptor descriptor);
+    host_type& add_middleware(detail::host_middleware_registration registration);
     host_type& add_worker_state(detail::worker_state_definition definition);
     // Runs `change` under the host's lifecycle guard: the host's
     // edit_configuration(function_ref<void(detail::app_configuration&)>).

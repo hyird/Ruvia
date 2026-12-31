@@ -262,9 +262,23 @@ private:
     value_type value_;
 };
 
-struct route_param_predicate final {
-    std::string name_;
-    move_only_function<bool(std::string_view) const> test_;
+// Consecutive worker instances guarded by one path check. An empty prefix
+// means the compiler already proved that every matching request qualifies.
+struct middleware_run final {
+    std::size_t first_;
+    std::size_t count_;
+    std::string_view prefix_{};
+};
+
+// Indexes stay valid while the compiler appends runs for later declarations.
+struct middleware_chain final {
+    std::size_t offset_{};
+    std::size_t count_{};
+    std::size_t max_depth_{};
+
+    [[nodiscard]] bool empty() const noexcept {
+        return count_ == 0;
+    }
 };
 
 class route_entry final {
@@ -330,23 +344,8 @@ public:
         return param_names_;
     }
 
-    [[nodiscard]] std::size_t middleware_offset() const noexcept {
-        return middleware_offset_;
-    }
-
-    [[nodiscard]] std::size_t middleware_count() const noexcept {
-        return middleware_count_;
-    }
-
     [[nodiscard]] bool has_middleware() const noexcept {
-        return middleware_count_ != 0;
-    }
-
-    // True when at least one frame in this route's range is a path-scoped
-    // middleware whose scope covers only part of the route's request paths;
-    // dispatch then checks the request path before running such a frame.
-    [[nodiscard]] bool has_conditional_middleware() const noexcept {
-        return conditional_middleware_;
+        return !middleware_.empty();
     }
 
 private:
@@ -371,9 +370,7 @@ private:
     std::vector<param_binding> predicates_;
     // Same method, protocol and trie leaf. At most one unguarded fallback.
     const route_entry* alternative_{nullptr};
-    std::size_t middleware_offset_{0};
-    std::size_t middleware_count_{0};
-    bool conditional_middleware_{false};
+    middleware_chain middleware_;
 };
 
 // One open-addressed index owns static route identity. Compilation and
@@ -440,9 +437,9 @@ struct scoped_fallback final {
 
 // The one immutable route plan of a process run, compiled once at startup and
 // shared by every worker: every route with its endpoint metadata, limits and
-// parameter names, the middleware frame layout, the lookup indices, and the
+// parameter names, the middleware chains, the lookup indices, and the
 // error/not-found fallbacks. Workers bind only their own handler targets and
-// middleware instances to it (route_table), by route and frame index.
+// middleware instances to it (route_table), by route and instance index.
 class compiled_route_plan final {
 public:
     compiled_route_plan() = default;
@@ -497,21 +494,11 @@ private:
     std::vector<target_binding> targets_;
     std::size_t callable_instance_count_{};
     std::vector<route_entry> routes_;
-    // One descriptor per middleware instance a worker materializes. Frames
-    // name their instance by index, so an app-wide middleware is one instance
-    // shared by every route of a worker.
-    std::vector<const controller_middleware_descriptor*> middleware_instances_;
-    std::vector<std::size_t> middleware_frame_instances_;
-    // Parallel to middleware_frame_instances_: the path scope a conditional
-    // frame checks at dispatch, or empty for an unconditional frame. Only
-    // routes flagged has_conditional_middleware() read it. Views borrow the
-    // registration-owned use_at prefixes, which outlive every plan.
-    std::vector<std::string_view> middleware_scopes_;
-    // A contiguous block at the end of the frames: the app-wide middlewares
-    // that declared they also run when no route matched.
-    std::size_t unmatched_middleware_offset_{0};
-    std::size_t unmatched_middleware_count_{0};
-    bool unmatched_conditional_middleware_{false};
+    // Host instances come first and are shared across routes. Every route
+    // method gets its own contiguous block of local instances.
+    std::vector<const middleware_definition*> middleware_instances_;
+    std::vector<middleware_run> middleware_runs_;
+    middleware_chain unmatched_;
     std::vector<std::string_view> param_names_;
     static_route_index static_routes_;
     std::vector<connect_protocol_index_type> connect_protocols_;
@@ -714,16 +701,6 @@ private:
     value_type value_;
 };
 
-struct middleware_chain final {
-    using terminal_variant = std::variant<std::monostate, route_handler, route_stream_handler>;
-
-    const route_table& table_;
-    std::span<const route_middleware> frames_;
-    std::span<const std::string_view> scopes_;
-    terminal_variant terminal_;
-};
-
-[[nodiscard]] task<void> run_chain(const middleware_chain& chain, context& context_value);
 struct route_request_view final {
     http_known_method known_method_{http_known_method::unknown};
     std::string_view method_{};
@@ -822,15 +799,9 @@ private:
     // bound from the resolved route as a temporary.
     [[nodiscard]] task<std::optional<http_response>> dispatch_stream_route(const http_request& request, const resolved_route& route, route_stream_handler handler, const context_services& services, response_stream_channel* response_stream = nullptr) const;
 
-    // A route's own frames and, only when some are conditional, their scopes.
-    [[nodiscard]] middleware_chain route_chain(const route_entry& route) const noexcept;
-    // Runs `frames` around `terminal`, whose response becomes the result; the
-    // completion check shared by matched buffered routes and the unmatched
-    // chain.
-    [[nodiscard]] task<http_response> respond_through_chain(middleware_chain chain, buffered_context& context_value, route_handler terminal) const;
-    // Runs the unmatched-request middleware, if any, and applies the final
-    // response policy even when the terminal is the only handler.
-    [[nodiscard]] task<http_response> run_unmatched_chain(buffered_context& context_value, route_handler terminal) const;
+    using middleware_terminal = std::variant<route_handler, route_stream_handler>;
+    [[nodiscard]] task<void> run_chain(const middleware_chain& chain, context& context_value, middleware_terminal terminal) const;
+    [[nodiscard]] task<http_response> respond_through_chain(const middleware_chain& chain, buffered_context& context_value, route_handler terminal) const;
     [[nodiscard]] task<http_response> respond_not_found(const http_request& request, const context_services& services) const;
     [[nodiscard]] task<http_response> respond_exception(context& context, std::exception_ptr exception) const;
     [[nodiscard]] task<http_response> respond_exception(context& context, std::exception_ptr exception, http_error_handler_ref error_handler) const;
@@ -847,7 +818,7 @@ private:
     // Construction order: controllers, copied callables, then middleware.
     std::vector<worker_instance> instances_;
     std::vector<bound_route_target> route_targets_;
-    std::vector<route_middleware> middleware_frames_;
+    std::vector<route_middleware> middleware_;
 };
 
 struct resolved_route_invocation final {
@@ -896,8 +867,6 @@ public:
     app_configuration(app_configuration&&) = delete;
     app_configuration& operator=(app_configuration&&) = delete;
 
-    void add_middleware(owned_middleware_descriptor&& descriptor);
-    [[nodiscard]] std::vector<owned_middleware_descriptor> clear_middlewares() noexcept;
     void add_worker_state(worker_state_definition&& definition);
     [[nodiscard]] std::vector<worker_state_definition> clear_worker_states() noexcept;
     void on_error(callback_registration<http_error_handler>&& handler);
@@ -938,7 +907,7 @@ private:
     callback_registration<http_not_found_handler> not_found_handler_;
     std::vector<scoped_fallback<http_error_handler>> prefix_error_handlers_;
     std::vector<scoped_fallback<http_not_found_handler>> prefix_not_found_handlers_;
-    std::vector<owned_middleware_descriptor> middlewares_;
+    std::vector<host_middleware_registration> middlewares_;
     std::vector<worker_state_definition> worker_states_;
     std::optional<rate_limit_config> rate_limit_;
 };

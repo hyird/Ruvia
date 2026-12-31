@@ -7,6 +7,7 @@
 #include <cstring>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -14,9 +15,12 @@
 #include <variant>
 #include <vector>
 
+#include "ruvia/detail/middleware_registration.h"
+#include "ruvia/fixed_string.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_tunnel.h"
 #include "ruvia/middleware.h"
+#include "ruvia/move_only_function.h"
 #include "ruvia/websocket.h"
 #include "ruvia/worker_services.h"
 
@@ -128,11 +132,42 @@ struct staged_tunnel_upgrade final {
 
 using staged_endpoint = std::variant<route_handler::invoke_type, route_stream_handler::invoke_type, staged_websocket_upgrade, staged_tunnel_upgrade>;
 
+struct route_param_predicate final {
+    std::string name_;
+    move_only_function<bool(std::string_view) const> test_;
+
+    template <fixed_string name, auto predicate>
+    [[nodiscard]] static std::shared_ptr<const route_param_predicate> take(where<name, predicate> policy) {
+        if (!policy.rule_) {
+            throw std::invalid_argument("empty route parameter predicate");
+        }
+        return std::move(policy.rule_);
+    }
+};
+
+// Only executable modifiers carry a worker factory. The two policy alternatives
+// participate in route matching and body admission, never in dispatch.
+using staged_route_modifier = std::variant<middleware_definition, std::shared_ptr<const route_param_predicate>, std::size_t>;
+
+template <route_modifier modifier_type, typename... value_types>
+[[nodiscard]] staged_route_modifier capture_route_modifier(value_types&&... value) {
+    using type = std::remove_cvref_t<modifier_type>;
+    if constexpr (is_route_matcher<type>) {
+        return route_param_predicate::take(type(std::forward<value_types>(value)...));
+    } else if constexpr (route_policy<type>) {
+        return std::size_t{type::ruvia_request_body_limit_bytes};
+    } else if constexpr (sizeof...(value_types) == 0) {
+        return middleware_definition::make<type>();
+    } else {
+        return middleware_definition::from_value(std::forward<value_types>(value)...);
+    }
+}
+
 struct staged_route final {
     route_methods methods_;
     std::string path_;
     staged_endpoint endpoint_;
-    std::vector<controller_middleware_descriptor> modifiers_;
+    std::vector<staged_route_modifier> modifiers_;
     staged_route_target target_;
 };
 

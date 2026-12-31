@@ -127,6 +127,19 @@ using typed_post = ruvia::task<ruvia::http_response> (*)(ruvia::buffered_context
 using string_post = ruvia::task<ruvia::http_response> (*)(ruvia::buffered_context&, const std::string&);
 using validate_only_post = ruvia::task<ruvia::http_response> (*)(ruvia::buffered_context&);
 static_assert(accepts_post<typed_post, unprocessable_patch_json> && accepts_post<validate_only_post, unprocessable_patch_json> && !accepts_post<string_post, unprocessable_patch_json> && accepts_post<typed_post> && !accepts_get<typed_post> && !accepts_post<typed_post, ruvia::json_body<request_binding_body>> && !has_unchecked_model_lookup<ruvia::context_request>);
+static_assert(!accepts_post<typed_post, unprocessable_patch_json, unprocessable_strict_patch_json>);
+static_assert(!accepts_post<validate_only_post, unprocessable_patch_json, ruvia::query_model<patch_item_input>>);
+
+template <typename binder>
+concept accepts_inherited_post = requires(ruvia::route_group<patch_item_input>& group, validate_only_post fn, binder value) {
+    group.post("/item", fn, value);
+};
+template <typename binder>
+concept accepts_nested_group = requires(ruvia::route_group<patch_item_input>& group, binder value) {
+    group.group("/nested", value);
+};
+static_assert(accepts_inherited_post<ruvia::json_body<request_binding_body>> && !accepts_inherited_post<unprocessable_patch_json>);
+static_assert(accepts_nested_group<ruvia::query_model<request_binding_params>> && !accepts_nested_group<ruvia::query_model<patch_item_input>>);
 
 ruvia::task<request_binding_out> make_out(std::string_view id, std::string_view name) {
     request_binding_out o;

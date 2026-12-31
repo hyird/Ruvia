@@ -142,7 +142,8 @@ constexpr bool modifier_reads_request_body() noexcept {
 template <route_modifier modifier_type>
 constexpr auto modifier_models() noexcept {
     if constexpr (is_model_validator_modifier<modifier_type>) {
-        return route_model_arguments<modifier_reads_request_body<modifier_type>(), typename std::remove_cvref_t<modifier_type>::ruvia_validation_body_type>{};
+        using model = typename std::remove_cvref_t<modifier_type>::ruvia_validation_body_type;
+        return route_model_arguments<modifier_reads_request_body<modifier_type>(), std::remove_cvref_t<model>>{};
     } else {
         return route_model_arguments<false>{};
     }
@@ -313,7 +314,7 @@ private:
     using unbound_list = typename route_type_list_difference<requested_list, explicit_list>::type;
 
     static consteval bool check_models() {
-        if constexpr (!parsed::valid) {
+        if constexpr (!parsed::valid || !route_type_list_unique_v<explicit_list>) {
             return false;
         } else if constexpr (unbound_list::size == 0) {
             return true;

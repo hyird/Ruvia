@@ -81,10 +81,8 @@ private:
     template <typename, typename>
     friend class detail::route_registration_api;
 
-    using descriptor_view = std::span<const detail::controller_middleware_descriptor>;
-
     [[nodiscard]] detail::route_registration_sink registration_sink() noexcept;
-    [[nodiscard]] descriptor_view registration_descriptors() const noexcept {
+    [[nodiscard]] std::span<const detail::staged_route_modifier> registration_descriptors() const noexcept {
         return {};
     }
     [[nodiscard]] std::string_view registration_prefix() const noexcept {

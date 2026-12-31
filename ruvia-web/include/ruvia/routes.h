@@ -75,7 +75,11 @@ private:
 };
 
 template <typename modifier_type>
-concept copyable_route_modifier = route_modifier<std::remove_cvref_t<modifier_type>> && std::copy_constructible<std::remove_cvref_t<modifier_type>>;
+concept copyable_route_modifier = route_modifier<modifier_type> && std::copy_constructible<std::remove_cvref_t<modifier_type>> &&
+    std::constructible_from<std::remove_cvref_t<modifier_type>, modifier_type&&>;
+
+template <typename... modifiers>
+concept default_route_modifiers = (std::is_default_constructible_v<std::remove_cvref_t<modifiers>> && ...);
 
 template <typename tuple_type, std::size_t... indices>
 constexpr bool all_tuple_copyable_route_modifiers(std::index_sequence<indices...>) noexcept {
@@ -122,22 +126,22 @@ constexpr auto merged_trailing_models(std::index_sequence<indices...>) noexcept 
 }
 
 template <typename config_type, typename auto_body_type, typename... template_modifiers, typename tuple_type, std::size_t... indices>
-[[nodiscard]] std::vector<controller_middleware_descriptor> build_trailing_descriptors(std::span<const controller_middleware_descriptor> group_descriptors, tuple_type& args, std::index_sequence<indices...> sequence) {
-    std::vector<controller_middleware_descriptor> result;
+[[nodiscard]] std::vector<staged_route_modifier> build_trailing_descriptors(std::span<const staged_route_modifier> group_descriptors, tuple_type& args, std::index_sequence<indices...> sequence) {
+    std::vector<staged_route_modifier> result;
     const auto modifier_count = sizeof...(template_modifiers) + sizeof...(indices) - count_upgrade_configs<config_type, tuple_type>(sequence) + !std::is_void_v<auto_body_type>;
     result.reserve(group_descriptors.size() + modifier_count);
     result.insert(result.end(), group_descriptors.begin(), group_descriptors.end());
-    (result.push_back(make_route_modifier_descriptor<template_modifiers>()), ...);
+    (result.push_back(capture_route_modifier<template_modifiers>()), ...);
     auto append_one = [&]<std::size_t i>() {
         using elem_type = std::tuple_element_t<i, tuple_type>;
         using raw = std::remove_cvref_t<elem_type>;
         if constexpr (std::is_void_v<config_type> || !std::same_as<raw, config_type>) {
-            result.push_back(make_route_modifier_descriptor_value(std::forward<elem_type>(std::get<i>(args))));
+            result.push_back(capture_route_modifier<raw>(std::forward<elem_type>(std::get<i>(args))));
         }
     };
     (append_one.template operator()<indices>(), ...);
     if constexpr (!std::is_void_v<auto_body_type>) {
-        result.push_back(make_route_modifier_descriptor<json_body<auto_body_type>>());
+        result.push_back(capture_route_modifier<json_body<auto_body_type>>());
     }
     return result;
 }
@@ -185,7 +189,7 @@ struct route_call_binding final {
     }
 
     static consteval bool valid() {
-        if constexpr (!valid_trailing()) {
+        if constexpr (!valid_trailing() || !default_route_modifiers<template_modifiers...>) {
             return false;
         } else {
             return !route_modifier<std::remove_cvref_t<fn_type>> &&
@@ -196,6 +200,7 @@ struct route_call_binding final {
 };
 
 template <typename models_arg>
+    requires route_type_list_unique_v<typename models_arg::models_list>
 struct route_group_for_models;
 
 template <typename... model_types>
@@ -232,7 +237,7 @@ class route_registration_api {
     using child_group_type = route_group_for_prefix_t<prefix_models_type, tuple_type, count, modifiers...>;
 
     template <typename child_type, route_modifier... modifiers, typename tuple_type, std::size_t... indices>
-    static auto make_group(route_registration_sink sink, std::span<const controller_middleware_descriptor> inherited, std::string_view parent, std::string_view prefix, tuple_type& args, std::index_sequence<indices...> sequence) {
+    static auto make_group(route_registration_sink sink, std::span<const staged_route_modifier> inherited, std::string_view parent, std::string_view prefix, tuple_type& args, std::index_sequence<indices...> sequence) {
         constexpr auto count = sizeof...(indices);
         constexpr bool has_callback = count != std::tuple_size_v<tuple_type>;
         auto child = [&] {
@@ -393,7 +398,8 @@ public:
     }
 
     template <route_modifier... modifiers, typename... args_types>
-        requires(all_tuple_copyable_route_modifiers<std::tuple<args_types&&...>>(std::make_index_sequence<sizeof...(args_types)>{}))
+        requires(default_route_modifiers<modifiers...> &&
+            all_tuple_copyable_route_modifiers<std::tuple<args_types&&...>>(std::make_index_sequence<sizeof...(args_types)>{}))
     [[nodiscard]] child_group_type<std::tuple<args_types&&...>, sizeof...(args_types), modifiers...> group(std::string_view prefix, args_types&&... group_modifiers) & RUVIA_LIFETIMEBOUND {
         using child_type = child_group_type<std::tuple<args_types&&...>, sizeof...(args_types), modifiers...>;
         auto& derived = self();
@@ -408,7 +414,7 @@ public:
     }
 
     template <route_modifier... modifiers, typename... args_types>
-        requires(sizeof...(args_types) >= 1 &&
+        requires(sizeof...(args_types) >= 1 && default_route_modifiers<modifiers...> &&
             all_tuple_copyable_route_modifiers<std::tuple<args_types&&...>>(std::make_index_sequence<sizeof...(args_types) - 1>{}) &&
             valid_group_callback<
                 std::tuple_element_t<sizeof...(args_types) - 1, std::tuple<args_types&&...>>,
@@ -467,7 +473,7 @@ private:
     [[nodiscard]] detail::route_registration_sink registration_sink() noexcept {
         return detail::route_registration_sink(collection_);
     }
-    [[nodiscard]] std::span<const detail::controller_middleware_descriptor> registration_descriptors() const noexcept {
+    [[nodiscard]] std::span<const detail::staged_route_modifier> registration_descriptors() const noexcept {
         return {};
     }
     [[nodiscard]] std::string_view registration_prefix() const noexcept {
@@ -495,10 +501,10 @@ public:
     route_group& operator=(route_group&&) = delete;
 
     template <route_modifier... modifiers>
-        requires((!detail::is_model_validator_modifier<modifiers>) && ...)
+        requires(detail::default_route_modifiers<modifiers...> && (!detail::is_model_validator_modifier<modifiers> && ...))
     route_group& use() & RUVIA_LIFETIMEBOUND {
         auto guard = sink_.make_guard();
-        std::array<detail::controller_middleware_descriptor, sizeof...(modifiers)> batch{detail::make_route_modifier_descriptor<modifiers>()...};
+        std::array<detail::staged_route_modifier, sizeof...(modifiers)> batch{detail::capture_route_modifier<modifiers>()...};
         descriptors_.insert(descriptors_.end(), std::make_move_iterator(batch.begin()), std::make_move_iterator(batch.end()));
         return *this;
     }
@@ -507,7 +513,7 @@ public:
         requires(detail::copyable_route_modifier<modifier_type> && !detail::is_model_validator_modifier<modifier_type>)
     route_group& use(modifier_type&& modifier) & RUVIA_LIFETIMEBOUND {
         [[maybe_unused]] auto guard = sink_.make_guard();
-        descriptors_.push_back(detail::make_route_modifier_descriptor_value(std::forward<modifier_type>(modifier)));
+        descriptors_.push_back(detail::capture_route_modifier<modifier_type>(std::forward<modifier_type>(modifier)));
         return *this;
     }
 
@@ -520,7 +526,7 @@ private:
     [[nodiscard]] detail::route_registration_sink registration_sink() const noexcept {
         return sink_;
     }
-    [[nodiscard]] std::span<const detail::controller_middleware_descriptor> registration_descriptors() const noexcept {
+    [[nodiscard]] std::span<const detail::staged_route_modifier> registration_descriptors() const noexcept {
         return descriptors_;
     }
     [[nodiscard]] std::string_view registration_prefix() const noexcept {
@@ -530,14 +536,14 @@ private:
         return detail::join_route_group_path(prefix_, path);
     }
 
-    route_group(detail::route_registration_sink sink, std::string prefix, std::vector<detail::controller_middleware_descriptor> descriptors) noexcept :
+    route_group(detail::route_registration_sink sink, std::string prefix, std::vector<detail::staged_route_modifier> descriptors) noexcept :
         sink_(sink),
         prefix_(std::move(prefix)),
         descriptors_(std::move(descriptors)) {}
 
     detail::route_registration_sink sink_;
     std::string prefix_;
-    std::vector<detail::controller_middleware_descriptor> descriptors_;
+    std::vector<detail::staged_route_modifier> descriptors_;
 };
 
 namespace detail {

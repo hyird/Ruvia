@@ -1764,8 +1764,8 @@ inline void user_routes(ruvia::routes& r) {
 | 声明 | 说明 |
 | --- | --- |
 | `template <typename installer_type> host_type& install(installer_type&& installer) & RUVIA_LIFETIMEBOUND` | 优先应用宿主安装器（如 `.install(ruvia::bind_client(client, alias))`）；`application` / `test_app` 也接受[可重放的目录安装器](#api-worker-capability-h)（如 `.install(ruvia::use_db(cfg))`） |
-| `template <middleware middleware_type, typename... args_types> host_type& use(args_types&&... args) & RUVIA_LIFETIMEBOUND`<br>`template <int = 0, typename modifier_type> requires(middleware<std::remove_cvref_t<modifier_type>> && std::copy_constructible<std::remove_cvref_t<modifier_type>>) host_type& use(modifier_type&& modifier) & RUVIA_LIFETIMEBOUND` | 按注册顺序登记宿主级中间件，位于命中路由的组与路由中间件之前；模板形式在注册时衰减复制实参一次并供各 worker 构造独立实例，按值形式要求中间件满足 `std::copy_constructible`（保存不可变原型并在每 worker 启动时拷贝构造独立副本）；路由模型校验器须声明在路由/组上；`body_limit` 等路由策略不满足 `middleware`，被拒绝 |
-| `template <detail::scoped_middleware middleware_type, typename... args_types> host_type& use_at(const middleware_scope_options& options, args_types&&... args) & RUVIA_LIFETIMEBOUND`<br>`template <int = 0, typename modifier_type> requires(detail::scoped_middleware<std::remove_cvref_t<modifier_type>> && std::copy_constructible<std::remove_cvref_t<modifier_type>>) host_type& use_at(const middleware_scope_options& options, modifier_type&& modifier) & RUVIA_LIFETIMEBOUND` | 注册时先规范化并保存 `options.prefix_`，再接管构造参数或可复制的中间件实例。整段匹配请求路径、百分号解码比较、忽略尾随斜杠（`"/admin"` 覆盖 `/admin`、`/admin/x`、`/%61dmin/x`，不覆盖 `/administrator`）；只有同时服务作用域内外路径的路由在分发时检查。支持声明 `ruvia_runs_on_unmatched_requests = true` 的中间件（如 `cors_middleware`、`security_headers_middleware`，同样作用于该前缀下的 404/405/501、自动 `OPTIONS` 与静态文件请求）。前缀 `"/"` 抛 `std::invalid_argument`。路由模型校验器在编译期拒绝。 |
+| `template <typename middleware_type, typename... args_types> requires detail::host_middleware_factory<middleware_type, args_types...> host_type& use(args_types&&... args) & RUVIA_LIFETIMEBOUND`<br>`template <int = 0, detail::host_middleware_value modifier_type> host_type& use(modifier_type&& modifier) & RUVIA_LIFETIMEBOUND` | 按注册顺序登记宿主级中间件，位于组与路由中间件之前。传入构造实参或可复制的中间件原型，见[实例与作用域](#api-middleware-h)。`use` 和 `use_at` 的两种形式都在编译期拒绝模型校验器、路由策略和声明正文上限的中间件；请改在组或路由上声明。 |
+| `template <typename middleware_type, typename... args_types> requires detail::host_middleware_factory<middleware_type, args_types...> host_type& use_at(const middleware_scope_options& options, args_types&&... args) & RUVIA_LIFETIMEBOUND`<br>`template <int = 0, detail::host_middleware_value modifier_type> host_type& use_at(const middleware_scope_options& options, modifier_type&& modifier) & RUVIA_LIFETIMEBOUND` | 先规范化并保存 `options.prefix_`，再接管构造参数或中间件原型。整段匹配请求路径、百分号解码比较、忽略尾随斜杠（`"/admin"` 覆盖 `/admin`、`/admin/x`、`/%61dmin/x`，不覆盖 `/administrator`）。声明 `ruvia_runs_on_unmatched_requests = true` 的中间件（如 `cors_middleware`、`security_headers_middleware`）同样作用于该前缀下的 404/405/501、自动 `OPTIONS` 与静态文件请求。前缀 `"/"` 抛 `std::invalid_argument`。 |
 | `template <typename state_type, typename factory_type> host_type& use_worker_state(factory_type&& factory) & RUVIA_LIFETIMEBOUND` | 宿主按类型保存一份无参工厂；空工厂或重复注册抛 `std::invalid_argument`。每个 Worker 每次启动在自身线程按注册顺序调用各工厂一次，可能与其他 Worker 并发调用同一工厂；工厂抛错则启动失败，已构造实例逆序销毁。工厂直接返回 `state_type` 纯右值时无需拷贝或移动。请求或投递任务只借用所在 Worker 的实例，见 [`worker_services`](#api-worker-services-h) |
 | `template <typename state_type> host_type& use_worker_state() & RUVIA_LIFETIMEBOUND` | 在所属 Worker 上直接默认构造，支持不可拷贝、不可移动的状态；`state_type` 不可默认构造时 `static_assert` |
 | `host_type& clear_middlewares() & RUVIA_LIFETIMEBOUND` / `host_type& clear_worker_states() & RUVIA_LIFETIMEBOUND` | 清空已注册的宿主中间件或 Worker 状态工厂 |
@@ -2475,7 +2475,9 @@ app.on_error_at({.prefix_ = "/api", .handler_ = &api_error});
 
 - **中间件**：任何 `final` 类，带公开成员 `task<void> invoke(context&, next&)`（可为 `const`），不继承任何基类。框架通过每类型入口组合它，并从静态成员读取路由属性。
 - **单一响应路径**：自行产生响应的中间件在返回前调用 `c.response().set(...)`；否则必须 `co_await next_value()`。两者都没做时，分发以 `std::logic_error`（“context is not finalized”）失败。
-- **每 Worker 独立实例与可拷贝性契约**：每个 Worker 的路由表各自持有独立的中间件实例——① `use<T>(args...)` / `use_at<T>(opts, args...)` 在注册时衰减复制实参元组一次，每个 Worker 启动时以 `const&` 构造自己的 `T`（无参 `use<T>()` 与路由模板修饰符要求 `std::is_default_constructible_v<T>`）；② **按值传入中间件（`use(mw)`、`use_at(opts, mw)` 或 `routes` / `router` / `route_group` 路由值修饰符）要求 `std::copy_constructible<M>`**。注册时保存不可变原型，每个 Worker 启动时拷贝构造独立副本（`session_middleware` 以工厂构造后按值注册时，每次拷贝会重新调用该工厂以维持每 Worker `session_store` 隔离）。即使类型没有数据成员，也不会改调用户定义的默认构造函数。
+- **实例与作用域**：每次 `use` / `use_at` 注册在每个 Worker 上各有一个实例，所有适用的请求共用它。组和路由中间件则按 Worker、路由和方法分别实例化；同一次 `on` 或 `all` 注册的不同方法也不共享实例。重复注册同一类型不会合并实例。
+- **按类型注册**：`use<T>(args...)` / `use_at<T>(opts, args...)` 在注册时保存衰减后的实参，Worker 启动时以这些值的 `const&` 构造 `T`。不能从这些常量引用构造 `T` 时编译失败。无参注册与路由模板修饰符要求类型可默认构造。
+- **按值注册**：`use(mw)`、`use_at(opts, mw)` 和组、路由的值修饰符要求 `std::copy_constructible<M>`。注册时保存不可变原型，Worker 启动时拷贝构造各实例。即使类型没有数据成员，也不会改调用户定义的默认构造函数。用工厂构造后按值注册的 `session_middleware` 每次拷贝都会重新调用工厂，保持 `session_store` 隔离。
 - **包含要求**：本头只前向声明 `context`（在中间件实现中操作 `context` 成员时按需包含 [`"ruvia/context.h"`](#api-context-h)）。调用 `use<T>()` / `use_at<T>()` 只需包含对应宿主头（`app.h`、`router.h` 或 `test_app.h`，三者均已包含 [`"ruvia/dispatch_configuration.h"`](#api-dispatch-configuration-h)）；内置中间件头已带齐。
 
 #### 8.1.2 `next` 的调用状态
@@ -2485,7 +2487,9 @@ app.on_error_at({.prefix_ = "/api", .handler_ = &api_error});
 | 就绪 | 本帧首次调用 `next_value()` 且尚无响应 | 运行下游（后续中间件与处理器） |
 | 重复 | 同一帧第二次调用 `next_value()`，或同一 awaitable 再次等待 | 不运行下游；以 `std::logic_error` 记为 `c.exception()`，选定 500 响应，code `next_called_multiple_times` |
 | 已 `set` 后 | `c.response().set(...)` 之后调用 `next_value()` | 不运行下游；500，code `next_called_after_response` |
-| 过期 | 保存的 `next` 在其帧完成后才被调用 | 静默忽略，立即完成 |
+| 过期 | 内层中间件已经返回，仍在同一条链的外层后处理中调用该内层的 `next` | 立即完成，不运行下游，也不改变响应 |
+
+`next` 与它返回的 awaitable 都是借用对象。只在本次中间件链执行期间有效，不能交给并发任务或带出请求。
 
 - **下游失败被包含**：经 `next()` 运行的下游抛出异常时不会传播到中间件；若输出尚未提交，异常按 [错误模型](#web-errors) 经 `on_error` 转为选定响应，中间件在 `co_await next_value()` 之后可通过 `c.response().current()` 与 `c.exception()` 观察；若已提交，仅记录到 `c.exception()`。
 - **后处理**：`co_await next_value()` 后用 `c.response().edit()` 修改当前缓冲响应；需跨替换（含错误响应、流式提交）保留的字段在 `next()` 之前写入 `c.response().overrides()`（见 [`context.h`](#api-context-h)）。
@@ -2509,7 +2513,7 @@ public:
 | 静态成员 | 类型 | 作用 |
 | --- | --- | --- |
 | `ruvia_runs_on_unmatched_requests` | `static constexpr bool` | `true` 时该中间件也包裹 404/405/501/自动 `OPTIONS`/静态文件终端（安全头、CORS、请求 ID 等）；支持 `use<T>()` 全局注册与 `use_at` 前缀作用域注册 |
-| `ruvia_request_body_limit_bytes` | `static constexpr std::size_t` | 路由正文上限，服务器在接收正文**之前**读取；只能收紧服务器上限，最严者生效 |
+| `ruvia_request_body_limit_bytes` | `static constexpr std::size_t` | 必须为正。只能在组或路由上声明，服务器在接收正文**之前**读取；与其他正文上限取最小值 |
 | `ruvia_uses_route_rate_limit` | `static constexpr bool` | 标记使用路由级限流（[`rate_limit<>`](#api-rate-limiting-h) 使用） |
 
 #### 8.1.4 API 目录
@@ -2520,9 +2524,9 @@ public:
 | `using route_stream_handler = function_ref<task<void>(stream_context&)>;` | 流式响应或升级处理器的非拥有同步调用引用 |
 | `using route_middleware = function_ref<task<void>(context&, next&)>;` | 中间件处理器的非拥有同步调用引用 |
 | `template <typename middleware_type> concept middleware` | `std::is_class_v` 且 `std::is_final_v`（不剥离 cvref），并且 `&middleware_type::invoke` 可转换为 `task<void> (middleware_type::*)(context&, next&)` 或其 `const` 版本 |
-| `template <typename policy_type> concept route_policy` | `final` 类（不剥离 cvref）、不满足 `middleware`，且为 `where` 或声明 `ruvia_request_body_limit_bytes`（可转 `std::size_t`）；不作为中间件执行 |
-| `template <typename modifier_type> concept route_modifier` | `middleware<std::remove_cvref_t<modifier_type>> \|\| route_policy<std::remove_cvref_t<modifier_type>>`（自动剥离 cvref）；`routes` / `route_group` / `router` 模板与尾随按值修饰符接受的类型 |
-| `template <std::size_t max_bytes> class body_limit final` | 路由策略：`static constexpr std::size_t ruvia_request_body_limit_bytes = max_bytes`；`max_bytes > 0`（`static_assert`）；只用于控制器、组或路由列表，`use()` / `use_at()` 拒绝 |
+| `template <typename policy_type> concept route_policy` | `final` 类（不剥离 cvref），不是中间件或模型校验器，且为 `where` 或声明正的编译期正文上限；不作为中间件执行 |
+| `template <typename modifier_type> concept route_modifier` | 剥离 cvref 后满足 `route_policy` 或 `middleware`；如声明了正文上限，必须是能无窄化转换为 `std::size_t` 的正整型常量。适用于 `routes` / `route_group` / `router` 模板与尾随按值修饰符 |
+| `template <std::size_t max_bytes> class body_limit final` | 路由策略：`static constexpr std::size_t ruvia_request_body_limit_bytes = max_bytes`；`max_bytes > 0`（`static_assert`）；只用于组或路由列表，`use()` / `use_at()` 拒绝 |
 | `where<"name", predicate>` / `where(std::string_view name, move_only_function<bool(std::string_view) const> predicate)` | 同步匹配一个解码后的 `:name`（名称不带冒号）或尾部 `*`，解码规则同 `request().param()`；多个谓词按声明顺序全部通过才匹配。空名称、空回调、组合路径上名称不存在或重复时抛 `std::invalid_argument` |
 | `struct middleware_scope_options final` | `use_at` 的作用域，字段见下表 |
 
@@ -4898,7 +4902,7 @@ struct signup final : ruvia::model_base<signup,
 **定位要点**
 
 - **绑定来源**：在 `ruvia::routes`、路由组或显式 `router` 的路由上声明下表中的模型校验器（此外 `post`/`put`/`patch` 在处理器签名为 `(buffered_context&, const T&)` 时也会自动附加 `json_body<T>`，见 [`"ruvia/routes.h"`](#api-routes-h)）。校验成功后，处理器在 `buffered_context&`、`stream_context&` 或升级路由的上下文和会话参数后，以 `const T&` 借用模型，引用在本次处理器调用期间有效。
-- **编译期匹配**：有多个模型时，参数顺序按外层组、内层组、路由排列，同层按中间件书写顺序排列。仅需校验时，处理器可省略全部模型参数。
+- **编译期匹配**：有多个模型时，参数顺序按外层组、内层组、路由排列，同层按中间件书写顺序排列。每个模型类型在这条链上只能绑定一次；即使来源、选项不同，或处理器省略全部模型参数，重复绑定也会编译失败。例如组上已有 `query_model<T>`，路由就不能再加 `json_body<T>`，需要分别声明两种输入类型。
 - **输入类型**：声明式绑定器与手动自由函数读取器均要求 `T` 为无 cv 限定、非引用的 `model_input_field`，不允许含 `model_string_view` 或只读 `span` 等仅输出字段。`json_body<T>` 和 `read_json<T>(c)` 可解析标量、数组等 JSON 根值；其他来源均要求 `RUVIA_MODEL`。条件读取函数（`*_if`）沿用对应来源的类型约束。
 - **正文优先，空正文才取查询**：`request_input<T, options, status>` 与 `ruvia::read_input<T>(c, operation, parse_options)` 先沿用 `c.body().read_text_view()` 的正文读取、解码、缓存和大小限制。成功读到的解码后正文为零字节时，不论 `Content-Type` 是否匹配，都只绑定查询；没有查询时按空字段集应用默认值和必填校验。非空正文（包括空白、`{}`）只按 `Content-Type` 解析 JSON 或表单，不用查询补字段；读取、解码、超限、媒体类型、语法或校验错误均不改用查询。不要在它之前流式消费正文，已消费的字节不会重放。只需查询时用 `query_model<T, options, status>` 或 `ruvia::read_query<T>(c)`，它不读正文；只接受正文时用 `body_model<T, options, status>` 或 `ruvia::read_body_model<T>(c)`。
 - **统一解析选项**：路由用 `constexpr` 的 [`model_parse_options`](#api-validation-issue-h) 作第二个模板实参；手动读取把同一组选项传给本头定义的 `request_model_parse_options::parse_`。三项配额均须为正。默认忽略未知字段，`reject_unknown_fields_ = true` 时收集并拒绝未知字段。`coerce_scalars_` 控制 JSON 标量转换；`bracket_notation_` 控制表单和查询的嵌套键解析。默认严格请求目标策略下，查询里的 `[` 和 `]` 须分别写成 `%5B` 和 `%5D`。读取查询原文用 `c.request().raw_query()`。

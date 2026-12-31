@@ -500,11 +500,139 @@ ruvia::task<ruvia::http_response> facade_error(ruvia::context&, ruvia::http_erro
     co_return ruvia::response::body("custom-error", {.status_ = err.status()});
 }
 
+struct limited_mw final {
+    static constexpr std::size_t ruvia_request_body_limit_bytes = 16;
+    ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) const {
+        co_await next();
+        c.response().edit().header("X-Limited", "yes");
+    }
+};
+
 template <typename mw>
-concept can_scope_type = requires(ruvia::test_app& app) { app.use_at<mw>({.prefix_ = "/t"}); };
-template <typename mw>
-concept can_scope_value = requires(ruvia::test_app& app, mw v) { app.use_at({.prefix_ = "/t"}, v); };
-static_assert(can_scope_type<always_mw> && can_scope_value<always_mw> && !can_scope_type<ruvia::json_body<testing_facade_echo>> && !can_scope_value<ruvia::json_body<testing_facade_echo>>);
+concept has_host_registration = requires(ruvia::test_app& app) { app.use<mw>(); } ||
+    requires(ruvia::test_app& app, mw value) { app.use(value); } ||
+    requires(ruvia::test_app& app) { app.use_at<mw>({.prefix_ = "/t"}); } ||
+    requires(ruvia::test_app& app, mw value) { app.use_at({.prefix_ = "/t"}, value); };
+static_assert(!has_host_registration<ruvia::json_body<testing_facade_echo>>);
+static_assert(!has_host_registration<limited_mw>);
+struct zero_limit final {
+    static constexpr std::size_t ruvia_request_body_limit_bytes = 0;
+};
+static_assert(!ruvia::route_modifier<zero_limit>);
+
+TEST(Ruvia, testing_facade_executable_body_limit_tightens_group_admission) {
+    ruvia::test_app app;
+    app.routes([](ruvia::routes& r) {
+        auto group = r.group<ruvia::body_limit<32>>("/limited");
+        group.post<limited_mw>("/body", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+            co_return ruvia::response::body(co_await c.body().read_text());
+        });
+    });
+    const auto accepted = app.dispatch(ruvia::test_request::post("/limited/body").body(std::string(16, 'a')));
+    EXPECT_EQ(accepted.body(), std::string(16, 'a'));
+    EXPECT_EQ(accepted.header("X-Limited"), "yes");
+    const auto rejected = app.dispatch(ruvia::test_request::post("/limited/body").body(std::string(17, 'a')));
+    EXPECT_EQ(rejected.status(), ruvia::http_status::content_too_large);
+    EXPECT_FALSE(rejected.header("X-Limited").has_value());
+}
+
+struct trace_mw final {
+    static constexpr bool ruvia_runs_on_unmatched_requests = true;
+    std::string& trace_;
+    char tag_;
+    ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) const {
+        trace_.push_back(tag_);
+        if (tag_ == 'G' && c.request().query("stop") == "1") {
+            c.response().set(ruvia::response::text("stopped"));
+            co_return;
+        }
+        co_await next();
+        if (c.exception() && c.response().current() != nullptr) {
+            trace_.push_back('!');
+        }
+        trace_.push_back(tag_);
+    }
+};
+
+TEST(Ruvia, testing_facade_scoped_middleware_unwinds_only_entered_layers) {
+    std::string trace;
+    ruvia::test_app app;
+    app.use(trace_mw{trace, 'A'})
+        .use_at({.prefix_ = "/admin"}, trace_mw{trace, 'B'})
+        .use_at({.prefix_ = "/admin"}, trace_mw{trace, 'C'})
+        .use<stamp_mw>()
+        .use(trace_mw{trace, 'D'})
+        .use_at({.prefix_ = "/unused"}, trace_mw{trace, 'X'})
+        .use(trace_mw{trace, 'E'})
+        .on_error(&facade_error)
+        .routes([&trace](ruvia::routes& r) {
+        auto group = r.group("/:area", trace_mw{trace, 'F'});
+        group.use(trace_mw{trace, 'G'});
+        group.get("/item", [&trace](ruvia::buffered_context& c) {
+            trace.push_back('T');
+            if (c.request().query("fail") == "1") {
+                throw ruvia::http_protocol_error(ruvia::http_status::conflict, ruvia::static_text{"conflict"}, "conflict");
+            }
+            return ruvia::response::text("done");
+        }, trace_mw{trace, 'H'}, trace_mw{trace, 'I'}, trace_mw{trace, 'J'});
+    });
+    const auto check = [&app, &trace](std::string_view path, ruvia::http_status_code status, std::string_view expected) {
+        trace.clear();
+        const auto response = app.dispatch(ruvia::test_request::get(path));
+        EXPECT_EQ(response.status(), status) << path;
+        EXPECT_EQ(trace, expected) << path;
+    };
+    check("/%61dmin/item", ruvia::http_status::ok, "ABCDEFGHIJTJIHGFEDCBA");
+    check("/other/item", ruvia::http_status::ok, "ADEFGHIJTJIHGFEDA");
+    check("/admin/item?stop=1", ruvia::http_status::ok, "ABCDEFGFEDCBA");
+    check("/admin/item?fail=1", ruvia::http_status::conflict, "ABCDEFGHIJT!J!I!H!G!F!E!D!C!B!A");
+    check("/admin/missing", ruvia::http_status::not_found, "ABCDEEDCBA");
+    check("/other/missing", ruvia::http_status::not_found, "ADEEDA");
+}
+
+TEST(Ruvia, testing_facade_next_expires_on_return_and_rejects_second_await) {
+    using borrowed_next = std::optional<std::reference_wrapper<ruvia::next>>;
+    struct outer final {
+        borrowed_next& inner_;
+        ruvia::task<void> invoke(ruvia::context&, ruvia::next& next) const {
+            co_await next();
+            auto expired = std::exchange(inner_, {});
+            co_await expired.value().get()();
+        }
+    };
+    struct inner final {
+        borrowed_next& saved_;
+        ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) const {
+            saved_.emplace(next);
+            if (c.request().query("respond") == "1") {
+                c.response().set(ruvia::response::text("selected"));
+            }
+            auto once = next();
+            co_await std::move(once);
+            if (c.request().query("repeat") == "1") {
+                co_await std::move(once);
+            }
+        }
+    };
+
+    borrowed_next saved;
+    int calls = 0;
+    ruvia::test_app app;
+    app.use(outer{saved}).routes([&saved, &calls](ruvia::routes& r) {
+        r.get("/next", [&calls](ruvia::buffered_context&) {
+            ++calls;
+            return ruvia::response::text("once");
+        }, inner{saved});
+    });
+    EXPECT_EQ(body_of(app, ruvia::test_request::get("/next")), "once");
+    const auto repeated = app.dispatch(ruvia::test_request::get("/next?repeat=1"));
+    EXPECT_EQ(repeated.status(), ruvia::http_status::internal_server_error);
+    EXPECT_NE(repeated.body().find("next_called_multiple_times"), std::string_view::npos);
+    const auto after_response = app.dispatch(ruvia::test_request::get("/next?respond=1"));
+    EXPECT_EQ(after_response.status(), ruvia::http_status::internal_server_error);
+    EXPECT_NE(after_response.body().find("next_called_after_response"), std::string_view::npos);
+    EXPECT_EQ(calls, 2);
+}
 
 TEST(Ruvia, testing_facade_routing_params_head_reverse_urls_captures_and_typed_inputs) {
     const auto all_before = all_path_evals, on_before = on_path_evals;

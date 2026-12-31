@@ -202,23 +202,6 @@ std::shared_ptr<static_root_publisher_state> app_configuration::prepare_static_r
     return std::make_shared<static_root_publisher_state>(std::move(config));
 }
 
-void app_configuration::add_middleware(owned_middleware_descriptor&& descriptor) {
-    const auto& value = descriptor.descriptor_;
-    if (value.validated_model_type_key() != nullptr) {
-        throw std::invalid_argument("validator middleware binds to a route and cannot be app-wide");
-    }
-    if (value.request_body_limit() != 0) {
-        throw std::invalid_argument("body_limit binds to a route or group and cannot be app-wide");
-    }
-    middlewares_.push_back(std::move(descriptor));
-}
-
-std::vector<owned_middleware_descriptor> app_configuration::clear_middlewares() noexcept {
-    std::vector<owned_middleware_descriptor> retired;
-    retired.swap(middlewares_);
-    return retired;
-}
-
 void app_configuration::add_worker_state(worker_state_definition&& definition) {
     for (const auto& existing : worker_states_) {
         if (existing.type_key() == definition.type_key()) {
@@ -309,9 +292,9 @@ void dispatch_configuration<host_type>::require_editable() {
 }
 
 template <typename host_type>
-host_type& dispatch_configuration<host_type>::add_middleware(detail::owned_middleware_descriptor descriptor) {
-    return edit([&descriptor](detail::app_configuration& configuration) {
-        configuration.add_middleware(std::move(descriptor));
+host_type& dispatch_configuration<host_type>::add_middleware(detail::host_middleware_registration registration) {
+    return edit([&registration](detail::app_configuration& configuration) {
+        configuration.middlewares_.push_back(std::move(registration));
     });
 }
 
@@ -340,9 +323,9 @@ host_type& dispatch_configuration<host_type>::on_not_found(http_not_found_handle
 
 template <typename host_type>
 host_type& dispatch_configuration<host_type>::clear_middlewares() & {
-    std::vector<detail::owned_middleware_descriptor> retired;
+    std::vector<detail::host_middleware_registration> retired;
     return edit([&retired](detail::app_configuration& configuration) {
-        retired = configuration.clear_middlewares();
+        retired.swap(configuration.middlewares_);
     });
 }
 
