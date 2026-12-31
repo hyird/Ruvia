@@ -35,8 +35,7 @@
 #include "capability/worker_capabilities.h"
 #include "context/context_access.h"
 #include "host/runtime_control.h"
-#include "routing/app_routes.h"
-#include "routing/rate_limit.h"
+#include "routing/route_table.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/client_tcp_transport.h"
@@ -208,12 +207,12 @@ void worker_connections::adopt_socket(std::size_t listener_index, socket_owner a
 #endif
 void worker_connections::prepare(const compiled_route_plan* plan) {
     if (plan) {
-        prepared_routes candidate(*plan, options_);
+        route_table candidate(*plan);
         // A controller or middleware constructor can stop its own host.
         if (!http_server_worker_running(state_)) {
             throw std::logic_error("the worker is stopping");
         }
-        candidate.publish(routes_, capabilities_);
+        routes_.swap(candidate);
     }
     try {
         for (std::size_t index = 0; index < listeners_.size(); ++index) {
@@ -363,7 +362,7 @@ void worker_connections::prepare_listener(const listener_entry& entry, prepared_
 }
 void worker_connections::prepare_routes(const compiled_route_plan& plan) {
     assert(worker_.is_current() && !pending_routes_);
-    auto candidate = std::make_unique<prepared_routes>(plan, options_);
+    auto candidate = std::make_unique<route_table>(plan);
     if (!http_server_worker_running(state_)) {
         throw std::logic_error("the worker is stopping");
     }
@@ -373,7 +372,7 @@ void worker_connections::prepare_routes(const compiled_route_plan& plan) {
 void worker_connections::decide_routes(bool commit) noexcept {
     auto candidate = std::move(pending_routes_);
     if (candidate && commit) {
-        candidate->publish(routes_, capabilities_);
+        routes_.swap(*candidate);
     }
 }
 

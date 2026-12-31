@@ -6,8 +6,6 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
-#include <optional>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -26,11 +24,6 @@
 #include "ruvia/detail/worker_capacity.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_server.h"
-#include "ruvia/middleware.h"
-#include "ruvia/request_stream.h"
-#include "ruvia/routes.h"
-#include "ruvia/server_connection.h"
-#include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
 #include "server/connection/connection_lifecycle.h"
 #include "server/server_options.h"
@@ -229,7 +222,7 @@ application& append_app_hook_stopped(application& app, detail::app_state& state_
 }  // namespace
 
 // Every dispatch_configuration member funnels through this guard.
-void application::edit_configuration(function_ref<void(detail::app_configuration&)> edit) {
+void application::edit_configuration(function_ref<void(detail::app_configuration&)> edit) const {
     auto& state_value = *state_;
     std::lock_guard lock(state_value.mutex_);
     detail::ensure_app_not_running(state_value.lifecycle_.active(), "cannot change dispatch configuration while app is running");
@@ -264,21 +257,6 @@ application& application::load_dotenv(const std::filesystem::path& path, dotenv_
     };
     detail::load_dotenv_unlocked(state_value.mutex_, state_value.config_.env_, &path, options, ensure_stopped);
     return *this;
-}
-
-application& application::apply_routes(route_configurator configure) & {
-    require_stopped("cannot register routes while app is running");
-    auto staged = detail::stage_routes(configure);
-    return detail::mutate_stopped_app(*this, *state_, "cannot register routes while app is running", [&staged](detail::application_config& configuration) {
-        configuration.routes_.merge_from(std::move(staged));
-    });
-}
-
-application& application::clear_routes() & {
-    detail::route_collection retired;
-    return detail::mutate_stopped_app(*this, *state_, "cannot clear routes while app is running", [&retired](detail::application_config& configuration) {
-        retired = std::exchange(configuration.routes_, {});
-    });
 }
 
 application& application::set_workers(application_worker_config config) & {
@@ -382,18 +360,6 @@ application& application::set_callbacks(http_server_callbacks callbacks) & {
 void application::require_stopped(const char* running_message) const {
     std::lock_guard lock(state_->mutex_);
     detail::ensure_app_not_running(state_->lifecycle_.active(), running_message);
-}
-
-worker_capability_catalog application::capabilities() const {
-    std::lock_guard lock(state_->mutex_);
-    detail::ensure_app_not_running(state_->lifecycle_.active(), "cannot configure capability while app is running");
-    return state_->config_.capability_extensions_;
-}
-
-bool application::try_set_capabilities(const worker_capability_catalog& expected, worker_capability_catalog replacement) & {
-    std::lock_guard lock(state_->mutex_);
-    detail::ensure_app_not_running(state_->lifecycle_.active(), "cannot configure capability while app is running");
-    return state_->config_.capability_extensions_.try_swap(expected, replacement);
 }
 
 }  // namespace ruvia

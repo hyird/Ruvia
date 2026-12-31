@@ -323,6 +323,7 @@ TEST(Ruvia, https_selects_identity_by_exact_and_wildcard_sni_then_local_address)
                          .sni_ = {{.host_ = "*.example.test", .identity_ = pem_id(wildcard)}, {.host_ = "api.example.test", .identity_ = file_id(exact)}},
                          .local_addresses_ = {{.address_ = "::1", .identity_ = file_id(local)}},
                      }},
+            .dispatch_ = ruvia::http_dispatch::request_stream,
         },
     }});
     rt.call0(group.start(rt.w0()));
@@ -359,7 +360,7 @@ TEST(Ruvia, https_identities_are_replaced_at_runtime_for_new_handshakes) {
     const auto http_ep = http_res.endpoint(), https_ep = https_res.endpoint();
     const ruvia::listener_endpoint https{.address_ = "127.0.0.1", .port_ = https_ep.port()};
     const ruvia::tls_config worker_repl{.identities_ = ruvia::tls_fixed_identities{.primary_ = file_id(first)}};
-    ruvia::listen_config listener{.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = http_ep.port(), .https_ = {.port_ = https_ep.port(), .tls_ = worker_repl}}};
+    ruvia::listen_config listener{.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = http_ep.port(), .https_ = {.port_ = https_ep.port(), .tls_ = worker_repl, .dispatch_ = ruvia::http_dispatch::request_stream}}};
 #if defined(RUVIA_ENABLE_HTTP3)
     ruvia::test::udp_port_reservation udp_res(io);
     const auto http3_port = udp_res.endpoint().port();
@@ -532,7 +533,7 @@ TEST(Ruvia, certificate_library_mutations_selection_and_shared_hosts) {
         return in.offers_signature_algorithm(0x0403) ? 2 : 1;
     });
 
-    ruvia::listen_config group_cfg{.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = group_port.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_selected_identities{.store_ = store, .select_ = selector}}}};
+    ruvia::listen_config group_cfg{.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = group_port.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_selected_identities{.store_ = store, .select_ = selector}}, .dispatch_ = ruvia::http_dispatch::request_stream}};
     ruvia::listen_config single_cfg{.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = single_port.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_stored_identity{.store_ = store, .id_ = 1}}, .dispatch_ = ruvia::http_dispatch::request_stream}};
 #if defined(RUVIA_ENABLE_HTTP3)
     ruvia::test::udp_port_reservation group_udp(io), single_udp(io);

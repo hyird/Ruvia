@@ -19,11 +19,6 @@
 // table, the 429 rejection carried through error dispatch, and its headers.
 namespace ruvia::detail {
 
-enum class route_rate_limit_presence : std::uint8_t {
-    absent,
-    present,
-};
-
 // The counter family a decision consumes: the route a rule guards and the rule
 // declaration itself, so stacked rules on one route each keep their own count
 // and window.
@@ -87,8 +82,7 @@ private:
 // table capacity. Throws std::invalid_argument.
 void validate_rate_limit_config(const rate_limit_config& config);
 
-// One sliding-window table owned and accessed by exactly one
-// web_worker_runtime worker. Startup allocates every slot;
+// One sliding-window table per worker-local route table. Binding allocates every slot;
 // request-path lookup mutates ordinary worker-local state and performs no
 // allocation, locking, atomics, or cross-thread coordination. Keys are (route
 // scope, rule declaration, normalized remote address). Home slots come from a
@@ -97,14 +91,12 @@ void validate_rate_limit_config(const rate_limit_config& config);
 // counting.
 class rate_limiter final {
 public:
-    rate_limiter(std::optional<rate_limit_rule> default_rule_per_worker, route_rate_limit_presence route_rules, std::size_t capacity_value);
+    explicit rate_limiter(const std::optional<rate_limit_config>& config);
 
     rate_limiter(const rate_limiter&) = delete;
     rate_limiter& operator=(const rate_limiter&) = delete;
-
-    // Owner thread: adopts storage preallocated for the first routed listener.
-    // An already active table, including global-rate-limit counters, is kept.
-    void adopt_route_storage(rate_limiter& prepared) noexcept;
+    rate_limiter(rate_limiter&&) noexcept = default;
+    rate_limiter& operator=(rate_limiter&&) noexcept = default;
 
     [[nodiscard]] const std::optional<rate_limit_rule>& default_rule() const& noexcept RUVIA_LIFETIMEBOUND {
         return default_rule_per_worker_;

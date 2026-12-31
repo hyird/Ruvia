@@ -94,15 +94,6 @@ public:
     const ruvia::env& env() const&& = delete;
     application& load_dotenv(dotenv_options options = {}) & RUVIA_LIFETIMEBOUND;
     application& load_dotenv(const std::filesystem::path& path, dotenv_options options = {}) & RUVIA_LIFETIMEBOUND;
-    // Assembles domain route declarations (`void(ruvia::routes&)`) into this
-    // application before run(). Callable multiple times to compose route
-    // modules; clear_routes() drops previously registered routes while stopped.
-    template <detail::route_configurator_callable fn_type>
-    application& routes(fn_type&& configure) & RUVIA_LIFETIMEBOUND {
-        auto&& ref = configure;
-        return apply_routes(detail::bind_route_configurator(ref));
-    }
-    application& clear_routes() & RUVIA_LIFETIMEBOUND;
     // Validated as one unit; a stopped app only, like every setter below.
     application& set_workers(application_worker_config config) & RUVIA_LIFETIMEBOUND;
     application& set_server_config(server_config config) & RUVIA_LIFETIMEBOUND;
@@ -172,10 +163,6 @@ public:
     application& add_background_task(app_background_task task) & RUVIA_LIFETIMEBOUND;
     application& clear_background_tasks() & RUVIA_LIFETIMEBOUND;
     void require_stopped(const char* running_message = "cannot configure capability while app is running") const;
-    // An immutable snapshot, privately editable by the caller. Publication
-    // fails without overwriting another writer's intervening registration.
-    [[nodiscard]] worker_capability_catalog capabilities() const;
-    [[nodiscard]] bool try_set_capabilities(const worker_capability_catalog& expected, worker_capability_catalog replacement) &;
     // The app's start + wait: binds and serves until request_stop(), then returns
     // after every worker retired (a host's start() then shutdown()). May run again
     // after it returns. The first preparation, startup, or worker failure is
@@ -209,8 +196,7 @@ private:
     friend class dispatch_configuration<application>;
 
     // The dispatch_configuration guard: the app lock, and a stopped app.
-    application& apply_routes(route_configurator configure) &;
-    void edit_configuration(function_ref<void(detail::app_configuration&)> edit);
+    void edit_configuration(function_ref<void(detail::app_configuration&)> edit) const;
 
     struct activation;
     static application& instance();

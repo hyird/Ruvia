@@ -18,7 +18,6 @@
 #include "ruvia/context.h"
 #include "ruvia/env.h"
 #include "ruvia/http_client.h"
-#include "ruvia/rate_limiting.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -76,29 +75,12 @@ retained_io_token active_retained_io_token(asio::execution_context& context, con
     return asio::use_service<worker_retained_io_service>(context).token(worker);
 }
 
-namespace {
-
-[[nodiscard]] worker_ref require_worker_capabilities_worker(const worker_ref& worker_value) {
-    if (!worker_value.valid()) {
-        throw std::invalid_argument("worker capabilities require a valid worker");
-    }
-    return worker_value;
-}
-
-}  // namespace
-
-worker_capabilities::worker_capabilities(const event_loop_ref& loop, worker_capability_definitions definitions, const http_server_options& options) :
-    worker_(require_worker_capabilities_worker(loop.worker())),
-    io_(asio_context(loop)),
-    runtime_(loop, std::move(definitions.plan_), options.server_.http_client_worker_),
-    worker_state_definitions_(definitions.worker_states_),
-    rate_limiter_(options.rate_limit_ ? std::optional<rate_limit_rule>(options.rate_limit_->rule_) : std::nullopt,
-        route_rate_limit_presence::absent,
-        options.rate_limit_ ? options.rate_limit_->capacity_per_worker_ : default_rate_limit_capacity_per_worker),
+worker_capabilities::worker_capabilities(event_loop_ref loop, const http_server_options& options) :
+    loop_(std::move(loop)),
+    options_(options),
     worker_services_{
-        .worker_ = worker_,
+        .worker_ = loop_.worker(),
         .clients_ = worker_client_registry_view::detached(),
-        .rate_limiter_ = &rate_limiter_,
         .env_ = options.env_,
         .max_decoded_body_bytes_ = options.server_.max_buffered_body_bytes_,
         .request_target_policy_ = options.server_.request_target_policy_,
@@ -106,56 +88,59 @@ worker_capabilities::worker_capabilities(const event_loop_ref& loop, worker_capa
         .file_io_timeout_ = options.server_.write_timeout_,
         .handler_timeout_ = options.server_.handler_timeout_,
         .connection_failure_ = &options.connection_failure_,
-        .trusted_proxies_ = &options.trusted_proxies_,
-    } {
-}
+    } {}
 
 worker_capabilities::~worker_capabilities() {
     release_retained_io();
-    if (worker_states_) {
+    if (runtime_ || worker_states_) {
         std::terminate();
     }
 }
 
-task<void> worker_capabilities::start() {
-    // 独立宿主在构造后、启动前才安装代理配置。
-    if (worker_services_.trusted_proxies_->empty()) {
-        worker_services_.trusted_proxies_ = nullptr;
+task<void> worker_capabilities::start(worker_capability_definitions definitions) {
+    if (phase_ != phase::cold) {
+        throw std::logic_error("worker capabilities must start once before shutdown");
     }
-    worker_services_.states_ = &worker_states_.emplace(worker_state_definitions_);
     try {
-        co_await runtime_.start();
-        worker_services_.clients_ = runtime_.client_registries();
+        // A factory can synchronously stop its host. Only allow close_now()
+        // to interrupt the runtime once construction has finished.
+        runtime_.emplace(loop_, std::move(definitions.plan_), options_.server_.http_client_worker_);
+        if (phase_ == phase::closing) {
+            throw std::logic_error("worker stopped during capability construction");
+        }
+        worker_services_.trusted_proxies_ = options_.trusted_proxies_.empty() ? nullptr : &options_.trusted_proxies_;
+        worker_services_.states_ = &worker_states_.emplace(definitions.worker_states_);
+        if (phase_ == phase::closing) {
+            throw std::logic_error("worker stopped during state construction");
+        }
+        phase_ = phase::interruptible;
+        co_await runtime_->start();
+        worker_services_.clients_ = runtime_->client_registries();
     } catch (...) {
-        worker_services_.states_ = nullptr;
-        worker_states_.reset();
+        reset();
         throw;
     }
 }
 
-bool worker_capabilities::has_live_peer_dependencies() const noexcept {
-    return runtime_.has_live_peer_dependencies();
-}
-
 void worker_capabilities::activate_retained_io() {
-    if (!has_live_peer_dependencies() || retained_io_) {
+    if (!runtime_->has_live_peer_dependencies() || retained_io_) {
         return;
     }
-    auto& service = asio::use_service<worker_retained_io_service>(io_);
-    retained_io_lease lease(worker_);
+    auto& service = asio::use_service<worker_retained_io_service>(asio_context(loop_));
+    retained_io_lease lease(loop_.worker());
     if (!lease) {
         return;
     }
     auto& active = retained_io_.emplace(std::move(lease));
     retained_io_service_ = &service;
-    service.publish(this, worker_, active.token());
+    service.publish(this, loop_.worker(), active.token());
 }
 
 void worker_capabilities::release_retained_io() noexcept {
     if (!retained_io_) {
         return;
     }
-    if (worker_.valid() && retained_io_service_ != nullptr) {
+    if (loop_.valid() && retained_io_service_ != nullptr) {
         retained_io_service_->clear(this);
     }
     retained_io_service_ = nullptr;
@@ -164,26 +149,36 @@ void worker_capabilities::release_retained_io() noexcept {
 }
 
 void worker_capabilities::close_now() noexcept {
-    runtime_.close_now();
+    if (std::exchange(phase_, phase::closing) == phase::interruptible) {
+        runtime_->close_now();
+    }
+}
+
+void worker_capabilities::reset() noexcept {
+    phase_ = phase::closing;
+    worker_services_.clients_ = worker_client_registry_view::detached();
+    worker_services_.states_ = nullptr;
+    worker_states_.reset();
+    runtime_.reset();
 }
 
 void worker_capabilities::retire_immediately() noexcept {
-    runtime_.retire_immediately();
+    runtime_->retire_immediately();
     release_retained_io();
-    worker_services_.states_ = nullptr;
-    worker_states_.reset();
+    reset();
 }
 
 task<void> worker_capabilities::stop() {
+    if (!runtime_) {
+        co_return;
+    }
     try {
-        co_await runtime_.stop();
+        co_await runtime_->stop();
     } catch (...) {
-        worker_services_.states_ = nullptr;
-        worker_states_.reset();
+        reset();
         throw;
     }
-    worker_services_.states_ = nullptr;
-    worker_states_.reset();
+    reset();
 }
 
 connection_context_services worker_capabilities::make_connection_context_services(const stop_token& stop_token_value) {

@@ -59,7 +59,6 @@ struct listener_run final {
     listener_validation_options validation_;
     std::chrono::steady_clock::time_point key_origin_;
     bool observe_client_hello_;
-    const route_collection* routes_;
     const app_configuration& configuration_;
     compiled_route_plan_ptr_type& active_plan_;
     std::shared_ptr<static_root_publisher_state> static_root_{};

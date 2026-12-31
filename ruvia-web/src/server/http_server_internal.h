@@ -18,6 +18,7 @@
 #include "host/runtime_control.h"
 #include "routing/route_table.h"
 #include "ruvia/event_loop_ref.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/http_client_ip.h"
 #include "ruvia/http_server.h"
 #include "ruvia/inbound_buffer.h"
@@ -132,7 +133,7 @@ private:
     void require_open() const;
     void require_running() const;
     static void fail(void* target, const std::exception_ptr& error) noexcept;
-    [[nodiscard]] static task<void> prepare_start_owned(std::shared_ptr<http_server_state> self, const compiled_route_plan* plan, std::span<const listener_entry> entries, http_server_listener_sessions prepared);
+    [[nodiscard]] static task<void> prepare_start_owned(std::shared_ptr<http_server_state> self, const http_server_group_state& group, worker_capability_definitions capabilities, http_server_listener_sessions prepared);
     [[nodiscard]] static task<void> close_on_loop_stop(std::weak_ptr<http_server_state> owner);
     void finish_closed() noexcept;
     void subscribe_closed(runtime_control_completion::receipt receipt);
@@ -191,8 +192,7 @@ public:
     void stage(listen_config_source source, listener_stage operation);
     [[nodiscard]] owned_listen_configs own_listener_configs(listen_config_source source);
     void clear_staged();
-    void register_routes(route_configurator configure);
-    void clear_routes();
+    void edit_configuration(function_ref<void(app_configuration&)> edit);
     void clear_trusted_proxies();
     void trusted_proxies(trusted_proxy_config config);
     [[nodiscard]] task<void> start(worker_ref caller);
@@ -254,7 +254,7 @@ private:
     [[nodiscard]] task<void> build_callbacks(worker_ref caller);
     template <typename function_type>
     [[nodiscard]] static task<void> control(worker_ref caller, std::shared_ptr<http_server_state> worker, function_type function);
-    [[nodiscard]] static task<void> prepare_worker(worker_ref caller, std::shared_ptr<http_server_state> worker, const compiled_route_plan* plan, std::span<const listener_entry> entries, http_server_listener_sessions sessions, http_client_ip_extractor* proxies);
+    [[nodiscard]] task<void> prepare_worker(worker_ref caller, std::shared_ptr<http_server_state> worker, const worker_capability_definitions& capabilities, http_server_listener_sessions sessions, http_client_ip_extractor* proxies);
     [[nodiscard]] static task<void> open_prepared(std::shared_ptr<http_server_group_state> self, worker_ref caller);
     [[nodiscard]] static task<void> start_owned(std::shared_ptr<http_server_group_state> self, worker_ref caller);
     [[nodiscard]] static task<void> add_connection_service_owned(std::shared_ptr<http_server_group_state> self, worker_ref caller, owned_listen_configs input);
@@ -267,7 +267,8 @@ private:
     void require_running() const;
 
     // The sealed declarations outlive the plan and every worker borrowing it.
-    std::optional<route_collection> staged_routes_;
+    std::unique_ptr<app_configuration> configuration_{std::make_unique<app_configuration>()};
+    std::shared_ptr<static_root_publisher_state> static_root_;
     compiled_route_plan_ptr_type route_plan_;
     std::vector<std::shared_ptr<http_server_state>> workers_;
     http_server_callbacks_factory callbacks_factory_;
@@ -279,7 +280,7 @@ private:
     std::atomic<std::size_t> retiring_members_;
 #endif
     listener_control controls_;
-    std::mutex config_mutex_;
+    mutable std::mutex config_mutex_;
     std::vector<std::unique_ptr<owned_listen_configs>> staged_;
     std::vector<std::unique_ptr<owned_listen_configs>> staged_external_;
     std::optional<std::vector<http_client_ip_extractor>> staged_trusted_proxies_;

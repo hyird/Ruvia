@@ -16,7 +16,7 @@
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
 
-#include "routing/app_routes.h"
+#include "routing/route_table.h"
 #include "ruvia/http_server.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -311,7 +311,7 @@ private:
     asio::io_context& io_;
     const worker_ref& worker_;
     route_table& routes_;
-    std::unique_ptr<prepared_routes> pending_routes_;
+    std::unique_ptr<route_table> pending_routes_;
     worker_capabilities& capabilities_;
     http_server_options& options_;
     const stop_token& stop_token_;

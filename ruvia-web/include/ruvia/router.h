@@ -53,14 +53,6 @@ public:
     router(router&&) = delete;
     router& operator=(router&&) = delete;
 
-    // Assembles domain route declarations (`void(ruvia::routes&)`) onto this
-    // standalone worker-local router before freeze().
-    template <detail::route_configurator_callable fn_type>
-    router& routes(fn_type&& configure) & RUVIA_LIFETIMEBOUND {
-        auto&& ref = configure;
-        return apply_routes(detail::bind_route_configurator(ref));
-    }
-
     // Lend caller-owned per-worker state to the requests this router dispatches.
     template <typename state_type>
     router& bind_worker_state(state_type& state RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND {
@@ -93,7 +85,7 @@ private:
     }
 
     detail::router_state& editable_state();
-    router& apply_routes(route_configurator configure) &;
+    [[nodiscard]] detail::route_collection stage_routes(route_configurator configure);
     void edit_configuration(function_ref<void(detail::app_configuration&)> edit);
 
     std::shared_ptr<detail::router_state> state_;

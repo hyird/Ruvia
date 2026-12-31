@@ -170,7 +170,6 @@ private:
             .validation_ = {.worker_count_ = pin.worker_count(), .connection_ = static_cast<bool>(config.options_.connection_), .request_stream_ = static_cast<bool>(config.options_.request_stream_)},
             .key_origin_ = pin.runtime().tls_key_origin_,
             .observe_client_hello_ = static_cast<bool>(config.options_.tls_client_hello_),
-            .routes_ = &config.routes_,
             .configuration_ = config.configuration_,
             .active_plan_ = pin.runtime().route_plan_,
             .static_root_ = pin.runtime().static_root_,

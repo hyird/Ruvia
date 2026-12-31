@@ -110,7 +110,7 @@ ruvia::task<void> run_spa_fallback_test(const std::filesystem::path& root_dir, c
     }});
     server.append_listener(ruvia::listen_config{
         .address_ = "127.0.0.1",
-        .service_ = ruvia::http_service{.port_ = port},
+        .service_ = ruvia::http_service{.port_ = port, .dispatch_ = ruvia::http_dispatch::request_stream},
         .inherited_sockets_ = std::move(ephemeral).take_http_sockets(),
     });
     co_await server.start();
@@ -169,6 +169,7 @@ ruvia::task<void> run_insecure_tls_client_test(const ruvia::test::tls_identity& 
         .service_ = ruvia::https_service{
             .port_ = port,
             .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}},
+            .dispatch_ = ruvia::http_dispatch::request_stream,
         },
         .inherited_sockets_ = std::move(ephemeral).take_https_sockets(),
     });

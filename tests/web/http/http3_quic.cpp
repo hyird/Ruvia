@@ -327,9 +327,9 @@ public:
             return ruvia::tls_config{.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}}};
         };
         group_->set_listeners({
-            {.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = enabled_tcp_.endpoint().port(), .tls_ = tls(), .transport_ = ruvia::http3_service{.port_ = enabled_udp_.endpoint().port(), .early_data_ = true}}},
-            {.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = disabled_tcp_.endpoint().port(), .tls_ = tls(), .transport_ = ruvia::http3_service{.port_ = disabled_udp_.endpoint().port()}}},
-            {.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = retry_tcp_.endpoint().port(), .tls_ = tls(), .transport_ = ruvia::http3_service{.port_ = retry_udp_.endpoint().port(), .retry_ = true}}},
+            {.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = enabled_tcp_.endpoint().port(), .tls_ = tls(), .dispatch_ = ruvia::http_dispatch::request_stream, .transport_ = ruvia::http3_service{.port_ = enabled_udp_.endpoint().port(), .early_data_ = true}}},
+            {.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = disabled_tcp_.endpoint().port(), .tls_ = tls(), .dispatch_ = ruvia::http_dispatch::request_stream, .transport_ = ruvia::http3_service{.port_ = disabled_udp_.endpoint().port()}}},
+            {.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = retry_tcp_.endpoint().port(), .tls_ = tls(), .dispatch_ = ruvia::http_dispatch::request_stream, .transport_ = ruvia::http3_service{.port_ = retry_udp_.endpoint().port(), .retry_ = true}}},
         });
         auto loop = pool_.loop(0);
         loop.submit(group_->start(loop.worker())).take_value().take_value();

@@ -76,7 +76,7 @@ target_link_libraries(my_service PRIVATE ruvia::web)
 | `"ruvia/http3_quic_tls.h"` | [5.10](#api-http3-quic-tls-h) | `RUVIA_ENABLE_HTTP3` | QUIC-TLS 适配器：HTTP/3 的 TLS 上下文、单连接 TLS 会话与 ngtcp2 密码学回调 |
 | `"ruvia/quic_connection_id.h"` | [5.11](#api-quic-connection-id-h) | `RUVIA_ENABLE_HTTP3` | 按 worker 自路由的 QUIC 连接 ID 与无状态重置令牌 |
 | `"ruvia/routes.h"` | [6.1](#api-routes-h) | — | Laravel 风格路由声明（`ruvia::routes`、`ruvia::route_group`、`route_configurator`）与普通 `final` 控制器绑定 |
-| `"ruvia/dispatch_configuration.h"` | [6.2](#api-dispatch-configuration-h) | — | 宿主共享分发配置 `dispatch_configuration`（中间件、Worker 状态、回退处理器、限流与 `.install(...)`） |
+| `"ruvia/dispatch_configuration.h"` | [6.2](#api-dispatch-configuration-h) | — | 五种宿主共享的路由装配、中间件、Worker 状态、回退处理器、静态根、限流与 `.install(...)` |
 | `"ruvia/router.h"` | [6.3](#api-router-h) | — | 显式 worker 本地路由引擎（直接注册或经 `.routes(fn)` 装配） |
 | `"ruvia/route_handler.h"` | [6.4](#api-route-handler-h) | — | 拥有型路由处理器、返回类型约束与校验模型签名 |
 | `"ruvia/context.h"` | [7.1](#api-context-h) | — | 正交分面请求上下文 `context` / `buffered_context` / `stream_context` / `upgraded_context`（`request()` / `body()` / `response()` / `transport()`） |
@@ -227,7 +227,7 @@ flowchart LR
 - **连接亲和**：连接一经某 Worker 接纳，其 I/O、协议状态机、路由执行与定时器全程留在该 Worker；Worker 局部对象无需加锁。
 - **Per-Worker 实例**：控制器、中间件、`use_worker_state<T>()` 状态、已注册的 HTTP 客户端与 DB / Redis 连接池每个 Worker 各一份（[6.1](#api-routes-h)、[6.2](#api-dispatch-configuration-h)、[4.4](#api-worker-services-h)）。
 - **跨 Worker 通信**：经 `web_worker_ref::post`（[4.3](#api-web-worker-h)）或 core 的 [`worker_ref`](ruvia-core.md#api-worker-ref-h)；只传独立所有权数据或不可变快照。
-- **阻塞卸载**：阻塞或 CPU 密集工作经 `run_blocking(...)` 卸载到进程级阻塞池（`application::set_blocking_pool()` 配置）；闭包必须按值 / 移动持有全部数据，严禁在池线程访问 `context` 或任何 Worker 局部对象。
+- **阻塞卸载**：阻塞或 CPU 密集工作经 `run_blocking(...)` 卸载到 Worker 所用的阻塞池（应用经 `application::set_blocking_pool()` 配置，独立宿主由调用方循环提供）；闭包必须按值 / 移动持有全部数据，严禁在池线程访问 `context` 或任何 Worker 局部对象。
 - **独立宿主**：不使用 `application` 时，[`http_server`](#api-http-server-h) 系列宿主运行在调用方提供的 core 事件循环上，没有 `application_worker_config` 对应物。
 
 <a id="web-host-lifetime"></a>
@@ -237,13 +237,14 @@ flowchart LR
 | 宿主 | 配置时机 | 运行与停止 | 归属 |
 | --- | --- | --- | --- |
 | `application`（`ruvia::app()`） | setter 仅在停止态调用，运行中调用抛 `std::logic_error`；监听器运行期增删经 `listener_controls` | `run()` = 启动 + 等待；`request_stop()` 任意线程安全，直接断连、无排空阶段；返回后可再次 `run()` | [4.1](#api-app-h) |
-| `http_server` / `http_server_group` | 在所属事件循环上、`start()` 前暂存配置；运行期增删监听器 | `co_await start()` 启动全部暂存服务；`request_stop()` 任意线程；`co_await shutdown()` 停止接纳、直接关闭连接并 join 会话 | [5.1](#api-http-server-h) |
+| `http_server` / `http_server_group` | `start` 冷任务执行并封存配置前，且未请求停止；单循环宿主在所属循环配置，组可在启动循环前配置。运行期可增删监听器 | `co_await start()`（组传 `caller`）在各 Worker 上装配资源并启动暂存服务；`request_stop()` 任意线程；`co_await shutdown()`（组传 `caller`）断连并等待会话、托管能力和后台任务退役 | [5.1](#api-http-server-h) |
 | `db_client` / `redis_client`（可选数据特性） | 构造时绑定一个 core `event_loop_ref` | `connect()` 惰性单次启动；`request_stop()` 任意线程；`co_await shutdown()` 在绑定循环上 join 全部操作 | [18.1](#api-db-executor-h) / [20.1](#api-redis-executor-h) |
-| `test_app` | 构造即可用 | 无 socket，内存内分发 | [14.1](#api-test-app-h) |
+| `test_app` | 首次 `dispatch()` 前 | 无 socket，内存内分发 | [14.1](#api-test-app-h) |
+| `router` | 所属 Worker 上 `freeze()` 前 | 显式 `dispatch(stream)`，不管理监听器或客户端生命周期 | [6.3](#api-router-h) |
 
 - **左值宿主**：配置 setter 均为 `&` 限定，返回借用视图或执行器句柄的访问器采用 `const&`（或 `&`）限定并删除右值重载，防止在临时宿主上配置或借出悬垂句柄。
 - **宿主异步入口返回 `task<T>`**：请求上下文、请求流、流式读写、WebSocket、HTTP 隧道、原始连接、`router::dispatch` 与出站客户端的宿主绑定异步操作统一通过 [`capability_scope::attach`](ruvia-core.md#api-capability-scope-h) 注册到宿主操作域，返回单指针 `task<T>` 并在宿主退役时汇合。
-- **可选数据后端与能力扩展**：启用 SQL / Redis 编译期特性（[第 16 章](#web-data)）后，通过 `.install(ruvia::use_db(...))` / `.install(ruvia::use_redis(...))` 在 `application` / `test_app` 上注册 Worker 本地连接池，在请求中经 `ruvia::db(c)` / `ruvia::redis(c)` 获取执行器。已有客户端可经 `.install(ruvia::bind_client(client, alias))` 借给 `router` / `test_app`。也可在独立 [`worker_capability_catalog`](#api-worker-capability-h) 上组合后端、HTTP 与自定义能力，无需启动服务器。
+- **可选数据后端与能力扩展**：启用 SQL / Redis 编译期特性（[第 16 章](#web-data)）后，`application`、`http_server`、`http_server_group` 和 `test_app` 可通过 `.install(ruvia::use_db(...))` / `.install(ruvia::use_redis(...))` 注册 Worker 本地连接池，在请求中经 `ruvia::db(c)` / `ruvia::redis(c)` 获取执行器。已有客户端可经 `.install(ruvia::bind_client(client, alias))` 借给 `router` / `test_app`。也可在独立 [`worker_capability_catalog`](#api-worker-capability-h) 上组合后端、HTTP 与自定义能力，无需启动服务器。
 - **钩子**：`add_start_hook` / `add_stop_hook` 的运行时机与失败语义见 [4.1](#api-app-h)。
 - **配置值**：配置结构体字段以 `_` 结尾、支持指定初始化器；`borrowed_text` / `borrowed_span` 字段借用调用方存储，各入口复制所借内容的时机在其所有者小节注明。
 - **配置交接**：HTTP/Redis 已拥有的内部配置在注册项与连接池之间移动；跨 Worker 所需的独立副本保留。
@@ -359,7 +360,7 @@ int main() {
 | `process_signal_handlers_` | `process_signal_handler_policy` | `process_signal_handler_policy::external_owner` | 见上 |
 | `worker_queue_capacity_` | `std::size_t` | `1024` | 每个 worker 跨线程任务队列上限；`0` 或超过 `SIZE_MAX / 2` 时，`set_workers()` 抛 `std::invalid_argument` |
 
-**`static_root_publisher_config`**（定义于 [`"ruvia/static_root.h"`](#api-static-root-h)）—— [`set_static_root`](#api-dispatch-configuration-h) 与独立 `static_root_publisher` 共用的文档根配置。传配置给 `application` 时，每次 `run()` 重新扫描，默认由应用周期刷新；传入已构建的发布者时，刷新由调用方驱动。
+**`static_root_publisher_config`**（定义于 [`"ruvia/static_root.h"`](#api-static-root-h)）—— [`set_static_root`](#api-dispatch-configuration-h) 与独立 `static_root_publisher` 共用的文档根配置。传配置时，应用每次 `run()`、独立宿主在 `start`、`test_app` 在首次 `dispatch()` 扫描；传入已构建的发布者时，刷新由调用方驱动。各宿主的[刷新归属](#api-static-root-h)见第 10 章。
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
@@ -376,7 +377,7 @@ int main() {
 
 #### 4.1.2 `class application final : public listener_controls, public dispatch_configuration<application>`
 
-继承成员：`listener_controls` 的 `prepare_listeners`、`add_listener`、`remove_listener`、`wait_connections_closed`、`replace_tls_identities`、`close_connection`、`duplicate_listener_sockets`（非 Windows）、`stats`，见 [`"ruvia/http_server.h"`](#api-http-server-h)；运行中可用，增删的监听在之后的 `run()` 中保持。`stats()` 在 `run()` 启动 worker 前与返回后全为零，可在停止钩子中安全调用。`dispatch_configuration<application>` 的 `install`、`use`（类型模板与按值实例重载）、`use_at`（类型模板与按值实例重载）、`use_worker_state`、`on_error` / `clear_error_handler` / `on_error_at`、`on_not_found` / `clear_not_found_handler` / `on_not_found_at`、`set_rate_limit` / `clear_rate_limit` 见 [`"ruvia/dispatch_configuration.h"`](#api-dispatch-configuration-h)，仅停机态可用。
+继承成员：`listener_controls` 的 `prepare_listeners`、`add_listener`、`remove_listener`、`wait_connections_closed`、`replace_tls_identities`、`close_connection`、`duplicate_listener_sockets`（非 Windows）、`stats`，见 [`"ruvia/http_server.h"`](#api-http-server-h)；运行中可用，增删的监听在之后的 `run()` 中保持。`stats()` 在 `run()` 启动 worker 前与返回后全为零，可在停止钩子中安全调用。`routes` / `clear_routes`、中间件、Worker 状态、回退处理器、静态根、限流及 `install` 继承自 [`dispatch_configuration<application>`](#api-dispatch-configuration-h)，仅停机态可配置。
 
 配置、启动与停止入口均为 `&` 限定：应用是进程单例，只能经 `app()` 返回的左值配置与驱动，不可对右值 `application` 表达式调用。
 
@@ -635,7 +636,7 @@ else if (!result.ok()) { /* 按状态处理未交付结果 */ }
 
 源码：[../ruvia-web/include/ruvia/worker_capability.h](../ruvia-web/include/ruvia/worker_capability.h)
 
-`worker_capability_catalog` 按类型保存每 Worker 的构造工厂，可独立使用，也可通过 `application` / `test_app` 的 `capabilities()` 取得可单独编辑的快照。`provide<T, Providers...>(factory)` 注册或替换 `T`；`Providers...` 是显式依赖，顺序即工厂参数顺序。`compile()` 在调用任何工厂前拒绝缺失依赖、自依赖与环（`std::invalid_argument`），生成不可变的 `worker_capability_plan`；同时就绪的能力按注册顺序启动。复制或继续修改目录不改变已编译的计划。
+`worker_capability_catalog` 按类型保存每 Worker 的构造工厂，可独立使用，也可通过 `application`、`http_server`、`http_server_group` 或 `test_app` 的 `capabilities()` 取得可单独编辑的快照。`provide<T, Providers...>(factory)` 注册或替换 `T`；`Providers...` 是显式依赖，顺序即工厂参数顺序。`compile()` 在调用任何工厂前拒绝缺失依赖、自依赖与环（`std::invalid_argument`），生成不可变的 `worker_capability_plan`；同时就绪的能力按注册顺序启动。复制或继续修改目录不改变已编译的计划。
 
 ```cpp
 struct counters final {
@@ -668,7 +669,7 @@ ruvia::task<void> run_on_worker(ruvia::event_loop_ref loop, std::size_t& result)
 - **工厂与寿命**：目录拥有工厂，工厂应可作为 `const` 调用，返回非空 `std::unique_ptr<T>`。`worker_capability_context::loop_` 在实例析构前有效，`http_client_worker_` 只在构造期间借用。工厂可借用上游 `Providers&...` 至自身汇合完成。构造阶段只建立实例，不启动异步工作；构造失败时按逆序析构已建实例。
 - **启动与停机**：`T` 提供 `void close_now() noexcept`，可选 `task<void> connect()`、`task<void> join()`（需先退休操作域时用 `join_after_operations()`）。在所属 Worker 上 `co_await runtime.start()`，按依赖顺序建连；失败或启动中调用 `close_now()` 时立即关闭所有能力，逆序汇合后传播启动错误。正常 `close_now()` 立即中断没有依赖方的能力；`co_await runtime.stop()` 等本运行时的操作域退休，逆序关闭并汇合，上游直到所有依赖方汇合后才关闭。`start()` 和 `stop()` 不可重叠；成功启动后必须在析构前完成 `stop()`，业务异常出口也一样。多次完成后的 `stop()` 不重复汇合。
 - **组合后端**：目录与宿主共用 `.install(ruvia::use_http_client(...))`、`.install(ruvia::use_db(...))`、`.install(ruvia::use_redis(...))`，同类别名替换保留注册位置。SQL 查询缓存引用的 Redis 别名必须在 `compile()` 时存在，注册先后不限。移除或替换最后一个 Redis 缓存配置后不再依赖 Redis。独立运行时可传第三个构造参数 `http_client_worker_config`；启动后用 `runtime.http_client(alias)`、`ruvia::db(runtime)`、`ruvia::redis(runtime)`。
-- **原子发布**：把一组变更写在 `host.install([](ruvia::worker_capability_catalog& next) { ... })` 中。`application` / `test_app` 在快照副本上调用安装器，成功才发布；独立 `catalog.install(...)` 也在异常时保留原目录。连续两次 `install` 则分两次发布。`application` 在锁外执行变更，在锁内检查停机状态与快照身份并交换；写入冲突时会重放，所以目录安装器须可作为 `const` 调用且没有外部副作用。不可重放时用 `auto old = host.capabilities(); auto next = old;`，修改 `next` 后检查 `host.try_set_capabilities(old, std::move(next))`。见[成组注册示例](../examples/redis_core.cpp)。
+- **原子发布**：把一组变更写在 `host.install([](ruvia::worker_capability_catalog& next) { ... })` 中。上述四种宿主在快照副本上调用目录安装器，成功才发布；独立 `catalog.install(...)` 也在异常时保留原目录。连续两次 `install` 分两次发布。写入冲突时会在新快照上重放，所以目录安装器须可作为 `const` 调用且没有外部副作用。不可重放时用 `auto old = host.capabilities(); auto next = old;`，修改 `next` 后检查 `host.try_set_capabilities(old, std::move(next))`。快照已被替换时返回 `false`，不覆盖新配置；超出[宿主配置期](#api-dispatch-configuration-h)读取或发布均抛 `std::logic_error`。见[成组注册示例](../examples/redis_core.cpp)。
 - **宿主安装器**：能直接接受宿主引用的安装器优先且只调用一次，不自动回滚它执行的多项宿主操作。需要目录发布语义时，显式写出 `worker_capability_catalog&` 参数，不用通用的 `auto&`。
 - **借用客户端**：`router` 和 `test_app` 用 `.install(ruvia::bind_client(client))` 借入默认客户端，或用 `.install(ruvia::bind_client(client, "api"))` 指定别名。安装前借用别名，安装时复制别名，不复制客户端。客户端必须属于同一 Worker，且在全部相关请求结束前保持可用。空别名、跨 Worker、同一类型重复绑定同一别名均抛 `std::invalid_argument`。请求和子请求先查借用的类型与别名，未命中再查宿主；不同类型可同名。
 
@@ -827,7 +828,7 @@ ruvia::app()
 
 | 枚举值 | 说明 |
 | --- | --- |
-| `routes` | 经应用路由、中间件与控制器服务 HTTP；只有 `application` 有路由，`http_server` / `http_server_group` 拒绝（其 `request_stream` 回调可 `co_await router::dispatch()`） |
+| `routes` | 默认值。`application`、`http_server`、`http_server_group` 均使用宿主的路由、中间件、控制器和未命中处理 |
 | `request_stream` | 每个 HTTP 请求（HTTP/1.1、HTTP/2、HTTP/3）以 `request_stream` 交给 `http_server_callbacks::request_stream_`（[`"ruvia/request_stream.h"`](#api-request-stream-h)） |
 
 **动态端口**：`bind_ephemeral_tcp_listener(address, worker_count, ipv6_only)` 默认绑定 `127.0.0.1`、一个 Worker，由系统选择端口。返回的 `ephemeral_tcp_listener` 只可移动，用 `port()` 获取端口。将 `std::move(bound).take_http_sockets()` 或 `std::move(bound).take_https_sockets()` 的结果交给 `listen_config::inherited_sockets_`，无需关闭后重新绑定。未转移的 socket 在持有者析构时关闭。
@@ -845,12 +846,14 @@ ruvia::app()
 
 | `service_` 取值 | 配置与行为 |
 | --- | --- |
-| `http_service` | 明文 `port_`、可选 `dispatch_`、`bool proxy_protocol_`（默认 `false`） |
-| `https_service` | TLS `port_`、[`tls_config tls_`](#api-tls-config-h)、可选 `dispatch_` 和 `transport_`。后者是互斥的 `std::variant`：默认 `std::monostate` 表示直接接入 TCP，`proxy_protocol{}` 强制 PROXY 前缀，或在启用 HTTP/3 的构建中指定 `http3_service` |
-| `mixed_http_service` | 明文 `http_port_` 与 `https_service https_` 共用分派和 PROXY 策略。仅此类型提供 `bool auto_https_redirect_`（默认 `false`）：开启后只有明文连接重定向到 `https_.port_`，TLS 和配对 HTTP/3 正常服务。两端口同号时共享一个监听，否则分别绑定 |
+| `http_service` | 明文 `port_`、`http_dispatch dispatch_`（默认 `http_dispatch::routes`）、`bool proxy_protocol_`（默认 `false`） |
+| `https_service` | TLS `port_`、[`tls_config tls_`](#api-tls-config-h)、`http_dispatch dispatch_`（默认 `http_dispatch::routes`）和 `transport_`。后者是互斥的 `std::variant`：默认 `std::monostate` 表示直接接入 TCP，`proxy_protocol{}` 强制 PROXY 前缀，或在启用 HTTP/3 的构建中指定 `http3_service` |
+| `mixed_http_service` | 明文 `http_port_` 与 `https_service https_` 两端共用 `https_.dispatch_` 和 PROXY 策略。仅此类型提供 `bool auto_https_redirect_`（默认 `false`）：开启后只有明文连接重定向到 `https_.port_`，TLS 和配对 HTTP/3 正常服务。两端口同号时共享一个监听，否则分别绑定 |
 | `connection_service` | `port_`、`std::optional<connection_tls> tls_`、`bool proxy_protocol_`（默认 `false`）。不解析 HTTP，每个连接以字节流 [`server_connection`](#api-server-connection-h) 交给 `http_server_callbacks::connection_`。无 `tls_` 时只服务明文；有则 `port_` 为 TLS 端口，握手完成后才交给回调。没有 HTTP 分派、重定向或 HTTP/3 选项 |
 
-- **HTTP 分派**：`dispatch_` 为 `std::optional<http_dispatch>`。省略时，`application` 和 `start()` 时已装配 `.routes(fn)` 的独立宿主使用 `routes`；其他独立宿主使用 `request_stream`。显式选择只作用于该服务，同一宿主可分别提供路由和自定义请求流服务。独立宿主未装配路由却显式选择 `routes`，或宿主缺少所选回调，加载时抛 `std::invalid_argument`，不回退到另一种分派。原始连接须显式选用 `connection_service`。
+- **HTTP 分派与迁移**：`dispatch_` 不再是可选值。原先传 `std::nullopt` 的位置应省略该字段或填入具体枚举值。要调用 `request_stream_`，须在相应服务上显式写 `.dispatch_ = ruvia::http_dispatch::request_stream`，只提供回调不会切换分派。原始连接使用 `connection_service`。加载服务时缺少所需的 `request_stream_` 或 `connection_`，抛 `std::invalid_argument`，不回退到其他分派。
+- **空路由表**：无论宿主类型、是否提供回调、是否调用过 `routes(fn)`，省略 `dispatch_` 与显式 `http_dispatch::routes` 等价。未登记路由或调用 `clear_routes()` 后仍走正常的未命中处理，可由静态根或 `on_not_found` / `on_not_found_at` 应答，默认返回 404。
+- **分派与 Worker 资源**：同一宿主可提供不同分派的服务。显式请求流和原始连接不执行宿主路由、中间件、路由分发的限流、静态根或回退处理器。`use_worker_state` 和目录安装的能力属于整个 Worker，即使没有路由服务也随 Worker 装配和退役；请求流可直接通过 `stream.worker_state<T>()` 等接口使用它们。
 - **`connection_tls`**：`config_` 是 `tls_config`；可选 `plaintext_port_` 同时启用明文，同号按首字节分流，异号各自绑定。仅这里提供 `std::vector<std::string> alpn_`：每项 1..255 字节，按服务器偏好排序，空列表默认 `h2`、`http/1.1`。客户端提供 ALPN 却无交集时以 `no_application_protocol` 失败；未提供则握手成功但不选择协议。
 - **`http3_service`**（仅 `RUVIA_ENABLE_HTTP3`）：`port_` 指定 QUIC UDP 端口，复用 HTTPS 身份，仅用 TLS 1.3 与 ALPN `h3`。`std::chrono::seconds alt_svc_max_age_` 默认 24 小时，须为正。`bool early_data_` 启用可重放的 0-RTT（不安全方法返回 425）；`bool retry_` 要求无状态 Retry 地址验证，两者均默认 `false`。HTTP/3 与 PROXY 不能同时配置。
 - **PROXY 头**：上限 4096 字节（v1 为 107 字节）；绝对期限取 `header_completion_timeout_` 与已设 `request_header_timeout_` 的较小值。PROXY 命令的源成为该连接对所有使用方的远端（准入、打开/关闭事件、`connection_info`、访问日志、限流、可信代理判定）；`LOCAL` 命令或无 IP 端点的地址族保留真实对端；本端保持 socket 的地址。
@@ -976,20 +979,30 @@ co_await std::move(prepared).activate();
 
 #### 5.1.10 `template <typename derived_type> class standalone_host_configuration` —— 独立宿主共享启动前配置与停止面
 
-`http_server` 与 `http_server_group` 共用的 CRTP 基类（构造与析构私有，仅派生的独立宿主可用；成员函数在库内实现并针对两种宿主显式实例化）。提供全部启动前监听/可信代理配置链式接口与任意线程可调用的 `request_stop()`；每个入口均为 `&` 限定。
+`http_server` 与 `http_server_group` 直接公开继承此基类，取得启动前监听、可信代理配置和任意线程可调用的 `request_stop()`。两者还分别直接公开继承 [`dispatch_configuration<自身>`](#api-dispatch-configuration-h)，由它提供 `routes(fn)` / `clear_routes()` 等分发配置。
+
+- **配置期限**：`http_server` 在所属循环上配置，`http_server_group` 可在任意线程配置。仅取得 `start()` / `start(caller)` 返回的冷任务不封存配置；任务实际执行并封存后或已请求停止后，配置、读取和条件发布能力目录均抛 `std::logic_error`。`shutdown` 不重新开放配置。
+- **Worker 装配与收尾**：启动时在各成员 Worker 上创建本地状态和已安装的能力。启动失败先关闭并汇合已准备的资源再传播异常；正常退出时等待 `shutdown`，让会话、能力和托管刷新任务退役后再停止调用方的循环与阻塞池。仅调用 `request_stop()` 不等于已完成收尾。
+
+两种独立宿主都支持以下[能力目录](#api-worker-capability-h)接口：
+
+| 声明 | 说明 |
+| --- | --- |
+| `worker_capability_catalog capabilities() const` | 取当前目录快照；编辑副本不会改变宿主 |
+| `bool try_set_capabilities(const worker_capability_catalog& expected, worker_capability_catalog replacement) &` | 仅在当前快照仍是 `expected` 时发布 `replacement`，快照冲突返回 `false` |
+
+`standalone_host_configuration` 的成员：
 
 | 声明 | 说明 |
 | --- | --- |
 | `derived_type& append_listener(listen_config config) & RUVIA_LIFETIMEBOUND` | 仅 `start()` 前（`http_server` 于所属循环，`http_server_group` 任意线程）：追加单个暂存监听配置，不加载凭据；重复端点抛 `std::invalid_argument`，不改变已暂存配置；`start()` 后调用同步抛 `std::logic_error`；`start()` 加载并检查（含 `dispatch_`）；运行期新增用 `add_listener()` |
 | `derived_type& set_listeners(argument_list<listen_config> configs) & RUVIA_LIFETIMEBOUND` | 仅 `start()` 前：原子替换整组已暂存监听配置；空列表或验证失败抛 `std::invalid_argument`，不改变已暂存配置；清空用 `clear_listeners()`；`start()` 后调用同步抛 `std::logic_error` |
 | `derived_type& clear_listeners() & RUVIA_LIFETIMEBOUND` | 仅 `start()` 前：清空全部已暂存监听配置；`start()` 后调用同步抛 `std::logic_error` |
-| `template <detail::route_configurator_callable fn_type> derived_type& routes(fn_type&& configure) & RUVIA_LIFETIMEBOUND` | 仅 `start()` 前：装配领域路由声明函数 `void(ruvia::routes&)`，可多次组合。未指定分派的 HTTP 服务默认走路由；需要自定义 `request_stream_` 回调的服务显式指定 `http_dispatch::request_stream` |
-| `derived_type& clear_routes() & RUVIA_LIFETIMEBOUND` | 仅 `start()` 前：清空已装配的路由声明 |
 | `derived_type& set_trusted_proxies(trusted_proxy_config config) & RUVIA_LIFETIMEBOUND` | 仅 `start()` 前：原子替换每个 worker 的可信代理集合，非法 CIDR 同步抛 `std::invalid_argument` 且不改变原值，`start()` 后调用同步抛 `std::logic_error`；空配置不信任转发头 |
 | `derived_type& clear_trusted_proxies() & RUVIA_LIFETIMEBOUND` | 仅 `start()` 前：清空可信代理集合，`start()` 后调用同步抛 `std::logic_error` |
 | `void request_stop() & noexcept` | 任意线程：只停止本宿主，不影响循环上无关工作；析构请求相同停止；`shutdown()` 也会先请求停止再等待退役 |
 
-#### 5.1.11 `class http_server final : public standalone_host_configuration<http_server>` —— 单循环独立宿主
+#### 5.1.11 `class http_server final : public standalone_host_configuration<http_server>, public dispatch_configuration<http_server>` —— 单循环独立宿主
 
 运行在调用方拥有的一个事件循环上；不涉及 `application`、控制器注册表、业务线程或进程信号处理；Windows 监听复用专用原生 acceptor。`server_config` 的限额作用于这一个 worker。宿主拥有回调直到所有会话退役，在 shutdown join 全部会话后于该循环上释放。宿主地址被会话与冷任务引用，因此不可复制、不可移动；启动前监听/可信代理配置（`append_listener`、`set_listeners`、`clear_listeners`、`set_trusted_proxies`、`clear_trusted_proxies`）与 `request_stop()` 继承自 `standalone_host_configuration<http_server>`（[5.1.10](#api-http-server-h)）；控制与生命周期入口均为 `&`（或 `const&`）限定，须在具名左值宿主上调用。
 
@@ -1004,7 +1017,7 @@ co_await std::move(prepared).activate();
 | `task<prepared_listener> prepare_listeners(argument_list<listen_config> configs) &` | 整批准备、共享一次提交/回滚，全部就绪后返回；地址/TLS 配置在调用时复制，继承 socket 所有权同时转入（含冷任务） |
 | `task<void> add_listener(listen_config config) &` | 运行期新增 |
 | `task<void> replace_listener(const listener_endpoint& endpoint, listen_config config, listener_remove_options options = {}) &` | 所属循环、运行中：与 `listener_controls` 相同的整组替换和失败回滚 |
-| `task<void> add_connection_service(listen_config config) &` | 暂存或新增不绑定监听 socket 的 TCP/TLS 服务，由配置的 TCP 端点标识供 `adopt()` 使用。启动前只保留端点和配置，`start()` 才按最终路由声明确定分派、检查回调并加载凭据。`set_listeners()` / `clear_listeners()` 不移除这些服务。HTTP/3、继承监听与自动重定向须用 `append_listener()` / `set_listeners()` |
+| `task<void> add_connection_service(listen_config config) &` | 暂存或新增不绑定监听 socket 的 TCP/TLS 服务，由配置的 TCP 端点标识供 `adopt()` 使用。启动前只保留端点和配置，不封存路由；`start()` 按所选服务检查回调并加载凭据。`set_listeners()` / `clear_listeners()` 不移除这些服务。HTTP/3、继承监听与自动重定向须用 `append_listener()` / `set_listeners()` |
 | `void adopt(const listener_endpoint& service, native_socket socket, adopt_options options = {}) &` | 所属循环、`start()` 后：接管已连接 socket（失败也接管并关闭）；socket 不得已关联其他 Windows IOCP，先绑定到本循环；以与自身接受连接相同的准入、PROXY、TLS、预算、超时与会话驱动服务 `service` 命名的任何运行中 TCP 服务 |
 | `task<void> start() &` | 所属循环：一次启动所有暂存服务；失败先关闭并 join 已准备资源再传播；空宿主可启动后再添加服务 |
 | `task<void> remove_listener(const listener_endpoint& endpoint, listener_remove_options options = {}) &` | 所属循环、运行中：同 `listener_controls` |
@@ -1021,7 +1034,10 @@ co_await std::move(prepared).activate();
 ```cpp
 ruvia::task<void> serve(ruvia::event_loop_ref loop, ruvia::stop_token stop) {
     ruvia::http_server server(loop, {.request_stream_ = &answer});
-    server.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = 8080}});
+    server.append_listener({
+        .address_ = "127.0.0.1",
+        .service_ = ruvia::http_service{.port_ = 8080, .dispatch_ = ruvia::http_dispatch::request_stream},
+    });
     co_await server.start();
     (void)co_await ruvia::sleep_until(server.worker(),
         std::chrono::steady_clock::time_point::max(), stop);
@@ -1029,10 +1045,10 @@ ruvia::task<void> serve(ruvia::event_loop_ref loop, ruvia::stop_token stop) {
 }
 ```
 
-- **阻塞池**：启动纯明文服务不需要池。TLS 凭据、CA 与上下文准备，以及运行期首次编译路由，需要所属循环借用 `blocking_pool`；缺池或拒绝时传播失败，不退回 worker 同步执行。
-- **借用出站与状态**：同循环的 `http_client`、`db_client`、`redis_client` 与每 worker 状态由调用方拥有，经 [`router`](#api-router-h) 的 `bind_*` 入口借给路由请求。
+- **阻塞池**：上例的明文请求流服务本身不需要池。TLS 凭据、CA 与上下文准备、运行期首次编译路由以及[托管静态根](#api-static-root-h)的初始扫描需要所属循环借用 `blocking_pool`；缺池或拒绝时传播失败，不退回 Worker 同步执行。安装的客户端还须满足各自的启动要求。
+- **出站与状态**：可直接在 `server` 上用 `install` 注册 Worker 能力、用 `use_worker_state` 注册状态工厂。要借用已有客户端或状态，可在上例的请求流回调中显式分发到同 Worker 的 [`router`](#api-router-h)。
 
-#### 5.1.12 `class http_server_group final : public listener_controls, public standalone_host_configuration<http_server_group>` —— 多循环共享服务
+#### 5.1.12 `class http_server_group final : public listener_controls, public standalone_host_configuration<http_server_group>, public dispatch_configuration<http_server_group>` —— 多循环共享服务
 
 | 声明 | 说明 |
 | --- | --- |
@@ -1040,7 +1056,7 @@ ruvia::task<void> serve(ruvia::event_loop_ref loop, ruvia::stop_token stop) {
 
 同一服务部署在调用方拥有的多个循环上。同步配置无需驱动循环；异步控制挂起时不阻塞成员循环并在显式 caller worker（可为成员）恢复；须驱动存活循环直到 shutdown 完成。`request_stop()` 从不停止调用方循环；任一成员退役停止整组。只有 `start()` 会在准备监听前依次构造回调，并在返回或抛错前销毁工厂。每个成员须设置相同的回调成员（比较有无，不比较目标），否则抛 `std::invalid_argument`；共享的线程安全目标仍受支持。工厂抛出时启动失败并关闭全部成员，已构造的回调像 shutdown 时一样在会话后于各自循环退役。同一监听的 TLS 票据密钥、QUIC secret 与 CID 目录在组内共享；Windows 共用一个原生 acceptor。
 
-宿主地址被成员会话与冷任务引用，因此不可复制、不可移动；继承 `listener_controls` 与 `standalone_host_configuration<http_server_group>` 全部成员。控制与生命周期入口均为 `&`（或 `const&`）限定，须在具名左值宿主上调用。
+宿主地址被成员会话与冷任务引用，因此不可复制、不可移动；除两种独立宿主共有的配置面外，还直接公开继承 `listener_controls`。控制与生命周期入口均为 `&`（或 `const&`）限定，须在具名左值宿主上调用。传入静态根配置时，初始扫描使用 `start(caller)` 的 `caller` 阻塞池，周期刷新只用首个成员 `worker(0)` 的阻塞池，两者可以不同。
 
 | 声明 | 说明 |
 | --- | --- |
@@ -1064,10 +1080,16 @@ const std::array loops{runtime.loop(0), runtime.loop(1)};
 ruvia::http_server_group server(loops, [](const ruvia::worker_ref&) {
     return ruvia::http_server_callbacks{.request_stream_ = &answer};
 });
-server.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = 8080}});
+server.append_listener({
+    .address_ = "127.0.0.1",
+    .service_ = ruvia::http_service{.port_ = 8080, .dispatch_ = ruvia::http_dispatch::request_stream},
+});
 runtime.start();
 const auto startup = [&]() -> ruvia::task<void> { co_await server.start(loops[0].worker()); };
 loops[0].submit(startup()).take_value().take_value();  // 仅外部控制线程阻塞
+// 服务结束时，保持成员循环运行，直到 shutdown 完成。
+const auto shutdown = [&]() -> ruvia::task<void> { co_await server.shutdown(loops[0].worker()); };
+loops[0].submit(shutdown()).take_value().take_value();
 ```
 
 **三种宿主的生命周期动词**
@@ -1645,7 +1667,7 @@ listen_cfg.tls_.identities_ = ruvia::tls_stored_identity{.store_ = store, .id_ =
 
 ## 6. 路由与控制器
 
-[`routes.h`](#api-routes-h) 提供 Laravel 风格的显式路由声明面 `ruvia::routes` 与作用域分组 `ruvia::route_group`，统一供五大宿主（`application`、`http_server`、`http_server_group`、`test_app`、`router`）通过 `host.routes(fn)` 装配普通 `final` 控制器或可调用处理器；[`router.h`](#api-router-h) 提供可独立挂在 `request_stream` 上的 worker 本地显式路由器。全部入口共享[处理器与模型签名](#api-route-handler-h)与同一路由注册实现；宿主的中间件、Worker 状态、回退处理器与限流由 [`dispatch_configuration.h`](#api-dispatch-configuration-h) 单独提供。
+[`routes.h`](#api-routes-h) 提供 Laravel 风格的显式路由声明面 `ruvia::routes` 与作用域分组 `ruvia::route_group`。五种宿主通过 [`dispatch_configuration`](#api-dispatch-configuration-h) 的 `routes(fn)` / `clear_routes()` 装配或清空路由，共用[处理器与模型签名](#api-route-handler-h)。[`router.h`](#api-router-h) 还提供可独立挂在 `request_stream` 上的 Worker 本地显式路由器。
 
 <a id="api-routes-h"></a>
 
@@ -1755,15 +1777,18 @@ inline void user_routes(ruvia::routes& r) {
 
 #### 6.2.1 `template <typename host_type> class dispatch_configuration`
 
-宿主共享的分发配置：中间件、per-worker 状态、静态目录、回退处理器、宿主级限流与扩展安装器，三个宿主为 [`application`](#api-app-h)、[`test_app`](#api-test-app-h)、[`router`](#api-router-h)（以 CRTP 公开继承）。构造函数私有，仅宿主可构造。
+[`application`](#api-app-h)、[`http_server`、`http_server_group`](#api-http-server-h)、[`test_app`](#api-test-app-h) 和 [`router`](#api-router-h) 均公开继承 `dispatch_configuration<host_type>`。五者共用路由装配、中间件、Worker 状态、静态根发布者、全局与前缀回退、限流和安装器入口。构造函数私有，仅宿主可构造。
 
-- **生命周期守卫**：调用受宿主守卫约束——已停止的 `application`、首次 `dispatch()` 前的 `test_app`、所属 worker 上未 `freeze()` 的 `router`；守卫拒绝时抛 `std::logic_error`。
+- **生命周期守卫**：`application` 只在停机时接受配置；独立宿主只在 `start` 冷任务尚未封存配置且未请求停止时接受配置；`test_app` 须在首次 `dispatch()` 前配置，`router` 须在所属 Worker 上 `freeze()` 前配置。守卫拒绝时抛 `std::logic_error`。
+- **安装范围**：除 `router` 外，四种宿主可安装能力目录变更。`router` 不托管客户端，只能借入同 Worker 客户端；`test_app` 同时支持托管和借入。`bind_client` 不修改宿主目录，也不转移客户端的启动与收尾责任。
 - **清除与析构**：`clear_middlewares()`、`clear_worker_states()`、`clear_error_handler()` / `clear_error_handlers()`、`clear_not_found_handler()` / `clear_not_found_handlers()` 与 `clear_rate_limit()` 清除对应设置；被清除的处理器在宿主释放守卫后才销毁，其析构函数可重入宿主。
 - **左值宿主限定**：下表全部成员均为 `& RUVIA_LIFETIMEBOUND` 限定：宿主是按地址固定、被 worker 与处理器引用的具名对象，链式调用基于返回的 `host_type&`，不可对右值宿主表达式调用。
 
 | 声明 | 说明 |
 | --- | --- |
-| `template <typename installer_type> host_type& install(installer_type&& installer) & RUVIA_LIFETIMEBOUND` | 优先应用宿主安装器（如 `.install(ruvia::bind_client(client, alias))`）；`application` / `test_app` 也接受[可重放的目录安装器](#api-worker-capability-h)（如 `.install(ruvia::use_db(cfg))`） |
+| `template <detail::route_configurator_callable fn_type> host_type& routes(fn_type&& configure) & RUVIA_LIFETIMEBOUND` | 追加一批[路由声明](#api-routes-h)，同步调用 `configure(ruvia::routes&)`，正常返回才发布；空可调用对象抛 `std::invalid_argument` |
+| `host_type& clear_routes() & RUVIA_LIFETIMEBOUND` | 清空路由声明，不改变监听服务的 `dispatch_`，也不清除中间件、静态根或回退处理器 |
+| `template <typename installer_type> host_type& install(installer_type&& installer) & RUVIA_LIFETIMEBOUND` | 优先调用宿主安装器一次（如 `.install(ruvia::bind_client(client, alias))`）；支持能力目录的宿主也接受[可重放的目录安装器](#api-worker-capability-h)（如 `.install(ruvia::use_db(cfg))`） |
 | `template <typename middleware_type, typename... args_types> requires detail::host_middleware_factory<middleware_type, args_types...> host_type& use(args_types&&... args) & RUVIA_LIFETIMEBOUND`<br>`template <int = 0, detail::host_middleware_value modifier_type> host_type& use(modifier_type&& modifier) & RUVIA_LIFETIMEBOUND` | 按注册顺序登记宿主级中间件，位于组与路由中间件之前。传入构造实参或可复制的中间件原型，见[实例与作用域](#api-middleware-h)。`use` 和 `use_at` 的两种形式都在编译期拒绝模型校验器、路由策略和声明正文上限的中间件；请改在组或路由上声明。 |
 | `template <typename middleware_type, typename... args_types> requires detail::host_middleware_factory<middleware_type, args_types...> host_type& use_at(const middleware_scope_options& options, args_types&&... args) & RUVIA_LIFETIMEBOUND`<br>`template <int = 0, detail::host_middleware_value modifier_type> host_type& use_at(const middleware_scope_options& options, modifier_type&& modifier) & RUVIA_LIFETIMEBOUND` | 先规范化并保存 `options.prefix_`，再接管构造参数或中间件原型。整段匹配请求路径、百分号解码比较、忽略尾随斜杠（`"/admin"` 覆盖 `/admin`、`/admin/x`、`/%61dmin/x`，不覆盖 `/administrator`）。声明 `ruvia_runs_on_unmatched_requests = true` 的中间件（如 `cors_middleware`、`security_headers_middleware`）同样作用于该前缀下的 404/405/501、自动 `OPTIONS` 与静态文件请求。前缀 `"/"` 抛 `std::invalid_argument`。 |
 | `template <typename state_type, typename factory_type> host_type& use_worker_state(factory_type&& factory) & RUVIA_LIFETIMEBOUND` | 宿主按类型保存一份无参工厂；空工厂或重复注册抛 `std::invalid_argument`。每个 Worker 每次启动在自身线程按注册顺序调用各工厂一次，可能与其他 Worker 并发调用同一工厂；工厂抛错则启动失败，已构造实例逆序销毁。工厂直接返回 `state_type` 纯右值时无需拷贝或移动。请求或投递任务只借用所在 Worker 的实例，见 [`worker_services`](#api-worker-services-h) |
@@ -1774,9 +1799,9 @@ inline void user_routes(ruvia::routes& r) {
 | `host_type& on_error_at(scoped_error_handler_options options) & RUVIA_LIFETIMEBOUND` | 注册时先复制 `prefix_`，再接管 `handler_`。最深的匹配前缀胜出，整段匹配、百分号解码比较、忽略尾随斜杠；空处理器、等价前缀重复（`"/api"`、`"/api/"`、`"/%61pi"`）或前缀 `"/"` 抛 `std::invalid_argument`；无前缀形式仍是宿主级回退 |
 | `host_type& on_not_found_at(scoped_not_found_handler_options options) & RUVIA_LIFETIMEBOUND` | 前缀作用域未命中处理器，规则同上 |
 | `host_type& set_static_root(static_root_publisher publisher) & RUVIA_LIFETIMEBOUND` | 挂载[共享发布者](#api-static-root-h)，不启动额外刷新任务。传入已移走的发布者抛 `std::invalid_argument`，原挂载不变 |
-| `host_type& set_static_root(static_root_publisher_config config) & RUVIA_LIFETIMEBOUND` | 仅 `application` / `test_app`。调用时校验并复制全部借用文本，失败保留原设置。应用在每次 `run()` 扫描并按配置刷新；测试宿主在首次 `dispatch()` 扫描，不启动定时器 |
+| `host_type& set_static_root(static_root_publisher_config config) & RUVIA_LIFETIMEBOUND` | 除 `router` 外可用。调用时校验并复制全部借用文本，失败保留原设置。应用每次 `run()`、独立宿主在 `start` 扫描并按配置[周期刷新](#api-static-root-h)；测试宿主在首次 `dispatch()` 扫描，不启动定时器 |
 | `host_type& clear_static_root() & RUVIA_LIFETIMEBOUND` | 清除文档根，不影响其他宿主挂载的同一发布者 |
-| `host_type& set_rate_limit(rate_limit_config config) & RUVIA_LIFETIMEBOUND` / `host_type& clear_rate_limit() & RUVIA_LIFETIMEBOUND` | 设置或清除宿主级限流（配置见 [`rate_limiting.h`](#api-rate-limiting-h)）：每个请求（命中与否）按客户端地址计数，替换先前规则；与路由级 `rate_limit<>` 同时生效，更严者为准；worker 本地计数，N 个 worker 最多放行 N 倍 |
+| `host_type& set_rate_limit(rate_limit_config config) & RUVIA_LIFETIMEBOUND` / `host_type& clear_rate_limit() & RUVIA_LIFETIMEBOUND` | 设置或清除宿主级限流（配置见 [`rate_limiting.h`](#api-rate-limiting-h)）：进入路由分发的请求（命中与否）按客户端地址计数，替换先前规则；与路由级 `rate_limit<>` 同时生效，更严者为准；worker 本地计数，N 个 worker 最多放行 N 倍 |
 
 <a id="api-router-h"></a>
 
@@ -1821,6 +1846,10 @@ rt.websocket("/ws", [](ruvia::upgraded_context&, ruvia::websocket& ws) -> ruvia:
 rt.freeze();
 ruvia::http_server server(loop,
     {.request_stream_ = [&](ruvia::request_stream& stream) { return rt.dispatch(stream); }});
+server.append_listener({
+    .address_ = "127.0.0.1",
+    .service_ = ruvia::http_service{.port_ = 8080, .dispatch_ = ruvia::http_dispatch::request_stream},
+});
 ```
 
 - **处理器参数与返回值**：与 [6.1.3](#api-routes-h) 完全一致；缓冲路由首参必须为 `buffered_context&`，流式路由首参必须为 `stream_context&`，WebSocket 与隧道路由分别接收 `(upgraded_context&, websocket&)` 和 `(upgraded_context&, http_tunnel&)`。所有路由都要求上下文与会话的引用类型精确匹配，不接受公共基类 `context&` 或隐式转换。
@@ -1834,14 +1863,13 @@ ruvia::http_server server(loop,
 
 处理器可直接传入，也可使用 [`route_handler.h`](#api-route-handler-h) 中的拥有型回调。
 
-`class router final : public dispatch_configuration<router>`（同时继承 [6.1.3](#api-routes-h) 全部路由注册与分组方法：`add`、`get`/`post`/`put`/`patch`/`del`/`head`/`options`、`on`、`all`、`websocket`、`connect`、`connect_protocol`、`group`）：继承 [`install` / `use` / `use_at` / `use_worker_state` / `clear_middlewares` / `clear_worker_states` / `on_error` / `clear_error_handler` / `clear_error_handlers` / `on_error_at` / `on_not_found` / `clear_not_found_handler` / `clear_not_found_handlers` / `on_not_found_at` / `set_rate_limit` / `clear_rate_limit`](#api-dispatch-configuration-h)，在所属 worker 上 `freeze()` 前接受。
+`class router final : public dispatch_configuration<router>`：在所属 Worker 上 `freeze()` 前接受[共享分发配置](#api-dispatch-configuration-h)，包括 `routes(fn)` / `clear_routes()`；静态根只接受已构建的发布者，不接受配置，客户端只支持借入。还可直接使用 [6.1.3](#api-routes-h) 的路由注册与分组方法：`add`、`get`/`post`/`put`/`patch`/`del`/`head`/`options`、`on`、`all`、`websocket`、`connect`、`connect_protocol`、`group`。
 
 | 声明 | 说明 |
 | --- | --- |
 | `explicit router(worker_ref worker)` | 绑定并保留 [`worker_ref`](ruvia-core.md#api-worker-ref-h) |
 | `~router()` | 最后一个所有者的析构在所属 worker 上执行 |
 | `router(const router&) = delete` / `operator=(const router&) = delete` / `router(router&&) = delete` / `operator=(router&&) = delete` | 地址固定持有，不可复制或移动 |
-| `template <detail::route_configurator_callable fn_type> router& routes(fn_type&& configure) & RUVIA_LIFETIMEBOUND` | 装配领域路由声明函数 `void(ruvia::routes&)` 到本 router |
 | `.install(ruvia::bind_client(client, alias))` | 在 `freeze()` 前[借用同 Worker 客户端](#api-worker-capability-h)，支持 HTTP、SQL、Redis，省略别名即 `"default"` |
 | `template <typename state_type> router& bind_worker_state(state_type& state RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND` | 借入调用方拥有的可变状态实例，每类型一份，router 从不销毁它 |
 | `router& set_static_root(static_root_publisher publisher) & RUVIA_LIFETIMEBOUND`<br>`router& clear_static_root() & RUVIA_LIFETIMEBOUND` | `freeze()` 前只接受已构建的[发布者](#api-static-root-h)。在 Worker 外构造并共享，或在 Worker 上用 `auto publisher = co_await ruvia::static_root_publisher::open_async(worker, config);` 再挂载 |
@@ -2476,9 +2504,9 @@ app.on_error_at({.prefix_ = "/api", .handler_ = &api_error});
 - **中间件**：任何 `final` 类，带公开成员 `task<void> invoke(context&, next&)`（可为 `const`），不继承任何基类。框架通过每类型入口组合它，并从静态成员读取路由属性。
 - **单一响应路径**：自行产生响应的中间件在返回前调用 `c.response().set(...)`；否则必须 `co_await next_value()`。两者都没做时，分发以 `std::logic_error`（“context is not finalized”）失败。
 - **实例与作用域**：每次 `use` / `use_at` 注册在每个 Worker 上各有一个实例，所有适用的请求共用它。组和路由中间件则按 Worker、路由和方法分别实例化；同一次 `on` 或 `all` 注册的不同方法也不共享实例。重复注册同一类型不会合并实例。
-- **按类型注册**：`use<T>(args...)` / `use_at<T>(opts, args...)` 在注册时保存衰减后的实参，Worker 启动时以这些值的 `const&` 构造 `T`。不能从这些常量引用构造 `T` 时编译失败。无参注册与路由模板修饰符要求类型可默认构造。
-- **按值注册**：`use(mw)`、`use_at(opts, mw)` 和组、路由的值修饰符要求 `std::copy_constructible<M>`。注册时保存不可变原型，Worker 启动时拷贝构造各实例。即使类型没有数据成员，也不会改调用户定义的默认构造函数。用工厂构造后按值注册的 `session_middleware` 每次拷贝都会重新调用工厂，保持 `session_store` 隔离。
-- **包含要求**：本头只前向声明 `context`（在中间件实现中操作 `context` 成员时按需包含 [`"ruvia/context.h"`](#api-context-h)）。调用 `use<T>()` / `use_at<T>()` 只需包含对应宿主头（`app.h`、`router.h` 或 `test_app.h`，三者均已包含 [`"ruvia/dispatch_configuration.h"`](#api-dispatch-configuration-h)）；内置中间件头已带齐。
+- **按类型注册**：`use<T>(args...)` / `use_at<T>(opts, args...)` 在注册时保存衰减后的实参，Worker 装配路由时以这些值的 `const&` 构造 `T`。不能从这些常量引用构造 `T` 时编译失败。无参注册与路由模板修饰符要求类型可默认构造。
+- **按值注册**：`use(mw)`、`use_at(opts, mw)` 和组、路由的值修饰符要求 `std::copy_constructible<M>`。注册时保存不可变原型，Worker 装配路由时拷贝构造各实例。即使类型没有数据成员，也不会改调用户定义的默认构造函数。用工厂构造后按值注册的 `session_middleware` 每次拷贝都会重新调用工厂，保持 `session_store` 隔离。
+- **包含要求**：本头只前向声明 `context`（在中间件实现中操作 `context` 成员时按需包含 [`"ruvia/context.h"`](#api-context-h)）。调用 `use<T>()` / `use_at<T>()` 只需包含对应宿主头（`app.h`、`http_server.h`、`router.h` 或 `test_app.h`，均已包含 [`"ruvia/dispatch_configuration.h"`](#api-dispatch-configuration-h)）；内置中间件头已带齐。
 
 #### 8.1.2 `next` 的调用状态
 
@@ -2693,7 +2721,7 @@ other_host.use<ruvia::cors_middleware>(
 
 #### 8.3.1 定位要点
 
-- **两级规则**：宿主级 [`set_rate_limit(rate_limit_config)`](#api-dispatch-configuration-h)（每个请求，命中与否）与路由级 `ruvia::rate_limit<N, Ms>`（模板编译期规则）或值构造 `ruvia::rate_limit(rate_limit_options)` / `ruvia::rate_limit(rate_limit_rule)`（运行期配置，经 CTAD 推导并在 `router`/`route_group` 按值传递）。两者同时生效，更严者为准；同一路由叠加的每个声明各自独立计数，从不共享计数器。
+- **两级规则**：宿主级 [`set_rate_limit(rate_limit_config)`](#api-dispatch-configuration-h)（每个进入路由分发的请求，命中与否）与路由级 `ruvia::rate_limit<N, Ms>`（模板编译期规则）或值构造 `ruvia::rate_limit(rate_limit_options)` / `ruvia::rate_limit(rate_limit_rule)`（运行期配置，经 CTAD 推导并在 `router`/`route_group` 按值传递）。两者同时生效，更严者为准；同一路由叠加的每个声明各自独立计数，从不共享计数器。
 - **worker 本地**：每个 worker 独立计数，N 个 worker 最多放行 N 倍规则。
 - **键**：解析后的客户端地址（[`connection_info::client()`](#api-context-h)，受可信代理配置决定）：IPv4 与 IPv4-mapped IPv6 共用点分 IPv4 键；无 scope 的 IPv6 按 `/64` 前缀（`"v6/<16 hex>"`）；有 scope 的 IPv6 按完整 128 位地址加数值 scope（`"v6s/<32 hex>/<scope>"`）；等价 IPv6 拼写不产生额外配额。
 - **算法**：每个键的窗口从首个请求开始、首尾相接。请求在 `previous × 当前窗口未经过比例 + current < max_requests_` 时放行并计入 `current`；间隔两个及以上窗口时 `previous` 归零；被拒绝的请求不计数。上一窗口计数线性淡出，不能在边界两侧各用一份完整配额。
@@ -2919,7 +2947,7 @@ ruvia::task<ruvia::http_response> login(ruvia::buffered_context& c) {
 - **入口**：选择 `http_dispatch::request_stream` 的 HTTP 服务把每个 HTTP/1.1、HTTP/2、HTTP/3 请求交给宿主的 `http_server_callbacks::request_stream_`（类型 `request_stream_callback`），不经过路由；监听与回调配置见 [`"ruvia/http_server.h"`](#api-http-server-h)。`app.h` 已包含本头。
 - **保留的服务器语义**：分帧与校验、无法在本连接承载的目标回 `421`、不支持的 `Expect` 回 `417`、声明正文超过 `server_config::max_stream_body_bytes_` 回 `413`、流控、服务器超时与 HTTP/3 0-RTT `425` 规则照常生效，这些回答使用框架默认错误表示。
 - **宿主表示策略**：`server_config::cors_` 与 `compression_` 同样作用于回调选择的每个响应。
-- **跳过的应用层**：路由、中间件、`static_root`、限流与 `on_error` 不自动参与；回调可显式 `co_await router::dispatch(stream)` 应用自己冻结的路由与中间件（见 [`"ruvia/router.h"`](#api-router-h)）。
+- **跳过的应用层**：宿主路由、中间件、`static_root`、限流、错误和未命中回退不自动参与。回调可显式 `co_await rt.dispatch(stream)` 使用已冻结的本地 [`router`](#api-router-h) 的分发配置。两种路径都可使用宿主在本 Worker 上装配的状态与能力。
 - **寿命**：对象由服务器拥有，不可复制或移动；只在回调任务运行期间有效，所有成员在该回调的 worker 上执行。多个 worker 可能共享同一回调目标（`application`）；`http_server_group` 为每个 worker 构建一个目标。
 - **四分面与共用成员**：与 `context` 对称，提供 `request()`（只读 `const http_request&`）、`body()`（`request_stream_body`）、`response()`（`context_response<request_stream>`）与 `transport()`（`http_context_transport`）；通过 [`worker_services_access`](#api-worker-services-h) 访问 worker 状态、`run_blocking`、`env()`、`http_client()`；数据层通过自由函数 `ruvia::db(stream)` 与 `ruvia::redis(stream)` 取执行器。
 
@@ -3571,7 +3599,7 @@ ruvia::task<void> echo(asio::ip::tcp::socket& socket, std::string_view pending, 
 
 ## 10. 静态文件
 
-本章覆盖不可变目录快照 `static_root_snapshot` 及其选项。单文件响应 `c.response().file()` 与目录响应 `c.response().static_file()` 的契约见 [`"ruvia/context.h"`](#api-context-h)；由应用托管并自动刷新的 `application::set_static_root()` 与 `static_root_publisher_config` 见 [`"ruvia/app.h"`](#api-app-h)。
+本章覆盖不可变目录快照 `static_root_snapshot` 及其选项。单文件响应 `c.response().file()` 与目录响应 `c.response().static_file()` 的契约见 [`"ruvia/context.h"`](#api-context-h)；宿主挂载入口见 [`set_static_root`](#api-dispatch-configuration-h)，配置字段见 [`static_root_publisher_config`](#api-app-h)。
 
 <a id="api-static-root-h"></a>
 
@@ -3584,7 +3612,8 @@ ruvia::task<void> echo(asio::ip::tcp::socket& socket, std::string_view pending, 
 - **一次建索引**：构造函数扫描根目录，为每个条目记录大小、`ETag`、`Last-Modified` 与身份（设备、inode、修改时间）；服务请求时查索引，不再访问目录。相对 URL 键在所有平台使用通用 UTF-8 形式，文件系统 I/O 使用原生路径。
 - **独立根不刷新**：独立 `static_root_snapshot` 永不刷新、不压缩。目录变化后：被修改的文件打开时身份校验失败、该请求出错（不以旧大小发送新内容）；新增文件不在索引中，回 `404`；删除的文件打开失败、请求出错；索引构建中任何文件系统操作失败即整体失败。这些状态持续到构造新的 `static_root_snapshot`。
 - **路由优先**：请求未命中路由时才查询[挂载的目录](#api-dispatch-configuration-h)，先找真实文件，再考虑 SPA。只有没有方法冲突的 `GET` / `HEAD` 可回退到 SPA；SPA 不会给其他方法增加 `Allow`。静态请求在进入未命中中间件前固定快照，即使中间件挂起期间发布了新版，仍按原快照选择文件。
-- **刷新归属**：只有 `application::set_static_root(config)` 自动启动周期刷新（默认每秒一次，`refresh_interval_ = std::nullopt` 禁用）。独立发布者由调用方执行 `refresh_now()` 或 `run_periodic_refresh()`。重建成功后，同一发布者的所有挂载在下次查找时采用新版；失败时保留上一份完整快照。
+- **托管静态根**：`set_static_root(config)` 在 `application` 每次 `run()` 时扫描，在 `http_server` / `http_server_group` 启动时用 `start` 调用方的阻塞池扫描。`refresh_interval_` 默认每秒一次，设为 `std::nullopt` 只禁用周期刷新，不免除初始扫描。独立宿主只在首个成员 Worker 上运行一份周期刷新任务，使用该成员的阻塞池；`shutdown` 停止并等待任务结束。`test_app` 在首次 `dispatch()` 扫描，不启动定时器；`router` 不接受根配置。
+- **外部发布者**：五种宿主都能 `set_static_root(publisher)`，均不代管刷新。由调用方执行 `refresh_now()` 或 `run_periodic_refresh()`，并自行停止、等待周期任务。重建成功后，同一发布者的所有挂载在下次查找时采用新版；失败时保留上一份完整快照。
 - **驻留文件**：不超过 `resident_max_bytes_` 的文件字节按索引顺序驻留内存，总量不超过 `resident_budget_bytes_`；驻留文件在下一次快照前按索引内容服务，即使磁盘已修改。
 - **发送生命周期**：驻留文件及内存预压缩版本的完整响应只保活选中的不可变缓冲，不持有整个快照；部分范围仍复制切片。
 - **安全默认**：默认拒绝点文件；`static_file()` 的相对路径含 `.` / `..` 段、空中间段、绝对路径或 NUL 一律 `403`。Linux 在保留的根目录句柄之下打开条目（`openat2` 的 `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`，不支持时逐段 `O_NOFOLLOW`），不会服务根目录之外的文件；Windows 以卷序列号与 FileId 身份校验。
@@ -3682,7 +3711,7 @@ ruvia::task<ruvia::http_response> serve_asset(ruvia::buffered_context& c) {
 
 #### 10.1.8 `struct static_root_publisher_config final` 与 `class static_root_publisher final`
 
-独立于 `application()` 的可组合、线程安全 `static_root_snapshot` 快照发布者；与 `application::set_static_root()` 共用统一的 `static_root_publisher_config`（字段表见 [4.1.1](#api-app-h)）。拷贝共享同一发布者状态，可挂载到各 worker 的独立 [`router::set_static_root()`](#api-router-h) 或在 `http_server` 回调中通过 `snapshot()` 直接消费。`static_options_` 驻留上限默认单文件 64 KiB、总计 16 MiB（`std::nullopt` 禁用，`0` 抛 `std::invalid_argument`）；重建失败保持上一份完整快照并递增 `refresh_failures()`。
+独立于宿主、线程安全的 `static_root_snapshot` 快照发布者；与宿主共用 `static_root_publisher_config`（字段表见 [4.1.1](#api-app-h)）。拷贝共享同一发布者状态，可经 [`host.set_static_root(publisher)`](#api-dispatch-configuration-h) 挂载，或在回调中通过 `snapshot()` 直接消费。`static_options_` 驻留上限默认单文件 64 KiB、总计 16 MiB（`std::nullopt` 禁用，`0` 抛 `std::invalid_argument`）；重建失败保持上一份完整快照并递增 `refresh_failures()`。
 
 `class static_root_publisher final`：
 
@@ -3792,7 +3821,7 @@ ruvia::app().install(ruvia::use_http_client({
 }));
 ```
 
-- **注册与清除**：`use_http_client(http_client_config)` 和 `clear_http_clients()` 返回 `http_client_installer`，用于 `application`、`test_app` 或独立 `worker_capability_catalog` 的 `install()`。前者按别名注册或替换，后者只清空 HTTP 注册。配置借用的字符串须保持有效至 `install()` 返回。
+- **注册与清除**：`use_http_client(http_client_config)` 和 `clear_http_clients()` 返回 `http_client_installer`，用于 `application`、`http_server`、`http_server_group`、`test_app` 或独立 `worker_capability_catalog` 的 `install()`。前者按别名注册或替换，后者只清空 HTTP 注册。配置借用的字符串须保持有效至 `install()` 返回。
 - **期限分层**：`acquire_timeout_` 只限制连接或流的准入等待，不截断新连接的 DNS、TCP/QUIC 拨号与 TLS 握手。建连用 `connect_timeout_`，写出用 `write_timeout_`，读取无活动用 `read_timeout_`；各阶段都受 `request_timeout_` 整体约束。`http_client_phase_timeouts` 逐请求收紧相应上限，`operation_options::timeout_` 收紧整体期限；不改变宿主取消。禁用配置上限须在 origin 配置中显式设为 `nullopt`。
 - **多路复用准入**：HTTP/2、HTTP/3 等待对端开放流槽时，准入超时只结束等待中的请求，不关闭同一连接上已在工作的流。
 - **慢速上传**：最终响应头到达前，请求内容的写出进展同样重启读无活动预算。HTTP/2、HTTP/3 按当前流的写入进展续期，其他流的收发不能延长本流的写入期限。
@@ -5331,7 +5360,7 @@ auto res = app.dispatch(
 ```
 
 - **固定到达时刻**：`arrival(instant)` 让应用级与路由级限流按该时刻计算窗口，测试可精确落在窗口边界前后而无需 `sleep`；未固定时与服务器一样读 steady clock。同一客户端的时刻不得倒退。
-- **分发配置**：`install`、`use`、`use_at`、`use_worker_state`、`on_error` / `clear_error_handler` / `on_error_at`、`on_not_found` / `clear_not_found_handler` / `on_not_found_at`、`set_rate_limit` / `clear_rate_limit` 继承自 `dispatch_configuration<test_app>`（[`"ruvia/dispatch_configuration.h"`](#api-dispatch-configuration-h)），注册规则与 `application` 相同，在首次 `dispatch()` 前接受。
+- **分发配置**：`routes` / `clear_routes`、中间件、Worker 状态、回退处理器、静态根、限流及 `install` 继承自 [`dispatch_configuration<test_app>`](#api-dispatch-configuration-h)，在首次 `dispatch()` 前接受。
 - 示例：[../examples/testing.cpp](../examples/testing.cpp)。
 
 #### 14.1.1 `class test_request final`
@@ -5459,7 +5488,7 @@ flowchart TB
 
 - **同源编译期裁剪**：SQL（PostgreSQL / MariaDB）与 Redis 均属于 `ruvia::web` 的编译期可选数据特性（开关 `RUVIA_ENABLE_MARIADB`、`RUVIA_ENABLE_POSTGRESQL`、`RUVIA_ENABLE_REDIS` 与派生宏 `RUVIA_ENABLE_DATABASE`，详见 [1.1 CMake target 与条件编译](#web-cmake) 与 [README.md](README.md#21-cmake-选项与条件编译宏)）。未启用对应开关时，`ruvia::web` 零数据库 / Redis 依赖与条件宏；完整 102 个公开头索引见 [1.2 公开头索引](#web-headers)。
 - **Worker-Local Share-Nothing 连接池**：每个 Worker 独占本地数据库与 Redis 连接池，无跨线程共享连接锁竞争；数据库与 Redis 句柄均为 Worker 亲和能力对象，通过 `capability_scope` 绑定宿主生命周期。
-- **宿主集成**：`application`、`test_app` 与独立的 [`worker_capability_catalog`](#api-worker-capability-h) 通过 `.install(ruvia::use_db(...))` / `.install(ruvia::use_redis(...))` 注册连接池，传入 `clear_db()` / `clear_redis()` 清空对应配置。`router` 和 `test_app` 还可通过 `.install(ruvia::bind_client(client, alias))` 借用同一 Worker 上的独立客户端。
+- **宿主集成**：`application`、`http_server`、`http_server_group`、`test_app` 与独立的 [`worker_capability_catalog`](#api-worker-capability-h) 通过 `.install(ruvia::use_db(...))` / `.install(ruvia::use_redis(...))` 注册连接池，传入 `clear_db()` / `clear_redis()` 清空对应配置。只有 `router` 和 `test_app` 可通过 `.install(ruvia::bind_client(client, alias))` 借用同一 Worker 上的独立客户端。
 - **连接启动**：SQL 与 Redis 各自按别名有界并发建连，连接池内的槽位也有并发上限。首次失败或取消后停止启动新任务，取消并汇合已启动的尝试，断开本批连接，不能获得部分可用的注册表。Redis 阻塞池仍在首次使用时建连。
 - **编译期方言隔离**：[SQL 构建器](#api-db-query-h)、[DDL](#api-db-schema-h)、[实体](#api-db-entity-h)、[关系与 Repository](#api-db-repository-h) 和[执行器](#api-db-executor-h) 提供 PostgreSQL 与 MariaDB 共同支持的可移植接口。[PostgreSQL 专有头](#api-db-pg-h)负责方言表达式、批量写入、通知订阅、服务端游标、咨询锁、ORM 扩展、PL/pgSQL 与 TimescaleDB。
 
@@ -5468,9 +5497,9 @@ flowchart TB
 
 <a id="db-app-integration"></a>
 
-### 16.2 应用托管模式：`use_db` / `use_redis` / `db(host)` / `redis(host)`
+### 16.2 宿主托管模式：`use_db` / `use_redis` / `db(host)` / `redis(host)`
 
-在应用启动前通过 `host.install(ruvia::use_db(...))` / `host.install(ruvia::use_redis(...))` 向 `ruvia::app()` 或 `test_app` 注册命名连接池。`ruvia::db(host)` / `ruvia::redis(host)` 接受 [`worker_services_access`](#api-worker-services-h) 左值宿主：`context`、`upgraded_context`、`request_stream`、`web_worker_context` 或已启动的 [`worker_capability_runtime`](#api-worker-capability-h)。
+在[宿主配置期](#api-dispatch-configuration-h)通过 `host.install(ruvia::use_db(...))` / `host.install(ruvia::use_redis(...))` 注册命名连接池。独立宿主在 `start` 启动各 Worker 的能力，在 `shutdown` 等待它们退役，不需要调用方逐个关闭连接池。`ruvia::db(host)` / `ruvia::redis(host)` 接受 [`worker_services_access`](#api-worker-services-h) 左值宿主：`context`、`upgraded_context`、`request_stream`、`web_worker_context` 或已启动的 [`worker_capability_runtime`](#api-worker-capability-h)。
 
 ```cpp
 #include "ruvia/app.h"
@@ -5524,8 +5553,8 @@ int main() {
 
 | 自由函数 / 安装器 | 头文件 | 作用 |
 | :--- | :--- | :--- |
-| `use_db(db_registration_config / db_config) -> db_installer`<br>`clear_db() -> db_installer` | `"ruvia/db_installer.h"` | 生成 `db_installer`，可直接应用于 `worker_capability_catalog`，或经 `app.install(...)` / `test_app.install(...)` 在停机态宿主上注册数据库池别名；`clear_db()` 清空已注册数据库别名 |
-| `use_redis(redis_registration_config / redis_config) -> redis_installer`<br>`clear_redis() -> redis_installer` | `"ruvia/redis_installer.h"` | 生成 `redis_installer`，可直接应用于 `worker_capability_catalog`，或经 `app.install(...)` / `test_app.install(...)` 注册 Redis 池别名；`clear_redis()` 清空已注册 Redis 别名 |
+| `use_db(db_registration_config / db_config) -> db_installer`<br>`clear_db() -> db_installer` | `"ruvia/db_installer.h"` | 生成 `db_installer`，可直接应用于 `worker_capability_catalog`，或经 `host.install(...)` 注册数据库池别名；`clear_db()` 清空已注册数据库别名 |
+| `use_redis(redis_registration_config / redis_config) -> redis_installer`<br>`clear_redis() -> redis_installer` | `"ruvia/redis_installer.h"` | 生成 `redis_installer`，可直接应用于 `worker_capability_catalog`，或经 `host.install(...)` 注册 Redis 池别名；`clear_redis()` 清空已注册 Redis 别名 |
 | `bind_client(client [, alias]) -> borrowed_client_installer` | `"ruvia/worker_capability.h"` | [按类型和别名借用](#api-worker-capability-h)同 Worker 的独立客户端，供 `router` / `test_app` 使用 |
 | `db(const worker_services_access<H>& host [, std::string_view alias])` | `"ruvia/db_installer.h"` | 从 [`worker_services_access`](#api-worker-services-h) 左值宿主 解析 Worker 本地 `db_executor`（默认 `"default"`；右值宿主 `= delete`） |
 | `redis(const worker_services_access<H>& host [, std::string_view alias])` | `"ruvia/redis_installer.h"` | 从 [`worker_services_access`](#api-worker-services-h) 左值宿主 解析 Worker 本地 `redis_executor`（默认 `"default"`；右值宿主 `= delete`） |
@@ -6279,7 +6308,7 @@ co_await client.shutdown();
 
 | 声明 | 说明 |
 | --- | --- |
-| `class db_installer final`<br>`void operator()(worker_capability_catalog& catalog) const`<br>`db_installer use_db(db_registration_config config) noexcept`<br>`db_installer use_db(db_config config) noexcept`<br>`db_installer clear_db() noexcept` | 直接配置能力目录，或通过 `app.install(...)` / `test_app.install(...)` 在停机态宿主上注册（`use_db`）或清空（`clear_db`）Worker 本地 SQL 连接池；注册别名由安装器借用至安装时，之后由目录持有副本。已有 `db_client` 可用 [`bind_client`](#api-worker-capability-h) 借入 |
+| `class db_installer final`<br>`void operator()(worker_capability_catalog& catalog) const`<br>`db_installer use_db(db_registration_config config) noexcept`<br>`db_installer use_db(db_config config) noexcept`<br>`db_installer clear_db() noexcept` | 直接配置能力目录，或通过 [`host.install(...)`](#db-host-integration) 注册（`use_db`）或清空（`clear_db`）Worker 本地 SQL 连接池；注册别名由安装器借用至安装时，之后由目录持有副本。已有 `db_client` 可用 [`bind_client`](#api-worker-capability-h) 借给 `router` / `test_app` |
 | `template <typename host_type> db_executor db(const worker_services_access<host_type>& host)`<br>`template <typename host_type> db_executor db(const worker_services_access<host_type>& host, std::string_view alias)` | 从 [`worker_services_access`](#api-worker-services-h) 左值宿主 获取当前 Worker 本地 `db_executor`（默认别名 `"default"`）；右值宿主重载 `= delete` |
 
 <a id="api-db-migration-h"></a>
@@ -8453,7 +8482,7 @@ co_await client.shutdown();
 | 声明 | 说明 |
 | --- | --- |
 | `class redis_installer final` | `void operator()(worker_capability_catalog&) const` 配置目录，由宿主 `install` 发布；已有 `redis_client` 可用 [`bind_client`](#api-worker-capability-h) 借入 |
-| `redis_installer use_redis(redis_registration_config config) noexcept`<br>`redis_installer use_redis(redis_config config) noexcept`<br>`redis_installer clear_redis() noexcept` | 通过 `host.install(ruvia::use_redis(...))` 在独立能力目录、停机态 [`application`](#api-app-h) 或 [`test_app`](#api-test-app-h) 上注册 Worker 本地 Redis 连接池，经 `host.install(ruvia::clear_redis())` 清空已注册的全部 Redis 别名；注册别名由安装器借用至安装时，之后由宿主持有副本 |
+| `redis_installer use_redis(redis_registration_config config) noexcept`<br>`redis_installer use_redis(redis_config config) noexcept`<br>`redis_installer clear_redis() noexcept` | 在独立能力目录或[支持目录安装的宿主](#db-host-integration)上通过 `host.install(ruvia::use_redis(...))` 注册 Worker 本地 Redis 连接池，经 `host.install(ruvia::clear_redis())` 清空已注册的全部 Redis 别名；注册别名由安装器借用至安装时，之后由宿主持有副本 |
 | `template <typename host_type> redis_executor redis(const worker_services_access<host_type>& host)`<br>`template <typename host_type> redis_executor redis(const worker_services_access<host_type>& host, std::string_view alias)` | 从 [`worker_services_access`](#api-worker-services-h) 左值宿主 获取当前 Worker 本地 `redis_executor`（默认别名 `"default"`）；右值宿主重载 `= delete` |
 
 <a id="api-redis-value-h"></a>

@@ -14,11 +14,12 @@
 
 #include <asio/bind_executor.hpp>
 
+#include "file/static_root_publisher.h"
 #include "host/locked_vector_ops.h"
 #include "routing/route_table.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/failure_report.h"
-#include "ruvia/routes.h"
+#include "ruvia/function_ref.h"
 #include "server/http_server_internal.h"
 
 namespace ruvia::detail {
@@ -160,36 +161,13 @@ void http_server_group_state::clear_staged() {
     }
 }
 
-void http_server_group_state::register_routes(route_configurator configure) {
-    {
-        std::lock_guard lock(config_mutex_);
-        require_open();
-        if (startup_requested_) {
-            throw std::logic_error("routes() is only available before HTTP server group startup");
-        }
-    }
-    auto staged = stage_routes(configure);
+void http_server_group_state::edit_configuration(function_ref<void(app_configuration&)> edit) {
     std::lock_guard lock(config_mutex_);
     require_open();
     if (startup_requested_) {
-        throw std::logic_error("routes() is only available before HTTP server group startup");
+        throw std::logic_error("cannot change dispatch configuration after HTTP server group startup");
     }
-    if (staged_routes_) {
-        staged_routes_->merge_from(std::move(staged));
-    } else {
-        staged_routes_.emplace(std::move(staged));
-    }
-}
-
-void http_server_group_state::clear_routes() {
-    require_open();
-    std::optional<route_collection> retired;
-    std::lock_guard lock(config_mutex_);
-    require_open();
-    if (startup_requested_) {
-        throw std::logic_error("clear_routes() is only available before HTTP server group startup");
-    }
-    retired.swap(staged_routes_);
+    edit(*configuration_);
 }
 
 void http_server_group_state::clear_trusted_proxies() {
@@ -298,7 +276,12 @@ bool http_server_group_state::owns_staged_listener_socket(native_socket socket) 
 }
 
 http_server_stats http_server_group_state::stats() const {
-    return aggregate_stats(group_runtime_pin{*this});
+    auto total = aggregate_stats(group_runtime_pin{*this});
+    std::lock_guard lock(config_mutex_);
+    if (static_root_) {
+        total.document_root_refresh_failures_ = static_root_->failures();
+    }
+    return total;
 }
 
 http_server_group_state::group_runtime_pin http_server_group_state::pin_running_runtime(const char*) const {
@@ -316,14 +299,13 @@ bool http_server_group_state::group_runtime_pin::post_worker_control(std::size_t
 }
 
 listener_run http_server_group_state::listener_settings(group_runtime_pin) {
-    static const app_configuration configuration;
     return {
         .validation_ = listener_validation_,
         .key_origin_ = key_origin_,
         .observe_client_hello_ = observe_client_hello_,
-        .routes_ = staged_routes_ ? &*staged_routes_ : nullptr,
-        .configuration_ = configuration,
+        .configuration_ = *configuration_,
         .active_plan_ = route_plan_,
+        .static_root_ = static_root_,
     };
 }
 
@@ -344,11 +326,11 @@ task<void> http_server_group_state::control(worker_ref caller, std::shared_ptr<h
     }, "HTTP server group worker has retired");
 }
 
-task<void> http_server_group_state::prepare_worker(worker_ref caller, std::shared_ptr<http_server_state> worker, const compiled_route_plan* plan, std::span<const listener_entry> entries, http_server_listener_sessions sessions, http_client_ip_extractor* proxies) {
+task<void> http_server_group_state::prepare_worker(worker_ref caller, std::shared_ptr<http_server_state> worker, const worker_capability_definitions& capabilities, http_server_listener_sessions sessions, http_client_ip_extractor* proxies) {
     return run_posted_control(
         std::move(caller), [worker](auto command) {
         return worker->mark_worker_touched() && worker->loop_.defer_cleanup(std::move(command));
-    }, [worker, plan, entries, sessions = std::move(sessions), proxies](const auto& receipt) mutable {
+    }, [this, worker, &capabilities, sessions = std::move(sessions), proxies](const auto& receipt) mutable {
         try {
             worker->require_open();
             if (proxies != nullptr) {
@@ -357,7 +339,7 @@ task<void> http_server_group_state::prepare_worker(worker_ref caller, std::share
             auto finish = receipt;
             ++worker->controls_;
             try {
-                auto operation = http_server_state::prepare_start_owned(worker, plan, entries, std::move(sessions));
+                auto operation = http_server_state::prepare_start_owned(worker, *this, capabilities, std::move(sessions));
                 ruvia::async_start(std::move(operation), asio::bind_executor(asio_executor(worker->loop_), std::move(finish).bind([worker](const auto& done, std::exception_ptr failure) {
                     --worker->controls_;
                     worker->changed_.notify();
@@ -450,6 +432,11 @@ task<void> http_server_group_state::start_owned(std::shared_ptr<http_server_grou
     }
     std::exception_ptr failure;
     try {
+        const auto& configuration = *self->configuration_;
+        if (configuration.schedules_static_root_refresh() && !self->member().worker_.blocking_pool()) {
+            throw std::invalid_argument("document root refresh requires a blocking pool on the first worker");
+        }
+        const auto capabilities = configuration.compile_capabilities();
         co_await self->build_callbacks(caller);
         self->require_open();
         if (inputs.empty()) {
@@ -460,16 +447,22 @@ task<void> http_server_group_state::start_owned(std::shared_ptr<http_server_grou
                 inputs.push_back(std::move(service));
             }
         }
-        const bool blocking = std::ranges::any_of(inputs, [](const auto& input) {
+        const bool blocking = configuration.requires_static_root_scan() || std::ranges::any_of(inputs, [](const auto& input) {
             return input->needs_tls_preparation();
         });
-        auto prepare = [self, inputs = std::move(inputs)]() mutable {
-            const auto run = self->listener_settings({*self});
-            auto entries = self->listeners_.load_staged(std::move(inputs), run.routes_ != nullptr);
-            return prepare_listener_resources(entries, run);
+        auto prepare = [self, inputs = std::move(inputs), precompress = self->member().options_.server_.compression_.has_value()]() mutable {
+            auto entries = self->listeners_.load_staged(std::move(inputs));
+            auto run = self->listener_settings({*self});
+            run.static_root_ = run.configuration_.prepare_static_root(precompress);
+            auto resources = prepare_listener_resources(entries, run);
+            return std::pair{std::move(resources), std::move(run.static_root_)};
         };
-        auto resources = blocking ? co_await run_listener_control_blocking(caller, self->controls_.stopping_.token(), std::move(prepare)) : prepare();
+        auto [resources, root] = blocking ? co_await run_listener_control_blocking(caller, self->controls_.stopping_.token(), std::move(prepare)) : prepare();
         self->require_open();
+        {
+            std::lock_guard lock(self->config_mutex_);
+            self->static_root_.swap(root);
+        }
         self->route_plan_ = std::move(resources.plan_);
         auto& sessions = resources.sessions_;
 #if defined(_WIN32)
@@ -489,7 +482,7 @@ task<void> http_server_group_state::start_owned(std::shared_ptr<http_server_grou
         // receipt joins. Only the prepared sessions are worker-specific.
         for (std::size_t index = 0; index != self->workers_.size(); ++index) {
             auto prepared = sessions.empty() ? http_server_listener_sessions{} : std::move(sessions[index]);
-            co_await prepare_worker(caller, self->workers_[index], self->route_plan_.get(), self->listeners_.entries(), std::move(prepared), trusted_proxies ? &(*trusted_proxies)[index] : nullptr);
+            co_await self->prepare_worker(caller, self->workers_[index], capabilities, std::move(prepared), trusted_proxies ? &(*trusted_proxies)[index] : nullptr);
         }
         self->listeners_.release_inherited_sockets();
         if (!caller.accepting()) {
@@ -595,13 +588,15 @@ task<void> http_server_group_state::join_closed(worker_ref caller) {
 #endif
     std::vector<std::unique_ptr<owned_listen_configs>> staged;
     std::vector<std::unique_ptr<owned_listen_configs>> external;
-    std::optional<route_collection> routes;
+    std::unique_ptr<app_configuration> configuration;
+    std::shared_ptr<static_root_publisher_state> root;
     std::optional<std::vector<http_client_ip_extractor>> staged_proxies;
     {
         std::lock_guard lock(config_mutex_);
         staged.swap(staged_);
         external.swap(staged_external_);
-        routes.swap(staged_routes_);
+        configuration.swap(configuration_);
+        root.swap(static_root_);
         staged_proxies.swap(staged_trusted_proxies_);
     }
 }

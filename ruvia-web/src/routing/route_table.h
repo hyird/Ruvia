@@ -17,6 +17,7 @@
 
 #include "capability/worker_state.h"
 #include "context/context_access.h"
+#include "routing/rate_limit.h"
 #include "ruvia/app.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/context.h"
@@ -35,10 +36,12 @@
 #include "ruvia/task.h"
 #include "ruvia/websocket.h"
 #include "ruvia/websocket_handshake_common.h"
+#include "ruvia/worker_capability.h"
 
 namespace ruvia::detail {
 
 struct document_root_config_storage;
+struct worker_capability_definitions;
 class static_root_publisher_state;
 
 // What a registered route runs, as one closed set of alternatives. Each
@@ -449,10 +452,6 @@ public:
     compiled_route_plan(compiled_route_plan&&) = delete;
     compiled_route_plan& operator=(compiled_route_plan&&) = delete;
 
-    [[nodiscard]] bool has_route_rate_limit() const noexcept {
-        return has_route_rate_limit_;
-    }
-
 private:
     friend class route_table;
     friend class route_plan_compiler;
@@ -514,6 +513,7 @@ private:
     std::span<const scoped_fallback<http_error_handler>> prefix_error_handlers_;
     std::span<const scoped_fallback<http_not_found_handler>> prefix_not_found_handlers_;
     std::uint32_t dynamic_method_mask_{0};
+    std::optional<rate_limit_config> rate_limit_;
     bool has_route_rate_limit_{false};
 };
 
@@ -725,6 +725,9 @@ public:
 
     void reset() noexcept;
     void swap(route_table& other) noexcept;
+    [[nodiscard]] rate_limiter* limiter() const noexcept {
+        return limiter_ ? &*limiter_ : nullptr;
+    }
     // Builds a request path from a registered route pattern: ":name" segments
     // take the next value (percent-encoded, non-empty), a trailing "*" takes
     // the final value (slashes preserved, may be empty). The pattern is the
@@ -815,6 +818,9 @@ private:
     class static_root_mount;
     const compiled_route_plan* plan_;
     std::unique_ptr<static_root_mount> static_root_;
+    // Counts belong to this worker's published routes, never to a stream
+    // callback or another router borrowing the same connection.
+    mutable std::optional<rate_limiter> limiter_;
     // Construction order: controllers, copied callables, then middleware.
     std::vector<worker_instance> instances_;
     std::vector<bound_route_target> route_targets_;
@@ -853,10 +859,8 @@ struct resolved_route_invocation final {
     }
 };
 
-// application, test_app and router own this same dispatch configuration. Their
-// lifecycle guards remain outside the component; validation, callback
-// ownership, registration storage and router binding have one implementation.
-// Bound callback views borrow this immovable owner until its routers have retired.
+// Each host owns one configuration. Its sealed declarations outlive the
+// compiled plan and every worker-local binding, including deferred publication.
 class app_configuration final {
 public:
     app_configuration();
@@ -883,6 +887,8 @@ public:
     void rate_limit(const rate_limit_config& config);
     void rate_limit(std::nullptr_t) noexcept;
 
+    [[nodiscard]] worker_capability_definitions compile_capabilities() const&;
+    [[nodiscard]] bool requires_static_root_scan() const noexcept;
     [[nodiscard]] bool schedules_static_root_refresh() const noexcept;
     [[nodiscard]] std::shared_ptr<static_root_publisher_state> prepare_static_root(bool precompress) const;
 
@@ -890,16 +896,15 @@ public:
         return worker_states_;
     }
     std::span<const worker_state_definition> worker_states() const&& = delete;
-    [[nodiscard]] const std::optional<rate_limit_config>& rate_limit() const& noexcept RUVIA_LIFETIMEBOUND {
-        return rate_limit_;
-    }
-    const std::optional<rate_limit_config>& rate_limit() const&& = delete;
 
 private:
     friend class route_plan_compiler;
+    friend class ::ruvia::router;
     template <typename>
     friend class ::ruvia::dispatch_configuration;
 
+    route_collection routes_;
+    worker_capability_catalog capabilities_;
     // Empty or externally managed publisher, or an owned recipe for each run.
     using static_root_source = std::variant<std::shared_ptr<static_root_publisher_state>, std::unique_ptr<document_root_config_storage>>;
     static_root_source static_root_;
@@ -912,9 +917,9 @@ private:
     std::optional<rate_limit_config> rate_limit_;
 };
 
-// Both sealed inputs must outlive the plan. No worker or controller instances
-// exist while validating declarations.
-[[nodiscard]] compiled_route_plan_ptr_type compile_route_plan(const route_collection& routes, const app_configuration& configuration, std::shared_ptr<static_root_publisher_state> static_root, bool multi_worker);
+// The sealed configuration must outlive the plan. No worker or controller
+// instances are created while validating declarations.
+[[nodiscard]] compiled_route_plan_ptr_type compile_route_plan(const app_configuration& configuration, std::shared_ptr<static_root_publisher_state> static_root, bool multi_worker);
 
 // Pin configured callables before entering the application lock: publication
 // only swaps owning pointers, and router views borrow an address-stable owner.

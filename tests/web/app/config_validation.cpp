@@ -685,7 +685,7 @@ TEST(Ruvia, proxy_listener_preface_trust_timeout_http3_and_tls_preface) {
         admitted.push_back(e.endpoint_snapshot());
         return true;
     }});
-    rt.run(start(server, {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port(), .proxy_protocol_ = true}}, ruvia::trusted_proxy_config{.cidrs_ = {"203.0.113.0/24"}}));
+    rt.run(start(server, {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port(), .dispatch_ = ruvia::http_dispatch::request_stream, .proxy_protocol_ = true}}, ruvia::trusted_proxy_config{.cidrs_ = {"203.0.113.0/24"}}));
 
     const auto req = head(port.endpoint().port(), "X-Forwarded-For: 192.0.2.77\r\n");
     EXPECT_NE(ruvia::test::exchange(io, port.endpoint(), "PROXY TCP4 203.0.113.9 192.0.2.55 4567 9\r\n" + req).find("203.0.113.9:4567:203.0.113.9:direct"), std::string::npos);
@@ -708,7 +708,7 @@ TEST(Ruvia, proxy_listener_preface_trust_timeout_http3_and_tls_preface) {
         if (trust_peer) {
             tp.cidrs_.emplace_back("127.0.0.1/32");
         }
-        rt.run(start(srv, {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = p.endpoint().port(), .proxy_protocol_ = true}}, std::move(tp)));
+        rt.run(start(srv, {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = p.endpoint().port(), .dispatch_ = ruvia::http_dispatch::request_stream, .proxy_protocol_ = true}}, std::move(tp)));
         const auto resp = ruvia::test::exchange(io, p.endpoint(), "PROXY TCP4 10.0.0.1 127.0.0.1 4567 " + std::to_string(p.endpoint().port()) + "\r\n" + head(p.endpoint().port(), "X-Forwarded-For: 1.2.3.4\r\n"));
         EXPECT_NE(resp.find(trust_peer ? "10.0.0.1:4567:1.2.3.4:trusted" : "10.0.0.1:4567:10.0.0.1:direct"), std::string::npos);
         rt.run(srv.shutdown());
@@ -717,7 +717,7 @@ TEST(Ruvia, proxy_listener_preface_trust_timeout_http3_and_tls_preface) {
     {
         ruvia::test::tcp_port_reservation p(io);
         ruvia::http_server srv(rt.loop_, {.request_stream_ = &identify}, {.request_header_timeout_ = 40ms, .header_completion_timeout_ = 60ms});
-        rt.run(start(srv, {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = p.endpoint().port(), .proxy_protocol_ = true}}));
+        rt.run(start(srv, {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = p.endpoint().port(), .dispatch_ = ruvia::http_dispatch::request_stream, .proxy_protocol_ = true}}));
         asio::ip::tcp::socket peer(io);
         peer.connect(p.endpoint());
         asio::write(peer, asio::buffer("PROXY ", 6));
@@ -731,7 +731,7 @@ TEST(Ruvia, proxy_listener_preface_trust_timeout_http3_and_tls_preface) {
         ruvia::test::tcp_port_reservation p(io);
         const ruvia::test::tls_identity id("localhost", "DNS:localhost,IP:127.0.0.1");
         ruvia::http_server srv(rt.loop_, {.request_stream_ = &identify});
-        rt.run(start(srv, {.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = p.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}}}, .transport_ = ruvia::proxy_protocol{}}}));
+        rt.run(start(srv, {.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = p.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}}}, .dispatch_ = ruvia::http_dispatch::request_stream, .transport_ = ruvia::proxy_protocol{}}}));
         asio::ssl::context ctx(asio::ssl::context::tls_client);
         ctx.load_verify_file(id.ca_file_.string());
         asio::ssl::stream<asio::ip::tcp::socket> peer(io, ctx);
@@ -756,7 +756,7 @@ TEST(Ruvia, adopted_prefix_split_tlvs_http_raw_tls_and_inbound_budget_accounting
         const auto ep = acc.local_endpoint();
         ruvia::http_server srv(rt.loop_, {.request_stream_ = &identify});
         rt.run([](ruvia::http_server& s, std::uint16_t p) -> ruvia::task<void> {
-            co_await s.add_connection_service({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = p, .proxy_protocol_ = true}});
+            co_await s.add_connection_service({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = p, .dispatch_ = ruvia::http_dispatch::request_stream, .proxy_protocol_ = true}});
             co_await s.start();
         }(srv, ep.port()));
         auto preface = proxy_v2(false, ep.port());
@@ -784,9 +784,9 @@ TEST(Ruvia, adopted_prefix_split_tlvs_http_raw_tls_and_inbound_budget_accounting
         const ruvia::test::tls_identity id("localhost", "DNS:localhost,IP:127.0.0.1");
         ruvia::http_server h_srv(rt.loop_, {.request_stream_ = &identify}), r_srv(rt.loop_, {.connection_ = &echo}), t_srv(rt.loop_, {.request_stream_ = &identify});
         rt.run([](ruvia::http_server& hs, std::uint16_t hp, ruvia::http_server& rs, std::uint16_t rp, ruvia::http_server& ts, std::uint16_t tp, const ruvia::test::tls_identity& tid) -> ruvia::task<void> {
-            co_await hs.add_connection_service({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = hp}});
+            co_await hs.add_connection_service({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = hp, .dispatch_ = ruvia::http_dispatch::request_stream}});
             co_await rs.add_connection_service({.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = rp}});
-            co_await ts.add_connection_service({.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = tp, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = tid.ca_file_, .private_key_file_ = tid.private_key_file()}}}}});
+            co_await ts.add_connection_service({.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = tp, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = tid.ca_file_, .private_key_file_ = tid.private_key_file()}}}, .dispatch_ = ruvia::http_dispatch::request_stream}});
             co_await hs.start();
             co_await rs.start();
             co_await ts.start();
@@ -835,8 +835,7 @@ TEST(Ruvia, adopted_prefix_split_tlvs_http_raw_tls_and_inbound_budget_accounting
         }},
             {.max_inbound_buffer_bytes_per_worker_ = 16384});
         rt.run([](ruvia::http_server& s, std::uint16_t hp, std::uint16_t cp) -> ruvia::task<void> {
-            // 两种回调同时存在时仍由 HTTP 服务选择 request_stream_。
-            co_await s.add_connection_service({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = hp}});
+            co_await s.add_connection_service({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = hp, .dispatch_ = ruvia::http_dispatch::request_stream}});
             co_await s.add_connection_service({.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = cp}});
             co_await s.start();
         }(srv, h_acc.local_endpoint().port(), c_acc.local_endpoint().port()));
@@ -886,11 +885,15 @@ TEST(Ruvia, standalone_dispatch_proxy_rate_limit_and_cross_host_listener_validat
     asio::io_context io;
     ruvia::test::tcp_port_reservation port(io);
 
-    ruvia::http_server absent(rt.loop_, {}), raw_only(rt.loop_, {.connection_ = &echo}), mismatch(rt.loop_, {.request_stream_ = &identify});
-    for (auto* s : {&absent, &raw_only}) {
-        EXPECT_THROW(rt.run(start(*s, {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port()}})), std::invalid_argument);
+    ruvia::http_server absent(rt.loop_), with_stream(rt.loop_, {.request_stream_ = &identify});
+    for (auto* s : {&absent, &with_stream}) {
+        rt.run(start(*s, {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port()}}));
+        EXPECT_TRUE(ruvia::test::exchange(io, port.endpoint(), head(port.endpoint().port())).starts_with("HTTP/1.1 404 "));
         rt.run(s->shutdown());
     }
+    ruvia::http_server raw_only(rt.loop_, {.connection_ = &echo}), mismatch(rt.loop_, {.request_stream_ = &identify});
+    EXPECT_THROW(rt.run(start(raw_only, {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port(), .dispatch_ = ruvia::http_dispatch::request_stream}})), std::invalid_argument);
+    rt.run(raw_only.shutdown());
     EXPECT_THROW(rt.run(start(mismatch, {.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = port.endpoint().port()}})), std::invalid_argument);
     rt.run(mismatch.shutdown());
 
@@ -905,7 +908,7 @@ TEST(Ruvia, standalone_dispatch_proxy_rate_limit_and_cross_host_listener_validat
         target = std::make_unique<ruvia::http_server>(loop, ruvia::http_server_callbacks{.request_stream_ = [routes](ruvia::request_stream& s) {
             return routes->dispatch(s);
         }});
-        co_await start(*target, {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = p, .proxy_protocol_ = true}});
+        co_await start(*target, {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = p, .dispatch_ = ruvia::http_dispatch::request_stream, .proxy_protocol_ = true}});
     }(rt.loop_, rl_srv, port.endpoint().port()));
     const auto rl_req = [&](std::string_view src) {
         return ruvia::test::exchange(io, port.endpoint(), "PROXY TCP4 " + std::string(src) + " 127.0.0.1 4567 " + std::to_string(port.endpoint().port()) + "\r\n" + head(port.endpoint().port()));

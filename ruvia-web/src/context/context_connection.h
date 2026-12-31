@@ -24,7 +24,6 @@
 
 namespace ruvia::detail {
 
-class rate_limiter;
 class route_table;
 class tls_served_certificate;
 class worker_state_registry;
@@ -32,7 +31,6 @@ class worker_state_registry;
 struct context_worker_services final {
     std::reference_wrapper<const worker_ref> worker_;
     worker_client_registry_view clients_{worker_client_registry_view::detached()};
-    rate_limiter* rate_limiter_{};
     const ruvia::env* env_{};
     std::size_t max_decoded_body_bytes_{default_max_buffered_body_bytes};
     http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
@@ -52,7 +50,6 @@ struct context_worker_services final {
 // recovery must always resolve worker resources against the same table.
 struct context_router_binding final {
     const route_table* routes_{};
-    rate_limiter* rate_limiter_{};
     const borrowed_clients* clients_{};
     const worker_state_registry* states_{};
 };

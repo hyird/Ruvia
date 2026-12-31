@@ -15,6 +15,7 @@
 #include <variant>
 #include <vector>
 
+#include "capability/worker_capabilities.h"
 #include "file/static_root_publisher.h"
 #include "routing/rate_limit.h"
 #include "routing/route_table.h"
@@ -25,6 +26,7 @@
 #include "ruvia/http_error.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_message.h"
+#include "ruvia/http_server.h"
 #include "ruvia/middleware.h"
 #include "ruvia/rate_limiting.h"
 #include "ruvia/router.h"
@@ -186,6 +188,14 @@ std::string_view normalize_fallback_prefix(std::string_view prefix) {
 app_configuration::app_configuration() = default;
 app_configuration::~app_configuration() = default;
 
+worker_capability_definitions app_configuration::compile_capabilities() const& {
+    return {.plan_ = capabilities_.compile(), .worker_states_ = worker_states_};
+}
+
+bool app_configuration::requires_static_root_scan() const noexcept {
+    return std::holds_alternative<std::unique_ptr<document_root_config_storage>>(static_root_);
+}
+
 bool app_configuration::schedules_static_root_refresh() const noexcept {
     const auto* config = std::get_if<std::unique_ptr<document_root_config_storage>>(&static_root_);
     return config && (*config)->refresh_interval_.has_value();
@@ -289,6 +299,53 @@ host_type& dispatch_configuration<host_type>::edit(change_type&& change) {
 template <typename host_type>
 void dispatch_configuration<host_type>::require_editable() {
     (void)edit([](detail::app_configuration&) noexcept {});
+}
+
+template <typename host_type>
+host_type& dispatch_configuration<host_type>::apply_routes(route_configurator configure) {
+    auto batch = [&] {
+        if constexpr (std::same_as<host_type, test_app> || std::same_as<host_type, router>) {
+            // Single-owner hosts also guard against reentrant dispatch/freeze.
+            return static_cast<host_type&>(*this).stage_routes(configure);
+        } else {
+            require_editable();
+            return detail::stage_routes(configure);
+        }
+    }();
+    return edit([&batch](detail::app_configuration& configuration) {
+        configuration.routes_.merge_from(std::move(batch));
+    });
+}
+
+template <typename host_type>
+host_type& dispatch_configuration<host_type>::clear_routes() & {
+    detail::route_collection retired;
+    return edit([&retired](detail::app_configuration& configuration) {
+        retired = std::exchange(configuration.routes_, {});
+    });
+}
+
+template <typename host_type>
+worker_capability_catalog dispatch_configuration<host_type>::capabilities() const
+    requires(!std::same_as<host_type, router>)
+{
+    worker_capability_catalog snapshot;
+    const auto capture = [&snapshot](const detail::app_configuration& configuration) {
+        snapshot = configuration.capabilities_;
+    };
+    static_cast<const host_type&>(*this).edit_configuration(capture);
+    return snapshot;
+}
+
+template <typename host_type>
+bool dispatch_configuration<host_type>::try_set_capabilities(const worker_capability_catalog& expected, worker_capability_catalog replacement) &
+    requires(!std::same_as<host_type, router>)
+{
+    bool published = false;
+    edit([&](detail::app_configuration& configuration) {
+        published = configuration.capabilities_.try_swap(expected, replacement);
+    });
+    return published;
 }
 
 template <typename host_type>
@@ -437,6 +494,8 @@ host_type& dispatch_configuration<host_type>::clear_rate_limit() & {
 }
 
 template class dispatch_configuration<application>;
+template class dispatch_configuration<http_server>;
+template class dispatch_configuration<http_server_group>;
 template class dispatch_configuration<test_app>;
 template class dispatch_configuration<::ruvia::router>;
 

@@ -1,6 +1,5 @@
 #pragma once
 
-#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -13,7 +12,6 @@
 
 #include "capability/worker_state.h"
 #include "context/context_services.h"
-#include "routing/rate_limit.h"
 #include "ruvia/detail/worker_io_timer.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/lifetimebound.h"
@@ -22,9 +20,6 @@
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
 
-// The application capabilities one worker owns: HTTP clients, worker state,
-// the rate limiter, and optional type-erased capability extensions, from
-// startup to retirement.
 namespace ruvia {
 class env;
 }  // namespace ruvia
@@ -41,14 +36,12 @@ struct worker_capability_definitions final {
     std::span<const worker_state_definition> worker_states_{};
 };
 
-// Owns every application capability attached to one worker. Construction,
-// startup, request exposure, and shutdown all follow this single ownership
-// boundary; none of these registries is process-global or shared by workers.
-// start()/stop() are the one worker bring-up and retirement chain, shared by
-// the server worker and test_app. Both run on the owning worker.
+// Drivers borrow this stable owner before the host is sealed. User factories,
+// startup, and reverse retirement all run on the worker, not the configuring
+// thread. No capability instance is shared between workers.
 class worker_capabilities final {
 public:
-    worker_capabilities(const event_loop_ref& loop, worker_capability_definitions definitions, const http_server_options& options RUVIA_LIFETIMEBOUND);
+    worker_capabilities(event_loop_ref loop, const http_server_options& options RUVIA_LIFETIMEBOUND);
     ~worker_capabilities();
 
     worker_capabilities(const worker_capabilities&) = delete;
@@ -56,8 +49,7 @@ public:
 
     // Creates the per-worker state, then connects remote capabilities. A
     // failure retires everything this call started before rethrowing.
-    [[nodiscard]] task<void> start();
-    [[nodiscard]] bool has_live_peer_dependencies() const noexcept;
+    [[nodiscard]] task<void> start(worker_capability_definitions definitions);
     void activate_retained_io();
     void release_retained_io() noexcept;
     [[nodiscard]] bool has_retained_io() const noexcept {
@@ -86,19 +78,18 @@ public:
         return worker_services_.env_;
     }
 
-    // Owner thread, together with adoption of the first routed table.
-    void adopt_route_rate_limiter(rate_limiter& prepared) noexcept {
-        rate_limiter_.adopt_route_storage(prepared);
-    }
-
 private:
-    worker_ref worker_;
-    asio::execution_context& io_;
-    worker_capability_runtime runtime_;
-    std::span<const worker_state_definition> worker_state_definitions_;
+    void reset() noexcept;
+
+    event_loop_ref loop_;
+    const http_server_options& options_;
+    std::optional<worker_capability_runtime> runtime_;
     std::optional<worker_state_registry> worker_states_;
-    rate_limiter rate_limiter_;
     context_worker_services worker_services_;
+    enum class phase : std::uint8_t { cold,
+        interruptible,
+        closing };
+    phase phase_{phase::cold};
     worker_retained_io_service* retained_io_service_{nullptr};
     std::optional<retained_io_lease> retained_io_{};
 };

@@ -30,7 +30,6 @@
 #include "ruvia/http_response.h"
 #include "ruvia/http_status.h"
 #include "ruvia/http_tunnel.h"
-#include "ruvia/rate_limiting.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/routes.h"
 #include "ruvia/streaming.h"
@@ -107,17 +106,13 @@ public:
         require_editable();
         phase_ = phase::freezing;
         try {
-            auto plan = compile_route_plan(routes_, configuration_, configuration_.prepare_static_root(/*precompress=*/true), /*multi_worker=*/false);
+            auto plan = compile_route_plan(configuration_, configuration_.prepare_static_root(/*precompress=*/true), /*multi_worker=*/false);
             route_table table(*plan);
-            const auto route_limits = plan->has_route_rate_limit() ? route_rate_limit_presence::present : route_rate_limit_presence::absent;
-            const auto& rate_limit = configuration_.rate_limit();
-            auto limiter = rate_limit || route_limits == route_rate_limit_presence::present ? std::make_unique<rate_limiter>(rate_limit ? std::optional<rate_limit_rule>(rate_limit->rule_) : std::nullopt, route_limits, rate_limit ? rate_limit->capacity_per_worker_ : default_rate_limit_capacity_per_worker) : std::unique_ptr<rate_limiter>{};
             if (!configuration_.worker_states().empty()) {
                 worker_states_.emplace(configuration_.worker_states());
             }
             plan_ = std::move(plan);
             table_.swap(table);
-            limiter_ = std::move(limiter);
             phase_ = phase::frozen;
         } catch (...) {
             worker_states_.reset();
@@ -145,10 +140,10 @@ public:
         auto& services = context_access::services(context_value);
         const auto* const clients = self->clients_.empty() ? nullptr : &self->clients_;
         const auto* const states = self->worker_states_ ? &*self->worker_states_ : nullptr;
-        services.dispatch_router(self, {&table, self->limiter_.get(), clients, states});
+        services.dispatch_router(self, {&table, clients, states});
         // Only this router's own rule: the host's application-wide rule never
         // covers a request stream.
-        if (const auto rejection = decide_request_rate_limit(self->limiter_.get(), context_value.transport().connection().client().address(), services.pinned_arrival())) {
+        if (const auto rejection = decide_request_rate_limit(table.limiter(), context_value.transport().connection().client().address(), services.pinned_arrival())) {
             services.disable_response_coding();
             // Retire the by-value call arguments before the symmetric transfer.
             auto pending_response = respond_http_request_rejection(table, request, http_request_rejection::rate_limited(*rejection), services);
@@ -221,7 +216,6 @@ public:
 
     worker_ref worker_;
     app_configuration configuration_;
-    route_collection routes_;
     borrowed_clients clients_;
 
 private:
@@ -308,7 +302,6 @@ private:
     phase phase_{phase::editable};
     compiled_route_plan_ptr_type plan_;
     route_table table_;
-    std::unique_ptr<rate_limiter> limiter_;
     // The last owner releases worker states first, on the router's worker.
     std::optional<worker_state_registry> worker_states_;
 };
@@ -341,13 +334,12 @@ detail::router_state& router::editable_state() {
 }
 
 detail::route_registration_sink router::registration_sink() noexcept {
-    return detail::route_registration_sink(state_->routes_, state_.get());
+    return detail::route_registration_sink(state_->configuration_.routes_, state_.get());
 }
 
-::ruvia::router& ::ruvia::router::apply_routes(route_configurator configure) & {
+detail::route_collection router::stage_routes(route_configurator configure) {
     auto guard = registration_sink().make_guard();
-    state_->routes_.merge_from(detail::stage_routes(configure));
-    return *this;
+    return detail::stage_routes(configure);
 }
 
 void ::ruvia::borrowed_client_installer::operator()(::ruvia::router & target) && {

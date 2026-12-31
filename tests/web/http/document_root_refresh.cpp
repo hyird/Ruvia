@@ -110,7 +110,7 @@ public:
                     return r->dispatch(s);
                 }};
             },
-            {{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = endpoint_.port()}}},
+            {{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = endpoint_.port(), .dispatch_ = ruvia::http_dispatch::request_stream}}},
             {.connection_scan_interval_ = 5ms}),
         refresher_(host_.rt().submit0(publisher_.run_periodic_refresh(host_.rt().w0(), refresh_stop_.token()))) {}
     ~multi_worker_root_server() {

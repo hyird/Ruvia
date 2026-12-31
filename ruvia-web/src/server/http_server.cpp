@@ -59,16 +59,8 @@ derived_type& standalone_host_configuration<derived_type>::clear_listeners() & {
     return self;
 }
 template <typename derived_type>
-derived_type& standalone_host_configuration<derived_type>::apply_routes(route_configurator configure) & {
-    auto& self = static_cast<derived_type&>(*this);
-    self.state_->register_routes(configure);
-    return self;
-}
-template <typename derived_type>
-derived_type& standalone_host_configuration<derived_type>::clear_routes() & {
-    auto& self = static_cast<derived_type&>(*this);
-    self.state_->clear_routes();
-    return self;
+void standalone_host_configuration<derived_type>::edit_configuration(function_ref<void(detail::app_configuration&)> edit) const {
+    static_cast<const derived_type&>(*this).state_->edit_configuration(edit);
 }
 template <typename derived_type>
 derived_type& standalone_host_configuration<derived_type>::set_trusted_proxies(trusted_proxy_config config) & {

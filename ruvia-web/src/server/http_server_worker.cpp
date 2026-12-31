@@ -10,6 +10,7 @@
 
 #include <asio/bind_executor.hpp>
 
+#include "file/static_root_publisher.h"
 #include "host/locked_vector_ops.h"
 #include "routing/route_table.h"
 #include "ruvia/asio_bridge.h"
@@ -30,7 +31,7 @@ http_server_state::http_server_state(event_loop_ref loop, const http_server_opti
     options_(options),
     inbound_budget_(options_.server_.max_inbound_buffer_bytes_per_worker_),
     tasks_(worker_),
-    capabilities_(loop_, {}, options_),
+    capabilities_(loop_, options_),
     connections_(asio_context(loop_), worker_, routes_, capabilities_, options_, token_, phase_, tasks_, {}, {.target_ = this, .invoke_ = &fail}, index
 #if defined(RUVIA_ENABLE_HTTP3)
         ,
@@ -130,7 +131,7 @@ void http_server_state::fail(void* target, const std::exception_ptr& error) noex
     fail_server_group(self.group_, error);
 }
 
-task<void> http_server_state::prepare_start_owned(std::shared_ptr<http_server_state> self, const compiled_route_plan* plan, std::span<const listener_entry> entries, http_server_listener_sessions prepared) {
+task<void> http_server_state::prepare_start_owned(std::shared_ptr<http_server_state> self, const http_server_group_state& group, worker_capability_definitions capabilities, http_server_listener_sessions prepared) {
     self->require_current();
     (void)self->mark_worker_touched();
     self->require_open();
@@ -142,16 +143,19 @@ task<void> http_server_state::prepare_start_owned(std::shared_ptr<http_server_st
     self->phase_ = http_server_worker_state::running;
     std::exception_ptr failure;
     try {
-        self->connections_.prepare(plan);
+        self->connections_.prepare(group.route_plan_.get());
         self->require_open();
-        self->connections_.prepare_listeners(entries, std::move(prepared)
+        self->connections_.prepare_listeners(group.listeners_.entries(), std::move(prepared)
 #if defined(RUVIA_ENABLE_HTTP3)
-                                                          ,
+                                                                             ,
             self->directory_.get()
 #endif
         );
-        co_await self->capabilities_.start();
+        co_await self->capabilities_.start(std::move(capabilities));
         self->require_open();
+        if (self.get() == &group.member() && group.configuration_->schedules_static_root_refresh()) {
+            self->tasks_.spawn(static_root_publisher_state::run_periodic(group.static_root_, self->worker_, self->token_));
+        }
     } catch (...) {
         failure = std::current_exception();
     }

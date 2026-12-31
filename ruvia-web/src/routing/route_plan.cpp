@@ -62,7 +62,7 @@ public:
     explicit route_plan_compiler(compiled_route_plan& plan) noexcept :
         plan_(plan) {}
 
-    void compile(const route_collection& routes, const app_configuration& configuration, std::shared_ptr<static_root_publisher_state> static_root, bool multi_worker);
+    void compile(const app_configuration& configuration, std::shared_ptr<static_root_publisher_state> static_root, bool multi_worker);
 
 private:
     [[nodiscard]] compiled_route_plan::target_binding bind_target(const staged_route& route, bool multi_worker);
@@ -137,12 +137,14 @@ bool route_plan_compiler::validate_target(const staged_route& route) {
     return dynamic;
 }
 
-void route_plan_compiler::compile(const route_collection& routes, const app_configuration& configuration, std::shared_ptr<static_root_publisher_state> static_root, bool multi_worker) {
+void route_plan_compiler::compile(const app_configuration& configuration, std::shared_ptr<static_root_publisher_state> static_root, bool multi_worker) {
     auto& plan = plan_;
+    plan.rate_limit_ = configuration.rate_limit_;
+    const auto routes = configuration.routes_.routes();
     const auto& globals = configuration.middlewares_;
     std::size_t route_count = 0;
     std::size_t modifier_count = 0;
-    for (const auto& route : routes.routes()) {
+    for (const auto& route : routes) {
         const auto count = route.methods_.values().size();
         route_count += count;
         modifier_count += count * route.modifiers_.size();
@@ -164,7 +166,7 @@ void route_plan_compiler::compile(const route_collection& routes, const app_conf
         }
     }
 
-    for (const auto& declaration : routes.routes()) {
+    for (const auto& declaration : routes) {
         const bool dynamic = validate_target(declaration);
         const auto binding = bind_target(declaration, multi_worker);
         for (const auto method : declaration.methods_.values()) {
@@ -195,9 +197,9 @@ void route_plan_compiler::compile(const route_collection& routes, const app_conf
     build_url_patterns();
 }
 
-compiled_route_plan_ptr_type compile_route_plan(const route_collection& routes, const app_configuration& configuration, std::shared_ptr<static_root_publisher_state> static_root, bool multi_worker) {
+compiled_route_plan_ptr_type compile_route_plan(const app_configuration& configuration, std::shared_ptr<static_root_publisher_state> static_root, bool multi_worker) {
     auto plan = std::make_unique<compiled_route_plan>();
-    route_plan_compiler(*plan).compile(routes, configuration, std::move(static_root), multi_worker);
+    route_plan_compiler(*plan).compile(configuration, std::move(static_root), multi_worker);
     return plan;
 }
 

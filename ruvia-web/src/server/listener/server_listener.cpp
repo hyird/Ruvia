@@ -360,18 +360,17 @@ listener_resources prepare_listener_resources(std::span<listener_entry> entries,
     listener_resources resources;
     const auto count = run.validation_.worker_count_;
     if (!run.active_plan_ && std::ranges::any_of(entries, listener_uses_routes, &listener_entry::definition_)) {
-        resources.plan_ = compile_route_plan(*run.routes_, run.configuration_, run.static_root_, count > 1);
+        resources.plan_ = compile_route_plan(run.configuration_, run.static_root_, count > 1);
     }
     resources.sessions_ = prepare_listener_sessions(entries, count, run.observe_client_hello_);
     return resources;
 }
 
 task<listener_candidate> prepare_listener_addition(worker_ref caller, stop_token stopping, owned_listen_configs input, listener_run run) {
-    const bool routed = run.routes_ != nullptr;
-    const bool blocking = input.needs_tls_preparation() || (routed && !run.active_plan_ && input.uses_routes());
+    const bool blocking = input.needs_tls_preparation() || (!run.active_plan_ && input.uses_routes());
     auto prepare = [input = std::move(input), run]() mutable {
         listener_candidate candidate;
-        candidate.entries_ = input.load(run.routes_ != nullptr);
+        candidate.entries_ = input.load();
         candidate.resources_ = prepare_listener_resources(candidate.entries_, run);
         return candidate;
     };
@@ -430,8 +429,8 @@ using definition_type = detail::http_server_listener_definition;
         throw std::invalid_argument("IPV6_V6ONLY requires an IPv6 listen address");
     }
     plan.ipv6_only_ = config.ipv6_only_;
-    const auto http = [&](std::optional<http_dispatch> dispatch) {
-        if (dispatch && *dispatch != http_dispatch::routes && *dispatch != http_dispatch::request_stream) {
+    const auto http = [&](http_dispatch dispatch) {
+        if (dispatch != http_dispatch::routes && dispatch != http_dispatch::request_stream) {
             throw std::invalid_argument("invalid HTTP dispatch");
         }
         plan.dispatch_ = dispatch;
@@ -494,16 +493,7 @@ using definition_type = detail::http_server_listener_definition;
     return plan;
 }
 
-[[nodiscard]] bool requests_routes(const detail::listener_plan& plan, bool routes_available) noexcept {
-    const auto* http = std::get_if<std::optional<http_dispatch>>(&plan.dispatch_);
-    return http && http->value_or(routes_available ? http_dispatch::routes : http_dispatch::request_stream) == http_dispatch::routes;
-}
-
-void bind_listener(std::vector<detail::listener_entry>& listeners, detail::listener_plan&& plan, std::optional<listener_sockets>& inherited, bool routes_available, bool external) {
-    const bool routed = requests_routes(plan, routes_available);
-    if (routed && !routes_available) {
-        throw std::invalid_argument("http_dispatch::routes requires routes() on a standalone host");
-    }
+void bind_listener(std::vector<detail::listener_entry>& listeners, detail::listener_plan&& plan, std::optional<listener_sockets>& inherited, bool external) {
     const auto& endpoints = plan.endpoints_;
     const auto append = [&](std::uint16_t port, definition_type::transport_type transport, bool secure) {
         auto& entry = listeners.emplace_back(definition_type({endpoints.address_, port}, std::move(transport)));
@@ -520,7 +510,7 @@ void bind_listener(std::vector<detail::listener_entry>& listeners, detail::liste
                 definition.connection_->alpn_ = std::move(raw->alpn_);
             }
         } else if (secure || !plan.redirect_) {
-            definition.request_stream_ = !routed;
+            definition.request_stream_ = std::get<http_dispatch>(plan.dispatch_) == http_dispatch::request_stream;
         }
         if (inherited) {
             auto& tcp = secure ? inherited->https_ : inherited->http_;
@@ -731,12 +721,12 @@ void detail::listener_catalog::check_conflict(const owned_listen_configs& input,
     }
 }
 
-std::span<detail::listener_entry> detail::listener_catalog::load_staged(std::vector<std::unique_ptr<owned_listen_configs>> inputs, bool routes_available) {
+std::span<detail::listener_entry> detail::listener_catalog::load_staged(std::vector<std::unique_ptr<owned_listen_configs>> inputs) {
     // stage_listeners checked the whole endpoint set. Never touch a committed
     // definition before all inputs have loaded and the last allocation succeeded.
     std::vector<listener_entry> batch;
     for (const auto& input : inputs) {
-        auto loaded = input->load(routes_available);
+        auto loaded = input->load();
         if (batch.empty()) {
             batch.swap(loaded);
         } else {
@@ -856,7 +846,7 @@ void detail::owned_listen_configs::mark_external() {
     external_ = true;
 }
 
-std::vector<detail::listener_entry> detail::owned_listen_configs::load(bool routes_available) {
+std::vector<detail::listener_entry> detail::owned_listen_configs::load() {
     const tls_secret_span_cleanser secret_cleanser(configs_);
     std::vector<listener_entry> listeners;
     std::size_t count = 0;
@@ -868,7 +858,7 @@ std::vector<detail::listener_entry> detail::owned_listen_configs::load(bool rout
     for (std::size_t i = 0; i < plans_.size(); ++i) {
         // 每次成功移交即移空对应向量。失败时已建条目与本 owner 各自
         // 只关闭仍归自己持有的句柄，无须按裸描述符反查归属。
-        bind_listener(listeners, std::move(plans_[i]), configs_[i].inherited_sockets_, routes_available, external_);
+        bind_listener(listeners, std::move(plans_[i]), configs_[i].inherited_sockets_, external_);
     }
     inherited_owned_ = false;
     return listeners;
@@ -1016,7 +1006,8 @@ bool detail::owned_listen_configs::needs_tls_preparation() const noexcept {
 
 bool detail::owned_listen_configs::uses_routes() const noexcept {
     return std::ranges::any_of(plans_, [](const auto& plan) {
-        return requests_routes(plan, /*routes_available=*/true);
+        const auto* dispatch = std::get_if<http_dispatch>(&plan.dispatch_);
+        return dispatch && *dispatch == http_dispatch::routes;
     });
 }
 

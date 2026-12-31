@@ -12,6 +12,7 @@
 #include "ruvia/lifetimebound.h"
 #include "ruvia/middleware.h"
 #include "ruvia/rate_limiting.h"
+#include "ruvia/routes.h"
 #include "ruvia/static_root.h"
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_services.h"
@@ -24,15 +25,6 @@ namespace detail {
 
 class app_configuration;
 
-template <typename host_type>
-concept capability_host = requires(host_type& host, const worker_capability_catalog& expected, worker_capability_catalog replacement) {
-    { host.capabilities() } -> std::same_as<worker_capability_catalog>;
-    { host.try_set_capabilities(expected, std::move(replacement)) } -> std::same_as<bool>;
-};
-
-// One canonical spelling is shared by application, test_app and route_table.
-// router_impl receives the already-normalized registrations from the public
-// configuration facades.
 // A trailing slash does not create a different path scope; accepting both
 // spellings at one layer and not another makes duplicate fallback handlers
 // order-dependent and lets tests exercise a different route graph.
@@ -43,23 +35,32 @@ concept capability_host = requires(host_type& host, const worker_capability_cata
 
 }  // namespace detail
 
-// The dispatch configuration application, test_app and router share, declared
-// once: middleware, per-worker state, fallback handlers and the host-wide rate
-// limit, all stored in one detail::app_configuration. A host supplies only its
-// lifecycle guard -- a stopped application, a test_app before its first
-// request(), an unfrozen router on its worker -- and a call that guard refuses
-// throws std::logic_error. nullptr clears a setting; a cleared handler is
-// destroyed after the host released its guard, so its destructor may reenter
-// the host. Non-template members are defined in the library and instantiated
-// there for the three hosts.
+// Every host seals one dispatch configuration. Only its lifecycle guard is
+// host-specific. Stage user code outside the guard; detach cleared registrations
+// under the guard and let their destructors reenter after it has been released.
 template <typename host_type>
 class dispatch_configuration {
 public:
+    // Publish one complete route module or none. Clearing declarations never
+    // changes how a listener dispatches or removes its host-wide policies.
+    template <detail::route_configurator_callable fn_type>
+    host_type& routes(fn_type&& configure) & RUVIA_LIFETIMEBOUND {
+        return apply_routes(detail::bind_route_configurator(configure));
+    }
+    host_type& clear_routes() & RUVIA_LIFETIMEBOUND;
+
+    // Routers borrow the dispatching worker's capabilities; only worker
+    // hosts own a catalog. A stale snapshot cannot overwrite another writer.
+    [[nodiscard]] worker_capability_catalog capabilities() const
+        requires(!std::same_as<host_type, router>);
+    [[nodiscard]] bool try_set_capabilities(const worker_capability_catalog& expected, worker_capability_catalog replacement) &
+        requires(!std::same_as<host_type, router>);
+
     // Host installers run once. A catalog-only change runs outside the host
     // guard and must be replayable if another writer wins publication.
     template <typename installer_type>
         requires(std::invocable<installer_type&&, host_type&> ||
-            (detail::capability_host<host_type> && std::invocable<const std::remove_reference_t<installer_type>&, worker_capability_catalog&>))
+            (!std::same_as<host_type, router> && std::invocable<const std::remove_reference_t<installer_type>&, worker_capability_catalog&>))
     host_type& install(installer_type&& installer) & RUVIA_LIFETIMEBOUND {
         auto& self = static_cast<host_type&>(*this);
         if constexpr (std::invocable<installer_type&&, host_type&>) {
@@ -153,8 +154,8 @@ public:
     host_type& on_not_found_at(scoped_not_found_handler_options options) & RUVIA_LIFETIMEBOUND;
 
     // A mounted publisher is shared; the caller drives its refresh. A config
-    // is validated and copied now but scanned at run() or first dispatch().
-    // Only application schedules periodic refresh for its own configuration.
+    // is validated and copied now but scanned at startup or first dispatch().
+    // A serving host schedules one refresh job for its own configuration.
     // A router always runs on a worker: prepare its publisher off the worker
     // or await static_root_publisher::open_async() before mounting it.
     host_type& set_static_root(static_root_publisher publisher) & RUVIA_LIFETIMEBOUND;
@@ -162,7 +163,7 @@ public:
         requires(!std::same_as<host_type, router>);
     host_type& clear_static_root() & RUVIA_LIFETIMEBOUND;
 
-    // The rate limit every request of the host passes, matched or not, keyed
+    // The rate limit every routed request passes, matched or not, keyed
     // on the client address; replaces an earlier rule. A route may add its own
     // with ruvia::rate_limit<max, window_ms>; both then apply, so the stricter
     // is what a caller actually meets -- the same "narrower scope may only
@@ -179,6 +180,7 @@ private:
     dispatch_configuration() = default;
 
     void require_editable();
+    host_type& apply_routes(route_configurator configure);
     host_type& add_middleware(detail::host_middleware_registration registration);
     host_type& add_worker_state(detail::worker_state_definition definition);
     // Runs `change` under the host's lifecycle guard: the host's

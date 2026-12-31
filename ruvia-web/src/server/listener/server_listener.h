@@ -377,8 +377,7 @@ struct listener_plan final {
     listener_endpoints endpoints_{};
     std::optional<bool> ipv6_only_;
     bool proxy_protocol_{};
-    // The host may still add or clear routes after staging this declaration.
-    std::variant<std::optional<http_dispatch>, http_server_listener_definition::connection_dispatch> dispatch_;
+    std::variant<http_dispatch, http_server_listener_definition::connection_dispatch> dispatch_;
     std::optional<http_server_tls_plan> tls_;
     http_server_listener_definition::tls_tcp_mode tcp_mode_{http_server_listener_definition::tls_tcp_mode::tls_only};
     std::optional<http_server_listener_definition::redirect_http_to_https> redirect_;
@@ -425,10 +424,9 @@ public:
     // Clears any inherited socket matched by `owns_socket` so destruction of a
     // rolled-back owner never closes a socket now owned by the host.
     void disown_matching_sockets(listener_socket_lookup owns_socket) noexcept;
-    [[nodiscard]] std::vector<listener_entry> load(bool routes_available);
+    [[nodiscard]] std::vector<listener_entry> load();
     [[nodiscard]] bool owns_socket(native_socket socket) const noexcept;
     [[nodiscard]] bool needs_tls_preparation() const noexcept;
-    // When the host offers routes, does any declaration select them?
     [[nodiscard]] bool uses_routes() const noexcept;
 
 private:
@@ -566,7 +564,7 @@ public:
     }
     [[nodiscard]] bool uses_routes() const noexcept;
     void check_conflict(const owned_listen_configs& input, const listener_entry* replacing = nullptr) const;
-    std::span<listener_entry> load_staged(std::vector<std::unique_ptr<owned_listen_configs>> inputs, bool routes_available);
+    std::span<listener_entry> load_staged(std::vector<std::unique_ptr<owned_listen_configs>> inputs);
     void release_inherited_sockets() noexcept;
     void swap(listener_catalog& other) noexcept;
 

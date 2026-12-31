@@ -617,7 +617,7 @@ TEST(Ruvia, static_precompressed_sidecars_revalidation_and_refresh_tracking) {
                 constexpr std::array f{ruvia::http_header_view{"Vary", "Origin"}};
                 s.response().set(co_await s.response().static_file(files, {.relative_path_ = "asset.txt", .negotiate_precompressed_ = true}, {.headers_ = f}));
             }});
-            server.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port()}});
+            server.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port(), .dispatch_ = ruvia::http_dispatch::request_stream}});
             const std::string origin = "http://127.0.0.1:" + std::to_string(port.endpoint().port());
             ruvia::http_client client(loop, {.base_url_ = origin, .decode_content_ = false, .versions_ = {.http2_ = false}});
             const auto fetch = [&](std::string_view enc, std::string_view etag = {}) {

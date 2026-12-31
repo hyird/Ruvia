@@ -139,6 +139,7 @@ private:
     stop_source stop_source_;
     stop_token stop_token_{stop_source_.token()};
     const compiled_route_plan* initial_plan_;
+    worker_capability_definitions initial_capabilities_;
     route_table routes_;
     // Every connection's inbound buffers charge this worker-wide budget.
     inbound_buffer_budget inbound_budget_;

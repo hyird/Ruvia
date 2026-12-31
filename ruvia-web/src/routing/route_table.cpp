@@ -156,6 +156,9 @@ detail::route_table::route_table(const compiled_route_plan& plan) :
     // Delegation runs our destructor even on partial construction. Reserve
     // before invoking a factory so every returned instance is owned at once.
     plan_ = &plan;
+    if (plan.rate_limit_ || plan.has_route_rate_limit_) {
+        limiter_.emplace(plan.rate_limit_);
+    }
     if (plan.static_root_) {
         static_root_ = std::make_unique<static_root_mount>(*plan.static_root_);
     }
@@ -194,6 +197,7 @@ void detail::route_table::reset() noexcept {
 void detail::route_table::swap(route_table& other) noexcept {
     std::swap(plan_, other.plan_);
     static_root_.swap(other.static_root_);
+    limiter_.swap(other.limiter_);
     instances_.swap(other.instances_);
     route_targets_.swap(other.route_targets_);
     middleware_.swap(other.middleware_);

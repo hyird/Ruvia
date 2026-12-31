@@ -36,7 +36,6 @@ ruvia_feature(WEB
         src/realtime/websocket.cpp
         src/realtime/websocket_runtime.cpp
 
-        src/routing/app_routes.cpp
         src/routing/router.cpp
 
         src/security/crypto.cpp

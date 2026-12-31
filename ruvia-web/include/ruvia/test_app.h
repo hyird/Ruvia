@@ -38,9 +38,8 @@
 namespace ruvia {
 
 // In-memory testing facade for applications built on Ruvia -- the actix
-// test_request / Hono app.request() analog. test_app serves exactly the
-// controllers named through controllers<...>() (none by default),
-// compiles them with the same route plan application::run() uses,
+// test_request / Hono app.request() analog. test_app compiles the declarations
+// supplied through routes() with the same route plan application::run() uses,
 // finalizes the production route table, and dispatches TestRequests through
 // the real buffered request chain of a server with default options: request
 // admission (body ceilings, rate limits), routing,
@@ -213,23 +212,11 @@ public:
     test_app(test_app&&) = delete;
     test_app& operator=(test_app&&) = delete;
 
-    // Assembles domain route declarations (`void(ruvia::routes&)`) served by
-    // this test_app before its first dispatch(). Callable multiple times;
-    // clear_routes() drops previously registered routes before finalization.
-    template <detail::route_configurator_callable fn_type>
-    test_app& routes(fn_type&& configure) & RUVIA_LIFETIMEBOUND {
-        auto&& ref = configure;
-        return apply_routes(detail::bind_route_configurator(ref));
-    }
-    test_app& clear_routes() & RUVIA_LIFETIMEBOUND;
-
     test_app& set_server_config(server_config config) & RUVIA_LIFETIMEBOUND;
     test_app& set_env(ruvia::env environment) & RUVIA_LIFETIMEBOUND;
     test_app& set_trusted_proxies(trusted_proxy_config config) & RUVIA_LIFETIMEBOUND;
     test_app& clear_trusted_proxies() & RUVIA_LIFETIMEBOUND;
     void require_stopped(const char* running_message = "test_app must be configured before its first dispatch()") const;
-    [[nodiscard]] worker_capability_catalog capabilities() const;
-    [[nodiscard]] bool try_set_capabilities(const worker_capability_catalog& expected, worker_capability_catalog replacement) &;
 
     // The worker event loop and handle this test_app executes on (its private
     // loop for the default constructor, or the borrowed external loop), so
@@ -254,9 +241,8 @@ public:
 private:
     friend class dispatch_configuration<test_app>;
     friend class borrowed_client_installer;
-    test_app& apply_routes(route_configurator configure) &;
-
-    void edit_configuration(function_ref<void(detail::app_configuration&)> edit);
+    [[nodiscard]] detail::route_collection stage_routes(route_configurator configure);
+    void edit_configuration(function_ref<void(detail::app_configuration&)> edit) const;
 
     struct impl_type;
     std::unique_ptr<impl_type> impl_;

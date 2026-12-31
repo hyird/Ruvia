@@ -23,7 +23,6 @@
 #include "ruvia/request_stream.h"
 #include "ruvia/server_connection.h"
 #include "ruvia/server_observation.h"
-#include "ruvia/worker_capability.h"
 #include "ruvia/worker_runtime.h"
 #include "server/listener/server_listener.h"
 #include "server/server_options.h"
@@ -140,12 +139,10 @@ struct application_config final {
     http_server_options options_{};
     process_signal_handler_policy process_signal_handlers_{process_signal_handler_policy::external_owner};
     app_configuration configuration_;
-    route_collection routes_;
     std::optional<blocking_pool_options> blocking_pool_{std::in_place};
     std::vector<callback_registration<app_hook>> on_start_hooks_;
     std::vector<callback_registration<app_hook>> on_stop_hooks_;
     std::vector<callback_registration<app_background_task>> background_tasks_;
-    worker_capability_catalog capability_extensions_;
     env env_{env::from_process()};
 };
 

@@ -193,8 +193,8 @@ struct standalone_server_options final {
     worker_pool_options workers_{.loop_count_ = 1};
     http_server_callbacks callbacks_{};
     std::optional<trusted_proxy_config> trusted_proxies_{};
-    // Optional explicit listener configuration. When absent, binds one loopback
-    // HTTP listener on the runner's reserved port.
+    // Defaults to loopback HTTP on the runner's reserved port. The runner
+    // dispatches every HTTP service to its local router via request_stream_.
     std::optional<listen_config> listener_{};
 };
 

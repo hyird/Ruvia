@@ -309,6 +309,7 @@ web_worker_runtime::web_worker_runtime(std::span<const http_server_listener_defi
     io_context_(asio_context(runtime_)),
     stop_signal_(runtime_.worker()),
     initial_plan_(plan),
+    initial_capabilities_(std::move(capabilities)),
     inbound_budget_(validated_options.server_.max_inbound_buffer_bytes_per_worker_),
     background_tasks_(runtime_.worker()),
     options_(std::move(validated_options)),
@@ -316,7 +317,7 @@ web_worker_runtime::web_worker_runtime(std::span<const http_server_listener_defi
         stop_service_on_context();
         co_return;
     })),
-    capabilities_(runtime_.loop(), std::move(capabilities), options_),
+    capabilities_(runtime_.loop(), options_),
     connections_(io_context_, runtime_.worker(), routes_, capabilities_, options_, stop_token_, worker_state_, background_tasks_, listeners,
         worker_failure_sink{
             .target_ = &runtime_,
@@ -419,8 +420,8 @@ task<void> web_worker_runtime::run_worker() {
         // worker timers; starting the scanner or capability I/O would fail.
         if (!stop_token_.stop_requested()) {
             connections_.prepare(initial_plan_);
-            co_await capabilities_.start();
-            if (!stop_token_.stop_requested() && capabilities_.has_live_peer_dependencies()) {
+            co_await capabilities_.start(std::move(initial_capabilities_));
+            if (!stop_token_.stop_requested()) {
                 capabilities_.activate_retained_io();
             }
             // Ignored once stopping: core has already aborted the barrier.

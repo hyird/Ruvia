@@ -6,7 +6,9 @@
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
+#include "ruvia/dispatch_configuration.h"
 #include "ruvia/event_loop_ref.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/listen_config.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
@@ -196,18 +198,6 @@ public:
     derived_type& set_listeners(argument_list<listen_config> configs) & RUVIA_LIFETIMEBOUND;
     derived_type& clear_listeners() & RUVIA_LIFETIMEBOUND;
 
-    // Before start only: assembles domain route declarations
-    // (`void(ruvia::routes&)`) served by this host. Each worker constructs and
-    // owns its own controller and middleware instances on its own event loop.
-    // HTTP services default to these routes; select http_dispatch::request_stream
-    // explicitly on services that should use a custom callback instead.
-    template <detail::route_configurator_callable fn_type>
-    derived_type& routes(fn_type&& configure) & RUVIA_LIFETIMEBOUND {
-        auto&& ref = configure;
-        return apply_routes(detail::bind_route_configurator(ref));
-    }
-    derived_type& clear_routes() & RUVIA_LIFETIMEBOUND;
-
     // Before start only. Replaces the complete trusted set atomically on every
     // worker; invalid CIDRs leave it unchanged. An empty config or
     // clear_trusted_proxies() trusts no forwarded headers.
@@ -224,7 +214,8 @@ public:
 private:
     friend derived_type;
 
-    derived_type& apply_routes(route_configurator configure) &;
+    friend class dispatch_configuration<derived_type>;
+    void edit_configuration(function_ref<void(detail::app_configuration&)> edit) const;
 
     standalone_host_configuration() = default;
     ~standalone_host_configuration() = default;
@@ -242,7 +233,7 @@ private:
 // they are released on the loop once shutdown has joined every session.
 // Pre-start listener/trusted-proxy configuration (owner loop, before start)
 // and request_stop() come from standalone_host_configuration<http_server>.
-class http_server final : public standalone_host_configuration<http_server> {
+class http_server final : public standalone_host_configuration<http_server>, public dispatch_configuration<http_server> {
 public:
     explicit http_server(event_loop_ref loop);
     http_server(event_loop_ref loop, http_server_callbacks callbacks, server_config config = {});
@@ -333,7 +324,7 @@ using http_server_callbacks_factory = move_only_function<http_server_callbacks(c
 // start() throws std::invalid_argument. Shared thread-safe targets are allowed.
 // A throwing factory fails start() and closes every member; callbacks
 // already built retire on their own loops after their sessions, as at shutdown.
-class http_server_group final : public listener_controls, public standalone_host_configuration<http_server_group> {
+class http_server_group final : public listener_controls, public standalone_host_configuration<http_server_group>, public dispatch_configuration<http_server_group> {
 public:
     explicit http_server_group(argument_list<event_loop_ref> loops);
     http_server_group(argument_list<event_loop_ref> loops, http_server_callbacks_factory callbacks, server_config config = {});

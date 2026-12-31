@@ -19,6 +19,7 @@
 
 #include "context/context_access.h"
 #include "routing/rate_limit.h"
+#include "routing/route_table.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/connection_info.h"
@@ -312,15 +313,9 @@ rate_limit_decision rate_limit_table<use>::decide(rate_limit_scope scope, std::s
     return consume_decision(available->window_, rule, window_ms, window_ms, use);
 }
 
-rate_limiter::rate_limiter(std::optional<rate_limit_rule> default_rule_per_worker, route_rate_limit_presence route_rules, std::size_t capacity_value) :
-    default_rule_per_worker_(default_rule_per_worker),
-    table_(default_rule_per_worker || route_rules == route_rate_limit_presence::present ? capacity_value : 0) {}
-
-void rate_limiter::adopt_route_storage(rate_limiter& prepared) noexcept {
-    if (table_.capacity() == 0) {
-        std::swap(table_, prepared.table_);
-    }
-}
+rate_limiter::rate_limiter(const std::optional<rate_limit_config>& config) :
+    default_rule_per_worker_(config ? std::optional<rate_limit_rule>(config->rule_) : std::nullopt),
+    table_(config ? config->capacity_per_worker_ : default_rate_limit_capacity_per_worker) {}
 
 std::optional<rate_limit_decision> rate_limiter::admit(rate_limit_scope scope, const ip_address& client, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now) noexcept {
     // Length separates IPv4 (4), unscoped IPv6 /64 (8) and scoped IPv6 (20).
@@ -341,7 +336,7 @@ std::optional<rate_limit_decision> rate_limiter::admit(rate_limit_scope scope, c
 }
 
 std::optional<rate_limit_decision> check_route_rate_limit(context& context_value, const void* declaration, const rate_limit_rule& rule, bool shared_scope) noexcept {
-    auto* limiter = context_access::rate_limiter(context_value);
+    auto* limiter = context_access::services(context_value).routes()->limiter();
     if (limiter == nullptr) {
         return std::nullopt;
     }

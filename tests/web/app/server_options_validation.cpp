@@ -48,7 +48,9 @@ concept redirects = requires(service& value) { value.auto_https_redirect_ = true
 template <typename service>
 concept custom_alpn = requires(service& value) { value.alpn_ = {"echo/1"}; };
 template <typename service>
-concept http_dispatchable = requires(service& value) { value.dispatch_ = http_dispatch::request_stream; };
+concept http_dispatchable = requires(service& value) {
+    { value.dispatch_ } -> std::same_as<http_dispatch&>;
+};
 template <typename service, typename transport>
 concept accepts_transport = requires(service& value, transport option) { value.transport_ = option; };
 template <typename service>

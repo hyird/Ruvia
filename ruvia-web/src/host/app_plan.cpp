@@ -32,11 +32,10 @@ struct application_plan final {
 [[nodiscard]] application_plan prepare_plan(application& owner, application_config& config) {
     // Socket handles and secret material are consumed once, even on failure.
     // Loading publishes only a complete batch of persistent definitions.
-    config.listeners_.load_staged(std::exchange(config.staged_listeners_, {}), /*routes_available=*/true);
+    config.listeners_.load_staged(std::exchange(config.staged_listeners_, {}));
     const bool routed = config.listeners_.uses_routes();
     auto prepared_options = config.options_;
     prepared_options.env_ = &config.env_;
-    prepared_options.rate_limit_ = config.configuration_.rate_limit();
     prepared_options.failure_ = worker_failure_sink{
         .target_ = &owner,
         .invoke_ = [](void* target, const std::exception_ptr&) noexcept {
@@ -48,14 +47,11 @@ struct application_plan final {
         throw std::invalid_argument("document root refresh cannot run while the blocking pool is disabled");
     }
     auto root = config.configuration_.prepare_static_root(prepared_options.server_.compression_.has_value());
-    auto routes = routed ? compile_route_plan(config.routes_, config.configuration_, root, config.options_.worker_count_ > 1) : nullptr;
+    auto routes = routed ? compile_route_plan(config.configuration_, root, config.options_.worker_count_ > 1) : nullptr;
     return {
         .static_root_ = std::move(root),
         .server_ = validate_http_server_configuration(config.listeners_, std::move(prepared_options)),
-        .capabilities_ = {
-            .plan_ = config.capability_extensions_.compile(),
-            .worker_states_ = config.configuration_.worker_states(),
-        },
+        .capabilities_ = config.configuration_.compile_capabilities(),
         .routes_ = std::move(routes),
     };
 }

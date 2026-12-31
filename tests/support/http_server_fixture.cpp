@@ -466,10 +466,14 @@ standalone_server_runner::standalone_server_runner(router_setup setup_router, st
     listen_config listener;
     if (options.listener_) {
         listener = std::move(*options.listener_);
-        const auto port = std::visit([](const auto& service) {
+        const auto port = std::visit([](auto& service) {
             if constexpr (requires { service.http_port_; }) {
+                service.https_.dispatch_ = http_dispatch::request_stream;
                 return service.http_port_;
             } else {
+                if constexpr (requires { service.dispatch_; }) {
+                    service.dispatch_ = http_dispatch::request_stream;
+                }
                 return service.port_;
             }
         }, listener.service_);
@@ -477,7 +481,7 @@ standalone_server_runner::standalone_server_runner(router_setup setup_router, st
     } else {
         reservation_.emplace(port_io_);
         endpoint_ = reservation_->endpoint();
-        listener = {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = endpoint_.port()}};
+        listener = {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = endpoint_.port(), .dispatch_ = http_dispatch::request_stream}};
     }
     pool_.start();
     const auto loop = pool_.loop(0);

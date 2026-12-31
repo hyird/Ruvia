@@ -548,7 +548,7 @@ TEST(Ruvia, independent_server_discarded_cold_addition_and_rejected_handoff_sock
     auto att2 = ruvia::event_loop_attachment(io2);
     asio::ip::tcp::acceptor acc(io2, {asio::ip::address_v4::loopback(), 0});
     const auto ep = acc.local_endpoint();
-    ruvia::listen_config inh{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = ep.port()}, .inherited_sockets_ = ruvia::listener_sockets{.http_ = {acc.release()}}};
+    ruvia::listen_config inh{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = ep.port(), .dispatch_ = ruvia::http_dispatch::request_stream}, .inherited_sockets_ = ruvia::listener_sockets{.http_ = {acc.release()}}};
     ruvia::http_server server(att2.loop(), {.request_stream_ = &answer});
     server.append_listener(inh);
     EXPECT_THROW((void)server.add_connection_service(inh), std::invalid_argument);

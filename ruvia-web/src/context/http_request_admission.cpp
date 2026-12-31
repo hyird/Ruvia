@@ -263,7 +263,7 @@ http_request_admission http_response_tail::admit(const http_request_admission_in
         return admission;
     }
     if (policy.apply_rate_limit_ && !request_stream) {
-        if (const auto rejection = decide_request_rate_limit(services.rate_limiter(), client_address_, input.pinned_arrival_)) {
+        if (const auto rejection = decide_request_rate_limit(services.routes()->limiter(), client_address_, input.pinned_arrival_)) {
             mark_rejected(http_request_rejection::rate_limited(*rejection));
             return admission;
         }

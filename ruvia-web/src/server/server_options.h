@@ -15,7 +15,6 @@
 #include "ruvia/http_cors.h"
 #include "ruvia/http_server.h"
 #include "ruvia/ip_address.h"
-#include "ruvia/rate_limiting.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/server_connection.h"
 #include "ruvia/server_observation.h"
@@ -190,7 +189,6 @@ struct http_server_options final {
     // Serves every http_dispatch::request_stream listener; run() requires
     // it when one exists.
     request_stream_callback_ref request_stream_{};
-    std::optional<rate_limit_config> rate_limit_{};
 
     // Validates the whole aggregate, including its compression and CORS
     // policies, before publishing any of it.

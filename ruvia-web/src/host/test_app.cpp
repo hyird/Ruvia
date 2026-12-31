@@ -16,7 +16,6 @@
 #include "context/http_request_admission.h"
 #include "context/inline_storage.h"
 #include "file/response_file.h"
-#include "routing/app_routes.h"
 #include "routing/route_table.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
@@ -194,7 +193,6 @@ struct test_app::impl_type final {
     };
 
     detail::app_configuration configuration_;
-    detail::route_collection route_declarations_;
     detail::compiled_route_plan_ptr_type plan_;
     detail::route_table table_;
     env env_{env::from_process()};
@@ -207,7 +205,6 @@ struct test_app::impl_type final {
     worker_ref worker_;
     stop_source stop_source_;
     stop_token stop_token_{stop_source_.token()};
-    worker_capability_catalog capability_extensions_;
     detail::borrowed_clients clients_;
     std::optional<detail::worker_capabilities> capabilities_;
     lifecycle_type lifecycle_{lifecycle_type::configuring};
@@ -270,10 +267,10 @@ struct test_app::impl_type final {
     }
 
     [[nodiscard]] static task<void> start_capabilities_on_worker(impl_type& self, detail::worker_capability_definitions definitions) {
-        self.capabilities_.emplace(self.event_loop_, definitions, self.options_);
+        self.capabilities_.emplace(self.event_loop_, self.options_);
         try {
-            detail::prepared_routes(*self.plan_, self.options_).publish(self.table_, *self.capabilities_);
-            co_await self.capabilities_->start();
+            detail::route_table(*self.plan_).swap(self.table_);
+            co_await self.capabilities_->start(std::move(definitions));
         } catch (...) {
             self.capabilities_.reset();
             self.table_.reset();
@@ -312,18 +309,14 @@ struct test_app::impl_type final {
         lifecycle_ = lifecycle_type::initializing;
 
         try {
-            const detail::worker_capability_definitions definitions{
-                .plan_ = capability_extensions_.compile(),
-                .worker_states_ = configuration_.worker_states(),
-            };
-            plan_ = detail::compile_route_plan(route_declarations_, configuration_, configuration_.prepare_static_root(options_.server_.compression_.has_value()), /*multi_worker=*/false);
+            auto definitions = configuration_.compile_capabilities();
+            plan_ = detail::compile_route_plan(configuration_, configuration_.prepare_static_root(options_.server_.compression_.has_value()), /*multi_worker=*/false);
             if (owned_runtime_.has_value()) {
                 owned_runtime_->event_loop_pool_.start();
             }
 
             options_.env_ = &env_;
-            options_.rate_limit_ = configuration_.rate_limit();
-            auto started = event_loop_.submit(start_capabilities_on_worker(*this, definitions));
+            auto started = event_loop_.submit(start_capabilities_on_worker(*this, std::move(definitions)));
             if (!started.accepted()) {
                 throw std::logic_error("test_app event loop is not accepting work");
             }
@@ -369,6 +362,7 @@ struct test_app::impl_type final {
         detail::http_response_tail tail(parsed_value, request_start, options_.cors());
         // A test request has no transport connection, hence connection id zero.
         auto connection_services = capabilities_->make_connection_context_services(stop_token_).with_plain_transport(0, request.remote_address_, request.remote_port_ ? request.remote_port_->value() : std::uint16_t{0}, request.scheme_);
+        connection_services.bind_routes(routes_value);
         if (!clients_.empty()) {
             connection_services.bind_router_capabilities(&clients_, nullptr);
         }
@@ -486,27 +480,17 @@ void test_app::require_stopped(const char* running_message) const {
     impl_->require_configurable(running_message);
 }
 
-worker_capability_catalog test_app::capabilities() const {
-    impl_->require_configurable();
-    return impl_->capability_extensions_;
-}
-
-bool test_app::try_set_capabilities(const worker_capability_catalog& expected, worker_capability_catalog replacement) & {
-    impl_->require_configurable();
-    return impl_->capability_extensions_.try_swap(expected, replacement);
-}
-
 void borrowed_client_installer::operator()(test_app& target) && {
     target.impl_->require_configurable();
     target.impl_->clients_.bind(target.impl_->worker_, *this);
 }
 
-void test_app::edit_configuration(function_ref<void(detail::app_configuration&)> edit) {
+void test_app::edit_configuration(function_ref<void(detail::app_configuration&)> edit) const {
     impl_->require_configurable();
     edit(impl_->configuration_);
 }
 
-test_app& test_app::apply_routes(route_configurator configure) & {
+detail::route_collection test_app::stage_routes(route_configurator configure) {
     impl_->require_configurable();
     struct registration_guard final {
         impl_type& host_;
@@ -515,14 +499,7 @@ test_app& test_app::apply_routes(route_configurator configure) & {
         }
     } guard{*impl_};
     impl_->lifecycle_ = impl_type::lifecycle_type::registering;
-    impl_->route_declarations_.merge_from(detail::stage_routes(configure));
-    return *this;
-}
-
-test_app& test_app::clear_routes() & {
-    impl_->require_configurable();
-    auto retired = std::exchange(impl_->route_declarations_, {});
-    return *this;
+    return detail::stage_routes(configure);
 }
 
 dispatch_response test_app::dispatch(const test_request& request) & {

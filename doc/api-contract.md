@@ -124,10 +124,10 @@ Ruvia 遵循 **Parse, don't validate（三阶段前移，信任边界单次校�
 ## 7. 声明式宏、宿主配置与文档完备性契约
 
 1. **宿主链式配置唯一主链**：
-   - 留存配置的链式 setter 遵循各宿主声明的值类别限制；不要在临时宿主上建立借用。
-   - 跨全宿主（`application`、`http_server`、`http_server_group`）`.append_listener(cfg)` 统一为**追加暂存监听**，`.set_listeners(argument_list)` 为整表替换，`.clear_listeners()` 为清空；所有宿主配置统一区分追加（`add_*`/`append_*`）、覆盖（`set_*`）与清空/禁用（`clear_*`/`disable_*`）；
-   - 可选能力统一经 `host.install(...)` 挂载。`application` / `test_app` 可用 `use_db(...)`、`clear_db()` 等变更能力目录；`router` / `test_app` 用 `bind_client(client, alias)` 借用同 Worker 客户端。多 Worker 宿主按值注册中间件实例强制要求 `std::copy_constructible`。
-   - 全宿主（`application`、`http_server`、`http_server_group`、`test_app`、`router`）经 `host.routes(fn)` 装配由 `ruvia::routes` / `route_group` 声明的路由；控制器为普通 `final` 可默认构造类，按 `(host, worker, Controller)` 唯一实例化。
+   - 留存配置的链式 setter 遵循各宿主声明的值类别限制；不要在临时宿主上建立借用。宿主配置区分追加（`add_*` / `append_*`）、覆盖（`set_*`）与清空或禁用（`clear_*` / `disable_*`）。
+   - 三种监听宿主（`application`、`http_server`、`http_server_group`）用 `.append_listener(cfg)` 追加暂存监听、`.set_listeners(argument_list)` 整表替换、`.clear_listeners()` 清空。`http_service` / `https_service` 的 `dispatch_` 是 `http_dispatch`，默认 `routes`，混合服务两端共用 `https_.dispatch_`。未注册或清空路由仍走未命中处理，默认 404。使用 `request_stream_` 必须显式选 `http_dispatch::request_stream`；原始连接另选 `connection_service`。缺少所需回调抛 `std::invalid_argument`，不切换分发方式。
+   - 上述三种宿主、`test_app` 和 `router` 均公开继承 [`dispatch_configuration<自身>`](ruvia-web.md#api-dispatch-configuration-h)，用 `routes(fn)` / `clear_routes()` 装配或清空路由，共用中间件、Worker 状态、全局与前缀回退、限流和静态根发布者。控制器为普通 `final` 可默认构造类，按 `(host, worker, Controller)` 唯一实例化。按值注册中间件要求 `std::copy_constructible`。显式请求流和原始连接绕过宿主路由、中间件、限流与回退；Worker 状态和已安装能力不以启用路由为前提。
+   - 除 `router` 外，四种宿主都接受静态根配置，支持 `install(...)` 安装[能力目录](ruvia-web.md#api-worker-capability-h)变更及 `capabilities() const` / `try_set_capabilities(...)` 快照读写。仅 `router` / `test_app` 可用 `bind_client(client, alias)` 借用同 Worker 客户端。独立宿主在 `start` 冷任务开始执行并封存配置后或请求停止后拒绝配置；`shutdown` 等待会话、托管能力及静态根刷新任务退役，不停止调用方的循环。外部发布者由调用方刷新。
 2. **声明式宏尾随分号与命名卫生**：
    - 类型级声明宏 `RUVIA_MODEL(...);` 与 `RUVIA_ENUM(...);` 展开末尾均不自带分号，**调用点统一在末尾书写 `;`**（`-Wpedantic -Wextra-semi` 零警告）。SQL 实体（`RUVIA_DB_TABLE`）、SQL 投影与 Redis 实体（`RUVIA_REDIS_PREFIX`）均统一声明于 `RUVIA_MODEL`。
 3. **Target 手册逐头契约完备性要求**：

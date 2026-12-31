@@ -143,10 +143,6 @@ struct context_access final {
         return context_value.response_state().run_before_commit(context_value);
     }
 
-    [[nodiscard]] static detail::rate_limiter* rate_limiter(context& context_value) noexcept {
-        return context_value.runtime_services().rate_limiter();
-    }
-
     [[nodiscard]] static const std::optional<std::chrono::steady_clock::time_point>& rate_limit_arrival(context& context_value) noexcept {
         return context_value.runtime_services().pinned_arrival();
     }
