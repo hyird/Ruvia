@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -100,6 +101,10 @@ struct uri_reference final {
 };
 
 [[nodiscard]] std::optional<uri_reference> parse_uri_reference(borrowed_text input, http_request_target_policy policy) noexcept;
+
+// Decode only unreserved escapes, preserving case and all other bytes. The
+// output may start at host.data(); nullopt means the buffer was too small.
+[[nodiscard]] std::optional<std::size_t> decode_uri_host_unreserved(std::string_view host, std::span<char> output) noexcept;
 
 // Fold case and unreserved escapes in a validated URI host (RFC 3986 §3.2.2).
 void append_normalized_uri_host(std::string_view host, std::string& output);

@@ -175,6 +175,9 @@ void skip_extension_ows(std::string_view& input) noexcept {
             throw std::length_error("WebSocket handshake response headers are too large");
         }
     }
+    if (!validator.complete(headers)) {
+        throw std::invalid_argument("invalid WebSocket handshake response headers");
+    }
     std::vector<http_header> result;
     result.reserve(headers.size());
     for (const auto& header : headers) {

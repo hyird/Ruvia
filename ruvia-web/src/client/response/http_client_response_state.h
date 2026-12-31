@@ -629,7 +629,7 @@ struct response_lifecycle_flags final {
     bool head_ready_ : 1 {false};
     bool complete_ : 1 {false};
     bool body_decoded_ : 1 {false};
-    bool body_decode_blocks_forwarding_ : 1 {false};
+    bool taken_headers_no_transform_ : 1 {false};
     bool informational_failed_ : 1 {false};
 
     void mark_pool_closed() noexcept {

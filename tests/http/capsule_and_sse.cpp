@@ -251,6 +251,19 @@ TEST(Ruvia, http_connect_udp_handshake_authority_and_field_matrix) {
     const std::array dup_host{http_header_view{"Host", "[::1]"}, auth_f[1], auth_f[2], http_header_view{"host", "[::1]"}};
     EXPECT_EQ(validate_http_connect_udp_request(http11, {.authority_ = "[::1]", .target_ = "/proxy", .headers_ = dup_host}), tl::unexpected(invalid_request));
 
+    const std::array host_only{http_header_view{"host", "example.test"}};
+    for (const auto version : {http2, http3}) {
+        http_request_options options{.method_ = "CONNECT", .target_ = "/proxy", .protocol_version_ = version, .scheme_ = "https", .protocol_ = "connect-udp", .headers_ = host_only};
+        const auto missing_authority = make_http_request(options);
+        ASSERT_TRUE(missing_authority);
+        EXPECT_EQ(validate_http_connect_udp_request(*missing_authority), tl::unexpected(invalid_request));
+
+        options.authority_ = "example.test";
+        const auto with_authority = make_http_request(options);
+        ASSERT_TRUE(with_authority);
+        EXPECT_TRUE(validate_http_connect_udp_request(*with_authority));
+    }
+
     const std::array cap_true{http_header_view{"capsule-protocol", "?1"}}, cap_false{http_header_view{"Capsule-Protocol", "?0"}};
     const std::array upg_f{cap_true[0], http_header_view{"connection", "upgrade"}, http_header_view{"upgrade", "connect-udp"}};
     const std::array ka_f{cap_true[0], http_header_view{"Keep-Alive", "timeout=5"}}, cl0_f{cap_true[0], http_header_view{"Content-Length", "0"}}, cl5_f{cap_true[0], http_header_view{"Content-Length", "5"}}, te_ok{cap_true[0], http_header_view{"te", "trailers"}}, te_bad{cap_true[0], http_header_view{"te", "gzip"}};

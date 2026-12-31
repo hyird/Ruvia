@@ -423,7 +423,7 @@ void http_client_content_decoder_deleter::operator()(http_client_content_decoder
 // responses still deliver headers first without pre-buffering to EOF.
 void configure_http_client_response_decoding(http_client_response_state& state_value, const http_response_body_plan& plan) {
     state_value.flags_.body_decoded_ = false;
-    state_value.flags_.body_decode_blocks_forwarding_ = false;
+    state_value.flags_.taken_headers_no_transform_ = false;
     state_value.body_.content_decoder_.reset();
     // A 206 body (single range or multipart/byteranges) holds slices of the
     // encoded representation that cannot be decoded alone (RFC 9110 §14,
@@ -449,7 +449,6 @@ void configure_http_client_response_decoding(http_client_response_state& state_v
     if (parsed_coding.codings().empty()) {
         return;
     }
-    state_value.flags_.body_decode_blocks_forwarding_ = has_http_cache_no_transform(state_value.head_.headers_);
     state_value.flags_.body_decoded_ = true;
     state_value.body_.content_decoder_.reset(new http_client_content_decoder(
         state_value.memory_domain(),
@@ -819,6 +818,10 @@ const http_header_block& http_client_response::headers() const& {
 http_header_block http_client_response::take_headers() && {
     auto& state_value = require_response_state(state_);
     state_value.require_owner_worker("HTTP response requires its owner worker");
+    // The body can still be forwarded after the field storage leaves the response.
+    if (!state_value.head_.headers_.empty()) {
+        state_value.flags_.taken_headers_no_transform_ = has_http_cache_no_transform(state_value.head_.headers_);
+    }
     return state_value.head_.take_headers(state_value.memory_domain());
 }
 const http_header_block& http_client_response::trailers() const& {

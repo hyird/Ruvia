@@ -460,6 +460,21 @@ TEST(Ruvia, cors_assignment_and_preflight_preserve_grants_on_allocation_failure)
     }
 }
 
+TEST(Ruvia, connect_challenge_allocation_failure_keeps_the_head_retryable) {
+    http_response response;
+    constexpr std::string_view challenge = "Example a=1, b=2, c=3, d=4, e=5, f=6, g=7, h=8, i=9, j=10";
+    response.header("WWW-Authenticate", challenge);
+    bool accepted = false;
+    retry_each_bad_alloc([&] {
+        accepted = prepare_http1_connect_response_head(response, http_protocol_version::http11).has_value();
+    }, [&] {
+        EXPECT_EQ(response.header("WWW-Authenticate"), challenge);
+    });
+    ASSERT_TRUE(accepted);
+    response.header("www-authenticate", "A=again", http_response_header_mode::append);
+    EXPECT_EQ(prepare_http1_connect_response_head(response, http_protocol_version::http11), tl::unexpected(http_response_head_error::invalid_message));
+}
+
 TEST(Ruvia, response_header_transfer_and_growth_failure_allow_retry) {
     {
         http_response response;

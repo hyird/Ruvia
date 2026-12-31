@@ -597,6 +597,12 @@ http1_client_response_planning_result_type plan_http1_client_response(const http
         return http1_client_response_plan_access::informational(close ? http1_close_policy::close_after_response : http1_close_policy::allow_reuse, resolve_request_content_signal(request_content_phase, response.status_code_, close));
     }
     if (content_semantics == http_response_content_semantics::connect_tunnel) {
+        // Framing fields never delimit a 2xx CONNECT (§6.3), but a mandatory
+        // shutdown at the end of this head precludes handing off the transport
+        // (RFC 9112 §§6.1, 9.6). A request-side close is distinct (RFC 9931 §8).
+        if (response.requires_close()) {
+            return tl::unexpected(response.connection_options_.close() ? http1_client_response_parse_error::invalid_connection : http1_client_response_parse_error::invalid_transfer_encoding);
+        }
         return http1_client_response_plan_access::connect_tunnel();
     }
 

@@ -239,13 +239,17 @@ void write_joined_cookie(detail::http_raw_wire_sink& sink, std::span<const http_
 // Normalizes the request's content plan to what the HTTP/1 wire carries:
 // none, known length with borrowed bytes (Content-Length), or streaming
 // (Content-Length when known, chunked otherwise). known_length(n) without
-// bytes streams n bytes; known_length(0) is explicit empty content.
-[[nodiscard]] constexpr http_request_content_plan http1_wire_content(const http_request_content_plan& content) noexcept {
+// bytes streams n bytes; known_length(0) normally means explicit empty content.
+[[nodiscard]] constexpr http_request_content_plan http1_wire_content(std::string_view method, const http_request_content_plan& content) noexcept {
     if (const auto* known = content.known_length_content()) {
         if (known->text()) {
             return content;
         }
-        return known->length().value() == 0 ? http_request_content_plan::bytes(std::string_view{}) : http_request_content_plan::streaming(known->length());
+        if (known->length().value() != 0) {
+            return http_request_content_plan::streaming(known->length());
+        }
+        // Do not synthesize a length for bodyless TRACE (RFC 9110 §§8.6, 9.3.8).
+        return method == "TRACE" ? http_request_content_plan::none() : http_request_content_plan::bytes(std::string_view{});
     }
     return content;
 }
@@ -286,7 +290,7 @@ struct measured_request_head final {
     measured_request_head measured(field_source, method);
     measured.connect_ = known_method == http_known_method::connect;
     http1_client_request_prepare_error error = http1_client_request_prepare_error::invalid_header;
-    measured.content_ = http1_wire_content(requested_content);
+    measured.content_ = http1_wire_content(method, requested_content);
     measured.explicit_content_ = measured.content_.without_content() == nullptr;
     const auto declared = measured.content_.declared_length();
     const bool has_declared_length = declared.has_value();

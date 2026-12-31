@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include "content_decoding_fixture.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/http1_chunked_body.h"
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http1_server_response.h"
@@ -571,6 +572,44 @@ TEST(Ruvia, http1_connect_independent_plans_preserve_the_tunnel_boundary) {
     ASSERT_TRUE(ruvia::append_http1_response_head(rejected->response(), output, rejected->response_head_plan()));
     EXPECT_NE(output.view().find("\r\nConnection: close\r\n"), std::string_view::npos);
     EXPECT_NE(output.view().find("\r\nTransfer-Encoding: chunked\r\n"), std::string_view::npos);
+}
+
+TEST(Ruvia, http1_connect_rejection_cannot_use_head_only_framing) {
+    const auto head_request = parse_http1_request_message("HEAD / HTTP/1.1\r\nHost: example.test\r\n\r\n");
+    ASSERT_TRUE(head_request.complete());
+    for (const std::string_view wire : {"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n", "CONNECT example.test:443 HTTP/1.0\r\n\r\n"}) {
+        const auto parsed = parse_http1_request_message(wire);
+        ASSERT_TRUE(parsed.complete());
+        ruvia::http_response response;
+        response.status(ruvia::http_status::forbidden);
+        response.header("Content-Length", "3");
+        const auto connection = ruvia::commit_http1_final_response(response, parsed.state_.connection_plan());
+        ASSERT_TRUE(connection);
+        ASSERT_EQ(connection->close_policy(), http1_close_policy::close_after_response);
+        ruvia::http_response_head_buffer output;
+        const auto stream = ruvia::plan_http1_response_stream_head(ruvia::plan_http_response_body(http_known_method::head, response.status()), *connection, ruvia::http1_message_framing::known_length(3));
+        EXPECT_EQ(ruvia::append_http1_response_head(response, output, stream), tl::unexpected(ruvia::http_response_head_error::response_plan_mismatch));
+
+        response.static_body(ruvia::static_text{"bad"});
+        const auto wrong = ruvia::plan_http1_buffered_response_head(ruvia::plan_buffered_http_response_write(http_known_method::head, response), *connection);
+        EXPECT_EQ(ruvia::append_http1_response_head(response, output, wrong), tl::unexpected(ruvia::http_response_head_error::response_plan_mismatch));
+        EXPECT_TRUE(output.view().empty());
+
+        const auto rejection = ruvia::plan_http1_buffered_response_head(ruvia::plan_buffered_http_response_write(http_known_method::connect, response), *connection);
+        ASSERT_TRUE(ruvia::append_http1_response_head(response, output, rejection));
+        EXPECT_TRUE(rejection.send_body());
+        EXPECT_NE(output.view().find("\r\nContent-Length: 3\r\n"), std::string_view::npos);
+        EXPECT_NE(output.view().find("\r\nConnection: close\r\n"), std::string_view::npos);
+    }
+
+    const auto connection = head_request.state_.connection_plan().with_tunnel_request();
+    const auto stream = ruvia::plan_http1_response_stream(head_request.state_.request(), connection, http1_close_policy::allow_reuse, ruvia::http1_request_body_consumption::complete);
+    ruvia::http_response response;
+    response.status(ruvia::http_status::forbidden);
+    response.header("Content-Length", "3");
+    const auto result = ruvia::prepare_http1_response_stream_head(std::move(response), stream);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), ruvia::http_response_head_error::response_plan_mismatch);
 }
 
 TEST(Ruvia, http1_parse_options_and_opaque_metadata_boundaries) {

@@ -427,6 +427,23 @@ TEST(RuviaHttpPublicApi, cookie_jar_absolute_targets_respect_fixed_scheme_and_ho
     EXPECT_EQ(ipv6.format_cookie_header("https://[::1]:8443/", true, now), "local=1");
 }
 
+TEST(RuviaHttpPublicApi, cookie_jar_normalizes_uri_hosts_but_not_cookie_attributes_or_paths) {
+    const auto now = system_clock::time_point{};
+    http_cookie_jar jar(ruvia::http_origin_view("https://sh%6Fp%2Eexample.test"));
+    ASSERT_TRUE(jar.apply_set_cookie("/cart/item", "id=old", now));
+    ASSERT_TRUE(jar.apply_set_cookie("https://shop.example.test/cart/item", "id=new; Domain=SHOP.EXAMPLE.TEST", now));
+    ASSERT_TRUE(jar.apply_set_cookie("https://%53hop.example.test:8443/cart/item", "lang=en; Domain=example.test", now));
+    EXPECT_EQ(jar.format_cookie_header("https://shop%2eexample.test/cart", true, now), "id=new; lang=en");
+    EXPECT_TRUE(jar.format_cookie_header("/%63art", true, now).empty());
+    EXPECT_FALSE(jar.apply_set_cookie("/", "id=bad; Domain=shop%2Eexample.test", now));
+
+    http_cookie_jar reserved(http_scheme::https, "shop%21.example.test");
+    ASSERT_TRUE(reserved.apply_set_cookie("/", "id=local", now));
+    EXPECT_TRUE(reserved.format_cookie_header("https://shop!.example.test/", true, now).empty());
+    EXPECT_FALSE(reserved.apply_set_cookie("/", "id=parent; Domain=example.test", now));
+    EXPECT_EQ(reserved.format_cookie_header("https://shop%21.example.test/", true, now), "id=local");
+}
+
 TEST(RuviaHttpPublicApi, cookie_jar_domain_suffixes_require_a_host_name) {
     const auto now = system_clock::time_point{};
     const auto boundary = std::string(63, 'a') + ".example.test";

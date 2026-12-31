@@ -552,15 +552,37 @@ bool detail::valid_unsatisfied_content_range(std::string_view value) noexcept {
     return consume_range_decimal(length).has_digits_ && length.empty();
 }
 
-bool detail::valid_partial_content_range(std::string_view value, std::optional<std::uint64_t> content_length) noexcept {
+bool detail::valid_partial_content_range(std::string_view value, std::optional<std::uint64_t> content_length, http_field_list_role role) noexcept {
     const auto unit = range_unit_prefix(value);
     if (unit.empty() || unit.size() == value.size() || value[unit.size()] != ' ') {
         return false;
     }
     const auto spec = value.substr(unit.size() + 1);
     if (!http_ascii_equals_ignore_case(unit, "bytes")) {
-        // Extension units define their own positions and need not count octets.
-        return !spec.empty() && !is_http_ows_char(spec.front()) && !spec.starts_with("*/");
+        // Forward unfamiliar positions without interpreting them (§14.4).
+        if (role == http_field_list_role::recipient) {
+            return !spec.empty() && !is_http_ows_char(spec.front()) && !spec.starts_with("*/");
+        }
+        // An extension can define non-integer positions (§14.6), but the
+        // range still has two bounds and a complete-length or "*".
+        const auto slash = spec.find('/');
+        if (slash == std::string_view::npos) {
+            return false;
+        }
+        const auto bounds = spec.substr(0, slash);
+        if (bounds.find_first_not_of("0123456789-") != std::string_view::npos) {
+            const auto dash = bounds.find('-');
+            const auto position_char = [](char c) noexcept {
+                return c >= '!' && c <= '~' && c != ',';
+            };
+            if (dash == std::string_view::npos || dash == 0 || dash + 1 == bounds.size() || !std::ranges::all_of(bounds, position_char)) {
+                return false;
+            }
+            auto length = spec.substr(slash + 1);
+            return length == "*" || (consume_range_decimal(length).has_digits_ && length.empty());
+        }
+        // Integer bounds use the same ordering rules but do not count octets.
+        content_length.reset();
     }
     const auto range = parse_byte_content_range(spec);
     return range && (!content_length || matches_byte_range_length(*range, *content_length));

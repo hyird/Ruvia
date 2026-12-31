@@ -336,7 +336,8 @@ public:
     // operation expires with either this response or the destination. Hop-by-hop
     // and Connection-nominated fields are removed (RFC 9110 §7.6.1). A valid
     // untransformed Content-Length is reduced by bytes already consumed.
-    // Cache-Control: no-transform keeps raw encoding without server re-compression.
+    // Cache-Control: no-transform requires the original bytes. Forwarding decoded
+    // or partially consumed content throws std::logic_error before commit.
     // HTTP/1.1 uses chunked when the length is unknown or trailers may follow.
     // operation bounds commit, body and end. Both destinations use one chain.
     [[nodiscard]] task<tl::expected<void, http_client_failure>> pipe_to(stream_context& output, operation_options operation = {}) &;

@@ -315,12 +315,13 @@ TEST(Ruvia, http1_client_checks_combined_lists_and_if_range_before_writing) {
     constexpr http_header_view duplicate_date[]{{"Date", "Sun, 06 Nov 1994 08:49:37 GMT"}, {"date", "Sun, 06 Nov 1994 08:49:37 GMT"}};
     constexpr http_header_view duplicate_referer[]{{"Referer", "/first"}, {"referer", "/second"}};
     constexpr http_header_view duplicate_location[]{{"Content-Location", "/v1"}, {"Content-location", "/v2"}};
+    constexpr http_header_view duplicate_range[]{{"Content-Range", "bytes 0-1/4"}, {"content-range", "bytes 2-3/4"}};
     constexpr http_header_view duplicate_capsule[]{{"capsule-protocol", "?0"}, {"Capsule-Protocol", "?1"}};
-    for (const auto fields : {std::span{duplicate_limit}, std::span{duplicate_date}, std::span{duplicate_referer}, std::span{duplicate_location}, std::span{duplicate_capsule}}) {
+    for (const auto fields : {std::span{duplicate_limit}, std::span{duplicate_date}, std::span{duplicate_referer}, std::span{duplicate_location}, std::span{duplicate_range}, std::span{duplicate_capsule}}) {
         reject(fields);
         EXPECT_TRUE(std::holds_alternative<http1_client_request_prepare_error>(prepare_field_request(0, fields, output, http_request_field_source::forwarded)));
     }
-    for (const auto field : {http_header_view{"Referer", "/old#fragment"}, {"Content-Location", "bad escape%"}, {"Content-Language", "en_US"}, {"Capsule-Protocol", "1"}, {"User-Agent", "agent/"}, {"Forwarded", "for=192.0.2.1;FoR=unknown"}, {"Origin", "https://a.test https://a.test"}, {"Authorization", "Digest realm = \"old\""}, {"Proxy-Authorization", "Custom a=b,"}}) {
+    for (const auto field : {http_header_view{"Referer", "/old#fragment"}, {"Content-Location", "bad escape%"}, {"Content-Range", "bytes 4-3/*"}, {"Content-Language", "en_US"}, {"Capsule-Protocol", "1"}, {"User-Agent", "agent/"}, {"Forwarded", "for=192.0.2.1;FoR=unknown"}, {"Origin", "https://a.test https://a.test"}, {"Authorization", "Digest realm = \"old\""}, {"Proxy-Authorization", "Custom a=b,"}}) {
         const std::array fields{field};
         reject(fields);
         const auto forwarded = prepare_field_request(0, fields, output, http_request_field_source::forwarded);
@@ -457,6 +458,25 @@ TEST(Ruvia, http1_client_request_preparation_expect_policy_and_method_content) {
         const prepared_fixture empty_stream(http_origin_view(http_scheme::http, {.host_ = "example.test"}), {.method_ = method, .content_ = http_request_content_plan::streaming(0)});
         const auto* s = std::get_if<prepared_http1_client_request>(&empty_stream.result_);
         ASSERT_TRUE(s != nullptr && s->head().find("Content-Length: 0\r\n") != std::string_view::npos && s->content().streaming_content() != nullptr && s->content().streaming_content()->expected_length() == ruvia::http_content_length{0});
+    }
+}
+
+TEST(Ruvia, http1_client_trace_omits_synthesized_zero_length) {
+    const auto origin = http_origin_view(http_scheme::https, {.host_ = "example.test"});
+    const auto empty = http_request_content_plan::known_length(0);
+    const prepared_fixture trace(origin, {.method_ = "TRACE", .content_ = empty});
+    const auto* request = std::get_if<prepared_http1_client_request>(&trace.result_);
+    ASSERT_NE(request, nullptr);
+    EXPECT_EQ(request->head(), "TRACE / HTTP/1.1\r\nHost: example.test\r\n\r\n");
+    EXPECT_NE(request->content().without_content(), nullptr);
+    EXPECT_EQ(prepare_error({.method_ = "TRACE", .content_ = http_request_content_plan::known_length(1)}), http1_client_request_prepare_error::content_forbidden_for_method);
+
+    for (const std::string_view method : {"POST", "trace"}) {
+        const prepared_fixture other(origin, {.method_ = method, .content_ = empty});
+        const auto* prepared = std::get_if<prepared_http1_client_request>(&other.result_);
+        ASSERT_NE(prepared, nullptr);
+        EXPECT_NE(prepared->head().find("\r\nContent-Length: 0\r\n"), std::string_view::npos);
+        EXPECT_EQ(prepared->content().declared_length(), http_content_length{0});
     }
 }
 

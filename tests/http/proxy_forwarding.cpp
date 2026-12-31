@@ -138,6 +138,10 @@ TEST(RuviaHttpPublicApi, proxy_target_normalization_does_not_repair_invalid_abso
         EXPECT_EQ(normalize_http_proxy_request_target("OPTIONS", target), target) << target;
     }
     EXPECT_EQ(normalize_http_proxy_request_target("GET", "https://[::1]:00443/a/../[raw]?q=%23"), "/a/../[raw]?q=%23");
+    for (const std::string_view target : {"ws://user@example.test/chat", "WSS://user:pw@example.test/", "ws://:80/"}) {
+        EXPECT_EQ(normalize_http_proxy_request_target("GET", target), target) << target;
+    }
+    EXPECT_EQ(normalize_http_proxy_request_target("GET", "wss://[::1]:443/chat?room=1"), "/chat?room=1");
     EXPECT_EQ(normalize_http_proxy_request_target("GET", "custom://user@example.test/a?"), "/a?");
 }
 

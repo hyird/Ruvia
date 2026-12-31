@@ -6,6 +6,7 @@
 #include <ctime>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string_view>
 
 #include "fields/http_field_kind.h"
@@ -100,6 +101,9 @@ public:
             }
             names.record(*classification);
         }
+        if (!validator.complete(headers)) {
+            return false;
+        }
         fields_.reserve(headers.size() + 1);
         add(":status", status, no_copy_name_flag);
         add_response_fields(headers, names, validator);
@@ -182,6 +186,9 @@ public:
                 return false;
             }
             names.record(classification);
+        }
+        if (!validator.complete(headers)) {
+            throw std::invalid_argument("invalid WebSocket handshake response headers");
         }
         const auto date = prepare_date(generated_date, validator.has_date());
         const auto field_count = headers.size() + static_cast<std::size_t>(!date.empty()) + static_cast<std::size_t>(!subprotocol.empty()) + static_cast<std::size_t>(!extensions.empty());

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string_view>
 
 #include "fields/http_field_kind.h"
@@ -41,15 +42,22 @@ public:
     [[nodiscard]] bool has_etag() const noexcept {
         return (seen_ & response_header_etag) != 0;
     }
-    [[nodiscard]] bool complete() const noexcept {
-        return (seen_ & response_header_accept_ranges) == 0 || has_range_unit_;
+    // Authentication challenges have no response index bit. Parse the
+    // combined list only if generated here or required by the status.
+    void observe_generated_extension(std::string_view name) noexcept {
+        www_authenticate_ = www_authenticate_ || http_ascii_equals_ignore_case(name, "WWW-Authenticate");
+        proxy_authenticate_ = proxy_authenticate_ || http_ascii_equals_ignore_case(name, "Proxy-Authenticate");
     }
+    template <typename headers_type>
+    [[nodiscard]] bool complete(const headers_type& headers, http_status_code status) const;
 
 private:
     std::uint32_t seen_{0};
     std::uint32_t exclusive_lists_{0};
     std::uint32_t generated_{0};
     bool has_range_unit_{false};
+    bool www_authenticate_{false};
+    bool proxy_authenticate_{false};
 };
 
 // Interim and WebSocket handshake responses share the same unframed
@@ -59,6 +67,7 @@ class http_unframed_response_sender_validator final {
 public:
     [[nodiscard]] const http_field_classification* validate(std::string_view name, std::string_view value) noexcept;
     [[nodiscard]] const http_field_classification* validate_interim(std::string_view name, std::string_view value) noexcept;
+    [[nodiscard]] bool complete(std::span<const http_header_view> headers) const;
     [[nodiscard]] std::string_view wire_value(const http_header_view& field, std::string_view generated_date = {}) const noexcept;
     [[nodiscard]] bool has_date() const noexcept {
         return !date_.empty();

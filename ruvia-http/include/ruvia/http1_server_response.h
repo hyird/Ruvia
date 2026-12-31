@@ -424,7 +424,7 @@ private:
 // duplex byte stream. Payload belongs to that stream, not to an HTTP response.
 // A 2xx head with content, framing fields or a response-side close option
 // returns http_response_head_error::invalid_message.
-[[nodiscard]] tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_connect_response_head(const http_response& response, http_protocol_version version) noexcept;
+[[nodiscard]] tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_connect_response_head(const http_response& response, http_protocol_version version);
 
 // RFC 9110 §7.8: whether an HTTP/1.1 `request` asks to switch protocols -- an
 // Upgrade field offering at least one protocol, sent with the Upgrade

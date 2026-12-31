@@ -142,6 +142,12 @@ template <typename visitor_type>
     return visitor(http_trim_quoted_field_value(value));
 }
 
+[[nodiscard]] bool valid_forwarded_node(std::string_view value) noexcept {
+    return visit_forwarded_value(value, [](std::string_view node) noexcept {
+        return parse_forwarded_node(node);
+    });
+}
+
 template <typename visitor_type>
 [[nodiscard]] bool visit_forwarded_pairs(std::string_view element, visitor_type visitor) noexcept {
     // RFC 7239 §4 allows empty slots but no OWS within a forwarded-element.
@@ -157,7 +163,18 @@ template <typename visitor_type>
         const auto name = element.substr(0, size);
         element.remove_prefix(size + 1);
         const auto value = detail::consume_http_parameter_value(element);
-        if (value.empty() || (!element.empty() && element.front() != ';') || !visitor(name, value)) {
+        if (value.empty() || (!element.empty() && element.front() != ';')) {
+            return false;
+        }
+        // RFC 7239 §§5.1, 5.3: even when extracting only for/proto, a
+        // malformed by or host makes this element an unidentified hop.
+        if (http_ascii_equals_ignore_case(name, "by") && !valid_forwarded_node(value)) {
+            return false;
+        }
+        if (http_ascii_equals_ignore_case(name, "host") && !visit_forwarded_value(value, detail::is_valid_host_header)) {
+            return false;
+        }
+        if (!visitor(name, value)) {
             return false;
         }
     }
@@ -182,13 +199,8 @@ template <typename visitor_type>
             }
         }
         seen |= bit;
-        if (http_ascii_equals_ignore_case(name, "for") || http_ascii_equals_ignore_case(name, "by")) {
-            return visit_forwarded_value(value, [](std::string_view node) noexcept {
-                return parse_forwarded_node(node);
-            });
-        }
-        if (http_ascii_equals_ignore_case(name, "host")) {
-            return visit_forwarded_value(value, detail::is_valid_host_header);
+        if (http_ascii_equals_ignore_case(name, "for")) {
+            return valid_forwarded_node(value);
         }
         return !http_ascii_equals_ignore_case(name, "proto") || visit_forwarded_value(value, detail::is_valid_uri_scheme);
     });

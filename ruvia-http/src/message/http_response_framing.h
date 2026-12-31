@@ -48,14 +48,13 @@ namespace ruvia::detail {
     return limit_http_last_modified(modified.value(), date ? date->value() : generated_date);
 }
 
-[[nodiscard]] bool has_http_response_challenge(const http_response_headers& headers, std::string_view name);
-[[nodiscard]] bool valid_http_response_metadata(const http_response_headers& headers) noexcept;
+[[nodiscard]] bool valid_http_response_metadata(const http_response_headers& headers, http_status_code status = http_status::ok);
 [[nodiscard]] bool valid_partial_response_fields(const http_response_headers& headers, std::optional<std::uint64_t> content_length) noexcept;
 
 // RFC 9110 §§15.3.7, 15.5.2, 15.5.6, 15.5.8, 15.5.17. Use the effective length,
 // not an application hint that the protocol writer will replace.
 [[nodiscard]] inline bool has_required_response_fields(const http_response& response, std::optional<std::uint64_t> content_length, bool tunnel_request) {
-    if (!valid_http_response_metadata(response.headers())) {
+    if (!valid_http_response_metadata(response.headers(), tunnel_request && response.status().is_successful() ? http_status::ok : response.status())) {
         return false;
     }
     // RFC 9297 §3.4 limits the field itself, including a false indication.
@@ -71,10 +70,6 @@ namespace ruvia::detail {
             // A 416 need not include Content-Range. If present, it reports
             // the complete length, not the size of the error response.
             return !response_has_known_header(response, response_header_content_range) || valid_unsatisfied_content_range(http_response_header_state_access::known_header_value(response.headers(), response_header_content_range));
-        case http_status::unauthorized.value():
-            return has_http_response_challenge(response.headers(), "WWW-Authenticate");
-        case http_status::proxy_authentication_required.value():
-            return has_http_response_challenge(response.headers(), "Proxy-Authenticate");
         case http_status::method_not_allowed.value():
             return response_has_known_header(response, response_header_allow);
         default:
@@ -307,7 +302,7 @@ struct http_binary_streaming_response_head final {
 
 // A successful CONNECT opens a tunnel and carries no Content-Length (RFC 9110
 // §9.3.6); any other outcome must take the generic final-response path.
-[[nodiscard]] inline http_framed_response_head_plan_result plan_http_binary_connect_response_head(const http_response& response) noexcept {
+[[nodiscard]] inline http_framed_response_head_plan_result plan_http_binary_connect_response_head(const http_response& response) {
     if (!response.status().is_successful() || http_response_body_access::body(response).has_representation() || response_has_known_header(response, binary_connection_fields | response_header_content_length | response_header_transfer_encoding | response_header_trailer) || !valid_http_response_metadata(response.headers())) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }

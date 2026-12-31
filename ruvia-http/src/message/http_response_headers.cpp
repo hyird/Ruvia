@@ -12,6 +12,7 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -172,9 +173,8 @@ void require_appendable_header(const http_field_classification& field, const htt
     }
 }
 
-}  // namespace
-
-bool has_http_response_challenge(const http_response_headers& headers, std::string_view name) {
+template <typename headers_type>
+[[nodiscard]] bool valid_response_challenge_list(const headers_type& headers, std::string_view name, bool require_challenge) {
     // RFC 9110 §§11.2–11.3, 11.6.1: commas can separate either challenges
     // or parameters of the same challenge, even across field lines.
     http_header_descriptor_storage<std::string_view, 8> parameters;
@@ -189,11 +189,21 @@ bool has_http_response_challenge(const http_response_headers& headers, std::stri
         return std::ranges::adjacent_find(names, http_ascii_equals_ignore_case) == names.end();
     };
     bool found = false;
+    bool generated_empty = false;
+    std::size_t lines = 0;
     for (const auto& header : headers) {
         if (!http_ascii_equals_ignore_case(header.name(), name)) {
             continue;
         }
-        const auto role = http_response_header_access::field_role(header);
+        ++lines;
+        auto role = http_field_list_role::sender;
+        if constexpr (std::is_same_v<headers_type, http_response_headers>) {
+            role = http_response_header_access::field_role(header);
+        }
+        if (header.value().empty() && role == http_field_list_role::sender) {
+            generated_empty = true;
+            continue;
+        }
         const auto status = http_visit_list_members(header.value(), role, [&](std::string_view member) {
             const auto size = http_token_prefix_size(member);
             if (size == 0) {
@@ -229,23 +239,53 @@ bool has_http_response_challenge(const http_response_headers& headers, std::stri
             return false;
         }
     }
+    if (generated_empty) {
+        return !require_challenge && lines == 1;
+    }
     return found && unique_parameters();
 }
 
-bool valid_http_response_metadata(const http_response_headers& headers) noexcept {
-    constexpr auto checked = response_header_allow | response_header_trailer | response_header_accept_ranges | response_header_etag | response_header_vary |
-        response_header_accept | response_header_accept_encoding | response_header_date | response_header_last_modified | response_header_expires | response_header_retry_after | response_header_age | response_header_server;
-    if (!response_has_known_header(headers, checked)) {
-        return true;
+}  // namespace
+
+template <typename headers_type>
+bool response_metadata_state::complete(const headers_type& headers, http_status_code status) const {
+    if ((seen_ & response_header_accept_ranges) != 0 && !has_range_unit_) {
+        return false;
+    }
+    // RFC 9110 §§11.6.1, 11.7.1: only an optional WWW-Authenticate
+    // may be an empty #challenge. Proxy-Authenticate always needs a challenge.
+    const bool unauthorized = status == http_status::unauthorized;
+    if ((www_authenticate_ || unauthorized) && !valid_response_challenge_list(headers, "WWW-Authenticate", unauthorized)) {
+        return false;
+    }
+    return !(proxy_authenticate_ || status == http_status::proxy_authentication_required) || valid_response_challenge_list(headers, "Proxy-Authenticate", true);
+}
+
+bool http_unframed_response_sender_validator::complete(std::span<const http_header_view> headers) const {
+    return metadata_.complete(headers, http_status::ok);
+}
+
+bool valid_http_response_metadata(const http_response_headers& headers, http_status_code status) {
+    // 206 and 416 have their own stricter Content-Range checks.
+    const auto checked = response_header_allow | response_header_trailer | response_header_accept_ranges | response_header_etag | response_header_vary |
+        response_header_accept | response_header_accept_encoding | response_header_date | response_header_last_modified | response_header_expires | response_header_retry_after | response_header_age | response_header_server |
+        (status == http_status::partial_content || status == http_status::range_not_satisfiable ? 0U : response_header_content_range);
+    const auto bits = http_response_header_state_access::known_bits(headers);
+    if ((bits & checked) == 0 && headers.size() == static_cast<std::size_t>(std::popcount(bits))) {
+        // Every line is indexed, so neither challenge field is present.
+        return status != http_status::unauthorized && status != http_status::proxy_authentication_required;
     }
     response_metadata_state state;
     for (const auto& header : headers) {
         const auto bit = http_response_header_access::known_bit(header);
-        if ((bit & checked) != 0 && !state.accept(bit, header.value(), http_response_header_access::field_role(header))) {
+        const auto role = http_response_header_access::field_role(header);
+        if (bit == 0 && role == http_field_list_role::sender) {
+            state.observe_generated_extension(header.name());
+        } else if ((bit & checked) != 0 && !state.accept(bit, header.value(), role)) {
             return false;
         }
     }
-    return state.complete();
+    return state.complete(headers, status);
 }
 
 bool valid_partial_response_fields(const http_response_headers& headers, std::optional<std::uint64_t> content_length) noexcept {
@@ -254,7 +294,7 @@ bool valid_partial_response_fields(const http_response_headers& headers, std::op
     if (http_ascii_equals_ignore_case(type, "multipart/byteranges")) {
         return !range && content_length != 0 && multipart_boundary_from_parameters(parameters).has_value();
     }
-    return range && valid_partial_content_range(range->value(), content_length);
+    return range && valid_partial_content_range(range->value(), content_length, http_response_header_access::field_role(*range));
 }
 
 }  // namespace ruvia::detail
@@ -1502,6 +1542,7 @@ bool http_connection_option_conflicts_with_managed_field(std::string_view option
         case http_field_kind::capsule_protocol:
         case http_field_kind::content_language:
         case http_field_kind::content_location:
+        case http_field_kind::content_range:
         case http_field_kind::referer:
         case http_field_kind::content_encoding:
         case http_field_kind::content_length:

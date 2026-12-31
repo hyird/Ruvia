@@ -656,7 +656,7 @@ TEST(Ruvia, partial_stream_checks_only_the_length_kept_by_the_writer) {
 }
 
 TEST(Ruvia, response_metadata_is_checked_after_transforms_and_before_commit) {
-    for (const auto& field : {http_header_view{"ETag", "no-quotes"}, {"ETag", R"("x", "y")"}, {"Vary", "\"Origin\""}, {"Accept-Ranges", "bytes,"}, {"Accept", "text/plain,,*/*"}, {"Accept-Encoding", "gzip;q=2"}, {"Date", "Sun Nov  6 08:49:37 1994"}, {"Last-Modified", "not a date"}, {"Expires", "0"}, {"Age", "1, 2"}, {"Retry-After", "-1"}, {"Server", "edge/1 (unclosed"}}) {
+    for (const auto& field : {http_header_view{"ETag", "no-quotes"}, {"ETag", R"("x", "y")"}, {"Vary", "\"Origin\""}, {"Accept-Ranges", "bytes,"}, {"Content-Range", "bytes 5-3/*"}, {"Accept", "text/plain,,*/*"}, {"Accept-Encoding", "gzip;q=2"}, {"Date", "Sun Nov  6 08:49:37 1994"}, {"Last-Modified", "not a date"}, {"Expires", "0"}, {"Age", "1, 2"}, {"Retry-After", "-1"}, {"Server", "edge/1 (unclosed"}, {"WWW-Authenticate", "Basic ???"}, {"Proxy-Authenticate", ""}}) {
         http_response response;
         response.header(field.name(), field.value());
         EXPECT_EQ(ruvia::commit_http1_final_response(response, ruvia::http1_request_connection_plan::http11_close()), tl::unexpected(http_response_head_error::invalid_message));
@@ -763,6 +763,32 @@ TEST(Ruvia, response_cache_refresh_checks_received_lists_as_a_field_section) {
         ASSERT_TRUE(ruvia::merge_http_304_response_headers(response, lines));
         EXPECT_THROW((void)emit_buffered(response), std::invalid_argument) << field.value();
     }
+}
+
+TEST(Ruvia, optional_response_challenges_preserve_lists_and_check_generated_parameters) {
+    http_response response;
+    response.header("WWW-Authenticate", "");
+    EXPECT_NE(emit_buffered(response).find("WWW-Authenticate: \r\n"), std::string::npos);
+    response.header("www-authenticate", "Basic", http_response_header_mode::append);
+    EXPECT_THROW((void)emit_buffered(response), std::invalid_argument);
+
+    response.header("WWW-Authenticate", "Digest realm=here");
+    response.header("www-authenticate", "nonce=one, Basic realm=there", http_response_header_mode::append);
+    response.header("Proxy-Authenticate", "Negotiate abc==");
+    response.header("Content-Range", "bytes 5-6/7");
+    const auto wire = emit_buffered(response);
+    EXPECT_NE(wire.find("www-authenticate: nonce=one, Basic realm=there\r\n"), std::string::npos);
+    EXPECT_NE(wire.find("Content-Range: bytes 5-6/7\r\n"), std::string::npos);
+    response.header("www-authenticate", "REALM=again", http_response_header_mode::append);
+    EXPECT_EQ(ruvia::prepare_http1_connect_response_head(response, http_protocol_version::http11), tl::unexpected(http_response_head_error::invalid_message));
+    EXPECT_THROW((void)emit_buffered(response), std::invalid_argument);
+
+    http_response forwarded;
+    const std::array received{http_header_view{"WWW-Authenticate", ", Digest realm = here,,"}};
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(forwarded, received));
+    EXPECT_NE(emit_buffered(forwarded).find("WWW-Authenticate: , Digest realm = here,,\r\n"), std::string::npos);
+    forwarded.header("www-authenticate", "REALM=again", http_response_header_mode::append);
+    EXPECT_THROW((void)emit_buffered(forwarded), std::invalid_argument);
 }
 
 TEST(Ruvia, received_challenge_parameters_span_lines_but_not_token68) {
@@ -1365,9 +1391,11 @@ TEST(Ruvia, http1_interim_response_writer_formatting_aliasing_and_transaction_sa
     for (const auto& f : std::array<http_header_view, 14>{{{"Bad Name", "v"}, {"X-Test", "a\r\nb"}, {"Content-Encoding", "gzip;level=9"}, {"Content-Encoding", ""}, {"Content-Type", "not a media type"}, {"Content-Type", ""}, {"Content-Length", "0"}, {"Transfer-Encoding", "chunked"}, {"Trailer", "X-Checksum"}, {"TE", "trailers"}, {"Connection", ","}, {"Connection", "close, date"}, {"Keep-Alive", "timeout=5"}, {"Upgrade", "example/1"}}}) {
         EXPECT_TRUE(interim_rejects_untouched(std::span(&f, 1), '@')) << f.name();
     }
-    for (const auto field : {http_header_view{"Server", "edge/"}, {"Forwarded", "for=unknown"}}) {
+    for (const auto field : {http_header_view{"Server", "edge/"}, {"Forwarded", "for=unknown"}, {"Content-Range", "bytes */*"}, {"Proxy-Authenticate", "Basic realm = x"}}) {
         EXPECT_TRUE(interim_rejects_untouched(std::span(&field, 1), '@')) << field.name();
     }
+    const http_header_view duplicate_parameter[]{{"WWW-Authenticate", "Digest realm=x"}, {"www-authenticate", "REALM=y"}};
+    EXPECT_TRUE(interim_rejects_untouched(duplicate_parameter, '@'));
     const http_header_view dup_srv[]{{"Server", "one"}, {"server", "two"}}, bad_upg[]{{"Connection", "Upgrade"}, {"Upgrade", "bad protocol"}};
     std::vector<http_header_view> many(80, http_header_view("X-Hint", "value"));
     std::array<char, 2048> many_buf{};

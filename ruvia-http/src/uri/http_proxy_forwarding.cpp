@@ -84,8 +84,10 @@ std::string_view normalize_http_proxy_request_target(http_known_method method, b
     // by discarding an invalid authority (RFC 9112 §3.2, RFC 9110 §4.2).
     const auto remainder = target.substr(scheme_sep + 3U);
     const auto authority = remainder.substr(0, remainder.find_first_of("/?"));
-    const bool http = detail::http_uri_scheme_default_port(scheme) != 0;
-    if (authority.empty() || !(http ? detail::is_valid_host_header(authority) : detail::is_valid_uri_authority(authority))) {
+    // WebSocket URIs likewise use host [ ":" port ], not the generic
+    // authority production with optional userinfo (RFC 6455 §3).
+    const bool host_port = detail::http_uri_scheme_default_port(scheme) != 0 || http_ascii_equals_ignore_case(scheme, "ws") || http_ascii_equals_ignore_case(scheme, "wss");
+    if (authority.empty() || !(host_port ? detail::is_valid_host_header(authority) : detail::is_valid_uri_authority(authority))) {
         return target;
     }
     const auto suffix = remainder.substr(authority.size());

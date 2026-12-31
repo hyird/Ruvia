@@ -318,7 +318,9 @@ tl::expected<void, http_connect_udp_error> validate_http_connect_udp_request(con
         return tl::unexpected(http_connect_udp_error::invalid_request);
     }
     const auto path = request.target_form() == http_request_target_form::absolute ? request.path() : request.target();
-    return validate_http_connect_udp_request(request.protocol_version(), {.method_ = request.method(), .protocol_ = request.protocol(), .scheme_ = request.scheme(), .authority_ = request.authority().empty() ? detail::http_request_access::known_header(request, detail::http_field_kind::host) : request.authority(), .target_ = path, .headers_ = request.headers()}, target_policy);
+    // RFC 9298 §3.4 requires :authority itself on Extended CONNECT.
+    const auto authority = request.protocol_version() == http_protocol_version::http11 && request.authority().empty() ? detail::http_request_access::known_header(request, detail::http_field_kind::host) : request.authority();
+    return validate_http_connect_udp_request(request.protocol_version(), {.method_ = request.method(), .protocol_ = request.protocol(), .scheme_ = request.scheme(), .authority_ = authority, .target_ = path, .headers_ = request.headers()}, target_policy);
 }
 tl::expected<http_response, http_connect_udp_error> prepare_http_connect_udp_response(http_response response, http_protocol_version version) {
     if (!detail::is_valid_http_protocol_version(version) || version == http_protocol_version::http10 || !response.status().is_successful() || detail::forbids_capsule_protocol(response.status()) || detail::http_response_body_access::body(response).has_representation()) {

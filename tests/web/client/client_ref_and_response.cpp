@@ -533,6 +533,9 @@ public:
         }
         auto resp = ruvia::response::text(std::string(65553, 'x'));
         resp.header("etag", "\"identity-v1\"");
+        if (mode.starts_with("no-transform")) {
+            resp.header("Cache-Control", "public, No-Transform");
+        }
         resp.header("Content-Digest", fixed_body_digest);
         resp.header("Repr-Digest", fixed_body_digest);
         if (c.request().header("Range") == requested_range) {
@@ -564,18 +567,21 @@ public:
             co_return;
         }
         std::size_t consumed = 0;
-        if (mode == "partial" || mode == "range-partial") {
+        if (mode == "partial" || mode == "range-partial" || mode.starts_with("no-transform")) {
             const auto first = unwrap_client(co_await resp.body().read_text());
             consumed += first ? first->size() : 0;
             const auto second = unwrap_client(co_await resp.body().read());
             consumed += second ? second->size() : 0;
         }
         const auto consumed_text = std::to_string(consumed);
-        if (range && mode == "range-partial") {
+        if (mode == "no-transform-taken") {
+            (void)std::move(resp).take_headers();
+        }
+        if (mode == "range-partial" || mode.starts_with("no-transform")) {
             if (co_await throws_on_await<std::logic_error>(std::move(forwarding))) {
                 const std::array headers{ruvia::http_header_view{"x-consumed", consumed_text}};
                 if (auto out = co_await c.response().stream_text({.status_ = ruvia::http_status::conflict, .headers_ = headers}).commit()) {
-                    co_await out->write("range already read");
+                    co_await out->write(range ? "range already read" : "transformation forbidden");
                     co_await std::move(*out).finish();
                 }
             }
@@ -974,6 +980,13 @@ TEST(Ruvia, http_client_fluent_ownership_json_pipe_redirects_and_websocket) {
                         auto rng_p = unwrap_client(co_await origin.get("/fluent/pipe-fixed").set_header("Range", requested_range).query("mode", "range-partial").send());
                         EXPECT_EQ(rng_p.status(), ruvia::http_status::conflict);
                         EXPECT_EQ(response_text(unwrap_client(co_await rng_p.bytes())), "range already read");
+
+                        for (const auto mode : {"no-transform", "no-transform-taken"}) {
+                            auto rejected = unwrap_client(co_await origin.get("/fluent/pipe-fixed").query("mode", mode).send());
+                            EXPECT_EQ(rejected.status(), ruvia::http_status::conflict);
+                            EXPECT_GT(std::stoull(std::string(rejected.header("x-consumed").value_or("0"))), 0U);
+                            EXPECT_EQ(response_text(unwrap_client(co_await rejected.bytes())), "transformation forbidden");
+                        }
 
                         committed_pipe_rejections.store(0);
                         auto committed = unwrap_client(co_await origin.get("/fluent/pipe-fixed").query("mode", "committed").send());

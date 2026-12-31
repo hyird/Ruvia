@@ -23,6 +23,7 @@
 #include "ruvia/detail/http_digest_fields.h"
 #include "ruvia/detail/response_header_batch.h"
 #include "ruvia/function_ref.h"
+#include "ruvia/http_cache.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_field_syntax.h"
@@ -133,11 +134,16 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
         throw std::logic_error("cannot forward a partially consumed 206 response with its original range metadata");
     }
     const auto body_plan = plan_http_response_body(output.request_method_, status);
-    if (state.flags_.body_decode_blocks_forwarding_ && !body_plan.body_suppressed()) {
+    const auto& fields = state.head_.headers_;
+    // RFC 9110 §7.7: forwarding only the unread suffix also changes the content.
+    if (!body_plan.body_suppressed() && (change == forwarded_body_change::decoded || change == forwarded_body_change::shortened) &&
+        (state.flags_.taken_headers_no_transform_ || has_http_cache_no_transform(fields))) {
+        if (change == forwarded_body_change::shortened) {
+            throw std::logic_error("cannot forward a partially consumed HTTP response with Cache-Control: no-transform");
+        }
         throw std::logic_error("cannot forward decoded HTTP response content with Cache-Control: no-transform; repeat the upstream request with decode_content_ = false");
     }
     auto& head = detail::context_access::stream_head(output.context_);
-    const auto& fields = state.head_.headers_;
     const auto nominated = parse_http_connection_nominated_fields(fields);
     if (nominated.status() != http_connection_fields_status::valid) {
         throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid or oversized HTTP response Connection field");

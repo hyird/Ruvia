@@ -832,6 +832,39 @@ TEST(Ruvia, http3_control_bind_settings_limits_and_unbound_drain_checks) {
     EXPECT_EQ(peers.server_.finish_drain(), ruvia::http_submit_status::accepted);
 }
 
+TEST(Ruvia, http3_settings_reject_reserved_ids_and_invalid_connect_values_in_both_directions) {
+    using status = ruvia::http3_transport_status;
+    for (const bool server : {false, true}) {
+        const auto stream = server ? 2U : 3U;
+        for (const char id : {'\0', '\x02', '\x03', '\x04', '\x05', '\x08'}) {
+            auto receiver = server ? ruvia::http3_connection::server() : ruvia::http3_connection::client();
+            std::string control(1, '\0');
+            // An ignored setting with value zero, then a two-byte ID and value.
+            append_http3_wire_frame(control, 4, std::string{'\x21', '\0', '\x40', id, '\x40', '\x02'});
+            std::uint64_t timestamp = 1;
+            http3_event_log log;
+            const std::string_view wire = control;
+            ASSERT_EQ(receive_http3_wire(receiver, stream, wire.substr(0, wire.size() - 1), false, timestamp, log).status_, status::accepted);
+            const auto result = receive_http3_wire(receiver, stream, wire.substr(wire.size() - 1), false, timestamp, log);
+            EXPECT_EQ(result.status_, status::protocol_error);
+            EXPECT_EQ(result.error_code_, ruvia::http3_error_code::settings_error);
+            EXPECT_FALSE(receiver.peer_settings());
+        }
+        for (const char value : {'\0', '\x01'}) {
+            auto receiver = server ? ruvia::http3_connection::server() : ruvia::http3_connection::client();
+            std::string control(1, '\0');
+            append_http3_wire_frame(control, 4, std::string{'\x21', '\0', '\x08', value, '\x06', '\x02'});
+            std::uint64_t timestamp = 1;
+            http3_event_log log;
+            ASSERT_EQ(receive_http3_wire(receiver, stream, control, false, timestamp, log).status_, status::accepted);
+            const auto settings = receiver.peer_settings();
+            ASSERT_TRUE(settings);
+            EXPECT_EQ(settings->enable_connect_protocol_, !server && value == 1);
+            EXPECT_EQ(settings->max_field_section_size_, 2U);
+        }
+    }
+}
+
 TEST(Ruvia, http3_settings_reject_repeated_known_ids_without_publishing_ambiguous_limits) {
     for (const char id : {'\x01', '\x06', '\x07', '\x08', '\x33'}) {
         auto client = ruvia::http3_connection::client();

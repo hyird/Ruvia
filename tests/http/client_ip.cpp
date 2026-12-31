@@ -70,9 +70,18 @@ TEST(Ruvia, forwarded_requires_complete_pairs_without_internal_ows) {
         const auto result = resolve(bad);
         EXPECT_FALSE(result.from_forwarded_header()) << bad;
     }
+    for (const std::string_view bad : {R"(for=192.0.2.1;host="user@example.test";proto=https)", R"(for=192.0.2.1;HoSt="example.test\:bad")", R"(for=192.0.2.1;by="[2001:db8::1]:123456")", "for=192.0.2.1;BY=proxy"}) {
+        EXPECT_FALSE(resolve(bad).from_forwarded_header()) << bad;
+    }
+    const auto metadata = resolve(R"(for=192.0.2.1;by="_edge:\_tls";host="\[2001:db8::1\]:443";proto=https)");
+    EXPECT_EQ(metadata.address().to_string(), "192.0.2.1");
+    EXPECT_EQ(metadata.scheme(), ruvia::http_scheme::https);
     // A malformed hop still stops the chain; it must not uncover an earlier address.
     const auto malformed = resolve("for=192.0.2.1, for= 192.0.2.2, for=127.0.0.2");
     EXPECT_EQ(malformed.address().to_string(), "127.0.0.2");
+    const auto bad_host = resolve(R"(for=192.0.2.1, for=192.0.2.2;host="bad host";proto=http, for=127.0.0.2)");
+    EXPECT_EQ(bad_host.address().to_string(), "127.0.0.2");
+    EXPECT_FALSE(bad_host.scheme().has_value());
     const auto hidden = resolve(R"(for=192.0.2.1, for="_hidden:\_edge";proto=https,, for=127.0.0.2)");
     EXPECT_EQ(hidden.address().to_string(), "127.0.0.2");
     EXPECT_EQ(hidden.scheme(), ruvia::http_scheme::https);

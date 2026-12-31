@@ -981,6 +981,25 @@ TEST(Ruvia, http_client_switching_protocols_wire_agreement_and_many_fields) {
     expect_parse_err(parse_wire("GET", many_ok_wire), http1_client_response_parse_error::invalid_protocol_switch);
 }
 
+TEST(Ruvia, http1_client_connect_handoff_requires_a_live_transport) {
+    for (const std::string_view head : {"HTTP/1.1 200 OK\r\nConnection: X-Hop\r\ncOnNeCtIoN: keep-alive, ClOsE", "HTTP/1.1 204 No Content\r\nConnection: close", "HTTP/1.0 200 OK\r\nConnection: close"}) {
+        const auto result = parse_result("CONNECT", head);
+        expect_parse_err(result, http1_client_response_parse_error::invalid_connection);
+        EXPECT_EQ(result.consumed_bytes(), 0U);
+    }
+    expect_parse_err(parse_result("CONNECT", "HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked"), http1_client_response_parse_error::invalid_transfer_encoding);
+
+    // A request-side close does not preclude successful CONNECT. The first
+    // octet after the empty line belongs to the tunnel, not HTTP framing.
+    for (const std::string_view wire : {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\nxyz", "HTTP/1.0 200 OK\r\n\r\nxyz"}) {
+        const auto result = parse_wire("CONNECT", wire, http1_close_policy::close_after_response);
+        const auto* head = result.get_if<http1_parsed_client_response_head>();
+        ASSERT_NE(head, nullptr);
+        EXPECT_TRUE(head->plan().connect_tunnel());
+        EXPECT_EQ(wire.substr(result.consumed_bytes()), "xyz");
+    }
+}
+
 TEST(Ruvia, http_client_connect_tunnel_exchange_ownership_and_prefix_guards) {
     for (const std::string_view ok : {"HTTP/1.1 200 Connection Established\r\nContent-Length: invalid\r\nTransfer-Encoding: chunked;invalid=parameter", "HTTP/1.1 200 Connection Established", "HTTP/1.1 205 Reset Content", "HTTP/1.1 299 Tunnel Established"}) {
         EXPECT_TRUE(plan_of("CONNECT", ok).connect_tunnel()) << ok;

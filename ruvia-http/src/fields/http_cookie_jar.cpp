@@ -8,6 +8,7 @@
 #include <initializer_list>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -18,6 +19,7 @@
 #include "message/http_wire_writer.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/detail/http_uri_host.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_field_syntax.h"
@@ -108,6 +110,13 @@ void http_cookie_jar::normalize_host() {
     if (!detail::is_valid_http_host(host_) && !is_valid_http_ipv6_literal(host_)) {
         throw std::invalid_argument("invalid HTTP cookie jar host");
     }
+    // RFC 6265 §§5.3–5.4 compare the canonical request host. Decode URI
+    // escapes before testing DNS suffixes and computing the host-only key,
+    // never in a Set-Cookie Domain attribute. In-place decoding only shrinks.
+    if (const auto first = host_.find('%'); first != std::string::npos) {
+        const auto suffix = std::string_view(host_).substr(first);
+        host_.resize(first + *detail::decode_uri_host_unreserved(suffix, std::span<char>(host_).subspan(first)));
+    }
     // Normalize bracketed IPv6, but keep IPvFuture marked as an IP literal
     // so that its contents are never treated as a DNS name.
     if (host_.front() == '[' && host_[1] != 'v' && host_[1] != 'V') {
@@ -148,7 +157,11 @@ bool http_cookie_jar::resolve_request_target(std::string_view& target) const noe
     // Only reduce an absolute URI to a path once it belongs to this jar.
     const auto url = parse_http_url(target, http_url_parse_options{.request_target_policy_ = http_request_target_policy::proxy_preserve_utf8});
     const auto scheme = scheme_ == http_scheme::https ? "https" : "http";
-    if (!url || !http_ascii_equals_ignore_case(url->scheme(), scheme) || !cookie_domains_equal(host_, url->authority().host())) {
+    if (!url || !http_ascii_equals_ignore_case(url->scheme(), scheme)) {
+        return false;
+    }
+    const auto host = url->authority().host();
+    if (!(ipv6_host_ ? cookie_domains_equal(host_, host) : detail::http_uri_host_equals(host_, host))) {
         return false;
     }
     target = url->path();

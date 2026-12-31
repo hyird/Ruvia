@@ -691,6 +691,17 @@ TEST(Ruvia, outbound_language_ranges_charsets_and_forwarding_limits) {
     }
 }
 
+TEST(Ruvia, generated_content_range_checks_bounds_without_limiting_positions_to_uint64) {
+    for (const auto value : {"bytes 0-0/1", "ByTeS 42-43/*", "bytes */0", "bytes 18446744073709551616-18446744073709551617/18446744073709551618", "exampleunit 1.2-4.3/25", "pages 1-2/*", "pages */42"}) {
+        EXPECT_TRUE(is_valid_http_request_application_field("Content-Range", value)) << value;
+        EXPECT_TRUE(is_valid_http_response_field("Content-Range", value)) << value;
+    }
+    for (const auto value : {"", "none 0-1/2", "bytes=0-1", "bytes  0-1/2", "bytes 2-1/*", "bytes 0-1/1", "bytes */*", "bytes */-1", "bytes 0-1/2, bytes 2-3/4", "bytes 18446744073709551617-18446744073709551616/*", "pages 3-2/4", "pages 1-2/2", "pages abc", "pages a-b/total", "pages a, b-c/3"}) {
+        EXPECT_FALSE(is_valid_http_request_application_field("cONTENT-rANGE", value)) << value;
+        EXPECT_FALSE(is_valid_http_response_field("cONTENT-rANGE", value)) << value;
+    }
+}
+
 TEST(Ruvia, generated_content_language_requires_tags_not_language_ranges) {
     for (const auto value : {"", "mi, en", "az-Arab,\tes-419, man-Nkoo-GN", "zh-cmn-Hans-CN", "de-CH-1901", "sl-rozaj-biske-1994", "en-a-abc-0-123-x-a-b", "x-pig-latin", "X-a", "i-KLINGON", "en-GB-oed", "sgn-BE-FR", "zh-min-nan"}) {
         SCOPED_TRACE(value);

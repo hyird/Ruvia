@@ -362,7 +362,7 @@ TEST(Ruvia, ws_server_handshake_serialization_headers_validation_and_budget) {
         EXPECT_THROW((void)prepare_http1_websocket_handshake(request, {.response_headers_ = bad}), std::invalid_argument);
     }
 
-    for (const auto field : {http_header_view{"Content-Type", "not-a-media-type"}, http_header_view{"Content-Encoding", "gzip,"}}) {
+    for (const auto field : {http_header_view{"Content-Type", "not-a-media-type"}, http_header_view{"Content-Encoding", "gzip,"}, http_header_view{"WWW-Authenticate", "Basic,,Bearer"}}) {
         const std::array bad{field};
         EXPECT_THROW((void)prepare_http1_websocket_handshake(request, {.response_headers_ = bad}), std::invalid_argument) << field.name();
     }

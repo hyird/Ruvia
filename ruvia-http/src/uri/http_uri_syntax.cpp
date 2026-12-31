@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -437,6 +438,25 @@ bool is_valid_uri_authority(std::string_view value) noexcept {
     }
 
     return (host.empty() || is_valid_http_host(host)) && (!has_port || std::ranges::all_of(port, is_decimal_digit));
+}
+
+std::optional<std::size_t> decode_uri_host_unreserved(std::string_view host, std::span<char> output) noexcept {
+    // RFC 3986 §§2.2–2.3: a reserved octet and its escape are distinct.
+    std::size_t size = 0;
+    for (std::size_t i = 0; i < host.size();) {
+        if (size == output.size()) {
+            return std::nullopt;
+        }
+        if (host[i] == '%') {
+            if (const auto byte = decode_percent_byte(host, i); byte && is_uri_unreserved_byte(*byte)) {
+                output[size++] = static_cast<char>(*byte);
+                i += 3;
+                continue;
+            }
+        }
+        output[size++] = host[i++];
+    }
+    return size;
 }
 
 bool is_valid_http_host(std::string_view value) noexcept {

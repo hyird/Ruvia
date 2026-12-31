@@ -341,6 +341,8 @@ TEST(Ruvia, http3_interim_response_ordering_peer_limit_and_stop_sending) {
         const std::array oversized{ruvia::http_header_view{"link", large}};
         EXPECT_TRUE(rejected_with(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::early_hints, oversized)), ruvia::http_response_head_error::invalid_message));
 
+        const std::array invalid{ruvia::http_header_view{"www-authenticate", "Negotiate abc=="}, ruvia::http_header_view{"www-authenticate", "nonce=x"}};
+        EXPECT_TRUE(rejected_with(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::early_hints, invalid)), ruvia::http_response_head_error::invalid_message));
         const std::array links{ruvia::http_header_view{"Link", "</style.css>; rel=preload; as=style"}};
         const ruvia::http_interim_response_head hints(ruvia::http_status::early_hints, links);
         ASSERT_TRUE(peers.server_.submit_interim_response_head(0, hints).has_value());
@@ -665,6 +667,8 @@ TEST(Ruvia, http3_websocket_extended_connect_budget_and_round_trip) {
         const std::string value(exact_size + 1, 'a');
         const std::array over{ruvia::http_header_view{name, value}};
         EXPECT_TRUE(rejected_with(peers.server_.submit_websocket_handshake(0, req, val, {.response_headers_ = over}, 0), ruvia::http_response_head_error::invalid_message));
+        const std::array invalid{ruvia::http_header_view{"proxy-authenticate", "Basic realm=x, REALM=y"}};
+        EXPECT_THROW((void)peers.server_.submit_websocket_handshake(0, req, val, {.response_headers_ = invalid}, 0), std::invalid_argument);
         const std::array fits{ruvia::http_header_view{name, std::string_view(value.data(), exact_size)}, ruvia::http_header_view{"Date", date}};
         ASSERT_TRUE(peers.server_.submit_websocket_handshake(0, req, val, {.response_headers_ = fits}, 0).has_value());
         http3_event_log client;

@@ -174,8 +174,8 @@ public:
     [[nodiscard]] bool field_limit_present() const noexcept {
         return (setting_ids_ & setting_bit(0x06)) != 0;
     }
-    [[nodiscard]] bool duplicate_setting() const noexcept {
-        return settings_phase_ == settings_phase::duplicate;
+    [[nodiscard]] bool invalid_settings() const noexcept {
+        return settings_phase_ == settings_phase::invalid;
     }
 
     // Returns 0 or a negative nghttp3 error code from frame or QPACK inspection.
@@ -265,8 +265,9 @@ private:
     enum class settings_phase : std::uint8_t {
         identifier,
         value,
+        connect_value,
         complete,
-        duplicate,
+        invalid,
     };
     void inspect_settings(std::span<const std::byte> payload, bool ended) noexcept;
     void inspect_origin(std::span<const std::byte> bytes, bool ended, stream_input& input);
