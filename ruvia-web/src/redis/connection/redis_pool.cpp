@@ -69,9 +69,6 @@ struct redis_pool::shared_slot_group final {
     [[nodiscard]] bool joinable() const noexcept {
         return active_ && !connecting_ && !closing_ && !stalled() && pending_ < redis_pool::pipeline_depth;
     }
-    [[nodiscard]] std::size_t room() const noexcept {
-        return redis_pool::pipeline_depth - pending_;
-    }
 
     std::array<shared_member*, redis_pool::pipeline_depth> records_{};
     std::size_t head_{0};
@@ -91,36 +88,34 @@ struct redis_pool::shared_slot_group final {
 };
 
 redis_pool::shared_member::shared_member(redis_pool& pool, redis_request_wire wire, redis_reply_target target, const operation_deadline& operation_timeout_value, const stop_token& stop_token_value) :
+    request(pool.admission_, stop_token_value),
     pool_(pool),
     wire_(std::move(wire)),
     operation_timeout_(operation_timeout_value),
-    stop_token_(stop_token_value),
-    target_(target) {
-    if (!pool_.slots_.worker().is_current()) {
-        throw std::logic_error("worker cancellation operation id must be allocated on its bound worker");
-    }
-    if (stop_token_.stoppable()) {
-        cancellation_ticket_ = pool_.shared_cancellations_.insert(this);
-        try {
-            cancellation_.bind(pool_.shared_cancellation_target_, cancellation_id_, cancellation_ticket_);
-            cancellation_.arm(stop_token_);
-        } catch (...) {
-            cancellation_.reset();
-            if (cancellation_ticket_ != 0) {
-                (void)pool_.shared_cancellations_.erase(std::exchange(cancellation_ticket_, 0));
-            }
-            throw;
-        }
+    target_(target) {}
+
+redis_pool::shared_member::~shared_member() {
+    retire();
+    if (phase_ == shared_phase::in_flight) {
+        pool_.abandon_shared_member(*this, client_abort_reason::cancelled);
     }
 }
 
-redis_pool::shared_member::~shared_member() {
-    cancellation_.reset();
-    if (cancellation_ticket_ != 0) {
-        (void)pool_.shared_cancellations_.erase(std::exchange(cancellation_ticket_, 0));
+void redis_pool::shared_member::join() noexcept {
+    try {
+        pool_.join_shared_slot(*this, slot_, shared_join_role::existing_group);
+    } catch (...) {
+        failure_ = std::current_exception();
+        phase_ = shared_phase::settled;
+        settle(shared_event::failed);
     }
-    timer_.cancel();
-    pool_.retire_shared_member(*this);
+}
+
+void redis_pool::shared_member::cancel_active() noexcept {
+    if (phase_ == shared_phase::in_flight && event_ == shared_event::none) {
+        pool_.abandon_shared_member(*this, client_abort_reason::cancelled);
+        settle(shared_event::cancelled);
+    }
 }
 
 void redis_pool::shared_member::arm_command_timer() {
@@ -128,13 +123,13 @@ void redis_pool::shared_member::arm_command_timer() {
     if (const auto deadline_point = operation_timeout_.constrained_by(pool_.command_timeout_).deadline()) {
         if (*deadline_point <= std::chrono::steady_clock::now()) {
             pool_.abandon_shared_member(*this, client_abort_reason::timeout);
-            pool_.settle_shared_member(*this, shared_event::command_timed_out);
+            settle(shared_event::command_timed_out);
             return;
         }
         (void)schedule_io_timer(timer_, pool_.slots_.worker(), *deadline_point, [this](worker_timer_status status) noexcept {
             if (status == worker_timer_status::expired && phase_ == shared_phase::in_flight && event_ == shared_event::none) {
                 pool_.abandon_shared_member(*this, client_abort_reason::timeout);
-                pool_.settle_shared_member(*this, shared_event::command_timed_out);
+                settle(shared_event::command_timed_out);
             }
         });
     }
@@ -150,7 +145,7 @@ public:
     exclusive_lease(const exclusive_lease&) = delete;
     exclusive_lease& operator=(const exclusive_lease&) = delete;
     ~exclusive_lease() {
-        pool_.release_slot(slot_);
+        pool_.slots_.release(slot_);
     }
 
 private:
@@ -163,17 +158,11 @@ redis_pool::redis_pool(asio::io_context& io_context, const redis_config_storage&
     command_timeout_(command_timeout),
     allow_sharing_(allow_sharing),
     slots_(*this, pool_size, require_redis_worker(worker_value)),
-    connections_(),
-    shared_groups_(),
-    admission_gate_(this, [](void* owner) noexcept {
-        static_cast<redis_pool*>(owner)->dispatch_shareable();
-    }),
-    shared_cancellation_target_(allow_sharing ? make_worker_cancellation_target(*this, slots_.worker()) : nullptr),
+    admission_(slots_, allow_sharing),
     io_tasks_(slots_.worker()) {
     connections_.reserve(pool_size);
     if (allow_sharing_) {
         shared_groups_.reserve(pool_size);
-        shared_load_buckets_.resize(pool_size);
     }
     for (std::size_t i = 0; i < pool_size; ++i) {
         connections_.push_back(std::make_unique<redis_connection>(io_context, tls_context, slots_.worker(), config_, wire_counters_));
@@ -185,14 +174,10 @@ redis_pool::redis_pool(asio::io_context& io_context, const redis_config_storage&
 
 redis_pool::~redis_pool() {
     close_now();
-    if (shared_cancellation_target_ != nullptr) {
-        shared_cancellation_target_->detach(*this);
-    }
 }
 
 task<void> redis_pool::connect(operation_options options) {
     return connect_slots_concurrently(
-        *this,
         slots_,
         connections_.size(),
         operation_deadline(options.timeout_),
@@ -226,16 +211,10 @@ void redis_pool::close_now() noexcept {
         return;
     }
     io_tasks_.request_stop();
-    while (auto* front = parked_.front()) {
-        auto& head = *front;
-        unpark_shared_member(head);
-        head.phase_ = shared_phase::settled;
-        settle_shared_member(head, shared_event::closing);
-    }
     for (std::size_t slot = 0; slot < connections_.size(); ++slot) {
         connections_[slot]->abort(client_abort_reason::closing);
         if (allow_sharing_) {
-            shared_load_buckets_.remove(slot);
+            admission_.load_.remove(slot);
             auto& group = *shared_groups_[slot];
             if (group.active_) {
                 group.closing_ = true;
@@ -244,7 +223,7 @@ void redis_pool::close_now() noexcept {
                     if (auto* member = std::exchange(group.records_[idx], nullptr)) {
                         member->timer_.cancel();
                         member->phase_ = shared_phase::settled;
-                        settle_shared_member(*member, shared_event::closing);
+                        member->settle(shared_event::closing);
                     }
                 }
                 group.live_members_ = 0;
@@ -321,11 +300,9 @@ redis_request_wire redis_pool::wire_for_send(std::vector<std::string>& source) {
 }
 
 task<void> redis_pool::execute_exclusive_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, std::optional<timeout_duration> reply_timeout, stop_token stop_token_value) {
-    const auto slot = allow_sharing_
-        ? co_await admission_gate_.acquire(slots_, operation_timeout_value, config_.acquire_timeout_, stop_token_value)
-        : co_await slots_.acquire(operation_timeout_value, config_.acquire_timeout_, stop_token_value);
+    const auto slot = co_await admission_.acquire(operation_timeout_value, config_.acquire_timeout_, stop_token_value);
     const exclusive_lease lease(*this, slot);
-    slot_pool_type::cancellation_guard cancellation(slots_, slot, stop_token_value);
+    slot_pool::cancellation_guard cancellation(slots_, slot, stop_token_value);
     auto& connection = *connections_[slot];
     std::exception_ptr sink_failure;
     try {
@@ -377,11 +354,7 @@ void redis_pool::sync_shared_slot_load(std::size_t slot) noexcept {
         return;
     }
     const auto& group = *shared_groups_[slot];
-    shared_load_buckets_.update(slot, group.joinable(), group.pending_);
-}
-
-std::optional<std::size_t> redis_pool::roomiest_shared_slot() const noexcept {
-    return shared_load_buckets_.roomiest_slot();
+    admission_.load_.update(slot, group.joinable(), group.pending_);
 }
 
 void redis_pool::join_shared_slot(shared_member& member, std::size_t slot, shared_join_role role) {
@@ -425,7 +398,7 @@ void redis_pool::join_shared_slot(shared_member& member, std::size_t slot, share
             group.active_ = false;
             group.connecting_ = false;
             group.write_scheduled_ = false;
-            shared_load_buckets_.remove(slot);
+            admission_.load_.remove(slot);
             http_clear_string_retaining_small(group.staging_buffer_, 0);
             member.phase_ = shared_phase::admitting;
             slots_.release(slot);
@@ -465,105 +438,6 @@ void redis_pool::join_shared_slot(shared_member& member, std::size_t slot, share
     schedule_flush();
 }
 
-bool redis_pool::admit_shared_member(shared_member& member) {
-    if (!admission_gate_.may_share(member.arrival_)) {
-        return false;
-    }
-    if (const auto free_slot = slots_.try_acquire()) {
-        join_shared_slot(member, *free_slot, shared_join_role::new_slot);
-        return true;
-    }
-    if (const auto shared_slot = roomiest_shared_slot()) {
-        join_shared_slot(member, *shared_slot, shared_join_role::existing_group);
-        return true;
-    }
-    return false;
-}
-
-void redis_pool::park_shared_member(shared_member& member, const operation_deadline& admission_deadline) {
-    member.admission_deadline_ = admission_deadline;
-    if (const auto deadline_point = admission_deadline.deadline()) {
-        if (*deadline_point <= std::chrono::steady_clock::now()) {
-            slot_policy::throw_acquire_failure(*this, wait_status::timed_out);
-        }
-        (void)schedule_io_timer(member.timer_, slots_.worker(), *deadline_point, [this, &member](worker_timer_status status) noexcept {
-            if (status == worker_timer_status::expired && member.phase_ == shared_phase::parked) {
-                unpark_shared_member(member);
-                member.phase_ = shared_phase::settled;
-                settle_shared_member(member, shared_event::acquire_timed_out);
-            }
-        });
-    }
-    parked_.push_back(member);
-    member.phase_ = shared_phase::parked;
-}
-
-void redis_pool::unpark_shared_member(shared_member& member) noexcept {
-    member.timer_.cancel();
-    parked_.erase(member);
-}
-
-bool redis_pool::try_join_parked_member(shared_member& member, std::size_t slot, shared_join_role role) noexcept {
-    unpark_shared_member(member);
-    try {
-        join_shared_slot(member, slot, role);
-        return true;
-    } catch (...) {
-        member.failure_ = std::current_exception();
-        member.phase_ = shared_phase::settled;
-        settle_shared_member(member, shared_event::failed);
-        return false;
-    }
-}
-
-redis_pool::shared_member* redis_pool::next_waiter() noexcept {
-    while (auto* front = parked_.front()) {
-        auto& head = *front;
-        const bool stopped = head.stopped();
-        if (!stopped && !head.admission_deadline_.expired()) {
-            return &head;
-        }
-        unpark_shared_member(head);
-        head.phase_ = shared_phase::settled;
-        settle_shared_member(head, stopped ? shared_event::cancelled : shared_event::acquire_timed_out);
-    }
-    return nullptr;
-}
-
-void redis_pool::dispatch_shareable() noexcept {
-    while (!slots_.closing()) {
-        auto* waiting = next_waiter();
-        if (waiting == nullptr || !admission_gate_.may_share(waiting->arrival_)) {
-            return;
-        }
-        if (const auto free_slot = slots_.try_acquire()) {
-            (void)try_join_parked_member(*waiting, *free_slot, shared_join_role::new_slot);
-        } else if (const auto shared_slot = roomiest_shared_slot()) {
-            (void)try_join_parked_member(*waiting, *shared_slot, shared_join_role::existing_group);
-        } else {
-            return;
-        }
-    }
-}
-
-void redis_pool::release_slot(std::size_t slot) noexcept {
-    auto* waiting = allow_sharing_ && !slots_.closing() ? next_waiter() : nullptr;
-    if (waiting != nullptr && admission_gate_.may_share(waiting->arrival_)) {
-        if (!try_join_parked_member(*waiting, slot, shared_join_role::new_slot)) {
-            dispatch_shareable();
-        }
-        return;
-    }
-    slots_.release(slot);
-}
-
-void redis_pool::settle_shared_member(shared_member& member, shared_event event) noexcept {
-    member.event_ = event;
-    if (auto continuation = std::exchange(member.continuation_, {})) {
-        slots_.worker().defer_resume(continuation);
-    }
-}
-
 void redis_pool::abandon_shared_member(shared_member& member, client_abort_reason abort_if_empty) noexcept {
     member.timer_.cancel();
     if (member.phase_ != shared_phase::in_flight) {
@@ -585,34 +459,8 @@ void redis_pool::abandon_shared_member(shared_member& member, client_abort_reaso
     member.phase_ = shared_phase::settled;
 }
 
-void redis_pool::retire_shared_member(shared_member& member) noexcept {
-    if (member.phase_ == shared_phase::parked) {
-        unpark_shared_member(member);
-        member.phase_ = shared_phase::settled;
-    } else if (member.phase_ == shared_phase::in_flight) {
-        abandon_shared_member(member, client_abort_reason::cancelled);
-    }
-}
-
-void redis_pool::cancel_operation_by_id(std::uint64_t cancellation_id) noexcept {
-    auto* const member = shared_cancellations_.erase(cancellation_id);
-    if (member == nullptr) {
-        return;
-    }
-    member->cancellation_ticket_ = 0;
-    member->cancel_requested_ = true;
-    if (member->phase_ == shared_phase::parked) {
-        unpark_shared_member(*member);
-        member->phase_ = shared_phase::settled;
-        settle_shared_member(*member, shared_event::cancelled);
-    } else if (member->phase_ == shared_phase::in_flight && member->event_ == shared_event::none) {
-        abandon_shared_member(*member, client_abort_reason::cancelled);
-        settle_shared_member(*member, shared_event::cancelled);
-    }
-}
-
 void redis_pool::fail_shared_group(std::size_t slot, const std::exception_ptr& failure) noexcept {
-    shared_load_buckets_.remove(slot);
+    admission_.load_.remove(slot);
     auto& group = *shared_groups_[slot];
     if (!group.closing_) {
         group.closing_ = true;
@@ -625,7 +473,7 @@ void redis_pool::fail_shared_group(std::size_t slot, const std::exception_ptr& f
             member->timer_.cancel();
             member->phase_ = shared_phase::settled;
             member->failure_ = group.failure_;
-            settle_shared_member(*member, shared_event::failed);
+            member->settle(shared_event::failed);
         }
     }
     group.live_members_ = 0;
@@ -687,7 +535,7 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
                 if (auto* const head_member = group.records_[group.head_]) {
                     head_member->arm_command_timer();
                 }
-                dispatch_shareable();
+                admission_.dispatch();
             }
         } else if (group.write_scheduled_) {
             co_await yield_worker_turn{slots_.worker()};
@@ -701,7 +549,7 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
 
         while (!group.closing_ && !slots_.closing()) {
             if (group.pending_ == 0) {
-                dispatch_shareable();
+                admission_.dispatch();
                 if (group.pending_ == 0) {
                     break;
                 }
@@ -745,16 +593,16 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
                 member->phase_ = shared_phase::settled;
                 if (sink_failure != nullptr) {
                     member->failure_ = std::move(sink_failure);
-                    settle_shared_member(*member, shared_event::failed);
+                    member->settle(shared_event::failed);
                 } else {
                     if (reply) {
                         std::get<std::reference_wrapper<redis_value>>(member->target_).get() = std::move(*reply);
                     }
-                    settle_shared_member(*member, shared_event::completed);
+                    member->settle(shared_event::completed);
                 }
             }
             sync_shared_slot_load(slot);
-            dispatch_shareable();
+            admission_.dispatch();
         }
     } catch (...) {
         if (!group.closing_ && !slots_.closing()) {
@@ -763,7 +611,7 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
     }
 
     group.active_ = false;
-    shared_load_buckets_.remove(slot);
+    admission_.load_.remove(slot);
     while (group.writing_ || group.write_scheduled_) {
         co_await group.writer_idle_.wait();
     }
@@ -782,33 +630,24 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
     group.closing_ = false;
     group.active_ = false;
     http_clear_string_retaining_small(group.staging_buffer_, redis_retained_write_buffer_bytes);
-    release_slot(slot);
+    slots_.release(slot);
 }
 
 task<void> redis_pool::execute_shared_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, stop_token stop_token_value) {
-    if (slots_.closing()) {
-        throw redis_error(backend_error_code::closing, "redis pool is closing");
-    }
-    if (stop_token_value.stop_requested()) {
-        throw redis_error(backend_error_code::cancelled, "redis operation cancelled");
-    }
-    const auto admission_deadline = operation_timeout_value.constrained_by(config_.acquire_timeout_);
-    if (admission_deadline.expired()) {
-        slot_policy::throw_acquire_failure(*this, wait_status::timed_out);
-    }
-
     shared_member member(*this, std::move(wire), target, operation_timeout_value, stop_token_value);
-    // Registration can deliver a racing stop inline, before the member has
-    // either a queue position or a flight for the callback to retire.
-    if (member.stopped()) {
-        throw redis_error(backend_error_code::cancelled, "redis operation cancelled");
+    member.admit(operation_timeout_value.constrained_by(config_.acquire_timeout_));
+    auto outcome = co_await shared_member::wait{member};
+    if (outcome == shared_event::leased) {
+        // A lease is committed before resumption. A stop in that gap must
+        // return it without sending the command or starting a reader.
+        if (slots_.closing() || member.stopped()) {
+            slots_.release(member.slot_);
+            slot_policy::throw_acquire_failure(*this, slots_.closing() ? wait_status::closed : wait_status::cancelled);
+        }
+        join_shared_slot(member, member.slot_, shared_join_role::new_slot);
+        admission_.dispatch();
+        outcome = co_await shared_member::wait{member};
     }
-    member.arrival_ = admission_gate_.next_arrival();
-    if (!parked_.empty() || !admit_shared_member(member)) {
-        park_shared_member(member, admission_deadline);
-    }
-
-    const auto outcome = co_await shared_member::wait{member};
     switch (outcome) {
         case shared_event::completed:
             co_return;
@@ -822,6 +661,7 @@ task<void> redis_pool::execute_shared_wire(redis_request_wire wire, redis_reply_
             throw redis_error(backend_error_code::cancelled, "redis operation cancelled");
         case shared_event::closing:
             throw redis_error(backend_error_code::closing, "redis pool is closing");
+        case shared_event::leased:
         case shared_event::none:
             std::terminate();
     }
@@ -858,11 +698,9 @@ task<std::vector<redis_value>> redis_pool::execute_pipeline(redis_batch_wire com
     }
 
     const operation_deadline operation_timeout_value(options.timeout_);
-    const auto slot = allow_sharing_
-        ? co_await admission_gate_.acquire(slots_, operation_timeout_value, config_.acquire_timeout_, options.stop_token_)
-        : co_await slots_.acquire(operation_timeout_value, config_.acquire_timeout_, options.stop_token_);
+    const auto slot = co_await admission_.acquire(operation_timeout_value, config_.acquire_timeout_, options.stop_token_);
     const exclusive_lease lease(*this, slot);
-    slot_pool_type::cancellation_guard cancellation(slots_, slot, options.stop_token_);
+    slot_pool::cancellation_guard cancellation(slots_, slot, options.stop_token_);
     auto& connection = *connections_[slot];
     transaction_reply reply{};
     try {

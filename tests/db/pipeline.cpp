@@ -450,6 +450,38 @@ TEST(Ruvia, db_postgresql_pipeline_concurrency_failures_depth_and_stale_retries)
     }
 }
 
+TEST(Ruvia, db_pool_release_skips_expired_transaction_without_bypassing_shared_query) {
+    auto config = test::live_db_config("RUVIA_PG_TRANSACTION_PORT", db_driver::postgresql);
+    if (!config) {
+        GTEST_SKIP() << "Set RUVIA_PG_TRANSACTION_PORT to an isolated PostgreSQL instance";
+    }
+    test::run_db_client(*config, {}, [](db_client& client) -> task<void> {
+        const auto ex = client.executor().with_options({.timeout_ = 5s});
+        std::optional<db_stream_result> held(co_await ex.query_stream("SELECT generate_series(1, 2) AS v"));
+        // Register the release first at the same absolute deadline. The
+        // transaction is expired, but its timer hasn't dispatched yet.
+        const auto deadline = std::chrono::steady_clock::now() + 50ms;
+        worker_timer_registration release;
+        EXPECT_TRUE(release.schedule(client.worker(), deadline, [&held](worker_timer_status status) noexcept {
+            EXPECT_EQ(status, worker_timer_status::expired);
+            held.reset();
+        }));
+
+        pipeline_test::outcome expired, shared;
+        task_group queued(client.worker());
+        queued.spawn(pipeline_test::begin_and_commit(ex.with_options({.timeout_ = operation_timeout(deadline)}), expired));
+        queued.spawn(pipeline_test::query(ex, "SELECT set_config('ruvia.turn', 'shared', false) AS v", shared));
+        queued.spawn(ex.in_transaction([](db_transaction& tx) -> task<void> {
+            const auto rows = co_await tx.query("SELECT current_setting('ruvia.turn', true) AS v");
+            EXPECT_EQ(rows.front().at("v").as<std::string_view>(), "shared");
+            co_await tx.commit();
+        }));
+        co_await queued.join();
+        EXPECT_EQ(expired.error_, backend_error_code::timeout);
+        EXPECT_EQ(shared.value_, "shared");
+    });
+}
+
 TEST(Ruvia, db_postgresql_pipeline_abandonment_and_transaction_scheduling) {
     // 1. Single abandoned statement (head or follower, cancel or timeout) leaves peers intact; all abandoned closes conn; new statement not queued behind abandoned head.
     for (const std::size_t idx : {std::size_t{0}, std::size_t{1}}) {

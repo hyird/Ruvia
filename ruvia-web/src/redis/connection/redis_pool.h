@@ -16,25 +16,23 @@
 #include <asio/io_context.hpp>
 #include <asio/ssl/context.hpp>
 
+#include "data/db_shared_admission.h"
+#include "data/slot_pool.h"
 #include "redis/command/redis_codec.h"
 #include "redis/connection/redis_config_storage.h"
 #include "redis/connection/redis_connection.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/client_tcp_transport.h"
-#include "ruvia/detail/indexed_waiter_directory.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/redis_executor.h"
 #include "ruvia/server_observation.h"
-#include "data/slot_pool.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
 #include "ruvia/timeout_duration.h"
-#include "ruvia/worker_cancellation.h"
+#include "ruvia/wait_result.h"
 #include "ruvia/worker_ref.h"
-#include "ruvia/worker_timer.h"
-#include "data/db_shared_admission.h"
 
 namespace ruvia::detail {
 
@@ -77,17 +75,17 @@ public:
     task<std::vector<redis_value>> execute_pipeline(redis_batch_wire commands, operation_options options, request_io_metrics* io_metrics, redis_batch_mode mode);
     static void prepare_write_buffer(std::string& write_buffer, redis_owned_command& source);
 
-    void cancel_operation_by_id(std::uint64_t cancellation_id) noexcept;
-
 private:
+    friend class slot_pool;
+
     enum class shared_phase : std::uint8_t {
         admitting,
-        parked,
         in_flight,
         settled,
     };
     enum class shared_event : std::uint8_t {
         none,
+        leased,
         completed,
         failed,
         acquire_timed_out,
@@ -104,71 +102,35 @@ private:
         scheduled,
     };
 
-    // Every deadline belongs to a connection's transport; the slot pool only
-    // leases slots and routes cancellation.
     struct slot_policy final {
-        using owner_type = redis_pool;
-        enum class deadline_kind_type : std::uint8_t { none };
-
         [[noreturn]] static void throw_acquire_failure(const redis_pool& pool, wait_status status);
         [[noreturn]] static void throw_aborted(const redis_pool& pool, pool_slot_abort_reason reason);
-        static void expire_slot(redis_pool&, std::size_t, deadline_kind_type) noexcept {}
         static void cancel_slot(redis_pool& pool, std::size_t slot) noexcept;
     };
-    using slot_pool_type = slot_pool<slot_policy>;
     using connection_owner_type = std::unique_ptr<redis_connection>;
-    using shared_cancellation_target_type = worker_cancellation_target<redis_pool>;
 
     struct shared_slot_group;
     class exclusive_lease;
+    struct shared_member;
+    using admission_type = pipeline_admission<shared_member, shared_event, pipeline_depth>;
 
-    struct shared_member final {
-        struct wait final {
-            shared_member& member_;
-
-            [[nodiscard]] bool await_ready() const noexcept {
-                return member_.event_ != shared_event::none;
-            }
-            void operator&() const = delete;
-            void await_suspend(std::coroutine_handle<> continuation) noexcept {
-                member_.continuation_ = continuation;
-            }
-            [[nodiscard]] shared_event await_resume() noexcept {
-                return std::exchange(member_.event_, shared_event::none);
-            }
-        };
-
+    struct shared_member final : admission_type::request {
         shared_member(redis_pool& pool, redis_request_wire wire, redis_reply_target target, const operation_deadline& operation_timeout_value, const stop_token& stop_token_value);
         ~shared_member();
 
         shared_member(const shared_member&) = delete;
         shared_member& operator=(const shared_member&) = delete;
 
-        [[nodiscard]] bool stopped() const noexcept {
-            return cancel_requested_ || stop_token_.stop_requested();
-        }
+        void join() noexcept;
+        void cancel_active() noexcept;
         void arm_command_timer();
 
         redis_pool& pool_;
         redis_request_wire wire_;
         operation_deadline operation_timeout_;
-        operation_deadline admission_deadline_;
-        const stop_token& stop_token_;
         redis_reply_target target_;
-        std::exception_ptr failure_{};
-        std::coroutine_handle<> continuation_{};
-        std::uint64_t arrival_{0};
-        std::size_t slot_{0};
         std::size_t record_index_{0};
         shared_phase phase_{shared_phase::admitting};
-        shared_event event_{shared_event::none};
-        bool cancel_requested_{false};
-        shared_member* previous_parked_{nullptr};
-        shared_member* next_parked_{nullptr};
-        worker_timer_registration timer_;
-        std::uint64_t cancellation_id_{0};
-        std::uint64_t cancellation_ticket_{0};
-        worker_cancellation_registration<shared_cancellation_target_type> cancellation_;
     };
 
     // Borrows inline bytes from the caller's frame, or transfers heap storage.
@@ -187,19 +149,9 @@ private:
     task<void> execute_exclusive_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, std::optional<timeout_duration> reply_timeout, stop_token stop_token_value);
     task<void> execute_shared_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, stop_token stop_token_value);
 
-    [[nodiscard]] std::optional<std::size_t> roomiest_shared_slot() const noexcept;
-    [[nodiscard]] bool admit_shared_member(shared_member& member);
     void join_shared_slot(shared_member& member, std::size_t slot, shared_join_role role);
-    void park_shared_member(shared_member& member, const operation_deadline& admission_deadline);
-    void unpark_shared_member(shared_member& member) noexcept;
-    bool try_join_parked_member(shared_member& member, std::size_t slot, shared_join_role role) noexcept;
-    [[nodiscard]] shared_member* next_waiter() noexcept;
     void sync_shared_slot_load(std::size_t slot) noexcept;
-    void dispatch_shareable() noexcept;
-    void release_slot(std::size_t slot) noexcept;
-    void settle_shared_member(shared_member& member, shared_event event) noexcept;
     void abandon_shared_member(shared_member& member, client_abort_reason abort_if_empty) noexcept;
-    void retire_shared_member(shared_member& member) noexcept;
     void fail_shared_group(std::size_t slot, const std::exception_ptr& failure) noexcept;
     task<void> flush_shared_writes(std::size_t slot, shared_write_start start);
     task<void> run_shared_slot(std::size_t slot);
@@ -209,15 +161,11 @@ private:
     bool allow_sharing_{false};
     bool joined_{false};
     client_wire_counters wire_counters_;
-    slot_pool_type slots_;
+    slot_pool slots_;
     // Declared after the slot pool, whose worker every transport borrows.
     std::vector<connection_owner_type> connections_;
     std::vector<std::unique_ptr<shared_slot_group>> shared_groups_;
-    pipeline_load_buckets<pipeline_depth> shared_load_buckets_;
-    indexed_waiter_directory<shared_member*> shared_cancellations_;
-    exclusive_admission_gate admission_gate_;
-    intrusive_admission_fifo<shared_member, &shared_member::previous_parked_, &shared_member::next_parked_> parked_;
-    std::shared_ptr<shared_cancellation_target_type> shared_cancellation_target_;
+    admission_type admission_;
     task_group io_tasks_;
 };
 

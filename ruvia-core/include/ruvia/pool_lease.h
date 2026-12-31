@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <type_traits>
+#include <utility>
 
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
@@ -26,6 +27,53 @@ class intrusive_waiter_fifo;
 
 namespace detail {
 struct pool_lease_access;
+
+// One FIFO position, whether the caller is awaiting acquire() or can also
+// obtain capacity elsewhere. Unlink before committing an outcome: completion
+// may release another lease or close the scheduler.
+class pool_lease_waiter {
+    friend class ::ruvia::intrusive_waiter_fifo<pool_lease_waiter>;
+    friend struct pool_lease_access;
+
+public:
+    pool_lease_waiter(const pool_lease_waiter&) = delete;
+    pool_lease_waiter& operator=(const pool_lease_waiter&) = delete;
+
+    [[nodiscard]] std::optional<wait_status> ended() const noexcept {
+        return ops_->ended_(*this);
+    }
+    void resolve(wait_result<std::size_t> result) noexcept {
+        ops_->resolve_(*this, std::move(result));
+    }
+
+protected:
+    template <typename waiter_type>
+    explicit pool_lease_waiter(std::in_place_type_t<waiter_type>) noexcept :
+        ops_(&operations<waiter_type>) {}
+    ~pool_lease_waiter() = default;
+
+    bool queued_{false};
+
+private:
+    struct operations_type final {
+        std::optional<wait_status> (*ended_)(const pool_lease_waiter&) noexcept;
+        void (*resolve_)(pool_lease_waiter&, wait_result<std::size_t>) noexcept;
+    };
+
+    template <typename waiter_type>
+    static constexpr operations_type operations{
+        [](const pool_lease_waiter& node) noexcept {
+        return static_cast<const waiter_type&>(node).wait_ended();
+    },
+        [](pool_lease_waiter& node, wait_result<std::size_t> result) noexcept {
+        static_cast<waiter_type&>(node).resolve(std::move(result));
+    }
+    };
+
+    const operations_type* ops_;
+    pool_lease_waiter* previous_{nullptr};
+    pool_lease_waiter* next_{nullptr};
+};
 }  // namespace detail
 
 // Single-worker owner of pool slot leases and their asynchronous wait queue.
@@ -72,6 +120,7 @@ private:
         return slot == 0 ? first_link_ : remaining_links_[slot - 1];
     }
     [[nodiscard]] std::optional<std::size_t> take_free_slot() noexcept;
+    [[nodiscard]] bool prepare_waiters();
 
     worker_ref worker_;
     // The one-slot connection lanes need neither an array nor a queue until contended.
@@ -87,7 +136,7 @@ private:
 
 // One acquire: single-use, movable only before it is awaited. The scheduler
 // must outlive it; destroying a scheduler with live acquires terminates.
-class pool_lease_acquire_operation final : private worker_completion_node {
+class pool_lease_acquire_operation final : private worker_completion_node, private detail::pool_lease_waiter {
 public:
     pool_lease_acquire_operation(pool_lease_acquire_operation&& other) noexcept;
     pool_lease_acquire_operation(const pool_lease_acquire_operation&) = delete;
@@ -120,7 +169,7 @@ public:
 
 private:
     friend class pool_lease_scheduler;
-    friend class intrusive_waiter_fifo<pool_lease_acquire_operation>;
+    friend class detail::pool_lease_waiter;
 
     static void run_completion(worker_completion_node* node);
 
@@ -128,18 +177,18 @@ private:
     [[nodiscard]] bool try_complete() noexcept;
     void cancel_registrations() noexcept;
     void notify_leave() noexcept;
+    [[nodiscard]] std::optional<wait_status> wait_ended() const noexcept {
+        return bounds_.ended();
+    }
     void resolve(wait_result<std::size_t> result_value) noexcept;
     void on_end(wait_status status) noexcept;
 
     pool_lease_scheduler* owner_;
-    pool_lease_acquire_operation* previous_{nullptr};
-    pool_lease_acquire_operation* next_{nullptr};
     void (*on_leave_)(void*) noexcept {nullptr};
     void* on_leave_context_{nullptr};
     wait_bounds bounds_;
     suspend_race_state<wait_result<std::size_t>> completion_;
     std::uint64_t waiter_id_{0};
-    bool queued_{false};
     bool awaited_{false};
     // Last so callback unregistration completes before anything it touches
     // begins destruction.
@@ -149,11 +198,33 @@ private:
 namespace detail {
 
 struct pool_lease_access final {
+    // External waiters retain their own cancellation and deadline registrations.
+    // prepare() may allocate and reenter; retry admission before linking.
+    [[nodiscard]] static bool prepare(pool_lease_scheduler& scheduler);
+    [[nodiscard]] static bool enqueue(pool_lease_scheduler& scheduler, pool_lease_waiter& waiter) noexcept;
+    [[nodiscard]] static bool remove(pool_lease_scheduler& scheduler, pool_lease_waiter& waiter) noexcept;
+    [[nodiscard]] static bool waiting(const pool_lease_scheduler& scheduler) noexcept;
+
+    // Only the live head may leave for an alternative resource. An ordinary
+    // acquire in front is a barrier, never a reason to scan past it.
+    template <typename waiter_type>
+    [[nodiscard]] static waiter_type* take_front(pool_lease_scheduler& scheduler) noexcept {
+        auto* head = next(scheduler);
+        if (head == nullptr || head->ops_ != &pool_lease_waiter::operations<waiter_type>) {
+            return nullptr;
+        }
+        (void)remove(scheduler, *head);
+        return static_cast<waiter_type*>(head);
+    }
+
     static void require_leased(pool_lease_scheduler& scheduler, std::size_t slot) noexcept {
         if (slot >= scheduler.slot_count_ || scheduler.slot_link(slot) != pool_lease_scheduler::slot_leased) {
             std::terminate();
         }
     }
+
+private:
+    [[nodiscard]] static pool_lease_waiter* next(pool_lease_scheduler& scheduler) noexcept;
 };
 
 }  // namespace detail

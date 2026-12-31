@@ -36,21 +36,25 @@ struct pool_lease_scheduler::waiter_state_type final : std::enable_shared_from_t
     // First member: unlinks from the worker registry after every other member is gone.
     worker_shutdown_registration shutdown_registration_;
     worker_ref worker_;
-    intrusive_waiter_fifo<pool_lease_acquire_operation> waiters_;
+    intrusive_waiter_fifo<detail::pool_lease_waiter> waiters_;
     detail::indexed_waiter_directory<pool_lease_acquire_operation*> cancel_directory_;
     bool finished_{false};
 
-    [[nodiscard]] bool hand_off(std::size_t index) noexcept {
-        while (auto* waiter = waiters_.front()) {
-            // A release can run after the deadline or cancellation but before its callback.
-            if (const auto ended = waiter->bounds_.ended()) {
-                waiter->resolve(acquire_result_type::from_status(*ended));
-                continue;
+    [[nodiscard]] detail::pool_lease_waiter* next() noexcept {
+        while (!finished_) {
+            auto* waiter = waiters_.front();
+            if (waiter == nullptr) {
+                break;
             }
-            waiter->resolve(acquire_result_type::from_value(index));
-            return true;
+            // Capacity can return before a timer or remote stop is dispatched.
+            const auto ended = waiter->ended();
+            if (!ended) {
+                return waiter;
+            }
+            (void)waiters_.remove(*waiter);
+            waiter->resolve(acquire_result_type::from_status(*ended));
         }
-        return false;
+        return nullptr;
     }
 
     void complete_all(wait_status status) noexcept {
@@ -60,6 +64,7 @@ struct pool_lease_scheduler::waiter_state_type final : std::enable_shared_from_t
             return;
         }
         while (auto* waiter = waiters_.front()) {
+            (void)waiters_.remove(*waiter);
             waiter->resolve(acquire_result_type::from_status(status));
         }
     }
@@ -97,7 +102,7 @@ pool_lease_scheduler::pool_lease_scheduler(std::size_t pool_size, worker_ref wor
 }
 
 pool_lease_scheduler::~pool_lease_scheduler() {
-    if (reserved_acquires_.load(std::memory_order_acquire) != 0 || leased_count_ != 0) {
+    if (reserved_acquires_.load(std::memory_order_acquire) != 0 || leased_count_ != 0 || detail::pool_lease_access::waiting(*this)) {
         std::terminate();
     }
 }
@@ -121,11 +126,13 @@ std::optional<std::size_t> pool_lease_scheduler::try_acquire() noexcept {
 }
 
 void pool_lease_scheduler::release(std::size_t slot) noexcept {
-    if (slot >= slot_count_ || slot_link(slot) != slot_leased) {
-        std::terminate();
-    }
-    if (waiter_state_ && !waiter_state_->finished_ && waiter_state_->hand_off(slot)) {
-        return;
+    detail::pool_lease_access::require_leased(*this, slot);
+    if (waiter_state_) {
+        if (auto* waiter = waiter_state_->next()) {
+            (void)waiter_state_->waiters_.remove(*waiter);
+            waiter->resolve(wait_result<std::size_t>::from_value(slot));
+            return;
+        }
     }
     slot_link(slot) = free_head_;
     free_head_ = slot;
@@ -154,6 +161,7 @@ void pool_lease_acquire_operation::run_completion(worker_completion_node* node) 
 
 pool_lease_acquire_operation::pool_lease_acquire_operation(pool_lease_scheduler& owner_value, operation_options options) noexcept :
     worker_completion_node{nullptr, &run_completion},
+    pool_lease_waiter(std::in_place_type<pool_lease_acquire_operation>),
     owner_(&owner_value),
     bounds_(std::move(options)) {
     owner_->reserved_acquires_.fetch_add(1, std::memory_order_relaxed);
@@ -161,6 +169,7 @@ pool_lease_acquire_operation::pool_lease_acquire_operation(pool_lease_scheduler&
 
 pool_lease_acquire_operation::pool_lease_acquire_operation(pool_lease_acquire_operation&& other) noexcept :
     worker_completion_node{nullptr, &run_completion},
+    pool_lease_waiter(std::in_place_type<pool_lease_acquire_operation>),
     owner_(other.awaited_ ? nullptr : std::exchange(other.owner_, nullptr)),
     on_leave_(std::exchange(other.on_leave_, nullptr)),
     on_leave_context_(std::exchange(other.on_leave_context_, nullptr)),
@@ -192,7 +201,9 @@ pool_lease_acquire_operation::~pool_lease_acquire_operation() {
 }
 
 void pool_lease_acquire_operation::cancel_registrations() noexcept {
-    (void)owner_->waiter_state_->waiters_.remove(*this);
+    if (queued_) {
+        (void)owner_->waiter_state_->waiters_.remove(*this);
+    }
     bounds_.cancel_deadline();
     if (waiter_id_ != 0) {
         stop_registration_.reset();
@@ -252,20 +263,46 @@ bool pool_lease_acquire_operation::await_ready() {
     if (try_complete()) {
         return true;
     }
-    auto& state = owner_->waiter_state_;
-    if (state) {
+    return !owner_->prepare_waiters() && try_complete();
+}
+
+bool pool_lease_scheduler::prepare_waiters() {
+    if (!waiter_state_) {
+        auto pending = std::make_shared<waiter_state_type>(worker_);
+        // Allocation can reenter the scheduler and publish a queue of its own.
+        if (!waiter_state_) {
+            if (!worker_.register_shutdown(pending, &waiter_state_type::shutdown_registration_)) {
+                return false;
+            }
+            waiter_state_ = std::move(pending);
+        }
+    }
+    return !waiter_state_->finished_;
+}
+
+bool detail::pool_lease_access::prepare(pool_lease_scheduler& scheduler) {
+    return scheduler.worker_.accepting() && !worker_dispatcher::of(scheduler.worker_)->timers().stopping() && scheduler.prepare_waiters();
+}
+
+bool detail::pool_lease_access::enqueue(pool_lease_scheduler& scheduler, pool_lease_waiter& waiter) noexcept {
+    // The worker can stop during timer setup, after prepare() succeeded.
+    if (scheduler.waiter_state_->finished_ || !scheduler.worker_.accepting()) {
         return false;
     }
-    using state_type = pool_lease_scheduler::waiter_state_type;
-    auto pending = std::make_shared<state_type>(owner_->worker_);
-    // Allocation can reenter the scheduler and publish a queue of its own.
-    if (!state) {
-        if (!owner_->worker_.register_shutdown(pending, &state_type::shutdown_registration_)) {
-            return try_complete();
-        }
-        state = std::move(pending);
-    }
-    return false;
+    scheduler.waiter_state_->waiters_.push_back(waiter);
+    return true;
+}
+
+bool detail::pool_lease_access::remove(pool_lease_scheduler& scheduler, pool_lease_waiter& waiter) noexcept {
+    return waiter.queued_ && !scheduler.waiter_state_->finished_ && scheduler.waiter_state_->waiters_.remove(waiter);
+}
+
+bool detail::pool_lease_access::waiting(const pool_lease_scheduler& scheduler) noexcept {
+    return scheduler.waiter_state_ && scheduler.waiter_state_->waiters_.front() != nullptr;
+}
+
+detail::pool_lease_waiter* detail::pool_lease_access::next(pool_lease_scheduler& scheduler) noexcept {
+    return scheduler.waiter_state_ ? scheduler.waiter_state_->next() : nullptr;
 }
 
 bool pool_lease_acquire_operation::await_suspend(std::coroutine_handle<> continuation) {
@@ -280,6 +317,9 @@ bool pool_lease_acquire_operation::await_suspend(std::coroutine_handle<> continu
     bool armed = false;
     try {
         armed = bounds_.arm_deadline<pool_lease_acquire_operation, &pool_lease_acquire_operation::on_end>(*this);
+        if (queued_ && armed && bounds_.token().stoppable()) {
+            waiter_id_ = waiter_state.cancel_directory_.insert(this);
+        }
     } catch (...) {
         if (!queued_) {
             return false;  // A reentrant handoff already committed the result.
@@ -288,18 +328,14 @@ bool pool_lease_acquire_operation::await_suspend(std::coroutine_handle<> continu
         throw;
     }
     if (!queued_) {
-        bounds_.cancel_deadline();
+        // Either allocation can reenter. Retire any registration published
+        // after the handoff, before its address can outlive the operation.
+        cancel_registrations();
         return false;
     }
     if (!armed) {
         resolve(wait_result<std::size_t>::from_status(wait_status::worker_stopping));
-    } else if (bounds_.token().stoppable()) {
-        try {
-            waiter_id_ = waiter_state.cancel_directory_.insert(this);
-        } catch (...) {
-            cancel_registrations();
-            throw;
-        }
+    } else if (waiter_id_ != 0) {
         // Unregistration joins this callback. Only the shared queue and id
         // may escape it; on the worker the linked waiter is already known.
         auto cancel = [this]() noexcept {

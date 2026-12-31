@@ -169,7 +169,6 @@ enum class db_idle_socket_status : std::uint8_t {
 [[nodiscard]] db_idle_socket_status peek_db_idle_socket(db_slot_socket::native_socket_type driver_socket) noexcept;
 
 enum class db_deadline_kind : std::uint8_t {
-    resolve,
     socket,
     // A driver-requested timed pause without a socket wait (MariaDB connect).
     sleep,

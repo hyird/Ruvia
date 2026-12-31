@@ -15,7 +15,7 @@ namespace ruvia::detail {
 
 class redis_watched_session final {
 public:
-    redis_watched_session(std::size_t slot, redis_connection& connection, const operation_deadline& deadline, redis_pool::slot_pool_type& slots) :
+    redis_watched_session(std::size_t slot, redis_connection& connection, const operation_deadline& deadline, slot_pool& slots) :
         slot_(slot),
         connection_(connection),
         deadline_(deadline),
@@ -80,7 +80,7 @@ private:
     std::size_t slot_;
     redis_connection& connection_;
     operation_deadline deadline_;
-    redis_pool::slot_pool_type& slots_;
+    slot_pool& slots_;
     bool command_active_{false};
     capability_scope scope_;
 };
@@ -147,9 +147,7 @@ task<bool> redis_pool::execute_watched_transaction(
     request_io_metrics* io_metrics) {
     scoped_request_io_timer timer(io_metrics, "redis");
     const operation_deadline operation_timeout_value(options.timeout_);
-    const auto slot = allow_sharing_
-        ? co_await admission_gate_.acquire(slots_, operation_timeout_value, config_.acquire_timeout_, options.stop_token_)
-        : co_await slots_.acquire(operation_timeout_value, config_.acquire_timeout_, options.stop_token_);
+    const auto slot = co_await admission_.acquire(operation_timeout_value, config_.acquire_timeout_, options.stop_token_);
     struct watched_slot_guard final {
         redis_pool& pool_;
         std::size_t slot_;
@@ -158,10 +156,10 @@ task<bool> redis_pool::execute_watched_transaction(
             if (!clean_) {
                 pool_.connections_[slot_]->close();
             }
-            pool_.release_slot(slot_);
+            pool_.slots_.release(slot_);
         }
     } lease{*this, slot};
-    slot_pool_type::cancellation_guard cancellation(slots_, slot, options.stop_token_);
+    slot_pool::cancellation_guard cancellation(slots_, slot, options.stop_token_);
     auto& connection = *connections_[slot];
 
     std::exception_ptr failure;

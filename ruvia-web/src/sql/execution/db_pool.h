@@ -20,6 +20,7 @@
 
 #include <asio/io_context.hpp>
 
+#include "data/slot_pool.h"
 #include "mariadb/mariadb_driver.h"
 #include "postgresql/postgresql_driver.h"
 #include "ruvia/client_tls.h"
@@ -29,7 +30,6 @@
 #include "ruvia/dns_resolver.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
-#include "data/slot_pool.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
@@ -334,14 +334,10 @@ public:
     using slot_type = db_slot<driver_type>;
 
     struct slot_policy final {
-        using owner_type = db_pool;
-        using deadline_kind_type = db_deadline_kind;
         [[noreturn]] static void throw_acquire_failure(const db_pool& pool, wait_status status);
         [[noreturn]] static void throw_aborted(const db_pool& pool, pool_slot_abort_reason reason);
-        static void expire_slot(db_pool& pool, std::size_t slot, db_deadline_kind kind) noexcept;
         static void cancel_slot(db_pool& pool, std::size_t slot) noexcept;
     };
-    using leases_type = slot_pool<slot_policy>;
 
     db_pool(asio::io_context& io_context, const worker_ref& worker_value, db_config_storage config);
     db_pool(asio::io_context&, worker_ref&&, db_config_storage) = delete;
@@ -410,27 +406,10 @@ public:
     void reset_abort(std::size_t index) noexcept {
         leases_.reset_abort(index);
     }
-    // Leases a free slot without waiting; nullopt while every slot is leased
-    // or the pool is closing.
-    [[nodiscard]] std::optional<std::size_t> try_lease() noexcept {
-        return leases_.try_acquire();
-    }
     [[nodiscard]] typename driver_type::state_type& state() noexcept {
         return state_;
     }
-    // Arrival order shared by every caller that waits for a connection: a
-    // driver stamps its own waiters with it to keep their order against the
-    // callers waiting for a lease.
-    [[nodiscard]] std::uint64_t next_arrival() noexcept {
-        return admission_gate_.next_arrival();
-    }
-    // Whether a shared caller with this arrival stamp may proceed ahead of any
-    // queued uncancelled exclusive waiter.
-    [[nodiscard]] bool may_share(std::uint64_t arrival) const noexcept {
-        return admission_gate_.may_share(arrival);
-    }
-    // Gives a lease back after auditing session cleanliness, unless the driver
-    // state keeps it for a caller of its own.
+    // Audit session cleanliness before handing the lease to the next waiter.
     void release_slot(std::size_t index) noexcept;
     void retire_dead_idle_connection(std::size_t index) noexcept;
     task<void> connect_slot(std::size_t index, const operation_deadline& timeout);
@@ -471,6 +450,8 @@ public:
         const operation_deadline& operation_deadline_;
         db_slot_socket::readiness_awaiter socket_wait_;
         bool borrowed_{false};
+        bool expired_{false};
+        worker_timer_registration timer_;
     };
 
     [[nodiscard]] slot_wait wait_socket(std::size_t index, db_slot_socket::native_socket_type native, db_socket_readiness wanted, std::optional<std::chrono::steady_clock::time_point> wait_deadline, const operation_deadline& operation_deadline_value) & noexcept {
@@ -489,7 +470,7 @@ private:
     public:
         lease_acquire(db_pool& pool, const operation_deadline& timeout, const stop_token& stop) :
             pool_(pool),
-            acquire_(pool.admission_gate_, pool.leases_, timeout, pool.config_.acquire_timeout_, stop) {}
+            acquire_(pool.state_.acquire(timeout, stop)) {}
         lease_acquire(const lease_acquire&) = delete;
         lease_acquire& operator=(const lease_acquire&) = delete;
         void operator&() const = delete;
@@ -508,7 +489,7 @@ private:
 
     private:
         db_pool& pool_;
-        exclusive_admission_gate::acquire_awaiter<leases_type> acquire_;
+        slot_pool::acquire_awaiter acquire_;
     };
 
     class contiguous_slots final {
@@ -569,7 +550,7 @@ private:
         close_connection,
         drained_server_error,
     };
-    void fail_stream(std::size_t index, typename leases_type::cancellation_guard& cancellation, stream_retirement retirement = stream_retirement::close_connection) noexcept;
+    void fail_stream(std::size_t index, slot_pool::cancellation_guard& cancellation, stream_retirement retirement = stream_retirement::close_connection) noexcept;
     void require_slot_index(std::size_t index) const noexcept;
 
     asio::io_context& io_context_;
@@ -583,8 +564,7 @@ private:
     bool tls_prepared_{false};
     bool tls_preparing_{false};
     contiguous_slots slots_;
-    leases_type leases_;
-    exclusive_admission_gate admission_gate_;
+    slot_pool leases_;
     // Declared after the lease pool, whose leases it borrows.
     [[no_unique_address]] typename driver_type::state_type state_;
     task_group maintenance_scope_;

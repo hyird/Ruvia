@@ -5534,7 +5534,8 @@ int main() {
 
 #### 16.4.5 连接池共享自动流水线 vs 独占租约与异常淘汰
 
-- **共享自动流水线**：事务外的 `db_executor::query/execute` 与 `redis_executor` 非阻塞单命令走 Worker 本地有界共享自动流水线；一旦出现更早排队的独占等待者或流水线组处于 `stalled`，立即停止共享并入以防饥饿；非当前读者成员取消后由后继读者吸收孤儿响应，全组成员均取消或超时则直接断连。
+- **准入顺序**：同一 Worker 的同一连接池中，共享命令和独占租约按等待顺序获得连接。归还连接时跳过已取消或已到期的请求，不必等待取消或定时回调。已有流水线腾出容量时，只接纳排在首个有效独占请求之前的共享命令。
+- **共享自动流水线**：事务外的 `db_executor::query/execute` 与 `redis_executor` 非阻塞单命令走 Worker 本地有界共享自动流水线。流水线组处于 `stalled` 时不再接纳新成员；非当前读者成员取消后由后继读者吸收孤儿响应，全组成员均取消或超时则直接断连。
 - **独占槽位与专用连接**：`db_transaction`、`db_stream_result`、池化 `db_pipeline::flush()`、`redis_pipeline`、`redis_transaction`、`in_watched_transaction` 独占常规池槽位；Redis 阻塞命令走独立懒连接 `blocking_pool_size_per_worker_` 池（不受 `command_timeout_` 截断）；`redis_subscription` 使用池外专用连接。
 - **超时/取消/异常立即断连淘汰**：除服务端已完整排空响应、连接回到干净空闲态的应用层命令拒绝（SQL `backend_error_code::command_failed` / 调用方结果形状 `std::invalid_argument`，或 Redis 普通错误回复）外，**任何超时（含 `db_config::transaction_timeout_` 空闲超时）、取消、I/O 错误、协议错误或半途退出，均在归还池槽位前立即关闭并淘汰该物理连接**。未提交的 `db_transaction` 析构时仅在连接干净空闲时向池排入异步 `ROLLBACK` 回收，否则直接断连淘汰。
 
