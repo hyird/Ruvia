@@ -105,9 +105,8 @@ http3_session::http3_session(http3_endpoint& endpoint, connection_slot slot, con
     tls_(http3_quic_tls_session::server(quic_tls_context(endpoint))),
     datagram_bytes_{},
     client_certificate_(),
-    session_(services_.worker_, services_.routes_, services_.options_, scanner_entry_, endpoint.session_config().request_stream_),
-    write_signal_(services_.worker_),
-    buffered_response_writer_(*this, response_file_io{.worker_ = services_.worker_, .stop_ = services_.stop_token_, .timeout_ = services_.options_.server_.write_timeout_}) {
+    session_(services_.worker_, services_.stop_token_, services_.routes_, services_.options_, scanner_entry_, endpoint.session_config().request_stream_),
+    write_signal_(services_.worker_) {
     assign_peer_address(remote_address_, remote.address());
     bind_tls_local_address(tls_.native(), tls_local_address_);
     if (const auto callback = services_.options_.tls_client_hello_; callback || tls_certificate_selection_enabled(endpoint.session_config())) {
@@ -535,42 +534,6 @@ void http3_session::expire_stream_deadlines(std::int64_t now_ms) noexcept {
         reset_stream(stream_id, http3_error_code::request_cancelled);
     });
 }
-
-struct http3_session::dispatch_adapter final {
-    using body_reader_type = http3_request_body_reader;
-    using response_sink_type = http3_response_stream_sink;
-    using tunnel_transport_type = http3_tunnel_transport;
-    using error_type = http3_error_code;
-    static constexpr auto cancel_code = error_type::request_cancelled;
-
-    http3_session& engine_;
-    http3_stream& stream_;
-
-    [[nodiscard]] http3_connection& codec() const noexcept {
-        return engine_.codec();
-    }
-    [[nodiscard]] http3_buffered_response_writer& writer() const noexcept {
-        return engine_.writer();
-    }
-    void emplace_body_reader(std::optional<body_reader_binding<body_reader_type>>& storage, http_interim_response_output* continue_output) const {
-        storage.emplace(engine_.worker(), engine_, stream_, *stream_.signal(), continue_output);
-    }
-    void emplace_response_sink(std::optional<response_sink_type>& storage, http_known_method method, worker_codecs& codecs, http_response_coding_selection coding, const compression_config* compression) const {
-        storage.emplace(engine_, stream_, *stream_.signal(), method, codecs, coding, compression);
-    }
-    [[nodiscard]] tunnel_transport_type make_tunnel_transport() const {
-        return tunnel_transport_type(engine_, stream_, *stream_.signal());
-    }
-    void reset_stream(error_type code) const noexcept {
-        engine_.reset_stream(stream_.id(), code);
-    }
-    [[nodiscard]] bool stream_aborted() const noexcept {
-        return stream_.aborted();
-    }
-    void finish() const noexcept {
-        engine_.finish_stream_handler(stream_);
-    }
-};
 
 void http3_session::admit_stream(http3_stream& stream) noexcept {
     if (!session_.dispatch(dispatch_adapter{*this, stream}, *base_services_)) {

@@ -22,14 +22,12 @@
 #include <openssl/ssl.h>
 
 #include "context/context_access.h"
-#include "file/response_file.h"
 #include "routing/route_table.h"
 #include "ruvia/detail/indexed_stream_table.h"
 #include "ruvia/http3_quic_connection.h"
 #include "ruvia/http3_quic_tls.h"
 #include "ruvia/http_request_body_failure.h"
 #include "ruvia/inbound_buffer.h"
-#include "ruvia/outbound_bytes.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
@@ -46,8 +44,7 @@
 #include "transport/quic/http3_quic_driver.h"
 #include "transport/tls/tls_server.h"
 
-// One HTTP/3 connection on the worker that accepted it: its request streams,
-// buffered response writer and QUIC/HTTP/3 session driver.
+// One HTTP/3 connection and its request streams on the accepting worker.
 namespace ruvia::detail {
 
 // Before authentication the stream table owns bounded 0-RTT input without
@@ -133,58 +130,6 @@ private:
     bool response_write_pending_{false};
 };
 
-}  // namespace ruvia::detail
-
-namespace ruvia {
-class http_response;
-class http_buffered_response_write_plan;
-}  // namespace ruvia
-
-namespace ruvia::detail {
-
-class response_stream_state;
-enum class http3_data_write_status : std::uint8_t {
-    completed,
-    // The stream was reset (by either side) or stopped.
-    stream_aborted,
-    // The connection ended.
-    terminated,
-};
-
-// Submits all of `bytes` as DATA of a stream, at most the stream's output
-// budget at a time (http3_connection::submit_data): when the budget is
-// spent it waits for the peer's acknowledgements, timed by the session
-// against write_timeout_. A Content-Length overrun throws std::length_error.
-// A shared owner, when present, backs the entire view through this operation.
-[[nodiscard]] task<http3_data_write_status> write_http3_stream_data(http3_session& session, http_stream_id stream_id, multiplexed_stream_signal& signal, std::string_view bytes, const shared_bytes* shared = nullptr);
-
-// Writes a buffered or file response on one request stream: the head with its
-// write plan's Content-Length, then the content within the stream's output
-// budget. A file body is opened and validated before the head without being
-// read; each later chunk is read only once output budget is free, at most that
-// much, while holding one of multiplexed_file_read_slots through its submission. A
-// stream it cannot complete is reset through the session.
-class http3_buffered_response_writer final {
-public:
-    http3_buffered_response_writer(http3_session& session, response_file_io file_io);
-
-    http3_buffered_response_writer(const http3_buffered_response_writer&) = delete;
-    http3_buffered_response_writer& operator=(const http3_buffered_response_writer&) = delete;
-    http3_buffered_response_writer(http3_buffered_response_writer&&) = delete;
-    http3_buffered_response_writer& operator=(http3_buffered_response_writer&&) = delete;
-
-    [[nodiscard]] bool try_write_prepared_sync(http_stream_id stream_id, http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::string_view>& remaining_body, std::optional<http_status_code>& committed_status);
-    [[nodiscard]] task<multiplexed_buffered_response_write_result> finish_remaining_body(http_stream_id stream_id, std::string_view remaining_body, http_status_code committed_status);
-    [[nodiscard]] task<multiplexed_buffered_response_write_result> write(http_stream_id stream_id, http_response& response, http_buffered_response_write_plan write_plan, response_stream_state* state = nullptr);
-
-private:
-    [[nodiscard]] bool stream_ended(http_stream_id stream_id) noexcept;
-
-    http3_session& session_;
-    response_file_io file_io_;
-    multiplexed_file_read_limiter file_reads_;
-};
-
 struct http3_worker_services;
 
 // Per-stream DATA a connection holds between submission and the peer's
@@ -230,13 +175,9 @@ public:
     // cancelled, no closing period. The scanner's close action.
     void close_now() noexcept;
 
-    // Stream I/O for the response writers, the streaming sink and the request
-    // body reader of this connection's handlers.
+    struct dispatch_adapter;
     [[nodiscard]] http3_connection& codec() noexcept {
         return connection_->http3();
-    }
-    [[nodiscard]] http3_buffered_response_writer& writer() & noexcept RUVIA_LIFETIMEBOUND {
-        return buffered_response_writer_;
     }
     [[nodiscard]] http3_stream* find_stream(http_stream_id stream_id) noexcept;
     // Queues the stream's output for the writer.
@@ -283,7 +224,6 @@ private:
     void wake_output_waiters() noexcept;
 
     // Requests.
-    struct dispatch_adapter;
     void admit_stream(http3_stream& stream) noexcept;
     void finish_stream_handler(http3_stream& stream) noexcept;
     void remove_stream(http_stream_id stream_id) noexcept;
@@ -335,7 +275,6 @@ private:
     std::optional<connection_context_services> base_services_;
     worker_signal write_signal_;
     http3_stream_table streams_;
-    http3_buffered_response_writer buffered_response_writer_;
     // Rapid Reset (CVE-2023-44487), as HTTP/2 counts it: request streams the
     // peer abandoned against responses this connection completed.
     std::uint64_t peer_reset_streams_{0};

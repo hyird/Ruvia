@@ -20,8 +20,10 @@
 #include "ruvia/http_response.h"
 #include "ruvia/http_server.h"
 #include "server/connection/inbound_buffer_ops.h"
+#include "server/multiplexed/multiplexed_response_output.h"
 #include "server/multiplexed/multiplexed_session_dispatch.h"
 #include "server/server_options.h"
+#include "transport/tcp/transport_stream_end.h"
 
 namespace ruvia::detail {
 namespace {
@@ -134,13 +136,14 @@ void multiplexed_drain_timer::finish_if_ready(bool ready_to_finish, bool all_dra
     }
 }
 
-multiplexed_session::multiplexed_session(const worker_ref& worker, const route_table& routes, const http_server_options& options, connection_scanner::entry& scanner_entry, bool request_stream) :
+multiplexed_session::multiplexed_session(const worker_ref& worker, const stop_token& stop, const route_table& routes, const http_server_options& options, connection_scanner::entry& scanner_entry, bool request_stream) :
     routes_(routes),
     options_(options),
     scanner_entry_(scanner_entry),
     request_stream_(request_stream),
     admission_policy_(http_request_admission_policy::server(options)),
     inbound_buffers_(*options.inbound_budget_, options.server_.max_inbound_buffer_bytes_per_connection_),
+    file_reads_({worker, stop, options.server_.write_timeout_}),
     tasks_(worker) {}
 
 bool multiplexed_session::note_request_head() noexcept {
@@ -504,6 +507,13 @@ bool multiplexed_request_stream_state::deadline_expired(std::int64_t now_ms) noe
         (signal_ && signal_->output_wait_expired(now_ms, server.write_timeout_, server.write_completion_timeout_));
 }
 
+[[noreturn]] void throw_multiplexed_reset(const multiplexed_stream_signal& signal) {
+    if (signal.terminated()) {
+        throw inbound_transport_error(signal.terminal_error(), "connection ended during response stream");
+    }
+    throw inbound_transport_error(std::make_error_code(std::errc::connection_reset), "response stream reset");
+}
+
 multiplexed_file_read_limiter::slot::slot(slot&& other) noexcept :
     owner_(std::exchange(other.owner_, nullptr)) {}
 
@@ -551,32 +561,25 @@ task<std::optional<multiplexed_file_read_limiter::slot>> multiplexed_file_read_l
     co_return std::optional<slot>(slot(*this));
 }
 
-task<std::optional<multiplexed_buffered_response_write_result>> multiplexed_file_read_limiter::open_file_body(std::optional<response_file_source>& source, const http_response& response, bool send_body, const response_file_io& file_io, multiplexed_stream_signal& signal) {
-    bool opened = false;
-    {
-        const auto held = co_await acquire(signal);
-        if (!held) {
-            co_return multiplexed_buffered_response_write_result{};
-        }
-        source.emplace(response, response_file_io{file_io.worker_, signal.combined_stop_token(file_io.stop_), file_io.timeout_});
-        const auto opening = signal.tracker().file_io();
-        if (send_body) {
-            auto first = source->open_first();
-            const auto* ready = std::get_if<bool>(&first);
-            opened = ready != nullptr ? *ready : co_await std::move(std::get<task<bool>>(first));
-        } else {
-            // The head also ends a zero-length representation. Walk every
-            // empty slice now: there will be no DATA loop after commit.
-            opened = (co_await source->next()).kind() == response_body_chunk::kind_type::end;
-        }
+response_file_source multiplexed_file_read_limiter::source(const http_response& response, multiplexed_stream_signal& signal) const {
+    const auto& stop = response.has_file_representation() ? signal.combined_stop_token(io_.stop_) : io_.stop_;
+    return response_file_source(response, {io_.worker_, stop, io_.timeout_});
+}
+
+task<bool> multiplexed_file_read_limiter::open_file_body(response_file_source& source, bool send_body, multiplexed_stream_signal& signal) {
+    const auto held = co_await acquire(signal);
+    if (!held) {
+        co_return false;
     }
-    if (signal.stopped()) {
-        co_return multiplexed_buffered_response_write_result{};
+    const auto opening = signal.tracker().file_io();
+    if (!send_body) {
+        // The head ends a zero-length representation. Validate every slice
+        // now: there will be no DATA loop after commit.
+        co_return (co_await source.next()).kind() == response_body_chunk::kind_type::end;
     }
-    if (!opened) {
-        co_return multiplexed_buffered_response_write_result{.file_failure_ = *source->failure()};
-    }
-    co_return std::nullopt;
+    auto first = source.open_first();
+    const auto* ready = std::get_if<bool>(&first);
+    co_return ready != nullptr ? *ready : co_await std::move(std::get<task<bool>>(first));
 }
 
 bool finish_multiplexed_advertisement_submit(http_submit_status status, const char* invalid_message, function_ref<void() noexcept> notify) {

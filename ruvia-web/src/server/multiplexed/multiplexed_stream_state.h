@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -47,8 +48,7 @@ namespace ruvia::detail {
 class connection_context_services;
 class context_services;
 class http_response_tail;
-struct response_file_io;
-class response_file_source;
+class multiplexed_stream_signal;
 
 struct multiplexed_inactivity_state final {
     bool peer_settings_received_;
@@ -118,12 +118,52 @@ private:
     worker_timer_registration timer_;
 };
 
+// Four reads per connection. Waiting streams hold neither a read buffer nor
+// a pool task. A slot covers the read and the submission of the bytes read.
+class multiplexed_file_read_limiter final {
+public:
+    class slot final {
+    public:
+        slot(slot&& other) noexcept;
+        ~slot() noexcept;
+
+        slot(const slot&) = delete;
+        slot& operator=(const slot&) = delete;
+        slot& operator=(slot&&) = delete;
+
+    private:
+        friend class multiplexed_file_read_limiter;
+
+        explicit slot(multiplexed_file_read_limiter& owner) noexcept :
+            owner_(&owner) {}
+
+        multiplexed_file_read_limiter* owner_;
+    };
+
+    explicit multiplexed_file_read_limiter(response_file_io io) :
+        io_(std::move(io)) {}
+    multiplexed_file_read_limiter(const multiplexed_file_read_limiter&) = delete;
+    multiplexed_file_read_limiter& operator=(const multiplexed_file_read_limiter&) = delete;
+
+    [[nodiscard]] task<std::optional<slot>> acquire(multiplexed_stream_signal& signal);
+    [[nodiscard]] response_file_source source(const http_response& response, multiplexed_stream_signal& signal) const;
+    [[nodiscard]] task<bool> open_file_body(response_file_source& source, bool send_body, multiplexed_stream_signal& signal);
+
+private:
+    struct waiter;
+    void wake_next() noexcept;
+    static constexpr std::size_t max_slots_ = 4;
+    response_file_io io_;
+    intrusive_waiter_fifo<waiter> waiters_;
+    std::size_t active_{0};
+};
+
 // One worker-affine lifetime for all request handlers and their connection
 // resources. The protocol driver joins tasks_ before any of these borrows end.
 class multiplexed_session final {
 public:
-    multiplexed_session(const worker_ref& worker, const route_table& routes, const http_server_options& options, connection_scanner::entry& scanner_entry, bool request_stream);
-    multiplexed_session(worker_ref&&, const route_table&, const http_server_options&, connection_scanner::entry&, bool) = delete;
+    multiplexed_session(const worker_ref& worker, const stop_token& stop, const route_table& routes, const http_server_options& options, connection_scanner::entry& scanner_entry, bool request_stream);
+    multiplexed_session(worker_ref&&, const stop_token&, const route_table&, const http_server_options&, connection_scanner::entry&, bool) = delete;
 
     template <typename adapter_type>
     [[nodiscard]] bool dispatch(adapter_type adapter, const connection_context_services& services) noexcept;
@@ -144,6 +184,7 @@ public:
     const bool request_stream_;
     const http_request_admission_policy admission_policy_;
     inbound_buffer_account inbound_buffers_;
+    multiplexed_file_read_limiter file_reads_;
     task_group tasks_;
     std::size_t accepted_request_heads_{};
     std::size_t tunnel_streams_{};
@@ -176,6 +217,9 @@ public:
 
     [[nodiscard]] response_send_tracker& tracker() const noexcept {
         return *tracker_;
+    }
+    [[nodiscard]] multiplexed_file_read_limiter& file_reads() const noexcept {
+        return session_.file_reads_;
     }
     void note_response_body_written(std::size_t bytes) noexcept {
         if (tracker_) {
@@ -411,11 +455,19 @@ public:
         }
     }
 
+    // Protocol submission, not local transport completion. A reset never
+    // undoes a submitted head or permits a second response on this stream.
     void mark_response_committed() noexcept {
-        response_committed_ = true;
+        response_ = response_phase::committed;
+    }
+    void mark_response_ended() noexcept {
+        response_ = response_phase::ended;
     }
     [[nodiscard]] bool response_committed() const noexcept {
-        return response_committed_;
+        return response_ != response_phase::pending;
+    }
+    [[nodiscard]] bool response_ended() const noexcept {
+        return response_ == response_phase::ended;
     }
 
     [[nodiscard]] const route_resolution& resolution() const& noexcept RUVIA_LIFETIMEBOUND {
@@ -467,6 +519,12 @@ protected:
     multiplexed_session& session_;
 
 private:
+    enum class response_phase : std::uint8_t {
+        pending,
+        committed,
+        ended,
+    };
+
     http_stream_request_head_event head_;
     http_request_trailers trailers_;
     std::optional<http_priority> priority_{};
@@ -479,64 +537,13 @@ private:
     bool reject_unsafe_early_data_{false};
     bool accepts_tunnel_data_{false};
     bool tunnel_{false};
-    bool response_committed_{false};
+    response_phase response_{response_phase::pending};
     bool trailers_published_{false};
 };
 
 // False asks the protocol to cancel the stream. All other outcomes either
 // retain the DATA and its credit or return the credit before waking the writer.
 [[nodiscard]] bool receive_multiplexed_data(multiplexed_request_stream_state* stream, http_stream_data_event& event, function_ref<void() noexcept> wake_writer);
-
-// Streams of one multiplexed connection that may open or read a file body on
-// the blocking pool at once; the rest wait holding no read buffer and no pool
-// task.
-inline constexpr std::size_t multiplexed_file_read_slots = 4;
-
-struct multiplexed_buffered_response_write_result final {
-    // The final status, once the response head was submitted.
-    std::optional<http_status_code> committed_status_{};
-    // Why a file body failed. Without committed_status_ nothing of the
-    // response was sent and the stream still awaits one.
-    std::optional<response_file_failure> file_failure_{};
-};
-
-class multiplexed_file_read_limiter final {
-public:
-    class slot final {
-    public:
-        slot(slot&& other) noexcept;
-        ~slot() noexcept;
-
-        slot(const slot&) = delete;
-        slot& operator=(const slot&) = delete;
-        slot& operator=(slot&&) = delete;
-
-    private:
-        friend class multiplexed_file_read_limiter;
-
-        explicit slot(multiplexed_file_read_limiter& owner) noexcept :
-            owner_(&owner) {}
-
-        multiplexed_file_read_limiter* owner_;
-    };
-
-    explicit multiplexed_file_read_limiter(std::size_t max_slots) noexcept :
-        max_slots_(max_slots) {}
-    multiplexed_file_read_limiter(const multiplexed_file_read_limiter&) = delete;
-    multiplexed_file_read_limiter& operator=(const multiplexed_file_read_limiter&) = delete;
-
-    // Admission and its return obligation travel as one move-only value.
-    [[nodiscard]] task<std::optional<slot>> acquire(multiplexed_stream_signal& signal);
-
-    [[nodiscard]] task<std::optional<multiplexed_buffered_response_write_result>> open_file_body(std::optional<response_file_source>& source, const http_response& response, bool send_body, const response_file_io& file_io, multiplexed_stream_signal& signal);
-
-private:
-    struct waiter;
-    void wake_next() noexcept;
-    intrusive_waiter_fifo<waiter> waiters_;
-    std::size_t max_slots_;
-    std::size_t active_{0};
-};
 
 [[nodiscard]] bool finish_multiplexed_advertisement_submit(http_submit_status status, const char* invalid_message, function_ref<void() noexcept> notify);
 

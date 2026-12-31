@@ -182,7 +182,7 @@ task<http_connection_close> http2_sans_io_session_engine::run(stream_type& strea
 
 http2_sans_io_session_engine::http2_sans_io_session_engine(asio::ip::tcp::socket& socket, const route_table& routes, const http2_sans_io_session_context& context_value) :
     socket_(socket),
-    session_(context_value.services().worker(), routes, context_value.options(), context_value.scanner_entry(), static_cast<bool>(context_value.services().request_stream())),
+    session_(context_value.services().worker(), context_value.services().stop_token(), routes, context_value.options(), context_value.scanner_entry(), static_cast<bool>(context_value.services().request_stream())),
     base_services_(context_value.services().with_inbound_buffers(session_.inbound_buffers_)),
     connection_(ruvia::http2_connection::server({
         .settings_ = {.request_target_policy_ = session_.options_.server_.request_target_policy_},
@@ -195,8 +195,7 @@ http2_sans_io_session_engine::http2_sans_io_session_engine(asio::ip::tcp::socket
                        } : nullptr, .context_ = this},
     })),
     write_signal_(base_services_.worker()),
-    output_budget_(base_services_.worker()),
-    buffered_response_writer_(*this, connection_, stream_runtimes_, write_signal_, output_budget_, response_file_io{.worker_ = base_services_.worker(), .stop_ = base_services_.stop_token(), .timeout_ = session_.options_.server_.write_timeout_}) {
+    output_budget_(base_services_.worker()) {
     // A plaintext handoff reuses the HTTP/1 scanner entry. It now tracks a
     // multiplexed session, not an unadmitted HTTP/1 request-head read.
     base_services_.bind_routes(routes);
@@ -430,52 +429,18 @@ bool http2_sans_io_session_engine::push_request(const http2_sans_io_stream_runti
     return true;
 }
 
-struct http2_sans_io_session_engine::dispatch_adapter final {
-    using body_reader_type = http2_sans_io_request_body_reader;
-    using response_sink_type = http2_sans_io_response_stream_sink;
-    using tunnel_transport_type = http2_sans_io_tunnel_transport;
-    using error_type = http2_error_code;
-    static constexpr auto cancel_code = error_type::cancel;
+bool http2_sans_io_session_engine::dispatch_adapter::submit_push(void* raw, http_request_head_view request) {
+    auto& target = *static_cast<dispatch_adapter*>(raw);
+    return target.engine_.push_request(target.stream_, request);
+}
 
-    http2_sans_io_session_engine& engine_;
-    http2_sans_io_stream_runtime& stream_;
-
-    [[nodiscard]] http2_connection& codec() const noexcept {
-        return engine_.connection_;
-    }
-    [[nodiscard]] http2_buffered_response_writer& writer() const noexcept {
-        return engine_.buffered_response_writer_;
-    }
-    void emplace_body_reader(std::optional<body_reader_binding<body_reader_type>>& storage, http_interim_response_output* continue_output) const {
-        storage.emplace(engine_.base_services_.worker(), codec(), stream_.id(), stream_, *stream_.signal(), engine_.write_signal_, continue_output);
-    }
-    void emplace_response_sink(std::optional<response_sink_type>& storage, http_known_method method, worker_codecs& codecs, http_response_coding_selection coding, const compression_config* compression) const {
-        storage.emplace(codec(), stream_.id(), stream_, engine_.write_signal_, *stream_.signal(), engine_.output_budget_, writer(), method, codecs, coding, compression);
-    }
-    [[nodiscard]] tunnel_transport_type make_tunnel_transport() const {
-        return tunnel_transport_type(engine_, codec(), stream_.id(), stream_.body_queue(), *stream_.signal(), engine_.write_signal_, engine_.output_budget_);
-    }
-    static bool submit_push(void* raw, http_request_head_view request) {
-        auto& target = *static_cast<dispatch_adapter*>(raw);
-        return target.engine_.push_request(target.stream_, request);
-    }
-    static bool advertise_service(void* raw, std::string_view value) {
-        auto& target = *static_cast<dispatch_adapter*>(raw);
-        const auto notify = [&target]() noexcept {
-            target.engine_.wake_writer();
-        };
-        return finish_multiplexed_advertisement_submit(target.codec().submit_alternative_service_advertisement(target.stream_.id(), {}, value), "HTTP/2 ALTSVC advertisement rejected", notify);
-    }
-    void reset_stream(error_type code) const noexcept {
-        engine_.reset_stream_no_throw(stream_.id(), code);
-    }
-    [[nodiscard]] bool stream_aborted() const noexcept {
-        return codec().stream_aborted(stream_.id());
-    }
-    void finish() const noexcept {
-        engine_.finish_stream_handler(stream_);
-    }
-};
+bool http2_sans_io_session_engine::dispatch_adapter::advertise_service(void* raw, std::string_view value) {
+    auto& target = *static_cast<dispatch_adapter*>(raw);
+    const auto notify = [&target]() noexcept {
+        target.engine_.wake_writer();
+    };
+    return finish_multiplexed_advertisement_submit(target.codec().submit_alternative_service_advertisement(target.stream_.id(), {}, value), "HTTP/2 ALTSVC advertisement rejected", notify);
+}
 
 bool http2_sans_io_session_engine::open_stream(http_stream_request_head_event&& head, http_stream_id push_parent) {
     const auto id = head.stream_id();

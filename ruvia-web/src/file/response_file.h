@@ -634,6 +634,10 @@ public:
     // head is committed the connection (HTTP/1) or stream (HTTP/2) must end.
     [[nodiscard]] task<response_body_chunk> next(std::size_t max_bytes = response_file_read_ahead_bytes, operation_deadline deadline = {});
 
+    // After all payload bytes have been produced, validate trailing empty
+    // file slices without invalidating the last chunk's borrowed storage.
+    [[nodiscard]] task<bool> validate_empty_tail();
+
 #if defined(__linux__)
     // A joined native send borrows the selected handle. Only successful
     // bytes advance the same cursor used by next() on fallback.
