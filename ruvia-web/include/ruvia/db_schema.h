@@ -138,8 +138,8 @@ namespace detail {
 template <typename column_type>
 [[nodiscard]] db_type_definition entity_column_type() {
     db_type_definition type{.data_type_ = column_type::data_type, .length_ = column_type::options.length_, .precision_ = column_type::options.precision_, .scale_ = column_type::options.scale_};
-    if constexpr (is_std_vector<typename column_type::value_type>::value) {
-        using item_type = typename is_std_vector<typename column_type::value_type>::value_type;
+    if constexpr (is_db_array_v<typename column_type::value_type>) {
+        using item_type = typename is_db_array<typename column_type::value_type>::value_type;
         if constexpr (column_type::options.data_type_ == db_data_type::inferred || column_type::options.data_type_ == db_data_type::array) {
             type.data_type_ = db_entity_type_traits<item_type>::data_type;
         }
@@ -156,15 +156,17 @@ template <typename entity_type, typename table_type, typename options_type>
 void populate_entity_table(table_type& table_value, const options_type& options, db_driver driver, std::vector<std::string>& generated_names) {
     using column_item_type = typename decltype(table_value.columns_)::value_type;
     using constraint_item_type = typename decltype(table_value.constraints_)::value_type;
-    table_value.columns_.reserve(std::tuple_size_v<typename entity_type::columns_type>);
+    using columns_tuple = db_model_columns_t<entity_type>;
+    using relations_tuple = db_model_relations_t<entity_type>;
+    table_value.columns_.reserve(std::tuple_size_v<columns_tuple>);
     if constexpr (requires { table_value.mariadb_options_; options.mariadb_options_; }) {
         table_value.mariadb_options_ = options.mariadb_options_;
     }
-    table_value.constraints_.reserve(options.constraints_.size() + 1U + std::tuple_size_v<typename entity_type::relations_type> * 2U);
+    table_value.constraints_.reserve(options.constraints_.size() + 1U + std::tuple_size_v<relations_tuple> * 2U);
     table_value.constraints_.assign(options.constraints_.begin(), options.constraints_.end());
     std::vector<borrowed_text> primary;
     primary.reserve(db_primary_key_count<entity_type>());
-    for_each_descriptor<typename entity_type::columns_type>([&]<typename c_type, std::size_t> {
+    for_each_descriptor<columns_tuple>([&]<typename c_type, std::size_t> {
         column_item_type column{};
         column.name_ = c_type::name.view();
         column.type_ = entity_column_type<c_type>();
@@ -254,25 +256,25 @@ void populate_entity_table(table_type& table_value, const options_type& options,
         }
     }
     // Constraints borrow their names, so the reserve keeps these strings in place.
-    generated_names.reserve(1 + std::tuple_size_v<typename entity_type::relations_type> * 2);
+    generated_names.reserve(1 + std::tuple_size_v<relations_tuple> * 2);
     if (!primary.empty()) {
-        const auto& pkey_name = generated_names.emplace_back(db_constraint_name(entity_type::table_name(), {}, "pkey", driver));
+        const auto& pkey_name = generated_names.emplace_back(db_constraint_name(db_table_name<entity_type>(), {}, "pkey", driver));
         constraint_item_type pk{};
         pk.name_ = pkey_name;
         pk.kind_ = db_constraint_kind::primary_key;
         pk.columns_ = std::move(primary);
         table_value.constraints_.push_back(std::move(pk));
     }
-    for_each_descriptor<typename entity_type::relations_type>([&]<typename r_type, std::size_t> {
+    for_each_descriptor<relations_tuple>([&]<typename r_type, std::size_t> {
         if constexpr (!r_type::is_collection && r_type::is_owning) {
             validate_db_relation<entity_type, r_type>();
             using mapping_type = db_relation_mapping<entity_type, r_type>;
             using target_type = typename r_type::target_entity_type;
-            const auto& fkey_name = generated_names.emplace_back(db_constraint_name(entity_type::table_name(), r_type::name.view(), "fkey", driver));
+            const auto& fkey_name = generated_names.emplace_back(db_constraint_name(db_table_name<entity_type>(), r_type::name.view(), "fkey", driver));
             constraint_item_type fk{};
             fk.name_ = fkey_name;
             fk.kind_ = db_constraint_kind::foreign_key;
-            fk.referenced_table_ = target_type::table_name();
+            fk.referenced_table_ = db_table_name<target_type>();
             constexpr std::size_t join_col_count = std::tuple_size_v<typename mapping_type::join_columns_type>;
             fk.columns_.reserve(join_col_count);
             fk.referenced_columns_.reserve(join_col_count);
@@ -282,7 +284,7 @@ void populate_entity_table(table_type& table_value, const options_type& options,
             });
             table_value.constraints_.push_back(std::move(fk));
             if constexpr (r_type::kind == db_relation_kind::one_to_one) {
-                const auto& key_name = generated_names.emplace_back(db_constraint_name(entity_type::table_name(), r_type::name.view(), "key", driver));
+                const auto& key_name = generated_names.emplace_back(db_constraint_name(db_table_name<entity_type>(), r_type::name.view(), "key", driver));
                 constraint_item_type uq{};
                 uq.name_ = key_name;
                 uq.kind_ = db_constraint_kind::unique;
@@ -436,7 +438,7 @@ private:
 
 template <typename entity_type>
 void db_schema::create_table(const db_entity_table_options& options) {
-    db_table_definition table_value{.name_ = entity_type::table_name(), .if_not_exists_ = options.if_not_exists_, .temporary_ = options.temporary_};
+    db_table_definition table_value{.name_ = db_table_name<entity_type>(), .if_not_exists_ = options.if_not_exists_, .temporary_ = options.temporary_};
     std::vector<std::string> generated_names;
     detail::populate_entity_table<entity_type>(table_value, options, driver_, generated_names);
     create_table(table_value);
@@ -445,7 +447,7 @@ void db_schema::create_table(const db_entity_table_options& options) {
 template <typename derived_type>
 template <typename entity_type>
 void db_schema_clauses<derived_type>::create_relation_tables() {
-    detail::for_each_descriptor<typename entity_type::relations_type>([&]<typename r_type, std::size_t> {
+    detail::for_each_descriptor<detail::db_model_relations_t<entity_type>>([&]<typename r_type, std::size_t> {
         if constexpr (r_type::kind == db_relation_kind::many_to_many && r_type::is_owning) {
             detail::validate_db_relation<entity_type, r_type>();
             using m_type = detail::db_relation_mapping<entity_type, r_type>;
@@ -458,12 +460,12 @@ void db_schema_clauses<derived_type>::create_relation_tables() {
             const auto inverse_fk_name = detail::db_constraint_name(m_type::table_name(), {}, "inverse_fkey", driver);
             const auto pkey_name = detail::db_constraint_name(m_type::table_name(), {}, "pkey", driver);
             const auto add_side = [&]<typename referenced_entity_type, typename columns_type>(const std::string& fk_name) {
-                db_schema_constraint fk{.name_ = fk_name, .kind_ = db_constraint_kind::foreign_key, .referenced_table_ = referenced_entity_type::table_name()};
+                db_schema_constraint fk{.name_ = fk_name, .kind_ = db_constraint_kind::foreign_key, .referenced_table_ = db_table_name<referenced_entity_type>()};
                 constexpr std::size_t side_count = std::tuple_size_v<columns_type>;
                 fk.columns_.reserve(side_count);
                 fk.referenced_columns_.reserve(side_count);
                 detail::for_each_descriptor<columns_type>([&]<typename j_type, std::size_t> {
-                    using c_type = std::tuple_element_t<referenced_entity_type::template column_index<j_type::referenced>(), typename referenced_entity_type::columns_type>;
+                    using c_type = std::tuple_element_t<detail::db_column_index<referenced_entity_type, j_type::referenced>(), detail::db_model_columns_t<referenced_entity_type>>;
                     table_value.columns_.push_back({.name_ = j_type::local.view(), .type_ = detail::entity_column_type<c_type>(), .nullable_ = false});
                     fk.columns_.emplace_back(j_type::local.view());
                     fk.referenced_columns_.emplace_back(j_type::referenced.view());

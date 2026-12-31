@@ -38,10 +38,11 @@
 namespace new_sql_capabilities_test {
 using namespace ruvia;
 
-RUVIA_DB_ENTITY(page_item_entity, "ruvia_page_items",
-    RUVIA_DB_COLUMN(id, std::int64_t, {.primary_key_ = true}),
-    RUVIA_DB_COLUMN(title, std::string),
-    RUVIA_DB_COLUMN(note, std::string, {.nullable_ = true}));
+RUVIA_MODEL(page_item_entity,
+    RUVIA_DB_TABLE("ruvia_page_items"),
+    RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK),
+    RUVIA_REQUIRED_FIELD(title, model_string),
+    RUVIA_REQUIRED_FIELD(note, model_string, RUVIA_NULLABLE));
 
 TEST(NewSqlCapabilities, SchemaMediumLongTextAndMariaDbTableOptions) {
     db_table_definition table;
@@ -135,23 +136,26 @@ struct hop_org_entity;
 struct hop_author_entity;
 struct hop_article_entity;
 
-struct hop_org_entity final : db_entity_base<hop_org_entity, "orgs",
-                                  RUVIA_DB_COLUMN(id, std::int64_t, {.primary_key_ = true}),
-                                  RUVIA_DB_COLUMN(name, std::string),
-                                  RUVIA_DB_COLUMN(deleted_at, std::string, {.nullable_ = true, .delete_date_ = true})> {};
+struct hop_org_entity final : model_base<hop_org_entity,
+                                  RUVIA_DB_TABLE("orgs"),
+                                  RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK),
+                                  RUVIA_REQUIRED_FIELD(name, model_string),
+                                  RUVIA_REQUIRED_FIELD(deleted_at, model_string, RUVIA_NULLABLE, RUVIA_DELETE_DATE)> {};
 
-struct hop_author_entity final : db_entity_base<hop_author_entity, "authors",
-                                     RUVIA_DB_COLUMN(id, std::int64_t, {.primary_key_ = true}),
-                                     RUVIA_DB_COLUMN(org_id, std::int64_t),
-                                     RUVIA_DB_COLUMN(deleted_at, std::string, {.nullable_ = true, .delete_date_ = true}),
+struct hop_author_entity final : model_base<hop_author_entity,
+                                     RUVIA_DB_TABLE("authors"),
+                                     RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK),
+                                     RUVIA_REQUIRED_FIELD(org_id, std::int64_t),
+                                     RUVIA_REQUIRED_FIELD(deleted_at, model_string, RUVIA_NULLABLE, RUVIA_DELETE_DATE),
                                      db_many_to_one<"org", hop_org_entity, db_join_column<"org_id", "id">>> {};
 
-struct hop_article_entity final : db_entity_base<hop_article_entity, "articles",
-                                      RUVIA_DB_COLUMN(id, std::int64_t, {.primary_key_ = true}),
-                                      RUVIA_DB_COLUMN(author_id, std::int64_t),
-                                      RUVIA_DB_COLUMN(title, std::string),
-                                      RUVIA_DB_COLUMN(revision, std::int64_t, {.version_ = true}),
-                                      RUVIA_DB_COLUMN(deleted_at, std::string, {.nullable_ = true, .delete_date_ = true}),
+struct hop_article_entity final : model_base<hop_article_entity,
+                                      RUVIA_DB_TABLE("articles"),
+                                      RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK),
+                                      RUVIA_REQUIRED_FIELD(author_id, std::int64_t),
+                                      RUVIA_REQUIRED_FIELD(title, model_string),
+                                      RUVIA_REQUIRED_FIELD(revision, std::int64_t, RUVIA_VERSION),
+                                      RUVIA_REQUIRED_FIELD(deleted_at, model_string, RUVIA_NULLABLE, RUVIA_DELETE_DATE),
                                       db_many_to_one<"author", hop_author_entity, db_join_column<"author_id", "id">>> {};
 
 TEST(NewSqlCapabilities, OptimisticLockSoftDeleteCteHydrationAndMultiHopJoinCompilation) {
@@ -166,7 +170,7 @@ TEST(NewSqlCapabilities, OptimisticLockSoftDeleteCteHydrationAndMultiHopJoinComp
 
         // 1. Multi-hop non-hydrated join (.left_join("author", "a").left_join("a.org", "o"))
         auto hop_q = articles.query_builder("art");
-        hop_q.left_join("author", "a").left_join("a.org", "o").select({hop_article_entity::column<"id">("art").select(), hop_org_entity::column<"name">("o").as("org_name")});
+        hop_q.left_join("author", "a").left_join("a.org", "o").select({db_column<hop_article_entity, "id">("art").select(), db_column<hop_org_entity, "name">("o").as("org_name")});
         const auto hop_compiled = hop_q.compile();
         const auto hop_sql = hop_compiled.sql();
         EXPECT_NE(hop_sql.find(R"(LEFT JOIN "authors" AS "a" ON ("art"."author_id" = "a"."id"))"), std::string_view::npos) << hop_sql;

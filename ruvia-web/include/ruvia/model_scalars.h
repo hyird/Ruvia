@@ -117,8 +117,27 @@ concept safe_model_arguments = (!is_model_output_only<value_type> || std::constr
         (sizeof...(args) == 1 && (model_view_source<value_type, args> && ...)));
 
 template <typename t_type>
+struct is_optional_type final : std::false_type {};
+template <typename inner_type>
+struct is_optional_type<std::optional<inner_type>> final : std::true_type {
+    using value_type = inner_type;
+};
+template <typename t_type>
+inline constexpr bool is_optional_v = is_optional_type<std::remove_cvref_t<t_type>>::value;
+
+template <typename t_type>
+struct ruvia_entity_rows_traits final : std::false_type {};
+template <typename t_type>
+inline constexpr bool is_ruvia_entity_rows = ruvia_entity_rows_traits<std::remove_cvref_t<t_type>>::value;
+
+template <typename t_type>
 [[nodiscard]] bool model_values_equal(const t_type& left, const t_type& right) {
-    if constexpr (is_model_span<t_type>) {
+    if constexpr (is_optional_v<t_type>) {
+        if (left.has_value() != right.has_value()) {
+            return false;
+        }
+        return !left.has_value() || model_values_equal(*left, *right);
+    } else if constexpr (is_model_span<t_type>) {
         return std::equal(left.begin(), left.end(), right.begin(), right.end(), model_values_equal<typename t_type::value_type>);
     } else if constexpr (requires { model_output_traits<t_type>::equal(left, right); }) {
         return model_output_traits<t_type>::equal(left, right);
@@ -202,7 +221,13 @@ template <typename t_type>
 [[nodiscard]] std::remove_cvref_t<t_type> clone_model_value(t_type&& value) {
     using value_type = std::remove_cvref_t<t_type>;
     if constexpr (std::is_lvalue_reference_v<t_type&&> || std::is_const_v<std::remove_reference_t<t_type>>) {
-        if constexpr (requires(const value_type& source) { source.clone(); }) {
+        if constexpr (is_optional_v<value_type>) {
+            using inner_type = typename is_optional_type<value_type>::value_type;
+            if (!value.has_value()) {
+                return std::nullopt;
+            }
+            return std::optional<inner_type>(std::in_place, clone_model_value(*value));
+        } else if constexpr (requires(const value_type& source) { source.clone(); }) {
             return value.clone();
         } else {
             return value;
@@ -317,6 +342,10 @@ public:
 
     friend bool operator==(const model_string& left, std::string_view right) noexcept {
         return left.value_ == right;
+    }
+
+    friend bool operator==(const model_string& left, const char* right) noexcept {
+        return right != nullptr && left.value_ == std::string_view(right);
     }
 
     void assign(std::string_view value) &;

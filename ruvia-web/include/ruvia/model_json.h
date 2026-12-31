@@ -270,6 +270,7 @@ void visit_serialized_fields(const model_type& value, visitor_type&& visitor, bo
 
 template <typename model_type, typename output_type>
 void model_json_access::append_members_only(output_type& output, const model_type& value, std::optional<json_discriminator> discriminator) {
+    bool emitted_any = discriminator.has_value();
     visit_serialized_fields(value, [&](const auto& slot, auto kind, bool comma) {
         using slot_type = std::remove_cvref_t<decltype(slot)>;
         if (discriminator && discriminator->name_ == slot.wire_name()) {
@@ -287,22 +288,59 @@ void model_json_access::append_members_only(output_type& output, const model_typ
             }
             throw std::invalid_argument("model discriminator field does not match the tagged variant");
         }
+        emitted_any = true;
         if constexpr (std::same_as<output_type, json_indexing_wire_sink>) {
             output.append_compiled_member_key(json_member_key<slot_type::wire_name_literal>(comma), slot.wire_name());
             if (kind == serialized_field_kind::value) {
-                append_json_value<typename slot_type::value_type, slot_type::binary_encoding, slot_type::stringify_int64, slot_type::decimal_number>(output, slot.direct_value());
+                if constexpr (slot_type::raw_json && is_model_text<typename slot_type::value_type>) {
+                    auto token = json_token_storage::parse_borrowed(slot.direct_value().view(), sizeof(json_value), {}, false, "invalid raw JSON field", true);
+                    if (!token) {
+                        throw std::invalid_argument("raw JSON model field does not contain valid JSON");
+                    }
+                    output.append_indexed_token(*token, json_node_kind::null);
+                } else {
+                    append_json_value<typename slot_type::value_type, slot_type::binary_encoding, slot_type::stringify_int64, slot_type::decimal_number>(output, slot.direct_value());
+                }
             } else {
                 output.append_null();
             }
         } else {
             output.append(json_member_key<slot_type::wire_name_literal>(comma));
             if (kind == serialized_field_kind::value) {
-                append_json_value<typename slot_type::value_type, slot_type::binary_encoding, slot_type::stringify_int64, slot_type::decimal_number>(output, slot.direct_value());
+                if constexpr (slot_type::raw_json && is_model_text<typename slot_type::value_type>) {
+                    output.append(validated_raw_json(slot.direct_value().view()));
+                } else {
+                    append_json_value<typename slot_type::value_type, slot_type::binary_encoding, slot_type::stringify_int64, slot_type::decimal_number>(output, slot.direct_value());
+                }
             } else {
                 output.append(std::string_view("null"));
             }
         }
     }, discriminator.has_value());
+
+    model_access::visit_extensions(value, [&](const auto& ext_descriptor, const auto& ext_slot) {
+        using ext_type = std::remove_cvref_t<decltype(ext_descriptor)>;
+        if (!ext_slot.is_present()) {
+            return;
+        }
+        const bool comma = emitted_any;
+        emitted_any = true;
+        if constexpr (std::same_as<output_type, json_indexing_wire_sink>) {
+            output.append_compiled_member_key(json_member_key<ext_type::name>(comma), ext_type::name.view());
+            if (ext_slot.is_null()) {
+                output.append_null();
+            } else {
+                append_json_value(output, ext_slot.get());
+            }
+        } else {
+            output.append(json_member_key<ext_type::name>(comma));
+            if (ext_slot.is_null()) {
+                output.append(std::string_view("null"));
+            } else {
+                append_json_value(output, ext_slot.get());
+            }
+        }
+    });
 }
 
 template <typename model_type, typename output_type>
@@ -762,12 +800,29 @@ template <model_input_field t_type, typename input_type>
 
 namespace ruvia {
 
-template <model_field_type t_type>
+template <typename rows_type>
+    requires(detail::is_ruvia_entity_rows<rows_type> && ruvia_model<typename rows_type::value_type>)
+struct detail::model_output_traits<rows_type> final : std::true_type {
+    template <typename output_type>
+    static void append(output_type& output, const rows_type& rows) {
+        detail::append_json_sequence(output, rows.rows(), [&output](const auto& item) {
+            detail::append_json_value(output, item);
+        });
+    }
+
+    [[nodiscard]] static bool equal(const rows_type& left, const rows_type& right) {
+        return detail::model_values_equal(left.rows(), right.rows());
+    }
+};
+
+template <typename t_type>
+    requires(model_field_type<t_type> || (detail::is_ruvia_entity_rows<t_type> && ruvia_model<typename t_type::value_type>))
 inline void append_json(std::string& output, const t_type& value) {
     detail::append_json_value(output, value);
 }
 
-template <model_field_type t_type>
+template <typename t_type>
+    requires(model_field_type<t_type> || (detail::is_ruvia_entity_rows<t_type> && ruvia_model<typename t_type::value_type>))
 [[nodiscard]] inline std::string to_json(const t_type& value) {
     detail::json_wire_sink sink;
     detail::append_json_value(sink, value);
@@ -807,5 +862,442 @@ struct json_model_codec<t_type> final {
         return parse_json<t_type>(text, options);
     }
 };
+
+namespace detail {
+
+template <ruvia_model model_type, fixed_string field>
+consteval bool model_has_field_or_extension() noexcept {
+    return requires(const model_type& m) { m.template is_present<field>(); };
+}
+
+template <ruvia_model model_type, fixed_string field>
+[[nodiscard]] consteval std::size_t model_field_schema_index_or_npos() noexcept {
+    std::size_t found = (std::numeric_limits<std::size_t>::max)();
+    [&]<typename... descriptor_types>(model_schema<descriptor_types...>) {
+        std::size_t current = 0;
+        ((descriptor_types::source_name == field ? (found = current, 0) : 0, ++current), ...);
+    }(model_access::schema<model_type>());
+    return found;
+}
+
+template <ruvia_model target_type, typename source_type>
+[[nodiscard]] target_type project_model_impl(source_type&& source);
+
+template <typename target_field_type, typename input_type>
+[[nodiscard]] target_field_type convert_projected_value(input_type&& value) {
+    using source_type = std::remove_cvref_t<input_type>;
+    constexpr bool moving = !std::is_lvalue_reference_v<input_type>;
+    if constexpr (is_optional_v<target_field_type>) {
+        using target_inner = typename is_optional_type<target_field_type>::value_type;
+        if constexpr (is_optional_v<source_type>) {
+            if (!value.has_value()) {
+                return std::nullopt;
+            }
+            if constexpr (moving) {
+                return target_field_type(std::in_place, convert_projected_value<target_inner>(std::move(*value)));
+            } else {
+                return target_field_type(std::in_place, convert_projected_value<target_inner>(*value));
+            }
+        } else {
+            return target_field_type(std::in_place, convert_projected_value<target_inner>(std::forward<input_type>(value)));
+        }
+    } else if constexpr (is_model<target_field_type> && is_model<source_type>) {
+        return project_model_impl<target_field_type>(std::forward<input_type>(value));
+    } else if constexpr (is_model_span<target_field_type>) {
+        static_assert(!moving);
+        if constexpr (is_ruvia_entity_rows<source_type>) {
+            const auto span_view = value.rows();
+            if constexpr (target_field_type::extent != std::dynamic_extent) {
+                if (span_view.size() != target_field_type::extent) {
+                    throw std::out_of_range("source array length does not match target span");
+                }
+            }
+            return target_field_type(span_view);
+        } else {
+            if constexpr (target_field_type::extent != std::dynamic_extent) {
+                if (value.size() != target_field_type::extent) {
+                    throw std::out_of_range("source array length does not match target span");
+                }
+            }
+            return target_field_type(value.items());
+        }
+    } else if constexpr (is_ruvia_array<target_field_type> || is_ruvia_boxed_array<target_field_type>) {
+        using element_type = typename target_field_type::value_type;
+        if constexpr (moving && std::same_as<source_type, target_field_type>) {
+            return std::move(value);
+        } else {
+            target_field_type result;
+            result.reserve(value.size());
+            for (auto&& item : value) {
+                if constexpr (moving) {
+                    model_value_factory::emplace_parsed(result, convert_projected_value<element_type>(std::move(item)));
+                } else {
+                    model_value_factory::emplace_parsed(result, convert_projected_value<element_type>(item));
+                }
+            }
+            return result;
+        }
+    } else if constexpr (is_ruvia_json_value<target_field_type> || is_ruvia_json_object<target_field_type>) {
+        if constexpr (std::same_as<source_type, target_field_type>) {
+            return clone_model_value(std::forward<input_type>(value));
+        } else {
+            auto parsed = [&] {
+                if constexpr (!moving) {
+                    return target_field_type::parse(std::string_view(value));
+                } else if constexpr (std::same_as<source_type, model_string>) {
+                    return target_field_type::parse(std::move(value).take_string());
+                } else {
+                    return target_field_type::parse(std::move(value));
+                }
+            }();
+            if (!parsed) {
+                throw std::invalid_argument(is_ruvia_json_object<target_field_type> ? "source JSON field is not a valid JSON object" : "source JSON field is not valid JSON");
+            }
+            return std::move(*parsed);
+        }
+    } else if constexpr (std::same_as<target_field_type, model_string_view>) {
+        static_assert(!moving);
+        return model_string_view(value);
+    } else if constexpr (std::same_as<target_field_type, model_string> && (is_ruvia_json_value<source_type> || is_ruvia_json_object<source_type>)) {
+        if constexpr (moving && !is_model_output_view<source_type>) {
+            return model_string(std::move(value).take_string());
+        } else {
+            return model_string(value.view());
+        }
+    } else if constexpr (std::same_as<target_field_type, model_string> && std::same_as<source_type, model_string>) {
+        return clone_model_value(std::forward<input_type>(value));
+    } else if constexpr (std::same_as<target_field_type, model_bytes> && std::same_as<source_type, model_bytes>) {
+        return clone_model_value(std::forward<input_type>(value));
+    } else if constexpr (is_model_scalar<target_field_type>) {
+        return checked_model_scalar<target_field_type>(value);
+    } else if constexpr (is_chrono_timestamp<target_field_type> && is_chrono_timestamp<source_type>) {
+        if (!timestamp_fits<target_field_type>(value)) {
+            throw std::out_of_range("timestamp value is out of range for target model field");
+        }
+        return target_field_type(value);
+    } else {
+        return clone_model_value(std::forward<input_type>(value));
+    }
+}
+
+template <ruvia_model target_type, typename source_type>
+[[nodiscard]] target_type project_model_impl(source_type&& source) {
+    using src_model = std::remove_cvref_t<source_type>;
+    constexpr bool moving = !std::is_lvalue_reference_v<source_type>;
+    static_assert(!moving || !json_model_codec<target_type>::borrows_storage);
+    target_type result{};
+    visit_model_fields(result, [&](const auto& descriptor, auto& slot) {
+        constexpr auto name = std::remove_cvref_t<decltype(descriptor)>::source_name;
+        if constexpr (model_has_field_or_extension<src_model, name>()) {
+            using slot_type = std::remove_cvref_t<decltype(slot)>;
+            using field_type = typename slot_type::value_type;
+            if (!source.template has_value<name>() && !source.template is_null<name>()) {
+                if constexpr (slot_type::field_options_type::has_default) {
+                    slot.apply_default();
+                }
+                return;
+            }
+            if (source.template is_null<name>()) {
+                if constexpr (slot_type::nullable) {
+                    slot.set_null();
+                    if constexpr (moving) {
+                        source.template reset<name>();
+                    }
+                } else if constexpr (!slot_type::required) {
+                    if constexpr (moving) {
+                        source.template reset<name>();
+                    }
+                    if constexpr (slot_type::field_options_type::has_default) {
+                        slot.apply_default();
+                    }
+                } else {
+                    throw std::invalid_argument("NULL source field cannot project to non-nullable model field");
+                }
+                return;
+            }
+            constexpr auto src_idx = model_field_schema_index_or_npos<src_model, name>();
+            if constexpr (src_idx != (std::numeric_limits<std::size_t>::max)()) {
+                if constexpr (moving) {
+                    slot.assign(convert_projected_value<field_type>(model_access::take_direct<src_idx>(std::move(source))));
+                } else {
+                    slot.assign(convert_projected_value<field_type>(model_access::direct_value<src_idx>(source)));
+                }
+            } else {
+                if constexpr (moving) {
+                    slot.assign(convert_projected_value<field_type>(std::move(source).template take<name>()));
+                } else {
+                    slot.assign(convert_projected_value<field_type>(source.template get<name>()));
+                }
+            }
+        }
+    });
+    return result;
+}
+
+template <ruvia_model target_type, typename patch_type>
+void apply_patch_impl(target_type& target, patch_type&& patch) {
+    constexpr bool moving = !std::is_lvalue_reference_v<patch_type>;
+    auto staged = model_access::empty<target_type>();
+    visit_model_fields(patch, [&](const auto& descriptor, const auto& patch_slot) {
+        constexpr auto name = std::remove_cvref_t<decltype(descriptor)>::source_name;
+        constexpr auto target_idx = model_field_schema_index_or_npos<target_type, name>();
+        if constexpr (target_idx != (std::numeric_limits<std::size_t>::max)()) {
+            auto staged_slot = model_access::slot<target_idx>(staged);
+            using target_slot_type = std::remove_cvref_t<decltype(staged_slot)>;
+            if constexpr (!target_slot_type::read_only) {
+                if (!patch_slot.is_present()) {
+                    return;
+                }
+                if (patch_slot.is_null()) {
+                    if constexpr (target_slot_type::nullable) {
+                        staged_slot.set_null();
+                    } else {
+                        throw std::invalid_argument("cannot patch non-nullable model field with null");
+                    }
+                } else if (patch_slot.has_value()) {
+                    using target_value_type = typename target_slot_type::value_type;
+                    if constexpr (moving) {
+                        constexpr auto patch_idx = std::remove_cvref_t<decltype(patch_slot)>::index;
+                        staged_slot.assign(convert_projected_value<target_value_type>(model_access::take_direct<patch_idx>(std::move(patch))));
+                    } else {
+                        staged_slot.assign(convert_projected_value<target_value_type>(patch_slot.direct_value()));
+                    }
+                }
+            }
+        }
+    });
+    visit_model_fields(target, [&](const auto& descriptor, auto& target_slot) {
+        (void)descriptor;
+        using target_slot_type = std::remove_cvref_t<decltype(target_slot)>;
+        if constexpr (!target_slot_type::read_only) {
+            constexpr auto idx = target_slot_type::index;
+            const auto staged_slot = model_access::slot<idx>(std::as_const(staged));
+            if (staged_slot.has_value()) {
+                target_slot.assign(model_access::take_direct<idx>(std::move(staged)));
+            } else if constexpr (target_slot_type::nullable) {
+                if (staged_slot.is_null()) {
+                    target_slot.set_null();
+                }
+            }
+        }
+    });
+}
+
+template <typename source_type>
+concept projectable_model_source = ruvia_model<source_type> ||
+    (is_ruvia_entity_rows<source_type> && ruvia_model<typename source_type::value_type>);
+
+template <typename source_type>
+concept projectable_model_span_source = is_model_span<source_type> && ruvia_model<typename source_type::value_type>;
+
+template <typename source_type>
+concept borrowable_projectable_source = projectable_model_source<source_type> || projectable_model_span_source<source_type>;
+
+}  // namespace detail
+
+// Projects matching fields (and loaded relations) from one RUVIA_MODEL into another.
+template <ruvia_model target_type, ruvia_model source_type>
+    requires model_input_field<target_type>
+[[nodiscard]] target_type project_fields(const source_type& source) {
+    return detail::project_model_impl<target_type>(source);
+}
+
+template <ruvia_model target_type, typename source_type>
+    requires(!std::is_lvalue_reference_v<source_type> &&
+        !std::is_const_v<std::remove_reference_t<source_type>> &&
+        ruvia_model<std::remove_cvref_t<source_type>> &&
+        model_input_field<target_type>)
+[[nodiscard]] target_type project_fields(source_type&& source) {
+    return detail::project_model_impl<target_type>(std::move(source));
+}
+
+template <ruvia_model target_type, ruvia_model source_type>
+    requires json_model_codec<target_type>::borrows_storage
+[[nodiscard]] target_type project_fields_view(const source_type& source RUVIA_LIFETIMEBOUND) {
+    return detail::project_model_impl<target_type>(source);
+}
+
+template <ruvia_model target_type, ruvia_model source_type>
+    requires(!json_model_codec<target_type>::borrows_storage)
+[[nodiscard]] target_type project_fields_view(const source_type& source) {
+    return detail::project_model_impl<target_type>(source);
+}
+
+template <ruvia_model target_type, ruvia_model source_type>
+target_type project_fields_view(const source_type&&) = delete;
+
+// Applies only fields present in `patch` to `target`, skipping read-only/generated fields atomically.
+template <ruvia_model target_type, ruvia_model patch_type>
+    requires model_input_field<patch_type>
+void apply_patch(target_type& target, const patch_type& patch) {
+    detail::apply_patch_impl(target, patch);
+}
+
+template <ruvia_model target_type, typename patch_type>
+    requires(!std::is_lvalue_reference_v<patch_type> &&
+        !std::is_const_v<std::remove_reference_t<patch_type>> &&
+        ruvia_model<std::remove_cvref_t<patch_type>> &&
+        model_input_field<std::remove_cvref_t<patch_type>>)
+void apply_patch(target_type& target, patch_type&& patch) {
+    detail::apply_patch_impl(target, std::move(patch));
+}
+
+// Borrowed zero-copy projection view for immediate encoding (e.g. response::json(project_as<Out>(rows))).
+template <ruvia_model target_type, detail::borrowable_projectable_source source_type>
+class model_projection_view final {
+    static constexpr bool span_source = detail::projectable_model_span_source<source_type>;
+    using storage_type = std::conditional_t<span_source, source_type, const source_type*>;
+
+public:
+    explicit model_projection_view(const source_type& source RUVIA_LIFETIMEBOUND) noexcept
+        requires(!span_source)
+        :
+        source_(std::addressof(source)) {}
+
+    model_projection_view(const source_type&&)
+        requires(!span_source)
+    = delete;
+
+    explicit constexpr model_projection_view(source_type source) noexcept
+        requires span_source
+        :
+        source_(source) {}
+
+    [[nodiscard]] decltype(auto) source() const noexcept {
+        if constexpr (span_source) {
+            return (source_);
+        } else {
+            return *source_;
+        }
+    }
+
+    [[nodiscard]] bool empty() const noexcept
+        requires(!ruvia_model<source_type>)
+    {
+        return source().empty();
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept
+        requires(!ruvia_model<source_type>)
+    {
+        return source().size();
+    }
+
+    friend bool operator==(model_projection_view left, model_projection_view right) {
+        const auto equal = [](const auto& a, const auto& b) {
+            return project_fields_view<target_type>(a) == project_fields_view<target_type>(b);
+        };
+        if constexpr (ruvia_model<source_type>) {
+            return equal(left.source(), right.source());
+        } else {
+            const auto& lhs = left.source();
+            const auto& rhs = right.source();
+            return std::equal(lhs.begin(), lhs.end(), rhs.begin(), rhs.end(), equal);
+        }
+    }
+
+private:
+    storage_type source_;
+};
+
+template <ruvia_model target_type, detail::projectable_model_source source_type>
+class model_projection final {
+public:
+    explicit model_projection(source_type&& source) noexcept(std::is_nothrow_move_constructible_v<source_type>) :
+        source_(std::move(source)) {}
+
+    [[nodiscard]] const source_type& source() const& noexcept RUVIA_LIFETIMEBOUND {
+        return source_;
+    }
+    const source_type& source() const&& = delete;
+
+    [[nodiscard]] model_projection clone() const {
+        return model_projection(source_.clone());
+    }
+
+    [[nodiscard]] bool empty() const noexcept
+        requires(!ruvia_model<source_type>)
+    {
+        return source_.empty();
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept
+        requires(!ruvia_model<source_type>)
+    {
+        return source_.size();
+    }
+
+    friend bool operator==(const model_projection& left, const model_projection& right) {
+        const auto equal = [](const auto& a, const auto& b) {
+            return project_fields_view<target_type>(a) == project_fields_view<target_type>(b);
+        };
+        if constexpr (ruvia_model<source_type>) {
+            return equal(left.source_, right.source_);
+        } else {
+            return std::equal(left.source_.begin(), left.source_.end(), right.source_.begin(), right.source_.end(), equal);
+        }
+    }
+
+private:
+    source_type source_;
+};
+
+template <ruvia_model target_type, detail::projectable_model_source source_type>
+[[nodiscard]] model_projection_view<target_type, source_type> project_as(const source_type& source RUVIA_LIFETIMEBOUND) noexcept {
+    return model_projection_view<target_type, source_type>(source);
+}
+
+template <ruvia_model target_type, typename arg_type>
+    requires(!std::is_lvalue_reference_v<arg_type> &&
+        !std::is_const_v<std::remove_reference_t<arg_type>> &&
+        detail::projectable_model_source<std::remove_cvref_t<arg_type>>)
+[[nodiscard]] model_projection<target_type, std::remove_cvref_t<arg_type>> project_as(arg_type&& source) noexcept(std::is_nothrow_move_constructible_v<std::remove_cvref_t<arg_type>>) {
+    return model_projection<target_type, std::remove_cvref_t<arg_type>>(std::move(source));
+}
+
+template <ruvia_model target_type, detail::projectable_model_source source_type>
+void project_as(const source_type&&) = delete;
+
+template <ruvia_model target_type, ruvia_model source_type, std::size_t extent>
+[[nodiscard]] constexpr model_projection_view<target_type, std::span<const source_type, extent>> project_as(std::span<const source_type, extent> source) noexcept {
+    return model_projection_view<target_type, std::span<const source_type, extent>>(source);
+}
+
+namespace detail {
+
+template <ruvia_model target_type, borrowable_projectable_source source_type>
+inline constexpr bool is_model_output_view<model_projection_view<target_type, source_type>> = true;
+
+template <ruvia_model target_type, borrowable_projectable_source source_type>
+struct model_output_traits<model_projection_view<target_type, source_type>> final : std::true_type {
+    template <typename output_type>
+    static void append(output_type& output, model_projection_view<target_type, source_type> projection) {
+        const auto write = [&output](const auto& row) {
+            append_json_value(output, project_fields_view<target_type>(row));
+        };
+        if constexpr (ruvia_model<source_type>) {
+            write(projection.source());
+        } else {
+            append_json_sequence(output, projection.source(), write);
+        }
+    }
+};
+
+template <ruvia_model target_type, projectable_model_source source_type>
+struct model_output_traits<model_projection<target_type, source_type>> final : std::true_type {
+    template <typename output_type>
+    static void append(output_type& output, const model_projection<target_type, source_type>& projection) {
+        const auto write = [&output](const auto& row) {
+            append_json_value(output, project_fields_view<target_type>(row));
+        };
+        if constexpr (ruvia_model<source_type>) {
+            write(projection.source());
+        } else {
+            append_json_sequence(output, projection.source(), write);
+        }
+    }
+};
+
+}  // namespace detail
 
 }  // namespace ruvia

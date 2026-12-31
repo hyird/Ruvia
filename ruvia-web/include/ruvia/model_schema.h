@@ -120,6 +120,15 @@ struct field_decimal_number final {
     using ruvia_model_option_marker_type = void;
 };
 
+struct field_primary_key final {
+    using ruvia_model_option_marker_type = void;
+};
+
+struct field_raw_json final {
+    using ruvia_raw_json_option_marker_type = void;
+    using ruvia_model_option_marker_type = void;
+};
+
 template <bytes_encoding encoding_value>
 struct field_bytes_encoding final {
     using ruvia_bytes_codec_marker_type = void;
@@ -205,6 +214,24 @@ template <typename rule_type>
 }
 
 template <typename rule_type>
+[[nodiscard]] constexpr bool is_raw_json_option() noexcept {
+    using unwrapped_rule_type = std::remove_cvref_t<rule_type>;
+    return requires { typename unwrapped_rule_type::ruvia_raw_json_option_marker_type; };
+}
+
+template <typename rule_type>
+[[nodiscard]] constexpr bool is_read_only_option() noexcept {
+    using unwrapped_rule_type = std::remove_cvref_t<rule_type>;
+    return requires { typename unwrapped_rule_type::ruvia_read_only_option_marker_type; };
+}
+
+template <typename item_type>
+[[nodiscard]] constexpr bool is_model_extension_option() noexcept {
+    using unwrapped_type = std::remove_cvref_t<item_type>;
+    return requires { typename unwrapped_type::ruvia_model_extension_slot_type; };
+}
+
+template <typename rule_type>
 [[nodiscard]] constexpr bool is_model_option() noexcept {
     using unwrapped_rule_type = std::remove_cvref_t<rule_type>;
     return requires { typename unwrapped_rule_type::ruvia_model_option_marker_type; };
@@ -250,6 +277,27 @@ struct model_access final {
     template <std::size_t index, typename model_type>
     [[nodiscard]] static decltype(auto) slot(model_type& value) noexcept {
         return value.fields_.template slot<index>();
+    }
+
+    template <std::size_t index, typename model_type>
+    [[nodiscard]] static const auto& direct_value(const model_type& value) {
+        const auto field_slot = value.fields_.template slot<index>();
+        return field_slot.direct_value();
+    }
+
+    template <std::size_t index, typename model_type>
+    [[nodiscard]] static decltype(auto) take_direct(model_type&& value) {
+        return std::move(value.fields_).template take_direct<index>();
+    }
+
+    template <typename model_type, typename visitor_type>
+    static constexpr void visit_extensions(model_type& value, visitor_type&& visitor) {
+        value.extensions_.visit(std::forward<visitor_type>(visitor));
+    }
+
+    template <fixed_string name, typename model_type>
+    [[nodiscard]] static decltype(auto) extension(model_type& value) noexcept {
+        return value.extensions_.template slot_by_name<name>();
     }
 
     template <typename... descriptor_types>
@@ -541,7 +589,18 @@ private:
         } else if constexpr (is_model_sequence<t_type>) {
             using element_type = typename t_type::value_type;
             bool valid = true;
-            if constexpr (contains_model<element_type>()) {
+            if constexpr (is_optional_v<element_type>) {
+                using inner_type = typename is_optional_type<element_type>::value_type;
+                if constexpr (contains_model<inner_type>()) {
+                    std::size_t index = 0;
+                    for (const auto& element : value) {
+                        const model_path item_path(path, index++);
+                        if (element && !validate_value_structure(*element, item_path, sink)) {
+                            valid = false;
+                        }
+                    }
+                }
+            } else if constexpr (contains_model<element_type>()) {
                 std::size_t index = 0;
                 for (const auto& element : value) {
                     const model_path item_path(path, index++);
@@ -582,7 +641,18 @@ private:
                 });
             } else if constexpr (is_model_sequence<t_type>) {
                 using element_type = typename t_type::value_type;
-                if constexpr (has_non_recursive_rules<element_type>()) {
+                if constexpr (is_optional_v<element_type>) {
+                    using inner_type = typename is_optional_type<element_type>::value_type;
+                    if constexpr (has_non_recursive_rules<inner_type>()) {
+                        std::size_t index = 0;
+                        for (const auto& element : value) {
+                            const model_path item_path(path, index++);
+                            if (element) {
+                                validate_nested_field_rules(*element, item_path, sink, allow_model_validators);
+                            }
+                        }
+                    }
+                } else if constexpr (has_non_recursive_rules<element_type>()) {
                     std::size_t index = 0;
                     for (const auto& element : value) {
                         const model_path item_path(path, index++);
@@ -639,7 +709,11 @@ class model_options final {
     }
 
 public:
+    using all_options_tuple = std::tuple<option_types...>;
     static constexpr bool nullable = (std::is_same_v<option_types, ::ruvia::field_nullable> || ... || false);
+    static constexpr bool primary_key = (std::is_same_v<option_types, ::ruvia::field_primary_key> || ... || false);
+    static constexpr bool read_only = (is_read_only_option<option_types>() || ... || false);
+    static constexpr bool raw_json = (is_raw_json_option<option_types>() || ... || false);
     static constexpr bool has_initial = (is_initial_rule<option_types>() || ... || false);
     static constexpr bool has_default = (is_default_rule<option_types>() || ... || false);
     static constexpr bool has_bytes_codec = (is_bytes_codec_option<option_types>() || ... || false);
@@ -816,6 +890,11 @@ void store_field_value(value_type&& value, store_type&& store) {
         field.assign(std::forward<value_type>(value));
         store(std::move(field));
     } else if constexpr (detail::is_ruvia_string<field_type> && std::is_convertible_v<value_type&&, std::string_view> && !std::is_same_v<raw_input_type, field_type>) {
+        if constexpr (std::is_pointer_v<raw_input_type>) {
+            if (value == nullptr) {
+                throw std::invalid_argument("model string value must not be null");
+            }
+        }
         field_type field;
         field.assign(std::string_view(std::forward<value_type>(value)));
         store(std::move(field));
@@ -842,12 +921,14 @@ template <std::size_t field_count>
 struct model_bitsets final {
     std::bitset<field_count> present_{};
     std::bitset<field_count> state_{};
+    std::bitset<field_count> dirty_{};
 
     friend bool operator==(const model_bitsets&, const model_bitsets&) noexcept = default;
 
     void reset() noexcept {
         present_.reset();
         state_.reset();
+        dirty_.reset();
     }
 };
 
@@ -884,6 +965,9 @@ public:
     static constexpr bytes_encoding binary_encoding = options_type::binary_encoding;
     static constexpr bool stringify_int64 = options_type::stringify_int64;
     static constexpr bool decimal_number = options_type::decimal_number;
+    static constexpr bool raw_json = options_type::raw_json;
+    static constexpr bool read_only = options_type::read_only;
+    static constexpr bool primary_key = options_type::primary_key;
     using storage_value_type = std::conditional_t<raw_storage, field_value_type, std::optional<field_value_type>>;
 
     model_field() noexcept(detail::is_model<field_value_type> || detail::is_tagged_variant<field_value_type> || std::is_nothrow_default_constructible_v<field_value_type>)
@@ -961,6 +1045,9 @@ public:
     static constexpr bytes_encoding binary_encoding = field_type::binary_encoding;
     static constexpr bool stringify_int64 = field_type::stringify_int64;
     static constexpr bool decimal_number = field_type::decimal_number;
+    static constexpr bool raw_json = field_type::raw_json;
+    static constexpr bool read_only = field_type::read_only;
+    static constexpr bool primary_key = field_type::primary_key;
 
     model_field_slot(field_ref_type field, bitsets_ref_type bitsets) noexcept :
         field_(field),
@@ -1031,6 +1118,7 @@ public:
                 bitsets_.state_[field_index] = true;
             }
             bitsets_.present_[field_index] = true;
+            bitsets_.dirty_[field_index] = true;
             return field_.value_;
         } else {
             if (!field_.value_) {
@@ -1040,6 +1128,7 @@ public:
                 bitsets_.state_[field_index] = false;
             }
             bitsets_.present_[field_index] = true;
+            bitsets_.dirty_[field_index] = true;
             return *field_.value_;
         }
     }
@@ -1057,6 +1146,7 @@ public:
         requires(!is_const && nullable)
     {
         bitsets_.present_[field_index] = true;
+        bitsets_.dirty_[field_index] = true;
         assign_null();
     }
 
@@ -1064,6 +1154,7 @@ public:
         requires(!is_const)
     {
         bitsets_.present_[field_index] = false;
+        bitsets_.dirty_[field_index] = false;
         reset_value();
     }
 
@@ -1113,6 +1204,7 @@ public:
         requires(!is_const && nullable)
     {
         bitsets_.present_[field_index] = true;
+        bitsets_.dirty_[field_index] = true;
         assign_null();
     }
 
@@ -1121,6 +1213,7 @@ public:
     {
         store_value(std::move(parsed));
         bitsets_.present_[field_index] = true;
+        bitsets_.dirty_[field_index] = true;
     }
 
 private:
@@ -1130,6 +1223,7 @@ private:
             static_assert(nullable, "setting null requires RUVIA_NULLABLE");
             if constexpr (track_presence) {
                 bitsets_.present_[field_index] = true;
+                bitsets_.dirty_[field_index] = true;
             }
             assign_null();
         } else {
@@ -1138,6 +1232,7 @@ private:
                     if constexpr (nullable) {
                         if constexpr (track_presence) {
                             bitsets_.present_[field_index] = true;
+                            bitsets_.dirty_[field_index] = true;
                         }
                         assign_null();
                         return;
@@ -1154,6 +1249,7 @@ private:
                 store_value(std::move(converted));
                 if constexpr (track_presence) {
                     bitsets_.present_[field_index] = true;
+                    bitsets_.dirty_[field_index] = true;
                 }
             });
         }
@@ -1295,6 +1391,12 @@ using model_descriptor_tuple_type = std::conditional_t<is_field_descriptor<item_
 template <typename item_type>
 using model_validator_tuple_type = std::conditional_t<is_model_level_validate<item_type>(), std::tuple<item_type>, std::tuple<>>;
 
+template <typename item_type>
+using model_level_option_tuple_type = std::conditional_t<is_model_level_option<item_type>(), std::tuple<item_type>, std::tuple<>>;
+
+template <typename item_type>
+using model_extension_tuple_type = std::conditional_t<is_model_extension_option<item_type>(), std::tuple<item_type>, std::tuple<>>;
+
 template <typename... item_types>
 struct extract_model_schema;
 
@@ -1308,7 +1410,7 @@ struct tuple_to_model_schema<std::tuple<descriptor_types...>> final {
 template <typename... item_types>
 struct extract_model_schema final {
     static_assert(((is_field_descriptor<item_types>() || is_model_level_option<item_types>()) && ... && true),
-        "RUVIA_MODEL arguments must be field descriptors, RUVIA_MODEL_NAMING, or RUVIA_MODEL_VALIDATE");
+        "RUVIA_MODEL arguments must be field descriptors or model-level options");
     static_assert(((is_model_level_naming<item_types>() ? 1 : 0) + ... + 0) <= 1, "RUVIA_MODEL accepts at most one RUVIA_MODEL_NAMING");
 
     template <typename t_type>
@@ -1329,6 +1431,126 @@ struct extract_model_schema final {
     using descriptors_tuple = decltype(std::tuple_cat(std::tuple<>{}, std::declval<model_descriptor_tuple_type<item_types>>()...));
     using schema_type = typename tuple_to_model_schema<descriptors_tuple>::type;
     using validators_tuple = decltype(std::tuple_cat(std::tuple<>{}, std::declval<model_validator_tuple_type<item_types>>()...));
+    using model_options_tuple = decltype(std::tuple_cat(std::tuple<>{}, std::declval<model_level_option_tuple_type<item_types>>()...));
+    using extensions_tuple = decltype(std::tuple_cat(std::tuple<>{}, std::declval<model_extension_tuple_type<item_types>>()...));
+};
+
+template <typename... ext_types>
+class model_extension_storage final {
+    using slot_tuple = std::tuple<typename ext_types::ruvia_model_extension_slot_type...>;
+
+    template <fixed_string target_name>
+    [[nodiscard]] static consteval std::size_t index_of() noexcept {
+        const std::array<std::string_view, sizeof...(ext_types)> names{ext_types::name.view()...};
+        return fixed_name_index(names, target_name.view());
+    }
+
+public:
+    static constexpr std::size_t count = sizeof...(ext_types);
+
+    template <fixed_string target_name>
+    static constexpr bool has_name = (std::size_t{target_name == ext_types::name} + ... + 0) == 1;
+
+    model_extension_storage() noexcept = default;
+    model_extension_storage(const model_extension_storage&) = delete;
+    model_extension_storage& operator=(const model_extension_storage&) = delete;
+    model_extension_storage(model_extension_storage&&) noexcept = default;
+    model_extension_storage& operator=(model_extension_storage&&) noexcept = default;
+    ~model_extension_storage() = default;
+
+    [[nodiscard]] model_extension_storage clone_storage() const {
+        return clone_impl(std::index_sequence_for<ext_types...>{});
+    }
+
+    friend bool operator==(const model_extension_storage& left, const model_extension_storage& right) {
+        return equal_impl(left, right, std::index_sequence_for<ext_types...>{});
+    }
+
+    template <fixed_string target_name>
+    [[nodiscard]] auto& slot_by_name() & noexcept {
+        return std::get<index_of<target_name>()>(slots_);
+    }
+
+    template <fixed_string target_name>
+    [[nodiscard]] const auto& slot_by_name() const& noexcept {
+        return std::get<index_of<target_name>()>(slots_);
+    }
+
+    template <typename visitor_type>
+    void visit(visitor_type&& visitor) {
+        visit_impl(visitor, std::index_sequence_for<ext_types...>{});
+    }
+
+    template <typename visitor_type>
+    void visit(visitor_type&& visitor) const {
+        visit_impl(visitor, std::index_sequence_for<ext_types...>{});
+    }
+
+private:
+    template <std::size_t... indices>
+    [[nodiscard]] model_extension_storage clone_impl(std::index_sequence<indices...>) const {
+        model_extension_storage copy;
+        ((std::get<indices>(copy.slots_) = std::get<indices>(slots_).clone()), ...);
+        return copy;
+    }
+
+    template <std::size_t... indices>
+    [[nodiscard]] static bool equal_impl(const model_extension_storage& left, const model_extension_storage& right, std::index_sequence<indices...>) {
+        return (std::get<indices>(left.slots_).equal(std::get<indices>(right.slots_)) && ...);
+    }
+
+    template <typename visitor_type, std::size_t... indices>
+    void visit_impl(visitor_type& visitor, std::index_sequence<indices...>) {
+        (visitor(ext_types{}, std::get<indices>(slots_)), ...);
+    }
+
+    template <typename visitor_type, std::size_t... indices>
+    void visit_impl(visitor_type& visitor, std::index_sequence<indices...>) const {
+        (visitor(ext_types{}, std::get<indices>(slots_)), ...);
+    }
+
+    slot_tuple slots_{};
+};
+
+template <>
+class model_extension_storage<> final {
+public:
+    static constexpr std::size_t count = 0;
+
+    template <fixed_string>
+    static constexpr bool has_name = false;
+
+    [[nodiscard]] model_extension_storage clone_storage() const noexcept {
+        return {};
+    }
+
+    friend bool operator==(model_extension_storage, model_extension_storage) noexcept {
+        return true;
+    }
+
+    template <typename visitor_type>
+    void visit(visitor_type&&) const noexcept {}
+};
+
+template <typename tuple_type>
+struct make_model_extension_storage;
+template <typename... ext_types>
+struct make_model_extension_storage<std::tuple<ext_types...>> final {
+    using type = model_extension_storage<ext_types...>;
+};
+
+template <typename descriptors_tuple, typename extensions_tuple>
+struct unique_model_and_extension_names;
+template <typename... descriptor_types, typename... ext_types>
+struct unique_model_and_extension_names<std::tuple<descriptor_types...>, std::tuple<ext_types...>> final {
+    static consteval bool check() {
+        const std::array<std::string_view, sizeof...(descriptor_types) + sizeof...(ext_types)> names{
+            descriptor_types::source_name.view()...,
+            ext_types::name.view()...,
+        };
+        return fixed_names_distinct(names);
+    }
+    static constexpr bool value = check();
 };
 
 template <typename tuple_type, naming_convention naming>
@@ -1485,9 +1707,85 @@ public:
     }
 
     template <fixed_string field>
+    static constexpr bool has_field = (std::size_t{field == descriptor_types::source_name} + ... + 0) == 1;
+
+    template <fixed_string field>
+    [[nodiscard]] const auto* try_get() const& noexcept RUVIA_LIFETIMEBOUND {
+        constexpr auto index = model_field_index<field, descriptor_types...>();
+        using slot_type = std::tuple_element_t<index, field_tuple>;
+        const auto& stored = std::get<index>(fields_);
+        if constexpr (slot_type::raw_storage) {
+            return bitsets_.state_[index] ? std::addressof(stored.value_) : nullptr;
+        } else {
+            return stored.value_ ? std::addressof(*stored.value_) : nullptr;
+        }
+    }
+
+    template <std::size_t index>
+    [[nodiscard]] decltype(auto) take_direct() && {
+        using slot_type = std::tuple_element_t<index, field_tuple>;
+        using value_type = typename slot_type::value_type;
+        auto source = slot<index>();
+        if (!source.has_value()) {
+            throw std::logic_error("model field has no value");
+        }
+        auto& stored = std::get<index>(fields_).value_;
+        if constexpr (slot_type::raw_storage) {
+            value_type taken(std::move(stored));
+            source.reset();
+            return taken;
+        } else {
+            value_type taken(std::move(*stored));
+            source.reset();
+            return taken;
+        }
+    }
+
+    template <fixed_string field>
     [[nodiscard]] bool is_present() const noexcept {
         constexpr auto index = model_field_index<field, descriptor_types...>();
         return bitsets_.present_[index];
+    }
+
+    template <fixed_string field>
+    [[nodiscard]] bool is_dirty() const noexcept {
+        constexpr auto index = model_field_index<field, descriptor_types...>();
+        return bitsets_.dirty_[index];
+    }
+
+    [[nodiscard]] bool is_dirty() const noexcept {
+        if constexpr (field_count_value == 0) {
+            return false;
+        } else {
+            return bitsets_.dirty_.any();
+        }
+    }
+
+    [[nodiscard]] bool is_column_dirty(std::size_t index) const noexcept {
+        if constexpr (field_count_value == 0) {
+            (void)index;
+            return false;
+        } else {
+            return index < field_count_value && bitsets_.dirty_[index];
+        }
+    }
+
+    template <fixed_string field>
+    void mark_dirty() & noexcept {
+        constexpr auto index = model_field_index<field, descriptor_types...>();
+        bitsets_.dirty_[index] = true;
+    }
+
+    void clear_dirty() & noexcept {
+        if constexpr (field_count_value > 0) {
+            bitsets_.dirty_.reset();
+        }
+    }
+
+    template <fixed_string field>
+    void clear_dirty() & noexcept {
+        constexpr auto index = model_field_index<field, descriptor_types...>();
+        bitsets_.dirty_[index] = false;
     }
 
     template <fixed_string field>
@@ -1537,7 +1835,6 @@ public:
     }
 
     template <fixed_string field>
-        requires(!std::tuple_element_t<model_field_index<field, descriptor_types...>(), std::tuple<descriptor_types...>>::required)
     void reset() & noexcept {
         constexpr auto index = model_field_index<field, descriptor_types...>();
         slot<index>().reset();
@@ -1659,11 +1956,19 @@ template <typename derived_type, typename... item_types>
 class model_base {
     using extracted_type = detail::extract_model_schema<item_types...>;
     using storage_type = typename detail::make_model_storage_from_tuple<typename extracted_type::descriptors_tuple, extracted_type::naming>::type;
+    using extension_storage_type = typename detail::make_model_extension_storage<typename extracted_type::extensions_tuple>::type;
+
+    template <fixed_string field>
+    static constexpr bool is_field_name = storage_type::template has_field<field>;
+    template <fixed_string field>
+    static constexpr bool is_extension_name = extension_storage_type::template has_name<field>;
 
 public:
     static constexpr naming_convention ruvia_model_naming = extracted_type::naming;
     using ruvia_model_schema_type = typename extracted_type::schema_type;
     using ruvia_model_validators_type = typename extracted_type::validators_tuple;
+    using ruvia_model_options_type = typename extracted_type::model_options_tuple;
+    using ruvia_model_extensions_type = typename extracted_type::extensions_tuple;
 
     model_base() noexcept(!storage_type::has_initial && std::is_nothrow_default_constructible_v<storage_type>) {
         check_schema();
@@ -1679,21 +1984,50 @@ public:
     ~model_base() = default;
 
     [[nodiscard]] derived_type clone() const {
-        return from_storage(fields_.clone_storage());
+        return from_storage(fields_.clone_storage(), extensions_.clone_storage());
     }
 
     // A defaulted comparison would look up field operators while recursive
     // alternatives may still be incomplete. Defer that lookup until use.
     friend bool operator==(const model_base& left, const model_base& right) {
-        return left.fields_ == right.fields_;
+        return left.fields_ == right.fields_ && left.extensions_ == right.extensions_;
     }
 
     template <fixed_string field>
     [[nodiscard]] decltype(auto) get() const& RUVIA_LIFETIMEBOUND {
-        return fields_.template get<field>();
+        if constexpr (is_extension_name<field>) {
+            return extensions_.template slot_by_name<field>().get();
+        } else {
+            return fields_.template get<field>();
+        }
     }
     template <fixed_string field>
     [[nodiscard]] decltype(auto) get() const&& = delete;
+
+    template <fixed_string field>
+    [[nodiscard]] const auto* try_get() const& noexcept RUVIA_LIFETIMEBOUND {
+        if constexpr (is_extension_name<field>) {
+            return extensions_.template slot_by_name<field>().try_get();
+        } else {
+            return fields_.template try_get<field>();
+        }
+    }
+    template <fixed_string field>
+    const auto* try_get() const&& = delete;
+
+    template <fixed_string field, typename fallback_type>
+    [[nodiscard]] auto get_or(fallback_type&& fallback) const {
+        using value_type = std::remove_cvref_t<decltype(*try_get<field>())>;
+        static_assert(std::same_as<std::remove_cvref_t<fallback_type>, value_type> || std::constructible_from<value_type, fallback_type&&>);
+        if (const auto* value = try_get<field>()) {
+            return detail::clone_model_value(*value);
+        }
+        if constexpr (std::same_as<std::remove_cvref_t<fallback_type>, value_type> && !std::same_as<fallback_type, value_type>) {
+            return detail::clone_model_value(fallback);
+        } else {
+            return value_type(std::forward<fallback_type>(fallback));
+        }
+    }
 
     template <fixed_string field>
     [[nodiscard]] decltype(auto) optional() const& noexcept RUVIA_LIFETIMEBOUND {
@@ -1704,48 +2038,114 @@ public:
 
     template <fixed_string field>
     [[nodiscard]] decltype(auto) take() && {
-        return std::move(fields_).template take<field>();
+        if constexpr (is_extension_name<field>) {
+            return std::move(extensions_.template slot_by_name<field>()).take();
+        } else {
+            return std::move(fields_).template take<field>();
+        }
     }
 
     template <fixed_string field>
     [[nodiscard]] bool is_present() const noexcept {
-        return fields_.template is_present<field>();
+        if constexpr (is_extension_name<field>) {
+            return extensions_.template slot_by_name<field>().is_present();
+        } else {
+            return fields_.template is_present<field>();
+        }
     }
 
     template <fixed_string field>
     [[nodiscard]] bool is_null() const noexcept {
-        return fields_.template is_null<field>();
+        if constexpr (is_extension_name<field>) {
+            return extensions_.template slot_by_name<field>().is_null();
+        } else {
+            return fields_.template is_null<field>();
+        }
     }
 
     template <fixed_string field>
     [[nodiscard]] bool has_value() const noexcept {
-        return fields_.template has_value<field>();
+        if constexpr (is_extension_name<field>) {
+            return extensions_.template slot_by_name<field>().has_value();
+        } else {
+            return fields_.template has_value<field>();
+        }
+    }
+
+    [[nodiscard]] bool is_dirty() const noexcept {
+        return fields_.is_dirty();
+    }
+
+    template <fixed_string field>
+    [[nodiscard]] bool is_dirty() const noexcept {
+        return fields_.template is_dirty<field>();
+    }
+
+    [[nodiscard]] bool is_column_dirty(std::size_t index) const noexcept {
+        return fields_.is_column_dirty(index);
+    }
+
+    template <fixed_string field>
+    derived_type& mark_dirty() & noexcept RUVIA_LIFETIMEBOUND {
+        fields_.template mark_dirty<field>();
+        return static_cast<derived_type&>(*this);
+    }
+
+    derived_type& clear_dirty() & noexcept RUVIA_LIFETIMEBOUND {
+        fields_.clear_dirty();
+        return static_cast<derived_type&>(*this);
+    }
+
+    template <fixed_string field>
+    derived_type& clear_dirty() & noexcept RUVIA_LIFETIMEBOUND {
+        fields_.template clear_dirty<field>();
+        return static_cast<derived_type&>(*this);
     }
 
     template <fixed_string field, typename value_type>
-        requires requires(storage_type& storage, value_type&& value) { storage.template set<field>(std::forward<value_type>(value)); }
+        requires(is_extension_name<field> || requires(storage_type& storage, value_type&& value) { storage.template set<field>(std::forward<value_type>(value)); })
     derived_type& set(value_type&& value) & RUVIA_LIFETIMEBOUND {
-        fields_.template set<field>(std::forward<value_type>(value));
+        if constexpr (is_extension_name<field>) {
+            extensions_.template slot_by_name<field>().set(std::forward<value_type>(value));
+        } else {
+            fields_.template set<field>(std::forward<value_type>(value));
+        }
         return static_cast<derived_type&>(*this);
     }
 
     template <fixed_string field>
-        requires requires(storage_type& storage) { storage.template set_null<field>(); }
+        requires(
+            (is_extension_name<field> && requires(extension_storage_type& ext) { ext.template slot_by_name<field>().set_null(); }) ||
+            (!is_extension_name<field> && requires(storage_type& storage) { storage.template set_null<field>(); }))
     derived_type& set_null() & noexcept RUVIA_LIFETIMEBOUND {
-        fields_.template set_null<field>();
+        if constexpr (is_extension_name<field>) {
+            extensions_.template slot_by_name<field>().set_null();
+        } else {
+            fields_.template set_null<field>();
+        }
         return static_cast<derived_type&>(*this);
     }
 
     template <fixed_string field>
-        requires requires(storage_type& storage) { storage.template ensure<field>(); }
+        requires(
+            (is_extension_name<field> && requires(extension_storage_type& ext) { ext.template slot_by_name<field>().ensure(); }) ||
+            (!is_extension_name<field> && requires(storage_type& storage) { storage.template ensure<field>(); }))
     [[nodiscard]] decltype(auto) ensure() & RUVIA_LIFETIMEBOUND {
-        return fields_.template ensure<field>();
+        if constexpr (is_extension_name<field>) {
+            return extensions_.template slot_by_name<field>().ensure();
+        } else {
+            return fields_.template ensure<field>();
+        }
     }
 
     template <fixed_string field>
-        requires requires(storage_type& storage) { storage.template reset<field>(); }
+        requires(is_extension_name<field> || is_field_name<field>)
     derived_type& reset() & noexcept RUVIA_LIFETIMEBOUND {
-        fields_.template reset<field>();
+        if constexpr (is_extension_name<field>) {
+            extensions_.template slot_by_name<field>().reset();
+        } else {
+            fields_.template reset<field>();
+        }
         return static_cast<derived_type&>(*this);
     }
 
@@ -1763,13 +2163,16 @@ private:
         check_schema();
     }
 
-    explicit model_base(storage_type&& fields) noexcept :
-        fields_(std::move(fields)) {}
+    model_base(storage_type&& fields, extension_storage_type&& extensions) noexcept :
+        fields_(std::move(fields)),
+        extensions_(std::move(extensions)) {}
 
     // Deferred to member bodies: the derived type and recursive field types are complete only there.
     static void check_schema() noexcept {
         static_assert(std::is_base_of_v<model_base, derived_type> && std::is_aggregate_v<derived_type> && sizeof(derived_type) == sizeof(model_base),
             "model_base requires `struct name final : model_base<name, ...> {};` without data members or constructors");
+        static_assert(detail::unique_model_and_extension_names<typename extracted_type::descriptors_tuple, typename extracted_type::extensions_tuple>::value,
+            "RUVIA_MODEL field and extension names must be unique");
         detail::validate_model_schema(ruvia_model_schema_type{});
     }
 
@@ -1777,11 +2180,12 @@ private:
         return derived_type{model_base(detail::empty_model_tag{})};
     }
 
-    [[nodiscard]] static derived_type from_storage(storage_type&& fields) {
-        return derived_type{model_base(std::move(fields))};
+    [[nodiscard]] static derived_type from_storage(storage_type&& fields, extension_storage_type&& extensions) {
+        return derived_type{model_base(std::move(fields), std::move(extensions))};
     }
 
     storage_type fields_;
+    [[no_unique_address]] extension_storage_type extensions_{};
 };
 
 template <ruvia_model model_type>
@@ -1864,6 +2268,8 @@ template <std::size_t n>
 #define RUVIA_EMIT_NULL ::ruvia::field_emit_null
 #define RUVIA_STRINGIFY_INT64 ::ruvia::field_stringify_int64
 #define RUVIA_DECIMAL_NUMBER ::ruvia::field_decimal_number
+#define RUVIA_PK ::ruvia::field_primary_key
+#define RUVIA_RAW_JSON ::ruvia::field_raw_json
 #define RUVIA_BYTES_BASE64 ::ruvia::field_bytes_encoding<::ruvia::bytes_encoding::base64>
 #define RUVIA_BYTES_BASE64URL ::ruvia::field_bytes_encoding<::ruvia::bytes_encoding::base64url>
 #define RUVIA_BYTES_HEX ::ruvia::field_bytes_encoding<::ruvia::bytes_encoding::hex>

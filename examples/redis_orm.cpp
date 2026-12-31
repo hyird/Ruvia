@@ -28,7 +28,7 @@
 
 namespace ruvia::examples::redis_orm_example {
 
-RUVIA_REDIS_ENTITY(cached_user, "users", RUVIA_REDIS_COLUMN(id, ruvia::model_string, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, ruvia::model_string), RUVIA_REDIS_COLUMN(age, std::uint32_t));
+RUVIA_MODEL(cached_user, RUVIA_REDIS_PREFIX("users"), RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_REQUIRED_FIELD(age, std::uint32_t));
 
 // Validated once and shared read-only by every worker; repositories borrow it.
 [[nodiscard]] const ruvia::redis_search_mapping<cached_user>& cached_user_mapping() {
@@ -64,7 +64,7 @@ public:
         co_return ruvia::response::json(response, {.status_ = ruvia::http_status::created});
     }
     ruvia::task<ruvia::http_response> find(ruvia::buffered_context& c) {
-        auto user_value = co_await ruvia::redis(c).repository<cached_user>(cached_user_mapping()).find_first({.where_ = cached_user::column<"id">() == c.request().param("id").value_or("")});
+        auto user_value = co_await ruvia::redis(c).repository<cached_user>(cached_user_mapping()).find_first({.where_ = ruvia::redis_column<cached_user, "id">() == c.request().param("id").value_or("")});
         if (!user_value) {
             co_return ruvia::response::error({.status_ = ruvia::http_status::not_found, .message_ = "user not found"});
         }
@@ -73,7 +73,7 @@ public:
         co_return ruvia::response::json(response);
     }
     ruvia::task<ruvia::http_response> adults(ruvia::buffered_context& c) {
-        const ruvia::redis_find_options find_options{.where_ = cached_user::column<"age">() >= 18, .order_ = cached_user::column<"name">().asc(), .limit_ = 20};
+        const ruvia::redis_find_options find_options{.where_ = ruvia::redis_column<cached_user, "age">() >= 18, .order_ = ruvia::redis_column<cached_user, "name">().asc(), .limit_ = 20};
         auto users = co_await ruvia::redis(c).repository<cached_user>(cached_user_mapping()).find(find_options);
         cached_users_response response;
         auto& output = response.ensure<"users">();

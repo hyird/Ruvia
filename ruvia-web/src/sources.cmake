@@ -201,7 +201,6 @@ if(RUVIA_ENABLE_DATABASE OR RUVIA_ENABLE_REDIS)
             src/data/slot_pool.cpp
             src/entity/entity_storage.cpp
         PUBLIC_HEADERS
-            include/ruvia/entity_interop.h
             include/ruvia/entity_storage.h
     )
 endif()

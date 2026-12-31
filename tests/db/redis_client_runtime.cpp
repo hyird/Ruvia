@@ -52,7 +52,7 @@ using redis_client_test::with_scripted_redis;
 using redis_repository_core_tests::with_live_redis_repository;
 using ruvia::test::redis_bulk_reply;
 
-RUVIA_REDIS_ENTITY(client_user, "client_users", RUVIA_REDIS_COLUMN(id, ruvia::model_string, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, ruvia::model_string));
+RUVIA_MODEL(client_user, RUVIA_REDIS_PREFIX("client_users"), RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, ruvia::model_string));
 
 class redis_peer final {
 public:
@@ -252,7 +252,7 @@ ruvia::task<void> check_commands(ruvia::redis_client& client) {
     co_await redis.ping();
     const auto retained = co_await redis.get("retained");
     const auto repo = redis.repository<client_user>();
-    const auto user = co_await repo.find_first({.where_ = client_user::column<"id">() == "1"});
+    const auto user = co_await repo.find_first({.where_ = ruvia::redis_column<client_user, "id">() == "1"});
     EXPECT_TRUE(retained.has_value() && user.has_value());
     std::string mutable_ping(128, 'm');
     auto cold_ping = redis.ping(mutable_ping);

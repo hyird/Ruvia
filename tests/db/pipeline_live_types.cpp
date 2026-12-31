@@ -21,19 +21,19 @@
 #include "ruvia/db_executor.h"
 #include "ruvia/db_pg_query.h"
 #include "ruvia/db_query.h"
+#include "ruvia/model_containers.h"
 
 namespace pipeline_test {
 enum class shape_state : std::uint8_t { cold,
     quoted,
     null_label };
 RUVIA_ENUM(shape_state, RUVIA_ENUM_VALUE(shape_state::cold, "cold"), RUVIA_ENUM_VALUE(shape_state::quoted, R"(comma,quote"slash\)"), RUVIA_ENUM_VALUE(shape_state::null_label, "NULL"));
-using shape_states = std::vector<std::optional<shape_state>>;
-constexpr ruvia::db_column_options nullable_shape_field{.nullable_ = true};
-RUVIA_DB_PROJECTION(prepared_shape,
-    ruvia::db_column<"point", std::string, nullable_shape_field>,
-    ruvia::db_column<"states", shape_states, nullable_shape_field>,
-    ruvia::db_column<"score", int, nullable_shape_field>,
-    ruvia::db_column<"state", shape_state, nullable_shape_field>);
+using shape_states = ruvia::model_array<std::optional<shape_state>>;
+RUVIA_MODEL(prepared_shape,
+    RUVIA_REQUIRED_FIELD(point, ruvia::model_string, RUVIA_NULLABLE),
+    RUVIA_REQUIRED_FIELD(states, shape_states, RUVIA_NULLABLE),
+    RUVIA_REQUIRED_FIELD(score, int, RUVIA_NULLABLE),
+    RUVIA_REQUIRED_FIELD(state, shape_state, RUVIA_NULLABLE));
 }  // namespace pipeline_test
 
 namespace {
@@ -442,15 +442,22 @@ TEST(Ruvia, db_postgresql_live_prepared_custom_types_aliases_and_error_recovery)
         const auto after = co_await db.query(sel, 1);
         EXPECT_TRUE(after.column_names().size() == 6U && after.column_names()[5] == "note" && before[0].find("note").status_ == unique_lookup_status::absent && after[0].at("note").is_null());
         const auto typed = decode_db_rows<prepared_shape>(after);
-        const shape_states exp_states{shape_state::cold, std::nullopt, shape_state::null_label, shape_state::quoted};
-        EXPECT_TRUE(typed.size() == 4U && typed[0].get<"score">() == 42 && typed[0].get<"state">() == shape_state::quoted && typed[0].get<"point">() == R"((5,"a,b"))" && typed[0].get<"states">() == exp_states);
-        EXPECT_TRUE(typed[1].get<"state">() == shape_state::null_label && typed[1].get<"states">().empty() && typed[2].is_null<"score">() && typed[3].is_null<"point">());
+        shape_states exp_states;
+        exp_states.push_back(shape_state::cold);
+        exp_states.push_back(std::nullopt);
+        exp_states.push_back(shape_state::null_label);
+        exp_states.push_back(shape_state::quoted);
+        EXPECT_TRUE(typed.size() == 4U && typed[0].get<"score">() == 42 && typed[0].get<"state">() == shape_state::quoted && typed[0].has_value<"point">() && *typed[0].get<"point">() == R"((5,"a,b"))" && typed[0].has_value<"states">() && *typed[0].get<"states">() == exp_states);
+        EXPECT_TRUE(typed[1].get<"state">() == shape_state::null_label && typed[1].has_value<"states">() && typed[1].get<"states">()->empty() && typed[2].is_null<"score">() && typed[3].is_null<"point">());
         auto st = co_await db.query_stream(sel, 1);
         EXPECT_EQ(st.column_names().size(), 6U);
         const auto sr0 = co_await st.read();
         if (sr0) {
             const auto decoded = decode_db_row<prepared_shape>(*sr0);
-            EXPECT_EQ(decoded.get<"states">(), exp_states);
+            EXPECT_TRUE(decoded.has_value<"states">());
+            if (const auto* states = decoded.try_get<"states">()) {
+                EXPECT_EQ(*states, exp_states);
+            }
         } else {
             ADD_FAILURE();
         }

@@ -7,30 +7,30 @@
 
 namespace db_repository_test {
 
-RUVIA_DB_ENTITY(
+RUVIA_MODEL(
     entity_type,
-    "items",
-    ruvia::db_column<"id", std::int64_t, ruvia::db_column_options{.primary_key_ = true}>,
-    ruvia::db_column<"name", std::string>);
+    RUVIA_DB_TABLE("items"),
+    RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK),
+    RUVIA_REQUIRED_FIELD(name, ruvia::model_string));
 
 struct child;
 struct parent;
-RUVIA_DB_ENTITY(
+RUVIA_MODEL(
     parent,
-    "parents",
-    ruvia::db_column<"id", std::int64_t, ruvia::db_column_options{.primary_key_ = true}>,
-    ruvia::db_one_to_many<"children", child, "parent">);
-RUVIA_DB_ENTITY(
+    RUVIA_DB_TABLE("parents"),
+    RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK),
+    RUVIA_DB_ONE_TO_MANY(children, child, parent));
+RUVIA_MODEL(
     child,
-    "children",
-    ruvia::db_column<"id", std::int64_t, ruvia::db_column_options{.primary_key_ = true}>,
-    ruvia::db_column<"parent_id", std::int64_t>,
-    ruvia::db_many_to_one<"parent", parent, ruvia::db_join_column<"parent_id", "id">>);
+    RUVIA_DB_TABLE("children"),
+    RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK),
+    RUVIA_REQUIRED_FIELD(parent_id, std::int64_t),
+    RUVIA_DB_MANY_TO_ONE(parent, parent, RUVIA_DB_JOIN_COLUMN(parent_id, id)));
 
-RUVIA_DB_PROJECTION(
+RUVIA_MODEL(
     item_summary,
-    RUVIA_DB_COLUMN(id, std::int64_t),
-    RUVIA_DB_COLUMN(label, std::string),
-    RUVIA_DB_COLUMN(rank, std::int64_t));
+    RUVIA_REQUIRED_FIELD(id, std::int64_t),
+    RUVIA_REQUIRED_FIELD(label, ruvia::model_string),
+    RUVIA_REQUIRED_FIELD(rank, std::int64_t));
 
 }  // namespace db_repository_test

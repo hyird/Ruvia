@@ -57,6 +57,7 @@ using json_string_output = function_ref<std::string*(std::size_t, bool)>;
 [[nodiscard]] bool skip_json_array_impl(std::string_view& input, std::size_t depth, bool (*consume_element)(void*) noexcept, bool (*consume_token)(void*) noexcept, void* context) noexcept;
 [[nodiscard]] bool skip_json_object_impl(std::string_view& input, std::size_t depth, bool (*consume_element)(void*) noexcept, bool (*consume_token)(void*) noexcept, void* context) noexcept;
 [[nodiscard]] bool skip_json_value_impl(std::string_view& input, std::size_t depth, bool (*consume_element)(void*) noexcept, bool (*consume_token)(void*) noexcept, void* context) noexcept;
+[[nodiscard]] std::string_view validated_raw_json(std::string_view raw);
 
 }  // namespace detail
 

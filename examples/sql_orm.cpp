@@ -29,6 +29,7 @@
 #include "ruvia/db_schema.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/middleware.h"
+#include "ruvia/model_containers.h"
 #ifdef RUVIA_ENABLE_REDIS
 #include "ruvia/redis_client.h"
 #include "ruvia/redis_executor.h"
@@ -39,9 +40,9 @@
 namespace ruvia::examples::sql_orm_example {
 using namespace ruvia;
 
-RUVIA_DB_ENTITY(device, "orm_demo_device", RUVIA_DB_COLUMN(id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_COLUMN(revision, std::int64_t, db_column_options{.default_expression_ = fixed_string{"1"}}), RUVIA_DB_COLUMN(labels, std::vector<std::string>, db_column_options{.default_expression_ = fixed_string{"ARRAY[]::text[]"}}));
-RUVIA_DB_PROJECTION(device_summary, RUVIA_DB_COLUMN(id, std::int64_t), RUVIA_DB_COLUMN(label, std::string), RUVIA_DB_COLUMN(rank, std::int64_t));
-RUVIA_DB_ENTITY(line_item, "orm_column_line_item", RUVIA_DB_COLUMN(id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(quantity, std::int64_t), RUVIA_DB_COLUMN(unit_price, std::int64_t), RUVIA_DB_COLUMN(total, std::int64_t, db_column_options{.generated_type_ = db_generated_type::stored}));
+RUVIA_MODEL(device, RUVIA_DB_TABLE("orm_demo_device"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, model_string), RUVIA_REQUIRED_FIELD(revision, std::int64_t, RUVIA_DB_DEFAULT("1")), RUVIA_REQUIRED_FIELD(labels, model_array<model_string>, RUVIA_DB_DEFAULT("ARRAY[]::text[]")));
+RUVIA_MODEL(device_summary, RUVIA_REQUIRED_FIELD(id, std::int64_t), RUVIA_REQUIRED_FIELD(label, model_string), RUVIA_REQUIRED_FIELD(rank, std::int64_t));
+RUVIA_MODEL(line_item, RUVIA_DB_TABLE("orm_column_line_item"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(quantity, std::int64_t), RUVIA_REQUIRED_FIELD(unit_price, std::int64_t), RUVIA_REQUIRED_FIELD(total, std::int64_t, RUVIA_DB_GENERATED(db_generated_type::stored)));
 
 struct department;
 struct employee;
@@ -50,14 +51,14 @@ struct user;
 struct course;
 struct student;
 
-RUVIA_DB_ENTITY(department, "orm_relations.orm_department", RUVIA_DB_COLUMN(id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_ONE_TO_MANY(employees, employee, department));
-RUVIA_DB_ENTITY(employee, "orm_relations.orm_employee", RUVIA_DB_COLUMN(id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(department_id, std::int64_t), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_MANY_TO_ONE(department, department, RUVIA_DB_JOIN_COLUMN(department_id, id)));
-RUVIA_DB_ENTITY(profile, "orm_relations.orm_profile", RUVIA_DB_COLUMN(id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(display_name, std::string), RUVIA_DB_ONE_TO_ONE(user, user, RUVIA_DB_INVERSE(profile)));
-RUVIA_DB_ENTITY(user, "orm_relations.orm_user", RUVIA_DB_COLUMN(id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(profile_id, std::int64_t), RUVIA_DB_COLUMN(login, std::string), RUVIA_DB_ONE_TO_ONE(profile, profile, RUVIA_DB_JOIN_COLUMN(profile_id, id)));
+RUVIA_MODEL(department, RUVIA_DB_TABLE("orm_relations.orm_department"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, model_string), RUVIA_DB_ONE_TO_MANY(employees, employee, department));
+RUVIA_MODEL(employee, RUVIA_DB_TABLE("orm_relations.orm_employee"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(department_id, std::int64_t), RUVIA_REQUIRED_FIELD(name, model_string), RUVIA_DB_MANY_TO_ONE(department, department, RUVIA_DB_JOIN_COLUMN(department_id, id)));
+RUVIA_MODEL(profile, RUVIA_DB_TABLE("orm_relations.orm_profile"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(display_name, model_string), RUVIA_DB_ONE_TO_ONE(user, user, RUVIA_DB_INVERSE(profile)));
+RUVIA_MODEL(user, RUVIA_DB_TABLE("orm_relations.orm_user"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(profile_id, std::int64_t), RUVIA_REQUIRED_FIELD(login, model_string), RUVIA_DB_ONE_TO_ONE(profile, profile, RUVIA_DB_JOIN_COLUMN(profile_id, id)));
 using student_course_table_type = RUVIA_DB_JOIN_TABLE("orm_relations.orm_student_course", RUVIA_DB_JOIN_COLUMNS(RUVIA_DB_JOIN_COLUMN(student_id, id)), RUVIA_DB_JOIN_COLUMNS(RUVIA_DB_JOIN_COLUMN(course_id, id)));
-RUVIA_DB_ENTITY(course, "orm_relations.orm_course", RUVIA_DB_COLUMN(id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(title, std::string), RUVIA_DB_MANY_TO_MANY(students, student, RUVIA_DB_INVERSE(courses)));
-RUVIA_DB_ENTITY(student, "orm_relations.orm_student", RUVIA_DB_COLUMN(id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_MANY_TO_MANY(courses, course, student_course_table_type));
-RUVIA_DB_ENTITY(student_course, "orm_relations.orm_student_course", RUVIA_DB_COLUMN(student_id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(course_id, std::int64_t, db_column_options{.primary_key_ = true}));
+RUVIA_MODEL(course, RUVIA_DB_TABLE("orm_relations.orm_course"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(title, model_string), RUVIA_DB_MANY_TO_MANY(students, student, RUVIA_DB_INVERSE(courses)));
+RUVIA_MODEL(student, RUVIA_DB_TABLE("orm_relations.orm_student"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, model_string), RUVIA_DB_MANY_TO_MANY(courses, course, student_course_table_type));
+RUVIA_MODEL(student_course, RUVIA_DB_TABLE("orm_relations.orm_student_course"), RUVIA_REQUIRED_FIELD(student_id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(course_id, std::int64_t, RUVIA_PK));
 
 void require(bool condition, std::string_view message) {
     if (!condition) {
@@ -68,15 +69,15 @@ void require(bool condition, std::string_view message) {
 std::vector<db_migration> migrations() {
     pg_schema schema;
     schema.create_table<device>({.if_not_exists_ = true});
-    schema.create_index(pg_index_definition{.name_ = "orm_demo_device_labels", .table_ = device::table_name(), .keys_ = {{.column_ = "labels"}}, .if_not_exists_ = true, .method_ = pg_index_method::gin});
+    schema.create_index(pg_index_definition{.name_ = "orm_demo_device_labels", .table_ = db_table_name<device>(), .keys_ = {{.column_ = "labels"}}, .if_not_exists_ = true, .method_ = pg_index_method::gin});
     pg_procedure version;
     version.begin_if(db_expr::table_column("new", "name").is_distinct_from(db_expr::table_column("old", "name")));
     version.assign("new.revision", db_expr::table_column("old", "revision") + 1);
     version.end_if();
     version.return_value(db_expr::column("new"));
     schema.create_trigger_function("orm_demo_version", version, {.replace_ = true});
-    schema.drop_trigger(device::table_name(), "orm_demo_version", {.if_exists_ = true});
-    schema.create_trigger({.name_ = "orm_demo_version", .table_ = device::table_name(), .function_ = "orm_demo_version", .events_ = {pg_trigger_event::update}});
+    schema.drop_trigger(db_table_name<device>(), "orm_demo_version", {.if_exists_ = true});
+    schema.create_trigger({.name_ = "orm_demo_version", .table_ = db_table_name<device>(), .function_ = "orm_demo_version", .events_ = {pg_trigger_event::update}});
     schema.create_table<line_item>({.generated_columns_ = {{"total", db_expr::column("quantity") * db_expr::column("unit_price")}}});
     schema.create_schema("orm_relations", {.if_not_exists_ = true});
     schema.create_table<department>();
@@ -93,11 +94,14 @@ task<void> demonstrate_crud_and_computed(db_client& db, db_client& concurrent) {
     auto exec = db.executor();
     auto devices = exec.repository<device>();
     device input;
-    input.set<"id">(1).set<"name">("Pump station").set<"revision">(1).set<"labels">(std::vector<std::string>{"telemetry", "zone-a"});
+    input.set<"id">(1).set<"name">("Pump station").set<"revision">(1);
+    auto& labels = input.ensure<"labels">();
+    labels.emplace_back("telemetry");
+    labels.emplace_back("zone-a");
     (void)co_await devices.upsert(input, "id", {.skip_update_if_no_values_changed_ = true});
 
-    const std::array order{device::column<"id">().asc()};
-    auto [found, total] = co_await devices.find_and_count({.where_ = device::column<"id">().between(1, 100) && device::column<"name">().like("%station%") && pg_column(device::column<"labels">()).array_contains({"telemetry"}), .order_ = order, .limit_ = 20});
+    const std::array order{db_column<device, "id">().asc()};
+    auto [found, total] = co_await devices.find_and_count({.where_ = db_column<device, "id">().between(1, 100) && db_column<device, "name">().like("%station%") && pg_column(db_column<device, "labels">()).array_contains({"telemetry"}), .order_ = order, .limit_ = 20});
     std::cout << "devices=" << found.size() << " total=" << total << '\n';
 
     auto summary = devices.query_builder("d");
@@ -108,10 +112,10 @@ task<void> demonstrate_crud_and_computed(db_client& db, db_client& concurrent) {
     co_await exec.in_transaction([](db_transaction& tx) -> task<void> {
         auto repo = tx.repository<device>();
         auto cands = repo.query_builder("c");
-        cands.where(device::column<"id">() == 1).limit(1).lock({.mode_ = db_row_lock::update, .wait_ = db_row_lock_wait::skip_locked});
+        cands.where(db_column<device, "id">() == 1).limit(1).lock({.mode_ = db_row_lock::update, .wait_ = db_row_lock_wait::skip_locked});
         auto claim = repo.update_builder("t");
         pg_write_query_builder(claim).update_from_cte("cands", "c");
-        claim.set(device::column<"name">().set("Claimed")).where(device::column<"id">("t") == device::column<"id">("c")).returning();
+        claim.set(db_column<device, "name">().set("Claimed")).where(db_column<device, "id">("t") == db_column<device, "id">("c")).returning();
         auto out = repo.query_builder("claimed");
         out.with("cands", cands).with("claimed", claim).from_cte("claimed");
         std::cout << "claimed=" << (co_await out.get_many()).size() << '\n';
@@ -122,20 +126,20 @@ task<void> demonstrate_crud_and_computed(db_client& db, db_client& concurrent) {
     line_item li;
     li.set<"id">(1).set<"quantity">(5).set<"unit_price">(7).set<"total">(-1);
     (void)co_await items.upsert(li, "id");
-    const auto retained = co_await items.find_first({.where_ = line_item::column<"id">() == 1});
+    const auto retained = co_await items.find_first({.where_ = db_column<line_item, "id">() == 1});
     require(retained && retained->get<"total">() == 35, "computed column mismatch");
 
     co_await exec.in_transaction([other = concurrent.executor()](db_transaction& snap) -> task<void> {
         auto repo = snap.repository<line_item>();
-        const auto before = co_await repo.find_first({.where_ = line_item::column<"id">() == 1});
+        const auto before = co_await repo.find_first({.where_ = db_column<line_item, "id">() == 1});
         line_item patch;
         patch.set<"quantity">(6);
-        (void)co_await other.repository<line_item>().update(line_item::column<"id">() == 1, patch);
-        const auto after = co_await repo.find_first({.where_ = line_item::column<"id">() == 1});
+        (void)co_await other.repository<line_item>().update(db_column<line_item, "id">() == 1, patch);
+        const auto after = co_await repo.find_first({.where_ = db_column<line_item, "id">() == 1});
         require(before && after && before->get<"total">() == 35 && after->get<"total">() == 35, "snapshot drifted");
         bool rejected = false;
         try {
-            (void)co_await repo.update(line_item::column<"id">() == 1, patch);
+            (void)co_await repo.update(db_column<line_item, "id">() == 1, patch);
         } catch (const db_error& err) {
             rejected = err.code() == backend_error_code::command_failed;
         }
@@ -197,11 +201,11 @@ task<void> demonstrate_relations(db_client& db) {
         (void)co_await exec.repository<student_course>().upsert(l, db_do_nothing{db_conflict_columns{keys}});
     }
 
-    auto [rows, total] = co_await emps.query_builder().with<"department.employees">().order_by(employee::column<"id">()).limit(25).get_many_and_count();
+    auto [rows, total] = co_await emps.query_builder().with<"department.employees">().order_by(db_column<employee, "id">()).limit(25).get_many_and_count();
     auto qb = emps.query_builder("employee");
     qb.left_join_and_select("department", "department").left_join_and_select("department.employees", "colleague").limit(25);
     auto [joined, joined_total] = co_await qb.get_many_and_count();
-    auto [stu_page, stu_count] = co_await stus.query_builder().with<"courses.students">().order_by(student::column<"id">()).limit(1).get_many_and_count();
+    auto [stu_page, stu_count] = co_await stus.query_builder().with<"courses.students">().order_by(db_column<student, "id">()).limit(1).get_many_and_count();
     require(rows.size() >= 2 && total == 3 && joined.size() >= 2 && joined_total == 3 && stu_page.size() == 1 && stu_count == 2 && stu_page[0].get<"courses">().size() == 2, "relation graph mismatch");
     std::cout << "Verified CRUD/CTE, computed columns, transactions, and 1:N/1:1/M:N relations.\n";
 }
@@ -234,7 +238,7 @@ task<void> run(const db_config& settings, event_loop_attachment& attachment, con
 #ifdef RUVIA_ENABLE_REDIS
         if (redis) {
             auto exec = db->executor();
-            const std::array order{device::column<"id">().asc()};
+            const std::array order{db_column<device, "id">().asc()};
             (void)co_await exec.with_cache({.id_ = "device-page", .duration_ = std::chrono::seconds(30)}).repository<device>().find_and_count({.order_ = order, .limit_ = 20});
             const std::array<std::string_view, 1> ids{"device-page"};
             co_await exec.query_result_cache().remove(ids);

@@ -25,9 +25,9 @@ using namespace std::chrono_literals;
 using redis_client_test::expect_redis_error;
 using redis_client_test::with_live_redis_commands;
 
-RUVIA_REDIS_ENTITY(sample_device_entity, "devices",
-    RUVIA_REDIS_COLUMN(id, model_string, redis_column_options{.primary_key_ = true}),
-    RUVIA_REDIS_COLUMN(name, std::string));
+RUVIA_MODEL(sample_device_entity, RUVIA_REDIS_PREFIX("devices"),
+    RUVIA_REQUIRED_FIELD(id, model_string, RUVIA_PK),
+    RUVIA_REQUIRED_FIELD(name, model_string));
 
 TEST(NewRedisCapabilities, LiveDisabledBlockingPoolAndRepositoryKeys) {
     const auto port = test::backend_port("RUVIA_REDIS_COMMANDS_PORT");

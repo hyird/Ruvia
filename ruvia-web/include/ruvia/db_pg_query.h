@@ -90,11 +90,11 @@ public:
 
 template <typename e_type, fixed_string field_name>
 class pg_field_reference final {
-    static_assert(db_entity<e_type>, "PostgreSQL field references require a DB entity");
-    static_assert(e_type::template column_index<field_name>() < std::tuple_size_v<typename e_type::columns_type>);
-    using column_type = std::tuple_element_t<e_type::template column_index<field_name>(), typename e_type::columns_type>;
+    static_assert(db_entity<e_type>, "PostgreSQL field references require a RUVIA_MODEL with RUVIA_DB_TABLE(...)");
+    static constexpr auto col_idx = detail::db_column_index<e_type, field_name>();
+    using column_type = std::tuple_element_t<col_idx, detail::db_model_columns_t<e_type>>;
     using raw_value_type = typename column_type::value_type;
-    static constexpr bool is_array = detail::is_std_vector<raw_value_type>::value;
+    static constexpr bool is_array = detail::is_db_array_v<raw_value_type>;
 
     template <typename t_type, bool array = is_array>
     struct array_item_traits {
@@ -103,7 +103,7 @@ class pg_field_reference final {
     };
     template <typename t_type>
     struct array_item_traits<t_type, true> {
-        using item_type = typename detail::is_std_vector<t_type>::value_type;
+        using item_type = typename detail::is_db_array<t_type>::value_type;
         using scalar_type = typename detail::db_entity_type_traits<item_type>::value_type;
         using in_type = detail::entity_in_value_type<scalar_type>;
     };
@@ -125,7 +125,7 @@ public:
         return field_name.view();
     }
     [[nodiscard]] static constexpr std::string_view table_name() noexcept {
-        return e_type::table_name();
+        return db_table_name<e_type>();
     }
     [[nodiscard]] constexpr std::string_view alias() const noexcept {
         return field_.alias();
@@ -210,8 +210,8 @@ public:
 private:
     template <typename t_type>
     [[nodiscard]] db_predicate compare_array(detail::db_binary_op op, std::span<const t_type> values) const {
-        static_assert(detail::is_std_vector<raw_value_type>::value, "array predicates require an array column");
-        using item_type = typename detail::is_std_vector<raw_value_type>::value_type;
+        static_assert(detail::is_db_array_v<raw_value_type>, "array predicates require an array column");
+        using item_type = typename detail::is_db_array<raw_value_type>::value_type;
         constexpr bool has_enum_name = !column_type::options.enum_name_.view().empty();
         constexpr auto type = has_enum_name
             ? db_data_type::inferred

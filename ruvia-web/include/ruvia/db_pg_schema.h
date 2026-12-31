@@ -326,7 +326,7 @@ private:
 
 template <typename entity_type>
 void pg_schema::create_table(const pg_entity_table_options& options) {
-    pg_table_definition table_value{.name_ = entity_type::table_name(), .if_not_exists_ = options.if_not_exists_, .temporary_ = options.temporary_, .unlogged_ = options.unlogged_};
+    pg_table_definition table_value{.name_ = db_table_name<entity_type>(), .if_not_exists_ = options.if_not_exists_, .temporary_ = options.temporary_, .unlogged_ = options.unlogged_};
     std::vector<std::string> generated_names;
     detail::populate_entity_table<entity_type>(table_value, options, db_driver::postgresql, generated_names);
     create_table(table_value);

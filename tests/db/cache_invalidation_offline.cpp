@@ -1110,7 +1110,7 @@ TEST(Ruvia, db_query_result_cache_mariadb_timestamp_writes_and_batches) {
         peer_type peer(std::vector<peer_type::maria_reply>{{.columns_ = {{.name_ = "whole", .type_ = 7}, {.name_ = "fractional", .type_ = 7, .decimals_ = 4}}, .binary_rows_ = {{midnight, midnight}}}}, peer_type::after_startup::idle);
         run_cached_client(peer.config(db_driver::mariadb), [](db_client& c) -> task<void> {
             db_query q;
-            q.select(db_selection::star()).from("records").where(record::column<"v">() == "key");
+            q.select(db_selection::star()).from("records").where(db_column<record, "v">() == "key");
             for (int pass = 0; pass < 2; ++pass) {
                 const auto rows = co_await c.executor().with_cache({.duration_ = cache_lifetime}).query(q);
                 EXPECT_TRUE(rows.size() == 1U && rows.front().at("whole").as<std::string>() == "2024-04-18T00:00:00Z" && rows.front().at("fractional").as<std::string>() == "2024-04-18T00:00:00.0000Z");

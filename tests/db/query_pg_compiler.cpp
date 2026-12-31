@@ -16,6 +16,7 @@
 #include "ruvia/db_executor.h"
 #include "ruvia/db_pg_query.h"
 #include "ruvia/db_query.h"
+#include "ruvia/model_containers.h"
 
 namespace db_query_compile_time_split_test {
 using namespace ruvia;
@@ -65,13 +66,13 @@ static_assert(!accepts_any_unique_key<pg_query> && accepts_any_unique_key<db_que
 static_assert(std::is_same_v<decltype(pg_lock_options::wait_), db_row_lock_wait>);
 static_assert(!std::is_default_constructible_v<pg_conflict_options>);
 
-RUVIA_DB_ENTITY(
+RUVIA_MODEL(
     dialect_probe_entity,
-    "dialect_probe",
-    db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>,
-    db_column<"name", std::string>,
-    db_column<"tags", std::vector<std::string>>,
-    db_column<"meta", std::string, db_column_options{.data_type_ = db_data_type::jsonb}>);
+    RUVIA_DB_TABLE("dialect_probe"),
+    RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK),
+    RUVIA_REQUIRED_FIELD(name, model_string),
+    RUVIA_REQUIRED_FIELD(tags, model_array<model_string>),
+    RUVIA_REQUIRED_FIELD(meta, model_string, RUVIA_DB_TYPE(db_data_type::jsonb)));
 
 template <typename c>
 concept has_sql_assign_op = requires(c x) { x = 1; } || requires(c x, const db_expr& e) { x = e; };
@@ -84,13 +85,13 @@ concept has_pg_array_predicates = requires(const c& x) { x.array_contains({"a"})
 template <typename c>
 concept has_pg_json_predicates = requires(const c& x) { x.json_contains("{}"); } || requires(const c& x) { x.json_has_key("k"); };
 
-static_assert(!has_sql_assign_op<decltype(dialect_probe_entity::column<"id">())> && !has_compound_assign_op<decltype(dialect_probe_entity::column<"id">())>);
-static_assert(!has_pg_text_predicates<decltype(dialect_probe_entity::column<"name">())>);
-static_assert(!has_pg_array_predicates<decltype(dialect_probe_entity::column<"tags">())>);
-static_assert(!has_pg_json_predicates<decltype(dialect_probe_entity::column<"meta">())>);
-static_assert(has_pg_text_predicates<decltype(pg_column(dialect_probe_entity::column<"name">()))>);
-static_assert(has_pg_array_predicates<decltype(pg_column(dialect_probe_entity::column<"tags">()))>);
-static_assert(has_pg_json_predicates<decltype(pg_column(dialect_probe_entity::column<"meta">()))>);
+static_assert(!has_sql_assign_op<decltype(db_column<dialect_probe_entity, "id">())> && !has_compound_assign_op<decltype(db_column<dialect_probe_entity, "id">())>);
+static_assert(!has_pg_text_predicates<decltype(db_column<dialect_probe_entity, "name">())>);
+static_assert(!has_pg_array_predicates<decltype(db_column<dialect_probe_entity, "tags">())>);
+static_assert(!has_pg_json_predicates<decltype(db_column<dialect_probe_entity, "meta">())>);
+static_assert(has_pg_text_predicates<decltype(pg_column<dialect_probe_entity, "name">())>);
+static_assert(has_pg_array_predicates<decltype(pg_column(db_column<dialect_probe_entity, "tags">()))>);
+static_assert(has_pg_json_predicates<decltype(pg_column<dialect_probe_entity, "meta">())>);
 
 }  // namespace db_query_compile_time_split_test
 
@@ -99,8 +100,8 @@ enum class user_role : std::uint8_t { viewer,
     editor,
     admin };
 RUVIA_ENUM(user_role, RUVIA_ENUM_VALUE(user_role::viewer, "viewer"), RUVIA_ENUM_VALUE(user_role::editor, "editor"), RUVIA_ENUM_VALUE(user_role::admin, "admin"));
-RUVIA_DB_ENTITY(role_members_entity, "role_members", ruvia::db_column<"roles", std::vector<user_role>, ruvia::db_column_options{.enum_name_ = ruvia::fixed_string{"user_role"}}>);
-RUVIA_DB_ENTITY(qualified_role_members_entity, "qualified_role_members", ruvia::db_column<"roles", std::vector<user_role>, ruvia::db_column_options{.enum_name_ = ruvia::fixed_string{"app.user_role"}}>);
+RUVIA_MODEL(role_members_entity, RUVIA_DB_TABLE("role_members"), RUVIA_REQUIRED_FIELD(roles, ruvia::model_array<user_role>, RUVIA_DB_ENUM("user_role")));
+RUVIA_MODEL(qualified_role_members_entity, RUVIA_DB_TABLE("qualified_role_members"), RUVIA_REQUIRED_FIELD(roles, ruvia::model_array<user_role>, RUVIA_DB_ENUM("app.user_role")));
 }  // namespace pg_enum_array_regression_test
 
 namespace {
@@ -116,12 +117,33 @@ std::string sql_of(const pg_query& q, db_parameter_mode mode = db_parameter_mode
     return std::string(stmt.sql());
 }
 
-RUVIA_DB_ENTITY(pgc_uuids, "uuid_tags", db_column<"tags", std::vector<std::string>, db_column_options{.data_type_ = db_data_type::uuid}>);
-RUVIA_DB_ENTITY(pgc_codes, "codes", db_column<"values", std::vector<std::string>, db_column_options{.data_type_ = db_data_type::varchar, .length_ = 32}>);
-RUVIA_DB_ENTITY(pgc_chars, "char_codes", db_column<"values", std::vector<std::string>, db_column_options{.data_type_ = db_data_type::char_, .length_ = 8}>);
-RUVIA_DB_ENTITY(pgc_user, "users", db_column<"id", std::string, db_column_options{.data_type_ = db_data_type::uuid, .primary_key_ = true}>, db_column<"department_id", std::string, db_column_options{.data_type_ = db_data_type::uuid, .nullable_ = true}>, db_column<"nickname", std::string, db_column_options{.nullable_ = true}>, db_column<"active", bool>, db_column<"revision", std::int64_t>, db_column<"config", std::string, db_column_options{.data_type_ = db_data_type::jsonb}>, db_column<"updated_at", std::string, db_column_options{.data_type_ = db_data_type::timestamp_tz}>);
-RUVIA_DB_ENTITY(pgc_dept, "departments", db_column<"id", std::string, db_column_options{.data_type_ = db_data_type::uuid, .primary_key_ = true}>, db_column<"name", std::string>);
-RUVIA_DB_ENTITY(pgc_alert, "alert_state", db_column<"device_id", std::string, db_column_options{.data_type_ = db_data_type::uuid, .primary_key_ = true}>, db_column<"observed_at_ms", std::int64_t>, db_column<"message_id", std::string, db_column_options{.data_type_ = db_data_type::uuid}>, db_column<"data", std::string, db_column_options{.data_type_ = db_data_type::jsonb}>, db_column<"previous_data", std::string, db_column_options{.data_type_ = db_data_type::jsonb}>, db_column<"tags", std::vector<std::string>>);
+RUVIA_MODEL(pgc_uuids, RUVIA_DB_TABLE("uuid_tags"), RUVIA_REQUIRED_FIELD(tags, model_array<model_string>, RUVIA_DB_TYPE(db_data_type::uuid)));
+RUVIA_MODEL(pgc_codes, RUVIA_DB_TABLE("codes"), RUVIA_REQUIRED_FIELD(values, model_array<model_string>, RUVIA_DB_TYPE(db_data_type::varchar), RUVIA_DB_LENGTH(32)));
+RUVIA_MODEL(pgc_chars, RUVIA_DB_TABLE("char_codes"), RUVIA_REQUIRED_FIELD(values, model_array<model_string>, RUVIA_DB_TYPE(db_data_type::char_), RUVIA_DB_LENGTH(8)));
+RUVIA_MODEL(
+    pgc_user,
+    RUVIA_DB_TABLE("users"),
+    RUVIA_REQUIRED_FIELD(id, model_string, RUVIA_DB_TYPE(db_data_type::uuid), RUVIA_PK),
+    RUVIA_OPTIONAL_FIELD(department_id, model_string, RUVIA_DB_TYPE(db_data_type::uuid), RUVIA_NULLABLE),
+    RUVIA_OPTIONAL_FIELD(nickname, model_string, RUVIA_NULLABLE),
+    RUVIA_REQUIRED_FIELD(active, bool),
+    RUVIA_REQUIRED_FIELD(revision, std::int64_t),
+    RUVIA_REQUIRED_FIELD(config, model_string, RUVIA_DB_TYPE(db_data_type::jsonb)),
+    RUVIA_REQUIRED_FIELD(updated_at, model_string, RUVIA_DB_TYPE(db_data_type::timestamp_tz)));
+RUVIA_MODEL(
+    pgc_dept,
+    RUVIA_DB_TABLE("departments"),
+    RUVIA_REQUIRED_FIELD(id, model_string, RUVIA_DB_TYPE(db_data_type::uuid), RUVIA_PK),
+    RUVIA_REQUIRED_FIELD(name, model_string));
+RUVIA_MODEL(
+    pgc_alert,
+    RUVIA_DB_TABLE("alert_state"),
+    RUVIA_REQUIRED_FIELD(device_id, model_string, RUVIA_DB_TYPE(db_data_type::uuid), RUVIA_PK),
+    RUVIA_REQUIRED_FIELD(observed_at_ms, std::int64_t),
+    RUVIA_REQUIRED_FIELD(message_id, model_string, RUVIA_DB_TYPE(db_data_type::uuid)),
+    RUVIA_REQUIRED_FIELD(data, model_string, RUVIA_DB_TYPE(db_data_type::jsonb)),
+    RUVIA_REQUIRED_FIELD(previous_data, model_string, RUVIA_DB_TYPE(db_data_type::jsonb)),
+    RUVIA_REQUIRED_FIELD(tags, model_array<model_string>));
 
 TEST(Ruvia, pg_query_parameter_casts_numeric_and_call_syntax_guards) {
     db_query q;
@@ -393,13 +415,13 @@ TEST(Ruvia, pg_query_operators_predicates_arrays_json_tuples_and_enum_arrays) {
 
     // Typed field references, JSONB/regex/array predicates, symmetric ops, vector IN, assignments, tuples.
     using probe = db_query_compile_time_split_test::dialect_probe_entity;
-    const auto id_c = probe::column<"id">("d");
-    const auto name_c = probe::column<"name">("d");
+    const auto id_c = db_column<probe, "id">("d");
+    const auto name_c = db_column<probe, "name">("d");
     const std::vector<std::int64_t> ids{10, 20};
     const std::vector<std::string> names{"ada", "grace"};
     const std::vector<std::string> tags{"core", "db"};
     db_query sym_q;
-    sym_q.select({(10 - id_c).as("delta"), (3 * id_c).as("scaled")}).from("dialect_probe", "d").where((1 == id_c) && (2 != id_c) && (3 < id_c) && (4 <= id_c) && (5 > id_c) && (6 >= id_c) && id_c.in(ids) && name_c.in(names) && pg_column(probe::column<"tags">("d")).array_contains(tags));
+    sym_q.select({(10 - id_c).as("delta"), (3 * id_c).as("scaled")}).from("dialect_probe", "d").where((1 == id_c) && (2 != id_c) && (3 < id_c) && (4 <= id_c) && (5 > id_c) && (6 >= id_c) && id_c.in(ids) && name_c.in(names) && pg_column<probe, "tags">("d").array_contains(tags));
     const auto sym_s = sym_q.compile(db_driver::postgresql);
     for (const std::string_view tok : {R"(($1 - "d"."id") AS "delta")", R"(($3 = "d"."id"))", R"(($8 >= "d"."id"))", R"( @> CAST(ARRAY[)"}) {
         EXPECT_NE(sym_s.sql().find(tok), std::string_view::npos) << tok;
@@ -407,31 +429,31 @@ TEST(Ruvia, pg_query_operators_predicates_arrays_json_tuples_and_enum_arrays) {
     EXPECT_THROW((void)sym_q.compile(db_driver::mariadb), std::exception);
 
     db_predicate dyn;
-    dyn.and_where(pgc_user::column<"department_id">("u") == pgc_dept::column<"id">("d"))
-        .and_where(pgc_user::column<"nickname">("u").not_like("tmp%"))
-        .and_where(pg_column(pgc_user::column<"nickname">("u")).not_ilike("bot%"))
-        .and_where(pg_column(pgc_user::column<"nickname">("u")).iregex("^[a-z0-9]+$"))
-        .and_where(pgc_user::column<"revision">("u").not_between(10, 20))
-        .and_where(pg_column(pgc_user::column<"config">("u")).json_contains(R"({"enabled":true})"))
-        .and_where(pg_column(pgc_user::column<"config">("u")).json_has_key("mode"))
-        .and_where(pg_column(pgc_user::column<"config">("u")).json_has_any_key({"a", "b"}))
-        .and_where(pg_column(pgc_user::column<"config">("u")).json_has_all_keys({"c", "d"}))
-        .and_where(pg_column(pgc_user::column<"config">("u")).json_text_equals("env", "prod"))
-        .and_where(pg_column(pgc_user::column<"config">("u")).json_path_text_equals({"limits", "tier"}, "gold"));
+    dyn.and_where(db_column<pgc_user, "department_id">("u") == db_column<pgc_dept, "id">("d"))
+        .and_where(db_column<pgc_user, "nickname">("u").not_like("tmp%"))
+        .and_where(pg_column<pgc_user, "nickname">("u").not_ilike("bot%"))
+        .and_where(pg_column<pgc_user, "nickname">("u").iregex("^[a-z0-9]+$"))
+        .and_where(db_column<pgc_user, "revision">("u").not_between(10, 20))
+        .and_where(pg_column<pgc_user, "config">("u").json_contains(R"({"enabled":true})"))
+        .and_where(pg_column<pgc_user, "config">("u").json_has_key("mode"))
+        .and_where(pg_column<pgc_user, "config">("u").json_has_any_key({"a", "b"}))
+        .and_where(pg_column<pgc_user, "config">("u").json_has_all_keys({"c", "d"}))
+        .and_where(pg_column<pgc_user, "config">("u").json_text_equals("env", "prod"))
+        .and_where(pg_column<pgc_user, "config">("u").json_path_text_equals({"limits", "tier"}, "gold"));
     db_query uq, upd_q;
-    uq.select({pgc_user::column<"id">("u").select(), pgc_user::column<"department_id">("u").coalesce_text("")}).from("users", "u").where(dyn.expression(uq));
+    uq.select({db_column<pgc_user, "id">("u").select(), db_column<pgc_user, "department_id">("u").coalesce_text("")}).from("users", "u").where(dyn.expression(uq));
     const auto us = sql_of(uq);
     for (const std::string_view tok : {"NOT ILIKE", " ~* ", " ? ", " ?| CAST(ARRAY[", " ?& CAST(ARRAY[", " #>> CAST(ARRAY[", R"(COALESCE(CAST("u"."department_id" AS TEXT), )"}) {
         EXPECT_NE(us.find(tok), std::string::npos) << tok;
     }
-    const std::vector<db_assignment> assigns{pgc_user::column<"nickname">().set("Ada"), pgc_user::column<"department_id">().set_null_if_empty(""), pgc_user::column<"revision">().increment(1), pgc_user::column<"updated_at">().set_now()};
-    upd_q.update("users").set(assigns).where(pgc_user::column<"id">());
+    const std::vector<db_assignment> assigns{db_column<pgc_user, "nickname">().set("Ada"), db_column<pgc_user, "department_id">().set_null_if_empty(""), db_column<pgc_user, "revision">().increment(1), db_column<pgc_user, "updated_at">().set_now()};
+    upd_q.update("users").set(assigns).where(db_column<pgc_user, "id">());
     EXPECT_EQ(sql_of(upd_q), R"(UPDATE "users" SET "nickname" = $1, "department_id" = CAST(NULLIF($2::text, $3::text) AS UUID), "revision" = ("users"."revision" + $4), "updated_at" = "now"() WHERE "users"."id")");
 
     // Tuple comparisons, jsonb_set, jsonb_agg FILTER, and typed array casts (UUID[], VARCHAR(32)[], CHAR(8)[], enum[]).
-    const auto newer = db_tuple{pgc_alert::column<"observed_at_ms">().excluded(), pgc_alert::column<"message_id">().excluded()} > db_tuple{pgc_alert::column<"observed_at_ms">(), pgc_alert::column<"message_id">()};
+    const auto newer = db_tuple{db_column<pgc_alert, "observed_at_ms">().excluded(), db_column<pgc_alert, "message_id">().excluded()} > db_tuple{db_column<pgc_alert, "observed_at_ms">(), db_column<pgc_alert, "message_id">()};
     db_query aq;
-    aq.select({db_expr::case_when({{newer, pgc_alert::column<"data">()}}, pgc_alert::column<"previous_data">()).as("prev"), pg_expr::jsonb_set(pgc_alert::column<"data">(), {"meta", "updated"}, pg_expr::jsonb_build_object({db_expr::value("at"), db_expr::now()})).as("patched"), pg_expr::filter(pg_expr::jsonb_agg(pgc_alert::column<"device_id">().to_expr().cast(db_data_type::text), {pgc_alert::column<"observed_at_ms">().to_expr().desc()}), pgc_alert::column<"observed_at_ms">() > 0).as("devices")}).from("alert_state").where(db_tuple{pgc_alert::column<"device_id">(), pgc_alert::column<"message_id">()}.in({db_tuple{db_expr::value("a"), db_expr::value("m1")}}).expression(aq));
+    aq.select({db_expr::case_when({{newer, db_column<pgc_alert, "data">()}}, db_column<pgc_alert, "previous_data">()).as("prev"), pg_expr::jsonb_set(db_column<pgc_alert, "data">(), {"meta", "updated"}, pg_expr::jsonb_build_object({db_expr::value("at"), db_expr::now()})).as("patched"), pg_expr::filter(pg_expr::jsonb_agg(db_column<pgc_alert, "device_id">().to_expr().cast(db_data_type::text), {db_column<pgc_alert, "observed_at_ms">().to_expr().desc()}), db_column<pgc_alert, "observed_at_ms">() > 0).as("devices")}).from("alert_state").where(db_tuple{db_column<pgc_alert, "device_id">(), db_column<pgc_alert, "message_id">()}.in({db_tuple{db_expr::value("a"), db_expr::value("m1")}}).expression(aq));
     const auto as = sql_of(aq);
     EXPECT_NE(as.find(R"(ROW(excluded."observed_at_ms", excluded."message_id") > ROW("alert_state"."observed_at_ms", "alert_state"."message_id"))"), std::string::npos);
     EXPECT_NE(as.find(R"("jsonb_set"("alert_state"."data", CAST(ARRAY[)"), std::string::npos);
@@ -443,13 +465,13 @@ TEST(Ruvia, pg_query_operators_predicates_arrays_json_tuples_and_enum_arrays) {
         q.from(tbl).where(pred.expression(q));
         EXPECT_EQ(sql_of(q), expected_sql);
     };
-    check_array(pg_column(pgc_uuids::column<"tags">()).array_overlap({"12345678-1234-1234-1234-123456789abc"}), "uuid_tags", R"(SELECT * FROM "uuid_tags" WHERE ("uuid_tags"."tags" && CAST(ARRAY[$1] AS UUID[])))");
-    check_array(pg_column(pgc_codes::column<"values">()).array_contains({"zone-a"}), "codes", R"(SELECT * FROM "codes" WHERE ("codes"."values" @> CAST(ARRAY[$1] AS VARCHAR(32)[])))");
-    check_array(pg_column(pgc_chars::column<"values">()).array_contains({"zone-a"}), "char_codes", R"(SELECT * FROM "char_codes" WHERE ("char_codes"."values" @> CAST(ARRAY[$1] AS CHAR(8)[])))");
-    const auto roles = pg_column(role_members_entity::column<"roles">());
+    check_array(pg_column<pgc_uuids, "tags">().array_overlap({"12345678-1234-1234-1234-123456789abc"}), "uuid_tags", R"(SELECT * FROM "uuid_tags" WHERE ("uuid_tags"."tags" && CAST(ARRAY[$1] AS UUID[])))");
+    check_array(pg_column<pgc_codes, "values">().array_contains({"zone-a"}), "codes", R"(SELECT * FROM "codes" WHERE ("codes"."values" @> CAST(ARRAY[$1] AS VARCHAR(32)[])))");
+    check_array(pg_column<pgc_chars, "values">().array_contains({"zone-a"}), "char_codes", R"(SELECT * FROM "char_codes" WHERE ("char_codes"."values" @> CAST(ARRAY[$1] AS CHAR(8)[])))");
+    const auto roles = pg_column<role_members_entity, "roles">();
     check_array(roles.array_contains({user_role::editor, user_role::admin}), "role_members", R"(SELECT * FROM "role_members" WHERE ("role_members"."roles" @> CAST(ARRAY[$1, $2] AS "user_role"[])))");
     check_array(roles.array_contained_by({}), "role_members", R"(SELECT * FROM "role_members" WHERE ("role_members"."roles" <@ CAST(ARRAY[] AS "user_role"[])))");
-    check_array(pg_column(qualified_role_members_entity::column<"roles">()).array_contains({user_role::admin}), "qualified_role_members", R"(SELECT * FROM "qualified_role_members" WHERE ("qualified_role_members"."roles" @> CAST(ARRAY[$1] AS "app"."user_role"[])))");
+    check_array(pg_column<qualified_role_members_entity, "roles">().array_contains({user_role::admin}), "qualified_role_members", R"(SELECT * FROM "qualified_role_members" WHERE ("qualified_role_members"."roles" @> CAST(ARRAY[$1] AS "app"."user_role"[])))");
 }
 
 TEST(Ruvia, pg_query_state_cloning_and_backtick_operator) {

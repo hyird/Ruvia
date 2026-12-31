@@ -91,6 +91,8 @@ template <typename t_type>
     using value_type = std::remove_cvref_t<t_type>;
     if constexpr (is_schema_json_leaf<value_type>) {
         return true;
+    } else if constexpr (is_optional_v<value_type>) {
+        return contains_schema_json_type_fn<typename is_optional_type<value_type>::value_type>();
     } else if constexpr (is_ruvia_array<value_type> || is_ruvia_boxed_array<value_type>) {
         return contains_schema_json_type_fn<typename value_type::value_type>();
     } else if constexpr (is_ruvia_map<value_type>) {
@@ -122,7 +124,9 @@ namespace detail {
 template <typename t_type, bytes_encoding bin_encoding = bytes_encoding::base64>
 [[nodiscard]] constexpr std::string_view expected_type_name() noexcept {
     using value_type = std::remove_cvref_t<t_type>;
-    if constexpr (detail::is_ruvia_bytes<value_type>) {
+    if constexpr (is_optional_v<value_type>) {
+        return expected_type_name<typename is_optional_type<value_type>::value_type, bin_encoding>();
+    } else if constexpr (detail::is_ruvia_bytes<value_type>) {
         if constexpr (bin_encoding == bytes_encoding::base64url) {
             return "must be a base64url string";
         } else if constexpr (bin_encoding == bytes_encoding::hex) {
@@ -1049,7 +1053,15 @@ void append_json_map(output_type& output, const map_type& value) {
 template <typename value_type, bytes_encoding bin_encoding, bool stringify_i64, bool decimal_num, typename output_type>
 void append_json_value(output_type& output, const value_type& value) {
     using t_type = std::remove_cvref_t<value_type>;
-    if constexpr (is_ruvia_bytes<t_type>) {
+    if constexpr (is_optional_v<t_type>) {
+        if (value) {
+            append_json_value<typename is_optional_type<t_type>::value_type, bin_encoding, stringify_i64, decimal_num>(output, *value);
+        } else if constexpr (std::same_as<output_type, json_indexing_wire_sink>) {
+            output.append_null();
+        } else {
+            output.append(std::string_view("null"));
+        }
+    } else if constexpr (is_ruvia_bytes<t_type>) {
         if constexpr (std::same_as<output_type, std::string>) {
             append_model_binary(output, value.view(), bin_encoding);
         } else {
@@ -1269,7 +1281,21 @@ template <typename field_type, bytes_encoding bin_encoding, bool allow_stringifi
             parsed_string = true;
         }
         if (!parsed_string) {
-            if constexpr (is_ruvia_string<field_type>) {
+            if constexpr (is_optional_v<field_type>) {
+                using inner_type = typename is_optional_type<field_type>::value_type;
+                if constexpr (text) {
+                    if (consume_json_literal(input, "null")) {
+                        return field_type{std::nullopt};
+                    }
+                } else if (input.kind() == json_node_kind::null) {
+                    return field_type{std::nullopt};
+                }
+                auto parsed = decode_json_token<inner_type, bin_encoding, allow_stringified_int64>(input, depth, budget, element_had_issue);
+                if (!parsed) {
+                    return std::nullopt;
+                }
+                return field_type{std::move(*parsed)};
+            } else if constexpr (is_ruvia_string<field_type>) {
                 if (budget.coerce_scalars() && !budget.exhausted()) {
                     if constexpr (text) {
                         if (consume_json_literal(input, "true")) {
@@ -1304,7 +1330,21 @@ template <typename field_type, bytes_encoding bin_encoding, bool allow_stringifi
         if (!decoded && !budget.consume_owned_text(raw.size())) {
             return std::nullopt;
         }
-        if constexpr (is_ruvia_string<field_type>) {
+        if constexpr (is_optional_v<field_type>) {
+            using inner_type = typename is_optional_type<field_type>::value_type;
+            if constexpr (text) {
+                if (consume_json_literal(input, "null")) {
+                    return field_type{std::nullopt};
+                }
+            } else if (input.kind() == json_node_kind::null) {
+                return field_type{std::nullopt};
+            }
+            auto parsed = decode_json_token<inner_type, bin_encoding, allow_stringified_int64>(input, depth, budget, element_had_issue);
+            if (!parsed) {
+                return std::nullopt;
+            }
+            return field_type{std::move(*parsed)};
+        } else if constexpr (is_ruvia_string<field_type>) {
             return decoded ? std::make_optional<field_type>(std::move(*decoded)) : std::make_optional<field_type>(raw);
         } else {
             return decode_model_binary(decoded ? std::string_view(*decoded) : raw, bin_encoding);

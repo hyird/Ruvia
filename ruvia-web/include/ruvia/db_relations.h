@@ -146,7 +146,7 @@ public:
             validate_path<entity_type>(normalized, 0);
             require_available_alias(query, normalized, alias, join, condition.empty());
             if (nodes_.empty()) {
-                column_count_ = std::tuple_size_v<typename entity_type::columns_type>;
+                column_count_ = std::tuple_size_v<db_model_columns_t<entity_type>>;
             }
             add_path<entity_type>(query, root_alias, normalized, root, alias, join, condition);
         }
@@ -157,7 +157,7 @@ public:
         static constexpr db_entity_relation_directory dir{
             .resolve_ = [](std::string_view relation_name, db_relation_join_spec& out_spec, const db_entity_relation_directory*& out_target) noexcept -> bool {
             bool matched = false;
-            for_each_descriptor<typename entity_type::relations_type>([&]<typename relation_type, std::size_t> {
+            for_each_descriptor<db_model_relations_t<entity_type>>([&]<typename relation_type, std::size_t> {
                 if (!matched && relation_name == relation_type::name.view()) {
                     validate_db_relation<entity_type, relation_type>();
                     using target_type = typename relation_type::target_entity_type;
@@ -227,14 +227,14 @@ private:
         using target_type = typename relation_type::target_entity_type;
         if constexpr (mapping_type::through_join_table) {
             return {
-                .target_table_ = target_type::table_name(),
+                .target_table_ = db_table_name<target_type>(),
                 .junction_table_ = mapping_type::table_name(),
                 .source_columns_ = db_join_column_pairs<typename mapping_type::source_columns_type>,
                 .target_columns_ = db_join_column_pairs<typename mapping_type::target_columns_type>,
             };
         } else {
             return {
-                .target_table_ = target_type::table_name(),
+                .target_table_ = db_table_name<target_type>(),
                 .source_columns_ = db_join_column_pairs<typename mapping_type::join_columns_type>,
             };
         }
@@ -243,7 +243,7 @@ private:
     template <typename entity_type>
     [[nodiscard]] static bool names_relation(std::string_view name) {
         bool found = false;
-        for_each_descriptor<typename entity_type::relations_type>([&]<typename relation_type, std::size_t> {
+        for_each_descriptor<db_model_relations_t<entity_type>>([&]<typename relation_type, std::size_t> {
             found = found || name == relation_type::name.view();
         });
         return found;
@@ -253,7 +253,7 @@ private:
     static void validate_path(std::string_view path, std::size_t depth) {
         const auto [name, rest] = split_relation_path(path, depth);
         bool found = false;
-        for_each_descriptor<typename entity_type::relations_type>([&]<typename relation_type, std::size_t> {
+        for_each_descriptor<db_model_relations_t<entity_type>>([&]<typename relation_type, std::size_t> {
             if (name != relation_type::name.view()) {
                 return;
             }
@@ -276,7 +276,7 @@ private:
         const auto dot = path.find('.');
         const auto name = path.substr(0, dot);
         const auto rest = dot == std::string_view::npos ? std::string_view{} : path.substr(dot + 1);
-        for_each_descriptor<typename entity_type::relations_type>([&]<typename relation_type, std::size_t i> {
+        for_each_descriptor<db_model_relations_t<entity_type>>([&]<typename relation_type, std::size_t i> {
             if (name != relation_type::name.view()) {
                 return;
             }
@@ -331,7 +331,7 @@ void decode_related_entities(const db_relation_plan& plan, const db_rows& rows, 
 
 template <typename entity_type>
 void decode_relation_entity_columns(entity_type& entity, const db_row& row, std::span<const std::size_t> col_map) {
-    for_each_descriptor<typename entity_type::columns_type>([&]<typename column_type, std::size_t i> {
+    for_each_descriptor<db_model_columns_t<entity_type>>([&]<typename column_type, std::size_t i> {
         decode_entity_field<entity_type, column_type>(entity, row[col_map[i]]);
     });
     entity.clear_dirty();
@@ -348,7 +348,7 @@ template <typename entity_type, typename relation_type>
             .is_collection_ = true,
             .target_ops_ = &relation_decode_ops<target_type>,
             .ensure_collection_ = [](void* parent) -> void* {
-            return std::addressof(static_cast<entity_type*>(parent)->template ensure_relation_collection<relation_type::name>());
+            return std::addressof(model_access::extension<relation_type::name>(*static_cast<entity_type*>(parent)).ensure());
         },
             .append_collection_child_ = [](void* collection, const db_row& row, std::span<const std::size_t> col_map) {
             target_type child_value;
@@ -375,22 +375,22 @@ template <typename entity_type, typename relation_type>
             .collection_size_ = nullptr,
             .set_to_one_null_ = [](void* parent) {
             auto& entity = *static_cast<entity_type*>(parent);
-            if (entity.template is_set<relation_type::name>() && !entity.template is_null<relation_type::name>()) {
+            if (entity.template is_present<relation_type::name>() && !entity.template is_null<relation_type::name>()) {
                 throw conversion_error(conversion_error::code_type::unexpected_row_count, "inconsistent to-one rows in a relation query");
             }
-            entity.template set_relation_null<relation_type::name>();
+            model_access::extension<relation_type::name>(entity).set_null();
         },
             .emplace_to_one_child_ = [](void* parent, const db_row& row, std::span<const std::size_t> col_map) -> void* {
             auto& entity = *static_cast<entity_type*>(parent);
-            if (entity.template is_set<relation_type::name>()) {
+            if (entity.template is_present<relation_type::name>()) {
                 throw conversion_error(conversion_error::code_type::unexpected_row_count, "to-one relation returned more than one target");
             }
-            auto& child_value = entity.template emplace_relation<relation_type::name>();
+            auto& child_value = model_access::extension<relation_type::name>(entity).emplace();
             decode_relation_entity_columns(child_value, row, col_map);
             return std::addressof(child_value);
         },
             .mutable_to_one_child_ = [](void* parent) noexcept -> void* {
-            return std::addressof(static_cast<entity_type*>(parent)->template mutable_relation<relation_type::name>());
+            return std::addressof(model_access::extension<relation_type::name>(*static_cast<entity_type*>(parent)).mutable_value());
         },
         };
     }
@@ -398,7 +398,7 @@ template <typename entity_type, typename relation_type>
 
 template <typename entity_type>
 [[nodiscard]] const db_relation_entity_ops& relation_decode_ops() noexcept {
-    using relations_type = typename entity_type::relations_type;
+    using relations_type = db_model_relations_t<entity_type>;
     static constexpr auto relations = [] {
         std::array<db_relation_child_ops, std::tuple_size_v<relations_type>> entries{};
         for_each_descriptor<relations_type>([&]<typename relation_type, std::size_t i> {
@@ -461,7 +461,7 @@ template <typename entity_type>
 void add_preload_path_into(std::vector<db_preload_node>& children, std::string_view path, std::size_t depth) {
     const auto [name, rest] = db_relation_plan::split_relation_path(path, depth);
     bool found = false;
-    for_each_descriptor<typename entity_type::relations_type>([&]<typename relation_type, std::size_t index> {
+    for_each_descriptor<db_model_relations_t<entity_type>>([&]<typename relation_type, std::size_t index> {
         if (name != relation_type::name.view()) {
             return;
         }
@@ -540,13 +540,13 @@ template <typename key_columns, typename entity_type>
     key.clear();
     bool complete = true;
     for_each_descriptor<key_columns>([&]<typename column_type, std::size_t> {
-        if (!entity.template is_set<column_type::local>()) {
+        if (!entity.template has_value<column_type::local>() && !entity.template is_null<column_type::local>()) {
             throw std::logic_error("select_in relation preload requires join key column to be loaded");
         }
         if (entity.template is_null<column_type::local>()) {
             complete = false;
         } else if (complete) {
-            append_select_in_key_part(key, entity.template get<column_type::local>());
+            append_select_in_key_part(key, model_field_direct_value<column_type::local>(entity));
         }
     });
     return complete;
@@ -606,7 +606,7 @@ void attach_preloaded_target(source_type* roots, std::size_t root_count, std::sp
         i = previous.empty() ? root_count : previous[i];
         const bool last = remaining_edges == 0 && i == root_count;
         if constexpr (relation_type::is_collection) {
-            auto& collection = owner.template mutable_relation<relation_type::name>();
+            auto& collection = model_access::extension<relation_type::name>(owner).mutable_value();
             if (last) {
                 collection.push_back(std::move(target));
             } else {
@@ -616,7 +616,7 @@ void attach_preloaded_target(source_type* roots, std::size_t root_count, std::sp
             if (owner.template has_value<relation_type::name>()) {
                 throw conversion_error(conversion_error::code_type::unexpected_row_count, "to-one relation returned more than one target");
             }
-            owner.template emplace_relation<relation_type::name>() = last ? std::move(target) : target.clone();
+            model_access::extension<relation_type::name>(owner).emplace() = last ? std::move(target) : target.clone();
         }
     }
 }
@@ -654,9 +654,9 @@ template <typename source_type, typename relation_type, typename key_columns>
             .prepare_root_key_ = [](void* raw_roots, std::size_t index, std::string& key) -> bool {
             auto& owner = static_cast<source_type*>(raw_roots)[index];
             if constexpr (relation_type::is_collection) {
-                (void)owner.template ensure_relation_collection<relation_type::name>();
+                (void)model_access::extension<relation_type::name>(owner).ensure();
             } else {
-                owner.template set_relation_null<relation_type::name>();
+                model_access::extension<relation_type::name>(owner).set_null();
             }
             return extract_join_key<key_columns>(owner, key);
         },
@@ -664,7 +664,7 @@ template <typename source_type, typename relation_type, typename key_columns>
             const auto* roots = static_cast<const source_type*>(raw_roots);
             for (const auto owner : owners) {
                 for_each_descriptor<key_columns>([&]<typename column_type, std::size_t> {
-                    out.push_back(entity_db_value(roots[owner].template get<column_type::local>()));
+                    out.push_back(entity_db_value(model_field_direct_value<column_type::local>(roots[owner])));
                 });
             }
         },
@@ -725,8 +725,8 @@ template <typename source_type, typename relation_type, typename key_columns>
                 for (const auto& row : rows) {
                     key.clear();
                     for_each_descriptor<key_columns>([&]<typename column_type, std::size_t i> {
-                        using value_type = typename source_type::template field_value_type<column_type::local>;
-                        constexpr auto target_columns = std::tuple_size_v<typename target_type::columns_type>;
+                        using value_type = db_field_value_type_t<source_type, column_type::local>;
+                        constexpr auto target_columns = std::tuple_size_v<db_model_columns_t<target_type>>;
                         append_select_in_key_part(key, decode_db_field<value_type>(row[target_columns + i]));
                     });
                     const auto match = preload_owner_find(owners, key);
@@ -742,9 +742,9 @@ template <typename source_type, typename relation_type, typename key_columns>
                     const std::string* pk_key = nullptr;
                     if constexpr (db_primary_key_count<target_type>() > 0) {
                         key.clear();
-                        for_each_descriptor<typename target_type::columns_type>([&]<typename column_type, std::size_t> {
+                        for_each_descriptor<db_model_columns_t<target_type>>([&]<typename column_type, std::size_t> {
                             if constexpr (column_type::options.primary_key_) {
-                                append_select_in_key_part(key, target.template get<column_type::name>());
+                                append_select_in_key_part(key, model_field_direct_value<column_type::name>(target));
                             }
                         });
                         pk_key = &key;
@@ -773,7 +773,7 @@ template <typename entity_type>
 task<void> preload_entity_rows(const db_statement_runner& runner, std::span<entity_type> roots, std::span<const db_preload_node> nodes, db_soft_delete_filter filter) {
     // Path resolution already selected the descriptor. Normalize the junction
     // direction here so that every loader reads the local key from its owner.
-    using relations = typename entity_type::relations_type;
+    using relations = db_model_relations_t<entity_type>;
     static constexpr auto loaders = [] {
         std::array<db_preload_ops_getter, std::tuple_size_v<relations>> result{};
         for_each_descriptor<relations>([&]<typename relation_type, std::size_t index> {

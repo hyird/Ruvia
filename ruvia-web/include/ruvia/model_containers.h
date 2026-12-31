@@ -39,12 +39,16 @@ struct model_value_factory;
 template <model_property kind, typename value_type, typename... ancestors>
 inline constexpr bool contains_model_property<kind, model_array<value_type>, ancestors...> = contains_model_property<kind, std::remove_cvref_t<value_type>, ancestors...>;
 template <model_property kind, typename value_type, typename... ancestors>
+inline constexpr bool contains_model_property<kind, model_array<std::optional<value_type>>, ancestors...> = contains_model_property<kind, std::remove_cvref_t<value_type>, ancestors...>;
+template <model_property kind, typename value_type, typename... ancestors>
 inline constexpr bool contains_model_property<kind, model_boxed_array<value_type>, ancestors...> = contains_model_property<kind, std::remove_cvref_t<value_type>, ancestors...>;
 template <model_property kind, typename value_type, typename... ancestors>
 inline constexpr bool contains_model_property<kind, model_map<value_type>, ancestors...> = contains_model_property<kind, std::remove_cvref_t<value_type>, ancestors...>;
 
 template <typename value_type>
 inline constexpr bool model_field_value<model_array<value_type>> = model_field_value<std::remove_cvref_t<value_type>>;
+template <typename value_type>
+inline constexpr bool model_field_value<model_array<std::optional<value_type>>> = model_field_value<std::remove_cvref_t<value_type>> && !is_model_output_only<std::remove_cvref_t<value_type>>;
 template <typename value_type>
 inline constexpr bool model_field_value<model_boxed_array<value_type>> = model_field_value<std::remove_cvref_t<value_type>>;
 template <typename value_type>

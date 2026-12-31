@@ -231,6 +231,10 @@ struct db_mapped_value_traits<std::optional<t_type>, allow_array> : db_mapped_va
 template <typename t_type, bool allow_array>
 struct db_mapped_value_traits<std::vector<t_type>, allow_array> : std::bool_constant<allow_array && db_mapped_value_traits<t_type, false>::value> {};
 
+template <typename t_type, bool allow_array>
+    requires is_ruvia_array<t_type>
+struct db_mapped_value_traits<t_type, allow_array> : std::bool_constant<allow_array && db_mapped_value_traits<typename ruvia_array_traits<t_type>::value_type, false>::value> {};
+
 }  // namespace detail
 
 // Mapped SQL values own their text/bytes independently of db_rows: numbers, bool,

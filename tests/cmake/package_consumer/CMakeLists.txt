@@ -60,7 +60,7 @@ expect_boundary(http PACKAGES tl-expected ZLIB unofficial-brotli zstd
     HEADERS http_request http_response TYPES http_response)
 expect_boundary(web PACKAGES OpenSSL TARGETS OpenSSL::SSL OpenSSL::Crypto
     HEADERS context test_app TYPES test_app)
-expect_boundary(DATA_ENTITY HEADERS entity_interop entity_storage)
+expect_boundary(DATA_ENTITY HEADERS entity_storage)
 expect_boundary(HTTP2 PACKAGES nghttp2 TARGETS nghttp2::nghttp2
     HEADERS http2_connection http2_observation http2_push TYPES http2_connection)
 expect_boundary(HTTP3 PACKAGES nghttp3 ngtcp2core TARGETS nghttp3::nghttp3 nghttp3::nghttp3_static ngtcp2::core

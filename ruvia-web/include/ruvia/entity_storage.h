@@ -938,4 +938,11 @@ private:
     std::vector<entity_type> rows_;
 };
 
+namespace detail {
+template <typename entity_type>
+struct ruvia_entity_rows_traits<entity_rows<entity_type>> final : std::true_type {
+    using value_type = entity_type;
+};
+}  // namespace detail
+
 }  // namespace ruvia

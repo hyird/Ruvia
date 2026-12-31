@@ -465,6 +465,21 @@ bool skip_json_value_impl(std::string_view& input, std::size_t depth, bool (*con
     return consumed;
 }
 
+std::string_view validated_raw_json(std::string_view raw) {
+    auto cursor = raw;
+    skip_json_whitespace(cursor);
+    const auto start = cursor;
+    if (!skip_json_value(cursor, 0)) {
+        throw std::invalid_argument("raw JSON model field does not contain valid JSON");
+    }
+    const auto token = start.substr(0, start.size() - cursor.size());
+    skip_json_whitespace(cursor);
+    if (!cursor.empty()) {
+        throw std::invalid_argument("raw JSON model field contains trailing JSON tokens");
+    }
+    return token;
+}
+
 }  // namespace detail
 
 std::optional<json_string_token> parse_json_string(std::string_view& input, std::string* decoded) {

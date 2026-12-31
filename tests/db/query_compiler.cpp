@@ -21,8 +21,8 @@ namespace {
 using namespace ruvia;
 using op_type = db_binary_operator;
 
-RUVIA_DB_ENTITY(qc_device, "device", db_column<"id", std::int64_t>, db_column<"name", std::string>);
-RUVIA_DB_PROJECTION(qc_projection_schema, db_column<"id", std::int64_t>, db_column<"label", std::string>);
+RUVIA_MODEL(qc_device, RUVIA_DB_TABLE("device"), RUVIA_REQUIRED_FIELD(id, std::int64_t), RUVIA_REQUIRED_FIELD(name, model_string));
+RUVIA_MODEL(qc_projection_schema, RUVIA_REQUIRED_FIELD(id, std::int64_t), RUVIA_REQUIRED_FIELD(label, model_string));
 
 static_assert(!std::is_constructible_v<db_expr, db_expression, std::string>);
 static_assert(std::is_constructible_v<db_expr, db_expression, const std::string&>);
@@ -36,10 +36,11 @@ static_assert(!std::is_constructible_v<db_conflict_constraint, borrowed_text, db
 static_assert(!std::is_constructible_v<db_do_nothing, db_conflict_target, db_conflict_update>);
 static_assert(!std::is_constructible_v<db_do_nothing, db_any_unique_key>);
 static_assert(!std::is_constructible_v<db_do_update, db_any_unique_key, db_conflict_update>);
-static_assert(qc_projection_schema::column_index<"id">() == 0);
-static_assert(qc_projection_schema::column_index<"label">() == 1);
-static_assert(qc_projection_schema::column_name<"id">() == "id");
-static_assert(qc_projection_schema::column_name<"label">() == "label");
+static_assert(db_entity<qc_device> && db_projection<qc_device>);
+static_assert(!db_entity<qc_projection_schema> && db_projection<qc_projection_schema>);
+static_assert(db_table_name<qc_device>() == "device");
+static_assert(db_column<qc_device, "id">().name() == "id");
+static_assert(db_column<qc_device, "name">().name() == "name");
 
 std::string sql_of(const db_query& q, db_driver driver = db_driver::postgresql, db_parameter_mode mode = db_parameter_mode::bound) {
     const auto stmt = q.compile(driver, mode);
@@ -188,7 +189,7 @@ TEST(Ruvia, db_query_raw_sql_identifiers_quoting_like_and_collation) {
     EXPECT_TRUE(escape_like_pattern("").empty());
     for (const auto driver : {db_driver::postgresql, db_driver::mariadb}) {
         db_query lq;
-        lq.select(db_expr::column("name")).from("device").where(qc_device::column<"name">().like(pat));
+        lq.select(db_expr::column("name")).from("device").where(db_column<qc_device, "name">().like(pat));
         const auto ls = lq.compile(driver);
         EXPECT_EQ(ls.params().front().text(), R"(%A\%\_\\O'Reilly%)");
     }
@@ -481,8 +482,8 @@ TEST(Ruvia, db_query_expression_import_and_correlated_subquery_scoping) {
 
 TEST(Ruvia, db_query_predicates_flat_chains_parameter_reuse_and_cap) {
     // Predicate moves, self-merge, empty tuple IN/NOT IN, clear_where/having, bitwise operators.
-    auto p1 = qc_device::column<"name">() == std::string(200, 'x');
-    auto p2 = qc_device::column<"id">() == 9;
+    auto p1 = db_column<qc_device, "name">() == std::string(200, 'x');
+    auto p2 = db_column<qc_device, "id">() == 9;
     db_predicate moved(std::move(p1));
     p2 = std::move(moved);
     EXPECT_TRUE(p1.empty());

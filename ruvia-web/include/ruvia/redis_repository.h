@@ -146,7 +146,7 @@ struct redis_map_hmget final {
         }
 
         std::optional<entity_type> result(std::in_place);
-        for_each_descriptor<typename entity_type::columns_type>([&]<typename field_type, std::size_t index> {
+        for_each_descriptor<redis_model_columns_t<entity_type>>([&]<typename field_type, std::size_t index> {
             if (positions_[index] != column_count) {
                 decode_redis_entity_field<field_type>(*result, &values[positions_[index]], expected_id_);
             }
@@ -250,13 +250,13 @@ enum class redis_search_mode : std::uint8_t {
 // startup and pass it to redis_executor::repository(mapping).
 template <typename entity_type>
 class redis_search_mapping final {
-    static_assert(redis_entity<entity_type>, "Redis search mappings require a redis_entity_base (RUVIA_REDIS_ENTITY) declaration");
+    static_assert(redis_entity<entity_type>, "Redis search mappings require a RUVIA_MODEL with RUVIA_REDIS_PREFIX(...)");
 
 public:
     // Each index column must be a unique, identifier-named entity column whose
     // type fits the index kind; violations throw std::invalid_argument.
     explicit redis_search_mapping(const redis_repository_config& config = {}) :
-        core_(detail::normalize_redis_mapping(detail::redis_query_columns<entity_type>, entity_type::key_prefix(), config)) {}
+        core_(detail::normalize_redis_mapping(detail::redis_query_columns<entity_type>, redis_key_prefix<entity_type>(), config)) {}
 
     [[nodiscard]] static redis_search_mapping create(const redis_repository_config& config = {}) {
         return redis_search_mapping(config);
@@ -362,7 +362,7 @@ template <typename pk_value_type, typename id_type>
 
 template <typename entity_type>
 class redis_repository final {
-    static_assert(redis_entity<entity_type>, "Redis repositories require a redis_entity_base (RUVIA_REDIS_ENTITY) declaration");
+    static_assert(redis_entity<entity_type>, "Redis repositories require a RUVIA_MODEL with RUVIA_REDIS_PREFIX(...)");
     using pk_value_type = detail::redis_primary_key_value_t<entity_type>;
 
 public:
@@ -619,15 +619,15 @@ private:
             if constexpr (column_type::options.primary_key_) {
                 return true;
             } else if (mode == write_mode::update) {
-                return entity.template is_dirty<column_type::name>() && entity.template is_set<column_type::name>();
+                return entity.template is_dirty<column_type::name>() && (entity.template has_value<column_type::name>() || entity.template is_null<column_type::name>());
             } else {
-                return entity.template is_set<column_type::name>();
+                return entity.template has_value<column_type::name>() || entity.template is_null<column_type::name>();
             }
         };
 
         bool has_non_pk_writes = false;
         if (mode == write_mode::update) {
-            detail::for_each_descriptor<typename entity_type::columns_type>([&]<typename column_type, std::size_t> {
+            detail::for_each_descriptor<detail::redis_model_columns_t<entity_type>>([&]<typename column_type, std::size_t> {
                 if constexpr (!column_type::options.primary_key_) {
                     if (should_write_column(column_type{})) {
                         has_non_pk_writes = true;
@@ -637,9 +637,9 @@ private:
         }
         if (mode == write_mode::update && !has_non_pk_writes && !options.ttl_.has_value() && !options.persist_) {
             using pk_column_type = detail::redis_primary_key_column<entity_type>;
-            if (entity.template is_set<pk_column_type::name>()) {
+            if (entity.template has_value<pk_column_type::name>()) {
                 detail::redis_scalar_scratch_type check_scratch;
-                if (detail::encode_redis_scalar(entity.template get<pk_column_type::name>(), check_scratch) != id) {
+                if (detail::encode_redis_scalar(detail::redis_field_direct_value<pk_column_type::name>(entity), check_scratch) != id) {
                     throw std::invalid_argument("an entity update cannot change its ID");
                 }
             }
@@ -648,7 +648,7 @@ private:
 
         static constexpr std::size_t required = [] {
             std::size_t count = 0;
-            detail::for_each_descriptor<typename entity_type::columns_type>([&]<typename column_type, std::size_t> {
+            detail::for_each_descriptor<detail::redis_model_columns_t<entity_type>>([&]<typename column_type, std::size_t> {
                 if constexpr (!column_type::options.nullable_) {
                     ++count;
                 }
@@ -657,7 +657,7 @@ private:
         }();
         const auto& column_index_kinds = active_mapping.column_index_kinds_;
         std::size_t mutation_arguments = 0;
-        detail::for_each_descriptor<typename entity_type::columns_type>([&]<typename column_type, std::size_t index> {
+        detail::for_each_descriptor<detail::redis_model_columns_t<entity_type>>([&]<typename column_type, std::size_t index> {
             if (should_write_column(column_type{})) {
                 const bool tag_index = column_index_kinds[index] == redis_index_kind::tag;
                 mutation_arguments += tag_index ? 6U : 3U;
@@ -667,19 +667,19 @@ private:
         detail::redis_orm_write_builder builder(active_mapping.storage_prefix_, id, write_mode_token(mode), options, required, mutation_arguments);
         detail::redis_scalar_scratch_type scalar_scratch;
         builder.append_arg(detail::encode_redis_scalar(required, scalar_scratch));
-        detail::for_each_descriptor<typename entity_type::columns_type>([&]<typename column_type, std::size_t> {
+        detail::for_each_descriptor<detail::redis_model_columns_t<entity_type>>([&]<typename column_type, std::size_t> {
             if constexpr (!column_type::options.nullable_) {
                 builder.append_arg(column_type::name.view());
             }
         });
 
-        detail::for_each_descriptor<typename entity_type::columns_type>([&]<typename column_type, std::size_t index> {
+        detail::for_each_descriptor<detail::redis_model_columns_t<entity_type>>([&]<typename column_type, std::size_t index> {
             constexpr auto value_kind = detail::redis_column_value_kind<typename column_type::value_type>();
             const auto field = column_type::name.view();
             const bool numeric_index = column_index_kinds[index] == redis_index_kind::numeric;
             const bool tag_index = column_index_kinds[index] == redis_index_kind::tag;
             if constexpr (column_type::options.primary_key_) {
-                if (mode == write_mode::update && entity.template is_set<column_type::name>() && detail::encode_redis_scalar(entity.template get<column_type::name>(), scalar_scratch) != id) {
+                if (mode == write_mode::update && entity.template has_value<column_type::name>() && detail::encode_redis_scalar(detail::redis_field_direct_value<column_type::name>(entity), scalar_scratch) != id) {
                     throw std::invalid_argument("an entity update cannot change its ID");
                 }
                 builder.append_field(field, id, numeric_index, tag_index);
@@ -687,7 +687,7 @@ private:
                 if (entity.template is_null<column_type::name>()) {
                     builder.append_field(field, std::nullopt, numeric_index, tag_index);
                 } else {
-                    const auto& scalar = entity.template get<column_type::name>();
+                    const auto& scalar = detail::redis_field_direct_value<column_type::name>(entity);
                     std::string_view value;
                     if constexpr (value_kind == detail::redis_column_kind::float32) {
                         // Search parses NUMERIC hash fields as doubles.

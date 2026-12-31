@@ -25,24 +25,25 @@
 #include "ruvia/db_query.h"
 #include "ruvia/db_repository.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/model_containers.h"
 #include "ruvia/stop_token.h"
 #include "worker_task_fixture.h"
 
 namespace db_repository_test {
 using namespace ruvia;
-RUVIA_DB_PROJECTION(entity_with_rank, RUVIA_DB_COLUMN(id, std::int64_t), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_COLUMN(rank, std::int64_t));
+RUVIA_MODEL(entity_with_rank, RUVIA_REQUIRED_FIELD(id, std::int64_t), RUVIA_REQUIRED_FIELD(name, model_string), RUVIA_REQUIRED_FIELD(rank, std::int64_t));
 
 struct live_basket;
 struct live_entry;
-RUVIA_DB_ENTITY(live_basket, "repo_live_baskets", db_column<"tenant", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"label", std::string, db_column_options{.nullable_ = true}>, db_one_to_many<"entries", live_entry, "basket">);
-RUVIA_DB_ENTITY(live_entry, "repo_live_entries", db_column<"tenant", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"basket_id", std::int64_t, db_column_options{.nullable_ = true}>, db_column<"rank", std::int64_t>, db_many_to_one<"basket", live_basket, db_join_column<"tenant", "tenant">, db_join_column<"basket_id", "id">>);
-RUVIA_DB_PROJECTION(live_basket_card, RUVIA_DB_COLUMN(id, std::int64_t), RUVIA_DB_COLUMN(label, std::string, db_column_options{.nullable_ = true}));
-RUVIA_DB_PROJECTION(narrow_basket, RUVIA_DB_COLUMN(id, std::uint8_t), RUVIA_DB_COLUMN(label, std::string, db_column_options{.nullable_ = true}));
-RUVIA_DB_PROJECTION(user_csv,
-    RUVIA_DB_COLUMN(id, std::int64_t),
-    RUVIA_DB_COLUMN(uuid, model_string),
-    RUVIA_DB_COLUMN(speed_limit, std::uint32_t),
-    RUVIA_DB_COLUMN(device_limit, std::uint16_t, db_column_options{.nullable_ = true}));
+RUVIA_MODEL(live_basket, RUVIA_DB_TABLE("repo_live_baskets"), RUVIA_REQUIRED_FIELD(tenant, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(label, model_string, RUVIA_NULLABLE), RUVIA_DB_ONE_TO_MANY(entries, live_entry, basket));
+RUVIA_MODEL(live_entry, RUVIA_DB_TABLE("repo_live_entries"), RUVIA_REQUIRED_FIELD(tenant, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(basket_id, std::int64_t, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(rank, std::int64_t), RUVIA_DB_MANY_TO_ONE(basket, live_basket, RUVIA_DB_JOIN_COLUMN(tenant, tenant), RUVIA_DB_JOIN_COLUMN(basket_id, id)));
+RUVIA_MODEL(live_basket_card, RUVIA_REQUIRED_FIELD(id, std::int64_t), RUVIA_REQUIRED_FIELD(label, model_string, RUVIA_NULLABLE));
+RUVIA_MODEL(narrow_basket, RUVIA_REQUIRED_FIELD(id, std::uint8_t), RUVIA_REQUIRED_FIELD(label, model_string, RUVIA_NULLABLE));
+RUVIA_MODEL(user_csv,
+    RUVIA_REQUIRED_FIELD(id, std::int64_t),
+    RUVIA_REQUIRED_FIELD(uuid, model_string),
+    RUVIA_REQUIRED_FIELD(speed_limit, std::uint32_t),
+    RUVIA_REQUIRED_FIELD(device_limit, std::uint16_t, RUVIA_NULLABLE));
 using live_basket_view = db_projection_view<live_basket_card>;
 
 template <typename rows_type, typename callback_type>
@@ -63,16 +64,16 @@ static_assert(!can_visit_baskets<const db_rows&, task<void> (*)(const live_baske
 
 using live_membership = db_join_table<"repo_live_links", db_join_columns<db_join_column<"basket_tenant", "tenant">, db_join_column<"basket_id", "id">>, db_join_columns<db_join_column<"label_id", "id">>>;
 struct tagged_basket;
-RUVIA_DB_ENTITY(live_label, "repo_live_labels", db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"__ruvia_m2m_0", std::string>, db_column<"__ruvia_column_0", std::int64_t, db_column_options{.nullable_ = true, .delete_date_ = true}>, db_many_to_many<"baskets", tagged_basket, db_inverse<"labels">>);
-RUVIA_DB_ENTITY(tagged_basket, "repo_live_baskets", db_column<"tenant", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>, db_many_to_many<"labels", live_label, live_membership>);
+RUVIA_MODEL(live_label, RUVIA_DB_TABLE("repo_live_labels"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(__ruvia_m2m_0, model_string), RUVIA_REQUIRED_FIELD(__ruvia_column_0, std::int64_t, RUVIA_NULLABLE, RUVIA_DELETE_DATE), RUVIA_DB_MANY_TO_MANY(baskets, tagged_basket, RUVIA_DB_INVERSE(labels)));
+RUVIA_MODEL(tagged_basket, RUVIA_DB_TABLE("repo_live_baskets"), RUVIA_REQUIRED_FIELD(tenant, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_DB_MANY_TO_MANY(labels, live_label, live_membership));
 
 struct composed_basket;
 struct composed_entry;
-struct composed_basket final : db_entity_base<composed_basket, "repo_live_baskets", db_column<"tenant", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"label", std::string, db_column_options{.nullable_ = true}>, db_one_to_many<"entries", composed_entry, "basket">> {};
-struct composed_entry final : db_entity_base<composed_entry, "repo_live_entries", db_column<"tenant", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"basket_id", std::int64_t, db_column_options{.nullable_ = true}>, db_column<"rank", std::int64_t>, db_many_to_one<"basket", composed_basket, db_join_column<"tenant", "tenant">, db_join_column<"basket_id", "id">>> {};
-struct composed_card final : db_projection_base<composed_card, db_column<"id", std::int64_t>, db_column<"label", std::string, db_column_options{.nullable_ = true}>> {};
+struct composed_basket final : model_base<composed_basket, db_table_option<"repo_live_baskets">, required_field<"tenant", std::int64_t, field_primary_key>, required_field<"id", std::int64_t, field_primary_key>, required_field<"label", model_string, field_nullable>, db_one_to_many<"entries", composed_entry, "basket">> {};
+struct composed_entry final : model_base<composed_entry, db_table_option<"repo_live_entries">, required_field<"tenant", std::int64_t, field_primary_key>, required_field<"id", std::int64_t, field_primary_key>, required_field<"basket_id", std::int64_t, field_nullable>, required_field<"rank", std::int64_t>, db_many_to_one<"basket", composed_basket, db_join_column<"tenant", "tenant">, db_join_column<"basket_id", "id">>> {};
+struct composed_card final : model_base<composed_card, required_field<"id", std::int64_t>, required_field<"label", model_string, field_nullable>> {};
 #ifdef RUVIA_ENABLE_POSTGRESQL
-RUVIA_DB_ENTITY(live_saved_item, "repo_live_saved_items", db_column<"tenant", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"label", std::string>, db_column<"revision", std::int64_t, db_column_options{.version_ = true}>, db_column<"label_size", std::int64_t, db_column_options{.generated_type_ = db_generated_type::stored}>);
+RUVIA_MODEL(live_saved_item, RUVIA_DB_TABLE("repo_live_saved_items"), RUVIA_REQUIRED_FIELD(tenant, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(label, model_string), RUVIA_REQUIRED_FIELD(revision, std::int64_t, RUVIA_VERSION), RUVIA_REQUIRED_FIELD(label_size, std::int64_t, RUVIA_DB_GENERATED(db_generated_type::stored)));
 #endif
 
 class repository_live_test : public ::testing::TestWithParam<db_driver> {
@@ -108,7 +109,7 @@ TEST_P(repository_live_test, borrowed_projections_reuse_raw_text_and_write_csv) 
         auto query = client.executor().repository<live_basket>().query_builder();
         static_assert(!can_retain_basket_views<decltype(query)>);
         static_assert(!can_retain_basket_views<db_write_query_builder<live_basket>>);
-        query.select({"label", "tenant", "id"}).order_by(live_basket::column<"tenant">()).add_order_by(live_basket::column<"id">());
+        query.select({"label", "tenant", "id"}).order_by(db_column<live_basket, "tenant">()).add_order_by(db_column<live_basket, "id">());
         const auto baskets = co_await query.get_raw_many();
         std::size_t visited = 0;
         baskets.for_each_borrowed<live_basket_card>([&](const live_basket_view& basket) {
@@ -180,7 +181,7 @@ TEST_P(repository_live_test, empty_projections_validate_mapped_columns_before_it
         });
 
         auto query = db.repository<live_basket>().query_builder("b");
-        query.where(live_basket::column<"tenant">() == 77).select({"id"});
+        query.where(db_column<live_basket, "tenant">() == 77).select({"id"});
         EXPECT_TRUE((co_await query.get_many<live_basket_card>()).empty());
         EXPECT_FALSE(co_await query.get_first<live_basket_card>());
         query.select({db_selection::star("b"), "id"});
@@ -227,20 +228,20 @@ TEST_P(repository_live_test, projections_relation_graphs_paging_and_bounds) {
         auto baskets = client.executor().repository<live_basket>();
         // 1. Projection mapping + empty match.
         auto cards = baskets.query_builder("b");
-        cards.select({"id", "label"}).order_by(live_basket::column<"tenant">()).add_order_by(live_basket::column<"id">());
+        cards.select({"id", "label"}).order_by(db_column<live_basket, "tenant">()).add_order_by(db_column<live_basket, "id">());
         const auto projected = co_await cards.get_many<live_basket_card>();
         EXPECT_EQ(projected.size(), 4U);
         if (projected.size() == 4U) {
             EXPECT_TRUE(projected[0].is_null<"label">());
-            EXPECT_EQ(projected[1].get<"label">(), "");
-            EXPECT_EQ(projected[2].get<"label">(), "two-one");
+            EXPECT_TRUE(projected[1].has_value<"label">() && *projected[1].get<"label">() == "");
+            EXPECT_TRUE(projected[2].has_value<"label">() && *projected[2].get<"label">() == "two-one");
         }
-        cards.where(live_basket::column<"tenant">() == 77);
+        cards.where(db_column<live_basket, "tenant">() == 77);
         EXPECT_FALSE((co_await cards.get_first<live_basket_card>()).has_value());
 
         // 2. Multi-hop composite parent-child graph & NULL foreign key orphan.
         auto graph = baskets.query_builder("b");
-        graph.left_join_and_select("entries", "e").left_join_and_select("e.basket", "owner").order_by(live_basket::column<"tenant">()).add_order_by(live_basket::column<"id">()).add_order_by(live_entry::column<"id">("e"));
+        graph.left_join_and_select("entries", "e").left_join_and_select("e.basket", "owner").order_by(db_column<live_basket, "tenant">()).add_order_by(db_column<live_basket, "id">()).add_order_by(db_column<live_entry, "id">("e"));
         const auto joined = co_await graph.get_many();
         EXPECT_EQ(joined.size(), 4U);
         if (joined.size() == 4U) {
@@ -249,17 +250,17 @@ TEST_P(repository_live_test, projections_relation_graphs_paging_and_bounds) {
             const auto& nested = joined[2].get<"entries">();
             EXPECT_EQ(nested.size(), 2U);
             if (!nested.empty()) {
-                EXPECT_EQ(nested[0].get<"basket">().get<"label">(), "two-one");
+                EXPECT_TRUE(nested[0].get<"basket">().has_value<"label">() && *nested[0].get<"basket">().get<"label">() == "two-one");
             }
         }
         auto orphan = client.executor().repository<live_entry>().query_builder("e");
-        orphan.left_join_and_select("basket", "b").where(live_entry::column<"basket_id">().is_null());
+        orphan.left_join_and_select("basket", "b").where(db_column<live_entry, "basket_id">().is_null());
         const auto no_basket = co_await orphan.get_first();
         EXPECT_TRUE(no_basket && no_basket->is_null<"basket">());
 
         // 3. Composite paging by joined rank, unqualified root column, and unordered complete PK.
         auto page = baskets.query_builder("b");
-        page.left_join_and_select("entries", "e").order_by(live_entry::column<"rank">("e").asc(db_nulls_order::last)).add_order_by(live_entry::column<"id">("e")).offset(1).limit(2);
+        page.left_join_and_select("entries", "e").order_by(db_column<live_entry, "rank">("e").asc(db_nulls_order::last)).add_order_by(db_column<live_entry, "id">("e")).offset(1).limit(2);
         const auto [paged, count] = co_await page.get_many_and_count();
         EXPECT_EQ(count, 4U);
         EXPECT_EQ(paged.size(), 2U);
@@ -300,7 +301,7 @@ TEST_P(repository_live_test, projections_relation_graphs_paging_and_bounds) {
 
         // 4. get_first and get_scalar respect limit(0) and offset/limit bounds on plain & joined builders.
         auto bounded = baskets.query_builder("b");
-        bounded.order_by(live_basket::column<"tenant">()).add_order_by(live_basket::column<"id">()).offset(1).limit(0);
+        bounded.order_by(db_column<live_basket, "tenant">()).add_order_by(db_column<live_basket, "id">()).offset(1).limit(0);
         EXPECT_TRUE((co_await bounded.get_many()).empty());
         EXPECT_FALSE((co_await bounded.get_first()).has_value());
         EXPECT_FALSE((co_await baskets.find_first({.offset_ = 1, .limit_ = 0})).has_value());
@@ -313,7 +314,7 @@ TEST_P(repository_live_test, projections_relation_graphs_paging_and_bounds) {
         EXPECT_EQ(co_await bounded.get_scalar<std::int64_t>(), std::optional<std::int64_t>(2));
 
         auto bgraph = baskets.query_builder("b");
-        bgraph.left_join_and_select("entries", "e").order_by(live_basket::column<"tenant">()).add_order_by(live_basket::column<"id">()).offset(2).limit(0);
+        bgraph.left_join_and_select("entries", "e").order_by(db_column<live_basket, "tenant">()).add_order_by(db_column<live_basket, "id">()).offset(2).limit(0);
         EXPECT_TRUE((co_await bgraph.get_many()).empty());
         EXPECT_FALSE((co_await bgraph.get_first()).has_value());
         bgraph.limit(2);
@@ -328,7 +329,7 @@ TEST_P(repository_live_test, select_in_transactions_cancellation_suffix_m2m_and_
         // 1. Select-IN must see transaction-local inserts; rollback and cancellation.
         co_await db.in_transaction([](db_transaction& tx) -> task<void> {
             (void)co_await tx.execute("INSERT INTO repo_live_entries VALUES (1,14,2,9)");
-            const auto b = co_await tx.with_options({}).repository<live_basket>().query_builder().with<"entries">().where((live_basket::column<"tenant">() == 1) && (live_basket::column<"id">() == 2)).get_first();
+            const auto b = co_await tx.with_options({}).repository<live_basket>().query_builder().with<"entries">().where((db_column<live_basket, "tenant">() == 1) && (db_column<live_basket, "id">() == 2)).get_first();
             EXPECT_TRUE(b && b->get<"entries">().size() == 1U && b->get<"entries">()[0].get<"id">() == 14);
             co_await tx.rollback();
         });
@@ -347,10 +348,10 @@ TEST_P(repository_live_test, select_in_transactions_cancellation_suffix_m2m_and_
 
         // 2. Invalid suffix preserves prior graph; pending task snapshots relations against later builder mutation.
         auto suffix_q = db.repository<live_basket>().query_builder();
-        suffix_q.where(live_basket::column<"tenant">() == 2).order_by(live_basket::column<"id">());
+        suffix_q.where(db_column<live_basket, "tenant">() == 2).order_by(db_column<live_basket, "id">());
         EXPECT_THROW(suffix_q.with_relations({"entries.unknown"}), std::invalid_argument);
         const auto plain = co_await suffix_q.get_first();
-        EXPECT_TRUE(plain && !plain->is_set<"entries">());
+        EXPECT_TRUE(plain && !plain->is_present<"entries">());
         suffix_q.with_relations({"entries"});
         EXPECT_THROW(suffix_q.with_relations({"entries.basket", "missing"}), std::invalid_argument);
         auto pending = suffix_q.get_raw_and_entities();
@@ -360,7 +361,7 @@ TEST_P(repository_live_test, select_in_transactions_cancellation_suffix_m2m_and_
         EXPECT_EQ(snap_baskets.size(), 2U);
         if (!snap_baskets.empty()) {
             const auto& e = snap_baskets[0].get<"entries">();
-            EXPECT_TRUE(e.size() == 2U && !e[0].is_set<"basket">());
+            EXPECT_TRUE(e.size() == 2U && !e[0].is_present<"basket">());
         }
 
         // 3. M:N junction keys do not shadow target columns and honor soft-delete / with_deleted.
@@ -369,7 +370,7 @@ TEST_P(repository_live_test, select_in_transactions_cancellation_suffix_m2m_and_
         (void)co_await db.execute("INSERT INTO repo_live_labels VALUES (1,'active',NULL), (2,'removed',1)");
         (void)co_await db.execute("INSERT INTO repo_live_links VALUES (1,1,2), (1,1,1), (2,1,1)");
         auto m2m = db.repository<tagged_basket>().query_builder();
-        m2m.with<"labels.baskets">().where(tagged_basket::column<"id">() == 1).order_by(tagged_basket::column<"tenant">());
+        m2m.with<"labels.baskets">().where(db_column<tagged_basket, "id">() == 1).order_by(db_column<tagged_basket, "tenant">());
         const auto tagged = co_await m2m.get_many();
         EXPECT_EQ(tagged.size(), 2U);
         for (const auto& b : tagged) {
@@ -390,7 +391,7 @@ TEST_P(repository_live_test, select_in_transactions_cancellation_suffix_m2m_and_
         (void)co_await db.repository<live_basket>().insert(big_b);
         (void)co_await db.repository<live_entry>().insert(big_e);
         auto batch_q = db.repository<live_entry>().query_builder();
-        batch_q.with<"basket.entries">().order_by(live_entry::column<"tenant">()).add_order_by(live_entry::column<"id">());
+        batch_q.with<"basket.entries">().order_by(db_column<live_entry, "tenant">()).add_order_by(db_column<live_entry, "id">());
         auto [rows, total] = co_await batch_q.get_many_and_count();
         EXPECT_EQ(total, 507U);
         EXPECT_EQ(rows.size(), 507U);
@@ -402,12 +403,12 @@ TEST_P(repository_live_test, select_in_transactions_cancellation_suffix_m2m_and_
                 }
                 const auto& owner = row.get<"basket">();
                 EXPECT_EQ(owner.get<"tenant">(), row.get<"tenant">());
-                EXPECT_EQ(owner.get<"id">(), row.get<"basket_id">());
+                EXPECT_EQ(owner.get<"id">(), *row.get<"basket_id">());
                 EXPECT_TRUE(std::ranges::any_of(owner.get<"entries">(), [&](const live_entry& c) {
                     return c.get<"id">() == row.get<"id">() && c.get<"tenant">() == row.get<"tenant">();
                 }));
             }
-            rows[0].mutable_relation<"basket">().set<"label">("changed");
+            rows[0].ensure<"basket">().set<"label">("changed");
             EXPECT_TRUE(rows[1].get<"basket">().is_null<"label">());
         }
     });
@@ -425,13 +426,13 @@ TEST_P(repository_live_test, macro_free_hosts_composite_save_and_typed_returning
         created.set<"tenant">(3).set<"id">(1).set<"label">("three-one");
         EXPECT_EQ((co_await baskets.insert(created)).affected_rows(), 1U);
         auto graph = baskets.query_builder("b");
-        graph.left_join_and_select("entries", "e").left_join_and_select("e.basket", "owner").where(composed_basket::column<"tenant">() == 2).order_by(composed_basket::column<"id">()).add_order_by(composed_entry::column<"id">("e"));
+        graph.left_join_and_select("entries", "e").left_join_and_select("e.basket", "owner").where(db_column<composed_basket, "tenant">() == 2).order_by(db_column<composed_basket, "id">()).add_order_by(db_column<composed_entry, "id">("e"));
         const auto joined = co_await graph.get_many();
-        EXPECT_TRUE(joined.size() == 2U && joined[0].get<"entries">().size() == 2U && joined[0].get<"entries">()[0].get<"basket">().get<"label">() == "two-one" && joined[1].get<"entries">().size() == 1U);
+        EXPECT_TRUE(joined.size() == 2U && joined[0].get<"entries">().size() == 2U && joined[0].get<"entries">()[0].get<"basket">().has_value<"label">() && *joined[0].get<"entries">()[0].get<"basket">().get<"label">() == "two-one" && joined[1].get<"entries">().size() == 1U);
         auto card_q = baskets.query_builder("b");
-        card_q.select({"id", "label"}).where(composed_basket::column<"tenant">() == 3);
+        card_q.select({"id", "label"}).where(db_column<composed_basket, "tenant">() == 3);
         const auto card = co_await card_q.get_first<composed_card>();
-        EXPECT_TRUE(card && card->get<"label">() == "three-one");
+        EXPECT_TRUE(card && card->has_value<"label">() && *card->get<"label">() == "three-one");
 
 #ifdef RUVIA_ENABLE_POSTGRESQL
         if (!is_pg) {
@@ -446,7 +447,7 @@ TEST_P(repository_live_test, macro_free_hosts_composite_save_and_typed_returning
             return item;
         };
         const std::array<borrowed_text, 2> pk_target{"tenant", "id"};
-        const std::array no_op{live_saved_item::column<"tenant">().set(live_saved_item::column<"tenant">().to_expr()), live_saved_item::column<"revision">().set(live_saved_item::column<"revision">().to_expr())};
+        const std::array no_op{db_column<live_saved_item, "tenant">().set(db_column<live_saved_item, "tenant">().to_expr()), db_column<live_saved_item, "revision">().set(db_column<live_saved_item, "revision">().to_expr())};
         const db_conflict_options upsert_ret = db_do_update{db_conflict_columns{pk_target}, {.update_set_ = no_op}};
         const auto def = co_await repo.insert_builder(live_saved_item{}).on_conflict(upsert_ret).returning().get_first();
         EXPECT_TRUE(def && def->get<"tenant">() == 1 && def->get<"id">() == 1 && def->get<"label">() == "default" && def->get<"label_size">() == 7);
@@ -522,12 +523,12 @@ TEST(Ruvia, db_entity_get_or_clones_relations_and_defaults) {
     auto missing = item.get_or<"parent">(fallback);
     missing.set<"id">(99);
     EXPECT_EQ(fallback.get<"id">(), 13);
-    EXPECT_FALSE(item.is_loaded<"parent">());
-    item.set_relation_null<"parent">();
+    EXPECT_FALSE(item.is_present<"parent">());
+    item.set_null<"parent">();
     const auto null_parent = item.get_or<"parent">(fallback);
     EXPECT_EQ(null_parent.get<"id">(), 13);
 
-    auto& loaded = item.emplace_relation<"parent">();
+    auto& loaded = item.ensure<"parent">();
     loaded.set<"id">(7);
     entity_rows<child> defaults;
     child sibling;
@@ -537,13 +538,13 @@ TEST(Ruvia, db_entity_get_or_clones_relations_and_defaults) {
     ASSERT_EQ(children.size(), 1U);
     children.front().set<"id">(9);
     EXPECT_EQ(defaults.front().get<"id">(), 8);
-    auto& originals = loaded.ensure_relation_collection<"children">();
+    auto& originals = loaded.ensure<"children">();
     EXPECT_TRUE(loaded.get_or<"children">(defaults).empty());
     originals.push_back(std::move(children.front()));
 
     auto copied_parent = item.get_or<"parent">(parent{});
     EXPECT_EQ(copied_parent.get<"id">(), 7);
-    auto& copied_children = copied_parent.mutable_relation<"children">();
+    auto& copied_children = copied_parent.ensure<"children">();
     ASSERT_EQ(copied_children.size(), 1U);
     copied_children.front().set<"id">(10);
     auto copied_rows = loaded.get_or<"children">(entity_rows<child>{});
@@ -609,7 +610,7 @@ TEST(Ruvia, db_repository_dto_validation_wildcards_and_cte_rules) {
         EXPECT_THROW(partial.select({{"id"}, {"id"}}), std::exception);
 
         // 2. Empty updates & mutation CTEs in hydrated relation queries rejected at every entry point.
-        const auto cond = entity_type::column<"id">() == 1;
+        const auto cond = db_column<entity_type, "id">() == 1;
         const entity_type empty_patch;
         auto upd = repo.update_builder();
         EXPECT_THROW(upd.set(empty_patch), std::exception);
@@ -621,7 +622,7 @@ TEST(Ruvia, db_repository_dto_validation_wildcards_and_cte_rules) {
         auto hydrated = parents.query_builder("p");
         hydrated.left_join_and_select("children", "c").with("read_src", parents.query_builder("r"));
         auto mut = parents.delete_builder();
-        mut.where(parent::column<"id">() == 1).returning();
+        mut.where(db_column<parent, "id">() == 1).returning();
         auto nested = parents.query_builder("changed");
         nested.with("deleted", mut).from_cte("deleted");
         EXPECT_THROW(hydrated.with("m", mut), std::exception);
@@ -655,9 +656,9 @@ TEST(Ruvia, db_repository_dto_validation_wildcards_and_cte_rules) {
 
 #ifdef RUVIA_ENABLE_POSTGRESQL
 using nullable_text_array = std::vector<std::optional<std::string>>;
-RUVIA_DB_ENTITY(array_entity, "array_items", db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"values", nullable_text_array>);
-RUVIA_DB_PROJECTION(array_projection, db_column<"values", std::vector<std::optional<model_string>>>);
-RUVIA_DB_ENTITY(archive_type, "archive", db_column<"id", std::int64_t>, db_column<"name", std::string>);
+RUVIA_MODEL(array_entity, RUVIA_DB_TABLE("array_items"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(values, model_array<std::optional<model_string>>));
+RUVIA_MODEL(array_projection, RUVIA_REQUIRED_FIELD(values, model_array<std::optional<model_string>>));
+RUVIA_MODEL(archive_type, RUVIA_DB_TABLE("archive"), RUVIA_REQUIRED_FIELD(id, std::int64_t), RUVIA_REQUIRED_FIELD(name, model_string));
 
 TEST(Ruvia, db_repository_pg_scalar_array_wildcard_and_error_decoding) {
     const std::string long_a(192, 'a'), long_b(256, 'b');
@@ -691,10 +692,10 @@ TEST(Ruvia, db_repository_pg_scalar_array_wildcard_and_error_decoding) {
         const auto s_one = co_await read.get_scalar<std::string>();
         const auto s_many = co_await read.get_scalars<model_string>();
         auto upd = repo.update_builder();
-        upd.set(entity_type::column<"name">().set(long_b)).where(entity_type::column<"id">() == 1).returning({"name"});
+        upd.set(db_column<entity_type, "name">().set(long_b)).where(db_column<entity_type, "id">() == 1).returning({"name"});
         const auto r_one = co_await upd.get_scalar<model_string>();
         auto del = repo.delete_builder();
-        del.where(entity_type::column<"id">() > 0).returning({"name"});
+        del.where(db_column<entity_type, "id">() > 0).returning({"name"});
         const auto r_many = co_await del.get_scalars<std::string>();
         EXPECT_FALSE((co_await read.get_scalar<std::string>()).has_value());
         EXPECT_TRUE(s_one && *s_one == long_a);
@@ -710,9 +711,15 @@ TEST(Ruvia, db_repository_pg_scalar_array_wildcard_and_error_decoding) {
         const auto a_ent = co_await arr_qb.get_first();
         const auto a_proj = co_await arr_qb.get_first<array_projection>();
         const nullable_text_array expected{long_b, std::nullopt, "NULL", "comma,quote\"slash\\", ""};
+        model_array<std::optional<model_string>> expected_model;
+        expected_model.emplace_back(std::in_place, std::string_view(long_b));
+        expected_model.emplace_back(std::nullopt);
+        expected_model.emplace_back(std::in_place, "NULL");
+        expected_model.emplace_back(std::in_place, "comma,quote\"slash\\");
+        expected_model.emplace_back(std::in_place, "");
         EXPECT_TRUE(a_one && *a_one == expected);
         EXPECT_TRUE(a_many.size() == 2U && a_many[0] == expected && a_many[1].empty());
-        EXPECT_TRUE(a_ent && a_ent->get<"values">() == expected);
+        EXPECT_TRUE(a_ent && a_ent->get<"values">() == expected_model);
         EXPECT_TRUE(a_proj && a_proj->get<"values">().size() == 5U && a_proj->get<"values">()[0]->view() == long_b && !a_proj->get<"values">()[1].has_value());
         try {
             (void)co_await arr_qb.get_scalar<std::vector<std::string>>();
@@ -731,11 +738,11 @@ TEST(Ruvia, db_repository_pg_scalar_array_wildcard_and_error_decoding) {
         };
         auto wc = make_wc();
         const auto wc_many = co_await wc.get_many<entity_with_rank>();
-        EXPECT_TRUE(wc_many.size() == 1U && !wc_many[0].is_set<"id">() && wc_many[0].get<"name">() == "Ada" && wc_many[0].get<"rank">() == 7);
+        EXPECT_TRUE(wc_many.size() == 1U && !wc_many[0].is_present<"id">() && wc_many[0].get<"name">() == "Ada" && wc_many[0].get<"rank">() == 7);
         const auto [wc_ent, wc_raw] = co_await wc.get_raw_and_entities();
         EXPECT_TRUE(wc_ent.size() == 1U && wc_ent[0].get<"name">() == "Grace" && wc_raw.size() == 1U && wc_raw[0].at("unmapped").raw_text() == "raw");
         auto del_ret = repo.delete_builder("d");
-        del_ret.where(entity_type::column<"id">() == 9).returning({db_selection::star("d"), db_expr::value(6).as("rank")});
+        del_ret.where(db_column<entity_type, "id">() == 9).returning({db_selection::star("d"), db_expr::value(6).as("rank")});
         const auto del_dto = co_await del_ret.get_first<entity_with_rank>();
         EXPECT_TRUE(del_dto && del_dto->get<"id">() == 9 && del_dto->get<"name">() == "Linus" && del_dto->get<"rank">() == 6);
         try {
@@ -754,10 +761,10 @@ TEST(Ruvia, db_repository_pg_scalar_array_wildcard_and_error_decoding) {
         auto sel_qb = repo.query_builder("i");
         sel_qb.select({{"label", db_expr::table_column("i", "name")}});
         const auto solo = co_await sel_qb.get_first<item_summary>();
-        EXPECT_TRUE(solo && solo->get<"label">() == "Solo" && !solo->is_set<"id">() && !solo->is_set<"rank">());
+        EXPECT_TRUE(solo && solo->get<"label">() == "Solo" && !solo->is_present<"id">() && !solo->is_present<"rank">());
 
         auto add_qb = repo.query_builder("i");
-        add_qb.select({"id"}).add_select(entity_type::column<"name">("i"), "label");
+        add_qb.select({"id"}).add_select(db_column<entity_type, "name">("i"), "label");
         EXPECT_THROW(add_qb.add_select({"id"}), std::exception);
         EXPECT_THROW(add_qb.add_select(db_expr::value(1), "label"), std::exception);
         EXPECT_THROW((void)add_qb.get_many(), std::exception);
@@ -804,10 +811,10 @@ TEST(Ruvia, db_repository_pg_builders_joins_ctes_writes_and_cancellation) {
         auto ins = arch.insert_builder();
         {
             auto cand = repo.query_builder("c");
-            cand.where(entity_type::column<"name">() == "pending").order_by(entity_type::column<"id">().asc()).limit(10).lock({.mode_ = db_row_lock::update, .wait_ = db_row_lock_wait::skip_locked});
+            cand.where(db_column<entity_type, "name">() == "pending").order_by(db_column<entity_type, "id">().asc()).limit(10).lock({.mode_ = db_row_lock::update, .wait_ = db_row_lock_wait::skip_locked});
             auto claim = repo.update_builder("t");
             pg_write_query_builder(claim).update_from_cte("candidates", "c");
-            claim.set(entity_type::column<"name">().set(db_expr::value(std::string(200, 'x')))).where(db_expr::table_column("t", "id") == db_expr::table_column("c", "id")).returning();
+            claim.set(db_column<entity_type, "name">().set(db_expr::value(std::string(200, 'x')))).where(db_expr::table_column("t", "id") == db_expr::table_column("c", "id")).returning();
             auto claimed = repo.query_builder("claimed");
             claimed.from_cte("claimed");
             ins.with("candidates", cand).with("claimed", claim).insert_from({"id", "name"}, claimed).returning();
@@ -827,7 +834,7 @@ TEST(Ruvia, db_repository_pg_builders_joins_ctes_writes_and_cancellation) {
         auto lat_r = repo.query_builder("i");
         auto lat_w = repo.update_builder("i");
         pg_write_query_builder(lat_w).update_from_cte("incoming", "n");
-        lat_w.set(entity_type::column<"name">().set("changed")).where(entity_type::column<"id">() > 8);
+        lat_w.set(db_column<entity_type, "name">().set("changed")).where(db_column<entity_type, "id">() > 8);
         {
             db_query cte, src;
             cte.values({db_expr::value(2)});
@@ -836,7 +843,7 @@ TEST(Ruvia, db_repository_pg_builders_joins_ctes_writes_and_cancellation) {
             lat_w.with("incoming", cte, {.columns_ = cte_cols});
             src.select(db_expr::table_column("s", "id")).from("samples", "s").where(db_expr::table_column("s", "owner_id") == db_expr::table_column("i", "id")).and_where(db_expr::table_column("s", "score") > 3);
             const pg_source_column cols[]{{.name_ = "sample_id"}};
-            pg_query_builder(lat_r).join(pg_join_type::left, src, "m", entity_type::column<"id">() == db_expr::table_column("m", "sample_id"), {.lateral_ = true, .columns_ = cols});
+            pg_query_builder(lat_r).join(pg_join_type::left, src, "m", db_column<entity_type, "id">() == db_expr::table_column("m", "sample_id"), {.lateral_ = true, .columns_ = cols});
             pg_write_query_builder(lat_w).join(pg_join_type::inner, src, "m", db_expr::table_column("n", "id") == db_expr::table_column("m", "sample_id"), {.lateral_ = true, .columns_ = cols});
             src.where(db_expr::value(false));
         }
@@ -871,11 +878,11 @@ TEST(Ruvia, db_repository_pg_builders_joins_ctes_writes_and_cancellation) {
         e.set<"name">("mutated");
         ins_b.values(e);
         auto del_b = repo.delete_builder("d");
-        del_b.where(entity_type::column<"id">() == 3).returning({"id"});
+        del_b.where(db_column<entity_type, "id">() == 3).returning({"id"});
         outer.with("removed", del_b.query());
         auto unbounded = repo.delete_builder();
         EXPECT_THROW(outer.with("unsafe", unbounded.query()), std::exception);
-        EXPECT_THROW((void)entity_type::column<"id">().in(del_b), std::exception);
+        EXPECT_THROW((void)(db_column<entity_type, "id">().in(del_b)), std::exception);
         outer.select(db_selection::star("inserted")).from("inserted");
         const auto lit = outer.compile(db_driver::postgresql, db_parameter_mode::literal);
         EXPECT_NE(lit.sql().find("VALUES (1, E'new')"), std::string_view::npos);
@@ -885,7 +892,7 @@ TEST(Ruvia, db_repository_pg_builders_joins_ctes_writes_and_cancellation) {
         bad_ret.returning();
         EXPECT_THROW((void)bad_ret.get_many<item_summary>(), std::exception);
         auto rep_upd = repo.update_builder();
-        rep_upd.set({{"id", db_expr::value(1)}, {"id", db_expr::value(2)}}).where(entity_type::column<"id">() == 1);
+        rep_upd.set({{"id", db_expr::value(1)}, {"id", db_expr::value(2)}}).where(db_column<entity_type, "id">() == 1);
         const auto rep_sql = rep_upd.query().compile(db_driver::postgresql, db_parameter_mode::literal);
         EXPECT_NE(rep_sql.sql().find(R"(SET "id" = 2)"), std::string_view::npos);
         EXPECT_EQ(rep_sql.sql().find(R"(SET "id" = 1)"), std::string_view::npos);
@@ -900,7 +907,7 @@ TEST(Ruvia, db_repository_pg_builders_joins_ctes_writes_and_cancellation) {
         auto c_repo = client.executor().with_options({.stop_token_ = stop.token()}).repository<entity_type>();
         auto op = [&] {
             auto u = c_repo.update_builder();
-            u.set(entity_type::column<"name">().set(db_expr::value(std::string(300, 'v')))).where(db_expr::column("id").is_distinct_from(1)).returning();
+            u.set(db_column<entity_type, "name">().set(db_expr::value(std::string(300, 'v')))).where(db_expr::column("id").is_distinct_from(1)).returning();
             auto o = c_repo.query_builder("u");
             o.with("u", u).from_cte("u");
             return o.get_many();

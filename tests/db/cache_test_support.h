@@ -26,7 +26,7 @@
 
 namespace query_cache_test {
 
-RUVIA_DB_ENTITY(record, "records", ruvia::db_column<"v", std::string>);
+RUVIA_MODEL(record, RUVIA_DB_TABLE("records"), RUVIA_REQUIRED_FIELD(v, ruvia::model_string));
 
 inline constexpr std::string_view cache_id = "item";
 inline constexpr std::chrono::milliseconds cache_lifetime = std::chrono::minutes(1);
@@ -47,7 +47,7 @@ inline ruvia::task<std::vector<std::string>> read_many(const ruvia::db_executor&
 
 inline ruvia::task<std::string> read_sql_cached(const ruvia::db_executor& ex, std::string_view param) {
     auto q = ex.with_cache({.duration_ = cache_lifetime}).repository<record>().query_builder();
-    q.where(record::column<"v">() == param);
+    q.where(ruvia::db_column<record, "v">() == param);
     const auto row = co_await q.get_first();
     co_return row ? std::string(std::string_view(row->get<"v">())) : std::string("missing");
 }

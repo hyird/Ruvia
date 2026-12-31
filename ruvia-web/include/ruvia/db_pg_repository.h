@@ -77,13 +77,13 @@ public:
     template <typename joined_type>
     pg_query_builder join(pg_join_type type, std::string_view alias, const db_predicate& on = {}) const {
         static_assert(db_entity<joined_type>, "SQL joins require a DB entity");
-        detail::pg_join_table(target(), type, joined_type::table_name(), alias, on);
+        detail::pg_join_table(target(), type, db_table_name<joined_type>(), alias, on);
         return *this;
     }
     template <typename joined_type>
     pg_query_builder join_using(pg_join_type type, std::string_view alias, argument_list<std::string_view> using_columns) const {
         static_assert(db_entity<joined_type>, "SQL joins require a DB entity");
-        detail::pg_join_using(builder_->core_.raw_query(), type, joined_type::table_name(), alias, using_columns.span());
+        detail::pg_join_using(builder_->core_.raw_query(), type, db_table_name<joined_type>(), alias, using_columns.span());
         return *this;
     }
     template <typename source, typename source_executor>
@@ -159,7 +159,7 @@ public:
     template <typename source>
     pg_write_query_builder update_from(std::string_view alias = {}) const {
         static_assert(db_entity<source>, "SQL update sources require a DB entity");
-        detail::pg_wb_source_table(builder_->core_, false, source::table_name(), alias);
+        detail::pg_wb_source_table(builder_->core_, false, db_table_name<source>(), alias);
         return *this;
     }
     template <typename source, typename source_executor>
@@ -174,7 +174,7 @@ public:
     template <typename source>
     pg_write_query_builder delete_using(std::string_view alias = {}) const {
         static_assert(db_entity<source>, "SQL delete sources require a DB entity");
-        detail::pg_wb_source_table(builder_->core_, true, source::table_name(), alias);
+        detail::pg_wb_source_table(builder_->core_, true, db_table_name<source>(), alias);
         return *this;
     }
     template <typename source, typename source_executor>
@@ -189,7 +189,7 @@ public:
     template <typename joined_type>
     pg_write_query_builder join(pg_join_type type, std::string_view alias, const db_predicate& on = {}) const {
         static_assert(db_entity<joined_type>, "SQL joins require a DB entity");
-        detail::pg_join_table(target(), type, joined_type::table_name(), alias, on);
+        detail::pg_join_table(target(), type, db_table_name<joined_type>(), alias, on);
         return *this;
     }
     template <typename source, typename source_executor>

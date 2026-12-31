@@ -43,9 +43,9 @@
 namespace ruvia::examples::sql_core_example {
 using namespace ruvia;
 
-RUVIA_DB_ENTITY(device, "orm_demo_device", RUVIA_DB_COLUMN(id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(name, std::string));
+RUVIA_MODEL(device, RUVIA_DB_TABLE("orm_demo_device"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, model_string));
 #ifdef RUVIA_ENABLE_REDIS
-RUVIA_REDIS_ENTITY(cached_device, "devices", RUVIA_REDIS_COLUMN(id, model_string, redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, model_string));
+RUVIA_MODEL(cached_device, RUVIA_REDIS_PREFIX("devices"), RUVIA_REQUIRED_FIELD(id, model_string, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, model_string));
 #endif
 
 db_driver configured_driver(std::optional<std::string_view> name) {
@@ -197,9 +197,9 @@ struct loop_backends final {
             co_await db_.connect();
 #ifdef RUVIA_ENABLE_REDIS
             co_await redis_.connect();
-            (void)co_await redis_.executor().repository<cached_device>().find_first({.where_ = cached_device::column<"id">() == "1"});
+            (void)co_await redis_.executor().repository<cached_device>().find_first({.where_ = redis_column<cached_device, "id">() == "1"});
 #endif
-            (void)co_await db_.executor().repository<device>().find_first({.where_ = device::column<"id">() == 1});
+            (void)co_await db_.executor().repository<device>().find_first({.where_ = db_column<device, "id">() == 1});
         } catch (...) {
             failure = std::current_exception();
         }

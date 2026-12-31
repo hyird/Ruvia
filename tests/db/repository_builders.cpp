@@ -28,6 +28,7 @@
 #include "ruvia/db_query.h"
 #include "ruvia/db_repository.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/model_containers.h"
 
 #ifdef RUVIA_ENABLE_POSTGRESQL
 namespace {
@@ -50,17 +51,18 @@ namespace {
 namespace db_repository_test {
 using namespace ruvia;
 
-RUVIA_DB_ENTITY(nullable_entity_type, "nullable_items", db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"name", std::string, db_column_options{.nullable_ = true}>);
-RUVIA_DB_ENTITY(computed_entity_type, "computed_items", db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"name", std::string>, db_column<"name_length", std::int64_t, db_column_options{.generated_type_ = db_generated_type::stored}>);
-RUVIA_DB_ENTITY(composite_entity_type, "composite_items", db_column<"tenant_id", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"item_id", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"name", std::string>, db_column<"revision", std::int64_t>);
-RUVIA_DB_ENTITY(numeric_array_entity, "numeric_arrays", db_column<"samples", std::vector<long double>, db_column_options{.data_type_ = db_data_type::numeric}>);
-RUVIA_DB_ENTITY(key_only_type, "keys", db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>);
+RUVIA_MODEL(nullable_entity_type, RUVIA_DB_TABLE("nullable_items"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, model_string, RUVIA_NULLABLE));
+RUVIA_MODEL(computed_entity_type, RUVIA_DB_TABLE("computed_items"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, model_string), RUVIA_REQUIRED_FIELD(name_length, std::int64_t, RUVIA_DB_GENERATED(db_generated_type::stored)));
+RUVIA_MODEL(composite_entity_type, RUVIA_DB_TABLE("composite_items"), RUVIA_REQUIRED_FIELD(tenant_id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(item_id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, model_string), RUVIA_REQUIRED_FIELD(revision, std::int64_t));
+RUVIA_MODEL(numeric_array_entity, RUVIA_DB_TABLE("numeric_arrays"), RUVIA_REQUIRED_FIELD(samples, model_array<decimal>, RUVIA_DB_TYPE(db_data_type::numeric)));
+RUVIA_MODEL(double_array_entity, RUVIA_DB_TABLE("double_arrays"), RUVIA_REQUIRED_FIELD(samples, model_array<double>, RUVIA_DB_TYPE(db_data_type::numeric)));
+RUVIA_MODEL(key_only_type, RUVIA_DB_TABLE("keys"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK));
 #ifdef RUVIA_ENABLE_POSTGRESQL
-RUVIA_DB_ENTITY(role_entity, "roles", db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"name", std::string>);
-RUVIA_DB_ENTITY(user_role_entity, "user_roles", db_column<"user_id", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"role_id", std::int64_t, db_column_options{.primary_key_ = true}>);
-RUVIA_DB_ENTITY(trigger_populated_entity, "devices", db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"name", std::string, db_column_options{.nullable_ = true}>, db_column<"revision", std::int64_t>, db_column<"protocol_address", std::string, db_column_options{.read_only_ = true}>, db_column<"updated_at", std::string>);
-RUVIA_DB_ENTITY(soft_entity, "articles", db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"title", std::string>, db_column<"views", std::int64_t>, db_column<"revision", std::int64_t, db_column_options{.version_ = true}>, db_column<"updated_at", std::string, db_column_options{.update_date_ = true}>, db_column<"deleted_at", std::string, db_column_options{.delete_date_ = true}>);
-RUVIA_DB_ENTITY(int_array_entity, "array_records", db_column<"values", std::vector<int>>);
+RUVIA_MODEL(role_entity, RUVIA_DB_TABLE("roles"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, model_string));
+RUVIA_MODEL(user_role_entity, RUVIA_DB_TABLE("user_roles"), RUVIA_REQUIRED_FIELD(user_id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(role_id, std::int64_t, RUVIA_PK));
+RUVIA_MODEL(trigger_populated_entity, RUVIA_DB_TABLE("devices"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, model_string, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(revision, std::int64_t), RUVIA_REQUIRED_FIELD(protocol_address, model_string, RUVIA_READ_ONLY), RUVIA_REQUIRED_FIELD(updated_at, model_string));
+RUVIA_MODEL(soft_entity, RUVIA_DB_TABLE("articles"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(title, model_string), RUVIA_REQUIRED_FIELD(views, std::int64_t), RUVIA_REQUIRED_FIELD(revision, std::int64_t, RUVIA_VERSION), RUVIA_REQUIRED_FIELD(updated_at, model_string, RUVIA_UPDATE_DATE), RUVIA_REQUIRED_FIELD(deleted_at, model_string, RUVIA_NULLABLE, RUVIA_DELETE_DATE));
+RUVIA_MODEL(int_array_entity, RUVIA_DB_TABLE("array_records"), RUVIA_REQUIRED_FIELD(values, model_array<int>));
 #endif
 
 // Compile-time contracts: typed field references, builder lifetime safety, dialect isolation, noexcept.
@@ -83,11 +85,11 @@ static_assert(!adds_order_by_text<decltype(std::declval<repo_t&>().query_builder
 static_assert(!sets_by_text<decltype(std::declval<repo_t&>().update_builder())>);
 static_assert(!increments_by_text<repo_t>);
 #ifdef RUVIA_ENABLE_POSTGRESQL
-static_assert(!assignable_field<decltype(trigger_populated_entity::column<"protocol_address">())>);
+static_assert(!assignable_field<decltype(db_column<trigger_populated_entity, "protocol_address">())>);
 #endif
-static_assert(!incrementable_field<decltype(computed_entity_type::column<"name_length">())>);
-static_assert(!incrementable_field<decltype(entity_type::column<"name">())>);
-static_assert(incrementable_field<decltype(entity_type::column<"id">())>);
+static_assert(!incrementable_field<decltype(db_column<computed_entity_type, "name_length">())>);
+static_assert(!incrementable_field<decltype(db_column<entity_type, "name">())>);
+static_assert(incrementable_field<decltype(db_column<entity_type, "id">())>);
 
 template <typename e>
 concept accepts_direct_query = requires(e&& exec, const db_query& q) {
@@ -165,7 +167,7 @@ concept borrows_val_q = requires(b&& x) { { std::forward<b>(x).row({}).query() }
 template <typename b>
 concept borrows_read_q = requires(b&& x) { { std::forward<b>(x).select({"id"}).limit(1).query() } -> std::same_as<const db_query&>; };
 template <typename b>
-concept borrows_write_q = requires(b&& x) { { std::forward<b>(x).where(entity_type::column<"id">() == 1).returning().query() } -> std::same_as<const db_query&>; };
+concept borrows_write_q = requires(b&& x) { { std::forward<b>(x).where(db_column<entity_type, "id">() == 1).returning().query() } -> std::same_as<const db_query&>; };
 static_assert(borrows_val_cols<db_values_builder&> && !borrows_val_cols<db_values_builder>);
 static_assert(borrows_val_q<db_values_builder&> && !borrows_val_q<db_values_builder>);
 static_assert(borrows_read_q<read_b&> && !borrows_read_q<read_b>);
@@ -176,7 +178,7 @@ static_assert(requires {
 });
 static_assert(requires(read_b&& r, write_b&& w) {
     { std::move(r).select({"id"}).limit(1) } -> std::same_as<read_b&&>;
-    { std::move(w).where(entity_type::column<"id">() == 1).returning() } -> std::same_as<write_b&&>;
+    { std::move(w).where(db_column<entity_type, "id">() == 1).returning() } -> std::same_as<write_b&&>;
 });
 static_assert(std::is_nothrow_copy_constructible_v<db_error> && std::is_nothrow_move_constructible_v<db_error> && std::is_nothrow_copy_assignable_v<db_error> && std::is_nothrow_move_assignable_v<db_error>);
 static_assert(std::is_nothrow_copy_constructible_v<conversion_error> && std::is_nothrow_move_constructible_v<conversion_error>);
@@ -206,7 +208,7 @@ void check_repository_builders_sync(db_driver driver, db_client& client) {
 
     // 1. Predicate binding, ordering, locking, relation join, and driver-specific upsert/returning validation.
     auto qb = repo.query_builder("i");
-    qb.where(entity_type::column<"id">() >= 1).and_where(entity_type::column<"name">().is_not_null()).or_where(entity_type::column<"id">() == 2).order_by(entity_type::column<"name">().desc(db_nulls_order::last)).add_order_by(entity_type::column<"id">().asc(db_nulls_order::first)).offset(2).limit(3);
+    qb.where(db_column<entity_type, "id">() >= 1).and_where(db_column<entity_type, "name">().is_not_null()).or_where(db_column<entity_type, "id">() == 2).order_by(db_column<entity_type, "name">().desc(db_nulls_order::last)).add_order_by(db_column<entity_type, "id">().asc(db_nulls_order::first)).offset(2).limit(3);
     const auto qb_s = qb.compile();
     EXPECT_NE(qb_s.sql().find(is_pg ? R"(ORDER BY "i"."name" DESC NULLS LAST, "i"."id" ASC NULLS FIRST)" : "LIMIT ? OFFSET ?"), std::string_view::npos);
     EXPECT_EQ(qb_s.params().size(), 4U);
@@ -230,10 +232,10 @@ void check_repository_builders_sync(db_driver driver, db_client& client) {
     const auto upsert_sql = repo.insert_builder(input).on_conflict(upsert_opts).returning().compile();
     EXPECT_NE(upsert_sql.sql().find(is_pg ? R"(ON CONFLICT ("id") DO UPDATE SET "name" = excluded."name")" : "ON DUPLICATE KEY UPDATE `name` = VALUES(`name`)"), std::string_view::npos);
     auto upd_ret = repo.update_builder();
-    upd_ret.where(entity_type::column<"id">() == 1).set({entity_type::column<"name">().set("next")}).returning({{"id"}});
+    upd_ret.where(db_column<entity_type, "id">() == 1).set({db_column<entity_type, "name">().set("next")}).returning({{"id"}});
     if (is_pg) {
         (void)upd_ret.get_first();
-        const auto conditional = repo.insert_builder(input).on_conflict(db_do_update{db_conflict_columns{keys, entity_type::column<"name">().is_not_null()}, {.update_columns_ = upd_cols, .skip_update_if_no_values_changed_ = true}}).compile();
+        const auto conditional = repo.insert_builder(input).on_conflict(db_do_update{db_conflict_columns{keys, db_column<entity_type, "name">().is_not_null()}, {.update_columns_ = upd_cols, .skip_update_if_no_values_changed_ = true}}).compile();
         EXPECT_NE(conditional.sql().find(R"(ON CONFLICT ("id") WHERE )"), std::string_view::npos);
         EXPECT_NE(conditional.sql().find(" IS DISTINCT FROM "), std::string_view::npos);
         EXPECT_THROW((void)repo.upsert(input, db_any_unique_key{}), std::invalid_argument);
@@ -241,7 +243,7 @@ void check_repository_builders_sync(db_driver driver, db_client& client) {
         ko.set<"id">(1);
         const auto key_only = client.executor().repository<key_only_type>().insert_builder(ko).on_conflict(db_do_update{db_conflict_columns{keys}}).compile();
         EXPECT_NE(key_only.sql().find(R"(ON CONFLICT ("id") DO NOTHING)"), std::string_view::npos);
-        EXPECT_THROW((void)client.executor().repository<key_only_type>().upsert(ko, "id", {.update_where_ = key_only_type::column<"id">() > 0}), std::invalid_argument);
+        EXPECT_THROW((void)client.executor().repository<key_only_type>().upsert(ko, "id", {.update_where_ = db_column<key_only_type, "id">() > 0}), std::invalid_argument);
     } else {
         EXPECT_THROW((void)upd_ret.get_first(), std::exception);
         const auto targeted = repo.insert_builder(input).on_conflict(db_do_update{db_conflict_columns{keys}}).returning().compile();
@@ -249,7 +251,7 @@ void check_repository_builders_sync(db_driver driver, db_client& client) {
         EXPECT_THROW((void)repo.upsert(input, db_do_update{db_conflict_constraint{"items_pkey"}}), std::invalid_argument);
         EXPECT_THROW((void)repo.upsert(input, db_do_nothing{}), std::invalid_argument);
         EXPECT_THROW((void)repo.upsert(input, "id", {.skip_update_if_no_values_changed_ = true}), std::invalid_argument);
-        EXPECT_THROW((void)repo.upsert(input, db_do_update{db_conflict_columns{keys, entity_type::column<"name">().is_not_null()}}), std::invalid_argument);
+        EXPECT_THROW((void)repo.upsert(input, db_do_update{db_conflict_columns{keys, db_column<entity_type, "name">().is_not_null()}}), std::invalid_argument);
         key_only_type ko;
         ko.set<"id">(1);
         EXPECT_THROW((void)client.executor().repository<key_only_type>().upsert(ko, db_any_unique_key{}), std::invalid_argument);
@@ -267,7 +269,7 @@ void check_repository_builders_sync(db_driver driver, db_client& client) {
     EXPECT_THROW((void)repo.update({}, no_pk), std::exception);
     EXPECT_THROW((void)repo.delete_by({}), std::exception);
     EXPECT_THROW((void)repo.remove(no_pk), std::exception);
-    EXPECT_THROW((void)repo.update({}, {entity_type::column<"id">().increment(1)}), std::exception);
+    EXPECT_THROW((void)repo.update({}, {db_column<entity_type, "id">().increment(1)}), std::exception);
     std::array<entity_type, 2> bad_batch;
     bad_batch[0].set<"id">(1).set<"name">("a");
     bad_batch[1].set<"id">(2);
@@ -276,7 +278,7 @@ void check_repository_builders_sync(db_driver driver, db_client& client) {
     auto comp_repo = client.executor().repository<computed_entity_type>();
     computed_entity_type comp_only;
     comp_only.set<"name_length">(3);
-    EXPECT_THROW((void)comp_repo.update(computed_entity_type::column<"id">() == 1, comp_only), std::exception);
+    EXPECT_THROW((void)comp_repo.update(db_column<computed_entity_type, "id">() == 1, comp_only), std::exception);
     const borrowed_text comp_cols[]{"name_length"};
     EXPECT_THROW((void)comp_repo.upsert(comp_only, "id", {.update_columns_ = comp_cols}), std::exception);
 
@@ -317,32 +319,47 @@ void check_repository_builders_sync(db_driver driver, db_client& client) {
     EXPECT_THROW(def_ins.insert_from({"id"}, src_qb), std::exception);
     EXPECT_THROW(sel_ins.values(input), std::exception);
 
-    // 3. Numeric array long double precision + non-finite rejection atomicity + batch set suffix atomicity.
+    // 3. Numeric array decimal/double precision + non-finite rejection atomicity + batch set suffix atomicity.
     auto num_repo = client.executor().repository<numeric_array_entity>();
-    for (const auto v : {std::nextafter(1.0L, 2.0L), (std::numeric_limits<long double>::max)(), std::numeric_limits<long double>::lowest()}) {
+    for (const auto v : {decimal("1.000000000000000000000000001"), decimal("9999999999999999999999999999"), decimal("-9999999999999999999999999999")}) {
         numeric_array_entity ne;
-        ne.set<"samples">(std::vector<long double>{v});
+        ne.ensure<"samples">().push_back(v);
         const auto ne_ins = num_repo.insert_builder(ne);
         const auto st = ne_ins.query().compile(db_driver::postgresql, db_parameter_mode::literal);
         const auto open = st.sql().find('{'), close = st.sql().find('}', open);
         EXPECT_TRUE(open != std::string_view::npos && close != std::string_view::npos);
         if (open != std::string_view::npos && close != std::string_view::npos) {
-            EXPECT_EQ(parse_finite_float<long double>(st.sql().substr(open + 1, close - open - 1)), v);
+            EXPECT_EQ(decimal(st.sql().substr(open + 1, close - open - 1)), v);
         }
     }
-    numeric_array_entity good_ne;
-    good_ne.set<"samples">(std::vector<long double>{2.0L});
-    auto ne_b = num_repo.insert_builder(good_ne);
+    auto dbl_repo = client.executor().repository<double_array_entity>();
+    for (const auto v : {std::nextafter(1.0, 2.0), (std::numeric_limits<double>::max)(), std::numeric_limits<double>::lowest()}) {
+        double_array_entity de;
+        de.ensure<"samples">().push_back(v);
+        const auto de_ins = dbl_repo.insert_builder(de);
+        const auto st = de_ins.query().compile(db_driver::postgresql, db_parameter_mode::literal);
+        const auto open = st.sql().find('{'), close = st.sql().find('}', open);
+        EXPECT_TRUE(open != std::string_view::npos && close != std::string_view::npos);
+        if (open != std::string_view::npos && close != std::string_view::npos) {
+            EXPECT_EQ(parse_finite_float<double>(st.sql().substr(open + 1, close - open - 1)), v);
+        }
+    }
+    double_array_entity good_ne;
+    good_ne.ensure<"samples">().push_back(2.0);
+    auto ne_b = dbl_repo.insert_builder(good_ne);
     const auto ne_before = ne_b.query().compile(db_driver::postgresql, db_parameter_mode::literal);
-    for (const auto bad : {std::numeric_limits<long double>::infinity(), -std::numeric_limits<long double>::infinity(), std::numeric_limits<long double>::quiet_NaN()}) {
-        good_ne.set<"samples">(std::vector<long double>{1.0L, bad});
+    for (const auto bad : {std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
+        model_array<double> bad_samples;
+        bad_samples.push_back(1.0);
+        bad_samples.push_back(bad);
+        good_ne.set<"samples">(std::move(bad_samples));
         EXPECT_THROW(ne_b.values(good_ne), std::invalid_argument);
         const auto ne_after = ne_b.query().compile(db_driver::postgresql, db_parameter_mode::literal);
         EXPECT_EQ(ne_after.sql(), ne_before.sql());
     }
 
     auto atom_u = comp_repo.update_builder("i");
-    atom_u.set(computed_entity_type::column<"name">().set("original")).where(computed_entity_type::column<"id">() == 7);
+    atom_u.set(db_column<computed_entity_type, "name">().set("original")).where(db_column<computed_entity_type, "id">() == 7);
     const auto u_before = atom_u.query().compile(db_driver::postgresql, db_parameter_mode::literal);
     for (const auto& bad : std::array{db_assignment{"unknown", db_expr::value(9)}, db_assignment{"name_length", db_expr::value(9)}, db_assignment{"name", db_expr{}}}) {
         const db_assignment batch_set[]{{"name", db_expr::value("nope")}, {"id", db_expr::value(99)}, bad};
@@ -374,9 +391,9 @@ TEST(Ruvia, db_entity_rows_statement_take_and_error_contracts) {
     EXPECT_TRUE(rows.empty());
     ASSERT_EQ(taken_rows.size(), 1U);
     EXPECT_EQ(&taken_rows[0], vec_ptr);
-    const std::string taken_name = std::move(taken_rows[0]).take<"name">();
+    const std::string taken_name = std::move(taken_rows[0]).take<"name">().take_string();
     EXPECT_EQ(taken_name.data(), name_ptr);
-    EXPECT_FALSE(taken_rows[0].is_set<"name">());
+    EXPECT_FALSE(taken_rows[0].is_present<"name">());
 
     db_query q;
     q.select(db_expr::column("id")).from("items").where(db_expr::column("name") == db_expr::value(std::string(160, 'p')));
@@ -413,8 +430,8 @@ TEST(Ruvia, db_repository_pg_typed_joins_read_only_soft_delete_and_lifecycle) {
         // 1. Typed joins, DISTINCT ON, read-only column omitted on write & included on RETURNING, UPDATE FROM / DELETE USING.
         auto roles = client.executor().repository<role_entity>();
         auto rq = roles.query_builder("r");
-        rq.join<user_role_entity>(db_join_type::inner, "ur", user_role_entity::column<"role_id">() == role_entity::column<"id">()).where(user_role_entity::column<"user_id">("ur") == 42).order_by(role_entity::column<"id">()).add_order_by(user_role_entity::column<"role_id">("ur"), order_direction::desc);
-        pg_query_builder(rq).distinct_on({role_entity::column<"id">()});
+        rq.join<user_role_entity>(db_join_type::inner, "ur", db_column<user_role_entity, "role_id">() == db_column<role_entity, "id">()).where(db_column<user_role_entity, "user_id">("ur") == 42).order_by(db_column<role_entity, "id">()).add_order_by(db_column<user_role_entity, "role_id">("ur"), order_direction::desc);
+        pg_query_builder(rq).distinct_on({db_column<role_entity, "id">()});
         const auto rq_s = rq.compile();
         EXPECT_NE(rq_s.sql().find(R"(SELECT DISTINCT ON ("r"."id"))"), std::string_view::npos);
 
@@ -430,14 +447,14 @@ TEST(Ruvia, db_repository_pg_typed_joins_read_only_soft_delete_and_lifecycle) {
 
         auto del_u = devs.delete_builder("d");
         pg_write_query_builder(del_u).delete_using<role_entity>("r");
-        del_u.join_cte(db_join_type::inner, "expired", "e", role_entity::column<"id">("r") == role_entity::column<"id">("e")).where(trigger_populated_entity::column<"id">() == role_entity::column<"id">("r")).returning({{"id"}});
+        del_u.join_cte(db_join_type::inner, "expired", "e", db_column<role_entity, "id">("r") == db_column<role_entity, "id">("e")).where(db_column<trigger_populated_entity, "id">() == db_column<role_entity, "id">("r")).returning({{"id"}});
         const auto del_s = del_u.compile();
         EXPECT_NE(del_s.sql().find(R"(DELETE FROM "devices" AS "d" USING "roles" AS "r" INNER JOIN "expired" AS "e")"), std::string_view::npos);
 
         // 2. Soft-delete filter propagation into EXISTS subqueries & with_deleted() opt-out; conflict lifecycle stamping.
         auto articles = client.executor().repository<soft_entity>();
         auto live_a = articles.query_builder("s");
-        live_a.select({"id"}).where(soft_entity::column<"views">() > 0);
+        live_a.select({"id"}).where(db_column<soft_entity, "views">() > 0);
         auto p_live = client.executor().repository<parent>().query_builder("p");
         p_live.where(live_a.exists());
         const auto pl_s = p_live.compile();
@@ -449,11 +466,11 @@ TEST(Ruvia, db_repository_pg_typed_joins_read_only_soft_delete_and_lifecycle) {
         EXPECT_EQ(pa_s.sql().find("deleted_at"), std::string_view::npos);
 
         // 3. Wire verification: all 6 write entry points stamp updated_at & bump revision unless caller assigns it.
-        const auto row = soft_entity::column<"id">() == 1;
+        const auto row = db_column<soft_entity, "id">() == 1;
         (void)co_await articles.restore(row);
         (void)co_await articles.soft_delete(row);
-        (void)co_await articles.update(row, {soft_entity::column<"views">().increment(1)});
-        const std::array assigns{soft_entity::column<"views">().set(5)};
+        (void)co_await articles.update(row, {db_column<soft_entity, "views">().increment(1)});
+        const std::array assigns{db_column<soft_entity, "views">().set(5)};
         (void)co_await articles.update(row, std::span<const db_assignment>(assigns));
         soft_entity item;
         item.set<"id">(1).set<"views">(7);
@@ -602,7 +619,7 @@ TEST(Ruvia, db_repository_pg_wire_parameters_array_bounds_and_result_columns) {
 template <typename executor_type>
 task<std::string> run_shared_repo_query(const db_repository<entity_type, executor_type>& repo, std::int64_t id) {
     auto b = repo.query_builder();
-    b.where(entity_type::column<"id">() == id);
+    b.where(db_column<entity_type, "id">() == id);
     const auto rows = co_await b.get_raw_many();
     co_return rows.empty() ? std::string{} : std::string(rows.front()[std::size_t{0}].raw_text().value_or(""));
 }
@@ -672,7 +689,7 @@ TEST(Ruvia, db_repository_pg_shared_runner_policy_and_templated_relations) {
 
         const auto p_repo = exec.repository<parent>();
         auto parents = p_repo.query_builder();
-        parents.with(parent::relation<"children">());
+        parents.with(db_relation<parent, "children">());
         const auto first = co_await parents.get_first();
         EXPECT_TRUE(first && first->get<"id">() == 7 && first->get<"children">().size() == 2U);
         const auto [rows, total] = co_await parents.get_many_and_count();
@@ -709,7 +726,7 @@ TEST(Ruvia, db_repository_relation_decoder_deduplicates_binary_single_pk_rows) {
     cfg.username_ = "test";
     test::run_db_client(cfg, {}, [](db_client& connected) -> task<void> {
         auto b = connected.executor().repository<parent>().query_builder();
-        b.left_join_and_select("children", "c").where(parent::column<"id">() >= std::int64_t{0});
+        b.left_join_and_select("children", "c").where(db_column<parent, "id">() >= std::int64_t{0});
         const auto roots = co_await b.get_many();
         EXPECT_EQ(roots.size(), 2U);
         if (roots.size() == 2U) {

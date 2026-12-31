@@ -9,8 +9,6 @@
 #include <string_view>
 #include <system_error>
 
-#include "ruvia/entity_interop.h"
-
 namespace ruvia {
 
 std::error_code make_error_code(backend_error_code code) noexcept {
@@ -173,21 +171,6 @@ std::optional<utc_microseconds> try_parse_db_timestamp_utc(std::string_view text
         }
     }
     return total_micros;
-}
-
-std::string_view validated_entity_json(std::string_view raw) {
-    auto cursor = raw;
-    skip_json_whitespace(cursor);
-    const auto start = cursor;
-    if (!skip_json_value(cursor, 0)) {
-        throw std::invalid_argument("entity JSON column does not contain valid JSON");
-    }
-    const auto token = start.substr(0, start.size() - cursor.size());
-    skip_json_whitespace(cursor);
-    if (!cursor.empty()) {
-        throw std::invalid_argument("entity JSON column contains trailing JSON tokens");
-    }
-    return token;
 }
 
 }  // namespace detail

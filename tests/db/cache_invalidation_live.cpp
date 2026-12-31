@@ -212,7 +212,7 @@ TEST(Ruvia, db_query_result_cache_memory_live_shared_rows_and_table_generation) 
             EXPECT_EQ(page.front().at("b").raw_bytes().value().data(), held.front().at("b").raw_bytes().value().data());
             EXPECT_EQ(co_await read_one(db), "before");
             const auto missing = db.with_cache({.id_ = cache_id}).repository<record>();
-            EXPECT_TRUE(co_await missing.find_first({.where_ = record::column<"v">() == "absent"}));
+            EXPECT_TRUE(co_await missing.find_first({.where_ = db_column<record, "v">() == "absent"}));
             co_await db.in_transaction([](db_transaction& tx) -> task<void> {
                 (void)co_await tx.execute("UPDATE records SET v = 'rolled back'");
                 co_await tx.rollback();
@@ -282,7 +282,7 @@ TEST(Ruvia, db_query_result_cache_live_policy_is_bound_to_executor_not_sql) {
             EXPECT_TRUE(batch.at(0).rows().empty());
             const auto repo = cached.repository<record>();
             EXPECT_EQ(co_await repo.count(), 1U);
-            EXPECT_FALSE(co_await repo.find_first({.where_ = record::column<"v">() == "missing"}));
+            EXPECT_FALSE(co_await repo.find_first({.where_ = db_column<record, "v">() == "missing"}));
             EXPECT_TRUE(co_await repo.exists());
             co_await db.in_transaction([&rows](db_transaction& tx) -> task<void> {
                 (void)co_await tx.execute("UPDATE records SET v = 'inside'");

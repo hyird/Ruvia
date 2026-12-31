@@ -29,10 +29,26 @@
 #include "ruvia/fixed_string.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/model_scalars.h"
+#include "ruvia/model_schema.h"
 #include "ruvia/redis_value.h"
 
 namespace ruvia {
 class redis_predicate;
+
+// Model-level option: binds a RUVIA_MODEL to a Redis hash key prefix.
+template <fixed_string prefix>
+struct redis_prefix_option final {
+    static_assert(!prefix.view().empty(), "RUVIA_REDIS_PREFIX requires a non-empty key prefix");
+    using ruvia_model_level_option_marker_type = void;
+    using ruvia_redis_prefix_option_marker_type = void;
+    static constexpr auto value = prefix;
+};
+
+struct redis_column_options final {
+    bool primary_key_{false};
+    bool nullable_{false};
+};
+
 namespace detail {
 class redis_search_mapping_core;
 }
@@ -209,13 +225,93 @@ template <typename t_type>
     return key;
 }
 
+template <typename field_desc>
+struct redis_model_column final {
+    static constexpr auto name = field_desc::source_name;
+    using value_type = typename field_desc::value_type;
+    static constexpr redis_column_options options{
+        .primary_key_ = field_desc::options_type::primary_key,
+        .nullable_ = field_desc::options_type::nullable,
+    };
+    static constexpr bool is_valid =
+        is_redis_entity_scalar<value_type> &&
+        (!options.primary_key_ || (is_redis_entity_primary_key_scalar<value_type> && !options.nullable_));
+};
+
+template <typename schema_type>
+struct redis_columns_from_schema;
+template <typename... field_descs>
+struct redis_columns_from_schema<model_schema<field_descs...>> final {
+    using type = std::tuple<redis_model_column<field_descs>...>;
+    static constexpr bool all_valid = (redis_model_column<field_descs>::is_valid && ... && true);
+    static constexpr std::size_t primary_key_count = (std::size_t{redis_model_column<field_descs>::options.primary_key_} + ... + 0);
+};
+
+template <typename t_type>
+struct is_redis_prefix_option : std::false_type {};
+template <fixed_string prefix>
+struct is_redis_prefix_option<redis_prefix_option<prefix>> : std::true_type {};
+
+template <typename... opts>
+struct redis_prefix_filter;
+template <>
+struct redis_prefix_filter<> {
+    using type = std::tuple<>;
+};
+template <typename first_opt, typename... rest_opts>
+struct redis_prefix_filter<first_opt, rest_opts...> {
+    using tail = typename redis_prefix_filter<rest_opts...>::type;
+    using type = std::conditional_t<
+        is_redis_prefix_option<first_opt>::value,
+        decltype(std::tuple_cat(std::declval<std::tuple<first_opt>>(), std::declval<tail>())),
+        tail>;
+};
+template <typename tuple_type>
+struct redis_prefix_filter_tuple;
+template <typename... opts>
+struct redis_prefix_filter_tuple<std::tuple<opts...>> {
+    using type = typename redis_prefix_filter<opts...>::type;
+};
+
+template <ruvia_model model_type>
+struct redis_model_traits final {
+    using columns_helper = redis_columns_from_schema<typename model_type::ruvia_model_schema_type>;
+    using columns_type = typename columns_helper::type;
+    using prefix_options_type = typename redis_prefix_filter_tuple<typename model_type::ruvia_model_options_type>::type;
+
+    static constexpr bool has_prefix = std::tuple_size_v<prefix_options_type> == 1;
+    static constexpr bool valid_entity = has_prefix && columns_helper::all_valid && columns_helper::primary_key_count == 1;
+
+    [[nodiscard]] static constexpr std::string_view key_prefix() noexcept
+        requires has_prefix
+    {
+        return std::tuple_element_t<0, prefix_options_type>::value.view();
+    }
+};
+
+template <typename model_type>
+using redis_model_columns_t = typename redis_model_traits<std::remove_cvref_t<model_type>>::columns_type;
+
+template <typename model_type, fixed_string field_name>
+[[nodiscard]] consteval std::size_t redis_column_index() {
+    constexpr auto index = descriptor_index<redis_model_columns_t<model_type>, field_name>();
+    static_assert(index < std::tuple_size_v<redis_model_columns_t<model_type>>, "unknown Redis entity column");
+    return index;
+}
+
+template <fixed_string field_name, ruvia_model model_type>
+[[nodiscard]] const auto& redis_field_direct_value(const model_type& model) {
+    constexpr auto index = descriptor_index<redis_model_columns_t<model_type>, field_name>();
+    return model_access::direct_value<index>(model);
+}
+
 template <typename entity_type>
 [[nodiscard]] std::optional<std::string_view> try_redis_entity_id(const entity_type& entity, std::span<char, redis_scalar_scratch_size> scratch) {
     std::optional<std::string_view> id;
-    for_each_descriptor<typename entity_type::columns_type>([&]<typename column_type, std::size_t> {
+    for_each_descriptor<redis_model_columns_t<entity_type>>([&]<typename column_type, std::size_t> {
         if constexpr (column_type::options.primary_key_) {
-            if (entity.template is_set<column_type::name>() && !entity.template is_null<column_type::name>()) {
-                const auto encoded = encode_redis_scalar(entity.template get<column_type::name>(), scratch);
+            if (entity.template has_value<column_type::name>()) {
+                const auto encoded = encode_redis_scalar(redis_field_direct_value<column_type::name>(entity), scratch);
                 if (!encoded.empty()) {
                     id = encoded;
                 }
@@ -350,8 +446,8 @@ struct redis_column_info final {
 // The per-entity column table every compiler entry point consumes.
 template <typename entity_type>
 inline constexpr auto redis_query_columns = [] {
-    std::array<redis_column_info, std::tuple_size_v<typename entity_type::columns_type>> columns{};
-    for_each_descriptor<typename entity_type::columns_type>([&]<typename column_type, std::size_t i> {
+    std::array<redis_column_info, std::tuple_size_v<redis_model_columns_t<entity_type>>> columns{};
+    for_each_descriptor<redis_model_columns_t<entity_type>>([&]<typename column_type, std::size_t i> {
         columns[i] = {column_type::name.view(), redis_column_value_kind<typename column_type::value_type>(), column_type::options.primary_key_};
     });
     return columns;
@@ -368,7 +464,7 @@ inline constexpr std::size_t redis_primary_key_index = [] {
 }();
 
 template <typename entity_type>
-using redis_primary_key_column = std::tuple_element_t<redis_primary_key_index<entity_type>, typename entity_type::columns_type>;
+using redis_primary_key_column = std::tuple_element_t<redis_primary_key_index<entity_type>, redis_model_columns_t<entity_type>>;
 
 // The canonical ID when the predicate is exactly `primary key == literal`.
 [[nodiscard]] std::optional<std::string_view> redis_primary_key(const redis_mapping& mapping, const redis_predicate& predicate, std::span<char, redis_scalar_scratch_size> scratch);
@@ -401,7 +497,7 @@ void decode_redis_entity_field(entity_type& entity, redis_value* value, std::str
     }
     if constexpr (field_type::options.primary_key_) {
         redis_scalar_scratch_type scratch;
-        const auto id = encode_redis_scalar(entity.template get<field_type::name>(), scratch);
+        const auto id = encode_redis_scalar(redis_field_direct_value<field_type::name>(entity), scratch);
         if (id.empty()) {
             throw redis_error(backend_error_code::protocol_error, "invalid stored entity ID");
         }
@@ -417,11 +513,11 @@ entity_type decode_redis_entity_entries(
     std::string_view key,
     std::string_view storage_prefix,
     const std::optional<redis_projection_mask<entity_type>>& projected_mask) {
-    constexpr std::size_t col_count = std::tuple_size_v<typename entity_type::columns_type>;
+    constexpr std::size_t col_count = std::tuple_size_v<redis_model_columns_t<entity_type>>;
     std::array<redis_value*, col_count> value_slots{};
     visit_entries([&](std::string_view name, redis_value& value) {
         bool matched = false;
-        for_each_descriptor<typename entity_type::columns_type>([&]<typename field_type, std::size_t index> {
+        for_each_descriptor<redis_model_columns_t<entity_type>>([&]<typename field_type, std::size_t index> {
             if (!matched && name == field_type::name.view()) {
                 if (value_slots[index] != nullptr) {
                     throw redis_error(backend_error_code::protocol_error, "duplicate entity field");
@@ -438,7 +534,7 @@ entity_type decode_redis_entity_entries(
     }
 
     entity_type entity;
-    for_each_descriptor<typename entity_type::columns_type>([&]<typename field_type, std::size_t index> {
+    for_each_descriptor<redis_model_columns_t<entity_type>>([&]<typename field_type, std::size_t index> {
         if (!projected_mask || (*projected_mask)[index]) {
             decode_redis_entity_field<field_type>(entity, value_slots[index], *expected_id);
         }
@@ -534,39 +630,14 @@ private:
     std::vector<detail::redis_predicate_node> nodes_;
 };
 
-struct redis_column_options final {
-    bool primary_key_{false};
-    bool nullable_{false};
-};
-
-template <fixed_string field_name, typename t_type, redis_column_options options_type = {}>
-struct redis_column final {
-    static_assert(detail::is_redis_entity_scalar<t_type>, "Redis columns require owning scalar values");
-    static_assert(!options_type.primary_key_ || (detail::is_redis_entity_primary_key_scalar<t_type> && !options_type.nullable_), "Redis primary keys must be non-nullable strings or integers");
-    static constexpr auto name = field_name;
-    using value_type = t_type;
-    static constexpr auto options = options_type;
-};
-
-namespace detail {
-template <typename t_type>
-struct is_redis_column : std::false_type {};
-template <fixed_string name, typename t_type, redis_column_options options_type>
-struct is_redis_column<redis_column<name, t_type, options_type>> : std::true_type {};
-
-template <typename columns>
-inline constexpr bool redis_columns = all_tuple_members<columns, is_redis_column>();
-
-}  // namespace detail
-
+// A RUVIA_MODEL with RUVIA_REDIS_PREFIX(...), valid scalar fields, and one non-nullable RUVIA_PK.
 template <typename entity>
-concept redis_entity = requires {
-    typename entity::redis_entity_type;
-    typename entity::columns_type;
-    requires std::same_as<entity, typename entity::redis_entity_type>;
-    requires detail::redis_columns<typename entity::columns_type>;
-    { entity::key_prefix() } -> std::convertible_to<std::string_view>;
-};
+concept redis_entity = ruvia_model<entity> && detail::redis_model_traits<entity>::valid_entity;
+
+template <redis_entity entity_type>
+[[nodiscard]] constexpr std::string_view redis_key_prefix() noexcept {
+    return detail::redis_model_traits<entity_type>::key_prefix();
+}
 
 // Created only by redis_field_reference::asc() / desc().
 class redis_order_term final {
@@ -592,9 +663,9 @@ private:
 
 template <typename entity_type, fixed_string name>
 class redis_field_reference final {
-    static_assert(redis_entity<entity_type>, "Redis field references require a Redis entity");
-    static_assert(entity_type::template column_index<name>() < std::tuple_size_v<typename entity_type::columns_type>);
-    using column_descriptor_type = std::tuple_element_t<entity_type::template column_index<name>(), typename entity_type::columns_type>;
+    static_assert(redis_entity<entity_type>, "Redis field references require a RUVIA_MODEL with RUVIA_REDIS_PREFIX(...)");
+    static constexpr auto col_idx = detail::redis_column_index<entity_type, name>();
+    using column_descriptor_type = std::tuple_element_t<col_idx, detail::redis_model_columns_t<entity_type>>;
     using column_value_type = std::remove_cvref_t<typename column_descriptor_type::value_type>;
     using in_value_type = detail::entity_in_value_type<column_value_type>;
     using operation = detail::redis_predicate_op;
@@ -636,7 +707,7 @@ public:
         bounds.reserve(2);
         bounds.emplace_back(std::forward<lower_type>(lower));
         bounds.emplace_back(std::forward<upper_type>(upper));
-        return redis_predicate({operation::between, std::move(bounds), name.view(), entity_type::key_prefix()});
+        return redis_predicate({operation::between, std::move(bounds), name.view(), redis_key_prefix<entity_type>()});
     }
     [[nodiscard]] redis_predicate in(argument_list<in_value_type> values) const {
         return list(values.span(), operation::in);
@@ -692,7 +763,7 @@ public:
 private:
     template <detail::redis_predicate_argument value_type>
     static redis_predicate compare(operation op, value_type&& value) {
-        return redis_predicate({op, detail::redis_literal(std::forward<value_type>(value)), name.view(), entity_type::key_prefix()});
+        return redis_predicate({op, detail::redis_literal(std::forward<value_type>(value)), name.view(), redis_key_prefix<entity_type>()});
     }
     template <typename value_type>
     static redis_predicate list(std::span<const value_type> values, operation op) {
@@ -701,35 +772,16 @@ private:
         for (const auto& value : values) {
             items.emplace_back(value);
         }
-        return redis_predicate({op, std::move(items), name.view(), entity_type::key_prefix()});
+        return redis_predicate({op, std::move(items), name.view(), redis_key_prefix<entity_type>()});
     }
 };
 
-#define RUVIA_REDIS_COLUMN(name, value_type, ...) ::ruvia::redis_column<::ruvia::fixed_string{#name}, value_type __VA_OPT__(, ) __VA_ARGS__>
+template <redis_entity entity_type, fixed_string field_name>
+[[nodiscard]] constexpr redis_field_reference<entity_type, field_name> redis_column() noexcept {
+    return {};
+}
 
-// Zero-overhead CRTP host of a Redis entity: `struct session final :
-// redis_entity_base<session, "session", columns...> {};` satisfies redis_entity.
-// set<field>() 检查整数范围与有限浮点溢出；整数列不隐式接受浮点输入。
-// 失败保留原值和 unset/null 状态；经显式转换执行的赋值由调用方负责。
-template <typename derived_type, fixed_string prefix, typename... columns>
-class redis_entity_base : public entity_owner<derived_type, entity_value_storage<columns...>> {
-    static_assert((detail::is_redis_column<columns>::value && ...), "Redis entities require RUVIA_REDIS_COLUMN descriptors");
-    static_assert((std::size_t{columns::options.primary_key_} + ... + std::size_t{0}) == 1, "Redis entities require exactly one primary key");
-
-public:
-    using redis_entity_type = derived_type;
-
-    static constexpr std::string_view key_prefix() noexcept {
-        return prefix.view();
-    }
-    template <fixed_string field_name>
-    static constexpr redis_field_reference<derived_type, field_name> column() noexcept {
-        return {};
-    }
-};
-
-#define RUVIA_REDIS_ENTITY(name, entity_prefix, ...) \
-    struct name final : ::ruvia::redis_entity_base<name, ::ruvia::fixed_string{entity_prefix} __VA_OPT__(, ) __VA_ARGS__> {}
+#define RUVIA_REDIS_PREFIX(prefix) ::ruvia::redis_prefix_option<::ruvia::fixed_string{prefix}>
 
 }  // namespace ruvia
 

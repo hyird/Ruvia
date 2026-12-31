@@ -464,9 +464,9 @@ INSTANTIATE_TEST_SUITE_P(database, pg_query_live_test, ::testing::Values(db_driv
 #ifdef RUVIA_ENABLE_MARIADB
 class maria_query_live_test : public query_live_test {};
 
-RUVIA_DB_ENTITY(ql_labeled, "query_live_labels", db_column<"id", std::int64_t>, db_column<"label", std::string, db_column_options{.nullable_ = true}>, db_column<"priority", std::int64_t, db_column_options{.nullable_ = true}>);
-RUVIA_DB_ENTITY(ql_corr_row, "query_live_rows", db_column<"id", std::int64_t>, db_column<"bucket", std::int64_t>, db_column<"score", std::int64_t, db_column_options{.nullable_ = true}>);
-RUVIA_DB_ENTITY(ql_corr_cand, "query_live_candidates", db_column<"id", std::int64_t>, db_column<"bucket", std::int64_t>, db_column<"score", std::int64_t, db_column_options{.nullable_ = true}>, db_column<"priority", std::int64_t, db_column_options{.nullable_ = true}>, db_column<"label", std::string, db_column_options{.nullable_ = true}>);
+RUVIA_MODEL(ql_labeled, RUVIA_DB_TABLE("query_live_labels"), RUVIA_REQUIRED_FIELD(id, std::int64_t), RUVIA_REQUIRED_FIELD(label, model_string, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(priority, std::int64_t, RUVIA_NULLABLE));
+RUVIA_MODEL(ql_corr_row, RUVIA_DB_TABLE("query_live_rows"), RUVIA_REQUIRED_FIELD(id, std::int64_t), RUVIA_REQUIRED_FIELD(bucket, std::int64_t), RUVIA_REQUIRED_FIELD(score, std::int64_t, RUVIA_NULLABLE));
+RUVIA_MODEL(ql_corr_cand, RUVIA_DB_TABLE("query_live_candidates"), RUVIA_REQUIRED_FIELD(id, std::int64_t), RUVIA_REQUIRED_FIELD(bucket, std::int64_t), RUVIA_REQUIRED_FIELD(score, std::int64_t, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(priority, std::int64_t, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(label, model_string, RUVIA_NULLABLE));
 
 TEST_P(maria_query_live_test, unicode_shadowing_aliases_and_collated_left_join_paging) {
     exercise([](db_executor& db) -> task<void> {
@@ -495,10 +495,10 @@ TEST_P(maria_query_live_test, unicode_shadowing_aliases_and_collated_left_join_p
         (void)co_await db.execute("INSERT INTO query_live_rows VALUES (7,2,NULL,NULL), (8,2,NULL,NULL)");
         (void)co_await db.execute("CREATE TEMPORARY TABLE query_live_labels (id BIGINT PRIMARY KEY, label VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, priority BIGINT)");
         (void)co_await db.execute("INSERT INTO query_live_labels VALUES (2,NULL,10), (3,'Élan',2), (4,'eLan',NULL), (5,'Äpfel',2), (6,'zèbre',2), (7,'elan',10), (8,'ELAN',2)");
-        const auto id = db_expr::table_column("r", "id"), jlbl = ql_labeled::column<"label">("l").to_expr(), jpri = ql_labeled::column<"priority">("l").to_expr(), coll = jlbl.collate("utf8mb4_unicode_ci");
-        const auto jid = ql_labeled::column<"id">("l");
+        const auto id = db_expr::table_column("r", "id"), jlbl = db_column<ql_labeled, "label">("l").to_expr(), jpri = db_column<ql_labeled, "priority">("l").to_expr(), coll = jlbl.collate("utf8mb4_unicode_ci");
+        const auto jid = db_column<ql_labeled, "id">("l");
         db_query jq;
-        jq.select({id.as("row_id"), jid.as("label_id"), coll.as("sort_label"), jpri}).from("query_live_rows", "r").join(db_join_type::left, ql_labeled::table_name(), "l", jid == id).where(id > 0).order_by(coll, order_direction::asc, db_nulls_order::last).add_order_by(jpri, order_direction::desc, db_nulls_order::first).add_order_by(id, order_direction::desc).limit(3);
+        jq.select({id.as("row_id"), jid.as("label_id"), coll.as("sort_label"), jpri}).from("query_live_rows", "r").join(db_join_type::left, db_table_name<ql_labeled>(), "l", jid == id).where(id > 0).order_by(coll, order_direction::asc, db_nulls_order::last).add_order_by(jpri, order_direction::desc, db_nulls_order::first).add_order_by(id, order_direction::desc).limit(3);
         expect_row_ids(co_await db.query(jq), {5, 4, 7});
         jq.offset(3);
         expect_row_ids(co_await db.query(jq), {8, 3, 6});
@@ -554,8 +554,8 @@ TEST_P(maria_query_live_test, correlated_exists_subquery_and_union_shadowing_pag
         (void)co_await db.execute("CREATE TEMPORARY TABLE query_live_candidates (id BIGINT PRIMARY KEY, bucket BIGINT NOT NULL, score BIGINT, priority BIGINT, label VARCHAR(40))");
         (void)co_await db.execute("INSERT INTO query_live_candidates VALUES (11,2,2,10,'later tie'), (10,2,2,10,'top match'), (9,2,2,2,'lower priority'), (2,2,2,NULL,'unranked'), (12,2,10,5,NULL), (13,1,NULL,20,'null key'), (14,1,2,20,'other bucket'), (1,2,50,20,'below threshold')");
         db_query cands, cq;
-        cands.select(ql_corr_cand::column<"label">("c").to_expr()).from(ql_corr_cand::table_name(), "c").where((ql_corr_cand::column<"bucket">("c") == ql_corr_row::column<"bucket">("r")) && (ql_corr_cand::column<"score">("c") == ql_corr_row::column<"score">("r")) && (ql_corr_cand::column<"id">("c") > 1)).order_by(ql_corr_cand::column<"priority">("c").to_expr(), order_direction::desc).add_order_by(ql_corr_cand::column<"id">("c").to_expr()).limit(1);
-        cq.select({ql_corr_row::column<"id">("r").as("row_id"), db_expr::subquery(cands).as("best_label")}).from(ql_corr_row::table_name(), "r").where(db_predicate::exists(cands)).order_by(db_expr::column("best_label")).add_order_by(ql_corr_row::column<"id">("r").to_expr(), order_direction::desc).limit(2);
+        cands.select(db_column<ql_corr_cand, "label">("c").to_expr()).from(db_table_name<ql_corr_cand>(), "c").where((db_column<ql_corr_cand, "bucket">("c") == db_column<ql_corr_row, "bucket">("r")) && (db_column<ql_corr_cand, "score">("c") == db_column<ql_corr_row, "score">("r")) && (db_column<ql_corr_cand, "id">("c") > 1)).order_by(db_column<ql_corr_cand, "priority">("c").to_expr(), order_direction::desc).add_order_by(db_column<ql_corr_cand, "id">("c").to_expr()).limit(1);
+        cq.select({db_column<ql_corr_row, "id">("r").as("row_id"), db_expr::subquery(cands).as("best_label")}).from(db_table_name<ql_corr_row>(), "r").where(db_predicate::exists(cands)).order_by(db_expr::column("best_label")).add_order_by(db_column<ql_corr_row, "id">("r").to_expr(), order_direction::desc).limit(2);
         const auto m = co_await db.query(cq);
         expect_row_ids(m, {4, 6});
         if (m.size() == 2U) {

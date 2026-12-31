@@ -50,8 +50,8 @@ template <typename t_type>
     if constexpr (is_optional<t_type>::value) {
         using value_type = typename is_optional<t_type>::value_type;
         return t_type(std::in_place, decode_non_null_field<value_type>(field));
-    } else if constexpr (is_std_vector<t_type>::value) {
-        using element_type = typename is_std_vector<t_type>::value_type;
+    } else if constexpr (is_db_array_v<t_type>) {
+        using element_type = typename is_db_array<t_type>::value_type;
         t_type result;
         const auto visit = [&result](std::optional<std::string_view> element) {
             if (element) {
@@ -92,8 +92,17 @@ void decode_entity_field(e_type& entity, const db_field& field) {
 }
 
 template <typename e_type>
+struct db_decoder_columns final {
+    using type = typename e_type::columns_type;
+};
+template <ruvia_model e_type>
+struct db_decoder_columns<e_type> final {
+    using type = db_model_columns_t<e_type>;
+};
+
+template <typename e_type>
 class db_entity_row_decoder final {
-    using columns_type = typename e_type::columns_type;
+    using columns_type = typename db_decoder_columns<e_type>::type;
     static constexpr auto column_count = std::tuple_size_v<columns_type>;
     static constexpr auto missing_column = (std::numeric_limits<std::size_t>::max)();
 
@@ -238,7 +247,7 @@ db_value entity_db_value(const t_type& value) {
         return db_value(value.view());
     } else if constexpr (std::is_same_v<t_type, bool> || is_model_integer<t_type> || std::is_floating_point_v<t_type> || std::is_same_v<t_type, uuid> || std::is_same_v<t_type, decimal> || is_civil_date<t_type> || is_chrono_timestamp<t_type> || is_ruvia_enum<t_type>) {
         return db_value(value);
-    } else if constexpr (is_std_vector<t_type>::value) {
+    } else if constexpr (is_db_array_v<t_type>) {
         std::string encoded;
         encoded.reserve(2U + value.size() * 4U);
         encoded.push_back('{');
@@ -248,7 +257,7 @@ db_value entity_db_value(const t_type& value) {
                 encoded.push_back(',');
             }
             first = false;
-            if constexpr (std::is_same_v<typename is_std_vector<t_type>::value_type, bool>) {
+            if constexpr (std::is_same_v<typename is_db_array<t_type>::value_type, bool>) {
                 append_entity_array_value(encoded, static_cast<bool>(item));
             } else {
                 append_entity_array_value(encoded, item);

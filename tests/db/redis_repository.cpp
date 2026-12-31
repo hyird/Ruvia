@@ -23,7 +23,6 @@
 #include "db/redis_peer.h"
 #include "db/redis_repository_support.h"
 #include "redis_test_harness.h"
-#include "ruvia/entity_interop.h"
 #include "ruvia/entity_storage.h"
 #include "ruvia/model_json.h"
 #include "ruvia/redis_client.h"
@@ -40,18 +39,18 @@ using redis_client_test::scripted_redis_peer;
 using redis_client_test::with_scripted_redis;
 using ruvia::redis_index_kind;
 
-RUVIA_REDIS_ENTITY(test_redis_user, "users", RUVIA_REDIS_COLUMN(id, ruvia::model_string, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, std::string), RUVIA_REDIS_COLUMN(active, bool), RUVIA_REDIS_COLUMN(role, std::string, ruvia::redis_column_options{.nullable_ = true}), RUVIA_REDIS_COLUMN(age, std::int32_t, ruvia::redis_column_options{.nullable_ = true}), RUVIA_REDIS_COLUMN(score, double, ruvia::redis_column_options{.nullable_ = true}));
-RUVIA_REDIS_ENTITY(test_redis_unsigned_pk_user, "upk_users", RUVIA_REDIS_COLUMN(id, std::uint64_t, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, std::string));
-RUVIA_REDIS_ENTITY(test_redis_signed_pk_user, "spk_users", RUVIA_REDIS_COLUMN(id, std::int64_t, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, std::string));
-RUVIA_REDIS_ENTITY(redis_search_page_row, "search-page", RUVIA_REDIS_COLUMN(id, ruvia::model_string, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, std::string), RUVIA_REDIS_COLUMN(role, std::string, ruvia::redis_column_options{.nullable_ = true}), RUVIA_REDIS_COLUMN(Role, std::string), RUVIA_REDIS_COLUMN(score, double));
-RUVIA_REDIS_ENTITY(redis_projection_row, "projection", RUVIA_REDIS_COLUMN(name, std::string), RUVIA_REDIS_COLUMN(id, std::string, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(score, std::int32_t, ruvia::redis_column_options{.nullable_ = true}));
-RUVIA_REDIS_ENTITY(redis_query_user, "query-user", RUVIA_REDIS_COLUMN(id, ruvia::model_string, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(email, ruvia::model_string), RUVIA_REDIS_COLUMN(age, std::int32_t));
-RUVIA_REDIS_ENTITY(redis_signed_pk_entity, "signed-pk", RUVIA_REDIS_COLUMN(id, std::int64_t, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, ruvia::model_string));
-RUVIA_REDIS_ENTITY(nullable_redis_text, "text_value", RUVIA_REDIS_COLUMN(id, std::int64_t, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(text, ruvia::model_string, ruvia::redis_column_options{.nullable_ = true}));
-RUVIA_REDIS_ENTITY(numeric_redis_entity, "numeric_input", RUVIA_REDIS_COLUMN(id, std::int32_t, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(score, float, ruvia::redis_column_options{.nullable_ = true}));
+RUVIA_MODEL(test_redis_user, RUVIA_REDIS_PREFIX("users"), RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_REQUIRED_FIELD(active, bool), RUVIA_OPTIONAL_FIELD(role, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(age, std::int32_t, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(score, double, RUVIA_NULLABLE));
+RUVIA_MODEL(test_redis_unsigned_pk_user, RUVIA_REDIS_PREFIX("upk_users"), RUVIA_REQUIRED_FIELD(id, std::uint64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, ruvia::model_string));
+RUVIA_MODEL(test_redis_signed_pk_user, RUVIA_REDIS_PREFIX("spk_users"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, ruvia::model_string));
+RUVIA_MODEL(redis_search_page_row, RUVIA_REDIS_PREFIX("search-page"), RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_OPTIONAL_FIELD(role, ruvia::model_string, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(Role, ruvia::model_string), RUVIA_REQUIRED_FIELD(score, double));
+RUVIA_MODEL(redis_projection_row, RUVIA_REDIS_PREFIX("projection"), RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_PK), RUVIA_OPTIONAL_FIELD(score, std::int32_t, RUVIA_NULLABLE));
+RUVIA_MODEL(redis_query_user, RUVIA_REDIS_PREFIX("query-user"), RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_PK), RUVIA_REQUIRED_FIELD(email, ruvia::model_string), RUVIA_REQUIRED_FIELD(age, std::int32_t));
+RUVIA_MODEL(redis_signed_pk_entity, RUVIA_REDIS_PREFIX("signed-pk"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, ruvia::model_string));
+RUVIA_MODEL(nullable_redis_text, RUVIA_REDIS_PREFIX("text_value"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_OPTIONAL_FIELD(text, ruvia::model_string, RUVIA_NULLABLE));
+RUVIA_MODEL(numeric_redis_entity, RUVIA_REDIS_PREFIX("numeric_input"), RUVIA_REQUIRED_FIELD(id, std::int32_t, RUVIA_PK), RUVIA_OPTIONAL_FIELD(score, float, RUVIA_NULLABLE));
 
 template <ruvia::fixed_string prefix>
-struct namespaced_hash final : ruvia::redis_entity_base<namespaced_hash<prefix>, prefix, RUVIA_REDIS_COLUMN(id, std::string, ruvia::redis_column_options{.primary_key_ = true})> {};
+RUVIA_TEMPLATE_MODEL(namespaced_hash, namespaced_hash<prefix>, ruvia::redis_prefix_option<prefix>, RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_PK));
 
 const ruvia::redis_search_mapping<test_redis_user>& test_redis_user_mapping() {
     static const auto mapping = ruvia::redis_search_mapping<test_redis_user>::create({.indexes_ = {{.column_ = "name", .kind_ = redis_index_kind::tag}}});
@@ -90,7 +89,7 @@ template <typename t>
 concept can_move_args = requires(t cmd) { std::move(cmd).arguments(); };
 static_assert(!can_move_args<ruvia::redis_compiled_command>);
 static_assert(!std::is_constructible_v<ruvia::redis_order_term, std::string_view, ruvia::order_direction>);
-static_assert(redis_query_user::column_name<"email">() == "email" && test_redis_user::key_prefix() == "users");
+static_assert(ruvia::redis_key_prefix<redis_query_user>() == "query-user" && ruvia::redis_key_prefix<test_redis_user>() == "users");
 static_assert(ruvia::redis_entity<test_redis_user> && ruvia::redis_entity<test_redis_unsigned_pk_user> && ruvia::redis_entity<test_redis_signed_pk_user> && !ruvia::redis_entity<int>);
 
 template <typename target_entity, typename mapping_type>
@@ -121,7 +120,7 @@ enum class account_tier : std::uint8_t { free,
     enterprise };
 
 RUVIA_ENUM(account_tier, RUVIA_ENUM_VALUE(account_tier::free, "free"), RUVIA_ENUM_VALUE(account_tier::pro, "pro"), RUVIA_ENUM_VALUE(account_tier::enterprise, "enterprise"));
-RUVIA_REDIS_ENTITY(surface_redis_account, "acct", RUVIA_REDIS_COLUMN(id, ruvia::uuid, {.primary_key_ = true}), RUVIA_REDIS_COLUMN(handle, std::string), RUVIA_REDIS_COLUMN(tier, account_tier), RUVIA_REDIS_COLUMN(credits, std::int64_t), RUVIA_REDIS_COLUMN(note, std::string, {.nullable_ = true}));
+RUVIA_MODEL(surface_redis_account, RUVIA_REDIS_PREFIX("acct"), RUVIA_REQUIRED_FIELD(id, ruvia::uuid, RUVIA_PK), RUVIA_REQUIRED_FIELD(handle, ruvia::model_string), RUVIA_REQUIRED_FIELD(tier, account_tier), RUVIA_REQUIRED_FIELD(credits, std::int64_t), RUVIA_OPTIONAL_FIELD(note, ruvia::model_string, RUVIA_NULLABLE));
 RUVIA_MODEL(surface_redis_patch_dto, RUVIA_OPTIONAL_FIELD(credits, std::int64_t), RUVIA_OPTIONAL_FIELD(note, ruvia::model_string, RUVIA_NULLABLE));
 RUVIA_MODEL(surface_redis_dto, RUVIA_REQUIRED_FIELD(id, ruvia::uuid), RUVIA_REQUIRED_FIELD(handle, ruvia::model_string), RUVIA_REQUIRED_FIELD(tier, account_tier), RUVIA_REQUIRED_FIELD(credits, std::int64_t), RUVIA_OPTIONAL_FIELD(note, ruvia::model_string, RUVIA_NULLABLE));
 
@@ -247,10 +246,10 @@ TEST(Ruvia, redis_repository_insert_paging_expired_docs_and_wildcards) {
     const auto text_map = ruvia::redis_search_mapping<test_redis_user>::create({.indexes_ = {{.column_ = "name", .kind_ = redis_index_kind::text}}});
     const auto wc = with_scripted_redis({"*1\r\n:0\r\n", "*1\r\n:0\r\n", "*1\r\n:0\r\n"}, [&](ruvia::redis_client& c) -> ruvia::task<void> {
         const auto repo = c.executor().repository<test_redis_user>(text_map);
-        EXPECT_TRUE((co_await repo.find({.where_ = test_redis_user::column<"name">().starts_with("foo bar")})).empty());
-        EXPECT_TRUE((co_await repo.find({.where_ = test_redis_user::column<"name">().starts_with(" foo ")})).empty());
-        EXPECT_TRUE((co_await repo.find({.where_ = test_redis_user::column<"name">().contains("a?b c")})).empty());
-        EXPECT_THROW((void)repo.find({.where_ = test_redis_user::column<"name">().starts_with("   ")}), std::invalid_argument);
+        EXPECT_TRUE((co_await repo.find({.where_ = ruvia::redis_column<test_redis_user, "name">().starts_with("foo bar")})).empty());
+        EXPECT_TRUE((co_await repo.find({.where_ = ruvia::redis_column<test_redis_user, "name">().starts_with(" foo ")})).empty());
+        EXPECT_TRUE((co_await repo.find({.where_ = ruvia::redis_column<test_redis_user, "name">().contains("a?b c")})).empty());
+        EXPECT_THROW((void)repo.find({.where_ = ruvia::redis_column<test_redis_user, "name">().starts_with("   ")}), std::invalid_argument);
     });
     EXPECT_TRUE(wc.size() == 3U && wc[0][2] == "@name:(foo* bar*)" && wc[1][2] == "@name:foo*" && wc[2][2] == "@name:(*a\\?b* *c*)");
 
@@ -285,7 +284,7 @@ TEST(Ruvia, redis_repository_cancellation_contracts) {
             const auto repo = client.executor().with_options({.stop_token_ = cancel.token()}).repository<test_redis_user>(test_redis_user_mapping());
             const std::string id(2048, 'i');
             for (int i = 0; i < 16; ++i) {
-                co_await expect_redis_error(repo.exists({.where_ = test_redis_user::column<"name">() == id}), ruvia::backend_error_code::cancelled);
+                co_await expect_redis_error(repo.exists({.where_ = ruvia::redis_column<test_redis_user, "name">() == id}), ruvia::backend_error_code::cancelled);
             }
             std::optional<test_redis_user> in;
             in.emplace();
@@ -327,9 +326,9 @@ TEST(Ruvia, redis_repository_pre_io_input_validation) {
         EXPECT_THROW((void)repo.insert(missing_id), std::invalid_argument);
         EXPECT_THROW((void)repo.insert(make_user(), {.ttl_ = std::chrono::milliseconds(0)}), std::invalid_argument);
         EXPECT_THROW((void)repo.insert(make_user(), {.ttl_ = std::chrono::milliseconds(10), .persist_ = true}), std::invalid_argument);
-        EXPECT_THROW((void)repo.find_first({.where_ = test_redis_user::column<"id">() == ""}), std::invalid_argument);
+        EXPECT_THROW((void)repo.find_first({.where_ = ruvia::redis_column<test_redis_user, "id">() == ""}), std::invalid_argument);
         EXPECT_THROW((void)repo.find_by_id("u-1", {"name", "name"}), std::invalid_argument);
-        EXPECT_THROW((void)repo.exists({.order_ = test_redis_user::column<"role">().asc()}), std::invalid_argument);
+        EXPECT_THROW((void)repo.exists({.order_ = ruvia::redis_column<test_redis_user, "role">().asc()}), std::invalid_argument);
         for (const auto bad : {(std::numeric_limits<std::int64_t>::min)(), (std::numeric_limits<std::int64_t>::min)() + 5, std::int64_t{-1}}) {
             EXPECT_THROW((void)repo.find_first({.limit_ = bad}), std::invalid_argument);
             EXPECT_THROW((void)repo.count({.offset_ = bad}), std::invalid_argument);
@@ -346,10 +345,10 @@ TEST(Ruvia, redis_repository_pre_io_input_validation) {
         }
         const auto idx_map = ruvia::redis_search_mapping<test_redis_user>::create({.indexes_ = {{.column_ = "id", .kind_ = redis_index_kind::tag}, {.column_ = "age", .kind_ = redis_index_kind::numeric}}});
         const auto idx_repo = client.executor().repository<test_redis_user>(idx_map);
-        EXPECT_THROW((void)idx_repo.find({.where_ = test_redis_user::column<"age">() == true}), std::invalid_argument);
-        EXPECT_THROW((void)idx_repo.find({.where_ = test_redis_user::column<"age">().in({true, false})}), std::invalid_argument);
-        EXPECT_THROW((void)idx_repo.find({.where_ = test_redis_user::column<"id">() == ""}), std::invalid_argument);
-        EXPECT_THROW((void)idx_repo.find({.where_ = test_redis_user::column<"id">().in({"u-1", ""})}), std::invalid_argument);
+        EXPECT_THROW((void)idx_repo.find({.where_ = ruvia::redis_column<test_redis_user, "age">() == true}), std::invalid_argument);
+        EXPECT_THROW((void)idx_repo.find({.where_ = ruvia::redis_column<test_redis_user, "age">().in({true, false})}), std::invalid_argument);
+        EXPECT_THROW((void)idx_repo.find({.where_ = ruvia::redis_column<test_redis_user, "id">() == ""}), std::invalid_argument);
+        EXPECT_THROW((void)idx_repo.find({.where_ = ruvia::redis_column<test_redis_user, "id">().in({"u-1", ""})}), std::invalid_argument);
 
         const auto u_map = ruvia::redis_search_mapping<test_redis_unsigned_pk_user>::create({.indexes_ = {{.column_ = "id", .kind_ = redis_index_kind::numeric}}});
         static_assert(!can_open_redis_repo<test_redis_signed_pk_user, decltype(u_map)>);
@@ -357,15 +356,15 @@ TEST(Ruvia, redis_repository_pre_io_input_validation) {
         const auto u_repo = client.executor().repository<test_redis_unsigned_pk_user>(u_map);
         test_redis_unsigned_pk_user uc;
         uc.set<"name">("Alice");
-        EXPECT_THROW((void)u_repo.find_first({.where_ = test_redis_unsigned_pk_user::column<"id">() == -1}), std::invalid_argument);
-        EXPECT_THROW((void)u_repo.find_first({.where_ = test_redis_unsigned_pk_user::column<"id">() == -1.0}), std::invalid_argument);
+        EXPECT_THROW((void)u_repo.find_first({.where_ = ruvia::redis_column<test_redis_unsigned_pk_user, "id">() == -1}), std::invalid_argument);
+        EXPECT_THROW((void)u_repo.find_first({.where_ = ruvia::redis_column<test_redis_unsigned_pk_user, "id">() == -1.0}), std::invalid_argument);
         EXPECT_THROW((void)u_repo.update_by_id(-1, uc), std::invalid_argument);
 
         const auto s_map = ruvia::redis_search_mapping<test_redis_signed_pk_user>::create({.indexes_ = {{.column_ = "id", .kind_ = redis_index_kind::numeric}}});
         const auto s_repo = client.executor().repository<test_redis_signed_pk_user>(s_map);
         test_redis_signed_pk_user sc;
         sc.set<"name">("Bob");
-        EXPECT_THROW((void)s_repo.find_first({.where_ = test_redis_signed_pk_user::column<"id">() == (std::numeric_limits<std::uint64_t>::max)()}), std::invalid_argument);
+        EXPECT_THROW((void)s_repo.find_first({.where_ = ruvia::redis_column<test_redis_signed_pk_user, "id">() == (std::numeric_limits<std::uint64_t>::max)()}), std::invalid_argument);
         EXPECT_THROW((void)s_repo.update_by_id((std::numeric_limits<std::uint64_t>::max)(), sc), std::invalid_argument);
         co_return;
     });
@@ -385,7 +384,7 @@ TEST(Ruvia, redis_search_mapping_and_predicate_compilation) {
     }
 
     const auto pk_map = ruvia::redis_search_mapping<redis_signed_pk_entity>::create({.indexes_ = {{.column_ = "id", .kind_ = redis_index_kind::numeric}}});
-    const auto single = redis_signed_pk_entity::column<"id">() == std::int64_t{1};
+    const auto single = ruvia::redis_column<redis_signed_pk_entity, "id">() == std::int64_t{1};
     EXPECT_EQ(args_of(pk_map.compile_find({.where_ = single}))[2], "@id:[1 1]");
     for (const bool use_or : {false, true}) {
         auto pred = single;
@@ -394,8 +393,8 @@ TEST(Ruvia, redis_search_mapping_and_predicate_compilation) {
     }
 
     const auto text_map = ruvia::redis_search_mapping<redis_query_user>::create({.indexes_ = {{.column_ = "age", .kind_ = redis_index_kind::numeric}, {.column_ = "email", .kind_ = redis_index_kind::text}}});
-    constexpr auto age = redis_query_user::column<"age">();
-    constexpr auto email = redis_query_user::column<"email">();
+    constexpr auto age = ruvia::redis_column<redis_query_user, "age">();
+    constexpr auto email = ruvia::redis_column<redis_query_user, "email">();
     auto group = age.between(18, 65) || !(email.matches(" \talpha \n") && age.in({21, 42}));
     const auto copy = group;
     group.and_where(group);
@@ -424,9 +423,9 @@ TEST(Ruvia, redis_search_mapping_and_predicate_compilation) {
     }
     EXPECT_THROW((void)ruvia::redis_search_mapping<numeric_redis_entity>::create({.indexes_ = {{.column_ = "score", .kind_ = redis_index_kind::tag}}}), std::invalid_argument);
     const auto int_tag_map = ruvia::redis_search_mapping<test_redis_unsigned_pk_user>::create({.indexes_ = {{.column_ = "id", .kind_ = redis_index_kind::tag}}});
-    EXPECT_EQ(args_of(int_tag_map.compile_find({.where_ = test_redis_unsigned_pk_user::column<"id">() == std::uint64_t{18446744073709551615ULL}}))[2], "@__ruvia_tag_id:{x3138343436373434303733373039353531363135}");
-    EXPECT_THROW((void)tag_map.compile_find({.where_ = redis_query_user::column<"id">() == "id"}), std::invalid_argument);
-    EXPECT_THROW((void)tag_map.compile_find({.where_ = redis_signed_pk_entity::column<"id">() == 1}), std::invalid_argument);
+    EXPECT_EQ(args_of(int_tag_map.compile_find({.where_ = ruvia::redis_column<test_redis_unsigned_pk_user, "id">() == std::uint64_t{18446744073709551615ULL}}))[2], "@__ruvia_tag_id:{x3138343436373434303733373039353531363135}");
+    EXPECT_THROW((void)tag_map.compile_find({.where_ = ruvia::redis_column<redis_query_user, "id">() == "id"}), std::invalid_argument);
+    EXPECT_THROW((void)tag_map.compile_find({.where_ = ruvia::redis_column<redis_signed_pk_entity, "id">() == 1}), std::invalid_argument);
     EXPECT_THROW((void)tag_map.compile_find({.where_ = age == true}), std::invalid_argument);
     EXPECT_THROW((void)tag_map.compile_find({.where_ = age == std::uint64_t{9007199254740992}}), std::invalid_argument);
     EXPECT_THROW((void)tag_map.compile_find({.order_ = age.asc()}, ruvia::redis_search_mode::count), std::invalid_argument);
@@ -473,22 +472,20 @@ TEST(Ruvia, redis_entity_state_overflow_error_and_interop) {
             num.set<"score">(1.5);
         }
         EXPECT_THROW(num.set<"score">(oversized), std::out_of_range);
-        EXPECT_TRUE(num.is_set<"score">() == (st != 0) && num.is_null<"score">() == (st == 1) && (st != 2 || num.get<"score">() == 1.5F));
+        EXPECT_TRUE(num.is_present<"score">() == (st != 0) && num.is_null<"score">() == (st == 1) && (st != 2 || (num.has_value<"score">() && *num.get<"score">() == 1.5F)));
     }
     num.set<"id">(static_cast<std::int64_t>((std::numeric_limits<std::int32_t>::min)()));
     EXPECT_EQ(num.get<"id">(), (std::numeric_limits<std::int32_t>::min)());
 
     test_redis_user u;
-    EXPECT_TRUE(!u.is_set<"id">() && !u.is_null<"id">() && ruvia::test::throws_on([&] {
+    EXPECT_TRUE(!u.is_present<"id">() && !u.is_null<"id">() && ruvia::test::throws_on([&] {
         (void)u.get<"id">();
     }));
     u.set<"id">(std::string(120, 'i')).set<"name">(std::string(120, 'n')).set<"active">(true).set<"age">(32);
     u.set_null<"age">();
-    EXPECT_TRUE(u.is_set<"age">() && u.is_null<"age">() && ruvia::test::throws_on([&] {
-        (void)u.get<"age">();
-    }));
+    EXPECT_TRUE(u.is_present<"age">() && u.is_null<"age">() && !u.has_value<"age">() && !u.get<"age">().has_value());
     u.reset<"age">();
-    EXPECT_TRUE(!u.is_set<"age">() && !u.is_null<"age">());
+    EXPECT_TRUE(!u.is_present<"age">() && !u.is_null<"age">() && !u.has_value<"age">());
     test_redis_user moved(std::move(u));
     u.set<"id">("reused").set<"name">("other");
     EXPECT_TRUE(moved.get<"id">().size() == 120U && moved.get<"name">().size() == 120U && moved.get<"active">());
@@ -507,15 +504,15 @@ TEST(Ruvia, redis_entity_state_overflow_error_and_interop) {
     const ruvia::uuid uid("018f3b5c-7d8e-7000-8000-010203040506");
     acct.set<"id">(uid).set<"handle">("alice").set<"tier">(account_tier::pro).set<"credits">(100).set<"note">("vip");
     auto cloned = acct.clone();
-    ruvia::apply_model_patch(cloned, ruvia::parse_json<surface_redis_patch_dto>(R"({"credits":250,"note":null})").value());
-    EXPECT_TRUE(cloned.get<"credits">() == 250 && cloned.is_null<"note">() && acct.get<"note">() == "vip" && ruvia::to_json(cloned) == R"({"id":"018f3b5c-7d8e-7000-8000-010203040506","handle":"alice","tier":"pro","credits":250,"note":null})");
-    const auto dto = ruvia::from_entity<surface_redis_dto>(cloned);
+    ruvia::apply_patch(cloned, ruvia::parse_json<surface_redis_patch_dto>(R"({"credits":250,"note":null})").value());
+    EXPECT_TRUE(cloned.get<"credits">() == 250 && cloned.is_null<"note">() && acct.has_value<"note">() && *acct.get<"note">() == "vip" && ruvia::to_json(cloned) == R"({"id":"018f3b5c-7d8e-7000-8000-010203040506","handle":"alice","tier":"pro","credits":250,"note":null})");
+    const auto dto = ruvia::project_fields<surface_redis_dto>(cloned);
     EXPECT_TRUE(dto.get<"id">() == uid && dto.get<"tier">() == account_tier::pro && dto.get<"credits">() == 250 && dto.is_null<"note">());
 
     const auto acct_map = ruvia::redis_search_mapping<surface_redis_account>::create({.indexes_ = {{.column_ = "handle", .kind_ = redis_index_kind::tag}, {.column_ = "credits", .kind_ = redis_index_kind::numeric}}});
     const std::vector<std::string> handles{"alice", "bob"};
     const std::vector<std::int64_t> tiers{100, 250};
-    EXPECT_FALSE(args_of(acct_map.compile_find({.where_ = surface_redis_account::column<"handle">().in(handles) && surface_redis_account::column<"credits">().not_in(tiers)})).empty());
+    EXPECT_FALSE(args_of(acct_map.compile_find({.where_ = ruvia::redis_column<surface_redis_account, "handle">().in(handles) && ruvia::redis_column<surface_redis_account, "credits">().not_in(tiers)})).empty());
 }
 
 TEST(Ruvia, redis_repository_by_id_enforces_pk_types_and_wire_keys) {
@@ -623,11 +620,11 @@ TEST(Ruvia, redis_repository_live_duplicate_insert_preserves_projected_entity) {
         EXPECT_EQ((co_await repo.insert(u, {.ttl_ = 5min})).affected_entities(), 1U);
         EXPECT_EQ((co_await repo.insert(dup, {.persist_ = true})).affected_entities(), 0U);
         EXPECT_EQ((co_await repo.ttl_by_id(id)).state(), ruvia::redis_ttl_state::expiring);
-        const auto orig = co_await repo.find_first({.where_ = (test_redis_user::column<"name">() == name) && (test_redis_user::column<"score">() == score)});
-        EXPECT_TRUE(orig && orig->get<"id">().view() == id && orig->get<"score">() == score && orig->has_value<"role">() && orig->get<"role">().empty());
+        const auto orig = co_await repo.find_first({.where_ = (ruvia::redis_column<test_redis_user, "name">() == name) && (ruvia::redis_column<test_redis_user, "score">() == score)});
+        EXPECT_TRUE(orig && orig->get<"id">().view() == id && orig->has_value<"score">() && *orig->get<"score">() == score && orig->has_value<"role">() && orig->get<"role">()->empty());
         EXPECT_EQ((co_await repo.update_by_id(id, ch)).affected_entities(), 1U);
-        const auto upd = co_await repo.find_first({.where_ = (test_redis_user::column<"name">() == next_name) && test_redis_user::column<"role">().is_null()});
-        EXPECT_TRUE(upd && upd->get<"name">() == next_name && upd->get<"score">() == score && upd->is_null<"role">());
+        const auto upd = co_await repo.find_first({.where_ = (ruvia::redis_column<test_redis_user, "name">() == next_name) && ruvia::redis_column<test_redis_user, "role">().is_null()});
+        EXPECT_TRUE(upd && upd->get<"name">() == next_name && upd->has_value<"score">() && *upd->get<"score">() == score && upd->is_null<"role">());
         EXPECT_EQ((co_await repo.delete_by_id(id)).affected_entities(), 1U);
         EXPECT_EQ((co_await repo.update_by_id(id, ch)).affected_entities(), 0U);
         co_await repo.drop_index();
@@ -645,12 +642,12 @@ TEST(Ruvia, redis_repository_live_projection_owns_order_and_checks_hidden_identi
         const auto projected = co_await [&] {
             std::string f = "name";
             const std::array<ruvia::borrowed_text, 2> proj{"score", f};
-            return repo.find_first({.select_ = proj, .where_ = redis_projection_row::column<"id">() == id});
+            return repo.find_first({.select_ = proj, .where_ = ruvia::redis_column<redis_projection_row, "id">() == id});
         }();
         constexpr std::array<std::string_view, 2> explicit_key{"score", "id"};
         constexpr std::array<std::string_view, 1> name_only{"name"};
         const auto keyed = co_await repo.find_by_id(id, explicit_key);
-        EXPECT_TRUE(projected && !projected->is_set<"id">() && projected->is_null<"score">() && projected->get<"name">() == "Ada" && !projected->is_dirty<"name">() && keyed && keyed->get<"id">() == id && !keyed->is_set<"name">());
+        EXPECT_TRUE(projected && !projected->is_present<"id">() && projected->is_null<"score">() && projected->get<"name">() == "Ada" && !projected->is_dirty<"name">() && keyed && keyed->get<"id">() == id && !keyed->is_present<"name">());
         const auto key = std::string("projection:").append(id);
         (void)co_await ex.hset(key, "id", "different");
         co_await expect_redis_error(repo.find_by_id(id, name_only), ruvia::backend_error_code::protocol_error);
@@ -663,9 +660,9 @@ TEST(Ruvia, redis_repository_live_projection_owns_order_and_checks_hidden_identi
 TEST(Ruvia, redis_repository_live_sorted_pages_reflect_native_hash_update) {
     const auto mapping = ruvia::redis_search_mapping<redis_search_page_row>::create({.indexes_ = {{.column_ = "role", .kind_ = redis_index_kind::tag, .sortable_ = true}, {.column_ = "Role", .kind_ = redis_index_kind::tag}, {.column_ = "score", .kind_ = redis_index_kind::numeric, .sortable_ = true}}});
     with_live_redis_repository([&](ruvia::redis_client& c) -> ruvia::task<void> {
-        constexpr auto role = redis_search_page_row::column<"role">();
-        constexpr auto team_role = redis_search_page_row::column<"Role">();
-        constexpr auto score = redis_search_page_row::column<"score">();
+        constexpr auto role = ruvia::redis_column<redis_search_page_row, "role">();
+        constexpr auto team_role = ruvia::redis_column<redis_search_page_row, "Role">();
+        constexpr auto score = ruvia::redis_column<redis_search_page_row, "score">();
         const auto ex = c.executor();
         const auto repo = ex.repository<redis_search_page_row>(mapping);
         co_await repo.create_index();
@@ -684,13 +681,13 @@ TEST(Ruvia, redis_repository_live_sorted_pages_reflect_native_hash_update) {
             for (std::size_t off = 0; off < 4; ++off) {
                 const auto [page, cnt] = co_await repo.find_and_count({.where_ = team_role == "Members", .order_ = asc ? score.asc() : score.desc(), .offset_ = off, .limit_ = 1});
                 const auto idx = asc ? off : 3 - off;
-                EXPECT_TRUE(cnt == 4U && page.size() == 1U && page[0].get<"id">().view() == ids[idx] && page[0].get<"Role">() == "Members" && page[0].get<"score">() == static_cast<double>(idx + 1) && (roles[idx] ? (page[0].has_value<"role">() && page[0].get<"role">() == *roles[idx]) : page[0].is_null<"role">()));
+                EXPECT_TRUE(cnt == 4U && page.size() == 1U && page[0].get<"id">().view() == ids[idx] && page[0].get<"Role">() == "Members" && page[0].get<"score">() == static_cast<double>(idx + 1) && (roles[idx] ? (page[0].has_value<"role">() && *page[0].get<"role">() == *roles[idx]) : page[0].is_null<"role">()));
             }
         }
         const auto sorted = co_await repo.find({.where_ = (team_role == "Members") && role.is_not_null(), .order_ = role.asc(), .offset_ = 1, .limit_ = 1});
         const auto [empty_r, empty_c] = co_await repo.find_and_count({.where_ = role == "", .order_ = role.asc(), .limit_ = 1});
         const auto [null_r, null_c] = co_await repo.find_and_count({.where_ = role.is_null(), .limit_ = 1});
-        EXPECT_TRUE(sorted.size() == 1U && sorted[0].get<"id">().view() == "z" && sorted[0].get<"role">() == "Editor" && empty_c == 1U && empty_r[0].get<"id">().view() == "a" && empty_r[0].get<"role">().empty() && null_c == 1U && null_r[0].get<"id">().view() == "b" && null_r[0].is_null<"role">());
+        EXPECT_TRUE(sorted.size() == 1U && sorted[0].get<"id">().view() == "z" && sorted[0].has_value<"role">() && *sorted[0].get<"role">() == "Editor" && empty_c == 1U && empty_r[0].get<"id">().view() == "a" && empty_r[0].has_value<"role">() && empty_r[0].get<"role">()->empty() && null_c == 1U && null_r[0].get<"id">().view() == "b" && null_r[0].is_null<"role">());
         EXPECT_EQ(co_await ex.hset("search-page:a", "score", "6.5", "name", new_name), 0);
         const auto first = co_await repo.find_first({.order_ = score.desc()});
         EXPECT_EQ(co_await repo.count({.where_ = score == 2.0}), 0U);
@@ -709,7 +706,7 @@ TEST(Ruvia, redis_repository_live_tag_predicates_match_whole_binary_values) {
         const auto mapping = ruvia::redis_search_mapping<row_type>::create({.indexes_ = {{.column_ = "text", .kind_ = redis_index_kind::tag, .sortable_ = true}}});
         const auto search = c.executor().repository(mapping), unindexed = c.executor().repository<row_type>();
         co_await search.create_index();
-        constexpr auto col = row_type::column<"text">();
+        constexpr auto col = ruvia::redis_column<row_type, "text">();
         const std::string pfx(4000, 'a');
         std::string bytes;
         for (unsigned b = 0; b < 256; ++b) {
@@ -727,7 +724,7 @@ TEST(Ruvia, redis_repository_live_tag_predicates_match_whole_binary_values) {
         constexpr std::array<ruvia::borrowed_text, 2> proj{"id", "text"};
         for (std::size_t i = 0; i < values.size(); ++i) {
             const auto [rows, cnt] = co_await search.find_and_count({.select_ = proj, .where_ = col == values[i]});
-            EXPECT_TRUE(cnt == 1U && rows.size() == 1U && rows[0].get<"id">() == static_cast<std::int64_t>(i) && rows[0].get<"text">().view() == values[i]) << i;
+            EXPECT_TRUE(cnt == 1U && rows.size() == 1U && rows[0].get<"id">() == static_cast<std::int64_t>(i) && rows[0].has_value<"text">() && rows[0].get<"text">()->view() == values[i]) << i;
         }
         const std::array<std::string_view, 2> inc{values[0], values.back()};
         EXPECT_FALSE(co_await search.exists({.where_ = col == "Blue"}));
@@ -766,7 +763,7 @@ TEST(Ruvia, redis_repository_live_float_score_matches_its_exact_widened_value) {
         co_await repo.create_index();
         constexpr float score = 0.1F;
         constexpr double widened = static_cast<double>(score);
-        constexpr auto col = numeric_redis_entity::column<"score">();
+        constexpr auto col = ruvia::redis_column<numeric_redis_entity, "score">();
         numeric_redis_entity row;
         row.set<"id">(1).set<"score">(score);
         EXPECT_EQ((co_await repo.insert(row)).affected_entities(), 1U);
@@ -775,7 +772,7 @@ TEST(Ruvia, redis_repository_live_float_score_matches_its_exact_widened_value) {
         EXPECT_EQ(co_await repo.count({.where_ = col == 0.1}), 0U);
         EXPECT_EQ(co_await repo.count({.where_ = col.between(widened, widened)}), 1U);
         const auto proj = co_await repo.find_first({.where_ = col == widened, .order_ = col.asc()});
-        EXPECT_TRUE(proj && proj->get<"score">() == score);
+        EXPECT_TRUE(proj && proj->has_value<"score">() && *proj->get<"score">() == score);
         EXPECT_EQ((co_await repo.delete_by_id(1)).affected_entities(), 1U);
         co_await repo.drop_index();
     });
