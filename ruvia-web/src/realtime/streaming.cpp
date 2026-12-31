@@ -27,6 +27,7 @@
 #include "ruvia/detail/http_digest_fields.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http1_server_response.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_multipart.h"
@@ -296,7 +297,8 @@ bool response_stream_writer::aborted() const noexcept {
 }
 
 task<void> detail::response_stream_channel::finish(argument_list<http_header_view> trailers, operation_options operation, finish_from origin) {
-    auto owned = http_field_snapshot::response_trailers(trailers.span());
+    const auto role = origin == finish_from::forwarded_body ? http_field_list_role::recipient : http_field_list_role::sender;
+    auto owned = http_field_snapshot::response_trailers(trailers.span(), role);
     return operation_scope_.attach(run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, interrupts_, worker_, std::move(operation), context_, &context_access::reset_interrupted_request, "response stream end", [this, origin, fields = std::move(owned)]() mutable {
         if (origin == finish_from::head) {
             require_unselected();
@@ -480,8 +482,9 @@ void response_stream_state::record_etag() {
     etag_seen_ = true;
 }
 
-http_response_trailer_section http_streaming_response_compression::prepare_trailers(std::span<http_header_view> fields, response_stream_state& response_state) {
-    const auto section = validate_http_response_trailers(fields);
+http_response_trailer_section http_streaming_response_compression::prepare_trailers(http_field_snapshot& trailers, response_stream_state& response_state) {
+    auto fields = trailers.mutable_view();
+    const auto section = validate_http_response_trailers(fields, trailers.role());
     if (section.has_etag()) {
         response_state.record_etag();
     }
@@ -502,7 +505,7 @@ http_response_trailer_section http_streaming_response_compression::prepare_trail
     } else if (active()) {
         const auto removed = std::ranges::remove_if(fields, identity_metadata);
         if (!removed.empty()) {
-            return validate_http_response_trailers(fields.first(fields.size() - removed.size()));
+            return validate_http_response_trailers(fields.first(fields.size() - removed.size()), trailers.role());
         }
     }
     return section;

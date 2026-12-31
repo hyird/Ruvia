@@ -779,6 +779,21 @@ TEST(Ruvia, response_cache_refresh_checks_received_lists_as_a_field_section) {
     }
 }
 
+TEST(Ruvia, generated_response_lists_cannot_mix_empty_and_nonempty_lines) {
+    for (const auto field : {http_header_view{"Via", "1.1 relay"}, {"Content-Encoding", "gzip"}, {"Authentication-Info", "nextnonce=\"a,b\""}, {"Proxy-Authentication-Info", "qop=auth"}}) {
+        SCOPED_TRACE(field.name());
+        http_response response;
+        response.header(field.name(), "");
+        EXPECT_THROW(response.header(field.name(), field.value(), http_response_header_mode::append), std::invalid_argument);
+        EXPECT_NE(emit_buffered(response).find(std::string(field.name()) + ": \r\n"), std::string::npos);
+        response.header(field.name(), field.value());
+        EXPECT_THROW(response.header(field.name(), "", http_response_header_mode::append), std::invalid_argument);
+        EXPECT_NE(emit_buffered(response).find(field.value()), std::string::npos);
+        const std::array lines{field, http_header_view{field.name(), ""}};
+        EXPECT_TRUE(interim_rejects_untouched(lines, '@'));
+    }
+}
+
 TEST(Ruvia, optional_response_challenges_preserve_lists_and_check_generated_parameters) {
     http_response response;
     response.header("WWW-Authenticate", "");
@@ -1402,7 +1417,7 @@ TEST(Ruvia, http1_interim_response_writer_formatting_aliasing_and_transaction_sa
     EXPECT_TRUE(too_small != nullptr && too_small->required_head_bytes() == 25U && std::ranges::all_of(tiny, [](char c) {
         return c == '#';
     }));
-    for (const auto& f : std::array<http_header_view, 14>{{{"Bad Name", "v"}, {"X-Test", "a\r\nb"}, {"Content-Encoding", "gzip;level=9"}, {"Content-Encoding", ""}, {"Content-Type", "not a media type"}, {"Content-Type", ""}, {"Content-Length", "0"}, {"Transfer-Encoding", "chunked"}, {"Trailer", "X-Checksum"}, {"TE", "trailers"}, {"Connection", ","}, {"Connection", "close, date"}, {"Keep-Alive", "timeout=5"}, {"Upgrade", "example/1"}}}) {
+    for (const auto& f : std::array<http_header_view, 15>{{{"Bad Name", "v"}, {"X-Test", "a\r\nb"}, {"Content-Encoding", "gzip;level=9"}, {"Via", "1.1"}, {"Authentication-Info", "a =x"}, {"Content-Type", "not a media type"}, {"Content-Type", ""}, {"Content-Length", "0"}, {"Transfer-Encoding", "chunked"}, {"Trailer", "X-Checksum"}, {"TE", "trailers"}, {"Connection", ","}, {"Connection", "close, date"}, {"Keep-Alive", "timeout=5"}, {"Upgrade", "example/1"}}}) {
         EXPECT_TRUE(interim_rejects_untouched(std::span(&f, 1), '@')) << f.name();
     }
     for (const auto field : {http_header_view{"Server", "edge/"}, {"Forwarded", "for=unknown"}, {"Content-Range", "bytes */*"}, {"Proxy-Authenticate", "Basic realm = x"}}) {

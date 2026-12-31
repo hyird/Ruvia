@@ -30,6 +30,7 @@
 #include "ruvia/http_request_expectation.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_response_stream.h"
+#include "ruvia/http_uri.h"
 #include "ruvia/url_encoding.h"
 #include "uri/http_forwarded.h"
 #include "uri/http_uri_syntax.h"
@@ -217,6 +218,49 @@ template <typename forbidden_name_type>
     return false;
 }
 
+// Via comments can contain commas and nested comments, so splitting the
+// field as a quoted-string list would lose member boundaries (§7.6.3).
+[[nodiscard]] bool valid_generated_via(std::string_view value) noexcept {
+    if (value.empty()) {
+        return true;
+    }
+    for (;;) {
+        if (!consume_product(value) || value.empty() || !is_http_ows_char(value.front())) {
+            return false;
+        }
+        value = http_trim_ows(value);
+        const auto by = value.substr(0, value.find_first_of(" \t,"));
+        std::string_view host;
+        std::string_view port;
+        bool has_port;
+        if (!split_uri_host_port(by, host, port, has_port) ||
+            !(host.starts_with('[') ? is_valid_http_host(host) : is_valid_http_header_name(host)) ||
+            (has_port && port.find_first_not_of("0123456789") != std::string_view::npos)) {
+            return false;
+        }
+        value = http_trim_ows(value.substr(by.size()));
+        if (value.starts_with('(')) {
+            if (!consume_comment(value)) {
+                return false;
+            }
+            value = http_trim_ows(value);
+        }
+        if (value.empty()) {
+            return true;
+        }
+        if (!value.starts_with(',')) {
+            return false;
+        }
+        value = http_trim_ows(value.substr(1));
+    }
+}
+
+[[nodiscard]] bool valid_generated_auth_params(std::string_view value) noexcept {
+    return value.empty() || http_visit_list_members(value, http_field_list_role::sender, [](std::string_view member) noexcept {
+        return http_auth_param_name(member, http_field_list_role::sender).empty() ? http_field_list_parse_status::malformed : http_field_list_parse_status::ok;
+    }) == http_field_list_parse_status::ok;
+}
+
 [[nodiscard]] bool valid_generated_credentials(std::string_view value) noexcept {
     // RFC 9110 §11.4: exactly one scheme, with either token68 or a parameter list.
     const auto scheme = http_token_prefix_size(value);
@@ -231,9 +275,7 @@ template <typename forbidden_name_type>
         return false;
     }
     value.remove_prefix(start);
-    return is_valid_http_token68(value) || http_visit_list_members(value, http_field_list_role::sender, [](std::string_view member) noexcept {
-        return http_auth_param_name(member, http_field_list_role::sender).empty() ? http_field_list_parse_status::malformed : http_field_list_parse_status::ok;
-    }) == http_field_list_parse_status::ok;
+    return is_valid_http_token68(value) || valid_generated_auth_params(value);
 }
 
 // User-Agent and Server share product *( RWS ( product / comment ) )
@@ -494,6 +536,11 @@ bool request_field_state::valid_value(http_field_kind kind, std::string_view val
             return application_role_ == http_field_list_role::recipient || valid_generated_credentials(value);
         case http_field_kind::max_forwards:
             return application_role_ == http_field_list_role::recipient || parse_http_max_forwards_value(value).has_value();
+        case http_field_kind::via:
+            return application_role_ == http_field_list_role::recipient || valid_generated_via(value);
+        case http_field_kind::authentication_info:
+        case http_field_kind::proxy_authentication_info:
+            return application_role_ == http_field_list_role::recipient;
         case http_field_kind::cache_control:
             return application_role_ == http_field_list_role::recipient || valid_generated_cache_control(value, cache_message::request);
         case http_field_kind::user_agent:
@@ -567,7 +614,7 @@ request_field_status request_field_state::validate_known(http_field_kind kind, s
     // Empty #lists and the "*" alternative to #entity-tag must stand
     // alone across field lines (RFC 9110 §§5.2, 5.6.1.1, 13.1.1–2).
     const bool etag_list = kind == http_field_kind::if_match || kind == http_field_kind::if_none_match;
-    const bool application_list = etag_list || negotiation_field(kind) || kind == http_field_kind::content_language || kind == http_field_kind::cache_control;
+    const bool application_list = etag_list || negotiation_field(kind) || kind == http_field_kind::content_language || kind == http_field_kind::content_encoding || kind == http_field_kind::via || kind == http_field_kind::cache_control;
     if ((role_ == http_field_list_role::sender && (kind == http_field_kind::te || kind == http_field_kind::trailer)) || (application_role_ == http_field_list_role::sender && application_list)) {
         const auto bit = http_field_kind_known_bit(kind);
         const bool exclusive = value.empty() || (etag_list && value == "*");
@@ -696,6 +743,7 @@ bool is_forbidden_trailer_name_in_either_direction(std::string_view name, const 
         case http_field_kind::accept_language:
         case http_field_kind::user_agent:
         case http_field_kind::forwarded:
+        case http_field_kind::via:
         case http_field_kind::referer:
         case http_field_kind::content_location:
         case http_field_kind::content_range:
@@ -703,6 +751,8 @@ bool is_forbidden_trailer_name_in_either_direction(std::string_view name, const 
         case http_field_kind::capsule_protocol:
             return true;
         case http_field_kind::other:
+        case http_field_kind::authentication_info:
+        case http_field_kind::proxy_authentication_info:
         case http_field_kind::access_control_request_headers:
         case http_field_kind::access_control_request_method:
         case http_field_kind::origin:
@@ -721,9 +771,10 @@ bool is_forbidden_trailer_name_in_either_direction(std::string_view name, const 
 
 }  // namespace
 
-// Accept-Ranges is permitted in response trailers, not request trailers.
+// Accept-Ranges and authentication information are response-only trailers.
 bool forbidden_request_trailer(std::string_view name, const http_field_classification& field) noexcept {
-    return is_forbidden_trailer_name_in_either_direction(name, field) || field.kind_ == http_field_kind::access_control_request_headers || field.kind_ == http_field_kind::access_control_request_method || field.kind_ == http_field_kind::origin || field.response_bit_ == response_header_accept_ranges;
+    return is_forbidden_trailer_name_in_either_direction(name, field) || field.kind_ == http_field_kind::access_control_request_headers || field.kind_ == http_field_kind::access_control_request_method ||
+        field.kind_ == http_field_kind::origin || field.kind_ == http_field_kind::authentication_info || field.kind_ == http_field_kind::proxy_authentication_info || field.response_bit_ == response_header_accept_ranges;
 }
 
 bool forbidden_response_trailer(std::string_view name, const http_field_classification& field) noexcept {
@@ -783,11 +834,6 @@ namespace {
 
 [[nodiscard]] bool is_valid_http_response_trailer_field_value(std::string_view value, http_field_list_role role) noexcept {
     return is_valid_http_trailer_field_value(value, role, is_forbidden_http_response_trailer_field_name);
-}
-
-[[nodiscard]] bool response_trailer_field_valid(std::string_view name, std::string_view value, response_metadata_state& metadata) noexcept {
-    const auto& field = classify_http_field_name(name);
-    return field.valid_name(name) && !forbidden_response_trailer(name, field) && is_valid_http_header_value(value) && metadata.accept(field.response_bit_, value);
 }
 
 }  // namespace
@@ -872,6 +918,12 @@ bool valid_response_field_value(const http_field_classification& field, std::str
     switch (field.kind_) {
         case http_field_kind::forwarded:
             return false;  // RFC 7239 §4: requests only, including at proxies.
+        case http_field_kind::via:
+            return role == http_field_list_role::recipient || valid_generated_via(value);
+        case http_field_kind::authentication_info:
+        case http_field_kind::proxy_authentication_info:
+            // RFC 9110 §§11.6.3, 11.7.3: only auth-param, no scheme or token68.
+            return role == http_field_list_role::recipient || valid_generated_auth_params(value);
         case http_field_kind::content_type:
             return is_valid_http_content_type_field_value(value);
         case http_field_kind::content_encoding:
@@ -898,14 +950,26 @@ bool is_valid_http_response_field(std::string_view name, std::string_view value)
     return field.valid_name(name) && is_valid_http_header_value(value) && detail::valid_response_field_value(field, value) && detail::response_metadata_state{}.accept(field.response_bit_, value);
 }
 
-http_response_trailer_section validate_http_response_trailers(std::span<const http_header_view> trailers) {
+http_response_trailer_section validate_http_response_trailers(std::span<const http_header_view> trailers, http_field_list_role role) {
+    if (role != http_field_list_role::sender && role != http_field_list_role::recipient) {
+        throw std::invalid_argument("invalid HTTP response trailer role");
+    }
     auto section_size = http_trailer_section_budget();
     const auto empty_section_bytes = section_size.bytes();
     detail::response_metadata_state metadata;
+    detail::generated_response_lists lists;
     for (const auto& trailer : trailers) {
-        if (!detail::response_trailer_field_valid(trailer.name(), trailer.value(), metadata) || !section_size.add_field(trailer.name(), trailer.value())) {
+        const auto name = trailer.name();
+        const auto value = trailer.value();
+        const auto& field = detail::classify_http_field_name(name);
+        if (!field.valid_name(name) || detail::forbidden_response_trailer(name, field) || !is_valid_http_header_value(value) ||
+            !detail::valid_response_field_value(field, value, role) || !metadata.accept(field.response_bit_, value, role) ||
+            (role == http_field_list_role::sender && !lists.accept(field.kind_, value)) || !section_size.add_field(name, value)) {
             throw std::invalid_argument("invalid HTTP response trailer section");
         }
+    }
+    if (!metadata.valid_range_units()) {
+        throw std::invalid_argument("empty HTTP Accept-Ranges trailer");
     }
     static_assert(max_http_header_bytes <= UINT32_MAX);
     return http_response_trailer_section(trailers, static_cast<std::uint32_t>(section_size.bytes() - empty_section_bytes), metadata.has_etag());
@@ -947,12 +1011,8 @@ const http_field_classification* http_unframed_response_sender_validator::valida
         }
         content_location_seen_ = true;
     }
-    if (kind == http_field_kind::content_language) {
-        if (content_language_seen_ && (content_language_empty_ || value.empty())) {
-            return nullptr;
-        }
-        content_language_seen_ = true;
-        content_language_empty_ = value.empty();
+    if (!lists_.accept(kind, value)) {
+        return nullptr;
     }
     if (kind == http_field_kind::date) {
         date_ = value;

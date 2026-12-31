@@ -23,6 +23,7 @@ enum class binary_response_result : std::uint8_t {
     informational,
     final_head,
     submit_empty_fin,
+    cancel_request,
 };
 
 enum class binary_read_end : std::uint8_t {
@@ -89,7 +90,7 @@ public:
     }
     [[nodiscard]] binary_connect_protocol connect_response_protocol(http_status_code status, const http_header_range_view& headers, bool wire_content_length = false) const noexcept;
     [[nodiscard]] bool supports_datagrams() const noexcept {
-        return protocol_ == binary_connect_protocol::datagrams;
+        return protocol_ == binary_connect_protocol::datagrams || protocol_ == binary_connect_protocol::masque;
     }
     [[nodiscard]] bool can_send_datagram() const noexcept {
         return supports_datagrams() && (send_ == send_phase::connect_pending || send_ == send_phase::tunnel);

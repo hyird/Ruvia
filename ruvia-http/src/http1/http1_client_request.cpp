@@ -362,8 +362,27 @@ struct measured_request_head final {
         return tl::unexpected(http1_client_request_prepare_error::header_too_large);
     }
     measured.connect_udp_ = !connect_udp_headers.empty();
-    if (measured.connect_udp_ && !validate_http_connect_udp_request_to_send(http_protocol_version::http11, {.method_ = "GET", .protocol_ = "connect-udp", .authority_ = origin.host(), .target_ = target, .headers_ = connect_udp_headers}, policy.request_target_policy_)) {
-        return tl::unexpected(http1_client_request_prepare_error::invalid_header);
+    if (measured.connect_udp_) {
+        if (!validate_http_connect_udp_request_to_send(http_protocol_version::http11, {.method_ = "GET", .protocol_ = "connect-udp", .authority_ = origin.host(), .target_ = target, .headers_ = connect_udp_headers}, policy.request_target_policy_)) {
+            return tl::unexpected(http1_client_request_prepare_error::invalid_header);
+        }
+    } else if (measured.header_facts_.offers_masque_) {
+        // Explicit offers have the same HTTP/1 constraints as a typed
+        // handshake (RFC 9298 §3.2, RFC 9484 §4.2, RFC 9297 §3.2).
+        if (known_method != http_known_method::get) {
+            return tl::unexpected(http1_client_request_prepare_error::invalid_upgrade);
+        }
+        if (measured.explicit_content_) {
+            return tl::unexpected(http1_client_request_prepare_error::content_forbidden_for_method);
+        }
+        if (measured.effective_close_policy_ == http1_close_policy::close_after_response) {
+            return tl::unexpected(http1_client_request_prepare_error::invalid_close_policy);
+        }
+        if (std::ranges::any_of(headers, [](const http_header_view& field) {
+            return detail::incompatible_masque_field(detail::classify_http_field_name(field.name()).kind_);
+        })) {
+            return tl::unexpected(http1_client_request_prepare_error::invalid_header);
+        }
     }
     measured.head_bytes_ = head_budget.bytes();
     return measured;
@@ -610,7 +629,10 @@ bool analyze_http1_client_request_field(http_header_view header, const http_fiel
             return false;
         }
     } else if (kind == detail::http_field_kind::upgrade) {
-        if (facts.upgrade_protocols_.parse_field(value, facts.fields_.application_role()) != http_field_list_parse_status::ok) {
+        if (facts.upgrade_protocols_.parse_field(value, facts.fields_.application_role(), [&facts](const http_upgrade_protocol& protocol) noexcept {
+            facts.offers_masque_ = facts.offers_masque_ || is_http1_masque_upgrade(protocol);
+            return true;
+        }) != http_field_list_parse_status::ok) {
             error = http1_client_request_prepare_error::invalid_upgrade;
             return false;
         }

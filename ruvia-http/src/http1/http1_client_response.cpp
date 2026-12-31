@@ -21,9 +21,9 @@
 #include "ruvia/http1_client_request.h"
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http_client_response_head.h"
-#include "ruvia/http_connect_udp.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_request.h"
 
 namespace ruvia::detail {
@@ -401,7 +401,8 @@ std::optional<http1_client_response_parse_error> http1_client_parsed_response_he
     // still delimit exactly; HEAD and 304 Content-Length remains a retained
     // field describing the selected representation.
     const bool framing_fields_apply = content_semantics_ == http_response_content_semantics::with_content;
-    const bool connect_udp_switch = content_semantics_ == http_response_content_semantics::protocol_switch && http1_client_exchange_state_access::connect_udp(exchange_state);
+    const bool typed_udp_switch = content_semantics_ == http_response_content_semantics::protocol_switch && http1_client_exchange_state_access::connect_udp(exchange_state);
+    std::string_view selected_masque;
     bool parse_length_metadata = content_semantics_ == http_response_content_semantics::without_content && status_code_ != http_status::no_content && (http1_client_exchange_state_access::method(exchange_state) == http_known_method::head || status_code_ == http_status::not_modified);
 
     std::size_t cursor_value = 0;
@@ -434,7 +435,7 @@ std::optional<http1_client_response_parse_error> http1_client_parsed_response_he
         headers_.append({http1_field_slice::from(field_section, name), http1_field_slice::from(value_source, value), folded});
         total_field_bytes_ += name.size() + value.size();
 
-        if (connect_udp_switch) {
+        if (typed_udp_switch) {
             // The UDP handshake validator below owns the entire field set,
             // including Connection, Upgrade and Capsule Protocol restrictions.
             continue;
@@ -471,9 +472,12 @@ std::optional<http1_client_response_parse_error> http1_client_parsed_response_he
                 }
                 break;
             case http_field_kind::upgrade:
-                if (upgrade_protocols_.parse_field(value, http_field_list_role::recipient, [this, &exchange_state](const http_upgrade_protocol& selected) noexcept {
-                    if (content_semantics_ == http_response_content_semantics::protocol_switch && all_upgrade_protocols_offered_ && !request_offers_protocol(exchange_state, selected)) {
-                        all_upgrade_protocols_offered_ = false;
+                if (upgrade_protocols_.parse_field(value, http_field_list_role::recipient, [this, &exchange_state, &selected_masque](const http_upgrade_protocol& selected) noexcept {
+                    if (content_semantics_ == http_response_content_semantics::protocol_switch) {
+                        if (is_http1_masque_upgrade(selected)) {
+                            selected_masque = selected.name_;
+                        }
+                        all_upgrade_protocols_offered_ = all_upgrade_protocols_offered_ && request_offers_protocol(exchange_state, selected);
                     }
                     return true;
                 }) != http_field_list_parse_status::ok) {
@@ -485,7 +489,11 @@ std::optional<http1_client_response_parse_error> http1_client_parsed_response_he
         }
     }
 
-    if (connect_udp_switch && !validate_http_connect_udp_response(protocol_version_, status_code_, fields(field_section))) {
+    // A typed request cannot switch to a different MASQUE protocol.
+    if (typed_udp_switch) {
+        selected_masque = "connect-udp";
+    }
+    if (!selected_masque.empty() && (protocol_version_ != http_protocol_version::http11 || !valid_http1_masque_switch_fields(fields(field_section), selected_masque, http_field_list_role::recipient))) {
         return http1_client_response_parse_error::invalid_protocol_switch;
     }
     return std::nullopt;
@@ -549,9 +557,15 @@ namespace {
     // whose framing the request head already committed. The server may keep
     // reading it (RFC 9110 section 10.1.1), so the next request on this
     // connection would be consumed as that content.
-    // Rejected CONNECT and CONNECT-UDP attempts cannot return to the pool
-    // (RFC 9931 §8 and RFC 9298 §3.3 respectively).
+    // Rejected CONNECT and MASQUE attempts cannot return to the pool
+    // (RFC 9931 §8, RFC 9298 §3.3, RFC 9484 §4.3).
     if (http1_client_exchange_state_access::method(exchange_state) == http_known_method::connect || http1_client_exchange_state_access::connect_udp(exchange_state) || http1_client_exchange_state_access::close_policy(exchange_state) == http1_close_policy::close_after_response || request_content_phase == http1_client_request_content_phase::awaiting_continue) {
+        return http1_close_policy::close_after_response;
+    }
+    const auto offers = http1_client_exchange_state_access::offered_upgrade_protocols(exchange_state);
+    if (!offers.empty() && http_upgrade_protocols{}.parse_field(offers, http_field_list_role::recipient, [](const http_upgrade_protocol& protocol) noexcept {
+        return !is_http1_masque_upgrade(protocol);
+    }) == http_field_list_parse_status::rejected) {
         return http1_close_policy::close_after_response;
     }
     return peer_policy;

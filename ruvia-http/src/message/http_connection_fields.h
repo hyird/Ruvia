@@ -8,6 +8,11 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_field_syntax.h"
 
+namespace ruvia {
+class http_header_range_view;
+class http_request;
+}  // namespace ruvia
+
 namespace ruvia::detail {
 
 // Spellings of every generated Connection field line. A sender of Upgrade
@@ -140,6 +145,19 @@ enum class http_response_control_field_status : std::uint8_t {
 [[nodiscard]] inline bool http_response_upgrade_pair_valid(const http_connection_options& connection_options, const http_upgrade_protocols& upgrade_protocols) noexcept {
     return !upgrade_protocols.has_field() || connection_options.upgrade();
 }
+
+// Both unversioned MASQUE tokens select the Capsule Protocol, including
+// when offered alongside unrelated protocols (RFC 9298 §3, RFC 9484 §4).
+[[nodiscard]] inline bool is_http1_masque_upgrade(const http_upgrade_protocol& protocol) noexcept {
+    return protocol.version_.empty() && (http_ascii_equals_ignore_case(protocol.name_, "connect-udp") || http_ascii_equals_ignore_case(protocol.name_, "connect-ip"));
+}
+
+[[nodiscard]] constexpr bool incompatible_masque_field(http_field_kind kind) noexcept {
+    return kind == http_field_kind::content_length || kind == http_field_kind::transfer_encoding || kind == http_field_kind::content_type || kind == http_field_kind::content_encoding || kind == http_field_kind::trailer;
+}
+
+[[nodiscard]] bool valid_http1_masque_request(const http_request& request, std::string_view protocol) noexcept;
+[[nodiscard]] bool valid_http1_masque_switch_fields(const http_header_range_view& headers, std::string_view protocol, http_field_list_role role) noexcept;
 
 enum class http_upgrade_match_mode : std::uint8_t {
     // At least one offered member matches target; other members are allowed.

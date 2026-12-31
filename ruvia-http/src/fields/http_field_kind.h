@@ -55,6 +55,9 @@ enum class http_field_kind : std::uint8_t { other,
     sec_websocket_extensions,
     te,
     trailer,
+    via,
+    authentication_info,
+    proxy_authentication_info,
     proxy_authorization };
 
 inline constexpr std::size_t http_field_kind_count = static_cast<std::uint8_t>(http_field_kind::proxy_authorization) + 1;
@@ -116,6 +119,9 @@ inline constexpr std::size_t http_field_kind_count = static_cast<std::uint8_t>(h
         case http_field_kind::sec_websocket_extensions:
         case http_field_kind::te:
         case http_field_kind::trailer:
+        case http_field_kind::via:
+        case http_field_kind::authentication_info:
+        case http_field_kind::proxy_authentication_info:
             return 0;
     }
     return 0;

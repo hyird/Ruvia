@@ -68,8 +68,8 @@ enum class http_connect_udp_error : std::uint8_t {
 [[nodiscard]] tl::expected<void, http_connect_udp_error> validate_http_connect_udp_request(const http_request& request, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept;
 // Takes application response metadata, validates it (2xx other than 204/205/206;
 // an application Capsule-Protocol field must be a single ?1), and supplies the
-// Capsule-Protocol and version-specific status/Upgrade fields. HTTP/1 status 101
-// can only be produced by this dedicated driver boundary.
+// Capsule-Protocol and version-specific status/Upgrade fields. A generic HTTP/1
+// Upgrade selecting connect-udp must satisfy the same wire requirements.
 [[nodiscard]] tl::expected<http_response, http_connect_udp_error> prepare_http_connect_udp_response(http_response response, http_protocol_version version);
 // The HTTP/1 head plan of a response prepare_http_connect_udp_response()
 // produced; returns http_response_head_error::invalid_message for any other response.

@@ -220,6 +220,11 @@ ruvia::task<void> serve(ruvia::request_stream& stream) {
         co_return;
     }
     if (stream.tunnel_requested()) {
+        if (path == "/.well-known/masque/udp/denied.test/53/") {
+            const std::array headers{ruvia::http_header_view{"x-denied", "yes"}};
+            stream.response().set(ruvia::response::text("refused", {.status_ = ruvia::http_status::forbidden, .headers_ = headers}));
+            co_return;
+        }
         if (req.target() == "reset-deny.test:443") {
             auto writer = co_await stream.response().stream({.status_ = ruvia::http_status::forbidden}).commit();
             if (!writer) {
@@ -524,6 +529,20 @@ ruvia::task<void> exercise_target(ruvia::http_executor client, ruvia::http_proto
             }
             return orig_ok && alt_ok;
         })) << label;
+    }
+    {
+        auto denied = unwrap_client(co_await client.connect_udp("/.well-known/masque/udp/denied.test/53/").open());
+        auto* response = denied.response();
+        EXPECT_NE(response, nullptr) << label;
+        if (response) {
+            EXPECT_EQ(response->status(), ruvia::http_status::forbidden) << label;
+            EXPECT_EQ(response->header("x-denied"), "yes") << label;
+            if (ver == ruvia::http_protocol_version::http11) {
+                EXPECT_EQ(co_await read_response_text(*response), "refused") << label;
+            } else {
+                EXPECT_FALSE(co_await response->bytes()) << label;
+            }
+        }
     }
     if (auto op = unwrap_client(co_await client.connect_udp("/.well-known/masque/udp/echo.test/53/").open()); auto* t = op.tunnel()) {
         auto ch = t->stream().udp();

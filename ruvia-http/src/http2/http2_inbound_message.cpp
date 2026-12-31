@@ -218,6 +218,13 @@ void http2_engine::finish_header_block() {
             ++received_stream_progress_;
             return;
         }
+        if (result == binary_response_result::cancel_request) {
+            ++received_stream_progress_;
+            abuse_budgets_.refund_non_progress_frames();
+            submit_owner_reset(&stream, stream.id(), http2_error_code::cancel);
+            (void)close_stream(&stream, http_stream_close_source::local, http2_error_code::cancel);
+            return;
+        }
         if (result == binary_response_result::submit_empty_fin) {
             submit_rejected_connect_fin(stream);
         }

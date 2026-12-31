@@ -330,6 +330,34 @@ TEST(Ruvia, http3_capsule_tunnels_reject_content_fields_and_incompatible_success
     EXPECT_FALSE(client.header(8));
 }
 
+TEST(Ruvia, http3_masque_failure_cancels_open_directions_but_not_other_capsule_requests) {
+    http3_peers peers({.enable_connect_protocol_ = true});
+    ASSERT_TRUE(peers.exchange_settings());
+    http3_event_log client;
+    ASSERT_TRUE(peers.deliver_request_head(0, {.method_ = "CONNECT", .protocol_ = "connect-ip", .authority_ = "proxy.test", .target_ = "/ip"}));
+    const auto wire = wire_headers({{":status", "103"}}) + wire_headers({{":status", "302"}}) + wire_data("late");
+    ASSERT_EQ(receive_http3_wire_response(peers, 0, wire, false, client).status_, ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(client.headers_.size(), 2U);
+    EXPECT_EQ(client.headers_.back().status_, ruvia::http_received_status{302});
+    EXPECT_TRUE(has_local_reset_pair(client, 0, ruvia::http3_error_code::request_cancelled));
+    EXPECT_TRUE(client.data(0).empty());
+    EXPECT_FALSE(client.ended(0));
+
+    client.clear();
+    ASSERT_TRUE(peers.deliver_request_head(4, {.method_ = "CONNECT", .protocol_ = "connect-udp", .authority_ = "proxy.test", .target_ = "/udp"}));
+    ASSERT_EQ(receive_http3_wire_response(peers, 4, wire_headers({{":status", "403"}}), true, client).status_, ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(client.transport_actions_.size(), 1U);
+    EXPECT_TRUE(has_local_cancel(client, 4, ruvia::http3_transport_action::reset_stream));
+
+    client.clear();
+    constexpr std::array fields{ruvia::http_header_view{"capsule-protocol", "?1"}};
+    ASSERT_TRUE(peers.deliver_request_head(8, {.method_ = "CONNECT", .protocol_ = "example", .authority_ = "proxy.test", .target_ = "/other", .headers_ = fields}));
+    ASSERT_EQ(receive_http3_wire_response(peers, 8, wire, true, client).status_, ruvia::http3_transport_status::accepted);
+    EXPECT_TRUE(client.transport_actions_.empty());
+    EXPECT_EQ(client.data(8), "late");
+    EXPECT_TRUE(client.ended(8));
+}
+
 TEST(Ruvia, http3_capsule_response_rejects_filtered_content_length_only_on_the_tunnel_stream) {
     http3_peers peers({.enable_connect_protocol_ = true});
     ASSERT_TRUE(peers.exchange_settings());

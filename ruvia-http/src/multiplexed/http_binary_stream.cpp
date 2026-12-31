@@ -62,7 +62,10 @@ binary_connect_protocol classify_binary_connect(std::string_view protocol, std::
         return binary_connect_protocol::invalid;
     }
     const bool incompatible = has_capsule_content_fields(headers);
-    if (masque || indicates_capsules(headers)) {
+    if (masque) {
+        return incompatible ? binary_connect_protocol::invalid : binary_connect_protocol::masque;
+    }
+    if (indicates_capsules(headers)) {
         return incompatible ? binary_connect_protocol::invalid : binary_connect_protocol::datagrams;
     }
     return incompatible ? binary_connect_protocol::extension_with_content_fields : binary_connect_protocol::extension;
@@ -172,6 +175,11 @@ binary_response_result binary_stream_state::receive_final_response(const http_re
         accept_connect(protocol);
     } else {
         receive_ = receive_phase::content;
+        // RFC 9298 §3.5 and RFC 9484 §4.5 require aborting a failed
+        // proxy request, not draining its response as for ordinary CONNECT.
+        if (protocol_ == binary_connect_protocol::masque) {
+            return binary_response_result::cancel_request;
+        }
         remote_content_ = content;
         if (send_ == send_phase::connect_pending) {
             send_ = send_phase::ended;

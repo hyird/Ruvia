@@ -256,7 +256,7 @@ task<void> finish_forwarded_response(detail::response_stream_channel& writer, co
         }
         trailers.push_back({field.name(), field.value()});
     }
-    return writer.finish(trailers.view(), state.downstream_step(steps));
+    return writer.finish(trailers.view(), state.downstream_step(steps), detail::response_stream_channel::finish_from::forwarded_body);
 }
 
 // Each frame binds one scope. The destination frame also pins response storage

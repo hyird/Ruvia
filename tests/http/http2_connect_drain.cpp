@@ -195,6 +195,26 @@ TEST(Ruvia, http2_websocket_negotiation_owns_offer_fields) {
     ASSERT_EQ(client.submit_request_head({.method_ = "CONNECT", .protocol_ = "websocket", .authority_ = "example.test", .target_ = "/ws", .headers_ = fields}).value(), 1U);
 }
 
+TEST(Ruvia, http2_masque_failure_cancels_only_the_proxy_request) {
+    http2_pair peers;
+    const auto id = peers.send_request({.method_ = "CONNECT", .protocol_ = "connect-udp", .authority_ = "proxy.test", .target_ = "/udp"});
+    drain_events(peers.server_);
+    const auto other = peers.send_request();
+    drain_events(peers.server_);
+
+    const auto wire = make_frame(ruvia::http2_frame_type::headers, flag_end_headers, id, status_block("103")) +
+        make_frame(ruvia::http2_frame_type::headers, flag_end_headers, id, status_block("403")) +
+        make_frame(ruvia::http2_frame_type::data, 0, id, "late") +
+        make_frame(ruvia::http2_frame_type::headers, flag_end_headers | flag_end_stream, other, status_block("200"));
+    const auto fed = feed_and_log(peers.client_, wire);
+    ASSERT_EQ(fed.status_, ruvia::http2_feed_status::accepted);
+    ASSERT_EQ(fed.log_.sequence_, "IHCHE");
+    EXPECT_EQ(fed.log_.closes_.front().stream_id(), id);
+    EXPECT_EQ(fed.log_.closes_.front().error(), ruvia::http2_error_code::cancel);
+    EXPECT_EQ(fed.log_.responses_.back().stream_id_, other);
+    EXPECT_EQ(ruvia::test::drain_output(peers.client_), rst_stream_frame(id, ruvia::http2_error_code::cancel));
+}
+
 TEST(Ruvia, http2_tunnel_headers_retry_after_peer_limit_change) {
     for (const bool websocket : {false, true}) {
         http2_pair peers;
@@ -750,6 +770,19 @@ TEST(Ruvia, http2_request_authority_respects_scheme_and_path_in_both_directions)
     ASSERT_TRUE(fallback);
     EXPECT_EQ(fallback->authority(), "example.test");
     EXPECT_EQ(fallback->path(), "?q=1");
+}
+
+TEST(Ruvia, http2_generated_optional_authority_cannot_be_conveyed_by_host_alone) {
+    http2_pair peers;
+    constexpr std::array fields{ruvia::http_header_view{"host", "example.test"}};
+    const auto missing = peers.client_.submit_request_head({.scheme_ = "custom", .target_ = "/item", .headers_ = fields});
+    ASSERT_FALSE(missing);
+    EXPECT_EQ(missing.error(), ruvia::http_submit_status::invalid_message);
+
+    (void)peers.send_request({.scheme_ = "custom", .authority_ = "example.test", .target_ = "/item", .headers_ = fields});
+    const auto head = take_request_head(peers.server_);
+    ASSERT_TRUE(head);
+    EXPECT_EQ(request_header(*head, "host"), "example.test");
 }
 
 TEST(Ruvia, http2_generated_request_without_authority_budgets_and_sends_empty_host) {

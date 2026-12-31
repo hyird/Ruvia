@@ -6,8 +6,10 @@
 
 #include "request_stream_fixture.h"
 #include "ruvia/event_loop_ref.h"
+#include "ruvia/http_content_length.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_request.h"
 #include "ruvia/http_server_sent_events.h"
 #include "ruvia/model_json.h"
 #include "ruvia/request_stream.h"
@@ -914,9 +916,57 @@ TEST(Ruvia, request_stream_tunnel_and_response_pipe_operation_options_bound_each
 TEST(Ruvia, duplex_proxy_forwards_early_responses_and_joins_interrupted_uploads) {
     run_io_loop<&run_duplex_proxy>();
 }
+TEST(Ruvia, proxy_max_forwards_is_controlled_by_the_received_request) {
+    ruvia::test::run_on_loop([](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref&) -> ruvia::task<void> {
+        unsigned forwarded = 0;
+        co_await with_h1_server(io, loop, {.request_stream_ = [&forwarded](ruvia::request_stream& req) -> ruvia::task<void> {
+            ++forwarded;
+            const auto& received = req.request();
+            EXPECT_NE(received.unique_header("Max-Forwards").status_, ruvia::unique_lookup_status::repeated);
+            req.response().set(ruvia::response::text(std::string(received.method()) + ":" + std::string(received.header("Max-Forwards").value_or("absent"))));
+            co_return;
+        }},
+            {}, [&io, &loop, &forwarded](ruvia::http_client& upstream, const asio::ip::tcp::endpoint&, ruvia::http_server&) {
+            return with_h1_server(io, loop, {.request_stream_ = [&upstream](ruvia::request_stream& req) -> ruvia::task<void> {
+                auto outgoing = upstream.executor().request(req.request().path() == "/rewrite" ? "GET" : req.request().method(), "/");
+                outgoing.set_header("mAx-fOrWaRdS", "17");
+                check_client(co_await std::move(outgoing).proxy_to(req, {.content_length_ = ruvia::http_content_length(0)}));
+            }},
+                {}, [&io, &forwarded](ruvia::http_client& client, const asio::ip::tcp::endpoint& endpoint, ruvia::http_server&) -> ruvia::task<void> {
+                const auto send = client.executor().with_options({.timeout_ = 5s});
+                auto options = unwrap_client(co_await send.options("/").set_header("Max-Forwards", "000").send());
+                EXPECT_EQ(options.status(), ruvia::http_status::no_content);
+                auto trace = unwrap_client(co_await send.request("TRACE", "/").set_header("Max-Forwards", "0").send());
+                EXPECT_EQ(trace.status(), ruvia::http_status::forbidden);
+                EXPECT_EQ(co_await read_response_text(trace), "");
+                for (const auto fields : {"+1", "1, 2", "1\r\nmax-forwards: 2"}) {
+                    const auto wire = std::string("OPTIONS / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nMax-Forwards: ") + fields + "\r\n\r\n";
+                    const auto reply = co_await raw_tcp_exchange(io, endpoint, wire);
+                    EXPECT_TRUE(reply.starts_with("HTTP/1.1 400 ")) << reply;
+                }
+                EXPECT_EQ(forwarded, 0U);
+
+                auto last = unwrap_client(co_await send.options("/").set_header("Max-Forwards", "1").send());
+                EXPECT_EQ(co_await read_response_text(last), "OPTIONS:0");
+                auto next = unwrap_client(co_await send.request("TRACE", "/").set_header("Max-Forwards", "0005").send());
+                EXPECT_EQ(co_await read_response_text(next), "TRACE:4");
+                auto huge = unwrap_client(co_await send.options("/").set_header("Max-Forwards", "18446744073709551616").send());
+                EXPECT_EQ(co_await read_response_text(huge), "OPTIONS:18446744073709551615");
+                auto absent = unwrap_client(co_await send.options("/").send());
+                EXPECT_EQ(co_await read_response_text(absent), "OPTIONS:absent");
+                auto rewritten = unwrap_client(co_await send.options("/rewrite").set_header("Max-Forwards", "3").send());
+                EXPECT_EQ(co_await read_response_text(rewritten), "GET:2");
+                auto other = unwrap_client(co_await send.get("/").set_header("Max-Forwards", "0").send());
+                EXPECT_EQ(co_await read_response_text(other), "GET:17");
+                EXPECT_EQ(forwarded, 6U);
+            });
+        });
+    });
+}
+
 TEST(Ruvia, response_pipe_strips_request_only_fields_and_preserves_received_products) {
     ruvia::test::run_on_loop([](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
-        constexpr std::string_view wire = "HTTP/1.1 200 OK\r\nFoRwArDeD: for=192.0.2.1\r\nVia: 2.0 origin-edge\r\nCache-Control: max-age=\"60\"\r\nServer: legacy/\r\nTransfer-Encoding: chunked\r\nTrailer: Forwarded, X-Checksum\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\nForwarded: for=unknown\r\nX-Checksum: verified\r\n\r\n";
+        constexpr std::string_view wire = "HTTP/1.1 200 OK\r\nFoRwArDeD: for=192.0.2.1\r\nVia: 2.0 origin-edge\r\nCache-Control: max-age=\"60\"\r\nServer: legacy/\r\nAuthentication-Info: nextnonce = \"one,two\"\r\nProxy-Authentication-Info: qop=auth\r\nTransfer-Encoding: chunked\r\nTrailer: Forwarded, X-Checksum, Authentication-Info\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\nForwarded: for=unknown\r\nX-Checksum: verified\r\nAuthentication-Info: , qop = auth,,\r\n\r\n";
         constexpr std::string_view challenge = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: , Basic realm = \"one,two\",,\r\nAllow: , GET,, HEAD,\r\nContent-Encoding: , example,,\r\nVary: , Origin,,\r\nContent-Length: 3\r\nConnection: close\r\n\r\nraw";
         ruvia::http_client_test::scripted_head_peer peer(io, worker, {wire, challenge});
         const auto url = peer.url();
@@ -934,10 +984,13 @@ TEST(Ruvia, response_pipe_strips_request_only_fields_and_preserves_received_prod
                 EXPECT_EQ(via_chain(response), (std::vector<std::string_view>{"2.0 origin-edge", "1.1 ruvia"}));
                 EXPECT_EQ(response.header("Cache-Control"), R"(max-age="60")");
                 EXPECT_EQ(response.header("Server"), "legacy/");
-                EXPECT_EQ(response.header("Trailer"), "X-Checksum");
+                EXPECT_EQ(response.header("Authentication-Info"), R"(nextnonce = "one,two")");
+                EXPECT_FALSE(response.header("Proxy-Authentication-Info"));
+                EXPECT_EQ(response.header("Trailer"), "X-Checksum, Authentication-Info");
                 EXPECT_EQ(co_await read_response_text(response), "ok");
                 EXPECT_FALSE(response.trailer("Forwarded"));
                 EXPECT_EQ(response.trailer("X-Checksum"), "verified");
+                EXPECT_EQ(response.trailer("Authentication-Info"), ", qop = auth,,");
 
                 auto auth = unwrap_client(co_await client.executor().get("/").set_header("Accept-Encoding", "example").configure({.decode_content_ = false}).send());
                 EXPECT_EQ(auth.status(), ruvia::http_status::unauthorized);

@@ -211,8 +211,16 @@ bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http
         if ((connect && kind == http_field_kind::trailer) || (!allow_host && kind == http_field_kind::host) || fields.validate(kind, value) != request_field_status::ok) {
             return false;
         }
-        if (kind == http_field_kind::host && !valid_binary_host(version_, scheme, authority_, value)) {
-            return false;
+        if (kind == http_field_kind::host) {
+            // RFC 9113 §8.3.1: even for schemes with optional authority,
+            // a direct request cannot convey it solely in Host. OPTIONS *
+            // has a method-specific target with no authority component.
+            if (version_ == http_protocol_version::http2 && source == http_request_field_source::generated && !authority_ && !value.empty() && request_.target_ != "*") {
+                return false;
+            }
+            if (!valid_binary_host(version_, scheme, authority_, value)) {
+                return false;
+            }
         }
         if (websocket && (kind == http_field_kind::sec_websocket_key || (kind == http_field_kind::other && http_ascii_equals_ignore_case(name, "sec-websocket-accept")) || !websocket->observe_header(kind, value))) {
             return false;

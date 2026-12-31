@@ -34,6 +34,35 @@ namespace ruvia::detail {
 [[nodiscard]] bool forbidden_request_trailer(std::string_view name, const http_field_classification& field) noexcept;
 [[nodiscard]] bool forbidden_response_trailer(std::string_view name, const http_field_classification& field) noexcept;
 
+// These #lists are checked on insertion, before a response has a status.
+// A generated empty line must be the entire list (RFC 9110 §§5.2, 5.6.1.1).
+[[nodiscard]] constexpr bool response_list_checked_on_insertion(http_field_kind kind) noexcept {
+    return kind == http_field_kind::content_language || kind == http_field_kind::content_encoding || kind == http_field_kind::via ||
+        kind == http_field_kind::authentication_info || kind == http_field_kind::proxy_authentication_info;
+}
+
+class generated_response_lists final {
+public:
+    [[nodiscard]] bool accept(http_field_kind kind, std::string_view value) noexcept {
+        if (!response_list_checked_on_insertion(kind)) {
+            return true;
+        }
+        const auto bit = http_field_kind_known_bit(kind);
+        if ((empty_ & bit) != 0 || (value.empty() && (seen_ & bit) != 0)) {
+            return false;
+        }
+        seen_ |= bit;
+        if (value.empty()) {
+            empty_ |= bit;
+        }
+        return true;
+    }
+
+private:
+    std::uint64_t seen_{0};
+    std::uint64_t empty_{0};
+};
+
 // Validate a section at the point of emission, after any representation
 // transforms have replaced or removed staged metadata.
 class response_metadata_state final {
@@ -41,6 +70,9 @@ public:
     [[nodiscard]] bool accept(std::uint32_t bit, std::string_view value, http_field_list_role role = http_field_list_role::sender) noexcept;
     [[nodiscard]] bool has_etag() const noexcept {
         return (seen_ & response_header_etag) != 0;
+    }
+    [[nodiscard]] bool valid_range_units() const noexcept {
+        return (seen_ & response_header_accept_ranges) == 0 || has_range_unit_;
     }
     // Authentication challenges have no response index bit. Parse the
     // combined list only if generated here or required by the status.
@@ -77,8 +109,7 @@ private:
     response_metadata_state metadata_;
     std::string_view date_;
     bool content_location_seen_{false};
-    bool content_language_seen_{false};
-    bool content_language_empty_{false};
+    generated_response_lists lists_;
 };
 
 [[nodiscard]] inline bool http_is_weak_etag(std::string_view value) noexcept {

@@ -111,7 +111,8 @@ http_content_coding_field_result http_content_coding_field_parser::finish() cons
 }
 
 bool is_valid_http_content_encoding_field_value(std::string_view value, http_field_list_role role) noexcept {
-    return http_visit_token_list(value, role, [](std::string_view) noexcept {
+    // RFC 9110 §8.4 uses #content-coding, not 1#content-coding.
+    return value.empty() || http_visit_token_list(value, role, [](std::string_view) noexcept {
         return true;
     }) == http_field_list_parse_status::ok;
 }

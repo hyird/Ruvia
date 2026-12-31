@@ -873,7 +873,7 @@ TEST(Ruvia, http1_client_connect_udp_validates_switch_and_closes_on_rejection) {
     EXPECT_TRUE(parsed.plan().protocol_upgrade());
     EXPECT_EQ(std::string_view(wire).substr(consumed), "capsule bytes");
 
-    for (const std::string_view fields : {"Upgrade: connect-udp\r\nUpgrade: ,", "Upgrade: connect-udp, connect-udp", "Upgrade: connect-udp\r\nContent-Length: 0", "Upgrade: connect-udp\r\nContent-Type: application/octet-stream", "Upgrade: connect-udp\r\nTransfer-Encoding: chunked", "Upgrade: other"}) {
+    for (const std::string_view fields : {"Upgrade: connect-udp\r\nUpgrade: ,", "Upgrade: connect-udp, connect-udp", "Upgrade: connect-udp\r\nContent-Length: 0", "Upgrade: connect-udp\r\nContent-Type: application/octet-stream", "Upgrade: connect-udp\r\nTransfer-Encoding: chunked", "Upgrade: connect-ip", "Upgrade: other"}) {
         auto parser = https_parser(request);
         const auto result = parser.parse("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n" + std::string(fields) + "\r\n\r\n");
         expect_parse_err(result, http1_client_response_parse_error::invalid_protocol_switch);
@@ -888,6 +888,27 @@ TEST(Ruvia, http1_client_connect_udp_validates_switch_and_closes_on_rejection) {
     const http_header_view offer[]{{"Connection", "Upgrade"}, {"Upgrade", "echo"}};
     auto ordinary = https_parser({.headers_ = offer});
     EXPECT_EQ(parse_plan(ordinary, following_get_response).close_policy(), http1_close_policy::allow_reuse);
+}
+
+TEST(Ruvia, http1_client_explicit_masque_offer_checks_the_selected_protocol) {
+    constexpr http_header_view offer[]{{"Connection", "Upgrade"}, {"Upgrade", "echo"}, {"Upgrade", "Connect-UDP, Connect-IP"}, {"Capsule-Protocol", "?1"}};
+    const http_request_head_view request{.target_ = "/proxy", .headers_ = offer};
+    for (const std::string_view selection : {"connect-udp, echo", "connect-udp\r\nContent-Length: 0", "echo\r\nUpgrade: connect-udp", "connect-ip, connect-udp", "connect-IP\r\nContent-Type: text/plain"}) {
+        auto parser = https_parser(request);
+        expect_parse_err(parser.parse("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: " + std::string(selection) + "\r\n\r\n"), http1_client_response_parse_error::invalid_protocol_switch);
+    }
+    for (const std::string_view selection : {"connect-udp\r\nCapsule-Protocol: ?1", "CONNECT-IP", "echo"}) {
+        auto parser = https_parser(request);
+        const auto wire = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: " + std::string(selection) + "\r\n\r\nstream";
+        std::size_t consumed = 0;
+        EXPECT_TRUE(parse_plan(parser, wire, &consumed).protocol_upgrade());
+        EXPECT_EQ(std::string_view(wire).substr(consumed), "stream");
+    }
+    for (const auto protocol : {"connect-udp", "connect-ip"}) {
+        const http_header_view fields[]{offer[0], {"Upgrade", protocol}};
+        auto rejected = https_parser({.headers_ = fields});
+        EXPECT_EQ(parse_plan(rejected, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").close_policy(), http1_close_policy::close_after_response);
+    }
 }
 
 TEST(Ruvia, http_client_upgrade_content_completion_and_continue_interaction) {

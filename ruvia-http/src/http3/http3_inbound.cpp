@@ -40,7 +40,7 @@ namespace {
 
 }  // namespace
 
-void http3_connection::impl::reject_received_message(stream_state& stream, http3_error_code error) {
+void http3_connection::impl::reject_received_message(stream_state& stream, http3_error_code error, bool fin) {
     if (stream.message_.read_aborted()) {
         return;
     }
@@ -48,16 +48,20 @@ void http3_connection::impl::reject_received_message(stream_state& stream, http3
     const bool reset = error == http3_error_code::message_error || stream.write_open_on_transport();
     progress_.mark_stream(static_cast<http_stream_id>(id));
     stream.note_abort(http_stream_close_source::local);
-    if (error == http3_error_code::request_incomplete) {
-        // The client already sent FIN without a field section. Neither
-        // STOP_SENDING nor a QPACK stream cancellation is needed.
+    if (error == http3_error_code::request_cancelled) {
+        stream.disposition_ = stream_disposition::cancelled_request;
+    } else if (error == http3_error_code::request_incomplete) {
         stream.disposition_ = stream_disposition::incomplete_request;
+    } else {
+        stream.disposition_ = error == http3_error_code::datagram_error ? stream_disposition::rejected_datagram : stream_disposition::rejected_message;
+    }
+    if (fin || error == http3_error_code::request_incomplete) {
+        // After FIN neither STOP_SENDING nor a QPACK stream cancellation is needed.
         mark_stream_read_aborted(stream);
         if (reset) {
             abort_stream(stream, {.write_ = true});
         }
     } else {
-        stream.disposition_ = error == http3_error_code::datagram_error ? stream_disposition::rejected_datagram : stream_disposition::rejected_message;
         abort_stream(stream, {.read_ = true, .write_ = reset});
         publish_action(id, http3_transport_action::stop_sending, error, http3_transport_action_origin::local);
     }
@@ -239,6 +243,11 @@ int http3_connection::impl::end_headers_callback(nghttp3_conn*, std::int64_t str
             const auto result = self.events_.receive_response_head(static_cast<http_stream_id>(stream_id), stream->message_, std::get<detail::binary_response_head_decoder>(decoder), fin != 0, self.progress_, raw.final_response_has_length_);
             if (result == detail::binary_response_result::invalid_message) {
                 self.reject_received_message(*stream);
+                return;
+            }
+            if (result == detail::binary_response_result::cancel_request) {
+                ++self.received_stream_progress_;
+                self.reject_received_message(*stream, http3_error_code::request_cancelled, fin != 0);
                 return;
             }
             if (result == detail::binary_response_result::submit_empty_fin && !stream->write_aborted()) {

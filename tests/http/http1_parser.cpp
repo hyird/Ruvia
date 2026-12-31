@@ -497,6 +497,23 @@ TEST(Ruvia, http1_parse_connect_and_trace_framing) {
     ASSERT_TRUE(early_tunnel.complete() && early_tunnel.state_.body_plan().framing().kind() == http1_framing_kind::no_content && early_tunnel.head_bytes_ == connect_head.size() && early_tunnel.message_bytes_ == connect_head.size());
 }
 
+TEST(Ruvia, http1_masque_switch_validates_the_request_before_selecting) {
+    for (const std::string_view wire : {"POST /udp HTTP/1.1\r\nHost: proxy.test\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\n\r\n", "GET /udp HTTP/1.1\r\nHost: proxy.test\r\nConnection: Upgrade\r\nUpgrade: Connect-UDP\r\nContent-Length: 0\r\n\r\n", "GET /ip HTTP/1.1\r\nHost: proxy.test\r\nConnection: Upgrade\r\nUpgrade: Connect-IP\r\nContent-Type: text/plain\r\n\r\n"}) {
+        const auto request = parse_http1_request_message(wire);
+        ASSERT_TRUE(request.complete());
+        for (const bool explicit_selection : {false, true}) {
+            ruvia::http_response response;
+            response.header("Capsule-Protocol", "?1");
+            if (explicit_selection) {
+                response.header("Upgrade", *request.state_.request().header("Upgrade"));
+            }
+            EXPECT_EQ(ruvia::prepare_http1_upgrade_response_head(response, request.state_.request()), tl::unexpected(ruvia::http_response_head_error::invalid_message));
+            EXPECT_EQ(response.status(), ruvia::http_status::ok);
+            EXPECT_FALSE(response.header("Connection"));
+        }
+    }
+}
+
 TEST(Ruvia, http1_connect_udp_switch_rechecks_wire_fields_after_planning) {
     auto response = ruvia::prepare_http_connect_udp_response(ruvia::http_response{}, http_protocol_version::http11);
     ASSERT_TRUE(response);
@@ -516,13 +533,27 @@ TEST(Ruvia, http1_connect_udp_switch_rechecks_wire_fields_after_planning) {
     ruvia::http_response generic;
     generic.header("Upgrade", "echo, Connect-UDP");
     generic.header("Capsule-Protocol", "?1");
+    EXPECT_EQ(ruvia::prepare_http1_upgrade_response_head(generic, request.state_.request()), tl::unexpected(ruvia::http_response_head_error::invalid_message));
+    EXPECT_EQ(generic.status(), ruvia::http_status::ok);
+    EXPECT_FALSE(generic.header("Connection"));
+    generic.header("Upgrade", "Connect-UDP");
     const auto upgrade = ruvia::prepare_http1_upgrade_response_head(generic, request.state_.request());
     ASSERT_TRUE(upgrade);
-    EXPECT_EQ(ruvia::append_http1_response_head(generic, output, *upgrade), tl::unexpected(ruvia::http_response_head_error::invalid_message));
-    EXPECT_EQ(output.view(), "prefix");
-    generic.header("Upgrade", "Connect-UDP");
     ASSERT_TRUE(ruvia::append_http1_response_head(generic, output, *upgrade));
     EXPECT_NE(output.view().find("\r\nUpgrade: Connect-UDP\r\n"), std::string_view::npos);
+
+    const auto ip = parse_http1_request_message("GET /ip HTTP/1.1\r\nHost: proxy.test\r\nConnection: Upgrade\r\nUpgrade: Connect-IP, echo\r\n\r\n");
+    ASSERT_TRUE(ip.complete());
+    ruvia::http_response selected;
+    const auto ip_plan = ruvia::prepare_http1_upgrade_response_head(selected, ip.state_.request());
+    ASSERT_TRUE(ip_plan);
+    EXPECT_EQ(selected.header("Upgrade"), "Connect-IP");
+    EXPECT_EQ(selected.header("Capsule-Protocol"), "?1");
+    output.reset();
+    ASSERT_TRUE(ruvia::append_http1_response_head(selected, output, *ip_plan));
+    EXPECT_NE(output.view().find("\r\nUpgrade: Connect-IP\r\n"), std::string_view::npos);
+    selected.header("Capsule-Protocol", "?0");
+    EXPECT_EQ(ruvia::append_http1_response_head(selected, output, *ip_plan), tl::unexpected(ruvia::http_response_head_error::invalid_message));
 
     // A 426 advertises choices; it does not start the Capsule Protocol.
     ruvia::http_response advert;

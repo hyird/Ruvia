@@ -229,7 +229,7 @@ TEST(Ruvia, request_trailers_append_received_atomic_order_and_zero_copy) {
 }
 
 TEST(Ruvia, trailer_sections_enforce_representation_and_negotiation_field_rules) {
-    for (const auto name : {"Content-Language", "content-location", "Accept", "Accept-Charset", "Accept-Encoding", "accept-language", "Date", "Max-Forwards", "User-Agent", "fOrWaRdEd", "referer", "Capsule-Protocol"}) {
+    for (const auto name : {"Content-Language", "content-location", "Accept", "Accept-Charset", "Accept-Encoding", "accept-language", "Date", "Max-Forwards", "User-Agent", "fOrWaRdEd", "referer", "Capsule-Protocol", "vIa"}) {
         SCOPED_TRACE(name);
         http_request_trailers request;
         EXPECT_EQ(request.append(name, "en"), http_request_trailer_status::forbidden_field);
@@ -249,6 +249,38 @@ TEST(Ruvia, trailer_sections_enforce_representation_and_negotiation_field_rules)
     const auto checked = validate_http_response_trailers(valid);
     EXPECT_EQ(checked.fields()[0].value(), "W/\"one,two\"");
     EXPECT_EQ(checked.fields()[2].value(), "pages, items");
+}
+
+TEST(Ruvia, authentication_info_is_a_response_parameter_list_including_in_trailers) {
+    for (const auto name : {"Authentication-Info", "proxy-authentication-info"}) {
+        SCOPED_TRACE(name);
+        EXPECT_FALSE(is_valid_http_request_application_field(name, "a=b"));
+        http_request_trailers request;
+        EXPECT_EQ(request.append(name, "a=b"), http_request_trailer_status::forbidden_field);
+        EXPECT_TRUE(is_valid_http_response_field(name, ""));
+        EXPECT_TRUE(is_valid_http_response_field("Trailer", name));
+        for (const auto value : {"Basic", "Digest nextnonce=x", "abc==", "=bad", "a=", "a =b", "a=\tb", "a=\"unfinished", "a=b,,c=d", ",a=b", "a=b,"}) {
+            SCOPED_TRACE(value);
+            EXPECT_FALSE(is_valid_http_response_field(name, value));
+            const std::array fields{http_header_view{name, value}};
+            EXPECT_TRUE(rejects_response_trailers(fields));
+        }
+        constexpr std::string_view params = R"(nextnonce="x,\"y", qop=auth)";
+        const std::array fields{http_header_view{name, params}, http_header_view{name, "nc=00000001"}};
+        EXPECT_TRUE(is_valid_http_response_field(name, params));
+        EXPECT_EQ(validate_http_response_trailers(fields).fields()[0].value(), params);
+        const std::array conflict{fields[0], http_header_view{name, ""}};
+        EXPECT_TRUE(rejects_response_trailers(conflict));
+    }
+    const std::array forwarded{http_header_view{"Authentication-Info", ", nextnonce = abc,,"}, http_header_view{"Accept-Ranges", ", bytes,"}};
+    const auto received = validate_http_response_trailers(forwarded, http_field_list_role::recipient);
+    EXPECT_EQ(received.fields()[0].value(), ", nextnonce = abc,,");
+    EXPECT_EQ(received.fields()[1].value(), ", bytes,");
+    for (const auto field : {http_header_view{"Accept-Ranges", ",,,"}, http_header_view{"Content-Length", "1"}, http_header_view{"Authentication-Info", "a=b\r\n"}}) {
+        const std::array bad{field};
+        EXPECT_THROW((void)validate_http_response_trailers(bad, http_field_list_role::recipient), std::invalid_argument);
+    }
+    EXPECT_THROW((void)validate_http_response_trailers(forwarded, static_cast<http_field_list_role>(99)), std::invalid_argument);
 }
 
 TEST(Ruvia, request_trailers_budget_caps_and_response_trailer_parity) {
@@ -605,13 +637,15 @@ TEST(Ruvia, http_header_and_outbound_field_validation) {
     EXPECT_TRUE(is_valid_http_request_application_field("X-Host", "example.test") && is_valid_http_request_application_field("Expect-Extension", "100-continue"));
 
     // Known sender semantics for request application fields and response fields.
-    for (const auto& f : std::array<http_header_view, 20>{{{"Content-Type", ""}, {"cOnTeNt-TyPe", "text plain"}, {"Content-Type", "*/plain"}, {"Content-Type", "text/plain; charset"}, {"Content-Type", "text/plain; charset="}, {"Content-Type", "text/plain; charset =utf-8"}, {"Content-Type", "text/plain; charset=utf-8; CHARSET=latin1"}, {"Content-Type", "text/plain; charset=\"unfinished"}, {"Origin", ""}, {"oRiGiN", "https://example.test/path"}, {"Origin", "null https://example.test"}, {"Origin", "https://first.test\thttps://second.test"}, {"Access-Control-Request-Method", ""}, {"aCcEsS-cOnTrOl-ReQuEsT-mEtHoD", "GET, POST"}, {"Access-Control-Request-Headers", ""}, {"aCcEsS-cOnTrOl-ReQuEsT-hEaDeRs", "X-Good, Bad Header"}, {"Content-Encoding", ""}, {"cOnTeNt-EnCoDiNg", "gzip;level=9"}, {"Content-Encoding", ",gzip"}, {"Content-Encoding", "gzip,"}}}) {
+    for (const auto& f : std::array<http_header_view, 19>{{{"Content-Type", ""}, {"cOnTeNt-TyPe", "text plain"}, {"Content-Type", "*/plain"}, {"Content-Type", "text/plain; charset"}, {"Content-Type", "text/plain; charset="}, {"Content-Type", "text/plain; charset =utf-8"}, {"Content-Type", "text/plain; charset=utf-8; CHARSET=latin1"}, {"Content-Type", "text/plain; charset=\"unfinished"}, {"Origin", ""}, {"oRiGiN", "https://example.test/path"}, {"Origin", "null https://example.test"}, {"Origin", "https://first.test\thttps://second.test"}, {"Access-Control-Request-Method", ""}, {"aCcEsS-cOnTrOl-ReQuEsT-mEtHoD", "GET, POST"}, {"Access-Control-Request-Headers", ""}, {"aCcEsS-cOnTrOl-ReQuEsT-hEaDeRs", "X-Good, Bad Header"}, {"cOnTeNt-EnCoDiNg", "gzip;level=9"}, {"Content-Encoding", ",gzip"}, {"Content-Encoding", "gzip,"}}}) {
         EXPECT_FALSE(is_valid_http_request_application_field(f.name(), f.value())) << f.name() << ": " << f.value();
     }
     for (const auto& f : std::array<http_header_view, 10>{{{"Content-Type", "text/plain; charset=\"utf-8\""}, {"content-type", "application/x-example"}, {"Content-Type", "application/example; extension=\"\""}, {"Origin", "null"}, {"origin", "https://first.test https://second.test"}, {"Access-Control-Request-Method", "CUSTOM"}, {"Access-Control-Request-Headers", "X-First, X-Second"}, {"Content-Encoding", "gzip, br"}, {"content-encoding", "example-extension"}, {"X-Extension", "not a media type"}}}) {
         EXPECT_TRUE(is_valid_http_request_application_field(f.name(), f.value())) << f.name() << ": " << f.value();
     }
-    for (const auto& f : std::array<http_header_view, 12>{{{"Content-Type", ""}, {"cOnTeNt-TyPe", "text plain"}, {"Content-Type", "*/plain"}, {"Content-Type", "text/plain; charset="}, {"Content-Type", "text/plain; charset=utf-8; CHARSET=latin1"}, {"Content-Type", "text/plain; charset=\"unfinished"}, {"Content-Encoding", ""}, {"cOnTeNt-EnCoDiNg", "gzip;level=9"}, {"Content-Encoding", ",gzip"}, {"Content-Encoding", "gzip,"}, {"Trailer", "Content-Length"}, {"tRaIlEr", "bad name"}}}) {
+    EXPECT_TRUE(is_valid_http_request_application_field("Content-Encoding", ""));
+    EXPECT_TRUE(is_valid_http_response_field("Content-Encoding", ""));
+    for (const auto& f : std::array<http_header_view, 11>{{{"Content-Type", ""}, {"cOnTeNt-TyPe", "text plain"}, {"Content-Type", "*/plain"}, {"Content-Type", "text/plain; charset="}, {"Content-Type", "text/plain; charset=utf-8; CHARSET=latin1"}, {"Content-Type", "text/plain; charset=\"unfinished"}, {"cOnTeNt-EnCoDiNg", "gzip;level=9"}, {"Content-Encoding", ",gzip"}, {"Content-Encoding", "gzip,"}, {"Trailer", "Content-Length"}, {"tRaIlEr", "bad name"}}}) {
         EXPECT_FALSE(is_valid_http_response_field(f.name(), f.value())) << f.name() << ": " << f.value();
     }
     for (const auto& f : std::array<http_header_view, 7>{{{"Content-Type", "text/plain; charset=\"utf-8\""}, {"content-type", "application/x-example"}, {"Content-Type", "application/example; extension=\"\""}, {"Content-Encoding", "gzip, br"}, {"content-encoding", "example-extension"}, {"Trailer", "ETag, X-Checksum"}, {"X-Extension", "not a media type"}}}) {
@@ -642,6 +676,19 @@ TEST(Ruvia, generated_products_require_a_first_product_and_separated_comments) {
         SCOPED_TRACE(value);
         EXPECT_FALSE(is_valid_http_request_application_field("user-agent", value));
         EXPECT_FALSE(is_valid_http_response_field("sErVeR", value));
+    }
+}
+
+TEST(Ruvia, generated_via_parses_protocol_received_by_and_nested_comments) {
+    for (const auto value : {"", "1.1 edge", "HTTP/1.0 edge:00080, 2 [2001:db8::7]:8080 (a,b)", "relay/v1-beta\tgw_1\t(east, (build \\) 7)), 3 regional", "1.1 proxy:", "1.1 gw:999999"}) {
+        SCOPED_TRACE(value);
+        EXPECT_TRUE(is_valid_http_request_application_field("vIa", value));
+        EXPECT_TRUE(is_valid_http_response_field("Via", value));
+    }
+    for (const auto value : {",", "1.1", "/1.1 gw", "HTTP/ gw", "a/b/c gw", "1.1 :80", "1.1 gw:abc", "1.1 [bad]", "1.1 gw(extra)", "1.1 gw () ()", "1.1 gw (a,b", ",1.1 gw", "1.1 gw,", "1.1 gw,, 2 second"}) {
+        SCOPED_TRACE(value);
+        EXPECT_FALSE(is_valid_http_request_application_field("Via", value));
+        EXPECT_FALSE(is_valid_http_response_field("via", value));
     }
 }
 
@@ -1086,6 +1133,23 @@ TEST(Ruvia, http_accept_media_type_registered_parameters_charsets_and_profiles) 
     EXPECT_TRUE(wire_media_quality(mp.state_.request(), R"(multipart/mixed;boundary="Report,2026\:Part")") == 0 && wire_media_quality(mp.state_.request(), R"(multipart/mixed;boundary="Report,2026\:part")") == 700);
 }
 
+TEST(Ruvia, http_accept_registered_charset_defaults_and_aliases) {
+    // RFC 7111 §5.1: a CSV representation without a declared charset defaults to UTF-8.
+    constexpr std::string_view csv = "text/*;q=0.2, text/csv;charset=csUTF8;q=0.6";
+    EXPECT_EQ(media_quality({csv}, "Text/CSV;header=present"), 600);
+    EXPECT_EQ(media_quality({csv}, "text/csv;charset=windows-1252"), 200);
+    EXPECT_EQ(media_quality({"*/*, text/*;charset=utf-8;q=0"}, "text/csv"), 0);
+    EXPECT_EQ(media_quality({"text/vcard;charset=utf-8"}, "text/vcard;version=4.0"), 1000);
+
+    // IANA aliases are explicit matches, including quoted-pairs and exclusions.
+    EXPECT_EQ(media_quality({R"(text/plain;charset="Extended_UNIX_Code_Packed_Format_for_Jap\anese";q=0.4)"}, "text/plain;charset=EUC-JP"), 400);
+    EXPECT_EQ(media_quality({"text/html;charset=GBK;q=0, */*"}, "text/html;charset=CP936"), 0);
+    constexpr auto charset = http_accept_token_match_mode::charset;
+    EXPECT_EQ(token_quality({"*, csUTF16LE;q=0"}, "UTF-16LE", charset), 0);
+    EXPECT_EQ(token_quality({"*, csUTF16LE;q=0"}, "UTF-16BE", charset), 1000);
+    EXPECT_EQ(token_quality({"MS_Kanji;q=0.3"}, "csShiftJIS", charset), 300);
+}
+
 TEST(Ruvia, http_accept_language_and_charset_token_negotiation) {
     constexpr auto lang = http_accept_token_match_mode::language_prefix;
     constexpr auto exact = http_accept_token_match_mode::exact;
@@ -1281,6 +1345,11 @@ TEST(Ruvia, http_date_rfc850_rolling_century_and_leap_seconds) {
         EXPECT_EQ(parse_http_date(bad, sunday), std::nullopt) << bad;
     }
     constexpr std::time_t midnight{1'483'228'800};
+    for (const auto date : {"Thu, 30 Jun 2016 23:59:60 GMT", "Thursday, 30-Jun-16 23:59:60 GMT", "Thu Jun 30 23:59:60 2016"}) {
+        EXPECT_FALSE(parse_http_date(date, midnight)) << date;
+    }
+    EXPECT_FALSE(is_valid_http_response_field("Date", "Thu, 30 Jun 2016 23:59:60 GMT"));
+    EXPECT_FALSE(is_valid_http_request_application_field("If-Modified-Since", "Thu, 30 Jun 2016 23:59:60 GMT"));
     for (const auto date : {"Saturday, 31-Dec-16 23:59:60 GMT", "Sat Dec 31 23:59:60 2016"}) {
         EXPECT_TRUE(parse_http_date(date, midnight) == midnight && http_date_not_modified(date, midnight - 1, midnight) && !http_date_not_modified(date, midnight, midnight) && !http_if_range_allows(date, {}, midnight, true, midnight));
     }

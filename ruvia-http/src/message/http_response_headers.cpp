@@ -162,12 +162,10 @@ void require_appendable_header(const http_field_classification& field, const htt
     if (field.kind_ == http_field_kind::content_location || response_header_append_forbidden(field.response_bit_)) {
         throw std::invalid_argument("HTTP response header cannot be appended");
     }
-    // Content-Language has no response index bit. Check its #list rule
-    // when adjoining lines, without rescanning every response at commit.
-    if (field.kind_ == http_field_kind::content_language) {
+    if (response_list_checked_on_insertion(field.kind_)) {
         for (const auto& prior : headers) {
             if ((value.empty() || prior.value().empty()) && http_ascii_equals_ignore_case(prior.name(), field.name_) && (role == http_field_list_role::sender || http_response_header_access::field_role(prior) == http_field_list_role::sender)) {
-                throw std::invalid_argument("empty Content-Language must stand alone");
+                throw std::invalid_argument("empty HTTP list field must stand alone");
             }
         }
     }
@@ -249,7 +247,7 @@ template <typename headers_type>
 
 template <typename headers_type>
 bool response_metadata_state::complete(const headers_type& headers, http_status_code status) const {
-    if ((seen_ & response_header_accept_ranges) != 0 && !has_range_unit_) {
+    if (!valid_range_units()) {
         return false;
     }
     // RFC 9110 §§11.6.1, 11.7.1: only an optional WWW-Authenticate
@@ -1119,7 +1117,7 @@ struct http_response_headers::batch_builder final {
 void http_response_headers::apply_content_encoding_headers(std::string_view content_encoding, std::optional<std::size_t> encoded_body_size) {
     detail::validate_response_header_storage_size(std::string_view("Content-Encoding").size(), content_encoding.size());
     content_encoding = http_trim_ows(content_encoding);
-    if (!detail::is_valid_http_content_encoding_field_value(content_encoding, http_field_list_role::sender)) {
+    if (content_encoding.empty() || !detail::is_valid_http_content_encoding_field_value(content_encoding, http_field_list_role::sender)) {
         throw std::invalid_argument("invalid HTTP Content-Encoding header");
     }
     const auto current_etag = detail::http_response_header_state_access::known_header_value(*this, detail::response_header_etag);
@@ -1227,7 +1225,7 @@ void http_response_headers::transfer_from_impl(const http_response_headers& sour
                 if (paired) {
                     continue;
                 }
-                if (bit == 0) {
+                if (bit == 0 || bit == detail::response_header_content_encoding) {
                     detail::require_appendable_header(detail::classify_http_field_name(src.name()), *this, src.value(), detail::http_response_header_access::field_role(src));
                 }
                 m[*first].plural_ = true;
@@ -1517,8 +1515,7 @@ bool http_connection_option_conflicts_with_managed_field(std::string_view option
         case http_field_kind::other:
             // Routing, integrity and origin authentication fields are not
             // connection options (RFC 9110 §§7.6.1, 7.6.3, 11.6; RFC 9530 §§2–4).
-            if (http_ascii_equals_ignore_case(option, "Via") || http_ascii_equals_ignore_case(option, "X-Forwarded-Host") ||
-                http_ascii_equals_ignore_case(option, "WWW-Authenticate") || http_ascii_equals_ignore_case(option, "Authentication-Info") ||
+            if (http_ascii_equals_ignore_case(option, "X-Forwarded-Host") || http_ascii_equals_ignore_case(option, "WWW-Authenticate") ||
                 http_digest_field(option) != http_digest_scope::none || http_ascii_equals_ignore_case(option, "Want-Content-Digest") || http_ascii_equals_ignore_case(option, "Want-Repr-Digest")) {
                 return true;
             }
@@ -1528,7 +1525,10 @@ bool http_connection_option_conflicts_with_managed_field(std::string_view option
         case http_field_kind::sec_websocket_extensions:
         case http_field_kind::te:
         case http_field_kind::proxy_authorization:
+        case http_field_kind::proxy_authentication_info:
             return false;
+        case http_field_kind::via:
+        case http_field_kind::authentication_info:
         case http_field_kind::forwarded:
         case http_field_kind::x_forwarded_for:
         case http_field_kind::x_forwarded_proto:

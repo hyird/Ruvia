@@ -12,6 +12,7 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http1_connection_plan.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_response.h"
@@ -44,7 +45,7 @@ public:
     }
 
 private:
-    friend http_response_trailer_section validate_http_response_trailers(std::span<const http_header_view> trailers RUVIA_LIFETIMEBOUND);
+    friend http_response_trailer_section validate_http_response_trailers(std::span<const http_header_view> trailers RUVIA_LIFETIMEBOUND, http_field_list_role role);
     friend void append_http1_response_trailers(std::string& output, const http_response_trailer_section& trailers);
     friend void append_http1_final_chunk(std::string& output, const http_response_trailer_section& trailers);
 
@@ -59,12 +60,13 @@ private:
 };
 
 // Validate a complete response trailer section and return a borrowed proof for
-// synchronous protocol submission.
-[[nodiscard]] http_response_trailer_section validate_http_response_trailers(std::span<const http_header_view> trailers RUVIA_LIFETIMEBOUND);
+// synchronous protocol submission. Use recipient only to forward received
+// values unchanged; field names, byte syntax and budgets remain mandatory.
+[[nodiscard]] http_response_trailer_section validate_http_response_trailers(std::span<const http_header_view> trailers RUVIA_LIFETIMEBOUND, http_field_list_role role = http_field_list_role::sender);
 
 template <detail::temporary_owning_contiguous_range<http_header_view> headers_type>
-http_response_trailer_section validate_http_response_trailers(headers_type&&) = delete;
-http_response_trailer_section validate_http_response_trailers(std::initializer_list<http_header_view>) = delete;
+http_response_trailer_section validate_http_response_trailers(headers_type&&, http_field_list_role = http_field_list_role::sender) = delete;
+http_response_trailer_section validate_http_response_trailers(std::initializer_list<http_header_view>, http_field_list_role = http_field_list_role::sender) = delete;
 
 // HTTP/2 (RFC 9113 §8.1) and HTTP/3 (RFC 9114 §4.1) delimit content with DATA
 // frames and carry a trailer section in a trailing HEADERS frame.

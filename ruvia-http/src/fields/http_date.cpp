@@ -127,7 +127,7 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
 
 [[nodiscard]] std::optional<detail::parsed_http_date> make_parsed_http_date(int year, int month, int day, int hour, int minute, int second, std::string_view day_name, bool ignore_case, const std::array<std::string_view, 7>& weekdays = http_weekday_names) noexcept {
     // RFC 9110 §5.6.7 imports the calendar semantics of RFC 5322 §3.3.
-    if (year < 1900 || (second == 60 && (hour != 23 || minute != 59))) {
+    if (year < 1900) {
         return std::nullopt;
     }
     const auto time = detail::http_civil_to_time_t(year, month, day, hour, minute, second);
@@ -137,6 +137,9 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     // Check the wire date, not the following midnight that :60 maps to.
     using namespace std::chrono;
     const sys_seconds instant{seconds{static_cast<seconds::rep>(*time)}};
+    if (second == 60 && !follows_positive_leap_second(instant)) {
+        return std::nullopt;
+    }
     const auto index = weekday{floor<days>(instant - seconds{second})}.c_encoding();
     if (!http_date_text_equals(day_name, weekdays[index], ignore_case)) {
         return std::nullopt;

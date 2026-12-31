@@ -25,10 +25,10 @@
 #include "ruvia/decimal_text.h"
 #include "ruvia/http1_chunked_body.h"
 #include "ruvia/http1_connection_plan.h"
-#include "ruvia/http_connect_udp.h"
 #include "ruvia/http_content_length.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
@@ -52,15 +52,17 @@ inline constexpr std::string_view content_length_name = "Content-Length";
 // Every field line was validated when it was inserted into the response
 // (name, value, per-field grammar, forbidden fields, singletons). Only the
 // rules that span several lines or depend on this head's framing remain.
-[[nodiscard]] bool is_valid_http1_emitted_response_header(std::uint32_t known_bit, std::string_view value, bool trailer_header_allowed, http_connection_options& connection_options, http_upgrade_protocols& upgrade_protocols, bool& has_connect_udp) noexcept {
+[[nodiscard]] bool is_valid_http1_emitted_response_header(std::uint32_t known_bit, std::string_view value, bool trailer_header_allowed, http_connection_options& connection_options, http_upgrade_protocols& upgrade_protocols, std::string_view& masque_protocol) noexcept {
     switch (known_bit) {
         case response_header_trailer:
             return trailer_header_allowed || http_trim_ows(value).empty();
         case response_header_connection:
             return connection_options.parse_field(value, http_connection_field_role::sender) == http_field_list_parse_status::ok;
         case response_header_upgrade:
-            return upgrade_protocols.parse_field(value, http_field_list_role::sender, [&has_connect_udp](const http_upgrade_protocol& protocol) noexcept {
-                has_connect_udp = has_connect_udp || http_upgrade_protocol_equals(protocol, {"connect-udp", {}});
+            return upgrade_protocols.parse_field(value, http_field_list_role::sender, [&masque_protocol](const http_upgrade_protocol& protocol) noexcept {
+                if (is_http1_masque_upgrade(protocol)) {
+                    masque_protocol = protocol.name_;
+                }
                 return true;
             }) == http_field_list_parse_status::ok;
         default:
@@ -189,14 +191,14 @@ tl::expected<void, http_response_head_error> append_http1_response_head(const ht
     }
     detail::http_connection_options connection_options;
     http_upgrade_protocols upgrade_protocols;
-    bool has_connect_udp = false;
+    std::string_view masque_protocol;
     const bool check_control_headers = (known_bits & (detail::response_header_trailer | detail::response_header_connection | detail::response_header_upgrade)) != 0;
     for (const auto& header : response.headers()) {
         const auto known_bit = detail::http_response_header_access::known_bit(header);
         if (known_bit == detail::response_header_transfer_encoding || known_bit == detail::response_header_content_length) {
             continue;
         }
-        if (check_control_headers && !detail::is_valid_http1_emitted_response_header(known_bit, header.value(), emit_chunked_transfer_encoding, connection_options, upgrade_protocols, has_connect_udp)) {
+        if (check_control_headers && !detail::is_valid_http1_emitted_response_header(known_bit, header.value(), emit_chunked_transfer_encoding, connection_options, upgrade_protocols, masque_protocol)) {
             return tl::unexpected(http_response_head_error::invalid_message);
         }
         if (!head_budget.add_field(header.name(), header.value())) {
@@ -214,8 +216,8 @@ tl::expected<void, http_response_head_error> append_http1_response_head(const ht
     }
     // A 101 selects rather than advertises the protocol. Check the current
     // fields even for a generic Upgrade plan or a response changed since
-    // preparation (RFC 9298 §3.3, RFC 9297 §3.2).
-    if (switching && has_connect_udp && !prepare_http1_connect_udp_response_head(response)) {
+    // preparation (RFC 9298 §3.3, RFC 9484 §4.3, RFC 9297 §3.2).
+    if (switching && !masque_protocol.empty() && (detail::http_response_body_access::body(response).has_representation() || !detail::valid_http1_masque_switch_fields(response.headers(), masque_protocol, http_field_list_role::sender))) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     // RFC 9112 §9.6: a sender of close must initiate shutdown after
@@ -542,12 +544,16 @@ tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_u
     }
     // RFC 9110 §7.8: the server switches only to protocols the client offered.
     std::string_view offered_protocol;
+    std::string_view masque_protocol;
     const bool needs_upgrade_header = !http1_control.upgrade_protocols().has_field();
     if (!needs_upgrade_header) {
         bool offered = http1_control.upgrade_protocols().has_protocol();
         for (const auto& header : response.headers()) {
             if (offered && detail::http_response_header_access::known_bit(header) == detail::response_header_upgrade) {
-                (void)http_upgrade_protocols{}.parse_field(header.value(), http_field_list_role::sender, [&offered, &request](const http_upgrade_protocol& selected) noexcept {
+                (void)http_upgrade_protocols{}.parse_field(header.value(), http_field_list_role::sender, [&offered, &request, &masque_protocol](const http_upgrade_protocol& selected) noexcept {
+                    if (detail::is_http1_masque_upgrade(selected)) {
+                        masque_protocol = selected.name_;
+                    }
                     offered = request_offers_upgrade_protocol(request, selected);
                     return offered;
                 });
@@ -557,15 +563,25 @@ tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_u
             return tl::unexpected(http_response_head_error::invalid_message);
         }
     } else {
-        visit_offered_upgrade_protocols(request, [&offered_protocol](const http_upgrade_protocol& protocol) noexcept {
+        visit_offered_upgrade_protocols(request, [&offered_protocol, &masque_protocol](const http_upgrade_protocol& protocol) noexcept {
+            if (detail::is_http1_masque_upgrade(protocol)) {
+                masque_protocol = protocol.name_;
+            }
             const auto end = protocol.version_.empty() ? protocol.name_.data() + protocol.name_.size() : protocol.version_.data() + protocol.version_.size();
             offered_protocol = std::string_view(protocol.name_.data(), static_cast<std::size_t>(end - protocol.name_.data()));
             return false;
         });
     }
+    if (!masque_protocol.empty() && !detail::valid_http1_masque_request(request, masque_protocol)) {
+        return tl::unexpected(http_response_head_error::invalid_message);
+    }
     const bool needs_connection_upgrade = !http1_control.connection_options().upgrade();
-    if (needs_upgrade_header || needs_connection_upgrade) {
-        auto staged = response.headers().clone(static_cast<std::size_t>(needs_upgrade_header) + static_cast<std::size_t>(needs_connection_upgrade));
+    const bool needs_capsule = !masque_protocol.empty() && !response.header("Capsule-Protocol");
+    const auto valid_selection = [masque_protocol](const http_response_headers& fields) noexcept {
+        return masque_protocol.empty() || detail::valid_http1_masque_switch_fields(fields, masque_protocol, http_field_list_role::sender);
+    };
+    if (needs_upgrade_header || needs_connection_upgrade || needs_capsule) {
+        auto staged = response.headers().clone(static_cast<std::size_t>(needs_upgrade_header) + static_cast<std::size_t>(needs_connection_upgrade) + static_cast<std::size_t>(needs_capsule));
         if (needs_upgrade_header) {
             staged.header("Upgrade", offered_protocol);
         }
@@ -576,7 +592,15 @@ tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_u
                 staged.header(detail::http_connection_field_name, detail::http_connection_upgrade_option);
             }
         }
+        if (needs_capsule) {
+            staged.header("Capsule-Protocol", "?1");
+        }
+        if (!valid_selection(staged)) {
+            return tl::unexpected(http_response_head_error::invalid_message);
+        }
         response.commit_headers(std::move(staged));
+    } else if (!valid_selection(response.headers())) {
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
     detail::http_response_access::set_switching_protocols_status(response);
     return plan_http1_response_stream_head(plan_http_response_body(http_known_method::get, http_status::switching_protocols), http1_request_connection_plan::http11_close(), http1_message_framing::close_delimited());

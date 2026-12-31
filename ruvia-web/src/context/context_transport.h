@@ -97,7 +97,8 @@ public:
     [[nodiscard]] response_send_progress send_progress() const noexcept;
     [[nodiscard]] task<sleep_status> sleep(timeout_duration duration, stop_token stop);
     enum class finish_from { head,
-        body_or_dispatch };
+        body_or_dispatch,
+        forwarded_body };
     [[nodiscard]] task<void> finish(argument_list<http_header_view> trailers = {}, operation_options operation = {}, finish_from origin = finish_from::body_or_dispatch);
 
 private:

@@ -858,6 +858,7 @@ public:
     [[nodiscard]] task<tl::expected<http_client_exchange, http_client_failure>> upload(http_client_upload_config config = {}) &&;
     // 使用本请求的方法、目标、字段和上传配置；只从 downstream 读取剩余正文，
     // 不自动复制请求头或请求 Trailer。并发转发最终响应（同 response.pipe_to）。
+    // 下游 OPTIONS / TRACE 的 Max-Forwards 由网关管理；耗尽或非法时在本跳答复。
     // 共享调用方、请求宿主和下游的取消及最早时限。响应提前结束时停止剩余上传；
     // 返回前收回读取通道。提交前失败可另选响应，提交后失败中止下游。
     [[nodiscard]] task<tl::expected<void, http_client_failure>> proxy_to(stream_context& downstream, http_client_upload_config config = {}, operation_options operation = {}) &&;

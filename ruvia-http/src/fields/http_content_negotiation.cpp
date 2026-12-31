@@ -264,8 +264,8 @@ struct http_media_type_parameters final {
             if (charset && parameter_value.empty()) {
                 parameter_value = "US-ASCII";  // RFC 6657 §4.
             }
-        } else if (charset && parameter_value.empty() && parts.equals("text", "calendar")) {
-            parameter_value = "UTF-8";  // RFC 5545 §3.1.4.
+        } else if (charset && parameter_value.empty() && (parts.equals("text", "calendar") || parts.equals("text", "csv") || parts.equals("text", "vcard"))) {
+            parameter_value = "UTF-8";  // RFC 5545 §3.1.4, RFC 7111 §5.1 and RFC 6350 §3.1.
         }
         if (parameter_value.empty()) {
             return false;
@@ -334,8 +334,9 @@ struct charset_alias final {
     bool parameter_only_{false};
 };
 
-// Standard modern Web charset identities and IANA aliases for US-ASCII, ISO-8859-1, and UTF-8.
-inline constexpr std::array<charset_alias, 36> http_charset_aliases{{
+// IANA Character Sets names and aliases for the supported Web charsets.
+// Keep the common UTF8, ASCII, CP1252 and SJIS spellings as well.
+inline constexpr auto http_charset_aliases = std::to_array<charset_alias>({
     {"utf-8", 106},
     {"utf8", 106},
     {"csutf8", 106},
@@ -361,20 +362,42 @@ inline constexpr std::array<charset_alias, 36> http_charset_aliases{{
     {"ibm819", 4},
     {"windows-1252", 2252},
     {"cp1252", 2252},
+    {"cswindows1252", 2252},
     {"utf-16", 1015},
+    {"csutf16", 1015},
     {"utf-16le", 1014},
+    {"csutf16le", 1014},
     {"utf-16be", 1013},
+    {"csutf16be", 1013},
     {"gbk", 113},
+    {"cp936", 113},
+    {"ms936", 113},
+    {"windows-936", 113},
+    {"csgbk", 113},
     {"gb18030", 114},
+    {"csgb18030", 114},
     {"gb2312", 2025},
+    {"csgb2312", 2025},
     {"shift_jis", 17},
     {"sjis", 17},
+    {"ms_kanji", 17},
+    {"csshiftjis", 17},
     {"euc-jp", 18},
+    {"extended_unix_code_packed_format_for_japanese", 18},
+    {"cseucpkdfmtjapanese", 18},
     {"euc-kr", 38},
+    {"cseuckr", 38},
     {"big5", 2026},
-}};
+    {"csbig5", 2026},
+});
 
-inline constexpr std::size_t max_charset_alias_size = 16;
+inline constexpr std::size_t max_charset_alias_size = [] {
+    std::size_t size = 0;
+    for (const auto& entry : http_charset_aliases) {
+        size = (std::max)(size, entry.label_.size());
+    }
+    return size;
+}();
 
 [[nodiscard]] std::uint16_t http_charset_mib(std::string_view label, bool allow_parameter_only = false) noexcept {
     if (label.size() > max_charset_alias_size) {

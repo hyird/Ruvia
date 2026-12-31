@@ -87,6 +87,7 @@ public:
         rejected_message,
         rejected_datagram,
         incomplete_request,
+        cancelled_request,
         unprocessed,
     };
 
@@ -210,6 +211,9 @@ public:
             return disposition_ == stream_disposition::unprocessed;
         }
         [[nodiscard]] std::optional<http3_error_code> rejection_error() const noexcept {
+            if (disposition_ == stream_disposition::cancelled_request) {
+                return http3_error_code::request_cancelled;
+            }
             if (disposition_ == stream_disposition::incomplete_request) {
                 return http3_error_code::request_incomplete;
             }
@@ -372,7 +376,7 @@ public:
     [[nodiscard]] stream_state* stream_for_shutdown(std::int64_t stream_id);
 
     // --- inbound decoding & callbacks (http3_inbound.cpp) ---------------------
-    void reject_received_message(stream_state& stream, http3_error_code error = http3_error_code::message_error);
+    void reject_received_message(stream_state& stream, http3_error_code error = http3_error_code::message_error, bool fin = false);
     [[nodiscard]] bool peer_rejected_request(const stream_state* stream, http3_error_code error) const noexcept {
         return role_ == http_connection_role::client && stream && error == http3_error_code::request_rejected && stream->message_.head_submitted() && !stream->message_.received_any_response_head();
     }

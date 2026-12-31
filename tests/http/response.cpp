@@ -368,11 +368,12 @@ TEST(Ruvia, response_header_validation_injection_modes_and_control_lists) {
     EXPECT_NO_THROW(resp.header("Content-Type", "application/json; charset=utf-8"));
     EXPECT_EQ(resp.header("Content-Type"), "application/json; charset=utf-8");
 
-    for (const std::string_view bad : {"gzip;level=9", "bad coding", "gzip/deflate", "", ",gzip", "gzip,", "gzip,,br"}) {
+    for (const std::string_view bad : {"gzip;level=9", "bad coding", "gzip/deflate", ",gzip", "gzip,", "gzip,,br"}) {
         EXPECT_THROW(resp.header("Content-Encoding", bad), std::invalid_argument);
     }
-    for (const std::string_view ok : {"deflate", "gzip, br"}) {
-        EXPECT_NO_THROW(resp.header("Content-Encoding", ok));
+    for (const std::string_view ok : {"", "deflate", "gzip, br"}) {
+        resp.header("Content-Encoding", ok);
+        EXPECT_EQ(resp.header("Content-Encoding"), ok);
     }
 
     for (const std::string_view bad : {"Content-Length", "X-Checksum, bad field", ","}) {

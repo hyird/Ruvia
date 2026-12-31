@@ -272,7 +272,7 @@ TEST(Ruvia, http1_client_request_preparation_field_ownership_and_syntax) {
         EXPECT_EQ(prepare_error({.headers_ = hdrs}), http1_client_request_prepare_error::invalid_header) << name;
     }
 
-    for (const auto& bad : {http_header_view{"Origin", "https://example.test/path"}, {"Access-Control-Request-Method", "GET, POST"}, {"Access-Control-Request-Headers", "X-Good, Bad Header"}, {"Content-Type", "text/plain; charset"}, {"Content-Type", "text/plain; charset="}, {"Content-Type", "text/plain; charset =utf-8"}, {"Content-Type", "text/plain; charset=utf-8; CHARSET=latin1"}, {"Content-Type", "text/plain; charset=\"unterminated"}, {"Content-Encoding", "gzip;level=9"}, {"Content-Encoding", "bad coding"}, {"Content-Encoding", ""}, {"Content-Encoding", ",gzip"}, {"Content-Encoding", "gzip,"}}) {
+    for (const auto& bad : {http_header_view{"Origin", "https://example.test/path"}, {"Access-Control-Request-Method", "GET, POST"}, {"Access-Control-Request-Headers", "X-Good, Bad Header"}, {"Content-Type", "text/plain; charset"}, {"Content-Type", "text/plain; charset="}, {"Content-Type", "text/plain; charset =utf-8"}, {"Content-Type", "text/plain; charset=utf-8; CHARSET=latin1"}, {"Content-Type", "text/plain; charset=\"unterminated"}, {"Content-Encoding", "gzip;level=9"}, {"Content-Encoding", "bad coding"}, {"Content-Encoding", ",gzip"}, {"Content-Encoding", "gzip,"}}) {
         const http_header_view hdr[] = {bad};
         EXPECT_EQ(prepare_error({.method_ = "POST", .headers_ = hdr, .content_ = http_request_content_plan::bytes("body")}), http1_client_request_prepare_error::invalid_header) << bad.name();
     }
@@ -329,7 +329,7 @@ TEST(Ruvia, http1_client_checks_combined_lists_and_if_range_before_writing) {
         ASSERT_NE(wire, nullptr);
         EXPECT_NE(wire->head().find(field.value()), std::string_view::npos);
     }
-    for (const auto& [name, alternate, value] : {std::tuple<std::string_view, std::string_view, std::string_view>{"Accept-Language", "accept-language", "es-419"}, {"Accept-Charset", "accept-charset", "utf-8"}, {"Content-Language", "content-language", "fr-CA"}, {"Cache-Control", "cache-control", "max-stale"}}) {
+    for (const auto& [name, alternate, value] : {std::tuple<std::string_view, std::string_view, std::string_view>{"Accept-Language", "accept-language", "es-419"}, {"Accept-Charset", "accept-charset", "utf-8"}, {"Content-Language", "content-language", "fr-CA"}, {"Content-Encoding", "content-encoding", "gzip"}, {"Via", "via", "1.1 relay"}, {"Cache-Control", "cache-control", "max-stale"}}) {
         SCOPED_TRACE(name);
         const http_header_view empty[]{{name, ""}};
         const auto single = prepare_field_request(0, empty, output, generated);
@@ -529,6 +529,22 @@ TEST(Ruvia, http1_client_request_preparation_buffer_limits_and_atomicity) {
     verify_cap({.method_ = "POST", .content_ = http_request_content_plan::streaming(), .expectation_ = ruvia::http_client_request_expectation::continue_}, {.close_policy_ = http1_close_policy::close_after_response}, 4);
 }
 
+TEST(Ruvia, http1_client_masque_offer_requires_a_bodyless_get) {
+    for (const auto protocols : {"echo, Connect-UDP", "Connect-IP, echo"}) {
+        SCOPED_TRACE(protocols);
+        const http_header_view offer[]{{"Connection", "Upgrade"}, {"Upgrade", protocols}};
+        EXPECT_EQ(prepare_error({.method_ = "POST", .headers_ = offer}), http1_client_request_prepare_error::invalid_upgrade);
+        EXPECT_EQ(prepare_error({.headers_ = offer}, {.close_policy_ = http1_close_policy::close_after_response}), http1_client_request_prepare_error::invalid_close_policy);
+        for (const auto content : {http_request_content_plan::bytes(""), http_request_content_plan::streaming()}) {
+            EXPECT_EQ(prepare_error({.headers_ = offer, .content_ = content}), http1_client_request_prepare_error::content_forbidden_for_method);
+        }
+        for (const auto field : {http_header_view{"Content-Type", "application/octet-stream"}, {"Content-Encoding", "gzip"}, {"Trailer", ""}}) {
+            const http_header_view described[]{offer[0], offer[1], field};
+            EXPECT_EQ(prepare_error({.headers_ = described}), http1_client_request_prepare_error::invalid_header);
+        }
+    }
+}
+
 TEST(Ruvia, http1_client_connect_udp_errors_proxy_utf8_and_forwarding) {
     const auto origin = http_origin_view(http_scheme::https, {.host_ = "example.test", .port_ = 443});
     constexpr http_header_view capsule{"Capsule-Protocol", "?1"};
@@ -584,7 +600,7 @@ TEST(Ruvia, http1_client_forwarding_preserves_received_fields_and_security) {
     constexpr auto forwarded_src = ruvia::http_request_field_source::forwarded;
     std::array<char, 1024> output{};
 
-    for (const auto& field : {http_header_view{"Content-Type", "not-a-media-type"}, {"Origin", "https://example.test/path"}, {"Access-Control-Request-Method", "GET, POST"}, {"Access-Control-Request-Headers", "X-Good, Bad Header"}, {"Content-Encoding", ""}, {"Content-Encoding", ",,"}, {"Content-Encoding", ", gzip,, br,"}, {"Content-Encoding", ", unknown-coding,,"}, {"Accept", ",text/html,"}, {"Accept-Encoding", "gzip,,br"}, {"Accept-Language", "en-*"}, {"Accept-Charset", "utf-8;q=1.1"}, {"Cache-Control", R"(max-age="60",, no-store)"}, {"Date", "Sun Nov  6 08:49:37 1994"}, {"Max-Forwards", "+1"}, {"If-Range", "\"unpaired\""}, {"If-Range", "W/\"weak\""}, {"If-None-Match", ",\"v1\","}, {"If-Modified-Since", "Sunday, 06-Nov-94 08:49:37 GMT"}, {"Range", "bytes=0-1,,"}}) {
+    for (const auto& field : {http_header_view{"Content-Type", "not-a-media-type"}, {"Origin", "https://example.test/path"}, {"Access-Control-Request-Method", "GET, POST"}, {"Access-Control-Request-Headers", "X-Good, Bad Header"}, {"Via", ", 1.0 relay,,"}, {"Content-Encoding", ",,"}, {"Content-Encoding", ", gzip,, br,"}, {"Content-Encoding", ", unknown-coding,,"}, {"Accept", ",text/html,"}, {"Accept-Encoding", "gzip,,br"}, {"Accept-Language", "en-*"}, {"Accept-Charset", "utf-8;q=1.1"}, {"Cache-Control", R"(max-age="60",, no-store)"}, {"Date", "Sun Nov  6 08:49:37 1994"}, {"Max-Forwards", "+1"}, {"If-Range", "\"unpaired\""}, {"If-Range", "W/\"weak\""}, {"If-None-Match", ",\"v1\","}, {"If-Modified-Since", "Sunday, 06-Nov-94 08:49:37 GMT"}, {"Range", "bytes=0-1,,"}}) {
         const std::string wire = "GET / HTTP/1.1\r\nHost: example.test\r\n" + std::string(field.name()) + ": " + std::string(field.value()) + "\r\n\r\n";
         ruvia::http1_server_request_parser incoming;
         ASSERT_TRUE(incoming.parse(wire).holds<ruvia::decode_complete>() && incoming.request().header(field.name()) == field.value());

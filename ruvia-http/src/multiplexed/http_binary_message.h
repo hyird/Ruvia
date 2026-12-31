@@ -152,6 +152,7 @@ enum class binary_connect_protocol : std::uint8_t {
     extension,
     extension_with_content_fields,
     datagrams,
+    masque,
     invalid,
 };
 

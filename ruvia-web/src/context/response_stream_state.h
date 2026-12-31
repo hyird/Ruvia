@@ -35,6 +35,8 @@ namespace ruvia {
 
 namespace detail {
 
+class http_field_snapshot;
+
 class response_stream_state final {
 public:
     explicit response_stream_state(response_send_tracker& tracker) noexcept :
@@ -174,7 +176,7 @@ public:
 
     // finish() before commit can still choose identity. After compression
     // starts, only send trailers that apply to the encoded bytes.
-    [[nodiscard]] http_response_trailer_section prepare_trailers(std::span<http_header_view> fields RUVIA_LIFETIMEBOUND, response_stream_state& response_state);
+    [[nodiscard]] http_response_trailer_section prepare_trailers(http_field_snapshot& trailers RUVIA_LIFETIMEBOUND, response_stream_state& response_state);
 
     // Applies the representation headers before the protocol-owned stream head
     // is committed. A forbidden identity fallback, including a negotiation the
