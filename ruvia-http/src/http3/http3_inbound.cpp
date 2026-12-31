@@ -101,9 +101,15 @@ int http3_connection::impl::recv_settings_callback(nghttp3_conn*, const nghttp3_
     const auto field_limit = self.raw_header_inspector_.field_limit_present() ? settings->max_field_section_size : UINT64_MAX;
     if (self.remembered_settings_) {
         const auto& remembered = *self.remembered_settings_;
+        // RFC 9204 §3.2.3: a nonzero 0-RTT capacity must be repeated exactly.
+        // nghttp3 reports zero for an omitted capacity.
+        if (remembered.qpack_max_dtable_capacity_ != 0 && settings->qpack_max_dtable_capacity != remembered.qpack_max_dtable_capacity_) {
+            (void)self.fail(http3_error_code::qpack_decoder_stream_error);
+            return NGHTTP3_ERR_CALLBACK_FAILURE;
+        }
         // RFC 9114 §7.2.4.2 also prohibits omitting a remembered non-default.
         const bool omitted_limit = field_limit == UINT64_MAX && remembered.max_field_section_size_ != UINT64_MAX;
-        if ((remembered.enable_connect_protocol_ && !settings->enable_connect_protocol) || (remembered.h3_datagram_ && !settings->h3_datagram) || omitted_limit || field_limit < remembered.max_field_section_size_ || settings->qpack_max_dtable_capacity < remembered.qpack_max_dtable_capacity_ || settings->qpack_blocked_streams < remembered.qpack_blocked_streams_) {
+        if ((remembered.enable_connect_protocol_ && !settings->enable_connect_protocol) || (remembered.h3_datagram_ && !settings->h3_datagram) || omitted_limit || field_limit < remembered.max_field_section_size_ || settings->qpack_blocked_streams < remembered.qpack_blocked_streams_) {
             (void)self.fail(http3_error_code::settings_error);
             return NGHTTP3_ERR_CALLBACK_FAILURE;
         }
@@ -256,6 +262,9 @@ int http3_connection::impl::end_headers_callback(nghttp3_conn*, std::int64_t str
                 self.reject_received_message(*stream);
                 return;
             }
+            if (result != detail::binary_response_result::informational) {
+                self.highest_final_response_id_ = (std::max)(self.highest_final_response_id_, stream_id);
+            }
             if (result == detail::binary_response_result::cancel_request) {
                 ++self.received_stream_progress_;
                 self.reject_received_message(*stream, http3_error_code::request_cancelled, fin != 0);
@@ -353,8 +362,14 @@ void http3_connection::impl::report_goaway_unprocessed(std::int64_t goaway_id) {
 
 int http3_connection::impl::shutdown_callback(nghttp3_conn*, std::int64_t id, void* user_data) noexcept {
     auto& self = *static_cast<impl*>(user_data);
+    const bool client = self.role_ == http_connection_role::client;
+    // RFC 9114 §§4.1.1, 5.2: a final response contradicts an inclusive
+    // rejection cutoff. Do not derive retry events from that GOAWAY.
+    if (client && id <= self.highest_final_response_id_) {
+        (void)self.fail(http3_error_code::id_error);
+        return NGHTTP3_ERR_CALLBACK_FAILURE;
+    }
     return callback_guard(self, [&] {
-        const bool client = self.role_ == http_connection_role::client;
         const auto cutoff = static_cast<http_stream_id>(id);
         const bool notice = cutoff == (client ? NGHTTP3_SHUTDOWN_NOTICE_STREAM_ID : NGHTTP3_SHUTDOWN_NOTICE_PUSH_ID);
         self.drain_.mark_peer_draining();

@@ -1414,6 +1414,55 @@ TEST(Ruvia, http1_connect_and_upgrade_head_preparation) {
     }
 }
 
+TEST(Ruvia, http1_switch_keeps_the_negotiated_protocol_stack_until_write) {
+    const auto incoming = ruvia::test::parse_http1_request_message("GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: transport/V1, application, other\r\n\r\n");
+    ASSERT_TRUE(incoming.complete());
+    http_response response;
+    response.header("Upgrade", "Transport/V1");
+    response.header("Upgrade", "application", http_response_header_mode::append);
+    const auto prepared = ruvia::prepare_http1_upgrade_response_head(response, incoming.state_.request());
+    ASSERT_TRUE(prepared);
+    // The prepared 101 head owns its validated fields independently, so later
+    // mutations to the source http_response cannot alter the serialized stack.
+    response.header("Upgrade", "unoffered");
+    response.header("Connection", "close");
+    response.body("not tunnel bytes");
+    ruvia::http_response_head_buffer output;
+    output.append("prefix");
+    ASSERT_TRUE(ruvia::append_http1_response_head(*prepared, output));
+    EXPECT_TRUE(output.view().starts_with("prefixHTTP/1.1 101 Switching Protocols\r\n"));
+    EXPECT_NE(output.view().find("\r\nUpgrade: Transport/V1\r\n"), std::string_view::npos);
+    EXPECT_NE(output.view().find("\r\nUpgrade: application\r\n"), std::string_view::npos);
+    EXPECT_EQ(output.view().find("unoffered"), std::string_view::npos);
+}
+
+TEST(Ruvia, http1_handoffs_cannot_acquire_http_content_after_preparation) {
+    const auto incoming = ruvia::test::parse_http1_request_message("GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: example\r\n\r\n");
+    ASSERT_TRUE(incoming.complete());
+    {
+        http_response response;
+        const auto plan = ruvia::prepare_http1_connect_response_head(response, http_protocol_version::http11);
+        ASSERT_TRUE(plan);
+        ruvia::http_response_head_buffer output;
+        for (const auto& [name, value] : std::array<std::pair<std::string_view, std::string_view>, 3>{{{"Content-Length", "0"}, {"Transfer-Encoding", "chunked"}, {"Trailer", "X-Checksum"}}}) {
+            response.header(name, value);
+            EXPECT_EQ(ruvia::append_http1_response_head(response, output, *plan), tl::unexpected(http_response_head_error::invalid_message)) << name;
+            response.remove_header(name);
+        }
+        response.body("not tunnel bytes");
+        EXPECT_EQ(ruvia::append_http1_response_head(response, output, *plan), tl::unexpected(http_response_head_error::invalid_message));
+        EXPECT_TRUE(output.view().empty());
+    }
+    for (const auto& [name, value] : std::array<std::pair<std::string_view, std::string_view>, 3>{{{"Content-Length", "0"}, {"Transfer-Encoding", "chunked"}, {"Trailer", "X-Checksum"}}}) {
+        http_response response;
+        response.header(name, value);
+        EXPECT_EQ(ruvia::prepare_http1_upgrade_response_head(response, incoming.state_.request()), tl::unexpected(http_response_head_error::invalid_message)) << name;
+    }
+    http_response with_body;
+    with_body.body("not tunnel bytes");
+    EXPECT_EQ(ruvia::prepare_http1_upgrade_response_head(with_body, incoming.state_.request()), tl::unexpected(http_response_head_error::invalid_message));
+}
+
 TEST(Ruvia, http1_interim_response_writer_formatting_aliasing_and_transaction_safety) {
     std::array<char, 256> buf{};
     const auto c100 = ruvia::prepare_http1_interim_response_head(http_interim_response_head(http_status::continue_), buf);

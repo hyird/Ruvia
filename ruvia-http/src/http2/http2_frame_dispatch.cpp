@@ -199,7 +199,9 @@ int http2_engine::on_begin_frame(const nghttp2_frame_hd& header) {
             // Even a promise nghttp2 cancels before on_begin_headers (e.g.,
             // while disabling push) rules out replay of its parent (§8.7).
             if (role_ == http_connection_role::client) {
-                if (auto* parent = streams_.find(static_cast<std::uint32_t>(header.stream_id))) {
+                const auto parent_id = static_cast<std::uint32_t>(header.stream_id);
+                highest_processed_request_id_ = (std::max)(highest_processed_request_id_, parent_id);
+                if (auto* parent = streams_.find(parent_id)) {
                     parent->mark_request_processed();
                 }
             }
@@ -439,23 +441,17 @@ void http2_engine::on_goaway_frame(const nghttp2_frame& frame) {
     // yet remain open and must be closed here.
     http_header_descriptor_storage<std::uint32_t, 512> candidates;
     if (role_ == http_connection_role::client) {
-        bool processed_above_last = false;
-        streams_.for_each([&](http2_stream_state& stream) {
-            if ((stream.id() & 1U) == 0 || stream.id() <= goaway.last_stream_id() || stream.is_aborted()) {
-                return;
-            }
-            // A response head or PUSH_PROMISE contradicts the guarantee
-            // that the associated request was unprocessed (RFC 9113 §8.7).
-            if (stream.peer_processed_request()) {
-                processed_above_last = true;
-                return;
-            }
-            candidates.append(stream.id());
-        });
-        if (processed_above_last) {
+        // A response head or PUSH_PROMISE contradicts a lower GOAWAY
+        // boundary even after its request has been retired (RFC 9113 §8.7).
+        if (highest_processed_request_id_ > goaway.last_stream_id()) {
             fail_connection(http2_error_code::protocol_error);
             return;
         }
+        streams_.for_each([&](http2_stream_state& stream) {
+            if ((stream.id() & 1U) != 0 && stream.id() > goaway.last_stream_id() && !stream.is_aborted()) {
+                candidates.append(stream.id());
+            }
+        });
     } else {
         streams_.for_each([&](http2_stream_state& stream) {
             if ((stream.id() & 1U) != 0 || stream.closed()) {
@@ -635,6 +631,11 @@ int http2_engine::before_frame_send(const nghttp2_frame& frame) {
         return 0;
     }
     const auto stream_id = static_cast<std::uint32_t>(frame.hd.stream_id);
+    if (role_ == http_connection_role::client && (stream_id & 1U) == 0) {
+        // nghttp2 can cancel an in-flight promise before on_begin_headers.
+        // It still reserved the ID and closed lower idle IDs (RFC 9113 §5.1.1).
+        highest_peer_stream_id_ = (std::max)(highest_peer_stream_id_, stream_id);
+    }
     if (owner_reset_promised_stream_id_ == stream_id) {
         owner_reset_promised_stream_id_ = 0;
         return 0;

@@ -1416,7 +1416,7 @@ ruvia::worker_cancellation_registration registration(worker, stop, cancel);
 | `[[nodiscard]] bool closed() const noexcept;` | 单 Worker 无锁：查询是否已关闭 |
 | `[[nodiscard]] std::size_t leased_count() const noexcept;` | 单 Worker 无锁：查询当前已租出尚未归还的槽位数 |
 
-- **交接**：`release()` 先以 `timed_out` 完成已到期的队首等待者，再把槽位提交给首个仍有效的等待者；无人等待时归还空闲槽位。协程在后续轮次恢复，之后的取消或 `close()` 不撤销已提交的获取。
+- **交接**：`release()` 跳过已取消或已到期的队首等待者，把槽位提交给首个仍有效的等待者；无人等待时归还空闲槽位。若 Worker 已停止准入，即使跨线程停机通知还未派发，也以 `worker_stopping` 结束排队，不再交接给排队者。协程在后续轮次恢复，之后的取消或 `close()` 不撤销已提交的获取。
 - **关闭**：`close()` 先为全部排队者确定 `closed`，再同步通知离队、于后续轮次恢复等待者。离队回调中请求取消不会改写同批其他等待者的结果。Worker 停机以 `worker_stopping` 完成队列时同理。
 - **销毁前**：不得把 `release()` 或 `close()` 的返回视为排队协程已完成；调度器须覆盖全部获取操作（含冷态与已启动）和已签发租约的寿命。
 
@@ -1429,7 +1429,7 @@ ruvia::worker_cancellation_registration registration(worker, stop, cancel);
 | `void operator&() const = delete;` | 不可取址 |
 | `~pool_lease_acquire_operation();` | 挂起后未消费即析构、异线程归还未消费的租约或在绑定 Worker 仍有效时异线程撤销排队，均触发 `std::terminate()`；冷态未排队时可跨线程释放。挂起前已就绪但未消费的租约在绑定 Worker 上自动归还 |
 | `[[nodiscard]] bool await_ready();` | 须在调度器 Worker（否则 `std::logic_error`）；依次检查 `closed`、`cancelled`、空闲槽位（同步租出）、`worker_stopping`、`timed_out` |
-| `[[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation);` | 以原截止期再次按 `await_ready()` 的顺序检查；期间归还槽位或关闭池可直接完成，不排队、不触发离队通知。仍须等待时排队并布置截止期与取消 |
+| `[[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation);` | 布置截止期与取消后才入队，以原截止期再次检查。期间归还槽位或关闭池可直接完成，不排队、不触发离队通知。建立等待失败时抛出原异常，不占用槽位 |
 | `[[nodiscard]] wait_result<pool_lease> await_resume() noexcept;` | 唯一租约，或 `closed` / `worker_stopping` / `timed_out` / `cancelled` |
 | `void set_on_leave(function_ref<void() noexcept> callback) & noexcept;` | 借用回调目标，可用 `function_ref<void() noexcept>::from_member<&observer::notify>(target)` 绑定成员函数。排队者在交接、取消、超时、关闭或停机时，于所属 Worker 投递协程恢复前同步调用至多一次。未排队直接完成、冷丢弃或建立等待时抛异常不通知 |
 

@@ -220,11 +220,14 @@ bool http3_raw_header_inspector::decode_qpack_span(bidi_stream_state& stream, st
 }
 
 void http3_raw_header_inspector::inspect_qpack_headers(bidi_stream_state& stream, std::span<const std::byte> bytes, bool frame_ended) {
-    if (stream.read_aborted_ || (bytes.empty() && !frame_ended)) {
+    if (stream.read_aborted_) {
         return;
     }
-    if (protocol_error_ < 0) {
-        stream.rejected_ = true;
+    // The scanner emits an empty slice only for a zero-length frame.
+    // Even empty trailers need a QPACK prefix (RFC 9204 §4.5.1); a
+    // previous blocked section cannot supply it.
+    if (bytes.empty()) {
+        record_protocol_error(NGHTTP3_ERR_QPACK_DECOMPRESSION_FAILED);
         return;
     }
 
@@ -344,6 +347,12 @@ void http3_raw_header_inspector::inspect_origin(std::span<const std::byte> bytes
             bytes = bytes.subspan(1);
             if (++frame.prefix_bytes_ < 2) {
                 continue;
+            }
+            // RFC 9114 §7.1: the nested length must fit this ORIGIN frame,
+            // including bytes still to arrive after the current slice.
+            if (frame.length_ > bytes.size() + control_scanner_.remaining_payload()) {
+                record_protocol_error(NGHTTP3_ERR_H3_FRAME_ERROR);
+                return;
             }
             if (frame.length_ > settings_.max_field_section_size_ - frame.total_) {
                 record_protocol_error(NGHTTP3_ERR_H3_EXCESSIVE_LOAD);
@@ -606,7 +615,7 @@ int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span
             }
         }
     };
-    stream->frame_scanner_.scan(bytes, frame_callback, [this, stream, accepts_promise, &input](std::uint64_t type, std::span<const std::byte> payload, bool frame_ended) {
+    input.trailing_bytes_ = stream->frame_scanner_.scan(bytes, frame_callback, [this, stream, accepts_promise, &input](std::uint64_t type, std::span<const std::byte> payload, bool frame_ended) {
         if (type == static_cast<std::uint64_t>(http3_frame_type::headers)) {
             inspect_qpack_headers(*stream, payload, frame_ended);
         } else if (type == static_cast<std::uint64_t>(http3_frame_type::data) && !stream->blocked_) {
@@ -615,7 +624,7 @@ int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span
             inspect_push_id(stream->frame_scanner_, payload, input);
             return false;
         }
-        return true;
+        return protocol_error_ == 0;
     });
     if (input.deferred_bytes_ != 0 && !stream->frame_scanner_.deferred_push_length_) {
         stream->frame_scanner_.deferred_push_length_ = bytes[bytes.size() - input.deferred_bytes_];

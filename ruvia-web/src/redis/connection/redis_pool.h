@@ -115,7 +115,7 @@ private:
     using admission_type = pipeline_admission<shared_member, shared_event, pipeline_depth>;
 
     struct shared_member final : admission_type::request {
-        shared_member(redis_pool& pool, redis_request_wire wire, redis_reply_target target, const operation_deadline& operation_timeout_value, const stop_token& stop_token_value);
+        shared_member(redis_pool& pool, redis_request_wire wire, redis_reply_target target, const operation_deadline& operation_timeout_value, stop_token stop_token_value);
         ~shared_member();
 
         shared_member(const shared_member&) = delete;

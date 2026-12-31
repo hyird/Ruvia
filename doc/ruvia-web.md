@@ -1650,6 +1650,7 @@ inline void user_routes(ruvia::routes& r) {
 - **中间件顺序**：宿主 `use<T>()` / 命中的 `use_at<T>()` → 顶层 `routes::use(...)` → 外层到内层 `group(...)` 修饰符与 `route_group::use(...)` → 路由自身模板与尾随修饰符 →（可选自动 `json_body<M>`）→ 处理器。
 - **匹配阶段约束**：例如 `r.group("/api/v1/:admin", ruvia::where("admin", is_admin_path), [](auto& g) { ... })`。返回 `false` 等价于该候选路由不存在，先于中间件、正文上限及升级端点选择；`HEAD` 回退、`405` 和自动 `OPTIONS` 也只考虑匹配的路由。
 - **扩展方法**：`add(method, path, handler, ...)` 按精确线上 token 路由（区分大小写）。非法 token 和 `CONNECT` 在注册时抛 `std::invalid_argument`；隧道须用 `connect()` 或 `connect_protocol()`。扩展方法只接受静态路径，405 与 `OPTIONS` 的 `Allow` 按 token 字典序列出该路径的扩展方法。
+- **`QUERY`**：用 `add("QUERY", path, handler)` 注册。按 [RFC 10008 §§2–2.1](https://www.rfc-editor.org/rfc/rfc10008.html#section-2) 视为安全且幂等；即使请求体为空，缺失或语法无效的 `Content-Type` 也在分派前按 `400` 拒绝。处理器负责检查资源是否支持该类型（不支持可回 `415`），并对内容与声明不一致的请求返回 `4xx`，不可猜测类型代替声明。
 - **CONNECT 隧道**：`connect(authority, handler, ...)` **仅在顶层 `ruvia::routes` 上提供**（不在 `route_group` 上），先匹配 `host:port`，未命中才回退到 `"*"`，与声明顺序无关。匹配与检重都按规范主机和端口数值比较，例如 `EXAMPLE.test:0443` 与 `example.test:443` 等价。`connect_protocol(protocol, path, handler, ...)` 按协议和路径匹配，协议须为非空 HTTP token，拒绝保留给 WebSocket 的 `websocket`（不区分大小写），`"connect-udp"` 自动启用 HTTP Datagram。组前缀只作用于升级协议隧道路径；组级中间件总会运行。
 
 #### 6.1.3 `ruvia::routes`、`ruvia::route_group` 与 `route_configurator`
@@ -2252,7 +2253,7 @@ ruvia::task<void> bundle(ruvia::stream_context& stream, ruvia::shared_bytes titl
 | --- | --- |
 | `const connection_info& connection() const noexcept` | 请求级连接元数据（访问成员按需包含 [`"ruvia/connection_info.h"`](#api-connection-info-h)） |
 | `std::shared_ptr<void> connection_state() const noexcept` | 复制 `connection_open_` 返回状态的共享所有权 |
-| `bool early_data() const noexcept` | 请求是否可能被重放：本跳实际使用 0-RTT，或请求头出现 `Early-Data`（即使为空、非法或重复）。子请求继承该标记。它不是本跳 TLS 握手状态的证明。除 `GET`、`HEAD`、`OPTIONS`、`TRACE` 外，框架在进入应用前直接返回 `425`，不调用错误处理器（[RFC 8470 §5.1](https://www.rfc-editor.org/rfc/rfc8470.html#section-5.1)） |
+| `bool early_data() const noexcept` | 请求是否可能被重放：本跳实际使用 0-RTT，或请求头出现 `Early-Data`（即使为空、非法或重复）。子请求继承该标记。它不是本跳 TLS 握手状态的证明。除 `GET`、`HEAD`、`OPTIONS`、`TRACE`、`QUERY` 外，框架在进入应用前直接返回 `425`，不调用错误处理器（[RFC 8470 §5.1](https://www.rfc-editor.org/rfc/rfc8470.html#section-5.1)） |
 | `void abort() const noexcept` | 立即关闭整个底层传输（含 HTTP/2、HTTP/3 全部流） |
 | `task<void> inform(const http_interim_response_head& response, operation_options operation = {}) const` | 仅 `http_context_transport`：发送 1xx 临时响应头（如 `103 Early Hints`）；传输写失败抛 `std::system_error`（不经 `on_error`），HTTP/2、HTTP/3 的单流复位不结束连接 |
 | `bool push(http_request_head_view request) const` | 仅 `http_context_transport`：在本 HTTP/2 连接排入推送承诺；对端禁用推送或本端无可用流槽时返回 `false`。请求非法、指示 `Cache-Control: no-store` 或超过当前出站字段上限时抛 `std::invalid_argument`。首次响应头（含 1xx）未取得对端并发额度时仅取消该推送流，不影响父请求，`inform()` 报告 `connection_reset`（见[推送提交规则](ruvia-http.md#api-http2-connection-h)） |
@@ -3238,7 +3239,7 @@ ruvia::task<void> echo(ruvia::upgraded_context&, ruvia::websocket& ws) {
 
 把一条数据消息拆成多帧发送（RFC 6455 §5.4）。
 
-- **独占数据通道**：`finish()` 完成前 `text()`、`binary()`、`send_borrowed()` 与再次 `begin_*()` 抛 `std::logic_error`；`ping()`、`pong()`、`close()` 与自动控制帧可插在分片之间，分片操作与它们共用写通道并接受相同的 `operation_options`。
+- **独占数据通道**：`finish()` 完成前 `text()`、`binary()`、`send_borrowed()` 与再次 `begin_*()` 抛 `std::logic_error`。先前创建的整条消息发送任务若在分片期间启动，或已结束消息的 `write()` / `finish()` 任务延迟到下一条消息才启动，也抛 `std::logic_error`，不写入当前消息。`ping()`、`pong()`、`close()` 与自动控制帧可插在分片之间，分片操作与它们共用写通道并接受相同的 `operation_options`。
 - **压缩**：压缩消息的分片延续同一条 `permessage-deflate` 流。
 - **未完成析构即断连**：销毁或显式 `abort()` 尚未 `finish()` 的 `websocket_message_writer` 会**立即 `abort()` 中止整条 `websocket` 传输连接**（因对端无法判定半截分片消息边界）；写入器借用 `websocket` 并随之失效。
 
@@ -3823,7 +3824,7 @@ ruvia::app().install(ruvia::use_http_client({
 | --- | --- | --- | --- |
 | `max_concurrent_streams_` | `positive_size` | `100` | 每连接并发流 |
 | `max_alt_svc_entries_` | `positive_size` | `16` | 跨路由 Alt-Svc 缓存容量。单批通告超出容量时优先保留靠前候选；跨路由最久未用先淘汰。重新通告时移动旧记录并保留失败退避。过期与退避均使用单调时钟，超出时钟范围时饱和到最大时间点 |
-| `enable_early_data_` | `bool` | `false` | 启用 0-RTT；仅在首次尝试时，对允许重放、无正文、非上传、非隧道且未指定 `fresh_connection_` 的 `GET` / `HEAD` / `OPTIONS` / `TRACE` 提前发送。`field_source_ == forwarded` 或带 `Early-Data` 字段时不提前发送 |
+| `enable_early_data_` | `bool` | `false` | 启用 0-RTT；仅在首次尝试时，对允许重放、无正文、非上传、非隧道且未指定 `fresh_connection_` 的 `GET` / `HEAD` / `OPTIONS` / `TRACE` / `QUERY` 提前发送。`field_source_ == forwarded` 或带 `Early-Data` 字段时不提前发送 |
 | `max_datagram_bytes_` | `positive_size` | `1350` | 数据报大小上限 |
 | `max_stream_output_bytes_` | `positive_size` | `256 * 1024` | 每流待确认输出上限 |
 

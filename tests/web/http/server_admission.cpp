@@ -108,6 +108,26 @@ std::string status_codes(std::string_view out) {
     return codes;
 }
 
+TEST(Ruvia, http1_admission_query_requires_media_type_before_continue_or_dispatch) {
+    ruvia::test::standalone_server_runner server([](ruvia::router& router) {
+        router.routes([](ruvia::routes& routes) {
+            routes.add("QUERY", "/search", &admission_controller::upload);
+            routes.add("query", "/search", &admission_controller::plain);
+        });
+    });
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    const auto send = [&](std::string_view method, std::string_view fields_and_body) {
+        return ruvia::test::exchange(io, server.endpoint(), std::string(method) + " /search HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n" + std::string(fields_and_body));
+    };
+    EXPECT_EQ(status_codes(send("QUERY", "\r\n")), "400");
+    EXPECT_EQ(status_codes(send("QUERY", "Expect: 100-continue\r\nContent-Length: 1\r\n\r\nx")), "400");
+    EXPECT_EQ(status_codes(send("QUERY", "Content-Type: invalid\r\n\r\n")), "400");
+    const auto accepted = send("QUERY", "Early-Data: 1\r\nContent-Type: application/sql\r\nContent-Length: 8\r\n\r\nSELECT 1");
+    EXPECT_TRUE(accepted.starts_with("HTTP/1.1 200 ") && accepted.ends_with("uploaded"));
+    EXPECT_EQ(status_codes(send("query", "\r\n")), "200");
+    server.finish();
+}
+
 TEST(Ruvia, http1_admission_406_rate_limit_phase_timeouts_and_error_non_renegotiation) {
     decltype(auto) io = ruvia::test::new_test_io_context();
 

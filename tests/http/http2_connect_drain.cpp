@@ -449,6 +449,30 @@ TEST(Ruvia, http2_drain_finish_client_and_error_contracts) {
     }
 }
 
+TEST(Ruvia, http2_goaway_cannot_exclude_a_retired_processed_request) {
+    for (const bool push : {false, true}) {
+        http2_pair peers({.enable_push_ = true});
+        ASSERT_EQ(peers.send_request(), 1U);
+        drain_events(peers.server_);
+        ASSERT_EQ(peers.send_request(), 3U);
+        drain_events(peers.server_);
+        if (push) {
+            const auto promise = push_promise_frame(3, 2, request_block("GET", "/asset"));
+            ASSERT_EQ(feed_and_log(peers.client_, promise).log_.sequence_, "P");
+            ASSERT_EQ(peers.client_.submit_reset(3, ruvia::http2_error_code::cancel), ruvia::http_submit_status::accepted);
+        } else {
+            const auto response = make_frame(ruvia::http2_frame_type::headers, flag_end_headers | flag_end_stream, 3, status_block("200"));
+            ASSERT_EQ(feed_and_log(peers.client_, response).log_.sequence_, "HE");
+        }
+        // The peer already processed request 3. Its contradictory GOAWAY
+        // cannot authorize a retry of request 1 just because 3 was retired.
+        const auto result = feed_and_log(peers.client_, goaway_frame_wire(0));
+        EXPECT_EQ(result.status_, ruvia::http2_feed_status::protocol_failure);
+        EXPECT_EQ(peers.client_.connection_error(), ruvia::http2_error_code::protocol_error);
+        EXPECT_TRUE(result.log_.unprocessed_.empty());
+    }
+}
+
 TEST(Ruvia, http2_client_descending_goaway_retries_only_unprocessed_requests) {
     using error_code = ruvia::http2_error_code;
     using submission = tl::expected<ruvia::http_stream_id, ruvia::http_submit_status>;

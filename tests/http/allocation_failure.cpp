@@ -458,6 +458,29 @@ TEST(Ruvia, cors_assignment_and_preflight_preserve_grants_on_allocation_failure)
     }
 }
 
+TEST(Ruvia, http1_upgrade_allocation_failure_preserves_the_original_response) {
+    SKIP_IF_MSVC_DEBUG_PROXIES();
+    http1_server_request_parser parser;
+    ASSERT_TRUE(parser.parse("GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: example-protocol-with-a-long-name/V1\r\n\r\n").holds<decode_complete>());
+    http_response response;
+    response.header("X-Trace", "original");
+    std::optional<http1_upgrade_response_head> head;
+    retry_each_bad_alloc([&] {
+        auto prepared = prepare_http1_upgrade_response_head(response, parser.request());
+        if (prepared) {
+            head.emplace(std::move(*prepared));
+        }
+    }, [&] {
+        EXPECT_EQ(response.status(), http_status::ok);
+        EXPECT_EQ(response.headers().size(), 1U);
+        EXPECT_EQ(response.header("X-Trace"), "original");
+    });
+    ASSERT_TRUE(head);
+    http_response_head_buffer wire;
+    ASSERT_TRUE(append_http1_response_head(*head, wire));
+    EXPECT_NE(wire.view().find("\r\nUpgrade: example-protocol-with-a-long-name/V1\r\n"), std::string_view::npos);
+}
+
 TEST(Ruvia, connect_challenge_allocation_failure_keeps_the_head_retryable) {
     http_response response;
     constexpr std::string_view challenge = "Example a=1, b=2, c=3, d=4, e=5, f=6, g=7, h=8, i=9, j=10";

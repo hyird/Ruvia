@@ -3,7 +3,6 @@
 #include <cstddef>
 #include <memory>
 #include <new>
-#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -118,11 +117,11 @@ task<void> verify_zero_alloc_spawn_and_stop_source(const worker_ref& worker) {
     EXPECT_FALSE(second_stop);
 }
 
-template <typename operation_type>
-struct fail_wait_registration final {
-    operation_type& operation_;
+struct lease_timer_setup final {
+    pool_lease_acquire_operation& operation_;
     stop_source& fallback_stop_;
-    function_ref<void()> publish_;
+    function_ref<void()> reenter_;
+    bool fail_;
 
     [[nodiscard]] bool await_ready() {
         const bool ready = operation_.await_ready();
@@ -137,37 +136,32 @@ struct fail_wait_registration final {
                 before_allocation = nullptr;
             }
         } clear;
-        before_allocation = publish_;
-        fail_allocation = true;
+        auto& fallback = fallback_stop_;
+        before_allocation = reenter_;
+        fail_allocation = fail_;
         const bool suspended = operation_.await_suspend(continuation);
-        if (std::exchange(fail_allocation, false)) {
-            ADD_FAILURE() << "wait registration did not reach the injected allocation failure";
-            fallback_stop_.request_stop();
+        if (suspended) {
+            fail_allocation = false;
+            before_allocation = nullptr;
+            ADD_FAILURE() << "timer setup neither failed nor observed the returned slot";
+            fallback.request_stop();
         }
         return suspended;
     }
 
-    decltype(auto) await_resume() {
+    wait_result<pool_lease> await_resume() {
         return operation_.await_resume();
     }
 };
 
-template <typename operation_type>
-task<std::optional<decltype(std::declval<operation_type&>().await_resume())>> try_failing_registration(
-    operation_type& operation, stop_source& fallback_stop, function_ref<void()> publish) {
-    try {
-        co_return co_await fail_wait_registration{operation, fallback_stop, publish};
-    } catch (const std::bad_alloc&) {
-        co_return std::nullopt;
-    }
-}
-
 constexpr auto pending_deadline = (std::chrono::steady_clock::time_point::max)();
 
 task<void> verify_lease_registration_failure(const worker_ref& worker) {
-    // Timer setup can reenter. A handoff already committed then takes
-    // precedence over the allocation error.
-    for (const bool committed : {false, true}) {
+    // Exercise successful registration last: it grows the timer heap.
+    enum class setup { fail,
+        release_and_fail,
+        release };
+    for (const auto scenario : {setup::fail, setup::release_and_fail, setup::release}) {
         pool_lease_scheduler scheduler(1, worker);
         auto held = scheduler.try_acquire().value();
         const auto index = held.slot();
@@ -181,17 +175,19 @@ task<void> verify_lease_registration_failure(const worker_ref& worker) {
         const auto release = [&held] {
             held.release();
         };
-        auto result = co_await try_failing_registration(wait, fallback_stop, committed ? function_ref<void()>(release) : nullptr);
-        EXPECT_EQ(result.has_value(), committed);
-        EXPECT_EQ(departures, committed ? 1 : 0);
-        if (result) {
-            EXPECT_TRUE(result->has_value());
-            if (result->has_value()) {
-                EXPECT_EQ(result->value().slot(), index);
-                result.reset();
-            }
-        } else if (!committed) {
+        const auto reenter = scenario == setup::fail ? nullptr : function_ref<void()>(release);
+        try {
+            const auto grant = co_await lease_timer_setup{wait, fallback_stop, reenter, scenario != setup::release};
+            EXPECT_EQ(scenario, setup::release);
+            EXPECT_EQ(grant.value().slot(), index);
+        } catch (const std::bad_alloc&) {
+            EXPECT_NE(scenario, setup::release);
+        }
+        EXPECT_EQ(departures, 0);
+        if (scenario == setup::fail) {
             release();
+        } else {
+            EXPECT_FALSE(held.valid());
         }
         fallback_stop.request_stop();
         const auto reused = scheduler.try_acquire();
@@ -291,6 +287,6 @@ TEST(Ruvia, queued_admission_survives_allocation_pressure_and_rolls_back_failed_
     ruvia::test::scoped_spawn_allocation_tests::run_registration_failure_test(ruvia::test::scoped_spawn_allocation_tests::verify_fifo_registration_failure);
 }
 
-TEST(Ruvia, pool_lease_prefers_committed_handoff_over_timer_arm_failure) {
+TEST(Ruvia, pool_lease_does_not_publish_before_timer_registration_succeeds) {
     ruvia::test::scoped_spawn_allocation_tests::run_registration_failure_test(ruvia::test::scoped_spawn_allocation_tests::verify_lease_registration_failure);
 }

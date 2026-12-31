@@ -13,18 +13,26 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/http_content_length.h"
+#include "ruvia/http_request_expectation.h"
 
 namespace ruvia {
 
-// RFC 9110 sender requirements when a request carries content. Explicit
-// zero-length framing does not create content; recipients frame it separately.
+// Sender requirements for the indicated content. Explicit zero-length
+// framing does not create content, but QUERY still needs a media type.
 enum class http_request_content_semantics : std::uint8_t {
     no_additional_requirements,
     forbidden,
     content_type_required,
 };
 
-[[nodiscard]] constexpr http_request_content_semantics classify_http_request_content_semantics(std::string_view method) noexcept {
+[[nodiscard]] constexpr http_request_content_semantics classify_http_request_content_semantics(std::string_view method, http_request_content_indication content = http_request_content_indication::will_follow) noexcept {
+    // RFC 10008 §2: the media type is part of the query itself.
+    if (method == "QUERY") {
+        return http_request_content_semantics::content_type_required;
+    }
+    if (content == http_request_content_indication::no_content) {
+        return http_request_content_semantics::no_additional_requirements;
+    }
     if (method == "CONNECT" || method == "TRACE") {
         return http_request_content_semantics::forbidden;
     }

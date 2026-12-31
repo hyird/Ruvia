@@ -5,9 +5,14 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
+#include <asio/buffer.hpp>
+#include <asio/error.hpp>
 #include <asio/ip/tcp.hpp>
+#include <asio/read.hpp>
+#include <asio/write.hpp>
 #include <gtest/gtest.h>
 
 #include "ruvia/asio_bridge.h"
@@ -47,6 +52,8 @@ TEST(Ruvia, websocket_session_runs_over_caller_owned_tcp_sockets) {
             {
                 auto unread = ws.read();
                 (void)unread;
+                const auto first = co_await ws.read();
+                EXPECT_TRUE(first && *first && (*first)->text() == "first");
                 auto msg = co_await ws.read();
                 if (!msg || !*msg) {
                     throw std::runtime_error("WebSocket message expected");
@@ -76,7 +83,18 @@ TEST(Ruvia, websocket_session_runs_over_caller_owned_tcp_sockets) {
                 const std::string r(reason);
                 return sess.close({.reason_ = r});
             }();
-            EXPECT_TRUE((co_await ws.text("composed")).has_value());
+            auto first = ws.begin_text();
+            auto stale = first.write("stale");
+            EXPECT_TRUE((co_await std::move(first).finish("first")).has_value());
+            auto whole = ws.text("other");
+            auto borrowed = ws.send_borrowed(ruvia::websocket_message::borrow(ruvia::websocket_opcode::text, "borrowed"));
+            auto current = ws.begin_text();
+            EXPECT_TRUE((co_await current.write("com")).has_value());
+            EXPECT_THROW((void)co_await std::move(whole), std::logic_error);
+            EXPECT_THROW((void)co_await std::move(borrowed), std::logic_error);
+            EXPECT_THROW((void)co_await std::move(stale), std::logic_error);
+            EXPECT_TRUE((co_await ws.ping("between")).has_value());
+            EXPECT_TRUE((co_await std::move(current).finish("posed")).has_value());
             if (auto reply = co_await ws.read(); reply && *reply) {
                 out.emplace((*reply)->text());
             }
@@ -92,6 +110,32 @@ TEST(Ruvia, websocket_session_runs_over_caller_owned_tcp_sockets) {
     };
     ruvia::test::run_worker_tasks(att, serve(srv_sock, srv_end, close_reason), connect(cli_sock, echoed, cli_end, close_reason));
     EXPECT_TRUE(echoed == "composed" && srv_end == ruvia::websocket_termination::peer_close && cli_end == ruvia::websocket_termination::local_close);
+}
+
+TEST(Ruvia, websocket_session_closes_native_transport_after_protocol_failure) {
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    auto att = ruvia::worker_attachment(io);
+    auto [srv_sock, cli_sock] = make_socket_pair(io);
+    // An unmasked client frame must fail the connection without waiting
+    // for another read, a peer Close or destruction of the socket owner.
+    asio::write(cli_sock, asio::buffer(std::string_view("\x81\x00", 2)));
+    auto serve = [](asio::ip::tcp::socket& server) -> ruvia::task<void> {
+        ruvia::native_duplex_byte_transport<asio::ip::tcp::socket> transport(server);
+        ruvia::websocket_runtime session(transport.transport(), ruvia::worker_ref::current(), {});
+        auto ws = session.open();
+        const auto read = co_await ws.read();
+        EXPECT_TRUE(read.has_value() && !read->has_value());
+        EXPECT_EQ(ws.termination(), ruvia::websocket_termination::protocol_error);
+        EXPECT_FALSE(server.is_open());
+        co_await session.join();
+    };
+    ruvia::test::run_worker_tasks(att, serve(srv_sock));
+    ASSERT_FALSE(srv_sock.is_open());
+    std::string response;
+    std::error_code ec;
+    asio::read(cli_sock, asio::dynamic_buffer(response), ec);
+    EXPECT_EQ(ec, asio::error::eof);
+    EXPECT_EQ(response, "\x88\x02\x03\xea");
 }
 
 TEST(Ruvia, websocket_session_retires_unawaited_close_and_join_cold_tasks_on_teardown) {

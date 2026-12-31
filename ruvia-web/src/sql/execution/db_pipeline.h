@@ -160,7 +160,7 @@ public:
     using state_type = db_pipeline_state<io_type>;
     using admission_type = pipeline_admission<db_pipeline_member, db_pipeline_event, db_pipeline_depth>;
 
-    db_pipeline_member(state_type& state, db_rows* rows, const stop_token& stop_token_value, db_statement_commit* commit);
+    db_pipeline_member(state_type& state, db_rows* rows, stop_token stop_token_value, db_statement_commit* commit);
     ~db_pipeline_member();
 
     db_pipeline_member(const db_pipeline_member&) = delete;
@@ -359,8 +359,8 @@ namespace ruvia::detail {
 }
 
 template <typename io_type>
-db_pipeline_member<io_type>::db_pipeline_member(state_type& state, db_rows* rows, const stop_token& stop_token_value, db_statement_commit* commit) :
-    admission_type::request(state.admission_, stop_token_value),
+db_pipeline_member<io_type>::db_pipeline_member(state_type& state, db_rows* rows, stop_token stop_token_value, db_statement_commit* commit) :
+    admission_type::request(state.admission_, std::move(stop_token_value)),
     state_(state),
     rows_(rows),
     commit_(commit) {
@@ -946,7 +946,7 @@ task<result_type> run_pipelined(typename db_pipeline_state<io_type>::pool_type& 
     auto statement = io_type::prepare(sql, std::span<const db_value>(params), policy);
     auto& pipeline = pool.state();
     auto output = db_result_access::make_result();
-    member_type member(pipeline, returns_rows ? &output : nullptr, options.stop_token_, commit);
+    member_type member(pipeline, returns_rows ? &output : nullptr, std::move(options.stop_token_), commit);
 
     // Waiting for admission is bounded like acquiring a lease.
     member.admit(timeout.constrained_by(pool.config().acquire_timeout_));

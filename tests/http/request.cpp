@@ -957,7 +957,7 @@ TEST(Ruvia, http_methods_and_expectations) {
     for (const std::string_view bad : std::array<std::string_view, 4>{"", "BAD METHOD", "BAD(METHOD", std::string_view("BAD\x01METHOD", 10)}) {
         EXPECT_FALSE(is_valid_http_method_token(bad));
     }
-    for (const auto& [m, safe, idem] : std::array<std::tuple<std::string_view, bool, bool>, 11>{{{"GET", true, true}, {"HEAD", true, true}, {"OPTIONS", true, true}, {"TRACE", true, true}, {"PUT", false, true}, {"DELETE", false, true}, {"POST", false, false}, {"PATCH", false, false}, {"CONNECT", false, false}, {"CUSTOM", false, false}, {"get", false, false}}}) {
+    for (const auto& [m, safe, idem] : std::array<std::tuple<std::string_view, bool, bool>, 13>{{{"GET", true, true}, {"HEAD", true, true}, {"OPTIONS", true, true}, {"TRACE", true, true}, {"QUERY", true, true}, {"query", false, false}, {"PUT", false, true}, {"DELETE", false, true}, {"POST", false, false}, {"PATCH", false, false}, {"CONNECT", false, false}, {"CUSTOM", false, false}, {"get", false, false}}}) {
         EXPECT_TRUE(is_http_method_safe(m) == safe && is_http_method_idempotent(m) == idem) << m;
     }
 

@@ -152,7 +152,7 @@ public:
     // Whether a buffered response writes payload bytes after this head: its
     // method/status permit a body and the representation is non-empty.
     [[nodiscard]] constexpr bool send_body() const noexcept {
-        return detail::http_buffered_response_sends_body(body_plan_, framing_.content_length());
+        return detail::http_buffered_response_sends_body(body_plan_, framing().content_length());
     }
 
 private:
@@ -197,7 +197,8 @@ private:
 // framing: an application Transfer-Encoding is accepted only as exactly
 // `chunked` (OWS and ASCII case aside) and is replaced by the plan's framing;
 // any other value returns invalid_message. A 101 or 426 must still advertise
-// an Upgrade protocol at serialization; a 101 cannot also signal close.
+// an Upgrade protocol at serialization; a 101 must retain the prepared
+// protocol stack and cannot also signal close.
 // A 401 or 407 requires a WWW-Authenticate or Proxy-Authenticate challenge,
 // respectively. A 405 requires Allow, which may be empty.
 // A 206 representation requires a satisfied Content-Range matching the
@@ -334,15 +335,9 @@ private:
 // the complete request body before streaming passes `complete`; the parser's
 // body plan still describes the original request framing, so planning for an
 // unread body passes `body_plan_.consumption_if_unread()`.
-[[nodiscard]] inline http1_response_stream_plan plan_http1_response_stream(const http_request& request, http1_request_connection_plan connection_plan, http1_close_policy close_policy, http1_request_body_consumption consumption) noexcept {
-    const auto framing = request.protocol_version() == http_protocol_version::http11 ? http1_framing_kind::chunked : http1_framing_kind::close_delimited;
-    // A separately planned connection need not have come from the parser.
-    const auto method = request.known_method();
-    if (method == http_known_method::connect) {
-        connection_plan = connection_plan.with_tunnel_request();
-    }
-    return http1_response_stream_plan(framing, apply_request_body_consumption(connection_plan, consumption), close_policy, method);
-}
+// An independent connection plan can require closure, never override a
+// request that does not permit persistence (RFC 9112 §§9.3, 9.6).
+[[nodiscard]] http1_response_stream_plan plan_http1_response_stream(const http_request& request, http1_request_connection_plan connection_plan, http1_close_policy close_policy, http1_request_body_consumption consumption) noexcept;
 
 [[nodiscard]] inline http1_response_stream_plan plan_http1_response_stream(const http1_parsed_request& parsed_value, http1_close_policy close_policy, http1_request_body_consumption consumption) noexcept {
     return plan_http1_response_stream(parsed_value.request_, parsed_value.connection_plan_, close_policy, consumption);
@@ -409,7 +404,7 @@ private:
     prepared_http1_response_stream(http_response response, http_response_stream_commit_plan commit_plan, http1_response_head_plan response_head_plan, http1_request_connection_plan connection_plan) noexcept :
         response_(std::move(response)),
         commit_plan_(commit_plan),
-        response_head_plan_(response_head_plan),
+        response_head_plan_(std::move(response_head_plan)),
         connection_plan_(connection_plan) {}
 
     http_response response_;

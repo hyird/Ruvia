@@ -88,8 +88,8 @@ struct redis_pool::shared_slot_group final {
     bool closing_{false};
 };
 
-redis_pool::shared_member::shared_member(redis_pool& pool, redis_request_wire wire, redis_reply_target target, const operation_deadline& operation_timeout_value, const stop_token& stop_token_value) :
-    request(pool.admission_, stop_token_value),
+redis_pool::shared_member::shared_member(redis_pool& pool, redis_request_wire wire, redis_reply_target target, const operation_deadline& operation_timeout_value, stop_token stop_token_value) :
+    request(pool.admission_, std::move(stop_token_value)),
     pool_(pool),
     wire_(std::move(wire)),
     operation_timeout_(operation_timeout_value),
@@ -612,7 +612,7 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
 }
 
 task<void> redis_pool::execute_shared_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, stop_token stop_token_value) {
-    shared_member member(*this, std::move(wire), target, operation_timeout_value, stop_token_value);
+    shared_member member(*this, std::move(wire), target, operation_timeout_value, std::move(stop_token_value));
     member.admit(operation_timeout_value.constrained_by(config_.acquire_timeout_));
     auto outcome = co_await shared_member::wait{member};
     if (outcome == shared_event::leased) {

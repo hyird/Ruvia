@@ -217,8 +217,9 @@ private:
     bool authorized_by_if_range_{false};
 };
 
-// Call after normal request checks, before processing request content or
-// performing the method, with the target resource's current representation.
+// Call after normal request checks with the selected representation, before
+// performing the method. For QUERY, select the equivalent resource using the
+// query content and metadata first (RFC 10008 §§2.2, 2.6).
 // The method must be supported and allowed. For extensions, the caller must
 // establish that it selects or modifies that representation; non-representation
 // extensions and extensions redefining conditional semantics are outside this API.

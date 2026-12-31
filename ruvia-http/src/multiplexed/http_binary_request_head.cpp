@@ -269,10 +269,7 @@ bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http
     if (materialized > max_http_header_fields || (materialized == max_http_header_fields && !has_host && authority_ && binary_authority_can_supply_host(scheme, *authority_)) || (websocket && !websocket->client_offers_valid())) {
         return false;
     }
-    if (content == http_request_content_indication::no_content) {
-        return true;
-    }
-    const auto semantics = classify_http_request_content_semantics(request_.method_);
+    const auto semantics = classify_http_request_content_semantics(request_.method_, content);
     return semantics != http_request_content_semantics::forbidden && (source == http_request_field_source::forwarded || semantics != http_request_content_semantics::content_type_required || fields.seen(http_field_kind::content_type));
 }
 

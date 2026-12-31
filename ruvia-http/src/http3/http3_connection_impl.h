@@ -192,6 +192,8 @@ public:
         write_phase write_phase_{write_phase::open};
         stream_disposition disposition_{stream_disposition::normal};
         bool early_data_{false};
+        // QUIC FIN can precede HTTP message completion while QPACK is blocked.
+        bool received_fin_{false};
 
         // The first abort owns the close source, even if QUIC later reports
         // an error on the opposite half or echoes a local cancellation.
@@ -480,6 +482,8 @@ public:
     detail::c_callback_failure_slot callback_error_;
     detail::http_drain_state drain_;
     detail::http_stream_reset_budget reset_budget_;
+    // Response streams can retire or finish out of order before a peer GOAWAY.
+    std::int64_t highest_final_response_id_{-1};
     bool request_ids_exhausted_{false};
     bool packet_input_{false};
     bool suppress_transport_callbacks_{false};

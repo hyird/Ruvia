@@ -564,6 +564,12 @@ task<tl::expected<std::optional<websocket_message>, std::error_code>> websocket_
                         if (ending || event->ping() != nullptr) {
                             write_guard.note_write();
                             co_await flush_protocol_output_now();
+                            // A failed connection has no closing handshake to
+                            // finish (RFC 6455 §7.1.7). Multiplexed writes have
+                            // already ended the stream; never reset their FIN.
+                            if (event->protocol_error() != nullptr && transport_.traits().native_stream_) {
+                                close_stream();
+                            }
                         }
                     }
                 }

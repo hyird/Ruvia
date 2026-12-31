@@ -133,7 +133,7 @@ public:
         client_path_{loopback_endpoint(50000), loopback_endpoint(443)},
         server_path_{loopback_endpoint(443), loopback_endpoint(50000)},
         client_initial_dcid_(ruvia::test::http3_test_random_connection_id(18)),
-        client_tls_(identity.ca_file_, "localhost", ticket),
+        client_tls_(identity.ca_file_, "localhost", ticket, ticket && ticket->permits_early_data()),
         server_tls_(ruvia::http3_quic_tls_session::server(*identity.context_.native_handle())) {
         client_.emplace(ruvia::http3_quic_connection::client({
             .transport_ = {
@@ -150,6 +150,9 @@ public:
             .http3_ = {.settings_ = {.enable_h3_datagram_ = opts.http3_.settings_.enable_h3_datagram_}},
         }));
         client_tls_.bind(*client_);
+        if (ticket && ticket->permits_early_data() && client_->start_early_http3(ticket->transport_parameters_, ticket->settings_) != ruvia::http3_quic_status::accepted) {
+            throw std::runtime_error("failed to restore early HTTP/3 settings");
+        }
         std::array<std::byte, 2048> buf{};
         const auto init = client_->next_datagram(buf, now_);
         initial_bytes_ = init.written_bytes_;
@@ -554,6 +557,64 @@ TEST(Ruvia, http3_tickets_follow_wire_settings_and_transport_not_local_output_li
     check_resumption({.max_request_streams_ = 7, .http3_ = {.settings_ = {.qpack_blocked_streams_ = 1}, .enable_connect_protocol_ = true}}, false);
     check_resumption({.max_request_streams_ = 6, .http3_ = {.enable_connect_protocol_ = true}}, false);
     check_resumption({.max_request_streams_ = 7, .http3_ = {.enable_connect_protocol_ = true}, .version_ = ruvia::quic_version_v2}, false);
+}
+
+TEST(Ruvia, http3_early_qpack_capacity_must_repeat_a_nonzero_remembered_value) {
+    ruvia::test::tls_identity id("localhost");
+    ruvia::configure_http3_server_tls_context(*id.context_.native_handle(), ruvia::http3_quic_early_data::enabled);
+    for (const auto remembered : {0U, 32U}) {
+        SCOPED_TRACE(remembered);
+        const quic_pair_options options{.http3_ = {.settings_ = {.max_field_section_size_ = 4096, .qpack_max_dtable_capacity_ = remembered, .qpack_blocked_streams_ = 0, .enable_h3_datagram_ = false}, .enable_connect_protocol_ = false}};
+        in_memory_h3_pair first(id, options);
+        first.start_h3();
+        const auto settings = first.client_->http3().peer_settings();
+        ASSERT_TRUE(first.client_tls_.has_ticket() && settings);
+        ASSERT_EQ(settings->qpack_max_dtable_capacity_, remembered);
+        ruvia::test::http3_test_resumption ticket{.session_ = first.client_tls_.ticket(), .transport_parameters_ = std::vector<std::byte>(256), .settings_ = *settings};
+        const auto size = first.client_->encode_early_transport_parameters(ticket.transport_parameters_);
+        ASSERT_TRUE(size);
+        ticket.transport_parameters_.resize(*size);
+
+        const auto check = [&](std::optional<std::uint8_t> current, bool compatible) {
+            SCOPED_TRACE(current ? static_cast<int>(*current) : -1);
+            // Keep the ticket context unchanged so TLS accepts early data.
+            // Send a control stream directly: SETTINGS with the same field
+            // limit (4096), followed by the current capacity unless omitted.
+            const std::array<std::uint8_t, 8> control{0, 4, static_cast<std::uint8_t>(current ? 5 : 3), 6, 0x50, 0, 1, current.value_or(0)};
+            const auto length = current ? control.size() : control.size() - 2;
+            in_memory_h3_pair next(id, options, &ticket);
+            next.exchange();
+            ASSERT_EQ(next.client_tls_.early_data_status(), SSL_EARLY_DATA_ACCEPTED);
+            auto* server = next.server_->native();
+            std::int64_t stream_id = -1;
+            ASSERT_EQ(ngtcp2_conn_open_uni_stream(server, &stream_id, nullptr), 0);
+            std::array<std::uint8_t, 1350> packet{};
+            ngtcp2_ssize consumed = 0;
+            const auto written = ngtcp2_conn_write_stream(server, nullptr, nullptr, packet.data(), packet.size(), &consumed, NGTCP2_WRITE_STREAM_FLAG_NONE, stream_id, control.data(), length, next.now_);
+            ASSERT_GT(written, 0);
+            ASSERT_EQ(consumed, static_cast<ngtcp2_ssize>(length));
+            const auto result = next.client_->receive_datagram(next.client_path_, 0, std::as_bytes(std::span(packet).first(static_cast<std::size_t>(written))), next.now_);
+            const auto received = next.client_->http3().peer_settings();
+            if (compatible) {
+                ASSERT_EQ(result.status_, ruvia::http3_quic_status::accepted);
+                ASSERT_TRUE(received);
+                EXPECT_EQ(received->qpack_max_dtable_capacity_, current.value_or(0));
+            } else {
+                EXPECT_EQ(result.application_error_code_, ruvia::http3_error_code::qpack_decoder_stream_error);
+                EXPECT_FALSE(received);
+            }
+        };
+        if (remembered == 0) {
+            check(std::nullopt, true);
+            check(32, true);
+        } else {
+            check(std::nullopt, false);
+            check(0, false);
+            check(31, false);
+            check(32, true);
+            check(33, false);
+        }
+    }
 }
 
 TEST(Ruvia, http3_quic_initial_output_and_retry_connection_ids) {
