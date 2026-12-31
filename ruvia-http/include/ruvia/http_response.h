@@ -58,7 +58,7 @@ public:
     // Extension methods must be nonempty HTTP tokens and may borrow current headers.
     // The resulting field is owned by this response; refresh views after mutation.
     void allow_methods(std::uint32_t method_mask, argument_list<std::string_view> extension_methods = {});
-    void remove_header(std::string_view key);
+    void remove_header(std::string_view key) noexcept;
     void clear_headers() noexcept;
     void set_cookie(const set_cookie_plan& plan);
     // Copy the source's application headers with RFC-aware append and cookie semantics.

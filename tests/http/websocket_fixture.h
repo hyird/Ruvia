@@ -22,7 +22,7 @@ inline bool zero_mask(void*, websocket_mask_key& key) noexcept {
 
 struct client_endpoint final {
     explicit client_endpoint(websocket_compression compression) :
-        protocol_(input_, {.message_limit_ = protocol_byte_limit::unlimited(), .compression_ = compression, .role_ = websocket_protocol_role::client, .mask_key_generator_ = &zero_mask}) {}
+        protocol_(input_, {.receive_message_limit_ = protocol_byte_limit::unlimited(), .send_message_limit_ = protocol_byte_limit::unlimited(), .compression_ = compression, .role_ = websocket_protocol_role::client, .mask_key_generator_ = &zero_mask}) {}
 
     http_io_buffer input_;
     websocket_protocol protocol_;
@@ -40,7 +40,7 @@ struct mask_source final {
 };
 
 [[nodiscard]] inline websocket_protocol client(http_io_buffer& input, mask_source& source_value, protocol_byte_limit limit = protocol_byte_limit::unlimited(), websocket_compression compression = {}) {
-    return websocket_protocol(input, {.message_limit_ = limit, .compression_ = compression, .role_ = websocket_protocol_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &source_value});
+    return websocket_protocol(input, {.receive_message_limit_ = limit, .send_message_limit_ = limit, .compression_ = compression, .role_ = websocket_protocol_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &source_value});
 }
 
 [[nodiscard]] inline std::string drain(websocket_protocol& connection) {

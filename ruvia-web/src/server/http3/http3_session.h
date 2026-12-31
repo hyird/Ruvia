@@ -289,7 +289,10 @@ public:
 
     // Stream I/O for the response writers, the streaming sink and the request
     // body reader of this connection's handlers.
-    [[nodiscard]] http3_connection& codec() noexcept {
+    [[nodiscard]] http3_quic_connection& quic() noexcept {
+        return *connection_;
+    }
+    [[nodiscard]] const http3_connection& http3() const noexcept {
         return connection_->http3();
     }
     [[nodiscard]] http3_buffered_response_writer& writer() & noexcept RUVIA_LIFETIMEBOUND {

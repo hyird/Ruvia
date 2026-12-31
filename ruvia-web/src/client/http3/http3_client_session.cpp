@@ -491,7 +491,7 @@ void http3_client_connection::session::submit_request_head(stream& item, const h
     client_prepared_request_scratch scratch;
     const auto* upload = item.response_.upload();
     const auto head = pool_.policy().prepare_request(request, upload ? &upload->config_ : nullptr, scratch, alt_used);
-    auto& connection = quic_->http3();
+    auto& connection = *quic_;
     if (item.websocket_) {
         require_http3_accepted(connection.submit_websocket_request_head(*item.id_, item.websocket_->negotiation_, head.scheme_, *head.authority_, head.target_, head.headers_, head.field_source_));
     } else {
@@ -753,8 +753,8 @@ void http3_client_connection::session::dispatch_http3_progress() noexcept {
     if (!quic_) {
         return;
     }
-    auto& h3 = quic_->http3();
-    const auto progress = http_multiplex_progress_access::peek(h3);
+    auto& connection = *quic_;
+    const auto progress = http_multiplex_progress_access::peek(connection);
     if (progress.wake_all_) {
         wake_all_streams();
     } else {
@@ -764,7 +764,7 @@ void http3_client_connection::session::dispatch_http3_progress() noexcept {
             }
         }
     }
-    http_multiplex_progress_access::clear(h3);
+    http_multiplex_progress_access::clear(connection);
 }
 
 void http3_client_connection::session::consume_events() {
@@ -1240,7 +1240,7 @@ task<bool> http3_client_connection::session::send_body(stream& item, std::string
             item.deadlines_.end_write();
             co_return false;
         }
-        const auto sent = quic_->http3().submit_data(*item.id_, bytes);
+        const auto sent = quic_->submit_data(*item.id_, bytes);
         if (sent.status_ == http_data_submit_status::invalid_message) {
             throw http_client_error(make_error_code(http_client_errc::invalid_request), "HTTP/3 stream operation rejected");
         }
@@ -1282,9 +1282,9 @@ task<bool> http3_client_connection::session::send_body(stream& item, std::string
 task<bool> http3_client_connection::session::finish_upload(stream& item) {
     if (const auto* upload = item.response_.upload(); upload && !upload->trailers_.empty()) {
         const inline_http_header_views trailers(upload->trailers_);
-        require_http3_accepted(quic_->http3().finish_request(*item.id_, trailers.view()));
+        require_http3_accepted(quic_->finish_request(*item.id_, trailers.view()));
     } else {
-        require_http3_accepted(quic_->http3().finish_request(*item.id_));
+        require_http3_accepted(quic_->finish_request(*item.id_));
     }
     item.request_end_submitted_ = true;
     link_fin_flush(item);

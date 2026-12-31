@@ -139,7 +139,7 @@ bool http2_engine::close_stream(http2_stream_state* stream, http_stream_close_so
     progress_.mark_stream(stream_id);
     retire_stream_if_complete(*stream);
     if (notification == close_notification_type::emit_event) {
-        events_.push(http_stream_event_access::make<http_stream_closed_event>(stream_id, static_cast<std::uint64_t>(error), source_value));
+        events_.push(http_stream_event_access::make<http_stream_closed_event>(http_protocol_version::http2, stream_id, static_cast<std::uint64_t>(error), source_value));
     }
     return true;
 }

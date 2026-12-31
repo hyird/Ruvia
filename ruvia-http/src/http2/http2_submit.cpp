@@ -375,12 +375,15 @@ tl::expected<http_response_stream_commit_plan, http_response_head_error> http2_c
 
 http_finish_status http2_connection::finish_request(http_stream_id stream_id, argument_list<http_header_view> trailers) {
     auto& engine = *impl_;
+    if (engine.role_ != http_connection_role::client) {
+        throw std::logic_error("HTTP/2 server stream has no request to finish");
+    }
     const auto native_id = detail::try_http2_stream_id(stream_id);
     auto* stream = native_id ? engine.find_outbound_stream(*native_id) : nullptr;
     if (stream == nullptr || stream->request_continue_gate().canceled()) {
         return http_finish_status::closed;
     }
-    if (stream->local_send() != detail::http2_send_phase::request_content || !stream->request_continue_gate().open()) {
+    if (stream->is_connect() || stream->local_send() != detail::http2_send_phase::request_content || !stream->request_continue_gate().open()) {
         throw std::logic_error("HTTP/2 stream is not open for finishing request");
     }
     return engine.end_local_stream(*stream, trailers.span());
@@ -388,6 +391,9 @@ http_finish_status http2_connection::finish_request(http_stream_id stream_id, ar
 
 http_finish_status http2_connection::finish_response(http_stream_id stream_id, const http_response_trailer_section& trailers) {
     auto& engine = *impl_;
+    if (engine.role_ != http_connection_role::server) {
+        throw std::logic_error("HTTP/2 client stream has no response to finish");
+    }
     const auto native_id = detail::try_http2_stream_id(stream_id);
     auto* stream = native_id ? engine.find_outbound_stream(*native_id) : nullptr;
     if (stream == nullptr) {

@@ -33,6 +33,10 @@ struct http_request_access final {
         return http_request();
     }
 
+    static void reset(http_request& request) noexcept {
+        request = http_request();
+    }
+
     // All callers supply a known kind, never http_field_kind::other.
     [[nodiscard]] static std::string_view known_header(const http_request& request, http_field_kind name) noexcept {
         const auto fields = request.headers();

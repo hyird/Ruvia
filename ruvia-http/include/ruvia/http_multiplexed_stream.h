@@ -604,6 +604,9 @@ public:
     http_stream_closed_event(http_stream_closed_event&&) noexcept = default;
     http_stream_closed_event& operator=(http_stream_closed_event&&) = delete;
 
+    [[nodiscard]] constexpr http_protocol_version protocol() const noexcept {
+        return protocol_;
+    }
     [[nodiscard]] constexpr http_stream_id stream_id() const noexcept {
         return stream_id_;
     }
@@ -611,13 +614,16 @@ public:
         return error_code_;
     }
     [[nodiscard]] constexpr std::optional<http2_error_code> try_http2_error() const noexcept {
-        if (error_code_ > static_cast<std::uint64_t>(http2_error_code::http11_required)) {
+        if (protocol_ != http_protocol_version::http2 || error_code_ > static_cast<std::uint64_t>(http2_error_code::http11_required)) {
             return std::nullopt;
         }
         return static_cast<http2_error_code>(error_code_);
     }
 #ifdef RUVIA_ENABLE_HTTP3
     [[nodiscard]] constexpr std::optional<http3_error_code> try_http3_error() const noexcept {
+        if (protocol_ != http_protocol_version::http3) {
+            return std::nullopt;
+        }
         switch (error_code_) {
             case static_cast<std::uint64_t>(http3_error_code::datagram_error):
             case static_cast<std::uint64_t>(http3_error_code::no_error):
@@ -652,12 +658,14 @@ public:
 
 private:
     friend struct detail::http_stream_event_access;
-    constexpr http_stream_closed_event(http_stream_id stream_id, std::uint64_t error_code, http_stream_close_source source) noexcept :
+    constexpr http_stream_closed_event(http_protocol_version protocol, http_stream_id stream_id, std::uint64_t error_code, http_stream_close_source source) noexcept :
         stream_id_(stream_id),
         error_code_(error_code),
+        protocol_(protocol),
         source_(source) {}
     http_stream_id stream_id_;
     std::uint64_t error_code_;
+    http_protocol_version protocol_;
     http_stream_close_source source_;
 };
 

@@ -52,6 +52,8 @@ enum class http_capsule_decode_error : std::uint8_t {
     truncated,
     // A kept capsule exceeds http_capsule_options::max_capsule_bytes_.
     limit_exceeded,
+    // A caller-provided capsule callback threw an exception.
+    callback_failed,
 };
 using http_capsule_decode_failure = decode_failure<http_capsule_decode_error>;
 // A kept capsule ended within the input feed_one() consumed.

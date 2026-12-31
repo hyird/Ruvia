@@ -159,8 +159,10 @@ proxy_protocol_decoder::proxy_protocol_decoder(proxy_protocol_decoder&& other) n
     prefix_bytes_(other.prefix_bytes_),
     v2_family_(other.v2_family_),
     phase_(other.phase_),
-    state_(std::exchange(other.state_, codec_state::failed)),
-    failure_(other.failure_) {}
+    state_(other.state_),
+    failure_(other.failure_) {
+    other.reset();
+}
 
 const proxy_protocol_header& proxy_protocol_decoder::header() const& {
     if (state_ != codec_state::finished) {

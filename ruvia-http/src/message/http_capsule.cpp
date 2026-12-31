@@ -253,7 +253,7 @@ http_capsule_feed_result http_capsule_decoder::feed_impl(byte_view input, http_s
         }
         return http_capsule_feed_result(consumed, decode_need_input{});
     } catch (...) {
-        error_ = http_capsule_decode_error::truncated;
+        error_ = http_capsule_decode_error::callback_failed;
         state_ = codec_state::failed;
         throw;
     }

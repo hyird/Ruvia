@@ -457,7 +457,8 @@ TEST(Ruvia, response_shared_body_preserves_storage_length_and_representation) {
     ASSERT_FALSE(lifetime.expired());
     EXPECT_FALSE(response.has_head_metadata_only() || response.has_file_representation() || response.file_body());
     ASSERT_EQ(response.body_segment_count(), 1U);
-    EXPECT_EQ(response.body_segment(0).bytes().data(), data);
+    EXPECT_EQ(response.body_segment(0).text().data(), data);
+    EXPECT_EQ(static_cast<const void*>(response.body_segment(0).bytes().data()), static_cast<const void*>(data));
     EXPECT_EQ(response.body_segment(0).shared(), response.shared_body());
     EXPECT_EQ(response.body(), std::string_view("a\0b", 3));
     const auto head = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::head, response);
@@ -586,7 +587,7 @@ TEST(Ruvia, response_body_sequence_moves_preserve_order_file_snapshots_and_share
         src.body(std::move(sequence));
         EXPECT_TRUE(sequence.segment_count() == 0U && sequence.size() == 0U);
         sequence.append("reused");
-        EXPECT_EQ(sequence.segment(0).bytes(), "reused");
+        EXPECT_EQ(sequence.segment(0).text(), "reused");
         EXPECT_THROW((void)std::move(src).take_body(), std::logic_error);
         EXPECT_THROW((void)std::move(src).take_body_bytes(), std::logic_error);
     }, [&](const http_response& dst) {
@@ -594,7 +595,7 @@ TEST(Ruvia, response_body_sequence_moves_preserve_order_file_snapshots_and_share
         EXPECT_FALSE(dst.has_head_metadata_only() || dst.has_multipart_file_body() || dst.file_body() || dst.shared_body());
         EXPECT_TRUE(dst.body().empty() && dst.body_bytes().empty());
         ASSERT_EQ(dst.body_segment_count(), 5U);
-        EXPECT_TRUE(dst.body_segment(0).bytes() == "start" && !dst.body_segment(0).shared());
+        EXPECT_TRUE(dst.body_segment(0).text() == "start" && !dst.body_segment(0).shared());
         const auto file = dst.body_segment(1);
         ASSERT_TRUE(file.file() && file.file()->opened_file());
         EXPECT_TRUE(file.bytes().empty() && !file.shared() && file.file()->native_path() == first.native());
@@ -603,11 +604,11 @@ TEST(Ruvia, response_body_sequence_moves_preserve_order_file_snapshots_and_share
         const auto range = dst.body_segment(2);
         ASSERT_TRUE(range.shared());
         EXPECT_EQ(range.shared()->text(), std::string_view("a\0b", 3));
-        EXPECT_EQ(range.bytes().data(), range.shared()->text().data());
+        EXPECT_EQ(range.text().data(), range.shared()->text().data());
         const auto empty_file = dst.body_segment(3);
         ASSERT_TRUE(empty_file.is_file());
         EXPECT_TRUE(empty_file.file()->native_path() == second.native() && empty_file.file()->offset() == 7U && empty_file.file()->length() == 0U && !empty_file.file()->opened_file() && !empty_file.file()->identity().requires_validation());
-        EXPECT_EQ(dst.body_segment(4).bytes(), "end");
+        EXPECT_EQ(dst.body_segment(4).text(), "end");
         EXPECT_THROW((void)dst.body_segment(5), std::out_of_range);
         const auto get = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, dst);
         const auto head = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::head, dst);
@@ -638,8 +639,8 @@ TEST(Ruvia, response_body_sequence_memory_ranges_stay_segmented_and_cannot_be_tu
     EXPECT_TRUE(response.has_segmented_body() && response.has_sequence_body() && !response.has_file_representation());
     EXPECT_THROW((void)std::move(response).take_body_bytes(), std::logic_error);
     ASSERT_EQ(response.body_segment_count(), 3U);
-    EXPECT_EQ(response.body_segment(0).bytes(), std::string_view("a\0b", 3));
-    EXPECT_EQ(response.body_segment(0).bytes().data(), cache + 1);
+    EXPECT_EQ(response.body_segment(0).text(), std::string_view("a\0b", 3));
+    EXPECT_EQ(response.body_segment(0).text().data(), cache + 1);
     EXPECT_EQ(static_cast<const void*>(response.body_segment(1).bytes().data()), static_cast<const void*>(storage));
     ASSERT_TRUE(response.body_segment(2).shared());
     const auto retained = *response.body_segment(2).shared();
@@ -690,7 +691,7 @@ TEST(Ruvia, response_body_sequence_rejects_invalid_snapshots_and_length_overflow
     EXPECT_EQ(rejected.releases_, 2U);
     EXPECT_EQ(sequence.size(), maximum);
     ASSERT_EQ(sequence.segment_count(), 2U);
-    EXPECT_EQ(sequence.segment(0).bytes(), "x");
+    EXPECT_EQ(sequence.segment(0).text(), "x");
     const auto file = sequence.segment(1);
     ASSERT_TRUE(file.file());
     EXPECT_EQ(file.file()->length(), maximum - 1);

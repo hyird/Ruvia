@@ -12,6 +12,7 @@ namespace ruvia {
 
 class http2_connection;
 class http3_connection;
+class http3_quic_connection;
 
 namespace detail {
 
@@ -106,6 +107,14 @@ struct http_multiplex_progress_access final {
         return peek(connection).wake_all_;
     }
     static void clear(http3_connection& connection) noexcept;
+    [[nodiscard]] static http_multiplex_progress_view peek(const http3_quic_connection& connection RUVIA_LIFETIMEBOUND) noexcept;
+    [[nodiscard]] static std::span<const http_stream_id> dirty_streams(const http3_quic_connection& connection RUVIA_LIFETIMEBOUND) noexcept {
+        return peek(connection).dirty_streams_;
+    }
+    [[nodiscard]] static bool wake_all(const http3_quic_connection& connection) noexcept {
+        return peek(connection).wake_all_;
+    }
+    static void clear(http3_quic_connection& connection) noexcept;
 #endif
 };
 

@@ -212,8 +212,8 @@ sse_parser::sse_parser(sse_parser&& other) noexcept :
     bom_matched_(other.bom_matched_),
     bom_settled_(other.bom_settled_),
     field_(other.field_),
-    state_(std::exchange(other.state_, codec_state::failed)) {
-    other.last_event_id_.clear();
+    state_(other.state_) {
+    other.reset();
 }
 
 sse_parse_result sse_parser::parse(std::string_view input) & try {

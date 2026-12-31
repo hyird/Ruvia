@@ -625,8 +625,8 @@ TEST(Ruvia, http3_connect_response_has_no_content_framing_and_preserves_half_clo
     ASSERT_TRUE(peers.to_client(client));
     EXPECT_FALSE(client.headers_[0].stream_ended_ || client.headers_[0].field("content-length") || client.headers_[0].field("transfer-encoding"));
     constexpr std::array trailers{ruvia::http_header_view{"ETag", "\"tunnel\""}};
-    EXPECT_EQ(peers.client_.finish_request(0, trailers), ruvia::http_finish_status::invalid_message);
-    EXPECT_EQ(peers.server_.finish_response(0, ruvia::validate_http_response_trailers(trailers)), ruvia::http_finish_status::invalid_message);
+    EXPECT_THROW((void)peers.client_.finish_request(0, trailers), std::logic_error);
+    EXPECT_THROW((void)peers.server_.finish_response(0, ruvia::validate_http_response_trailers(trailers)), std::logic_error);
     ASSERT_EQ(peers.client_.submit_data(0, "request").consumed_bytes_, 7U);
     ASSERT_EQ(peers.client_.finish_stream(0), ruvia::http_finish_status::accepted);
     ASSERT_TRUE(peers.to_server(server));

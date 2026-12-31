@@ -506,7 +506,7 @@ TEST(Ruvia, http1_websocket_lanes_subprotocols_limits_stats_and_deflate) {
         const auto h = read_head_sync(c);
         EXPECT_TRUE(h.starts_with("HTTP/1.1 101 ") && (h.find("server_no_context_takeover") == std::string::npos) == takeover);
         ruvia::http_io_buffer in_buf;
-        ruvia::websocket_protocol peer(in_buf, {.message_limit_ = ruvia::protocol_byte_limit::unlimited(), .compression_ = {.enabled_ = true, .server_no_context_takeover_ = !takeover, .client_no_context_takeover_ = !takeover}, .role_ = ruvia::websocket_protocol_role::client, .mask_key_generator_ = &zero_mask});
+        ruvia::websocket_protocol peer(in_buf, {.receive_message_limit_ = ruvia::protocol_byte_limit::unlimited(), .send_message_limit_ = ruvia::protocol_byte_limit::unlimited(), .compression_ = {.enabled_ = true, .server_no_context_takeover_ = !takeover, .client_no_context_takeover_ = !takeover}, .role_ = ruvia::websocket_protocol_role::client, .mask_key_generator_ = &zero_mask});
         const auto echo = [&](const std::string& p) {
             (void)peer.submit_frame(ruvia::websocket_opcode::binary, p);
             const std::string out(peer.output_plan().frame_text());

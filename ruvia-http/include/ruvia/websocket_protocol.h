@@ -400,11 +400,8 @@ struct websocket_receive_storage_budget final {
 };
 
 struct websocket_protocol_options final {
-    protocol_byte_limit message_limit_{protocol_byte_limit::limited(default_max_websocket_message_bytes)};
-    protocol_byte_limit receive_message_limit_{};
-    // Optional outgoing message limit independent of receive_message_limit_.
-    // When unlimited (default), outgoing messages use message_limit_.
-    protocol_byte_limit send_message_limit_{};
+    protocol_byte_limit receive_message_limit_{protocol_byte_limit::limited(default_max_websocket_message_bytes)};
+    protocol_byte_limit send_message_limit_{protocol_byte_limit::limited(default_max_websocket_message_bytes)};
     websocket_compression compression_{(websocket_compression{})};
     websocket_protocol_role role_{websocket_protocol_role::server};
     websocket_mask_key_generator mask_key_generator_{nullptr};
@@ -412,7 +409,7 @@ struct websocket_protocol_options final {
     websocket_zlib_options deflater_{};
     // Optional shared codecs for no-context-takeover directions; must outlive protocol.
     websocket_deflate_codecs* shared_deflate_{nullptr};
-    std::size_t max_buffered_input_bytes_{default_max_websocket_message_bytes + 14};
+    std::optional<positive_size> max_buffered_input_bytes_{};
     websocket_receive_storage_budget receive_storage_{};
 };
 

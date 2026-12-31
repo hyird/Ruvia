@@ -238,16 +238,55 @@ public:
 
     [[nodiscard]] std::optional<http3_event> next_event() &;
     std::optional<http3_event> next_event() && = delete;
-    [[nodiscard]] http3_connection& http3() & noexcept RUVIA_LIFETIMEBOUND;
-    http3_connection& http3() && = delete;
     [[nodiscard]] const http3_connection& http3() const& noexcept RUVIA_LIFETIMEBOUND;
     const http3_connection& http3() const&& = delete;
+
+    // Safe application-layer HTTP/3 stream operations routed through the QUIC
+    // owner so transport-coupled hooks (next_event, read_stream, output pacing)
+    // cannot be bypassed.
+    [[nodiscard]] http_submit_status submit_request_head(http_stream_id stream_id, const http_request_head_view& request);
+    [[nodiscard]] http_submit_status submit_websocket_request_head(http_stream_id stream_id, const websocket_client_negotiation& negotiation, std::string_view scheme, std::string_view authority, std::string_view target, borrowed_http_headers headers = {}, http_request_field_source source = http_request_field_source::generated);
+    [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, std::string_view bytes, http_stream_end end_stream = http_stream_end::keep_open);
+    template <std::same_as<std::string> string_type>
+    [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, string_type&& bytes, http_stream_end end_stream = http_stream_end::keep_open) {
+        return submit_data_owned(stream_id, outbound_bytes(std::move(bytes)), end_stream);
+    }
+    template <std::same_as<std::vector<std::byte>> bytes_vector_type>
+    [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, bytes_vector_type&& bytes, http_stream_end end_stream = http_stream_end::keep_open) {
+        return submit_data_owned(stream_id, outbound_bytes(std::move(bytes)), end_stream);
+    }
+    template <std::same_as<outbound_bytes> owned_bytes_type>
+    [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, owned_bytes_type&& bytes, http_stream_end end_stream = http_stream_end::keep_open) {
+        return submit_data_owned(stream_id, std::move(bytes), end_stream);
+    }
+    template <typename bytes_type>
+        requires(!std::convertible_to<bytes_type&&, std::string_view> && !std::same_as<std::remove_cvref_t<bytes_type>, std::vector<std::byte>> && !std::same_as<std::remove_cvref_t<bytes_type>, outbound_bytes> && std::convertible_to<bytes_type&&, byte_view>)
+    [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, bytes_type&& bytes, http_stream_end end_stream = http_stream_end::keep_open) {
+        return submit_data(stream_id, as_chars(byte_view(std::forward<bytes_type>(bytes))), end_stream);
+    }
+    [[nodiscard]] http_request_content_release_status release_request_content(http_stream_id stream_id) noexcept;
+    [[nodiscard]] http_finish_status finish_stream(http_stream_id stream_id);
+    [[nodiscard]] http_finish_status finish_request(http_stream_id stream_id, argument_list<http_header_view> trailers = {});
+    [[nodiscard]] tl::expected<http_buffered_response_write_plan, http_response_head_error> submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::time_t> generated_date = std::nullopt);
+    [[nodiscard]] tl::expected<http_response_stream_commit_plan, http_response_head_error> submit_streaming_response_head(http_stream_id stream_id, http_response response, http_response_trailer_intent trailer_intent = http_response_trailer_intent::none, std::optional<std::time_t> generated_date = std::nullopt);
+    [[nodiscard]] http_submit_status submit_interim_response_head(http_stream_id stream_id, const http_interim_response_head& response);
+    [[nodiscard]] http_finish_status finish_response(http_stream_id stream_id, const http_response_trailer_section& trailers);
+    [[nodiscard]] http_submit_status submit_connect_response_head(http_stream_id stream_id, const http_response& response, std::optional<std::time_t> generated_date = std::nullopt);
+    [[nodiscard]] tl::expected<websocket_extended_connect_negotiation, http_response_head_error> submit_websocket_handshake(http_stream_id stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options = {}, std::optional<std::time_t> generated_date = std::nullopt);
+    [[nodiscard]] http_submit_status submit_origin_advertisement(argument_list<std::string_view> origins);
+    [[nodiscard]] http_submit_status submit_priority_update(http_stream_id stream_id, http_priority_fields fields);
+    [[nodiscard]] http_submit_status begin_drain();
+    [[nodiscard]] http_submit_status finish_drain();
+    [[nodiscard]] bool has_pending_http3_output();
+
     [[nodiscard]] std::optional<http3_error_code> application_error() const noexcept;
     [[nodiscard]] std::optional<std::uint64_t> transport_error() const noexcept;
     [[nodiscard]] std::size_t live_native_memory_bytes() const noexcept;
 
 private:
     friend struct detail::http3_quic_output_access;
+    friend struct detail::http_multiplex_progress_access;
+    [[nodiscard]] http_data_submit_result submit_data_owned(http_stream_id stream_id, outbound_bytes&& bytes, http_stream_end end_stream);
     struct engine_options;
     class impl;
     explicit http3_quic_connection(http_connection_role role, const engine_options& options);

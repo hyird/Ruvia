@@ -192,7 +192,7 @@ public:
         worker_(pool.worker()),
         retire_signal_(worker_),
         connection_(http_client_websocket_transport(std::move(tunnel), last_active_ms_), worker_, websocket_runtime_options{
-                                                                                                      .protocol_ = {.message_limit_ = protocol_byte_limit::limited(message_limit), .compression_ = handshake.compression_, .role_ = websocket_protocol_role::client, .deflater_ = deflate.deflater_},
+                                                                                                      .protocol_ = {.receive_message_limit_ = protocol_byte_limit::limited(message_limit), .send_message_limit_ = protocol_byte_limit::limited(message_limit), .compression_ = handshake.compression_, .role_ = websocket_protocol_role::client, .deflater_ = deflate.deflater_},
                                                                                                       .subprotocol_ = std::move(handshake.selected_subprotocol_),
                                                                                                       .lifecycle_ = lifecycle,
                                                                                                   }) {

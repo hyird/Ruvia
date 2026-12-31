@@ -342,8 +342,6 @@ TEST(Ruvia, request_lifecycle_parsing_and_recipient_field_rules) {
     const http_header_view conflicting_host[]{{"Host", "conflicting.example"}};
     const auto rebound = make_http_request("GET", "https://example.test/path", conflicting_host, {}).value();
     EXPECT_EQ(rebound.header("Host").value_or(""), "example.test");
-    request.reset();
-    EXPECT_TRUE(request.method().empty() && request.target().empty() && request.scheme().empty() && request.authority().empty() && request.path().empty() && request.raw_query().empty() && request.headers().empty() && !request.header("Host").has_value() && request.body_bytes().empty() && request.body().empty() && request.protocol_version() == http_protocol_version::http11 && request.target_form() == http_request_target_form::origin);
     const auto bad_ver = make_http_request({.method_ = "GET", .target_ = "/", .protocol_version_ = static_cast<http_protocol_version>(255)});
     EXPECT_TRUE(!bad_ver && bad_ver.error() == http_parse_error::unsupported_http_version);
 

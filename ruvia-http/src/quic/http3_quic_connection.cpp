@@ -25,6 +25,7 @@
 #include "multiplexed/http_c_library_memory.h"
 #include "quic/http3_quic_path.h"
 #include "ruvia/detail/http3_quic_output_access.h"
+#include "ruvia/detail/http_multiplexed_stream_access.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/quic_varint.h"
 
@@ -1180,12 +1181,93 @@ std::optional<http3_event> http3_quic_connection::next_event() & {
     }
 }
 
-http3_connection& http3_quic_connection::http3() & noexcept {
+const http3_connection& http3_quic_connection::http3() const& noexcept {
     return impl_->http3_;
 }
 
-const http3_connection& http3_quic_connection::http3() const& noexcept {
-    return impl_->http3_;
+http_submit_status http3_quic_connection::submit_request_head(http_stream_id stream_id, const http_request_head_view& request) {
+    return impl_->http3_.submit_request_head(stream_id, request);
+}
+
+http_submit_status http3_quic_connection::submit_websocket_request_head(http_stream_id stream_id, const websocket_client_negotiation& negotiation, std::string_view scheme, std::string_view authority, std::string_view target, borrowed_http_headers headers, http_request_field_source source) {
+    return impl_->http3_.submit_websocket_request_head(stream_id, negotiation, scheme, authority, target, headers, source);
+}
+
+http_data_submit_result http3_quic_connection::submit_data(http_stream_id stream_id, std::string_view bytes, http_stream_end end_stream) {
+    return impl_->http3_.submit_data(stream_id, bytes, end_stream);
+}
+
+http_data_submit_result http3_quic_connection::submit_data_owned(http_stream_id stream_id, outbound_bytes&& bytes, http_stream_end end_stream) {
+    return impl_->http3_.submit_data(stream_id, std::move(bytes), end_stream);
+}
+
+http_request_content_release_status http3_quic_connection::release_request_content(http_stream_id stream_id) noexcept {
+    return impl_->http3_.release_request_content(stream_id);
+}
+
+http_finish_status http3_quic_connection::finish_stream(http_stream_id stream_id) {
+    return impl_->http3_.finish_stream(stream_id);
+}
+
+http_finish_status http3_quic_connection::finish_request(http_stream_id stream_id, argument_list<http_header_view> trailers) {
+    return impl_->http3_.finish_request(stream_id, trailers.span());
+}
+
+tl::expected<http_buffered_response_write_plan, http_response_head_error> http3_quic_connection::submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::time_t> generated_date) {
+    return impl_->http3_.submit_response_head(stream_id, response, std::move(write_plan), generated_date);
+}
+
+tl::expected<http_response_stream_commit_plan, http_response_head_error> http3_quic_connection::submit_streaming_response_head(http_stream_id stream_id, http_response response, http_response_trailer_intent trailer_intent, std::optional<std::time_t> generated_date) {
+    return impl_->http3_.submit_streaming_response_head(stream_id, std::move(response), trailer_intent, generated_date);
+}
+
+http_submit_status http3_quic_connection::submit_interim_response_head(http_stream_id stream_id, const http_interim_response_head& response) {
+    return impl_->http3_.submit_interim_response_head(stream_id, response);
+}
+
+http_finish_status http3_quic_connection::finish_response(http_stream_id stream_id, const http_response_trailer_section& trailers) {
+    return impl_->http3_.finish_response(stream_id, trailers);
+}
+
+http_submit_status http3_quic_connection::submit_connect_response_head(http_stream_id stream_id, const http_response& response, std::optional<std::time_t> generated_date) {
+    return impl_->http3_.submit_connect_response_head(stream_id, response, generated_date);
+}
+
+tl::expected<websocket_extended_connect_negotiation, http_response_head_error> http3_quic_connection::submit_websocket_handshake(http_stream_id stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options, std::optional<std::time_t> generated_date) {
+    return impl_->http3_.submit_websocket_handshake(stream_id, request, validation, options, generated_date);
+}
+
+http_submit_status http3_quic_connection::submit_origin_advertisement(argument_list<std::string_view> origins) {
+    return impl_->http3_.submit_origin_advertisement(origins.span());
+}
+
+http_submit_status http3_quic_connection::submit_priority_update(http_stream_id stream_id, http_priority_fields fields) {
+    return impl_->http3_.submit_priority_update(stream_id, fields);
+}
+
+http_submit_status http3_quic_connection::begin_drain() {
+    return impl_->http3_.begin_drain();
+}
+
+http_submit_status http3_quic_connection::finish_drain() {
+    return impl_->http3_.finish_drain();
+}
+
+bool http3_quic_connection::has_pending_http3_output() {
+    if (!impl_->is_http3_started()) {
+        return false;
+    }
+    http3_stream_output pending;
+    const auto result = impl_->http3_.peek_output(impl_->max_udp_payload_size_, pending);
+    return result.status_ == http3_transport_status::accepted;
+}
+
+detail::http_multiplex_progress_view detail::http_multiplex_progress_access::peek(const http3_quic_connection& connection) noexcept {
+    return peek(connection.impl_->http3_);
+}
+
+void detail::http_multiplex_progress_access::clear(http3_quic_connection& connection) noexcept {
+    clear(connection.impl_->http3_);
 }
 
 std::optional<http3_error_code> http3_quic_connection::application_error() const noexcept {

@@ -257,7 +257,7 @@ void http_response::allow_methods(std::uint32_t method_mask, argument_list<std::
     headers_.allow_methods(method_mask, extension_methods.span());
 }
 
-void http_response::remove_header(std::string_view key) {
+void http_response::remove_header(std::string_view key) noexcept {
     headers_.remove_header(key);
 }
 

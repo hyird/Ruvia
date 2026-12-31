@@ -435,14 +435,10 @@ std::optional<http_content_range> parse_http_content_range(std::string_view fiel
     }
     spec.remove_prefix(1);
     const auto total = consume_range_decimal(spec);
-    if (!total.exact() || !spec.empty() || first.value_ > last.value_ || last.value_ >= total.value_) {
+    if (!total.exact() || !spec.empty()) {
         return std::nullopt;
     }
-    return http_content_range{
-        .first_ = first.value_,
-        .last_ = last.value_,
-        .total_ = total.value_,
-    };
+    return http_content_range::try_make(first.value_, last.value_, total.value_);
 }
 
 std::optional<std::uint64_t> compute_http_byte_range_content_length(std::span<const http_byte_range> ranges, http_content_length representation_length_value, std::string_view media_type, std::string_view boundary) noexcept {

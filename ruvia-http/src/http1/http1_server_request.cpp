@@ -155,7 +155,7 @@ http1_server_request_parse_result http1_server_request_parser::fail(http_parse_e
     // later target/framing semantic check fails; preserve it so an HTTP/1.0
     // error response is not silently upgraded to HTTP/1.1.
     const auto connection_plan = connection_plan_.require_close();
-    request_.reset();
+    http_request_access::reset(request_);
     request_clean_ = true;
     connection_plan_ = connection_plan;
     state_ = codec_state::failed;

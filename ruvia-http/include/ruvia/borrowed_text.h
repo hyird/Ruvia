@@ -118,6 +118,10 @@ public:
         return value_;
     }
 
+    [[nodiscard]] constexpr byte_view bytes() const noexcept {
+        return value_;
+    }
+
 private:
     byte_view value_{};
 };

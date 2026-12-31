@@ -250,8 +250,8 @@ private:
     [[nodiscard]] static std::optional<ip_cidr> try_build(const ip_address& address, std::uint8_t prefix_length) noexcept;
 
     std::array<std::uint8_t, 16> network_{};
-    std::uint8_t prefix_length_{128};
-    ip_address_family family_{ip_address_family::ipv6};
+    std::uint8_t prefix_length_{32};
+    ip_address_family family_{ip_address_family::ipv4};
 };
 
 static_assert(std::is_trivially_copyable_v<ip_cidr>);

@@ -716,10 +716,9 @@ void http_response_headers::header(std::string_view key, std::string_view value,
     write_field(key, value, field.response_bit_, response_header_mode_appends(mode));
 }
 
-void http_response_headers::remove_header(std::string_view key) {
-    detail::validate_response_header_storage_size(key.size(), 0);
-    if (!is_valid_http_header_name(key)) {
-        throw std::invalid_argument("invalid HTTP header name");
+void http_response_headers::remove_header(std::string_view key) noexcept {
+    if (!detail::response_header_storage_size_fits(key.size(), 0) || !is_valid_http_header_name(key)) {
+        return;
     }
     (void)remove_header_validated(key, detail::classify_http_field_name(key).response_bit_);
 }

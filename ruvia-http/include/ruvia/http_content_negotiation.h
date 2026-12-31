@@ -225,7 +225,7 @@ public:
     // representation store actually holds (for example indexed precompressed
     // files), so that store never parses the request's fields again.
     [[nodiscard]] constexpr http_response_coding_selection select(http_response_coding_candidates candidates) const noexcept {
-        return rank(scores_, candidates, explicit_identity_);
+        return rank(scores_, candidates);
     }
 
     // False when the client accepts none of the candidates.
@@ -260,11 +260,10 @@ private:
     // Client score per http_content_coding value; -1 marks an unacceptable coding.
     using scores_type = std::array<std::int16_t, 5>;
 
-    constexpr http_response_coding_selection(http_content_coding coding, bool acceptable, scores_type scores, bool explicit_identity = false) noexcept :
+    constexpr http_response_coding_selection(http_content_coding coding, bool acceptable, scores_type scores) noexcept :
         scores_(scores),
         coding_(coding),
-        acceptable_(acceptable),
-        explicit_identity_(explicit_identity) {}
+        acceptable_(acceptable) {}
 
     [[nodiscard]] static constexpr scores_type make_scores(const http_response_coding_qualities& qualities) noexcept {
         scores_type scores{};
@@ -274,12 +273,11 @@ private:
         return scores;
     }
 
-    [[nodiscard]] static constexpr http_response_coding_selection rank(scores_type scores, http_response_coding_candidates candidates, bool explicit_identity = false) noexcept;
+    [[nodiscard]] static constexpr http_response_coding_selection rank(scores_type scores, http_response_coding_candidates candidates) noexcept;
 
     scores_type scores_;
     http_content_coding coding_;
     bool acceptable_;
-    bool explicit_identity_{false};
 };
 
 // Picks the best response coding from the supplied representation candidates
@@ -292,10 +290,10 @@ inline http_response_coding_selection http_response_coding_selection::from_quali
 }
 
 inline http_response_coding_selection http_response_coding_selection::from_qualities(const http_response_coding_qualities& qualities, http_response_coding_candidates candidates) noexcept {
-    return rank(make_scores(qualities), candidates, qualities.identity_.explicit_quality_ >= 0);
+    return rank(make_scores(qualities), candidates);
 }
 
-constexpr http_response_coding_selection http_response_coding_selection::rank(scores_type scores, http_response_coding_candidates candidates, bool explicit_identity) noexcept {
+constexpr http_response_coding_selection http_response_coding_selection::rank(scores_type scores, http_response_coding_candidates candidates) noexcept {
     constexpr std::array<http_content_coding, 5> preference{
         http_content_coding::brotli,
         http_content_coding::zstd,
@@ -317,7 +315,7 @@ constexpr http_response_coding_selection http_response_coding_selection::rank(sc
             found = true;
         }
     }
-    return http_response_coding_selection(best, found, scores, explicit_identity);
+    return http_response_coding_selection(best, found, scores);
 }
 
 class http_response;

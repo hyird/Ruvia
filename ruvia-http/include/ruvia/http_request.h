@@ -234,12 +234,6 @@ public:
         return known_method_;
     }
 
-    // Returns the request to its default-constructed state: releases owned header
-    // descriptors and clears all borrowed message views.
-    void reset() noexcept {
-        *this = http_request();
-    }
-
     [[nodiscard]] std::string_view target() const& noexcept RUVIA_LIFETIMEBOUND {
         return target_;
     }

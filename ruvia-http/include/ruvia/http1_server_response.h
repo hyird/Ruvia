@@ -359,11 +359,6 @@ class prepared_http1_response_stream;
 // the commit plan as prepare_http_response_stream_head() leaves it.
 class prepared_http1_response_stream final {
 public:
-    [[nodiscard]] http_response& response() & noexcept RUVIA_LIFETIMEBOUND {
-        return response_;
-    }
-    [[nodiscard]] http_response& response() && = delete;
-
     [[nodiscard]] const http_response& response() const& noexcept RUVIA_LIFETIMEBOUND {
         return response_;
     }

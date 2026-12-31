@@ -142,7 +142,7 @@ private:
 
 struct server_endpoint final {
     explicit server_endpoint(websocket_compression comp, websocket_deflate_codecs* shared = nullptr) :
-        protocol_(input_, {.message_limit_ = protocol_byte_limit::unlimited(), .compression_ = comp, .shared_deflate_ = shared}) {}
+        protocol_(input_, {.receive_message_limit_ = protocol_byte_limit::unlimited(), .send_message_limit_ = protocol_byte_limit::unlimited(), .compression_ = comp, .shared_deflate_ = shared}) {}
     http_io_buffer input_;
     websocket_protocol protocol_;
 };

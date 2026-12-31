@@ -150,15 +150,10 @@ private:
 }
 
 // Preparation normalizes the initial response metadata to the supplied commit
-// plan. Mutating the response afterward can invalidate that relationship; this
-// object is not a permanent proof over a mutable response.
+// plan. The prepared response is read-only to preserve the verified invariant;
+// move it out via take_response() if ownership must transfer.
 class http_response_stream_head final {
 public:
-    [[nodiscard]] http_response& response() & noexcept RUVIA_LIFETIMEBOUND {
-        return response_;
-    }
-    [[nodiscard]] http_response& response() && = delete;
-
     [[nodiscard]] const http_response& response() const& noexcept RUVIA_LIFETIMEBOUND {
         return response_;
     }

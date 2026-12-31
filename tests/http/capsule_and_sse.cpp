@@ -689,9 +689,7 @@ TEST(Ruvia, sse_parser_event_limits_nul_id_utf8_repair_and_lifecycle) {
     sse_parser p, p2, fin;
     ASSERT_TRUE(p.parse("id: previous\nretry: 30\n\nevent: update\nid: next\ndata: pre").holds<decode_need_input>());
     sse_parser moved(std::move(p));
-    EXPECT_TRUE(moved.last_event_id() == "previous" && moved.reconnection_time() == std::chrono::milliseconds{30} && parse_chunks(moved, {"fix\n\n"}) == (std::vector<parsed_event>{{"update", "prefix", "next"}}) && p.state() == codec_state::failed && p.last_event_id().empty() && !p.reconnection_time().has_value());
-    EXPECT_THROW((void)p.parse("data: fresh\n\n"), std::logic_error);
-    p.reset();
+    EXPECT_TRUE(moved.last_event_id() == "previous" && moved.reconnection_time() == std::chrono::milliseconds{30} && parse_chunks(moved, {"fix\n\n"}) == (std::vector<parsed_event>{{"update", "prefix", "next"}}) && p.state() == codec_state::active && p.last_event_id().empty() && !p.reconnection_time().has_value());
     EXPECT_EQ(parse_chunks(p, {"data: fresh\n\n"}), (std::vector<parsed_event>{{"message", "fresh", ""}}));
 
     ASSERT_TRUE(p2.parse("id: old\ndata\ndata: 01234567\xff\r").holds<decode_need_input>());

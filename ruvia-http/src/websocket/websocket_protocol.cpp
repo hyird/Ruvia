@@ -128,20 +128,25 @@ public:
         closed,
     };
 
+    [[nodiscard]] static std::size_t resolve_max_buffered_input_bytes(const websocket_protocol_options& options) noexcept {
+        if (options.max_buffered_input_bytes_.has_value()) {
+            return options.max_buffered_input_bytes_->value();
+        }
+        const auto base = options.receive_message_limit_.maximum().value_or(default_max_websocket_message_bytes);
+        return base > (std::numeric_limits<std::size_t>::max)() - 14 ? (std::numeric_limits<std::size_t>::max)() : base + 14;
+    }
+
     impl_type(http_io_buffer* input, const websocket_protocol_options& options) :
         input_(input != nullptr ? *input : owned_input_),
-        max_buffered_input_bytes_(options.max_buffered_input_bytes_),
-        message_limit_(options.send_message_limit_.maximum().has_value() ? options.send_message_limit_ : options.message_limit_),
-        receive_message_limit_(options.receive_message_limit_.read_ceiling() < options.message_limit_.read_ceiling() ? options.receive_message_limit_ : options.message_limit_),
+        max_buffered_input_bytes_(resolve_max_buffered_input_bytes(options)),
+        message_limit_(options.send_message_limit_),
+        receive_message_limit_(options.receive_message_limit_),
         receive_storage_(options.receive_storage_),
         mask_key_generator_(options.mask_key_generator_),
         mask_key_context_(options.mask_key_context_),
         role_(options.role_) {
         using detail::websocket_deflate;
         const auto& compression = options.compression_;
-        if (max_buffered_input_bytes_ == 0) {
-            throw std::invalid_argument("WebSocket input buffer limit must be greater than zero");
-        }
         if (role_ != websocket_protocol_role::server && role_ != websocket_protocol_role::client) {
             throw std::invalid_argument("invalid WebSocket connection role");
         }

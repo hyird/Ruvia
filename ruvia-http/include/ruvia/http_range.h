@@ -130,10 +130,15 @@ private:
 [[nodiscard]] http_byte_range_set resolve_http_byte_range_set(std::string_view field_value, http_content_length representation_length_value, http_byte_range_options options = {});
 
 // Parsed Content-Range: "bytes first-last/total" (RFC 9110 section 14.4).
-struct http_content_range final {
-    std::uint64_t first_{};
-    std::uint64_t last_{};
-    std::uint64_t total_{};
+// Always satisfies first() <= last() && last() < total().
+class http_content_range final {
+public:
+    [[nodiscard]] static constexpr std::optional<http_content_range> try_make(std::uint64_t first, std::uint64_t last, std::uint64_t total) noexcept {
+        if (first > last || last >= total) {
+            return std::nullopt;
+        }
+        return http_content_range(first, last, total);
+    }
 
     [[nodiscard]] constexpr std::uint64_t first() const noexcept {
         return first_;
@@ -155,6 +160,16 @@ struct http_content_range final {
     }
 
     friend constexpr bool operator==(const http_content_range&, const http_content_range&) noexcept = default;
+
+private:
+    constexpr http_content_range(std::uint64_t first, std::uint64_t last, std::uint64_t total) noexcept :
+        first_(first),
+        last_(last),
+        total_(total) {}
+
+    std::uint64_t first_;
+    std::uint64_t last_;
+    std::uint64_t total_;
 };
 
 [[nodiscard]] std::optional<http_content_range> parse_http_content_range(std::string_view field_value) noexcept;

@@ -525,7 +525,7 @@ TEST(Ruvia, http3_quic_engine_handshake_datagrams_credit_and_stateless_reset) {
         ngtcp2_conn_extend_max_streams_bidi(pair.server_->native(), 2);
         pair.exchange();
         const auto s0 = *client.open_request_stream();
-        ASSERT_EQ(client.http3().submit_request_head(s0, {.method_ = "CONNECT", .authority_ = "localhost:443"}), ruvia::http_submit_status::accepted);
+        ASSERT_EQ(client.submit_request_head(s0, {.method_ = "CONNECT", .authority_ = "localhost:443"}), ruvia::http_submit_status::accepted);
         pair.exchange();
         const auto max_sz = client.max_datagram_payload_size(s0);
         ASSERT_GT(max_sz, 0U);
@@ -551,7 +551,7 @@ TEST(Ruvia, http3_quic_engine_handshake_datagrams_credit_and_stateless_reset) {
         EXPECT_EQ(client.max_datagram_payload_size(s0), 0U);
         pair.exchange();
         const auto s1 = *client.open_request_stream();
-        ASSERT_EQ(client.http3().submit_request_head(s1, {.authority_ = "localhost"}), ruvia::http_submit_status::accepted);
+        ASSERT_EQ(client.submit_request_head(s1, {.authority_ = "localhost"}), ruvia::http_submit_status::accepted);
         EXPECT_EQ(client.submit_datagram(s1, ruvia::as_bytes(pkt)), status::accepted);
     }
 }
@@ -609,7 +609,7 @@ ruvia::task<void> serve_websocket_alternative(asio::ip::udp::socket& socket, SSL
                 ruvia::http_response response;
                 response.status(websocket ? ruvia::http_status::forbidden : ruvia::http_status::no_content);
                 const auto method = websocket ? ruvia::http_known_method::connect : ruvia::http_known_method::get;
-                EXPECT_TRUE(connection->http3().submit_response_head(head->stream_id(), response, ruvia::plan_buffered_http_response_write(method, response)));
+                EXPECT_TRUE(connection->submit_response_head(head->stream_id(), response, ruvia::plan_buffered_http_response_write(method, response)));
             }
         }
         for (;;) {

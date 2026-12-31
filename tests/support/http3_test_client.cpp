@@ -435,7 +435,7 @@ struct http3_test_client::impl final {
             fields.emplace_back(name, value);
         }
         const http_request_head_view head{.method_ = method, .authority_ = std::optional<borrowed_text>(request_authority), .target_ = request_path, .headers_ = fields, .content_ = body.empty() ? http_request_content_plan::none() : http_request_content_plan::known_length(body.size())};
-        require(connection_->http3().submit_request_head(stream_id, head) == http_submit_status::accepted, "HTTP/3 test client cannot submit the request head");
+        require(connection_->submit_request_head(stream_id, head) == http_submit_status::accepted, "HTTP/3 test client cannot submit the request head");
         if (!body.empty()) {
             send_payload(stream_id, body, true, false);
         }
@@ -445,13 +445,13 @@ struct http3_test_client::impl final {
 
     void send_payload(http_stream_id stream_id, std::string_view bytes, bool finish, bool strict) {
         auto& stream = tracked_stream(stream_id);
-        auto& codec = connection_->http3();
+        auto& quic = *connection_;
         while (!bytes.empty()) {
-            const auto submitted = codec.submit_data(stream_id, bytes);
+            const auto submitted = quic.submit_data(stream_id, bytes);
             bytes.remove_prefix(submitted.consumed_bytes_);
             if (submitted.status_ == http_data_submit_status::backpressured && submitted.consumed_bytes_ == 0) {
                 wait_or_throw([&] {
-                    return codec.unacknowledged_data_bytes(stream_id) < max_stream_output_bytes || response_complete(stream);
+                    return quic.http3().unacknowledged_data_bytes(stream_id) < max_stream_output_bytes || response_complete(stream);
                 }, "HTTP/3 stream write did not progress");
                 if (response_complete(stream)) {
                     require(!strict, "HTTP/3 tunnel closed during write");
@@ -462,7 +462,7 @@ struct http3_test_client::impl final {
                 return;
             }
         }
-        if (finish && codec.finish_stream(stream_id) != http_finish_status::accepted) {
+        if (finish && quic.finish_stream(stream_id) != http_finish_status::accepted) {
             require(!strict && response_complete(stream), "HTTP/3 test client cannot finish the stream");
         }
     }
@@ -677,7 +677,7 @@ http_stream_id http3_test_client::start_streaming_request(std::string_view metho
     const auto stream_id = impl_->open_stream(false);
     const auto request_authority = impl_->authority();
     const http_request_head_view head{.method_ = method, .authority_ = std::optional<borrowed_text>(request_authority), .target_ = path, .content_ = http_request_content_plan::streaming(length)};
-    require(impl_->connection_->http3().submit_request_head(stream_id, head) == http_submit_status::accepted, "HTTP/3 test client cannot submit the streaming request head");
+    require(impl_->connection_->submit_request_head(stream_id, head) == http_submit_status::accepted, "HTTP/3 test client cannot submit the streaming request head");
     impl_->flush();
     return stream_id;
 }
@@ -693,12 +693,10 @@ http_stream_id http3_test_client::start_early_request(std::string_view method, s
     const auto stream_id = impl_->open_request(method, path, headers, {}, false, authority_override);
     asio::steady_timer pacing(impl_->io_);
     for (;;) {
-        http3_stream_output pending;
-        const auto result = impl_->connection_->http3().peek_output(max_udp_payload_bytes, pending);
-        if (result.status_ == http3_transport_status::would_block) {
+        if (!impl_->connection_->has_pending_http3_output()) {
             return stream_id;
         }
-        require(result.status_ == http3_transport_status::accepted && !impl_->connection_->closed() && std::chrono::steady_clock::now() < deadline, "HTTP/3 early request flight did not drain");
+        require(!impl_->connection_->closed() && std::chrono::steady_clock::now() < deadline, "HTTP/3 early request flight did not drain");
         pacing.expires_at(clamp_wake(deadline, impl_->connection_->expiry()));
         pacing.wait();
         if (quic_now() >= impl_->connection_->expiry()) {
@@ -714,7 +712,7 @@ http_stream_id http3_test_client::start_tunnel(const http_request_head_view& req
         (void)impl_->peer_settings();
     }
     const auto stream_id = impl_->open_stream(false);
-    require(impl_->connection_->http3().submit_request_head(stream_id, request) == http_submit_status::accepted, "HTTP/3 tunnel request was not accepted");
+    require(impl_->connection_->submit_request_head(stream_id, request) == http_submit_status::accepted, "HTTP/3 tunnel request was not accepted");
     impl_->flush();
     return stream_id;
 }

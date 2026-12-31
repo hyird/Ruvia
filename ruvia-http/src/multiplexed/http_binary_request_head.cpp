@@ -156,7 +156,7 @@ http_submit_status binary_request_plan::prepare(std::uint64_t limit, http_reques
         }
     }
 
-    if (!is_valid_uri_scheme(scheme) || !binary_request_has_required_authority(scheme, path, authority_.has_value()) || (authority_ && (path == "*" || !is_valid_binary_request_authority(scheme, *authority_))) ||
+    if (!is_valid_uri_scheme(scheme) || !binary_request_has_required_authority(scheme, path, authority_.has_value()) || (authority_ && !is_valid_binary_request_authority(scheme, *authority_)) ||
         !http_binary_request_path_matches_method_and_scheme(method_, scheme, path) || (!path.empty() && path != "*" && !is_valid_http_origin_form_target(path, target_policy))) {
         return invalid;
     }

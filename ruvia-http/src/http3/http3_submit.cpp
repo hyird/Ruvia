@@ -485,8 +485,19 @@ http_finish_status http3_connection::finish_request(http_stream_id stream_id, ar
     if (impl_->role_ != http_connection_role::client) {
         throw std::logic_error("HTTP/3 server stream has no request to finish");
     }
+    const auto native_id = detail::try_http3_stream_id(stream_id);
+    if (!native_id) {
+        return http_finish_status::closed;
+    }
+    const auto validated = impl_->finishable_stream(*native_id);
+    if (!validated) {
+        return validated.error();
+    }
+    if ((*validated)->is_connect_request()) {
+        throw std::logic_error("HTTP/3 tunnel stream is not open for finishing request");
+    }
     if (trailers.empty()) {
-        return finish_stream(stream_id);
+        return impl_->end_body_stream(**validated);
     }
     return impl_->submit_trailers(stream_id, trailers.span());
 }
@@ -553,8 +564,19 @@ http_finish_status http3_connection::finish_response(http_stream_id stream_id, c
     if (impl_->role_ != http_connection_role::server) {
         throw std::logic_error("HTTP/3 client stream has no response to finish");
     }
+    const auto native_id = detail::try_http3_stream_id(stream_id);
+    if (!native_id) {
+        return http_finish_status::closed;
+    }
+    const auto validated = impl_->finishable_stream(*native_id);
+    if (!validated) {
+        return validated.error();
+    }
+    if ((*validated)->tunnel_active()) {
+        throw std::logic_error("HTTP/3 tunnel stream is not open for finishing response");
+    }
     if (trailers.empty()) {
-        return finish_stream(stream_id);
+        return impl_->end_body_stream(**validated);
     }
     return impl_->submit_trailers(stream_id, trailers);
 }

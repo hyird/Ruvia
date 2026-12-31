@@ -428,7 +428,7 @@ int http3_connection::impl::stream_close_callback(nghttp3_conn*, std::uint32_t f
         if (!has_rx && !has_tx) {
             if (stream != nullptr && stream->rejected_message()) {
                 const auto source = stream->abort_source_.value_or(http_stream_close_source::local);
-                self.events_.push(detail::http_stream_event_access::make<http_stream_closed_event>(static_cast<http_stream_id>(stream_id), static_cast<std::uint64_t>(http3_error_code::message_error), source));
+                self.events_.push(detail::http_stream_event_access::make<http_stream_closed_event>(http_protocol_version::http3, static_cast<http_stream_id>(stream_id), static_cast<std::uint64_t>(http3_error_code::message_error), source));
             }
             // Clean FIN+FIN retirement publishes no stream_closed event,
             // matching HTTP/2.
@@ -445,7 +445,7 @@ int http3_connection::impl::stream_close_callback(nghttp3_conn*, std::uint32_t f
             error_code = send_error;
         }
         const auto source = stream != nullptr && stream->abort_source_.has_value() ? *stream->abort_source_ : (has_rx ? http_stream_close_source::peer : http_stream_close_source::local);
-        self.events_.push(detail::http_stream_event_access::make<http_stream_closed_event>(static_cast<http_stream_id>(stream_id), error_code, source));
+        self.events_.push(detail::http_stream_event_access::make<http_stream_closed_event>(http_protocol_version::http3, static_cast<http_stream_id>(stream_id), error_code, source));
     });
 }
 

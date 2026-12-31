@@ -470,7 +470,7 @@ task<response_body_chunk> response_file_source::next(std::size_t max_bytes, oper
             }
             continue;
         }
-        if (const auto bytes = segment.bytes(); !bytes.empty()) {
+        if (const auto bytes = segment.text(); !bytes.empty()) {
             co_return response_body_chunk::data(bytes, segment.shared());
         }
     }
@@ -480,7 +480,7 @@ std::string_view response_file_source::take_next_memory() noexcept {
     if (range_remaining_ != 0 || next_segment_ >= segment_count_) {
         return {};
     }
-    const auto bytes = response_.body_segment(next_segment_).bytes();
+    const auto bytes = response_.body_segment(next_segment_).text();
     if (!bytes.empty()) {
         ++next_segment_;
     }

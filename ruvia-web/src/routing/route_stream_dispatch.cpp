@@ -93,7 +93,6 @@ websocket_runtime_options make_server_websocket_session_options(const http_serve
     const auto server_limit = options.server_.max_websocket_message_bytes_;
     return websocket_runtime_options{
         .protocol_ = {
-            .message_limit_ = protocol_byte_limit::limited(server_limit),
             .receive_message_limit_ = endpoint.message_limit(server_limit),
             .send_message_limit_ = endpoint.send_message_limit(server_limit),
             .compression_ = negotiated,

@@ -255,7 +255,7 @@ task<void> http3_client_connection::session::run_stream_exchange(stream& item, c
     co_await flush_stream(item);
     if (!request.body().empty()) {
         if (co_await send_body(item, request.body()) && !item.retry_ && !item.write_stopped_) {
-            require_http3_accepted(quic_->http3().finish_request(*item.id_));
+            require_http3_accepted(quic_->finish_request(*item.id_));
             item.request_end_submitted_ = true;
             link_fin_flush(item);
             co_await flush_stream(item);
@@ -281,7 +281,7 @@ task<void> http3_client_connection::session::run_stream_exchange(stream& item, c
         },
                 .release_content_ = +[](void* target) noexcept {
             auto& target_item = *static_cast<session::stream*>(target);
-            return target_item.owner_.quic_->http3().release_request_content(*target_item.id_) != http_request_content_release_status::closed;
+            return target_item.owner_.quic_->release_request_content(*target_item.id_) != http_request_content_release_status::closed;
         },
                 .send_chunk_ = +[](void* target, std::string_view chunk) {
             auto& target_item = *static_cast<session::stream*>(target);
@@ -654,7 +654,7 @@ void http3_client_connection::reprioritize(http_client_response_state& response,
     if (item == nullptr || &item->response_ != &response || item->failed()) {
         throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 response connection is retired");
     }
-    require_http3_accepted(self.quic_->http3().submit_priority_update(*item->id_, {.urgency_ = priority.urgency_, .incremental_ = priority.incremental_}));
+    require_http3_accepted(self.quic_->submit_priority_update(*item->id_, {.urgency_ = priority.urgency_, .incremental_ = priority.incremental_}));
     self.writer_.notify();
 }
 

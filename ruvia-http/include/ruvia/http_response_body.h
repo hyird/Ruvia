@@ -192,9 +192,12 @@ public:
     [[nodiscard]] constexpr bool is_file() const noexcept {
         return std::holds_alternative<http_response_file_view>(value_);
     }
-    [[nodiscard]] constexpr std::string_view bytes() const noexcept {
+    [[nodiscard]] constexpr std::string_view text() const noexcept {
         const auto* value = std::get_if<byte_segment>(&value_);
         return value != nullptr ? value->bytes_ : std::string_view{};
+    }
+    [[nodiscard]] byte_view bytes() const noexcept {
+        return as_bytes(text());
     }
     // Copy *shared() to retain a shared range independently of its owner.
     [[nodiscard]] constexpr const shared_bytes* shared() const noexcept {

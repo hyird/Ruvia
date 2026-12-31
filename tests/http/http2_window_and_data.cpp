@@ -983,10 +983,8 @@ TEST(Ruvia, http2_public_connect_content_length_semantics) {
 
 TEST(Ruvia, http2_public_asterisk_form_request_and_extended_protocol) {
     auto client = client_without_preface();
-    const auto rejected = client.submit_request_head({.method_ = "OPTIONS", .authority_ = "example.test", .target_ = "*"});
-    EXPECT_FALSE(rejected.has_value());
-    EXPECT_EQ(rejected.error(), ruvia::http_submit_status::invalid_message);
-    EXPECT_FALSE(client.wants_write());
+    // RFC 9113 §8.3.1: OPTIONS * may carry :authority to identify the target origin.
+    EXPECT_TRUE(client.submit_request_head({.method_ = "OPTIONS", .authority_ = "example.test", .target_ = "*"}).has_value());
     EXPECT_TRUE(client.submit_request_head({.method_ = "OPTIONS", .target_ = "*"}).has_value());
 
     http2_pair peers;

@@ -264,7 +264,7 @@ TEST(Ruvia, proxy_protocol_lifecycle_errors_reset_and_moves) {
     parser.reset();
     expect_v1_tcp4(parse_whole(parser, v1_tcp4));
 
-    // Move preserves finished TLV views and partial progress; moved-from source requires reset().
+    // Move preserves finished TLV views and partial progress; moved-from source is cleanly reset.
     auto owned = v2;
     parser.reset();
     (void)parse_whole(parser, owned);
@@ -273,9 +273,8 @@ TEST(Ruvia, proxy_protocol_lifecycle_errors_reset_and_moves) {
     const proxy_protocol_parser moved_done(std::move(parser));
     EXPECT_TRUE(moved_done.state() == codec_state::finished && moved_done.header().tlvs().data() == tlvs.data());
     expect_v2_inet_with_tlvs(moved_done.header());
-    EXPECT_EQ(parser.state(), codec_state::failed);
+    EXPECT_EQ(parser.state(), codec_state::active);
     EXPECT_THROW((void)parser.header(), std::logic_error);
-    parser.reset();
     expect_v2_inet_with_tlvs(moved_done.header());
     expect_v1_tcp4(parse_whole(parser, v1_tcp4));
 
@@ -285,8 +284,6 @@ TEST(Ruvia, proxy_protocol_lifecycle_errors_reset_and_moves) {
     proxy_protocol_parser moved_partial(std::move(parser));
     ASSERT_TRUE(moved_partial.parse(bytes.subspan(20)).holds<decode_complete>());
     expect_v2_inet_with_tlvs(moved_partial.header());
-    ASSERT_EQ(parser.state(), codec_state::failed);
-    EXPECT_THROW((void)parser.parse(wire(v1_tcp4)), std::logic_error);
-    parser.reset();
+    ASSERT_EQ(parser.state(), codec_state::active);
     expect_v1_tcp4(parse_whole(parser, v1_tcp4));
 }

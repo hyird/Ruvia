@@ -320,8 +320,8 @@ void http3_session::receive(std::span<const std::byte> datagram, const asio::ip:
         // The closing period absorbs late packets (RFC 9000 §10.2).
         return;
     }
-    const bool initial = !connection_->handshake_completed() || !connection_->http3_started() || !codec().peer_settings().has_value() || codec().header_block_in_progress();
-    const auto progress = connection_->http3_started() ? codec().received_stream_progress() : 0;
+    const bool initial = !connection_->handshake_completed() || !connection_->http3_started() || !http3().peer_settings().has_value() || http3().header_block_in_progress();
+    const auto progress = connection_->http3_started() ? http3().received_stream_progress() : 0;
     path_remote_ = remote;
     path_local_ = local;
     path_interface_index_ = interface_index;
@@ -336,7 +336,7 @@ void http3_session::receive(std::span<const std::byte> datagram, const asio::ip:
         services_.options_.connection_failure_.invoke(remote_address_, std::current_exception());
         connection_->close(http3_error_code::internal_error);
     }
-    if (initial || (connection_->http3_started() && codec().received_stream_progress() != progress)) {
+    if (initial || (connection_->http3_started() && http3().received_stream_progress() != progress)) {
         scanner_entry_.touch();
     }
     drain_events();
@@ -410,7 +410,7 @@ void http3_session::start_application() {
     base_services_->bind_routes(services_.routes_);
     set_inactivity_phase();
     if (drain_begun_) {
-        if (codec().begin_drain() != http_submit_status::accepted) {
+        if (connection_->begin_drain() != http_submit_status::accepted) {
             connection_->close(http3_error_code::internal_error);
             return;
         }
@@ -576,7 +576,7 @@ void http3_session::wake_output_waiters() noexcept {
         terminate(std::make_error_code(std::errc::connection_aborted));
         return;
     }
-    wake_multiplexed_output_waiters(codec(), streams_, std::exchange(datagram_output_blocked_, false));
+    wake_multiplexed_output_waiters(*connection_, streams_, std::exchange(datagram_output_blocked_, false));
 }
 
 void http3_session::remove_stream_if_done(http_stream_id stream_id) noexcept {
@@ -628,8 +628,8 @@ void http3_session::set_inactivity_phase() noexcept {
         return;
     }
     update_multiplexed_inactivity_phase(inactivity_phase_, scanner_entry_, {
-                                                                               .peer_settings_received_ = base_services_.has_value() && codec().peer_settings().has_value(),
-                                                                               .header_block_in_progress_ = base_services_.has_value() && codec().header_block_in_progress(),
+                                                                               .peer_settings_received_ = base_services_.has_value() && http3().peer_settings().has_value(),
+                                                                               .header_block_in_progress_ = base_services_.has_value() && http3().header_block_in_progress(),
                                                                                .stream_active_ = !streams_.empty() || active_handler_tasks_ != 0,
                                                                                .tunnel_active_ = tunnel_streams_ != 0,
                                                                            });
@@ -712,7 +712,7 @@ task<void> http3_session::dispatch_one(http_stream_id stream_id) {
         http_interim_response_output interim_output(&target, [](void* raw, const http_interim_response_head& interim) {
             auto& output = *static_cast<interim_target*>(raw);
             // RFC 9114 §4.1: any number of 1xx heads may precede the final one.
-            if (output.session_.codec().submit_interim_response_head(output.stream_id_, interim) != http_submit_status::accepted) {
+            if (output.session_.quic().submit_interim_response_head(output.stream_id_, interim) != http_submit_status::accepted) {
                 throw std::invalid_argument("HTTP/3 interim response rejected");
             }
             output.session_.wake_writer();
@@ -722,7 +722,7 @@ task<void> http3_session::dispatch_one(http_stream_id stream_id) {
             const auto notify = [&session]() noexcept {
                 session.wake_writer();
             };
-            return finish_multiplexed_advertisement_submit(session.codec().submit_origin_advertisement(origins), "HTTP/3 ORIGIN advertisement rejected", notify);
+            return finish_multiplexed_advertisement_submit(session.quic().submit_origin_advertisement(origins), "HTTP/3 ORIGIN advertisement rejected", notify);
         }, nullptr);
         const auto expectation_plan = head.expectation_plan(http_unsupported_expectation_policy::reject);
         auto admission_services = base_services_->make_request_services();
@@ -733,7 +733,7 @@ task<void> http3_session::dispatch_one(http_stream_id stream_id) {
         const auto request_priority = [this, stream]() noexcept {
             // nghttp3 applies complete PRIORITY_UPDATE frames. Keep the last
             // observed value if QUIC retires the stream before the handler exits.
-            if (const auto priority = codec().stream_priority(stream->id())) {
+            if (const auto priority = http3().stream_priority(stream->id())) {
                 stream->set_priority(priority);
             }
             return stream->priority();
@@ -786,15 +786,15 @@ task<void> http3_session::dispatch_one(http_stream_id stream_id) {
                 return true;
             }
             void submit_connect_head(const http_response& head_response) const {
-                if (session_.codec().submit_connect_response_head(stream_.id(), head_response, detail::current_http_date_seconds()) != http_submit_status::accepted) {
+                if (session_.quic().submit_connect_response_head(stream_.id(), head_response, detail::current_http_date_seconds()) != http_submit_status::accepted) {
                     throw std::invalid_argument("HTTP/3 CONNECT response head rejected");
                 }
             }
             [[nodiscard]] auto validate_websocket(const http_request& req, websocket_handshake_validation_options opts) const {
-                return session_.codec().validate_websocket_handshake(stream_.id(), req, opts);
+                return session_.http3().validate_websocket_handshake(stream_.id(), req, opts);
             }
             [[nodiscard]] websocket_extended_connect_negotiation submit_websocket(const http_request& req, const websocket_handshake_validation_result& validation, websocket_server_handshake_options opts) const {
-                const auto result = session_.codec().submit_websocket_handshake(stream_.id(), req, validation, opts, detail::current_http_date_seconds());
+                const auto result = session_.quic().submit_websocket_handshake(stream_.id(), req, validation, opts, detail::current_http_date_seconds());
                 if (!result) {
                     throw std::invalid_argument("HTTP/3 WebSocket handshake rejected");
                 }
@@ -973,7 +973,7 @@ task<void> http3_session::flush() {
     if (lifecycle_ == lifecycle_type::open) {
         // Nothing is left to write: a queued final GOAWAY went out, unless
         // congestion or flow control holds it, which a drain does not wait for.
-        final_goaway_flushed_ = final_goaway_flushed_ || codec().drain_final();
+        final_goaway_flushed_ = final_goaway_flushed_ || http3().drain_final();
         finish_drain_if_ready();
         arm_timer();
     }
@@ -1136,7 +1136,7 @@ void http3_session::begin_drain() {
         drain_begun_ = true;
         // RFC 9114 §5.2: the shutdown notice still admits requests the client
         // already sent; the final GOAWAY follows a round trip later.
-        if (codec().begin_drain() != http_submit_status::accepted) {
+        if (connection_->begin_drain() != http_submit_status::accepted) {
             connection_->close(http3_error_code::internal_error);
         }
         wake_writer();
@@ -1151,7 +1151,7 @@ void http3_session::arm_drain_timer() noexcept {
     drain_timer_.arm_if_needed(
         services_.worker_,
         termination_.terminated(),
-        codec().drain_final(),
+        http3().drain_final(),
         bound,
         this,
         +[](void* raw) noexcept {
@@ -1165,7 +1165,7 @@ void http3_session::arm_drain_timer() noexcept {
 void http3_session::drain_timer_expired() noexcept {
     const auto finish_protocol = [this]() noexcept {
         try {
-            if (codec().finish_drain() != http_submit_status::accepted) {
+            if (connection_->finish_drain() != http_submit_status::accepted) {
                 connection_->close(http3_error_code::internal_error);
             }
         } catch (...) {
@@ -1196,7 +1196,7 @@ void http3_session::finish_drain_if_ready() noexcept {
         terminate(std::make_error_code(std::errc::timed_out));
         on_clean();
     };
-    drain_timer_.finish_if_ready(lifecycle_ == lifecycle_type::open && drain_begun_ && !connection_->closed() && codec().drain_final() && final_goaway_flushed_, streams_.empty() && active_handler_tasks_ == 0 && codec().drained(), on_clean, on_timeout);
+    drain_timer_.finish_if_ready(lifecycle_ == lifecycle_type::open && drain_begun_ && !connection_->closed() && http3().drain_final() && final_goaway_flushed_, streams_.empty() && active_handler_tasks_ == 0 && http3().drained(), on_clean, on_timeout);
 }
 
 }  // namespace ruvia::detail
