@@ -127,8 +127,6 @@ struct db_map_exists final {
     bool operator()(db_rows&& rows) const;
 };
 
-[[nodiscard]] task<db_exec_result> completed_db_exec_result(std::uint64_t affected_rows);
-
 // Imports each source into `query` and passes the staged items to `consume`
 // in one call; small lists stay on the stack.
 template <typename source_type, typename import_type, typename consume_type>
@@ -920,6 +918,8 @@ class db_repository final {
 
 public:
     static_assert(db_copyable_surface<executor_type> || std::same_as<executor_type, db_cached_executor>);
+    static constexpr bool is_writable_executor = !std::same_as<executor_type, db_cached_executor>;
+
     explicit db_repository(const executor_type& executor) noexcept :
         runner_(executor) {}
 
@@ -928,19 +928,29 @@ public:
     }
     // Update builders start with the lifecycle stamps; set() on update_date_
     // or version_ replaces the stamp.
-    [[nodiscard]] db_write_query_builder<entity_type> update_builder(std::string_view alias = {}) const {
+    [[nodiscard]] db_write_query_builder<entity_type> update_builder(std::string_view alias = {}) const
+        requires is_writable_executor
+    {
         return db_write_query_builder<entity_type>(detail::db_write_builder_core::make_update(detail::db_entity_meta<entity_type>, runner_, alias));
     }
-    [[nodiscard]] db_write_query_builder<entity_type> delete_builder(std::string_view alias = {}) const {
+    [[nodiscard]] db_write_query_builder<entity_type> delete_builder(std::string_view alias = {}) const
+        requires is_writable_executor
+    {
         return db_write_query_builder<entity_type>(detail::db_write_builder_core::make_delete(detail::db_entity_meta<entity_type>, runner_, alias));
     }
-    [[nodiscard]] db_write_query_builder<entity_type> insert_builder(std::string_view alias = {}) const {
+    [[nodiscard]] db_write_query_builder<entity_type> insert_builder(std::string_view alias = {}) const
+        requires is_writable_executor
+    {
         return db_write_query_builder<entity_type>(detail::db_write_builder_core::make_insert(detail::db_entity_meta<entity_type>, runner_, alias));
     }
-    [[nodiscard]] db_write_query_builder<entity_type> insert_builder(const entity_type& entity, std::string_view alias = {}) const {
+    [[nodiscard]] db_write_query_builder<entity_type> insert_builder(const entity_type& entity, std::string_view alias = {}) const
+        requires is_writable_executor
+    {
         return insert_builder(std::span<const entity_type>(&entity, 1), alias);
     }
-    [[nodiscard]] db_write_query_builder<entity_type> insert_builder(std::span<const entity_type> entities, std::string_view alias = {}) const {
+    [[nodiscard]] db_write_query_builder<entity_type> insert_builder(std::span<const entity_type> entities, std::string_view alias = {}) const
+        requires is_writable_executor
+    {
         auto inserted = insert_query(entities, alias);
         return db_write_query_builder<entity_type>(detail::db_write_builder_core(detail::db_entity_meta<entity_type>, runner_, std::move(inserted.query_), true, alias, inserted.columns()));
     }
@@ -974,7 +984,7 @@ public:
         return find_builder(options).get_exists();
     }
     [[nodiscard]] task<db_exec_result> soft_delete(const db_predicate& predicate) const
-        requires db_soft_deletable_entity<entity_type>
+        requires(is_writable_executor && db_soft_deletable_entity<entity_type>)
     {
         if (predicate.empty()) {
             throw std::invalid_argument("repository soft_delete requires a condition");
@@ -985,7 +995,7 @@ public:
         return builder.execute();
     }
     [[nodiscard]] task<db_exec_result> restore(const db_predicate& predicate) const
-        requires db_soft_deletable_entity<entity_type>
+        requires(is_writable_executor && db_soft_deletable_entity<entity_type>)
     {
         if (predicate.empty()) {
             throw std::invalid_argument("repository restore requires a condition");
@@ -995,20 +1005,28 @@ public:
         builder.where(predicate);
         return builder.execute();
     }
-    [[nodiscard]] task<db_exec_result> truncate() const {
+    [[nodiscard]] task<db_exec_result> truncate() const
+        requires is_writable_executor
+    {
         auto sql = detail::format_truncate_table(entity_type::table_name(), runner_.query_driver());
         return runner_.execute_prepared(std::move(sql));
     }
-    [[nodiscard]] task<db_exec_result> insert(const entity_type& entity) const {
+    [[nodiscard]] task<db_exec_result> insert(const entity_type& entity) const
+        requires is_writable_executor
+    {
         return insert(std::span<const entity_type>(&entity, 1));
     }
-    [[nodiscard]] task<db_exec_result> insert(std::span<const entity_type> entities) const {
+    [[nodiscard]] task<db_exec_result> insert(std::span<const entity_type> entities) const
+        requires is_writable_executor
+    {
         return insert_builder(entities).execute();
     }
     // Incremental dirty-field UPDATE keyed by primary key (and optimistic-lock
     // version column when declared); short-circuits without touching the
     // database when no writable non-key/non-version column is dirty.
-    [[nodiscard]] task<db_exec_result> update(const entity_type& entity) const {
+    [[nodiscard]] task<db_exec_result> update(const entity_type& entity) const
+        requires is_writable_executor
+    {
         if constexpr (detail::db_primary_key_count<entity_type>() == 0) {
             throw std::invalid_argument("repository update requires an entity primary key");
         }
@@ -1037,20 +1055,25 @@ public:
             }
         });
         if (dirty_count == 0) {
-            runner_.require_active();
-            return detail::completed_db_exec_result(0);
+            return runner_.completed_exec_result(0);
         }
         detail::stamp_lifecycle_columns(query, detail::db_entity_meta<entity_type>, entity_type::table_name());
         query.set(std::span<const db_assignment>(dirty_assignments.data(), dirty_count));
         return runner_.execute(query);
     }
-    [[nodiscard]] task<db_exec_result> update(const db_predicate& predicate, const entity_type& changes) const {
+    [[nodiscard]] task<db_exec_result> update(const db_predicate& predicate, const entity_type& changes) const
+        requires is_writable_executor
+    {
         return update_builder().set(changes).where(predicate).execute();
     }
-    [[nodiscard]] task<db_exec_result> delete_by(const db_predicate& predicate) const {
+    [[nodiscard]] task<db_exec_result> delete_by(const db_predicate& predicate) const
+        requires is_writable_executor
+    {
         return delete_builder().where(predicate).execute();
     }
-    [[nodiscard]] task<db_exec_result> remove(const entity_type& entity) const {
+    [[nodiscard]] task<db_exec_result> remove(const entity_type& entity) const
+        requires is_writable_executor
+    {
         db_query query;
         query.delete_from(entity_type::table_name());
         detail::for_each_descriptor<typename entity_type::columns_type>([&]<typename c_type, std::size_t> {
@@ -1066,28 +1089,42 @@ public:
         }
         return runner_.execute(query);
     }
-    [[nodiscard]] task<db_exec_result> upsert(const entity_type& entity, borrowed_text conflict_target, db_conflict_update update = {}) const {
+    [[nodiscard]] task<db_exec_result> upsert(const entity_type& entity, borrowed_text conflict_target, db_conflict_update update = {}) const
+        requires is_writable_executor
+    {
         return upsert(std::span<const entity_type>(&entity, 1), conflict_target, std::move(update));
     }
-    [[nodiscard]] task<db_exec_result> upsert(std::span<const entity_type> entities, borrowed_text conflict_target, db_conflict_update update = {}) const {
+    [[nodiscard]] task<db_exec_result> upsert(std::span<const entity_type> entities, borrowed_text conflict_target, db_conflict_update update = {}) const
+        requires is_writable_executor
+    {
         const std::array<borrowed_text, 1> target{conflict_target};
         return upsert(entities, db_do_update{db_conflict_columns{target}, std::move(update)});
     }
-    [[nodiscard]] task<db_exec_result> upsert(const entity_type& entity, argument_list<borrowed_text> conflict_target, db_conflict_update update = {}) const {
+    [[nodiscard]] task<db_exec_result> upsert(const entity_type& entity, argument_list<borrowed_text> conflict_target, db_conflict_update update = {}) const
+        requires is_writable_executor
+    {
         return upsert(std::span<const entity_type>(&entity, 1), conflict_target.span(), std::move(update));
     }
-    [[nodiscard]] task<db_exec_result> upsert(std::span<const entity_type> entities, argument_list<borrowed_text> conflict_target, db_conflict_update update = {}) const {
+    [[nodiscard]] task<db_exec_result> upsert(std::span<const entity_type> entities, argument_list<borrowed_text> conflict_target, db_conflict_update update = {}) const
+        requires is_writable_executor
+    {
         return upsert(entities, db_do_update{db_conflict_columns{conflict_target.span()}, std::move(update)});
     }
-    [[nodiscard]] task<db_exec_result> upsert(const entity_type& entity, const db_conflict_options& options) const {
+    [[nodiscard]] task<db_exec_result> upsert(const entity_type& entity, const db_conflict_options& options) const
+        requires is_writable_executor
+    {
         return upsert(std::span<const entity_type>(&entity, 1), options);
     }
-    [[nodiscard]] task<db_exec_result> upsert(std::span<const entity_type> entities, const db_conflict_options& options) const {
+    [[nodiscard]] task<db_exec_result> upsert(std::span<const entity_type> entities, const db_conflict_options& options) const
+        requires is_writable_executor
+    {
         auto query = upsert_query(entities, options);
         return runner_.execute(query);
     }
 
-    [[nodiscard]] task<db_exec_result> update(const db_predicate& predicate, argument_list<db_assignment> changes) const {
+    [[nodiscard]] task<db_exec_result> update(const db_predicate& predicate, argument_list<db_assignment> changes) const
+        requires is_writable_executor
+    {
         return update_builder().set(changes.span()).where(predicate).execute();
     }
 

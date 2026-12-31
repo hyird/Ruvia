@@ -26,6 +26,7 @@
 #include "ruvia/entity_interop.h"
 #include "ruvia/entity_storage.h"
 #include "ruvia/model_json.h"
+#include "ruvia/redis_client.h"
 #include "ruvia/redis_entity.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_pool.h"
@@ -52,8 +53,8 @@ RUVIA_REDIS_ENTITY(numeric_redis_entity, "numeric_input", RUVIA_REDIS_COLUMN(id,
 template <ruvia::fixed_string prefix>
 struct namespaced_hash final : ruvia::redis_entity_base<namespaced_hash<prefix>, prefix, RUVIA_REDIS_COLUMN(id, std::string, ruvia::redis_column_options{.primary_key_ = true})> {};
 
-const ruvia::redis_search_mapping& test_redis_user_mapping() {
-    static const auto mapping = ruvia::redis_search_mapping::create<test_redis_user>({.indexes_ = {{.column_ = "name", .kind_ = redis_index_kind::tag}}});
+const ruvia::redis_search_mapping<test_redis_user>& test_redis_user_mapping() {
+    static const auto mapping = ruvia::redis_search_mapping<test_redis_user>::create({.indexes_ = {{.column_ = "name", .kind_ = redis_index_kind::tag}}});
     return mapping;
 }
 
@@ -91,6 +92,11 @@ static_assert(!can_move_args<ruvia::redis_compiled_command>);
 static_assert(!std::is_constructible_v<ruvia::redis_order_term, std::string_view, ruvia::order_direction>);
 static_assert(redis_query_user::column_name<"email">() == "email" && test_redis_user::key_prefix() == "users");
 static_assert(ruvia::redis_entity<test_redis_user> && ruvia::redis_entity<test_redis_unsigned_pk_user> && ruvia::redis_entity<test_redis_signed_pk_user> && !ruvia::redis_entity<int>);
+
+template <typename target_entity, typename mapping_type>
+concept can_open_redis_repo = requires(const ruvia::redis_executor& ex, const mapping_type& m) { ex.template repository<target_entity>(m); };
+template <typename mapping_type>
+concept can_deduce_redis_repo = requires(const ruvia::redis_executor& ex, const mapping_type& m) { ex.repository(m); };
 
 template <typename r, typename id, typename e>
 concept can_upd = requires(const r& repo, const id& i, const e& ch) { repo.update_by_id(i, ch); };
@@ -238,7 +244,7 @@ TEST(Ruvia, redis_repository_insert_paging_expired_docs_and_wildcards) {
         EXPECT_TRUE(rows.empty() && cnt == 1U);
     });
 
-    const auto text_map = ruvia::redis_search_mapping::create<test_redis_user>({.indexes_ = {{.column_ = "name", .kind_ = redis_index_kind::text}}});
+    const auto text_map = ruvia::redis_search_mapping<test_redis_user>::create({.indexes_ = {{.column_ = "name", .kind_ = redis_index_kind::text}}});
     const auto wc = with_scripted_redis({"*1\r\n:0\r\n", "*1\r\n:0\r\n", "*1\r\n:0\r\n"}, [&](ruvia::redis_client& c) -> ruvia::task<void> {
         const auto repo = c.executor().repository<test_redis_user>(text_map);
         EXPECT_TRUE((co_await repo.find({.where_ = test_redis_user::column<"name">().starts_with("foo bar")})).empty());
@@ -338,15 +344,16 @@ TEST(Ruvia, redis_repository_pre_io_input_validation) {
             EXPECT_THROW((void)repo.insert(u), std::invalid_argument);
             EXPECT_THROW((void)repo.update(u), std::invalid_argument);
         }
-        const auto idx_map = ruvia::redis_search_mapping::create<test_redis_user>({.indexes_ = {{.column_ = "id", .kind_ = redis_index_kind::tag}, {.column_ = "age", .kind_ = redis_index_kind::numeric}}});
+        const auto idx_map = ruvia::redis_search_mapping<test_redis_user>::create({.indexes_ = {{.column_ = "id", .kind_ = redis_index_kind::tag}, {.column_ = "age", .kind_ = redis_index_kind::numeric}}});
         const auto idx_repo = client.executor().repository<test_redis_user>(idx_map);
         EXPECT_THROW((void)idx_repo.find({.where_ = test_redis_user::column<"age">() == true}), std::invalid_argument);
         EXPECT_THROW((void)idx_repo.find({.where_ = test_redis_user::column<"age">().in({true, false})}), std::invalid_argument);
         EXPECT_THROW((void)idx_repo.find({.where_ = test_redis_user::column<"id">() == ""}), std::invalid_argument);
         EXPECT_THROW((void)idx_repo.find({.where_ = test_redis_user::column<"id">().in({"u-1", ""})}), std::invalid_argument);
 
-        const auto u_map = ruvia::redis_search_mapping::create<test_redis_unsigned_pk_user>({.indexes_ = {{.column_ = "id", .kind_ = redis_index_kind::numeric}}});
-        EXPECT_THROW((void)client.executor().repository<test_redis_signed_pk_user>(u_map), std::invalid_argument);
+        const auto u_map = ruvia::redis_search_mapping<test_redis_unsigned_pk_user>::create({.indexes_ = {{.column_ = "id", .kind_ = redis_index_kind::numeric}}});
+        static_assert(!can_open_redis_repo<test_redis_signed_pk_user, decltype(u_map)>);
+        static_assert(can_deduce_redis_repo<decltype(u_map)>);
         const auto u_repo = client.executor().repository<test_redis_unsigned_pk_user>(u_map);
         test_redis_unsigned_pk_user uc;
         uc.set<"name">("Alice");
@@ -354,7 +361,7 @@ TEST(Ruvia, redis_repository_pre_io_input_validation) {
         EXPECT_THROW((void)u_repo.find_first({.where_ = test_redis_unsigned_pk_user::column<"id">() == -1.0}), std::invalid_argument);
         EXPECT_THROW((void)u_repo.update_by_id(-1, uc), std::invalid_argument);
 
-        const auto s_map = ruvia::redis_search_mapping::create<test_redis_signed_pk_user>({.indexes_ = {{.column_ = "id", .kind_ = redis_index_kind::numeric}}});
+        const auto s_map = ruvia::redis_search_mapping<test_redis_signed_pk_user>::create({.indexes_ = {{.column_ = "id", .kind_ = redis_index_kind::numeric}}});
         const auto s_repo = client.executor().repository<test_redis_signed_pk_user>(s_map);
         test_redis_signed_pk_user sc;
         sc.set<"name">("Bob");
@@ -366,7 +373,7 @@ TEST(Ruvia, redis_repository_pre_io_input_validation) {
 
 TEST(Ruvia, redis_search_mapping_and_predicate_compilation) {
     const auto prefix_of = []<ruvia::fixed_string p>() {
-        return args_of(ruvia::redis_search_mapping::create<namespaced_hash<p>>({.indexes_ = {{.column_ = "id", .kind_ = redis_index_kind::tag}}}).compile_create_index())[6];
+        return args_of(ruvia::redis_search_mapping<namespaced_hash<p>>::create({.indexes_ = {{.column_ = "id", .kind_ = redis_index_kind::tag}}}).compile_create_index())[6];
     };
     const std::array prefixes{prefix_of.operator()<"ns">(), prefix_of.operator()<"ns:">(), prefix_of.operator()<"ns:child">(), prefix_of.operator()<"ns%3Achild">()};
     for (std::size_t i = 0; i < prefixes.size(); ++i) {
@@ -377,7 +384,7 @@ TEST(Ruvia, redis_search_mapping_and_predicate_compilation) {
         }
     }
 
-    const auto pk_map = ruvia::redis_search_mapping::create<redis_signed_pk_entity>({.indexes_ = {{.column_ = "id", .kind_ = redis_index_kind::numeric}}});
+    const auto pk_map = ruvia::redis_search_mapping<redis_signed_pk_entity>::create({.indexes_ = {{.column_ = "id", .kind_ = redis_index_kind::numeric}}});
     const auto single = redis_signed_pk_entity::column<"id">() == std::int64_t{1};
     EXPECT_EQ(args_of(pk_map.compile_find({.where_ = single}))[2], "@id:[1 1]");
     for (const bool use_or : {false, true}) {
@@ -386,7 +393,7 @@ TEST(Ruvia, redis_search_mapping_and_predicate_compilation) {
         EXPECT_EQ(args_of(pk_map.compile_find({.where_ = pred}))[2], use_or ? "(@id:[1 1]|@id:[1 1])" : "(@id:[1 1] @id:[1 1])");
     }
 
-    const auto text_map = ruvia::redis_search_mapping::create<redis_query_user>({.indexes_ = {{.column_ = "age", .kind_ = redis_index_kind::numeric}, {.column_ = "email", .kind_ = redis_index_kind::text}}});
+    const auto text_map = ruvia::redis_search_mapping<redis_query_user>::create({.indexes_ = {{.column_ = "age", .kind_ = redis_index_kind::numeric}, {.column_ = "email", .kind_ = redis_index_kind::text}}});
     constexpr auto age = redis_query_user::column<"age">();
     constexpr auto email = redis_query_user::column<"email">();
     auto group = age.between(18, 65) || !(email.matches(" \talpha \n") && age.in({21, 42}));
@@ -396,7 +403,7 @@ TEST(Ruvia, redis_search_mapping_and_predicate_compilation) {
     const auto orig = args_of(text_map.compile_find({.where_ = copy}))[2];
     EXPECT_EQ(args_of(text_map.compile_find({.where_ = group}))[2], "(" + orig + " " + orig + ")");
 
-    const auto tag_map = ruvia::redis_search_mapping::create<redis_query_user>(search_config);
+    const auto tag_map = ruvia::redis_search_mapping<redis_query_user>::create(search_config);
     EXPECT_EQ(args_of(tag_map.compile_find({.where_ = !(email == "alice@example.com")}))[2], "-(@__ruvia_tag_email:{x616c696365406578616d706c652e636f6d})");
     EXPECT_THROW((void)!ruvia::redis_predicate{}, std::invalid_argument);
     EXPECT_EQ(args_of(tag_map.compile_find({.where_ = email == ""}))[2], "@__ruvia_tag_email:{x}");
@@ -404,7 +411,7 @@ TEST(Ruvia, redis_search_mapping_and_predicate_compilation) {
 
     const auto owned_args = args_of([&] {
         std::string col = "email", bin("a|{ }\0", 6);
-        const auto m = ruvia::redis_search_mapping::create<redis_query_user>({.indexes_ = {{.column_ = "age", .kind_ = redis_index_kind::numeric}, {.column_ = col, .kind_ = redis_index_kind::tag, .sortable_ = true}}});
+        const auto m = ruvia::redis_search_mapping<redis_query_user>::create({.indexes_ = {{.column_ = "age", .kind_ = redis_index_kind::numeric}, {.column_ = col, .kind_ = redis_index_kind::tag, .sortable_ = true}}});
         col.assign("age");
         const ruvia::redis_find_options opts{.where_ = (email == bin) && age.between(18, 65) && age.in({21, 42}), .order_ = email.desc(), .offset_ = 2, .limit_ = 3};
         bin.assign("changed");
@@ -413,10 +420,10 @@ TEST(Ruvia, redis_search_mapping_and_predicate_compilation) {
     EXPECT_TRUE(owned_args.size() == 11U && owned_args[1] == "query-user:idx" && owned_args[2] == "((@__ruvia_tag_email:{x617c7b207d00} @age:[18 65]) (@age:[21 21]|@age:[42 42]))" && owned_args[4] == "2" && owned_args[5] == "3" && owned_args[7] == "__ruvia_sort_email" && owned_args[8] == "DESC");
 
     for (const ruvia::redis_repository_config& bad : {ruvia::redis_repository_config{.indexes_ = {{.column_ = "missing"}}}, ruvia::redis_repository_config{.indexes_ = {{.column_ = "email"}, {.column_ = "email"}}}}) {
-        EXPECT_THROW((void)ruvia::redis_search_mapping::create<redis_query_user>(bad), std::invalid_argument);
+        EXPECT_THROW((void)ruvia::redis_search_mapping<redis_query_user>::create(bad), std::invalid_argument);
     }
-    EXPECT_THROW((void)ruvia::redis_search_mapping::create<numeric_redis_entity>({.indexes_ = {{.column_ = "score", .kind_ = redis_index_kind::tag}}}), std::invalid_argument);
-    const auto int_tag_map = ruvia::redis_search_mapping::create<test_redis_unsigned_pk_user>({.indexes_ = {{.column_ = "id", .kind_ = redis_index_kind::tag}}});
+    EXPECT_THROW((void)ruvia::redis_search_mapping<numeric_redis_entity>::create({.indexes_ = {{.column_ = "score", .kind_ = redis_index_kind::tag}}}), std::invalid_argument);
+    const auto int_tag_map = ruvia::redis_search_mapping<test_redis_unsigned_pk_user>::create({.indexes_ = {{.column_ = "id", .kind_ = redis_index_kind::tag}}});
     EXPECT_EQ(args_of(int_tag_map.compile_find({.where_ = test_redis_unsigned_pk_user::column<"id">() == std::uint64_t{18446744073709551615ULL}}))[2], "@__ruvia_tag_id:{x3138343436373434303733373039353531363135}");
     EXPECT_THROW((void)tag_map.compile_find({.where_ = redis_query_user::column<"id">() == "id"}), std::invalid_argument);
     EXPECT_THROW((void)tag_map.compile_find({.where_ = redis_signed_pk_entity::column<"id">() == 1}), std::invalid_argument);
@@ -426,7 +433,7 @@ TEST(Ruvia, redis_search_mapping_and_predicate_compilation) {
     EXPECT_THROW((void)tag_map.compile_find({.order_ = age.asc()}), std::invalid_argument);
     constexpr std::array<ruvia::borrowed_text, 2> dup{"email", "email"};
     EXPECT_THROW((void)tag_map.compile_find({.select_ = dup}, ruvia::redis_search_mode::count), std::invalid_argument);
-    EXPECT_THROW((void)ruvia::redis_search_mapping::create<redis_query_user>().compile_create_index(), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::redis_search_mapping<redis_query_user>::create().compile_create_index(), std::invalid_argument);
 
     for (const auto mode : {ruvia::redis_search_mode::rows, ruvia::redis_search_mode::first, ruvia::redis_search_mode::count}) {
         const auto p = args_of(tag_map.compile_find({.order_ = email.asc(), .offset_ = 9, .limit_ = 0}, mode));
@@ -435,10 +442,10 @@ TEST(Ruvia, redis_search_mapping_and_predicate_compilation) {
     const auto cnt = args_of(tag_map.compile_find({.offset_ = 9, .limit_ = 4}, ruvia::redis_search_mode::count));
     EXPECT_TRUE(cnt[4] == "0" && cnt[5] == "0");
 
-    auto dst_map = ruvia::redis_search_mapping::create<redis_query_user>({});
+    auto dst_map = ruvia::redis_search_mapping<redis_query_user>::create({});
     auto cmd = dst_map.compile_drop_index();
     {
-        auto src = ruvia::redis_search_mapping::create<redis_query_user>(search_config);
+        auto src = ruvia::redis_search_mapping<redis_query_user>::create(search_config);
         const auto cp = src;
         dst_map = src;
         dst_map = std::move(src);
@@ -448,7 +455,7 @@ TEST(Ruvia, redis_search_mapping_and_predicate_compilation) {
     }
     EXPECT_EQ(args_of(cmd), args_of(dst_map.compile_create_index()));
 
-    const auto shadow = ruvia::redis_search_mapping::create<redis_query_user>({.indexes_ = {{.column_ = "email", .kind_ = redis_index_kind::tag, .sortable_ = true}}});
+    const auto shadow = ruvia::redis_search_mapping<redis_query_user>::create({.indexes_ = {{.column_ = "email", .kind_ = redis_index_kind::tag, .sortable_ = true}}});
     EXPECT_EQ(args_of(shadow.compile_create_index()), (std::vector<std::string>{"FT.CREATE", "query-user:idx", "ON", "HASH", "PREFIX", "1", "query-user:", "SCHEMA", "__ruvia_tag_email", "TAG", "CASESENSITIVE", "INDEXMISSING", "email", "AS", "__ruvia_sort_email", "TAG", "SORTABLE", "NOINDEX"}));
     EXPECT_EQ(args_of(shadow.compile_drop_index()), (std::vector<std::string>{"FT.DROPINDEX", "query-user:idx"}));
 }
@@ -505,7 +512,7 @@ TEST(Ruvia, redis_entity_state_overflow_error_and_interop) {
     const auto dto = ruvia::from_entity<surface_redis_dto>(cloned);
     EXPECT_TRUE(dto.get<"id">() == uid && dto.get<"tier">() == account_tier::pro && dto.get<"credits">() == 250 && dto.is_null<"note">());
 
-    const auto acct_map = ruvia::redis_search_mapping::create<surface_redis_account>({.indexes_ = {{.column_ = "handle", .kind_ = redis_index_kind::tag}, {.column_ = "credits", .kind_ = redis_index_kind::numeric}}});
+    const auto acct_map = ruvia::redis_search_mapping<surface_redis_account>::create({.indexes_ = {{.column_ = "handle", .kind_ = redis_index_kind::tag}, {.column_ = "credits", .kind_ = redis_index_kind::numeric}}});
     const std::vector<std::string> handles{"alice", "bob"};
     const std::vector<std::int64_t> tiers{100, 250};
     EXPECT_FALSE(args_of(acct_map.compile_find({.where_ = surface_redis_account::column<"handle">().in(handles) && surface_redis_account::column<"credits">().not_in(tiers)})).empty());
@@ -513,8 +520,8 @@ TEST(Ruvia, redis_entity_state_overflow_error_and_interop) {
 
 TEST(Ruvia, redis_repository_by_id_enforces_pk_types_and_wire_keys) {
     using namespace std::chrono_literals;
-    const auto u_map = ruvia::redis_search_mapping::create<test_redis_unsigned_pk_user>({.indexes_ = {{.column_ = "id", .kind_ = redis_index_kind::numeric}}});
-    const auto s_map = ruvia::redis_search_mapping::create<test_redis_signed_pk_user>({.indexes_ = {{.column_ = "id", .kind_ = redis_index_kind::numeric}}});
+    const auto u_map = ruvia::redis_search_mapping<test_redis_unsigned_pk_user>::create({.indexes_ = {{.column_ = "id", .kind_ = redis_index_kind::numeric}}});
+    const auto s_map = ruvia::redis_search_mapping<test_redis_signed_pk_user>::create({.indexes_ = {{.column_ = "id", .kind_ = redis_index_kind::numeric}}});
     {
         decltype(auto) io = ruvia::test::new_test_io_context();
         ruvia::event_loop_attachment worker(io);
@@ -571,7 +578,8 @@ TEST(Ruvia, redis_repository_live_colliding_legacy_ids_have_isolated_reads_write
     using parent = namespaced_hash<"ruvia-isolation">;
     using child = namespaced_hash<"ruvia-isolation:child">;
     const ruvia::redis_repository_config cfg{.indexes_ = {{.column_ = "id", .kind_ = redis_index_kind::tag}}};
-    const auto p_map = ruvia::redis_search_mapping::create<parent>(cfg), c_map = ruvia::redis_search_mapping::create<child>(cfg);
+    const auto p_map = ruvia::redis_search_mapping<parent>::create(cfg);
+    const auto c_map = ruvia::redis_search_mapping<child>::create(cfg);
     with_live_redis_repository([&](ruvia::redis_client& c) -> ruvia::task<void> {
         const auto parents = c.executor().repository<parent>(p_map);
         const auto children = c.executor().repository<child>(c_map);
@@ -584,7 +592,7 @@ TEST(Ruvia, redis_repository_live_colliding_legacy_ids_have_isolated_reads_write
         EXPECT_EQ((co_await parents.insert(p)).affected_entities(), 1U);
         EXPECT_EQ((co_await children.insert(ch)).affected_entities(), 1U);
         auto search = [&] {
-            auto local = ruvia::redis_search_mapping::create<parent>(cfg);
+            auto local = ruvia::redis_search_mapping<parent>::create(cfg);
             return c.executor().repository<parent>(local).find_and_count();
         }();
         const auto [rows, count] = co_await std::move(search);
@@ -601,7 +609,7 @@ TEST(Ruvia, redis_repository_live_colliding_legacy_ids_have_isolated_reads_write
 
 TEST(Ruvia, redis_repository_live_duplicate_insert_preserves_projected_entity) {
     using namespace std::chrono_literals;
-    const auto mapping = ruvia::redis_search_mapping::create<test_redis_user>({.indexes_ = {{.column_ = "name", .kind_ = redis_index_kind::tag}, {.column_ = "role", .kind_ = redis_index_kind::tag}, {.column_ = "score", .kind_ = redis_index_kind::numeric}}});
+    const auto mapping = ruvia::redis_search_mapping<test_redis_user>::create({.indexes_ = {{.column_ = "name", .kind_ = redis_index_kind::tag}, {.column_ = "role", .kind_ = redis_index_kind::tag}, {.column_ = "score", .kind_ = redis_index_kind::numeric}}});
     with_live_redis_repository([&](ruvia::redis_client& c) -> ruvia::task<void> {
         constexpr std::string_view id = "茶-🍵", name = "Étagère 東京", next_name = "Récolte 台北";
         constexpr double score = -0.12345678912345678;
@@ -653,7 +661,7 @@ TEST(Ruvia, redis_repository_live_projection_owns_order_and_checks_hidden_identi
 }
 
 TEST(Ruvia, redis_repository_live_sorted_pages_reflect_native_hash_update) {
-    const auto mapping = ruvia::redis_search_mapping::create<redis_search_page_row>({.indexes_ = {{.column_ = "role", .kind_ = redis_index_kind::tag, .sortable_ = true}, {.column_ = "Role", .kind_ = redis_index_kind::tag}, {.column_ = "score", .kind_ = redis_index_kind::numeric, .sortable_ = true}}});
+    const auto mapping = ruvia::redis_search_mapping<redis_search_page_row>::create({.indexes_ = {{.column_ = "role", .kind_ = redis_index_kind::tag, .sortable_ = true}, {.column_ = "Role", .kind_ = redis_index_kind::tag}, {.column_ = "score", .kind_ = redis_index_kind::numeric, .sortable_ = true}}});
     with_live_redis_repository([&](ruvia::redis_client& c) -> ruvia::task<void> {
         constexpr auto role = redis_search_page_row::column<"role">();
         constexpr auto team_role = redis_search_page_row::column<"Role">();
@@ -698,8 +706,8 @@ TEST(Ruvia, redis_repository_live_sorted_pages_reflect_native_hash_update) {
 TEST(Ruvia, redis_repository_live_tag_predicates_match_whole_binary_values) {
     with_live_redis_repository([](ruvia::redis_client& c) -> ruvia::task<void> {
         using row_type = nullable_redis_text;
-        const auto mapping = ruvia::redis_search_mapping::create<row_type>({.indexes_ = {{.column_ = "text", .kind_ = redis_index_kind::tag, .sortable_ = true}}});
-        const auto search = c.executor().repository<row_type>(mapping), writer = c.executor().repository<row_type>();
+        const auto mapping = ruvia::redis_search_mapping<row_type>::create({.indexes_ = {{.column_ = "text", .kind_ = redis_index_kind::tag, .sortable_ = true}}});
+        const auto search = c.executor().repository(mapping), unindexed = c.executor().repository<row_type>();
         co_await search.create_index();
         constexpr auto col = row_type::column<"text">();
         const std::string pfx(4000, 'a');
@@ -714,7 +722,7 @@ TEST(Ruvia, redis_repository_live_tag_predicates_match_whole_binary_values) {
             if (i < values.size()) {
                 r.set<"text">(values[i]);
             }
-            EXPECT_EQ((co_await writer.insert(r)).affected_entities(), 1U);
+            EXPECT_EQ((co_await search.insert(r)).affected_entities(), 1U);
         }
         constexpr std::array<ruvia::borrowed_text, 2> proj{"id", "text"};
         for (std::size_t i = 0; i < values.size(); ++i) {
@@ -729,14 +737,23 @@ TEST(Ruvia, redis_repository_live_tag_predicates_match_whole_binary_values) {
         EXPECT_EQ(co_await search.count({.where_ = col.is_null()}), 1U);
         row_type ch;
         ch.set_null<"text">();
-        EXPECT_EQ((co_await writer.update_by_id(0, ch)).affected_entities(), 1U);
+        EXPECT_EQ((co_await search.update_by_id(0, ch)).affected_entities(), 1U);
         EXPECT_FALSE(co_await search.exists({.where_ = col == values[0]}));
         EXPECT_EQ(co_await search.count({.where_ = col.is_null()}), 2U);
         ch.set<"text">(bytes);
-        EXPECT_EQ((co_await writer.update_by_id(0, ch)).affected_entities(), 1U);
+        EXPECT_EQ((co_await search.update_by_id(0, ch)).affected_entities(), 1U);
         EXPECT_EQ(co_await search.count({.where_ = col == bytes}), 2U);
+        // Unindexed writes must not emit __ruvia_tag_* shadow fields.
+        row_type plain_row;
+        plain_row.set<"id">(9999).set<"text">("plain");
+        EXPECT_EQ((co_await unindexed.insert(plain_row)).affected_entities(), 1U);
+        const auto raw_fields = co_await c.executor().hget_all(unindexed.entity_key(9999));
+        for (const auto& entry : raw_fields) {
+            EXPECT_FALSE(entry.key().starts_with("__ruvia_tag_")) << entry.key();
+        }
+        EXPECT_EQ((co_await unindexed.delete_by_id(9999)).affected_entities(), 1U);
         for (std::size_t i = 0; i <= values.size(); ++i) {
-            EXPECT_EQ((co_await writer.delete_by_id(static_cast<std::int64_t>(i))).affected_entities(), 1U);
+            EXPECT_EQ((co_await search.delete_by_id(static_cast<std::int64_t>(i))).affected_entities(), 1U);
         }
         co_await search.drop_index();
     });
@@ -744,7 +761,7 @@ TEST(Ruvia, redis_repository_live_tag_predicates_match_whole_binary_values) {
 
 TEST(Ruvia, redis_repository_live_float_score_matches_its_exact_widened_value) {
     with_live_redis_repository([](ruvia::redis_client& c) -> ruvia::task<void> {
-        const auto mapping = ruvia::redis_search_mapping::create<numeric_redis_entity>({.indexes_ = {{.column_ = "score", .kind_ = redis_index_kind::numeric, .sortable_ = true}}});
+        const auto mapping = ruvia::redis_search_mapping<numeric_redis_entity>::create({.indexes_ = {{.column_ = "score", .kind_ = redis_index_kind::numeric, .sortable_ = true}}});
         const auto repo = c.executor().repository<numeric_redis_entity>(mapping);
         co_await repo.create_index();
         constexpr float score = 0.1F;

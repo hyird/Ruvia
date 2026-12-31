@@ -4,6 +4,7 @@
 
 #include "redis_test_harness.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/redis_client.h"
 #include "ruvia/redis_executor.h"
 #include "worker_task_fixture.h"
 

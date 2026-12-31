@@ -30,6 +30,7 @@
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/middleware.h"
 #ifdef RUVIA_ENABLE_REDIS
+#include "ruvia/redis_client.h"
 #include "ruvia/redis_executor.h"
 #endif
 #include "ruvia/stop_token.h"

@@ -33,7 +33,9 @@
 
 namespace ruvia {
 class redis_predicate;
-class redis_search_mapping;
+namespace detail {
+class redis_search_mapping_core;
+}
 }  // namespace ruvia
 
 namespace ruvia::detail {
@@ -174,15 +176,7 @@ template <typename t_type>
         return std::string(value.data(), value.size());
     } else if constexpr (std::is_same_v<scalar_type, model_bytes>) {
         return model_bytes(as_bytes(value));
-    } else if constexpr (std::is_same_v<scalar_type, bool>) {
-        if (value == "0") {
-            return false;
-        }
-        if (value == "1") {
-            return true;
-        }
-        throw conversion_error(conversion_error::code_type::invalid_format, "malformed Redis boolean scalar");
-    } else if constexpr (is_redis_entity_native_number<scalar_type> || std::is_same_v<scalar_type, uuid> || std::is_same_v<scalar_type, decimal> || is_civil_date<scalar_type> || is_chrono_timestamp<scalar_type> || is_ruvia_enum<scalar_type>) {
+    } else if constexpr (std::is_same_v<scalar_type, bool> || is_redis_entity_native_number<scalar_type> || std::is_same_v<scalar_type, uuid> || std::is_same_v<scalar_type, decimal> || is_civil_date<scalar_type> || is_chrono_timestamp<scalar_type> || is_ruvia_enum<scalar_type>) {
         return convert_text<scalar_type>(value);
     } else {
         static_assert(always_false<scalar_type>, "unsupported Redis scalar type");
@@ -531,7 +525,7 @@ public:
 private:
     template <typename, fixed_string>
     friend class redis_field_reference;
-    friend class redis_search_mapping;
+    friend class detail::redis_search_mapping_core;
     friend std::optional<std::string_view> detail::redis_primary_key(const detail::redis_mapping&, const redis_predicate&, std::span<char, detail::redis_scalar_scratch_size>);
 
     explicit redis_predicate(detail::redis_predicate_node node);

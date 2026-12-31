@@ -43,6 +43,13 @@ db_driver db_command_set<surface_type>::query_driver(surface_reference receiver)
 }
 
 template <typename surface_type>
+task<db_exec_result> db_command_set<surface_type>::attach_completed_exec(surface_reference receiver, task<db_exec_result> completed) {
+    return dispatch(receiver, [&](auto& target, const auto&...) {
+        return target.registration_.attach(std::move(completed));
+    });
+}
+
+template <typename surface_type>
 detail::db_pending_read<db_rows> db_command_set<surface_type>::query_compiled(surface_reference receiver, const db_query& query, const detail::db_cache_policy* cache, detail::db_cache_shape shape) {
     return dispatch(receiver, [&](auto& target, const auto&... options) {
         return detail::db_pending_read{target.registration_.scope(), target.query_task(query, receiver.statement_policy_, options...)};

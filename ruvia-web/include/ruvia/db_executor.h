@@ -162,7 +162,7 @@ private:
     // An unconfigured alias has no cache. io_metrics is null outside a request.
     db_executor(detail::db_pool_ref_type client, ::ruvia::capability_scope& capability_scope, request_io_metrics* io_metrics, detail::db_query_cache_state* cache, db_statement_policy statement_policy = db_statement_policy::cached) noexcept;
     [[nodiscard]] detail::db_query_backend query_backend() const;
-    static task<db_stream_result> query_stream_prepared(detail::db_pool_ref_type client, std::string sql, std::vector<db_value> params, db_statement_policy policy, ::ruvia::capability_scope& capability_scope, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
+    static task<db_stream_result> query_stream_prepared(detail::db_pool_ref_type client, detail::db_query_cache_state* cache, std::string sql, std::vector<db_value> params, db_statement_policy policy, ::ruvia::capability_scope& capability_scope, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
 
     detail::db_query_cache_state* cache_{nullptr};
     detail::db_pool_ref_type client_;

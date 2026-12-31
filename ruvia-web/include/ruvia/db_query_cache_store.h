@@ -31,6 +31,7 @@ struct db_memory_query_cache_options final {
     positive_size capacity_{4096};
     positive_size shard_count_{16};
     positive_size max_entry_bytes_{1024 * 1024};
+    positive_size max_generation_keys_{65536};
 };
 
 // One atomic read. A miss has a null value_ but still includes every requested
@@ -60,7 +61,6 @@ public:
         std::optional<std::string> key,
         std::vector<std::string> generation_keys = {},
         operation_options options = {}) = 0;
-    [[nodiscard]] virtual task<bool> set(std::string key, std::string value, std::chrono::milliseconds ttl, operation_options options = {}) = 0;
     [[nodiscard]] virtual task<void> remove(std::string key, operation_options options = {}) = 0;
     [[nodiscard]] virtual task<void> clear_prefix(std::string prefix, operation_options options = {}) = 0;
     // Account for the entire read reply, including the generation counters.
@@ -87,7 +87,9 @@ protected:
 [[nodiscard]] std::shared_ptr<db_query_cache_store> make_memory_query_cache_store(db_memory_query_cache_options options = {});
 
 #ifdef RUVIA_ENABLE_REDIS
-[[nodiscard]] std::shared_ptr<db_query_cache_store> make_redis_query_cache_store(const redis_executor& redis);
+[[nodiscard]] std::shared_ptr<db_query_cache_store> make_redis_query_cache_store(
+    const redis_executor& redis,
+    std::chrono::milliseconds generation_ttl = std::chrono::hours(24));
 #endif
 
 }  // namespace ruvia

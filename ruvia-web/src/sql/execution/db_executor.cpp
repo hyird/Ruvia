@@ -245,19 +245,36 @@ task<db_stream_result> db_executor::query_stream_owned(std::string_view sql, std
 
 task<db_stream_result> db_executor::start_stream(std::string&& sql, std::vector<db_value>&& params) const {
     auto& scope = registration_.scope();
-    return scope.attach(query_stream_prepared(client_, std::move(sql), std::move(params), statement_policy_, scope, io_metrics_, options_, request_stop_));
+    return scope.attach(query_stream_prepared(client_, cache_, std::move(sql), std::move(params), statement_policy_, scope, io_metrics_, options_, request_stop_));
 }
 
-task<db_stream_result> db_executor::query_stream_prepared(detail::db_pool_ref_type client, std::string sql, std::vector<db_value> params, db_statement_policy policy, ::ruvia::capability_scope& capability_scope, request_io_metrics* io_metrics, operation_options options, stop_token request_stop) {
+task<db_stream_result> db_executor::query_stream_prepared(detail::db_pool_ref_type client, detail::db_query_cache_state* cache, std::string sql, std::vector<db_value> params, db_statement_policy policy, ::ruvia::capability_scope& capability_scope, request_io_metrics* io_metrics, operation_options options, stop_token request_stop) {
     scoped_request_io_timer timer(io_metrics, "db");
+    detail::db_write_set writes;
+    if (cache != nullptr) {
+        writes.collect(sql, detail::db_pool_driver(client));
+    }
     // The stream outlives this call, so it owns the link its reads use.
     auto request_link = make_operation_link(options, request_stop);
     auto stream_options = request_link ? request_link->options() : bound_operation_options(options, request_stop);
-    auto result_value = co_await detail::visit_db_pool(client, [&](auto& pool) {
-        return pool.stream(std::move(sql), std::move(params), std::move(stream_options), policy);
-    });
-    result_value.bind_capability_scope(capability_scope, io_metrics, std::move(request_link), std::move(request_stop));
-    co_return result_value;
+    std::optional<db_stream_result> result_value;
+    std::exception_ptr failure;
+    try {
+        result_value.emplace(co_await detail::visit_db_pool(client, [&](auto& pool) {
+            return pool.stream(std::move(sql), std::move(params), std::move(stream_options), policy);
+        }));
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    if (failure != nullptr) {
+        if (auto cleanup = detail::settle_db_writes(cache, writes, io_metrics, std::move(failure), "invalidating cache after failed streaming database statement")) {
+            co_await std::move(*cleanup);
+        }
+        std::terminate();  // unreachable: settle_db_writes rethrows non-null failure
+    }
+    result_value->bind_capability_scope(capability_scope, io_metrics, std::move(request_link), std::move(request_stop));
+    result_value->attach_write_invalidation(cache, std::move(writes));
+    co_return std::move(*result_value);
 }
 
 namespace {

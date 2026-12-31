@@ -30,6 +30,7 @@
 #include "db/redis_client_test_support.h"
 #include "db/redis_peer.h"
 #include "redis_test_harness.h"
+#include "ruvia/redis_client.h"
 #include "ruvia/redis_executor.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task_group.h"

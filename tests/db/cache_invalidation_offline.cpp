@@ -50,6 +50,7 @@
 #include "ruvia/worker_timer.h"
 #ifdef RUVIA_ENABLE_REDIS
 #include "db/redis_peer.h"
+#include "ruvia/redis_client.h"
 #include "ruvia/redis_executor.h"
 #endif
 #include "db/cache_test_support.h"
@@ -305,28 +306,28 @@ TEST(Ruvia, db_query_result_cache_memory_shared_lifetime_limits_and_expiration) 
     EXPECT_THROW((void)make_memory_query_cache_store({.capacity_ = 0}), std::invalid_argument);
     test::run_on_loop([](const event_loop_ref&, const worker_ref& worker) -> task<void> {
         auto store = make_memory_query_cache_store({.capacity_ = 2, .shard_count_ = 1, .max_entry_bytes_ = 4});
-        EXPECT_THROW((void)store->set("a", "v", std::chrono::milliseconds::zero()), std::invalid_argument);
+        EXPECT_THROW((void)store->compare_and_set("a", "v", std::chrono::milliseconds::zero(), {}), std::invalid_argument);
         std::string key = "a", payload("a\0bc", 4);
-        auto pending = store->set(key, payload, (std::chrono::milliseconds::max)());
+        auto pending = store->compare_and_set(key, payload, (std::chrono::milliseconds::max)(), {});
         key.clear();
         payload.clear();
         EXPECT_FALSE(store->get_shared("a").value().value_);
         EXPECT_TRUE(co_await std::move(pending));
         const auto held = store->get_shared("a").value().value_;
-        EXPECT_TRUE(co_await store->set("b", "B", cache_lifetime));
-        EXPECT_FALSE(co_await store->set("a", "12345", cache_lifetime));
+        EXPECT_TRUE(co_await store->compare_and_set("b", "B", cache_lifetime, {}));
+        EXPECT_FALSE(co_await store->compare_and_set("a", "12345", cache_lifetime, {}));
         EXPECT_EQ(store->get_shared("a").value().value_, held);
-        EXPECT_TRUE(co_await store->set("c", "C", cache_lifetime));
+        EXPECT_TRUE(co_await store->compare_and_set("c", "C", cache_lifetime, {}));
         EXPECT_FALSE((co_await store->get("b")).value_);
         EXPECT_EQ((co_await store->get("a")).value_, held);
-        EXPECT_TRUE(co_await store->set("a", "new", cache_lifetime));
+        EXPECT_TRUE(co_await store->compare_and_set("a", "new", cache_lifetime, {}));
         const auto updated = co_await store->get("a");
         EXPECT_TRUE(updated.value_ && *updated.value_ == "new");
         co_await store->clear_prefix("a");
         EXPECT_FALSE(store->get_shared("a").value().value_);
         const auto retained = co_await store->get("c");
         EXPECT_TRUE(retained.value_ && *retained.value_ == "C");
-        EXPECT_TRUE(co_await store->set("expiring", "v", std::chrono::milliseconds(1)));
+        EXPECT_TRUE(co_await store->compare_and_set("expiring", "v", std::chrono::milliseconds(1), {}));
         (void)co_await sleep_for(worker, std::chrono::milliseconds(2));
         EXPECT_FALSE(store->get_shared("expiring").value().value_);
         store.reset();
@@ -354,7 +355,7 @@ TEST(Ruvia, db_query_result_cache_memory_fences_delayed_writes_and_keeps_generat
         const auto fresh = co_await store->get("page", keys);
         EXPECT_TRUE(fresh.value_ && *fresh.value_ == "fresh");
         EXPECT_EQ(fresh.generations_, missed.generations_);
-        EXPECT_TRUE(co_await store->set("other", "value", cache_lifetime));
+        EXPECT_TRUE(co_await store->compare_and_set("other", "value", cache_lifetime, {}));
         EXPECT_FALSE(store->get_shared("page").value().value_);
         EXPECT_EQ((co_await store->get(std::nullopt, keys)).generations_, missed.generations_);
         stop_source stopped;
@@ -374,7 +375,7 @@ TEST(Ruvia, db_query_result_cache_memory_cold_snapshot_owns_inputs_and_observes_
             return store->get(key, {name, "missing", name});
         }();
         co_await store->advance_generations({"records"});
-        EXPECT_TRUE(co_await store->set("page", "latest", cache_lifetime));
+        EXPECT_TRUE(co_await store->compare_and_set("page", "latest", cache_lifetime, {}));
         const auto held = store->get_shared("page").value().value_;
         store.reset();
         const auto snapshot = co_await std::move(pending);
@@ -439,7 +440,7 @@ TEST(Ruvia, db_query_result_cache_redis_store_faults_fencing_and_affinity) {
             constexpr std::string_view pfx = R"(tenant?[*]\:)";
             const std::string m = std::string(pfx) + "item";
             const std::string u = R"(tenantA[*]\:item)";
-            EXPECT_TRUE(co_await store->set(m, "m", cache_lifetime, {}) && co_await store->set(u, "u", cache_lifetime, {}));
+            EXPECT_TRUE(co_await store->compare_and_set(m, "m", cache_lifetime, {}, {}) && co_await store->compare_and_set(u, "u", cache_lifetime, {}, {}));
             co_await store->clear_prefix(std::string(pfx), {});
             EXPECT_FALSE(store->get_shared(u));
             const std::vector<std::string> counters{"records", "other"};
@@ -1322,5 +1323,112 @@ TEST(Ruvia, borrowed_client_overlay_falls_back_to_host_db_capability) {
     loop.submit(borrowed.shutdown()).take_value().take_value();
     pool.join();
 }
+
+TEST(Ruvia, db_query_result_cache_memory_bounds_generation_keys_monotonically) {
+    using namespace ruvia;
+    test::run_on_loop([](const event_loop_ref&) -> task<void> {
+        const auto store = make_memory_query_cache_store({.capacity_ = 16, .shard_count_ = 1, .max_generation_keys_ = 2});
+        const std::vector<std::string> g1{"g1"};
+        const std::vector<std::string> g2{"g2"};
+        const std::vector<std::string> g3{"g3"};
+        EXPECT_TRUE(co_await store->compare_and_set("k1", "v1", cache_lifetime, {{"g1", 0}}));
+        co_await store->advance_generations({"g1"});
+        co_await store->advance_generations({"g2"});
+        // At cap (2 keys): g1=1, g2=1, g3=0. Adding a 3rd key triggers monotonic rollover to floor_epoch=2.
+        const auto before = co_await store->get("k1", {"g1", "g2", "g3"});
+        EXPECT_EQ(before.generations_, (std::vector<std::uint64_t>{1, 1, 0}));
+        co_await store->advance_generations({"g3"});
+        const auto after = co_await store->get("k1", {"g1", "g2", "g3"});
+        EXPECT_EQ(after.generations_, (std::vector<std::uint64_t>{2, 2, 2}));
+        // Stale CAS using pre-rollover generation fails; fresh CAS at floor_epoch=2 succeeds.
+        EXPECT_FALSE(co_await store->compare_and_set("k2", "stale", cache_lifetime, {{"g1", 1}}));
+        EXPECT_TRUE(co_await store->compare_and_set("k2", "fresh", cache_lifetime, {{"g1", 2}, {"g3", 2}}));
+    });
+}
+
+TEST(Ruvia, db_query_result_cache_table_shorthand_and_table_functions_fail_closed) {
+    using namespace ruvia;
+    using peer_type = test::backend_startup_peer;
+#ifdef RUVIA_ENABLE_POSTGRESQL
+    {
+        // `(TABLE records)` shorthand extracts `records` as a read dependency and invalidates on write.
+        peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {
+                                                                                                   {.rows_ = {"v1"}},
+                                                                                                   {.column_ = "", .command_ = "UPDATE 1"},
+                                                                                                   {.rows_ = {"v2"}},
+                                                                                               });
+        run_cached_client(peer.config(), [](db_client& db) -> task<void> {
+            const auto ex = db.executor();
+            db_query q;
+            q.select(db_expr::raw_sql("v")).from("seed").where(db_expr::raw_sql("EXISTS (TABLE records)"));
+            const auto r1 = co_await ex.with_cache({}).query(q);
+            EXPECT_EQ(first_cell_str(r1), "v1");
+            const auto r2 = co_await ex.with_cache({}).query(q);
+            EXPECT_EQ(first_cell_str(r2), "v1");
+            (void)co_await ex.execute("UPDATE records SET v = 'v2'");
+            const auto r3 = co_await ex.with_cache({}).query(q);
+            EXPECT_EQ(first_cell_str(r3), "v2");
+        });
+    }
+    {
+        // Table-valued functions (`FROM fn(...)` and `FROM schema.fn(...)`) fail closed and bypass cache.
+        peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {
+                                                                                                   {.rows_ = {"f1"}},
+                                                                                                   {.rows_ = {"f2"}},
+                                                                                                   {.rows_ = {"s1"}},
+                                                                                                   {.rows_ = {"s2"}},
+                                                                                               });
+        run_cached_client(peer.config(), [](db_client& db) -> task<void> {
+            const auto ex = db.executor();
+            db_query fn_q;
+            fn_q.select(db_expr::raw_sql("(SELECT x FROM fetch_records(1))"));
+            db_query schema_fn_q;
+            schema_fn_q.select(db_expr::raw_sql("(SELECT x FROM app.fetch_records(1))"));
+            EXPECT_EQ(first_cell_str(co_await ex.with_cache({}).query(fn_q)), "f1");
+            EXPECT_EQ(first_cell_str(co_await ex.with_cache({}).query(fn_q)), "f2");
+            EXPECT_EQ(first_cell_str(co_await ex.with_cache({}).query(schema_fn_q)), "s1");
+            EXPECT_EQ(first_cell_str(co_await ex.with_cache({}).query(schema_fn_q)), "s2");
+        });
+    }
+    {
+        // Two logical clients pointing at the same database with different hosts/ports/usernames share cache namespace.
+        auto shared_store = make_memory_query_cache_store();
+        peer_type p1(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {{.rows_ = {"shared-hit"}}});
+        peer_type p2(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {{.rows_ = {"should-not-hit"}}});
+        auto c1 = p1.config();
+        c1.database_ = "shared_app_db";
+        c1.username_ = "writer_user";
+        auto c2 = p2.config();
+        c2.database_ = "shared_app_db";
+        c2.username_ = "reader_user";
+        db_query q;
+        q.select(db_expr::column("v")).from("records");
+        run_cached_client(c1, shared_store, {}, [&](db_client& db) -> task<void> {
+            EXPECT_EQ(first_cell_str(co_await db.executor().with_cache({}).query(q)), "shared-hit");
+        });
+        run_cached_client(c2, shared_store, {}, [&](db_client& db) -> task<void> {
+            EXPECT_EQ(first_cell_str(co_await db.executor().with_cache({}).query(q)), "shared-hit");
+        });
+    }
+#endif
+}
+
+template <typename repo_type>
+concept can_call_repo_insert_builder = requires(const repo_type& repo) { repo.insert_builder(); };
+template <typename repo_type>
+concept can_call_repo_update_builder = requires(const repo_type& repo) { repo.update_builder(); };
+template <typename repo_type>
+concept can_call_repo_delete_builder = requires(const repo_type& repo) { repo.delete_builder(); };
+template <typename repo_type>
+concept can_call_repo_truncate = requires(const repo_type& repo) { repo.truncate(); };
+template <typename repo_type>
+concept can_call_repo_query_builder = requires(const repo_type& repo) { repo.query_builder(); };
+
+static_assert(can_call_repo_query_builder<ruvia::db_repository<record, ruvia::db_cached_executor>>);
+static_assert(!can_call_repo_insert_builder<ruvia::db_repository<record, ruvia::db_cached_executor>>);
+static_assert(!can_call_repo_update_builder<ruvia::db_repository<record, ruvia::db_cached_executor>>);
+static_assert(!can_call_repo_delete_builder<ruvia::db_repository<record, ruvia::db_cached_executor>>);
+static_assert(!can_call_repo_truncate<ruvia::db_repository<record, ruvia::db_cached_executor>>);
+static_assert(can_call_repo_insert_builder<ruvia::db_repository<record, ruvia::db_executor>>);
 
 }  // namespace query_cache_test

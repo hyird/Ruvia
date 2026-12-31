@@ -145,9 +145,7 @@ TEST(Ruvia, db_postgresql_stream_lifecycle_utc_params_and_rejected_streams) {
                 const auto r = co_await ex.query(cached_sql, 1);
                 EXPECT_EQ(r.front().at("v").as<std::string_view>(), "off");
             }
-            auto s = co_await ex.query_stream("BEGIN READ ONLY");
-            EXPECT_THROW((void)co_await s.read(), std::invalid_argument);
-            EXPECT_FALSE(s.active());
+            EXPECT_THROW((void)co_await ex.query_stream("BEGIN READ ONLY"), std::invalid_argument);
             if (next_tx) {
                 co_await ex.in_transaction([cached_sql](db_transaction& tx) -> task<void> {
                     const auto r = co_await tx.query(cached_sql, 1);
@@ -169,9 +167,7 @@ TEST(Ruvia, db_postgresql_stream_lifecycle_utc_params_and_rejected_streams) {
             for (int i = 0; i < 2; ++i) {
                 EXPECT_EQ((co_await ex.query(cached_sql, i)).size(), 1U);
             }
-            auto s = co_await ex.query_stream("UPDATE records SET v = 'changed'");
-            EXPECT_THROW((void)co_await s.read(), std::invalid_argument);
-            EXPECT_FALSE(s.active());
+            EXPECT_THROW((void)co_await ex.query_stream("UPDATE records SET v = 'changed'"), std::invalid_argument);
             const auto r = co_await ex.query(cached_sql, 0);
             EXPECT_TRUE(r.size() == 2U && r[0].at("v").as<std::string_view>() == "after-a" && r[1].at("v").as<std::string_view>() == "after-b");
         });
@@ -185,17 +181,24 @@ TEST(Ruvia, db_postgresql_stream_lifecycle_utc_params_and_rejected_streams) {
             {{.rows_ = deferred ? std::vector<std::string>{"dup"} : std::vector<std::string>{}, .command_ = "INSERT 0 1", .error_ = "dup", .sql_state_ = "23505", .sync_fails_ = deferred}, {.rows_ = {"reused"}}});
         test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [deferred](db_client& connected) -> task<void> {
             const auto ex = connected.executor().with_options({.timeout_ = 5s});
-            auto s = co_await ex.query_stream("INSERT INTO records (v) VALUES ('dup') RETURNING v");
             if (deferred) {
+                auto s = co_await ex.query_stream("INSERT INTO records (v) VALUES ('dup') RETURNING v");
                 EXPECT_EQ((co_await s.read())->at("v").as<std::string_view>(), "dup");
+                try {
+                    (void)co_await s.read();
+                    ADD_FAILURE();
+                } catch (const db_error& e) {
+                    EXPECT_TRUE(e.code() == backend_error_code::command_failed && e.sqlstate() == "23505");
+                }
+                EXPECT_FALSE(s.active());
+            } else {
+                try {
+                    (void)co_await ex.query_stream("INSERT INTO records (v) VALUES ('dup') RETURNING v");
+                    ADD_FAILURE();
+                } catch (const db_error& e) {
+                    EXPECT_TRUE(e.code() == backend_error_code::command_failed && e.sqlstate() == "23505");
+                }
             }
-            try {
-                (void)co_await s.read();
-                ADD_FAILURE();
-            } catch (const db_error& e) {
-                EXPECT_TRUE(e.code() == backend_error_code::command_failed && e.sqlstate() == "23505");
-            }
-            EXPECT_FALSE(s.active());
             pipeline_test::outcome res;
             co_await pipeline_test::query(ex, "SELECT v FROM records", res);
             EXPECT_EQ(res.value_, "reused");
@@ -207,9 +210,8 @@ TEST(Ruvia, db_postgresql_stream_lifecycle_utc_params_and_rejected_streams) {
             {{.error_ = "div0", .sql_state_ = "22012", .disconnect_before_ready_ = true}, {.rows_ = {"reconnected"}}});
         test::run_db_client(peer.config(), {}, [](db_client& connected) -> task<void> {
             const auto db = connected.executor().with_options({.timeout_ = 5s});
-            auto s = co_await db.query_stream("SELECT 1 / 0");
             try {
-                (void)co_await s.read();
+                (void)co_await db.query_stream("SELECT 1 / 0");
                 ADD_FAILURE();
             } catch (const db_error& e) {
                 EXPECT_TRUE(e.code() == backend_error_code::command_failed && e.sqlstate() == "22012");
@@ -229,7 +231,6 @@ TEST(Ruvia, db_postgresql_stream_lifecycle_utc_params_and_rejected_streams) {
         stop_source stop;
         test::drive_backend_client(att, client, [&](db_client& connected) -> task<void> {
             const auto db = connected.executor().with_options({.timeout_ = 5s});
-            auto s = co_await db.query_stream("SELECT 1 / 0");
             operation_options opts;
             if (inter == backend_error_code::cancelled) {
                 opts.stop_token_ = stop.token();
@@ -244,7 +245,7 @@ TEST(Ruvia, db_postgresql_stream_lifecycle_utc_params_and_rejected_streams) {
                 opts.timeout_ = 20ms;
             }
             try {
-                (void)co_await s.read(opts);
+                (void)co_await db.with_options(opts).query_stream("SELECT 1 / 0");
                 ADD_FAILURE();
             } catch (const db_error& e) {
                 EXPECT_EQ(e.code(), inter);

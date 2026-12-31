@@ -279,42 +279,42 @@ detail::db_registry::db_registry(asio::io_context& io_context, const worker_ref&
                 entries_.back().pending_cache_.emplace(pending_redis_cache{
                     .runtime_ = redis->runtime_for(*alias),
                     .policy_ = cache.policy_,
-                    .prefix_ = db_cache_prefix(cache.policy_.key_prefix_, definition.alias_, definition.config_),
+                    .prefix_ = db_cache_prefix(cache.policy_.key_prefix_, definition.config_),
                 });
                 continue;
             }
 #else
             (void)redis;
 #endif
-            attach_cache(entries_.size() - 1, worker_value, std::get<std::shared_ptr<db_query_cache_store>>(cache.backend_), cache.policy_, definition.config_, definition.alias_);
+            attach_cache(entries_.size() - 1, worker_value, std::get<std::shared_ptr<db_query_cache_store>>(cache.backend_), cache.policy_, definition.config_);
         }
     }
 }
 
 detail::db_registry::db_registry(asio::io_context& io_context, const worker_ref& worker_value, const db_config& config, std::shared_ptr<db_query_cache_store> store, const db_cache_config& policy) :
     db_registry(io_context, worker_value, db_config_storage(config)) {
-    attach_cache(0, worker_value, std::move(store), db_cache_config_storage(policy), pool_config(entries_[0].pool_), default_capability_alias);
+    attach_cache(0, worker_value, std::move(store), db_cache_config_storage(policy), pool_config(entries_[0].pool_));
 }
 
-void detail::db_registry::attach_cache(std::size_t index, const worker_ref& worker_value, std::shared_ptr<db_query_cache_store> store, const db_cache_config_storage& policy, const db_config_storage& config, std::string_view alias) {
+void detail::db_registry::attach_cache(std::size_t index, const worker_ref& worker_value, std::shared_ptr<db_query_cache_store> store, const db_cache_config_storage& policy, const db_config_storage& config) {
     if (!store) {
         throw std::invalid_argument("database query cache store must not be null");
     }
-    auto prefix = db_cache_prefix(policy.key_prefix_, alias, config);
+    auto prefix = db_cache_prefix(policy.key_prefix_, config);
     entries_[index].cache_ = std::make_unique<db_query_cache_state>(worker_value, std::move(store), policy, std::move(prefix));
 }
 
 #ifdef RUVIA_ENABLE_REDIS
 detail::db_registry::db_registry(asio::io_context& io_context, const worker_ref& worker_value, const db_config& config, const redis_executor& redis, const db_cache_config& policy) :
     db_registry(io_context, worker_value, db_config_storage(config)) {
-    attach_cache(0, worker_value, redis, db_cache_config_storage(policy), pool_config(entries_[0].pool_), default_capability_alias);
+    attach_cache(0, worker_value, redis, db_cache_config_storage(policy), pool_config(entries_[0].pool_));
 }
 
-void detail::db_registry::attach_cache(std::size_t index, const worker_ref& worker_value, const redis_executor& redis, const db_cache_config_storage& policy, const db_config_storage& config, std::string_view alias) {
+void detail::db_registry::attach_cache(std::size_t index, const worker_ref& worker_value, const redis_executor& redis, const db_cache_config_storage& policy, const db_config_storage& config) {
     if (redis.worker().id() != worker_value.id()) {
         throw std::invalid_argument("database query cache Redis capability must belong to the same worker");
     }
-    auto prefix = db_cache_prefix(policy.key_prefix_, alias, config);
+    auto prefix = db_cache_prefix(policy.key_prefix_, config);
     entries_[index].cache_ = make_redis_query_cache_state(worker_value, redis, policy, std::move(prefix));
 }
 #endif

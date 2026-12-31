@@ -888,23 +888,33 @@ task<db_stream_start> mariadb_driver::start_stream(pool_type& pool, std::size_t 
 }
 
 task<void> mariadb_driver::close_stream(pool_type& pool, std::size_t index, void*& result_value, const operation_deadline& deadline_value) {
+    // Cap how many unread rows close_stream() drains to keep the connection
+    // reusable. Large unconsumed streams evict the slot instead of blocking.
+    constexpr std::size_t max_close_drain_rows = 64;
     auto* stream = static_cast<mariadb_stream_state*>(result_value);
     if (stream->stmt_ != nullptr) {
         auto* stmt = stream->stmt_;
         auto& statements = *stream->cache_;
-        for (;;) {
+        bool drained = false;
+        for (std::size_t count = 0; count <= max_close_drain_rows; ++count) {
             int fetched = 0;
             int status = mysql_stmt_fetch_start(&fetched, stmt);
             while (status != 0) {
                 status = mysql_stmt_fetch_cont(&fetched, stmt, co_await wait_for_mysql(pool, index, status, deadline_value));
             }
             if (fetched == MYSQL_NO_DATA) {
+                drained = true;
                 break;
             }
             if (fetched != 0 && fetched != MYSQL_DATA_TRUNCATED) {
                 statements.release_wide_column_buffers();
                 throw mariadb_stmt_error(*stmt, "mysql_stmt_fetch");
             }
+        }
+        if (!drained) {
+            discard_stream(std::exchange(result_value, nullptr));
+            pool.close_slot(index);
+            co_return;
         }
         statements.release_wide_column_buffers();
         const bool extra_row_set = co_await finish_mysql_stmt_results(pool, index, *stmt, deadline_value);
@@ -917,7 +927,13 @@ task<void> mariadb_driver::close_stream(pool_type& pool, std::size_t index, void
     }
 
     auto* raw_result = stream->text_result_;
+    std::size_t drained_rows = 0;
     while (!raw_result->eof) {
+        if (drained_rows >= max_close_drain_rows) {
+            discard_stream(std::exchange(result_value, nullptr));
+            pool.close_slot(index);
+            co_return;
+        }
         MYSQL_ROW row = nullptr;
         int status = mysql_fetch_row_start(&row, raw_result);
         while (status != 0) {
@@ -926,6 +942,7 @@ task<void> mariadb_driver::close_stream(pool_type& pool, std::size_t index, void
         if (row == nullptr) {
             break;
         }
+        ++drained_rows;
     }
     auto& connection = *pool.slot(index).connection_;
     if (mysql_errno(&connection) != 0) {

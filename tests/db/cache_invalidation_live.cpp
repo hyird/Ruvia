@@ -36,6 +36,7 @@
 #include "ruvia/task.h"
 #ifdef RUVIA_ENABLE_REDIS
 #include "ruvia/redis_executor.h"
+#include "ruvia/redis_installer.h"
 #endif
 #if defined(RUVIA_ENABLE_MARIADB) && defined(RUVIA_ENABLE_REDIS)
 #include "http_server_fixture.h"

@@ -101,9 +101,10 @@ task<void> clear_redis_pattern(redis_executor redis, std::string pattern, operat
 
 class redis_query_cache_store final : public db_query_cache_store {
 public:
-    explicit redis_query_cache_store(const redis_executor& redis) :
+    explicit redis_query_cache_store(const redis_executor& redis, std::chrono::milliseconds generation_ttl) :
         max_entry_reply_bytes_(redis_client_runtime::executor_config(redis).max_reply_bytes_),
         redis_(redis.with_options({})),
+        generation_ttl_ms_(std::to_string(validate_generation_ttl(generation_ttl).count())),
         cas_script_(
             "for i = 2, #KEYS do "
             "local cur = redis.call('GET', KEYS[i]); "
@@ -115,6 +116,7 @@ public:
         advance_script_(
             "for i = 1, #KEYS do "
             "redis.call('INCR', KEYS[i]); "
+            "redis.call('PEXPIRE', KEYS[i], ARGV[1]); "
             "end; "
             "return #KEYS") {}
 
@@ -133,11 +135,6 @@ public:
         }
         auto op = redis_.with_options(std::move(options)).mget(keys);
         return finish_get(std::move(op), keys.size(), key.has_value());
-    }
-
-    task<bool> set(std::string key, std::string value, std::chrono::milliseconds ttl, operation_options options) override {
-        auto op = redis_.with_options(std::move(options)).set(key, value, {.expiration_ = redis_set_expiration::expires_after(ttl)});
-        return finish_set(std::move(op));
     }
 
     task<void> remove(std::string key, operation_options options) override {
@@ -211,14 +208,17 @@ public:
         for (const auto& key : generation_keys) {
             key_views.emplace_back(key);
         }
-        auto op = redis_.with_options(std::move(options)).eval_script(advance_script_, key_views, std::span<const std::string_view>{});
+        const std::array<std::string_view, 1> args{generation_ttl_ms_};
+        auto op = redis_.with_options(std::move(options)).eval_script(advance_script_, key_views, std::span<const std::string_view>(args));
         return finish_advance(std::move(op), generation_keys.size());
     }
 
 private:
-    static task<bool> finish_set(task<redis_set_result> op) {
-        const auto result = co_await std::move(op);
-        co_return result.applied();
+    static std::chrono::milliseconds validate_generation_ttl(std::chrono::milliseconds ttl) {
+        if (ttl <= std::chrono::milliseconds::zero()) {
+            throw std::invalid_argument("Redis query cache generation TTL must be positive");
+        }
+        return ttl;
     }
 
     static task<db_cache_snapshot> empty_snapshot() {
@@ -268,11 +268,23 @@ private:
 
     std::optional<std::size_t> max_entry_reply_bytes_;
     redis_executor redis_;
+    std::string generation_ttl_ms_;
     const redis_script cas_script_;
     const redis_script advance_script_;
 };
 
 namespace {
+
+[[nodiscard]] std::chrono::milliseconds default_redis_generation_ttl(std::chrono::milliseconds entry_duration) noexcept {
+    constexpr auto floor_ttl = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::hours(24));
+    if (entry_duration > floor_ttl / 4) {
+        if (entry_duration > (std::chrono::milliseconds::max)() / 4) {
+            return (std::chrono::milliseconds::max)();
+        }
+        return entry_duration * 4;
+    }
+    return floor_ttl;
+}
 
 task<void> redis_query_cache_remove_batch(
     db_query_cache_store& store,
@@ -292,7 +304,7 @@ std::unique_ptr<db_query_cache_state> make_redis_query_cache_state(
     if (!redis.worker().is_current()) {
         throw std::logic_error("Redis query cache store must be created on its bound worker");
     }
-    auto store = std::make_shared<redis_query_cache_store>(redis);
+    auto store = std::make_shared<redis_query_cache_store>(redis, default_redis_generation_ttl(config.duration_));
     return std::make_unique<db_query_cache_state>(
         worker_value,
         std::move(store),
@@ -306,11 +318,11 @@ std::unique_ptr<db_query_cache_state> make_redis_query_cache_state(
 
 namespace ruvia {
 
-std::shared_ptr<db_query_cache_store> make_redis_query_cache_store(const redis_executor& redis) {
+std::shared_ptr<db_query_cache_store> make_redis_query_cache_store(const redis_executor& redis, std::chrono::milliseconds generation_ttl) {
     if (!redis.worker().is_current()) {
         throw std::logic_error("Redis query cache store must be created on its bound worker");
     }
-    return std::make_shared<detail::redis_query_cache_store>(redis);
+    return std::make_shared<detail::redis_query_cache_store>(redis, generation_ttl);
 }
 
 }  // namespace ruvia

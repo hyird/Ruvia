@@ -14,6 +14,7 @@
 #include "redis/connection/redis_subscription_internal.h"
 #include "ruvia/capability_scope.h"
 #include "ruvia/operation_options.h"
+#include "ruvia/redis_client.h"
 #include "ruvia/redis_executor.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"

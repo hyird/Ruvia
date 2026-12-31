@@ -572,17 +572,11 @@ std::string db_cache_generation_key(std::string_view prefix, std::string_view no
     return key;
 }
 
-std::string db_cache_prefix(std::string_view name_space, std::string_view alias, const db_config_storage& config) {
-    const auto server_name = config.tls_.server_name_ ? std::string_view(*config.tls_.server_name_) : std::string_view{};
+std::string db_cache_prefix(std::string_view name_space, const db_config_storage& config) {
     sha256 identity;
     digest_text(identity, name_space);
-    digest_text(identity, alias);
     identity.update_u64_le(static_cast<std::uint64_t>(config.driver_));
-    digest_text(identity, config.host_);
-    identity.update_u64_le(config.port_);
     digest_text(identity, config.database_);
-    digest_text(identity, config.username_);
-    digest_text(identity, server_name);
     std::string result_value;
     result_value.reserve(cache_prefix.size() + db_cache_digest_text_bytes + 1U);
     result_value.append(cache_prefix);

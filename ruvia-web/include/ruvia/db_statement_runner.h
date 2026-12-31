@@ -97,6 +97,7 @@ private:
     friend class detail::db_write_builder_core;
 
     [[nodiscard]] task<db_exec_result> execute_prepared(std::string sql) const;
+    [[nodiscard]] task<db_exec_result> completed_exec_result(std::uint64_t affected_rows) const;
     template <typename result_type, typename mapper_type>
     [[nodiscard]] task<result_type> query_mapped_as(const db_query& query, mapper_type&& mapper, detail::db_cache_shape shape) const {
         auto [scope, prepared] = start_query_task(query, shape);

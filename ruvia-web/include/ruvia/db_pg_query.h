@@ -441,6 +441,24 @@ private:
     db_session_operations operations_;
 };
 
+struct pg_unnest_conflict_options final {
+    // Specify either target_columns_ (ON CONFLICT ("c1", ...)) or
+    // constraint_name_ (ON CONFLICT ON CONSTRAINT "name"), or neither when
+    // do_nothing_ is true (ON CONFLICT DO NOTHING).
+    std::vector<std::string> target_columns_{};
+    std::string constraint_name_{};
+    bool do_nothing_{false};
+    // When !do_nothing_, updates these columns from EXCLUDED.<col>. If empty,
+    // updates every batch column not in target_columns_.
+    std::vector<std::string> update_columns_{};
+};
+
+struct pg_unnest_insert_options final {
+    std::optional<pg_unnest_conflict_options> on_conflict_{};
+    bool returning_all_{false};
+    std::vector<std::string> returning_columns_{};
+};
+
 // Typed multi-column PostgreSQL UNNEST batch builder for high-throughput bulk
 // inserts / upserts: encodes each column as one PostgreSQL array parameter
 // (`$1::bigint[], $2::text[], ...`) to avoid N*M parameter explosion.
@@ -476,8 +494,8 @@ public:
 
     // Renders `unnest($<first>::<type>[], ...) AS t("col1", "col2", ...)`.
     [[nodiscard]] std::string unnest_sql(std::size_t first_param = 1) const;
-    // Renders `INSERT INTO <table> ("col1", ...) SELECT "col1", ... FROM unnest(...) AS t(...) [on_conflict] [returning]`.
-    [[nodiscard]] std::string insert_into_sql(std::string_view table, std::string_view on_conflict_clause = {}, std::string_view returning_clause = {}) const;
+    // Renders `INSERT INTO <table> ("col1", ...) SELECT "col1", ... FROM unnest(...) AS t(...) [ON CONFLICT ...] [RETURNING ...]`.
+    [[nodiscard]] std::string insert_into_sql(std::string_view table, const pg_unnest_insert_options& options = {}) const;
 
     // One db_value parameter (PostgreSQL text array literal) per column, in order.
     [[nodiscard]] std::span<const db_value> params() const& noexcept RUVIA_LIFETIMEBOUND {

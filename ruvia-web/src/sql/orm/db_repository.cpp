@@ -265,10 +265,6 @@ bool db_map_exists::operator()(db_rows&& rows) const {
     return *value;
 }
 
-task<db_exec_result> completed_db_exec_result(std::uint64_t affected_rows) {
-    co_return db_result_access::make_exec_result(affected_rows);
-}
-
 namespace {
 
 void join_table_impl(db_query& query, const db_entity_runtime_meta& meta, std::string_view alias, db_join_type type, std::string_view joined_table, std::string_view join_alias, const db_predicate& on) {

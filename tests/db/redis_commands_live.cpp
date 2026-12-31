@@ -16,6 +16,7 @@
 
 #include "db/redis_client_test_support.h"
 #include "redis_test_harness.h"
+#include "ruvia/redis_client.h"
 #include "ruvia/redis_executor.h"
 #include "ruvia/task_group.h"
 #include "worker_task_fixture.h"

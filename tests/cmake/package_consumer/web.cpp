@@ -16,8 +16,11 @@
 #include "ruvia/db_config.h"
 #endif
 #ifdef RUVIA_ENABLE_REDIS
+#include "ruvia/redis_client.h"
 #include "ruvia/redis_config.h"
 #include "ruvia/redis_executor.h"
+#include "ruvia/redis_installer.h"
+#include "ruvia/redis_pipeline.h"
 #endif
 #include "ruvia/task.h"
 #include "ruvia/test_app.h"

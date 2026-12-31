@@ -636,9 +636,12 @@ std::string pg_unnest_batch::unnest_sql(std::size_t first_param) const {
     return sql;
 }
 
-std::string pg_unnest_batch::insert_into_sql(std::string_view table, std::string_view on_conflict_clause, std::string_view returning_clause) const {
+std::string pg_unnest_batch::insert_into_sql(std::string_view table, const pg_unnest_insert_options& options) const {
     if (columns_.empty()) {
         throw std::logic_error("pg_unnest_batch has no columns");
+    }
+    if (options.returning_all_ && !options.returning_columns_.empty()) {
+        throw std::invalid_argument("pg_unnest_insert_options cannot combine returning_all_ with returning_columns_");
     }
     std::string sql("INSERT INTO ");
     detail::append_db_qualified_identifier(sql, table, db_driver::postgresql);
@@ -658,13 +661,76 @@ std::string pg_unnest_batch::insert_into_sql(std::string_view table, std::string
     }
     sql.append(" FROM ");
     sql.append(unnest_sql(1));
-    if (!on_conflict_clause.empty()) {
-        sql.push_back(' ');
-        sql.append(on_conflict_clause);
+    if (options.on_conflict_) {
+        const auto& conflict = *options.on_conflict_;
+        const bool has_cols = !conflict.target_columns_.empty();
+        const bool has_constraint = !conflict.constraint_name_.empty();
+        if (has_cols && has_constraint) {
+            throw std::invalid_argument("pg_unnest_conflict_options cannot specify both target_columns_ and constraint_name_");
+        }
+        if (!conflict.do_nothing_ && !has_cols && !has_constraint) {
+            throw std::invalid_argument("pg_unnest_conflict_options DO UPDATE requires target_columns_ or constraint_name_");
+        }
+        if (conflict.do_nothing_ && !conflict.update_columns_.empty()) {
+            throw std::invalid_argument("pg_unnest_conflict_options cannot combine do_nothing_ with update_columns_");
+        }
+        sql.append(" ON CONFLICT");
+        if (has_cols) {
+            sql.append(" (");
+            for (std::size_t i = 0; i < conflict.target_columns_.size(); ++i) {
+                if (i != 0) {
+                    sql.append(", ");
+                }
+                detail::append_db_identifier(sql, conflict.target_columns_[i], db_driver::postgresql);
+            }
+            sql.push_back(')');
+        } else if (has_constraint) {
+            sql.append(" ON CONSTRAINT ");
+            detail::append_db_identifier(sql, conflict.constraint_name_, db_driver::postgresql);
+        }
+        if (conflict.do_nothing_) {
+            sql.append(" DO NOTHING");
+        } else {
+            std::vector<std::string_view> updates;
+            if (!conflict.update_columns_.empty()) {
+                updates.reserve(conflict.update_columns_.size());
+                for (const auto& col : conflict.update_columns_) {
+                    updates.push_back(col);
+                }
+            } else {
+                for (const auto& col : columns_) {
+                    const bool is_target = std::ranges::any_of(conflict.target_columns_, [&](const std::string& target) {
+                        return target == col.name_;
+                    });
+                    if (!is_target) {
+                        updates.push_back(col.name_);
+                    }
+                }
+            }
+            if (updates.empty()) {
+                throw std::invalid_argument("pg_unnest_conflict_options DO UPDATE has no columns to update");
+            }
+            sql.append(" DO UPDATE SET ");
+            for (std::size_t i = 0; i < updates.size(); ++i) {
+                if (i != 0) {
+                    sql.append(", ");
+                }
+                detail::append_db_identifier(sql, updates[i], db_driver::postgresql);
+                sql.append(" = EXCLUDED.");
+                detail::append_db_identifier(sql, updates[i], db_driver::postgresql);
+            }
+        }
     }
-    if (!returning_clause.empty()) {
-        sql.push_back(' ');
-        sql.append(returning_clause);
+    if (options.returning_all_) {
+        sql.append(" RETURNING *");
+    } else if (!options.returning_columns_.empty()) {
+        sql.append(" RETURNING ");
+        for (std::size_t i = 0; i < options.returning_columns_.size(); ++i) {
+            if (i != 0) {
+                sql.append(", ");
+            }
+            detail::append_db_identifier(sql, options.returning_columns_[i], db_driver::postgresql);
+        }
     }
     return sql;
 }

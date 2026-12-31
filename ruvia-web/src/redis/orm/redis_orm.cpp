@@ -950,28 +950,24 @@ redis_mapping normalize_redis_mapping(std::span<const redis_column_info> columns
     return result_value;
 }
 
-}  // namespace ruvia::detail
+redis_search_mapping_core::redis_search_mapping_core(const redis_search_mapping_core& other) = default;
 
-namespace ruvia {
-
-redis_search_mapping::redis_search_mapping(const redis_search_mapping& other) = default;
-
-redis_search_mapping& redis_search_mapping::operator=(const redis_search_mapping& other) {
+redis_search_mapping_core& redis_search_mapping_core::operator=(const redis_search_mapping_core& other) {
     if (this != &other) {
-        redis_search_mapping replacement(other);
+        redis_search_mapping_core replacement(other);
         swap(replacement);
     }
     return *this;
 }
 
-redis_search_mapping& redis_search_mapping::operator=(redis_search_mapping&& other) noexcept {
+redis_search_mapping_core& redis_search_mapping_core::operator=(redis_search_mapping_core&& other) noexcept {
     if (this != &other) {
         swap(other);
     }
     return *this;
 }
 
-void redis_search_mapping::swap(redis_search_mapping& other) noexcept {
+void redis_search_mapping_core::swap(redis_search_mapping_core& other) noexcept {
     std::swap(mapping_.columns_, other.mapping_.columns_);
     mapping_.prefix_.swap(other.mapping_.prefix_);
     mapping_.storage_prefix_.swap(other.mapping_.storage_prefix_);
@@ -979,18 +975,18 @@ void redis_search_mapping::swap(redis_search_mapping& other) noexcept {
     mapping_.column_index_kinds_.swap(other.mapping_.column_index_kinds_);
 }
 
-void redis_search_mapping::require_valid() const {
+void redis_search_mapping_core::require_valid() const {
     if (mapping_.prefix_.empty()) {
         throw std::logic_error("Redis search mapping has been moved from");
     }
 }
 
-redis_compiled_command redis_search_mapping::compile_find(const redis_find_options& options, redis_search_mode mode) const {
+redis_compiled_command redis_search_mapping_core::compile_find(const redis_find_options& options, redis_search_mode mode) const {
     std::vector<std::uint8_t> projection(options.select_.empty() ? 0 : mapping_.columns_.size());
     return redis_compiled_command(compile_search(options, mode, projection));
 }
 
-std::vector<std::string> redis_search_mapping::compile_search(const redis_find_options& options, redis_search_mode mode, std::span<std::uint8_t> projection) const {
+std::vector<std::string> redis_search_mapping_core::compile_search(const redis_find_options& options, redis_search_mode mode, std::span<std::uint8_t> projection) const {
     require_valid();
     const auto& mapping = mapping_;
     const detail::redis_query_compiler compiler(mapping);
@@ -1078,7 +1074,7 @@ std::vector<std::string> redis_search_mapping::compile_search(const redis_find_o
     return args;
 }
 
-redis_compiled_command redis_search_mapping::compile_create_index() const {
+redis_compiled_command redis_search_mapping_core::compile_create_index() const {
     require_valid();
     const auto& mapping = mapping_;
     // A mapping without indexes is valid for key-based access only.
@@ -1151,7 +1147,7 @@ redis_compiled_command redis_search_mapping::compile_create_index() const {
     return redis_compiled_command(std::move(args));
 }
 
-redis_compiled_command redis_search_mapping::compile_drop_index() const {
+redis_compiled_command redis_search_mapping_core::compile_drop_index() const {
     require_valid();
     std::vector<std::string> args;
     args.reserve(2U);
@@ -1159,10 +1155,6 @@ redis_compiled_command redis_search_mapping::compile_drop_index() const {
     args.push_back(detail::redis_index_name(mapping_.prefix_));
     return redis_compiled_command(std::move(args));
 }
-
-}  // namespace ruvia
-
-namespace ruvia::detail {
 
 std::optional<std::string_view> redis_primary_key(const redis_mapping& mapping, const redis_predicate& predicate, std::span<char, redis_scalar_scratch_size> scratch) {
     if (predicate.empty() || predicate.nodes_.back().operation_ != redis_predicate_op::equal) {
@@ -1241,7 +1233,7 @@ void redis_orm_write_builder::append_arg(std::string_view value) {
     append_resp_bulk(call_.evalsha_wire_, value);
 }
 
-void redis_orm_write_builder::append_field(std::string_view field, std::optional<std::string_view> value, redis_column_kind column_kind, bool numeric_index) {
+void redis_orm_write_builder::append_field(std::string_view field, std::optional<std::string_view> value, bool numeric_index, bool tag_index) {
     if (value && numeric_index) {
         require_exact_numeric_text(*value);
     }
@@ -1249,7 +1241,7 @@ void redis_orm_write_builder::append_field(std::string_view field, std::optional
     append_arg(op);
     append_arg(field);
     append_arg(value.value_or(std::string_view{}));
-    if (redis_has_tag_shadow(column_kind)) {
+    if (tag_index) {
         append_arg(op);
         consume_write_arg(remaining_args_);
         append_prefixed_resp_bulk(call_.evalsha_wire_, tag_shadow, field);

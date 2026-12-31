@@ -160,6 +160,7 @@ private:
     template <typename fn_type, typename... cache_args>
     static decltype(auto) dispatch(surface_reference receiver, fn_type&& fn, const cache_args&... cache);
     [[nodiscard]] static db_driver query_driver(surface_reference receiver);
+    [[nodiscard]] static task<db_exec_result> attach_completed_exec(surface_reference receiver, task<db_exec_result> completed);
     [[nodiscard]] static task<db_exec_result> execute_prepared(surface_reference receiver, std::string sql);
     [[nodiscard]] static detail::db_pending_read<db_rows> query_compiled(surface_reference receiver, const db_query& query, const detail::db_cache_policy* cache = nullptr, detail::db_cache_shape shape = detail::db_cache_shape::rows);
     [[nodiscard]] static detail::db_pending_read<std::pair<db_rows, std::uint64_t>> query_and_count_compiled(surface_reference receiver, const db_query& query, const db_query& count, const detail::db_cache_policy* cache = nullptr);

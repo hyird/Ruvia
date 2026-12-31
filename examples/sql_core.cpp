@@ -32,6 +32,7 @@
 #include "ruvia/db_schema.h"
 #include "ruvia/middleware.h"
 #ifdef RUVIA_ENABLE_REDIS
+#include "ruvia/redis_client.h"
 #include "ruvia/redis_entity.h"
 #include "ruvia/redis_executor.h"
 #include "ruvia/redis_repository.h"

@@ -35,6 +35,7 @@
 #include "redis_peer.h"
 #include "redis_test_harness.h"
 #include "ruvia/blocking_pool.h"
+#include "ruvia/redis_client.h"
 #include "ruvia/redis_entity.h"
 #include "ruvia/redis_repository.h"
 #include "ruvia/task.h"
@@ -182,6 +183,17 @@ private:
                 reply = "$128\r\n" + std::string(128, 'v') + "\r\n";
             } else if (cmd == "HGETALL") {
                 reply = "*4\r\n$2\r\nid\r\n$1\r\n1\r\n$4\r\nname\r\n$128\r\n" + std::string(128, 'n') + "\r\n";
+            } else if (cmd == "HMGET") {
+                reply = "*" + std::to_string(args.size() >= 2 ? args.size() - 2 : 0) + "\r\n";
+                for (std::size_t i = 2; i < args.size(); ++i) {
+                    if (args[i] == "id") {
+                        reply += "$1\r\n1\r\n";
+                    } else if (args[i] == "name") {
+                        reply += "$128\r\n" + std::string(128, 'n') + "\r\n";
+                    } else {
+                        reply += "$-1\r\n";
+                    }
+                }
             } else if (cmd == "SELECT") {
                 if (slow_select) {
                     asio::steady_timer delay(io_, std::chrono::milliseconds(1500));

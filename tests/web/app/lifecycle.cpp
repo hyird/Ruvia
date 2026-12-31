@@ -17,6 +17,7 @@
 #endif
 #ifdef RUVIA_ENABLE_REDIS
 #include "ruvia/redis_executor.h"
+#include "ruvia/redis_installer.h"
 #endif
 
 namespace lifecycle_test {

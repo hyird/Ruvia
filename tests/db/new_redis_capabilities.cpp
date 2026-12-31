@@ -13,6 +13,7 @@
 
 #include "db/redis_client_test_support.h"
 #include "redis_test_harness.h"
+#include "ruvia/redis_client.h"
 #include "ruvia/redis_entity.h"
 #include "ruvia/redis_executor.h"
 #include "ruvia/redis_repository.h"

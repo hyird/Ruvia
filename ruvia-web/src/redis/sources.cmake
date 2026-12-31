@@ -19,9 +19,12 @@ ruvia_feature(WEB FEATURE REDIS PUBLIC
 
         src/redis/orm/redis_orm.cpp
     PUBLIC_HEADERS
+        include/ruvia/redis_client.h
         include/ruvia/redis_config.h
         include/ruvia/redis_entity.h
         include/ruvia/redis_executor.h
+        include/ruvia/redis_installer.h
+        include/ruvia/redis_pipeline.h
         include/ruvia/redis_repository.h
         include/ruvia/redis_session.h
         include/ruvia/redis_subscription.h

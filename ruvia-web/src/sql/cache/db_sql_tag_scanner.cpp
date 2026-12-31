@@ -172,7 +172,7 @@ void skip_optional_only(std::string_view& sql, db_driver dialect, bool* saw_ambi
         return true;
     }
     sql = remaining;
-    if (peek.is_punct("(") && first.is_word("SELECT")) {
+    if (peek.is_punct("(")) {
         return false;
     }
     for (const auto& cte : cte_names) {
@@ -275,18 +275,23 @@ bool extract_sql_read_tags(std::string_view cursor, std::vector<std::string>& ou
                 }
                 continue;
             }
-            (void)read_table_reference(cursor, out_tags, dialect, cte_names, &ambiguous);
+            if (!read_table_reference(cursor, out_tags, dialect, cte_names, &ambiguous)) {
+                ambiguous = true;
+            }
             return;
         }
     };
 
+    bool at_query_start = true;
     sql_token token = next_sql_token(cursor, dialect, &ambiguous);
     while (token.kind_ != sql_token::kind_type::eof) {
         if (token.kind_ == sql_token::kind_type::punct) {
             if (token.text_ == "(") {
                 ++paren_depth;
+                at_query_start = true;
             } else if (token.text_ == ")" && paren_depth > 0) {
                 --paren_depth;
+                at_query_start = false;
                 while (!from_depths.empty() && from_depths.back() > paren_depth) {
                     from_depths.pop_back();
                 }
@@ -301,16 +306,24 @@ bool extract_sql_read_tags(std::string_view cursor, std::vector<std::string>& ou
                     if (sep.is_punct(",") && enter_cte(probe, cte_names, paren_depth, binding.recursive_, dialect)) {
                         cursor = probe;
                         ++paren_depth;
+                        at_query_start = true;
+                    } else {
+                        at_query_start = true;
                     }
                 }
             } else if (token.text_ == ";") {
                 if (paren_depth == 0) {
                     from_depths.clear();
+                    at_query_start = true;
                 }
             } else if (token.text_ == "," && !from_depths.empty() && from_depths.back() == paren_depth) {
+                at_query_start = false;
                 consume_table_factor();
+            } else {
+                at_query_start = false;
             }
         } else if (token.kind_ == sql_token::kind_type::word) {
+            const bool query_start = std::exchange(at_query_start, false);
             if (sql_ascii_iequals(token.text_, "WITH")) {
                 auto probe = cursor;
                 const auto modifier = next_sql_token(probe, dialect);
@@ -321,7 +334,17 @@ bool extract_sql_read_tags(std::string_view cursor, std::vector<std::string>& ou
                 if (enter_cte(probe, cte_names, paren_depth, recursive, dialect)) {
                     cursor = probe;
                     ++paren_depth;
+                    at_query_start = true;
                 }
+            } else if (query_start && sql_ascii_iequals(token.text_, "TABLE")) {
+                consume_table_factor();
+            } else if (sql_ascii_iequals(token.text_, "UNION") || sql_ascii_iequals(token.text_, "INTERSECT") || sql_ascii_iequals(token.text_, "EXCEPT")) {
+                if (!from_depths.empty() && from_depths.back() == paren_depth) {
+                    from_depths.pop_back();
+                }
+                at_query_start = true;
+            } else if (query_start && (sql_ascii_iequals(token.text_, "ALL") || sql_ascii_iequals(token.text_, "DISTINCT"))) {
+                at_query_start = true;
             } else if (sql_ascii_iequals(token.text_, "FROM")) {
                 if (from_depths.empty() || from_depths.back() != paren_depth) {
                     from_depths.push_back(paren_depth);
@@ -332,6 +355,8 @@ bool extract_sql_read_tags(std::string_view cursor, std::vector<std::string>& ou
             } else if (!from_depths.empty() && from_depths.back() == paren_depth && is_from_clause_terminator(token.text_)) {
                 from_depths.pop_back();
             }
+        } else {
+            at_query_start = false;
         }
         token = next_sql_token(cursor, dialect, &ambiguous);
     }

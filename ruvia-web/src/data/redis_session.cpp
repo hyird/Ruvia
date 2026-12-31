@@ -18,6 +18,7 @@
 #include "ruvia/decimal_text.h"
 #include "ruvia/middleware.h"
 #include "ruvia/redis_executor.h"
+#include "ruvia/redis_installer.h"
 #include "ruvia/task.h"
 
 namespace ruvia {

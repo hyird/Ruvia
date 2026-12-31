@@ -18,7 +18,9 @@
 #include "ruvia/session.h"
 #ifdef RUVIA_ENABLE_REDIS
 #include "db/redis_session_peer.h"
+#include "ruvia/redis_client.h"
 #include "ruvia/redis_executor.h"
+#include "ruvia/redis_installer.h"
 #include "ruvia/redis_session.h"
 #endif
 

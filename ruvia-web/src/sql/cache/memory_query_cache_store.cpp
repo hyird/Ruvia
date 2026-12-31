@@ -57,7 +57,8 @@ struct shard final {
 class memory_cache final {
 public:
     explicit memory_cache(db_memory_query_cache_options options) :
-        shards_((std::min)(options.shard_count_.value(), options.capacity_.value())) {
+        shards_((std::min)(options.shard_count_.value(), options.capacity_.value())),
+        max_generation_keys_(options.max_generation_keys_.value()) {
         const auto capacity = options.capacity_.value();
         for (std::size_t index = 0; index < shards_.size(); ++index) {
             shards_[index].capacity_ = capacity / shards_.size() + (index < capacity % shards_.size() ? 1U : 0U);
@@ -141,12 +142,44 @@ public:
 
     void advance(counters& increments) {
         const std::unique_lock guard(generation_mutex_);
+        std::size_t new_keys = 0;
+        std::uint64_t peak = floor_epoch_;
         for (const auto& [name, count] : increments) {
-            if (generation(name) > (std::numeric_limits<std::uint64_t>::max)() - count) {
+            const auto current = generation(name);
+            if (current > (std::numeric_limits<std::uint64_t>::max)() - count) {
                 throw std::overflow_error("database query cache generation overflow");
             }
+            const auto next = current + count;
+            if (next > peak) {
+                peak = next;
+            }
+            if (generations_.find(name) == generations_.end()) {
+                ++new_keys;
+            }
+        }
+        // Bound generation counter cardinality: rolling floor_epoch_ strictly
+        // above every existing generation immediately invalidates all prior
+        // cached frames and in-flight CAS expectations without losing monotonicity.
+        if (generations_.size() + new_keys > max_generation_keys_) {
+            for (const auto& [existing_name, existing_gen] : generations_) {
+                (void)existing_name;
+                if (existing_gen > peak) {
+                    peak = existing_gen;
+                }
+            }
+            if (peak == (std::numeric_limits<std::uint64_t>::max)()) {
+                throw std::overflow_error("database query cache generation overflow");
+            }
+            floor_epoch_ = peak + 1;
+            generations_.clear();
+            return;
         }
         // New nodes are already allocated. No partial advance on allocation failure.
+        for (auto& [name, count] : increments) {
+            if (generations_.find(name) == generations_.end()) {
+                count += floor_epoch_;
+            }
+        }
         generations_.merge(increments);
         for (const auto& [name, count] : increments) {
             generations_.find(name)->second += count;
@@ -160,12 +193,14 @@ private:
 
     [[nodiscard]] std::uint64_t generation(std::string_view key) const {
         const auto it = generations_.find(key);
-        return it == generations_.end() ? 0 : it->second;
+        return it == generations_.end() ? floor_epoch_ : it->second;
     }
 
     std::vector<shard> shards_;
     std::shared_mutex generation_mutex_;
     counters generations_;
+    std::uint64_t floor_epoch_{0};
+    std::size_t max_generation_keys_{65536};
 };
 
 // The plugin API returns cold tasks. Own all borrowed inputs and keep the
@@ -195,10 +230,6 @@ public:
         return run(cache_, std::move(options), [key = std::move(key), keys = std::move(keys)](memory_cache& cache) {
             return cache.read(key, std::span<const std::string>(keys));
         });
-    }
-
-    task<bool> set(std::string key, std::string value, std::chrono::milliseconds ttl, operation_options options) override {
-        return compare_and_set(std::move(key), std::move(value), ttl, {}, std::move(options));
     }
 
     task<void> remove(std::string key, operation_options options) override {

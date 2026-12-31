@@ -45,8 +45,8 @@ inline constexpr std::array<std::string_view, db_cache_shapes.size()> db_cache_s
     return db_cache_shape_tags[static_cast<std::size_t>(shape)];
 }
 
-// The key prefix of one alias's cache entries.
-[[nodiscard]] std::string db_cache_prefix(std::string_view name_space, std::string_view alias, const db_config_storage& config);
+// The logical key prefix of one database cache namespace (namespace + driver + database).
+[[nodiscard]] std::string db_cache_prefix(std::string_view name_space, const db_config_storage& config);
 
 // Builds a backing-store counter key from a normalized dependency tag.
 [[nodiscard]] std::string db_cache_generation_key(std::string_view prefix, std::string_view normalized_tag);

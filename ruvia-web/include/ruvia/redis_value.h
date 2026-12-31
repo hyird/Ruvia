@@ -36,7 +36,10 @@ class redis_value;
 struct redis_map_entry;
 class redis_key_value;
 class redis_scored_value;
-class redis_search_mapping;
+
+namespace detail {
+class redis_search_mapping_core;
+}
 
 // Immutable owned Lua source with its SHA1 computed once at construction.
 // Copies share storage; a cold operation retains its own script ownership.
@@ -86,7 +89,7 @@ public:
     }
 
 private:
-    friend class redis_search_mapping;
+    friend class detail::redis_search_mapping_core;
     explicit redis_compiled_command(std::vector<std::string>&& arguments) noexcept :
         arguments_(std::move(arguments)) {}
 

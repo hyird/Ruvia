@@ -1,5 +1,6 @@
 #include "ruvia/db_stream_result.h"
 
+#include <exception>
 #include <memory>
 #include <optional>
 #include <span>
@@ -9,6 +10,7 @@
 
 #include "ruvia/operation_options.h"
 #include "ruvia/server_observation.h"
+#include "sql/cache/db_query_cache.h"
 #include "sql/execution/db_pool.h"
 #include "sql/query/db_query_storage.h"
 #include "sql/transaction/db_operation_state.h"
@@ -69,11 +71,25 @@ struct db_stream_result::state_type final {
         detail::db_result_access::finalize_columns(row_storage_);
     }
 
-    static task<std::optional<db_row>> read_task(request_io_metrics* io_metrics, detail::db_rows_storage& row_storage, operation_guard_type pending, operation_options operation_value, stop_token request_stop);
-    static task<void> close_task(request_io_metrics* io_metrics, detail::db_rows_storage& row_storage, operation_guard_type pending, operation_options operation_value, stop_token request_stop);
+    ~state_type() {
+        operation_.reset();
+        schedule_pending_writes();
+    }
+
+    void schedule_pending_writes() noexcept {
+        if (cache_ != nullptr && !writes_.empty()) {
+            auto pending = std::exchange(writes_, {});
+            cache_->schedule_invalidate_writes(std::move(pending));
+        }
+    }
+
+    static task<std::optional<db_row>> read_task(request_io_metrics* io_metrics, state_type& state, operation_guard_type pending, operation_options operation_value, stop_token request_stop);
+    static task<void> close_task(request_io_metrics* io_metrics, state_type& state, operation_guard_type pending, operation_options operation_value, stop_token request_stop);
 
     std::vector<std::string> column_names_;
     detail::db_rows_storage row_storage_;
+    detail::db_query_cache_state* cache_{nullptr};
+    detail::db_write_set writes_{};
     operation_state_type operation_;
 };
 
@@ -107,17 +123,25 @@ void db_stream_result::bind_capability_scope(::ruvia::capability_scope& scope, r
     registration_.bind(scope, *this);
 }
 
+void db_stream_result::attach_write_invalidation(detail::db_query_cache_state* cache, detail::db_write_set&& writes) noexcept {
+    if (state_ != nullptr && cache != nullptr && !writes.empty()) {
+        state_->cache_ = cache;
+        state_->writes_ = std::move(writes);
+    }
+}
+
 void db_stream_result::expire_capability() noexcept {
     reset();
 }
 
 task<std::optional<db_row>> db_stream_result::read(operation_options operation) & {
     registration_.require_active();
-    return registration_.attach(state_type::read_task(io_metrics_, state_->row_storage_, state_type::operation_guard_type(state_->operation_), std::move(operation), request_stop_));
+    return registration_.attach(state_type::read_task(io_metrics_, *state_, state_type::operation_guard_type(state_->operation_), std::move(operation), request_stop_));
 }
 
-task<std::optional<db_row>> db_stream_result::state_type::read_task(request_io_metrics* io_metrics, detail::db_rows_storage& row_storage, operation_guard_type pending, operation_options operation_value, stop_token request_stop) {
+task<std::optional<db_row>> db_stream_result::state_type::read_task(request_io_metrics* io_metrics, state_type& state, operation_guard_type pending, operation_options operation_value, stop_token request_stop) {
     scoped_request_io_timer timer(io_metrics, "db");
+    auto& row_storage = state.row_storage_;
     operation_guard_type operation(std::move(pending));
     operation.start();
     auto effective = admit_stream_operation(operation, std::move(operation_value), request_stop);
@@ -130,33 +154,49 @@ task<std::optional<db_row>> db_stream_result::state_type::read_task(request_io_m
         } catch (...) {
             row_storage = {};
             lease_value.abort();
+            state.schedule_pending_writes();
             throw;
         }
     }();
     std::optional<db_row> row;
+    std::exception_ptr failure;
     try {
         row = co_await std::move(read_op);
     } catch (...) {
+        failure = std::current_exception();
+    }
+    if (failure != nullptr) {
+        auto* cache = state.cache_;
+        auto writes = std::exchange(state.writes_, {});
         row_storage = {};
         operation.finish_failed();
-        throw;
+        if (auto cleanup = detail::settle_db_writes(cache, writes, io_metrics, std::move(failure), "invalidating cache after failed streaming database read")) {
+            co_await std::move(*cleanup);
+        }
+        co_return std::nullopt;
     }
     if (row) {
         operation.finish_active();
     } else {
+        auto* cache = state.cache_;
+        auto writes = std::exchange(state.writes_, {});
         row_storage = {};
         operation.finish_closed();
+        if (auto cleanup = detail::settle_db_writes(cache, writes, io_metrics, nullptr, "invalidating cache after streaming database query")) {
+            co_await std::move(*cleanup);
+        }
     }
     co_return row;
 }
 
 task<void> db_stream_result::close(operation_options operation) & {
     registration_.require_active();
-    return registration_.attach(state_type::close_task(io_metrics_, state_->row_storage_, state_type::operation_guard_type(state_->operation_), std::move(operation), request_stop_));
+    return registration_.attach(state_type::close_task(io_metrics_, *state_, state_type::operation_guard_type(state_->operation_), std::move(operation), request_stop_));
 }
 
-task<void> db_stream_result::state_type::close_task(request_io_metrics* io_metrics, detail::db_rows_storage& row_storage, operation_guard_type pending, operation_options operation_value, stop_token request_stop) {
+task<void> db_stream_result::state_type::close_task(request_io_metrics* io_metrics, state_type& state, operation_guard_type pending, operation_options operation_value, stop_token request_stop) {
     scoped_request_io_timer timer(io_metrics, "db");
+    auto& row_storage = state.row_storage_;
     operation_guard_type operation(std::move(pending));
     if (operation.finished()) {
         row_storage = {};
@@ -173,23 +213,33 @@ task<void> db_stream_result::state_type::close_task(request_io_metrics* io_metri
         } catch (...) {
             row_storage = {};
             lease_value.abort();
+            state.schedule_pending_writes();
             throw;
         }
     }();
+    std::exception_ptr failure;
     try {
         co_await std::move(close_op);
     } catch (...) {
-        row_storage = {};
-        operation.finish_failed();
-        throw;
+        failure = std::current_exception();
     }
+    auto* cache = state.cache_;
+    auto writes = std::exchange(state.writes_, {});
     row_storage = {};
-    operation.finish_closed();
+    if (failure != nullptr) {
+        operation.finish_failed();
+    } else {
+        operation.finish_closed();
+    }
+    if (auto cleanup = detail::settle_db_writes(cache, writes, io_metrics, std::move(failure), "invalidating cache after closing streaming database query")) {
+        co_await std::move(*cleanup);
+    }
 }
 
 void db_stream_result::reset() noexcept {
     if (state_ != nullptr) {
         state_->operation_.reset();
+        state_->schedule_pending_writes();
         state_->row_storage_ = {};
     }
     request_stop_ = {};

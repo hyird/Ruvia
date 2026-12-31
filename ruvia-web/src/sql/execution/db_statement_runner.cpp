@@ -10,6 +10,7 @@
 #include "ruvia/db_executor.h"
 #include "ruvia/db_session.h"
 #include "ruvia/db_transaction.h"
+#include "sql/query/db_query_storage.h"
 
 namespace ruvia {
 
@@ -52,9 +53,23 @@ task<db_exec_result> db_statement_runner::execute(const db_query& query) const {
     }, target_);
 }
 
+namespace {
+
+task<db_exec_result> make_completed_exec_result(std::uint64_t affected_rows) {
+    co_return detail::db_result_access::make_exec_result(affected_rows, std::nullopt);
+}
+
+}  // namespace
+
 task<db_exec_result> db_statement_runner::execute_prepared(std::string sql) const {
     return std::visit([&]<typename surface_type>(const surface_type& target) {
         return db_command_set<surface_type>::execute_prepared(target, std::move(sql));
+    }, target_);
+}
+
+task<db_exec_result> db_statement_runner::completed_exec_result(std::uint64_t affected_rows) const {
+    return std::visit([&]<typename surface_type>(const surface_type& target) {
+        return db_command_set<surface_type>::attach_completed_exec(target, make_completed_exec_result(affected_rows));
     }, target_);
 }
 

@@ -23,6 +23,7 @@
 #include "ruvia/db_entity.h"
 #include "ruvia/db_expr.h"
 #include "ruvia/db_query.h"
+#include "ruvia/db_query_cache_store.h"
 #include "ruvia/db_repository.h"
 #include "ruvia/db_schema.h"
 #include "ruvia/db_session.h"
@@ -226,9 +227,22 @@ TEST(NewSqlCapabilities, PgUnnestBatchSqlFormatting) {
     EXPECT_EQ(batch.params()[0].text(), "{101,102}");
     EXPECT_EQ(batch.params()[1].text(), "{\"a\\\"b\\\\c\",NULL}");
 
-    const auto insert_sql = batch.insert_into_sql("metrics", "ON CONFLICT (\"id\") DO NOTHING", "RETURNING \"id\"");
+    const auto insert_sql = batch.insert_into_sql("metrics", {
+                                                                 .on_conflict_ = ruvia::pg_unnest_conflict_options{.target_columns_ = {"id"}, .do_nothing_ = true},
+                                                                 .returning_columns_ = {"id"},
+                                                             });
     EXPECT_EQ(insert_sql,
         "INSERT INTO \"metrics\" (\"id\", \"name\") SELECT \"id\", \"name\" FROM unnest($1::bigint[], $2::text[]) AS t(\"id\", \"name\") ON CONFLICT (\"id\") DO NOTHING RETURNING \"id\"");
+
+    const auto upsert_sql = batch.insert_into_sql("metrics", {
+                                                                 .on_conflict_ = ruvia::pg_unnest_conflict_options{.target_columns_ = {"id"}},
+                                                                 .returning_all_ = true,
+                                                             });
+    EXPECT_EQ(upsert_sql,
+        "INSERT INTO \"metrics\" (\"id\", \"name\") SELECT \"id\", \"name\" FROM unnest($1::bigint[], $2::text[]) AS t(\"id\", \"name\") ON CONFLICT (\"id\") DO UPDATE SET \"name\" = EXCLUDED.\"name\" RETURNING *");
+
+    EXPECT_THROW((void)batch.insert_into_sql("metrics", {.on_conflict_ = ruvia::pg_unnest_conflict_options{.target_columns_ = {"id"}, .constraint_name_ = "pk"}}), std::invalid_argument);
+    EXPECT_THROW((void)batch.insert_into_sql("metrics", {.returning_all_ = true, .returning_columns_ = {"id"}}), std::invalid_argument);
 
     const std::array<std::int64_t, 3> wrong_len{1, 2, 3};
     EXPECT_THROW((void)batch.add_column("bad", "bigint", std::span<const std::int64_t>(wrong_len)), std::invalid_argument);
@@ -782,6 +796,72 @@ TEST(NewSqlCapabilities, LiveMariaDbSessionIsolatesConnectionState) {
         const auto after_rows = co_await db.query("SELECT CONNECTION_ID() AS cid, @ruvia_sess_var AS val");
         EXPECT_NE(after_rows[0].at("cid").as<std::uint64_t>().value(), session_conn_id);
         EXPECT_FALSE(after_rows[0].try_get<std::int64_t>("val").has_value());
+    });
+}
+#endif
+
+#ifdef RUVIA_ENABLE_POSTGRESQL
+TEST(NewSqlCapabilities, LivePostgreSqlStreamStartErrorAndWriteInvalidation) {
+    const auto config = test::live_db_config("QUERY_PG_PORT", db_driver::postgresql, 1);
+    if (!config) {
+        GTEST_SKIP() << "Set QUERY_PG_PORT to run live PostgreSQL stream tests";
+    }
+
+    decltype(auto) io = test::new_test_io_context();
+    event_loop_attachment attachment(io, {.queue_capacity_ = 16});
+    auto store = make_memory_query_cache_store();
+    db_client client(attachment.loop(), *config, store, {.duration_ = std::chrono::seconds(60)});
+
+    test::drive_backend_client(attachment, client, [&](db_client& ready) -> task<void> {
+        const auto db = ready.executor();
+        const auto table = test::isolated_name("ruvia_stream_cache");
+        (void)co_await db.execute("CREATE TABLE " + table + " (id BIGINT PRIMARY KEY, val TEXT NOT NULL)");
+        std::exception_ptr failure;
+        try {
+            (void)co_await db.execute("INSERT INTO " + table + " (id, val) VALUES (1, 'before')");
+
+            // 1. SQL error is reported immediately on query_stream() rather than deferred to read(),
+            //    and the slot remains reusable afterward.
+            bool failed_on_start = false;
+            try {
+                (void)co_await db.query_stream("SELECT * FROM nonexistent_table_ruvia_stream_check");
+            } catch (const db_error& error) {
+                failed_on_start = (error.code() == backend_error_code::command_failed);
+            }
+            EXPECT_TRUE(failed_on_start);
+
+            // 2. Non-row-producing DML is rejected immediately on query_stream().
+            bool rejected_non_row = false;
+            try {
+                (void)co_await db.query_stream("UPDATE " + table + " SET val = 'nope' WHERE id = 999");
+            } catch (const std::invalid_argument&) {
+                rejected_non_row = true;
+            }
+            EXPECT_TRUE(rejected_non_row);
+
+            // 3. Cached read followed by streaming UPDATE ... RETURNING invalidates cache after stream finishes.
+            db_query cached_q;
+            cached_q.select(db_expr::column("val")).from(table).where(db_expr::column("id") == 1);
+            const auto r1 = co_await db.with_cache({}).query(cached_q);
+            EXPECT_EQ(r1[0].at("val").as<std::string>().value(), "before");
+
+            auto stream = co_await db.query_stream("UPDATE " + table + " SET val = 'after' WHERE id = 1 RETURNING val");
+            const auto row = co_await stream.read();
+            EXPECT_TRUE(row.has_value());
+            if (row.has_value()) {
+                EXPECT_EQ(row->at("val").as<std::string>().value(), "after");
+            }
+            EXPECT_FALSE((co_await stream.read()).has_value());
+
+            const auto r2 = co_await db.with_cache({}).query(cached_q);
+            EXPECT_EQ(r2[0].at("val").as<std::string>().value(), "after");
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        (void)co_await db.execute("DROP TABLE " + table);
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
     });
 }
 #endif

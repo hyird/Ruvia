@@ -619,8 +619,11 @@ task<db_stream_start> postgresql_driver::start_stream(pool_type& pool, std::size
     if (status == PGRES_SINGLE_TUPLE || status == PGRES_TUPLES_OK) {
         const auto count = postgresql_field_count(*first);
         populate_postgresql_column_names(result.column_names_, *first, count);
+        result.result_ = first.release();
+        co_return result;
     }
-    result.result_ = first.release();
+    co_await finish_stream_query(pool, index, *first, deadline_value);
+    result.returns_rows_ = false;
     co_return result;
 }
 

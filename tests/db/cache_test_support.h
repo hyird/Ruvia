@@ -101,10 +101,6 @@ public:
         return read(std::move(key), std::move(keys));
     }
 
-    ruvia::task<bool> set(std::string key, std::string value, std::chrono::milliseconds ttl, ruvia::operation_options options) override {
-        return compare_and_set(std::move(key), std::move(value), ttl, {}, std::move(options));
-    }
-
     ruvia::task<void> remove(std::string key, ruvia::operation_options) override {
         ++remove_count_;
         if (before_next_remove_) {

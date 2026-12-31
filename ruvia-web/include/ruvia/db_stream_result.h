@@ -20,6 +20,11 @@
 
 namespace ruvia {
 
+namespace detail {
+class db_query_cache_state;
+struct db_write_set;
+}  // namespace detail
+
 class request_io_metrics;
 
 class db_stream_result final {
@@ -53,6 +58,7 @@ private:
     db_stream_result(detail::db_pool_ref_type client, std::size_t slot, std::vector<std::string> column_names, operation_options options);
     void reset() noexcept;
     void bind_capability_scope(::ruvia::capability_scope& scope, request_io_metrics* io_metrics, std::unique_ptr<const linked_operation_options> request_link, stop_token request_stop);
+    void attach_write_invalidation(detail::db_query_cache_state* cache, detail::db_write_set&& writes) noexcept;
     void expire_capability() noexcept;
 
     // Declared before state_: the lease token links through it until state_ dies.

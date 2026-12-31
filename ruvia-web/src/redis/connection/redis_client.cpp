@@ -1,3 +1,5 @@
+#include "ruvia/redis_client.h"
+
 #include <algorithm>
 #include <cstddef>
 #include <exception>

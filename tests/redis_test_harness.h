@@ -5,6 +5,7 @@
 #include "backend_harness_common.h"
 #ifdef RUVIA_ENABLE_REDIS
 #include "db_mock_peer.h"
+#include "ruvia/redis_client.h"
 #include "ruvia/redis_executor.h"
 #endif
 

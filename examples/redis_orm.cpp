@@ -19,8 +19,10 @@
 #include "ruvia/middleware.h"
 #include "ruvia/model_binding.h"
 #include "ruvia/model_json.h"
+#include "ruvia/redis_client.h"
 #include "ruvia/redis_entity.h"
 #include "ruvia/redis_executor.h"
+#include "ruvia/redis_installer.h"
 #include "ruvia/redis_repository.h"
 #include "ruvia/routes.h"
 
@@ -29,8 +31,8 @@ namespace ruvia::examples::redis_orm_example {
 RUVIA_REDIS_ENTITY(cached_user, "users", RUVIA_REDIS_COLUMN(id, ruvia::model_string, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, ruvia::model_string), RUVIA_REDIS_COLUMN(age, std::uint32_t));
 
 // Validated once and shared read-only by every worker; repositories borrow it.
-[[nodiscard]] const ruvia::redis_search_mapping& cached_user_mapping() {
-    static const auto mapping = ruvia::redis_search_mapping::create<cached_user>({
+[[nodiscard]] const ruvia::redis_search_mapping<cached_user>& cached_user_mapping() {
+    static const auto mapping = ruvia::redis_search_mapping<cached_user>::create({
         .indexes_ = {
             {.column_ = "name", .kind_ = ruvia::redis_index_kind::tag, .sortable_ = true},
             {.column_ = "age", .kind_ = ruvia::redis_index_kind::numeric},
