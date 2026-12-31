@@ -714,18 +714,16 @@ task<http_response> detail::context_access::static_file(context& context_value, 
     if (resolved.entry_ == nullptr) {
         return make_error_response(context_value, file_not_found_error());
     }
-    const bool allow_precompressed = options.negotiate_precompressed_.value_or(context_value.runtime_services().precompressed_static_files());
-    const auto mode = allow_precompressed ? detail::static_file_selection_mode::precompressed : detail::static_file_selection_mode::identity_only;
-    return static_file_resolved(context_value, root, *resolved.entry_, options.content_type_.view(), mode, std::move(head_response));
+    return static_file_resolved(context_value, root, *resolved.entry_, options.content_type_.view(), options.negotiate_precompressed_, std::move(head_response));
 }
 
-task<http_response> detail::context_access::static_file_resolved(context& context_value, const static_root_snapshot& root, const detail::static_root_entry& base_entry, std::string_view content_type_value, detail::static_file_selection_mode mode, http_response head) {
+task<http_response> detail::context_access::static_file_resolved(context& context_value, const static_root_snapshot& root, const detail::static_root_entry& base_entry, std::string_view content_type_value, std::optional<bool> negotiate_precompressed, http_response head) {
     // Serve a precompressed variant when the client accepts one; the bytes and
     // validators come from the variant, the Content-Type from the base entry.
     // Admission already folded Accept-Encoding; only a context created outside
     // admission negotiates from the request here.
     const auto served = [&]() -> std::optional<detail::static_file_representation> {
-        if (mode == detail::static_file_selection_mode::identity_only) {
+        if (!negotiate_precompressed.value_or(context_value.runtime_services().precompressed_static_files())) {
             return detail::static_file_representation{base_entry};
         }
         if (const auto* admitted = context_value.runtime_services().response_coding()) {

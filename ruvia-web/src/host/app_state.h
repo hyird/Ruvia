@@ -13,7 +13,6 @@
 #include <vector>
 
 #include "capability/worker_capabilities.h"
-#include "file/static_root_publisher.h"
 #include "host/runtime_control.h"
 #include "host/web_worker_runtime.h"
 #include "routing/route_table.h"
@@ -140,7 +139,6 @@ struct application_config final {
     callback_registration<http_server_callbacks> callbacks_;
     http_server_options options_{};
     process_signal_handler_policy process_signal_handlers_{process_signal_handler_policy::external_owner};
-    std::optional<document_root_config_storage> document_root_config_;
     app_configuration configuration_;
     route_collection routes_;
     std::optional<blocking_pool_options> blocking_pool_{std::in_place};
@@ -210,9 +208,8 @@ struct app_runtime_graph final {
 
     // Declared before workers so it is destroyed after suspended worker tasks.
     std::unique_ptr<blocking_pool> blocking_pool_;
-    // The one document-root refresher; null without a document root. Workers
-    // borrow it and adopt its snapshots, so it is declared before them.
-    std::unique_ptr<static_root_publisher> document_root_;
+    // Prepared once per run, even when the first routed listener is added later.
+    std::shared_ptr<static_root_publisher_state> static_root_;
     // Null until the first routed listener commits. Workers borrow this
     // immutable plan for the rest of the run, even after listener removal.
     compiled_route_plan_ptr_type route_plan_;

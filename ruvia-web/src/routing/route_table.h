@@ -17,7 +17,6 @@
 
 #include "capability/worker_state.h"
 #include "context/context_access.h"
-#include "file/static_root_index.h"
 #include "ruvia/app.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/context.h"
@@ -39,6 +38,9 @@
 #include "ruvia/websocket_handshake_common.h"
 
 namespace ruvia::detail {
+
+struct document_root_config_storage;
+class static_root_publisher_state;
 
 // What a registered route runs, as one closed set of alternatives. Each
 // alternative carries the handler's invoke thunk together with the route
@@ -509,6 +511,7 @@ private:
     // Distinct registered route patterns, sorted, so url_for finds its pattern
     // by binary search.
     std::vector<std::string_view> url_patterns_;
+    std::shared_ptr<static_root_publisher_state> static_root_;
     http_error_handler_ref error_handler_{nullptr};
     http_not_found_handler_ref not_found_handler_{nullptr};
     // Sealed host registrations outlive the plan, descendants before ancestors.
@@ -759,11 +762,10 @@ public:
     // 404/405/OPTIONS handling. Any failure escaping the routing machinery
     // becomes an error response, except an inbound transport failure, which
     // propagates. Connection persistence and wire framing remain the HTTP/1
-    // driver's responsibility. Pass document_root_binding::none() when no root
-    // is configured, or the worker's configured(generation) lease otherwise.
+    // driver's responsibility. Buffered subrequests do not expose the mount.
     // The caller owns response and keeps it alive until dispatch completes;
     // successful completion assigns the selected final response directly.
-    task<void> dispatch_buffered_response(const http_request& request, const route_resolution& resolution, document_root_binding document_root, const context_services& services, static_file_selection_mode static_file_mode, http_response& response) const;
+    task<void> dispatch_buffered_response(const http_request& request, const route_resolution& resolution, const context_services& services, http_response& response) const;
     // The one matched-route invocation every transport awaits: builds the
     // context in this frame, runs the route chain, applies the response policy
     // for routes without middleware, finalizes a failure, and falls back to the
@@ -852,7 +854,9 @@ public:
     [[nodiscard]] http_error_handler_ref error_handler_for(std::string_view path) const noexcept;
 
 private:
+    class static_root_mount;
     const compiled_route_plan* plan_;
+    std::unique_ptr<static_root_mount> static_root_;
     // Construction order: controllers, copied callables, then middleware.
     std::vector<worker_instance> instances_;
     std::vector<bound_route_target> route_targets_;
@@ -898,6 +902,7 @@ struct resolved_route_invocation final {
 class app_configuration final {
 public:
     app_configuration();
+    ~app_configuration();
 
     app_configuration(const app_configuration&) = delete;
     app_configuration& operator=(const app_configuration&) = delete;
@@ -922,6 +927,9 @@ public:
     void rate_limit(const rate_limit_config& config);
     void rate_limit(std::nullptr_t) noexcept;
 
+    [[nodiscard]] bool schedules_static_root_refresh() const noexcept;
+    [[nodiscard]] std::shared_ptr<static_root_publisher_state> prepare_static_root(bool precompress) const;
+
     [[nodiscard]] std::span<const worker_state_definition> worker_states() const& noexcept RUVIA_LIFETIMEBOUND {
         return worker_states_;
     }
@@ -933,7 +941,12 @@ public:
 
 private:
     friend class router;
+    template <typename>
+    friend class ::ruvia::dispatch_configuration;
 
+    // Empty or externally managed publisher, or an owned recipe for each run.
+    using static_root_source = std::variant<std::shared_ptr<static_root_publisher_state>, std::unique_ptr<document_root_config_storage>>;
+    static_root_source static_root_;
     callback_registration<http_error_handler> error_handler_;
     callback_registration<http_not_found_handler> not_found_handler_;
     std::vector<scoped_fallback<http_error_handler>> prefix_error_handlers_;
@@ -944,7 +957,7 @@ private:
 };
 
 // No worker or controller instances exist while validating declarations.
-[[nodiscard]] compiled_route_plan_ptr_type compile_route_plan(const route_collection& routes, const app_configuration& configuration, bool multi_worker = true);
+[[nodiscard]] compiled_route_plan_ptr_type compile_route_plan(const route_collection& routes, const app_configuration& configuration, std::shared_ptr<static_root_publisher_state> static_root, bool multi_worker);
 
 // Pin configured callables before entering the application lock: publication
 // only swaps owning pointers, and router views borrow an address-stable owner.
@@ -970,7 +983,7 @@ public:
     void declare_routes(const route_collection& routes, bool multi_worker = true);
     void register_endpoint(bool is_controller, std::size_t target_slot, inline_member_action member_action, http_known_method method, std::string_view method_token, std::string_view path, route_endpoint endpoint, std::span<const controller_middleware_descriptor> route_middlewares);
 
-    [[nodiscard]] compiled_route_plan_ptr_type compile(const app_configuration& configuration);
+    [[nodiscard]] compiled_route_plan_ptr_type compile(const app_configuration& configuration, std::shared_ptr<static_root_publisher_state> static_root);
 
 private:
     // A route's own (controller + route) middleware descriptors, as a slice of

@@ -29,7 +29,6 @@
 #include "ruvia/routes.h"
 #include "ruvia/server_connection.h"
 #include "ruvia/server_observation.h"
-#include "ruvia/static_root.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/web_worker.h"
@@ -115,8 +114,6 @@ public:
     application& append_listener(listen_config config) & RUVIA_LIFETIMEBOUND;
     application& set_listeners(argument_list<listen_config> configs) & RUVIA_LIFETIMEBOUND;
     application& clear_listeners() & RUVIA_LIFETIMEBOUND;
-    application& set_static_root(static_root_publisher_config config) & RUVIA_LIFETIMEBOUND;
-    application& clear_static_root() & RUVIA_LIFETIMEBOUND;
     // Configures the process-wide ordinary-thread pool every worker's event
     // loop borrows for worker_services_access::run_blocking(), file reads, large
     // buffered-response compression, static-root refreshes and the DNS
@@ -125,7 +122,7 @@ public:
     // reports blocking_status::unavailable, buffered responses above
     // sync_bytes_ stay identity (or 406 when identity is refused), a file
     // response is answered with 503 before its head instead of blocking a
-    // worker on file I/O, and run() fails for a static root or for a
+    // worker on file I/O, and run() fails for automatic root refresh or a
     // registered client whose host is not an IP literal. On
     // Windows plain TCP a single file range above 16 KiB still leaves through
     // TransmitFile, which needs no pool. run() starts the threads before the

@@ -16,8 +16,6 @@
 #include "context/http_request_admission.h"
 #include "context/inline_storage.h"
 #include "file/response_file.h"
-#include "file/static_root_index.h"
-#include "file/static_root_publisher.h"
 #include "routing/app_routes.h"
 #include "routing/route_table.h"
 #include "ruvia/asio_bridge.h"
@@ -29,7 +27,6 @@
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_expectation.h"
 #include "ruvia/http_response.h"
-#include "ruvia/static_root.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/url_encoding.h"
@@ -210,35 +207,9 @@ struct test_app::impl_type final {
     stop_token stop_token_{stop_source_.token()};
     worker_capability_catalog capability_extensions_;
     detail::borrowed_clients clients_;
-    std::shared_ptr<detail::standalone_document_root_publisher_state> document_root_;
-    std::optional<static_root_publisher_config> staged_document_root_config_;
-    std::uint64_t adopted_document_root_generation_{0};
-    std::unique_ptr<detail::document_root_generation> current_document_root_;
-    std::vector<std::unique_ptr<detail::document_root_generation>> retired_document_roots_;
     std::optional<detail::worker_capabilities> capabilities_;
     lifecycle_type lifecycle_{lifecycle_type::configuring};
     std::exception_ptr startup_failure_{};
-
-    [[nodiscard]] detail::document_root_binding bind_document_root() {
-        if (!document_root_) {
-            return detail::document_root_binding::none();
-        }
-        if (!retired_document_roots_.empty()) {
-            std::erase_if(retired_document_roots_, [](const std::unique_ptr<detail::document_root_generation>& generation) {
-                return !generation->leased();
-            });
-        }
-        const auto latest = document_root_->generation();
-        if (current_document_root_ == nullptr || latest != adopted_document_root_generation_) {
-            auto next = std::make_unique<detail::document_root_generation>(document_root_->snapshot());
-            if (current_document_root_ != nullptr && current_document_root_->leased()) {
-                retired_document_roots_.push_back(std::move(current_document_root_));
-            }
-            current_document_root_ = std::move(next);
-            adopted_document_root_generation_ = latest;
-        }
-        return detail::document_root_binding::configured(*current_document_root_);
-    }
 
     static event_loop_ref require_valid_loop(event_loop_ref loop) {
         if (!loop.valid()) {
@@ -339,16 +310,11 @@ struct test_app::impl_type final {
         lifecycle_ = lifecycle_type::initializing;
 
         try {
-            if (staged_document_root_config_) {
-                auto publisher = static_root_publisher(std::move(*staged_document_root_config_));
-                staged_document_root_config_.reset();
-                document_root_ = detail::document_root_publisher_access::state(publisher);
-            }
             const detail::worker_capability_definitions definitions{
                 .plan_ = capability_extensions_.compile(),
                 .worker_states_ = configuration_.worker_states(),
             };
-            plan_ = detail::compile_route_plan(route_declarations_, configuration_, /*multi_worker=*/false);
+            plan_ = detail::compile_route_plan(route_declarations_, configuration_, configuration_.prepare_static_root(options_.server_.compression_.has_value()), /*multi_worker=*/false);
             if (owned_runtime_.has_value()) {
                 owned_runtime_->event_loop_pool_.start();
             }
@@ -428,7 +394,7 @@ struct test_app::impl_type final {
             if (request.scheme_ == http_scheme::https) {
                 policy.verify_target_origin_ = false;
             }
-            co_await tail.dispatch_buffered(routes_value, input, policy, services, response, bind_document_root());
+            co_await tail.dispatch_buffered(routes_value, input, policy, services, response);
         }
         if (!services.finish_handler()) {
             tail.disable_response_coding();
@@ -491,31 +457,6 @@ test_app& test_app::set_server_config(server_config config) & {
 test_app& test_app::set_env(ruvia::env environment) & {
     impl_->require_configurable();
     impl_->env_ = std::move(environment);
-    return *this;
-}
-
-test_app& test_app::set_static_root(static_root_publisher publisher) & {
-    impl_->require_configurable();
-    auto state = detail::document_root_publisher_access::state(publisher);
-    if (!state) {
-        throw std::invalid_argument("document root publisher must be valid");
-    }
-    impl_->staged_document_root_config_.reset();
-    impl_->document_root_ = std::move(state);
-    return *this;
-}
-
-test_app& test_app::set_static_root(static_root_publisher_config config) & {
-    impl_->require_configurable();
-    impl_->document_root_.reset();
-    impl_->staged_document_root_config_.emplace(std::move(config));
-    return *this;
-}
-
-test_app& test_app::clear_static_root() & {
-    impl_->require_configurable();
-    impl_->staged_document_root_config_.reset();
-    impl_->document_root_.reset();
     return *this;
 }
 

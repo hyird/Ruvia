@@ -43,6 +43,7 @@
 #include "ruvia/security_middleware.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/session.h"
+#include "ruvia/static_root.h"
 #include "ruvia/test_app.h"
 #include "ruvia/websocket.h"
 #include "ruvia/worker_capability.h"
@@ -875,6 +876,36 @@ TEST(Ruvia, testing_facade_handler_deadline_bounds_http_and_blocking_even_before
     });
     const auto response = app.dispatch(ruvia::test_request::get("/outbound"));
     EXPECT_EQ(response.status(), ruvia::http_status::service_unavailable);
+}
+
+TEST(Ruvia, testing_facade_owns_static_root_options_before_first_dispatch_and_excludes_subrequests) {
+    const ruvia::test::scoped_temp_directory dir("ruvia-facade-root");
+    std::string index = "home.html", extension = "html", mime = "text/custom", cache = "no-cache";
+    ruvia::test_app app;
+    app.routes(facade_routes).set_static_root({
+        .root_ = dir.path(),
+        .static_options_ = {
+            .cache_control_ = cache,
+            .index_file_ = index,
+            .mime_types_ = {{.extension_ = extension, .content_type_ = mime}},
+            .spa_fallback_file_ = "home.html",
+        },
+    });
+    index.front() = extension.front() = mime.front() = cache.front() = 'x';
+    EXPECT_THROW(app.set_static_root({.root_ = dir.path(), .static_options_ = {.index_file_ = "../bad"}}), std::invalid_argument);
+
+    // The options are already owned, but the tree is scanned at dispatch.
+    std::ofstream(dir.path() / "home.html", std::ios::binary) << "landing";
+    const auto page = app.dispatch(ruvia::test_request::get("/"));
+    EXPECT_EQ(page.body(), "landing");
+    EXPECT_EQ(page.header("Content-Type"), "text/custom");
+    EXPECT_EQ(page.header("Cache-Control"), "no-cache");
+    EXPECT_EQ(body_of(app, ruvia::test_request::get("/dashboard")), "landing");
+    EXPECT_EQ(app.dispatch(ruvia::test_request::get("/t/echo")).status(), ruvia::http_status::method_not_allowed);
+    EXPECT_EQ(app.dispatch(ruvia::test_request::method("OPTIONS", "/dashboard")).status(), ruvia::http_status::not_found);
+    EXPECT_EQ(app.dispatch(ruvia::test_request::get("/t/subrequest?target=/home.html")).status(), ruvia::http_status::not_found);
+    EXPECT_EQ(app.dispatch(ruvia::test_request::get("/t/subrequest?target=/dashboard")).status(), ruvia::http_status::not_found);
+    EXPECT_THROW(app.clear_static_root(), std::logic_error);
 }
 
 TEST(Ruvia, testing_facade_subrequests_files_and_static_file_traversal_guards) {

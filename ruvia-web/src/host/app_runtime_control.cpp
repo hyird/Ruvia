@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "file/static_root_publisher.h"
 #include "host/app_state.h"
 #include "host/runtime_control.h"
 #include "host/web_worker_runtime.h"
@@ -144,8 +145,8 @@ private:
             return {};
         }
         auto total = aggregate_stats(pin);
-        if (pin.runtime().document_root_) {
-            total.document_root_refresh_failures_ = pin.runtime().document_root_->failures();
+        if (pin.runtime().static_root_) {
+            total.document_root_refresh_failures_ = pin.runtime().static_root_->failures();
         }
         return total;
     }
@@ -172,6 +173,7 @@ private:
             .routes_ = &config.routes_,
             .configuration_ = config.configuration_,
             .active_plan_ = pin.runtime().route_plan_,
+            .static_root_ = pin.runtime().static_root_,
         };
     }
 

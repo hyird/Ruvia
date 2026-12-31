@@ -17,7 +17,6 @@
 
 #include <openssl/ssl.h>
 
-#include "file/static_root_publisher.h"
 #include "host/app_state.h"
 #include "host/config_validation.h"
 #include "host/locked_vector_ops.h"
@@ -227,22 +226,6 @@ application& append_app_hook_stopped(application& app, detail::app_state& state_
 }
 
 }  // namespace
-
-application& application::set_static_root(static_root_publisher_config config) & {
-    require_stopped("cannot change document root while app is running");
-    detail::document_root_config_storage replacement(std::move(config));
-    std::optional<detail::document_root_config_storage> retired;
-    return detail::mutate_stopped_app(*this, *state_, "cannot change document root while app is running", [&replacement, &retired](detail::application_config& configuration) {
-        retired = std::exchange(configuration.document_root_config_, std::move(replacement));
-    });
-}
-
-application& application::clear_static_root() & {
-    std::optional<detail::document_root_config_storage> retired;
-    return detail::mutate_stopped_app(*this, *state_, "cannot change document root while app is running", [&retired](detail::application_config& configuration) {
-        retired = std::exchange(configuration.document_root_config_, std::nullopt);
-    });
-}
 
 // Every dispatch_configuration member funnels through this guard.
 void application::edit_configuration(function_ref<void(detail::app_configuration&)> edit) {

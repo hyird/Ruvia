@@ -11,10 +11,13 @@
 #include "ruvia/lifetimebound.h"
 #include "ruvia/middleware.h"
 #include "ruvia/rate_limiting.h"
+#include "ruvia/static_root.h"
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_services.h"
 
 namespace ruvia {
+
+class router;
 
 namespace detail {
 
@@ -149,6 +152,16 @@ public:
     // would shadow the prefix-less form.
     host_type& on_error_at(scoped_error_handler_options options) & RUVIA_LIFETIMEBOUND;
     host_type& on_not_found_at(scoped_not_found_handler_options options) & RUVIA_LIFETIMEBOUND;
+
+    // A mounted publisher is shared; the caller drives its refresh. A config
+    // is validated and copied now but scanned at run() or first dispatch().
+    // Only application schedules periodic refresh for its own configuration.
+    // A router always runs on a worker: prepare its publisher off the worker
+    // or await static_root_publisher::open_async() before mounting it.
+    host_type& set_static_root(static_root_publisher publisher) & RUVIA_LIFETIMEBOUND;
+    host_type& set_static_root(static_root_publisher_config config) & RUVIA_LIFETIMEBOUND
+        requires(!std::same_as<host_type, router>);
+    host_type& clear_static_root() & RUVIA_LIFETIMEBOUND;
 
     // The rate limit every request of the host passes, matched or not, keyed
     // on the client address; replaces an earlier rule. A route may add its own

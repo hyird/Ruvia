@@ -11,7 +11,6 @@
 
 #include "context/context_request_storage.h"
 #include "context/context_services.h"
-#include "file/static_root_index.h"
 #include "ruvia/context.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_request.h"
@@ -20,6 +19,8 @@
 #include "ruvia/task.h"
 
 namespace ruvia::detail {
+
+struct static_root_entry;
 
 struct context_access final {
     // An interrupted output operation cannot withdraw what it wrote, so it
@@ -84,7 +85,7 @@ struct context_access final {
 
     // `base_entry` belongs to `root`. Select synchronously, pinning its
     // snapshot and owning the override before returning a file-backed task.
-    [[nodiscard]] static task<http_response> static_file_resolved(context& context_value, const static_root_snapshot& root, const static_root_entry& base_entry, std::string_view content_type_value, static_file_selection_mode mode, http_response head);
+    [[nodiscard]] static task<http_response> static_file_resolved(context& context_value, const static_root_snapshot& root, const static_root_entry& base_entry, std::string_view content_type_value, std::optional<bool> negotiate_precompressed, http_response head);
 
     [[nodiscard]] static http_interim_response_output* interim_output(context& context_value) noexcept {
         return context_value.runtime_services().io().interim_output();

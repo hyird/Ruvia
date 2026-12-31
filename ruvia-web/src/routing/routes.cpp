@@ -3,14 +3,17 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
+#include "file/static_root_publisher.h"
 #include "routing/rate_limit.h"
 #include "routing/route_table.h"
 #include "ruvia/app.h"
@@ -186,6 +189,23 @@ std::string_view normalize_fallback_prefix(std::string_view prefix) {
 }
 
 app_configuration::app_configuration() = default;
+app_configuration::~app_configuration() = default;
+
+bool app_configuration::schedules_static_root_refresh() const noexcept {
+    const auto* config = std::get_if<std::unique_ptr<document_root_config_storage>>(&static_root_);
+    return config && (*config)->refresh_interval_.has_value();
+}
+
+std::shared_ptr<static_root_publisher_state> app_configuration::prepare_static_root(bool precompress) const {
+    if (const auto* publisher = std::get_if<std::shared_ptr<static_root_publisher_state>>(&static_root_)) {
+        return *publisher;
+    }
+    auto config = *std::get<std::unique_ptr<document_root_config_storage>>(static_root_);
+    if (!precompress) {
+        config.precompression_ = {};
+    }
+    return std::make_shared<static_root_publisher_state>(std::move(config));
+}
 
 void app_configuration::add_middleware(owned_middleware_descriptor&& descriptor) {
     const auto& value = descriptor.descriptor_;
@@ -390,6 +410,37 @@ host_type& dispatch_configuration<host_type>::on_not_found_at(scoped_not_found_h
     auto owned = detail::own_scoped_fallback(options.prefix_, std::move(options.handler_));
     return edit([&owned](detail::app_configuration& configuration) {
         configuration.on_not_found(std::move(owned));
+    });
+}
+
+template <typename host_type>
+host_type& dispatch_configuration<host_type>::set_static_root(static_root_publisher publisher) & {
+    require_editable();
+    if (!publisher.valid()) {
+        throw std::invalid_argument("document root publisher must be valid");
+    }
+    detail::app_configuration::static_root_source replacement(std::move(publisher.state_));
+    return edit([&replacement](detail::app_configuration& configuration) {
+        configuration.static_root_.swap(replacement);
+    });
+}
+
+template <typename host_type>
+host_type& dispatch_configuration<host_type>::set_static_root(static_root_publisher_config config) &
+    requires(!std::same_as<host_type, router>)
+{
+    require_editable();
+    detail::app_configuration::static_root_source replacement(std::make_unique<detail::document_root_config_storage>(std::move(config)));
+    return edit([&replacement](detail::app_configuration& configuration) {
+        configuration.static_root_.swap(replacement);
+    });
+}
+
+template <typename host_type>
+host_type& dispatch_configuration<host_type>::clear_static_root() & {
+    detail::app_configuration::static_root_source retired;
+    return edit([&retired](detail::app_configuration& configuration) {
+        configuration.static_root_.swap(retired);
     });
 }
 

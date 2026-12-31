@@ -10,7 +10,6 @@
 #include <span>
 #include <string_view>
 
-#include "file/static_root_index.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_client_ip.h"
 #include "ruvia/http_cors.h"
@@ -29,7 +28,6 @@ class inbound_buffer_budget;
 
 namespace ruvia::detail {
 
-class static_root_publisher;
 class worker_codecs;
 
 using access_log_callback_ref = function_ref<void(const access_log_record&) noexcept>;
@@ -148,43 +146,6 @@ struct worker_failure_sink final {
 // Fully normalized, worker-owned runtime options. Public callers configure application
 // with http_server.h values; only the Web runtime constructs this state.
 struct http_server_options final {
-    // The application's document root: one app-scoped publisher shared by
-    // every worker, plus this worker's current generation. Validated
-    // configuration carries only the publisher; each worker's
-    // static_root_runtime publishes its own generation before serving.
-    class document_root_state final {
-    public:
-        document_root_state() noexcept = default;
-
-        [[nodiscard]] static document_root_state refreshing(static_root_publisher& publisher) noexcept {
-            return document_root_state(&publisher);
-        }
-
-        [[nodiscard]] static_root_publisher* publisher() const noexcept {
-            return publisher_;
-        }
-
-        // Points new request bindings at the worker's adopted generation. Only
-        // the owning worker calls this; earlier bindings keep their own lease.
-        void publish(document_root_generation& generation) noexcept {
-            if (publisher_ == nullptr) {
-                std::terminate();
-            }
-            current_ = &generation;
-        }
-
-        [[nodiscard]] document_root_binding binding() const noexcept {
-            return current_ == nullptr ? document_root_binding::none() : document_root_binding::configured(*current_);
-        }
-
-    private:
-        explicit document_root_state(static_root_publisher* publisher) noexcept :
-            publisher_(publisher) {}
-
-        static_root_publisher* publisher_{nullptr};
-        document_root_generation* current_{nullptr};
-    };
-
     // The validated host configuration, one copy per worker.
     server_config server_{};
     // Workers sharing each listener: the application's worker count, or the
@@ -202,7 +163,6 @@ struct http_server_options final {
     // synchronous use only.
     worker_codecs* codecs_{nullptr};
     std::optional<http_cors_policy> cors_{};
-    document_root_state document_root_{};
     // Peers whose forwarding headers may be believed. Empty by default, so an
     // unconfigured server treats every direct peer as the client.
     http_client_ip_extractor trusted_proxies_{};

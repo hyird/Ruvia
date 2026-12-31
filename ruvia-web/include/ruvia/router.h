@@ -20,7 +20,6 @@
 #include "ruvia/middleware.h"
 #include "ruvia/route_handler.h"
 #include "ruvia/routes.h"
-#include "ruvia/static_root.h"
 #include "ruvia/task.h"
 #include "ruvia/websocket.h"
 #include "ruvia/worker_ref.h"
@@ -29,7 +28,6 @@
 namespace ruvia {
 
 class request_stream;
-class static_root_publisher;
 
 namespace detail {
 class router_state;
@@ -68,10 +66,6 @@ public:
     router& bind_worker_state(state_type& state RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND {
         return add_worker_state(detail::worker_state_definition::borrow(state));
     }
-
-    router& set_static_root(static_root_publisher publisher) & RUVIA_LIFETIMEBOUND;
-    router& set_static_root(static_root_publisher_config config) & RUVIA_LIFETIMEBOUND;
-    router& clear_static_root() & RUVIA_LIFETIMEBOUND;
 
     // Compiles the shared route/method/parameter/middleware engine and creates
     // this worker's controller and middleware instances once. Failure leaves

@@ -12,7 +12,6 @@
 
 #include "context/context_access.h"
 #include "context/response_coding_policy.h"
-#include "file/static_root_index.h"
 #include "routing/rate_limit.h"
 #include "routing/route_table.h"
 #include "ruvia/http_connect_udp.h"
@@ -222,7 +221,7 @@ http_request_admission http_response_tail::admit(const http_request_admission_in
     // would otherwise share the proxy's single key. Resolved once per request
     // and bound to the services every context of this request is created from.
     const auto* resolved = input.resolution_.resolved();
-    http_request_admission admission(services.precompressed_static_files() ? static_file_selection_mode::precompressed : static_file_selection_mode::identity_only);
+    http_request_admission admission;
     if (services.peer_trusted()) {
         resolved_connection_info_.emplace(services.resolve_connection_info(request));
         tail_state_.lineage_.connection_info_ = &*resolved_connection_info_;
@@ -318,7 +317,7 @@ http_request_admission http_response_tail::admit(const http_request_admission_in
     return admission;
 }
 
-task<void> http_response_tail::dispatch_buffered(const route_table& routes, const http_request_admission_input& input, const http_request_admission_policy& policy, context_services& services, http_response& response, document_root_binding document_root) & {
+task<void> http_response_tail::dispatch_buffered(const route_table& routes, const http_request_admission_input& input, const http_request_admission_policy& policy, context_services& services, http_response& response) & {
     const auto admission = admit(input, policy, services);
     if (services.handler_timed_out()) {
         co_return;
@@ -328,7 +327,7 @@ task<void> http_response_tail::dispatch_buffered(const route_table& routes, cons
         disable_response_coding();
         response = co_await respond_http_request_rejection(routes, *request_, *rejection, services);
     } else {
-        co_await routes.dispatch_buffered_response(*request_, input.resolution_, std::move(document_root), services, admission.static_file_mode(), response);
+        co_await routes.dispatch_buffered_response(*request_, input.resolution_, services, response);
     }
 }
 

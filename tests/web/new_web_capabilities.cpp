@@ -82,14 +82,21 @@ ruvia::task<void> run_spa_fallback_test(const std::filesystem::path& root_dir, c
     auto ephemeral = ruvia::bind_ephemeral_tcp_listener("127.0.0.1", 1);
     const auto port = ephemeral.port();
 
-    ruvia::static_root_publisher publisher({
-        .root_ = root_dir,
-        .static_options_ = {
-            .spa_fallback_file_ = "index.html",
-            .spa_fallback_exclude_prefixes_ = {"/%61pi", "/ws"},
-        },
-        .refresh_interval_ = std::nullopt,
-    });
+    EXPECT_THROW((void)ruvia::static_root_publisher({.root_ = root_dir}), std::logic_error);
+    std::string cache = "no-cache";
+    auto opening = ruvia::static_root_publisher::open_async(worker, {
+                                                                        .root_ = root_dir,
+                                                                        .static_options_ = {
+                                                                            .cache_control_ = cache,
+                                                                            .spa_fallback_file_ = "index.html",
+                                                                            .spa_fallback_exclude_prefixes_ = {"/%61pi", "/ws"},
+                                                                        },
+                                                                        .refresh_interval_ = std::nullopt,
+                                                                    });
+    cache.front() = 'x';
+    auto publisher = co_await std::move(opening);
+    EXPECT_THROW((void)publisher.refresh_now(), std::logic_error);
+    EXPECT_EQ(publisher.refresh_failures(), 0U);
 
     ruvia::router routes(worker);
     routes.set_static_root(publisher);
@@ -118,6 +125,9 @@ ruvia::task<void> run_spa_fallback_test(const std::filesystem::path& root_dir, c
             co_return std::pair<ruvia::http_status_code, std::string>{ruvia::http_status::internal_server_error, {}};
         }
         const auto status = res->status();
+        if (path == "/app.js") {
+            EXPECT_EQ(res->header("Cache-Control"), "no-cache");
+        }
         auto body = co_await res->bytes();
         EXPECT_TRUE(body.has_value());
         co_return std::pair<ruvia::http_status_code, std::string>{status, body ? std::string(body->text()) : std::string{}};

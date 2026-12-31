@@ -297,14 +297,13 @@ detail::static_root_access::lookup_result detail::static_root_access::resolve(co
     return {};
 }
 
-const detail::static_root_entry* detail::static_root_access::resolve_spa_fallback(const static_root_snapshot& root, std::string_view request_path) noexcept {
+const detail::static_root_entry* detail::static_root_access::resolve_request(const static_root_snapshot& root, std::string_view request_path, bool allow_spa) noexcept {
+    // The router supplies a decoded origin path. A missing index may fall
+    // back to the SPA, but a malformed path must never reach it.
+    const auto match = resolve(root, request_path.substr(1));
     const auto& state = *root.state_;
-    if (state.spa_fallback_entry_ == nullptr || !request_path.starts_with('/')) {
-        return nullptr;
-    }
-    const auto relative = request_path.substr(1);
-    if (!relative.empty() && !normalize_static_relative_path(relative).has_value()) {
-        return nullptr;
+    if (match.entry_ || !allow_spa || state.spa_fallback_entry_ == nullptr || match.status_ == static_root_lookup_status::invalid_path) {
+        return match.entry_;
     }
     // Missing asset requests (last path segment contains '.') stay 404.
     const auto slash = request_path.rfind('/');

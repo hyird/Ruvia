@@ -15,6 +15,7 @@
 
 #include "capability/worker_capabilities.h"
 #include "context/context_access.h"
+#include "file/static_root_publisher.h"
 #include "routing/route_table.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
@@ -284,13 +285,13 @@ void web_worker_dispatch::abandon() noexcept {
     outstanding_.fetch_sub(1, std::memory_order_acq_rel);
 }
 
-web_worker_runtime::web_worker_runtime(const validated_http_server_configuration& configuration, const compiled_route_plan* plan, worker_capability_definitions capabilities, blocking_pool* pool, std::size_t worker_index
+web_worker_runtime::web_worker_runtime(const validated_http_server_configuration& configuration, const compiled_route_plan* plan, worker_capability_definitions capabilities, std::shared_ptr<static_root_publisher_state> refresh, blocking_pool* pool, std::size_t worker_index
 #if defined(RUVIA_ENABLE_HTTP3)
     ,
     http3_worker_placement http3_placement
 #endif
     ) :
-    web_worker_runtime(configuration.listeners(), plan, std::move(capabilities), configuration.options(), pool, worker_index
+    web_worker_runtime(configuration.listeners(), plan, std::move(capabilities), std::move(refresh), configuration.options(), pool, worker_index
 #if defined(RUVIA_ENABLE_HTTP3)
         ,
         http3_placement
@@ -298,7 +299,7 @@ web_worker_runtime::web_worker_runtime(const validated_http_server_configuration
     ) {
 }
 
-web_worker_runtime::web_worker_runtime(std::span<const http_server_listener_definition> listeners, const compiled_route_plan* plan, worker_capability_definitions capabilities, http_server_options validated_options, blocking_pool* pool, std::size_t worker_index
+web_worker_runtime::web_worker_runtime(std::span<const http_server_listener_definition> listeners, const compiled_route_plan* plan, worker_capability_definitions capabilities, std::shared_ptr<static_root_publisher_state> refresh, http_server_options validated_options, blocking_pool* pool, std::size_t worker_index
 #if defined(RUVIA_ENABLE_HTTP3)
     ,
     http3_worker_placement http3_placement
@@ -311,7 +312,6 @@ web_worker_runtime::web_worker_runtime(std::span<const http_server_listener_defi
     inbound_budget_(validated_options.server_.max_inbound_buffer_bytes_per_worker_),
     background_tasks_(runtime_.worker()),
     options_(std::move(validated_options)),
-    static_roots_(options_, runtime_.worker(), worker_state_),
     loop_stop_(runtime_.loop().on_stop([this]() -> task<void> {
         stop_service_on_context();
         co_return;
@@ -348,8 +348,11 @@ web_worker_runtime::web_worker_runtime(std::span<const http_server_listener_defi
         });
     },
         .serve_ =
-            [this] {
-        serve_on_context();
+            [this, refresh = std::move(refresh)] {
+        if (refresh) {
+            background_tasks_.spawn(static_root_publisher_state::run_periodic(refresh, runtime_.worker(), stop_token_));
+        }
+        connections_.open_admission();
     },
         .stop_admission_ =
             [this]() noexcept {
@@ -386,13 +389,6 @@ http_server_stats web_worker_runtime::stats() const {
 
 web_worker_ref web_worker_runtime::web_worker() const {
     return web_worker_dispatch::make_ref(web_worker_dispatch_);
-}
-
-void web_worker_runtime::serve_on_context() {
-    if (static_roots_.enabled()) {
-        background_tasks_.spawn(static_roots_.refresh(stop_token_));
-    }
-    connections_.open_admission();
 }
 
 void web_worker_runtime::stop_service_on_context() noexcept {

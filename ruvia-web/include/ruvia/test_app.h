@@ -29,7 +29,6 @@
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/rate_limiting.h"
 #include "ruvia/routes.h"
-#include "ruvia/static_root.h"
 #include "ruvia/validation_issue.h"
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_pool.h"
@@ -226,9 +225,6 @@ public:
 
     test_app& set_server_config(server_config config) & RUVIA_LIFETIMEBOUND;
     test_app& set_env(ruvia::env environment) & RUVIA_LIFETIMEBOUND;
-    test_app& set_static_root(static_root_publisher publisher) & RUVIA_LIFETIMEBOUND;
-    test_app& set_static_root(static_root_publisher_config config) & RUVIA_LIFETIMEBOUND;
-    test_app& clear_static_root() & RUVIA_LIFETIMEBOUND;
     test_app& set_trusted_proxies(trusted_proxy_config config) & RUVIA_LIFETIMEBOUND;
     test_app& clear_trusted_proxies() & RUVIA_LIFETIMEBOUND;
     void require_stopped(const char* running_message = "test_app must be configured before its first dispatch()") const;

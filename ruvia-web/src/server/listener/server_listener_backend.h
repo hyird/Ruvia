@@ -62,6 +62,7 @@ struct listener_run final {
     const route_collection* routes_;
     const app_configuration& configuration_;
     compiled_route_plan_ptr_type& active_plan_;
+    std::shared_ptr<static_root_publisher_state> static_root_{};
 };
 
 struct listener_resources final {

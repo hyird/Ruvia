@@ -869,7 +869,7 @@ template <typename adapter_type>
                 }
                 case http_request_endpoint::buffered:
                     if (resolved == nullptr) {
-                        co_await routes.dispatch_buffered_response(request, resolution, options.document_root_.binding(), dispatch_services, admission.static_file_mode(), response);
+                        co_await routes.dispatch_buffered_response(request, resolution, dispatch_services, response);
                         break;
                     }
                     body_failure_handled = co_await routes.dispatch_resolved_route(request, *resolved, dispatch_services, &stream.body_failure(), response);

@@ -11,7 +11,6 @@
 #include "capability/worker_capabilities.h"
 #include "context/context_access.h"
 #include "context/response_coding_policy.h"
-#include "file/static_root_publisher.h"
 #include "routing/route_table.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/event_loop_ref.h"
@@ -97,7 +96,7 @@ public:
     // every offload and client host lookup; null when the application
     // disabled it. It must outlive the worker. `worker_index` is this
     // worker's position among the application's workers.
-    web_worker_runtime(const validated_http_server_configuration& configuration, const compiled_route_plan* plan, worker_capability_definitions capabilities, blocking_pool* pool, std::size_t worker_index
+    web_worker_runtime(const validated_http_server_configuration& configuration, const compiled_route_plan* plan, worker_capability_definitions capabilities, std::shared_ptr<static_root_publisher_state> refresh, blocking_pool* pool, std::size_t worker_index
 #if defined(RUVIA_ENABLE_HTTP3)
         ,
         http3_worker_placement http3_placement
@@ -123,14 +122,13 @@ public:
     [[nodiscard]] web_worker_ref web_worker() const;
 
 private:
-    web_worker_runtime(std::span<const http_server_listener_definition> listeners, const compiled_route_plan* plan, worker_capability_definitions capabilities, http_server_options validated_options, blocking_pool* pool, std::size_t worker_index
+    web_worker_runtime(std::span<const http_server_listener_definition> listeners, const compiled_route_plan* plan, worker_capability_definitions capabilities, std::shared_ptr<static_root_publisher_state> refresh, http_server_options validated_options, blocking_pool* pool, std::size_t worker_index
 #if defined(RUVIA_ENABLE_HTTP3)
         ,
         http3_worker_placement http3_placement
 #endif
     );
 
-    void serve_on_context();
     void stop_service_on_context() noexcept;
     void stop_admission_on_context() noexcept;
     void finalize_on_context() noexcept;
@@ -151,7 +149,6 @@ private:
     http_server_worker_state worker_state_{http_server_worker_state::fresh};
     bool service_stopped_{false};
     http_server_options options_;
-    static_root_runtime static_roots_;
     event_loop_stop_registration loop_stop_;
     worker_capabilities capabilities_;
     worker_connections connections_;

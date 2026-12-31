@@ -1,6 +1,5 @@
 #include "ruvia/router.h"
 
-#include <algorithm>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -20,8 +19,6 @@
 #include "capability/worker_capabilities.h"
 #include "context/context_access.h"
 #include "context/http_request_admission.h"
-#include "file/static_root_index.h"
-#include "file/static_root_publisher.h"
 #include "routing/rate_limit.h"
 #include "routing/route_table.h"
 #include "ruvia/context.h"
@@ -35,7 +32,6 @@
 #include "ruvia/http_tunnel.h"
 #include "ruvia/rate_limiting.h"
 #include "ruvia/request_stream.h"
-#include "ruvia/static_root.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
 #include "ruvia/websocket.h"
@@ -110,25 +106,17 @@ public:
         require_editable();
         phase_ = phase::freezing;
         try {
-            auto plan = compile_route_plan(routes_, configuration_, /*multi_worker=*/false);
+            auto plan = compile_route_plan(routes_, configuration_, configuration_.prepare_static_root(/*precompress=*/true), /*multi_worker=*/false);
             route_table table(*plan);
             const auto route_limits = plan->has_route_rate_limit() ? route_rate_limit_presence::present : route_rate_limit_presence::absent;
             const auto& rate_limit = configuration_.rate_limit();
             auto limiter = rate_limit || route_limits == route_rate_limit_presence::present ? std::make_unique<rate_limiter>(rate_limit ? std::optional<rate_limit_rule>(rate_limit->rule_) : std::nullopt, route_limits, rate_limit ? rate_limit->capacity_per_worker_ : default_rate_limit_capacity_per_worker) : std::unique_ptr<rate_limiter>{};
-            std::unique_ptr<document_root_generation> initial_document_root;
-            std::uint64_t initial_document_root_generation = 0;
-            if (document_root_) {
-                initial_document_root_generation = document_root_->generation();
-                initial_document_root = std::make_unique<document_root_generation>(document_root_->snapshot());
-            }
             if (!configuration_.worker_states().empty()) {
                 worker_states_.emplace(configuration_.worker_states());
             }
             plan_ = std::move(plan);
             table_.swap(table);
             limiter_ = std::move(limiter);
-            current_document_root_ = std::move(initial_document_root);
-            adopted_document_root_generation_ = initial_document_root_generation;
             phase_ = phase::frozen;
         } catch (...) {
             worker_states_.reset();
@@ -168,11 +156,9 @@ public:
         }
         if (resolved == nullptr) {
             http_response response;
-            const auto static_mode = services.precompressed_static_files() ? static_file_selection_mode::precompressed : static_file_selection_mode::identity_only;
             {
                 const scoped_response_output buffered_output(services.response_output());
-                auto pending_response = table.dispatch_buffered_response(request, resolution, self->bind_document_root(), services, static_mode, response);
-                co_await std::move(pending_response);
+                co_await table.dispatch_buffered_response(request, resolution, services, response);
             }
             stream.response().set(std::move(response));
             co_return;
@@ -236,35 +222,8 @@ public:
     app_configuration configuration_;
     route_collection routes_;
     borrowed_clients clients_;
-    std::shared_ptr<standalone_document_root_publisher_state> document_root_;
 
 private:
-    void sync_document_root() {
-        if (!document_root_) {
-            return;
-        }
-        if (!retired_document_roots_.empty()) {
-            std::erase_if(retired_document_roots_, [](const std::unique_ptr<document_root_generation>& generation) {
-                return !generation->leased();
-            });
-        }
-        const auto latest = document_root_->generation();
-        if (current_document_root_ != nullptr && latest == adopted_document_root_generation_) {
-            return;
-        }
-        auto next = std::make_unique<document_root_generation>(document_root_->snapshot());
-        if (current_document_root_ != nullptr && current_document_root_->leased()) {
-            retired_document_roots_.push_back(std::move(current_document_root_));
-        }
-        current_document_root_ = std::move(next);
-        adopted_document_root_generation_ = latest;
-    }
-
-    [[nodiscard]] document_root_binding bind_document_root() {
-        sync_document_root();
-        return current_document_root_ == nullptr ? document_root_binding::none() : document_root_binding::configured(*current_document_root_);
-    }
-
     friend class ::ruvia::router;
     enum class phase : std::uint8_t { editable,
         registering,
@@ -349,9 +308,6 @@ private:
     compiled_route_plan_ptr_type plan_;
     route_table table_;
     std::unique_ptr<rate_limiter> limiter_;
-    std::uint64_t adopted_document_root_generation_{0};
-    std::unique_ptr<document_root_generation> current_document_root_;
-    std::vector<std::unique_ptr<document_root_generation>> retired_document_roots_;
     // The last owner releases worker states first, on the router's worker.
     std::optional<worker_state_registry> worker_states_;
 };
@@ -409,26 +365,6 @@ detail::route_registration_sink router::registration_sink() noexcept {
 void ::ruvia::borrowed_client_installer::operator()(::ruvia::router & target) && {
     auto& state = target.editable_state();
     state.clients_.bind(state.worker_, *this);
-}
-
-::ruvia::router& ::ruvia::router::set_static_root(static_root_publisher publisher) & {
-    auto& state = editable_state();
-    auto publisher_state = detail::document_root_publisher_access::state(publisher);
-    if (!publisher_state) {
-        throw std::invalid_argument("document root publisher must be valid");
-    }
-    state.document_root_ = std::move(publisher_state);
-    return *this;
-}
-
-::ruvia::router& ::ruvia::router::set_static_root(static_root_publisher_config config) & {
-    editable_state();
-    return set_static_root(static_root_publisher(std::move(config)));
-}
-
-::ruvia::router& ::ruvia::router::clear_static_root() & {
-    editable_state().document_root_.reset();
-    return *this;
 }
 
 void ::ruvia::router::edit_configuration(function_ref<void(detail::app_configuration&)> edit) {

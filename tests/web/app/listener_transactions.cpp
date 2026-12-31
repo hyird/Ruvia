@@ -1,4 +1,5 @@
 #include <atomic>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <semaphore>
@@ -15,6 +16,7 @@
 #include "request_stream_fixture.h"
 #include "ruvia/routes.h"
 #include "ruvia/server_connection.h"
+#include "ruvia/static_root.h"
 
 namespace listener_transactions_test {
 using namespace std::chrono_literals;
@@ -189,12 +191,16 @@ private:
 };
 
 TEST(Ruvia, first_routed_listener_retires_partial_and_cancelled_bindings_before_retry) {
+    const ruvia::test::scoped_temp_directory dir("ruvia-late-static-root");
+    const auto file = dir.path() / "version.txt";
+    std::ofstream(file) << "initial";
+    ruvia::static_root_publisher root({.root_ = dir.path(), .refresh_interval_ = std::nullopt});
     asio::io_context io;
     ruvia::test::tcp_port_reservation raw(io), routed(io);
     const auto state = std::make_shared<binding_observation>();
     auto& app = ruvia::app();
     arm_raw(app, 2, {{.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = raw.endpoint().port()}}});
-    app.clear_routes().routes([&state](ruvia::routes& r) {
+    app.set_static_root(root).clear_routes().routes([&state](ruvia::routes& r) {
         r.get("/ready", &transaction_controller::ready, fallible_binding(state));
     });
     const ruvia::listen_config added{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = routed.endpoint().port()}};
@@ -214,7 +220,12 @@ TEST(Ruvia, first_routed_listener_retires_partial_and_cancelled_bindings_before_
         ctl(app.add_listener(ctl_worker(), added));
         EXPECT_EQ(state->live_.load(), 2U);
         EXPECT_TRUE(request(io, routed.endpoint()).ends_with("ready"));
+        EXPECT_TRUE(request(io, routed.endpoint(), "/version.txt").ends_with("initial"));
+        std::ofstream(file) << "updated after activation";
+        EXPECT_TRUE(root.refresh_now());
+        EXPECT_TRUE(request(io, routed.endpoint(), "/version.txt").ends_with("updated after activation"));
     }
+    app.clear_static_root();
     EXPECT_EQ(state->live_.load(), 0U);
     EXPECT_EQ(state->wrong_thread_.load(), 0U);
 }

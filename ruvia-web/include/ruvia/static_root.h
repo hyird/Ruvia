@@ -88,8 +88,8 @@ namespace detail {
 
 class static_root_access;
 struct static_root_state;
-class standalone_document_root_publisher_state;
-struct document_root_publisher_access;
+struct document_root_config_storage;
+class static_root_publisher_state;
 
 }  // namespace detail
 
@@ -175,8 +175,8 @@ private:
     std::shared_ptr<detail::static_root_state> state_;
 };
 
-// Shared document-root configuration for both application::document_root() and
-// standalone static_root_publisher. When refresh_interval_ is std::nullopt,
+// Shared configuration for set_static_root() and static_root_publisher.
+// When refresh_interval_ is std::nullopt,
 // periodic full-tree rebuilds are disabled (snapshots update only when
 // refresh_now() is invoked); when set, refresh_interval_ must be > 0.
 struct static_root_publisher_config final {
@@ -192,7 +192,7 @@ struct static_root_publisher_config final {
 
 // Composable, thread-safe publisher of immutable static_root_snapshot snapshots,
 // independent of application(). Copies share one publisher state and may be
-// mounted onto per-worker routers (router::set_document_root) or consumed
+// mounted with set_static_root() or consumed
 // directly via snapshot() inside http_server callbacks.
 //
 // Resident limits default to 64 KiB per file and 16 MiB total; std::nullopt
@@ -202,7 +202,11 @@ struct static_root_publisher_config final {
 // snapshot active and increment refresh_failures().
 class static_root_publisher final {
 public:
+    // A synchronous scan on an active worker throws std::logic_error.
     explicit static_root_publisher(static_root_publisher_config config);
+    // Owns all configuration text before returning the cold task. The initial
+    // scan and precompression run on the supplied worker's blocking pool.
+    [[nodiscard]] static task<static_root_publisher> open_async(worker_ref worker, static_root_publisher_config config, operation_options operation = {});
     static_root_publisher(const static_root_publisher&) noexcept = default;
     static_root_publisher& operator=(const static_root_publisher&) noexcept = default;
     static_root_publisher(static_root_publisher&&) noexcept = default;
@@ -226,6 +230,7 @@ public:
     // Rebuilds the root synchronously on the calling thread and atomically
     // publishes the new snapshot if the tree changed. Returns true when a new
     // snapshot was published, false when unchanged or when the rebuild failed.
+    // Throws std::logic_error on an active worker; use refresh_now(worker).
     [[nodiscard]] bool refresh_now();
 
     // Rebuilds the root off the worker on its blocking pool and atomically
@@ -233,13 +238,15 @@ public:
     [[nodiscard]] task<bool> refresh_now(const worker_ref& worker, const stop_token& stop = {});
 
     // Periodic refresh loop for caller-managed runtimes. Returns immediately
-    // without arming a timer when refresh_interval() is zero.
+    // without arming a timer when refresh_interval() is std::nullopt.
     [[nodiscard]] task<void> run_periodic_refresh(const worker_ref& worker, const stop_token& stop = {});
 
 private:
-    friend struct detail::document_root_publisher_access;
+    template <typename>
+    friend class dispatch_configuration;
 
-    std::shared_ptr<detail::standalone_document_root_publisher_state> state_;
+    explicit static_root_publisher(detail::document_root_config_storage&& config);
+    std::shared_ptr<detail::static_root_publisher_state> state_;
 };
 
 }  // namespace ruvia

@@ -67,7 +67,7 @@ task<http1_session_request_completion> dispatch_http1_body_route(http1_route_dis
     }
     const auto services = body_state.with_body(d.base_route_services_);
     try {
-        co_await d.routes_.dispatch_buffered_response(d.parsed_.request(), route_resolution_value, document_root_binding::none(), services, static_file_selection_mode::identity_only, d.response_);
+        co_await d.routes_.dispatch_buffered_response(d.parsed_.request(), route_resolution_value, services, d.response_);
     } catch (...) {
         exception = std::current_exception();
     }
@@ -404,7 +404,7 @@ http_response make_auto_https_redirect_response(const http_request& request, std
     const auto& parsed_value = work_set.parsed_;
     const auto* resolved = admission.resolved();
     if (resolved == nullptr) {
-        co_await routes_value.dispatch_buffered_response(parsed_value.request(), work_set.route_resolution_, options.document_root_.binding(), services, admission.static_file_mode(), response);
+        co_await routes_value.dispatch_buffered_response(parsed_value.request(), work_set.route_resolution_, services, response);
         // An unresolved request never reads its body, whether the shared Web
         // dispatch selected a document-root file, 404, 405, or OPTIONS response.
         auto completion = finalize_unread_body_response(response, parsed_value, request_head_bytes, buffer_view, session.request_sequence_, admission.body_limit());

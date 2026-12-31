@@ -170,9 +170,10 @@ void detail::router::validate_route_target(http_known_method method, std::string
     }
 }
 
-detail::compiled_route_plan_ptr_type detail::router::compile(const app_configuration& configuration) {
+detail::compiled_route_plan_ptr_type detail::router::compile(const app_configuration& configuration, std::shared_ptr<static_root_publisher_state> static_root) {
     build_middleware_frames(configuration.middlewares_);
     auto& plan = *plan_;
+    plan.static_root_ = std::move(static_root);
     if (configuration.error_handler_) {
         plan.error_handler_ = *configuration.error_handler_;
     }
@@ -196,10 +197,10 @@ detail::compiled_route_plan_ptr_type detail::router::compile(const app_configura
     return std::move(plan_);
 }
 
-detail::compiled_route_plan_ptr_type detail::compile_route_plan(const route_collection& routes, const app_configuration& configuration, bool multi_worker) {
+detail::compiled_route_plan_ptr_type detail::compile_route_plan(const route_collection& routes, const app_configuration& configuration, std::shared_ptr<static_root_publisher_state> static_root, bool multi_worker) {
     router routes_value;
     routes_value.declare_routes(routes, multi_worker);
-    return routes_value.compile(configuration);
+    return routes_value.compile(configuration, std::move(static_root));
 }
 
 void detail::router::register_endpoint(bool is_controller, std::size_t target_slot, inline_member_action member_action, http_known_method method, std::string_view method_token, std::string_view path, route_endpoint endpoint, std::span<const controller_middleware_descriptor> route_middlewares) {
