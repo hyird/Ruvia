@@ -852,6 +852,8 @@ ruvia::app()
 
 **HTTP/3 行为**：POSIX worker 各以 `SO_REUSEPORT` 绑定 UDP 端口，按连接 ID 把包导向所属 worker；Windows 上 acceptor 线程独占 UDP socket，按连接 ID 转包，新连接 Initial 按客户端所选 ID 的键控哈希选 worker（重传落到同一 worker），并经有界队列发送 worker 交回的数据报（超出即丢，同 UDP 可丢包）。支持主动客户端连接迁移与 NAT 重绑定、按需 0-RTT（`early_data_`）与 Retry（`retry_`）、对已退役服务端连接 ID 发送 Stateless Reset，以及 CONNECT、RFC 9220 WebSocket、RFC 9297/9298 CONNECT-UDP / HTTP Datagrams。服务器限制像 HTTP/2 一样逐请求流生效：`idle_timeout_` 管理空闲连接，通告的 QUIC `max_idle_timeout` 比它多两个 `connection_scan_interval_` 加 2 s 关闭宽限（对端通告更小值时仍以其为界，RFC 9000 §10.1）；`header_completion_timeout_` 约束握手；请求体或输出等待超时只以 `H3_REQUEST_CANCELLED` 重置该流。请求上限或连接超时发送 shutdown-notice `GOAWAY`，`min(1 s, 三个探测超时)` 后发最终 `GOAWAY`，所有已接纳流关闭后发 `CONNECTION_CLOSE(H3_NO_ERROR)`；`application::request_stop()` 立即发送 `CONNECTION_CLOSE(H3_NO_ERROR)`。
 
+QUIC 服务端对达到 1200 字节门槛的未知版本数据报按版本无关格式处理 CID（最长 255 字节），不套用 v1/v2 的 20 字节上限；忽略收到的 Version Negotiation 包。向已退役 CID 回复的 Stateless Reset 至少 21 字节且短于触发包；触发包为 22 至 43 字节时回复恰少 1 字节（RFC 9000 §§10.3、17.2.1，RFC 9368 §2.1）。
+
 **`inherited_sockets_` 契约**
 
 - **要求**：每个句柄须已在 `address_` 与所配端口上服务其服务（`http_`/`https_` 为监听 TCP，`http3_` 为已绑定 UDP；通配 `address_` 匹配通配绑定）；非空向量要求对应服务已启用。空向量照常绑定。
@@ -3294,6 +3296,7 @@ ruvia::task<void> echo(ruvia::upgraded_context&, ruvia::websocket& ws) {
 - **承载**：普通 CONNECT（RFC 9110 §9.3.6、RFC 9114 §4.4）、扩展 CONNECT（RFC 8441、RFC 9220）、HTTP/1.1 Upgrade 与 CONNECT-UDP（RFC 9298）。路由注册（`connect` / `connect_protocol`）见 [`"ruvia/router.h"`](#api-router-h)。
 - **适配器**：`capsules()` 返回 RFC 9297 可靠 Capsule 流；`datagrams()` 交换原始 HTTP Datagram 负载（保留协议自己的 Context ID）；`udp()` 交换 CONNECT-UDP 的 UDP 包（自动加/去 Context ID 0、静默丢弃未知 Context ID）。适配后隧道的 `read()` / `write()` 抛 `std::logic_error`，不得交错使用。`http_capsule_options`、`http_datagram_mode` 见 [`"ruvia/http_capsule.h"`](ruvia-http.md#api-http-capsule-h)。
 - **协商**：协议负责协商；未协商时三者抛 `std::logic_error` 且隧道保持可用。服务端路由声明 `http_tunnel_route_config::datagrams_` 即协商三者；客户端每个已接受隧道都可 `capsules()`，`datagrams()` 与 `udp()` 需要已接受的 CONNECT-UDP 隧道。Capsule Protocol 负载上限同时作用于原生数据报与可靠 DATAGRAM Capsule。
+- **UDP 长度**：`udp()` 收到 Context ID 0 的 UDP 负载超过 65527 字节时中止对应流（RFC 9298 §5）。可靠 DATAGRAM Capsule 读完 ID 即可判定，无须先缓存整个负载；未知 ID 仍静默丢弃。
 - **预算**：服务端隧道的入站队列与保留读缓冲分别计入连接级与 worker 级入站缓冲预算（`server_config::max_inbound_buffer_bytes_per_connection_` / `_per_worker_`），超出时读取抛 `std::bad_alloc`；客户端隧道每次写入受 `http_client_tunnel_config::max_chunk_bytes_` 约束（`std::length_error`），传输失败、中断与已关闭隧道上的操作报告为 `http_client_error`。
 
 #### 9.4.2 使用指引
@@ -3813,7 +3816,7 @@ ruvia::app().install(ruvia::use_http_client({
 
 | 声明 | 说明 |
 | --- | --- |
-| `using http_client_informational_callback = move_only_function<task<void>(http_status_code, const http_header_block&, stop_token)>` | **回调三要素**：由单次请求选项独占持有；在所属 Worker 事件循环线程上按线序每收到一个 `1xx` 中间响应（升级成功消耗的 `101` 除外）协程调用一次，重定向各跳共享同一回调。HTTP/1 临时响应带 `Connection: close` 时，先停止上传并关闭传输，仍交付该回调；回调正常完成后，因缺少最终响应返回 `http_client_errc::io_error`。字段借用至回调完成，异常使交换失败，总截止期不因回调暂停。回调挂起时取消或超时，即使已收到最终响应头也不交付该响应 |
+| `using http_client_informational_callback = move_only_function<task<void>(http_status_code, const http_header_block&, stop_token)>` | **回调三要素**：由单次请求选项独占持有；在所属 Worker 事件循环线程上按线序每收到一个 `1xx` 中间响应（升级成功消耗的 `101` 除外）协程调用一次，重定向各跳共享同一回调。HTTP/1 临时响应带 `Connection: close` 或 HTTP/1.0 临时响应带 `Transfer-Encoding` 时，先停止上传并关闭传输，仍交付该回调；回调正常完成后，因缺少最终响应返回 `http_client_errc::io_error`。字段借用至回调完成，异常使交换失败，总截止期不因回调暂停。回调挂起时取消或超时，即使已收到最终响应头也不交付该响应 |
 | `using http_client_address_validator = move_only_function<bool(const ip_address&, port_number) const>` | **回调三要素**：经 `http_client_config::address_validator_` 的 `std::shared_ptr` 跨连接池共享持有；在所属 Worker 事件循环线程上对每次 DNS 解析结果与字面量拨号候选在建连前同步持续调用（多 Worker 共享同一目标时须线程安全） |
 | `using http_client_redirect_observer = move_only_function<bool(const http_client_redirect_hop&)>` | **回调三要素**：由单次请求独占持有；在所属 Worker 事件循环线程上于每跳跟随前同步调用一次，返回 `false` 停止跟随并返回当前重定向响应 |
 | `using http_client_async_redirect_observer = move_only_function<task<bool>(const http_client_redirect_hop&, stop_token)>` | 异步重定向观察，持有者、Worker 线程上下文与每跳单次调用语义同上 |

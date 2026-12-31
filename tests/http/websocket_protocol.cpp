@@ -568,6 +568,32 @@ TEST(Ruvia, ws_frame_errors_entropy_termination_and_non_minimal_lengths) {
     expect_ping(nm_srv, "hi");
 }
 
+TEST(Ruvia, ws_control_header_rejects_fragmentation_and_one_byte_close) {
+    websocket_frame_header_bytes header{};
+    constexpr auto close = static_cast<std::uint8_t>(websocket_opcode::close);
+    for (const auto length : {0U, 2U, 125U}) {
+        ASSERT_EQ(encode_websocket_frame_header(header, close, length, {}), 2U);
+        EXPECT_EQ(header[1], static_cast<std::byte>(length));
+    }
+    const auto before = header;
+    EXPECT_EQ(encode_websocket_frame_header(header, close, 1, {}), 0U);
+    EXPECT_EQ(header, before);
+    for (const auto opcode : {websocket_opcode::close, websocket_opcode::ping, websocket_opcode::pong}) {
+        const auto bits = static_cast<std::uint8_t>(opcode);
+        EXPECT_FALSE(decode_websocket_frame_start(static_cast<std::byte>(bits), std::byte{0}, {}));
+        EXPECT_EQ(encode_websocket_frame_header(header, bits, 0, {.final_ = false}), 0U);
+        EXPECT_TRUE(decode_websocket_frame_start(static_cast<std::byte>(0x80U | bits), std::byte{0}, {}));
+    }
+
+    // Reject the header alone, without waiting for an impossible body or masking key.
+    for (const auto wire : {"\x88\x81"sv, "\x09\xfe"sv, "\x08\xff"sv, "\x0a\xfe"sv}) {
+        websocket_protocol receiver;
+        feed_ok(receiver, wire);
+        expect_error(receiver, 1002, websocket_termination::protocol_error);
+        EXPECT_EQ(drain(receiver), "\x88\x02\x03\xea"sv);
+    }
+}
+
 TEST(Ruvia, ws_small_message_limit_allows_interleaved_full_size_ping) {
     const std::string payload(125, 'p');
     for (const bool client_sends : {false, true}) {

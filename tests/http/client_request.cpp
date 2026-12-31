@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -285,6 +286,38 @@ TEST(Ruvia, http1_client_request_preparation_field_ownership_and_syntax) {
     }
 }
 
+TEST(Ruvia, http1_client_checks_combined_lists_and_if_range_before_writing) {
+    constexpr auto generated = http_request_field_source::generated;
+    std::array<char, 512> output{};
+    const auto reject = [&](std::span<const http_header_view> fields) {
+        output.fill('z');
+        const auto result = prepare_field_request(0, fields, output, generated);
+        ASSERT_TRUE(std::holds_alternative<http1_client_request_prepare_error>(result));
+        EXPECT_EQ(std::get<http1_client_request_prepare_error>(result), http1_client_request_prepare_error::invalid_header);
+        EXPECT_TRUE(all_eq(output, 'z'));
+    };
+    constexpr http_header_view validator{"If-Range", R"("v1")"};
+    constexpr http_header_view range{"Range", "bytes=0-1"};
+    reject(std::span{&validator, 1});
+    for (const auto& pair : {std::array{validator, range}, std::array{range, validator}}) {
+        const auto result = prepare_field_request(0, pair, output, generated);
+        const auto* prepared = std::get_if<prepared_http1_client_request>(&result);
+        ASSERT_NE(prepared, nullptr);
+        EXPECT_NE(prepared->head().find("\r\nIf-Range: \"v1\"\r\n"), std::string_view::npos);
+        EXPECT_NE(prepared->head().find("\r\nRange: bytes=0-1\r\n"), std::string_view::npos);
+    }
+    for (const auto& [name, single, other] : {std::tuple<std::string_view, std::string_view, std::string_view>{"If-Match", "*", "\"v1\""}, {"If-None-Match", "\"v1\"", "*"}, {"If-None-Match", "*", "*"}, {"If-Match", "", "\"v1\""}, {"Accept", "text/plain", ""}, {"Accept-Encoding", "", "gzip"}}) {
+        SCOPED_TRACE(name);
+        const http_header_view fields[]{{name, single}, {"X-Extra", "present"}, {name, other}};
+        reject(fields);
+    }
+    constexpr http_header_view valid[]{{"If-Match", "*"}, {"If-None-Match", "\"first\""}, {"if-none-match", "W/\"next\""}, {"Accept-Encoding", "*"}, {"accept-encoding", "br;q=0"}};
+    const auto result = prepare_field_request(0, valid, output, generated);
+    const auto* prepared = std::get_if<prepared_http1_client_request>(&result);
+    ASSERT_NE(prepared, nullptr);
+    EXPECT_NE(prepared->head().find("If-None-Match: \"first\"\r\nif-none-match: W/\"next\"\r\n"), std::string_view::npos);
+}
+
 TEST(Ruvia, http1_client_combines_cookie_fields_on_the_wire) {
     const auto origin = http_origin_view(http_scheme::https, {.host_ = "example.test"});
     constexpr std::string_view expected = "GET / HTTP/1.1\r\nHost: example.test\r\nCookie: a=1; b=2; c=3\r\nX-Tag: kept\r\n\r\n";
@@ -496,7 +529,7 @@ TEST(Ruvia, http1_client_forwarding_preserves_received_fields_and_security) {
     constexpr auto forwarded_src = ruvia::http_request_field_source::forwarded;
     std::array<char, 1024> output{};
 
-    for (const auto& field : {http_header_view{"Content-Type", "not-a-media-type"}, {"Origin", "https://example.test/path"}, {"Access-Control-Request-Method", "GET, POST"}, {"Access-Control-Request-Headers", "X-Good, Bad Header"}, {"Content-Encoding", ""}, {"Content-Encoding", ",,"}, {"Content-Encoding", ", gzip,, br,"}, {"Content-Encoding", ", unknown-coding,,"}}) {
+    for (const auto& field : {http_header_view{"Content-Type", "not-a-media-type"}, {"Origin", "https://example.test/path"}, {"Access-Control-Request-Method", "GET, POST"}, {"Access-Control-Request-Headers", "X-Good, Bad Header"}, {"Content-Encoding", ""}, {"Content-Encoding", ",,"}, {"Content-Encoding", ", gzip,, br,"}, {"Content-Encoding", ", unknown-coding,,"}, {"Accept", ",text/html,"}, {"Accept-Encoding", "gzip,,br"}, {"If-Range", "\"unpaired\""}, {"If-Range", "W/\"weak\""}, {"If-None-Match", ",\"v1\","}, {"If-Modified-Since", "Sunday, 06-Nov-94 08:49:37 GMT"}, {"Range", "bytes=0-1,,"}}) {
         const std::string wire = "GET / HTTP/1.1\r\nHost: example.test\r\n" + std::string(field.name()) + ": " + std::string(field.value()) + "\r\n\r\n";
         ruvia::http1_server_request_parser incoming;
         ASSERT_TRUE(incoming.parse(wire).holds<ruvia::decode_complete>() && incoming.request().header(field.name()) == field.value());

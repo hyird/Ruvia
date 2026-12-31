@@ -184,9 +184,13 @@ struct range_decimal final {
     return left.size() > right.size() || (left.size() == right.size() && left > right);
 }
 
-// A missing result invalidates the field. A zero-length result is a valid
-// but unsatisfiable member and does not consume a retained range slot.
-[[nodiscard]] std::optional<http_byte_range> consume_byte_range(std::string_view& input, std::uint64_t length) noexcept {
+struct byte_range_bounds final {
+    range_decimal first_;
+    range_decimal last_;
+};
+
+// Syntax and bound order are independent of the representation length.
+[[nodiscard]] std::optional<byte_range_bounds> consume_byte_range_bounds(std::string_view& input) noexcept {
     const auto first = consume_range_decimal(input);
     if (!input.starts_with('-')) {
         return std::nullopt;
@@ -194,20 +198,28 @@ struct range_decimal final {
     input.remove_prefix(1);
     const auto last = consume_range_decimal(input);
     input = http_trim_ows(input);
-    if (!input.empty() && input.front() != ',') {
+    if ((!input.empty() && input.front() != ',') || (!first.has_digits_ && !last.has_digits_) || (last.has_digits_ && range_bound_greater(first, last))) {
         return std::nullopt;
     }
+    return byte_range_bounds{first, last};
+}
+
+// A missing result invalidates the field. A zero-length result is a valid
+// but unsatisfiable member and does not consume a retained range slot.
+[[nodiscard]] std::optional<http_byte_range> consume_byte_range(std::string_view& input, std::uint64_t length) noexcept {
+    const auto bounds = consume_byte_range_bounds(input);
+    if (!bounds) {
+        return std::nullopt;
+    }
+    const auto& [first, last] = *bounds;
     if (!first.has_digits_) {
         // RFC 9110 §14.1.2: a nonzero suffix is satisfiable even for an
         // empty representation, but there are no octets to send. Ignore Range.
-        if (!last.has_digits_ || (length == 0 && last.value_ != 0)) {
+        if (length == 0 && last.value_ != 0) {
             return std::nullopt;
         }
         const auto size = (std::min)(last.value_, length);
         return http_byte_range{length - size, size};
-    }
-    if (last.has_digits_ && range_bound_greater(first, last)) {
-        return std::nullopt;
     }
     if (first.value_ >= length) {
         return http_byte_range{};
@@ -344,6 +356,41 @@ void detail::set_buffered_multipart_ranges(http_response& response, std::string_
     range_type_buffer buffer;
     response.header("Content-Type", format_multipart_range_type(buffer, input.boundary_));
     response.file_representation_body(std::move(body));
+}
+
+bool detail::valid_generated_range(std::string_view value) noexcept {
+    const auto unit_size = http_token_prefix_size(value);
+    if (unit_size == 0 || unit_size == value.size() || value[unit_size] != '=') {
+        return false;
+    }
+    const bool bytes = http_ascii_equals_ignore_case(value.substr(0, unit_size), "bytes");
+    auto specs = value.substr(unit_size + 1);
+    for (;;) {
+        if (bytes) {
+            if (!consume_byte_range_bounds(specs)) {
+                return false;
+            }
+        } else {
+            // Extension units define their own positions. The generic
+            // other-range grammar permits VCHAR except comma (§14.1.1).
+            std::size_t size = 0;
+            while (size < specs.size() && specs[size] >= '!' && specs[size] <= '~' && specs[size] != ',') {
+                ++size;
+            }
+            if (size == 0) {
+                return false;
+            }
+            specs = http_trim_ows(specs.substr(size));
+            if (!specs.empty() && specs.front() != ',') {
+                return false;
+            }
+        }
+        if (specs.empty()) {
+            return true;
+        }
+        specs.remove_prefix(1);
+        specs = http_trim_ows(specs);
+    }
 }
 
 http_byte_range_set resolve_http_byte_range_set(std::string_view field_value, http_content_length representation_length_value, http_byte_range_options options) {
@@ -486,6 +533,15 @@ std::optional<http_content_range> parse_http_content_range(std::string_view fiel
         return std::nullopt;
     }
     return http_content_range::try_make(range->first_.value_, range->last_.value_, range->total_.value_);
+}
+
+bool detail::valid_unsatisfied_content_range(std::string_view value) noexcept {
+    const auto unit_size = http_token_prefix_size(value);
+    if (unit_size == 0 || !value.substr(unit_size).starts_with(" */")) {
+        return false;
+    }
+    auto length = value.substr(unit_size + 3);
+    return consume_range_decimal(length).has_digits_ && length.empty();
 }
 
 bool detail::valid_partial_content_range(std::string_view value, std::optional<std::uint64_t> content_length) noexcept {

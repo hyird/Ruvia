@@ -65,7 +65,7 @@ void http_etag_field_condition::update(std::string_view value, std::string_view 
     if (wildcard_) {
         valid_ = false;
     }
-    const auto result_value = detail::http_parse_etag_list_matches(value, expected, strong);
+    const auto result_value = detail::http_parse_etag_list(trimmed, http_field_list_role::recipient, expected, strong);
     valid_ = valid_ && result_value.valid_;
     matched_ = matched_ || result_value.matched_;
 }

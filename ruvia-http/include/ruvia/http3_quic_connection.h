@@ -283,6 +283,7 @@ std::optional<quic_initial_packet_header> decode_quic_initial_packet(std::initia
 // Writes a QUIC Stateless Reset packet (RFC 9000 §10.3) into `output`, using
 // at most `max_packet_bytes` (pass `trigger_datagram_bytes - 1` so the packet
 // is strictly smaller than the datagram that triggered it, RFC 9000 §10.3.3).
+// Returns 0 if fewer than 5 random bytes or 21 bytes of space are available.
 [[nodiscard]] std::size_t write_http3_quic_stateless_reset(const http3_quic_stateless_reset_token& token, byte_view random_bytes, mutable_byte_view output, std::size_t max_packet_bytes) noexcept;
 
 }  // namespace ruvia

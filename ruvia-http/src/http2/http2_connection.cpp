@@ -376,6 +376,7 @@ int http2_engine::receive_input(std::string_view input) {
             // nghttp2 validates the client magic, even when it spans feeds.
             inbound_preface_remaining_ -= preface_bytes;
         } else {
+            bool split_payload = false;
             if (inbound_payload_remaining_ == 0) {
                 header_bytes = (std::min)(input.size(), http2_frame_header_bytes - inbound_frame_header_size_);
                 auto header_view = input.substr(0, header_bytes);
@@ -394,14 +395,20 @@ int http2_engine::receive_input(std::string_view input) {
                         return 0;
                     }
                     inbound_payload_remaining_ = header->length_;
+                    split_payload = wire_observer_.observes_frames(header->type_, header->length_);
                 }
             }
-            // Without frame observation, offer the header and payload together.
-            // Otherwise let nghttp2 first decide whether to expose the frame,
-            // then observe its payload before passing the final fragment on.
-            if (!wire_observer_.observes_frames() || header_bytes == 0) {
+            // Let nghttp2 expose the frame before inspecting any raw entries.
+            // Reject invalid overwritten values before it queues a SETTINGS ACK.
+            if (!split_payload) {
                 payload_bytes = (std::min)(input.size() - header_bytes, inbound_payload_remaining_);
-                wire_observer_.on_frame_payload_chunk(input.substr(0, payload_bytes), payload_bytes == inbound_payload_remaining_);
+                const auto settings = wire_observer_.on_frame_payload_chunk(input.substr(0, payload_bytes), payload_bytes == inbound_payload_remaining_);
+                if (!settings.empty()) {
+                    if (const auto error = overwritten_setting_error(settings)) {
+                        fail_connection(*error);
+                        return 0;
+                    }
+                }
             }
         }
 

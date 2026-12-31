@@ -120,15 +120,11 @@ inline constexpr std::array<bool, 256> http_field_value_char_table = [] {
 // the field is sendable in every response context.
 [[nodiscard]] bool is_valid_http_response_field(std::string_view name, std::string_view value) noexcept;
 
-// Index of the next `delimiter` at or after `start` that is outside an RFC 9110
-// section 5.6.4 quoted-string, or value.size() when there is none. A quoted-pair
-// (`\"`) does not end the string. This is the only quote-aware delimiter scan;
-// every list and parameter visitor below is built on it.
-[[nodiscard]] constexpr std::size_t http_find_unquoted_delimiter(std::string_view value, std::size_t start, char delimiter) noexcept {
-    if (start >= value.size()) {
-        return value.size();
-    }
-    bool quoted = false;
+namespace detail {
+
+// Carry quote state across field lines joined by an implicit comma. A final
+// backslash quotes that comma, never the first byte of the following line.
+[[nodiscard]] constexpr std::size_t http_scan_unquoted_delimiter(std::string_view value, std::size_t start, char delimiter, bool& quoted) noexcept {
     for (std::size_t index = 0; index < value.size(); ++index) {
         const char ch = value[index];
         if (quoted) {
@@ -144,6 +140,16 @@ inline constexpr std::array<bool, 256> http_field_value_char_table = [] {
         }
     }
     return value.size();
+}
+
+}  // namespace detail
+
+// Index of the next `delimiter` at or after `start` that is outside an RFC 9110
+// section 5.6.4 quoted-string, or value.size() when there is none. A quoted-pair
+// (`\"`) does not end the string.
+[[nodiscard]] constexpr std::size_t http_find_unquoted_delimiter(std::string_view value, std::size_t start, char delimiter) noexcept {
+    bool quoted = false;
+    return start >= value.size() ? value.size() : detail::http_scan_unquoted_delimiter(value, start, delimiter, quoted);
 }
 
 namespace detail {

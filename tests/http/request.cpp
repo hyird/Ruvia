@@ -593,6 +593,24 @@ TEST(Ruvia, http_header_and_outbound_field_validation) {
     }
 }
 
+TEST(Ruvia, outbound_negotiation_and_preconditions_validate_single_field_grammar) {
+    for (const auto& field : {http_header_view{"Accept", ""}, {"Accept", R"(text/plain;profile="a,b";q=0.125, */*;q=0)"}, {"Accept-Encoding", ""}, {"Accept-Encoding", "gzip; Q=1., br, *;q=0"}, {"If-Match", ""}, {"If-None-Match", "*"}, {"If-Match", R"("a,b\", W/"v2")"}, {"If-Range", R"("v1")"}, {"If-Range", "Sat, 31 Dec 2016 23:59:60 GMT"}, {"If-Modified-Since", "Sun, 06 Nov 1994 08:49:37 GMT"}, {"If-Unmodified-Since", "Thu, 01 Jan 1970 00:00:00 GMT"}}) {
+        EXPECT_TRUE(is_valid_http_request_application_field(field.name(), field.value())) << field.name() << ": " << field.value();
+    }
+    for (const auto& field : {http_header_view{"Accept", "text/html,,text/plain"}, {"Accept", "text/plain;q=0.1234"}, {"Accept", "text/plain;q=0;q=1"}, {"Accept-Encoding", "gzip; q=1.001"}, {"Accept-Encoding", "gzip;level=9"}, {"Accept-Encoding", "br,"}, {"If-Match", R"(,"v1")"}, {"If-None-Match", R"("v1",)"}, {"If-Match", R"("v1",, "v2")"}, {"If-None-Match", R"("v1", *)"}, {"If-Match", R"("v1" "v2")"}, {"If-None-Match", "unquoted"}, {"If-Range", R"(W/"weak")"}, {"If-Range", "*"}, {"If-Range", "Sun Nov  6 08:49:37 1994"}, {"If-Modified-Since", "Sunday, 06-Nov-94 08:49:37 GMT"}, {"If-Unmodified-Since", "Mon, 06 Nov 1994 08:49:37 GMT"}}) {
+        EXPECT_FALSE(is_valid_http_request_application_field(field.name(), field.value())) << field.name() << ": " << field.value();
+    }
+}
+
+TEST(Ruvia, outbound_range_checks_bounds_without_a_representation_length) {
+    for (const auto value : {"bytes=0-0, 2- \t, -0", "ByTeS=00018446744073709551616-18446744073709551617", "bytes=-184467440737095516160", "exampleunit=1.2-4.3, segment:abc"}) {
+        EXPECT_TRUE(is_valid_http_request_application_field("rAnGe", value)) << value;
+    }
+    for (const auto value : {"", "bytes=", "bytes=-", "bytes=-2,", "bytes=,0-", "bytes=1-2,,4-5", "bytes=0 -2", "bytes=1--2", "bytes=2-1", "bytes=18446744073709551617-00018446744073709551616", "bytes=0-1x", "=0-1", "items =first", "items=bad name", "items=a,\x80", "items=a, ,b"}) {
+        EXPECT_FALSE(is_valid_http_request_application_field("Range", value)) << value;
+    }
+}
+
 TEST(Ruvia, http_token68_distinguishes_data_and_padding) {
     for (const auto value : {"a", "09AZaz-._~+/", "a=", "A.b/9+===="}) {
         EXPECT_TRUE(is_valid_http_token68(value)) << value;

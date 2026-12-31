@@ -35,6 +35,7 @@ enum class cache_control_directive : std::uint16_t {
     max_stale_any = 1U << 9,
     private_unqualified = 1U << 10,
     no_cache_unqualified = 1U << 11,
+    must_understand = 1U << 12,
 };
 
 // Parsed HTTP Cache-Control directives (RFC 9111 section 5.2). Unknown directives are ignored.
@@ -58,6 +59,11 @@ public:
     }
     [[nodiscard]] constexpr bool must_revalidate() const noexcept {
         return has(cache_control_directive::must_revalidate);
+    }
+    // Only the caller knows whether it implements the status code's caching
+    // requirements. Preserve any accompanying no-store (RFC 9111 §5.2.2.3).
+    [[nodiscard]] constexpr bool must_understand() const noexcept {
+        return has(cache_control_directive::must_understand);
     }
     [[nodiscard]] constexpr bool proxy_revalidate() const noexcept {
         return has(cache_control_directive::proxy_revalidate);
@@ -204,6 +210,9 @@ public:
 
 private:
     cache_control value_;
+    cache_control_directive pending_directive_{};
+    bool quoted_{false};
+    bool saw_field_name_{false};
     bool max_age_seen_{false};
     bool max_stale_seen_{false};
     bool min_fresh_seen_{false};
@@ -231,8 +240,9 @@ struct targeted_cache_control_selection final {
 [[nodiscard]] std::optional<cache_control> parse_targeted_cache_control(const http_header_range_view& headers, std::string_view header_name = "CDN-Cache-Control");
 
 // RFC 9213 §2.2 target-list selection: evaluates `target_headers` in priority
-// order and returns the first present, valid non-empty targeted policy; falls
-// back to standard Cache-Control when no targeted header matches.
+// order and returns the first present, valid non-empty targeted policy.
+// Cache-Control and Expires are not targeted fields. Only when no targeted
+// policy matches does this fall back to standard Cache-Control.
 [[nodiscard]] targeted_cache_control_selection resolve_targeted_cache_control(const http_header_range_view& headers, std::span<const borrowed_text> target_headers RUVIA_LIFETIMEBOUND);
 
 // RFC 9111 field-qualified stripping. Rejection (no-store, unqualified

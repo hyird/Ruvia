@@ -522,6 +522,37 @@ TEST(Ruvia, http_capsule_retention_limits_fin_and_streaming) {
     ASSERT_TRUE(ps3.holds<decode_complete>() && ps3.consumed_bytes() == f3.size() && push_cap.body_ == "xyz" && push_cap.ends_ == 1U);
 }
 
+TEST(Ruvia, http_udp_capsule_checks_payload_limit_when_context_id_completes) {
+    constexpr auto retention = http_capsule_retention::udp_payloads;
+    constexpr auto open = http_stream_end::keep_open;
+    // RFC 9000 §16 permits an eight-byte encoding even for Context ID zero.
+    std::array<std::byte, 16> header{};
+    const auto size = encode_http_capsule_header(header, http_datagram_capsule_type, 8 + 65528).value();
+    const auto prefix = byte_view(header).first(size);
+    const auto context = as_bytes("\xc0\0\0\0\0\0\0\0"sv);
+    http_capsule_decoder decoder;
+    capture seen;
+    ASSERT_TRUE(decoder.feed(prefix, open, std::ref(seen), retention).holds<decode_need_input>());
+    ASSERT_TRUE(decoder.feed(context.first(7), open, std::ref(seen), retention).holds<decode_need_input>());
+    const auto result = decoder.feed_one(context.last(1), open, std::ref(seen), retention);
+    ASSERT_TRUE(result.holds<http_capsule_decode_failure>());
+    EXPECT_EQ(result.get_if<http_capsule_decode_failure>()->error(), http_capsule_decode_error::limit_exceeded);
+    EXPECT_EQ(seen.calls_, 0U);
+
+    decoder.reset();
+    ASSERT_TRUE(decoder.feed(prefix, open, std::ref(seen), retention).holds<decode_need_input>());
+    EXPECT_TRUE(decoder.feed(as_bytes("\xc0\0\0\0\0\0\0\1"sv), open, std::ref(seen), retention).holds<decode_need_input>());
+    EXPECT_EQ(seen.calls_, 0U);
+
+    std::string wire;
+    append_capsule(wire, http_datagram_capsule_type, std::string(as_chars(context)) + std::string(65527, 'x'));
+    decoder.reset();
+    udp_collector col;
+    ASSERT_TRUE(decoder.feed(as_bytes(wire), http_stream_end::end_stream, std::ref(col), retention).holds<decode_complete>());
+    ASSERT_EQ(col.received_.size(), 1U);
+    EXPECT_EQ(col.received_.front().size(), 65527U);
+}
+
 TEST(Ruvia, http_udp_capsule_varint_matrix_and_write_plan_lengths) {
     const auto put_vi = [](std::string& w, std::size_t v, unsigned tag) {
         if (tag != 0) {

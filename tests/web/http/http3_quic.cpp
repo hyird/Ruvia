@@ -566,9 +566,15 @@ TEST(Ruvia, http3_quic_engine_handshake_datagrams_credit_and_stateless_reset) {
         std::array<std::uint8_t, 32> rnd{};
         ASSERT_EQ(RAND_bytes(rnd.data(), static_cast<int>(rnd.size())), 1);
         std::array<std::byte, 64> pkt{};
-        EXPECT_EQ(ruvia::write_http3_quic_stateless_reset(pair.server_reset_token_, std::as_bytes(std::span(rnd)), pkt, 21), 0U);
-        const auto w = ruvia::write_http3_quic_stateless_reset(pair.server_reset_token_, std::as_bytes(std::span(rnd)), pkt, 44);
-        EXPECT_TRUE(w >= 22 && w <= 44 && pair.client_->receive_datagram(pair.client_path_, NGTCP2_ECN_NOT_ECT, std::span<const std::byte>(pkt.data(), w), pair.now_).status_ == status::closed && pair.client_->stateless_reset_received());
+        const auto random = std::as_bytes(std::span(rnd));
+        EXPECT_EQ(ruvia::write_http3_quic_stateless_reset(pair.server_reset_token_, random, pkt, 20), 0U);
+        EXPECT_EQ(ruvia::write_http3_quic_stateless_reset(pair.server_reset_token_, random.first(4), pkt, 21), 0U);
+        ASSERT_EQ(ruvia::write_http3_quic_stateless_reset(pair.server_reset_token_, random.first(5), pkt, 21), 21U);
+        EXPECT_EQ(pkt.front() & std::byte{0xc0}, std::byte{0x40});
+        EXPECT_TRUE(std::ranges::equal(ruvia::byte_view(pkt).subspan(5, 16), pair.server_reset_token_));
+        const auto w = ruvia::write_http3_quic_stateless_reset(pair.server_reset_token_, random, pkt, 44);
+        ASSERT_EQ(w, 44U);
+        EXPECT_TRUE(pair.client_->receive_datagram(pair.client_path_, NGTCP2_ECN_NOT_ECT, std::span<const std::byte>(pkt.data(), w), pair.now_).status_ == status::closed && pair.client_->stateless_reset_received());
     }
     // 2. QUIC DATAGRAM FIFO, count/byte backpressure, stream-reset capacity release, and zero initial stream credit.
     {
@@ -1104,6 +1110,35 @@ TEST(Ruvia, http3_client_replays_rejected_early_data_beside_a_handshake_waiter) 
     });
 }
 
+TEST(Ruvia, http3_version_negotiation_echoes_version_independent_connection_ids) {
+    asio::io_context io;
+    asio::ip::udp::socket socket(io, asio::ip::udp::v4());
+    socket.connect(h3_group_server::shared().enabled_endpoint());
+    // RFC 9000 §§6.3, 17.2.1: reserved version 0x0a0a0a0a with a DCID
+    // longer than any supported version permits.
+    std::array<std::byte, 1200> packet{std::byte{0xc0}, std::byte{10}, std::byte{10}, std::byte{10}, std::byte{10}, std::byte{255}};
+    auto destination = std::span(packet).subspan(6, 255);
+    std::ranges::fill(destination, std::byte{0x42});
+    packet[261] = std::byte{8};
+    auto source = std::span(packet).subspan(262, 8);
+    std::ranges::fill(source, std::byte{0x13});
+    std::array<std::byte, 1200> reply{};
+    std::size_t received = 0;
+    socket.send(asio::buffer(packet));
+    socket.async_receive(asio::buffer(reply), [&received](std::error_code error, std::size_t size) {
+        if (!error) {
+            received = size;
+        }
+    });
+    io.run_for(3s);
+    ASSERT_GT(received, 7 + destination.size() + source.size());
+    const auto header = ruvia::decode_quic_packet_version_cid(ruvia::byte_view(reply).first(received), 0);
+    ASSERT_EQ(header.status_, ruvia::quic_packet_version_status::ok);
+    EXPECT_EQ(header.version_, 0U);
+    EXPECT_TRUE(std::ranges::equal(header.dcid_, source));
+    EXPECT_TRUE(std::ranges::equal(header.scid_, destination));
+}
+
 TEST(Ruvia, http3_zero_rtt_resumption_retry_and_stateless_reset_for_retired_cid) {
     auto& server = h3_group_server::shared();
     const auto early_ticket = capture_ticket(true);
@@ -1152,25 +1187,32 @@ TEST(Ruvia, http3_zero_rtt_resumption_retry_and_stateless_reset_for_retired_cid)
         std::memcpy(token.data(), params->stateless_reset_token, token.size());
         rc.close();
         asio::io_context io;
-        asio::ip::udp::socket probe(io, asio::ip::udp::v4());
-        probe.connect(server.retry_endpoint());
-        probe.non_blocking(true);
         std::array<std::uint8_t, 48> short_pkt{};
         ASSERT_EQ(RAND_bytes(short_pkt.data(), static_cast<int>(short_pkt.size())), 1);
         short_pkt[0] = static_cast<std::uint8_t>(0x40U | (short_pkt[0] & 0x3fU));
         std::memcpy(short_pkt.data() + 1, scid.data, scid.datalen);
         std::array<std::uint8_t, 128> reply{};
-        std::size_t rsz = 0;
-        for (const auto dl = std::chrono::steady_clock::now() + 3s; std::chrono::steady_clock::now() < dl;) {
-            std::error_code se, re;
-            (void)probe.send(asio::buffer(short_pkt), 0, se);
-            rsz = probe.receive(asio::buffer(reply), 0, re);
-            if (!re && rsz >= 22) {
-                break;
+        for (const auto trigger : {std::size_t{22}, std::size_t{43}, short_pkt.size()}) {
+            asio::ip::udp::socket probe(io, asio::ip::udp::v4());
+            probe.connect(server.retry_endpoint());
+            probe.non_blocking(true);
+            std::size_t rsz = 0;
+            for (const auto dl = std::chrono::steady_clock::now() + 3s; std::chrono::steady_clock::now() < dl;) {
+                std::error_code se, re;
+                (void)probe.send(asio::buffer(short_pkt, trigger), 0, se);
+                rsz = probe.receive(asio::buffer(reply), 0, re);
+                if (!re && rsz != 0) {
+                    break;
+                }
+                std::this_thread::sleep_for(20ms);
             }
-            std::this_thread::sleep_for(20ms);
+            ASSERT_GE(rsz, 21U);
+            ASSERT_LT(rsz, trigger);
+            if (trigger <= 43) {
+                EXPECT_EQ(rsz, trigger - 1);
+            }
+            EXPECT_EQ(std::memcmp(reply.data() + rsz - NGTCP2_STATELESS_RESET_TOKENLEN, token.data(), token.size()), 0);
         }
-        ASSERT_TRUE(rsz >= 22 && rsz < short_pkt.size() && std::memcmp(reply.data() + rsz - NGTCP2_STATELESS_RESET_TOKENLEN, token.data(), token.size()) == 0);
     }
 }
 

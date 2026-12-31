@@ -349,11 +349,12 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
         return {.status_ = http3_transport_status::invalid_state};
     }
     int inspector_error = 0;
+    detail::http3_raw_header_inspector::push_input push;
     try {
         const auto* existing = (*native_id & 3) == 0 ? impl_->find_stream(*native_id) : nullptr;
         const bool track_bidi = impl_->role_ == http_connection_role::server || existing != nullptr;
         const bool read_aborted = existing != nullptr && existing->message_.read_aborted();
-        inspector_error = impl_->raw_header_inspector_.inspect_stream(*native_id, bytes, track_bidi, read_aborted);
+        inspector_error = impl_->raw_header_inspector_.inspect_stream(*native_id, bytes, track_bidi, read_aborted, push);
     } catch (...) {
         (void)impl_->fail(http3_error_code::internal_error);
         throw;
@@ -368,6 +369,14 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
     // stream reset, or publish the oversized section on the callback path.
     if (inspector_error == NGHTTP3_ERR_H3_EXCESSIVE_LOAD) {
         return impl_->fail(inspector_error);
+    }
+    // A split push header needs one payload byte to distinguish a malformed
+    // ID from an unauthorized one. Resuming always ends in a connection
+    // error; replay only the held byte so native frame-order checks still run.
+    if (push.resume_) {
+        bytes = {&*push.resume_, 1};
+    } else if (push.defer_) {
+        bytes = bytes.first(bytes.size() - 1);
     }
     nghttp3_ssize result = 0;
     {
@@ -413,7 +422,7 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
     if (const auto reply = impl_->reply_to_goaway(); reply.status_ != http3_transport_status::accepted) {
         return reply;
     }
-    return {.credit_bytes_ = static_cast<std::size_t>(result)};
+    return {.credit_bytes_ = static_cast<std::size_t>(result) + (push.defer_ ? 1U : 0U)};
 }
 
 std::optional<http3_event> http3_connection::next_event() & {

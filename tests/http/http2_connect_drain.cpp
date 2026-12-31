@@ -646,13 +646,14 @@ TEST(Ruvia, http2_request_pseudo_headers_preserve_wire_order_hpack_and_moves) {
 }
 
 TEST(Ruvia, http2_request_path_non_http_and_target_policy_rules) {
-    // 1. Non-HTTP(S) schemes allow opaque & empty :path; invalid extended CONNECT paths fail.
+    // 1. A non-HTTP(S) scheme allows an empty path component, not a relative path.
     {
-        auto server = ruvia::http2_connection::server();
-        ASSERT_EQ(feed_wire(server, opening_wire() + make_frame(ruvia::http2_frame_type::headers, flag_end_headers | flag_end_stream, 1, encode_headers({{":method", "GET"}, {":scheme", "custom"}, {":authority", "example.test"}, {":path", "opaque-path"}}))), ruvia::http2_feed_status::accepted);
-        EXPECT_EQ(take_request_head(server)->request_view().path_, "opaque-path");
-
         http2_pair peers;
+        EXPECT_EQ(peers.client_.submit_request_head({.scheme_ = "custom", .authority_ = "example.test", .target_ = "relative"}).error(), ruvia::http_submit_status::invalid_message);
+        (void)peers.send_request({.scheme_ = "custom", .authority_ = "example.test", .target_ = "?q=value"});
+        const auto query_head = take_request_head(peers.server_);
+        ASSERT_TRUE(query_head);
+        EXPECT_EQ(query_head->request_view().path_, "?q=value");
         (void)peers.send_request({.scheme_ = "custom", .authority_ = "example.test", .target_ = ""});
         const auto empty_path_head = take_request_head(peers.server_);
         ASSERT_TRUE(empty_path_head.has_value());
@@ -697,7 +698,8 @@ TEST(Ruvia, http2_request_path_non_http_and_target_policy_rules) {
         EXPECT_FALSE(feed_req(policy::strict_rfc3986, "GET", "https", bad).has_value()) << bad;
     }
     EXPECT_EQ(feed_req(policy::strict_rfc3986, "OPTIONS", "https", "*"), "*");
-    EXPECT_EQ(feed_req(policy::strict_rfc3986, "GET", "custom", "?q=value"), "?q=value");
+    EXPECT_FALSE(feed_req(policy::strict_rfc3986, "GET", "custom", "relative"));
+    EXPECT_EQ(feed_req(policy::strict_rfc3986, "GET", "custom", "//nested"), "//nested");
     EXPECT_EQ(feed_req(policy::proxy_preserve_utf8, "GET", "https", utf8_path), utf8_path);
     for (const std::string_view bad : {"relative", "/a b", "/a#frag", "/%00", "/\x80", "/\xE2\x82"}) {
         EXPECT_FALSE(feed_req(policy::proxy_preserve_utf8, "GET", "https", bad).has_value()) << bad;
@@ -706,6 +708,52 @@ TEST(Ruvia, http2_request_path_non_http_and_target_policy_rules) {
     EXPECT_TRUE(ruvia::http2_connection::client({.settings_ = {.request_target_policy_ = policy::proxy_preserve_utf8}}).submit_request_head({.authority_ = "example.test", .target_ = utf8_path}).has_value());
     EXPECT_THROW((void)ruvia::http2_connection::server({.settings_ = {.request_target_policy_ = static_cast<policy>(99)}}), std::invalid_argument);
     EXPECT_THROW((void)ruvia::http2_connection::client({.settings_ = {.request_target_policy_ = static_cast<policy>(99)}}), std::invalid_argument);
+}
+
+TEST(Ruvia, http2_settings_validate_overwritten_values_before_acknowledging) {
+    using id = ruvia::http2_setting_id;
+    using error = ruvia::http2_error_code;
+    using status = ruvia::http2_feed_status;
+    struct setting_case final {
+        id name_;
+        std::uint32_t first_;
+        std::uint32_t last_;
+        error error_;
+    };
+    for (const auto& entry : std::array{
+             setting_case{id::enable_push, 1, 0, error::protocol_error},
+             setting_case{id::max_frame_size, 16383, 16384, error::protocol_error},
+             setting_case{id::initial_window_size, 0x80000000U, 65535, error::flow_control_error},
+             setting_case{id::enable_connect_protocol, 1, 0, error::protocol_error},
+             setting_case{id::no_rfc7540_priorities, 2, 1, error::protocol_error},
+         }) {
+        auto client = client_without_preface();
+        const auto wire = settings_frame(setting_payload(entry.name_, entry.first_) + setting_payload(entry.name_, entry.last_));
+        for (std::size_t i = 0; i + 1 < wire.size(); ++i) {
+            ASSERT_EQ(feed_wire(client, std::string_view(wire).substr(i, 1)), status::accepted);
+        }
+        EXPECT_EQ(feed_wire(client, std::string_view(wire).substr(wire.size() - 1)), status::protocol_failure);
+        EXPECT_EQ(client.connection_error(), entry.error_);
+        EXPECT_FALSE(client.peer_settings());
+        const auto frames = take_frames(client);
+        EXPECT_TRUE(has_frame(frames, ruvia::http2_frame_type::goaway, 0));
+        EXPECT_FALSE(has_frame(frames, ruvia::http2_frame_type::settings, 0));
+    }
+
+    // A valid intermediate value can still overflow an existing stream window.
+    for (const auto increment : {1U, 2U}) {
+        auto server = server_with_stream1_get();
+        const auto updates = setting_payload(id::initial_window_size, 0x7ffffffeU) + setting_payload(id::initial_window_size, 100);
+        const auto result = feed_wire(server, window_update_frame(1, increment) + settings_frame(updates));
+        if (increment == 1) {
+            ASSERT_EQ(result, status::accepted);
+            ASSERT_TRUE(server.send_window_state(1));
+            EXPECT_EQ(server.send_window_state(1)->stream_window_, 101);
+        } else {
+            EXPECT_EQ(result, status::protocol_failure);
+            EXPECT_EQ(server.connection_error(), error::flow_control_error);
+        }
+    }
 }
 
 TEST(Ruvia, http2_receive_frame_metadata_settings_priority_fragments_and_rejection) {

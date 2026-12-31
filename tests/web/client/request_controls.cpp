@@ -798,9 +798,11 @@ TEST(Ruvia, http1_client_informational_callbacks_backpressure_failure_and_cancel
 }
 
 TEST(Ruvia, http1_client_closing_informational_head_stops_upload_before_callback_returns) {
-    run_exchange("HTTP/1.1 103 Early Hints\r\nConnection: close\r\n\r\n" + http_ok("unexpected"), [](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
-        EXPECT_EQ(co_await client_error_code(client.executor().get("/hints").send()), ruvia::make_error_code(ruvia::http_client_errc::io_error));
-    });
+    for (const auto interim : {"HTTP/1.1 103 Early Hints\r\nConnection: close\r\n\r\n", "HTTP/1.0 103 Early Hints\r\nTransfer-Encoding: chunked\r\n\r\n"}) {
+        run_exchange(interim + http_ok("unexpected"), [](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
+            EXPECT_EQ(co_await client_error_code(client.executor().get("/hints").send()), ruvia::make_error_code(ruvia::http_client_errc::io_error));
+        });
+    }
 
     const auto observed = run_exchange("HTTP/1.1 100 Continue\r\nConnection: close\r\n\r\n", [](ruvia::http_client& client, const ruvia::worker_ref& worker) -> ruvia::task<void> {
         ruvia::worker_signal write_stopped(worker);

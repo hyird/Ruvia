@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -70,7 +72,8 @@ namespace {
 }  // namespace
 
 void http2_wire_observer::on_begin_frame(const nghttp2_frame_hd& header) noexcept {
-    if (frame_observer_ == nullptr && header_observer_ == nullptr) {
+    const bool inspect_payload = observes_frames(header.type, header.length);
+    if (!inspect_payload && header_observer_ == nullptr) {
         return;
     }
     frame_ = {};
@@ -79,7 +82,7 @@ void http2_wire_observer::on_begin_frame(const nghttp2_frame_hd& header) noexcep
     frame_.stream_id_ = static_cast<std::uint32_t>(header.stream_id);
     frame_.type_ = static_cast<http2_frame_type>(header.type);
     frame_.flags_ = header.flags;
-    if (frame_observer_ != nullptr) {
+    if (inspect_payload) {
         payload_offset_ = 0;
         scalar_size_ = 0;
         headers_padding_ = header.type == NGHTTP2_HEADERS && (header.flags & NGHTTP2_FLAG_PADDED) != 0;
@@ -93,15 +96,22 @@ void http2_wire_observer::on_begin_frame(const nghttp2_frame_hd& header) noexcep
     }
 }
 
-void http2_wire_observer::on_frame_payload_chunk(std::string_view chunk, bool complete) noexcept {
+std::span<const http2_setting_entry> http2_wire_observer::on_frame_payload_chunk(std::string_view chunk, bool complete) noexcept {
     if (!observe_inbound_payload_) {
-        return;
+        return {};
     }
     observe_frame_payload(chunk);
-    if (complete) {
-        frame_observer_(context_, frame_);
-        observe_inbound_payload_ = false;
+    if (!complete) {
+        return {};
     }
+    observe_inbound_payload_ = false;
+    if (frame_observer_) {
+        frame_observer_(context_, frame_);
+    }
+    if (frame_.settings_count_ > 1 && frame_.settings_complete_ && frame_.stream_id_ == 0 && (frame_.flags_ & NGHTTP2_FLAG_ACK) == 0) {
+        return frame_.settings();
+    }
+    return {};
 }
 
 void http2_wire_observer::observe_frame_payload(std::string_view input) noexcept {
@@ -268,6 +278,73 @@ int http2_engine::on_frame_recv(const nghttp2_frame& frame) {
             break;
     }
     return 0;
+}
+
+// RFC 9113 §§6.5.2-3: nghttp2 validates the last occurrence of each
+// setting. Check only the values it replaces before applying the frame.
+std::optional<http2_error_code> http2_engine::overwritten_setting_error(std::span<const http2_setting_entry> settings) noexcept {
+    using id = http2_setting_id;
+    std::array<const http2_setting_entry*, static_cast<std::size_t>(id::no_rfc7540_priorities) + 1> previous{};
+    std::uint32_t peak_window = 0;
+    for (const auto& entry : settings) {
+        const auto index = static_cast<std::size_t>(entry.id_);
+        if (index >= previous.size()) {
+            continue;
+        }
+        const auto* old = std::exchange(previous[index], &entry);
+        if (!old) {
+            continue;
+        }
+        const auto value = old->value_;
+        switch (entry.id_) {
+            case id::initial_window_size:
+                if (value > NGHTTP2_MAX_WINDOW_SIZE) {
+                    return http2_error_code::flow_control_error;
+                }
+                peak_window = (std::max)(peak_window, value);
+                break;
+            case id::max_frame_size:
+                if (value < http2_default_max_frame_size || value > http2_max_frame_size) {
+                    return http2_error_code::protocol_error;
+                }
+                break;
+            case id::enable_push:
+                if (value > 1 || (role_ == http_connection_role::client && value != 0)) {
+                    return http2_error_code::protocol_error;
+                }
+                break;
+            case id::enable_connect_protocol:
+                if (role_ == http_connection_role::client && value == 1 && entry.value_ == 0) {
+                    return http2_error_code::protocol_error;
+                }
+                [[fallthrough]];
+            case id::no_rfc7540_priorities:
+                if (value > 1) {
+                    return http2_error_code::protocol_error;
+                }
+                break;
+            default:
+                break;
+        }
+    }
+    // Only a transient peak above both endpoints of the change can hide
+    // an overflow of an active stream's window (RFC 9113 §6.9.2).
+    if (peak_window != 0 && peak_window > previous[static_cast<std::size_t>(id::initial_window_size)]->value_) {
+        const auto initial = peer_setting(NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE);
+        if (peak_window > initial) {
+            const auto limit = NGHTTP2_MAX_WINDOW_SIZE - static_cast<std::int32_t>(peak_window - initial);
+            bool overflow = false;
+            streams_.for_each([&](const http2_stream_state& stream) {
+                if (!stream.closed() && nghttp2_session_get_stream_remote_window_size(session_.get(), static_cast<std::int32_t>(stream.id())) > limit) {
+                    overflow = true;
+                }
+            });
+            if (overflow) {
+                return http2_error_code::flow_control_error;
+            }
+        }
+    }
+    return std::nullopt;
 }
 
 void http2_engine::on_settings_frame(const nghttp2_frame& frame) {

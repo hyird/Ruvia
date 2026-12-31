@@ -106,35 +106,8 @@ struct http_etag_list_match_result final {
     bool matched_;
 };
 
-[[nodiscard]] inline http_etag_list_match_result http_parse_etag_list_matches(std::string_view values, std::string_view expected, bool strong) noexcept {
-    bool matched = false;
-    std::size_t offset = 0;
-
-    while (offset < values.size()) {
-        while (offset < values.size() && (is_http_ows_char(values[offset]) || values[offset] == ',')) {
-            ++offset;
-        }
-        if (offset == values.size()) {
-            break;
-        }
-
-        const auto length = http_scan_etag_prefix(values.substr(offset));
-        if (length == 0) {
-            return {false, false};
-        }
-        const auto entity_tag = values.substr(offset, length);
-        offset += length;
-        matched = matched || (strong ? http_strong_etag_equals(entity_tag, expected) : http_weak_etag_equals(entity_tag, expected));
-
-        while (offset < values.size() && is_http_ows_char(values[offset])) {
-            ++offset;
-        }
-        if (offset < values.size() && values[offset] != ',') {
-            return {false, false};
-        }
-    }
-    return {true, matched};
-}
+// Senders check the list grammar; recipients also compare its tags.
+[[nodiscard]] http_etag_list_match_result http_parse_etag_list(std::string_view values, http_field_list_role role, std::string_view expected = {}, bool strong = false) noexcept;
 
 // RFC 6454 section 7.1 permits either `null` or a space-delimited list of
 // serialized origins. Fetch-generated CORS requests currently send one item,
@@ -203,21 +176,21 @@ public:
     // singleton_request_header_bit() kind) has been validated.
     [[nodiscard]] bool seen(http_field_kind kind) const noexcept;
 
+    // RFC 9110 §13.1.5: check the pair only after seeing all field lines.
+    [[nodiscard]] bool complete() const noexcept {
+        return application_role_ == http_field_list_role::recipient || !seen(http_field_kind::if_range) || seen(http_field_kind::range);
+    }
+
 private:
     [[nodiscard]] bool valid_value(http_field_kind kind, std::string_view value) const noexcept;
     [[nodiscard]] request_field_status validate_known(http_field_kind kind, std::string_view value) noexcept;
 
-    enum class list_state : std::uint8_t { absent,
-        empty,
-        nonempty };
-
     std::uint32_t seen_{0};
+    std::uint32_t exclusive_lists_{0};
     request_field_framing framing_;
     http_field_list_role role_;
     http_field_list_role application_role_;
     bool generating_trace_;
-    list_state te_{list_state::absent};
-    list_state trailer_{list_state::absent};
 };
 
 }  // namespace ruvia::detail

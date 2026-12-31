@@ -142,8 +142,8 @@ http_capsule_decoder::step_outcome http_capsule_decoder::consume_header(byte_vie
         // RFC 9297 section 3.2: drop and skip over it, at any length.
         mode_ = payload_mode::skip;
     } else if (retention == http_capsule_retention::udp_payloads && remaining_ != 0) {
-        // RFC 9298 section 4: an unknown Context ID drops the
-        // datagram, so the limit waits for the Context ID.
+        // RFC 9298 section 5: an unknown Context ID drops the
+        // datagram, so the limits wait for the Context ID.
         mode_ = payload_mode::context_id;
         context_id_size_ = 0;
     } else if (remaining_ > config_.max_capsule_bytes_) {
@@ -167,9 +167,16 @@ http_capsule_decoder::step_outcome http_capsule_decoder::consume_context_id(byte
         return step_outcome::continue_;
     }
     payload_ = remaining_ != 0;
-    if (retention == http_capsule_retention::udp_payloads && context_id && context_id->value_ != 0) {
-        mode_ = payload_mode::skip;
-        return step_outcome::continue_;
+    if (retention == http_capsule_retention::udp_payloads && context_id) {
+        if (context_id->value_ != 0) {
+            mode_ = payload_mode::skip;
+            return step_outcome::continue_;
+        }
+        // RFC 9298 §5: the UDP limit excludes the variable-width Context ID.
+        // Fail before the reader buffers any part of an unusable datagram.
+        if (remaining_ > max_udp_payload_size) {
+            return step_outcome::limit_exceeded;
+        }
     }
     // The completion call keeps this DATAGRAM; include the prefix
     // buffered while the retention decision was pending.

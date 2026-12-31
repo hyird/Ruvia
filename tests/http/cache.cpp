@@ -220,6 +220,38 @@ TEST(Ruvia, parse_cache_control_directives_quotes_whitespace_and_duplicates) {
     EXPECT_TRUE(ruvia::has_http_cache_no_transform(nt_hdrs));
 }
 
+TEST(RuviaHttpPublicApi, cache_control_combines_quoted_values_before_parsing_and_rewriting) {
+    const std::array lines{http_header_view{"Cache-Control", R"(public, ext="a)"}, http_header_view{"X-Other", "ignored"}, http_header_view{"cache-control", R"(no-transform, max-age=900, no-store, b\")"}, http_header_view{"CACHE-CONTROL", R"(c", max-age=30, must-revalidate)"}};
+    const auto cc = ruvia::parse_cache_control(lines);
+    EXPECT_TRUE(cc.is_public() && cc.must_revalidate());
+    EXPECT_FALSE(cc.no_store() || cc.no_transform() || ruvia::has_http_cache_no_transform(lines));
+    EXPECT_EQ(cc.max_age(), 30U);
+    EXPECT_EQ(ruvia::rewrite_http_cache_control_max_age(lines, 45), R"(public, ext="a, no-transform, max-age=900, no-store, b\", c", must-revalidate, max-age=45)");
+
+    const std::array restricted{http_header_view{"Cache-Control", "private=\"Set-Cookie\\"}, http_header_view{"Cache-Control", R"(X-\Secret", no-cache="ETag)"}, http_header_view{"Cache-Control", R"(X-Refresh", no-transform, no-store)"}};
+    const auto policy = ruvia::parse_cache_control(restricted);
+    EXPECT_TRUE(policy.has_private_field("set-cookie") && policy.has_private_field("x-secret"));
+    EXPECT_TRUE(policy.has_no_cache_field("ETag") && policy.has_no_cache_field("X-Refresh"));
+    EXPECT_TRUE(policy.no_store() && policy.no_transform() && ruvia::has_http_cache_no_transform(restricted));
+
+    ruvia::cache_control_field_parser parser;
+    parser.update(R"(no-cache="ETag)");
+    EXPECT_TRUE(parser.control().is_unqualified_no_cache());
+    parser.update(R"(bad name", immutable="a)");
+    parser.update(R"(b", max-age=5)");
+    EXPECT_TRUE(parser.control().is_unqualified_no_cache() && parser.control().immutable());
+    EXPECT_EQ(parser.control().max_age(), 5U);
+}
+
+TEST(RuviaHttpPublicApi, cache_control_reports_must_understand_without_overriding_no_store) {
+    const auto cc = ruvia::parse_cache_control("MuSt-UnDeRsTaNd, no-store");
+    EXPECT_TRUE(cc.must_understand() && cc.no_store());
+    EXPECT_FALSE(ruvia::parse_cache_control("must-understand=1").must_understand());
+    const auto targeted = ruvia::parse_targeted_cache_control("must-understand=?1, no-store");
+    ASSERT_TRUE(targeted);
+    EXPECT_TRUE(targeted->must_understand() && targeted->no_store());
+}
+
 TEST(RuviaHttpPublicApi, cache_control_qualified_private_and_no_cache_stripping) {
     const auto fp = ruvia::parse_cache_control("public, max-age=120, private=\"Set-Cookie, X-User-Secret\", no-cache=\"X-Auth-State\"");
     EXPECT_TRUE(fp.is_private() && !fp.is_unqualified_private() && fp.is_field_qualified_private());
@@ -312,13 +344,15 @@ TEST(RuviaHttpPublicApi, targeted_cache_control_rfc9213_selection_and_limits) {
     const auto tab_res = ruvia::resolve_targeted_cache_control(tab_hdrs, cdn_target);
     EXPECT_TRUE(!tab_res.targeted_ && tab_res.control_.no_store() && tab_res.control_.is_private());
 
-    // Distinguishes empty standard Cache-Control from absence, and empty target list fallback.
-    const std::array std_hdrs{http_header_view{"CDN-Cache-Control", "max-age=600"}, http_header_view{"cache-control", ""}, http_header_view{"CACHE-CONTROL", "max-age=20, immutable"}};
-    const std::array<ruvia::borrowed_text, 3> std_targets{"CaChE-CoNtRoL", "Cache-Control", "CDN-Cache-Control"};
-    const auto absent = ruvia::resolve_targeted_cache_control(std::span(std_hdrs).first(1), std_targets);
-    EXPECT_TRUE(absent.targeted_ && absent.control_.max_age() == 600U);
-    const auto empty_std = ruvia::resolve_targeted_cache_control(std::span(std_hdrs).first(2), std_targets);
-    EXPECT_TRUE(!empty_std.targeted_ && empty_std.selected_header_ == "CaChE-CoNtRoL" && !empty_std.control_.max_age());
+    // Standard fields are fallback only, even when listed before a targeted field.
+    const std::array std_hdrs{http_header_view{"CDN-Cache-Control", "max-age=600"}, http_header_view{"cache-control", ""}, http_header_view{"CACHE-CONTROL", "max-age=20, immutable"}, http_header_view{"Expires", "invalid"}};
+    const std::array<ruvia::borrowed_text, 3> std_targets{"CaChE-CoNtRoL", "expires", "CDN-Cache-Control"};
+    for (std::size_t count = 1; count <= std_hdrs.size(); ++count) {
+        const auto selected = ruvia::resolve_targeted_cache_control(std::span(std_hdrs).first(count), std_targets);
+        EXPECT_TRUE(selected.targeted_ && selected.selected_header_ == "CDN-Cache-Control" && selected.control_.max_age() == 600U);
+    }
+    const auto empty_std = ruvia::resolve_targeted_cache_control(std::span(std_hdrs).subspan(1, 1), std_targets);
+    EXPECT_TRUE(!empty_std.targeted_ && empty_std.selected_header_ == "Cache-Control" && !empty_std.control_.max_age());
     const auto fb = ruvia::resolve_targeted_cache_control(std_hdrs, {});
     EXPECT_TRUE(!fb.targeted_ && fb.selected_header_ == "Cache-Control" && fb.control_.max_age() == 20U && fb.control_.immutable());
 

@@ -249,10 +249,20 @@ TEST(Ruvia, ws_server_handshake_request_validation_matrix) {
         EXPECT_FALSE(validate_request(raw).has_value()) << raw;
     }
 
-    for (const char version : {'4', '5', '6', '7', '8'}) {
+    const auto validate_version = [](std::string_view version) {
         std::string req(base_handshake);
-        req.replace(req.find("Sec-WebSocket-Version: ") + 23, 2, 1, version);
-        const auto res = validate_request(req);
+        req.replace(req.find("13\r\n"), 2, version);
+        return validate_request(req);
+    };
+    for (const auto version : {"", "00", "013", "+13", "-1", "13, 8", "13a", "256", "999"}) {
+        const auto res = validate_version(version);
+        ASSERT_EQ(res, tl::unexpected(websocket_handshake_error::invalid_request)) << version;
+        http_response response;
+        apply_websocket_handshake_error_headers(res.error(), response);
+        EXPECT_FALSE(response.header("Sec-WebSocket-Version").has_value());
+    }
+    for (const auto version : {"0", "4", "5", "6", "7", "8", "25", "255"}) {
+        const auto res = validate_version(version);
         ASSERT_TRUE(!res.has_value() && res.error() == websocket_handshake_error::unsupported_version) << version;
         const auto err = make_http_protocol_error(res.error());
         http_response response;

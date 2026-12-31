@@ -61,6 +61,19 @@ public:
         return phase_ != phase::frame_type || integer_.partial();
     }
 
+    // nghttp3 rejects unsupported push as soon as it sees a complete
+    // length. Keep its last byte until we can check the ID's wire width.
+    std::optional<std::byte> deferred_push_length_;
+
+    [[nodiscard]] int push_id_error(std::byte first, std::size_t slice_size) const noexcept {
+        const auto width = 1U << (std::to_integer<unsigned>(first) >> 6);
+        const auto length = remaining_ + slice_size;
+        if (width > length || (type_ == static_cast<std::uint64_t>(http3_frame_type::cancel_push) && width != length)) {
+            return NGHTTP3_ERR_H3_FRAME_ERROR;
+        }
+        return NGHTTP3_ERR_H3_ID_ERROR;
+    }
+
     template <typename observe_frame_type, typename observe_payload_type>
     void scan(std::span<const std::byte> bytes, observe_frame_type&& observe_frame, observe_payload_type&& observe_payload) {
         while (!bytes.empty()) {
@@ -132,8 +145,13 @@ public:
     http3_raw_header_inspector(http3_raw_header_inspector&&) = delete;
     http3_raw_header_inspector& operator=(http3_raw_header_inspector&&) = delete;
 
+    struct push_input final {
+        std::optional<std::byte> resume_;
+        bool defer_{false};
+    };
+
     // Returns 0 or a negative nghttp3 error code from frame or QPACK inspection.
-    [[nodiscard]] int inspect_stream(std::int64_t stream_id, std::span<const std::byte> bytes, bool track_bidi_stream, bool read_aborted);
+    [[nodiscard]] int inspect_stream(std::int64_t stream_id, std::span<const std::byte> bytes, bool track_bidi_stream, bool read_aborted, push_input& push);
     [[nodiscard]] bool incomplete_stream_type(std::int64_t stream_id) const noexcept;
     [[nodiscard]] int inspect_fin(std::int64_t stream_id) const noexcept;
     [[nodiscard]] bool receiving_headers(std::int64_t stream_id) const noexcept;
@@ -195,7 +213,7 @@ private:
         }
     }
     void observe_frame(std::int64_t stream_id, std::uint64_t type, std::uint64_t length) noexcept;
-    void inspect_unidirectional(std::int64_t stream_id, std::span<const std::byte> bytes);
+    void inspect_unidirectional(std::int64_t stream_id, std::span<const std::byte> bytes, push_input& push);
     void feed_qpack_encoder(std::span<const std::byte> payload);
     void observe_field(bidi_stream_state& stream, http_field_observation_phase phase, std::string_view name = {}, std::string_view value = {}) const noexcept;
     void check_raw_qpack_field(bidi_stream_state& stream, std::string_view name, rcbuf_owner value_buffer) noexcept;

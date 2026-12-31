@@ -641,6 +641,10 @@ bool analyze_http1_client_request_field(http_header_view header, const http_fiel
 }
 
 bool finish_http1_client_request_fields(const http1_client_request_field_facts& facts, http1_client_request_prepare_error& error) noexcept {
+    if (!facts.fields_.complete()) {
+        error = http1_client_request_prepare_error::invalid_header;
+        return false;
+    }
     if (facts.upgrade_protocols_.has_field() && !facts.connection_options_.upgrade()) {
         error = http1_client_request_prepare_error::upgrade_connection_option_required;
         return false;

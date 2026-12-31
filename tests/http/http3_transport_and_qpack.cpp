@@ -245,6 +245,37 @@ TEST(Ruvia, http3_push_errors_distinguish_invalid_ids_from_forbidden_streams_and
     }
 }
 
+TEST(Ruvia, http3_push_id_width_must_fit_the_declared_payload) {
+    using error = ruvia::http3_error_code;
+    for (const bool split : {false, true}) {
+        const auto check = [split](std::uint64_t type, std::string_view payload, error expected) {
+            http3_peers peers;
+            http3_event_log log;
+            const bool promise = type == 0x05;
+            ASSERT_TRUE(peers.send_request(0, get_request_head, false, log));
+            auto& receiver = promise ? peers.client_ : peers.server_;
+            const auto stream = promise ? 0U : 2U;
+            std::string wire;
+            append_http3_wire_frame(wire, type, payload);
+            std::string_view remaining(wire);
+            if (split) {
+                const auto header = remaining.substr(0, wire.size() - payload.size());
+                const auto first = receive_http3_wire(receiver, stream, header, false, peers.timestamp_, log);
+                ASSERT_EQ(first.status_, ruvia::http3_transport_status::accepted);
+                EXPECT_EQ(first.credit_bytes_, header.size());
+                remaining.remove_prefix(header.size());
+            }
+            EXPECT_EQ(receive_http3_wire(receiver, stream, remaining, false, peers.timestamp_, log).error_code_, expected);
+            EXPECT_EQ(receiver.connection_error(), expected);
+        };
+        check(0x03, "\x40", error::frame_error);
+        check(0x03, "\x01\x01", error::frame_error);
+        check(0x03, "\x40\x01", error::id_error);
+        check(0x05, "\x80\x01", error::frame_error);
+        check(0xf0701, "\x40", error::frame_error);
+    }
+}
+
 TEST(Ruvia, http3_push_priority_update_requires_the_client_control_stream) {
     std::string wire;
     append_http3_wire_frame(wire, 0xf0701, std::string_view("\0u=1", 4));

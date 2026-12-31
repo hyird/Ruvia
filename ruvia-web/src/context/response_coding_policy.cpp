@@ -58,6 +58,7 @@ namespace {
     if (!content_type.has_value() || !is_http_media_type_compressible(*content_type) || response.header("Content-Range").has_value()) {
         return true;
     }
+    bool has_cache_control = false;
     for (const auto& header : response.headers()) {
         const auto name = header.name();
         switch (name.size()) {
@@ -67,9 +68,7 @@ namespace {
                 }
                 break;
             case 13U:
-                if (http_ascii_equals_ignore_case(name, "Cache-Control") && has_http_cache_no_transform(header.value())) {
-                    return true;
-                }
+                has_cache_control = has_cache_control || http_ascii_equals_ignore_case(name, "Cache-Control");
                 break;
             case 14U:
                 if ((name[8] | 0x20) == 'd' && http_ascii_equals_ignore_case(name, "Content-Digest")) {
@@ -80,7 +79,7 @@ namespace {
                 break;
         }
     }
-    return false;
+    return has_cache_control && has_http_cache_no_transform(response.headers());
 }
 
 }  // namespace

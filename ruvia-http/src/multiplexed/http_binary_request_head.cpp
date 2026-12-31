@@ -161,7 +161,7 @@ http_submit_status binary_request_plan::prepare(std::uint64_t limit, http_reques
         return invalid;
     }
     if (!is_valid_uri_scheme(scheme) || (authority_ && !is_valid_binary_request_authority(scheme, *authority_)) ||
-        !http_binary_request_path_matches_method_and_scheme(method_, scheme, path) || (!path.empty() && path != "*" && !is_valid_http_origin_form_target(path, target_policy))) {
+        !http_binary_request_path_matches_method_and_scheme(method_, scheme, path) || (!path.empty() && path != "*" && !is_valid_binary_request_path_components(path, target_policy))) {
         return invalid;
     }
     if (!budget.add(":method", method) || !budget.add(":scheme", scheme) || (authority_ && !budget.add(":authority", *authority_)) || !budget.add(":path", path)) {
@@ -228,6 +228,9 @@ bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http
         if (!accept(field.name(), field.value())) {
             return false;
         }
+    }
+    if (!fields.complete()) {
+        return false;
     }
     // Direct HTTP/2 requests use :authority; HTTP/3 also allows Host alone.
     const bool has_host = fields.seen(http_field_kind::host);
@@ -438,8 +441,7 @@ bool binary_request_head_decoder::finalize(completion_options options) {
             return false;
         }
         if (extended) {
-            if (!options.enable_connect_protocol_ || !connect_method || !event_.has_authority_ ||
-                (!path_value.empty() && !path_value.starts_with('/')) || !is_valid_extended_connect_scheme(event_.protocol_, scheme_value)) {
+            if (!options.enable_connect_protocol_ || !connect_method || !event_.has_authority_ || !is_valid_extended_connect_scheme(event_.protocol_, scheme_value)) {
                 return false;
             }
         } else if (!binary_request_has_required_authority(event_.protocol_version_, scheme_value, path_value, event_.has_authority_ || !event_.host_value().empty())) {

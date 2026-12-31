@@ -69,6 +69,12 @@ struct http1_client_parsed_response_head final {
     [[nodiscard]] std::optional<http1_client_response_parse_error> parse_fields(std::string_view section, const http1_client_exchange_state& exchange_state);
     void copy_fields(std::string_view section, http_header_block& headers) const;
 
+    // RFC 9112 §§6.1, 9.6: both rules take effect after this message,
+    // even when it is informational and ends at the header section.
+    [[nodiscard]] bool requires_close() const noexcept {
+        return connection_options_.close() || (protocol_version_ == http_protocol_version::http10 && saw_transfer_encoding_);
+    }
+
     http_received_status received_status_;
     // The status the response is processed as (received_status_.status()).
     http_status_code status_code_;
@@ -94,7 +100,7 @@ using http1_client_response_planning_result_type = tl::expected<http1_client_res
 [[nodiscard]] http1_client_status_line_parse_result_type parse_http1_client_status_line(std::string_view status_line) noexcept;
 
 // Decide the response plan a parsed head implies for this request.
-[[nodiscard]] http1_client_response_planning_result_type plan_http1_client_response(const http1_client_exchange_state& exchange_state, const http1_client_parsed_response_head& response, http1_client_request_content_phase request_content_phase, bool interim_faulty_framing = false);
+[[nodiscard]] http1_client_response_planning_result_type plan_http1_client_response(const http1_client_exchange_state& exchange_state, const http1_client_parsed_response_head& response, http1_client_request_content_phase request_content_phase);
 
 }  // namespace
 }  // namespace ruvia::detail
@@ -177,7 +183,6 @@ void http1_client_response_parser::reset(http1_client_exchange_state exchange_st
     std::construct_at(&exchange_state_, std::move(exchange_state));
     state_ = codec_state::active;
     request_content_phase_ = initial_request_content_phase(exchange_state_);
-    interim_faulty_framing_ = false;
     header_scan_offset_ = 0;
     status_line_.reset();
     status_line_end_ = 0;
@@ -240,7 +245,7 @@ http1_client_response_parse_result http1_client_response_parser::parse(std::stri
         return fail(*error);
     }
 
-    auto planning = detail::plan_http1_client_response(exchange_state_, parsed_value, request_content_phase_, interim_faulty_framing_);
+    auto planning = detail::plan_http1_client_response(exchange_state_, parsed_value, request_content_phase_);
     if (!planning) {
         return fail(planning.error());
     }
@@ -254,13 +259,8 @@ http1_client_response_parse_result http1_client_response_parser::parse(std::stri
 
     if (!plan.informational() || plan.close_policy() == http1_close_policy::close_after_response) {
         state_ = codec_state::finished;
-    } else {
-        if (parsed_value.protocol_version_ == http_protocol_version::http10 && parsed_value.saw_transfer_encoding_) {
-            interim_faulty_framing_ = true;
-        }
-        if (parsed_value.status_code_ == http_status::continue_) {
-            request_content_phase_ = receive_continue(request_content_phase_);
-        }
+    } else if (parsed_value.status_code_ == http_status::continue_) {
+        request_content_phase_ = receive_continue(request_content_phase_);
     }
     return detail::http1_client_response_parse_result_access::parsed(std::move(head), std::move(plan), header_bytes);
 }
@@ -322,7 +322,10 @@ http1_client_status_line_parse_result_type parse_http1_client_status_line(std::s
     }
 
     const auto version = parse_http1_version(status_line.substr(0, separator));
-    if (version == http1_version_parse_result::invalid || version == http1_version_parse_result::unsupported) {
+    if (version == http1_version_parse_result::invalid) {
+        return tl::unexpected(http1_client_response_parse_error::invalid_status_line);
+    }
+    if (version == http1_version_parse_result::unsupported) {
         return tl::unexpected(http1_client_response_parse_error::unsupported_http_version);
     }
 
@@ -456,13 +459,6 @@ std::optional<http1_client_response_parse_error> http1_client_parsed_response_he
         }
     }
 
-    if (transfer_encoding_.unsupported()) {
-        return http1_client_response_parse_error::unsupported_transfer_encoding;
-    }
-    // RFC 9112 section 6.1: an HTTP/1.0 message carrying Transfer-Encoding is
-    // treated as if its framing were faulty and the connection closes after it.
-    // The transfer codings stay unparsed; the plan ignores Transfer-Encoding and
-    // falls back to Content-Length or close delimiting.
     return std::nullopt;
 }
 
@@ -477,9 +473,9 @@ namespace ruvia::detail {
 
 namespace {
 
-[[nodiscard]] bool request_allows_protocol_switch(const http1_client_exchange_state& exchange_state, const http1_client_parsed_response_head& response, http1_client_request_content_phase request_content_phase, bool interim_faulty_framing) noexcept {
+[[nodiscard]] bool request_allows_protocol_switch(const http1_client_exchange_state& exchange_state, const http1_client_parsed_response_head& response, http1_client_request_content_phase request_content_phase) noexcept {
     const bool request_content_allows_switch = request_content_phase == http1_client_request_content_phase::content_complete || request_content_phase == http1_client_request_content_phase::content_complete_awaiting_continue || request_content_phase == http1_client_request_content_phase::continue_received_content_complete;
-    if (interim_faulty_framing || http1_client_exchange_state_access::close_policy(exchange_state) == http1_close_policy::close_after_response || !request_content_allows_switch) {
+    if (http1_client_exchange_state_access::close_policy(exchange_state) == http1_close_policy::close_after_response || !request_content_allows_switch) {
         return false;
     }
     if (detail::http1_client_exchange_state_access::offered_upgrade_protocols(exchange_state).empty() || response.connection_options_.close() || !response.connection_options_.upgrade() || !response.upgrade_protocols_.has_protocol()) {
@@ -506,10 +502,7 @@ namespace {
 }
 
 [[nodiscard]] http1_close_policy response_persistence(const http1_client_parsed_response_head& response) noexcept {
-    // RFC 9112 section 6.1: an HTTP/1.0 message carrying Transfer-Encoding
-    // has faulty framing and the connection closes after it, even when the
-    // response ends at its header section and the field is otherwise ignored.
-    if (response.connection_options_.close() || (response.protocol_version_ == http_protocol_version::http10 && response.saw_transfer_encoding_)) {
+    if (response.requires_close()) {
         return http1_close_policy::close_after_response;
     }
     if (response.protocol_version_ == http_protocol_version::http11 || response.connection_options_.keep_alive()) {
@@ -518,14 +511,14 @@ namespace {
     return http1_close_policy::close_after_response;
 }
 
-[[nodiscard]] http1_close_policy final_response_persistence(const http1_client_exchange_state& exchange_state, const http1_client_parsed_response_head& response, http1_client_request_content_phase request_content_phase, bool interim_faulty_framing) noexcept {
+[[nodiscard]] http1_close_policy final_response_persistence(const http1_client_exchange_state& exchange_state, const http1_client_parsed_response_head& response, http1_client_request_content_phase request_content_phase) noexcept {
     // A final response while Expect still gates the content cancels content
     // whose framing the request head already committed. The server may keep
     // reading it (RFC 9110 section 10.1.1), so the next request on this
     // connection would be consumed as that content.
     // A rejected CONNECT is not a reusable HTTP exchange: RFC 9931 section 8
     // requires the proxy to close it before interpreting any following request.
-    if (interim_faulty_framing || http1_client_exchange_state_access::method(exchange_state) == http_known_method::connect || http1_client_exchange_state_access::close_policy(exchange_state) == http1_close_policy::close_after_response || request_content_phase == http1_client_request_content_phase::awaiting_continue) {
+    if (http1_client_exchange_state_access::method(exchange_state) == http_known_method::connect || http1_client_exchange_state_access::close_policy(exchange_state) == http1_close_policy::close_after_response || request_content_phase == http1_client_request_content_phase::awaiting_continue) {
         return http1_close_policy::close_after_response;
     }
     return response_persistence(response);
@@ -555,11 +548,11 @@ struct http1_client_response_plan_access final {
 
 namespace {
 
-http1_client_response_planning_result_type plan_http1_client_response(const http1_client_exchange_state& exchange_state, const http1_client_parsed_response_head& response, http1_client_request_content_phase request_content_phase, bool interim_faulty_framing) {
+http1_client_response_planning_result_type plan_http1_client_response(const http1_client_exchange_state& exchange_state, const http1_client_parsed_response_head& response, http1_client_request_content_phase request_content_phase) {
     const auto content_semantics = response.content_semantics_;
 
     if (content_semantics == http_response_content_semantics::protocol_switch) {
-        if (response.protocol_version_ != http_protocol_version::http11 || !request_allows_protocol_switch(exchange_state, response, request_content_phase, interim_faulty_framing)) {
+        if (response.protocol_version_ != http_protocol_version::http11 || !request_allows_protocol_switch(exchange_state, response, request_content_phase)) {
             return tl::unexpected(http1_client_response_parse_error::invalid_protocol_switch);
         }
         return http1_client_response_plan_access::protocol_upgrade();
@@ -567,7 +560,7 @@ http1_client_response_planning_result_type plan_http1_client_response(const http
     if (content_semantics == http_response_content_semantics::informational) {
         // RFC 9112 §9.6: a close sent in the request takes effect after the
         // final response, but a received close takes effect after this message.
-        const bool close = response.connection_options_.close();
+        const bool close = response.requires_close();
         return http1_client_response_plan_access::informational(close ? http1_close_policy::close_after_response : http1_close_policy::allow_reuse, resolve_request_content_signal(request_content_phase, response.status_code_, close));
     }
     if (content_semantics == http_response_content_semantics::connect_tunnel) {
@@ -580,25 +573,23 @@ http1_client_response_planning_result_type plan_http1_client_response(const http
     const bool discards_content = response.status_code_ == http_status::reset_content && content_semantics == http_response_content_semantics::with_content;
     const auto content_length = response.content_length_.value();
 
-    const auto persistence = final_response_persistence(exchange_state, response, request_content_phase, interim_faulty_framing);
+    const auto persistence = final_response_persistence(exchange_state, response, request_content_phase);
     const auto persistent_content_signal = resolve_request_content_signal(request_content_phase, response.status_code_, persistence == http1_close_policy::close_after_response);
     if (content_semantics == http_response_content_semantics::without_content) {
         return http1_client_response_plan_access::framed(http1_message_framing::no_content(), persistence, persistent_content_signal, false);
     }
 
-    const auto& transfer_encoding = response.transfer_encoding_.value();
-    // RFC 9112 §§6.1 and 6.3: Transfer-Encoding alongside Content-Length is
-    // ambiguous and must fail closed regardless of HTTP/1.0 or HTTP/1.1.
+    // RFC 9112 §6.3: resolve conflicting framing before considering
+    // whether the transfer codings can be decoded, as for requests.
     if (response.saw_transfer_encoding_ && content_length.has_value()) {
         return tl::unexpected(http1_client_response_parse_error::content_length_and_transfer_encoding);
     }
     // RFC 9112 section 6.1: HTTP/1.0 Transfer-Encoding without Content-Length
     // is faulty framing, so the codings are ignored and the response falls back
     // to close delimiting while closing the connection after it.
-    const bool http10_faulty_framing = response.protocol_version_ == http_protocol_version::http10 && response.saw_transfer_encoding_;
-    if (response.saw_transfer_encoding_ && !http10_faulty_framing) {
-        if (!transfer_encoding.has_value()) {
-            return tl::unexpected(http1_client_response_parse_error::invalid_transfer_encoding);
+    if (const auto& transfer_encoding = response.transfer_encoding_.value()) {
+        if (response.transfer_encoding_.unsupported()) {
+            return tl::unexpected(http1_client_response_parse_error::unsupported_transfer_encoding);
         }
         if (const auto* final_chunked = transfer_encoding->final_chunked()) {
             return http1_client_response_plan_access::framed(http1_message_framing::chunked(final_chunked->transfer_codings()), persistence, persistent_content_signal, discards_content);

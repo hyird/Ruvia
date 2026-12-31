@@ -124,13 +124,14 @@ struct binary_trailer_decoder final {
     }
 };
 
-// Cross-field constraints only. Decoded :path syntax is already checked;
-// senders also check the origin-form grammar.
+// RFC 9113 §8.3.1 and RFC 9114 §4.3.1 (EID 7014): a nonempty
+// path component uses absolute-path, including for non-HTTP schemes.
+// An empty component can still be followed by a query.
 [[nodiscard]] inline bool http_binary_request_path_matches_method_and_scheme(http_known_method method, std::string_view scheme, std::string_view path) noexcept {
     if (path == "*") {
         return method == http_known_method::options;
     }
-    return path.starts_with('/') || !is_http_request_scheme(scheme);
+    return path.starts_with('/') || ((path.empty() || path.starts_with('?')) && !is_http_request_scheme(scheme));
 }
 
 // Keep preflight allocation-free even for rejected sections. Cookie crumbs

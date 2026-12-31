@@ -533,6 +533,31 @@ TEST(Ruvia, partial_response_validates_the_selected_range_before_commit_or_emiss
     }
 }
 
+TEST(Ruvia, unsatisfied_response_checks_only_a_supplied_content_range) {
+    const auto connection = ruvia::http1_request_connection_plan::http11_close();
+    http_response response;
+    response.status(http_status::range_not_satisfiable);
+    response.body("error");
+    const auto plan = ruvia::plan_http1_buffered_response_head(ruvia::plan_buffered_http_response_write(http_known_method::get, response), connection);
+    ruvia::http_response_head_buffer output;
+    ASSERT_TRUE(ruvia::append_http1_response_head(response, output, plan));
+    EXPECT_EQ(output.view().find("Content-Range:"), std::string_view::npos);
+    const std::string previous(output.view());
+    for (const auto value : {"", "bytes 0-1/10", "bytes */*", "bytes */", "bytes  */10", "bytes */1x", "bytes */-1", "bad unit */1"}) {
+        SCOPED_TRACE(value);
+        response.header("Content-Range", value);
+        EXPECT_EQ(ruvia::commit_http1_final_response(response, connection), tl::unexpected(http_response_head_error::invalid_message));
+        EXPECT_FALSE(response.header("Connection"));
+        EXPECT_EQ(ruvia::append_http1_response_head(response, output, plan), tl::unexpected(http_response_head_error::invalid_message));
+        EXPECT_EQ(output.view(), previous);
+    }
+    for (const auto value : {"bytes */0", "ByTeS */18446744073709551616", "exampleunit */25"}) {
+        response.header("Content-Range", value);
+        ASSERT_TRUE(ruvia::commit_http1_final_response(response, connection));
+        EXPECT_NE(emit_buffered(response).find(std::string("Content-Range: ") + value + "\r\n"), std::string::npos);
+    }
+}
+
 TEST(Ruvia, partial_response_requires_a_boundary_and_no_top_level_range_for_multipart) {
     http_response response;
     response.status(http_status::partial_content);

@@ -217,6 +217,8 @@ TEST(Ruvia, http3_request_head_parses_connect_authority_and_validates_semantics)
         {{{":method", "GET"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "*"}}, true, false},
         {{{":method", "GET"}, {":scheme", "https"}, {":path", "/"}}, true, false},
         {{{":method", "GET"}, {":scheme", "https"}, {":path", "/"}, {"host", ""}}, true, false},
+        {{{":method", "GET"}, {":scheme", "custom"}, {":authority", "example.test"}, {":path", "relative"}}, true, false},
+        {{{":method", "GET"}, {":scheme", "custom"}, {":authority", "example.test"}, {":path", "//nested"}}, true, true},
         {{{":method", "GET"}, {":scheme", "custom"}, {":authority", ""}, {":path", "/"}}, true, false},
         {{{":method", "GET"}, {":scheme", "custom"}, {":path", "/"}, {"host", ""}}, true, false},
         {{{":method", "POST"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/upload"}, {"content-length", "5"}}, true, false},
@@ -398,7 +400,9 @@ TEST(Ruvia, http3_regular_request_submission_rejects_invalid_heads_without_consu
     http3_peers peers;
     constexpr std::array forbidden{ruvia::http_header_view{"Connection", "close"}};
     constexpr std::array pseudo{ruvia::http_header_view{":path", "/injected"}};
-    const std::array<ruvia::http_request_head_view, 8> bad_heads{{
+    constexpr std::array unpaired{ruvia::http_header_view{"if-range", "\"unpaired\""}};
+    const std::array<ruvia::http_request_head_view, 9> bad_heads{{
+        {.authority_ = "example.test", .headers_ = unpaired},
         {.method_ = "GET\r\n", .authority_ = "example.test", .target_ = "/search?q=h3"},
         {.method_ = "CONNECT", .authority_ = "example.test", .target_ = "/search?q=h3"},
         {.scheme_ = "1https", .authority_ = "example.test", .target_ = "/search?q=h3"},

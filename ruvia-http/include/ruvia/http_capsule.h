@@ -50,7 +50,7 @@ using http_capsule_callback = void (*)(void*, http_capsule_event);
 enum class http_capsule_decode_error : std::uint8_t {
     // The stream ended inside a capsule header or payload.
     truncated,
-    // A kept capsule exceeds http_capsule_options::max_capsule_bytes_.
+    // A kept capsule exceeds max_capsule_bytes_ or the UDP payload limit.
     limit_exceeded,
     // A caller-provided capsule callback threw an exception.
     callback_failed,
@@ -76,8 +76,9 @@ enum class http_capsule_retention : std::uint8_t {
     datagrams,
     // DATAGRAM capsules carrying RFC 9298 Context ID 0 (UDP payloads); other
     // Context IDs are unknown and dropped. The Context ID is inspected before
-    // the length limit applies. A DATAGRAM too short for its Context ID is kept
-    // so that the reader rejects it as malformed.
+    // the length limits apply. A zero Context ID followed by more than 65527
+    // payload bytes fails as soon as the ID is parsed. A DATAGRAM too short
+    // for its Context ID is kept so the reader rejects it as malformed.
     udp_payloads,
 };
 

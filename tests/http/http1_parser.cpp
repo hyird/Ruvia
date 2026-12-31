@@ -272,6 +272,11 @@ TEST(Ruvia, http1_parse_request_line_versions_methods_and_targets) {
     ASSERT_TRUE(h10.complete() && h19.complete());
     EXPECT_EQ(h10.state_.request().protocol_version(), http_protocol_version::http10);
     EXPECT_EQ(h19.state_.request().protocol_version(), http_protocol_version::http11);
+    for (const std::string_view line : {"GET / http/1.1\r\n", "GET / HTTP/1.10\r\n", "GET / HTTP/1.x\r\n", "GET / HTTP/2.0\r\n"}) {
+        const auto expected = line == "GET / HTTP/2.0\r\n" ? http_parse_error::unsupported_http_version : http_parse_error::invalid_request_line;
+        http1_server_request_parser parser;
+        EXPECT_TRUE(is_failure(parser.parse(line), expected)) << line;
+    }
 
     // Extension methods preserve case-sensitive tokens.
     for (const auto& [wire, method, path] : {std::tuple<std::string_view, std::string_view, std::string_view>{"PROPFIND /dav HTTP/1.1\r\nHost: x\r\n\r\n", "PROPFIND", "/dav"}, {"get /case-sensitive HTTP/1.1\r\nHost: x\r\n\r\n", "get", "/case-sensitive"}}) {

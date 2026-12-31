@@ -49,7 +49,7 @@ std::optional<websocket_protocol_failure> websocket_close_payload_failure(byte_v
     // A malformed frame is a protocol error (close 1002); an otherwise-valid
     // frame whose reason is not valid UTF-8 is invalid payload data (close
     // 1007, RFC 6455 section 8.1).
-    if (payload_value.size() == 1 || payload_value.size() > 125) {
+    if (detail::is_invalid_websocket_control_frame(websocket_frame_kind::close, payload_value.size())) {
         return websocket_protocol_failure::protocol_error;
     }
     if (payload_value.size() < 2) {
@@ -141,7 +141,7 @@ websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer, std
         header_size += 8;
     }
 
-    if (detail::is_invalid_websocket_control_frame(frame_start->kind(), frame_start->final(), length)) {
+    if (detail::is_invalid_websocket_control_frame(frame_start->kind(), length)) {
         return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
     }
     if (detail::websocket_frame_exceeds_message_limit(frame_start->kind(), length, message_limit)) {

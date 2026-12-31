@@ -17,6 +17,7 @@
 #include "message/http_connection_fields.h"
 #include "message/http_message_access.h"
 #include "ruvia/binary_text_encoding.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/http1_server_request.h"
 #include "ruvia/http_field_section_budget.h"
 #include "ruvia/http_field_syntax.h"
@@ -275,7 +276,12 @@ websocket_handshake_validation_result websocket_request_header_validator::finish
     if (!offers_valid()) {
         return tl::unexpected(websocket_handshake_error::invalid_request);
     }
-    if (http_trim_ows(version_) != "13") {
+    const auto version = http_trim_ows(version_);
+    if (version != "13") {
+        // Only a syntactically valid version enters negotiation (RFC 6455 §§4.3–4.4).
+        if ((version.size() > 1 && version.front() == '0') || !parse_integer<std::uint8_t>(version)) {
+            return tl::unexpected(websocket_handshake_error::invalid_request);
+        }
         return tl::unexpected(websocket_handshake_error::unsupported_version);
     }
     if (options.require_subprotocol_ && choose_websocket_subprotocol(protocols_, options.supported_subprotocols_).empty()) {

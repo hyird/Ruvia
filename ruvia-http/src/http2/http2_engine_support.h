@@ -194,8 +194,8 @@ private:
     return count;
 }
 
-// Sniffs wire-order HTTP/2 frame and header metadata for diagnostic and
-// fingerprinting observers without coupling the core engine to payload parsing.
+// Keep wire-order metadata for observers and SETTINGS entries that nghttp2
+// would otherwise coalesce before validation.
 class http2_wire_observer final {
 public:
     explicit http2_wire_observer(const http2_observers& observers) noexcept :
@@ -203,12 +203,12 @@ public:
         header_observer_(observers.header_observer_),
         context_(observers.context_) {}
 
-    [[nodiscard]] bool observes_frames() const noexcept {
-        return frame_observer_ != nullptr;
+    [[nodiscard]] bool observes_frames(std::uint8_t type, std::size_t length) const noexcept {
+        return frame_observer_ != nullptr || (type == NGHTTP2_SETTINGS && length >= 12);
     }
 
     void on_begin_frame(const nghttp2_frame_hd& header) noexcept;
-    void on_frame_payload_chunk(std::string_view chunk, bool complete) noexcept;
+    [[nodiscard]] std::span<const http2_setting_entry> on_frame_payload_chunk(std::string_view chunk, bool complete) noexcept;
     void on_begin_headers(std::uint32_t stream_id) noexcept;
     void on_header(std::string_view name, std::string_view value) noexcept;
     void on_end_headers() noexcept;

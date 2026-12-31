@@ -6,12 +6,15 @@
 #include <stdexcept>
 #include <string_view>
 
+#include "fields/http_content_range_wire.h"
 #include "fields/http_field_kind.h"
 #include "fields/http_field_text.h"
+#include "fields/http_negotiation_common.h"
 #include "message/http_message_framing_fields.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_content_length.h"
 #include "ruvia/http_content_negotiation.h"
+#include "ruvia/http_date.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
@@ -52,6 +55,19 @@ template <typename forbidden_name_type>
     return saw_name && names.valid();
 }
 
+[[nodiscard]] bool valid_generated_negotiation_field(http_field_kind kind, std::string_view value) noexcept {
+    if (value.empty()) {
+        return true;
+    }
+    return http_visit_list_members(value, http_field_list_role::sender, [kind](std::string_view member) noexcept {
+        if (kind == http_field_kind::accept) {
+            return parse_http_media_range(member) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
+        }
+        const auto [coding, suffix] = split_http_field_parameters(member);
+        return is_valid_http_header_name(coding) && parse_http_weight_parameter(suffix) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
+    }) == http_field_list_parse_status::ok;
+}
+
 // Host is a once-only field (RFC 9112 section 3.2) without a cached singleton
 // bit; use the same slot mapping as cached singleton fields.
 [[nodiscard]] constexpr std::uint32_t once_only_bit(http_field_kind kind) noexcept {
@@ -90,8 +106,60 @@ template <typename forbidden_name_type>
 
 }  // namespace
 
+http_etag_list_match_result http_parse_etag_list(std::string_view values, http_field_list_role role, std::string_view expected, bool strong) noexcept {
+    // An opaque-tag can contain commas and treats backslash as data, not
+    // a quoted-pair escape. Only a comma outside the tag separates members.
+    bool matched = false;
+    while (!values.empty()) {
+        if (values.front() == ',') {
+            if (role == http_field_list_role::sender) {
+                return {false, false};
+            }
+        } else {
+            const auto length = http_scan_etag_prefix(values);
+            if (length == 0) {
+                return {false, false};
+            }
+            if (role == http_field_list_role::recipient && !matched) {
+                const auto tag = values.substr(0, length);
+                matched = strong ? http_strong_etag_equals(tag, expected) : http_weak_etag_equals(tag, expected);
+            }
+            values.remove_prefix(length);
+            values = http_trim_ows(values);
+            if (values.empty()) {
+                break;
+            }
+            if (values.front() != ',') {
+                return {false, false};
+            }
+        }
+        values.remove_prefix(1);
+        values = http_trim_ows(values);
+        if (values.empty() && role == http_field_list_role::sender) {
+            return {false, false};
+        }
+    }
+    return {true, matched};
+}
+
 bool request_field_state::valid_value(http_field_kind kind, std::string_view value) const noexcept {
     switch (kind) {
+        case http_field_kind::accept:
+        case http_field_kind::accept_encoding:
+            return application_role_ == http_field_list_role::recipient || valid_generated_negotiation_field(kind, value);
+        case http_field_kind::if_match:
+        case http_field_kind::if_none_match:
+            return application_role_ == http_field_list_role::recipient || value == "*" || http_parse_etag_list(value, application_role_).valid_;
+        case http_field_kind::if_range:
+            if (application_role_ == http_field_list_role::sender && value.starts_with('"')) {
+                return is_strong_http_entity_tag(value);
+            }
+            [[fallthrough]];
+        case http_field_kind::if_modified_since:
+        case http_field_kind::if_unmodified_since:
+            return application_role_ == http_field_list_role::recipient || (value.size() == http_imf_fixdate_size && parse_http_date(value).has_value());
+        case http_field_kind::range:
+            return application_role_ == http_field_list_role::recipient || valid_generated_range(value);
         case http_field_kind::origin:
             return application_role_ == http_field_list_role::recipient || is_valid_http_origin_field_value(value);
         case http_field_kind::access_control_request_method:
@@ -132,14 +200,19 @@ request_field_status request_field_state::validate_known(http_field_kind kind, s
     if ((generating_trace_ && is_request_credential_field(kind)) || !valid_value(kind, value)) {
         return request_field_status::invalid;
     }
-    // An empty #list is valid by itself, but combining it with another
-    // field line would generate an empty member (RFC 9110 §§5.2, 5.6.1.1).
-    if (role_ == http_field_list_role::sender && (kind == http_field_kind::te || kind == http_field_kind::trailer)) {
-        auto& list = kind == http_field_kind::te ? te_ : trailer_;
-        if (list == list_state::empty || (value.empty() && list == list_state::nonempty)) {
+    // Empty #lists and the "*" alternative to #entity-tag must stand
+    // alone across field lines (RFC 9110 §§5.2, 5.6.1.1, 13.1.1–2).
+    const bool etag_list = kind == http_field_kind::if_match || kind == http_field_kind::if_none_match;
+    if ((role_ == http_field_list_role::sender && (kind == http_field_kind::te || kind == http_field_kind::trailer)) || (application_role_ == http_field_list_role::sender && (etag_list || kind == http_field_kind::accept || kind == http_field_kind::accept_encoding))) {
+        const auto bit = http_field_kind_known_bit(kind);
+        const bool exclusive = value.empty() || (etag_list && value == "*");
+        if ((exclusive_lists_ & bit) != 0 || (exclusive && (seen_ & bit) != 0)) {
             return request_field_status::invalid;
         }
-        list = value.empty() ? list_state::empty : list_state::nonempty;
+        if (exclusive) {
+            exclusive_lists_ |= bit;
+        }
+        seen_ |= bit;
         return request_field_status::ok;
     }
     // Invalid date conditions, including repeated field lines, are ignored

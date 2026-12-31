@@ -421,7 +421,7 @@ TEST(Ruvia, http2_public_request_fields_te_forwarding_and_capacity) {
     }
 
     // 3. Forwarded opaque values pass through HPACK across all 4 entry forms; hop-by-hop & duplicates stay rejected.
-    for (const auto& field : std::to_array<ruvia::http_header_view>({{"content-type", "not-a-media-type"}, {"origin", "https://example.test/path"}, {"content-encoding", ", gzip,, br,"}})) {
+    for (const auto& field : std::to_array<ruvia::http_header_view>({{"content-type", "not-a-media-type"}, {"origin", "https://example.test/path"}, {"content-encoding", ", gzip,, br,"}, {"if-range", "\"unpaired\""}})) {
         for (unsigned entry = 0; entry != 4; ++entry) {
             http2_pair peers;
             EXPECT_FALSE(submit_field_request(peers.client_, entry, std::span{&field, 1}, ruvia::http_request_field_source::generated).has_value());

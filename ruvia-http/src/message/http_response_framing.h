@@ -8,6 +8,7 @@
 
 #include <tl/expected.hpp>
 
+#include "fields/http_content_range_wire.h"
 #include "fields/http_field_kind.h"
 #include "message/http_connection_fields.h"
 #include "message/http_message_access.h"
@@ -40,7 +41,7 @@ namespace ruvia::detail {
 [[nodiscard]] bool valid_http_response_metadata(const http_response_headers& headers) noexcept;
 [[nodiscard]] bool valid_partial_response_fields(const http_response_headers& headers, std::optional<std::uint64_t> content_length) noexcept;
 
-// RFC 9110 §§15.3.7, 15.5.2, 15.5.6 and 15.5.8. Use the effective length,
+// RFC 9110 §§15.3.7, 15.5.2, 15.5.6, 15.5.8, 15.5.17. Use the effective length,
 // not an application hint that the protocol writer will replace.
 [[nodiscard]] inline bool has_required_response_fields(const http_response& response, std::optional<std::uint64_t> content_length, bool tunnel_request) {
     if (!valid_http_response_metadata(response.headers())) {
@@ -51,6 +52,10 @@ namespace ruvia::detail {
             // Any successful CONNECT switches to the tunnel, not a
             // representation transfer (RFC 9110 §9.3.6).
             return tunnel_request || valid_partial_response_fields(response.headers(), content_length);
+        case http_status::range_not_satisfiable.value():
+            // A 416 need not include Content-Range. If present, it reports
+            // the complete length, not the size of the error response.
+            return !response_has_known_header(response, response_header_content_range) || valid_unsatisfied_content_range(http_response_header_state_access::known_header_value(response.headers(), response_header_content_range));
         case http_status::unauthorized.value():
             return has_http_response_challenge(response.headers(), "WWW-Authenticate");
         case http_status::proxy_authentication_required.value():

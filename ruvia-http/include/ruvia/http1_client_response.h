@@ -88,8 +88,9 @@ public:
 
     // Connection lifecycle after a self-delimited response has been consumed.
     // For an informational response, reuse means the same exchange can await
-    // its final response; an explicit Connection: close instead ends the
-    // exchange at this head (RFC 9112 §9.6). Neither permits pooling yet.
+    // its final response. Connection: close or HTTP/1.0 Transfer-Encoding
+    // ends the exchange at this head (RFC 9112 §§6.1, 9.6). Neither permits
+    // pooling yet.
     // A close-delimited response always closes, and a tunnel or upgrade
     // never returns the connection to HTTP: all three report
     // close_after_response.
@@ -206,7 +207,7 @@ using http1_client_response_parse_result = decode_step<decode_need_input, http1_
 
 // Per-request HTTP/1 response-head state machine. Construction consumes the
 // owning exchange state from one successfully prepared request. Informational
-// responses advance the exchange unless the peer explicitly signals close.
+// responses advance the exchange unless the response requires closing.
 // Header validation is transactional and owning response allocation occurs
 // only after protocol validation succeeds. Temporary field descriptors use
 // bounded inline storage and spill to heap storage as needed. Response
@@ -270,7 +271,6 @@ private:
     http1_client_exchange_state exchange_state_;
     codec_state state_{codec_state::active};
     detail::http1_client_request_content_phase request_content_phase_;
-    bool interim_faulty_framing_{false};
     std::size_t header_scan_offset_{0};
     // The pending head's status line, validated as soon as its line feed
     // arrives, and the offset of its CRLF; reset with header_scan_offset_ when

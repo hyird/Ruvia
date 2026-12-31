@@ -12,6 +12,9 @@ namespace ruvia::detail {
 
 inline constexpr std::string_view http_content_range_prefix = "bytes ";
 
+[[nodiscard]] bool valid_generated_range(std::string_view value) noexcept;
+[[nodiscard]] bool valid_unsatisfied_content_range(std::string_view value) noexcept;
+
 // Unlike the public finite byte-range parser, a 206 can have an unknown
 // complete length or use an extension range unit (RFC 9110 §§14.4, 14.6).
 [[nodiscard]] bool valid_partial_content_range(std::string_view value, std::optional<std::uint64_t> content_length) noexcept;

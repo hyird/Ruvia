@@ -182,6 +182,14 @@ TEST(Ruvia, chunked_body_decoder_failures_bare_lf_quota_reset_and_replay) {
 }
 
 TEST(Ruvia, chunked_body_decoder_extensions_split_boundaries_and_response_drain) {
+    // RFC 9112 §7.1.1 permits BWS around ";" and "=", not at the
+    // end of the size line. An ignored extension must still be well formed.
+    for (const std::string_view line : {" 0\r\n", "0 \r\n", "0;flag\t\r\n", "0;x=v \r\n", "0;x=\"\"\t\r\n", "0;=v\r\n", "0;x=\r\n", "0;x=\"a\\\x7f\"\r\n"}) {
+        http1_chunked_body_decoder dec;
+        const auto result = decode_parts(dec, line, line.size() - 1);
+        EXPECT_EQ(result.error_, http1_chunk_decode_error::invalid_framing) << line;
+    }
+
     // Rich chunk-ext with quoted-string escapes & trailers tested at every byte split with quota=3.
     constexpr std::string_view wire =
         "A \t; Flag \t; Kind \t= \tToken\r\nabcdefghij\r\n"

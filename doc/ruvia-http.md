@@ -2594,9 +2594,16 @@ enum class http_request_head_kind : std::uint8_t {
 | `generated` (0) | 缺省。按新生成字段的严格发送方语义校验。生成 `TRACE` 时拒绝 `Authorization`、`Proxy-Authorization` 和 `Cookie`；应用还须排除其他敏感字段（RFC 9110 §9.3.8）。配置生成或重写的字段必须按此规则校验，不能借 `forwarded` 绕过配置边界。 |
 | `forwarded` (1) | 转发已接收请求的字段，只切换值语义（见下）；不按新生成的 `TRACE` 拒绝已收到的凭据字段。 |
 
+新生成的请求在 HTTP/1、HTTP/2、HTTP/3 共用以下规则；校验失败时不写入头缓冲区、不占用新流：
+
+- `Accept` 和 `Accept-Encoding` 分别检查媒体范围和编码 token，以及可选权重（`0` 至 `1`，小数至多三位）。允许单行空列表，但不得生成空成员，包括空行与同名字段合并产生的空成员（RFC 9110 §§5.6.1、12.4.2、12.5.1、12.5.3）。
+- `If-Match` 和 `If-None-Match` 各自接受单独的 `*`、单独的空列表或可跨多行的实体标签列表。标签中的逗号和反斜线是普通数据。`If-Modified-Since`、`If-Unmodified-Since` 和日期形式的 `If-Range` 必须使用 IMF-fixdate（§§5.6.7、8.8.3、13.1）。
+- `If-Range` 必须与 `Range` 同时出现，次序不限；只允许强实体标签或日期。使用日期时，调用方须确保没有对应实体标签且该日期是强验证器（§13.1.5）。
+- `Range` 必须是 `单位=非空范围列表`。`bytes` 接受 `first-last`、`first-`、`-suffix`，即使超出 `uint64_t` 也校验 `first <= last`，不根据本地表示长度判断能否满足；扩展单位按 `other-range` 检查成员（不含逗号的可见 ASCII，§14.1.1）。
+
 `forwarded` 的契约：
 
-- 只切换值语义：`Content-Type`、`Origin`、`Access-Control-Request-Method`、`Access-Control-Request-Headers` 原样保留，由最终应用解释；`Content-Encoding` 与 HTTP/1 `Upgrade` 容忍合法列表空成员（包括空列表），不要求重建列表，非空成员仍须符合 coding token / upgrade protocol 语法；未知但合法的 content coding 不因本地不支持解码而被丢弃。依据 [RFC 9110 §2.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-2.2)，generate 不包括 forward；[§5.6.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.1) 区分发送方新生成列表与接收方空成员容忍义务。OPTIONS 携带内容须有 `Content-Type` 是 §9.3.7 的生成要求，转发时不补造该字段；TRACE 请求仍禁止内容。
+- 只切换值语义：上述协商、条件与范围字段以及 `Content-Type`、`Origin`、`Access-Control-Request-Method`、`Access-Control-Request-Headers` 原样保留，由最终应用解释；`Content-Encoding` 与 HTTP/1 `Upgrade` 容忍合法列表空成员（包括空列表），不要求重建列表，非空成员仍须符合 coding token / upgrade protocol 语法；未知但合法的 content coding 不因本地不支持解码而被丢弃。依据 [RFC 9110 §2.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-2.2)，generate 不包括 forward；[§5.6.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.1) 区分发送方新生成列表与接收方空成员容忍义务。OPTIONS 携带内容须有 `Content-Type` 是 §9.3.7 的生成要求，转发时不补造该字段；TRACE 请求仍禁止内容。
 - 不改变：字段名 / 值字节安全与 CRLF 注入防护、字段节大小、方法 / 目标、Host / authority 一致性、内容分帧、`Content-Length` / `Expect` 所有权、单值字段次数。`Authorization` 和 `Proxy-Authorization` 各只允许一行（RFC 9110 §§5.3、11.4）。即使接收端容忍重复 `User-Agent` 或条件日期，转发写出器也不放行这些重复字段。
 - 非法枚举值被拒绝：HTTP/1 返回 `invalid_header`，HTTP/2 与 HTTP/3 返回 `invalid_message`，不写出请求、不占用新流。
 - 代理仍负责按 [RFC 9110 §7.6.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.1) 移除 / 重建逐跳字段；`Connection`、`TE`、`Trailer` 及协议专属限制不放宽：HTTP/1 `Upgrade` 仍须有正确的 `Connection: Upgrade`，HTTP/2 继续禁止 `Connection`、`Upgrade` 等逐跳字段（RFC 9113 §8.2.2），CONNECT-UDP 的 `Capsule-Protocol` 与禁止表示 / 分帧字段规则仍生效。新生成的专用 WebSocket 握手与 PUSH_PROMISE 仍按 `generated` 检查。
@@ -2702,7 +2709,7 @@ struct http_request_target_view final {
 | 函数 | 语义 |
 | --- | --- |
 | `is_http_protocol_managed_request_field(name)` | HTTP 协议层在为请求分帧和传输时自行生成或解释的字段：`Host`（RFC 9110 §7.2）、消息分帧 `Content-Length`、`Transfer-Encoding`、`Trailer`（§6.5、§8.6）、`Expect`（§10.1.1）、连接管理 `Connection` 及连接专属 `Keep-Alive`、`Proxy-Connection`、`TE`、`Upgrade`（§7.6.1）。代替应用构造请求的组件拥有这些字段，不得从应用接受。名称不区分大小写。 |
-| `is_valid_http_request_application_field(name, value)` | 在应用配置或请求构造边界校验单个出站请求首部，`noexcept`、不分配。检查名称 token、规范化值（RFC 9110 §5.5，拒绝首尾 SP / HTAB 与非法控制字节），拒绝上述协议托管字段（不区分大小写），并复用请求 writer 对已知字段的发送方语义校验（如 `Content-Type`、`Content-Encoding`、`Origin` 与 CORS 请求字段）；合法未知扩展及其空值允许。HTTP/1 与 HTTP/2 的 `TE` 差异已被托管字段边界排除，因此无版本参数。不保留输入或跨调用状态；字段间重复与完整消息约束由调用方及最终 writer 负责；返回 `true` 不表示整个请求可发送。不得用于响应首部（用 [`is_valid_http_response_field`](#api-http-field-syntax-h)）或接收方校验。 |
+| `is_valid_http_request_application_field(name, value)` | 在应用配置或请求构造边界校验单个出站请求首部，`noexcept`、不分配。检查名称 token、规范化值（RFC 9110 §5.5，拒绝首尾 SP / HTAB 与非法控制字节），拒绝上述协议托管字段（不区分大小写），并复用[新生成请求](#api-http-request-head-view-h)的单字段语法校验；合法未知扩展及其空值允许。HTTP 各版本的 `TE` 差异已被托管字段边界排除，因此无版本参数。不保留输入或跨调用状态；同名多行、`If-Range` 与 `Range` 配对等完整消息约束由最终写出器检查。不得用于响应首部（用 [`is_valid_http_response_field`](#api-http-field-syntax-h)）或接收方校验。 |
 | `http_canonical_extended_connect_protocol(protocol)` | RFC 9110 §7.8 对协议名不区分大小写，而 RFC 8441 §4 与 RFC 9220 §3 注册的 `:protocol` token 为小写 `websocket`：任何大小写的 `websocket` 映射为 `"websocket"`（静态存储），其他协议原样返回并借用 `protocol`。 |
 | `http_request_options` / `make_http_request(...)` | 不经线格式解析直接构造语义请求（4 参数快捷重载与完整选项聚合重载），见 5.5.4。 |
 | `is_valid_http_connect_authority(authority)` | RFC 9110 CONNECT authority-form：须有非空 host 与显式端口。 |
@@ -3260,7 +3267,7 @@ public:
 | 成员 | 语义 |
 | --- | --- |
 | `status()` | 返回当前最终状态码。 |
-| `status(http_status_code)` | 设置最终状态。仅接受 `200..599`；`101` 抛 `std::invalid_argument`（协议切换必须由专用协议驱动处理），其他非最终状态码同样抛 `std::invalid_argument`。临时 `1xx` 响应使用 `http_interim_response_head`。提交 `206` 的单段表示须有已满足的 `Content-Range`；`bytes` 区间长度须与已知正文长度相符，总长可以为 `*`。`multipart/byteranges` 须有合法 `boundary`，不得有顶层 `Content-Range`（RFC 9110 §15.3.7）。`401` / `407` 分别须有 `WWW-Authenticate` / `Proxy-Authenticate` 质询，`405` 须有 `Allow`（可以为空）；缺失或语法非法返回 `http_response_head_error::invalid_message`。质询按多行合并校验：方案后可跟 `token68` 或参数列表，单个质询的参数名按 ASCII 大小写不敏感判重，`=` 两侧不得生成空白。认证方案及其特有参数由应用选择。 |
+| `status(http_status_code)` | 设置最终状态。仅接受 `200..599`；`101` 抛 `std::invalid_argument`（协议切换必须由专用协议驱动处理），其他非最终状态码同样抛 `std::invalid_argument`。临时 `1xx` 响应使用 `http_interim_response_head`。提交 `206` 的单段表示须有已满足的 `Content-Range`；`bytes` 区间长度须与已知正文长度相符，总长可以为 `*`。`multipart/byteranges` 须有合法 `boundary`，不得有顶层 `Content-Range`（RFC 9110 §15.3.7）。`416` 可省略 `Content-Range`；若提供，写出器要求 `单位 */十进制总长`，总长与错误正文长度无关（§§14.4、15.5.17）。`401` / `407` 分别须有 `WWW-Authenticate` / `Proxy-Authenticate` 质询，`405` 须有 `Allow`（可以为空）；缺失或语法非法返回 `http_response_head_error::invalid_message`。质询按多行合并校验：方案后可跟 `token68` 或参数列表，单个质询的参数名按 ASCII 大小写不敏感判重，`=` 两侧不得生成空白。认证方案及其特有参数由应用选择。 |
 | `headers() const&` | 借用整个首部块（只读），有效至本响应下一次首部变更或销毁；右值重载被删除，拒绝从临时响应取得悬垂引用。 |
 | `take_headers() && noexcept` | 移交首部块，不复制字段字节；源首部为空，状态与正文不变。迭代器应从结果重新获取。 |
 | `header(name) const&` / `unique_header(name) const&` | 按名称大小写不敏感首行查找或三态唯一查找，语义同 [`http_response_headers::header` / `unique_header`](#api-http-response-headers-h)；返回视图借用本响应。右值重载删除。 |
@@ -5592,6 +5599,7 @@ enum class cache_control_directive : std::uint16_t {
     max_stale_any = 1U << 9,
     private_unqualified = 1U << 10,
     no_cache_unqualified = 1U << 11,
+    must_understand = 1U << 12,
 };
 ```
 
@@ -5599,7 +5607,7 @@ enum class cache_control_directive : std::uint16_t {
 
 | 成员 | 值 | 含义 |
 | --- | --- | --- |
-| `no_store` | `1U << 0` | 出现无参数 `no-store`（RFC 9111 §5.2.1.5 / §5.2.2.5） |
+| `no_store` | `1U << 0` | 出现 `no-store`（RFC 9111 §5.2.1.5 / §5.2.2.5）；普通字段即使误带参数也保守地置位 |
 | `no_cache` | `1U << 1` | 出现 `no-cache`，无论无参数还是带字段列表（RFC 9111 §5.2.1.4 / §5.2.2.4） |
 | `no_transform` | `1U << 2` | 出现无参数 `no-transform`（§5.2.1.6 / §5.2.2.6） |
 | `must_revalidate` | `1U << 3` | 出现无参数 `must-revalidate`（§5.2.2.2） |
@@ -5611,6 +5619,7 @@ enum class cache_control_directive : std::uint16_t {
 | `max_stale_any` | `1U << 9` | 出现不带参数的 `max-stale`，即接受任意陈旧程度（§5.2.1.2） |
 | `private_unqualified` | `1U << 10` | `private` 为无限定形式（整个响应私有），或字段列表无法完整保存而保守降级为无限定 |
 | `no_cache_unqualified` | `1U << 11` | `no-cache` 为无限定形式，或字段列表无法完整保存而保守降级为无限定 |
+| `must_understand` | `1U << 12` | 出现 `must-understand`，要求缓存理解并遵守响应状态码的缓存要求（RFC 9111 §5.2.2.3） |
 
 #### 9.1.2 `class cache_control`
 
@@ -5623,6 +5632,7 @@ public:
     [[nodiscard]] constexpr bool no_cache() const noexcept;
     [[nodiscard]] constexpr bool no_transform() const noexcept;
     [[nodiscard]] constexpr bool must_revalidate() const noexcept;
+    [[nodiscard]] constexpr bool must_understand() const noexcept;
     [[nodiscard]] constexpr bool proxy_revalidate() const noexcept;
     [[nodiscard]] constexpr bool is_private() const noexcept;
     [[nodiscard]] constexpr bool is_unqualified_private() const noexcept;
@@ -5659,6 +5669,7 @@ public:
 | --- | --- |
 | `has(directive)` | `directive` 必须是恰好一位的掩码，否则返回 `false`；返回该位是否置位 |
 | `no_store()` / `no_cache()` / `no_transform()` / `must_revalidate()` / `proxy_revalidate()` / `is_public()` / `immutable()` / `only_if_cached()` / `max_stale_any()` | 等价于 `has()` 对应枚举值 |
+| `must_understand()` | 普通与定向缓存字段均报告此指令，不自动清除 `no_store()`。仅当缓存实现了该指令和相应状态码的缓存要求时，才应忽略同一响应的 `no-store` |
 | `is_private()` | `private` 出现（任一形式） |
 | `is_unqualified_private()` | `private` 为无限定形式（或降级为无限定） |
 | `is_field_qualified_private()` | `is_private() && !is_unqualified_private()`，即仅有 `private="field, ..."` |
@@ -5691,7 +5702,8 @@ public:
 
 解析规则（`parse_cache_control` 同样适用）：
 
-- 指令名 ASCII 大小写不敏感；未知指令被忽略。无参数指令带参数（如 `no-store=1`）不被识别；`immutable` 例外，合法的 token 或 quoted-string 参数不影响其生效。
+- 指令名 ASCII 大小写不敏感；未知指令被忽略。无参数指令误带参数通常不生效；`no-store=1` 等仍按 `no-store` 处理，`immutable` 忽略合法的 token 或 quoted-string 参数。
+- 先按线序合并同名字段再解释引号（RFC 9110 §§5.2、5.5）。跨行 quoted-string 内的逗号不会引入新指令，闭引号之后的指令仍生效。`private` / `no-cache` 的字段列表未闭合时暂按无限定处理；`no-transform` 判断和 `max-age` 改写使用相同的指令边界。
 - delta-seconds 指令（`max-age`、`s-maxage`、`max-stale=N`、`min-fresh`、`stale-while-revalidate`、`stale-if-error`）以首次出现为准，即使首次出现的参数无效（结果为 `std::nullopt`）也不会被后续行覆盖。参数可以是 DQUOTE 包裹的数字（quoted-pair 按 RFC 9110 §5.6.4 解码，`"6\0"` 等价于 `60`）；语法合法但溢出的值饱和为 `std::uint64_t` 最大值；空或含非数字字节的参数无效。
 - `private` / `no-cache` 的无参数形式在任意位置出现都会覆盖限定形式并清空字段列表；限定形式的参数可以是 token 或 quoted-string，内容为字段名列表。
 
@@ -5716,7 +5728,7 @@ struct targeted_cache_control_selection final {
 | --- | --- |
 | `parse_targeted_cache_control(value)` | 将字段值按 RFC 9651 Structured Field Dictionary 解析为缓存响应指令（RFC 9213 §2.1）；忽略只适用于请求的 `only-if-cached`、`min-fresh` 和 `max-stale`，不影响有效非空字典的选择。字段为空、仅含空白、语法错误或超出[结构化字段上限](#api-http-priority-h)时返回 `std::nullopt`（整个字段无效）。键按 SF 规则区分大小写；同名成员后出现者覆盖先出现者。布尔指令取 SF 布尔值（`?0` 清除）；delta 指令只接受非负 Integer，否则视为缺失；`private` / `no-cache` 取 `?1`（无限定）或 String 类型的字段名列表（限定），不把 Token 当作 String。 |
 | `parse_targeted_cache_control(headers, header_name)` | 把首部块中所有名为 `header_name` 的行合并为一个 SF 字典解析；`header_name` 为空时返回 `std::nullopt` |
-| `resolve_targeted_cache_control(headers, target_headers)` | RFC 9213 §2.2 目标列表选择：按 `target_headers` 顺序逐个求值，跳过空名；名称为 `Cache-Control`（大小写不敏感）时只要块中存在该字段即选中标准解析；其他名称取第一个存在且有效、非空的定向字段。全部不匹配时回退到标准 `Cache-Control` |
+| `resolve_targeted_cache_control(headers, target_headers)` | RFC 9213 §2.2：按 `target_headers` 顺序取第一个存在且有效、非空的定向字段。跳过空名以及标准字段 `Cache-Control`、`Expires`（大小写不敏感）。仅在没有可用的定向字段时才回退到标准 `Cache-Control` |
 | `targeted_cache_control_selection::control_` | 选中的指令集合 |
 | `targeted_cache_control_selection::selected_header_` | 选中的字段名：命中目标列表时借用 `target_headers` 中对应元素所指向的文本（调用方须保证其存活）；回退时为静态字面量 `"Cache-Control"`，块中没有 `Cache-Control` 时为空 |
 | `targeted_cache_control_selection::targeted_` | 是否选中了定向字段（`Cache-Control` 选中或回退时为 `false`） |
@@ -8136,7 +8148,7 @@ public:
 
 内容信号规则：
 
-- 会关闭连接的最终响应或带 `Connection: close` 的临时响应到达时，若请求内容仍待发，给出 `exchange_complete`。
+- 会关闭连接的最终或临时响应到达时，若请求内容仍待发，给出 `exchange_complete`。临时响应的关闭条件包括 `Connection: close` 和 HTTP/1.0 携带 `Transfer-Encoding`。
 - 不要求关闭的 `100 Continue` 到达且内容仍受门控时给出 `continue_`。
 - 最终响应在 Expect 仍门控内容时到达，给出 `exchange_complete`；门控已被 `100` 或有限等待释放之后，最终响应本身不取消内容（RFC 9110 §7.5），由关闭响应提供停止信号。
 - 其余情形无信号。
@@ -8169,8 +8181,8 @@ enum class http1_client_response_parse_error : std::uint8_t {
 | 成员 | 值 | 含义 |
 |---|---|---|
 | `header_too_large` | 0 | 响应头超出 `max_http_header_bytes`（64 KiB）或 `max_http_header_fields`（256）。 |
-| `invalid_status_line` | 1 | 状态行缺少版本后的 SP，或以裸 LF 结尾。 |
-| `unsupported_http_version` | 2 | 版本不是 `HTTP/1.x` 格式，或主版本不为 1。 |
+| `invalid_status_line` | 1 | 版本不符合区分大小写的 `HTTP/数字.数字`，版本后缺少 SP，或状态行以裸 LF 结尾。 |
+| `unsupported_http_version` | 2 | 版本格式正确但主版本不为 1；`HTTP/1.1` 至 `HTTP/1.9` 均按 HTTP/1.1 处理。 |
 | `invalid_status_code` | 3 | 状态码不是恰好三位 ASCII 数字，或其后缺少必需的 SP（原因短语为空也须保留）。 |
 | `invalid_reason_phrase` | 4 | 原因短语含非法字节（原因短语可以以 SP/HTAB 开头或结尾，不做 OWS 修剪）。 |
 | `invalid_header` | 5 | 字段行语法错误，或状态行之后任一字段行以裸 LF 结尾。 |
@@ -8180,7 +8192,7 @@ enum class http1_client_response_parse_error : std::uint8_t {
 | `conflicting_content_length` | 9 | 多个 `Content-Length` 值不一致。 |
 | `invalid_transfer_encoding` | 10 | HTTP/1.1 带内容响应的 `Transfer-Encoding` 畸形。 |
 | `unsupported_transfer_encoding` | 11 | 适用分帧的 `Transfer-Encoding` 含不支持的传输编码。 |
-| `content_length_and_transfer_encoding` | 12 | HTTP/1.1 带内容响应同时出现 `Content-Length` 与 `Transfer-Encoding`。 |
+| `content_length_and_transfer_encoding` | 12 | HTTP/1.1 带内容响应同时出现语法合法的 `Content-Length` 与 `Transfer-Encoding`；优先于 `unsupported_transfer_encoding`。 |
 | `invalid_protocol_switch` | 13 | 不可接受的 `101`（条件见 10.7.4）。 |
 
 #### 10.7.3 `class http1_parsed_client_response_head` 与结果类型
@@ -8266,12 +8278,12 @@ public:
 - obs-fold：响应字段区段中的 obs-fold 在字段校验前被替换为空格（状态行之后的空白不会折入原因短语）。正文 Trailer 的 obs-fold 由正文解码器以 `obs_fold_ = accept` 处理。
 - 无内容响应：`1xx`、HEAD、`204`、`304` 响应在第一个空行结束，不论分帧字段如何（RFC 9112 §6.3 规则 1）；被忽略的分帧值不予解释（即使非法）。HEAD 与 `304` 的合法 `Content-Length` 作为所选表示的元数据保留，非法时只是不再提供已知长度。成功的 CONNECT 在空行处开始隧道。
 - 带内容的最终响应分帧（HTTP/1.1）：同时有 `Content-Length` 与 `Transfer-Encoding` 报告 `content_length_and_transfer_encoding`；最终编码为 `chunked` 时为 `chunked(codings)`；最终编码不是 `chunked` 时为 `close_delimited(codings)` 并关闭；否则 `Content-Length` 给出 `known_length`；都没有时为 `close_delimited` 并关闭（无法回池）。
-- HTTP/1.0 与 `Transfer-Encoding`（RFC 9112 §6.1）：视为分帧故障，忽略传输编码（不解析），回退到 `Content-Length` 或关闭定界，并在该响应后关闭连接；HEAD/`204`/`304` 同样关闭。若该故障出现在 HTTP/1.0 临时响应上，同一交换的最终响应也关闭，且之后的 `101` 不被接受。
+- HTTP/1.0 与 `Transfer-Encoding`（RFC 9112 §6.1）：视为分帧故障，不解析传输编码；有内容时回退到 `Content-Length` 或关闭定界，在该响应后关闭连接；HEAD/`204`/`304` 同样关闭。临时响应在首部结束处即终止交换，不再等待最终响应或协议切换。
 - 辅助字段不选择分帧：初始 `Trailer` 值是不透明的声明元数据，只受普通字段字节与大小限制，不做 Trailer 名/列表校验，不要求 chunked 分帧；声明既不承诺也不授权实际 Trailer，实际 Trailer 字段仍受其独立限制。`TE` 没有响应语义；广告型 `Upgrade` 只在协商的 `101` 切换时才要求 `Connection: Upgrade`。这些接收方规则不放宽 HTTP/1 发送方要求。
 - `Connection`：接收方只拒绝畸形列表；它不把发送方“不得提名端到端字段”的义务误作接收方拒绝规则（RFC 9110 §7.6.1）。
-- `1xx`（`101` 除外）：通常继续等待最终响应，即使请求自身带 `Connection: close`。若临时响应明确带有 `Connection: close`，它仍是临时响应，但须在该头结束处关闭连接，不能把后续字节当作最终响应（RFC 9112 §9.6）。
-- `101`：仅当响应为 HTTP/1.1、请求提供了 `Upgrade` 协议、请求内容已完成（`complete_request_content()` 或本来无内容）、交换未要求关闭、响应 `Connection` 列出 `upgrade` 且不含 `close`、响应 `Upgrade` 至少一个协议且全部为请求所提供、且之前没有 HTTP/1.0 临时响应分帧故障时接受，结果为 `protocol_upgrade()`；否则报告 `invalid_protocol_switch`。
-- 最终响应的复用：先前有 HTTP/1.0 临时分帧故障、请求方法为 CONNECT（被拒绝的 CONNECT 保留普通响应分帧但总是在该响应后关闭，RFC 9931 §8，绝不回池）、交换的关闭策略为 `close_after_response`、或最终响应在 Expect 仍门控内容时到达（服务器可能仍在读取已承诺分帧的内容，RFC 9110 §10.1.1），一律关闭。否则：响应 `Connection: close` 或 HTTP/1.0 带 `Transfer-Encoding` 时关闭；HTTP/1.1 或带 `keep-alive` 时复用；其余关闭。
+- `1xx`（`101` 除外）：通常继续等待最终响应，即使请求自身带 `Connection: close`。临时响应明确带有 `Connection: close` 或发生上述 HTTP/1.0 分帧故障时，仍交付临时响应，但须在该头结束处关闭连接，不能把后续字节当作最终响应（RFC 9112 §§6.1、9.6）。
+- `101`：仅当响应为 HTTP/1.1、请求提供了 `Upgrade` 协议、请求内容已完成（`complete_request_content()` 或本来无内容）、交换未要求关闭、响应 `Connection` 列出 `upgrade` 且不含 `close`、响应 `Upgrade` 至少一个协议且全部为请求所提供时接受，结果为 `protocol_upgrade()`；否则报告 `invalid_protocol_switch`。
+- 最终响应的复用：请求方法为 CONNECT（被拒绝的 CONNECT 保留普通响应分帧但总是在该响应后关闭，RFC 9931 §8，绝不回池）、交换的关闭策略为 `close_after_response`、或最终响应在 Expect 仍门控内容时到达（服务器可能仍在读取已承诺分帧的内容，RFC 9110 §10.1.1），一律关闭。否则：响应 `Connection: close` 或 HTTP/1.0 带 `Transfer-Encoding` 时关闭；HTTP/1.1 或带 `keep-alive` 时复用；其余关闭。
 
 示例（读取响应头并解码正文）：
 
@@ -8970,6 +8982,7 @@ using http2_data_output_observer = void (*)(void*, http_stream_id, std::size_t) 
 - `http2_request_pseudo_header`、`http_stream_request_view`、`http_stream_request_snapshot`、`http_stream_request_head_event` 与 `http_stream_tunnel_end_event` 定义于 [`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)（由本头公开包含）。
 - `http2_setting_entry`、`http2_received_priority` 定义于 [`"ruvia/http2_observation.h"`](#api-http2-observation-h)（由本头公开包含）。
 - `http2_received_settings`：`received_settings` 事件的载荷，即一个已应用的非 ACK SETTINGS 帧中经 `nghttp2` 解码的条目。重复的已知 ID 合并为一项（取最后的值，位置为首次出现处），未知 ID 按线上顺序保留；同一帧先降低后升高 `HEADER_TABLE_SIZE` 时，末尾另附一项携带其中的最小值（RFC 7541 §4.2 要求编码器先确认该最小值）。超过 `max_frame_entries`（`http2_max_frame_settings_entries = 32`）项的 SETTINGS 帧本身以 `GOAWAY(ENHANCE_YOUR_CALM)` 结束连接，因此事件以 `max_entries`（33）项定长数组内联保存，不分配内存，也不借用 `feed()` 输入。`size()` 返回条目数；`at(index)` 越界抛 `std::out_of_range`。
+  - 合并只影响观察结果。按线序校验每个设置值，包括同帧内被后项覆盖的值。非法设置触发 `PROTOCOL_ERROR`；`INITIAL_WINDOW_SIZE` 超限或导致流窗口暂时超过 `2^31 - 1` 时触发 `FLOW_CONTROL_ERROR`。出错的帧不确认（RFC 9113 §§6.5.2、6.5.3、6.9.2）。
 - `http2_received_window_update`：`received_window_update` 事件载荷，连接实际应用的 WINDOW_UPDATE（stream 0 或存活流）。
 - `http2_peer_settings`：对端最近一个 SETTINGS 帧之后生效、约束本端提交的值（RFC 9113 §6.5.2）。`enable_connect_protocol_` 对应 RFC 8441 §3；`enable_push_` 只有客户端发送的值约束服务端；`no_rfc7540_priorities_` 对应 RFC 9218 §2.1。`max_header_list_size_` 是对端接收的字段列表上限，未通告时以 `0xffffffffU` 表示无限制。关闭帧元数据事件不影响快照更新。
 - `http2_send_window_state`：存活流的发送流控只读观察；`available_` 为连接窗口与流窗口的较小者，下限截断为 0。
@@ -9222,7 +9235,7 @@ public:
 
 - `available_request_streams(local_limit)`：当前可打开的客户端请求流数，不预留。除 `local_limit` 和对端 SETTINGS 外，也受本地流槽位约束；流虽已关闭但额度仍未归还时，仍占用槽位。服务端、不可用或正在排空的客户端连接返回 0（RFC 9113 §6.8）。
 - `submit_request_head(request)`：打开请求流，由 HTTP/2 分配并返回流号。`request.kind()`（见 [`"ruvia/http_request_head_view.h"`](#api-http-request-head-view-h)）选择请求形态（RFC 9113 §8.3、§8.5，RFC 8441）：常规请求需要 `scheme_` 与 `target_`（`authority_` 可缺省）；CONNECT 只需 `authority_`；Extended CONNECT 需要 `protocol_`、`scheme_`、`authority_`、`target_`；`content_` 与 `expectation_` 只属于常规请求。字段在返回前编码并复制，调用方可随即释放输入。成功的提交租给所有者直到其终结事件或 `submit_reset()`。失败分支从不是 `accepted`：服务端为 `invalid_state`；连接不再接纳新请求为 `closed`；无空位为 `peer_stream_limit_reached` / `local_stream_capacity_reached`；对端 SETTINGS 未启用 Extended CONNECT 为 `peer_capability_unavailable`；HTTP/2 无法承载的首部为 `invalid_message`。
-  - 常规请求的非 HTTP(S) URI 可带存在但为空的 `:path`；HTTP(S) 的 `:path` 仍不得为空（RFC 9113 §8.3.1）。
+  - HTTP/2 和 HTTP/3 收发常规请求时，非空路径须以 `/` 开头（包括 `//`），可跟查询；不接受相对路径。非 HTTP(S) URI 还允许 `:path` 为空或仅含 `?查询`；HTTP(S) 不允许空路径。`OPTIONS *` 单独处理（RFC 9113 §8.3.1、RFC 9114 §4.3.1 [勘误 7014](https://www.rfc-editor.org/errata/eid7014)）。
 - `submit_websocket_request_head(negotiation, scheme, authority, target, headers, source)`：RFC 8441 `:protocol websocket` 的 Extended CONNECT，等价于以协商中的 `Sec-WebSocket-*` 请求字段加应用首部调用 `submit_request_head()`，结果相同。最终响应头用 `validate_extended_connect_websocket_client_response()`（[`"ruvia/websocket_client_handshake.h"`](#api-websocket-client-handshake-h)）校验。
 - `finish_request(stream_id, trailers)`：仅客户端角色可用（服务端调用抛 `std::logic_error`），所有源字节都已被消费后调用；`trailers` 采用单次同步消费参数容器 [`argument_list<http_header_view>`](#api-borrowed-text-h)（接受 `{...}` 与临时容器），Trailer 字段在返回前编码。无 Trailer 时以空 DATA 帧承载 END_STREAM，窗口规则同 `submit_data()`，窗口不足返回 `backpressured` 且不改变状态。内容短于声明的 `Content-Length`，或 Trailer 字段非法、不允许出现在请求 Trailer（RFC 9110 §6.5.1）或超出首部列表上限时返回 `invalid_message`，不改变状态；CONNECT 隧道流或请求内容未打开的流抛 `std::logic_error`（结束隧道请用 `finish_stream()`）。
 - `release_request_content(stream_id)`：在未收到 `100 (Continue)` 时放行以 `Expect: 100-continue` 暂扣的请求内容，返回 `http_request_content_release_status`（见 [`"ruvia/http_request_expectation.h"`](#api-http-request-expectation-h)）。流式客户端请求中，响应 END_STREAM 只关闭接收半边；即使已收到 `message_end`，也必须结束或显式复位请求发送半边。
@@ -9882,7 +9895,7 @@ public:
 | `next_event()` | 取出下一个事件；无事件时返回 `std::nullopt`。传输动作事件以 `origin()` 区分须执行的本地命令与已应用的对端通知。 |
 
 - 在收全单向流类型之前收到 FIN 不报错。控制流或 QPACK 流一经识别，关闭即为 `closed_critical_stream`；HTTP 帧在类型、长度或载荷未收全时正常结束则为 `frame_error`（RFC 9114 §§6.2、7.1；RFC 9204 §4.2）。
-- 本端未授权推送 ID 时，对端的推送流、`PUSH_PROMISE` 或 `CANCEL_PUSH` 使用未获准的 ID 会触发 `id_error`。方向或帧位置本身不允许时，分别按 `stream_creation_error` 或 `frame_unexpected` 处理（RFC 9114 §§4.6、6.2.2、7.2）。
+- 推送流、`PUSH_PROMISE`、`CANCEL_PUSH` 或推送型 `PRIORITY_UPDATE` 引用未获准的推送 ID 时触发 `id_error`。推送 ID 的变长整数超出帧载荷边界，或 `CANCEL_PUSH` 在 ID 后还有多余字节时为 `frame_error`；分片输入与整帧相同。流方向非法为 `stream_creation_error`，帧方向或位置非法为 `frame_unexpected`；两种 `PRIORITY_UPDATE` 均只允许出现在客户端控制流上（RFC 9114 §§4.6、6.2.2、7.1、7.2，RFC 9218 §7.2）。
 
 输出与流控反馈（独立驱动直接使用；`http3_quic_connection` 内部完成）：
 
@@ -9902,6 +9915,8 @@ public:
 `commit_output()`、`acknowledge_output()`、`unblock_stream()`、`shutdown_stream_read()`、`shutdown_stream_write()`、`close_stream()`、`begin_drain()`、`finish_drain()` 不是 `noexcept`：nghttp3 回调期间抛出的异常或分配失败（`std::bad_alloc`）先以 `internal_error` 使连接进入致命错误（见 `connection_error()`），再原样向调用方重抛。
 
 请求提交（客户端）：
+
+普通请求的 `:path` 与 [HTTP/2](#api-http2-connection-h) 规则一致：允许 `//` 开头的路径；非 HTTP(S) 方案可省略路径部分，但仍须发送 `:path` 字段，且不能用相对路径。
 
 | 成员 | 说明 |
 | --- | --- |
@@ -10270,7 +10285,7 @@ std::optional<quic_initial_packet_header> decode_quic_initial_packet(std::initia
 - `decode_quic_packet_version_cid(packet, short_dcid_size)`：解码入站 UDP 数据报的版本与 CID 供路由分流和版本协商（RFC 9000 §17.2、§17.3）。`dcid_` 与 `scid_` 借用 `packet`（编译期拒绝临时拥有型 `std::byte` 容器与 `std::initializer_list<std::byte>`）。短首部要求 `short_dcid_size <= 20`；已知版本的长首部限制 CID 不超过 20 字节，未知版本（`version_negotiation`）或 Version Negotiation 包（`version_ == 0`）按版本无关格式保留最长 255 字节的 CID。
 - `decode_quic_initial_packet(packet)`：校验并解码可接纳新服务端连接的客户端 Initial 包（RFC 9000 §7.2、§14.1），产出 `version_`、值类型 `dcid_` / `scid_` 及借用 `packet` 的 `token_`（同上拒绝临时容器与 `initializer_list`）；不合法或长度不足返回 `std::nullopt`。
 - `write_quic_version_negotiation_packet(output, unused_random, dcid, scid, supported_versions)`：写出版本协商包（RFC 9000 §17.2.1，`supported_versions` 为单次同步消费的 `argument_list<std::uint32_t>`）；任一 CID 超过 255 字节、`supported_versions` 为空或 `output` 空间不足时返回 `0` 且不写入。
-- `write_http3_quic_stateless_reset(token, random_bytes, output, max_packet_bytes)`：向 `output` 写出至多 `min(output.size(), max_packet_bytes)` 字节的无状态重置包（RFC 9000 §10.3；传入 `触发数据报长度 - 1` 可确保严格小于触发包以防循环，§10.3.3）。要求 `random_bytes.size() >= quic_min_stateless_reset_random_bytes`（5）且可用上限至少 `1 + 5 + 16 = 22` 字节，不满足时返回 `0` 且不写入。
+- `write_http3_quic_stateless_reset(token, random_bytes, output, max_packet_bytes)`：向 `output` 写出至多 `min(output.size(), max_packet_bytes)` 字节的无状态重置包（RFC 9000 §10.3；传入 `触发数据报长度 - 1` 可确保严格小于触发包以防循环，§10.3.3）。要求 `random_bytes.size() >= quic_min_stateless_reset_random_bytes`（5）且可用上限至少 `5 + 16 = 21` 字节；前 5 字节已包含两个固定位。不满足时返回 `0` 且不写入。
 
 ### 12.3 `"ruvia/quic_varint.h"`
 <a id="api-quic-varint-h"></a>
@@ -10541,6 +10556,7 @@ public:
 
 - 方法必须为 `GET`、版本为 HTTP/1.1，`Host` 必须非空；`body_plan`（解析器给出的 [`http1_request_body_plan`](#api-http1-server-request-h)）的分帧不得需要消费正文。RFC 6455 不禁止 Upgrade 请求带 `Content-Length`，`Content-Length: 0` 被接受，正长度或 chunked 仍有字节须先消费，返回 `invalid_request`。
 - `Connection` 须含 `upgrade` 选项，`Upgrade` 须含无版本的 `websocket`（大小写不敏感）；`Sec-WebSocket-Key` 恰好一个且为 24 字符规范 base64（解码为 16 字节）；`Sec-WebSocket-Protocol`、`Sec-WebSocket-Extensions` 语法合法；然后检查版本 `13` 与 `options.require_subprotocol_`。
+- HTTP/1.1 与 Extended CONNECT 都要求 `Sec-WebSocket-Version` 是单个无前导零的十进制数 `0..255`。语法错误返回 `invalid_request`；只有合法但不支持的版本才返回 `unsupported_version` 并通告版本 `13`（RFC 6455 §§4.3、4.4）。
 - HTTP/1.1 和 Extended CONNECT 的服务端握手均允许省略 `Origin`；提供时须为 `null` 或合法的空格分隔来源列表（RFC 6454 §7.1）。这是语法校验，不代替应用的来源授权。
 - 返回 `tl::expected<void, websocket_handshake_error>`（见 [`websocket_handshake_error`](#api-websocket-handshake-common-h)）；`noexcept`。
 
@@ -11244,7 +11260,7 @@ public:
 | `http_capsule_decode_error` | 含义 |
 | --- | --- |
 | `truncated` | 流在 Capsule 头或负载中途结束 |
-| `limit_exceeded` | 保留的 Capsule 超过 `max_capsule_bytes_` |
+| `limit_exceeded` | 保留的 Capsule 超过 `max_capsule_bytes_`，或 `udp_payloads` 模式下 Context ID 0 后的 UDP 负载超过 65527 字节 |
 | `callback_failed` | 调用方提供的 Capsule 回调抛出异常 |
 
 `http_capsule_feed_result` 是 [`decode_step`](#api-decode-step-h) 实例，`consumed_bytes()` 为本次消费字节数，结果为以下之一：`decode_need_input`（需要更多输入）、`http_capsule_boundary`（仅 `feed_one()`：一个保留 Capsule 在已消费输入内结束）、`decode_complete`（流在 FIN 处干净结束）、`http_capsule_decode_failure`（失败，见 [通用契约](#2-通用契约)）。
@@ -11255,7 +11271,7 @@ public:
 | --- | --- |
 | `all` | 保留全部 Capsule，供通用 Capsule Protocol 读取方处理未知类型 |
 | `datagrams` | 只保留 DATAGRAM Capsule（RFC 9297 §3.5） |
-| `udp_payloads` | 只保留携带 RFC 9298 Context ID 0（UDP 负载）的 DATAGRAM；其他 Context ID 为未知并被丢弃。先检查 Context ID 再应用长度上限；短到放不下 Context ID 的 DATAGRAM 仍被保留，以便读取方按畸形拒绝 |
+| `udp_payloads` | 只保留携带 Context ID 0 的 DATAGRAM；其他 Context ID 被丢弃。读完 ID 即检查 UDP 负载上限 65527 字节（不含变长 ID，RFC 9298 §5），超限时不等待负载。短到放不下 Context ID 的 DATAGRAM 仍被保留，以便读取方按畸形拒绝 |
 
 按 RFC 9297 §3.2，接收方静默跳过不用的 Capsule；被跳过的负载不回调、不缓冲、不受长度上限约束。通常由完成 Capsule 头部的 `feed()` 决定保留策略；若该次调用选择 `udp_payloads` 而 Context ID 尚未读完，则以补齐 Context ID 的调用所选策略为准。
 
@@ -11581,14 +11597,14 @@ inline void consume_websocket_read_frame(http_io_buffer& buffer, std::size_t& pe
 | `websocket_protocol_failure`、`websocket_protocol_failure_close_code(failure)` | 线上帧违规值枚举（`protocol_error = 1002`、`invalid_payload_data = 1007`、`message_too_large = 1009`）及底层 `std::uint16_t` Close 状态码提取函数 |
 | `websocket_frame_kind`、`is_websocket_control_frame_kind(kind)` | 含 `continuation = 0x0` 的原始线上帧类型；`is_websocket_control_frame_kind` 对 `>= 0x8`（`close` / `ping` / `pong`）返回 `true` |
 | `websocket_frame_masking`、`websocket_frame_read_options`、`websocket_frame_header_options` | 掩码方向（`unmasked` / `masked`）、读帧选项（`.permessage_deflate_ = false`、`.masking_ = unmasked`）与写帧头选项（`.final_ = true`、`.rsv1_ = false`、`.masking_ = unmasked`） |
-| `websocket_frame_start`、`decode_websocket_frame_start(first, second, options)` | 校验前 2 字节的 RSV1/RSV2/RSV3、MASK 位与 opcode 组合（仅在 `options.permessage_deflate_` 开启且为非续帧数据帧 `text`/`binary` 时接纳 RSV1，RFC 7692 §6.1）；合法时返回只读 `websocket_frame_start`（无公开构造，提供 `kind()`、`final()`、`compressed()`），否则返回 `std::nullopt` |
-| `encode_websocket_frame_header(output, opcode_bits, payload_size, options)` | 写出 2 / 4 / 10 字节未含掩码键的帧头（续帧传 `opcode_bits = 0`）。空间不足、长度超过 63 位、非法 opcode、对续帧或控制帧设置 RSV1、控制帧分片或超过 125 字节时返回 `0` 且不写入；若选择 `masked`，调用方随后追加 4 字节掩码键与已掩码载荷 |
+| `websocket_frame_start`、`decode_websocket_frame_start(first, second, options)` | 校验前 2 字节的 FIN、RSV1/RSV2/RSV3、MASK 位与 opcode 组合。控制帧不得分片；仅在 `options.permessage_deflate_` 开启且为非续帧数据帧 `text`/`binary` 时接纳 RSV1（RFC 7692 §6.1）。合法时返回只读 `websocket_frame_start`（无公开构造，提供 `kind()`、`final()`、`compressed()`），否则返回 `std::nullopt` |
+| `encode_websocket_frame_header(output, opcode_bits, payload_size, options)` | 写出 2 / 4 / 10 字节未含掩码键的帧头（续帧传 `opcode_bits = 0`）。空间不足、长度超过 63 位、非法 opcode、对续帧或控制帧设置 RSV1、控制帧分片或超过 125 字节、Close 载荷恰为 1 字节时返回 `0` 且不写入；若选择 `masked`，调用方随后追加 4 字节掩码键与已掩码载荷 |
 | `mask_websocket_payload(payload, mask_key)` | 从掩码偏移 0 起原地异或掩码/解掩码。支持任意对齐，键与载荷重叠时使用写入前的键。支持 SSE2/NEON；x64 在 CPU 和操作系统均支持时可对长帧使用 AVX2，不要求调用方启用 AVX2。 |
 | `websocket_close_payload_encode_error`、`websocket_encoded_close_payload`、`encode_websocket_close_payload(code, reason)` | 编码 2 字节大端 `code` + 可选 UTF-8 `reason`（总长上限 125 字节）为内联定长值对象（无公开构造，`bytes() const&` / `text() const&` 均带 `RUVIA_LIFETIMEBOUND` 且 `const&& = delete`）；非法 UTF-8 返回 `invalid_reason`，超 125 字节返回 `reason_too_large` |
 | `websocket_close_payload_failure(payload)` | 校验对端发来的 Close 载荷（空载荷合法；1 字节、超过 125 字节或非法状态码返回 `protocol_error`，非 UTF-8 原因返回 `invalid_payload_data`，合法返回 `std::nullopt`） |
 | `websocket_frame_view`、`websocket_frame_need_input`、`websocket_frame_read_failure`、`websocket_frame_read_result` | 复用 [`decode_step`](#api-decode-step-h) 单步结果模型：`websocket_frame_need_input::missing_bytes()` 在帧头已完整且未超限时给出尚缺字节数（帧头自身不完整时为 `0`）；`websocket_frame_view` 暴露借用 `buffer` 的已解掩码帧（`kind()`、`text()`、`bytes()`、`final()`、`compressed()`）；`websocket_frame_read_failure` 携带 `websocket_protocol_failure` |
 | `consume_websocket_read_frame(buffer, pending_consume)` | 消费上一帧占用的 `pending_consume` 前缀字节并清零 `pending_consume`；`buffer` 排空后按 `websocket_retained_buffer_bytes`（16 KiB）收缩容量 |
-| `websocket_try_read_frame(buffer, pending_consume, message_limit, options)` | 先调用 `consume_websocket_read_frame` 释放上一帧，再单遍校验帧头、控制帧 125 字节上限、数据帧 `message_limit`、Close 载荷并原地解掩码；成功时将整帧线上字节数写入 `pending_consume`（等于 `consumed_bytes()`），返回的 `websocket_frame_view` 借用 `buffer` 直到下一次调用或 `consume_websocket_read_frame()` |
+| `websocket_try_read_frame(buffer, pending_consume, message_limit, options)` | 先调用 `consume_websocket_read_frame` 释放上一帧，再单遍校验帧头、控制帧 125 字节上限、数据帧 `message_limit`、Close 载荷并原地解掩码。控制帧分片或 Close 长度为 1 时无需等到掩码键或载荷即可报告 `protocol_error`。成功时将整帧线上字节数写入 `pending_consume`（等于 `consumed_bytes()`），返回的 `websocket_frame_view` 借用 `buffer` 直到下一次调用或 `consume_websocket_read_frame()` |
 
 ### 13.7 `"ruvia/websocket_handshake_common.h"`
 <a id="api-websocket-handshake-common-h"></a>
@@ -11643,7 +11659,7 @@ using websocket_handshake_validation_result = tl::expected<void, websocket_hands
 | `websocket_handshake_error` | 含义 | `make_http_protocol_error()` 结果 |
 | --- | --- | --- |
 | `invalid_request` | 握手请求不合法：方法、版本、`Connection: Upgrade`、`Upgrade: websocket`、`Sec-WebSocket-Key`（恰好一个、标准 base64 编码的 16 字节随机数，即 24 字符）、扩展或子协议字段语法、需消费的请求正文等任一不满足 | `400`，代码 `invalid_websocket_handshake` |
-| `unsupported_version` | `Sec-WebSocket-Version` 不是 `13` | `400`，代码 `unsupported_websocket_version` |
+| `unsupported_version` | `Sec-WebSocket-Version` 语法合法但不是 `13`；畸形版本属于 `invalid_request` | `400`，代码 `unsupported_websocket_version` |
 | `unsupported_subprotocol` | `require_subprotocol_` 为真且无共同子协议 | `400`，代码 `unsupported_websocket_subprotocol` |
 
 - `make_http_protocol_error(error)`：将拒绝原因映射为 [`http_protocol_error`](#api-http-protocol-h)，供错误响应使用。

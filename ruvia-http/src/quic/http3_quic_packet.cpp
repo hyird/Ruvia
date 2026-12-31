@@ -66,18 +66,12 @@ std::size_t write_quic_version_negotiation_packet(mutable_byte_view output, std:
 }
 
 std::size_t write_http3_quic_stateless_reset(const http3_quic_stateless_reset_token& token, byte_view random_bytes, mutable_byte_view output, std::size_t max_packet_bytes) noexcept {
-    constexpr std::size_t min_packet_bytes = 1 + NGTCP2_MIN_STATELESS_RESET_RANDLEN + NGTCP2_STATELESS_RESET_TOKENLEN;
+    // ngtcp2 sets the fixed bits in the first random byte and truncates
+    // the prefix to leave room for the token (RFC 9000 §10.3).
     const std::size_t bound = (std::min)(output.size(), max_packet_bytes);
-    if (bound < min_packet_bytes || random_bytes.size() < NGTCP2_MIN_STATELESS_RESET_RANDLEN) {
-        return 0;
-    }
-    const std::size_t random_len = (std::min)(random_bytes.size(), bound - 1 - NGTCP2_STATELESS_RESET_TOKENLEN);
-    if (random_len < NGTCP2_MIN_STATELESS_RESET_RANDLEN) {
-        return 0;
-    }
     ngtcp2_stateless_reset_token native_token{};
     std::memcpy(native_token.data, token.data(), token.size());
-    const auto written = ngtcp2_pkt_write_stateless_reset2(reinterpret_cast<std::uint8_t*>(output.data()), bound, &native_token, reinterpret_cast<const std::uint8_t*>(random_bytes.data()), random_len);
+    const auto written = ngtcp2_pkt_write_stateless_reset2(reinterpret_cast<std::uint8_t*>(output.data()), bound, &native_token, reinterpret_cast<const std::uint8_t*>(random_bytes.data()), random_bytes.size());
     return written > 0 ? static_cast<std::size_t>(written) : 0;
 }
 
