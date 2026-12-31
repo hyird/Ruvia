@@ -230,18 +230,18 @@ private:
 };
 
 struct pool_client final {
-    ruvia::worker_pool pool_{{.loop_count_ = 1}};
+    ruvia::worker_pool pool_{{.worker_count_ = 1}};
     ruvia::redis_client client_;
 
     explicit pool_client(const ruvia::redis_config& cfg) :
-        client_(pool_.loop(0), cfg) {
+        client_(pool_.worker(0), cfg) {
         pool_.start();
     }
     ~pool_client() {
         pool_.join();
     }
     auto submit(ruvia::task<void> task) {
-        return pool_.loop(0).submit(std::move(task)).take_value();
+        return pool_.worker(0).submit(std::move(task)).take_value();
     }
 };
 
@@ -350,11 +350,11 @@ TEST(Ruvia, redis_client_handle_options_and_cancellation_groups) {
 TEST(Ruvia, redis_client_affinity_results_subtree_copy_and_config_guards) {
     {
         redis_peer peer;
-        ruvia::worker_pool pool({.loop_count_ = 2});
-        ruvia::redis_client client(pool.loop(0), peer.config());
+        ruvia::worker_pool pool({.worker_count_ = 2});
+        ruvia::redis_client client(pool.worker(0), peer.config());
         pool.start();
-        EXPECT_THROW(pool.loop(1).submit(client.connect()).take_value().take_value(), std::logic_error);
-        pool.loop(0).submit(check_commands(client)).take_value().take_value();
+        EXPECT_THROW(pool.worker(1).submit(client.connect()).take_value().take_value(), std::logic_error);
+        pool.worker(0).submit(check_commands(client)).take_value().take_value();
         pool.request_stop();
         pool.join();
     }
@@ -366,15 +366,15 @@ TEST(Ruvia, redis_client_affinity_results_subtree_copy_and_config_guards) {
 
     const ruvia::redis_config dns_cfg{.host_ = "localhost", .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}};
     {
-        ruvia::worker_pool no_bp({.loop_count_ = 1, .blocking_pool_ = static_cast<ruvia::blocking_pool*>(nullptr)});
-        EXPECT_THROW((void)ruvia::redis_client(no_bp.loop(0), dns_cfg), std::invalid_argument);
+        ruvia::worker_pool no_bp({.worker_count_ = 1, .blocking_pool_ = static_cast<ruvia::blocking_pool*>(nullptr)});
+        EXPECT_THROW((void)ruvia::redis_client(no_bp.worker(0), dns_cfg), std::invalid_argument);
         no_bp.join();
     }
     {
         ruvia::blocking_pool lookups({.thread_count_ = 1});
-        ruvia::worker_pool pool({.loop_count_ = 1, .blocking_pool_ = &lookups});
+        ruvia::worker_pool pool({.worker_count_ = 1, .blocking_pool_ = &lookups});
         {
-            ruvia::redis_client ok(pool.loop(0), dns_cfg), idle(pool.loop(0), {.host_ = "127.0.0.1"});
+            ruvia::redis_client ok(pool.worker(0), dns_cfg), idle(pool.worker(0), {.host_ = "127.0.0.1"});
             auto discarded = idle.connect();
             (void)discarded;
             EXPECT_THROW((void)idle.executor(), std::logic_error);
@@ -384,7 +384,7 @@ TEST(Ruvia, redis_client_affinity_results_subtree_copy_and_config_guards) {
                  "cher.example",
                  "host:6379"}) {
             try {
-                (void)ruvia::redis_client(pool.loop(0), {.host_ = std::string(host)});
+                (void)ruvia::redis_client(pool.worker(0), {.host_ = std::string(host)});
                 ADD_FAILURE() << host;
             } catch (const std::invalid_argument& err) {
                 EXPECT_EQ(std::string_view(err.what()), "redis host is invalid");
@@ -539,7 +539,7 @@ TEST(Ruvia, redis_reply_and_depth_budgets_across_coalesced_and_malformed_frames)
     };
     for (const auto& tc : std::array{budget_case{"$128\r\n" + std::string(128, 'v') + "\r\n", 7, std::nullopt, true, false}, budget_case{"*1048576\r\n", 1024, std::nullopt, false, false}, budget_case{nested_300, 1024, std::nullopt, false, false}, budget_case{"*1\r\n*1\r\n*1\r\n*1\r\n*1\r\n", std::nullopt, 4, false, false}, budget_case{"*1\r\n*1\r\n*1\r\n*1\r\n+PONG\r\n", std::nullopt, 4, false, true}}) {
         decltype(auto) io = ruvia::test::new_test_io_context();
-        ruvia::event_loop_attachment worker(io);
+        ruvia::worker_attachment worker(io);
         redis_client_test::scripted_redis_peer peer({tc.reply_});
         auto cfg = ruvia::test::redis_peer_config(peer.port());
         if (tc.bytes_) {
@@ -548,7 +548,7 @@ TEST(Ruvia, redis_reply_and_depth_budgets_across_coalesced_and_malformed_frames)
         if (tc.depth_) {
             cfg.max_array_depth_ = *tc.depth_;
         }
-        ruvia::redis_client client(worker.loop(), cfg);
+        ruvia::redis_client client(worker.worker(), cfg);
         ruvia::test::drive_backend_client(worker, client, [tc](ruvia::redis_client& c) -> ruvia::task<void> {
             if (!tc.ok_) {
                 co_await expect_redis_error(tc.get_ ? c.executor().command("GET", "large") : c.executor().command("PING"), ruvia::backend_error_code::protocol_error);
@@ -634,10 +634,10 @@ TEST(Ruvia, redis_client_stop_shutdown_and_auth_retirement) {
         auto cfg = peer.config();
         cfg.password_ = "stall-authentication";
         asio::io_context io;
-        ruvia::event_loop_attachment att(io);
-        ruvia::redis_client client(att.loop(), cfg);
+        ruvia::worker_attachment att(io);
+        ruvia::redis_client client(att.worker(), cfg);
         bool cancelled = false;
-        auto root = att.loop().submit([](ruvia::redis_client& c, bool& f) -> ruvia::task<void> {
+        auto root = att.worker().submit([](ruvia::redis_client& c, bool& f) -> ruvia::task<void> {
             try {
                 co_await c.connect();
             } catch (const ruvia::redis_error&) {
@@ -694,8 +694,8 @@ TEST(Ruvia, redis_client_connect_options_startup_limits_and_preflight) {
             cfg.database_ = select ? 1 : 0;
             cfg.connect_timeout_ = cfg.command_timeout_ = 5s;
             ruvia::stop_source stop;
-            ruvia::worker_pool pool({.loop_count_ = 1});
-            ruvia::redis_client client(pool.loop(0), cfg);
+            ruvia::worker_pool pool({.worker_count_ = 1});
+            ruvia::redis_client client(pool.worker(0), cfg);
             ruvia::operation_options opts{.timeout_ = cancel ? 5s : 100ms, .stop_token_ = stop.token()};
             auto cold = client.connect(opts);
             opts = {};
@@ -704,7 +704,7 @@ TEST(Ruvia, redis_client_connect_options_startup_limits_and_preflight) {
             }
             const auto t0 = std::chrono::steady_clock::now();
             pool.start();
-            auto conn = pool.loop(0).submit(std::move(cold)).take_value();
+            auto conn = pool.worker(0).submit(std::move(cold)).take_value();
             peer.wait_for_blocked_command();
             if (cancel) {
                 stop.request_stop();
@@ -718,7 +718,7 @@ TEST(Ruvia, redis_client_connect_options_startup_limits_and_preflight) {
             const auto dt = std::chrono::steady_clock::now() - t0;
             EXPECT_TRUE(cancel || (dt >= 100ms && dt < 2s));
             EXPECT_EQ(code, cancel ? ruvia::backend_error_code::cancelled : ruvia::backend_error_code::timeout);
-            pool.loop(0).submit(client.shutdown()).take_value().take_value();
+            pool.worker(0).submit(client.shutdown()).take_value().take_value();
             pool.request_stop();
             pool.join();
         }

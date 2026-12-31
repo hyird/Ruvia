@@ -135,48 +135,58 @@ public:
 private:
     struct pending_type final {};
     struct consumed_type final {};
-    struct unit_type final {};
-    using storage_type = std::conditional_t<std::is_void_v<t_type>, unit_type, t_type>;
 
     struct suspended_type final {
         std::coroutine_handle<> continuation_;
     };
 
-    struct ready_before_suspend_type final {
-        ready_before_suspend_type() noexcept
-            requires std::is_void_v<t_type>
-        = default;
-
-        explicit ready_before_suspend_type(storage_type&& value) noexcept(std::is_nothrow_move_constructible_v<storage_type>) :
+    template <typename value_type>
+    struct ready_before_suspend_storage final {
+        explicit ready_before_suspend_storage(value_type&& value) noexcept(std::is_nothrow_move_constructible_v<value_type>) :
             value_(std::move(value)) {}
-
-        [[no_unique_address]] storage_type value_{};
+        value_type value_;
     };
 
-    struct ready_after_suspend_type final {
-        explicit ready_after_suspend_type(std::coroutine_handle<> continuation) noexcept
-            requires std::is_void_v<t_type>
-            :
-            continuation_(continuation) {}
-
-        ready_after_suspend_type(std::coroutine_handle<> continuation, storage_type&& value) noexcept(std::is_nothrow_move_constructible_v<storage_type>) :
+    template <typename value_type>
+    struct ready_after_suspend_storage final {
+        ready_after_suspend_storage(std::coroutine_handle<> continuation, value_type&& value) noexcept(std::is_nothrow_move_constructible_v<value_type>) :
             continuation_(continuation),
             value_(std::move(value)) {}
-
         std::coroutine_handle<> continuation_;
-        [[no_unique_address]] storage_type value_{};
+        value_type value_;
     };
+
+    struct ready_before_suspend_void final {};
+
+    struct ready_after_suspend_void final {
+        explicit ready_after_suspend_void(std::coroutine_handle<> continuation) noexcept :
+            continuation_(continuation) {}
+        std::coroutine_handle<> continuation_;
+    };
+
+    using ready_before_suspend_type = std::conditional_t<std::is_void_v<t_type>, ready_before_suspend_void, ready_before_suspend_storage<t_type>>;
+    using ready_after_suspend_type = std::conditional_t<std::is_void_v<t_type>, ready_after_suspend_void, ready_after_suspend_storage<t_type>>;
 
     using state_type = std::variant<pending_type, suspended_type, ready_before_suspend_type, ready_after_suspend_type, consumed_type>;
 
     t_type take_value_impl() noexcept(std::is_void_v<t_type> || std::is_nothrow_move_constructible_v<t_type>) {
-        if (auto* ready = std::get_if<ready_before_suspend_type>(&state_)) {
-            return consume(ready->value_);
+        if constexpr (std::is_void_v<t_type>) {
+            if (std::holds_alternative<ready_before_suspend_type>(state_) || std::holds_alternative<ready_after_suspend_type>(state_)) {
+                state_.template emplace<consumed_type>();
+                return;
+            }
+            std::terminate();
+        } else {
+            if (auto* ready = std::get_if<ready_before_suspend_type>(&state_)) {
+                const mark_consumed consumed{state_};
+                return t_type(std::move(ready->value_));
+            }
+            if (auto* ready = std::get_if<ready_after_suspend_type>(&state_)) {
+                const mark_consumed consumed{state_};
+                return t_type(std::move(ready->value_));
+            }
+            std::terminate();
         }
-        if (auto* ready = std::get_if<ready_after_suspend_type>(&state_)) {
-            return consume(ready->value_);
-        }
-        std::terminate();
     }
 
     struct mark_consumed final {
@@ -190,15 +200,7 @@ private:
         state_type& state_;
     };
 
-    // Marks the state consumed once the return value is constructed.
-    t_type consume([[maybe_unused]] storage_type& value) noexcept(std::is_void_v<t_type> || std::is_nothrow_move_constructible_v<t_type>) {
-        const mark_consumed consumed{state_};
-        if constexpr (!std::is_void_v<t_type>) {
-            return t_type(std::move(value));
-        }
-    }
-
-    state_type state_;
+    state_type state_{pending_type{}};
 };
 
 }  // namespace ruvia

@@ -36,7 +36,7 @@ TEST(NewRedisCapabilities, LiveDisabledBlockingPoolAndRepositoryKeys) {
     }
 
     decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment attachment(io, {.queue_capacity_ = 16});
+    worker_attachment attachment(io, {.queue_capacity_ = 16});
     redis_config config{
         .host_ = "127.0.0.1",
         .port_ = *port,
@@ -44,7 +44,7 @@ TEST(NewRedisCapabilities, LiveDisabledBlockingPoolAndRepositoryKeys) {
         .pool_size_per_worker_ = 1,
         .blocking_pool_size_per_worker_ = 0,
     };
-    redis_client client(attachment.loop(), config);
+    redis_client client(attachment.worker(), config);
 
     test::drive_backend_client(attachment, client, [](redis_client& ready) -> task<void> {
         const auto redis = ready.executor();

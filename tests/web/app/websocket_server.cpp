@@ -7,12 +7,12 @@
 
 #include "request_stream_fixture.h"
 #include "ruvia/borrowed_text.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/websocket_handshake.h"
 #include "ruvia/websocket_protocol.h"
+#include "ruvia/worker_ref.h"
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_connection.h"
 #include "support/http2_hpack_fixture.h"
@@ -704,7 +704,7 @@ ruvia::task<void> exercise(ruvia::http_client& client, const target& dst, ruvia:
     }
 }
 
-ruvia::task<void> run_protocol(asio::io_context& io, const ruvia::event_loop_ref& loop, ruvia::http_client_versions protocol) {
+ruvia::task<void> run_protocol(asio::io_context& io, const ruvia::worker_ref& loop, ruvia::http_client_versions protocol) {
     ruvia::test::tcp_port_reservation plain(io), secure(io);
     ruvia::test::udp_port_reservation udp(io);
     const ruvia::test::tls_identity identity("localhost", "DNS:localhost,IP:127.0.0.1");
@@ -758,7 +758,7 @@ ruvia::task<void> run_protocol(asio::io_context& io, const ruvia::event_loop_ref
 
 void exercise_protocol(ruvia::http_client_versions protocol) {
     ruvia::blocking_pool prep({.thread_count_ = 1});
-    ruvia::test::run_on_loop([protocol](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref&) {
+    ruvia::test::run_on_loop([protocol](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref&) {
         return run_protocol(io, loop, protocol);
     }, {.blocking_pool_ = &prep});
 }

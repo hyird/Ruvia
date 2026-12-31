@@ -28,7 +28,7 @@
 #include "ruvia/client_tls.h"
 #include "ruvia/db_result.h"
 #include "ruvia/decimal_text.h"
-#include "ruvia/event_loop_ref.h"
+#include "ruvia/worker_ref.h"
 #include "sql/execution/db_pipeline.h"
 #include "sql/execution/db_pool.h"
 #include "sql/execution/db_slot_socket.h"

@@ -266,9 +266,9 @@ TEST(NewSqlCapabilities, LivePostgresRowTryGetPageUnnestSessionAndListener) {
     }
 
     decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment attachment(io, {.queue_capacity_ = 16});
-    db_client client(attachment.loop(), *config);
-    pg_listener listener(attachment.loop(), *config);
+    worker_attachment attachment(io, {.queue_capacity_ = 16});
+    db_client client(attachment.worker(), *config);
+    pg_listener listener(attachment.worker(), *config);
 
     test::drive_backend_client(attachment, client, [&](db_client& ready) -> task<void> {
         const auto db = ready.executor();
@@ -408,7 +408,7 @@ TEST(NewSqlCapabilities, LivePostgresRowTryGetPageUnnestSessionAndListener) {
 }
 
 TEST(NewSqlCapabilities, PgListenerColdTasksRetireWithOwner) {
-    test::run_on_loop([](const event_loop_ref& loop) -> task<void> {
+    test::run_on_loop([](const worker_ref& loop) -> task<void> {
         const db_config config{.driver_ = db_driver::postgresql, .tls_ = {.mode_ = client_tls_mode::disabled}};
         std::optional<pg_listener> listener(std::in_place, loop, config);
         const auto channel = test::isolated_name("ruvia_cold");
@@ -434,7 +434,7 @@ TEST(NewSqlCapabilities, PgListenerTlsPreparationHonorsCancellationAndDeadline) 
         .driver_ = db_driver::postgresql,
         .tls_ = {.mode_ = client_tls_mode::verify_identity, .ca_file_ = directory.path() / "missing-ca.pem"},
     };
-    const auto exercise = [&config](const event_loop_ref& loop, const worker_ref& worker) -> task<void> {
+    const auto exercise = [&config](const worker_ref& loop, const worker_ref& worker) -> task<void> {
         for (const bool cancel : {true, false}) {
             // Hold the only offload thread until the TLS read is cancelled or
             // expires. The missing CA must not turn that outcome into a generic
@@ -478,7 +478,7 @@ TEST(NewSqlCapabilities, PgListenerReceiveCancellationAndConfiguredReadDeadline)
     test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false);
     auto config = peer.config();
     config.read_timeout_ = std::chrono::milliseconds(250);
-    test::run_on_loop([&config](const event_loop_ref& loop, const worker_ref& worker) -> task<void> {
+    test::run_on_loop([&config](const worker_ref& loop, const worker_ref& worker) -> task<void> {
         pg_listener listener(loop, config);
         co_await listener.connect();
         task_group group(worker);
@@ -517,7 +517,7 @@ TEST(NewSqlCapabilities, PgListenerUndrainedCommandRequiresReconnect) {
         {{.column_ = "", .command_ = "LISTEN", .deferred_ = true}},
         {{.column_ = "", .command_ = "LISTEN"}, {.column_ = "", .error_ = "rejected"}, {.column_ = "", .command_ = "UNLISTEN", .deferred_ = true}},
     });
-    test::run_on_loop([&peer](const event_loop_ref& loop, const worker_ref& worker) -> task<void> {
+    test::run_on_loop([&peer](const worker_ref& loop, const worker_ref& worker) -> task<void> {
         const auto channel = test::isolated_name("ruvia_interrupt");
         pg_listener listener(loop, peer.config());
         co_await listener.connect();
@@ -574,8 +574,8 @@ TEST(NewSqlCapabilities, PgListenerForeignCloseCancelAndWorkerStop) {
         SCOPED_TRACE(static_cast<int>(current));
         test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, current == stage::connect);
         decltype(auto) io = test::new_test_io_context();
-        event_loop_attachment attachment(io, {.queue_capacity_ = 8});
-        const auto loop = attachment.loop();
+        worker_attachment attachment(io, {.queue_capacity_ = 8});
+        const auto loop = attachment.worker();
         pg_listener listener(loop, peer.config());
         std::promise<void> suspended;
         auto started = suspended.get_future();
@@ -680,9 +680,9 @@ TEST(NewSqlCapabilities, LiveSessionInvalidatesCommittedButNotRejectedWrites) {
         GTEST_SKIP() << "Set QUERY_PG_PORT to run live session cache tests";
     }
     decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment attachment(io);
-    db_client writer(attachment.loop(), *config);
-    db_client client(attachment.loop(), *config, std::make_shared<query_cache_test::memory_query_cache_store>(), {});
+    worker_attachment attachment(io);
+    db_client writer(attachment.worker(), *config);
+    db_client client(attachment.worker(), *config, std::make_shared<query_cache_test::memory_query_cache_store>(), {});
     test::drive_backend_client(attachment, writer, [&client](db_client& connected) -> task<void> {
         const auto outside = connected.executor();
         const auto first = test::isolated_name("ruvia_session_committed");
@@ -812,9 +812,9 @@ TEST(NewSqlCapabilities, LivePostgreSqlStreamStartErrorAndWriteInvalidation) {
     }
 
     decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment attachment(io, {.queue_capacity_ = 16});
+    worker_attachment attachment(io, {.queue_capacity_ = 16});
     auto store = make_memory_query_cache_store();
-    db_client client(attachment.loop(), *config, store, {.duration_ = std::chrono::seconds(60)});
+    db_client client(attachment.worker(), *config, store, {.duration_ = std::chrono::seconds(60)});
 
     test::drive_backend_client(attachment, client, [&](db_client& ready) -> task<void> {
         const auto db = ready.executor();

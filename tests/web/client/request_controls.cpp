@@ -21,7 +21,6 @@
 #include "http_server_fixture.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/context.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_content_coding.h"
@@ -32,6 +31,7 @@
 #include "ruvia/router.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task_group.h"
+#include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
 #ifdef RUVIA_ENABLE_HTTP2
@@ -471,10 +471,10 @@ TEST(Ruvia, http_client_ipv6_dial_target_preserves_logical_authority) {
     const auto authority = "[2001:db8::1]:" + std::to_string(port);
     const auto logical_url = "http://" + authority;
     std::string received;
-    ruvia::event_loop_attachment attachment(io);
-    const auto loop = attachment.loop();
-    ruvia::test::run_worker_tasks(attachment, [](asio::ip::tcp::acceptor& acc, ruvia::event_loop_ref loop_ref, const std::string& url, const std::string& auth, std::uint16_t p, std::string& recv) -> ruvia::task<void> {
-        ruvia::worker_signal done(loop_ref.worker());
+    ruvia::worker_attachment attachment(io);
+    const auto loop = attachment.worker();
+    ruvia::test::run_worker_tasks(attachment, [](asio::ip::tcp::acceptor& acc, ruvia::worker_ref loop_ref, const std::string& url, const std::string& auth, std::uint16_t p, std::string& recv) -> ruvia::task<void> {
+        ruvia::worker_signal done(loop_ref);
         bool finished = false;
         std::exception_ptr peer_err;
         asio::co_spawn(acc.get_executor(), [](asio::ip::tcp::acceptor& a, std::string& r) -> asio::awaitable<void> {
@@ -515,7 +515,7 @@ TEST(Ruvia, http_client_dial_and_dns_ports_reject_invalid_original_integer_domai
         EXPECT_THROW(cfg.dial_port_ = invalid, std::invalid_argument);
         EXPECT_THROW(((void)ruvia::http_client_config{.base_url_ = "http://127.0.0.1:8001", .dial_port_ = invalid}), std::invalid_argument);
     }
-    ruvia::test::run_on_loop([](const ruvia::event_loop_ref& loop) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([](const ruvia::worker_ref& loop) -> ruvia::task<void> {
         EXPECT_THROW((void)ruvia::http_client(loop, {.base_url_ = "http://127.0.0.1:8001", .dial_port_ = 0}), std::invalid_argument);
         co_await with_http_client(loop, {.base_url_ = "http://127.0.0.1:8001"}, [](ruvia::http_client& client) -> ruvia::task<void> {
             const auto origin = client.executor();
@@ -668,8 +668,8 @@ TEST(Ruvia, http1_client_generic_upgrade_tunnel_rejection_and_invalid_switch) {
 TEST(Ruvia, http1_client_empty_accept_encoding_requests_identity) {
     const std::string representation(4096, 'r');
     std::vector<std::optional<std::string>> received_encodings;
-    ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
-        return [](asio::io_context& io_ref, ruvia::event_loop_ref loop_ref, ruvia::worker_ref worker_val, const std::string& rep, std::vector<std::optional<std::string>>& encs) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        return [](asio::io_context& io_ref, ruvia::worker_ref loop_ref, ruvia::worker_ref worker_val, const std::string& rep, std::vector<std::optional<std::string>>& encs) -> ruvia::task<void> {
             ruvia::test::tcp_port_reservation port(io_ref);
             ruvia::router routes(worker_val);
             routes.add("GET", "/representation", [&](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {

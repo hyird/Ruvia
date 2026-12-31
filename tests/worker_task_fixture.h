@@ -19,9 +19,9 @@
 #endif
 
 #include "ruvia/asio_bridge.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
+#include "ruvia/worker_ref.h"
 
 namespace ruvia::test {
 
@@ -110,7 +110,7 @@ template <std::size_t count>
 // The root task holds the loop's retirement open, so a test may stop the
 // attachment while its roots still run; the loop retires once they joined.
 template <std::size_t count>
-[[nodiscard]] inline task<void> join_worker_tasks_then_stop(event_loop_attachment& attachment, const worker_ref& worker, std::array<task<void>, count> tasks, bool& joined) {
+[[nodiscard]] inline task<void> join_worker_tasks_then_stop(worker_attachment& attachment, const worker_ref& worker, std::array<task<void>, count> tasks, bool& joined) {
     std::exception_ptr failure;
     try {
         co_await join_worker_tasks(worker, std::move(tasks));
@@ -124,13 +124,13 @@ template <std::size_t count>
     }
 }
 
-// Runs the roots on the attached loop, stops the attachment once they have
-// joined, and drives the context until the loop retires.
+// Runs the roots on the attached worker, stops the attachment once they have
+// joined, and drives the context until the worker retires.
 template <typename... task_types>
-inline void run_worker_tasks(event_loop_attachment& attachment, task_types&&... tasks) {
+inline void run_worker_tasks(worker_attachment& attachment, task_types&&... tasks) {
     bool joined = false;
-    const auto loop = attachment.loop();
-    auto root = loop.submit(join_worker_tasks_then_stop(attachment, loop.worker(), std::array<task<void>, sizeof...(task_types)>{std::forward<task_types>(tasks)...}, joined)).take_value();
+    const auto worker = attachment.worker();
+    auto root = worker.submit(join_worker_tasks_then_stop(attachment, worker, std::array<task<void>, sizeof...(task_types)>{std::forward<task_types>(tasks)...}, joined)).take_value();
     attachment.run();
     if (!joined) {
         throw std::logic_error("worker owner stopped before root tasks joined");
@@ -139,22 +139,21 @@ inline void run_worker_tasks(event_loop_attachment& attachment, task_types&&... 
 }
 
 // Attaches an io_context, runs a single coroutine factory on its worker,
-// requests stop on exit (normal or exceptional), drains the loop, and rethrows.
+// requests stop on exit (normal or exceptional), drains the worker, and rethrows.
 template <typename factory_type>
-inline void run_on_loop(factory_type&& factory, event_loop_attachment_options options = {.queue_capacity_ = 8}) {
+inline void run_on_loop(factory_type&& factory, worker_attachment_options options = {.queue_capacity_ = 8}) {
     decltype(auto) io = new_test_io_context();
-    event_loop_attachment attachment(io, std::move(options));
-    const auto loop = attachment.loop();
-    const auto worker = loop.worker();
+    worker_attachment attachment(io, std::move(options));
+    const auto worker = attachment.worker();
     auto invoke = [&]() -> task<void> {
-        if constexpr (std::is_invocable_v<factory_type&, asio::io_context&, event_loop_attachment&, const event_loop_ref&, const worker_ref&>) {
-            return factory(io, attachment, loop, worker);
-        } else if constexpr (std::is_invocable_v<factory_type&, asio::io_context&, const event_loop_ref&, const worker_ref&>) {
-            return factory(io, loop, worker);
-        } else if constexpr (std::is_invocable_v<factory_type&, const event_loop_ref&, const worker_ref&>) {
-            return factory(loop, worker);
+        if constexpr (std::is_invocable_v<factory_type&, asio::io_context&, worker_attachment&, const worker_ref&, const worker_ref&>) {
+            return factory(io, attachment, worker, worker);
+        } else if constexpr (std::is_invocable_v<factory_type&, asio::io_context&, const worker_ref&, const worker_ref&>) {
+            return factory(io, worker, worker);
+        } else if constexpr (std::is_invocable_v<factory_type&, const worker_ref&, const worker_ref&>) {
+            return factory(worker, worker);
         } else {
-            return factory(loop);
+            return factory(worker);
         }
     };
     run_worker_tasks(attachment, invoke());

@@ -19,7 +19,7 @@ namespace pipeline_test {
 using peer_type = ruvia::test::backend_startup_peer;
 
 template <typename callback_type>
-inline void run_prepared(ruvia::db_driver driver, ruvia::event_loop_attachment_options options, callback_type&& callback) {
+inline void run_prepared(ruvia::db_driver driver, ruvia::worker_attachment_options options, callback_type&& callback) {
     const auto* variable = driver == ruvia::db_driver::postgresql ? "RUVIA_PG_PREPARED_PORT" : "RUVIA_MARIA_PREPARED_PORT";
     const auto config = ruvia::test::live_db_config(variable, driver);
     if (!config) {

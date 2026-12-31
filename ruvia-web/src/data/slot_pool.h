@@ -81,12 +81,12 @@ public:
     [[nodiscard]] std::size_t await_resume();
 
     void set_on_leave(void (*callback)(void*) noexcept, void* context) noexcept {
-        acquire_.set_on_leave(callback, context);
+        pool_lease_access::set_on_leave(acquire_, callback, context);
     }
     template <auto fn, typename target_type>
         requires(std::is_object_v<target_type> && std::is_nothrow_invocable_v<decltype(fn), target_type&>)
     void set_on_leave(target_type& target RUVIA_LIFETIME_CAPTURE_BY_THIS) noexcept {
-        acquire_.set_on_leave<fn>(target);
+        pool_lease_access::set_on_leave<fn>(acquire_, target);
     }
     template <auto fn, typename target_type>
         requires(!std::is_lvalue_reference_v<target_type>)

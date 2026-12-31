@@ -109,11 +109,11 @@ ruvia::task<void> stop_after_delay(ruvia::worker_ref w, ruvia::stop_source* stop
     stop_on_foreign_thread(*stop);
 }
 
-ruvia::task<void> run_dispatch_and_client_aliases(asio::io_context& io, const ruvia::event_loop_ref& loop) {
+ruvia::task<void> run_dispatch_and_client_aliases(asio::io_context& io, const ruvia::worker_ref& loop) {
     ruvia::test::tcp_port_reservation port(io);
     const std::string origin = "http://127.0.0.1:" + std::to_string(port.endpoint().port());
     ruvia::http_client first(loop, {.base_url_ = origin, .versions_ = {.http2_ = false}}), second(loop, {.base_url_ = origin, .versions_ = {.http2_ = false}});
-    ruvia::router routes(loop.worker());
+    ruvia::router routes(loop);
     unsigned errors = 0, single_shot = 0, conn_failures = 0;
     routes.install(ruvia::bind_http_client("one", first)).install(ruvia::bind_http_client("two", second)).install(ruvia::bind_http_client("default", first));
     EXPECT_THROW(routes.install(ruvia::bind_http_client("one", second)), std::invalid_argument);
@@ -296,9 +296,9 @@ template <typename m>
 concept any_mw_value_accepted = requires(ruvia::application& a, m&& v) { a.use(std::move(v)); } || requires(ruvia::router& r, m&& v) { r.use(std::move(v)); } || requires(ruvia::router& r, m&& v) { r.get("/api", &parameter, std::move(v)); } || requires(ruvia::route_group<>& g, m&& v) { g.use(std::move(v)); } || requires(ruvia::route_group<>& g, m&& v) { g.get("/items", &parameter, std::move(v)); } || requires(ruvia::router& r, m&& v) { r.group("/api", std::move(v)); } || requires(ruvia::route_group<>& g, m&& v) { g.group("/v1", std::move(v)); };
 static_assert(!any_mw_value_accepted<move_only_header_middleware> && mw_value_accepted<conditional_throw_copyable_middleware>);
 
-ruvia::task<void> run_live_route_predicates(asio::io_context& io, const ruvia::event_loop_ref& loop) {
+ruvia::task<void> run_live_route_predicates(asio::io_context& io, const ruvia::worker_ref& loop) {
     std::string_view admin = "console", subscription = "feed";
-    ruvia::router routes(loop.worker());
+    ruvia::router routes(loop);
     auto group = routes.group("/:path", ruvia::where("path", [&admin](std::string_view value) {
         return value == admin;
     }));
@@ -351,8 +351,8 @@ ruvia::task<void> run_live_route_predicates(asio::io_context& io, const ruvia::e
     });
 }
 
-ruvia::task<void> run_freeze_ambiguity_and_rollback(asio::io_context& io, const ruvia::event_loop_ref& loop) {
-    const auto worker = loop.worker();
+ruvia::task<void> run_freeze_ambiguity_and_rollback(asio::io_context& io, const ruvia::worker_ref& loop) {
+    const auto worker = loop;
     EXPECT_THROW((void)ruvia::where("id", nullptr), std::invalid_argument);
     for (const auto path : {"/items", "/items/:other", "/items/:id/:id"}) {
         ruvia::router invalid(worker);
@@ -435,8 +435,8 @@ ruvia::task<void> run_freeze_ambiguity_and_rollback(asio::io_context& io, const 
     });
 }
 
-ruvia::task<void> run_cold_dispatch_cancellation(asio::io_context& io, const ruvia::event_loop_ref& loop) {
-    const auto worker = loop.worker();
+ruvia::task<void> run_cold_dispatch_cancellation(asio::io_context& io, const ruvia::worker_ref& loop) {
+    const auto worker = loop;
     asio::ip::tcp::acceptor acc(io, {asio::ip::address_v4::loopback(), 0});
     asio::ip::tcp::socket peer(io);
     peer.connect(acc.local_endpoint());
@@ -473,8 +473,8 @@ ruvia::task<void> dispatch_deferred(ruvia::router& dr, ruvia::request_stream& rs
     rs.response().overrides().header("X-Published-Policy", "later");
 }
 
-ruvia::task<void> run_representation_policy_and_rate_limit(asio::io_context& io, const ruvia::event_loop_ref& loop) {
-    const auto worker = loop.worker();
+ruvia::task<void> run_representation_policy_and_rate_limit(asio::io_context& io, const ruvia::worker_ref& loop) {
+    const auto worker = loop;
     {
         ruvia::router inv(worker);
         EXPECT_THROW(inv.set_rate_limit({.rule_ = {.max_requests_ = 0, .window_ = 1s}}), std::invalid_argument);
@@ -549,10 +549,10 @@ ruvia::task<void> run_representation_policy_and_rate_limit(asio::io_context& io,
     });
 }
 
-ruvia::task<void> run_upgrades(asio::io_context& io, const ruvia::event_loop_ref& loop) {
+ruvia::task<void> run_upgrades(asio::io_context& io, const ruvia::worker_ref& loop) {
     std::string calls;
     unsigned errors = 0;
-    ruvia::router routes(loop.worker());
+    ruvia::router routes(loop);
     routes.on_error([&errors](ruvia::context&, ruvia::http_error_view err) -> ruvia::task<ruvia::http_response> {
         ++errors;
         co_return ruvia::response::text("router error", {.status_ = err.status()});
@@ -635,10 +635,10 @@ ruvia::task<void> run_upgrades(asio::io_context& io, const ruvia::event_loop_ref
     });
 }
 
-ruvia::task<void> run_buffered_body_operations(asio::io_context& io, const ruvia::event_loop_ref& loop) {
+ruvia::task<void> run_buffered_body_operations(asio::io_context& io, const ruvia::worker_ref& loop) {
     unsigned phase = 0, rejected = 0, prestopped = 0, interruptions = 0, unexpected_route_calls = 0;
     std::size_t terminated_dispatches = 0;
-    ruvia::router routes(loop.worker());
+    ruvia::router routes(loop);
     routes.add("POST", "/buffered", [&](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         rejected += throws_invalid_arg([&] {
             (void)c.body().read_text({.timeout_ = 0ms});
@@ -700,15 +700,15 @@ ruvia::task<void> run_buffered_body_operations(asio::io_context& io, const ruvia
     EXPECT_TRUE(rejected == 3U * target_count && prestopped == target_count && interruptions == 2U * target_count && terminated_dispatches == target_count && unexpected_route_calls == 0U);
 }
 
-ruvia::task<void> run_connect_protocol_validation_and_body_quota_accounting(asio::io_context& io, const ruvia::event_loop_ref& loop) {
-    ruvia::worker_signal chunk_read(loop.worker());
+ruvia::task<void> run_connect_protocol_validation_and_body_quota_accounting(asio::io_context& io, const ruvia::worker_ref& loop) {
+    ruvia::worker_signal chunk_read(loop);
     bool c1_done = false, c2_done = false;
-    ruvia::router routes(loop.worker());
+    ruvia::router routes(loop);
     const auto noop_tunnel = [](ruvia::upgraded_context&, ruvia::http_tunnel&) -> ruvia::task<void> {
         co_return;
     };
     {
-        ruvia::router plain(loop.worker());
+        ruvia::router plain(loop);
         const ruvia::http_tunnel_route_config datagrams{.datagrams_ = true};
         plain.connect("echo.test:443", noop_tunnel, scoped_header{}, datagrams);
         EXPECT_THROW(plain.freeze(), std::invalid_argument);
@@ -755,7 +755,7 @@ ruvia::task<void> run_connect_protocol_validation_and_body_quota_accounting(asio
         co_await async_connect_raw(sock, ep);
         co_await async_write_raw(sock, "POST " + std::string(path) + " HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" + chunk_wire(a));
         if (sleep_gap) {
-            (void)co_await ruvia::sleep_for(loop.worker(), 40ms);
+            (void)co_await ruvia::sleep_for(loop, 40ms);
         } else {
             while (!c1_done) {
                 co_await chunk_read.wait();
@@ -793,10 +793,10 @@ ruvia::task<void> run_connect_protocol_validation_and_body_quota_accounting(asio
     });
 }
 
-ruvia::task<void> run_rejections_and_ignored_upgrade(asio::io_context& io, const ruvia::event_loop_ref& loop) {
-    ruvia::worker_signal h2_body_sent(loop.worker());
+ruvia::task<void> run_rejections_and_ignored_upgrade(asio::io_context& io, const ruvia::worker_ref& loop) {
+    ruvia::worker_signal h2_body_sent(loop);
     bool h2_body_ready = false;
-    ruvia::router routes(loop.worker()), limited_routes(loop.worker());
+    ruvia::router routes(loop), limited_routes(loop);
     const auto on_err = [](ruvia::context&, ruvia::http_error_view e) -> ruvia::task<ruvia::http_response> {
         auto r = ruvia::response::text("router-error:" + std::string(e.code_.empty() ? "none" : e.code_), {.status_ = e.status_});
         r.header("X-Custom-Error", "router");
@@ -878,7 +878,7 @@ ruvia::task<void> run_rejections_and_ignored_upgrade(asio::io_context& io, const
             auto up = unwrap_client(co_await h2.executor().post("/ignore-oversized").set_header("Accept-Encoding", "identity;q=0").upload({}));
             (void)co_await up.body().write(std::string(64, 'x'));
             (void)co_await up.body().finish();
-            (void)co_await ruvia::sleep_for(loop.worker(), 20ms);
+            (void)co_await ruvia::sleep_for(loop, 20ms);
             h2_body_ready = true;
             h2_body_sent.notify();
             auto r = unwrap_client(co_await up.response());
@@ -997,8 +997,8 @@ static_assert(g_post_mod<order_route_group&, ruvia::query_model<group_other_mode
 static_assert(r_typed_grp<ruvia::router&, ruvia::json_body<group_order_input>, valid_order_cb> && !r_typed_grp<ruvia::router&, ruvia::json_body<group_order_input>, wrong_order_cb> && !r_typed_grp<ruvia::router, ruvia::json_body<group_order_input>, valid_order_cb>);
 static_assert(g_all_ops<ruvia::route_group<>&> && !g_any_op<ruvia::route_group<>> && r_upgrade_mw<ruvia::router&> && !r_any_upgrade_mw<ruvia::router>);
 
-ruvia::task<void> run_group_level_models(asio::io_context& io, const ruvia::event_loop_ref& loop) {
-    ruvia::router routes(loop.worker());
+ruvia::task<void> run_group_level_models(asio::io_context& io, const ruvia::worker_ref& loop) {
+    ruvia::router routes(loop);
     routes.group<ruvia::json_body<group_order_input>>("/v1", [](auto& g) {
         static_assert(std::same_as<decltype(g), order_route_group&>);
         g.post("/orders", &handle_order);
@@ -1081,14 +1081,14 @@ TEST(Ruvia, standalone_router_mounts_routes_and_test_app_exposes_worker_loop) {
         });
     });
     ruvia::test_app app;
-    EXPECT_TRUE(app.loop().valid() && app.worker().valid());
+    EXPECT_TRUE(app.worker().valid());
     const std::string base_url = "http://127.0.0.1:" + std::to_string(server.endpoint().port());
-    ruvia::http_client up(app.loop(), {.alias_ = "upstream", .base_url_ = base_url, .tls_ = {.mode_ = ruvia::http_client_tls_mode::disabled}});
+    ruvia::http_client up(app.worker(), {.alias_ = "upstream", .base_url_ = base_url, .tls_ = {.mode_ = ruvia::http_client_tls_mode::disabled}});
     app.routes(public_surface_routes).install(ruvia::bind_http_client("upstream", up));
     const auto ping = app.dispatch(ruvia::test_request::get("/public-api-surface/ping"));
     const auto proxy = app.dispatch(ruvia::test_request::get("/public-api-surface/proxy"));
     EXPECT_TRUE(ping.status() == ruvia::http_status::ok && ping.body() == "standalone-pong" && proxy.status() == ruvia::http_status::ok && proxy.body() == "from-standalone-router");
-    auto sub = app.loop().submit(check_controller_on_router(&up)).take_value();
+    auto sub = app.worker().submit(check_controller_on_router(&up)).take_value();
     while (!sub.ready()) {
         (void)app.dispatch(ruvia::test_request::get("/public-api-surface/ping"));
     }
@@ -1190,20 +1190,20 @@ TEST(Ruvia, controller_instances_are_shared_within_host_worker_and_isolated_acro
     g_destroyed.store(0);
     g_destroy_thread_mismatches.store(0);
     {
-        ruvia::worker_pool pool({.loop_count_ = 2});
+        ruvia::worker_pool pool({.worker_count_ = 2});
         pool.start();
         asio::io_context probe_io;
         ruvia::test::tcp_port_reservation port(probe_io);
-        const auto loop0 = pool.loop(0);
-        std::array loops{loop0, pool.loop(1)};
+        const auto loop0 = pool.worker(0);
+        std::array loops{loop0, pool.worker(1)};
         ruvia::http_server_group group(loops);
         group.routes(tracked_routes);
         group.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port()}});
-        loop0.submit(group.start(loop0.worker())).take_value().take_value();
+        loop0.submit(group.start(loop0)).take_value().take_value();
         const auto raw = ruvia::test::exchange(probe_io, port.endpoint(), "GET /g1/a HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         EXPECT_NE(raw.find("200 OK"), std::string::npos);
         EXPECT_EQ(g_constructed.load(), 2);
-        loop0.submit(group.shutdown(loop0.worker())).take_value().take_value();
+        loop0.submit(group.shutdown(loop0)).take_value().take_value();
         pool.request_stop();
         pool.join();
     }
@@ -1211,7 +1211,7 @@ TEST(Ruvia, controller_instances_are_shared_within_host_worker_and_isolated_acro
     EXPECT_EQ(g_destroy_thread_mismatches.load(), 0);
 
     // Standalone http_server::routes(fn) dispatches directly and rejects mixing with custom request_stream_.
-    ruvia::test::run_on_loop([](const ruvia::event_loop_ref& loop) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([](const ruvia::worker_ref& loop) -> ruvia::task<void> {
         asio::io_context probe_io;
         ruvia::test::tcp_port_reservation port(probe_io);
         ruvia::http_server bad_server(loop, {.request_stream_ = [](ruvia::request_stream&) -> ruvia::task<void> {

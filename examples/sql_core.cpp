@@ -176,7 +176,7 @@ void database_routes(routes& r) {
 }
 
 struct loop_backends final {
-    loop_backends(event_loop_ref owner, const db_config& sql
+    loop_backends(worker_ref owner, const db_config& sql
 #ifdef RUVIA_ENABLE_REDIS
         ,
         const redis_config& cache
@@ -221,7 +221,7 @@ struct loop_backends final {
         }
     }
 
-    event_loop_ref loop_;
+    worker_ref loop_;
     db_client db_;
 #ifdef RUVIA_ENABLE_REDIS
     redis_client redis_;
@@ -233,13 +233,13 @@ void run_standalone_loops(const example::environment& env) {
 #ifdef RUVIA_ENABLE_REDIS
     const auto cache = example::redis_config(env);
 #endif
-    worker_pool pool({.loop_count_ = 2});
+    worker_pool pool({.worker_count_ = 2});
     std::vector<std::unique_ptr<loop_backends>> backends;
-    for (std::size_t i = 0; i < pool.loop_count(); ++i) {
+    for (std::size_t i = 0; i < pool.worker_count(); ++i) {
 #ifdef RUVIA_ENABLE_REDIS
-        backends.push_back(std::make_unique<loop_backends>(pool.loop(i), sql, cache));
+        backends.push_back(std::make_unique<loop_backends>(pool.worker(i), sql, cache));
 #else
-        backends.push_back(std::make_unique<loop_backends>(pool.loop(i), sql));
+        backends.push_back(std::make_unique<loop_backends>(pool.worker(i), sql));
 #endif
     }
     pool.start();

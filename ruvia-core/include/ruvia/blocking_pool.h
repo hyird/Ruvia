@@ -363,14 +363,13 @@ public:
         return status_;
     }
 
-    // True when execution and result delivery both completed without error and
-    // the value has not been consumed.
+    // True when execution and result delivery both completed without error.
     [[nodiscard]] bool completed() const noexcept {
-        return !consumed_ && status_ == blocking_status::completed;
+        return status_ == blocking_status::completed;
     }
 
     [[nodiscard]] bool has_value() const noexcept {
-        return completed();
+        return !consumed_ && status_ == blocking_status::completed;
     }
 
     [[nodiscard]] bool ok() const noexcept {
@@ -379,7 +378,7 @@ public:
 
     // Execution or result delivery failed; value() rethrows the exception.
     [[nodiscard]] bool failed() const noexcept {
-        return !consumed_ && status_ == blocking_status::failed;
+        return status_ == blocking_status::failed;
     }
 
     [[nodiscard]] std::exception_ptr error() const noexcept {
@@ -418,9 +417,22 @@ public:
         requires(!std::is_void_v<t_type>)
     {
         rethrow_if_not_completed();
-        auto extracted = std::move(std::get<0>(payload_.outcome_));
-        consumed_ = true;
-        return extracted;
+        struct consume_on_return final {
+            explicit consume_on_return(bool& flag) noexcept :
+                flag_(flag) {}
+            consume_on_return(const consume_on_return&) = delete;
+            consume_on_return& operator=(const consume_on_return&) = delete;
+            ~consume_on_return() {
+                if constexpr (std::is_nothrow_move_constructible_v<t_type>) {
+                    flag_ = true;
+                } else if (std::uncaught_exceptions() == exceptions_) {
+                    flag_ = true;
+                }
+            }
+            bool& flag_;
+            const int exceptions_{std::is_nothrow_move_constructible_v<t_type> ? 0 : std::uncaught_exceptions()};
+        } consumed{consumed_};
+        return std::move(std::get<0>(payload_.outcome_));
     }
 
     void take_value() &&

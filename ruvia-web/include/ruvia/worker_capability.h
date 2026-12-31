@@ -18,11 +18,11 @@
 #include <vector>
 
 #include "ruvia/capability_scope.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
+#include "ruvia/worker_ref.h"
 #include "ruvia/worker_services.h"
 
 namespace ruvia {
@@ -114,11 +114,11 @@ private:
     std::optional<std::size_t> default_index_;
 };
 
-// The loop belongs to the runtime and outlives every registry. The HTTP
+// The worker belongs to the runtime and outlives every registry. The HTTP
 // options are borrowed only during construction; declared providers remain
 // available until the dependent joins on normal shutdown.
 struct worker_capability_context final {
-    const event_loop_ref& loop_;
+    const worker_ref& worker_;
     const http_client_worker_config& http_client_worker_;
 };
 
@@ -273,8 +273,8 @@ host_type& update_worker_capabilities(host_type& host, const change_type& change
 // if interrupted); it must finish before destruction of a started runtime.
 class worker_capability_runtime final : public worker_services_access<worker_capability_runtime> {
 public:
-    worker_capability_runtime(event_loop_ref loop, worker_capability_plan plan);
-    worker_capability_runtime(event_loop_ref loop, worker_capability_plan plan, const http_client_worker_config& http_clients);
+    worker_capability_runtime(worker_ref worker, worker_capability_plan plan);
+    worker_capability_runtime(worker_ref worker, worker_capability_plan plan, const http_client_worker_config& http_clients);
     ~worker_capability_runtime();
     worker_capability_runtime(const worker_capability_runtime&) = delete;
     worker_capability_runtime& operator=(const worker_capability_runtime&) = delete;
@@ -302,7 +302,7 @@ private:
     void retire_immediately() noexcept;
     void destroy_registries() noexcept;
 
-    event_loop_ref loop_;
+    worker_ref worker_;
     worker_capability_plan plan_;
     std::vector<detail::worker_capability_slot> slots_;
     stop_source stop_source_;

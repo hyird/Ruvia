@@ -11,7 +11,6 @@
 #include <utility>
 
 #include "ruvia/capability_scope.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
@@ -48,7 +47,7 @@ struct client_lifecycle_ops final {
 
 class client_lifecycle_core final {
 public:
-    client_lifecycle_core(void* owner, const client_lifecycle_ops& ops, const event_loop_ref& loop RUVIA_LIFETIMEBOUND, client_phase initial);
+    client_lifecycle_core(void* owner, const client_lifecycle_ops& ops, const worker_ref& worker RUVIA_LIFETIMEBOUND, client_phase initial);
     ~client_lifecycle_core();
 
     client_lifecycle_core(const client_lifecycle_core&) = delete;
@@ -56,7 +55,7 @@ public:
     client_lifecycle_core(client_lifecycle_core&&) = delete;
     client_lifecycle_core& operator=(client_lifecycle_core&&) = delete;
 
-    [[nodiscard]] static event_loop_ref require_loop(event_loop_ref loop, std::string_view client_name);
+    [[nodiscard]] static worker_ref require_worker(worker_ref worker, std::string_view client_name);
 
     [[nodiscard]] task<void> connect(operation_options options);
     void require_ready() const;
@@ -85,7 +84,7 @@ private:
 
     class caller_wait_guard;
 
-    [[nodiscard]] static const worker_ref& require_valid_worker(const event_loop_ref& loop, std::string_view client_name);
+    [[nodiscard]] static const worker_ref& require_valid_worker(const worker_ref& worker, std::string_view client_name);
     [[nodiscard]] static lifecycle_state validate_initial_phase(client_phase initial, std::string_view client_name);
 
     void bind_stop();
@@ -102,7 +101,6 @@ private:
 
     void* owner_;
     const client_lifecycle_ops* ops_;
-    const event_loop_ref& loop_;
     const worker_ref& worker_;
     stop_source stop_;
     worker_signal close_signal_;
@@ -115,7 +113,7 @@ private:
     // Destroy stop registration first to unlink callbacks before invalidating
     // cold operations in operations_.
     ::ruvia::capability_scope operations_;
-    event_loop_stop_registration stop_registration_;
+    worker_stop_registration stop_registration_;
 };
 
 }  // namespace detail
@@ -127,10 +125,10 @@ private:
 template <typename owner_type>
 class client_lifecycle final {
 public:
-    client_lifecycle(owner_type& owner_value RUVIA_LIFETIMEBOUND, const event_loop_ref& loop RUVIA_LIFETIMEBOUND, client_phase initial = client_phase::fresh) :
-        core_(std::addressof(owner_value), ops(), loop, initial) {}
-    client_lifecycle(owner_type&, event_loop_ref&&, client_phase = client_phase::fresh) = delete;
-    client_lifecycle(owner_type&, const event_loop_ref&&, client_phase = client_phase::fresh) = delete;
+    client_lifecycle(owner_type& owner_value RUVIA_LIFETIMEBOUND, const worker_ref& worker RUVIA_LIFETIMEBOUND, client_phase initial = client_phase::fresh) :
+        core_(std::addressof(owner_value), ops(), worker, initial) {}
+    client_lifecycle(owner_type&, worker_ref&&, client_phase = client_phase::fresh) = delete;
+    client_lifecycle(owner_type&, const worker_ref&&, client_phase = client_phase::fresh) = delete;
 
     ~client_lifecycle() = default;
 
@@ -139,8 +137,8 @@ public:
     client_lifecycle(client_lifecycle&&) = delete;
     client_lifecycle& operator=(client_lifecycle&&) = delete;
 
-    [[nodiscard]] static event_loop_ref require_loop(event_loop_ref loop) {
-        return detail::client_lifecycle_core::require_loop(std::move(loop), std::string_view(owner_type::client_name));
+    [[nodiscard]] static worker_ref require_worker(worker_ref worker) {
+        return detail::client_lifecycle_core::require_worker(std::move(worker), std::string_view(owner_type::client_name));
     }
 
     [[nodiscard]] task<void> connect(operation_options options = {})

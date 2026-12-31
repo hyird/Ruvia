@@ -139,6 +139,8 @@ template <worker_cancellation_owner owner_type>
     return std::make_shared<target_type>(typename target_type::constructor_token{}, owner_value, worker_value);
 }
 
+namespace detail {
+
 template <typename target_type>
 class worker_cancellation_dispatch final {
 public:
@@ -184,6 +186,8 @@ private:
 template <typename target_type>
 inline constexpr bool worker_cancellation_post_is_inline = move_only_function_fits_inline<worker_cancellation_post<target_type>> && move_only_function_fits_inline<worker_cancellation_dispatch<target_type>>;
 
+}  // namespace detail
+
 // Worker-affine registration owns the supplied identity until reset(). Bind
 // owner state before arm(), which may deliver an already-requested stop inline.
 // reset() joins the callback before clearing its identity; a late posted
@@ -193,7 +197,7 @@ inline constexpr bool worker_cancellation_post_is_inline = move_only_function_fi
 template <typename target_type>
 class worker_cancellation_registration final {
     static_assert(std::derived_from<target_type, detail::worker_cancellation_target_base>);
-    static_assert(worker_cancellation_post_is_inline<target_type>);
+    static_assert(detail::worker_cancellation_post_is_inline<target_type>);
 
 public:
     worker_cancellation_registration() noexcept = default;

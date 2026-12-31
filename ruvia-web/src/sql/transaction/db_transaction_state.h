@@ -13,6 +13,7 @@
 #include "ruvia/capability_scope.h"
 #include "ruvia/db_config.h"
 #include "ruvia/db_result.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -90,7 +91,7 @@ public:
 
     // The linked token must outlive the operation carrying it. Registration is
     // bound once to this address, never to a movable transaction facade.
-    std::unique_ptr<const linked_operation_options> request_link_;
+    optional_operation_link request_link_;
     operation_state_type operation_;
     const savepoint_scope_options* active_savepoint_scope_{nullptr};
     request_io_metrics* io_metrics_{nullptr};

@@ -280,7 +280,7 @@ void detail::db_transaction_state::reset() noexcept {
         }
     }
     request_stop_ = {};
-    request_link_.reset();
+    request_link_ = {};
     io_metrics_ = nullptr;
 }
 

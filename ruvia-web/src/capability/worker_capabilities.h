@@ -16,7 +16,6 @@
 #include "context/context_services.h"
 #include "routing/rate_limit.h"
 #include "ruvia/detail/worker_io_timer.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -50,7 +49,7 @@ struct worker_capability_definitions final {
 // the server worker and test_app. Both run on the owning worker.
 class worker_capabilities final {
 public:
-    worker_capabilities(const event_loop_ref& loop, worker_capability_definitions definitions, const http_server_options& options RUVIA_LIFETIMEBOUND, const route_table& routes);
+    worker_capabilities(const worker_ref& worker, worker_capability_definitions definitions, const http_server_options& options RUVIA_LIFETIMEBOUND, const route_table& routes);
     ~worker_capabilities();
 
     worker_capabilities(const worker_capabilities&) = delete;

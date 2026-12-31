@@ -39,7 +39,6 @@
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/http1_chunked_body.h"
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http1_server_response.h"

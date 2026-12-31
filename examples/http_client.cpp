@@ -160,8 +160,8 @@ task<void> follow_redirect(const http_executor& origin) {
     throw std::runtime_error("redirect hop limit exceeded");
 }
 
-task<http_client_response_bytes> exercise_standalone(event_loop_ref loop, http_client_config config) {
-    http_client client(loop, config, {.result_budget_ = {.max_retained_bytes_ = 1024 * 1024, .max_in_flight_bytes_ = 4 * 1024 * 1024}});
+task<http_client_response_bytes> exercise_standalone(worker_ref worker, http_client_config config) {
+    http_client client(worker, config, {.result_budget_ = {.max_retained_bytes_ = 1024 * 1024, .max_in_flight_bytes_ = 4 * 1024 * 1024}});
     std::optional<http_client_response_bytes> retained;
     std::exception_ptr failure;
     try {
@@ -263,11 +263,11 @@ int main(int argc, char** argv) {
             .tls_ = {.ca_file_ = env.path("RUVIA_TLS_CA")},
             .received_cookies_ = ruvia::http_client_received_cookie_policy::retain_and_send,
         };
-        ruvia::worker_pool loops({.loop_count_ = 1});
-        loops.start();
-        auto body = std::move(loops.loop(0).submit(exercise_standalone(loops.loop(0), std::move(config))).take_value()).take_value();
-        loops.request_stop();
-        loops.join();
+        ruvia::worker_pool workers({.worker_count_ = 1});
+        workers.start();
+        auto body = std::move(workers.worker(0).submit(exercise_standalone(workers.worker(0), std::move(config))).take_value()).take_value();
+        workers.request_stop();
+        workers.join();
         const auto text = body.text();
         std::cout.write(text.data(), static_cast<std::streamsize>(text.size()));
     } catch (...) {

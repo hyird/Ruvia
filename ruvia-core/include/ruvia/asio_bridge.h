@@ -28,7 +28,6 @@
 
 #include "ruvia/asio_completion.h"
 #include "ruvia/blocking_pool_options.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/move_only_function.h"
@@ -38,9 +37,11 @@
 namespace ruvia {
 
 class blocking_pool;
+class worker_runtime;
 
 namespace detail {
 class worker_dispatcher;
+struct attached_worker_state;
 }  // namespace detail
 
 // The completion argument of async_start(). Void tasks complete with
@@ -263,7 +264,7 @@ private:
     }
 
     initiate_type initiate_;
-    [[no_unique_address]] std::conditional_t<worker_bound, worker_ref, empty_worker> worker_{};
+    std::conditional_t<worker_bound, worker_ref, empty_worker> worker_{};
     std::variant<std::exception_ptr, asio_completion<result_type>> outcome_;
     bool abandoned_{false};
     std::atomic<phase> phase_{phase::cold};
@@ -284,118 +285,72 @@ template <typename result_type = void, typename initiate_type>
     return asio_completion_awaiter<result_type, std::decay_t<initiate_type>, true>(worker, std::forward<initiate_type>(initiate));
 }
 
-// The worker's io_context executor for native I/O bound to that worker. It
-// borrows the runtime's io_context: finish its operations before the runtime
-// or attachment retires. Empty or detached worker refs throw std::logic_error;
-// stopping workers still expose it so already admitted operations can finish.
+// The worker's underlying io_context and executor for native Asio interop.
+// Both borrow the runtime's or attachment's io_context storage, so its owner
+// must outlive any I/O bound to them. Empty or detached workers throw
+// std::logic_error; stopping workers still expose them so admitted work drains.
+[[nodiscard]] asio::io_context& asio_context(const worker_ref& worker RUVIA_LIFETIMEBOUND);
+asio::io_context& asio_context(worker_ref&&) = delete;
+asio::io_context& asio_context(const worker_ref&&) = delete;
 [[nodiscard]] asio::io_context::executor_type asio_executor(const worker_ref& worker);
 
-class worker_runtime;
 [[nodiscard]] asio::io_context& asio_context(worker_runtime& runtime RUVIA_LIFETIMEBOUND) noexcept;
 asio::io_context& asio_context(worker_runtime&&) = delete;
 
-// The loop's underlying io_context and executor for native Asio interop.
-// Both borrow the loop's physical context storage, so the loop owner must
-// outlive any I/O bound to them. Empty or retired loops throw std::logic_error.
-[[nodiscard]] asio::io_context& asio_context(const event_loop_ref& loop RUVIA_LIFETIMEBOUND);
-asio::io_context& asio_context(event_loop_ref&&) = delete;
-asio::io_context& asio_context(const event_loop_ref&&) = delete;
-[[nodiscard]] asio::io_context::executor_type asio_executor(const event_loop_ref& loop);
-
-struct event_loop_attachment_options final {
-    std::size_t queue_capacity_{1024};
-    // Pool for run_blocking() and client host lookups on this loop. Options
+struct worker_attachment_options final {
+    std::size_t queue_capacity_{4096};
+    // Pool for run_blocking() and client host lookups on this worker. Options
     // make the attachment own one; a pointer borrows a caller-owned pool that
-    // must outlive the attachment; nullptr leaves the loop without one.
+    // must outlive the attachment; nullptr leaves the worker without one.
     std::variant<blocking_pool_options, blocking_pool*> blocking_pool_{blocking_pool_options{.thread_count_ = 1}};
     // Owns the receiver for each reported failure (including abandoned root
     // tasks and failed stop callbacks). Empty uses report_unhandled_failure.
-    // Invoked synchronously, outside runtime locks, on the reporting thread:
-    // normally the context thread, but report_failure() or abandoning an
-    // already-completed root may report from another thread. Calls may overlap
-    // or reenter; the receiver must synchronize any shared mutable state.
-    // Requests attachment stop before invocation. The receiver may destroy
-    // the attachment or loop handles; its target stays alive through invocation
-    // and is retained until the last loop-state owner releases it. Borrowed
-    // captures must remain alive that long; do not capture an owning loop.
     move_only_function<void(std::exception_ptr) noexcept> failure_{};
 };
 
 // Binds a worker to an io_context the caller owns. The caller drives that
-// context on exactly one thread, either with event_loop_attachment::run() or
-// by holding an event_loop_runner_guard while driving the io_context directly.
-// The attachment never calls io_context::stop() and never restarts or joins a
-// context it does not own.
-//
-// Retirement runs the same stop/finalize sequence as an worker_pool loop.
-// request_stop(), or destroying the attachment, closes admission at once, from any
-// thread, including while another thread is inside run(). Stop callbacks,
-// root tasks, and deferred cleanup then drain, timers are cancelled, and the
-// worker retires on the context's thread. Until then the attachment holds
-// work on the context, so the caller keeps running it: a plain run() returns
-// once retirement and the caller's own work are done. valid() turns false
-// when retirement completes, for callers whose own work keeps run() busy.
-//
-// Destroying the io_context before retirement completes is valid only while
-// no started task, accepted intrusive completion/resume, stop callback, or
-// deferred cleanup is outstanding; the context's shutdown then retires the
-// worker synchronously. With such work outstanding the shutdown reports a
-// std::logic_error to the unhandled-failure diagnostic and terminates,
-// because that work is owned by handlers that will never run.
-//
-// After retirement, event_loop_ref handles become invalid; asio_context() and
-// asio_executor() throw std::logic_error. The external io_context remains owned
-// by its caller.
-class event_loop_attachment final {
+// context on exactly one thread, either with worker_attachment::run() or
+// by holding a worker_runner_guard while driving the io_context directly.
+class worker_attachment final {
 public:
-    // Attach a Ruvia worker to a caller-owned io_context. The caller retains
-    // ownership of the context's unrelated work and stop/restart policy;
-    // request_stop() retires only Ruvia-managed work and never cancels
-    // unrelated operations.
-    explicit event_loop_attachment(asio::io_context& io_context RUVIA_LIFETIMEBOUND, event_loop_attachment_options options = {});
-    ~event_loop_attachment();
+    explicit worker_attachment(asio::io_context& io_context RUVIA_LIFETIMEBOUND, worker_attachment_options options = {});
+    ~worker_attachment();
 
-    event_loop_attachment(const event_loop_attachment&) = delete;
-    event_loop_attachment& operator=(const event_loop_attachment&) = delete;
-    // Move construction transfers one attachment without touching its context.
-    // Move assignment would implicitly stop the target attachment, so it stays
-    // deleted and ownership transfer remains explicit.
-    event_loop_attachment(event_loop_attachment&&) noexcept = default;
-    event_loop_attachment& operator=(event_loop_attachment&& other) = delete;
+    worker_attachment(const worker_attachment&) = delete;
+    worker_attachment& operator=(const worker_attachment&) = delete;
+    worker_attachment(worker_attachment&&) noexcept = default;
+    worker_attachment& operator=(worker_attachment&& other) = delete;
 
     [[nodiscard]] bool valid() const noexcept;
-    [[nodiscard]] event_loop_ref loop() const& noexcept RUVIA_LIFETIMEBOUND;
-    event_loop_ref loop() const&& = delete;
-    // Runs the attached context on the current thread with Ruvia's worker
-    // identity installed. A callback may destroy the attachment during run();
-    // the caller-owned context must remain alive until this call returns.
+    [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;
+    const worker_ref& worker() const&& = delete;
     void run() &;
     void run() && = delete;
     void request_stop() noexcept;
 
 private:
-    std::shared_ptr<detail::event_loop_state> state_;
-    friend class event_loop_runner_guard;
+    std::shared_ptr<detail::attached_worker_state> state_;
+    friend class worker_runner_guard;
 };
 
 // Installs Ruvia's worker identity on the current thread while the caller
 // drives an attached external io_context directly instead of calling
-// event_loop_attachment::run().
-class event_loop_runner_guard final {
+// worker_attachment::run().
+class worker_runner_guard final {
 public:
-    explicit event_loop_runner_guard(const event_loop_attachment& attachment);
-    explicit event_loop_runner_guard(const event_loop_ref& loop);
-    ~event_loop_runner_guard();
+    explicit worker_runner_guard(const worker_attachment& attachment);
+    explicit worker_runner_guard(const worker_ref& worker);
+    ~worker_runner_guard();
 
-    event_loop_runner_guard(const event_loop_runner_guard&) = delete;
-    event_loop_runner_guard& operator=(const event_loop_runner_guard&) = delete;
-    event_loop_runner_guard(event_loop_runner_guard&&) = delete;
-    event_loop_runner_guard& operator=(event_loop_runner_guard&&) = delete;
+    worker_runner_guard(const worker_runner_guard&) = delete;
+    worker_runner_guard& operator=(const worker_runner_guard&) = delete;
+    worker_runner_guard(worker_runner_guard&&) = delete;
+    worker_runner_guard& operator=(worker_runner_guard&&) = delete;
 
 private:
-    explicit event_loop_runner_guard(std::shared_ptr<detail::event_loop_state> state);
+    explicit worker_runner_guard(std::shared_ptr<detail::worker_dispatcher> dispatcher);
 
-    std::shared_ptr<detail::event_loop_state> state_;
+    std::shared_ptr<detail::worker_dispatcher> dispatcher_;
     const detail::worker_dispatcher* previous_{nullptr};
 };
 

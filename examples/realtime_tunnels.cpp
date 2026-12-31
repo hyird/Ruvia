@@ -117,8 +117,8 @@ void realtime_routes(ruvia::routes& r) {
     r.connect_protocol("connect-udp", "/udp/:host/:port", &realtime_controller::tunnel_udp, tunnel_options);
 }
 
-ruvia::task<void> run_ws_client(ruvia::event_loop_ref loop, ruvia::http_client_config config) {
-    ruvia::http_client client(loop, config);
+ruvia::task<void> run_ws_client(ruvia::worker_ref worker, ruvia::http_client_config config) {
+    ruvia::http_client client(worker, config);
     std::exception_ptr failure;
     try {
         auto peer_result = co_await client.executor().websocket("/ws/echo").connect();
@@ -166,11 +166,11 @@ int main(int argc, char** argv) {
             }
             const bool tls = env.get<bool>("RUVIA_CLIENT_TLS").value_or(false);
             ruvia::http_client_config config{.base_url_ = tls ? "https://localhost:8445" : "http://localhost:8084", .read_timeout_ = std::chrono::seconds(5), .request_timeout_ = std::chrono::seconds(5), .versions_ = protocol == "2" ? ruvia::http_client_versions{.http1_ = false} : ruvia::http_client_versions{.http2_ = false}, .tls_ = {.ca_file_ = env.path("RUVIA_TLS_CA")}};
-            ruvia::worker_pool loops({.loop_count_ = 1});
-            loops.start();
-            std::move(loops.loop(0).submit(run_ws_client(loops.loop(0), std::move(config))).take_value()).take_value();
-            loops.request_stop();
-            loops.join();
+            ruvia::worker_pool workers({.worker_count_ = 1});
+            workers.start();
+            std::move(workers.worker(0).submit(run_ws_client(workers.worker(0), std::move(config))).take_value()).take_value();
+            workers.request_stop();
+            workers.join();
             return 0;
         }
         if (argc != 1) {

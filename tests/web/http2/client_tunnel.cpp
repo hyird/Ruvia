@@ -26,7 +26,6 @@
 #include "ruvia/app.h"
 #include "ruvia/connection_info.h"
 #include "ruvia/context.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_response.h"
@@ -35,6 +34,7 @@
 #include "ruvia/routes.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
+#include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
 
@@ -188,7 +188,7 @@ asio::awaitable<void> serve_h2_connect_peer(asio::ip::tcp::socket socket, const 
 
 TEST(Ruvia, http2_client_tunnel_and_capsule_lifecycle) {
     ruvia::test::http_server_fixture server;
-    ruvia::test::run_on_loop([&](const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([&](const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
         std::optional<ruvia::http_client_tunnel> retained_tunnel;
         std::optional<ruvia::http_capsule> retained_capsule;
         std::unique_ptr<ruvia::task<void>> cold_write;
@@ -326,7 +326,7 @@ TEST(Ruvia, http2_client_udp_tunnel_malformed_capsules_and_stale_session) {
     bool malformed = false, stale_threw = false;
     std::optional<ruvia::http2_error_code> reset_err;
     ruvia::http_stream_id second_rst_id = 0;
-    ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
         asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
         ruvia::worker_signal peer_done(worker);
         bool stop1 = false, stop2 = false, stop3 = false, peer_finished = false;
@@ -429,7 +429,7 @@ using namespace std::chrono_literals;
 
 TEST(Ruvia, http2_tunnel_held_read_views_count_against_inbound_budgets) {
     for (const bool worker_budget : {false, true}) {
-        ruvia::test::run_on_loop([worker_budget](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        ruvia::test::run_on_loop([worker_budget](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
             ruvia::test::tcp_port_reservation port(io);
             std::deque<std::pair<std::size_t, bool>> reads;
             ruvia::worker_signal read_ready(worker), exit_ready(worker), permit(worker), release(worker);

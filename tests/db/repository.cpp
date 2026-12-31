@@ -556,11 +556,11 @@ TEST(Ruvia, db_entity_get_or_clones_relations_and_defaults) {
 
 TEST(Ruvia, db_repository_page_preserves_worker_and_client_scope) {
     decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment other(io);
+    worker_attachment other(io);
     std::optional<task<db_page<entity_type>>> pending;
     test::with_connected_db_client(test::database_drivers.front(), [&](db_client& client) -> task<void> {
         pending.emplace(client.executor().repository<entity_type>().page(2, 3));
-        EXPECT_THROW((void)other.loop().submit(std::move(*pending)), std::logic_error);
+        EXPECT_THROW((void)other.worker().submit(std::move(*pending)), std::logic_error);
         EXPECT_TRUE(pending->valid());
         co_return;
     });

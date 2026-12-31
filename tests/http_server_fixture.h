@@ -190,7 +190,7 @@ private:
 
 struct standalone_server_options final {
     server_config server_{.connection_scan_interval_ = std::chrono::milliseconds(5)};
-    worker_pool_options workers_{.loop_count_ = 1};
+    worker_pool_options workers_{.worker_count_ = 1};
     http_server_callbacks callbacks_{};
     std::optional<trusted_proxy_config> trusted_proxies_{};
     // Optional explicit listener configuration. When absent, binds one loopback

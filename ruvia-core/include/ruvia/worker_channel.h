@@ -12,6 +12,7 @@
 #include <utility>
 #include <variant>
 
+#include "ruvia/delivery_result.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
@@ -31,6 +32,9 @@ enum class channel_send_status : std::uint8_t {
     timed_out,
     cancelled,
 };
+
+template <typename t_type>
+using channel_send_result = delivery_result<t_type, channel_send_status, channel_send_status::sent>;
 
 template <typename t_type>
 concept worker_channel_value = std::is_object_v<t_type> && !std::is_const_v<t_type> && !std::is_volatile_v<t_type> && std::move_constructible<t_type>;
@@ -110,11 +114,18 @@ public:
     }
 
     template <typename u_type>
-    [[nodiscard]] channel_send_status try_send(u_type&& value) {
+    [[nodiscard]] channel_send_result<t_type> try_send(u_type&& value) {
         auto item = stage(std::forward<u_type>(value));
-        wake_batch ready;
-        const std::lock_guard lock(mutex_);
-        return offer_locked(item, ready);
+        channel_send_status status;
+        {
+            wake_batch ready;
+            const std::lock_guard lock(mutex_);
+            status = offer_locked(item, ready);
+        }
+        if (status == channel_send_status::sent) {
+            return delivery_access::accept<channel_send_result<t_type>>();
+        }
+        return delivery_access::reject<channel_send_result<t_type>>(status, std::move(*item));
     }
 
     [[nodiscard]] channel_send_status offer(item_type& item, const worker_ref& caller, const stop_token& stop, const operation_deadline& deadline) noexcept {
@@ -360,36 +371,45 @@ private:
 };
 
 template <worker_channel_value t_type>
-[[nodiscard]] task<channel_send_status> channel_send_task(std::weak_ptr<worker_channel_state<t_type>> weak, worker_ref caller, typename worker_channel_state<t_type>::item_type item, operation_options options) {
+[[nodiscard]] task<channel_send_result<t_type>> channel_send_task(std::weak_ptr<worker_channel_state<t_type>> weak, worker_ref caller, typename worker_channel_state<t_type>::item_type item, operation_options options) {
     if (!caller.is_current()) {
         throw std::logic_error("worker_channel::send must run on its caller worker");
     }
     auto state = weak.lock();
     if (!state) {
-        co_return channel_send_status::closed;
+        co_return delivery_access::reject<channel_send_result<t_type>>(channel_send_status::closed, std::move(*item));
     }
     const operation_deadline deadline(options.timeout_);
     if (const auto status = state->offer(item, caller, options.stop_token_, deadline); status != channel_send_status::full) {
-        co_return status;
+        if (status == channel_send_status::sent) {
+            co_return delivery_access::accept<channel_send_result<t_type>>();
+        }
+        co_return delivery_access::reject<channel_send_result<t_type>>(status, std::move(*item));
     }
 
     // The same absolute bound covers admission, registration and suspension.
     options.timeout_ = deadline.timeout();
     if (caller.id() == state->worker().id()) {
-        // The channel's own registration already covers this worker.
         typename worker_channel_state<t_type>::waiter sender(*state, caller, std::move(item), std::move(options));
-        co_return to_channel_send_status(co_await sender);
+        const auto send_status = to_channel_send_status(co_await sender);
+        if (send_status == channel_send_status::sent) {
+            co_return delivery_access::accept<channel_send_result<t_type>>();
+        }
+        co_return delivery_access::reject<channel_send_result<t_type>>(send_status, std::move(*sender.item_));
     }
     using pending_type = typename worker_channel_state<t_type>::pending_send;
     auto pending = std::make_shared<pending_type>(std::move(state), std::move(caller), std::move(item), std::move(options));
     if (!pending->caller_.register_shutdown(pending, &pending_type::shutdown_registration_)) {
-        co_return channel_send_status::worker_stopping;
+        auto rejected_item = std::move(pending->sender_.item_);
+        co_return delivery_access::reject<channel_send_result<t_type>>(channel_send_status::worker_stopping, std::move(*rejected_item));
     }
-    const auto status = co_await pending->sender_;
-    // A racing registry callback can outlive this task. Retire an undelivered
-    // payload on the caller, not on the last thread holding the registration.
-    pending->sender_.item_.reset();
-    co_return to_channel_send_status(status);
+    const auto send_status = to_channel_send_status(co_await pending->sender_);
+    if (send_status == channel_send_status::sent) {
+        pending->sender_.item_.reset();
+        co_return delivery_access::accept<channel_send_result<t_type>>();
+    }
+    auto rejected_item = std::move(pending->sender_.item_);
+    co_return delivery_access::reject<channel_send_result<t_type>>(send_status, std::move(*rejected_item));
 }
 
 }  // namespace detail
@@ -415,19 +435,20 @@ public:
 
     template <typename u_type = t_type>
         requires std::constructible_from<t_type, u_type&&>
-    [[nodiscard]] channel_send_status try_send(u_type&& value) const {
+    [[nodiscard]] channel_send_result<t_type> try_send(u_type&& value) const {
         const auto state = state_.lock();
         if (!state) {
-            return channel_send_status::closed;
+            return detail::delivery_access::reject<channel_send_result<t_type>>(channel_send_status::closed, std::forward<u_type>(value));
         }
         return state->try_send(std::forward<u_type>(value));
     }
 
     // Backpressured cross-worker send. Suspends on `caller_worker` when the
     // channel is full until a slot opens, the channel closes, or `options` ends.
+    // On rejection, the undelivered payload is returned in the delivery_result.
     template <typename u_type = t_type>
         requires std::constructible_from<t_type, u_type&&>
-    [[nodiscard]] task<channel_send_status> send(const worker_ref& caller_worker, u_type&& value, operation_options options = {}) const {
+    [[nodiscard]] task<channel_send_result<t_type>> send(const worker_ref& caller_worker, u_type&& value, operation_options options = {}) const {
         auto state = state_;
         auto caller = caller_worker;
         return detail::channel_send_task<t_type>(std::move(state), std::move(caller), detail::worker_channel_state<t_type>::stage(std::forward<u_type>(value)), std::move(options));
@@ -505,11 +526,11 @@ public:
 
     template <typename u_type = t_type>
         requires std::constructible_from<t_type, u_type&&>
-    [[nodiscard]] channel_send_status try_send(u_type&& value) const {
+    [[nodiscard]] channel_send_result<t_type> try_send(u_type&& value) const {
         // A converting constructor can replace or destroy the channel.
         const auto state = state_;
         if (!state) {
-            return channel_send_status::closed;
+            return detail::delivery_access::reject<channel_send_result<t_type>>(channel_send_status::closed, std::forward<u_type>(value));
         }
         return state->try_send(std::forward<u_type>(value));
     }
@@ -525,7 +546,10 @@ public:
     }
 
     [[nodiscard]] task<wait_result<t_type>> receive(operation_options options = {}) & {
-        return receive_as<wait_result<t_type>>(std::move(options));
+        if (!state_) {
+            throw std::logic_error("worker_channel has been moved from");
+        }
+        return receive_task(state_, std::move(options));
     }
     task<wait_result<t_type>> receive(operation_options = {}) && = delete;
 
@@ -544,107 +568,16 @@ public:
     }
 
 private:
-    friend class worker_wakeup;
-
-    // Snapshot the owner before returning a cold task. Wakeups use the same
-    // wait without allocating a second coroutine just to discard monostate.
-    template <typename result_type>
-    [[nodiscard]] task<result_type> receive_as(operation_options options) {
-        if (!state_) {
-            throw std::logic_error("worker_channel has been moved from");
-        }
-        return receive_task<result_type>(state_, std::move(options));
-    }
-
-    template <typename result_type>
-    [[nodiscard]] static task<result_type> receive_task(std::shared_ptr<detail::worker_channel_state<t_type>> state, operation_options options) {
+    [[nodiscard]] static task<wait_result<t_type>> receive_task(std::shared_ptr<detail::worker_channel_state<t_type>> state, operation_options options) {
         typename detail::worker_channel_state<t_type>::waiter receiver(*state, std::move(options));
         const auto status = co_await receiver;
-        if constexpr (std::same_as<result_type, wait_status>) {
-            co_return status;
-        } else {
-            if (status != wait_status::value) {
-                co_return result_type::from_status(status);
-            }
-            co_return result_type::from_value(std::move(*receiver.item_));
+        if (status != wait_status::value) {
+            co_return wait_result<t_type>::from_status(status);
         }
+        co_return wait_result<t_type>::from_value(std::move(*receiver.item_));
     }
 
     std::shared_ptr<detail::worker_channel_state<t_type>> state_;
-};
-
-// Cross-thread coalescing wakeup bound to one worker. Multiple notify() calls
-// coalesce into one pending wakeup, and weak senders never retain the target.
-class worker_wakeup_sender final {
-public:
-    worker_wakeup_sender() noexcept = default;
-
-    [[nodiscard]] bool expired() const noexcept {
-        return sender_.expired();
-    }
-
-    // False once the receiver is closed, destroyed, or its worker is stopping.
-    bool notify() const noexcept {
-        const auto status = sender_.try_send(std::monostate{});
-        return status == channel_send_status::sent || status == channel_send_status::full;
-    }
-
-    void close() const noexcept {
-        sender_.close();
-    }
-
-private:
-    friend class worker_wakeup;
-
-    explicit worker_wakeup_sender(worker_channel_sender<std::monostate> sender) noexcept :
-        sender_(std::move(sender)) {}
-
-    worker_channel_sender<std::monostate> sender_;
-};
-
-class worker_wakeup final {
-public:
-    explicit worker_wakeup(const worker_ref& worker_value) :
-        channel_(worker_value, 1) {}
-
-    worker_wakeup(const worker_wakeup&) = delete;
-    worker_wakeup& operator=(const worker_wakeup&) = delete;
-    worker_wakeup(worker_wakeup&&) noexcept = default;
-    worker_wakeup& operator=(worker_wakeup&&) noexcept = default;
-
-    [[nodiscard]] worker_wakeup_sender sender() const noexcept {
-        return worker_wakeup_sender(channel_.sender());
-    }
-
-    [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND {
-        return channel_.worker();
-    }
-    const worker_ref& worker() const&& = delete;
-
-    [[nodiscard]] bool closed() const noexcept {
-        return channel_.closed();
-    }
-
-    bool notify() const noexcept {
-        const auto status = channel_.try_send(std::monostate{});
-        return status == channel_send_status::sent || status == channel_send_status::full;
-    }
-
-    [[nodiscard]] bool try_wait() const {
-        return channel_.try_receive().has_value();
-    }
-
-    [[nodiscard]] task<wait_status> wait(operation_options options = {}) & {
-        return channel_.receive_as<wait_status>(std::move(options));
-    }
-    task<wait_status> wait(operation_options = {}) && = delete;
-
-    void close() noexcept {
-        channel_.close();
-    }
-
-private:
-    worker_channel<std::monostate> channel_;
 };
 
 namespace detail {

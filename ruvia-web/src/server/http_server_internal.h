@@ -16,7 +16,6 @@
 #include "capability/worker_capabilities.h"
 #include "context/response_coding_policy.h"
 #include "host/runtime_control.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_client_ip.h"
 #include "ruvia/http_server.h"
 #include "ruvia/inbound_buffer.h"
@@ -106,7 +105,7 @@ class http_server_state final : public std::enable_shared_from_this<http_server_
     };
 
 public:
-    http_server_state(event_loop_ref loop, const server_config& config, std::size_t index, std::size_t count
+    http_server_state(worker_ref worker, const server_config& config, std::size_t index, std::size_t count
 #if defined(RUVIA_ENABLE_HTTP3)
         ,
         std::shared_ptr<http3_worker_directory> directory = {}
@@ -126,7 +125,7 @@ public:
 private:
     friend class http_server_group_state;
 
-    [[nodiscard]] static event_loop_ref require_loop(event_loop_ref loop);
+    [[nodiscard]] static worker_ref require_worker(worker_ref worker);
     void require_current() const;
     void require_open() const;
     void require_running() const;
@@ -138,7 +137,6 @@ private:
     void begin_close(std::shared_ptr<http_server_group_state> group) noexcept;
     [[nodiscard]] task<void> cleanup(http_server_group_state& group);
 
-    event_loop_ref loop_;
     worker_ref worker_;
     http_server_callbacks callbacks_;
     http_server_options options_;
@@ -178,12 +176,12 @@ private:
     // Published for all members before any stop callback is registered.
     std::weak_ptr<http_server_group_state> group_;
     // Guarded by closed_mutex_; retained until cleanup finishes on either path.
-    event_loop_stop_registration stop_registration_;
+    worker_stop_registration stop_registration_;
 };
 
 class http_server_group_state final : public server_listener_backend<http_server_group_state>, public std::enable_shared_from_this<http_server_group_state> {
 public:
-    http_server_group_state(std::span<const event_loop_ref> loops, http_server_callbacks_factory callbacks, server_config config);
+    http_server_group_state(std::span<const worker_ref> workers, http_server_callbacks_factory callbacks, server_config config);
 
     void bind_stop();
     void stage(listen_config_source source, listener_stage operation);

@@ -17,8 +17,8 @@ inline void with_live_redis_repository(exercise_type exercise) {
         GTEST_SKIP() << "Set RUVIA_REDIS_REPOSITORY_PORT to an isolated Redis with Search";
     }
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::event_loop_attachment worker(io);
-    ruvia::redis_client client(worker.loop(), {.host_ = "127.0.0.1", .port_ = *port, .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1});
+    ruvia::worker_attachment worker(io);
+    ruvia::redis_client client(worker.worker(), {.host_ = "127.0.0.1", .port_ = *port, .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1});
     ruvia::test::drive_backend_client(worker, client, exercise);
 }
 

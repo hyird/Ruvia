@@ -23,9 +23,9 @@
 #include "ruvia/db_client.h"
 #include "ruvia/db_query.h"
 #include "ruvia/db_schema.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task_group.h"
+#include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
 #include "worker_task_fixture.h"
 

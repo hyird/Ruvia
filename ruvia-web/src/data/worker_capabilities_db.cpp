@@ -14,10 +14,10 @@
 #include "ruvia/asio_bridge.h"
 #include "ruvia/db_client.h"
 #include "ruvia/db_installer.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/router.h"
 #include "ruvia/test_app.h"
 #include "ruvia/worker_capability.h"
+#include "ruvia/worker_ref.h"
 #include "ruvia/worker_services.h"
 #include "sql/execution/db_config_storage.h"
 #include "sql/execution/db_registry.h"
@@ -32,12 +32,12 @@ struct db_registry_factory final {
     std::vector<db_definition> definitions_;
 
     [[nodiscard]] std::unique_ptr<db_registry> operator()(const worker_capability_context& context) const {
-        return std::make_unique<db_registry>(asio_context(context.loop_), context.loop_.worker(), definitions_);
+        return std::make_unique<db_registry>(asio_context(context.worker_), context.worker_, definitions_);
     }
 
 #ifdef RUVIA_ENABLE_REDIS
     [[nodiscard]] std::unique_ptr<db_registry> operator()(const worker_capability_context& context, redis_registry& redis) const {
-        return std::make_unique<db_registry>(asio_context(context.loop_), context.loop_.worker(), definitions_, &redis);
+        return std::make_unique<db_registry>(asio_context(context.worker_), context.worker_, definitions_, &redis);
     }
 #endif
 };

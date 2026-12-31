@@ -82,39 +82,39 @@ void fail_server_group(const std::weak_ptr<http_server_group_state>& group, cons
     }
 }
 
-http_server_group_state::http_server_group_state(std::span<const event_loop_ref> loops, http_server_callbacks_factory callbacks, server_config config) :
+http_server_group_state::http_server_group_state(std::span<const worker_ref> workers, http_server_callbacks_factory callbacks, server_config config) :
     callbacks_factory_(std::move(callbacks))
 #if defined(_WIN32)
     ,
-    retiring_members_(loops.size())
+    retiring_members_(workers.size())
 #endif
     ,
-    listener_validation_{.worker_count_ = loops.size(), .connection_ = false, .request_stream_ = false} {
+    listener_validation_{.worker_count_ = workers.size(), .connection_ = false, .request_stream_ = false} {
     if (!callbacks_factory_) {
         throw std::invalid_argument("HTTP server group requires a callback factory");
     }
-    if (loops.empty()) {
+    if (workers.empty()) {
         throw std::invalid_argument("HTTP server group requires at least one event loop");
     }
-    for (std::size_t index = 0; index != loops.size(); ++index) {
-        if (!loops[index].valid() || !loops[index].worker().accepting()) {
+    for (std::size_t index = 0; index != workers.size(); ++index) {
+        if (!workers[index].valid() || !workers[index].accepting()) {
             throw std::invalid_argument("HTTP server group requires valid event loops");
         }
         for (std::size_t previous = 0; previous != index; ++previous) {
-            if (loops[index].worker().id() == loops[previous].worker().id()) {
+            if (workers[index].id() == workers[previous].id()) {
                 throw std::invalid_argument("HTTP server group requires distinct event loops");
             }
         }
     }
 #if defined(RUVIA_ENABLE_HTTP3)
-    directory_ = std::make_shared<http3_worker_directory>(loops.size());
+    directory_ = std::make_shared<http3_worker_directory>(workers.size());
 #endif
-    workers_.reserve(loops.size());
-    for (std::size_t index = 0; index != loops.size(); ++index) {
+    workers_.reserve(workers.size());
+    for (std::size_t index = 0; index != workers.size(); ++index) {
 #if defined(RUVIA_ENABLE_HTTP3)
-        auto worker = std::make_shared<http_server_state>(loops[index], config, index, loops.size(), directory_);
+        auto worker = std::make_shared<http_server_state>(workers[index], config, index, workers.size(), directory_);
 #else
-        auto worker = std::make_shared<http_server_state>(loops[index], config, index, loops.size());
+        auto worker = std::make_shared<http_server_state>(workers[index], config, index, workers.size());
 #endif
 #if defined(RUVIA_ENABLE_HTTP3)
         directory_->bind_worker(index, worker->worker_);
@@ -122,7 +122,7 @@ http_server_group_state::http_server_group_state(std::span<const event_loop_ref>
         workers_.push_back(std::move(worker));
     }
 #if defined(_WIN32)
-    acceptor_ = std::make_unique<windows_acceptor>(std::span<const http_server_listener_definition>{}, loops.size(),
+    acceptor_ = std::make_unique<windows_acceptor>(std::span<const http_server_listener_definition>{}, workers.size(),
 #if defined(RUVIA_ENABLE_HTTP3)
         directory_.get(),
 #endif
@@ -365,7 +365,7 @@ bool http_server_group_state::backend_running() const noexcept {
 
 bool http_server_group_state::group_runtime_pin::post_worker_control(std::size_t index, move_only_function<void()> command) const {
     auto& worker = *group_.workers_[index];
-    return worker.mark_worker_touched() && worker.loop_.defer_cleanup(std::move(command));
+    return worker.mark_worker_touched() && worker.worker_.defer_cleanup(std::move(command));
 }
 
 task<listener_candidate> http_server_group_state::prepare_addition_candidate(group_runtime_pin, worker_ref caller, owned_listen_configs input, bool external) {
@@ -391,7 +391,7 @@ template <typename function_type>
 task<void> http_server_group_state::control(worker_ref caller, std::shared_ptr<http_server_state> worker, function_type function) {
     return run_posted_control(
         std::move(caller), [worker](auto command) {
-        return worker->mark_worker_touched() && worker->loop_.defer_cleanup(std::move(command));
+        return worker->mark_worker_touched() && worker->worker_.defer_cleanup(std::move(command));
     }, [worker, function = std::move(function)](const auto& receipt) mutable {
         try {
             worker->require_open();
@@ -407,7 +407,7 @@ task<void> http_server_group_state::control(worker_ref caller, std::shared_ptr<h
 task<void> http_server_group_state::prepare_worker(worker_ref caller, std::shared_ptr<http_server_state> worker, std::span<const listener_entry> entries, http_server_listener_sessions sessions, http_client_ip_extractor* proxies) {
     return run_posted_control(
         std::move(caller), [worker](auto command) {
-        return worker->mark_worker_touched() && worker->loop_.defer_cleanup(std::move(command));
+        return worker->mark_worker_touched() && worker->worker_.defer_cleanup(std::move(command));
     }, [worker, entries, sessions = std::move(sessions), proxies](const auto& receipt) mutable {
         try {
             worker->require_open();
@@ -418,7 +418,7 @@ task<void> http_server_group_state::prepare_worker(worker_ref caller, std::share
             ++worker->controls_;
             try {
                 auto operation = http_server_state::prepare_start_owned(worker, entries, std::move(sessions));
-                ruvia::async_start(std::move(operation), asio::bind_executor(asio_executor(worker->loop_), std::move(finish).bind([worker](const auto& done, std::exception_ptr failure) {
+                ruvia::async_start(std::move(operation), asio::bind_executor(asio_executor(worker->worker_), std::move(finish).bind([worker](const auto& done, std::exception_ptr failure) {
                     --worker->controls_;
                     worker->changed_.notify();
                     done.complete(failure);
@@ -711,7 +711,7 @@ const char* http_server_group_state::closed_reason() const noexcept {
         return "HTTP server group is closing";
     }
     for (const auto& worker : workers_) {
-        if (!worker->loop_.valid() || !worker->loop_.worker().accepting()) {
+        if (!worker->worker_.valid() || !worker->worker_.accepting()) {
             return "HTTP server group worker is stopping";
         }
     }

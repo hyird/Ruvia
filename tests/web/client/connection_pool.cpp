@@ -64,8 +64,8 @@ asio::awaitable<void> read_chunked_upload(asio::ip::tcp::socket& socket, std::st
 
 TEST(Ruvia, http_client_construction_on_stopping_worker_rejects_stop_registration) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = nullptr});
-    const auto loop = attachment.loop();
+    ruvia::worker_attachment attachment(io, {.blocking_pool_ = nullptr});
+    const auto loop = attachment.worker();
     attachment.request_stop();
     EXPECT_THROW((void)ruvia::http_client(loop, {.base_url_ = "http://127.0.0.1:1"}), std::runtime_error);
     attachment.run();

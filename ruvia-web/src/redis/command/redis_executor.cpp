@@ -333,8 +333,8 @@ enum class redis_command_admission : std::uint8_t { ordinary,
 
 }  // namespace
 
-void require_bounded_redis_wait(const operation_options& options, const char* message) {
-    if (!options.stop_token_.stoppable() && !options.timeout_.has_value()) {
+void require_bounded_redis_wait(const operation_options& options, const stop_token& host_stop, const char* message) {
+    if (!options.stop_token_.stoppable() && !host_stop.stoppable() && !options.timeout_.has_value()) {
         throw std::invalid_argument(message);
     }
 }
@@ -482,11 +482,11 @@ void require_positive_redis_ttl(timeout_duration ttl, const char* message) {
 // The server-side wait starts when the command is written, so the reply
 // deadline is armed at write time: slot acquisition and a lazy connect must not
 // consume the block window. The grace covers the reply's network latency.
-[[nodiscard]] std::optional<timeout_duration> redis_block_reply_timeout(const operation_options& options, redis_block_wait wait) {
+[[nodiscard]] std::optional<timeout_duration> redis_block_reply_timeout(const operation_options& options, const stop_token& host_stop, redis_block_wait wait) {
     if (const auto duration = redis_block_wire_delay(wait); duration.has_value()) {
         return *duration + std::chrono::seconds(1);
     }
-    detail::require_bounded_redis_wait(options, "infinite redis block requires a stop_token or finite operation timeout");
+    detail::require_bounded_redis_wait(options, host_stop, "infinite redis block requires a stop_token or finite operation timeout");
     return std::nullopt;
 }
 
@@ -586,7 +586,7 @@ task<redis_value> redis_executor::command_raw(std::span<const std::string_view> 
     registration_.require_active();
     const auto admission = detail::admit_redis_pooled_command(args, detail::redis_command_context::standalone);
     if (admission == detail::redis_command_admission::blocking_pool) {
-        detail::require_bounded_redis_wait(bound_operation_options(operation_options_, request_stop_), "raw blocking redis command requires a stop_token or finite operation timeout");
+        detail::require_bounded_redis_wait(operation_options_, request_stop_, "raw blocking redis command requires a stop_token or finite operation timeout");
     }
     return registration_.attach(execute(admission == detail::redis_command_admission::blocking_pool ? blocking_pool() : pool(), detail::make_owned_redis_command(args)));
 }
@@ -651,13 +651,13 @@ task<result_type> redis_executor::issue(detail::redis_owned_command&& command, d
 
 task<std::optional<redis_key_value>> redis_executor::blpop(std::span<const std::string_view> keys, redis_block_wait wait) const {
     registration_.require_active();
-    const auto reply_timeout = redis_block_reply_timeout(bound_operation_options(operation_options_, request_stop_), wait);
+    const auto reply_timeout = redis_block_reply_timeout(operation_options_, request_stop_, wait);
     return execute_mapped<std::optional<redis_key_value>>(blocking_pool(), detail::redis_blocking_pop_args("BLPOP", keys, wait), detail::decode_redis_blocking_pop_reply, reply_timeout);
 }
 
 task<std::optional<redis_key_value>> redis_executor::brpop(std::span<const std::string_view> keys, redis_block_wait wait) const {
     registration_.require_active();
-    const auto reply_timeout = redis_block_reply_timeout(bound_operation_options(operation_options_, request_stop_), wait);
+    const auto reply_timeout = redis_block_reply_timeout(operation_options_, request_stop_, wait);
     return execute_mapped<std::optional<redis_key_value>>(blocking_pool(), detail::redis_blocking_pop_args("BRPOP", keys, wait), detail::decode_redis_blocking_pop_reply, reply_timeout);
 }
 
@@ -668,7 +668,7 @@ task<std::optional<std::vector<redis_stream_read_result>>> redis_executor::xread
     std::optional<timeout_duration> reply_timeout;
     if (options.block_.has_value()) {
         selected_pool = &blocking_pool();
-        reply_timeout = redis_block_reply_timeout(bound_operation_options(operation_options_, request_stop_), *options.block_);
+        reply_timeout = redis_block_reply_timeout(operation_options_, request_stop_, *options.block_);
     }
     return execute_mapped<std::optional<std::vector<redis_stream_read_result>>>(*selected_pool, std::move(args), detail::decode_redis_stream_read_reply, reply_timeout);
 }
@@ -680,7 +680,7 @@ task<std::optional<std::vector<redis_stream_read_result>>> redis_executor::xread
     std::optional<timeout_duration> reply_timeout;
     if (options.block_.has_value()) {
         selected_pool = &blocking_pool();
-        reply_timeout = redis_block_reply_timeout(bound_operation_options(operation_options_, request_stop_), *options.block_);
+        reply_timeout = redis_block_reply_timeout(operation_options_, request_stop_, *options.block_);
     }
     return execute_mapped<std::optional<std::vector<redis_stream_read_result>>>(*selected_pool, std::move(args), detail::decode_redis_stream_read_reply, reply_timeout);
 }
@@ -697,7 +697,7 @@ redis_transaction redis_executor::multi() const {
 
 redis_subscription redis_executor::subscription() const {
     registration_.require_active();
-    detail::require_bounded_redis_wait(bound_operation_options(operation_options_, request_stop_), "redis subscription requires a stop_token or finite operation timeout");
+    detail::require_bounded_redis_wait(operation_options_, request_stop_, "redis subscription requires a stop_token or finite operation timeout");
     return redis_subscription(runtime_->subscriptions(), registration_.scope(), operation_options_, request_stop_);
 }
 
@@ -761,7 +761,7 @@ redis_batch<mode>& redis_batch<mode>::command(std::span<const std::string_view> 
     constexpr auto context = mode == redis_batch_mode::pipeline ? detail::redis_command_context::pipeline : detail::redis_command_context::transaction;
     const auto admission = detail::admit_redis_pooled_command(args, context);
     if (admission == detail::redis_command_admission::pipeline_barrier) {
-        detail::require_bounded_redis_wait(bound_operation_options(options_, request_stop_), "redis barrier pipeline requires a stop_token or finite operation timeout");
+        detail::require_bounded_redis_wait(options_, request_stop_, "redis barrier pipeline requires a stop_token or finite operation timeout");
     }
     return append_owned(detail::make_owned_redis_command(args), {.result_type_key_ = type_key<redis_value>()});
 }

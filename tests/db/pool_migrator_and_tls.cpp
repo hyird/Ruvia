@@ -44,9 +44,9 @@ using ruvia::test::database_drivers;
 }
 
 struct migrator_loop final {
-    worker_pool loops_{{.loop_count_ = 1}};
-    [[nodiscard]] event_loop_ref loop() const {
-        return loops_.loop(0);
+    worker_pool loops_{{.worker_count_ = 1}};
+    [[nodiscard]] worker_ref worker() const {
+        return loops_.worker(0);
     }
 };
 
@@ -78,30 +78,30 @@ TEST(Ruvia, db_error_and_config_validation_contracts) {
         for (const auto field : {&db_config::connect_timeout_, &db_config::read_timeout_, &db_config::write_timeout_, &db_config::command_timeout_, &db_config::acquire_timeout_, &db_config::transaction_timeout_}) {
             for (const auto bad : {0ms, -1ms}) {
                 cfg.*field = bad;
-                EXPECT_THROW((void)db_client(loop.loop(), cfg), std::invalid_argument);
-                EXPECT_THROW((void)db_migrator(loop.loop(), cfg), std::invalid_argument);
+                EXPECT_THROW((void)db_client(loop.worker(), cfg), std::invalid_argument);
+                EXPECT_THROW((void)db_migrator(loop.worker(), cfg), std::invalid_argument);
             }
             (cfg.*field).reset();
         }
-        EXPECT_THROW((void)db_client(loop.loop(), {.driver_ = driver, .port_ = 0}), std::invalid_argument);
+        EXPECT_THROW((void)db_client(loop.worker(), {.driver_ = driver, .port_ = 0}), std::invalid_argument);
         const std::string overlong(driver == db_driver::postgresql ? 64U : 65U, 'a');
-        EXPECT_THROW((void)db_migrator(loop.loop(), {.driver_ = driver}, {.table_ = "invalid-table-name"}), std::invalid_argument);
-        EXPECT_THROW((void)db_migrator(loop.loop(), {.driver_ = driver}, {.table_ = overlong}), std::invalid_argument);
+        EXPECT_THROW((void)db_migrator(loop.worker(), {.driver_ = driver}, {.table_ = "invalid-table-name"}), std::invalid_argument);
+        EXPECT_THROW((void)db_migrator(loop.worker(), {.driver_ = driver}, {.table_ = overlong}), std::invalid_argument);
     }
     for (const auto bad : {0ms, -1ms}) {
-        EXPECT_THROW((void)db_migrator(loop.loop(), test_db_config(), {.lock_timeout_ = bad}), std::invalid_argument);
+        EXPECT_THROW((void)db_migrator(loop.worker(), test_db_config(), {.lock_timeout_ = bad}), std::invalid_argument);
     }
     for (const auto field : {&db_config::username_, &db_config::password_, &db_config::database_}) {
         auto cfg = test_db_config();
         cfg.tls_.mode_ = client_tls_mode::disabled;
         cfg.*field = "app\0suffix"s;
-        EXPECT_THROW((void)db_migrator(loop.loop(), cfg, {}), std::exception);
+        EXPECT_THROW((void)db_migrator(loop.worker(), cfg, {}), std::exception);
     }
     for (const std::string_view host : {"bad_name", "1.2.3.999", "host..example", "-host.example"}) {
         auto cfg = test_db_config();
         cfg.host_ = host;
         cfg.tls_.mode_ = client_tls_mode::disabled;
-        EXPECT_THROW((void)db_migrator(loop.loop(), cfg, {}), std::exception);
+        EXPECT_THROW((void)db_migrator(loop.worker(), cfg, {}), std::exception);
     }
 }
 
@@ -109,7 +109,7 @@ TEST(Ruvia, db_migrator_input_sql_and_loop_validation) {
     using namespace std::chrono_literals;
     const migrator_loop loop;
     // 1. Duplicate/control-char IDs, embedded NUL SQL, host-bridge from worker rejected.
-    const db_migrator m(loop.loop(), test_db_config());
+    const db_migrator m(loop.worker(), test_db_config());
     const std::array dup_plan{db_migration{{.id_ = "Version_001", .sql_ = "SELECT 1"}}, db_migration{{.id_ = "version_001", .sql_ = "SELECT 2"}}};
     EXPECT_THROW((void)m.migrate(dup_plan), std::invalid_argument);
     for (const auto id : {"\fversion", "version\v"}) {
@@ -122,7 +122,7 @@ TEST(Ruvia, db_migrator_input_sql_and_loop_validation) {
     {
         migrator_loop worker;
         worker.loops_.start();
-        worker.loop().submit([]() -> task<void> {
+        worker.worker().submit([]() -> task<void> {
             stop_source s;
             s.request_stop();
             EXPECT_THROW((void)db_migrator::run(test_db_config(), {}, {}, {.stop_token_ = s.token()}), std::logic_error);
@@ -169,15 +169,15 @@ TEST(Ruvia, db_migrator_input_sql_and_loop_validation) {
 
 #ifdef RUVIA_ENABLE_POSTGRESQL
     for (const auto to : {timeout_duration(std::chrono::duration<std::uint64_t, std::milli>{std::numeric_limits<std::uint64_t>::max()}), timeout_duration(std::chrono::milliseconds{std::int64_t{std::numeric_limits<std::int32_t>::max()} + 1})}) {
-        EXPECT_THROW((void)db_migrator(loop.loop(), {.driver_ = db_driver::postgresql}, {.lock_timeout_ = to}), std::invalid_argument);
+        EXPECT_THROW((void)db_migrator(loop.worker(), {.driver_ = db_driver::postgresql}, {.lock_timeout_ = to}), std::invalid_argument);
     }
-    EXPECT_THROW((void)db_migrator(event_loop_ref{}, {.driver_ = db_driver::postgresql}), std::invalid_argument);
-    worker_pool no_bp({.loop_count_ = 2, .blocking_pool_ = static_cast<blocking_pool*>(nullptr)});
-    EXPECT_THROW((void)db_migrator(no_bp.loop(0), {.driver_ = db_driver::postgresql, .host_ = "db.example"}), std::invalid_argument);
-    const db_migrator bound(no_bp.loop(0), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .tls_ = {.mode_ = client_tls_mode::disabled}});
+    EXPECT_THROW((void)db_migrator(worker_ref{}, {.driver_ = db_driver::postgresql}), std::invalid_argument);
+    worker_pool no_bp({.worker_count_ = 2, .blocking_pool_ = static_cast<blocking_pool*>(nullptr)});
+    EXPECT_THROW((void)db_migrator(no_bp.worker(0), {.driver_ = db_driver::postgresql, .host_ = "db.example"}), std::invalid_argument);
+    const db_migrator bound(no_bp.worker(0), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .tls_ = {.mode_ = client_tls_mode::disabled}});
     auto mig = bound.migrate({});
     no_bp.start();
-    auto wrong_loop = no_bp.loop(1).submit(std::move(mig)).take_value();
+    auto wrong_loop = no_bp.worker(1).submit(std::move(mig)).take_value();
     wrong_loop.wait();
     no_bp.join();
     EXPECT_THROW((void)std::move(wrong_loop).take_value(), std::logic_error);
@@ -786,11 +786,11 @@ void check_unverifiable_history(test::backend_startup_peer& peer, db_driver driv
 template <typename pred_type>
 std::optional<std::error_code> interrupted_migration(const db_config& cfg, operation_options op, stop_source* stop, pred_type lock_seen) {
     const std::array migs{db_migration{{.id_ = "001", .sql_ = "CREATE TABLE t(id INT)"}}};
-    worker_pool loops({.loop_count_ = 1});
-    const db_migrator m(loops.loop(0), cfg);
+    worker_pool loops({.worker_count_ = 1});
+    const db_migrator m(loops.worker(0), cfg);
     auto task_run = m.migrate(migs, std::move(op));
     loops.start();
-    auto fut = loops.loop(0).submit(std::move(task_run)).take_value();
+    auto fut = loops.worker(0).submit(std::move(task_run)).take_value();
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (!lock_seen() && std::chrono::steady_clock::now() < until) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));

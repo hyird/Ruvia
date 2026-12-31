@@ -145,7 +145,7 @@ TEST(Ruvia, file_failures_before_the_head_get_an_error_response_and_stalled_open
             [](ruvia::router& r) {
             r.routes(file_failure_routes);
         },
-            {.server_ = {.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout}, .workers_ = {.loop_count_ = 1, .blocking_pool_ = ruvia::blocking_pool_options{.thread_count_ = 1, .queue_capacity_ = 4}}, .callbacks_ = {.connection_failure_ = &record_failure}});
+            {.server_ = {.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout}, .workers_ = {.worker_count_ = 1, .blocking_pool_ = ruvia::blocking_pool_options{.thread_count_ = 1, .queue_capacity_ = 4}}, .callbacks_ = {.connection_failure_ = &record_failure}});
         const auto ep = srv.endpoint();
 
         const auto ch = get_to_close(ep, "/file-failure/changed");
@@ -200,7 +200,7 @@ TEST(Ruvia, file_failures_before_the_head_get_an_error_response_and_stalled_open
             [](ruvia::router& r) {
             r.routes(file_failure_routes);
         },
-            {.server_ = {.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout}, .workers_ = {.loop_count_ = 1, .blocking_pool_ = nullptr}, .callbacks_ = {.connection_failure_ = &record_failure}});
+            {.server_ = {.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout}, .workers_ = {.worker_count_ = 1, .blocking_pool_ = nullptr}, .callbacks_ = {.connection_failure_ = &record_failure}});
         for (const auto* target : {"/file-failure/file", "/file-failure/static"}) {
             const auto m0 = reported_missing_pools.load();
             const auto w = get_to_close(srv.endpoint(), target);
@@ -387,7 +387,7 @@ TEST(Ruvia, http1_native_file_write_bounds_the_queue_and_preserves_accepted_byte
                  .write_timeout_ = scenario == native_write_case::stall ? write_timeout : 5s,
                  .write_completion_timeout_ = scenario == native_write_case::completion ? write_timeout : 5s,
              },
-                .workers_ = {.loop_count_ = 1, .blocking_pool_ = &probe.pool_},
+                .workers_ = {.worker_count_ = 1, .blocking_pool_ = &probe.pool_},
                 .callbacks_ = {.access_ = [&probe](const ruvia::access_log_record& record) noexcept {
             probe.logged_ = record.send_progress();
         }}});

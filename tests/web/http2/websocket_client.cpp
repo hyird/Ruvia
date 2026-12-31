@@ -24,11 +24,11 @@
 
 #include "content_decoding_fixture.h"
 #include "http_server_fixture.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_response.h"
 #include "ruvia/websocket_handshake.h"
+#include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "support/http2_hpack_fixture.h"
 #include "worker_task_fixture.h"
@@ -53,7 +53,7 @@ void feed_all(ruvia::http2_connection& conn, std::string_view bytes, fn_type&& o
 template <typename serve_fn, typename client_fn>
 void run_h2_peer(serve_fn&& serve_one, client_fn&& run_client, const ruvia::test::tls_identity* identity = nullptr) {
     std::exception_ptr peer_err;
-    ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
         asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
         ruvia::worker_signal peer_done(worker);
         bool peer_finished = false;

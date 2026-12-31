@@ -5,6 +5,7 @@
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <stdexcept>
 #include <string_view>
@@ -14,6 +15,7 @@
 #include "ruvia/delivery_result.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/move_only_function.h"
+#include "ruvia/root_task.h"
 #include "ruvia/worker_completion_node.h"
 
 namespace ruvia {
@@ -38,6 +40,7 @@ concept worker_shutdown_observer = requires(owner_type& owner) {
 
 namespace detail {
 class worker_dispatcher;
+class worker_loop_gate;
 class worker_shutdown_registry;
 
 // Non-owning singly-linked FIFO over address-stable nodes linked through
@@ -190,11 +193,8 @@ inline constexpr worker_shutdown_operations_type worker_shutdown_operations = ma
 
 // Intrusive link of one shared owner into its worker's shutdown registry,
 // held as a member of that owner (see worker_ref::register_shutdown).
-// Linking and unlinking are O(1) under the registry mutex and never allocate.
-// The link keeps the registry alive, so destruction unlinks even after the
-// owner released its own worker_ref, on any thread. Declare it as the
-// owner's first member so it unlinks only after every other member has
-// been destroyed and no phase can observe a half-destroyed owner.
+// Declare it as the owner's first member so it unlinks only after every other
+// member has been destroyed and no phase can observe a half-destroyed owner.
 class worker_shutdown_registration final {
 public:
     worker_shutdown_registration() noexcept = default;
@@ -210,16 +210,16 @@ private:
 
     const detail::worker_shutdown_operations_type* operations_{nullptr};
     std::shared_ptr<detail::worker_dispatcher> registry_;
-    // Aliases the owner object; locking it pins the owner, and therefore this
-    // registration, for the duration of one phase callback.
     std::weak_ptr<void> owner_;
     worker_shutdown_registration* previous_{nullptr};
     worker_shutdown_registration* next_{nullptr};
-    // Only the claim spans dispatchers. The winning registry's mutex
-    // publishes the link; a losing dispatcher never inspects its fields.
     std::atomic_flag claimed_{};
 };
 
+// The single handle to one Ruvia worker / event loop. Does not own a thread:
+// worker_runtime, worker_pool, or worker_attachment owns and drives the
+// runtime that produced it. For native Asio interop (asio_context,
+// asio_executor, worker_attachment), include "ruvia/asio_bridge.h".
 class worker_ref final {
 public:
     worker_ref() noexcept = default;
@@ -233,8 +233,7 @@ public:
     [[nodiscard]] worker_id id() const noexcept;
 
     // Borrows the active worker's blocking pool, or null if none is bound or
-    // the endpoint is empty or detached. The pointer does not extend the pool's
-    // lifetime; a caller on another thread must synchronize with retirement.
+    // the endpoint is empty or detached.
     [[nodiscard]] ruvia::blocking_pool* blocking_pool() const noexcept;
 
     // Links `owner->*registration` into the worker's shutdown registry (weak
@@ -245,13 +244,72 @@ public:
         if (owner == nullptr || registration == nullptr) {
             throw std::invalid_argument("worker shutdown registration requires an owner member");
         }
-        // The caller's shared reference keeps the member alive through linking.
         return link_shutdown((*owner).*registration, std::weak_ptr<void>(owner), detail::worker_shutdown_operations<owner_type>);
     }
 
+    // Reports a terminal runtime failure without throwing on the caller thread.
+    void report_failure(std::exception_ptr failure) const noexcept;
+
+    // Cold-path cleanup bypassing bounded admission under retirement protection;
+    // returns false once retirement begins without moving fn.
+    template <typename fn_type>
+        requires std::constructible_from<std::decay_t<fn_type>, fn_type&&> && move_only_function_target<void(), fn_type>
+    [[nodiscard]] bool defer_cleanup(fn_type&& fn) const {
+        if (detail::is_null_callable(fn)) {
+            throw std::invalid_argument("worker cleanup must be callable");
+        }
+        const worker_ref snapshot = *this;
+        auto prepare = [&fn] {
+            return move_only_function<void()>(std::forward<fn_type>(fn));
+        };
+        return snapshot.defer_cleanup_task(prepare);
+    }
+
+    // Submits one lazy task on this worker. Accepted returns a root_task owner
+    // (abandoned failures route to the worker sink); rejection (queue_full or
+    // stopping) returns the unconsumed cold task without allocating.
+    template <typename t_type>
+    [[nodiscard]] worker_submit_result<t_type> submit(task<t_type>&& task_value) const {
+        if (detail::task_start_access::is_empty(task_value)) {
+            throw std::logic_error("cannot submit an empty ruvia::task");
+        }
+        using result_type = worker_submit_result<t_type>;
+        auto gate = acquire_loop_gate();
+        detail::root_task_retirement retirement_lease(gate);
+        if (!retirement_lease) {
+            detail::task_start_access::check_worker(task_value);
+            return detail::delivery_access::reject<result_type>(post_status::stopping, std::move(task_value));
+        }
+        const worker_ref bound_worker = *this;
+        const std::weak_ptr<detail::worker_loop_gate> weak_gate = gate;
+        std::shared_ptr<detail::root_task_state<t_type>> completion;
+        auto launch_root = [&]() -> move_only_function<void()> {
+            detail::task_start_access::check_worker(task_value, &bound_worker);
+            completion = std::make_shared<detail::root_task_state<t_type>>(bound_worker.dispatcher_, weak_gate, std::move(task_value), std::move(retirement_lease));
+            return [launch = detail::root_task_launch_guard<t_type>(completion)]() mutable {
+                auto state_value = launch.take();
+                auto* raw_state = state_value.get();
+                raw_state->start(std::move(state_value));
+            };
+        };
+        const auto status = bound_worker.post_factory(launch_root);
+        if (status != post_status::accepted) {
+            detail::task_start_access::check_worker(task_value);
+            return detail::delivery_access::reject<result_type>(status, std::move(task_value));
+        }
+        return detail::delivery_access::accept<result_type>(detail::root_task_access::make(std::move(completion)));
+    }
+
+    // Asynchronous stop cleanup joined before worker retirement.
+    template <typename fn_type>
+        requires std::constructible_from<std::decay_t<fn_type>, fn_type&&> && std::move_constructible<std::decay_t<fn_type>> && std::invocable<std::decay_t<fn_type>&> && std::same_as<std::invoke_result_t<std::decay_t<fn_type>&>, task<void>>
+    [[nodiscard]] worker_stop_registration on_stop(fn_type&& fn) const {
+        const worker_ref snapshot = *this;
+        return snapshot.register_stop_callback(move_only_function<task<void>()>(std::forward<fn_type>(fn)));
+    }
+
     // Bounded post: reserves admission before calling `factory` synchronously;
-    // refusal (queue_full/stopping) never calls it. Empty factory or factory
-    // result throws std::invalid_argument.
+    // refusal (queue_full/stopping) never calls it.
     [[nodiscard]] post_status post_factory(function_ref<move_only_function<void()>()> factory) const;
 
     template <typename fn_type>
@@ -267,9 +325,6 @@ public:
         return post_factory(function_ref<move_only_function<void()>()>(factory));
     }
 
-    // post_factory() for a typed payload: `wrap` turns the payload into the
-    // posted callable only after admission, and a refusal returns the
-    // untouched payload in the result.
     template <typename payload_type, typename wrap_type>
         requires std::invocable<wrap_type&, payload_type&&> && std::convertible_to<std::invoke_result_t<wrap_type&, payload_type&&>, move_only_function<void()>>
     [[nodiscard]] delivery_result<payload_type, post_status, post_status::accepted> post_payload(payload_type payload, wrap_type wrap) const {
@@ -284,58 +339,42 @@ public:
         return detail::delivery_access::accept<result_type>();
     }
 
-    // post_factory() for a callable that is already built: a refusal returns
-    // it untouched in the result. An empty callable throws
-    // std::invalid_argument before admission, whatever the worker's state.
     template <typename fn_type>
         requires move_only_function_target<void(), fn_type>
     [[nodiscard]] post_result<> post(fn_type&& fn) const {
         if constexpr (detail::move_only_function_borrow_safe_input<void(), fn_type>) {
             return post_task(move_only_function<void()>(std::forward<fn_type>(fn)));
         } else {
-            // Snapshot the endpoint before invoking any user-controlled construction/move.
             const worker_ref snapshot = *this;
             return snapshot.post_task(move_only_function<void()>(std::forward<fn_type>(fn)));
         }
     }
 
-    // Resumes `continuation` on the worker in a later turn, never inline --
-    // for a coroutine suspended in an operation this worker already runs.
-    // An empty handle, a detached worker, or failure to grow the resume queue
-    // terminates; the caller has already transferred the continuation.
     void defer_resume(std::coroutine_handle<> continuation) const noexcept;
-
-    // Enqueues an intrusive caller-owned completion node on the worker without
-    // allocation; returns false once the execution context has detached.
     [[nodiscard]] bool enqueue_completion(worker_completion_node& node) const noexcept;
-
-    // Like enqueue_completion(), terminating if the worker has already detached.
     void enqueue_completion_or_terminate(worker_completion_node& node) const noexcept;
-
-    // The completion lane of an operation the worker already admitted:
-    // cancellation, cleanup, or result delivery.
     [[nodiscard]] bool defer_completion(move_only_function<void()> completion) const;
 
 private:
     explicit worker_ref(std::shared_ptr<detail::worker_dispatcher> dispatcher) noexcept;
     [[nodiscard]] post_result<> post_task(move_only_function<void()> task) const;
     [[nodiscard]] bool link_shutdown(worker_shutdown_registration& registration, std::weak_ptr<void> owner, const detail::worker_shutdown_operations_type& operations) const;
+    [[nodiscard]] std::shared_ptr<detail::worker_loop_gate> acquire_loop_gate() const noexcept;
+    [[nodiscard]] bool defer_cleanup_task(function_ref<move_only_function<void()>()> prepare) const;
+    [[nodiscard]] worker_stop_registration register_stop_callback(move_only_function<task<void>()> callback) const;
 
     std::shared_ptr<detail::worker_dispatcher> dispatcher_;
     friend class detail::worker_dispatcher;
+    friend class worker_runner_guard;
 };
 
 namespace detail {
 
 // What core's own inline headers need beyond the public worker_ref surface.
 struct worker_ref_access final {
-    // On the start worker: keep it runnable and attached through publication
-    // of an Asio-initiated task's completion, even without a root_task owner.
     static void retain_task_worker(const worker_ref& worker) noexcept;
     static void release_task_worker(const worker_ref& worker) noexcept;
     static void defer_or_terminate(const worker_ref& worker, move_only_function<void()> task) noexcept;
-    // On the bound worker, as the last action of a scope wake: resume later
-    // or inline if no queue owns the continuation (detachment or failed growth).
     static void resume_later_or_inline(const worker_ref& worker, std::coroutine_handle<> continuation) noexcept;
     [[nodiscard]] static bool timers_stopping(const worker_ref& worker) noexcept;
 };

@@ -418,10 +418,10 @@ TEST(Ruvia, db_query_result_cache_postgresql_explicit_batch_keeps_committed_pref
         GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
     }
     decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment att(io);
+    worker_attachment att(io);
     const auto store = std::make_shared<memory_query_cache_store>();
-    db_client reader(att.loop(), *config, store, db_cache_config{});
-    db_client writer(att.loop(), *config);
+    db_client reader(att.worker(), *config, store, db_cache_config{});
+    db_client writer(att.worker(), *config);
     test::drive_backend_client(att, writer, [&](db_client& cw) -> task<void> {
         const auto outside = cw.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         const auto prefix = co_await pg_pid_table(outside, "ruvia_cache_batch_");
@@ -580,7 +580,7 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_implicit_commit_and_shutdown_drai
     for (const auto m : {mode::bg_rollback, mode::shutdown_tx, mode::sp_recovery, mode::shutdown_inflight, mode::shutdown_idle_tx}) {
         SCOPED_TRACE(static_cast<int>(m));
         decltype(auto) io = test::new_test_io_context();
-        event_loop_attachment att(io);
+        worker_attachment att(io);
         auto cfg = *base_cfg;
         std::optional<cache_backend_relay> relay;
         if (m == mode::bg_rollback || m == mode::shutdown_tx || m == mode::shutdown_inflight) {
@@ -588,7 +588,7 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_implicit_commit_and_shutdown_drai
             cfg.port_ = port_number(relay->port());
         }
         const auto store = std::make_shared<memory_query_cache_store>();
-        db_client client(att.loop(), cfg, store, db_cache_config{});
+        db_client client(att.worker(), cfg, store, db_cache_config{});
         const auto table = test::isolated_name("ruvia_maria_retire");
         const auto boundary = table + "_ddl";
         db_query cached, probe;
@@ -673,7 +673,7 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_implicit_commit_and_shutdown_drai
             }
             if (m == mode::shutdown_tx || m == mode::shutdown_inflight || m == mode::shutdown_idle_tx) {
                 co_await connected.shutdown();
-                db_client cleaner(att.loop(), *base_cfg, store, db_cache_config{});
+                db_client cleaner(att.worker(), *base_cfg, store, db_cache_config{});
                 auto verify_drop = [&](db_client& cl) -> task<void> {
                     const auto ex = cl.executor().with_options({.timeout_ = 5s});
                     std::exception_ptr rf;

@@ -138,8 +138,8 @@ ruvia::task<void> run_async_refresh(ruvia::static_root_publisher& publisher, ruv
     changed = co_await publisher.refresh_now(worker);
 }
 
-ruvia::task<void> race_superseded_refresh(ruvia::event_loop_ref loop, ruvia::static_root_publisher& publisher, ruvia::blocking_pool& blocking, std::binary_semaphore& start_scan, std::binary_semaphore& scanned, const fs::path& staged, const fs::path& file) {
-    const auto worker = loop.worker();
+ruvia::task<void> race_superseded_refresh(ruvia::worker_ref loop, ruvia::static_root_publisher& publisher, ruvia::blocking_pool& blocking, std::binary_semaphore& start_scan, std::binary_semaphore& scanned, const fs::path& staged, const fs::path& file) {
+    const auto worker = loop;
     ruvia::task_group scope(worker);
     bool async_changed = false;
     scope.spawn(run_async_refresh(publisher, worker, async_changed));
@@ -310,9 +310,9 @@ TEST(Ruvia, document_root_publisher_on_demand_relative_and_concurrent_refresh) {
     ASSERT_TRUE(blocking.post([&] {
         (void)start_scan.try_acquire_for(observation_timeout);
     }).accepted());
-    ruvia::worker_pool race_pool({.loop_count_ = 1, .blocking_pool_ = &blocking});
+    ruvia::worker_pool race_pool({.worker_count_ = 1, .blocking_pool_ = &blocking});
     race_pool.start();
-    const auto race_loop = race_pool.loop(0);
+    const auto race_loop = race_pool.worker(0);
     race_loop.submit(race_superseded_refresh(race_loop, race_pub, blocking, start_scan, scanned, staged, race_file)).take_value().take_value();
     race_pool.request_stop();
     race_pool.join();

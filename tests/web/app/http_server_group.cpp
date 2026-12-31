@@ -12,6 +12,7 @@
 #include <asio/ip/v6_only.hpp>
 
 #include "request_stream_fixture.h"
+#include "ruvia/asio_bridge.h"
 #include "ruvia/connection_info.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/server_connection.h"
@@ -44,9 +45,9 @@ ruvia::task<ruvia::sleep_status> sleep_until_stop(ruvia::worker_ref w, ruvia::st
 struct external_loops final {
     asio::io_context first_, second_;
     ruvia::blocking_pool pool_{{.thread_count_ = 2}};
-    ruvia::event_loop_attachment first_attachment_{ruvia::event_loop_attachment(first_, {.blocking_pool_ = &pool_})};
-    ruvia::event_loop_attachment second_attachment_{ruvia::event_loop_attachment(second_, {.blocking_pool_ = &pool_})};
-    std::array<ruvia::event_loop_ref, 2> loops_{first_attachment_.loop(), second_attachment_.loop()};
+    ruvia::worker_attachment first_attachment_{ruvia::worker_attachment(first_, {.blocking_pool_ = &pool_})};
+    ruvia::worker_attachment second_attachment_{ruvia::worker_attachment(second_, {.blocking_pool_ = &pool_})};
+    std::array<ruvia::worker_ref, 2> loops_{first_attachment_.worker(), second_attachment_.worker()};
     std::jthread first_thread_, second_thread_;
 
     explicit external_loops(bool drive = true) {
@@ -76,7 +77,7 @@ struct external_loops final {
         pool_.join();
     }
     ruvia::worker_ref w0() const {
-        return loops_[0].worker();
+        return loops_[0];
     }
     template <typename T>
     T call(std::size_t idx, ruvia::task<T> task) {
@@ -104,10 +105,10 @@ struct held_work final {
     }
 };
 
-void hold_worker(const ruvia::event_loop_ref& loop, held_work& held) {
+void hold_worker(const ruvia::worker_ref& loop, held_work& held) {
     std::promise<void> entered;
     auto fut = entered.get_future();
-    ASSERT_TRUE(loop.worker().post([gate = held.gate_, &entered] {
+    ASSERT_TRUE(loop.post([gate = held.gate_, &entered] {
         entered.set_value();
         gate->acquire();
     }).accepted());
@@ -242,7 +243,7 @@ TEST(Ruvia, independent_group_stages_before_loops_applies_proxies_and_rolls_back
     for (auto* g : {&trusted, &direct}) {
         rt.call0(g->shutdown(rt.w0()));
     }
-    EXPECT_TRUE(rt.loops_[0].worker().accepting() && rt.loops_[1].worker().accepting());
+    EXPECT_TRUE(rt.loops_[0].accepting() && rt.loops_[1].accepting());
 }
 
 TEST(Ruvia, independent_group_adopts_connected_sockets_and_owns_cold_adoption_inputs) {
@@ -286,16 +287,16 @@ TEST(Ruvia, independent_group_accepts_member_worker_controls_and_coordinates_loo
     ruvia::stop_source unrelated_stop;
     std::promise<void> sleeping, resumed;
     auto sleeping_fut = sleeping.get_future(), resumed_fut = resumed.get_future();
-    auto unrelated_root = rt.loops_[1].submit(sleep_until_stop(rt.loops_[1].worker(), unrelated_stop.token(), &sleeping, &resumed)).take_value();
+    auto unrelated_root = rt.loops_[1].submit(sleep_until_stop(rt.loops_[1], unrelated_stop.token(), &sleeping, &resumed)).take_value();
     sleeping_fut.get();
     rt.call0(retiring.start(rt.w0()));
     rt.first_attachment_.request_stop();
     auto finished = std::async(std::launch::async, [&] {
-        rt.call(1, retiring.shutdown(rt.loops_[1].worker()));
+        rt.call(1, retiring.shutdown(rt.loops_[1]));
     });
     ASSERT_EQ(finished.wait_for(5s), std::future_status::ready);
     finished.get();
-    EXPECT_TRUE(rt.loops_[1].worker().accepting() && retiring.stats().active_connections_ == 0U && resumed_fut.wait_for(0s) == std::future_status::timeout);
+    EXPECT_TRUE(rt.loops_[1].accepting() && retiring.stats().active_connections_ == 0U && resumed_fut.wait_for(0s) == std::future_status::timeout);
     unrelated_stop.request_stop();
     EXPECT_EQ(std::move(unrelated_root).take_value(), ruvia::sleep_status::cancelled);
 }
@@ -312,15 +313,15 @@ TEST(Ruvia, independent_group_construction_racing_member_retirement_preserves_ot
     try {
         group = std::make_unique<ruvia::http_server_group>(rt.loops_, &answer_callbacks);
     } catch (const std::logic_error&) {
-        EXPECT_FALSE(rt.loops_[0].worker().accepting());
+        EXPECT_FALSE(rt.loops_[0].accepting());
     } catch (const std::runtime_error&) {
-        EXPECT_FALSE(rt.loops_[0].worker().accepting());
+        EXPECT_FALSE(rt.loops_[0].accepting());
     }
     retire_member.join();
     rt.first_thread_.join();
     if (group) {
-        EXPECT_THROW(rt.call(1, group->start(rt.loops_[1].worker())), std::logic_error);
-        rt.call(1, group->shutdown(rt.loops_[1].worker()));
+        EXPECT_THROW(rt.call(1, group->start(rt.loops_[1])), std::logic_error);
+        rt.call(1, group->shutdown(rt.loops_[1]));
     }
     asio::io_context ports;
     ruvia::test::tcp_port_reservation port(ports);
@@ -422,7 +423,7 @@ TEST(Ruvia, independent_group_retires_one_loop_before_delivering_the_other_worke
     held.release();
     EXPECT_EQ(st, std::future_status::ready);
     retired.get();
-    rt.call(serving, group.shutdown(rt.loops_[serving].worker()));
+    rt.call(serving, group.shutdown(rt.loops_[serving]));
     EXPECT_TRUE(client.wait_until([&] {
         return client.closed();
     }, 2s) &&
@@ -630,7 +631,7 @@ TEST(Ruvia, independent_group_cross_worker_add_tls_cancel_and_member_retirement)
         EXPECT_ANY_THROW(std::move(op).take_value());
         rt.call0(group.shutdown(rt.w0()));
         expect_refused(tls_port.endpoint());
-        EXPECT_TRUE(rt.loops_[0].worker().accepting() && rt.loops_[1].worker().accepting());
+        EXPECT_TRUE(rt.loops_[0].accepting() && rt.loops_[1].accepting());
     }
     for (const bool external : {false, true}) {
         external_loops rt;
@@ -648,7 +649,7 @@ TEST(Ruvia, independent_group_cross_worker_add_tls_cancel_and_member_retirement)
         std::move(obs).take_value();
         EXPECT_THROW(std::move(op).take_value(), std::logic_error);
         rt.call0(group.shutdown(rt.w0()));
-        EXPECT_TRUE(group.stats().active_connections_ == 0U && rt.loops_[0].worker().accepting());
+        EXPECT_TRUE(group.stats().active_connections_ == 0U && rt.loops_[0].accepting());
         expect_refused(port.endpoint());
     }
 }
@@ -709,7 +710,7 @@ TEST(Ruvia, independent_group_prepared_batch_transactions_and_facade_destruction
     external_loops rt;
     ruvia::test::tcp_port_reservation port(io);
     auto group = std::make_unique<ruvia::http_server_group>(std::array{rt.loops_[0]}, &answer_callbacks);
-    const auto w1 = rt.loops_[1].worker();
+    const auto w1 = rt.loops_[1];
     rt.call(1, group->start(w1));
     auto prepared = rt.call(1, group->prepare_listeners(w1, std::array{plain_cfg(port.endpoint().port())}));
     held_work held;
@@ -888,7 +889,7 @@ TEST(Ruvia, independent_group_factory_builds_per_worker_routers_and_rolls_back_o
     });
     rt.call0(group.add_connection_service(rt.w0(), {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port}}));
     rt.call0(group.start(rt.w0()));
-    EXPECT_TRUE(built.size() == 2U && built[0] == rt.loops_[0].worker().id() && built[1] == rt.loops_[1].worker().id());
+    EXPECT_TRUE(built.size() == 2U && built[0] == rt.loops_[0].id() && built[1] == rt.loops_[1].id());
     for (std::size_t idx = 0; idx != group.worker_count(); ++idx) {
         asio::ip::tcp::socket peer(io);
         peer.connect(acc.local_endpoint());
@@ -898,7 +899,7 @@ TEST(Ruvia, independent_group_factory_builds_per_worker_routers_and_rolls_back_o
     rt.call0(group.shutdown(rt.w0()));
 
     const auto retired = std::make_shared<std::atomic<bool>>(false);
-    ruvia::http_server_group failing(rt.loops_, [retired, first = rt.loops_[0].worker().id()](const ruvia::worker_ref& w) -> ruvia::http_server_callbacks {
+    ruvia::http_server_group failing(rt.loops_, [retired, first = rt.loops_[0].id()](const ruvia::worker_ref& w) -> ruvia::http_server_callbacks {
         if (w.id() != first) {
             throw std::runtime_error("second worker callback setup failed");
         }
@@ -907,7 +908,7 @@ TEST(Ruvia, independent_group_factory_builds_per_worker_routers_and_rolls_back_o
             return answer(s);
         }};
     });
-    EXPECT_THROW(rt.call(1, failing.start(rt.loops_[1].worker())), std::runtime_error);
+    EXPECT_THROW(rt.call(1, failing.start(rt.loops_[1])), std::runtime_error);
     EXPECT_TRUE(retired->load());
 }
 

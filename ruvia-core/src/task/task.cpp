@@ -10,7 +10,6 @@
 #include <utility>
 
 #include "ruvia/capability_scope.h"
-#include "ruvia/worker_runtime.h"
 #include "task/scoped_task_node.h"
 #include "task/task_allocator.h"
 #include "worker/worker_dispatcher.h"
@@ -59,7 +58,7 @@ void scoped_task_node::check_start_worker_impl(const worker_ref* destination) co
     }
     const auto dispatcher = dispatcher_.lock();
     if (dispatcher == nullptr || !dispatcher->is_current() || (destination != nullptr && worker_dispatcher::of(*destination) != dispatcher.get())) {
-        throw std::logic_error("operation scope operation must run on its bound worker");
+        throw std::logic_error("capability_scope operation must run on its bound worker");
     }
 }
 
@@ -105,13 +104,5 @@ void scoped_task_node::retire_owner_impl() noexcept {
 }
 
 }  // namespace detail
-
-void configure_allocator_purge(allocator_purge_options options) noexcept {
-    detail::configure_task_allocator_purge(options.purge_delay_ms_, options.arena_purge_mult_, options.page_reclaim_on_free_);
-}
-
-void collect_thread_heap(bool force) noexcept {
-    detail::collect_task_allocator(force);
-}
 
 }  // namespace ruvia

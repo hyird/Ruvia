@@ -270,8 +270,8 @@ constexpr std::string_view migration_lock_prefix = "ruvia:migrations:";
 class detail::db_migration_runner final {
 public:
     // The cold task may outlive both the migrator and the caller's plan.
-    [[nodiscard]] static task<db_migration_report> run(event_loop_ref loop, db_config_storage config, std::vector<db_migration> migrations, db_migrator_options_storage options, operation_options operation) {
-        if (!loop.worker().is_current()) {
+    [[nodiscard]] static task<db_migration_report> run(worker_ref worker, db_config_storage config, std::vector<db_migration> migrations, db_migrator_options_storage options, operation_options operation) {
+        if (!worker.is_current()) {
             throw std::logic_error("database migration must run on its bound event loop");
         }
         const auto driver = config.driver_;
@@ -293,13 +293,13 @@ public:
 
         const auto mariadb_lock_name = driver == db_driver::mariadb ? build_mariadb_migration_lock_name(config) : std::string{};
         const auto lock_name = driver == db_driver::mariadb ? std::string_view(mariadb_lock_name) : migration_lock_prefix;
-        detail::db_registry registry(asio_context(loop), loop.worker(), std::move(config));
+        detail::db_registry registry(asio_context(worker), worker, std::move(config));
         // One bound for the whole run, connection included: its expiry or stop
         // request closes the dedicated connection, which also releases the lock.
         operation_abort_source interrupts;
         std::optional<operation_abort_guard> interrupt;
         try {
-            interrupt.emplace(interrupts, loop.worker(), operation, &registry, &close_registry, "database migration");
+            interrupt.emplace(interrupts, worker, operation, &registry, &close_registry, "database migration");
         } catch (const std::system_error& error) {
             if (error.code() == std::errc::timed_out) {
                 throw migration_interrupt_error(driver, operation_abort_cause::timed_out);
@@ -313,7 +313,7 @@ public:
         std::exception_ptr failure;
         try {
             co_await registry.connect();
-            ::ruvia::capability_scope capability_scope(loop.worker());
+            ::ruvia::capability_scope capability_scope(worker);
             auto executor = registry.get(capability_scope, nullptr);
             co_await acquire_lock(executor, driver, lock_name, options.lock_timeout_);
             co_await apply_migrations(executor, driver, migrations, options, report);
@@ -504,28 +504,28 @@ bool db_migration_report::changed() const noexcept {
 
 class db_migrator::storage_type final {
 public:
-    storage_type(event_loop_ref loop, detail::db_config_storage config, db_migrator_options_storage options) :
-        loop_(std::move(loop)),
+    storage_type(worker_ref worker, detail::db_config_storage config, db_migrator_options_storage options) :
+        worker_(std::move(worker)),
         config_(std::move(config)),
         options_(std::move(options)) {}
 
-    event_loop_ref loop_;
+    worker_ref worker_;
     detail::db_config_storage config_;
     db_migrator_options_storage options_;
 };
 
-db_migrator::storage_owner_type db_migrator::make_storage(event_loop_ref loop, const db_config& config, const db_migrator_options& options) {
-    if (!loop.valid()) {
+db_migrator::storage_owner_type db_migrator::make_storage(worker_ref worker, const db_config& config, const db_migrator_options& options) {
+    if (!worker.valid()) {
         throw std::invalid_argument("database migrator requires a valid event loop");
     }
     db_migrator_options_storage stored_options(options, config.driver_);
     detail::db_config_storage stored_config(config);
-    require_client_host_lookup(stored_config.host_, loop.worker());
-    return std::make_unique<storage_type>(std::move(loop), std::move(stored_config), std::move(stored_options));
+    require_client_host_lookup(stored_config.host_, worker);
+    return std::make_unique<storage_type>(std::move(worker), std::move(stored_config), std::move(stored_options));
 }
 
-db_migrator::db_migrator(event_loop_ref loop, const db_config& config, const db_migrator_options& options) :
-    storage_(make_storage(std::move(loop), config, options)) {}
+db_migrator::db_migrator(worker_ref worker, const db_config& config, const db_migrator_options& options) :
+    storage_(make_storage(std::move(worker), config, options)) {}
 
 db_migrator::~db_migrator() = default;
 
@@ -538,7 +538,7 @@ task<db_migration_report> db_migrator::migrate(std::span<const db_migration> mig
         throw std::logic_error("database migrator has been moved from");
     }
     detail::validate_migration_list(migrations, storage_->config_.driver_);
-    return detail::db_migration_runner::run(storage_->loop_, storage_->config_, std::vector<db_migration>(migrations.begin(), migrations.end()), storage_->options_, std::move(operation));
+    return detail::db_migration_runner::run(storage_->worker_, storage_->config_, std::vector<db_migration>(migrations.begin(), migrations.end()), storage_->options_, std::move(operation));
 }
 
 db_migration_report db_migrator::run(const db_config& config, std::span<const db_migration> migrations, const db_migrator_options& options, operation_options operation) {
@@ -546,13 +546,13 @@ db_migration_report db_migrator::run(const db_config& config, std::span<const db
         throw std::logic_error("use db_migrator::migrate on an event-loop worker");
     }
     // The pool owns the one-thread blocking pool that looks a DNS host up.
-    worker_pool loops({.loop_count_ = 1});
-    const db_migrator migrator(loops.loop(0), config, options);
+    worker_pool workers({.worker_count_ = 1});
+    const db_migrator migrator(workers.worker(0), config, options);
     auto migration = migrator.migrate(migrations, std::move(operation));
-    loops.start();
-    auto root = loops.loop(0).submit(std::move(migration)).take_value();
+    workers.start();
+    auto root = workers.worker(0).submit(std::move(migration)).take_value();
     root.wait();
-    loops.join();
+    workers.join();
     return std::move(root).take_value();
 }
 

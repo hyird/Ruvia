@@ -29,19 +29,18 @@ http_server_options standalone_options(const server_config& config, std::size_t 
 
 }  // namespace
 
-http_server_state::http_server_state(event_loop_ref loop, const server_config& config, std::size_t index, std::size_t count
+http_server_state::http_server_state(worker_ref worker, const server_config& config, std::size_t index, std::size_t count
 #if defined(RUVIA_ENABLE_HTTP3)
     ,
     std::shared_ptr<http3_worker_directory> directory
 #endif
     ) :
-    loop_(require_loop(std::move(loop))),
-    worker_(loop_.worker()),
+    worker_(require_worker(std::move(worker))),
     options_(standalone_options(config, count)),
     inbound_budget_(options_.server_.max_inbound_buffer_bytes_per_worker_),
     tasks_(worker_),
-    capabilities_(loop_, {}, options_, route_table::empty()),
-    connections_(asio_context(loop_), worker_, route_table::empty(), capabilities_, options_, token_, phase_, tasks_, {}, {.target_ = this, .invoke_ = &fail}, index
+    capabilities_(worker_, {}, options_, route_table::empty()),
+    connections_(asio_context(worker_), worker_, route_table::empty(), capabilities_, options_, token_, phase_, tasks_, {}, {.target_ = this, .invoke_ = &fail}, index
 #if defined(RUVIA_ENABLE_HTTP3)
         ,
         {.directory_ = directory.get(), .worker_index_ = index}
@@ -63,7 +62,7 @@ http_server_state::~http_server_state() {
 }
 
 void http_server_state::bind_stop() {
-    auto registration = loop_.on_stop([weak = weak_from_this()] {
+    auto registration = worker_.on_stop([weak = weak_from_this()] {
         return close_on_loop_stop(weak);
     });
     {
@@ -102,11 +101,11 @@ http_server_stats http_server_state::stats() const {
     return result;
 }
 
-event_loop_ref http_server_state::require_loop(event_loop_ref loop) {
-    if (!loop.valid()) {
+worker_ref http_server_state::require_worker(worker_ref worker) {
+    if (!worker.valid()) {
         throw std::invalid_argument("HTTP server requires a valid event loop");
     }
-    return loop;
+    return worker;
 }
 
 void http_server_state::require_current() const {
@@ -184,7 +183,7 @@ task<void> http_server_state::close_on_loop_stop(std::weak_ptr<http_server_state
 
 void http_server_state::finish_closed() noexcept {
     std::vector<runtime_control_completion::receipt> waiters;
-    event_loop_stop_registration registration;
+    worker_stop_registration registration;
     {
         std::lock_guard lock(closed_mutex_);
         closed_ = true;
@@ -263,7 +262,7 @@ void http_server_state::begin_close(std::shared_ptr<http_server_group_state> gro
     capabilities_.close_now();
     try {
         auto operation = cleanup(*group);
-        ruvia::async_start(std::move(operation), asio::bind_executor(asio_executor(loop_), [self = shared_from_this(), group = std::move(group)](std::exception_ptr failure) noexcept {
+        ruvia::async_start(std::move(operation), asio::bind_executor(asio_executor(worker_), [self = shared_from_this(), group = std::move(group)](std::exception_ptr failure) noexcept {
             if (failure) {
                 {
                     std::lock_guard lock(self->failure_mutex_);

@@ -76,8 +76,8 @@ struct pg_listener_session final {
     using cancellation_target = worker_cancellation_target<pg_listener_session>;
     using cancellation_guard = worker_cancellation_registration<cancellation_target>;
 
-    pg_listener_session(const event_loop_ref& loop, const db_config_storage& config) :
-        pool_(asio_context(loop), loop.worker(), config) {}
+    pg_listener_session(const worker_ref& worker, const db_config_storage& config) :
+        pool_(asio_context(worker), worker, config) {}
 
     ~pg_listener_session() {
         if (cancellation_) {
@@ -136,17 +136,17 @@ class pg_listener_state final : public std::enable_shared_from_this<pg_listener_
     };
 
 public:
-    pg_listener_state(event_loop_ref loop, const db_config& config) :
+    pg_listener_state(worker_ref worker, const db_config& config) :
         worker_completion_node{nullptr, &finish_shutdown},
-        loop_(std::move(loop)),
+        worker_(std::move(worker)),
         config_(dedicated_config(config)) {
-        if (!loop_.valid()) {
-            throw std::invalid_argument("pg_listener requires a valid event_loop_ref");
+        if (!worker_.valid()) {
+            throw std::invalid_argument("pg_listener requires a valid worker_ref");
         }
     }
 
     [[nodiscard]] const worker_ref& worker() const noexcept {
-        return loop_.worker();
+        return worker_;
     }
 
     [[nodiscard]] bool connected() const noexcept {
@@ -180,7 +180,7 @@ public:
         }
         try {
             // Refusal is possible only after stop cleanup has taken ownership.
-            (void)loop_.defer_cleanup([self = shared_from_this()]() noexcept {
+            (void)worker_.defer_cleanup([self = shared_from_this()]() noexcept {
                 if (self->closed()) {
                     self->close_on_worker();
                 }
@@ -211,7 +211,7 @@ public:
         if (self->session_) {
             self->session_->pool_.disconnect_all();
         } else {
-            self->session_.emplace(self->loop_, self->config_);
+            self->session_.emplace(self->worker_, self->config_);
         }
         if (self->closed()) {
             throw listener_closed();
@@ -371,7 +371,7 @@ private:
     }
 
     worker_shutdown_registration shutdown_registration_;
-    event_loop_ref loop_;
+    worker_ref worker_;
     db_config_storage config_;
     std::atomic<phase> phase_{phase::disconnected};
     std::shared_ptr<pg_listener_state> shutdown_pin_;
@@ -386,8 +386,8 @@ private:
 
 namespace ruvia {
 
-pg_listener::pg_listener(event_loop_ref loop, const db_config& config) :
-    state_(std::make_shared<detail::pg_listener_state>(std::move(loop), config)) {}
+pg_listener::pg_listener(worker_ref worker, const db_config& config) :
+    state_(std::make_shared<detail::pg_listener_state>(std::move(worker), config)) {}
 
 pg_listener::~pg_listener() {
     state_->close(true);

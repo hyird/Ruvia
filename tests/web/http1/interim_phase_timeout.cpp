@@ -167,10 +167,10 @@ TEST(Ruvia, a_trickling_reader_cannot_hold_a_write_past_write_completion_timeout
 
     std::optional<ruvia::connection_close_reason> close_reason;
     ruvia::blocking_pool prep({.thread_count_ = 1});
-    ruvia::worker_pool loops({.loop_count_ = 1, .blocking_pool_ = &prep});
-    const auto loop = loops.loop(0);
+    ruvia::worker_pool loops({.worker_count_ = 1, .blocking_pool_ = &prep});
+    const auto loop = loops.worker(0);
     loops.start();
-    auto server = loop.submit([](ruvia::event_loop_ref l, asio::ip::tcp::socket sock, std::uint16_t port, ruvia::tls_config cfg, std::optional<ruvia::connection_close_reason>& reason) -> ruvia::task<void> {
+    auto server = loop.submit([](ruvia::worker_ref l, asio::ip::tcp::socket sock, std::uint16_t port, ruvia::tls_config cfg, std::optional<ruvia::connection_close_reason>& reason) -> ruvia::task<void> {
         ruvia::http_server srv(l, {.request_stream_ = [](ruvia::request_stream& s) -> ruvia::task<void> {
             ruvia::http_response r;
             r.body(std::string(body_bytes, 'w'));

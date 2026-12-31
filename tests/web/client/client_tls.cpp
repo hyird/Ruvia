@@ -68,8 +68,8 @@ using tls_stream = asio::ssl::stream<asio::ip::tcp::socket>;
 template <typename fn_type>
 void run_dns_loop(fn_type&& fn, std::size_t queue_capacity = 8) {
     ruvia::blocking_pool lookups({.thread_count_ = 1, .queue_capacity_ = queue_capacity});
-    ruvia::test::run_on_loop([&](const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
-        if constexpr (std::is_invocable_v<fn_type&, const ruvia::event_loop_ref&, const ruvia::worker_ref&, ruvia::blocking_pool&>) {
+    ruvia::test::run_on_loop([&](const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        if constexpr (std::is_invocable_v<fn_type&, const ruvia::worker_ref&, const ruvia::worker_ref&, ruvia::blocking_pool&>) {
             return fn(loop, worker, lookups);
         } else {
             (void)loop;
@@ -437,12 +437,12 @@ TEST(Ruvia, dns_singleflight_detachment_bypass_refresh_and_worker_stop) {
     scoped_blocking_gate gate;
     ASSERT_TRUE(gate.block(pool));
     asio::io_context io;
-    ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = &pool});
+    ruvia::worker_attachment attachment(io, {.blocking_pool_ = &pool});
     std::error_code leader_error;
     std::error_code follower_error;
-    const auto run = [](ruvia::event_loop_attachment& att, std::error_code& e1, std::error_code& e2) -> ruvia::task<void> {
-        const auto loop = att.loop();
-        const auto worker = loop.worker();
+    const auto run = [](ruvia::worker_attachment& att, std::error_code& e1, std::error_code& e2) -> ruvia::task<void> {
+        const auto loop = att.worker();
+        const auto worker = loop;
         ruvia::dns_resolver leader(worker);
         ruvia::dns_resolver follower(worker);
         ruvia::worker_signal sig(worker);
@@ -456,7 +456,7 @@ TEST(Ruvia, dns_singleflight_detachment_bypass_refresh_and_worker_stop) {
         att.request_stop();
         co_await scope.join();
     };
-    auto root = attachment.loop().submit(run(attachment, leader_error, follower_error)).take_value();
+    auto root = attachment.worker().submit(run(attachment, leader_error, follower_error)).take_value();
     attachment.run();
     std::move(root).take_value();
     EXPECT_TRUE(leader_error == asio::error::operation_aborted && follower_error == asio::error::operation_aborted);
@@ -583,7 +583,7 @@ TEST(Ruvia, http_client_tls_record_budget_covers_handshake_and_replaced_connect_
 
 TEST(Ruvia, http_client_tls_rejects_invalid_config_and_tcp_client_defers_credential_io) {
     ruvia::test::tls_identity identity("localhost");
-    ruvia::test::run_on_loop([&](const ruvia::event_loop_ref& loop) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([&](const ruvia::worker_ref& loop) -> ruvia::task<void> {
         ruvia::http_client_config stapled{.base_url_ = "https://127.0.0.1:443"};
         stapled.tls_.identity_ = ruvia::tls_identity_config{.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file(), .ocsp_response_ = {std::byte{0x30}}};
         EXPECT_THROW((void)ruvia::http_client(loop, stapled), std::invalid_argument);
@@ -705,7 +705,7 @@ TEST(Ruvia, concurrent_initial_tls_preparation_singleflight_cancel_and_failure) 
 
 TEST(Ruvia, tls_admission_rejection_leaves_credentials_available_for_preparation) {
     ruvia::test::tls_identity identity("localhost");
-    run_dns_loop([&](const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker, ruvia::blocking_pool& blocking) -> ruvia::task<void> {
+    run_dns_loop([&](const ruvia::worker_ref& loop, const ruvia::worker_ref& worker, ruvia::blocking_pool& blocking) -> ruvia::task<void> {
         scoped_blocking_gate gate;
         EXPECT_TRUE(gate.block(blocking));
         ruvia::http_client_config cfg{.base_url_ = "https://127.0.0.1:443"};
@@ -741,7 +741,7 @@ TEST(Ruvia, initial_tls_preparation_cancellation_joins_work_before_client_retire
     ruvia::test::tls_identity identity("localhost");
     for (const bool raw_tcp : {false, true}) {
         for (const auto mode : {mode_t::caller, mode_t::timeout, mode_t::shutdown}) {
-            run_dns_loop([&](const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker, ruvia::blocking_pool& blocking) -> ruvia::task<void> {
+            run_dns_loop([&](const ruvia::worker_ref& loop, const ruvia::worker_ref& worker, ruvia::blocking_pool& blocking) -> ruvia::task<void> {
                 scoped_blocking_gate gate;
                 EXPECT_TRUE(gate.block(blocking));
                 std::unique_ptr<ruvia::tcp_client> tcp;
@@ -989,8 +989,8 @@ TEST(Ruvia, asio_endpoint_conversions_dns_primitives_and_in_memory_mtls_tcp_clie
     const std::string client_cert_pem = read_file_text(client_id.ca_file_);
     const std::string client_key_pem = read_file_text(client_id.private_key_file());
 
-    ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
-        return [](asio::io_context& io_ref, ruvia::event_loop_ref loop_ref, ruvia::worker_ref worker_val,
+    ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        return [](asio::io_context& io_ref, ruvia::worker_ref loop_ref, ruvia::worker_ref worker_val,
                    ruvia::test::tls_identity& srv_id, const std::string& ca_pem, const std::string& cert_pem, const std::string& key_pem) -> ruvia::task<void> {
             scripted_origin tls_peer(io_ref, worker_val);
             tls_peer.start([](scripted_origin& origin, asio::ssl::context& ctx) -> asio::awaitable<void> {

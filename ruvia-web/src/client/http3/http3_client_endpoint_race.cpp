@@ -271,11 +271,11 @@ task<void> http3_client_connection::select_endpoint(bool allow_early, client_exc
     auto& race = *race_;
     const std::string_view host = route_.host_;
     const auto port = route_.port_;
-    const auto acquired = co_await race.selection_.acquire({.timeout_ = deadlines.active_deadline().timeout(), .stop_token_ = stop});
+    auto acquired = co_await race.selection_.acquire({.timeout_ = deadlines.active_deadline().timeout(), .stop_token_ = stop});
     if (!acquired.has_value()) {
         throw_http_client_wait_failure(acquired.status(), "HTTP/3 endpoint selection");
     }
-    const pool_lease_guard lease(race.selection_, acquired.value());
+    const auto lease = std::move(acquired).take_value();
     if (race.retired_) {
         throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 client is retired");
     }

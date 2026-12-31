@@ -6,7 +6,6 @@
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/listen_config.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
@@ -240,8 +239,8 @@ private:
 // and request_stop() come from standalone_host_configuration<http_server>.
 class http_server final : public standalone_host_configuration<http_server> {
 public:
-    explicit http_server(event_loop_ref loop);
-    http_server(event_loop_ref loop, http_server_callbacks callbacks, server_config config = {});
+    explicit http_server(worker_ref worker);
+    http_server(worker_ref worker, http_server_callbacks callbacks, server_config config = {});
     ~http_server();
     http_server(const http_server&) = delete;
     http_server& operator=(const http_server&) = delete;
@@ -330,8 +329,8 @@ using http_server_callbacks_factory = move_only_function<http_server_callbacks(c
 // already built retire on their own loops after their sessions, as at shutdown.
 class http_server_group final : public listener_controls, public standalone_host_configuration<http_server_group> {
 public:
-    explicit http_server_group(argument_list<event_loop_ref> loops);
-    http_server_group(argument_list<event_loop_ref> loops, http_server_callbacks_factory callbacks, server_config config = {});
+    explicit http_server_group(argument_list<worker_ref> workers);
+    http_server_group(argument_list<worker_ref> workers, http_server_callbacks_factory callbacks, server_config config = {});
     ~http_server_group();
     http_server_group(const http_server_group&) = delete;
     http_server_group& operator=(const http_server_group&) = delete;

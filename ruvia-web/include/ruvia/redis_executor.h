@@ -65,7 +65,7 @@ public:
             registration_.require_active();
             const auto admission = detail::classify_redis_pooled_command(args);
             if (admission == detail::redis_pooled_admission_kind::blocking_pool) {
-                detail::require_bounded_redis_wait(bound_operation_options(operation_options_, request_stop_), "raw blocking redis command requires a stop_token or finite operation timeout");
+                detail::require_bounded_redis_wait(operation_options_, request_stop_, "raw blocking redis command requires a stop_token or finite operation timeout");
             }
             return registration_.attach(detail::run_direct_redis_command<result_type>(
                 admission == detail::redis_pooled_admission_kind::blocking_pool ? blocking_pool() : pool(),

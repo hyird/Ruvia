@@ -27,7 +27,6 @@
 #include "ruvia/client_tls.h"
 #include "ruvia/detail/fnv1a.h"
 #include "ruvia/detail/http_uri_host.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_client_redirect.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_message.h"
@@ -338,13 +337,13 @@ std::shared_ptr<http_client_pool> http_client_registry::find_origin(const http_c
 
 class http_client_state final : public std::enable_shared_from_this<http_client_state> {
 public:
-    http_client_state(event_loop_ref loop, std::span<const http_client_config> configs, const http_client_worker_config& worker_config);
+    http_client_state(worker_ref worker, std::span<const http_client_config> configs, const http_client_worker_config& worker_config);
 
     http_client_state(const http_client_state&) = delete;
     http_client_state& operator=(const http_client_state&) = delete;
 
     void init_lifecycle() {
-        lifecycle_.emplace(*this, loop_, client_phase::connected);
+        lifecycle_.emplace(*this, worker_, client_phase::connected);
     }
     void request_stop() noexcept {
         if (lifecycle_) {
@@ -378,18 +377,16 @@ private:
         return registry_;
     }
 
-    event_loop_ref loop_;
     worker_ref worker_;
     http_client_registry registry_;
     // Retires scopes before backend storage and its allocator are destroyed.
     std::optional<client_lifecycle<http_client_state>> lifecycle_;
 };
 
-http_client_state::http_client_state(event_loop_ref loop, std::span<const http_client_config> configs, const http_client_worker_config& worker_config) :
-    loop_(client_lifecycle<http_client_state>::require_loop(std::move(loop))),
-    worker_(loop_.worker()),
+http_client_state::http_client_state(worker_ref worker, std::span<const http_client_config> configs, const http_client_worker_config& worker_config) :
+    worker_(client_lifecycle<http_client_state>::require_worker(std::move(worker))),
     // Responses may outlive this client: the process resource backs them.
-    registry_(asio_context(loop_), worker_, configs, make_http_client_worker_services(worker_config)) {}
+    registry_(asio_context(worker_), worker_, configs, make_http_client_worker_services(worker_config)) {}
 
 void http_client_state::throw_not_ready() {
     throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client is closing", std::nullopt, nullptr, false);
@@ -408,11 +405,11 @@ http_executor http_client_state::executor(std::string_view alias) {
 
 namespace ruvia {
 
-http_client::http_client(event_loop_ref loop, const http_client_config& config, const http_client_worker_config& worker) :
-    http_client(std::move(loop), argument_list<http_client_config>(std::span<const http_client_config>(&config, 1)), worker) {}
+http_client::http_client(worker_ref worker_value, const http_client_config& config, const http_client_worker_config& worker) :
+    http_client(std::move(worker_value), argument_list<http_client_config>(std::span<const http_client_config>(&config, 1)), worker) {}
 
-http_client::http_client(event_loop_ref loop, argument_list<http_client_config> configs, const http_client_worker_config& worker) :
-    state_(std::make_shared<detail::http_client_state>(std::move(loop), configs.span(), worker)) {
+http_client::http_client(worker_ref worker_value, argument_list<http_client_config> configs, const http_client_worker_config& worker) :
+    state_(std::make_shared<detail::http_client_state>(std::move(worker_value), configs.span(), worker)) {
     state_->init_lifecycle();
 }
 

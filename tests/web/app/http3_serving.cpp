@@ -373,7 +373,7 @@ ruvia::task<void> run_protocol_lane(ruvia::http_executor client, ruvia::http_pro
     ++completed_ops;
 }
 
-ruvia::task<void> exercise_mixed_protocol_worker(ruvia::event_loop_ref loop, std::size_t loop_idx, std::uint16_t port, const std::filesystem::path& ca_file, const std::string& expected_stream, const std::string& expected_file, std::atomic<std::size_t>& completed_ops) {
+ruvia::task<void> exercise_mixed_protocol_worker(ruvia::worker_ref loop, std::size_t loop_idx, std::uint16_t port, const std::filesystem::path& ca_file, const std::string& expected_stream, const std::string& expected_file, std::atomic<std::size_t>& completed_ops) {
     const std::string base_url("https://localhost:" + std::to_string(port));
     const auto make_cfg = [&](ruvia::http_client_versions protocol) {
         ruvia::http_client_config cfg{.base_url_ = base_url, .versions_ = protocol};
@@ -396,11 +396,11 @@ ruvia::task<void> exercise_mixed_protocol_worker(ruvia::event_loop_ref loop, std
     std::exception_ptr err;
     try {
         if (loop_idx == 0) {
-            co_await ruvia::test::client_operations::exercise(h3.executor(), loop.worker());
+            co_await ruvia::test::client_operations::exercise(h3.executor(), loop);
             const auto silent = co_await h3.executor().get("/slow").configure({.timeouts_ = {.read_ = 15ms}}).send();
             EXPECT_TRUE(!silent && silent.error().code() == std::make_error_code(std::errc::timed_out) && silent.error().connection_info() != nullptr);
         }
-        ruvia::task_group tasks(loop.worker());
+        ruvia::task_group tasks(loop);
         tasks.spawn(run_protocol_lane(h1.executor(), ruvia::http_protocol_version::http11, loop_idx, expected_stream, expected_file, completed_ops));
         if (h2) {
             tasks.spawn(run_protocol_lane(h2->executor(), ruvia::http_protocol_version::http2, loop_idx, expected_stream, expected_file, completed_ops));
@@ -430,7 +430,7 @@ TEST(Ruvia, independent_http3_connect_retained_read_views_obey_inbound_budget) {
     constexpr std::size_t payload_bytes = 6 * 1024, inbound_limit = 32 * 1024, stream_count = 8;
     ruvia::blocking_pool prep({.thread_count_ = 1});
     const ruvia::test::tls_identity id("localhost", "DNS:localhost,IP:127.0.0.1");
-    ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
         shared_port_reservation res(io);
         ruvia::worker_signal read_sig(worker), rel_sig(worker);
         std::array<std::optional<std::string_view>, stream_count> held_views{};
@@ -695,14 +695,14 @@ TEST(Ruvia, a_multi_worker_app_serves_http3_and_closes_it_on_stop) {
     {
         const auto exp_file = file_content(), exp_stream = expected_stream_text();
         ruvia::blocking_pool blocking;
-        ruvia::worker_pool loops({.loop_count_ = 2, .blocking_pool_ = &blocking});
+        ruvia::worker_pool loops({.worker_count_ = 2, .blocking_pool_ = &blocking});
         loops.start();
         std::exception_ptr err;
         std::atomic<std::size_t> completed_ops{0};
         try {
             std::vector<ruvia::root_task<void>> futures;
             for (std::size_t i = 0; i < 2; ++i) {
-                auto l = loops.loop(i);
+                auto l = loops.worker(i);
                 futures.push_back(l.submit(exercise_mixed_protocol_worker(l, i, port, id.ca_file_, exp_stream, exp_file, completed_ops)).take_value());
             }
             for (auto& f : futures) {
@@ -757,7 +757,7 @@ TEST(Ruvia, a_multi_worker_app_serves_http3_and_closes_it_on_stop) {
     }
     {
         ruvia::blocking_pool blocking;
-        ruvia::test::run_on_loop([&](ruvia::event_loop_ref loop) -> ruvia::task<void> {
+        ruvia::test::run_on_loop([&](ruvia::worker_ref loop) -> ruvia::task<void> {
             const std::string base_url = "https://localhost:" + std::to_string(port);
             ruvia::http_client_config cfg{.base_url_ = base_url, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = 10s, .versions_ = {.http1_ = false, .http2_ = false, .http3_ = true}};
             cfg.tls_.ca_file_ = id.ca_file_;
@@ -817,7 +817,7 @@ TEST(Ruvia, a_multi_worker_app_serves_http3_and_closes_it_on_stop) {
 
 TEST(Ruvia, http3_client_udp_tunnel_shutdown_and_reused_connection_retry) {
     const ruvia::test::tls_identity id("localhost", "DNS:localhost,IP:127.0.0.1");
-    ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
         shared_port_reservation res(io);
         std::size_t retry_attempts = 0, reset_attempts = 0, post_attempts = 0;
         ruvia::http_server server(

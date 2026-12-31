@@ -25,7 +25,6 @@
 
 #include "core/handoff_fixture.h"
 #include "ruvia/asio_bridge.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/lane_lease.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_abort.h"
@@ -35,6 +34,7 @@
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
 #include "ruvia/timeout_duration.h"
+#include "ruvia/worker_ref.h"
 #include "ruvia/worker_wait.h"
 
 namespace worker_timer_tests {
@@ -97,7 +97,7 @@ enum class deadline_kind : std::uint8_t { read,
 
 template <typename pred_type>
 void run_until(ruvia::test::handoff_worker& owner, pred_type&& done, std::chrono::seconds limit = std::chrono::seconds(2)) {
-    const ruvia::event_loop_runner_guard runner(owner.attachment_);
+    const ruvia::worker_runner_guard runner(owner.attachment_);
     const auto watchdog = clock_type::now() + limit;
     while (!done() && owner.io_.run_one_until(watchdog) != 0) {
     }
@@ -331,7 +331,7 @@ TEST(Ruvia, operation_timeout_deadline_options_and_lifecycle_contracts) {
 
 TEST(Ruvia, timer_lifecycle_cancel_off_worker_and_reschedule_across_workers) {
     // 1. Core timer lifecycle, null/empty rejection, rvalue worker_ref, registered()/cancellation() validity.
-    ruvia::test::run_on_io_loop([](ruvia::event_loop_attachment& att, const ruvia::worker_ref& w) -> ruvia::task<void> {
+    ruvia::test::run_on_io_loop([](ruvia::worker_attachment& att, const ruvia::worker_ref& w) -> ruvia::task<void> {
         ruvia::worker_timer_registration exp_reg, can_reg, quiet_reg, rval_reg;
         EXPECT_THROW((void)exp_reg.schedule(w, clock_type::now(), nullptr), std::invalid_argument);
         EXPECT_THROW((void)exp_reg.schedule(w, clock_type::now(), {}), std::invalid_argument);
@@ -390,7 +390,10 @@ TEST(Ruvia, timer_lifecycle_cancel_off_worker_and_reschedule_across_workers) {
         if (queue_stop_first) {
             owner.attachment_.run();
         } else {
-            { const ruvia::event_loop_runner_guard runner(owner.attachment_); owner.io_.run_for(std::chrono::milliseconds(15)); }
+            {
+                const ruvia::worker_runner_guard runner(owner.attachment_);
+                owner.io_.run_for(std::chrono::milliseconds(15));
+            }
             owner.attachment_.request_stop();
         }
         EXPECT_FALSE(invoked);
@@ -429,7 +432,7 @@ TEST(Ruvia, timer_lifecycle_cancel_off_worker_and_reschedule_across_workers) {
         ruvia::worker_timer_registration expiring, pending;
         bool first_exp = false, second_exp = false, cancelled_rearmed = false;
         const auto drive = [](ruvia::test::handoff_worker& w) {
-            const ruvia::event_loop_runner_guard runner(w.attachment_);
+            const ruvia::worker_runner_guard runner(w.attachment_);
             w.io_.restart();
             w.io_.run_for(std::chrono::milliseconds(20));
         };
@@ -586,7 +589,7 @@ TEST(Ruvia, timer_reentrant_callback_moves_and_cancellation) {
     // 1. Stop or reentrant schedule() during callback move inside schedule().
     for (int trigger = 1; trigger <= 5; ++trigger) {
         SCOPED_TRACE(trigger);
-        ruvia::test::run_on_io_loop([trigger](ruvia::event_loop_attachment& att, const ruvia::worker_ref& w) -> ruvia::task<void> {
+        ruvia::test::run_on_io_loop([trigger](ruvia::worker_attachment& att, const ruvia::worker_ref& w) -> ruvia::task<void> {
             int hits = 0;
             bool stopped = false, cancelled = false;
             ruvia::move_only_function<void()> act = [&] {
@@ -870,7 +873,10 @@ TEST(Ruvia, timer_rearm_ownership_and_remote_cancellation_contracts) {
                 order += 'B';
             }));
         });
-        { const ruvia::event_loop_runner_guard runner(owner.attachment_); owner.io_.run_for(std::chrono::seconds(2)); }
+        {
+            const ruvia::worker_runner_guard runner(owner.attachment_);
+            owner.io_.run_for(std::chrono::seconds(2));
+        }
         EXPECT_FALSE(owner.attachment_.valid());
         EXPECT_EQ(order, "AB|C");
         EXPECT_EQ(later_c, 1);
@@ -988,9 +994,8 @@ TEST(Ruvia, timer_burst_shrink_shutdown_peer_cancel_and_reattach) {
     {
         constexpr std::size_t n = 2048;
         decltype(auto) io = ruvia::test::new_test_io_context();
-        ruvia::event_loop_attachment att(io, {.queue_capacity_ = 4, .blocking_pool_ = nullptr});
-        const auto loop = att.loop();
-        const auto worker = loop.worker();
+        ruvia::worker_attachment att(io, {.queue_capacity_ = 4, .blocking_pool_ = nullptr});
+        const auto worker = att.worker();
         std::vector<ruvia::worker_timer_registration> regs(n);
         std::vector<unsigned> hits(n);
         ruvia::worker_timer_cancellation stale;
@@ -1017,7 +1022,7 @@ TEST(Ruvia, timer_burst_shrink_shutdown_peer_cancel_and_reattach) {
             att.request_stop();
         });
         {
-            const ruvia::event_loop_runner_guard runner(att);
+            const ruvia::worker_runner_guard runner(att);
             io.run_for(std::chrono::seconds(5));
         }
         ASSERT_FALSE(worker.valid());
@@ -1027,18 +1032,18 @@ TEST(Ruvia, timer_burst_shrink_shutdown_peer_cancel_and_reattach) {
         }
 
         io.restart();
-        ruvia::event_loop_attachment repl(io, {.blocking_pool_ = nullptr});
-        const auto repl_loop = repl.loop();
+        ruvia::worker_attachment repl(io, {.blocking_pool_ = nullptr});
+        const auto repl_worker = repl.worker();
         std::optional<status_type> repl_s;
         asio::post(io, [&] {
-            ASSERT_TRUE(regs[0].schedule(repl_loop.worker(), clock_type::time_point::min(), [&](status_type s) noexcept {
+            ASSERT_TRUE(regs[0].schedule(repl_worker, clock_type::time_point::min(), [&](status_type s) noexcept {
                 repl_s = s;
                 repl.request_stop();
             }));
             stale.cancel();
         });
         {
-            const ruvia::event_loop_runner_guard runner(repl);
+            const ruvia::worker_runner_guard runner(repl);
             io.run_for(std::chrono::seconds(5));
         }
         EXPECT_EQ(repl_s, status_type::expired);
@@ -1118,11 +1123,11 @@ TEST(Ruvia, timer_sleep_stoppable_submillisecond_and_shutdown_contracts) {
             EXPECT_TRUE(ran);
         }(pool, {.timeout_ = ruvia::operation_timeout(dl)}, marker_ran));
         co_await scope.join();
-        pool.release(held.value());
+        std::move(held).take_value().release();
     });
 
     // Distinguishes cancelled vs worker_stopping and refuses post-stop sleep/schedule cleanly.
-    ruvia::test::run_on_io_loop([](ruvia::event_loop_attachment& att, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+    ruvia::test::run_on_io_loop([](ruvia::worker_attachment& att, const ruvia::worker_ref& worker) -> ruvia::task<void> {
         EXPECT_EQ(co_await ruvia::sleep_for(worker, milliseconds::zero()), ruvia::sleep_status::elapsed);
         ruvia::stop_source stop, idle;
         std::optional<ruvia::sleep_status> can_s, stop_s;
@@ -1246,19 +1251,21 @@ TEST(Ruvia, operation_abort_guard_and_linked_operation_contracts) {
         }
         ruvia::operation_abort_source source;
         probe p{&typed_calls};
-        ruvia::stop_source sa, sb;
+        ruvia::stop_source sa;
         {
             auto ga = ruvia::operation_abort_guard::bind<&probe::on_interrupt>(source, worker, {.stop_token_ = sa.token()}, p, "bind");
             sa.request_stop();
             EXPECT_TRUE(ga.interrupted() && ga.cause() == ruvia::operation_abort_cause::cancelled);
         }
         {
-            ruvia::operation_abort_guard gb(source, worker, {.stop_token_ = sb.token()}, p, std::integral_constant<void (probe::*)() noexcept, &probe::on_interrupt>{}, "ctor");
-            sb.request_stop();
-            EXPECT_TRUE(gb.interrupted());
+            ruvia::stop_source user, host;
+            const ruvia::optional_operation_link linked({.stop_token_ = user.token()}, host.token());
+            EXPECT_FALSE(linked.options().stop_token_.stop_requested());
+            host.request_stop();
+            EXPECT_TRUE(linked.options().stop_token_.stop_requested());
         }
     });
-    EXPECT_EQ(typed_calls, 2);
+    EXPECT_EQ(typed_calls, 1);
 }
 
 template <typename result_type>
@@ -1308,7 +1315,7 @@ TEST(Ruvia, cold_task_frame_allocations_same_and_cross_thread) {
 TEST(RuviaDeathTest, sleep_operation_terminates_when_destroyed_before_await_resume) {
     const auto verify = [] {
         ruvia::test::handoff_worker owner(4);
-        const ruvia::event_loop_runner_guard runner(owner.attachment_);
+        const ruvia::worker_runner_guard runner(owner.attachment_);
         ruvia::stop_source stop;
         auto sleep_op = ruvia::sleep_for(owner.worker_, std::chrono::hours(1), stop.token());
         ASSERT_FALSE(sleep_op.await_ready());

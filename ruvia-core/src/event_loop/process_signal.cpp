@@ -14,7 +14,6 @@
 
 #include "ruvia/asio_bridge.h"
 #include "ruvia/failure_report.h"
-#include "ruvia/worker_pool.h"
 
 namespace ruvia {
 
@@ -36,39 +35,45 @@ void validate_signal_list(std::span<const int> signals) {
 }  // namespace
 
 struct process_signal_watcher::impl_type final : std::enable_shared_from_this<impl_type> {
-    impl_type(event_loop_ref loop_value, callback_type callback) :
-        loop_(std::move(loop_value)),
+    impl_type(worker_ref worker_value, callback_type callback) :
+        worker_(std::move(worker_value)),
         callback_(std::move(callback)) {}
 
     ~impl_type() {
         if (signals_.has_value()) {
-            std::terminate();
+            std::error_code ignored;
+            signals_->cancel(ignored);
+            signals_->clear(ignored);
+            signals_.reset();
         }
     }
 
     void start(std::span<const int> signals) {
         validate_signal_list(signals);
-        const auto worker = loop_.worker();
-        if (!worker.is_current()) {
+        if (!worker_.is_current()) {
             throw std::logic_error("process_signal_watcher must be constructed on its bound worker");
         }
-        signals_.emplace(asio_context(loop_));
+        signals_.emplace(asio_context(worker_));
         try {
             for (const int signal_number : signals) {
                 signals_->add(signal_number);
             }
-            auto weak = weak_from_this();
-            stop_registration_ = loop_.on_stop([weak = std::move(weak)]() -> task<void> {
-                if (const auto self = weak.lock()) {
-                    self->cancel_on_loop();
-                }
-                co_return;
-            });
+            if (!worker_.register_shutdown(shared_from_this(), &impl_type::shutdown_registration_)) {
+                throw std::runtime_error("cannot start process_signal_watcher on a stopping worker");
+            }
             arm();
         } catch (...) {
-            cancel_on_loop();
+            cancel_on_worker();
             throw;
         }
+    }
+
+    void worker_stopping() noexcept {
+        if (worker_.is_current()) {
+            cancel_on_worker();
+            return;
+        }
+        defer_cancel();
     }
 
     void arm() {
@@ -100,9 +105,8 @@ struct process_signal_watcher::impl_type final : std::enable_shared_from_this<im
         });
     }
 
-    void cancel_on_loop() noexcept {
+    void cancel_on_worker() noexcept {
         cancelled_.store(true, std::memory_order_release);
-        stop_registration_.reset();
         if (callback_running_) {
             clear_callback_after_run_ = true;
         } else {
@@ -116,68 +120,61 @@ struct process_signal_watcher::impl_type final : std::enable_shared_from_this<im
         }
     }
 
-    void cancel() noexcept {
-        if (cancelled_.load(std::memory_order_acquire)) {
-            return;
+    void defer_cancel() noexcept {
+        cancelled_.store(true, std::memory_order_release);
+        try {
+            (void)worker_.defer_completion([self = shared_from_this()]() noexcept {
+                self->cancel_on_worker();
+            });
+        } catch (...) {
+            report_unhandled_failure("process_signal_watcher::cancel", std::current_exception());
         }
-        const auto worker = loop_.worker();
-        if (!worker.valid()) {
-            return;
-        }
-        if (!worker.is_current()) {
-            std::terminate();
-        }
-        cancel_on_loop();
     }
 
-    event_loop_ref loop_;
+    void cancel() noexcept {
+        if (cancelled_.exchange(true, std::memory_order_acq_rel)) {
+            if (worker_.is_current()) {
+                cancel_on_worker();
+            }
+            return;
+        }
+        if (!worker_.valid()) {
+            return;
+        }
+        if (worker_.is_current()) {
+            cancel_on_worker();
+        } else {
+            defer_cancel();
+        }
+    }
+
+    // First member: unlinks from the worker registry after every other member is gone.
+    worker_shutdown_registration shutdown_registration_;
+    worker_ref worker_;
     std::optional<asio::signal_set> signals_;
     callback_type callback_;
-    event_loop_stop_registration stop_registration_;
     bool callback_running_{false};
     bool clear_callback_after_run_{false};
     std::atomic<bool> cancelled_{false};
 };
 
-process_signal_watcher::process_signal_watcher(const event_loop_ref& loop, callback_type on_signal) :
-    process_signal_watcher(loop, std::span<const int>(default_process_signals), std::move(on_signal)) {}
+process_signal_watcher::process_signal_watcher(const worker_ref& worker, callback_type on_signal) :
+    process_signal_watcher(worker, std::span<const int>(default_process_signals), std::move(on_signal)) {}
 
-process_signal_watcher::process_signal_watcher(const event_loop_ref& loop, std::span<const int> signals, callback_type on_signal) {
-    if (!loop.valid()) {
-        throw std::invalid_argument("process_signal_watcher requires a valid event_loop_ref");
+process_signal_watcher::process_signal_watcher(const worker_ref& worker, std::span<const int> signals, callback_type on_signal) {
+    if (!worker.valid()) {
+        throw std::invalid_argument("process_signal_watcher requires a valid worker_ref");
     }
     if (!on_signal) {
         throw std::invalid_argument("process_signal_watcher requires a non-empty callback");
     }
     validate_signal_list(signals);
-    impl_ = std::make_shared<impl_type>(loop, std::move(on_signal));
+    impl_ = std::make_shared<impl_type>(worker, std::move(on_signal));
     impl_->start(signals);
 }
 
-process_signal_watcher::process_signal_watcher(const event_loop_ref& loop, std::initializer_list<int> signals, callback_type on_signal) :
-    process_signal_watcher(loop, std::span<const int>(signals.begin(), signals.size()), std::move(on_signal)) {}
-
-process_signal_watcher::process_signal_watcher(const event_loop_ref& loop, stop_source& stop) :
-    process_signal_watcher(loop, std::span<const int>(default_process_signals), stop) {}
-
-process_signal_watcher::process_signal_watcher(const event_loop_ref& loop, std::span<const int> signals, stop_source& stop) :
-    process_signal_watcher(loop, signals, [&stop](int) noexcept {
-        stop.request_stop();
-    }) {}
-
-process_signal_watcher::process_signal_watcher(const event_loop_ref& loop, std::initializer_list<int> signals, stop_source& stop) :
-    process_signal_watcher(loop, std::span<const int>(signals.begin(), signals.size()), stop) {}
-
-process_signal_watcher::process_signal_watcher(const event_loop_ref& loop, worker_pool& pool) :
-    process_signal_watcher(loop, std::span<const int>(default_process_signals), pool) {}
-
-process_signal_watcher::process_signal_watcher(const event_loop_ref& loop, std::span<const int> signals, worker_pool& pool) :
-    process_signal_watcher(loop, signals, [&pool](int) noexcept {
-        pool.request_stop();
-    }) {}
-
-process_signal_watcher::process_signal_watcher(const event_loop_ref& loop, std::initializer_list<int> signals, worker_pool& pool) :
-    process_signal_watcher(loop, std::span<const int>(signals.begin(), signals.size()), pool) {}
+process_signal_watcher::process_signal_watcher(const worker_ref& worker, std::initializer_list<int> signals, callback_type on_signal) :
+    process_signal_watcher(worker, std::span<const int>(signals.begin(), signals.size()), std::move(on_signal)) {}
 
 process_signal_watcher::process_signal_watcher(process_signal_watcher&&) noexcept = default;
 

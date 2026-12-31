@@ -367,9 +367,9 @@ TEST(Ruvia, static_root_async_open_cold_task_lifetimes_and_resident_storage) {
     });
 
     // 3. Retired explicit blocking pool rejected with pool_stopped at await.
-    ruvia::worker_pool loops({.loop_count_ = 1});
+    ruvia::worker_pool loops({.worker_count_ = 1});
     loops.start();
-    const auto loop = loops.loop(0);
+    const auto loop = loops.worker(0);
     const ruvia::blocking_pool_options bopts{.thread_count_ = 1, .queue_capacity_ = 1};
     std::optional<ruvia::blocking_pool> pool(std::in_place, bopts);
     auto pend = loop.submit([](ruvia::blocking_pool& p, fs::path dir_p) -> ruvia::task<ruvia::task<ruvia::static_root_snapshot>> {
@@ -571,7 +571,7 @@ TEST(Ruvia, static_precompressed_sidecars_revalidation_and_refresh_tracking) {
         }
         const ruvia::static_root_snapshot files(tmp.path(), {.cache_control_ = "max-age=60"});
 
-        ruvia::test::run_on_loop([&](ruvia::event_loop_ref loop) -> ruvia::task<void> {
+        ruvia::test::run_on_loop([&](ruvia::worker_ref loop) -> ruvia::task<void> {
             asio::io_context pio;
             ruvia::test::tcp_port_reservation port(pio);
             ruvia::http_server server(loop, {.request_stream_ = [&files](ruvia::request_stream& s) -> ruvia::task<void> {

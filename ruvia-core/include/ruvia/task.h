@@ -37,7 +37,7 @@ struct task_start_access;
 
 template <typename t_type>
 class root_task_state;
-class event_loop_stop_listener;
+class worker_stop_listener;
 
 template <typename t_type>
 class task_promise;
@@ -434,7 +434,7 @@ private:
     friend class detail::task_completion_state;
     template <typename>
     friend class detail::root_task_state;
-    friend class detail::event_loop_stop_listener;
+    friend class detail::worker_stop_listener;
     friend class task_group;
 
     static constexpr std::uintptr_t scoped_tag_bit = 1;

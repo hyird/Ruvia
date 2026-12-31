@@ -1129,7 +1129,7 @@ TEST(Ruvia, web_request_decode_gzip_stack_stop_eof_and_expired_scope) {
         co_return;
     });
     bool rejected = false;
-    run_on_loop([&op, &rejected](ruvia::event_loop_ref) {
+    run_on_loop([&op, &rejected](ruvia::worker_ref) {
         return [](ruvia::task<std::string_view>& t, bool& rej) -> ruvia::task<void> {
             rej = co_await co_throws<std::logic_error>(std::move(t));
         }(*op, rejected);
@@ -1254,9 +1254,9 @@ TEST(Ruvia, request_body_chunked_limits_pipelining_and_framed_content_decoding) 
 
 TEST(Ruvia, request_stream_services_run_blocking_binds_request_operation_scope) {
     ruvia::blocking_pool blocking({.thread_count_ = 1, .queue_capacity_ = 4});
-    ruvia::worker_pool loops({.loop_count_ = 1, .queue_capacity_ = 16, .blocking_pool_ = &blocking});
+    ruvia::worker_pool loops({.worker_count_ = 1, .queue_capacity_ = 16, .blocking_pool_ = &blocking});
     loops.start();
-    const auto loop = loops.loop(0);
+    const auto loop = loops.worker(0);
     const auto run = [&](auto t) {
         return loop.submit(std::move(t)).take_value().take_value();
     };
@@ -1265,7 +1265,7 @@ TEST(Ruvia, request_stream_services_run_blocking_binds_request_operation_scope) 
     std::unique_ptr<ruvia::task<ruvia::blocking_result<int>>> escaped;
     int ran_val = 0;
     std::unique_ptr<ruvia::http_server> srv;
-    run([](ruvia::event_loop_ref l, std::unique_ptr<ruvia::http_server>& s, std::uint16_t p, int* rv, std::unique_ptr<ruvia::task<ruvia::blocking_result<int>>>* out) -> ruvia::task<void> {
+    run([](ruvia::worker_ref l, std::unique_ptr<ruvia::http_server>& s, std::uint16_t p, int* rv, std::unique_ptr<ruvia::task<ruvia::blocking_result<int>>>* out) -> ruvia::task<void> {
         s = std::make_unique<ruvia::http_server>(l, ruvia::http_server_callbacks{.request_stream_ = [rv, out](ruvia::request_stream& st) -> ruvia::task<void> {
             const auto executed = co_await st.run_blocking([] {
                 return 7;

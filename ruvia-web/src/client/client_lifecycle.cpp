@@ -10,7 +10,6 @@
 #include <utility>
 
 #include "ruvia/capability_scope.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
@@ -57,11 +56,10 @@ private:
     bool active_;
 };
 
-client_lifecycle_core::client_lifecycle_core(void* owner, const client_lifecycle_ops& ops, const event_loop_ref& loop, client_phase initial) :
+client_lifecycle_core::client_lifecycle_core(void* owner, const client_lifecycle_ops& ops, const worker_ref& worker, client_phase initial) :
     owner_(owner),
     ops_(&ops),
-    loop_(loop),
-    worker_(require_valid_worker(loop_, ops_->client_name_)),
+    worker_(require_valid_worker(worker, ops_->client_name_)),
     close_signal_(worker_),
     phase_(validate_initial_phase(initial, ops_->client_name_)),
     operations_(worker_) {
@@ -85,11 +83,11 @@ client_lifecycle_core::~client_lifecycle_core() {
     }
 }
 
-event_loop_ref client_lifecycle_core::require_loop(event_loop_ref loop, std::string_view client_name) {
-    if (!loop.worker().valid()) {
+worker_ref client_lifecycle_core::require_worker(worker_ref worker, std::string_view client_name) {
+    if (!worker.valid()) {
         throw std::invalid_argument(format_client_message(client_name, " requires a valid event loop"));
     }
-    return loop;
+    return worker;
 }
 
 task<void> client_lifecycle_core::connect(operation_options options) {
@@ -137,7 +135,7 @@ void client_lifecycle_core::request_stop() noexcept {
         return;
     }
     try {
-        if (loop_.defer_cleanup([this, state = ops_->shared_from_this_(owner_)] {
+        if (worker_.defer_cleanup([this, state = ops_->shared_from_this_(owner_)] {
             start_close();
         })) {
             return;
@@ -157,11 +155,11 @@ task<void> client_lifecycle_core::shutdown() {
     return shutdown_owned(ops_->shared_from_this_(owner_), shutdown_mode::caller);
 }
 
-const worker_ref& client_lifecycle_core::require_valid_worker(const event_loop_ref& loop, std::string_view client_name) {
-    if (!loop.worker().valid()) {
+const worker_ref& client_lifecycle_core::require_valid_worker(const worker_ref& worker, std::string_view client_name) {
+    if (!worker.valid()) {
         throw std::invalid_argument(format_client_message(client_name, " requires a valid event loop"));
     }
-    return loop.worker();
+    return worker;
 }
 
 client_lifecycle_core::lifecycle_state client_lifecycle_core::validate_initial_phase(client_phase initial, std::string_view client_name) {
@@ -184,7 +182,7 @@ void client_lifecycle_core::bind_stop() {
         std::weak_ptr<void> weak = state;
         // The loop publishes the callback only after registration can no
         // longer fail. The worker does not use stop_registration_.
-        stop_registration_ = loop_.on_stop([this, weak = std::move(weak)]() -> task<void> {
+        stop_registration_ = worker_.on_stop([this, weak = std::move(weak)]() -> task<void> {
             if (auto pinned = weak.lock()) {
                 return shutdown_owned(std::move(pinned), shutdown_mode::retirement);
             }
@@ -215,7 +213,7 @@ void client_lifecycle_core::rollback_unpublished(std::shared_ptr<void> state) no
     if (state) {
         const auto close_now = ops_->close_now_;
         try {
-            (void)loop_.defer_cleanup([state = std::move(state), close_now] {
+            (void)worker_.defer_cleanup([state = std::move(state), close_now] {
                 close_now(state.get());
             });
         } catch (...) {
@@ -302,7 +300,7 @@ task<void> client_lifecycle_core::noop_shutdown() {
 }
 
 task<void> client_lifecycle_core::shutdown_owned([[maybe_unused]] std::shared_ptr<void> state_value, shutdown_mode mode) {
-    if (!loop_.worker().is_current()) {
+    if (!worker_.is_current()) {
         throw std::logic_error("client shutdown must run on its bound event loop");
     }
     const caller_wait_guard waiter_guard(*this, mode == shutdown_mode::caller);
@@ -395,7 +393,7 @@ void client_lifecycle_core::finish_close(std::exception_ptr failure) noexcept {
     close_signal_.notify();
     if (close_failure_ && caller_close_waiters_ == 0) {
         close_failure_observed_ = true;
-        loop_.report_failure(close_failure_);
+        worker_.report_failure(close_failure_);
     }
 }
 

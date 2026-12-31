@@ -973,8 +973,8 @@ TEST(Ruvia, db_postgresql_live_clock_precision_local_tz_and_repeatable_read_snap
     }
     cfg->command_timeout_ = seconds(5);
     decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment att(io);
-    db_client writer_c(att.loop(), *cfg), reader_c(att.loop(), *cfg);
+    worker_attachment att(io);
+    db_client writer_c(att.worker(), *cfg), reader_c(att.worker(), *cfg);
     test::drive_backend_client(att, writer_c, [&](db_client& cw) -> task<void> {
         const auto writer = cw.executor();
         const auto wp = co_await writer.query("SELECT pg_backend_pid() AS pid");
@@ -1674,10 +1674,9 @@ TEST(Ruvia, db_postgresql_cold_tx_stream_stop_token_and_client_lifecycle_races) 
         peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {{.rows_ = {"first", "held"}, .command_ = "SELECT 2", .deferred_ = true, .first_row_before_hold_ = true}});
         asio::io_context io;
         blocking_pool pool({.thread_count_ = 1});
-        event_loop_attachment att(io, {.queue_capacity_ = 16, .blocking_pool_ = &pool});
-        const auto loop = att.loop();
-        const auto worker = loop.worker();
-        db_client client(loop, peer.config());
+        worker_attachment att(io, {.queue_capacity_ = 16, .blocking_pool_ = &pool});
+        const auto worker = att.worker();
+        db_client client(worker, peer.config());
         std::string first_row;
         std::optional<std::error_code> observed;
         asio::ip::tcp::acceptor acc(io, {asio::ip::address_v4::loopback(), 0});
@@ -1707,7 +1706,7 @@ TEST(Ruvia, db_postgresql_cold_tx_stream_stop_token_and_client_lifecycle_races) 
                 co_return response::text("done");
             });
             routes.freeze();
-            http_server server(loop, {.request_stream_ = [&](request_stream& rs) {
+            http_server server(worker, {.request_stream_ = [&](request_stream& rs) {
                 return routes.dispatch(rs);
             }});
             co_await server.add_connection_service({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port, .dispatch_ = http_dispatch::request_stream}});
@@ -1719,7 +1718,7 @@ TEST(Ruvia, db_postgresql_cold_tx_stream_stop_token_and_client_lifecycle_races) 
             co_await client.shutdown();
             att.request_stop();
         };
-        auto root = loop.submit(run()).take_value();
+        auto root = worker.submit(run()).take_value();
         att.run();
         std::move(root).take_value();
         EXPECT_TRUE(first_row == "first" && observed == std::optional<std::error_code>(backend_error_code::cancelled));
@@ -1736,8 +1735,8 @@ TEST(Ruvia, db_postgresql_cold_tx_stream_stop_token_and_client_lifecycle_races) 
     };
     for (const bool after_auth : {false, true}) {
         peer_type peer;
-        worker_pool pool({.loop_count_ = 1});
-        auto loop = pool.loop(0);
+        worker_pool pool({.worker_count_ = 1});
+        auto loop = pool.worker(0);
         db_client client(loop, peer.config());
         pool.start();
         auto first = loop.submit(client.connect()).take_value();
@@ -1761,8 +1760,8 @@ TEST(Ruvia, db_postgresql_cold_tx_stream_stop_token_and_client_lifecycle_races) 
         EXPECT_TRUE(std::move(ready).take_value());
     }
     for (int i = 0; i < 16; ++i) {
-        worker_pool pool({.loop_count_ = 1});
-        db_client client(pool.loop(0), {.driver_ = db_driver::postgresql});
+        worker_pool pool({.worker_count_ = 1});
+        db_client client(pool.worker(0), {.driver_ = db_driver::postgresql});
         pool.start();
         std::barrier sync(2);
         std::thread closer([&] {
@@ -1778,10 +1777,10 @@ TEST(Ruvia, db_postgresql_cold_tx_stream_stop_token_and_client_lifecycle_races) 
     for (const bool use_run : {false, true}) {
         peer_type peer;
         asio::io_context io;
-        event_loop_attachment att(io);
-        db_client client(att.loop(), peer.config());
+        worker_attachment att(io);
+        db_client client(att.worker(), peer.config());
         bool cancelled = false;
-        auto root = att.loop().submit([](db_client& c, bool& out) -> task<void> {
+        auto root = att.worker().submit([](db_client& c, bool& out) -> task<void> {
             try {
                 co_await c.connect();
             } catch (const db_error& e) {
@@ -1804,8 +1803,8 @@ TEST(Ruvia, db_postgresql_cold_tx_stream_stop_token_and_client_lifecycle_races) 
     }
     {
         peer_type peer;
-        worker_pool pool({.loop_count_ = 1});
-        auto loop = pool.loop(0);
+        worker_pool pool({.worker_count_ = 1});
+        auto loop = pool.worker(0);
         db_client client(loop, peer.config());
         pool.start();
         auto first = loop.submit(client.connect()).take_value();

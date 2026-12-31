@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <exception>
 #include <memory>
-#include <optional>
 
 #include "ruvia/lifetimebound.h"
 #include "ruvia/move_only_function.h"
@@ -20,13 +19,11 @@ enum class worker_runtime_state : std::uint8_t {
     stopped,
 };
 
-class event_loop_ref;
 class worker_group;
 
 namespace detail {
-struct borrowed_runtime;
-struct event_loop_state;
 class worker_dispatcher;
+class worker_loop_gate;
 struct worker_runtime_access;
 }  // namespace detail
 
@@ -101,19 +98,14 @@ public:
     [[nodiscard]] worker_runtime_state state() const noexcept;
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;
     const worker_ref& worker() const&& = delete;
-    // Lazily created event_loop_ref borrowing this runtime (must not outlive it).
-    [[nodiscard]] event_loop_ref loop() & RUVIA_LIFETIMEBOUND;
-    event_loop_ref loop() && = delete;
 
 private:
     friend class worker_group;
-    friend struct detail::borrowed_runtime;
-    friend struct detail::event_loop_state;
+    friend class worker_pool;
     friend struct detail::worker_runtime_access;
-    static void request_stop(const std::shared_ptr<impl_type>& impl) noexcept;
-    static void finish_loop_stop_admission(const std::shared_ptr<impl_type>& impl) noexcept;
     [[nodiscard]] detail::worker_dispatcher& dispatcher() & noexcept;
     [[nodiscard]] std::exception_ptr recorded_failure() const noexcept;
+    void set_external_failure_sink(move_only_function<void(std::exception_ptr) noexcept> sink);
     void bind_group(worker_group& group);
     void unbind_group(worker_group& group) noexcept;
 
@@ -141,9 +133,6 @@ public:
     [[nodiscard]] bool serve();
     void request_stop() noexcept;
     [[nodiscard]] bool stop_requested() const noexcept;
-    // Rejects self-join / observer / posting / reentrant stacks with logic_error
-    // without stopping. Otherwise stops and joins all members, returning `primary`
-    // or the first member failure and reporting distinct additional failures once.
     [[nodiscard]] std::exception_ptr join(std::exception_ptr primary = nullptr);
 
 private:
@@ -158,22 +147,5 @@ private:
 
     std::unique_ptr<impl_type> impl_;
 };
-
-// Optional purge tuning applied to the embedded mimalloc allocator.
-// Unset fields keep their current settings. No-op under system allocator.
-struct allocator_purge_options final {
-    std::optional<long> purge_delay_ms_{};
-    std::optional<long> arena_purge_mult_{};
-    std::optional<bool> page_reclaim_on_free_{};
-};
-
-void configure_allocator_purge(allocator_purge_options options) noexcept;
-
-// Collects the calling thread's mimalloc heap and, when `force` is true, forces
-// the shared arenas to purge. Live allocations are untouched. A completely idle
-// thread never runs mimalloc's deferred collection by itself, so a worker that
-// went quiet calls this once on its own thread.
-// Does nothing when Core uses the system allocator.
-void collect_thread_heap(bool force = true) noexcept;
 
 }  // namespace ruvia

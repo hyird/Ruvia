@@ -131,24 +131,6 @@ using http_client_cancellation_target = worker_cancellation_target<http_client_p
 
 [[nodiscard]] bool can_retry_reused_connection_request(std::optional<std::error_code> failure, const http_client_request_storage& request, const http_client_response_state& response) noexcept;
 
-class pool_lease_guard final {
-public:
-    pool_lease_guard(pool_lease_scheduler& scheduler, std::size_t slot) noexcept :
-        scheduler_(scheduler),
-        slot_(slot) {}
-    pool_lease_guard(const pool_lease_guard&) = delete;
-    pool_lease_guard& operator=(const pool_lease_guard&) = delete;
-    pool_lease_guard(pool_lease_guard&&) = delete;
-    pool_lease_guard& operator=(pool_lease_guard&&) = delete;
-    ~pool_lease_guard() noexcept {
-        scheduler_.release(slot_);
-    }
-
-private:
-    pool_lease_scheduler& scheduler_;
-    std::size_t slot_;
-};
-
 inline void capture_http_client_connection_info(http_client_response_state& response, std::uint64_t connection_id, ip_address peer_ip, std::uint16_t peer_port, std::chrono::steady_clock::duration connect_duration, std::chrono::steady_clock::duration tls_duration, bool reused, bool ktls_send = false, bool ktls_recv = false) noexcept {
     auto& info = response.head_.connection_info_;
     if (info.id_ != connection_id) {

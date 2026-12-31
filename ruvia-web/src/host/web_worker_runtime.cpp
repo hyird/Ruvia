@@ -315,11 +315,11 @@ web_worker_runtime::web_worker_runtime(std::span<const http_server_listener_defi
     background_tasks_(runtime_.worker()),
     options_(std::move(validated_options)),
     static_roots_(options_, runtime_.worker(), worker_state_),
-    loop_stop_(runtime_.loop().on_stop([this]() -> task<void> {
+    loop_stop_(runtime_.worker().on_stop([this]() -> task<void> {
         stop_service_on_context();
         co_return;
     })),
-    capabilities_(runtime_.loop(), capabilities, options_, *routes_),
+    capabilities_(runtime_.worker(), capabilities, options_, *routes_),
     connections_(io_context_, runtime_.worker(), *routes_, capabilities_, options_, stop_token_, worker_state_, background_tasks_, listeners,
         worker_failure_sink{
             .target_ = &runtime_,

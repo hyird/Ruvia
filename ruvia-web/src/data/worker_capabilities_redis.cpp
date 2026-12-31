@@ -10,13 +10,13 @@
 #include "redis/connection/redis_registry.h"
 #include "ruvia/app.h"
 #include "ruvia/asio_bridge.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/redis_client.h"
 #include "ruvia/redis_executor.h"
 #include "ruvia/redis_installer.h"
 #include "ruvia/router.h"
 #include "ruvia/test_app.h"
 #include "ruvia/worker_capability.h"
+#include "ruvia/worker_ref.h"
 #include "ruvia/worker_services.h"
 
 namespace ruvia::detail {
@@ -27,7 +27,7 @@ struct redis_registry_factory final {
     std::vector<redis_definition_type> definitions_;
 
     [[nodiscard]] std::unique_ptr<redis_registry> operator()(const worker_capability_context& context) const {
-        return std::make_unique<redis_registry>(asio_context(context.loop_), definitions_, context.loop_.worker());
+        return std::make_unique<redis_registry>(asio_context(context.worker_), definitions_, context.worker_);
     }
 };
 

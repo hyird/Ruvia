@@ -415,9 +415,9 @@ TEST(Ruvia, http1_stream_peer_close_stops_request_and_recycles_connections) {
     const auto plain_ep = plain_res.endpoint(), tls_ep = tls_res.endpoint();
     const auto ctrs = std::make_shared<counters>();
 
-    ruvia::worker_pool pool({.loop_count_ = 2});
+    ruvia::worker_pool pool({.worker_count_ = 2});
     pool.start();
-    const std::array<ruvia::event_loop_ref, 2> loops{pool.loop(0), pool.loop(1)};
+    const std::array<ruvia::worker_ref, 2> loops{pool.worker(0), pool.worker(1)};
     ruvia::http_server_group group(
         loops,
         [ctrs](const ruvia::worker_ref& worker) -> ruvia::http_server_callbacks {
@@ -437,8 +437,8 @@ TEST(Ruvia, http1_stream_peer_close_stops_request_and_recycles_connections) {
         }, limit);
     };
 
-    const auto loop0 = pool.loop(0);
-    loop0.submit(group.start(loop0.worker())).take_value().take_value();
+    const auto loop0 = pool.worker(0);
+    loop0.submit(group.start(loop0)).take_value().take_value();
     std::exception_ptr err;
     try {
         for (const bool tls : {false, true}) {
@@ -666,7 +666,7 @@ TEST(Ruvia, http1_stream_peer_close_stops_request_and_recycles_connections) {
     } catch (...) {
         err = std::current_exception();
     }
-    loop0.submit(group.shutdown(loop0.worker())).take_value().take_value();
+    loop0.submit(group.shutdown(loop0)).take_value().take_value();
     const auto stats = group.stats();
     pool.request_stop();
     pool.join();

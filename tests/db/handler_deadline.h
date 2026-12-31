@@ -20,8 +20,8 @@ namespace ruvia::test {
 template <typename client_type, typename config_type, typename install_type, typename command_type>
 void check_backend_handler_deadline(const config_type& config, install_type install, command_type command) {
     using namespace std::chrono_literals;
-    worker_pool pool({.loop_count_ = 1});
-    auto loop = pool.loop(0);
+    worker_pool pool({.worker_count_ = 1});
+    auto loop = pool.worker(0);
     client_type client(loop, config);
     pool.start();
     loop.submit(client.connect()).take_value().take_value();

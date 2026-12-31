@@ -7,12 +7,13 @@
 #include <asio/ip/v6_only.hpp>
 
 #include "request_stream_fixture.h"
+#include "ruvia/asio_bridge.h"
 #include "ruvia/connection_info.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/server_connection.h"
 #include "ruvia/streaming.h"
+#include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #ifndef _WIN32
 #include <fcntl.h>
@@ -26,7 +27,7 @@ using ruvia::http_client_test::unwrap_client;
 
 template <auto fn>
 void run_io_worker(ruvia::blocking_pool* pool = nullptr) {
-    ruvia::test::run_on_loop([](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& w) {
+    ruvia::test::run_on_loop([](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& w) {
         return fn(io, loop, w);
     }, {.blocking_pool_ = pool});
 }
@@ -83,7 +84,7 @@ struct callback_retirement final {
     }
 };
 
-ruvia::task<void> run_shared_external_loop(asio::io_context& io, const ruvia::event_loop_ref& loop) {
+ruvia::task<void> run_shared_external_loop(asio::io_context& io, const ruvia::worker_ref& loop) {
     ruvia::test::tcp_port_reservation first(io), second(io), secure(io);
     ruvia::test::udp_port_reservation udp(io);
     const ruvia::test::tls_identity id("localhost", "DNS:localhost,IP:127.0.0.1");
@@ -108,7 +109,7 @@ ruvia::task<void> run_shared_external_loop(asio::io_context& io, const ruvia::ev
             });
         }
         co_await server.shutdown();
-        EXPECT_TRUE(loop.worker().accepting() && co_await ruvia::sleep_for(other.worker(), 1ms) == ruvia::sleep_status::elapsed);
+        EXPECT_TRUE(loop.accepting() && co_await ruvia::sleep_for(other.worker(), 1ms) == ruvia::sleep_status::elapsed);
         const client_target other_t{"http://127.0.0.1:" + std::to_string(another), {}, ruvia::http_protocol_version::http11, "other"};
         co_await with_client_for_target(loop, other_t, id.ca_file_, 10s, [](ruvia::http_client& cli, const client_target& tgt) {
             return check_response(cli, tgt.version_);
@@ -123,7 +124,7 @@ ruvia::task<void> run_shared_external_loop(asio::io_context& io, const ruvia::ev
     }
 }
 
-ruvia::task<void> run_adopt_raw_and_http(asio::io_context& io, const ruvia::event_loop_ref& loop) {
+ruvia::task<void> run_adopt_raw_and_http(asio::io_context& io, const ruvia::worker_ref& loop) {
     asio::ip::tcp::acceptor raw(io, {asio::ip::address_v4::loopback(), 0}), http(io, {asio::ip::address_v4::loopback(), 0});
     ruvia::http_server server(loop, {.request_stream_ = &answer, .connection_ = &echo});
     co_await server.add_connection_service(raw_cfg(raw.local_endpoint().port()));
@@ -159,7 +160,7 @@ ruvia::task<void> run_adopt_raw_and_http(asio::io_context& io, const ruvia::even
     }
 }
 
-ruvia::task<void> run_staging_runtime_addition_and_trusted_proxies(asio::io_context& io, const ruvia::event_loop_ref& loop) {
+ruvia::task<void> run_staging_runtime_addition_and_trusted_proxies(asio::io_context& io, const ruvia::worker_ref& loop) {
     ruvia::test::tcp_port_reservation p1(io), p3(io), tp_port(io), cold_port(io);
     asio::ip::tcp::acceptor busy(io, {asio::ip::address_v4::loopback(), 0});
     const ruvia::test::tls_identity id("localhost", "DNS:localhost,IP:127.0.0.1");
@@ -212,7 +213,7 @@ ruvia::task<void> start_and_adopt(ruvia::http_server& server, std::uint16_t port
     co_await entered.wait();
 }
 
-ruvia::task<void> run_shutdown_unstarted_and_cold_destroy(asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) {
+ruvia::task<void> run_shutdown_unstarted_and_cold_destroy(asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) {
     {
         bool retired = false;
         const bool exited = true;
@@ -244,9 +245,9 @@ ruvia::task<void> run_shutdown_unstarted_and_cold_destroy(asio::io_context& io, 
     EXPECT_TRUE(retired && worker.accepting());
 }
 
-ruvia::task<void> run_loop_retirement_joins_adopted(ruvia::event_loop_attachment* att, asio::ip::tcp::acceptor* acceptor, asio::ip::tcp::socket* accepted, bool* cancelled, bool* token_stopped) {
-    const auto loop = att->loop();
-    const auto worker = loop.worker();
+ruvia::task<void> run_loop_retirement_joins_adopted(ruvia::worker_attachment* att, asio::ip::tcp::acceptor* acceptor, asio::ip::tcp::socket* accepted, bool* cancelled, bool* token_stopped) {
+    const auto loop = att->worker();
+    const auto worker = loop;
     bool cb_retired = false;
     ruvia::worker_signal entered(worker);
     auto guard = std::make_unique<callback_retirement>(worker, *token_stopped, cb_retired);
@@ -265,7 +266,7 @@ ruvia::task<void> run_loop_retirement_joins_adopted(ruvia::event_loop_attachment
     EXPECT_TRUE(server.stats().active_connections_ == 0U && cb_retired);
 }
 
-ruvia::task<void> run_prepared_batch_transactions(asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) {
+ruvia::task<void> run_prepared_batch_transactions(asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) {
     ruvia::test::tcp_port_reservation p1(io), p2(io);
     unsigned calls = 0;
     bool published = false;
@@ -307,7 +308,7 @@ ruvia::task<void> run_prepared_batch_transactions(asio::io_context& io, const ru
     EXPECT_TRUE(co_await throws_as<std::logic_error>(std::move(pending).activate()));
 }
 
-ruvia::task<void> run_ipv6_only_validation(const ruvia::event_loop_ref& loop, asio::ip::tcp::acceptor* released, std::uint16_t port) {
+ruvia::task<void> run_ipv6_only_validation(const ruvia::worker_ref& loop, asio::ip::tcp::acceptor* released, std::uint16_t port) {
     ruvia::http_server server(loop, {.request_stream_ = &answer});
     co_await server.start();
     const std::array ipv4{ruvia::listen_config{.address_ = "127.0.0.1", .ipv6_only_ = true, .service_ = ruvia::http_service{.port_ = port, .dispatch_ = ruvia::http_dispatch::request_stream}}};
@@ -326,7 +327,7 @@ ruvia::task<void> run_ipv6_only_validation(const ruvia::event_loop_ref& loop, as
 }
 
 #if defined(RUVIA_ENABLE_HTTP3)
-ruvia::task<void> run_ipv6_only_quic(asio::io_context& io, const ruvia::event_loop_ref& loop, asio::ip::udp::socket* sock, asio::ip::udp::endpoint ep) {
+ruvia::task<void> run_ipv6_only_quic(asio::io_context& io, const ruvia::worker_ref& loop, asio::ip::udp::socket* sock, asio::ip::udp::endpoint ep) {
     ruvia::test::tls_identity id("localhost");
     ruvia::http_server server(loop, {.request_stream_ = &answer});
     co_await server.start();
@@ -342,7 +343,7 @@ ruvia::task<void> run_ipv6_only_quic(asio::io_context& io, const ruvia::event_lo
 }
 #endif
 
-ruvia::task<void> run_utf8_target_policy(asio::io_context& io, const ruvia::event_loop_ref& loop) {
+ruvia::task<void> run_utf8_target_policy(asio::io_context& io, const ruvia::worker_ref& loop) {
     constexpr std::string_view utf8_target = "/\xE6\x96\x87\xE6\xA1\xA3/[v1]?k=\xE5\x80\xBC|2", redir_src = "/\xE8\xB7\xB3\xE8\xBD\xAC/[0]", redir_dst = "/\xE7\x9B\xAE\xE6\xA0\x87/[v2]?ok=1";
     EXPECT_THROW((void)ruvia::http_server(loop, {}, {.request_target_policy_ = static_cast<ruvia::http_request_target_policy>(99)}), std::invalid_argument);
     EXPECT_THROW((void)ruvia::http_client(loop, {.base_url_ = "http://127.0.0.1:80", .request_target_policy_ = static_cast<ruvia::http_request_target_policy>(99)}), std::invalid_argument);
@@ -391,7 +392,7 @@ ruvia::task<void> run_utf8_target_policy(asio::io_context& io, const ruvia::even
     });
 }
 
-ruvia::task<void> run_worker_only_blocking_cancellation(asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) {
+ruvia::task<void> run_worker_only_blocking_cancellation(asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) {
     ruvia::test::tcp_port_reservation port(io);
     ruvia::worker_signal entered(worker), req_cancelled(worker), finished(worker), shut_entered(worker), shut_cancelled(worker);
     std::binary_semaphore rel_disc{0}, rel_shut{0};
@@ -518,13 +519,13 @@ TEST(Ruvia, blocking_cancellation_worker_only_ignores_request_disconnect_and_obs
 
 TEST(Ruvia, independent_server_loop_retirement_joins_pending_adopted_connection) {
     asio::io_context io;
-    auto att = ruvia::event_loop_attachment(io);
+    auto att = ruvia::worker_attachment(io);
     asio::ip::tcp::acceptor acceptor(io, {asio::ip::address_v4::loopback(), 0});
     asio::ip::tcp::socket peer(io);
     peer.connect(acceptor.local_endpoint());
     auto accepted = acceptor.accept();
     bool cancelled = false, token_stopped = false;
-    auto root = att.loop().submit(run_loop_retirement_joins_adopted(&att, &acceptor, &accepted, &cancelled, &token_stopped)).take_value();
+    auto root = att.worker().submit(run_loop_retirement_joins_adopted(&att, &acceptor, &accepted, &cancelled, &token_stopped)).take_value();
     att.run();
     std::move(root).take_value();
     EXPECT_TRUE(cancelled && token_stopped && !att.valid());
@@ -532,27 +533,27 @@ TEST(Ruvia, independent_server_loop_retirement_joins_pending_adopted_connection)
 
 TEST(Ruvia, independent_server_discarded_cold_addition_and_rejected_handoff_socket_ownership) {
     asio::io_context io;
-    auto att = ruvia::event_loop_attachment(io);
+    auto att = ruvia::worker_attachment(io);
     {
         asio::ip::tcp::acceptor inherited(io, {asio::ip::address_v4::loopback(), 0});
         const auto ep = inherited.local_endpoint();
-        ruvia::http_server server(att.loop(), {.request_stream_ = &answer});
+        ruvia::http_server server(att.worker(), {.request_stream_ = &answer});
         {
             auto discarded = server.add_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = ep.port(), .dispatch_ = ruvia::http_dispatch::request_stream}, .inherited_sockets_ = ruvia::listener_sockets{.http_ = {inherited.release()}}});
             EXPECT_EQ(try_bind_v4(io, ep), asio::error::address_in_use);
         }
         EXPECT_FALSE(try_bind_v4(io, ep));
-        auto done = att.loop().submit(server.shutdown()).take_value();
+        auto done = att.worker().submit(server.shutdown()).take_value();
         att.request_stop();
         att.run();
         std::move(done).take_value();
     }
     asio::io_context io2;
-    auto att2 = ruvia::event_loop_attachment(io2);
+    auto att2 = ruvia::worker_attachment(io2);
     asio::ip::tcp::acceptor acc(io2, {asio::ip::address_v4::loopback(), 0});
     const auto ep = acc.local_endpoint();
     ruvia::listen_config inh{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = ep.port()}, .inherited_sockets_ = ruvia::listener_sockets{.http_ = {acc.release()}}};
-    ruvia::http_server server(att2.loop(), {.request_stream_ = &answer});
+    ruvia::http_server server(att2.worker(), {.request_stream_ = &answer});
     server.append_listener(inh);
     EXPECT_THROW((void)server.add_connection_service(inh), std::invalid_argument);
     EXPECT_EQ(try_bind_v4(io2, ep), asio::error::address_in_use);
@@ -574,8 +575,8 @@ TEST(Ruvia, independent_server_ipv6_only_rejects_ipv4_and_mismatched_inherited_s
     inherited.listen();
     const auto port = inherited.local_endpoint().port();
     {
-        auto att = ruvia::event_loop_attachment(io);
-        ruvia::http_server server(att.loop(), {.request_stream_ = &answer});
+        auto att = ruvia::worker_attachment(io);
+        ruvia::http_server server(att.worker(), {.request_stream_ = &answer});
         std::array mismatched{ruvia::listen_config{.address_ = "::1", .ipv6_only_ = false, .service_ = ruvia::http_service{.port_ = port, .dispatch_ = ruvia::http_dispatch::request_stream}}};
         mismatched.front().inherited_sockets_.emplace().http_.push_back(inherited.release());
         EXPECT_THROW((void)server.prepare_listeners(mismatched), std::invalid_argument);
@@ -584,7 +585,7 @@ TEST(Ruvia, independent_server_ipv6_only_rejects_ipv4_and_mismatched_inherited_s
     released.open(asio::ip::tcp::v6());
     released.set_option(asio::ip::v6_only(true));
     released.bind({asio::ip::address_v6::loopback(), port});
-    ruvia::test::run_on_loop([&released, port](asio::io_context&, const ruvia::event_loop_ref& loop, const ruvia::worker_ref&) {
+    ruvia::test::run_on_loop([&released, port](asio::io_context&, const ruvia::worker_ref& loop, const ruvia::worker_ref&) {
         return run_ipv6_only_validation(loop, &released, port);
     });
 }
@@ -602,7 +603,7 @@ TEST(Ruvia, independent_server_ipv6_only_validates_inherited_quic_socket_before_
     sock.set_option(asio::ip::v6_only(false));
     sock.bind({asio::ip::address_v6::any(), 0});
     const auto ep = sock.local_endpoint();
-    ruvia::test::run_on_loop([&sock, ep](asio::io_context& loop_io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref&) {
+    ruvia::test::run_on_loop([&sock, ep](asio::io_context& loop_io, const ruvia::worker_ref& loop, const ruvia::worker_ref&) {
         return run_ipv6_only_quic(loop_io, loop, &sock, ep);
     });
 }
@@ -647,7 +648,7 @@ std::string representation() {
 template <typename check_t>
 void with_server(ruvia::request_stream_callback cb, check_t check) {
     ruvia::blocking_pool pool({.thread_count_ = 2, .queue_capacity_ = 16});
-    ruvia::test::run_on_loop([cb = std::move(cb), check = std::move(check)](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref&) mutable {
+    ruvia::test::run_on_loop([cb = std::move(cb), check = std::move(check)](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref&) mutable {
         return request_stream_test::with_h1_server(io, loop, {.request_stream_ = std::move(cb)}, {}, [check = std::move(check), &io](ruvia::http_client& client, asio::ip::tcp::endpoint ep, ruvia::http_server& server) mutable {
             return check(io, ep, client, server);
         });
@@ -671,7 +672,7 @@ ruvia::task<void> expect_file_responses(ruvia::http_client& client, std::string_
 
 const std::array<ruvia::http_header_view, 2> metadata_headers{{{"x-file", "retained"}, {"set-cookie", "file=retained; Path=/"}}};
 
-ruvia::task<void> run_awaited_sends(asio::io_context& io, const ruvia::event_loop_ref& loop) {
+ruvia::task<void> run_awaited_sends(asio::io_context& io, const ruvia::worker_ref& loop) {
     const ruvia::test::scoped_temp_directory dir("ruvia-awaited-send");
     const auto bytes = representation();
     const auto path = dir.path() / "body.bin";

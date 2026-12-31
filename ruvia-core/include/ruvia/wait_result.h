@@ -2,6 +2,7 @@
 
 #include <concepts>
 #include <cstdint>
+#include <exception>
 #include <optional>
 #include <stdexcept>
 #include <type_traits>
@@ -40,20 +41,20 @@ enum class wait_status : std::uint8_t {
     cancelled,
 };
 
-// Worker-bound waits have five mutually exclusive outcomes. A status is always
-// available for exhaustive handling; only value owns a payload (or marks unit
-// completion when T = void).
+// Worker-bound waits have five mutually exclusive outcomes. Move-only.
+// status() and ok() reflect the immutable outcome category; valid() and
+// has_value() track whether the payload has not yet been consumed.
 template <typename t_type>
 class wait_result final {
 public:
-    wait_result(const wait_result&) = default;
+    wait_result(const wait_result&) = delete;
+    wait_result& operator=(const wait_result&) = delete;
     wait_result(wait_result&& other) noexcept(std::is_void_v<t_type> || std::is_nothrow_move_constructible_v<t_type>) :
         status_(other.status_),
         consumed_(std::exchange(other.consumed_, true)),
         value_(std::move(other.value_)) {
         other.value_.reset();
     }
-    wait_result& operator=(const wait_result&) = delete;
     wait_result& operator=(wait_result&&) = delete;
 
     [[nodiscard]] bool valid() const noexcept {
@@ -64,12 +65,12 @@ public:
         return status_;
     }
 
-    [[nodiscard]] bool has_value() const noexcept {
-        return !consumed_ && status_ == wait_status::value && value_.has_value();
+    [[nodiscard]] bool ok() const noexcept {
+        return status_ == wait_status::value;
     }
 
-    [[nodiscard]] bool ok() const noexcept {
-        return has_value();
+    [[nodiscard]] bool has_value() const noexcept {
+        return !consumed_ && status_ == wait_status::value && value_.has_value();
     }
 
     [[nodiscard]] std::add_lvalue_reference_t<const t_type> value() const& RUVIA_LIFETIMEBOUND
@@ -102,10 +103,26 @@ public:
         if (!has_value()) {
             throw std::logic_error("worker wait result has no value");
         }
-        t_type extracted(std::move(value_->value_));
-        value_.reset();
-        consumed_ = true;
-        return extracted;
+        struct consume_on_return final {
+            consume_on_return(std::optional<detail::wait_value<t_type>>& slot, bool& consumed) noexcept :
+                slot_(slot),
+                consumed_(consumed) {}
+            consume_on_return(const consume_on_return&) = delete;
+            consume_on_return& operator=(const consume_on_return&) = delete;
+            ~consume_on_return() {
+                if constexpr (std::is_nothrow_move_constructible_v<t_type>) {
+                    slot_.reset();
+                    consumed_ = true;
+                } else if (std::uncaught_exceptions() == exceptions_) {
+                    slot_.reset();
+                    consumed_ = true;
+                }
+            }
+            std::optional<detail::wait_value<t_type>>& slot_;
+            bool& consumed_;
+            const int exceptions_{std::is_nothrow_move_constructible_v<t_type> ? 0 : std::uncaught_exceptions()};
+        } consumed{value_, consumed_};
+        return std::move(value_->value_);
     }
 
     void take_value() &&

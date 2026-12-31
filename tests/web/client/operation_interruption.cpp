@@ -22,7 +22,7 @@ TEST(Ruvia, http_client_operations_end_one_wait_or_abort_their_stream_over_http1
 #endif
     for (const auto versions : protocols) {
         SCOPED_TRACE(versions.http1_ ? "HTTP/1.1" : "HTTP/2");
-        ruvia::test::run_on_loop([&](const ruvia::event_loop_ref& loop, const ruvia::worker_ref&) {
+        ruvia::test::run_on_loop([&](const ruvia::worker_ref& loop, const ruvia::worker_ref&) {
             return ruvia::http_client_test::with_http_client(
                 loop, {.base_url_ = url, .versions_ = versions},
                 [](ruvia::http_client& owner, const ruvia::worker_ref& worker) -> ruvia::task<void> {

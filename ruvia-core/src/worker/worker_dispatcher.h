@@ -118,6 +118,15 @@ public:
     [[nodiscard]] worker_id id() const noexcept;
     [[nodiscard]] ruvia::blocking_pool* blocking_pool() const noexcept;
 
+    void bind_loop_gate(std::weak_ptr<worker_loop_gate> gate) noexcept {
+        const std::lock_guard lock(mutex_);
+        loop_gate_ = std::move(gate);
+    }
+    [[nodiscard]] std::shared_ptr<worker_loop_gate> loop_gate() const noexcept {
+        const std::lock_guard lock(mutex_);
+        return loop_gate_.lock();
+    }
+
 private:
     friend class ::ruvia::worker_shutdown_registration;
     friend class ::ruvia::worker_timer_registration;
@@ -207,6 +216,7 @@ private:
     std::thread::id shutdown_notification_thread_{};
     waiter_list_type shutdown_notification_waiters_{};
     bool retirement_requested_{false};
+    std::weak_ptr<worker_loop_gate> loop_gate_;
     bounded_task_queue task_queue_;
     completion_lane completions_;
 

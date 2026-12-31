@@ -38,13 +38,13 @@
 #include "http_server_fixture.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/http1_server_response.h"
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_connection.h"
 #endif
 #include "ruvia/http_client.h"
 #include "ruvia/task_group.h"
+#include "ruvia/worker_ref.h"
 #include "worker_task_fixture.h"
 
 namespace origin_routing_tests {
@@ -327,8 +327,8 @@ private:
 #endif
 
 template <typename exercise_type>
-ruvia::task<void> run_clients_coro(ruvia::event_loop_ref loop, std::vector<routing_peer*> peers, std::span<const ruvia::http_client_config> configs, ruvia::http_client_worker_config worker_cfg, exercise_type& exercise) {
-    const auto worker = loop.worker();
+ruvia::task<void> run_clients_coro(ruvia::worker_ref loop, std::vector<routing_peer*> peers, std::span<const ruvia::http_client_config> configs, ruvia::http_client_worker_config worker_cfg, exercise_type& exercise) {
+    const auto worker = loop;
     std::exception_ptr failure;
     {
         ruvia::http_client client(loop, configs, worker_cfg);
@@ -353,12 +353,12 @@ ruvia::task<void> run_clients_coro(ruvia::event_loop_ref loop, std::vector<routi
 }
 
 template <typename exercise_type>
-void run_clients(ruvia::event_loop_attachment& att, std::initializer_list<routing_peer*> peers, std::span<const ruvia::http_client_config> configs, const ruvia::http_client_worker_config& worker_cfg, exercise_type&& exercise) {
-    ruvia::test::run_worker_tasks(att, run_clients_coro(att.loop(), std::vector<routing_peer*>(peers), configs, worker_cfg, exercise));
+void run_clients(ruvia::worker_attachment& att, std::initializer_list<routing_peer*> peers, std::span<const ruvia::http_client_config> configs, const ruvia::http_client_worker_config& worker_cfg, exercise_type&& exercise) {
+    ruvia::test::run_worker_tasks(att, run_clients_coro(att.worker(), std::vector<routing_peer*>(peers), configs, worker_cfg, exercise));
 }
 
 template <typename exercise_type>
-void run_client(ruvia::event_loop_attachment& att, std::initializer_list<routing_peer*> peers, const ruvia::http_client_config& config, exercise_type&& exercise) {
+void run_client(ruvia::worker_attachment& att, std::initializer_list<routing_peer*> peers, const ruvia::http_client_config& config, exercise_type&& exercise) {
     run_clients(att, peers, std::span<const ruvia::http_client_config>(&config, 1), {}, std::forward<exercise_type>(exercise));
 }
 
@@ -384,7 +384,7 @@ ruvia::task<std::uint64_t> get(ruvia::http_client& client, std::string_view targ
 void check_alt_svc(std::string field, std::optional<std::string_view> expected_host, std::optional<std::uint64_t> age = std::nullopt, std::string_view replacement = {}, std::optional<std::size_t> max_entries = std::nullopt) {
     ruvia::test::tls_identity id("origin.example");
     decltype(auto) io = ruvia::test::new_test_io_context();
-    auto att = ruvia::event_loop_attachment(io);
+    auto att = ruvia::worker_attachment(io);
     routing_peer peer(io, &id.context_);
     const std::uint16_t alt_port = peer.port() == 9443 ? 9444 : 9443;
     const auto port_str = std::to_string(alt_port);
@@ -429,7 +429,7 @@ TEST(Ruvia, http_client_request_routes_sni_and_dial_overrides) {
     {
         ruvia::test::tls_identity id("a.example", "DNS:a.example,DNS:b.example,DNS:c.example");
         decltype(auto) io = ruvia::test::new_test_io_context();
-        auto att = ruvia::event_loop_attachment(io);
+        auto att = ruvia::worker_attachment(io);
         routing_peer peer(io, &id.context_);
         ruvia::http_client_config cfg{.base_url_ = "https://alias.example", .dial_host_ = "127.0.0.1", .dial_port_ = peer.port(), .request_timeout_ = 5s, .versions_ = {.http2_ = false}};
         cfg.tls_.ca_file_ = id.ca_file_;
@@ -450,7 +450,7 @@ TEST(Ruvia, http_client_request_routes_sni_and_dial_overrides) {
     }
     {
         decltype(auto) io = ruvia::test::new_test_io_context();
-        auto att = ruvia::event_loop_attachment(io);
+        auto att = ruvia::worker_attachment(io);
         routing_peer p1(io, nullptr), p2(io, nullptr);
         const auto base_url = make_url(p1.port());
         run_client(att, {&p1, &p2}, {.base_url_ = base_url, .request_timeout_ = 5s}, [&](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
@@ -477,7 +477,7 @@ TEST(Ruvia, http2_stream_admission_excludes_own_tls_handshake) {
     ruvia::test::tls_identity identity("origin.example");
     ruvia::blocking_pool prep({.thread_count_ = 1});
     decltype(auto) io = ruvia::test::new_test_io_context();
-    auto att = ruvia::event_loop_attachment(io, {.blocking_pool_ = &prep});
+    auto att = ruvia::worker_attachment(io, {.blocking_pool_ = &prep});
     routing_peer peer(io, &identity.context_);
     peer.handshake_delay_ = 150ms;
     const ruvia::http_client_config cfg{.base_url_ = "https://origin.example", .dial_host_ = "127.0.0.1", .dial_port_ = peer.port(), .connect_timeout_ = std::nullopt, .request_timeout_ = 3s, .acquire_timeout_ = 50ms, .versions_ = {.http1_ = false, .http2_ = true}, .tls_ = {.ca_file_ = identity.ca_file_}};
@@ -494,7 +494,7 @@ TEST(Ruvia, http_client_h2_upgrade_version_override_abandoned_upload_and_cross_o
     using namespace origin_routing_tests;
     ruvia::test::tls_identity id("origin.example");
     decltype(auto) io = ruvia::test::new_test_io_context();
-    auto att = ruvia::event_loop_attachment(io);
+    auto att = ruvia::worker_attachment(io);
     routing_peer peer(io, &id.context_);
     routing_peer src(io, nullptr);
     const auto src_url = make_url(src.port());
@@ -547,7 +547,7 @@ TEST(Ruvia, http_client_unauthenticated_https_never_dials_alt_svc) {
     using namespace origin_routing_tests;
     ruvia::test::tls_identity identity("untrusted.example");
     decltype(auto) io = ruvia::test::new_test_io_context();
-    auto att = ruvia::event_loop_attachment(io);
+    auto att = ruvia::worker_attachment(io);
     routing_peer peer(io, &identity.context_);
     peer.alt_svc_ = R"(h3="127.0.0.2:9443")";
     std::vector<std::string> candidates;
@@ -583,9 +583,9 @@ TEST(Ruvia, http3_direct_dial_excludes_admission_timeout_from_quic_handshake) {
         router.get("/direct", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
             co_return ruvia::response::text("direct");
         });
-    }, {.workers_ = {.loop_count_ = 1, .blocking_pool_ = &prep}, .listener_ = ruvia::listen_config{.address_ = "127.0.0.1", .service_ = service}});
+    }, {.workers_ = {.worker_count_ = 1, .blocking_pool_ = &prep}, .listener_ = ruvia::listen_config{.address_ = "127.0.0.1", .service_ = service}});
     const auto url = make_url(udp.endpoint().port(), true);
-    ruvia::test::run_on_loop([&udp, &url](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([&udp, &url](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
         for (const bool limit_connect : {false, true}) {
             asio::ip::udp::socket relay(io, {asio::ip::address_v4::loopback(), 0});
             const ruvia::http_client_config config{.base_url_ = url, .dial_port_ = relay.local_endpoint().port(), .connect_timeout_ = std::nullopt, .request_timeout_ = 3s, .acquire_timeout_ = 50ms, .versions_ = {.http1_ = false, .http2_ = false, .http3_ = true}, .tls_ = {.mode_ = ruvia::http_client_tls_mode::insecure_skip_verify}};
@@ -624,7 +624,7 @@ TEST(Ruvia, http_client_alt_svc_fallback_rest_origin_less_and_clear) {
     for (const int mode : {0, 1, 2}) {
         ruvia::test::tls_identity id("origin.example");
         decltype(auto) io = ruvia::test::new_test_io_context();
-        auto att = ruvia::event_loop_attachment(io);
+        auto att = ruvia::worker_attachment(io);
         routing_peer peer(io, &id.context_);
         udp_sink sink(io);
         const auto alt_port = sink.port();
@@ -696,7 +696,7 @@ TEST(Ruvia, http_client_alt_svc_fallback_rest_origin_less_and_clear) {
 TEST(Ruvia, http_client_connection_limits_lifo_reuse_and_worker_idle_bound) {
     using namespace origin_routing_tests;
     decltype(auto) io = ruvia::test::new_test_io_context();
-    auto att = ruvia::event_loop_attachment(io);
+    auto att = ruvia::worker_attachment(io);
     routing_peer p1(io, nullptr);
     const auto u1 = make_url(p1.port());
     // 1. max_open, acquire timeout, max_idle_http1 eviction, close_connection.
@@ -734,7 +734,7 @@ TEST(Ruvia, http_client_connection_limits_lifo_reuse_and_worker_idle_bound) {
 
     // 2. Worker-level max_idle_http1 spans aliases.
     decltype(auto) io2 = ruvia::test::new_test_io_context();
-    auto att2 = ruvia::event_loop_attachment(io2);
+    auto att2 = ruvia::worker_attachment(io2);
     routing_peer a1(io2, nullptr), a2(io2, nullptr);
     const auto ua1 = make_url(a1.port()), ua2 = make_url(a2.port());
     const std::array configs{ruvia::http_client_config{.alias_ = "first", .base_url_ = ua1}, ruvia::http_client_config{.alias_ = "second", .base_url_ = ua2}};
@@ -754,7 +754,7 @@ TEST(Ruvia, http_client_connection_limits_lifo_reuse_and_worker_idle_bound) {
 TEST(Ruvia, http_client_upgrade_tunnels_follow_their_own_idle_timeout) {
     using namespace origin_routing_tests;
     decltype(auto) io = ruvia::test::new_test_io_context();
-    auto att = ruvia::event_loop_attachment(io);
+    auto att = ruvia::worker_attachment(io);
     routing_peer peer(io, nullptr);
     const auto base_url = make_url(peer.port());
     run_client(att, {&peer}, {.base_url_ = base_url, .read_timeout_ = 50ms, .request_timeout_ = 5s}, [&](ruvia::http_client& client, const ruvia::worker_ref& worker) -> ruvia::task<void> {
@@ -787,7 +787,7 @@ TEST(Ruvia, http_client_redirect_ranking_dynamic_host_tracking_and_origin_less_a
     {
         ruvia::test::tls_identity id("source.example", "DNS:source.example,DNS:fallback.example");
         decltype(auto) io = ruvia::test::new_test_io_context();
-        auto att = ruvia::event_loop_attachment(io);
+        auto att = ruvia::worker_attachment(io);
         routing_peer src(io, &id.context_), dst(io, &id.context_);
         src.redirect_location_ = "https://[2001:0db8:0:0:0:0:0:1]:443/landing";
         const auto mk = [&](std::string_view a, std::string_view u, const routing_peer& p, std::string_view sni) {
@@ -809,7 +809,7 @@ TEST(Ruvia, http_client_redirect_ranking_dynamic_host_tracking_and_origin_less_a
     // 2. Registered URI host tracking across dynamic upsert/remove.
     {
         decltype(auto) io = ruvia::test::new_test_io_context();
-        auto att = ruvia::event_loop_attachment(io);
+        auto att = ruvia::worker_attachment(io);
         routing_peer src(io, nullptr), dst(io, nullptr);
         const auto src_url = make_url(src.port());
         run_client(att, {&src, &dst}, {.base_url_ = src_url}, [&](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
@@ -839,13 +839,13 @@ TEST(Ruvia, http_client_redirect_ranking_dynamic_host_tracking_and_origin_less_a
     // 3. Origin-less alias validation & per-request authority routing.
     {
         decltype(auto) io = ruvia::test::new_test_io_context();
-        auto att = ruvia::event_loop_attachment(io);
+        auto att = ruvia::worker_attachment(io);
         const auto loopback = std::make_shared<const ruvia::http_client_address_validator>([](const ruvia::ip_address& ip, ruvia::port_number) {
             return ip == *ruvia::ip_address::try_parse("127.0.0.1");
         });
-        EXPECT_THROW(ruvia::http_client(att.loop(), {.base_url_ = "http://"}), std::invalid_argument);
-        EXPECT_THROW(ruvia::http_client(att.loop(), {.base_url_ = "https://", .address_validator_ = loopback, .received_cookies_ = ruvia::http_client_received_cookie_policy::retain_and_send}), std::invalid_argument);
-        EXPECT_THROW(ruvia::http_client(att.loop(), {.base_url_ = "http:///", .address_validator_ = loopback}), std::invalid_argument);
+        EXPECT_THROW(ruvia::http_client(att.worker(), {.base_url_ = "http://"}), std::invalid_argument);
+        EXPECT_THROW(ruvia::http_client(att.worker(), {.base_url_ = "https://", .address_validator_ = loopback, .received_cookies_ = ruvia::http_client_received_cookie_policy::retain_and_send}), std::invalid_argument);
+        EXPECT_THROW(ruvia::http_client(att.worker(), {.base_url_ = "http:///", .address_validator_ = loopback}), std::invalid_argument);
 
         routing_peer p1(io, nullptr), p2(io, nullptr);
         const auto a1 = "127.0.0.1:" + std::to_string(p1.port()), a2 = "127.0.0.1:" + std::to_string(p2.port());
@@ -868,7 +868,7 @@ TEST(Ruvia, http_client_redirect_ranking_dynamic_host_tracking_and_origin_less_a
 TEST(Ruvia, http_client_redirect_hop_observation_and_streaming_upload_redirect_deadline) {
     using namespace origin_routing_tests;
     decltype(auto) io = ruvia::test::new_test_io_context();
-    auto att = ruvia::event_loop_attachment(io);
+    auto att = ruvia::worker_attachment(io);
     routing_peer p1(io, nullptr), p2(io, nullptr);
     const auto u1 = make_url(p1.port()), u2 = make_url(p2.port());
     const std::string final_target = "/final/" + std::string(512, 'x') + "?q=1";
@@ -913,7 +913,7 @@ TEST(Ruvia, http_client_dns_snapshot_refresh_concurrency_resolve_and_off_worker_
     // 1. Dial-host capitalization preserves DNS snapshot.
     {
         decltype(auto) io = ruvia::test::new_test_io_context();
-        auto att = ruvia::event_loop_attachment(io);
+        auto att = ruvia::worker_attachment(io);
         routing_peer orig(io, nullptr), snap(io, nullptr);
         run_client(att, {&orig, &snap}, {.base_url_ = "http://alias.example", .dial_host_ = "::ffff:127.0.0.1", .dial_port_ = orig.port(), .request_timeout_ = 3s, .versions_ = {.http2_ = false}}, [&](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
             const std::array eps{ruvia::http_client_endpoint_address("127.0.0.1", snap.port())};
@@ -932,7 +932,7 @@ TEST(Ruvia, http_client_dns_snapshot_refresh_concurrency_resolve_and_off_worker_
     ruvia::blocking_pool lookups({.thread_count_ = 1});
     {
         decltype(auto) io = ruvia::test::new_test_io_context();
-        auto att = ruvia::event_loop_attachment(io, {.blocking_pool_ = &lookups});
+        auto att = ruvia::worker_attachment(io, {.blocking_pool_ = &lookups});
         routing_peer peer(io, nullptr), moved_peer(io, nullptr);
         const auto base_url = make_url(peer.port(), false, "localhost");
         const std::array cfgs{
@@ -955,7 +955,7 @@ TEST(Ruvia, http_client_dns_snapshot_refresh_concurrency_resolve_and_off_worker_
             const auto resolved = unwrap_client(co_await f.resolve_dns());
             EXPECT_TRUE(!resolved.empty() && std::ranges::is_sorted(resolved));
             EXPECT_EQ(unwrap_client(co_await ruvia::resolve_dns(worker, "localhost")), resolved);
-            EXPECT_EQ(unwrap_client(co_await ruvia::resolve_dns(att.loop(), "127.0.0.1")).size(), 1U);
+            EXPECT_EQ(unwrap_client(co_await ruvia::resolve_dns(att.worker(), "127.0.0.1")).size(), 1U);
 
             // Periodic refresh retires moved connection.
             for (int i = 0; i != 400 && !moved_peer.connections_[0].closed_; ++i) {
@@ -990,7 +990,7 @@ TEST(Ruvia, http_client_dns_snapshot_refresh_concurrency_resolve_and_off_worker_
     // 3. Fresh loop (uncached localhost): tight relative timeout is not relaxed by far absolute deadline.
     {
         decltype(auto) io = ruvia::test::new_test_io_context();
-        auto att = ruvia::event_loop_attachment(io, {.blocking_pool_ = &lookups});
+        auto att = ruvia::worker_attachment(io, {.blocking_pool_ = &lookups});
         routing_peer peer(io, nullptr, "0.0.0.0");
         const auto base_url = make_url(peer.port(), false, "localhost");
         run_client(att, {&peer}, {.base_url_ = base_url}, [&](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
@@ -1005,15 +1005,15 @@ TEST(Ruvia, http_client_dns_snapshot_refresh_concurrency_resolve_and_off_worker_
     }
 
     // 4. Off-worker resolve_dns throws logic_error.
-    ruvia::test::run_on_loop([&lookups](const ruvia::event_loop_ref& loop) -> ruvia::task<void> {
-        return [](ruvia::event_loop_ref loop_ref, ruvia::blocking_pool& pool) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([&lookups](const ruvia::worker_ref& loop) -> ruvia::task<void> {
+        return [](ruvia::worker_ref loop_ref, ruvia::blocking_pool& pool) -> ruvia::task<void> {
             co_await with_http_client(loop_ref, {.base_url_ = "http://127.0.0.1:8089"}, [&](ruvia::http_client& client) -> ruvia::task<void> {
                 auto ref = client.executor();
                 std::exception_ptr fail;
                 {
                     std::jthread t2([&] {
                         try {
-                            ruvia::test::run_on_loop([&ref](const ruvia::event_loop_ref&) -> ruvia::task<void> {
+                            ruvia::test::run_on_loop([&ref](const ruvia::worker_ref&) -> ruvia::task<void> {
                                 return [](ruvia::http_executor& r) -> ruvia::task<void> {
                                     EXPECT_THROW((void)co_await r.resolve_dns("localhost"), std::logic_error);
                                     co_return;
@@ -1039,8 +1039,8 @@ TEST(Ruvia, http3_client_tunnels_preserve_request_timeout_while_websockets_are_e
     using namespace origin_routing_tests;
     ruvia::blocking_pool prep({.thread_count_ = 1});
     const ruvia::test::tls_identity id("localhost", "DNS:localhost,IP:127.0.0.1");
-    ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
-        return [](asio::io_context& io_ref, ruvia::event_loop_ref loop_ref, ruvia::worker_ref w, const ruvia::test::tls_identity& identity) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        return [](asio::io_context& io_ref, ruvia::worker_ref loop_ref, ruvia::worker_ref w, const ruvia::test::tls_identity& identity) -> ruvia::task<void> {
             ruvia::test::tcp_port_reservation https_port(io_ref);
             ruvia::test::udp_port_reservation http3_port(io_ref);
             ruvia::http_server server(loop_ref, {.request_stream_ = [](ruvia::request_stream& s) -> ruvia::task<void> {

@@ -27,7 +27,6 @@
 #include "ruvia/db_query.h"
 #include "ruvia/db_repository.h"
 #include "ruvia/db_schema.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/middleware.h"
 #include "ruvia/model_containers.h"
 #ifdef RUVIA_ENABLE_REDIS
@@ -35,6 +34,7 @@
 #include "ruvia/redis_executor.h"
 #endif
 #include "ruvia/stop_token.h"
+#include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
 
 namespace ruvia::examples::sql_orm_example {
@@ -210,26 +210,26 @@ task<void> demonstrate_relations(db_client& db) {
     std::cout << "Verified CRUD/CTE, computed columns, transactions, and 1:N/1:1/M:N relations.\n";
 }
 
-task<void> run(const db_config& settings, event_loop_attachment& attachment, const example::environment& env) {
+task<void> run(const db_config& settings, worker_attachment& attachment, const example::environment& env) {
     std::exception_ptr failure;
     std::unique_ptr<db_client> db;
-    db_client concurrent(attachment.loop(), settings);
+    db_client concurrent(attachment.worker(), settings);
 #ifdef RUVIA_ENABLE_REDIS
     std::unique_ptr<redis_client> redis;
 #endif
     try {
         if (const auto port = env.get<std::uint16_t>("RUVIA_ORM_CACHE_REDIS_PORT")) {
 #ifdef RUVIA_ENABLE_REDIS
-            redis = std::make_unique<redis_client>(attachment.loop(), example::redis_config(env, "RUVIA_ORM_CACHE_REDIS"));
+            redis = std::make_unique<redis_client>(attachment.worker(), example::redis_config(env, "RUVIA_ORM_CACHE_REDIS"));
             co_await redis->connect();
             auto store = redis->executor();
-            db = std::make_unique<db_client>(attachment.loop(), settings, store, db_cache_config{.key_prefix_ = "orm-demo"});
+            db = std::make_unique<db_client>(attachment.worker(), settings, store, db_cache_config{.key_prefix_ = "orm-demo"});
 #else
             (void)port;
             throw std::invalid_argument("ORM query caching requires Redis support");
 #endif
         } else {
-            db = std::make_unique<db_client>(attachment.loop(), settings);
+            db = std::make_unique<db_client>(attachment.worker(), settings);
         }
         co_await db->connect({.timeout_ = std::chrono::seconds(5)});
         co_await concurrent.connect({.timeout_ = std::chrono::seconds(5)});
@@ -294,8 +294,8 @@ int main(int argc, char** argv) {
         }
         if (execute) {
             asio::io_context io(asio::config_from_concurrency_hint(ASIO_CONCURRENCY_HINT_UNSAFE_IO));
-            event_loop_attachment attachment(io);
-            auto root = attachment.loop().submit(run(settings, attachment, env)).take_value();
+            worker_attachment attachment(io);
+            auto root = attachment.worker().submit(run(settings, attachment, env)).take_value();
             attachment.run();
             std::move(root).take_value();
         }

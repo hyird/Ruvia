@@ -7,11 +7,11 @@
 
 #include "request_stream_fixture.h"
 #include "ruvia/connection_info.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/server_connection.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
+#include "ruvia/worker_ref.h"
 #if defined(RUVIA_ENABLE_HTTP3)
 #include "http3_test_client.h"
 #endif

@@ -80,7 +80,7 @@ TEST(Ruvia, http_capability_alias_replacement_and_clear_leave_compiled_plans_int
     const auto replacement = catalog.compile();
     catalog.install(ruvia::clear_http_clients());
     const std::array plans{std::pair{original, "127.0.0.1"}, std::pair{replacement, "127.0.0.2"}};
-    ruvia::test::run_on_loop([&plans, &catalog](const ruvia::event_loop_ref& loop) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([&plans, &catalog](const ruvia::worker_ref& loop) -> ruvia::task<void> {
         for (const auto& [plan, expected] : plans) {
             ruvia::worker_capability_runtime runtime(loop, plan);
             co_await runtime.start();
@@ -174,8 +174,8 @@ TEST(Ruvia, http_client_ref_builders_moved_response_and_error_contracts) {
     });
 
     // Expired executor, tunnel zero idle timeout, and outlived unconsumed builders.
-    ruvia::test::run_on_loop([](const ruvia::event_loop_ref& loop) -> ruvia::task<void> {
-        return [](ruvia::event_loop_ref loop_ref) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([](const ruvia::worker_ref& loop) -> ruvia::task<void> {
+        return [](ruvia::worker_ref loop_ref) -> ruvia::task<void> {
             std::optional<ruvia::http_executor> outlived_ref;
             std::optional<ruvia::http_client_request> req;
             std::optional<ruvia::http_client_tunnel_request> conn;
@@ -628,8 +628,8 @@ ruvia::task<void> verify_redirect_observer(const ruvia::http_executor& origin, c
 }
 
 void verify_standalone_origins_and_host_cancel(server& srv) {
-    ruvia::test::run_on_loop([&srv](const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
-        return [](ruvia::event_loop_ref loop_ref, ruvia::worker_ref worker_val, server& s) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([&srv](const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        return [](ruvia::worker_ref loop_ref, ruvia::worker_ref worker_val, server& s) -> ruvia::task<void> {
             auto secure = s.secure_config();
             auto untrusted = secure;
             untrusted.alias_ = "untrusted";
@@ -709,8 +709,8 @@ TEST(Ruvia, http_client_moved_upload_response_retains_buffered_body_and_trailers
     using namespace ruvia::http_client_test;
     using namespace ruvia::http_client_test::http_client_pool_test;
     using namespace std::chrono_literals;
-    ruvia::test::run_on_loop([](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
-        return [](asio::io_context& io_ref, ruvia::event_loop_ref loop_ref, ruvia::worker_ref worker_val) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        return [](asio::io_context& io_ref, ruvia::worker_ref loop_ref, ruvia::worker_ref worker_val) -> ruvia::task<void> {
             scripted_origin origin(io_ref, worker_val);
             origin.start([](scripted_origin& o) -> asio::awaitable<void> {
                 auto sock = co_await o.acceptor().async_accept(asio::use_awaitable);
@@ -752,8 +752,8 @@ TEST(Ruvia, http_client_fluent_ownership_json_pipe_redirects_and_websocket) {
     server srv;
     std::exception_ptr failure;
     try {
-        ruvia::test::run_on_loop([&srv](const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
-            return [](ruvia::event_loop_ref loop_ref, ruvia::worker_ref worker_val, server& s) -> ruvia::task<void> {
+        ruvia::test::run_on_loop([&srv](const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+            return [](ruvia::worker_ref loop_ref, ruvia::worker_ref worker_val, server& s) -> ruvia::task<void> {
                 co_await with_http_client(loop_ref, {.base_url_ = s.targets().source_, .request_timeout_ = 5s, .versions_ = {.http2_ = false}}, [&](ruvia::http_client& client) -> ruvia::task<void> {
                     const auto origin = client.executor();
                     // 1. Owned request inputs, query escaping, JSON decode/validation & replay.

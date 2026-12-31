@@ -6,7 +6,6 @@
 
 #include "ruvia/db_config.h"
 #include "ruvia/db_executor.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
@@ -28,14 +27,14 @@ struct db_executor_access;
 // the same worker-local backend without an HTTP application or a special context.
 class db_client final {
 public:
-    db_client(event_loop_ref loop, const db_config& config);
+    db_client(worker_ref worker, const db_config& config);
     // Cache operations delegate to a caller-supplied db_query_cache_store on
     // the same worker. Shut this client down before retiring the store's dependencies.
-    db_client(event_loop_ref loop, const db_config& config, std::shared_ptr<db_query_cache_store> cache_store, const db_cache_config& cache_policy);
+    db_client(worker_ref worker, const db_config& config, std::shared_ptr<db_query_cache_store> cache_store, const db_cache_config& cache_policy);
 #ifdef RUVIA_ENABLE_REDIS
     // Cache operations borrow an existing Redis capability on the same worker.
     // Connect Redis first and shut this client down before its Redis owner.
-    db_client(event_loop_ref loop, const db_config& config, const redis_executor& cache_store, const db_cache_config& cache_policy);
+    db_client(worker_ref worker, const db_config& config, const redis_executor& cache_store, const db_cache_config& cache_policy);
 #endif
     ~db_client();
 

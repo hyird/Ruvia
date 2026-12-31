@@ -17,7 +17,6 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/capability_scope.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/function_ref.h"
 #ifdef RUVIA_ENABLE_HTTP2
 #include "ruvia/http2_push.h"
@@ -266,7 +265,7 @@ private:
 
 // Owns worker-affine response storage independently of its client transport.
 // May survive client shutdown/destruction on that worker, but must be destroyed
-// before the bound event_loop_ref retires. Metadata views borrow this response;
+// before the bound worker_ref retires. Metadata views borrow this response;
 // body chunks remain valid until the next body operation starts.
 class http_client_response final {
 public:
@@ -528,7 +527,7 @@ private:
 
 // A worker-affine, independently owned observation. Its metadata survives
 // client shutdown and later observations, and expires when this owner dies.
-// Destroy before the event_loop_ref retires. A slot identifies the pool position
+// Destroy before the worker_ref retires. A slot identifies the pool position
 // of the observing connection owner, not a persistent connection: positions
 // are reused once their owner is reclaimed.
 class http_client_advertisement final {
@@ -556,7 +555,7 @@ private:
 #ifdef RUVIA_ENABLE_HTTP2
 // An accepted promise owns its copied request and response storage on the
 // client worker. Destruction cancels unfinished push. Like an ordinary response,
-// it can survive client shutdown but must retire before the event_loop_ref.
+// it can survive client shutdown but must retire before the worker_ref.
 class http_client_push final {
 public:
     http_client_push(const http_client_push&) = delete;
@@ -919,8 +918,8 @@ private:
 // 构造不创建线程；send() 按需建连。
 class http_client final {
 public:
-    http_client(event_loop_ref loop, const http_client_config& config, const http_client_worker_config& worker = {});
-    http_client(event_loop_ref loop, argument_list<http_client_config> configs, const http_client_worker_config& worker = {});
+    http_client(worker_ref worker_value, const http_client_config& config, const http_client_worker_config& worker = {});
+    http_client(worker_ref worker_value, argument_list<http_client_config> configs, const http_client_worker_config& worker = {});
     ~http_client();
 
     http_client(const http_client&) = delete;
@@ -950,7 +949,7 @@ public:
     // Cancels and joins client producers/send operations, then retires their
     // transport borrows on the bound loop. Response body consumers are owned by
     // the response, not this shutdown: finish/join them and destroy responses
-    // on the owning worker before the event_loop_ref retires.
+    // on the owning worker before the worker_ref retires.
     [[nodiscard]] task<void> shutdown() &;
 
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;
@@ -960,10 +959,9 @@ private:
     std::shared_ptr<detail::http_client_state> state_;
 };
 
-// Standalone non-destructive asynchronous DNS resolution bound to a worker or
-// event loop. Returns a sorted, deduplicated list of numeric IP addresses.
+// Standalone non-destructive asynchronous DNS resolution bound to a worker.
+// Returns a sorted, deduplicated list of numeric IP addresses.
 [[nodiscard]] task<tl::expected<std::vector<ip_address>, http_client_failure>> resolve_dns(const worker_ref& worker, std::string_view host, operation_options options = {});
-[[nodiscard]] task<tl::expected<std::vector<ip_address>, http_client_failure>> resolve_dns(event_loop_ref loop, std::string_view host, operation_options options = {});
 
 // Every input is owned before connect() returns its cold operation, which
 // consumes the builder; headers remain application fields, never handshake

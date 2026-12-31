@@ -215,7 +215,7 @@ TEST(Ruvia, http2_client_keeps_encoded_304_head_and_empty_stream_writes_on_reuse
     using namespace encoded_revalidation_test;
     ruvia::test::http_server_fixture server;
     const auto url = make_url(server.endpoint().port());
-    ruvia::test::run_on_loop([&](const ruvia::event_loop_ref& loop) {
+    ruvia::test::run_on_loop([&](const ruvia::worker_ref& loop) {
         return with_http_client(
             loop, {.base_url_ = url, .decode_content_ = true, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = 3s, .versions_ = {.http1_ = false}},
             [](ruvia::http_client& client) -> ruvia::task<void> {
@@ -463,7 +463,7 @@ TEST(Ruvia, http_client_retains_final_head_cookies_and_ignores_slow_body_rollbac
 }
 
 TEST(Ruvia, http_client_merges_cookies_preserves_headers_and_omits_stored_cookies_from_trace) {
-    ruvia::test::run_on_loop([](const ruvia::event_loop_ref& loop) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([](const ruvia::worker_ref& loop) -> ruvia::task<void> {
         ruvia::http_client_config bad{.base_url_ = "http://127.0.0.1:1"};
         bad.cookies_ = {{"sid", "bad value"}};
         EXPECT_THROW((void)ruvia::http_client(loop, bad), std::invalid_argument);

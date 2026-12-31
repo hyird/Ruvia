@@ -18,8 +18,8 @@
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
 
-// Interruptible I/O operation primitives: parent-linked operation options, and deadline/stop delivery to running
-// worker-affine operations.
+// Interruptible I/O operation primitives: parent-linked operation options, and
+// deadline/stop delivery to running worker-affine operations.
 namespace ruvia {
 
 namespace detail {
@@ -42,10 +42,7 @@ template <typename start_type>
 concept linked_operation_starter = (!std::is_reference_v<start_type>) && std::move_constructible<start_type> && std::invocable<start_type&, const operation_options&> && detail::is_linked_operation_task_v<std::invoke_result_t<start_type&, const operation_options&>>;
 
 // Starts one operation of a host-bound handle: the handle's own options with
-// the host's cancellation linked, never replaced by a user token. When the
-// tokens are the same or either side cannot stop, `start` receives one
-// directly, without a wrapper coroutine frame or allocation; otherwise a
-// wrapper frame owns the link until the operation completes.
+// the host's cancellation linked, never replaced by a user token.
 template <linked_operation_starter start_type>
 [[nodiscard]] std::invoke_result_t<start_type&, const operation_options&> start_linked_operation(const operation_options& options, const stop_token& host_stop, start_type start) {
     if (!host_stop.stoppable() || options.stop_token_ == host_stop) {
@@ -58,22 +55,34 @@ template <linked_operation_starter start_type>
     return detail::run_linked_operation<result_type>(options, host_stop, std::move(start));
 }
 
-// The user token when it can stop, otherwise the host's. Alone it decides
-// whether a host-bound wait is bounded; as operation input it is complete only
-// when make_operation_link() returned null.
-[[nodiscard]] operation_options bound_operation_options(const operation_options& options, const stop_token& host_stop) noexcept;
+// Movable owner of a long-lived host-bound operation's effective options.
+// Allocates a linked_operation_options only when both the user and host tokens
+// are distinct and stoppable; otherwise stores the single effective token inline.
+class optional_operation_link final {
+public:
+    optional_operation_link() noexcept = default;
+    optional_operation_link(const operation_options& options, const stop_token& host_stop);
 
-// The heap-owned link of a long-lived host-bound resource (stream, transaction)
-// that outlives the call creating it; null when one token alone cancels it.
-[[nodiscard]] std::unique_ptr<const linked_operation_options> make_operation_link(const operation_options& options, const stop_token& host_stop);
+    optional_operation_link(const optional_operation_link&) = delete;
+    optional_operation_link& operator=(const optional_operation_link&) = delete;
+    optional_operation_link(optional_operation_link&&) noexcept = default;
+    optional_operation_link& operator=(optional_operation_link&&) noexcept = default;
+
+    [[nodiscard]] const operation_options& options() const& noexcept RUVIA_LIFETIMEBOUND {
+        return link_ ? link_->options() : inline_options_;
+    }
+    const operation_options& options() const&& = delete;
+
+private:
+    std::unique_ptr<const linked_operation_options> link_;
+    operation_options inline_options_;
+};
 
 class operation_abort_guard;
 
 // Routes stop requests to the running operations of one I/O owner on its
-// worker. The first operation binds the source to that worker. The owner
-// keeps the source at a stable address until all operations have completed.
-// Only stoppable operations use the shared target and running list. The
-// target is detached on destruction, so a later stop reaches no owner.
+// worker. The owner must keep the source alive until all guards have been
+// destroyed (destroying with active guards terminates).
 class operation_abort_source final {
 public:
     operation_abort_source() noexcept = default;
@@ -90,8 +99,6 @@ private:
 
     static void require_worker(worker_id bound, worker_id current);
 
-    // The first caller publishes the identity before accessing worker state,
-    // so competing attempts from another worker never touch the target/list.
     std::atomic<worker_id> worker_id_{0};
     std::shared_ptr<worker_cancellation_target<operation_abort_source>> target_;
     operation_abort_guard* running_{};
@@ -105,38 +112,13 @@ enum class operation_abort_cause : std::uint8_t {
 
 // The deadline and stop token of one running operation. Both are delivered on
 // the operation's worker, where the first records its cause and calls
-// `interrupt(target)` once. A stop requested before construction throws
-// operation_canceled before anything is armed.
+// `interrupt(target)` once. Any stop requested before or during construction
+// throws operation_canceled without invoking `interrupt(target)`.
 class operation_abort_guard final {
 public:
     using interrupt_type = void (*)(void*) noexcept;
 
     operation_abort_guard(operation_abort_source& source RUVIA_LIFETIMEBOUND, const worker_ref& worker_value, const operation_options& options, void* target RUVIA_LIFETIMEBOUND, interrupt_type interrupt, const char* operation_name RUVIA_LIFETIMEBOUND);
-
-    template <typename fn_type, fn_type interrupt_fn, typename target_type>
-        requires std::is_nothrow_invocable_v<fn_type, target_type&>
-    operation_abort_guard(
-        operation_abort_source& source RUVIA_LIFETIMEBOUND,
-        const worker_ref& worker_value,
-        const operation_options& options,
-        target_type& target RUVIA_LIFETIMEBOUND,
-        std::integral_constant<fn_type, interrupt_fn>,
-        const char* operation_name RUVIA_LIFETIMEBOUND) :
-        operation_abort_guard(
-            source,
-            worker_value,
-            options,
-            std::addressof(target),
-            [](void* raw) noexcept {
-                std::invoke(interrupt_fn, *static_cast<target_type*>(raw));
-            },
-            operation_name) {}
-
-    template <typename fn_type, fn_type interrupt_fn, typename target_type>
-    operation_abort_guard(operation_abort_source&&, const worker_ref&, const operation_options&, target_type&, std::integral_constant<fn_type, interrupt_fn>, const char*) = delete;
-    template <typename fn_type, fn_type interrupt_fn, typename target_type>
-        requires(!std::is_lvalue_reference_v<target_type>)
-    operation_abort_guard(operation_abort_source&, const worker_ref&, const operation_options&, target_type&&, std::integral_constant<fn_type, interrupt_fn>, const char*) = delete;
 
     template <auto interrupt_fn, typename target_type>
         requires std::is_nothrow_invocable_v<decltype(interrupt_fn), target_type&>
@@ -179,7 +161,6 @@ public:
         return cause_;
     }
 
-    // Throws std::system_error (timed_out or operation_canceled) once interrupted.
     void throw_if_interrupted() const;
 
     [[noreturn]] static void throw_cause(operation_abort_cause cause, const char* operation_name);
@@ -197,8 +178,8 @@ private:
     std::optional<operation_abort_cause> cause_;
     operation_abort_guard* next_{};
     std::uint64_t id_{};
+    bool arming_{false};
     worker_timer_registration timer_;
-    // Declared last: its reset joins a pending stop callback first.
     worker_cancellation_registration<worker_cancellation_target<operation_abort_source>> cancellation_;
 };
 
@@ -211,14 +192,8 @@ public:
         deadline_(operation.timeout_),
         stop_(std::move(operation.stop_token_)) {}
 
-    // The time left and the same stop token for the next step; std::nullopt
-    // once the deadline has passed.
     [[nodiscard]] std::optional<operation_options> try_next() const noexcept;
-
-    // Whether this operation's own deadline or stop token accounts for `cause`.
     [[nodiscard]] bool interrupted_by(operation_abort_cause cause) const noexcept;
-
-    // Whether `error` is a step interrupted by this operation's deadline or stop token.
     [[nodiscard]] bool interrupted(const std::system_error& error) const noexcept;
 
 private:

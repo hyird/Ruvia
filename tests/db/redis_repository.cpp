@@ -132,10 +132,10 @@ TEST(Ruvia, redis_connect_and_script_caching_contracts) {
         scripted_redis_peer peer({":1\r\n"});
         auto cfg = ruvia::test::redis_peer_config(peer.port());
         auth ? (void)(cfg.password_ = "test") : (void)(cfg.database_ = 1);
-        ruvia::worker_pool pool({.loop_count_ = 1});
-        ruvia::redis_client client(pool.loop(0), cfg);
+        ruvia::worker_pool pool({.worker_count_ = 1});
+        ruvia::redis_client client(pool.worker(0), cfg);
         pool.start();
-        pool.loop(0).submit([](ruvia::redis_client& c) -> ruvia::task<void> {
+        pool.worker(0).submit([](ruvia::redis_client& c) -> ruvia::task<void> {
             co_await expect_redis_error(c.connect(), ruvia::backend_error_code::protocol_error);
             co_await c.shutdown();
         }(client))
@@ -195,11 +195,11 @@ TEST(Ruvia, redis_connect_and_script_caching_contracts) {
 
     for (const bool remove : {false, true}) {
         decltype(auto) io = ruvia::test::new_test_io_context();
-        ruvia::event_loop_attachment worker(io);
+        ruvia::worker_attachment worker(io);
         scripted_redis_peer peer({noscript, ":1\r\n"}, 650ms);
         auto cfg = ruvia::test::redis_peer_config(peer.port());
         cfg.command_timeout_ = std::nullopt;
-        ruvia::redis_client client(worker.loop(), cfg);
+        ruvia::redis_client client(worker.worker(), cfg);
         ruvia::test::drive_backend_client(worker, client, [remove](ruvia::redis_client& c) -> ruvia::task<void> {
             const auto repo = c.executor().with_options({.timeout_ = 1s}).repository<test_redis_user>(test_redis_user_mapping());
             const auto u = make_user();
@@ -277,7 +277,7 @@ TEST(Ruvia, redis_repository_insert_paging_expired_docs_and_wildcards) {
 TEST(Ruvia, redis_repository_cancellation_contracts) {
     {
         decltype(auto) io = ruvia::test::new_test_io_context();
-        ruvia::event_loop_attachment worker(io);
+        ruvia::worker_attachment worker(io);
         ruvia::test::with_connected_redis_client(worker, {}, [](ruvia::redis_client& client) -> ruvia::task<void> {
             ruvia::stop_source cancel;
             cancel.request_stop();
@@ -298,11 +298,11 @@ TEST(Ruvia, redis_repository_cancellation_contracts) {
     peer.hold_next_reply();
     auto cfg = ruvia::test::redis_peer_config(peer.port());
     cfg.command_timeout_ = std::nullopt;
-    ruvia::worker_pool pool({.loop_count_ = 1});
-    ruvia::redis_client client(pool.loop(0), cfg);
+    ruvia::worker_pool pool({.worker_count_ = 1});
+    ruvia::redis_client client(pool.worker(0), cfg);
     ruvia::stop_source cancel;
     pool.start();
-    auto op = pool.loop(0).submit([](ruvia::redis_client& c, ruvia::stop_token tok) -> ruvia::task<void> {
+    auto op = pool.worker(0).submit([](ruvia::redis_client& c, ruvia::stop_token tok) -> ruvia::task<void> {
         co_await c.connect();
         co_await expect_redis_error(c.executor().with_options({.stop_token_ = std::move(tok)}).repository<test_redis_user>(test_redis_user_mapping()).delete_by_id("u-1"), ruvia::backend_error_code::cancelled);
         co_await c.shutdown();
@@ -318,7 +318,7 @@ TEST(Ruvia, redis_repository_cancellation_contracts) {
 
 TEST(Ruvia, redis_repository_pre_io_input_validation) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::event_loop_attachment worker(io);
+    ruvia::worker_attachment worker(io);
     ruvia::test::with_connected_redis_client(worker, {}, [](ruvia::redis_client& client) -> ruvia::task<void> {
         const auto repo = client.executor().repository<test_redis_user>(test_redis_user_mapping());
         test_redis_user missing_id;
@@ -521,7 +521,7 @@ TEST(Ruvia, redis_repository_by_id_enforces_pk_types_and_wire_keys) {
     const auto s_map = ruvia::redis_search_mapping<test_redis_signed_pk_user>::create({.indexes_ = {{.column_ = "id", .kind_ = redis_index_kind::numeric}}});
     {
         decltype(auto) io = ruvia::test::new_test_io_context();
-        ruvia::event_loop_attachment worker(io);
+        ruvia::worker_attachment worker(io);
         ruvia::test::with_connected_redis_client(worker, {}, [&](ruvia::redis_client& client) -> ruvia::task<void> {
             const auto text_repo = client.executor().repository<test_redis_user>(test_redis_user_mapping());
             const auto u_repo = client.executor().repository<test_redis_unsigned_pk_user>(u_map);

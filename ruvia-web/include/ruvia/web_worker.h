@@ -11,7 +11,6 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/capability_scope.h"
 #include "ruvia/delivery_result.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"

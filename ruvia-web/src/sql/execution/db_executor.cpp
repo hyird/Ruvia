@@ -255,8 +255,8 @@ task<db_stream_result> db_executor::query_stream_prepared(detail::db_pool_ref_ty
         writes.collect(sql, detail::db_pool_driver(client));
     }
     // The stream outlives this call, so it owns the link its reads use.
-    auto request_link = make_operation_link(options, request_stop);
-    auto stream_options = request_link ? request_link->options() : bound_operation_options(options, request_stop);
+    optional_operation_link request_link(options, request_stop);
+    auto stream_options = request_link.options();
     std::optional<db_stream_result> result_value;
     std::exception_ptr failure;
     try {
@@ -281,8 +281,8 @@ namespace {
 
 task<std::shared_ptr<detail::db_transaction_state>> begin_db_lease(detail::db_query_backend backend, capability_scope& scope, operation_options options, stop_token request_stop, std::optional<db_transaction_options> transaction) {
     scoped_request_io_timer timer(backend.io_metrics_, "db");
-    auto request_link = make_operation_link(options, request_stop);
-    auto linked = request_link ? request_link->options() : bound_operation_options(options, request_stop);
+    optional_operation_link request_link(options, request_stop);
+    auto linked = request_link.options();
     // Session cancellation bounds every child, even one with a local token.
     if (!transaction) {
         request_stop = linked.stop_token_;

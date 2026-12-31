@@ -423,7 +423,7 @@ enum class redis_pooled_admission_kind : std::uint8_t {
 };
 
 [[nodiscard]] redis_pooled_admission_kind classify_redis_pooled_command(std::span<const std::string_view> args);
-void require_bounded_redis_wait(const operation_options& options, const char* message);
+void require_bounded_redis_wait(const operation_options& options, const stop_token& host_stop, const char* message);
 void validate_redis_watched_command(std::span<const std::string_view> args);
 [[nodiscard]] redis_owned_command make_redis_watch_command(std::span<const std::string_view> keys);
 [[nodiscard]] redis_owned_command make_redis_watch_command(std::span<const std::string> keys);

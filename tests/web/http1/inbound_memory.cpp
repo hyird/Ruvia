@@ -25,7 +25,6 @@
 #include "http_server_fixture.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_server.h"
@@ -35,6 +34,7 @@
 #include "ruvia/routes.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/streaming.h"
+#include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
 #include "worker_task_fixture.h"
 #if defined(RUVIA_ENABLE_HTTP2)
@@ -344,7 +344,7 @@ TEST(Ruvia, http1_offloaded_decoding_and_proxy_adopted_prefix_budgets) {
     ASSERT_TRUE(stacked && bomb_gz && bomb_gz->size() < 4096U);
 
     ruvia::blocking_pool pool({.thread_count_ = 1, .queue_capacity_ = 8});
-    ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
         ruvia::test::tcp_port_reservation port(io);
         ruvia::router routes(worker);
         routes.post("/inbound-buffered", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
@@ -474,7 +474,7 @@ TEST(Ruvia, http2_inbound_budgets_tunnel_transfer_body_503_and_held_view) {
 
     // 2. H2 buffered/stream 503 + held-view survival on budget exhaustion.
     auto server = make_inbound_server();
-    ruvia::test::run_on_loop([&](const ruvia::event_loop_ref& loop) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([&](const ruvia::worker_ref& loop) -> ruvia::task<void> {
         const std::string url = "http://127.0.0.1:" + std::to_string(server.endpoint().port());
         ruvia::http_client client(loop, {.base_url_ = url, .versions_ = {.http1_ = false, .http2_ = true}});
         const std::string payload(16000, 'h');

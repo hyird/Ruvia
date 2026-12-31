@@ -849,17 +849,16 @@ task<bool> http_client_pool::execute_http1(http_client_connection& connection_va
             --connection_.http1_operations_;
         }
     } operation{*this, connection_value, must_buffer};
-    const auto acquired = co_await connection_value.http1_scheduler_.acquire({.timeout_ = deadlines.active_deadline().timeout(), .stop_token_ = stop_token_value});
+    auto acquired = co_await connection_value.http1_scheduler_.acquire({.timeout_ = deadlines.active_deadline().timeout(), .stop_token_ = stop_token_value});
     if (!acquired.has_value()) {
         throw_http_client_wait_failure(acquired.status(), "HTTP/1 connection acquire");
     }
-    const auto slot = acquired.value();
     if (operation.buffered_) {
         --requests_buffered_;
         ++requests_in_flight_;
         operation.buffered_ = false;
     }
-    const pool_lease_guard release(connection_value.http1_scheduler_, slot);
+    const auto lease = std::move(acquired).take_value();
 
     throw_if_abandoned(state_value);
     if (connection_value.protocol_ == http_client_connection::protocol_type::http2) {

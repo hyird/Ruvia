@@ -22,12 +22,12 @@
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
 #include "ruvia/context.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http_client.h"
 #include "ruvia/model_json.h"
 #include "ruvia/routes.h"
 #include "ruvia/stop_token.h"
+#include "ruvia/worker_ref.h"
 #include "support/http2_hpack_fixture.h"
 #include "worker_task_fixture.h"
 
@@ -494,7 +494,7 @@ public:
 
 TEST(Ruvia, http2_push_routes_and_client_preserve_owners_flow_control_and_wait_controls) {
     ruvia::test::http_server_fixture server;
-    ruvia::test::run_on_loop([&](const ruvia::event_loop_ref& loop) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([&](const ruvia::worker_ref& loop) -> ruvia::task<void> {
         obs->promised_ = obs->refused_ = obs->streamed_ = 0;
         std::optional<ruvia::http_client_push> retained;
         std::optional<ruvia::http_client_response> retained_resp;

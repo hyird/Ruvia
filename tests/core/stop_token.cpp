@@ -27,6 +27,7 @@
 #include <gtest/gtest.h>
 
 #include "handoff_fixture.h"
+#include "ruvia/allocator.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/move_only_function.h"
@@ -751,18 +752,17 @@ TEST(Ruvia, asio_task_lifecycle_abandoned_failure_async_start_and_submit) {
 
     // Over-aligned root_task result, void, exception, and same-loop take_value() guard.
     {
-        ruvia::worker_pool loops({.loop_count_ = 1, .blocking_pool_ = nullptr});
-        const auto loop = loops.loop(0);
-        const auto worker = loop.worker();
+        ruvia::worker_pool loops({.worker_count_ = 1, .blocking_pool_ = nullptr});
+        const auto worker = loops.worker(0);
         bool void_completed = false;
-        auto value = loop.submit(make_aligned_value(worker, std::make_unique<aligned_result>(42))).take_value();
-        auto no_value = loop.submit([](ruvia::worker_ref w, bool& done) -> ruvia::task<void> {
+        auto value = worker.submit(make_aligned_value(worker, std::make_unique<aligned_result>(42))).take_value();
+        auto no_value = worker.submit([](ruvia::worker_ref w, bool& done) -> ruvia::task<void> {
             EXPECT_TRUE(w.is_current());
             done = true;
             co_return;
         }(worker, void_completed))
                             .take_value();
-        auto failure = loop.submit(fail_root()).take_value();
+        auto failure = worker.submit(fail_root()).take_value();
         std::promise<bool> same_loop_rejected;
         auto same_loop_future = same_loop_rejected.get_future();
         ASSERT_TRUE(worker.post([&] {
@@ -786,9 +786,9 @@ TEST(Ruvia, asio_task_lifecycle_abandoned_failure_async_start_and_submit) {
 
     // Abandoned root failure reaches worker_pool::join().
     {
-        ruvia::worker_pool pool({.loop_count_ = 1, .blocking_pool_ = nullptr});
+        ruvia::worker_pool pool({.worker_count_ = 1, .blocking_pool_ = nullptr});
         {
-            auto unobserved = pool.loop(0).submit(fail_root()).take_value();
+            auto unobserved = pool.worker(0).submit(fail_root()).take_value();
             static_cast<void>(unobserved);
         }
         pool.start();
@@ -827,18 +827,18 @@ TEST(Ruvia, asio_task_lifecycle_abandoned_failure_async_start_and_submit) {
         EXPECT_EQ(tracker.live(), 0U);
     }
 
-    // event_loop_ref::submit returns rejected task on full/stopping and root_task::wait_for bounds.
+    // worker_ref::submit returns rejected task on full/stopping and root_task::wait_for bounds.
     {
-        ruvia::worker_pool loops({.loop_count_ = 1, .queue_capacity_ = 1, .blocking_pool_ = nullptr});
-        const auto loop = loops.loop(0);
-        auto accepted = loop.submit(answer_task());
+        ruvia::worker_pool loops({.worker_count_ = 1, .queue_capacity_ = 1, .blocking_pool_ = nullptr});
+        const auto worker = loops.worker(0);
+        auto accepted = worker.submit(answer_task());
         ASSERT_TRUE(accepted.accepted());
         auto moved = std::move(accepted);
         EXPECT_FALSE(accepted.has_value());
         EXPECT_THROW((void)std::move(accepted).take_value(), std::logic_error);
         auto root = std::move(moved).take_value();
 
-        auto full = loop.submit(answer_task());
+        auto full = worker.submit(answer_task());
         EXPECT_EQ(full.status(), ruvia::post_status::queue_full);
         EXPECT_THROW(static_cast<void>(full.value()), std::logic_error);
         auto moved_full = std::move(full);
@@ -853,11 +853,11 @@ TEST(Ruvia, asio_task_lifecycle_abandoned_failure_async_start_and_submit) {
         loops.start();
         EXPECT_TRUE(root.wait_for(std::chrono::seconds(30)));
         EXPECT_EQ(std::move(root).take_value(), 7);
-        EXPECT_EQ(loop.submit(std::move(returned)).take_value().take_value(), 7);
+        EXPECT_EQ(worker.submit(std::move(returned)).take_value().take_value(), 7);
 
         loops.request_stop();
         loops.join();
-        auto stopped = loop.submit(answer_task());
+        auto stopped = worker.submit(answer_task());
         EXPECT_EQ(stopped.status(), ruvia::post_status::stopping);
         EXPECT_NE(stopped.rejected(), nullptr);
         static_cast<void>(std::move(stopped).take_rejected());

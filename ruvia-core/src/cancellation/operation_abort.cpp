@@ -1,25 +1,25 @@
 #include "ruvia/operation_abort.h"
 
 #include <chrono>
+#include <exception>
 #include <stdexcept>
 
 namespace ruvia {
 
-operation_options bound_operation_options(const operation_options& options, const stop_token& host_stop) noexcept {
-    if (options.stop_token_.stoppable() || !host_stop.stoppable()) {
-        return options;
+optional_operation_link::optional_operation_link(const operation_options& options, const stop_token& host_stop) {
+    if (options.stop_token_.stoppable() && host_stop.stoppable() && options.stop_token_ != host_stop) {
+        link_ = std::make_unique<const linked_operation_options>(options, host_stop);
+    } else if (!options.stop_token_.stoppable() && host_stop.stoppable()) {
+        inline_options_ = {.timeout_ = options.timeout_, .stop_token_ = host_stop};
+    } else {
+        inline_options_ = options;
     }
-    return {.timeout_ = options.timeout_, .stop_token_ = host_stop};
-}
-
-std::unique_ptr<const linked_operation_options> make_operation_link(const operation_options& options, const stop_token& host_stop) {
-    if (!options.stop_token_.stoppable() || !host_stop.stoppable() || options.stop_token_ == host_stop) {
-        return nullptr;
-    }
-    return std::make_unique<const linked_operation_options>(options, host_stop);
 }
 
 operation_abort_source::~operation_abort_source() {
+    if (running_ != nullptr) {
+        std::terminate();
+    }
     if (target_) {
         target_->detach(*this);
     }
@@ -87,23 +87,31 @@ operation_abort_guard::operation_abort_guard(operation_abort_source& source, con
         }
     }
     if (stoppable) {
-        // Linked before arming: a stop requested meanwhile is delivered inline.
         next_ = source_.running_;
         source_.running_ = this;
+        arming_ = true;
         try {
             cancellation_.bind(source_.target_, id_);
             cancellation_.arm(options.stop_token_);
         } catch (...) {
+            arming_ = false;
             cancellation_.reset();
             unlink();
             throw;
+        }
+        arming_ = false;
+        if (cause_.has_value()) {
+            const auto abort_cause = *cause_;
+            cancellation_.reset();
+            unlink();
+            timer_.cancel();
+            throw_cause(abort_cause, operation_name_);
         }
     }
 }
 
 operation_abort_guard::~operation_abort_guard() {
     if (cancellation_.bound()) {
-        // Joins a stop callback before this operation leaves the source.
         cancellation_.reset();
         unlink();
     }
@@ -133,7 +141,9 @@ void operation_abort_guard::fire(operation_abort_cause cause) noexcept {
         return;
     }
     cause_ = cause;
-    interrupt_(target_);
+    if (!arming_) {
+        interrupt_(target_);
+    }
 }
 
 std::optional<operation_options> operation_steps::try_next() const noexcept {
@@ -149,14 +159,17 @@ bool operation_steps::interrupted_by(operation_abort_cause cause) const noexcept
             return deadline_.expired();
         case operation_abort_cause::cancelled:
             return stop_.stop_requested();
-        case operation_abort_cause::worker_stopping:
-            return false;
+        case operation_abort_cause::worker_stopping: {
+            const auto current = worker_ref::current();
+            return current.valid() && !current.accepting();
+        }
     }
     return false;
 }
 
 bool operation_steps::interrupted(const std::system_error& error) const noexcept {
-    return (error.code() == std::errc::timed_out && interrupted_by(operation_abort_cause::timed_out)) || (error.code() == std::errc::operation_canceled && interrupted_by(operation_abort_cause::cancelled));
+    return (error.code() == std::errc::timed_out && interrupted_by(operation_abort_cause::timed_out)) ||
+        (error.code() == std::errc::operation_canceled && (interrupted_by(operation_abort_cause::cancelled) || interrupted_by(operation_abort_cause::worker_stopping)));
 }
 
 }  // namespace ruvia

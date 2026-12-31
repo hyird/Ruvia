@@ -22,6 +22,7 @@
 
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
+#include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
@@ -850,7 +851,7 @@ TEST(Ruvia, testing_facade_handler_deadline_bounds_http_and_blocking_even_before
     using namespace std::chrono_literals;
     ruvia::test_app app;
     const ruvia::http_client_config config{.base_url_ = "http://127.0.0.1"};
-    ruvia::http_client borrowed(app.loop(), config);
+    ruvia::http_client borrowed(app.worker(), config);
     app.install(ruvia::use_http_client(config)).install(ruvia::bind_http_client("borrowed", borrowed));
     app.set_server_config({.handler_timeout_ = 20ms}).on_not_found([](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
         ruvia::stop_source user;
@@ -913,16 +914,16 @@ TEST(Ruvia, testing_facade_subrequests_files_and_static_file_traversal_guards) {
 }
 
 TEST(Ruvia, testing_facade_reuses_external_loop_pool_and_retires_state_after_loop_stop) {
-    EXPECT_THROW((void)ruvia::test_app(ruvia::event_loop_ref{}), std::invalid_argument);
-    ruvia::worker_pool pool({.loop_count_ = 2});
+    EXPECT_THROW((void)ruvia::test_app(ruvia::worker_ref{}), std::invalid_argument);
+    ruvia::worker_pool pool({.worker_count_ = 2});
     pool.start();
-    const auto loop0 = pool.loop(0), loop1 = pool.loop(1);
+    const auto loop0 = pool.worker(0), loop1 = pool.worker(1);
     {
         ruvia::test_app a(loop0);
         a.routes(facade_routes).use_worker_state<facade_counter>();
-        EXPECT_TRUE(a.worker().id() == loop0.worker().id() && body_of(a, ruvia::test_request::get("/t/worker")) == "valid/current" && body_of(a, ruvia::test_request::get("/t/count")) == "1" && body_of(a, ruvia::test_request::get("/t/count")) == "2");
+        EXPECT_TRUE(a.worker().id() == loop0.id() && body_of(a, ruvia::test_request::get("/t/worker")) == "valid/current" && body_of(a, ruvia::test_request::get("/t/count")) == "1" && body_of(a, ruvia::test_request::get("/t/count")) == "2");
     }
-    EXPECT_TRUE(loop0.valid() && loop0.worker().accepting());
+    EXPECT_TRUE(loop0.valid() && loop0.accepting());
     {
         ruvia::test_app b(loop0), fail(loop0), c(pool);
         b.routes(facade_routes).use_worker_state<facade_counter>();
@@ -930,7 +931,7 @@ TEST(Ruvia, testing_facade_reuses_external_loop_pool_and_retires_state_after_loo
             throw startup_error("external fail");
         });
         c.routes(facade_routes);
-        EXPECT_TRUE(body_of(b, ruvia::test_request::get("/t/count")) == "1" && (c.worker().id() == loop0.worker().id() || c.worker().id() == loop1.worker().id()) && body_of(c, ruvia::test_request::get("/t/hello")) == "hello");
+        EXPECT_TRUE(body_of(b, ruvia::test_request::get("/t/count")) == "1" && (c.worker().id() == loop0.id() || c.worker().id() == loop1.id()) && body_of(c, ruvia::test_request::get("/t/hello")) == "hello");
         EXPECT_THROW((void)fail.dispatch(ruvia::test_request::get("/t/hello")), startup_error);
     }
     pool.request_stop();
@@ -950,12 +951,12 @@ TEST(Ruvia, testing_facade_reuses_external_loop_pool_and_retires_state_after_loo
     };
     std::atomic<int> destroyed{0};
     asio::io_context io;
-    auto att = ruvia::event_loop_attachment(io);
+    auto att = ruvia::worker_attachment(io);
     std::jthread th([&att] {
         att.run();
     });
     {
-        ruvia::test_app a(att.loop());
+        ruvia::test_app a(att.worker());
         a.routes(facade_routes).use_worker_state<tracked>([&destroyed] {
             return tracked(destroyed);
         });
@@ -1029,13 +1030,13 @@ using consumer = extension<ext_kind::consumer>;
 
 void register_dependent(ruvia::worker_capability_catalog& catalog, bool fail) {
     catalog.provide<consumer, provider>([fail](const ruvia::worker_capability_context& context, provider& upstream) {
-        return std::make_unique<consumer>(upstream.events_, context.loop_.worker(), "-2", fail);
+        return std::make_unique<consumer>(upstream.events_, context.worker_, "-2", fail);
     });
 }
 
 void register_provider(ruvia::worker_capability_catalog& catalog, ext_events& events) {
     catalog.provide<provider>([&events](const ruvia::worker_capability_context& context) {
-        return std::make_unique<provider>(events, context.loop_.worker(), "-1");
+        return std::make_unique<provider>(events, context.worker_, "-1");
     });
 }
 
@@ -1045,14 +1046,14 @@ TEST(Ruvia, worker_capability_plan_rejects_missing_and_cyclic_dependencies_and_p
     register_dependent(catalog, false);
     EXPECT_THROW((void)catalog.compile(), std::invalid_argument);
     catalog.provide<provider, consumer>([&events](const ruvia::worker_capability_context& context, consumer&) {
-        return std::make_unique<provider>(events, context.loop_.worker(), "-cycle");
+        return std::make_unique<provider>(events, context.worker_, "-cycle");
     });
     EXPECT_THROW((void)catalog.compile(), std::invalid_argument);
     register_provider(catalog, events);
     const auto plan = catalog.compile();
     catalog.erase<provider>();
     EXPECT_THROW((void)catalog.compile(), std::invalid_argument);
-    ruvia::test::run_on_loop([&plan](const ruvia::event_loop_ref& loop) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([&plan](const ruvia::worker_ref& loop) -> ruvia::task<void> {
         ruvia::worker_capability_runtime runtime(loop, plan);
         co_await runtime.start();
         EXPECT_NE(runtime.client_registries().capability_registry<consumer>(), nullptr);
@@ -1138,7 +1139,7 @@ TEST(Ruvia, testing_facade_extensions_rollback_nested_groups_headers_and_outboun
         app.routes(extension_and_contract_routes).install([&ev1](ruvia::test_app& host) {
             ruvia::update_worker_capabilities(host, [&ev1](ruvia::worker_capability_catalog& catalog) {
                 catalog.provide<ext_instance>([&ev1](const ruvia::worker_capability_context& context) {
-                    return std::make_unique<ext_instance>(ev1, context.loop_.worker(), "");
+                    return std::make_unique<ext_instance>(ev1, context.worker_, "");
                 });
             });
         });
@@ -1189,8 +1190,8 @@ TEST(Ruvia, testing_facade_extensions_rollback_nested_groups_headers_and_outboun
     EXPECT_TRUE(hit.category_ == "db" && hit.count_ == 1U && hit.duration_micros_ == 125U && miss.category_.data() == nullptr && miss.count_ == 0U);
 
     asio::io_context loop_io, client_io;
-    auto att = ruvia::event_loop_attachment(loop_io);
-    const auto loop = att.loop();
+    auto att = ruvia::worker_attachment(loop_io);
+    const auto loop = att.worker();
     std::jthread wt([&att] {
         att.run();
     });

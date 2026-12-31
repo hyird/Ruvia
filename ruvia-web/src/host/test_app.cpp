@@ -190,7 +190,7 @@ struct test_app::impl_type final {
 
     struct owned_runtime final {
         blocking_pool blocking_pool_{{.thread_count_ = 1}};
-        worker_pool event_loop_pool_{{.loop_count_ = 1, .blocking_pool_ = &blocking_pool_}};
+        worker_pool worker_pool_{{.worker_count_ = 1, .blocking_pool_ = &blocking_pool_}};
     };
 
     detail::app_configuration configuration_;
@@ -202,9 +202,8 @@ struct test_app::impl_type final {
     detail::worker_codecs codecs_;
     // The defaults a server starts from: no listener-specific policy applies.
     detail::http_server_options options_{};
-    // Private runtime when constructed without an external event_loop_ref.
+    // Private runtime when constructed without an external worker_ref.
     std::optional<owned_runtime> owned_runtime_;
-    event_loop_ref event_loop_;
     worker_ref worker_;
     stop_source stop_source_;
     stop_token stop_token_{stop_source_.token()};
@@ -240,24 +239,22 @@ struct test_app::impl_type final {
         return detail::document_root_binding::configured(*current_document_root_);
     }
 
-    static event_loop_ref require_valid_loop(event_loop_ref loop) {
-        if (!loop.valid()) {
-            throw std::invalid_argument("test_app requires a valid event loop");
+    static worker_ref require_valid_worker(worker_ref worker) {
+        if (!worker.valid()) {
+            throw std::invalid_argument("test_app requires a valid worker");
         }
-        return loop;
+        return worker;
     }
 
     impl_type() :
         owned_runtime_(std::in_place),
-        event_loop_(owned_runtime_->event_loop_pool_.loop(0)),
-        worker_(event_loop_.worker()) {
+        worker_(owned_runtime_->worker_pool_.worker(0)) {
         options_.codecs_ = &codecs_;
     }
 
-    explicit impl_type(event_loop_ref loop) :
+    explicit impl_type(worker_ref worker) :
         owned_runtime_(std::nullopt),
-        event_loop_(require_valid_loop(std::move(loop))),
-        worker_(event_loop_.worker()) {
+        worker_(require_valid_worker(std::move(worker))) {
         options_.codecs_ = &codecs_;
     }
 
@@ -274,7 +271,7 @@ struct test_app::impl_type final {
                 controllers_.reset();
             } else {
                 try {
-                    auto stopped = event_loop_.submit(stop_capabilities_on_worker(*this, stop_started));
+                    auto stopped = worker_.submit(stop_capabilities_on_worker(*this, stop_started));
                     if (stopped.accepted()) {
                         std::move(stopped).take_value().take_value();
                     } else if (!owned_runtime_.has_value()) {
@@ -295,8 +292,8 @@ struct test_app::impl_type final {
         }
         if (owned_runtime_.has_value()) {
             owned_runtime_->blocking_pool_.request_stop();
-            owned_runtime_->event_loop_pool_.request_stop();
-            owned_runtime_->event_loop_pool_.join();
+            owned_runtime_->worker_pool_.request_stop();
+            owned_runtime_->worker_pool_.join();
             owned_runtime_->blocking_pool_.join();
         }
     }
@@ -304,7 +301,7 @@ struct test_app::impl_type final {
     [[nodiscard]] static task<void> start_capabilities_on_worker(impl_type& self, detail::worker_capability_definitions definitions) {
         self.controllers_ = detail::controller_store(*self.plan_, /*multi_worker=*/false);
         self.table_ = std::make_unique<detail::route_table>(*self.plan_, self.controllers_);
-        self.capabilities_.emplace(self.event_loop_, definitions, self.options_, *self.table_);
+        self.capabilities_.emplace(self.worker_, definitions, self.options_, *self.table_);
         try {
             co_await self.capabilities_->start();
         } catch (...) {
@@ -358,12 +355,12 @@ struct test_app::impl_type final {
             };
             plan_ = detail::compile_route_plan(route_declarations_, configuration_, /*multi_worker=*/false);
             if (owned_runtime_.has_value()) {
-                owned_runtime_->event_loop_pool_.start();
+                owned_runtime_->worker_pool_.start();
             }
 
             options_.env_ = &env_;
             options_.rate_limit_ = configuration_.rate_limit();
-            auto started = event_loop_.submit(start_capabilities_on_worker(*this, definitions));
+            auto started = worker_.submit(start_capabilities_on_worker(*this, definitions));
             if (!started.accepted()) {
                 throw std::logic_error("test_app event loop is not accepting work");
             }
@@ -480,15 +477,15 @@ struct test_app::impl_type final {
 test_app::test_app() :
     impl_(std::make_unique<impl_type>()) {}
 
-test_app::test_app(event_loop_ref loop) :
-    impl_(std::make_unique<impl_type>(std::move(loop))) {}
+test_app::test_app(worker_ref worker) :
+    impl_(std::make_unique<impl_type>(std::move(worker))) {}
 
 test_app::test_app(worker_pool& pool) :
     test_app([&pool] {
-        if (pool.loop_count() == 0) {
-            throw std::invalid_argument("test_app requires an worker_pool with at least one loop");
+        if (pool.worker_count() == 0) {
+            throw std::invalid_argument("test_app requires a worker_pool with at least one worker");
         }
-        return pool.next_loop();
+        return pool.next_worker();
     }()) {}
 
 test_app::~test_app() = default;
@@ -540,10 +537,6 @@ test_app& test_app::clear_trusted_proxies() & {
     impl_->require_configurable();
     impl_->options_.clear_trusted_proxies();
     return *this;
-}
-
-event_loop_ref test_app::loop() const& noexcept {
-    return impl_->event_loop_;
 }
 
 const worker_ref& test_app::worker() const& noexcept {
@@ -600,7 +593,7 @@ test_app& test_app::clear_routes() & {
 dispatch_response test_app::dispatch(const test_request& request) & {
     impl_->finalize();
 
-    auto submitted = impl_->event_loop_.submit(impl_->execute_request(request));
+    auto submitted = impl_->worker_.submit(impl_->execute_request(request));
     if (!submitted.accepted()) {
         throw std::logic_error("test_app event loop is not accepting work");
     }

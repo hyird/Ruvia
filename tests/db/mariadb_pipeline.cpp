@@ -15,9 +15,10 @@
 #include <gtest/gtest.h>
 
 #include "db_pipeline_harness.h"
+#include "ruvia/asio_bridge.h"
 #include "ruvia/db_client.h"
 #include "ruvia/db_pipeline.h"
-#include "ruvia/event_loop_ref.h"
+#include "ruvia/worker_ref.h"
 #ifdef RUVIA_ENABLE_REDIS
 #include "ruvia/db_query.h"
 #include "ruvia/redis_client.h"
@@ -117,12 +118,12 @@ TEST(Ruvia, db_query_result_cache_live_mariadb_partial_batch_invalidates_redis) 
     }
 
     decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment attachment(io);
-    redis_client redis(attachment.loop(), {.port_ = *port, .tls_ = {.mode_ = client_tls_mode::disabled}, .pool_size_per_worker_ = 1});
+    worker_attachment attachment(io);
+    redis_client redis(attachment.worker(), {.port_ = *port, .tls_ = {.mode_ = client_tls_mode::disabled}, .pool_size_per_worker_ = 1});
     test::drive_backend_client(attachment, redis, [&](redis_client& connected) -> task<void> {
         const auto store = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         const auto table = test::isolated_name("ruvia_live_partial_batch");
-        db_client database(attachment.loop(), *config, store, {.duration_ = std::chrono::minutes(1), .key_prefix_ = table});
+        db_client database(attachment.worker(), *config, store, {.duration_ = std::chrono::minutes(1), .key_prefix_ = table});
         auto exercise = [&](db_client& client) -> task<void> {
             const auto db = client.executor().with_options({.timeout_ = std::chrono::seconds(5)});
             std::exception_ptr failure;

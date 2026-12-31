@@ -203,12 +203,12 @@ private:
 class test_app final : public dispatch_configuration<test_app> {
 public:
     test_app();
-    // Reuses a caller-owned running event_loop_ref (for example from a shared
-    // worker_pool) instead of spawning private event-loop and
-    // blocking-pool threads. The loop must stay valid and driven on another
+    // Reuses a caller-owned running worker_ref (for example from a shared
+    // worker_pool) instead of spawning private worker and
+    // blocking-pool threads. The worker must stay valid and driven on another
     // thread for the lifetime of this test_app; test_app never stops or joins
     // it.
-    explicit test_app(event_loop_ref loop);
+    explicit test_app(worker_ref worker);
     explicit test_app(worker_pool& pool);
     explicit test_app(worker_pool&&) = delete;
     ~test_app();
@@ -239,13 +239,11 @@ public:
     [[nodiscard]] worker_capability_catalog capabilities() const;
     [[nodiscard]] bool try_set_capabilities(const worker_capability_catalog& expected, worker_capability_catalog replacement) &;
 
-    // The worker event loop and handle this test_app executes on (its private
-    // loop for the default constructor, or the borrowed external loop), so
+    // The worker handle this test_app executes on (its private
+    // worker for the default constructor, or the borrowed external worker), so
     // tests can construct and connect standalone http_client (or ruvia::db
     // clients bound via ruvia::bind_http_client() / ruvia::bind_db() /
     // ruvia::bind_redis()) on the exact worker that executes test_app requests.
-    [[nodiscard]] event_loop_ref loop() const& noexcept RUVIA_LIFETIMEBOUND;
-    event_loop_ref loop() const&& = delete;
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;
     const worker_ref& worker() const&& = delete;
 

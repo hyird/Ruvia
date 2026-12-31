@@ -28,7 +28,7 @@
 #include "http_client_fixture.h"
 #include "http_client_result.h"
 #include "http_server_fixture.h"
-#include "ruvia/event_loop_ref.h"
+#include "ruvia/asio_bridge.h"
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_field_syntax.h"
@@ -36,6 +36,7 @@
 #include "ruvia/http_request.h"
 #include "ruvia/task_group.h"
 #include "ruvia/websocket_handshake.h"
+#include "ruvia/worker_ref.h"
 #include "worker_task_fixture.h"
 
 namespace websocket_client_tests {
@@ -107,11 +108,11 @@ asio::awaitable<void> answer_client_close(asio::ip::tcp::socket& socket) {
     socket.shutdown(asio::ip::tcp::socket::shutdown_send);
 }
 
-// Drives an external-thread event_loop_attachment until the peer signals ready, then requests stop.
+// Drives an external-thread worker_attachment until the peer signals ready, then requests stop.
 template <typename peer_coro_fn, typename client_fn_type>
 bool run_stop_on_signal(peer_coro_fn&& start_peer, client_fn_type&& client_fn, std::chrono::seconds wait_budget = 5s) {
     asio::io_context io;
-    ruvia::event_loop_attachment attachment(io);
+    ruvia::worker_attachment attachment(io);
     asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
     std::promise<void> signal;
     auto ready_future = signal.get_future();
@@ -120,7 +121,7 @@ bool run_stop_on_signal(peer_coro_fn&& start_peer, client_fn_type&& client_fn, s
         peer_failure = e;
     });
     const auto url = make_url(peer.local_endpoint().port());
-    auto root = attachment.loop().submit(with_http_client(attachment.loop(), {.base_url_ = url}, std::forward<client_fn_type>(client_fn))).take_value();
+    auto root = attachment.worker().submit(with_http_client(attachment.worker(), {.base_url_ = url}, std::forward<client_fn_type>(client_fn))).take_value();
     std::thread driver([&] {
         attachment.run();
     });

@@ -151,15 +151,15 @@ inline std::string peer_cn(SSL* ssl) {
 struct worker_pool_fixture final {
     std::unique_ptr<ruvia::blocking_pool> blocking_;
     ruvia::worker_pool pool_;
-    std::vector<ruvia::event_loop_ref> loops_;
+    std::vector<ruvia::worker_ref> loops_;
 
     explicit worker_pool_fixture(std::size_t workers = 2, std::size_t blocking_threads = 1, std::size_t queue_cap = 64) :
         blocking_(blocking_threads > 0 ? std::make_unique<ruvia::blocking_pool>(ruvia::blocking_pool_options{.thread_count_ = blocking_threads, .queue_capacity_ = queue_cap}) : nullptr),
-        pool_({.loop_count_ = workers, .blocking_pool_ = blocking_.get()}) {
+        pool_({.worker_count_ = workers, .blocking_pool_ = blocking_.get()}) {
         pool_.start();
         loops_.reserve(workers);
         for (std::size_t i = 0; i < workers; ++i) {
-            loops_.push_back(pool_.loop(i));
+            loops_.push_back(pool_.worker(i));
         }
     }
     ~worker_pool_fixture() {
@@ -178,11 +178,11 @@ struct worker_pool_fixture final {
         }
     }
     bool stopped_{false};
-    [[nodiscard]] const ruvia::event_loop_ref& primary() const noexcept {
+    [[nodiscard]] const ruvia::worker_ref& primary() const noexcept {
         return loops_[0];
     }
     [[nodiscard]] ruvia::worker_ref w0() const noexcept {
-        return loops_[0].worker();
+        return loops_[0];
     }
     template <typename T>
     T call(std::size_t idx, ruvia::task<T> task) const {
@@ -364,7 +364,7 @@ inline ruvia::task<std::string> raw_tcp_exchange(asio::io_context& io, asio::ip:
     co_return reply;
 }
 template <typename fn_type>
-inline ruvia::task<void> with_client_for_target(const ruvia::event_loop_ref& loop, const client_target& target, const std::filesystem::path& ca_file, std::chrono::seconds timeout, fn_type fn) {
+inline ruvia::task<void> with_client_for_target(const ruvia::worker_ref& loop, const client_target& target, const std::filesystem::path& ca_file, std::chrono::seconds timeout, fn_type fn) {
     ruvia::http_client_config cfg{.base_url_ = target.base_url_, .versions_ = target.versions_};
     if (!ca_file.empty()) {
         cfg.tls_.ca_file_ = ca_file;
@@ -383,7 +383,7 @@ inline ruvia::task<void> with_client_for_target(const ruvia::event_loop_ref& loo
     }
 }
 template <typename fn_type>
-inline ruvia::task<void> with_h1_server(asio::io_context& io, const ruvia::event_loop_ref& loop, ruvia::http_server_callbacks cb, ruvia::server_config cfg, fn_type fn) {
+inline ruvia::task<void> with_h1_server(asio::io_context& io, const ruvia::worker_ref& loop, ruvia::http_server_callbacks cb, ruvia::server_config cfg, fn_type fn) {
     ruvia::test::tcp_port_reservation port(io);
     ruvia::http_server server(loop, std::move(cb), std::move(cfg));
     server.append_listener(plain_cfg(port.endpoint().port()));
@@ -451,7 +451,7 @@ inline ruvia::task<std::string> read_client_at_least(ruvia::http_client_response
     co_return out;
 }
 template <typename fn_type>
-inline ruvia::task<std::size_t> with_multi_proto_server(asio::io_context& io, const ruvia::event_loop_ref& loop, ruvia::http_server_callbacks callbacks, bool include_tls_h1, std::chrono::seconds timeout, fn_type fn) {
+inline ruvia::task<std::size_t> with_multi_proto_server(asio::io_context& io, const ruvia::worker_ref& loop, ruvia::http_server_callbacks callbacks, bool include_tls_h1, std::chrono::seconds timeout, fn_type fn) {
     ruvia::test::tcp_port_reservation plain(io), secure(io);
     ruvia::test::udp_port_reservation udp(io);
     ruvia::test::tls_identity identity("localhost", "DNS:localhost,IP:127.0.0.1");
@@ -477,7 +477,7 @@ inline ruvia::task<std::size_t> with_multi_proto_server(asio::io_context& io, co
 }
 template <auto fn>
 inline void run_io_loop(ruvia::blocking_pool* pool = nullptr) {
-    ruvia::test::run_on_loop([](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref&) {
+    ruvia::test::run_on_loop([](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref&) {
         return fn(io, loop);
     }, {.blocking_pool_ = pool});
 }

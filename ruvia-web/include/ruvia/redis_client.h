@@ -4,7 +4,6 @@
 
 #include <memory>
 
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/redis_config.h"
@@ -19,14 +18,14 @@ class redis_client_state;
 struct redis_executor_access;
 }  // namespace detail
 
-// One Redis client bound to one event_loop_ref, independent of HTTP and application.
+// One Redis client bound to one worker_ref, independent of HTTP and application.
 // Handles, repositories and operations are worker-affine capabilities. shutdown()
 // retires their scope and joins started operations. Owning command results use
 // standard containers and may outlive the client; Pub/Sub events still borrow
 // their subscription's current reply.
 class redis_client final {
 public:
-    redis_client(event_loop_ref loop, const redis_config& config);
+    redis_client(worker_ref worker, const redis_config& config);
     ~redis_client();
     redis_client(const redis_client&) = delete;
     redis_client& operator=(const redis_client&) = delete;

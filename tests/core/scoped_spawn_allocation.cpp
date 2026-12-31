@@ -10,17 +10,17 @@
 #include <asio/io_context.hpp>
 #include <gtest/gtest.h>
 
+#include "handoff_fixture.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/capability_scope.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/pool_lease.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task_group.h"
 #include "ruvia/wait_result.h"
+#include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
-#include "worker_task_fixture.h"
 
 namespace {
 thread_local std::size_t new_allocation_count{};
@@ -169,33 +169,35 @@ constexpr auto pending_deadline = (std::chrono::steady_clock::time_point::max)()
 task<void> verify_lease_failed_deadline_arm(const worker_ref& worker) {
     pool_lease_scheduler scheduler(1, worker);
     for (const bool committed : {false, true}) {
-        const auto held = scheduler.try_acquire().value();
+        auto held = scheduler.try_acquire().value();
+        const auto held_slot = held.slot();
         stop_source fallback_stop;
         int departures = 0;
         auto wait = scheduler.acquire(with_failure_fallback(fallback_stop));
-        wait.set_on_leave([](void* count) noexcept {
+        detail::pool_lease_access::set_on_leave(wait, [](void* count) noexcept {
             ++*static_cast<int*>(count);
         }, &departures);
-        const auto release = [&scheduler, held] {
-            scheduler.release(held);
+        const auto release = [&held] {
+            held.release();
         };
-        const auto result = co_await try_failing_deadline_arm(wait, fallback_stop, committed ? function_ref<void()>(release) : nullptr);
+        auto result = co_await try_failing_deadline_arm(wait, fallback_stop, committed ? function_ref<void()>(release) : nullptr);
         EXPECT_EQ(result.has_value(), committed);
         EXPECT_EQ(departures, committed ? 1 : 0);
         if (result) {
             EXPECT_TRUE(result->has_value());
             if (result->has_value()) {
-                EXPECT_EQ(result->value(), held);
-                scheduler.release(result->value());
+                EXPECT_EQ(result->value().slot(), held_slot);
+                std::move(*result).take_value().release();
             }
         } else if (!committed) {
             release();
         }
         fallback_stop.request_stop();
-        const auto reused = scheduler.try_acquire();
-        EXPECT_EQ(reused, held);
+        auto reused = scheduler.try_acquire();
+        EXPECT_TRUE(reused.has_value());
         if (reused) {
-            scheduler.release(*reused);
+            EXPECT_EQ(reused->slot(), held_slot);
+            reused->release();
         }
     }
 }
@@ -210,9 +212,8 @@ task<void> with_pending_timer(const worker_ref& worker, task<void> exercise) {
 
 void run_deadline_arm_failure_test(task<void> (*exercise)(const worker_ref&)) {
     asio::io_context io;
-    auto attachment = event_loop_attachment(io, {.queue_capacity_ = 1});
-    const auto loop = attachment.loop();
-    const auto worker = loop.worker();
+    auto attachment = worker_attachment(io, {.queue_capacity_ = 1});
+    const auto worker = attachment.worker();
     run_worker_tasks(attachment, with_pending_timer(worker, exercise(worker)));
 }
 
@@ -220,9 +221,8 @@ void run_deadline_arm_failure_test(task<void> (*exercise)(const worker_ref&)) {
 
 TEST(Ruvia, task_scope_rolls_back_spawn_before_starting_child) {
     asio::io_context io;
-    auto attachment = ruvia::event_loop_attachment(io);
-    const auto loop_for_worker = attachment.loop();
-    const auto worker = loop_for_worker.worker();
+    auto attachment = ruvia::worker_attachment(io);
+    const auto worker = attachment.worker();
     ruvia::test::run_worker_tasks(attachment, ruvia::test::scoped_spawn_allocation_tests::verify_zero_alloc_spawn_and_stop_source(worker));
 }
 

@@ -32,10 +32,10 @@
 #include "http_client_result.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_client.h"
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
+#include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
 
@@ -388,7 +388,7 @@ struct release_on_exit final {
 
 template <typename fn_type>
 [[nodiscard]] inline ruvia::task<void> with_http_client(
-    ruvia::event_loop_ref loop,
+    ruvia::worker_ref loop,
     std::span<const ruvia::http_client_config> configs,
     fn_type fn,
     ruvia::http_client_worker_config worker_config = {}) {
@@ -396,7 +396,7 @@ template <typename fn_type>
     std::exception_ptr failure;
     try {
         if constexpr (std::is_invocable_v<fn_type&, ruvia::http_client&, const ruvia::worker_ref&>) {
-            co_await fn(client, loop.worker());
+            co_await fn(client, loop);
         } else {
             co_await fn(client);
         }
@@ -411,7 +411,7 @@ template <typename fn_type>
 
 template <typename fn_type>
 [[nodiscard]] inline ruvia::task<void> with_http_client(
-    ruvia::event_loop_ref loop,
+    ruvia::worker_ref loop,
     ruvia::http_client_config config,
     fn_type fn,
     ruvia::http_client_worker_config worker_config = {}) {
@@ -424,8 +424,8 @@ inline void run_with_head_peer(
     config_fn_type&& configure,
     client_fn_type&& exercise,
     ruvia::http_client_worker_config worker_config = {}) {
-    ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
-        return [](asio::io_context& io_ref, ruvia::event_loop_ref loop_ref, ruvia::worker_ref worker_ref_val,
+    ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        return [](asio::io_context& io_ref, ruvia::worker_ref loop_ref, ruvia::worker_ref worker_ref_val,
                    std::vector<std::string> peer_heads, config_fn_type& cfg_fn, client_fn_type& run_fn,
                    ruvia::http_client_worker_config wcfg) -> ruvia::task<void> {
             scripted_head_peer peer(io_ref, worker_ref_val, std::move(peer_heads));
@@ -477,9 +477,9 @@ inline void run_scripted(
     config_fn_type&& configure,
     client_fn_type&& exercise,
     ruvia::http_client_worker_config worker_config = {},
-    ruvia::event_loop_attachment_options loop_options = {.queue_capacity_ = 8}) {
-    ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
-        return [](asio::io_context& io_ref, ruvia::event_loop_ref loop_ref, ruvia::worker_ref worker_ref_val,
+    ruvia::worker_attachment_options loop_options = {.queue_capacity_ = 8}) {
+    ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        return [](asio::io_context& io_ref, ruvia::worker_ref loop_ref, ruvia::worker_ref worker_ref_val,
                    script_fn_type& s_fn, config_fn_type& cfg_fn, client_fn_type& c_fn,
                    ruvia::http_client_worker_config wcfg) -> ruvia::task<void> {
             http_client_pool_test::scripted_origin origin(io_ref, worker_ref_val);
@@ -502,7 +502,7 @@ inline void run_scripted(
             ruvia::task_group requests(worker_ref_val);
             std::exception_ptr failure;
             try {
-                if constexpr (std::is_invocable_v<client_fn_type&, ruvia::http_client&, http_client_pool_test::scripted_origin&, const ruvia::event_loop_ref&>) {
+                if constexpr (std::is_invocable_v<client_fn_type&, ruvia::http_client&, http_client_pool_test::scripted_origin&, const ruvia::worker_ref&>) {
                     co_await c_fn(client, origin, loop_ref);
                 } else if constexpr (std::is_invocable_v<client_fn_type&, ruvia::http_client&, http_client_pool_test::scripted_origin&, ruvia::task_group&, asio::io_context&, const ruvia::worker_ref&>) {
                     co_await c_fn(client, origin, requests, io_ref, worker_ref_val);

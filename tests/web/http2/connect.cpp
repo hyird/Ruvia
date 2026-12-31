@@ -22,7 +22,6 @@
 #include "ruvia/app.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/context.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request_head_view.h"
@@ -30,6 +29,7 @@
 #include "ruvia/middleware.h"
 #include "ruvia/routes.h"
 #include "ruvia/streaming.h"
+#include "ruvia/worker_ref.h"
 #include "support/http2_hpack_fixture.h"
 #include "worker_task_fixture.h"
 
@@ -186,7 +186,7 @@ void check_io(std::error_code ec) {
 template <typename fn_type>
 void run_connected(fn_type&& scenario) {
     ruvia::test::http_server_fixture server;
-    ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::event_loop_ref&, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::worker_ref&, const ruvia::worker_ref& worker) -> ruvia::task<void> {
         asio::ip::tcp::socket sock(io);
         bool expired = false;
         asio::steady_timer wd(io, 5s);

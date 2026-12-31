@@ -14,6 +14,7 @@
 #include "ruvia/db_command_set.h"
 #include "ruvia/db_result.h"
 #include "ruvia/lifetimebound.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -57,12 +58,12 @@ private:
     db_stream_result() noexcept;
     db_stream_result(detail::db_pool_ref_type client, std::size_t slot, std::vector<std::string> column_names, operation_options options);
     void reset() noexcept;
-    void bind_capability_scope(::ruvia::capability_scope& scope, request_io_metrics* io_metrics, std::unique_ptr<const linked_operation_options> request_link, stop_token request_stop);
+    void bind_capability_scope(::ruvia::capability_scope& scope, request_io_metrics* io_metrics, optional_operation_link request_link, stop_token request_stop);
     void attach_write_invalidation(detail::db_query_cache_state* cache, detail::db_write_set&& writes) noexcept;
     void expire_capability() noexcept;
 
     // Declared before state_: the lease token links through it until state_ dies.
-    std::unique_ptr<const linked_operation_options> request_link_;
+    optional_operation_link request_link_;
     stop_token request_stop_{};
     state_owner_type state_;
     request_io_metrics* io_metrics_{nullptr};

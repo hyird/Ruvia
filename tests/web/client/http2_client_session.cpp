@@ -30,7 +30,6 @@
 #include "http_client_fixture.h"
 #include "http_client_result.h"
 #include "http_server_fixture.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http1_server_request.h"
 #include "ruvia/http1_server_response.h"
@@ -45,6 +44,7 @@
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
 #include "ruvia/websocket_handshake.h"
+#include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
 
@@ -402,7 +402,7 @@ TEST(Ruvia, http_client_alpn_renegotiates_after_http2_disconnect_and_closes_on_m
         cfg.tls_.ca_file_ = identity.ca_file_;
         cfg.connection_limits_.max_open_ = 1;
     },
-        [&](ruvia::http_client& negotiate_client, scripted_origin& origin, const ruvia::event_loop_ref& loop) -> ruvia::task<void> {
+        [&](ruvia::http_client& negotiate_client, scripted_origin& origin, const ruvia::worker_ref& loop) -> ruvia::task<void> {
         auto first = unwrap_client(co_await negotiate_client.executor().get("/first").send());
         EXPECT_TRUE(first.protocol_version() == ruvia::http_protocol_version::http2 && response_text(unwrap_client(co_await first.bytes())) == "h2-ok");
         auto second = unwrap_client(co_await negotiate_client.executor().get("/second").send());

@@ -248,14 +248,14 @@ void contract_redis_install_routes(ruvia::routes& r) {
 TEST(Ruvia, redis_client_config_validation) {
     using namespace std::chrono_literals;
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::event_loop_attachment worker(io);
-    EXPECT_THROW((void)ruvia::redis_client(worker.loop(), {.port_ = 0}), std::invalid_argument);
+    ruvia::worker_attachment worker(io);
+    EXPECT_THROW((void)ruvia::redis_client(worker.worker(), {.port_ = 0}), std::invalid_argument);
     static_assert(std::same_as<decltype(ruvia::redis_config{}.tls_.mode_), ruvia::client_tls_mode>);
     for (const auto field : {&ruvia::redis_config::connect_timeout_, &ruvia::redis_config::command_timeout_, &ruvia::redis_config::acquire_timeout_, &ruvia::redis_config::subscription_ping_interval_}) {
         ruvia::redis_config cfg{.tls_ = {.mode_ = ruvia::client_tls_mode::disabled}};
         for (const auto invalid : {0ms, -1ms}) {
             cfg.*field = invalid;
-            EXPECT_THROW((void)ruvia::redis_client(worker.loop(), cfg), std::invalid_argument);
+            EXPECT_THROW((void)ruvia::redis_client(worker.worker(), cfg), std::invalid_argument);
         }
     }
 }
@@ -263,7 +263,7 @@ TEST(Ruvia, redis_client_config_validation) {
 TEST(Ruvia, redis_blocking_timeout_cancellation_and_command_grammar) {
     using namespace std::chrono_literals;
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::event_loop_attachment worker(io);
+    ruvia::worker_attachment worker(io);
     ruvia::redis_config config;
     config.command_timeout_ = 1ms;
     ruvia::test::with_connected_redis_client(worker, config, [](ruvia::redis_client& client) -> ruvia::task<void> {
@@ -333,11 +333,10 @@ TEST(Ruvia, redis_request_cancellation_preserved_with_user_token) {
     using namespace std::chrono_literals;
     for (const bool pipeline : {false, true}) {
         decltype(auto) io = ruvia::test::new_test_io_context();
-        ruvia::event_loop_attachment attachment(io);
+        ruvia::worker_attachment attachment(io);
         ruvia::test::tcp_port_reservation port(io);
         ruvia::test::with_connected_redis_client(attachment, {}, [&](ruvia::redis_client& client) -> ruvia::task<void> {
-            const auto loop = attachment.loop();
-            const auto worker = loop.worker();
+            const auto worker = attachment.worker();
             ruvia::stop_source user, done;
             bool waiting = false;
             std::optional<bool> by_request;
@@ -359,7 +358,7 @@ TEST(Ruvia, redis_request_cancellation_preserved_with_user_token) {
                 co_return ruvia::response::text("done");
             });
             routes.freeze();
-            ruvia::http_server server(loop, {.request_stream_ = [&routes](ruvia::request_stream& s) {
+            ruvia::http_server server(worker, {.request_stream_ = [&routes](ruvia::request_stream& s) {
                 return routes.dispatch(s);
             }});
             server.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port(), .dispatch_ = ruvia::http_dispatch::request_stream}});
@@ -454,8 +453,8 @@ TEST(Ruvia, redis_executor_xread_and_info_encode_decode_and_route_blocking_pool)
     const std::string info_all = "# Server\r\nredis_version:7.0.0\r\n", info_mem = "# Memory\r\nused_memory:1024\r\n";
     two_pool_redis_peer peer({srep(""), srep(""), ruvia::test::redis_bulk_reply(info_all), ruvia::test::redis_bulk_reply(info_mem), ruvia::test::redis_bulk_reply(info_mem)}, {"$-1\r\n", srep("streamA")});
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::event_loop_attachment worker(io);
-    ruvia::redis_client client(worker.loop(), {.host_ = "127.0.0.1", .port_ = peer.port(), .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1, .blocking_pool_size_per_worker_ = 1});
+    ruvia::worker_attachment worker(io);
+    ruvia::redis_client client(worker.worker(), {.host_ = "127.0.0.1", .port_ = peer.port(), .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1, .blocking_pool_size_per_worker_ = 1});
     ruvia::test::drive_backend_client(worker, client, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.executor();
         const std::array<ruvia::redis_stream_read_view, 0> empty{};
@@ -487,9 +486,9 @@ TEST(Ruvia, redis_pool_shared_pipeline_drains_cancelled_head_and_middle_reply) {
     using namespace std::chrono_literals;
     for (const bool raw_head : {true, false}) {
         decltype(auto) io = ruvia::test::new_test_io_context();
-        ruvia::event_loop_attachment worker(io);
+        ruvia::worker_attachment worker(io);
         batch_wave_redis_peer peer(4);
-        ruvia::redis_client client(worker.loop(), ruvia::test::redis_peer_config(peer.port()));
+        ruvia::redis_client client(worker.worker(), ruvia::test::redis_peer_config(peer.port()));
         std::array<std::optional<std::string>, 4> values{};
         std::array<std::optional<std::error_code>, 2> cancelled{};
         std::optional<std::string> after;
@@ -556,8 +555,8 @@ TEST(Ruvia, redis_host_install_bind_and_error_contracts) {
     const auto r0 = cleared.dispatch(ruvia::test_request::get("/contract-redis-install/default"));
     EXPECT_TRUE(r0.status() == ruvia::http_status::ok && r0.body() == "not_configured");
     scripted_redis_peer peer({"$10\r\nbound-pong\r\n"});
-    ruvia::worker_pool pool({.loop_count_ = 1});
-    auto loop = pool.loop(0);
+    ruvia::worker_pool pool({.worker_count_ = 1});
+    auto loop = pool.worker(0);
     ruvia::redis_client client(loop, ruvia::test::redis_peer_config(peer.port()));
     pool.start();
     loop.submit(client.connect()).take_value().take_value();
@@ -576,9 +575,9 @@ TEST(Ruvia, redis_watched_transaction_lifecycle_faults_and_isolation) {
     using namespace std::chrono_literals;
     {
         decltype(auto) io = ruvia::test::new_test_io_context();
-        ruvia::event_loop_attachment worker(io);
+        ruvia::worker_attachment worker(io);
         scripted_redis_peer peer({"+OK\r\n", "$2\r\n10\r\n", "+OK\r\n", "+QUEUED\r\n", "*1\r\n+OK\r\n", "+OK\r\n", "$2\r\n11\r\n", "+OK\r\n", "+QUEUED\r\n", "*1\r\n:12\r\n", "+OK\r\n", "+OK\r\n", "+QUEUED\r\n", "*-1\r\n", "+OK\r\n", "+OK\r\n", "+QUEUED\r\n", "*-1\r\n", "+OK\r\n", "$2\r\n12\r\n", "+OK\r\n", "$5\r\nreuse\r\n", "+OK\r\n", "+OK\r\n", "+OK\r\n", "$2\r\nok\r\n", "+OK\r\n"});
-        ruvia::redis_client client(worker.loop(), ruvia::test::redis_peer_config(peer.port()));
+        ruvia::redis_client client(worker.worker(), ruvia::test::redis_peer_config(peer.port()));
         ruvia::test::drive_backend_client(worker, client, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
             const auto redis = connected.executor().with_options({.timeout_ = 5s});
             EXPECT_TRUE(co_await redis.in_watched_transaction("k", [](ruvia::redis_watch_session& tx) -> ruvia::task<void> {

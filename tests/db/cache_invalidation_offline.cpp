@@ -284,13 +284,13 @@ private:
 template <typename fn_t>
 void run_with_redis_cache(redis_store_peer& rpeer, const ruvia::db_config& dcfg, fn_t&& fn, ruvia::db_cache_config ccfg = {}, std::optional<ruvia::positive_size> max_rep = ruvia::redis_config{}.max_reply_bytes_) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::event_loop_attachment att(io);
+    ruvia::worker_attachment att(io);
     auto rcfg = ruvia::test::redis_peer_config(rpeer.port());
     rcfg.max_reply_bytes_ = max_rep;
-    ruvia::redis_client rc(att.loop(), rcfg);
+    ruvia::redis_client rc(att.worker(), rcfg);
     ruvia::test::drive_backend_client(att, rc, [&](ruvia::redis_client& connected_rc) -> ruvia::task<void> {
         auto store = connected_rc.executor();
-        ruvia::db_client db(att.loop(), dcfg, store, ccfg);
+        ruvia::db_client db(att.worker(), dcfg, store, ccfg);
         auto run = [&](ruvia::db_client& connected_db) -> ruvia::task<void> {
             co_await fn(connected_db, store);
         };
@@ -304,7 +304,7 @@ void run_with_redis_cache(redis_store_peer& rpeer, const ruvia::db_config& dcfg,
 TEST(Ruvia, db_query_result_cache_memory_shared_lifetime_limits_and_expiration) {
     using namespace ruvia;
     EXPECT_THROW((void)make_memory_query_cache_store({.capacity_ = 0}), std::invalid_argument);
-    test::run_on_loop([](const event_loop_ref&, const worker_ref& worker) -> task<void> {
+    test::run_on_loop([](const worker_ref& worker) -> task<void> {
         auto store = make_memory_query_cache_store({.capacity_ = 2, .shard_count_ = 1, .max_entry_bytes_ = 4});
         EXPECT_THROW((void)store->compare_and_set("a", "v", std::chrono::milliseconds::zero(), {}), std::invalid_argument);
         std::string key = "a", payload("a\0bc", 4);
@@ -337,7 +337,7 @@ TEST(Ruvia, db_query_result_cache_memory_shared_lifetime_limits_and_expiration) 
 
 TEST(Ruvia, db_query_result_cache_memory_fences_delayed_writes_and_keeps_generations) {
     using namespace ruvia;
-    test::run_on_loop([](const event_loop_ref&) -> task<void> {
+    test::run_on_loop([](const worker_ref&) -> task<void> {
         const auto store = make_memory_query_cache_store({.capacity_ = 1});
         const std::string_view key_views[]{"table:a", "table:b"};
         const std::vector<std::string> keys{"table:a", "table:b"};
@@ -368,7 +368,7 @@ TEST(Ruvia, db_query_result_cache_memory_fences_delayed_writes_and_keeps_generat
 
 TEST(Ruvia, db_query_result_cache_memory_cold_snapshot_owns_inputs_and_observes_start_time) {
     using namespace ruvia;
-    test::run_on_loop([](const event_loop_ref&) -> task<void> {
+    test::run_on_loop([](const worker_ref&) -> task<void> {
         auto store = make_memory_query_cache_store();
         auto pending = [&] {
             const std::string name = "records", key = "page";
@@ -393,7 +393,7 @@ TEST(Ruvia, db_query_result_cache_memory_cross_worker_atomic_snapshots) {
     const auto writer = [&start, &store, &keys, &key_views] {
         start.arrive_and_wait();
         bool consistent = true;
-        test::run_on_loop([&store, &keys, &key_views, &consistent](const event_loop_ref&) -> task<void> {
+        test::run_on_loop([&store, &keys, &key_views, &consistent](const worker_ref&) -> task<void> {
             for (std::size_t index = 0; index < 64; ++index) {
                 co_await store->advance_generations(keys);
                 const auto snapshot = store->get_shared(std::nullopt, key_views).value();
@@ -480,11 +480,11 @@ TEST(Ruvia, db_query_result_cache_redis_store_faults_fencing_and_affinity) {
         redis_store_peer rp;
         peer_type peer(std::vector<std::vector<peer_type::postgres_reply>>{{{.rows_ = {"stale"}, .deferred_ = true}, {.rows_ = {"fresh"}}}, {}});
         decltype(auto) io = test::new_test_io_context();
-        event_loop_attachment att(io);
-        redis_client rc(att.loop(), test::redis_peer_config(rp.port()));
+        worker_attachment att(io);
+        redis_client rc(att.worker(), test::redis_peer_config(rp.port()));
         test::drive_backend_client(att, rc, [&](redis_client& connected) -> task<void> {
-            db_client reader(att.loop(), peer.config(), connected.executor(), db_cache_config{});
-            db_client inv(att.loop(), peer.config(), connected.executor(), db_cache_config{});
+            db_client reader(att.worker(), peer.config(), connected.executor(), db_cache_config{});
+            db_client inv(att.worker(), peer.config(), connected.executor(), db_cache_config{});
             auto r_run = [&](db_client&) -> task<void> {
                 auto i_run = [&](db_client&) -> task<void> {
                     read_outcome before;
@@ -515,7 +515,7 @@ TEST(Ruvia, db_query_result_cache_redis_store_faults_fencing_and_affinity) {
             co_await test::exercise_backend_client(reader, r_run);
             if (by_clear) {
                 peer_type idle(peer_type::protocol::postgresql, false);
-                db_client cancelling(att.loop(), idle.config(), connected.executor(), db_cache_config{});
+                db_client cancelling(att.worker(), idle.config(), connected.executor(), db_cache_config{});
                 auto c_run = [&](db_client& c) -> task<void> {
                     rp.stall_next_read([&c] {
                         c.request_stop();
@@ -536,9 +536,9 @@ TEST(Ruvia, db_query_result_cache_redis_store_faults_fencing_and_affinity) {
     // 3. The last client reference can drop off-worker before or after worker cleanup.
     for (const bool await_shutdown : {false, true}) {
         redis_store_peer rp;
-        worker_pool loops({.loop_count_ = 1});
+        worker_pool loops({.worker_count_ = 1});
         loops.start();
-        auto loop = loops.loop(0);
+        auto loop = loops.worker(0);
         redis_client rc(loop, test::redis_peer_config(rp.port()));
         loop.submit([](redis_client& c) -> task<void> {
             co_await c.connect();
@@ -548,7 +548,7 @@ TEST(Ruvia, db_query_result_cache_redis_store_faults_fencing_and_affinity) {
         std::optional<redis_executor> off_exec;
         std::unique_ptr<db_client> unstarted;
         db_config dcfg{.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(5432), .username_ = "test", .database_ = "test"};
-        loop.submit([](event_loop_ref l, redis_client& c, const db_config& cfg, std::optional<redis_executor>& oe, std::unique_ptr<db_client>& ud) -> task<void> {
+        loop.submit([](worker_ref l, redis_client& c, const db_config& cfg, std::optional<redis_executor>& oe, std::unique_ptr<db_client>& ud) -> task<void> {
             oe.emplace(c.executor());
             ud = std::make_unique<db_client>(l, cfg, *oe, db_cache_config{});
             co_return;
@@ -661,11 +661,11 @@ TEST(Ruvia, db_query_result_cache_singleflight_and_remote_invalidation_races) {
     for (const auto mode : {path::rejected_cas, path::oversized, path::missing_snapshot, path::delayed_cas_reply}) {
         peer_type peer(std::vector<std::vector<peer_type::postgres_reply>>{{{.rows_ = {"old"}, .deferred_ = true}, {.rows_ = {"new"}}}, {}});
         decltype(auto) io = test::new_test_io_context();
-        event_loop_attachment att(io);
+        worker_attachment att(io);
         auto store = std::make_shared<memory_query_cache_store>(mode == path::oversized ? std::optional<std::size_t>(0) : std::nullopt);
         store->fail_next_generation_read_ = mode == path::missing_snapshot;
-        db_client reader(att.loop(), peer.config(), store, db_cache_config{.ignore_errors_ = mode == path::missing_snapshot});
-        db_client writer(att.loop(), peer.config(), store, db_cache_config{});
+        db_client reader(att.worker(), peer.config(), store, db_cache_config{.ignore_errors_ = mode == path::missing_snapshot});
+        db_client writer(att.worker(), peer.config(), store, db_cache_config{});
         test::drive_backend_client(att, reader, [&](db_client&) -> task<void> {
             auto run = [&](db_client&) -> task<void> {
                 const auto db = reader.executor().with_options({.timeout_ = std::chrono::seconds(5)});
@@ -832,8 +832,8 @@ TEST(Ruvia, db_query_result_cache_store_tags_cte_drain_and_decimal_roundtrip) {
             {{.rows_ = {"first"}}, {.rows_ = {"coalesced"}, .deferred_ = true}, {.rows_ = {std::string(128, 'z')}}, {.rows_ = {"uncached"}}, {.rows_ = {"tagged"}}, {.column_ = "count", .rows_ = {"4"}}, {.rows_ = {"refreshed"}}, {.column_ = "count", .rows_ = {"5"}}, {.rows_ = {"ambig"}}, {.rows_ = {"cte0"}}, {.rows_ = {"cte1"}}, {.column_ = "", .command_ = "TRUNCATE TABLE"}, {.rows_ = {"cte2"}}, {.rows_ = {"warm"}}, {.rows_ = {"tag"}}, {.rows_ = {"rm"}}, {.column_ = "", .command_ = "UPDATE 1"}, {.column_ = "amount", .type_ = 1700, .rows_ = {"-12345678901234567890.12345678", "0.0000", "42"}}});
         {
             decltype(auto) io = test::new_test_io_context();
-            event_loop_attachment att(io);
-            EXPECT_THROW((void)db_client(att.loop(), peer.config(), std::shared_ptr<db_query_cache_store>{}, db_cache_config{}), std::invalid_argument);
+            worker_attachment att(io);
+            EXPECT_THROW((void)db_client(att.worker(), peer.config(), std::shared_ptr<db_query_cache_store>{}, db_cache_config{}), std::invalid_argument);
         }
         auto store = std::make_shared<memory_query_cache_store>();
         run_cached_client(peer.config(), store, db_cache_config{.ignore_errors_ = true}, [&](db_client& c) -> task<void> {
@@ -1307,8 +1307,8 @@ TEST(Ruvia, borrowed_client_overlay_falls_back_to_host_db_capability) {
     peer_type p1({{.rows_ = {"host-default"}}}, peer_type::after_startup::idle), p2({{.rows_ = {"host-named"}}}, peer_type::after_startup::idle), p3({{.rows_ = {"borrowed-custom"}}}, peer_type::after_startup::idle);
     const auto c1 = p1.config(db_driver::mariadb), c2 = p2.config(db_driver::mariadb), c3 = p3.config(db_driver::mariadb);
 #endif
-    worker_pool pool({.loop_count_ = 1});
-    auto loop = pool.loop(0);
+    worker_pool pool({.worker_count_ = 1});
+    auto loop = pool.worker(0);
     db_client borrowed(loop, c3);
     pool.start();
     loop.submit(borrowed.connect()).take_value().take_value();
@@ -1326,7 +1326,7 @@ TEST(Ruvia, borrowed_client_overlay_falls_back_to_host_db_capability) {
 
 TEST(Ruvia, db_query_result_cache_memory_bounds_generation_keys_monotonically) {
     using namespace ruvia;
-    test::run_on_loop([](const event_loop_ref&) -> task<void> {
+    test::run_on_loop([](const worker_ref&) -> task<void> {
         const auto store = make_memory_query_cache_store({.capacity_ = 16, .shard_count_ = 1, .max_generation_keys_ = 2});
         const std::vector<std::string> g1{"g1"};
         const std::vector<std::string> g2{"g2"};

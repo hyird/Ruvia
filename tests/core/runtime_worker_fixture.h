@@ -8,7 +8,6 @@
 #include <gtest/gtest.h>
 
 #include "handoff_fixture.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_pool.h"
 #include "ruvia/worker_ref.h"
@@ -18,10 +17,10 @@ namespace ruvia::test::runtime_worker {
 
 using ruvia::test::payload_tracker;
 
-// The caller retains the loop and observes the result only after the owner joins.
-[[nodiscard]] inline event_loop_stop_registration watch_stop_owner(const event_loop_ref& loop, bool& on_owner) {
-    return loop.on_stop([&loop, &on_owner]() -> task<void> {
-        on_owner = loop.worker().is_current();
+// The caller retains the worker and observes the result only after the owner joins.
+[[nodiscard]] inline worker_stop_registration watch_stop_owner(const worker_ref& worker, bool& on_owner) {
+    return worker.on_stop([&worker, &on_owner]() -> task<void> {
+        on_owner = worker.is_current();
         co_return;
     });
 }

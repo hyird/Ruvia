@@ -428,14 +428,14 @@ http_server_fixture::server_runtime& http_server_fixture::shared_runtime(const s
 namespace {
 
 [[nodiscard]] worker_pool_options normalize_standalone_workers(worker_pool_options options) {
-    if (options.loop_count_ == 0) {
-        options.loop_count_ = 1;
+    if (options.worker_count_ == 0) {
+        options.worker_count_ = 1;
     }
     return options;
 }
 
-task<void> start_standalone_server(event_loop_ref loop, standalone_server_runner::router_setup& setup_router, standalone_server_options& options, listen_config listener, std::unique_ptr<router>& router_out, std::unique_ptr<http_server>& server_out) {
-    router_out = std::make_unique<router>(loop.worker());
+task<void> start_standalone_server(worker_ref worker, standalone_server_runner::router_setup& setup_router, standalone_server_options& options, listen_config listener, std::unique_ptr<router>& router_out, std::unique_ptr<http_server>& server_out) {
+    router_out = std::make_unique<router>(worker);
     if (setup_router) {
         setup_router(*router_out);
     }
@@ -443,7 +443,7 @@ task<void> start_standalone_server(event_loop_ref loop, standalone_server_runner
     options.callbacks_.request_stream_ = [r = router_out.get()](request_stream& stream) {
         return r->dispatch(stream);
     };
-    server_out = std::make_unique<http_server>(loop, std::move(options.callbacks_), std::move(options.server_));
+    server_out = std::make_unique<http_server>(worker, std::move(options.callbacks_), std::move(options.server_));
     if (options.trusted_proxies_) {
         server_out->set_trusted_proxies(std::move(*options.trusted_proxies_));
     }
@@ -480,12 +480,12 @@ standalone_server_runner::standalone_server_runner(router_setup setup_router, st
         listener = {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = endpoint_.port()}};
     }
     pool_.start();
-    const auto loop = pool_.loop(0);
+    const auto worker = pool_.worker(0);
     try {
-        loop.submit(start_standalone_server(loop, setup_router, options, std::move(listener), router_, server_)).take_value().take_value();
+        worker.submit(start_standalone_server(worker, setup_router, options, std::move(listener), router_, server_)).take_value().take_value();
     } catch (...) {
         try {
-            loop.submit(shutdown_standalone_server(server_, router_)).take_value().take_value();
+            worker.submit(shutdown_standalone_server(server_, router_)).take_value().take_value();
         } catch (...) {
         }
         pool_.request_stop();
@@ -523,10 +523,10 @@ void standalone_server_runner::shutdown() {
         return;
     }
     shut_down_ = true;
-    const auto loop = pool_.loop(0);
+    const auto worker = pool_.worker(0);
     std::exception_ptr failure;
     try {
-        loop.submit(shutdown_standalone_server(server_, router_)).take_value().take_value();
+        worker.submit(shutdown_standalone_server(server_, router_)).take_value().take_value();
     } catch (...) {
         failure = std::current_exception();
     }

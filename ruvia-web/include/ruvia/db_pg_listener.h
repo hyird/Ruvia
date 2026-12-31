@@ -9,7 +9,6 @@
 #include <string_view>
 
 #include "ruvia/db_config.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
@@ -37,7 +36,7 @@ struct pg_notification final {
 // connect / subscription operations fail with backend_error_code::closing.
 class pg_listener final {
 public:
-    pg_listener(event_loop_ref loop, const db_config& config);
+    pg_listener(worker_ref worker, const db_config& config);
     ~pg_listener();
 
     pg_listener(const pg_listener&) = delete;

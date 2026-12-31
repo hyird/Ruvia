@@ -26,7 +26,6 @@
 #include "http_server_fixture.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_content_coding.h"
@@ -35,6 +34,7 @@
 #include "ruvia/routes.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
+#include "ruvia/worker_ref.h"
 #include "worker_task_fixture.h"
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_frame.h"
@@ -310,7 +310,7 @@ TEST(Ruvia, http2_compression_ws_failure_and_overlapping_decode) {
         const std::string plain(96 * 1024, 'x');
         auto enc = ruvia::encode_http_content(ruvia::http_content_coding::gzip, plain, {.max_encoded_bytes_ = plain.size()});
         ASSERT_TRUE(enc);
-        ruvia::test::run_on_loop([&](const ruvia::event_loop_ref& loop) -> ruvia::task<void> {
+        ruvia::test::run_on_loop([&](const ruvia::worker_ref& loop) -> ruvia::task<void> {
             const std::string url = "http://127.0.0.1:" + std::to_string(server.endpoint().port());
             ruvia::http_client client(loop, {.base_url_ = url, .versions_ = {.http1_ = false}});
             auto resp = (co_await client.executor().post("/comp-overlap").set_header("Content-Encoding", "gzip").body(std::move(*enc)).send()).value();
@@ -333,7 +333,7 @@ TEST(Ruvia, http1_awaited_shared_response_counts_the_encoded_body) {
             sent = co_await c.response().send(ruvia::response::text(std::move(cache)));
         });
     },
-        {.server_ = compressing_server(), .workers_ = {.loop_count_ = 1, .blocking_pool_ = &blocking}});
+        {.server_ = compressing_server(), .workers_ = {.worker_count_ = 1, .blocking_pool_ = &blocking}});
     const auto wire = fetch(server.endpoint(), req_str("GET", "/cached", "Accept-Encoding: gzip\r\n"));
     server.finish();
     const auto body = response_body(wire);

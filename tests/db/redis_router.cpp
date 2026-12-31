@@ -45,7 +45,7 @@ ruvia::task<std::pair<std::string, std::string>> http_get(ruvia::http_client& cl
     co_return std::pair<std::string, std::string>(body ? body->text() : std::string_view{}, std::move(sc));
 }
 
-ruvia::task<void> run_router_lending(asio::io_context& io, ruvia::event_loop_ref loop, ruvia::worker_ref worker, std::uint16_t redis_port) {
+ruvia::task<void> run_router_lending(asio::io_context& io, ruvia::worker_ref loop, ruvia::worker_ref worker, std::uint16_t redis_port) {
     using namespace std::chrono_literals;
     ruvia::test::tcp_port_reservation port(io);
     ruvia::redis_client redis(loop, {.host_ = "127.0.0.1", .port_ = redis_port, .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1, .connect_timeout_ = 2s, .command_timeout_ = 2s});
@@ -124,7 +124,7 @@ ruvia::task<void> run_router_lending(asio::io_context& io, ruvia::event_loop_ref
 
 TEST(Ruvia, public_router_lends_borrowed_clients_and_state_to_session_middleware) {
     ruvia::test::redis_session_store_peer peer;
-    ruvia::test::run_on_loop([p = peer.port()](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) {
+    ruvia::test::run_on_loop([p = peer.port()](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) {
         return run_router_lending(io, loop, worker, p);
     });
 }

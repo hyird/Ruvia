@@ -20,7 +20,7 @@ struct http_registry_factory final {
     std::vector<detail::http_client_definition_type> definitions_;
 
     [[nodiscard]] std::unique_ptr<detail::http_client_registry> operator()(const worker_capability_context& context) const {
-        return std::make_unique<detail::http_client_registry>(asio_context(context.loop_), context.loop_.worker(), definitions_, detail::make_http_client_worker_services(context.http_client_worker_));
+        return std::make_unique<detail::http_client_registry>(asio_context(context.worker_), context.worker_, definitions_, detail::make_http_client_worker_services(context.http_client_worker_));
     }
 };
 

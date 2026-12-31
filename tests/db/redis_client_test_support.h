@@ -195,10 +195,10 @@ private:
 
 template <typename task_factory>
 inline void run_redis_on_pool(const ruvia::redis_config& cfg, task_factory&& make_task) {
-    ruvia::worker_pool pool({.loop_count_ = 1});
-    ruvia::redis_client client(pool.loop(0), cfg);
+    ruvia::worker_pool pool({.worker_count_ = 1});
+    ruvia::redis_client client(pool.worker(0), cfg);
     pool.start();
-    pool.loop(0).submit(make_task(client)).take_value().take_value();
+    pool.worker(0).submit(make_task(client)).take_value().take_value();
     pool.request_stop();
     pool.join();
 }
@@ -206,9 +206,9 @@ inline void run_redis_on_pool(const ruvia::redis_config& cfg, task_factory&& mak
 template <typename exercise_type>
 inline std::vector<std::vector<std::string>> with_scripted_redis(std::vector<std::string> replies, exercise_type&& exercise, std::optional<ruvia::redis_protocol_version> protocol = {}, std::chrono::milliseconds reply_delay = {}) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::event_loop_attachment worker(io);
+    ruvia::worker_attachment worker(io);
     scripted_redis_peer peer(std::move(replies), reply_delay);
-    ruvia::redis_client client(worker.loop(), ruvia::test::redis_peer_config(peer.port(), protocol));
+    ruvia::redis_client client(worker.worker(), ruvia::test::redis_peer_config(peer.port(), protocol));
     ruvia::test::drive_backend_client(worker, client, std::forward<exercise_type>(exercise));
     reply_delay.count() > 0 ? peer.stop() : peer.join();
     return peer.commands();
@@ -221,20 +221,20 @@ inline void with_live_redis_commands(exercise_type exercise) {
         GTEST_SKIP() << "Set RUVIA_REDIS_COMMANDS_PORT to an isolated Redis instance";
     }
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::event_loop_attachment worker(io);
+    ruvia::worker_attachment worker(io);
     const ruvia::redis_config cfg{.port_ = *port, .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1, .blocking_pool_size_per_worker_ = 1, .command_timeout_ = std::chrono::seconds(1)};
-    ruvia::redis_client client(worker.loop(), cfg);
+    ruvia::redis_client client(worker.worker(), cfg);
     if constexpr (std::invocable<exercise_type&, ruvia::redis_client&, ruvia::redis_client&>) {
         ruvia::test::drive_backend_client(worker, client, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
-            ruvia::redis_client peer(worker.loop(), cfg);
+            ruvia::redis_client peer(worker.worker(), cfg);
             auto with_peer = [&](ruvia::redis_client& p) {
                 return exercise(connected, p);
             };
             co_await ruvia::test::exercise_backend_client(peer, with_peer);
         });
-    } else if constexpr (std::invocable<exercise_type&, ruvia::redis_client&, ruvia::event_loop_ref, const ruvia::redis_config&>) {
+    } else if constexpr (std::invocable<exercise_type&, ruvia::redis_client&, ruvia::worker_ref, const ruvia::redis_config&>) {
         ruvia::test::drive_backend_client(worker, client, [&](ruvia::redis_client& connected) {
-            return exercise(connected, worker.loop(), cfg);
+            return exercise(connected, worker.worker(), cfg);
         });
     } else {
         ruvia::test::drive_backend_client(worker, client, exercise);

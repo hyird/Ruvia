@@ -14,11 +14,12 @@
 #include <gtest/gtest.h>
 
 #include "db_pipeline_harness.h"
+#include "ruvia/asio_bridge.h"
 #include "ruvia/db_client.h"
 #include "ruvia/db_pipeline.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task_group.h"
+#include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
 #include "worker_task_fixture.h"
 
@@ -226,8 +227,8 @@ TEST(Ruvia, db_postgresql_stream_lifecycle_utc_params_and_rejected_streams) {
         peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::reaccept,
             {{.error_ = "div0", .sql_state_ = "22012", .hold_ = 1, .ready_after_hold_ = true}, {.rows_ = {"reconnected"}}});
         decltype(auto) io = test::new_test_io_context();
-        event_loop_attachment att(io);
-        db_client client(att.loop(), peer.config());
+        worker_attachment att(io);
+        db_client client(att.worker(), peer.config());
         stop_source stop;
         test::drive_backend_client(att, client, [&](db_client& connected) -> task<void> {
             const auto db = connected.executor().with_options({.timeout_ = 5s});

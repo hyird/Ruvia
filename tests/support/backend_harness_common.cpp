@@ -46,10 +46,10 @@ std::optional<std::uint16_t> backend_port(const char* variable) {
     return port;
 }
 
-void drive_backend_task(event_loop_attachment& attachment, task<void> operation) {
-    const auto loop = attachment.loop();
-    auto completed = loop.submit(std::move(operation)).take_value();
-    auto& io = ruvia::asio_context(loop);
+void drive_backend_task(worker_attachment& attachment, task<void> operation) {
+    const auto worker = attachment.worker();
+    auto completed = worker.submit(std::move(operation)).take_value();
+    auto& io = ruvia::asio_context(worker);
     io.restart();
     std::jthread runner([&attachment] {
         attachment.run();
@@ -60,12 +60,12 @@ void drive_backend_task(event_loop_attachment& attachment, task<void> operation)
     std::move(completed).take_value();
 }
 
-void retire_backend_attachment(event_loop_attachment& attachment) {
-    auto loop = attachment.loop();
-    if (!loop.worker().valid()) {
+void retire_backend_attachment(worker_attachment& attachment) {
+    auto worker = attachment.worker();
+    if (!worker.valid()) {
         return;
     }
-    auto& io = ruvia::asio_context(loop);
+    auto& io = ruvia::asio_context(worker);
     attachment.request_stop();
     io.restart();
     attachment.run();

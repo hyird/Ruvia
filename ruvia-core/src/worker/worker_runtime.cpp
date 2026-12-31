@@ -16,11 +16,10 @@
 #include <asio/io_context.hpp>
 
 #include "cancellation/worker_stop_chain.h"
-#include "event_loop/event_loop_state.h"
 #include "event_loop/runtime_thread.h"
+#include "event_loop/worker_loop_gate.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/detail/worker_capacity.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/worker_ref.h"
@@ -90,7 +89,7 @@ public:
     struct stop_coordination final {
         bool dispatching_{false};
         std::thread::id dispatch_thread_{};
-        std::shared_ptr<detail::event_loop_state> loop_;
+        std::shared_ptr<detail::worker_loop_gate> gate_;
         bool admission_delegated_{false};
 
         [[nodiscard]] bool dispatching_on_current_thread() const noexcept {
@@ -135,6 +134,44 @@ public:
             }
         },
         });
+    }
+
+    void init_loop_gate() {
+        auto gate = std::make_shared<detail::worker_loop_gate>(
+            *dispatcher_,
+            worker_,
+            detail::worker_loop_gate_hooks{
+                .request_stop_ = [weak = weak_from_this()]() noexcept {
+                    if (const auto self = weak.lock()) {
+                        self->request_stop();
+                    }
+                },
+                .finalize_ = [weak = weak_from_this()]() noexcept {
+                    if (const auto self = weak.lock()) {
+                        self->finish_loop_stop_admission();
+                    }
+                },
+                .failure_sink_ = [weak = weak_from_this()](std::exception_ptr failure) noexcept {
+                    if (const auto self = weak.lock()) {
+                        (void)self->fail(std::move(failure));
+                    } else {
+                        report_unhandled_failure("worker runtime", std::move(failure));
+                    }
+                },
+            });
+        dispatcher_->bind_loop_gate(gate);
+        stop_coord_.gate_ = gate;
+        gate->install_shutdown_registration();
+    }
+
+    void finish_loop_stop_admission() noexcept {
+        {
+            const std::lock_guard lock(mutex_);
+            if (!std::exchange(stop_coord_.admission_delegated_, false)) {
+                return;
+            }
+        }
+        run_stop_admission();
     }
 
     ~impl_type() {
@@ -236,7 +273,7 @@ public:
     }
 
     [[nodiscard]] std::exception_ptr retire_owner() noexcept {
-        std::shared_ptr<detail::event_loop_state> retired_loop;
+        std::shared_ptr<detail::worker_loop_gate> retired_gate;
         std::exception_ptr unobserved_failure;
         bool retire_failure_hook = false;
         {
@@ -245,7 +282,7 @@ public:
             condition_.wait(lock, [this] {
                 return failure_.hook_settled_on_current_thread();
             });
-            retired_loop = std::move(stop_coord_.loop_);
+            retired_gate = std::move(stop_coord_.gate_);
             retire_failure_hook = !failure_.hook_claimed_;
             unobserved_failure = failure_.observed_ ? nullptr : std::exchange(failure_.error_, nullptr);
         }
@@ -257,7 +294,7 @@ public:
         if (retire_failure_hook) {
             hooks_.failure_ = nullptr;
         }
-        retired_loop.reset();
+        retired_gate.reset();
         return unobserved_failure;
     }
 
@@ -269,18 +306,15 @@ public:
         return state_.load(std::memory_order_relaxed);
     }
 
-    // Owner thread, once, from the stop chain. A runtime with a loop first
-    // drains the loop's retirement gate, which then resumes via
-    // finish_loop_stop_admission().
     void begin_stop_admission() noexcept {
-        std::shared_ptr<detail::event_loop_state> loop;
+        std::shared_ptr<detail::worker_loop_gate> gate;
         {
             const std::lock_guard lock(mutex_);
-            loop = stop_coord_.loop_;
-            stop_coord_.admission_delegated_ = loop != nullptr;
+            gate = stop_coord_.gate_;
+            stop_coord_.admission_delegated_ = gate != nullptr;
         }
-        if (loop) {
-            loop->complete_stop_admission();
+        if (gate) {
+            gate->complete_stop_admission();
             return;
         }
         run_stop_admission();
@@ -655,7 +689,9 @@ public:
 };
 
 worker_runtime::worker_runtime(worker_runtime_options options) :
-    impl_(std::make_shared<impl_type>(detail::worker_queue_capacity(options.queue_capacity_), options.io_policy_, options.blocking_pool_)) {}
+    impl_(std::make_shared<impl_type>(detail::worker_queue_capacity(options.queue_capacity_), options.io_policy_, options.blocking_pool_)) {
+    impl_->init_loop_gate();
+}
 
 worker_runtime::~worker_runtime() {
     const auto impl = impl_;
@@ -837,49 +873,16 @@ const worker_ref& worker_runtime::worker() const& noexcept {
     return impl_->worker_;
 }
 
-event_loop_ref worker_runtime::loop() & {
+void worker_runtime::set_external_failure_sink(move_only_function<void(std::exception_ptr) noexcept> sink) {
     const auto impl = impl_;
+    std::shared_ptr<detail::worker_loop_gate> gate;
     {
         const std::lock_guard lock(impl->mutex_);
-        if (impl->stop_coord_.loop_) {
-            return event_loop_ref(impl->stop_coord_.loop_);
-        }
+        gate = impl->stop_coord_.gate_;
     }
-    auto created = std::make_shared<detail::event_loop_state>(*this);
-    created->failure_sink_ = [weak = impl->weak_from_this()](std::exception_ptr failure) noexcept {
-        if (const auto self = weak.lock()) {
-            (void)self->fail(std::move(failure));
-        } else {
-            report_unhandled_failure("worker runtime", std::move(failure));
-        }
-    };
-    {
-        const std::lock_guard lock(impl->mutex_);
-        if (impl->stop_coord_.loop_) {
-            return event_loop_ref(impl->stop_coord_.loop_);
-        }
-        impl->stop_coord_.loop_ = created;
+    if (gate) {
+        gate->set_failure_sink(std::move(sink));
     }
-    // A worker that already stops never notifies the loop; retire directly.
-    if (!impl->worker_.register_shutdown(created, &detail::event_loop_state::shutdown_registration_)) {
-        created->stop();
-    }
-    return event_loop_ref(std::move(created));
-}
-
-void worker_runtime::request_stop(const std::shared_ptr<impl_type>& impl) noexcept {
-    impl->request_stop();
-}
-
-void worker_runtime::finish_loop_stop_admission(const std::shared_ptr<impl_type>& impl) noexcept {
-    const auto self = impl;
-    {
-        const std::lock_guard lock(self->mutex_);
-        if (!std::exchange(self->stop_coord_.admission_delegated_, false)) {
-            return;
-        }
-    }
-    self->run_stop_admission();
 }
 
 detail::worker_dispatcher& worker_runtime::dispatcher() & noexcept {

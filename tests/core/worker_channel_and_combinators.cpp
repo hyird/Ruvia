@@ -16,6 +16,7 @@
 #include <gtest/gtest.h>
 
 #include "handoff_fixture.h"
+#include "ruvia/allocator.h"
 #include "ruvia/async_semaphore.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/failure_report.h"
@@ -81,11 +82,11 @@ TEST(RuviaCoreSemaphoreTest, ForeignReleaseSkipsCancellationAndReservesInFifoOrd
     ASSERT_TRUE(held);
     ruvia::stop_source before;
     ruvia::stop_source after;
-    auto cancelled = left.loop_.submit(acquire_on(gate, left.worker_, {.stop_token_ = before.token()})).take_value();
+    auto cancelled = left.worker_.submit(acquire_on(gate, left.worker_, {.stop_token_ = before.token()})).take_value();
     left.poll_as_runner();
-    auto first = right.loop_.submit(acquire_on(gate, right.worker_, {.stop_token_ = after.token()})).take_value();
+    auto first = right.worker_.submit(acquire_on(gate, right.worker_, {.stop_token_ = after.token()})).take_value();
     right.poll_as_runner();
-    auto last = left.loop_.submit(acquire_on(gate, left.worker_)).take_value();
+    auto last = left.worker_.submit(acquire_on(gate, left.worker_)).take_value();
     left.poll_as_runner();
     const auto stats = pool.stats();
     EXPECT_EQ(stats.queued_ + stats.running_ + stats.completed_, 0U);
@@ -120,8 +121,7 @@ TEST(RuviaCoreSemaphoreTest, ForeignReleaseSkipsCancellationAndReservesInFifoOrd
 }
 
 TEST(RuviaCoreSemaphoreTest, InactiveAdmissionAndTimerExpiryNeverConsumeCapacity) {
-    ruvia::sync_wait([](ruvia::event_loop_ref loop) -> ruvia::task<void> {
-        const auto worker = loop.worker();
+    ruvia::sync_wait([](ruvia::worker_ref worker) -> ruvia::task<void> {
         ruvia::async_semaphore gate(1);
         ruvia::stop_source stop;
         auto cold = gate.acquire(worker, {.stop_token_ = stop.token()});
@@ -148,12 +148,12 @@ TEST(RuviaCoreSemaphoreTest, ReleaseSkipsExpiredHeadBeforeItsWorkerDispatchesTim
     auto held = gate.try_acquire();
     ASSERT_TRUE(held);
     const ruvia::operation_timeout deadline(std::chrono::steady_clock::now() + 10ms);
-    auto expired = paused.loop_.submit(gate.acquire(paused.worker_, {.timeout_ = deadline})).take_value();
-    auto live = paused.loop_.submit(gate.acquire(paused.worker_)).take_value();
+    auto expired = paused.worker_.submit(gate.acquire(paused.worker_, {.timeout_ = deadline})).take_value();
+    auto live = paused.worker_.submit(gate.acquire(paused.worker_)).take_value();
     paused.poll_as_runner();
     // The same deadline expires on a different worker while the first is idle.
-    ruvia::sync_wait([&gate, deadline](ruvia::event_loop_ref loop) -> ruvia::task<void> {
-        const auto result = co_await gate.acquire(loop.worker(), {.timeout_ = deadline});
+    ruvia::sync_wait([&gate, deadline](ruvia::worker_ref worker) -> ruvia::task<void> {
+        const auto result = co_await gate.acquire(worker, {.timeout_ = deadline});
         EXPECT_EQ(result.status(), ruvia::wait_status::timed_out);
     });
     held->release();
@@ -169,9 +169,9 @@ TEST(RuviaCoreSemaphoreTest, WorkerShutdownRetiresOnlyItsOwnQueueEntry) {
     ruvia::async_semaphore gate(1);
     auto held = gate.try_acquire();
     ASSERT_TRUE(held);
-    auto retired = stopping.loop_.submit(gate.acquire(stopping.worker_)).take_value();
+    auto retired = stopping.worker_.submit(gate.acquire(stopping.worker_)).take_value();
     stopping.poll_as_runner();
-    auto next = live.loop_.submit(gate.acquire(live.worker_)).take_value();
+    auto next = live.worker_.submit(gate.acquire(live.worker_)).take_value();
     live.poll_as_runner();
     stopping.stop_and_run();
     EXPECT_EQ(std::move(retired).take_value().status(), ruvia::wait_status::worker_stopping);
@@ -188,12 +188,12 @@ TEST(RuviaCoreSemaphoreTest, OwnerDestructionClosesColdAndQueuedRequestsButNotCo
     auto cold = gate->acquire(caller.worker_);
     auto held = gate->try_acquire();
     ASSERT_TRUE(held);
-    auto granted = caller.loop_.submit(gate->acquire(caller.worker_)).take_value();
-    auto queued = caller.loop_.submit(gate->acquire(caller.worker_)).take_value();
+    auto granted = caller.worker_.submit(gate->acquire(caller.worker_)).take_value();
+    auto queued = caller.worker_.submit(gate->acquire(caller.worker_)).take_value();
     caller.poll_as_runner();
     held->release();
     gate.reset();
-    auto late = caller.loop_.submit(std::move(cold)).take_value();
+    auto late = caller.worker_.submit(std::move(cold)).take_value();
     caller.poll_as_runner();
     caller.stop_and_run();
     EXPECT_EQ(std::move(queued).take_value().status(), ruvia::wait_status::closed);
@@ -206,28 +206,28 @@ TEST(RuviaCoreSemaphoreTest, OwnerDestructionClosesColdAndQueuedRequestsButNotCo
 
 TEST(RuviaCoreSemaphoreTest, PermitFollowsBlockingWorkThroughCancellationAndPoolRejection) {
     ruvia::blocking_pool pool({.thread_count_ = 1});
-    ruvia::sync_wait([&pool](ruvia::event_loop_ref loop) -> ruvia::task<void> {
+    ruvia::sync_wait([&pool](ruvia::worker_ref worker) -> ruvia::task<void> {
         ruvia::async_semaphore gate(1);
         auto stop = std::make_shared<ruvia::stop_source>();
         std::promise<void> finish;
-        auto acquired = co_await gate.acquire(loop.worker());
+        auto acquired = co_await gate.acquire(worker);
         auto job = [permit = std::move(acquired).take_value(), stop, done = finish.get_future()] {
             stop->request_stop();
             (void)done.wait_for(2s);
             throw std::domain_error("late failure");
         };
-        const auto result = co_await ruvia::run_blocking(pool, loop.worker(), std::move(job), {.stop_token_ = stop->token()});
+        const auto result = co_await ruvia::run_blocking(pool, worker, std::move(job), {.stop_token_ = stop->token()});
         EXPECT_EQ(result.status(), ruvia::blocking_status::cancelled);
         EXPECT_FALSE(gate.try_acquire());
         finish.set_value();
-        auto next = co_await gate.acquire(loop.worker(), {.timeout_ = 2s});
+        auto next = co_await gate.acquire(worker, {.timeout_ = 2s});
         EXPECT_TRUE(next.ok());
 
         pool.request_stop();
         auto rejected = [permit = std::move(next).take_value()] {
             return permit.valid();
         };
-        const auto refused = co_await ruvia::run_blocking(pool, loop.worker(), std::move(rejected));
+        const auto refused = co_await ruvia::run_blocking(pool, worker, std::move(rejected));
         EXPECT_EQ(refused.status(), ruvia::blocking_status::pool_stopped);
         EXPECT_TRUE(gate.try_acquire());
     });
@@ -265,19 +265,18 @@ struct channel_message final {
 };
 
 TEST(RuviaCoreChannelTest, TargetStopEndsBlockedSendsAndClosesAdmission) {
-    ruvia::worker_pool target({.loop_count_ = 1});
+    ruvia::worker_pool target({.worker_count_ = 1});
     target.start();
-    const auto loop = target.loop(0);
+    const auto worker = target.worker(0);
     ruvia::test::handoff_worker caller;
-    ruvia::worker_channel<int> full(loop.worker(), 1);
-    ruvia::worker_channel<int> spare(loop.worker(), 2);
-    ruvia::worker_wakeup wakeup(loop.worker());
-    auto [receiver, reply] = ruvia::make_worker_oneshot<void>(loop.worker());
-    auto waiting = loop.submit(std::move(receiver).receive()).take_value();
+    ruvia::worker_channel<int> full(worker, 1);
+    ruvia::worker_channel<int> spare(worker, 2);
+    auto [receiver, reply] = ruvia::make_worker_oneshot<void>(worker);
+    auto waiting = worker.submit(std::move(receiver).receive()).take_value();
     const auto sender = full.sender();
     ASSERT_EQ(sender.try_send(1), ruvia::channel_send_status::sent);
-    auto first = caller.loop_.submit(sender.send(caller.worker_, 2)).take_value();
-    auto second = caller.loop_.submit(sender.send(caller.worker_, 3)).take_value();
+    auto first = caller.worker_.submit(sender.send(caller.worker_, 2)).take_value();
+    auto second = caller.worker_.submit(sender.send(caller.worker_, 3)).take_value();
     caller.poll_as_runner();
     EXPECT_FALSE(first.ready());
     EXPECT_FALSE(second.ready());
@@ -289,10 +288,9 @@ TEST(RuviaCoreChannelTest, TargetStopEndsBlockedSendsAndClosesAdmission) {
     EXPECT_TRUE(second.ready());
     EXPECT_EQ(sender.try_send(4), ruvia::channel_send_status::worker_stopping);
     EXPECT_EQ(spare.try_send(5), ruvia::channel_send_status::worker_stopping);
-    EXPECT_FALSE(wakeup.notify());
     EXPECT_EQ(std::move(waiting).take_value().status(), ruvia::wait_status::worker_stopping);
     EXPECT_FALSE(std::move(reply).send());
-    auto late = caller.loop_.submit(spare.sender().send(caller.worker_, 6)).take_value();
+    auto late = caller.worker_.submit(spare.sender().send(caller.worker_, 6)).take_value();
     caller.poll_as_runner();
     EXPECT_TRUE(late.ready());
     EXPECT_EQ(full.size(), 1U);
@@ -314,12 +312,12 @@ TEST(RuviaCoreChannelTest, CallerStopPreservesCommittedHandoffsAndRetiresOnlyQue
     ruvia::worker_channel<int> closed(target.worker_, 1);
     ASSERT_EQ(channel.try_send(1), ruvia::channel_send_status::sent);
     ASSERT_EQ(closed.try_send(2), ruvia::channel_send_status::sent);
-    auto delivered = caller.loop_.submit(channel.sender().send(caller.worker_, 3)).take_value();
-    auto blocked = caller.loop_.submit(channel.sender().send(caller.worker_, 4)).take_value();
-    auto rejected = caller.loop_.submit(closed.sender().send(caller.worker_, 5)).take_value();
+    auto delivered = caller.worker_.submit(channel.sender().send(caller.worker_, 3)).take_value();
+    auto blocked = caller.worker_.submit(channel.sender().send(caller.worker_, 4)).take_value();
+    auto rejected = caller.worker_.submit(closed.sender().send(caller.worker_, 5)).take_value();
     caller.poll_as_runner();
 
-    auto first = target.loop_.submit(channel.receive()).take_value();
+    auto first = target.worker_.submit(channel.receive()).take_value();
     target.poll_as_runner();
     closed.close();
     // Both committed completions are still queued on the caller. Its shutdown
@@ -327,7 +325,7 @@ TEST(RuviaCoreChannelTest, CallerStopPreservesCommittedHandoffsAndRetiresOnlyQue
     EXPECT_FALSE(delivered.ready());
     EXPECT_FALSE(rejected.ready());
     caller.attachment_.request_stop();
-    auto second = target.loop_.submit(channel.receive()).take_value();
+    auto second = target.worker_.submit(channel.receive()).take_value();
     target.poll_as_runner();
     caller.stop_and_run();
     EXPECT_EQ(std::move(delivered).take_value(), ruvia::channel_send_status::sent);
@@ -346,8 +344,8 @@ TEST(RuviaCoreChannelTest, ConcurrentWorkerStopsRetireBothDirections) {
     ruvia::worker_channel<int> to_right(right.worker_, 1);
     ASSERT_EQ(to_left.try_send(1), ruvia::channel_send_status::sent);
     ASSERT_EQ(to_right.try_send(2), ruvia::channel_send_status::sent);
-    auto a = left.loop_.submit(to_right.sender().send(left.worker_, 3)).take_value();
-    auto b = right.loop_.submit(to_left.sender().send(right.worker_, 4)).take_value();
+    auto a = left.worker_.submit(to_right.sender().send(left.worker_, 3)).take_value();
+    auto b = right.worker_.submit(to_left.sender().send(right.worker_, 4)).take_value();
     left.poll_as_runner();
     right.poll_as_runner();
     std::barrier start(2);
@@ -371,17 +369,17 @@ TEST(RuviaCoreChannelTest, CancelledSendDoesNotConsumeTheNextSlot) {
     const auto sender = channel.sender();
     ASSERT_EQ(sender.try_send(1), ruvia::channel_send_status::sent);
     ruvia::stop_source stop;
-    auto cancelled = caller.loop_.submit(sender.send(caller.worker_, 2, {.stop_token_ = stop.token()})).take_value();
-    auto live = caller.loop_.submit(sender.send(caller.worker_, 3)).take_value();
+    auto cancelled = caller.worker_.submit(sender.send(caller.worker_, 2, {.stop_token_ = stop.token()})).take_value();
+    auto live = caller.worker_.submit(sender.send(caller.worker_, 3)).take_value();
     caller.poll_as_runner();
     stop.request_stop();
-    auto first = target.loop_.submit(channel.receive()).take_value();
+    auto first = target.worker_.submit(channel.receive()).take_value();
     target.poll_as_runner();
     caller.poll_as_runner();
     EXPECT_TRUE(cancelled.ready());
     EXPECT_TRUE(live.ready());
     channel.close();
-    auto second = target.loop_.submit(channel.receive()).take_value();
+    auto second = target.worker_.submit(channel.receive()).take_value();
     target.poll_as_runner();
     caller.stop_and_run();
     target.stop_and_run();
@@ -394,10 +392,10 @@ TEST(RuviaCoreChannelTest, CancelledSendDoesNotConsumeTheNextSlot) {
 }
 
 TEST(RuviaCoreChannelTest, LocalSendDeadlineRemovesTheWaiterBeforeTheNextReceive) {
-    ruvia::sync_wait([](ruvia::event_loop_ref loop) -> ruvia::task<void> {
-        ruvia::worker_channel<int> channel(loop.worker(), 1);
+    ruvia::sync_wait([](ruvia::worker_ref worker) -> ruvia::task<void> {
+        ruvia::worker_channel<int> channel(worker, 1);
         EXPECT_EQ(channel.try_send(1), ruvia::channel_send_status::sent);
-        const auto result = co_await channel.sender().send(loop.worker(), 2, {.timeout_ = 5ms});
+        const auto result = co_await channel.sender().send(worker, 2, {.timeout_ = 5ms});
         EXPECT_EQ(result, ruvia::channel_send_status::timed_out);
         EXPECT_EQ(channel.try_receive(), 1);
         EXPECT_FALSE(channel.try_receive().has_value());
@@ -407,7 +405,7 @@ TEST(RuviaCoreChannelTest, LocalSendDeadlineRemovesTheWaiterBeforeTheNextReceive
 TEST(RuviaCoreChannelTest, ThrowingHandoffLeavesTheChannelUsableAndPayloadsMayReenter) {
     ruvia::test::handoff_worker owner;
     ruvia::worker_channel<channel_message> channel(owner.worker_, 1);
-    auto receiver = owner.loop_.submit(channel.receive()).take_value();
+    auto receiver = owner.worker_.submit(channel.receive()).take_value();
     owner.poll_as_runner();
     channel_message rejected(1);
     rejected.on_move_ = [] {
@@ -462,7 +460,7 @@ TEST(RuviaCoreChannelTest, ThrowingHandoffLeavesTheChannelUsableAndPayloadsMayRe
 TEST(RuviaCoreChannelTest, OneshotConstructionFailureClosesWaitingReceiverAndExtractionCanThrow) {
     ruvia::test::handoff_worker owner;
     auto [rx, tx] = ruvia::make_worker_oneshot<channel_message>(owner.worker_);
-    auto pending = owner.loop_.submit(std::move(rx).receive()).take_value();
+    auto pending = owner.worker_.submit(std::move(rx).receive()).take_value();
     owner.poll_as_runner();
     EXPECT_THROW(std::move(tx).send(-1), std::invalid_argument);
     owner.poll_as_runner();
@@ -478,7 +476,7 @@ TEST(RuviaCoreChannelTest, OneshotConstructionFailureClosesWaitingReceiverAndExt
         }
     };
     EXPECT_TRUE(std::move(tx2).send(std::move(value)));
-    auto extraction = owner.loop_.submit(std::move(rx2).receive()).take_value();
+    auto extraction = owner.worker_.submit(std::move(rx2).receive()).take_value();
     owner.poll_as_runner();
     owner.stop_and_run();
     EXPECT_EQ(std::move(pending).take_value().status(), ruvia::wait_status::closed);
@@ -489,16 +487,16 @@ TEST(RuviaCoreChannelTest, OneshotRejectsLateRepliesBeforeResumptionAndDuringCon
     ruvia::test::handoff_worker owner;
     ruvia::stop_source stop;
     auto [rx, tx] = ruvia::make_worker_oneshot<void>(owner.worker_);
-    auto cancelled = owner.loop_.submit(std::move(rx).receive({.stop_token_ = stop.token()})).take_value();
+    auto cancelled = owner.worker_.submit(std::move(rx).receive({.stop_token_ = stop.token()})).take_value();
     auto [ready_rx, ready_tx] = ruvia::make_worker_oneshot<void>(owner.worker_);
-    auto committed = owner.loop_.submit(std::move(ready_rx).receive({.stop_token_ = stop.token()})).take_value();
+    auto committed = owner.worker_.submit(std::move(ready_rx).receive({.stop_token_ = stop.token()})).take_value();
     owner.poll_as_runner();
     EXPECT_TRUE(std::move(ready_tx).send());
     stop.request_stop();
     EXPECT_FALSE(std::move(tx).send());
 
     auto [rx2, tx2] = ruvia::make_worker_oneshot<int>(owner.worker_);
-    auto expired = owner.loop_.submit(std::move(rx2).receive({.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::time_point::min())})).take_value();
+    auto expired = owner.worker_.submit(std::move(rx2).receive({.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::time_point::min())})).take_value();
     owner.poll_as_runner();
     EXPECT_FALSE(std::move(tx2).send(42));
 
@@ -515,22 +513,6 @@ TEST(RuviaCoreChannelTest, OneshotRejectsLateRepliesBeforeResumptionAndDuringCon
     EXPECT_EQ(std::move(expired).take_value().status(), ruvia::wait_status::timed_out);
 }
 
-TEST(RuviaCoreChannelTest, WakeupWaitFollowsTheOriginalStateAcrossOwnerMoveAndDestruction) {
-    ruvia::sync_wait([](ruvia::event_loop_ref loop) -> ruvia::task<void> {
-        auto abandoned = [&loop] {
-            ruvia::worker_wakeup temporary(loop.worker());
-            return temporary.wait();
-        }();
-        EXPECT_EQ(co_await std::move(abandoned), ruvia::wait_status::closed);
-
-        ruvia::worker_wakeup original(loop.worker());
-        auto wait = original.wait();
-        auto moved = std::move(original);
-        EXPECT_TRUE(moved.notify());
-        EXPECT_EQ(co_await std::move(wait), ruvia::wait_status::value);
-    });
-}
-
 ruvia::task<int> delayed_value(ruvia::worker_ref worker, std::chrono::milliseconds delay, int value, ruvia::stop_token stop = {}) {
     const auto status = co_await ruvia::sleep_for(worker, ruvia::timeout_duration(delay), std::move(stop));
     if (status == ruvia::sleep_status::cancelled) {
@@ -540,16 +522,16 @@ ruvia::task<int> delayed_value(ruvia::worker_ref worker, std::chrono::millisecon
 }
 
 ruvia::task<ruvia::channel_send_status> producer_send_task(ruvia::worker_channel_sender<int> sender, ruvia::worker_ref worker, int value) {
-    co_return co_await sender.send(worker, value, {.timeout_ = ruvia::timeout_duration(2s)});
+    co_return (co_await sender.send(worker, value, {.timeout_ = ruvia::timeout_duration(2s)})).status();
 }
 
-ruvia::task<int> backpressure_consumer_task(ruvia::event_loop_ref consumer_loop, ruvia::event_loop_ref producer_loop) {
-    ruvia::worker_channel<int> channel(consumer_loop.worker(), 1);
+ruvia::task<int> backpressure_consumer_task(ruvia::worker_ref consumer_worker, ruvia::worker_ref producer_worker) {
+    ruvia::worker_channel<int> channel(consumer_worker, 1);
     auto sender = channel.sender();
     EXPECT_EQ(sender.try_send(10), ruvia::channel_send_status::sent);
     EXPECT_EQ(sender.try_send(20), ruvia::channel_send_status::full);
 
-    auto send_status_future = producer_loop.submit(producer_send_task(sender, producer_loop.worker(), 20));
+    auto send_status_future = producer_worker.submit(producer_send_task(sender, producer_worker, 20));
     EXPECT_TRUE(send_status_future.ok());
 
     const auto first = co_await channel.receive({.timeout_ = ruvia::timeout_duration(2s)});
@@ -615,46 +597,39 @@ ruvia::task<void> combinators_test_task(ruvia::worker_ref w0, ruvia::worker_ref 
 }
 
 TEST(RuviaCoreChannelTest, BoundedSendReceiveAndBackpressure) {
-    ruvia::worker_pool pool({.loop_count_ = 2});
+    ruvia::worker_pool pool({.worker_count_ = 2});
     pool.start();
-    const auto consumer_loop = pool.loop(0);
-    const auto producer_loop = pool.loop(1);
+    const auto consumer_worker = pool.worker(0);
+    const auto producer_worker = pool.worker(1);
 
-    auto result = consumer_loop.submit(backpressure_consumer_task(consumer_loop, producer_loop));
+    auto result = consumer_worker.submit(backpressure_consumer_task(consumer_worker, producer_worker));
     ASSERT_TRUE(result.ok());
     EXPECT_EQ(std::move(result).take_value().take_value(), 30);
     pool.join();
 }
 
-TEST(RuviaCoreChannelTest, WeakSenderAndCoalescingWakeup) {
+TEST(RuviaCoreChannelTest, WeakSenderExpiresWithChannel) {
     ruvia::worker_channel_sender<int> dangling_sender;
-    ruvia::sync_wait([&](ruvia::event_loop_ref loop) -> ruvia::task<void> {
+    ruvia::sync_wait([&](ruvia::worker_ref worker) -> ruvia::task<void> {
         {
-            ruvia::worker_channel<int> channel(loop.worker(), 2);
+            ruvia::worker_channel<int> channel(worker, 2);
             dangling_sender = channel.sender();
             EXPECT_FALSE(dangling_sender.expired());
         }
         EXPECT_TRUE(dangling_sender.expired());
         EXPECT_EQ(dangling_sender.try_send(1), ruvia::channel_send_status::closed);
-
-        ruvia::worker_wakeup wakeup(loop.worker());
-        auto wake_sender = wakeup.sender();
-        EXPECT_TRUE(wake_sender.notify());
-        EXPECT_TRUE(wake_sender.notify());
-        EXPECT_EQ(co_await wakeup.wait({.timeout_ = ruvia::timeout_duration(1s)}), ruvia::wait_status::value);
-        EXPECT_EQ(co_await wakeup.wait({.timeout_ = ruvia::timeout_duration(10ms)}), ruvia::wait_status::timed_out);
         co_return;
     });
 }
 
 TEST(RuviaCoreChannelTest, OneshotReplyAndSenderDrop) {
-    const auto sum = ruvia::sync_wait([](ruvia::event_loop_ref loop) -> ruvia::task<int> {
-        auto [rx1, tx1] = ruvia::make_worker_oneshot<int>(loop.worker());
+    const auto sum = ruvia::sync_wait([](ruvia::worker_ref worker) -> ruvia::task<int> {
+        auto [rx1, tx1] = ruvia::make_worker_oneshot<int>(worker);
         EXPECT_TRUE(std::move(tx1).send(42));
         auto r1 = co_await std::move(rx1).receive();
         EXPECT_EQ(r1.status(), ruvia::wait_status::value);
 
-        auto [rx2, tx2] = ruvia::make_worker_oneshot<void>(loop.worker());
+        auto [rx2, tx2] = ruvia::make_worker_oneshot<void>(worker);
         tx2.close();
         auto r2 = co_await std::move(rx2).receive();
         EXPECT_EQ(r2.status(), ruvia::wait_status::closed);
@@ -664,12 +639,12 @@ TEST(RuviaCoreChannelTest, OneshotReplyAndSenderDrop) {
 }
 
 TEST(RuviaCoreCombinatorsTest, WhenAllWhenAnyYieldAndCallOn) {
-    ruvia::worker_pool pool({.loop_count_ = 2});
+    ruvia::worker_pool pool({.worker_count_ = 2});
     pool.start();
-    const auto loop0 = pool.loop(0);
-    const auto loop1 = pool.loop(1);
+    const auto w0 = pool.worker(0);
+    const auto w1 = pool.worker(1);
 
-    auto submitted = loop0.submit(combinators_test_task(loop0.worker(), loop1.worker()));
+    auto submitted = w0.submit(combinators_test_task(w0, w1));
     ASSERT_TRUE(submitted.ok());
     std::move(submitted).take_value().take_value();
     pool.join();
@@ -684,19 +659,24 @@ TEST(RuviaCoreRuntimeHelpersTest, SignalWatcherDisconnectClassificationAndAlloca
     EXPECT_FALSE(ruvia::is_cancellation_error(std::make_error_code(std::errc::invalid_argument)));
     EXPECT_TRUE(ruvia::is_cancellation_error(std::make_exception_ptr(std::system_error(std::make_error_code(std::errc::operation_canceled)))));
 
-    ruvia::sync_wait([](ruvia::event_loop_ref loop) -> ruvia::task<void> {
+    ruvia::sync_wait([](ruvia::worker_ref worker) -> ruvia::task<void> {
         ruvia::stop_source stop;
-        ruvia::process_signal_watcher watcher(loop, stop);
+        ruvia::process_signal_watcher watcher(worker, [&stop](int) noexcept {
+            stop.request_stop();
+        });
         watcher.cancel();
         co_return;
     });
 
-    // Off-loop construction of process_signal_watcher is rejected synchronously.
+    // Off-worker construction of process_signal_watcher is rejected synchronously.
     {
-        ruvia::worker_pool sig_pool({.loop_count_ = 1});
+        ruvia::worker_pool sig_pool({.worker_count_ = 1});
         sig_pool.start();
         ruvia::stop_source stop;
-        EXPECT_THROW((void)ruvia::process_signal_watcher(sig_pool.loop(0), stop), std::logic_error);
+        EXPECT_THROW((void)ruvia::process_signal_watcher(sig_pool.worker(0), [&stop](int) noexcept {
+            stop.request_stop();
+        }),
+            std::logic_error);
         sig_pool.join();
     }
 }
@@ -714,8 +694,7 @@ struct throwing_winner final {
 };
 
 TEST(RuviaCoreCombinatorsTest, FailedWinnerCancelsAndJoinsBeforeRethrow) {
-    ruvia::sync_wait([](ruvia::event_loop_ref loop) -> ruvia::task<void> {
-        const auto worker = loop.worker();
+    ruvia::sync_wait([](ruvia::worker_ref worker) -> ruvia::task<void> {
         bool cancelled = false;
         const auto sibling = [&worker, &cancelled](ruvia::stop_token stop) -> ruvia::task<void> {
             cancelled = co_await ruvia::sleep_for(worker, 1s, std::move(stop)) == ruvia::sleep_status::cancelled;
@@ -791,14 +770,14 @@ ruvia::task<void> verify_call_bounds(ruvia::worker_ref other) {
 }
 
 TEST(RuviaCoreCombinatorsTest, ColdCallsRejectInactiveWorkAndBoundSameWorkerWaits) {
-    ruvia::worker_pool pool({.loop_count_ = 2});
+    ruvia::worker_pool pool({.worker_count_ = 2});
     pool.start();
-    const auto target_loop = pool.loop(1);
-    const auto caller_loop = pool.loop(0);
-    auto submitted = caller_loop.submit(verify_call_bounds(target_loop.worker()));
+    const auto target_worker = pool.worker(1);
+    const auto caller_worker = pool.worker(0);
+    auto submitted = caller_worker.submit(verify_call_bounds(target_worker));
     ASSERT_TRUE(submitted.ok());
     std::move(submitted).take_value().take_value();
-    EXPECT_THROW((void)ruvia::call_on(caller_loop.worker(), target_loop.worker(), ruvia::move_only_function<void()>{}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::call_on(caller_worker, target_worker, ruvia::move_only_function<void()>{}), std::invalid_argument);
     pool.join();
 }
 

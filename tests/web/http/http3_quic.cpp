@@ -290,11 +290,11 @@ public:
         retry_udp_(io_),
         base_url_("https://localhost:" + std::to_string(enabled_udp_.endpoint().port())),
         retry_base_url_("https://localhost:" + std::to_string(retry_udp_.endpoint().port())),
-        pool_({.loop_count_ = 4}) {
+        pool_({.worker_count_ = 4}) {
         pool_.start();
-        std::vector<ruvia::event_loop_ref> loops;
+        std::vector<ruvia::worker_ref> loops;
         for (std::size_t i = 0; i < 4; ++i) {
-            loops.push_back(pool_.loop(i));
+            loops.push_back(pool_.worker(i));
         }
         group_.emplace(loops, [](const ruvia::worker_ref& w) -> ruvia::http_server_callbacks {
             auto r = std::make_shared<ruvia::router>(w);
@@ -313,14 +313,14 @@ public:
             {.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = disabled_tcp_.endpoint().port(), .tls_ = tls(), .transport_ = ruvia::http3_service{.port_ = disabled_udp_.endpoint().port()}}},
             {.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = retry_tcp_.endpoint().port(), .tls_ = tls(), .transport_ = ruvia::http3_service{.port_ = retry_udp_.endpoint().port(), .retry_ = true}}},
         });
-        auto loop = pool_.loop(0);
-        loop.submit(group_->start(loop.worker())).take_value().take_value();
+        auto loop = pool_.worker(0);
+        loop.submit(group_->start(loop)).take_value().take_value();
     }
     ~h3_group_server() {
         if (group_) {
             try {
-                auto loop = pool_.loop(0);
-                loop.submit(group_->shutdown(loop.worker())).take_value().take_value();
+                auto loop = pool_.worker(0);
+                loop.submit(group_->shutdown(loop)).take_value().take_value();
             } catch (...) {
             }
             group_.reset();
@@ -386,13 +386,13 @@ ruvia::task<std::string> get_text(ruvia::http_executor c, std::string_view p) {
 template <typename fn_type>
 void run_on_pool(std::size_t count, fn_type&& fn) {
     ruvia::blocking_pool blocking;
-    ruvia::worker_pool loops({.loop_count_ = count, .blocking_pool_ = &blocking});
+    ruvia::worker_pool loops({.worker_count_ = count, .blocking_pool_ = &blocking});
     loops.start();
     std::exception_ptr err;
     try {
         std::vector<ruvia::root_task<void>> futures;
         for (std::size_t i = 0; i < count; ++i) {
-            auto l = loops.loop(i);
+            auto l = loops.worker(i);
             futures.push_back(l.submit(fn(l)).take_value());
         }
         for (auto& f : futures) {
@@ -409,7 +409,7 @@ void run_on_pool(std::size_t count, fn_type&& fn) {
 }
 
 template <typename fn_type>
-ruvia::task<void> with_client(ruvia::event_loop_ref loop, const ruvia::http_client_config& cfg, fn_type&& fn) {
+ruvia::task<void> with_client(ruvia::worker_ref loop, const ruvia::http_client_config& cfg, fn_type&& fn) {
     ruvia::http_client owner(loop, cfg);
     std::exception_ptr err;
     try {
@@ -431,10 +431,10 @@ ruvia::test::http3_test_resumption capture_ticket(bool enabled = true) {
 
 class migration_relay final {
 public:
-    migration_relay(const ruvia::event_loop_ref& loop, asio::ip::udp::endpoint server) :
+    migration_relay(const ruvia::worker_ref& loop, asio::ip::udp::endpoint server) :
         sock_(ruvia::asio_context(loop), {asio::ip::address_v4::loopback(), 0}),
         server_(server),
-        done_(loop.worker()) {
+        done_(loop) {
         asio::co_spawn(ruvia::asio_executor(loop), serve(), [this](std::exception_ptr) {
             done_flag_ = true;
             done_.notify();
@@ -682,7 +682,7 @@ TEST(Ruvia, http3_client_stream_admission_timeout_preserves_active_tunnel) {
     using ruvia::http_client_test::unwrap_client;
     ruvia::test::tls_identity identity("localhost");
     ruvia::configure_http3_server_tls_context(*identity.context_.native_handle(), ruvia::http3_quic_early_data::disabled);
-    run_on_pool(1, [&identity](ruvia::event_loop_ref loop) -> ruvia::task<void> {
+    run_on_pool(1, [&identity](ruvia::worker_ref loop) -> ruvia::task<void> {
         asio::ip::udp::socket peer(ruvia::asio_context(loop), {asio::ip::address_v4::loopback(), 0});
         const auto url = "https://localhost:" + std::to_string(peer.local_endpoint().port());
         ruvia::http_client_config cfg{.base_url_ = url, .dial_host_ = "127.0.0.1", .request_timeout_ = 3s, .versions_ = {.http1_ = false, .http2_ = false, .http3_ = true}};
@@ -690,7 +690,7 @@ TEST(Ruvia, http3_client_stream_admission_timeout_preserves_active_tunnel) {
         cfg.http3_.max_concurrent_streams_ = 2;
         cfg.tls_.ca_file_ = identity.ca_file_;
         quic_peer_state state;
-        ruvia::task_group tasks(loop.worker());
+        ruvia::task_group tasks(loop);
         // Withhold all packets (including ACKs) from the first DATA until
         // FIN. A write awaiting peer acknowledgement would deadlock here.
         tasks.spawn(serve_quic_peer(peer, *identity.context_.native_handle(), {.max_request_streams_ = 1}, state, [&state](ruvia::http3_quic_connection& connection, const ruvia::http3_event& event) {
@@ -768,7 +768,7 @@ TEST(Ruvia, http3_websocket_reselects_tcp_without_replaying_or_disabling_alt_svc
     }, {.listener_ = ruvia::listen_config{.address_ = "127.0.0.1", .service_ = service}});
 
     const auto url = "https://localhost:" + std::to_string(tcp.endpoint().port());
-    run_on_pool(1, [&](ruvia::event_loop_ref loop) -> ruvia::task<void> {
+    run_on_pool(1, [&](ruvia::worker_ref loop) -> ruvia::task<void> {
         enum class scenario {
             negotiate,
             http1_single_slot,
@@ -784,7 +784,7 @@ TEST(Ruvia, http3_websocket_reselects_tcp_without_replaying_or_disabling_alt_svc
             cfg.tls_.ca_file_ = identity.ca_file_;
             cfg.connection_limits_.max_open_ = single_slot ? 1 : 2;
             quic_peer_state state;
-            ruvia::task_group tasks(loop.worker());
+            ruvia::task_group tasks(loop);
             tasks.spawn(serve_quic_peer(alternative, *identity.context_.native_handle(), {.http3_ = {.enable_connect_protocol_ = enabled}}, state, [enabled](ruvia::http3_quic_connection& connection, const ruvia::http3_event& event) {
                 const auto* head = event.request_head();
                 if (!head) {
@@ -883,7 +883,7 @@ TEST(Ruvia, http3_outbound_alt_svc_isolation_425_retry_origin_reprioritize_and_s
     decomp_cfg.idle_timeout_ = 10s;
     const auto retry_cfg = server.retry_outbound_config();
 
-    run_on_pool(1, [&](ruvia::event_loop_ref loop) -> ruvia::task<void> {
+    run_on_pool(1, [&](ruvia::worker_ref loop) -> ruvia::task<void> {
         // 1. Alt-Svc per route, Alt-Used, direct H3, and explicit advertised upload.
         co_await with_client(loop, alt_cfg, [tcp_port, udp_port](ruvia::http_client& owner) -> ruvia::task<void> {
             const auto c = owner.executor();
@@ -938,7 +938,7 @@ TEST(Ruvia, http3_outbound_alt_svc_isolation_425_retry_origin_reprioritize_and_s
         co_await with_client(loop, feat_cfg, [&](ruvia::http_client& owner) -> ruvia::task<void> {
             auto c = owner.executor();
             const auto after_idle = [&](ruvia::http_client_request_options opts) -> ruvia::task<route_obs> {
-                (void)co_await ruvia::sleep_for(loop.worker(), 250ms);
+                (void)co_await ruvia::sleep_for(loop, 250ms);
                 co_return co_await observe_route(c, std::move(opts));
             };
             const auto auth_a = "a.localhost:" + std::to_string(udp_port);
@@ -991,7 +991,7 @@ TEST(Ruvia, http3_outbound_migration_cid_replenishment_and_cancellation) {
     auto& server = h3_group_server::shared();
     auto cfg = server.outbound_config(false);
     cfg.idle_timeout_ = 30s;
-    run_on_pool(1, [&](ruvia::event_loop_ref loop) -> ruvia::task<void> {
+    run_on_pool(1, [&](ruvia::worker_ref loop) -> ruvia::task<void> {
         co_await with_client(loop, cfg, [](ruvia::http_client& owner) -> ruvia::task<void> {
             auto c = owner.executor();
             const auto worker = co_await get_text(c, "/resumption/worker");
@@ -1006,7 +1006,7 @@ TEST(Ruvia, http3_outbound_migration_cid_replenishment_and_cancellation) {
     });
     ruvia::blocking_pool blocking;
     for (int mode = 0; mode != 3; ++mode) {
-        ruvia::test::run_on_loop([&](asio::io_context&, ruvia::event_loop_attachment&, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        ruvia::test::run_on_loop([&](asio::io_context&, ruvia::worker_attachment&, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
             migration_relay relay(loop, server.enabled_endpoint());
             const std::string relay_url = "https://localhost:" + std::to_string(relay.port());
             auto mcfg = cfg;
@@ -1051,7 +1051,7 @@ TEST(Ruvia, http3_outbound_migration_cid_replenishment_and_cancellation) {
 
 TEST(Ruvia, http3_client_replays_rejected_early_data_beside_a_handshake_waiter) {
     auto& server = h3_group_server::shared();
-    run_on_pool(1, [&server](ruvia::event_loop_ref loop) -> ruvia::task<void> {
+    run_on_pool(1, [&server](ruvia::worker_ref loop) -> ruvia::task<void> {
         migration_relay relay(loop, server.enabled_endpoint());
         const auto url = "https://localhost:" + std::to_string(relay.port());
         auto cfg = server.outbound_config();
@@ -1172,12 +1172,12 @@ TEST(Ruvia, http3_outbound_concurrent_stress_and_edge_cases) {
     auto& server = h3_group_server::shared();
     auto cfg = server.outbound_config(true), rcfg = server.retry_outbound_config();
     cfg.connection_limits_.max_open_ = rcfg.connection_limits_.max_open_ = 2;
-    run_on_pool(4, [&](ruvia::event_loop_ref loop) -> ruvia::task<void> {
+    run_on_pool(4, [&](ruvia::worker_ref loop) -> ruvia::task<void> {
         ruvia::http_client owner(loop, cfg), retry_owner(loop, rcfg);
         std::exception_ptr err;
         try {
             (void)co_await get_text(owner.executor(), "/resumption/safe");
-            ruvia::task_group scope(loop.worker());
+            ruvia::task_group scope(loop);
             for (int lane = 0; lane < 4; ++lane) {
                 scope.spawn([](ruvia::http_executor c, ruvia::http_executor rc, int id) -> ruvia::task<void> {
                     EXPECT_EQ(co_await get_text(c, "/resumption/retry"), "retried");
@@ -1201,7 +1201,7 @@ TEST(Ruvia, http3_outbound_concurrent_stress_and_edge_cases) {
     auto edge_cfg = server.outbound_config(false);
     edge_cfg.idle_timeout_ = 30s;
     const auto ep = server.enabled_endpoint();
-    run_on_pool(1, [&](ruvia::event_loop_ref loop) -> ruvia::task<void> {
+    run_on_pool(1, [&](ruvia::worker_ref loop) -> ruvia::task<void> {
         asio::ip::udp::socket raw_udp(ruvia::asio_context(loop), asio::ip::udp::v4());
         std::array<std::uint8_t, 1200> zero_cid{};
         zero_cid[0] = 0xc0U;

@@ -36,7 +36,7 @@ struct task_group::retiring_guard final {
 };
 
 task_group::task_group(worker_ref worker_value) :
-    worker_(worker_value.valid() ? std::move(worker_value) : throw std::invalid_argument("task scope requires a valid worker")) {}
+    worker_(worker_value.valid() ? std::move(worker_value) : throw std::invalid_argument("task_group requires a valid worker")) {}
 
 task_group::~task_group() {
     if (active_ != 0 || std::holds_alternative<task_group_joining_type>(lifecycle_)) {
@@ -48,16 +48,16 @@ task_group::~task_group() {
     // Every child finished but no join observed the outcome: the failure has
     // no other owner.
     if (std::holds_alternative<task_group_open_type>(lifecycle_) && failure_ != nullptr) {
-        report_unhandled_failure("task scope child", failure_);
+        report_unhandled_failure("task_group child", failure_);
     }
 }
 
 void task_group::spawn(task<void>&& task_value) & {
     if (!worker_.is_current()) {
-        throw std::logic_error("task scope spawn must run on its bound worker");
+        throw std::logic_error("task_group spawn must run on its bound worker");
     }
     if (!std::holds_alternative<task_group_open_type>(lifecycle_)) {
-        throw std::logic_error("cannot spawn a task after task scope join started");
+        throw std::logic_error("cannot spawn a task after task_group join started");
     }
     task_value.prepare_direct_start();
 
@@ -87,7 +87,7 @@ std::size_t task_group::size() const& noexcept {
 
 task_group::join_operation task_group::join() & {
     if (!worker_.is_current()) {
-        throw std::logic_error("task scope join must run on its bound worker");
+        throw std::logic_error("task_group join must run on its bound worker");
     }
     return join_operation(*this);
 }
@@ -107,14 +107,14 @@ task_group::join_operation::join_operation(join_operation&& other) noexcept :
 
 bool task_group::join_operation::await_ready() {
     if (scope_ == nullptr || started_) {
-        throw std::logic_error("task scope join cannot be awaited");
+        throw std::logic_error("task_group join cannot be awaited");
     }
     started_ = true;
     if (!scope_->worker_.is_current()) {
-        throw std::logic_error("task scope join must run on its bound worker");
+        throw std::logic_error("task_group join must run on its bound worker");
     }
     if (!std::holds_alternative<task_group_open_type>(scope_->lifecycle_)) {
-        throw std::logic_error("task scope can only be joined once");
+        throw std::logic_error("task_group can only be joined once");
     }
     if (scope_->active_ == 0 && scope_->retiring_ == nullptr) {
         scope_->lifecycle_.template emplace<task_group_joining_type>();

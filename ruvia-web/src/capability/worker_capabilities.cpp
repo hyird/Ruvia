@@ -98,10 +98,10 @@ namespace {
 
 }  // namespace
 
-worker_capabilities::worker_capabilities(const event_loop_ref& loop, worker_capability_definitions definitions, const http_server_options& options, const route_table& routes) :
-    worker_(require_worker_capabilities_worker(loop.worker())),
-    io_(asio_context(loop)),
-    runtime_(loop, std::move(definitions.plan_), options.server_.http_client_worker_),
+worker_capabilities::worker_capabilities(const worker_ref& worker, worker_capability_definitions definitions, const http_server_options& options, const route_table& routes) :
+    worker_(require_worker_capabilities_worker(worker)),
+    io_(asio_context(worker_)),
+    runtime_(worker_, std::move(definitions.plan_), options.server_.http_client_worker_),
     worker_state_definitions_(definitions.worker_states_),
     rate_limiter_(options.rate_limit_ ? std::optional<rate_limit_rule>(options.rate_limit_->rule_) : std::nullopt,
         routes.has_route_rate_limit() ? route_rate_limit_presence::present : route_rate_limit_presence::absent,

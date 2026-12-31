@@ -6,9 +6,10 @@
 
 #include <asio/io_context.hpp>
 
+#include "ruvia/allocator.h"
 #include "ruvia/asio_bridge.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/task.h"
+#include "ruvia/worker_ref.h"
 #include "ruvia/worker_runtime.h"
 
 namespace ruvia::test {
@@ -32,7 +33,7 @@ private:
     }
 };
 
-task<aligned_value> make_value(event_loop_attachment& owner, std::unique_ptr<aligned_value> value) {
+task<aligned_value> make_value(worker_attachment& owner, std::unique_ptr<aligned_value> value) {
     // Exercise the aligned promise without relying on compiler alignment of coroutine locals.
     collect_thread_heap();
     owner.request_stop();
@@ -43,8 +44,8 @@ task<aligned_value> make_value(event_loop_attachment& owner, std::unique_ptr<ali
 
 int main() {
     asio::io_context io;
-    ruvia::event_loop_attachment owner(io);
-    auto root = owner.loop().submit(ruvia::test::make_value(owner, std::make_unique<ruvia::test::aligned_value>(42))).take_value();
+    ruvia::worker_attachment owner(io);
+    auto root = owner.worker().submit(ruvia::test::make_value(owner, std::make_unique<ruvia::test::aligned_value>(42))).take_value();
     owner.run();
     const auto result = std::move(root).take_value();
     return result.addresses_aligned_ && result.value_ == 42 ? 0 : 1;

@@ -152,7 +152,7 @@ TEST(Ruvia, redis_value_options_and_pre_io_validation) {
     EXPECT_THROW((void)ruvia::redis_set_expiration::expires_after(-1ms), std::invalid_argument);
 
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::event_loop_attachment worker(io);
+    ruvia::worker_attachment worker(io);
     ruvia::test::with_connected_redis_client(worker, {}, [](ruvia::redis_client& client) -> ruvia::task<void> {
         const auto r = client.executor();
         const std::span<const std::string_view> empty;
@@ -168,7 +168,7 @@ TEST(Ruvia, redis_value_options_and_pre_io_validation) {
 
 TEST(Ruvia, redis_batch_builders_ownership_reuse_and_command_guards) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::event_loop_attachment worker(io);
+    ruvia::worker_attachment worker(io);
     ruvia::test::with_connected_redis_client(worker, {}, [](ruvia::redis_client& client) -> ruvia::task<void> {
         const auto ex = client.executor();
         const auto check_reuse = [](auto batch) {
@@ -434,18 +434,18 @@ TEST(Ruvia, redis_resp3_handshake_conversions_and_direct_unpack) {
     using namespace std::chrono_literals;
     using enum ruvia::conversion_error::code_type;
     {
-        ruvia::worker_pool pool({.loop_count_ = 1});
+        ruvia::worker_pool pool({.worker_count_ = 1});
         const ruvia::redis_config bad{.host_ = "127.0.0.1", .port_ = 6379, .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .protocol_version_ = static_cast<ruvia::redis_protocol_version>(99)};
-        EXPECT_THROW((void)ruvia::redis_client(pool.loop(0), bad), std::invalid_argument);
+        EXPECT_THROW((void)ruvia::redis_client(pool.worker(0), bad), std::invalid_argument);
         ruvia::test_app app;
         EXPECT_THROW(app.install(ruvia::use_redis(bad)), std::invalid_argument);
         pool.join();
     }
     {
         decltype(auto) io = ruvia::test::new_test_io_context();
-        ruvia::event_loop_attachment worker(io);
+        ruvia::worker_attachment worker(io);
         scripted_redis_peer peer({"-ERR sensitive-server-detail\r\n"});
-        ruvia::redis_client client(worker.loop(), ruvia::test::redis_peer_config(peer.port(), ruvia::redis_protocol_version::resp3));
+        ruvia::redis_client client(worker.worker(), ruvia::test::redis_peer_config(peer.port(), ruvia::redis_protocol_version::resp3));
         bool sanitized = false;
         ruvia::test::run_worker_tasks(worker, [](ruvia::redis_client& c, bool& ok) -> ruvia::task<void> {
             try {
@@ -460,13 +460,13 @@ TEST(Ruvia, redis_resp3_handshake_conversions_and_direct_unpack) {
     }
 
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::event_loop_attachment worker(io);
+    ruvia::worker_attachment worker(io);
     scripted_redis_peer peer({"+OK\r\n", "%1\r\n$5\r\nproto\r\n:3\r\n", "+OK\r\n", "%6\r\n$4\r\nflag\r\n#t\r\n$5\r\nratio\r\n,3.5\r\n$3\r\nbig\r\n(12345\r\n$4\r\nverb\r\n=10\r\ntxt:hello!\r\n$4\r\ntags\r\n~2\r\n+a\r\n+b\r\n$4\r\nnone\r\n_\r\n", "%2\r\n$4\r\nhits\r\n:42\r\n$6\r\nmisses\r\n:7\r\n", "~2\r\n$5\r\nalpha\r\n$4\r\nbeta\r\n", ",1e40\r\n", ",-1e40\r\n", ",1e40\r\n", ",-1e40\r\n", "+abc\r\n", "$4\r\n1e40\r\n", "=10\r\ntxt:1e-100\r\n", "$5\r\n1e40x\r\n", "*2\r\n#t\r\n,1\r\n", "*2\r\n_\r\n,2\r\n", "*5\r\n$3\r\ninf\r\n+-inf\r\n=7\r\ntxt:nan\r\n+2.5\r\n,inf\r\n", ",not-a-double\r\n"});
     auto cfg = ruvia::test::redis_peer_config(peer.port(), ruvia::redis_protocol_version::resp3);
     cfg.username_ = "acl-user";
     cfg.password_ = "s3cr3t";
     cfg.database_ = 2;
-    ruvia::redis_client client(worker.loop(), cfg);
+    ruvia::redis_client client(worker.worker(), cfg);
     ruvia::test::drive_backend_client(worker, client, [](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto r = connected.executor().with_options({.timeout_ = 5s});
         const auto m = co_await r.command("HGETALL", "meta");

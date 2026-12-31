@@ -27,9 +27,9 @@
 
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
+#include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_server.h"
@@ -38,6 +38,7 @@
 #include "ruvia/routes.h"
 #include "ruvia/streaming.h"
 #include "ruvia/tls_certificate_store.h"
+#include "ruvia/worker_ref.h"
 
 namespace listener_contract {
 
@@ -444,8 +445,8 @@ using o_ptr = std::unique_ptr<T, decltype(Fn)>;
 struct ocsp_runtime final {
     ruvia::blocking_pool pool_{{.thread_count_ = 1, .queue_capacity_ = 64}};
     asio::io_context io1_, io2_;
-    ruvia::event_loop_attachment a1_{ruvia::event_loop_attachment(io1_, {.blocking_pool_ = &pool_})}, a2_{ruvia::event_loop_attachment(io2_, {.blocking_pool_ = &pool_})};
-    std::array<ruvia::event_loop_ref, 2> loops_{a1_.loop(), a2_.loop()};
+    ruvia::worker_attachment a1_{ruvia::worker_attachment(io1_, {.blocking_pool_ = &pool_})}, a2_{ruvia::worker_attachment(io2_, {.blocking_pool_ = &pool_})};
+    std::array<ruvia::worker_ref, 2> loops_{a1_.worker(), a2_.worker()};
     std::jthread t1_{[this] {
         a1_.run();
     }},
@@ -591,7 +592,7 @@ TEST(Ruvia, ocsp_stapling_selects_identity_and_replaces_certificate_status_pairs
     });
     const auto original = make_cfg(false);
     srv.append_listener({.address_ = "::", .ipv6_only_ = false, .service_ = ruvia::https_service{.port_ = port, .tls_ = original, .dispatch_ = ruvia::http_dispatch::request_stream}});
-    caller.submit(srv.start(caller.worker())).take_value().take_value();
+    caller.submit(srv.start(caller)).take_value().take_value();
     auto retained = ocsp_connect(io, TLS1_3_VERSION, ep1, nullptr);
     const auto& orig_ids = std::get<ruvia::tls_fixed_identities>(original.identities_);
     expect_ocsp_status(retained->native_handle(), primary, orig_ids.primary_.ocsp_response_);
@@ -610,7 +611,7 @@ TEST(Ruvia, ocsp_stapling_selects_identity_and_replaces_certificate_status_pairs
     };
     check(original, false);
     auto repl = make_cfg(true);
-    caller.submit(srv.replace_tls_identities(caller.worker(), listener, repl)).take_value().take_value();
+    caller.submit(srv.replace_tls_identities(caller, listener, repl)).take_value().take_value();
     check(repl, true);
     expect_ocsp_status(retained->native_handle(), primary, orig_ids.primary_.ocsp_response_);
 
@@ -619,18 +620,18 @@ TEST(Ruvia, ocsp_stapling_selects_identity_and_replaces_certificate_status_pairs
             auto rej = repl;
             auto& ids = std::get<ruvia::tls_fixed_identities>(rej.identities_);
             (entry == 0 ? ids.primary_.ocsp_response_ : (entry == 1 ? ids.sni_[0].identity_.ocsp_response_ : ids.local_addresses_[0].identity_.ocsp_response_)) = bytes;
-            EXPECT_THROW(caller.submit(srv.replace_tls_identities(caller.worker(), listener, std::move(rej))).take_value().take_value(), std::invalid_argument);
+            EXPECT_THROW(caller.submit(srv.replace_tls_identities(caller, listener, std::move(rej))).take_value().take_value(), std::invalid_argument);
         }
     }
     auto lib = std::make_shared<ruvia::tls_certificate_store>();
-    EXPECT_THROW((void)lib->insert_or_assign(caller.worker(), 1, id_cfg(primary, sign_ocsp(primary, 1))), std::invalid_argument);
+    EXPECT_THROW((void)lib->insert_or_assign(caller, 1, id_cfg(primary, sign_ocsp(primary, 1))), std::invalid_argument);
     EXPECT_FALSE(lib->contains(1));
 
     auto& repl_ids = std::get<ruvia::tls_fixed_identities>(repl.identities_);
     repl_ids.primary_.ocsp_response_.clear();
     repl_ids.sni_[0].identity_.ocsp_response_.clear();
-    caller.submit(srv.replace_tls_identities(caller.worker(), listener, repl)).take_value().take_value();
+    caller.submit(srv.replace_tls_identities(caller, listener, repl)).take_value().take_value();
     check(repl, true);
     retained.reset();
-    caller.submit(srv.shutdown(caller.worker())).take_value().take_value();
+    caller.submit(srv.shutdown(caller)).take_value().take_value();
 }

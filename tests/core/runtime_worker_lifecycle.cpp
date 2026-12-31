@@ -49,11 +49,11 @@ TEST(Ruvia, worker_pool_failure_drain_and_join_contracts) {
     // 1. Posted failure propagation (started and pre-start stop).
     for (const bool start_pool : {false, true}) {
         SCOPED_TRACE(start_pool);
-        ruvia::worker_pool loops({.loop_count_ = 1, .queue_capacity_ = 1, .blocking_pool_ = nullptr});
-        const auto loop = loops.loop(0);
+        ruvia::worker_pool loops({.worker_count_ = 1, .queue_capacity_ = 1, .blocking_pool_ = nullptr});
+        const auto worker = loops.worker(0);
         bool stopped_on_owner = false;
-        const auto reg = watch_stop_owner(loop, stopped_on_owner);
-        ASSERT_TRUE(loop.worker().post([] {
+        const auto reg = watch_stop_owner(worker, stopped_on_owner);
+        ASSERT_TRUE(worker.post([] {
             throw std::runtime_error("posted task failed");
         }).accepted());
         if (start_pool) {
@@ -70,19 +70,18 @@ TEST(Ruvia, worker_pool_failure_drain_and_join_contracts) {
         std::array<unsigned, 2> task_calls{}, stop_calls{};
         ruvia::worker_ref escaped;
         {
-            ruvia::worker_pool loops({.loop_count_ = 2, .queue_capacity_ = 1, .blocking_pool_ = nullptr});
-            std::array<ruvia::event_loop_stop_registration, 2> stops;
-            const auto loop0 = loops.loop(0);
-            escaped = loop0.worker();
+            ruvia::worker_pool loops({.worker_count_ = 2, .queue_capacity_ = 1, .blocking_pool_ = nullptr});
+            std::array<ruvia::worker_stop_registration, 2> stops;
+            escaped = loops.worker(0);
             for (std::size_t i = 0; i < 2; ++i) {
-                const auto loop = loops.loop(i);
-                stops[i] = loop.on_stop([loop, i, &stop_calls]() -> ruvia::task<void> {
-                    EXPECT_TRUE(loop.worker().is_current());
+                const auto worker = loops.worker(i);
+                stops[i] = worker.on_stop([worker, i, &stop_calls]() -> ruvia::task<void> {
+                    EXPECT_TRUE(worker.is_current());
                     ++stop_calls[i];
                     co_return;
                 });
-                ASSERT_TRUE(loop.worker().post([loop, i, &task_calls] {
-                    EXPECT_TRUE(loop.worker().is_current());
+                ASSERT_TRUE(worker.post([worker, i, &task_calls] {
+                    EXPECT_TRUE(worker.is_current());
                     ++task_calls[i];
                 }).accepted());
             }
@@ -94,12 +93,12 @@ TEST(Ruvia, worker_pool_failure_drain_and_join_contracts) {
         EXPECT_TRUE(!escaped.valid() && !escaped.accepting() && !escaped.is_current() && escaped.id() == 0U);
         EXPECT_EQ(escaped.post([] {}).status(), ruvia::post_status::stopping);
 
-        ruvia::worker_pool self_pool({.loop_count_ = 1, .queue_capacity_ = 1, .blocking_pool_ = nullptr});
-        const auto loop = self_pool.loop(0);
+        ruvia::worker_pool self_pool({.worker_count_ = 1, .queue_capacity_ = 1, .blocking_pool_ = nullptr});
+        const auto worker = self_pool.worker(0);
         std::promise<bool> done;
-        ASSERT_TRUE(loop.worker().post([&] {
+        ASSERT_TRUE(worker.post([&] {
             EXPECT_THROW(self_pool.join(), std::logic_error);
-            done.set_value(loop.worker().is_current());
+            done.set_value(worker.is_current());
         }).accepted());
         self_pool.start();
         EXPECT_TRUE(done.get_future().get());
@@ -108,30 +107,30 @@ TEST(Ruvia, worker_pool_failure_drain_and_join_contracts) {
 
     // 3. Executor handler failure drains shutdown, destroys abandoned queue items, and rejects queued root.
     {
-        ruvia::worker_pool loops({.loop_count_ = 2, .queue_capacity_ = 4, .blocking_pool_ = nullptr});
-        const auto failed = loops.loop(0);
-        const auto peer = loops.loop(1);
+        ruvia::worker_pool loops({.worker_count_ = 2, .queue_capacity_ = 4, .blocking_pool_ = nullptr});
+        const auto failed = loops.worker(0);
+        const auto peer = loops.worker(1);
         std::atomic_bool failed_stop{false}, peer_stop{false}, cont_ran{false}, abandoned_ran{false};
         auto abandoned_tok = std::make_shared<int>(1);
         const std::weak_ptr weak = abandoned_tok;
         auto s1 = failed.on_stop([&]() -> ruvia::task<void> {
-            failed_stop.store(failed.worker().is_current());
+            failed_stop.store(failed.is_current());
             asio::post(ruvia::asio_context(failed), [] {
                 throw std::runtime_error("secondary shutdown failure");
             });
             asio::post(ruvia::asio_context(failed), [&] {
-                cont_ran.store(failed.worker().is_current());
+                cont_ran.store(failed.is_current());
             });
             co_return;
         });
         auto s2 = peer.on_stop([&]() -> ruvia::task<void> {
-            peer_stop.store(peer.worker().is_current());
+            peer_stop.store(peer.is_current());
             co_return;
         });
         asio::post(ruvia::asio_context(failed), [] {
             throw std::runtime_error("executor handler failed");
         });
-        ASSERT_TRUE(failed.worker().post([o = std::move(abandoned_tok), &abandoned_ran] {
+        ASSERT_TRUE(failed.post([o = std::move(abandoned_tok), &abandoned_ran] {
             (void)o;
             abandoned_ran.store(true);
         }).accepted());
@@ -142,7 +141,7 @@ TEST(Ruvia, worker_pool_failure_drain_and_join_contracts) {
         loops.start();
         expect_pool_failure(loops, "executor handler failed");
         EXPECT_TRUE(failed_stop.load() && peer_stop.load() && cont_ran.load() && !abandoned_ran.load() && weak.expired());
-        EXPECT_THROW((void)std::move(abandoned_root).take_value(), ruvia::event_loop_submit_rejected);
+        EXPECT_THROW((void)std::move(abandoned_root).take_value(), ruvia::worker_submit_rejected);
     }
 }
 
@@ -151,11 +150,11 @@ TEST(Ruvia, worker_stop_registration_contracts) {
     // 1. Factory failure, coroutine failure, and empty-task return propagate without skipping siblings.
     for (const int mode : {0, 1, 2}) {
         SCOPED_TRACE(mode);
-        ruvia::worker_pool loops({.loop_count_ = 1, .queue_capacity_ = 4, .blocking_pool_ = nullptr});
-        const auto loop = loops.loop(0);
+        ruvia::worker_pool loops({.worker_count_ = 1, .queue_capacity_ = 4, .blocking_pool_ = nullptr});
+        const auto worker = loops.worker(0);
         std::atomic_bool sibling_ran{false};
-        std::optional<ruvia::event_loop_stop_registration> bad;
-        bad.emplace(loop.on_stop([mode, &bad]() -> ruvia::task<void> {
+        std::optional<ruvia::worker_stop_registration> bad;
+        bad.emplace(worker.on_stop([mode, &bad]() -> ruvia::task<void> {
             if (mode == 0) {
                 throw std::runtime_error("stop factory failed");
             }
@@ -173,7 +172,7 @@ TEST(Ruvia, worker_stop_registration_contracts) {
                 co_return;
             }();
         }));
-        auto sibling = loop.on_stop([&]() -> ruvia::task<void> {
+        auto sibling = worker.on_stop([&]() -> ruvia::task<void> {
             sibling_ran.store(true);
             co_return;
         });
@@ -193,15 +192,15 @@ TEST(Ruvia, worker_stop_registration_contracts) {
         int observed = 0;
         auto old_cap = std::make_shared<int>(1), new_cap = std::make_shared<int>(10);
         const std::weak_ptr old_w = old_cap, new_w = new_cap;
-        auto dest = owner.loop_.on_stop([c = std::move(old_cap), &observed]() -> ruvia::task<void> {
+        auto dest = owner.worker_.on_stop([c = std::move(old_cap), &observed]() -> ruvia::task<void> {
             observed += *c;
             co_return;
         });
-        auto src = owner.loop_.on_stop([c = std::move(new_cap), &observed]() -> ruvia::task<void> {
+        auto src = owner.worker_.on_stop([c = std::move(new_cap), &observed]() -> ruvia::task<void> {
             observed += *c;
             co_return;
         });
-        auto reset_me = owner.loop_.on_stop([&observed]() -> ruvia::task<void> {
+        auto reset_me = owner.worker_.on_stop([&observed]() -> ruvia::task<void> {
             observed += 100;
             co_return;
         });
@@ -218,21 +217,21 @@ TEST(Ruvia, worker_stop_registration_contracts) {
     {
         ruvia::test::handoff_worker owner;
         int observed = 0;
-        ruvia::event_loop_stop_registration dest;
-        auto src = std::make_unique<ruvia::event_loop_stop_registration>(owner.loop_.on_stop([&]() -> ruvia::task<void> {
+        ruvia::worker_stop_registration dest;
+        auto src = std::make_unique<ruvia::worker_stop_registration>(owner.worker_.on_stop([&]() -> ruvia::task<void> {
             observed += 10;
             co_return;
         }));
         auto* raw_src = src.get();
-        auto repl = owner.loop_.on_stop([&]() -> ruvia::task<void> {
+        auto repl = owner.worker_.on_stop([&]() -> ruvia::task<void> {
             observed += 100;
             co_return;
         });
         struct reenter final {
-            std::unique_ptr<ruvia::event_loop_stop_registration> src_;
-            ruvia::event_loop_stop_registration* dest_;
-            ruvia::event_loop_stop_registration* repl_;
-            reenter(std::unique_ptr<ruvia::event_loop_stop_registration> s, ruvia::event_loop_stop_registration* d, ruvia::event_loop_stop_registration* r) noexcept :
+            std::unique_ptr<ruvia::worker_stop_registration> src_;
+            ruvia::worker_stop_registration* dest_;
+            ruvia::worker_stop_registration* repl_;
+            reenter(std::unique_ptr<ruvia::worker_stop_registration> s, ruvia::worker_stop_registration* d, ruvia::worker_stop_registration* r) noexcept :
                 src_(std::move(s)),
                 dest_(d),
                 repl_(r) {}
@@ -246,7 +245,7 @@ TEST(Ruvia, worker_stop_registration_contracts) {
                 co_return;
             }
         };
-        dest = owner.loop_.on_stop(reenter{std::move(src), &dest, &repl});
+        dest = owner.worker_.on_stop(reenter{std::move(src), &dest, &repl});
         owner.attachment_.request_stop();
         dest = std::move(*raw_src);
         EXPECT_TRUE(dest.registered());
@@ -257,22 +256,22 @@ TEST(Ruvia, worker_stop_registration_contracts) {
     // 3. Async stop callbacks start together and stay alive (preserving failure) when registration is reset/overwritten.
     for (const bool destroy : {false, true}) {
         for (const bool fail : {false, true}) {
-            ruvia::worker_pool loops({.loop_count_ = 1, .queue_capacity_ = 4, .blocking_pool_ = nullptr});
-            const auto loop = loops.loop(0);
-            ruvia::worker_signal resume(loop.worker());
+            ruvia::worker_pool loops({.worker_count_ = 1, .queue_capacity_ = 4, .blocking_pool_ = nullptr});
+            const auto worker = loops.worker(0);
+            ruvia::worker_signal resume(worker);
             bool retained = false;
             int observed = 0;
             auto cap = std::make_shared<int>(42);
             const std::weak_ptr weak = cap;
-            std::optional<ruvia::event_loop_stop_registration> reg;
-            reg.emplace(loop.on_stop([&, cap = std::move(cap)]() -> ruvia::task<void> {
+            std::optional<ruvia::worker_stop_registration> reg;
+            reg.emplace(worker.on_stop([&, cap = std::move(cap)]() -> ruvia::task<void> {
                 co_await resume.wait();
                 observed += *cap;
                 if (fail) {
                     throw std::runtime_error("retired stop callback");
                 }
             }));
-            auto peer = loop.on_stop([&]() -> ruvia::task<void> {
+            auto peer = worker.on_stop([&]() -> ruvia::task<void> {
                 if (destroy) {
                     reg.reset();
                 } else {
@@ -297,24 +296,24 @@ TEST(Ruvia, worker_stop_registration_contracts) {
 
 TEST(Ruvia, worker_root_task_contracts) {
     using namespace ruvia::test::runtime_worker_lifecycle_tests;
-    ruvia::worker_pool loops({.loop_count_ = 2, .queue_capacity_ = 8, .blocking_pool_ = nullptr});
-    const auto loop0 = loops.loop(0);
-    const auto loop1 = loops.loop(1);
+    ruvia::worker_pool loops({.worker_count_ = 2, .queue_capacity_ = 8, .blocking_pool_ = nullptr});
+    const auto worker0 = loops.worker(0);
+    const auto worker1 = loops.worker(1);
     loops.start();
 
     // Const result & sync wait/wait_for rejection on any worker (take_value allowed once ready).
-    EXPECT_EQ(loop0.submit([w = loop0.worker()]() -> ruvia::task<const int> {
-        co_return w.is_current() ? 17 : -1;
+    EXPECT_EQ(worker0.submit([worker0]() -> ruvia::task<const int> {
+        co_return worker0.is_current() ? 17 : -1;
     }())
                   .take_value()
                   .take_value(),
         17);
-    loop0.submit([&]() -> ruvia::task<void> {
-        auto r0 = loop0.submit([]() -> ruvia::task<int> {
+    worker0.submit([&]() -> ruvia::task<void> {
+        auto r0 = worker0.submit([]() -> ruvia::task<int> {
             co_return 12;
         }())
                       .take_value();
-        auto r1 = loop1.submit([]() -> ruvia::task<int> {
+        auto r1 = worker1.submit([]() -> ruvia::task<int> {
             co_return 34;
         }())
                       .take_value();
@@ -323,7 +322,7 @@ TEST(Ruvia, worker_root_task_contracts) {
         EXPECT_THROW(r1.wait(), std::logic_error);
         EXPECT_THROW((void)r1.wait_for(std::chrono::milliseconds(1)), std::logic_error);
         while (!r0.ready() || !r1.ready()) {
-            (void)co_await ruvia::sleep_for(loop0.worker(), std::chrono::milliseconds(1));
+            (void)co_await ruvia::sleep_for(worker0, std::chrono::milliseconds(1));
         }
         EXPECT_TRUE(std::move(r0).take_value() == 12 && std::move(r1).take_value() == 34);
     }())
@@ -331,7 +330,7 @@ TEST(Ruvia, worker_root_task_contracts) {
         .take_value();
 
     // Heap result survives retirement, nested task_group drains on stop, abandoned root cleanup runs before join.
-    auto heap_root = loop0.submit([]() -> ruvia::task<std::vector<int>> {
+    auto heap_root = worker0.submit([]() -> ruvia::task<std::vector<int>> {
         co_return std::vector<int>(32, 42);
     }())
                          .take_value();
@@ -339,7 +338,7 @@ TEST(Ruvia, worker_root_task_contracts) {
 
     std::promise<void> nested_started, abandoned_started;
     bool child_done = false;
-    auto nested_root = loop0.submit([](ruvia::worker_ref w, std::promise<void>& started, bool& done_out) -> ruvia::task<void> {
+    auto nested_root = worker0.submit([](ruvia::worker_ref w, std::promise<void>& started, bool& done_out) -> ruvia::task<void> {
         ruvia::task_group outer(w);
         outer.spawn([](const ruvia::worker_ref& worker, bool& done) -> ruvia::task<void> {
             ruvia::task_group inner(worker);
@@ -351,24 +350,24 @@ TEST(Ruvia, worker_root_task_contracts) {
         }(w, done_out));
         started.set_value();
         co_await outer.join();
-    }(loop0.worker(), nested_started, child_done))
+    }(worker0, nested_started, child_done))
                            .take_value();
     nested_started.get_future().get();
 
     struct cleanup_guard final {
-        ruvia::event_loop_ref loop_;
+        ruvia::worker_ref worker_;
         std::atomic<bool>* ran_;
         bool armed_{true};
-        cleanup_guard(ruvia::event_loop_ref l, std::atomic<bool>& r) noexcept :
-            loop_(std::move(l)),
+        cleanup_guard(ruvia::worker_ref w, std::atomic<bool>& r) noexcept :
+            worker_(std::move(w)),
             ran_(&r) {}
         cleanup_guard(cleanup_guard&& o) noexcept :
-            loop_(std::move(o.loop_)),
+            worker_(std::move(o.worker_)),
             ran_(o.ran_),
             armed_(std::exchange(o.armed_, false)) {}
         ~cleanup_guard() {
             if (armed_) {
-                EXPECT_TRUE(loop_.defer_cleanup([r = ran_] {
+                EXPECT_TRUE(worker_.defer_cleanup([r = ran_] {
                     r->store(true, std::memory_order_release);
                 }));
             }
@@ -376,11 +375,11 @@ TEST(Ruvia, worker_root_task_contracts) {
     };
     std::atomic<bool> cleanup_ran{false};
     {
-        auto abandoned = loop1.submit([](ruvia::event_loop_ref l, std::atomic<bool>& ran, std::promise<void>& started) -> ruvia::task<cleanup_guard> {
+        auto abandoned = worker1.submit([](ruvia::worker_ref w, std::atomic<bool>& ran, std::promise<void>& started) -> ruvia::task<cleanup_guard> {
             started.set_value();
-            (void)co_await ruvia::sleep_for(l.worker(), std::chrono::milliseconds(10));
-            co_return cleanup_guard(l, ran);
-        }(loop1, cleanup_ran, abandoned_started))
+            (void)co_await ruvia::sleep_for(w, std::chrono::milliseconds(10));
+            co_return cleanup_guard(w, ran);
+        }(worker1, cleanup_ran, abandoned_started))
                              .take_value();
         abandoned_started.get_future().get();
     }
@@ -393,7 +392,7 @@ TEST(Ruvia, worker_root_task_contracts) {
 
 TEST(Ruvia, worker_queue_destructor_and_attachment_lifecycle) {
     using namespace ruvia::test::runtime_worker_lifecycle_tests;
-    static_assert(!std::is_constructible_v<decltype(ruvia::event_loop_attachment_options{}.failure_), decltype([](std::exception_ptr) {
+    static_assert(!std::is_constructible_v<decltype(ruvia::worker_attachment_options{}.failure_), decltype([](std::exception_ptr) {
         throw std::runtime_error("noexcept");
     })>);
 
@@ -401,14 +400,14 @@ TEST(Ruvia, worker_queue_destructor_and_attachment_lifecycle) {
     for (const int lane : {0, 1, 2}) {
         struct dtor_cb final {
             const ruvia::worker_ref* w_;
-            ruvia::event_loop_attachment* a_;
+            ruvia::worker_attachment* a_;
             bool *ran_, *delivered_;
             dtor_cb(dtor_cb&& o) noexcept :
                 w_(std::exchange(o.w_, nullptr)),
                 a_(o.a_),
                 ran_(o.ran_),
                 delivered_(o.delivered_) {}
-            dtor_cb(const ruvia::worker_ref& w, ruvia::event_loop_attachment& a, bool& r, bool& d) noexcept :
+            dtor_cb(const ruvia::worker_ref& w, ruvia::worker_attachment& a, bool& r, bool& d) noexcept :
                 w_(&w),
                 a_(&a),
                 ran_(&r),
@@ -428,7 +427,7 @@ TEST(Ruvia, worker_queue_destructor_and_attachment_lifecycle) {
         ruvia::test::handoff_worker owner;
         bool ran = false, delivered = false;
         dtor_cb cb(owner.worker_, owner.attachment_, ran, delivered);
-        ASSERT_TRUE(lane == 0 ? owner.worker_.post(std::move(cb)).accepted() : (lane == 1 ? owner.worker_.defer_completion(std::move(cb)) : owner.loop_.defer_cleanup(std::move(cb))));
+        ASSERT_TRUE(lane == 0 ? owner.worker_.post(std::move(cb)).accepted() : (lane == 1 ? owner.worker_.defer_completion(std::move(cb)) : owner.worker_.defer_cleanup(std::move(cb))));
         owner.attachment_.run();
         EXPECT_TRUE(delivered);
     }
@@ -442,12 +441,12 @@ TEST(Ruvia, worker_queue_destructor_and_attachment_lifecycle) {
             reporting_thread = std::this_thread::get_id();
         }});
         {
-            auto consumed = owner.loop_.submit(failed_abandoned_attachment_root()).take_value();
+            auto consumed = owner.worker_.submit(failed_abandoned_attachment_root()).take_value();
             owner.poll_as_runner();
             EXPECT_THROW((void)std::move(consumed).take_value(), std::runtime_error);
         }
         EXPECT_EQ(reports, 0);
-        auto abandoned = std::make_optional(owner.loop_.submit(failed_abandoned_attachment_root()).take_value());
+        auto abandoned = std::make_optional(owner.worker_.submit(failed_abandoned_attachment_root()).take_value());
         owner.poll_as_runner();
         std::thread([&] {
             abandoning_thread = std::this_thread::get_id();
@@ -458,27 +457,27 @@ TEST(Ruvia, worker_queue_destructor_and_attachment_lifecycle) {
     }
     {
         asio::io_context io;
-        std::optional<ruvia::event_loop_attachment> att;
-        std::optional<ruvia::event_loop_ref> loop;
+        std::optional<ruvia::worker_attachment> att;
+        std::optional<ruvia::worker_ref> worker;
         auto life = std::make_shared<int>(42);
         const std::weak_ptr weak = life;
         const auto first = std::make_exception_ptr(std::runtime_error("first"));
         const auto nested = std::make_exception_ptr(std::runtime_error("nested"));
         int reports = 0;
         bool survived = false;
-        att.emplace(io, ruvia::event_loop_attachment_options{.blocking_pool_ = nullptr, .failure_ = [&, life = std::move(life)](std::exception_ptr err) noexcept {
+        att.emplace(io, ruvia::worker_attachment_options{.blocking_pool_ = nullptr, .failure_ = [&, life = std::move(life)](std::exception_ptr err) noexcept {
             ++reports;
             if (err == first) {
-                loop->report_failure(nested);
-                survived = !att && !loop && !weak.expired() && *life == 42;
+                worker->report_failure(nested);
+                survived = !att && !worker && !weak.expired() && *life == 42;
             } else {
                 att.reset();
-                loop.reset();
+                worker.reset();
             }
         }});
-        loop.emplace(att->loop());
+        worker.emplace(att->worker());
         asio::post(io, [&] {
-            loop->report_failure(first);
+            worker->report_failure(first);
         });
         att->run();
         EXPECT_TRUE(reports == 2 && survived && weak.expired());
@@ -487,9 +486,9 @@ TEST(Ruvia, worker_queue_destructor_and_attachment_lifecycle) {
     // 3. Reattach before previous run() returns; concurrent retirement + current() lookup + nested foreign runner guard rejection.
     {
         asio::io_context io;
-        ruvia::event_loop_attachment first(io, {.blocking_pool_ = nullptr});
-        std::optional<ruvia::event_loop_attachment> repl;
-        std::optional<ruvia::event_loop_runner_guard> nested;
+        ruvia::worker_attachment first(io, {.blocking_pool_ = nullptr});
+        std::optional<ruvia::worker_attachment> repl;
+        std::optional<ruvia::worker_runner_guard> nested;
         bool ok_reattach = false;
         int attempts = 0;
         const auto reattach = [&](const auto& retry) -> void {
@@ -500,10 +499,10 @@ TEST(Ruvia, worker_queue_destructor_and_attachment_lifecycle) {
                 });
                 return;
             }
-            repl.emplace(io, ruvia::event_loop_attachment_options{.blocking_pool_ = nullptr});
-            const auto rep_loop = repl->loop();
+            repl.emplace(io, ruvia::worker_attachment_options{.blocking_pool_ = nullptr});
+            const auto rep_worker = repl->worker();
             nested.reset();
-            ok_reattach = ruvia::worker_ref::current().id() == rep_loop.worker().id();
+            ok_reattach = ruvia::worker_ref::current().id() == rep_worker.id();
             repl->request_stop();
         };
         asio::post(io, [&] {
@@ -535,13 +534,13 @@ TEST(Ruvia, worker_queue_destructor_and_attachment_lifecycle) {
             asio::post(reader.io_, [&] {
                 EXPECT_EQ(ruvia::worker_ref::current().id(), reader_id);
                 {
-                    const ruvia::event_loop_runner_guard same(reader.attachment_);
+                    const ruvia::worker_runner_guard same(reader.attachment_);
                     EXPECT_EQ(ruvia::worker_ref::current().id(), reader_id);
                 }
-                EXPECT_THROW((void)ruvia::event_loop_runner_guard(nested.attachment_), std::logic_error);
+                EXPECT_THROW((void)ruvia::worker_runner_guard(nested.attachment_), std::logic_error);
                 EXPECT_EQ(ruvia::worker_ref::current().id(), reader_id);
             });
-            const ruvia::event_loop_runner_guard g(reader.attachment_);
+            const ruvia::worker_runner_guard g(reader.attachment_);
             reader.io_.run_one();
         }
         churn.join();
@@ -554,14 +553,14 @@ TEST(Ruvia, worker_queue_destructor_and_attachment_lifecycle) {
     {
         auto cold_cap = std::make_shared<int>(11), stop_cap = std::make_shared<int>(22);
         const std::weak_ptr weak_cold = cold_cap, weak_stop = stop_cap;
-        std::optional<ruvia::event_loop_stop_registration> reg;
+        std::optional<ruvia::worker_stop_registration> reg;
         {
             ruvia::test::handoff_worker owner;
-            reg.emplace(owner.loop_.on_stop([o = std::move(stop_cap)]() -> ruvia::task<void> {
+            reg.emplace(owner.worker_.on_stop([o = std::move(stop_cap)]() -> ruvia::task<void> {
                 (void)o;
                 co_return;
             }));
-            auto root = owner.loop_.submit([](std::shared_ptr<int> o) -> ruvia::task<int> {
+            auto root = owner.worker_.submit([](std::shared_ptr<int> o) -> ruvia::task<int> {
                 co_return *o;
             }(std::move(cold_cap)))
                             .take_value();
@@ -575,30 +574,30 @@ TEST(Ruvia, worker_queue_destructor_and_attachment_lifecycle) {
             co_return;
         };
         owner.attachment_.request_stop();
-        EXPECT_THROW((void)owner.loop_.on_stop(empty_cb), std::invalid_argument);
-        EXPECT_THROW((void)owner.loop_.on_stop(cb), std::runtime_error);
+        EXPECT_THROW((void)owner.worker_.on_stop(empty_cb), std::invalid_argument);
+        EXPECT_THROW((void)owner.worker_.on_stop(cb), std::runtime_error);
         owner.attachment_.run();
-        EXPECT_THROW((void)owner.loop_.on_stop(cb), std::logic_error);
-        EXPECT_THROW((void)owner.loop_.on_stop(empty_cb), std::logic_error);
+        EXPECT_THROW((void)owner.worker_.on_stop(cb), std::logic_error);
+        EXPECT_THROW((void)owner.worker_.on_stop(empty_cb), std::logic_error);
     }
 }
 
 TEST(Ruvia, worker_runtime_async_join_and_shutdown_contracts) {
     // 1. Wrong caller, reserved post_factory, cold ABA reuse, TLS exit receipt, concurrent destruction & 4-caller race.
     {
-        ruvia::worker_pool pool({.loop_count_ = 4, .blocking_pool_ = nullptr});
+        ruvia::worker_pool pool({.worker_count_ = 4, .blocking_pool_ = nullptr});
         pool.start();
-        const auto caller = pool.loop(0);
-        const auto other = pool.loop(1);
+        const auto caller = pool.worker(0);
+        const auto other = pool.worker(1);
 
         ruvia::worker_runtime target;
         caller.submit([&]() -> ruvia::task<void> {
             EXPECT_THROW(co_await target.async_join(ruvia::worker_ref{}), std::logic_error);
-            EXPECT_THROW(co_await target.async_join(other.worker()), std::logic_error);
-            ruvia::worker_signal done(caller.worker());
+            EXPECT_THROW(co_await target.async_join(other), std::logic_error);
+            ruvia::worker_signal done(caller);
             std::exception_ptr failure;
             EXPECT_EQ(target.worker().post_factory([&]() -> ruvia::move_only_function<void()> {
-                ruvia::async_start(target.async_join(caller.worker()), asio::bind_executor(ruvia::asio_executor(caller.worker()), [&](std::exception_ptr err) {
+                ruvia::async_start(target.async_join(caller), asio::bind_executor(ruvia::asio_executor(caller), [&](std::exception_ptr err) {
                     failure = std::move(err);
                     done.notify();
                 }));
@@ -613,7 +612,7 @@ TEST(Ruvia, worker_runtime_async_join_and_shutdown_contracts) {
         target.join();
 
         std::optional<ruvia::worker_runtime> reused(std::in_place);
-        auto pending = reused->async_join(caller.worker());
+        auto pending = reused->async_join(caller);
         reused.emplace();
         caller.submit(std::move(pending)).take_value().take_value();
         EXPECT_TRUE(reused->worker().accepting());
@@ -638,14 +637,14 @@ TEST(Ruvia, worker_runtime_async_join_and_shutdown_contracts) {
             std::promise<void> ack;
             ruvia::worker_runtime rt;
             rt.configure({.startup_ = [&] {
-                thread_local exit_receipt receipt{caller.worker(), ack, delivered};
+                thread_local exit_receipt receipt{caller, ack, delivered};
                 rt.mark_ready();
             }});
             ASSERT_TRUE(rt.start() && rt.wait_until_ready());
             caller.submit([&]() -> ruvia::task<void> {
-                co_await rt.async_join(caller.worker());
-                co_await rt.async_join(caller.worker());
-                EXPECT_TRUE(caller.worker().is_current() && delivered.load());
+                co_await rt.async_join(caller);
+                co_await rt.async_join(caller);
+                EXPECT_TRUE(caller.is_current() && delivered.load());
             }())
                 .take_value()
                 .take_value();
@@ -665,7 +664,7 @@ TEST(Ruvia, worker_runtime_async_join_and_shutdown_contracts) {
             ASSERT_TRUE(rt->start() && rt->wait_until_ready());
             auto root = caller.submit([](ruvia::worker_runtime* r, const ruvia::worker_ref& w) -> ruvia::task<void> {
                 co_await r->async_join(w);
-            }(rt.get(), caller.worker()))
+            }(rt.get(), caller))
                             .take_value();
             ASSERT_EQ(in_shutdown.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
             EXPECT_FALSE(root.ready());
@@ -690,12 +689,12 @@ TEST(Ruvia, worker_runtime_async_join_and_shutdown_contracts) {
             std::array<bool, 4> ok{};
             std::vector<ruvia::root_task<void>> roots;
             for (std::size_t i = 0; i < 4; ++i) {
-                const auto loop = pool.loop(i);
-                roots.push_back(loop.submit([](ruvia::worker_runtime& r, ruvia::worker_ref w, std::barrier<>& b, bool& res) -> ruvia::task<void> {
+                const auto worker = pool.worker(i);
+                roots.push_back(worker.submit([](ruvia::worker_runtime& r, ruvia::worker_ref w, std::barrier<>& b, bool& res) -> ruvia::task<void> {
                     b.arrive_and_wait();
                     co_await r.async_join(w);
                     res = ruvia::worker_ref::current().id() == w.id() && r.state() == ruvia::worker_runtime_state::stopped;
-                }(rt, loop.worker(), gate, ok[i]))
+                }(rt, worker, gate, ok[i]))
                         .take_value());
             }
             for (auto& root : roots) {
@@ -777,14 +776,14 @@ TEST(Ruvia, worker_runtime_async_join_and_shutdown_contracts) {
 
 TEST(Ruvia, defer_cleanup_contracts) {
     void (*null_ptr)() = nullptr;
-    const ruvia::event_loop_ref retired{};
+    const ruvia::worker_ref retired{};
     ruvia::test::handoff_worker owner;
-    for (const auto& check_loop : {retired, owner.loop_}) {
-        EXPECT_THROW((void)check_loop.defer_cleanup(null_ptr), std::invalid_argument);
-        EXPECT_THROW((void)check_loop.defer_cleanup(std::function<void()>{}), std::invalid_argument);
-        EXPECT_THROW((void)check_loop.defer_cleanup(ruvia::function_ref<void()>{}), std::invalid_argument);
-        EXPECT_THROW((void)check_loop.defer_cleanup(ruvia::move_only_function<void() const>{}), std::invalid_argument);
-        EXPECT_THROW((void)check_loop.defer_cleanup(ruvia::move_only_function<void() noexcept>{}), std::invalid_argument);
+    for (const auto& check_worker : {retired, owner.worker_}) {
+        EXPECT_THROW((void)check_worker.defer_cleanup(null_ptr), std::invalid_argument);
+        EXPECT_THROW((void)check_worker.defer_cleanup(std::function<void()>{}), std::invalid_argument);
+        EXPECT_THROW((void)check_worker.defer_cleanup(ruvia::function_ref<void()>{}), std::invalid_argument);
+        EXPECT_THROW((void)check_worker.defer_cleanup(ruvia::move_only_function<void() const>{}), std::invalid_argument);
+        EXPECT_THROW((void)check_worker.defer_cleanup(ruvia::move_only_function<void() noexcept>{}), std::invalid_argument);
     }
     owner.stop_and_run();
 }

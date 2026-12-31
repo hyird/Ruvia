@@ -78,7 +78,7 @@ void jwt_test_routes(ruvia::routes& r) {
     r.get("/subject", &jwt_test_controller::handle_subject);
 }
 
-ruvia::task<void> run_spa_fallback_test(const std::filesystem::path& root_dir, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) {
+ruvia::task<void> run_spa_fallback_test(const std::filesystem::path& root_dir, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) {
     auto ephemeral = ruvia::bind_ephemeral_tcp_listener("127.0.0.1", 1);
     const auto port = ephemeral.port();
 
@@ -140,7 +140,7 @@ ruvia::task<void> run_spa_fallback_test(const std::filesystem::path& root_dir, c
     co_await server.shutdown();
 }
 
-ruvia::task<void> run_insecure_tls_client_test(const ruvia::test::tls_identity& identity, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) {
+ruvia::task<void> run_insecure_tls_client_test(const ruvia::test::tls_identity& identity, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) {
     auto ephemeral = ruvia::bind_ephemeral_tcp_listener("127.0.0.1", 1);
     const auto port = ephemeral.port();
 
@@ -519,7 +519,7 @@ TEST(Ruvia, StaticRootSpaFallbackAndExclusions) {
         out << "console.log(1);";
     }
     ruvia::blocking_pool pool({.thread_count_ = 1});
-    ruvia::test::run_on_loop([&dir](asio::io_context&, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) {
+    ruvia::test::run_on_loop([&dir](asio::io_context&, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) {
         return run_spa_fallback_test(dir.path(), loop, worker);
     }, {.blocking_pool_ = &pool});
 }
@@ -527,7 +527,7 @@ TEST(Ruvia, StaticRootSpaFallbackAndExclusions) {
 TEST(Ruvia, HttpClientInsecureSkipVerifyAuthHelpersAndClassify) {
     const ruvia::test::tls_identity identity("localhost", "DNS:localhost,IP:127.0.0.1");
     ruvia::blocking_pool pool({.thread_count_ = 1});
-    ruvia::test::run_on_loop([&identity](asio::io_context&, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) {
+    ruvia::test::run_on_loop([&identity](asio::io_context&, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) {
         return run_insecure_tls_client_test(identity, loop, worker);
     }, {.blocking_pool_ = &pool});
 

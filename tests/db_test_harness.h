@@ -23,10 +23,10 @@ namespace ruvia::test {
 }
 
 template <typename callback_type>
-inline void run_db_client(const db_config& config, event_loop_attachment_options options, callback_type&& callback) {
+inline void run_db_client(const db_config& config, worker_attachment_options options, callback_type&& callback) {
     decltype(auto) io = new_test_io_context();
-    event_loop_attachment attachment(io, std::move(options));
-    db_client client(attachment.loop(), config);
+    worker_attachment attachment(io, std::move(options));
+    db_client client(attachment.worker(), config);
     drive_backend_client(attachment, client, std::forward<callback_type>(callback));
 }
 

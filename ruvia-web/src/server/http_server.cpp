@@ -87,10 +87,10 @@ void standalone_host_configuration<derived_type>::request_stop() & noexcept {
     static_cast<derived_type&>(*this).state_->close();
 }
 
-http_server::http_server(event_loop_ref loop) :
-    http_server(std::move(loop), http_server_callbacks{}, server_config{}) {}
-http_server::http_server(event_loop_ref loop, http_server_callbacks callbacks, server_config config) :
-    state_(std::make_shared<detail::http_server_group_state>(std::span<const event_loop_ref>(&loop, 1), single_callbacks(std::move(callbacks)), config)) {
+http_server::http_server(worker_ref worker) :
+    http_server(std::move(worker), http_server_callbacks{}, server_config{}) {}
+http_server::http_server(worker_ref worker, http_server_callbacks callbacks, server_config config) :
+    state_(std::make_shared<detail::http_server_group_state>(std::span<const worker_ref>(&worker, 1), single_callbacks(std::move(callbacks)), config)) {
     state_->bind_stop();
 }
 http_server::~http_server() {
@@ -180,12 +180,12 @@ http_server_stats listener_controls::stats() const {
     return backend_->stats();
 }
 
-http_server_group::http_server_group(argument_list<event_loop_ref> loops) :
-    http_server_group(loops.span(), [](const worker_ref&) {
+http_server_group::http_server_group(argument_list<worker_ref> workers) :
+    http_server_group(workers.span(), [](const worker_ref&) {
         return http_server_callbacks{};
     }, server_config{}) {}
-http_server_group::http_server_group(argument_list<event_loop_ref> loops, http_server_callbacks_factory callbacks, server_config config) :
-    http_server_group(std::make_shared<detail::http_server_group_state>(loops.span(), std::move(callbacks), config)) {}
+http_server_group::http_server_group(argument_list<worker_ref> workers, http_server_callbacks_factory callbacks, server_config config) :
+    http_server_group(std::make_shared<detail::http_server_group_state>(workers.span(), std::move(callbacks), config)) {}
 http_server_group::http_server_group(std::shared_ptr<detail::http_server_group_state> state) :
     listener_controls(detail::http_server_group_state::make_listener_backend(state)),
     state_(std::move(state)) {

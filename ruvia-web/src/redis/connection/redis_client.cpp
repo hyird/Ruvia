@@ -20,8 +20,8 @@
 #include "ruvia/client_tls.h"
 #include "ruvia/client_transport_config.h"
 #include "ruvia/dns_resolver.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/worker_capability.h"
+#include "ruvia/worker_ref.h"
 
 namespace ruvia::detail {
 
@@ -250,7 +250,7 @@ redis_executor redis_client_runtime::executor(capability_scope& scope, operation
 
 class redis_client_state final : public std::enable_shared_from_this<redis_client_state> {
 public:
-    redis_client_state(event_loop_ref loop, const redis_config& config);
+    redis_client_state(worker_ref worker, const redis_config& config);
 
     redis_client_state(const redis_client_state&) = delete;
     redis_client_state& operator=(const redis_client_state&) = delete;
@@ -259,7 +259,7 @@ public:
         return *lifecycle_;
     }
     void init_lifecycle() {
-        lifecycle_.emplace(*this, loop_);
+        lifecycle_.emplace(*this, worker_);
     }
     [[nodiscard]] redis_executor executor();
     [[nodiscard]] redis_executor scoped_executor(const const_worker_services& services);
@@ -276,16 +276,14 @@ private:
         return runtime_;
     }
 
-    event_loop_ref loop_;
     worker_ref worker_;
     redis_client_runtime runtime_;
     // Retires scopes before backend storage is destroyed.
     std::optional<client_lifecycle<redis_client_state>> lifecycle_;
 };
-redis_client_state::redis_client_state(event_loop_ref loop, const redis_config& config) :
-    loop_(client_lifecycle<redis_client_state>::require_loop(std::move(loop))),
-    worker_(loop_.worker()),
-    runtime_(asio_context(loop_), worker_, redis_config_storage(config)) {}
+redis_client_state::redis_client_state(worker_ref worker, const redis_config& config) :
+    worker_(client_lifecycle<redis_client_state>::require_worker(std::move(worker))),
+    runtime_(asio_context(worker_), worker_, redis_config_storage(config)) {}
 
 void redis_client_state::throw_not_ready() {
     throw std::logic_error("redis client is not connected");
@@ -313,8 +311,8 @@ redis_executor redis_executor_access::make_scoped(const redis_client& client, co
 
 namespace ruvia {
 
-redis_client::redis_client(event_loop_ref loop, const redis_config& config) :
-    state_(std::make_shared<detail::redis_client_state>(std::move(loop), config)) {
+redis_client::redis_client(worker_ref worker, const redis_config& config) :
+    state_(std::make_shared<detail::redis_client_state>(std::move(worker), config)) {
     state_->init_lifecycle();
 }
 

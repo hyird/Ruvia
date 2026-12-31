@@ -23,7 +23,6 @@
 
 namespace ruvia {
 
-class event_loop_ref;
 namespace detail {
 class tcp_client_state;
 }
@@ -56,7 +55,7 @@ struct tcp_client_config final {
 // read/write operations and join running ones before retiring the transport.
 class tcp_client final {
 public:
-    tcp_client(event_loop_ref loop, const tcp_client_config& config);
+    tcp_client(worker_ref worker, const tcp_client_config& config);
     ~tcp_client();
     tcp_client(const tcp_client&) = delete;
     tcp_client& operator=(const tcp_client&) = delete;

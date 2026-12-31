@@ -14,7 +14,6 @@
 #include <variant>
 
 #include "ruvia/delivery_result.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
@@ -274,6 +273,32 @@ template <typename result_type, typename dispatch_type>
     }
 }
 
+template <typename result_type, typename fn_type>
+[[nodiscard]] task<result_type> run_local_call_on(worker_ref caller, fn_type fn, operation_options options) {
+    if (!caller.is_current()) {
+        throw std::logic_error("worker call must be awaited on its caller worker");
+    }
+    options.timeout_ = operation_deadline(options.timeout_).timeout();
+    require_active_call(options);
+    if (!caller.accepting()) {
+        throw std::system_error(std::make_error_code(std::errc::operation_canceled), "caller worker is stopping");
+    }
+    using traits = remote_task_traits<std::invoke_result_t<fn_type&>>;
+    if constexpr (traits::is_task) {
+        if constexpr (std::is_void_v<result_type>) {
+            co_await std::invoke(fn);
+        } else {
+            co_return co_await std::invoke(fn);
+        }
+    } else {
+        if constexpr (std::is_void_v<result_type>) {
+            std::invoke(fn);
+        } else {
+            co_return std::invoke(fn);
+        }
+    }
+}
+
 }  // namespace detail
 
 // Runs every task concurrently on `worker_value` and waits for all to finish.
@@ -376,6 +401,9 @@ template <typename fn_type>
     if (detail::is_null_callable(fn)) {
         throw std::invalid_argument("call_on requires a callable");
     }
+    if (caller.id() == target.id() && (!traits::is_task || (!options.timeout_.has_value() && !options.stop_token_.stoppable()))) {
+        return detail::run_local_call_on<value_type>(std::move(caller), std::move(fn), std::move(options));
+    }
     return detail::dispatch_worker_call<value_type>(std::move(caller), std::move(options), [target = std::move(target), fn = std::move(fn)](auto reply, operation_options bounds) mutable {
         auto run = [target, fn = std::move(fn), reply = std::move(reply), bounds = std::move(bounds)]() mutable {
             if constexpr (traits::is_task) {
@@ -410,25 +438,25 @@ template <typename fn_type>
     });
 }
 
-// Runs one coroutine on a temporary single-loop worker_pool and blocks the
+// Runs one coroutine on a temporary single-worker worker_pool and blocks the
 // calling thread until completion, then cleanly joins the pool.
 template <typename fn_type>
-    requires std::invocable<fn_type&, event_loop_ref>
-[[nodiscard]] auto sync_wait(fn_type&& fn, worker_pool_options options = {}) -> typename std::invoke_result_t<fn_type&, event_loop_ref>::value_type {
-    using result_type = typename std::invoke_result_t<fn_type&, event_loop_ref>::value_type;
+    requires std::invocable<fn_type&, worker_ref>
+[[nodiscard]] auto sync_wait(fn_type&& fn, worker_pool_options options = {}) -> typename std::invoke_result_t<fn_type&, worker_ref>::value_type {
+    using result_type = typename std::invoke_result_t<fn_type&, worker_ref>::value_type;
     if (worker_ref::current().valid()) {
         throw std::logic_error("sync_wait cannot block a worker thread");
     }
-    if (options.loop_count_ == 0) {
-        options.loop_count_ = 1;
+    if (options.worker_count_ == 0) {
+        options.worker_count_ = 1;
     }
     worker_pool pool(std::move(options));
     pool.start();
-    const auto loop = pool.loop(0);
+    const auto worker = pool.worker(0);
     std::exception_ptr failure;
     std::optional<detail::combinator_slot_t<result_type>> value;
     try {
-        auto submitted = loop.submit(fn(loop));
+        auto submitted = worker.submit(fn(worker));
         if (!submitted.ok()) {
             throw std::runtime_error("sync_wait failed to submit task to temporary worker pool");
         }
@@ -463,7 +491,7 @@ template <typename t_type>
         throw std::logic_error("sync_wait cannot block a worker thread");
     }
     return sync_wait(
-        [task_value = std::move(task_value)](event_loop_ref) mutable -> task<t_type> {
+        [task_value = std::move(task_value)](worker_ref) mutable -> task<t_type> {
         return std::move(task_value);
     },
         std::move(options));

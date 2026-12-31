@@ -20,7 +20,6 @@
 
 #include "handoff_fixture.h"
 #include "ruvia/asio_bridge.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/pool_lease.h"
@@ -32,7 +31,6 @@
 #include "ruvia/wait_result.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
-#include "worker_task_fixture.h"
 
 namespace ruvia::test::worker_wait_tests {
 
@@ -53,7 +51,7 @@ struct counting_observer final {
 
 template <typename acquire_type, auto fn, typename target_type>
 concept binds_leave_callback = requires(acquire_type& acquire, target_type&& target) {
-    acquire.template set_on_leave<fn>(std::forward<target_type>(target));
+    detail::pool_lease_access::set_on_leave<fn>(acquire, std::forward<target_type>(target));
 };
 
 struct delivery_payload_state final {
@@ -94,17 +92,17 @@ template <typename value_type>
 }
 
 task<void> observe_waiter(pool_lease_scheduler& scheduler, std::optional<operation_timeout> timeout, stop_token token, std::optional<wait_status>& status) {
-    const auto result = co_await scheduler.acquire({.timeout_ = timeout, .stop_token_ = std::move(token)});
+    auto result = co_await scheduler.acquire({.timeout_ = timeout, .stop_token_ = std::move(token)});
     status = result.status();
     if (result.has_value()) {
-        scheduler.release(result.value());
+        std::move(result).take_value().release();
     }
 }
 
-task<void> record_handoff(pool_lease_scheduler& scheduler, stop_token token, std::optional<wait_result<std::size_t>>& result, int* departures = nullptr) {
+task<void> record_handoff(pool_lease_scheduler& scheduler, stop_token token, std::optional<wait_result<pool_lease>>& result, int* departures = nullptr) {
     auto acquire = scheduler.acquire({.stop_token_ = std::move(token)});
     if (departures != nullptr) {
-        acquire.set_on_leave([](void* context) noexcept {
+        detail::pool_lease_access::set_on_leave(acquire, [](void* context) noexcept {
             ++*static_cast<int*>(context);
         }, departures);
     }
@@ -113,7 +111,7 @@ task<void> record_handoff(pool_lease_scheduler& scheduler, stop_token token, std
 
 task<void> cancel_peer_on_leave(pool_lease_scheduler& scheduler, stop_source& peer, std::optional<wait_status>& status) {
     auto acquire = scheduler.acquire();
-    acquire.set_on_leave<&stop_source::request_stop>(peer);
+    detail::pool_lease_access::set_on_leave<&stop_source::request_stop>(acquire, peer);
     status = (co_await acquire).status();
 }
 
@@ -235,7 +233,7 @@ TEST(Ruvia, worker_wait_result_and_suspend_race_contracts) {
     EXPECT_EQ(std::move(value).take_value(), 7);
     EXPECT_FALSE(value.valid());
     EXPECT_FALSE(value.has_value());
-    EXPECT_FALSE(value.ok());
+    EXPECT_TRUE(value.ok());
     EXPECT_EQ(value.status(), ruvia::wait_status::value);
     EXPECT_THROW((void)value.value(), std::logic_error);
 
@@ -248,7 +246,8 @@ TEST(Ruvia, worker_wait_result_and_suspend_race_contracts) {
     EXPECT_TRUE(ok_void.valid() && ok_void.ok());
     ok_void.value();
     std::move(ok_void).take_value();
-    EXPECT_FALSE(ok_void.valid() || ok_void.ok());
+    EXPECT_FALSE(ok_void.valid() || ok_void.has_value());
+    EXPECT_TRUE(ok_void.ok());
     EXPECT_EQ(ok_void.status(), ruvia::wait_status::value);
     EXPECT_THROW(ok_void.value(), std::logic_error);
     const auto cancelled_void = ruvia::wait_result<void>::from_status(ruvia::wait_status::cancelled);
@@ -344,17 +343,19 @@ TEST(Ruvia, pool_lease_scheduler_try_acquire_validation_and_lifecycle) {
     ruvia::test::post_on_io_loop([](const ruvia::worker_ref& worker) {
         EXPECT_THROW((void)ruvia::pool_lease_scheduler(0, worker), std::invalid_argument);
         ruvia::pool_lease_scheduler scheduler(2, worker);
-        const auto first = scheduler.try_acquire();
-        const auto second = scheduler.try_acquire();
+        auto first = scheduler.try_acquire();
+        auto second = scheduler.try_acquire();
         ASSERT_TRUE(first.has_value());
         ASSERT_TRUE(second.has_value());
-        EXPECT_NE(*first, *second);
+        const auto first_slot = first->slot();
+        EXPECT_NE(first_slot, second->slot());
         EXPECT_FALSE(scheduler.try_acquire().has_value());
-        scheduler.release(*first);
-        const auto reacquired = scheduler.try_acquire();
-        EXPECT_EQ(reacquired, first);
-        scheduler.release(*reacquired);
-        scheduler.release(*second);
+        first->release();
+        auto reacquired = scheduler.try_acquire();
+        ASSERT_TRUE(reacquired.has_value());
+        EXPECT_EQ(reacquired->slot(), first_slot);
+        reacquired->release();
+        second->release();
         EXPECT_TRUE(scheduler.close());
         EXPECT_FALSE(scheduler.try_acquire().has_value());
 
@@ -363,9 +364,9 @@ TEST(Ruvia, pool_lease_scheduler_try_acquire_validation_and_lifecycle) {
             auto op = pool.acquire();
             EXPECT_TRUE(op.await_ready());
         }
-        const auto recovered = pool.try_acquire();
+        auto recovered = pool.try_acquire();
         ASSERT_TRUE(recovered.has_value());
-        pool.release(*recovered);
+        recovered->release();
     });
 
     // Full wait_bounds / timeout / cancellation / handoff / close matrix.
@@ -377,23 +378,25 @@ TEST(Ruvia, pool_lease_scheduler_try_acquire_validation_and_lifecycle) {
                 auto discarded = scheduler.acquire();
                 static_cast<void>(discarded);
             }
-            const auto first = co_await scheduler.acquire();
+            auto first = co_await scheduler.acquire();
             EXPECT_TRUE(first.has_value());
             if (!first.has_value()) {
                 co_return;
             }
-            scheduler.release(first.value());
-            const auto reacquired = co_await scheduler.acquire();
-            EXPECT_EQ(reacquired.value(), first.value());
+            const auto first_slot = first.value().slot();
+            std::move(first).take_value().release();
+            auto reacquired = co_await scheduler.acquire();
+            EXPECT_EQ(reacquired.value().slot(), first_slot);
+            auto reacquired_lease = std::move(reacquired).take_value();
 
             bool released = false;
-            asio::post(io, [&scheduler, &released, idx = first.value()] {
-                scheduler.release(idx);
+            asio::post(io, [&reacquired_lease, &released] {
+                reacquired_lease.release();
                 released = true;
             });
-            const auto handed_off = co_await scheduler.acquire();
+            auto handed_off = co_await scheduler.acquire();
             EXPECT_TRUE(released);
-            EXPECT_EQ(handed_off.value(), first.value());
+            EXPECT_EQ(handed_off.value().slot(), first_slot);
 
             asio::post(io, [&scheduler] {
                 static_cast<void>(scheduler.close());
@@ -401,7 +404,7 @@ TEST(Ruvia, pool_lease_scheduler_try_acquire_validation_and_lifecycle) {
             EXPECT_EQ((co_await scheduler.acquire()).status(), ruvia::wait_status::closed);
             EXPECT_TRUE(scheduler.closed());
             EXPECT_FALSE(scheduler.close());
-            scheduler.release(first.value());
+            std::move(handed_off).take_value().release();
             EXPECT_EQ((co_await scheduler.acquire()).status(), ruvia::wait_status::closed);
 
             auto moved_acquire = scheduler.acquire();
@@ -413,7 +416,8 @@ TEST(Ruvia, pool_lease_scheduler_try_acquire_validation_and_lifecycle) {
         // Timeout bounds: invalid non-positive, passed deadline, relative, absolute, saturation.
         {
             ruvia::pool_lease_scheduler scheduler(1, worker);
-            const auto held = scheduler.try_acquire().value();
+            auto held = scheduler.try_acquire().value();
+            const auto held_slot = held.slot();
             EXPECT_THROW(static_cast<void>(scheduler.acquire({.timeout_ = std::chrono::milliseconds(0)})), std::invalid_argument);
             EXPECT_THROW(static_cast<void>(scheduler.acquire({.timeout_ = std::chrono::milliseconds(-5)})), std::invalid_argument);
             EXPECT_EQ((co_await scheduler.acquire({.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::time_point{})})).status(), ruvia::wait_status::timed_out);
@@ -428,14 +432,14 @@ TEST(Ruvia, pool_lease_scheduler_try_acquire_validation_and_lifecycle) {
             ruvia::task_group scope(worker);
             scope.spawn(observe_waiter(scheduler, now, {}, zero_status));
             scope.spawn(observe_waiter(scheduler, passed, {}, past_status));
-            scheduler.release(held);
+            held.release();
             co_await scope.join();
             EXPECT_EQ(zero_status, ruvia::wait_status::timed_out);
             EXPECT_EQ(past_status, ruvia::wait_status::timed_out);
-            const auto reacquired = co_await scheduler.acquire({.timeout_ = passed});
+            auto reacquired = co_await scheduler.acquire({.timeout_ = passed});
             EXPECT_TRUE(reacquired.has_value());
             if (reacquired.has_value()) {
-                EXPECT_EQ(reacquired.value(), held);
+                EXPECT_EQ(reacquired.value().slot(), held_slot);
             }
 
             // Saturated timeout does not wrap into the past before close.
@@ -443,26 +447,29 @@ TEST(Ruvia, pool_lease_scheduler_try_acquire_validation_and_lifecycle) {
                 static_cast<void>(scheduler.close());
             });
             EXPECT_EQ((co_await scheduler.acquire({.timeout_ = std::chrono::milliseconds::max()})).status(), ruvia::wait_status::closed);
-            scheduler.release(held);
+            if (reacquired.has_value()) {
+                std::move(reacquired).take_value().release();
+            }
         }
 
         // Cancellation commits before same-stack close.
         {
             ruvia::pool_lease_scheduler scheduler(1, worker);
-            const auto held = scheduler.try_acquire().value();
+            auto held = scheduler.try_acquire().value();
             ruvia::stop_source source;
             asio::post(io, [&scheduler, &source] {
                 source.request_stop();
                 static_cast<void>(scheduler.close());
             });
             EXPECT_EQ((co_await scheduler.acquire({.stop_token_ = source.token()})).status(), ruvia::wait_status::cancelled);
-            scheduler.release(held);
+            held.release();
         }
 
         // Mixed waiters: cancel + timeout + handoff on release.
         {
             ruvia::pool_lease_scheduler scheduler(1, worker);
-            const auto held = scheduler.try_acquire().value();
+            auto held = scheduler.try_acquire().value();
+            const auto detached_slot = held.detach_slot();
             ruvia::stop_source cancellation;
             std::optional<ruvia::wait_status> cancelled;
             std::optional<ruvia::wait_status> timed_out;
@@ -474,7 +481,7 @@ TEST(Ruvia, pool_lease_scheduler_try_acquire_validation_and_lifecycle) {
             };
             ruvia::task_group scope(worker);
             scope.spawn(observe_waiter(scheduler, std::nullopt, cancellation.token(), cancelled));
-            scope.spawn(expire_then_release(scheduler, held, cancellation, timed_out));
+            scope.spawn(expire_then_release(scheduler, detached_slot, cancellation, timed_out));
             scope.spawn(observe_waiter(scheduler, std::chrono::seconds(30), {}, leased));
             co_await scope.join();
             EXPECT_EQ(cancelled, ruvia::wait_status::cancelled);
@@ -497,7 +504,7 @@ TEST(Ruvia, pool_lease_long_handoff_chain_and_committed_handoff) {
             std::size_t completed = 0;
             bool ordered = true;
             auto step = [](ruvia::pool_lease_scheduler& sched, std::size_t& cur_depth, std::size_t& max_depth, std::size_t& done, bool& fifo, std::size_t idx) -> ruvia::task<void> {
-                const auto result = co_await sched.acquire();
+                auto result = co_await sched.acquire();
                 if (!result.has_value()) {
                     fifo = false;
                     co_return;
@@ -505,14 +512,14 @@ TEST(Ruvia, pool_lease_long_handoff_chain_and_committed_handoff) {
                 fifo = fifo && done == idx;
                 ++done;
                 max_depth = (std::max)(max_depth, ++cur_depth);
-                sched.release(result.value());
+                std::move(result).take_value().release();
                 --cur_depth;
             };
-            const auto held = scheduler.try_acquire().value();
+            auto held = scheduler.try_acquire().value();
             for (std::size_t i = 0; i != waiter_count; ++i) {
                 scope.spawn(step(scheduler, depth, peak, completed, ordered, i));
             }
-            scheduler.release(held);
+            held.release();
             co_await scope.join();
             EXPECT_EQ(peak, 1U);
             EXPECT_EQ(depth, 0U);
@@ -527,10 +534,10 @@ TEST(Ruvia, pool_lease_long_handoff_chain_and_committed_handoff) {
             ruvia::stop_source cancellation;
             std::optional<ruvia::wait_status> handed_off;
             std::optional<ruvia::wait_status> closed;
-            const auto held = scheduler.try_acquire().value();
+            auto held = scheduler.try_acquire().value();
             scope.spawn(observe_waiter(scheduler, std::chrono::seconds(30), cancellation.token(), handed_off));
             scope.spawn(observe_waiter(scheduler, std::nullopt, {}, closed));
-            scheduler.release(held);
+            held.release();
             EXPECT_FALSE(handed_off.has_value());
             cancellation.request_stop();
             static_cast<void>(scheduler.close());
@@ -546,7 +553,7 @@ TEST(Ruvia, pool_lease_lazy_acquire_owns_options_and_worker_binding) {
         SCOPED_TRACE(with_stop_token);
         ruvia::test::handoff_worker owner;
         ruvia::pool_lease_scheduler scheduler(1, owner.worker_);
-        const auto held = scheduler.try_acquire();
+        auto held = scheduler.try_acquire();
         ASSERT_TRUE(held.has_value());
         std::optional<ruvia::pool_lease_acquire_operation> pending;
         {
@@ -561,14 +568,14 @@ TEST(Ruvia, pool_lease_lazy_acquire_owns_options_and_worker_binding) {
             EXPECT_EQ((co_await std::move(op)).status(), ruvia::wait_status::timed_out);
         }(std::move(prepared)));
         static_cast<void>(scheduler.close());
-        scheduler.release(*held);
+        held->release();
     }
 
     // Retains worker binding after temporary worker_ref dies; unstarted op releases reservation cleanly.
     ruvia::test::handoff_worker owner;
     std::optional<ruvia::pool_lease_scheduler> scheduler;
+    std::optional<ruvia::pool_lease> held;
     std::optional<ruvia::pool_lease_acquire_operation> pending;
-    std::optional<std::size_t> held;
     ruvia::stop_source source;
     {
         auto temporary_worker = owner.worker_;
@@ -591,7 +598,7 @@ TEST(Ruvia, pool_lease_lazy_acquire_owns_options_and_worker_binding) {
         EXPECT_EQ((co_await std::move(op)).status(), ruvia::wait_status::cancelled);
     }(std::move(prepared), owner.worker_, source));
     ASSERT_TRUE(held.has_value());
-    scheduler->release(*held);
+    held->release();
 }
 
 TEST(Ruvia, pool_lease_close_and_pre_suspend_admission_recheck) {
@@ -600,7 +607,7 @@ TEST(Ruvia, pool_lease_close_and_pre_suspend_admission_recheck) {
         // Close with outstanding lease rejects late acquires without inline waiter resumption.
         {
             ruvia::pool_lease_scheduler scheduler(1, worker);
-            const auto held = scheduler.try_acquire();
+            auto held = scheduler.try_acquire();
             EXPECT_TRUE(held.has_value());
             if (!held) {
                 co_return;
@@ -613,7 +620,7 @@ TEST(Ruvia, pool_lease_close_and_pre_suspend_admission_recheck) {
             scope.spawn(observe_waiter(scheduler, std::nullopt, cancellation.token(), second));
             EXPECT_TRUE(scheduler.close());
             EXPECT_TRUE(cancellation.stop_requested());
-            scheduler.release(*held);
+            held->release();
             EXPECT_TRUE(scheduler.closed());
             EXPECT_FALSE(scheduler.try_acquire().has_value());
             const auto late = co_await scheduler.acquire({.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::time_point::min()), .stop_token_ = cancellation.token()});
@@ -630,10 +637,11 @@ TEST(Ruvia, pool_lease_close_and_pre_suspend_admission_recheck) {
             ruvia::pool_lease_scheduler scheduler(1, worker);
             int departures = 0;
             for (const auto expected : {ruvia::wait_status::value, ruvia::wait_status::cancelled, ruvia::wait_status::closed}) {
-                const auto held = scheduler.try_acquire().value();
+                auto held = scheduler.try_acquire().value();
+                const auto held_slot = held.slot();
                 ruvia::stop_source cancellation;
                 auto pending = scheduler.acquire({.stop_token_ = cancellation.token()});
-                pending.set_on_leave([](void* count) noexcept {
+                ruvia::detail::pool_lease_access::set_on_leave(pending, [](void* count) noexcept {
                     ++*static_cast<int*>(count);
                 }, &departures);
                 EXPECT_FALSE(pending.await_ready());
@@ -643,13 +651,13 @@ TEST(Ruvia, pool_lease_close_and_pre_suspend_admission_recheck) {
                 if (expected != ruvia::wait_status::value) {
                     cancellation.request_stop();
                 }
-                scheduler.release(held);
+                held.release();
                 EXPECT_FALSE(pending.await_suspend(std::noop_coroutine()));
-                const auto result = pending.await_resume();
+                auto result = pending.await_resume();
                 EXPECT_EQ(result.status(), expected);
                 if (result.has_value()) {
-                    EXPECT_EQ(result.value(), held);
-                    scheduler.release(result.value());
+                    EXPECT_EQ(result.value().slot(), held_slot);
+                    std::move(result).take_value().release();
                 }
                 EXPECT_EQ(departures, 0);
             }
@@ -663,14 +671,15 @@ TEST(Ruvia, pool_lease_cancellation_queue_ends_and_remote_stop) {
         // Cancelling both head & tail drains cleanly and hands off to middle & appended waiters.
         {
             ruvia::pool_lease_scheduler scheduler(1, worker);
-            const auto held = scheduler.try_acquire().value();
+            auto held = scheduler.try_acquire().value();
+            const auto held_slot = held.slot();
             ruvia::stop_source cancel_ends;
             ruvia::stop_source first_stop;
             ruvia::stop_source next_stop;
-            std::optional<ruvia::wait_result<std::size_t>> head;
-            std::optional<ruvia::wait_result<std::size_t>> first;
-            std::optional<ruvia::wait_result<std::size_t>> tail;
-            std::optional<ruvia::wait_result<std::size_t>> next;
+            std::optional<ruvia::wait_result<ruvia::pool_lease>> head;
+            std::optional<ruvia::wait_result<ruvia::pool_lease>> first;
+            std::optional<ruvia::wait_result<ruvia::pool_lease>> tail;
+            std::optional<ruvia::wait_result<ruvia::pool_lease>> next;
             int departures = 0;
             ruvia::task_group queued(worker);
             ruvia::task_group appended(worker);
@@ -681,7 +690,7 @@ TEST(Ruvia, pool_lease_cancellation_queue_ends_and_remote_stop) {
             cancel_ends.request_stop();
             EXPECT_EQ(departures, 2);
             appended.spawn(record_handoff(scheduler, next_stop.token(), next));
-            scheduler.release(held);
+            held.release();
             EXPECT_FALSE(scheduler.try_acquire().has_value());
             first_stop.request_stop();
             co_await queued.join();
@@ -690,32 +699,34 @@ TEST(Ruvia, pool_lease_cancellation_queue_ends_and_remote_stop) {
             EXPECT_EQ(tail->status(), ruvia::wait_status::cancelled);
             EXPECT_TRUE(first->has_value());
             if (first->has_value()) {
-                EXPECT_EQ(first->value(), held);
-                scheduler.release(first->value());
+                EXPECT_EQ(first->value().slot(), held_slot);
+                std::move(*first).take_value().release();
             }
             next_stop.request_stop();
             co_await appended.join();
 
             EXPECT_TRUE(next->has_value());
             if (next->has_value()) {
-                EXPECT_EQ(next->value(), held);
-                scheduler.release(next->value());
+                EXPECT_EQ(next->value().slot(), held_slot);
+                std::move(*next).take_value().release();
             }
-            const auto reused = scheduler.try_acquire();
-            EXPECT_EQ(reused, held);
+            auto reused = scheduler.try_acquire();
+            EXPECT_TRUE(reused.has_value());
             if (reused) {
-                scheduler.release(*reused);
+                EXPECT_EQ(reused->slot(), held_slot);
+                reused->release();
             }
         }
 
         // Remote cross-thread stop only completes still-queued waiters.
         {
             ruvia::pool_lease_scheduler scheduler(1, worker);
-            const auto held = scheduler.try_acquire().value();
+            auto held = scheduler.try_acquire().value();
+            const auto held_slot = held.slot();
             ruvia::stop_source remote;
-            std::optional<ruvia::wait_result<std::size_t>> head;
-            std::optional<ruvia::wait_result<std::size_t>> next;
-            std::optional<ruvia::wait_result<std::size_t>> tail;
+            std::optional<ruvia::wait_result<ruvia::pool_lease>> head;
+            std::optional<ruvia::wait_result<ruvia::pool_lease>> next;
+            std::optional<ruvia::wait_result<ruvia::pool_lease>> tail;
             int departures = 0;
             ruvia::task_group scope(worker);
             scope.spawn(record_handoff(scheduler, remote.token(), head, &departures));
@@ -726,7 +737,7 @@ TEST(Ruvia, pool_lease_cancellation_queue_ends_and_remote_stop) {
             }).join();
             EXPECT_EQ(departures, 0);
 
-            scheduler.release(held);
+            held.release();
             EXPECT_EQ(departures, 1);
             co_await scope.join();
             EXPECT_EQ(departures, 2);
@@ -734,8 +745,8 @@ TEST(Ruvia, pool_lease_cancellation_queue_ends_and_remote_stop) {
             EXPECT_EQ(tail->status(), ruvia::wait_status::cancelled);
             EXPECT_TRUE(next->has_value());
             if (next->has_value()) {
-                EXPECT_EQ(next->value(), held);
-                scheduler.release(next->value());
+                EXPECT_EQ(next->value().slot(), held_slot);
+                std::move(*next).take_value().release();
             }
         }
     });
@@ -745,19 +756,20 @@ TEST(Ruvia, pool_lease_release_skips_expired_head_before_timer_dispatch) {
     using namespace ruvia::test::worker_wait_tests;
     ruvia::test::run_on_io_loop([](const ruvia::worker_ref& worker) -> ruvia::task<void> {
         ruvia::pool_lease_scheduler scheduler(1, worker);
-        const auto held = scheduler.try_acquire().value();
+        auto held = scheduler.try_acquire().value();
+        const auto held_slot = held.slot();
         std::optional<ruvia::wait_status> expired;
         std::optional<ruvia::wait_status> handed_off;
         ruvia::worker_timer_registration release_timer;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
         auto pending = scheduler.acquire({.timeout_ = ruvia::operation_timeout(deadline)});
         EXPECT_FALSE(pending.await_ready());
-        EXPECT_TRUE(release_timer.schedule(worker, deadline, [&pending, &expired, &handed_off, &scheduler, held](ruvia::worker_timer_status status) noexcept {
+        EXPECT_TRUE(release_timer.schedule(worker, deadline, [&pending, &expired, &handed_off, &scheduler, &held](ruvia::worker_timer_status status) noexcept {
             EXPECT_EQ(status, ruvia::worker_timer_status::expired);
             EXPECT_FALSE(pending.await_suspend(std::noop_coroutine()));
             EXPECT_EQ(pending.await_resume().status(), ruvia::wait_status::timed_out);
             EXPECT_FALSE(expired.has_value());
-            scheduler.release(held);
+            held.release();
             EXPECT_FALSE(handed_off.has_value());
             EXPECT_FALSE(scheduler.try_acquire().has_value());
         }));
@@ -768,19 +780,20 @@ TEST(Ruvia, pool_lease_release_skips_expired_head_before_timer_dispatch) {
 
         EXPECT_EQ(expired, ruvia::wait_status::timed_out);
         EXPECT_EQ(handed_off, ruvia::wait_status::value);
-        const auto free_slot = scheduler.try_acquire();
-        EXPECT_EQ(free_slot, held);
+        auto free_slot = scheduler.try_acquire();
+        EXPECT_TRUE(free_slot.has_value());
         if (free_slot) {
-            scheduler.release(*free_slot);
+            EXPECT_EQ(free_slot->slot(), held_slot);
+            free_slot->release();
         }
     });
 }
 
 TEST(Ruvia, pool_lease_acquire_completes_with_worker_stopping) {
     using namespace ruvia::test::worker_wait_tests;
-    ruvia::test::run_on_io_loop([](ruvia::event_loop_attachment& attachment, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+    ruvia::test::run_on_io_loop([](ruvia::worker_attachment& attachment, const ruvia::worker_ref& worker) -> ruvia::task<void> {
         ruvia::pool_lease_scheduler scheduler(1, worker);
-        const auto held = scheduler.try_acquire().value();
+        auto held = scheduler.try_acquire().value();
         std::optional<ruvia::wait_status> queued;
         std::optional<ruvia::wait_status> timed;
         ruvia::stop_source cancellation;
@@ -797,13 +810,13 @@ TEST(Ruvia, pool_lease_acquire_completes_with_worker_stopping) {
         EXPECT_FALSE(pending.await_suspend(std::noop_coroutine()));
         EXPECT_EQ(pending.await_resume().status(), ruvia::wait_status::worker_stopping);
         EXPECT_EQ((co_await scheduler.acquire({.timeout_ = std::chrono::seconds(30)})).status(), ruvia::wait_status::worker_stopping);
-        scheduler.release(held);
-        const auto free_slot = co_await scheduler.acquire();
+        held.release();
+        auto free_slot = co_await scheduler.acquire();
         EXPECT_EQ(queued, ruvia::wait_status::worker_stopping);
         EXPECT_EQ(timed, ruvia::wait_status::worker_stopping);
         EXPECT_TRUE(free_slot.has_value());
         if (free_slot.has_value()) {
-            scheduler.release(free_slot.value());
+            std::move(free_slot).take_value().release();
         }
     });
 }
@@ -816,7 +829,6 @@ TEST(Ruvia, intrusive_waiter_fifo_and_typed_on_leave_contracts) {
     static_assert(ruvia::suspend_race_value<void>);
     static_assert(ruvia::suspend_race_value<int>);
     static_assert(!ruvia::suspend_race_value<const int>);
-    static_assert(!binds_leave_callback<ruvia::pool_lease_acquire_operation, &ruvia::test::leave_probe::notify, const ruvia::test::leave_probe>);
     static_assert(!binds_leave_callback<ruvia::pool_lease_acquire_operation, &ruvia::test::leave_probe::mutate, const ruvia::test::leave_probe&>);
 
     int left_count = 0;
@@ -825,18 +837,18 @@ TEST(Ruvia, intrusive_waiter_fifo_and_typed_on_leave_contracts) {
         {
             ruvia::pool_lease_scheduler scheduler(1, worker);
             EXPECT_EQ(scheduler.worker().id(), worker.id());
-            const auto held = scheduler.try_acquire().value();
+            auto held = scheduler.try_acquire().value();
             ruvia::stop_source cancel;
             ruvia::test::leave_probe probe{left_count};
             auto op = scheduler.acquire({.stop_token_ = cancel.token()});
-            op.set_on_leave<&ruvia::test::leave_probe::mutate>(probe);
+            ruvia::detail::pool_lease_access::set_on_leave<&ruvia::test::leave_probe::mutate>(op, probe);
             ruvia::task_group scope(worker);
             scope.spawn([](ruvia::pool_lease_acquire_operation acquire_op) -> ruvia::task<void> {
                 EXPECT_EQ((co_await std::move(acquire_op)).status(), ruvia::wait_status::cancelled);
             }(std::move(op)));
             cancel.request_stop();
             co_await scope.join();
-            scheduler.release(held);
+            held.release();
             EXPECT_EQ(left_count, 1);
         }
     });

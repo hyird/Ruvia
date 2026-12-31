@@ -15,7 +15,7 @@
 namespace ruvia {
 
 capability_scope::capability_scope(worker_ref worker) :
-    worker_(worker.valid() ? std::move(worker) : throw std::invalid_argument("operation scope worker must be valid")) {}
+    worker_(worker.valid() ? std::move(worker) : throw std::invalid_argument("capability_scope worker must be valid")) {}
 
 capability_scope::join_operation::~join_operation() {
     if (suspended_) {
@@ -32,12 +32,12 @@ capability_scope::join_operation::join_operation(join_operation&& other) noexcep
 
 bool capability_scope::join_operation::await_ready() {
     if (scope_ == nullptr || started_) {
-        throw std::logic_error("scoped operation scope join cannot be awaited");
+        throw std::logic_error("capability_scope join cannot be awaited");
     }
     scope_->check_worker();
     if (scope_->join_started_) {
         if (!scope_->join_complete_) {
-            throw std::logic_error("scoped operation scope can only be joined once");
+            throw std::logic_error("capability_scope can only be joined once");
         }
         started_ = true;
         return true;

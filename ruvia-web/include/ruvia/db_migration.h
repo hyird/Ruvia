@@ -13,11 +13,11 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/db_config.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
+#include "ruvia/worker_ref.h"
 
 namespace ruvia {
 
@@ -146,7 +146,7 @@ public:
     // The configuration and migration-table name are copied during construction,
     // so their source storage may be released afterwards. An invalid loop, or a
     // DNS host on a loop without a blocking pool, throws std::invalid_argument.
-    db_migrator(event_loop_ref loop, const db_config& config, const db_migrator_options& options = {});
+    db_migrator(worker_ref worker, const db_config& config, const db_migrator_options& options = {});
     ~db_migrator();
 
     db_migrator(const db_migrator&) = delete;
@@ -175,7 +175,7 @@ private:
     class storage_type;
     using storage_owner_type = std::unique_ptr<storage_type>;
 
-    [[nodiscard]] static storage_owner_type make_storage(event_loop_ref loop, const db_config& config, const db_migrator_options& options);
+    [[nodiscard]] static storage_owner_type make_storage(worker_ref worker, const db_config& config, const db_migrator_options& options);
 
     storage_owner_type storage_;
 };

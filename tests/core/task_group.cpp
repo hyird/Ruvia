@@ -29,7 +29,6 @@
 #include "ruvia/worker_pool.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
-#include "worker_task_fixture.h"
 
 namespace ruvia::test::task_scope_tests {
 
@@ -563,7 +562,7 @@ TEST(Ruvia, task_scope_retires_first_result_and_delivers_second_before_join) {
 TEST(Ruvia, task_scope_join_waits_for_deadline_result) {
     ruvia::test::run_on_io_loop([](const ruvia::worker_ref& worker) -> ruvia::task<void> {
         ruvia::pool_lease_scheduler pool(1, worker);
-        const auto held = pool.try_acquire();
+        auto held = pool.try_acquire();
         EXPECT_TRUE(held.has_value());
         ruvia::worker_signal gate(worker);
         std::optional<ruvia::wait_status> result;
@@ -586,7 +585,7 @@ TEST(Ruvia, task_scope_join_waits_for_deadline_result) {
         gate.notify();
         co_await observer.join();
         if (held.has_value()) {
-            pool.release(*held);
+            held->release();
         }
         EXPECT_TRUE(joined);
         EXPECT_TRUE(children.empty());
@@ -612,13 +611,13 @@ TEST(Ruvia, task_scope_cross_worker_spawn_and_join_affinity) {
         co_return;
     };
     {
-        const ruvia::event_loop_runner_guard runner(owner.attachment_);
+        const ruvia::worker_runner_guard runner(owner.attachment_);
         child.emplace(operations.attach(run_child(std::move(payload), result)));
         EXPECT_THROW(other_children.spawn(std::move(*child)), std::logic_error);
         EXPECT_TRUE(child->valid());
     }
     {
-        const ruvia::event_loop_runner_guard runner(other.attachment_);
+        const ruvia::worker_runner_guard runner(other.attachment_);
         EXPECT_THROW(other_children.spawn(std::move(*child)), std::logic_error);
         EXPECT_TRUE(other_children.empty());
         EXPECT_TRUE(child->valid());
@@ -630,16 +629,16 @@ TEST(Ruvia, task_scope_cross_worker_spawn_and_join_affinity) {
     std::optional<ruvia::task_group::join_operation> failed_join;
     std::optional<ruvia::task_group::join_operation> independent_join;
     {
-        const ruvia::event_loop_runner_guard runner(owner.attachment_);
+        const ruvia::worker_runner_guard runner(owner.attachment_);
         failed_join.emplace(owner_children.join());
         independent_join.emplace(owner_children.join());
     }
     {
-        const ruvia::event_loop_runner_guard runner(other.attachment_);
+        const ruvia::worker_runner_guard runner(other.attachment_);
         EXPECT_THROW((void)failed_join->await_ready(), std::logic_error);
     }
     {
-        const ruvia::event_loop_runner_guard runner(owner.attachment_);
+        const ruvia::worker_runner_guard runner(owner.attachment_);
         owner_children.spawn(std::move(*child));
         EXPECT_THROW((void)failed_join->await_ready(), std::logic_error);
     }
@@ -655,20 +654,20 @@ TEST(Ruvia, task_scope_cross_worker_spawn_and_join_affinity) {
 
 TEST(Ruvia, task_scope_settled_failure_reaches_pool_join_during_stop) {
     using namespace ruvia::test::task_scope_tests;
-    ruvia::worker_pool pool({.loop_count_ = 1, .queue_capacity_ = 1, .blocking_pool_ = nullptr});
-    const auto loop = pool.loop(0);
+    ruvia::worker_pool pool({.worker_count_ = 1, .queue_capacity_ = 1, .blocking_pool_ = nullptr});
+    const auto worker = pool.worker(0);
     const auto payload = std::make_shared<int>(27);
-    const auto join_failed = [](const ruvia::worker_ref& worker, std::shared_ptr<int> owned) -> ruvia::task<void> {
-        ruvia::task_group children(worker);
+    const auto join_failed = [](const ruvia::worker_ref& wrk, std::shared_ptr<int> owned) -> ruvia::task<void> {
+        ruvia::task_group children(wrk);
         children.spawn(fail_with_payload(std::move(owned)));
         co_await children.join();
     };
-    auto root = loop.submit(join_failed(loop.worker(), payload)).take_value();
+    auto root = worker.submit(join_failed(worker, payload)).take_value();
     pool.start();
     ASSERT_TRUE(root.wait_for(std::chrono::seconds(5)));
-    ASSERT_TRUE(loop.worker().accepting());
+    ASSERT_TRUE(worker.accepting());
 
-    const auto abandon_on_stop = loop.on_stop([worker = loop.worker(), settled = std::move(root)]() mutable -> ruvia::task<void> {
+    const auto abandon_on_stop = worker.on_stop([worker, settled = std::move(root)]() mutable -> ruvia::task<void> {
         EXPECT_FALSE(worker.accepting());
         const auto abandoned = std::move(settled);
         co_return;
@@ -680,14 +679,14 @@ TEST(Ruvia, task_scope_settled_failure_reaches_pool_join_during_stop) {
     } catch (const child_failure& failure) {
         EXPECT_EQ(failure.payload_, payload);
     }
-    EXPECT_FALSE(loop.valid());
+    EXPECT_FALSE(worker.valid());
 }
 
 TEST(RuviaDeathTest, task_scope_join_terminates_when_destroyed_before_await_resume) {
     ASSERT_EXIT(
         {
             ruvia::test::handoff_worker owner;
-            const ruvia::event_loop_runner_guard runner(owner.attachment_);
+            const ruvia::worker_runner_guard runner(owner.attachment_);
             ruvia::task_group scope(owner.worker_);
             ruvia::stop_source stop;
             scope.spawn([](const ruvia::worker_ref& w, ruvia::stop_token tok) -> ruvia::task<void> {

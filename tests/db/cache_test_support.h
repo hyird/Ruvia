@@ -183,8 +183,8 @@ private:
 template <typename callback_type>
 inline void run_cached_client(const ruvia::db_config& cfg, std::shared_ptr<ruvia::db_query_cache_store> store, ruvia::db_cache_config cache_cfg, callback_type&& cb) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::event_loop_attachment att(io);
-    ruvia::db_client client(att.loop(), cfg, std::move(store), cache_cfg);
+    ruvia::worker_attachment att(io);
+    ruvia::db_client client(att.worker(), cfg, std::move(store), cache_cfg);
     ruvia::test::drive_backend_client(att, client, std::forward<callback_type>(cb));
 }
 

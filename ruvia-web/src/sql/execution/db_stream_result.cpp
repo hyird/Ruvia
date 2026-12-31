@@ -116,7 +116,7 @@ std::span<const std::string> db_stream_result::column_names() const& {
     return state_ != nullptr ? std::span<const std::string>(state_->column_names_) : std::span<const std::string>{};
 }
 
-void db_stream_result::bind_capability_scope(::ruvia::capability_scope& scope, request_io_metrics* io_metrics, std::unique_ptr<const linked_operation_options> request_link, stop_token request_stop) {
+void db_stream_result::bind_capability_scope(::ruvia::capability_scope& scope, request_io_metrics* io_metrics, optional_operation_link request_link, stop_token request_stop) {
     request_link_ = std::move(request_link);
     request_stop_ = std::move(request_stop);
     io_metrics_ = io_metrics;

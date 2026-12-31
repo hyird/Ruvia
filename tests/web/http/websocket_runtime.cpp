@@ -10,8 +10,8 @@
 #include <asio/ip/tcp.hpp>
 #include <gtest/gtest.h>
 
+#include "ruvia/asio_bridge.h"
 #include "ruvia/duplex_byte_transport.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/task.h"
 #include "ruvia/websocket.h"
 #include "ruvia/websocket_protocol.h"
@@ -31,7 +31,7 @@ std::pair<asio::ip::tcp::socket, asio::ip::tcp::socket> make_socket_pair(asio::i
 
 TEST(Ruvia, websocket_session_runs_over_caller_owned_tcp_sockets) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    auto att = ruvia::event_loop_attachment(io);
+    auto att = ruvia::worker_attachment(io);
     auto [srv_sock, cli_sock] = make_socket_pair(io);
 
     std::optional<std::string> echoed;
@@ -95,7 +95,7 @@ TEST(Ruvia, websocket_session_runs_over_caller_owned_tcp_sockets) {
 
 TEST(Ruvia, websocket_session_retires_unawaited_close_and_join_cold_tasks_on_teardown) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    auto att = ruvia::event_loop_attachment(io);
+    auto att = ruvia::worker_attachment(io);
     auto [srv_sock, cli_sock] = make_socket_pair(io);
 
     auto serve = [](asio::ip::tcp::socket& sock) -> ruvia::task<void> {

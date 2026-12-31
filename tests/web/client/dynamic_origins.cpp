@@ -97,8 +97,8 @@ void exercise_origin_preparation_cancellation(cancellation_case mode) {
     blocking_pool blocking({.thread_count_ = 1, .queue_capacity_ = 4});
     scoped_blocking_gate gate;
     ASSERT_TRUE(gate.block(blocking));
-    run_on_loop([&](const event_loop_ref& loop, const worker_ref& worker) -> task<void> {
-        return [](event_loop_ref loop_ref, worker_ref worker_val, cancellation_case m, const std::filesystem::path& ca, scoped_blocking_gate& g) -> task<void> {
+    run_on_loop([&](const worker_ref& loop, const worker_ref& worker) -> task<void> {
+        return [](worker_ref loop_ref, worker_ref worker_val, cancellation_case m, const std::filesystem::path& ca, scoped_blocking_gate& g) -> task<void> {
             http_client client(loop_ref, {.base_url_ = "http://127.0.0.1:8001"});
             http_client_config config{.base_url_ = "https://localhost:8443"};
             config.tls_.ca_file_ = ca;
@@ -194,8 +194,8 @@ TEST(Ruvia, http_client_dynamic_origins_atomically_replace_and_retire_cold_opera
     using namespace ruvia::test::dynamic_origin_tests;
     {
         decltype(auto) io = ruvia::test::new_test_io_context();
-        auto attachment = ruvia::event_loop_attachment(io);
-        ruvia::http_client non_worker(attachment.loop(), {.base_url_ = "http://127.0.0.1:8001"});
+        auto attachment = ruvia::worker_attachment(io);
+        ruvia::http_client non_worker(attachment.worker(), {.base_url_ = "http://127.0.0.1:8001"});
         EXPECT_THROW((void)non_worker.upsert({.base_url_ = "http://127.0.0.1:8002"}), std::logic_error);
         EXPECT_THROW((void)non_worker.remove("default"), std::logic_error);
         ruvia::test::run_worker_tasks(attachment, [](ruvia::http_client& c) -> ruvia::task<void> {
@@ -203,8 +203,8 @@ TEST(Ruvia, http_client_dynamic_origins_atomically_replace_and_retire_cold_opera
         }(non_worker));
     }
 
-    ruvia::test::run_on_loop([](const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
-        return [](ruvia::event_loop_ref loop_ref, ruvia::worker_ref worker_val) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([](const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        return [](ruvia::worker_ref loop_ref, ruvia::worker_ref worker_val) -> ruvia::task<void> {
             std::optional<ruvia::http_executor> expired_ref;
             std::optional<ruvia::task<tl::expected<ruvia::http_client_response, ruvia::http_client_failure>>> expired_send;
             std::optional<ruvia::task<tl::expected<ruvia::http_client_exchange, ruvia::http_client_failure>>> expired_upload;
@@ -284,8 +284,8 @@ TEST(Ruvia, http_client_dynamic_origins_atomically_replace_and_retire_cold_opera
 TEST(Ruvia, http_client_dynamic_origins_preserve_cookies_refresh_idle_limit_and_cancel_live_requests) {
     using namespace ruvia::test::dynamic_origin_tests;
     // 1. Preserve fallback pool & cookies while refreshing selected alias idle limit.
-    ruvia::test::run_on_loop([](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
-        return [](asio::io_context& io_ref, ruvia::event_loop_ref loop_ref, ruvia::worker_ref worker_val) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        return [](asio::io_context& io_ref, ruvia::worker_ref loop_ref, ruvia::worker_ref worker_val) -> ruvia::task<void> {
             scripted_origin fallback(io_ref, worker_val);
             scripted_origin selected(io_ref, worker_val);
             std::vector<std::string> fallback_reqs;
@@ -371,8 +371,8 @@ TEST(Ruvia, http_client_dynamic_origins_preserve_cookies_refresh_idle_limit_and_
 
 TEST(Ruvia, http_client_redirect_policy_can_register_an_origin_and_remains_fail_closed) {
     using namespace ruvia::test::dynamic_origin_tests;
-    ruvia::test::run_on_loop([](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
-        return [](asio::io_context& io_ref, ruvia::event_loop_ref loop_ref, ruvia::worker_ref worker_val) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        return [](asio::io_context& io_ref, ruvia::worker_ref loop_ref, ruvia::worker_ref worker_val) -> ruvia::task<void> {
             scripted_origin target(io_ref, worker_val);
             scripted_origin source(io_ref, worker_val);
             std::vector<std::string> target_reqs;
@@ -445,8 +445,8 @@ TEST(Ruvia, http_client_tls_upsert_preparation_and_cancellation) {
         ASSERT_EQ(PEM_write_bio_PrivateKey(output.get(), SSL_CTX_get0_privatekey(identity.context_.native_handle()), EVP_aes_256_cbc(), reinterpret_cast<const unsigned char*>(password.data()), static_cast<int>(password.size()), nullptr, nullptr), 1);
     }
     ruvia::blocking_pool blocking({.thread_count_ = 1});
-    ruvia::test::run_on_loop([&](const ruvia::event_loop_ref& loop) -> ruvia::task<void> {
-        return [](ruvia::event_loop_ref loop_ref, const std::filesystem::path& ca, const std::filesystem::path& key_path, const std::string& pwd) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([&](const ruvia::worker_ref& loop) -> ruvia::task<void> {
+        return [](ruvia::worker_ref loop_ref, const std::filesystem::path& ca, const std::filesystem::path& key_path, const std::string& pwd) -> ruvia::task<void> {
             co_await with_http_client(loop_ref, {.base_url_ = "http://127.0.0.1:8001"}, [&](ruvia::http_client& client) -> ruvia::task<void> {
                 std::string alias = "secure", url = "https://localhost:8443";
                 ruvia::http_client_config cfg{.alias_ = alias, .base_url_ = url};
@@ -471,8 +471,8 @@ TEST(Ruvia, http_client_tls_upsert_preparation_and_cancellation) {
     }, {.blocking_pool_ = &blocking});
     blocking.join();
 
-    ruvia::test::run_on_loop([](const ruvia::event_loop_ref& loop) -> ruvia::task<void> {
-        return [](ruvia::event_loop_ref loop_ref) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([](const ruvia::worker_ref& loop) -> ruvia::task<void> {
+        return [](ruvia::worker_ref loop_ref) -> ruvia::task<void> {
             ruvia::http_client client(loop_ref, {.base_url_ = "http://127.0.0.1:8001"});
             EXPECT_TRUE(co_await throws_on_await<ruvia::blocking_operation_rejected>(client.upsert({.base_url_ = "https://localhost:8443"})));
             auto cold = client.upsert({.base_url_ = "https://localhost:9443"});
@@ -579,18 +579,18 @@ private:
 
 template <typename fn_type>
 void run_on_pool(fn_type&& fn) {
-    worker_pool pool({.loop_count_ = 1});
+    worker_pool pool({.worker_count_ = 1});
     pool.start();
-    pool.loop(0).submit(fn(pool.loop(0))).take_value().take_value();
+    pool.worker(0).submit(fn(pool.worker(0))).take_value().take_value();
     pool.join();
 }
 
 void expect_connect_fails(const tcp_client_config& cfg) {
-    worker_pool pool({.loop_count_ = 1});
-    tcp_client client(pool.loop(0), cfg);
+    worker_pool pool({.worker_count_ = 1});
+    tcp_client client(pool.worker(0), cfg);
     pool.start();
-    EXPECT_THROW(pool.loop(0).submit(client.connect()).take_value().take_value(), std::system_error);
-    pool.loop(0).submit(client.shutdown()).take_value().take_value();
+    EXPECT_THROW(pool.worker(0).submit(client.connect()).take_value().take_value(), std::system_error);
+    pool.worker(0).submit(client.shutdown()).take_value().take_value();
     pool.join();
 }
 
@@ -600,7 +600,7 @@ void expect_connect_fails(const tcp_client_config& cfg) {
     }
 }
 
-[[nodiscard]] task<void> byte_exchange(event_loop_ref loop, tcp_client_config config) {
+[[nodiscard]] task<void> byte_exchange(worker_ref loop, tcp_client_config config) {
     tcp_client client(loop, config);
     co_await client.connect();
     task_group tasks(client.worker());
@@ -631,15 +631,15 @@ void expect_connect_fails(const tcp_client_config& cfg) {
 
 template <typename fn_type>
 void run_pool_tcp(const tcp_client_config& cfg, bool connect_first, bool shutdown_after, fn_type&& fn) {
-    worker_pool pool({.loop_count_ = 1});
-    tcp_client client(pool.loop(0), cfg);
+    worker_pool pool({.worker_count_ = 1});
+    tcp_client client(pool.worker(0), cfg);
     pool.start();
     if (connect_first) {
-        pool.loop(0).submit(client.connect()).take_value().take_value();
+        pool.worker(0).submit(client.connect()).take_value().take_value();
     }
     fn(pool, client);
     if (shutdown_after) {
-        pool.loop(0).submit(client.shutdown()).take_value().take_value();
+        pool.worker(0).submit(client.shutdown()).take_value().take_value();
     }
     pool.join();
 }
@@ -650,7 +650,7 @@ TEST(Ruvia, tcp_client_exchanges_bytes_dns_tls_alpn_and_validation) {
         byte_peer peer(10000);
         auto cfg = peer.config();
         cfg.host_ = host;
-        run_on_pool([&](event_loop_ref loop) {
+        run_on_pool([&](worker_ref loop) {
             return byte_exchange(loop, cfg);
         });
     }
@@ -658,12 +658,12 @@ TEST(Ruvia, tcp_client_exchanges_bytes_dns_tls_alpn_and_validation) {
     EXPECT_THROW(static_cast<void>(tcp_client_config{.host_ = "127.0.0.1", .port_ = 70000}), std::invalid_argument);
     EXPECT_THROW(static_cast<void>(tcp_client_config{.host_ = "127.0.0.1", .port_ = -1}), std::invalid_argument);
     {
-        worker_pool pool({.loop_count_ = 1});
-        EXPECT_THROW((tcp_client(pool.loop(0), {.host_ = "127.0.0.1", .tls_ = {.mode_ = client_tls_mode::disabled}})), std::invalid_argument);
-        EXPECT_THROW((tcp_client(pool.loop(0), {.host_ = "127.0.0.1", .port_ = 443, .tls_ = {.minimum_version_ = static_cast<tls_version>(0x0301)}})), std::invalid_argument);
-        EXPECT_THROW((tcp_client(pool.loop(0), {.host_ = "127.0.0.1", .port_ = 443, .alpn_ = {""}})), std::invalid_argument);
-        EXPECT_THROW((tcp_client(pool.loop(0), {.host_ = "127.0.0.1", .port_ = 443, .alpn_ = {std::string(256, 'x')}})), std::invalid_argument);
-        EXPECT_THROW((tcp_client(pool.loop(0), {.host_ = "127.0.0.1", .port_ = 443, .tls_ = {.mode_ = client_tls_mode::disabled}, .alpn_ = {"embed.v1"}})), std::invalid_argument);
+        worker_pool pool({.worker_count_ = 1});
+        EXPECT_THROW((tcp_client(pool.worker(0), {.host_ = "127.0.0.1", .tls_ = {.mode_ = client_tls_mode::disabled}})), std::invalid_argument);
+        EXPECT_THROW((tcp_client(pool.worker(0), {.host_ = "127.0.0.1", .port_ = 443, .tls_ = {.minimum_version_ = static_cast<tls_version>(0x0301)}})), std::invalid_argument);
+        EXPECT_THROW((tcp_client(pool.worker(0), {.host_ = "127.0.0.1", .port_ = 443, .alpn_ = {""}})), std::invalid_argument);
+        EXPECT_THROW((tcp_client(pool.worker(0), {.host_ = "127.0.0.1", .port_ = 443, .alpn_ = {std::string(256, 'x')}})), std::invalid_argument);
+        EXPECT_THROW((tcp_client(pool.worker(0), {.host_ = "127.0.0.1", .port_ = 443, .tls_ = {.mode_ = client_tls_mode::disabled}, .alpn_ = {"embed.v1"}})), std::invalid_argument);
         pool.join();
     }
     for (const auto minimum : {tls_version::tls_1_2, tls_version::tls_1_3}) {
@@ -675,7 +675,7 @@ TEST(Ruvia, tcp_client_exchanges_bytes_dns_tls_alpn_and_validation) {
             auto cfg = peer.config();
             cfg.tls_ = {.mode_ = client_tls_mode::verify_identity, .minimum_version_ = minimum, .ca_file_ = server.ca_file_, .server_name_ = "server.example"};
             if (version >= static_cast<int>(minimum)) {
-                run_on_pool([&](event_loop_ref loop) {
+                run_on_pool([&](worker_ref loop) {
                     return byte_exchange(loop, cfg);
                 });
                 EXPECT_EQ(peer.tls_version(), version);
@@ -702,8 +702,8 @@ TEST(Ruvia, tcp_client_exchanges_bytes_dns_tls_alpn_and_validation) {
         auto cfg = peer.config();
         cfg.tls_ = {.mode_ = client_tls_mode::verify_identity, .ca_file_ = server.ca_file_, .server_name_ = "server.example"};
         cfg.alpn_ = {"h2", protocol};
-        run_on_pool([&](event_loop_ref loop) -> task<void> {
-            return [](event_loop_ref l, tcp_client_config c, std::string exp) -> task<void> {
+        run_on_pool([&](worker_ref loop) -> task<void> {
+            return [](worker_ref l, tcp_client_config c, std::string exp) -> task<void> {
                 tcp_client client(l, c);
                 c.alpn_ = {"not-offered"};
                 co_await client.connect();
@@ -727,7 +727,7 @@ TEST(Ruvia, tcp_client_writev_owns_segments_and_respects_half_close) {
         if (tls) {
             config.tls_ = {.mode_ = client_tls_mode::verify_identity, .ca_file_ = server.ca_file_, .server_name_ = "server.example"};
         }
-        run_on_pool([&config, &expected](event_loop_ref loop) -> task<void> {
+        run_on_pool([&config, &expected](worker_ref loop) -> task<void> {
             tcp_client client(loop, config);
             co_await client.connect();
             auto header = [&client] {
@@ -767,7 +767,7 @@ TEST(Ruvia, tcp_client_writev_honors_cancellation_and_backpressure_timeout) {
         byte_peer peer;
         auto config = peer.config();
         config.write_timeout_ = 30ms;
-        run_on_pool([&config, cancel](event_loop_ref loop) -> task<void> {
+        run_on_pool([&config, cancel](worker_ref loop) -> task<void> {
             tcp_client client(loop, config);
             co_await client.connect();
             stop_source stop;
@@ -793,8 +793,8 @@ TEST(Ruvia, tcp_client_timeouts_overlap_cancellation_and_retired_owner) {
             byte_peer peer;
             auto cfg = peer.config();
             (writing ? cfg.write_timeout_ : cfg.read_timeout_) = 30ms;
-            run_on_pool([&](event_loop_ref loop) -> task<void> {
-                return [](event_loop_ref l, tcp_client_config c, bool w) -> task<void> {
+            run_on_pool([&](worker_ref loop) -> task<void> {
+                return [](worker_ref l, tcp_client_config c, bool w) -> task<void> {
                     tcp_client client(l, c);
                     co_await client.connect();
                     co_await expect_io_failure(client, w, {.timeout_ = 5s}, std::errc::timed_out);
@@ -804,8 +804,8 @@ TEST(Ruvia, tcp_client_timeouts_overlap_cancellation_and_retired_owner) {
         }
         {
             byte_peer peer;
-            run_on_pool([&](event_loop_ref loop) -> task<void> {
-                return [](event_loop_ref l, tcp_client_config c, bool w) -> task<void> {
+            run_on_pool([&](worker_ref loop) -> task<void> {
+                return [](worker_ref l, tcp_client_config c, bool w) -> task<void> {
                     tcp_client client(l, c);
                     co_await client.connect();
                     co_await run_task_group(client.worker(), [&client, w](task_group& scope) -> task<void> {
@@ -827,8 +827,8 @@ TEST(Ruvia, tcp_client_timeouts_overlap_cancellation_and_retired_owner) {
             run_pool_tcp(peer.config(), true, true, [writing](worker_pool& pool, tcp_client& client) {
                 stop_source stop;
                 std::promise<void> s1, s2;
-                auto op1 = pool.loop(0).submit(expect_io_failure(client, writing, {.stop_token_ = stop.token()}, std::errc::operation_canceled, &s1)).take_value();
-                auto op2 = pool.loop(0).submit(expect_io_failure(client, !writing, {}, std::errc::operation_canceled, &s2)).take_value();
+                auto op1 = pool.worker(0).submit(expect_io_failure(client, writing, {.stop_token_ = stop.token()}, std::errc::operation_canceled, &s1)).take_value();
+                auto op2 = pool.worker(0).submit(expect_io_failure(client, !writing, {}, std::errc::operation_canceled, &s2)).take_value();
                 s1.get_future().get();
                 s2.get_future().get();
                 stop.request_stop();
@@ -840,7 +840,7 @@ TEST(Ruvia, tcp_client_timeouts_overlap_cancellation_and_retired_owner) {
             byte_peer peer;
             run_pool_tcp(peer.config(), true, false, [writing](worker_pool& pool, tcp_client& client) {
                 std::promise<void> started;
-                auto op = pool.loop(0).submit(expect_io_failure(client, writing, {}, std::errc::operation_canceled, &started)).take_value();
+                auto op = pool.worker(0).submit(expect_io_failure(client, writing, {}, std::errc::operation_canceled, &started)).take_value();
                 started.get_future().get();
                 pool.request_stop();
                 std::move(op).take_value();
@@ -852,8 +852,8 @@ TEST(Ruvia, tcp_client_timeouts_overlap_cancellation_and_retired_owner) {
         byte_peer peer;
         stop_source stop;
         stop.request_stop();
-        run_on_pool([&](event_loop_ref loop) -> task<void> {
-            return [](event_loop_ref l, tcp_client_config c, stop_token tok, int d) -> task<void> {
+        run_on_pool([&](worker_ref loop) -> task<void> {
+            return [](worker_ref l, tcp_client_config c, stop_token tok, int d) -> task<void> {
                 tcp_client client(l, c);
                 if (d == 0) {
                     EXPECT_EQ(co_await system_error_code(client.connect({.stop_token_ = tok})), std::make_error_code(std::errc::operation_canceled));
@@ -873,9 +873,9 @@ TEST(Ruvia, tcp_client_timeouts_overlap_cancellation_and_retired_owner) {
         cfg.connect_timeout_ = cancelling ? 2s : 30ms;
         run_pool_tcp(cfg, false, true, [cancelling](worker_pool& pool, tcp_client& client) {
             stop_source stop;
-            auto op = pool.loop(0).submit(client.connect({.stop_token_ = stop.token()})).take_value();
+            auto op = pool.worker(0).submit(client.connect({.stop_token_ = stop.token()})).take_value();
             if (cancelling) {
-                pool.loop(0).submit([](worker_ref w) -> task<void> {
+                pool.worker(0).submit([](worker_ref w) -> task<void> {
                     (void)co_await sleep_for(w, 10ms);
                 }(client.worker()))
                     .take_value()
@@ -892,8 +892,8 @@ TEST(Ruvia, tcp_client_timeouts_overlap_cancellation_and_retired_owner) {
     }
     {
         byte_peer peer;
-        run_on_pool([&](event_loop_ref loop) -> task<void> {
-            return [](event_loop_ref l, tcp_client_config c) -> task<void> {
+        run_on_pool([&](worker_ref loop) -> task<void> {
+            return [](worker_ref l, tcp_client_config c) -> task<void> {
                 auto client = std::make_unique<tcp_client>(l, c);
                 co_await client->connect();
                 auto cold_w = client->write(std::string(5000, 'x'));
@@ -905,12 +905,12 @@ TEST(Ruvia, tcp_client_timeouts_overlap_cancellation_and_retired_owner) {
                 EXPECT_TRUE(co_await throws_on_await<std::logic_error>(std::move(cold_batch)));
             }(loop, peer.config());
         });
-        worker_pool pool({.loop_count_ = 1});
-        auto client = std::make_unique<tcp_client>(pool.loop(0), peer.config());
+        worker_pool pool({.worker_count_ = 1});
+        auto client = std::make_unique<tcp_client>(pool.worker(0), peer.config());
         auto cold = client->connect();
         client.reset();
         pool.start();
-        EXPECT_THROW(pool.loop(0).submit(std::move(cold)).take_value().take_value(), std::runtime_error);
+        EXPECT_THROW(pool.worker(0).submit(std::move(cold)).take_value().take_value(), std::runtime_error);
         pool.join();
     }
 }
@@ -990,8 +990,8 @@ TEST(Ruvia, http_client_fast_address_failure_advances_before_regular_stagger) {
 #else
     constexpr auto connect_timeout = 150ms;
 #endif
-    ruvia::test::run_on_loop([first = *first_is_v6, connect_timeout](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
-        return [](asio::io_context& io_ref, ruvia::event_loop_ref loop_ref, ruvia::worker_ref worker_val, bool f, std::chrono::milliseconds timeout) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([first = *first_is_v6, connect_timeout](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        return [](asio::io_context& io_ref, ruvia::worker_ref loop_ref, ruvia::worker_ref worker_val, bool f, std::chrono::milliseconds timeout) -> ruvia::task<void> {
             tcp::acceptor listening(io_ref), unavailable(io_ref);
             std::vector<tcp::acceptor> skipped;
             for (std::size_t attempt = 0;; ++attempt) {
@@ -1051,8 +1051,8 @@ TEST(Ruvia, happy_eyeballs_fast_failure_respects_minimum_delay_and_interleaves_f
         GTEST_SKIP() << "IPv6 loopback unavailable: " << ec.message();
     }
     probe.close();
-    auto attachment = ruvia::event_loop_attachment(io);
-    const auto loop = attachment.loop();
+    auto attachment = ruvia::worker_attachment(io);
+    const auto loop = attachment.worker();
     ruvia::test::run_worker_tasks(attachment, [](asio::io_context& io_ref, ruvia::worker_ref worker) -> ruvia::task<void> {
         for (const bool first_is_v6 : {false, true}) {
             tcp::acceptor refused(io_ref), same_family(io_ref), other_family(io_ref);
@@ -1077,7 +1077,7 @@ TEST(Ruvia, happy_eyeballs_fast_failure_respects_minimum_delay_and_interleaves_f
             same_family.accept(peer, ec);
             EXPECT_TRUE(ec == asio::error::would_block || ec == asio::error::try_again);
         }
-    }(io, loop.worker()));
+    }(io, loop));
 }
 
 #if defined(__linux__)
@@ -1090,9 +1090,9 @@ TEST(Ruvia, happy_eyeballs_closes_the_other_in_flight_socket_before_returning) {
     ipv6.listen();
     tcp::acceptor ipv4(io, loopback_ep(false, 0));
     const std::array eps{ipv6.local_endpoint(), ipv4.local_endpoint()};
-    auto attachment = ruvia::event_loop_attachment(io);
-    const auto loop = attachment.loop();
-    const auto worker = loop.worker();
+    auto attachment = ruvia::worker_attachment(io);
+    const auto loop = attachment.worker();
+    const auto worker = loop;
     asio::io_context completions;
     ruvia::happy_eyeballs_dialer dialer(worker, completions.get_executor(), tcp::resolver::results_type::create(eps.begin(), eps.end(), "localhost", ""));
     std::array peers{tcp::socket(io), tcp::socket(io)};
@@ -1148,8 +1148,8 @@ TEST(Ruvia, host_lookup_blocking_pool_requirement_and_early_retirement) {
     using namespace ruvia::http_client_test;
     using namespace std::chrono_literals;
     {
-        ruvia::worker_pool loops({.loop_count_ = 1, .blocking_pool_ = nullptr});
-        EXPECT_THROW(ruvia::http_client(loops.loop(0), {.base_url_ = "http://localhost:1"}), std::invalid_argument);
+        ruvia::worker_pool loops({.worker_count_ = 1, .blocking_pool_ = nullptr});
+        EXPECT_THROW(ruvia::http_client(loops.worker(0), {.base_url_ = "http://localhost:1"}), std::invalid_argument);
         loops.join();
     }
     enum class stop_kind : std::uint8_t { timeout,
@@ -1164,9 +1164,9 @@ TEST(Ruvia, host_lookup_blocking_pool_requirement_and_early_retirement) {
         bool retired_before_release = false;
         std::promise<void> ready, retired;
         auto ready_f = ready.get_future(), retired_f = retired.get_future();
-        ruvia::worker_pool pool({.loop_count_ = 1, .queue_capacity_ = 64, .blocking_pool_ = &lookups});
-        auto root = pool.loop(0).submit([](ruvia::event_loop_ref loop, const ruvia::blocking_pool& lp, stop_kind k, std::optional<std::error_code>& out, bool& before_rel, std::promise<void>& rdy, std::promise<void>& ret) -> ruvia::task<void> {
-            auto w = loop.worker();
+        ruvia::worker_pool pool({.worker_count_ = 1, .queue_capacity_ = 64, .blocking_pool_ = &lookups});
+        auto root = pool.worker(0).submit([](ruvia::worker_ref loop, const ruvia::blocking_pool& lp, stop_kind k, std::optional<std::error_code>& out, bool& before_rel, std::promise<void>& rdy, std::promise<void>& ret) -> ruvia::task<void> {
+            auto w = loop;
             ruvia::http_client client(loop, {.base_url_ = "http://localhost:1", .connect_timeout_ = k == stop_kind::timeout ? 30ms : 3s, .request_timeout_ = 3s, .versions_ = {.http2_ = false}});
             ruvia::stop_source stop;
             ruvia::task_group ops(w);
@@ -1187,7 +1187,7 @@ TEST(Ruvia, host_lookup_blocking_pool_requirement_and_early_retirement) {
             co_await client.shutdown();
             before_rel = lp.stats().running_ == 1;
             ret.set_value();
-        }(pool.loop(0), lookups, kind, code, retired_before_release, ready, retired))
+        }(pool.worker(0), lookups, kind, code, retired_before_release, ready, retired))
                         .take_value();
         pool.start();
         if (kind == stop_kind::worker_stop) {
@@ -1322,8 +1322,8 @@ TEST(Ruvia, http1_client_tunnel_half_close_and_rejected_keep_alive_connect_retir
 
 TEST(Ruvia, retired_dialing_and_scatter_gather_client_tcp_transport) {
     using namespace ruvia::test::dynamic_origin_tests;
-    ruvia::test::run_on_loop([](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
-        return [](asio::io_context& io_ref, ruvia::event_loop_ref loop_ref, ruvia::worker_ref w) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        return [](asio::io_context& io_ref, ruvia::worker_ref loop_ref, ruvia::worker_ref w) -> ruvia::task<void> {
             // 1. Retired resolver, dialer, and transport reject before touching hosts.
             std::optional<ruvia::dns_resolver> dead_res(std::in_place, w);
             auto q = dead_res->resolve("localhost", ruvia::port_number(80), {});

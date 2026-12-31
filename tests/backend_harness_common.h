@@ -6,8 +6,9 @@
 #include <string>
 #include <string_view>
 
-#include "ruvia/event_loop_ref.h"
+#include "ruvia/asio_bridge.h"
 #include "ruvia/task.h"
+#include "ruvia/worker_ref.h"
 #include "worker_task_fixture.h"
 
 namespace ruvia::test {
@@ -19,8 +20,8 @@ namespace ruvia::test {
 // stay valid unquoted SQL identifiers within PostgreSQL's 63-byte limit.
 [[nodiscard]] std::string isolated_name(std::string_view base);
 [[nodiscard]] std::optional<std::uint16_t> backend_port(const char* variable);
-void drive_backend_task(event_loop_attachment& attachment, task<void> operation);
-void retire_backend_attachment(event_loop_attachment& attachment);
+void drive_backend_task(worker_attachment& attachment, task<void> operation);
+void retire_backend_attachment(worker_attachment& attachment);
 
 // Startup and public client operations share the attached owner. Shutdown is
 // awaited before propagating a callback failure.
@@ -40,7 +41,7 @@ inline task<void> exercise_backend_client(client_type& client, callback_type& ca
 }
 
 template <typename client_type, typename callback_type>
-inline void drive_backend_client(event_loop_attachment& attachment, client_type& client, callback_type&& callback) {
+inline void drive_backend_client(worker_attachment& attachment, client_type& client, callback_type&& callback) {
     try {
         drive_backend_task(attachment, exercise_backend_client(client, callback));
     } catch (...) {

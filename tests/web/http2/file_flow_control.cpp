@@ -23,7 +23,6 @@
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_protocol.h"
@@ -34,6 +33,7 @@
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
+#include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "support/http2_hpack_fixture.h"
 #include "worker_task_fixture.h"
@@ -227,7 +227,7 @@ ruvia::task<stream_result> collect_stream(asio::ip::tcp::socket& s, ruvia::test:
 template <typename server_type, typename fn_type>
 void run_h2_wire_on(server_type& server, fn_type&& scenario, std::chrono::seconds timeout = 5s) {
     bool expired = false;
-    ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::event_loop_ref&, const ruvia::worker_ref&) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::worker_ref&, const ruvia::worker_ref&) -> ruvia::task<void> {
         asio::ip::tcp::socket s(io);
         asio::steady_timer wd(io, timeout);
         wd.async_wait([&](std::error_code ec) {
@@ -300,7 +300,7 @@ TEST(Ruvia, http2_awaited_file_waits_for_end_stream_and_fails_on_cancel_or_mutat
             }
         });
     },
-        {.workers_ = {.loop_count_ = 1, .blocking_pool_ = &blocking}});
+        {.workers_ = {.worker_count_ = 1, .blocking_pool_ = &blocking}});
     run_h2_wire_on(server, [&](asio::ip::tcp::socket& s) -> ruvia::task<void> {
         std::string wire(ruvia::http2_client_preface);
         append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, std::string_view("\0\4\0\0\0\0", 6));
@@ -470,7 +470,7 @@ TEST(Ruvia, http2_concurrent_credit_waiters_survive_stream_abandonment) {
     const std::string exp_file(file_size, 'f');
     for (const auto& [target, expected] : std::array<std::pair<std::string_view, std::string_view>, 2>{{{"/http2-file-flow-control", exp_file}, {"/http2-buffered-credit", buffered_body}}}) {
         ruvia::test::http_server_fixture server;
-        ruvia::test::run_on_loop([&](const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        ruvia::test::run_on_loop([&](const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
             const std::string url = "http://127.0.0.1:" + std::to_string(server.endpoint().port());
             ruvia::http_client client(loop, {.base_url_ = url, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = 5s, .versions_ = {.http1_ = false}});
             ruvia::task_group ops(worker);
@@ -681,7 +681,7 @@ private:
 
 TEST(Ruvia, http2_client_early_final_upload_flow_control_and_retries) {
     for (const auto mode : {response_mode::continued, response_mode::rejected, response_mode::reset, response_mode::abandoned_pending, response_mode::streaming, response_mode::disconnected, response_mode::refused, response_mode::refused_always, response_mode::goaway_upload}) {
-        ruvia::test::run_on_loop([mode](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        ruvia::test::run_on_loop([mode](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
             early_final_peer peer(io, worker, mode);
             peer.start();
             const std::string url = "http://127.0.0.1:" + std::to_string(peer.port());
@@ -778,7 +778,7 @@ TEST(Ruvia, http2_client_early_final_upload_flow_control_and_retries) {
 }
 
 TEST(Ruvia, http2_abandoned_unsubmitted_upload_retires_while_older_stream_drains) {
-    ruvia::test::run_on_loop([](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
         asio::ip::tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
         asio::ip::tcp::socket socket(io);
         asio::steady_timer start_drain(io, asio::steady_timer::time_point::max());

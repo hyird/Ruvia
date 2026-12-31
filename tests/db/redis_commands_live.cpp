@@ -109,7 +109,7 @@ ruvia::task<bool> wait_for_clients_field(ruvia::redis_executor redis, ruvia::wor
 // CI trimmed-config (`only-redis`) GTEST_FILTER target — preserve exact name.
 TEST(Ruvia, redis_watched_empty_transaction_retires_connection_when_unwatch_is_denied) {
     using namespace ruvia;
-    with_live_redis_commands([](redis_client& admin, event_loop_ref loop, const redis_config& config) -> task<void> {
+    with_live_redis_commands([](redis_client& admin, worker_ref loop, const redis_config& config) -> task<void> {
         const auto control = admin.executor();
         const auto username = test::isolated_name("ruvia_watch_denied");
         auto restricted_config = config;

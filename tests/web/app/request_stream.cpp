@@ -10,12 +10,12 @@
 
 #include "request_stream_fixture.h"
 #include "ruvia/connection_info.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_header_views.h"
 #include "ruvia/routes.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
+#include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
 #if defined(RUVIA_ENABLE_HTTP3)
@@ -592,7 +592,7 @@ ruvia::task<void> exercise_target(ruvia::http_executor client, ruvia::http_proto
     })) << label;
 }
 
-ruvia::task<void> exercise_all_targets(const ruvia::event_loop_ref& loop, std::vector<client_target> targets, std::filesystem::path ca_file) {
+ruvia::task<void> exercise_all_targets(const ruvia::worker_ref& loop, std::vector<client_target> targets, std::filesystem::path ca_file) {
     for (const auto& t : targets) {
         ruvia::http_client_config cfg{.base_url_ = t.base_url_, .versions_ = t.versions_};
         cfg.connect_timeout_ = 5s;
@@ -605,7 +605,7 @@ ruvia::task<void> exercise_all_targets(const ruvia::event_loop_ref& loop, std::v
         ruvia::http_client owner(loop, cfg);
         std::exception_ptr err;
         try {
-            co_await exercise_target(owner.executor(), t.version_, t.label_, loop.worker());
+            co_await exercise_target(owner.executor(), t.version_, t.label_, loop);
         } catch (...) {
             err = std::current_exception();
         }
@@ -669,7 +669,7 @@ TEST(Ruvia, request_stream_listeners_serve_every_protocol_beside_routes) {
 #if defined(RUVIA_ENABLE_HTTP3)
     targets.push_back({"https://localhost:" + std::to_string(h3_port), {.http1_ = false, .http2_ = false, .http3_ = true}, ruvia::http_protocol_version::http3, "HTTP/3"});
 #endif
-    ruvia::test::run_on_loop([&](const ruvia::event_loop_ref& loop) {
+    ruvia::test::run_on_loop([&](const ruvia::worker_ref& loop) {
         return exercise_all_targets(loop, targets, id.ca_file_);
     });
     EXPECT_EQ(abort_src_aborted.load(), targets.size());
@@ -820,14 +820,14 @@ TEST(Ruvia, request_stream_listeners_serve_every_protocol_beside_routes) {
     EXPECT_EQ(recorded_failures.size(), 4 * targets.size());
 }
 
-ruvia::task<void> run_body_wait_cancel_and_reset(asio::io_context& io, const ruvia::event_loop_ref& loop) {
+ruvia::task<void> run_body_wait_cancel_and_reset(asio::io_context& io, const ruvia::worker_ref& loop) {
     std::optional<ruvia::stop_source> stop;
     ruvia::request_stream* pending = nullptr;
     std::uint64_t pending_conn = 0, retiring_conn = 0;
     unsigned cancelled = 0, reset_failures = 0;
     bool throw_after_reset = false, reset_req = false, resume_body = false, survivor_pending = false, conn_retired = false;
     std::optional<ruvia::task<std::optional<std::span<const std::byte>>>> cold;
-    ruvia::worker_signal retirement(loop.worker());
+    ruvia::worker_signal retirement(loop);
 
     const auto target_count = co_await with_multi_proto_server(
         io,

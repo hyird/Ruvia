@@ -10,18 +10,18 @@
 
 namespace ruvia {
 
-worker_capability_runtime::worker_capability_runtime(event_loop_ref loop, worker_capability_plan plan) :
-    worker_capability_runtime(std::move(loop), std::move(plan), http_client_worker_config{}) {}
+worker_capability_runtime::worker_capability_runtime(worker_ref worker, worker_capability_plan plan) :
+    worker_capability_runtime(std::move(worker), std::move(plan), http_client_worker_config{}) {}
 
-worker_capability_runtime::worker_capability_runtime(event_loop_ref loop, worker_capability_plan plan, const http_client_worker_config& http_clients) :
-    loop_(std::move(loop)),
+worker_capability_runtime::worker_capability_runtime(worker_ref worker, worker_capability_plan plan, const http_client_worker_config& http_clients) :
+    worker_(std::move(worker)),
     plan_(std::move(plan)),
-    operations_(loop_.worker()),
-    lifecycle_(loop_.worker()) {
+    operations_(worker_),
+    lifecycle_(worker_) {
     if (!plan_.entries_) {
         return;
     }
-    const worker_capability_context context{loop_, http_clients};
+    const worker_capability_context context{worker_, http_clients};
     slots_.reserve(plan_.entries_->size());
     try {
         for (const auto& entry : *plan_.entries_) {
@@ -60,7 +60,7 @@ worker_client_registry_view worker_capability_runtime::client_registries() const
 }
 
 ruvia::worker_services worker_capability_runtime::services() const noexcept {
-    return ruvia::worker_services(loop_.worker(), stop_token_, stop_token_, nullptr, client_registries(), operations_, nullptr, nullptr);
+    return ruvia::worker_services(worker_, stop_token_, stop_token_, nullptr, client_registries(), operations_, nullptr, nullptr);
 }
 
 bool worker_capability_runtime::has_live_peer_dependencies() const noexcept {

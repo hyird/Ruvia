@@ -191,8 +191,8 @@ TEST(Ruvia, db_pool_config_startup_sizing_partial_failure_and_cancellation) {
         // 1. DNS host requires blocking pool; pool sizing & partial startup failure retire connected slots.
         const db_config dns_cfg{.driver_ = driver, .host_ = "localhost", .tls_ = {.mode_ = client_tls_mode::disabled}};
         {
-            worker_pool no_bp({.loop_count_ = 1, .blocking_pool_ = static_cast<blocking_pool*>(nullptr)});
-            EXPECT_THROW((void)db_client(no_bp.loop(0), dns_cfg), std::invalid_argument);
+            worker_pool no_bp({.worker_count_ = 1, .blocking_pool_ = static_cast<blocking_pool*>(nullptr)});
+            EXPECT_THROW((void)db_client(no_bp.worker(0), dns_cfg), std::invalid_argument);
             no_bp.join();
         }
         {
@@ -200,8 +200,8 @@ TEST(Ruvia, db_pool_config_startup_sizing_partial_failure_and_cancellation) {
             auto cfg = peer.config(driver);
             cfg.pool_size_per_worker_ = 3;
             decltype(auto) io = test::new_test_io_context();
-            event_loop_attachment att(io);
-            db_client client(att.loop(), cfg);
+            worker_attachment att(io);
+            db_client client(att.worker(), cfg);
             cfg.host_ = "invalid";
             cfg.pool_size_per_worker_ = 1;
             test::drive_backend_client(att, client, [](db_client& c) -> task<void> {
@@ -217,8 +217,8 @@ TEST(Ruvia, db_pool_config_startup_sizing_partial_failure_and_cancellation) {
             cfg.pool_size_per_worker_ = 3;
             cfg.connect_timeout_ = 1s;
             decltype(auto) io = test::new_test_io_context();
-            event_loop_attachment att(io);
-            db_client client(att.loop(), cfg);
+            worker_attachment att(io);
+            db_client client(att.worker(), cfg);
             bool timed_out = false;
             try {
                 test::drive_backend_client(att, client, [](db_client&) -> task<void> {
@@ -235,16 +235,16 @@ TEST(Ruvia, db_pool_config_startup_sizing_partial_failure_and_cancellation) {
         // 2. Cold relative connect timeout, auth cancel/timeout, and native TLS startup cancel/timeout/shutdown.
         {
             peer_type peer(proto);
-            worker_pool loops({.loop_count_ = 1});
-            db_client client(loops.loop(0), peer.config(driver));
+            worker_pool loops({.worker_count_ = 1});
+            db_client client(loops.worker(0), peer.config(driver));
             auto cold = client.connect({.timeout_ = 150ms});
             loops.start();
             std::this_thread::sleep_for(200ms);
-            auto fut = loops.loop(0).submit(std::move(cold)).take_value();
+            auto fut = loops.worker(0).submit(std::move(cold)).take_value();
             peer.wait_for_startup();
             peer.authenticate();
             fut.wait();
-            loops.loop(0).submit(client.shutdown()).take_value().take_value();
+            loops.worker(0).submit(client.shutdown()).take_value().take_value();
             loops.join();
             std::move(fut).take_value();
         }
@@ -252,14 +252,14 @@ TEST(Ruvia, db_pool_config_startup_sizing_partial_failure_and_cancellation) {
             peer_type peer(proto);
             auto cfg = peer.config(driver);
             cfg.connect_timeout_ = 5s;
-            worker_pool loops({.loop_count_ = 1});
-            db_client client(loops.loop(0), cfg);
+            worker_pool loops({.worker_count_ = 1});
+            db_client client(loops.worker(0), cfg);
             stop_source stop;
             operation_options opts{.timeout_ = cancel ? 5s : 200ms, .stop_token_ = stop.token()};
             auto cold = client.connect(opts);
             opts = {};
             loops.start();
-            auto fut = loops.loop(0).submit(std::move(cold)).take_value();
+            auto fut = loops.worker(0).submit(std::move(cold)).take_value();
             peer.wait_for_startup();
             if (cancel) {
                 stop.request_stop();
@@ -271,7 +271,7 @@ TEST(Ruvia, db_pool_config_startup_sizing_partial_failure_and_cancellation) {
             } catch (const db_error& e) {
                 code = e.code();
             }
-            loops.loop(0).submit(client.shutdown()).take_value().take_value();
+            loops.worker(0).submit(client.shutdown()).take_value().take_value();
             loops.join();
             EXPECT_TRUE(code == (cancel ? backend_error_code::cancelled : backend_error_code::timeout));
             peer.authenticate();
@@ -286,11 +286,10 @@ TEST(Ruvia, db_pool_config_startup_sizing_partial_failure_and_cancellation) {
                 gate.wait();
             }),
                 post_status::accepted);
-            event_loop_attachment att(io, {.blocking_pool_ = &bp});
-            const auto loop = att.loop();
-            const auto w = loop.worker();
+            worker_attachment att(io, {.blocking_pool_ = &bp});
+            const auto w = att.worker();
             auto run = [&]() -> task<void> {
-                db_client client(loop, {.driver_ = driver, .host_ = "127.0.0.1", .tls_ = {.ca_file_ = "absent-startup-ca.pem"}});
+                db_client client(w, {.driver_ = driver, .host_ = "127.0.0.1", .tls_ = {.ca_file_ = "absent-startup-ca.pem"}});
                 stop_source stop;
                 bool finished = false, retired = false;
                 task_group g(w);
@@ -333,11 +332,11 @@ TEST(Ruvia, db_pool_config_startup_sizing_partial_failure_and_cancellation) {
                 rf.wait();
             });
             ef.wait();
-            worker_pool loops({.loop_count_ = 1, .blocking_pool_ = &lookups});
-            db_client client(loops.loop(0), {.driver_ = driver, .host_ = "localhost", .port_ = 9, .tls_ = {.mode_ = client_tls_mode::disabled}});
+            worker_pool loops({.worker_count_ = 1, .blocking_pool_ = &lookups});
+            db_client client(loops.worker(0), {.driver_ = driver, .host_ = "localhost", .port_ = 9, .tls_ = {.mode_ = client_tls_mode::disabled}});
             stop_source stop;
             loops.start();
-            auto fut = loops.loop(0).submit(client.connect({.timeout_ = cancel ? 5s : 300ms, .stop_token_ = stop.token()})).take_value();
+            auto fut = loops.worker(0).submit(client.connect({.timeout_ = cancel ? 5s : 300ms, .stop_token_ = stop.token()})).take_value();
             for (const auto until = std::chrono::steady_clock::now() + 1s; lookups.stats().queued_ == 0 && std::chrono::steady_clock::now() < until;) {
                 std::this_thread::yield();
             }
@@ -351,7 +350,7 @@ TEST(Ruvia, db_pool_config_startup_sizing_partial_failure_and_cancellation) {
             } catch (const db_error& e) {
                 code = e.code();
             }
-            loops.loop(0).submit(client.shutdown()).take_value().take_value();
+            loops.worker(0).submit(client.shutdown()).take_value().take_value();
             loops.join();
             rel.set_value();
             lookups.join();
@@ -362,16 +361,16 @@ TEST(Ruvia, db_pool_config_startup_sizing_partial_failure_and_cancellation) {
     // 4. Close-slot wakes unbounded TLS preparation waiter.
     {
         blocking_pool bp({.thread_count_ = 1, .queue_capacity_ = 4});
-        worker_pool pool({.loop_count_ = 1, .blocking_pool_ = &bp});
+        worker_pool pool({.worker_count_ = 1, .blocking_pool_ = &bp});
         pool.start();
-        auto loop = pool.loop(0);
+        auto loop = pool.worker(0);
         std::binary_semaphore ent(0), rel(0);
         auto hold = loop.submit([](worker_ref w, std::binary_semaphore& e, std::binary_semaphore& r) -> task<void> {
             (void)co_await run_blocking(w, [&e, &r] {
                 e.release();
                 r.acquire();
             });
-        }(loop.worker(), ent, rel))
+        }(loop, ent, rel))
                         .take_value();
         ASSERT_TRUE(ent.try_acquire_for(5s));
         db_client client(loop, {.driver_ = database_drivers.front(), .host_ = "127.0.0.1", .port_ = 1, .tls_ = {.ca_file_ = "absent-tls.pem"}, .pool_size_per_worker_ = 2, .connect_timeout_ = std::nullopt});
@@ -826,8 +825,8 @@ TEST(Ruvia, db_host_install_bind_clear_multi_alias_and_owned_value_contracts) {
         peer_type peer({{.rows_ = {"bound-ok"}}}, peer_type::after_startup::idle);
         auto cfg = peer.config(db_driver::mariadb);
 #endif
-        worker_pool pool({.loop_count_ = 1});
-        auto loop = pool.loop(0);
+        worker_pool pool({.worker_count_ = 1});
+        auto loop = pool.worker(0);
         db_client client(loop, cfg);
         pool.start();
         loop.submit(client.connect()).take_value().take_value();

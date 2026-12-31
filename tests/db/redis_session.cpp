@@ -101,7 +101,7 @@ void add_session_routes(ruvia::router& routes) {
 }
 
 template <typename cfg_fn, typename run_fn>
-ruvia::task<void> run_server(asio::io_context& io, ruvia::event_loop_ref loop, ruvia::worker_ref worker, std::uint16_t redis_port, cfg_fn configure, run_fn exercise) {
+ruvia::task<void> run_server(asio::io_context& io, ruvia::worker_ref loop, ruvia::worker_ref worker, std::uint16_t redis_port, cfg_fn configure, run_fn exercise) {
     using namespace std::chrono_literals;
     ruvia::test::tcp_port_reservation port(io);
     ruvia::redis_client redis(loop, {.host_ = "127.0.0.1", .port_ = redis_port, .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1, .connect_timeout_ = 2s, .command_timeout_ = 2s});
@@ -242,7 +242,7 @@ TEST(Ruvia, session_ids_isolate_prefixes_and_preserve_fixed_length_lifecycle) {
         seed.emplace("sess:" + std::string(n, 'b'), "existing");
     }
     ruvia::test::redis_session_store_peer peer(std::move(seed));
-    ruvia::test::run_on_loop([p = peer.port()](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) {
+    ruvia::test::run_on_loop([p = peer.port()](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) {
         return redis_session_test::run_server(
             io, loop, worker, p,
             [](ruvia::router& r) {
@@ -263,8 +263,8 @@ TEST(Ruvia, session_ids_isolate_prefixes_and_preserve_fixed_length_lifecycle) {
 TEST(Ruvia, make_redis_session_store_enforces_prefix_expiration_and_rotation_conflict_contracts) {
     using namespace std::chrono_literals;
     ruvia::test::redis_session_store_peer peer;
-    ruvia::test::run_on_loop([p = peer.port()](const ruvia::event_loop_ref& loop) -> ruvia::task<void> {
-        return [](ruvia::event_loop_ref l, std::uint16_t port) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([p = peer.port()](const ruvia::worker_ref& loop) -> ruvia::task<void> {
+        return [](ruvia::worker_ref l, std::uint16_t port) -> ruvia::task<void> {
             ruvia::redis_client client(l, {.host_ = "127.0.0.1", .port_ = port, .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1, .connect_timeout_ = 2s, .command_timeout_ = 2s});
             co_await client.connect();
             const auto redis = client.executor();
@@ -288,7 +288,7 @@ TEST(Ruvia, redis_session_live_store_lua_rotation_ttl_and_middleware_roundtrip) 
         GTEST_SKIP() << "Set RUVIA_REDIS_COMMANDS_PORT to an isolated Redis instance";
     }
     const std::string prefix = ruvia::test::isolated_name("ruvia_live_sess") + ":";
-    ruvia::test::run_on_loop([p = *port, prefix](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) {
+    ruvia::test::run_on_loop([p = *port, prefix](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) {
         return redis_session_test::run_server(
             io, loop, worker, p,
             [prefix](ruvia::router& r) {

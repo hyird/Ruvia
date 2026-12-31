@@ -30,7 +30,6 @@
 #include "ruvia/blocking_pool.h"
 #include "ruvia/connection_info.h"
 #include "ruvia/context.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_server.h"
 #include "ruvia/inbound_buffer.h"
@@ -41,6 +40,7 @@
 #include "ruvia/server_connection.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
+#include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
 
@@ -592,8 +592,8 @@ using namespace std::chrono_literals;
 struct runtime final {
     asio::io_context io_;
     ruvia::blocking_pool pool_{{.thread_count_ = 1}};
-    ruvia::event_loop_attachment attachment_{ruvia::event_loop_attachment(io_, {.blocking_pool_ = &pool_})};
-    ruvia::event_loop_ref loop_{attachment_.loop()};
+    ruvia::worker_attachment attachment_{ruvia::worker_attachment(io_, {.blocking_pool_ = &pool_})};
+    ruvia::worker_ref loop_{attachment_.worker()};
     std::jthread thread_{[this] {
         attachment_.run();
     }};
@@ -822,7 +822,7 @@ TEST(Ruvia, adopted_prefix_split_tlvs_http_raw_tls_and_inbound_budget_accounting
     // Worker inbound buffer budget enforced on adopt() and released on close.
     {
         asio::ip::tcp::acceptor h_acc(rt.io_, {asio::ip::address_v4::loopback(), 0}), c_acc(rt.io_, {asio::ip::address_v4::loopback(), 0});
-        ruvia::worker_signal entered(rt.loop_.worker()), release(rt.loop_.worker());
+        ruvia::worker_signal entered(rt.loop_), release(rt.loop_);
         std::atomic<bool> hold{true};
         ruvia::http_server srv(rt.loop_, {.request_stream_ = &identify, .connection_ = [&](ruvia::server_connection& c) -> ruvia::task<void> {
             if (hold.exchange(false, std::memory_order_acq_rel)) {
@@ -895,8 +895,8 @@ TEST(Ruvia, standalone_dispatch_proxy_rate_limit_and_cross_host_listener_validat
     rt.run(mismatch.shutdown());
 
     std::unique_ptr<ruvia::http_server> rl_srv;
-    rt.run([](ruvia::event_loop_ref loop, std::unique_ptr<ruvia::http_server>& target, std::uint16_t p) -> ruvia::task<void> {
-        auto routes = std::make_shared<ruvia::router>(loop.worker());
+    rt.run([](ruvia::worker_ref loop, std::unique_ptr<ruvia::http_server>& target, std::uint16_t p) -> ruvia::task<void> {
+        auto routes = std::make_shared<ruvia::router>(loop);
         routes->use<ruvia::rate_limit<1, 60000>>();
         routes->add("GET", "/", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
             co_return ruvia::response::text("allowed");
@@ -938,11 +938,11 @@ TEST(Ruvia, standalone_dispatch_proxy_rate_limit_and_cross_host_listener_validat
         co_await s.start();
         co_await s.shutdown();
     }(srv, verify_host));
-    const std::array<ruvia::event_loop_ref, 1> loops{rt.loop_};
+    const std::array<ruvia::worker_ref, 1> loops{rt.loop_};
     ruvia::http_server_group group(loops, [](const ruvia::worker_ref&) {
         return ruvia::http_server_callbacks{.request_stream_ = &identify};
     });
     verify_host(group, ruvia::http_dispatch::request_stream);
-    rt.run(group.start(rt.loop_.worker()));
-    rt.run(group.shutdown(rt.loop_.worker()));
+    rt.run(group.start(rt.loop_));
+    rt.run(group.shutdown(rt.loop_));
 }

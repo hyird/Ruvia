@@ -5,12 +5,12 @@
 #include <tl/expected.hpp>
 
 #include "request_stream_fixture.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_server_sent_events.h"
 #include "ruvia/model_json.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/streaming.h"
+#include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_connection.h"
@@ -96,7 +96,7 @@ ruvia::task<std::string> exercise_read_bounds(auto& reader, const ruvia::worker_
     co_return recv;
 }
 
-ruvia::task<void> run_stream_tunnel_and_pipe_bounds(asio::io_context& io, const ruvia::event_loop_ref& loop) {
+ruvia::task<void> run_stream_tunnel_and_pipe_bounds(asio::io_context& io, const ruvia::worker_ref& loop) {
     unsigned phase = 0, read_int = 0, write_int = 0, rejected = 0, prestopped = 0;
     std::size_t mux_count = 0, target_count = 0;
     std::optional<ruvia::http_client> upstream;
@@ -504,7 +504,7 @@ struct proxy_scenario final {
     }
 };
 
-ruvia::task<void> run_duplex_proxy(asio::io_context& io, const ruvia::event_loop_ref& loop) {
+ruvia::task<void> run_duplex_proxy(asio::io_context& io, const ruvia::worker_ref& loop) {
     proxy_scenario scenario;
     co_await with_h1_server(io, loop, {.request_stream_ = [&scenario](ruvia::request_stream& req) {
         return scenario.origin(req);
@@ -519,7 +519,7 @@ ruvia::task<void> run_duplex_proxy(asio::io_context& io, const ruvia::event_loop
     });
 }
 
-ruvia::task<void> run_pipe_forwarding_builders_and_sse(asio::io_context& io, const ruvia::event_loop_ref& loop) {
+ruvia::task<void> run_pipe_forwarding_builders_and_sse(asio::io_context& io, const ruvia::worker_ref& loop) {
     ruvia::test::tcp_port_reservation port(io);
     const auto origin = "http://127.0.0.1:" + std::to_string(port.endpoint().port());
     constexpr std::string_view gzip_body("\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x2b\xc8\x49\xcc\xcc\x53\x28\x4a\x2d\x28\x4a\x2d\x4e\xcd\x2b\x49\x2c\xc9\xcc\xcf\x03\x00\x67\x92\xf0\x38\x14\x00\x00\x00", 40);
@@ -769,7 +769,7 @@ ruvia::task<void> run_pipe_forwarding_builders_and_sse(asio::io_context& io, con
 }
 
 #if defined(RUVIA_ENABLE_HTTP2)
-ruvia::task<void> run_blocked_pipe_shutdown(asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) {
+ruvia::task<void> run_blocked_pipe_shutdown(asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) {
     std::string payload(65536, '\0');
     for (std::size_t i = 0; i < payload.size(); ++i) {
         payload[i] = static_cast<char>('A' + (i / 257) % 23);
@@ -902,7 +902,7 @@ TEST(Ruvia, response_pipe_truncation_forwarding_builders_and_sse) {
 }
 #if defined(RUVIA_ENABLE_HTTP2)
 TEST(Ruvia, response_pipe_retains_blocked_body_when_upstream_pool_shuts_down) {
-    ruvia::test::run_on_loop([](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& w) {
+    ruvia::test::run_on_loop([](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& w) {
         return run_blocked_pipe_shutdown(io, loop, w);
     });
 }

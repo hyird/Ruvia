@@ -14,6 +14,8 @@ ruvia_feature(CORE
         ASIO_DISABLE_SMALL_BLOCK_RECYCLING
         ASIO_DISABLE_AWAITABLE_FRAME_RECYCLING
     SOURCES
+        src/allocator/allocator.cpp
+
         src/cancellation/worker_stop_chain.cpp
 
         src/event_loop/asio_bridge.cpp
@@ -48,6 +50,7 @@ ruvia_feature(CORE
         src/worker/worker_lanes.cpp
         src/worker/worker_signal.cpp
     PUBLIC_HEADERS
+        include/ruvia/allocator.h
         include/ruvia/asio_bridge.h
         include/ruvia/asio_completion.h
         include/ruvia/async_semaphore.h
@@ -55,7 +58,6 @@ ruvia_feature(CORE
         include/ruvia/blocking_pool_options.h
         include/ruvia/capability_scope.h
         include/ruvia/delivery_result.h
-        include/ruvia/event_loop_ref.h
         include/ruvia/failure_report.h
         include/ruvia/function_ref.h
         include/ruvia/lane_lease.h
@@ -65,6 +67,7 @@ ruvia_feature(CORE
         include/ruvia/operation_options.h
         include/ruvia/pool_lease.h
         include/ruvia/process_signal.h
+        include/ruvia/root_task.h
         include/ruvia/stop_token.h
         include/ruvia/suspend_race.h
         include/ruvia/task.h

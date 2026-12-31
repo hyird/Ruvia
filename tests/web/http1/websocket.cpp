@@ -23,12 +23,12 @@
 #include "ruvia/app.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/context.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_response.h"
 #include "ruvia/routes.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
 #include "ruvia/websocket_handshake.h"
+#include "ruvia/worker_ref.h"
 #include "worker_task_fixture.h"
 
 namespace http1_websocket_test {
@@ -288,7 +288,7 @@ ruvia::task<void> drain_to_eof(asio::ip::tcp::socket& s) {
 template <typename fn_type>
 void run_socket(fn_type&& fn, std::chrono::seconds timeout = 5s) {
     ruvia::test::http_server_fixture server;
-    ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::event_loop_ref&, const ruvia::worker_ref&) -> ruvia::task<void> {
+    ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::worker_ref&, const ruvia::worker_ref&) -> ruvia::task<void> {
         asio::ip::tcp::socket cli(io);
         cli.connect(server.endpoint());
         asio::steady_timer wd(io, timeout);

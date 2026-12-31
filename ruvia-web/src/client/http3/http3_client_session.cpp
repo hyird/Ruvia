@@ -951,11 +951,11 @@ task<void> http3_client_connection::session::start_io_and_await_ready(const oper
 task<void> http3_client_connection::session::ensure_connected(std::string_view host, bool allow_early, http3_client_stream& item, stop_token stop) {
     auto& deadlines = item.deadlines_;
     const auto* abandoned = &item.response_.flags_.abandoned_;
-    const auto slot = co_await connect_slots_.acquire({.timeout_ = deadlines.active_deadline().timeout(), .stop_token_ = stop});
+    auto slot = co_await connect_slots_.acquire({.timeout_ = deadlines.active_deadline().timeout(), .stop_token_ = stop});
     if (!slot.has_value()) {
         throw_http_client_wait_failure(slot.status(), "HTTP/3 connection admission");
     }
-    const pool_lease_guard held(connect_slots_, slot.value());
+    const auto held = std::move(slot).take_value();
     if (*abandoned) {
         throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP/3 response abandoned");
     }
@@ -1034,7 +1034,6 @@ task<bool> http3_client_stream::send_body(std::string_view bytes) {
     };
     begin_write();
     auto& quic = *owner_.quic_;
-    const auto& connection = quic.http3();
     while (!bytes.empty()) {
         owner_.check(*this);
         if (stopped()) {

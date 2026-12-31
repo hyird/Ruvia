@@ -27,7 +27,6 @@
 #include "ruvia/client_tls.h"
 #include "ruvia/client_transport_config.h"
 #include "ruvia/dns_resolver.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/lane_lease.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
@@ -102,12 +101,12 @@ void require_transport_success(const client_transport_result& result) {
 
 class tcp_client_backend final {
 public:
-    tcp_client_backend(event_loop_ref& loop, const worker_ref& worker, const tcp_client_config& config) :
+    tcp_client_backend(const worker_ref& worker, const tcp_client_config& config) :
         host_(owned_host(config)),
         alpn_(owned_alpn(config)),
         tls_config_(config.tls_),
         tls_context_(asio::ssl::context::tls_client),
-        transport_(asio_context(loop), tls_context_, worker, {host_, config.port_, tls_config_.mode_ == client_tls_mode::disabled ? nullptr : &tls_config_, config.tcp_, alpn_}, counters_),
+        transport_(asio_context(worker), tls_context_, worker, {host_, config.port_, tls_config_.mode_ == client_tls_mode::disabled ? nullptr : &tls_config_, config.tcp_, alpn_}, counters_),
         cancellation_(make_worker_cancellation_target(*this, worker)),
         worker_(worker),
         connect_timeout_(config.connect_timeout_),
@@ -181,13 +180,12 @@ private:
 
 class tcp_client_state final : public std::enable_shared_from_this<tcp_client_state> {
 public:
-    tcp_client_state(event_loop_ref loop, const tcp_client_config& config) :
-        loop_(client_lifecycle<tcp_client_state>::require_loop(std::move(loop))),
-        worker_(loop_.worker()),
-        backend_(loop_, worker_, config) {}
+    tcp_client_state(worker_ref worker, const tcp_client_config& config) :
+        worker_(client_lifecycle<tcp_client_state>::require_worker(std::move(worker))),
+        backend_(worker_, config) {}
 
     void init_lifecycle() {
-        lifecycle_.emplace(*this, loop_);
+        lifecycle_.emplace(*this, worker_);
     }
     [[nodiscard]] task<void> connect(operation_options options) {
         return lifecycle_->connect(std::move(options));
@@ -329,7 +327,6 @@ private:
         }
     }
 
-    event_loop_ref loop_;
     worker_ref worker_;
     tcp_client_backend backend_;
     std::optional<client_lifecycle<tcp_client_state>> lifecycle_;
@@ -339,8 +336,8 @@ private:
 
 namespace ruvia {
 
-tcp_client::tcp_client(event_loop_ref loop, const tcp_client_config& config) :
-    state_(std::make_shared<detail::tcp_client_state>(std::move(loop), config)) {
+tcp_client::tcp_client(worker_ref worker, const tcp_client_config& config) :
+    state_(std::make_shared<detail::tcp_client_state>(std::move(worker), config)) {
     state_->init_lifecycle();
 }
 

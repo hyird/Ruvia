@@ -357,12 +357,12 @@ TEST(Ruvia, redis_subscription_cancellation_abort_and_shutdown_lifecycle) {
     using enum ruvia::redis_pubsub_confirmation_kind;
     for (const bool client_stop : {false, true}) {
         pubsub_peer peer;
-        ruvia::worker_pool pool({.loop_count_ = 1});
-        ruvia::redis_client client(pool.loop(0), peer.config());
+        ruvia::worker_pool pool({.worker_count_ = 1});
+        ruvia::redis_client client(pool.worker(0), peer.config());
         ruvia::stop_source stop;
         std::promise<void> ready;
         pool.start();
-        auto op = pool.loop(0).submit([](ruvia::redis_client& c, bool cs, ruvia::stop_token tok, std::promise<void>& r) -> ruvia::task<void> {
+        auto op = pool.worker(0).submit([](ruvia::redis_client& c, bool cs, ruvia::stop_token tok, std::promise<void>& r) -> ruvia::task<void> {
             co_await c.connect();
             auto sub = (cs ? c.executor() : c.executor().with_options({.stop_token_ = std::move(tok)})).subscription();
             co_await sub.subscribe("silent");
@@ -403,11 +403,11 @@ TEST(Ruvia, redis_subscription_cancellation_abort_and_shutdown_lifecycle) {
     });
     {
         pubsub_peer peer;
-        ruvia::worker_pool pool({.loop_count_ = 1});
+        ruvia::worker_pool pool({.worker_count_ = 1});
         std::optional<ruvia::redis_client> client;
-        client.emplace(pool.loop(0), peer.config(100ms));
+        client.emplace(pool.worker(0), peer.config(100ms));
         pool.start();
-        pool.loop(0).submit([](std::optional<ruvia::redis_client>& c) -> ruvia::task<void> {
+        pool.worker(0).submit([](std::optional<ruvia::redis_client>& c) -> ruvia::task<void> {
             co_await c->connect();
             auto retained = c->executor().subscription();
             co_await retained.subscribe("events");

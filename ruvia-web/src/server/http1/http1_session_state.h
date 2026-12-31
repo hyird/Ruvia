@@ -28,7 +28,6 @@
 #include "context/response_send_tracker.h"
 #include "routing/route_table.h"
 #include "ruvia/asio_bridge.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http1_server_request.h"
@@ -40,6 +39,7 @@
 #include "ruvia/ip_address.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/server_observation.h"
+#include "ruvia/worker_ref.h"
 #include "server/connection/connection_scanner.h"
 #include "transport/tcp/server_socket_stream.h"
 

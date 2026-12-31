@@ -364,7 +364,7 @@ void http_client_connection::cancel(std::uint64_t generation, client_abort_reaso
 }
 
 task<bool> http_client_connection::ensure_connected(client_exchange_deadline_tracker& deadlines, stop_token stop_token_value, http_client_response_state& response) {
-    const auto acquired = co_await connect_scheduler_.acquire({.timeout_ = deadlines.active_deadline().timeout(), .stop_token_ = stop_token_value});
+    auto acquired = co_await connect_scheduler_.acquire({.timeout_ = deadlines.active_deadline().timeout(), .stop_token_ = stop_token_value});
     if (!acquired.has_value()) {
         throw_http_client_wait_failure(acquired.status(), "HTTP client connect wait");
     }
@@ -374,7 +374,7 @@ task<bool> http_client_connection::ensure_connected(client_exchange_deadline_tra
             pool_.admission_changed();
         }
     } publication{pool_};
-    const pool_lease_guard connect_lease_value(connect_scheduler_, acquired.value());
+    const auto connect_lease_value = std::move(acquired).take_value();
     if (response.flags_.abandoned_) {
         throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP response was abandoned");
     }

@@ -18,18 +18,18 @@
 #include <variant>
 #include <vector>
 
+#include "host/config_validation.h"
 #include "ruvia/client_tls.h"
 #include "ruvia/db_pipeline.h"
 #include "ruvia/db_stream_result.h"
 #include "ruvia/db_transaction.h"
 #include "ruvia/decimal_text.h"
-#include "host/config_validation.h"
 #include "ruvia/dns_resolver.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/timeout_duration.h"
+#include "ruvia/worker_ref.h"
 #include "sql/cache/db_query_cache.h"
 #include "sql/query/db_sql_lexer.h"
 #include "sql/transaction/db_transaction_state.h"

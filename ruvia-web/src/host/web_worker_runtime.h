@@ -15,7 +15,6 @@
 #include "routing/rate_limit.h"
 #include "routing/route_table.h"
 #include "ruvia/blocking_pool.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_server.h"
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/move_only_function.h"
@@ -160,7 +159,7 @@ private:
     bool service_stopped_{false};
     http_server_options options_;
     static_root_runtime static_roots_;
-    event_loop_stop_registration loop_stop_;
+    worker_stop_registration loop_stop_;
     worker_capabilities capabilities_;
     worker_connections connections_;
     // Shared only with escaped public handles: their terminal queries outlive

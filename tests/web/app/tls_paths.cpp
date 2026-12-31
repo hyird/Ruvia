@@ -306,7 +306,7 @@ bool resumes_fresh_tls13_tickets(asio::io_context& io, const asio::ip::tcp::endp
 }
 
 #if defined(RUVIA_ENABLE_HTTP2)
-ruvia::task<void> verify_http2_client_get(const ruvia::event_loop_ref& loop, std::uint16_t port, std::filesystem::path ca_file) {
+ruvia::task<void> verify_http2_client_get(const ruvia::worker_ref& loop, std::uint16_t port, std::filesystem::path ca_file) {
     const auto origin = "https://127.0.0.1:" + std::to_string(port);
     ruvia::http_client_config cfg{.base_url_ = origin, .versions_ = {.http1_ = false}};
     cfg.tls_.ca_file_ = std::move(ca_file);
@@ -409,7 +409,7 @@ TEST(Ruvia, https_hot_stream_yields_and_alpn_selects_only_served_versions) {
 #endif
     }
 #if defined(RUVIA_ENABLE_HTTP2)
-    ruvia::test::run_on_loop([&](const ruvia::event_loop_ref& loop) {
+    ruvia::test::run_on_loop([&](const ruvia::worker_ref& loop) {
         return verify_http2_client_get(loop, ep.port(), identity.ca_file_);
     });
 #endif

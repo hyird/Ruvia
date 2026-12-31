@@ -32,7 +32,6 @@
 #include "ruvia/capability_scope.h"
 #include "ruvia/detail/http_uri_host.h"
 #include "ruvia/dns_resolver.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_redirect.h"
@@ -1173,9 +1172,5 @@ task<tl::expected<std::vector<ip_address>, http_client_failure>> resolve_dns(con
     }
     require_client_host_lookup(host, worker);
     return resolve_dns_owned(worker, std::string(host), std::move(options));
-}
-
-task<tl::expected<std::vector<ip_address>, http_client_failure>> resolve_dns(event_loop_ref loop, std::string_view host, operation_options options) {
-    return resolve_dns(loop.worker(), host, std::move(options));
 }
 }  // namespace ruvia

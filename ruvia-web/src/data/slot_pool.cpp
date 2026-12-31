@@ -31,9 +31,9 @@ bool slot_pool_acquire_awaiter::await_suspend(std::coroutine_handle<> continuati
 }
 
 std::size_t slot_pool_acquire_awaiter::await_resume() {
-    const auto result_value = acquire_.await_resume();
+    auto result_value = acquire_.await_resume();
     if (result_value.has_value()) {
-        return result_value.value();
+        return std::move(result_value).take_value().detach_slot();
     }
     pool_.ops_->throw_acquire_failure_(pool_.owner_, result_value.status());
     throw std::logic_error("slot pool policy returned from throw_acquire_failure");
@@ -73,7 +73,10 @@ slot_pool_acquire_awaiter slot_pool_core::acquire(const operation_deadline& time
 }
 
 std::optional<std::size_t> slot_pool_core::try_acquire() noexcept {
-    return scheduler_.try_acquire();
+    if (auto lease = scheduler_.try_acquire()) {
+        return lease->detach_slot();
+    }
+    return std::nullopt;
 }
 
 void slot_pool_core::release(std::size_t slot) noexcept {
