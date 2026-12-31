@@ -578,9 +578,7 @@ task<bool> multiplexed_file_read_limiter::open_file_body(response_file_source& s
         // now: there will be no DATA loop after commit.
         co_return (co_await source.next()).kind() == response_body_chunk::kind_type::end;
     }
-    auto first = source.open_first();
-    const auto* ready = std::get_if<bool>(&first);
-    co_return ready != nullptr ? *ready : co_await std::move(std::get<task<bool>>(first));
+    co_return co_await source.open_first();
 }
 
 bool finish_multiplexed_advertisement_submit(http_submit_status status, const char* invalid_message, function_ref<void() noexcept> notify) {

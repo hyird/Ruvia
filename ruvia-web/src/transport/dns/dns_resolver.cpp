@@ -32,6 +32,7 @@
 
 #include "capability/worker_capabilities.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/async_event.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/capability_scope.h"
@@ -40,8 +41,8 @@
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
+#include "ruvia/wait_result.h"
 #include "ruvia/worker_ref.h"
-#include "ruvia/worker_timer.h"
 
 namespace ruvia {
 namespace {
@@ -230,7 +231,7 @@ struct dns_cache_entry final {
 };
 
 struct dns_flight_waiters final {
-    stop_source done_signal_;
+    async_event done_;
     std::optional<dns_answer> result_;
 };
 
@@ -273,7 +274,7 @@ public:
                 service_.flights_.erase(*key_);
             }
             if (leader_ && waiters_) {
-                waiters_->done_signal_.request_stop();
+                waiters_->done_.set();
             }
         }
 
@@ -317,7 +318,7 @@ public:
             auto& leader = *registration.mapped();
             leader.key_ = nullptr;
             if (leader.waiters_) {
-                leader.waiters_->done_signal_.request_stop();
+                leader.waiters_->done_.set();
             }
         }
         clear();
@@ -697,17 +698,16 @@ task<dns_resolve_result> dns_resolver::query_state::resolve(std::string host, st
                 co_return std::move(*cached);
             }
         }
+        const linked_operation_options linked({.timeout_ = timeout.timeout(), .stop_token_ = stop}, stop_->token());
         if (retain_io && !worker_.accepting()) {
-            // Normal flights and their follower timers stop at admission
-            // close. A retained reconnect has its own finite I/O deadline.
-            const linked_operation_options linked({.timeout_ = timeout.timeout(), .stop_token_ = stop}, stop_->token());
+            // Normal flights stop at admission close. A retained reconnect
+            // has its own finite I/O deadline.
             const auto retained_io = detail::active_retained_io_token(context, worker_);
             co_return finish_dns_offload(co_await detail::launch_blocking(worker_, query{std::move(host), port, family, preference}, linked.options(), retained_io));
         }
         dns_worker_cache_service::flight flight(service, key, mode);
         auto* const joined = flight.joined();
         if (!joined) {
-            const linked_operation_options linked({.timeout_ = timeout.timeout(), .stop_token_ = stop}, stop_->token());
             // Only retained I/O can resubmit after ordinary admission closes.
             auto result = co_await run_blocking(worker_, query{retain_io ? host : std::move(host), port, family, preference}, linked.options());
             if (result.status() == blocking_status::worker_stopping && retain_io && !worker_.accepting()) {
@@ -718,11 +718,7 @@ task<dns_resolve_result> dns_resolver::query_state::resolve(std::string host, st
             }
             co_return finish_dns_offload(std::move(result));
         }
-        sleep_status woken{};
-        {
-            const stop_group wake{stop, stop_->token(), joined->done_signal_.token()};
-            woken = co_await sleep_until(worker_, timeout.deadline().value_or((std::chrono::steady_clock::time_point::max)()), wake.token());
-        }
+        const auto woken = co_await joined->done_.wait(worker_, linked.options());
         if (stop.stop_requested() || stop_->stop_requested()) {
             co_return dns_resolve_result{.error_ = asio::error::operation_aborted};
         }
@@ -732,7 +728,7 @@ task<dns_resolve_result> dns_resolver::query_state::resolve(std::string host, st
         if (joined->result_) {
             co_return resolved_host(*joined->result_);
         }
-        if (woken == sleep_status::worker_stopping && (!retain_io || worker_.accepting()) && !joined->done_signal_.stop_requested()) {
+        if (woken == wait_status::worker_stopping && (!retain_io || worker_.accepting()) && !joined->done_.is_set()) {
             co_return dns_resolve_result{.error_ = asio::error::operation_aborted};
         }
     }

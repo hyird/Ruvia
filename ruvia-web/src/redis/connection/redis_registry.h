@@ -13,6 +13,7 @@
 #include "redis/connection/redis_pool.h"
 #include "redis/connection/redis_subscription_internal.h"
 #include "ruvia/capability_scope.h"
+#include "ruvia/detail/worker_io_timer.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/redis_client.h"
 #include "ruvia/redis_executor.h"
@@ -110,6 +111,7 @@ struct redis_registry_factory final {
 struct redis_executor_access final {
     [[nodiscard]] static redis_executor make_scoped(redis_client_runtime& runtime, const const_worker_services& services, stop_token client_stop = {}) noexcept;
     [[nodiscard]] static redis_executor make_scoped(const redis_client& client, const const_worker_services& services);
+    [[nodiscard]] static task<redis_value> eval_script(const redis_executor& executor, const redis_script& script, std::span<const std::string_view> keys, std::span<const std::string_view> args, retained_io_token retained_io);
 };
 
 #endif

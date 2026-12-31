@@ -4655,7 +4655,7 @@ co_await client.shutdown();
 | `struct dns_resolver_config final` | 解析器构造配置：`family_{unspec}`、`preference_{system}`、`cache_{}`（非法枚举值抛 `std::invalid_argument`） |
 | `struct dns_resolve_options final` | 单次解析覆盖选项：`std::optional<dns_address_family> family_`、`std::optional<dns_family_preference> preference_`、`dns_resolve_mode mode_{cached}` |
 | `struct dns_resolve_result final` | `addresses_`（`asio::ip::tcp::resolver::results_type`）、`literal_`（`std::optional<asio::ip::tcp::endpoint>`）、`error_`（`std::error_code`） |
-| `using dns_resolve_operation = std::variant<dns_resolve_result, task<dns_resolve_result>>` | 字面量、有效缓存命中、已取消或已过期操作同步返回结果；其余域名查询返回任务 |
+| `value_or_task<dns_resolve_result> dns_resolver::resolve(...) &` | 两个重载都可直接 `co_await resolver.resolve(host, port, timeout)`。字面量、有效缓存命中、已取消或已过期时 `ready()` 为真；其余域名查询在等待时启动。详见 [Core 单次等待物](ruvia-core.md#api-value-or-task-h) |
 | `class dns_resolver final` | `explicit dns_resolver(worker_ref worker, dns_resolver_config config = {})`（按值持有 `worker_ref`，可移动不可复制）；`resolve(host, port_number port, timeout, stop = {}) & RUVIA_LIFETIMEBOUND` / `resolve(host, port_number port, timeout, resolve_options, stop = {}) & RUVIA_LIFETIMEBOUND`；`invalidate_cache(host, std::optional<port_number> port = nullopt, family = nullopt)`、`clear_cache()`、`cancel() noexcept` |
 | `inline constexpr std::chrono::milliseconds happy_eyeballs_attempt_delay{250}` | RFC 8305 连接尝试交错延迟 |
 | `template <typename results_type> class address_family_interleaver final` | `explicit address_family_interleaver(const results_type& addresses RUVIA_LIFETIMEBOUND)`（拒绝右值临时结果集）；`has_next() const noexcept`、`next()` 逐个产出交替地址族且去重后的端点 |
@@ -5626,7 +5626,7 @@ int main() {
 - **严禁等外部远程 I/O 或同别名重入**：持有 `db_transaction` 独占槽位期间，严禁在事务内 `co_await` 外部远程网络 I/O（HTTP、Redis、外部 RPC）或重入同一数据库别名的外层池化 `db_executor`（同 Worker 池满时重入外层 `db_executor` 将造成确定性自死锁）。
 - **事务和流水线没有结果缓存入口**：只有池化 `db_executor` 提供 `with_cache(...)`。`db_query` / `pg_query` 只描述 SQL，同一个查询可交给不同执行器。事务、事务选项视图及其 ORM 均不提供结果缓存或流式读取；`db_pipeline` 只接收未绑定执行策略的 SQL 和查询。
 - **先释放槽位再远程失效缓存**：普通池化写、含写入的 `query_stream()`（在流建连失败、读尽 EOF、`close()` 或析构时）、池化 `db_pipeline::flush()`、`tx.commit()`、MariaDB 事务内发生隐式 DDL 提交后的失败/回滚/析构，以及 `tx.commit()` 因非 `command_failed` 异常导致提交结果未知（`commit_outcome_ambiguous`）时，一律**先释放或关闭数据库池槽位**，再以独立 `5s` 超时预算（忽略调用方取消令牌）远程递增缓存表代际。
-- **停机顺序**：先停止普通缓存操作，再收回数据库池连接；已提交或可能已提交的写入仍在独立预算内完成缓存失效，包括在途操作及事务退役时移交的失效。宿主正常停机时，托管 Redis 保持可用至借用它的 SQL 能力汇合。独立 `db_client` 的外部缓存存储由调用方保活至 `shutdown()` 完成。
+- **停机顺序**：先停止普通缓存操作，再收回数据库池连接；已提交或可能已提交的写入仍在独立预算内完成缓存失效，包括在途操作及事务退役时移交的失效。宿主正常停机时，托管 Redis 保持可用至借用它的 SQL 能力汇合。失效命令排队、按主机名重连及脚本回退共用这笔预算，不重新开放普通请求准入。独立 `db_client` 的外部缓存存储由调用方保活至 `shutdown()` 完成。
 
 #### 16.4.7 集合与切片入参三分规则
 

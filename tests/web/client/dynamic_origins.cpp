@@ -14,7 +14,6 @@
 #include <system_error>
 #include <thread>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <asio/co_spawn.hpp>
@@ -1328,15 +1327,17 @@ TEST(Ruvia, retired_dialing_and_scatter_gather_client_tcp_transport) {
             std::optional<ruvia::dns_resolver> dead_res(std::in_place, w);
             auto q = dead_res->resolve("localhost", ruvia::port_number(80), {});
             dead_res.reset();
-            EXPECT_TRUE(co_await throws_on_await<std::logic_error>(std::get<ruvia::task<ruvia::dns_resolve_result>>(std::move(q))));
+            EXPECT_TRUE(co_await throws_on_await<std::logic_error>(std::move(q)));
             ruvia::stop_source stop;
             std::optional<ruvia::dns_resolver> res(std::in_place, w);
             auto pend = res->resolve("localhost", ruvia::port_number(80), {}, stop.token());
             ruvia::dns_resolver moved(std::move(*res));
             res.reset();
             stop.request_stop();
-            EXPECT_EQ((co_await std::get<ruvia::task<ruvia::dns_resolve_result>>(std::move(pend))).error_, asio::error::operation_aborted);
-            EXPECT_EQ(std::get<ruvia::dns_resolve_result>(moved.resolve("127.0.0.1", ruvia::port_number(80), ruvia::operation_deadline((std::chrono::steady_clock::time_point::min)()))).error_, asio::error::timed_out);
+            EXPECT_EQ((co_await pend).error_, asio::error::operation_aborted);
+            auto expired = moved.resolve("127.0.0.1", ruvia::port_number(80), ruvia::operation_deadline((std::chrono::steady_clock::time_point::min)()));
+            EXPECT_TRUE(expired.ready());
+            EXPECT_EQ((co_await expired).error_, asio::error::timed_out);
             asio::ip::tcp::resolver::results_type empty;
             std::optional<ruvia::happy_eyeballs_dialer> dialer(std::in_place, w, io_ref.get_executor(), empty);
             auto dial = dialer->connect();

@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include "handoff_fixture.h"
+#include "ruvia/async_event.h"
 #include "ruvia/async_semaphore.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/failure_report.h"
@@ -35,6 +36,101 @@
 namespace ruvia_core_combinators_test {
 
 using namespace std::chrono_literals;
+
+ruvia::task<ruvia::wait_status> observe_event(const ruvia::async_event& event, ruvia::worker_ref worker, ruvia::operation_options options = {}) {
+    const auto result = co_await event.wait(worker, std::move(options));
+    EXPECT_TRUE(worker.is_current());
+    co_return result;
+}
+
+TEST(RuviaCoreEventTest, BroadcastCommitsEachWorkerIndependentlyOfStopAndShutdown) {
+    using ruvia::wait_status;
+    ruvia::test::handoff_worker left;
+    ruvia::test::handoff_worker right;
+    ruvia::test::handoff_worker stopping;
+    ruvia::async_event event;
+    ruvia::stop_source before;
+    ruvia::stop_source after;
+    auto cancelled = left.loop_.submit(observe_event(event, left.worker_, {.stop_token_ = before.token()})).take_value();
+    auto first = left.loop_.submit(observe_event(event, left.worker_)).take_value();
+    auto second = right.loop_.submit(observe_event(event, right.worker_, {.stop_token_ = after.token()})).take_value();
+    auto retired = stopping.loop_.submit(observe_event(event, stopping.worker_)).take_value();
+    left.poll_as_runner();
+    right.poll_as_runner();
+    stopping.poll_as_runner();
+    stopping.stop_and_run();
+    EXPECT_EQ(std::move(retired).take_value(), wait_status::worker_stopping);
+    EXPECT_FALSE(event.is_set());
+
+    std::jthread publisher([&event, &before, &after] {
+        before.request_stop();
+        event.set();
+        after.request_stop();
+        event.set();
+    });
+    publisher.join();
+    EXPECT_TRUE(event.is_set());
+    EXPECT_FALSE(first.ready());
+    EXPECT_FALSE(second.ready());
+    left.poll_as_runner();
+    EXPECT_TRUE(first.ready());
+    EXPECT_FALSE(second.ready());
+    auto late = left.loop_.submit(observe_event(event, left.worker_)).take_value();
+    left.poll_as_runner();
+    right.poll_as_runner();
+    left.stop_and_run();
+    right.stop_and_run();
+    EXPECT_EQ(std::move(cancelled).take_value(), wait_status::cancelled);
+    EXPECT_EQ(std::move(first).take_value(), wait_status::value);
+    EXPECT_EQ(std::move(second).take_value(), wait_status::value);
+    EXPECT_EQ(std::move(late).take_value(), wait_status::value);
+}
+
+TEST(RuviaCoreEventTest, PublicationRechecksDeadlinesEvenBeforeTheWaitingWorkerRunsItsTimer) {
+    using ruvia::wait_status;
+    ruvia::test::handoff_worker paused;
+    ruvia::async_event event;
+    const ruvia::operation_timeout deadline(std::chrono::steady_clock::now() + 10ms);
+    auto expired = paused.loop_.submit(observe_event(event, paused.worker_, {.timeout_ = deadline})).take_value();
+    auto live = paused.loop_.submit(observe_event(event, paused.worker_)).take_value();
+    paused.poll_as_runner();
+    ruvia::sync_wait([&event, deadline](ruvia::event_loop_ref loop) -> ruvia::task<void> {
+        EXPECT_EQ(co_await event.wait(loop.worker(), {.timeout_ = deadline}), wait_status::timed_out);
+    });
+    event.set();
+    paused.stop_and_run();
+    EXPECT_EQ(std::move(expired).take_value(), wait_status::timed_out);
+    EXPECT_EQ(std::move(live).take_value(), wait_status::value);
+}
+
+TEST(RuviaCoreEventTest, ColdAndQueuedWaitsSurvivePublisherDestructionAndProbeRaces) {
+    using ruvia::wait_status;
+    ruvia::test::handoff_worker owner;
+    std::optional<ruvia::async_event> event(std::in_place);
+    auto waiting = owner.loop_.submit(observe_event(*event, owner.worker_)).take_value();
+    owner.poll_as_runner();
+    event.reset();
+    owner.stop_and_run();
+    EXPECT_EQ(std::move(waiting).take_value(), wait_status::closed);
+
+    ruvia::test::run_on_io_loop([](const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        std::optional<ruvia::async_event> publisher(std::in_place);
+        auto abandoned = publisher->wait(worker);
+        publisher.reset();
+        EXPECT_EQ(co_await abandoned, wait_status::closed);
+        EXPECT_THROW((void)co_await abandoned, std::logic_error);
+
+        publisher.emplace();
+        auto racing = publisher->wait(worker);
+        EXPECT_FALSE(racing.await_ready());
+        publisher->set();
+        EXPECT_FALSE(racing.await_suspend(std::noop_coroutine()));
+        EXPECT_EQ(racing.await_resume(), wait_status::value);
+        auto late = publisher->wait(worker);
+        publisher.reset();
+        EXPECT_EQ(co_await late, wait_status::value);
+    });
+}
 
 TEST(RuviaCoreSemaphoreTest, CapacityFollowsUniquePermitsAcrossMovesAndEarlyRelease) {
     using permit = ruvia::async_semaphore::permit;

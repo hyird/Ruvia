@@ -1027,13 +1027,7 @@ namespace {
             ? (pool->config().dial_port_ != 0 ? pool->config().dial_port_ : (pool->config().scheme_ == http_scheme::https ? std::uint16_t{443} : std::uint16_t{80}))
             : std::uint16_t{80};
         const port_number validator_port(raw_port);
-        auto pending = resolver.resolve(std::move(host), validator_port, timeout, stop);
-        dns_resolve_result result;
-        if (auto* immediate = std::get_if<dns_resolve_result>(&pending)) {
-            result = std::move(*immediate);
-        } else {
-            result = co_await std::move(std::get<task<dns_resolve_result>>(pending));
-        }
+        auto result = co_await resolver.resolve(std::move(host), validator_port, timeout, stop);
         if (stop.stop_requested() || result.error_ == asio::error::operation_aborted) {
             throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP DNS resolution cancelled", std::nullopt, nullptr, false);
         }

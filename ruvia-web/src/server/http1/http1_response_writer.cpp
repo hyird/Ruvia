@@ -532,11 +532,7 @@ task<bool> http1_file_response_body::start(const http1_response_head_plan& respo
     const auto reading = tracker_.file_io(has_file_);
 #if defined(__linux__)
     if (open_before_transmit_) {
-        auto first = source_.open_first();
-        if (const auto* ready = std::get_if<bool>(&first)) {
-            co_return *ready;
-        }
-        co_return co_await std::move(std::get<task<bool>>(first));
+        co_return co_await source_.open_first();
     }
 #endif
     first_ = co_await source_.next();

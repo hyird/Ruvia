@@ -24,6 +24,7 @@
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/detail/worker_io_timer.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/redis_subscription.h"
 #include "ruvia/server_observation.h"
@@ -102,12 +103,14 @@ redis_encoded_script_call make_redis_encoded_script_call(std::string_view sha1, 
     return call;
 }
 
-task<redis_value> execute_redis_script(redis_pool& pool, redis_script script, redis_encoded_script_call call, request_io_metrics* io_metrics, operation_options options) {
+namespace {
+
+task<redis_value> execute_redis_script(redis_pool& pool, redis_script script, redis_encoded_script_call call, request_io_metrics* io_metrics, operation_options options, retained_io_token retained_io) {
     scoped_request_io_timer timer(io_metrics, "redis");
     const operation_deadline deadline(options.timeout_);
     {
         redis_value reply;
-        co_await pool.execute_wire(borrowed_text(call.evalsha_wire_), reply, deadline, options.stop_token_);
+        co_await pool.execute_wire(borrowed_text(call.evalsha_wire_), reply, deadline, options.stop_token_, std::nullopt, retained_io);
         if (!reply.is_error() || (reply.error() != "NOSCRIPT" && !reply.error().starts_with("NOSCRIPT "))) {
             co_return reply;
         }
@@ -118,9 +121,11 @@ task<redis_value> execute_redis_script(redis_pool& pool, redis_script script, re
     // EVAL runs the body and caches it under the same digest for later calls.
     auto eval_wire = encode_redis_eval_fallback(std::move(call), script);
     redis_value reply;
-    co_await pool.execute_wire(std::move(eval_wire), reply, deadline, std::move(options.stop_token_));
+    co_await pool.execute_wire(std::move(eval_wire), reply, deadline, std::move(options.stop_token_), std::nullopt, retained_io);
     co_return reply;
 }
+
+}  // namespace
 
 void redis_batch_wire::append(redis_owned_command&& command) {
     if (!heap_tail_ && command.inline_size_ != 0) {
@@ -603,18 +608,22 @@ task<redis_value> redis_executor::command_owned(detail::redis_owned_command&& co
     return execute(pool(), std::move(command));
 }
 
-task<redis_value> redis_executor::execute_script(redis_script script, detail::redis_encoded_script_call&& call) const {
-    return start_linked_operation(operation_options_, request_stop_, [pool = &pool(), script = std::move(script), call = std::move(call), io_metrics = io_metrics_](const operation_options& options) mutable {
-        return detail::execute_redis_script(*pool, std::move(script), std::move(call), io_metrics, options);
+task<redis_value> redis_executor::execute_script(redis_script script, detail::redis_encoded_script_call&& call, detail::retained_io_token retained_io) const {
+    return start_linked_operation(operation_options_, request_stop_, [pool = &pool(), script = std::move(script), call = std::move(call), io_metrics = io_metrics_, retained_io](const operation_options& options) mutable {
+        return detail::execute_redis_script(*pool, std::move(script), std::move(call), io_metrics, options, retained_io);
     });
 }
 
-task<redis_value> redis_executor::eval_script(const redis_script& script, std::span<const std::string_view> keys, std::span<const std::string_view> args) const {
-    registration_.require_active();
+task<redis_value> detail::redis_executor_access::eval_script(const redis_executor& executor, const redis_script& script, std::span<const std::string_view> keys, std::span<const std::string_view> args, retained_io_token retained_io) {
+    executor.registration_.require_active();
     if (script.empty()) {
         throw std::logic_error("redis script has been moved from");
     }
-    return registration_.attach(execute_script(script, detail::make_redis_encoded_script_call(script.sha1(), keys, args)));
+    return executor.registration_.attach(executor.execute_script(script, make_redis_encoded_script_call(script.sha1(), keys, args), retained_io));
+}
+
+task<redis_value> redis_executor::eval_script(const redis_script& script, std::span<const std::string_view> keys, std::span<const std::string_view> args) const {
+    return detail::redis_executor_access::eval_script(*this, script, keys, args, {});
 }
 
 task<std::int64_t> redis_executor::incr_with_expire(std::string_view key, timeout_duration ttl, std::int64_t delta) const {

@@ -720,7 +720,10 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_implicit_commit_and_shutdown_drai
 TEST(Ruvia, db_query_result_cache_mariadb_live_host_shutdown_reconnects_redis_by_hostname) {
     using namespace ruvia;
     using namespace std::chrono_literals;
-    auto sql_cfg = test::live_db_config("RUVIA_MARIA_PREPARED_PORT", db_driver::mariadb);
+    // Both rollbacks release their SQL slots at shutdown. Their invalidations
+    // must share a single Redis slot, even while it is reconnecting.
+    const std::array tables{test::isolated_name("ruvia_hosted_cache_a"), test::isolated_name("ruvia_hosted_cache_b")};
+    auto sql_cfg = test::live_db_config("RUVIA_MARIA_PREPARED_PORT", db_driver::mariadb, tables.size());
     const auto redis_port = test::backend_port("RUVIA_REDIS_COMMANDS_PORT");
     if (!sql_cfg || !redis_port) {
         GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT and RUVIA_REDIS_COMMANDS_PORT to isolated instances";
@@ -736,10 +739,11 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_host_shutdown_reconnects_redis_by
         });
         relay_io.run();
     });
-    const auto table = test::isolated_name("ruvia_hosted_cache"), boundary = table + "_ddl";
     constexpr std::string_view alias = "hosted-cache";
-    db_query cached;
-    cached.select(db_selection::star()).from(table);
+    std::array<db_query, tables.size()> cached;
+    for (std::size_t i = 0; i < tables.size(); ++i) {
+        cached[i].select(db_selection::star()).from(tables[i]);
+    }
     struct sink_guard final {
         unhandled_failure_sink prev_;
         ~sink_guard() {
@@ -757,7 +761,7 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_host_shutdown_reconnects_redis_by
     auto& host = app();
     host.set_workers({.worker_count_ = 1})
         .set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = ep.port()}}})
-        .install(use_db(db_registration_config{.config_ = *sql_cfg, .query_cache_ = db_query_cache_registration{.backend_ = std::string(alias), .policy_ = {.duration_ = 10min, .key_prefix_ = table}}}))
+        .install(use_db(db_registration_config{.config_ = *sql_cfg, .query_cache_ = db_query_cache_registration{.backend_ = std::string(alias), .policy_ = {.duration_ = 10min, .key_prefix_ = tables.front()}}}))
         .install(use_redis(redis_registration_config{.alias_ = alias, .config_ = {.host_ = "localhost", .port_ = rport, .tls_ = {.mode_ = client_tls_mode::disabled}, .pool_size_per_worker_ = 1}}));
 
     auto run_job = [&](auto job, bool retiring) {
@@ -782,15 +786,19 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_host_shutdown_reconnects_redis_by
                 throw std::runtime_error("host did not admit connection");
             }
         }
-        auto sub = host.worker_for(std::uint64_t{0}).submit(std::move(job));
-        if (!sub.accepted() || !sub.value().wait_for(10s)) {
-            throw std::runtime_error("job timed out");
-        }
-        std::move(sub).take_value().take_value();
-        if (retiring) {
-            if (!relay.wait_for_held_reply(5s)) {
+        for (std::size_t i = 0; i < tables.size(); ++i) {
+            auto sub = host.worker_for(std::uint64_t{0}).submit([&job, i](web_worker_context& w) {
+                return job(w, i);
+            });
+            if (!sub.accepted() || !sub.value().wait_for(10s)) {
+                throw std::runtime_error("job timed out");
+            }
+            std::move(sub).take_value().take_value();
+            if (retiring && !relay.wait_for_held_reply(5s)) {
                 throw std::runtime_error("MariaDB did not answer background rollback");
             }
+        }
+        if (retiring) {
             std::binary_semaphore sleeping(0);
             stop_source cs;
             auto sl = host.worker_for(std::uint64_t{0}).submit([&](web_worker_context& w) -> task<void> {
@@ -819,15 +827,19 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_host_shutdown_reconnects_redis_by
 
     std::exception_ptr wf, rf;
     try {
-        run_job([&](web_worker_context& w) -> task<void> {
+        run_job([&](web_worker_context& w, std::size_t i) -> task<void> {
+            const auto& table = tables[i];
+            const auto boundary = table + "_ddl";
             const auto sql = db(w).with_options({.timeout_ = 5s});
             (void)co_await sql.execute("CREATE TABLE " + table + " (v VARCHAR(32)) ENGINE=InnoDB");
             (void)co_await sql.execute("INSERT INTO " + table + " VALUES ('old')");
-            expect_single_v(co_await sql.with_cache({.id_ = table}).query(cached), "old");
-            const auto sr = std::make_shared<stop_source>();
-            redis_relay.hold_next_reply(sr);
-            EXPECT_THROW(co_await redis(w, alias).with_options({.timeout_ = 5s, .stop_token_ = sr->token()}).ping(), redis_error);
-            dns_resolver(w.worker()).invalidate_cache("localhost", rport);
+            expect_single_v(co_await sql.with_cache({.id_ = table}).query(cached[i]), "old");
+            if (i + 1 == tables.size()) {
+                const auto sr = std::make_shared<stop_source>();
+                redis_relay.hold_next_reply(sr);
+                EXPECT_THROW(co_await redis(w, alias).with_options({.timeout_ = 5s, .stop_token_ = sr->token()}).ping(), redis_error);
+                dns_resolver(w.worker()).invalidate_cache("localhost", rport);
+            }
             struct abandon_tx {};
             stop_source stop;
             EXPECT_THROW(
@@ -845,13 +857,15 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_host_shutdown_reconnects_redis_by
     relay.clear_reply_hold();
     redis_relay.clear_reply_hold();
     try {
-        run_job([&](web_worker_context& w) -> task<void> {
+        run_job([&](web_worker_context& w, std::size_t i) -> task<void> {
+            const auto& table = tables[i];
+            const auto boundary = table + "_ddl";
             const auto sql = db(w).with_options({.timeout_ = 5s});
             std::exception_ptr check_err;
             if (!wf) {
                 try {
                     expect_single_v(co_await sql.query("SELECT v FROM " + table), "committed");
-                    expect_single_v(co_await sql.with_cache({.id_ = table}).query(cached), "committed");
+                    expect_single_v(co_await sql.with_cache({.id_ = table}).query(cached[i]), "committed");
                 } catch (...) {
                     check_err = std::current_exception();
                 }

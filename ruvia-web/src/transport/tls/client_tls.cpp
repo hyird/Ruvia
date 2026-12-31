@@ -4,7 +4,6 @@
 #include <array>
 #include <atomic>
 #include <bit>
-#include <chrono>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -20,13 +19,14 @@
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 
+#include "ruvia/async_event.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/detail/fnv1a.h"
 #include "ruvia/dns_resolver.h"
-#include "ruvia/stop_token.h"
+#include "ruvia/operation_options.h"
 #include "ruvia/task.h"
+#include "ruvia/wait_result.h"
 #include "ruvia/worker_ref.h"
-#include "ruvia/worker_timer.h"
 #include "transport/tls/tls.h"
 
 namespace ruvia::detail {
@@ -50,15 +50,14 @@ struct client_tls_material final {
         return settled_.load(std::memory_order_acquire);
     }
 
-    // Requested once the parse in flight ends; empty while idle or settled.
-    [[nodiscard]] stop_token running_flight() {
+    [[nodiscard]] std::shared_ptr<const async_event> running_flight() {
         std::lock_guard lock(mutex_);
-        return flight_ != nullptr ? flight_->token() : stop_token{};
+        return flight_;
     }
 
     // Makes `flight` the parse in flight of an idle material. Returns false,
     // keeping `flight`, once another caller started one or the material settled.
-    [[nodiscard]] bool start_flight(std::unique_ptr<stop_source>& flight) {
+    [[nodiscard]] bool start_flight(std::shared_ptr<async_event>& flight) {
         std::lock_guard lock(mutex_);
         if (flight_ != nullptr || settled_.load(std::memory_order_relaxed)) {
             return false;
@@ -95,7 +94,7 @@ struct client_tls_material final {
     // Ends the flight, settling the material when it parsed, and wakes every
     // follower outside the lock.
     void end_flight(bool parsed) noexcept {
-        std::unique_ptr<stop_source> ended;
+        std::shared_ptr<async_event> ended;
         {
             std::lock_guard lock(mutex_);
             ended = std::move(flight_);
@@ -103,12 +102,12 @@ struct client_tls_material final {
                 settled_.store(true, std::memory_order_release);
             }
         }
-        ended->request_stop();
+        ended->set();
     }
 
     std::mutex mutex_;
     // Guarded by mutex_.
-    std::unique_ptr<stop_source> flight_;
+    std::shared_ptr<async_event> flight_;
     std::atomic<bool> settled_{false};
     bool has_ca_pem_{false};
     std::string ca_pem_;
@@ -394,27 +393,22 @@ task<client_tls_config_storage> prepare_client_tls_config(worker_ref worker, cli
         co_return std::move(config);
     }
     const auto material = config.material_;
-    std::unique_ptr<stop_source> flight;
+    std::shared_ptr<async_event> flight;
     bool leading = false;
     while (!leading && !material->settled()) {
-        if (const auto running = material->running_flight(); running.has_state()) {
+        if (const auto running = material->running_flight()) {
             // A follower holds no blocking-pool admission and owns no read, so
             // its own stop token and deadline end its wait.
-            sleep_status woken{};
-            {
-                stop_group wake{options.stop_token_, running};
-                woken = co_await sleep_until(worker, deadline.deadline().value_or((std::chrono::steady_clock::time_point::max)()), wake.token());
-            }
+            const auto woken = co_await running->wait(worker, {.timeout_ = deadline.timeout(), .stop_token_ = options.stop_token_});
             check();
-            if (woken == sleep_status::worker_stopping && !running.stop_requested()) {
-                // The worker's timers stopped with the read still in flight:
-                // the status the leader's own offload reports for that.
+            if (woken == wait_status::worker_stopping && !running->is_set()) {
+                // Report the same shutdown status as the leader's offload.
                 blocking_result<void>::from_status(blocking_status::worker_stopping).take_value();
             }
             continue;
         }
         if (flight == nullptr) {
-            flight = std::make_unique<stop_source>();
+            flight = std::make_shared<async_event>();
         }
         leading = material->start_flight(flight);
     }

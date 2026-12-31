@@ -14,6 +14,7 @@
 
 #include "data/connection_startup.h"
 #include "data/slot_pool.h"
+#include "ruvia/detail/worker_io_timer.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/pool_lease.h"
@@ -179,8 +180,8 @@ public:
         using pool_lease_waiter::stopped;
         using pool_lease_waiter::timer_;
 
-        void admit(const operation_deadline& deadline) {
-            if (!prepare(deadline)) {
+        void admit(const operation_deadline& deadline, retained_io_token retained_io = {}) {
+            if (!prepare(deadline, retained_io)) {
                 enqueue();
             }
         }

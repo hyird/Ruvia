@@ -12,10 +12,13 @@
 #include <utility>
 #include <vector>
 
+#include "capability/worker_capabilities.h"
 #include "redis/command/redis_codec.h"
 #include "redis/connection/redis_registry.h"
+#include "ruvia/asio_bridge.h"
 #include "ruvia/db_query_cache_store.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/detail/worker_io_timer.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/redis_executor.h"
 #include "ruvia/task.h"
@@ -200,6 +203,17 @@ public:
     }
 
     task<void> advance_generations(std::vector<std::string> generation_keys, operation_options options) override {
+        return advance(generation_keys, std::move(options), {});
+    }
+
+    static task<void> advance_committed(db_query_cache_store& store, std::vector<std::string> generation_keys, operation_options options) {
+        auto& self = static_cast<redis_query_cache_store&>(store);
+        const auto& worker = self.redis_.worker();
+        return self.advance(generation_keys, std::move(options), active_retained_io_token(asio_executor(worker).context(), worker));
+    }
+
+private:
+    task<void> advance(std::span<const std::string> generation_keys, operation_options options, retained_io_token retained_io) {
         if (generation_keys.empty()) {
             return completed_void_task();
         }
@@ -209,11 +223,10 @@ public:
             key_views.emplace_back(key);
         }
         const std::array<std::string_view, 1> args{generation_ttl_ms_};
-        auto op = redis_.with_options(std::move(options)).eval_script(advance_script_, key_views, std::span<const std::string_view>(args));
+        auto op = redis_executor_access::eval_script(redis_.with_options(std::move(options)), advance_script_, key_views, args, retained_io);
         return finish_advance(std::move(op), generation_keys.size());
     }
 
-private:
     static std::chrono::milliseconds validate_generation_ttl(std::chrono::milliseconds ttl) {
         if (ttl <= std::chrono::milliseconds::zero()) {
             throw std::invalid_argument("Redis query cache generation TTL must be positive");
@@ -300,18 +313,20 @@ std::unique_ptr<db_query_cache_state> make_redis_query_cache_state(
     const worker_ref& worker_value,
     const redis_executor& redis,
     const db_cache_config_storage& config,
-    std::string prefix) {
+    std::string prefix,
+    redis_cache_binding binding) {
     if (!redis.worker().is_current()) {
         throw std::logic_error("Redis query cache store must be created on its bound worker");
     }
+    static constexpr db_query_cache_state::redis_operations borrowed{&redis_query_cache_remove_batch, nullptr};
+    static constexpr db_query_cache_state::redis_operations hosted{&redis_query_cache_remove_batch, &redis_query_cache_store::advance_committed};
     auto store = std::make_shared<redis_query_cache_store>(redis, default_redis_generation_ttl(config.duration_));
     return std::make_unique<db_query_cache_state>(
         worker_value,
         std::move(store),
         config,
         std::move(prefix),
-        true,
-        &redis_query_cache_remove_batch);
+        binding == redis_cache_binding::hosted ? &hosted : &borrowed);
 }
 
 }  // namespace ruvia::detail

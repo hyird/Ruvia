@@ -26,6 +26,7 @@
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
+#include "ruvia/value_or_task.h"
 #include "ruvia/worker_ref.h"
 
 namespace ruvia {
@@ -45,7 +46,6 @@ class route_table;
 // carry revocable handles; the sink owns the authoritative protocol state.
 class response_stream_channel final {
 public:
-    using send_source = std::variant<http_response, task<http_response>>;
     using send_type = task<void> (*)(void*, http_response&, http_buffered_response_write_plan);
     using commit_type = task<void> (*)(void*);
     using write_type = task<void> (*)(void*, std::string_view, const shared_bytes*);
@@ -83,7 +83,7 @@ public:
     [[nodiscard]] bool aborted() const noexcept {
         return aborted_(target_);
     }
-    [[nodiscard]] task<response_send_result> send(send_source source, operation_options operation);
+    [[nodiscard]] task<response_send_result> send(value_or_task<http_response> source, operation_options operation);
     template <typename writer_type>
     [[nodiscard]] task<std::optional<writer_type>> commit(operation_options operation, function_ref<void()> prepare = {});
     [[nodiscard]] task<void> write(outbound_bytes&& chunk, operation_options operation);

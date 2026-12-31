@@ -183,9 +183,7 @@ task<void> db_transaction::execute_in_savepoint(
             // Preserve the callback or RELEASE failure, not the recovery error.
         }
         if (!recovered && state.operation_.active()) {
-            if (auto cleanup = state.retire_after_savepoint_failure(borrow, failure)) {
-                co_await std::move(*cleanup);
-            }
+            co_await state.retire_after_savepoint_failure(borrow, failure);
         }
     }
     std::rethrow_exception(failure);

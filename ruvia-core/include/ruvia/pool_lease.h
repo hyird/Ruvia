@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "ruvia/detail/cold_wait.h"
+#include "ruvia/detail/worker_io_timer.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
@@ -78,7 +79,7 @@ protected:
         stop_(std::move(stop)) {}
     ~pool_lease_waiter() = default;
 
-    [[nodiscard]] bool prepare(const operation_deadline& deadline);
+    [[nodiscard]] bool prepare(const operation_deadline& deadline, retained_io_token retained_io = {});
     void enqueue();
     void retire() noexcept;
     [[nodiscard]] bool stopped() const noexcept {
@@ -138,6 +139,7 @@ private:
     pool_lease_waiter* next_{nullptr};
     bool queued_{false};
     bool active_{false};
+    retained_io_token retained_io_;
     stop_token stop_;
     worker_cancellation_registration cancellation_;
 };

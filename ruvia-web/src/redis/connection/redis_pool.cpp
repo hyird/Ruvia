@@ -611,9 +611,9 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
     http_clear_string_retaining_small(group.staging_buffer_, redis_retained_write_buffer_bytes);
 }
 
-task<void> redis_pool::execute_shared_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, stop_token stop_token_value) {
+task<void> redis_pool::execute_shared_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, stop_token stop_token_value, retained_io_token retained_io) {
     shared_member member(*this, std::move(wire), target, operation_timeout_value, std::move(stop_token_value));
-    member.admit(operation_timeout_value.constrained_by(config_.acquire_timeout_));
+    member.admit(operation_timeout_value.constrained_by(config_.acquire_timeout_), retained_io);
     auto outcome = co_await shared_member::wait{member};
     if (outcome == shared_event::leased) {
         // A lease is committed before resumption. A stop in that gap must
@@ -658,12 +658,12 @@ task<redis_value> redis_pool::execute(std::vector<std::string> args, operation_o
     return execute_decoded<redis_value>(std::move(args), std::identity{}, std::move(options), reply_timeout, io_metrics);
 }
 
-task<void> redis_pool::execute_wire(redis_request_wire wire, redis_reply_target target, const operation_deadline& deadline, stop_token stop, std::optional<timeout_duration> reply_timeout) {
+task<void> redis_pool::execute_wire(redis_request_wire wire, redis_reply_target target, const operation_deadline& deadline, stop_token stop, std::optional<timeout_duration> reply_timeout, retained_io_token retained_io) {
     if (command_wire_view(wire).empty()) {
         throw std::invalid_argument("redis command must not be empty");
     }
     if (allow_sharing_ && !reply_timeout.has_value()) {
-        return execute_shared_wire(std::move(wire), target, deadline, std::move(stop));
+        return execute_shared_wire(std::move(wire), target, deadline, std::move(stop), retained_io);
     }
     return execute_exclusive_wire(std::move(wire), target, deadline, reply_timeout, std::move(stop));
 }

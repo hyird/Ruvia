@@ -1,7 +1,6 @@
 #include "file/static_root_publisher.h"
 
 #include <atomic>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -13,11 +12,13 @@
 
 #include "file/static_root_index.h"
 #include "host/config_validation.h"
+#include "ruvia/async_event.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/static_root.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
+#include "ruvia/wait_result.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
 
@@ -85,7 +86,6 @@ static_root_publisher_state::static_root_publisher_state(document_root_config_st
     current_(build_initial_snapshot(root_, std::move(config.static_options_), precompression_, resident_)) {}
 
 enum class refresh_flight_outcome : std::uint8_t {
-    pending,
     unchanged,
     changed,
     failed,
@@ -93,22 +93,9 @@ enum class refresh_flight_outcome : std::uint8_t {
 };
 
 struct static_root_publisher_state::refresh_flight final {
-    std::mutex mutex_;
-    stop_source done_;
-    refresh_flight_outcome outcome_{refresh_flight_outcome::pending};
-
-    void finish(refresh_flight_outcome result) noexcept {
-        {
-            const std::lock_guard lock(mutex_);
-            outcome_ = result;
-        }
-        done_.request_stop();
-    }
-
-    [[nodiscard]] refresh_flight_outcome outcome() noexcept {
-        const std::lock_guard lock(mutex_);
-        return outcome_;
-    }
+    async_event done_;
+    // Written once by the leader, read only after observing publication.
+    refresh_flight_outcome outcome_{};
 };
 
 class static_root_publisher_state::flight_lead final {
@@ -132,7 +119,8 @@ public:
                     owner_.active_async_flight_.reset();
                 }
             }
-            finished->finish(outcome);
+            finished->outcome_ = outcome;
+            finished->done_.set();
         }
     }
 
@@ -203,15 +191,10 @@ task<bool> static_root_publisher_state::refresh_async(std::shared_ptr<static_roo
         while (is_running()) {
             auto [flight, leading] = self->claim_or_join_async_flight();
             if (!leading) {
-                const auto done_token = flight->done_.token();
-                if (!done_token.stop_requested()) {
-                    stop_group wake{stop, done_token};
-                    (void)co_await sleep_until(worker, (std::chrono::steady_clock::time_point::max)(), wake.token());
-                }
-                if (!done_token.stop_requested()) {
+                if (co_await flight->done_.wait(worker, {.stop_token_ = stop}) != wait_status::value) {
                     co_return false;
                 }
-                const auto outcome = flight->outcome();
+                const auto outcome = flight->outcome_;
                 if (outcome == refresh_flight_outcome::cancelled) {
                     continue;
                 }

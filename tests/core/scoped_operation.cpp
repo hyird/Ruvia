@@ -28,6 +28,7 @@
 #include "ruvia/capability_scope.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task_group.h"
+#include "ruvia/value_or_task.h"
 #include "ruvia/worker_pool.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
@@ -283,6 +284,78 @@ struct suspended_runner final {
 };
 
 }  // namespace ruvia::test::scoped_operation_tests
+
+TEST(Ruvia, value_or_task_transfers_cold_ownership_and_retires_on_extraction_failure) {
+    using namespace ruvia::test::scoped_operation_tests;
+    ruvia::test::run_on_io_loop([](const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        ruvia::value_or_task<std::unique_ptr<int>> source = std::make_unique<int>(42);
+        auto moved = std::move(source);
+        EXPECT_FALSE(source.ready());
+        EXPECT_THROW((void)co_await source, std::logic_error);
+        EXPECT_TRUE(moved.ready());
+        const auto value = co_await moved;
+        EXPECT_EQ(*value, 42);
+        EXPECT_FALSE(moved.ready());
+        EXPECT_THROW((void)co_await moved, std::logic_error);
+
+        payload_counter payload;
+        int moves = 0;
+        ruvia::value_or_task<throw_on_second_move> immediate = throw_on_second_move(payload, moves);
+        EXPECT_THROW((void)co_await immediate, std::runtime_error);
+        EXPECT_EQ(payload.allocs_, 0U);
+        EXPECT_THROW((void)co_await immediate, std::logic_error);
+
+        ruvia::capability_scope scope(worker);
+        moves = 0;
+        ruvia::value_or_task<throw_on_second_move> pending = scope.attach([](ruvia::worker_ref owner, tracked_payload frame, payload_counter& result, int& count) -> ruvia::task<throw_on_second_move> {
+            co_await ruvia::yield(owner);
+            EXPECT_EQ(frame.bytes_.front(), 'f');
+            co_return throw_on_second_move(result, count);
+        }(worker, tracked_payload(64, 'f', &payload), payload, moves));
+        EXPECT_FALSE(pending.ready());
+        EXPECT_EQ(moves, 0);
+        EXPECT_THROW((void)co_await pending, std::runtime_error);
+        EXPECT_EQ(payload.allocs_, 0U);
+        EXPECT_THROW((void)co_await pending, std::logic_error);
+
+        ruvia::value_or_task<void> failed = cold_with_payload(tracked_payload(0, 'e', &payload));
+        EXPECT_THROW(co_await failed, std::runtime_error);
+        EXPECT_EQ(payload.allocs_, 0U);
+
+        ruvia::value_or_task<void> cold = scope.attach(expired_task());
+        auto transferred = std::move(cold);
+        scope.close();
+        EXPECT_THROW(co_await transferred, std::logic_error);
+        EXPECT_THROW(co_await transferred, std::logic_error);
+        ruvia::value_or_task<void> completed;
+        EXPECT_TRUE(completed.ready());
+        co_await completed;
+        EXPECT_THROW(co_await completed, std::logic_error);
+    });
+}
+
+TEST(Ruvia, value_or_task_failed_foreign_start_keeps_scoped_frame_on_owner) {
+    using namespace ruvia::test::scoped_operation_tests;
+    ruvia::test::handoff_worker owner;
+    ruvia::capability_scope scope(owner.worker_);
+    payload_counter payload;
+    std::optional<ruvia::value_or_task<void>> operation;
+    {
+        const ruvia::event_loop_runner_guard runner(owner.attachment_);
+        operation.emplace(scope.attach(cold_with_payload(tracked_payload(64, 'c', &payload))));
+    }
+    ruvia::test::run_on_io_loop([&operation](const ruvia::worker_ref&) -> ruvia::task<void> {
+        EXPECT_THROW(co_await *operation, std::logic_error);
+    });
+    EXPECT_EQ(payload.bytes_, 64U);
+    {
+        const ruvia::event_loop_runner_guard runner(owner.attachment_);
+        EXPECT_THROW((void)operation->await_ready(), std::logic_error);
+        scope.close();
+        EXPECT_EQ(payload.allocs_, 0U);
+    }
+    owner.stop_and_run();
+}
 
 TEST(Ruvia, scoped_operation_direct_spawn_and_suspended_retirement_contracts) {
     using namespace ruvia::test::scoped_operation_tests;

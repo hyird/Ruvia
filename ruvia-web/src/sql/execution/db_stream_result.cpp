@@ -161,9 +161,7 @@ task<std::conditional_t<reading, std::optional<db_row>, void>> db_stream_result:
     } else {
         operation.finish_closed();
     }
-    if (auto cleanup = detail::settle_db_writes(cache, writes, io_metrics, std::move(failure), "invalidating cache after streaming database query")) {
-        co_await std::move(*cleanup);
-    }
+    co_await detail::settle_db_writes(cache, writes, io_metrics, std::move(failure), "invalidating cache after streaming database query");
     if constexpr (reading) {
         co_return std::nullopt;
     }

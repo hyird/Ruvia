@@ -13,9 +13,9 @@
 #include <string_view>
 #include <unordered_map>
 #include <utility>
-#include <variant>
 #include <vector>
 
+#include "ruvia/async_event.h"
 #include "ruvia/db_query.h"
 #include "ruvia/db_query_cache_store.h"
 #include "ruvia/db_query_result_cache.h"
@@ -24,8 +24,9 @@
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
+#include "ruvia/value_or_task.h"
+#include "ruvia/wait_result.h"
 #include "ruvia/worker_ref.h"
-#include "ruvia/worker_timer.h"
 #include "sql/execution/db_config_storage.h"
 #include "sql/query/db_query_plan.h"
 
@@ -98,25 +99,25 @@ private:
 
 // Called only once the database lease has been returned. Failure retains
 // precedence even if starting or awaiting the invalidation itself fails.
-[[nodiscard]] std::optional<task<void>> settle_db_writes(db_query_cache_state* cache, const db_write_set& writes, request_io_metrics* io_metrics, std::exception_ptr failure, const char* context);
+[[nodiscard]] value_or_task<void> settle_db_writes(db_query_cache_state* cache, const db_write_set& writes, request_io_metrics* io_metrics, std::exception_ptr failure, const char* context);
 
 // One database alias's query-result cache backed by a db_query_cache_store.
 // Worker-local single-flight read-through with table/tag generation checks and CAS write-back.
 class db_query_cache_state final {
 public:
-    using remove_batch_fn_type = task<void> (*)(
-        db_query_cache_store&,
-        std::span<const std::string>,
-        const operation_options&,
-        const operation_deadline&);
+    // Only the built-in Redis store can batch removals. Only a provider
+    // retained by the host can admit committed writes during shutdown.
+    struct redis_operations final {
+        task<void> (*remove_batch_)(db_query_cache_store&, std::span<const std::string>, const operation_options&, const operation_deadline&);
+        task<void> (*advance_committed_)(db_query_cache_store&, std::vector<std::string>, operation_options);
+    };
 
     db_query_cache_state(
         const worker_ref& worker_value,
         std::shared_ptr<db_query_cache_store> store,
         const db_cache_config_storage& config,
         std::string prefix,
-        bool tracks_redis_io_metrics = false,
-        remove_batch_fn_type remove_batch = nullptr);
+        const redis_operations* redis = nullptr);
     ~db_query_cache_state();
     void close_now() noexcept;
     [[nodiscard]] task<void> join();
@@ -127,7 +128,7 @@ public:
     [[nodiscard]] std::string key(std::string_view id, db_cache_shape shape, const db_statement& statement, db_driver driver) const;
     [[nodiscard]] std::optional<db_table_generation> table_generation(std::string_view table) const;
     // Called only by a running plan. A shared hit doesn't start a cache task.
-    [[nodiscard]] std::variant<db_rows, task<db_rows>> wrap(std::optional<std::chrono::milliseconds> duration, std::string key, std::vector<std::string> tags, db_cache_query database, operation_options options, operation_deadline deadline, std::optional<std::vector<std::string>> precomputed_read_tags);
+    [[nodiscard]] value_or_task<db_rows> wrap(std::optional<std::chrono::milliseconds> duration, std::string key, std::vector<std::string> tags, db_cache_query database, operation_options options, operation_deadline deadline, std::optional<std::vector<std::string>> precomputed_read_tags);
     [[nodiscard]] task<void> remove(std::span<const std::string_view> ids, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
     [[nodiscard]] task<void> invalidate_tags(std::span<const std::string_view> tags, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
     [[nodiscard]] task<void> clear(request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
@@ -152,7 +153,7 @@ private:
 
         const std::string key_;
         const std::vector<std::string> gen_keys_;
-        stop_source done_;
+        async_event done_;
         std::optional<db_rows> shared_rows_{};
         phase phase_{phase::reading};
         bool awaited_{false};
@@ -163,7 +164,7 @@ private:
 
     void require_open() const;
     void require_running(const stop_token& stop) const;
-    void check_wait(sleep_status status, const stop_source& signal, const stop_token& stop, const operation_deadline& deadline) const;
+    void check_wait(wait_status status, const async_event& done, const stop_token& stop, const operation_deadline& deadline) const;
     struct lookup final {
         std::chrono::steady_clock::time_point started_{std::chrono::steady_clock::now()};
         std::vector<std::string> gen_keys_;
@@ -189,21 +190,24 @@ private:
     const worker_ref& worker_;
     std::chrono::milliseconds duration_;
     bool ignore_errors_;
-    bool tracks_redis_io_metrics_;
     std::string prefix_;
     std::shared_ptr<db_query_cache_store> store_;
-    remove_batch_fn_type remove_batch_{nullptr};
+    const redis_operations* redis_;
     std::unordered_map<std::string_view, fill_pointer> fills_;
     std::unordered_map<std::string, std::vector<fill*>, transparent_string_hash, std::equal_to<>> fills_by_tag_;
     task_group maintenance_scope_;
 };
 
 #ifdef RUVIA_ENABLE_REDIS
+enum class redis_cache_binding : std::uint8_t { borrowed,
+    hosted };
+
 [[nodiscard]] std::unique_ptr<db_query_cache_state> make_redis_query_cache_state(
     const worker_ref& worker_value,
     const redis_executor& redis,
     const db_cache_config_storage& config,
-    std::string prefix);
+    std::string prefix,
+    redis_cache_binding binding);
 #endif
 
 }  // namespace ruvia::detail

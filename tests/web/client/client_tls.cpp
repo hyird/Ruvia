@@ -18,7 +18,6 @@
 #include <system_error>
 #include <thread>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <asio/ip/tcp.hpp>
@@ -83,7 +82,8 @@ ruvia::task<void> run_dns_query(ruvia::dns_resolver& r, std::string_view host, r
     ++count;
     sig.notify();
     auto op = r.resolve(host, 80, {}, {.mode_ = mode});
-    const auto result = co_await std::get<ruvia::task<ruvia::dns_resolve_result>>(std::move(op));
+    EXPECT_FALSE(op.ready());
+    const auto result = co_await op;
     if (error_out != nullptr) {
         *error_out = result.error_;
     } else {
@@ -282,10 +282,7 @@ TEST(Ruvia, dns_lookup_classifies_only_complete_literals_or_valid_hostnames) {
     const std::string overlong_host(1100, 'a');
     run_dns_loop([&](const ruvia::worker_ref& worker, ruvia::blocking_pool&) -> ruvia::task<void> {
         ruvia::dns_resolver resolver(worker);
-        auto op = resolver.resolve(overlong_host, 443, {});
-        const auto resolved = std::holds_alternative<ruvia::dns_resolve_result>(op)
-            ? std::move(std::get<ruvia::dns_resolve_result>(op))
-            : co_await std::move(std::get<ruvia::task<ruvia::dns_resolve_result>>(op));
+        const auto resolved = co_await resolver.resolve(overlong_host, 443, {});
         EXPECT_TRUE(static_cast<bool>(resolved.error_) && resolved.addresses_.empty());
     });
 }
@@ -296,36 +293,40 @@ TEST(Ruvia, dns_cache_lru_search_names_and_negative_keys) {
         ruvia::dns_resolver lru(worker, {.cache_ = {.max_entries_ = 2}});
         for (const auto port : {80, 81, 82}) {
             auto pending = lru.resolve("localhost", port, {});
-            EXPECT_FALSE((co_await std::get<ruvia::task<ruvia::dns_resolve_result>>(std::move(pending))).error_);
+            EXPECT_FALSE(pending.ready());
+            EXPECT_FALSE((co_await pending).error_);
             if (port == 81) {
-                EXPECT_TRUE(std::holds_alternative<ruvia::dns_resolve_result>(lru.resolve("LOCALHOST", 80, {})));
+                EXPECT_TRUE(lru.resolve("LOCALHOST", 80, {}).ready());
             }
         }
-        EXPECT_TRUE(std::holds_alternative<ruvia::dns_resolve_result>(lru.resolve("localhost", 80, {})));
-        EXPECT_TRUE(std::holds_alternative<ruvia::task<ruvia::dns_resolve_result>>(lru.resolve("localhost", 81, {})));
-        EXPECT_TRUE(std::holds_alternative<ruvia::dns_resolve_result>(lru.resolve("localhost", 82, {})));
+        EXPECT_TRUE(lru.resolve("localhost", 80, {}).ready());
+        EXPECT_FALSE(lru.resolve("localhost", 81, {}).ready());
+        EXPECT_TRUE(lru.resolve("localhost", 82, {}).ready());
 
         // Search names vs absolute names & invalidation.
         ruvia::dns_resolver resolver(worker);
-        EXPECT_TRUE(std::holds_alternative<ruvia::task<ruvia::dns_resolve_result>>(resolver.resolve("localhost.", 80, {})));
+        EXPECT_FALSE(resolver.resolve("localhost.", 80, {}).ready());
         resolver.invalidate_cache("LOCALHOST.");
-        EXPECT_TRUE(std::holds_alternative<ruvia::dns_resolve_result>(resolver.resolve("LOCALHOST", 80, {})));
+        EXPECT_TRUE(resolver.resolve("LOCALHOST", 80, {}).ready());
         resolver.invalidate_cache("LOCALHOST");
-        EXPECT_TRUE(std::holds_alternative<ruvia::task<ruvia::dns_resolve_result>>(resolver.resolve("localhost", 80, {})));
+        EXPECT_FALSE(resolver.resolve("localhost", 80, {}).ready());
 
         // Negative cache preserves complete host + lookup options.
         std::string host(300, 'a');
         host.append("\0x", 2);
         const ruvia::dns_resolve_options ipv4{.family_ = ruvia::dns_address_family::ipv4};
         auto neg = resolver.resolve(host, 443, {}, ipv4);
-        const auto res = co_await std::get<ruvia::task<ruvia::dns_resolve_result>>(std::move(neg));
+        EXPECT_FALSE(neg.ready());
+        const auto res = co_await neg;
         EXPECT_EQ(res.error_, asio::error::invalid_argument);
         host.front() = 'A';
-        EXPECT_EQ(std::get<ruvia::dns_resolve_result>(resolver.resolve(host, 443, {}, ipv4)).error_, res.error_);
-        EXPECT_TRUE(std::holds_alternative<ruvia::task<ruvia::dns_resolve_result>>(resolver.resolve(host, 443, {})));
-        EXPECT_TRUE(std::holds_alternative<ruvia::task<ruvia::dns_resolve_result>>(resolver.resolve(host, 443, {}, {.family_ = ipv4.family_, .preference_ = ruvia::dns_family_preference::ipv4_first})));
+        auto hit = resolver.resolve(host, 443, {}, ipv4);
+        EXPECT_TRUE(hit.ready());
+        EXPECT_EQ((co_await hit).error_, res.error_);
+        EXPECT_FALSE(resolver.resolve(host, 443, {}).ready());
+        EXPECT_FALSE(resolver.resolve(host, 443, {}, {.family_ = ipv4.family_, .preference_ = ruvia::dns_family_preference::ipv4_first}).ready());
         host.back() = 'y';
-        EXPECT_TRUE(std::holds_alternative<ruvia::task<ruvia::dns_resolve_result>>(resolver.resolve(host, 443, {}, ipv4)));
+        EXPECT_FALSE(resolver.resolve(host, 443, {}, ipv4).ready());
     });
 }
 
@@ -333,21 +334,53 @@ TEST(Ruvia, dns_disabled_cache_leaves_shared_entries_intact) {
     run_dns_loop([](const ruvia::worker_ref& worker, ruvia::blocking_pool&) -> ruvia::task<void> {
         ruvia::dns_resolver cached(worker);
         auto first = cached.resolve("localhost", 80, {});
-        EXPECT_FALSE((co_await std::get<ruvia::task<ruvia::dns_resolve_result>>(std::move(first))).error_);
+        EXPECT_FALSE(first.ready());
+        EXPECT_FALSE((co_await first).error_);
 
         ruvia::dns_resolver disabled(worker, {.cache_ = {.enabled_ = false}});
         auto uncached = disabled.resolve("localhost", 80, {});
-        EXPECT_FALSE((co_await std::get<ruvia::task<ruvia::dns_resolve_result>>(std::move(uncached))).error_);
-        EXPECT_TRUE(std::holds_alternative<ruvia::dns_resolve_result>(cached.resolve("localhost", 80, {})));
+        EXPECT_FALSE(uncached.ready());
+        EXPECT_FALSE((co_await uncached).error_);
+        EXPECT_TRUE(cached.resolve("localhost", 80, {}).ready());
 
         ruvia::dns_resolver no_cache(worker, {.cache_ = {.enabled_ = false, .max_entries_ = 0, .positive_ttl_ = {}, .negative_ttl_ = {}}});
         auto refresh = no_cache.resolve("localhost", 80, {}, {.mode_ = ruvia::dns_resolve_mode::refresh});
-        EXPECT_FALSE((co_await std::get<ruvia::task<ruvia::dns_resolve_result>>(std::move(refresh))).error_);
-        EXPECT_TRUE(std::holds_alternative<ruvia::dns_resolve_result>(cached.resolve("localhost", 80, {})));
+        EXPECT_FALSE(refresh.ready());
+        EXPECT_FALSE((co_await refresh).error_);
+        EXPECT_TRUE(cached.resolve("localhost", 80, {}).ready());
 
         no_cache.invalidate_cache("localhost", 80);
-        EXPECT_TRUE(std::holds_alternative<ruvia::task<ruvia::dns_resolve_result>>(cached.resolve("localhost", 80, {})));
+        EXPECT_FALSE(cached.resolve("localhost", 80, {}).ready());
     });
+}
+
+TEST(Ruvia, dns_singleflight_followers_keep_independent_cancellation_and_deadlines) {
+    run_dns_loop([](const ruvia::worker_ref& worker, ruvia::blocking_pool& pool) -> ruvia::task<void> {
+        scoped_blocking_gate gate;
+        EXPECT_TRUE(gate.block(pool));
+        ruvia::dns_resolver leader(worker);
+        ruvia::dns_resolver follower(worker);
+        ruvia::dns_resolver bounded(worker);
+        ruvia::worker_signal signal(worker);
+        unsigned started = 0;
+        std::error_code cancelled;
+        ruvia::task_group scope(worker);
+        scope.spawn(run_dns_query(leader, "localhost", ruvia::dns_resolve_mode::cached, started, signal));
+        while (started == 0) {
+            co_await signal.wait();
+        }
+        scope.spawn(run_dns_query(follower, "localhost", ruvia::dns_resolve_mode::cached, started, signal, &cancelled));
+        while (started < 2) {
+            co_await signal.wait();
+        }
+        follower.cancel();
+        const auto expired = co_await bounded.resolve("localhost", 80, ruvia::operation_deadline(std::chrono::steady_clock::now() + 10ms));
+        gate.release();
+        co_await scope.join();
+        EXPECT_EQ(cancelled, asio::error::operation_aborted);
+        EXPECT_EQ(expired.error_, asio::error::timed_out);
+        EXPECT_TRUE(follower.resolve("localhost", 80, {}).ready());
+    }, 1);
 }
 
 TEST(Ruvia, dns_singleflight_detachment_bypass_refresh_and_worker_stop) {
@@ -379,16 +412,15 @@ TEST(Ruvia, dns_singleflight_detachment_bypass_refresh_and_worker_stop) {
                 refresh.clear_cache();
             }
             auto op = refresh.resolve("localhost", 80, ruvia::operation_deadline(std::chrono::steady_clock::now() + 3s), {.mode_ = resolve_mode});
-            const auto refused = co_await std::get<ruvia::task<ruvia::dns_resolve_result>>(std::move(op));
+            EXPECT_FALSE(op.ready());
+            const auto refused = co_await op;
             gate.release();
             EXPECT_EQ(refused.error_, asio::error::no_buffer_space);
             co_await scope.join();
             auto retry = refresh.resolve("localhost", 80, {});
-            EXPECT_TRUE(std::holds_alternative<ruvia::task<ruvia::dns_resolve_result>>(retry));
-            if (auto* query = std::get_if<ruvia::task<ruvia::dns_resolve_result>>(&retry)) {
-                EXPECT_FALSE((co_await std::move(*query)).error_);
-            }
-            EXPECT_TRUE(std::holds_alternative<ruvia::dns_resolve_result>(refresh.resolve("localhost", 80, {})));
+            EXPECT_FALSE(retry.ready());
+            EXPECT_FALSE((co_await retry).error_);
+            EXPECT_TRUE(refresh.resolve("localhost", 80, {}).ready());
         }, 1);
     }
 
@@ -407,11 +439,12 @@ TEST(Ruvia, dns_singleflight_detachment_bypass_refresh_and_worker_stop) {
                 co_await sig.wait();
             }
             auto op = second_r.resolve("localhost", 80, ruvia::operation_deadline(std::chrono::steady_clock::now() + 3s), {.mode_ = bypass_first ? ruvia::dns_resolve_mode::cached : ruvia::dns_resolve_mode::bypass_cache});
-            const auto refused = co_await std::get<ruvia::task<ruvia::dns_resolve_result>>(std::move(op));
+            EXPECT_FALSE(op.ready());
+            const auto refused = co_await op;
             gate.release();
             EXPECT_EQ(refused.error_, asio::error::no_buffer_space);
             co_await scope.join();
-            EXPECT_EQ(std::holds_alternative<ruvia::dns_resolve_result>(second_r.resolve("localhost", 80, {})), !bypass_first);
+            EXPECT_EQ(second_r.resolve("localhost", 80, {}).ready(), !bypass_first);
         }, 1);
     }
     run_dns_loop([](const ruvia::worker_ref& worker, ruvia::blocking_pool& pool) -> ruvia::task<void> {
@@ -429,7 +462,7 @@ TEST(Ruvia, dns_singleflight_detachment_bypass_refresh_and_worker_stop) {
         }
         gate.release();
         co_await scope.join();
-        EXPECT_TRUE(std::holds_alternative<ruvia::dns_resolve_result>(a.resolve("localhost", 80, {})));
+        EXPECT_TRUE(a.resolve("localhost", 80, {}).ready());
     }, 1);
 
     // 3. Worker stop aborts both leader and follower cleanly.

@@ -41,6 +41,7 @@
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
+#include "ruvia/value_or_task.h"
 #include "ruvia/worker_ref.h"
 #include "transport/tcp/transport_stream_end.h"
 
@@ -159,19 +160,16 @@ auto detail::response_stream_channel::run_interrupted_write_lane(operation_optio
     }
 }
 
-task<response_send_result> detail::response_stream_channel::send(send_source source, operation_options operation) {
+task<response_send_result> detail::response_stream_channel::send(value_or_task<http_response> source, operation_options operation) {
     return operation_scope_.attach(run_interrupted_write_lane(std::move(operation), "send response", [this, source = std::move(source)]() mutable -> task<response_send_result> {
         require_unselected();
         auto& tracker = state_.tracker();
         tracker.begin();
         try {
-            if (auto* building = std::get_if<task<http_response>>(&source)) {
-                const auto opening = tracker.file_io();
-                auto built = co_await std::move(*building);
-                source.emplace<http_response>(std::move(built));
-            }
+            std::optional opening{tracker.file_io(!source.ready())};
+            auto response = co_await source;
+            opening.reset();
             co_await context_access::prepare_stream_commit(*context_);
-            auto& response = std::get<http_response>(source);
             context_access::apply_stream_policy(*context_, response);
             const auto& services = context_access::services(*context_);
             const auto preparation = tail_.prepare(response, options_, worker_);
