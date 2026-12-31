@@ -547,21 +547,16 @@ http2_feed_status http2_connection::feed(borrowed_text input) & {
 std::optional<http2_event> http2_connection::next_event() & {
     auto& engine = *impl_;
     auto& credit_target = *engine.credit_target_;
-    auto event = engine.events_.next([&credit_target]<typename record_type>(record_type&& record) {
+    const auto lookup = [&engine](http_stream_id id) {
+        return engine.streams_.find(static_cast<std::uint32_t>(id));
+    };
+    return engine.events_.next(lookup, [&credit_target]<typename record_type>(record_type&& record) {
         if constexpr (std::is_same_v<record_type, detail::http2_data_record>) {
             return http2_event(detail::http_stream_event_access::make<http_stream_data_event>(record.stream_id_, record.kind_, byte_view{record.bytes_, record.size_}, false, credit_target));
         } else {
             return http2_event(std::move(record));
         }
     });
-    auto* head = event ? event->request_head() : nullptr;
-    if (head != nullptr && head->content() == http_request_content_indication::will_follow) {
-        const auto* stream = engine.streams_.find(static_cast<std::uint32_t>(head->stream_id()));
-        if (stream == nullptr || !stream->request_content_pending()) {
-            detail::http_stream_request_head_access::mark_content_complete(*head);
-        }
-    }
-    return event;
 }
 
 http2_output_batch_result http2_connection::drain_output_batch(std::size_t max_bytes, std::string& output, http2_data_output_observer observer, void* observer_context) {

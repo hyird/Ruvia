@@ -22,7 +22,6 @@
 #include "ruvia/detail/http_multiplexed_stream_access.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_frame.h"
-#include "ruvia/http_client_response_head.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_request_head_view.h"
@@ -102,11 +101,10 @@ public:
     int begin_response_headers(const nghttp2_frame& frame);
     int begin_push_promise(const nghttp2_frame& frame);
     void finish_header_block();
-    [[nodiscard]] bool finish_response_head(http2_stream_state& stream, binary_response_head_decoder& decoder);
-    [[nodiscard]] bool finish_trailers(http2_stream_state& stream, binary_trailer_decoder& decoder);
+    void submit_rejected_connect_fin(http2_stream_state& stream);
     void finish_push_promise(header_block_type& block);
     void cancel_push_promise_on(std::uint32_t associated_stream_id);
-    void finish_data_frame(http2_stream_state& stream);
+    void finish_remote_stream(http2_stream_state& stream, binary_trailer_decoder* trailers = nullptr);
     void on_rst_stream_frame(const nghttp2_frame& frame);
     void on_goaway_frame(const nghttp2_frame& frame);
     void on_settings_frame(const nghttp2_frame& frame);
@@ -122,7 +120,6 @@ public:
     }
 
     void emit_request_headers(http2_stream_state& stream, http_stream_request_head_event head_event);
-    void emit_final_response_head(http2_stream_state& stream, http_client_response_head head);
 
     // --- control, flow, and stream lifecycle (http2_control_and_flow.cpp) ------
     [[nodiscard]] http2_stream_state* find_outbound_stream(std::uint32_t stream_id) noexcept;
@@ -149,7 +146,7 @@ public:
     void apply_response_priority(http2_stream_state& stream, const http_response_headers& headers);
     void send_data(std::uint32_t stream_id, std::string_view bytes, http_stream_end end_stream);
     template <typename trailers_type>
-    [[nodiscard]] http_finish_status end_local_stream(http2_stream_state& stream, const trailers_type& trailers);
+    [[nodiscard]] http_finish_status end_local_stream(http_stream_id stream_id, const trailers_type& trailers);
     [[nodiscard]] http_submit_status submit_extension_frame(http2_frame_type type, std::uint32_t stream_id, http2_extension_payload& payload);
     [[nodiscard]] tl::expected<http_stream_id, http_submit_status> submit_request_head(const http_request_head_view& request, std::span<const http_header> offer = {});
 

@@ -7,6 +7,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -899,6 +900,41 @@ TEST(Ruvia, http2_public_outbound_request_headers_and_trailers_lowercase_standar
     EXPECT_EQ(rlog.responses_[0].head_.status(), ruvia::http_status::no_content);
     for (const auto& f : normalized) {
         EXPECT_EQ(rlog.responses_[0].head_.header(f.name()), f.value());
+    }
+}
+
+TEST(Ruvia, http2_connect_fin_before_response_keeps_the_client_send_half_closed) {
+    for (const bool accept : {false, true}) {
+        http2_pair peers;
+        const auto id = peers.send_request({.method_ = "CONNECT", .authority_ = "example.test:443"});
+        ASSERT_TRUE(take_request_head(peers.server_));
+        EXPECT_THROW((void)peers.client_.submit_data(id, "early"), std::logic_error);
+        constexpr std::array trailers{ruvia::http_header_view{"x-final", "1"}};
+        EXPECT_EQ(peers.client_.finish_request(id, trailers), ruvia::http_finish_status::invalid_message);
+        ASSERT_EQ(peers.client_.finish_request(id), ruvia::http_finish_status::accepted);
+        peers.to_server();
+        EXPECT_FALSE(peers.server_.next_event());
+        ruvia::http_response response;
+        if (accept) {
+            ASSERT_EQ(peers.server_.submit_connect_response_head(id, response), ruvia::http_submit_status::accepted);
+            EXPECT_EQ(drain_log(peers.server_).sequence_, "X");
+            peers.to_client();
+            EXPECT_EQ(drain_log(peers.client_).sequence_, "H");
+            EXPECT_THROW((void)peers.client_.submit_data(id, "late"), std::logic_error);
+            ASSERT_EQ(peers.server_.submit_data(id, "reply", ruvia::http_stream_end::end_stream).status_, ruvia::http_data_submit_status::complete);
+            peers.to_client();
+            const auto reply = drain_log(peers.client_);
+            EXPECT_EQ(reply.sequence_, "TX");
+            EXPECT_EQ(reply.text(id), "reply");
+        } else {
+            response.status(ruvia::http_status::forbidden);
+            ASSERT_TRUE(peers.server_.submit_response_head(id, response, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::connect, response)));
+            EXPECT_FALSE(peers.server_.next_event());
+            peers.to_client();
+            EXPECT_EQ(drain_log(peers.client_).sequence_, "HE");
+        }
+        EXPECT_FALSE(peers.client_.wants_write());
+        EXPECT_EQ(peers.client_.available_request_streams(1), 1U);
     }
 }
 

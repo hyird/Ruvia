@@ -56,6 +56,7 @@ ruvia_feature(HTTP
         src/multipart/http_multipart_syntax.cpp
 
         src/multiplexed/http_binary_request_head.cpp
+        src/multiplexed/http_binary_stream.cpp
         src/multiplexed/http_c_library_memory.cpp
         src/multiplexed/http_multiplexed_stream.cpp
 

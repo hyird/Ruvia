@@ -113,29 +113,23 @@ nghttp3_ssize http3_connection::impl::read_body_callback(nghttp3_conn*, std::int
             bytes.size(),
         };
     }
-    if (stream.body_finished() && !stream.body_.has_unprovided()) {
+    if (stream.message_.send_ended() && !stream.body_.has_unprovided()) {
         *flags |= NGHTTP3_DATA_FLAG_EOF;
-        if (stream.send_phase_ == send_phase::trailers_ended) {
+        if (stream.reader_ == reader_phase::trailers) {
             *flags |= NGHTTP3_DATA_FLAG_NO_END_STREAM;
         }
-    }
-    if (count == 0 && !stream.body_finished()) {
-        stream.send_phase_ = send_phase::body_stalled;
+    } else if (count == 0) {
+        stream.reader_ = reader_phase::stalled;
         return NGHTTP3_ERR_WOULDBLOCK;
     }
     return static_cast<nghttp3_ssize>(count);
 }
 
-http_submit_status http3_connection::impl::submit_head(stream_state& stream, std::span<const nghttp3_nv> fields, head_content content) {
+http_submit_status http3_connection::impl::submit_head(stream_state& stream, std::span<const nghttp3_nv> fields, bool ends_with_head) {
     const nghttp3_data_reader reader{.read_data = read_body_callback};
-    const auto* data_reader = content.ends_with_head_ ? nullptr : &reader;
+    const auto* data_reader = ends_with_head ? nullptr : &reader;
     const int result = role_ == http_connection_role::client ? nghttp3_conn_submit_request(connection_.get(), stream.id_, fields.data(), fields.size(), data_reader, &stream) : nghttp3_conn_submit_response(connection_.get(), stream.id_, fields.data(), fields.size(), data_reader);
-    if (result == 0) {
-        stream.send_phase_ = content.ends_with_head_ ? send_phase::head_ended : send_phase::body_open;
-        if (!content.ends_with_head_ && content.content_length_) {
-            stream.local_content_ = detail::http_local_content_state(content.content_length_);
-        }
-    } else if (role_ == http_connection_role::client) {
+    if (result != 0 && role_ == http_connection_role::client) {
         // Only a request created the slot. Roll it back before propagating a native failure.
         streams_.erase(stream.id_);
     }
@@ -143,7 +137,16 @@ http_submit_status http3_connection::impl::submit_head(stream_state& stream, std
     return submit_status_from(result);
 }
 
-tl::expected<http3_connection::impl::stream_state*, http_response_head_error> http3_connection::impl::response_submission_stream(http_stream_id stream_id, std::optional<http_status_code> final_status) noexcept {
+http_submit_status http3_connection::impl::submit_connect_head(stream_state& stream, std::span<const nghttp3_nv> fields) {
+    events_.reserve_connect_acceptance(stream.message_);
+    const auto status = submit_head(stream, fields, false);
+    if (status == http_submit_status::accepted) {
+        events_.accept_connect(static_cast<http_stream_id>(stream.id_), stream.message_);
+    }
+    return status;
+}
+
+tl::expected<http3_connection::impl::stream_state*, http_response_head_error> http3_connection::impl::response_submission_stream(http_stream_id stream_id, std::optional<http_status_code> status) noexcept {
     const auto native_id = transport_stream_id(stream_id);
     if (!native_id) {
         return tl::unexpected(http_response_head_error::closed);
@@ -155,7 +158,7 @@ tl::expected<http3_connection::impl::stream_state*, http_response_head_error> ht
     if (stream == nullptr || stream->write_aborted()) {
         return tl::unexpected(http_response_head_error::closed);
     }
-    if (!stream->received_head() || stream->head_submitted() || (final_status.has_value() && final_status->is_successful() && stream->is_connect_request())) {
+    if (status ? !stream->message_.can_respond(*status) : !stream->message_.can_accept_connect()) {
         return tl::unexpected(http_response_head_error::invalid_state);
     }
     return stream;
@@ -175,12 +178,13 @@ std::optional<http_response_head_error> http3_connection::impl::submit_final_res
     if (!fields.prepare_response(response, plan.fields_, outbound_field_limit(), generated_date)) {
         return http_response_head_error::invalid_message;
     }
-    const auto status = submit_head(stream, fields.nv(), {.ends_with_head_ = http_stream_ends(plan.end_stream_), .content_length_ = plan.data_length()});
+    const bool tunnel = plan.fields_.body_plan().content_semantics() == http_response_content_semantics::connect_tunnel;
+    const auto status = tunnel ? submit_connect_head(stream, fields.nv()) : submit_head(stream, fields.nv(), http_stream_ends(plan.end_stream_));
     if (status != http_submit_status::accepted) {
         return head_error_from(status);
     }
-    if (!response.status().is_successful()) {
-        stream.reject_connect_tunnel();
+    if (!tunnel) {
+        stream.message_.send_response_head(plan);
     }
     if (const auto overrides = detail::parse_http_binary_response_priority(response.headers())) {
         nghttp3_pri priority{};
@@ -193,58 +197,21 @@ std::optional<http_response_head_error> http3_connection::impl::submit_final_res
     return std::nullopt;
 }
 
-tl::expected<http3_connection::impl::stream_state*, http3_connection::impl::content_submission_block> http3_connection::impl::content_submission_stream(std::int64_t stream_id) {
-    if (connection_error_) {
-        return tl::unexpected(content_submission_block::closed);
-    }
-    auto* stream = find_stream(stream_id);
-    if (stream == nullptr || stream->write_aborted()) {
-        return tl::unexpected(content_submission_block::closed);
-    }
-    if (!stream->body_open()) {
-        throw std::logic_error("HTTP/3 stream content is not open");
-    }
-    if (role_ == http_connection_role::client && !stream->is_connect_request()) {
-        if (stream->request_continue_gate_.pending()) {
-            return tl::unexpected(content_submission_block::expectation_pending);
-        }
-        if (stream->request_continue_gate_.canceled()) {
-            return tl::unexpected(content_submission_block::closed);
-        }
-    }
-    return stream;
+http3_connection::impl::stream_state* http3_connection::impl::find_outbound_stream(http_stream_id stream_id) noexcept {
+    const auto native_id = transport_stream_id(stream_id);
+    auto* stream = native_id ? find_stream(*native_id) : nullptr;
+    return stream != nullptr && !stream->write_aborted() ? stream : nullptr;
 }
 
-tl::expected<http3_connection::impl::stream_state*, http_finish_status> http3_connection::impl::finishable_stream(std::int64_t stream_id) {
-    const auto submission = content_submission_stream(stream_id);
-    if (!submission) {
-        if (submission.error() == content_submission_block::expectation_pending) {
-            throw std::logic_error("HTTP/3 stream is awaiting 100-continue");
-        }
-        return tl::unexpected(http_finish_status::closed);
-    }
-    auto* stream = *submission;
-    if (!stream->local_content_.length_complete()) {
-        return tl::unexpected(http_finish_status::invalid_message);
-    }
-    return stream;
-}
-
-http_finish_status http3_connection::impl::finish_status_from(int result) noexcept {
-    return transport_status_from(result) == http3_transport_status::accepted ? http_finish_status::accepted : http_finish_status::closed;
-}
-
-int http3_connection::impl::resume_body_stream(stream_state& stream, bool resume_reader) noexcept {
+int http3_connection::impl::resume_body_stream(stream_state& stream) noexcept {
     // Only NGHTTP3_ERR_WOULDBLOCK suspends the pull source. An active reader
     // will see further DATA and EOF on its next pull without a scheduler hit.
-    if (resume_reader) {
+    if (stream.reader_ == reader_phase::stalled) {
         const int result = nghttp3_conn_resume_stream(connection_.get(), stream.id_);
         if (result != 0) {
             return result;
         }
-        if (stream.send_phase_ == send_phase::body_stalled) {
-            stream.send_phase_ = send_phase::body_open;
-        }
+        stream.reader_ = reader_phase::ready;
     }
     if (stream.write_phase_ == write_phase::blocked) {
         // Both a resume and a trailer submission can schedule frames without
@@ -255,49 +222,43 @@ int http3_connection::impl::resume_body_stream(stream_state& stream, bool resume
 }
 
 http_finish_status http3_connection::impl::end_body_stream(stream_state& stream) {
-    const auto previous_phase = stream.send_phase_;
-    const bool was_stalled = previous_phase == send_phase::body_stalled;
-    stream.send_phase_ = send_phase::body_ended;
-    const int result = resume_body_stream(stream, was_stalled);
-    if (result != 0) {
-        stream.send_phase_ = previous_phase;
-    }
+    // Resume schedules a future pull. Do not commit EOF on a failed resume.
+    const int result = resume_body_stream(stream);
     throw_if_no_memory(result);
-    return finish_status_from(result);
+    if (result != 0) {
+        (void)fail(result);
+        return http_finish_status::closed;
+    }
+    stream.message_.commit_data(0, http_stream_end::end_stream);
+    return http_finish_status::accepted;
 }
 
 template <typename trailers_type>
-http_finish_status http3_connection::impl::submit_trailers(http_stream_id stream_id, const trailers_type& trailers) {
-    const auto native_id = detail::try_http3_stream_id(stream_id);
-    if (!native_id) {
+http_finish_status http3_connection::impl::end_local_stream(http_stream_id stream_id, const trailers_type& trailers) {
+    auto* stream = find_outbound_stream(stream_id);
+    if (stream == nullptr) {
         return http_finish_status::closed;
     }
-    const auto validated = finishable_stream(*native_id);
-    if (!validated) {
-        return validated.error();
+    if (const auto status = stream->message_.check_finish(!trailers.empty()); status != http_finish_status::accepted) {
+        return status;
     }
-    auto& stream = **validated;
-    if ((role_ == http_connection_role::client && stream.is_connect_request()) || stream.tunnel_active()) {
-        return http_finish_status::invalid_message;
+    if (trailers.empty()) {
+        return end_body_stream(*stream);
     }
     http3_field_list fields;
     if (!fields.prepare_trailers(trailers, outbound_field_limit())) {
         return http_finish_status::invalid_message;
     }
     const auto nv = fields.nv();
-    const int result = nghttp3_conn_submit_trailers(connection_.get(), *native_id, nv.data(), nv.size());
+    const int result = nghttp3_conn_submit_trailers(connection_.get(), stream->id_, nv.data(), nv.size());
     throw_if_no_memory(result);
     if (result != 0) {
-        return finish_status_from(result);
+        (void)transport_status_from(result);
+        return http_finish_status::closed;
     }
-    const bool was_stalled = stream.body_reader_blocked();
-    stream.send_phase_ = send_phase::trailers_ended;
-    const int resume_result = resume_body_stream(stream, was_stalled);
-    throw_if_no_memory(resume_result);
-    if (resume_result != 0) {
-        return finish_status_from(resume_result);
-    }
-    return http_finish_status::accepted;
+    const auto status = end_body_stream(*stream);
+    stream->reader_ = reader_phase::trailers;
+    return status;
 }
 
 http_submit_status http3_connection::impl::submit_request_head(http_stream_id stream_id, const http_request_head_view& request, std::span<const http_header> offer) {
@@ -330,9 +291,11 @@ http_submit_status http3_connection::impl::submit_request_head(http_stream_id st
     if (!inserted) {
         return http_submit_status::invalid_state;
     }
-    stream->request_method_ = plan.method_;
-    stream->request_continue_gate_.begin(request.expectation_);
-    return submit_head(*stream, fields.nv(), {.ends_with_head_ = plan.ends_with_head_, .content_length_ = plan.declared_length_});
+    const auto status = submit_head(*stream, fields.nv(), plan.ends_with_head_);
+    if (status == http_submit_status::accepted) {
+        stream->message_.send_request_head(plan);
+    }
+    return status;
 }
 
 http_submit_status http3_connection::submit_request_head(http_stream_id stream_id, const http_request_head_view& request) {
@@ -344,32 +307,19 @@ http_submit_status http3_connection::submit_websocket_request_head(http_stream_i
 }
 
 http_data_submit_result http3_connection::submit_data_impl(http_stream_id stream_id, byte_view bytes, outbound_bytes* owned_bytes, http_stream_end end_stream) {
-    const auto native_id = detail::try_http3_stream_id(stream_id);
-    if (!native_id) {
+    auto* stream = impl_->find_outbound_stream(stream_id);
+    if (stream == nullptr) {
         return {.status_ = http_data_submit_status::closed};
     }
-    const auto submission = impl_->content_submission_stream(*native_id);
-    if (!submission) {
-        return {.status_ = submission.error() == impl::content_submission_block::expectation_pending ? http_data_submit_status::expectation_pending : http_data_submit_status::closed};
+    const auto status = stream->message_.check_data(bytes.size(), end_stream);
+    if (status != http_data_submit_status::complete) {
+        return {.status_ = status};
     }
-    auto* stream = *submission;
-    const bool ending = http_stream_ends(end_stream);
     if (bytes.empty()) {
-        if (!ending) {
+        if (!http_stream_ends(end_stream)) {
             return {};
         }
-        // A FIN ends the send half without submitting content, even on a
-        // CONNECT whose tunnel DATA is not yet allowed.
-        if (!stream->local_content_.length_complete()) {
-            return {.status_ = http_data_submit_status::invalid_message};
-        }
         return {.status_ = impl_->end_body_stream(*stream) == http_finish_status::accepted ? http_data_submit_status::complete : http_data_submit_status::closed};
-    }
-    if (!stream->data_allowed(impl_->role_)) {
-        throw std::logic_error("HTTP/3 stream content is not allowed");
-    }
-    if (!stream->local_content_.accepts(bytes.size(), end_stream)) {
-        return {.status_ = http_data_submit_status::invalid_message};
     }
     const auto limit = impl_->local_settings_.max_stream_output_bytes_;
     const auto budget = limit - stream->body_.pending_bytes();
@@ -380,8 +330,8 @@ http_data_submit_result http3_connection::submit_data_impl(http_stream_id stream
     const bool complete = accepted == bytes.size();
     auto* owner = complete ? owned_bytes : nullptr;
     stream->body_.append(bytes.first(accepted), owner);
-    if (stream->body_reader_blocked()) {
-        const int result = impl_->resume_body_stream(*stream, true);
+    if (stream->reader_ == impl::reader_phase::stalled) {
+        const int result = impl_->resume_body_stream(*stream);
         if (result != 0) {
             stream->body_.discard_unprovided(owner);
             impl_->throw_if_no_memory(result);
@@ -390,10 +340,7 @@ http_data_submit_result http3_connection::submit_data_impl(http_stream_id stream
         }
         impl_->throw_if_no_memory(result);
     }
-    if (complete && ending) {
-        stream->send_phase_ = impl::send_phase::body_ended;
-    }
-    stream->local_content_.commit(accepted);
+    stream->message_.commit_data(accepted, complete ? end_stream : http_stream_end::keep_open);
     return {.consumed_bytes_ = accepted, .status_ = complete ? http_data_submit_status::complete : http_data_submit_status::backpressured};
 }
 
@@ -410,21 +357,8 @@ http_data_submit_result http3_connection::submit_data_owned(http_stream_id strea
 }
 
 http_request_content_release_status http3_connection::release_request_content(http_stream_id stream_id) noexcept {
-    if (impl_->connection_error_) {
-        return http_request_content_release_status::closed;
-    }
-    const auto native_id = detail::try_http3_stream_id(stream_id);
-    if (!native_id) {
-        return http_request_content_release_status::closed;
-    }
-    auto* stream = impl_->find_stream(*native_id);
-    if (stream == nullptr || stream->write_aborted()) {
-        return http_request_content_release_status::closed;
-    }
-    if (impl_->role_ != http_connection_role::client) {
-        return http_request_content_release_status::not_pending;
-    }
-    return stream->request_continue_gate_.release();
+    auto* stream = impl_->find_outbound_stream(stream_id);
+    return stream == nullptr ? http_request_content_release_status::closed : stream->message_.release_request_content();
 }
 
 std::size_t http3_connection::unacknowledged_data_bytes(http_stream_id stream_id) const noexcept {
@@ -446,8 +380,7 @@ bool http3_connection::output_flushed(http_stream_id stream_id) const noexcept {
         if (stream->write_aborted()) {
             return true;
         }
-        const bool fin_pending = stream->send_phase_ == impl::send_phase::head_ended || stream->body_finished();
-        if (stream->body_.has_unprovided() || (fin_pending && stream->write_phase_ != impl::write_phase::fin_committed)) {
+        if (stream->body_.has_unprovided() || (stream->message_.send_ended() && stream->write_phase_ != impl::write_phase::fin_committed)) {
             return false;
         }
     }
@@ -458,37 +391,22 @@ bool http3_connection::output_flushed(http_stream_id stream_id) const noexcept {
 }
 
 std::size_t http3_connection::available_output_bytes(http_stream_id stream_id) const noexcept {
-    const auto native_id = detail::try_http3_stream_id(stream_id);
-    if (!native_id) {
-        return 0;
-    }
-    const auto* stream = impl_->find_stream(*native_id);
-    if (impl_->connection_error_ || stream == nullptr || !stream->body_open() || !stream->data_allowed(impl_->role_) || !stream->request_continue_gate_.open()) {
+    const auto* stream = impl_->find_outbound_stream(stream_id);
+    if (stream == nullptr || !stream->message_.data_allowed()) {
         return 0;
     }
     return impl_->local_settings_.max_stream_output_bytes_ - stream->body_.pending_bytes();
 }
 
 http_finish_status http3_connection::finish_stream(http_stream_id stream_id) {
-    const auto native_id = detail::try_http3_stream_id(stream_id);
-    if (!native_id) {
-        return http_finish_status::closed;
-    }
-    const auto validated = impl_->finishable_stream(*native_id);
-    if (!validated) {
-        return validated.error();
-    }
-    return impl_->end_body_stream(**validated);
+    return impl_->end_local_stream(stream_id, std::span<const http_header_view>{});
 }
 
 http_finish_status http3_connection::finish_request(http_stream_id stream_id, argument_list<http_header_view> trailers) {
     if (impl_->role_ != http_connection_role::client) {
         throw std::logic_error("HTTP/3 server stream has no request to finish");
     }
-    if (trailers.empty()) {
-        return finish_stream(stream_id);
-    }
-    return impl_->submit_trailers(stream_id, trailers.span());
+    return impl_->end_local_stream(stream_id, trailers.span());
 }
 
 tl::expected<http_buffered_response_write_plan, http_response_head_error> http3_connection::submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::time_t> generated_date) {
@@ -496,7 +414,7 @@ tl::expected<http_buffered_response_write_plan, http_response_head_error> http3_
     if (!stream) {
         return tl::unexpected(stream.error());
     }
-    const auto head_plan_result = detail::plan_http_binary_buffered_response_head((*stream)->request_method_, write_plan, response);
+    const auto head_plan_result = detail::plan_http_binary_buffered_response_head((*stream)->message_.request_method(), write_plan, response);
     if (!head_plan_result) {
         return tl::unexpected(head_plan_result.error());
     }
@@ -511,7 +429,7 @@ tl::expected<http_response_stream_commit_plan, http_response_head_error> http3_c
     if (!stream) {
         return tl::unexpected(stream.error());
     }
-    const auto prepared = detail::prepare_http_binary_streaming_response_head((*stream)->request_method_, std::move(response), trailer_intent);
+    const auto prepared = detail::prepare_http_binary_streaming_response_head((*stream)->message_.request_method(), std::move(response), trailer_intent);
     if (!prepared) {
         return tl::unexpected(prepared.error());
     }
@@ -522,29 +440,16 @@ tl::expected<http_response_stream_commit_plan, http_response_head_error> http3_c
 }
 
 http_submit_status http3_connection::submit_interim_response_head(http_stream_id stream_id, const http_interim_response_head& response) {
-    if (impl_->connection_error_) {
-        return http_submit_status::closed;
-    }
-    const auto native_id = detail::try_http3_stream_id(stream_id);
-    if (!native_id) {
-        return http_submit_status::closed;
-    }
-    const auto* stream = impl_->find_stream(*native_id);
-    if (impl_->role_ != http_connection_role::server || stream == nullptr) {
-        return stream == nullptr ? http_submit_status::closed : http_submit_status::invalid_state;
-    }
-    if (stream->write_aborted()) {
-        return http_submit_status::closed;
-    }
-    if (!impl_->control_streams_bound() || !stream->received_head() || stream->head_submitted()) {
-        return http_submit_status::invalid_state;
+    const auto stream = impl_->response_submission_stream(stream_id, response.status());
+    if (!stream) {
+        return stream.error() == http_response_head_error::closed ? http_submit_status::closed : http_submit_status::invalid_state;
     }
     http3_field_list fields;
     if (!fields.prepare_interim_response(response, impl_->outbound_field_limit())) {
         return http_submit_status::invalid_message;
     }
     const auto nv = fields.nv();
-    const int result = nghttp3_conn_submit_info(impl_->connection_.get(), *native_id, nv.data(), nv.size());
+    const int result = nghttp3_conn_submit_info(impl_->connection_.get(), (*stream)->id_, nv.data(), nv.size());
     impl_->throw_if_no_memory(result);
     return impl_->submit_status_from(result);
 }
@@ -553,19 +458,13 @@ http_finish_status http3_connection::finish_response(http_stream_id stream_id, c
     if (impl_->role_ != http_connection_role::server) {
         throw std::logic_error("HTTP/3 client stream has no response to finish");
     }
-    if (trailers.empty()) {
-        return finish_stream(stream_id);
-    }
-    return impl_->submit_trailers(stream_id, trailers);
+    return impl_->end_local_stream(stream_id, trailers);
 }
 
 http_submit_status http3_connection::submit_connect_response_head(http_stream_id stream_id, const http_response& response, std::optional<std::time_t> generated_date) {
     const auto stream = impl_->response_submission_stream(stream_id);
     if (!stream) {
         return stream.error() == http_response_head_error::closed ? http_submit_status::closed : http_submit_status::invalid_state;
-    }
-    if (!(*stream)->is_connect_request()) {
-        return http_submit_status::invalid_state;
     }
     const auto plan = detail::plan_http_binary_connect_response_head(response);
     if (!plan) {
@@ -583,7 +482,7 @@ websocket_handshake_validation_result http3_connection::validate_websocket_hands
         return tl::unexpected(websocket_handshake_error::invalid_request);
     }
     const auto* stream = impl_->find_stream(*native_id);
-    if (stream == nullptr || !stream->websocket_bootstrap_pending()) {
+    if (stream == nullptr || !stream->write_open_on_transport() || !stream->message_.websocket_connect_ready()) {
         return tl::unexpected(websocket_handshake_error::invalid_request);
     }
     return detail::validate_extended_connect_websocket_headers(request, options);
@@ -594,7 +493,7 @@ tl::expected<websocket_extended_connect_negotiation, http_response_head_error> h
     if (!stream) {
         return tl::unexpected(stream.error());
     }
-    if (!(*stream)->websocket_bootstrap_pending() || !validation.has_value()) {
+    if (!(*stream)->message_.websocket_connect_ready() || !validation.has_value()) {
         return tl::unexpected(http_response_head_error::invalid_state);
     }
     const detail::binary_websocket_response_preparation preparation(request, options);
@@ -603,7 +502,7 @@ tl::expected<websocket_extended_connect_negotiation, http_response_head_error> h
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     std::string owned_subprotocol(preparation.subprotocol());
-    const auto status = impl_->submit_head(**stream, fields.nv(), {.ends_with_head_ = false});
+    const auto status = impl_->submit_connect_head(**stream, fields.nv());
     if (status != http_submit_status::accepted) {
         return tl::unexpected(impl::head_error_from(status));
     }

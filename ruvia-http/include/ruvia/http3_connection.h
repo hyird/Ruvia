@@ -216,6 +216,7 @@ public:
 
 private:
     friend class detail::http_stream_event_accessors<http3_event>;
+    friend struct detail::http_stream_event_access;
     friend class http3_connection;
     using value_type = std::variant<http_stream_request_head_event, http_stream_informational_head_event, http_stream_response_head_event, http_stream_data_event, http_stream_message_end_event, http_stream_tunnel_end_event, http3_transport_action_event, http3_deferred_consume_event, http_stream_closed_event, http_stream_request_unprocessed_event, http3_goaway_event, http3_datagram_event, http_origin_advertisement>;
     template <typename event_type>

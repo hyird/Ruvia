@@ -179,6 +179,7 @@ public:
 
 private:
     friend class detail::http_stream_event_accessors<http2_event>;
+    friend struct detail::http_stream_event_access;
     friend class http2_connection;
     friend class detail::http2_engine;
     using value_type = std::variant<http_stream_informational_head_event, http_stream_request_head_event, http_stream_response_head_event, http_stream_data_event, http_stream_message_end_event, http_stream_tunnel_end_event, http_stream_closed_event, http_stream_request_unprocessed_event, http2_goaway_event, std::unique_ptr<http2_push_promise_event>, http_priority_update, http_origin_advertisement, http_alternative_service_advertisement, std::unique_ptr<http2_received_settings>, http2_received_window_update, http2_received_priority>;

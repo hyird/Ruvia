@@ -1,0 +1,213 @@
+#include "multiplexed/http_binary_stream.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <optional>
+#include <stdexcept>
+#include <utility>
+
+#include <tl/expected.hpp>
+
+#include "message/http_response_framing.h"
+#include "multiplexed/http_binary_message.h"
+#include "ruvia/http_client_response_head.h"
+#include "ruvia/http_message.h"
+#include "ruvia/http_multiplexed_stream.h"
+#include "ruvia/http_request_expectation.h"
+#include "ruvia/http_status.h"
+
+namespace ruvia::detail {
+
+void binary_stream_state::open_content(std::optional<std::uint64_t> length) noexcept {
+    send_ = send_phase::content;
+    if (length) {
+        remaining_ = *length;
+        exact_ = true;
+    }
+}
+
+void binary_stream_state::send_request_head(const binary_request_plan& plan) noexcept {
+    method_ = plan.method_;
+    if (is_connect()) {
+        send_ = send_phase::connect_pending;
+    } else if (plan.ends_with_head_) {
+        send_ = send_phase::ended;
+    } else {
+        open_content(plan.declared_length_);
+        if (plan.request_.expectation_ == http_client_request_expectation::continue_) {
+            send_ = send_phase::awaiting_continue;
+        }
+    }
+}
+
+bool binary_stream_state::receive_request_head(binary_request_head_decoder& decoder, binary_request_head_decoder::completion_options options) {
+    if (received_head() || !decoder.finalize(options)) {
+        return false;
+    }
+    const auto& head = decoder.head();
+    const auto length = head.declared_content_length();
+    if (length && !std::in_range<std::size_t>(*length)) {
+        return false;
+    }
+    method_ = decoder.known_method();
+    if (is_connect()) {
+        receive_ = receive_phase::connect_pending;
+        websocket_requested_ = head.connect_protocol() == "websocket";
+    } else {
+        receive_ = receive_phase::content;
+        if (length) {
+            remote_content_ = http_remote_content_state(length);
+        }
+    }
+    return true;
+}
+
+void binary_stream_state::promise_request(http_known_method method, http_connection_role role) noexcept {
+    method_ = method;
+    if (role == http_connection_role::server) {
+        receive_ = receive_phase::content;
+        read_ = read_state::ended;
+    } else {
+        send_ = send_phase::ended;
+    }
+}
+
+void binary_stream_state::send_response_head(const http_binary_response_head_plan& plan) noexcept {
+    if (receive_ == receive_phase::connect_pending) {
+        receive_ = receive_phase::rejected_connect;
+    }
+    if (http_stream_ends(plan.end_stream_)) {
+        send_ = send_phase::ended;
+    } else {
+        open_content(plan.data_length());
+    }
+}
+
+void binary_stream_state::accept_connect() noexcept {
+    receive_ = receive_phase::tunnel;
+    // The client may have already sent FIN while waiting for the 2xx.
+    if (!send_ended()) {
+        send_ = send_phase::tunnel;
+    }
+}
+
+std::optional<http_client_request_content_signal> binary_stream_state::content_signal(http_status_code status) const noexcept {
+    if (send_ == send_phase::awaiting_continue) {
+        if (status == http_status::continue_) {
+            return http_client_request_content_signal::continue_;
+        }
+        if (status.is_final()) {
+            return http_client_request_content_signal::exchange_complete;
+        }
+    }
+    return std::nullopt;
+}
+
+void binary_stream_state::receive_informational(std::optional<http_client_request_content_signal> signal) noexcept {
+    receive_ = receive_phase::informational;
+    if (signal) {
+        send_ = send_phase::content;
+    }
+}
+
+binary_response_result binary_stream_state::receive_final_response(const http_remote_content_state& content, bool tunnel) noexcept {
+    if (tunnel) {
+        accept_connect();
+    } else {
+        receive_ = receive_phase::content;
+        remote_content_ = content;
+        if (send_ == send_phase::connect_pending) {
+            send_ = send_phase::ended;
+            return binary_response_result::submit_empty_fin;
+        }
+        if (send_ == send_phase::awaiting_continue) {
+            send_ = send_phase::canceled;
+        }
+    }
+    return binary_response_result::final_head;
+}
+
+http_request_content_release_status binary_stream_state::release_request_content() noexcept {
+    if (send_ != send_phase::awaiting_continue) {
+        return http_request_content_release_status::not_pending;
+    }
+    send_ = send_phase::content;
+    return http_request_content_release_status::released;
+}
+
+http_data_submit_status binary_stream_state::check_data(std::size_t bytes, http_stream_end end) const {
+    if (send_ == send_phase::awaiting_continue) {
+        return http_data_submit_status::expectation_pending;
+    }
+    if (send_ == send_phase::canceled) {
+        return http_data_submit_status::closed;
+    }
+    if (!data_allowed() && !(send_ == send_phase::connect_pending && bytes == 0)) {
+        throw std::logic_error("HTTP stream is not open for DATA submission");
+    }
+    if (bytes > remaining_ || (exact_ && http_stream_ends(end) && bytes != remaining_)) {
+        return http_data_submit_status::invalid_message;
+    }
+    return http_data_submit_status::complete;
+}
+
+http_finish_status binary_stream_state::check_finish(bool with_trailers) const {
+    const auto status = check_data(0, http_stream_end::end_stream);
+    if (status == http_data_submit_status::expectation_pending) {
+        throw std::logic_error("HTTP stream is awaiting 100-continue");
+    }
+    if (status == http_data_submit_status::closed) {
+        return http_finish_status::closed;
+    }
+    if (status == http_data_submit_status::invalid_message || (with_trailers && send_ != send_phase::content)) {
+        return http_finish_status::invalid_message;
+    }
+    return http_finish_status::accepted;
+}
+
+binary_data_delivery binary_stream_state::receive_data(std::size_t bytes) noexcept {
+    if (!read_open()) {
+        return tl::unexpected(binary_data_rejection::stream_closed);
+    }
+    switch (receive_) {
+        case receive_phase::content:
+            return remote_content_.account(bytes);
+        case receive_phase::connect_pending:
+            // Optimistic DATA is delivered in wire order, not charged against
+            // the CONNECT request's (absent or zero) Content-Length.
+            saw_tunnel_data_ = saw_tunnel_data_ || bytes != 0;
+            [[fallthrough]];
+        case receive_phase::tunnel:
+            return http_stream_data_kind::tunnel;
+        case receive_phase::rejected_connect:
+            return tl::unexpected(binary_data_rejection::discard);
+        case receive_phase::head_pending:
+        case receive_phase::informational:
+        case receive_phase::trailers:
+            return tl::unexpected(binary_data_rejection::invalid_message);
+    }
+    std::terminate();
+}
+
+bool binary_stream_state::receive_trailers() noexcept {
+    if (!receiving_content() || !remote_content_.terminal_length_valid()) {
+        return false;
+    }
+    receive_ = receive_phase::trailers;
+    return true;
+}
+
+binary_read_end binary_stream_state::finish_read() noexcept {
+    if (!read_open() || !received_head() || (receive_ == receive_phase::content && !remote_content_.terminal_length_valid())) {
+        return binary_read_end::invalid_message;
+    }
+    read_ = read_state::ended;
+    if (receive_ == receive_phase::connect_pending || receive_ == receive_phase::rejected_connect) {
+        // Acceptance publishes the deferred FIN; rejection never does.
+        return binary_read_end::silent;
+    }
+    return tunnel_established() ? binary_read_end::tunnel : binary_read_end::message;
+}
+
+}  // namespace ruvia::detail

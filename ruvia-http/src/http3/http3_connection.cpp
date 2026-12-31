@@ -336,7 +336,7 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
     try {
         const auto* existing = (*native_id & 3) == 0 ? impl_->find_stream(*native_id) : nullptr;
         const bool track_bidi = impl_->role_ == http_connection_role::server || existing != nullptr;
-        const bool read_aborted = existing != nullptr && existing->read_aborted();
+        const bool read_aborted = existing != nullptr && existing->message_.read_aborted();
         inspector_error = impl_->raw_header_inspector_.inspect_stream(*native_id, bytes, track_bidi, read_aborted);
     } catch (const std::bad_alloc&) {
         (void)impl_->fail(NGHTTP3_ERR_NOMEM);
@@ -400,7 +400,10 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
 }
 
 std::optional<http3_event> http3_connection::next_event() & {
-    return impl_->events_.next([](auto&& event) noexcept {
+    const auto lookup = [this](http_stream_id id) {
+        return impl_->find_stream(static_cast<std::int64_t>(id));
+    };
+    return impl_->events_.next(lookup, [](auto&& event) noexcept {
         return http3_event(std::move(event));
     });
 }
@@ -650,7 +653,7 @@ http3_transport_result http3_connection::read_datagram(std::span<const std::byte
     }
     const auto id = parsed->value_ * 4;
     const auto* stream = impl_->find_stream(static_cast<std::int64_t>(id));
-    if (stream != nullptr && !stream->read_aborted() && (stream->received_head() || (impl_->role_ == http_connection_role::client && stream->head_submitted()))) {
+    if (stream != nullptr && !stream->message_.read_aborted() && (stream->message_.received_head() || (impl_->role_ == http_connection_role::client && stream->message_.head_submitted()))) {
         const auto content = payload.subspan(parsed->encoded_bytes_);
         impl_->events_.push(http3_event(http3_datagram_event(id, content, impl_->own_data_events_)));
     }
@@ -884,7 +887,7 @@ http3_transport_status http3_connection::shutdown_stream_write(http_stream_id st
         if (!stream->abort_source_) {
             stream->abort_source_ = peer_error.has_value() ? http_stream_close_source::peer : http_stream_close_source::local;
         }
-        read_open = stream->read_open_on_transport();
+        read_open = stream->message_.read_open();
     } else {
         nghttp3_conn_shutdown_stream_write(impl_->connection_.get(), *native_id);
     }

@@ -651,17 +651,19 @@ TEST(Ruvia, http3_websocket_extended_connect_budget_and_round_trip) {
         const auto val = peers.server_.validate_websocket_handshake(0, req);
         ASSERT_TRUE(val.has_value());
         constexpr std::string_view name = "x-budget";
-        constexpr auto exact_size = ruvia::max_http_header_bytes - name.size() - std::string_view(":status").size() - std::string_view("200").size() - 2U * 32U;
+        constexpr std::string_view date = "Sun, 06 Nov 1994 08:49:37 GMT";
+        constexpr auto exact_size = ruvia::max_http_header_bytes - name.size() - std::string_view(":status").size() - std::string_view("200").size() - std::string_view("date").size() - date.size() - 3U * 32U;
         const std::string value(exact_size + 1, 'a');
         const std::array over{ruvia::http_header_view{name, value}};
-        EXPECT_TRUE(rejected_with(peers.server_.submit_websocket_handshake(0, req, val, {.response_headers_ = over}), ruvia::http_response_head_error::invalid_message));
-        const std::array fits{ruvia::http_header_view{name, std::string_view(value.data(), exact_size)}};
-        ASSERT_TRUE(peers.server_.submit_websocket_handshake(0, req, val, {.response_headers_ = fits}).has_value());
+        EXPECT_TRUE(rejected_with(peers.server_.submit_websocket_handshake(0, req, val, {.response_headers_ = over}, 0), ruvia::http_response_head_error::invalid_message));
+        const std::array fits{ruvia::http_header_view{name, std::string_view(value.data(), exact_size)}, ruvia::http_header_view{"Date", date}};
+        ASSERT_TRUE(peers.server_.submit_websocket_handshake(0, req, val, {.response_headers_ = fits}, 0).has_value());
         http3_event_log client;
         ASSERT_TRUE(peers.to_client(client));
         EXPECT_EQ(client.headers_[0].status_->value(), 200);
         EXPECT_FALSE(client.headers_[0].field("content-length") || client.headers_[0].field("sec-websocket-accept"));
         EXPECT_EQ(client.headers_[0].field(name), std::string_view(value.data(), exact_size));
+        EXPECT_EQ(client.headers_[0].field("date"), date);
     }
     // 2. Client negotiation convenience API round-trips subprotocol & tunnel close.
     {
@@ -711,7 +713,26 @@ TEST(Ruvia, http3_websocket_extended_connect_budget_and_round_trip) {
     }
 }
 
-TEST(Ruvia, http3_websocket_bootstrap_requires_a_pending_open_stream) {
+TEST(Ruvia, http3_websocket_acceptance_queues_fin_after_optimistic_close_data) {
+    http3_peers peers({.enable_connect_protocol_ = true});
+    ASSERT_TRUE(peers.exchange_settings());
+    constexpr std::string_view close_frame("\x88\x82\x00\x00\x00\x00\x03\xe8", 8);
+    const auto wire = wire_headers({{":method", "CONNECT"}, {":protocol", "websocket"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/ws"}, {"sec-websocket-version", "13"}}) + wire_data(close_frame);
+    ASSERT_EQ(peers.server_.read_stream(0, ruvia::as_bytes(wire), ruvia::http_stream_end::end_stream, peers.timestamp_++).status_, ruvia::http3_transport_status::accepted);
+    const auto event = peers.server_.next_event();
+    ASSERT_TRUE(event && event->request_head());
+    const auto request = event->request_head()->build_request();
+    const auto validation = peers.server_.validate_websocket_handshake(0, request);
+    ASSERT_TRUE(validation);
+    ASSERT_TRUE(peers.server_.submit_websocket_handshake(0, request, validation));
+    http3_event_log log;
+    drain_events(peers.server_, log);
+    EXPECT_EQ(log.sequence_, "DE");
+    EXPECT_EQ(log.data(0), close_frame);
+    EXPECT_TRUE(log.tunnel_ended(0));
+}
+
+TEST(Ruvia, http3_websocket_bootstrap_rejects_bare_fin_reset_stop_or_an_answered_request) {
     enum class cause_t : std::uint8_t { fin_with_head,
         fin_after_head,
         receive_reset,

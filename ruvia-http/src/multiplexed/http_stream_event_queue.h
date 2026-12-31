@@ -8,10 +8,14 @@
 #include <vector>
 
 #include "fields/http_field_text.h"
+#include "multiplexed/http_binary_message.h"
+#include "multiplexed/http_binary_stream.h"
 #include "ruvia/detail/http_multiplexed_stream_access.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_multiplexed_stream.h"
+#include "ruvia/http_request_expectation.h"
+#include "ruvia/http_response_body.h"
 
 namespace ruvia::detail {
 
@@ -48,22 +52,78 @@ public:
         chunks_.push(std::move(chunk));
     }
 
-    // A real trailer section retains its original budget even if every
-    // field was filtered out. Only an absent section takes this path.
-    void push_message_end(http_stream_id id, http_message_content_semantics semantics) {
-        // A head immediately followed by FIN needs only one wire position.
-        // Keep the ID explicit: adjacent events can belong to different streams.
-        if (!events_.empty() && events_.back().position_ + 1 == batch_size() && !events_.back().end_semantics_) {
+    [[nodiscard]] binary_response_result receive_response_head(http_stream_id id, binary_stream_state& stream, binary_response_head_decoder& decoder, bool ended, http_multiplex_progress_tracker& progress) {
+        if (stream.received_head()) {
+            return binary_response_result::invalid_message;
+        }
+        if (decoder.is_informational()) {
+            auto head = decoder.finalize_informational(ended);
+            if (!head) {
+                return binary_response_result::invalid_message;
+            }
+            const auto signal = stream.content_signal(head->status());
+            push_payload(http_stream_event_access::make<http_stream_informational_head_event>(id, std::move(*head), signal));
+            stream.receive_informational(signal);
+            if (signal) {
+                progress.mark_stream(id);
+            }
+            return binary_response_result::informational;
+        }
+        auto response = decoder.finalize_final(ended);
+        if (!response) {
+            return binary_response_result::invalid_message;
+        }
+        const auto signal = stream.content_signal(response->head_.status());
+        push_payload(http_stream_event_access::make<http_stream_response_head_event>(id, std::move(response->head_), signal, ended));
+        progress.mark_stream(id);
+        return stream.receive_final_response(response->content_, decoder.content_semantics() == http_response_content_semantics::connect_tunnel);
+    }
+
+    // Reserve before submitting an irreversible native header block. The
+    // corresponding commit can only append one signal, after all earlier DATA.
+    void reserve_connect_acceptance(const binary_stream_state& stream) {
+        if (stream.read_ended()) {
+            reserve_signals(1);
+        }
+    }
+
+    void accept_connect(http_stream_id id, binary_stream_state& stream) {
+        stream.accept_connect();
+        if (stream.read_ended()) {
+            push(http_stream_event_access::make<http_stream_tunnel_end_event>(id));
+        }
+    }
+
+    [[nodiscard]] bool finish_read(http_stream_id id, binary_stream_state& stream, binary_trailer_decoder* trailers = nullptr) {
+        switch (stream.finish_read()) {
+            case binary_read_end::invalid_message:
+                return false;
+            case binary_read_end::silent:
+                return true;
+            case binary_read_end::tunnel:
+                push(http_stream_event_access::make<http_stream_tunnel_end_event>(id));
+                return true;
+            case binary_read_end::message:
+                break;
+        }
+        const auto semantics = stream.content_semantics();
+        if (trailers != nullptr) {
+            // Preserve the original budget even when all fields were filtered.
+            push_payload(http_stream_event_access::make<http_stream_message_end_event>(id, std::move(trailers->fields_), semantics, trailers->budget_));
+        } else if (!events_.empty() && events_.back().position_ + 1 == batch_size() && !events_.back().end_semantics_) {
+            // A head immediately followed by FIN needs only one wire position.
+            // Adjacent events can belong to different streams.
             auto& last = events_.back();
             last.end_stream_id_ = id;
             last.end_semantics_ = semantics;
-            return;
+        } else {
+            push(message_end{id, semantics});
         }
-        push(message_end{id, semantics});
+        return true;
     }
 
-    template <typename make_event_type>
-    [[nodiscard]] std::optional<event_type> next(const make_event_type& make_event) {
+    template <typename lookup_type, typename make_event_type>
+    [[nodiscard]] std::optional<event_type> next(const lookup_type& lookup, const make_event_type& make_event) {
         std::optional<event_type> result;
         const auto count = batch_size();
         if (count == 0) {
@@ -78,6 +138,14 @@ public:
                 deliver_end(entry.end_stream_id_, *entry.end_semantics_);
             } else {
                 result.emplace(std::move(entry.event_));
+                // Only the Expect decision follows batched input. The initial
+                // HEADERS flags and already queued DATA/trailers are immutable.
+                if (auto* head = result->request_head(); head && head->content() == http_request_content_indication::will_follow) {
+                    const auto* stream = lookup(head->stream_id());
+                    if (!stream || !stream->message_.request_content_pending()) {
+                        http_stream_request_head_access::mark_content_complete(*head);
+                    }
+                }
                 if (entry.end_semantics_) {
                     // Keep this slot current until both deliveries are complete.
                     entry.payload_delivered_ = true;
@@ -111,6 +179,11 @@ public:
     }
 
 private:
+    template <typename payload_type>
+    void push_payload(payload_type&& payload) {
+        push(http_stream_event_access::make<event_type>(std::forward<payload_type>(payload)));
+    }
+
     struct ordered_event final {
         std::size_t position_;
         event_type event_;

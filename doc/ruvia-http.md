@@ -8660,7 +8660,7 @@ public:
 
 - `http2_request_pseudo_header`：记录 HTTP/2 线上伪首部解码顺序（`method`、`scheme`、`authority`、`path`、`protocol`）。
 - `http_stream_request_view`：经 `http_stream_request_head_event::request_view()` 取得的伪首部借用视图（`method_`、`scheme_`、`path_`、`authority_`、`protocol_` 与 `pseudo_header_order_`）。`pseudo_header_order_` 仅在 HTTP/2 入站请求中记录线上实际出现的伪首部顺序（RFC 9113 §8.3，不补入由 `Host` 推导的 authority）；HTTP/3 与本地合成的 HTTP/2 推送请求中为空。
-- `http_stream_request_snapshot`：服务端请求头的状态快照。`content_` 为请求内容指示（HTTP/2 在 `next_event()` 取出时按当前核心接收状态刷新，同批已收齐内容时读作 `no_content` 以按 RFC 9110 §10.1.1 省略 `100 Continue`）；`declared_content_length_` 为允许的声明 `Content-Length`（`std::optional<std::uint64_t>`）；`priority_update_` 为此时最近一次合法的 RFC 9218 `PRIORITY_UPDATE` 字段；`body_open_` 在发布时固定，表示初始 HEADERS 后对端发送半边仍有消息正文；`connect_pending_` 表示 CONNECT / Extended CONNECT 等待接受或拒绝；`initial_end_stream_` 保存初始 HEADERS 的 `END_STREAM` / `FIN` 位（含 CONNECT），不随后续帧改变。
+- `http_stream_request_snapshot`：服务端请求头的状态快照。HTTP/2 与 HTTP/3 都在 `next_event()` 取出请求头时按接收进度刷新 `content_`：若声明的正文已收齐或正文已结束，返回 `no_content`，`expectation_plan()` 不再建议发送 `100 Continue`（RFC 9110 §10.1.1）。这不跳过已排队的 DATA 或 Trailer。`declared_content_length_` 保存声明的 `Content-Length`（`std::optional<std::uint64_t>`）；`priority_update_` 保存最近一次合法的 RFC 9218 `PRIORITY_UPDATE` 字段；`body_open_` 表示初始 HEADERS 是否打开普通消息正文，`connect_pending_` 表示 CONNECT / Extended CONNECT 等待接受或拒绝，`initial_end_stream_` 保存初始 HEADERS 的 `END_STREAM` / `FIN` 位（含 CONNECT）。这些初始标志不随后续帧改变。
 
 | 事件类型 | 成员与语义 |
 | --- | --- |
@@ -8669,7 +8669,7 @@ public:
 | `http_stream_response_head_event` | 客户端：最终响应头。字段为已校验的常规字段；头内保留原始三位状态码（`received_status()`），`status()` 按 RFC 9110 §15 处理（600..999 视作 500）。`request_content_signal()` 在请求内容仍等待 `100 (Continue)` 时到达最终头则为 `exchange_complete`。`stream_ended()`：HEADERS 帧本身结束了流，之后没有内容或隧道 DATA；该值在发布时固定，之后结束流的帧不会设置它 |
 | `http_stream_data_event` | 一条流的 DATA 载荷，HTTP/2 与 HTTP/3 均经运行期 `kind()` 区分正文（`message`）与 CONNECT 隧道字节（`tunnel`）。`bytes()` / `text()` 默认借用产生该事件的引擎输入，开启 `http3_codec_options::own_data_events_` 时拥有字节；`take_bytes() &&` / `take_text() &&` 提取内容。凭证仅经右值 `std::move(ev).take_credit()` 移出（左值 `take_credit() & = delete`）；移动赋值会归还目标对象中未取走的凭证 |
 | `http_stream_message_end_event` | 对端正常结束普通请求或响应消息的发送半边（不含 CONNECT 隧道，隧道结束由 `http_stream_tunnel_end_event` 独立发布）。`trailers()` 返回 `const http_header_block&` 形式的结束前 Trailer 节，无则为空，字段名小写（RFC 9113 §8.2.2、RFC 9114 §4.2）。客户端收到的是已校验字段，且 RFC 9110 §6.5.1 禁止出现在响应 Trailer 中的字段已被丢弃；服务端应交给 `http_request_trailers::append_received()`（见 [`"ruvia/http_request.h"`](#api-http-request-h)）。引用借用事件，事件移动、销毁或 `take_trailers()` 移出后失效。`content_semantics()` 见下表 |
-| `http_stream_tunnel_end_event` | HTTP/2 与 HTTP/3 共用：对端以 `END_STREAM` / `FIN` 正常结束 CONNECT / Extended CONNECT 隧道的接收方向；可复制与移动构造，不可赋值，`stream_id()` 返回流号 |
+| `http_stream_tunnel_end_event` | 对端以 `END_STREAM` / `FIN` 正常结束已建立隧道的发送半边。若 FIN 先于服务端决定到达，仅在接受后、所有先到的隧道 DATA 之后发布一次；拒绝或中断不产生此事件。`stream_id()` 返回流号 |
 | `http_stream_closed_event` | **仅在流异常中止时发布**（reset / STOP_SENDING / 对端 GOAWAY 排除）；HTTP/2 与 HTTP/3 均**永不**对正常 FIN / END_STREAM 完成发布此事件。始终携带线上协议错误码 `error_code()`（可为 `NO_ERROR` / `H3_NO_ERROR`，可用带合法枚举集合校验的 `try_http2_error()` / `try_http3_error()` 解包，未知扩展或保留码返回 `std::nullopt`）与发起端 `source()`。此后不再有事件指名该流；已报告为 request-unprocessed 的流不发布此事件 |
 | `http_stream_request_unprocessed_event` | 仅客户端：对端报告本端打开的请求未被处理，可以重试（RFC 9113 §8.7，RFC 9114 §4.1.1 与 §5.2）。仅在尚未收到任何响应头（含 `1xx`）时发布：排除该流的 GOAWAY 事件之后，或收到流级拒绝（`RST_STREAM(REFUSED_STREAM)`、`H3_REQUEST_REJECTED`）时。流级拒绝本身不关闭连接；此后不再有该流的消息事件或关闭事件。 |
 
@@ -8682,6 +8682,12 @@ public:
 | `http_stream_close_source::local` | 本端：引擎检测到的流错误或本端主动 reset |
 | `http_stream_close_source::peer` | 对端复位或停止了该流 |
 | `http_stream_close_source::peer_goaway` | 仅 HTTP/2：对端 GOAWAY 排除了服务端发起流（RFC 9113 §6.8） |
+
+**CONNECT 的双向收发**（HTTP/2 与 HTTP/3）：
+
+- 客户端等待 2xx 时不能提交非空 DATA，但可用 `finish_stream()`、不带 Trailer 的 `finish_request()` 或空的 `submit_data(..., end_stream)` 结束发送半边。2xx 不会重新打开已结束的半边；收到非 2xx 最终响应时，若发送半边仍开着，引擎自动提交空 FIN。HTTP/2 的空 DATA 仍受发送窗口限制。
+- 服务端用 `submit_connect_response_head()` 或 `submit_websocket_handshake()` 接受，用普通最终响应头拒绝。决定前的乐观 DATA 以 `kind() == tunnel` 交付；持有其额度凭证直到消费或丢弃。拒绝后新到的 DATA 直接丢弃并归还额度。正常 FIN 只结束一个方向，另一方向仍可发送。
+- CONNECT 请求和已建立隧道均不能携带 Trailer；非 2xx 响应按普通消息处理。WebSocket 引导不接受没有隧道数据的提前 FIN；若 FIN 前已收到隧道 DATA（例如关闭帧），仍可完成握手并按顺序读取这些事件。
 
 #### 11.1.4 排空状态词汇
 
@@ -9208,7 +9214,7 @@ DATA 提交（双角色）：
 服务端响应与推送：
 
 - `submit_interim_response_head(stream_id, response)`：提交 1xx 临时响应（[`http_interim_response_head`](#api-http-response-h)）。
-- `submit_connect_response_head(stream_id, response, generated_date = std::nullopt)`：接受（2xx）或拒绝 CONNECT。服务端在接受/拒绝之前收到的 DATA（RFC 9113 §8.5；按 RFC 9298 §5 及 RFC 9931 的更新属乐观数据）以 `http_stream_data_event`（`kind() == http_stream_data_kind::tunnel`）发布，其凭证由所有者持有到接受后消费这些字节；2xx 接受（经此方法或 `submit_websocket_handshake()`）后，`tunnel_end` 只在这些事件之后发布。非 2xx 响应之后到达的 DATA 被丢弃并归还其额度，流以 `RST_STREAM(NO_ERROR)` 结束。RFC 8441 `:protocol websocket` 的提前 DATA 同样处理（RFC 6455 §4.1 的等待规则只约束客户端）。已建立隧道上的未知扩展帧被丢弃（RFC 9113 §5.5），ALTSVC 与 ORIGIN 也被忽略（RFC 7838 §4、RFC 8336 §2.1）。
+- `submit_connect_response_head(stream_id, response, generated_date = std::nullopt)`：仅用无正文、无 `Content-Length`、无 `Transfer-Encoding` 的 2xx 响应接受 CONNECT（RFC 9113 §8.5）。拒绝时使用普通最终响应头。乐观 DATA 与半关闭规则见[共享流事件](#api-http-multiplexed-stream-h)。已建立隧道上的未知扩展帧被丢弃（RFC 9113 §5.5），ALTSVC 与 ORIGIN 也被忽略（RFC 7838 §4、RFC 8336 §2.1）。
 - `validate_websocket_handshake(stream_id, request, options)`：依据已解码的流状态与语义请求校验 RFC 8441 Extended CONNECT WebSocket 引导；`request` 须在调用期间存活。流不存在，或不是等待接受的 Extended CONNECT WebSocket 流时，返回 `websocket_handshake_error::invalid_request`。结果类型见 [`"ruvia/websocket_handshake_common.h"`](#api-websocket-handshake-common-h)。
 - `submit_websocket_handshake(stream_id, request, validation, options, generated_date = std::nullopt)`：以校验结果提交 2xx 握手响应，成功返回 `websocket_extended_connect_negotiation`，失败返回 `http_response_head_error`。
 - `submit_response_head(stream_id, response, write_plan, generated_date = std::nullopt)`：只提交缓冲响应的最终头；返回已提交的 [`http_buffered_response_write_plan`](#api-http-response-body-h)，告知剩余多少表示需要以 DATA 或文件输出。
@@ -9216,7 +9222,7 @@ DATA 提交（双角色）：
   - 上述四个响应头入口在响应无显式 `Date` 且调用方传入 `generated_date` 时生成 IMF-fixdate `date` 字段，`std::nullopt` 时不生成（协议层无时钟）。
   - 两种最终头提交都以 `invalid_message` 拒绝连接专用字段（RFC 9113 §8.2.2），唯一例外是值恰为 `chunked` 的 `Transfer-Encoding`（忽略 OWS 与 ASCII 大小写）：它是 HTTP/1 也会替换的分帧提示，HTTP/2 写入器将其省略。重复的 `Priority` 字段合成一个结构化字段字典，合法的响应参数覆盖对应的请求调度值。
 - `finish_response(stream_id, trailers)`：全部正文已被消费后调用；返回前编码 Trailer，此后字段存储可释放。内容未达 `Content-Length` 或 Trailer 超过本地字段节 64 KiB 上限（每字段计名称和值的字节数另加 32，RFC 9113 §6.5.2）时，返回 `invalid_message`，不关闭发送半边。无 Trailer 时按 `finish_request()` 的窗口规则可能返回 `backpressured`。
-- `finish_stream(stream_id)`：任一角色不带 Trailer 地结束打开的发送半边（请求内容、响应内容或已建立隧道），结果同无 Trailer 的 `finish_request()`；没有打开发送半边的流抛 `std::logic_error`。
+- `finish_stream(stream_id)`：任一角色不带 Trailer 地结束打开的发送半边（包括客户端仍在等待响应的 CONNECT），结果同无 Trailer 的 `finish_request()`；没有打开发送半边的流抛 `std::logic_error`。
 - `submit_push_request(associated_stream_id, request)`：服务端推送（[RFC 9113 §8.4](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.4)）；`request` 必须是带 authority、无内容的常规 GET 或 HEAD。PUSH_PROMISE 只预留流，不计入对端 `SETTINGS_MAX_CONCURRENT_STREAMS`，即使对端上限为 0 也可预留（§5.1.2、§8.4.2）。首次响应 HEADERS（含 1xx）须有并发空位，否则临时头返回 `peer_capability_unavailable`、最终头返回 `peer_stream_limit_reached`，承诺仍可在有空位后应答。成功提交承诺返回用于产生响应的独立服务端请求头 [`http_stream_request_head_event`](#api-http-multiplexed-stream-h)；取消未应答的承诺使用 `submit_reset()`。
 
 控制帧与通告：
@@ -9604,7 +9610,7 @@ public:
   - `http_stream_informational_head_event` / `http_stream_response_head_event`（客户端）：`head()` / `take_head()` 交出 [`http_client_response_head`](#api-http-client-response-head-h)；`request_content_signal()` 对带 `Expect: 100-continue` 的请求在首个 100 给出 `continue_`，在仍等待 100 时到达的最终头给出 `exchange_complete`；`stream_ended()` 表示最终 HEADERS 已结束流。600–999 按 5xx 处理，101 被拒绝；官方 nghttp3 在应用回调前即拒绝 000–099 的状态码。
   - `http_stream_data_event`：开启 `own_data_events_` 时拥有字节；关闭时，直接解码的 DATA 借用 `read_stream()` 的输入，QPACK 解阻后补交付的 DATA 仍由事件拥有。CONNECT 隧道字节以 `kind() == http_stream_data_kind::tunnel` 交付。`std::move(ev).take_credit()` 交出 `http_received_data_credit`，其析构归还接收额度；消费方应持有到真正读完正文。
   - `http_stream_message_end_event`：普通请求或响应的对端发送半边正常结束时发布（CONNECT 隧道接收方向结束改发 `http_stream_tunnel_end_event`）。`trailers()` 借用事件自身存储；无 Trailer 时为空。客户端收到的 Trailer 已验证并丢弃仅违反发送方 trailer 限制的字段；服务端收到解码后的普通 trailer 字段（nghttp3 拒绝 trailer 中的伪首部，RFC 9114 §4.3），交 `http_request_trailers::append_received()` 吸收。
-  - `http_stream_tunnel_end_event`（经 `tunnel_end()` 取得）：对端以 `FIN` 正常结束 CONNECT / Extended CONNECT 隧道的接收方向。
+  - `http_stream_tunnel_end_event`（经 `tunnel_end()` 取得）：对端正常结束已建立隧道的发送半边。服务端接受 CONNECT 时也可能有先前收到的 FIN 等待交付，提交成功后应继续排空事件，见[共享流事件](#api-http-multiplexed-stream-h)。
   - `http_stream_closed_event`：**仅当 QUIC 异常退役该流（任一半边携带应用错误码）时发布一次**，从不对正常 FIN+FIN 关闭或已报告 `http_stream_request_unprocessed_event` 的流发布；可通过 `try_http3_error()` 解包已定义错误码（未知码见 `error_code()`），`source()` 报告 `local` 或 `peer`。此后该流 ID 不得再用于任何提交。
   - `http_stream_request_unprocessed_event`（客户端）：只为尚未收到任何响应头（含 `1xx`）的流发布。GOAWAY 排除的流在 `http3_goaway_event` 之后按流号升序报告；也报告以 `H3_REQUEST_REJECTED` 拒绝的流（RFC 9114 §4.1.1、§5.2）。编解码器只为该流仍开启的方向排队本地 `H3_REQUEST_CANCELLED` 传输动作；之后不再发布该流的消息或关闭事件。
 - `http3_transport_action` / `http3_transport_action_origin` / `http3_transport_action_event`：
@@ -9887,9 +9893,9 @@ public:
 | `submit_streaming_response_head(stream_id, response, trailer_intent, generated_date = std::nullopt)` | 流式最终头：应用给出的 Content-Length 成为精确内容总量，否则内容无界。HEAD 请求、204、304 等抑制正文的响应随头结束流。请求方法使用该流收到的 `:method`，不由调用方传入。`generated_date` 语义同上。 |
 | `submit_interim_response_head(stream_id, response)` | 最终头之前的 1xx 响应（§4.1）；字段节超出本地或对端上限返回 `invalid_message`。 |
 | `finish_response(stream_id, trailers)` | 结束流式响应：空字段节仅结束内容，否则作为尾随 HEADERS 帧发送；内容未开启时抛 `std::logic_error`。 |
-| `submit_connect_response_head(stream_id, response, generated_date = std::nullopt)` | 以不分帧内容的 2xx 头（无 Content-Length、无 Transfer-Encoding、无正文）接受 CONNECT（§4.4）或 extended CONNECT（RFC 9220）；之后流双向开启，隧道字节作为 DATA 传输（`submit_data()`、`finish_stream()`）。其他应答用 `submit_response_head()`。该流未收到 CONNECT 头或已应答返回 `invalid_state`；头不能接受隧道返回 `invalid_message`。 |
-| `validate_websocket_handshake(stream_id, request, options)` | 校验 RFC 9220 extended CONNECT WebSocket 引导：该流收到了 `:protocol websocket` 的 CONNECT 头、流保持开启且未声明内容，且 `request` 带可接受的 `Sec-WebSocket-*` 字段。`request` 只需在调用期间存活。 |
-| `submit_websocket_handshake(stream_id, request, validation, options, generated_date = std::nullopt)` | 接受经 `validate_websocket_handshake()` 验证的引导。提交时流仍须双向开放且等待引导响应；验证不会保留提交资格。200 头携带协商的子协议与 permessage-deflate 参数，流随后成为隧道。成功返回 `websocket_extended_connect_negotiation`。 |
+| `submit_connect_response_head(stream_id, response, generated_date = std::nullopt)` | 以无 Content-Length、无 Transfer-Encoding、无正文的 2xx 头接受 CONNECT（§4.4）或 extended CONNECT（RFC 9220）。仍开放的方向可传输隧道 DATA。其他应答使用普通最终响应头。该流未收到 CONNECT 头或已应答返回 `invalid_state`；头不能接受隧道返回 `invalid_message`。 |
+| `validate_websocket_handshake(stream_id, request, options)` | 校验 RFC 9220 extended CONNECT WebSocket 引导：该流收到了 `:protocol websocket` 的 CONNECT 头，满足[共享半关闭规则](#api-http-multiplexed-stream-h)，且 `request` 带可接受的 `Sec-WebSocket-*` 字段。`request` 只需在调用期间存活。 |
+| `submit_websocket_handshake(stream_id, request, validation, options, generated_date = std::nullopt)` | 接受经 `validate_websocket_handshake()` 验证的引导。提交时重新检查该流仍在等待引导响应且符合握手条件；验证不会保留提交资格。200 头携带协商的子协议与 permessage-deflate 参数，流随后成为隧道。成功返回 `websocket_extended_connect_negotiation`。 |
 
 **互操作限制**：nghttp3 1.19.0 会拒收 HTTP/3 客户端收到的 `204` CONNECT 响应之后的隧道 DATA；RFC 9114 §4.4 规定所有 2xx 都开启隧道。与该版本互通时，接受 CONNECT 请用 `200`。
 

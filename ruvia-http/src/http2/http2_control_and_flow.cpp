@@ -116,10 +116,10 @@ void http2_engine::retire_stream_if_complete(http2_stream_state& stream) noexcep
     if (stream.release_local_concurrency_slot()) {
         --active_peer_request_streams_;
     }
-    if (stream.remote_head_pending()) {
-        return;
-    }
     if (!stream.is_aborted()) {
+        if (!stream.message_.received_head()) {
+            return;
+        }
         abuse_budgets_.refund_completed_stream();
     }
     if (stream.window_debt() == 0 && !stream.owner_reset_pending()) {
@@ -135,7 +135,7 @@ bool http2_engine::close_stream(http2_stream_state* stream, http_stream_close_so
         header_block_.reset();
     }
     const auto stream_id = stream->id();
-    stream->abort();
+    stream->message_.abort_read();
     progress_.mark_stream(stream_id);
     retire_stream_if_complete(*stream);
     if (notification == close_notification_type::emit_event) {

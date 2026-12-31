@@ -91,18 +91,12 @@ void http2_engine::send_data(std::uint32_t stream_id, std::string_view bytes, ht
 }
 
 void http2_engine::commit_connect_response_head(http2_stream_state& stream, std::span<const nghttp2_nv> fields, const http_response_headers* headers) {
-    const bool terminal_remote_half = stream.peer_half_closed();
-    if (terminal_remote_half) {
-        events_.reserve_signals(1);
-    }
+    events_.reserve_connect_acceptance(stream.message_);
     if (headers != nullptr) {
         apply_response_priority(stream, *headers);
     }
     submit_header_frames(stream, fields, http_stream_end::keep_open);
-    stream.accept_connect();
-    if (terminal_remote_half) {
-        events_.push(http_stream_event_access::make<http_stream_tunnel_end_event>(stream.id()));
-    }
+    events_.accept_connect(stream.id(), stream.message_);
     flush_session();
 }
 
@@ -110,7 +104,7 @@ std::optional<http_response_head_error> http2_engine::response_head_admission_er
     if (stream == nullptr) {
         return http_response_head_error::closed;
     }
-    if (role_ != http_connection_role::server || stream->remote_head_pending() || stream->local_send() != http2_send_phase::head_pending || (status.is_successful() && stream->is_connect())) {
+    if (role_ != http_connection_role::server || !stream->message_.can_respond(status)) {
         return http_response_head_error::invalid_state;
     }
     if (stream->push_reservation() == http2_push_reservation::local && active_local_request_streams_ >= peer_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS)) {
@@ -126,7 +120,7 @@ bool http2_engine::commit_final_response_head(http2_stream_state& stream, const 
     }
     apply_response_priority(stream, response.headers());
     submit_header_frames(stream, fields.nv(), plan.end_stream_);
-    stream.send_response_head(plan.end_stream_, plan.data_length());
+    stream.message_.send_response_head(plan);
     if (http_stream_ends(plan.end_stream_)) {
         retire_stream_if_complete(stream);
     }
@@ -135,26 +129,31 @@ bool http2_engine::commit_final_response_head(http2_stream_state& stream, const 
 }
 
 template <typename trailers_type>
-http_finish_status http2_engine::end_local_stream(http2_stream_state& stream, const trailers_type& trailers) {
-    if (!stream.local_content().length_complete()) {
-        return http_finish_status::invalid_message;
+http_finish_status http2_engine::end_local_stream(http_stream_id stream_id, const trailers_type& trailers) {
+    const auto native_id = try_http2_stream_id(stream_id);
+    auto* stream = native_id ? find_outbound_stream(*native_id) : nullptr;
+    if (stream == nullptr) {
+        return http_finish_status::closed;
     }
-    const auto stream_id = stream.id();
+    if (const auto status = stream->message_.check_finish(!trailers.empty()); status != http_finish_status::accepted) {
+        return status;
+    }
     if (trailers.empty()) {
-        if (native_send_window(stream_id).available_ == 0) {
+        if (native_send_window(*native_id).available_ == 0) {
             return http_finish_status::backpressured;
         }
-        stream.commit_local_end_stream();
-        retire_stream_if_complete(stream);
-        send_data(stream_id, {}, http_stream_end::end_stream);
     } else {
         http2_field_list fields;
         if (!fields.prepare_trailers(trailers, max_http_header_bytes)) {
             return http_finish_status::invalid_message;
         }
-        submit_header_frames(stream, fields.nv(), http_stream_end::end_stream);
-        stream.commit_local_end_stream();
-        retire_stream_if_complete(stream);
+        submit_header_frames(*stream, fields.nv(), http_stream_end::end_stream);
+    }
+    stream->message_.commit_data(0, http_stream_end::end_stream);
+    retire_stream_if_complete(*stream);
+    if (trailers.empty()) {
+        send_data(*native_id, {}, http_stream_end::end_stream);
+    } else {
         flush_session();
     }
     return http_finish_status::accepted;
@@ -198,7 +197,7 @@ tl::expected<http_stream_id, http_submit_status> http2_engine::submit_request_he
     if (static_cast<std::uint32_t>(submitted) != stream_id) {
         std::terminate();
     }
-    stream->send_request_head(plan);
+    stream->message_.send_request_head(plan);
     if (stream->hold_peer_concurrency_slot()) {
         ++active_local_request_streams_;
     }
@@ -213,7 +212,7 @@ namespace ruvia {
 websocket_handshake_validation_result http2_connection::validate_websocket_handshake(http_stream_id stream_id, const http_request& request, websocket_handshake_validation_options options) const noexcept {
     const auto native_id = detail::try_http2_stream_id(stream_id);
     const auto* stream = native_id ? impl_->streams_.find(*native_id) : nullptr;
-    if (stream == nullptr || !stream->websocket_connect_ready()) {
+    if (stream == nullptr || !stream->message_.websocket_connect_ready()) {
         return tl::unexpected(websocket_handshake_error::invalid_request);
     }
     return detail::validate_extended_connect_websocket_headers(request, options);
@@ -226,7 +225,7 @@ tl::expected<websocket_extended_connect_negotiation, http_response_head_error> h
     if (stream == nullptr) {
         return tl::unexpected(http_response_head_error::closed);
     }
-    if (engine.role_ != http_connection_role::server || !stream->websocket_connect_ready() || !validation.has_value()) {
+    if (engine.role_ != http_connection_role::server || !stream->message_.websocket_connect_ready() || !validation.has_value()) {
         return tl::unexpected(http_response_head_error::invalid_state);
     }
     const detail::binary_websocket_response_preparation preparation(request, options);
@@ -254,19 +253,9 @@ http_data_submit_result http2_connection::submit_data(http_stream_id stream_id, 
     if (stream == nullptr) {
         return {0, http_data_submit_status::closed};
     }
-    if (!stream->local_data_open()) {
-        throw std::logic_error("HTTP/2 stream is not open for DATA submission");
-    }
-    if (stream->local_send() == detail::http2_send_phase::request_content) {
-        if (stream->request_continue_gate().pending()) {
-            return {0, http_data_submit_status::expectation_pending};
-        }
-        if (stream->request_continue_gate().canceled()) {
-            return {0, http_data_submit_status::closed};
-        }
-    }
-    if (!stream->local_content().accepts(chunk.size(), end_stream)) {
-        return {0, http_data_submit_status::invalid_message};
+    const auto status = stream->message_.check_data(chunk.size(), end_stream);
+    if (status != http_data_submit_status::complete) {
+        return {0, status};
     }
     if (chunk.empty()) {
         if (!http_stream_ends(end_stream)) {
@@ -282,9 +271,8 @@ http_data_submit_result http2_connection::submit_data(http_stream_id stream_id, 
     const auto consumed = (std::min)({chunk.size(), max_payload_bytes, available});
     const bool complete = consumed == chunk.size();
     const auto terminal = complete ? end_stream : http_stream_end::keep_open;
-    stream->local_content().commit(consumed);
+    stream->message_.commit_data(consumed, terminal);
     if (http_stream_ends(terminal)) {
-        stream->commit_local_end_stream();
         engine.retire_stream_if_complete(*stream);
     }
     engine.send_data(*native_id, chunk.substr(0, consumed), terminal);
@@ -294,7 +282,7 @@ http_data_submit_result http2_connection::submit_data(http_stream_id stream_id, 
 http_request_content_release_status http2_connection::release_request_content(http_stream_id stream_id) noexcept {
     const auto native_id = detail::try_http2_stream_id(stream_id);
     auto* stream = native_id ? impl_->find_outbound_stream(*native_id) : nullptr;
-    return stream == nullptr ? http_request_content_release_status::closed : stream->request_continue_gate().release();
+    return stream == nullptr ? http_request_content_release_status::closed : stream->message_.release_request_content();
 }
 
 http_submit_status http2_connection::submit_connect_response_head(http_stream_id stream_id, const http_response& response, std::optional<std::time_t> generated_date) {
@@ -304,7 +292,7 @@ http_submit_status http2_connection::submit_connect_response_head(http_stream_id
     if (stream == nullptr) {
         return http_submit_status::closed;
     }
-    if (engine.role_ != http_connection_role::server || !stream->connect_response_pending()) {
+    if (engine.role_ != http_connection_role::server || !stream->message_.can_accept_connect()) {
         return http_submit_status::invalid_state;
     }
     const auto head_plan_result = detail::plan_http_binary_connect_response_head(response);
@@ -346,7 +334,7 @@ tl::expected<http_buffered_response_write_plan, http_response_head_error> http2_
     if (const auto error = engine.response_head_admission_error(stream, response.status())) {
         return tl::unexpected(*error);
     }
-    const auto head_plan_result = detail::plan_http_binary_buffered_response_head(stream->request_known_method(), write_plan, response);
+    const auto head_plan_result = detail::plan_http_binary_buffered_response_head(stream->message_.request_method(), write_plan, response);
     if (!head_plan_result) {
         return tl::unexpected(head_plan_result.error());
     }
@@ -363,7 +351,7 @@ tl::expected<http_response_stream_commit_plan, http_response_head_error> http2_c
     if (const auto error = engine.response_head_admission_error(stream, response.status())) {
         return tl::unexpected(*error);
     }
-    const auto prepared = detail::prepare_http_binary_streaming_response_head(stream->request_known_method(), std::move(response), trailer_intent);
+    const auto prepared = detail::prepare_http_binary_streaming_response_head(stream->message_.request_method(), std::move(response), trailer_intent);
     if (!prepared) {
         return tl::unexpected(prepared.error());
     }
@@ -374,46 +362,21 @@ tl::expected<http_response_stream_commit_plan, http_response_head_error> http2_c
 }
 
 http_finish_status http2_connection::finish_request(http_stream_id stream_id, argument_list<http_header_view> trailers) {
-    auto& engine = *impl_;
-    const auto native_id = detail::try_http2_stream_id(stream_id);
-    auto* stream = native_id ? engine.find_outbound_stream(*native_id) : nullptr;
-    if (stream == nullptr || stream->request_continue_gate().canceled()) {
-        return http_finish_status::closed;
+    if (impl_->role_ != http_connection_role::client) {
+        throw std::logic_error("HTTP/2 server stream has no request to finish");
     }
-    if (stream->local_send() != detail::http2_send_phase::request_content || !stream->request_continue_gate().open()) {
-        throw std::logic_error("HTTP/2 stream is not open for finishing request");
-    }
-    return engine.end_local_stream(*stream, trailers.span());
+    return impl_->end_local_stream(stream_id, trailers.span());
 }
 
 http_finish_status http2_connection::finish_response(http_stream_id stream_id, const http_response_trailer_section& trailers) {
-    auto& engine = *impl_;
-    const auto native_id = detail::try_http2_stream_id(stream_id);
-    auto* stream = native_id ? engine.find_outbound_stream(*native_id) : nullptr;
-    if (stream == nullptr) {
-        return http_finish_status::closed;
+    if (impl_->role_ != http_connection_role::server) {
+        throw std::logic_error("HTTP/2 client stream has no response to finish");
     }
-    if (stream->local_send() != detail::http2_send_phase::response_content) {
-        throw std::logic_error("HTTP/2 stream is not open for finishing response");
-    }
-    return engine.end_local_stream(*stream, trailers);
+    return impl_->end_local_stream(stream_id, trailers);
 }
 
 http_finish_status http2_connection::finish_stream(http_stream_id stream_id) {
-    auto& engine = *impl_;
-    const auto native_id = detail::try_http2_stream_id(stream_id);
-    auto* stream = native_id ? engine.find_outbound_stream(*native_id) : nullptr;
-    if (stream == nullptr) {
-        return http_finish_status::closed;
-    }
-    const bool request_content = stream->local_send() == detail::http2_send_phase::request_content;
-    if (request_content && stream->request_continue_gate().canceled()) {
-        return http_finish_status::closed;
-    }
-    if (!stream->local_data_open() || (request_content && !stream->request_continue_gate().open())) {
-        throw std::logic_error("HTTP/2 stream is not open for finishing");
-    }
-    return engine.end_local_stream(*stream, std::span<const http_header_view>{});
+    return impl_->end_local_stream(stream_id, std::span<const http_header_view>{});
 }
 
 tl::expected<http_stream_request_head_event, http2_push_submit_error> http2_connection::submit_push_request(http_stream_id associated_stream_id, const http_request_head_view& request) {
@@ -421,7 +384,7 @@ tl::expected<http_stream_request_head_event, http2_push_submit_error> http2_conn
     const auto native_id = detail::try_http2_stream_id(associated_stream_id);
     const auto* parent_value = native_id ? engine.streams_.find(*native_id) : nullptr;
     const auto promised_id = static_cast<std::uint32_t>(nghttp2_session_get_next_stream_id(engine.session_.get()));
-    if (!native_id || engine.role_ != http_connection_role::server || !engine.peer_settings_.has_value() || engine.local_connection_state_.open() == nullptr || engine.peer_goaway_ || !parent_value || parent_value->is_aborted() || (*native_id & 1U) == 0 || parent_value->remote_head_pending() || parent_value->is_connect() || parent_value->local_send() == detail::http2_send_phase::ended || promised_id > detail::http2_max_stream_id) {
+    if (!native_id || engine.role_ != http_connection_role::server || !engine.peer_settings_.has_value() || engine.local_connection_state_.open() == nullptr || engine.peer_goaway_ || !parent_value || parent_value->is_aborted() || (*native_id & 1U) == 0 || !parent_value->message_.received_head() || parent_value->message_.is_connect() || parent_value->message_.send_ended() || promised_id > detail::http2_max_stream_id) {
         return tl::unexpected(http2_push_submit_error::invalid_state);
     }
     if (engine.peer_setting(NGHTTP2_SETTINGS_ENABLE_PUSH) == 0) {
@@ -491,7 +454,7 @@ http_submit_status http2_connection::submit_alternative_service_advertisement(ht
         return http_submit_status::closed;
     }
     const auto* stream = *native_id != 0 ? engine.streams_.find(*native_id) : nullptr;
-    if (!engine.peer_settings_.has_value() || (*native_id != 0 && (stream == nullptr || stream->closed() || stream->push_reservation() == detail::http2_push_reservation::local || stream->remote_head_pending() || stream->is_connect()))) {
+    if (!engine.peer_settings_.has_value() || (*native_id != 0 && (stream == nullptr || stream->closed() || stream->push_reservation() == detail::http2_push_reservation::local || !stream->message_.received_head() || stream->message_.is_connect()))) {
         return http_submit_status::invalid_state;
     }
     const auto payload_size = http2_alternative_service_payload_size(*native_id, origin, field_value, detail::extension_payload_limit(engine.peer_setting(NGHTTP2_SETTINGS_MAX_FRAME_SIZE)));
@@ -530,7 +493,7 @@ http_submit_status http2_connection::submit_reset(http_stream_id stream_id, http
     if (engine.local_connection_state_.fatal_failure() != nullptr) {
         return engine.close_stream(stream, http_stream_close_source::local, http2_error_code::no_error, detail::http2_engine::close_notification_type::owner_already_knows) ? http_submit_status::accepted : http_submit_status::closed;
     }
-    if ((engine.role_ == http_connection_role::server && stream->remote_head_pending()) || (stream->closed() && error != http2_error_code::protocol_error)) {
+    if ((engine.role_ == http_connection_role::server && !stream->message_.received_head()) || (stream->closed() && error != http2_error_code::protocol_error)) {
         return http_submit_status::invalid_state;
     }
     try {
