@@ -35,8 +35,8 @@ struct task_group::retiring_guard final {
     bool destroyed_{false};
 };
 
-task_group::task_group(const worker_ref& worker_value) :
-    worker_(worker_value.valid() ? worker_value : throw std::invalid_argument("task scope requires a valid worker")) {}
+task_group::task_group(worker_ref worker_value) :
+    worker_(worker_value.valid() ? std::move(worker_value) : throw std::invalid_argument("task scope requires a valid worker")) {}
 
 task_group::~task_group() {
     if (active_ != 0 || std::holds_alternative<task_group_joining_type>(lifecycle_)) {

@@ -97,7 +97,7 @@ pool_lease_scheduler::pool_lease_scheduler(std::size_t pool_size, worker_ref wor
 }
 
 pool_lease_scheduler::~pool_lease_scheduler() {
-    if (reserved_acquires_ != 0 || leased_count_ != 0) {
+    if (reserved_acquires_.load(std::memory_order_acquire) != 0 || leased_count_ != 0) {
         std::terminate();
     }
 }
@@ -156,7 +156,7 @@ pool_lease_acquire_operation::pool_lease_acquire_operation(pool_lease_scheduler&
     worker_completion_node{nullptr, &run_completion},
     owner_(&owner_value),
     bounds_(std::move(options)) {
-    ++owner_->reserved_acquires_;
+    owner_->reserved_acquires_.fetch_add(1, std::memory_order_relaxed);
 }
 
 pool_lease_acquire_operation::pool_lease_acquire_operation(pool_lease_acquire_operation&& other) noexcept :
@@ -176,12 +176,18 @@ pool_lease_acquire_operation::~pool_lease_acquire_operation() {
     }
     if (owner_ != nullptr) {
         if (queued_) {
+            if (owner_->worker_.valid() && !owner_->worker_.is_current()) {
+                std::terminate();
+            }
             cancel_registrations();
         }
         if (auto unconsumed = completion_.take_ready_before_suspend(); unconsumed && unconsumed->has_value()) {
+            if (owner_->worker_.valid() && !owner_->worker_.is_current()) {
+                std::terminate();
+            }
             owner_->release(unconsumed->value());
         }
-        --owner_->reserved_acquires_;
+        owner_->reserved_acquires_.fetch_sub(1, std::memory_order_release);
     }
 }
 

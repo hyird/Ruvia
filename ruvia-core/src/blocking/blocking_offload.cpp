@@ -39,8 +39,6 @@ namespace {
             return "blocking operation timed out";
         case blocking_status::unavailable:
             return "worker has no blocking pool";
-        case blocking_status::moved_from:
-            return "blocking result has been moved from";
     }
     return "unknown";
 }
@@ -382,10 +380,6 @@ namespace {
     const bool retain_io = mode == blocking_wait_mode::retained_io;
     if (retained_io != nullptr) {
         if (!retained_io_available(*retained_io) || retained_io_worker(*retained_io).id() != worker_value.id() || !deadline.deadline()) {
-            return reject(blocking_status::worker_stopping);
-        }
-    } else if (retain_io) {
-        if (!deadline.deadline() || !retained_io_available(worker_value)) {
             return reject(blocking_status::worker_stopping);
         }
     } else if (!worker_value.accepting()) {

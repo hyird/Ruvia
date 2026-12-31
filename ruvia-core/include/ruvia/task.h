@@ -566,6 +566,11 @@ namespace ruvia::detail {
 // still diagnosed by the eventual starter, not by a submission or adapter.
 struct task_start_access final {
     template <typename t_type>
+    [[nodiscard]] static bool is_empty(const task<t_type>& task_value) noexcept {
+        return task_value.raw_ == 0;
+    }
+
+    template <typename t_type>
     static void check_worker(const task<t_type>& task_value, const worker_ref* destination = nullptr) {
         if (task_value.raw_ != task<t_type>::expired_raw && task_value.is_scoped()) [[unlikely]] {
             task_value.scoped_node()->check_start_worker(destination);

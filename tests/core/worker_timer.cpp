@@ -63,14 +63,11 @@ concept timeout_equatable = requires(left_type left, right_type right) { left ==
 template <typename duration_type>
 concept supports_try_from_value = requires(duration_type value) { ruvia::operation_timeout::try_from_value(value); };
 
-static_assert(can_start_wait_bounds<ruvia::worker_ref&> && can_start_wait_bounds<const ruvia::worker_ref&>);
-static_assert(!can_start_wait_bounds<ruvia::worker_ref&&> && !can_start_wait_bounds<const ruvia::worker_ref&&>);
+static_assert(can_start_wait_bounds<ruvia::worker_ref&> && can_start_wait_bounds<const ruvia::worker_ref&> && can_start_wait_bounds<ruvia::worker_ref&&>);
 static_assert(can_borrow_wait_token<ruvia::wait_bounds&> && can_borrow_wait_token<const ruvia::wait_bounds&>);
 static_assert(!can_borrow_wait_token<ruvia::wait_bounds&&> && !can_borrow_wait_token<const ruvia::wait_bounds&&>);
-static_assert(can_sleep_for<ruvia::worker_ref&> && can_sleep_for<const ruvia::worker_ref&> && can_sleep_for<const ruvia::worker_ref&, ruvia::stop_token>);
-static_assert(!can_sleep_for<ruvia::worker_ref&&> && !can_sleep_for<const ruvia::worker_ref&&> && !can_sleep_for<const ruvia::worker_ref&&, ruvia::stop_token>);
-static_assert(can_sleep_until<ruvia::worker_ref&> && can_sleep_until<const ruvia::worker_ref&> && can_sleep_until<const ruvia::worker_ref&, ruvia::stop_token>);
-static_assert(!can_sleep_until<ruvia::worker_ref&&> && !can_sleep_until<const ruvia::worker_ref&&> && !can_sleep_until<const ruvia::worker_ref&&, ruvia::stop_token>);
+static_assert(can_sleep_for<ruvia::worker_ref&> && can_sleep_for<const ruvia::worker_ref&> && can_sleep_for<ruvia::worker_ref&&> && can_sleep_for<ruvia::worker_ref&&, ruvia::stop_token>);
+static_assert(can_sleep_until<ruvia::worker_ref&> && can_sleep_until<const ruvia::worker_ref&> && can_sleep_until<ruvia::worker_ref&&> && can_sleep_until<ruvia::worker_ref&&, ruvia::stop_token>);
 static_assert(!timer_schedulable_with<decltype([](status_type) {
     throw std::runtime_error("noexcept");
 })>);
@@ -92,17 +89,17 @@ static_assert(!std::is_constructible_v<ruvia::operation_timeout, std::chrono::du
 static_assert(!supports_try_from_value<std::chrono::duration<bool>> && !supports_try_from_value<std::chrono::duration<char>>);
 static_assert(!std::is_move_constructible_v<ruvia::operation_abort_source> && !std::is_move_constructible_v<ruvia::operation_abort_guard>);
 static_assert(!std::is_constructible_v<ruvia::operation_abort_guard, ruvia::operation_abort_source&&, const ruvia::worker_ref&, const ruvia::operation_options&, void*, ruvia::operation_abort_guard::interrupt_type, const char*>);
-static_assert(!std::is_constructible_v<ruvia::operation_abort_guard, ruvia::operation_abort_source&, ruvia::worker_ref&&, const ruvia::operation_options&, void*, ruvia::operation_abort_guard::interrupt_type, const char*>);
-static_assert(!std::is_constructible_v<ruvia::operation_abort_guard, ruvia::operation_abort_source&, const ruvia::worker_ref&&, const ruvia::operation_options&, void*, ruvia::operation_abort_guard::interrupt_type, const char*>);
+static_assert(std::is_constructible_v<ruvia::operation_abort_guard, ruvia::operation_abort_source&, ruvia::worker_ref&&, const ruvia::operation_options&, void*, ruvia::operation_abort_guard::interrupt_type, const char*>);
 static_assert(!ruvia::linked_operation_starter<int> && ruvia::linked_operation_starter<ruvia::task<int> (*)(const ruvia::operation_options&)>);
 
 enum class deadline_kind : std::uint8_t { read,
     write };
 
 template <typename pred_type>
-void run_until(asio::io_context& io, pred_type&& done, std::chrono::seconds limit = std::chrono::seconds(2)) {
+void run_until(ruvia::test::handoff_worker& owner, pred_type&& done, std::chrono::seconds limit = std::chrono::seconds(2)) {
+    const ruvia::event_loop_runner_guard runner(owner.attachment_);
     const auto watchdog = clock_type::now() + limit;
-    while (!done() && io.run_one_until(watchdog) != 0) {
+    while (!done() && owner.io_.run_one_until(watchdog) != 0) {
     }
 }
 
@@ -279,23 +276,6 @@ TEST(Ruvia, operation_timeout_deadline_options_and_lifecycle_contracts) {
     EXPECT_FALSE(wide_dl.expired() || unlimited.constrained_by(wide).expired());
     EXPECT_GT(*wide_dl.remaining(), milliseconds::zero());
 
-    ruvia::deadline_lifecycle<deadline_kind> dl;
-    const auto t0 = clock_type::time_point{};
-    const auto t1 = t0 + seconds(1);
-    EXPECT_TRUE(dl.kind() == nullptr && !dl.expired() && !dl.take_expired());
-    dl.arm(t1, deadline_kind::read);
-    EXPECT_TRUE(dl.kind() != nullptr && *dl.kind() == deadline_kind::read && !dl.expire(t0) && !dl.expired());
-    EXPECT_EQ(dl.expire(t1), deadline_kind::read);
-    EXPECT_TRUE(dl.expired() && dl.take_expired());
-    dl.arm(t0, deadline_kind::write);
-    dl.reset();
-    EXPECT_TRUE(dl.kind() == nullptr && !dl.expired() && !dl.take_expired());
-
-    ruvia::deadline_lifecycle<> unlabelled;
-    unlabelled.arm(*wide_dl.deadline());
-    EXPECT_FALSE(unlabelled.expire(clock_type::now()).has_value());
-    EXPECT_TRUE(unlabelled.expire(clock_type::time_point::max()).has_value() && unlabelled.take_expired());
-
     // 3. override_operation_options & linked_operation_options.
     const auto early = clock_type::now() + seconds(1);
     const auto late = early + seconds(10);
@@ -410,7 +390,7 @@ TEST(Ruvia, timer_lifecycle_cancel_off_worker_and_reschedule_across_workers) {
         if (queue_stop_first) {
             owner.attachment_.run();
         } else {
-            owner.io_.run_for(std::chrono::milliseconds(15));
+            { const ruvia::event_loop_runner_guard runner(owner.attachment_); owner.io_.run_for(std::chrono::milliseconds(15)); }
             owner.attachment_.request_stop();
         }
         EXPECT_FALSE(invoked);
@@ -448,9 +428,10 @@ TEST(Ruvia, timer_lifecycle_cancel_off_worker_and_reschedule_across_workers) {
         ruvia::test::handoff_worker first, second;
         ruvia::worker_timer_registration expiring, pending;
         bool first_exp = false, second_exp = false, cancelled_rearmed = false;
-        const auto drive = [](asio::io_context& io) {
-            io.restart();
-            io.run_for(std::chrono::milliseconds(20));
+        const auto drive = [](ruvia::test::handoff_worker& w) {
+            const ruvia::event_loop_runner_guard runner(w.attachment_);
+            w.io_.restart();
+            w.io_.run_for(std::chrono::milliseconds(20));
         };
         ASSERT_TRUE(first.worker_.post([&] {
             (void)expiring.schedule(first.worker_, clock_type::now(), [&](status_type s) noexcept {
@@ -458,21 +439,21 @@ TEST(Ruvia, timer_lifecycle_cancel_off_worker_and_reschedule_across_workers) {
             });
             (void)pending.schedule(first.worker_, clock_type::now() + std::chrono::hours(1), [](status_type) noexcept {});
         }).accepted());
-        drive(first.io_);
+        drive(first);
         ASSERT_TRUE(second.worker_.post([&] {
             EXPECT_THROW((void)pending.schedule(second.worker_, clock_type::now(), [](status_type) noexcept {}), std::logic_error);
             (void)expiring.schedule(second.worker_, clock_type::now(), [&](status_type s) noexcept {
                 second_exp = s == status_type::expired;
             });
         }).accepted());
-        drive(second.io_);
+        drive(second);
         pending.cancel();
-        drive(first.io_);
+        drive(first);
         ASSERT_TRUE(second.worker_.post([&] {
             cancelled_rearmed = pending.schedule(second.worker_, clock_type::now() + std::chrono::hours(1), [](status_type) noexcept {});
             pending.cancel();
         }).accepted());
-        drive(second.io_);
+        drive(second);
         retire(first);
         retire(second);
         EXPECT_TRUE(first_exp && second_exp && cancelled_rearmed);
@@ -535,7 +516,7 @@ TEST(Ruvia, timer_self_rescheduling_yields_and_preserves_other_expirations) {
             }
         };
         asio::post(owner.io_, arm);
-        owner.io_.run();
+        owner.attachment_.run();
         retire(owner);
         EXPECT_GE(before_handler, 1);
         EXPECT_LT(before_handler, limit);
@@ -571,7 +552,7 @@ TEST(Ruvia, timer_self_rescheduling_yields_and_preserves_other_expirations) {
                 }
             });
         });
-        owner.io_.run();
+        owner.attachment_.run();
         EXPECT_EQ(order, "ABAA");
     }
 }
@@ -696,7 +677,7 @@ TEST(Ruvia, timer_reentrant_callback_moves_and_cancellation) {
                 }));
             };
         });
-        run_until(owner.io_, [&] {
+        run_until(owner, [&] {
             return survivor_res && rearm_second;
         });
         EXPECT_EQ(survivor_res, status_type::expired);
@@ -727,7 +708,7 @@ TEST(Ruvia, timer_heap_ordering_and_non_root_cancellation) {
             ASSERT_TRUE(c.schedule(owner.worker_, now + std::chrono::milliseconds(10), rec('C', now + std::chrono::milliseconds(10))));
             ASSERT_TRUE(a.schedule(owner.worker_, now - std::chrono::seconds(2), rec('A', now - std::chrono::seconds(2))));
         });
-        run_until(owner.io_, [&] {
+        run_until(owner, [&] {
             return order.size() == 4;
         });
         EXPECT_EQ(order, "ABCD");
@@ -755,7 +736,7 @@ TEST(Ruvia, timer_heap_ordering_and_non_root_cancellation) {
         std::erase_if(expected, [cancelled](char ch) {
             return cancelled.find(ch) != std::string_view::npos;
         });
-        run_until(owner.io_, [&] {
+        run_until(owner, [&] {
             return order.size() == expected.size();
         });
         EXPECT_EQ(order, expected);
@@ -777,7 +758,7 @@ TEST(Ruvia, timer_heap_ordering_and_non_root_cancellation) {
                 idle_marker = true;
             });
         });
-        owner.io_.poll();
+        owner.poll_as_runner();
         EXPECT_TRUE(idle_marker && order.empty());
         asio::post(owner.io_, [&] {
             ASSERT_TRUE(earlier.schedule(owner.worker_, clock_type::now(), [&](status_type s) noexcept {
@@ -787,7 +768,7 @@ TEST(Ruvia, timer_heap_ordering_and_non_root_cancellation) {
                 order += 'E';
             }));
         });
-        run_until(owner.io_, [&] {
+        run_until(owner, [&] {
             return !order.empty();
         });
         EXPECT_EQ(order, "E");
@@ -847,7 +828,7 @@ TEST(Ruvia, timer_rearm_ownership_and_remote_cancellation_contracts) {
                 EXPECT_FALSE(notify_rearm.registered());
             }));
         });
-        run_until(owner.io_, [&] {
+        run_until(owner, [&] {
             return order.size() == 5 && orig_n == 1;
         });
         EXPECT_EQ(order, "ABCDE");
@@ -889,7 +870,7 @@ TEST(Ruvia, timer_rearm_ownership_and_remote_cancellation_contracts) {
                 order += 'B';
             }));
         });
-        owner.io_.run_for(std::chrono::seconds(2));
+        { const ruvia::event_loop_runner_guard runner(owner.attachment_); owner.io_.run_for(std::chrono::seconds(2)); }
         EXPECT_FALSE(owner.attachment_.valid());
         EXPECT_EQ(order, "AB|C");
         EXPECT_EQ(later_c, 1);
@@ -933,7 +914,7 @@ TEST(Ruvia, timer_rearm_ownership_and_remote_cancellation_contracts) {
                 order_t += 'A';
             }));
         });
-        run_until(owner.io_, [&] {
+        run_until(owner, [&] {
             return order_d.size() == 2 && order_t.size() == 2;
         });
         retire(owner);
@@ -967,7 +948,7 @@ TEST(Ruvia, timer_rearm_ownership_and_remote_cancellation_contracts) {
                 ADD_FAILURE() << "quiet cancel ignored";
             }));
         });
-        run_until(owner.io_, [&] {
+        run_until(owner, [&] {
             return result.has_value();
         }, std::chrono::seconds(5));
         EXPECT_EQ(result, status_type::cancelled);
@@ -1035,7 +1016,10 @@ TEST(Ruvia, timer_burst_shrink_shutdown_peer_cancel_and_reattach) {
             regs[1].cancel_and_notify();
             att.request_stop();
         });
-        io.run_for(std::chrono::seconds(5));
+        {
+            const ruvia::event_loop_runner_guard runner(att);
+            io.run_for(std::chrono::seconds(5));
+        }
         ASSERT_FALSE(worker.valid());
         for (std::size_t i = 0; i < n; ++i) {
             EXPECT_FALSE(regs[i].registered());
@@ -1053,11 +1037,16 @@ TEST(Ruvia, timer_burst_shrink_shutdown_peer_cancel_and_reattach) {
             }));
             stale.cancel();
         });
-        io.run_for(std::chrono::seconds(5));
+        {
+            const ruvia::event_loop_runner_guard runner(repl);
+            io.run_for(std::chrono::seconds(5));
+        }
         EXPECT_EQ(repl_s, status_type::expired);
         repl.request_stop();
         io.restart();
-        io.run();
+        if (repl.valid()) {
+            repl.run();
+        }
     }
 }
 
@@ -1194,21 +1183,21 @@ TEST(Ruvia, operation_abort_guard_and_linked_operation_contracts) {
             const ruvia::operation_abort_guard first(source, owner.worker_, {}, &state, interrupt, "bind");
             EXPECT_FALSE(first.interrupted());
         });
-        owner.io_.poll();
+        owner.poll_as_runner();
         asio::post(other.io_, [&] {
             EXPECT_THROW((void)ruvia::operation_abort_guard(source, other.worker_, {}, &state, interrupt, "wrong"), std::logic_error);
             EXPECT_THROW((void)ruvia::operation_abort_guard(source, other.worker_, {.stop_token_ = stop.token()}, &state, interrupt, "wrong2"), std::logic_error);
             other.attachment_.request_stop();
         });
-        other.io_.run();
+        other.attachment_.run();
 
         asio::post(owner.io_, [&] {
             running.emplace(source, owner.worker_, ruvia::operation_options{.stop_token_ = stop.token()}, &state, interrupt, "stop");
         });
-        owner.io_.poll();
+        owner.poll_as_runner();
         stop.request_stop();
         EXPECT_EQ(state.calls_, 0);
-        owner.io_.poll();
+        owner.poll_as_runner();
         EXPECT_EQ(state.calls_, 1);
         EXPECT_EQ(running->cause(), ruvia::operation_abort_cause::cancelled);
 

@@ -63,7 +63,7 @@ struct attached_context final {
 // A standalone worker_runtime that exposes its loop through
 // worker_runtime::loop(); the runtime outlives every handle to the loop.
 struct borrowed_runtime final {
-    std::shared_ptr<worker_runtime::impl_type> impl_;
+    std::weak_ptr<worker_runtime::impl_type> impl_;
 };
 
 using event_loop_blocking_pool = std::variant<blocking_pool*, std::shared_ptr<blocking_pool>>;

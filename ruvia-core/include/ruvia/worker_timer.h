@@ -14,6 +14,7 @@
 #include "ruvia/stop_token.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/wait_result.h"
+#include "ruvia/worker_ref.h"
 
 namespace ruvia::detail {
 class worker_dispatcher;
@@ -22,8 +23,6 @@ struct wait_bounds_access;
 }  // namespace ruvia::detail
 
 namespace ruvia {
-
-class worker_ref;
 
 class worker_timer_cancellation final {
 public:
@@ -114,10 +113,8 @@ public:
     // until destruction. Throws std::logic_error(affinity_message) off that
     // worker and std::logic_error when started twice. A relative timeout
     // starts now.
-    void start(const worker_ref& worker, const char* affinity_message) &;
-    void start(const worker_ref&, const char*) && = delete;
-    void start(worker_ref&&, const char*) & = delete;
-    void start(const worker_ref&&, const char*) & = delete;
+    void start(worker_ref worker, const char* affinity_message) &;
+    void start(worker_ref, const char*) && = delete;
 
     [[nodiscard]] const stop_token& token() const& noexcept RUVIA_LIFETIMEBOUND {
         return token_;
@@ -165,7 +162,7 @@ private:
     std::optional<operation_timeout> timeout_;
     stop_token token_;
     operation_deadline deadline_;
-    const worker_ref* worker_{nullptr};
+    worker_ref worker_;
     worker_timer_registration timer_;
 };
 
@@ -195,15 +192,11 @@ class sleep_operation;
 // Suspend on the borrowed `worker_value` (must outlive the operation) until
 // elapsed, cancelled via stop_token, or worker_stopping. Non-positive durations
 // and past deadlines elapse immediately (unless stopped); durations saturate.
-[[nodiscard]] sleep_operation sleep_for(const worker_ref& worker_value RUVIA_LIFETIMEBOUND, timeout_duration duration, stop_token stop_token_value = {}) noexcept;
-sleep_operation sleep_for(worker_ref&&, timeout_duration, stop_token = {}) = delete;
-sleep_operation sleep_for(const worker_ref&&, timeout_duration, stop_token = {}) = delete;
-[[nodiscard]] sleep_operation sleep_until(const worker_ref& worker_value RUVIA_LIFETIMEBOUND, std::chrono::steady_clock::time_point deadline, stop_token stop_token_value = {}) noexcept;
-sleep_operation sleep_until(worker_ref&&, std::chrono::steady_clock::time_point, stop_token = {}) = delete;
-sleep_operation sleep_until(const worker_ref&&, std::chrono::steady_clock::time_point, stop_token = {}) = delete;
+[[nodiscard]] sleep_operation sleep_for(worker_ref worker_value, timeout_duration duration, stop_token stop_token_value = {}) noexcept;
+[[nodiscard]] sleep_operation sleep_until(worker_ref worker_value, std::chrono::steady_clock::time_point deadline, stop_token stop_token_value = {}) noexcept;
 
 // One sleep on the caller's worker: single-use, movable only before it is
-// awaited, and started on the borrowed worker by co_await. An empty stop token
+// awaited, and started on its bound worker by co_await. An empty stop token
 // makes it a plain timer wait; a stoppable one also cancels the timer when stop
 // is requested.
 class sleep_operation final {
@@ -220,16 +213,16 @@ public:
     [[nodiscard]] sleep_status await_resume() noexcept;
 
 private:
-    friend sleep_operation sleep_for(const worker_ref&, timeout_duration, stop_token) noexcept;
-    friend sleep_operation sleep_until(const worker_ref&, std::chrono::steady_clock::time_point, stop_token) noexcept;
+    friend sleep_operation sleep_for(worker_ref, timeout_duration, stop_token) noexcept;
+    friend sleep_operation sleep_until(worker_ref, std::chrono::steady_clock::time_point, stop_token) noexcept;
 
-    sleep_operation(const worker_ref& worker_value, operation_timeout target, stop_token stop_token_value) noexcept :
-        worker_(&worker_value),
+    sleep_operation(worker_ref worker_value, operation_timeout target, stop_token stop_token_value) noexcept :
+        worker_(std::move(worker_value)),
         bounds_({.timeout_ = target, .stop_token_ = std::move(stop_token_value)}) {}
 
     void on_end(wait_status status) noexcept;
 
-    const worker_ref* worker_;
+    worker_ref worker_;
     wait_bounds bounds_;
     std::coroutine_handle<> continuation_{};
     sleep_status result_{sleep_status::elapsed};

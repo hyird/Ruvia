@@ -849,6 +849,8 @@ event_loop_ref worker_runtime::loop() & {
     created->failure_sink_ = [weak = impl->weak_from_this()](std::exception_ptr failure) noexcept {
         if (const auto self = weak.lock()) {
             (void)self->fail(std::move(failure));
+        } else {
+            report_unhandled_failure("worker runtime", std::move(failure));
         }
     };
     {

@@ -44,10 +44,8 @@ namespace ruvia::test::runtime_worker_tests {
 
 using namespace ruvia::test::runtime_worker;
 
-static_assert(std::is_constructible_v<worker_signal, worker_ref&> && std::is_constructible_v<worker_signal, const worker_ref&>);
-static_assert(!std::is_constructible_v<worker_signal, worker_ref&&> && !std::is_constructible_v<worker_signal, const worker_ref&&>);
-static_assert(std::is_constructible_v<task_group, worker_ref&> && std::is_constructible_v<task_group, const worker_ref&>);
-static_assert(!std::is_constructible_v<task_group, worker_ref&&> && !std::is_constructible_v<task_group, const worker_ref&&>);
+static_assert(std::is_constructible_v<worker_signal, worker_ref&> && std::is_constructible_v<worker_signal, const worker_ref&> && std::is_constructible_v<worker_signal, worker_ref&&>);
+static_assert(std::is_constructible_v<task_group, worker_ref&> && std::is_constructible_v<task_group, const worker_ref&> && std::is_constructible_v<task_group, worker_ref&&>);
 
 struct task_result_source final {
     int constructions_{0}, moves_{0}, live_{0};
@@ -598,7 +596,7 @@ TEST(Ruvia, worker_cancellation_target_and_signal_contracts) {
     {
         ruvia::test::handoff_worker owner, other;
         ruvia::worker_signal signal(owner.worker_);
-        EXPECT_EQ(&signal.worker(), &owner.worker_);
+        EXPECT_EQ(signal.worker().id(), owner.worker_.id());
         EXPECT_THROW((void)signal.wait(), std::logic_error);
         EXPECT_THROW(signal.notify(), std::logic_error);
 

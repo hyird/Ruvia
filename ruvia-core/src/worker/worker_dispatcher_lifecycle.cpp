@@ -10,7 +10,6 @@
 #include <utility>
 #include <vector>
 
-#include <asio/bind_allocator.hpp>
 #include <asio/io_context.hpp>
 #include <asio/post.hpp>
 
@@ -254,12 +253,12 @@ void worker_dispatcher::release_task_worker() noexcept {
         // outstanding. Use its own storage and do not overtake the native
         // handler by joining a completion drain already queued before it.
         try {
-            asio::post(io_context_, asio::bind_allocator(single_slot_allocator<std::byte>(task_release_slot_), [self = shared_from_this()] {
+            asio::post(io_context_, [self = shared_from_this()] {
                 if (--self->started_tasks_ == 0) {
                     self->task_work_.reset();
                     self->try_finish_retirement(retirement_check::after_completion);
                 }
-            }));
+            });
         } catch (...) {
             report_unhandled_failure("worker task lease retirement", std::current_exception());
             std::terminate();
@@ -452,11 +451,7 @@ bool worker_dispatcher::fail_work_item(const std::exception_ptr& failure, bool b
 }
 
 bool worker_dispatcher::is_current() const noexcept {
-    if (g_current_worker != nullptr || !external_runner_.load(std::memory_order_acquire)) {
-        return g_current_worker == this;
-    }
-    const std::lock_guard lock(mutex_);
-    return attached_locked() && io_context_.get_executor().running_in_this_thread();
+    return g_current_worker == this;
 }
 
 void worker_dispatcher::enable_external_runner(move_only_function<void(std::exception_ptr) noexcept> failure_handler) {

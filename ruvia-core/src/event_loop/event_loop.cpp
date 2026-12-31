@@ -308,6 +308,9 @@ void event_loop_state::fail_teardown_start(std::exception_ptr failure) noexcept 
 }
 
 bool event_loop_state::try_begin_work(loop_work kind) noexcept {
+    if (!worker_.valid()) {
+        return false;
+    }
     const std::lock_guard lock(retirement_mutex_);
     if (phase_ == retirement_phase::closed ||
         (kind == loop_work::root && phase_ != retirement_phase::open) ||
@@ -343,7 +346,9 @@ void event_loop_state::stop() noexcept {
     if (auto* attached = std::get_if<attached_context>(&context_ownership_)) {
         attached->stop_.request_stop(weak_from_this());
     } else if (auto* borrowed = std::get_if<borrowed_runtime>(&context_ownership_)) {
-        worker_runtime::request_stop(borrowed->impl_);
+        if (auto runtime_impl = borrowed->impl_.lock()) {
+            worker_runtime::request_stop(runtime_impl);
+        }
     } else {
         owned_runtime().request_stop();
     }
@@ -402,7 +407,9 @@ void event_loop_state::finalize_stop() noexcept {
     if (auto* attached = std::get_if<attached_context>(&context_ownership_)) {
         attached->stop_.finalize(weak_from_this());
     } else if (auto* borrowed = std::get_if<borrowed_runtime>(&context_ownership_)) {
-        worker_runtime::finish_loop_stop_admission(borrowed->impl_);
+        if (auto runtime_impl = borrowed->impl_.lock()) {
+            worker_runtime::finish_loop_stop_admission(runtime_impl);
+        }
     } else {
         owned_runtime().finalize();
     }

@@ -34,8 +34,7 @@
 
 namespace ruvia::test::scoped_operation_tests {
 
-static_assert(!std::is_default_constructible_v<capability_scope> && std::is_constructible_v<capability_scope, const worker_ref&>);
-static_assert(!std::is_constructible_v<capability_scope, worker_ref&&> && !std::is_constructible_v<capability_scope, const worker_ref&&>);
+static_assert(!std::is_default_constructible_v<capability_scope> && std::is_constructible_v<capability_scope, const worker_ref&> && std::is_constructible_v<capability_scope, worker_ref&&>);
 static_assert(sizeof(task<int>) == sizeof(void*) && sizeof(task<void>) == sizeof(void*));
 
 struct payload_counter final {
@@ -538,18 +537,18 @@ TEST(Ruvia, scoped_operation_root_publication_swap_and_delivery_borrows) {
                 a.emplace(owner.loop_.submit(ops.attach(produce(rel_a, result_res, 1024, 'a'))).take_value());
                 b.emplace(owner.loop_.submit(ops.attach(produce(rel_b, result_res, 2048, 'b'))).take_value());
             });
-            owner.io_.poll();
+            owner.poll_as_runner();
             auto joined = owner.loop_.submit([](ruvia::capability_scope& s) -> ruvia::task<void> {
                 co_await s.close_and_join();
             }(ops))
                               .take_value();
-            owner.io_.poll();
+            owner.poll_as_runner();
             EXPECT_FALSE(ops.active() || joined.ready() || a->ready() || b->ready());
             std::swap(*a, *b);
             EXPECT_TRUE(owner.worker_.post([&] {
                 rel_a.notify();
             }).accepted());
-            owner.io_.poll();
+            owner.poll_as_runner();
             EXPECT_TRUE(b->ready() && !a->ready() && !joined.ready() && expired == 0);
             EXPECT_TRUE(owner.worker_.post([&] {
                 rel_b.notify();
@@ -745,7 +744,7 @@ TEST(Ruvia, scoped_operation_cross_worker_affinity_and_asio_bridge) {
             EXPECT_THROW(std::move(deferred)(make_cb()), std::logic_error);
             EXPECT_TRUE(op_submit->valid() && op_asio->valid());
         }
-        owner.io_.poll();
+        owner.poll_as_runner();
         std::optional<ruvia::root_task<int>> root;
         {
             const ruvia::event_loop_runner_guard r(owner.attachment_);
@@ -753,7 +752,7 @@ TEST(Ruvia, scoped_operation_cross_worker_affinity_and_asio_bridge) {
             ruvia::async_start(std::move(*op_asio), make_cb());
             std::move(deferred)(make_cb());
         }
-        owner.io_.poll();
+        owner.poll_as_runner();
         EXPECT_TRUE(std::move(*root).take_value() == 512 && delivered == 384 && res.allocs_ == 0U);
 
         std::optional<ruvia::task<void>> empty_task, expired_op;
@@ -776,10 +775,9 @@ TEST(Ruvia, scoped_operation_cross_worker_affinity_and_asio_bridge) {
             })),
                 std::logic_error);
         }
-        auto empty_root = other.loop_.submit(std::move(*empty_task)).take_value();
+        EXPECT_THROW((void)other.loop_.submit(std::move(*empty_task)), std::logic_error);
         auto exp_root = other.loop_.submit(std::move(*expired_op)).take_value();
-        other.io_.poll();
-        EXPECT_THROW(std::move(empty_root).take_value(), std::logic_error);
+        other.poll_as_runner();
         EXPECT_THROW(std::move(exp_root).take_value(), std::logic_error);
         owner.stop_and_run();
         other.stop_and_run();
@@ -809,10 +807,10 @@ TEST(Ruvia, scoped_operation_cross_worker_affinity_and_asio_bridge) {
             }));
             scope.seal();
         });
-        owner.io_.poll();
+        owner.poll_as_runner();
         ASSERT_TRUE(finish);
         owner.attachment_.request_stop();
-        owner.io_.poll();
+        owner.poll_as_runner();
         EXPECT_TRUE(owner.attachment_.valid());
         std::thread([&] {
             finish();

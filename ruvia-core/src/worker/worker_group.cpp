@@ -303,13 +303,9 @@ bool worker_group::failure_admission_closed() const noexcept {
     return impl_->failure_admission_closed_.load(std::memory_order_acquire);
 }
 
-std::exception_ptr worker_group::join(std::exception_ptr primary) noexcept {
+std::exception_ptr worker_group::join(std::exception_ptr primary) {
     if (const auto* self_join_message = join_rejection()) {
-        try {
-            return std::make_exception_ptr(std::logic_error(self_join_message));
-        } catch (...) {
-            return std::current_exception();
-        }
+        throw std::logic_error(self_join_message);
     }
     return join_members(std::move(primary));
 }

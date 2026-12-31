@@ -24,7 +24,6 @@
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/pool_lease.h"
-#include "ruvia/slot_pool.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/suspend_race.h"
 #include "ruvia/task.h"
@@ -50,20 +49,6 @@ struct counting_observer final {
     int stopping_{0};
     int completed_{0};
     bool complete_after_stopping_{false};
-};
-
-struct lease_test_policy final {
-    struct owner_type final {};
-    enum class deadline_kind_type { acquire };
-
-    static void throw_acquire_failure(const owner_type&, wait_status) {
-        throw std::logic_error("unexpected acquire failure");
-    }
-    static void throw_aborted(const owner_type&, pool_slot_abort_reason) {
-        throw std::logic_error("unexpected slot abort");
-    }
-    static void expire_slot(owner_type&, std::size_t, deadline_kind_type) noexcept {}
-    static void cancel_slot(owner_type&, std::size_t) noexcept {}
 };
 
 template <typename acquire_type, auto fn, typename target_type>
@@ -251,7 +236,8 @@ TEST(Ruvia, worker_wait_result_and_suspend_race_contracts) {
     EXPECT_FALSE(value.valid());
     EXPECT_FALSE(value.has_value());
     EXPECT_FALSE(value.ok());
-    EXPECT_THROW((void)value.status(), std::logic_error);
+    EXPECT_EQ(value.status(), ruvia::wait_status::value);
+    EXPECT_THROW((void)value.value(), std::logic_error);
 
     const auto timed_out = ruvia::wait_result<int>::from_status(ruvia::wait_status::timed_out);
     EXPECT_EQ(timed_out.status(), ruvia::wait_status::timed_out);
@@ -263,7 +249,8 @@ TEST(Ruvia, worker_wait_result_and_suspend_race_contracts) {
     ok_void.value();
     std::move(ok_void).take_value();
     EXPECT_FALSE(ok_void.valid() || ok_void.ok());
-    EXPECT_THROW((void)ok_void.status(), std::logic_error);
+    EXPECT_EQ(ok_void.status(), ruvia::wait_status::value);
+    EXPECT_THROW(ok_void.value(), std::logic_error);
     const auto cancelled_void = ruvia::wait_result<void>::from_status(ruvia::wait_status::cancelled);
     EXPECT_FALSE(cancelled_void.has_value());
     EXPECT_THROW(cancelled_void.value(), std::logic_error);
@@ -823,16 +810,12 @@ TEST(Ruvia, pool_lease_acquire_completes_with_worker_stopping) {
 
 TEST(Ruvia, intrusive_waiter_fifo_and_typed_on_leave_contracts) {
     using namespace ruvia::test::worker_wait_tests;
-    using pool_type = ruvia::slot_pool<lease_test_policy>;
-    using acquire_type = pool_type::acquire_awaiter;
 
     static_assert(!std::is_copy_constructible_v<ruvia::intrusive_waiter_fifo<ruvia::pool_lease_acquire_operation>>);
     static_assert(!std::is_move_constructible_v<ruvia::intrusive_waiter_fifo<ruvia::pool_lease_acquire_operation>>);
     static_assert(ruvia::suspend_race_value<void>);
     static_assert(ruvia::suspend_race_value<int>);
     static_assert(!ruvia::suspend_race_value<const int>);
-    static_assert(!binds_leave_callback<acquire_type, &ruvia::test::leave_probe::notify, const ruvia::test::leave_probe>);
-    static_assert(!binds_leave_callback<acquire_type, &ruvia::test::leave_probe::mutate, const ruvia::test::leave_probe&>);
     static_assert(!binds_leave_callback<ruvia::pool_lease_acquire_operation, &ruvia::test::leave_probe::notify, const ruvia::test::leave_probe>);
     static_assert(!binds_leave_callback<ruvia::pool_lease_acquire_operation, &ruvia::test::leave_probe::mutate, const ruvia::test::leave_probe&>);
 
@@ -855,27 +838,6 @@ TEST(Ruvia, intrusive_waiter_fifo_and_typed_on_leave_contracts) {
             co_await scope.join();
             scheduler.release(held);
             EXPECT_EQ(left_count, 1);
-        }
-
-        // Const leave callback on slot_pool handoff.
-        {
-            lease_test_policy::owner_type owner;
-            pool_type pool(owner, 1, worker);
-            const auto held = pool.try_acquire().value();
-            const ruvia::test::leave_probe probe{left_count};
-            auto acquire = pool.acquire({}, std::nullopt, {});
-            acquire.set_on_leave<&ruvia::test::leave_probe::notify>(probe);
-            std::optional<std::size_t> delivered;
-            ruvia::task_group scope(worker);
-            scope.spawn([](acquire_type operation, pool_type& target, std::optional<std::size_t>& slot) -> ruvia::task<void> {
-                slot = co_await std::move(operation);
-                target.release(*slot);
-            }(std::move(acquire), pool, delivered));
-            EXPECT_EQ(left_count, 1);
-            pool.release(held);
-            EXPECT_EQ(left_count, 2);
-            co_await scope.join();
-            EXPECT_EQ(delivered, held);
         }
     });
 }

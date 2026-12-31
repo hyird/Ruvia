@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
@@ -79,7 +80,7 @@ private:
     std::unique_ptr<std::size_t[]> remaining_links_;
     std::size_t free_head_;
     std::shared_ptr<waiter_state_type> waiter_state_;
-    std::size_t reserved_acquires_{0};
+    std::atomic<std::size_t> reserved_acquires_{0};
     std::size_t leased_count_{0};
     bool closing_{false};
 };

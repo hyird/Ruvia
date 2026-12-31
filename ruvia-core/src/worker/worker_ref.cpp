@@ -185,10 +185,6 @@ worker_ref detail::retained_io_worker(retained_io_token token) noexcept {
     return token.worker();
 }
 
-void detail::keep_io_timers_until_finalize(const worker_ref& worker) noexcept {
-    detail::worker_dispatcher::of(worker)->timers().keep_io_timers_until_finalize();
-}
-
 bool detail::retained_io_available(const worker_ref& worker) noexcept {
     auto* const dispatcher = detail::worker_dispatcher::of(worker);
     return dispatcher != nullptr && dispatcher->timers().retained_io_available();

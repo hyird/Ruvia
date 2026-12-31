@@ -8,10 +8,10 @@
 
 #include "ruvia/lifetimebound.h"
 #include "ruvia/task.h"
+#include "ruvia/worker_ref.h"
 
 namespace ruvia {
 
-class worker_ref;
 class capability_link;
 class capability_scope;
 
@@ -55,9 +55,7 @@ using capability_member_owner = typename detail::capability_owner_traits<member_
 // on another thread terminate.
 class capability_scope final {
 public:
-    explicit capability_scope(const worker_ref& worker RUVIA_LIFETIMEBOUND);
-    capability_scope(worker_ref&&) = delete;
-    capability_scope(const worker_ref&&) = delete;
+    explicit capability_scope(worker_ref worker);
     ~capability_scope() {
         close_scope(true);
     }
@@ -143,7 +141,7 @@ private:
     std::size_t running_count_{0};
     std::size_t retiring_count_{0};
     capability_link* capability_head_{nullptr};
-    const worker_ref& worker_;
+    worker_ref worker_;
     std::coroutine_handle<> join_continuation_{};
     bool active_{true};
     bool join_started_{false};

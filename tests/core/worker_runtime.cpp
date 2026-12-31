@@ -816,7 +816,11 @@ TEST(Ruvia, worker_group_membership_ownership_and_invalid_transitions) {
         g.add(b);
         ASSERT_TRUE(g.start());
         ASSERT_TRUE(b.worker().post([&] {
-            rejected_join.set_value(g.join());
+            try {
+                rejected_join.set_value(g.join());
+            } catch (...) {
+                rejected_join.set_value(std::current_exception());
+            }
         }).accepted());
         const auto fail = rejected_join.get_future().get();
         EXPECT_TRUE(!g.stop_requested() && a.worker().accepting() && b.worker().accepting() && fail != nullptr);
@@ -1144,7 +1148,11 @@ TEST(RuviaDeathTest, worker_runtime_pool_and_group_reject_reentrant_join_without
             group.add(second);
             std::exception_ptr failure;
             const auto obs = ruvia::make_worker_wait_state<callback_stop_observer>(first.worker(), [&] {
-                failure = group.join();
+                try {
+                    (void)group.join();
+                } catch (...) {
+                    failure = std::current_exception();
+                }
             });
             if (stop_group) {
                 group.request_stop();
@@ -1164,7 +1172,11 @@ TEST(RuviaDeathTest, worker_runtime_pool_and_group_reject_reentrant_join_without
                     group_(g),
                     rejected_(r) {}
                 const char* what() const noexcept override {
-                    rejected_ = group_.join();
+                    try {
+                        (void)group_.join();
+                    } catch (...) {
+                        rejected_ = std::current_exception();
+                    }
                     return "additional worker test failure";
                 }
             };

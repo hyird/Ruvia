@@ -544,13 +544,13 @@ TEST(Ruvia, blocking_pool_results_progress_move_failures_and_result_api) {
 
         auto failed = ruvia::blocking_result<int>::from_error(std::make_exception_ptr(std::runtime_error("boom")));
         auto moved(std::move(failed));
-        EXPECT_TRUE(!failed.valid() && failed.status() == ruvia::blocking_status::moved_from && moved.failed());
+        EXPECT_TRUE(!failed.valid() && failed.status() == ruvia::blocking_status::failed && !failed.failed() && moved.failed());
         EXPECT_THROW((void)failed.value(), std::logic_error);
         EXPECT_THROW((void)std::move(moved).take_value(), std::runtime_error);
 
         auto rejected = ruvia::blocking_result<void>::from_status(ruvia::blocking_status::queue_full);
         EXPECT_THROW(rejected.value(), ruvia::blocking_operation_rejected);
-        for (const auto bad : {ruvia::blocking_status::completed, ruvia::blocking_status::failed, ruvia::blocking_status::moved_from, ruvia::blocking_status{255}}) {
+        for (const auto bad : {ruvia::blocking_status::completed, ruvia::blocking_status::failed, ruvia::blocking_status{255}}) {
             EXPECT_THROW((void)ruvia::blocking_result<int>::from_status(bad), std::invalid_argument);
         }
         EXPECT_THROW((void)ruvia::blocking_result<int>::from_error(nullptr), std::invalid_argument);
@@ -586,7 +586,8 @@ TEST(Ruvia, blocking_pool_results_progress_move_failures_and_result_api) {
         });
         const auto err = thrown.error();
         auto relocated = std::move(thrown);
-        EXPECT_EQ(thrown.status(), ruvia::blocking_status::moved_from);
+        EXPECT_FALSE(thrown.valid());
+        EXPECT_EQ(thrown.status(), ruvia::blocking_status::failed);
         EXPECT_THROW((void)std::move(thrown).take_value(), std::logic_error);
         EXPECT_TRUE(relocated.failed() && relocated.error() == err);
         EXPECT_THROW((void)std::move(relocated).take_value(), std::system_error);

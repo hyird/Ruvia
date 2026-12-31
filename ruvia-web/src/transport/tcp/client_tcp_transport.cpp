@@ -39,9 +39,12 @@
 #include "realtime/http_tunnel_session.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/asio_ip_endpoint.h"
+#include "ruvia/blocking_pool.h"
 #include "ruvia/client_tls.h"
+#include "ruvia/connection_transport.h"
 #include "ruvia/detail/worker_io_timer.h"
 #include "ruvia/dns_resolver.h"
+#include "ruvia/failure_report.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
@@ -522,7 +525,7 @@ bool client_tcp_transport::arm(lane_deadline& lane, const operation_deadline& ti
     auto on_timer = [this, &lane](worker_timer_status outcome) noexcept {
         if (outcome == worker_timer_status::expired && lane.deadline_.expire(std::chrono::steady_clock::now())) {
             abort(client_abort_reason::timeout);
-        } else if (outcome == worker_timer_status::cancelled && lane.deadline_.kind() != nullptr) {
+        } else if (outcome == worker_timer_status::cancelled && lane.deadline_.engaged()) {
             lane.deadline_.reset();
             abort(client_abort_reason::closing);
         }
@@ -1091,6 +1094,38 @@ task<client_transport_result> client_tcp_transport::finish_send_owned(operation_
     }
     co_return result_value;
 #endif
+}
+
+bool is_peer_disconnect_error(const std::error_code& error) noexcept {
+    if (!error) {
+        return false;
+    }
+    if (error == asio::error::eof || error == asio::error::connection_reset || error == asio::error::broken_pipe || error == asio::error::connection_aborted || error == asio::error::shut_down || error == asio::error::not_connected) {
+        return true;
+    }
+    if (error == std::errc::broken_pipe || error == std::errc::connection_reset || error == std::errc::connection_aborted || error == std::errc::not_connected) {
+        return true;
+    }
+    return false;
+}
+
+bool is_peer_disconnect_or_cancellation(const std::error_code& error) noexcept {
+    return is_peer_disconnect_error(error) || is_cancellation_error(error);
+}
+
+bool is_peer_disconnect_or_cancellation(const std::exception_ptr& exception) noexcept {
+    if (exception == nullptr) {
+        return false;
+    }
+    try {
+        std::rethrow_exception(exception);
+    } catch (const std::system_error& error) {
+        return is_peer_disconnect_or_cancellation(error.code());
+    } catch (const blocking_operation_rejected& rejected) {
+        return rejected.status() == blocking_status::cancelled || rejected.status() == blocking_status::worker_stopping || rejected.status() == blocking_status::pool_stopped;
+    } catch (...) {
+        return false;
+    }
 }
 
 }  // namespace ruvia

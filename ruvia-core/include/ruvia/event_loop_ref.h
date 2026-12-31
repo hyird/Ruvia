@@ -496,6 +496,9 @@ public:
     // stopping) returns the unconsumed cold task without allocating.
     template <typename t_type>
     [[nodiscard]] event_loop_submit_result<t_type> submit(task<t_type>&& task_value) const {
+        if (detail::task_start_access::is_empty(task_value)) {
+            throw std::logic_error("cannot submit an empty ruvia::task");
+        }
         using result_type = event_loop_submit_result<t_type>;
         detail::root_task_retirement retirement_lease(state_);
         if (!retirement_lease) {

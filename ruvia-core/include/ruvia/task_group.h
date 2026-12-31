@@ -14,11 +14,7 @@ namespace ruvia {
 
 class task_group final {
 public:
-    // The worker is borrowed: the scope must not outlive the caller's
-    // address-stable worker_ref, matching the borrow-only hot-path rule.
-    explicit task_group(const worker_ref& worker_value RUVIA_LIFETIMEBOUND);
-    task_group(worker_ref&&) = delete;
-    task_group(const worker_ref&&) = delete;
+    explicit task_group(worker_ref worker_value);
     // Destruction requires that no child is active and no join is pending;
     // violating that is a lifecycle contract violation and terminates. A
     // scope whose children all completed may be destroyed without a join; a
@@ -107,7 +103,7 @@ private:
 
     using lifecycle_type = std::variant<task_group_open_type, task_group_joining_type, task_group_joined_type>;
 
-    const worker_ref& worker_;
+    worker_ref worker_;
     stop_source stop_source_;
     std::size_t active_{0};
     retiring_guard* retiring_{nullptr};

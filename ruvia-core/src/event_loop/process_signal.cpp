@@ -2,16 +2,13 @@
 
 #include <array>
 #include <atomic>
-#include <condition_variable>
 #include <csignal>
 #include <exception>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
-#include <vector>
 
 #include <asio/signal_set.hpp>
 
@@ -45,53 +42,33 @@ struct process_signal_watcher::impl_type final : std::enable_shared_from_this<im
 
     ~impl_type() {
         if (signals_.has_value()) {
-            const auto worker = loop_.worker();
-            if (worker.is_current() || !worker.valid()) {
-                signals_.reset();
-            }
+            std::terminate();
         }
     }
 
     void start(std::span<const int> signals) {
         validate_signal_list(signals);
         const auto worker = loop_.worker();
-        if (worker.is_current()) {
-            start_on_loop(signals);
-            return;
-        }
-        std::vector<int> owned_signals(signals.begin(), signals.end());
-        auto self = shared_from_this();
-        if (!worker.defer_completion([self = std::move(self), owned_signals = std::move(owned_signals)]() noexcept {
-            if (self->cancelled_.load(std::memory_order_acquire)) {
-                return;
-            }
-            try {
-                self->start_on_loop(owned_signals);
-            } catch (...) {
-                report_unhandled_failure("process_signal_watcher::start", std::current_exception());
-            }
-        })) {
-            cancelled_.store(true, std::memory_order_release);
-            callback_ = nullptr;
-        }
-    }
-
-    void start_on_loop(std::span<const int> signals) {
-        if (cancelled_.load(std::memory_order_acquire)) {
-            return;
+        if (!worker.is_current()) {
+            throw std::logic_error("process_signal_watcher must be constructed on its bound worker");
         }
         signals_.emplace(asio_context(loop_));
-        for (const int signal_number : signals) {
-            signals_->add(signal_number);
-        }
-        auto weak = weak_from_this();
-        stop_registration_ = loop_.on_stop([weak = std::move(weak)]() -> task<void> {
-            if (const auto self = weak.lock()) {
-                self->cancel_on_loop();
+        try {
+            for (const int signal_number : signals) {
+                signals_->add(signal_number);
             }
-            co_return;
-        });
-        arm();
+            auto weak = weak_from_this();
+            stop_registration_ = loop_.on_stop([weak = std::move(weak)]() -> task<void> {
+                if (const auto self = weak.lock()) {
+                    self->cancel_on_loop();
+                }
+                co_return;
+            });
+            arm();
+        } catch (...) {
+            cancel_on_loop();
+            throw;
+        }
     }
 
     void arm() {
@@ -103,13 +80,7 @@ struct process_signal_watcher::impl_type final : std::enable_shared_from_this<im
             if (error || self->cancelled_.load(std::memory_order_acquire)) {
                 return;
             }
-            {
-                std::lock_guard lock(self->callback_mutex_);
-                if (self->callback_detached_) {
-                    return;
-                }
-                self->callback_running_ = true;
-            }
+            self->callback_running_ = true;
             try {
                 if (self->callback_) {
                     self->callback_(signal_number);
@@ -117,14 +88,10 @@ struct process_signal_watcher::impl_type final : std::enable_shared_from_this<im
             } catch (...) {
                 report_unhandled_failure("process_signal_watcher callback", std::current_exception());
             }
-            bool wake_waiter = false;
-            {
-                std::lock_guard lock(self->callback_mutex_);
-                self->callback_running_ = false;
-                wake_waiter = self->callback_detached_;
-            }
-            if (wake_waiter) {
-                self->callback_cv_.notify_all();
+            self->callback_running_ = false;
+            if (self->clear_callback_after_run_) {
+                self->clear_callback_after_run_ = false;
+                self->callback_ = nullptr;
                 return;
             }
             if (!self->cancelled_.load(std::memory_order_acquire)) {
@@ -135,6 +102,12 @@ struct process_signal_watcher::impl_type final : std::enable_shared_from_this<im
 
     void cancel_on_loop() noexcept {
         cancelled_.store(true, std::memory_order_release);
+        stop_registration_.reset();
+        if (callback_running_) {
+            clear_callback_after_run_ = true;
+        } else {
+            callback_ = nullptr;
+        }
         if (signals_.has_value()) {
             std::error_code ignored;
             signals_->cancel(ignored);
@@ -143,57 +116,26 @@ struct process_signal_watcher::impl_type final : std::enable_shared_from_this<im
         }
     }
 
-    void detach_callback(bool on_loop) noexcept {
-        if (on_loop) {
-            {
-                std::lock_guard lock(callback_mutex_);
-                callback_detached_ = true;
-            }
-            callback_ = nullptr;
-            return;
-        }
-        {
-            std::unique_lock lock(callback_mutex_);
-            callback_detached_ = true;
-            callback_cv_.wait(lock, [this]() noexcept {
-                return !callback_running_;
-            });
-        }
-        callback_ = nullptr;
-    }
-
     void cancel() noexcept {
-        if (cancelled_.exchange(true, std::memory_order_acq_rel)) {
+        if (cancelled_.load(std::memory_order_acquire)) {
             return;
         }
-        stop_registration_.reset();
         const auto worker = loop_.worker();
-        const bool on_loop = worker.is_current();
-        detach_callback(on_loop);
-        if (on_loop) {
-            cancel_on_loop();
+        if (!worker.valid()) {
             return;
         }
-        try {
-            auto self = shared_from_this();
-            if (!worker.defer_completion([self = std::move(self)]() noexcept {
-                self->cancel_on_loop();
-            })) {
-                // Loop already retired; signal_set cancellation is no longer needed.
-            }
-        } catch (...) {
-            report_unhandled_failure("process_signal_watcher::cancel", std::current_exception());
+        if (!worker.is_current()) {
+            std::terminate();
         }
+        cancel_on_loop();
     }
 
     event_loop_ref loop_;
     std::optional<asio::signal_set> signals_;
     callback_type callback_;
     event_loop_stop_registration stop_registration_;
-    std::mutex callback_mutex_;
-    std::condition_variable callback_cv_;
     bool callback_running_{false};
-    bool callback_detached_{false};
+    bool clear_callback_after_run_{false};
     std::atomic<bool> cancelled_{false};
 };
 

@@ -46,6 +46,8 @@ ruvia_feature(WEB
     NO_PCH
         src/capability/worker_capability_catalog.cpp
 
+        src/client/client_lifecycle.cpp
+
         src/context/context_request_lookups.cpp
         src/context/http_error.cpp
         src/context/response_coding_policy.cpp
@@ -77,6 +79,7 @@ ruvia_feature(WEB
     PUBLIC_HEADERS
         include/ruvia/app.h
         include/ruvia/asio_ip_endpoint.h
+        include/ruvia/client_lifecycle.h
         include/ruvia/client_tcp_transport.h
         include/ruvia/client_tls.h
         include/ruvia/client_transport_config.h
@@ -197,6 +200,7 @@ endif()
 if(RUVIA_ENABLE_DATABASE OR RUVIA_ENABLE_REDIS)
     ruvia_feature(WEB
         NO_PCH
+            src/data/slot_pool.cpp
             src/entity/entity_storage.cpp
         PUBLIC_HEADERS
             include/ruvia/entity_interop.h

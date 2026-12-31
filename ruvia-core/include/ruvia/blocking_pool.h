@@ -116,8 +116,6 @@ enum class blocking_status : std::uint8_t {
     timed_out,
     // The worker's event loop was given no blocking pool. The callable never ran.
     unavailable,
-    // The result was moved from and no longer holds an outcome.
-    moved_from,
 };
 
 [[nodiscard]] std::string_view describe_blocking_status(blocking_status status) noexcept;
@@ -342,36 +340,37 @@ static_assert(move_only_function_fits_inline<blocking_job>);
 }  // namespace detail
 
 // A blocking operation's value, exception, or rejection before execution.
-// The outcome category is fixed after construction. Moving transfers the
-// outcome and leaves the source in blocking_status::moved_from (valid() == false).
-// Replace an owning optional by emplacing a new result.
-// from_value(), from_error() and from_status() build the same outcomes for a
-// composed offload.
+// The outcome category is fixed after construction and status() remains
+// noexcept even after moving or take_value(). Consuming a result sets
+// valid() / has_value() to false and leaves value() / take_value() throwing
+// std::logic_error.
 template <blocking_result_value t_type>
 class blocking_result final {
 public:
     blocking_result(const blocking_result&) = delete;
     blocking_result& operator=(const blocking_result&) = delete;
     blocking_result(blocking_result&& other) noexcept(std::is_void_v<t_type> || std::is_nothrow_move_constructible_v<t_type>) :
-        payload_(std::move(other.payload_)) {
-        other.payload_.outcome_.template emplace<2>(blocking_status::moved_from);
-    }
+        status_(other.status_),
+        consumed_(std::exchange(other.consumed_, true)),
+        payload_(std::move(other.payload_)) {}
     blocking_result& operator=(blocking_result&&) = delete;
 
     [[nodiscard]] bool valid() const noexcept {
-        return status() != blocking_status::moved_from;
+        return !consumed_;
     }
 
     [[nodiscard]] blocking_status status() const noexcept {
-        if (const auto* const rejected_status = std::get_if<2>(&payload_.outcome_)) {
-            return *rejected_status;
-        }
-        return payload_.outcome_.index() == 0 ? blocking_status::completed : blocking_status::failed;
+        return status_;
     }
 
-    // True when execution and result delivery both completed without error.
+    // True when execution and result delivery both completed without error and
+    // the value has not been consumed.
     [[nodiscard]] bool completed() const noexcept {
-        return payload_.outcome_.index() == 0;
+        return !consumed_ && status_ == blocking_status::completed;
+    }
+
+    [[nodiscard]] bool has_value() const noexcept {
+        return completed();
     }
 
     [[nodiscard]] bool ok() const noexcept {
@@ -380,10 +379,13 @@ public:
 
     // Execution or result delivery failed; value() rethrows the exception.
     [[nodiscard]] bool failed() const noexcept {
-        return payload_.outcome_.index() == 1;
+        return !consumed_ && status_ == blocking_status::failed;
     }
 
     [[nodiscard]] std::exception_ptr error() const noexcept {
+        if (consumed_) {
+            return {};
+        }
         if (const auto* const err = std::get_if<1>(&payload_.outcome_)) {
             return *err;
         }
@@ -417,7 +419,7 @@ public:
     {
         rethrow_if_not_completed();
         auto extracted = std::move(std::get<0>(payload_.outcome_));
-        payload_.outcome_.template emplace<2>(blocking_status::moved_from);
+        consumed_ = true;
         return extracted;
     }
 
@@ -425,20 +427,20 @@ public:
         requires std::is_void_v<t_type>
     {
         rethrow_if_not_completed();
-        payload_.outcome_.template emplace<2>(blocking_status::moved_from);
+        consumed_ = true;
     }
 
     // The callable completed with this value.
     template <typename u_type>
         requires(!std::is_void_v<t_type> && std::constructible_from<t_type, u_type&&>)
     [[nodiscard]] static blocking_result from_value(u_type&& value) noexcept(std::is_nothrow_constructible_v<t_type, u_type&&>) {
-        return blocking_result(std::in_place_index<0>, std::forward<u_type>(value));
+        return blocking_result(blocking_status::completed, std::in_place_index<0>, std::forward<u_type>(value));
     }
 
     [[nodiscard]] static blocking_result from_value() noexcept
         requires std::is_void_v<t_type>
     {
-        return blocking_result(std::in_place_index<0>);
+        return blocking_result(blocking_status::completed, std::in_place_index<0>);
     }
 
     // Execution or result delivery failed with this non-null exception.
@@ -446,7 +448,7 @@ public:
         if (error == nullptr) {
             throw std::invalid_argument("blocking error result requires an exception");
         }
-        return blocking_result(std::in_place_index<1>, std::move(error));
+        return blocking_result(blocking_status::failed, std::in_place_index<1>, std::move(error));
     }
 
     // The operation produced no result of its own; rejection statuses only.
@@ -458,10 +460,9 @@ public:
             case blocking_status::cancelled:
             case blocking_status::timed_out:
             case blocking_status::unavailable:
-                return blocking_result(std::in_place_index<2>, status);
+                return blocking_result(status, std::in_place_index<2>, status);
             case blocking_status::completed:
             case blocking_status::failed:
-            case blocking_status::moved_from:
                 break;
         }
         throw std::invalid_argument("blocking status result requires a rejection status");
@@ -471,24 +472,35 @@ private:
     friend blocking_result detail::completed_blocking_result<t_type>(detail::blocking_payload<t_type>&&);
 
     template <std::size_t index, typename... args_type>
-    explicit blocking_result(std::in_place_index_t<index>, args_type&&... args) noexcept(std::is_nothrow_constructible_v<detail::blocking_payload<t_type>, std::in_place_index_t<index>, args_type&&...>) :
+    explicit blocking_result(blocking_status status, std::in_place_index_t<index>, args_type&&... args) noexcept(std::is_nothrow_constructible_v<detail::blocking_payload<t_type>, std::in_place_index_t<index>, args_type&&...>) :
+        status_(status),
         payload_(std::in_place_index<index>, std::forward<args_type>(args)...) {}
 
     explicit blocking_result(detail::blocking_payload<t_type>&& payload_value) noexcept(std::is_nothrow_move_constructible_v<detail::blocking_payload<t_type>>) :
+        status_(status_from_payload(payload_value)),
         payload_(std::move(payload_value)) {}
 
+    [[nodiscard]] static blocking_status status_from_payload(const detail::blocking_payload<t_type>& payload) noexcept {
+        if (const auto* const rejected_status = std::get_if<2>(&payload.outcome_)) {
+            return *rejected_status;
+        }
+        return payload.outcome_.index() == 0 ? blocking_status::completed : blocking_status::failed;
+    }
+
     void rethrow_if_not_completed() const {
+        if (consumed_) {
+            throw std::logic_error("blocking_result has been moved from");
+        }
         if (const auto* const err = std::get_if<1>(&payload_.outcome_)) {
             std::rethrow_exception(*err);
         }
         if (const auto* const rejected_status = std::get_if<2>(&payload_.outcome_)) {
-            if (*rejected_status == blocking_status::moved_from) {
-                throw std::logic_error("blocking_result has been moved from");
-            }
             throw blocking_operation_rejected(*rejected_status);
         }
     }
 
+    blocking_status status_;
+    bool consumed_{false};
     detail::blocking_payload<t_type> payload_;
 };
 

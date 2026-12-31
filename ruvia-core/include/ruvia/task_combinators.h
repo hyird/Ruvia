@@ -35,20 +35,27 @@ public:
     yield_operation(const yield_operation&) = delete;
     yield_operation& operator=(const yield_operation&) = delete;
     yield_operation(yield_operation&& other) noexcept :
-        worker_(std::exchange(other.worker_, nullptr)),
-        awaited_(other.awaited_) {
-        if (other.awaited_) {
+        worker_(std::move(other.worker_)),
+        awaited_(other.awaited_),
+        suspended_(other.suspended_) {
+        if (other.awaited_ || other.suspended_) {
             std::terminate();
         }
+        other.awaited_ = true;
     }
     yield_operation& operator=(yield_operation&&) = delete;
     void operator&() const = delete;
+    ~yield_operation() {
+        if (suspended_) {
+            std::terminate();
+        }
+    }
 
     [[nodiscard]] bool await_ready() {
-        if (worker_ == nullptr || awaited_) {
+        if (!worker_.valid() || awaited_) {
             throw std::logic_error("yield operation cannot be awaited");
         }
-        if (!worker_->is_current()) {
+        if (!worker_.is_current()) {
             throw std::logic_error("yield operation must run on its bound worker");
         }
         awaited_ = true;
@@ -56,26 +63,28 @@ public:
     }
 
     void await_suspend(std::coroutine_handle<> continuation) noexcept {
-        worker_->defer_resume(continuation);
+        suspended_ = true;
+        worker_.defer_resume(continuation);
     }
 
-    void await_resume() noexcept {}
+    void await_resume() noexcept {
+        suspended_ = false;
+    }
 
 private:
-    friend yield_operation yield(const worker_ref& worker_value) noexcept;
+    friend yield_operation yield(worker_ref worker_value) noexcept;
 
-    explicit yield_operation(const worker_ref& worker_value) noexcept :
-        worker_(&worker_value) {}
+    explicit yield_operation(worker_ref worker_value) noexcept :
+        worker_(std::move(worker_value)) {}
 
-    const worker_ref* worker_;
+    worker_ref worker_;
     bool awaited_{false};
+    bool suspended_{false};
 };
 
-[[nodiscard]] inline yield_operation yield(const worker_ref& worker_value RUVIA_LIFETIMEBOUND) noexcept {
-    return yield_operation(worker_value);
+[[nodiscard]] inline yield_operation yield(worker_ref worker_value) noexcept {
+    return yield_operation(std::move(worker_value));
 }
-yield_operation yield(worker_ref&&) = delete;
-yield_operation yield(const worker_ref&&) = delete;
 
 // Runs `body(group)` inside a local task_group. If `body` throws, invokes
 // `on_error()`, requests group stop and joins all spawned children before
@@ -83,6 +92,9 @@ yield_operation yield(const worker_ref&&) = delete;
 template <typename body_type, typename on_error_type>
     requires std::invocable<body_type&, task_group&> && std::same_as<std::invoke_result_t<body_type&, task_group&>, task<void>> && std::invocable<on_error_type&>
 [[nodiscard]] task<void> run_task_group(worker_ref worker_value, body_type body, on_error_type on_error) {
+    if (!worker_value.is_current()) {
+        throw std::logic_error("run_task_group must run on its bound worker");
+    }
     task_group group(worker_value);
     std::exception_ptr failure;
     try {
@@ -153,7 +165,7 @@ template <std::size_t index, typename variant_type, typename factory_type>
     } catch (...) {
         auto child_failure = std::current_exception();
         if (group.stop_requested()) {
-            if (!is_peer_disconnect_or_cancellation(child_failure) && (!failure || !equivalent_failures(child_failure, failure))) {
+            if (!is_cancellation_error(child_failure) && (!failure || !equivalent_failures(child_failure, failure))) {
                 report_unhandled_failure("when_any cancelled child", std::move(child_failure));
             }
             co_return;
@@ -270,6 +282,9 @@ template <typename... value_types>
     requires(sizeof...(value_types) > 0)
 [[nodiscard]] auto when_all(worker_ref worker_value, task<value_types>... tasks)
     -> task<std::conditional_t<(std::is_void_v<value_types> && ...), void, std::tuple<detail::combinator_slot_t<value_types>...>>> {
+    if (!worker_value.is_current()) {
+        throw std::logic_error("when_all must run on its bound worker");
+    }
     constexpr bool all_void = (std::is_void_v<value_types> && ...);
     std::tuple<std::optional<detail::combinator_slot_t<value_types>>...> slots;
     task_group group(worker_value);
@@ -307,6 +322,9 @@ template <typename... factory_types>
     requires(sizeof...(factory_types) > 0) && (std::invocable<factory_types&, stop_token> && ...)
 [[nodiscard]] auto when_any(worker_ref worker_value, factory_types... factories)
     -> task<std::variant<detail::combinator_slot_t<typename std::invoke_result_t<factory_types&, stop_token>::value_type>...>> {
+    if (!worker_value.is_current()) {
+        throw std::logic_error("when_any must run on its bound worker");
+    }
     using result_variant = std::variant<detail::combinator_slot_t<typename std::invoke_result_t<factory_types&, stop_token>::value_type>...>;
     std::optional<result_variant> winner;
     std::exception_ptr failure;
@@ -316,10 +334,22 @@ template <typename... factory_types>
             (group.spawn(detail::race_child_task<indices>(factories, group, winner, failure)), ...);
         }(std::index_sequence_for<factory_types...>{});
     } catch (...) {
-        failure = std::current_exception();
+        auto spawn_failure = std::current_exception();
+        if (!winner && !failure) {
+            failure = std::move(spawn_failure);
+        } else {
+            report_unhandled_failure("when_any spawn", std::move(spawn_failure));
+        }
         group.request_stop();
     }
-    co_await group.join();
+    try {
+        co_await group.join();
+    } catch (...) {
+        if (!winner && !failure) {
+            throw;
+        }
+        report_unhandled_failure("when_any join", std::current_exception());
+    }
     if (failure) {
         std::rethrow_exception(failure);
     }
@@ -337,6 +367,9 @@ template <typename fn_type>
     -> task<typename detail::remote_task_traits<std::invoke_result_t<fn_type&>>::value_type> {
     using traits = detail::remote_task_traits<std::invoke_result_t<fn_type&>>;
     using value_type = typename traits::value_type;
+    if (!caller.valid()) {
+        throw std::invalid_argument("call_on requires a valid caller worker");
+    }
     if (!target.valid()) {
         throw std::invalid_argument("call_on requires a valid target worker");
     }
@@ -408,7 +441,14 @@ template <typename fn_type>
     } catch (...) {
         failure = std::current_exception();
     }
-    pool.join();
+    try {
+        pool.join();
+    } catch (...) {
+        if (!failure) {
+            throw;
+        }
+        report_unhandled_failure("sync_wait pool join", std::current_exception());
+    }
     if (failure) {
         std::rethrow_exception(failure);
     }
@@ -419,6 +459,9 @@ template <typename fn_type>
 
 template <typename t_type>
 [[nodiscard]] t_type sync_wait(task<t_type>&& task_value, worker_pool_options options = {}) {
+    if (worker_ref::current().valid()) {
+        throw std::logic_error("sync_wait cannot block a worker thread");
+    }
     return sync_wait(
         [task_value = std::move(task_value)](event_loop_ref) mutable -> task<t_type> {
         return std::move(task_value);

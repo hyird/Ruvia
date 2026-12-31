@@ -2,8 +2,10 @@
 
 #include <concepts>
 #include <cstdint>
+#include <exception>
 #include <optional>
 #include <string_view>
+#include <system_error>
 #include <type_traits>
 
 #include "ruvia/borrowed_text.h"
@@ -111,5 +113,17 @@ private:
     bool ktls_send_{false};
     bool ktls_recv_{false};
 };
+
+// Classifies normal peer disconnects (EOF, broken pipe, connection reset or
+// aborted across POSIX, Winsock and Asio) without exposing Asio error headers.
+[[nodiscard]] bool is_peer_disconnect_error(const std::error_code& error) noexcept;
+
+// True when `error` is either a peer disconnect or a local cancellation.
+[[nodiscard]] bool is_peer_disconnect_or_cancellation(const std::error_code& error) noexcept;
+
+// True when `exception` is a std::system_error classified as peer disconnect
+// or cancellation, or a blocking_operation_rejected caused by cancellation or
+// worker/pool stop.
+[[nodiscard]] bool is_peer_disconnect_or_cancellation(const std::exception_ptr& exception) noexcept;
 
 }  // namespace ruvia

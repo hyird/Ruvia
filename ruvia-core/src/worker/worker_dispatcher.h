@@ -222,7 +222,6 @@ private:
     std::optional<asio::executor_work_guard<asio::io_context::executor_type>> retirement_work_;
     move_only_function<void()> retired_;
     move_only_function<void(std::exception_ptr) noexcept> attached_failure_handler_;
-    single_slot_storage task_release_slot_{};
 
     // Cache-line domain 4: independent leaf-mutex sub-components (never nested with mutex_).
     alignas(64) worker_shutdown_registry shutdown_hooks_;

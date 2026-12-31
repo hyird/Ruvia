@@ -81,13 +81,10 @@ public:
     void complete_cancellation(std::size_t slot, std::uint64_t generation) noexcept;
     void on_wait_complete(worker_dispatcher& dispatcher, std::uint64_t generation, const std::error_code& error);
 
-    void keep_io_timers_until_finalize() noexcept {
-        keep_io_timers_ = true;
-    }
     [[nodiscard]] bool acquire_retained_io(const worker_dispatcher& dispatcher);
     void release_retained_io(const worker_dispatcher& dispatcher) noexcept;
     [[nodiscard]] bool has_retained_io() const noexcept {
-        return keep_io_timers_ || retained_io_leases_.load(std::memory_order_acquire) != 0;
+        return retained_io_leases_.load(std::memory_order_acquire) != 0;
     }
     [[nodiscard]] bool retained_io_available() const noexcept {
         return has_retained_io() && !stopping();
@@ -116,7 +113,6 @@ private:
     // (generation_, remote_cancel_). Never nested with worker_dispatcher::mutex_.
     mutable std::mutex timer_mutex_;
     std::optional<asio::steady_timer> timer_;
-    single_slot_storage timer_wait_slot_{};
     const std::size_t baseline_capacity_;
     std::vector<timer_entry> heap_;
     std::deque<timer_slot> slots_;
@@ -133,7 +129,6 @@ private:
     std::chrono::steady_clock::time_point round_deadline_{};
     std::uint64_t round_sequence_limit_{0};
     std::atomic<std::size_t> retained_io_leases_{0};
-    bool keep_io_timers_{false};
     bool regular_stopping_{false};
     std::atomic_bool stopping_{false};
 };

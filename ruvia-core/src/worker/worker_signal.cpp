@@ -18,6 +18,9 @@ worker_signal::wait_operation::~wait_operation() {
     if (state_ != await_state_type::idle) {
         std::terminate();
     }
+    if (signal_ != nullptr && signal_->worker_.valid() && !signal_->worker_.is_current()) {
+        std::terminate();
+    }
     release_reservation();
 }
 
@@ -25,11 +28,10 @@ bool worker_signal::wait_operation::await_ready() {
     if (signal_ == nullptr || started_) {
         throw std::logic_error("worker signal wait cannot be awaited");
     }
-    started_ = true;
     if (!signal_->worker_.is_current()) {
-        release_reservation();
         throw std::logic_error("worker signal operation must run on its worker");
     }
+    started_ = true;
     if (!signal_->pending_) {
         return false;
     }
@@ -68,8 +70,8 @@ void worker_signal::wait_operation::release_reservation() noexcept {
     }
 }
 
-worker_signal::worker_signal(const worker_ref& worker_value) :
-    worker_(require_worker(worker_value)) {}
+worker_signal::worker_signal(worker_ref worker_value) :
+    worker_(require_worker(std::move(worker_value))) {}
 
 worker_signal::~worker_signal() {
     if (!waiters_.empty() || scheduled_waiters_ != 0 || reserved_waits_ != 0) {
@@ -82,7 +84,7 @@ worker_signal::wait_operation worker_signal::wait() & {
     return wait_operation(*this);
 }
 
-const worker_ref& worker_signal::require_worker(const worker_ref& worker_value) {
+worker_ref worker_signal::require_worker(worker_ref worker_value) {
     if (!worker_value.valid()) {
         throw std::invalid_argument("worker signal requires a valid worker");
     }

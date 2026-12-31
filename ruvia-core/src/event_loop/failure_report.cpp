@@ -383,19 +383,6 @@ bool equivalent_failures(const std::exception_ptr& left, const std::exception_pt
     return equivalent;
 }
 
-bool is_peer_disconnect_error(const std::error_code& error) noexcept {
-    if (!error) {
-        return false;
-    }
-    if (error == asio::error::eof || error == asio::error::connection_reset || error == asio::error::broken_pipe || error == asio::error::connection_aborted || error == asio::error::shut_down || error == asio::error::not_connected) {
-        return true;
-    }
-    if (error == std::errc::broken_pipe || error == std::errc::connection_reset || error == std::errc::connection_aborted || error == std::errc::not_connected) {
-        return true;
-    }
-    return false;
-}
-
 bool is_cancellation_error(const std::error_code& error) noexcept {
     if (!error) {
         return false;
@@ -403,18 +390,14 @@ bool is_cancellation_error(const std::error_code& error) noexcept {
     return error == std::errc::operation_canceled || error == asio::error::operation_aborted;
 }
 
-bool is_peer_disconnect_or_cancellation(const std::error_code& error) noexcept {
-    return is_peer_disconnect_error(error) || is_cancellation_error(error);
-}
-
-bool is_peer_disconnect_or_cancellation(const std::exception_ptr& exception) noexcept {
+bool is_cancellation_error(const std::exception_ptr& exception) noexcept {
     if (exception == nullptr) {
         return false;
     }
     try {
         std::rethrow_exception(exception);
     } catch (const std::system_error& error) {
-        return is_peer_disconnect_or_cancellation(error.code());
+        return is_cancellation_error(error.code());
     } catch (const blocking_operation_rejected& rejected) {
         return rejected.status() == blocking_status::cancelled || rejected.status() == blocking_status::worker_stopping || rejected.status() == blocking_status::pool_stopped;
     } catch (...) {

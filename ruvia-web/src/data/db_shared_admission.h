@@ -16,7 +16,7 @@
 #include "ruvia/detail/indexed_waiter_directory.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/slot_pool.h"
+#include "data/slot_pool.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"

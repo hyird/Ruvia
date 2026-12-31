@@ -9,7 +9,6 @@
 #include <utility>
 #include <vector>
 
-#include <asio/bind_allocator.hpp>
 #include <asio/post.hpp>
 
 #include "ruvia/detail/worker_capacity.h"
@@ -30,13 +29,9 @@ bool worker_dispatcher::track_defer_for_wakeup_locked() noexcept {
 
 void worker_dispatcher::post_drain_unlocked(bool track_defer, std::size_t rollback_index) {
     try {
-        asio::post(
-            io_context_,
-            asio::bind_allocator(
-                single_slot_allocator<std::byte>(task_queue_.drain_wakeup_slot()),
-                [self = shared_from_this()] {
+        asio::post(io_context_, [self = shared_from_this()] {
             self->drain();
-        }));
+        });
     } catch (...) {
         bool notify_pending = false;
         bool removed = false;
@@ -328,13 +323,9 @@ void worker_dispatcher::drain() {
 
 void worker_dispatcher::post_completion_wakeup_unlocked(bool track_defer) noexcept {
     try {
-        asio::post(
-            io_context_,
-            asio::bind_allocator(
-                single_slot_allocator<std::byte>(completions_.wakeup_slot()),
-                [self = shared_from_this()] {
+        asio::post(io_context_, [self = shared_from_this()] {
             self->drain_completions();
-        }));
+        });
     } catch (...) {
         report_unhandled_failure("worker_dispatcher::post_completion_wakeup", std::current_exception());
         if (track_defer) {

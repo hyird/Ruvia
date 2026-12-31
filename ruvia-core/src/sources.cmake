@@ -42,9 +42,6 @@ ruvia_feature(CORE
         src/cancellation/stop_token.cpp
         src/cancellation/worker_cancellation.cpp
 
-        src/resource/client_lifecycle.cpp
-        src/resource/slot_pool.cpp
-
         src/task/capability_scope.cpp
         src/task/task_group.cpp
 
@@ -57,7 +54,6 @@ ruvia_feature(CORE
         include/ruvia/blocking_pool.h
         include/ruvia/blocking_pool_options.h
         include/ruvia/capability_scope.h
-        include/ruvia/client_lifecycle.h
         include/ruvia/delivery_result.h
         include/ruvia/event_loop_ref.h
         include/ruvia/failure_report.h
@@ -69,7 +65,6 @@ ruvia_feature(CORE
         include/ruvia/operation_options.h
         include/ruvia/pool_lease.h
         include/ruvia/process_signal.h
-        include/ruvia/slot_pool.h
         include/ruvia/stop_token.h
         include/ruvia/suspend_race.h
         include/ruvia/task.h

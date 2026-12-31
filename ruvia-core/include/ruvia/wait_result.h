@@ -2,10 +2,10 @@
 
 #include <concepts>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
-#include <variant>
 
 #include "ruvia/lifetimebound.h"
 
@@ -48,25 +48,24 @@ class wait_result final {
 public:
     wait_result(const wait_result&) = default;
     wait_result(wait_result&& other) noexcept(std::is_void_v<t_type> || std::is_nothrow_move_constructible_v<t_type>) :
-        result_(std::move(other.result_)) {
-        other.result_.template emplace<std::monostate>();
+        status_(other.status_),
+        consumed_(std::exchange(other.consumed_, true)),
+        value_(std::move(other.value_)) {
+        other.value_.reset();
     }
     wait_result& operator=(const wait_result&) = delete;
     wait_result& operator=(wait_result&&) = delete;
 
     [[nodiscard]] bool valid() const noexcept {
-        return !std::holds_alternative<std::monostate>(result_);
+        return !consumed_;
     }
 
-    [[nodiscard]] wait_status status() const {
-        if (!valid()) {
-            throw std::logic_error("worker wait result was moved from");
-        }
-        return std::holds_alternative<detail::wait_value<t_type>>(result_) ? wait_status::value : std::get<wait_status>(result_);
+    [[nodiscard]] wait_status status() const noexcept {
+        return status_;
     }
 
     [[nodiscard]] bool has_value() const noexcept {
-        return std::holds_alternative<detail::wait_value<t_type>>(result_);
+        return !consumed_ && status_ == wait_status::value && value_.has_value();
     }
 
     [[nodiscard]] bool ok() const noexcept {
@@ -76,11 +75,10 @@ public:
     [[nodiscard]] std::add_lvalue_reference_t<const t_type> value() const& RUVIA_LIFETIMEBOUND
         requires(!std::is_void_v<t_type>)
     {
-        const auto* result_value = std::get_if<detail::wait_value<t_type>>(&result_);
-        if (result_value == nullptr) {
+        if (!has_value()) {
             throw std::logic_error("worker wait result has no value");
         }
-        return result_value->value_;
+        return value_->value_;
     }
 
     void value() const&
@@ -101,12 +99,12 @@ public:
     [[nodiscard]] t_type take_value() &&
         requires(!std::is_void_v<t_type>)
     {
-        auto* result_value = std::get_if<detail::wait_value<t_type>>(&result_);
-        if (result_value == nullptr) {
+        if (!has_value()) {
             throw std::logic_error("worker wait result has no value");
         }
-        t_type extracted(std::move(result_value->value_));
-        result_.template emplace<std::monostate>();
+        t_type extracted(std::move(value_->value_));
+        value_.reset();
+        consumed_ = true;
         return extracted;
     }
 
@@ -116,19 +114,20 @@ public:
         if (!has_value()) {
             throw std::logic_error("worker wait result has no value");
         }
-        result_.template emplace<std::monostate>();
+        value_.reset();
+        consumed_ = true;
     }
 
     template <typename u_type>
         requires(!std::is_void_v<t_type> && std::constructible_from<t_type, u_type&&>)
     [[nodiscard]] static wait_result from_value(u_type&& value) noexcept(std::is_nothrow_constructible_v<t_type, u_type&&>) {
-        return wait_result(std::in_place_type<detail::wait_value<t_type>>, std::forward<u_type>(value));
+        return wait_result(std::in_place, std::forward<u_type>(value));
     }
 
     [[nodiscard]] static wait_result from_value() noexcept
         requires std::is_void_v<t_type>
     {
-        return wait_result(std::in_place_type<detail::wait_value<void>>);
+        return wait_result(std::in_place);
     }
 
     [[nodiscard]] static wait_result from_status(wait_status status) {
@@ -145,16 +144,17 @@ public:
     }
 
 private:
-    using result_type = std::variant<detail::wait_value<t_type>, wait_status, std::monostate>;
-
     template <typename... args_type>
-    explicit wait_result(std::in_place_type_t<detail::wait_value<t_type>>, args_type&&... args) noexcept(std::is_nothrow_constructible_v<detail::wait_value<t_type>, args_type&&...>) :
-        result_(std::in_place_type<detail::wait_value<t_type>>, std::forward<args_type>(args)...) {}
+    explicit wait_result(std::in_place_t, args_type&&... args) noexcept(std::is_nothrow_constructible_v<detail::wait_value<t_type>, args_type&&...>) :
+        status_(wait_status::value),
+        value_(std::in_place, std::forward<args_type>(args)...) {}
 
     explicit wait_result(wait_status status) noexcept :
-        result_(status) {}
+        status_(status) {}
 
-    result_type result_;
+    wait_status status_;
+    bool consumed_{false};
+    std::optional<detail::wait_value<t_type>> value_;
 };
 
 }  // namespace ruvia

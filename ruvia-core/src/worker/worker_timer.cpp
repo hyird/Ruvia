@@ -16,7 +16,6 @@
 #include <utility>
 #include <vector>
 
-#include <asio/bind_allocator.hpp>
 #include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
 
@@ -127,19 +126,19 @@ bool worker_timer_registration::pending() const noexcept {
 wait_bounds::wait_bounds(wait_bounds&& other) noexcept :
     timeout_(other.timeout_),
     token_(std::move(other.token_)) {
-    if (other.worker_ != nullptr) {
+    if (other.worker_.valid()) {
         std::terminate();
     }
 }
 
-void wait_bounds::start(const worker_ref& worker, const char* affinity_message) & {
-    if (worker_ != nullptr) {
+void wait_bounds::start(worker_ref worker, const char* affinity_message) & {
+    if (worker_.valid()) {
         throw std::logic_error("wait cannot be awaited twice");
     }
     if (!worker.is_current()) {
         throw std::logic_error(affinity_message != nullptr ? affinity_message : "wait must run on its bound worker");
     }
-    worker_ = &worker;
+    worker_ = std::move(worker);
     deadline_ = operation_deadline(timeout_);
 }
 
@@ -162,7 +161,7 @@ bool wait_bounds::arm_deadline(void* owner, end_type end, bool retain_io) & {
         end(owner, outcome == worker_timer_status::expired ? wait_status::timed_out : wait_status::worker_stopping);
     };
     static_assert(move_only_function_fits_inline<decltype(completion)>);
-    return retain_io ? detail::schedule_io_timer(timer_, *worker_, *deadline, std::move(completion)) : timer_.schedule(*worker_, *deadline, std::move(completion));
+    return retain_io ? detail::schedule_io_timer(timer_, worker_, *deadline, std::move(completion)) : timer_.schedule(worker_, *deadline, std::move(completion));
 }
 
 // Only a cold operation may move; a started one is referenced by its timer
@@ -174,7 +173,7 @@ sleep_operation::~sleep_operation() {
 }
 
 sleep_operation::sleep_operation(sleep_operation&& other) noexcept :
-    worker_(std::exchange(other.worker_, nullptr)),
+    worker_(std::move(other.worker_)),
     bounds_(std::move(other.bounds_)) {
     if (other.suspended_) {
         std::terminate();
@@ -182,10 +181,10 @@ sleep_operation::sleep_operation(sleep_operation&& other) noexcept :
 }
 
 bool sleep_operation::await_ready() {
-    if (worker_ == nullptr) {
+    if (!worker_.valid()) {
         throw std::logic_error("sleep operation cannot be awaited");
     }
-    bounds_.start(*worker_, "sleep must run on its bound worker");
+    bounds_.start(worker_, "sleep must run on its bound worker");
     if (bounds_.stop_requested()) {
         result_ = sleep_status::cancelled;
         return true;
@@ -194,7 +193,7 @@ bool sleep_operation::await_ready() {
         return false;
     }
     // The immediate path must honor the same shutdown outcome as timer arming.
-    if (detail::worker_ref_access::timers_stopping(*worker_)) {
+    if (detail::worker_ref_access::timers_stopping(worker_)) {
         result_ = sleep_status::worker_stopping;
     }
     return true;
@@ -230,7 +229,7 @@ void sleep_operation::on_end(wait_status status) noexcept {
     } else {
         result_ = sleep_status::worker_stopping;
     }
-    worker_->defer_resume(std::exchange(continuation_, {}));
+    worker_.defer_resume(std::exchange(continuation_, {}));
 }
 
 sleep_status sleep_operation::await_resume() noexcept {
@@ -239,13 +238,13 @@ sleep_status sleep_operation::await_resume() noexcept {
 }
 
 // A non-positive duration is a target that has already passed.
-sleep_operation sleep_for(const worker_ref& worker_value, timeout_duration duration, stop_token stop_token_value) noexcept {
+sleep_operation sleep_for(worker_ref worker_value, timeout_duration duration, stop_token stop_token_value) noexcept {
     auto target = operation_timeout::try_from_value(duration).value_or(operation_timeout((std::chrono::steady_clock::time_point::min)()));
-    return sleep_operation(worker_value, target, std::move(stop_token_value));
+    return sleep_operation(std::move(worker_value), target, std::move(stop_token_value));
 }
 
-sleep_operation sleep_until(const worker_ref& worker_value, std::chrono::steady_clock::time_point deadline, stop_token stop_token_value) noexcept {
-    return sleep_operation(worker_value, operation_timeout(deadline), std::move(stop_token_value));
+sleep_operation sleep_until(worker_ref worker_value, std::chrono::steady_clock::time_point deadline, stop_token stop_token_value) noexcept {
+    return sleep_operation(std::move(worker_value), operation_timeout(deadline), std::move(stop_token_value));
 }
 }  // namespace ruvia
 
@@ -434,7 +433,7 @@ void worker_timer_queue::release_retained_io(const worker_dispatcher& dispatcher
         }
         return;
     }
-    if (previous == 1 && !keep_io_timers_ && regular_stopping_ && !stopping()) {
+    if (previous == 1 && regular_stopping_ && !stopping()) {
         stop();
     }
 }
@@ -587,11 +586,9 @@ void worker_timer_queue::arm(worker_dispatcher& dispatcher) {
     armed_ = false;
     armed_deadline_ = heap_.front().deadline_;
     timer_->expires_at(armed_deadline_);
-    timer_->async_wait(asio::bind_allocator(
-        single_slot_allocator<std::byte>(timer_wait_slot_),
-        [self = dispatcher.shared_from_this(), generation](const std::error_code& error) {
+    timer_->async_wait([self = dispatcher.shared_from_this(), generation](const std::error_code& error) {
         self->timers().on_wait_complete(*self, generation, error);
-    }));
+    });
     // Initiation may allocate and throw; only a successful wait is armed.
     armed_ = true;
 }

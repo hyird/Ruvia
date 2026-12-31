@@ -32,7 +32,6 @@
 #include "ruvia/lane_lease.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_abort.h"
-#include "ruvia/slot_pool.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_cancellation.h"
@@ -126,40 +125,6 @@ concept owning_callable_signature = requires { sizeof(move_only_function<signatu
 static_assert(owning_callable_signature<int&()> && owning_callable_signature<int&() const> && owning_callable_signature<int&() noexcept> && owning_callable_signature<int&() const noexcept>);
 static_assert(!owning_callable_signature<int&() &> && !owning_callable_signature<int&() const&> && !owning_callable_signature<int&() &&> && !owning_callable_signature<int&() const&&>);
 static_assert(!convertible_move_only_function_signature<int&() const, int&() &&>);
-
-struct slot_driver final {
-    enum class deadline_kind : std::uint8_t { io };
-    struct policy final {
-        using owner_type = slot_driver;
-        using deadline_kind_type = deadline_kind;
-        [[noreturn]] static void throw_acquire_failure(const slot_driver&, wait_status) {
-            throw std::runtime_error("acquire failed");
-        }
-        [[noreturn]] static void throw_aborted(const slot_driver&, pool_slot_abort_reason) {
-            throw std::runtime_error("slot aborted");
-        }
-        static void expire_slot(slot_driver& owner, std::size_t slot, deadline_kind) noexcept {
-            owner.expired_slot_ = slot;
-        }
-        static void cancel_slot(slot_driver& owner, std::size_t slot) noexcept {
-            owner.cancelled_slot_ = slot;
-            if (owner.on_cancel_) {
-                owner.on_cancel_();
-            }
-        }
-    };
-    std::optional<std::size_t> expired_slot_;
-    std::optional<std::size_t> cancelled_slot_;
-    move_only_function<void()> on_cancel_;
-};
-
-using test_slot_pool = slot_pool<slot_driver::policy>;
-template <typename pool_type>
-concept acquires_from_temporary = requires(pool_type&& p) { std::move(p).acquire(operation_deadline{}, std::nullopt, {}); };
-static_assert(!acquires_from_temporary<test_slot_pool> && !std::is_default_constructible_v<test_slot_pool::acquire_awaiter>);
-static_assert(!std::is_constructible_v<test_slot_pool::acquire_awaiter, test_slot_pool&, pool_lease_acquire_operation>);
-static_assert(!std::is_move_constructible_v<test_slot_pool::lease_guard> && !std::is_move_assignable_v<test_slot_pool::lease_guard>);
-static_assert(!std::is_move_constructible_v<test_slot_pool::cancellation_guard> && !std::is_move_assignable_v<test_slot_pool::cancellation_guard>);
 
 struct captured_failure_record final {
     std::string context_;
@@ -937,137 +902,29 @@ TEST(RuviaDeathTest, asio_completion_terminates_on_in_flight_destroy_or_post_han
         ::testing::ExitedWithCode(EXIT_SUCCESS), "");
 }
 
-TEST(Ruvia, slot_pool_public_primitives_and_abort_guards) {
-    using namespace ruvia::test::worker_queue_tests;
+TEST(Ruvia, operation_abort_guard_past_and_stopped_contracts) {
     EXPECT_FALSE(ruvia::worker_ref::current().valid());
-
-    // 1. slot_pool size validation, O(1) cancel encoding, stale/OOB ignore, off-worker & past/post-stop abort guards.
+    ruvia::test::handoff_worker owner;
     {
-        ruvia::test::handoff_worker owner, other;
-        slot_driver driver;
-        test_slot_pool pool(driver, 8, owner.worker_);
-        EXPECT_EQ(pool.worker().id(), owner.worker_.id());
-
-        std::size_t slot_a = 0;
-        const auto later = (std::chrono::steady_clock::time_point::max)();
-        const auto past = (std::chrono::steady_clock::time_point::min)();
-        {
-            const ruvia::event_loop_runner_guard r(owner.attachment_);
-            EXPECT_EQ(ruvia::worker_ref::current().id(), owner.worker_.id());
-            EXPECT_THROW((void)test_slot_pool(driver, 0, owner.worker_), std::invalid_argument);
-            EXPECT_THROW((void)test_slot_pool(driver, test_slot_pool::max_slot_count + 1, owner.worker_), std::invalid_argument);
-
-            ruvia::operation_abort_source s1;
-            bool unused = false;
-            EXPECT_THROW((void)ruvia::operation_abort_guard(s1, owner.worker_, {.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::now() - std::chrono::milliseconds(1))}, &unused, [](void*) noexcept {}, "past"), std::system_error);
-
-            std::vector<std::size_t> leased;
-            while (const auto s = pool.try_acquire()) {
-                leased.push_back(*s);
+        const ruvia::event_loop_runner_guard r(owner.attachment_);
+        EXPECT_EQ(ruvia::worker_ref::current().id(), owner.worker_.id());
+        ruvia::operation_abort_source s1;
+        bool unused = false;
+        EXPECT_THROW((void)ruvia::operation_abort_guard(s1, owner.worker_, {.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::now() - std::chrono::milliseconds(1))}, &unused, [](void*) noexcept {}, "past"), std::system_error);
+        owner.attachment_.request_stop();
+        bool stopped_rejected = false;
+        asio::post(owner.io_, [&] {
+            ruvia::operation_abort_source s2;
+            try {
+                (void)ruvia::operation_abort_guard(s2, owner.worker_, {.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::now() + std::chrono::hours(1))}, &unused, [](void*) noexcept {}, "stopped");
+            } catch (const std::system_error& err) {
+                stopped_rejected = err.code() == std::errc::operation_canceled;
             }
-            ASSERT_EQ(leased.size(), 8U);
-            slot_a = leased[0];
-            const auto slot_b = leased[5];
-            ruvia::stop_source stop_a, stop_b, fresh_b;
-            std::uint64_t stale_b = 0;
-            {
-                test_slot_pool::cancellation_guard ga(pool, slot_a, stop_a.token());
-                test_slot_pool::cancellation_guard gb(pool, slot_b, stop_b.token());
-                stale_b = gb.id();
-                EXPECT_EQ(gb.id() & test_slot_pool::slot_index_mask, slot_b);
-                stop_b.request_stop();
-                EXPECT_TRUE(driver.cancelled_slot_ == slot_b && pool.aborted(slot_b) && !pool.aborted(slot_a));
-            }
-            driver.cancelled_slot_.reset();
-            {
-                test_slot_pool::cancellation_guard gb2(pool, slot_b, fresh_b.token());
-                pool.cancel_operation_by_id(stale_b);
-                pool.cancel_operation_by_id((std::uint64_t{1} << test_slot_pool::slot_index_bits) | 99U);
-                pool.cancel_operation_by_id(0);
-                EXPECT_FALSE(driver.cancelled_slot_.has_value() || pool.aborted(slot_b));
-            }
-            for (std::size_t i = 1; i < leased.size(); ++i) {
-                pool.release(leased[i]);
-            }
-            EXPECT_TRUE(pool.arm_deadline(slot_a, later, slot_driver::deadline_kind::io));
-        }
-        EXPECT_FALSE(ruvia::worker_ref::current().valid());
-
-        EXPECT_THROW((void)pool.arm_deadline(slot_a, std::nullopt, slot_driver::deadline_kind::io), std::logic_error);
-        EXPECT_THROW((void)pool.arm_deadline(slot_a, past, slot_driver::deadline_kind::io), std::logic_error);
-        {
-            const ruvia::event_loop_runner_guard r(other.attachment_);
-            ruvia::stop_source s;
-            EXPECT_THROW((void)test_slot_pool::cancellation_guard(pool, slot_a, s.token()), std::logic_error);
-        }
-        {
-            const ruvia::event_loop_runner_guard r(owner.attachment_);
-            ASSERT_NE(pool.deadline_kind(slot_a), nullptr);
-            EXPECT_FALSE(pool.arm_deadline(slot_a, past, slot_driver::deadline_kind::io));
-            EXPECT_EQ(pool.deadline_kind(slot_a), nullptr);
-            pool.release(slot_a);
-            EXPECT_TRUE(pool.close() && !pool.try_acquire().has_value());
-            owner.attachment_.request_stop();
-            bool stopped_rejected = false;
-            asio::post(owner.io_, [&] {
-                ruvia::operation_abort_source s2;
-                bool unused = false;
-                try {
-                    (void)ruvia::operation_abort_guard(s2, owner.worker_, {.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::now() + std::chrono::hours(1))}, &unused, [](void*) noexcept {}, "stopped");
-                } catch (const std::system_error& err) {
-                    stopped_rejected = err.code() == std::errc::operation_canceled;
-                }
-            });
-            owner.io_.run();
-            EXPECT_TRUE(stopped_rejected);
-        }
-        other.stop_and_run();
+        });
+        owner.io_.run();
+        EXPECT_TRUE(stopped_rejected);
     }
-
-    // 2. Release clears armed deadline, timeout fires typed on_leave, and stop retires deadline before policy cancel.
-    ruvia::test::run_on_io_loop([](ruvia::event_loop_attachment& att, const ruvia::worker_ref& worker) -> ruvia::task<void> {
-        slot_driver driver;
-        test_slot_pool pool(driver, 1, worker);
-        const auto first = co_await pool.acquire(ruvia::operation_deadline{}, std::nullopt, {});
-        EXPECT_TRUE(pool.arm_deadline(first, std::chrono::steady_clock::now() + std::chrono::milliseconds(10), slot_driver::deadline_kind::io));
-        pool.release(first);
-        const auto second = pool.try_acquire().value();
-        (void)co_await ruvia::sleep_for(worker, std::chrono::milliseconds(25));
-        EXPECT_FALSE(driver.expired_slot_.has_value());
-
-        int leave_count = 0;
-        ruvia::test::leave_probe probe{leave_count};
-        auto waiter = pool.acquire(ruvia::operation_deadline{}, ruvia::operation_timeout(std::chrono::milliseconds(3)), {});
-        waiter.set_on_leave<&ruvia::test::leave_probe::mutate>(probe);
-        EXPECT_THROW((void)co_await std::move(waiter), std::runtime_error);
-        EXPECT_EQ(leave_count, 1);
-
-        bool stop_notified = false;
-        driver.on_cancel_ = [&, second] {
-            EXPECT_TRUE(pool.aborted(second) && pool.deadline_kind(second) == nullptr);
-            pool.release(second);
-            stop_notified = true;
-        };
-        EXPECT_TRUE(pool.arm_deadline(second, (std::chrono::steady_clock::time_point::max)(), slot_driver::deadline_kind::io));
-        att.request_stop();
-        (void)co_await ruvia::sleep_for(worker, std::chrono::milliseconds(1));
-        EXPECT_TRUE(stop_notified);
-    });
-}
-
-TEST(RuviaDeathTest, slot_pool_terminates_when_destroyed_with_leased_slots) {
-    using namespace ruvia::test::worker_queue_tests;
-    ASSERT_EXIT(
-        {
-            ruvia::test::exit_success_on_terminate();
-            ruvia::test::post_on_io_loop([](const ruvia::worker_ref& worker) {
-                slot_driver driver;
-                test_slot_pool pool(driver, 1, worker);
-                (void)pool.try_acquire();
-            });
-            std::_Exit(EXIT_FAILURE);
-        },
-        ::testing::ExitedWithCode(EXIT_SUCCESS), "");
+    EXPECT_FALSE(ruvia::worker_ref::current().valid());
 }
 
 TEST(Ruvia, unhandled_failure_sink_worker_group_collapse_and_selection_hash) {

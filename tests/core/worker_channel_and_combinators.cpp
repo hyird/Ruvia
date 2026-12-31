@@ -680,11 +680,9 @@ TEST(RuviaCoreRuntimeHelpersTest, SignalWatcherDisconnectClassificationAndAlloca
     ruvia::collect_thread_heap(false);
     ruvia::collect_thread_heap(true);
 
-    EXPECT_TRUE(ruvia::is_peer_disconnect_error(std::make_error_code(std::errc::broken_pipe)));
-    EXPECT_TRUE(ruvia::is_peer_disconnect_error(std::make_error_code(std::errc::connection_reset)));
     EXPECT_TRUE(ruvia::is_cancellation_error(std::make_error_code(std::errc::operation_canceled)));
-    EXPECT_FALSE(ruvia::is_peer_disconnect_or_cancellation(std::make_error_code(std::errc::invalid_argument)));
-    EXPECT_TRUE(ruvia::is_peer_disconnect_or_cancellation(std::make_exception_ptr(std::system_error(std::make_error_code(std::errc::broken_pipe)))));
+    EXPECT_FALSE(ruvia::is_cancellation_error(std::make_error_code(std::errc::invalid_argument)));
+    EXPECT_TRUE(ruvia::is_cancellation_error(std::make_exception_ptr(std::system_error(std::make_error_code(std::errc::operation_canceled)))));
 
     ruvia::sync_wait([](ruvia::event_loop_ref loop) -> ruvia::task<void> {
         ruvia::stop_source stop;
@@ -693,15 +691,12 @@ TEST(RuviaCoreRuntimeHelpersTest, SignalWatcherDisconnectClassificationAndAlloca
         co_return;
     });
 
-    // Off-loop construction and destruction of process_signal_watcher on single_owner worker_pool.
+    // Off-loop construction of process_signal_watcher is rejected synchronously.
     {
         ruvia::worker_pool sig_pool({.loop_count_ = 1});
         sig_pool.start();
         ruvia::stop_source stop;
-        {
-            ruvia::process_signal_watcher watcher(sig_pool.loop(0), stop);
-            watcher.cancel();
-        }
+        EXPECT_THROW((void)ruvia::process_signal_watcher(sig_pool.loop(0), stop), std::logic_error);
         sig_pool.join();
     }
 }

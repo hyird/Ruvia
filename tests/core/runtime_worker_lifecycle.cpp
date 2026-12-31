@@ -25,7 +25,6 @@
 #include "handoff_fixture.h"
 #include "runtime_worker_fixture.h"
 #include "ruvia/asio_bridge.h"
-#include "ruvia/client_lifecycle.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task_group.h"
@@ -42,142 +41,6 @@ using namespace ruvia::test::runtime_worker;
 template <typename runtime_type>
 concept can_async_join = requires(runtime_type&& runtime, const worker_ref& worker) { std::forward<runtime_type>(runtime).async_join(worker); };
 static_assert(can_async_join<worker_runtime&> && !can_async_join<worker_runtime&&>);
-
-class lifecycle_mock_owner final : public std::enable_shared_from_this<lifecycle_mock_owner> {
-public:
-    static constexpr std::string_view client_name = "lifecycle_mock";
-    static void throw_not_ready() {
-        throw std::logic_error("lifecycle_mock client is not connected");
-    }
-
-    struct backend_type final {
-        lifecycle_mock_owner& owner_;
-        [[nodiscard]] task<void> connect(operation_options) {
-            owner_.connect_entered_.notify();
-            co_await owner_.resume_connect_.wait();
-            throw std::runtime_error("dial failed");
-        }
-        [[nodiscard]] task<void> join() {
-            EXPECT_TRUE(owner_.loop_.worker().is_current());
-            worker_signal next_turn(owner_.loop_.worker());
-            if (!owner_.loop_.defer_cleanup([&next_turn] {
-                next_turn.notify();
-            })) {
-                throw std::logic_error("could not schedule backend join");
-            }
-            co_await next_turn.wait();
-            ++owner_.join_calls_;
-            if (owner_.fail_join_) {
-                throw std::runtime_error("join failed");
-            }
-        }
-        [[nodiscard]] task<void> join_after_operations() {
-            EXPECT_TRUE(owner_.loop_.worker().is_current());
-            ++owner_.after_operations_calls_;
-            co_return;
-        }
-        void close_now() noexcept {
-            EXPECT_TRUE(owner_.loop_.worker().is_current());
-            ++owner_.close_now_calls_;
-        }
-    };
-
-    [[nodiscard]] static std::shared_ptr<lifecycle_mock_owner> create(event_loop_ref loop) {
-        auto owner = std::make_shared<lifecycle_mock_owner>(std::move(loop));
-        owner->init_lifecycle();
-        return owner;
-    }
-
-    explicit lifecycle_mock_owner(event_loop_ref loop) :
-        loop_(std::move(loop)),
-        connect_entered_(loop_.worker()),
-        resume_connect_(loop_.worker()),
-        backend_{*this} {}
-
-    void init_lifecycle(client_phase initial = client_phase::fresh) {
-        lifecycle_.emplace(*this, loop_, initial);
-    }
-    [[nodiscard]] bool has_lifecycle() const noexcept {
-        return lifecycle_.has_value();
-    }
-    [[nodiscard]] backend_type& backend() noexcept {
-        return backend_;
-    }
-    [[nodiscard]] client_lifecycle<lifecycle_mock_owner>& lifecycle() noexcept {
-        return *lifecycle_;
-    }
-    [[nodiscard]] const worker_ref& worker() const noexcept {
-        return loop_.worker();
-    }
-    [[nodiscard]] auto wait_for_connect() {
-        return connect_entered_.wait();
-    }
-    void fail_connect() {
-        resume_connect_.notify();
-    }
-
-    std::atomic<int> close_now_calls_{0}, join_calls_{0}, after_operations_calls_{0};
-    bool fail_join_{false};
-
-private:
-    friend class client_lifecycle<lifecycle_mock_owner>;
-    event_loop_ref loop_;
-    worker_signal connect_entered_, resume_connect_;
-    backend_type backend_;
-    std::optional<client_lifecycle<lifecycle_mock_owner>> lifecycle_;
-};
-
-static_assert(client_lifecycle_owner<lifecycle_mock_owner> && !client_lifecycle_owner<int> && !client_lifecycle_owner<void>);
-static_assert(!std::is_move_constructible_v<client_lifecycle<lifecycle_mock_owner>> && !std::is_move_assignable_v<client_lifecycle<lifecycle_mock_owner>>);
-
-enum class close_path : std::uint8_t { serial,
-    connect_only,
-    foreign_request,
-    concurrent_shutdown };
-
-[[nodiscard]] task<void> retain_cold_payload(std::shared_ptr<int> payload) {
-    ADD_FAILURE() << "cold lifecycle operation unexpectedly ran: " << *payload;
-    co_return;
-}
-
-[[nodiscard]] task<void> observe_failed_connect(lifecycle_mock_owner& owner, close_path path) {
-    struct cleanup_obs final {
-        lifecycle_mock_owner& owner_;
-        std::weak_ptr<int> cold_payload_;
-        bool expired_after_{false};
-        void expire() noexcept {
-            EXPECT_TRUE(owner_.worker().is_current());
-            expired_after_ = owner_.join_calls_.load(std::memory_order_relaxed) == 1 && cold_payload_.expired();
-        }
-    };
-    auto payload = std::make_shared<int>(42);
-    cleanup_obs obs{owner, payload};
-    auto& lifecycle = owner.lifecycle();
-    capability_registration<&cleanup_obs::expire> cap(lifecycle.capability_scope(), obs);
-    auto cold = cap.attach(retain_cold_payload(std::move(payload)));
-    task_group control(owner.worker());
-    control.spawn([](lifecycle_mock_owner& o, close_path p) -> task<void> {
-        co_await o.wait_for_connect();
-        o.fail_connect();
-        if (p == close_path::foreign_request) {
-            std::thread([&o] {
-                o.lifecycle().request_stop();
-            }).join();
-        } else if (p == close_path::concurrent_shutdown) {
-            EXPECT_THROW(co_await o.lifecycle().shutdown(), std::runtime_error);
-        }
-    }(owner, path));
-    EXPECT_THROW(co_await lifecycle.connect(), std::runtime_error);
-    EXPECT_TRUE(lifecycle.token().stop_requested() && !cold.valid() && obs.expired_after_);
-    EXPECT_THROW(cap.require_active(), std::logic_error);
-    if (!owner.fail_join_) {
-        co_await lifecycle.shutdown();
-    } else if (path == close_path::serial) {
-        EXPECT_THROW(co_await lifecycle.shutdown(), std::runtime_error);
-    }
-    co_await control.join();
-    EXPECT_TRUE(owner.close_now_calls_.load() == 1 && owner.join_calls_.load() == 1);
-}
 
 }  // namespace ruvia::test::runtime_worker_lifecycle_tests
 
@@ -912,104 +775,16 @@ TEST(Ruvia, worker_runtime_async_join_and_shutdown_contracts) {
     }
 }
 
-TEST(Ruvia, client_lifecycle_and_defer_cleanup_contracts) {
-    using namespace ruvia::test::runtime_worker_lifecycle_tests;
-    // 1. defer_cleanup null rejections & client_lifecycle invalid loop/phase checks & unrun unwind.
-    {
-        void (*null_ptr)() = nullptr;
-        const ruvia::event_loop_ref retired{};
-        ruvia::test::handoff_worker owner;
-        for (const auto& check_loop : {retired, owner.loop_}) {
-            EXPECT_THROW((void)check_loop.defer_cleanup(null_ptr), std::invalid_argument);
-            EXPECT_THROW((void)check_loop.defer_cleanup(std::function<void()>{}), std::invalid_argument);
-            EXPECT_THROW((void)check_loop.defer_cleanup(ruvia::function_ref<void()>{}), std::invalid_argument);
-            EXPECT_THROW((void)check_loop.defer_cleanup(ruvia::move_only_function<void() const>{}), std::invalid_argument);
-            EXPECT_THROW((void)check_loop.defer_cleanup(ruvia::move_only_function<void() noexcept>{}), std::invalid_argument);
-        }
-        const auto bad = std::make_shared<lifecycle_mock_owner>(owner.loop_);
-        EXPECT_THROW((void)ruvia::client_lifecycle<lifecycle_mock_owner>::require_loop(retired), std::invalid_argument);
-        EXPECT_THROW((void)ruvia::client_lifecycle<lifecycle_mock_owner>(*bad, retired), std::invalid_argument);
-        EXPECT_THROW(bad->init_lifecycle(ruvia::client_phase::connecting), std::invalid_argument);
-        EXPECT_THROW(bad->init_lifecycle(ruvia::client_phase::closing), std::invalid_argument);
-        const auto fresh = lifecycle_mock_owner::create(owner.loop_);
-        fresh->lifecycle().request_stop();
+TEST(Ruvia, defer_cleanup_contracts) {
+    void (*null_ptr)() = nullptr;
+    const ruvia::event_loop_ref retired{};
+    ruvia::test::handoff_worker owner;
+    for (const auto& check_loop : {retired, owner.loop_}) {
+        EXPECT_THROW((void)check_loop.defer_cleanup(null_ptr), std::invalid_argument);
+        EXPECT_THROW((void)check_loop.defer_cleanup(std::function<void()>{}), std::invalid_argument);
+        EXPECT_THROW((void)check_loop.defer_cleanup(ruvia::function_ref<void()>{}), std::invalid_argument);
+        EXPECT_THROW((void)check_loop.defer_cleanup(ruvia::move_only_function<void() const>{}), std::invalid_argument);
+        EXPECT_THROW((void)check_loop.defer_cleanup(ruvia::move_only_function<void() noexcept>{}), std::invalid_argument);
     }
-
-    // 2. Foreign stop closes initially connected idle backend; bind stop failure & detached context retirement.
-    {
-        ruvia::test::handoff_worker owner;
-        const auto connected = std::make_shared<lifecycle_mock_owner>(owner.loop_);
-        connected->init_lifecycle(ruvia::client_phase::connected);
-        connected->lifecycle().request_stop();
-        connected->lifecycle().request_stop();
-        EXPECT_EQ(connected->close_now_calls_.load(), 0);
-        owner.stop_and_run();
-        EXPECT_TRUE(connected->close_now_calls_.load() == 1 && connected->join_calls_.load() == 1 && connected->after_operations_calls_.load() == 1);
-
-        for (const bool retired : {false, true}) {
-            ruvia::test::handoff_worker stop_owner;
-            const auto unpublished = std::make_shared<lifecycle_mock_owner>(stop_owner.loop_);
-            stop_owner.attachment_.request_stop();
-            if (retired) {
-                stop_owner.attachment_.run();
-                EXPECT_THROW(unpublished->init_lifecycle(), std::invalid_argument);
-            } else {
-                EXPECT_THROW(unpublished->init_lifecycle(), std::runtime_error);
-                stop_owner.attachment_.run();
-            }
-            EXPECT_TRUE(!unpublished->has_lifecycle() && unpublished->close_now_calls_.load() == (retired ? 0 : 1));
-        }
-
-        auto detached_io = std::make_unique<asio::io_context>();
-        ruvia::event_loop_attachment detached_att(*detached_io, {.blocking_pool_ = nullptr});
-        auto detached_owner = lifecycle_mock_owner::create(detached_att.loop());
-        detached_io.reset();
-        detached_owner->lifecycle().request_stop();
-        EXPECT_FALSE(detached_owner->lifecycle().capability_scope().active());
-    }
-
-    // 3. Fresh scope handoff race, connect failure + request_stop/join failure, and caller shutdown failure isolation.
-    {
-        ruvia::worker_pool loops({.loop_count_ = 1, .queue_capacity_ = 8, .blocking_pool_ = nullptr});
-        const auto loop = loops.loop(0);
-        loops.start();
-
-        for (int i = 0; i < 16; ++i) {
-            const auto owner = lifecycle_mock_owner::create(loop);
-            std::barrier<> begin(2);
-            auto root = loop.submit([](lifecycle_mock_owner& o, std::barrier<>& b) -> ruvia::task<void> {
-                b.arrive_and_wait();
-                auto payload = std::make_shared<int>(42);
-                const std::weak_ptr weak = payload;
-                auto cold = o.lifecycle().capability_scope().attach(retain_cold_payload(std::move(payload)));
-                co_await o.lifecycle().shutdown();
-                EXPECT_TRUE(!cold.valid() && weak.expired());
-            }(*owner, begin))
-                            .take_value();
-            begin.arrive_and_wait();
-            owner->lifecycle().request_stop();
-            std::move(root).take_value();
-            EXPECT_TRUE(owner->close_now_calls_.load() <= 1 && owner->join_calls_.load() == owner->close_now_calls_.load());
-        }
-
-        for (const auto path : {close_path::serial, close_path::foreign_request}) {
-            const auto owner = lifecycle_mock_owner::create(loop);
-            loop.submit(observe_failed_connect(*owner, path)).take_value().take_value();
-        }
-        for (const auto path : {close_path::serial, close_path::connect_only, close_path::concurrent_shutdown}) {
-            auto owner = lifecycle_mock_owner::create(loop);
-            owner->fail_join_ = true;
-            loop.submit(observe_failed_connect(*owner, path)).take_value().take_value();
-        }
-        auto owner = lifecycle_mock_owner::create(loop);
-        owner->fail_join_ = true;
-        EXPECT_THROW(loop.submit(owner->lifecycle().shutdown()).take_value().take_value(), std::runtime_error);
-        EXPECT_EQ(loop.submit([]() -> ruvia::task<int> {
-            co_return 42;
-        }())
-                      .take_value()
-                      .take_value(),
-            42);
-        loops.join();
-    }
+    owner.stop_and_run();
 }

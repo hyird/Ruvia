@@ -31,60 +31,6 @@ struct dispatcher_node final {
     std::size_t next_{no_dispatcher_node};
 };
 
-#ifdef _MSC_VER
-#pragma warning(push)
-#pragma warning(disable : 4324)
-#endif
-struct single_slot_storage final {
-    static constexpr std::size_t alignment = 64;
-    alignas(alignment) std::array<std::byte, 256> buffer_{};
-    std::atomic_bool in_use_{false};
-};
-
-template <typename item_type>
-class single_slot_allocator {
-public:
-    using value_type = item_type;
-    template <typename other_type>
-    struct rebind {
-        using other = single_slot_allocator<other_type>;
-    };
-
-    explicit single_slot_allocator(single_slot_storage& storage) noexcept :
-        storage_(&storage) {}
-    template <typename other_type>
-    single_slot_allocator(const single_slot_allocator<other_type>& other) noexcept :
-        storage_(other.storage_) {}
-
-    [[nodiscard]] value_type* allocate(std::size_t count) {
-        if constexpr (alignof(value_type) <= single_slot_storage::alignment) {
-            if (count <= storage_->buffer_.size() / sizeof(value_type) && !storage_->in_use_.exchange(true, std::memory_order_acq_rel)) {
-                return static_cast<value_type*>(static_cast<void*>(storage_->buffer_.data()));
-            }
-        }
-        return std::allocator<value_type>{}.allocate(count);
-    }
-
-    void deallocate(value_type* pointer, std::size_t count) noexcept {
-        if (static_cast<const void*>(pointer) == static_cast<const void*>(storage_->buffer_.data())) {
-            storage_->in_use_.store(false, std::memory_order_release);
-            return;
-        }
-        std::allocator<value_type>{}.deallocate(pointer, count);
-    }
-
-    template <typename other_type>
-    [[nodiscard]] bool operator==(const single_slot_allocator<other_type>& other) const noexcept {
-        return storage_ == other.storage_;
-    }
-
-private:
-    template <typename>
-    friend class single_slot_allocator;
-
-    single_slot_storage* storage_;
-};
-
 class resume_ring final {
 public:
     explicit resume_ring(std::size_t initial_capacity) :
@@ -189,9 +135,6 @@ public:
     [[nodiscard]] dispatcher_node& node_at(std::size_t index) noexcept {
         return nodes_[index];
     }
-    [[nodiscard]] single_slot_storage& drain_wakeup_slot() noexcept {
-        return drain_wakeup_slot_;
-    }
     [[nodiscard]] bool idle_locked() const noexcept {
         return pending_count_ == 0 && active_count_ == 0;
     }
@@ -227,7 +170,6 @@ private:
     std::size_t active_count_{0};
     bool drain_scheduled_{false};
     bool abandon_drain_{false};
-    single_slot_storage drain_wakeup_slot_{};
 };
 
 // Completion & coroutine-resume lane embedded in worker_dispatcher.
@@ -251,9 +193,6 @@ public:
     completion_lane(const completion_lane&) = delete;
     completion_lane& operator=(const completion_lane&) = delete;
 
-    [[nodiscard]] single_slot_storage& wakeup_slot() noexcept {
-        return wakeup_slot_;
-    }
     [[nodiscard]] bool idle_locked() const noexcept {
         return !wakeup_scheduled_ && callable_completions_ == 0;
     }
@@ -292,10 +231,6 @@ private:
     bool prefer_resume_{false};
     bool wakeup_scheduled_{false};
     std::size_t callable_completions_{0};
-    single_slot_storage wakeup_slot_{};
 };
-#ifdef _MSC_VER
-#pragma warning(pop)
-#endif
 
 }  // namespace ruvia::detail

@@ -206,7 +206,54 @@ public:
 
 private:
     struct lane_deadline final {
-        deadline_lifecycle<> deadline_;
+        class deadline_lifecycle final {
+        public:
+            using clock_type = std::chrono::steady_clock;
+
+            void arm(clock_type::time_point deadline_value) noexcept {
+                state_.template emplace<active>(deadline_value);
+            }
+
+            void reset() noexcept {
+                state_.template emplace<inactive>();
+            }
+
+            [[nodiscard]] bool expired() const noexcept {
+                return std::holds_alternative<expired_state>(state_);
+            }
+
+            [[nodiscard]] bool engaged() const noexcept {
+                return !std::holds_alternative<inactive>(state_);
+            }
+
+            [[nodiscard]] std::optional<std::monostate> expire(clock_type::time_point now) noexcept {
+                const auto* armed = std::get_if<active>(&state_);
+                if (armed == nullptr || armed->deadline_ > now) {
+                    return std::nullopt;
+                }
+                state_.template emplace<expired_state>();
+                return std::monostate{};
+            }
+
+            [[nodiscard]] bool take_expired() noexcept {
+                const bool was_expired = expired();
+                reset();
+                return was_expired;
+            }
+
+        private:
+            struct inactive final {};
+            struct active final {
+                explicit active(clock_type::time_point armed_deadline) noexcept :
+                    deadline_(armed_deadline) {}
+                clock_type::time_point deadline_;
+            };
+            struct expired_state final {};
+
+            std::variant<inactive, active, expired_state> state_;
+        };
+
+        deadline_lifecycle deadline_;
         worker_timer_registration timer_;
     };
 

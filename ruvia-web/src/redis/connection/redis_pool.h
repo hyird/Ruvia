@@ -26,7 +26,7 @@
 #include "ruvia/operation_options.h"
 #include "ruvia/redis_executor.h"
 #include "ruvia/server_observation.h"
-#include "ruvia/slot_pool.h"
+#include "data/slot_pool.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"

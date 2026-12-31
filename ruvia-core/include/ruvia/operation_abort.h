@@ -111,13 +111,13 @@ class operation_abort_guard final {
 public:
     using interrupt_type = void (*)(void*) noexcept;
 
-    operation_abort_guard(operation_abort_source& source RUVIA_LIFETIMEBOUND, const worker_ref& worker_value RUVIA_LIFETIMEBOUND, const operation_options& options, void* target RUVIA_LIFETIMEBOUND, interrupt_type interrupt, const char* operation_name RUVIA_LIFETIMEBOUND);
+    operation_abort_guard(operation_abort_source& source RUVIA_LIFETIMEBOUND, const worker_ref& worker_value, const operation_options& options, void* target RUVIA_LIFETIMEBOUND, interrupt_type interrupt, const char* operation_name RUVIA_LIFETIMEBOUND);
 
     template <typename fn_type, fn_type interrupt_fn, typename target_type>
         requires std::is_nothrow_invocable_v<fn_type, target_type&>
     operation_abort_guard(
         operation_abort_source& source RUVIA_LIFETIMEBOUND,
-        const worker_ref& worker_value RUVIA_LIFETIMEBOUND,
+        const worker_ref& worker_value,
         const operation_options& options,
         target_type& target RUVIA_LIFETIMEBOUND,
         std::integral_constant<fn_type, interrupt_fn>,
@@ -135,10 +135,6 @@ public:
     template <typename fn_type, fn_type interrupt_fn, typename target_type>
     operation_abort_guard(operation_abort_source&&, const worker_ref&, const operation_options&, target_type&, std::integral_constant<fn_type, interrupt_fn>, const char*) = delete;
     template <typename fn_type, fn_type interrupt_fn, typename target_type>
-    operation_abort_guard(operation_abort_source&, worker_ref&&, const operation_options&, target_type&, std::integral_constant<fn_type, interrupt_fn>, const char*) = delete;
-    template <typename fn_type, fn_type interrupt_fn, typename target_type>
-    operation_abort_guard(operation_abort_source&, const worker_ref&&, const operation_options&, target_type&, std::integral_constant<fn_type, interrupt_fn>, const char*) = delete;
-    template <typename fn_type, fn_type interrupt_fn, typename target_type>
         requires(!std::is_lvalue_reference_v<target_type>)
     operation_abort_guard(operation_abort_source&, const worker_ref&, const operation_options&, target_type&&, std::integral_constant<fn_type, interrupt_fn>, const char*) = delete;
 
@@ -146,7 +142,7 @@ public:
         requires std::is_nothrow_invocable_v<decltype(interrupt_fn), target_type&>
     [[nodiscard]] static operation_abort_guard bind(
         operation_abort_source& source RUVIA_LIFETIMEBOUND,
-        const worker_ref& worker_value RUVIA_LIFETIMEBOUND,
+        const worker_ref& worker_value,
         const operation_options& options,
         target_type& target RUVIA_LIFETIMEBOUND,
         const char* operation_name RUVIA_LIFETIMEBOUND) {
@@ -164,16 +160,10 @@ public:
     template <auto interrupt_fn, typename target_type>
     static operation_abort_guard bind(operation_abort_source&&, const worker_ref&, const operation_options&, target_type&, const char*) = delete;
     template <auto interrupt_fn, typename target_type>
-    static operation_abort_guard bind(operation_abort_source&, worker_ref&&, const operation_options&, target_type&, const char*) = delete;
-    template <auto interrupt_fn, typename target_type>
-    static operation_abort_guard bind(operation_abort_source&, const worker_ref&&, const operation_options&, target_type&, const char*) = delete;
-    template <auto interrupt_fn, typename target_type>
         requires(!std::is_lvalue_reference_v<target_type>)
     static operation_abort_guard bind(operation_abort_source&, const worker_ref&, const operation_options&, target_type&&, const char*) = delete;
 
     operation_abort_guard(operation_abort_source&&, const worker_ref&, const operation_options&, void*, interrupt_type, const char*) = delete;
-    operation_abort_guard(operation_abort_source&, worker_ref&&, const operation_options&, void*, interrupt_type, const char*) = delete;
-    operation_abort_guard(operation_abort_source&, const worker_ref&&, const operation_options&, void*, interrupt_type, const char*) = delete;
     operation_abort_guard(const operation_abort_guard&) = delete;
     operation_abort_guard& operator=(const operation_abort_guard&) = delete;
     operation_abort_guard(operation_abort_guard&&) = delete;

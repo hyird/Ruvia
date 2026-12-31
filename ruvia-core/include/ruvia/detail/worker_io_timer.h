@@ -118,15 +118,6 @@ template <blocking_callable fn_type>
         std::static_pointer_cast<blocking_offload_state<result_type>>(std::move(admission.state_)));
 }
 
-template <blocking_callable fn_type>
-[[nodiscard]] auto run_blocking_impl(retained_io_token retained_io, fn_type fn, operation_options options = {}, std::optional<std::weak_ptr<blocking_pool_access::state_type>> explicit_pool = std::nullopt) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
-    auto worker_value = retained_io_worker(retained_io);
-    return run_blocking_impl(std::move(worker_value), std::move(fn), std::move(options), retained_io, std::move(explicit_pool));
-}
-
-// A host with peer dependencies may keep I/O deadlines alive between closing
-// admission and finalization. Ordinary timers still stop at admission close.
-void keep_io_timers_until_finalize(const worker_ref& worker) noexcept;
 [[nodiscard]] bool schedule_io_timer(worker_timer_registration& timer, const worker_ref& worker, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status) noexcept> completion);
 [[nodiscard]] bool schedule_io_timer(worker_timer_registration& timer, retained_io_token retained_io, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status) noexcept> completion);
 

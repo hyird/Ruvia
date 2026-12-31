@@ -50,9 +50,7 @@ public:
     };
 
 public:
-    explicit worker_signal(const worker_ref& worker_value RUVIA_LIFETIMEBOUND);
-    worker_signal(worker_ref&&) = delete;
-    worker_signal(const worker_ref&&) = delete;
+    explicit worker_signal(worker_ref worker_value);
     ~worker_signal();
 
     worker_signal(const worker_signal&) = delete;
@@ -88,13 +86,11 @@ private:
     [[nodiscard]] static task<void> await_operation(wait_operation operation) {
         co_await std::move(operation);
     }
-    [[nodiscard]] static const worker_ref& require_worker(const worker_ref& worker_value);
+    [[nodiscard]] static worker_ref require_worker(worker_ref worker_value);
     void require_current_worker() const;
     void resume_scheduled(wait_operation* waiter, std::coroutine_handle<> continuation);
 
-    // The owning session/connection keeps its stable worker_ref alive until
-    // every signal waiter and scheduled resumption has joined.
-    const worker_ref& worker_;
+    worker_ref worker_;
     detail::intrusive_fifo<wait_operation, &wait_operation::wait_next_> waiters_;
     std::size_t scheduled_waiters_{0};
     std::size_t reserved_waits_{0};

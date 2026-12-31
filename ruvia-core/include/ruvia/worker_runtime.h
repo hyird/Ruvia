@@ -144,7 +144,7 @@ public:
     // Rejects self-join / observer / posting / reentrant stacks with logic_error
     // without stopping. Otherwise stops and joins all members, returning `primary`
     // or the first member failure and reporting distinct additional failures once.
-    [[nodiscard]] std::exception_ptr join(std::exception_ptr primary = nullptr) noexcept;
+    [[nodiscard]] std::exception_ptr join(std::exception_ptr primary = nullptr);
 
 private:
     friend class worker_runtime;

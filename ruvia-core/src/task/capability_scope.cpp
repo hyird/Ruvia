@@ -14,8 +14,8 @@
 
 namespace ruvia {
 
-capability_scope::capability_scope(const worker_ref& worker) :
-    worker_(worker.valid() ? worker : throw std::invalid_argument("operation scope worker must be valid")) {}
+capability_scope::capability_scope(worker_ref worker) :
+    worker_(worker.valid() ? std::move(worker) : throw std::invalid_argument("operation scope worker must be valid")) {}
 
 capability_scope::join_operation::~join_operation() {
     if (suspended_) {
