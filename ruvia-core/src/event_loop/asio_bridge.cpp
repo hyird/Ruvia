@@ -139,15 +139,15 @@ void attached_worker_state::attach(const std::shared_ptr<attached_worker_state>&
         worker_,
         worker_loop_gate_hooks{
             .request_stop_ = [weak = weak_from_this()]() noexcept {
-                if (const auto state = weak.lock()) {
-                    state->stop_.request_stop(state->weak_from_this());
-                }
-            },
+        if (const auto state = weak.lock()) {
+            state->stop_.request_stop(state->weak_from_this());
+        }
+    },
             .finalize_ = [weak = weak_from_this()]() noexcept {
-                if (const auto state = weak.lock()) {
-                    state->stop_.finalize(state->weak_from_this());
-                }
-            },
+        if (const auto state = weak.lock()) {
+            state->stop_.finalize(state->weak_from_this());
+        }
+    },
             .failure_sink_ = report_failure,
             .track_stop_listeners_ = true,
         });
@@ -156,13 +156,13 @@ void attached_worker_state::attach(const std::shared_ptr<attached_worker_state>&
 
     stop_.configure({
         .stop_admission_ = [this]() noexcept {
-            gate_->complete_stop_admission();
-        },
+        gate_->complete_stop_admission();
+    },
         .finalize_ = [this]() noexcept {
-            dispatcher_->retire_context([this] {
-                service_->release_state(this);
-            });
-        },
+        dispatcher_->retire_context([this] {
+            service_->release_state(this);
+        });
+    },
     });
     service_->retain(self);
     claim_retained_ = true;

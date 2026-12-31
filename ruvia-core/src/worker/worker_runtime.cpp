@@ -142,22 +142,22 @@ public:
             worker_,
             detail::worker_loop_gate_hooks{
                 .request_stop_ = [weak = weak_from_this()]() noexcept {
-                    if (const auto self = weak.lock()) {
-                        self->request_stop();
-                    }
-                },
+            if (const auto self = weak.lock()) {
+                self->request_stop();
+            }
+        },
                 .finalize_ = [weak = weak_from_this()]() noexcept {
-                    if (const auto self = weak.lock()) {
-                        self->finish_loop_stop_admission();
-                    }
-                },
+            if (const auto self = weak.lock()) {
+                self->finish_loop_stop_admission();
+            }
+        },
                 .failure_sink_ = [weak = weak_from_this()](std::exception_ptr failure) noexcept {
-                    if (const auto self = weak.lock()) {
-                        (void)self->fail(std::move(failure));
-                    } else {
-                        report_unhandled_failure("worker runtime", std::move(failure));
-                    }
-                },
+            if (const auto self = weak.lock()) {
+                (void)self->fail(std::move(failure));
+            } else {
+                report_unhandled_failure("worker runtime", std::move(failure));
+            }
+        },
             });
         dispatcher_->bind_loop_gate(gate);
         stop_coord_.gate_ = gate;
