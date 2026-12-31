@@ -3996,7 +3996,7 @@ ruvia::app().install(ruvia::use_http_client({
 | `resolve_failed` | `3` | DNS 解析失败 |
 | `connect_failed` | `4` | 建连失败 |
 | `tls_failed` | `5` | TLS 失败 |
-| `protocol_unavailable` | `6` | 所选版本集合或对端协议能力不满足请求（如 HTTP/2 对端未启用扩展 CONNECT 且无法使用 HTTP/1.1） |
+| `protocol_unavailable` | `6` | 所选版本集合或对端协议能力不满足请求（如 HTTP/2 或 HTTP/3 对端未启用扩展 CONNECT 且没有其他可用版本） |
 | `io_error` | `7` | 传输 I/O 错误 |
 | `protocol_error` | `8` | 协议错误（含畸形 `Content-Encoding`） |
 | `response_too_large` | `9` | 响应超过上限 |
@@ -4121,7 +4121,9 @@ co_return c.text(std::move(*body).take_text());
 - **SSE 上游**：把 `body().read()` 的分块交给 `sse_parser`（见 [`"ruvia/http_server_sent_events.h"`](ruvia-http.md#api-http-server-sent-events-h)）。
 - **通用 Upgrade**：`request.upgrade()` 总在 HTTP/1.1 上进行（复用 HTTP/1.1 空闲连接或新建只报价 `http/1.1` 的连接），只校验 HTTP 切换协定并交付 101 之后的原始字节；非 101 保留为普通 HTTP 响应。普通 `send()` 不接受意外的 101。
 - **放弃上传**：`exchange.body().abandon()` 只停止发送；HTTP/1 读完响应后关闭连接，HTTP/2 / HTTP/3 只结束发送方向。据 `writable()` 停止泵送正文。
-- **WebSocket 客户端**：协议选择以请求的有效 `versions_` 为准。协商到 HTTP/2 时，只有对端通告 `SETTINGS_ENABLE_CONNECT_PROTOCOL=1` 才发送扩展 CONNECT（[RFC 8441 §3](https://www.rfc-editor.org/rfc/rfc8441.html#section-3)）。设置缺失或为 `0` 时，若允许 HTTP/1.1，改用另一条 HTTP/1.1 连接进行 Upgrade，沿用原路由、TLS 校验和握手截止期，不改变其他请求的协议偏好；否则返回 `protocol_unavailable`，`request_written()` 为 `false`。已发出的握手遭拒不会改用 HTTP/1.1 重发；`handshake_rejected` 时 `status()` 为拒绝状态。会话契约见 [`"ruvia/websocket.h"`](#api-websocket-h)。
+- **WebSocket 客户端**：协议选择以请求的有效 `versions_` 为准。HTTP/2 和 HTTP/3 只有在对端通告 `SETTINGS_ENABLE_CONNECT_PROTOCOL=1` 后才发送扩展 CONNECT（[RFC 8441 §3](https://www.rfc-editor.org/rfc/rfc8441.html#section-3)、[RFC 9220 §3](https://www.rfc-editor.org/rfc/rfc9220.html#section-3)）。收到的 SETTINGS 中该项缺失或为 `0` 时：
+  - HTTP/3 改按原路由允许的 TCP 版本协商，不将 Alt-Svc 标记为失效；HTTP/2 则改用另一条 HTTP/1.1 连接进行 Upgrade。没有允许的后续版本时返回 `protocol_unavailable`，`request_written()` 为 `false`。
+  - 重新选路只发生在提交握手前，沿用原 TLS 校验和握手截止期，不改变其他请求的协议偏好。已发出的握手遭拒不会换协议重发；`handshake_rejected` 时 `status()` 为拒绝状态。会话契约见 [`"ruvia/websocket.h"`](#api-websocket-h)。
 - **独立拥有者收尾**：结束前 `co_await owner.shutdown()`，并在事件循环退役前收束所有已启动任务、销毁响应。
 - 示例：[../examples/http_client.cpp](../examples/http_client.cpp)、[../examples/realtime_tunnels.cpp](../examples/realtime_tunnels.cpp)。
 

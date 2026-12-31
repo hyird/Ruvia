@@ -76,6 +76,18 @@ void throw_if_abandoned(const http_client_response_state& state_value) {
         throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP request abandoned before transport admission");
     }
 }
+
+#if defined(RUVIA_ENABLE_HTTP2) || defined(RUVIA_ENABLE_HTTP3)
+// Neither driver has submitted HEADERS. Reselect for this WebSocket only;
+// the connection and its route remain usable for other requests.
+void prepare_websocket_fallback(const http_client_request_storage& request, bool has_alternative, http_client_exchange_control_state& exchange, client_exchange_deadline_tracker& deadlines) {
+    if (!request.websocket() || !has_alternative) {
+        throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "peer did not enable Extended CONNECT");
+    }
+    exchange.prepare_retry();
+    deadlines.begin_acquire();
+}
+#endif
 }  // namespace
 
 void client_idle_lru_registry::link(http_client_idle_node& node, http_client_idle_kind kind, bool closing) noexcept {
@@ -828,13 +840,7 @@ task<void> http_client_pool::execute_tcp_request(const http_client_request_stora
                 }
                 throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "upstream renegotiated the protocol repeatedly");
             case http2_exchange_result::extended_connect_unavailable:
-                if (!request.websocket() || offer != client_alpn::negotiate) {
-                    throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "HTTP/2 peer did not enable Extended CONNECT");
-                }
-                // No HEADERS were submitted. Release this lease before acquiring
-                // HTTP/1.1, without draining HTTP/2 or changing the pool preference.
-                ex.prepare_retry();
-                deadlines.begin_acquire();
+                prepare_websocket_fallback(request, offer == client_alpn::negotiate, ex, deadlines);
                 offer = client_alpn::http11;
                 break;
         }
@@ -1105,12 +1111,18 @@ task<bool> http_client_pool::execute_http3(const http_client_request_storage& re
     auto* const selected = co_await acquire_http3_connection(host, port, route.server_name_, fresh, deadlines.active_deadline(), stop, state);
     claim_connection(*selected, admission);
     const connection_use_guard use(*this, *selected, fresh);
-    const auto used = co_await selected->execute(request, !required, alt_used, deadlines, stop, state);
-    if (!used) {
-        advertisement_inbox_.mark_alt_svc_broken(route, host, port);
-        deadlines.begin_acquire();
+    switch (co_await selected->execute(request, !required, alt_used, deadlines, stop, state)) {
+        case http3_exchange_result::complete:
+            co_return true;
+        case http3_exchange_result::alternative_failed:
+            advertisement_inbox_.mark_alt_svc_broken(route, host, port);
+            deadlines.begin_acquire();
+            break;
+        case http3_exchange_result::extended_connect_unavailable:
+            prepare_websocket_fallback(request, !required, *state.exchange_control(), deadlines);
+            break;
     }
-    co_return used;
+    co_return false;
 }
 
 task<std::optional<http_tunnel_input>> http_client_pool::read_http3_tunnel_input(http_client_response pin, operation_options operation) {

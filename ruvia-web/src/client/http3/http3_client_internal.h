@@ -163,7 +163,12 @@ public:
     void cancel(stream& item, std::error_code code, http3_error_code reset_code = http3_error_code::request_cancelled) noexcept;
     void fail_stream(stream& item, std::exception_ptr failure, http3_error_code reset_code) noexcept;
     void release(http_client_response_state& response) noexcept;
-    [[nodiscard]] task<void> prepare_stream_attempt(stream& item, const http_client_request_storage& request, bool may_send_early, unsigned attempt);
+    enum class stream_admission : std::uint8_t {
+        opened,
+        retry,
+        extended_connect_unavailable,
+    };
+    [[nodiscard]] task<stream_admission> prepare_stream_attempt(stream& item, const http_client_request_storage& request, bool may_send_early, unsigned attempt);
     [[nodiscard]] task<void> run_stream_exchange(stream& item, const http_client_request_storage& request, std::string_view alt_used, http_client_response_state& response);
     void validate_retry_eligibility(const stream& item, const http_client_response_state& response, bool may_send_early, bool reused_retry, unsigned attempt) const;
     void submit_request_head(stream& item, const http_client_request_storage& request, std::string_view alt_used);

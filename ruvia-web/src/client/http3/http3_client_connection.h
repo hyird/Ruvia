@@ -58,6 +58,12 @@ private:
     std::uint64_t clock_{};
 };
 
+enum class http3_exchange_result : std::uint8_t {
+    complete,
+    alternative_failed,
+    extended_connect_unavailable,
+};
+
 // Worker-affine UDP/TLS/QUIC session owner of one route. The pool keeps this
 // owner alive until it is reclaimable, and through join() on shutdown,
 // including cancellation completions of both UDP directions.
@@ -67,7 +73,7 @@ public:
     ~http3_client_connection();
     http3_client_connection(const http3_client_connection&) = delete;
     http3_client_connection& operator=(const http3_client_connection&) = delete;
-    [[nodiscard]] task<bool> execute(const http_client_request_storage& request, bool fallback, std::string_view alt_used, client_exchange_deadline_tracker& deadlines, stop_token stop, http_client_response_state& response);
+    [[nodiscard]] task<http3_exchange_result> execute(const http_client_request_storage& request, bool fallback, std::string_view alt_used, client_exchange_deadline_tracker& deadlines, stop_token stop, http_client_response_state& response);
     void close() noexcept;
     void retire_addresses() noexcept;
     [[nodiscard]] std::uint64_t connection_id() const noexcept;

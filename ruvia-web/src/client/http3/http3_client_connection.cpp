@@ -205,7 +205,7 @@ void http3_client_connection::release_response_credit(http_client_response_state
     }
 }
 
-task<void> http3_client_connection::session::prepare_stream_attempt(stream& item, const http_client_request_storage& request, bool may_send_early, unsigned attempt) {
+auto http3_client_connection::session::prepare_stream_attempt(stream& item, const http_client_request_storage& request, bool may_send_early, unsigned attempt) -> task<stream_admission> {
     while (!quic_->handshake_completed() && (!may_send_early || attempt != 0 || early_rejected_)) {
         check(item);
         co_await item.signal_.wait();
@@ -218,28 +218,30 @@ task<void> http3_client_connection::session::prepare_stream_attempt(stream& item
             co_await item.signal_.wait();
         }
     }
-    if (request.is_tunnel() && !request.tunnel_protocol().empty()) {
-        while (!quic_->http3().peer_settings()) {
-            check(item);
-            co_await item.signal_.wait();
-        }
-        if (!quic_->http3().peer_settings()->enable_connect_protocol_) {
-            throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "peer disabled extended CONNECT");
-        }
-    }
+    bool awaiting_settings = !request.tunnel_protocol().empty();
     for (;;) {
         check(item);
         if (!usable()) {
             if (attempt == 0) {
-                item.retry_ = true;
-                co_return;
+                co_return stream_admission::retry;
             }
             throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "HTTP/3 session is draining");
+        }
+        if (awaiting_settings) {
+            const auto settings = quic_->http3().peer_settings();
+            if (!settings) {
+                co_await item.signal_.wait();
+                continue;
+            }
+            if (!settings->enable_connect_protocol_) {
+                co_return stream_admission::extended_connect_unavailable;
+            }
+            awaiting_settings = false;
         }
         if (active_streams_.size() < pool_.config().http3_.max_concurrent_streams_) {
             if (auto id = quic_->open_request_stream()) {
                 bind_stream_id(item, *id);
-                co_return;
+                co_return stream_admission::opened;
             }
         }
         co_await item.signal_.wait();
@@ -318,7 +320,7 @@ void http3_client_connection::session::validate_retry_eligibility(const stream& 
     }
 }
 
-task<bool> http3_client_connection::execute(const http_client_request_storage& request, bool fallback, std::string_view alt_used, client_exchange_deadline_tracker& deadlines, stop_token stop, http_client_response_state& response) {
+task<http3_exchange_result> http3_client_connection::execute(const http_client_request_storage& request, bool fallback, std::string_view alt_used, client_exchange_deadline_tracker& deadlines, stop_token stop, http_client_response_state& response) {
     const std::string_view host = route_.host_;
     if (request.is_upgrade()) {
         throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "HTTP/1 Upgrade is unavailable over HTTP/3");
@@ -331,7 +333,7 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
         co_await select_endpoint(may_send_early, deadlines, stop, response);
     } catch (...) {
         if (can_fallback_from_http3(std::current_exception(), fallback, stop, response, deadlines, race_->retired_)) {
-            co_return false;
+            co_return http3_exchange_result::alternative_failed;
         }
         throw;
     }
@@ -383,7 +385,7 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
         }
     } catch (...) {
         if (can_fallback_from_http3(std::current_exception(), fallback, stop, response, item.deadlines_, self.retired_)) {
-            co_return false;
+            co_return http3_exchange_result::alternative_failed;
         }
         throw;
     }
@@ -397,9 +399,12 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
         current.connection_generation_ = self.generation_;
         self.capture_connection_info(response, self.requests_ != 0);
         self.schedule(item);
-        co_await self.prepare_stream_attempt(item, request, may_send_early, attempt);
+        const auto admission = co_await self.prepare_stream_attempt(item, request, may_send_early, attempt);
+        if (admission == session::stream_admission::extended_connect_unavailable) {
+            co_return http3_exchange_result::extended_connect_unavailable;
+        }
         bool reused_retry = false;
-        if (!item.retry_) {
+        if (admission == session::stream_admission::opened) {
             current.stream_id_ = *item.id_;
             const bool reused = self.requests_++ != 0;
             self.capture_connection_info(response, reused);
@@ -422,9 +427,9 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
                     std::rethrow_exception(attempt_failure);
                 }
             }
-        }
-        if (!item.retry_) {
-            co_return true;
+            if (!item.retry_) {
+                co_return http3_exchange_result::complete;
+            }
         }
         self.validate_retry_eligibility(item, response, may_send_early, reused_retry, attempt);
         self.reset_stream(item);
