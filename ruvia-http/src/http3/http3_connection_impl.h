@@ -192,6 +192,8 @@ public:
         write_phase write_phase_{write_phase::open};
         stream_disposition disposition_{stream_disposition::normal};
         bool early_data_{false};
+        // QUIC FIN can precede HTTP message completion while QPACK is blocked.
+        bool received_fin_{false};
 
         // The first abort owns the close source, even if QUIC later reports
         // an error on the opposite half or echoes a local cancellation.

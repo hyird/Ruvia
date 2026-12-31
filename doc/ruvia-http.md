@@ -7689,7 +7689,7 @@ void append_http1_final_chunk(std::string& output, const http_response_trailer_s
 - 显式生成的 `Date` 必须为 IMF-fixdate；转发的 `Date` 原样保留。没有显式值时，若调用方提供 `generated_date`，则按 IMF-fixdate 写出 `Date` 行，`std::nullopt` 时不生成（协议层不访问系统时钟）。
 - 分帧归计划所有（RFC 9112 §6.1）：应用设置的 `Transfer-Encoding` 只有在值（忽略 OWS 与 ASCII 大小写）恰为单个 `chunked` 时才作为分帧提示接受，并被计划自身的分帧替换：只有分块流写出规范的 `Transfer-Encoding: chunked`，缓冲、定长流、HTTP/1.0 关闭定界、HEAD 与 `204` / `205` / `304` 都不写出。其他任何值（`gzip`、`gzip, chunked`、`identity`、空值或畸形列表）声明了写出器不会施加的编码，返回 `http_response_head_error::invalid_message`。公开响应字段 setter 仍要求规范化字段值（首尾 SP/HTAB 在设置时以 `std::invalid_argument` 拒绝，见 [`"ruvia/http_response_headers.h"`](#api-http-response-headers-h)）；写出器去除 OWS 不放宽该入口契约。HTTP/2 的对应规则见 [`"ruvia/http2_connection.h"`](#api-http2-connection-h)。
 - 先度量整个响应头再触碰输出：度量同时执行与请求解析相同的字段区段规则（[`"ruvia/http_field_section_budget.h"`](#api-http-field-section-budget-h)）。
-- 写出时按当前字段复核：`101` 与 `426` 必须列出升级协议，`101` 不得同时要求关闭。选择 `connect-udp` 的 `101` 还须满足 [CONNECT-UDP 响应规则](#api-http-connect-udp-h)，即使规划后才改动字段也一样；`426` 只是通告，不受该握手规则限制。`Keep-Alive` 和 `Proxy-Connection` 都必须在 `Connection` 中列出各自的字段名（[RFC 9110 §7.6.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.1)）。允许内容的普通流式响应不能用 `no_content` 定界。
+- 写出时按当前字段复核：`101` 与 `426` 必须列出升级协议。`101` 必须使用握手准备函数返回的计划，且不能再添加正文、分帧字段、`Trailer` 或关闭选项。写出时逐项比对准备时选定的协议和顺序，协议名忽略大小写，版本逐字匹配；等价的分行和分隔空白不影响匹配。更换协议或用普通分帧工厂重建 `101` 计划会返回 `response_plan_mismatch`（[RFC 9110 §7.8](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.8)）。选择 `connect-udp` 的 `101` 还须满足 [CONNECT-UDP 响应规则](#api-http-connect-udp-h)；`426` 只是通告，不受该握手规则限制。`Keep-Alive` 和 `Proxy-Connection` 都必须在 `Connection` 中列出各自的字段名（[RFC 9110 §7.6.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.1)）。允许内容的普通流式响应不能用 `no_content` 定界。
 - 返回值错误（不触碰 `head`）：计划状态或表示与 `response` 不一致、把成功的 CONNECT 规划为普通响应、用 HEAD 正文抑制计划写出 CONNECT 拒绝响应，均返回 `http_response_head_error::response_plan_mismatch`。以下情形若仍计划复用 HTTP 连接，也返回该错误：正文靠 EOF 定界、显式 `Connection: close`、`101` 切换协议、CONNECT 建立隧道或遭拒。HEAD 等无正文响应不靠 EOF 定界。显式 `Content-Length` 非法、`2xx` CONNECT 违反隧道定界、`Transfer-Encoding` 非恰好 `chunked`、HTTP/1.0 分块计划、字段违反多行/分帧规则或超出大小上限均返回 `http_response_head_error::invalid_message`。缓冲区增长失败抛 `std::length_error` / `std::bad_alloc`。
 
 `append_http1_response_trailers(output, trailers)`：只追加 Trailer 字段行，chunk 定界符归调用方；区段为空时无操作，输入可与 `output` 别名。`append_http1_chunk(output, payload)` 追加单个非空 HTTP/1.1 分块（`<hex>\r\n<payload>\r\n`，空载荷为无操作，避免误发终止零块）；`append_http1_final_chunk(output, trailers)` 事务性追加 `0\r\n`、可选 Trailer 与结尾 `\r\n`。输入均可与 `output` 别名，分配失败保留原内容。
@@ -7837,7 +7837,7 @@ public:
 
 | 函数 | 说明 |
 |---|---|
-| `prepare_http1_connect_response_head(response, version)` | 成功的 CONNECT 响应头结束 HTTP 分帧并把连接交给双工字节流，载荷属于该流而不是 HTTP 响应。要求 `version` 为 `http10` 或 `http11`、状态为 `2xx`、无正文与文件正文、无 `Content-Length` / `Transfer-Encoding` 字段。成功响应不得声明 `Connection: close`（RFC 9112 §9.6）；准备与写出时都检查。违约返回 `http_response_head_error::invalid_message`。认证质询参数判重可能因分配失败抛 `std::bad_alloc`。成功返回 `close_delimited`、`streamed` 的计划，正文语义按 CONNECT 方法与响应状态计算。 |
+| `prepare_http1_connect_response_head(response, version)` | 成功的 CONNECT 响应头结束 HTTP 分帧并把连接交给双工字节流，载荷属于该流而不是 HTTP 响应。要求 `version` 为 `http10` 或 `http11`、状态为 `2xx`。准备与写出时均拒绝正文（含文件）、`Content-Length`、`Transfer-Encoding`、`Trailer` 与 `Connection: close`（RFC 9110 §9.3.6、RFC 9112 §§6.3、9.6）。违约返回 `http_response_head_error::invalid_message`。认证质询参数判重可能因分配失败抛 `std::bad_alloc`。成功返回 `close_delimited`、`streamed` 的计划，正文语义按 CONNECT 方法与响应状态计算。 |
 | `http1_request_offers_upgrade(request)` | RFC 9110 §7.8：HTTP/1.1 请求是否要求切换协议，即 `Upgrade` 字段提供至少一个协议，且 `Connection` 列出 `upgrade` 选项。其他请求的 `Upgrade` 被忽略，CONNECT 的也被忽略（其 `2xx` 建立隧道）；字段畸形时返回 `false`。 |
 | `prepare_http1_upgrade_response_head(response, request)` | 把 `response` 改写为 `101 Switching Protocols`（RFC 9110 §§7.8、15.2.2）：使用响应自己的 `Upgrade` 字段，否则取请求提供的第一个协议；缺少时补上 `Connection` 的 `Upgrade` 选项。选择 `connect-udp` 或 `connect-ip` 时还要校验请求和唯一的协议选择，缺少时补 `Capsule-Protocol: ?1`。未提供升级、选择未提供的协议、握手不合规或响应携带内容、分帧字段或 `Trailer` 声明，均在修改 `response` 前返回 `http_response_head_error::invalid_message`。成功返回 `close_delimited` 计划；改变协议选择后须重新准备。 |
 
@@ -10012,7 +10012,7 @@ public:
 
 | 成员 | 说明 |
 | --- | --- |
-| `read_datagram(payload)` | 一个 QUIC DATAGRAM 帧（RFC 9221）载荷，内含 HTTP/3 Datagram（仅左值连接可调用，并编译期拒绝临时拥有型 `std::byte` 连续容器与 `std::initializer_list<std::byte>`）。服务端收到超出客户端双向流累计额度的请求 ID 时报告 `H3_ID_ERROR` 连接错误；额度内的未知请求或接收半边已关闭时静默丢弃。已知请求不支持数据报时以 `H3_DATAGRAM_ERROR` 仅中止该请求。Quarter Stream ID 截断、超过 `2^60−1`，或 `enable_h3_datagram_` 关闭时收到数据报，均为 `H3_DATAGRAM_ERROR` 连接错误。成功交付时发布 `http3_datagram_event`，负载可为空（RFC 9297 §§2、2.1）。 |
+| `read_datagram(payload)` | 一个 QUIC DATAGRAM 帧（RFC 9221）载荷，内含 HTTP/3 Datagram（仅左值连接可调用，并编译期拒绝临时拥有型 `std::byte` 连续容器与 `std::initializer_list<std::byte>`）。服务端收到超出客户端双向流累计额度的请求 ID 时报告 `H3_ID_ERROR` 连接错误；额度内的未知请求或接收半边已关闭时静默丢弃。即使 QPACK 仍阻塞，收齐流字节和 FIN 后到达的数据报也不会中断待解码的消息。接收半边仍开着但已知请求不支持数据报时以 `H3_DATAGRAM_ERROR` 仅中止该请求。Quarter Stream ID 截断、超过 `2^60−1`，或 `enable_h3_datagram_` 关闭时收到数据报，均为 `H3_DATAGRAM_ERROR` 连接错误。成功交付时发布 `http3_datagram_event`，负载可为空（RFC 9297 §§2、2.1）。 |
 | `datagram_prefix(stream_id)` | 该流 HTTP/3 Datagram 的 Quarter Stream ID 前缀。须已向 QUIC 完整提交本端启用数据报的 SETTINGS，且对端也已启用（含可用的 0-RTT 记忆设置），无需等待后续控制帧或 ACK（RFC 9297 §2.1.1）。请求须支持数据报且发送半边开启；接收半边正常结束不影响发送。普通请求、普通 CONNECT 和 WebSocket 不可发送。 |
 | `local_settings()` | 构造后即可读取生效的线上设置，不含并发上限、发送缓存、目标解析策略或回调。 |
 | `peer_settings()` | 对端 SETTINGS 到达前为 `std::nullopt`。 |
@@ -10287,7 +10287,7 @@ public:
 | `handshake_completed()` / `after_retry()` / `stateless_reset_received()` | 查询 QUIC 握手是否完成、客户端是否经历过 Retry、是否已收到对端无状态重置 |
 | `start_http3()` / `http3_started()` | 打开本端 3 条 HTTP/3 单向控制/QPACK 流并绑定至内嵌 `http3()`（幂等）；单向流额度不足时返回 `would_block` |
 | `open_request_stream()` | 仅客户端（`http3_started()` 且未排空、未关闭、有双向流额度时）：分配新的客户端双向流 ID，否则返回 `std::nullopt`（排空中不消耗流号）。通过 QUIC 封装提交请求头前必须先分配流，不得使用发送方向已重置的流；不能对未分配流提前提交优先级更新或数据报 |
-| `start_early_http3(transport_parameters, settings)` | 仅客户端握手完成前：载入记忆的 0-RTT 传输参数与 `http3_wire_settings` 并启动早期 HTTP/3；参数为空、解码失败或状态不符返回 `invalid_state`。服务端接受 0-RTT 后，新 SETTINGS 不得省略先前非默认的已知设置（包括字段节上限），也不得收紧与早期数据不兼容的限制，否则报 `settings_error`（RFC 9114 §7.2.4.2） |
+| `start_early_http3(transport_parameters, settings)` | 仅客户端握手完成前：载入记忆的 0-RTT 传输参数与 `http3_wire_settings` 并启动早期 HTTP/3；参数为空、解码失败或状态不符返回 `invalid_state`。服务端接受 0-RTT 后，若记忆的 QPACK 最大动态表容量非零，SETTINGS 必须重发相同值；增减、归零或省略均报 `qpack_decoder_stream_error`，记忆值为零时允许增大（RFC 9204 §3.2.3）。其他已知设置不得省略先前的非默认值（包括字段节上限），也不得收紧与早期数据不兼容的限制，否则报 `settings_error`（RFC 9114 §7.2.4.2） |
 | `reject_early_data()` / `early_data_rejected()` | 客户端处理 TLS 0-RTT 被拒并丢弃早期 HTTP/3 状态，或查询 0-RTT 是否已被拒 |
 | `encode_early_transport_parameters(output)` | 编码用于 0-RTT 会话恢复的传输参数（客户端须已收到对端参数），缓冲不足或不可用时返回 `std::nullopt` |
 | `current_path()` / `migrate(path, timestamp)` | 读取当前活动路径；`migrate` 仅客户端在开放态发起主动路径迁移（无可用 CID 时返回 `would_block`，服务端或非法路径返回 `invalid_state`） |

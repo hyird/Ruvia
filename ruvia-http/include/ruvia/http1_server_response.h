@@ -133,7 +133,8 @@ enum class http1_response_content_source : std::uint8_t {
 class http1_response_head_plan final {
 public:
     [[nodiscard]] constexpr const http1_message_framing& framing() const& noexcept RUVIA_LIFETIMEBOUND {
-        return framing_;
+        const auto* message = std::get_if<http1_message_framing>(&framing_);
+        return message ? *message : upgrade_framing_;
     }
     const http1_message_framing& framing() const&& = delete;
 
@@ -152,13 +153,14 @@ public:
     // Whether a buffered response writes payload bytes after this head: its
     // method/status permit a body and the representation is non-empty.
     [[nodiscard]] constexpr bool send_body() const noexcept {
-        return detail::http_buffered_response_sends_body(body_plan_, framing_.content_length());
+        return detail::http_buffered_response_sends_body(body_plan_, framing().content_length());
     }
 
 private:
     friend http1_response_head_plan plan_http1_buffered_response_head(http_buffered_response_write_plan, http1_request_connection_plan) noexcept;
     friend constexpr http1_response_head_plan plan_http1_response_stream_head(http_response_body_plan, http1_request_connection_plan, http1_message_framing) noexcept;
     friend tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_upgrade_response_head(http_response&, const http_request&);
+    friend tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_connect_udp_response_head(const http_response&) noexcept;
     friend tl::expected<void, http_response_head_error> append_http1_response_head(const http_response&, http_response_head_buffer&, const http1_response_head_plan&, std::optional<std::time_t>);
 
     constexpr http1_response_head_plan(http_response_body_plan body_plan, http1_request_connection_plan connection_plan, http1_message_framing framing, http1_response_content_source content_source) noexcept :
@@ -167,8 +169,20 @@ private:
         connection_plan_(connection_plan),
         content_source_(content_source) {}
 
+    // A 101 has fixed framing. Store the negotiated protocol stack in its
+    // place, never a view into a mutable response or a released request.
+    static constexpr auto upgrade_framing_ = http1_message_framing::close_delimited();
+    using wire_plan = std::variant<http1_message_framing, static_text, std::string>;
+
+    explicit http1_response_head_plan(wire_plan protocols, detail::http1_upgrade_request_fields fields = {}) noexcept :
+        body_plan_(plan_http_response_body(http_known_method::get, http_status::switching_protocols)),
+        framing_(std::move(protocols)),
+        connection_plan_(http1_request_connection_plan::http11_close()),
+        content_source_(http1_response_content_source::streamed),
+        upgrade_fields_(fields) {}
+
     http_response_body_plan body_plan_;
-    http1_message_framing framing_;
+    wire_plan framing_;
     http1_request_connection_plan connection_plan_;
     http1_response_content_source content_source_;
     detail::http1_upgrade_request_fields upgrade_fields_{};
@@ -199,7 +213,8 @@ private:
 // framing: an application Transfer-Encoding is accepted only as exactly
 // `chunked` (OWS and ASCII case aside) and is replaced by the plan's framing;
 // any other value returns invalid_message. A 101 or 426 must still advertise
-// an Upgrade protocol at serialization; a 101 cannot also signal close.
+// an Upgrade protocol at serialization; a 101 must retain the prepared
+// protocol stack and cannot also signal close.
 // A 401 or 407 requires a WWW-Authenticate or Proxy-Authenticate challenge,
 // respectively. A 405 requires Allow, which may be empty.
 // A 206 representation requires a satisfied Content-Range matching the
@@ -406,7 +421,7 @@ private:
     prepared_http1_response_stream(http_response response, http_response_stream_commit_plan commit_plan, http1_response_head_plan response_head_plan, http1_request_connection_plan connection_plan) noexcept :
         response_(std::move(response)),
         commit_plan_(commit_plan),
-        response_head_plan_(response_head_plan),
+        response_head_plan_(std::move(response_head_plan)),
         connection_plan_(connection_plan) {}
 
     http_response response_;

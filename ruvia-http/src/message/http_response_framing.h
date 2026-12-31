@@ -99,14 +99,10 @@ private:
 };
 
 // Validate HTTP/1 control fields before the response mutates Connection state.
-// Success owns the parsed repeated Connection and Upgrade fields. http_response
-// already rejects a non-final status and malformed Connection, Upgrade and TE
-// fields on insertion; these checks keep the commit self-contained.
+// Ordinary commit requires a final status, whereas the Upgrade driver may
+// renegotiate an already prepared 101. Both use the same field grammar.
 [[nodiscard]] inline tl::expected<http1_final_response_control, http_response_head_error> http1_final_response_control_plan(const http_response& response) noexcept {
     const auto status_code = response.status();
-    if (!status_code.is_final()) {
-        return tl::unexpected(http_response_head_error::invalid_message);
-    }
     if (!response_transfer_encoding_replaceable(response)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }

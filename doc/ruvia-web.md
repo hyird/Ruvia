@@ -3325,7 +3325,7 @@ ruvia::task<void> echo(ruvia::upgraded_context&, ruvia::websocket& ws) {
 
 把一条数据消息拆成多帧发送（RFC 6455 §5.4）。
 
-- **独占数据通道**：`finish()` 完成前 `text()`、`binary()`、`send_borrowed()` 与再次 `begin_*()` 抛 `std::logic_error`；`ping()`、`pong()`、`close()` 与自动控制帧可插在分片之间，分片操作与它们共用写通道并接受相同的 `operation_options`。
+- **独占数据通道**：`finish()` 完成前 `text()`、`binary()`、`send_borrowed()` 与再次 `begin_*()` 抛 `std::logic_error`。先前创建的整条消息发送任务若在分片期间启动，或已结束消息的 `write()` / `finish()` 任务延迟到下一条消息才启动，也抛 `std::logic_error`，不写入当前消息。`ping()`、`pong()`、`close()` 与自动控制帧可插在分片之间，分片操作与它们共用写通道并接受相同的 `operation_options`。
 - **压缩**：压缩消息的分片延续同一条 `permessage-deflate` 流。
 - **未完成析构即断连**：销毁或显式 `abort()` 尚未 `finish()` 的 `websocket_message_writer` 会**立即 `abort()` 中止整条 `websocket` 传输连接**（因对端无法判定半截分片消息边界）；写入器借用 `websocket` 并随之失效。
 
@@ -3545,7 +3545,7 @@ RFC 9297 数据报通道：可用时使用原生 QUIC DATAGRAM，否则回退可
 - **宿主地址固定**：会话借用 [`duplex_byte_transport`](#api-duplex-byte-transport-h)，不可复制或移动；`open()` 交付的 [`websocket`](#api-websocket-h) 借用会话，`join()` 完成后其操作抛 `std::logic_error`、访问器返回 `none` 与 `0`。
 - **异步收尾**：可先 `close()` 优雅关闭；`open()` 之后必须 `co_await join()` 再销毁会话，最后销毁传输。
 - **活性计时**：心跳与各超时由会话自身的 worker 定时器驱动，自 `open()` 起运行，活动按传输读写完成计（服务端路由改由连接扫描器驱动，写入停滞归服务器写超时）。
-- **传输结束**：关闭握手完成后 Asio 流仍归拥有者关闭（服务端先关闭 TCP，RFC 6455 §7.1.1）；协程传输由会话经 `write_bytes(..., http_stream_end::end_stream)` 结束发送方向。
+- **传输结束**：正常关闭握手完成后 Asio 流仍归拥有者关闭（服务端先关闭 TCP，RFC 6455 §7.1.1）。遇到协议错误时，会话尝试发出错误 Close 帧后立即关闭原生传输，不等待对端应答（RFC 6455 §7.1.7）。协程传输由会话经 `write_bytes(..., http_stream_end::end_stream)` 结束发送方向。
 - **worker 亲和**：会话不可复制、不可移动；构造（`worker.is_current()` 不成立时同步抛 `std::logic_error`）、`open()`（仅限调用一次）、`close()`、`join()`（返回前各自绑定内部 `capability_scope`）与销毁均须在构造时给定的 worker 上执行。
 
 #### 9.6.2 使用指引

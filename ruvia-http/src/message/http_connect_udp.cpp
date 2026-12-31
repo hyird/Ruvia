@@ -377,7 +377,7 @@ tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_c
     if (!detail::valid_http1_masque_switch_fields(response.headers(), "connect-udp", http_field_list_role::sender)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
-    return plan_http1_response_stream_head(plan_http_response_body(http_known_method::get, response.status()), http1_request_connection_plan::http11_close(), http1_message_framing::close_delimited());
+    return http1_response_head_plan(static_text{"connect-udp"});
 }
 
 }  // namespace ruvia

@@ -101,9 +101,15 @@ int http3_connection::impl::recv_settings_callback(nghttp3_conn*, const nghttp3_
     const auto field_limit = self.raw_header_inspector_.field_limit_present() ? settings->max_field_section_size : UINT64_MAX;
     if (self.remembered_settings_) {
         const auto& remembered = *self.remembered_settings_;
+        // RFC 9204 §3.2.3: a nonzero 0-RTT capacity must be repeated exactly.
+        // nghttp3 reports zero for an omitted capacity.
+        if (remembered.qpack_max_dtable_capacity_ != 0 && settings->qpack_max_dtable_capacity != remembered.qpack_max_dtable_capacity_) {
+            (void)self.fail(http3_error_code::qpack_decoder_stream_error);
+            return NGHTTP3_ERR_CALLBACK_FAILURE;
+        }
         // RFC 9114 §7.2.4.2 also prohibits omitting a remembered non-default.
         const bool omitted_limit = field_limit == UINT64_MAX && remembered.max_field_section_size_ != UINT64_MAX;
-        if ((remembered.enable_connect_protocol_ && !settings->enable_connect_protocol) || (remembered.h3_datagram_ && !settings->h3_datagram) || omitted_limit || field_limit < remembered.max_field_section_size_ || settings->qpack_max_dtable_capacity < remembered.qpack_max_dtable_capacity_ || settings->qpack_blocked_streams < remembered.qpack_blocked_streams_) {
+        if ((remembered.enable_connect_protocol_ && !settings->enable_connect_protocol) || (remembered.h3_datagram_ && !settings->h3_datagram) || omitted_limit || field_limit < remembered.max_field_section_size_ || settings->qpack_blocked_streams < remembered.qpack_blocked_streams_) {
             (void)self.fail(http3_error_code::settings_error);
             return NGHTTP3_ERR_CALLBACK_FAILURE;
         }

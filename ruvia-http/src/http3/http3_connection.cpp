@@ -406,6 +406,11 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
         if (const auto error = impl_->raw_header_inspector_.inspect_fin(*native_id); error < 0) {
             return impl_->fail(error);
         }
+        if (impl_->local_settings_.enable_h3_datagram_ && (*native_id & 3) == 0) {
+            if (auto* stream = impl_->find_stream(*native_id)) {
+                stream->received_fin_ = true;
+            }
+        }
     }
     if (result < 0) {
         impl_->throw_if_no_memory(static_cast<int>(result));
@@ -730,7 +735,7 @@ http3_transport_result http3_connection::read_datagram(std::span<const std::byte
     auto* stream = impl_->find_stream(static_cast<std::int64_t>(id));
     // RFC 9297 §§2–2.1: drop before the request is known and after FIN.
     // A known request without Datagram semantics is a stream error instead.
-    if (!stream || !stream->message_.read_open() || !(impl_->role_ == http_connection_role::client ? stream->message_.head_submitted() : stream->message_.received_head())) {
+    if (!stream || stream->received_fin_ || !stream->message_.read_open() || !(impl_->role_ == http_connection_role::client ? stream->message_.head_submitted() : stream->message_.received_head())) {
         return {};
     }
     if (!stream->message_.supports_datagrams()) {

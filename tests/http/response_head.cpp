@@ -1396,6 +1396,12 @@ TEST(Ruvia, http1_connect_and_upgrade_head_preparation) {
     ASSERT_TRUE(switch_plan);
     const auto reused = ruvia::plan_http1_response_stream_head(switch_plan->body_plan(), conn_plan(http_protocol_version::http11), switch_plan->framing());
     EXPECT_THROW((void)emit_head(changed, reused), std::invalid_argument);
+    changed.header("Upgrade", "other");
+    EXPECT_THROW((void)emit_head(changed, *switch_plan), std::invalid_argument);
+    const auto renegotiated = ruvia::prepare_http1_upgrade_response_head(changed, incoming.state_.request());
+    ASSERT_TRUE(renegotiated);
+    EXPECT_NE(emit_head(changed, *renegotiated).find("\r\nUpgrade: other\r\n"), std::string::npos);
+    EXPECT_EQ(ruvia::commit_http1_final_response(changed, incoming.state_.connection_plan()), tl::unexpected(http_response_head_error::invalid_message));
     changed.remove_header("Upgrade");
     EXPECT_THROW((void)emit_head(changed, *switch_plan), std::invalid_argument);
     changed.header("Upgrade", "echo/1");
@@ -1424,6 +1430,47 @@ TEST(Ruvia, http1_connect_and_upgrade_head_preparation) {
         http_response r;
         r.header(k, v);
         EXPECT_TRUE(refused(r, offer)) << k << "=" << v;
+    }
+}
+
+TEST(Ruvia, http1_switch_keeps_the_negotiated_protocol_stack_until_write) {
+    const auto incoming = ruvia::test::parse_http1_request_message("GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: transport/V1, application, other\r\n\r\n");
+    ASSERT_TRUE(incoming.complete());
+    http_response response;
+    response.header("Upgrade", "Transport/V1");
+    response.header("Upgrade", "application", http_response_header_mode::append);
+    const auto plan = ruvia::prepare_http1_upgrade_response_head(response, incoming.state_.request());
+    ASSERT_TRUE(plan);
+    ruvia::http_response_head_buffer output;
+    output.append("prefix");
+    for (const auto value : {"unoffered", "transport/v1, application", "application, transport/V1", "transport/V1", "transport/V1, application, other"}) {
+        response.header("Upgrade", value);
+        EXPECT_EQ(ruvia::append_http1_response_head(response, output, *plan), tl::unexpected(http_response_head_error::response_plan_mismatch)) << value;
+    }
+    response.header("Upgrade", "TRANSPORT/V1,\tApplication");
+    const auto unbound = ruvia::plan_http1_response_stream_head(plan->body_plan(), ruvia::http1_request_connection_plan::http11_close(), plan->framing());
+    EXPECT_EQ(ruvia::append_http1_response_head(response, output, unbound), tl::unexpected(http_response_head_error::response_plan_mismatch));
+    EXPECT_EQ(output.view(), "prefix");
+    ASSERT_TRUE(ruvia::append_http1_response_head(response, output, *plan));
+    EXPECT_NE(output.view().find("\r\nUpgrade: TRANSPORT/V1,\tApplication\r\n"), std::string_view::npos);
+}
+
+TEST(Ruvia, http1_handoffs_cannot_acquire_http_content_after_preparation) {
+    const auto incoming = ruvia::test::parse_http1_request_message("GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: example\r\n\r\n");
+    ASSERT_TRUE(incoming.complete());
+    for (const bool upgrade : {false, true}) {
+        http_response response;
+        const auto plan = upgrade ? ruvia::prepare_http1_upgrade_response_head(response, incoming.state_.request()) : ruvia::prepare_http1_connect_response_head(response, http_protocol_version::http11);
+        ASSERT_TRUE(plan);
+        ruvia::http_response_head_buffer output;
+        for (const auto& [name, value] : std::array<std::pair<std::string_view, std::string_view>, 3>{{{"Content-Length", "0"}, {"Transfer-Encoding", "chunked"}, {"Trailer", "X-Checksum"}}}) {
+            response.header(name, value);
+            EXPECT_EQ(ruvia::append_http1_response_head(response, output, *plan), tl::unexpected(http_response_head_error::invalid_message)) << name;
+            response.remove_header(name);
+        }
+        response.body("not tunnel bytes");
+        EXPECT_EQ(ruvia::append_http1_response_head(response, output, *plan), tl::unexpected(http_response_head_error::invalid_message));
+        EXPECT_TRUE(output.view().empty());
     }
 }
 

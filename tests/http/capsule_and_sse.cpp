@@ -353,6 +353,13 @@ TEST(Ruvia, http_connect_udp_request_and_response_preparation) {
     http_response_head_buffer head;
     ASSERT_TRUE(plan && append_http1_response_head(*prep1, head, *plan).has_value());
     EXPECT_TRUE(head.view().starts_with("HTTP/1.1 101 ") && head.view().find("Connection: Upgrade\r\n") != std::string_view::npos && head.view().find("Content-Length:") == std::string_view::npos && head.view().find("Transfer-Encoding:") == std::string_view::npos);
+    head.reset();
+    for (const auto replacement : {"echo", "connect-ip"}) {
+        prep1->header("Upgrade", replacement);
+        EXPECT_EQ(append_http1_response_head(*prep1, head, *plan), tl::unexpected(http_response_head_error::response_plan_mismatch));
+        EXPECT_TRUE(head.view().empty());
+    }
+    prep1->header("Upgrade", "connect-udp");
     prep1->header("Capsule-Protocol", "?0");
     EXPECT_EQ(prepare_http1_connect_udp_response_head(*prep1), tl::unexpected(http_response_head_error::invalid_message));
     prep1->remove_header("Capsule-Protocol");

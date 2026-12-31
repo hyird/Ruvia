@@ -525,7 +525,8 @@ TEST(Ruvia, http3_qpack_deferred_data_is_owned_when_direct_data_is_borrowed) {
 }
 
 TEST(Ruvia, http3_quic_retirement_preserves_a_complete_qpack_blocked_response) {
-    http3_peers peers;
+    http3_peers peers({.settings_ = {.enable_h3_datagram_ = true}}, {.settings_ = {.enable_h3_datagram_ = true}});
+    ASSERT_TRUE(peers.exchange_settings());
     http3_event_log request, response;
     ASSERT_TRUE(peers.send_request(0, get_request_head, true, request));
     // Required Insert Count 1, Base 1, static :status 200 and dynamic index 0.
@@ -534,12 +535,17 @@ TEST(Ruvia, http3_quic_retirement_preserves_a_complete_qpack_blocked_response) {
     wire += wire_data("body");
     ASSERT_EQ(receive_http3_wire_response(peers, 0, wire, true, response).status_, ruvia::http3_transport_status::accepted);
     ASSERT_TRUE(response.headers_.empty());
+    // RFC 9297 §2.1: FIN closes the receive side even before QPACK unblocks.
+    // A late datagram on this GET must not cause a stream error.
+    constexpr std::array<std::byte, 1> datagram{};
+    ASSERT_EQ(peers.client_.read_datagram(datagram).status_, ruvia::http3_transport_status::accepted);
+    EXPECT_FALSE(peers.client_.next_event());
     ASSERT_EQ(peers.client_.close_stream(0, std::nullopt, std::nullopt), ruvia::http3_transport_status::accepted);
     ASSERT_TRUE(peers.client_.header_block_in_progress());
     ASSERT_EQ(peers.client_.finish_drain(), ruvia::http_submit_status::accepted);
     EXPECT_FALSE(peers.client_.drained());
 
-    std::string encoder(1, '\x02');
+    std::string encoder;
     append_qpack_integer(encoder, 4096, 5, 0x20);
     encoder.append("\x41x\x01y");
     ASSERT_EQ(receive_http3_wire(peers.client_, 7, encoder, false, peers.timestamp_, response).status_, ruvia::http3_transport_status::accepted);
