@@ -37,6 +37,11 @@
 #include "uri/http_uri_syntax.h"
 
 namespace ruvia::detail {
+
+bool valid_generated_http_date(std::string_view value) noexcept {
+    return value.size() == http_imf_fixdate_size && parse_http_date(value).has_value();
+}
+
 namespace {
 
 template <typename forbidden_name_type>
@@ -381,10 +386,6 @@ enum class cache_message {
     return value.empty() || http_visit_list_members(value, http_field_list_role::sender, [message](std::string_view member) noexcept {
         return valid_cache_directive(member, message) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
     }) == http_field_list_parse_status::ok;
-}
-
-[[nodiscard]] bool valid_generated_http_date(std::string_view value) noexcept {
-    return value.size() == http_imf_fixdate_size && parse_http_date(value).has_value();
 }
 
 [[nodiscard]] bool valid_generated_content_range(std::string_view value) noexcept {
@@ -859,6 +860,9 @@ bool response_metadata_state::accept(std::uint32_t bit, std::string_view value, 
 }
 
 bool valid_response_field_value(const http_field_classification& field, std::string_view value, http_field_list_role role) noexcept {
+    if (field.response_bit_ == response_header_set_cookie) {
+        return role == http_field_list_role::recipient || valid_generated_set_cookie(value);
+    }
     switch (field.kind_) {
         case http_field_kind::forwarded:
         case http_field_kind::early_data:

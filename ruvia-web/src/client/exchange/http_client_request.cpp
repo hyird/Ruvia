@@ -436,7 +436,7 @@ http_request_head_view client_request_policy::prepare_request(const http_client_
 
     // RFC 9110 §9.3.8: never add stored credentials to TRACE. The protocol
     // writer also rejects explicit credentials in newly generated requests.
-    // Stored cookies belong to the fixed origin (RFC 6265 §5.4): a tunnel to
+    // Stored cookies belong to the fixed origin (RFC 10025 §5.8): a tunnel to
     // another authority carries none.
     const auto* fixed = std::get_if<std::string>(&cookies_);
     if ((!fixed || !fixed->empty()) && request.method() != "TRACE" && addresses_origin(request)) {
@@ -449,8 +449,10 @@ http_request_head_view client_request_policy::prepare_request(const http_client_
         } else if (auto& jar = std::get<http_cookie_jar>(cookies_); !jar.empty()) {
             jar.visit_matching_cookies(request.target(), true, std::chrono::system_clock::now(), [&](std::string_view name, std::string_view value) {
                 begin_cookie();
-                cookies.append(name);
-                cookies.push_back('=');
+                if (!name.empty()) {
+                    cookies.append(name);
+                    cookies.push_back('=');
+                }
                 cookies.append(value);
             });
         }

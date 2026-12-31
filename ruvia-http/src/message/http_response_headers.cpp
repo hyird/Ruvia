@@ -138,7 +138,7 @@ void validate_response_header_syntax(const http_field_classification& field, std
 
 void validate_response_header_value(const http_field_classification& field, std::string_view value, http_field_list_role role) {
     const auto kind = field.kind_;
-    if (kind == http_field_kind::other && field.response_bit_ != response_header_location) {
+    if (kind == http_field_kind::other && field.response_bit_ != response_header_location && field.response_bit_ != response_header_set_cookie) {
         return;
     }
     http_connection_options connection_options;
@@ -156,6 +156,13 @@ void validate_response_header_value(const http_field_classification& field, std:
     if (!valid_response_field_value(field, value, role)) {
         throw std::invalid_argument("invalid HTTP response field value");
     }
+}
+
+// Forwarded lines can have BWS or no name. Never mistake an attribute
+// for the cookie name, or apply the user agent's size limits to a sender.
+[[nodiscard]] std::string_view set_cookie_name(std::string_view value) noexcept {
+    const auto end = value.find_first_of("=;");
+    return end != std::string_view::npos && value[end] == '=' ? http_trim_ows(value.substr(0, end)) : std::string_view{};
 }
 
 void require_appendable_header(const http_field_classification& field, const http_response_headers& headers, std::string_view value, http_field_list_role role) {
@@ -261,6 +268,21 @@ bool response_metadata_state::complete(const headers_type& headers, http_status_
 }
 
 bool http_unframed_response_sender_validator::complete(std::span<const http_header_view> headers) const {
+    // Unlike an owning response, a handshake or interim head borrows the
+    // supplied lines and cannot replace a duplicate before emission.
+    if (metadata_.has_set_cookie() && headers.size() > 1) {
+        http_header_descriptor_storage<std::string_view, 8> names;
+        for (const auto& header : headers) {
+            if (http_ascii_equals_ignore_case(header.name(), "Set-Cookie")) {
+                names.append(set_cookie_name(header.value()));
+            }
+        }
+        auto sorted = names.mutable_view();
+        std::ranges::sort(sorted);
+        if (std::ranges::adjacent_find(sorted) != sorted.end()) {
+            return false;
+        }
+    }
     return metadata_.complete(headers, http_status::ok);
 }
 
@@ -299,35 +321,6 @@ bool valid_partial_response_fields(const http_response_headers& headers, std::op
 }  // namespace ruvia::detail
 
 namespace ruvia {
-
-struct http_response_headers::set_cookie_storage_key final {
-    std::string_view wire_prefix_{};
-    std::string_view name_;
-    std::string_view path_;
-    std::string_view domain_;
-    bool partitioned_;
-
-    [[nodiscard]] static std::optional<set_cookie_storage_key> parse(std::string_view value) noexcept {
-        const auto parsed = parse_set_cookie(value);
-        if (!parsed || !is_valid_http_header_name(parsed->name())) {
-            return std::nullopt;
-        }
-        return set_cookie_storage_key{
-            .name_ = parsed->name(),
-            .path_ = parsed->path(),
-            .domain_ = parsed->domain(),
-            .partitioned_ = parsed->has(http_set_cookie_attribute::partitioned),
-        };
-    }
-
-    [[nodiscard]] bool matches(std::string_view value) const noexcept {
-        if (!value.starts_with(wire_prefix_) || !value.substr(wire_prefix_.size()).starts_with(name_)) {
-            return false;
-        }
-        const auto parsed = parse_set_cookie(value);
-        return parsed && parsed->name().size() == wire_prefix_.size() + name_.size() && parsed->has(http_set_cookie_attribute::partitioned) == partitioned_ && parsed->path() == path_ && http_ascii_equals_ignore_case(parsed->domain(), domain_);
-    }
-};
 
 template <typename predicate_type>
 bool http_response_headers::erase_headers_if(iterator first, predicate_type matches) noexcept {
@@ -771,14 +764,8 @@ void http_response_headers::content_type(http_content_type type) {
 }
 
 void http_response_headers::set_cookie(const set_cookie_plan& plan) {
-    const bool has_path = plan.path().starts_with('/');
-    auto* retained = find_set_cookie_header({
-        .wire_prefix_ = plan.wire_prefix(),
-        .name_ = plan.name(),
-        .path_ = has_path ? plan.path() : std::string_view{},
-        .domain_ = plan.domain(),
-        .partitioned_ = plan.partitioned_,
-    });
+    auto* retained = find_set_cookie_header(plan.name(), plan.wire_prefix());
+    const bool was_received = retained && retained->received_;
     if (retained == nullptr || detail::response_header_storage_overlaps(*retained, plan.name_) || detail::response_header_storage_overlaps(*retained, plan.value_) || detail::response_header_storage_overlaps(*retained, plan.path_) || detail::response_header_storage_overlaps(*retained, plan.domain_)) {
         auto prepared = make_uninitialized_header("Set-Cookie", plan.size(), detail::response_header_set_cookie);
         plan.write_fields(detail::http_response_header_access::value_begin(prepared));
@@ -792,29 +779,35 @@ void http_response_headers::set_cookie(const set_cookie_plan& plan) {
         assign_uninitialized_value(*retained, "Set-Cookie", plan.size(), detail::response_header_set_cookie);
         plan.write_fields(detail::http_response_header_access::value_begin(*retained));
     }
-    retained->append_ = true;
+    finish_cookie_replacement(*retained, was_received);
 }
 
-http_response_header* http_response_headers::find_set_cookie_header(std::string_view value) noexcept {
-    if ((known_header_bits_ & detail::response_header_set_cookie) == 0) {
+http_response_header* http_response_headers::find_set_cookie_header(std::string_view name, std::string_view prefix) noexcept {
+    const auto first = find_header_index("Set-Cookie", detail::response_header_set_cookie);
+    if (!first || name.empty()) {
         return nullptr;
     }
-    const auto key = set_cookie_storage_key::parse(value);
-    return key ? find_set_cookie_header(*key) : nullptr;
-}
-
-http_response_header* http_response_headers::find_set_cookie_header(const set_cookie_storage_key& key) noexcept {
-    if ((known_header_bits_ & detail::response_header_set_cookie) == 0) {
-        return nullptr;
-    }
-    const auto slot = detail::response_known_header_slot(detail::response_header_set_cookie);
-    const auto start = slot < known_header_indexes_.size() && known_header_indexes_[slot] > 0 ? static_cast<std::size_t>(known_header_indexes_[slot] - 1) : std::size_t{0};
-    for (auto* ptr = mutable_begin() + start; ptr != mutable_end(); ++ptr) {
-        if (ptr->known_bit_ == detail::response_header_set_cookie && key.matches(ptr->value())) {
-            return ptr;
+    for (auto* ptr = mutable_begin() + *first; ptr != mutable_end(); ++ptr) {
+        if (ptr->known_bit_ == detail::response_header_set_cookie) {
+            const auto wire = detail::set_cookie_name(ptr->value());
+            if (wire.starts_with(prefix) && wire.substr(prefix.size()) == name) {
+                return ptr;
+            }
         }
     }
     return nullptr;
+}
+
+void http_response_headers::finish_cookie_replacement(http_response_header& retained, bool was_received) noexcept {
+    retained.append_ = true;
+    if (was_received) {
+        // Forwarded fields may repeat a name. Read it from the new storage:
+        // the caller's plan or raw field may have borrowed an old line.
+        const auto name = detail::set_cookie_name(retained.value());
+        erase_headers_if(&retained + 1, [name](const http_response_header& field) noexcept {
+            return field.known_bit_ == detail::response_header_set_cookie && detail::set_cookie_name(field.value()) == name;
+        });
+    }
 }
 
 http_response_header& http_response_headers::replace_header(http_response_header& existing, http_response_header prepared) noexcept {
@@ -839,9 +832,10 @@ void http_response_headers::write_field(std::string_view key, std::string_view v
     if (append) {
         if (known_bit == detail::response_header_set_cookie) {
             key = "Set-Cookie";
-            if (auto* retained = find_set_cookie_header(value)) {
+            if (auto* retained = find_set_cookie_header(detail::set_cookie_name(value))) {
+                const bool was_received = retained->received_;
                 assign(*retained, key, value, known_bit);
-                retained->append_ = true;
+                finish_cookie_replacement(*retained, was_received);
                 return;
             }
         }
@@ -1042,8 +1036,8 @@ struct http_response_headers::batch_builder final {
             prepared.received_ = batch_mode != mode::apply;
             prepared.append_ = true;
             retained.append_ = true;
-            if (bit == detail::response_header_set_cookie) {
-                if (auto* match = incoming.find_set_cookie_header(field.value())) {
+            if (bit == detail::response_header_set_cookie && batch_mode == mode::apply) {
+                if (auto* match = incoming.find_set_cookie_header(detail::set_cookie_name(field.value()))) {
                     release_header(*match);
                     *match = prepared;
                     continue;
@@ -1192,8 +1186,23 @@ void http_response_headers::transfer_from_impl(const http_response_headers& sour
         if (const auto first = find_header_index(src.name(), bit)) {
             if (bit == detail::response_header_set_cookie) {
                 if (mode != http_response_header_transfer::assign) {
-                    if (const auto* match = find_set_cookie_header(src.value())) {
-                        target_slot = static_cast<std::size_t>(match - original);
+                    const auto name = detail::set_cookie_name(src.value());
+                    if (const auto* match = find_set_cookie_header(name)) {
+                        const auto index = static_cast<std::size_t>(match - original);
+                        // Keep incoming received lines in order. A locally
+                        // generated cookie occupies the first matching slot.
+                        if (!src.received_) {
+                            target_slot = index;
+                        }
+                        if (src.received_ || match->received_) {
+                            const auto m = ensure_marks();
+                            for (auto i = index + (src.received_ ? 0U : 1U); i < original_size; ++i) {
+                                if (!m[i].remove_ && original[i].known_bit_ == bit && detail::set_cookie_name(original[i].value()) == name) {
+                                    m[i].remove_ = true;
+                                    ++removed;
+                                }
+                            }
+                        }
                     } else {
                         ensure_marks()[*first].plural_ = true;
                     }

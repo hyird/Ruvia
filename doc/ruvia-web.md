@@ -4064,7 +4064,7 @@ ruvia::app().install(ruvia::use_http_client({
 | `received_cookies_` | `http_client_received_cookie_policy` | `http_client_received_cookie_policy::ignore` | 响应 Cookie 策略 |
 | `request_target_policy_` | `http_request_target_policy` | `http_request_target_policy::strict_rfc3986` | 出站请求目标语法校验策略（[`"ruvia/http_uri.h"`](ruvia-http.md#api-http-uri-h)） |
 | `user_agent_` | `borrowed_text` | `"Ruvia"` | 请求或握手未带 `User-Agent` 时发送；调用方字段替换它，空配置不发送。非空配置须符合产品和注释语法，例如 `tool/1.0 (linux)`，否则构造时抛 `std::invalid_argument`（RFC 9110 §10.1.5） |
-| `cookies_` | `std::vector<http_header>` | 空 | 预置拥有型 Cookie，与保留 Cookie 同样存储：从不随 TRACE（RFC 9110 §9.3.8）或到其他 authority 的隧道（RFC 6265 §5.4）发送；同名后者替换前者；受 `max_cookies_` / `max_cookie_bytes_` 约束。调用方显式 `Cookie` 按顺序合并，忽略空片段。新生成的 TRACE 拒绝显式 `Cookie`、`Authorization`、`Proxy-Authorization` |
+| `cookies_` | `std::vector<http_header>` | 空 | 预置拥有型 Cookie，与保留 Cookie 同样存储：从不随 TRACE（RFC 9110 §9.3.8）或到其他 authority 的隧道（RFC 10025 §5.8）发送；同名预置项后者替换前者；受 `max_cookies_` / `max_cookie_bytes_` 约束。调用方显式 `Cookie` 按顺序合并，忽略空片段；收到的无名 Cookie 只回发值。新生成的 TRACE 拒绝显式 `Cookie`、`Authorization`、`Proxy-Authorization` |
 
 #### 11.2.11 错误类型
 
@@ -4295,7 +4295,7 @@ co_return ruvia::response::text(std::move(*body).take_text());
 | `http_client_request& append_header(std::string_view name, std::string_view value) & RUVIA_LIFETIMEBOUND` / `&&` | 追加单条字段（保留同名重复行） |
 | `http_client_request& append_headers(argument_list<http_header_view> fields) & RUVIA_LIFETIMEBOUND` / `&&` | 复制并按输入顺序追加所有字段，包括同名字段 |
 | `http_client_request& query(std::string_view name, std::string_view value) & RUVIA_LIFETIMEBOUND` / `&&` | 追加查询参数 |
-| `http_client_request& cookie(std::string_view name, std::string_view value) & RUVIA_LIFETIMEBOUND` / `&&` | 校验 RFC 6265 Cookie 名称/值语法后向唯一 `Cookie` 请求头追加 `"name=value"`（非法 token/cookie-octet 同步抛 `std::invalid_argument`） |
+| `http_client_request& cookie(std::string_view name, std::string_view value) & RUVIA_LIFETIMEBOUND` / `&&` | 校验 RFC 10025 Cookie 名称/值语法后向唯一 `Cookie` 请求头追加 `"name=value"`（非法 token/cookie-octet 同步抛 `std::invalid_argument`） |
 | `http_client_request& body(outbound_bytes bytes) & RUVIA_LIFETIMEBOUND` / `&&` | 设置拥有型正文（精确 `std::string` 右值零拷贝） |
 | `http_client_request& form(outbound_bytes url_encoded) & RUVIA_LIFETIMEBOUND` / `&&`<br>`template <typename value_type> requires(!std::convertible_to<const value_type&, outbound_bytes> && form_serializable<value_type>) http_client_request& form(const value_type& value) & RUVIA_LIFETIMEBOUND` / `&&` | 设置原始或由 `RUVIA_MODEL` 序列化的 `application/x-www-form-urlencoded` 正文（模型版需按需包含 [`"ruvia/model_form.h"`](#api-model-form-h)）并设置 `Content-Type` |
 | `http_client_request& configure(http_client_request_options options) & RUVIA_LIFETIMEBOUND` / `&&` | 整体替换每请求选项，含 1xx 回调 |
@@ -5466,7 +5466,7 @@ auto res = app.dispatch(
 | `[[nodiscard]] std::string_view generate_secure_token(std::span<char, secure_token_size> buffer RUVIA_LIFETIMEBOUND)` | 以 OpenSSL CSPRNG 生成 48 字符小写十六进制随机令牌并写入 `buffer`，返回借用 `buffer` 的视图；CSPRNG 失败抛 `std::runtime_error` |
 | `inline constexpr std::size_t cookie_signature_size = 44`<br>`inline constexpr std::size_t min_cookie_secret_bytes = 32` | 签名 Cookie 的 Base64(HMAC-SHA256) 字符宽度与最小 HMAC 密钥长度（32 字节） |
 | `void write_cookie_signature(std::span<char, cookie_signature_size> output, std::string_view secret, std::string_view name, std::string_view value)` | 计算带长度分帧的 `(name, value)` HMAC-SHA256 签名并写入 44 字节 `output`（绑定 Cookie 名防跨名替换）。`secret` 长度小于 `min_cookie_secret_bytes`（32 字节）或超过 `hmac_max_input_size`、`name` 非合法 Cookie token，或分帧签名输入（`4 + name.size() + value.size()`）超过 `hmac_max_input_size` 时**同步抛 `std::invalid_argument`**；OpenSSL 失败抛 `std::runtime_error` |
-| `[[nodiscard]] std::string sign_cookie_value(std::string_view secret, std::string_view name, std::string_view value)` | 生成绑定 Cookie `name` 的 `"<value>.<signature>"` 签名字符串：**本函数只做 HMAC 签名拼接，不校验 RFC 6265 Cookie `value` 字符语法或 4096 字节上限**（该校验归属 HTTP 层 `set_cookie_plan` / `set_cookie`）；`secret` 小于 32 字节/超限、`name` 非合法 token 或分帧输入超过 `hmac_max_input_size` 时**同步抛 `std::invalid_argument`**，OpenSSL 失败抛 `std::runtime_error` |
+| `[[nodiscard]] std::string sign_cookie_value(std::string_view secret, std::string_view name, std::string_view value)` | 生成绑定 Cookie `name` 的 `"<value>.<signature>"` 签名字符串：**本函数只做 HMAC 签名拼接，不校验 RFC 10025 Cookie `value` 字符语法或 4096 字节上限**（该校验归属 HTTP 层 `set_cookie_plan` / `set_cookie`）；`secret` 小于 32 字节/超限、`name` 非合法 token 或分帧输入超过 `hmac_max_input_size` 时**同步抛 `std::invalid_argument`**，OpenSSL 失败抛 `std::runtime_error` |
 | `[[nodiscard]] std::optional<std::string_view> verify_signed_cookie_value(std::string_view secret, std::string_view name, borrowed_text signed_value RUVIA_LIFETIMEBOUND)` | 常量时间验证 `"<value>.<signature>"`：本地配置 `secret` 小于 32 字节/超过 `hmac_max_input_size` 或 `name` 非合法 token（或超 64 KiB）**同步抛 `std::invalid_argument`**；对不可信 `signed_value` 施加 `max_http_header_bytes`（64 KiB）上界，为空、超界、无 `.` 分隔或签名不匹配均返回 `std::nullopt`（`borrowed_text` 编译期拒绝临时拥有型字符串） |
 | `enum class asymmetric_signature_algorithm : std::uint8_t { rs256, es256, eddsa }` | 非对称签名算法：RS256（RSA ≥ 2048 bit PKCS#1 v1.5 SHA-256）、ES256（EC P-256 IEEE P1363 64 字节 `r\|\|s`）、EdDSA（Ed25519 原始 64 字节） |
 | `enum class asymmetric_crypto_error : std::uint8_t { invalid_key, invalid_signature, verification_failed, crypto_failure }` | 非对称签名与验签错误码 |

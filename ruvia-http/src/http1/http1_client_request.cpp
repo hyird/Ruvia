@@ -98,7 +98,7 @@ struct request_head_write_plan final {
     bool join_cookies_;
 };
 
-// RFC 6265 §5.4 and RFC 9113 §8.2.3: emit split Cookie values as one
+// RFC 10025 §5.8.1 and RFC 9113 §8.2.3: emit split Cookie values as one
 // field at the first occurrence, keeping the order of nonempty crumbs.
 void write_joined_cookie(detail::http_raw_wire_sink& sink, std::span<const http_header_view> headers) noexcept {
     sink.append("Cookie: ");

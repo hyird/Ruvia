@@ -59,9 +59,13 @@ namespace {
     return now > maximum - age ? maximum : now + age;
 }
 
-[[nodiscard]] bool satisfies_cookie_name_prefix(const http_set_cookie_view& cookie, bool secure) noexcept {
+[[nodiscard]] bool satisfies_cookie_name_prefix(const http_set_cookie_view& cookie, std::string_view path) noexcept {
+    // RFC 10025 §5.7 steps 20–22. Nameless values are sent without '='.
+    if (cookie.name().empty()) {
+        return !cookie_name_prefix(cookie.value());
+    }
     const auto prefix = cookie_name_prefix(cookie.name());
-    return !prefix || cookie_prefix_requirements_met(*prefix, secure, cookie.path(), cookie.domain());
+    return !prefix || cookie_prefix_requirements_met(*prefix, cookie.secure(), cookie.has(http_set_cookie_attribute::path) ? path : std::string_view{}, cookie.domain());
 }
 
 [[nodiscard]] std::optional<std::chrono::system_clock::time_point> cookie_expiry(const http_set_cookie_view& cookie, std::chrono::system_clock::time_point now) noexcept {
@@ -110,7 +114,7 @@ void http_cookie_jar::normalize_host() {
     if (!detail::is_valid_http_host(host_) && !is_valid_http_ipv6_literal(host_)) {
         throw std::invalid_argument("invalid HTTP cookie jar host");
     }
-    // RFC 6265 §§5.3–5.4 compare the canonical request host. Decode URI
+    // RFC 10025 §§5.7–5.8 compare the canonical request host. Decode URI
     // escapes before testing DNS suffixes and computing the host-only key,
     // never in a Set-Cookie Domain attribute. In-place decoding only shrinks.
     if (const auto first = host_.find('%'); first != std::string::npos) {
@@ -130,7 +134,7 @@ bool http_cookie_jar::cookie_domain_matches(std::string_view host, std::string_v
     if (domain.empty() || cookie_domains_equal(host, domain)) {
         return true;
     }
-    // RFC 6265 §5.1.3 permits suffix matching only for host names, not
+    // RFC 10025 §5.1.3 permits suffix matching only for host names, not
     // arbitrary URI reg-names. Keep a root dot significant on both sides.
     if (host.ends_with('.') && domain.ends_with('.')) {
         host.remove_suffix(1);
@@ -153,7 +157,7 @@ bool http_cookie_jar::resolve_request_target(std::string_view& target) const noe
     if (target.empty() || target.starts_with('/') || target == "*") {
         return true;
     }
-    // RFC 6265 sections 5.3 and 5.4 use the request URI's host and scheme.
+    // RFC 10025 §§5.7–5.8 use the request URI's host and scheme.
     // Only reduce an absolute URI to a path once it belongs to this jar.
     const auto url = parse_http_url(target, http_url_parse_options{.request_target_policy_ = http_request_target_policy::proxy_preserve_utf8});
     const auto scheme = scheme_ == http_scheme::https ? "https" : "http";
@@ -171,7 +175,7 @@ bool http_cookie_jar::resolve_request_target(std::string_view& target) const noe
 std::string_view http_cookie_jar::request_path_only(std::string_view target) noexcept {
     const auto path_or_absolute_uri = target.substr(0, target.find_first_of("?#"));
     if (!path_or_absolute_uri.empty() && path_or_absolute_uri.front() != '/') {
-        // RFC 6265 section 5.1.4: absolute-form contributes only its URI path.
+        // RFC 10025 §5.1.4: absolute-form contributes only its URI path.
         http_request_target_view parsed;
         if (detail::parse_request_target(http_known_method::get, path_or_absolute_uri, parsed, http_request_target_policy::proxy_preserve_utf8)) {
             return parsed.path_;
@@ -262,7 +266,7 @@ void http_cookie_jar::set_cookie_impl(std::string_view name, std::string_view va
     const auto limit = max_cookie_bytes_ - replacement_bytes;
     std::optional<eviction_key> evict_through;
     if ((adding && cookies_.size() == max_cookies_) || retained > limit) {
-        // RFC 6265 §§5.3–5.4: eviction follows last access, not send order.
+        // RFC 10025 §§5.7–5.8: eviction follows last access, not send order.
         // A single eviction needs no sorted scratch array.
         const stored_cookie* oldest = nullptr;
         std::size_t received_count = 0;
@@ -351,7 +355,7 @@ bool http_cookie_jar::receive_set_cookie(cookie_receipt& receipt, std::string_vi
     }
     const bool secure = parsed->has(http_set_cookie_attribute::secure);
     const bool partitioned = parsed->has(http_set_cookie_attribute::partitioned);
-    if ((secure && scheme_ != http_scheme::https) || (!secure && (parsed->same_site_none() || partitioned)) || !satisfies_cookie_name_prefix(*parsed, secure) || !cookie_domain_matches(host_, parsed->domain())) {
+    if ((secure && scheme_ != http_scheme::https) || (!secure && (parsed->same_site_none() || partitioned)) || !cookie_domain_matches(host_, parsed->domain())) {
         return false;
     }
     auto path = parsed->path();
@@ -361,14 +365,16 @@ bool http_cookie_jar::receive_set_cookie(cookie_receipt& receipt, std::string_vi
         }
         path = receipt.default_path_;
     }
+    if (!satisfies_cookie_name_prefix(*parsed, path)) {
+        return false;
+    }
 
     const auto now = receipt.now_;
     const auto domain_bytes = parsed->domain().size();
-    // Only exact matches are admitted for IP literals. For DNS names, the
-    // host-only case and an explicit domain equal to the host share a key.
-    const auto scope_size = domain_bytes == 0 ? host_.size() : domain_bytes;
-    const auto same_domain = [this, scope_size](std::size_t stored) noexcept {
-        return (stored == 0 ? host_.size() : stored) == scope_size || ipv6_host_;
+    // RFC 10025 §5.7: host-only is part of the key. Explicit IPv6
+    // spellings may have unequal lengths but already matched this origin.
+    const auto same_domain = [this, domain_bytes](std::size_t stored) noexcept {
+        return stored == domain_bytes || (ipv6_host_ && stored != 0 && domain_bytes != 0);
     };
     const auto parsed_name = parsed->name();
     const auto path_size = path.size();
@@ -579,8 +585,10 @@ std::string http_cookie_jar::format_cookie_header(std::string_view request_targe
         if (sink.position() != output.data()) {
             sink.append("; ");
         }
-        sink.append(cookie->name_);
-        sink.append('=');
+        if (!cookie->name_.empty()) {
+            sink.append(cookie->name_);
+            sink.append('=');
+        }
         sink.append(cookie->value_);
     }
     detail::check_http_wire_end(sink.position(), output.data() + total_bytes);

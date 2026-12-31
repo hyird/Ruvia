@@ -236,8 +236,8 @@ constexpr auto http_date_first_second = detail::utc_year_start(1900);
 
 // An out-of-range date leaves the output untouched. Use fixed English names
 // independently of the process locale (RFC 9110 §5.6.7).
-[[nodiscard]] bool write_utc_wire_date(std::span<char, http_imf_fixdate_size> output, std::time_t value, std::chrono::seconds::rep first) noexcept {
-    const auto utc = detail::http_utc_tm(value, first, detail::utc_year_start(10000));
+[[nodiscard]] bool write_utc_wire_date(std::span<char, http_imf_fixdate_size> output, std::time_t value) noexcept {
+    const auto utc = detail::http_utc_tm(value, http_date_first_second, detail::utc_year_start(10000));
     if (!utc) {
         return false;
     }
@@ -277,29 +277,21 @@ constexpr auto http_date_first_second = detail::utc_year_start(1900);
     return true;
 }
 
-[[nodiscard]] std::optional<std::array<char, http_imf_fixdate_size>> format_utc_wire_date(std::time_t value, std::chrono::seconds::rep first) noexcept {
-    std::optional<std::array<char, http_imf_fixdate_size>> output(std::in_place);
-    if (!write_utc_wire_date(*output, value, first)) {
-        return std::nullopt;
-    }
-    return output;
-}
-
 }  // namespace
 
 std::optional<std::array<char, http_imf_fixdate_size>> format_http_date(std::time_t value) noexcept {
-    return format_utc_wire_date(value, http_date_first_second);
-}
-
-std::optional<std::array<char, http_imf_fixdate_size>> detail::format_cookie_expires(std::time_t value) noexcept {
-    return format_utc_wire_date(value, detail::utc_year_start(1601));
+    std::optional<std::array<char, http_imf_fixdate_size>> output(std::in_place);
+    if (!write_utc_wire_date(*output, value)) {
+        return std::nullopt;
+    }
+    return output;
 }
 
 std::string_view detail::format_http_date_header_line(std::array<char, http_date_header_line_size>& storage, std::optional<std::time_t> generated_date) noexcept {
     constexpr std::string_view prefix = "Date: ";
     constexpr std::string_view suffix = "\r\n";
     const auto date_bytes = std::span(storage).subspan<prefix.size(), http_imf_fixdate_size>();
-    if (!generated_date || !write_utc_wire_date(date_bytes, *generated_date, http_date_first_second)) {
+    if (!generated_date || !write_utc_wire_date(date_bytes, *generated_date)) {
         return {};
     }
     std::memcpy(storage.data(), prefix.data(), prefix.size());

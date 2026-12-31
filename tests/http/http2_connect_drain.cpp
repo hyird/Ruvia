@@ -461,6 +461,33 @@ TEST(Ruvia, http2_goaway_cannot_exclude_a_retired_processed_request) {
     }
 }
 
+TEST(Ruvia, http2_goaway_cannot_exclude_a_response_crossing_a_client_reset) {
+    for (const bool reset_before_headers : {true, false}) {
+        auto client = client_without_preface();
+        ASSERT_EQ(feed_wire(client, settings_frame()), ruvia::http2_feed_status::accepted);
+        const ruvia::http_request_head_view request{.method_ = "POST", .authority_ = "example.test"};
+        ASSERT_EQ(client.submit_request_head(request).value(), 1U);
+        ASSERT_EQ(client.submit_request_head(request).value(), 3U);
+        (void)take_frames(client);
+
+        const auto headers = make_frame(ruvia::http2_frame_type::headers, flag_end_stream, 3, status_block("200"));
+        if (!reset_before_headers) {
+            ASSERT_EQ(client.feed(headers), ruvia::http2_feed_status::accepted);
+        }
+        ASSERT_EQ(client.submit_reset(3, ruvia::http2_error_code::cancel), ruvia::http_submit_status::accepted);
+        const auto tail = make_frame(ruvia::http2_frame_type::continuation, flag_end_headers, 3);
+        ASSERT_EQ(feed_wire(client, reset_before_headers ? headers + tail : tail), ruvia::http2_feed_status::accepted);
+        EXPECT_FALSE(client.next_event());
+
+        // The canceled response is discarded, but contradicts a claim that
+        // no request was processed. Do not authorize replay of POST 1.
+        const auto result = feed_and_log(client, goaway_frame_wire(0));
+        EXPECT_EQ(result.status_, ruvia::http2_feed_status::protocol_failure);
+        EXPECT_EQ(client.connection_error(), ruvia::http2_error_code::protocol_error);
+        EXPECT_TRUE(result.log_.unprocessed_.empty());
+    }
+}
+
 TEST(Ruvia, http2_client_descending_goaway_retries_only_unprocessed_requests) {
     using error_code = ruvia::http2_error_code;
     using submission = tl::expected<ruvia::http_stream_id, ruvia::http_submit_status>;

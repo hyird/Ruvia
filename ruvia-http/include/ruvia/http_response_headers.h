@@ -136,8 +136,8 @@ public:
     void content_type(http_content_type type);
     void remove_header(std::string_view key) noexcept;
     void clear() noexcept;
-    // Replace cookies with the same name, Domain/Path scope, and Partitioned
-    // state; partitioned and unpartitioned cookies may coexist.
+    // Replace all Set-Cookie lines for the same case-sensitive wire name,
+    // regardless of Domain, Path or Partitioned (RFC 10025 §4.1.1).
     void set_cookie(const set_cookie_plan& plan);
     void allow_methods(std::uint32_t method_mask, argument_list<std::string_view> extension_methods = {});
     void content_range(http_content_range_spec range);
@@ -199,10 +199,9 @@ private:
     bool erase_headers_if(iterator first, predicate_type matches) noexcept;
     void write_field(std::string_view key, std::string_view value, std::uint32_t known_bit, bool append);
     void transfer_from_impl(const http_response_headers& source, http_response_header_transfer mode, http_response_headers* donor);
-    struct set_cookie_storage_key;
     struct batch_builder;
-    [[nodiscard]] http_response_header* find_set_cookie_header(const set_cookie_storage_key& key) noexcept;
-    [[nodiscard]] http_response_header* find_set_cookie_header(std::string_view value) noexcept;
+    [[nodiscard]] http_response_header* find_set_cookie_header(std::string_view name, std::string_view prefix = {}) noexcept;
+    void finish_cookie_replacement(http_response_header& retained, bool was_received) noexcept;
     // Descriptor storage.
     [[nodiscard]] http_response_header* data() noexcept;
     [[nodiscard]] const http_response_header* data() const noexcept;

@@ -212,9 +212,6 @@ void http2_engine::finish_header_block() {
             reject_header_block(stream.id(), false);
             return;
         }
-        if ((stream.id() & 1U) != 0) {
-            highest_processed_request_id_ = (std::max)(highest_processed_request_id_, stream.id());
-        }
         if (result == binary_response_result::informational) {
             ++received_stream_progress_;
             return;

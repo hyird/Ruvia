@@ -38,21 +38,17 @@ enum class cookie_attribute_policy : std::uint8_t {
     emit,
 };
 
-// Expires value for deleting a cookie (Thu, 01 Jan 1970 00:00:00 GMT). RFC 6265
-// section 4.1.1 limits max-age-av to non-zero digits, so deletion uses an
-// Expires date in the past (RFC 6265 section 3.1) instead of Max-Age=0.
+// RFC 10025 §4.1.1: Max-Age starts with a non-zero digit. Delete using
+// a past Expires date (Thu, 01 Jan 1970 00:00:00 GMT) instead of Max-Age=0.
 inline constexpr std::chrono::system_clock::time_point cookie_deletion_expires{};
 
-// Local user-agent policy based on the 6265bis draft: the outbound cookie jar
-// caps received lifetimes at 400 days. The Set-Cookie writer does not enforce it.
+// RFC 10025 §5.5: the outbound jar caps received lifetimes at 400 days.
+// This is not a limit on the Set-Cookie writer.
 inline constexpr std::int64_t max_cookie_age_seconds = 34560000;
 
-// One Cookie request cookie-pair, "name=value". The '=' is always written,
-// including for an empty name, so a nameless value that itself looks like a
-// cookie-pair stays behind '='. Callers join pairs with "; " (RFC 6265
-// section 4.2.1).
+// RFC 10025 §5.8.3: omit both the name and '=' for a nameless cookie.
 [[nodiscard]] constexpr std::size_t cookie_request_pair_size(std::string_view name, std::string_view value) noexcept {
-    return name.size() + 1U + value.size();
+    return name.size() + static_cast<std::size_t>(!name.empty()) + value.size();
 }
 
 // Writes cookie_request_pair_size(name, value) bytes at the start of out and
@@ -62,15 +58,19 @@ inline constexpr std::int64_t max_cookie_age_seconds = 34560000;
 // input. If allocation for that snapshot fails, the output is untouched.
 [[nodiscard]] std::string_view write_cookie_request_pair(std::span<char> out RUVIA_LIFETIMEBOUND, std::string_view name, std::string_view value);
 
-// Cookie request pairs always include '=', including for an empty name.
+// Append a serialized cookie, separating nonempty members with "; ".
 // Inputs may borrow header_value, including its terminating NUL.
 // Failure preserves the original contents; capacity may grow.
 template <typename string>
 void append_cookie_request_pair(string& header_value, std::string_view name, std::string_view value) {
+    if (name.empty() && value.empty()) {
+        return;
+    }
     const auto start = header_value.size();
     const std::size_t separator_bytes = start == 0 ? 0 : 2;
+    const auto overhead = separator_bytes + static_cast<std::size_t>(!name.empty());
     const auto remaining = header_value.max_size() - start;
-    if (remaining < separator_bytes + 1 || name.size() > remaining - separator_bytes - 1 || value.size() > remaining - separator_bytes - 1 - name.size()) {
+    if (remaining < overhead || name.size() > remaining - overhead || value.size() > remaining - overhead - name.size()) {
         throw std::length_error("cookie request header length is not representable");
     }
     const auto borrowed_offset = [&](std::string_view input) noexcept -> std::optional<std::size_t> {
@@ -107,12 +107,12 @@ void append_cookie_request_pair(string& header_value, std::string_view name, std
 
 // Cookie octet validation and name-prefix rules are protocol rules shared by
 // the Set-Cookie writer and outbound cookie jar. is_valid_cookie_value accepts
-// the RFC 6265 cookie-value grammar, including one DQUOTE pair around the octets.
+// the RFC 10025 cookie-value grammar, including one DQUOTE pair around the octets.
 [[nodiscard]] bool is_valid_cookie_value(std::string_view value) noexcept;
 // The prefix a wire cookie name starts with, matched ASCII case-insensitively
-// as user agents do (RFC 6265bis 4.1.3); nullopt when it carries none.
+// as user agents do (RFC 10025 §5.4); nullopt when it carries none.
 [[nodiscard]] std::optional<cookie_prefix> cookie_name_prefix(std::string_view name) noexcept;
-// RFC 6265bis 4.1.3: __Secure- requires Secure; __Host- also requires Path=/
+// RFC 10025 §4.1.3: __Secure- requires Secure; __Host- also requires Path=/
 // and no Domain. `path` is the Path attribute value, empty when absent.
 [[nodiscard]] bool cookie_prefix_requirements_met(cookie_prefix prefix, bool secure, std::string_view path, std::string_view domain) noexcept;
 [[nodiscard]] std::string_view http_cookie_prefix_text(cookie_prefix prefix) noexcept;
@@ -125,10 +125,10 @@ struct cookie_options final {
     ::ruvia::borrowed_text domain_{};
     std::optional<cookie_same_site> same_site_{};
     std::optional<cookie_priority> priority_{};
-    // UTC, rounded down to whole seconds; year >= 1601. Lifetime caps belong to user agents.
+    // UTC, rounded down to whole seconds; IMF-fixdate requires year >= 1900.
     std::optional<std::chrono::system_clock::time_point> expires_{};
     // Zero means expire now: written as Expires=cookie_deletion_expires (replacing
-    // expires_), since max-age-av requires a non-zero first digit (RFC 6265 4.1.1).
+    // expires_), since max-age-av requires a non-zero first digit (RFC 10025 §4.1.1).
     std::optional<std::chrono::seconds> max_age_{};
     std::optional<cookie_prefix> prefix_{};
     cookie_attribute_policy http_only_{cookie_attribute_policy::omit};
@@ -238,19 +238,17 @@ enum class http_set_cookie_attribute : std::uint8_t {
     secure = 1U << 0,
     partitioned = 1U << 1,
     http_only = 1U << 2,
+    path = 1U << 3,
 };
 
-// Borrowed, allocation-free Set-Cookie fields for outbound client runtimes,
-// following the RFC 6265 section 5.2 user-agent algorithm. A cookie without '=',
-// with an empty name, over 4096 name+value bytes, or with a control byte other
-// than HTAB is rejected. Unknown attributes and extension attributes with
-// values over 1024 bytes are ignored. path() is empty when the last Path value
-// is empty or does not start with '/', meaning the caller's default-path.
-// An empty Domain value is ignored; a leading '.' is removed, so domain() may
-// be empty (host-only) and is not validated beyond domain-matching by the caller.
-// Expires follows RFC 6265 cookie-date token grammar, including its
-// permitted suffixes; this does not relax the separate HTTP-date grammar.
-// Partitioned is reported independently of Secure; callers own origin policy.
+// Borrowed, allocation-free user-agent parsing (RFC 10025 §§5.6–5.7).
+// No '=' means a nameless value. Reject an empty name AND value, more than
+// 4096 name+value bytes, or any CTL except HTAB. Ignore attributes whose
+// trimmed values exceed 1024 bytes. Empty path() selects the default-path;
+// has(path) distinguishes an explicit fallback from an absent attribute.
+// The last Domain wins even when empty; one leading dot is removed. Domain
+// matching, prefix requirements and other origin policy belong to the jar.
+// Expires uses cookie-date (§5.1.1), not the sender's IMF-fixdate grammar.
 class http_set_cookie_view final {
 public:
     [[nodiscard]] constexpr std::string_view name() const noexcept {

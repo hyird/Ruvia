@@ -331,15 +331,41 @@ multipart_parser::step_result_type multipart_parser::consume_boundary() {
 
 multipart_parser::step_result_type multipart_parser::consume_headers() {
     const auto buffer = buffer_view();
-    // An immediate blank line ends an empty MIME header block (RFC 2046
-    // §5.1). Form-data still requires Content-Disposition (RFC 7578 §4.2).
-    if (buffer.starts_with("\r\n")) {
-        return multipart_parse_error::invalid_content_disposition;
+    // RFC 2046 §5.1.1 reserves the dash-boundary at every line start.
+    // Detect it before looking for a blank line in a later part or epilogue.
+    const auto block = buffer.substr(0, max_multipart_header_bytes);
+    auto headers_end = std::string_view::npos;
+    while (header_scan_offset_ < block.size()) {
+        if (header_scan_offset_ == 0 || block.substr(0, header_scan_offset_).ends_with("\r\n")) {
+            const auto line = block.substr(header_scan_offset_);
+            if (line.size() < 2) {
+                break;
+            }
+            if (line.starts_with("\r\n")) {
+                if (header_scan_offset_ == 0) {
+                    // An empty header block lacks Content-Disposition (RFC 7578 §4.2).
+                    return multipart_parse_error::invalid_content_disposition;
+                }
+                headers_end = header_scan_offset_ - 2;
+                break;
+            }
+            if (line.starts_with("--")) {
+                if (line.substr(2).starts_with(boundary_.value())) {
+                    return multipart_parse_error::invalid_delimiter;
+                }
+                if (boundary_.value().starts_with(line.substr(2))) {
+                    break;
+                }
+            }
+        }
+        const auto crlf = block.find("\r\n", header_scan_offset_);
+        if (crlf == std::string_view::npos) {
+            header_scan_offset_ = block.size() - (block.ends_with('\r') ? 1U : 0U);
+            break;
+        }
+        header_scan_offset_ = crlf + 2;
     }
-    // The terminating CRLF CRLF must fit inside the wire budget.
-    const auto headers_end = buffer.substr(0, max_multipart_header_bytes).find("\r\n\r\n", header_scan_offset_);
     if (headers_end == std::string_view::npos) {
-        header_scan_offset_ = buffer.size() > 3 ? buffer.size() - 3 : 0;
         if (buffer.size() > max_multipart_header_bytes) {
             return multipart_parse_error::part_headers_too_large;
         }
@@ -358,11 +384,6 @@ multipart_parser::step_result_type multipart_parser::consume_headers() {
     std::optional<detail::mime_transfer_encoding> transfer_encoding;
     bool unfolded = false;
     while (!headers.empty()) {
-        // RFC 2046 §5.1.1 reserves the dash-boundary at the start of
-        // every part line, including MIME headers that we otherwise ignore.
-        if (headers.starts_with("--") && headers.substr(2).starts_with(boundary_.value())) {
-            return multipart_parse_error::invalid_delimiter;
-        }
         const auto field = detail::read_mime_field(headers);
         if (!field) {
             return multipart_parse_error::invalid_part_headers;

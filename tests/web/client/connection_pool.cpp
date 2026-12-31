@@ -471,7 +471,7 @@ TEST(Ruvia, http_capsule_client_retains_payloads_across_reads_and_rejects_trunca
     }
 }
 
-// RFC 6265 §5.4: CONNECT-UDP tunnels to another authority carry no origin cookies.
+// RFC 10025 §5.8: CONNECT-UDP tunnels to another authority carry no origin cookies.
 TEST(Ruvia, http_client_scopes_cookies_to_the_origin_authority_for_tunnels) {
     run_with_head_peer(
         std::vector<std::string>{

@@ -325,6 +325,12 @@ void http3_raw_header_inspector::feed_qpack_encoder(std::span<const std::byte> p
     if (payload.empty() || protocol_error_ < 0) {
         return;
     }
+    // RFC 9204 §§3.2.3, 4.2: the stream itself is always permitted, but
+    // even Set Dynamic Table Capacity(0) is an instruction.
+    if (settings_.qpack_max_dtable_capacity_ == 0) {
+        record_protocol_error(NGHTTP3_ERR_QPACK_ENCODER_STREAM_ERROR);
+        return;
+    }
     auto* decoder = ensure_decoder();
     const auto rc = nghttp3_qpack_decoder_read_encoder(decoder, reinterpret_cast<const std::uint8_t*>(payload.data()), payload.size());
     if (rc < 0) {
@@ -541,7 +547,7 @@ void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, 
         if (input.deferred_bytes_ != 0 && !control_scanner_.deferred_push_length_) {
             control_scanner_.deferred_push_length_ = bytes[bytes.size() - input.deferred_bytes_];
         }
-    } else if (stream_id == qpack_encoder_stream_id_ && settings_.qpack_max_dtable_capacity_ != 0) {
+    } else if (stream_id == qpack_encoder_stream_id_) {
         feed_qpack_encoder(bytes);
     }
 }
