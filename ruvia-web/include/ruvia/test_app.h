@@ -40,23 +40,25 @@ namespace ruvia {
 
 class http_client;
 namespace detail {
-struct client_extension_access;
+struct capability_host_access;
 }  // namespace detail
 // In-memory testing facade for applications built on Ruvia -- the actix
 // test_request / Hono app.request() analog. test_app serves exactly the
-// controllers named through controllers<...>() (none by default),
+// routes declared through routes(...) (none by default),
 // compiles them with the same route plan application::run() uses,
 // finalizes the production route table, and dispatches TestRequests through
 // the real buffered request chain of a server with default options: request
 // admission (body ceilings, rate limits), routing,
-// controller/route/global middleware, validators, prefix and app-wide
+// route/group/global middleware, validators, prefix and app-wide
 // not_found/on_error fallbacks, url_for, worker state, worker capability
-// extensions (http_client, use_db, use_redis), and the response tail
+// extensions (use_http_client, use_db, use_redis), and the response tail
 // (CORS, content-coding and error recovery) all behave as they do in a
 // running server. The private worker is brought up and retired by the same
 // worker capability chain a server worker uses.
 // No socket is opened; dispatch() drives that worker to completion
 // synchronously and returns an independently owned response.
+// Starts with an empty ruvia::env{} so tests stay isolated from ambient
+// process environment variables; use set_env(...) to supply test values.
 //
 // Scope: buffered-response routes (including 404/405/501/OPTIONS fallbacks).
 // Streaming/SSE/websocket/tunnel routes need a transport stream; drive those
@@ -229,14 +231,13 @@ public:
     test_app& clear_routes() & RUVIA_LIFETIMEBOUND;
 
     test_app& set_server_config(server_config config) & RUVIA_LIFETIMEBOUND;
+    [[nodiscard]] const ruvia::env& env() const& noexcept RUVIA_LIFETIMEBOUND;
+    const ruvia::env& env() const&& = delete;
     test_app& set_env(ruvia::env environment) & RUVIA_LIFETIMEBOUND;
     test_app& set_static_root(static_root_publisher publisher) & RUVIA_LIFETIMEBOUND;
     test_app& clear_static_root() & RUVIA_LIFETIMEBOUND;
     test_app& set_trusted_proxies(trusted_proxy_config config) & RUVIA_LIFETIMEBOUND;
     test_app& clear_trusted_proxies() & RUVIA_LIFETIMEBOUND;
-    void require_stopped(const char* running_message = "test_app must be configured before its first dispatch()") const;
-    [[nodiscard]] worker_capability_catalog capabilities() const;
-    [[nodiscard]] bool try_set_capabilities(const worker_capability_catalog& expected, worker_capability_catalog replacement) &;
 
     // The worker handle this test_app executes on (its private
     // worker for the default constructor, or the borrowed external worker), so
@@ -259,8 +260,11 @@ public:
 
 private:
     friend class dispatch_configuration<test_app>;
-    friend struct detail::client_extension_access;
+    friend struct detail::capability_host_access;
 
+    void require_stopped(const char* running_message = "test_app must be configured before its first dispatch()") const;
+    [[nodiscard]] worker_capability_catalog capabilities() const;
+    [[nodiscard]] bool try_set_capabilities(const worker_capability_catalog& expected, worker_capability_catalog replacement) &;
     test_app& bind_erased_client_extension(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) &;
     test_app& apply_routes(route_configurator configure) &;
 

@@ -387,6 +387,7 @@ using definition_type = detail::http_server_listener_definition;
     }
     plan.ipv6_only_ = config.ipv6_only_;
     const auto http = [&](std::optional<http_dispatch> dispatch) {
+        plan.dispatch_explicit_ = dispatch.has_value();
         const auto resolved = dispatch.value_or(default_dispatch);
         if (resolved != http_dispatch::routes && resolved != http_dispatch::request_stream) {
             throw std::invalid_argument("invalid HTTP dispatch");
@@ -787,6 +788,16 @@ void detail::check_listener_endpoint_conflict(std::span<const std::unique_ptr<ow
         for (const auto& current : entry->plans()) {
             for (const auto& candidate : added.plans()) {
                 check_listener_endpoint_conflict(current.endpoints_, candidate.endpoints_);
+            }
+        }
+    }
+}
+
+void detail::owned_listen_configs::resolve_default_dispatch(http_dispatch fallback) noexcept {
+    for (auto& plan : plans_) {
+        if (!plan.dispatch_explicit_) {
+            if (auto* dispatch = std::get_if<http_dispatch>(&plan.dispatch_)) {
+                *dispatch = fallback;
             }
         }
     }

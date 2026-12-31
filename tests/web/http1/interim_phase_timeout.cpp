@@ -183,7 +183,7 @@ TEST(Ruvia, a_trickling_reader_cannot_hold_a_write_past_write_completion_timeout
         co_await srv.add_connection_service({.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = port, .tls_ = std::move(cfg), .dispatch_ = ruvia::http_dispatch::request_stream}});
         co_await srv.start();
         const ruvia::listener_endpoint lep{.address_ = "127.0.0.1", .port_ = port};
-        srv.adopt(lep, sock.release());
+        co_await srv.adopt(lep, sock.release());
         co_await srv.wait_connections_closed(lep, {.timeout_ = patient_timeout});
         co_await srv.shutdown();
     }(loop, std::move(accepted), ep.port(), {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}}}}, close_reason))

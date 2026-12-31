@@ -98,10 +98,9 @@ struct wide_unsigned final {
     return quotient;
 }
 
-// Configuration validation and rate_limit's static_assert keep every window
-// positive.
+// Configuration validation keeps every window positive.
 [[nodiscard]] std::uint64_t window_length_ms(const rate_limit_rule& rule) noexcept {
-    return static_cast<std::uint64_t>(rule.window_.count());
+    return static_cast<std::uint64_t>(ceil_milliseconds(rule.window_.value()).count());
 }
 
 // Quantize only the elapsed time, not the window start.
@@ -128,7 +127,7 @@ struct wide_unsigned final {
         slot.previous_count_ = slot.current_count_;
         slot.current_count_ = 0;
         // The elapsed check guarantees this advance fits before now.
-        slot.window_start_ = deadline_after(slot.window_start_, rule.window_);
+        slot.window_start_ = deadline_after(slot.window_start_, ceil_milliseconds(rule.window_.value()));
         // Quantize relative to the new origin, which deadline_after rounds up.
         return elapsed_ms(slot.window_start_, now);
     }
@@ -224,7 +223,7 @@ rate_limit_rule validate_route_rate_limit_rule(const rate_limit_rule& rule) {
     if (rule.max_requests_ == 0) {
         throw std::invalid_argument("rate limit max requests must be greater than zero");
     }
-    if (rule.window_.count() <= 0) {
+    if (rule.window_.value().count() <= 0) {
         throw std::invalid_argument("rate limit window must be greater than zero");
     }
     if (!valid_rate_limit_overflow_policy(rule.overflow_policy_)) {
@@ -254,7 +253,7 @@ rate_limit_table<use>::rate_limit_table(std::size_t capacity) :
 }
 
 template <rate_limit_use use>
-rate_limit_decision rate_limit_table<use>::decide(rate_limit_scope scope, std::string_view key, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now) noexcept {
+rate_limit_decision rate_limit_table<use>::decide(rate_limit_bucket_key scope, std::string_view key, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now) noexcept {
     if (slots_.empty()) {
         return overflow_rate_limit_decision(rule);
     }
@@ -322,7 +321,7 @@ void rate_limiter::adopt_route_storage(rate_limiter& prepared) noexcept {
     }
 }
 
-std::optional<rate_limit_decision> rate_limiter::admit(rate_limit_scope scope, const ip_address& client, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now) noexcept {
+std::optional<rate_limit_decision> rate_limiter::admit(rate_limit_bucket_key scope, const ip_address& client, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now) noexcept {
     // Length separates IPv4 (4), unscoped IPv6 /64 (8) and scoped IPv6 (20).
     // Only the last needs scratch space. The zone is local to this worker.
     const auto bytes = address_key_bytes(client);
@@ -352,7 +351,7 @@ std::optional<rate_limit_decision> check_route_rate_limit(context& context_value
         const auto id = context_access::route_rate_limit_scope(context_value);
         return id == 0 ? fallback_route_scope : id;
     }();
-    const rate_limit_scope scope{.route_ = route, .rule_ = reinterpret_cast<std::uintptr_t>(declaration)};
+    const rate_limit_bucket_key scope{.route_ = route, .rule_ = reinterpret_cast<std::uintptr_t>(declaration)};
     return limiter->admit(scope, context_value.transport().connection().client().address(), rule, rate_limit_instant(context_access::rate_limit_arrival(context_value)));
 }
 
@@ -364,23 +363,6 @@ void set_unsigned_header(http_response& response, std::string_view name, std::ui
 }
 
 }  // namespace
-
-rate_limit_rule make_rate_limit_rule(const rate_limit_options& options) {
-    if (!valid_rate_limit_scope_mode(options.scope_)) {
-        throw std::invalid_argument("rate limit scope mode is invalid");
-    }
-    if (options.rps_ > 0 && options.max_requests_ > 0) {
-        throw std::invalid_argument("rate_limit requires either rps_ or max_requests_, not both");
-    }
-    if (options.rps_ > 0 && options.window_ != timeout_duration(std::chrono::seconds(1))) {
-        throw std::invalid_argument("rate_limit with rps_ requires a 1s window");
-    }
-    return validate_route_rate_limit_rule({
-        .max_requests_ = options.rps_ > 0 ? options.rps_ : options.max_requests_,
-        .window_ = ceil_milliseconds(options.window_.value()),
-        .overflow_policy_ = options.overflow_policy_,
-    });
-}
 
 http_error_view rate_limit_rejection_error() noexcept {
     return http_error_view{.status_ = ruvia::http_status::too_many_requests, .code_ = rate_limit_error_code.view(), .message_ = "rate limit exceeded"};

@@ -341,21 +341,22 @@ TEST(Ruvia, redis_request_cancellation_preserved_with_user_token) {
             bool waiting = false;
             std::optional<bool> by_request;
             ruvia::router routes(worker);
-            routes.install(ruvia::bind_redis("default", client));
-            routes.add("GET", "/wait", [&, pipeline](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                waiting = true;
-                try {
-                    const auto r = ruvia::redis(c).with_options({.stop_token_ = user.token()});
-                    if (pipeline) {
-                        (void)co_await r.pipeline().ping().exec();
-                    } else {
-                        const std::array<std::string_view, 1> keys{"queue"};
-                        (void)co_await r.blpop(keys, ruvia::redis_block_wait::indefinitely());
+            routes.install(ruvia::bind_redis("default", client)).routes([&, pipeline](ruvia::routes& r) {
+                r.add("GET", "/wait", [&, pipeline](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+                    waiting = true;
+                    try {
+                        const auto rx = ruvia::redis(c).with_options({.stop_token_ = user.token()});
+                        if (pipeline) {
+                            (void)co_await rx.pipeline().ping().exec();
+                        } else {
+                            const std::array<std::string_view, 1> keys{"queue"};
+                            (void)co_await rx.blpop(keys, ruvia::redis_block_wait::indefinitely());
+                        }
+                    } catch (const ruvia::redis_error& err) {
+                        by_request = err.code() == ruvia::backend_error_code::cancelled && !user.stop_requested();
                     }
-                } catch (const ruvia::redis_error& err) {
-                    by_request = err.code() == ruvia::backend_error_code::cancelled && !user.stop_requested();
-                }
-                co_return ruvia::response::text("done");
+                    co_return ruvia::response::text("done");
+                });
             });
             routes.freeze();
             ruvia::http_server server(worker, {.request_stream_ = [&routes](ruvia::request_stream& s) {

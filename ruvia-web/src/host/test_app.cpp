@@ -198,7 +198,7 @@ struct test_app::impl_type final {
     detail::compiled_route_plan_ptr_type plan_;
     detail::controller_store controllers_;
     std::unique_ptr<detail::route_table> table_;
-    env env_{env::from_process()};
+    ruvia::env env_{};
     detail::worker_codecs codecs_;
     // The defaults a server starts from: no listener-specific policy applies.
     detail::http_server_options options_{};
@@ -400,7 +400,7 @@ struct test_app::impl_type final {
 
         const auto& routes_value = *table_;
         const auto resolution = routes_value.resolve(parsed_value);
-        detail::http_response_tail tail(parsed_value, request_start, options_.cors());
+        detail::http_response_tail tail(parsed_value, request_start);
         // A test request has no transport connection, hence connection id zero.
         auto connection_services = capabilities_->make_connection_context_services(stop_token_).with_plain_transport(0, request.remote_address_, request.remote_port_ ? request.remote_port_->value() : std::uint16_t{0}, request.scheme_);
         if (!clients_.empty()) {
@@ -490,6 +490,10 @@ test_app& test_app::set_server_config(server_config config) & {
     return *this;
 }
 
+const ruvia::env& test_app::env() const& noexcept {
+    return impl_->env_;
+}
+
 test_app& test_app::set_env(ruvia::env environment) & {
     impl_->require_configurable();
     impl_->env_ = std::move(environment);
@@ -526,10 +530,6 @@ test_app& test_app::clear_trusted_proxies() & {
 
 const worker_ref& test_app::worker() const& noexcept {
     return impl_->worker_;
-}
-
-void http_client_installer::operator()(test_app& app) && {
-    update_worker_capabilities(app, *this);
 }
 
 void test_app::require_stopped(const char* running_message) const {

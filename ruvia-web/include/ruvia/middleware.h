@@ -14,7 +14,6 @@
 #include <utility>
 
 #include "ruvia/borrowed_text.h"
-#include "ruvia/fixed_string.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/task.h"
@@ -33,13 +32,23 @@ using route_stream_handler = function_ref<task<void>(stream_context&)>;
 using route_middleware = function_ref<task<void>(context&, next&)>;
 
 // Declared before body admission, not executed as middleware. Route and
-// controller ceilings can only tighten the server limit; the strictest wins.
-// Global use()/use_at() reject this route-only policy.
-template <std::size_t max_bytes>
+// group ceilings can only tighten the server limit; the strictest wins.
+// Global use()/use_at() reject this route-only policy at compile time.
 class body_limit final {
 public:
-    static_assert(max_bytes > 0, "body limit must be greater than 0");
-    static constexpr std::size_t ruvia_request_body_limit_bytes = max_bytes;
+    constexpr explicit body_limit(std::size_t max_bytes) :
+        max_bytes_(max_bytes) {
+        if (max_bytes_ == 0) {
+            throw std::invalid_argument("body limit must be greater than 0");
+        }
+    }
+
+    [[nodiscard]] constexpr std::size_t max_bytes() const noexcept {
+        return max_bytes_;
+    }
+
+private:
+    std::size_t max_bytes_;
 };
 
 namespace detail {
@@ -51,21 +60,18 @@ struct route_param_predicate;
 
 }  // namespace detail
 
-// A controller declares where<"name", predicate>; an explicit router can
-// also supply where("name", closure). The plan shares the immutable predicate
-// across workers. Its argument is the decoded capture, borrowed for the call.
-template <fixed_string name = "", auto predicate = nullptr>
+// Declares a parameter constraint on a dynamic route or group. The plan shares
+// the immutable predicate across workers. Its argument is the decoded capture,
+// borrowed for the call.
 class where final {
 public:
-    where()
-        requires(!name.empty())
-        :
-        rule_(detail::make_route_param_predicate(name.view(), predicate)) {}
-
-    where(std::string_view parameter, move_only_function<bool(std::string_view) const> test)
-        requires(name.empty() && std::same_as<decltype(predicate), std::nullptr_t>)
-        :
+    where(std::string_view parameter, move_only_function<bool(std::string_view) const> test) :
         rule_(detail::make_route_param_predicate(parameter, std::move(test))) {}
+
+    where(const where&) = default;
+    where(where&&) noexcept = default;
+    where& operator=(const where&) = default;
+    where& operator=(where&&) noexcept = default;
 
 private:
     friend class detail::controller_middleware_descriptor;
@@ -81,10 +87,10 @@ struct next_access;
 struct pipeline_coordinator_state;
 
 template <typename policy_type>
-inline constexpr bool is_route_matcher = false;
+inline constexpr bool is_route_matcher = std::same_as<std::remove_cvref_t<policy_type>, where>;
 
-template <fixed_string name, auto predicate>
-inline constexpr bool is_route_matcher<where<name, predicate>> = true;
+template <typename policy_type>
+inline constexpr bool is_body_limit_policy = std::same_as<std::remove_cvref_t<policy_type>, body_limit>;
 
 struct next_state final {
     enum class invocation_type : std::uint8_t {
@@ -216,8 +222,8 @@ private:
 //     task<void> invoke(context&, next&) [const]
 // member. It derives from nothing: the framework composes it through per-type
 // entry points and reads its route properties from static members. A
-// middleware that produces the response calls context::respond() before it
-// returns, so the chain has exactly one response path.
+// middleware that produces the response sets it via context::response().set()
+// before it returns, so the chain has exactly one response path.
 //
 // application::use<T>() instantiates the descriptor at the call site. Built-in
 // middleware headers already include that machinery. A custom middleware's
@@ -226,7 +232,7 @@ private:
 template <typename middleware_type>
 concept middleware = std::is_class_v<middleware_type> && std::is_final_v<middleware_type> && (requires { static_cast<task<void> (middleware_type::*)(context&, next&)>(&middleware_type::invoke); } || requires { static_cast<task<void> (middleware_type::*)(context&, next&) const>(&middleware_type::invoke); });
 template <typename policy_type>
-concept route_policy = std::is_class_v<policy_type> && std::is_final_v<policy_type> && !middleware<policy_type> && (detail::is_route_matcher<policy_type> || requires {
+concept route_policy = std::is_class_v<policy_type> && std::is_final_v<policy_type> && !middleware<policy_type> && (detail::is_route_matcher<policy_type> || detail::is_body_limit_policy<policy_type> || requires {
     { policy_type::ruvia_request_body_limit_bytes } -> std::convertible_to<std::size_t>;
 });
 
@@ -253,13 +259,15 @@ public:
     using create_type = void* (*)(const void* args);
     using destroy_type = void (*)(void*) noexcept;
 
-    template <fixed_string name, auto predicate>
-    explicit controller_middleware_descriptor(where<name, predicate> policy) :
+    explicit controller_middleware_descriptor(where policy) :
         matcher_(std::move(policy.rule_)) {
         if (!matcher_) {
             throw std::invalid_argument("empty route parameter predicate");
         }
     }
+
+    explicit constexpr controller_middleware_descriptor(body_limit policy) noexcept :
+        request_body_limit_(policy.max_bytes()) {}
 
     [[nodiscard]] const std::shared_ptr<const route_param_predicate>& matcher() const noexcept {
         return matcher_;
@@ -411,7 +419,12 @@ template <typename middleware_type>
 }
 
 template <typename middleware_type>
-concept scoped_middleware = middleware<middleware_type> && !is_model_validator_modifier<middleware_type>;
+inline constexpr bool has_request_body_limit_member = requires {
+    std::remove_cvref_t<middleware_type>::ruvia_request_body_limit_bytes;
+};
+
+template <typename middleware_type>
+concept host_middleware = middleware<std::remove_cvref_t<middleware_type>> && !is_model_validator_modifier<middleware_type> && !has_request_body_limit_member<middleware_type>;
 
 // A request-body ceiling this middleware declares for the routes it is on, or 0
 // for none. Read by the server BEFORE the body is accepted, which is why it
@@ -450,9 +463,8 @@ template <route_policy policy_type>
 template <route_modifier modifier_type>
 [[nodiscard]] controller_middleware_descriptor make_route_modifier_descriptor() {
     using raw_type = std::remove_cvref_t<modifier_type>;
-    if constexpr (is_route_matcher<raw_type>) {
-        return controller_middleware_descriptor(raw_type{});
-    } else if constexpr (route_policy<raw_type>) {
+    static_assert(!is_route_matcher<raw_type> && !is_body_limit_policy<raw_type>, "where and body_limit must be passed as value arguments");
+    if constexpr (route_policy<raw_type>) {
         return describe_route_policy<raw_type>();
     } else {
         return make_middleware_descriptor<raw_type>();
@@ -474,7 +486,7 @@ template <typename modifier_type>
 [[nodiscard]] controller_middleware_descriptor make_route_modifier_descriptor_value(modifier_type&& value) {
     using raw_type = std::remove_cvref_t<modifier_type>;
     static_assert(route_modifier<raw_type>, "route modifier value must satisfy middleware or route_policy");
-    if constexpr (is_route_matcher<raw_type>) {
+    if constexpr (is_route_matcher<raw_type> || is_body_limit_policy<raw_type>) {
         return controller_middleware_descriptor(std::forward<modifier_type>(value));
     } else if constexpr (route_policy<raw_type>) {
         return describe_route_policy<raw_type>();

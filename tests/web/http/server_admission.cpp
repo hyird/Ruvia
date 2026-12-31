@@ -65,7 +65,7 @@ void admission_routes(ruvia::routes& r) {
     r.post("/upload", &admission_controller::upload);
     r.get("/events", &admission_controller::events);
     r.get("/boom", &admission_controller::boom);
-    r.get("/limited", &admission_controller::plain, ruvia::rate_limit<1, 600000>{});
+    r.get("/limited", &admission_controller::plain, ruvia::rate_limit({.max_requests_ = 1, .window_ = std::chrono::minutes(10)}));
     r.post("/ignore", &admission_controller::plain);
     r.post("/stream-ignore", &admission_controller::events);
 }

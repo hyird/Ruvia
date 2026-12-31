@@ -13,6 +13,7 @@
 #include "ruvia/http_header.h"
 #include "ruvia/http_header_views.h"
 #include "ruvia/routes.h"
+#include "ruvia/security_middleware.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/worker_ref.h"
@@ -109,7 +110,7 @@ public:
         c.transport().abort();
     }
     ruvia::task<void> relay_route(ruvia::stream_context& c) {
-        check_client(co_await c.http_client().post("/relay-target").proxy_to(c, {.max_chunk_bytes_ = 1024}, {.timeout_ = 5s}));
+        check_client(co_await ruvia::http(c).post("/relay-target").proxy_to(c, {.max_chunk_bytes_ = 1024}, {.timeout_ = 5s}));
     }
     ruvia::task<ruvia::http_response> relay_target(ruvia::buffered_context& c) {
         co_return ruvia::response::body(co_await read_all_text(c.body().stream()));
@@ -153,7 +154,7 @@ ruvia::task<void> serve(ruvia::request_stream& stream) {
 
     if (path == "/relay" || path == "/relay-timeout") {
         const bool stalled = path == "/relay-timeout";
-        auto ex = unwrap_client(co_await stream.http_client().post(stalled ? "/relay-stalled" : "/relay-route").upload({.expectation_ = stalled ? ruvia::http_client_request_expectation::continue_ : ruvia::http_client_request_expectation::none, .max_chunk_bytes_ = 1024, .continue_timeout_ = 1s}));
+        auto ex = unwrap_client(co_await ruvia::http(stream).post(stalled ? "/relay-stalled" : "/relay-route").upload({.expectation_ = stalled ? ruvia::http_client_request_expectation::continue_ : ruvia::http_client_request_expectation::none, .max_chunk_bytes_ = 1024, .continue_timeout_ = 1s}));
         try {
             co_await stream.body().stream().pipe_to(ex.body(), {.timeout_ = stalled ? 100ms : 5s});
         } catch (const std::system_error& e) {
@@ -205,7 +206,7 @@ ruvia::task<void> serve(ruvia::request_stream& stream) {
             std::invalid_argument);
         const auto cnt = std::to_string(++stream.worker_state<runtime_state>().requests_), wid = std::to_string(stream.worker().id());
         const std::array hdrs{ruvia::http_header_view{"x-runtime-count", cnt}, ruvia::http_header_view{"x-worker", wid}};
-        auto up = unwrap_client(co_await stream.http_client().get("/ping").send());
+        auto up = unwrap_client(co_await ruvia::http(stream).get("/ping").send());
         EXPECT_EQ(unwrap_client(co_await up.bytes()).size(), 2048U);
         auto writer = co_await stream.response().stream({.headers_ = hdrs}).commit();
         if (!writer) {
@@ -234,7 +235,7 @@ ruvia::task<void> serve(ruvia::request_stream& stream) {
             throw std::runtime_error(std::string(reset_failure));
         }
         if (req.target() == "abort-deny.test:443") {
-            auto up = unwrap_client(co_await stream.http_client().get("/abort-refusal-source").set_header("accept-encoding", "identity").send());
+            auto up = unwrap_client(co_await ruvia::http(stream).get("/abort-refusal-source").set_header("accept-encoding", "identity").send());
             if (auto writer = co_await stream.response().stream({.status_ = up.status()}).commit()) {
                 (void)co_await up.body().pipe_to(*writer);
             }
@@ -245,7 +246,7 @@ ruvia::task<void> serve(ruvia::request_stream& stream) {
             stream.response().overrides().header("x-denied", "yes");
             EXPECT_THROW((void)stream.body().stream(), std::logic_error);
             if (req.target() == "pipe-deny.test:443") {
-                auto up = unwrap_client(co_await stream.http_client().get("/refusal-source").set_header("accept-encoding", "identity").send());
+                auto up = unwrap_client(co_await ruvia::http(stream).get("/refusal-source").set_header("accept-encoding", "identity").send());
                 EXPECT_EQ(up.status(), ruvia::http_status::forbidden);
                 check_client(co_await up.pipe_to(stream));
                 refusal_returned = true;
@@ -420,7 +421,7 @@ ruvia::task<void> exercise_target(ruvia::http_executor client, ruvia::http_proto
     }
     {
         auto resp = unwrap_client(co_await client.post("/echo").set_header("origin", "https://site.test").set_header("accept-encoding", "identity").body(payload).send());
-        EXPECT_TRUE(resp.status().value() == 200 && resp.protocol_version() == ver && !resp.header("x-middleware") && resp.header("access-control-allow-origin") == "*" && !resp.header("content-encoding") && resp.header("x-not-a-tunnel") == "yes" && resp.header("x-connection-id") && resp.header("x-connection-id") != "0" && resp.header("x-early-data") == "no") << label;
+        EXPECT_TRUE(resp.status().value() == 200 && resp.protocol_version() == ver && !resp.header("x-middleware") && !resp.header("access-control-allow-origin") && !resp.header("content-encoding") && resp.header("x-not-a-tunnel") == "yes" && resp.header("x-connection-id") && resp.header("x-connection-id") != "0" && resp.header("x-early-data") == "no") << label;
         std::string echoed;
         while (auto c = unwrap_client(co_await resp.body().read_text())) {
             echoed.append(*c);
@@ -654,7 +655,7 @@ TEST(Ruvia, request_stream_listeners_serve_every_protocol_beside_routes) {
         recorded_failures.clear();
     }
     abort_src_aborted = 0;
-    app.clear_routes().routes(ping_routes).set_workers({.worker_count_ = 2}).set_server_config({.compression_ = ruvia::compression_config{}, .cors_ = ruvia::http_cors_policy_options{.allow_any_origin_ = true, .reflect_request_headers_ = true}}).set_listeners({sl, {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = routes_ep.port()}}}).set_blocking_pool({.thread_count_ = 2}).use_worker_state<runtime_state>().install(ruvia::use_http_client({.base_url_ = reg_url})).use<marking_middleware>().on_error(&answer_error).clear_start_hooks().add_start_hook([] {
+    app.clear_routes().routes(ping_routes).set_workers({.worker_count_ = 2}).set_server_config({.compression_ = ruvia::compression_config{}}).set_listeners({sl, {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = routes_ep.port()}}}).set_blocking_pool({.thread_count_ = 2}).use_worker_state<runtime_state>().install(ruvia::use_http_client({.base_url_ = reg_url})).use<ruvia::cors_middleware>(ruvia::http_cors_policy_options{.allow_any_origin_ = true, .reflect_request_headers_ = true}).use<marking_middleware>().on_error(&answer_error).clear_start_hooks().add_start_hook([] {
         started_sem.release();
     }).set_callbacks({.request_stream_ = &serve, .connection_failure_ = &record_failure});
 

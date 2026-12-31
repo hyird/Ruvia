@@ -111,6 +111,13 @@ const env& application::env() const& noexcept {
     return state_->config_.env_;
 }
 
+application& application::set_env(ruvia::env environment) & {
+    ruvia::env retired = std::move(environment);
+    return detail::mutate_stopped_app(*this, *state_, "cannot change env while app is running", [&retired](detail::application_config& configuration) {
+        std::swap(configuration.env_, retired);
+    });
+}
+
 blocking_pool_stats application::blocking_pool_stats() const {
     auto& state_value = *state_;
     std::lock_guard lock(state_value.mutex_);
@@ -308,10 +315,9 @@ application& application::set_server_config(server_config config) & {
     require_stopped("cannot change server config while app is running");
     detail::http_server_options validated;
     validated.set_server(std::move(config));
-    // Both old values retire with validated, after the app mutex is released.
+    // Old values retire with validated, after the app mutex is released.
     return detail::mutate_stopped_app(*this, *state_, "cannot change server config while app is running", [&validated](detail::application_config& configuration) {
         std::swap(configuration.options_.server_, validated.server_);
-        configuration.options_.cors_.swap(validated.cors_);
     });
 }
 
@@ -394,10 +400,6 @@ application& application::set_callbacks(http_server_callbacks callbacks) & {
         std::swap(configuration.callbacks_, replacement);
         configuration.options_.use_callbacks(*configuration.callbacks_);
     });
-}
-
-void http_client_installer::operator()(application& app) && {
-    update_worker_capabilities(app, *this);
 }
 
 void application::require_stopped(const char* running_message) const {

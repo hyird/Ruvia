@@ -163,7 +163,7 @@ task<dispatch_response> context::dispatch_task(std::string method, std::string t
         .apply_rate_limit_ = false,
         .verify_target_origin_ = false,
     };
-    detail::http_response_tail tail(request, {}, runtime_services().cors().host());
+    detail::http_response_tail tail(request, {});
     auto services = tail.bind_subrequest(runtime_services(), stop, deadline);
     http_response response;
     const detail::http_request_admission_input input{.resolution_ = resolution};

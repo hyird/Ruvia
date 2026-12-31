@@ -12,6 +12,7 @@
 #include <system_error>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
@@ -30,6 +31,7 @@
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/validation_issue.h"
+#include "ruvia/worker_capability.h"
 namespace ruvia {
 
 // The HTTP versions a request may use: at least one, each built into this
@@ -382,37 +384,44 @@ struct http_client_config final {
     std::vector<http_header> cookies_{};
 };
 
-class application;
 class http_client;
-class router;
-class test_app;
-class worker_capability_catalog;
+
+namespace detail {
+[[nodiscard]] const worker_ref& http_client_worker(const http_client& client) noexcept;
+}  // namespace detail
 
 // Immediate installer. Owns the supplied configuration; the resulting catalog
-// stores the normalized origin and policy.
+// stores the normalized origin, worker pool budget, and policy.
 class http_client_installer final {
 public:
-    void operator()(application& app) &&;
-    void operator()(test_app& app) &&;
     void operator()(worker_capability_catalog& catalog) const;
+    template <capability_host host_type>
+    void operator()(host_type& host) const {
+        update_worker_capabilities(host, *this);
+    }
     void operator&() const = delete;
 
 private:
     friend http_client_installer use_http_client(http_client_config config);
+    friend http_client_installer use_http_client_worker(http_client_worker_config config);
     friend http_client_installer clear_http_clients() noexcept;
 
     http_client_installer() = default;
     explicit http_client_installer(http_client_config&& config) :
-        config_(std::move(config)) {}
+        action_(std::move(config)) {}
+    explicit http_client_installer(http_client_worker_config&& config) :
+        action_(std::move(config)) {}
 
-    std::optional<http_client_config> config_;
+    std::variant<std::monostate, http_client_config, http_client_worker_config> action_{};
 };
 
 // Immediate host installer for `host.install(bind_http_client(alias, client))`.
 class borrowed_http_client_installer final {
 public:
-    void operator()(router& target) &&;
-    void operator()(test_app& target) &&;
+    template <borrowed_capability_host host_type>
+    void operator()(host_type& target) && {
+        detail::capability_host_access::bind_borrowed_client(target, type_key<http_client>(), detail::http_client_worker(*client_), alias_.view(), client_);
+    }
     void operator&() const = delete;
 
 private:
@@ -427,6 +436,7 @@ private:
 };
 
 [[nodiscard]] http_client_installer use_http_client(http_client_config config);
+[[nodiscard]] http_client_installer use_http_client_worker(http_client_worker_config config);
 [[nodiscard]] http_client_installer clear_http_clients() noexcept;
 [[nodiscard]] inline borrowed_http_client_installer bind_http_client(borrowed_text alias, const http_client& client RUVIA_LIFETIMEBOUND) noexcept {
     return borrowed_http_client_installer(alias, client);

@@ -10,19 +10,17 @@
 #include "ruvia/db_config.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/lifetimebound.h"
+#include "ruvia/worker_capability.h"
 #include "ruvia/worker_services.h"
 
 namespace ruvia {
 
-class application;
-class router;
-class test_app;
 class db_client;
-class worker_capability_catalog;
 
 namespace detail {
 [[nodiscard]] db_executor db_from_services(ruvia::const_worker_services services);
 [[nodiscard]] db_executor db_from_services(ruvia::const_worker_services services, std::string_view alias);
+[[nodiscard]] const worker_ref& db_client_worker(const db_client& client) noexcept;
 }  // namespace detail
 
 // Immediate host installer for `host.install(use_db(...))` or
@@ -30,8 +28,10 @@ namespace detail {
 class db_installer final {
 public:
     void operator()(worker_capability_catalog& catalog) const;
-    void operator()(application& app) &&;
-    void operator()(test_app& app) &&;
+    template <capability_host host_type>
+    void operator()(host_type& host) const {
+        update_worker_capabilities(host, *this);
+    }
     void operator&() const = delete;
 
 private:
@@ -48,8 +48,10 @@ private:
 // Immediate host installer for `host.install(bind_db(alias, client))`.
 class borrowed_db_installer final {
 public:
-    void operator()(::ruvia::router& target) &&;
-    void operator()(test_app& target) &&;
+    template <borrowed_capability_host host_type>
+    void operator()(host_type& target) && {
+        detail::capability_host_access::bind_borrowed_client(target, type_key<db_client>(), detail::db_client_worker(*client_), alias_.view(), client_);
+    }
     void operator&() const = delete;
 
 private:

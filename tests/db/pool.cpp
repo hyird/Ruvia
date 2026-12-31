@@ -846,8 +846,10 @@ TEST(Ruvia, db_host_install_bind_clear_multi_alias_and_owned_value_contracts) {
             test_app app;
 #ifdef RUVIA_ENABLE_REDIS
             // Replacing the Redis backend by a custom store removes the dependency.
+            worker_capability_catalog missing_redis;
+            missing_redis.install(use_db(db_registration_config{.config_ = {.driver_ = driver, .tls_ = {.mode_ = client_tls_mode::disabled}}, .query_cache_ = db_query_cache_registration{}}));
+            EXPECT_THROW((void)missing_redis.compile(), std::invalid_argument);
             app.install(use_db(db_registration_config{.config_ = {.driver_ = driver, .tls_ = {.mode_ = client_tls_mode::disabled}}, .query_cache_ = db_query_cache_registration{}}));
-            EXPECT_THROW((void)app.capabilities().compile(), std::invalid_argument);
 #else
             EXPECT_THROW(app.install(use_db(db_registration_config{.config_ = {.driver_ = driver}, .query_cache_ = db_query_cache_registration{}})), std::invalid_argument);
 #endif

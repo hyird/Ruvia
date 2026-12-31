@@ -10,28 +10,28 @@
 #include "ruvia/lifetimebound.h"
 #include "ruvia/redis_config.h"
 #include "ruvia/redis_executor.h"
+#include "ruvia/worker_capability.h"
 #include "ruvia/worker_services.h"
 
 namespace ruvia {
 
-class application;
-class router;
-class test_app;
 class redis_client;
-class worker_capability_catalog;
 
 namespace detail {
 [[nodiscard]] redis_executor redis_from_services(ruvia::const_worker_services services);
 [[nodiscard]] redis_executor redis_from_services(ruvia::const_worker_services services, std::string_view alias);
+[[nodiscard]] const worker_ref& redis_client_worker(const redis_client& client) noexcept;
 }  // namespace detail
 
 // Immediate host installer for `host.install(use_redis(...))` or
 // `host.install(clear_redis())` to clear all registered Redis aliases before start.
 class redis_installer final {
 public:
-    void operator()(application& app) &&;
-    void operator()(test_app& app) &&;
     void operator()(worker_capability_catalog& catalog) const;
+    template <capability_host host_type>
+    void operator()(host_type& host) const {
+        update_worker_capabilities(host, *this);
+    }
     void operator&() const = delete;
 
 private:
@@ -48,8 +48,10 @@ private:
 // Immediate host installer for `host.install(bind_redis(alias, client))`.
 class borrowed_redis_installer final {
 public:
-    void operator()(::ruvia::router& target) &&;
-    void operator()(test_app& target) &&;
+    template <borrowed_capability_host host_type>
+    void operator()(host_type& target) && {
+        detail::capability_host_access::bind_borrowed_client(target, type_key<redis_client>(), detail::redis_client_worker(*client_), alias_.view(), client_);
+    }
     void operator&() const = delete;
 
 private:

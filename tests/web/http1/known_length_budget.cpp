@@ -39,27 +39,29 @@ ruvia::task<bool> cancelled_discard(context_type& request) {
 }
 
 TEST(Ruvia, http1_failed_discard_forbids_reuse_even_with_a_preread_body) {
-    ruvia::test::standalone_server_runner server([](ruvia::router& routes) {
-        routes.routes(register_body_routes);
-        routes.post("/buffered", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-            const auto drained = co_await cancelled_discard(c);
-            co_return ruvia::response::text(drained ? "unexpected" : "rejected");
-        });
-        routes.post("/stream", [](ruvia::stream_context& c) -> ruvia::task<void> {
-            const auto drained = co_await cancelled_discard(c);
-            // A subsequent successful drain cannot restore permission to reuse.
-            co_await c.body().discard();
-            (void)co_await c.response().send(ruvia::response::text(drained ? "unexpected" : "rejected"));
-        });
-        routes.post("/committed", [](ruvia::stream_context& c) -> ruvia::task<void> {
-            auto writer = co_await c.response().stream().commit();
-            const auto drained = co_await cancelled_discard(c);
-            co_await writer->write(drained ? "unexpected" : "rejected");
-            co_await std::move(*writer).finish();
-        });
-        routes.post("/drain", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-            const auto drained = co_await c.body().discard_or_close();
-            co_return ruvia::response::text(drained ? "drained" : "unexpected");
+    ruvia::test::standalone_server_runner server([](ruvia::router& router) {
+        router.routes(register_body_routes);
+        router.routes([](ruvia::routes& r) {
+            r.post("/buffered", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+                const auto drained = co_await cancelled_discard(c);
+                co_return ruvia::response::text(drained ? "unexpected" : "rejected");
+            });
+            r.post("/stream", [](ruvia::stream_context& c) -> ruvia::task<void> {
+                const auto drained = co_await cancelled_discard(c);
+                // A subsequent successful drain cannot restore permission to reuse.
+                co_await c.body().discard();
+                (void)co_await c.response().send(ruvia::response::text(drained ? "unexpected" : "rejected"));
+            });
+            r.post("/committed", [](ruvia::stream_context& c) -> ruvia::task<void> {
+                auto writer = co_await c.response().stream().commit();
+                const auto drained = co_await cancelled_discard(c);
+                co_await writer->write(drained ? "unexpected" : "rejected");
+                co_await std::move(*writer).finish();
+            });
+            r.post("/drain", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+                const auto drained = co_await c.body().discard_or_close();
+                co_return ruvia::response::text(drained ? "drained" : "unexpected");
+            });
         });
     });
     decltype(auto) io = ruvia::test::new_test_io_context();

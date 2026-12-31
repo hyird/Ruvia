@@ -89,10 +89,11 @@ using app_background_task = move_only_function<task<void>(web_worker_context&)>;
 // starts the workers and after it returns, and is safe from a stop hook.
 // Middleware, worker state, fallback handlers and the rate limit are the
 // dispatch_configuration members; they require a stopped app.
-class application final : public listener_controls, public dispatch_configuration<application> {
+class application final : public listener_controls<application>, public dispatch_configuration<application> {
 public:
     [[nodiscard]] const ruvia::env& env() const& noexcept RUVIA_LIFETIMEBOUND;
     const ruvia::env& env() const&& = delete;
+    application& set_env(ruvia::env environment) & RUVIA_LIFETIMEBOUND;
     application& load_dotenv(dotenv_options options = {}) & RUVIA_LIFETIMEBOUND;
     application& load_dotenv(const std::filesystem::path& path, dotenv_options options = {}) & RUVIA_LIFETIMEBOUND;
     // Assembles domain route declarations (`void(ruvia::routes&)`) into this
@@ -174,11 +175,6 @@ public:
     // shutdown. Stopped app only (std::logic_error while running).
     application& add_background_task(app_background_task task) & RUVIA_LIFETIMEBOUND;
     application& clear_background_tasks() & RUVIA_LIFETIMEBOUND;
-    void require_stopped(const char* running_message = "cannot configure capability while app is running") const;
-    // An immutable snapshot, privately editable by the caller. Publication
-    // fails without overwriting another writer's intervening registration.
-    [[nodiscard]] worker_capability_catalog capabilities() const;
-    [[nodiscard]] bool try_set_capabilities(const worker_capability_catalog& expected, worker_capability_catalog replacement) &;
     // The app's start + wait: binds and serves until request_stop(), then returns
     // after every worker retired (a host's start() then shutdown()). May run again
     // after it returns. The first preparation, startup, or worker failure is
@@ -210,10 +206,14 @@ public:
 private:
     friend application& app();
     friend class dispatch_configuration<application>;
+    friend struct detail::capability_host_access;
 
     // The dispatch_configuration guard: the app lock, and a stopped app.
     application& apply_routes(route_configurator configure) &;
     void edit_configuration(function_ref<void(detail::app_configuration&)> edit);
+    void require_stopped(const char* running_message = "cannot configure capability while app is running") const;
+    [[nodiscard]] worker_capability_catalog capabilities() const;
+    [[nodiscard]] bool try_set_capabilities(const worker_capability_catalog& expected, worker_capability_catalog replacement) &;
 
     struct activation;
     static application& instance();

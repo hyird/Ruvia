@@ -21,6 +21,7 @@
 #include "ruvia/http_error.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_message.h"
+#include "ruvia/http_server.h"
 #include "ruvia/middleware.h"
 #include "ruvia/rate_limiting.h"
 #include "ruvia/router.h"
@@ -445,6 +446,8 @@ host_type& dispatch_configuration<host_type>::clear_rate_limit() & {
 }
 
 template class dispatch_configuration<application>;
+template class dispatch_configuration<http_server>;
+template class dispatch_configuration<http_server_group>;
 template class dispatch_configuration<test_app>;
 template class dispatch_configuration<::ruvia::router>;
 

@@ -12,7 +12,6 @@
 #include "host/config_validation.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http_client_ip.h"
-#include "ruvia/http_cors.h"
 #include "ruvia/http_server.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/rate_limiting.h"
@@ -83,12 +82,7 @@ void http_server_options::set_server(server_config config) {
     if (config.request_target_policy_ != http_request_target_policy::strict_rfc3986 && config.request_target_policy_ != http_request_target_policy::proxy_preserve_utf8) {
         throw std::invalid_argument("server request target policy is invalid");
     }
-    std::optional<http_cors_policy> cors;
-    if (config.cors_) {
-        cors.emplace(*config.cors_);
-    }
     server_ = std::move(config);
-    cors_ = std::move(cors);
 }
 
 void http_server_options::set_trusted_proxies(const trusted_proxy_config& config) {

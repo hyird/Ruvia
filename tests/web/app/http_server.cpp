@@ -53,7 +53,7 @@ ruvia::task<void> adopt_one(ruvia::http_server* server, asio::ip::tcp::acceptor*
     if (acc.code()) {
         throw std::system_error(acc.code());
     }
-    server->adopt({.address_ = "127.0.0.1", .port_ = acceptor->local_endpoint().port()}, std::move(acc).take_value().release());
+    co_await server->adopt({.address_ = "127.0.0.1", .port_ = acceptor->local_endpoint().port()}, std::move(acc).take_value().release());
 }
 
 ruvia::task<void> echo(ruvia::server_connection& conn) {
@@ -210,7 +210,7 @@ ruvia::task<void> run_staging_runtime_addition_and_trusted_proxies(asio::io_cont
 ruvia::task<void> start_and_adopt(ruvia::http_server& server, std::uint16_t port, ruvia::native_socket fd, ruvia::worker_signal& entered) {
     co_await server.add_connection_service(raw_cfg(port));
     co_await server.start();
-    server.adopt({.address_ = "127.0.0.1", .port_ = port}, fd);
+    co_await server.adopt({.address_ = "127.0.0.1", .port_ = port}, fd);
     co_await entered.wait();
 }
 
@@ -401,33 +401,35 @@ ruvia::task<void> run_worker_only_blocking_cancellation(asio::io_context& io, co
     std::atomic<bool> worker_clear{false}, shut_saw_stop{false};
 
     ruvia::router routes(worker);
-    routes.get("/ctx-disconnect", [&](ruvia::stream_context& c) -> ruvia::task<void> {
-        EXPECT_THROW((void)c.run_blocking([] {
-            return 1;
-        }, static_cast<ruvia::blocking_cancellation>(99)),
-            std::invalid_argument);
-        (void)co_await c.response().stream().commit();
-        const auto cb = c.stop_token().register_callback([&]() noexcept {
-            if (worker.is_current()) {
-                req_cancelled.notify();
-            } else {
-                (void)worker.post([&] {
+    routes.routes([&](ruvia::routes& r) {
+        r.get("/ctx-disconnect", [&](ruvia::stream_context& c) -> ruvia::task<void> {
+            EXPECT_THROW((void)c.run_blocking([] {
+                return 1;
+            }, static_cast<ruvia::blocking_cancellation>(99)),
+                std::invalid_argument);
+            (void)co_await c.response().stream().commit();
+            const auto cb = c.stop_token().register_callback([&]() noexcept {
+                if (worker.is_current()) {
                     req_cancelled.notify();
-                });
-            }
-        });
-        auto res = co_await c.run_blocking_joined([&] {
-            (void)worker.post([&] {
-                entered.notify();
+                } else {
+                    (void)worker.post([&] {
+                        req_cancelled.notify();
+                    });
+                }
             });
-            rel_disc.acquire();
-            return 77;
-        }, ruvia::blocking_cancellation::worker_only);
-        worker_clear.store(!c.worker_stop_token().stop_requested(), std::memory_order_release);
-        if (res.status() == ruvia::blocking_status::completed) {
-            disc_result.store(std::move(res).take_value(), std::memory_order_release);
-        }
-        finished.notify();
+            auto res = co_await c.run_blocking_joined([&] {
+                (void)worker.post([&] {
+                    entered.notify();
+                });
+                rel_disc.acquire();
+                return 77;
+            }, ruvia::blocking_cancellation::worker_only);
+            worker_clear.store(!c.worker_stop_token().stop_requested(), std::memory_order_release);
+            if (res.status() == ruvia::blocking_status::completed) {
+                disc_result.store(std::move(res).take_value(), std::memory_order_release);
+            }
+            finished.notify();
+        });
     });
     routes.freeze();
 

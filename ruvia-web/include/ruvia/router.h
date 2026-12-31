@@ -34,7 +34,7 @@ class static_root_publisher;
 
 namespace detail {
 class router_state;
-struct client_extension_access;
+struct capability_host_access;
 }  // namespace detail
 
 // An explicitly owned, worker-local route engine, independent of application.
@@ -46,9 +46,7 @@ struct client_extension_access;
 // The worker is retained. Configuration, freezing and destruction of the last
 // owner run on that worker. A dispatch task retains the frozen state, so the
 // facade need not outlive that task; the request still must.
-class router final
-    : public dispatch_configuration<router>,
-      public detail::route_registration_api<router, detail::route_model_arguments<false>> {
+class router final : public dispatch_configuration<router> {
 public:
     explicit router(worker_ref worker);
     ~router();
@@ -58,12 +56,14 @@ public:
     router& operator=(router&&) = delete;
 
     // Assembles domain route declarations (`void(ruvia::routes&)`) onto this
-    // standalone worker-local router before freeze().
+    // standalone worker-local router before freeze(). Callable multiple times;
+    // clear_routes() drops previously registered routes before freeze().
     template <detail::route_configurator_callable fn_type>
     router& routes(fn_type&& configure) & RUVIA_LIFETIMEBOUND {
         auto&& ref = configure;
         return apply_routes(detail::bind_route_configurator(ref));
     }
+    router& clear_routes() & RUVIA_LIFETIMEBOUND;
 
     // Lend caller-owned per-worker state to the requests this router dispatches.
     template <typename state_type>
@@ -84,22 +84,7 @@ public:
 
 private:
     friend class dispatch_configuration<router>;
-    friend struct detail::client_extension_access;
-    template <typename, typename>
-    friend class detail::route_registration_api;
-
-    using descriptor_view = std::span<const detail::controller_middleware_descriptor>;
-
-    [[nodiscard]] detail::route_registration_sink registration_sink() noexcept;
-    [[nodiscard]] descriptor_view registration_descriptors() const noexcept {
-        return {};
-    }
-    [[nodiscard]] std::string_view registration_prefix() const noexcept {
-        return {};
-    }
-    [[nodiscard]] std::string resolve_registration_path(std::string_view path) const {
-        return std::string(path);
-    }
+    friend struct detail::capability_host_access;
 
     detail::router_state& editable_state();
     router& bind_erased_client_extension(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) &;

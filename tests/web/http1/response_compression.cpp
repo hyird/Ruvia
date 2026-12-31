@@ -327,10 +327,12 @@ TEST(Ruvia, http1_awaited_shared_response_counts_the_encoded_body) {
     ruvia::blocking_pool blocking({.thread_count_ = 1});
     std::optional<ruvia::response_send_result> sent;
     ruvia::test::standalone_server_runner server(
-        [&sent](ruvia::router& routes) {
-        routes.get("/cached", [&sent](ruvia::stream_context& c) -> ruvia::task<void> {
-            auto cache = std::make_shared<const std::string>(large_body + large_body);
-            sent = co_await c.response().send(ruvia::response::text(std::move(cache)));
+        [&sent](ruvia::router& router) {
+        router.routes([&sent](ruvia::routes& r) {
+            r.get("/cached", [&sent](ruvia::stream_context& c) -> ruvia::task<void> {
+                auto cache = std::make_shared<const std::string>(large_body + large_body);
+                sent = co_await c.response().send(ruvia::response::text(std::move(cache)));
+            });
         });
     },
         {.server_ = compressing_server(), .workers_ = {.worker_count_ = 1, .blocking_pool_ = &blocking}});

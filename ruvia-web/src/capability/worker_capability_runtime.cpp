@@ -5,15 +5,11 @@
 
 #include "capability/worker_capability_slot.h"
 #include "ruvia/failure_report.h"
-#include "ruvia/http_client_types.h"
 #include "ruvia/worker_capability.h"
 
 namespace ruvia {
 
 worker_capability_runtime::worker_capability_runtime(worker_ref worker, worker_capability_plan plan) :
-    worker_capability_runtime(std::move(worker), std::move(plan), http_client_worker_config{}) {}
-
-worker_capability_runtime::worker_capability_runtime(worker_ref worker, worker_capability_plan plan, const http_client_worker_config& http_clients) :
     worker_(std::move(worker)),
     plan_(std::move(plan)),
     operations_(worker_),
@@ -21,7 +17,7 @@ worker_capability_runtime::worker_capability_runtime(worker_ref worker, worker_c
     if (!plan_.entries_) {
         return;
     }
-    const worker_capability_context context{worker_, http_clients};
+    const worker_capability_context context{worker_};
     slots_.reserve(plan_.entries_->size());
     try {
         for (const auto& entry : *plan_.entries_) {

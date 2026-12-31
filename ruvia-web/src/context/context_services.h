@@ -57,13 +57,9 @@ struct context_request_lineage final {
 // replacement. Pin the policy snapshot and borrow only the tail's own request.
 class context_cors_policy final {
 public:
-    context_cors_policy(const http_request& request, const http_cors_policy* host) noexcept :
-        request_(request),
-        host_(host) {}
+    explicit context_cors_policy(const http_request& request) noexcept :
+        request_(request) {}
 
-    [[nodiscard]] const http_cors_policy* host() const noexcept {
-        return host_;
-    }
     void select_options_handler(bool selected) noexcept {
         if (resource_options_ && !selected && plan_) {
             plan_.emplace(request_);
@@ -78,10 +74,7 @@ private:
     void decide(const http_cors_policy& policy) const;
 
     const http_request& request_;
-    const http_cors_policy* host_;
     std::shared_ptr<const http_cors_policy> owner_;
-    // A tail may predate the parsed request (HTTP/1). Cache the host decision
-    // on first use, after dispatch has identified the OPTIONS resource.
     mutable std::optional<http_cors_response_plan> plan_;
     bool resource_options_{};
 };

@@ -1036,7 +1036,7 @@ void body_lane_routes(ruvia::routes& r) {
     r.post("/server-small-chunk-body", &body_lane_controller::read_small_chunks);
     r.get("/server-small-chunk-next", &body_lane_controller::small_chunk_next);
     r.post("/server-pipelined-echo", &body_lane_controller::pipelined_echo);
-    r.post("/server-bounded-chunked-body", &body_lane_controller::pipelined_echo, ruvia::body_limit<16>{});
+    r.post("/server-bounded-chunked-body", &body_lane_controller::pipelined_echo, ruvia::body_limit{16});
     r.post("/server-buffered-body/:operation", &body_lane_controller::consume_buffered);
     r.post("/server-buffered-body-failure/:operation", &body_lane_controller::fail_buffered);
 }

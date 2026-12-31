@@ -157,9 +157,9 @@ public:
         r.post("/http2-post-sse", &sleeping_stream_routes::post_sse);
         r.get("/http2-paced-sse", &sleeping_stream_routes::paced_sse);
         r.get("/http2-head-sse", &sleeping_stream_routes::head_sse);
-        r.post("/http2-bounded-buffered", &sleeping_stream_routes::bounded_buffered, ruvia::body_limit<16>{});
-        r.post("/http2-bounded-stream", &sleeping_stream_routes::count_upload, ruvia::body_limit<16>{});
-        r.post("/http2-bounded-delayed", &sleeping_stream_routes::bounded_delayed, ruvia::body_limit<16>{});
+        r.post("/http2-bounded-buffered", &sleeping_stream_routes::bounded_buffered, ruvia::body_limit{16});
+        r.post("/http2-bounded-stream", &sleeping_stream_routes::count_upload, ruvia::body_limit{16});
+        r.post("/http2-bounded-delayed", &sleeping_stream_routes::bounded_delayed, ruvia::body_limit{16});
     });
     return true;
 }();

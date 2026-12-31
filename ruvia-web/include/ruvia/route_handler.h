@@ -18,9 +18,6 @@
 
 namespace ruvia {
 
-using router_handler = move_only_function<task<http_response>(buffered_context&)>;
-using router_stream_handler = move_only_function<task<void>(stream_context&)>;
-
 namespace detail {
 
 template <typename t_type>

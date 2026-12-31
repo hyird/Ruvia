@@ -242,7 +242,7 @@ void http_server_routes(routes& r) {
     api.get("/hello", &http_server_controller::hello);
     api.get("/users/:id", &http_server_controller::user);
     api.get("/files/*", &http_server_controller::inputs);
-    api.post("/echo", &http_server_controller::echo, body_limit<1024>{});
+    api.post("/echo", &http_server_controller::echo, body_limit{1024});
     api.get("/cookies", &http_server_controller::cookies);
     api.get("/redirect", &http_server_controller::redirect);
     api.get("/label", &http_server_controller::label);
@@ -252,7 +252,7 @@ void http_server_routes(routes& r) {
     api.all("/any", &http_server_controller::on_item);
     api.on({http_known_method::put, http_known_method::delete_}, "/items/:id", &http_server_controller::on_item);
     api.on({http_known_method::put, http_known_method::delete_}, "/legacy/:id", &http_server_controller::on_item);
-    api.post("/upload/raw", &http_server_controller::upload_raw, body_limit<1024 * 1024>{});
+    api.post("/upload/raw", &http_server_controller::upload_raw, body_limit{1024 * 1024});
     api.post("/upload/multipart", &http_server_controller::upload_multipart);
     api.get("/stream/chunks", &http_server_controller::stream_chunks);
     api.get("/stream/events", &http_server_controller::stream_events);

@@ -101,7 +101,7 @@ void context_cors_policy::decide(const http_cors_policy& policy) const {
 }
 
 void context_cors_policy::bind(const std::shared_ptr<const http_cors_policy>& policy) {
-    if (host_ || (owner_ && owner_ != policy)) {
+    if (owner_ && owner_ != policy) {
         // Never combine grants from independent policies. Re-entry of the
         // original middleware during error recovery cannot undo this denial.
         plan_.emplace(request_);
@@ -112,9 +112,6 @@ void context_cors_policy::bind(const std::shared_ptr<const http_cors_policy>& po
 }
 
 void context_cors_policy::apply(http_response& response) const {
-    if (!plan_ && host_) {
-        decide(*host_);
-    }
     if (plan_) {
         (void)plan_->apply(response);
     }

@@ -95,12 +95,14 @@ TEST(Ruvia, connection_listeners_serve_byte_streams_beside_routes) {
         2,
         [&mutex, &views](const ruvia::worker_ref& worker) {
         auto r = std::make_shared<ruvia::router>(worker);
-        r->get("/ping", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
-            co_return ruvia::response::text("pong");
-        });
-        r->get("/tls", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-            const auto* t = c.transport().connection().tls();
-            co_return ruvia::response::text(t == nullptr ? std::string("plain") : std::string(t->alpn()) + "|" + std::string(t->server_name()));
+        r->routes([](ruvia::routes& rt) {
+            rt.get("/ping", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
+                co_return ruvia::response::text("pong");
+            });
+            rt.get("/tls", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+                const auto* t = c.transport().connection().tls();
+                co_return ruvia::response::text(t == nullptr ? std::string("plain") : std::string(t->alpn()) + "|" + std::string(t->server_name()));
+            });
         });
         r->freeze();
         return ruvia::http_server_callbacks{

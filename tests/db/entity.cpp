@@ -1692,21 +1692,22 @@ TEST(Ruvia, db_postgresql_cold_tx_stream_stop_token_and_client_lifecycle_races) 
             co_await client.connect();
             worker_signal entered(worker);
             router routes(worker);
-            routes.install(bind_db("main", client));
-            routes.get("/stream", [&](buffered_context& c) -> task<http_response> {
-                stop_source uncancelled;
-                auto stream = co_await db(c, "main").with_options({.stop_token_ = uncancelled.token()}).query_stream("SELECT v FROM records");
-                auto moved = std::move(stream);
-                if (const auto row = co_await moved.read()) {
-                    first_row = row->at("v").as<std::string_view>().value_or("");
-                }
-                entered.notify();
-                try {
-                    (void)co_await moved.read();
-                } catch (const db_error& e) {
-                    observed = e.code();
-                }
-                co_return response::text("done");
+            routes.install(bind_db("main", client)).routes([&](ruvia::routes& r) {
+                r.get("/stream", [&](buffered_context& c) -> task<http_response> {
+                    stop_source uncancelled;
+                    auto stream = co_await db(c, "main").with_options({.stop_token_ = uncancelled.token()}).query_stream("SELECT v FROM records");
+                    auto moved = std::move(stream);
+                    if (const auto row = co_await moved.read()) {
+                        first_row = row->at("v").as<std::string_view>().value_or("");
+                    }
+                    entered.notify();
+                    try {
+                        (void)co_await moved.read();
+                    } catch (const db_error& e) {
+                        observed = e.code();
+                    }
+                    co_return response::text("done");
+                });
             });
             routes.freeze();
             http_server server(worker, {.request_stream_ = [&](request_stream& rs) {
@@ -1714,7 +1715,7 @@ TEST(Ruvia, db_postgresql_cold_tx_stream_stop_token_and_client_lifecycle_races) 
             }});
             co_await server.add_connection_service({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port, .dispatch_ = http_dispatch::request_stream}});
             co_await server.start();
-            server.adopt({.address_ = "127.0.0.1", .port_ = port}, accepted.release());
+            co_await server.adopt({.address_ = "127.0.0.1", .port_ = port}, accepted.release());
             co_await entered.wait();
             co_await server.shutdown();
             peer.release_replies();

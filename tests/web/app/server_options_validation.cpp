@@ -331,12 +331,12 @@ void configured_by_type_routes(ruvia::routes& r) {
     auto g = r.group("/route-config");
     g.get("/one", &configured_by_type_controller::one, typed_header_mw<2>{});
     g.get("/two", &configured_by_type_controller::one, typed_header_mw<10, 1000>{});
-    g.get("/limited", &configured_by_type_controller::one, ruvia::rate_limit<10, 60'000>{});
-    g.post("/small", &configured_by_type_controller::echo_body, ruvia::body_limit<16>{});
-    g.post("/small-decoded", &configured_by_type_controller::echo_body, ruvia::body_limit<64>{});
+    g.get("/limited", &configured_by_type_controller::one, ruvia::rate_limit({.max_requests_ = 10, .window_ = std::chrono::minutes(1)}));
+    g.post("/small", &configured_by_type_controller::echo_body, ruvia::body_limit{16});
+    g.post("/small-decoded", &configured_by_type_controller::echo_body, ruvia::body_limit{64});
     g.post("/default", &configured_by_type_controller::echo_body);
     g.get("/answered", &configured_by_type_controller::one, response_middleware{});
-    g.post("/mixed", &configured_by_type_controller::mixed, typed_header_mw<2>{}, typed_header_mw<0>{}, ruvia::body_limit<32>{}, ruvia::rate_limit<10, 1000>{});
+    g.post("/mixed", &configured_by_type_controller::mixed, typed_header_mw<2>{}, typed_header_mw<0>{}, ruvia::body_limit{32}, ruvia::rate_limit(ruvia::rate_limit_rule::per_second(10)));
 }
 
 class stacked_rate_limit_controller final {
@@ -347,19 +347,23 @@ public:
 };
 
 void stacked_rate_limit_routes(ruvia::routes& r) {
-    auto g = r.group("/stacked-limit", ruvia::rate_limit<4, 60'000>{});
-    g.get("/same", &stacked_rate_limit_controller::limited, ruvia::rate_limit<4, 60'000>{});
-    g.get("/looser", &stacked_rate_limit_controller::limited, ruvia::rate_limit<6, 60'000>{});
-    g.get("/fast", &stacked_rate_limit_controller::limited, ruvia::rate_limit<1, 2000>{});
-    g.get("/slow", &stacked_rate_limit_controller::limited, ruvia::rate_limit<2, 5000>{});
+    auto g = r.group("/stacked-limit", ruvia::rate_limit({.max_requests_ = 4, .window_ = std::chrono::minutes(1)}));
+    g.get("/same", &stacked_rate_limit_controller::limited, ruvia::rate_limit({.max_requests_ = 4, .window_ = std::chrono::minutes(1)}));
+    g.get("/looser", &stacked_rate_limit_controller::limited, ruvia::rate_limit({.max_requests_ = 6, .window_ = std::chrono::minutes(1)}));
+    g.get("/fast", &stacked_rate_limit_controller::limited, ruvia::rate_limit({.max_requests_ = 1, .window_ = std::chrono::seconds(2)}));
+    g.get("/slow", &stacked_rate_limit_controller::limited, ruvia::rate_limit({.max_requests_ = 2, .window_ = std::chrono::seconds(5)}));
 }
 
+template <typename mw>
+concept can_host_use = requires(ruvia::test_app& app) { app.use<mw>(); };
+template <typename mw>
+concept can_host_use_at = requires(ruvia::test_app& app) { app.use_at<mw>({.prefix_ = "/route-config"}); };
+
 TEST(Ruvia, route_middleware_type_config_body_limits_and_short_circuit_response) {
-    static_assert(!ruvia::middleware<ruvia::body_limit<16>> && ruvia::route_policy<ruvia::body_limit<16>>);
+    static_assert(!ruvia::middleware<ruvia::body_limit> && ruvia::route_policy<ruvia::body_limit>);
+    static_assert(!can_host_use<invalid_app_body_limit_middleware> && !can_host_use_at<invalid_app_body_limit_middleware>);
     ruvia::test_app app;
     app.routes(configured_by_type_routes);
-    EXPECT_THROW(app.use<invalid_app_body_limit_middleware>(), std::invalid_argument);
-    EXPECT_THROW(app.use_at<invalid_app_body_limit_middleware>({.prefix_ = "/route-config"}), std::invalid_argument);
 
     const auto one = app.dispatch(ruvia::test_request::get("/route-config/one")), two = app.dispatch(ruvia::test_request::get("/route-config/two")), mixed = app.dispatch(ruvia::test_request::post("/route-config/mixed").body("x")), answered = app.dispatch(ruvia::test_request::get("/route-config/answered"));
     EXPECT_TRUE(one.header("X-Config") == "two" && two.header("X-Config-Pair") == "ok" && mixed.status() == ruvia::http_status::ok && mixed.body() == "mixed" && mixed.header("X-Plain") == "on" && mixed.header("X-Config") == "two" && answered.status() == ruvia::http_status::accepted && answered.body() == "returned by middleware");

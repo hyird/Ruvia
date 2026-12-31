@@ -93,14 +93,16 @@ stream_outcome open_upgrade(const asio::ip::tcp::endpoint& endpoint, bool websoc
 
 TEST(Ruvia, http2_upgrade_on_the_request_that_reaches_the_connection_limit_is_served) {
     ruvia::test::standalone_server_runner server(
-        [](ruvia::router& routes) {
-        routes.connect("target.test:443", [](ruvia::upgraded_context&, ruvia::http_tunnel& t) -> ruvia::task<void> {
-            while (co_await t.read()) {
-            }
-        });
-        routes.websocket("/socket", [](ruvia::upgraded_context&, ruvia::websocket& ws) -> ruvia::task<void> {
-            while (co_await ws.read()) {
-            }
+        [](ruvia::router& router) {
+        router.routes([](ruvia::routes& r) {
+            r.connect("target.test:443", [](ruvia::upgraded_context&, ruvia::http_tunnel& t) -> ruvia::task<void> {
+                while (co_await t.read()) {
+                }
+            });
+            r.websocket("/socket", [](ruvia::upgraded_context&, ruvia::websocket& ws) -> ruvia::task<void> {
+                while (co_await ws.read()) {
+                }
+            });
         });
     },
         {.server_ = {.connection_scan_interval_ = 5ms, .max_requests_per_connection_ = 1}});

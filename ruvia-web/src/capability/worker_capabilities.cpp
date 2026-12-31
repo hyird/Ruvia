@@ -13,13 +13,11 @@
 #include <asio/execution_context.hpp>
 
 #include "capability/worker_state.h"
-#include "client/pool/http_client_registry.h"
 #include "context/context_services.h"
 #include "routing/route_table.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/context.h"
 #include "ruvia/env.h"
-#include "ruvia/http_client.h"
 #include "ruvia/rate_limiting.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/stop_token.h"
@@ -101,15 +99,16 @@ namespace {
 worker_capabilities::worker_capabilities(const worker_ref& worker, worker_capability_definitions definitions, const http_server_options& options, const route_table& routes) :
     worker_(require_worker_capabilities_worker(worker)),
     io_(asio_context(worker_)),
-    runtime_(worker_, std::move(definitions.plan_), options.server_.http_client_worker_),
+    runtime_(std::in_place, worker_, std::move(definitions.plan_)),
     worker_state_definitions_(definitions.worker_states_),
-    rate_limiter_(options.rate_limit_ ? std::optional<rate_limit_rule>(options.rate_limit_->rule_) : std::nullopt,
+    rate_limiter_(std::in_place,
+        options.rate_limit_ ? std::optional<rate_limit_rule>(options.rate_limit_->rule_) : std::nullopt,
         routes.has_route_rate_limit() ? route_rate_limit_presence::present : route_rate_limit_presence::absent,
         options.rate_limit_ ? options.rate_limit_->capacity_per_worker_ : default_rate_limit_capacity_per_worker),
     worker_services_{
         .worker_ = worker_,
         .clients_ = client_registries(),
-        .rate_limiter_ = &rate_limiter_,
+        .rate_limiter_ = &*rate_limiter_,
         .env_ = options.env_,
         .max_decoded_body_bytes_ = options.server_.max_buffered_body_bytes_,
         .request_target_policy_ = options.server_.request_target_policy_,
@@ -119,6 +118,28 @@ worker_capabilities::worker_capabilities(const worker_ref& worker, worker_capabi
         .connection_failure_ = &options.connection_failure_,
         .trusted_proxies_ = &options.trusted_proxies_,
     } {
+}
+
+void worker_capabilities::configure(worker_capability_definitions definitions, const http_server_options& options, const route_table& routes) {
+    runtime_.emplace(worker_, std::move(definitions.plan_));
+    worker_state_definitions_ = definitions.worker_states_;
+    rate_limiter_.emplace(
+        options.rate_limit_ ? std::optional<rate_limit_rule>(options.rate_limit_->rule_) : std::nullopt,
+        routes.has_route_rate_limit() ? route_rate_limit_presence::present : route_rate_limit_presence::absent,
+        options.rate_limit_ ? options.rate_limit_->capacity_per_worker_ : default_rate_limit_capacity_per_worker);
+    worker_services_ = context_worker_services{
+        .worker_ = worker_,
+        .clients_ = client_registries(),
+        .rate_limiter_ = &*rate_limiter_,
+        .env_ = options.env_,
+        .max_decoded_body_bytes_ = options.server_.max_buffered_body_bytes_,
+        .request_target_policy_ = options.server_.request_target_policy_,
+        .precompressed_static_files_ = options.server_.compression_.has_value(),
+        .file_io_timeout_ = options.server_.write_timeout_,
+        .handler_timeout_ = options.server_.handler_timeout_,
+        .connection_failure_ = &options.connection_failure_,
+        .trusted_proxies_ = &options.trusted_proxies_,
+    };
 }
 
 worker_capabilities::~worker_capabilities() {
@@ -135,7 +156,7 @@ task<void> worker_capabilities::start() {
     }
     worker_services_.states_ = &worker_states_.emplace(worker_state_definitions_);
     try {
-        co_await runtime_.start();
+        co_await runtime_->start();
     } catch (...) {
         worker_services_.states_ = nullptr;
         worker_states_.reset();
@@ -144,7 +165,7 @@ task<void> worker_capabilities::start() {
 }
 
 bool worker_capabilities::has_live_peer_dependencies() const noexcept {
-    return runtime_.has_live_peer_dependencies();
+    return runtime_->has_live_peer_dependencies();
 }
 
 void worker_capabilities::activate_retained_io() {
@@ -174,11 +195,11 @@ void worker_capabilities::release_retained_io() noexcept {
 }
 
 void worker_capabilities::close_now() noexcept {
-    runtime_.close_now();
+    runtime_->close_now();
 }
 
 void worker_capabilities::retire_immediately() noexcept {
-    runtime_.retire_immediately();
+    runtime_->retire_immediately();
     release_retained_io();
     worker_services_.states_ = nullptr;
     worker_states_.reset();
@@ -186,7 +207,7 @@ void worker_capabilities::retire_immediately() noexcept {
 
 task<void> worker_capabilities::stop() {
     try {
-        co_await runtime_.stop();
+        co_await runtime_->stop();
     } catch (...) {
         worker_services_.states_ = nullptr;
         worker_states_.reset();
@@ -201,7 +222,7 @@ connection_context_services worker_capabilities::make_connection_context_service
 }
 
 worker_client_registry_view worker_capabilities::client_registries() noexcept {
-    return worker_client_registry_view(runtime_.slots_.data(), runtime_.slots_.size());
+    return worker_client_registry_view(runtime_->slots_.data(), runtime_->slots_.size());
 }
 
 const worker_state_registry* worker_capabilities::worker_states() const noexcept {
@@ -285,27 +306,13 @@ void* worker_client_registry_view::find_registry(const void* key) const noexcept
     return nullptr;
 }
 
-http_executor worker_client_registry_view::http_client(capability_scope& capability_scope, const stop_token& stop_token_value) const {
-    return http_client(default_capability_alias, capability_scope, stop_token_value);
-}
-
-http_executor worker_client_registry_view::http_client(std::string_view alias, capability_scope& capability_scope, const stop_token& stop_token_value) const {
-    if (const auto* const borrowed = borrowed_extension<::ruvia::http_client>(alias)) {
-        return borrowed->executor().bind_caller_scope(capability_scope, stop_token_value);
-    }
-    if (auto* const registry = capability_registry<detail::http_client_registry>()) {
-        return registry->get(alias, capability_scope, stop_token_value);
-    }
-    throw std::system_error(make_error_code(http_client_errc::not_configured), "http client is not configured");
-}
-
 void* const_worker_services::worker_state_instance(const void* type_key) const {
     auto* instance = worker_states_ == nullptr ? nullptr : worker_states_->instance(type_key);
     if (instance == nullptr && parent_worker_states_ != nullptr) {
         instance = parent_worker_states_->instance(type_key);
     }
     if (instance == nullptr) {
-        throw std::logic_error("worker state type is not registered: call application::use_worker_state<state_type>() or router::bind_worker_state()");
+        throw std::logic_error("worker state type is not registered: call host::use_worker_state<state_type>() or router::bind_worker_state()");
     }
     return instance;
 }
@@ -314,49 +321,5 @@ const ruvia::env& const_worker_services::env() const noexcept {
     static const ruvia::env empty;
     return env_ != nullptr ? *env_ : empty;
 }
-
-http_executor const_worker_services::http_client() const {
-    return http_client(default_capability_alias);
-}
-
-http_executor const_worker_services::http_client(std::string_view alias) const {
-    if (const auto deadline = handler_deadline().timeout()) {
-        return clients_.http_client(alias, *operation_scope_, *stop_token_).with_options({.timeout_ = deadline});
-    }
-    return clients_.http_client(alias, *operation_scope_, *stop_token_);
-}
-
-http_executor worker_services::http_client() const {
-    return base_.http_client();
-}
-
-http_executor worker_services::http_client(std::string_view alias) const {
-    return base_.http_client(alias);
-}
-
-template <typename host_type>
-http_executor worker_services_access<host_type>::http_client() const& {
-    return const_services().http_client();
-}
-
-template <typename host_type>
-http_executor worker_services_access<host_type>::http_client(std::string_view alias) const& {
-    return const_services().http_client(alias);
-}
-
-template http_executor worker_services_access<context>::http_client() const&;
-template http_executor worker_services_access<context>::http_client(std::string_view) const&;
-template http_executor worker_services_access<buffered_context>::http_client() const&;
-template http_executor worker_services_access<buffered_context>::http_client(std::string_view) const&;
-template http_executor worker_services_access<stream_context>::http_client() const&;
-template http_executor worker_services_access<stream_context>::http_client(std::string_view) const&;
-template http_executor worker_services_access<upgraded_context>::http_client() const&;
-template http_executor worker_services_access<upgraded_context>::http_client(std::string_view) const&;
-template http_executor worker_services_access<request_stream>::http_client() const&;
-template http_executor worker_services_access<request_stream>::http_client(std::string_view) const&;
-template http_executor worker_services_access<web_worker_context>::http_client() const&;
-template http_executor worker_services_access<web_worker_context>::http_client(std::string_view) const&;
-template http_executor worker_services_access<worker_capability_runtime>::http_client() const&;
-template http_executor worker_services_access<worker_capability_runtime>::http_client(std::string_view) const&;
 
 }  // namespace ruvia

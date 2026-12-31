@@ -85,7 +85,7 @@ TEST(Ruvia, http_capability_alias_replacement_and_clear_leave_compiled_plans_int
             ruvia::worker_capability_runtime runtime(loop, plan);
             co_await runtime.start();
             try {
-                const auto api = runtime.http_client("api");
+                const auto api = ruvia::http(runtime, "api");
                 EXPECT_EQ(api.host(), expected);
             } catch (const std::system_error& error) {
                 ADD_FAILURE() << error.what();
@@ -94,7 +94,7 @@ TEST(Ruvia, http_capability_alias_replacement_and_clear_leave_compiled_plans_int
         }
         ruvia::worker_capability_runtime cleared(loop, catalog.compile());
         co_await cleared.start();
-        EXPECT_THROW((void)cleared.http_client("api"), std::system_error);
+        EXPECT_THROW((void)ruvia::http(cleared, "api"), std::system_error);
         co_await cleared.stop();
     });
 }
@@ -362,7 +362,7 @@ public:
 
     ruvia::task<void> host_cancel(ruvia::stream_context& c) {
         ruvia::stop_source independent;
-        if (const auto code = co_await client_error_code(c.http_client("source").with_options({.timeout_ = 500ms, .stop_token_ = independent.token()}).get("/fluent/hold").send());
+        if (const auto code = co_await client_error_code(ruvia::http(c, "source").with_options({.timeout_ = 500ms, .stop_token_ = independent.token()}).get("/fluent/hold").send());
             code == std::make_error_code(std::errc::operation_canceled) && !independent.stop_requested()) {
             ++host_cancelled_requests;
         }
@@ -378,7 +378,7 @@ public:
         const auto& targets = *c.worker_state<std::shared_ptr<redirect_destinations>>();
         const auto mode = c.request().query("mode").value_or("cross");
         const auto& target = mode == "unregistered" ? targets.unregistered_ : targets.destination_;
-        auto origin = c.http_client(mode == "downgrade" ? "secure" : "source");
+        auto origin = ruvia::http(c, mode == "downgrade" ? "secure" : "source");
         auto resp = unwrap_client(co_await origin.post("/fluent/redirect").query("location", target + "/fluent/inspect").query("status", c.request().query("status").value_or("302")).set_header("authorization", "Bearer source-secret").set_header("proxy-authorization", "Basic proxy-secret").set_header("cookie", "explicit=source-secret").set_header("content-type", "text/plain").body("source-body").send());
         const auto status = resp.status();
         auto body = unwrap_client(co_await resp.bytes());
@@ -430,7 +430,7 @@ public:
 
     ruvia::task<void> pipe_fixed(ruvia::stream_context& c) {
         const auto mode = c.request().query("mode").value_or("");
-        auto req = c.http_client("source").get(mode == "decoded-trailer" ? "/fluent/stream-source" : "/fluent/framed-source");
+        auto req = ruvia::http(c, "source").get(mode == "decoded-trailer" ? "/fluent/stream-source" : "/fluent/framed-source");
         const bool range = mode.starts_with("range");
         if (range) {
             req.set_header("Range", requested_range);
@@ -473,7 +473,7 @@ public:
     }
 
     ruvia::task<void> pipe(ruvia::stream_context& c) {
-        auto resp = unwrap_client(co_await c.http_client("source").get("/fluent/stream-source").send());
+        auto resp = unwrap_client(co_await ruvia::http(c, "source").get("/fluent/stream-source").send());
         auto forwarding = resp.pipe_to(c);
         const std::array fields{ruvia::http_header_view{"link", "</stale>"}, ruvia::http_header_view{"X-Local", "preserved"}, ruvia::http_header_view{"LINK", "</also-stale>"}, ruvia::http_header_view{"X-LOCAL", "second"}, ruvia::http_header_view{"Content-Type", "text/plain"}};
         (void)c.response().stream({.headers_ = fields});
@@ -485,7 +485,7 @@ public:
     }
 
     ruvia::task<void> pipe_bounded(ruvia::stream_context& c) {
-        auto resp = unwrap_client(co_await c.http_client("source").get("/fluent/stream-source").send());
+        auto resp = unwrap_client(co_await ruvia::http(c, "source").get("/fluent/stream-source").send());
         ruvia::stop_source stop;
         stop.request_stop();
         if (co_await client_error_code(resp.pipe_to(c, {.stop_token_ = stop.token()})) != std::make_error_code(std::errc::operation_canceled) || unwrap_client(resp.body().verify_complete())) {
@@ -510,7 +510,7 @@ void fluent_routes(ruvia::routes& r) {
     r.post("/fluent/inspect", &fluent_controller::inspect);
     r.put("/fluent/inspect", &fluent_controller::inspect);
     r.patch("/fluent/inspect", &fluent_controller::inspect);
-    r.del("/fluent/inspect", &fluent_controller::inspect);
+    r.delete_("/fluent/inspect", &fluent_controller::inspect);
     r.head("/fluent/inspect", &fluent_controller::inspect);
     r.options("/fluent/inspect", &fluent_controller::inspect);
     r.get("/fluent/redirect", &fluent_controller::redirect);

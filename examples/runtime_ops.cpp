@@ -91,7 +91,7 @@ void runtime_ops_routes(ruvia::routes& r) {
     r.get("/runtime", &runtime_ops_controller::runtime);
     auto admin = r.group("/admin", ruvia::security_headers_middleware{});
     admin.get("/health", &runtime_ops_controller::health);
-    admin.get("/ready", &runtime_ops_controller::ready, ruvia::rate_limit<10, 1000>{});
+    admin.get("/ready", &runtime_ops_controller::ready, ruvia::rate_limit(ruvia::rate_limit_rule::per_second(10)));
     admin.get("/stats", &runtime_ops_controller::stats);
     admin.get("/peer", &runtime_ops_controller::peer);
     admin.get("/fail-after-head", &runtime_ops_controller::fail_after_head);
@@ -148,21 +148,20 @@ int main() {
         if (env.get<bool>("RUVIA_GZIP").value_or(false)) {
             compression.emplace();
         }
-        std::optional<ruvia::http_cors_policy_options> cors;
         if (env.get<bool>("RUVIA_CORS").value_or(false)) {
             ruvia::http_cors_policy_options policy;
             policy.allow_any_origin_ = true;
             policy.allowed_headers_ = {"content-type", "authorization"};
             policy.max_age_ = std::chrono::seconds(600);
-            cors = std::move(policy);
+            app.use<ruvia::cors_middleware>(std::move(policy));
         }
         if (env.get<bool>("RUVIA_TRUST_LOCAL_PROXY").value_or(false)) {
             app.set_trusted_proxies({.cidrs_ = {"127.0.0.1", "::1"}, .trust_x_forwarded_proto_ = true});
         }
         app.routes(runtime_ops_routes)
             .set_workers({.worker_count_ = env.get<std::uint32_t>("RUVIA_WORKERS").value_or(2), .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
-            .set_server_config({.handler_timeout_ = std::chrono::seconds(30), .max_connections_per_worker_ = 10000, .max_requests_per_connection_ = 1000, .max_buffered_body_bytes_ = 16 * 1024 * 1024, .compression_ = std::move(compression), .cors_ = std::move(cors)})
-            .set_rate_limit({.rule_ = {.max_requests_ = 100, .window_ = std::chrono::seconds(1)}})
+            .set_server_config({.handler_timeout_ = std::chrono::seconds(30), .max_connections_per_worker_ = 10000, .max_requests_per_connection_ = 1000, .max_buffered_body_bytes_ = 16 * 1024 * 1024, .compression_ = std::move(compression)})
+            .set_rate_limit({.rule_ = ruvia::rate_limit_rule::per_second(100)})
             .append_listener(build_listener(env, http_port))
             .add_start_hook([] {
             std::puts("workers ready");

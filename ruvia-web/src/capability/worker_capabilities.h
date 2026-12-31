@@ -55,6 +55,10 @@ public:
     worker_capabilities(const worker_capabilities&) = delete;
     worker_capabilities& operator=(const worker_capabilities&) = delete;
 
+    // Replaces pre-start capability plan, worker states, rate limiter and host
+    // options on the owning worker before start().
+    void configure(worker_capability_definitions definitions, const http_server_options& options, const route_table& routes);
+
     // Creates the per-worker state, then connects remote capabilities. A
     // failure retires everything this call started before rethrowing.
     [[nodiscard]] task<void> start();
@@ -81,7 +85,7 @@ public:
     connection_context_services make_connection_context_services(stop_token&&) = delete;
     [[nodiscard]] worker_client_registry_view client_registries() noexcept;
     [[nodiscard]] std::span<const worker_capability_slot> extension_slots() const noexcept {
-        return runtime_.slots_;
+        return runtime_->slots_;
     }
     [[nodiscard]] const worker_state_registry* worker_states() const noexcept;
     [[nodiscard]] const env* app_env() const noexcept {
@@ -90,16 +94,16 @@ public:
 
     // Owner thread, together with adoption of the first routed table.
     void adopt_route_rate_limiter(rate_limiter& prepared) noexcept {
-        rate_limiter_.adopt_route_storage(prepared);
+        rate_limiter_->adopt_route_storage(prepared);
     }
 
 private:
     worker_ref worker_;
     asio::execution_context& io_;
-    worker_capability_runtime runtime_;
+    std::optional<worker_capability_runtime> runtime_;
     std::span<const worker_state_definition> worker_state_definitions_;
     std::optional<worker_state_registry> worker_states_;
-    rate_limiter rate_limiter_;
+    std::optional<rate_limiter> rate_limiter_;
     context_worker_services worker_services_;
     worker_retained_io_service* retained_io_service_{nullptr};
     std::optional<retained_io_lease> retained_io_{};

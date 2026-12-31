@@ -484,7 +484,7 @@ inline void facade_routes(ruvia::routes& r) {
     g.post("/json-array", &facade_controller::json_array);
     g.get("/const-handler", &facade_controller::const_handler, stamp_mw{});
     g.get("/conn-info", &facade_controller::conn_info);
-    g.connect("example.com:443", &facade_controller::connect_authority);
+    r.connect("example.com:443", &facade_controller::connect_authority);
     g.add("PROPFIND", "/files", &facade_controller::method_echo);
     g.add("PURGE", "/files", &facade_controller::method_echo);
     g.get("/session-clear", &facade_controller::clear_session);
@@ -856,8 +856,8 @@ TEST(Ruvia, testing_facade_handler_deadline_bounds_http_and_blocking_even_before
     app.set_server_config({.handler_timeout_ = 20ms}).on_not_found([](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
         ruvia::stop_source user;
         const ruvia::operation_options options{.timeout_ = 2s, .stop_token_ = user.token()};
-        auto registered = c.http_client().with_options(options).get("/").send();
-        auto external = c.http_client("borrowed").with_options(options).get("/").send();
+        auto registered = ruvia::http(c).with_options(options).get("/").send();
+        auto external = ruvia::http(c, "borrowed").with_options(options).get("/").send();
         auto queued = c.run_blocking([] {}, options);
         auto joined = c.run_blocking_joined([] {}, options);
         std::this_thread::sleep_until(c.worker_services().handler_deadline().deadline().value());
@@ -1117,25 +1117,28 @@ public:
 };
 
 inline void extension_and_contract_routes(ruvia::routes& r) {
-    using limit1 = ruvia::rate_limit<1, 60000>;
+    const ruvia::rate_limit limit1({.max_requests_ = 1, .window_ = std::chrono::minutes(1)});
     r.get("/t-ext/ping", &extension_and_contract_controller::ping);
     r.get("/contract/headers", &extension_and_contract_controller::dump_headers);
     r.get("/contract/const-state", &extension_and_contract_controller::read_const_state);
+    r.connect("nested-tunnel.test:443", &extension_and_contract_controller::conn_h, limit1);
     auto g1 = r.group("/g1");
     auto g2 = g1.group("/g2");
-    g2.websocket("/ws", &extension_and_contract_controller::ws_h, ruvia::rate_limit<1, 60000>{});
-    g2.websocket("/ws-cfg", &extension_and_contract_controller::ws_h, ruvia::websocket_route_config{.subprotocols_ = {"chat", "echo"}}, limit1{});
-    g2.connect("nested-tunnel.test:443", &extension_and_contract_controller::conn_h, limit1{});
-    g2.get("/limited", &extension_and_contract_controller::limited_h, limit1{});
+    g2.websocket("/ws", &extension_and_contract_controller::ws_h, limit1);
+    g2.websocket("/ws-cfg", &extension_and_contract_controller::ws_h, ruvia::websocket_route_config{.subprotocols_ = {"chat", "echo"}}, limit1);
+    g2.get("/limited", &extension_and_contract_controller::limited_h, limit1);
     g2.get("/headers", &extension_and_contract_controller::rl_headers_h, apply_rl_headers_mw{});
 }
+
+template <typename host>
+concept exposes_capability_plumbing = requires(host& h) { h.capabilities(); } || requires(host& h) { h.require_stopped(); };
+static_assert(!exposes_capability_plumbing<ruvia::application> && !exposes_capability_plumbing<ruvia::test_app> && !exposes_capability_plumbing<ruvia::http_server> && !exposes_capability_plumbing<ruvia::http_server_group>);
 
 TEST(Ruvia, testing_facade_extensions_rollback_nested_groups_headers_and_outbound_io_metrics) {
     ext_events ev1, ev2;
     ev1.prefix_ = "plugin";
     {
         ruvia::test_app app;
-        const auto stale = app.capabilities();
         app.routes(extension_and_contract_routes).install([&ev1](ruvia::test_app& host) {
             ruvia::update_worker_capabilities(host, [&ev1](ruvia::worker_capability_catalog& catalog) {
                 catalog.provide<ext_instance>([&ev1](const ruvia::worker_capability_context& context) {
@@ -1143,9 +1146,8 @@ TEST(Ruvia, testing_facade_extensions_rollback_nested_groups_headers_and_outboun
                 });
             });
         });
-        EXPECT_FALSE(app.try_set_capabilities(stale, {}));
         EXPECT_EQ(body_of(app, ruvia::test_request::get("/t-ext/ping")), "plugin:ok");
-        EXPECT_THROW((void)app.try_set_capabilities(stale, {}), std::logic_error);
+        EXPECT_THROW(ruvia::update_worker_capabilities(app, [](ruvia::worker_capability_catalog&) {}), std::logic_error);
     }
     EXPECT_EQ(ev1.log_, (std::vector<std::string>{"create", "connect", "request", "close", "join", "destroy"}));
 

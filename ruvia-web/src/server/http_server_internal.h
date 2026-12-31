@@ -15,13 +15,18 @@
 
 #include "capability/worker_capabilities.h"
 #include "context/response_coding_policy.h"
+#include "file/static_root_index.h"
+#include "file/static_root_publisher.h"
 #include "host/runtime_control.h"
+#include "routing/route_table.h"
+#include "ruvia/env.h"
 #include "ruvia/http_client_ip.h"
 #include "ruvia/http_server.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
+#include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "server/connection/worker_connections.h"
@@ -91,6 +96,15 @@ class http_server_group_state;
 void close_server_group(const std::weak_ptr<http_server_group_state>& group) noexcept;
 void fail_server_group(const std::weak_ptr<http_server_group_state>& group, const std::exception_ptr& failure) noexcept;
 
+struct worker_start_payload final {
+    std::shared_ptr<const compiled_route_plan> route_plan_;
+    bool multi_worker_{false};
+    worker_capability_definitions capabilities_{};
+    const env* env_{nullptr};
+    std::optional<rate_limit_config> rate_limit_{};
+    std::shared_ptr<standalone_document_root_publisher_state> document_root_{};
+};
+
 class http_server_state final : public std::enable_shared_from_this<http_server_state> {
     struct activity final {
         http_server_state& self_;
@@ -130,7 +144,9 @@ private:
     void require_open() const;
     void require_running() const;
     static void fail(void* target, const std::exception_ptr& error) noexcept;
-    [[nodiscard]] static task<void> prepare_start_owned(std::shared_ptr<http_server_state> self, std::span<const listener_entry> entries, http_server_listener_sessions prepared);
+    [[nodiscard]] document_root_binding bind_document_root();
+    [[nodiscard]] static document_root_binding bind_document_root_thunk(void* target);
+    [[nodiscard]] static task<void> prepare_start_owned(std::shared_ptr<http_server_state> self, std::span<const listener_entry> entries, http_server_listener_sessions prepared, worker_start_payload payload);
     [[nodiscard]] static task<void> close_on_loop_stop(std::weak_ptr<http_server_state> owner);
     void finish_closed() noexcept;
     void subscribe_closed(runtime_control_completion::receipt receipt);
@@ -146,6 +162,13 @@ private:
     stop_token token_{stop_.token()};
     http_server_worker_state phase_{http_server_worker_state::fresh};
     task_group tasks_;
+    std::shared_ptr<const compiled_route_plan> route_plan_;
+    controller_store controllers_;
+    std::unique_ptr<route_table> routes_;
+    std::shared_ptr<standalone_document_root_publisher_state> document_root_;
+    std::uint64_t adopted_document_root_generation_{0};
+    std::unique_ptr<document_root_generation> current_document_root_;
+    std::vector<std::unique_ptr<document_root_generation>> retired_document_roots_;
     worker_capabilities capabilities_;
 #if defined(RUVIA_ENABLE_HTTP3)
     std::shared_ptr<http3_worker_directory> directory_;
@@ -187,8 +210,16 @@ public:
     void stage(listen_config_source source, listener_stage operation);
     [[nodiscard]] owned_listen_configs own_listener_configs(listen_config_source source);
     void clear_staged();
+    void edit_configuration(function_ref<void(app_configuration&)> edit);
+    void require_stopped(const char* running_message) const;
+    [[nodiscard]] worker_capability_catalog capabilities() const;
+    [[nodiscard]] bool try_set_capabilities(const worker_capability_catalog& expected, worker_capability_catalog replacement);
     void register_routes(route_configurator configure);
     void clear_routes();
+    void set_static_root(::ruvia::static_root_publisher publisher);
+    void clear_static_root();
+    void set_env(ruvia::env environment);
+    [[nodiscard]] const ruvia::env& env() const noexcept;
     void clear_trusted_proxies();
     void trusted_proxies(trusted_proxy_config config);
     [[nodiscard]] task<void> start(worker_ref caller);
@@ -251,7 +282,7 @@ private:
     [[nodiscard]] task<void> build_callbacks(worker_ref caller);
     template <typename function_type>
     [[nodiscard]] static task<void> control(worker_ref caller, std::shared_ptr<http_server_state> worker, function_type function);
-    [[nodiscard]] static task<void> prepare_worker(worker_ref caller, std::shared_ptr<http_server_state> worker, std::span<const listener_entry> entries, http_server_listener_sessions sessions, http_client_ip_extractor* proxies);
+    [[nodiscard]] static task<void> prepare_worker(worker_ref caller, std::shared_ptr<http_server_state> worker, std::span<const listener_entry> entries, http_server_listener_sessions sessions, http_client_ip_extractor* proxies, worker_start_payload payload);
     [[nodiscard]] static task<void> open_prepared(std::shared_ptr<http_server_group_state> self, worker_ref caller);
     [[nodiscard]] static task<void> start_owned(std::shared_ptr<http_server_group_state> self, worker_ref caller);
     [[nodiscard]] static task<void> add_connection_service_owned(std::shared_ptr<http_server_group_state> self, worker_ref caller, owned_listen_configs input);
@@ -273,10 +304,15 @@ private:
     std::atomic<std::size_t> retiring_members_;
 #endif
     runtime_control_gate gate_;
-    std::mutex config_mutex_;
+    mutable std::mutex config_mutex_;
     std::vector<std::unique_ptr<owned_listen_configs>> staged_;
     std::optional<std::vector<http_client_ip_extractor>> staged_trusted_proxies_;
+    app_configuration configuration_;
+    worker_capability_catalog capability_extensions_;
+    ruvia::env env_{};
+    std::shared_ptr<standalone_document_root_publisher_state> document_root_;
     route_collection staged_routes_;
+    std::shared_ptr<const compiled_route_plan> compiled_route_plan_;
     bool routes_configured_{};
     bool startup_requested_{};
     std::atomic<bool> closing_{};

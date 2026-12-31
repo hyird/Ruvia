@@ -381,6 +381,7 @@ struct listener_plan final {
     listener_endpoints endpoints_{};
     std::optional<bool> ipv6_only_;
     bool proxy_protocol_{};
+    bool dispatch_explicit_{false};
     std::variant<http_dispatch, http_server_listener_definition::connection_dispatch> dispatch_;
     std::optional<http_server_tls_plan> tls_;
     http_server_listener_definition::tls_tcp_mode tcp_mode_{http_server_listener_definition::tls_tcp_mode::tls_only};
@@ -426,6 +427,8 @@ public:
     // Clears any inherited socket matched by `owns_socket` so destruction of a
     // rolled-back owner never closes a socket now owned by the host.
     void disown_matching_sockets(listener_socket_lookup owns_socket) noexcept;
+    // Resolves any plan whose HTTP dispatch was omitted (std::nullopt) to `fallback`.
+    void resolve_default_dispatch(http_dispatch fallback) noexcept;
     [[nodiscard]] std::vector<listener_entry> load();
     [[nodiscard]] bool owns_socket(native_socket socket) const noexcept;
     [[nodiscard]] bool needs_tls_preparation() const noexcept;

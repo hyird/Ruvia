@@ -32,21 +32,20 @@ class app_configuration;
 
 }  // namespace detail
 
-// The dispatch configuration application, test_app and router share, declared
-// once: middleware, per-worker state, fallback handlers and the host-wide rate
-// limit, all stored in one detail::app_configuration. A host supplies only its
-// lifecycle guard -- a stopped application, a test_app before its first
-// request(), an unfrozen router on its worker -- and a call that guard refuses
-// throws std::logic_error. nullptr clears a setting; a cleared handler is
-// destroyed after the host released its guard, so its destructor may reenter
-// the host. Non-template members are defined in the library and instantiated
-// there for the three hosts.
+// The dispatch configuration application, http_server, http_server_group,
+// test_app and router share, declared once: middleware, per-worker state,
+// fallback handlers and the host-wide rate limit, all stored in one
+// detail::app_configuration. A host supplies only its lifecycle guard -- a
+// stopped application/server, a test_app before its first dispatch(), an
+// unfrozen router on its worker -- and a call that guard refuses throws
+// std::logic_error. Non-template members are defined in the library and
+// instantiated there for all five hosts.
 template <typename host_type>
 class dispatch_configuration {
 public:
-    // Applies a composable configuration installer (such as use_db(cfg),
-    // use_redis(cfg), bind_db(alias, client), or user-defined setup bundles)
-    // to this host and returns `*this` for fluent chaining.
+    // Applies a composable configuration installer (such as use_http_client(cfg),
+    // use_db(cfg), use_redis(cfg), bind_db(alias, client), or user-defined
+    // setup bundles) to this host and returns `*this` for fluent chaining.
     template <typename installer_type>
         requires std::invocable<installer_type&&, host_type&>
     host_type& install(installer_type&& installer) & RUVIA_LIFETIMEBOUND {
@@ -56,18 +55,18 @@ public:
     }
 
     // Registers per-worker middleware instances in order before the matched
-    // route's controller and route middleware. Arguments are retained at
-    // registration; route model validators must be declared on their route.
-    template <middleware middleware_type, typename... args_types>
+    // route's middleware. Arguments are retained at registration; route model
+    // validators and body_limit policies must be declared on routes or groups.
+    template <detail::host_middleware middleware_type, typename... args_types>
     host_type& use(args_types&&... args) & RUVIA_LIFETIMEBOUND {
         require_editable();
         return add_middleware(detail::make_owned_middleware_descriptor<middleware_type>({}, std::forward<args_types>(args)...));
     }
 
     // Registers a constructed middleware value instance directly (copyable
-    // stateful middleware such as `rate_limit({.rps_ = 5})`).
+    // stateful middleware such as `rate_limit(rate_limit_rule::per_second(5))`).
     template <int = 0, typename modifier_type>
-        requires(middleware<std::remove_cvref_t<modifier_type>> && std::copy_constructible<std::remove_cvref_t<modifier_type>>)
+        requires(detail::host_middleware<std::remove_cvref_t<modifier_type>> && std::copy_constructible<std::remove_cvref_t<modifier_type>>)
     host_type& use(modifier_type&& modifier) & RUVIA_LIFETIMEBOUND {
         require_editable();
         return add_middleware(detail::make_owned_value_middleware_descriptor({}, std::forward<modifier_type>(modifier)));
@@ -83,14 +82,14 @@ public:
     // path at dispatch. Middleware constructor arguments cannot be confused
     // with the separately named scope. A "/" prefix throws
     // std::invalid_argument: use<T>() is the only host-wide spelling.
-    template <detail::scoped_middleware middleware_type, typename... args_types>
+    template <detail::host_middleware middleware_type, typename... args_types>
     host_type& use_at(const middleware_scope_options& options, args_types&&... args) & RUVIA_LIFETIMEBOUND {
         require_editable();
         return add_middleware(detail::make_owned_middleware_descriptor<middleware_type>(std::string(detail::normalize_fallback_prefix(options.prefix_.view())), std::forward<args_types>(args)...));
     }
 
     template <int = 0, typename modifier_type>
-        requires(detail::scoped_middleware<std::remove_cvref_t<modifier_type>> && std::copy_constructible<std::remove_cvref_t<modifier_type>>)
+        requires(detail::host_middleware<std::remove_cvref_t<modifier_type>> && std::copy_constructible<std::remove_cvref_t<modifier_type>>)
     host_type& use_at(const middleware_scope_options& options, modifier_type&& modifier) & RUVIA_LIFETIMEBOUND {
         require_editable();
         return add_middleware(detail::make_owned_value_middleware_descriptor(std::string(detail::normalize_fallback_prefix(options.prefix_.view())), std::forward<modifier_type>(modifier)));
@@ -134,7 +133,7 @@ public:
 
     // The rate limit every request of the host passes, matched or not, keyed
     // on the client address; replaces an earlier rule. A route may add its own
-    // with ruvia::rate_limit<max, window_ms>; both then apply, so the stricter
+    // with ruvia::rate_limit(rule); both then apply, so the stricter
     // is what a caller actually meets -- the same "narrower scope may only
     // tighten" rule server_config::max_buffered_body_bytes_ follows.
     //

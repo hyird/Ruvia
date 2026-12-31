@@ -7,9 +7,8 @@
 #include <vector>
 
 #include "ruvia/http_client_ip.h"
-#include "ruvia/http_client_types.h"
-#include "ruvia/http_cors.h"
 #include "ruvia/http_protocol.h"
+#include "ruvia/http_uri.h"
 #include "ruvia/timeout_duration.h"
 
 namespace ruvia {
@@ -152,16 +151,11 @@ struct server_config final {
     std::size_t max_inbound_buffer_bytes_per_connection_{64 * 1024 * 1024};
     std::optional<std::size_t> max_stream_body_bytes_{};
     std::size_t max_websocket_message_bytes_{default_max_websocket_message_bytes};
-    // Shared by all registered outbound HTTP client aliases on each worker.
-    http_client_worker_config http_client_worker_{};
     // Host-wide representation policies applied to every HTTP response this
     // host prepares: routes, router::dispatch() and request_stream callbacks
     // alike. Absence disables the policy. compression_ also enables
     // negotiation of indexed precompressed static variants.
     std::optional<compression_config> compression_{};
-    // Static policy, including early errors and subrequests. Owns all CORS
-    // grants just like cors_middleware; use one or the other, not both.
-    std::optional<http_cors_policy_options> cors_{};
     // Validation policy applied to inbound HTTP/1, HTTP/2 and HTTP/3 request targets.
     http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
 };

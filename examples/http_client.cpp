@@ -78,7 +78,7 @@ public:
         if (const auto auth = c.request().header("authorization")) {
             headers[n++] = {"authorization", *auth};
         }
-        auto resp = co_await c.http_client().with_options({.timeout_ = std::chrono::seconds(5)}).post("/api/upload/raw").append_headers(std::span(headers).first(n)).body(incoming).send();
+        auto resp = co_await http(c).with_options({.timeout_ = std::chrono::seconds(5)}).post("/api/upload/raw").append_headers(std::span(headers).first(n)).body(incoming).send();
         if (!resp) {
             const auto [status, msg] = report_upstream_failure(resp.error());
             co_return response::error({.status_ = status, .code_ = "upstream_error", .message_ = msg});
@@ -104,7 +104,7 @@ public:
         // Forward only the fields allowed for this origin. The upstream can
         // reply before the request body has been uploaded in full.
         const auto type = c.request().header("content-type").value_or("application/octet-stream");
-        const auto result = co_await c.http_client().post("/api/upload/raw").set_header("content-type", type).proxy_to(c, {}, {.timeout_ = std::chrono::seconds(5)});
+        const auto result = co_await http(c).post("/api/upload/raw").set_header("content-type", type).proxy_to(c, {}, {.timeout_ = std::chrono::seconds(5)});
         if (!result) {
             if (c.response().committed()) {
                 throw_client_error(result.error());
@@ -114,7 +114,7 @@ public:
     }
 
     task<void> forward_stream(stream_context& c) {
-        auto resp = co_await c.http_client().get("/api/stream/chunks").send();
+        auto resp = co_await http(c).get("/api/stream/chunks").send();
         if (!resp) {
             co_await write_stream_error(c, resp.error());
             co_return;

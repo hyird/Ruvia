@@ -27,14 +27,14 @@ enum class route_rate_limit_presence : std::uint8_t {
 // The counter family a decision consumes: the route a rule guards and the rule
 // declaration itself, so stacked rules on one route each keep their own count
 // and window.
-struct rate_limit_scope final {
+struct rate_limit_bucket_key final {
     std::uintptr_t route_{0};
     std::uintptr_t rule_{0};
 
-    friend constexpr bool operator==(const rate_limit_scope&, const rate_limit_scope&) noexcept = default;
+    friend constexpr bool operator==(const rate_limit_bucket_key&, const rate_limit_bucket_key&) noexcept = default;
 };
 
-inline constexpr rate_limit_scope default_rate_limit_scope{.route_ = 1};
+inline constexpr rate_limit_bucket_key default_rate_limit_scope{.route_ = 1};
 
 // A request table never accepts arbitrary strings. Only the standalone
 // limiter needs space for user keys and reports counters on success.
@@ -62,7 +62,7 @@ public:
         return slots_.size();
     }
 
-    [[nodiscard]] rate_limit_decision decide(rate_limit_scope scope, std::string_view key, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now) noexcept;
+    [[nodiscard]] rate_limit_decision decide(rate_limit_bucket_key scope, std::string_view key, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now) noexcept;
 
 private:
     static constexpr std::size_t key_capacity = use == rate_limit_use::request ? scoped_address_bytes : 64;
@@ -71,7 +71,7 @@ private:
         // Zero marks an empty slot. Hash hits still compare the full identity.
         std::uint64_t key_hash_{0};
         rate_limit_window window_{};
-        rate_limit_scope scope_{};
+        rate_limit_bucket_key scope_{};
         std::uint8_t key_size_{0};
         std::array<char, key_capacity> key_{};
     };
@@ -112,7 +112,7 @@ public:
     const std::optional<rate_limit_rule>& default_rule() const&& = delete;
 
     // Only refusals need to carry a decision to the response path.
-    [[nodiscard]] std::optional<rate_limit_decision> admit(rate_limit_scope scope, const ip_address& client, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now) noexcept;
+    [[nodiscard]] std::optional<rate_limit_decision> admit(rate_limit_bucket_key scope, const ip_address& client, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now) noexcept;
 
 private:
     std::optional<rate_limit_rule> default_rule_per_worker_;

@@ -213,17 +213,19 @@ std::string lower_head(std::string_view resp) {
 
 TEST(Ruvia, cors_middleware_enforces_one_dynamic_decision_at_stream_commit) {
     std::atomic<unsigned> calls{};
-    ruvia::test::standalone_server_runner server([&](ruvia::router& routes) {
-        routes.use<ruvia::cors_middleware>(ruvia::http_cors_policy_options{}, [&calls](std::string_view origin) {
+    ruvia::test::standalone_server_runner server([&](ruvia::router& router) {
+        router.use<ruvia::cors_middleware>(ruvia::http_cors_policy_options{}, [&calls](std::string_view origin) {
             ++calls;
             return origin == "https://app.test";
         });
-        routes.get("/stream", [](ruvia::stream_context& c) -> ruvia::task<void> {
-            c.response().overrides().header("Access-Control-Allow-Origin", "*");
-            c.response().overrides().header("Access-Control-Allow-Credentials", "true");
-            if (auto writer = co_await c.response().stream().commit()) {
-                co_await writer->write("data");
-            }
+        router.routes([](ruvia::routes& r) {
+            r.get("/stream", [](ruvia::stream_context& c) -> ruvia::task<void> {
+                c.response().overrides().header("Access-Control-Allow-Origin", "*");
+                c.response().overrides().header("Access-Control-Allow-Credentials", "true");
+                if (auto writer = co_await c.response().stream().commit()) {
+                    co_await writer->write("data");
+                }
+            });
         });
     });
     for (const bool allowed : {true, false}) {
@@ -242,6 +244,7 @@ TEST(Ruvia, cors_middleware_enforces_one_dynamic_decision_at_stream_commit) {
 TEST(Ruvia, http1_response_policy_cors_trailers_head_304_connect_and_access_log) {
     ruvia::test::standalone_server_runner server(
         [](ruvia::router& router) {
+        router.use<ruvia::cors_middleware>(ruvia::http_cors_policy_options{.allow_any_origin_ = true, .reflect_request_headers_ = true});
         router.routes([](ruvia::routes& r) {
             r.get("/policy-stream", &response_policy_routes::stream);
             r.get("/policy-secure-stream", &response_policy_routes::stream, ruvia::security_headers_middleware{});
@@ -257,7 +260,7 @@ TEST(Ruvia, http1_response_policy_cors_trailers_head_304_connect_and_access_log)
             r.connect("session-target.test:443", &response_policy_routes::tunnel, noop_session_mw{}, session_clearing_mw{});
         });
     },
-        {.server_ = {.connection_scan_interval_ = 5ms, .cors_ = ruvia::http_cors_policy_options{.allow_any_origin_ = true, .reflect_request_headers_ = true}}, .callbacks_ = {.access_ = [](const ruvia::access_log_record& rec) noexcept {
+        {.server_ = {.connection_scan_interval_ = 5ms}, .callbacks_ = {.access_ = [](const ruvia::access_log_record& rec) noexcept {
         try {
             std::lock_guard lock(access_mutex);
             access_entries.push_back({std::string(rec.method()), std::string(rec.path()), rec.status()});

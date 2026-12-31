@@ -171,7 +171,7 @@ bool prepare_next_await(next_state& state_value) {
         return true;
     }
     if (detail::context_access::has_response(context_value)) {
-        store_next_misuse_error(context_value, "next() called after respond()", "next_called_after_response");
+        store_next_misuse_error(context_value, "next() called after response was already set", "next_called_after_response");
         return true;
     }
     return false;

@@ -75,7 +75,7 @@ public:
 inline void startup_routes(ruvia::routes& r) {
     connection_routes(r);
     r.get("/ready", &startup_controller::ready);
-    r.post("/limited", &startup_controller::limited, ruvia::body_limit<16>{});
+    r.post("/limited", &startup_controller::limited, ruvia::body_limit{16});
     r.websocket("/socket", &startup_controller::read_websocket);
 }
 
@@ -534,11 +534,17 @@ TEST(Ruvia, web_worker_root_retires_jobs_and_completes_discarded_admissions) {
     auto& app = ruvia::app();
     asio::io_context io;
     ruvia::test::tcp_port_reservation port(io);
+    ruvia::env custom_env;
+    custom_env.set("RUVIA_STARTUP_ENV", "configured");
+    app.set_env(std::move(custom_env));
+    EXPECT_EQ(app.env().get("RUVIA_STARTUP_ENV"), "configured");
     app.set_workers({.worker_count_ = 1, .worker_queue_capacity_ = 1}).set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port()}}});
     std::binary_semaphore entered(0), release(0);
     std::atomic<bool> ran{false};
     std::optional<ruvia::root_task<void>> cancelled;
     app.add_start_hook([&] {
+        EXPECT_THROW(app.set_env(ruvia::env{}), std::logic_error);
+        EXPECT_EQ(app.env().get("RUVIA_STARTUP_ENV"), "configured");
         auto worker = app.worker_for(std::uint64_t{0});
         auto payload = std::make_shared<int>(42);
         const std::weak_ptr<int> retired = payload;

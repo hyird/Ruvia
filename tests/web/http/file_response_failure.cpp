@@ -225,13 +225,15 @@ TEST(Ruvia, http1_static_and_streamed_file_ranges_keep_the_framed_offset_and_len
     write_file(path, payload);
     const ruvia::static_root_snapshot root(dir.path(), {.resident_max_bytes_ = std::nullopt});
     ruvia::response_send_progress progress;
-    ruvia::test::standalone_server_runner server([&root, &path, &progress](ruvia::router& routes) {
-        routes.get("/static", [&root](ruvia::buffered_context& c) {
-            return c.response().static_file(root, {.relative_path_ = "asset.txt"});
-        });
-        routes.get("/stream", [&path, &progress](ruvia::stream_context& c) -> ruvia::task<void> {
-            (void)co_await c.response().send_file({.path_ = path});
-            progress = c.response().send_progress();
+    ruvia::test::standalone_server_runner server([&root, &path, &progress](ruvia::router& router) {
+        router.routes([&root, &path, &progress](ruvia::routes& r) {
+            r.get("/static", [&root](ruvia::buffered_context& c) {
+                return c.response().static_file(root, {.relative_path_ = "asset.txt"});
+            });
+            r.get("/stream", [&path, &progress](ruvia::stream_context& c) -> ruvia::task<void> {
+                (void)co_await c.response().send_file({.path_ = path});
+                progress = c.response().send_progress();
+            });
         });
     });
     asio::io_context io;
@@ -261,15 +263,17 @@ TEST(Ruvia, http1_send_file_timeout_includes_socket_backpressure) {
     std::binary_semaphore returned{0};
     // A scan round alone would arrive too late to wake this wait.
     ruvia::test::standalone_server_runner server(
-        [&path, &reason, &failed, &returned](ruvia::router& routes) {
-        routes.get("/large", [&path, &reason, &failed, &returned](ruvia::stream_context& c) -> ruvia::task<void> {
-            try {
-                (void)co_await c.response().send_file({.path_ = path});
-            } catch (const std::system_error& error) {
-                reason = error.code();
-                failed = c.response().send_progress();
-            }
-            returned.release();
+        [&path, &reason, &failed, &returned](ruvia::router& router) {
+        router.routes([&path, &reason, &failed, &returned](ruvia::routes& r) {
+            r.get("/large", [&path, &reason, &failed, &returned](ruvia::stream_context& c) -> ruvia::task<void> {
+                try {
+                    (void)co_await c.response().send_file({.path_ = path});
+                } catch (const std::system_error& error) {
+                    reason = error.code();
+                    failed = c.response().send_progress();
+                }
+                returned.release();
+            });
         });
     },
         {.server_ = {.connection_scan_interval_ = 5s, .write_timeout_ = write_timeout},
@@ -378,9 +382,11 @@ TEST(Ruvia, http1_native_file_write_bounds_the_queue_and_preserves_accepted_byte
         SCOPED_TRACE(static_cast<int>(scenario));
         native_write_probe probe{.scenario_ = scenario, .fd_ = ::fileno(input.get())};
         ruvia::test::standalone_server_runner server(
-            [&probe](ruvia::router& routes) {
-            routes.post("/pending", [&probe](ruvia::stream_context& c) {
-                return probe.run(c);
+            [&probe](ruvia::router& router) {
+            router.routes([&probe](ruvia::routes& r) {
+                r.post("/pending", [&probe](ruvia::stream_context& c) {
+                    return probe.run(c);
+                });
             });
         },
             {.server_ = {

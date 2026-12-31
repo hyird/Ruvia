@@ -36,35 +36,37 @@ struct obs final {
     std::atomic<std::size_t> uploaded_bytes_{};
 };
 
-void register_routes(ruvia::router& routes, obs& state) {
-    routes.get("/held", [&state](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-        state.entered_ = true;
-        state.cancelled_ = co_await ruvia::sleep_for(c.worker(), 3s, c.stop_token()) == ruvia::sleep_status::cancelled;
-        co_return ruvia::response::text("held");
-    });
-    routes.get("/brief", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
-        co_return ruvia::response::text("brief");
-    });
-    routes.get("/large", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
-        co_return ruvia::response::text(std::string(64 * 1024, 'x'));
-    });
-    routes.post("/upload", [&state](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-        state.uploaded_bytes_ = (co_await c.body().read_text()).size();
-        ++state.uploads_;
-        co_return ruvia::response::text("uploaded");
-    });
-    routes.get("/stalled", [&state](ruvia::stream_context& c) -> ruvia::task<void> {
-        auto w = co_await c.response().stream_text().commit();
-        if (!w) {
-            co_return;
-        }
-        co_await w->write("ready");
-        try {
-            (void)co_await w->sleep(30s);
-        } catch (...) {
-            state.cancelled_ = true;
-            throw;
-        }
+void register_routes(ruvia::router& router, obs& state) {
+    router.routes([&state](ruvia::routes& routes) {
+        routes.get("/held", [&state](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+            state.entered_ = true;
+            state.cancelled_ = co_await ruvia::sleep_for(c.worker(), 3s, c.stop_token()) == ruvia::sleep_status::cancelled;
+            co_return ruvia::response::text("held");
+        });
+        routes.get("/brief", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
+            co_return ruvia::response::text("brief");
+        });
+        routes.get("/large", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
+            co_return ruvia::response::text(std::string(64 * 1024, 'x'));
+        });
+        routes.post("/upload", [&state](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+            state.uploaded_bytes_ = (co_await c.body().read_text()).size();
+            ++state.uploads_;
+            co_return ruvia::response::text("uploaded");
+        });
+        routes.get("/stalled", [&state](ruvia::stream_context& c) -> ruvia::task<void> {
+            auto w = co_await c.response().stream_text().commit();
+            if (!w) {
+                co_return;
+            }
+            co_await w->write("ready");
+            try {
+                (void)co_await w->sleep(30s);
+            } catch (...) {
+                state.cancelled_ = true;
+                throw;
+            }
+        });
     });
 }
 

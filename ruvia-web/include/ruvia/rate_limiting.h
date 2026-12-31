@@ -52,8 +52,16 @@ enum class rate_limit_overflow_policy : std::uint8_t {
 // accepted IPv6 spellings do not create additional budgets.
 struct rate_limit_rule final {
     std::size_t max_requests_{0};
-    std::chrono::milliseconds window_{0};
+    timeout_duration window_{};
     rate_limit_overflow_policy overflow_policy_{rate_limit_overflow_policy::deny};
+
+    [[nodiscard]] static constexpr rate_limit_rule per_second(std::size_t max_requests, rate_limit_overflow_policy overflow_policy = rate_limit_overflow_policy::deny) noexcept {
+        return {
+            .max_requests_ = max_requests,
+            .window_ = std::chrono::seconds(1),
+            .overflow_policy_ = overflow_policy,
+        };
+    }
 };
 
 struct rate_limit_config final {
@@ -170,24 +178,15 @@ private:
     mutable std::mutex mutex_;
     sliding_window_rate_limiter limiter_;
 };
-enum class rate_limit_scope_mode : std::uint8_t {
+enum class rate_limit_scope : std::uint8_t {
     per_route,
     shared,
 };
 
-struct rate_limit_options final {
-    std::size_t max_requests_{0};
-    std::size_t rps_{0};
-    timeout_duration window_{std::chrono::seconds(1)};
-    rate_limit_overflow_policy overflow_policy_{rate_limit_overflow_policy::deny};
-    rate_limit_scope_mode scope_{rate_limit_scope_mode::per_route};
-};
-
 namespace detail {
-[[nodiscard]] rate_limit_rule make_rate_limit_rule(const rate_limit_options& options);
 [[nodiscard]] rate_limit_rule validate_route_rate_limit_rule(const rate_limit_rule& rule);
-[[nodiscard]] constexpr bool valid_rate_limit_scope_mode(rate_limit_scope_mode scope) noexcept {
-    return scope == rate_limit_scope_mode::per_route || scope == rate_limit_scope_mode::shared;
+[[nodiscard]] constexpr bool valid_rate_limit_scope(rate_limit_scope scope) noexcept {
+    return scope == rate_limit_scope::per_route || scope == rate_limit_scope::shared;
 }
 // `declaration` identifies the rule's declaration: stacked rules on one route
 // each count in their own window. When `shared_scope` is true, every route
@@ -198,47 +197,25 @@ namespace detail {
 
 }  // namespace detail
 
-// A per-route or group-shared rate limit, configurable either via template arguments:
-//     ruvia::rate_limit<10, 1000>{}
-// or as a parameterized middleware value instance on a route or group:
-//     routes.get("/login", handler, ruvia::rate_limit({.rps_ = 5}));
-//     auto api = routes.group("/api", ruvia::rate_limit({.rps_ = 20, .scope_ = ruvia::rate_limit_scope_mode::shared}));
+// A per-route or group-shared rate limit passed as a middleware value instance
+// on a route or group:
+//     routes.get("/login", handler, ruvia::rate_limit(ruvia::rate_limit_rule::per_second(5)));
+//     auto api = routes.group("/api", ruvia::rate_limit(ruvia::rate_limit_rule::per_second(20), ruvia::rate_limit_scope::shared));
 //
 // Each declaration counts independently per route (or across all routes in a
-// group when `scope_ == rate_limit_scope_mode::shared`) and client address using
-// the same sliding-window estimate as application::rate_limit(); both apply, so
-// the stricter wins. A refused request triggers respond_error (429 through
+// group when `scope == rate_limit_scope::shared`) and client address using the
+// same sliding-window estimate as host::set_rate_limit(); both apply, so the
+// stricter wins. A refused request triggers respond_error (429 through
 // on_error) with Retry-After and X-RateLimit-* headers.
-template <std::size_t max_requests = 0, std::int64_t window_ms = 0, rate_limit_overflow_policy overflow_policy = rate_limit_overflow_policy::deny>
 class rate_limit final {
 public:
-    static_assert((max_requests == 0 && window_ms == 0) || (max_requests > 0 && window_ms > 0), "route rate limit max_requests and window_ms must both be greater than 0");
-    static_assert(detail::valid_rate_limit_overflow_policy(overflow_policy), "invalid route rate limit overflow policy");
-
     static constexpr bool ruvia_uses_route_rate_limit = true;
 
-    constexpr rate_limit() noexcept
-        requires(max_requests > 0 && window_ms > 0)
-        :
-        rule_{
-            .max_requests_ = max_requests,
-            .window_ = std::chrono::milliseconds(window_ms),
-            .overflow_policy_ = overflow_policy,
-        } {}
-
-    explicit rate_limit(rate_limit_options options)
-        requires(max_requests == 0 && window_ms == 0)
-        :
-        rule_(detail::make_rate_limit_rule(options)),
-        shared_scope_(options.scope_ == rate_limit_scope_mode::shared ? std::make_shared<const std::uint8_t>(0) : nullptr) {}
-
-    explicit rate_limit(rate_limit_rule rule, rate_limit_scope_mode scope = rate_limit_scope_mode::per_route)
-        requires(max_requests == 0 && window_ms == 0)
-        :
+    explicit rate_limit(rate_limit_rule rule, rate_limit_scope scope = rate_limit_scope::per_route) :
         rule_(detail::validate_route_rate_limit_rule(rule)),
-        shared_scope_(scope == rate_limit_scope_mode::shared ? std::make_shared<const std::uint8_t>(0) : nullptr) {
-        if (!detail::valid_rate_limit_scope_mode(scope)) {
-            throw std::invalid_argument("rate limit scope mode is invalid");
+        shared_scope_(scope == rate_limit_scope::shared ? std::make_shared<const std::uint8_t>(0) : nullptr) {
+        if (!detail::valid_rate_limit_scope(scope)) {
+            throw std::invalid_argument("rate limit scope is invalid");
         }
     }
 
@@ -255,8 +232,5 @@ private:
     rate_limit_rule rule_;
     std::shared_ptr<const std::uint8_t> shared_scope_{};
 };
-
-rate_limit(rate_limit_options) -> rate_limit<0, 0, rate_limit_overflow_policy::deny>;
-rate_limit(rate_limit_rule, rate_limit_scope_mode = rate_limit_scope_mode::per_route) -> rate_limit<0, 0, rate_limit_overflow_policy::deny>;
 
 }  // namespace ruvia

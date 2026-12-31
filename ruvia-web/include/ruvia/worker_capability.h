@@ -27,8 +27,6 @@
 
 namespace ruvia {
 
-struct http_client_worker_config;
-
 inline constexpr std::string_view default_capability_alias = "default";
 
 void validate_capability_alias(std::string_view alias, const char* empty_message);
@@ -114,12 +112,10 @@ private:
     std::optional<std::size_t> default_index_;
 };
 
-// The worker belongs to the runtime and outlives every registry. The HTTP
-// options are borrowed only during construction; declared providers remain
-// available until the dependent joins on normal shutdown.
+// The worker belongs to the runtime and outlives every registry. Declared
+// providers remain available until the dependent joins on normal shutdown.
 struct worker_capability_context final {
     const worker_ref& worker_;
-    const http_client_worker_config& http_client_worker_;
 };
 
 namespace detail {
@@ -203,17 +199,25 @@ public:
         return *this;
     }
 
+    template <typename registry_type, typename factory_type>
+    [[nodiscard]] const factory_type* existing_factory() const {
+        if (const auto* entry = find(type_key<registry_type>())) {
+            if (entry->factory_key_ != type_key<factory_type>()) {
+                throw std::logic_error("worker capability has a different factory");
+            }
+            return static_cast<const factory_type*>(entry->factory_.get());
+        }
+        return nullptr;
+    }
+
     // Named installers build the complete next set before choosing its
     // dependencies. Replacing an alias preserves its registration position.
     template <typename registry_type, typename factory_type, typename definition_type>
     [[nodiscard]] std::vector<definition_type> updated_definitions(definition_type replacement) const {
         validate_capability_alias(replacement.alias_, "worker capability alias must not be empty");
         std::span<const definition_type> current;
-        if (const auto* entry = find(type_key<registry_type>())) {
-            if (entry->factory_key_ != type_key<factory_type>()) {
-                throw std::logic_error("worker capability has a different factory");
-            }
-            current = static_cast<const factory_type*>(entry->factory_.get())->definitions_;
+        if (const auto* existing = existing_factory<registry_type, factory_type>()) {
+            current = existing->definitions_;
         }
         const auto match = std::ranges::find(current, replacement.alias_, &definition_type::alias_);
         std::vector<definition_type> next;
@@ -252,17 +256,63 @@ private:
     detail::worker_capability_snapshot entries_;
 };
 
+namespace detail {
+
+// Internal bridge hiding host CAS capability plumbing and borrowed-client
+// binding behind the public capability_host / borrowed_capability_host concepts.
+struct capability_host_access final {
+    template <typename host_type>
+    static void require_stopped(const host_type& host, const char* running_message = "cannot configure capability while host is running")
+        requires requires { host.require_stopped(running_message); }
+    {
+        host.require_stopped(running_message);
+    }
+
+    template <typename host_type>
+    [[nodiscard]] static worker_capability_catalog capabilities(const host_type& host)
+        requires requires { { host.capabilities() } -> std::same_as<worker_capability_catalog>; }
+    {
+        return host.capabilities();
+    }
+
+    template <typename host_type>
+    [[nodiscard]] static bool try_set_capabilities(host_type& host, const worker_capability_catalog& expected, worker_capability_catalog replacement)
+        requires requires { { host.try_set_capabilities(expected, std::move(replacement)) } -> std::same_as<bool>; }
+    {
+        return host.try_set_capabilities(expected, std::move(replacement));
+    }
+
+    template <typename host_type>
+    static void bind_borrowed_client(host_type& host, const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client)
+        requires requires { host.bind_erased_client_extension(kind_key, client_worker, alias, client); }
+    {
+        (void)host.bind_erased_client_extension(kind_key, client_worker, alias, client);
+    }
+};
+
+}  // namespace detail
+
+template <typename host_type>
+concept capability_host = requires(host_type& host, const host_type& const_host, const worker_capability_catalog& expected, worker_capability_catalog replacement) {
+    detail::capability_host_access::capabilities(const_host);
+    detail::capability_host_access::try_set_capabilities(host, expected, std::move(replacement));
+};
+
+template <typename host_type>
+concept borrowed_capability_host = requires(host_type& host, const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) {
+    detail::capability_host_access::bind_borrowed_client(host, kind_key, client_worker, alias, client);
+};
+
 // A pure change may be replayed if another writer wins publication. It
-// always runs outside the host guard; one-shot callers can use the snapshot
-// and try_set_capabilities() primitives directly instead.
-template <typename host_type, typename change_type>
+// always runs outside the host guard.
+template <capability_host host_type, typename change_type>
     requires std::invocable<const change_type&, worker_capability_catalog&>
 host_type& update_worker_capabilities(host_type& host, const change_type& change) {
     for (;;) {
-        const auto snapshot = host.capabilities();
+        const auto snapshot = detail::capability_host_access::capabilities(host);
         auto next = snapshot;
         std::invoke(change, next);
-        if (host.try_set_capabilities(snapshot, std::move(next))) {
+        if (detail::capability_host_access::try_set_capabilities(host, snapshot, std::move(next))) {
             return host;
         }
     }
@@ -274,7 +324,6 @@ host_type& update_worker_capabilities(host_type& host, const change_type& change
 class worker_capability_runtime final : public worker_services_access<worker_capability_runtime> {
 public:
     worker_capability_runtime(worker_ref worker, worker_capability_plan plan);
-    worker_capability_runtime(worker_ref worker, worker_capability_plan plan, const http_client_worker_config& http_clients);
     ~worker_capability_runtime();
     worker_capability_runtime(const worker_capability_runtime&) = delete;
     worker_capability_runtime& operator=(const worker_capability_runtime&) = delete;

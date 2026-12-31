@@ -38,6 +38,7 @@
 #include "ruvia/websocket.h"
 #include "ruvia/websocket_protocol.h"
 #include "ruvia/worker_ref.h"
+#include "ruvia/worker_services.h"
 namespace ruvia {
 
 class body_reader;
@@ -56,6 +57,7 @@ class http_client_pool;
 class http2_push_inbox;
 #endif
 class http_client_registry;
+struct http_executor_access;
 class http_client_response_handoff;
 class http_client_response_state;
 class http_client_advertisement_queue;
@@ -699,7 +701,7 @@ private:
     friend class http_client_websocket_request;
     friend class detail::http_client_registry;
     friend class detail::http_client_state;
-    friend class worker_client_registry_view;
+    friend struct detail::http_executor_access;
     http_executor(detail::http_client_pool& pool, ::ruvia::capability_scope& scope) noexcept;
     http_executor(detail::http_client_pool& pool, ::ruvia::capability_scope& scope, operation_options options) noexcept;
     [[nodiscard]] http_executor bind_caller_scope(::ruvia::capability_scope& scope, const stop_token& host_stop) && noexcept;
@@ -929,7 +931,7 @@ public:
 
     // Handles and operations borrow this client's open lifecycle. Starting one
     // from a temporary would immediately run the client destructor and begin
-    // shutdown, so only lvalue clients may create them. Like worker_services_access::http_client(),
+    // shutdown, so only lvalue clients may create them. Like ruvia::http(c),
     // a handle carries no operation options; derive them with with_options().
     // executor() selects the sole configuration, or alias "default" in a set.
     // 默认重定向仅可到达已注册 origin；请求策略可显式扩充集合。
@@ -997,5 +999,26 @@ private:
 };
 
 #undef RUVIA_DETAIL_CLIENT_BUILDER_SETTER
+
+namespace detail {
+[[nodiscard]] http_executor http_from_services(ruvia::const_worker_services services);
+[[nodiscard]] http_executor http_from_services(ruvia::const_worker_services services, std::string_view alias);
+}  // namespace detail
+
+// Resolves a worker-local outbound HTTP executor from context, request_stream,
+// web_worker_context, or worker_capability_runtime (matching ruvia::db and
+// ruvia::redis).
+template <typename host_type>
+[[nodiscard]] http_executor http(const worker_services_access<host_type>& host) {
+    return detail::http_from_services(host.worker_services());
+}
+template <typename host_type>
+[[nodiscard]] http_executor http(const worker_services_access<host_type>& host, std::string_view alias) {
+    return detail::http_from_services(host.worker_services(), alias);
+}
+template <typename host_type>
+http_executor http(const worker_services_access<host_type>&&) = delete;
+template <typename host_type>
+http_executor http(const worker_services_access<host_type>&&, std::string_view) = delete;
 
 }  // namespace ruvia

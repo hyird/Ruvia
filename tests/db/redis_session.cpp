@@ -64,40 +64,42 @@ ruvia::task<http_reply> expect_ok(ruvia::http_client& client, std::string_view p
 }
 
 void add_session_routes(ruvia::router& routes) {
-    routes.add("GET", "/session-ids/:space/read", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-        const auto& v = ruvia::session(c);
-        co_return ruvia::response::text(v.payload().empty() ? "empty" : v.payload());
-    });
-    routes.add("GET", "/session-ids/:space/set", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-        ruvia::session(c).set_raw_payload("private");
-        co_return ruvia::response::text("set");
-    });
-    routes.add("GET", "/session-ids/:space/set-owned", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-        std::string owned(200, 's');
-        const char* const ptr = owned.data();
-        auto& v = ruvia::session(c);
-        v.set_raw_payload(std::move(owned));
-        EXPECT_EQ(v.payload().data(), ptr);
-        co_return ruvia::response::text("set-owned");
-    });
-    routes.add("GET", "/session-ids/:space/clear", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-        ruvia::session(c).clear();
-        co_return ruvia::response::text("clear");
-    });
-    routes.add("GET", "/session-ids/:space/rotate", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-        ruvia::session(c).regenerate();
-        co_return ruvia::response::text("rotate");
-    });
-    routes.add("GET", "/session-ids/b/stale", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-        if (const auto id = c.request().cookie("sid_b")) {
-            (void)co_await ruvia::redis(c).del("sess:a" + std::string(*id));
-        }
-        ruvia::session(c).regenerate();
-        co_return ruvia::response::text("stale");
-    });
-    routes.add("GET", "/session-store", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-        const auto v = co_await ruvia::redis(c).get("sess:" + std::string(c.request().query("id").value_or("")));
-        co_return ruvia::response::text(v ? std::string_view(*v) : "empty");
+    routes.routes([](ruvia::routes& r) {
+        r.add("GET", "/session-ids/:space/read", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+            const auto& v = ruvia::session(c);
+            co_return ruvia::response::text(v.payload().empty() ? "empty" : v.payload());
+        });
+        r.add("GET", "/session-ids/:space/set", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+            ruvia::session(c).set_raw_payload("private");
+            co_return ruvia::response::text("set");
+        });
+        r.add("GET", "/session-ids/:space/set-owned", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+            std::string owned(200, 's');
+            const char* const ptr = owned.data();
+            auto& v = ruvia::session(c);
+            v.set_raw_payload(std::move(owned));
+            EXPECT_EQ(v.payload().data(), ptr);
+            co_return ruvia::response::text("set-owned");
+        });
+        r.add("GET", "/session-ids/:space/clear", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+            ruvia::session(c).clear();
+            co_return ruvia::response::text("clear");
+        });
+        r.add("GET", "/session-ids/:space/rotate", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+            ruvia::session(c).regenerate();
+            co_return ruvia::response::text("rotate");
+        });
+        r.add("GET", "/session-ids/b/stale", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+            if (const auto id = c.request().cookie("sid_b")) {
+                (void)co_await ruvia::redis(c).del("sess:a" + std::string(*id));
+            }
+            ruvia::session(c).regenerate();
+            co_return ruvia::response::text("stale");
+        });
+        r.add("GET", "/session-store", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+            const auto v = co_await ruvia::redis(c).get("sess:" + std::string(c.request().query("id").value_or("")));
+            co_return ruvia::response::text(v ? std::string_view(*v) : "empty");
+        });
     });
 }
 
@@ -250,10 +252,12 @@ TEST(Ruvia, session_ids_isolate_prefixes_and_preserve_fixed_length_lifecycle) {
             r.use_at<ruvia::redis_session_middleware>({.prefix_ = "/session-test"}, ruvia::redis_session_config{.session_ = {.cookie_name_ = "ruvia_session"}})
                 .use_at<ruvia::redis_session_middleware>({.prefix_ = "/session-ids/a"}, ruvia::redis_session_config{.key_prefix_ = "sess:", .session_ = {.cookie_name_ = "sid_a"}})
                 .use_at<ruvia::redis_session_middleware>({.prefix_ = "/session-ids/b"}, ruvia::redis_session_config{.key_prefix_ = "sess:a", .session_ = {.cookie_name_ = "sid_b"}});
-            r.add("GET", "/session-test/same-name-cookie", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                const std::array cookies{ruvia::set_cookie_options{.name_ = "ruvia_session", .value_ = "handler"}};
-                ruvia::session(c).clear();
-                co_return ruvia::response::text("ok", {.cookies_ = cookies});
+            r.routes([](ruvia::routes& rt) {
+                rt.add("GET", "/session-test/same-name-cookie", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+                    const std::array cookies{ruvia::set_cookie_options{.name_ = "ruvia_session", .value_ = "handler"}};
+                    ruvia::session(c).clear();
+                    co_return ruvia::response::text("ok", {.cookies_ = cookies});
+                });
             });
             redis_session_test::add_session_routes(r);
         },

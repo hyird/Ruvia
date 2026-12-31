@@ -13,7 +13,6 @@
 #include "file/static_root_index.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_client_ip.h"
-#include "ruvia/http_cors.h"
 #include "ruvia/http_server.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/rate_limiting.h"
@@ -173,7 +172,15 @@ struct http_server_options final {
             current_ = &generation;
         }
 
-        [[nodiscard]] document_root_binding binding() const noexcept {
+        void bind_standalone(void* target, document_root_binding (*bind)(void*)) noexcept {
+            standalone_target_ = target;
+            standalone_bind_ = bind;
+        }
+
+        [[nodiscard]] document_root_binding binding() const {
+            if (standalone_bind_ != nullptr) {
+                return standalone_bind_(standalone_target_);
+            }
             return current_ == nullptr ? document_root_binding::none() : document_root_binding::configured(*current_);
         }
 
@@ -183,6 +190,8 @@ struct http_server_options final {
 
         static_root_publisher* publisher_{nullptr};
         document_root_generation* current_{nullptr};
+        void* standalone_target_{nullptr};
+        document_root_binding (*standalone_bind_)(void*){nullptr};
     };
 
     // The validated host configuration, one copy per worker.
@@ -201,7 +210,6 @@ struct http_server_options final {
     // connections (shared no-context-takeover deflate) borrow it; worker-thread
     // synchronous use only.
     worker_codecs* codecs_{nullptr};
-    std::optional<http_cors_policy> cors_{};
     document_root_state document_root_{};
     // Peers whose forwarding headers may be believed. Empty by default, so an
     // unconfigured server treats every direct peer as the client.
@@ -232,14 +240,11 @@ struct http_server_options final {
     request_stream_callback_ref request_stream_{};
     std::optional<rate_limit_config> rate_limit_{};
 
-    // Validates the whole aggregate, including its compression and CORS
-    // policies, before publishing any of it.
+    // Validates the whole aggregate, including its compression policy, before
+    // publishing any of it.
     void set_server(server_config config);
     [[nodiscard]] const compression_config* compression() const noexcept {
         return server_.compression_ ? &*server_.compression_ : nullptr;
-    }
-    [[nodiscard]] const http_cors_policy* cors() const noexcept {
-        return cors_ ? &*cors_ : nullptr;
     }
     void set_trusted_proxies(const trusted_proxy_config& config);
     void clear_trusted_proxies() noexcept {

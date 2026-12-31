@@ -43,7 +43,7 @@ public:
 
 void transaction_routes(ruvia::routes& r) {
     r.get("/ready", &transaction_controller::ready);
-    r.get("/limited", &transaction_controller::ready, ruvia::rate_limit<1, 600000>{});
+    r.get("/limited", &transaction_controller::ready, ruvia::rate_limit({.max_requests_ = 1, .window_ = std::chrono::milliseconds(600000)}));
 }
 
 ruvia::task<void> serve_connection(ruvia::server_connection& conn) {

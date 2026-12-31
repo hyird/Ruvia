@@ -34,8 +34,6 @@ enum class blocking_cancellation : std::uint8_t {
 
 class context;
 class env;
-class http_client;
-class http_executor;
 class request_io_metrics;
 class request_stream;
 class upgraded_context;
@@ -181,9 +179,6 @@ public:
         return static_cast<registry_type*>(find_registry(type_key<registry_type>()));
     }
 
-    [[nodiscard]] http_executor http_client(capability_scope& capability_scope, const stop_token& stop_token) const;
-    [[nodiscard]] http_executor http_client(std::string_view alias, capability_scope& capability_scope, const stop_token& stop_token) const;
-
 private:
     friend class const_worker_services;
     friend class worker_services;
@@ -252,9 +247,6 @@ public:
     }
 
     [[nodiscard]] const ruvia::env& env() const noexcept;
-
-    [[nodiscard]] http_executor http_client() const;
-    [[nodiscard]] http_executor http_client(std::string_view alias) const;
 
     [[nodiscard]] constexpr worker_client_registry_view client_registries() const noexcept {
         return clients_;
@@ -391,9 +383,6 @@ public:
         return base_.env();
     }
 
-    [[nodiscard]] http_executor http_client() const;
-    [[nodiscard]] http_executor http_client(std::string_view alias) const;
-
     [[nodiscard]] constexpr worker_client_registry_view client_registries() const noexcept {
         return base_.client_registries();
     }
@@ -506,21 +495,16 @@ public:
     template <blocking_callable callable_type, std::same_as<blocking_cancellation> cancellation_type>
     task<blocking_result<std::invoke_result_t<callable_type&>>> run_blocking_joined(callable_type, cancellation_type, operation_options = {}) const&& = delete;
 
-    // The application's env; an empty one when the host has none.
+    // The host's env; an empty one when the host has none.
     [[nodiscard]] const ruvia::env& env() const& noexcept RUVIA_LIFETIMEBOUND {
         return services().env();
     }
     const ruvia::env& env() const&& = delete;
 
-    // Defined in the library and instantiated there for every host.
-    [[nodiscard]] http_executor http_client() const& RUVIA_LIFETIMEBOUND;
-    [[nodiscard]] http_executor http_client(std::string_view alias) const& RUVIA_LIFETIMEBOUND;
-    http_executor http_client() const&& = delete;
-    http_executor http_client(std::string_view) const&& = delete;
-
     // Exposes the host's worker_services view so capability extensions (such as
-    // ruvia::db, ruvia::redis, or downstream worker clients) bind to this
-    // host's operation lifetime, cancellation token, and request I/O metrics.
+    // ruvia::http, ruvia::db, ruvia::redis, or downstream worker clients) bind
+    // to this host's operation lifetime, cancellation token, and request I/O
+    // metrics.
     [[nodiscard]] ruvia::worker_services worker_services() & noexcept RUVIA_LIFETIMEBOUND {
         return services();
     }

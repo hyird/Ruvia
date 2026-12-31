@@ -273,7 +273,6 @@ private:
 
     friend class ::ruvia::router;
     enum class phase : std::uint8_t { editable,
-        registering,
         freezing,
         frozen };
 
@@ -378,40 +377,20 @@ detail::router_state& router::editable_state() {
     return *state_;
 }
 
-detail::route_registration_sink router::registration_sink() noexcept {
-    return detail::route_registration_sink(
-        state_->routes_,
-        detail::route_registration_hooks{
-            .context_ = state_.get(),
-            .require_editable_ =
-                [](void* raw) {
-        static_cast<detail::router_state*>(raw)->require_editable();
-    },
-            .begin_register_ =
-                [](void* raw) {
-        auto& state = *static_cast<detail::router_state*>(raw);
-        state.require_editable();
-        state.phase_ = detail::router_state::phase::registering;
-    },
-            .end_register_ =
-                [](void* raw) noexcept {
-        static_cast<detail::router_state*>(raw)->phase_ = detail::router_state::phase::editable;
-    },
-        });
-}
-
 ::ruvia::router& ::ruvia::router::apply_routes(route_configurator configure) & {
     auto& state = editable_state();
     if (!configure) {
         throw std::invalid_argument("route configurator must not be empty");
     }
     detail::route_collection staged;
-    {
-        [[maybe_unused]] auto guard = registration_sink().make_guard();
-        auto builder = detail::routes_access::make(staged);
-        configure(builder);
-    }
+    auto builder = detail::routes_access::make(staged);
+    configure(builder);
     state.routes_.merge_from(std::move(staged));
+    return *this;
+}
+
+::ruvia::router& ::ruvia::router::clear_routes() & {
+    editable_state().routes_.clear();
     return *this;
 }
 

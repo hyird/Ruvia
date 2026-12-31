@@ -345,8 +345,10 @@ TEST(Ruvia, document_root_publisher_mounts_independently_onto_standalone_router_
         ruvia::static_root_publisher moved_src(publisher), moved_dst(std::move(moved_src));
         EXPECT_FALSE(moved_src.valid());
         EXPECT_THROW(r.set_static_root(moved_src), std::invalid_argument);
-        r.get("/api/ping", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
-            co_return ruvia::response::text("pong");
+        r.routes([](ruvia::routes& routes) {
+            routes.get("/api/ping", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
+                co_return ruvia::response::text("pong");
+            });
         });
         r.set_static_root(std::move(moved_dst));
     },

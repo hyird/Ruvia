@@ -771,7 +771,7 @@ template <typename adapter_type>
         };
         request_stream_control stream_control{.reset_ = reset_request, .priority_ = request_priority};
         const auto& resolution = stream.resolution();
-        http_response_tail tail(request, request_start, options.cors());
+        http_response_tail tail(request, request_start);
         const multiplexed_stream_signal::observation_scope observation(signal, tail.send_tracker());
         multiplexed_request_io io(adapter, services, stream_control);
         auto& request_services = io.services_;

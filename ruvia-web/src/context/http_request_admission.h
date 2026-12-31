@@ -144,10 +144,10 @@ private:
 // the access-log record of the committed status.
 class http_response_tail final {
 public:
-    http_response_tail(const http_request& request, std::chrono::steady_clock::time_point start, const http_cors_policy* host_cors) noexcept :
+    http_response_tail(const http_request& request, std::chrono::steady_clock::time_point start) noexcept :
         request_(&request),
         start_(start),
-        cors_policy_(request, host_cors) {}
+        cors_policy_(request) {}
 
     http_response_tail(const http_response_tail&) = delete;
     http_response_tail& operator=(const http_response_tail&) = delete;

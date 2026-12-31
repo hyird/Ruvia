@@ -361,18 +361,18 @@ public:
 
 void constrained_routes(ruvia::routes& r) {
     r.get("/api/v1/user/order/detail", &constrained_routes_controller::ordinary);
-    auto admin_group = r.group("/api/v1/:admin/order", ruvia::where<"admin", constrained_routes_controller::admin>{});
+    auto admin_group = r.group("/api/v1/:admin/order", ruvia::where("admin", constrained_routes_controller::admin));
     admin_group.post("/detail", &constrained_routes_controller::manage);
     admin_group.get("/fetch", &constrained_routes_controller::manage);
-    admin_group.get("/items/:id", &constrained_routes_controller::manage, ruvia::where<"id", constrained_routes_controller::item>{});
-    r.get("/guarded-shapes/:admin", &constrained_routes_controller::manage, ruvia::where<"admin", constrained_routes_controller::admin>{});
+    admin_group.get("/items/:id", &constrained_routes_controller::manage, ruvia::where("id", constrained_routes_controller::item));
+    r.get("/guarded-shapes/:admin", &constrained_routes_controller::manage, ruvia::where("admin", constrained_routes_controller::admin));
     r.get("/guarded-shapes/:other", &constrained_routes_controller::ordinary);
     r.get("/guarded-shapes/console", &constrained_routes_controller::ordinary);
-    r.get("/guarded-tail/:admin/:id", &constrained_routes_controller::manage, ruvia::where<"admin", constrained_routes_controller::admin>{}, ruvia::where<"id", constrained_routes_controller::item>{});
-    r.get("/guarded-tail/:admin/*", &constrained_routes_controller::tail, ruvia::where<"*", constrained_routes_controller::public_tail>{});
+    r.get("/guarded-tail/:admin/:id", &constrained_routes_controller::manage, ruvia::where("admin", constrained_routes_controller::admin), ruvia::where("id", constrained_routes_controller::item));
+    r.get("/guarded-tail/:admin/*", &constrained_routes_controller::tail, ruvia::where("*", constrained_routes_controller::public_tail));
     r.get("/guarded-tail/*", &constrained_routes_controller::tail);
-    r.get("/guard-test/*", &constrained_routes_controller::tail, ruvia::where<"*", constrained_routes_controller::public_tail>{});
-    r.get("/guard-failure/:admin", &constrained_routes_controller::manage, ruvia::where<"admin", constrained_routes_controller::unavailable>{});
+    r.get("/guard-test/*", &constrained_routes_controller::tail, ruvia::where("*", constrained_routes_controller::public_tail));
+    r.get("/guard-failure/:admin", &constrained_routes_controller::manage, ruvia::where("admin", constrained_routes_controller::unavailable));
     r.get("/guard-failure/*", &constrained_routes_controller::tail);
 }
 
@@ -658,7 +658,7 @@ ruvia::task<void> adopt_read_prefix(ruvia::http_server& server, asio::ip::tcp::a
     if (read.code()) {
         throw std::system_error(read.code());
     }
-    server.adopt({.address_ = "127.0.0.1", .port_ = acc.local_endpoint().port()}, socket.release(), {.prefix_ = prefix, .remote_ = remote});
+    co_await server.adopt({.address_ = "127.0.0.1", .port_ = acc.local_endpoint().port()}, socket.release(), {.prefix_ = prefix, .remote_ = remote});
 }
 
 void expect_closed_empty(asio::ip::tcp::socket& peer) {
@@ -840,8 +840,7 @@ TEST(Ruvia, adopted_prefix_split_tlvs_http_raw_tls_and_inbound_budget_accounting
             co_await s.start();
         }(srv, h_acc.local_endpoint().port(), c_acc.local_endpoint().port()));
         const auto adopt = [](ruvia::http_server& s, ruvia::listener_endpoint ep, ruvia::native_socket fd, std::string b) -> ruvia::task<void> {
-            s.adopt(ep, fd, {.prefix_ = ruvia::as_bytes(std::string_view(b))});
-            co_return;
+            co_await s.adopt(ep, fd, {.prefix_ = ruvia::as_bytes(std::string_view(b))});
         };
         const ruvia::listener_endpoint h_ep{.address_ = "127.0.0.1", .port_ = h_acc.local_endpoint().port()}, c_ep{.address_ = "127.0.0.1", .port_ = c_acc.local_endpoint().port()};
 
@@ -887,7 +886,7 @@ TEST(Ruvia, standalone_dispatch_proxy_rate_limit_and_cross_host_listener_validat
 
     ruvia::http_server absent(rt.loop_, {}), raw_only(rt.loop_, {.connection_ = &echo}), mismatch(rt.loop_, {.request_stream_ = &identify});
     for (auto* s : {&absent, &raw_only}) {
-        EXPECT_THROW(rt.run(start(*s, {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port()}})), std::invalid_argument);
+        EXPECT_THROW(rt.run(start(*s, {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port(), .dispatch_ = ruvia::http_dispatch::request_stream}})), std::invalid_argument);
         rt.run(s->shutdown());
     }
     EXPECT_THROW(rt.run(start(mismatch, {.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = port.endpoint().port()}})), std::invalid_argument);
@@ -896,9 +895,11 @@ TEST(Ruvia, standalone_dispatch_proxy_rate_limit_and_cross_host_listener_validat
     std::unique_ptr<ruvia::http_server> rl_srv;
     rt.run([](ruvia::worker_ref loop, std::unique_ptr<ruvia::http_server>& target, std::uint16_t p) -> ruvia::task<void> {
         auto routes = std::make_shared<ruvia::router>(loop);
-        routes->use<ruvia::rate_limit<1, 60000>>();
-        routes->add("GET", "/", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
-            co_return ruvia::response::text("allowed");
+        routes->use(ruvia::rate_limit({.max_requests_ = 1, .window_ = std::chrono::minutes(1)}));
+        routes->routes([](ruvia::routes& r) {
+            r.add("GET", "/", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
+                co_return ruvia::response::text("allowed");
+            });
         });
         routes->freeze();
         target = std::make_unique<ruvia::http_server>(loop, ruvia::http_server_callbacks{.request_stream_ = [routes](ruvia::request_stream& s) {

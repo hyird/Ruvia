@@ -204,8 +204,7 @@ ruvia::task<void> start_single_service(ruvia::http_server* s, ruvia::listen_conf
     co_await s->start();
 }
 ruvia::task<void> adopt_single_sock(ruvia::http_server* s, ruvia::listener_endpoint ep, ruvia::native_socket fd) {
-    s->adopt(ep, fd);
-    co_return;
+    co_await s->adopt(ep, fd);
 }
 
 TEST(Ruvia, independent_group_stages_before_loops_applies_proxies_and_rolls_back_failures) {
@@ -879,8 +878,10 @@ TEST(Ruvia, independent_group_factory_builds_per_worker_routers_and_rolls_back_o
         EXPECT_TRUE(w.is_current());
         built.push_back(w.id());
         auto routes = std::make_unique<ruvia::router>(w);
-        routes->add("GET", "/who", [id = w.id()](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
-            co_return ruvia::response::text(std::to_string(id));
+        routes->routes([id = w.id()](ruvia::routes& r) {
+            r.add("GET", "/who", [id](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
+                co_return ruvia::response::text(std::to_string(id));
+            });
         });
         routes->freeze();
         return ruvia::http_server_callbacks{.request_stream_ = [r = std::move(routes)](ruvia::request_stream& s) {

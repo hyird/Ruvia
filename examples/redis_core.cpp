@@ -211,16 +211,16 @@ void redis_core_routes(routes& r) {
 
     auto streams_group = r.group("/streams");
     streams_group.post("/setup", &streams_controller::setup);
-    streams_group.post("/publish", &streams_controller::publish, body_limit<4096>{});
+    streams_group.post("/publish", &streams_controller::publish, body_limit{4096});
     streams_group.get("/consume", &streams_controller::consume);
 
     auto pubsub_group = r.group("/pubsub");
-    pubsub_group.post("/publish", &pubsub_controller::publish, body_limit<4096>{});
+    pubsub_group.post("/publish", &pubsub_controller::publish, body_limit{4096});
     pubsub_group.get("/events", &pubsub_controller::events);
 
     auto session_group = r.group("/session");
     session_group.get("/", &session_controller::read);
-    session_group.post("/", &session_controller::write, body_limit<1024>{});
+    session_group.post("/", &session_controller::write, body_limit{1024});
     session_group.post("/rotate", &session_controller::rotate);
     session_group.post("/clear", &session_controller::clear);
 }

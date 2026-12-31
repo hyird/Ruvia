@@ -102,9 +102,9 @@ static_assert(!accepts_header_model<colliding_header_wire_input>);
 static_assert(!accepts_header_model<colliding_header_alias_input>);
 
 template <typename cb, typename... mods>
-concept accepts_post = requires(ruvia::router& r, cb fn) { r.template post<mods...>("/", fn); };
+concept accepts_post = requires(ruvia::routes& r, cb fn) { r.template post<mods...>("/", fn); };
 template <typename cb, typename... mods>
-concept accepts_get = requires(ruvia::router& r, cb fn) { r.template get<mods...>("/", fn); };
+concept accepts_get = requires(ruvia::routes& r, cb fn) { r.template get<mods...>("/", fn); };
 template <typename req>
 concept has_unchecked_model_lookup = requires(req r) { r.template validated<patch_item_input>(); };
 
@@ -216,8 +216,8 @@ void binding_routes(ruvia::routes& r) {
     r.get("/headers/strict", &binding_controller::read_header, ruvia::header_model<header_only_input, reject_unknown_limits>{});
     r.post("/form/strict", &binding_controller::echo, ruvia::form_body<request_binding_body, reject_unknown_form, status::unprocessable_content>{});
     r.post("/conditional/either", &binding_controller::read_either);
-    r.post("/input", &binding_controller::strict_nested, ruvia::body_limit<128>{}, ruvia::request_input<nested_model_envelope, input_options, status::unprocessable_content>{});
-    r.post("/manual/input", &binding_controller::manual_input, ruvia::body_limit<128>{});
+    r.post("/input", &binding_controller::strict_nested, ruvia::body_limit{128}, ruvia::request_input<nested_model_envelope, input_options, status::unprocessable_content>{});
+    r.post("/manual/input", &binding_controller::manual_input, ruvia::body_limit{128});
     r.post("/manual/options", &binding_controller::invalid_options);
     r.post("/query/input", &binding_controller::query_input, ruvia::query_model<nested_model_envelope, query_input_options, status::unprocessable_content>{}, ruvia::json_body<request_binding_body>{});
 }
