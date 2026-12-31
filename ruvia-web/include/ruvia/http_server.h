@@ -73,8 +73,8 @@ class listener_controls {
 public:
     // Compiles `configs` and takes custody of inherited sockets at the call.
     // An endpoint a listener already serves throws std::invalid_argument.
-    // TLS and route preparation use caller's blocking pool; owner threads bind or
-    // adopt the sockets. Returns once every worker prepared the whole batch;
+    // TLS and first-route compilation use caller's blocking pool. Owner threads
+    // bind sockets and construct route instances. Returns once all are ready;
     // nothing accepts before activate(). Any failure rolls the whole batch
     // back. One configuration is a one-element span.
     [[nodiscard]] task<prepared_listener> prepare_listeners(worker_ref caller, argument_list<listen_config> configs) &;
@@ -188,6 +188,7 @@ public:
     // credentials; start() loads credentials and checks required callbacks.
     // append_listener(config) appends one staged listener; set_listeners()
     // replaces staged listeners; clear_listeners() clears staged listeners.
+    // These do not replace or clear services staged for adopt().
     // Runtime additions use add_listener().
     derived_type& append_listener(listen_config config) & RUVIA_LIFETIMEBOUND;
     derived_type& set_listeners(argument_list<listen_config> configs) & RUVIA_LIFETIMEBOUND;
@@ -196,7 +197,8 @@ public:
     // Before start only: assembles domain route declarations
     // (`void(ruvia::routes&)`) served by this host. Each worker constructs and
     // owns its own controller and middleware instances on its own event loop.
-    // Cannot be combined with a custom `http_server_callbacks::request_stream_`.
+    // HTTP services default to these routes; select http_dispatch::request_stream
+    // explicitly on services that should use a custom callback instead.
     template <detail::route_configurator_callable fn_type>
     derived_type& routes(fn_type&& configure) & RUVIA_LIFETIMEBOUND {
         auto&& ref = configure;
@@ -253,6 +255,8 @@ public:
     [[nodiscard]] task<prepared_listener> prepare_listeners(argument_list<listen_config> configs) &;
     [[nodiscard]] task<void> add_listener(listen_config config) &;
     // Stages or adds a TCP/TLS service without binding a listening socket.
+    // Before start(), reserves endpoints only; the final route configuration,
+    // required callbacks and credentials are resolved by start().
     // Its TCP endpoints identify it for adopt(); HTTP/3, inherited listeners and
     // automatic redirects require append_listener() / set_listeners() instead.
     [[nodiscard]] task<void> add_connection_service(listen_config config) &;
@@ -320,13 +324,12 @@ using http_server_callbacks_factory = move_only_function<http_server_callbacks(c
 //
 // Each member serves its connections with its own callbacks, which the
 // factory builds -- for example a per-worker router that the request_stream_
-// callback dispatches to. The first start() or add_connection_service() builds
-// callbacks once per member, in member order, on each member's own loop
-// thread before preparing any listener (never concurrently). It destroys the
-// factory before that first operation completes or fails. Every member must
-// set the same callback members (presence, not targets), or the operation
-// throws std::invalid_argument. Shared thread-safe targets remain supported.
-// A throwing factory fails that operation and closes every member; callbacks
+// callback dispatches to. Only start() builds callbacks, once per member, in
+// member order, on each member's own loop thread before preparing any listener
+// (never concurrently). It destroys the factory before returning or throwing.
+// Every member must set the same callback members (presence, not targets), or
+// start() throws std::invalid_argument. Shared thread-safe targets are allowed.
+// A throwing factory fails start() and closes every member; callbacks
 // already built retire on their own loops after their sessions, as at shutdown.
 class http_server_group final : public listener_controls, public standalone_host_configuration<http_server_group> {
 public:
@@ -338,6 +341,7 @@ public:
     http_server_group(http_server_group&&) = delete;
     http_server_group& operator=(http_server_group&&) = delete;
 
+    // As http_server::add_connection_service(); does not seal configuration.
     [[nodiscard]] task<void> add_connection_service(worker_ref caller, listen_config config) &;
     // Ensures every member's callbacks are built, then prepares every worker
     // before opening any listener; failure rolls back the whole host without

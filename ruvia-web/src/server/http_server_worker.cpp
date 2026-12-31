@@ -18,18 +18,8 @@
 #include "server/http_server_internal.h"
 
 namespace ruvia::detail {
-namespace {
 
-http_server_options standalone_options(const server_config& config, std::size_t count) {
-    http_server_options options;
-    options.set_server(config);
-    options.worker_count_ = count;
-    return options;
-}
-
-}  // namespace
-
-http_server_state::http_server_state(event_loop_ref loop, const server_config& config, std::size_t index, std::size_t count
+http_server_state::http_server_state(event_loop_ref loop, const http_server_options& options, std::size_t index
 #if defined(RUVIA_ENABLE_HTTP3)
     ,
     std::shared_ptr<http3_worker_directory> directory
@@ -37,11 +27,11 @@ http_server_state::http_server_state(event_loop_ref loop, const server_config& c
     ) :
     loop_(require_loop(std::move(loop))),
     worker_(loop_.worker()),
-    options_(standalone_options(config, count)),
+    options_(options),
     inbound_budget_(options_.server_.max_inbound_buffer_bytes_per_worker_),
     tasks_(worker_),
-    capabilities_(loop_, {}, options_, route_table::empty()),
-    connections_(asio_context(loop_), worker_, route_table::empty(), capabilities_, options_, token_, phase_, tasks_, {}, {.target_ = this, .invoke_ = &fail}, index
+    capabilities_(loop_, {}, options_),
+    connections_(asio_context(loop_), worker_, routes_, capabilities_, options_, token_, phase_, tasks_, {}, {.target_ = this, .invoke_ = &fail}, index
 #if defined(RUVIA_ENABLE_HTTP3)
         ,
         {.directory_ = directory.get(), .worker_index_ = index}
@@ -140,7 +130,7 @@ void http_server_state::fail(void* target, const std::exception_ptr& error) noex
     fail_server_group(self.group_, error);
 }
 
-task<void> http_server_state::prepare_start_owned(std::shared_ptr<http_server_state> self, std::span<const listener_entry> entries, http_server_listener_sessions prepared) {
+task<void> http_server_state::prepare_start_owned(std::shared_ptr<http_server_state> self, const compiled_route_plan* plan, std::span<const listener_entry> entries, http_server_listener_sessions prepared) {
     self->require_current();
     (void)self->mark_worker_touched();
     self->require_open();
@@ -152,7 +142,8 @@ task<void> http_server_state::prepare_start_owned(std::shared_ptr<http_server_st
     self->phase_ = http_server_worker_state::running;
     std::exception_ptr failure;
     try {
-        self->connections_.prepare();
+        self->connections_.prepare(plan);
+        self->require_open();
         self->connections_.prepare_listeners(entries, std::move(prepared)
 #if defined(RUVIA_ENABLE_HTTP3)
                                                           ,
@@ -298,6 +289,7 @@ task<void> http_server_state::cleanup([[maybe_unused]] http_server_group_state& 
         }
     }
     connections_.retire_tls();
+    routes_.reset();
     // Drivers borrow through options_. Unlink them before running any
     // user-owned callback destructors on this worker.
     {

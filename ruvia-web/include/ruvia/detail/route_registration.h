@@ -149,8 +149,8 @@ struct staged_route final {
 class route_collection final {
 public:
     route_collection() = default;
-    route_collection(const route_collection&) = default;
-    route_collection& operator=(const route_collection&) = default;
+    route_collection(const route_collection&) = delete;
+    route_collection& operator=(const route_collection&) = delete;
     route_collection(route_collection&&) noexcept = default;
     route_collection& operator=(route_collection&&) noexcept = default;
 

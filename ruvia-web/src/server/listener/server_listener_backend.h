@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -18,6 +19,7 @@
 #include <asio/ip/tcp.hpp>
 
 #include "host/runtime_control.h"
+#include "routing/route_table.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http_server.h"
@@ -50,6 +52,30 @@
 namespace ruvia::detail {
 
 using listener_control_list = std::vector<move_only_function<void()>>;
+
+// Frozen host inputs. The control gate and its runtime pin cover the full
+// preparation, including destruction of blocking work and worker rollback.
+struct listener_run final {
+    listener_validation_options validation_;
+    std::chrono::steady_clock::time_point key_origin_;
+    bool observe_client_hello_;
+    const route_collection* routes_;
+    const app_configuration& configuration_;
+    compiled_route_plan_ptr_type& active_plan_;
+};
+
+struct listener_resources final {
+    std::vector<http_server_listener_sessions> sessions_;
+    compiled_route_plan_ptr_type plan_;
+};
+
+struct listener_candidate final {
+    std::vector<listener_entry> entries_;
+    listener_resources resources_;
+};
+
+[[nodiscard]] listener_resources prepare_listener_resources(std::span<listener_entry> entries, const listener_run& run);
+[[nodiscard]] task<listener_candidate> prepare_listener_addition(worker_ref caller, owned_listen_configs input, listener_run run);
 
 // run_blocking can stop delivering before its callable finishes. A separate
 // receipt joins actual execution and destruction so no accepted preparation or
@@ -225,6 +251,9 @@ struct listener_decision final {
 
     template <typename owner_type>
     void apply(owner_type& owner, const std::shared_ptr<void>& receipt) const noexcept {
+        if constexpr (std::same_as<owner_type, worker_connections>) {
+            owner.decide_routes(commit_);
+        }
         for (std::size_t i = 0; i < count_; ++i) {
             if (commit_) {
                 owner.open_listener(first_slot_ + i);
@@ -391,19 +420,28 @@ protected:
 
     static task<void> run_install(std::shared_ptr<derived_type> self, worker_ref caller, owned_listen_configs input, std::shared_ptr<prepared_listener_state> transaction, std::optional<asio::ip::tcp::endpoint> target, listener_remove_options options) {
         const auto serialized = co_await self->control_gate().acquire(caller);
-        co_await install_listeners(*self, std::move(caller), std::move(input), false, std::move(transaction), target, options);
+        co_await install_listeners(*self, std::move(caller), std::move(input), std::move(transaction), target, options);
     }
 
-    static task<void> install_listeners(derived_type& self, worker_ref caller, owned_listen_configs input, bool external, std::shared_ptr<prepared_listener_state> transaction, std::optional<asio::ip::tcp::endpoint> target = {}, listener_remove_options options = {}) {
+    static task<void> install_listeners(derived_type& self, worker_ref caller, owned_listen_configs input, std::shared_ptr<prepared_listener_state> transaction, std::optional<asio::ip::tcp::endpoint> target = {}, listener_remove_options options = {}) {
         auto pin = self.pin_running_runtime("listeners can be installed only while the host is running");
+        if (!caller.accepting()) {
+            throw std::logic_error("listener control caller is stopping");
+        }
         auto& catalog = self.catalog();
         const auto* previous = target ? std::addressof(*catalog.find(*target)) : nullptr;
         catalog.check_conflict(input, previous);
-        auto candidate = co_await self.prepare_addition_candidate(pin, caller, std::move(input), external);
+        const auto run = self.listener_settings(pin);
+        auto candidate = co_await prepare_listener_addition(caller, std::move(input), run);
         if (!caller.accepting() || !self.backend_running()) {
             throw std::logic_error("listener control is stopping");
         }
         auto& entries = candidate.entries_;
+#if defined(RUVIA_ENABLE_HTTP3)
+        if constexpr (requires { pin.ensure_http3_directory(entries); }) {
+            pin.ensure_http3_directory(entries);
+        }
+#endif
         listener_decision decision{.count_ = entries.size(), .options_ = options};
         if (previous) {
             decision.retired_slot_ = previous->slot_;
@@ -420,13 +458,17 @@ protected:
         build_worker_listener_controls(prepare_controls, worker_count, prepared_completion, [&pin, &candidate, &workers](std::size_t worker_index) {
             auto& connections = pin.connections(worker_index);
             workers[worker_index].enlist(connections);
-            auto sessions = candidate.sessions_.empty() ? http_server_listener_sessions{} : std::move(candidate.sessions_[worker_index]);
+            auto& resources = candidate.resources_;
+            auto sessions = resources.sessions_.empty() ? http_server_listener_sessions{} : std::move(resources.sessions_[worker_index]);
             connections.prepare_listeners(candidate.entries_, std::move(sessions)
 #if defined(RUVIA_ENABLE_HTTP3)
                                                                   ,
                 pin.http3_directory()
 #endif
             );
+            if (resources.plan_) {
+                connections.prepare_routes(*resources.plan_);
+            }
         });
         std::size_t prepare_targets = worker_count;
 #if defined(_WIN32)
@@ -434,7 +476,7 @@ protected:
         std::optional<listener_publication> switch_acceptor;
         std::optional<listener_publication> retire_workers;
         move_only_function<void()> prepare_acceptor;
-        if (!external) {
+        if (!entries.front().external_) {
             ++prepare_targets;
             switch_acceptor.emplace(caller);
             if (decision.retired_slot_) {
@@ -491,6 +533,9 @@ protected:
         if (!failure) {
             for (auto& entry : entries) {
                 entry.release_run_resources();
+            }
+            if (candidate.resources_.plan_) {
+                run.active_plan_ = std::move(candidate.resources_.plan_);
             }
             catalog.commit(entries, decision.retired_slot_);
             decision.commit_ = true;

@@ -90,7 +90,7 @@ void standalone_host_configuration<derived_type>::request_stop() & noexcept {
 http_server::http_server(event_loop_ref loop) :
     http_server(std::move(loop), http_server_callbacks{}, server_config{}) {}
 http_server::http_server(event_loop_ref loop, http_server_callbacks callbacks, server_config config) :
-    state_(std::make_shared<detail::http_server_group_state>(std::span<const event_loop_ref>(&loop, 1), single_callbacks(std::move(callbacks)), config)) {
+    state_(std::make_shared<detail::http_server_group_state>(std::span<const event_loop_ref>(&loop, 1), single_callbacks(std::move(callbacks)), std::move(config))) {
     state_->bind_stop();
 }
 http_server::~http_server() {
@@ -185,7 +185,7 @@ http_server_group::http_server_group(argument_list<event_loop_ref> loops) :
         return http_server_callbacks{};
     }, server_config{}) {}
 http_server_group::http_server_group(argument_list<event_loop_ref> loops, http_server_callbacks_factory callbacks, server_config config) :
-    http_server_group(std::make_shared<detail::http_server_group_state>(loops.span(), std::move(callbacks), config)) {}
+    http_server_group(std::make_shared<detail::http_server_group_state>(loops.span(), std::move(callbacks), std::move(config))) {}
 http_server_group::http_server_group(std::shared_ptr<detail::http_server_group_state> state) :
     listener_controls(detail::http_server_group_state::make_listener_backend(state)),
     state_(std::move(state)) {

@@ -690,10 +690,6 @@ struct routes_access final {
     [[nodiscard]] static routes make(route_collection& collection) noexcept {
         return routes(collection);
     }
-
-    [[nodiscard]] static route_collection& collection(routes& r) noexcept {
-        return r.collection_;
-    }
 };
 
 }  // namespace detail

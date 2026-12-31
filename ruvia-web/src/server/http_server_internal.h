@@ -16,6 +16,7 @@
 #include "capability/worker_capabilities.h"
 #include "context/response_coding_policy.h"
 #include "host/runtime_control.h"
+#include "routing/route_table.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/http_client_ip.h"
 #include "ruvia/http_server.h"
@@ -106,7 +107,7 @@ class http_server_state final : public std::enable_shared_from_this<http_server_
     };
 
 public:
-    http_server_state(event_loop_ref loop, const server_config& config, std::size_t index, std::size_t count
+    http_server_state(event_loop_ref loop, const http_server_options& options, std::size_t index
 #if defined(RUVIA_ENABLE_HTTP3)
         ,
         std::shared_ptr<http3_worker_directory> directory = {}
@@ -131,7 +132,7 @@ private:
     void require_open() const;
     void require_running() const;
     static void fail(void* target, const std::exception_ptr& error) noexcept;
-    [[nodiscard]] static task<void> prepare_start_owned(std::shared_ptr<http_server_state> self, std::span<const listener_entry> entries, http_server_listener_sessions prepared);
+    [[nodiscard]] static task<void> prepare_start_owned(std::shared_ptr<http_server_state> self, const compiled_route_plan* plan, std::span<const listener_entry> entries, http_server_listener_sessions prepared);
     [[nodiscard]] static task<void> close_on_loop_stop(std::weak_ptr<http_server_state> owner);
     void finish_closed() noexcept;
     void subscribe_closed(runtime_control_completion::receipt receipt);
@@ -148,6 +149,7 @@ private:
     stop_token token_{stop_.token()};
     http_server_worker_state phase_{http_server_worker_state::fresh};
     task_group tasks_;
+    route_table routes_;
     worker_capabilities capabilities_;
 #if defined(RUVIA_ENABLE_HTTP3)
     std::shared_ptr<http3_worker_directory> directory_;
@@ -248,12 +250,12 @@ private:
     }
     [[nodiscard]] group_runtime_pin pin_running_runtime(const char*) const;
     [[nodiscard]] bool backend_running() const noexcept;
-    [[nodiscard]] task<listener_candidate> prepare_addition_candidate(group_runtime_pin, worker_ref caller, owned_listen_configs input, bool external);
+    [[nodiscard]] listener_run listener_settings(group_runtime_pin);
 
     [[nodiscard]] task<void> build_callbacks(worker_ref caller);
     template <typename function_type>
     [[nodiscard]] static task<void> control(worker_ref caller, std::shared_ptr<http_server_state> worker, function_type function);
-    [[nodiscard]] static task<void> prepare_worker(worker_ref caller, std::shared_ptr<http_server_state> worker, std::span<const listener_entry> entries, http_server_listener_sessions sessions, http_client_ip_extractor* proxies);
+    [[nodiscard]] static task<void> prepare_worker(worker_ref caller, std::shared_ptr<http_server_state> worker, const compiled_route_plan* plan, std::span<const listener_entry> entries, http_server_listener_sessions sessions, http_client_ip_extractor* proxies);
     [[nodiscard]] static task<void> open_prepared(std::shared_ptr<http_server_group_state> self, worker_ref caller);
     [[nodiscard]] static task<void> start_owned(std::shared_ptr<http_server_group_state> self, worker_ref caller);
     [[nodiscard]] static task<void> add_connection_service_owned(std::shared_ptr<http_server_group_state> self, worker_ref caller, owned_listen_configs input);
@@ -265,6 +267,7 @@ private:
     void require_open() const;
     void require_running() const;
 
+    compiled_route_plan_ptr_type route_plan_;
     std::vector<std::shared_ptr<http_server_state>> workers_;
     http_server_callbacks_factory callbacks_factory_;
 #if defined(RUVIA_ENABLE_HTTP3)
@@ -277,9 +280,9 @@ private:
     runtime_control_gate gate_;
     std::mutex config_mutex_;
     std::vector<std::unique_ptr<owned_listen_configs>> staged_;
+    std::vector<std::unique_ptr<owned_listen_configs>> staged_external_;
     std::optional<std::vector<http_client_ip_extractor>> staged_trusted_proxies_;
-    route_collection staged_routes_;
-    bool routes_configured_{};
+    std::optional<route_collection> staged_routes_;
     bool startup_requested_{};
     std::atomic<bool> closing_{};
     std::mutex failure_mutex_;

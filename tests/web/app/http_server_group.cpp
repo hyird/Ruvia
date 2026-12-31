@@ -13,7 +13,10 @@
 
 #include "request_stream_fixture.h"
 #include "ruvia/connection_info.h"
+#include "ruvia/context.h"
+#include "ruvia/rate_limiting.h"
 #include "ruvia/request_stream.h"
+#include "ruvia/routes.h"
 #include "ruvia/server_connection.h"
 #include "ruvia/streaming.h"
 #if defined(RUVIA_ENABLE_HTTP3)
@@ -274,6 +277,80 @@ TEST(Ruvia, independent_group_adopts_connected_sockets_and_owns_cold_adoption_in
     }
     rt.call0(group.shutdown(rt.w0()));
 }
+
+TEST(Ruvia, independent_group_resolves_staged_adoption_and_listener_dispatch_at_start) {
+    external_loops rt;
+    asio::io_context io;
+    asio::ip::tcp::acceptor acceptor(io, {asio::ip::address_v4::loopback(), 0});
+    const auto port = acceptor.local_endpoint().port();
+    const ruvia::listen_config external{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port}};
+    const auto adopted = [&](ruvia::http_server_group& host, std::size_t worker, std::string_view path) {
+        asio::ip::tcp::socket peer(io);
+        peer.connect(acceptor.local_endpoint());
+        rt.call0(host.adopt(rt.w0(), worker, {.address_ = "127.0.0.1", .port_ = port}, acceptor.accept().release()));
+        return request_on(peer, path);
+    };
+    const auto routes = [](ruvia::routes& r) {
+        r.get("/proxy", [hits = 0](ruvia::buffered_context&) mutable -> ruvia::task<ruvia::http_response> {
+            co_return ruvia::response::text("route-" + std::to_string(++hits));
+        });
+        r.get<ruvia::rate_limit<1, 60000>>("/limited", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
+            co_return ruvia::response::text("allowed");
+        });
+    };
+
+    ruvia::test::tcp_port_reservation stream(io);
+    ruvia::http_server_group group(rt.loops_, &answer_callbacks);
+    rt.call0(group.add_connection_service(rt.w0(), external));
+    EXPECT_THROW(group.set_listeners({external}), std::invalid_argument);
+    group.set_listeners({plain_cfg(stream.endpoint().port())}).clear_listeners();
+    group.append_listener(plain_cfg(stream.endpoint().port())).routes(routes);
+    rt.call0(group.start(rt.w0()));
+    EXPECT_THROW(group.clear_routes(), std::logic_error);
+    EXPECT_NE(request(stream.endpoint().port(), "/proxy").find("127.0.0.1:direct:http"), std::string::npos);
+    for (std::size_t worker = 0; worker < group.worker_count(); ++worker) {
+        EXPECT_TRUE(adopted(group, worker, "/proxy").ends_with("route-1"));
+        EXPECT_TRUE(adopted(group, worker, "/proxy").ends_with("route-2"));
+        EXPECT_TRUE(adopted(group, worker, "/limited").ends_with("allowed"));
+        EXPECT_TRUE(adopted(group, worker, "/limited").starts_with("HTTP/1.1 429 "));
+    }
+    const auto replaced = stream.endpoint().port();
+    rt.call0(group.replace_listener(rt.w0(), {.address_ = "127.0.0.1", .port_ = replaced}, {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = replaced, .dispatch_ = ruvia::http_dispatch::routes}}));
+    EXPECT_TRUE(request(replaced, "/proxy").ends_with("route-3"));
+    rt.call0(group.shutdown(rt.w0()));
+
+    ruvia::http_server_group cleared(rt.loops_, &answer_callbacks);
+    cleared.routes(routes);
+    rt.call0(cleared.add_connection_service(rt.w0(), external));
+    cleared.clear_routes();
+    rt.call0(cleared.start(rt.w0()));
+    EXPECT_NE(adopted(cleared, 0, "/proxy").find("127.0.0.1:direct:http"), std::string::npos);
+    EXPECT_THROW(rt.call0(cleared.add_listener(rt.w0(), {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = replaced, .dispatch_ = ruvia::http_dispatch::routes}})), std::invalid_argument);
+    rt.call0(cleared.shutdown(rt.w0()));
+}
+
+#if defined(RUVIA_ENABLE_HTTP3)
+TEST(Ruvia, independent_group_first_routed_service_shares_tls_and_quic_dispatch) {
+    external_loops rt;
+    asio::io_context io;
+    ruvia::test::tcp_port_reservation raw(io), tls(io);
+    ruvia::test::udp_port_reservation udp(io);
+    const ruvia::test::tls_identity id("routed-group", "DNS:localhost,IP:127.0.0.1");
+    ruvia::http_server_group group(rt.loops_, &answer_callbacks);
+    group.append_listener(plain_cfg(raw.endpoint().port())).routes([](ruvia::routes& r) {
+        r.get("/proxy", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
+            co_return ruvia::response::text("native-route");
+        });
+    });
+    rt.call0(group.start(rt.w0()));
+    ruvia::listen_config config{.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = tls.endpoint().port(), .tls_ = tls_cfg(id), .transport_ = ruvia::http3_service{.port_ = udp.endpoint().port()}}};
+    rt.call0(group.add_listener(rt.w0(), std::move(config)));
+    EXPECT_TRUE(tls_request(io, tls.endpoint(), id).ends_with("native-route"));
+    EXPECT_EQ(ruvia::test::http3_test_client(udp.endpoint(), id.ca_file_, "localhost", 5s).request("GET", "/proxy").body_, "native-route");
+    EXPECT_NE(request(raw.endpoint().port(), "/proxy").find("127.0.0.1:direct:http"), std::string::npos);
+    rt.call0(group.shutdown(rt.w0()));
+}
+#endif
 
 TEST(Ruvia, independent_group_accepts_member_worker_controls_and_coordinates_loop_retirement) {
     external_loops rt;
@@ -887,6 +964,7 @@ TEST(Ruvia, independent_group_factory_builds_per_worker_routers_and_rolls_back_o
         }};
     });
     rt.call0(group.add_connection_service(rt.w0(), {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port}}));
+    EXPECT_TRUE(built.empty());
     rt.call0(group.start(rt.w0()));
     EXPECT_TRUE(built.size() == 2U && built[0] == rt.loops_[0].worker().id() && built[1] == rt.loops_[1].worker().id());
     for (std::size_t idx = 0; idx != group.worker_count(); ++idx) {

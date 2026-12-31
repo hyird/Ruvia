@@ -1,28 +1,25 @@
 #pragma once
 
-#include <cstddef>
-#include <cstdint>
-#include <memory>
-#include <vector>
+#include <optional>
 
 #include "routing/rate_limit.h"
 #include "routing/route_table.h"
 
 namespace ruvia::detail {
 
-enum class route_preparation : std::uint8_t {
-    disabled,
-    startup,
-    first_listener,
-};
+struct http_server_options;
+class worker_capabilities;
 
-struct prepared_routes final {
-    compiled_route_plan_ptr_type plan_;
-    bool enabled_{false};
-    bool needs_route_rate_limiter_{false};
-    std::size_t rate_limit_capacity_{default_rate_limit_capacity_per_worker};
-};
+// The fallible part of binding a plan on one worker. A listener transaction
+// can discard this whole candidate without touching the live dispatch path.
+class prepared_routes final {
+public:
+    prepared_routes(const compiled_route_plan& plan, const http_server_options& options);
+    void publish(route_table& destination, worker_capabilities& capabilities) noexcept;
 
-[[nodiscard]] prepared_routes prepare_routes(const route_collection& routes, const app_configuration& config, std::size_t worker_count, route_preparation preparation);
+private:
+    route_table table_;
+    std::optional<rate_limiter> limiter_;
+};
 
 }  // namespace ruvia::detail

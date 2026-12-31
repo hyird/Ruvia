@@ -11,7 +11,6 @@
 #include <utility>
 #include <vector>
 
-#include "capability/worker_state.h"
 #include "routing/rate_limit.h"
 #include "routing/route_table.h"
 #include "ruvia/app.h"
@@ -135,17 +134,24 @@ void route_collection::merge_from(route_collection&& other) {
     if (other.routes_.empty()) {
         return;
     }
+    if (routes_.empty() && controllers_.empty() && callables_.empty()) {
+        *this = std::move(other);
+        return;
+    }
+    // Reserve the entire batch before publishing any descriptor. A failed
+    // registration must not leave an unreferenced factory in the next plan.
     std::vector<std::size_t> controller_remap;
     controller_remap.reserve(other.controllers_.size());
+    controllers_.reserve(controllers_.size() + other.controllers_.size());
+    const auto callable_offset = callables_.size();
+    callables_.reserve(callable_offset + other.callables_.size());
+    routes_.reserve(routes_.size() + other.routes_.size());
     for (const auto& ctrl : other.controllers_) {
         controller_remap.push_back(ensure_controller(ctrl));
     }
-    const auto callable_offset = callables_.size();
-    callables_.reserve(callable_offset + other.callables_.size());
     for (auto& callable : other.callables_) {
         callables_.push_back(std::move(callable));
     }
-    routes_.reserve(routes_.size() + other.routes_.size());
     for (auto& route : other.routes_) {
         if (route.is_controller_) {
             route.target_slot_ = controller_remap[route.target_slot_];
@@ -161,49 +167,6 @@ void route_collection::clear() noexcept {
     routes_.clear();
     callables_.clear();
     controllers_.clear();
-}
-
-controller_store::controller_store(const compiled_route_plan& plan, bool multi_worker) :
-    controller_store() {
-    const auto controller_list = plan.controllers();
-    const auto callable_list = plan.callables();
-    controllers_.reserve(controller_list.size());
-    for (const auto& descriptor : controller_list) {
-        controllers_.emplace_back(descriptor.create_(), descriptor.destroy_);
-    }
-    callable_ptrs_.reserve(callable_list.size());
-    owned_callables_.reserve(callable_list.size());
-    for (const auto& descriptor : callable_list) {
-        if (descriptor.multi_worker_safe()) {
-            auto& created = owned_callables_.emplace_back(descriptor.create_(descriptor.prototype_.get()), descriptor.destroy_);
-            callable_ptrs_.push_back(created.get());
-        } else {
-            if (multi_worker) {
-                throw std::invalid_argument("move-only route callables cannot be shared across multiple workers");
-            }
-            callable_ptrs_.push_back(descriptor.single_owner_.get());
-        }
-    }
-}
-
-void controller_store::reset() noexcept {
-    callable_ptrs_.clear();
-    retire_worker_instances(owned_callables_);
-    retire_worker_instances(controllers_);
-}
-
-controller_store::~controller_store() {
-    reset();
-}
-
-controller_store& controller_store::operator=(controller_store&& other) noexcept {
-    if (this != &other) {
-        reset();
-        controllers_ = std::move(other.controllers_);
-        owned_callables_ = std::move(other.owned_callables_);
-        callable_ptrs_ = std::move(other.callable_ptrs_);
-    }
-    return *this;
 }
 
 std::string_view normalize_fallback_prefix(std::string_view prefix) {

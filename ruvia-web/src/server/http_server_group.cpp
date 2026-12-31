@@ -10,57 +10,19 @@
 #include <span>
 #include <stdexcept>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <asio/bind_executor.hpp>
 
+#include "host/locked_vector_ops.h"
 #include "routing/route_table.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/failure_report.h"
-#include "ruvia/router.h"
+#include "ruvia/routes.h"
 #include "server/http_server_internal.h"
 
 namespace ruvia::detail {
 namespace {
-
-std::vector<listener_entry> load_standalone(owned_listen_configs& input, bool external, listener_validation_options validation, std::chrono::steady_clock::time_point origin, bool routes_configured) {
-    for (const auto& plan : input.plans()) {
-        if (const auto* dispatch = std::get_if<http_dispatch>(&plan.dispatch_); dispatch && *dispatch == http_dispatch::routes && !routes_configured) {
-            throw std::invalid_argument("standalone HTTP services require request_stream dispatch or routes()");
-        }
-        if (external && (plan.http3_ || plan.redirect_)) {
-            throw std::invalid_argument("an externally accepted service cannot serve HTTP/3 or redirect");
-        }
-    }
-    auto loaded = input.load();
-    for (auto& entry : loaded) {
-        auto& definition = entry.definition_;
-        if (routes_configured && !definition.connection_.has_value()) {
-            definition.request_stream_ = true;
-        }
-        if (external && definition.inherited_sockets_) {
-            throw std::invalid_argument("an externally accepted service cannot inherit listening sockets");
-        }
-        validate_run_listener(definition, validation, origin);
-        entry.external_ = external;
-    }
-    return loaded;
-}
-
-bool needs_tls_preparation(std::span<const std::unique_ptr<owned_listen_configs>> inputs, std::span<const listener_entry> existing) {
-    for (const auto& input : inputs) {
-        if (input->needs_tls_preparation()) {
-            return true;
-        }
-    }
-    for (const auto& entry : existing) {
-        if (std::holds_alternative<http_server_listener_definition::tls>(entry.definition_.transport_)) {
-            return true;
-        }
-    }
-    return false;
-}
 
 void require_caller_accepting(const worker_ref& caller) {
     if (!caller.is_current() || !caller.accepting()) {
@@ -106,15 +68,18 @@ http_server_group_state::http_server_group_state(std::span<const event_loop_ref>
             }
         }
     }
+    http_server_options options;
+    options.set_server(std::move(config));
+    options.worker_count_ = loops.size();
 #if defined(RUVIA_ENABLE_HTTP3)
     directory_ = std::make_shared<http3_worker_directory>(loops.size());
 #endif
     workers_.reserve(loops.size());
     for (std::size_t index = 0; index != loops.size(); ++index) {
 #if defined(RUVIA_ENABLE_HTTP3)
-        auto worker = std::make_shared<http_server_state>(loops[index], config, index, loops.size(), directory_);
+        auto worker = std::make_shared<http_server_state>(loops[index], options, index, directory_);
 #else
-        auto worker = std::make_shared<http_server_state>(loops[index], config, index, loops.size());
+        auto worker = std::make_shared<http_server_state>(loops[index], options, index);
 #endif
 #if defined(RUVIA_ENABLE_HTTP3)
         directory_->bind_worker(index, worker->worker_);
@@ -172,10 +137,9 @@ void http_server_group_state::stage(listen_config_source source, listener_stage 
         listener_staging_target{
             .mutex_ = config_mutex_,
             .staged_ = staged_,
-            .loaded_ = &listeners_,
+            .reserved_ = &staged_external_,
             .owns_socket_ = owns_socket,
             .check_stageable_ = check_stageable,
-            .default_dispatch_ = http_dispatch::request_stream,
         },
         source, operation);
 }
@@ -184,7 +148,7 @@ owned_listen_configs http_server_group_state::own_listener_configs(listen_config
     const auto owns_socket = [this](native_socket socket) noexcept {
         return owns_staged_listener_socket(socket);
     };
-    return detail::own_listener_configs(config_mutex_, source, owns_socket, http_dispatch::request_stream);
+    return detail::own_listener_configs(config_mutex_, source, owns_socket);
 }
 
 void http_server_group_state::clear_staged() {
@@ -225,21 +189,22 @@ void http_server_group_state::register_routes(route_configurator configure) {
     if (startup_requested_) {
         throw std::logic_error("routes() is only available before HTTP server group startup");
     }
-    staged_routes_.merge_from(std::move(staged));
-    routes_configured_ = true;
+    if (staged_routes_) {
+        staged_routes_->merge_from(std::move(staged));
+    } else {
+        staged_routes_.emplace(std::move(staged));
+    }
 }
 
 void http_server_group_state::clear_routes() {
     require_open();
-    route_collection retired;
+    std::optional<route_collection> retired;
     std::lock_guard lock(config_mutex_);
     require_open();
     if (startup_requested_) {
         throw std::logic_error("clear_routes() is only available before HTTP server group startup");
     }
-    retired = std::move(staged_routes_);
-    staged_routes_.clear();
-    routes_configured_ = false;
+    retired.swap(staged_routes_);
 }
 
 void http_server_group_state::clear_trusted_proxies() {
@@ -294,6 +259,7 @@ task<void> http_server_group_state::start(worker_ref caller) {
 }
 
 task<void> http_server_group_state::add_connection_service(worker_ref caller, owned_listen_configs input) {
+    input.mark_external();
     return add_connection_service_owned(shared_from_this(), std::move(caller), std::move(input));
 }
 
@@ -368,23 +334,16 @@ bool http_server_group_state::group_runtime_pin::post_worker_control(std::size_t
     return worker.mark_worker_touched() && worker.loop_.defer_cleanup(std::move(command));
 }
 
-task<listener_candidate> http_server_group_state::prepare_addition_candidate(group_runtime_pin, worker_ref caller, owned_listen_configs input, bool external) {
-    const auto validation = listener_validation_;
-    const bool blocking = input.needs_tls_preparation();
-    auto prepare_fn = [input = std::move(input), external, validation, origin = key_origin_, observe_client_hello = observe_client_hello_, prepare_sessions = started_, routes_configured = routes_configured_]() mutable {
-        listener_candidate candidate;
-        candidate.entries_ = load_standalone(input, external, validation, origin, routes_configured);
-        // Before startup, an external service stages definitions only.
-        if (prepare_sessions) {
-            candidate.sessions_ = prepare_listener_sessions(candidate.entries_, validation.worker_count_, observe_client_hello);
-        }
-        return candidate;
+listener_run http_server_group_state::listener_settings(group_runtime_pin) {
+    static const app_configuration configuration;
+    return {
+        .validation_ = listener_validation_,
+        .key_origin_ = key_origin_,
+        .observe_client_hello_ = observe_client_hello_,
+        .routes_ = staged_routes_ ? &*staged_routes_ : nullptr,
+        .configuration_ = configuration,
+        .active_plan_ = route_plan_,
     };
-    require_caller_accepting(caller);
-    if (blocking) {
-        co_return co_await run_listener_control_blocking(std::move(caller), std::move(prepare_fn));
-    }
-    co_return prepare_fn();
 }
 
 template <typename function_type>
@@ -404,11 +363,11 @@ task<void> http_server_group_state::control(worker_ref caller, std::shared_ptr<h
     }, "HTTP server group worker has retired");
 }
 
-task<void> http_server_group_state::prepare_worker(worker_ref caller, std::shared_ptr<http_server_state> worker, std::span<const listener_entry> entries, http_server_listener_sessions sessions, http_client_ip_extractor* proxies) {
+task<void> http_server_group_state::prepare_worker(worker_ref caller, std::shared_ptr<http_server_state> worker, const compiled_route_plan* plan, std::span<const listener_entry> entries, http_server_listener_sessions sessions, http_client_ip_extractor* proxies) {
     return run_posted_control(
         std::move(caller), [worker](auto command) {
         return worker->mark_worker_touched() && worker->loop_.defer_cleanup(std::move(command));
-    }, [worker, entries, sessions = std::move(sessions), proxies](const auto& receipt) mutable {
+    }, [worker, plan, entries, sessions = std::move(sessions), proxies](const auto& receipt) mutable {
         try {
             worker->require_open();
             if (proxies != nullptr) {
@@ -417,7 +376,7 @@ task<void> http_server_group_state::prepare_worker(worker_ref caller, std::share
             auto finish = receipt;
             ++worker->controls_;
             try {
-                auto operation = http_server_state::prepare_start_owned(worker, entries, std::move(sessions));
+                auto operation = http_server_state::prepare_start_owned(worker, plan, entries, std::move(sessions));
                 ruvia::async_start(std::move(operation), asio::bind_executor(asio_executor(worker->loop_), std::move(finish).bind([worker](const auto& done, std::exception_ptr failure) {
                     --worker->controls_;
                     worker->changed_.notify();
@@ -435,58 +394,23 @@ task<void> http_server_group_state::prepare_worker(worker_ref caller, std::share
 }
 
 task<void> http_server_group_state::build_callbacks(worker_ref caller) {
-    if (!callbacks_factory_) {
-        co_return;
-    }
+    auto factory = std::move(callbacks_factory_);
     std::optional<std::uint32_t> presence;
-    std::exception_ptr failure;
-    const bool multi_worker = workers_.size() > 1U;
-    try {
-        if (routes_configured_) {
-            // Validate routes and check conflicts before starting any worker.
-            const app_configuration empty_config;
-            (void)compile_route_plan(staged_routes_, empty_config, multi_worker);
-        }
-        for (const auto& worker : workers_) {
-            co_await control(caller, worker, [this, &presence](http_server_state& state) {
-                state.callbacks_ = callbacks_factory_(state.worker_);
-                if (routes_configured_) {
-                    if (state.callbacks_.request_stream_) {
-                        throw std::logic_error("cannot combine routes() with a custom request_stream_ callback");
-                    }
-                    auto worker_router = std::make_shared<::ruvia::router>(state.worker_);
-                    worker_router->routes([this](::ruvia::routes& r) {
-                        route_collection copy = staged_routes_;
-                        routes_access::collection(r).merge_from(std::move(copy));
-                    });
-                    worker_router->freeze();
-                    state.callbacks_.request_stream_ = [router_ptr = std::move(worker_router)](request_stream& s) {
-                        return router_ptr->dispatch(s);
-                    };
-                }
-                const auto current_presence = callbacks_presence(state.callbacks_);
-                if (!presence) {
-                    presence = current_presence;
-                    listener_validation_.connection_ = static_cast<bool>(state.callbacks_.connection_);
-                    listener_validation_.request_stream_ = static_cast<bool>(state.callbacks_.request_stream_);
-                    observe_client_hello_ = static_cast<bool>(state.callbacks_.tls_client_hello_);
-                } else if (*presence != current_presence) {
-                    throw std::invalid_argument("HTTP server group callbacks must have identical presence");
-                }
-                state.options_.use_callbacks(state.callbacks_);
-            });
-        }
-    } catch (...) {
-        failure = std::current_exception();
-    }
-    callbacks_factory_ = {};
-    if (failure) {
-        close();
-        co_await join_closed(caller);
-        if (const auto fatal = observe_failure()) {
-            std::rethrow_exception(fatal);
-        }
-        std::rethrow_exception(failure);
+    for (const auto& worker : workers_) {
+        co_await control(caller, worker, [this, &factory, &presence](http_server_state& state) {
+            state.callbacks_ = factory(state.worker_);
+            state.require_open();
+            const auto current_presence = callbacks_presence(state.callbacks_);
+            if (!presence) {
+                presence = current_presence;
+                listener_validation_.connection_ = static_cast<bool>(state.callbacks_.connection_);
+                listener_validation_.request_stream_ = static_cast<bool>(state.callbacks_.request_stream_);
+                observe_client_hello_ = static_cast<bool>(state.callbacks_.tls_client_hello_);
+            } else if (*presence != current_presence) {
+                throw std::invalid_argument("HTTP server group callbacks must have identical presence");
+            }
+            state.options_.use_callbacks(state.callbacks_);
+        });
     }
 }
 
@@ -531,6 +455,7 @@ task<void> http_server_group_state::start_owned(std::shared_ptr<http_server_grou
     auto lease = co_await self->gate_.acquire(caller);
     self->require_open();
     std::vector<std::unique_ptr<owned_listen_configs>> inputs;
+    std::vector<std::unique_ptr<owned_listen_configs>> external;
     std::optional<std::vector<http_client_ip_extractor>> trusted_proxies;
     {
         std::lock_guard lock(self->config_mutex_);
@@ -539,25 +464,34 @@ task<void> http_server_group_state::start_owned(std::shared_ptr<http_server_grou
         }
         self->startup_requested_ = true;
         inputs.swap(self->staged_);
+        external.swap(self->staged_external_);
         trusted_proxies.swap(self->staged_trusted_proxies_);
     }
-    co_await self->build_callbacks(caller);
     std::exception_ptr failure;
     try {
-        const bool blocking = needs_tls_preparation(inputs, self->listeners_.entries());
-        auto prepare = [self, inputs = std::move(inputs)]() mutable {
-            auto& catalog = self->listeners_;
-            for (const auto& input : inputs) {
-                catalog.check_conflict(*input);
-                auto entries = load_standalone(*input, false, self->listener_validation_, self->key_origin_, self->routes_configured_);
-                catalog.allocate(entries);
-                catalog.commit(entries);
-            }
-            return prepare_listener_sessions(catalog.entries(), self->workers_.size(), self->observe_client_hello_);
-        };
         require_caller_accepting(caller);
-        auto sessions = blocking ? co_await run_listener_control_blocking(caller, std::move(prepare)) : prepare();
+        co_await self->build_callbacks(caller);
         self->require_open();
+        if (inputs.empty()) {
+            inputs.swap(external);
+        } else if (!external.empty()) {
+            inputs.reserve(inputs.size() + external.size());
+            for (auto& service : external) {
+                inputs.push_back(std::move(service));
+            }
+        }
+        const bool blocking = std::ranges::any_of(inputs, [](const auto& input) {
+            return input->needs_tls_preparation();
+        });
+        auto prepare = [self, inputs = std::move(inputs)]() mutable {
+            const auto run = self->listener_settings({*self});
+            auto entries = self->listeners_.load_staged(std::move(inputs), run.routes_ != nullptr);
+            return prepare_listener_resources(entries, run);
+        };
+        auto resources = blocking ? co_await run_listener_control_blocking(caller, std::move(prepare)) : prepare();
+        self->require_open();
+        self->route_plan_ = std::move(resources.plan_);
+        auto& sessions = resources.sessions_;
 #if defined(_WIN32)
         co_await self->acceptor_->start(caller);
         co_await self->acceptor_->serve(caller);
@@ -575,7 +509,7 @@ task<void> http_server_group_state::start_owned(std::shared_ptr<http_server_grou
         // receipt joins. Only the prepared sessions are worker-specific.
         for (std::size_t index = 0; index != self->workers_.size(); ++index) {
             auto prepared = sessions.empty() ? http_server_listener_sessions{} : std::move(sessions[index]);
-            co_await prepare_worker(caller, self->workers_[index], self->listeners_.entries(), std::move(prepared), trusted_proxies ? &(*trusted_proxies)[index] : nullptr);
+            co_await prepare_worker(caller, self->workers_[index], self->route_plan_.get(), self->listeners_.entries(), std::move(prepared), trusted_proxies ? &(*trusted_proxies)[index] : nullptr);
         }
         self->listeners_.release_inherited_sockets();
         if (!caller.accepting()) {
@@ -602,23 +536,29 @@ task<void> http_server_group_state::add_connection_service_owned(std::shared_ptr
     auto lease = co_await self->gate_.acquire(caller);
     self->require_open();
     if (self->started_) {
-        co_await install_listeners(*self, std::move(caller), std::move(input), true, {});
+        co_await install_listeners(*self, std::move(caller), std::move(input), {});
         co_return;
     }
-    co_await self->build_callbacks(caller);
-    {
-        std::lock_guard lock(self->config_mutex_);
-        self->listeners_.check_conflict(input);
-        check_listener_endpoint_conflict(self->staged_, input);
-    }
-    auto candidate = co_await self->prepare_addition_candidate({*self}, caller, std::move(input), true);
-    self->require_open();
+    // The gate excludes start(); synchronous listener configuration on other
+    // threads still participates in the same endpoint check under config_mutex_.
     require_caller_accepting(caller);
-    self->listeners_.allocate(candidate.entries_);
-    {
-        std::lock_guard lock(self->config_mutex_);
-        self->listeners_.commit(candidate.entries_);
-    }
+    auto service = std::make_unique<owned_listen_configs>(std::move(input));
+    auto& external = self->staged_external_;
+    with_locked_vector_capacity(
+        self->config_mutex_, external,
+        [&]() -> std::size_t {
+        self->require_open();
+        check_listener_endpoint_conflict(self->staged_, *service);
+        check_listener_endpoint_conflict(external, *service);
+        if (external.size() == external.capacity()) {
+            return locked_vector_growth_capacity(external.capacity());
+        }
+        external.push_back(std::move(service));
+        return 0;
+    },
+        [&self] {
+        self->require_open();
+    });
 }
 
 task<void> http_server_group_state::adopt_owned(std::shared_ptr<http_server_group_state> self, worker_ref caller, std::size_t index, owned_endpoint endpoint, socket_owner socket, owned_adopt_options options) {
@@ -658,6 +598,7 @@ task<void> http_server_group_state::join_closed(worker_ref caller) {
     }
     // An explicitly joined cold host may never have consumed its factory.
     callbacks_factory_ = {};
+    route_plan_.reset();
     listener_catalog retired;
     retired.swap(listeners_);
 #if defined(RUVIA_ENABLE_HTTP3) && !defined(_WIN32)
@@ -668,10 +609,14 @@ task<void> http_server_group_state::join_closed(worker_ref caller) {
     }
 #endif
     std::vector<std::unique_ptr<owned_listen_configs>> staged;
+    std::vector<std::unique_ptr<owned_listen_configs>> external;
+    std::optional<route_collection> routes;
     std::optional<std::vector<http_client_ip_extractor>> staged_proxies;
     {
         std::lock_guard lock(config_mutex_);
         staged.swap(staged_);
+        external.swap(staged_external_);
+        routes.swap(staged_routes_);
         staged_proxies.swap(staged_trusted_proxies_);
     }
 }

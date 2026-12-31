@@ -1185,6 +1185,19 @@ TEST(Ruvia, controller_instances_are_shared_within_host_worker_and_isolated_acro
     EXPECT_EQ(g_destroyed.load(), 2);
     EXPECT_EQ(g_destroy_thread_mismatches.load(), 0);
 
+    // A later middleware factory can fail after the controller is live.
+    // The failure must unwind on the worker before dispatch() returns.
+    {
+        ruvia::test_app failing;
+        const auto lifetime = std::make_shared<public_router_test::lifetime>();
+        lifetime->fail_ = true;
+        failing.routes(tracked_routes).use<public_router_test::counted_middleware>(lifetime);
+        EXPECT_THROW((void)failing.dispatch(ruvia::test_request::get("/g1/a")), std::runtime_error);
+        EXPECT_EQ(g_constructed.load(), 3);
+        EXPECT_EQ(g_destroyed.load(), 3);
+        EXPECT_EQ(g_destroy_thread_mismatches.load(), 0);
+    }
+
     // Multi-worker http_server_group instantiates one controller per worker thread and destroys on the same worker thread.
     g_constructed.store(0);
     g_destroyed.store(0);
@@ -1210,15 +1223,13 @@ TEST(Ruvia, controller_instances_are_shared_within_host_worker_and_isolated_acro
     EXPECT_EQ(g_destroyed.load(), 2);
     EXPECT_EQ(g_destroy_thread_mismatches.load(), 0);
 
-    // Standalone http_server::routes(fn) dispatches directly and rejects mixing with custom request_stream_.
+    // An explicit request-stream service never falls back to configured routes.
     ruvia::test::run_on_loop([](const ruvia::event_loop_ref& loop) -> ruvia::task<void> {
         asio::io_context probe_io;
         ruvia::test::tcp_port_reservation port(probe_io);
-        ruvia::http_server bad_server(loop, {.request_stream_ = [](ruvia::request_stream&) -> ruvia::task<void> {
-            co_return;
-        }});
-        bad_server.routes(tracked_routes);
-        EXPECT_THROW(co_await bad_server.start(), std::logic_error);
+        ruvia::http_server bad_server(loop);
+        bad_server.routes(tracked_routes).append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port(), .dispatch_ = ruvia::http_dispatch::request_stream}});
+        EXPECT_THROW(co_await bad_server.start(), std::invalid_argument);
 
         ruvia::http_server server(loop);
         server.routes(tracked_routes);

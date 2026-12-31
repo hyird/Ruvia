@@ -33,7 +33,6 @@ class env;
 namespace ruvia::detail {
 
 struct http_server_options;
-class route_table;
 class worker_retained_io_service;
 
 [[nodiscard]] retained_io_token active_retained_io_token(asio::execution_context& context, const worker_ref& worker) noexcept;
@@ -50,7 +49,7 @@ struct worker_capability_definitions final {
 // the server worker and test_app. Both run on the owning worker.
 class worker_capabilities final {
 public:
-    worker_capabilities(const event_loop_ref& loop, worker_capability_definitions definitions, const http_server_options& options RUVIA_LIFETIMEBOUND, const route_table& routes);
+    worker_capabilities(const event_loop_ref& loop, worker_capability_definitions definitions, const http_server_options& options RUVIA_LIFETIMEBOUND);
     ~worker_capabilities();
 
     worker_capabilities(const worker_capabilities&) = delete;

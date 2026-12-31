@@ -111,7 +111,7 @@ public:
         phase_ = phase::freezing;
         try {
             auto plan = compile_route_plan(routes_, configuration_, /*multi_worker=*/false);
-            controller_store controllers(*plan, /*multi_worker=*/false);
+            route_table table(*plan);
             const auto route_limits = plan->has_route_rate_limit() ? route_rate_limit_presence::present : route_rate_limit_presence::absent;
             const auto& rate_limit = configuration_.rate_limit();
             auto limiter = rate_limit || route_limits == route_rate_limit_presence::present ? std::make_unique<rate_limiter>(rate_limit ? std::optional<rate_limit_rule>(rate_limit->rule_) : std::nullopt, route_limits, rate_limit ? rate_limit->capacity_per_worker_ : default_rate_limit_capacity_per_worker) : std::unique_ptr<rate_limiter>{};
@@ -124,10 +124,8 @@ public:
             if (!configuration_.worker_states().empty()) {
                 worker_states_.emplace(configuration_.worker_states());
             }
-            auto table = std::make_unique<route_table>(*plan, controllers);
-            controllers_ = std::move(controllers);
             plan_ = std::move(plan);
-            table_ = std::move(table);
+            table_.swap(table);
             limiter_ = std::move(limiter);
             current_document_root_ = std::move(initial_document_root);
             adopted_document_root_generation_ = initial_document_root_generation;
@@ -150,7 +148,7 @@ public:
         }
         stream.require_unselected_response();
         stream.routed_ = true;
-        const auto& table = *self->table_;
+        const auto& table = self->table_;
         const auto& request = stream.request();
         const auto resolution = resolve_dispatched_request(table, request);
         const auto* resolved = resolution.resolved();
@@ -349,8 +347,7 @@ private:
 
     phase phase_{phase::editable};
     compiled_route_plan_ptr_type plan_;
-    controller_store controllers_;
-    std::unique_ptr<route_table> table_;
+    route_table table_;
     std::unique_ptr<rate_limiter> limiter_;
     std::uint64_t adopted_document_root_generation_{0};
     std::unique_ptr<document_root_generation> current_document_root_;

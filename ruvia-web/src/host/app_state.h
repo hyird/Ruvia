@@ -212,12 +212,9 @@ struct app_runtime_graph final {
     // The one document-root refresher; null without a document root. Workers
     // borrow it and adopt its snapshots, so it is declared before them.
     std::unique_ptr<static_root_publisher> document_root_;
-    // Every worker's route_table binds its instances to this one immutable plan.
+    // Null until the first routed listener commits. Workers borrow this
+    // immutable plan for the rest of the run, even after listener removal.
     compiled_route_plan_ptr_type route_plan_;
-    // A non-routed run keeps its original empty plan alive if its first routed
-    // listener is added while serving; a stopping worker may still borrow it.
-    compiled_route_plan_ptr_type empty_route_plan_;
-    bool routes_enabled_{false};
 #if defined(RUVIA_ENABLE_HTTP3)
     // Hands QUIC datagrams to the worker that owns their connection; null
     // without an HTTP/3 listener. Declared before the workers and the

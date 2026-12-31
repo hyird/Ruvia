@@ -12,7 +12,6 @@
 #include "context/context_access.h"
 #include "context/response_coding_policy.h"
 #include "file/static_root_publisher.h"
-#include "routing/rate_limit.h"
 #include "routing/route_table.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/event_loop_ref.h"
@@ -100,7 +99,7 @@ public:
     // every offload and client host lookup; null when the application
     // disabled it. It must outlive the worker. `worker_index` is this
     // worker's position among the application's workers.
-    web_worker_runtime(const validated_http_server_configuration& configuration, const compiled_route_plan& plan, bool multi_worker, worker_capability_definitions capabilities, blocking_pool* pool, std::size_t worker_index
+    web_worker_runtime(const validated_http_server_configuration& configuration, const compiled_route_plan* plan, worker_capability_definitions capabilities, blocking_pool* pool, std::size_t worker_index
 #if defined(RUVIA_ENABLE_HTTP3)
         ,
         http3_worker_placement http3_placement
@@ -124,11 +123,9 @@ public:
         return connections_;
     }
     [[nodiscard]] web_worker_ref web_worker() const;
-    // Owner thread, before admitting this run's first routed listener.
-    void adopt_runtime_routes(const compiled_route_plan& plan, bool multi_worker, bool needs_route_rate_limiter, std::size_t rate_limit_capacity);
 
 private:
-    web_worker_runtime(std::span<const http_server_listener_definition> listeners, const compiled_route_plan& plan, bool multi_worker, worker_capability_definitions capabilities, http_server_options validated_options, blocking_pool* pool, std::size_t worker_index
+    web_worker_runtime(std::span<const http_server_listener_definition> listeners, const compiled_route_plan* plan, worker_capability_definitions capabilities, http_server_options validated_options, blocking_pool* pool, std::size_t worker_index
 #if defined(RUVIA_ENABLE_HTTP3)
         ,
         http3_worker_placement http3_placement
@@ -145,11 +142,8 @@ private:
     worker_signal stop_signal_;
     stop_source stop_source_;
     stop_token stop_token_{stop_source_.token()};
-    const compiled_route_plan& initial_plan_;
-    bool multi_worker_{false};
-    // Constructed and destroyed on this worker's own thread inside run_worker().
-    controller_store controllers_;
-    std::unique_ptr<route_table> routes_;
+    const compiled_route_plan* initial_plan_;
+    route_table routes_;
     // Every connection's inbound buffers charge this worker-wide budget.
     inbound_buffer_budget inbound_budget_;
     // Borrowed through options_.codecs_ by requests and connections, which

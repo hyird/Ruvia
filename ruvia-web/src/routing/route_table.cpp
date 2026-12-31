@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "capability/worker_state.h"
 #include "context/context_access.h"
 #include "file/static_root_index.h"
 #include "routing/route_path_segment.h"
@@ -65,83 +66,57 @@ task<http_response> detail::route_table::invoke_not_found_terminal(const route_t
     co_return co_await table.respond_exception(terminal_context, exception);
 }
 
-const detail::route_table& detail::route_table::empty() noexcept {
+detail::route_table::route_table() noexcept {
     static const compiled_route_plan empty_plan;
-    static const route_table instance(empty_plan);
-    return instance;
-}
-
-std::unique_ptr<detail::route_table> detail::route_table::make_unbound(const compiled_route_plan& plan) {
-    return std::unique_ptr<route_table>(new route_table(plan));
-}
-
-detail::route_table::route_table(const compiled_route_plan& plan, const controller_store& controllers) :
-    route_table(plan) {
-    bind(plan, controllers);
+    plan_ = &empty_plan;
 }
 
 detail::route_table::route_table(const compiled_route_plan& plan) :
-    plan_(&plan),
-    route_targets_(),
-    middleware_instances_(),
-    middleware_frames_() {}
-
-void detail::route_table::bind(const compiled_route_plan& plan, const controller_store& controllers) {
-    reset();
+    route_table() {
+    // Delegation runs our destructor even on partial construction. Reserve
+    // before invoking a factory so every returned instance is owned at once.
     plan_ = &plan;
+    instances_.reserve(plan.controllers_.size() + plan.callables_.size() + plan.middleware_instances_.size());
     route_targets_.reserve(plan.routes_.size());
+    middleware_frames_.reserve(plan.middleware_frame_instances_.size());
+    for (const auto& descriptor : plan.controllers_) {
+        instances_.emplace_back(descriptor.create_(), descriptor.destroy_);
+    }
     for (const auto& route : plan.routes_) {
         if (route.is_controller()) {
-            route_targets_.push_back({
-                .instance_ = controllers.controller_instance(route.target_slot()),
-                .action_ = &route.member_action(),
-            });
+            route_targets_.push_back({instances_[route.target_slot()].get(), &route.member_action()});
         } else {
-            route_targets_.push_back({
-                .instance_ = controllers.callable_instance(route.target_slot()),
-                .action_ = nullptr,
-            });
+            // Each callable belongs to one declaration. Only a single-worker
+            // plan can contain a move-only target owned by the plan itself.
+            const auto& descriptor = plan.callables_[route.target_slot()];
+            void* target = descriptor.single_owner_.get();
+            if (descriptor.create_) {
+                target = instances_.emplace_back(descriptor.create_(descriptor.prototype_.get()), descriptor.destroy_).get();
+            }
+            route_targets_.push_back({target, nullptr});
         }
     }
-    try {
-        build_middleware_instances();
-    } catch (...) {
-        reset();
-        throw;
-    }
-}
-
-void detail::route_table::reset() noexcept {
-    for (std::size_t i = middleware_instances_.size(); i != 0; --i) {
-        plan_->middleware_instances_[i - 1].destroy()(middleware_instances_[i - 1]);
-    }
-    middleware_instances_.clear();
-    middleware_frames_.clear();
-    route_targets_.clear();
-}
-
-void detail::route_table::build_middleware_instances() {
-    const auto& plan = *plan_;
-
-    middleware_instances_.reserve(plan.middleware_instances_.size());
-    middleware_frames_.reserve(plan.middleware_frame_instances_.size());
+    const auto middleware_offset = instances_.size();
     for (const auto& descriptor : plan.middleware_instances_) {
-        middleware_instances_.push_back(descriptor.create()(descriptor.args()));
+        instances_.emplace_back(descriptor.create()(descriptor.args()), descriptor.destroy());
     }
-
-    for (const auto instance : plan.middleware_frame_instances_) {
-        middleware_frames_.push_back(route_middleware::from_raw(middleware_instances_[instance], plan.middleware_instances_[instance].invoke()));
+    for (const auto index : plan.middleware_frame_instances_) {
+        middleware_frames_.push_back(route_middleware::from_raw(instances_[middleware_offset + index].get(), plan.middleware_instances_[index].invoke()));
     }
 }
 
 detail::route_table::~route_table() {
-    reset();
+    retire_worker_instances(instances_);
+}
+
+void detail::route_table::reset() noexcept {
+    route_table{}.swap(*this);
 }
 
 void detail::route_table::swap(route_table& other) noexcept {
     std::swap(plan_, other.plan_);
+    instances_.swap(other.instances_);
     route_targets_.swap(other.route_targets_);
-    middleware_instances_.swap(other.middleware_instances_);
     middleware_frames_.swap(other.middleware_frames_);
 }
 

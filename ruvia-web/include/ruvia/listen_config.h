@@ -76,8 +76,9 @@ private:
 // to pass the sockets into listen_config::inherited_sockets_.
 [[nodiscard]] ephemeral_tcp_listener bind_ephemeral_tcp_listener(borrowed_text address = "127.0.0.1", std::size_t worker_count = 1, std::optional<bool> ipv6_only = std::nullopt);
 
-// HTTP 默认由 application 的路由或独立宿主的 request_stream_ 处理。
-// 显式选择 routes 仅用于 application。原始连接是独立服务，不参与 HTTP 分派。
+// 省略时，application 和启动时已配置 routes() 的独立宿主使用 routes，
+// 其余独立宿主使用 request_stream。显式选择只作用于该服务，不做回退。
+// 原始连接是独立服务，不参与 HTTP 分派。
 enum class http_dispatch : std::uint8_t {
     routes,
     request_stream,

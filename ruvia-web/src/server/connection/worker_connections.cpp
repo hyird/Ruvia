@@ -35,6 +35,7 @@
 #include "capability/worker_capabilities.h"
 #include "context/context_access.h"
 #include "host/runtime_control.h"
+#include "routing/app_routes.h"
 #include "routing/rate_limit.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
@@ -127,7 +128,7 @@ void inherited_listener_sockets::prepare_shared_tcp(const asio::ip::tcp::endpoin
 }
 #endif
 
-worker_connections::worker_connections(asio::io_context& io, const worker_ref& worker_value, const route_table& routes_value, worker_capabilities& capabilities, http_server_options& options, const stop_token& stop_token_value, http_server_worker_state& state_value, task_group& tasks, std::span<const http_server_listener_definition> listeners, worker_failure_sink failure, std::size_t worker_index
+worker_connections::worker_connections(asio::io_context& io, const worker_ref& worker_value, route_table& routes_value, worker_capabilities& capabilities, http_server_options& options, const stop_token& stop_token_value, http_server_worker_state& state_value, task_group& tasks, std::span<const http_server_listener_definition> listeners, worker_failure_sink failure, std::size_t worker_index
 #if defined(RUVIA_ENABLE_HTTP3)
     ,
     http3_worker_placement http3_placement
@@ -205,7 +206,15 @@ void worker_connections::adopt_socket(std::size_t listener_index, socket_owner a
     accept_socket(listener_index, std::move(socket));
 }
 #endif
-void worker_connections::prepare() {
+void worker_connections::prepare(const compiled_route_plan* plan) {
+    if (plan) {
+        prepared_routes candidate(*plan, options_);
+        // A controller or middleware constructor can stop its own host.
+        if (!http_server_worker_running(state_)) {
+            throw std::logic_error("the worker is stopping");
+        }
+        candidate.publish(routes_, capabilities_);
+    }
     try {
         for (std::size_t index = 0; index < listeners_.size(); ++index) {
             prepare_listener_resources(index);
@@ -352,6 +361,22 @@ void worker_connections::prepare_listener(const listener_entry& entry, prepared_
         throw;
     }
 }
+void worker_connections::prepare_routes(const compiled_route_plan& plan) {
+    assert(worker_.is_current() && !pending_routes_);
+    auto candidate = std::make_unique<prepared_routes>(plan, options_);
+    if (!http_server_worker_running(state_)) {
+        throw std::logic_error("the worker is stopping");
+    }
+    pending_routes_ = std::move(candidate);
+}
+
+void worker_connections::decide_routes(bool commit) noexcept {
+    auto candidate = std::move(pending_routes_);
+    if (candidate && commit) {
+        candidate->publish(routes_, capabilities_);
+    }
+}
+
 void worker_connections::open_listener(std::size_t index) noexcept {
     assert(worker_.is_current());
     // A stopping worker admits nothing; its stop retires the listener.
@@ -443,6 +468,7 @@ task<void> worker_connections::retire_listener(std::size_t index) {
     }
 }
 void worker_connections::stop() noexcept {
+    pending_routes_.reset();
     {
         std::lock_guard lock(gauges_mutex_);
         for (const auto& gauge : gauges_) {

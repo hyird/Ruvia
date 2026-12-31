@@ -434,18 +434,9 @@ public:
         return has_route_rate_limit_;
     }
 
-    [[nodiscard]] std::span<const controller_descriptor> controllers() const noexcept {
-        return controllers_;
-    }
-
-    [[nodiscard]] std::span<const callable_descriptor> callables() const noexcept {
-        return callables_;
-    }
-
 private:
     friend class route_table;
     friend class router;
-    friend class controller_store;
 
     static constexpr std::size_t routable_method_count = 7;
     static constexpr std::size_t no_route_index = (std::numeric_limits<std::size_t>::max)();
@@ -732,40 +723,21 @@ struct route_request_view final {
     bool connect_udp_upgrade_{false};
 };
 
-class controller_store;
-
-// One worker's binding of the process route plan: the worker's controller
-// instance behind every route and the worker's middleware instance behind
-// every frame, indexed exactly like the plan. Everything else -- lookup,
-// endpoint metadata, limits, fallbacks -- is read from the shared plan.
+// Stable address for the connection drivers. A binding owns every worker-local
+// instance; only the immutable plan is borrowed. Construct, publish and retire
+// bindings on the owner worker, including when a factory throws.
 class route_table final {
 public:
-    // Immutable zero-route table shared by standalone http_server instances.
-    [[nodiscard]] static const route_table& empty() noexcept;
-    // Creates an initially empty table bound to `plan` (used by workers before
-    // binding their worker-thread controller_store & middleware instances).
-    static std::unique_ptr<route_table> make_unbound(const compiled_route_plan& plan);
-    // The plan and the controllers must outlive the table. Middleware
-    // instances are created here and destroyed with the table.
-    route_table(const compiled_route_plan& plan, const controller_store& controllers);
+    route_table() noexcept;
+    explicit route_table(const compiled_route_plan& plan);
     ~route_table();
     route_table(const route_table&) = delete;
     route_table& operator=(const route_table&) = delete;
     route_table(route_table&&) = delete;
     route_table& operator=(route_table&&) = delete;
-    // Owner thread: binds worker-local targets and materializes middleware
-    // instances for `plan` and `controllers`.
-    void bind(const compiled_route_plan& plan, const controller_store& controllers);
-    // Owner thread: destroys materialized middleware instances and clears
-    // handler targets so worker-local controllers can retire safely.
-    void reset() noexcept;
-    // Owner thread, before this worker admits its first routed listener.
-    // Both plans and controller stores retain their existing lifetimes.
-    void swap(route_table& other) noexcept;
 
-    [[nodiscard]] bool has_route_rate_limit() const noexcept {
-        return plan_->has_route_rate_limit_;
-    }
+    void reset() noexcept;
+    void swap(route_table& other) noexcept;
     // Builds a request path from a registered route pattern: ":name" segments
     // take the next value (percent-encoded, non-empty), a trailing "*" takes
     // the final value (slashes preserved, may be empty). The pattern is the
@@ -880,16 +852,10 @@ public:
     [[nodiscard]] http_error_handler_ref error_handler_for(std::string_view path) const noexcept;
 
 private:
-    explicit route_table(const compiled_route_plan& plan);
-    void build_middleware_instances();
-
     const compiled_route_plan* plan_;
-    // Worker-bound, indexed like the plan: the bound target (controller or
-    // callable instance + inline member-action pointer) behind each route,
-    // the middleware instances this table owns, and each frame bound to its
-    // instance.
+    // Construction order: controllers, copied callables, then middleware.
+    std::vector<worker_instance> instances_;
     std::vector<bound_route_target> route_targets_;
-    std::vector<void*> middleware_instances_;
     std::vector<route_middleware> middleware_frames_;
 };
 
@@ -975,35 +941,6 @@ private:
     std::vector<owned_middleware_descriptor> middlewares_;
     std::vector<worker_state_definition> worker_states_;
     std::optional<rate_limit_config> rate_limit_;
-};
-
-// The controller and callable instances of one worker, instantiated and
-// destroyed on the owning worker thread.
-class controller_store final {
-public:
-    controller_store() = default;
-    explicit controller_store(const compiled_route_plan& plan, bool multi_worker = true);
-    ~controller_store();
-
-    controller_store(const controller_store&) = delete;
-    controller_store& operator=(const controller_store&) = delete;
-    controller_store(controller_store&&) noexcept = default;
-    controller_store& operator=(controller_store&& other) noexcept;
-
-    void reset() noexcept;
-
-    [[nodiscard]] void* controller_instance(std::size_t slot) const noexcept {
-        return controllers_[slot].get();
-    }
-
-    [[nodiscard]] void* callable_instance(std::size_t slot) const noexcept {
-        return callable_ptrs_[slot];
-    }
-
-private:
-    std::vector<worker_instance> controllers_;
-    std::vector<worker_instance> owned_callables_;
-    std::vector<void*> callable_ptrs_;
 };
 
 // No worker or controller instances exist while validating declarations.

@@ -285,13 +285,13 @@ void web_worker_dispatch::abandon() noexcept {
     outstanding_.fetch_sub(1, std::memory_order_acq_rel);
 }
 
-web_worker_runtime::web_worker_runtime(const validated_http_server_configuration& configuration, const compiled_route_plan& plan, bool multi_worker, worker_capability_definitions capabilities, blocking_pool* pool, std::size_t worker_index
+web_worker_runtime::web_worker_runtime(const validated_http_server_configuration& configuration, const compiled_route_plan* plan, worker_capability_definitions capabilities, blocking_pool* pool, std::size_t worker_index
 #if defined(RUVIA_ENABLE_HTTP3)
     ,
     http3_worker_placement http3_placement
 #endif
     ) :
-    web_worker_runtime(configuration.listeners(), plan, multi_worker, capabilities, configuration.options(), pool, worker_index
+    web_worker_runtime(configuration.listeners(), plan, std::move(capabilities), configuration.options(), pool, worker_index
 #if defined(RUVIA_ENABLE_HTTP3)
         ,
         http3_placement
@@ -299,7 +299,7 @@ web_worker_runtime::web_worker_runtime(const validated_http_server_configuration
     ) {
 }
 
-web_worker_runtime::web_worker_runtime(std::span<const http_server_listener_definition> listeners, const compiled_route_plan& plan, bool multi_worker, worker_capability_definitions capabilities, http_server_options validated_options, blocking_pool* pool, std::size_t worker_index
+web_worker_runtime::web_worker_runtime(std::span<const http_server_listener_definition> listeners, const compiled_route_plan* plan, worker_capability_definitions capabilities, http_server_options validated_options, blocking_pool* pool, std::size_t worker_index
 #if defined(RUVIA_ENABLE_HTTP3)
     ,
     http3_worker_placement http3_placement
@@ -309,8 +309,6 @@ web_worker_runtime::web_worker_runtime(std::span<const http_server_listener_defi
     io_context_(asio_context(runtime_)),
     stop_signal_(runtime_.worker()),
     initial_plan_(plan),
-    multi_worker_(multi_worker),
-    routes_(route_table::make_unbound(plan)),
     inbound_budget_(validated_options.server_.max_inbound_buffer_bytes_per_worker_),
     background_tasks_(runtime_.worker()),
     options_(std::move(validated_options)),
@@ -319,8 +317,8 @@ web_worker_runtime::web_worker_runtime(std::span<const http_server_listener_defi
         stop_service_on_context();
         co_return;
     })),
-    capabilities_(runtime_.loop(), capabilities, options_, *routes_),
-    connections_(io_context_, runtime_.worker(), *routes_, capabilities_, options_, stop_token_, worker_state_, background_tasks_, listeners,
+    capabilities_(runtime_.loop(), std::move(capabilities), options_),
+    connections_(io_context_, runtime_.worker(), routes_, capabilities_, options_, stop_token_, worker_state_, background_tasks_, listeners,
         worker_failure_sink{
             .target_ = &runtime_,
             .invoke_ =
@@ -391,19 +389,6 @@ web_worker_ref web_worker_runtime::web_worker() const {
     return web_worker_dispatch::make_ref(web_worker_dispatch_);
 }
 
-void web_worker_runtime::adopt_runtime_routes(const compiled_route_plan& plan, bool multi_worker, bool needs_route_rate_limiter, std::size_t rate_limit_capacity) {
-    controller_store next_controllers(plan, multi_worker);
-    auto next_routes = std::make_unique<route_table>(plan, next_controllers);
-    if (needs_route_rate_limiter) {
-        rate_limiter prepared(std::nullopt, route_rate_limit_presence::present, rate_limit_capacity);
-        capabilities_.adopt_route_rate_limiter(prepared);
-    }
-    routes_->swap(*next_routes);
-    std::swap(controllers_, next_controllers);
-    next_routes.reset();
-    next_controllers.reset();
-}
-
 void web_worker_runtime::serve_on_context() {
     if (static_roots_.enabled()) {
         background_tasks_.spawn(static_roots_.refresh(stop_token_));
@@ -438,9 +423,7 @@ task<void> web_worker_runtime::run_worker() {
         // A stop applied before this task first runs has already stopped the
         // worker timers; starting the scanner or capability I/O would fail.
         if (!stop_token_.stop_requested()) {
-            controllers_ = controller_store(initial_plan_, multi_worker_);
-            routes_->bind(initial_plan_, controllers_);
-            connections_.prepare();
+            connections_.prepare(initial_plan_);
             co_await capabilities_.start();
             if (!stop_token_.stop_requested() && capabilities_.has_live_peer_dependencies()) {
                 capabilities_.activate_retained_io();
@@ -469,8 +452,7 @@ task<void> web_worker_runtime::run_worker() {
     }
     // Retire worker-local middleware and controllers on this owning worker
     // thread after every request task has finished.
-    routes_->reset();
-    controllers_.reset();
+    routes_.reset();
     runtime_.finalize();
 }
 

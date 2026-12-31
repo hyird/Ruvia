@@ -2,17 +2,13 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
-#include <optional>
+#include <span>
 #include <stdexcept>
 #include <utility>
-#include <variant>
 
 #include "host/app_state.h"
 #include "host/runtime_control.h"
 #include "host/web_worker_runtime.h"
-#include "routing/app_routes.h"
-#include "routing/rate_limit.h"
-#include "routing/route_table.h"
 #include "ruvia/app.h"
 #include "ruvia/http_server.h"
 #include "ruvia/move_only_function.h"
@@ -101,6 +97,18 @@ public:
     [[nodiscard]] detail::http3_worker_directory* http3_directory() const noexcept {
         return runtime_->http3_directory_.get();
     }
+    void ensure_http3_directory(std::span<const detail::listener_entry> entries) const {
+        if (runtime_->http3_directory_ || std::ranges::none_of(entries, [](const auto& entry) {
+            return entry.definition_.http3_.has_value();
+        })) {
+            return;
+        }
+        auto directory = std::make_unique<detail::http3_worker_directory>(worker_count());
+        for (std::size_t index = 0; index < worker_count(); ++index) {
+            directory->bind_worker(index, runtime_->workers_[index].runtime_->runtime().worker());
+        }
+        runtime_->http3_directory_ = std::move(directory);
+    }
 #endif
 
 private:
@@ -116,34 +124,6 @@ private:
     detail::app_runtime_graph* runtime_{nullptr};
 };
 
-task<void> enable_runtime_routes(worker_ref caller, detail::app_runtime_graph& runtime, detail::prepared_routes& candidate) {
-    const auto worker_count = runtime.workers_.size();
-    const bool multi_worker = worker_count > 1U;
-    return detail::run_worker_control_round(
-        std::move(caller), worker_count,
-        [&runtime, &candidate, multi_worker](std::size_t index) {
-        auto& worker = runtime.workers_[index];
-        worker.runtime_->adopt_runtime_routes(*runtime.route_plan_, multi_worker, candidate.needs_route_rate_limiter_, candidate.rate_limit_capacity_);
-    },
-        [&runtime](std::size_t index, move_only_function<void()> command) noexcept {
-        return runtime.workers_[index].runtime_->runtime().post_control(std::move(command));
-    },
-        "the app began stopping before every worker adopted the routes",
-        [&runtime, &candidate]() noexcept {
-        // Retain both plans even if stopping makes some workers refuse adoption.
-        // Once published, later additions reuse this run's compiled route ability,
-        // including when binding the first routed listener subsequently fails.
-        runtime.empty_route_plan_ = std::move(runtime.route_plan_);
-        runtime.route_plan_ = std::move(candidate.plan_);
-        runtime.routes_enabled_ = true;
-    });
-}
-
-struct app_addition_candidate final {
-    detail::listener_candidate listeners_;
-    std::optional<detail::prepared_routes> routes_;
-};
-
 class app_listener_backend final : public detail::server_listener_backend<app_listener_backend>, public std::enable_shared_from_this<app_listener_backend> {
 public:
     explicit app_listener_backend(std::shared_ptr<detail::app_state> state) noexcept :
@@ -156,7 +136,7 @@ private:
         const auto owns_socket = [this](native_socket socket) noexcept {
             return detail::owns_stopped_app_listener_socket(*state_, socket);
         };
-        return detail::own_listener_configs(state_->mutex_, source, owns_socket, http_dispatch::routes);
+        return detail::own_listener_configs(state_->mutex_, source, owns_socket);
     }
 
     [[nodiscard]] http_server_stats stats() const {
@@ -188,53 +168,16 @@ private:
         return state_->lifecycle_.running();
     }
 
-    [[nodiscard]] task<detail::listener_candidate> prepare_addition_candidate(const app_runtime_pin& pin, worker_ref caller, detail::owned_listen_configs input, bool) const {
-        auto& runtime = pin.runtime();
-        const auto worker_count = runtime.workers_.size();
-        const auto key_origin = runtime.tls_key_origin_;
-        const bool needs_routes = !runtime.routes_enabled_;
-        const bool inexpensive = std::ranges::none_of(input.plans(), [needs_routes](const auto& plan) {
-            const auto* dispatch = std::get_if<http_dispatch>(&plan.dispatch_);
-            return plan.tls_ || (needs_routes && dispatch && *dispatch == http_dispatch::routes);
-        });
-        const detail::listener_validation_options validation{.worker_count_ = worker_count, .connection_ = static_cast<bool>(state_->config_.options_.connection_), .request_stream_ = static_cast<bool>(state_->config_.options_.request_stream_)};
-        const bool observe_client_hello = static_cast<bool>(state_->config_.options_.tls_client_hello_);
-        auto prepare = [state = state_, validation, key_origin, observe_client_hello, needs_routes, input = std::move(input)]() mutable {
-            app_addition_candidate result;
-            auto& entries = result.listeners_.entries_;
-            entries = input.load();
-            for (auto& entry : entries) {
-                detail::validate_run_listener(entry.definition_, validation, key_origin);
-            }
-            result.listeners_.sessions_ = detail::prepare_listener_sessions(entries, validation.worker_count_, observe_client_hello);
-            if (needs_routes && std::ranges::any_of(entries, detail::listener_uses_routes, &detail::listener_entry::definition_)) {
-                result.routes_.emplace(detail::prepare_routes(state->config_.routes_, state->config_.configuration_, validation.worker_count_, detail::route_preparation::first_listener));
-            }
-            return result;
+    [[nodiscard]] detail::listener_run listener_settings(const app_runtime_pin& pin) const noexcept {
+        const auto& config = state_->config_;
+        return {
+            .validation_ = {.worker_count_ = pin.worker_count(), .connection_ = static_cast<bool>(config.options_.connection_), .request_stream_ = static_cast<bool>(config.options_.request_stream_)},
+            .key_origin_ = pin.runtime().tls_key_origin_,
+            .observe_client_hello_ = static_cast<bool>(config.options_.tls_client_hello_),
+            .routes_ = &config.routes_,
+            .configuration_ = config.configuration_,
+            .active_plan_ = pin.runtime().route_plan_,
         };
-        // Pure plaintext additions need no file/PEM/route work and still work on
-        // callers whose blocking pool is disabled.
-        auto candidate = inexpensive ? prepare() : co_await detail::run_listener_control_blocking(caller, std::move(prepare));
-        if (!backend_running()) {
-            throw std::logic_error("listeners can be added only while the app is running");
-        }
-        if (candidate.routes_) {
-            co_await enable_runtime_routes(std::move(caller), runtime, *candidate.routes_);
-        }
-#if defined(RUVIA_ENABLE_HTTP3)
-        // The gate serializes directory creation, and the pin keeps the
-        // directory alive through every worker and acceptor receipt.
-        if (!runtime.http3_directory_ && std::ranges::any_of(candidate.listeners_.entries_, [](const auto& entry) {
-            return entry.definition_.http3_.has_value();
-        })) {
-            auto directory = std::make_unique<detail::http3_worker_directory>(worker_count);
-            for (std::size_t index = 0; index < worker_count; ++index) {
-                directory->bind_worker(index, runtime.workers_[index].runtime_->runtime().worker());
-            }
-            runtime.http3_directory_ = std::move(directory);
-        }
-#endif
-        co_return std::move(candidate.listeners_);
     }
 
     std::shared_ptr<detail::app_state> state_;

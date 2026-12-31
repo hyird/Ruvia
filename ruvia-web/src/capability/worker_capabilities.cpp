@@ -15,7 +15,6 @@
 #include "capability/worker_state.h"
 #include "client/pool/http_client_registry.h"
 #include "context/context_services.h"
-#include "routing/route_table.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/context.h"
 #include "ruvia/env.h"
@@ -98,13 +97,13 @@ namespace {
 
 }  // namespace
 
-worker_capabilities::worker_capabilities(const event_loop_ref& loop, worker_capability_definitions definitions, const http_server_options& options, const route_table& routes) :
+worker_capabilities::worker_capabilities(const event_loop_ref& loop, worker_capability_definitions definitions, const http_server_options& options) :
     worker_(require_worker_capabilities_worker(loop.worker())),
     io_(asio_context(loop)),
     runtime_(loop, std::move(definitions.plan_), options.server_.http_client_worker_),
     worker_state_definitions_(definitions.worker_states_),
     rate_limiter_(options.rate_limit_ ? std::optional<rate_limit_rule>(options.rate_limit_->rule_) : std::nullopt,
-        routes.has_route_rate_limit() ? route_rate_limit_presence::present : route_rate_limit_presence::absent,
+        route_rate_limit_presence::absent,
         options.rate_limit_ ? options.rate_limit_->capacity_per_worker_ : default_rate_limit_capacity_per_worker),
     worker_services_{
         .worker_ = worker_,

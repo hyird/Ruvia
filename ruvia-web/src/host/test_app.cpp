@@ -18,6 +18,7 @@
 #include "file/response_file.h"
 #include "file/static_root_index.h"
 #include "file/static_root_publisher.h"
+#include "routing/app_routes.h"
 #include "routing/route_table.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
@@ -196,8 +197,7 @@ struct test_app::impl_type final {
     detail::app_configuration configuration_;
     detail::route_collection route_declarations_;
     detail::compiled_route_plan_ptr_type plan_;
-    detail::controller_store controllers_;
-    std::unique_ptr<detail::route_table> table_;
+    detail::route_table table_;
     env env_{env::from_process()};
     detail::worker_codecs codecs_;
     // The defaults a server starts from: no listener-specific policy applies.
@@ -271,7 +271,6 @@ struct test_app::impl_type final {
                 capabilities_->retire_immediately();
                 capabilities_.reset();
                 table_.reset();
-                controllers_.reset();
             } else {
                 try {
                     auto stopped = event_loop_.submit(stop_capabilities_on_worker(*this, stop_started));
@@ -281,7 +280,6 @@ struct test_app::impl_type final {
                         capabilities_->retire_immediately();
                         capabilities_.reset();
                         table_.reset();
-                        controllers_.reset();
                     } else {
                         std::terminate();
                     }
@@ -289,9 +287,6 @@ struct test_app::impl_type final {
                     std::terminate();
                 }
             }
-        } else {
-            table_.reset();
-            controllers_.reset();
         }
         if (owned_runtime_.has_value()) {
             owned_runtime_->blocking_pool_.request_stop();
@@ -302,15 +297,13 @@ struct test_app::impl_type final {
     }
 
     [[nodiscard]] static task<void> start_capabilities_on_worker(impl_type& self, detail::worker_capability_definitions definitions) {
-        self.controllers_ = detail::controller_store(*self.plan_, /*multi_worker=*/false);
-        self.table_ = std::make_unique<detail::route_table>(*self.plan_, self.controllers_);
-        self.capabilities_.emplace(self.event_loop_, definitions, self.options_, *self.table_);
+        self.capabilities_.emplace(self.event_loop_, definitions, self.options_);
         try {
+            detail::prepared_routes(*self.plan_, self.options_).publish(self.table_, *self.capabilities_);
             co_await self.capabilities_->start();
         } catch (...) {
             self.capabilities_.reset();
             self.table_.reset();
-            self.controllers_.reset();
             throw;
         }
     }
@@ -325,7 +318,6 @@ struct test_app::impl_type final {
         }
         self.capabilities_.reset();
         self.table_.reset();
-        self.controllers_.reset();
     }
 
     void require_configurable(const char* message = "test_app must be configured before its first dispatch()") const {
@@ -372,8 +364,6 @@ struct test_app::impl_type final {
             lifecycle_ = lifecycle_type::ready;
         } catch (...) {
             startup_failure_ = std::current_exception();
-            table_.reset();
-            controllers_.reset();
             plan_.reset();
             lifecycle_ = lifecycle_type::failed;
             throw;
@@ -407,7 +397,7 @@ struct test_app::impl_type final {
         }
         auto& parsed_value = *parsed;
 
-        const auto& routes_value = *table_;
+        const auto& routes_value = table_;
         const auto resolution = routes_value.resolve(parsed_value);
         detail::http_response_tail tail(parsed_value, request_start, options_.cors());
         // A test request has no transport connection, hence connection id zero.
