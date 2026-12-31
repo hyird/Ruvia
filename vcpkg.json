@@ -3,6 +3,7 @@
   "version-semver": "2.0.0",
   "default-features": [
     "runtime",
+    "mimalloc",
     "protocol",
     "http2",
     "http3",
@@ -13,7 +14,12 @@
     "runtime": {
       "description": "Dependencies for the ruvia-core runtime library.",
       "dependencies": [
-        "asio",
+        "asio"
+      ]
+    },
+    "mimalloc": {
+      "description": "Static mimalloc allocator override for ruvia-core.",
+      "dependencies": [
         {
           "name": "mimalloc",
           "default-features": false,

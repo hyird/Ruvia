@@ -30,6 +30,9 @@ endif()
 # Probe header visibility with the compiler's actual search paths, not filenames
 # in the source tree. A private forward declaration is not a usable public type.
 set(visible ${enabled_components} ${features})
+if("core" IN_LIST enabled_components AND NOT core_use_system_allocator)
+    list(APPEND visible MIMALLOC)
+endif()
 set(header_checks)
 set(type_checks "template<class T> concept ruvia_complete_type = requires { sizeof(T); };\n")
 macro(expect_boundary name)
@@ -53,8 +56,9 @@ macro(expect_boundary name)
     endforeach()
 endmacro()
 
-expect_boundary(core PACKAGES asio mimalloc TARGETS asio::asio mimalloc mimalloc-static
+expect_boundary(core PACKAGES asio TARGETS asio::asio
     HEADERS task worker_pool TYPES worker_pool)
+expect_boundary(MIMALLOC PACKAGES mimalloc TARGETS mimalloc mimalloc-static)
 expect_boundary(http PACKAGES tl-expected ZLIB unofficial-brotli zstd
     TARGETS tl::expected ZLIB::ZLIB unofficial::brotli::brotlienc unofficial::brotli::brotlidec zstd::libzstd
     HEADERS http_request http_response TYPES http_response)
@@ -81,6 +85,14 @@ else()
 endif()
 if(NOT ruvia_VERSION STREQUAL expected_version)
     message(FATAL_ERROR "Installed Ruvia reports '${ruvia_VERSION}', expected '${expected_version}'")
+endif()
+if(NOT DEFINED RUVIA_CORE_USE_SYSTEM_ALLOCATOR)
+    message(FATAL_ERROR "Installed Ruvia did not export RUVIA_CORE_USE_SYSTEM_ALLOCATOR")
+endif()
+if((RUVIA_CORE_USE_SYSTEM_ALLOCATOR AND NOT core_use_system_allocator) OR
+        (NOT RUVIA_CORE_USE_SYSTEM_ALLOCATOR AND core_use_system_allocator))
+    message(FATAL_ERROR
+        "Installed Ruvia reports RUVIA_CORE_USE_SYSTEM_ALLOCATOR='${RUVIA_CORE_USE_SYSTEM_ALLOCATOR}', expected '${core_use_system_allocator}'")
 endif()
 
 foreach(component IN ITEMS core http web)
@@ -167,8 +179,10 @@ configure_consumer_target(standalone_headers_${component} ${component})
 if(component STREQUAL "core")
     # Selecting the wrong installed allocator must fail at link time
     # without poisoning the default backend of the other consumers.
-    target_link_libraries(ruvia::detail_core_allocator_mimalloc INTERFACE
-        "$<$<BOOL:$<TARGET_PROPERTY:RUVIA_CORE_USE_SYSTEM_ALLOCATOR>>:ruvia_test_wrong_allocator_backend>")
+    if(NOT RUVIA_CORE_USE_SYSTEM_ALLOCATOR)
+        target_link_libraries(ruvia::detail_core_allocator_mimalloc INTERFACE
+            "$<$<BOOL:$<TARGET_PROPERTY:RUVIA_CORE_USE_SYSTEM_ALLOCATOR>>:ruvia_test_wrong_allocator_backend>")
+    endif()
     set(consumer allocator_consumer)
     add_executable(${consumer} ../../core/system_allocator.cpp)
     set_property(TARGET ${consumer} PROPERTY RUVIA_CORE_USE_SYSTEM_ALLOCATOR ON)

@@ -161,6 +161,7 @@ if((RUVIA_BUILD_CORE OR RUVIA_BUILD_HTTP) AND
             "-Dincludedir=${CMAKE_INSTALL_INCLUDEDIR}"
             "-Dlibrary_components=${_ruvia_components}"
             "-Dpackage_features=${_ruvia_package_features}"
+            "-Dcore_use_system_allocator=${RUVIA_CORE_USE_SYSTEM_ALLOCATOR}"
             "-Dmsvc_runtime_library=${CMAKE_MSVC_RUNTIME_LIBRARY}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/package_lookup.cmake")
     if(MSVC)

@@ -5,8 +5,8 @@ Ruvia 是基于 C++20 协程的 HTTP/Web 框架。可以用 `ruvia::app()` 托�
 | 库目录 | CMake Target | 职责与公开依赖 |
 | --- | --- | --- |
 | `ruvia-core` | `ruvia::core` | 协程任务与任务组、事件循环、跨 Worker 通道、取消与超时、槽位池与阻塞卸载池；依赖 standalone Asio、`Threads::Threads` 与 mimalloc。 |
-| `ruvia-http` | `ruvia::http` | 独立 sans-I/O 的 HTTP/1.0、HTTP/1.1、可选 HTTP/2 与 HTTP/3、首部块（`http_header_block`）、Cookie/Multipart、内容压缩、Capsule 及 WebSocket 帧协议层；公开依赖 `tl::expected`（`tl-expected`），HTTP/2 会话与 HPACK 内部封装 nghttp2，HTTP/3 的 QPACK/QUIC 内部封装 nghttp3 与 ngtcp2。 |
-| `ruvia-web` | `ruvia::web` | 服务端、出站客户端、路由与控制器装配、中间件、统一声明式 `RUVIA_MODEL`/JSON/Form/Schema 与校验、Session/JWT、OpenSSL 3.0+ TLS/QUIC，以及按需编译期启用的 PostgreSQL/MariaDB SQL/ORM、查询缓存与 Redis/RediSearch ORM；依赖 `ruvia::core`、`ruvia::http` 与 OpenSSL 3.0+，未启用数据开关时零 DB/Redis 依赖与宏。 |
+| `ruvia-http` | `ruvia::http` | 独立纯 Sans-I/O 的 HTTP/1.0、HTTP/1.1、可选 HTTP/2 与 HTTP/3、首部块（`http_header_block`）、Cookie/Multipart、内容压缩、Capsule 及 WebSocket 帧协议层；公开依赖 `tl::expected`（`tl-expected`），HTTP/2 会话与 HPACK 内部封装 nghttp2，HTTP/3 帧与 QPACK 内部封装 nghttp3（零 QUIC/OS 文件/池依赖）。 |
+| `ruvia-web` | `ruvia::web` | 服务端、出站客户端、路由与控制器装配、中间件、统一声明式 `RUVIA_MODEL`/JSON/Form/Schema 与校验、Session/JWT、OpenSSL 3.0+ TLS 与 QUIC（启用 HTTP/3 时内部封装 ngtcp2），以及按需编译期启用的 PostgreSQL/MariaDB SQL/ORM、查询缓存与 Redis/RediSearch ORM；依赖 `ruvia::core`、`ruvia::http` 与 OpenSSL 3.0+，未启用数据开关时零 DB/Redis 依赖与宏。 |
 
 ## 构建与接入
 
@@ -71,8 +71,8 @@ int main() {
 
 ## 选择响应方式
 
-- **返回完整响应**：处理器接收 `buffered_context&`，返回 `http_response` 或 `task<http_response>`。正文由多块内存或文件组成时，可用 [`response_body_sequence`](doc/ruvia-http.md#api-response-body-sequence) 混合追加拥有缓冲、共享切片和文件区间，不必先拼成一个字符串。
-- **等待本地发送完成**：处理器接收 `stream_context&`，用 [`send()` 或 `send_file()`](doc/ruvia-web.md#api-response-send-h) 等待写出，通过 `send_progress()` 查看进度。完成不代表对端已读取。
+- **返回完整响应**：处理器接收 `buffered_context&`，返回 `http_response` 或 `task<http_response>`。正文由多块内存或外部正文组成时，可用 [`response_body_sequence`](doc/ruvia-http.md#api-response-body-sequence) 混合追加拥有缓冲、共享切片与外部正文段（`http_external_body`），不必先拼成一个字符串。
+- **等待本地发送完成**：处理器接收 `stream_context&`，用 [`send()`、`send_file()` 或 `send_static_file()`](doc/ruvia-web.md#api-response-send-h) 等待写出，通过 `send_progress()` 查看进度。完成不代表对端已读取。
 - **逐块生成正文**：用 [`stream_text()` 或 `stream_sse()`](doc/ruvia-web.md#api-streaming-h) 提交响应头。`commit()` 返回写入器时才生成正文；每次写入都可以等待背压解除。双向代理见 [`proxy_to()` 示例](examples/http_client.cpp)。
 
 ## 示例导航与文档

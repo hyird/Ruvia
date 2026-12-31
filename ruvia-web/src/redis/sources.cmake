@@ -1,8 +1,7 @@
 ruvia_feature(WEB FEATURE REDIS PUBLIC
     MANIFEST redis
     PACKAGES "hiredis CONFIG"
-    DEPENDENCIES hiredis::hiredis OpenSSL::Crypto OpenSSL::SSL
-    PRIVATE_DEFINITIONS ${RUVIA_OPENSSL_DEFINITIONS}
+    DEPENDENCIES hiredis::hiredis
     SOURCES
         src/data/redis_session.cpp
         src/data/worker_capabilities_redis.cpp

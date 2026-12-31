@@ -166,6 +166,7 @@ set(configure_args --fresh -S "${CMAKE_CURRENT_LIST_DIR}/package_consumer"
     "-DCMAKE_MSVC_RUNTIME_LIBRARY=${msvc_runtime_library}"
     "-Dheader_manifests=${prefix}/installed-headers"
     "-Dpackage_features=${package_features}"
+    "-Dcore_use_system_allocator=${core_use_system_allocator}"
     "-Dexpected_version=${expected_version}"
     "-Dproducer_ipo=${producer_ipo}"
     -DVCPKG_MANIFEST_MODE=OFF)

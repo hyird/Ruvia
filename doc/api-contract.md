@@ -72,7 +72,7 @@ Ruvia 遵循 **Parse, don't validate（三阶段前移，信任边界单次校�
    - `sizeof(task<T>) == sizeof(void*)`；调用协程函数不执行函数体。只允许对任务右值使用 `co_await`；具名任务用 `co_await std::move(t)`。非 `void` 的 `await_resume()` 标记 `[[nodiscard]]`，供编译器诊断。
    - 已启动且未完成的任务不得由调用方移动或销毁。仍链入活跃 `capability_scope` 的冷任务也不得在非绑定 Worker 线程销毁。这些生命期违约触发 `std::terminate()`。
 2. **冷任务的输入与宿主寿命**：
-   - 分别核对**实参**是否在返回前被复制、编码或接管，以及任务是否仍**借用宿主**。例如 `context::file()` / `context::static_file()` 在调用时拥有化选项，后者还固定不可变目录索引快照；两者仍绑定请求作用域。
+   - 分别核对**实参**是否在返回前被复制、编码或接管，以及任务是否仍**借用宿主**。例如 `buffered_context_response::file()` / `static_file()` 与 `stream_context_response::send_file()` / `send_static_file()` 在调用时拥有化选项，静态文件入口还固定不可变目录索引快照；两者仍绑定请求作用域。
    - 只在入口明确使用 `capability_scope` 时依赖该域的收尾保证；域失效后启动已撤销的冷任务会抛 `std::logic_error`。左值限定不能保证宿主跨挂起存活。在途操作何时必须完成、哪些误用会终止进程，见具体宿主或等待物的契约。
 3. **Core 冷操作等待物**（如 `sleep_operation`、作用域 `join_operation`、`pool_lease_acquire_operation` 和 `asio_completion_awaiter`）：
    - 只能等待一次；重复等待的操作抛 `std::logic_error`，一元 `operator&` 被删除。
@@ -126,9 +126,9 @@ Ruvia 遵循 **Parse, don't validate（三阶段前移，信任边界单次校�
 1. **宿主链式配置唯一主链**：
    - 留存配置的链式 setter 遵循各宿主声明的值类别限制；不要在临时宿主上建立借用。
    - 跨全宿主（`application`、`http_server`、`http_server_group`）`.append_listener(cfg)` 统一为**追加暂存监听**，`.set_listeners(argument_list)` 为整表替换，`.clear_listeners()` 为清空；所有宿主配置统一区分追加（`add_*`/`append_*`）、覆盖（`set_*`）与清空/禁用（`clear_*`/`disable_*`）；
-   - 可选能力挂载统一走 `host.install(...)` 唯一主链（如 `host.install(use_db(...))`、`host.install(clear_db())`、`host.install(bind_db(alias, client))`）；多 Worker 宿主按值注册中间件实例强制要求 `std::copy_constructible`。
-   - 全宿主（`application`、`http_server`、`http_server_group`、`test_app`、`router`）经 `host.routes(fn)` 装配由 `ruvia::routes` / `route_group` 声明的路由；控制器为普通 `final` 可默认构造类，按 `(host, worker, Controller)` 唯一实例化。
+   - 可选能力挂载统一走 `host.install(...)` 唯一主链（如 `host.install(use_http_client(...))`、`host.install(use_db(...))`、`host.install(clear_db())`、`host.install(bind_db(alias, client))`）；多 Worker 宿主按值注册中间件实例强制要求 `std::copy_constructible`。
+   - 全宿主（`application`、`http_server`、`http_server_group`、`test_app`、`router`）继承 `dispatch_configuration` 并满足 `capability_host` 概念，经 `host.routes(fn)` 与 `host.clear_routes()` 装配由 `ruvia::routes` / `route_group` 声明的路由并共享 `compiled_route_plan`；控制器为普通 `final` 可默认构造类，按 `(host, worker, Controller)` 唯一实例化。
 2. **声明式宏尾随分号与命名卫生**：
-   - 类型级声明宏 `RUVIA_MODEL(...);` 与 `RUVIA_ENUM(...);` 展开末尾均不自带分号，**调用点统一在末尾书写 `;`**（`-Wpedantic -Wextra-semi` 零警告）。SQL 实体（`RUVIA_DB_TABLE`）、SQL 投影与 Redis 实体（`RUVIA_REDIS_PREFIX`）均统一声明于 `RUVIA_MODEL`。
+   - 类型级声明宏 `RUVIA_MODEL(...);` 与 `RUVIA_ENUM(...);` 展开末尾均不自带分号，**调用点统一在末尾书写 `;`**（`-Wpedantic -Wextra-semi` 零警告）。SQL 实体（`RUVIA_DB_TABLE`）、SQL 投影与 Redis 实体（`RUVIA_REDIS_PREFIX` / `RUVIA_REDIS_INDEX`）均统一声明于 `RUVIA_MODEL`。
 3. **Target 手册逐头契约完备性要求**：
    - 三份 Target 手册按头维护。以安装头的声明为准；手册补足声明不能表达的前置条件、校验时机、借用期限、移后可用操作、Worker 亲和、并发车道、回调和错误分支。不要从本文件的通用形状推导某个接口的精确签名、复杂度或异常保证。

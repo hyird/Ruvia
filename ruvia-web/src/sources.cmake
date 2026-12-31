@@ -2,7 +2,7 @@ ruvia_feature(WEB
     MANIFEST framework
     PACKAGES "OpenSSL 3.0 COMPONENTS SSL Crypto"
     PUBLIC_DEPENDENCIES ruvia::core ruvia::http
-    DEPENDENCIES OpenSSL::SSL
+    DEPENDENCIES OpenSSL::SSL OpenSSL::Crypto
     PRIVATE_DEFINITIONS ${RUVIA_OPENSSL_DEFINITIONS}
     AVX2_SOURCES
         src/json/json_scan_avx2.cpp

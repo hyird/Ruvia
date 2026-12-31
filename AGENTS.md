@@ -15,12 +15,12 @@
 - **三库严格单向分层**（公开符号扁平置于 `namespace ruvia`，底层原语全量公开可组合，禁上层语义渗入下层）
   - `ruvia::http`：纯 Sans-I/O 协议与值计划；公开仅依赖 `tl::expected`，零 `core`/Asio/时钟/OpenSSL/mimalloc。
   - `ruvia::core`：协程、事件循环、通道、租约、`blocking_pool` 与 `mimalloc`；零协议/Web 语义。
-  - `ruvia::web`：路由、驱动、统一 `RUVIA_MODEL`/JSON/Form/Schema、Session/JWT、客户端、OpenSSL 3.0+ TLS/QUIC，以及按编译期开关同源裁剪的可选 SQL/ORM/Redis 数据能力（`RUVIA_ENABLE_MARIADB`/`RUVIA_ENABLE_POSTGRESQL`/`RUVIA_ENABLE_REDIS`，推导 `RUVIA_ENABLE_DATABASE`）；驱动 `http` 复用 `core`，数据能力经 `host.install(...)` 挂载；未启用数据开关时零 DB/Redis 依赖与宏。
+  - `ruvia::web`：路由、驱动、统一 `RUVIA_MODEL`/JSON/Form/Schema、Session/JWT、客户端、OpenSSL 3.0+ TLS/QUIC，以及按编译期开关同源裁剪的可选 SQL/ORM/Redis 数据能力（`RUVIA_ENABLE_MARIADB`/`RUVIA_ENABLE_POSTGRESQL`/`RUVIA_ENABLE_REDIS`，推导 `RUVIA_ENABLE_DATABASE`）；驱动 `http` 复用 `core`，出站 HTTP 客户端与数据能力经 `host.install(...)` 挂载；未启用数据开关时零 DB/Redis 依赖与宏。
 - **宿主、路由装配与声明式模型**
   - `application`（`ruvia::app()`）为唯一进程单例，除此外禁非 `const` 全局或跨 TU 可变静态状态。
-  - 独立宿主（`http_server`/`http_server_group`/`test_app`）与 `application` 经 CRTP 共用配置。
+  - 独立宿主（`http_server`/`http_server_group`/`test_app`/`router`）与 `application` 经 CRTP（`dispatch_configuration`）共用配置，共享 `compiled_route_plan` 与 `capability_host` 能力挂载。
   - **路由与控制器彻底分离**：路由经 `ruvia::routes` / `route_group` 在 `host.routes(fn)` 中集中声明（全宿主共用唯一主链）；控制器为普通 `final` 可默认构造类（不继承框架基类、不用路由宏、无 `main()` 前静态注册副作用、普通静态库链接即可），框架按 `(host, worker, Controller)` 唯一实例化。
-  - 模型、SQL 实体/投影与 Redis 实体统一经 `RUVIA_MODEL` 声明（叠加 `RUVIA_DB_TABLE`/`RUVIA_REDIS_PREFIX` 及列/关系选项），枚举经 `RUVIA_ENUM` 声明，禁废模型声明宏或平行实体体系。
+  - 模型、SQL 实体/投影与 Redis 实体统一经 `RUVIA_MODEL` 声明（叠加 `RUVIA_DB_TABLE`/`RUVIA_REDIS_PREFIX`/`RUVIA_REDIS_INDEX` 及列/关系选项），枚举经 `RUVIA_ENUM` 声明，禁废模型声明宏或平行实体体系。
 - **三阶段前移**
   - 编译期：静态校验与 Schema/SQL 生成。
   - 启动期：原子校验、路由编译、预分配并封存只读（运行态改配置抛 `std::logic_error`）。

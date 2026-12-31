@@ -1,12 +1,7 @@
-set(_ruvia_core_packages "asio CONFIG" Threads)
-if(NOT RUVIA_CORE_USE_SYSTEM_ALLOCATOR)
-    list(APPEND _ruvia_core_packages "mimalloc 3.5 CONFIG")
-endif()
-
 # Disable both Asio caches for every translation unit, including consumers.
 ruvia_feature(CORE
     MANIFEST runtime
-    PACKAGES ${_ruvia_core_packages}
+    PACKAGES "asio CONFIG" Threads
     PUBLIC_DEPENDENCIES asio::asio Threads::Threads
     PUBLIC_DEFINITIONS
         ASIO_STANDALONE
@@ -85,3 +80,10 @@ ruvia_feature(CORE
         include/ruvia/worker_timer.h
         include/ruvia/worker_wait.h
 )
+
+if(NOT RUVIA_CORE_USE_SYSTEM_ALLOCATOR)
+    ruvia_feature(CORE
+        MANIFEST mimalloc
+        PACKAGES "mimalloc 3.5 CONFIG"
+    )
+endif()
