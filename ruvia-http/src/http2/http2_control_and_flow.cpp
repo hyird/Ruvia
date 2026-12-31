@@ -161,11 +161,12 @@ void http2_engine::reset_stream_for_peer_error(std::uint32_t stream_id, http2_er
     (void)close_stream(streams_.find(stream_id), http_stream_close_source::local, error);
 }
 
-http2_stream_state* http2_engine::find_outbound_stream(std::uint32_t stream_id) noexcept {
-    if (local_connection_state_.fatal_failure() != nullptr) {
+http2_stream_state* http2_engine::find_outbound_stream(http_stream_id stream_id) noexcept {
+    const auto native_id = try_http2_stream_id(stream_id);
+    if (!native_id || local_connection_state_.fatal_failure() != nullptr) {
         return nullptr;
     }
-    auto* stream = streams_.find(stream_id);
+    auto* stream = streams_.find(*native_id);
     return stream != nullptr && !stream->is_aborted() ? stream : nullptr;
 }
 

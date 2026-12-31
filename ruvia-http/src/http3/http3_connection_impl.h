@@ -18,7 +18,6 @@
 #include "http3/http3_options.h"
 #include "http3/http3_output_queue.h"
 #include "http3/http3_raw_header_inspector.h"
-#include "message/http_response_framing.h"
 #include "multiplexed/http_binary_message.h"
 #include "multiplexed/http_binary_stream.h"
 #include "multiplexed/http_c_library_memory.h"
@@ -33,8 +32,9 @@
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_multiplexed_stream.h"
+#include "ruvia/http_priority.h"
 #include "ruvia/http_request_head_view.h"
-#include "ruvia/http_response.h"
+#include "ruvia/http_response_head_error.h"
 #include "ruvia/http_status.h"
 #include "ruvia/outbound_bytes.h"
 
@@ -396,18 +396,17 @@ public:
     static int acked_stream_data_callback(nghttp3_conn*, std::int64_t stream_id, std::uint64_t bytes, void* user_data, void* stream_user_data) noexcept;
     static nghttp3_ssize read_body_callback(nghttp3_conn*, std::int64_t, nghttp3_vec* vectors, std::size_t vector_count, std::uint32_t* flags, void*, void* stream_user_data) noexcept;
 
-    [[nodiscard]] http_submit_status submit_head(stream_state& stream, std::span<const nghttp3_nv> fields, bool ends_with_head);
-    [[nodiscard]] http_submit_status submit_connect_head(stream_state& stream, std::span<const nghttp3_nv> fields);
-    [[nodiscard]] http_submit_status submit_request_head(http_stream_id stream_id, const http_request_head_view& request, std::span<const http_header> offer = {});
-    [[nodiscard]] tl::expected<stream_state*, http_response_head_error> response_submission_stream(http_stream_id stream_id, std::optional<http_status_code> status = std::nullopt) noexcept;
-    [[nodiscard]] static http_response_head_error head_error_from(http_submit_status status) noexcept;
+    using outbound_fields = detail::http_binary_field_section<nghttp3_nv, NGHTTP3_NV_FLAG_NEVER_INDEX, NGHTTP3_NV_FLAG_NO_COPY_NAME>;
     [[nodiscard]] std::uint64_t outbound_field_limit() const noexcept;
-    [[nodiscard]] std::optional<http_response_head_error> submit_final_response(stream_state& stream, const http_response& response, const detail::http_binary_response_head_plan& plan, std::optional<std::time_t> generated_date);
+    [[nodiscard]] http_submit_status submit_request_head(http_stream_id stream_id, const http_request_head_view& request, std::span<const http_header> offer = {});
+    [[nodiscard]] tl::expected<stream_state*, http_response_head_error> response_submission_stream(http_stream_id stream_id) noexcept;
+    [[nodiscard]] tl::expected<void, http_response_head_error> submit_interim_fields(stream_state& stream, std::span<const nghttp3_nv> fields);
+    [[nodiscard]] tl::expected<void, http_response_head_error> submit_response_fields(stream_state& stream, std::span<const nghttp3_nv> fields, http_stream_end end_stream);
+    [[nodiscard]] tl::expected<void, http_response_head_error> response_head_result(int result);
+    void schedule_response(stream_state& stream, const std::optional<http_priority_fields>& overrides);
     [[nodiscard]] stream_state* find_outbound_stream(http_stream_id stream_id) noexcept;
     [[nodiscard]] int resume_body_stream(stream_state& stream) noexcept;
-    [[nodiscard]] http_finish_status end_body_stream(stream_state& stream);
-    template <typename trailers_type>
-    [[nodiscard]] http_finish_status end_local_stream(http_stream_id stream_id, const trailers_type& trailers);
+    [[nodiscard]] http_finish_status end_body_stream(stream_state& stream, std::span<const nghttp3_nv> trailers = {});
 
     http_connection_role role_;
     detail::http_received_data_target::owner credit_ledger_;

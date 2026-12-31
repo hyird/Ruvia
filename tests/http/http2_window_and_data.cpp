@@ -225,7 +225,7 @@ TEST(Ruvia, http2_public_response_data_counts_only_consumed_bytes_toward_content
         ruvia::http_response response;
         if (buffered) {
             response.body("abcd");
-            ASSERT_TRUE(server.submit_response_head(1, response, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response)).has_value());
+            ASSERT_TRUE(server.submit_response_head(1, response).has_value());
         } else {
             response.header("content-length", "4");
             ASSERT_TRUE(server.submit_streaming_response_head(1, std::move(response)).has_value());
@@ -893,7 +893,7 @@ TEST(Ruvia, http2_public_outbound_request_headers_and_trailers_lowercase_standar
     for (const auto& f : headers) {
         response.header(f.name(), f.value());
     }
-    ASSERT_TRUE(peers.server_.submit_response_head(id, response, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::post, response)).has_value());
+    ASSERT_TRUE(peers.server_.submit_response_head(id, response).has_value());
     peers.to_client();
     const auto rlog = drain_log(peers.client_);
     ASSERT_EQ(rlog.responses_.size(), 1U);
@@ -916,7 +916,7 @@ TEST(Ruvia, http2_connect_fin_before_response_keeps_the_client_send_half_closed)
         EXPECT_FALSE(peers.server_.next_event());
         ruvia::http_response response;
         if (accept) {
-            ASSERT_EQ(peers.server_.submit_connect_response_head(id, response), ruvia::http_submit_status::accepted);
+            ASSERT_TRUE(peers.server_.submit_connect_response_head(id, response).has_value());
             EXPECT_EQ(drain_log(peers.server_).sequence_, "X");
             peers.to_client();
             EXPECT_EQ(drain_log(peers.client_).sequence_, "H");
@@ -928,7 +928,7 @@ TEST(Ruvia, http2_connect_fin_before_response_keeps_the_client_send_half_closed)
             EXPECT_EQ(reply.text(id), "reply");
         } else {
             response.status(ruvia::http_status::forbidden);
-            ASSERT_TRUE(peers.server_.submit_response_head(id, response, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::connect, response)));
+            ASSERT_TRUE(peers.server_.submit_response_head(id, response).has_value());
             EXPECT_FALSE(peers.server_.next_event());
             peers.to_client();
             EXPECT_EQ(drain_log(peers.client_).sequence_, "HE");
@@ -980,7 +980,7 @@ TEST(Ruvia, http2_public_client_refused_stream_after_informational_is_not_unproc
     http2_pair peers;
     const auto sid = peers.send_request({.authority_ = "example.test"});
     ASSERT_TRUE(take_request_head(peers.server_).has_value());
-    ASSERT_EQ(peers.server_.submit_interim_response_head(sid, ruvia::http_interim_response_head(ruvia::http_status::early_hints)), ruvia::http_submit_status::accepted);
+    ASSERT_TRUE(peers.server_.submit_interim_response_head(sid, ruvia::http_interim_response_head(ruvia::http_status::early_hints)).has_value());
     peers.to_client();
     ASSERT_EQ(drain_log(peers.client_).sequence_, "I");
 

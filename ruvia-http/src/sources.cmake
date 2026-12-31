@@ -159,6 +159,7 @@ ruvia_feature(HTTP
         include/ruvia/detail/http_content_decode.h
         include/ruvia/detail/http_multipart_ranges.h
         include/ruvia/detail/http_multiplexed_stream_access.h
+        include/ruvia/detail/http_stream_submission.h
         include/ruvia/detail/http_uri_host.h
         include/ruvia/detail/http_validated_trailers_access.h
         include/ruvia/detail/indexed_stream_table.h

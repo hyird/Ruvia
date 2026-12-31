@@ -1898,7 +1898,7 @@ ruvia::task<ruvia::http_response> create(ruvia::buffered_context& c) {
 | --- | --- |
 | 1xx 临时响应 | `co_await c.inform(ruvia::http_interim_response_head(...))`，如 `103 Early Hints`；最终头提交后启动抛异常 |
 | 响应优先级 | `response_options::priority_`、`c.edit_response().priority(...)`、`c.response_overrides().priority(...)`；客户端请求优先级读 `c.request().priority()` |
-| Server Push | `c.push(http_request_head_view)`（HTTP/2），返回 `false` 表示对端禁用推送或并发额度不足 |
+| Server Push | `c.push(http_request_head_view)`（HTTP/2），成功只表示已排入推送承诺；在首次发送响应头时才占用对端并发额度 |
 | ORIGIN / ALTSVC | `c.advertise_origins(origins)`（HTTP/2、HTTP/3，需 TLS，返回 `bool`）、`c.advertise_alternative_service(value)`（HTTP/2，返回 `bool`） |
 | 0-RTT 来源 | `c.early_data()` |
 | 请求 trailer | 正文读到 EOF 后 `c.trailers()` / `c.trailer(name)`；trailer 不替换初始头、不影响路由选择 |
@@ -2129,8 +2129,8 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 
 | 声明 | 说明 |
 | --- | --- |
-| `task<void> inform(const http_interim_response_head& response, operation_options operation = {}) &` | 在最终响应前发送无正文 1xx 头；字段在返回前复制；启动后线性输出，未启动的操作不阻塞最终响应，最终头提交后再启动抛异常；写失败抛 `std::system_error` 并结束连接（不经 `on_error`）；`operation` 超时/停止重置请求（HTTP/2、HTTP/3 重置流，HTTP/1 关闭连接）并抛 `timed_out` / `operation_canceled`；启动前已停止则不发送 |
-| `[[nodiscard]] bool push(http_request_head_view request)` | 在本 HTTP/2 连接排入推送请求；`false` 表示对端禁用推送或流额度不足（[`http_request_head_view.h`](ruvia-http.md#api-http-request-head-view-h)） |
+| `task<void> inform(const http_interim_response_head& response, operation_options operation = {}) &` | 在最终响应前发送无正文 1xx 头；字段在返回前复制；启动后线性输出，未启动的操作不阻塞最终响应，最终头提交后再启动抛异常。传输写失败抛 `std::system_error`（不经 `on_error`）；HTTP/2、HTTP/3 的单流复位不结束连接。`operation` 超时/停止重置请求（HTTP/2、HTTP/3 重置流，HTTP/1 关闭连接）并抛 `timed_out` / `operation_canceled`；启动前已停止则不发送 |
+| `[[nodiscard]] bool push(http_request_head_view request)` | 在本 HTTP/2 连接排入推送承诺；对端禁用推送或本端无可用流槽时返回 `false`。请求非法或超过当前出站字段上限抛 `std::invalid_argument`。首次响应头（含 1xx）未取得对端并发额度时仅取消该推送流，不影响父请求；`inform()` 报告 `connection_reset`。见[推送提交规则](ruvia-http.md#api-http2-connection-h) |
 | `[[nodiscard]] bool advertise_origins(argument_list<std::string_view> origins)` | 连接级 ORIGIN 帧（HTTP/2、HTTP/3，需 TLS）；连接/对端无法接纳时返回 `false`，格式非法抛异常 |
 | `[[nodiscard]] bool advertise_alternative_service(std::string_view value)` | 连接级 ALTSVC 帧（HTTP/2）；连接无法接纳时返回 `false`，格式非法抛异常 |
 | `bool early_data() const noexcept` | 请求是否携带 0-RTT 早期数据 |

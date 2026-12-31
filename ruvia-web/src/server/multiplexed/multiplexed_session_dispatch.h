@@ -41,6 +41,7 @@
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_body_failure.h"
 #include "ruvia/http_response.h"
+#include "ruvia/http_response_head_error.h"
 #include "ruvia/http_response_stream.h"
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/lifetimebound.h"
@@ -64,6 +65,18 @@
 // Protocol-type-dependent CRTP I/O base classes and request/response dispatch
 // templates shared ONLY by HTTP/2 and HTTP/3 session implementation TUs.
 namespace ruvia::detail {
+
+// A push can lose its slot before the first HEADERS, including a 1xx.
+// Report cancellation to the handler, not a malformed application response.
+template <typename adapter_type>
+void throw_if_multiplexed_head_unavailable(adapter_type& adapter, http_response_head_error error) {
+    if (error == http_response_head_error::peer_stream_limit_reached) {
+        adapter.reset_stream(adapter_type::cancel_code);
+    } else if (error != http_response_head_error::closed) {
+        return;
+    }
+    throw_multiplexed_reset(*adapter.stream_.signal());
+}
 
 // Resetting a deferred request can erase the current entry during traversal.
 template <typename stream_table_type, typename cancel_stream_type>
@@ -320,12 +333,8 @@ private:
             }
             const auto head = io_.codec().submit_streaming_response_head(io_.stream_.id(), std::move(response), trailer_intent, current_http_date_seconds());
             if (!head) {
-                if (head.error() == http_response_head_error::peer_stream_limit_reached) {
-                    io_.reset_stream(adapter_type::cancel_code);
-                } else if (head.error() != http_response_head_error::closed) {
-                    throw std::logic_error("streaming response head submission failed");
-                }
-                throw_multiplexed_reset(signal_);
+                throw_if_multiplexed_head_unavailable(io_, head.error());
+                throw std::logic_error("streaming response head submission failed");
             }
             commit_multiplexed_head(io_, head->head_disposition() == http_response_stream_head_disposition::message_ended, true);
             return *head;
@@ -601,6 +610,7 @@ template <typename adapter_type>
 [[nodiscard]] auto submit_multiplexed_websocket(adapter_type& adapter, const http_request& request, http_response_tail& tail, const access_log_sink& access_log, context& context_value, const websocket_route_endpoint& endpoint, const websocket_handshake_validation_result& validation, std::span<const http_header_view> headers) {
     const auto handshake = adapter.codec().submit_websocket_handshake(adapter.stream_.id(), request, validation, {.supported_subprotocols_ = endpoint.subprotocols(), .response_headers_ = headers, .deflate_ = endpoint.deflate()}, current_http_date_seconds());
     if (!handshake) {
+        throw_if_multiplexed_head_unavailable(adapter, handshake.error());
         throw std::invalid_argument("WebSocket handshake rejected");
     }
     return websocket_upgrade_commit<typename adapter_type::tunnel_transport_type>(commit_multiplexed_upgrade(adapter, context_value, tail, access_log, http_status::ok), handshake->compression(), handshake->subprotocol());
@@ -659,7 +669,9 @@ public:
 private:
     static void write_interim(void* raw, const http_interim_response_head& interim) {
         auto& target = *static_cast<adapter_type*>(raw);
-        if (target.codec().submit_interim_response_head(target.stream_.id(), interim) != http_submit_status::accepted) {
+        const auto submitted = target.codec().submit_interim_response_head(target.stream_.id(), interim);
+        if (!submitted) {
+            throw_if_multiplexed_head_unavailable(target, submitted.error());
             throw std::invalid_argument("interim response rejected");
         }
         target.engine_.wake_writer();
@@ -791,7 +803,9 @@ template <typename adapter_type>
                     break;
                 case http_request_endpoint::tunnel: {
                     auto commit = [&adapter, &tail, &options](context& context_value, const http_response& head_response) {
-                        if (adapter.codec().submit_connect_response_head(adapter.stream_.id(), head_response, current_http_date_seconds()) != http_submit_status::accepted) {
+                        const auto submitted = adapter.codec().submit_connect_response_head(adapter.stream_.id(), head_response, current_http_date_seconds());
+                        if (!submitted) {
+                            throw_if_multiplexed_head_unavailable(adapter, submitted.error());
                             throw std::invalid_argument("CONNECT response head rejected");
                         }
                         return commit_multiplexed_upgrade(adapter, context_value, tail, options.access_log_, head_response.status());

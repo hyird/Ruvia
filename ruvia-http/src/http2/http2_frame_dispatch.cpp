@@ -274,6 +274,7 @@ void http2_engine::on_settings_frame(const nghttp2_frame& frame) {
         .no_rfc7540_priorities_ = peer_setting(NGHTTP2_SETTINGS_NO_RFC7540_PRIORITIES) != 0,
         .max_concurrent_streams_ = peer_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS),
         .max_frame_size_ = peer_setting(NGHTTP2_SETTINGS_MAX_FRAME_SIZE),
+        .max_header_list_size_ = peer_setting(NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE),
     };
     if (!receive_frame_metadata_) {
         return;

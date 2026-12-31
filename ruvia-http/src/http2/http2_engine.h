@@ -14,7 +14,6 @@
 
 #include "http2/http2_engine_support.h"
 #include "http2/http2_stream_state.h"
-#include "message/http_response_framing.h"
 #include "multiplexed/http_binary_message.h"
 #include "multiplexed/http_c_library_memory.h"
 #include "multiplexed/http_received_data_target.h"
@@ -23,9 +22,10 @@
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_frame.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_priority.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_request_head_view.h"
-#include "ruvia/http_response.h"
+#include "ruvia/http_response_head_error.h"
 
 namespace ruvia::detail {
 
@@ -122,7 +122,7 @@ public:
     void emit_request_headers(http2_stream_state& stream, http_stream_request_head_event head_event);
 
     // --- control, flow, and stream lifecycle (http2_control_and_flow.cpp) ------
-    [[nodiscard]] http2_stream_state* find_outbound_stream(std::uint32_t stream_id) noexcept;
+    [[nodiscard]] http2_stream_state* find_outbound_stream(http_stream_id stream_id) noexcept;
     [[nodiscard]] std::optional<http_submit_status> local_request_admission_error() const noexcept;
     void retire_stream_if_complete(http2_stream_state& stream) noexcept;
     void consume_received(std::uint32_t stream_id, std::size_t bytes);
@@ -139,14 +139,14 @@ public:
     void submit_goaway(std::uint32_t last_stream_id);
 
     // --- outbound submission helpers (http2_submit.cpp) ------------------------
-    void submit_header_frames(http2_stream_state& stream, std::span<const nghttp2_nv> fields, http_stream_end end_stream);
-    [[nodiscard]] std::optional<http_response_head_error> response_head_admission_error(const http2_stream_state* stream, http_status_code status) const noexcept;
-    [[nodiscard]] bool commit_final_response_head(http2_stream_state& stream, const http_response& response, const http_binary_response_head_plan& plan, std::optional<std::time_t> generated_date);
-    void commit_connect_response_head(http2_stream_state& stream, std::span<const nghttp2_nv> fields, const http_response_headers* headers);
-    void apply_response_priority(http2_stream_state& stream, const http_response_headers& headers);
-    void send_data(std::uint32_t stream_id, std::string_view bytes, http_stream_end end_stream);
-    template <typename trailers_type>
-    [[nodiscard]] http_finish_status end_local_stream(http_stream_id stream_id, const trailers_type& trailers);
+    using outbound_fields = http_binary_field_section<nghttp2_nv, NGHTTP2_NV_FLAG_NO_INDEX, NGHTTP2_NV_FLAG_NO_COPY_NAME>;
+    [[nodiscard]] std::uint64_t outbound_field_limit() const noexcept;
+    [[nodiscard]] tl::expected<http2_stream_state*, http_response_head_error> response_submission_stream(http_stream_id stream_id) noexcept;
+    [[nodiscard]] tl::expected<void, http_response_head_error> submit_interim_fields(http2_stream_state& stream, std::span<const nghttp2_nv> fields);
+    [[nodiscard]] tl::expected<void, http_response_head_error> submit_response_fields(http2_stream_state& stream, std::span<const nghttp2_nv> fields, http_stream_end end_stream);
+    void schedule_response(http2_stream_state& stream, const std::optional<http_priority_fields>& overrides);
+    void send_data(http2_stream_state& stream, std::string_view bytes, http_stream_end end_stream);
+    [[nodiscard]] http_finish_status end_body_stream(http2_stream_state& stream, std::span<const nghttp2_nv> trailers = {});
     [[nodiscard]] http_submit_status submit_extension_frame(http2_frame_type type, std::uint32_t stream_id, http2_extension_payload& payload);
     [[nodiscard]] tl::expected<http_stream_id, http_submit_status> submit_request_head(const http_request_head_view& request, std::span<const http_header> offer = {});
 

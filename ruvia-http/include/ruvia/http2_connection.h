@@ -6,7 +6,6 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <ctime>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -20,6 +19,7 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/detail/http_stream_submission.h"
 #include "ruvia/http2_frame.h"
 #include "ruvia/http2_observation.h"
 #include "ruvia/http2_push.h"
@@ -30,12 +30,8 @@
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_priority.h"
 #include "ruvia/http_request.h"
-#include "ruvia/http_request_expectation.h"
 #include "ruvia/http_request_head_view.h"
-#include "ruvia/http_response.h"
-#include "ruvia/http_response_stream.h"
 #include "ruvia/websocket_client_handshake.h"
-#include "ruvia/websocket_handshake_common.h"
 
 namespace ruvia {
 
@@ -84,6 +80,7 @@ struct http2_peer_settings final {
     bool no_rfc7540_priorities_{false};
     std::uint32_t max_concurrent_streams_{0xffffffffU};
     std::uint32_t max_frame_size_{16384};
+    std::uint32_t max_header_list_size_{0xffffffffU};
 };
 
 struct http2_send_window_state final {
@@ -221,7 +218,7 @@ struct http2_client_options final {
 // Accepted feed() storage must stay alive until all its events and borrowed DATA
 // views expire; a subsequent feed() may invalidate them. Allocation/callback
 // failures poison the connection and rethrow without rollback.
-class http2_connection final {
+class http2_connection final : public detail::http_stream_submission<http2_connection> {
 public:
     [[nodiscard]] static http2_connection server(const http2_server_options& options = {});
     [[nodiscard]] static http2_connection client(const http2_client_options& options = {});
@@ -266,18 +263,8 @@ public:
     [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, bytes_type&& bytes, http_stream_end end_stream = http_stream_end::keep_open, std::size_t max_payload_bytes = (std::numeric_limits<std::size_t>::max)()) {
         return submit_data(stream_id, as_chars(byte_view(std::forward<bytes_type>(bytes))), end_stream, max_payload_bytes);
     }
-    [[nodiscard]] http_finish_status finish_request(http_stream_id stream_id, argument_list<http_header_view> trailers = {});
-    [[nodiscard]] http_request_content_release_status release_request_content(http_stream_id stream_id) noexcept;
     [[nodiscard]] tl::expected<http_stream_request_head_event, http2_push_submit_error> submit_push_request(http_stream_id associated_stream_id, const http_request_head_view& request);
 
-    [[nodiscard]] http_submit_status submit_interim_response_head(http_stream_id stream_id, const http_interim_response_head& response);
-    [[nodiscard]] http_submit_status submit_connect_response_head(http_stream_id stream_id, const http_response& response, std::optional<std::time_t> generated_date = std::nullopt);
-    [[nodiscard]] websocket_handshake_validation_result validate_websocket_handshake(http_stream_id stream_id, const http_request& request, websocket_handshake_validation_options options = {}) const noexcept;
-    [[nodiscard]] tl::expected<websocket_extended_connect_negotiation, http_response_head_error> submit_websocket_handshake(http_stream_id stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options = {}, std::optional<std::time_t> generated_date = std::nullopt);
-    [[nodiscard]] tl::expected<http_buffered_response_write_plan, http_response_head_error> submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::time_t> generated_date = std::nullopt);
-    [[nodiscard]] tl::expected<http_response_stream_commit_plan, http_response_head_error> submit_streaming_response_head(http_stream_id stream_id, http_response response, http_response_trailer_intent trailer_intent = http_response_trailer_intent::none, std::optional<std::time_t> generated_date = std::nullopt);
-    [[nodiscard]] http_finish_status finish_response(http_stream_id stream_id, const http_response_trailer_section& trailers);
-    [[nodiscard]] http_finish_status finish_stream(http_stream_id stream_id);
     [[nodiscard]] http_submit_status submit_origin_advertisement(argument_list<std::string_view> origins);
     [[nodiscard]] http_submit_status submit_alternative_service_advertisement(http_stream_id stream_id, std::string_view origin, std::string_view field_value);
     [[nodiscard]] http_submit_status submit_priority_update(http_stream_id stream_id, http_priority_fields fields);
@@ -302,6 +289,7 @@ public:
 
 private:
     friend struct detail::http_multiplex_progress_access;
+    friend class detail::http_stream_submission<http2_connection>;
     explicit http2_connection(const detail::http2_engine_options& options);
     std::unique_ptr<detail::http2_engine> impl_;
 };

@@ -270,7 +270,7 @@ TEST(RuviaHttpPublicApi, http2_client_preserves_content_language_list_lines_in_w
     resp.header("Content-Language", localized_fields[0].value());
     resp.header("Content-Type", localized_fields[1].value());
     resp.header("content-language", localized_fields[2].value(), ruvia::http_response_header_mode::append);
-    ASSERT_TRUE(server.submit_response_head(*req, resp, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::head, resp)).has_value());
+    ASSERT_TRUE(server.submit_response_head(*req, resp).has_value());
     relay.transfer(server, client);
     const auto ev = client.next_event();
     ASSERT_TRUE(ev && ev->response_head());

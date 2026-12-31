@@ -236,8 +236,7 @@ private:
                         const auto built = req->build_request();
                         obs.authorities_.emplace_back(built.authority());
                         ruvia::http_response resp;
-                        const auto plan = ruvia::plan_buffered_http_response_write(built.known_method(), resp);
-                        if (!conn.submit_response_head(req->stream_id(), resp, plan)) {
+                        if (!conn.submit_response_head(req->stream_id(), resp)) {
                             throw std::runtime_error("HTTP/2 response rejected");
                         }
                     }

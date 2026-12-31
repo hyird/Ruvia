@@ -80,7 +80,7 @@ enum class http_connection_role : std::uint8_t {
     server,
 };
 
-// Head and control submissions. closed is an expected race with a reset
+// Request head and control submissions. closed is an expected race with a reset
 // stream or a failed connection; for a new request it also covers a
 // connection that admits no further stream (a peer GOAWAY, or exhausted
 // stream identifiers). invalid_state is a request the role or
@@ -100,9 +100,8 @@ enum class http_submit_status : std::uint8_t {
     // HTTP/3 only: submit_origin_advertisement() found the control stream's
     // output budget full; retry after acknowledgements free it.
     backpressured,
-    // HTTP/2 only: submit_request_head() or submit_interim_response_head() on
-    // a reserved push stream found no slot under the peer's
-    // SETTINGS_MAX_CONCURRENT_STREAMS (RFC 9113 §5.1.2, §8.4.2); retry after a
+    // HTTP/2 only: no request slot under the peer's
+    // SETTINGS_MAX_CONCURRENT_STREAMS (RFC 9113 §5.1.2); retry after a
     // local stream closes.
     peer_stream_limit_reached,
     // HTTP/2 only: submit_request_head() found the fixed local stream

@@ -2,6 +2,7 @@
 
 #if defined(RUVIA_ENABLE_HTTP2) || defined(RUVIA_ENABLE_HTTP3)
 
+#include <cstdint>
 #include <exception>
 #include <optional>
 #include <stdexcept>
@@ -94,38 +95,40 @@ void commit_multiplexed_head(io_type& io, bool ended, bool observed) noexcept {
     io.engine_.wake_writer();
 }
 
+// The stream records rejection or completion. Only the committed head can
+// authorize further payload, regardless of the plan used for file preflight.
 template <typename io_type>
-[[nodiscard]] bool submit_multiplexed_buffered_head(io_type& io, const http_response& response, const http_buffered_response_write_plan& plan, response_stream_state* state) {
+[[nodiscard]] std::uint64_t submit_multiplexed_buffered_head(io_type& io, const http_response& response, response_stream_state* state) {
     if constexpr (requires { io.prepare_response_write(); }) {
         if (state) {
             io.prepare_response_write();
         }
     }
-    const auto head = io.codec().submit_response_head(io.stream_.id(), response, plan, current_http_date_seconds());
+    const auto head = io.codec().submit_response_head(io.stream_.id(), response, current_http_date_seconds());
     if (!head) {
         if (head.error() != http_response_head_error::closed) {
             // A promised push over the peer's concurrency limit is cancelled,
             // not a protocol failure of the parent request or connection.
             io.reset_stream(head.error() == http_response_head_error::peer_stream_limit_reached ? io_type::cancel_code : io_type::error_type::internal_error);
         }
-        return false;
+        return 0;
     }
     commit_multiplexed_head(io, !head->send_body(), state != nullptr);
     if (state) {
         state->mark_committed(plan_http_response_stream_commit(http_multiplexed_frames{}, head->body_plan().request_method(), head->body_plan().response_status(), http_response_trailer_intent::none));
     }
-    return true;
+    return head->send_body() ? head->content_length() : 0;
 }
 
 // Open before HEADERS. Wait for credit before taking a read slot, then check
 // again: another stream may have consumed the connection window in the meantime.
 template <typename io_type>
-[[nodiscard]] task<std::optional<response_file_failure>> write_multiplexed_segments(io_type& io, const http_response& response, http_buffered_response_write_plan plan, response_stream_state* state) {
+[[nodiscard]] task<std::optional<response_file_failure>> write_multiplexed_segments(io_type& io, const http_response& response, bool send_body, response_stream_state* state) {
     auto& signal = *io.stream_.signal();
     auto& reads = signal.file_reads();
     auto source = reads.source(response, signal);
     if (response.has_file_representation()) {
-        const bool opened = co_await reads.open_file_body(source, plan.send_body(), signal);
+        const bool opened = co_await reads.open_file_body(source, send_body, signal);
         if (io.stream_aborted()) {
             co_return std::nullopt;
         }
@@ -133,10 +136,7 @@ template <typename io_type>
             co_return *source.failure();
         }
     }
-    if (!submit_multiplexed_buffered_head(io, response, plan, state)) {
-        co_return std::nullopt;
-    }
-    auto remaining = plan.content_length();
+    auto remaining = submit_multiplexed_buffered_head(io, response, state);
     while (remaining != 0) {
         std::optional<multiplexed_file_read_limiter::slot> slot;
         auto max_bytes = response_file_read_ahead_bytes;
@@ -213,9 +213,9 @@ template <typename io_type>
         return {};
     }
     if (!plan.body_plan().body_suppressed() && response.has_segmented_body()) {
-        return write_multiplexed_segments(io, response, plan, state);
+        return write_multiplexed_segments(io, response, plan.send_body(), state);
     }
-    if (!submit_multiplexed_buffered_head(io, response, plan, state) || !plan.send_body()) {
+    if (submit_multiplexed_buffered_head(io, response, state) == 0) {
         return {};
     }
     multiplexed_data data{response.body(), response.shared_body(), http_stream_end::end_stream, &response};

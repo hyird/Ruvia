@@ -3679,7 +3679,7 @@ public:
 | `body_plan()` | 方法/状态正文计划。 |
 | `content_length()` | 规划时的 `buffered_representation_length(response)`。 |
 | `send_body()` | `!body_plan().body_suppressed() && content_length() != 0`：是否需要传送 payload 字节。为 `false` 时仍可能存在零长度文件片段需要校验（见 [6.1.1](#api-http-response-h)）。 |
-| `matches_response(response)` | `response` 的状态与当前表示长度仍与计划一致；HTTP/2、HTTP/3 提交缓冲响应时据此拒绝计划后被修改的响应。 |
+| `matches_response(response)` | 判断 `response` 的状态和当前表示长度是否仍与快照一致；不比较表示的内容或其他字段。 |
 
 ### 6.4 `"ruvia/http_response_stream.h"`
 <a id="api-http-response-stream-h"></a>
@@ -3790,7 +3790,7 @@ public:
 ### 6.5 `"ruvia/http_response_head_error.h"`
 <a id="api-http-response-head-error-h"></a>
 
-HTTP/1、HTTP/2、HTTP/3 与流式响应共享的返回值携带型响应头提交/规划错误枚举叶子头。无条件安装；仅依赖标准库 `<cstdint>`。源码：[`ruvia-http/include/ruvia/http_response_head_error.h`](../ruvia-http/include/ruvia/http_response_head_error.h)
+HTTP/1、HTTP/2、HTTP/3 与流式响应共享的响应头规划和提交错误。无条件安装；仅依赖标准库 `<cstdint>`。源码：[`ruvia-http/include/ruvia/http_response_head_error.h`](../ruvia-http/include/ruvia/http_response_head_error.h)
 
 ```cpp
 namespace ruvia {
@@ -3809,8 +3809,8 @@ enum class http_response_head_error : std::uint8_t {
 | `closed` | 多路复用 | 流已不存在或连接已失败 |
 | `invalid_state` | 共有 | 已提交过最终响应头，或角色/流无法接受 |
 | `invalid_message` | 共有 | 响应无法表示（连接专用字段、非最终状态码、非法 `Content-Length` 或 `Transfer-Encoding`、超出字段节上限等） |
-| `response_plan_mismatch` | 共有 | 写入计划不描述此响应 |
-| `peer_stream_limit_reached` | 仅 HTTP/2 | 推送流在对端 `SETTINGS_MAX_CONCURRENT_STREAMS` 下没有空位（RFC 9113 §8.4） |
+| `response_plan_mismatch` | 接收外部计划的接口 | 调用方给出的计划不描述此响应；HTTP/2、HTTP/3 在流上直接生成计划，不返回此错误 |
+| `peer_stream_limit_reached` | 仅 HTTP/2 | 推送流的首个响应头（含 1xx）在对端 `SETTINGS_MAX_CONCURRENT_STREAMS` 下没有空位（RFC 9113 §8.4） |
 
 ## 7. 内容编码、Multipart 与 SSE
 
@@ -8401,7 +8401,7 @@ struct http_data_submit_result final {
 
 流标识 `http_stream_id`、流结束意图枚举 `http_stream_end` 与谓词 `http_stream_ends(value)` 定义于本头公开包含的 [`"ruvia/http_protocol.h"`](#api-http-protocol-h)（见 4.10.4）。
 
-`http_submit_status`（首部与控制类提交的结果；未 `accepted` 的提交不发出任何帧）：
+`http_submit_status`（请求头与控制类提交的结果；未 `accepted` 的提交不发出任何帧）：
 
 | 值 | 协议 | 含义 |
 | --- | --- | --- |
@@ -8434,7 +8434,9 @@ struct http_data_submit_result final {
 | `closed` | 共有 | 流已消失或发送半边已放弃；消费 0 字节 |
 | `invalid_message` | 共有 | 输入会超出声明的 `Content-Length`，或在不足该长度时结束流；什么都未消费 |
 
-响应头提交与规划错误枚举 [`http_response_head_error`](#api-http-response-head-error-h) 定义于本头公开包含的 [`"ruvia/http_response_head_error.h"`](#api-http-response-head-error-h)。
+两个连接的响应头提交均返回 `tl::expected<T, http_response_head_error>`（[错误枚举](#api-http-response-head-error-h)）。临时响应和接受 CONNECT 的成功值为 `void`；缓冲、流式响应和 WebSocket 握手分别返回实际提交的写入计划、流式提交计划和协商结果。缓冲和流式响应都从流中取得请求方法，调用方不传计划。例如，HEAD 的缓冲写入计划可以有非零 `content_length()`，但 `send_body()` 为 `false`，不能再提交 DATA。
+
+请求头、推送承诺、响应头（含 1xx、CONNECT 与 WebSocket）和两方向的非空 Trailer 均按提交时的有效字段节上限校验。每个字段计未压缩的名称和值的字节数另加 32，包括伪首部和实际生成的字段。恰好达到上限可提交；超限返回 `invalid_message`（HTTP/2 推送承诺返回 `invalid_request`），不占用新流号、不提交字段节、不关闭发送半边，可缩减字段后重试。
 
 提交请求或响应头时还检查 `max_http_header_fields`：请求按接收方生成的普通字段计数，包含推导出的 `Host`，非空 `Cookie` 合并后只算一条；响应按实际发出的普通字段计数，包含生成的 `Date`、`Content-Length` 和协商字段。伪首部只计入协议字节预算。超出字段数上限的提交返回 `invalid_message`（HTTP/2 推送返回 `invalid_request`），不打开流或提交响应头。
 
@@ -8445,7 +8447,7 @@ struct http_data_submit_result final {
 | [`http_stream_id`](#api-http-protocol-h)（[`"ruvia/http_protocol.h"`](#api-http-protocol-h)） | 全部流 API 均使用 `std::uint64_t` | 全部流 API 均使用 `std::uint64_t` |
 | `http_connection_role` | `role()` | `role()` |
 | [`http_request_head_view`](#api-http-request-head-view-h) | 客户端 `submit_request_head(request)`（流号由 HTTP/2 分配，返回 `tl::expected<http_stream_id, http_submit_status>`）；服务端 `submit_push_request()` | 客户端 `submit_request_head(stream_id, request)`（流号由 QUIC 分配） |
-| `http_submit_status` | 请求头失败分支、临时响应、CONNECT 响应、reset、PING、SETTINGS、ORIGIN/ALTSVC、PRIORITY_UPDATE、`begin_drain()` / `finish_drain()` | 见 HTTP/3 章节 |
+| `http_submit_status` | 请求头失败分支、reset、PING、SETTINGS、ORIGIN/ALTSVC、PRIORITY_UPDATE、`begin_drain()` / `finish_drain()` | 请求头、ORIGIN、PRIORITY_UPDATE、`begin_drain()` / `finish_drain()` |
 | `http_stream_end` / `http_stream_ends`（[`"ruvia/http_protocol.h"`](#api-http-protocol-h)） | `submit_data()` 携带 `END_STREAM` 意图 | `submit_data()` / `read_stream()` 携带 `FIN` 意图 |
 | `http_data_submit_result` | `submit_data(id, bytes, end_stream, max_payload_bytes)` | `submit_data(id, bytes, end_stream)` |
 | `http_finish_status` | `finish_request()`、`finish_response()`、`finish_stream()` | 同名方法 |
@@ -8912,6 +8914,7 @@ struct http2_peer_settings final {
     bool no_rfc7540_priorities_{false};
     std::uint32_t max_concurrent_streams_{0xffffffffU};
     std::uint32_t max_frame_size_{16384};
+    std::uint32_t max_header_list_size_{0xffffffffU};
 };
 
 struct http2_send_window_state final {
@@ -8947,7 +8950,7 @@ using http2_data_output_observer = void (*)(void*, http_stream_id, std::size_t) 
 - `http2_setting_entry`、`http2_received_priority` 定义于 [`"ruvia/http2_observation.h"`](#api-http2-observation-h)（由本头公开包含）。
 - `http2_received_settings`：`received_settings` 事件的载荷，即一个已应用的非 ACK SETTINGS 帧中经 `nghttp2` 解码的条目。重复的已知 ID 合并为一项（取最后的值，位置为首次出现处），未知 ID 按线上顺序保留；同一帧先降低后升高 `HEADER_TABLE_SIZE` 时，末尾另附一项携带其中的最小值（RFC 7541 §4.2 要求编码器先确认该最小值）。超过 `max_frame_entries`（`http2_max_frame_settings_entries = 32`）项的 SETTINGS 帧本身以 `GOAWAY(ENHANCE_YOUR_CALM)` 结束连接，因此事件以 `max_entries`（33）项定长数组内联保存，不分配内存，也不借用 `feed()` 输入。`size()` 返回条目数；`at(index)` 越界抛 `std::out_of_range`。
 - `http2_received_window_update`：`received_window_update` 事件载荷，连接实际应用的 WINDOW_UPDATE（stream 0 或存活流）。
-- `http2_peer_settings`：对端最近一个 SETTINGS 帧之后生效、约束本端提交的值（RFC 9113 §6.5.2）。`enable_connect_protocol_` 对应 RFC 8441 §3；`enable_push_` 只有客户端发送的值约束服务端；`no_rfc7540_priorities_` 对应 RFC 9218 §2.1；默认值为协议初始值。
+- `http2_peer_settings`：对端最近一个 SETTINGS 帧之后生效、约束本端提交的值（RFC 9113 §6.5.2）。`enable_connect_protocol_` 对应 RFC 8441 §3；`enable_push_` 只有客户端发送的值约束服务端；`no_rfc7540_priorities_` 对应 RFC 9218 §2.1。`max_header_list_size_` 是对端接收的字段列表上限，未通告时以 `0xffffffffU` 表示无限制。关闭帧元数据事件不影响快照更新。
 - `http2_send_window_state`：存活流的发送流控只读观察；`available_` 为连接窗口与流窗口的较小者，下限截断为 0。
 - `http2_feed_status`（`feed()` 对每段输入采取全有或全无的所有权）：
 
@@ -9095,7 +9098,7 @@ struct http2_client_options final {
 | `request_target_policy_` | `settings_` | `strict_rfc3986` | 请求目标校验策略；非法枚举值抛 `std::invalid_argument` |
 | `budget_` / `max_bytes_` | `memory_` | `nullptr` / `SIZE_MAX` | [`http_codec_memory_options`](#api-http-codec-memory-h) 限制本连接 `nghttp2` 原生工作内存。外部预算须活过连接，单连接上限须为正数 |
 
-收到的 `HEADERS` / `PUSH_PROMISE` 与后续 `CONTINUATION` 的载荷字节累计不得超过 `max_header_list_size_` 的四倍；超限以 `COMPRESSION_ERROR` 关闭连接。
+本端 `settings_.max_header_list_size_` 只约束接收，不限制发送。收到的 `HEADERS` / `PUSH_PROMISE` 与后续 `CONTINUATION` 的载荷字节累计不得超过这个值的四倍；超限以 `COMPRESSION_ERROR` 关闭连接。
 
 #### 11.4.5 `class http2_connection`
 
@@ -9139,11 +9142,11 @@ public:
     [[nodiscard]] http_request_content_release_status release_request_content(http_stream_id stream_id) noexcept;
     [[nodiscard]] tl::expected<http_stream_request_head_event, http2_push_submit_error> submit_push_request(http_stream_id associated_stream_id, const http_request_head_view& request);
 
-    [[nodiscard]] http_submit_status submit_interim_response_head(http_stream_id stream_id, const http_interim_response_head& response);
-    [[nodiscard]] http_submit_status submit_connect_response_head(http_stream_id stream_id, const http_response& response, std::optional<std::time_t> generated_date = std::nullopt);
+    [[nodiscard]] tl::expected<void, http_response_head_error> submit_interim_response_head(http_stream_id stream_id, const http_interim_response_head& response);
+    [[nodiscard]] tl::expected<void, http_response_head_error> submit_connect_response_head(http_stream_id stream_id, const http_response& response, std::optional<std::time_t> generated_date = std::nullopt);
     [[nodiscard]] websocket_handshake_validation_result validate_websocket_handshake(http_stream_id stream_id, const http_request& request, websocket_handshake_validation_options options = {}) const noexcept;
     [[nodiscard]] tl::expected<websocket_extended_connect_negotiation, http_response_head_error> submit_websocket_handshake(http_stream_id stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options = {}, std::optional<std::time_t> generated_date = std::nullopt);
-    [[nodiscard]] tl::expected<http_buffered_response_write_plan, http_response_head_error> submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::time_t> generated_date = std::nullopt);
+    [[nodiscard]] tl::expected<http_buffered_response_write_plan, http_response_head_error> submit_response_head(http_stream_id stream_id, const http_response& response, std::optional<std::time_t> generated_date = std::nullopt);
     [[nodiscard]] tl::expected<http_response_stream_commit_plan, http_response_head_error> submit_streaming_response_head(http_stream_id stream_id, http_response response, http_response_trailer_intent trailer_intent = http_response_trailer_intent::none, std::optional<std::time_t> generated_date = std::nullopt);
     [[nodiscard]] http_finish_status finish_response(http_stream_id stream_id, const http_response_trailer_section& trailers);
     [[nodiscard]] http_finish_status finish_stream(http_stream_id stream_id);
@@ -9217,13 +9220,13 @@ DATA 提交（双角色）：
 - `submit_connect_response_head(stream_id, response, generated_date = std::nullopt)`：仅用无正文、无 `Content-Length`、无 `Transfer-Encoding` 的 2xx 响应接受 CONNECT（RFC 9113 §8.5）。拒绝时使用普通最终响应头。乐观 DATA 与半关闭规则见[共享流事件](#api-http-multiplexed-stream-h)。已建立隧道上的未知扩展帧被丢弃（RFC 9113 §5.5），ALTSVC 与 ORIGIN 也被忽略（RFC 7838 §4、RFC 8336 §2.1）。
 - `validate_websocket_handshake(stream_id, request, options)`：依据已解码的流状态与语义请求校验 RFC 8441 Extended CONNECT WebSocket 引导；`request` 须在调用期间存活。流不存在，或不是等待接受的 Extended CONNECT WebSocket 流时，返回 `websocket_handshake_error::invalid_request`。结果类型见 [`"ruvia/websocket_handshake_common.h"`](#api-websocket-handshake-common-h)。
 - `submit_websocket_handshake(stream_id, request, validation, options, generated_date = std::nullopt)`：以校验结果提交 2xx 握手响应，成功返回 `websocket_extended_connect_negotiation`，失败返回 `http_response_head_error`。
-- `submit_response_head(stream_id, response, write_plan, generated_date = std::nullopt)`：只提交缓冲响应的最终头；返回已提交的 [`http_buffered_response_write_plan`](#api-http-response-body-h)，告知剩余多少表示需要以 DATA 或文件输出。
+- `submit_response_head(stream_id, response, generated_date = std::nullopt)`：只提交缓冲响应的最终头；根据流上的请求方法和当前响应生成并返回 [`http_buffered_response_write_plan`](#api-http-response-body-h)。仅在 `send_body()` 为真时，调用方还需以 DATA 发送 `content_length()` 字节。
 - `submit_streaming_response_head(stream_id, response, trailer_intent, generated_date = std::nullopt)`：提交最终通用响应头，并为后续 `submit_data()` 保持合格的响应正文打开，返回 [`http_response_stream_commit_plan`](#api-http-response-stream-h)。不自动生成 `Content-Length`；显式值存在时约束提交的 DATA 总字节。
   - 上述四个响应头入口在响应无显式 `Date` 且调用方传入 `generated_date` 时生成 IMF-fixdate `date` 字段，`std::nullopt` 时不生成（协议层无时钟）。
   - 两种最终头提交都以 `invalid_message` 拒绝连接专用字段（RFC 9113 §8.2.2），唯一例外是值恰为 `chunked` 的 `Transfer-Encoding`（忽略 OWS 与 ASCII 大小写）：它是 HTTP/1 也会替换的分帧提示，HTTP/2 写入器将其省略。重复的 `Priority` 字段合成一个结构化字段字典，合法的响应参数覆盖对应的请求调度值。
-- `finish_response(stream_id, trailers)`：全部正文已被消费后调用；返回前编码 Trailer，此后字段存储可释放。内容未达 `Content-Length` 或 Trailer 超过本地字段节 64 KiB 上限（每字段计名称和值的字节数另加 32，RFC 9113 §6.5.2）时，返回 `invalid_message`，不关闭发送半边。无 Trailer 时按 `finish_request()` 的窗口规则可能返回 `backpressured`。
+- `finish_response(stream_id, trailers)`：全部正文已被消费后调用；返回前编码 Trailer，此后字段存储可释放。内容未达 `Content-Length` 或 Trailer 超过当前出站字段列表上限时，返回 `invalid_message`，不关闭发送半边。无 Trailer 时按 `finish_request()` 的窗口规则可能返回 `backpressured`。
 - `finish_stream(stream_id)`：任一角色不带 Trailer 地结束打开的发送半边（包括客户端仍在等待响应的 CONNECT），结果同无 Trailer 的 `finish_request()`；没有打开发送半边的流抛 `std::logic_error`。
-- `submit_push_request(associated_stream_id, request)`：服务端推送（[RFC 9113 §8.4](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.4)）；`request` 必须是带 authority、无内容的常规 GET 或 HEAD。PUSH_PROMISE 只预留流，不计入对端 `SETTINGS_MAX_CONCURRENT_STREAMS`，即使对端上限为 0 也可预留（§5.1.2、§8.4.2）。首次响应 HEADERS（含 1xx）须有并发空位，否则临时头返回 `peer_capability_unavailable`、最终头返回 `peer_stream_limit_reached`，承诺仍可在有空位后应答。成功提交承诺返回用于产生响应的独立服务端请求头 [`http_stream_request_head_event`](#api-http-multiplexed-stream-h)；取消未应答的承诺使用 `submit_reset()`。
+- `submit_push_request(associated_stream_id, request)`：服务端推送（[RFC 9113 §8.4](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.4)）；`request` 必须是带 authority、无内容的常规 GET 或 HEAD。PUSH_PROMISE 只预留流，不计入对端 `SETTINGS_MAX_CONCURRENT_STREAMS`，即使对端并发上限为 0 也可预留（§5.1.2、§8.4.2）。首次响应 HEADERS（含 1xx）须有并发空位，否则返回 `http_response_head_error::peer_stream_limit_reached`，承诺仍可在有空位后应答。成功提交承诺返回用于产生响应的独立服务端请求头 [`http_stream_request_head_event`](#api-http-multiplexed-stream-h)；取消未应答的承诺使用 `submit_reset()`。
 
 控制帧与通告：
 
@@ -9258,6 +9261,7 @@ DATA 提交（双角色）：
 
 字段与消息语义：
 
+- **出站字段列表**：RFC 9113 §6.5.2 将 `SETTINGS_MAX_HEADER_LIST_SIZE` 定义为建议值；本库发送时取 `max_http_header_bytes`（64 KiB）与当前对端值的较小者。未收到设置时按 64 KiB；后续设置对下一次提交生效，包括已有流的响应和 Trailer。对端值为 0 时不能提交任何非空字段节，不影响无 Trailer 的终结。
 - **出站 HPACK**：复用连接唯一的 `nghttp2` 编码器，动态表容量取 `4096` 字节与对端 `SETTINGS_HEADER_TABLE_SIZE` 的较小值；对端扩大设置不会突破本端上限。
 - **压缩内存**：表容量按 RFC 7541 §4.1 的条目大小计算，不含库元数据；压缩状态不跨连接共享。
 - **凭据保护**：`authorization`、`proxy-authorization`、`cookie`、`set-cookie` 以 never-indexed 发送，不进入出站动态表。
@@ -9790,12 +9794,12 @@ public:
     [[nodiscard]] http_finish_status finish_stream(http_stream_id stream_id);
     [[nodiscard]] http_finish_status finish_request(http_stream_id stream_id, argument_list<http_header_view> trailers = {});
 
-    [[nodiscard]] tl::expected<http_buffered_response_write_plan, http_response_head_error> submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::time_t> generated_date = std::nullopt);
+    [[nodiscard]] tl::expected<http_buffered_response_write_plan, http_response_head_error> submit_response_head(http_stream_id stream_id, const http_response& response, std::optional<std::time_t> generated_date = std::nullopt);
     [[nodiscard]] tl::expected<http_response_stream_commit_plan, http_response_head_error> submit_streaming_response_head(http_stream_id stream_id, http_response response, http_response_trailer_intent trailer_intent = http_response_trailer_intent::none, std::optional<std::time_t> generated_date = std::nullopt);
-    [[nodiscard]] http_submit_status submit_interim_response_head(http_stream_id stream_id, const http_interim_response_head& response);
+    [[nodiscard]] tl::expected<void, http_response_head_error> submit_interim_response_head(http_stream_id stream_id, const http_interim_response_head& response);
     [[nodiscard]] http_finish_status finish_response(http_stream_id stream_id, const http_response_trailer_section& trailers);
 
-    [[nodiscard]] http_submit_status submit_connect_response_head(http_stream_id stream_id, const http_response& response, std::optional<std::time_t> generated_date = std::nullopt);
+    [[nodiscard]] tl::expected<void, http_response_head_error> submit_connect_response_head(http_stream_id stream_id, const http_response& response, std::optional<std::time_t> generated_date = std::nullopt);
     [[nodiscard]] websocket_handshake_validation_result validate_websocket_handshake(http_stream_id stream_id, const http_request& request, websocket_handshake_validation_options options = {}) const noexcept;
     [[nodiscard]] tl::expected<websocket_extended_connect_negotiation, http_response_head_error> submit_websocket_handshake(http_stream_id stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options = {}, std::optional<std::time_t> generated_date = std::nullopt);
 
@@ -9889,7 +9893,7 @@ public:
 
 | 成员 | 说明 |
 | --- | --- |
-| `submit_response_head(stream_id, response, write_plan, generated_date = std::nullopt)` | 提交最终头：`:status`、小写名称的响应字段（§4.2）、响应缺 `Date` 且传入 `generated_date` 时生成 IMF-fixdate `date`、计划推导的 Content-Length；连接专属字段被拒绝。计划需要发送内容时流保持开启，`submit_data()` 总量必须等于计划长度后才能 `finish_stream()`。成功返回计划，失败返回 `http_response_head_error`。 |
+| `submit_response_head(stream_id, response, generated_date = std::nullopt)` | 根据流上的请求方法和当前响应生成并返回缓冲写入计划。最终头包含 `:status`、小写字段名（§4.2）和按计划生成的 Content-Length；响应缺 `Date` 且传入 `generated_date` 时生成 IMF-fixdate `date`。拒绝连接专属字段。仅在 `send_body()` 为真时流保持开启，`submit_data()` 总量必须等于计划长度后才能 `finish_stream()`。 |
 | `submit_streaming_response_head(stream_id, response, trailer_intent, generated_date = std::nullopt)` | 流式最终头：应用给出的 Content-Length 成为精确内容总量，否则内容无界。HEAD 请求、204、304 等抑制正文的响应随头结束流。请求方法使用该流收到的 `:method`，不由调用方传入。`generated_date` 语义同上。 |
 | `submit_interim_response_head(stream_id, response)` | 最终头之前的 1xx 响应（§4.1）；字段节超出本地或对端上限返回 `invalid_message`。 |
 | `finish_response(stream_id, trailers)` | 结束流式响应：空字段节仅结束内容，否则作为尾随 HEADERS 帧发送；内容未开启时抛 `std::logic_error`。 |

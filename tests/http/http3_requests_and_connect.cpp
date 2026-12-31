@@ -416,8 +416,8 @@ TEST(Ruvia, http3_connect_request_submission_validates_authority_and_preserves_t
     http3_event_log server, client;
     ASSERT_TRUE(peers.to_server(server));
     ruvia::http_response accepted;
-    ASSERT_EQ(peers.server_.submit_connect_response_head(0, accepted), ruvia::http_submit_status::accepted);
-    EXPECT_EQ(peers.server_.submit_connect_response_head(0, accepted), ruvia::http_submit_status::invalid_state);
+    ASSERT_TRUE(peers.server_.submit_connect_response_head(0, accepted).has_value());
+    EXPECT_TRUE(rejected_with(peers.server_.submit_connect_response_head(0, accepted), ruvia::http_response_head_error::invalid_state));
     ASSERT_TRUE(peers.to_client(client));
     EXPECT_EQ(peers.client_.submit_data(0, "tunnel").consumed_bytes_, 6U);
     ASSERT_EQ(peers.client_.finish_stream(0), ruvia::http_finish_status::accepted);
@@ -484,7 +484,7 @@ TEST(Ruvia, http3_extended_connect_negotiation_only_gates_its_own_tunnel_stream)
     ruvia::http_response accepted;
     accepted.status(ruvia::http_status::created);
     accepted.header("Capsule-Protocol", "?1");
-    ASSERT_EQ(peers.server_.submit_connect_response_head(tunnel_stream, accepted), ruvia::http_submit_status::accepted);
+    ASSERT_TRUE(peers.server_.submit_connect_response_head(tunnel_stream, accepted).has_value());
     ASSERT_TRUE(peers.to_client(client));
     const auto* resp = client.header(tunnel_stream);
     ASSERT_TRUE(resp && resp->status_);
@@ -605,10 +605,10 @@ TEST(Ruvia, http3_expect_continue_gates_data_and_fin_until_the_peer_answers) {
     http3_event_log server, client;
     ASSERT_TRUE(peers.to_server(server));
     EXPECT_TRUE(server.data(0).empty() && !server.ended(0));
-    ASSERT_EQ(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::continue_)), ruvia::http_submit_status::accepted);
+    ASSERT_TRUE(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::continue_)).has_value());
     ruvia::http_response rejection;
     rejection.status(ruvia::http_status::expectation_failed);
-    ASSERT_TRUE(submit_buffered_response(peers.server_, 4, rejection, ruvia::http_known_method::post));
+    ASSERT_TRUE(submit_buffered_response(peers.server_, 4, rejection));
     ASSERT_TRUE(peers.to_client(client));
 
     EXPECT_EQ(peers.client_.available_output_bytes(4), 0U);
@@ -689,13 +689,13 @@ TEST(Ruvia, http3_connect_defers_optimistic_fin_until_the_server_decides) {
         EXPECT_FALSE(peers.server_.next_event());
         ruvia::http_response response;
         if (accept) {
-            ASSERT_EQ(peers.server_.submit_connect_response_head(0, response), ruvia::http_submit_status::accepted);
+            ASSERT_TRUE(peers.server_.submit_connect_response_head(0, response).has_value());
             const auto end = peers.server_.next_event();
             ASSERT_TRUE(end && end->tunnel_end() && end->tunnel_end()->stream_id() == 0);
-            EXPECT_EQ(peers.server_.submit_connect_response_head(0, response), ruvia::http_submit_status::invalid_state);
+            EXPECT_TRUE(rejected_with(peers.server_.submit_connect_response_head(0, response), ruvia::http_response_head_error::invalid_state));
         } else {
             response.status(ruvia::http_status::forbidden);
-            ASSERT_TRUE(submit_buffered_response(peers.server_, 0, response, ruvia::http_known_method::connect));
+            ASSERT_TRUE(submit_buffered_response(peers.server_, 0, response));
         }
         EXPECT_FALSE(peers.server_.next_event());
         EXPECT_EQ(sink.total(0), 0U);
@@ -716,7 +716,7 @@ TEST(Ruvia, http3_connect_fin_is_directional_and_rejection_finishes_a_stalled_wr
             ASSERT_EQ(peers.client_.finish_stream(0), ruvia::http_finish_status::accepted);
             ASSERT_TRUE(peers.to_server(server));
             EXPECT_EQ(server.sequence_, "H");
-            ASSERT_EQ(peers.server_.submit_connect_response_head(0, response), ruvia::http_submit_status::accepted);
+            ASSERT_TRUE(peers.server_.submit_connect_response_head(0, response).has_value());
             drain_events(peers.server_, server);
             EXPECT_EQ(server.sequence_, "HE");
             EXPECT_TRUE(server.tunnel_ended(0));
@@ -729,7 +729,7 @@ TEST(Ruvia, http3_connect_fin_is_directional_and_rejection_finishes_a_stalled_wr
             EXPECT_TRUE(client.tunnel_ended(0));
         } else {
             response.status(ruvia::http_status::forbidden);
-            ASSERT_TRUE(submit_buffered_response(peers.server_, 0, response, ruvia::http_known_method::connect));
+            ASSERT_TRUE(submit_buffered_response(peers.server_, 0, response));
             ASSERT_TRUE(peers.to_client(client));
             EXPECT_TRUE(client.ended(0));
             EXPECT_FALSE(peers.client_.output_flushed(0));
@@ -778,7 +778,7 @@ TEST(Ruvia, http3_rejected_connect_trailers_and_data_handling) {
         ASSERT_TRUE(peers.to_server(server));
         ruvia::http_response forbidden;
         forbidden.status(ruvia::http_status::forbidden);
-        ASSERT_TRUE(submit_buffered_response(peers.server_, 0, forbidden, ruvia::http_known_method::connect));
+        ASSERT_TRUE(submit_buffered_response(peers.server_, 0, forbidden));
     };
     {
         http3_peers peers;

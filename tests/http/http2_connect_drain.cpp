@@ -169,7 +169,7 @@ TEST(Ruvia, http2_connect_data_before_accept_is_held_and_delivered_as_tunnel_dat
         const auto before = take_frames(server);
         EXPECT_FALSE(has_frame(before, ruvia::http2_frame_type::rst_stream, 1) || has_frame(before, ruvia::http2_frame_type::window_update, 1) || has_frame(before, ruvia::http2_frame_type::window_update, 0));
 
-        ASSERT_EQ(server.submit_connect_response_head(1, ruvia::http_response{}), ruvia::http_submit_status::accepted);
+        ASSERT_TRUE(server.submit_connect_response_head(1, ruvia::http_response{}).has_value());
         log.held_credit_.reset();
         const auto after = take_frames(server);
         EXPECT_TRUE(has_frame(after, ruvia::http2_frame_type::headers, 1) && has_frame(after, ruvia::http2_frame_type::window_update, 1) && has_frame(after, ruvia::http2_frame_type::window_update, 0));
@@ -179,6 +179,42 @@ TEST(Ruvia, http2_connect_data_before_accept_is_held_and_delivered_as_tunnel_dat
         EXPECT_EQ(ts, ruvia::http2_feed_status::accepted);
         EXPECT_EQ(tlog.sequence_, "TX");
         EXPECT_EQ(tlog.text(1), "tail");
+    }
+}
+
+TEST(Ruvia, http2_tunnel_headers_retry_after_peer_limit_change) {
+    for (const bool websocket : {false, true}) {
+        http2_pair peers;
+        ruvia::websocket_client_negotiation negotiation({});
+        const auto open = [&] {
+            return websocket ? peers.client_.submit_websocket_request_head(negotiation, "https", "example.test", "/ws")
+                             : peers.client_.submit_request_head({.method_ = "CONNECT", .authority_ = "example.test:443"});
+        };
+        apply_peer_header_limit(peers.client_, 0);
+        EXPECT_TRUE(rejected_with(open(), ruvia::http_submit_status::invalid_message));
+        EXPECT_FALSE(peers.client_.wants_write());
+        apply_peer_header_limit(peers.client_, 1024);
+        ASSERT_EQ(open().value(), 1U);
+        peers.to_server();
+        const auto head = take_request_head(peers.server_);
+        ASSERT_TRUE(head.has_value());
+        const auto request = head->build_request();
+        apply_peer_header_limit(peers.server_, 0);
+        if (websocket) {
+            const auto validation = peers.server_.validate_websocket_handshake(1, request);
+            ASSERT_TRUE(validation.has_value());
+            EXPECT_TRUE(rejected_with(peers.server_.submit_websocket_handshake(1, request, validation), ruvia::http_response_head_error::invalid_message));
+            EXPECT_FALSE(peers.server_.wants_write());
+            apply_peer_header_limit(peers.server_, 1024);
+            ASSERT_TRUE(peers.server_.submit_websocket_handshake(1, request, validation).has_value());
+        } else {
+            EXPECT_TRUE(rejected_with(peers.server_.submit_connect_response_head(1, {}), ruvia::http_response_head_error::invalid_message));
+            EXPECT_FALSE(peers.server_.wants_write());
+            apply_peer_header_limit(peers.server_, 1024);
+            ASSERT_TRUE(peers.server_.submit_connect_response_head(1, {}).has_value());
+        }
+        peers.to_client();
+        EXPECT_EQ(drain_log(peers.client_).sequence_, "H");
     }
 }
 
@@ -192,7 +228,7 @@ TEST(Ruvia, http2_connect_tunnel_lifecycle_finish_rejection_and_extension_frames
         EXPECT_EQ(log.text(1), "hello");
         EXPECT_THROW((void)server.finish_stream(1), std::logic_error);
 
-        ASSERT_EQ(server.submit_connect_response_head(1, ruvia::http_response{}), ruvia::http_submit_status::accepted);
+        ASSERT_TRUE(server.submit_connect_response_head(1, ruvia::http_response{}).has_value());
         EXPECT_EQ(drain_log(server).sequence_, "X");
         EXPECT_EQ(server.stream_receive_status(1), ruvia::http2_stream_receive_status::ended);
         (void)take_frames(server);
@@ -209,7 +245,7 @@ TEST(Ruvia, http2_connect_tunnel_lifecycle_finish_rejection_and_extension_frames
         auto server = server_without_preface();
         ASSERT_EQ(feed_wire(server, opening_wire() + make_frame(ruvia::http2_frame_type::headers, flag_end_headers, 1, connect_block())), ruvia::http2_feed_status::accepted);
         ASSERT_TRUE(take_request_head(server).has_value());
-        ASSERT_EQ(server.submit_connect_response_head(1, ruvia::http_response{}), ruvia::http_submit_status::accepted);
+        ASSERT_TRUE(server.submit_connect_response_head(1, ruvia::http_response{}).has_value());
         (void)take_frames(server);
 
         const auto ext = make_frame(ruvia::http2_frame_type::alternative_service, 0, 1, std::string_view("\0\0h3", 4)) + make_frame(ruvia::http2_frame_type::origin, 0, 1) + make_frame(static_cast<ruvia::http2_frame_type>(0x21), 0, 1, "opaque") + make_frame(ruvia::http2_frame_type::data, 0, 1, "after");
@@ -230,7 +266,7 @@ TEST(Ruvia, http2_connect_tunnel_lifecycle_finish_rejection_and_extension_frames
         ASSERT_TRUE(head.has_value());
         ruvia::http_response rejected;
         rejected.status(ruvia::http_status::forbidden);
-        ASSERT_TRUE(server.submit_response_head(1, rejected, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::connect, rejected)).has_value());
+        ASSERT_TRUE(server.submit_response_head(1, rejected).has_value());
         (void)take_frames(server);
 
         std::string late;

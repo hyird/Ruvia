@@ -17,6 +17,7 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+#include <tl/expected.hpp>
 
 #include "content_decoding_fixture.h"
 #include "ruvia/http1_chunked_body.h"
@@ -178,26 +179,25 @@ outbound_hpack_result exercise_warmed_outbound_hpack(std::size_t failure) {
             http_response response;
             response.header("x-fault", value);
             response.header("Date", "Wed, 21 Oct 2015 07:28:00 GMT");
-            const auto plan = plan_buffered_http_response_write(http_known_method::get, response);
             bool committed = false;
             if (round == 1) {
                 allocation_scope scope(failure);
                 try {
-                    committed = server.submit_response_head(head->stream_id(), response, plan).has_value();
+                    committed = server.submit_response_head(head->stream_id(), response).has_value();
                 } catch (const std::bad_alloc&) {
                     obs.failed_ = true;
                 }
                 obs.allocations_ = allocation_index;
             } else {
-                committed = server.submit_response_head(head->stream_id(), response, plan).has_value();
+                committed = server.submit_response_head(head->stream_id(), response).has_value();
             }
             obs.terminal_ = server.connection_error().has_value();
             if (obs.failed_ && obs.terminal_) {
-                const auto retry = server.submit_response_head(head->stream_id(), response, plan);
+                const auto retry = server.submit_response_head(head->stream_id(), response);
                 EXPECT_TRUE(!retry && retry.error() == http_response_head_error::closed);
             } else {
                 if (obs.failed_) {
-                    committed = server.submit_response_head(head->stream_id(), response, plan).has_value();
+                    committed = server.submit_response_head(head->stream_id(), response).has_value();
                 }
                 EXPECT_TRUE(committed);
                 relay.transfer(server, client);
@@ -839,7 +839,7 @@ TEST(Ruvia, http2_connect_acceptance_allocation_failure_preserves_tunnel_end_con
         http_response response;
         response.header("Date", "Wed, 21 Oct 2015 07:28:00 GMT");
 
-        std::optional<http_submit_status> submitted;
+        std::optional<tl::expected<void, http_response_head_error>> submitted;
         std::size_t allocations = 0;
         {
             allocation_scope fault(failure);
@@ -851,13 +851,14 @@ TEST(Ruvia, http2_connect_acceptance_allocation_failure_preserves_tunnel_end_con
         }
         if (!submitted) {
             if (server.connection_error()) {
-                EXPECT_EQ(server.submit_connect_response_head(1, response), http_submit_status::closed);
+                const auto retry = server.submit_connect_response_head(1, response);
+                EXPECT_TRUE(!retry && retry.error() == http_response_head_error::closed);
                 return allocations;
             }
             EXPECT_FALSE(server.wants_write());
             submitted = server.submit_connect_response_head(1, response);
         }
-        EXPECT_EQ(submitted, http_submit_status::accepted);
+        EXPECT_TRUE(submitted->has_value());
         const auto post = server.next_event(), data = server.next_event(), post_end = server.next_event(), end = server.next_event();
         EXPECT_TRUE(post && post->request_head() && post->request_head()->stream_id() == 3);
         EXPECT_TRUE(data && data->data() && data->data()->text() == "x");

@@ -513,7 +513,7 @@ TEST(Ruvia, http3_server_and_client_drain_goaway_state_machines) {
         ASSERT_TRUE(peers.send_request(0, get_request_head, true, server));
         ruvia::http_response resp;
         resp.body("hello");
-        ASSERT_TRUE(peers.server_.submit_response_head(0, resp, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, resp)).has_value());
+        ASSERT_TRUE(peers.server_.submit_response_head(0, resp).has_value());
         ASSERT_EQ(peers.server_.submit_data(0, "he").consumed_bytes_, 2U);
         ASSERT_TRUE(peers.to_client(client));
 
@@ -612,7 +612,7 @@ TEST(Ruvia, http3_client_reports_requests_beyond_goaway_and_decreasing_cutoffs_a
         ASSERT_EQ(peers.client_.submit_request_head(8, get_request_head), ruvia::http_submit_status::accepted);
         ruvia::http_response resp;
         resp.body("hello");
-        ASSERT_TRUE(peers.server_.submit_response_head(0, resp, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, resp)).has_value());
+        ASSERT_TRUE(peers.server_.submit_response_head(0, resp).has_value());
         ASSERT_EQ(peers.server_.submit_data(0, "he").consumed_bytes_, 2U);
         ASSERT_TRUE(peers.to_client(client));
 
@@ -661,7 +661,7 @@ TEST(Ruvia, http3_request_rejected_retryability_depends_on_response_head) {
         http3_peers peers;
         http3_event_log server, client;
         ASSERT_TRUE(peers.send_request(0, get_request_head, false, server));
-        ASSERT_EQ(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::early_hints)), ruvia::http_submit_status::accepted);
+        ASSERT_TRUE(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::early_hints)).has_value());
         ASSERT_TRUE(peers.to_client(client));
         ASSERT_EQ(client.headers_.front().status_->value(), 103U);
         ASSERT_EQ(peers.client_.shutdown_stream_read(0, ruvia::http3_error_code::request_rejected), ruvia::http3_transport_status::accepted);

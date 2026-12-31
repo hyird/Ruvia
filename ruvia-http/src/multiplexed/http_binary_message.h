@@ -151,6 +151,9 @@ private:
     std::size_t size_{0};
 };
 
+template <typename nv_type, std::uint8_t never_index_flag, std::uint8_t no_copy_name_flag>
+class http_binary_field_section;
+
 // One synchronous submission. The WebSocket offer precedes application
 // fields on the wire, but each stays in its original owner's storage.
 struct binary_request_plan final {
@@ -161,7 +164,7 @@ struct binary_request_plan final {
         authority_(request.authority_ ? std::optional(request.authority_->view()) : std::nullopt) {}
 
     [[nodiscard]] http_submit_status prepare(std::uint64_t limit, http_request_target_policy target_policy, http_submit_status extended_connect) noexcept;
-    [[nodiscard]] bool prepare_push(http_request_target_policy target_policy) noexcept;
+    [[nodiscard]] bool prepare_push(std::uint64_t limit, http_request_target_policy target_policy) noexcept;
 
     [[nodiscard]] std::string_view content_length() const& noexcept RUVIA_LIFETIMEBOUND {
         return {length_.data(), length_size_};

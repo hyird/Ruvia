@@ -395,7 +395,7 @@ TEST(Ruvia, http2_websocket_negotiation_and_orderly_close_preserve_sibling_strea
                         ruvia::http_response resp;
                         resp.header("x-after", "ordinary response");
                         resp.body("connection stayed open");
-                        EXPECT_TRUE(conn.submit_response_head(id, resp, ruvia::plan_buffered_http_response_write(req.known_method(), resp)).has_value());
+                        EXPECT_TRUE(conn.submit_response_head(id, resp).has_value());
                         (void)conn.submit_data(id, resp.body(), ruvia::http_stream_end::end_stream, 16384);
                         return;
                     }

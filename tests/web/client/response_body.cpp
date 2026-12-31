@@ -373,7 +373,7 @@ TEST(Ruvia, http_client_retains_final_head_cookies_and_ignores_slow_body_rollbac
                         } else {
                             const auto built = req->build_request();
                             received[n++].assign(built.header("cookie").value_or(""));
-                            (void)conn.submit_response_head(req->stream_id(), resp, ruvia::plan_buffered_http_response_write(built.known_method(), resp));
+                            (void)conn.submit_response_head(req->stream_id(), resp);
                         }
                     }
                 }

@@ -688,7 +688,7 @@ TEST(Ruvia, http3_client_stream_admission_timeout_preserves_active_tunnel) {
                 EXPECT_EQ(head->request_view().method_, "CONNECT");
                 ruvia::http_response response;
                 response.status(ruvia::http_status::ok);
-                EXPECT_EQ(connection.submit_connect_response_head(head->stream_id(), response), ruvia::http_submit_status::accepted);
+                EXPECT_TRUE(connection.submit_connect_response_head(head->stream_id(), response).has_value());
             } else if (const auto* data = event.data()) {
                 EXPECT_EQ(connection.submit_data(data->stream_id(), data->text()).status_, ruvia::http_data_submit_status::complete);
             } else if (const auto* end = event.tunnel_end()) {
@@ -789,8 +789,7 @@ TEST(Ruvia, http3_websocket_reselects_tcp_without_replaying_or_disabling_alt_svc
                 }
                 ruvia::http_response response;
                 response.status(websocket ? ruvia::http_status::forbidden : ruvia::http_status::no_content);
-                const auto method = websocket ? ruvia::http_known_method::connect : ruvia::http_known_method::get;
-                EXPECT_TRUE(connection.submit_response_head(head->stream_id(), response, ruvia::plan_buffered_http_response_write(method, response)));
+                EXPECT_TRUE(connection.submit_response_head(head->stream_id(), response));
             }));
             std::exception_ptr failure;
             try {

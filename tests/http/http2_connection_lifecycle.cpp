@@ -347,7 +347,6 @@ TEST(Ruvia, http2_public_submission_stops_after_failure_but_continues_during_dra
         }
         ruvia::http_response buf;
         buf.body("response");
-        const auto plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::post, buf);
         const std::array tf{ruvia::http_header_view{"x-final", "done"}};
         const auto trailers = ruvia::validate_http_response_trailers(tf);
         const auto built = log.requests_[0].build_request();
@@ -356,13 +355,13 @@ TEST(Ruvia, http2_public_submission_stops_after_failure_but_continues_during_dra
         ASSERT_EQ(server.feed(bad_ping), ruvia::http2_feed_status::protocol_failure);
         (void)ruvia::test::drain_output(server);
 
-        EXPECT_EQ(server.submit_response_head(1, buf, plan).error(), ruvia::http_response_head_error::closed);
-        EXPECT_EQ(server.submit_streaming_response_head(1, ruvia::http_response{}, ruvia::http_response_trailer_intent::none).error(), ruvia::http_response_head_error::closed);
+        EXPECT_TRUE(rejected_with(server.submit_response_head(1, buf), ruvia::http_response_head_error::closed));
+        EXPECT_TRUE(rejected_with(server.submit_streaming_response_head(1, ruvia::http_response{}), ruvia::http_response_head_error::closed));
         EXPECT_EQ(submit_buffered_response(server, 1, buf), ruvia::http_submit_status::closed);
-        EXPECT_EQ(server.submit_connect_response_head(1, buf), ruvia::http_submit_status::closed);
-        EXPECT_EQ(server.submit_interim_response_head(1, ruvia::http_interim_response_head(ruvia::http_status::continue_)), ruvia::http_submit_status::closed);
+        EXPECT_TRUE(rejected_with(server.submit_connect_response_head(1, buf), ruvia::http_response_head_error::closed));
+        EXPECT_TRUE(rejected_with(server.submit_interim_response_head(1, ruvia::http_interim_response_head(ruvia::http_status::continue_)), ruvia::http_response_head_error::closed));
         EXPECT_EQ(server.finish_response(1, trailers), ruvia::http_finish_status::closed);
-        EXPECT_EQ(server.submit_websocket_handshake(1, built, val, {}).error(), ruvia::http_response_head_error::closed);
+        EXPECT_TRUE(rejected_with(server.submit_websocket_handshake(1, built, val), ruvia::http_response_head_error::closed));
         EXPECT_FALSE(server.wants_write());
     }
 }
@@ -847,7 +846,7 @@ TEST(Ruvia, http2_connection_native_memory_budget_and_escaped_credit_safety) {
         EXPECT_EQ(log.text(id), "hello");
         ruvia::http_response resp;
         resp.status(ruvia::http_status::no_content);
-        EXPECT_TRUE(peers.server_.submit_response_head(id, resp, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::post, resp)).has_value());
+        EXPECT_TRUE(peers.server_.submit_response_head(id, resp).has_value());
         EXPECT_GE(peers.server_.live_native_memory_bytes(), baseline);
     }
 

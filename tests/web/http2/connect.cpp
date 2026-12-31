@@ -13,7 +13,6 @@
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <thread>
 #include <utility>
 
 #include <asio.hpp>
@@ -28,6 +27,7 @@
 #include "ruvia/http2_connection.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request_head_view.h"
+#include "ruvia/http_response.h"
 #include "ruvia/middleware.h"
 #include "ruvia/streaming.h"
 #include "support/http2_hpack_fixture.h"
@@ -39,7 +39,7 @@ using namespace std::chrono_literals;
 struct connect_obs final {
     std::mutex mutex_;
     std::string received_{};
-    std::atomic<bool> saw_eof_{}, stable_{true}, return_early_{}, halfclose_capsules_{}, hold_push_{};
+    std::atomic<bool> saw_eof_{}, stable_{true}, return_early_{}, halfclose_capsules_{}, hold_push_{}, interim_reset_{};
     std::atomic<int> seen_urgency_{-1};
 };
 
@@ -86,6 +86,7 @@ public:
     RUVIA_GET("/prio-idle", prio_idle);
     RUVIA_GET("/push-parent-cancel", push_parent_cancel);
     RUVIA_GET("/pushed-buffered-cancel", pushed_buffered_cancel);
+    RUVIA_GET("/pushed-interim-cancel", pushed_buffered_cancel);
     RUVIA_ROUTES_END
 
     ruvia::task<void> echo(ruvia::upgraded_context& c, ruvia::http_tunnel& t) {
@@ -153,12 +154,21 @@ public:
     }
     ruvia::task<ruvia::http_response> push_parent_cancel(ruvia::buffered_context& c) {
         (void)c.push({.method_ = "GET", .scheme_ = "http", .authority_ = "localhost", .target_ = "/pushed-buffered-cancel"});
+        (void)c.push({.method_ = "GET", .scheme_ = "http", .authority_ = "localhost", .target_ = "/pushed-interim-cancel"});
         co_return c.text("parent");
     }
     ruvia::task<ruvia::http_response> pushed_buffered_cancel(ruvia::buffered_context& c) {
         auto& o = *c.worker_state<std::shared_ptr<connect_obs>>();
-        while (o.hold_push_) {
+        while (o.hold_push_ && !c.stop_token().stop_requested()) {
             (void)co_await ruvia::sleep_for(c.worker(), 1ms, c.stop_token());
+        }
+        if (c.request().path() == "/pushed-interim-cancel") {
+            try {
+                co_await c.inform(ruvia::http_interim_response_head(ruvia::http_status::early_hints));
+            } catch (const std::system_error& error) {
+                o.interim_reset_ = error.code() == std::errc::connection_reset;
+                throw;
+            }
         }
         co_return c.text("pushed-body");
     }
@@ -537,58 +547,63 @@ TEST(Ruvia, http2_half_closed_ws_rejected_expectation_and_truncated_capsules) {
     EXPECT_EQ(body, "body=0");
 }
 
-TEST(Ruvia, http2_web_idle_priority_update_and_buffered_push_stream_limit_cancel) {
-    decltype(auto) io = ruvia::test::new_test_io_context();
+TEST(Ruvia, http2_web_idle_priority_update_and_push_limit_before_first_response_head) {
     obs->seen_urgency_ = -1;
     obs->hold_push_ = true;
-    ruvia::test::http_server_fixture server;
-    asio::ip::tcp::socket sock(io);
-    sock.connect(server.endpoint());
+    obs->interim_reset_ = false;
+    run_connected([](asio::ip::tcp::socket& sock, const ruvia::worker_ref&) -> ruvia::task<void> {
+        std::string wire(ruvia::http2_client_preface);
+        ruvia::test::append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, std::string_view("\x00\x02\x00\x00\x00\x01\x00\x03\x00\x00\x00\x02", 12));
+        std::array<std::byte, 32> prio{};
+        wire.append(ruvia::as_chars(std::span<const std::byte>(prio)).data(), ruvia::encode_http2_priority_update(prio, 1, {.urgency_ = 1, .incremental_ = false}).value());
+        ruvia::test::append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 1, request_block("GET", "/prio-idle"));
+        ruvia::test::append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 3, request_block("GET", "/push-parent-cancel"));
+        check_io((co_await write_wire(sock, wire)).code());
 
-    std::string wire(ruvia::http2_client_preface);
-    ruvia::test::append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, std::string_view("\x00\x02\x00\x00\x00\x01\x00\x03\x00\x00\x00\x01", 12));
-    std::array<std::byte, 32> prio{};
-    wire.append(ruvia::as_chars(std::span<const std::byte>(prio)).data(), ruvia::encode_http2_priority_update(prio, 1, {.urgency_ = 1, .incremental_ = false}).value());
-    ruvia::test::append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 1, request_block("GET", "/prio-idle"));
-    ruvia::test::append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 3, request_block("GET", "/push-parent-cancel"));
-    asio::write(sock, asio::buffer(wire));
-
-    for (const auto d = std::chrono::steady_clock::now() + 3s; obs->seen_urgency_ == -1 && std::chrono::steady_clock::now() < d;) {
-        std::this_thread::sleep_for(1ms);
-    }
-    EXPECT_EQ(obs->seen_urgency_.load(), 1);
-
-    std::string wire2;
-    ruvia::test::append_frame(wire2, ruvia::http2_frame_type::settings, 0, 0, std::string_view("\x00\x03\x00\x00\x00\x00", 6));
-    asio::write(sock, asio::buffer(wire2));
-    std::this_thread::sleep_for(20ms);
-    obs->hold_push_ = false;
-
-    sock.non_blocking(true);
-    std::string in_buf;
-    std::uint32_t rst_code = 0xffffffffU;
-    for (const auto d = std::chrono::steady_clock::now() + 2s; rst_code == 0xffffffffU && std::chrono::steady_clock::now() < d;) {
-        std::array<char, 4096> tmp{};
-        asio::error_code ec;
-        if (const auto n = sock.read_some(asio::buffer(tmp), ec); n > 0) {
-            in_buf.append(tmp.data(), n);
-            std::string_view rem(in_buf);
-            while (const auto f = next_frame(rem)) {
-                if (f->header_.type_ == static_cast<std::uint8_t>(ruvia::http2_frame_type::rst_stream) && f->header_.stream_id_ == 2 && f->header_.length_ == 4) {
-                    rst_code = 0;
-                    for (const auto b : f->payload_) {
-                        rst_code = (rst_code << 8) | static_cast<unsigned char>(b);
+        // Withdraw capacity only after both promises, then wait for the
+        // SETTINGS ACK before allowing either handler to send its first head.
+        unsigned promises = 0, acknowledgements = 0;
+        bool withdrawn = false, parent_ended = false;
+        std::array<bool, 2> cancelled{};
+        std::string input, parent;
+        while (!parent_ended || !cancelled[0] || !cancelled[1]) {
+            std::array<char, 4096> bytes{};
+            const auto received = co_await ruvia::async_asio<std::size_t>([&](auto handler) {
+                sock.async_read_some(asio::buffer(bytes), std::move(handler));
+            });
+            check_io(received.code());
+            input.append(bytes.data(), received.value());
+            std::string_view pending(input);
+            while (const auto f = next_frame(pending)) {
+                const auto type = static_cast<ruvia::http2_frame_type>(f->header_.type_);
+                const auto id = f->header_.stream_id_;
+                if (type == ruvia::http2_frame_type::push_promise) {
+                    ++promises;
+                } else if (type == ruvia::http2_frame_type::settings && (f->header_.flags_ & 1) != 0) {
+                    if (++acknowledgements == 2) {
+                        obs->hold_push_ = false;
                     }
+                } else if (type == ruvia::http2_frame_type::data && id == 3) {
+                    parent.append(f->payload_);
+                    parent_ended = (f->header_.flags_ & 1) != 0;
+                } else if (id == 2 || id == 4) {
+                    EXPECT_EQ(type, ruvia::http2_frame_type::rst_stream);
+                    EXPECT_EQ(f->payload_, std::string_view("\x00\x00\x00\x08", 4));
+                    cancelled[id / 2 - 1] = true;
                 }
             }
-            in_buf.erase(0, in_buf.size() - rem.size());
-        } else {
-            std::this_thread::sleep_for(1ms);
+            input.erase(0, input.size() - pending.size());
+            if (promises == 2 && !withdrawn) {
+                wire.clear();
+                ruvia::test::append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, std::string_view("\x00\x03\x00\x00\x00\x00", 6));
+                check_io((co_await write_wire(sock, wire)).code());
+                withdrawn = true;
+            }
         }
-    }
-    EXPECT_EQ(rst_code, static_cast<std::uint32_t>(ruvia::http2_error_code::cancel));
-    sock.close();
-    server.finish();
+        EXPECT_EQ(parent, "parent");
+    });
+    EXPECT_EQ(obs->seen_urgency_.load(), 1);
+    EXPECT_TRUE(obs->interim_reset_);
 }
 
 }  // namespace http2_connect_tests

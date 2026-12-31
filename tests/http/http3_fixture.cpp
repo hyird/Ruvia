@@ -334,16 +334,15 @@ tl::expected<ruvia::http_buffered_response_write_plan, ruvia::http_response_head
     ruvia::http_response response;
     response.status(ruvia::http_status::no_content);
     response.header("Server", "ruvia");
-    return connection.submit_response_head(stream_id, response, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response));
+    return connection.submit_response_head(stream_id, response);
 }
 
-bool submit_buffered_response(ruvia::http3_connection& server, ruvia::http_stream_id stream_id, const ruvia::http_response& response, ruvia::http_known_method method, std::optional<std::time_t> now) {
-    const auto plan = ruvia::plan_buffered_http_response_write(method, response);
-    const auto submitted = now ? server.submit_response_head(stream_id, response, plan, *now) : server.submit_response_head(stream_id, response, plan);
-    if (!submitted) {
+bool submit_buffered_response(ruvia::http3_connection& server, ruvia::http_stream_id stream_id, const ruvia::http_response& response, std::optional<std::time_t> now) {
+    const auto plan = server.submit_response_head(stream_id, response, now);
+    if (!plan) {
         return false;
     }
-    if (plan.send_body()) {
+    if (plan->send_body()) {
         const auto data = server.submit_data(stream_id, response.body());
         if (data.status_ != ruvia::http_data_submit_status::complete || data.consumed_bytes_ != response.body().size()) {
             return false;

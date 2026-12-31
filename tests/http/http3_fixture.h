@@ -235,8 +235,12 @@ void append_http3_wire_headers(std::string& bytes, std::initializer_list<http3_w
 
 inline constexpr ruvia::http_request_head_view get_request_head{.authority_ = "example.test", .target_ = "/resource"};
 
+[[nodiscard]] bool rejected_with(const auto& result, ruvia::http_response_head_error error) {
+    return !result && result.error() == error;
+}
+
 [[nodiscard]] tl::expected<ruvia::http_buffered_response_write_plan, ruvia::http_response_head_error> submit_no_content_response(ruvia::http3_connection& connection, ruvia::http_stream_id stream_id);
-[[nodiscard]] bool submit_buffered_response(ruvia::http3_connection& server, ruvia::http_stream_id stream_id, const ruvia::http_response& response, ruvia::http_known_method method = ruvia::http_known_method::get, std::optional<std::time_t> now = std::nullopt);
+[[nodiscard]] bool submit_buffered_response(ruvia::http3_connection& server, ruvia::http_stream_id stream_id, const ruvia::http_response& response, std::optional<std::time_t> now = std::nullopt);
 
 struct received_request final {
     ruvia::http3_transport_result result_;

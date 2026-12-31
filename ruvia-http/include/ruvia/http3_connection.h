@@ -6,7 +6,6 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <ctime>
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -22,6 +21,7 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/detail/http_stream_submission.h"
 #include "ruvia/http3_observation.h"
 #include "ruvia/http_client_response_head.h"
 #include "ruvia/http_codec_memory.h"
@@ -30,14 +30,9 @@
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_priority.h"
 #include "ruvia/http_request.h"
-#include "ruvia/http_request_expectation.h"
 #include "ruvia/http_request_head_view.h"
-#include "ruvia/http_response.h"
-#include "ruvia/http_response_body.h"
-#include "ruvia/http_response_stream.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/websocket_client_handshake.h"
-#include "ruvia/websocket_handshake_common.h"
 
 namespace ruvia {
 
@@ -296,7 +291,7 @@ struct http3_codec_options final {
 // Sans-I/O HTTP/3 stream codec backed by nghttp3.
 // With own_data_events_ off, borrowed DATA views stay valid until next_event()
 // drains all events from that read_stream() call.
-class http3_connection final {
+class http3_connection final : public detail::http_stream_submission<http3_connection> {
 public:
     [[nodiscard]] static http3_connection client(const http3_client_options& options = {}, const http3_codec_options& codec = {});
     [[nodiscard]] static http3_connection server(const http3_server_options& options = {}, const http3_codec_options& codec = {});
@@ -352,21 +347,9 @@ public:
     [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, bytes_type&& bytes, http_stream_end end_stream = http_stream_end::keep_open) {
         return submit_data(stream_id, as_chars(byte_view(std::forward<bytes_type>(bytes))), end_stream);
     }
-    [[nodiscard]] http_request_content_release_status release_request_content(http_stream_id stream_id) noexcept;
     [[nodiscard]] std::size_t unacknowledged_data_bytes(http_stream_id stream_id) const noexcept;
     [[nodiscard]] bool output_flushed(http_stream_id stream_id) const noexcept;
     [[nodiscard]] std::size_t available_output_bytes(http_stream_id stream_id) const noexcept;
-    [[nodiscard]] http_finish_status finish_stream(http_stream_id stream_id);
-    [[nodiscard]] http_finish_status finish_request(http_stream_id stream_id, argument_list<http_header_view> trailers = {});
-
-    [[nodiscard]] tl::expected<http_buffered_response_write_plan, http_response_head_error> submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::time_t> generated_date = std::nullopt);
-    [[nodiscard]] tl::expected<http_response_stream_commit_plan, http_response_head_error> submit_streaming_response_head(http_stream_id stream_id, http_response response, http_response_trailer_intent trailer_intent = http_response_trailer_intent::none, std::optional<std::time_t> generated_date = std::nullopt);
-    [[nodiscard]] http_submit_status submit_interim_response_head(http_stream_id stream_id, const http_interim_response_head& response);
-    [[nodiscard]] http_finish_status finish_response(http_stream_id stream_id, const http_response_trailer_section& trailers);
-
-    [[nodiscard]] http_submit_status submit_connect_response_head(http_stream_id stream_id, const http_response& response, std::optional<std::time_t> generated_date = std::nullopt);
-    [[nodiscard]] websocket_handshake_validation_result validate_websocket_handshake(http_stream_id stream_id, const http_request& request, websocket_handshake_validation_options options = {}) const noexcept;
-    [[nodiscard]] tl::expected<websocket_extended_connect_negotiation, http_response_head_error> submit_websocket_handshake(http_stream_id stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options = {}, std::optional<std::time_t> generated_date = std::nullopt);
 
     [[nodiscard]] http3_transport_result read_datagram(std::span<const std::byte> payload) &;
     http3_transport_result read_datagram(std::span<const std::byte>) && = delete;
@@ -397,6 +380,7 @@ public:
 private:
     friend class http3_quic_connection;
     friend struct detail::http_multiplex_progress_access;
+    friend class detail::http_stream_submission<http3_connection>;
     [[nodiscard]] http_data_submit_result submit_data_owned(http_stream_id stream_id, outbound_bytes&& bytes, http_stream_end end_stream);
     [[nodiscard]] http_data_submit_result submit_data_impl(http_stream_id stream_id, byte_view bytes, outbound_bytes* owned_bytes, http_stream_end end_stream);
     void begin_packet_input() noexcept;
