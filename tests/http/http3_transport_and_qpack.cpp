@@ -1146,6 +1146,48 @@ TEST(Ruvia, http3_server_and_client_drain_goaway_state_machines) {
     }
 }
 
+TEST(Ruvia, http3_server_drain_preserves_the_last_accepted_request) {
+    constexpr auto last = (ruvia::http_stream_id{1} << 62) - 4;
+    for (const bool peer_initiated : {false, true}) {
+        http3_peers peers;
+        peers.server_.set_max_client_streams_bidi(ruvia::http_stream_id{1} << 60);
+        http3_event_log server, client;
+        ASSERT_TRUE(peers.send_request(last, get_request_head, true, server));
+        ASSERT_TRUE(server.ended(last));
+        if (peer_initiated) {
+            ASSERT_EQ(peers.client_.begin_drain(), ruvia::http_submit_status::accepted);
+            ASSERT_TRUE(peers.to_server(server));
+        } else {
+            ASSERT_EQ(peers.server_.begin_drain(), ruvia::http_submit_status::accepted);
+            ASSERT_EQ(peers.server_.finish_drain(), ruvia::http_submit_status::accepted);
+        }
+        ASSERT_TRUE(peers.to_client(client));
+        EXPECT_TRUE(client.goaways_.empty());
+        EXPECT_TRUE(client.unprocessed_.empty());
+        ASSERT_TRUE(submit_no_content_response(peers.server_, last).has_value());
+        ASSERT_TRUE(peers.to_client(client));
+        EXPECT_TRUE(client.ended(last));
+        ASSERT_EQ(peers.server_.close_stream(last, std::nullopt, std::nullopt), ruvia::http3_transport_status::accepted);
+        EXPECT_TRUE(peers.server_.drained());
+    }
+}
+
+TEST(Ruvia, http3_server_goaway_rejects_the_last_request_with_partial_headers) {
+    constexpr auto last = (ruvia::http_stream_id{1} << 62) - 4;
+    http3_peers peers;
+    ASSERT_TRUE(peers.exchange_settings());
+    peers.server_.set_max_client_streams_bidi(ruvia::http_stream_id{1} << 60);
+    http3_event_log server;
+    const auto wire = wire_headers({{":method", "GET"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/"}});
+    const auto split = wire.size() - 1;
+    ASSERT_EQ(receive_http3_wire(peers.server_, last, std::string_view(wire).substr(0, split), false, peers.timestamp_, server).status_, ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(peers.server_.begin_drain(), ruvia::http_submit_status::accepted);
+    ASSERT_EQ(receive_http3_wire(peers.server_, last, std::string_view(wire).substr(split), true, peers.timestamp_, server).status_, ruvia::http3_transport_status::accepted);
+    EXPECT_TRUE(server.headers_.empty());
+    EXPECT_FALSE(server.ended(last));
+    EXPECT_TRUE(has_local_action(server, last, ruvia::http3_error_code::request_rejected, ruvia::http3_transport_action::reset_stream));
+}
+
 TEST(Ruvia, http3_client_reports_requests_beyond_goaway_and_decreasing_cutoffs_as_unprocessed) {
     // 1. 40 queued requests + max-varint notice boundary.
     {

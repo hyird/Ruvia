@@ -667,6 +667,27 @@ TEST(Ruvia, http1_connect_handoff_distinguishes_request_and_response_close) {
     EXPECT_TRUE(head.view().empty());
 }
 
+TEST(Ruvia, http1_stream_commit_rejects_mixed_request_versions) {
+    const auto http10 = parse_http1_request_message("GET / HTTP/1.0\r\n\r\n");
+    const auto http11 = parse_http1_request_message("GET / HTTP/1.1\r\nHost: example.test\r\n\r\n");
+    ASSERT_TRUE(http10.complete() && http11.complete());
+    const auto prepare = [](const auto& request, const auto& connection, ruvia::http_response response) {
+        const auto plan = ruvia::plan_http1_response_stream(request.state_.request(), connection.state_.connection_plan(), http1_close_policy::allow_reuse, ruvia::http1_request_body_consumption::complete);
+        return ruvia::prepare_http1_response_stream_head(std::move(response), plan);
+    };
+
+    // A 1.0 plan cannot commit a chunked stream. Conversely a known
+    // length must not let a 1.0 request inherit 1.1 default persistence.
+    const auto chunked = prepare(http11, http10, {});
+    ASSERT_FALSE(chunked);
+    EXPECT_EQ(chunked.error(), ruvia::http_response_head_error::response_plan_mismatch);
+    ruvia::http_response fixed;
+    fixed.header("Content-Length", "3");
+    const auto mismatched = prepare(http10, http11, std::move(fixed));
+    ASSERT_FALSE(mismatched);
+    EXPECT_EQ(mismatched.error(), ruvia::http_response_head_error::response_plan_mismatch);
+}
+
 TEST(Ruvia, http1_connect_independent_plans_preserve_the_tunnel_boundary) {
     const auto parsed = parse_http1_request_message("CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n");
     ASSERT_TRUE(parsed.complete());

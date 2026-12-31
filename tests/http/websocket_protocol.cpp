@@ -814,6 +814,24 @@ TEST(Ruvia, ws_invalid_peer_close_stops_before_following_ping) {
     expect_transport_end(receiver);
 }
 
+TEST(Ruvia, ws_client_rejects_server_use_of_mandatory_extension_close) {
+    // RFC 6455 §7.4.1: only the client can report a missing extension.
+    for (const bool already_closing : {false, true}) {
+        peer_pair p;
+        if (already_closing) {
+            close_ok(p.cli_, websocket_close_status::normal_closure);
+        }
+        feed_ok(p.cli_, "\x88\x02\x03\xf2\x89\x01p"sv);
+        expect_error(p.cli_, 1002, websocket_termination::protocol_error);
+        EXPECT_EQ(p.cli_.output_plan().disposition(), websocket_transport_disposition::end_transport);
+        const auto reply = drain(p.cli_);
+        ASSERT_EQ(reply.size(), 8U);  // One masked Close with just the status code.
+        feed_ok(p.srv_, reply);
+        expect_close(p.srv_, already_closing ? websocket_close_status::normal_closure : websocket_close_code(1002));
+        expect_transport_end(p.cli_);
+    }
+}
+
 TEST(Ruvia, ws_small_message_limit_allows_interleaved_full_size_ping) {
     const std::string payload(125, 'p');
     for (const bool client_sends : {false, true}) {

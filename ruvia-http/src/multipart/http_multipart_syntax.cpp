@@ -232,9 +232,11 @@ bool valid_mime_media_type(std::string_view value, const multipart_boundary& enc
     if (subtype.empty() || subtype == "*") {
         return false;
     }
-    // RFC 2046 §§5.1–5.1.1: every multipart subtype needs a boundary,
-    // and an enclosing delimiter cannot be a prefix of the nested one.
-    const bool multipart = http_ascii_equals_ignore_case(type, "multipart");
+    // RFC 2045 §6.4: an unknown transfer encoding makes the part opaque.
+    // Still check the field syntax, but do not interpret its parameters
+    // as a nested multipart boundary (RFC 2046 §§5.1–5.1.1).
+    const bool opaque = encoding == mime_transfer_encoding::unknown;
+    const bool multipart = !opaque && http_ascii_equals_ignore_case(type, "multipart");
     bool has_boundary = false;
     const bool valid = http_visit_mime_parameters(value, [&](std::string_view key, std::string_view& remaining) noexcept {
         if (multipart && http_ascii_equals_ignore_case(key, "boundary")) {
@@ -247,9 +249,8 @@ bool valid_mime_media_type(std::string_view value, const multipart_boundary& enc
     if (!valid || (multipart && !has_boundary)) {
         return false;
     }
-    // HTTP form data normally omits this field (RFC 7578 §4.7). An
-    // unrecognized encoding makes even a declared message opaque (§6.4).
-    if (!encoding || *encoding == mime_transfer_encoding::unknown || (!multipart && !http_ascii_equals_ignore_case(type, "message"))) {
+    // HTTP form data normally omits this field (RFC 7578 §4.7).
+    if (!encoding || opaque || (!multipart && !http_ascii_equals_ignore_case(type, "message"))) {
         return true;
     }
     const auto is = [subtype](std::string_view name) noexcept {

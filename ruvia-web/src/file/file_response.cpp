@@ -299,8 +299,16 @@ struct file_validators final {
         }
     }
     if (const auto etag = head.header("ETag")) {
-        validators.etag_ = *etag;
-    } else if (emit) {
+        if (source_value.content_coding_ == http_content_coding::identity || is_weak_http_entity_tag(*etag)) {
+            validators.etag_ = *etag;
+            return validators;
+        }
+        // The original file's strong tag cannot validate different coded
+        // bytes. Use the variant's tag for both preconditions and emission
+        // (RFC 9110 §§8.8.3.3, 13.1.5), or no tag when generation is off.
+        head.remove_header("ETag");
+    }
+    if (emit) {
         if (source_value.precomputed_etag_.empty()) {
             etag_storage = detail::format_static_file_snapshot_etag(source_value.size_, source_value.modified_token_, source_value.identity_);
             validators.generated_etag_ = std::string_view(etag_storage.data(), etag_storage.size());
@@ -741,10 +749,21 @@ task<http_response> detail::response_builder::static_file_resolved(const static_
         if (!negotiate_precompressed.value_or(services.precompressed_static_files())) {
             return detail::static_file_representation{base_entry};
         }
-        if (const auto* admitted = services.response_coding()) {
-            return base_entry.select(*admitted);
+        const auto& request = context_access::request(context_);
+        const auto* admitted = services.response_coding();
+        const auto selection = admitted ? *admitted : http_response_coding_selection_for(request);
+        // A declared Content-Encoding describes the file itself. An indexed
+        // variant would apply another coding not listed by the caller (§8.4).
+        switch (evaluate_http_response_content_coding(selection, head, &request)) {
+            case http_response_content_coding_status::absent:
+                return base_entry.select(selection);
+            case http_response_content_coding_status::accepted:
+                return detail::static_file_representation{base_entry};
+            case http_response_content_coding_status::not_acceptable:
+            case http_response_content_coding_status::invalid:
+                return std::nullopt;
         }
-        return base_entry.select(http_response_coding_selection_for(context_access::request(context_)));
+        std::terminate();
     }();
     if (!served.has_value()) {
         return error(detail::http_not_acceptable_coding_error());

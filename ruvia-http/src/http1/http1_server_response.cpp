@@ -469,6 +469,14 @@ tl::expected<http1_request_connection_plan, http_response_head_error> commit_htt
 }
 
 tl::expected<prepared_http1_response_stream, http_response_head_error> prepare_http1_response_stream_head(http_response response, const http1_response_stream_plan& plan, http_response_trailer_intent trailer_intent) {
+    // The request selects the default delimiter, while a separately supplied
+    // connection plan controls persistence. Check their versions before a
+    // declared length can mask a mismatch (RFC 9112 §§6.1, 9.3).
+    auto planned_connection = plan.request_connection_plan();
+    const auto request_version = plan.framing() == http1_framing_kind::chunked ? http_protocol_version::http11 : http_protocol_version::http10;
+    if (planned_connection.protocol_version() != request_version) {
+        return tl::unexpected(http_response_head_error::response_plan_mismatch);
+    }
     const auto framing = stream_framing(response, plan);
     const auto commit_plan = plan_http_response_stream_commit(framing.kind(), plan.request_method(), response.status(), trailer_intent);
     const auto body_plan = commit_plan.body_plan();
@@ -480,7 +488,6 @@ tl::expected<prepared_http1_response_stream, http_response_head_error> prepare_h
     // payload is already self-delimited. Make this decision at head commit, when
     // the response is finally known, instead of pessimistically baking close into
     // the pre-commit plan.
-    auto planned_connection = plan.request_connection_plan();
     if (!detail::matches_http1_request_semantics(planned_connection, body_plan)) {
         return tl::unexpected(http_response_head_error::response_plan_mismatch);
     }

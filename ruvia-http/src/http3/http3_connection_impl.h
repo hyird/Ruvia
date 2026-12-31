@@ -86,6 +86,7 @@ public:
         normal,
         rejected_message,
         rejected_datagram,
+        rejected_request,
         incomplete_request,
         cancelled_request,
         unprocessed,
@@ -213,6 +214,9 @@ public:
         [[nodiscard]] std::optional<http3_error_code> rejection_error() const noexcept {
             if (disposition_ == stream_disposition::cancelled_request) {
                 return http3_error_code::request_cancelled;
+            }
+            if (disposition_ == stream_disposition::rejected_request) {
+                return http3_error_code::request_rejected;
             }
             if (disposition_ == stream_disposition::incomplete_request) {
                 return http3_error_code::request_incomplete;
@@ -475,6 +479,7 @@ public:
     detail::c_callback_failure_slot callback_error_;
     detail::http_drain_state drain_;
     detail::http_stream_reset_budget reset_budget_;
+    bool request_ids_exhausted_{false};
     bool packet_input_{false};
     bool suppress_transport_callbacks_{false};
 };

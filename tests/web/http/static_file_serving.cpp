@@ -433,6 +433,82 @@ TEST(Ruvia, file_digests_follow_the_selected_representation_and_actual_content) 
     EXPECT_FALSE(unsatisfied.header("Content-Encoding") || unsatisfied.header("Content-Type") || unsatisfied.header("Content-Language"));
 }
 
+TEST(Ruvia, static_file_preconditions_use_the_selected_coded_bytes) {
+    const ruvia::test::scoped_temp_directory dir("ruvia_static_etags");
+    const std::string plain(2048, 'a');
+    write_file(dir.path() / "asset.txt", plain);
+    const ruvia::static_root_publisher publisher({.root_ = dir.path(), .refresh_interval_ = std::nullopt, .precompress_gzip_ = true});
+    const auto root = publisher.snapshot();
+    const ruvia::static_file_response_options opts{.relative_path_ = "asset.txt", .negotiate_precompressed_ = true};
+    constexpr std::string_view original = "\"published\"";
+    constexpr std::array fields{ruvia::http_header_view{"ETag", original}};
+    const auto serve = [&](std::initializer_list<ruvia::http_header_view> headers) {
+        return serve_static(*root, opts, make_req("GET", "/", headers), {.headers_ = fields});
+    };
+    const auto identity = serve({{"Accept-Encoding", "identity"}});
+    ASSERT_EQ(identity.header("ETag"), original);
+    EXPECT_EQ(response_bytes(identity), plain);
+
+    constexpr ruvia::http_header_view gzip{"Accept-Encoding", "gzip, identity;q=0"};
+    const auto coded = serve({gzip, {"If-None-Match", original}});
+    ASSERT_EQ(coded.status(), ruvia::http_status::ok);
+    ASSERT_EQ(coded.header("Content-Encoding"), "gzip");
+    const auto tag = coded.header("ETag").value_or("");
+    ASSERT_TRUE(tag.starts_with('"') && tag != original);
+    EXPECT_EQ(serve({gzip, {"If-Match", original}}).status(), ruvia::http_status::precondition_failed);
+    const auto revalidated = serve({gzip, {"If-None-Match", tag}});
+    EXPECT_EQ(revalidated.status(), ruvia::http_status::not_modified);
+    EXPECT_EQ(revalidated.header("ETag"), tag);
+
+    constexpr ruvia::http_header_view range{"Range", "bytes=0-1"};
+    const auto full = serve({gzip, range, {"If-Range", original}});
+    EXPECT_EQ(full.status(), ruvia::http_status::ok);
+    EXPECT_EQ(full.body(), coded.body());
+    const auto resumed = serve({gzip, range, {"If-Range", tag}});
+    EXPECT_EQ(resumed.status(), ruvia::http_status::partial_content);
+    EXPECT_EQ(resumed.header("ETag"), tag);
+    EXPECT_EQ(resumed.header("Content-Range"), "bytes 0-1/" + std::to_string(coded.body().size()));
+    EXPECT_EQ(resumed.body(), coded.body().substr(0, 2));
+
+    constexpr std::array weak{ruvia::http_header_view{"ETag", "W/\"published\""}};
+    const auto shared = serve_static(*root, opts, make_req("GET", "/", {gzip, {"If-None-Match", original}}), {.headers_ = weak});
+    EXPECT_EQ(shared.status(), ruvia::http_status::not_modified);
+    EXPECT_EQ(shared.header("ETag"), "W/\"published\"");
+
+    const auto sidecar = dir.path() / "asset.txt.gz";
+    write_file(sidecar, coded.body());
+    fs::last_write_time(sidecar, fs::last_write_time(dir.path() / "asset.txt") + std::chrono::hours(1));
+    const ruvia::static_root_snapshot disk(dir.path(), {.response_validators_ = ruvia::static_response_validator_policy::omit, .resident_max_bytes_ = std::nullopt});
+    const auto untagged = serve_static(disk, opts, make_req("GET", "/", {gzip, range, {"If-Range", original}}), {.headers_ = fields});
+    EXPECT_EQ(untagged.status(), ruvia::http_status::ok);
+    EXPECT_FALSE(untagged.header("ETag"));
+    EXPECT_EQ(response_bytes(untagged), coded.body());
+}
+
+TEST(Ruvia, static_file_declared_coding_selects_only_the_original_file) {
+    const ruvia::test::scoped_temp_directory dir("ruvia_static_encoded");
+    const auto gzip = ruvia::encode_http_content(ruvia::http_content_coding::gzip, "published bytes", {.max_encoded_bytes_ = 128});
+    ASSERT_TRUE(gzip);
+    const auto nested = ruvia::encode_http_content(ruvia::http_content_coding::brotli, *gzip, {.max_encoded_bytes_ = 128});
+    ASSERT_TRUE(nested);
+    const auto file = dir.path() / "packed.txt", sidecar = dir.path() / "packed.txt.br";
+    write_file(file, *gzip);
+    write_file(sidecar, *nested);
+    fs::last_write_time(file, fs::last_write_time(sidecar) - std::chrono::hours(1));
+    const ruvia::static_root_snapshot root(dir.path());
+    constexpr std::array fields{ruvia::http_header_view{"Content-Encoding", "gzip"}, ruvia::http_header_view{"ETag", "\"packed\""}};
+    const auto serve = [&](std::string_view accepted) {
+        return serve_static(root, {.relative_path_ = "packed.txt", .negotiate_precompressed_ = true}, make_req("GET", "/", {{"Accept-Encoding", accepted}}), {.headers_ = fields});
+    };
+    const auto fixed = serve("br, gzip;q=0.5, identity;q=0");
+    EXPECT_EQ(fixed.status(), ruvia::http_status::ok);
+    EXPECT_EQ(fixed.header("Content-Encoding"), "gzip");
+    EXPECT_EQ(fixed.header("ETag"), "\"packed\"");
+    EXPECT_EQ(response_bytes(fixed), *gzip);
+    EXPECT_EQ(serve("gzip, identity;q=0").status(), ruvia::http_status::ok);
+    EXPECT_EQ(serve("br, gzip;q=0").status(), ruvia::http_status::not_acceptable);
+}
+
 TEST(Ruvia, static_file_ranges_status_precedence_error_heads_and_vary) {
     const ruvia::test::scoped_temp_directory tmp("ruvia_static_ranges");
     const auto& dir = tmp.path();

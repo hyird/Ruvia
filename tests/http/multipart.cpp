@@ -328,6 +328,16 @@ TEST(Ruvia, multipart_transfer_encoding_requires_one_mechanism_and_preserves_wir
     }
 }
 
+TEST(Ruvia, multipart_unknown_transfer_encoding_ignores_nested_boundary_semantics) {
+    const auto options = make_options("outer");
+    constexpr std::string_view wire =
+        "--outer\r\nContent-Disposition: form-data; name=one\r\nContent-Type: multipart/mixed\r\nContent-Transfer-Encoding: x-pack\r\n\r\nencoded\r\n"
+        "--outer\r\nContent-Disposition: form-data; name=two\r\nContent-Transfer-Encoding: x-pack\r\nContent-Type: multipart/mixed;\r\n boundary=outer\r\n\r\nbytes\r\n--outer--\r\n";
+    expect_both_parsers(wire, options, std::array{expected_part{"one", "encoded", std::nullopt, "application/octet-stream"}, expected_part{"two", "bytes", std::nullopt, "application/octet-stream"}});
+
+    expect_both_fail("--outer\r\nContent-Disposition: form-data; name=file\r\nContent-Transfer-Encoding: x-pack\r\nContent-Type: multipart/mixed; boundary=\r\n\r\nbytes\r\n--outer--\r\n", options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
+}
+
 TEST(Ruvia, multipart_composite_media_types_constrain_transfer_encoding) {
     const auto options = make_options("outer");
     for (const std::string_view headers : {"Content-Transfer-Encoding: base64\r\nContent-Type: MultiPart (files) /\r\n mixed; boundary=inner", "Content-Type: message/rfc822\r\nContent-Transfer-Encoding: quoted-printable", "Content-Type: message/partial; id=x; number=1; total=2\r\nContent-Transfer-Encoding: binary", "Content-Type: message/external-body; access-type=local-file; name=x\r\nContent-Transfer-Encoding: 8bit"}) {

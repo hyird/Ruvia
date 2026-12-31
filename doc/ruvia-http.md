@@ -4407,7 +4407,7 @@ using multipart_body_parse_result = tl::expected<std::vector<multipart_part>, mu
 | `invalid_delimiter` | 首个分隔符就是收尾符（没有任何 part）、part 首部行以边界前缀开头，或正文中的边界前缀后没有合法的 part 分隔符或收尾分隔符。单个空值 part 合法。 |
 | `preamble_too_large` | 前导内容超过 64 KiB，不计属于首个分隔符的 CRLF（RFC 2046 §5.1.1）。 |
 | `part_headers_too_large` | 单个 part 首部块（含结尾 CRLF CRLF）超过 64 KiB。 |
-| `invalid_part_headers` | 首部行缺少 `:`、字段名或字段值非法，`Content-Type` 重复或不是合法媒体类型，或 `Content-Transfer-Encoding` 重复、不是单个编码 token 或与媒体类型不兼容。嵌套 `multipart/*` 必须声明合法的 `boundary`，解开引号和反斜线转义后不得与外层边界相同或以它为前缀（[RFC 2046 §5.1.1](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.1.1)）。 |
+| `invalid_part_headers` | 首部行缺少 `:`、字段名或字段值非法，`Content-Type` 重复或不是合法媒体类型，或 `Content-Transfer-Encoding` 重复、不是单个编码 token 或与媒体类型不兼容。嵌套 `multipart/*` 必须声明合法的 `boundary`，解开引号和反斜线转义后不得与外层边界相同或以它为前缀（[RFC 2046 §5.1.1](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.1.1)）。未知传输编码按 `application/octet-stream` 处理，不解释内层边界（[RFC 2045 §6.4](https://www.rfc-editor.org/rfc/rfc2045.html#section-6.4)）。 |
 | `invalid_content_disposition` | `Content-Disposition` 缺失、重复、不是 `form-data`，或其参数语法非法/参数名重复。空首部块在首个空行即报缺失，不继续把正文当作首部读取（RFC 7578 §4.2）。 |
 | `missing_field_name` | `Content-Disposition` 合法但缺少 `name` 参数。 |
 | `delimiter_line_too_large` | 分隔符行（含尾随填充）超过 64 KiB。 |
@@ -7821,7 +7821,7 @@ public:
 - 连接：仅当请求连接计划与运行时策略都允许复用，且分帧不是 `close_delimited`（或正文被抑制，已自定界）时保持复用，否则要求关闭；随后调用 `commit_http1_final_response()`。
 - 响应随后按 `http_response_stream_commit_plan`（见 [`"ruvia/http_response_stream.h"`](#api-http-response-stream-h)，`trailer_intent` 同样定义于该头）经 `prepare_http_response_stream_head()` 规范化。
 - 返回的 `prepared_http1_response_stream` 把请求/版本/运行时约束与响应方法/状态和 `Connection` 选项合并，并把确切首部字节绑定到权威连接计划：`response()`（仅左值只读访问以守护已校验不变量，右值重载被删除）、`take_response() && noexcept`（零拷贝移出规范化后的 `http_response`，移出后 `response_head_plan()`、`commit_plan()` 与 `connection_plan()` 仍可读）、`response_head_plan()`（传给 `append_http1_response_head()`）、`commit_plan()`、`connection_plan()`（提交后的权威连接计划）。
-- 错误：与 `commit_http1_final_response()` 及 `prepare_http_response_stream_head()` 相同。拒绝 CONNECT 时不能借用 HEAD 的正文抑制计划，否则返回 `http_response_head_error::response_plan_mismatch`。
+- 错误：与 `commit_http1_final_response()` 及 `prepare_http_response_stream_head()` 相同。请求和单独传入的连接计划必须使用同一 HTTP/1 版本（RFC 9112 §§6.1、9.3）；拒绝 CONNECT 时不能借用 HEAD 的正文抑制计划。违反任一约束返回 `http_response_head_error::response_plan_mismatch`。
 
 #### 10.5.7 CONNECT 与协议升级
 
@@ -10031,10 +10031,12 @@ public:
 | `local_draining()` | 本端已开始自身排空（`begin_drain()` / `finish_drain()`）后为 `true`。 |
 | `peer_draining()` | 收到合法对端 GOAWAY 后为 `true`。 |
 | `draining()` | `local_draining() \|\| peer_draining()`。 |
-| `drain_final()` | 本端最终 GOAWAY 已排队（`finish_drain()` 或客户端 `begin_drain()`）**或**收到合法对端 GOAWAY 后为 `true`。 |
-| `drained()` | 无连接错误、`drain_final()` 且无跟踪中的请求流；服务端还要求最终 GOAWAY 与排队的 ORIGIN 已交给 QUIC。已收到部分请求帧的流仍须排空，只有 `PRIORITY_UPDATE` 而未收到请求的流不阻塞排空（RFC 9218 §7）。不等待 ACK。 |
+| `drain_final()` | 本端进入最终排空阶段或收到合法对端 GOAWAY 后为 `true`。 |
+| `drained()` | 无连接错误、`drain_final()` 且无跟踪中的请求流；服务端还要求待发的最终 GOAWAY 与 ORIGIN 已交给 QUIC。已收到部分请求帧的流仍须排空，只有 `PRIORITY_UPDATE` 而未收到请求的流不阻塞排空（RFC 9218 §7）。不等待 ACK。 |
 | `connection_error()` | 连接失败时的 HTTP/3 错误码，供 CONNECTION_CLOSE 使用；未失败为 `std::nullopt`。 |
 | `live_native_memory_bytes()` | 当前 `nghttp3` 原生状态占用的活跃负载字节数；由 `http3_quic_connection` 持有时反映其共享的 `ngtcp2` + `nghttp3` 合计原生负载字节数。 |
+
+GOAWAY 的截止流号本身也在拒绝范围内。若服务端已将最后一个可用请求流（`2^62−4`）交给应用，便没有更大的合法截止流号，主动排空和回应对端排空时都省略 GOAWAY。反之，发送 GOAWAY 时该流若只收到部分首部，则不再交付应用，按 `H3_REQUEST_REJECTED` 拒绝（[RFC 9114 §5.2](https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2)、[§4.1.1](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1)）。
 
 入站字段节按 QPACK 解码顺序通知 `field_observer_` 并计量。每个字段（含伪首部和被 HTTP 层过滤的字段）按名称字节数、值字节数再加 32 字节计入 `max_field_section_size_`。每个 1xx、最终头和 Trailer 独立计量；即使某字段已使消息无效，同节继续解码出的字段仍计入限额。超限时 `read_stream()` 返回 `protocol_error`，以 `H3_EXCESSIVE_LOAD` 终止连接。
 
@@ -10989,7 +10991,7 @@ public:
 | `protocol_error()` | `websocket_protocol_error_event` | 输入违反协议；`close_code()` 返回本端已排队发送的 `websocket_close_code`（`1002`、`1007` 或 `1009`，对应 `termination()`） |
 | `transport_end()` | `websocket_transport_end_event` | 连接已到传输结束阶段（关闭握手完成、EOF 或终止），驱动应按 `output_plan()` 收尾 |
 
-服务端收到客户端专用关闭码 `1010` 时，仍发布其状态码和原因，但自动应答为空 Close，不回显 `1010`（[RFC 6455 §7.4.1](https://www.rfc-editor.org/rfc/rfc6455.html#section-7.4.1)）。
+关闭码 `1010` 仅供客户端使用（[RFC 6455 §7.4.1](https://www.rfc-editor.org/rfc/rfc6455.html#section-7.4.1)）。服务端收到它时发布状态码和原因，自动应答为空 Close，不回显 `1010`。客户端收到服务端发来的 `1010` 时报告协议错误；若尚未发起关闭，排队发送 `1002`，否则不重复发送 Close。
 
 访问器返回的指针借用事件对象，只允许左值调用（右值重载删除）。事件可复制、移动构造，不可赋值。负载与原因视图借用驱动的输入或消息重组存储：下一次 `next_event()`、`feed()` 或向借用输入缓冲追加数据都可能使其失效。
 

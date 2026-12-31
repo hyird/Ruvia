@@ -2267,6 +2267,7 @@ ruvia::task<void> bundle(ruvia::stream_context& stream, ruvia::shared_bytes titl
 
 - **文件响应与错误**：`file()`、`static_file()` 与 `send_file()` 均在调用点验证 `head`（非法状态或首部抛 `std::invalid_argument`）。`head.status_` 只决定完整文件响应的状态（缺省为 `200`）；条件和范围响应保留其状态。预条件失败返回 `412 precondition_failed`。这些请求与文件错误由 `on_error` 或默认处理器生成响应，不使用文件的 `head`；分配失败、回调等异常仍按接口边界传播。
 - **文件条件请求**：`file()` 与 `static_file()` 按实际发布的 `ETag` / `Last-Modified` 处理预条件（RFC 9110 §13）。`Last-Modified`（包括 `head.headers_` 提供的值）晚于 `Date` 时取 `Date`；未指定 `Date` 时以生成响应的当前时间为上限（§8.8.2.1）。截取上限和比较条件日期均保留闰秒 `:60`，不把它当作前一秒或次日零点。
+- **静态文件变体**：自动选中预压缩表示后，`static_file()` 用变体自己的 `ETag` 处理条件请求和续传，不沿用原文件的强标签；关闭自动验证器时不生成替代标签。显式弱标签可跨表示保留，但不能授权 `If-Range`（RFC 9110 §§8.8.3.3、13.1.5）。若 `head.headers_` 已指定 `Content-Encoding`，它描述原文件本身，不再选择额外的压缩变体。启用协商时，客户端不接受该编码则返回 `406`。
 - **文件范围**：显式 `Content-Encoding` 和自动选择的预压缩表示共用分段规则。自动生成的单段 `206` 与 `416` 的 `Content-Range` 以选定表示为准，不由 `head.headers_` 覆盖；未编码的多范围响应仅在各段携带 `Content-Range`。已编码表示的多范围返回完整表示。
   - `If-Range` 命中后的 `206` 省略 `Last-Modified` 和 `Content-Language`；单段省略 `Content-Type`，保留实际编码；多段仍有外层 `multipart/byteranges` 和各段的媒体类型。`ETag`、`Content-Location` 等必需字段不受影响（RFC 9110 §15.3.7）。
   - 空正文 `416` 不沿用文件的 `Content-Type`、`Content-Encoding` 或 `Content-Language`，`Content-Range` 仍使用所选表示的总长度。

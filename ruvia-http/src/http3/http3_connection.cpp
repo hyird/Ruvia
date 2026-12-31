@@ -849,11 +849,15 @@ http3_transport_result http3_connection::impl::submit_final_goaway() {
     if (drain_.final_goaway_submitted()) {
         return {};
     }
-    const int result = nghttp3_conn_shutdown(connection_.get());
-    rethrow_callback_error();
-    throw_if_no_memory(result);
-    if (result != 0) {
-        return fail(result);
+    // RFC 9114 §5.2: GOAWAY rejects the indicated ID too. Once the last
+    // request was delivered, no representable cutoff can include it.
+    if (!request_ids_exhausted_) {
+        const int result = nghttp3_conn_shutdown(connection_.get());
+        rethrow_callback_error();
+        throw_if_no_memory(result);
+        if (result != 0) {
+            return fail(result);
+        }
     }
     drain_.mark_final_submitted();
     return {};
@@ -874,7 +878,7 @@ http_submit_status http3_connection::begin_drain() {
     if (!impl_->control_streams_bound()) {
         return http_submit_status::invalid_state;
     }
-    if (impl_->role_ == http_connection_role::client || impl_->drain_.peer_draining()) {
+    if (impl_->role_ == http_connection_role::client || impl_->drain_.peer_draining() || impl_->request_ids_exhausted_) {
         return finish_drain();
     }
     if (impl_->drain_.local_draining()) {

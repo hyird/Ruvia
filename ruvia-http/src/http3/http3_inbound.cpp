@@ -50,6 +50,8 @@ void http3_connection::impl::reject_received_message(stream_state& stream, http3
     stream.note_abort(http_stream_close_source::local);
     if (error == http3_error_code::request_cancelled) {
         stream.disposition_ = stream_disposition::cancelled_request;
+    } else if (error == http3_error_code::request_rejected) {
+        stream.disposition_ = stream_disposition::rejected_request;
     } else if (error == http3_error_code::request_incomplete) {
         stream.disposition_ = stream_disposition::incomplete_request;
     } else {
@@ -237,6 +239,15 @@ int http3_connection::impl::end_headers_callback(nghttp3_conn*, std::int64_t str
                 !stream->message_.receive_request_head(*request, {.stream_ended_ = fin != 0, .enable_connect_protocol_ = self.enable_connect_protocol_})) {
                 self.reject_received_message(*stream);
                 return;
+            }
+            if (stream_id == NGHTTP3_SHUTDOWN_NOTICE_STREAM_ID) {
+                // A PRIORITY_UPDATE or partial HEADERS can create the native
+                // stream before GOAWAY, bypassing nghttp3's new-stream check.
+                if (self.drain_.local_draining() || self.drain_.final_goaway_submitted()) {
+                    self.reject_received_message(*stream, http3_error_code::request_rejected, fin != 0);
+                    return;
+                }
+                self.request_ids_exhausted_ = true;
             }
             self.events_.push(http3_event(std::move(*request).take_event()));
         } else {
