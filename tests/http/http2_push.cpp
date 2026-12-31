@@ -615,6 +615,36 @@ TEST(Ruvia, http2_connection_advertisements_state_validation_and_role_checks) {
     EXPECT_EQ(alt->alternative_service_advertisement()->field_value_, "h3=\":443\"");
 }
 
+TEST(Ruvia, http2_priority_update_requires_peer_support_and_an_unfinished_response) {
+    using status = ruvia::http_submit_status;
+    auto client = client_without_preface();
+    EXPECT_EQ(client.submit_priority_update(1, {}), status::peer_capability_unavailable);
+    EXPECT_FALSE(client.wants_write());
+    ASSERT_EQ(feed_wire(client, settings_frame()), ruvia::http2_feed_status::accepted);
+    (void)ruvia::test::drain_output(client);
+    EXPECT_EQ(client.submit_priority_update(1, {}), status::peer_capability_unavailable);
+    EXPECT_FALSE(client.wants_write());
+
+    http2_pair peers({.enable_push_ = true});
+    const auto upload = peers.send_request({.method_ = "POST", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::streaming()});
+    drain_events(peers.server_);
+    const auto push = peers.server_.submit_push_request(upload, {.authority_ = "example.test", .target_ = "/asset"}).value().stream_id();
+    ASSERT_EQ(submit_buffered_response(peers.server_, push, {}), status::accepted);
+    ASSERT_EQ(submit_buffered_response(peers.server_, upload, {}), status::accepted);
+    peers.to_client();
+    ASSERT_EQ(drain_log(peers.client_).sequence_, "PHEHE");
+
+    // The upload is still writable, but neither response can be reprioritized.
+    EXPECT_EQ(peers.client_.submit_priority_update(push, {}), status::closed);
+    EXPECT_EQ(peers.client_.submit_priority_update(upload, {}), status::closed);
+    EXPECT_FALSE(peers.client_.wants_write());
+    ASSERT_EQ(peers.client_.finish_request(upload), ruvia::http_finish_status::accepted);
+    peers.to_server();
+    EXPECT_TRUE(drain_log(peers.server_).ended(upload));
+    EXPECT_EQ(peers.client_.submit_priority_update(upload, {}), status::closed);
+    EXPECT_FALSE(peers.client_.wants_write());
+}
+
 TEST(Ruvia, http2_priority_update_and_snapshot_wire_order) {
     // 1. Role checks, 128 idle-stream budget, invalid IDs (0, 2), and zero-length on client.
     {

@@ -2266,8 +2266,10 @@ ruvia::task<void> bundle(ruvia::stream_context& stream, ruvia::shared_bytes titl
 | `file_io_micros_` / `backpressure_micros_` | `std::uint64_t` | 文件源 I/O 及等待写入、额度或完成的分项耗时（微秒），已包含在上述阶段内，不再相加 |
 
 - **文件响应与错误**：`file()`、`static_file()` 与 `send_file()` 均在调用点验证 `head`（非法状态或首部抛 `std::invalid_argument`）。`head.status_` 只决定完整文件响应的状态（缺省为 `200`）；条件和范围响应保留其状态。预条件失败返回 `412 precondition_failed`。这些请求与文件错误由 `on_error` 或默认处理器生成响应，不使用文件的 `head`；分配失败、回调等异常仍按接口边界传播。
-- **文件条件请求**：`file()` 与 `static_file()` 按实际发布的 `ETag` / `Last-Modified` 处理预条件（RFC 9110 §13）。`Last-Modified`（包括 `head.headers_` 提供的值）不得晚于响应的 `Date`；未指定 `Date` 时以生成响应的当前时间为上限（§8.8.2.1）。
+- **文件条件请求**：`file()` 与 `static_file()` 按实际发布的 `ETag` / `Last-Modified` 处理预条件（RFC 9110 §13）。`Last-Modified`（包括 `head.headers_` 提供的值）晚于 `Date` 时取 `Date`；未指定 `Date` 时以生成响应的当前时间为上限（§8.8.2.1）。截取上限和比较条件日期均保留闰秒 `:60`，不把它当作前一秒或次日零点。
 - **文件范围**：显式 `Content-Encoding` 和自动选择的预压缩表示共用分段规则。自动生成的单段 `206` 与 `416` 的 `Content-Range` 以选定表示为准，不由 `head.headers_` 覆盖；未编码的多范围响应仅在各段携带 `Content-Range`。已编码表示的多范围返回完整表示。
+  - `If-Range` 命中后的 `206` 省略 `Last-Modified` 和 `Content-Language`；单段省略 `Content-Type`，保留实际编码；多段仍有外层 `multipart/byteranges` 和各段的媒体类型。`ETag`、`Content-Location` 等必需字段不受影响（RFC 9110 §15.3.7）。
+  - 空正文 `416` 不沿用文件的 `Content-Type`、`Content-Encoding` 或 `Content-Language`，`Content-Range` 仍使用所选表示的总长度。
 - **文件摘要**：`head.headers_` 的摘要描述原文件。发送完整文件（含覆盖全部字节的单段范围）时保留；HEAD、截取部分字节或生成多段响应时移除 `Content-Digest` 和 `Content-MD5`，保留选定表示的 `Repr-Digest` 和 `Digest`（RFC 9530 §§2–3）。自动选择预压缩变体、生成 `304` 或 `416` 时不沿用这四个摘要。
 
 #### 7.1.6 `ruvia::context` 与四个分面类型
@@ -2709,7 +2711,7 @@ other_host.use<ruvia::cors_middleware>(
 
 - 中间件只覆盖实际进入它的请求；直接处理 `request_stream` 的回调不会自动运行路由中间件。只有唯一、合法、符合静态限制的 `Origin` 才进入同步回调，每请求至多一次；输入为去除首尾空白的借用视图，包括协议允许的字面值 `"null"`。不要留存视图或阻塞 Worker；跨 Worker 共享的授权表由应用同步。回调抛异常时走中间件异常处理，不授予跨源权限。
 - 两种注册方式都在最终响应（含流式提交）中接管六个受控 `Access-Control-*` 头，包括处理器和响应覆盖层已有的值，其他字段保留。响应替换沿用本请求的源判定；`c.dispatch()` 只继承宿主配置，不继承源或授权结果，子请求的中间件按自己的路由运行。缺失、重复、无效或拒绝的源均不发授权头；即使拒绝也按 `Origin` 合并 `Vary`。允许携带凭据时回显获准的具体源。CORS 只控制浏览器是否能读取响应，不阻止请求执行。
-- CORS 不改变 404/405 等错误状态。获准的实际请求可读取错误响应；405 的 `Allow` 不会变成 `Access-Control-Allow-Methods`。自动 `OPTIONS` 要求资源确实支持所请求的方法；即使自定义未命中处理器返回 200，或另一个中间件扩大了 `Allow`，也不会额外授权。显式 `OPTIONS` 处理器或直接答复的 `request_stream` 回调可自行用 `Allow` 收窄许可。预检要求响应为 2xx、请求方法符合策略且符合最终响应首个 `Allow`（如有）、预检请求头全部获准；只返回本次请求的方法。`OPTIONS *` 不授予资源预检权限。所有 `OPTIONS` 的 `Vary` 还包含 `Access-Control-Request-Method` 和 `Access-Control-Request-Headers`。动态授权变化频繁时应谨慎设置 `max_age_` 和响应缓存时间，已缓存的答复不会触发新回调。
+- CORS 不改变 404/405 等错误状态。获准的实际请求可读取错误响应；405 的 `Allow` 不会变成 `Access-Control-Allow-Methods`。自动 `OPTIONS` 要求资源确实支持所请求的方法；即使自定义未命中处理器返回 200，或另一个中间件扩大了 `Allow`，也不会额外授权。显式 `OPTIONS` 处理器或直接答复的 `request_stream` 回调可自行用 `Allow` 收窄许可。预检要求响应为 2xx、请求方法符合策略且符合最终响应所有 `Allow` 行合并后的方法列表（如有）、预检请求头全部获准；只返回本次请求的方法。`OPTIONS *` 不授予资源预检权限。所有 `OPTIONS` 的 `Vary` 还包含 `Access-Control-Request-Method` 和 `Access-Control-Request-Headers`。动态授权变化频繁时应谨慎设置 `max_age_` 和响应缓存时间，已缓存的答复不会触发新回调。
 - 不要叠加多个 CORS 中间件，或与 `server_config::cors_` 同时使用。同一请求遇到多个策略时不合并授权，移除授权头并保留 `Vary`。
 
 <a id="api-rate-limiting-h"></a>

@@ -49,12 +49,13 @@ private:
     friend struct detail::http1_client_request_prepare_result_access;
     friend struct detail::http1_client_exchange_state_access;
 
-    http1_client_exchange_state(http_known_method method, http1_close_policy close_policy, detail::http1_client_initial_content_state content_state, std::string offered_upgrade_protocols, bool connect_udp) noexcept :
+    http1_client_exchange_state(http_known_method method, http1_close_policy close_policy, detail::http1_client_initial_content_state content_state, std::string offered_upgrade_protocols, bool connect_udp, detail::http1_upgrade_request_fields upgrade_fields) noexcept :
         offered_upgrade_protocols_(std::move(offered_upgrade_protocols)),
         method_(method),
         close_policy_(close_policy),
         content_state_(content_state),
-        connect_udp_(connect_udp) {}
+        connect_udp_(connect_udp),
+        upgrade_fields_(upgrade_fields) {}
 
     std::string offered_upgrade_protocols_;
     http_known_method method_{http_known_method::unknown};
@@ -63,6 +64,7 @@ private:
     // A typed UDP proxy request has stricter switch and rejection rules
     // than a regular GET that happens to advertise Upgrade protocols.
     bool connect_udp_;
+    detail::http1_upgrade_request_fields upgrade_fields_;
 };
 
 // Request-target form for non-CONNECT requests (RFC 9112 §3.2).

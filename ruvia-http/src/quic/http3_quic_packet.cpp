@@ -58,7 +58,9 @@ std::optional<quic_initial_packet_header> decode_quic_initial_packet(byte_view p
     // offset of the packet number, including non-minimal varint encodings.
     ngtcp2_pkt_hd header{};
     const auto offset = ngtcp2_pkt_decode_hd_long(&header, reinterpret_cast<const std::uint8_t*>(packet.data()), packet.size());
-    if (offset < 0 || header.type != NGTCP2_PKT_INITIAL || (header.tokenlen == 0 && header.dcid.datalen < quic_min_initial_dcid_bytes)) {
+    // This server does not advertise grease_quic_bit or issue NEW_TOKEN
+    // tokens (RFC 9000 §17.2, RFC 9287 §3.1). A Retry token does not qualify.
+    if (offset < 0 || header.type != NGTCP2_PKT_INITIAL || (header.flags & NGTCP2_PKT_FLAG_FIXED_BIT_CLEAR) != 0 || (header.tokenlen == 0 && header.dcid.datalen < quic_min_initial_dcid_bytes)) {
         return std::nullopt;
     }
     // RFC 9000 §12.2, RFC 9001 §5.4.2: the sample must fit in this

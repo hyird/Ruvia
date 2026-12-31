@@ -890,6 +890,34 @@ TEST(Ruvia, http1_client_connect_udp_validates_switch_and_closes_on_rejection) {
     EXPECT_EQ(parse_plan(ordinary, following_get_response).close_policy(), http1_close_policy::allow_reuse);
 }
 
+TEST(Ruvia, http1_client_capsule_upgrade_checks_both_heads_only_on_switch) {
+    constexpr http_header_view offer[]{{"Connection", "Upgrade"}, {"Upgrade", "echo/1, websocket"}};
+    constexpr http_header_view indicated[]{offer[0], offer[1], {"Capsule-Protocol", "?1"}};
+    constexpr std::string_view switched = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo/1\r\n";
+    for (const auto field : {"Content-Length: 0", "Transfer-Encoding: chunked", "Content-Type: text/plain"}) {
+        auto from_request = https_parser({.headers_ = indicated});
+        expect_parse_err(from_request.parse(std::string(switched) + field + "\r\n\r\n"), http1_client_response_parse_error::invalid_protocol_switch);
+        auto from_response = https_parser({.headers_ = offer});
+        expect_parse_err(from_response.parse(std::string(switched) + field + "\r\nCapsule-Protocol: ?1;ext\r\n\r\n"), http1_client_response_parse_error::invalid_protocol_switch);
+    }
+
+    const auto accepted = std::string(switched) + "Capsule-Protocol: ?1\r\n\r\n";
+    auto with_length = https_parser({.headers_ = offer, .content_ = http_request_content_plan::bytes("")});
+    expect_parse_err(with_length.parse(accepted), http1_client_response_parse_error::invalid_protocol_switch);
+    auto clean = https_parser({.headers_ = offer});
+    EXPECT_TRUE(parse_plan(clean, accepted).protocol_upgrade());
+    for (const auto ignored : {"?0", "token", "?1\r\nCapsule-Protocol: ?1"}) {
+        auto ordinary = https_parser({.headers_ = offer});
+        EXPECT_TRUE(parse_plan(ordinary, std::string(switched) + "Content-Type: text/plain\r\nCapsule-Protocol: " + ignored + "\r\n\r\n").protocol_upgrade());
+    }
+    auto websocket = https_parser({.headers_ = indicated});
+    EXPECT_TRUE(parse_plan(websocket, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: WebSocket\r\nContent-Type: text/plain\r\n\r\n").protocol_upgrade());
+    auto rejected = https_parser({.headers_ = indicated});
+    const auto plan = parse_plan(rejected, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 3\r\n\r\nno!");
+    EXPECT_EQ(require_known_length(plan).content_length(), 3U);
+    EXPECT_EQ(plan.close_policy(), http1_close_policy::allow_reuse);
+}
+
 TEST(Ruvia, http1_client_explicit_masque_offer_checks_the_selected_protocol) {
     constexpr http_header_view offer[]{{"Connection", "Upgrade"}, {"Upgrade", "echo"}, {"Upgrade", "Connect-UDP, Connect-IP"}, {"Capsule-Protocol", "?1"}};
     const http_request_head_view request{.target_ = "/proxy", .headers_ = offer};

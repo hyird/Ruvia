@@ -231,12 +231,10 @@ template <typename forbidden_name_type>
         }
         value = http_trim_ows(value);
         const auto by = value.substr(0, value.find_first_of(" \t,"));
-        std::string_view host;
-        std::string_view port;
-        bool has_port;
-        if (!split_uri_host_port(by, host, port, has_port) ||
-            !(host.starts_with('[') ? is_valid_http_host(host) : is_valid_http_header_name(host)) ||
-            (has_port && port.find_first_not_of("0123456789") != std::string_view::npos)) {
+        // RFC 9110 §7.6.3: received-by = pseudonym [ ":" port ],
+        // where pseudonym is a token, not the broader URI host grammar.
+        const auto colon = by.find(':');
+        if (!is_valid_http_header_name(by.substr(0, colon)) || (colon != std::string_view::npos && by.find_first_not_of("0123456789", colon + 1) != std::string_view::npos)) {
             return false;
         }
         value = http_trim_ows(value.substr(by.size()));
@@ -711,100 +709,42 @@ std::optional<std::uint64_t> parse_http_content_length(std::string_view field_va
 namespace ruvia::detail {
 namespace {
 
-// Shared request/response restrictions (RFC 9110 section 6.5.1): fields that
-// control framing, routing, authentication or representation interpretation.
-// Direction-specific permissions are composed below and by response policy.
+// A header-only field does not acquire trailer semantics in the opposite
+// direction (RFC 9110 §§6.3, 6.5.1). Of the indexed response fields, only
+// ETag (§8.8.3) and Accept-Ranges (§14.3) have trailer semantics.
 bool is_forbidden_trailer_name_in_either_direction(std::string_view name, const http_field_classification& field) noexcept {
-    switch (field.kind_) {
-        case http_field_kind::host:
-        case http_field_kind::content_length:
-        case http_field_kind::transfer_encoding:
-        case http_field_kind::connection:
-        case http_field_kind::content_encoding:
-        case http_field_kind::content_language:
-        case http_field_kind::content_type:
-        case http_field_kind::cookie:
-        case http_field_kind::early_data:
-        case http_field_kind::expect:
-        case http_field_kind::if_match:
-        case http_field_kind::if_modified_since:
-        case http_field_kind::if_none_match:
-        case http_field_kind::if_range:
-        case http_field_kind::if_unmodified_since:
-        case http_field_kind::range:
-        case http_field_kind::upgrade:
-        case http_field_kind::authorization:
-        case http_field_kind::te:
-        case http_field_kind::trailer:
-        case http_field_kind::proxy_authorization:
-        case http_field_kind::date:
-        case http_field_kind::max_forwards:
-        case http_field_kind::alt_svc:
-        case http_field_kind::alt_used:
-        case http_field_kind::accept:
-        case http_field_kind::accept_charset:
-        case http_field_kind::accept_encoding:
-        case http_field_kind::accept_language:
-        case http_field_kind::user_agent:
-        case http_field_kind::forwarded:
-        case http_field_kind::via:
-        case http_field_kind::referer:
-        case http_field_kind::content_location:
-        case http_field_kind::content_range:
-        case http_field_kind::cache_control:
-        case http_field_kind::capsule_protocol:
-            return true;
-        case http_field_kind::other:
-        case http_field_kind::authentication_info:
-        case http_field_kind::proxy_authentication_info:
-        case http_field_kind::access_control_request_headers:
-        case http_field_kind::access_control_request_method:
-        case http_field_kind::origin:
-        case http_field_kind::sec_websocket_key:
-        case http_field_kind::sec_websocket_protocol:
-        case http_field_kind::sec_websocket_version:
-        case http_field_kind::x_forwarded_for:
-        case http_field_kind::x_forwarded_proto:
-        case http_field_kind::sec_websocket_extensions:
-            break;
+    if (field.response_bit_ != 0) {
+        return field.response_bit_ != response_header_etag && field.response_bit_ != response_header_accept_ranges;
     }
-
-    constexpr auto forbidden = response_header_keep_alive | response_header_set_cookie | response_header_proxy_connection;
-    return (field.response_bit_ & forbidden) != 0 || http_ascii_equals_ignore_case(name, "Proxy-Authenticate") || is_header_only_end_to_end_extension(name);
+    if (field.kind_ != http_field_kind::other) {
+        return field.kind_ != http_field_kind::authentication_info && field.kind_ != http_field_kind::proxy_authentication_info &&
+            field.kind_ != http_field_kind::x_forwarded_for && field.kind_ != http_field_kind::x_forwarded_proto;
+    }
+    return is_header_only_end_to_end_extension(name) || http_ascii_equals_ignore_case(name, "Proxy-Authenticate") || http_ascii_equals_ignore_case(name, "WWW-Authenticate") ||
+        http_ascii_equals_ignore_case(name, "Pragma") || http_ascii_equals_ignore_case(name, "Warning") || http_ascii_equals_ignore_case(name, "Content-Disposition") ||
+        http_ascii_equals_ignore_case(name, "Sec-WebSocket-Accept");
 }
 
 }  // namespace
 
 // Accept-Ranges and authentication information are response-only trailers.
 bool forbidden_request_trailer(std::string_view name, const http_field_classification& field) noexcept {
-    return is_forbidden_trailer_name_in_either_direction(name, field) || field.kind_ == http_field_kind::access_control_request_headers || field.kind_ == http_field_kind::access_control_request_method ||
-        field.kind_ == http_field_kind::origin || field.kind_ == http_field_kind::authentication_info || field.kind_ == http_field_kind::proxy_authentication_info || field.response_bit_ == response_header_accept_ranges;
+    return field.response_bit_ == response_header_accept_ranges || field.kind_ == http_field_kind::authentication_info || field.kind_ == http_field_kind::proxy_authentication_info ||
+        is_forbidden_trailer_name_in_either_direction(name, field);
 }
 
 bool forbidden_response_trailer(std::string_view name, const http_field_classification& field) noexcept {
-    // Of our managed response fields, only ETag (RFC 9110 §8.8.3) and
-    // Accept-Ranges (§14.3) are permitted in trailers.
-    if (field.response_bit_ != 0 && field.response_bit_ != response_header_etag && field.response_bit_ != response_header_accept_ranges) {
-        return true;
-    }
-
     if (is_forbidden_trailer_name_in_either_direction(name, field)) {
         return true;
     }
 
     switch (name.size()) {
-        case 6:
-            return http_ascii_equals_ignore_case(name, "Pragma");
-        case 7:
-            return http_ascii_equals_ignore_case(name, "Warning");
         case 15:
             return http_ascii_equals_ignore_case(name, "X-Frame-Options") || http_ascii_equals_ignore_case(name, "Referrer-Policy") || http_ascii_equals_ignore_case(name, "Clear-Site-Data");
         case 16:
-            return http_ascii_equals_ignore_case(name, "X-XSS-Protection") || http_ascii_equals_ignore_case(name, "WWW-Authenticate");
+            return http_ascii_equals_ignore_case(name, "X-XSS-Protection");
         case 18:
             return http_ascii_equals_ignore_case(name, "Permissions-Policy");
-        case 19:
-            return http_ascii_equals_ignore_case(name, "Content-Disposition");
         case 22:
             return http_ascii_equals_ignore_case(name, "X-Content-Type-Options");
         case 23:

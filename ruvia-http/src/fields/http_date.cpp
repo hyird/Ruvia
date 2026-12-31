@@ -15,6 +15,7 @@
 #include "fields/http_date_parts.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/detail/parsed_http_date.h"
 #include "ruvia/http_field_syntax.h"
 
 namespace ruvia::detail {
@@ -327,8 +328,7 @@ std::string_view detail::limit_http_last_modified(std::string_view modified, std
     }
     const auto origin = parse_http_date_fields(date, std::nullopt);
     const auto last = parse_http_date_fields(modified, std::nullopt);
-    // A leap second precedes the next minute even when time_t is identical.
-    if (origin && last && (last->seconds_ > origin->seconds_ || (last->seconds_ == origin->seconds_ && origin->leap_second_ && !last->leap_second_))) {
+    if (origin && last && *last > *origin) {
         return date;
     }
     return modified;

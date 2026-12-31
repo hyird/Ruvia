@@ -91,6 +91,7 @@ int http2_engine::begin_request_headers(const nghttp2_frame& frame) {
         reset_stream_for_peer_error(stream_id, http2_error_code::protocol_error);
         return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
     }
+    stream->record_remote_head_end_stream();
     header_block_.emplace(stream, local_settings_.max_header_list_size_).decoder_.emplace<binary_trailer_decoder>();
     return 0;
 }
@@ -118,6 +119,7 @@ int http2_engine::begin_response_headers(const nghttp2_frame& frame) {
         reset_stream_for_peer_error(stream_id, http2_error_code::protocol_error);
         return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
     }
+    stream->record_remote_head_end_stream();
     header_block_.emplace(stream, local_settings_.max_header_list_size_).decoder_.emplace<binary_trailer_decoder>();
     return 0;
 }
@@ -198,7 +200,6 @@ void http2_engine::finish_header_block() {
     }
     auto& stream = *block.stream_;
     const bool ended = stream.take_remote_head_end_stream();
-    auto* trailers = std::get_if<binary_trailer_decoder>(&block.decoder_);
     if (auto* request = std::get_if<binary_request_head_decoder>(&block.decoder_)) {
         if (!stream.message_.receive_request_head(*request, {.stream_ended_ = ended, .enable_connect_protocol_ = enable_connect_protocol_ && peer_settings_.has_value()})) {
             reject_header_block(stream.id(), true);
@@ -231,8 +232,8 @@ void http2_engine::finish_header_block() {
     }
     ++received_stream_progress_;
     abuse_budgets_.refund_non_progress_frames();
-    if (ended || trailers != nullptr) {
-        finish_remote_stream(stream, trailers);
+    if (ended) {
+        finish_remote_stream(stream, std::get_if<binary_trailer_decoder>(&block.decoder_));
     }
 }
 

@@ -24,22 +24,6 @@ inline constexpr std::array<std::string_view, 12> http_month_names{"Jan", "Feb",
 // section 5.1.1 allows years as early as 1601.
 [[nodiscard]] std::optional<std::array<char, http_imf_fixdate_size>> format_cookie_expires(std::time_t value) noexcept;
 
-struct parsed_http_date final {
-    // time_t normalizes :60 into the following minute; keep its wire identity.
-    std::time_t seconds_;
-    bool leap_second_;
-
-    friend bool operator==(const parsed_http_date&, const parsed_http_date&) = default;
-};
-
-enum class http_date_case : bool {
-    exact,
-    ascii_insensitive,
-};
-
-// Cache freshness accepts ASCII case variations (RFC 9111 section 4.2).
-[[nodiscard]] std::optional<parsed_http_date> parse_http_date_fields(std::string_view value, std::optional<std::time_t> rfc850_reference, http_date_case casing = http_date_case::exact) noexcept;
-
 // RFC 9110 §8.8.2.1. Both generated fields use IMF-fixdate, so capping
 // Last-Modified cannot change a field section's measured wire size.
 [[nodiscard]] std::string_view limit_http_last_modified(std::string_view modified, std::string_view date) noexcept;

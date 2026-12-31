@@ -978,7 +978,7 @@ TEST(Ruvia, proxy_max_forwards_is_controlled_by_the_received_request) {
 
 TEST(Ruvia, response_pipe_strips_request_only_fields_and_preserves_received_products) {
     ruvia::test::run_on_loop([](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
-        constexpr std::string_view wire = "HTTP/1.1 200 OK\r\nFoRwArDeD: for=192.0.2.1\r\nEarly-Data: 1\r\nVia: 2.0 origin-edge\r\nCache-Control: max-age=\"60\"\r\nServer: legacy/\r\nAuthentication-Info: nextnonce = \"one,two\"\r\nProxy-Authentication-Info: qop=auth\r\nTransfer-Encoding: chunked\r\nTrailer: Forwarded, Early-Data, X-Checksum, Authentication-Info\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\nForwarded: for=unknown\r\nearly-data: 1\r\nX-Checksum: verified\r\nAuthentication-Info: , qop = auth,,\r\n\r\n";
+        constexpr std::string_view wire = "HTTP/1.1 200 OK\r\nFoRwArDeD: for=192.0.2.1\r\nEarly-Data: 1\r\nVia: 2.0 [2001:db8::7]:8080 (build, 7)\r\nCache-Control: max-age=\"60\"\r\nServer: legacy/\r\nAuthentication-Info: nextnonce = \"one,two\"\r\nProxy-Authentication-Info: qop=auth\r\nTransfer-Encoding: chunked\r\nTrailer: Forwarded, Early-Data, X-Checksum, Authentication-Info\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\nForwarded: for=unknown\r\nearly-data: 1\r\nX-Checksum: verified\r\nAuthentication-Info: , qop = auth,,\r\n\r\n";
         constexpr std::string_view challenge = "HTTP/1.1 401 Unauthorized\r\ndAtE: Sun, 06 Nov 1994 08:49:37 GMT\r\nWWW-Authenticate: , Basic realm = \"one,two\",,\r\nAllow: , GET,, HEAD,\r\nContent-Encoding: , example,,\r\nVary: , Origin,,\r\nContent-Length: 3\r\nConnection: close\r\n\r\nraw";
         ruvia::http_client_test::scripted_head_peer peer(io, worker, {wire, challenge});
         const auto url = peer.url();
@@ -999,7 +999,7 @@ TEST(Ruvia, response_pipe_strips_request_only_fields_and_preserves_received_prod
                 EXPECT_TRUE(date && *date >= before && *date <= std::time(nullptr));
                 EXPECT_FALSE(response.header("Forwarded"));
                 EXPECT_FALSE(response.header("Early-Data"));
-                EXPECT_EQ(via_chain(response), (std::vector<std::string_view>{"2.0 origin-edge", "1.1 ruvia"}));
+                EXPECT_EQ(via_chain(response), (std::vector<std::string_view>{"2.0 [2001:db8::7]:8080 (build, 7)", "1.1 ruvia"}));
                 EXPECT_EQ(response.header("Cache-Control"), R"(max-age="60")");
                 EXPECT_EQ(response.header("Server"), "legacy/");
                 EXPECT_EQ(response.header("Authentication-Info"), R"(nextnonce = "one,two")");

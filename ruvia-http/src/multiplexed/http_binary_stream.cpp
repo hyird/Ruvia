@@ -10,10 +10,10 @@
 
 #include <tl/expected.hpp>
 
+#include "fields/http_capsule_fields.h"
 #include "fields/http_field_validation.h"
 #include "message/http_response_framing.h"
 #include "multiplexed/http_binary_message.h"
-#include "ruvia/http_capsule.h"
 #include "ruvia/http_client_response_head.h"
 #include "ruvia/http_header_views.h"
 #include "ruvia/http_message.h"
@@ -30,21 +30,6 @@ void binary_stream_state::open_content(std::optional<std::uint64_t> length) noex
         exact_ = true;
     }
 }
-
-namespace {
-
-[[nodiscard]] bool indicates_capsules(const http_header_range_view& headers) noexcept {
-    // RFC 9297 §3.4: a repeated field is not a Boolean Item.
-    const auto field = find_unique_http_header(headers, "capsule-protocol");
-    return field.status_ == unique_lookup_status::found && parse_http_capsule_protocol(field.value_) == true;
-}
-
-[[nodiscard]] bool has_capsule_content_fields(const http_header_range_view& headers) noexcept {
-    // Transfer-Encoding is already forbidden on binary messages.
-    return find_first_http_header(headers, "content-length") || find_first_http_header(headers, "content-type");
-}
-
-}  // namespace
 
 binary_connect_protocol classify_binary_connect(std::string_view protocol, std::string_view authority, std::string_view path, const http_header_range_view& headers) noexcept {
     if (protocol.empty()) {

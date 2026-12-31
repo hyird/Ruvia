@@ -6,6 +6,7 @@
 
 #include "fields/http_field_kind.h"
 #include "fields/http_field_validation.h"
+#include "http1/http1_upgrade.h"
 #include "message/http_connection_fields.h"
 #include "ruvia/http1_client_request.h"
 #include "ruvia/http_field_syntax.h"
@@ -33,7 +34,7 @@ struct http1_client_request_field_facts final {
     std::size_t upgrade_value_bytes_{0};
     std::size_t upgrade_field_count_{0};
     std::uint32_t known_bits_{0};
-    bool offers_masque_{false};
+    http1_upgrade_kinds offers_;
     bool has_te_{false};
     bool has_cookie_{false};
     bool has_cookie_value_{false};

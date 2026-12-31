@@ -229,14 +229,18 @@ TEST(Ruvia, request_trailers_append_received_atomic_order_and_zero_copy) {
 }
 
 TEST(Ruvia, trailer_sections_enforce_representation_and_negotiation_field_rules) {
-    for (const auto name : {"Content-Language", "content-location", "Accept", "Accept-Charset", "Accept-Encoding", "accept-language", "Date", "Max-Forwards", "User-Agent", "fOrWaRdEd", "referer", "Capsule-Protocol", "vIa", "alt-svc", "Alt-Used"}) {
+    for (const auto name : {"Content-Language", "content-location", "Accept", "Accept-Charset", "Accept-Encoding", "accept-language", "Date", "Max-Forwards", "User-Agent", "fOrWaRdEd", "referer", "Capsule-Protocol", "vIa", "alt-svc", "Alt-Used", "Origin", "Access-Control-Request-Method", "Access-Control-Request-Headers", "Access-Control-Allow-Origin", "Sec-WebSocket-Key", "Sec-WebSocket-Accept", "Sec-WebSocket-Protocol", "Sec-WebSocket-Extensions", "Sec-WebSocket-Version", "Age", "Expires", "Retry-After", "Vary", "Allow", "Server", "Location", "Last-Modified", "www-authenticate", "Pragma", "Warning", "Content-Disposition"}) {
         SCOPED_TRACE(name);
         http_request_trailers request;
-        EXPECT_EQ(request.append(name, "en"), http_request_trailer_status::forbidden_field);
-        const std::array fields{http_header_view{name, "en"}};
+        EXPECT_EQ(request.append(name, "value"), http_request_trailer_status::forbidden_field);
+        const std::array fields{http_header_view{name, "value"}};
         EXPECT_TRUE(rejects_response_trailers(fields));
         EXPECT_FALSE(is_valid_http_response_field("Trailer", name));
     }
+    http_request_trailers received;
+    ASSERT_EQ(received.append_received(make_block({{"age", "42"}, {"x-result", "ok"}, {"sec-websocket-key", "key"}})), http_request_trailer_status::accepted);
+    ASSERT_EQ(received.fields().size(), 1U);
+    EXPECT_EQ(received.fields()[0].name(), "x-result");
     const std::array duplicate{http_header_view{"ETag", "\"one\""}, http_header_view{"X-Trace", "ok"}, http_header_view{"etag", "W/\"two\""}};
     EXPECT_TRUE(rejects_response_trailers(duplicate));
     for (const auto field : {http_header_view{"ETag", "unquoted"}, http_header_view{"etag", "\"a\", \"b\""}, http_header_view{"Accept-Ranges", ""}, http_header_view{"Accept-Ranges", "bytes,"}}) {
@@ -717,12 +721,12 @@ TEST(Ruvia, generated_products_require_a_first_product_and_separated_comments) {
 }
 
 TEST(Ruvia, generated_via_parses_protocol_received_by_and_nested_comments) {
-    for (const auto value : {"", "1.1 edge", "HTTP/1.0 edge:00080, 2 [2001:db8::7]:8080 (a,b)", "relay/v1-beta\tgw_1\t(east, (build \\) 7)), 3 regional", "1.1 proxy:", "1.1 gw:999999"}) {
+    for (const auto value : {"", "1.1 edge", "HTTP/1.0 edge:00080, 2 192.0.2.7:8080 (a,b)", "relay/v1-beta\tgw_1\t(east, (build \\) 7)), 3 regional", "1.1 proxy:", "1.1 gw:999999"}) {
         SCOPED_TRACE(value);
         EXPECT_TRUE(is_valid_http_request_application_field("vIa", value));
         EXPECT_TRUE(is_valid_http_response_field("Via", value));
     }
-    for (const auto value : {",", "1.1", "/1.1 gw", "HTTP/ gw", "a/b/c gw", "1.1 :80", "1.1 gw:abc", "1.1 [bad]", "1.1 gw(extra)", "1.1 gw () ()", "1.1 gw (a,b", ",1.1 gw", "1.1 gw,", "1.1 gw,, 2 second"}) {
+    for (const auto value : {",", "1.1", "/1.1 gw", "HTTP/ gw", "a/b/c gw", "1.1 :80", "1.1 gw:abc", "1.1 [bad]", "1.1 [2001:db8::7]:8080", "1.1 gw:80:90", "1.1 gw(extra)", "1.1 gw () ()", "1.1 gw (a,b", ",1.1 gw", "1.1 gw,", "1.1 gw,, 2 second"}) {
         SCOPED_TRACE(value);
         EXPECT_FALSE(is_valid_http_request_application_field("Via", value));
         EXPECT_FALSE(is_valid_http_response_field("via", value));

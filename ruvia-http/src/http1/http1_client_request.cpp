@@ -13,6 +13,7 @@
 #include <utility>
 #include <variant>
 
+#include "fields/http_capsule_fields.h"
 #include "fields/http_field_kind.h"
 #include "fields/http_field_text.h"
 #include "fields/http_field_validation.h"
@@ -41,8 +42,8 @@ namespace ruvia::detail {
 struct http1_client_request_prepare_result_access final {
     using result_type = http1_client_request_prepare_result;
 
-    [[nodiscard]] static http1_client_exchange_state exchange_state(http_known_method method, http1_close_policy close_policy, http1_client_initial_content_state content_state, std::string offered_upgrade_protocols, bool connect_udp) noexcept {
-        return http1_client_exchange_state(method, close_policy, content_state, std::move(offered_upgrade_protocols), connect_udp);
+    [[nodiscard]] static http1_client_exchange_state exchange_state(http_known_method method, http1_close_policy close_policy, http1_client_initial_content_state content_state, std::string offered_upgrade_protocols, bool connect_udp, http1_upgrade_request_fields upgrade_fields) noexcept {
+        return http1_client_exchange_state(method, close_policy, content_state, std::move(offered_upgrade_protocols), connect_udp, upgrade_fields);
     }
 
     [[nodiscard]] static constexpr result_type buffer_too_small(std::size_t required_head_bytes) noexcept {
@@ -267,6 +268,7 @@ struct measured_request_head final {
     http_request_content_indication content_indication_{http_request_content_indication::no_content};
     http1_close_policy effective_close_policy_{http1_close_policy::allow_reuse};
     bool connect_{false};
+    detail::http1_upgrade_request_fields upgrade_fields_;
     bool connect_udp_{false};
     bool explicit_content_{false};
     bool expect_continue_{false};
@@ -366,7 +368,7 @@ struct measured_request_head final {
         if (!validate_http_connect_udp_request_to_send(http_protocol_version::http11, {.method_ = "GET", .protocol_ = "connect-udp", .authority_ = origin.host(), .target_ = target, .headers_ = connect_udp_headers}, policy.request_target_policy_)) {
             return tl::unexpected(http1_client_request_prepare_error::invalid_header);
         }
-    } else if (measured.header_facts_.offers_masque_) {
+    } else if (!measured.header_facts_.offers_.masque_.empty()) {
         // Explicit offers have the same HTTP/1 constraints as a typed
         // handshake (RFC 9298 §3.2, RFC 9484 §4.2, RFC 9297 §3.2).
         if (known_method != http_known_method::get) {
@@ -381,6 +383,15 @@ struct measured_request_head final {
         if (std::ranges::any_of(headers, [](const http_header_view& field) {
             return detail::incompatible_masque_field(detail::classify_http_field_name(field.name()).kind_);
         })) {
+            return tl::unexpected(http1_client_request_prepare_error::invalid_header);
+        }
+    }
+    if (measured.header_facts_.offers_.custom_) {
+        const auto bits = measured.header_facts_.known_bits_;
+        measured.upgrade_fields_.indicates_capsules_ = (bits & detail::response_header_capsule_protocol) != 0 && detail::indicates_capsules(headers);
+        // The writer generates Content-Length (including zero) or Transfer-Encoding.
+        measured.upgrade_fields_.has_content_fields_ = measured.explicit_content_ || (bits & detail::response_header_content_type) != 0;
+        if (measured.upgrade_fields_.indicates_capsules_ && measured.upgrade_fields_.has_content_fields_) {
             return tl::unexpected(http1_client_request_prepare_error::invalid_header);
         }
     }
@@ -401,7 +412,7 @@ struct measured_request_head final {
     auto offered_upgrade_protocols = !measured.connect_udp_ && measured.header_facts_.upgrade_protocols_.has_protocol() ? own_offered_upgrade_protocols(headers, measured.header_facts_) : std::string();
 
     const auto content_state = measured.expect_continue_ ? detail::http1_client_initial_content_state::awaiting_continue : (measured.content_indication_ == http_request_content_indication::will_follow ? detail::http1_client_initial_content_state::pending : detail::http1_client_initial_content_state::complete);
-    auto exchange_state = detail::http1_client_request_prepare_result_access::exchange_state(known_method, measured.effective_close_policy_, content_state, std::move(offered_upgrade_protocols), measured.connect_udp_);
+    auto exchange_state = detail::http1_client_request_prepare_result_access::exchange_state(known_method, measured.effective_close_policy_, content_state, std::move(offered_upgrade_protocols), measured.connect_udp_, measured.upgrade_fields_);
     const request_head_write_plan write_plan{origin.host(), measured.port_view(), method, measured.absolute_scheme_, measured.emitted_target_, headers, measured.content_length_view(), measured.connect_, measured.explicit_content_, measured.expect_continue_, measured.generate_connection_close_, measured.header_facts_.join_cookies_};
     std::string_view head;
     if (fixed != nullptr) {
@@ -631,7 +642,7 @@ bool analyze_http1_client_request_field(http_header_view header, const http_fiel
         }
     } else if (kind == detail::http_field_kind::upgrade) {
         if (facts.upgrade_protocols_.parse_field(value, facts.fields_.application_role(), [&facts](const http_upgrade_protocol& protocol) noexcept {
-            facts.offers_masque_ = facts.offers_masque_ || is_http1_masque_upgrade(protocol);
+            facts.offers_.observe(protocol);
             return true;
         }) != http_field_list_parse_status::ok) {
             error = http1_client_request_prepare_error::invalid_upgrade;

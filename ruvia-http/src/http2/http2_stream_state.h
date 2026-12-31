@@ -45,7 +45,9 @@ public:
         return message_.read_aborted();
     }
     [[nodiscard]] bool closed() const noexcept {
-        return is_aborted() || (message_.send_ended() && !deferred_fin_ && peer_half_closed());
+        // A local FIN can cross a fragmented terminal HEADERS. nghttp2 still
+        // counts the stream until the field block completes (RFC 9113 §§5.1, 8.1).
+        return is_aborted() || (message_.send_ended() && !deferred_fin_ && message_.read_ended());
     }
 
     void defer_fin() noexcept {

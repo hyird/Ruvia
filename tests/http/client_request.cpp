@@ -562,6 +562,15 @@ TEST(Ruvia, http1_client_request_preparation_buffer_limits_and_atomicity) {
     verify_cap({.method_ = "POST", .content_ = http_request_content_plan::streaming(), .expectation_ = ruvia::http_client_request_expectation::continue_}, {.close_policy_ = http1_close_policy::close_after_response}, 4);
 }
 
+TEST(Ruvia, http1_client_capsule_upgrade_checks_generated_framing) {
+    constexpr http_header_view offer[]{{"Connection", "Upgrade"}, {"Upgrade", "echo/1"}, {"Capsule-Protocol", "?1;ext"}};
+    for (const auto content : {http_request_content_plan::bytes(""), http_request_content_plan::streaming()}) {
+        EXPECT_EQ(prepare_error({.headers_ = offer, .content_ = content}), http1_client_request_prepare_error::invalid_header);
+    }
+    constexpr http_header_view described[]{offer[0], offer[1], offer[2], {"Content-Type", "text/plain"}};
+    EXPECT_EQ(prepare_error({.headers_ = described}), http1_client_request_prepare_error::invalid_header);
+}
+
 TEST(Ruvia, http1_client_masque_offer_requires_a_bodyless_get) {
     for (const auto protocols : {"echo, Connect-UDP", "Connect-IP, echo"}) {
         SCOPED_TRACE(protocols);

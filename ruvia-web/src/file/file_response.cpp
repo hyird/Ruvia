@@ -25,6 +25,7 @@
 #include "ruvia/crypto.h"
 #include "ruvia/detail/http_digest_fields.h"
 #include "ruvia/detail/http_multipart_ranges.h"
+#include "ruvia/detail/parsed_http_date.h"
 #include "ruvia/detail/response_header_batch.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_content_coding.h"
@@ -247,38 +248,56 @@ struct file_response_source final {
 // other headers and are not generated a second time.
 struct file_validators final {
     std::string_view etag_;
-    std::optional<std::time_t> modified_seconds_;
+    std::optional<detail::parsed_http_date> modified_;
     std::string_view generated_etag_;
     std::string_view generated_last_modified_;
 };
 
 [[nodiscard]] file_validators compute_file_validators(const file_response_source& source_value, http_response& head, std::optional<std::time_t> clock_reference, std::array<char, detail::static_file_etag_size>& etag_storage, std::array<char, http_imf_fixdate_size>& last_modified_storage) {
     file_validators validators;
-    // RFC 9110 §8.8.2.1: cap the advertised validator and the one used
-    // for preconditions at the response's actual Date when supplied.
-    std::optional<std::time_t> response_seconds;
-    if (const auto date = head.header("Date")) {
-        response_seconds = parse_http_date(*date, clock_reference);
-        // time_t maps a leap second to the following midnight. The previous
-        // representable second is the latest Last-Modified not after it.
-        if (response_seconds && !http_date_not_modified(*date, *response_seconds, clock_reference)) {
-            --*response_seconds;
+    const bool emit = source_value.response_validators_ == static_response_validator_policy::emit;
+    // RFC 9110 §8.8.2.1: cap both the advertised and effective validator
+    // at the exact origination date, even when it is a leap second.
+    const auto date = head.header("Date");
+    auto origin = date ? detail::parse_http_date_fields(*date, clock_reference) : std::nullopt;
+    const bool use_date_field = origin && date->size() == http_imf_fixdate_size;
+    if (!origin && clock_reference) {
+        origin = detail::parsed_http_date{*clock_reference};
+    }
+    const auto supplied = head.header("Last-Modified");
+    if (supplied) {
+        validators.modified_ = detail::parse_http_date_fields(*supplied, clock_reference);
+    } else if (origin) {
+        validators.modified_ = detail::parsed_http_date{source_value.modified_seconds_};
+    }
+    if (validators.modified_ && origin) {
+        const bool capped = *validators.modified_ > *origin;
+        if (capped) {
+            validators.modified_ = origin;
         }
-    }
-    if (!response_seconds) {
-        response_seconds = clock_reference;
-    }
-    const auto supplied_last_modified = head.header("Last-Modified");
-    if (supplied_last_modified) {
-        validators.modified_seconds_ = parse_http_date(*supplied_last_modified, response_seconds);
-        if (validators.modified_seconds_ && response_seconds && *validators.modified_seconds_ > *response_seconds) {
-            if (const auto date = format_http_date(*response_seconds)) {
-                head.header("Last-Modified", std::string_view(date->data(), date->size()));
-                validators.modified_seconds_ = *response_seconds;
+        if (capped || !supplied) {
+            std::string_view value;
+            if (capped && use_date_field) {
+                // Subsequent response-header edits can invalidate Date's view.
+                date->copy(last_modified_storage.data(), last_modified_storage.size());
+                value = std::string_view(last_modified_storage.data(), last_modified_storage.size());
+            } else if (!capped && !source_value.precomputed_last_modified_.empty()) {
+                value = source_value.precomputed_last_modified_;
+            } else if (const auto formatted = format_http_date(validators.modified_->seconds_)) {
+                if (emit || supplied) {
+                    last_modified_storage = *formatted;
+                    value = std::string_view(last_modified_storage.data(), last_modified_storage.size());
+                }
+            } else {
+                validators.modified_.reset();
+            }
+            if (supplied && !value.empty()) {
+                head.header("Last-Modified", value);
+            } else if (emit) {
+                validators.generated_last_modified_ = value;
             }
         }
     }
-    const bool emit = source_value.response_validators_ == static_response_validator_policy::emit;
     if (const auto etag = head.header("ETag")) {
         validators.etag_ = *etag;
     } else if (emit) {
@@ -291,22 +310,6 @@ struct file_validators final {
         validators.etag_ = validators.generated_etag_;
     }
 
-    if (supplied_last_modified || !response_seconds) {
-        return validators;
-    }
-    const bool last_modified_is_actual = source_value.modified_seconds_ <= *response_seconds;
-    const auto modified_seconds = last_modified_is_actual ? source_value.modified_seconds_ : *response_seconds;
-    if (last_modified_is_actual && !source_value.precomputed_last_modified_.empty()) {
-        validators.generated_last_modified_ = source_value.precomputed_last_modified_;
-    } else if (const auto date = format_http_date(modified_seconds)) {
-        if (emit) {
-            last_modified_storage = *date;
-            validators.generated_last_modified_ = std::string_view(last_modified_storage.data(), last_modified_storage.size());
-        }
-    } else {
-        return validators;
-    }
-    validators.modified_seconds_ = modified_seconds;
     return validators;
 }
 
@@ -322,11 +325,12 @@ struct file_validators final {
         http_selected_representation_metadata{
             .length_ = source_value.size_,
             .etag_ = validators.etag_,
-            .last_modified_ = validators.modified_seconds_,
+            .last_modified_ = validators.modified_ ? std::optional(validators.modified_->seconds_) : std::nullopt,
             // Neither filesystem metadata nor a supplied date establishes
             // that the representation changed at most once in that second.
             .strong_date_validator_ = false,
             .content_coded_ = content_coded,
+            .last_modified_leap_second_ = validators.modified_ && validators.modified_->leap_second_,
         },
         http_representation_response_options{
             .normal_status_ = head.status(),
@@ -389,9 +393,8 @@ private:
 // holds them. Content-Encoding stays: it names the coding of the bytes this
 // message carries, and the response coding policy reads it to keep a
 // precompressed variant acceptable to a client that refuses identity.
-// RFC 9110 15.5.17: a 416 has no content, so Content-Type and Content-Encoding
-// would describe bytes that are not sent; it keeps Content-Range and the
-// validator and cache fields.
+// Our 416 carries an empty error body, not the file's representation
+// (RFC 9110 §§6.4.1, 8.2). Keep Content-Range, validators and cache fields.
 enum class file_header_set : std::uint8_t {
     full,
     if_range_partial,
@@ -497,6 +500,15 @@ void apply_file_response_state(http_response&& head, const file_response_source&
     // Caller digests describe the full file. HEAD and byte ranges retain
     // the selected representation, unlike a negotiated sidecar or a 416.
     if (!head.headers().empty()) {
+        // Apply the same metadata policy to caller fields as to generated
+        // fields. Multipart still needs the supplied type for each part.
+        if (plan.range_unsatisfiable() || plan.authorized_by_if_range()) {
+            if (!plan.multipart_ranges()) {
+                head.remove_header("Content-Type");
+            }
+            head.remove_header("Content-Language");
+            head.remove_header(plan.range_unsatisfiable() ? "Content-Encoding" : "Last-Modified");
+        }
         const bool replace_representation = source_value.content_coding_ != http_content_coding::identity || plan.range_unsatisfiable();
         const auto* range = plan.partial();
         if (replace_representation || planned.delivery() == file_delivery::head || plan.multipart_ranges() || (range && range->length_ != source_value.size_)) {

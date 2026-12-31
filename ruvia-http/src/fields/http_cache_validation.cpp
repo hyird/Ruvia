@@ -8,12 +8,12 @@
 #include <string_view>
 #include <utility>
 
-#include "fields/http_date_parts.h"
 #include "fields/http_field_text.h"
 #include "message/http_message_access.h"
 #include "message/http_message_framing_fields.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/detail/http_digest_fields.h"
+#include "ruvia/detail/parsed_http_date.h"
 #include "ruvia/detail/response_header_batch.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_content_coding.h"

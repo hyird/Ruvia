@@ -140,6 +140,15 @@ TEST(RuviaHttpPublicApi, conditional_dates_cover_all_formats_posix_bounds_and_le
     EXPECT_EQ(status_for("PUT", {{"If-Unmodified-Since", leap}}, pre_leap), http_status::ok);
     EXPECT_EQ(status_for("GET", {{"Range", "bytes=1-2"}, {"If-Range", leap}}, mid_rep, kRangeOpts), http_status::ok);
     EXPECT_EQ(status_for("GET", {{"Range", "bytes=1-2"}, {"If-Range", midnight}}, mid_rep, kRangeOpts), http_status::partial_content);
+    auto leap_rep = mid_rep;
+    leap_rep.last_modified_leap_second_ = true;
+    constexpr auto previous = "Sat, 31 Dec 2016 23:59:59 GMT";
+    EXPECT_EQ(status_for("GET", {{"If-Modified-Since", previous}}, leap_rep), http_status::ok);
+    EXPECT_EQ(status_for("GET", {{"If-Modified-Since", leap}}, leap_rep), http_status::not_modified);
+    EXPECT_EQ(status_for("PUT", {{"If-Unmodified-Since", leap}}, leap_rep), http_status::ok);
+    EXPECT_EQ(status_for("PUT", {{"If-Unmodified-Since", previous}}, leap_rep), http_status::precondition_failed);
+    EXPECT_EQ(status_for("GET", {{"Range", "bytes=1-2"}, {"If-Range", midnight}}, leap_rep, kRangeOpts), http_status::ok);
+    EXPECT_EQ(status_for("GET", {{"Range", "bytes=1-2"}, {"If-Range", leap}}, leap_rep, kRangeOpts), http_status::partial_content);
     for (const auto date : {"Saturday, 31-Dec-16 23:59:60 GMT", "Sat Dec 31 23:59:60 2016"}) {
         ASSERT_EQ(ruvia::parse_http_date(date, mid_rep.last_modified_), mid_rep.last_modified_);
         EXPECT_FALSE(ruvia::http_if_range_allows(date, {}, mid_rep.last_modified_, true, mid_rep.last_modified_));

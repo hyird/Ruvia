@@ -497,6 +497,44 @@ TEST(Ruvia, http1_parse_connect_and_trace_framing) {
     ASSERT_TRUE(early_tunnel.complete() && early_tunnel.state_.body_plan().framing().kind() == http1_framing_kind::no_content && early_tunnel.head_bytes_ == connect_head.size() && early_tunnel.message_bytes_ == connect_head.size());
 }
 
+TEST(Ruvia, http1_capsule_switch_rechecks_both_heads_after_planning) {
+    const auto indicated = parse_http1_request_message("GET / HTTP/1.1\r\nHost: proxy.test\r\nConnection: Upgrade\r\nUpgrade: echo, websocket\r\nCapsule-Protocol: ?1;ext\r\n\r\n");
+    const auto framed = parse_http1_request_message("GET / HTTP/1.1\r\nHost: proxy.test\r\nConnection: Upgrade\r\nUpgrade: echo\r\nContent-Length: 0\r\n\r\n");
+    ASSERT_TRUE(indicated.complete() && framed.complete());
+
+    ruvia::http_response response;
+    response.header("Content-Type", "text/plain");
+    EXPECT_EQ(ruvia::prepare_http1_upgrade_response_head(response, indicated.state_.request()), tl::unexpected(ruvia::http_response_head_error::invalid_message));
+    EXPECT_EQ(response.status(), ruvia::http_status::ok);
+    EXPECT_FALSE(response.header("Upgrade"));
+    response.remove_header("Content-Type");
+    const auto plan = ruvia::prepare_http1_upgrade_response_head(response, indicated.state_.request());
+    ASSERT_TRUE(plan);
+    ruvia::http_response_head_buffer output;
+    output.append("prefix");
+    response.header("Content-Type", "text/plain");
+    EXPECT_EQ(ruvia::append_http1_response_head(response, output, *plan), tl::unexpected(ruvia::http_response_head_error::invalid_message));
+
+    ruvia::http_response late;
+    late.header("Upgrade", "echo");
+    late.header("Capsule-Protocol", "?1");
+    EXPECT_EQ(ruvia::prepare_http1_upgrade_response_head(late, framed.state_.request()), tl::unexpected(ruvia::http_response_head_error::invalid_message));
+    EXPECT_FALSE(late.header("Connection"));
+    late.remove_header("Capsule-Protocol");
+    const auto plain = ruvia::prepare_http1_upgrade_response_head(late, framed.state_.request());
+    ASSERT_TRUE(plain);
+    late.header("Capsule-Protocol", "?1");
+    EXPECT_EQ(ruvia::append_http1_response_head(late, output, *plain), tl::unexpected(ruvia::http_response_head_error::invalid_message));
+    EXPECT_EQ(output.view(), "prefix");
+    late.header("Capsule-Protocol", "?0");
+    EXPECT_TRUE(ruvia::append_http1_response_head(late, output, *plain));
+
+    ruvia::http_response websocket;
+    websocket.header("Upgrade", "websocket");
+    websocket.header("Content-Type", "text/plain");
+    EXPECT_TRUE(ruvia::prepare_http1_upgrade_response_head(websocket, indicated.state_.request()));
+}
+
 TEST(Ruvia, http1_masque_switch_validates_the_request_before_selecting) {
     for (const std::string_view wire : {"POST /udp HTTP/1.1\r\nHost: proxy.test\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\n\r\n", "GET /udp HTTP/1.1\r\nHost: proxy.test\r\nConnection: Upgrade\r\nUpgrade: Connect-UDP\r\nContent-Length: 0\r\n\r\n", "GET /ip HTTP/1.1\r\nHost: proxy.test\r\nConnection: Upgrade\r\nUpgrade: Connect-IP\r\nContent-Type: text/plain\r\n\r\n"}) {
         const auto request = parse_http1_request_message(wire);

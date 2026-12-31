@@ -579,6 +579,21 @@ TEST(Ruvia, ws_client_negotiation_subprotocols_extensions_and_extended_connect) 
     }
 }
 
+TEST(Ruvia, ws_upgrade_and_extended_connect_apply_different_success_rules) {
+    constexpr std::array protocols{"chat"sv};
+    const client_handshake upgrade({}, protocols);
+    const websocket_client_negotiation connect({.subprotocols_ = protocols});
+    // A non-200 2xx establishes a CONNECT tunnel, not an HTTP/1 Upgrade
+    // (RFC 9110 §9.3.6, RFC 8441 §5). The subprotocol still has to match.
+    const auto accepted = upgrade.parse("HTTP/1.1 202 Accepted\r\nSec-WebSocket-Protocol: chat\r\n\r\n");
+    EXPECT_EQ(upgrade.validate(accepted), tl::unexpected(websocket_client_handshake_error::response_status));
+    const auto result = validate_extended_connect_websocket_client_response(connect, accepted.head(), http_stream_end::keep_open);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->selected_subprotocol_, "chat");
+    const auto unoffered = upgrade.parse("HTTP/1.1 202 Accepted\r\nSec-WebSocket-Protocol: Chat\r\n\r\n");
+    EXPECT_EQ(validate_extended_connect_websocket_client_response(connect, unoffered.head(), http_stream_end::keep_open), tl::unexpected(websocket_client_handshake_error::subprotocol));
+}
+
 TEST(Ruvia, ws_close_code_validation_and_role_rules) {
     for (const std::int64_t input : {std::numeric_limits<std::int64_t>::min(), std::int64_t{-64536}, std::int64_t{-1}, std::int64_t{0}, std::int64_t{999}, std::int64_t{1004}, std::int64_t{1005}, std::int64_t{1006}, std::int64_t{1015}, std::int64_t{1016}, std::int64_t{2999}, std::int64_t{5000}, std::int64_t{66536}, std::numeric_limits<std::int64_t>::max()}) {
         EXPECT_FALSE(websocket_close_code::try_from_value(input).has_value());

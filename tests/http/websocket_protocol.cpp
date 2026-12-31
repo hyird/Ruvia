@@ -796,6 +796,24 @@ TEST(Ruvia, ws_control_header_rejects_fragmentation_and_one_byte_close) {
     }
 }
 
+TEST(Ruvia, ws_invalid_peer_close_stops_before_following_ping) {
+    // RFC 6455 §7.4.1: 1005, 1006 and 1015 are local-only status codes.
+    for (const auto payload : {"\x03\xed"sv, "\x03\xee"sv, "\x03\xf7"sv}) {
+        websocket_protocol receiver;
+        feed_ok(receiver, masked_frame(0x88, payload) + masked_frame(0x89, "ignored"));
+        expect_error(receiver, 1002, websocket_termination::protocol_error);
+        EXPECT_EQ(drain(receiver), "\x88\x02\x03\xea"sv);
+        expect_transport_end(receiver);
+    }
+
+    // A valid code followed by a truncated UTF-8 reason is a payload error.
+    websocket_protocol receiver;
+    feed_ok(receiver, masked_frame(0x88, "\x03\xe8\xe2\x82"sv) + masked_frame(0x89, "ignored"));
+    expect_error(receiver, 1007, websocket_termination::invalid_payload_data);
+    EXPECT_EQ(drain(receiver), "\x88\x02\x03\xef"sv);
+    expect_transport_end(receiver);
+}
+
 TEST(Ruvia, ws_small_message_limit_allows_interleaved_full_size_ping) {
     const std::string payload(125, 'p');
     for (const bool client_sends : {false, true}) {

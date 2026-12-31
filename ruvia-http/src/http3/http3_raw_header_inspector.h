@@ -64,16 +64,20 @@ public:
     }
 
     // nghttp3 rejects unsupported push as soon as it sees a complete
-    // length. Keep its last byte until we can check the ID's wire width.
+    // length. Keep its last byte until the push ID is complete.
     std::optional<std::byte> deferred_push_length_;
 
-    [[nodiscard]] int push_id_error(std::byte first, std::size_t slice_size) const noexcept {
-        const auto width = 1U << (std::to_integer<unsigned>(first) >> 6);
-        const auto length = remaining_ + slice_size;
-        if (width > length || (type_ == static_cast<std::uint64_t>(http3_frame_type::cancel_push) && width != length)) {
-            return NGHTTP3_ERR_H3_FRAME_ERROR;
+    [[nodiscard]] int push_id_error(std::span<const std::byte> payload) noexcept {
+        if (!integer_.partial()) {
+            const auto width = 1U << (std::to_integer<unsigned>(payload.front()) >> 6);
+            const auto length = remaining_ + payload.size();
+            if (width > length || (type_ == static_cast<std::uint64_t>(http3_frame_type::cancel_push) && width != length)) {
+                return NGHTTP3_ERR_H3_FRAME_ERROR;
+            }
         }
-        return NGHTTP3_ERR_H3_ID_ERROR;
+        // No push ID is allowed, but FIN within an otherwise well-sized
+        // ID truncates the frame (RFC 9114 §7.1), not an ID we received.
+        return integer_.take(payload) ? NGHTTP3_ERR_H3_ID_ERROR : 0;
     }
 
     // A payload consumer can stop at a frame boundary by returning false.
@@ -158,7 +162,7 @@ public:
 
     struct stream_input final {
         std::optional<std::byte> resume_;
-        bool defer_{false};
+        std::size_t deferred_bytes_{0};
         std::size_t trailing_bytes_{0};
         std::optional<http_origin_advertisement> origin_;
     };
@@ -247,6 +251,7 @@ private:
         }
     }
     void observe_frame(std::int64_t stream_id, std::uint64_t type, std::uint64_t length) noexcept;
+    void inspect_push_id(http3_frame_scanner& scanner, std::span<const std::byte> payload, stream_input& input) noexcept;
     void inspect_unidirectional(std::int64_t stream_id, std::span<const std::byte> bytes, stream_input& input);
     // Track only understood identifiers. Unknown settings are ignored even
     // if repeated; retaining arbitrary extension IDs would need unbounded space.

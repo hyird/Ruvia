@@ -158,6 +158,7 @@ public:
 private:
     friend http1_response_head_plan plan_http1_buffered_response_head(http_buffered_response_write_plan, http1_request_connection_plan) noexcept;
     friend constexpr http1_response_head_plan plan_http1_response_stream_head(http_response_body_plan, http1_request_connection_plan, http1_message_framing) noexcept;
+    friend tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_upgrade_response_head(http_response&, const http_request&);
     friend tl::expected<void, http_response_head_error> append_http1_response_head(const http_response&, http_response_head_buffer&, const http1_response_head_plan&, std::optional<std::time_t>);
 
     constexpr http1_response_head_plan(http_response_body_plan body_plan, http1_request_connection_plan connection_plan, http1_message_framing framing, http1_response_content_source content_source) noexcept :
@@ -170,6 +171,7 @@ private:
     http1_message_framing framing_;
     http1_request_connection_plan connection_plan_;
     http1_response_content_source content_source_;
+    detail::http1_upgrade_request_fields upgrade_fields_{};
 };
 
 // The head of a complete buffered response, length-delimited by `write_plan`.

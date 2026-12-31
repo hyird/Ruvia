@@ -227,9 +227,13 @@ TEST(RuviaHttpPublicApi, proxy_via_forwarding_and_list_field_combination) {
     forward_h1(peer, {.headers_ = combined_via}, origin_buf, origin);
     EXPECT_EQ(via_lines(origin.request().headers()), (std::vector<std::string_view>{"example+relay/v1-beta\tedge.test:8080\t(edge, east (build \\) 7)), 2 regional, 1.1 ingress.test, 1.0 relay_a, 1.1 relay_b"}));
 
-    // Response Via leg preserves bracketed IPv6 and appends received HTTP/1.0 protocol.
+    // A forwarded Via can retain a legacy IP literal; newly generated
+    // response fields use the current token grammar.
+    const std::array legacy{http_header_view{"Via", "1.1 [2001:db8::7]:8080 (build, 7)"}};
+    origin.reset();
+    forward_h1(peer, {.headers_ = legacy}, origin_buf, origin, "\r\nVia: 1.1 [2001:db8::7]:8080 (build, 7)\r\n");
     auto upstream = make_client_response_parser(peer), client = make_client_response_parser(peer);
-    const auto res_in = upstream.parse("HTTP/1.0 204 No Content\r\nVia: 1.1 [2001:db8::7]:8080 (build, 7)\r\nvia: 1.0 ingress.test\r\n\r\n");
+    const auto res_in = upstream.parse("HTTP/1.0 204 No Content\r\nVia: 1.1 edge:8080 (build, 7)\r\nvia: 1.0 ingress.test\r\n\r\n");
     const auto* parsed = res_in.get_if<http1_parsed_client_response_head>();
     ASSERT_TRUE(parsed != nullptr && parsed->head().protocol_version() == http_protocol_version::http10);
     http_response response;
@@ -244,7 +248,7 @@ TEST(RuviaHttpPublicApi, proxy_via_forwarding_and_list_field_combination) {
     const auto accepted = client.parse(head.view());
     const auto* client_head = accepted.get_if<http1_parsed_client_response_head>();
     ASSERT_TRUE(client_head != nullptr && client_head->head().protocol_version() == http_protocol_version::http11);
-    EXPECT_EQ(via_lines(client_head->head().headers()), (std::vector<std::string_view>{"1.1 [2001:db8::7]:8080 (build, 7)", "1.0 ingress.test", "1.0 relay"}));
+    EXPECT_EQ(via_lines(client_head->head().headers()), (std::vector<std::string_view>{"1.1 edge:8080 (build, 7)", "1.0 ingress.test", "1.0 relay"}));
 
     // Split vs combined regular end-to-end list fields yield identical semantics.
     constexpr std::array split{http_header_view{"Accept-Encoding", "gzip;q=0.4, identity;q=0.2"}, http_header_view{"Cache-Control", "max-age=60"}, http_header_view{"accept-encoding", "br;q=0.9"}, http_header_view{"cache-control", "min-fresh=15, no-transform"}};

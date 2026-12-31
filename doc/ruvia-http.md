@@ -2601,7 +2601,7 @@ enum class http_request_head_kind : std::uint8_t {
 - `Cache-Control` 是指令列表，空列表只能单独一行。`max-age`、`min-fresh` 等秒数必须为不加引号的十进制数字，`max-stale` 可省略参数；请求 `no-cache`、`no-store` 等不带参数。扩展指令可带 token 或带引号字符串，`=` 两侧不得留空白。原样转发不按新生成的指令重验（[RFC 9111 §5.2](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2)）。
 - `Date` 和 `Max-Forwards` 各只允许一行；前者使用 IMF-fixdate，后者为非空十进制数字串，允许前导零（§§5.3、5.6.7、6.6.1、7.6.2）。
 - `Alt-Used` 只能有一行，标明实际使用的替代服务主机和可选端口，如 `alt.example:8443`，不带用户信息或路径。`Alt-Svc` 用于响应，不能在请求中生成（[RFC 7838 §§3、5](https://www.rfc-editor.org/rfc/rfc7838.html#section-5)）。
-- `Via` 每项为 `[协议名/]版本`、至少一个 SP 或 HTAB、接收节点（可带十进制端口）及可选的空白分隔注释。注释允许嵌套、转义和逗号，如 `HTTP/1.1 edge:8080 (east, a), 2 relay`。原样转发保留收到的值（RFC 9110 §§2.2、7.6.3）。
+- `Via` 每项为 `[协议名/]版本`、至少一个 SP 或 HTAB、接收节点及可选的空白分隔注释。新生成的节点名必须是 token，可带十进制端口；IPv6 节点请用代号，不直接写 `[地址]`。注释允许嵌套、转义和逗号，如 `HTTP/1.1 edge:8080 (east, a), 2 relay`。原样转发保留收到的值（RFC 9110 §§2.2、7.6.3）。
 - `Content-Encoding` 是编码 token 列表。它与 `Via` 都可单独发送一行空列表，但不得生成空成员，重复行也不能夹带空行；响应同样适用（RFC 9110 §§5.6.1、8.4）。实际应用编码时仍须指定非空列表。
 - `User-Agent` 以产品名开头，可紧跟 `/版本`，名称与版本均为非空 token。后续产品或注释前至少有一个 SP 或 HTAB；括号注释可嵌套并支持反斜线转义（RFC 9110 §§5.6.5、10.1.5）。
 - `Authorization`、`Proxy-Authorization` 必须是单个认证方案名，可用一个或多个 SP 后接 `token68` 或逗号分隔的 `名称=值` 列表。值为 token 或带引号字符串，等号两侧不得有空白。这里只检查通用语法，不解释具体方案；转发时保留原值（[RFC 9110 §§11.2、11.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-11.4)）。
@@ -4982,11 +4982,12 @@ http_connection_nominated_fields parse_http_connection_nominated_fields(std::ini
 两个 trailer 判定函数的完整禁止集合（名称均按 ASCII 大小写不敏感比较，不在集合中的名称返回 `false`）：
 
 - 请求与响应共同禁止：`Host`、`Content-Length`、`Transfer-Encoding`、`Connection`、`Content-Encoding`、`Content-Type`、`Content-Language`、`Content-Location`、`Accept`、`Accept-Charset`、`Accept-Encoding`、`Accept-Language`、`Cookie`、`Date`、`Early-Data`、`Expect`、`If-Match`、`If-Modified-Since`、`If-None-Match`、`If-Range`、`If-Unmodified-Since`、`Range`、`Upgrade`、`Authorization`、`TE`、`Trailer`、`Proxy-Authorization`、`Keep-Alive`、`Set-Cookie`、`Max-Forwards`、`Cache-Control`、`Content-Range`、`Proxy-Connection`、`Proxy-Authenticate`、`User-Agent`、`Forwarded`、`Referer`、`Via`、`Alt-Svc`、`Alt-Used`、`Capsule-Protocol`、`Priority`、`Want-Content-Digest`、`Want-Repr-Digest`。后两者是摘要偏好，实际摘要 `Content-Digest`、`Repr-Digest` 仍可用在 trailer 中（RFC 9530 §§2–4）。
-- 请求额外禁止：`Access-Control-Request-Headers`、`Access-Control-Request-Method`、`Origin`、`Accept-Ranges`、`Authentication-Info`、`Proxy-Authentication-Info`。
-- 响应额外禁止：
-  - 库管理的标准响应字段中，除 `ETag`（RFC 9110 §8.8.3）与 `Accept-Ranges`（§14.3）外全部禁止，含 `Vary`、`Age`、`Expires`、`Retry-After`、`Server`、`Allow`、`Last-Modified`、`Location`、`Access-Control-Allow-Origin`、`Access-Control-Allow-Credentials`、`Access-Control-Allow-Methods`、`Access-Control-Allow-Headers`、`Access-Control-Max-Age`、`Access-Control-Expose-Headers`。
-  - 另禁止 `Pragma`、`Warning`、`X-Frame-Options`、`Referrer-Policy`、`Clear-Site-Data`、`X-XSS-Protection`、`WWW-Authenticate`、`Permissions-Policy`、`Content-Disposition`、`X-Content-Type-Options`、`Content-Security-Policy`、`Strict-Transport-Security`、`Content-Security-Policy-Report-Only`。
-  - 响应 trailer 中允许 `ETag` 与 `Accept-Ranges`；请求 trailer 中 `Accept-Ranges` 仍被禁止。
+- 仅限首部的字段不会因消息方向改变而获准进入 trailer（RFC 9110 §§6.3、6.5.1）。两向还禁止：
+  - `Vary`、`Age`、`Expires`、`Retry-After`、`Server`、`Allow`、`Last-Modified`、`Location`、`WWW-Authenticate`、`Pragma`、`Warning`、`Content-Disposition`。
+  - `Origin`、`Access-Control-Request-Headers`、`Access-Control-Request-Method`、`Access-Control-Allow-Origin`、`Access-Control-Allow-Credentials`、`Access-Control-Allow-Methods`、`Access-Control-Allow-Headers`、`Access-Control-Max-Age`、`Access-Control-Expose-Headers`。
+  - `Sec-WebSocket-Key`、`Sec-WebSocket-Accept`、`Sec-WebSocket-Version`、`Sec-WebSocket-Protocol`、`Sec-WebSocket-Extensions`（RFC 6455 §4.3）。
+- 请求额外禁止 `Accept-Ranges`、`Authentication-Info`、`Proxy-Authentication-Info`。响应 trailer 可带 `ETag`、`Accept-Ranges`，以及认证方案明确允许的 `Authentication-Info`、`Proxy-Authentication-Info`（RFC 9110 §§8.8.3、14.3、11.6.3、11.7.3）。
+- 响应额外禁止 `X-Frame-Options`、`Referrer-Policy`、`Clear-Site-Data`、`X-XSS-Protection`、`Permissions-Policy`、`X-Content-Type-Options`、`Content-Security-Policy`、`Strict-Transport-Security`、`Content-Security-Policy-Report-Only`。
 
 ### 8.4 `"ruvia/http_client_ip.h"`
 <a id="api-http-client-ip-h"></a>
@@ -6013,6 +6014,7 @@ struct http_selected_representation_metadata final {
     std::optional<std::time_t> last_modified_{};
     bool strong_date_validator_{false};
     bool content_coded_{false};
+    bool last_modified_leap_second_{false};
 };
 
 enum class http_range_request_policy : std::uint8_t {
@@ -6036,6 +6038,7 @@ struct http_representation_response_options final {
 | `last_modified_` | 空 | `Last-Modified` 对应的 Unix 秒；缺失时日期条件不被求值 |
 | `strong_date_validator_` | `false` | 仅在 `last_modified_` 也存在时授权日期形式的 `If-Range`；普通日期前提条件不需要强验证器 |
 | `content_coded_` | `false` | 表示带内容编码（`Content-Encoding`）。`multipart/byteranges` 的各部分无法声明整体表示的编码，首部级 `Content-Encoding` 又会声称 multipart 体本身被编码（RFC 9110 §8.4、§14.6），因此对此类表示的多范围请求回答完整表示（RFC 9110 §14.2 允许忽略 `Range`）；单范围仍是单部分 `206` |
+| `last_modified_leap_second_` | `false` | `Last-Modified` 的秒为 `60` 时置真，`last_modified_` 存进位后的 Unix 秒。该闰秒晚于 `:59`、早于进位后的普通秒；`last_modified_` 缺失时忽略此标志 |
 
 `enum class http_range_request_policy`（底层类型 `std::uint8_t`）：
 
@@ -6098,7 +6101,7 @@ public:
 | `status()` | 对应状态码：完整为 `full()->status_`，其余为 `304` / `412` / `416` / `206` |
 | `authorized_by_if_range()` | 当 `partial()` 或 `multipart_ranges()` 回答的请求带有匹配的 `If-Range` 时为 `true`。RFC 9110 §15.3.7：此时 `206` 不应重复必需字段（`Date`、`Cache-Control`、`ETag`、`Expires`、`Content-Location`、`Vary`，以及 `Content-Range` 或 multipart `Content-Type`）以外的表示字段；没有 `If-Range` 时 `206` 必须携带 `200` 会携带的全部表示字段 |
 
-`plan_http_representation_response()` 应在常规请求检查之后、处理请求内容或执行方法之前调用，传入目标资源的当前表示。方法必须受支持且被允许；对扩展方法，调用方须确认其选择或修改该表示，非表示类扩展与重新定义条件语义的扩展不在本 API 范围内。求值顺序（RFC 9110 §13.2.2）：
+`plan_http_representation_response()` 应在常规请求检查之后、处理请求内容或执行方法之前调用，传入目标资源的当前表示。方法必须受支持且被允许；对扩展方法，调用方须确认其选择或修改该表示，非表示类扩展与重新定义条件语义的扩展不在本 API 范围内。所有日期比较都区分闰秒与下一秒，日期型 `If-Range` 必须精确匹配。求值顺序（RFC 9110 §13.2.2）：
 
 1. `options.range_policy_` 不是已定义枚举值时抛出 `std::invalid_argument`。
 2. 方法资格取自 `plan_http_conditional_method()`；未知方法（`TRACE` 除外）按 `POST` 类处理（求值前提条件，命中 `If-None-Match` 时回答 `412`）。`CONNECT`、`OPTIONS`、`TRACE` 忽略条件。方法不求值前提条件，或 `normal_status_` 既非 `2xx` 也非 `412` 时，回答完整表示。
@@ -6770,7 +6773,7 @@ http_cors_response_plan(const http_request& request, const http_cors_policy& pol
 计划借用请求与策略，两者在计划使用期间须存活且保持不变，拒绝右值。双参数构造只对唯一有效的 `Origin` 求值一次；单参数构造表示拒绝授权。`apply` 每次都移除已有的六个受控字段并合并 `Vary`，再按策略写入获准的字段，返回是否授权。响应被替换时可再次应用，不会重复调用源回调。
 
 - 实际请求（包括返回 405 等错误的请求）：授权时写入 `Access-Control-Allow-Origin`，按配置添加 `Access-Control-Allow-Credentials` 与 `Access-Control-Expose-Headers`。`Allow` 不会被提升为跨源授权。
-- `OPTIONS` 总是合并三个预检 `Vary` 维度并校验请求首部列表（上限 `max_http_header_fields`，即 256）；携带 `Access-Control-Request-Method` 时按预检处理。该字段必须唯一且方法获准，响应必须为 2xx、目标不是 `*`、响应的首个 `Allow`（如有）须列出该方法。只向 `Access-Control-Allow-Methods` 写入本次请求的方法，按策略生成 `Access-Control-Allow-Headers` 和 `Access-Control-Max-Age`，不写 `Access-Control-Expose-Headers`。路由层若已知资源或方法不存在，应使用拒绝计划，不应凭自定义成功响应授权。
+- `OPTIONS` 总是合并三个预检 `Vary` 维度并校验请求首部列表（上限 `max_http_header_fields`，即 256）；携带 `Access-Control-Request-Method` 时按预检处理。该字段必须唯一且方法获准，响应必须为 2xx、目标不是 `*`。若有 `Allow`，按所有同名行组成的方法列表区分大小写匹配；列表为空或语法错误则拒绝（RFC 9110 §§5.2、10.2.1）。只向 `Access-Control-Allow-Methods` 写入本次请求的方法，按策略生成 `Access-Control-Allow-Headers` 和 `Access-Control-Max-Age`，不写 `Access-Control-Expose-Headers`。路由层若已知资源或方法不存在，应使用拒绝计划，不应凭自定义成功响应授权。
 
 #### 9.6.4 自由函数
 
@@ -7838,6 +7841,8 @@ public:
 | `http1_request_offers_upgrade(request)` | RFC 9110 §7.8：HTTP/1.1 请求是否要求切换协议，即 `Upgrade` 字段提供至少一个协议，且 `Connection` 列出 `upgrade` 选项。其他请求的 `Upgrade` 被忽略，CONNECT 的也被忽略（其 `2xx` 建立隧道）；字段畸形时返回 `false`。 |
 | `prepare_http1_upgrade_response_head(response, request)` | 把 `response` 改写为 `101 Switching Protocols`（RFC 9110 §§7.8、15.2.2）：使用响应自己的 `Upgrade` 字段，否则取请求提供的第一个协议；缺少时补上 `Connection` 的 `Upgrade` 选项。选择 `connect-udp` 或 `connect-ip` 时还要校验请求和唯一的协议选择，缺少时补 `Capsule-Protocol: ?1`。未提供升级、选择未提供的协议、握手不合规或响应携带内容、分帧字段或 `Trailer` 声明，均在修改 `response` 前返回 `http_response_head_error::invalid_message`。成功返回 `close_delimited` 计划；改变协议选择后须重新准备。 |
 
+自定义协议升级时，若请求或 `101` 响应以单个 `Capsule-Protocol: ?1` 声明使用 Capsule，双方均不得有 `Content-Length`（包括 `0`）、`Content-Type` 或 `Transfer-Encoding`。服务端在准备响应和写出响应头时均检查此约束，避免准备后新增的字段与握手冲突（RFC 9297 §§3.2、3.4）。
+
 示例（缓冲响应头；请求来自 10.2 的解析器，`response` 由应用生成）：
 
 ```cpp
@@ -8318,6 +8323,7 @@ public:
 - `1xx`（`101` 除外）：通常继续等待最终响应，即使请求自身带 `Connection: close`。收到不含 `keep-alive` 选项的 HTTP/1.0 临时响应后，仍处理本次交换，但最终响应不能恢复连接复用（RFC 9112 §9.3）。临时响应明确带有 `Connection: close` 或发生上述 HTTP/1.0 分帧故障时，仍交付临时响应，但须在该头结束处关闭连接，不能把后续字节当作最终响应（RFC 9112 §§6.1、9.6）。
 - `101`：仅当响应为 HTTP/1.1、请求提供了 `Upgrade` 协议、请求内容已完成（`complete_request_content()` 或本来无内容）、交换未要求关闭、响应 `Connection` 列出 `upgrade` 且不含 `close`、响应 `Upgrade` 至少一个协议且全部为请求所提供时接受，结果为 `protocol_upgrade()`；否则报告 `invalid_protocol_switch`。
 - `101` 选择 `connect-udp` 或 `connect-ip` 时，必须只有一行 `Upgrade` 且只选择这一个协议，并满足 Capsule Protocol 的字段限制；选中同一列表中的其他协议则按该协议处理。专用 `connect-udp` 请求只接受 `connect-udp`。普通临时响应不结束协商；这两种 MASQUE 升级请求收到非 `101` 最终响应时保留普通分帧，读完后必须关闭连接（RFC 9298 §3.3、RFC 9484 §4.3、RFC 9297 §3.2）。
+- 自定义协议升级在请求或 `101` 中声明使用 Capsule 时，客户端检查请求与响应的字段限制，响应首次声明也不例外。重复、非布尔或 `?0` 的指示按未声明处理；非 `101` 拒绝响应仍按普通 HTTP 消息分帧（RFC 9297 §§3.2、3.4）。
 - 最终响应的复用：请求方法为 CONNECT（被拒绝的 CONNECT 保留普通响应分帧但总是在该响应后关闭，RFC 9931 §8，绝不回池）、交换的关闭策略为 `close_after_response`、临时响应已排除复用、或最终响应在 Expect 仍门控内容时到达（服务器可能仍在读取已承诺分帧的内容，RFC 9110 §10.1.1），一律关闭。否则：响应 `Connection: close` 或 HTTP/1.0 带 `Transfer-Encoding` 时关闭；HTTP/1.1 或带 `keep-alive` 时复用；其余关闭。
 
 示例（读取响应头并解码正文）：
@@ -9012,7 +9018,7 @@ using http2_data_output_observer = void (*)(void*, http_stream_id, std::size_t) 
 | 值 | 含义 |
 | --- | --- |
 | `open` | 接收半边仍打开 |
-| `ended` | 对端已以 END_STREAM 正常结束发送，接收状态仍保留（例如还有未归还的 DATA 信用） |
+| `ended` | 已收到 END_STREAM，接收状态仍保留（例如还有未归还的 DATA 信用）。若 HEADERS 尚待 CONTINUATION，接收状态已为 `ended`，但需收齐字段块才发布消息结束事件；此间不会因本端发送完成而提前释放并发额度（RFC 9113 §§5.1、6.2） |
 | `closed` | 接收状态已释放、流已复位或不存在 |
 
 - `http2_request_pseudo_header`、`http_stream_request_view`、`http_stream_request_snapshot`、`http_stream_request_head_event` 与 `http_stream_tunnel_end_event` 定义于 [`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)（由本头公开包含）。
@@ -9308,7 +9314,8 @@ DATA 提交（双角色）：
 
 - `submit_origin_advertisement(origins)` / `submit_alternative_service_advertisement(stream_id, origin, field_value)`：以 `nghttp2` 扩展帧发送 ORIGIN / ALTSVC（`origins` 为单次调用内同步消费的 `argument_list<std::string_view>`）；载荷上限为对端 `SETTINGS_MAX_FRAME_SIZE` 与 16384 字节中的较小者，超出上限或通告不符合[编码规则](#api-http-connection-advertisement-h)时返回 `invalid_message`。
 - **排空中的 ALTSVC**：收到对端正常 GOAWAY 后，服务端仍可在未关闭的普通请求流上发送流级通告（RFC 7838 §4、RFC 9113 §6.8）；连接级通告仍不再接纳。
-- `submit_priority_update(stream_id, fields)`：仅客户端；服务端未发送 `SETTINGS_NO_RFC7540_PRIORITIES=1`（RFC 9218 §2.1）时返回 `peer_capability_unavailable`，不发送帧。已指定优先级的空闲请求流与活跃请求流合计不得超过对端并发上限；重复更新同一流不重复计数。额度已满时，新请求可跳过较低的空闲流号，打开已指定优先级的流。超额更新不发帧并返回 `peer_stream_limit_reached`；服务端收到超额更新、目标为零或指向空闲推送流的更新，报 `PROTOCOL_ERROR` 连接错误（RFC 9218 §7.1）。
+- `submit_priority_update(stream_id, fields)`：仅客户端。Ruvia 等到首个服务端 SETTINGS 确认 `SETTINGS_NO_RFC7540_PRIORITIES=1` 才发送更新；未收到、缺项或值为零时返回 `peer_capability_unavailable`，不占用空闲流额度。响应已结束、流已复位或流号已跳过时返回 `closed`。可以更新空闲请求流或已预约的推送流，但不能指定空闲推送流。
+  - 已指定优先级的空闲请求流与活跃请求流合计不得超过对端并发上限；重复更新同一流不重复计数。额度已满时，新请求可跳过较低的空闲流号，打开已指定优先级的流。超额更新不发帧并返回 `peer_stream_limit_reached`；服务端收到超额更新、目标为零或指向空闲推送流的更新，报 `PROTOCOL_ERROR` 连接错误（RFC 9218 §§2.1、7.1）。
 - `submit_reset(stream_id, error)`：复位流。不归还连接发送额度，也不重新打开其他流的发送窗口；复位关联请求会取消其上仍在进行的 PUSH_PROMISE 字段块（承诺流以 CANCEL 复位，不发布事件）。`nghttp2` 已不再跟踪的流（不保留已关闭流历史，RFC 9113 §5.1）返回 `closed`。双方 END_STREAM 已关闭流后，只接受针对畸形消息的 `PROTOCOL_ERROR`，仅在本地退役该流、不发送帧。
 - 服务端仅在能保证请求未交给应用处理时才可用 `REFUSED_STREAM`（RFC 9113 §8.7）。提交过响应头（含 `1xx`）或关联推送承诺后，对该请求提交 `REFUSED_STREAM` 返回 `invalid_state`。
 - `submit_ping()`：排队一个非 ACK PING，载荷不同于优雅排空的 PING。存活证据是收到的任何帧（含其 ACK）；ACK 不产生事件。一个探测未确认期间再次调用返回 `accepted` 但不再排队新帧。连接错误后返回 `closed`。
@@ -9941,7 +9948,8 @@ public:
 - 同一 SETTINGS 帧内重复已知标识符触发 `H3_SETTINGS_ERROR`，即使两次的整数编码长度不同。两端收到保留标识符 `0x00`、`0x02..0x05` 或非 `0` / `1` 的 `ENABLE_CONNECT_PROTOCOL` 也报 `H3_SETTINGS_ERROR`（[RFC 9114 §11.2.2](https://www.rfc-editor.org/rfc/rfc9114.html#section-11.2.2)、[RFC 9220 §3](https://www.rfc-editor.org/rfc/rfc9220.html#section-3)）。未知设置及 `0x1f * N + 0x21` 探测设置忽略；第二个 SETTINGS 帧触发 `H3_FRAME_UNEXPECTED`，不改变首帧已公布的限制（RFC 9114 §§7.2.4、9）。
 - 客户端收到服务端发起的双向流即报 `stream_creation_error`，即使先到达的是 `RESET_STREAM` 或 `STOP_SENDING` 而非数据（RFC 9114 §6.1、RFC 9000 §3.2）。
 - 控制流的首帧不是 `SETTINGS` 时先报 `missing_settings`。`GOAWAY`、`MAX_PUSH_ID`、`CANCEL_PUSH` 的载荷必须恰为一个完整变长整数，截断或多余字节均报 `frame_error`；校验完整载荷后才执行操作。`MAX_PUSH_ID` 可重复相同值，减小则报 `id_error`（RFC 9114 §§6.2.1、7.1、7.2）。
-- 推送流、`PUSH_PROMISE`、`CANCEL_PUSH` 或推送型 `PRIORITY_UPDATE` 引用未获准的推送 ID 时触发 `id_error`。请求型 `PRIORITY_UPDATE` 必须指向累计额度内的客户端双向请求流，否则也报 `id_error`，即使优先级字段过长而被忽略。推送 ID 的变长整数超出帧载荷边界时报 `frame_error`；分片输入与整帧相同。流方向非法为 `stream_creation_error`，帧方向或位置非法为 `frame_unexpected`；两种 `PRIORITY_UPDATE` 均只允许出现在客户端控制流上（RFC 9114 §§4.6、6.2.2、7.1、7.2，RFC 9218 §7.2）。
+- 推送流、`PUSH_PROMISE`、`CANCEL_PUSH` 或推送型 `PRIORITY_UPDATE` 引用未获准的推送 ID 时触发 `id_error`。`PUSH_PROMISE` 的推送 ID 可跨多次输入；收齐变长整数才检查 ID，超出帧载荷或在整数中途收到 FIN 则报 `frame_error`（RFC 9114 §§4.6、6.2.2、7.1、7.2）。
+- 请求型 `PRIORITY_UPDATE` 必须指向累计额度内的客户端双向请求流，否则报 `id_error`，即使优先级字段过长而被忽略。流方向非法为 `stream_creation_error`，帧方向或位置非法为 `frame_unexpected`；两种 `PRIORITY_UPDATE` 均只允许出现在客户端控制流上（RFC 9218 §7.2）。导致连接错误的更新之后，同批输入中的 `GOAWAY` 不再生效。
 
 输出与流控反馈（独立驱动直接使用；`http3_quic_connection` 内部完成）：
 
@@ -10029,6 +10037,8 @@ public:
 | `live_native_memory_bytes()` | 当前 `nghttp3` 原生状态占用的活跃负载字节数；由 `http3_quic_connection` 持有时反映其共享的 `ngtcp2` + `nghttp3` 合计原生负载字节数。 |
 
 入站字段节按 QPACK 解码顺序通知 `field_observer_` 并计量。每个字段（含伪首部和被 HTTP 层过滤的字段）按名称字节数、值字节数再加 32 字节计入 `max_field_section_size_`。每个 1xx、最终头和 Trailer 独立计量；即使某字段已使消息无效，同节继续解码出的字段仍计入限额。超限时 `read_stream()` 返回 `protocol_error`，以 `H3_EXCESSIVE_LOAD` 终止连接。
+
+QPACK 动态表插入计数达到字段节要求后，受阻流才继续解码；单独更新容量不增加插入计数。服务端在最终 `GOAWAY` 后拒绝新请求时，按 QPACK 规则发送 `Stream Cancellation`，释放该流的动态表引用（RFC 9204 §§2.2.1、2.2.2.2、4.4.2）。
 
 本地 Trailer 字段数和字节预算也在过滤前计量，包括未交付给应用的 `Host`、`Content-Length` 等字段。超出该预算时按流级消息错误处理，不把过滤后的子集作为正常消息结束交付。
 
@@ -10334,7 +10344,7 @@ std::optional<quic_initial_packet_header> decode_quic_initial_packet(std::initia
 ```
 
 - `decode_quic_packet_version_cid(packet, short_dcid_size)`：解码入站 UDP 数据报的版本与 CID 供路由分流和版本协商（RFC 9000 §17.2、§17.3）。`dcid_` 与 `scid_` 借用 `packet`（编译期拒绝临时拥有型 `std::byte` 容器与 `std::initializer_list<std::byte>`）。短首部要求 `short_dcid_size <= 20`；已知版本的长首部限制 CID 不超过 20 字节，未知版本（`version_negotiation`）或 Version Negotiation 包（`version_ == 0`）按版本无关格式保留最长 255 字节的 CID。版本协商包须含至少一个完整的 4 字节版本号，列表为空或截断时拒绝（RFC 8999 §6）。
-- `decode_quic_initial_packet(packet)`：校验并解码可接纳新服务端连接的客户端 Initial 包，产出 `version_`、值类型 `dcid_` / `scid_` 及借用 `packet` 的 `token_`（同上拒绝临时容器与 `initializer_list`）；不合法或长度不足返回 `std::nullopt`。数据报至少 1200 字节；Initial 自身的 `Length` 必须容纳包号起点后至少 20 字节且不越过数据报末尾，不能借用后续合并包满足采样长度。允许非最短变长整数编码（RFC 9000 §§7.2、12.2、14.1，RFC 9001 §5.4.2）。
+- `decode_quic_initial_packet(packet)`：校验并解码可接纳新服务端连接的客户端 Initial 包，产出 `version_`、值类型 `dcid_` / `scid_` 及借用 `packet` 的 `token_`（同上拒绝临时容器与 `initializer_list`）；不合法或长度不足返回 `std::nullopt`。此入口未启用 `grease_quic_bit`，v1/v2 的固定比特 `0x40` 必须置位，携带令牌也不例外（RFC 9000 §17.2、RFC 9287 §3.1、RFC 9369 §3）。数据报至少 1200 字节；Initial 自身的 `Length` 必须容纳包号起点后至少 20 字节且不越过数据报末尾，不能借用后续合并包满足采样长度。允许非最短变长整数编码（RFC 9000 §§7.2、12.2、14.1，RFC 9001 §5.4.2）。
 - `write_quic_version_negotiation_packet(output, unused_random, dcid, scid, supported_versions)`：写出版本协商包（RFC 9000 §17.2.1，`supported_versions` 为单次同步消费的 `argument_list<std::uint32_t>`）；任一 CID 超过 255 字节、`supported_versions` 为空或含版本号 `0`、或 `output` 空间不足时返回 `0` 且不写入。
 - `write_http3_quic_stateless_reset(token, random_bytes, output, max_packet_bytes)`：向 `output` 写出至多 `min(output.size(), max_packet_bytes)` 字节的无状态重置包（RFC 9000 §10.3；传入 `触发数据报长度 - 1` 可确保严格小于触发包以防循环，§10.3.3）。要求 `random_bytes.size() >= quic_min_stateless_reset_random_bytes`（5）且可用上限至少 `5 + 16 = 21` 字节；前 5 字节已包含两个固定位。不满足时返回 `0` 且不写入。
 

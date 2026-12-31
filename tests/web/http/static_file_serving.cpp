@@ -424,6 +424,13 @@ TEST(Ruvia, file_digests_follow_the_selected_representation_and_actual_content) 
     const auto coded = serve_static(root, {.relative_path_ = "item.txt", .negotiate_precompressed_ = true}, make_req("GET", "/", {{"Accept-Encoding", "gzip, identity;q=0"}}), head);
     ASSERT_EQ(coded.header("Content-Encoding"), "gzip");
     check(coded, ruvia::http_status::ok, false, false);
+
+    // The 416 error body is empty, not a gzip stream of the selected file.
+    constexpr std::array file_fields{ruvia::http_header_view{"Content-Encoding", "gzip"}, ruvia::http_header_view{"Content-Type", "text/plain"}, ruvia::http_header_view{"Content-Language", "en"}};
+    const auto unsatisfied = serve_direct({.path_ = sidecar}, make_req("GET", "/", {{"Accept-Encoding", "gzip"}, {"Range", "bytes=999-"}}), {.headers_ = file_fields});
+    ASSERT_EQ(unsatisfied.status(), ruvia::http_status::range_not_satisfiable);
+    EXPECT_EQ(unsatisfied.header("Content-Range"), "bytes */" + std::to_string(coded_bytes->size()));
+    EXPECT_FALSE(unsatisfied.header("Content-Encoding") || unsatisfied.header("Content-Type") || unsatisfied.header("Content-Language"));
 }
 
 TEST(Ruvia, static_file_ranges_status_precedence_error_heads_and_vary) {
@@ -471,6 +478,26 @@ TEST(Ruvia, static_file_ranges_status_precedence_error_heads_and_vary) {
     ASSERT_TRUE(mr.status() == ruvia::http_status::partial_content && mr.has_file_representation() && !mr.has_multipart_file_body() && !mr.header("Content-Range").has_value() && mtype && mtype->starts_with("multipart/byteranges; boundary="));
     const auto bnd = "--" + std::string(mtype->substr(31));
     EXPECT_EQ(mr.body(), bnd + "\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Range: bytes 6-8/10\r\n\r\n678\r\n" + bnd + "\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Range: bytes 1-2/10\r\n\r\n12\r\n" + bnd + "--\r\n");
+
+    // If-Range omits redundant metadata, including explicit file fields,
+    // but keeps Content-Location and the selected type in multipart parts.
+    constexpr std::array metadata{ruvia::http_header_view{"ETag", R"("digits")"}, ruvia::http_header_view{"Last-Modified", "Sun, 06 Nov 1994 08:49:37 GMT"}, ruvia::http_header_view{"Content-Language", "en"}, ruvia::http_header_view{"Content-Location", "/digits.txt"}, ruvia::http_header_view{"Content-Type", "text/x-digits"}};
+    for (const std::string_view range : {"bytes=1-2", "bytes=1-2,6-8"}) {
+        const auto partial = serve_static(res_root, {.relative_path_ = "digits.txt"}, make_req("GET", "/", {{"Range", range}, {"If-Range", R"("digits")"}}), {.headers_ = metadata});
+        ASSERT_EQ(partial.status(), ruvia::http_status::partial_content);
+        EXPECT_FALSE(partial.header("Last-Modified") || partial.header("Content-Language"));
+        EXPECT_EQ(partial.header("Content-Location"), "/digits.txt");
+        EXPECT_EQ(partial.header("ETag"), R"("digits")");
+        if (range == "bytes=1-2") {
+            EXPECT_EQ(partial.header("Content-Range"), "bytes 1-2/10");
+            EXPECT_FALSE(partial.header("Content-Type"));
+            EXPECT_EQ(partial.body(), "12");
+        } else {
+            EXPECT_FALSE(partial.header("Content-Range"));
+            EXPECT_TRUE(partial.header("Content-Type").value_or("").starts_with("multipart/byteranges; boundary="));
+            EXPECT_NE(partial.body().find("\r\nContent-Type: text/x-digits\r\n"), std::string_view::npos);
+        }
+    }
 
     // 3. Explicit non-200 normal status bypasses conditions/ranges; error responses drop success head; invalid head throws.
     const auto digits_p = dir / "digits.txt", missing_p = dir / "missing.txt", app_p = dir / "app.js";
@@ -801,19 +828,19 @@ TEST(Ruvia, static_file_if_range_last_modified_clamping_and_date_caps) {
         EXPECT_EQ(past.header("Last-Modified"), "Sun, 06 Nov 1994 08:49:37 GMT");
     }
 
-    constexpr std::array<std::array<std::string_view, 4>, 2> date_caps{{
-        {"Sun, 06 Nov 1994 08:49:37 GMT", "Sun, 06 Nov 1994 08:49:37 GMT", "Mon, 07 Nov 1994 08:49:37 GMT", "Sat, 05 Nov 1994 08:49:37 GMT"},
-        {"Sat, 31 Dec 2016 23:59:60 GMT", "Sat, 31 Dec 2016 23:59:59 GMT", "Sun, 01 Jan 2017 00:00:00 GMT", "Sat, 31 Dec 2016 23:59:58 GMT"},
+    constexpr std::array<std::array<std::string_view, 3>, 2> date_caps{{
+        {"Sun, 06 Nov 1994 08:49:37 GMT", "Mon, 07 Nov 1994 08:49:37 GMT", "Sat, 05 Nov 1994 08:49:37 GMT"},
+        {"Sat, 31 Dec 2016 23:59:60 GMT", "Sun, 01 Jan 2017 00:00:00 GMT", "Sat, 31 Dec 2016 23:59:59 GMT"},
     }};
-    for (const auto& dc : date_caps) {
+    for (const auto& [date, later, earlier] : date_caps) {
         for (const bool snap : {false, true}) {
-            for (const auto supplied : {std::string_view{}, dc[2], dc[3]}) {
-                const std::array h{ruvia::http_header_view{"Date", dc[0]}, ruvia::http_header_view{"Last-Modified", supplied}};
+            for (const auto supplied : {std::string_view{}, later, earlier, date}) {
+                const std::array h{ruvia::http_header_view{"Date", date}, ruvia::http_header_view{"Last-Modified", supplied}};
                 const ruvia::response_options head{.headers_ = std::span(h).first(supplied.empty() ? 1 : 2)};
-                const auto eff = supplied == dc[3] ? supplied : dc[1];
+                const auto eff = supplied == earlier ? earlier : date;
                 const auto r200 = snap ? serve_static(fut_root, {.relative_path_ = "data.txt"}, make_req(), head) : serve_direct({.path_ = path}, make_req(), head);
                 const auto r304 = snap ? serve_static(fut_root, {.relative_path_ = "data.txt"}, make_req("GET", "/", {{"If-Modified-Since", eff}}), head) : serve_direct({.path_ = path}, make_req("GET", "/", {{"If-Modified-Since", eff}}), head);
-                EXPECT_TRUE(r200.status() == ruvia::http_status::ok && r200.header("Date") == dc[0] && r200.header("Last-Modified") == eff && r304.status() == ruvia::http_status::not_modified);
+                EXPECT_TRUE(r200.status() == ruvia::http_status::ok && r200.header("Date") == date && r200.header("Last-Modified") == eff && r304.status() == ruvia::http_status::not_modified);
             }
         }
     }

@@ -118,9 +118,6 @@ void http2_engine::retire_stream_if_complete(http2_stream_state& stream) noexcep
         --active_peer_request_streams_;
     }
     if (!stream.is_aborted()) {
-        if (!stream.message_.received_head()) {
-            return;
-        }
         reset_budget_.refund_completed_stream();
     }
     if (stream.window_debt() == 0 && !stream.owner_reset_pending()) {
@@ -221,18 +218,32 @@ namespace ruvia {
 http_submit_status http2_connection::submit_priority_update(http_stream_id stream_id, http_priority_fields fields_value) {
     auto& engine = *impl_;
     const auto native_id = detail::try_http2_stream_id(stream_id);
-    if (!native_id || engine.role_ != http_connection_role::client || engine.connection_error_ || engine.drain_.draining() || *native_id == 0 || *native_id > detail::http2_max_stream_id || ((*native_id & 1U) == 0 && *native_id > engine.highest_peer_stream_id_)) {
+    if (!native_id || engine.role_ != http_connection_role::client || engine.connection_error_ || engine.drain_.draining() || *native_id == 0) {
         return http_submit_status::invalid_state;
+    }
+    const bool push = (*native_id & 1U) == 0;
+    if (push && *native_id > engine.highest_peer_stream_id_) {
+        return http_submit_status::invalid_state;
+    }
+    if (!engine.peer_settings_ || !engine.peer_settings_->no_rfc7540_priorities_) {
+        return http_submit_status::peer_capability_unavailable;
+    }
+    // RFC 9218 §7.1: only requests may be prioritized before opening.
+    // After END_STREAM there is no response left to schedule, even when
+    // the upload is still open or receive credit keeps the stream alive.
+    const bool idle_request = !push && *native_id >= nghttp2_session_get_next_stream_id(engine.session_.get());
+    if (!idle_request) {
+        const auto* stream = engine.streams_.find(*native_id);
+        if (stream == nullptr || stream->is_aborted() || stream->peer_half_closed()) {
+            return http_submit_status::closed;
+        }
     }
     std::array<char, 32> encoded{};
     const auto size = encode_http_priority(encoded, fields_value);
     if (!size) {
         return http_submit_status::invalid_message;
     }
-    if (engine.peer_setting(NGHTTP2_SETTINGS_NO_RFC7540_PRIORITIES) == 0) {
-        return http_submit_status::peer_capability_unavailable;
-    }
-    if ((*native_id & 1U) != 0 && *native_id >= nghttp2_session_get_next_stream_id(engine.session_.get()) && !engine.remember_idle_priority(*native_id, fields_value)) {
+    if (idle_request && !engine.remember_idle_priority(*native_id, fields_value)) {
         return http_submit_status::peer_stream_limit_reached;
     }
     engine.check_nghttp2(nghttp2_submit_priority_update(engine.session_.get(), NGHTTP2_FLAG_NONE, static_cast<std::int32_t>(*native_id), reinterpret_cast<const std::uint8_t*>(encoded.data()), *size));

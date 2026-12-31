@@ -263,11 +263,18 @@ void http3_raw_header_inspector::drain_blocked_streams() {
     if (blocked_streams_.empty() || !decoder_ || protocol_error_ < 0) {
         return;
     }
+    const auto insert_count = nghttp3_qpack_decoder_get_icnt(decoder_.get());
     std::size_t write_index = 0;
     for (std::size_t read_index = 0; read_index < blocked_streams_.size(); ++read_index) {
         const auto public_id = blocked_streams_[read_index];
         auto* stream = bidi_streams_.find(static_cast<std::int64_t>(public_id));
         if (stream == nullptr || !stream->blocked_ || stream->read_aborted_) {
+            continue;
+        }
+        // An encoder fragment need not insert anything. In particular, a
+        // stream split just after its prefix has no bytes to retry yet.
+        if (nghttp3_qpack_stream_context_get_ricnt2(stream->qpack_sctx_.get()) > insert_count) {
+            blocked_streams_[write_index++] = public_id;
             continue;
         }
         auto& boundaries = stream->blocked_boundaries_;
@@ -404,6 +411,16 @@ void http3_raw_header_inspector::inspect_settings(std::span<const std::byte> pay
     }
 }
 
+void http3_raw_header_inspector::inspect_push_id(http3_frame_scanner& scanner, std::span<const std::byte> payload, stream_input& input) noexcept {
+    if (const auto error = scanner.push_id_error(payload); error < 0) {
+        record_protocol_error(error);
+        input.resume_ = scanner.deferred_push_length_;
+        input.deferred_bytes_ = 0;
+    } else {
+        input.deferred_bytes_ += payload.size();
+    }
+}
+
 void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, std::span<const std::byte> bytes, stream_input& input) {
     if (stream_id == peer_qpack_decoder_stream_id_) {
         return;
@@ -442,7 +459,6 @@ void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, 
         id = stream_id;
     }
     if (stream_id == peer_control_stream_id_) {
-        input.resume_ = control_scanner_.deferred_push_length_;
         const auto frame_callback = [this, stream_id, &input](std::uint64_t type, std::uint64_t length) noexcept {
             observe_frame(stream_id, type, length);
             // Let nghttp3 check the first frame before deferring any push ID
@@ -460,11 +476,12 @@ void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, 
             } else if (length == 0 || (cancel && length != 1 && length != 2 && length != 4 && length != 8)) {
                 record_protocol_error(NGHTTP3_ERR_H3_FRAME_ERROR);
             } else {
-                input.defer_ = true;
+                input.deferred_bytes_ = 1;
             }
         };
         std::size_t rejected_bytes = 0;
         input.trailing_bytes_ = control_scanner_.scan(bytes, frame_callback, [this, &input, &rejected_bytes](std::uint64_t type, std::span<const std::byte> payload, bool ended) {
+            const auto size = payload.size();
             if (type == static_cast<std::uint64_t>(http3_frame_type::settings)) {
                 inspect_settings(payload, ended);
             } else if (settings_phase_ != settings_phase::complete) {
@@ -473,7 +490,6 @@ void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, 
                 (role_ == http_connection_role::server && type == static_cast<std::uint64_t>(http3_frame_type::max_push_id))) {
                 // RFC 9114 §§7.1, 7.2.6–7: exactly one varint. nghttp3
                 // otherwise dispatches GOAWAY and parses extra bytes as frames.
-                const auto size = payload.size();
                 const auto id = control_integer_.take(payload);
                 if (!id && !ended) {
                     return true;
@@ -486,11 +502,6 @@ void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, 
                     } else {
                         max_push_id_ = *id;
                     }
-                }
-                if (protocol_error_ < 0) {
-                    // Deliver valid preceding frames but withhold this ID.
-                    rejected_bytes = size;
-                    return false;
                 }
             } else if (priority_id_pending_) {
                 // Validate the element even if nghttp3 skips a long Priority Field Value.
@@ -506,15 +517,20 @@ void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, 
                 inspect_origin(payload, ended, input);
                 // Deliver each advertisement in order with native GOAWAY callbacks.
                 return !ended;
-            } else if (!payload.empty() && (type == static_cast<std::uint64_t>(http3_frame_type::cancel_push) || type == static_cast<std::uint64_t>(http3_frame_type::priority_update_push))) {
-                record_protocol_error(control_scanner_.push_id_error(payload.front(), payload.size()));
-                input.defer_ = false;
+            } else if (!payload.empty() && (input.deferred_bytes_ != 0 || control_scanner_.deferred_push_length_)) {
+                inspect_push_id(control_scanner_, payload, input);
+            }
+            if (protocol_error_ < 0) {
+                // Deliver preceding frames, but never dispatch this ID or a
+                // later frame even if nghttp3 would skip the priority value.
+                rejected_bytes = size;
+                return false;
             }
             return true;
         });
         input.trailing_bytes_ += rejected_bytes;
-        if (input.defer_) {
-            control_scanner_.deferred_push_length_ = bytes.back();
+        if (input.deferred_bytes_ != 0 && !control_scanner_.deferred_push_length_) {
+            control_scanner_.deferred_push_length_ = bytes[bytes.size() - input.deferred_bytes_];
         }
     } else if (stream_id == qpack_encoder_stream_id_ && settings_.qpack_max_dtable_capacity_ != 0) {
         feed_qpack_encoder(bytes);
@@ -579,14 +595,13 @@ int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span
         clear_blocked(*stream);
     }
     const bool accepts_promise = !stream->read_aborted_ && role_ == http_connection_role::client;
-    input.resume_ = stream->frame_scanner_.deferred_push_length_;
     const auto frame_callback = [this, stream, accepts_promise, &input](std::uint64_t type, std::uint64_t length) noexcept {
         observe_frame(stream->id_, type, length);
         if (accepts_promise && type == static_cast<std::uint64_t>(http3_frame_type::push_promise)) {
             if (length == 0) {
                 record_protocol_error(NGHTTP3_ERR_H3_FRAME_ERROR);
             } else {
-                input.defer_ = true;
+                input.deferred_bytes_ = 1;
             }
         }
     };
@@ -596,13 +611,13 @@ int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span
         } else if (type == static_cast<std::uint64_t>(http3_frame_type::data) && !stream->blocked_) {
             stream->phase_ = section_phase::trailers;
         } else if (accepts_promise && type == static_cast<std::uint64_t>(http3_frame_type::push_promise) && !payload.empty()) {
-            record_protocol_error(stream->frame_scanner_.push_id_error(payload.front(), payload.size()));
-            input.defer_ = false;
+            inspect_push_id(stream->frame_scanner_, payload, input);
+            return false;
         }
         return true;
     });
-    if (input.defer_) {
-        stream->frame_scanner_.deferred_push_length_ = bytes.back();
+    if (input.deferred_bytes_ != 0 && !stream->frame_scanner_.deferred_push_length_) {
+        stream->frame_scanner_.deferred_push_length_ = bytes[bytes.size() - input.deferred_bytes_];
     }
     return protocol_error_;
 }

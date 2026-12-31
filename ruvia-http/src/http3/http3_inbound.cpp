@@ -277,6 +277,11 @@ int http3_connection::impl::stop_sending_callback(nghttp3_conn*, std::int64_t st
         } else if ((stream_id & 2) == 0) {
             self.raw_header_inspector_.abort_stream_read(stream_id);
         }
+        // nghttp3 discards requests beyond GOAWAY without decoding them.
+        // Abandoning the read still requires QPACK cancellation (RFC 9204 §2.2.2.2).
+        if ((stream_id & 3) == 0 && self.local_settings_.qpack_max_dtable_capacity_ != 0) {
+            self.deferred_shutdowns_.push_back({stream_id, {.read_ = true}});
+        }
         self.publish_action(stream_id, http3_transport_action::stop_sending, static_cast<http3_error_code>(error), http3_transport_action_origin::local);
     });
 }

@@ -14,6 +14,7 @@
 #include "fields/http_field_kind.h"
 #include "fields/http_field_text.h"
 #include "http1/http1_head.h"
+#include "http1/http1_upgrade.h"
 #include "message/http_connection_fields.h"
 #include "message/http_message_access.h"
 #include "message/http_message_framing_fields.h"
@@ -58,6 +59,10 @@ struct http1_client_exchange_state_access final {
 
     [[nodiscard]] static constexpr bool connect_udp(const http1_client_exchange_state& state_value) noexcept {
         return state_value.connect_udp_;
+    }
+
+    [[nodiscard]] static constexpr http1_upgrade_request_fields upgrade_fields(const http1_client_exchange_state& state_value) noexcept {
+        return state_value.upgrade_fields_;
     }
 
     [[nodiscard]] static std::string_view offered_upgrade_protocols(const http1_client_exchange_state& state_value) noexcept {
@@ -402,7 +407,7 @@ std::optional<http1_client_response_parse_error> http1_client_parsed_response_he
     // field describing the selected representation.
     const bool framing_fields_apply = content_semantics_ == http_response_content_semantics::with_content;
     const bool typed_udp_switch = content_semantics_ == http_response_content_semantics::protocol_switch && http1_client_exchange_state_access::connect_udp(exchange_state);
-    std::string_view selected_masque;
+    http1_upgrade_kinds selection;
     bool parse_length_metadata = content_semantics_ == http_response_content_semantics::without_content && status_code_ != http_status::no_content && (http1_client_exchange_state_access::method(exchange_state) == http_known_method::head || status_code_ == http_status::not_modified);
 
     std::size_t cursor_value = 0;
@@ -472,11 +477,9 @@ std::optional<http1_client_response_parse_error> http1_client_parsed_response_he
                 }
                 break;
             case http_field_kind::upgrade:
-                if (upgrade_protocols_.parse_field(value, http_field_list_role::recipient, [this, &exchange_state, &selected_masque](const http_upgrade_protocol& selected) noexcept {
+                if (upgrade_protocols_.parse_field(value, http_field_list_role::recipient, [this, &exchange_state, &selection](const http_upgrade_protocol& selected) noexcept {
                     if (content_semantics_ == http_response_content_semantics::protocol_switch) {
-                        if (const auto masque = http1_masque_upgrade_name(selected); !masque.empty()) {
-                            selected_masque = masque;
-                        }
+                        selection.observe(selected);
                         all_upgrade_protocols_offered_ = all_upgrade_protocols_offered_ && request_offers_protocol(exchange_state, selected);
                     }
                     return true;
@@ -491,9 +494,12 @@ std::optional<http1_client_response_parse_error> http1_client_parsed_response_he
 
     // A typed request cannot switch to a different MASQUE protocol.
     if (typed_udp_switch) {
-        selected_masque = "connect-udp";
+        selection.masque_ = "connect-udp";
     }
-    if (!selected_masque.empty() && (protocol_version_ != http_protocol_version::http11 || !valid_http1_masque_switch_fields(fields(field_section), selected_masque, http_field_list_role::recipient))) {
+    if (!selection.masque_.empty() && (protocol_version_ != http_protocol_version::http11 || !valid_http1_masque_switch_fields(fields(field_section), selection.masque_, http_field_list_role::recipient))) {
+        return http1_client_response_parse_error::invalid_protocol_switch;
+    }
+    if (selection.custom_ && !selection.valid_capsule_switch(http1_client_exchange_state_access::upgrade_fields(exchange_state), fields(field_section))) {
         return http1_client_response_parse_error::invalid_protocol_switch;
     }
     return std::nullopt;

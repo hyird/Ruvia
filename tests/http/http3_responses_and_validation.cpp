@@ -1215,6 +1215,9 @@ TEST(Ruvia, http3_quic_connection_options_credit_sink_and_initial_datagram) {
     EXPECT_TRUE(dec->token_.empty());
     EXPECT_FALSE(ruvia::decode_quic_initial_packet(ruvia::byte_view{}));
     EXPECT_FALSE(ruvia::decode_quic_initial_packet(pkt.subspan(0, 1199)));
+    auto clear_bit = buf;
+    clear_bit[0] &= std::byte{0xbf};
+    EXPECT_FALSE(ruvia::decode_quic_initial_packet(ruvia::byte_view(clear_bit.data(), init.written_bytes_)));
     auto short_hdr = buf;
     short_hdr[0] &= std::byte{0x7f};
     EXPECT_FALSE(ruvia::decode_quic_initial_packet(ruvia::byte_view(short_hdr.data(), init.written_bytes_)));
@@ -1231,8 +1234,9 @@ TEST(Ruvia, http3_quic_initial_length_is_bounded_by_the_packet_not_coalesced_dat
         20);
     constexpr std::size_t datagram_size = 1200;
     const auto available = datagram_size - prefix.size() - 2;
-    const auto decode = [&](std::size_t length) {
+    const auto decode = [&](std::size_t length, char first = '\xc0') {
         std::string wire = prefix;
+        wire.front() = first;
         wire.push_back(static_cast<char>(0x40 | (length >> 8)));
         wire.push_back(static_cast<char>(length & 0xff));
         wire.resize(datagram_size, '\0');
@@ -1243,6 +1247,7 @@ TEST(Ruvia, http3_quic_initial_length_is_bounded_by_the_packet_not_coalesced_dat
     EXPECT_TRUE(decode(20));
     EXPECT_TRUE(decode(available));
     EXPECT_FALSE(decode(available + 1));
+    EXPECT_FALSE(decode(available, '\x80'));
 }
 
 TEST(Ruvia, http3_quic_requests_require_an_allocated_stream_with_an_open_send_side) {
@@ -1298,6 +1303,13 @@ TEST(Ruvia, http3_stop_sending_and_reset_callbacks_abort_partial_header_block_an
     ASSERT_EQ(receive_http3_wire(peers.server_, 4, wire_headers({{":method", "POST"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/rejected"}}), false, peers.timestamp_, server_log).status_, ruvia::http3_transport_status::accepted);
     EXPECT_FALSE(peers.server_.header_block_in_progress());
     EXPECT_TRUE(has_local_reset_pair(server_log, 4, ruvia::http3_error_code::request_rejected));
+    // The decoder stream must release references even if the rejected
+    // request has not yet delivered the field section that uses them.
+    ruvia::http3_stream_output out;
+    ASSERT_EQ(peers.server_.peek_output(64, out).status_, ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(out.stream_id_, 11U);
+    ASSERT_EQ(out.byte_size(), 1U);
+    EXPECT_EQ(ruvia::as_chars(out.buffers_.front()), "\x44");
 }
 
 TEST(Ruvia, http3_connection_exposes_native_memory_budget_and_unified_data_end_stream) {

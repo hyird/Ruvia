@@ -8,6 +8,17 @@
 
 namespace ruvia {
 
+namespace detail {
+
+// A custom protocol may first indicate capsules in its 101 response. Retain
+// only the request facts needed to validate both heads (RFC 9297 §§3.2, 3.4).
+struct http1_upgrade_request_fields final {
+    bool indicates_capsules_{false};
+    bool has_content_fields_{false};
+};
+
+}  // namespace detail
+
 // Whether the runtime consumed the complete request message before attempting
 // to reuse its transport. This is a protocol lifecycle fact, not a product
 // policy bool: RFC 9112 section 9.3 forbids reuse with unread request content.

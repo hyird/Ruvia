@@ -367,13 +367,13 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
             }
             auto chunk = bytes.first(bytes.size() - input.trailing_bytes_);
             bytes = bytes.last(input.trailing_bytes_);
-            // Defer the last length byte until the push ID's width is known.
+            // Defer the last length byte and partial push ID until the ID arrives.
             // Resuming always fails; replay it for native frame-order checks.
             if (input.resume_) {
                 chunk = {&*input.resume_, 1};
-            } else if (input.defer_) {
-                chunk = chunk.first(chunk.size() - 1);
-                ++credit;
+            } else if (input.deferred_bytes_ != 0) {
+                chunk = chunk.first(chunk.size() - input.deferred_bytes_);
+                credit += input.deferred_bytes_;
             }
             // RFC 9114 §§4.1, 4.1.2: FIN is not an unexpected frame.
             // Let nghttp3 check the frames, but keep a missing request or
