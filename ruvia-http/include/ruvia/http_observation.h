@@ -19,6 +19,11 @@ enum class http_field_observation_phase : std::uint8_t {
     end,
 };
 
+enum class http_field_section : std::uint8_t {
+    header,
+    trailer,
+};
+
 // Observation budget of the HTTP/2 and HTTP/3 fingerprint collectors: a
 // collector fails once it has seen more frames, or more frame and field
 // bytes, before the first request header block completes.

@@ -19,7 +19,10 @@
 
 #include "ruvia/blocking_pool.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/context_response.h"
+#include "ruvia/http_content_length.h"
 #include "ruvia/http_error.h"
+#include "ruvia/http_range.h"
 #include "ruvia/http_response.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/outbound_bytes.h"
@@ -50,15 +53,241 @@
 // Native file I/O behind file response bodies: owning descriptors, opens that
 // stay beneath a static root, identity snapshots, positional reads, and the
 // worker-affine reader every transport streams file bodies from.
+namespace ruvia {
+
+struct http_file_slice final {
+    http_content_length size_{0};
+    http_content_length offset_{0};
+    http_content_length length_{0};
+};
+
+// Runtime-supplied identity of the file whose metadata was used to frame a
+// response. Validated after opening the actual file handle.
+class http_response_file_identity final {
+public:
+    [[nodiscard]] static constexpr http_response_file_identity unchecked() noexcept {
+        return http_response_file_identity({}, 0, false);
+    }
+
+    [[nodiscard]] static constexpr http_response_file_identity checked(std::array<std::uint64_t, 4> words, std::uint64_t modified_token = 0) noexcept {
+        return http_response_file_identity(words, modified_token, true);
+    }
+
+    [[nodiscard]] constexpr bool requires_validation() const noexcept {
+        return checked_;
+    }
+    [[nodiscard]] constexpr const std::array<std::uint64_t, 4>& words() const& noexcept RUVIA_LIFETIMEBOUND {
+        return words_;
+    }
+    [[nodiscard]] constexpr const std::array<std::uint64_t, 4>& words() const&& = delete;
+    [[nodiscard]] constexpr std::uint64_t modified_token() const noexcept {
+        return modified_token_;
+    }
+
+    friend constexpr bool operator==(const http_response_file_identity&, const http_response_file_identity&) noexcept = default;
+
+private:
+    constexpr http_response_file_identity(std::array<std::uint64_t, 4> words, std::uint64_t modified_token, bool checked) noexcept :
+        words_(words),
+        modified_token_(modified_token),
+        checked_(checked) {}
+
+    std::array<std::uint64_t, 4> words_{};
+    std::uint64_t modified_token_{0};
+    bool checked_{false};
+};
+
+// An open native file a runtime already framed a response from, carried inside
+// http_external_body::payload_ so the transport sends from that same descriptor
+// instead of resolving the path again.
+class http_response_file_descriptor final {
+public:
+    using native_type = std::uintptr_t;
+    using release_type = void (*)(native_type) noexcept;
+
+    constexpr http_response_file_descriptor() noexcept = default;
+    constexpr http_response_file_descriptor(native_type native_value, release_type release) noexcept :
+        native_(native_value),
+        release_(release) {}
+
+    http_response_file_descriptor(const http_response_file_descriptor&) = delete;
+    http_response_file_descriptor& operator=(const http_response_file_descriptor&) = delete;
+
+    constexpr http_response_file_descriptor(http_response_file_descriptor&& other) noexcept :
+        native_(std::exchange(other.native_, native_type{})),
+        release_(std::exchange(other.release_, nullptr)) {}
+
+    http_response_file_descriptor& operator=(http_response_file_descriptor&& other) noexcept {
+        if (this == &other) {
+            return *this;
+        }
+        http_response_file_descriptor retired(std::move(other));
+        std::swap(native_, retired.native_);
+        std::swap(release_, retired.release_);
+        return *this;
+    }
+
+    ~http_response_file_descriptor() {
+        reset();
+    }
+
+    [[nodiscard]] constexpr explicit operator bool() const noexcept {
+        return release_ != nullptr;
+    }
+
+    [[nodiscard]] constexpr native_type native() const noexcept {
+        return native_;
+    }
+
+private:
+    void reset() noexcept {
+        if (release_ != nullptr) {
+            std::exchange(release_, nullptr)(std::exchange(native_, native_type{}));
+        }
+    }
+
+    native_type native_{};
+    release_type release_{nullptr};
+};
+
+// Read-only descriptor for a response file slice. Its path and opened handle
+// are borrowed from the owning response_file_payload.
+class http_response_file_view final {
+public:
+    constexpr http_response_file_view(const http_native_path_char* native_path, http_file_slice slice, http_response_file_identity identity, const http_response_file_descriptor* opened = nullptr) noexcept :
+        native_path_(native_path),
+        opened_(opened != nullptr && *opened ? opened : nullptr),
+        size_(slice.size_.value()),
+        offset_(slice.offset_.value()),
+        length_(slice.length_.value()),
+        identity_(identity) {}
+
+    [[nodiscard]] constexpr const http_native_path_char* native_path_c_str() const noexcept {
+        return native_path_;
+    }
+    [[nodiscard]] constexpr http_native_path_view native_path() const noexcept {
+        return native_path_ != nullptr ? http_native_path_view(native_path_) : http_native_path_view{};
+    }
+    [[nodiscard]] constexpr std::uint64_t size() const noexcept {
+        return size_;
+    }
+    [[nodiscard]] constexpr std::uint64_t offset() const noexcept {
+        return offset_;
+    }
+    [[nodiscard]] constexpr std::uint64_t length() const noexcept {
+        return length_;
+    }
+    [[nodiscard]] constexpr http_response_file_identity identity() const noexcept {
+        return identity_;
+    }
+    [[nodiscard]] constexpr const http_response_file_descriptor* opened_file() const noexcept {
+        return opened_;
+    }
+
+private:
+    const http_native_path_char* native_path_;
+    const http_response_file_descriptor* opened_;
+    std::uint64_t size_;
+    std::uint64_t offset_;
+    std::uint64_t length_;
+    http_response_file_identity identity_;
+};
+
+}  // namespace ruvia
+
 namespace ruvia::detail {
 
-// Native file-open primitive for the web-layer server drivers. This performs real
-// OS file I/O (::open / ::CreateFileW with an owning fd/HANDLE), so it belongs in
-// ruvia-web, NOT in the pure sans-I/O ruvia-http protocol library. ruvia-http only
-// owns the http_response_file_view DESCRIPTOR (path + size/offset) used to frame
-// Content-Length/Range, plus an opaque http_response_file_descriptor token whose
-// release function is supplied here; opening, reading and closing the file are
-// runtime driver concerns.
+// Concrete driver payload stored inside http_external_body::payload_ for
+// file-backed responses and multipart/byteranges file segments.
+struct response_file_handle final {
+    http_native_path_string native_path_;
+    std::uint64_t size_{0};
+    http_response_file_identity identity_{http_response_file_identity::unchecked()};
+    http_response_file_descriptor opened_;
+};
+
+struct response_file_payload final {
+    std::shared_ptr<const response_file_handle> file_;
+    std::uint64_t offset_{0};
+    std::uint64_t length_{0};
+
+    [[nodiscard]] http_response_file_view view() const noexcept {
+        return http_response_file_view(file_->native_path_.c_str(), {.size_ = http_content_length(file_->size_), .offset_ = http_content_length(offset_), .length_ = http_content_length(length_)}, file_->identity_, &file_->opened_);
+    }
+};
+
+inline void validate_response_file_path(http_native_path_view file) {
+    if (file.empty() || file.find(http_native_path_char{}) != http_native_path_view::npos) {
+        throw std::invalid_argument("file response path must be nonempty and contain no NUL");
+    }
+}
+
+[[nodiscard]] inline http_external_body make_response_file_external_body(http_native_path_string path, http_file_slice slice, http_response_file_identity identity, http_response_file_descriptor opened = {}) {
+    validate_response_file_path(path);
+    if (slice.offset_.value() > slice.size_.value() || slice.length_.value() > slice.size_.value() - slice.offset_.value()) {
+        throw std::invalid_argument("file response byte range is outside the file");
+    }
+    auto handle = std::make_shared<response_file_handle>(response_file_handle{
+        .native_path_ = std::move(path),
+        .size_ = slice.size_.value(),
+        .identity_ = identity,
+        .opened_ = std::move(opened),
+    });
+    auto payload = std::make_shared<const response_file_payload>(response_file_payload{
+        .file_ = std::move(handle),
+        .offset_ = slice.offset_.value(),
+        .length_ = slice.length_.value(),
+    });
+    return http_external_body{.length_ = slice.length_.value(), .payload_ = std::move(payload)};
+}
+
+[[nodiscard]] inline response_body_sequence make_multipart_file_body_sequence(http_native_path_string path, http_content_length size, http_response_file_identity identity, http_multipart_byte_range_plan&& plan, http_response_file_descriptor opened = {}) {
+    validate_response_file_path(path);
+    const auto segments = plan.segments();
+    if (segments.empty()) {
+        throw std::invalid_argument("multipart response plan must contain segments");
+    }
+    for (const auto& item : segments) {
+        if (item.kind_ == http_multipart_byte_range_plan::segment_kind::file && (item.file_offset_ > size.value() || item.file_length_ > size.value() - item.file_offset_)) {
+            throw std::invalid_argument("multipart response file segment is out of range");
+        }
+    }
+    auto handle = std::make_shared<response_file_handle>(response_file_handle{
+        .native_path_ = std::move(path),
+        .size_ = size.value(),
+        .identity_ = identity,
+        .opened_ = std::move(opened),
+    });
+    const shared_bytes metadata(std::make_shared<const std::string>(plan.metadata()));
+    response_body_sequence sequence;
+    for (const auto& item : segments) {
+        if (item.kind_ == http_multipart_byte_range_plan::segment_kind::metadata) {
+            sequence.append_shared(metadata, item.metadata_offset_, item.metadata_length_);
+        } else {
+            auto payload = std::make_shared<const response_file_payload>(response_file_payload{
+                .file_ = handle,
+                .offset_ = item.file_offset_,
+                .length_ = item.file_length_,
+            });
+            sequence.append_external(http_external_body{.length_ = item.file_length_, .payload_ = std::move(payload)});
+        }
+    }
+    return sequence;
+}
+
+[[nodiscard]] inline std::optional<http_response_file_view> extract_response_file_view(const http_external_body_segment& segment) noexcept {
+    if (segment.payload_ == nullptr) {
+        return std::nullopt;
+    }
+    return static_cast<const response_file_payload*>(segment.payload_)->view();
+}
+
+[[nodiscard]] inline std::optional<http_response_file_view> response_file_view_from(const http_response& response) noexcept {
+    if (const auto* external = response.external_body(); external != nullptr && external->payload_ != nullptr) {
+        return static_cast<const response_file_payload*>(external->payload_.get())->view();
+    }
+    return std::nullopt;
+}
 
 struct response_file_snapshot final {
     http_response_file_identity identity_{http_response_file_identity::unchecked()};

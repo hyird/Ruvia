@@ -99,7 +99,7 @@ void http3_raw_header_inspector::observe_field(bidi_stream_state& stream, http_f
     }
     http3_field_metadata field{
         .stream_id_ = static_cast<http_stream_id>(stream.id_),
-        .section_ = stream.phase_ == section_phase::trailers ? http3_field_section_kind::trailer : http3_field_section_kind::header,
+        .section_ = stream.phase_ == section_phase::trailers ? http_field_section::trailer : http_field_section::header,
         .field_index_ = stream.field_count_,
         .phase_ = http_field_observation_phase::begin,
     };

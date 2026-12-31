@@ -6,6 +6,7 @@
 
 #include <asio/ip/v6_only.hpp>
 
+#include "file/response_file.h"
 #include "request_stream_fixture.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/connection_info.h"
@@ -705,19 +706,19 @@ ruvia::task<void> run_awaited_sends(asio::io_context& io, const ruvia::worker_re
             body.append("prefix:");
             auto cache = std::make_shared<const std::string>("(" + bytes + ")");
             body.append(ruvia::shared_bytes(cache, 1, bytes.size()));
-            body.append_file(path.native(), {bytes.size(), 7, 90000}, ruvia::http_response_file_identity::unchecked());
+            body.append_external(ruvia::detail::make_response_file_external_body(path.native(), {bytes.size(), 7, 90000}, ruvia::http_response_file_identity::unchecked()));
             body.append(std::string(":"));
-            body.append_file(empty.native(), {}, ruvia::http_response_file_identity::unchecked());
-            body.append_file(path.native(), {bytes.size(), 3, 5}, ruvia::http_response_file_identity::unchecked());
+            body.append_external(ruvia::detail::make_response_file_external_body(empty.native(), {}, ruvia::http_response_file_identity::unchecked()));
+            body.append_external(ruvia::detail::make_response_file_external_body(path.native(), {bytes.size(), 3, 5}, ruvia::http_response_file_identity::unchecked()));
             body.append("!");
-            body.append_file(empty.native(), {}, ruvia::http_response_file_identity::unchecked());
+            body.append_external(ruvia::detail::make_response_file_external_body(empty.native(), {}, ruvia::http_response_file_identity::unchecked()));
             auto sending = stream.response().send(ruvia::response::body(std::move(body)));
             cache.reset();
             sent = co_await std::move(sending);
         } else if (target == "/invalid-empty") {
             ruvia::response_body_sequence body;
-            body.append_file(empty.native(), {}, ruvia::http_response_file_identity::unchecked());
-            body.append_file((dir.path() / "absent").native(), {}, ruvia::http_response_file_identity::unchecked());
+            body.append_external(ruvia::detail::make_response_file_external_body(empty.native(), {}, ruvia::http_response_file_identity::unchecked()));
+            body.append_external(ruvia::detail::make_response_file_external_body((dir.path() / "absent").native(), {}, ruvia::http_response_file_identity::unchecked()));
             EXPECT_TRUE(co_await throws_as<ruvia::http_protocol_error>(stream.response().send(ruvia::response::body(std::move(body)))));
             const auto failed = stream.response().send_progress();
             EXPECT_TRUE(failed.state_ == ruvia::response_send_state::failed && failed.body_bytes_ == 0 && !failed.first_body_micros_);
@@ -899,7 +900,7 @@ TEST(Ruvia, independent_request_stream_file_static_root_revalidation_and_open_re
 #ifndef _WIN32
         } else if (t == "/open-reuse") {
             auto resp = co_await s.response().file({.path_ = open_p});
-            EXPECT_TRUE(resp.has_file_representation());
+            EXPECT_TRUE(resp.has_fixed_representation());
             (co_await s.run_blocking([open_p, bytes] {
                 fs::rename(open_p.parent_path(), fs::path(open_p.parent_path()).concat(".moved"));
                 fs::create_directory(open_p.parent_path());
@@ -949,7 +950,7 @@ ruvia::http_response counted_file(const fs::path& path) {
         throw std::runtime_error("cannot open counted response file");
     }
     ruvia::http_response resp;
-    resp.file_body(path.native(), ruvia::http_file_slice{.size_ = 4, .offset_ = 0, .length_ = 4}, ruvia::http_response_file_identity::unchecked(), ruvia::http_response_file_descriptor(static_cast<std::uintptr_t>(native), &release_counted_file));
+    resp.external_body(ruvia::detail::make_response_file_external_body(path.native(), ruvia::http_file_slice{.size_ = 4, .offset_ = 0, .length_ = 4}, ruvia::http_response_file_identity::unchecked(), ruvia::http_response_file_descriptor(static_cast<std::uintptr_t>(native), &release_counted_file)));
     return resp;
 }
 #endif

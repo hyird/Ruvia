@@ -10,7 +10,6 @@
 #include "fields/http_negotiation_common.h"
 #include "message/http_message_access.h"
 #include "message/http_message_framing_fields.h"
-#include "ruvia/detail/request_negotiation.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_field_syntax.h"
@@ -72,13 +71,13 @@ struct coding_preference final {
 
 }  // namespace
 
-std::optional<std::string_view> detail::negotiate_request_encoding(const http_request& request, std::span<const std::string_view> offers) noexcept {
-    if (!http_request_access::has_known_header(request, http_field_kind::accept_encoding)) {
+std::optional<std::string_view> negotiate_request_encoding(const http_request& request, std::span<const std::string_view> offers) noexcept {
+    if (!detail::http_request_access::has_known_header(request, detail::http_field_kind::accept_encoding)) {
         return offers.front();
     }
-    offer_selection selection;
+    detail::offer_selection selection;
     while (!offers.empty() && selection.quality_ < 1000) {
-        std::array<coding_preference, offer_batch_size> preferences;
+        std::array<coding_preference, detail::offer_batch_size> preferences;
         const auto batch = std::span(preferences).first((std::min)(preferences.size(), offers.size()));
         for (std::size_t i = 0; i < batch.size(); ++i) {
             batch[i].token_ = canonical_coding(offers[i]);

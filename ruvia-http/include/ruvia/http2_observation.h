@@ -74,10 +74,11 @@ struct http2_frame_metadata final {
 // may have no end and nghttp2 may suppress their remaining field callbacks.
 // HEADERS/PUSH_PROMISE starts a section; CONTINUATION does not start a new one.
 // name_/value_ borrow decoder storage only for this callback. Empty on begin/end.
-struct http2_header_metadata final {
+struct http2_field_metadata final {
     std::uint64_t first_frame_observation_sequence_{0};
     std::uint64_t frame_observation_sequence_{0};
     http_stream_id stream_id_{0};
+    http_field_section section_{http_field_section::header};
     std::size_t field_index_{0};
     http_field_observation_phase phase_{http_field_observation_phase::begin};
     std::string_view name_{};
@@ -89,12 +90,11 @@ struct http2_header_metadata final {
 // The context is borrowed for the lifetime of the connection. nullptr disables
 // its observer with no input retention, extra allocation or framing work.
 using http2_frame_observer = void (*)(void*, const http2_frame_metadata&) noexcept;
-using http2_header_observer = void (*)(void*, const http2_header_metadata&) noexcept;
+using http2_field_observer = void (*)(void*, const http2_field_metadata&) noexcept;
 
 struct http2_observers final {
-    bool receive_frame_metadata_{false};
     http2_frame_observer frame_observer_{nullptr};
-    http2_header_observer header_observer_{nullptr};
+    http2_field_observer field_observer_{nullptr};
     void* context_{nullptr};
 };
 
@@ -106,7 +106,7 @@ public:
     explicit http2_fingerprint_collector(http_fingerprint_options options = {}) noexcept;
 
     void observe_frame(const http2_frame_metadata& frame) noexcept;
-    void observe_header(const http2_header_metadata& header) noexcept;
+    void observe_field(const http2_field_metadata& field) noexcept;
     void reset() noexcept;
 
     // Borrows this collector for the lifetime of the observing connection.

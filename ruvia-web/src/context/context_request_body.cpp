@@ -23,7 +23,6 @@
 #include "ruvia/blocking_pool.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/context.h"
-#include "ruvia/detail/http_content_decode.h"
 #include "ruvia/http_codec_memory.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_content_coding.h"
@@ -167,17 +166,17 @@ private:
     }
     request_codec_memory memory(account);
     inbound_buffer_reservation edges(account);
-    edges.resize_to((codings.size() - 1) * detail::decode_edge_bytes);
+    edges.resize_to((codings.size() - 1) * http_content_decode_edge_bytes);
     struct accounted_output final {
         inbound_buffer_reservation reservation_;
         std::string text_;
     } output{inbound_buffer_reservation(account), {}};
-    const detail::decoded_content_sink sink{&output, [](void* raw, std::string_view chunk) {
+    const http_decoded_content_sink sink{&output, [](void* raw, std::string_view chunk) {
         auto& target = *static_cast<accounted_output*>(raw);
         detail::inbound_append(target.text_, target.reservation_, chunk);
     }};
     const http_content_decode_options options{.max_decoded_bytes_ = max_decoded_bytes, .memory_ = memory.get()};
-    if (const auto error = detail::decode_content_layers(codings, input, options, sink)) {
+    if (const auto error = decode_content_layers(codings, input, options, sink)) {
         return tl::unexpected(*error);
     }
     return std::move(output.text_);
@@ -217,7 +216,7 @@ public:
         codec_memory_(services.inbound_buffers()),
         windows_(services.inbound_buffers()),
         decoder_(codings, {.max_decoded_bytes_ = services.max_decoded_request_body_bytes(), .memory_ = codec_memory_.get()}, windows_),
-        window_limit_(std::clamp(services.max_decoded_request_body_bytes(), std::size_t{1}, streamed_content_decoder::chunk_bytes)) {
+        window_limit_(std::clamp(services.max_decoded_request_body_bytes(), std::size_t{1}, http_content_coding_stack_decoder::chunk_bytes)) {
         if (auto* account = services.inbound_buffers()) {
             window_limit_ = (std::min)(window_limit_, (std::max)(std::size_t{256}, account->available()));
         }
@@ -226,7 +225,7 @@ public:
     // Scratch never crosses a suspension. A small first chunk need not pin
     // a full output window until the next body read.
     [[nodiscard]] http_content_decode_result decode() {
-        std::array<char, streamed_content_decoder::chunk_bytes> scratch;
+        std::array<char, http_content_coding_stack_decoder::chunk_bytes> scratch;
         const auto target = output_.prepare(std::span(scratch).first(window_limit_));
         const auto step = decoder_.decode(pending_, target, window_limit_);
         if (const auto* chunk = step.get_if<decode_output>()) {
@@ -237,9 +236,9 @@ public:
 
     request_codec_memory codec_memory_;
     inbound_buffer_reservation windows_;
-    streamed_content_decoder decoder_;
+    http_content_coding_stack_decoder decoder_;
     std::size_t window_limit_;
-    streamed_content_decoder::window output_;
+    http_content_coding_stack_decoder::window output_;
     // Borrows the request or raw_encoded_ between reads, never a live I/O buffer.
     std::string_view pending_;
 };

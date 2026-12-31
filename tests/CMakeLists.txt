@@ -353,6 +353,7 @@ if(RUVIA_BUILD_WEB)
     endif()
     ruvia_add_web_test(ruvia_standalone_server_tests 480
         ${_ruvia_standalone_server_sources})
+    target_include_directories(ruvia_standalone_server_tests PRIVATE ${PROJECT_SOURCE_DIR}/ruvia-web/src)
     # Owns a TLS application whose cleartext listener only redirects to HTTPS
     # and routes pre-dispatch 406 rejections through application::on_error.
     ruvia_add_web_test(ruvia_auto_https_redirect_tests 30
@@ -411,6 +412,7 @@ if(RUVIA_BUILD_WEB)
     endif()
 
     ruvia_add_web_test(ruvia_web_unit_tests 360 ${_ruvia_web_unit_sources})
+    target_include_directories(ruvia_web_unit_tests PRIVATE ${PROJECT_SOURCE_DIR}/ruvia-web/src)
 endif()
 
 if(RUVIA_ENABLE_DATABASE OR RUVIA_ENABLE_REDIS)

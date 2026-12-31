@@ -29,12 +29,6 @@ namespace ruvia {
 
 namespace {
 
-void validate_response_file_path(http_native_path_view file) {
-    if (file.empty() || file.find(http_native_path_char{}) != http_native_path_view::npos) {
-        throw std::invalid_argument("file response path must be nonempty and contain no NUL");
-    }
-}
-
 [[nodiscard]] std::uint64_t sequence_length_after_append(std::uint64_t current, std::uint64_t length) {
     if (length > (std::numeric_limits<std::uint64_t>::max)() - current) {
         throw std::length_error("response body sequence exceeds HTTP Content-Length");
@@ -44,31 +38,20 @@ void validate_response_file_path(http_native_path_view file) {
 
 }  // namespace
 
-detail::http_owned_response_file::http_owned_response_file(http_native_path_string&& native_path, http_file_slice slice, http_response_file_identity identity, http_response_file_descriptor&& opened) :
-    native_path_(std::move(native_path)),
-    slice_(slice),
-    identity_(identity),
-    opened_(std::move(opened)) {
-    validate_response_file_path(native_path_);
-    if (slice.offset_.value() > slice.size_.value() || slice.length_.value() > slice.size_.value() - slice.offset_.value()) {
-        throw std::invalid_argument("file response byte range is outside the file");
-    }
-}
-
 response_body_sequence::response_body_sequence(response_body_sequence&& other) noexcept :
     segments_(std::move(other.segments_)),
     size_(std::exchange(other.size_, 0)),
-    has_file_(std::exchange(other.has_file_, false)) {}
+    has_external_(std::exchange(other.has_external_, false)) {}
 
 response_body_sequence& response_body_sequence::operator=(response_body_sequence&& other) noexcept {
     if (this == &other) {
         return *this;
     }
-    // Publish both states before a retired descriptor or byte owner can reenter.
+    // Publish both states before a retired payload or byte owner can reenter.
     response_body_sequence retired(std::move(other));
     segments_.swap(retired.segments_);
     std::swap(size_, retired.size_);
-    std::swap(has_file_, retired.has_file_);
+    std::swap(has_external_, retired.has_external_);
     return *this;
 }
 
@@ -86,12 +69,14 @@ void response_body_sequence::append_shared(shared_bytes snapshot, std::size_t of
     append(shared_bytes(std::move(snapshot), offset, count));
 }
 
-void response_body_sequence::append_file(http_native_path_string file, http_file_slice slice, http_response_file_identity identity, http_response_file_descriptor opened) {
-    detail::http_owned_response_file segment_file(std::move(file), slice, identity, std::move(opened));
-    const auto next_size = sequence_length_after_append(size_, segment_file.length());
-    segments_.emplace_back(std::move(segment_file));
+void response_body_sequence::append_external(http_external_body external) {
+    if (!external.payload_) {
+        throw std::invalid_argument("external response body requires a payload");
+    }
+    const auto next_size = sequence_length_after_append(size_, external.length_);
+    segments_.emplace_back(std::move(external));
     size_ = next_size;
-    has_file_ = true;
+    has_external_ = true;
 }
 
 http_response_body_segment_view response_body_sequence::segment(std::size_t index) const& {
@@ -99,7 +84,8 @@ http_response_body_segment_view response_body_sequence::segment(std::size_t inde
     if (const auto* bytes = std::get_if<outbound_bytes>(&item)) {
         return http_response_body_segment_view(bytes->text(), bytes->shared());
     }
-    return http_response_body_segment_view(std::get<detail::http_owned_response_file>(item).view());
+    const auto& external = std::get<http_external_body>(item);
+    return http_response_body_segment_view(http_external_body_segment{external.length_, external.payload_.get()});
 }
 
 std::string_view http_response::body() const& noexcept {
@@ -125,12 +111,12 @@ const shared_bytes* http_response::shared_body() const& noexcept {
     return owned != nullptr ? owned->bytes_.shared() : nullptr;
 }
 
-std::optional<http_response_file_view> http_response::file_body() const& noexcept {
-    return body_.file();
+const http_external_body* http_response::external_body() const& noexcept {
+    return body_.external_body();
 }
 
-bool http_response::has_multipart_file_body() const noexcept {
-    return body_.multipart_body() != nullptr;
+bool http_response::has_external_body() const noexcept {
+    return body_.has_external();
 }
 
 bool http_response::has_sequence_body() const noexcept {
@@ -141,8 +127,8 @@ bool http_response::has_segmented_body() const noexcept {
     return body_.segmented();
 }
 
-bool http_response::has_file_representation() const noexcept {
-    return body_.file_representation();
+bool http_response::has_fixed_representation() const noexcept {
+    return body_.fixed_representation();
 }
 
 void http_response::mark_head_metadata_only() noexcept {
@@ -154,13 +140,10 @@ bool http_response::has_head_metadata_only() const noexcept {
 }
 
 std::size_t http_response::body_segment_count() const noexcept {
-    if (const auto* multipart = body_.multipart_body()) {
-        return multipart->segment_count();
-    }
     if (const auto* sequence = body_.sequence_body()) {
         return sequence->segment_count();
     }
-    return body_.owned_file() != nullptr || !body_.bytes().empty() ? 1 : 0;
+    return body_.external_body() != nullptr || !body_.bytes().empty() ? 1 : 0;
 }
 
 http_response_body_segment_view http_response::body_segment(std::size_t index) const& {
@@ -170,11 +153,8 @@ http_response_body_segment_view http_response::body_segment(std::size_t index) c
     if (index >= body_segment_count()) {
         throw std::out_of_range("response body segment index is out of range");
     }
-    if (const auto* multipart = body_.multipart_body()) {
-        return multipart->segment(index);
-    }
-    if (const auto* file = body_.owned_file()) {
-        return http_response_body_segment_view(file->view());
+    if (const auto* external = body_.external_body()) {
+        return http_response_body_segment_view(http_external_body_segment{external->length_, external->payload_.get()});
     }
     return http_response_body_segment_view(body_.bytes(), shared_body());
 }
@@ -227,6 +207,10 @@ void http_response::commit_headers(http_response_headers&& staged) noexcept {
 
 http_status_code http_response::status() const noexcept {
     return status_code_;
+}
+
+http_response_headers& http_response::headers() & noexcept {
+    return headers_;
 }
 
 const http_response_headers& http_response::headers() const& noexcept {
@@ -291,11 +275,11 @@ void http_response::static_body(static_text value) noexcept {
     body_.set_static(value.view());
 }
 
-void http_response::file_representation_body(std::string&& value) noexcept {
+void http_response::fixed_representation_body(std::string&& value) noexcept {
     body_.set_owned(std::move(value), true);
 }
 
-void http_response::file_representation_body(std::shared_ptr<const std::string> value) {
+void http_response::fixed_representation_body(std::shared_ptr<const std::string> value) {
     body_.set_owned(std::move(value), true);
 }
 
@@ -316,13 +300,11 @@ void http_response::apply_encoded_representation(std::string_view content_encodi
     }
 }
 
-void http_response::file_body(http_native_path_string file, http_file_slice slice, http_response_file_identity identity, http_response_file_descriptor opened) {
-    body_.replace(detail::http_owned_response_file(std::move(file), slice, identity, std::move(opened)));
-}
-
-void http_response::multipart_file_body(http_native_path_string file, http_content_length size, http_response_file_identity identity, http_multipart_byte_range_plan&& plan, http_response_file_descriptor opened) {
-    validate_response_file_path(file);
-    body_.set_multipart(std::move(file), size.value(), identity, std::move(plan), std::move(opened));
+void http_response::external_body(http_external_body body) {
+    if (!body.payload_) {
+        throw std::invalid_argument("external response body requires a payload");
+    }
+    body_.replace(std::move(body));
 }
 
 void http_response::content_range(http_content_range_spec range) {

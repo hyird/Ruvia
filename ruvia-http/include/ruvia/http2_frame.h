@@ -1,5 +1,7 @@
 #pragma once
 
+#ifdef RUVIA_ENABLE_HTTP2
+
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -119,3 +121,5 @@ enum class http2_cleartext_preface_probe : std::uint8_t {
 }
 
 }  // namespace ruvia
+
+#endif  // RUVIA_ENABLE_HTTP2

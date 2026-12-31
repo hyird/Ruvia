@@ -369,12 +369,12 @@ TEST(Ruvia, http3_regular_request_submission_rejects_invalid_heads_without_consu
     EXPECT_TRUE(server.ended(0));
 }
 
-TEST(Ruvia, http3_all_request_head_forms_obey_local_and_negotiated_section_budgets) {
-    for (const bool local_limit : {false, true}) {
-        ruvia::http3_server_options s_opts{.enable_connect_protocol_ = true};
-        ruvia::http3_client_options c_opts;
-        (local_limit ? c_opts.settings_.max_field_section_size_ : s_opts.settings_.max_field_section_size_) = 512;
-        http3_peers peers(s_opts, c_opts);
+TEST(Ruvia, http3_all_request_head_forms_obey_peer_but_not_local_section_budgets) {
+    // Peer MAX_FIELD_SECTION_SIZE clamps outbound requests; local receive
+    // MAX_FIELD_SECTION_SIZE does not restrict what this endpoint sends (RFC 9114 §4.2.2).
+    {
+        ruvia::http3_server_options s_opts{.settings_ = {.max_field_section_size_ = 512}, .enable_connect_protocol_ = true};
+        http3_peers peers(s_opts);
         ASSERT_TRUE(peers.exchange_settings());
         const std::string large(1024, 'x');
         const std::array oversized{ruvia::http_header_view{"x-large", large}};
@@ -402,6 +402,23 @@ TEST(Ruvia, http3_all_request_head_forms_obey_local_and_negotiated_section_budge
         EXPECT_FALSE(server.headers_[1].field(":scheme"));
         EXPECT_EQ(server.headers_[2].field(":protocol"), "connect-udp");
         EXPECT_EQ(server.headers_[2].field(":path"), "/ws");
+    }
+    {
+        ruvia::http3_client_options c_opts{.settings_ = {.max_field_section_size_ = 512}};
+        http3_peers peers({}, c_opts);
+        ASSERT_TRUE(peers.exchange_settings());
+        const std::string large(1024, 'x');
+        const std::array oversized{ruvia::http_header_view{"x-large", large}};
+        const ruvia::http_request_head_view ordinary{.authority_ = "example.test", .headers_ = oversized};
+        ASSERT_EQ(peers.client_.submit_request_head(0, ordinary), ruvia::http_submit_status::accepted);
+        std::vector<ruvia::http_request_pseudo_header> observed_pseudos;
+        ASSERT_TRUE(peers.to_server([&](const ruvia::http3_event& ev) {
+            if (const auto* head = ev.request_head()) {
+                const auto order = head->request_view().pseudo_header_order_;
+                observed_pseudos.assign(order.begin(), order.end());
+            }
+        }));
+        EXPECT_EQ(observed_pseudos.size(), 4U);
     }
 }
 
@@ -435,9 +452,11 @@ TEST(Ruvia, http3_connect_request_submission_validates_authority_and_preserves_t
 }
 
 TEST(Ruvia, http3_extended_connect_request_submission_requires_negotiation_and_valid_fields) {
+    EXPECT_TRUE(ruvia::http3_server_options{}.enable_connect_protocol_);
+    EXPECT_EQ(ruvia::http3_settings{}.max_concurrent_streams_, 128U);
     ruvia::http_request_head_view request{.method_ = "CONNECT", .protocol_ = "websocket", .authority_ = "example.test", .target_ = "/ws"};
     {
-        http3_peers peers;
+        http3_peers peers({.enable_connect_protocol_ = false});
         ASSERT_TRUE(peers.exchange_settings());
         EXPECT_EQ(peers.client_.submit_request_head(0, request), ruvia::http_submit_status::peer_capability_unavailable);
     }
@@ -600,7 +619,7 @@ TEST(Ruvia, http3_expect_continue_gates_data_and_fin_until_the_peer_answers) {
     const auto pending = peers.client_.submit_data(0, "held");
     EXPECT_EQ(pending.status_, ruvia::http_data_submit_status::expectation_pending);
     EXPECT_EQ(pending.consumed_bytes_, 0U);
-    EXPECT_THROW((void)peers.client_.finish_stream(0), std::logic_error);
+    EXPECT_EQ(peers.client_.finish_stream(0), ruvia::http_finish_status::expectation_pending);
 
     http3_event_log server, client;
     ASSERT_TRUE(peers.to_server(server));

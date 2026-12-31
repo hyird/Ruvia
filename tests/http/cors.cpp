@@ -34,7 +34,7 @@ auto make_req(std::string_view method, std::string_view target, std::initializer
     return ruvia::make_http_request(method, target, std::span<const http_header_view>(headers.begin(), headers.size()), {}).value();
 }
 
-void expect_headers(std::span<const http_header> headers, std::initializer_list<header_expect> expected) {
+void expect_headers(const ruvia::http_header_range_view& headers, std::initializer_list<header_expect> expected) {
     for (const auto& [name, value] : expected) {
         EXPECT_EQ(ruvia::find_first_http_header(headers, name), value) << name;
     }

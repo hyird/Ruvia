@@ -13,7 +13,6 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/detail/fnv1a.h"
-#include "ruvia/detail/http_uri_host.h"
 #include "ruvia/url_encoding.h"
 #include "uri/http_uri_syntax.h"
 
@@ -328,7 +327,7 @@ struct normalized_host_unit final {
 
 }  // namespace
 
-std::uint64_t http_uri_host_hash(std::string_view host) noexcept {
+std::uint64_t http_uri_host_hash_impl(std::string_view host) noexcept {
     auto hash = fnv1a_offset_basis;
     if (host.starts_with('[')) {
         if (const auto address = parse_ipv6_address(host.substr(1, host.size() - 2))) {
@@ -350,7 +349,7 @@ std::uint64_t http_uri_host_hash(std::string_view host) noexcept {
     return hash;
 }
 
-bool http_uri_host_equals(std::string_view left, std::string_view right) noexcept {
+bool http_uri_host_equals_impl(std::string_view left, std::string_view right) noexcept {
     if (http_ascii_equals_ignore_case(left, right)) {
         return true;
     }
@@ -388,7 +387,7 @@ bool is_valid_host_header(std::string_view value) noexcept {
 // Without a scheme default an omitted/empty port has no numeric value: it
 // equals only another omitted/empty port, never an explicit one.
 bool parsed_http_authorities_equal(const http_authority_view& left, const http_authority_view& right, std::optional<port_number> default_port) noexcept {
-    if (!http_uri_host_equals(left.host(), right.host())) {
+    if (!http_uri_host_equals_impl(left.host(), right.host())) {
         return false;
     }
     if (!default_port) {
@@ -526,7 +525,15 @@ http_origin_view::http_origin_view(borrowed_text value) {
 }
 
 bool operator==(const http_origin_view& left, const http_origin_view& right) noexcept {
-    return left.scheme_ == right.scheme_ && left.port_ == right.port_ && detail::http_uri_host_equals(left.host_, right.host_);
+    return left.scheme_ == right.scheme_ && left.port_ == right.port_ && http_uri_host_equals(left.host_, right.host_);
+}
+
+bool http_uri_host_equals(std::string_view left, std::string_view right) noexcept {
+    return detail::http_uri_host_equals_impl(left, right);
+}
+
+std::uint64_t http_uri_host_hash(std::string_view host) noexcept {
+    return detail::http_uri_host_hash_impl(host);
 }
 
 std::string format_http_origin_authority(const http_origin_view& origin) {

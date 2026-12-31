@@ -491,7 +491,7 @@ std::exception_ptr try_start_buffered_response_write(http_response_head_buffer& 
 http1_file_response_body::http1_file_response_body(const http_response& response, const response_file_io& file_io, [[maybe_unused]] const server_byte_stream& stream, response_send_tracker& tracker) :
     source_(response, file_io),
     tracker_(tracker),
-    has_file_(response.has_file_representation())
+    has_file_(response.has_external_body())
 #if defined(_WIN32)
     ,
     transmit_file_(transmit_candidate(response, stream.is_tls()))
@@ -500,12 +500,14 @@ http1_file_response_body::http1_file_response_body(const http_response& response
 #if defined(__linux__)
     if (has_file_ && (!stream.is_tls() || stream.ktls_send()) && stream.raw_socket().non_blocking() && response.body_segment_count() == 1) {
         const auto segment = response.body_segment(0);
-        if (const auto* file = segment.file()) {
-            // A checked handle can be validated before sending the head.
-            // Preserve preflight of the first read for unchecked slices:
-            // a short file must still be replaceable with an error response.
-            open_before_transmit_ = file->identity().requires_validation() && file->length() != 0;
-            transmit_ = open_before_transmit_ || file->length() > response_file_read_ahead_bytes;
+        if (const auto* external = segment.external()) {
+            if (const auto file = extract_response_file_view(*external)) {
+                // A checked handle can be validated before sending the head.
+                // Preserve preflight of the first read for unchecked slices:
+                // a short file must still be replaceable with an error response.
+                open_before_transmit_ = file->identity().requires_validation() && file->length() != 0;
+                transmit_ = open_before_transmit_ || file->length() > response_file_read_ahead_bytes;
+            }
         }
     }
 #endif
@@ -631,8 +633,8 @@ const response_file_failure* http1_file_response_body::failure() const noexcept 
 
 #if defined(_WIN32)
 std::optional<http_response_file_view> http1_file_response_body::transmit_candidate(const http_response& response, bool is_tls) noexcept {
-    if (!is_tls && !response.has_multipart_file_body()) {
-        const auto file = response.file_body();
+    if (!is_tls && !response.has_sequence_body()) {
+        const auto file = response_file_view_from(response);
         if (file && file->length() > transmit_file_min_bytes && file->opened_file() != nullptr) {
             return file;
         }

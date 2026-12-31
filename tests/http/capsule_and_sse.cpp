@@ -270,14 +270,13 @@ TEST(Ruvia, http_connect_udp_handshake_authority_and_field_matrix) {
 
 TEST(Ruvia, http_connect_udp_request_and_response_preparation) {
     using enum http_protocol_version;
-    http_response h1_r, h2_r, h2_p, body_r, unprep_r;
+    http_response h1_r, h2_r, h2_p, body_r;
     h1_r.status(http_status::created);
     h1_r.header("X-Proxy", "test");
-    auto prep1 = prepare_http_connect_udp_response(std::move(h1_r), http11);
-    ASSERT_TRUE(prep1 && prep1->header("capsule-protocol") == "?1" && prep1->header("x-proxy") == "test" && prep1->status() == http_status::switching_protocols);
-    const auto plan = prepare_http1_connect_udp_response_head(*prep1);
+    auto prep1 = prepare_http1_connect_udp_response(std::move(h1_r));
+    ASSERT_TRUE(prep1 && prep1->headers().header("capsule-protocol") == "?1" && prep1->headers().header("x-proxy") == "test" && prep1->status() == http_status::switching_protocols);
     http_response_head_buffer head;
-    ASSERT_TRUE(plan && append_http1_response_head(*prep1, head, *plan).has_value());
+    ASSERT_TRUE(append_http1_response_head(*prep1, head).has_value());
     EXPECT_TRUE(head.view().starts_with("HTTP/1.1 101 ") && head.view().find("Connection: Upgrade\r\n") != std::string_view::npos && head.view().find("Content-Length:") == std::string_view::npos && head.view().find("Transfer-Encoding:") == std::string_view::npos);
 
     h2_r.status(http_status::created);
@@ -290,7 +289,11 @@ TEST(Ruvia, http_connect_udp_request_and_response_preparation) {
         http_response inv;
         inv.status(http_status::ok);
         inv.header(name, val);
-        EXPECT_FALSE(prepare_http_connect_udp_response(std::move(inv), ver).has_value()) << name;
+        if (ver == http11) {
+            EXPECT_FALSE(prepare_http1_connect_udp_response(std::move(inv)).has_value()) << name;
+        } else {
+            EXPECT_FALSE(prepare_http_connect_udp_response(std::move(inv), ver).has_value()) << name;
+        }
     }
     for (const std::uint16_t st : {std::uint16_t{204}, std::uint16_t{205}, std::uint16_t{206}}) {
         http_response inv;
@@ -298,8 +301,7 @@ TEST(Ruvia, http_connect_udp_request_and_response_preparation) {
         EXPECT_FALSE(prepare_http_connect_udp_response(std::move(inv), http2).has_value());
     }
     body_r.body("forbidden");
-    unprep_r.status(http_status::ok);
-    EXPECT_TRUE(!prepare_http_connect_udp_response(std::move(body_r), http11).has_value() && prepare_http1_connect_udp_response_head(unprep_r) == tl::unexpected(http_response_head_error::invalid_message));
+    EXPECT_TRUE(!prepare_http1_connect_udp_response(std::move(body_r)).has_value() && prepare_http_connect_udp_response(http_response{}, http11) == tl::unexpected(http_connect_udp_error::invalid_response));
 
     std::array<char, 4096> buf{};
     const std::array req_f{http_header_view{"Capsule-Protocol", "?1"}, http_header_view{"X-Proxy", "test"}}, with_host{req_f[0], http_header_view{"Host", "[::1]:8443"}};

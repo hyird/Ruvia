@@ -81,8 +81,7 @@ std::optional<websocket_compression> parse_response_extension(std::string_view t
     }).empty();
 }
 
-template <typename fields_range>
-tl::expected<websocket_client_negotiation_result_view, error_type> validate(const fields_range& fields_value, std::string_view offered_subprotocols, const websocket_client_deflate_offer& offer, bool extended) {
+tl::expected<websocket_client_negotiation_result_view, error_type> validate(const http_header_range_view& fields_value, std::string_view offered_subprotocols, const websocket_client_deflate_offer& offer, bool extended) {
     websocket_client_negotiation_result_view result;
     std::size_t selected = 0;
     bool extensions_present = false;
@@ -258,11 +257,7 @@ websocket_client_negotiation::websocket_client_negotiation(websocket_client_nego
         fields_[field_count_++] = plan.static_extension_ != nullptr ? detail::http_header_access::make_static(plan.static_extension_->data(), extensions_header_name.size(), plan.static_extension_->size() - extensions_header_name.size()) : make_extension_field(plan);
     }
 }
-tl::expected<websocket_client_negotiation_result_view, error_type> websocket_client_negotiation::validate_fields(std::span<const http_header> fields_value) const {
-    return detail::validate_websocket_client_selection(*this, fields_value, false);
-}
-
-tl::expected<websocket_client_negotiation_result_view, error_type> websocket_client_negotiation::validate_fields(const http_header_block& fields_value) const {
+tl::expected<websocket_client_negotiation_result_view, error_type> websocket_client_negotiation::validate_fields(const http_header_range_view& fields_value) const {
     return detail::validate_websocket_client_selection(*this, fields_value, false);
 }
 
@@ -280,11 +275,7 @@ tl::expected<websocket_client_negotiation_result_view, error_type> validate_exte
 }
 
 namespace detail {
-tl::expected<websocket_client_negotiation_result_view, error_type> validate_websocket_client_selection(const websocket_client_negotiation& negotiation, std::span<const http_header> fields, bool extended) {
-    return validate(fields, negotiation.offered_subprotocols_, negotiation.deflate_, extended);
-}
-
-tl::expected<websocket_client_negotiation_result_view, error_type> validate_websocket_client_selection(const websocket_client_negotiation& negotiation, const http_header_block& fields, bool extended) {
+tl::expected<websocket_client_negotiation_result_view, error_type> validate_websocket_client_selection(const websocket_client_negotiation& negotiation, const http_header_range_view& fields, bool extended) {
     return validate(fields, negotiation.offered_subprotocols_, negotiation.deflate_, extended);
 }
 }  // namespace detail

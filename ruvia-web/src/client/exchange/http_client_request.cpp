@@ -30,7 +30,6 @@
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/capability_scope.h"
-#include "ruvia/detail/http_uri_host.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_client.h"

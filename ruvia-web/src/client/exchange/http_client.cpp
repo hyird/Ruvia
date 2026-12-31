@@ -26,7 +26,7 @@
 #include "ruvia/client_lifecycle.h"
 #include "ruvia/client_tls.h"
 #include "ruvia/detail/fnv1a.h"
-#include "ruvia/detail/http_uri_host.h"
+#include "ruvia/http_authority.h"
 #include "ruvia/http_client_redirect.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_message.h"

@@ -867,7 +867,7 @@ TEST(Ruvia, http3_frame_and_field_observers_report_received_wire_order) {
     }));
 
     using phase = ruvia::http_field_observation_phase;
-    using sec = ruvia::http3_field_section_kind;
+    using sec = ruvia::http_field_section;
     const auto hdr_end = std::ranges::find_if(obs.fields_, [](const auto& r) {
         return r.phase_ == phase::end;
     });
@@ -948,10 +948,17 @@ TEST(Ruvia, http3_datagrams_negotiation_ownership_and_errors) {
 }
 
 TEST(Ruvia, http3_origin_frame_advertising_budget_offer_and_drain) {
-    // 1. Initial, dynamic, empty, role-checked, and invalid ORIGIN.
+    // 1. Initial, dynamic, empty, role-checked, and invalid ORIGIN (and client opt-in gating).
+    {
+        constexpr std::array<std::string_view, 1> gated{"https://example.test"};
+        http3_peers default_off({.origins_ = gated});
+        http3_event_log off_log;
+        ASSERT_TRUE(default_off.to_client(off_log));
+        EXPECT_TRUE(off_log.origins_.empty());
+    }
     {
         constexpr std::array<std::string_view, 2> init{"https://example.test", "https://api.example.test:8443"};
-        http3_peers peers({.origins_ = init});
+        http3_peers peers({.origins_ = init}, {.receive_origin_advertisements_ = true});
         http3_event_log clog;
         ASSERT_TRUE(peers.to_client(clog));
         EXPECT_EQ(clog.origins_, (std::vector<std::vector<std::string>>{{"https://example.test", "https://api.example.test:8443"}}));
@@ -970,7 +977,7 @@ TEST(Ruvia, http3_origin_frame_advertising_budget_offer_and_drain) {
         constexpr std::array<std::string_view, 1> init{"https://initial.example.test"};
         constexpr std::array<std::string_view, 3> dyn{"https://example.test", "https://api.example.test:8443", "https://cdn.example.test"};
         constexpr auto budget = 3 + 2 * dyn.size() + dyn[0].size() + dyn[1].size() + dyn[2].size() + 2;
-        http3_peers peers({.settings_ = {.max_stream_output_bytes_ = budget}, .origins_ = init});
+        http3_peers peers({.settings_ = {.max_stream_output_bytes_ = budget}, .origins_ = init}, {.receive_origin_advertisements_ = true});
         ASSERT_EQ(peers.server_.submit_origin_advertisement(dyn), ruvia::http_submit_status::accepted);
         ASSERT_EQ(peers.server_.submit_origin_advertisement({}), ruvia::http_submit_status::accepted);
         http3_event_log clog;
@@ -996,7 +1003,7 @@ TEST(Ruvia, http3_origin_frame_advertising_budget_offer_and_drain) {
     }
     // 3. ORIGIN offer survives appends & earlier control ACK.
     {
-        http3_peers peers;
+        http3_peers peers({}, {.receive_origin_advertisements_ = true});
         http3_event_log clog;
         std::vector<http3_withheld_acknowledgement> withheld;
         ASSERT_TRUE(peers.to_client(clog, &withheld));
@@ -1018,7 +1025,7 @@ TEST(Ruvia, http3_origin_frame_advertising_budget_offer_and_drain) {
     }
     // 4. ORIGIN ACK skips GOAWAY between advertisements & drain waits for queued control output.
     {
-        http3_peers peers({.settings_ = {.max_stream_output_bytes_ = 3}});
+        http3_peers peers({.settings_ = {.max_stream_output_bytes_ = 3}}, {.receive_origin_advertisements_ = true});
         ASSERT_TRUE(peers.exchange_settings());
         ASSERT_EQ(peers.server_.submit_origin_advertisement({}), ruvia::http_submit_status::accepted);
         ruvia::http3_stream_output out;
@@ -1045,7 +1052,7 @@ TEST(Ruvia, http3_origin_frame_advertising_budget_offer_and_drain) {
         EXPECT_EQ(clog.origins_.size(), 3U);
     }
     {
-        http3_peers peers;
+        http3_peers peers({}, {.receive_origin_advertisements_ = true});
         ASSERT_TRUE(peers.exchange_settings());
         ASSERT_EQ(peers.server_.submit_origin_advertisement({}), ruvia::http_submit_status::accepted);
         EXPECT_FALSE(peers.server_.output_flushed(3));

@@ -304,11 +304,9 @@ bool binary_request_head_decoder::accept_header(std::string_view name, std::stri
     if (name.empty()) {
         return false;
     }
-    const auto record_pseudo = [&](http2_request_pseudo_header pseudo) noexcept {
-        if (event_.protocol_version_ == http_protocol_version::http2) {
-            assert(event_.pseudo_header_count_ < event_.pseudo_header_order_.size());
-            event_.pseudo_header_order_[event_.pseudo_header_count_++] = pseudo;
-        }
+    const auto record_pseudo = [&](http_request_pseudo_header pseudo) noexcept {
+        assert(event_.pseudo_header_count_ < event_.pseudo_header_order_.size());
+        event_.pseudo_header_order_[event_.pseudo_header_count_++] = pseudo;
     };
 
     if (name.front() == ':') {
@@ -321,7 +319,7 @@ bool binary_request_head_decoder::accept_header(std::string_view name, std::stri
             }
             event_.method_ = value;
             event_.known_method_ = classify_http_method(value);
-            record_pseudo(http2_request_pseudo_header::method);
+            record_pseudo(http_request_pseudo_header::method);
             return true;
         }
         if (name == ":protocol") {
@@ -329,7 +327,7 @@ bool binary_request_head_decoder::accept_header(std::string_view name, std::stri
                 return false;
             }
             event_.protocol_ = value;
-            record_pseudo(http2_request_pseudo_header::protocol);
+            record_pseudo(http_request_pseudo_header::protocol);
             return true;
         }
         if (name == ":scheme") {
@@ -337,7 +335,7 @@ bool binary_request_head_decoder::accept_header(std::string_view name, std::stri
                 return false;
             }
             event_.scheme_ = value;
-            record_pseudo(http2_request_pseudo_header::scheme);
+            record_pseudo(http_request_pseudo_header::scheme);
             return true;
         }
         if (name == ":authority") {
@@ -350,7 +348,7 @@ bool binary_request_head_decoder::accept_header(std::string_view name, std::stri
             }
             event_.authority_ = value;
             event_.has_authority_ = true;
-            record_pseudo(http2_request_pseudo_header::authority);
+            record_pseudo(http_request_pseudo_header::authority);
             return true;
         }
         if (name == ":path") {
@@ -359,7 +357,7 @@ bool binary_request_head_decoder::accept_header(std::string_view name, std::stri
             }
             event_.path_ = value;
             has_path_ = true;
-            record_pseudo(http2_request_pseudo_header::path);
+            record_pseudo(http_request_pseudo_header::path);
             return true;
         }
         return false;

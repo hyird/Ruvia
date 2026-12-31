@@ -8,7 +8,6 @@
 #include <utility>
 
 #include "ruvia/borrowed_text.h"
-#include "ruvia/detail/http_uri_host.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_field_syntax.h"
 #include "uri/http_uri_syntax.h"
@@ -116,7 +115,7 @@ struct http_client_redirect_authority final {
     return http_client_redirect_authority{
         .host_ = parsed_value->host(),
         .port_ = port,
-        .same_origin_ = target_scheme == origin.scheme() && port == origin.port() && detail::http_uri_host_equals(parsed_value->host(), origin.host()),
+        .same_origin_ = target_scheme == origin.scheme() && port == origin.port() && http_uri_host_equals(parsed_value->host(), origin.host()),
     };
 }
 

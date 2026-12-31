@@ -32,7 +32,7 @@ void http3_fingerprint_collector::observe_frame(const http3_frame_metadata& fram
 }
 
 void http3_fingerprint_collector::observe_field(const http3_field_metadata& field) noexcept {
-    if (field.section_ == http3_field_section_kind::header && finish_section(field, field.stream_id_ % 4 == 0, "pr")) {
+    if (field.section_ == http_field_section::header && finish_section(field, field.stream_id_ % 4 == 0, "pr")) {
         finish(fingerprint_.push_back('|') && detail::append_fingerprint_decimal(fingerprint_, *first_stream_) && fingerprint_.push_back('|') && fingerprint_.append(pseudo_headers_.view()));
     }
 }

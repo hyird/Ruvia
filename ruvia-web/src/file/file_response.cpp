@@ -151,11 +151,11 @@ public:
     }
 
     void set_body(http_response& response, std::uint64_t size, std::uint64_t offset, std::uint64_t length) {
-        response.file_body(std::move(path_), http_file_slice{.size_ = size, .offset_ = offset, .length_ = length}, identity_, std::move(opened_));
+        response.external_body(detail::make_response_file_external_body(std::move(path_), http_file_slice{.size_ = size, .offset_ = offset, .length_ = length}, identity_, std::move(opened_)));
     }
 
     void set_multipart_body(http_response& response, std::uint64_t size, http_multipart_byte_range_plan&& plan) {
-        response.multipart_file_body(std::move(path_), size, identity_, std::move(plan), std::move(opened_));
+        response.body(detail::make_multipart_file_body_sequence(std::move(path_), size, identity_, std::move(plan), std::move(opened_)));
     }
 
 private:
@@ -185,10 +185,10 @@ public:
             throw std::logic_error("static memory response slice is out of range");
         }
         if (offset == 0 && length == bytes_value.size()) {
-            response.file_representation_body(owner);
+            response.fixed_representation_body(owner);
         } else {
             // Do not pin an entire old file version to serve a small range.
-            response.file_representation_body(std::string(bytes_value.substr(static_cast<std::size_t>(offset), static_cast<std::size_t>(length))));
+            response.fixed_representation_body(std::string(bytes_value.substr(static_cast<std::size_t>(offset), static_cast<std::size_t>(length))));
         }
     }
 

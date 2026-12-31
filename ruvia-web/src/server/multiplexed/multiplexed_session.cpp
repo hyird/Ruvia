@@ -13,7 +13,6 @@
 #include "routing/route_stream_dispatch.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/detail/http_multiplexed_stream_access.h"
-#include "ruvia/detail/http_validated_trailers_access.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_protocol.h"
@@ -472,8 +471,7 @@ multiplexed_body_store_status multiplexed_request_stream_state::store_data(http_
 }
 
 bool multiplexed_request_stream_state::receive_message_end(http_stream_message_end_event& event) {
-    const auto budget = http_stream_event_access::trailer_budget(event);
-    if (http_validated_trailers_access::adopt_validated(trailers_, std::move(event).take_trailers(), budget) != http_request_trailer_status::accepted) {
+    if (trailers_.adopt_validated(std::move(event).take_validated_trailers()) != http_request_trailer_status::accepted) {
         return false;
     }
     mark_request_ended();
@@ -563,7 +561,7 @@ task<std::optional<multiplexed_file_read_limiter::slot>> multiplexed_file_read_l
 }
 
 response_file_source multiplexed_file_read_limiter::source(const http_response& response, multiplexed_stream_signal& signal) const {
-    const auto& stop = response.has_file_representation() ? signal.combined_stop_token(io_.stop_) : io_.stop_;
+    const auto& stop = response.has_external_body() ? signal.combined_stop_token(io_.stop_) : io_.stop_;
     return response_file_source(response, {io_.worker_, stop, io_.timeout_});
 }
 

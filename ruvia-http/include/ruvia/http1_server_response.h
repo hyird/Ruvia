@@ -195,6 +195,11 @@ private:
 // any other value returns invalid_message.
 [[nodiscard]] tl::expected<void, http_response_head_error> append_http1_response_head(const http_response& response, http_response_head_buffer& head, const http1_response_head_plan& plan, std::optional<std::time_t> generated_date = std::nullopt);
 
+// Serialize a validated HTTP/1.1 101 Switching Protocols response head into
+// caller-owned reusable scratch. Emits Date when absent and generated_date is
+// provided. Rejects heads exceeding the field section budget before modifying `head`.
+[[nodiscard]] tl::expected<void, http_response_head_error> append_http1_response_head(const http1_upgrade_response_head& response, http_response_head_buffer& head, std::optional<std::time_t> generated_date = std::nullopt);
+
 // Append only field lines; chunk delimiters belong to the caller. Inputs may
 // alias output. Allocation failure leaves the existing output bytes unchanged.
 void append_http1_response_trailers(std::string& output, const http_response_trailer_section& trailers);
@@ -414,13 +419,13 @@ private:
 // CONNECT's: its 2xx establishes a tunnel instead.
 [[nodiscard]] bool http1_request_offers_upgrade(const http_request& request) noexcept;
 
-// Makes `response` -- a head without content or framing fields -- the 101
-// (Switching Protocols) head after which an HTTP/1.1 connection carries the
-// protocol it names (RFC 9110 §7.8, §15.2.2): the response's own Upgrade
-// field, else the first protocol `request` offered, with the Upgrade
+// Builds a validated 101 (Switching Protocols) head from `response` -- a head
+// without content or framing fields -- after which an HTTP/1.1 connection
+// carries the protocol it names (RFC 9110 §7.8, §15.2.2): the response's own
+// Upgrade field, else the first protocol `request` offered, with the Upgrade
 // connection option added when missing. A request that offers no upgrade, a
 // protocol it did not offer, or content/framing fields return
-// http_response_head_error::invalid_message before `response` changes.
-[[nodiscard]] tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_upgrade_response_head(http_response& response, const http_request& request);
+// http_response_head_error::invalid_message.
+[[nodiscard]] tl::expected<http1_upgrade_response_head, http_response_head_error> prepare_http1_upgrade_response_head(const http_response& response, const http_request& request);
 
 }  // namespace ruvia

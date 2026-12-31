@@ -41,11 +41,6 @@ struct http3_frame_metadata final {
     std::uint64_t payload_length_{0};
 };
 
-enum class http3_field_section_kind : std::uint8_t {
-    header,
-    trailer,
-};
-
 // QPACK decoder facts for one received field section (RFC 9204), not
 // validated request or response fields. begin precedes the first field;
 // field follows QPACK decoding and precedes HTTP validation, including for a
@@ -55,7 +50,7 @@ enum class http3_field_section_kind : std::uint8_t {
 // decoder storage only for this callback; both are empty on begin and end.
 struct http3_field_metadata final {
     http_stream_id stream_id_{0};
-    http3_field_section_kind section_{http3_field_section_kind::header};
+    http_field_section section_{http_field_section::header};
     std::size_t field_index_{0};
     http_field_observation_phase phase_{http_field_observation_phase::begin};
     std::string_view name_{};

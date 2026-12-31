@@ -212,24 +212,24 @@ http_data_submit_result http2_connection::submit_data(http_stream_id stream_id, 
     return {consumed, complete ? http_data_submit_status::complete : http_data_submit_status::backpressured};
 }
 
-tl::expected<http_stream_request_head_event, http2_push_submit_error> http2_connection::submit_push_request(http_stream_id associated_stream_id, const http_request_head_view& request) {
+tl::expected<http_stream_request_head_event, http_submit_status> http2_connection::submit_push_request(http_stream_id associated_stream_id, const http_request_head_view& request) {
     auto& engine = *impl_;
     const auto native_id = detail::try_http2_stream_id(associated_stream_id);
     const auto* parent_value = native_id ? engine.streams_.find(*native_id) : nullptr;
     const auto promised_id = static_cast<std::uint32_t>(nghttp2_session_get_next_stream_id(engine.session_.get()));
     if (!native_id || engine.role_ != http_connection_role::server || !engine.peer_settings_.has_value() || engine.connection_error_ || engine.drain_.draining() || !parent_value || parent_value->is_aborted() || (*native_id & 1U) == 0 || !parent_value->message_.received_head() || parent_value->message_.is_connect() || parent_value->message_.send_ended() || promised_id > detail::http2_max_stream_id) {
-        return tl::unexpected(http2_push_submit_error::invalid_state);
+        return tl::unexpected(http_submit_status::invalid_state);
     }
     if (engine.peer_setting(NGHTTP2_SETTINGS_ENABLE_PUSH) == 0) {
-        return tl::unexpected(http2_push_submit_error::push_disabled);
+        return tl::unexpected(http_submit_status::peer_capability_unavailable);
     }
     detail::binary_request_plan plan(request);
     if (!plan.prepare_push(engine.outbound_field_limit(), engine.local_settings_.request_target_policy_)) {
-        return tl::unexpected(http2_push_submit_error::invalid_request);
+        return tl::unexpected(http_submit_status::invalid_message);
     }
     auto* stream = engine.streams_.create(promised_id);
     if (stream == nullptr) {
-        return tl::unexpected(http2_push_submit_error::stream_limit);
+        return tl::unexpected(http_submit_status::peer_stream_limit_reached);
     }
     std::optional<http_stream_request_head_event> head_event;
     try {

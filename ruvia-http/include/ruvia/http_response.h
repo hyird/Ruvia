@@ -11,20 +11,22 @@
 #include <type_traits>
 #include <utility>
 
+#include <tl/expected.hpp>
+
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_content_length.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_response_body.h"
+#include "ruvia/http_response_head_error.h"
 #include "ruvia/http_response_headers.h"
 #include "ruvia/http_status.h"
 #include "ruvia/outbound_bytes.h"
 
 namespace ruvia {
 
-namespace detail {
-struct http_response_access;
-}  // namespace detail
+class http_request;
+enum class http_connect_udp_error : std::uint8_t;
 
 // Composes one header block with one body. Header rules belong to
 // http_response_headers; this type only publishes body and headers together.
@@ -40,6 +42,7 @@ public:
     http_response& operator=(http_response&& other) noexcept;
 
     [[nodiscard]] http_status_code status() const noexcept;
+    [[nodiscard]] http_response_headers& headers() & noexcept RUVIA_LIFETIMEBOUND;
     [[nodiscard]] const http_response_headers& headers() const& noexcept RUVIA_LIFETIMEBOUND;
     [[nodiscard]] const http_response_headers& headers() const&& = delete;
     // Transfers the header block without copying field bytes. Status and body stay unchanged.
@@ -89,16 +92,16 @@ public:
     [[nodiscard]] std::uint64_t body_size() const noexcept {
         return body_.size();
     }
-    [[nodiscard]] std::optional<http_response_file_view> file_body() const& noexcept RUVIA_LIFETIMEBOUND;
-    [[nodiscard]] std::optional<http_response_file_view> file_body() const&& = delete;
-    [[nodiscard]] bool has_multipart_file_body() const noexcept;
+    [[nodiscard]] const http_external_body* external_body() const& noexcept RUVIA_LIFETIMEBOUND;
+    const http_external_body* external_body() const&& = delete;
+    [[nodiscard]] bool has_external_body() const noexcept;
     [[nodiscard]] bool has_sequence_body() const noexcept;
-    // A file, multipart file or explicit sequence requires segment traversal
-    // rather than body(), including when its representation length is zero.
+    // An external body or explicit sequence requires segment traversal rather
+    // than body(), including when its representation length is zero.
     [[nodiscard]] bool has_segmented_body() const noexcept;
-    // True for file bodies, bytes marked as a file representation, and
-    // sequences containing at least one file slice.
-    [[nodiscard]] bool has_file_representation() const noexcept;
+    // True for external bodies, sequences containing an external body, and
+    // bytes marked as a pre-framed fixed representation.
+    [[nodiscard]] bool has_fixed_representation() const noexcept;
     // Replaces the body with an empty head-metadata-only body describing a
     // HEAD representation, preserving headers and releasing previous body
     // resources. HEAD serialization keeps an explicit Content-Length and does
@@ -106,9 +109,8 @@ public:
     // clears it, and GET/other methods are unaffected.
     void mark_head_metadata_only() noexcept;
     [[nodiscard]] bool has_head_metadata_only() const noexcept;
-    // File segments retain their path and identity even when their length is
-    // zero. Empty byte bodies have no segments; multipart bodies retain their
-    // planned sequence of file ranges and boundary bytes. An index outside
+    // External segments retain their payload even when their length is zero.
+    // Empty byte bodies have no segments. An index outside
     // [0, body_segment_count()) throws std::out_of_range.
     [[nodiscard]] std::size_t body_segment_count() const noexcept;
     [[nodiscard]] http_response_body_segment_view body_segment(std::size_t index) const& RUVIA_LIFETIMEBOUND;
@@ -126,17 +128,13 @@ public:
     void static_body(static_bytes value) noexcept {
         body_.set_static(as_chars(value.view()));
     }
-    // Own bytes read from a file: all of it, a byte range, or a multipart
-    // byte-range payload of it. Unlike body(), the body remains a file
-    // representation, even when empty.
-    void file_representation_body(std::string&& value) noexcept;
+    // Own pre-framed bytes (such as cached static or multipart representations)
+    // whose representation is authoritative even when empty.
+    void fixed_representation_body(std::string&& value) noexcept;
     // The owner must keep the backing string alive and immutable.
-    void file_representation_body(std::shared_ptr<const std::string> value);
-    // Owns the path and the optional opened descriptor. Rvalue paths transfer
-    // their storage. Validation precedes body replacement; a rejected call
-    // releases the incoming descriptor.
-    void file_body(http_native_path_string file, http_file_slice slice, http_response_file_identity identity, http_response_file_descriptor opened = {});
-    void multipart_file_body(http_native_path_string file, http_content_length size, http_response_file_identity identity, http_multipart_byte_range_plan&& plan, http_response_file_descriptor opened = {});
+    void fixed_representation_body(std::shared_ptr<const std::string> value);
+    // Attach an opaque driver-owned body framed by length_ alone.
+    void external_body(http_external_body body);
     void content_range(http_content_range_spec range);
     void content_range_unsatisfied(http_content_length total);
     void add_vary_token(std::string_view token);
@@ -153,7 +151,6 @@ public:
 
 private:
     friend class editable_http_headers;
-    friend struct detail::http_response_access;
     friend struct detail::http_response_body_access;
     friend struct detail::http_response_header_batch_access;
 
@@ -184,6 +181,45 @@ public:
 private:
     http_status_code status_code_;
     std::span<const http_header_view> headers_;
+};
+
+class http1_upgrade_response_head;
+
+[[nodiscard]] tl::expected<http1_upgrade_response_head, http_response_head_error> prepare_http1_upgrade_response_head(const http_response& response, const http_request& request);
+[[nodiscard]] tl::expected<http1_upgrade_response_head, http_connect_udp_error> prepare_http1_connect_udp_response(http_response response);
+
+// Owned, bodyless HTTP/1.1 101 Switching Protocols response head, produced
+// only by dedicated protocol upgrade planners (prepare_http1_upgrade_response_head
+// and prepare_http1_connect_udp_response). Generic http_response stays strictly
+// final (200..599).
+class http1_upgrade_response_head final {
+public:
+    http1_upgrade_response_head(const http1_upgrade_response_head&) = delete;
+    http1_upgrade_response_head& operator=(const http1_upgrade_response_head&) = delete;
+    http1_upgrade_response_head(http1_upgrade_response_head&&) noexcept = default;
+    http1_upgrade_response_head& operator=(http1_upgrade_response_head&&) = delete;
+
+    [[nodiscard]] constexpr http_status_code status() const noexcept {
+        return http_status::switching_protocols;
+    }
+
+    [[nodiscard]] const http_response_headers& headers() const& noexcept RUVIA_LIFETIMEBOUND {
+        return headers_;
+    }
+    const http_response_headers& headers() const&& = delete;
+
+    [[nodiscard]] http_response_headers take_headers() && noexcept {
+        return std::move(headers_);
+    }
+
+private:
+    friend tl::expected<http1_upgrade_response_head, http_response_head_error> prepare_http1_upgrade_response_head(const http_response&, const http_request&);
+    friend tl::expected<http1_upgrade_response_head, http_connect_udp_error> prepare_http1_connect_udp_response(http_response);
+
+    explicit http1_upgrade_response_head(http_response_headers&& headers) noexcept :
+        headers_(std::move(headers)) {}
+
+    http_response_headers headers_;
 };
 
 }  // namespace ruvia

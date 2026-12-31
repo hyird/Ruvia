@@ -27,7 +27,7 @@
 namespace {
 
 using namespace ruvia::test::http2;
-using pseudo_header = ruvia::http2_request_pseudo_header;
+using pseudo_header = ruvia::http_request_pseudo_header;
 
 ruvia::http2_connection websocket_client_connection() {
     auto client = ruvia::http2_connection::client({});
@@ -124,6 +124,7 @@ struct wire_observation_log final {
     std::vector<ruvia::http2_frame_metadata> frames_;
     struct field final {
         std::uint64_t first_, frame_;
+        ruvia::http_field_section section_;
         std::size_t index_;
         std::string name_, value_;
     };
@@ -133,14 +134,14 @@ struct wire_observation_log final {
     static void frame(void* ctx, const ruvia::http2_frame_metadata& m) noexcept {
         static_cast<wire_observation_log*>(ctx)->frames_.push_back(m);
     }
-    static void header(void* ctx, const ruvia::http2_header_metadata& m) noexcept {
+    static void field(void* ctx, const ruvia::http2_field_metadata& m) noexcept {
         auto& log = *static_cast<wire_observation_log*>(ctx);
         if (m.phase_ == ruvia::http_field_observation_phase::begin) {
             ++log.begins_;
         } else if (m.phase_ == ruvia::http_field_observation_phase::end) {
             ++log.ends_;
         } else {
-            log.fields_.push_back({m.first_frame_observation_sequence_, m.frame_observation_sequence_, m.field_index_, std::string(m.name_), std::string(m.value_)});
+            log.fields_.push_back({m.first_frame_observation_sequence_, m.frame_observation_sequence_, m.section_, m.field_index_, std::string(m.name_), std::string(m.value_)});
         }
     }
 };
@@ -394,13 +395,24 @@ TEST(Ruvia, http2_drain_finish_client_and_error_contracts) {
         EXPECT_EQ(healthy.begin_drain(), ruvia::http_submit_status::accepted);
         EXPECT_EQ(healthy.begin_drain(), ruvia::http_submit_status::accepted);
         EXPECT_EQ(healthy.finish_drain(), ruvia::http_submit_status::accepted);
-        healthy.terminate(ruvia::http2_error_code::no_error);
         EXPECT_TRUE(healthy.drain_final() && healthy.drained());
+        healthy.terminate(ruvia::http2_error_code::no_error);
+        EXPECT_TRUE(healthy.drain_final() && !healthy.drained());
 
         auto failed = server_without_preface();
         EXPECT_EQ(feed_wire(failed, opening_wire() + settings_frame(setting_payload(ruvia::http2_setting_id::enable_connect_protocol, 2))), ruvia::http2_feed_status::protocol_failure);
         EXPECT_EQ(failed.begin_drain(), ruvia::http_submit_status::closed);
         EXPECT_EQ(failed.finish_drain(), ruvia::http_submit_status::closed);
+
+        auto failed_client = client_without_preface();
+        failed_client.terminate(ruvia::http2_error_code::protocol_error);
+        EXPECT_FALSE(failed_client.drained());
+        EXPECT_EQ(failed_client.submit_priority_update(1, {.urgency_ = 2}), ruvia::http_submit_status::closed);
+
+        http2_pair aligned;
+        EXPECT_EQ(aligned.server_.local_settings().max_concurrent_streams_, 128U);
+        ASSERT_TRUE(aligned.client_.peer_settings().has_value());
+        EXPECT_EQ(*aligned.client_.peer_settings(), *aligned.client_.peer_settings());
     }
 }
 
@@ -725,7 +737,7 @@ TEST(Ruvia, http2_receive_frame_metadata_settings_priority_fragments_and_rejecti
         off_log.drain(off);
         EXPECT_EQ(off_log.kinds_, is_server ? "R" : "");
 
-        auto on = is_server ? ruvia::http2_connection::server({.observers_ = {.receive_frame_metadata_ = true}}) : ruvia::http2_connection::client({.observers_ = {.receive_frame_metadata_ = true}});
+        auto on = is_server ? ruvia::http2_connection::server({.receive_frame_metadata_ = true}) : ruvia::http2_connection::client({.receive_frame_metadata_ = true});
         auto swire = (is_server ? client_preface(s_pay) : settings_frame(s_pay)) + make_frame(ruvia::http2_frame_type::settings, flag_ack, 0) + make_frame(ruvia::http2_frame_type::settings, 0, 0);
         ASSERT_EQ(on.feed(swire), ruvia::http2_feed_status::accepted);
         swire.assign(swire.size(), '#');
@@ -741,7 +753,7 @@ TEST(Ruvia, http2_receive_frame_metadata_settings_priority_fragments_and_rejecti
 
     // 2. Byte-by-byte framing publishes only on frame completion; padded+priority HEADERS precedes CONTINUATION.
     {
-        auto server = ruvia::http2_connection::server({.observers_ = {.receive_frame_metadata_ = true}});
+        auto server = ruvia::http2_connection::server({.receive_frame_metadata_ = true});
         metadata_log log;
         auto wire = client_preface();
         const auto s_end = wire.size();
@@ -758,7 +770,7 @@ TEST(Ruvia, http2_receive_frame_metadata_settings_priority_fragments_and_rejecti
         EXPECT_EQ(log.windows_[1].second, 11U);
     }
     for (const bool cont : {false, true}) {
-        auto server = ruvia::http2_connection::server({.observers_ = {.receive_frame_metadata_ = true}});
+        auto server = ruvia::http2_connection::server({.receive_frame_metadata_ = true});
         metadata_log log;
         const auto block = request_block("GET", "/metadata");
         const auto split = cont ? block.size() / 2 : block.size();
@@ -785,7 +797,7 @@ TEST(Ruvia, http2_receive_frame_metadata_settings_priority_fragments_and_rejecti
 
     // 3. Applied WINDOW_UPDATE only; rejected frames publish no metadata.
     {
-        auto server = ruvia::http2_connection::server({.observers_ = {.receive_frame_metadata_ = true}});
+        auto server = ruvia::http2_connection::server({.receive_frame_metadata_ = true});
         metadata_log log;
         ASSERT_EQ(feed_wire(server, client_preface() + make_frame(ruvia::http2_frame_type::headers, flag_end_headers | flag_end_stream, 3, request_block("GET", "/metadata"))), ruvia::http2_feed_status::accepted);
         log.drain(server);
@@ -815,7 +827,7 @@ TEST(Ruvia, http2_receive_frame_metadata_settings_priority_fragments_and_rejecti
         {window_update_frame(0, 0x7fffffffU), ruvia::http2_error_code::flow_control_error},
     }};
     for (const auto& [tail, err] : bad_cases) {
-        auto server = ruvia::http2_connection::server({.observers_ = {.receive_frame_metadata_ = true}});
+        auto server = ruvia::http2_connection::server({.receive_frame_metadata_ = true});
         EXPECT_EQ(feed_wire(server, client_preface() + tail), ruvia::http2_feed_status::protocol_failure);
         EXPECT_EQ(server.connection_error(), err);
         metadata_log log;
@@ -828,7 +840,7 @@ TEST(Ruvia, http2_wire_observers_preserve_raw_frames_hpack_and_extensions) {
     // 1. Raw SETTINGS, priority, and fragmented HPACK across 1/7/4096-byte fragments.
     for (const std::size_t frag : {std::size_t{1}, std::size_t{7}, std::size_t{4096}}) {
         wire_observation_log obs;
-        auto server = ruvia::http2_connection::server({.observers_ = {.frame_observer_ = &wire_observation_log::frame, .header_observer_ = &wire_observation_log::header, .context_ = &obs}});
+        auto server = ruvia::http2_connection::server({.observers_ = {.frame_observer_ = &wire_observation_log::frame, .field_observer_ = &wire_observation_log::field, .context_ = &obs}});
         std::string settings;
         append_setting(settings, 3, 17);
         append_setting(settings, 0xfafa, 123);
@@ -849,14 +861,26 @@ TEST(Ruvia, http2_wire_observers_preserve_raw_frames_hpack_and_extensions) {
         EXPECT_EQ(obs.frames_[3].priority_->stream_dependency_, 3U);
         EXPECT_EQ(obs.frames_[4].type_, ruvia::http2_frame_type::continuation);
         ASSERT_EQ(obs.fields_.size(), 8U);
-        EXPECT_TRUE(obs.fields_[3].name_ == ":authority" && obs.fields_[3].value_ == "www.example.com" && obs.fields_[3].first_ == 3U && obs.fields_[3].frame_ == 4U);
+        EXPECT_TRUE(obs.fields_[3].name_ == ":authority" && obs.fields_[3].value_ == "www.example.com" && obs.fields_[3].section_ == ruvia::http_field_section::header && obs.fields_[3].first_ == 3U && obs.fields_[3].frame_ == 4U);
         EXPECT_TRUE(obs.begins_ == 2U && obs.ends_ == 2U && !server.connection_error());
+    }
+    // 1b. Field observer classifies trailer sections separately from headers.
+    {
+        wire_observation_log obs;
+        auto server = ruvia::http2_connection::server({.observers_ = {.field_observer_ = &wire_observation_log::field, .context_ = &obs}});
+        const auto wire = client_preface() + make_frame(ruvia::http2_frame_type::headers, flag_end_headers, 1, request_block("POST", "/t")) + make_frame(ruvia::http2_frame_type::headers, flag_end_headers | flag_end_stream, 1, encode_headers({{"x-checksum", "abc"}}));
+        ASSERT_EQ(feed_wire(server, wire), ruvia::http2_feed_status::accepted);
+        drain_events(server);
+        ASSERT_FALSE(obs.fields_.empty());
+        EXPECT_EQ(obs.fields_.front().section_, ruvia::http_field_section::header);
+        EXPECT_EQ(obs.fields_.back().section_, ruvia::http_field_section::trailer);
+        EXPECT_EQ(obs.fields_.back().name_, "x-checksum");
     }
 
     // 2. Header observer sees extended CONNECT order even before semantic rejection.
     for (const bool malformed : {false, true}) {
         wire_observation_log obs;
-        auto server = ruvia::http2_connection::server({.observers_ = {.header_observer_ = &wire_observation_log::header, .context_ = &obs}});
+        auto server = ruvia::http2_connection::server({.observers_ = {.field_observer_ = &wire_observation_log::field, .context_ = &obs}});
         auto block = encode_headers({{":protocol", "websocket"}, {":path", "/chat"}, {":scheme", "https"}, {":authority", "example.test:443"}, {":method", "CONNECT"}});
         if (malformed) {
             ruvia::test::hpack_encoder::encode_header(block, ":method", "CONNECT");

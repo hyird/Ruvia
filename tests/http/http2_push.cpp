@@ -141,7 +141,7 @@ TEST(Ruvia, http2_push_lifecycle_cancellation_batch_reset_and_disabled_peer) {
         http2_pair disabled({.enable_push_ = false});
         const auto pid = disabled.send_request();
         drain_events(disabled.server_);
-        EXPECT_EQ(disabled.server_.submit_push_request(pid, {.authority_ = "example.test"}).error(), ruvia::http2_push_submit_error::push_disabled);
+        EXPECT_EQ(disabled.server_.submit_push_request(pid, {.authority_ = "example.test"}).error(), ruvia::http_submit_status::peer_capability_unavailable);
     }
     {
         http2_pair peers({.enable_push_ = true});
@@ -149,7 +149,7 @@ TEST(Ruvia, http2_push_lifecycle_cancellation_batch_reset_and_disabled_peer) {
         drain_events(peers.server_);
         const ruvia::http_request_head_view push{.authority_ = "example.test", .target_ = "/skip.css"};
         apply_peer_header_limit(peers.server_, 0);
-        EXPECT_TRUE(rejected_with(peers.server_.submit_push_request(pid, push), ruvia::http2_push_submit_error::invalid_request));
+        EXPECT_TRUE(rejected_with(peers.server_.submit_push_request(pid, push), ruvia::http_submit_status::invalid_message));
         EXPECT_FALSE(peers.server_.wants_write());
         apply_peer_header_limit(peers.server_, 1024);
         const auto c_id = peers.server_.submit_push_request(pid, push).value().stream_id();
@@ -362,7 +362,7 @@ TEST(Ruvia, http2_push_rejects_incomplete_connect_and_discards_after_goaway) {
     {
         http2_pair peers({.enable_push_ = true});
         ASSERT_EQ(feed_wire(peers.server_, make_frame(ruvia::http2_frame_type::headers, flag_end_stream, 1, request_block("GET", "/incomplete"))), ruvia::http2_feed_status::accepted);
-        EXPECT_EQ(peers.server_.submit_push_request(1, {.authority_ = "example.test", .target_ = "/a"}).error(), ruvia::http2_push_submit_error::invalid_state);
+        EXPECT_EQ(peers.server_.submit_push_request(1, {.authority_ = "example.test", .target_ = "/a"}).error(), ruvia::http_submit_status::invalid_state);
         ASSERT_EQ(feed_wire(peers.server_, make_frame(ruvia::http2_frame_type::continuation, flag_end_headers, 1)), ruvia::http2_feed_status::accepted);
         drain_events(peers.server_);
     }
@@ -371,7 +371,7 @@ TEST(Ruvia, http2_push_rejects_incomplete_connect_and_discards_after_goaway) {
         http2_pair peers({.enable_push_ = true});
         const auto cid = peers.send_request({.method_ = "CONNECT", .authority_ = "example.test:443"});
         ASSERT_TRUE(take_request_head(peers.server_).has_value());
-        EXPECT_EQ(peers.server_.submit_push_request(cid, {.authority_ = "example.test", .target_ = "/a"}).error(), ruvia::http2_push_submit_error::invalid_state);
+        EXPECT_EQ(peers.server_.submit_push_request(cid, {.authority_ = "example.test", .target_ = "/a"}).error(), ruvia::http_submit_status::invalid_state);
         EXPECT_EQ(feed_and_log(peers.client_, push_promise_frame(cid, 2, request_block("GET", "/pushed"))).log_.sequence_, "P");
 
         ASSERT_TRUE(peers.server_.submit_connect_response_head(cid, ruvia::http_response{}).has_value());

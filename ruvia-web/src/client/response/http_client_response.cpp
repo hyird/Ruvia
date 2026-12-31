@@ -30,7 +30,6 @@
 #include "ruvia/byte_view.h"
 #include "ruvia/capability_scope.h"
 #include "ruvia/decimal_text.h"
-#include "ruvia/detail/http_content_decode.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_response_head.h"
@@ -344,7 +343,7 @@ public:
     std::string_view output() const&& = delete;
 
     void clear_output() noexcept {
-        output_.clear_retaining_small(streamed_content_decoder::chunk_bytes);
+        output_.clear_retaining_small(http_content_coding_stack_decoder::chunk_bytes);
         output_reservation_.shrink_to(output_.capacity());
     }
 
@@ -362,7 +361,7 @@ public:
     }
 
     [[nodiscard]] std::size_t pump(std::string_view wire, bool wire_eof, std::size_t stop_at) {
-        std::array<char, streamed_content_decoder::chunk_bytes> scratch;
+        std::array<char, http_content_coding_stack_decoder::chunk_bytes> scratch;
         const auto initial = wire.size();
         while (output_.size() < stop_at) {
             if (wire.empty() && !has_pending_work()) {
@@ -412,7 +411,7 @@ private:
     http_client_in_flight_reservation output_reservation_;
     http_client_in_flight_reservation edge_reservation_;
     http_io_buffer output_;
-    std::optional<streamed_content_decoder> pipeline_;
+    std::optional<http_content_coding_stack_decoder> pipeline_;
 };
 
 void http_client_content_decoder_deleter::operator()(http_client_content_decoder* decoder) const noexcept {
@@ -692,7 +691,7 @@ const std::error_category& http_client_category() noexcept {
 
 namespace {
 
-constexpr std::size_t response_body_read_chunk_bytes = detail::streamed_content_decoder::chunk_bytes;
+constexpr std::size_t response_body_read_chunk_bytes = http_content_coding_stack_decoder::chunk_bytes;
 
 void check_response_operation_affinity(void* target) noexcept {
     const auto& state_value = *static_cast<const detail::http_client_response_state*>(target);

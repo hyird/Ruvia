@@ -179,8 +179,11 @@ namespace ruvia {
 
 http_submit_status http2_connection::submit_priority_update(http_stream_id stream_id, http_priority_fields fields_value) {
     auto& engine = *impl_;
+    if (engine.connection_error_) {
+        return http_submit_status::closed;
+    }
     const auto native_id = detail::try_http2_stream_id(stream_id);
-    if (!native_id || engine.role_ != http_connection_role::client || engine.connection_error_ || engine.drain_.draining() || *native_id == 0 || *native_id > detail::http2_max_stream_id || ((*native_id & 1U) == 0 && *native_id > engine.highest_peer_stream_id_)) {
+    if (!native_id || engine.role_ != http_connection_role::client || engine.drain_.draining() || *native_id == 0 || *native_id > detail::http2_max_stream_id || ((*native_id & 1U) == 0 && *native_id > engine.highest_peer_stream_id_)) {
         return http_submit_status::invalid_state;
     }
     std::array<char, 32> encoded{};
@@ -336,7 +339,7 @@ bool http2_connection::drain_final() const noexcept {
 }
 
 bool http2_connection::drained() const noexcept {
-    return drain_final() && impl_->streams_.size() == 0;
+    return !impl_->connection_error_ && drain_final() && impl_->streams_.size() == 0;
 }
 
 std::optional<http2_error_code> http2_connection::connection_error() const noexcept {

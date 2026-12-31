@@ -756,7 +756,7 @@ served_info serve_static(const ruvia::static_root_snapshot& root, std::string_vi
     served_info out;
     (void)ruvia::test::with_context(req, [&](ruvia::context& c) -> ruvia::task<void> {
         const auto r = co_await c.response().static_file(root, {.relative_path_ = path});
-        out = {r.status(), r.file_body().has_value(), std::string(r.body())};
+        out = {r.status(), r.has_external_body(), std::string(r.body())};
         c.response().set(ruvia::response::text("ok"));
     });
     return out;

@@ -155,7 +155,7 @@ http_data_submit_status binary_stream_state::check_data(std::size_t bytes, http_
 http_finish_status binary_stream_state::check_finish(bool with_trailers) const {
     const auto status = check_data(0, http_stream_end::end_stream);
     if (status == http_data_submit_status::expectation_pending) {
-        throw std::logic_error("HTTP stream is awaiting 100-continue");
+        return http_finish_status::expectation_pending;
     }
     if (status == http_data_submit_status::closed) {
         return http_finish_status::closed;

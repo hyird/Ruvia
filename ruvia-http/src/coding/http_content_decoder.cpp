@@ -18,7 +18,6 @@
 #include "coding/http_compression_codec.h"
 #include "fields/http_field_text.h"
 #include "ruvia/decimal_text.h"
-#include "ruvia/detail/http_content_decode.h"
 #include "ruvia/http_content_codec.h"
 
 namespace ruvia {
@@ -415,7 +414,9 @@ void http_decode_chain<source>::reset()
 
 template class http_decode_chain<decode_input::transfer>;
 
-streamed_content_decoder::streamed_content_decoder(std::span<const http_content_coding> codings, http_content_decode_options options, std::size_t max_ratio, void* context, resize_function resize) :
+}  // namespace detail
+
+http_content_coding_stack_decoder::http_content_coding_stack_decoder(std::span<const http_content_coding> codings, http_content_decode_options options, std::size_t max_ratio, void* context, resize_function resize) :
     options_(options),
     max_ratio_(max_ratio),
     reservation_(context),
@@ -424,19 +425,19 @@ streamed_content_decoder::streamed_content_decoder(std::span<const http_content_
     // With a shared budget, charge native state before the caller sizes
     // its output window against the remaining allowance.
     if (options.memory_ != nullptr) {
-        chain_ = std::make_unique<http_decode_chain<decode_input::streamed>>(codings, options);
+        chain_ = std::make_unique<detail::http_decode_chain<detail::decode_input::streamed>>(codings, options);
     } else {
         std::ranges::copy(codings, codings_.begin());
     }
 }
 
-streamed_content_decoder::~streamed_content_decoder() = default;
+http_content_coding_stack_decoder::~http_content_coding_stack_decoder() = default;
 
-std::span<char> streamed_content_decoder::window::prepare(std::span<char> scratch) const noexcept {
+std::span<char> http_content_coding_stack_decoder::window::prepare(std::span<char> scratch) const noexcept {
     return capacity_ >= scratch.size() ? std::span<char>(bytes_.get(), scratch.size()) : scratch;
 }
 
-std::string_view streamed_content_decoder::window::retain(std::string_view chunk, std::size_t limit, streamed_content_decoder& stream) {
+std::string_view http_content_coding_stack_decoder::window::retain(std::string_view chunk, std::size_t limit, http_content_coding_stack_decoder& stream) {
     if (chunk.data() == bytes_.get()) {
         return chunk;
     }
@@ -466,7 +467,7 @@ std::string_view streamed_content_decoder::window::retain(std::string_view chunk
     return {bytes_.get(), chunk.size()};
 }
 
-bool streamed_content_decoder::exceeds_ratio(std::size_t decoded) const noexcept {
+bool http_content_coding_stack_decoder::exceeds_ratio(std::size_t decoded) const noexcept {
     constexpr std::size_t grace_bytes = 1024 * 1024;
     if (decoded <= grace_bytes) {
         return false;
@@ -475,14 +476,14 @@ bool streamed_content_decoder::exceeds_ratio(std::size_t decoded) const noexcept
     return denominator <= (std::numeric_limits<std::size_t>::max)() / max_ratio_ && decoded > denominator * max_ratio_;
 }
 
-http_content_decode_result streamed_content_decoder::decode(std::string_view wire, std::span<char> scratch, std::size_t output_limit) {
+http_content_decode_result http_content_coding_stack_decoder::decode(std::string_view wire, std::span<char> scratch, std::size_t output_limit) {
     if (!chain_) {
-        chain_ = std::make_unique<http_decode_chain<decode_input::streamed>>(std::span(codings_).first(count_), options_);
+        chain_ = std::make_unique<detail::http_decode_chain<detail::decode_input::streamed>>(std::span(codings_).first(count_), options_);
     }
     return chain_->decode(wire, {scratch, output_limit, *this});
 }
 
-std::optional<http_content_decode_error> streamed_content_decoder::finish_input() noexcept {
+std::optional<http_content_decode_error> http_content_coding_stack_decoder::finish_input() noexcept {
     if (chain_) {
         const auto end = chain_->finish_input();
         if (const auto* failure = end.get_if<http_content_decode_failure>()) {
@@ -492,8 +493,8 @@ std::optional<http_content_decode_error> streamed_content_decoder::finish_input(
     return std::nullopt;
 }
 
-std::optional<http_content_decode_error> decode_content_layers(std::span<const http_content_coding> codings, std::string_view input, http_content_decode_options options, decoded_content_sink sink) {
-    http_decode_chain<decode_input::complete> chain(codings, options);
+std::optional<http_content_decode_error> decode_content_layers(std::span<const http_content_coding> codings, std::string_view input, http_content_decode_options options, http_decoded_content_sink sink) {
+    detail::http_decode_chain<detail::decode_input::complete> chain(codings, options);
     std::array<char, 16384> scratch;
     for (;;) {
         const auto step = chain.decode(input, scratch);
@@ -507,8 +508,6 @@ std::optional<http_content_decode_error> decode_content_layers(std::span<const h
         }
     }
 }
-
-}  // namespace detail
 
 struct http_content_decoder::impl_type final {
     impl_type(http_content_coding coding, http_content_decode_options options) :

@@ -297,7 +297,9 @@ tl::expected<void, http_connect_udp_error> validate_http_connect_udp_request(con
     const auto path = request.target_form() == http_request_target_form::absolute ? request.path() : request.target();
     return validate_http_connect_udp_request(request.protocol_version(), {.method_ = request.method(), .protocol_ = request.protocol(), .scheme_ = request.scheme(), .authority_ = request.authority().empty() ? detail::http_request_access::known_header(request, detail::http_field_kind::host) : request.authority(), .target_ = path, .headers_ = request.headers()}, target_policy);
 }
-tl::expected<http_response, http_connect_udp_error> prepare_http_connect_udp_response(http_response response, http_protocol_version version) {
+namespace {
+
+tl::expected<http_response, http_connect_udp_error> validate_connect_udp_response_common(http_response response, http_protocol_version version) {
     if (!detail::is_valid_http_protocol_version(version) || version == http_protocol_version::http10 || !response.status().is_successful() || forbids_capsule_protocol(response.status()) || detail::http_response_body_access::body(response).has_representation()) {
         return tl::unexpected(http_connect_udp_error::invalid_response);
     }
@@ -318,18 +320,26 @@ tl::expected<http_response, http_connect_udp_error> prepare_http_connect_udp_res
     if (found.capsule_protocol_ == capsule_protocol_state::absent) {
         response.header("Capsule-Protocol", "?1");
     }
-    if (version == http_protocol_version::http11) {
-        detail::http_response_access::set_switching_protocols_status(response);
-        response.header(detail::http_connection_field_name, detail::http_connection_upgrade_option);
-        response.header("Upgrade", "connect-udp");
-    }
     return response;
 }
-tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_connect_udp_response_head(const http_response& response) noexcept {
-    if (response.status() != http_status::switching_protocols || detail::http_response_body_access::body(response).has_representation() || !validate_http_connect_udp_response(http_protocol_version::http11, response.status(), response.headers()).has_value()) {
-        return tl::unexpected(http_response_head_error::invalid_message);
+
+}  // namespace
+
+tl::expected<http_response, http_connect_udp_error> prepare_http_connect_udp_response(http_response response, http_protocol_version version) {
+    if (version == http_protocol_version::http11) {
+        return tl::unexpected(http_connect_udp_error::invalid_response);
     }
-    return plan_http1_response_stream_head(plan_http_response_body(http_known_method::get, response.status()), http1_request_connection_plan::http11_close(), http1_message_framing::close_delimited());
+    return validate_connect_udp_response_common(std::move(response), version);
+}
+
+tl::expected<http1_upgrade_response_head, http_connect_udp_error> prepare_http1_connect_udp_response(http_response response) {
+    auto validated = validate_connect_udp_response_common(std::move(response), http_protocol_version::http11);
+    if (!validated) {
+        return tl::unexpected(validated.error());
+    }
+    validated->header(detail::http_connection_field_name, detail::http_connection_upgrade_option);
+    validated->header("Upgrade", "connect-udp");
+    return http1_upgrade_response_head(std::move(*validated).take_headers());
 }
 
 }  // namespace ruvia

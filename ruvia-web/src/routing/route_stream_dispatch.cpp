@@ -122,11 +122,13 @@ task<websocket_rejection> reject_request_stream_websocket(context& context_value
 http_response prepare_tunnel_upgrade_response_head(context& context_value, http_protocol_version version, tunnel_request_kind kind, const http_tunnel_route_config& config) {
     auto head_response = context_access::streaming_head(context_value);
     if (kind == tunnel_request_kind::connect_udp) {
-        auto negotiated = prepare_http_connect_udp_response(std::move(head_response), version);
-        if (!negotiated) {
-            throw std::invalid_argument("invalid CONNECT-UDP response metadata");
+        if (version != http_protocol_version::http11) {
+            auto negotiated = prepare_http_connect_udp_response(std::move(head_response), version);
+            if (!negotiated) {
+                throw std::invalid_argument("invalid CONNECT-UDP response metadata");
+            }
+            head_response = std::move(*negotiated);
         }
-        head_response = std::move(*negotiated);
     } else if (config.datagrams_ && head_response.status().is_successful()) {
         // RFC 9297 section 3.4: the route's protocol uses the Capsule Protocol,
         // so its successful response says so with exactly one ?1.

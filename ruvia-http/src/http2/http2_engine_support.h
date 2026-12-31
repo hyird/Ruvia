@@ -106,6 +106,7 @@ struct http2_engine_options final {
     bool enable_connect_protocol_{false};
     bool enable_push_{false};
     bool receive_origin_advertisements_{false};
+    bool receive_frame_metadata_{false};
 };
 
 class http2_stream_table final {
@@ -200,7 +201,7 @@ class http2_wire_observer final {
 public:
     explicit http2_wire_observer(const http2_observers& observers) noexcept :
         frame_observer_(observers.frame_observer_),
-        header_observer_(observers.header_observer_),
+        field_observer_(observers.field_observer_),
         context_(observers.context_) {}
 
     [[nodiscard]] bool observes_frames() const noexcept {
@@ -209,22 +210,23 @@ public:
 
     void on_begin_frame(const nghttp2_frame_hd& header) noexcept;
     void on_frame_payload_chunk(std::string_view chunk, bool complete) noexcept;
-    void on_begin_headers(std::uint32_t stream_id) noexcept;
+    void on_begin_headers(std::uint32_t stream_id, http_field_section section) noexcept;
     void on_header(std::string_view name, std::string_view value) noexcept;
     void on_end_headers() noexcept;
 
 private:
     void observe_frame_payload(std::string_view input) noexcept;
-    void emit_header(http_field_observation_phase phase, std::string_view name = {}, std::string_view value = {}) noexcept;
+    void emit_field(http_field_observation_phase phase, std::string_view name = {}, std::string_view value = {}) noexcept;
 
     http2_frame_observer frame_observer_{nullptr};
-    http2_header_observer header_observer_{nullptr};
+    http2_field_observer field_observer_{nullptr};
     void* context_{nullptr};
     http2_frame_metadata frame_{};
     std::uint64_t next_sequence_{0};
     std::uint64_t header_sequence_{0};
     std::size_t field_index_{0};
     std::uint32_t header_stream_{0};
+    http_field_section header_section_{http_field_section::header};
     bool observe_inbound_payload_{false};
     std::size_t payload_offset_{0};
     std::array<unsigned char, 6> scalar_{};

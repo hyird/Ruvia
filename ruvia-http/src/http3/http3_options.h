@@ -22,12 +22,10 @@ inline constexpr std::uint64_t max_http3_stream_id = (std::uint64_t{1} << 62) - 
 // credit; a standalone server uses the configured concurrency limit.
 struct http3_engine_options final {
     explicit http3_engine_options(const http3_client_options& options) noexcept :
-        http3_engine_options(options.settings_, options.observers_) {}
-
-    http3_engine_options(const http3_settings& settings, const http3_observers& observers) noexcept :
         role_(http_connection_role::client),
-        settings_(settings),
-        observers_(observers) {}
+        settings_(options.settings_),
+        observers_(options.observers_),
+        receive_origin_advertisements_(options.receive_origin_advertisements_) {}
 
     http3_engine_options(const http3_server_options& options, std::uint64_t initial_client_stream_limit) noexcept :
         role_(http_connection_role::server),
@@ -41,6 +39,7 @@ struct http3_engine_options final {
     const http3_settings& settings_;
     const http3_observers& observers_;
     bool enable_connect_protocol_{false};
+    bool receive_origin_advertisements_{false};
     std::span<const std::string_view> origins_{};
     std::uint64_t initial_client_stream_limit_{0};
 };

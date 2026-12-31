@@ -96,38 +96,23 @@ void check_response_body_moves(prepare_type&& prepare, inspect_type&& inspect) {
         }
         EXPECT_EQ(dst->header("X-Source"), "retained");
         inspect(*dst);
-        EXPECT_TRUE(src.headers().empty() && src.body_bytes().empty() && !src.file_body().has_value() && !src.has_multipart_file_body() && !src.has_sequence_body() && !src.has_segmented_body() && src.body_segment_count() == 0U && ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, src).content_length() == 0U);
+        EXPECT_TRUE(src.headers().empty() && src.body_bytes().empty() && !src.has_external_body() && !src.has_sequence_body() && !src.has_segmented_body() && src.body_segment_count() == 0U && ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, src).content_length() == 0U);
         src.body("source reused");
         EXPECT_EQ(src.body(), "source reused");
     }
 }
 
-std::size_t released_fds = 0;
-ruvia::http_response_file_descriptor::native_type last_released_fd = 0;
-
-void release_counted_fd(ruvia::http_response_file_descriptor::native_type value) noexcept {
-    ++released_fds;
-    last_released_fd = value;
-}
-
-struct reentrant_file_release final {
-    std::size_t releases_{0};
-    ruvia::http_response_file_descriptor* replacement_target_{nullptr};
-    ruvia::http_response_file_descriptor* replacement_source_{nullptr};
+struct tracked_external_payload final {
+    std::size_t* releases_{nullptr};
     http_response* rewritten_response_{nullptr};
+    int tag_{0};
 
-    ruvia::http_response_file_descriptor opened() & noexcept {
-        return {reinterpret_cast<ruvia::http_response_file_descriptor::native_type>(this), release};
-    }
-
-    static void release(ruvia::http_response_file_descriptor::native_type value) noexcept {
-        auto& rec = *reinterpret_cast<reentrant_file_release*>(value);
-        ++rec.releases_;
-        if (rec.replacement_target_ != nullptr) {
-            *rec.replacement_target_ = std::move(*rec.replacement_source_);
+    ~tracked_external_payload() {
+        if (releases_ != nullptr) {
+            ++*releases_;
         }
-        if (rec.rewritten_response_ != nullptr) {
-            rec.rewritten_response_->static_body(ruvia::static_text{"callback"});
+        if (rewritten_response_ != nullptr) {
+            rewritten_response_->static_body(ruvia::static_text{"callback"});
         }
     }
 };
@@ -455,7 +440,7 @@ TEST(Ruvia, response_shared_body_preserves_storage_length_and_representation) {
     response.body(cached);
     cached.reset();
     ASSERT_FALSE(lifetime.expired());
-    EXPECT_FALSE(response.has_head_metadata_only() || response.has_file_representation() || response.file_body());
+    EXPECT_FALSE(response.has_head_metadata_only() || response.has_fixed_representation() || response.has_external_body());
     ASSERT_EQ(response.body_segment_count(), 1U);
     EXPECT_EQ(response.body_segment(0).text().data(), data);
     EXPECT_EQ(static_cast<const void*>(response.body_segment(0).bytes().data()), static_cast<const void*>(data));
@@ -471,25 +456,25 @@ TEST(Ruvia, response_shared_body_preserves_storage_length_and_representation) {
     ASSERT_FALSE(lifetime.expired());
     EXPECT_EQ(bytes.text().data(), data);
     response.body(std::move(bytes));
-    EXPECT_TRUE(bytes.empty() && response.body().data() == data && !response.has_file_representation());
+    EXPECT_TRUE(bytes.empty() && response.body().data() == data && !response.has_fixed_representation());
     EXPECT_EQ(std::move(response).take_body(), std::string("a\0b", 3));
     EXPECT_TRUE(lifetime.expired());
 
     const auto file = std::make_shared<const std::string>("file bytes");
-    response.file_representation_body(file);
-    EXPECT_TRUE(response.has_file_representation() && !response.has_segmented_body() && response.body().data() == file->data());
+    response.fixed_representation_body(file);
+    EXPECT_TRUE(response.has_fixed_representation() && !response.has_segmented_body() && response.body().data() == file->data());
     const auto shared_file = response.shared_body();
     ASSERT_TRUE(shared_file);
     EXPECT_EQ(shared_file->text().data(), file->data());
     auto file_bytes = std::move(response).take_body_bytes();
-    EXPECT_TRUE(file_bytes.text().data() == file->data() && !response.has_file_representation());
-    response.file_representation_body(std::make_shared<const std::string>());
-    EXPECT_TRUE(response.has_file_representation() && response.body().empty());
+    EXPECT_TRUE(file_bytes.text().data() == file->data() && !response.has_fixed_representation());
+    response.fixed_representation_body(std::make_shared<const std::string>());
+    EXPECT_TRUE(response.has_fixed_representation() && response.body().empty());
 
     auto binary = std::make_shared<const std::vector<std::byte>>(32, std::byte{0xff});
     const std::weak_ptr binary_lifetime = binary;
     response.body(binary);
-    EXPECT_FALSE(response.has_file_representation());
+    EXPECT_FALSE(response.has_fixed_representation());
     EXPECT_EQ(response.body_bytes().data(), binary->data());
     ASSERT_NE(response.shared_body(), nullptr);
     std::optional<ruvia::shared_bytes> retained = *response.shared_body();
@@ -517,13 +502,13 @@ TEST(Ruvia, response_body_takes_owned_and_shared_byte_ranges_without_materializi
     check_response_body_moves([&](http_response& src) {
         src.body(ruvia::shared_bytes(owner, 1, 2));
     }, [&](const http_response& dst) {
-        EXPECT_TRUE(!dst.has_file_representation() && dst.body_bytes().data() == owner->data() + 1);
+        EXPECT_TRUE(!dst.has_fixed_representation() && dst.body_bytes().data() == owner->data() + 1);
         EXPECT_EQ(dst.body(), std::string_view("\0b", 2));
         const auto plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, dst);
         EXPECT_TRUE(plan.send_body() && plan.content_length() == 2U);
     });
     response.body(ruvia::shared_bytes(owner, owner->size(), 0));
-    EXPECT_TRUE(!response.has_file_representation() && response.body_segment_count() == 0U);
+    EXPECT_TRUE(!response.has_fixed_representation() && response.body_segment_count() == 0U);
     EXPECT_TRUE(std::move(response).take_body_bytes().empty());
     response.body(std::make_shared<const std::vector<std::byte>>());
     const auto empty = response.shared_body();
@@ -539,7 +524,7 @@ TEST(Ruvia, response_shared_body_rejects_invalid_owners_and_ranges_before_replac
     const std::shared_ptr<const std::string> unowned(std::shared_ptr<const std::string>{}, owner.get());
     const std::shared_ptr<const buffer> unowned_raw(std::shared_ptr<const buffer>{}, raw.get());
     http_response response;
-    response.file_representation_body(owner);
+    response.fixed_representation_body(owner);
     EXPECT_THROW(response.body(std::shared_ptr<const std::string>{}), std::invalid_argument);
     EXPECT_THROW(response.body(unowned), std::invalid_argument);
     EXPECT_THROW(response.body(unowned_raw), std::invalid_argument);
@@ -547,7 +532,7 @@ TEST(Ruvia, response_shared_body_rejects_invalid_owners_and_ranges_before_replac
     EXPECT_THROW(response.body(ruvia::shared_bytes(unowned, 0, 0)), std::invalid_argument);
     EXPECT_THROW(response.body(ruvia::shared_bytes(owner, 5, 0)), std::invalid_argument);
     EXPECT_THROW(response.body(ruvia::shared_bytes(raw, 1, (std::numeric_limits<std::size_t>::max)())), std::invalid_argument);
-    EXPECT_TRUE(response.has_file_representation() && response.body().data() == owner->data());
+    EXPECT_TRUE(response.has_fixed_representation() && response.body().data() == owner->data());
 }
 
 TEST(Ruvia, response_shared_body_reentrant_release_observes_committed_state) {
@@ -555,30 +540,29 @@ TEST(Ruvia, response_shared_body_reentrant_release_observes_committed_state) {
         http_response& response_;
         std::string bytes_{"cached"};
         ~cache_entry() {
-            EXPECT_TRUE(response_.body().empty() && !response_.has_file_representation());
+            EXPECT_TRUE(response_.body().empty() && !response_.has_fixed_representation());
             response_.static_body(ruvia::static_text{"callback"});
         }
     };
     http_response response;
     auto entry = std::make_shared<cache_entry>(response);
-    response.file_representation_body(std::shared_ptr<const std::string>(entry, &entry->bytes_));
+    response.fixed_representation_body(std::shared_ptr<const std::string>(entry, &entry->bytes_));
     entry.reset();
     EXPECT_EQ(std::move(response).take_body(), "cached");
     EXPECT_EQ(response.body(), "callback");
 }
 
-TEST(Ruvia, response_body_sequence_moves_preserve_order_file_snapshots_and_shared_ranges) {
-    const std::filesystem::path first("first.bin"), second("second.bin");
-    const auto identity = ruvia::http_response_file_identity::checked({11, 22, 33, 44}, 55);
-    reentrant_file_release descriptor;
+TEST(Ruvia, response_body_sequence_moves_preserve_order_external_bodies_and_shared_ranges) {
+    std::size_t releases = 0;
+    const auto second = std::make_shared<const int>(2);
     check_response_body_moves([&](http_response& src) {
         ruvia::response_body_sequence sequence;
         std::string prefix("start");
         sequence.append(prefix);
         prefix.front() = 'X';
-        sequence.append_file(first.native(), {10, 3, 4}, identity, descriptor.opened());
+        sequence.append_external({.length_ = 4, .payload_ = std::make_shared<const tracked_external_payload>(&releases, nullptr, 1)});
         sequence.append(ruvia::shared_bytes(std::make_shared<const std::string>("xa\0by", 5), 1, 3));
-        sequence.append_file(second.native(), {7, 7, 0}, ruvia::http_response_file_identity::unchecked());
+        sequence.append_external({.length_ = 0, .payload_ = second});
         sequence.append("end");
         ASSERT_EQ(sequence.segment_count(), 5U);
         EXPECT_EQ(sequence.size(), 15U);
@@ -591,30 +575,29 @@ TEST(Ruvia, response_body_sequence_moves_preserve_order_file_snapshots_and_share
         EXPECT_THROW((void)std::move(src).take_body(), std::logic_error);
         EXPECT_THROW((void)std::move(src).take_body_bytes(), std::logic_error);
     }, [&](const http_response& dst) {
-        EXPECT_TRUE(dst.has_segmented_body() && dst.has_sequence_body() && dst.has_file_representation());
-        EXPECT_FALSE(dst.has_head_metadata_only() || dst.has_multipart_file_body() || dst.file_body() || dst.shared_body());
+        EXPECT_TRUE(dst.has_segmented_body() && dst.has_sequence_body() && dst.has_external_body() && dst.has_fixed_representation());
+        EXPECT_FALSE(dst.has_head_metadata_only() || dst.external_body() != nullptr || dst.shared_body() != nullptr);
         EXPECT_TRUE(dst.body().empty() && dst.body_bytes().empty());
         ASSERT_EQ(dst.body_segment_count(), 5U);
         EXPECT_TRUE(dst.body_segment(0).text() == "start" && !dst.body_segment(0).shared());
-        const auto file = dst.body_segment(1);
-        ASSERT_TRUE(file.file() && file.file()->opened_file());
-        EXPECT_TRUE(file.bytes().empty() && !file.shared() && file.file()->native_path() == first.native());
-        EXPECT_TRUE(file.file()->size() == 10U && file.file()->offset() == 3U && file.file()->length() == 4U && file.file()->identity() == identity);
-        EXPECT_EQ(file.file()->opened_file()->native(), reinterpret_cast<ruvia::http_response_file_descriptor::native_type>(&descriptor));
+        const auto ext1 = dst.body_segment(1);
+        ASSERT_TRUE(ext1.is_external() && ext1.external() != nullptr);
+        EXPECT_TRUE(ext1.bytes().empty() && !ext1.shared() && ext1.external()->length_ == 4U);
+        EXPECT_EQ(static_cast<const tracked_external_payload*>(ext1.external()->payload_)->tag_, 1);
         const auto range = dst.body_segment(2);
         ASSERT_TRUE(range.shared());
         EXPECT_EQ(range.shared()->text(), std::string_view("a\0b", 3));
         EXPECT_EQ(range.text().data(), range.shared()->text().data());
-        const auto empty_file = dst.body_segment(3);
-        ASSERT_TRUE(empty_file.is_file());
-        EXPECT_TRUE(empty_file.file()->native_path() == second.native() && empty_file.file()->offset() == 7U && empty_file.file()->length() == 0U && !empty_file.file()->opened_file() && !empty_file.file()->identity().requires_validation());
+        const auto ext2 = dst.body_segment(3);
+        ASSERT_TRUE(ext2.is_external() && ext2.external() != nullptr);
+        EXPECT_TRUE(ext2.external()->length_ == 0U && ext2.external()->payload_ == second.get());
         EXPECT_EQ(dst.body_segment(4).text(), "end");
         EXPECT_THROW((void)dst.body_segment(5), std::out_of_range);
         const auto get = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, dst);
         const auto head = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::head, dst);
         EXPECT_TRUE(get.send_body() && !head.send_body() && get.content_length() == 15U && head.content_length() == 15U);
     });
-    EXPECT_EQ(descriptor.releases_, 2U);
+    EXPECT_EQ(releases, 2U);
 }
 
 TEST(Ruvia, response_body_sequence_memory_ranges_stay_segmented_and_cannot_be_tunnel_content) {
@@ -631,12 +614,12 @@ TEST(Ruvia, response_body_sequence_memory_ranges_stay_segmented_and_cannot_be_tu
     EXPECT_THROW(source.append_shared(owner, 1, (std::numeric_limits<std::size_t>::max)()), std::invalid_argument);
     source.append_shared(ruvia::shared_bytes(std::move(owner), 1, 8), 3, 5);
     ruvia::response_body_sequence sequence;
-    sequence.append_file(std::filesystem::path("retired").native(), {1, 0, 1}, ruvia::http_response_file_identity::unchecked());
+    sequence.append_external({.length_ = 1, .payload_ = std::make_shared<const int>(9)});
     sequence = std::move(source);
     EXPECT_TRUE(source.size() == 0U && source.segment_count() == 0U);
     http_response response;
     response.body(std::move(sequence));
-    EXPECT_TRUE(response.has_segmented_body() && response.has_sequence_body() && !response.has_file_representation());
+    EXPECT_TRUE(response.has_segmented_body() && response.has_sequence_body() && !response.has_fixed_representation());
     EXPECT_THROW((void)std::move(response).take_body_bytes(), std::logic_error);
     ASSERT_EQ(response.body_segment_count(), 3U);
     EXPECT_EQ(response.body_segment(0).text(), std::string_view("a\0b", 3));
@@ -650,7 +633,7 @@ TEST(Ruvia, response_body_sequence_memory_ranges_stay_segmented_and_cannot_be_tu
     ASSERT_TRUE(ruvia::http1_request_offers_upgrade(parser.request()));
     EXPECT_FALSE(ruvia::prepare_http1_upgrade_response_head(response, parser.request()));
     EXPECT_FALSE(ruvia::prepare_http1_connect_response_head(response, ruvia::http_protocol_version::http11));
-    EXPECT_FALSE(ruvia::prepare_http_connect_udp_response(std::move(response), ruvia::http_protocol_version::http11));
+    EXPECT_FALSE(ruvia::prepare_http1_connect_udp_response(std::move(response)));
     EXPECT_TRUE(retained.text().data() == cache + 4 && retained.text() == "cache");
 }
 
@@ -661,7 +644,7 @@ TEST(Ruvia, response_body_sequence_empty_is_a_fixed_representation_for_head) {
     http_response response;
     response.header("Content-Length", "42");
     response.body(std::move(sequence));
-    EXPECT_TRUE(response.has_sequence_body() && !response.has_file_representation() && response.body_segment_count() == 0U);
+    EXPECT_TRUE(response.has_sequence_body() && !response.has_fixed_representation() && response.body_segment_count() == 0U);
     EXPECT_THROW((void)response.body_segment(0), std::out_of_range);
     const auto head = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::head, response);
     EXPECT_FALSE(head.send_body());
@@ -673,162 +656,86 @@ TEST(Ruvia, response_body_sequence_empty_is_a_fixed_representation_for_head) {
     EXPECT_THROW((void)response.body_segment(0), std::out_of_range);
 }
 
-TEST(Ruvia, response_body_sequence_rejects_invalid_snapshots_and_length_overflow_atomically) {
-    const auto path = std::filesystem::path("range.bin").native();
-    const auto identity = ruvia::http_response_file_identity::unchecked();
+TEST(Ruvia, response_body_sequence_rejects_invalid_external_and_length_overflow_atomically) {
     constexpr auto maximum = (std::numeric_limits<std::uint64_t>::max)();
-    reentrant_file_release rejected;
+    std::size_t releases = 0;
+    const auto valid_payload = std::make_shared<const int>(7);
     ruvia::response_body_sequence sequence;
     sequence.append("x");
-    EXPECT_THROW(sequence.append_file({}, {}, identity), std::invalid_argument);
-    EXPECT_THROW(sequence.append_file(path + ruvia::http_native_path_char{} + path, {}, identity), std::invalid_argument);
-    EXPECT_THROW(sequence.append_file(path, {1, 2, 0}, identity), std::invalid_argument);
-    EXPECT_THROW(sequence.append_file(path, {maximum, maximum, 1}, identity, rejected.opened()), std::invalid_argument);
-    EXPECT_EQ(rejected.releases_, 1U);
-    sequence.append_file(path, {maximum, 1, maximum - 1}, identity);
+    EXPECT_THROW(sequence.append_external({.length_ = 1, .payload_ = nullptr}), std::invalid_argument);
+    sequence.append_external({.length_ = maximum - 1, .payload_ = valid_payload});
     EXPECT_THROW(sequence.append("y"), std::length_error);
-    EXPECT_THROW(sequence.append_file(path, {1, 0, 1}, identity, rejected.opened()), std::length_error);
-    EXPECT_EQ(rejected.releases_, 2U);
+    EXPECT_THROW(sequence.append_external({.length_ = 1, .payload_ = std::make_shared<const tracked_external_payload>(&releases)}), std::length_error);
+    EXPECT_EQ(releases, 1U);
     EXPECT_EQ(sequence.size(), maximum);
     ASSERT_EQ(sequence.segment_count(), 2U);
     EXPECT_EQ(sequence.segment(0).text(), "x");
-    const auto file = sequence.segment(1);
-    ASSERT_TRUE(file.file());
-    EXPECT_EQ(file.file()->length(), maximum - 1);
+    const auto ext = sequence.segment(1);
+    ASSERT_TRUE(ext.is_external() && ext.external() != nullptr);
+    EXPECT_TRUE(ext.external()->length_ == maximum - 1 && ext.external()->payload_ == valid_payload.get());
     http_response response;
     response.body(std::move(sequence));
     EXPECT_EQ(ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response).content_length(), maximum);
 }
 
-TEST(Ruvia, response_file_body_validation_identity_adoption_and_moves) {
-    const std::filesystem::path path("public-response.bin");
-    const auto unchecked = ruvia::http_response_file_identity::unchecked();
-    const auto checked = ruvia::http_response_file_identity::checked({11, 22, 33, 44}, 55);
-    EXPECT_TRUE(checked.modified_token() == 55U && checked != ruvia::http_response_file_identity::checked({11, 22, 33, 44}, 56));
+TEST(Ruvia, response_external_body_validation_adoption_and_moves) {
+    const auto p1 = std::make_shared<const int>(11);
+    const auto p2 = std::make_shared<const int>(22);
 
-    // Rejects invalid path/ranges/unowned shared_ptr without replacing existing body.
+    // Rejects invalid external payload / unowned shared_ptr without replacing existing body.
     http_response resp;
     resp.body("preserved");
     const std::string borrowed("borrowed");
     const std::shared_ptr<const std::string> unowned(std::shared_ptr<const std::string>{}, &borrowed);
-    EXPECT_THROW(resp.file_representation_body(unowned), std::invalid_argument);
-    EXPECT_THROW(resp.file_body({}, {10, 0, 10}, unchecked), std::invalid_argument);
-    EXPECT_THROW(resp.file_body(path.native(), {10, 8, 3}, unchecked), std::invalid_argument);
-    for (const auto bad : {std::numeric_limits<std::int64_t>::min(), std::int64_t{-1}}) {
-        EXPECT_THROW(resp.file_body(path.native(), {bad, 0, 0}, unchecked), std::invalid_argument);
-        EXPECT_THROW(resp.file_body(path.native(), {10, bad, 0}, unchecked), std::invalid_argument);
-        EXPECT_THROW(resp.file_body(path.native(), {10, 0, bad}, unchecked), std::invalid_argument);
-    }
-    EXPECT_TRUE(!resp.file_body() && resp.body() == "preserved");
+    EXPECT_THROW(resp.fixed_representation_body(unowned), std::invalid_argument);
+    EXPECT_THROW(resp.external_body({.length_ = 10, .payload_ = nullptr}), std::invalid_argument);
+    EXPECT_TRUE(!resp.has_external_body() && resp.body() == "preserved");
 
-    resp.file_body(path.native(), {16, 3, 7}, unchecked);
-    ASSERT_TRUE(resp.file_body() && std::filesystem::path(resp.file_body()->native_path()) == path && !resp.file_body()->identity().requires_validation());
+    resp.external_body({.length_ = 7, .payload_ = p1});
+    ASSERT_TRUE(resp.has_external_body() && resp.external_body() != nullptr);
+    EXPECT_TRUE(resp.external_body()->length_ == 7U && resp.external_body()->payload_.get() == p1.get() && resp.has_fixed_representation());
     EXPECT_THROW((void)std::move(resp).take_body(), std::logic_error);
-    ASSERT_TRUE(resp.file_body() && resp.file_body()->length() == 7U);
+    EXPECT_THROW((void)std::move(resp).take_body_bytes(), std::logic_error);
+    ASSERT_TRUE(resp.has_external_body() && resp.external_body()->length_ == 7U);
 
-    resp.file_body(std::filesystem::path("checked-response.bin").native(), {16, 3, 7}, checked);
-    EXPECT_THROW(resp.file_body(std::filesystem::path("invalid.bin").native(), {10, 8, 3}, checked), std::invalid_argument);
-    EXPECT_TRUE(resp.file_body() && resp.file_body()->identity() == checked && resp.file_body()->identity().requires_validation());
+    // Direct mutable headers() access works alongside fluent builders.
+    resp.headers().header("X-Direct", "yes");
+    EXPECT_EQ(resp.header("X-Direct"), "yes");
 
     std::string rep_bytes(4096, 'f');
     const auto* rep_ptr = rep_bytes.data();
-    resp.file_representation_body(std::move(rep_bytes));
+    resp.fixed_representation_body(std::move(rep_bytes));
     const auto taken_rep = std::move(resp).take_body();
-    EXPECT_TRUE(taken_rep.data() == rep_ptr && !resp.has_file_representation() && std::move(resp).take_body().empty());
+    EXPECT_TRUE(taken_rep.data() == rep_ptr && !resp.has_fixed_representation() && std::move(resp).take_body().empty());
 
-    // Adopts native path storage for both single and multipart file bodies.
-    for (const bool multipart : {false, true}) {
-        http_response r;
-        ruvia::http_native_path_string native(128, static_cast<ruvia::http_native_path_char>('f'));
-        const auto* const storage = native.data();
-        if (multipart) {
-            auto plan = ruvia::make_http_multipart_byte_range_plan(ruvia::resolve_http_byte_range_set("bytes=0-1,4-5", 10), 10, "text/plain", "b");
-            r.multipart_file_body(std::move(native), 10, checked, std::move(plan));
-        } else {
-            r.file_body(std::move(native), {10, 2, 4}, checked);
-        }
-        EXPECT_THROW((void)std::move(r).take_body_bytes(), std::logic_error);
-        ASSERT_TRUE(r.file_body().has_value());
-        EXPECT_TRUE(r.has_segmented_body() && !r.has_sequence_body() && r.file_body()->native_path_c_str() == storage && r.file_body()->identity() == checked && r.has_multipart_file_body() == multipart);
-    }
-
-    // Moves preserve both non-empty and empty file ranges as segments and leave source reusable.
+    // Moves preserve both non-empty and empty external bodies as segments and leave source reusable.
     check_response_body_moves([&](http_response& s) {
-        s.file_body(path.native(), {23, 4, 9}, checked);
+        s.external_body({.length_ = 9, .payload_ = p2});
     }, [&](const http_response& t) {
-        ASSERT_TRUE(t.file_body().has_value());
-        EXPECT_TRUE(std::filesystem::path(t.file_body()->native_path()) == path && t.file_body()->size() == 23U && t.file_body()->offset() == 4U && t.file_body()->length() == 9U && t.file_body()->identity() == checked && t.body_bytes().empty() && t.body_segment_count() == 1U);
+        ASSERT_TRUE(t.has_external_body() && t.external_body() != nullptr);
+        EXPECT_TRUE(t.external_body()->length_ == 9U && t.external_body()->payload_.get() == p2.get() && t.body_bytes().empty() && t.body_segment_count() == 1U);
     });
-    for (const std::uint64_t size : {std::uint64_t{0}, std::uint64_t{23}}) {
-        check_response_body_moves([&](http_response& s) {
-            s.file_body(path.native(), {size, size, 0}, checked);
-        }, [&](const http_response& t) {
-            ASSERT_EQ(t.body_segment_count(), 1U);
-            const auto seg = t.body_segment(0);
-            ASSERT_TRUE(seg.is_file() && seg.bytes().empty() && seg.file() != nullptr);
-            EXPECT_TRUE(seg.file()->size() == size && seg.file()->offset() == size && seg.file()->length() == 0U && seg.file()->identity() == checked && ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, t).content_length() == 0U);
-        });
-    }
+    check_response_body_moves([&](http_response& s) {
+        s.external_body({.length_ = 0, .payload_ = p1});
+    }, [&](const http_response& t) {
+        ASSERT_EQ(t.body_segment_count(), 1U);
+        const auto seg = t.body_segment(0);
+        ASSERT_TRUE(seg.is_external() && seg.bytes().empty() && seg.external() != nullptr);
+        EXPECT_TRUE(seg.external()->length_ == 0U && seg.external()->payload_ == p1.get() && ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, t).content_length() == 0U);
+    });
 }
 
-TEST(Ruvia, response_file_opened_handle_ownership_and_reentrant_retirement) {
-    released_fds = 0;
-    const auto path = std::filesystem::path("opened-response.bin");
-    const auto id = ruvia::http_response_file_identity::checked({1, 2, 3, 4});
+TEST(Ruvia, response_external_body_lifetime_and_reentrant_retirement) {
+    std::size_t prev_releases = 0, inc_releases = 0;
     {
         http_response src, dst;
-        src.file_body(path.native(), {16, 0, 16}, id, ruvia::http_response_file_descriptor(7, &release_counted_fd));
-        ASSERT_TRUE(src.file_body() && src.file_body()->opened_file() != nullptr);
-        EXPECT_EQ(src.file_body()->opened_file()->native(), ruvia::http_response_file_descriptor::native_type{7});
+        src.external_body({.length_ = 1, .payload_ = std::make_shared<const tracked_external_payload>(&inc_releases, nullptr, 1)});
+        src.header("X-Source", "retained");
+        dst.external_body({.length_ = 1, .payload_ = std::make_shared<const tracked_external_payload>(&prev_releases, &src, 2)});
         dst = std::move(src);
-        EXPECT_TRUE(released_fds == 0U && !src.file_body());
-        dst.body("replaced");
-        EXPECT_TRUE(released_fds == 1U && last_released_fd == ruvia::http_response_file_descriptor::native_type{7});
-        EXPECT_THROW(dst.file_body(path.native(), {10, 8, 3}, id, ruvia::http_response_file_descriptor(8, &release_counted_fd)), std::invalid_argument);
-        EXPECT_TRUE(released_fds == 2U && dst.body() == "replaced");
-        dst.file_body(path.native(), {16, 0, 16}, id);
-        EXPECT_TRUE(dst.file_body() && dst.file_body()->opened_file() == nullptr);
-        dst.file_body(path.native(), {16, 0, 16}, id, ruvia::http_response_file_descriptor(9, &release_counted_fd));
+        EXPECT_TRUE(prev_releases == 1U && inc_releases == 0U && dst.has_external_body() && dst.header("X-Source") == "retained" && src.body() == "callback" && !src.header("X-Source"));
     }
-    EXPECT_TRUE(released_fds == 3U && last_released_fd == ruvia::http_response_file_descriptor::native_type{9});
-
-    // Reentrant move-assignment: callback replaces target, detaches source, or rewrites source response.
-    {
-        reentrant_file_release prev, inc, repl;
-        {
-            auto target = prev.opened(), source = inc.opened(), next = repl.opened();
-            prev.replacement_target_ = &target;
-            prev.replacement_source_ = &next;
-            target = std::move(source);
-            EXPECT_TRUE(!source && !next && target.native() == reinterpret_cast<ruvia::http_response_file_descriptor::native_type>(&repl) && prev.releases_ == 1U && inc.releases_ == 1U && repl.releases_ == 0U);
-        }
-        EXPECT_TRUE(prev.releases_ == 1U && inc.releases_ == 1U && repl.releases_ == 1U);
-    }
-    {
-        reentrant_file_release prev, inc;
-        {
-            auto target = prev.opened(), source = inc.opened();
-            ruvia::http_response_file_descriptor empty;
-            prev.replacement_target_ = &source;
-            prev.replacement_source_ = &empty;
-            target = std::move(source);
-            EXPECT_TRUE(!source && target.native() == reinterpret_cast<ruvia::http_response_file_descriptor::native_type>(&inc) && prev.releases_ == 1U && inc.releases_ == 0U);
-        }
-        EXPECT_TRUE(prev.releases_ == 1U && inc.releases_ == 1U);
-    }
-    {
-        reentrant_file_release prev, inc;
-        {
-            http_response src, dst;
-            src.file_body(path.native(), {1, 0, 1}, ruvia::http_response_file_identity::unchecked(), inc.opened());
-            src.header("X-Source", "retained");
-            dst.file_body(path.native(), {1, 0, 1}, ruvia::http_response_file_identity::unchecked(), prev.opened());
-            prev.rewritten_response_ = &src;
-            dst = std::move(src);
-            EXPECT_TRUE(prev.releases_ == 1U && inc.releases_ == 0U && dst.file_body().has_value() && dst.header("X-Source") == "retained" && src.body() == "callback" && !src.header("X-Source"));
-        }
-        EXPECT_TRUE(prev.releases_ == 1U && inc.releases_ == 1U);
-    }
+    EXPECT_TRUE(prev_releases == 1U && inc_releases == 1U);
 }
 
 TEST(Ruvia, outbound_bytes_shared_owners_survive_moves_and_release_on_extraction) {

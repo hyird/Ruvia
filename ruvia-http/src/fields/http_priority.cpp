@@ -10,8 +10,8 @@
 #include <string_view>
 #include <variant>
 
+#include "fields/http_advertisement_payload.h"
 #include "fields/http_sf_parser.h"
-#include "ruvia/http2_frame.h"
 #include "ruvia/http_header_views.h"
 
 namespace ruvia {
@@ -125,11 +125,11 @@ tl::expected<http_priority_update, http_priority_error> decode_http2_priority_up
     }
     return http_priority_update{id, (id & 1U) == 0, *fields_value};
 }
-tl::expected<std::size_t, http_priority_error> encode_http2_priority_update(mutable_byte_view output, std::uint32_t id, http_priority_fields fields_value) noexcept {
-    if (!id || id > 0x7fffffffU) {
+tl::expected<std::size_t, http_priority_error> encode_http2_priority_update(mutable_byte_view output, http_stream_id id, http_priority_fields fields_value) noexcept {
+    if (!id || id > detail::http2_max_stream_id) {
         return tl::unexpected(http_priority_error::invalid_value);
     }
-    constexpr auto prefix_bytes = http2_frame_header_bytes + http2_priority_target_bytes;
+    constexpr auto prefix_bytes = detail::http2_wire_frame_header_bytes + http2_priority_target_bytes;
     if (output.size() < prefix_bytes) {
         return tl::unexpected(http_priority_error::output_too_small);
     }
@@ -137,9 +137,10 @@ tl::expected<std::size_t, http_priority_error> encode_http2_priority_update(muta
     if (!length) {
         return tl::unexpected(length.error());
     }
-    (void)encode_http2_frame_header(output.first(http2_frame_header_bytes), static_cast<std::uint32_t>(http2_priority_target_bytes + *length), http2_frame_type::priority_update, 0, 0);
+    detail::write_http2_wire_frame_header(output.first(detail::http2_wire_frame_header_bytes), static_cast<std::uint32_t>(http2_priority_target_bytes + *length), 0x10, 0, 0);
+    const auto target_id = static_cast<std::uint32_t>(id);
     for (std::size_t index = 0; index < http2_priority_target_bytes; ++index) {
-        output[http2_frame_header_bytes + index] = static_cast<std::byte>((id >> (24 - 8 * index)) & 0xffU);
+        output[detail::http2_wire_frame_header_bytes + index] = static_cast<std::byte>((target_id >> (24 - 8 * index)) & 0xffU);
     }
     return prefix_bytes + *length;
 }

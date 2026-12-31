@@ -398,13 +398,15 @@ std::variant<bool, task<bool>> response_file_source::open_first() {
     }
     first_file_opened_ = true;
     for (auto index = next_segment_; index < segment_count_; ++index) {
-        if (const auto segment = response_.body_segment(index); const auto* file = segment.file()) {
-            select_file(*file);
-            if (index == next_segment_) {
-                ++next_segment_;
-                range_remaining_ = file->length();
+        if (const auto segment = response_.body_segment(index); const auto* external = segment.external()) {
+            if (const auto file = extract_response_file_view(*external)) {
+                select_file(*file);
+                if (index == next_segment_) {
+                    ++next_segment_;
+                    range_remaining_ = file->length();
+                }
+                return fill(0, file->length() == 0);
             }
-            return fill(0, file->length() == 0);
         }
     }
     return true;
@@ -434,7 +436,7 @@ task<response_body_chunk> response_file_source::next(std::size_t max_bytes, oper
     // A body that opens with in-memory bytes (a multipart boundary) still has
     // its first file range validated before anything is yielded. A body that
     // opens with a file validates it on the read that yields its first chunk.
-    if (!first_file_opened_ && next_segment_ < segment_count_ && !response_.body_segment(next_segment_).is_file()) {
+    if (!first_file_opened_ && next_segment_ < segment_count_ && !response_.body_segment(next_segment_).is_external()) {
         auto opened = open_first();
         const auto* ready = std::get_if<bool>(&opened);
         if (!(ready != nullptr ? *ready : co_await std::move(std::get<task<bool>>(opened)))) {
@@ -457,7 +459,12 @@ task<response_body_chunk> response_file_source::next(std::size_t max_bytes, oper
             co_return response_body_chunk::end();
         }
         const auto segment = response_.body_segment(next_segment_++);
-        if (const auto* file = segment.file()) {
+        if (const auto* external = segment.external()) {
+            const auto file = extract_response_file_view(*external);
+            if (!file) {
+                failure_.emplace(response_file_failure::read_failed(std::make_error_code(std::errc::invalid_argument)));
+                co_return response_body_chunk::failed();
+            }
             select_file(*file);
             range_remaining_ = file->length();
             // Empty files still complete a range: validate their snapshot
@@ -505,7 +512,7 @@ void response_file_source::release_buffer() noexcept {
 }
 
 bool response_file_source::file_io_pending() const noexcept {
-    return range_remaining_ != 0 || (next_segment_ < segment_count_ && response_.body_segment(next_segment_).is_file());
+    return range_remaining_ != 0 || (next_segment_ < segment_count_ && response_.body_segment(next_segment_).is_external());
 }
 
 bool response_file_source::file_bytes_pending() const noexcept {
@@ -516,8 +523,8 @@ bool response_file_source::file_bytes_pending() const noexcept {
     // empty in-memory segments.
     for (auto index = next_segment_; index < segment_count_; ++index) {
         const auto segment = response_.body_segment(index);
-        if (const auto* file = segment.file()) {
-            if (file->length() != 0) {
+        if (const auto* external = segment.external()) {
+            if (external->length_ != 0) {
                 return true;
             }
         } else if (!segment.bytes().empty()) {

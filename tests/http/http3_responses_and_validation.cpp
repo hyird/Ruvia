@@ -1005,7 +1005,7 @@ TEST(RuviaHttpPublicApi, http3_fingerprint_collector_formats_settings_and_pseudo
     collector.observe_field({.stream_id_ = 0, .phase_ = phase::begin});
     collector.observe_field({.stream_id_ = 4, .phase_ = phase::field, .name_ = ":authority"});
     collector.observe_field({.stream_id_ = 4, .phase_ = phase::end});
-    collector.observe_field({.stream_id_ = 0, .section_ = ruvia::http3_field_section_kind::trailer, .phase_ = phase::end});
+    collector.observe_field({.stream_id_ = 0, .section_ = ruvia::http_field_section::trailer, .phase_ = phase::end});
     collector.observe_field({.stream_id_ = 0, .phase_ = phase::field, .name_ = ":method"});
     collector.observe_field({.stream_id_ = 0, .phase_ = phase::end});
     EXPECT_EQ(std::move(collector).take_fingerprint(), "|0|m");

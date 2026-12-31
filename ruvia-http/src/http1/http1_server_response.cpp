@@ -58,10 +58,10 @@ inline constexpr std::string_view content_length_name = "Content-Length";
     }
 }
 
-void emit_response_head(const http_response& response, http_raw_wire_sink& sink_value, http_status_code response_status, std::string_view reason_phrase, std::string_view date_header, bool emit_chunked_transfer_encoding, std::string_view content_length_value) noexcept {
+void emit_response_head(const http_response_headers& headers, http_raw_wire_sink& sink_value, http_status_code response_status, std::string_view reason_phrase, std::string_view date_header, bool emit_chunked_transfer_encoding, std::string_view content_length_value) noexcept {
     emit_http1_status_line(sink_value, response_status, reason_phrase);
 
-    for (const auto& header : response.headers()) {
+    for (const auto& header : headers) {
         const auto known_bit = http_response_header_access::known_bit(header);
         // HTTP/1 framing belongs exclusively to http1_response_head_plan: the
         // handler's Content-Length and Transfer-Encoding (only ever the
@@ -72,7 +72,7 @@ void emit_response_head(const http_response& response, http_raw_wire_sink& sink_
         emit_http1_field_line(sink_value, header.name(), header.value());
     }
 
-    const auto known_bits = response_known_header_bits(response);
+    const auto known_bits = http_response_header_state_access::known_bits(headers);
     if ((known_bits & response_header_date) == 0 && !date_header.empty()) {
         sink_value.append(date_header);
     }
@@ -192,7 +192,50 @@ tl::expected<void, http_response_head_error> append_http1_response_head(const ht
 
     head.append_generated(head_budget.bytes(), [&](char* cursor_value) noexcept {
         detail::http_raw_wire_sink sink_value(cursor_value);
-        detail::emit_response_head(response, sink_value, response_status, reason_phrase, date_header, emit_chunked_transfer_encoding, content_length_value);
+        detail::emit_response_head(response.headers(), sink_value, response_status, reason_phrase, date_header, emit_chunked_transfer_encoding, content_length_value);
+        detail::check_http_wire_end(sink_value.position(), cursor_value + head_budget.bytes());
+    });
+    return {};
+}
+
+tl::expected<void, http_response_head_error> append_http1_response_head(const http1_upgrade_response_head& response, http_response_head_buffer& head, std::optional<std::time_t> generated_date) {
+    const auto& headers = response.headers();
+    const auto known_bits = detail::http_response_header_state_access::known_bits(headers);
+    if ((known_bits & (detail::response_header_content_length | detail::response_header_transfer_encoding)) != 0) {
+        return tl::unexpected(http_response_head_error::invalid_message);
+    }
+    const auto reason_phrase = http_reason_phrase(http_status::switching_protocols);
+    std::array<char, detail::http_date_header_line_size> date_storage{};
+    const auto date_header = (known_bits & detail::response_header_date) == 0 ? detail::format_http_date_header_line(date_storage, generated_date) : std::string_view{};
+
+    http_field_section_budget head_budget;
+    if (!head_budget.add(detail::http1_status_line_size(reason_phrase))) {
+        return tl::unexpected(http_response_head_error::invalid_message);
+    }
+    detail::http_connection_options connection_options;
+    http_upgrade_protocols upgrade_protocols;
+    for (const auto& header : headers) {
+        const auto known_bit = detail::http_response_header_access::known_bit(header);
+        if (!detail::is_valid_http1_emitted_response_header(known_bit, header.value(), false, connection_options, upgrade_protocols)) {
+            return tl::unexpected(http_response_head_error::invalid_message);
+        }
+        if (!head_budget.add_field(header.name(), header.value())) {
+            return tl::unexpected(http_response_head_error::invalid_message);
+        }
+    }
+    if (connection_options.close() || !connection_options.upgrade() || !upgrade_protocols.has_protocol() || !detail::http_response_upgrade_pair_valid(connection_options, upgrade_protocols)) {
+        return tl::unexpected(http_response_head_error::invalid_message);
+    }
+    if (!date_header.empty() && !detail::charge_http1_wire_field(head_budget, date_header.size())) {
+        return tl::unexpected(http_response_head_error::invalid_message);
+    }
+    if (!head_budget.add(2)) {
+        return tl::unexpected(http_response_head_error::invalid_message);
+    }
+
+    head.append_generated(head_budget.bytes(), [&](char* cursor_value) noexcept {
+        detail::http_raw_wire_sink sink_value(cursor_value);
+        detail::emit_response_head(headers, sink_value, http_status::switching_protocols, reason_phrase, date_header, false, {});
         detail::check_http_wire_end(sink_value.position(), cursor_value + head_budget.bytes());
     });
     return {};
@@ -440,7 +483,7 @@ bool http1_request_offers_upgrade(const http_request& request) noexcept {
     return connection_options.upgrade() && upgrade_protocols.has_protocol();
 }
 
-tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_upgrade_response_head(http_response& response, const http_request& request) {
+tl::expected<http1_upgrade_response_head, http_response_head_error> prepare_http1_upgrade_response_head(const http_response& response, const http_request& request) {
     if (!http1_request_offers_upgrade(request)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
@@ -481,22 +524,18 @@ tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_u
         });
     }
     const bool needs_connection_upgrade = !http1_control.connection_options().upgrade();
-    if (needs_upgrade_header || needs_connection_upgrade) {
-        auto staged = response.headers().clone(static_cast<std::size_t>(needs_upgrade_header) + static_cast<std::size_t>(needs_connection_upgrade));
-        if (needs_upgrade_header) {
-            staged.header("Upgrade", offered_protocol);
-        }
-        if (needs_connection_upgrade) {
-            if (http1_control.connection_options().has_field()) {
-                staged.header(detail::http_connection_field_name, detail::http_connection_upgrade_option, http_response_header_mode::append);
-            } else {
-                staged.header(detail::http_connection_field_name, detail::http_connection_upgrade_option);
-            }
-        }
-        response.commit_headers(std::move(staged));
+    auto staged = response.headers().clone(static_cast<std::size_t>(needs_upgrade_header) + static_cast<std::size_t>(needs_connection_upgrade));
+    if (needs_upgrade_header) {
+        staged.header("Upgrade", offered_protocol);
     }
-    detail::http_response_access::set_switching_protocols_status(response);
-    return plan_http1_response_stream_head(plan_http_response_body(http_known_method::get, http_status::switching_protocols), http1_request_connection_plan::http11_close(), http1_message_framing::close_delimited());
+    if (needs_connection_upgrade) {
+        if (http1_control.connection_options().has_field()) {
+            staged.header(detail::http_connection_field_name, detail::http_connection_upgrade_option, http_response_header_mode::append);
+        } else {
+            staged.header(detail::http_connection_field_name, detail::http_connection_upgrade_option);
+        }
+    }
+    return http1_upgrade_response_head(std::move(staged));
 }
 
 namespace {

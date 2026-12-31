@@ -89,16 +89,16 @@ ruvia::prepared_http1_response_stream prepare_stream(std::string_view req, http_
 constexpr std::uint32_t mbit(http_known_method m) {
     return ruvia::http_known_method_bit(m);
 }
-std::string upgrade_head(http_response& resp, std::string_view req_wire) {
+std::string upgrade_head(const http_response& resp, std::string_view req_wire) {
     const auto parsed = ruvia::test::parse_http1_request_message(req_wire);
     EXPECT_TRUE(parsed.complete()) << req_wire;
-    const auto plan = ruvia::prepare_http1_upgrade_response_head(resp, parsed.state_.request());
-    if (!plan) {
+    const auto upgrade = ruvia::prepare_http1_upgrade_response_head(resp, parsed.state_.request());
+    if (!upgrade) {
         return {};
     }
-    EXPECT_EQ(plan->framing().kind(), http1_framing_kind::close_delimited);
+    EXPECT_EQ(upgrade->status(), http_status::switching_protocols);
     ruvia::http_response_head_buffer head;
-    return ruvia::append_http1_response_head(resp, head, *plan) ? std::string(head.view()) : std::string{};
+    return ruvia::append_http1_response_head(*upgrade, head) ? std::string(head.view()) : std::string{};
 }
 bool interim_rejects_untouched(std::span<const http_header_view> fields, char sentinel) {
     std::array<char, 64> buf;
@@ -321,7 +321,7 @@ TEST(Ruvia, http1_head_responses_preserve_representation_length_semantics) {
 
     empty_file.body("hello");
     empty_file.header("Content-Length", "5");
-    empty_file.file_representation_body(std::string{});
+    empty_file.fixed_representation_body(std::string{});
     empty_file.header("ETag", "\"empty-file\"");
     for (const auto m : {http_known_method::get, http_known_method::head}) {
         const auto w = emit_buffered(empty_file, m);
@@ -878,7 +878,7 @@ TEST(Ruvia, http1_connect_and_upgrade_head_preparation) {
     hop_up.header("Connection", "x-hop");
     hop_up.header("x-hop", "1");
     const auto h3 = upgrade_head(hop_up, offer);
-    EXPECT_TRUE(def_up.status().value() == 101 && h1.starts_with("HTTP/1.1 101 Switching Protocols\r\n") && h1.find("\r\nUpgrade: echo/1\r\n") != std::string::npos && h1.find("\r\nConnection: Upgrade\r\n") != std::string::npos && h1.find("Content-Length:") == std::string::npos && h1.find("Transfer-Encoding:") == std::string::npos);
+    EXPECT_TRUE(def_up.status().value() == 200 && h1.starts_with("HTTP/1.1 101 Switching Protocols\r\n") && h1.find("\r\nUpgrade: echo/1\r\n") != std::string::npos && h1.find("\r\nConnection: Upgrade\r\n") != std::string::npos && h1.find("Content-Length:") == std::string::npos && h1.find("Transfer-Encoding:") == std::string::npos);
     EXPECT_TRUE(h2.find("\r\nUpgrade: OTHER\r\n") != std::string::npos && h2.find("echo/1") == std::string::npos && exp_up.headers().size() == 2U && h3.find("\r\nConnection: x-hop\r\n") != std::string::npos && h3.find("\r\nConnection: Upgrade\r\n") != std::string::npos);
 
     const auto refused = [](http_response& r, std::string_view req) {

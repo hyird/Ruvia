@@ -342,7 +342,7 @@ void detail::set_buffered_multipart_ranges(http_response& response, std::string_
     // Finish reading any borrowed part type before replacing the outer field.
     range_type_buffer buffer;
     response.header("Content-Type", format_multipart_range_type(buffer, input.boundary_));
-    response.file_representation_body(std::move(body));
+    response.fixed_representation_body(std::move(body));
 }
 
 http_byte_range_set resolve_http_byte_range_set(std::string_view field_value, http_content_length representation_length_value, http_byte_range_options options) {

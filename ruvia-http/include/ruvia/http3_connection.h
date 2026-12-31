@@ -259,7 +259,7 @@ using http3_received_data_credit_sink = void (*)(void* context, http_stream_id s
 // Role-independent protocol limits and local parsing policy.
 struct http3_settings final {
     std::uint64_t max_field_section_size_{64 * 1024};
-    std::size_t max_concurrent_streams_{100};
+    std::size_t max_concurrent_streams_{128};
     std::uint64_t qpack_max_dtable_capacity_{4096};
     std::uint64_t qpack_blocked_streams_{16};
     std::size_t max_stream_output_bytes_{256 * 1024};
@@ -269,13 +269,15 @@ struct http3_settings final {
 
 struct http3_server_options final {
     http3_settings settings_{};
-    bool enable_connect_protocol_{false};
+    bool enable_connect_protocol_{true};
     borrowed_span<std::string_view> origins_{};
     http3_observers observers_{};
 };
 
 struct http3_client_options final {
     http3_settings settings_{};
+    // Enable only on authenticated h3 origin connections (RFC 9412).
+    bool receive_origin_advertisements_{false};
     http3_observers observers_{};
 };
 

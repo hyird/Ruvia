@@ -15,7 +15,6 @@
 #include "fields/http_negotiation_common.h"
 #include "message/http_message_access.h"
 #include "ruvia/borrowed_text.h"
-#include "ruvia/detail/request_negotiation.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_request.h"
 
@@ -499,22 +498,26 @@ void http_accumulate_media_type_acceptance(std::string_view accept, std::span<me
 
 }  // namespace
 
+}  // namespace ruvia::detail
+
+namespace ruvia {
+
 std::optional<std::string_view> negotiate_request_media_type(const http_request& request, std::span<const std::string_view> offers) noexcept {
-    if (!http_request_access::has_known_header(request, http_field_kind::accept)) {
+    if (!detail::http_request_access::has_known_header(request, detail::http_field_kind::accept)) {
         return offers.front();
     }
-    offer_selection selection;
-    http_media_type_parameters::storage_type storage;
+    detail::offer_selection selection;
+    detail::http_media_type_parameters::storage_type storage;
     while (!offers.empty() && selection.quality_ < 1000) {
-        std::array<media_offer, offer_batch_size> batch;
+        std::array<detail::media_offer, detail::offer_batch_size> batch;
         std::size_t used = 0;
         std::size_t count = 0;
         for (; count < batch.size() && count < offers.size(); ++count) {
             auto& offer = batch[count];
             offer.parameters_.storage_ = &storage;
             offer.parameters_.first_ = used;
-            if (!http_parse_media_type(offers[count], offer.parts_, offer.parameters_)) {
-                if (used != 0 && used + offer.parameters_.size_ == http_media_type_parameters::max_parameters) {
+            if (!detail::http_parse_media_type(offers[count], offer.parts_, offer.parameters_)) {
+                if (used != 0 && used + offer.parameters_.size_ == detail::http_media_type_parameters::max_parameters) {
                     // Earlier offers filled the scratch space. Give this one
                     // its full 64-parameter allowance in the next batch.
                     break;
@@ -525,8 +528,8 @@ std::optional<std::string_view> negotiate_request_media_type(const http_request&
             used += offer.parameters_.size_;
         }
         const auto candidates = std::span(batch).first(count);
-        (void)http_request_access::visit_known_headers(request, http_field_kind::accept, [candidates](std::string_view value) noexcept {
-            http_accumulate_media_type_acceptance(value, candidates);
+        (void)detail::http_request_access::visit_known_headers(request, detail::http_field_kind::accept, [candidates](std::string_view value) noexcept {
+            detail::http_accumulate_media_type_acceptance(value, candidates);
             return true;
         });
         for (std::size_t i = 0; i < count; ++i) {
@@ -539,15 +542,15 @@ std::optional<std::string_view> negotiate_request_media_type(const http_request&
 
 std::optional<std::string_view> negotiate_request_token(const http_request& request, std::span<const std::string_view> offers, http_accept_token_match_mode mode) noexcept {
     const std::string_view name = mode == http_accept_token_match_mode::language_prefix ? "Accept-Language" : "Accept-Charset";
-    offer_selection selection;
+    detail::offer_selection selection;
     while (!offers.empty() && selection.quality_ < 1000) {
-        std::array<token_score, offer_batch_size> scores;
+        std::array<detail::token_score, detail::offer_batch_size> scores;
         const auto batch = offers.first((std::min)(scores.size(), offers.size()));
         bool present = false;
         for (const auto& header : request.headers()) {
             if (http_ascii_equals_ignore_case(header.name(), name)) {
                 present = true;
-                http_accumulate_token_acceptance(header.value(), batch, scores, mode);
+                detail::http_accumulate_token_acceptance(header.value(), batch, scores, mode);
             }
         }
         if (!present) {
@@ -560,10 +563,6 @@ std::optional<std::string_view> negotiate_request_token(const http_request& requ
     }
     return selection.best_;
 }
-
-}  // namespace ruvia::detail
-
-namespace ruvia {
 
 std::optional<int> parse_http_quality_value(std::string_view value) noexcept {
     if (value == "0" || value == "1") {

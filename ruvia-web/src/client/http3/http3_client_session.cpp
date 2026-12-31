@@ -889,12 +889,15 @@ void http3_client_connection::session::build_quic_and_tls_session(std::string_vi
             .max_udp_payload_size_ = config.http3_.max_datagram_bytes_,
             .callback_context_ = this,
         },
-        .http3_ = {.settings_ = {
-                       .max_concurrent_streams_ = config.http3_.max_concurrent_streams_,
-                       .max_stream_output_bytes_ = config.http3_.max_stream_output_bytes_,
-                       .enable_h3_datagram_ = true,
-                       .request_target_policy_ = config.request_target_policy_,
-                   }},
+        .http3_ = {
+            .settings_ = {
+                .max_concurrent_streams_ = config.http3_.max_concurrent_streams_,
+                .max_stream_output_bytes_ = config.http3_.max_stream_output_bytes_,
+                .enable_h3_datagram_ = true,
+                .request_target_policy_ = config.request_target_policy_,
+            },
+            .receive_origin_advertisements_ = config.advertisements_.receive_origins_,
+        },
     };
     quic_.emplace(http3_quic_connection::client(options));
     tls_->bind(*quic_);

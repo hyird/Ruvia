@@ -11,12 +11,14 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include <tl/expected.hpp>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_field_section_budget.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_uri.h"
@@ -54,9 +56,42 @@ enum class http_request_trailer_status : unsigned char {
 // The section must fit the http_field_section_budget byte and field-count rule,
 // starting from http_trailer_section_budget(). Retained field names are
 // lowercase whichever append overload or protocol supplied them.
-namespace detail {
-struct http_validated_trailers_access;
-}
+// Pre-validated trailer section transferred from a multiplexed stream end event
+// to http_request_trailers::adopt_validated().
+class http_validated_request_trailers final {
+public:
+    http_validated_request_trailers() noexcept = default;
+    http_validated_request_trailers(const http_validated_request_trailers&) = delete;
+    http_validated_request_trailers& operator=(const http_validated_request_trailers&) = delete;
+    http_validated_request_trailers(http_validated_request_trailers&& other) noexcept :
+        fields_(std::move(other.fields_)),
+        budget_(std::exchange(other.budget_, http_trailer_section_budget())) {}
+    http_validated_request_trailers& operator=(http_validated_request_trailers&&) = delete;
+
+    [[nodiscard]] const http_header_block& fields() const& noexcept RUVIA_LIFETIMEBOUND {
+        return fields_;
+    }
+    const http_header_block& fields() const&& = delete;
+    [[nodiscard]] http_header_block take_fields() && noexcept {
+        budget_ = http_trailer_section_budget();
+        return std::move(fields_);
+    }
+    [[nodiscard]] constexpr const http_field_section_budget& budget() const& noexcept RUVIA_LIFETIMEBOUND {
+        return budget_;
+    }
+    const http_field_section_budget& budget() const&& = delete;
+
+private:
+    friend class http_stream_message_end_event;
+    friend class http_request_trailers;
+
+    http_validated_request_trailers(http_header_block&& fields, http_field_section_budget budget) noexcept :
+        fields_(std::move(fields)),
+        budget_(budget) {}
+
+    http_header_block fields_;
+    http_field_section_budget budget_{http_trailer_section_budget()};
+};
 
 class http_request_trailers final {
 public:
@@ -76,12 +111,10 @@ public:
         }
         return *this;
     }
-    // Appends one field or a span of fields all-or-nothing. A name not permitted
+    // Appends one field or a header range all-or-nothing. A name not permitted
     // in request trailers (RFC 9110 section 6.5.1) reports forbidden_field.
     [[nodiscard]] http_request_trailer_status append(std::string_view name, std::string_view value);
-    [[nodiscard]] http_request_trailer_status append(argument_list<http_header_view> fields);
-    [[nodiscard]] http_request_trailer_status append(std::span<const http_header> fields);
-    [[nodiscard]] http_request_trailer_status append(const http_header_block& fields);
+    [[nodiscard]] http_request_trailer_status append(const http_header_range_view& fields);
     // Appends a received trailer section all-or-nothing, as decoded by any
     // protocol version (http1_chunked_body_decoder, HTTP/2 or HTTP/3 message
     // end events). Every field must be a valid regular field with a lowercase
@@ -92,6 +125,8 @@ public:
     // (RFC 9110 section 6.5.1, RFC 9112 section 7.1.2). Consumes the source
     // only on success, taking over its storage when the destination is empty.
     [[nodiscard]] http_request_trailer_status append_received(http_header_block&& fields);
+    // Adopts trailers already validated and budgeted by a multiplexed stream.
+    [[nodiscard]] http_request_trailer_status adopt_validated(http_validated_request_trailers&& validated);
     [[nodiscard]] http_header_block take_fields() && noexcept {
         budget_ = http_trailer_section_budget();
         return std::move(fields_);
@@ -105,7 +140,6 @@ public:
     std::optional<std::string_view> field(std::string_view) const&& = delete;
 
 private:
-    friend struct detail::http_validated_trailers_access;
     http_header_block fields_;
     http_field_section_budget budget_{http_trailer_section_budget()};
 };
@@ -373,5 +407,10 @@ struct http_request_options final {
 // Validates an HTTP origin-form request target without allocating. The same
 // protocol rule applies to server routes and outbound HTTP/websocket clients.
 [[nodiscard]] bool is_valid_http_origin_form_target(std::string_view target, http_request_target_policy policy = http_request_target_policy::strict_rfc3986) noexcept;
+
+// Case-sensitive Cookie lookups borrowing the request's field text; the vector
+// owns only descriptors.
+[[nodiscard]] http_unique_field_lookup unique_request_cookie(const http_request& request RUVIA_LIFETIMEBOUND, std::string_view name) noexcept;
+[[nodiscard]] std::vector<http_header_view> request_cookie_fields(const http_request& request RUVIA_LIFETIMEBOUND);
 
 }  // namespace ruvia

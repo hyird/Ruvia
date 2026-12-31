@@ -21,7 +21,6 @@
 
 #include "coding/http_compression_codec.h"
 #include "fields/http_field_text.h"
-#include "ruvia/detail/http_content_decode.h"
 #include "ruvia/http_content_coding.h"
 
 namespace ruvia {
@@ -324,12 +323,12 @@ tl::expected<std::string, http_content_decode_error> decode_http_content(std::sp
         return std::string(input);
     }
     std::string output;
-    const detail::decoded_content_sink sink{&output, [](void* context, std::string_view chunk) {
+    const http_decoded_content_sink sink{&output, [](void* context, std::string_view chunk) {
         auto& text = *static_cast<std::string*>(context);
         detail::reserve_geometric(text, text.size() + chunk.size());
         text.append(chunk);
     }};
-    if (const auto error = detail::decode_content_layers(std::span(active).first(count), input, options, sink)) {
+    if (const auto error = decode_content_layers(std::span(active).first(count), input, options, sink)) {
         return tl::unexpected(*error);
     }
     return output;

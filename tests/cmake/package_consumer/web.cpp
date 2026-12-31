@@ -118,7 +118,7 @@ int main() {
 
 #if defined(RUVIA_ENABLE_DATABASE) || defined(RUVIA_ENABLE_REDIS)
     {
-        auto check_backends = [](ruvia::event_loop_ref loop) -> ruvia::task<bool> {
+        auto check_backends = [](ruvia::worker_ref loop) -> ruvia::task<bool> {
             auto rejects_disconnected = [&]<typename client_type, typename config_type>(config_type config) -> ruvia::task<bool> {
                 client_type client(loop, config);
                 bool rejected = false;
@@ -147,9 +147,9 @@ int main() {
 #endif
             co_return true;
         };
-        ruvia::worker_pool pool({.loop_count_ = 1, .blocking_pool_ = nullptr});
+        ruvia::worker_pool pool({.worker_count_ = 1, .blocking_pool_ = nullptr});
         pool.start();
-        const auto loop = pool.loop(0);
+        const auto loop = pool.worker(0);
         auto root = loop.submit(check_backends(loop)).take_value();
         root.wait();
         expect(std::move(root).take_value(), "installed web data features reject disconnected executors");

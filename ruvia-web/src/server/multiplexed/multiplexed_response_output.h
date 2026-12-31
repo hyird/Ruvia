@@ -127,7 +127,7 @@ template <typename io_type>
     auto& signal = *io.stream_.signal();
     auto& reads = signal.file_reads();
     auto source = reads.source(response, signal);
-    if (response.has_file_representation()) {
+    if (response.has_external_body()) {
         const bool opened = co_await reads.open_file_body(source, send_body, signal);
         if (io.stream_aborted()) {
             co_return std::nullopt;

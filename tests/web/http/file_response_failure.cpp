@@ -27,6 +27,7 @@
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
+#include "file/response_file.h"
 #include "http_server_fixture.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/blocking_pool_options.h"
@@ -85,7 +86,7 @@ public:
     }
     ruvia::http_response slice(ruvia::buffered_context&) {
         ruvia::http_response response;
-        response.file_body((failure_dir() / "slice.bin").native(), {.size_ = slice_size, .offset_ = slice_offset, .length_ = slice_length}, ruvia::http_response_file_identity::unchecked());
+        response.external_body(ruvia::detail::make_response_file_external_body((failure_dir() / "slice.bin").native(), {.size_ = slice_size, .offset_ = slice_offset, .length_ = slice_length}, ruvia::http_response_file_identity::unchecked()));
         return response;
     }
     ruvia::task<ruvia::http_response> changed(ruvia::buffered_context& c) {

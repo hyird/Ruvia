@@ -118,7 +118,7 @@ int http3_connection::impl::deferred_consume_callback(nghttp3_conn*, std::int64_
     });
 }
 
-int http3_connection::impl::begin_section(std::int64_t stream_id, stream_state* stream, http3_field_section_kind kind) noexcept {
+int http3_connection::impl::begin_section(std::int64_t stream_id, stream_state* stream, http_field_section kind) noexcept {
     return callback_guard(*this, [&] {
         // Client requests already bind the stream at submission. On the
         // server the first section establishes it for all later callbacks.
@@ -135,7 +135,7 @@ int http3_connection::impl::begin_section(std::int64_t stream_id, stream_state* 
         if (stream->message_.read_aborted()) {
             return;
         }
-        if (kind == http3_field_section_kind::trailer) {
+        if (kind == http_field_section::trailer) {
             stream->section_.emplace<trailer_section>(inline_trailers_);
         } else {
             auto& decoder = stream->section_.emplace<head_section>(inline_header_).get();
@@ -150,11 +150,11 @@ int http3_connection::impl::begin_section(std::int64_t stream_id, stream_state* 
 }
 
 int http3_connection::impl::begin_headers_callback(nghttp3_conn*, std::int64_t stream_id, void* user_data, void* stream_user_data) noexcept {
-    return static_cast<impl*>(user_data)->begin_section(stream_id, static_cast<stream_state*>(stream_user_data), http3_field_section_kind::header);
+    return static_cast<impl*>(user_data)->begin_section(stream_id, static_cast<stream_state*>(stream_user_data), http_field_section::header);
 }
 
 int http3_connection::impl::begin_trailers_callback(nghttp3_conn*, std::int64_t stream_id, void* user_data, void* stream_user_data) noexcept {
-    return static_cast<impl*>(user_data)->begin_section(stream_id, static_cast<stream_state*>(stream_user_data), http3_field_section_kind::trailer);
+    return static_cast<impl*>(user_data)->begin_section(stream_id, static_cast<stream_state*>(stream_user_data), http_field_section::trailer);
 }
 
 int http3_connection::impl::recv_header_callback(nghttp3_conn*, std::int64_t stream_id, std::int32_t, nghttp3_rcbuf* name, nghttp3_rcbuf* value, std::uint8_t, void* user_data, void* stream_user_data) noexcept {
@@ -196,7 +196,7 @@ int http3_connection::impl::end_headers_callback(nghttp3_conn*, std::int64_t str
             return;
         }
         --self.active_header_blocks_;
-        if (section == http3_field_section_kind::trailer) {
+        if (section == http_field_section::trailer) {
             if (!stream->message_.receive_trailers()) {
                 self.reject_received_message(*stream);
                 return;
@@ -321,6 +321,9 @@ int http3_connection::impl::shutdown_callback(nghttp3_conn*, std::int64_t id, vo
 
 int http3_connection::impl::recv_origin_callback(nghttp3_conn*, const std::uint8_t* origin, std::size_t size, void* user_data) noexcept {
     auto& self = *static_cast<impl*>(user_data);
+    if (!self.receive_origin_advertisements_) {
+        return 0;
+    }
     if (size > self.local_settings_.max_field_section_size_ || self.building_origin_bytes_ > self.local_settings_.max_field_section_size_ - size) {
         (void)self.fail(http3_error_code::excessive_load);
         return NGHTTP3_ERR_CALLBACK_FAILURE;
@@ -339,6 +342,9 @@ int http3_connection::impl::recv_origin_callback(nghttp3_conn*, const std::uint8
 
 int http3_connection::impl::end_origin_callback(nghttp3_conn*, void* user_data) noexcept {
     auto& self = *static_cast<impl*>(user_data);
+    if (!self.receive_origin_advertisements_) {
+        return 0;
+    }
     return callback_guard(self, [&] {
         if (!self.building_origins_) {
             self.building_origins_.emplace();

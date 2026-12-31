@@ -506,18 +506,18 @@ public:
     [[nodiscard]] constexpr std::uint64_t connection_id() const noexcept {
         return connection_id_;
     }
-    [[nodiscard]] const http2_header_metadata& metadata() const& noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] const http2_field_metadata& metadata() const& noexcept RUVIA_LIFETIMEBOUND {
         return metadata_;
     }
-    const http2_header_metadata& metadata() const&& = delete;
+    const http2_field_metadata& metadata() const&& = delete;
 
 private:
     friend struct detail::server_observation_access;
-    constexpr http2_headers_record(std::uint64_t connection_id, const http2_header_metadata& metadata) noexcept :
+    constexpr http2_headers_record(std::uint64_t connection_id, const http2_field_metadata& metadata) noexcept :
         connection_id_(connection_id),
         metadata_(metadata) {}
     std::uint64_t connection_id_;
-    const http2_header_metadata& metadata_;
+    const http2_field_metadata& metadata_;
 };
 #endif
 #if defined(RUVIA_ENABLE_HTTP3)

@@ -17,6 +17,7 @@
 #include "ruvia/http_authority.h"
 #include "ruvia/http_client_response_head.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/websocket_protocol.h"
 
@@ -57,8 +58,7 @@ namespace detail {
 // The server's Sec-WebSocket-Protocol and Sec-WebSocket-Extensions selection
 // against the offer; `extended` (RFC 8441) also rejects connection-specific
 // fields. The result view borrows `fields`.
-[[nodiscard]] tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_websocket_client_selection(const websocket_client_negotiation& negotiation, std::span<const http_header> fields, bool extended);
-[[nodiscard]] tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_websocket_client_selection(const websocket_client_negotiation& negotiation, const http_header_block& fields, bool extended);
+[[nodiscard]] tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_websocket_client_selection(const websocket_client_negotiation& negotiation, const http_header_range_view& fields, bool extended);
 }  // namespace detail
 
 // HTTP-version-independent RFC 6455/7692 client negotiation owner. Configuration
@@ -82,18 +82,16 @@ public:
     std::span<const http_header> request_fields() const&& = delete;
     // The server's Sec-WebSocket-Protocol and Sec-WebSocket-Extensions selection
     // in `fields` alone, without status or connection-specific field checks.
-    [[nodiscard]] tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(std::span<const http_header> fields RUVIA_LIFETIMEBOUND) const;
-    [[nodiscard]] tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(const http_header_block& fields RUVIA_LIFETIMEBOUND) const;
-    tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(const http_header_block&&) const = delete;
-    template <detail::temporary_owning_contiguous_range<http_header> fields_type>
+    [[nodiscard]] tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(const http_header_range_view& fields) const;
+    template <typename fields_type>
+        requires(!std::same_as<std::remove_cvref_t<fields_type>, http_header_range_view> && !std::is_lvalue_reference_v<fields_type&&> && http_header_field_source<fields_type> && !http_borrowed_header_source<fields_type>)
     tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(fields_type&&) const = delete;
     template <typename element_type>
-        requires std::same_as<std::remove_cv_t<element_type>, http_header>
+        requires std::same_as<std::remove_cv_t<element_type>, http_header> || std::same_as<std::remove_cv_t<element_type>, http_header_view>
     tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(std::initializer_list<element_type>) const = delete;
 
 private:
-    friend tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> detail::validate_websocket_client_selection(const websocket_client_negotiation&, std::span<const http_header>, bool);
-    friend tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> detail::validate_websocket_client_selection(const websocket_client_negotiation&, const http_header_block&, bool);
+    friend tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> detail::validate_websocket_client_selection(const websocket_client_negotiation&, const http_header_range_view&, bool);
 
     websocket_client_deflate_offer deflate_;
     std::array<http_header, 3> fields_;

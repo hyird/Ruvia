@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string_view>
 
 #include "ruvia/borrowed_text.h"
@@ -340,5 +341,11 @@ enum class http_response_content_coding_status : std::uint8_t {
 // quality snapshot and selects among all producible codings. This is the one
 // Accept-Encoding preference authority for HTTP/1, HTTP/2 and subrequests.
 [[nodiscard]] http_response_coding_selection http_response_coding_selection_for(const http_request& request) noexcept;
+
+// Offers are nonempty. Results borrow the chosen offer's text, never the
+// request or the span itself.
+[[nodiscard]] std::optional<std::string_view> negotiate_request_media_type(const http_request& request, std::span<const std::string_view> offers) noexcept;
+[[nodiscard]] std::optional<std::string_view> negotiate_request_encoding(const http_request& request, std::span<const std::string_view> offers) noexcept;
+[[nodiscard]] std::optional<std::string_view> negotiate_request_token(const http_request& request, std::span<const std::string_view> offers, http_accept_token_match_mode mode) noexcept;
 
 }  // namespace ruvia

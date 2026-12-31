@@ -10,7 +10,6 @@
 #include "fields/http_advertisement_payload.h"
 #include "fields/http_field_text.h"
 #include "ruvia/borrowed_text.h"
-#include "ruvia/http2_frame.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_field_syntax.h"
 
@@ -24,9 +23,9 @@ constexpr std::size_t advertisement_length_prefix_bytes = 2;
     return (std::to_integer<std::size_t>(bytes_value[0]) << 8) | std::to_integer<std::size_t>(bytes_value[1]);
 }
 
-[[nodiscard]] std::vector<std::byte> make_advertisement_http2_frame(http2_frame_type type, std::uint32_t stream_id, std::size_t payload_size) {
-    std::vector<std::byte> bytes(http2_frame_header_bytes + payload_size);
-    (void)encode_http2_frame_header(mutable_byte_view(bytes).first(http2_frame_header_bytes), static_cast<std::uint32_t>(payload_size), type, 0, stream_id);
+[[nodiscard]] std::vector<std::byte> make_advertisement_http2_frame(std::uint8_t type, http_stream_id stream_id, std::size_t payload_size) {
+    std::vector<std::byte> bytes(detail::http2_wire_frame_header_bytes + payload_size);
+    detail::write_http2_wire_frame_header(mutable_byte_view(bytes).first(detail::http2_wire_frame_header_bytes), static_cast<std::uint32_t>(payload_size), type, 0, static_cast<std::uint32_t>(stream_id));
     return bytes;
 }
 
@@ -85,12 +84,12 @@ tl::expected<std::vector<std::byte>, http_connection_advertisement_error> encode
     if (!payload_size) {
         return tl::unexpected(payload_size.error());
     }
-    auto bytes_value = make_advertisement_http2_frame(http2_frame_type::origin, 0, *payload_size);
-    detail::write_http_origin_payload(mutable_byte_view(bytes_value).subspan(http2_frame_header_bytes), origins.span());
+    auto bytes_value = make_advertisement_http2_frame(0x0c, 0, *payload_size);
+    detail::write_http_origin_payload(mutable_byte_view(bytes_value).subspan(detail::http2_wire_frame_header_bytes), origins.span());
     return bytes_value;
 }
 
-tl::expected<http_alternative_service_advertisement, http_connection_advertisement_error> decode_http2_alternative_service(std::uint32_t stream_id, byte_view payload_value) {
+tl::expected<http_alternative_service_advertisement, http_connection_advertisement_error> decode_http2_alternative_service(http_stream_id stream_id, byte_view payload_value) {
     if (payload_value.size() < advertisement_length_prefix_bytes) {
         return tl::unexpected(http_connection_advertisement_error::malformed_payload);
     }
@@ -117,7 +116,7 @@ tl::expected<http_alternative_service_advertisement, http_connection_advertiseme
     return result;
 }
 
-tl::expected<std::size_t, http_connection_advertisement_error> http2_alternative_service_payload_size(std::uint32_t stream_id, std::string_view origin, std::string_view field_value, std::uint32_t max_frame_size) noexcept {
+tl::expected<std::size_t, http_connection_advertisement_error> http2_alternative_service_payload_size(http_stream_id stream_id, std::string_view origin, std::string_view field_value, std::uint32_t max_frame_size) noexcept {
     if (!detail::is_valid_alternative_service_stream(stream_id, !origin.empty())) {
         return tl::unexpected(http_connection_advertisement_error::invalid_stream);
     }
@@ -134,7 +133,7 @@ tl::expected<std::size_t, http_connection_advertisement_error> http2_alternative
     return std::size_t{2} + origin.size() + field_value.size();
 }
 
-tl::expected<std::size_t, http_connection_advertisement_error> encode_http2_alternative_service_payload(mutable_byte_view output, std::uint32_t stream_id, std::string_view origin, std::string_view field_value, std::uint32_t max_frame_size) noexcept {
+tl::expected<std::size_t, http_connection_advertisement_error> encode_http2_alternative_service_payload(mutable_byte_view output, http_stream_id stream_id, std::string_view origin, std::string_view field_value, std::uint32_t max_frame_size) noexcept {
     const auto payload_size = http2_alternative_service_payload_size(stream_id, origin, field_value, max_frame_size);
     if (!payload_size) {
         return tl::unexpected(payload_size.error());
@@ -147,13 +146,13 @@ tl::expected<std::size_t, http_connection_advertisement_error> encode_http2_alte
     return size;
 }
 
-tl::expected<std::vector<std::byte>, http_connection_advertisement_error> encode_http2_alternative_service_frame(std::uint32_t stream_id, std::string_view origin, std::string_view value, std::uint32_t maximum) {
+tl::expected<std::vector<std::byte>, http_connection_advertisement_error> encode_http2_alternative_service_frame(http_stream_id stream_id, std::string_view origin, std::string_view value, std::uint32_t maximum) {
     const auto payload_size = http2_alternative_service_payload_size(stream_id, origin, value, maximum);
     if (!payload_size) {
         return tl::unexpected(payload_size.error());
     }
-    auto bytes_value = make_advertisement_http2_frame(http2_frame_type::alternative_service, stream_id, *payload_size);
-    detail::http2_write_alternative_service_payload(mutable_byte_view(bytes_value).subspan(http2_frame_header_bytes), origin, value);
+    auto bytes_value = make_advertisement_http2_frame(0x0a, stream_id, *payload_size);
+    detail::http2_write_alternative_service_payload(mutable_byte_view(bytes_value).subspan(detail::http2_wire_frame_header_bytes), origin, value);
     return bytes_value;
 }
 }  // namespace ruvia

@@ -18,6 +18,7 @@
 #include <asio.hpp>
 #include <gtest/gtest.h>
 
+#include "file/response_file.h"
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
 #include "ruvia/asio_bridge.h"
@@ -74,16 +75,16 @@ class file_routes final {
 public:
     ruvia::task<ruvia::http_response> file(ruvia::buffered_context& c) {
         auto r = co_await c.response().file({.path_ = file_path()});
-        r.header("x-file-backed", r.file_body() ? "yes" : "no");
+        r.header("x-file-backed", r.has_external_body() ? "yes" : "no");
         co_return r;
     }
     ruvia::task<ruvia::http_response> file_tail(ruvia::buffered_context& c) {
         ruvia::response_body_sequence body;
         const auto unchecked = ruvia::http_response_file_identity::unchecked();
-        body.append_file(file_path().native(), {file_size, 7, 5}, unchecked);
-        body.append_file(file_path().native(), {file_size, file_size, 0}, unchecked);
+        body.append_external(ruvia::detail::make_response_file_external_body(file_path().native(), {file_size, 7, 5}, unchecked));
+        body.append_external(ruvia::detail::make_response_file_external_body(file_path().native(), {file_size, file_size, 0}, unchecked));
         if (c.request().param("name") == "missing") {
-            body.append_file(mutated_file_path("absent").native(), {}, unchecked);
+            body.append_external(ruvia::detail::make_response_file_external_body(mutated_file_path("absent").native(), {}, unchecked));
         }
         co_return ruvia::response::body(std::move(body));
     }

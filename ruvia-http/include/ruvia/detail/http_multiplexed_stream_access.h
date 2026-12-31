@@ -25,10 +25,6 @@ struct http_stream_event_access final {
     [[nodiscard]] static event_type make(argument_types&&... arguments) {
         return event_type(std::forward<argument_types>(arguments)...);
     }
-
-    [[nodiscard]] static const http_field_section_budget& trailer_budget(const http_stream_message_end_event& event) noexcept {
-        return event.trailer_budget_;
-    }
 };
 
 class http_multiplex_progress_tracker final {

@@ -32,7 +32,6 @@
 #include "ruvia/decimal_text.h"
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http1_server_response.h"
-#include "ruvia/http2_frame.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_connect_udp.h"
 #include "ruvia/http_error.h"
@@ -114,34 +113,44 @@ struct http1_tunnel_upgrade_commit final {
     std::optional<tls_tunnel_output>& tls_output_;
     bool& websocket_rejected_;
 
-    // An HTTP/1.1 Upgrade (a request stream's accept_tunnel()) becomes the
-    // 101 head; CONNECT and CONNECT-UDP keep their own heads.
+    // An HTTP/1.1 Upgrade or CONNECT-UDP becomes a 101 upgrade head; standard
+    // CONNECT keeps its own 2xx head.
     [[nodiscard]] task<transport_type> operator()(context& context_value, http_response& head_response) const {
         const auto& request = dispatch_.parsed_.request();
-        const auto plan = [&] {
-            switch (kind_) {
-                case tunnel_request_kind::protocol_upgrade:
-                    return prepare_http1_upgrade_response_head(head_response, request);
-                case tunnel_request_kind::connect_udp:
-                    return prepare_http1_connect_udp_response_head(head_response);
-                case tunnel_request_kind::extended_connect:
-                case tunnel_request_kind::connect:
-                    return prepare_http1_connect_response_head(head_response, request.protocol_version());
-            }
-            std::terminate();
-        }();
-        if (!plan) {
-            throw make_http1_response_head_exception(plan.error());
-        }
         http_response_head_buffer head;
-        if (const auto appended = append_http1_response_head(head_response, head, *plan, detail::current_http_date_seconds()); !appended) {
-            throw make_http1_response_head_exception(appended.error());
+        http_status_code committed_status = head_response.status();
+        if (kind_ == tunnel_request_kind::protocol_upgrade) {
+            const auto upgrade = prepare_http1_upgrade_response_head(head_response, request);
+            if (!upgrade) {
+                throw make_http1_response_head_exception(upgrade.error());
+            }
+            if (const auto appended = append_http1_response_head(*upgrade, head, detail::current_http_date_seconds()); !appended) {
+                throw make_http1_response_head_exception(appended.error());
+            }
+            committed_status = upgrade->status();
+        } else if (kind_ == tunnel_request_kind::connect_udp) {
+            const auto upgrade = prepare_http1_connect_udp_response(std::move(head_response));
+            if (!upgrade) {
+                throw std::invalid_argument("invalid CONNECT-UDP response metadata");
+            }
+            if (const auto appended = append_http1_response_head(*upgrade, head, detail::current_http_date_seconds()); !appended) {
+                throw make_http1_response_head_exception(appended.error());
+            }
+            committed_status = upgrade->status();
+        } else {
+            const auto plan = prepare_http1_connect_response_head(head_response, request.protocol_version());
+            if (!plan) {
+                throw make_http1_response_head_exception(plan.error());
+            }
+            if (const auto appended = append_http1_response_head(head_response, head, *plan, detail::current_http_date_seconds()); !appended) {
+                throw make_http1_response_head_exception(appended.error());
+            }
         }
         context_access::commit_upgrade(context_value);
-        if (const auto ec = co_await write_http1_upgrade_response_head(dispatch_.stream_, dispatch_.parsed_.body_plan().expectations(), head_response.status(), head.view(), dispatch_.scanner_entry_); ec) {
+        if (const auto ec = co_await write_http1_upgrade_response_head(dispatch_.stream_, dispatch_.parsed_.body_plan().expectations(), committed_status, head.view(), dispatch_.scanner_entry_); ec) {
             throw inbound_transport_error(ec, "CONNECT head write");
         }
-        tail_.record_access(dispatch_.options_.access_log_, head_response.status());
+        tail_.record_access(dispatch_.options_.access_log_, committed_status);
         co_return make_transport();
     }
 

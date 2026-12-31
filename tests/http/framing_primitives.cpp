@@ -251,20 +251,14 @@ TEST(RuviaHttpPrimitives, http_framing_syntax_connect_and_alt_svc_primitives) {
     const auto adv = ruvia::decode_http_origin_advertisement(ruvia::byte_view(adv_buf).first(*adv_len));
     EXPECT_TRUE(qcur.closed() && decoded == "a\t x\x80" && quoted.substr(qcur.consumed()) == "; mode=fast" && prio.has_value() && prio->urgency_ == 1 && prio->incremental_ == false && adv.has_value() && adv->origins_.size() == 1U && adv->origins_[0] == origins[0]);
 
-    // CONNECT & CONNECT-UDP invalid protocol version, multipart file body, and Trailer rejection.
+    // CONNECT & CONNECT-UDP invalid protocol version, segmented external body, and Trailer rejection.
     const auto bad_ver = static_cast<ruvia::http_protocol_version>(255);
     const std::array<ruvia::http_header_view, 3> cap_hdrs{{{"Connection", "Upgrade"}, {"Upgrade", "connect-udp"}, {"Capsule-Protocol", "?1"}}};
     EXPECT_TRUE(ruvia::validate_http_connect_udp_request(bad_ver, {.authority_ = "example.test", .target_ = "/proxy", .headers_ = cap_hdrs}).error() == ruvia::http_connect_udp_error::invalid_request && ruvia::validate_http_connect_udp_response(bad_ver, ruvia::http_status::ok, {}).error() == ruvia::http_connect_udp_error::invalid_response && ruvia::prepare_http_connect_udp_response(ruvia::http_response{}, bad_ver).error() == ruvia::http_connect_udp_error::invalid_response);
-    const auto attach_mp = [](ruvia::http_response& r) {
-        r.multipart_file_body(ruvia::http_native_path_string(8, static_cast<ruvia::http_native_path_char>('f')), 10, ruvia::http_response_file_identity::unchecked(), ruvia::make_http_multipart_byte_range_plan(ruvia::resolve_http_byte_range_set("bytes=0-1,4-5", 10), 10, "text/plain", "b"));
-    };
     ruvia::http_response mp_resp, trailer_resp;
-    attach_mp(mp_resp);
+    mp_resp.external_body({.length_ = 10, .payload_ = std::make_shared<int>(42)});
     trailer_resp.header("Trailer", "X-Checksum");
-    auto prep_101 = ruvia::prepare_http_connect_udp_response(ruvia::http_response{}, ruvia::http_protocol_version::http11);
-    ASSERT_TRUE(prep_101.has_value());
-    attach_mp(*prep_101);
-    EXPECT_TRUE(ruvia::prepare_http1_connect_response_head(mp_resp, ruvia::http_protocol_version::http11).error() == ruvia::http_response_head_error::invalid_message && ruvia::prepare_http_connect_udp_response(std::move(mp_resp), ruvia::http_protocol_version::http11).error() == ruvia::http_connect_udp_error::invalid_response && ruvia::prepare_http1_connect_udp_response_head(*prep_101).error() == ruvia::http_response_head_error::invalid_message && ruvia::prepare_http1_connect_response_head(trailer_resp, ruvia::http_protocol_version::http11).error() == ruvia::http_response_head_error::invalid_message);
+    EXPECT_TRUE(ruvia::prepare_http1_connect_response_head(mp_resp, ruvia::http_protocol_version::http11).error() == ruvia::http_response_head_error::invalid_message && ruvia::prepare_http1_connect_udp_response(std::move(mp_resp)).error() == ruvia::http_connect_udp_error::invalid_response && ruvia::prepare_http1_connect_response_head(trailer_resp, ruvia::http_protocol_version::http11).error() == ruvia::http_response_head_error::invalid_message);
 
     // Alt-Svc RFC 7838 parsing, parameters, malformed skips, and clear.
     const auto absent = ruvia::parse_http_alt_svc(std::array{ruvia::http_header_view{"Content-Type", "text/plain"}});

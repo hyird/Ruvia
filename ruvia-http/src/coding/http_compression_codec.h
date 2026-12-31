@@ -21,7 +21,6 @@
 #include <zstd.h>
 
 #include "multiplexed/http_c_library_memory.h"
-#include "ruvia/detail/http_content_decode.h"
 #include "ruvia/http_content_codec.h"
 
 // Compression library bindings shared by content codings, transfer codings and
@@ -409,7 +408,7 @@ public:
     struct streamed_output final {
         std::span<char> scratch_;
         std::size_t limit_;
-        streamed_content_decoder& stream_;
+        http_content_coding_stack_decoder& stream_;
     };
     using output_type = std::conditional_t<source == decode_input::streamed, streamed_output, std::span<char>>;
 
@@ -421,7 +420,7 @@ public:
 
 private:
     struct edge final {
-        std::conditional_t<source == decode_input::streamed, streamed_content_decoder::window, std::array<char, decode_edge_bytes>> window_;
+        std::conditional_t<source == decode_input::streamed, http_content_coding_stack_decoder::window, std::array<char, http_content_decode_edge_bytes>> window_;
         std::string_view pending_{};
         std::optional<http_content_decoder_stream> downstream_;
         http_content_coding coding_;

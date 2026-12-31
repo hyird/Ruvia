@@ -601,7 +601,7 @@ TEST(Ruvia, http2_public_ownership_across_connection_destruction_and_move) {
 TEST(Ruvia, http2_public_header_list_budgets_and_field_count_limits) {
     // 1. Dynamic MAX_HEADER_LIST_SIZE settings changes preserve request progress.
     {
-        http2_pair peers({.observers_ = {.receive_frame_metadata_ = true}});
+        http2_pair peers({.receive_frame_metadata_ = true});
         drain_events(peers.client_);
         constexpr auto exact = static_cast<std::uint32_t>(regular_get_pseudo_field_bytes("example.test"));
         ruvia::http_stream_id next = 1;

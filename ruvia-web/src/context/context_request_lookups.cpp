@@ -21,8 +21,6 @@
 #include "ruvia/context_request.h"
 #include "ruvia/crypto.h"
 #include "ruvia/decimal_text.h"
-#include "ruvia/detail/request_cookie.h"
-#include "ruvia/detail/request_negotiation.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_error.h"
@@ -773,7 +771,7 @@ http_unique_field_lookup context_request::unique_cookie(std::string_view name) c
     if (const auto& cache = storage_->cookies_) {
         return cache->unique(name);
     }
-    return detail::unique_request_cookie(storage_->request_, name);
+    return unique_request_cookie(storage_->request_, name);
 }
 
 http_unique_field_lookup context_request::unique_header(std::string_view name) const {
@@ -785,7 +783,7 @@ const request_name_value_list& context_request::cookie_fields() const {
     if (cache) {
         return *cache;
     }
-    return cache.emplace(detail::request_name_value_list_access::make(detail::request_cookie_fields(storage_->request_)));
+    return cache.emplace(detail::request_name_value_list_access::make(request_cookie_fields(storage_->request_)));
 }
 
 const request_name_value_list& context_request::param_fields() const {
@@ -826,13 +824,13 @@ std::optional<std::string_view> context_request::negotiate(negotiable_field fiel
     }
     switch (field) {
         case negotiable_field::media_type:
-            return detail::negotiate_request_media_type(storage_->request_, offers.span());
+            return negotiate_request_media_type(storage_->request_, offers.span());
         case negotiable_field::encoding:
-            return detail::negotiate_request_encoding(storage_->request_, offers.span());
+            return negotiate_request_encoding(storage_->request_, offers.span());
         case negotiable_field::language:
-            return detail::negotiate_request_token(storage_->request_, offers.span(), http_accept_token_match_mode::language_prefix);
+            return negotiate_request_token(storage_->request_, offers.span(), http_accept_token_match_mode::language_prefix);
         case negotiable_field::charset:
-            return detail::negotiate_request_token(storage_->request_, offers.span(), http_accept_token_match_mode::charset);
+            return negotiate_request_token(storage_->request_, offers.span(), http_accept_token_match_mode::charset);
     }
     return std::nullopt;
 }

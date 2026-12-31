@@ -93,7 +93,6 @@ ruvia_feature(HTTP
         include/ruvia/http1_message_body.h
         include/ruvia/http1_server_request.h
         include/ruvia/http1_server_response.h
-        include/ruvia/http2_frame.h
         include/ruvia/http_alt_svc.h
         include/ruvia/http_authority.h
         include/ruvia/http_codec_memory.h
@@ -152,8 +151,14 @@ ruvia_feature(HTTP
         include/ruvia/websocket_frame.h
         include/ruvia/websocket_handshake.h
         include/ruvia/websocket_handshake_common.h
-        include/ruvia/detail/http_stream_submission.h
 )
+
+if(RUVIA_ENABLE_HTTP2 OR RUVIA_ENABLE_HTTP3)
+    ruvia_feature(HTTP
+        PUBLIC_HEADERS
+            include/ruvia/detail/http_stream_submission.h
+    )
+endif()
 
 ruvia_feature(HTTP FEATURE HTTP2 PUBLIC
     MANIFEST http2
@@ -169,6 +174,7 @@ ruvia_feature(HTTP FEATURE HTTP2 PUBLIC
         src/http2/http2_submit.cpp
     PUBLIC_HEADERS
         include/ruvia/http2_connection.h
+        include/ruvia/http2_frame.h
         include/ruvia/http2_observation.h
         include/ruvia/http2_push.h
 )

@@ -189,7 +189,7 @@ http2_sans_io_session_engine::http2_sans_io_session_engine(asio::ip::tcp::socket
         .observers_ = {.frame_observer_ = session_.options_.http2_frame_ ? +[](void* target, const http2_frame_metadata& metadata) noexcept {
                            auto& self = *static_cast<http2_sans_io_session_engine*>(target);
                            self.session_.options_.http2_frame_(server_observation_access::http2_frame(self.base_services_.get_connection_info().connection_id(), metadata));
-                       } : nullptr, .header_observer_ = session_.options_.http2_headers_ ? +[](void* target, const http2_header_metadata& metadata) noexcept {
+                       } : nullptr, .field_observer_ = session_.options_.http2_headers_ ? +[](void* target, const http2_field_metadata& metadata) noexcept {
                            auto& self = *static_cast<http2_sans_io_session_engine*>(target);
                            self.session_.options_.http2_headers_(server_observation_access::http2_headers(self.base_services_.get_connection_info().connection_id(), metadata));
                        } : nullptr, .context_ = this},
@@ -409,7 +409,7 @@ bool http2_sans_io_session_engine::push_request(const http2_sans_io_stream_runti
     }
     auto promised = connection_.submit_push_request(parent.id(), request);
     if (!promised) {
-        if (promised.error() == http2_push_submit_error::invalid_request) {
+        if (promised.error() == http_submit_status::invalid_message) {
             throw std::invalid_argument("invalid HTTP/2 push request");
         }
         return false;

@@ -81,6 +81,8 @@ struct http2_peer_settings final {
     std::uint32_t max_concurrent_streams_{0xffffffffU};
     std::uint32_t max_frame_size_{16384};
     std::uint32_t max_header_list_size_{0xffffffffU};
+
+    [[nodiscard]] friend constexpr bool operator==(const http2_peer_settings&, const http2_peer_settings&) noexcept = default;
 };
 
 struct http2_send_window_state final {
@@ -204,6 +206,7 @@ struct http2_settings final {
 struct http2_server_options final {
     http2_settings settings_{};
     bool enable_connect_protocol_{true};
+    bool receive_frame_metadata_{false};
     http2_observers observers_{};
     http_codec_memory_options memory_{};
 };
@@ -213,6 +216,7 @@ struct http2_client_options final {
     bool enable_push_{false};
     // Enable only on authenticated h2 origin connections (RFC 8336).
     bool receive_origin_advertisements_{false};
+    bool receive_frame_metadata_{false};
     http2_observers observers_{};
     http_codec_memory_options memory_{};
 };
@@ -232,6 +236,7 @@ public:
     http2_connection& operator=(http2_connection&&) noexcept;
 
     [[nodiscard]] http_connection_role role() const noexcept;
+    [[nodiscard]] http2_settings local_settings() const noexcept;
     // nullopt until the peer's first SETTINGS frame arrives.
     [[nodiscard]] const std::optional<http2_peer_settings>& peer_settings() const& noexcept RUVIA_LIFETIMEBOUND;
     const std::optional<http2_peer_settings>& peer_settings() const&& = delete;
@@ -266,7 +271,7 @@ public:
     [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, bytes_type&& bytes, http_stream_end end_stream = http_stream_end::keep_open, std::size_t max_payload_bytes = (std::numeric_limits<std::size_t>::max)()) {
         return submit_data(stream_id, as_chars(byte_view(std::forward<bytes_type>(bytes))), end_stream, max_payload_bytes);
     }
-    [[nodiscard]] tl::expected<http_stream_request_head_event, http2_push_submit_error> submit_push_request(http_stream_id associated_stream_id, const http_request_head_view& request);
+    [[nodiscard]] tl::expected<http_stream_request_head_event, http_submit_status> submit_push_request(http_stream_id associated_stream_id, const http_request_head_view& request);
 
     [[nodiscard]] http_submit_status submit_origin_advertisement(argument_list<std::string_view> origins);
     [[nodiscard]] http_submit_status submit_alternative_service_advertisement(http_stream_id stream_id, std::string_view origin, std::string_view field_value);

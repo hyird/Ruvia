@@ -258,12 +258,6 @@ struct http_request_access final {
     return http_response_content_semantics::with_content;
 }
 
-struct http_response_access final {
-    static void set_switching_protocols_status(http_response& response) noexcept {
-        response.status_code_ = http_status::switching_protocols;
-    }
-};
-
 struct http_response_body_access final {
     [[nodiscard]] static const http_response_body& body(const http_response& response) noexcept {
         return response.body_;

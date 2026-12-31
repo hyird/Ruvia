@@ -271,7 +271,7 @@ TEST(RuviaHttpPublicApi, maximum_uint64_range_bounds_overflow_and_if_range) {
     expect_http1_206(serialize_http1(resp), hdrs, "xy", std::nullopt, "bytes 18446744073709551613-18446744073709551614/18446744073709551615");
 }
 
-TEST(RuviaHttpPublicApi, multipart_range_plans_ordering_cloning_spilling_and_file_body) {
+TEST(RuviaHttpPublicApi, multipart_range_plans_ordering_cloning_spilling_and_external_body) {
     // Request-order coalescing, skipping unsatisfiable parts, owned clone, boundary quoting, and omitted Content-Type.
     expect_multipart_plan(ruvia::resolve_http_byte_range_set("bytes=12-,2-3,8-8,-5,9-10,16-,-0", 16, {.max_ranges_ = 3}), "0123456789abcdef", "text/plain", "sample", "multipart/byteranges; boundary=sample",
         "--sample\r\nContent-Type: text/plain\r\nContent-Range: bytes 8-15/16\r\n\r\n89abcdef\r\n--sample\r\nContent-Type: text/plain\r\nContent-Range: bytes 2-3/16\r\n\r\n23\r\n--sample--\r\n");
@@ -304,7 +304,7 @@ TEST(RuviaHttpPublicApi, multipart_range_plans_ordering_cloning_spilling_and_fil
     ruvia::http_byte_range_slicer no_ct_s(no_ct, 10, {}, "parts");
     EXPECT_TRUE(slice_all(no_ct_s, {"0123456789"}) == no_ct_exp && no_ct_s.content_range().empty() && no_ct_s.content_length() == no_ct_exp.size());
 
-    // Inline capacity vs spilled byte_range_set copy/move/self-move & multipart_file_body bounds/moved-from checks.
+    // Inline capacity vs spilled byte_range_set copy/move/self-move & multipart plan framing checks.
     const std::string big = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefgh";
     for (const std::size_t n : {ruvia::http_byte_range_set::capacity, ruvia::http_byte_range_set::capacity + 1, big.size() / 2}) {
         auto r = ruvia::resolve_http_byte_range_set(disjoint_ranges(n), big.size(), {.max_ranges_ = n});
@@ -331,18 +331,20 @@ TEST(RuviaHttpPublicApi, multipart_range_plans_ordering_cloning_spilling_and_fil
     EXPECT_TRUE(src.size() == 1U && moved.size() == spill_n);
 
     auto fp = ruvia::make_http_multipart_byte_range_plan(two, 12, "text/plain", "parts");
-    const ruvia::http_native_path_string path(1, static_cast<ruvia::http_native_path_char>('f'));
-    const auto id = ruvia::http_response_file_identity::unchecked();
+    ruvia::response_body_sequence seq;
+    const auto payload = std::make_shared<int>(1);
+    for (const auto& seg : fp.segments()) {
+        if (seg.kind_ == ruvia::http_multipart_byte_range_plan::segment_kind::metadata) {
+            seq.append(fp.metadata().substr(seg.metadata_offset_, seg.metadata_length_));
+        } else {
+            seq.append_external({.length_ = seg.file_length_, .payload_ = payload});
+        }
+    }
     ruvia::http_response resp;
-    resp.body("previous");
-    EXPECT_THROW(resp.multipart_file_body(path, 9, id, fp.clone()), std::invalid_argument);
-    EXPECT_EQ(resp.body(), "previous");
-    resp.multipart_file_body(path, 10, id, fp.clone());
+    resp.body(std::move(seq));
     EXPECT_EQ(ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, resp).content_length(), fp.content_length());
     auto mfp = std::move(fp);
-    EXPECT_TRUE(fp.content_type().empty() && fp.metadata().empty() && fp.segments().empty() && fp.content_length() == 0U);
-    EXPECT_THROW(resp.multipart_file_body({}, 10, id, std::move(mfp)), std::invalid_argument);
-    EXPECT_THROW(resp.multipart_file_body(path, 10, id, std::move(fp)), std::invalid_argument);
+    EXPECT_TRUE(fp.content_type().empty() && fp.metadata().empty() && fp.segments().empty() && fp.content_length() == 0U && mfp.content_length() > 0U);
 }
 
 TEST(RuviaHttpPublicApi, http1_partial_responses_full_coverage_binary_multipart_and_unknown_total) {

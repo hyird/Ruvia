@@ -151,7 +151,7 @@ tl::expected<void, http_response_head_error> http3_connection::impl::submit_resp
 
 std::uint64_t http3_connection::impl::outbound_field_limit() const noexcept {
     const auto peer_limit = peer_settings_ ? peer_settings_->max_field_section_size_ : (remembered_settings_ ? remembered_settings_->max_field_section_size_ : (std::numeric_limits<std::uint64_t>::max)());
-    return (std::min)(local_settings_.max_field_section_size_, peer_limit);
+    return (std::min<std::uint64_t>)(max_http_header_bytes, peer_limit);
 }
 
 void http3_connection::impl::schedule_response(stream_state& stream, const std::optional<http_priority_fields>& overrides) {

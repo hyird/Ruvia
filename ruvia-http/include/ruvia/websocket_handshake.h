@@ -9,7 +9,6 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http1_server_request.h"
@@ -153,7 +152,7 @@ public:
             visitor(compression_extension_.view());
             visitor(crlf);
         }
-        for (const auto& header : response_headers_) {
+        for (const auto header : response_headers_) {
             visitor(header.name());
             visitor(std::string_view(": "));
             visitor(header.value());
@@ -172,7 +171,7 @@ private:
     inline static constexpr std::string_view extensions_header_prefix = "Sec-WebSocket-Extensions: ";
     inline static constexpr std::string_view crlf = "\r\n";
 
-    http1_websocket_handshake_plan(std::array<char, 28> accept, std::string subprotocol, websocket_compression compression, std::vector<http_header> response_headers_value) noexcept :
+    http1_websocket_handshake_plan(std::array<char, 28> accept, std::string subprotocol, websocket_compression compression, http_header_block response_headers_value) noexcept :
         accept_(accept),
         subprotocol_(std::move(subprotocol)),
         compression_(compression),
@@ -183,7 +182,7 @@ private:
     std::string subprotocol_;
     websocket_compression compression_;
     detail::websocket_compression_extension compression_extension_;
-    std::vector<http_header> response_headers_;
+    http_header_block response_headers_;
 };
 
 // Call after validate_http1_websocket_handshake() succeeds. The selected

@@ -826,12 +826,12 @@ TEST(Ruvia, http2_fingerprint_collector_enforces_remaining_byte_budget_without_u
     using phase = ruvia::http_field_observation_phase;
     collector.reset();
     collector.observe_frame({.type_ = ruvia::http2_frame_type::settings});
-    collector.observe_header({.stream_id_ = 1, .phase_ = phase::field, .name_ = ":method"});
-    collector.observe_header({.stream_id_ = 1, .phase_ = phase::end});
+    collector.observe_field({.stream_id_ = 1, .phase_ = phase::field, .name_ = ":method"});
+    collector.observe_field({.stream_id_ = 1, .phase_ = phase::end});
     EXPECT_EQ(collector.fingerprint(), "|00|0|m");  // 9 framing bytes + 7 field bytes
     collector.reset();
     collector.observe_frame({.type_ = ruvia::http2_frame_type::settings});
-    collector.observe_header({.stream_id_ = 1, .phase_ = phase::field, .name_ = ":method", .value_ = "x"});
+    collector.observe_field({.stream_id_ = 1, .phase_ = phase::field, .name_ = ":method", .value_ = "x"});
     EXPECT_TRUE(collector.failed());
 }
 

@@ -159,23 +159,25 @@ void skip_extension_ows(std::string_view& input) noexcept {
     return true;
 }
 
-[[nodiscard]] std::vector<http_header> copy_websocket_response_headers(std::span<const http_header_view> headers, std::string_view subprotocol, std::string_view extension) {
+[[nodiscard]] http_header_block copy_websocket_response_headers(std::span<const http_header_view> headers, std::string_view subprotocol, std::string_view extension) {
     http_field_section_budget size;
     (void)size.add(websocket_switching_protocols_head_prefix.size() + websocket_accept_key{}.size() + std::string_view("\r\n\r\n").size());
     if ((!subprotocol.empty() && !size.add_field("sec-websocket-protocol", subprotocol)) ||
         (!extension.empty() && !size.add_field("sec-websocket-extensions", extension))) {
         throw std::length_error("WebSocket handshake response headers are too large");
     }
+    std::size_t storage_bytes = 0;
     for (const auto& header : headers) {
         validate_websocket_response_header(header);
         if (!size.add_field(header.name(), header.value())) {
             throw std::length_error("WebSocket handshake response headers are too large");
         }
+        storage_bytes += header.name().size() + header.value().size();
     }
-    std::vector<http_header> result;
-    result.reserve(headers.size());
+    http_header_block result;
+    result.reserve(headers.size(), storage_bytes);
     for (const auto& header : headers) {
-        result.push_back(http_header::with_lowercase_name(header.name(), header.value()));
+        result.append_lowercase(header.name(), header.value());
     }
     return result;
 }

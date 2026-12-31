@@ -21,6 +21,16 @@
 
 namespace ruvia {
 
+// Platform-native path text (wchar_t on Windows, char elsewhere), as carried
+// by file responses and borrowed_file_path.
+#if defined(_WIN32)
+using http_native_path_char = wchar_t;
+#else
+using http_native_path_char = char;
+#endif
+using http_native_path_string = std::basic_string<http_native_path_char>;
+using http_native_path_view = std::basic_string_view<http_native_path_char>;
+
 class context;
 class context_response;
 class request_stream_response;

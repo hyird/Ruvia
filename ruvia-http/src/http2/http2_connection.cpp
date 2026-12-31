@@ -183,7 +183,7 @@ http2_engine::http2_engine(const http2_engine_options& options) :
     enable_connect_protocol_(options.enable_connect_protocol_),
     enable_push_(options.enable_push_),
     receive_origin_advertisements_(options.receive_origin_advertisements_),
-    receive_frame_metadata_(options.observers_.receive_frame_metadata_),
+    receive_frame_metadata_(options.receive_frame_metadata_),
     inbound_preface_remaining_(role_ == http_connection_role::server ? http2_client_preface.size() : 0),
     wire_observer_(options.observers_),
     abuse_budgets_(local_settings_.max_non_progress_frames_),
@@ -490,11 +490,11 @@ http2_connection::http2_connection(const detail::http2_engine_options& options) 
 }
 
 http2_connection http2_connection::server(const http2_server_options& options) {
-    return http2_connection({.role_ = http_connection_role::server, .settings_ = options.settings_, .observers_ = options.observers_, .memory_ = options.memory_, .enable_connect_protocol_ = options.enable_connect_protocol_});
+    return http2_connection({.role_ = http_connection_role::server, .settings_ = options.settings_, .observers_ = options.observers_, .memory_ = options.memory_, .enable_connect_protocol_ = options.enable_connect_protocol_, .receive_frame_metadata_ = options.receive_frame_metadata_});
 }
 
 http2_connection http2_connection::client(const http2_client_options& options) {
-    return http2_connection({.role_ = http_connection_role::client, .settings_ = options.settings_, .observers_ = options.observers_, .memory_ = options.memory_, .enable_push_ = options.enable_push_, .receive_origin_advertisements_ = options.receive_origin_advertisements_});
+    return http2_connection({.role_ = http_connection_role::client, .settings_ = options.settings_, .observers_ = options.observers_, .memory_ = options.memory_, .enable_push_ = options.enable_push_, .receive_origin_advertisements_ = options.receive_origin_advertisements_, .receive_frame_metadata_ = options.receive_frame_metadata_});
 }
 
 http2_connection::~http2_connection() = default;
@@ -503,6 +503,10 @@ http2_connection& http2_connection::operator=(http2_connection&&) noexcept = def
 
 http_connection_role http2_connection::role() const noexcept {
     return impl_->role_;
+}
+
+http2_settings http2_connection::local_settings() const noexcept {
+    return impl_->local_settings_;
 }
 
 bool http2_connection::header_block_in_progress() const noexcept {

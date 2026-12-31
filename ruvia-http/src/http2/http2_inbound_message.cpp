@@ -34,7 +34,18 @@ int http2_engine::on_begin_headers(const nghttp2_frame& frame) {
     if (connection_error_) {
         return 0;
     }
-    wire_observer_.on_begin_headers(static_cast<std::uint32_t>(frame.hd.stream_id));
+    const auto stream_id = static_cast<std::uint32_t>(frame.hd.stream_id);
+    const auto section = [&]() noexcept {
+        if (frame.hd.type == NGHTTP2_PUSH_PROMISE) {
+            return http_field_section::header;
+        }
+        if (role_ == http_connection_role::server) {
+            return frame.headers.cat == NGHTTP2_HCAT_REQUEST ? http_field_section::header : http_field_section::trailer;
+        }
+        const auto* stream = streams_.find(stream_id);
+        return stream != nullptr && stream->message_.received_head() ? http_field_section::trailer : http_field_section::header;
+    }();
+    wire_observer_.on_begin_headers(stream_id, section);
     if (frame.hd.type == NGHTTP2_HEADERS && receive_frame_metadata_ && (frame.hd.flags & NGHTTP2_FLAG_PRIORITY) != 0) {
         // RFC 9113 §5.3.2 priority fields are advisory metadata, queued ahead
         // of every event the frame produces.

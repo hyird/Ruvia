@@ -95,7 +95,7 @@ struct server_observation_access final {
     [[nodiscard]] static constexpr http2_frame_record http2_frame(std::uint64_t connection_id, const http2_frame_metadata& metadata) noexcept {
         return http2_frame_record(connection_id, metadata);
     }
-    [[nodiscard]] static constexpr http2_headers_record http2_headers(std::uint64_t connection_id, const http2_header_metadata& metadata) noexcept {
+    [[nodiscard]] static constexpr http2_headers_record http2_headers(std::uint64_t connection_id, const http2_field_metadata& metadata) noexcept {
         return http2_headers_record(connection_id, metadata);
     }
 #endif

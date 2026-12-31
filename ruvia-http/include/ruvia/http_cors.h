@@ -64,7 +64,7 @@ public:
     http_cors_preflight_result(http_cors_preflight_result&&) noexcept = default;
     http_cors_preflight_result& operator=(http_cors_preflight_result&&) = delete;
 
-    http_cors_preflight_result(bool accepted, std::vector<http_header> headers) noexcept :
+    http_cors_preflight_result(bool accepted, http_header_block headers) noexcept :
         headers_(std::move(headers)),
         accepted_(accepted) {}
 
@@ -76,18 +76,18 @@ public:
         return accepted_;
     }
 
-    [[nodiscard]] std::span<const http_header> headers() const& noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] const http_header_block& headers() const& noexcept RUVIA_LIFETIMEBOUND {
         return headers_;
     }
-    std::span<const http_header> headers() const&& = delete;
+    const http_header_block& headers() const&& = delete;
 
-    [[nodiscard]] std::vector<http_header> take_headers() && noexcept {
+    [[nodiscard]] http_header_block take_headers() && noexcept {
         accepted_ = false;
         return std::move(headers_);
     }
 
 private:
-    std::vector<http_header> headers_;
+    http_header_block headers_;
     bool accepted_{false};
 };
 

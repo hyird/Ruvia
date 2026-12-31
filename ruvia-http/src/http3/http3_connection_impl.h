@@ -184,7 +184,7 @@ public:
         detail::binary_stream_state message_;
         std::optional<http_stream_close_source> abort_source_;
         // The native callbacks can finish a section after its decoder was abandoned.
-        std::optional<http3_field_section_kind> decoding_section_;
+        std::optional<http_field_section> decoding_section_;
         reader_phase reader_{reader_phase::ready};
         write_phase write_phase_{write_phase::open};
         stream_disposition disposition_{stream_disposition::normal};
@@ -335,7 +335,7 @@ public:
     static int recv_settings_callback(nghttp3_conn*, const nghttp3_proto_settings* settings, void* user_data) noexcept;
     static int recv_data_callback(nghttp3_conn*, std::int64_t stream_id, const std::uint8_t* data, std::size_t size, void* user_data, void* stream_user_data) noexcept;
     static int deferred_consume_callback(nghttp3_conn*, std::int64_t stream_id, std::size_t bytes, void* user_data, void*) noexcept;
-    int begin_section(std::int64_t stream_id, stream_state* stream, http3_field_section_kind kind) noexcept;
+    int begin_section(std::int64_t stream_id, stream_state* stream, http_field_section kind) noexcept;
     static int begin_headers_callback(nghttp3_conn* connection, std::int64_t stream_id, void* user_data, void*) noexcept;
     static int begin_trailers_callback(nghttp3_conn* connection, std::int64_t stream_id, void* user_data, void*) noexcept;
     static int recv_header_callback(nghttp3_conn*, std::int64_t stream_id, std::int32_t, nghttp3_rcbuf* name, nghttp3_rcbuf* value, std::uint8_t, void* user_data, void* stream_user_data) noexcept;
@@ -371,6 +371,7 @@ public:
     const http3_settings local_settings_;
     const http3_observers observers_;
     bool enable_connect_protocol_;
+    bool receive_origin_advertisements_;
     bool own_data_events_;
     std::optional<http3_wire_settings> peer_settings_;
     std::optional<http3_wire_settings> remembered_settings_;

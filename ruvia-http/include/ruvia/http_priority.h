@@ -15,6 +15,7 @@
 #include "ruvia/byte_view.h"
 #include "ruvia/checked_integer.h"
 #include "ruvia/http_header_views.h"
+#include "ruvia/http_protocol.h"
 
 namespace ruvia {
 
@@ -73,5 +74,5 @@ struct http_priority_update final {
 [[nodiscard]] tl::expected<std::size_t, http_priority_error> encode_http_priority(std::span<char> output, http_priority_fields fields_value) noexcept;
 [[nodiscard]] std::string format_http_priority(http_priority_fields fields_value);
 [[nodiscard]] tl::expected<http_priority_update, http_priority_error> decode_http2_priority_update(byte_view payload_value) noexcept;
-[[nodiscard]] tl::expected<std::size_t, http_priority_error> encode_http2_priority_update(mutable_byte_view output, std::uint32_t stream_id, http_priority_fields fields_value) noexcept;
+[[nodiscard]] tl::expected<std::size_t, http_priority_error> encode_http2_priority_update(mutable_byte_view output, http_stream_id stream_id, http_priority_fields fields_value) noexcept;
 }  // namespace ruvia

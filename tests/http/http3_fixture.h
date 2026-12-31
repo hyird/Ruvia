@@ -196,7 +196,7 @@ struct http3_observation final {
 
     struct field_record final {
         ruvia::http_stream_id stream_id_;
-        ruvia::http3_field_section_kind section_;
+        ruvia::http_field_section section_;
         std::size_t field_index_;
         ruvia::http_field_observation_phase phase_;
         std::string name_;

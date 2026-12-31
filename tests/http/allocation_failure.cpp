@@ -804,7 +804,7 @@ TEST(Ruvia, http2_cookie_completion_and_batch_drain_allocation_failures) {
 
     SKIP_IF_MSVC_DEBUG_PROXIES();
     std::optional<allocation_scope> fault;
-    auto server = http2_connection::server({.observers_ = {.header_observer_ = [](void* ctx, const http2_header_metadata& h) noexcept {
+    auto server = http2_connection::server({.observers_ = {.field_observer_ = [](void* ctx, const http2_field_metadata& h) noexcept {
         if (h.phase_ == http_field_observation_phase::end) {
             static_cast<std::optional<allocation_scope>*>(ctx)->emplace(0);
         }

@@ -14,8 +14,8 @@ http2_observers http2_fingerprint_collector::observers() & noexcept {
         .frame_observer_ = [](void* context, const http2_frame_metadata& frame) noexcept {
         static_cast<http2_fingerprint_collector*>(context)->observe_frame(frame);
     },
-        .header_observer_ = [](void* context, const http2_header_metadata& header) noexcept {
-        static_cast<http2_fingerprint_collector*>(context)->observe_header(header);
+        .field_observer_ = [](void* context, const http2_field_metadata& field) noexcept {
+        static_cast<http2_fingerprint_collector*>(context)->observe_field(field);
     },
         .context_ = this,
     };
@@ -69,8 +69,8 @@ void http2_fingerprint_collector::observe_frame(const http2_frame_metadata& fram
     }
 }
 
-void http2_fingerprint_collector::observe_header(const http2_header_metadata& header) noexcept {
-    if (finish_section(header, header.stream_id_ != 0, "p")) {
+void http2_fingerprint_collector::observe_field(const http2_field_metadata& field) noexcept {
+    if (field.section_ == http_field_section::header && finish_section(field, field.stream_id_ != 0, "p")) {
         finish(fingerprint_.push_back('|') &&
             (window_update_ ? detail::append_fingerprint_decimal(fingerprint_, *window_update_) : fingerprint_.append("00")) &&
             fingerprint_.push_back('|') && (priorities_.empty() ? fingerprint_.push_back('0') : fingerprint_.append(priorities_.view())) &&

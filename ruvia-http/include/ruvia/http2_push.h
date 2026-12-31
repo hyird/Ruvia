@@ -33,13 +33,6 @@ struct http2_push_promise_event final {
     http_stream_id promised_stream_id_;
     http2_push_request request_;
 };
-
-enum class http2_push_submit_error : std::uint8_t {
-    invalid_state,
-    push_disabled,
-    stream_limit,
-    invalid_request,
-};
 }  // namespace ruvia
 
 #endif  // RUVIA_ENABLE_HTTP2

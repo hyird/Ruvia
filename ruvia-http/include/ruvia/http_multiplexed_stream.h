@@ -16,7 +16,9 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
+#ifdef RUVIA_ENABLE_HTTP2
 #include "ruvia/http2_frame.h"
+#endif
 #include "ruvia/http_client_response_head.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_priority.h"
@@ -46,10 +48,12 @@
 // either endpoint's drain history.
 namespace ruvia {
 
+#ifdef RUVIA_ENABLE_HTTP2
 // RFC 9113 §7: an unknown error must not trigger protocol-specific behavior.
 [[nodiscard]] constexpr http2_error_code effective_http_error(http2_error_code received) noexcept {
     return received <= http2_error_code::http11_required ? received : http2_error_code::internal_error;
 }
+#endif  // RUVIA_ENABLE_HTTP2
 
 #ifdef RUVIA_ENABLE_HTTP3
 // HTTP/3 error codes (RFC 9114 §8.1), the QPACK codes (RFC 9204 §6) and
@@ -124,6 +128,8 @@ enum class http_submit_status : std::uint8_t {
 
 enum class http_finish_status : std::uint8_t {
     accepted,
+    // Request content is held until 100 (Continue) or release_request_content().
+    expectation_pending,
     // The stream disappeared, was reset, or its send half was abandoned.
     closed,
     // The submitted DATA does not reach the declared Content-Length, or the
@@ -202,7 +208,7 @@ class binary_request_head_decoder;
 
 }  // namespace detail
 
-enum class http2_request_pseudo_header : std::uint8_t {
+enum class http_request_pseudo_header : std::uint8_t {
     method,
     scheme,
     authority,
@@ -216,9 +222,9 @@ struct http_stream_request_view final {
     std::string_view path_{};
     std::string_view authority_{};
     std::string_view protocol_{};
-    // HTTP/2 (RFC 9113 §8.3): pseudo-header fields decoded on wire in order.
-    // Empty for HTTP/3 and locally synthesized push requests.
-    std::span<const http2_request_pseudo_header> pseudo_header_order_{};
+    // HTTP/2 and HTTP/3 (RFC 9113 §8.3, RFC 9114 §4.3.1): pseudo-header fields
+    // decoded on wire in order. Empty for locally synthesized push requests.
+    std::span<const http_request_pseudo_header> pseudo_header_order_{};
 };
 
 struct http_stream_request_snapshot final {
@@ -295,10 +301,10 @@ public:
     [[nodiscard]] std::optional<http_priority_fields> priority_update() const noexcept {
         return snapshot_.priority_update_;
     }
-    [[nodiscard]] std::span<const http2_request_pseudo_header> pseudo_header_order() const& noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] std::span<const http_request_pseudo_header> pseudo_header_order() const& noexcept RUVIA_LIFETIMEBOUND {
         return {pseudo_header_order_.data(), pseudo_header_count_};
     }
-    std::span<const http2_request_pseudo_header> pseudo_header_order() const&& = delete;
+    std::span<const http_request_pseudo_header> pseudo_header_order() const&& = delete;
     [[nodiscard]] const http_stream_request_snapshot& snapshot() const& noexcept RUVIA_LIFETIMEBOUND {
         return snapshot_;
     }
@@ -344,7 +350,7 @@ private:
     std::string cookie_;
     http_header_block headers_;
     std::uint16_t host_index_{static_cast<std::uint16_t>(max_http_header_fields)};
-    std::array<http2_request_pseudo_header, 5> pseudo_header_order_{};
+    std::array<http_request_pseudo_header, 5> pseudo_header_order_{};
     std::uint8_t pseudo_header_count_{0};
     http_protocol_version protocol_version_{http_protocol_version::http2};
     http_stream_request_snapshot snapshot_{};
@@ -555,7 +561,11 @@ public:
     }
     const http_header_block& trailers() const&& = delete;
     [[nodiscard]] http_header_block take_trailers() && noexcept {
+        trailer_budget_ = http_trailer_section_budget();
         return std::move(trailers_);
+    }
+    [[nodiscard]] http_validated_request_trailers take_validated_trailers() && noexcept {
+        return http_validated_request_trailers(std::move(trailers_), std::exchange(trailer_budget_, http_trailer_section_budget()));
     }
     [[nodiscard]] http_message_content_semantics content_semantics() const noexcept {
         return content_semantics_;

@@ -16,8 +16,6 @@
 #include "fields/http_field_validation.h"
 #include "message/http_message_access.h"
 #include "ruvia/borrowed_text.h"
-#include "ruvia/detail/http_validated_trailers_access.h"
-#include "ruvia/detail/request_cookie.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
@@ -111,7 +109,7 @@ std::optional<std::string_view> http_request::cookie(std::string_view name) cons
     return result;
 }
 
-http_unique_field_lookup detail::unique_request_cookie(const http_request& request, std::string_view name) noexcept {
+http_unique_field_lookup unique_request_cookie(const http_request& request, std::string_view name) noexcept {
     http_unique_field_lookup result;
     visit_named_cookies(request, name, [&result](std::string_view value) noexcept {
         result.add_occurrence(value);
@@ -120,17 +118,17 @@ http_unique_field_lookup detail::unique_request_cookie(const http_request& reque
     return result;
 }
 
-std::vector<http_header_view> detail::request_cookie_fields(const http_request& request) {
+std::vector<http_header_view> request_cookie_fields(const http_request& request) {
     std::vector<http_header_view> fields;
-    (void)http_request_access::visit_known_headers(request, http_field_kind::cookie, [&request, &fields](std::string_view field) {
+    (void)detail::http_request_access::visit_known_headers(request, detail::http_field_kind::cookie, [&request, &fields](std::string_view field) {
         if (fields.empty()) {
-            const auto first = next_cookie_pair(field);
+            const auto first = detail::next_cookie_pair(field);
             if (!first) {
                 return true;
             }
             // Size short lists exactly; only the unparsed tail contributes to the growth estimate.
-            const auto second = next_cookie_pair(field);
-            if (!field.empty() || http_request_access::has_repeated_known_header(request, http_field_kind::cookie)) {
+            const auto second = detail::next_cookie_pair(field);
+            if (!field.empty() || detail::http_request_access::has_repeated_known_header(request, detail::http_field_kind::cookie)) {
                 fields.reserve((std::max)(std::size_t{4}, field.size() / sizeof(http_header_view)));
             } else if (second) {
                 fields.reserve(2);
@@ -140,7 +138,7 @@ std::vector<http_header_view> detail::request_cookie_fields(const http_request& 
                 fields.push_back(*second);
             }
         }
-        while (const auto pair = next_cookie_pair(field)) {
+        while (const auto pair = detail::next_cookie_pair(field)) {
             fields.push_back(*pair);
         }
         return true;
@@ -152,14 +150,14 @@ namespace {
 
 // Freeze only descriptors, not the strings, before a batch can invalidate
 // later slices of the same arena. Trailer validation has excluded NUL.
-void append_aliased_trailers(http_header_block& retained, std::span<const http_header_view> fields, std::size_t bytes) {
+void append_aliased_trailers(http_header_block& retained, const http_header_range_view& fields, std::size_t bytes) {
     struct field_source final {
         detail::http_append_text_source name_;
         detail::http_append_text_source value_;
     };
     detail::http_header_descriptor_storage<field_source, 16> sources;
     sources.reserve(fields.size());
-    for (const auto& field : fields) {
+    for (const auto field : fields) {
         sources.append({{field.name(), retained.storage_view()}, {field.value(), retained.storage_view()}});
     }
     detail::http_header_block_access::reserve_append(retained, fields.size(), bytes);
@@ -168,40 +166,31 @@ void append_aliased_trailers(http_header_block& retained, std::span<const http_h
     }
 }
 
-template <typename range_type>
-[[nodiscard]] http_request_trailer_status append_trailer_fields(http_header_block& retained, http_field_section_budget& retained_budget, const range_type& fields) {
+[[nodiscard]] http_request_trailer_status append_trailer_fields(http_header_block& retained, http_field_section_budget& retained_budget, const http_header_range_view& fields) {
     auto budget = retained_budget;
     std::size_t added_bytes = 0;
     bool aliases = false;
-    if constexpr (std::same_as<range_type, http_header_block>) {
-        aliases = &fields == &retained;
-    }
-    for (const auto& field : fields) {
+    for (const auto field : fields) {
         if (const auto status = detail::charge_http_request_trailer_field(budget, field.name(), field.value()); status != http_request_trailer_status::accepted) {
             return status;
         }
         added_bytes += field.name().size() + field.value().size();
-        if constexpr (std::same_as<range_type, std::span<const http_header_view>>) {
-            if (!aliases && !retained.empty()) {
-                const auto storage = retained.storage_view();
-                aliases = detail::http_text_overlaps(storage, field.name()) || detail::http_text_overlaps(storage, field.value());
-            }
+        if (!aliases && !retained.empty()) {
+            const auto storage = retained.storage_view();
+            aliases = detail::http_text_overlaps(storage, field.name()) || detail::http_text_overlaps(storage, field.value());
         }
     }
 
     if (!aliases) {
         detail::http_header_block_access::reserve_append(retained, fields.size(), added_bytes);
-        for (const auto& field : fields) {
+        for (const auto field : fields) {
             detail::http_header_block_access::append_lowercase_reserved(retained, field.name(), field.value());
         }
-    } else if constexpr (std::same_as<range_type, http_header_block>) {
-        detail::http_header_block_access::append_block(retained, fields);
-    } else if constexpr (std::same_as<range_type, std::span<const http_header_view>>) {
-        if (fields.size() == 1) {
-            retained.append_lowercase(fields.front().name(), fields.front().value());
-        } else {
-            append_aliased_trailers(retained, fields, added_bytes);
-        }
+    } else if (fields.size() == 1) {
+        const auto field = fields[0];
+        retained.append_lowercase(field.name(), field.value());
+    } else {
+        append_aliased_trailers(retained, fields, added_bytes);
     }
     retained_budget = budget;
     return http_request_trailer_status::accepted;
@@ -214,15 +203,7 @@ http_request_trailer_status http_request_trailers::append(std::string_view name,
     return append(std::span<const http_header_view>(&field, 1));
 }
 
-http_request_trailer_status http_request_trailers::append(argument_list<http_header_view> fields) {
-    return append_trailer_fields(fields_, budget_, fields.span());
-}
-
-http_request_trailer_status http_request_trailers::append(std::span<const http_header> fields) {
-    return append_trailer_fields(fields_, budget_, fields);
-}
-
-http_request_trailer_status http_request_trailers::append(const http_header_block& fields) {
+http_request_trailer_status http_request_trailers::append(const http_header_range_view& fields) {
     return append_trailer_fields(fields_, budget_, fields);
 }
 
@@ -377,19 +358,22 @@ tl::expected<http_request, http_parse_error> make_http_request(const http_reques
     return make_http_request_impl(options.method_, options.target_, options.protocol_version_, options.scheme_, options.authority_, options.protocol_, options.headers_.view(), options.body_, options.request_target_policy_);
 }
 
-http_request_trailer_status detail::http_validated_trailers_access::adopt_validated(http_request_trailers& target, http_header_block&& fields, const http_field_section_budget& budget) {
+http_request_trailer_status http_request_trailers::adopt_validated(http_validated_request_trailers&& validated) {
+    auto& fields = validated.fields_;
+    const auto budget = validated.budget_;
     const auto initial_budget = http_trailer_section_budget();
-    if (target.fields_.empty() && target.budget_.bytes() == initial_budget.bytes()) {
+    if (fields_.empty() && budget_.bytes() == initial_budget.bytes()) {
         if (fields.empty()) {
             fields.clear();
         } else {
-            target.fields_ = std::move(fields);
+            fields_ = std::move(fields);
         }
-        target.budget_ = budget;
+        budget_ = budget;
+        validated.budget_ = initial_budget;
         return http_request_trailer_status::accepted;
     }
 
-    auto combined = target.budget_;
+    auto combined = budget_;
     for (const auto field : fields) {
         if (!combined.add_field(field.name(), field.value())) {
             return http_request_trailer_status::section_too_large;
@@ -401,10 +385,11 @@ http_request_trailer_status detail::http_validated_trailers_access::adopt_valida
         return http_request_trailer_status::section_too_large;
     }
     if (!fields.empty()) {
-        http_header_block_access::append_block(target.fields_, fields);
+        detail::http_header_block_access::append_block(fields_, fields);
         fields.clear();
     }
-    target.budget_ = combined;
+    budget_ = combined;
+    validated.budget_ = initial_budget;
     return http_request_trailer_status::accepted;
 }
 

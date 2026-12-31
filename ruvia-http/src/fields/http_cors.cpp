@@ -422,28 +422,36 @@ http_cors_preflight_result http_cors_policy::evaluate_preflight_fields(const pre
         return {};
     }
 
-    static constexpr auto allow_origin_any_bytes = make_cors_header_bytes("Access-Control-Allow-Origin", "*");
-    static constexpr auto allow_credentials_true_bytes = make_cors_header_bytes("Access-Control-Allow-Credentials", "true");
-
     const auto allow_headers = reflect_request_headers_ ? reflected_headers.view() : allowed_headers_.text();
-    std::vector<http_header> headers;
-    headers.reserve(3U + static_cast<unsigned>(allow_credentials_) + static_cast<unsigned>(!allow_headers.empty()) + static_cast<unsigned>(!max_age_.empty()));
-    if (allow_any_origin_) {
-        headers.push_back(detail::http_header_access::make_static(allow_origin_any_bytes.data(), 27U, 1U));
-    } else {
-        headers.emplace_back("Access-Control-Allow-Origin", origin);
-    }
+    const auto allow_origin_value = allow_any_origin_ ? std::string_view("*") : origin;
+    const auto allow_methods_value = allowed_methods_.text().empty() ? requested_method : allowed_methods_.text();
+    const std::size_t field_count = 3U + static_cast<std::size_t>(allow_credentials_) + static_cast<std::size_t>(!allow_headers.empty()) + static_cast<std::size_t>(!max_age_.empty());
+    std::size_t storage_bytes = std::string_view("Access-Control-Allow-Origin").size() + allow_origin_value.size() +
+        std::string_view("Access-Control-Allow-Methods").size() + allow_methods_value.size() +
+        std::string_view("Vary").size() + preflight_vary.size();
     if (allow_credentials_) {
-        headers.push_back(detail::http_header_access::make_static(allow_credentials_true_bytes.data(), 32U, 4U));
+        storage_bytes += std::string_view("Access-Control-Allow-Credentials").size() + std::string_view("true").size();
     }
-    headers.emplace_back("Access-Control-Allow-Methods", allowed_methods_.text().empty() ? requested_method : allowed_methods_.text());
     if (!allow_headers.empty()) {
-        headers.emplace_back("Access-Control-Allow-Headers", allow_headers);
+        storage_bytes += std::string_view("Access-Control-Allow-Headers").size() + allow_headers.size();
     }
     if (!max_age_.empty()) {
-        headers.emplace_back("Access-Control-Max-Age", max_age_);
+        storage_bytes += std::string_view("Access-Control-Max-Age").size() + max_age_.size();
     }
-    headers.push_back(detail::http_header_access::make_static(preflight_vary_bytes, std::string_view("Vary").size(), preflight_vary.size()));
+    http_header_block headers;
+    headers.reserve(field_count, storage_bytes);
+    headers.append("Access-Control-Allow-Origin", allow_origin_value);
+    if (allow_credentials_) {
+        headers.append("Access-Control-Allow-Credentials", "true");
+    }
+    headers.append("Access-Control-Allow-Methods", allow_methods_value);
+    if (!allow_headers.empty()) {
+        headers.append("Access-Control-Allow-Headers", allow_headers);
+    }
+    if (!max_age_.empty()) {
+        headers.append("Access-Control-Max-Age", max_age_);
+    }
+    headers.append("Vary", preflight_vary);
 
     return http_cors_preflight_result(true, std::move(headers));
 }
