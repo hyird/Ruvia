@@ -1009,6 +1009,31 @@ TEST(Ruvia, pool_lease_release_skips_expired_head_before_timer_dispatch) {
     });
 }
 
+TEST(Ruvia, pool_lease_release_observes_remote_shutdown_before_delivery) {
+    using namespace ruvia::test::worker_wait_tests;
+    ruvia::test::run_on_io_loop([](ruvia::event_loop_attachment& attachment, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        ruvia::pool_lease_scheduler scheduler(1, worker);
+        auto held = scheduler.try_acquire().value();
+        std::optional<ruvia::wait_result<ruvia::pool_lease>> first, second;
+        int departures = 0;
+        ruvia::task_group queued(worker);
+        queued.spawn(record_handoff(scheduler, {}, first, &departures));
+        queued.spawn(record_handoff(scheduler, {}, second, &departures));
+        std::jthread([&attachment] {
+            attachment.request_stop();
+        }).join();
+        EXPECT_EQ(departures, 0);
+        held.release();
+        EXPECT_EQ(departures, 2);
+        EXPECT_FALSE(first);
+        EXPECT_FALSE(second);
+        EXPECT_EQ(scheduler.leased_count(), 0U);
+        co_await queued.join();
+        EXPECT_EQ(first->status(), ruvia::wait_status::worker_stopping);
+        EXPECT_EQ(second->status(), ruvia::wait_status::worker_stopping);
+    });
+}
+
 TEST(Ruvia, pool_lease_acquire_completes_with_worker_stopping) {
     using namespace ruvia::test::worker_wait_tests;
     ruvia::test::run_on_io_loop([](ruvia::event_loop_attachment& attachment, const ruvia::worker_ref& worker) -> ruvia::task<void> {
