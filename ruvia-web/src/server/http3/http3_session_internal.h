@@ -39,7 +39,6 @@ private:
     friend class multiplexed_request_body_reader_base<http3_request_body_reader>;
 
     [[nodiscard]] bool stream_aborted() const noexcept;
-    [[nodiscard]] std::string_view pop_chunk() noexcept;
     void on_credit_returned() noexcept;
 
     http3_session& session_;

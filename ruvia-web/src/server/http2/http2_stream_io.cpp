@@ -557,15 +557,6 @@ bool http2_sans_io_request_body_reader::stream_aborted() const noexcept {
     return !state_.body_queue().ended() && connection_.stream_receive_status(stream_id_) == http2_stream_receive_status::closed;
 }
 
-std::string_view http2_sans_io_request_body_reader::pop_chunk() noexcept {
-    const auto chunk = state_.body_queue().pop();
-    // pop() returns the previous chunk's receive-window credit; the
-    // resulting WINDOW_UPDATE must reach the socket even if this reader
-    // now suspends while the peer is blocked on that window.
-    on_credit_returned();
-    return chunk;
-}
-
 void http2_sans_io_request_body_reader::on_credit_returned() noexcept {
     if (connection_.wants_write()) {
         write_signal_.notify();

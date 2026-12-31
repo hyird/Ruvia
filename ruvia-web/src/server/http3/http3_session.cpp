@@ -15,7 +15,6 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
-#include <variant>
 
 #include <asio/error.hpp>
 #include <asio/ip/udp.hpp>
@@ -23,19 +22,16 @@
 
 #include "capability/worker_capabilities.h"
 #include "context/context_access.h"
-#include "context/http_request_admission.h"
 #include "context/response_coding_policy.h"
 #include "file/response_file.h"
 #include "ruvia/detail/http3_quic_output_access.h"
 #include "ruvia/detail/http_multiplexed_stream_access.h"
-#include "ruvia/detail/http_validated_trailers_access.h"
 #include "ruvia/http3_quic_connection.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/server_observation.h"
-#include "ruvia/websocket_handshake_common.h"
 #include "ruvia/worker_ref.h"
 #include "server/connection/connection_lifecycle.h"
 #include "server/connection/connection_scanner.h"
@@ -82,15 +78,6 @@ constexpr std::uint64_t http3_max_concurrent_requests = 100;
     return saturating_add(http3_quic_duration(*server.idle_timeout_), slack);
 }
 
-[[nodiscard]] bool reject_early_request(const http_stream_request_head_event& head) noexcept {
-    return head.early_data() && !is_http_method_safe(head.method());
-}
-
-struct interim_target final {
-    http3_session& session_;
-    http_stream_id stream_id_;
-};
-
 ssl_ctx_st& quic_tls_context(http3_endpoint& endpoint) {
     auto& context = endpoint.session_config().quic_tls_context_;
     if (!context.has_value()) {
@@ -118,11 +105,8 @@ http3_session::http3_session(http3_endpoint& endpoint, connection_slot slot, con
     tls_(http3_quic_tls_session::server(quic_tls_context(endpoint))),
     datagram_bytes_{},
     client_certificate_(),
-    inbound_buffers_(*services_.options_.inbound_budget_, services_.options_.server_.max_inbound_buffer_bytes_per_connection_),
-    admission_policy_(http_request_admission_policy::server(services_.options_)),
+    session_(services_.worker_, services_.routes_, services_.options_, scanner_entry_, endpoint.session_config().request_stream_),
     write_signal_(services_.worker_),
-    handler_finished_(services_.worker_),
-    streams_(),
     buffered_response_writer_(*this, response_file_io{.worker_ = services_.worker_, .stop_ = services_.stop_token_, .timeout_ = services_.options_.server_.write_timeout_}) {
     assign_peer_address(remote_address_, remote.address());
     bind_tls_local_address(tls_.native(), tls_local_address_);
@@ -288,12 +272,11 @@ void http3_session::reset_stream(http_stream_id stream_id, http3_error_code erro
         connection_->reset_stream(stream_id, error);
     }
     if (auto* stream = find_stream(stream_id)) {
-        stream->mark_aborted();
-        if (!stream->dispatched() || stream->handler_done()) {
-            stream->mark_request_body_closed();
-            (void)stream->discard_inbound();
-            remove_stream_if_done(stream_id);
+        if (!stream->signal()) {
+            remove_stream(stream_id);
+            return;
         }
+        stream->mark_aborted();
     }
     wake_writer();
 }
@@ -311,11 +294,10 @@ http3_quic_status http3_session::submit_datagram(http_stream_id stream_id, std::
 
 void http3_session::on_datagram(const http3_datagram_event& event) {
     auto* stream = find_stream(event.stream_id());
-    if (stream == nullptr || stream->aborted() || stream->handler_done() || !stream->head().connect()) {
+    if (stream == nullptr || stream->aborted() || stream->reject_unsafe_early_data() || !stream->head().connect()) {
         return;
     }
     scanner_entry_.touch();
-    stream->note_request_body_progress(scanner_entry_.last_active_ms());
     stream->store_datagram(event.text(), services_.options_.server_.max_buffered_body_bytes_);
 }
 
@@ -372,13 +354,22 @@ void http3_session::dispatch_events() {
         if (auto* head = event->request_head()) {
             on_request_head(*head);
         } else if (auto* data = event->data()) {
-            on_data(*data);
+            const auto wake = [this]() noexcept {
+                wake_writer();
+            };
+            if (!receive_multiplexed_data(find_stream(data->stream_id()), *data, wake)) {
+                reset_stream(data->stream_id(), http3_error_code::request_cancelled);
+            }
         } else if (const auto* datagram = event->datagram()) {
             on_datagram(*datagram);
         } else if (auto* end = event->message_end()) {
-            on_message_end(*end);
+            if (auto* stream = find_stream(end->stream_id()); stream && !stream->aborted() && !stream->receive_message_end(*end)) {
+                reset_stream(stream->id(), http3_error_code::message_error);
+            }
         } else if (const auto* tunnel_end = event->tunnel_end()) {
-            on_tunnel_end(*tunnel_end);
+            if (auto* stream = find_stream(tunnel_end->stream_id())) {
+                stream->mark_request_ended();
+            }
         } else if (const auto* action = event->transport_action()) {
             // Either origin abandons the request: a peer RESET_STREAM or
             // STOP_SENDING, or the connection's own stream error (a malformed
@@ -411,7 +402,7 @@ void http3_session::start_application() {
         client_subject = extract_tls_client_certificate(&tls_.native(), client_certificate_);
     }
     served_certificate_.emplace(SSL_get_certificate(&tls_.native()));
-    base_services_.emplace(services_.capabilities_.make_connection_context_services(services_.stop_token_).with_tls_transport(connection_id_, remote_address_, remote_.port(), tls_connection_transport(client_subject, tls_selected_alpn(tls_.native()), tls_server_name(tls_.native())), *served_certificate_).with_connection_lifecycle(connection_lifecycle_).with_inbound_buffers(inbound_buffers_).with_request_stream(endpoint_.session_config().request_stream_ ? services_.options_.request_stream_ : request_stream_callback_ref{}));
+    base_services_.emplace(services_.capabilities_.make_connection_context_services(services_.stop_token_).with_tls_transport(connection_id_, remote_address_, remote_.port(), tls_connection_transport(client_subject, tls_selected_alpn(tls_.native()), tls_server_name(tls_.native())), *served_certificate_).with_connection_lifecycle(connection_lifecycle_).with_inbound_buffers(session_.inbound_buffers_).with_request_stream(session_.request_stream_ ? services_.options_.request_stream_ : request_stream_callback_ref{}));
     base_services_->bind_routes(services_.routes_);
     set_inactivity_phase();
     if (drain_begun_) {
@@ -422,109 +413,27 @@ void http3_session::start_application() {
         arm_drain_timer();
         wake_writer();
     }
-    // Authenticate the connection before releasing its bounded 0-RTT requests.
-    streams_.for_each([this](http_stream_id stream_id, http3_stream& stream) {
-        if (stream.aborted()) {
-            return;
-        }
-        if (stream.dispatch_pending() && !admit_stream(stream_id)) {
-            reset_stream(stream_id, http3_error_code::internal_error);
-        }
+    // This is the sole transition to authenticated services. Every request
+    // still in the table arrived before the handshake and has no task yet.
+    streams_.for_each([this](http3_stream& stream) noexcept {
+        admit_stream(stream);
     });
 }
 
 void http3_session::on_request_head(http_stream_request_head_event& event) {
-    const auto stream_id = event.stream_id();
-    if (find_stream(stream_id) != nullptr) {
-        reset_stream(stream_id, http3_error_code::internal_error);
+    const auto id = event.stream_id();
+    auto [stream, inserted] = streams_.try_emplace(id, std::move(event), session_);
+    if (!inserted) {
+        reset_stream(id, http3_error_code::internal_error);
         return;
     }
-    const auto& server = services_.options_.server_;
-    ++accepted_request_heads_;
     connection_lifecycle_.note_request();
-    if (!drain_begun_ && server.max_requests_per_connection_.has_value() && accepted_request_heads_ >= *server.max_requests_per_connection_) {
+    if (session_.note_request_head() && !drain_begun_) {
         begin_drain();
     }
-    // The connection validated the head; a malformed request never reaches
-    // here (RFC 9114 §4.1.2).
-    auto& stream = *streams_.try_emplace(stream_id, std::move(event), services_.routes_, endpoint_.session_config().request_stream_, &inbound_buffers_).first;
-    // An accepted stream ends the stream-less idle wait (awaiting_stream).
     set_inactivity_phase();
-    const auto& head = stream.head();
-    if (!head.connect()) {
-        stream.prepare_request_body(head.snapshot(), admission_policy_, scanner_entry_.last_active_ms());
-    } else if (head.stream_ended()) {
-        stream.mark_request_ended();
-    }
-    if (!admit_stream(stream_id)) {
-        reset_stream(stream_id, http3_error_code::internal_error);
-    }
-}
-
-void http3_session::on_data(http_stream_data_event& event) {
-    const auto stream_id = event.stream_id();
-    const auto kind = event.kind();
-    auto* stream = find_stream(stream_id);
-    // Content nobody will read -- of a stream already answered or abandoned,
-    // or a failed body -- returns its credit at once.
-    if (stream == nullptr || stream->aborted() || stream->handler_done() || reject_early_request(stream->head()) || stream->body_failure().has_value()) {
-        if (std::move(event).take_credit().valid()) {
-            wake_writer();
-        }
-        return;
-    }
-    stream->note_request_body_progress(scanner_entry_.last_active_ms());
-    const auto backlog_limit = services_.options_.server_.max_buffered_body_bytes_;
-    const auto cancel_stream = [this, stream_id]() noexcept {
-        reset_stream(stream_id, http3_error_code::request_cancelled);
-    };
-    if (kind == http_stream_data_kind::tunnel) {
-        // Tunnel bytes, as HTTP/2's on_tunnel_data. A CONNECT that no tunnel
-        // or WebSocket route accepts has no reader: its bytes are dropped and
-        // their credit returns, so its refusal is still answered.
-        if (stream->allows_tunnel_data(endpoint_.session_config().request_stream_)) {
-            store_multiplexed_tunnel_bytes(*stream, event, backlog_limit, cancel_stream);
-        } else if (std::move(event).take_credit().valid()) {
-            wake_writer();
-        }
-        return;
-    }
-    const auto wake = [this]() noexcept {
-        wake_writer();
-    };
-    store_multiplexed_request_body_chunk(*stream, event, backlog_limit, cancel_stream, wake);
-}
-
-void http3_session::on_message_end(http_stream_message_end_event& event) {
-    const auto stream_id = event.stream_id();
-    auto* stream = find_stream(stream_id);
-    if (stream != nullptr && !stream->aborted() && !stream->handler_done()) {
-        const auto trailer_budget = http_stream_event_access::trailer_budget(event);
-        if (http_validated_trailers_access::adopt_validated(stream->trailers(), std::move(event).take_trailers(), trailer_budget) != http_request_trailer_status::accepted) {
-            // RFC 9114 §4.1.2: a malformed trailer section makes the request
-            // malformed.
-            reset_stream(stream_id, http3_error_code::message_error);
-        }
-    }
-    on_stream_end(stream_id);
-}
-
-void http3_session::on_tunnel_end(const http_stream_tunnel_end_event& tunnel_end) {
-    on_stream_end(tunnel_end.stream_id());
-}
-
-void http3_session::on_stream_end(http_stream_id stream_id) {
-    auto* stream = find_stream(stream_id);
-    if (stream == nullptr || stream->request_ended()) {
-        return;
-    }
-    stream->mark_request_ended();
-    if (auto* signal = stream->signal()) {
-        signal->wake();
-    } else if (!stream->aborted() && !stream->dispatch_pending()) {
-        if (!admit_stream(stream_id)) {
-            reset_stream(stream_id, http3_error_code::internal_error);
-        }
+    if (base_services_) {
+        admit_stream(*stream);
     }
 }
 
@@ -550,8 +459,9 @@ void http3_session::on_stream_abort(const http3_transport_action_event& event) n
         if (stream->response_write_pending() && !stream->aborted() && event.origin() == http3_transport_action_origin::peer && event.action() == http3_transport_action::reset_stream) {
             connection_->reset_send_stream(stream_id, http3_error_code::request_cancelled);
         }
-        stream->mark_aborted();
-        if (!stream->dispatched() || stream->handler_done()) {
+        if (stream->signal()) {
+            stream->mark_aborted();
+        } else {
             reset_stream(stream_id, http3_error_code::request_cancelled);
         }
     }
@@ -563,16 +473,17 @@ void http3_session::on_stream_close(const http_stream_closed_event& event) noexc
         finish_drain_if_ready();
         return;
     }
-    stream->mark_closed();
+    if (!stream->signal()) {
+        remove_stream(event.stream_id());
+        return;
+    }
     // Even H3_NO_ERROR can accompany a cancellation. Clean FIN+FIN
     // retirement never interrupts an outstanding local write.
     if (stream->response_write_pending() || event.try_http3_error().value_or(http3_error_code::no_error) != http3_error_code::no_error) {
         stream->mark_aborted();
+    } else {
+        stream->signal()->wake();
     }
-    if (auto* signal = stream->signal()) {
-        signal->wake();
-    }
-    remove_stream_if_done(event.stream_id());
 }
 
 void http3_session::wake_output_waiters() noexcept {
@@ -584,48 +495,27 @@ void http3_session::wake_output_waiters() noexcept {
     wake_multiplexed_output_waiters(codec(), streams_, std::exchange(datagram_output_blocked_, false));
 }
 
-void http3_session::remove_stream_if_done(http_stream_id stream_id) noexcept {
-    auto* stream_ptr = streams_.find(stream_id);
-    if (stream_ptr == nullptr) {
-        return;
-    }
-    auto& stream = *stream_ptr;
-    // A dispatched handler still borrows the stream until it finishes.
-    if (stream.dispatched() ? !stream.handler_done() : (!stream.closed() && !stream.aborted())) {
-        return;
-    }
-    if (stream.discard_inbound()) {
-        wake_writer();
-    }
-    if (stream.tunnel()) {
-        --tunnel_streams_;
-    }
+void http3_session::remove_stream(http_stream_id stream_id) noexcept {
+    // Destruction refunds all remaining receive credit before the writer runs.
     streams_.erase(stream_id);
     set_inactivity_phase();
     finish_drain_if_ready();
+    wake_writer();
 }
 
-void http3_session::finish_stream_handler(http_stream_id stream_id) noexcept {
-    auto* stream = find_stream(stream_id);
-    if (stream == nullptr) {
-        return;
-    }
-    if (!stream->aborted()) {
+void http3_session::finish_stream_handler(http3_stream& stream) noexcept {
+    if (!stream.aborted() && !session_.terminated()) {
         ++completed_responses_;
     }
-    stream->mark_handler_done();
-    if (stream->aborted() && lifecycle_ == lifecycle_type::open) {
-        connection_->reset_stream(stream_id, http3_error_code::request_cancelled);
-    } else if (!stream->request_ended() && lifecycle_ == lifecycle_type::open) {
-        // RFC 9114 §4.1.2: once the response is complete the server may stop
-        // reading the request with H3_NO_ERROR.
-        connection_->stop_receiving(stream_id, http3_error_code::no_error);
+    if (lifecycle_ == lifecycle_type::open) {
+        if (stream.aborted()) {
+            connection_->reset_stream(stream.id(), http3_error_code::request_cancelled);
+        } else if (!stream.request_ended()) {
+            // RFC 9114 §4.1.2: a completed response may decline further DATA.
+            connection_->stop_receiving(stream.id(), http3_error_code::no_error);
+        }
     }
-    // Content that arrived but was never read holds connection credit.
-    stream->mark_request_body_closed();
-    (void)stream->discard_inbound();
-    remove_stream_if_done(stream_id);
-    wake_writer();
+    remove_stream(stream.id());
 }
 
 void http3_session::set_inactivity_phase() noexcept {
@@ -635,207 +525,56 @@ void http3_session::set_inactivity_phase() noexcept {
     update_multiplexed_inactivity_phase(inactivity_phase_, scanner_entry_, {
                                                                                .peer_settings_received_ = base_services_.has_value() && codec().peer_settings().has_value(),
                                                                                .header_block_in_progress_ = base_services_.has_value() && codec().header_block_in_progress(),
-                                                                               .stream_active_ = !streams_.empty() || active_handler_tasks_ != 0,
-                                                                               .tunnel_active_ = tunnel_streams_ != 0,
+                                                                               .stream_active_ = !streams_.empty(),
+                                                                               .tunnel_active_ = session_.tunnel_streams_ != 0,
                                                                            });
 }
 
 void http3_session::expire_stream_deadlines(std::int64_t now_ms) noexcept {
-    expire_multiplexed_stream_deadlines(
-        streams_, now_ms, services_.options_.server_,
-        [](const http3_stream& stream) noexcept {
-        return stream.aborted();
-    },
-        [this](http_stream_id stream_id) noexcept {
+    expire_multiplexed_stream_deadlines(streams_, now_ms, [this](http_stream_id stream_id) noexcept {
         reset_stream(stream_id, http3_error_code::request_cancelled);
     });
 }
 
-bool http3_session::admit_stream(http_stream_id stream_id) {
-    auto* stream = find_stream(stream_id);
-    if (stream != nullptr && !base_services_) {
-        stream->defer_dispatch();
-        return true;
+struct http3_session::dispatch_adapter final {
+    using body_reader_type = http3_request_body_reader;
+    using response_sink_type = http3_response_stream_sink;
+    using tunnel_transport_type = http3_tunnel_transport;
+    using error_type = http3_error_code;
+    static constexpr auto cancel_code = error_type::request_cancelled;
+
+    http3_session& engine_;
+    http3_stream& stream_;
+
+    [[nodiscard]] http3_connection& codec() const noexcept {
+        return engine_.codec();
     }
-    if (stream == nullptr || stream->handler_done()) {
-        return false;
+    [[nodiscard]] http3_buffered_response_writer& writer() const noexcept {
+        return engine_.writer();
     }
-    struct admission_adapter final {
-        http3_session* session_;
-        http_stream_id stream_id_;
+    void emplace_body_reader(std::optional<body_reader_binding<body_reader_type>>& storage, http_interim_response_output* continue_output) const {
+        storage.emplace(engine_.worker(), engine_, stream_, *stream_.signal(), continue_output);
+    }
+    void emplace_response_sink(std::optional<response_sink_type>& storage, http_known_method method, worker_codecs& codecs, http_response_coding_selection coding, const compression_config* compression) const {
+        storage.emplace(engine_, stream_, *stream_.signal(), method, codecs, coding, compression);
+    }
+    [[nodiscard]] tunnel_transport_type make_tunnel_transport() const {
+        return tunnel_transport_type(engine_, stream_, *stream_.signal());
+    }
+    void reset_stream(error_type code) const noexcept {
+        engine_.reset_stream(stream_.id(), code);
+    }
+    [[nodiscard]] bool stream_aborted() const noexcept {
+        return stream_.aborted();
+    }
+    void finish() const noexcept {
+        engine_.finish_stream_handler(stream_);
+    }
+};
 
-        void after_begin_dispatch(multiplexed_stream_signal& signal) const noexcept {
-            if (const auto* target = session_->find_stream(stream_id_); target != nullptr && target->aborted()) {
-                signal.stop();
-            }
-        }
-        [[nodiscard]] auto executor() const noexcept {
-            return session_->services_.io_.get_executor();
-        }
-        [[nodiscard]] task<void> make_task() const {
-            return session_->dispatch_one(stream_id_);
-        }
-        void on_task_finished(std::exception_ptr exception) const noexcept {
-            if (exception != nullptr) {
-                // dispatch_one() contains its failures, so this is a broken invariant. The connection is kept, where HTTP/2 ends its session: this stream's state is restored right below, outside the coroutine.
-                session_->services_.options_.connection_failure_.invoke(session_->remote_address_, std::move(exception));
-            }
-            session_->finish_stream_handler(stream_id_);
-        }
-        void on_launch_failed() const noexcept {
-            if (auto* target = session_->find_stream(stream_id_)) {
-                target->mark_handler_done();
-            }
-        }
-        void set_inactivity_phase() const noexcept {
-            session_->set_inactivity_phase();
-        }
-        void finish_drain_if_ready() const noexcept {
-            session_->finish_drain_if_ready();
-        }
-        void wake_writer() const noexcept {
-            session_->wake_writer();
-        }
-    };
-    return admit_multiplexed_stream(admission_adapter{this, stream_id}, *stream, services_.worker_, termination_, active_handler_tasks_, handler_finished_, services_.options_, remote_address_);
-}
-
-task<void> http3_session::dispatch_one(http_stream_id stream_id) {
-    const auto& routes = services_.routes_;
-    const auto& options = services_.options_;
-    try {
-        const auto request_start = options.access_log_.callback_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        co_await multiplexed_dispatch_turn(services_.worker_);
-        auto* stream = find_stream(stream_id);
-        auto* signal = stream != nullptr ? stream->signal() : nullptr;
-        if (signal == nullptr) {
-            throw std::logic_error("HTTP/3 request dispatched without its stream");
-        }
-        const auto& head = stream->head();
-        http_request request = head.build_request();
-        interim_target target{*this, stream_id};
-        http_interim_response_output interim_output(&target, [](void* raw, const http_interim_response_head& interim) {
-            auto& output = *static_cast<interim_target*>(raw);
-            // RFC 9114 §4.1: any number of 1xx heads may precede the final one.
-            if (output.session_.codec().submit_interim_response_head(output.stream_id_, interim) != http_submit_status::accepted) {
-                throw std::invalid_argument("HTTP/3 interim response rejected");
-            }
-            output.session_.wake_writer();
-        }, services_.worker_);
-        http_connection_advertisement_output advertisements(this, [](void* raw, std::span<const std::string_view> origins) -> bool {
-            auto& session = *static_cast<http3_session*>(raw);
-            const auto notify = [&session]() noexcept {
-                session.wake_writer();
-            };
-            return finish_multiplexed_advertisement_submit(session.codec().submit_origin_advertisement(origins), "HTTP/3 ORIGIN advertisement rejected", notify);
-        }, nullptr);
-        const auto expectation_plan = head.expectation_plan(http_unsupported_expectation_policy::reject);
-        auto admission_services = base_services_->make_request_services();
-        auto reset_request = [this, stream_id](request_reset_code error) noexcept {
-            const auto* code = std::get_if<http3_error_code>(&error);
-            reset_stream(stream_id, code != nullptr ? *code : http3_error_code::request_cancelled);
-        };
-        const auto request_priority = [this, stream]() noexcept {
-            // nghttp3 applies complete PRIORITY_UPDATE frames. Keep the last
-            // observed value if QUIC retires the stream before the handler exits.
-            if (const auto priority = codec().stream_priority(stream->id())) {
-                stream->set_priority(priority);
-            }
-            return stream->priority();
-        };
-        request_stream_control stream_control{.reset_ = reset_request, .priority_ = request_priority};
-        const auto& initial = head.snapshot();
-        context_request_transport request_transport;
-        context_request_body_binding initial_body_binding;
-        bind_multiplexed_request_services(
-            admission_services, request_transport, initial_body_binding, *stream, initial, initial.initial_end_stream_, head.early_data(), stream_control,
-            {
-                .interim_output_ = &interim_output,
-                .connection_advertisements_ = &advertisements,
-            });
-
-        struct dispatch_adapter final {
-            using body_reader_type = http3_request_body_reader;
-            using response_sink_type = http3_response_stream_sink;
-            using tunnel_transport_type = http3_tunnel_transport;
-
-            http3_session& session_;
-            http3_stream& stream_;
-            multiplexed_stream_signal& signal_;
-
-            [[nodiscard]] http_stream_id stream_id() const noexcept {
-                return stream_.id();
-            }
-            [[nodiscard]] http3_buffered_response_writer& writer() const noexcept {
-                return session_.writer();
-            }
-            void emplace_body_reader(std::optional<body_reader_binding<body_reader_type>>& storage, http_interim_response_output* continue_output) const {
-                storage.emplace(session_.services_.worker_, session_, stream_, signal_, continue_output);
-            }
-            void emplace_response_sink(std::optional<response_sink_type>& storage, http_known_method method, worker_codecs& codecs, http_response_coding_selection coding, const compression_config* compression) const {
-                storage.emplace(session_, stream_, signal_, method, codecs, coding, compression);
-            }
-            void reset_stream(bool cancelled) const noexcept {
-                session_.reset_stream(stream_.id(), cancelled ? http3_error_code::request_cancelled : http3_error_code::internal_error);
-            }
-            [[nodiscard]] bool stream_aborted() const noexcept {
-                return stream_.aborted();
-            }
-            [[nodiscard]] bool reject_replay_unsafe_early_request() const noexcept {
-                return reject_early_request(stream_.head());
-            }
-            [[nodiscard]] bool can_accept_tunnel() const noexcept {
-                return true;
-            }
-            [[nodiscard]] bool can_accept_websocket() const noexcept {
-                return true;
-            }
-            void submit_connect_head(const http_response& head_response) const {
-                if (session_.codec().submit_connect_response_head(stream_.id(), head_response, detail::current_http_date_seconds()) != http_submit_status::accepted) {
-                    throw std::invalid_argument("HTTP/3 CONNECT response head rejected");
-                }
-            }
-            [[nodiscard]] auto validate_websocket(const http_request& req, websocket_handshake_validation_options opts) const {
-                return session_.codec().validate_websocket_handshake(stream_.id(), req, opts);
-            }
-            [[nodiscard]] websocket_extended_connect_negotiation submit_websocket(const http_request& req, const websocket_handshake_validation_result& validation, websocket_server_handshake_options opts) const {
-                const auto result = session_.codec().submit_websocket_handshake(stream_.id(), req, validation, opts, detail::current_http_date_seconds());
-                if (!result) {
-                    throw std::invalid_argument("HTTP/3 WebSocket handshake rejected");
-                }
-                return *result;
-            }
-            [[nodiscard]] tunnel_transport_type finish_upgrade_commit(http_status_code status, context& context_value, http_response_tail& tail) const {
-                if (!stream_.tunnel()) {
-                    stream_.mark_tunnel();
-                    ++session_.tunnel_streams_;
-                }
-                const auto set_phase = [this]() noexcept {
-                    session_.set_inactivity_phase();
-                };
-                const auto wake = [this]() noexcept {
-                    session_.wake_writer();
-                };
-                commit_multiplexed_upgrade_common(stream_, context_value, tail, session_.services_.options_.access_log_, status, set_phase, wake);
-                return tunnel_transport_type(session_, stream_, signal_);
-            }
-            void prepare_response_stream_dispatch() const noexcept {}
-        };
-
-        co_await dispatch_multiplexed_request_stream(
-            dispatch_adapter{
-                .session_ = *this,
-                .stream_ = *stream,
-                .signal_ = *signal,
-            },
-            *stream, *signal, request, expectation_plan, request_start, head.connect(), admission_policy_, admission_services, interim_output, routes, options, scanner_entry_, inbound_buffers_, remote_address_);
-    } catch (...) {
-        const auto failure = std::current_exception();
-        auto* stream = find_stream(stream_id);
-        if (stream != nullptr && !stream->aborted()) {
-            reset_stream(stream_id, http3_error_code::internal_error);
-        }
-        options.connection_failure_.invoke(remote_address_, failure);
+void http3_session::admit_stream(http3_stream& stream) noexcept {
+    if (!session_.dispatch(dispatch_adapter{*this, stream}, *base_services_)) {
+        reset_stream(stream.id(), http3_error_code::internal_error);
     }
 }
 
@@ -857,10 +596,7 @@ task<void> http3_session::run() {
     terminate(std::make_error_code(std::errc::connection_aborted));
     drain_timer_.cancel();
     timer_.cancel();
-    // Handlers borrow this session until they finish.
-    while (active_handler_tasks_ != 0) {
-        co_await handler_finished_.wait();
-    }
+    co_await session_.tasks_.join();
     if (failure != nullptr) {
         std::rethrow_exception(failure);
     }
@@ -1095,7 +831,7 @@ void http3_session::close_now() noexcept {
 }
 
 void http3_session::terminate(std::error_code error) noexcept {
-    if (!termination_.terminate(error)) {
+    if (!session_.terminate(error)) {
         return;
     }
     streams_.for_each([](http_stream_id, http3_stream& stream) noexcept {
@@ -1128,7 +864,7 @@ void http3_session::begin_drain() {
     }
     // HTTP/2 has no such phase: its drain starts on a connection that needs no handshake first.
     if (!connection_->http3_started()) {
-        if (streams_.empty() && accepted_request_heads_ == 0) {
+        if (session_.accepted_request_heads_ == 0) {
             // No request can be in flight before the handshake completed.
             connection_->close(http3_error_code::no_error);
             wake_writer();
@@ -1155,7 +891,7 @@ void http3_session::arm_drain_timer() noexcept {
     const auto bound = (std::min)(multiplexed_drain_round_trip_bound, (std::max)(round_trip, std::chrono::milliseconds(1)));
     drain_timer_.arm_if_needed(
         services_.worker_,
-        termination_.terminated(),
+        session_.terminated(),
         codec().drain_final(),
         bound,
         this,
@@ -1187,7 +923,7 @@ void http3_session::drain_timer_expired() noexcept {
     const auto finish = [this]() noexcept {
         finish_drain_if_ready();
     };
-    drain_timer_.finish_expired_drain(lifecycle_ == lifecycle_type::open, termination_.terminated(), finish_protocol, wake, finish);
+    drain_timer_.finish_expired_drain(lifecycle_ == lifecycle_type::open, session_.terminated(), finish_protocol, wake, finish);
 }
 
 void http3_session::finish_drain_if_ready() noexcept {
@@ -1201,7 +937,7 @@ void http3_session::finish_drain_if_ready() noexcept {
         terminate(std::make_error_code(std::errc::timed_out));
         on_clean();
     };
-    drain_timer_.finish_if_ready(lifecycle_ == lifecycle_type::open && drain_begun_ && !connection_->closed() && codec().drain_final() && final_goaway_flushed_, streams_.empty() && active_handler_tasks_ == 0 && codec().drained(), on_clean, on_timeout);
+    drain_timer_.finish_if_ready(lifecycle_ == lifecycle_type::open && drain_begun_ && !connection_->closed() && codec().drain_final() && final_goaway_flushed_, streams_.empty() && codec().drained(), on_clean, on_timeout);
 }
 
 }  // namespace ruvia::detail

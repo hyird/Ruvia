@@ -12,6 +12,8 @@
 #include "context/http_request_admission.h"
 #include "routing/route_stream_dispatch.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/detail/http_multiplexed_stream_access.h"
+#include "ruvia/detail/http_validated_trailers_access.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_protocol.h"
@@ -24,41 +26,16 @@
 namespace ruvia::detail {
 namespace {
 
-// Unpacks one DATA event into either the body-limited request stream or an
-// unlimited tunnel queue, adopting already-owned bytes when the queue is empty.
-[[nodiscard]] multiplexed_body_store_status store_multiplexed_data_event(multiplexed_request_stream_state& stream, http_stream_data_event& event, std::size_t backlog_limit, bool enforce_body_limit) {
-    if (stream.body_queue().queued_bytes() == 0 && event.owns_bytes()) {
-        auto owned = std::move(event).take_bytes();
-        auto credit = std::move(event).take_credit();
-        return enforce_body_limit ? stream.store_body(std::move(owned), std::move(credit), backlog_limit) : stream.body_queue().enqueue_bounded(std::move(owned), std::move(credit), backlog_limit);
+[[nodiscard]] route_resolution resolve_multiplexed_route(const http_stream_request_head_event& head, const multiplexed_session& session) noexcept {
+    if (session.request_stream_) {
+        return resolve_request_stream_route(head.connect());
     }
-    const auto bytes = event.text();
-    auto credit = std::move(event).take_credit();
-    return enforce_body_limit ? stream.store_body(bytes, std::move(credit), backlog_limit) : stream.body_queue().enqueue_bounded(bytes, std::move(credit), backlog_limit);
+    const auto target = head.path();
+    const auto path = target.substr(0, target.find('?'));
+    return session.routes_.resolve(route_request_view{classify_http_method(head.method()), head.method(), path, head.authority(), head.connect_protocol()});
 }
 
 }  // namespace
-
-multiplexed_dispatch_turn::multiplexed_dispatch_turn(const worker_ref& worker_value) :
-    worker_(worker_value) {
-    if (!worker_.valid()) {
-        throw std::invalid_argument("multiplexed dispatch requires a worker");
-    }
-}
-
-bool multiplexed_dispatch_turn::await_ready() {
-    if (std::exchange(started_, true)) {
-        throw std::logic_error("multiplexed dispatch turn already awaited");
-    }
-    if (!worker_.is_current()) {
-        throw std::logic_error("multiplexed dispatch requires its worker");
-    }
-    return false;
-}
-
-void multiplexed_dispatch_turn::await_suspend(std::coroutine_handle<> continuation) noexcept {
-    worker_.defer_resume(continuation);
-}
 
 connection_scanner::phase multiplexed_inactivity_phase(multiplexed_inactivity_state state) noexcept {
     if (!state.peer_settings_received_ || state.header_block_in_progress_) {
@@ -157,25 +134,28 @@ void multiplexed_drain_timer::finish_if_ready(bool ready_to_finish, bool all_dra
     }
 }
 
-bool multiplexed_session_termination::terminate(std::error_code error) noexcept {
+multiplexed_session::multiplexed_session(const worker_ref& worker, const route_table& routes, const http_server_options& options, connection_scanner::entry& scanner_entry, bool request_stream) :
+    routes_(routes),
+    options_(options),
+    scanner_entry_(scanner_entry),
+    request_stream_(request_stream),
+    admission_policy_(http_request_admission_policy::server(options)),
+    inbound_buffers_(*options.inbound_budget_, options.server_.max_inbound_buffer_bytes_per_connection_),
+    tasks_(worker) {}
+
+bool multiplexed_session::note_request_head() noexcept {
+    ++accepted_request_heads_;
+    const auto limit = options_.server_.max_requests_per_connection_;
+    return limit && accepted_request_heads_ >= *limit;
+}
+
+bool multiplexed_session::terminate(std::error_code error) noexcept {
     if (terminated()) {
         return false;
     }
     error_ = error ? error : std::make_error_code(std::errc::connection_aborted);
-    if (stop_source_) {
-        stop_source_->request_stop();
-    }
+    tasks_.request_stop();
     return true;
-}
-
-stop_token multiplexed_session_termination::token() {
-    if (!stop_source_) {
-        stop_source_.emplace();
-        if (terminated()) {
-            stop_source_->request_stop();
-        }
-    }
-    return stop_source_->token();
 }
 
 multiplexed_stream_signal::output_wait_guard::output_wait_guard(multiplexed_stream_signal& signal) noexcept :
@@ -197,9 +177,9 @@ multiplexed_stream_signal::output_operation_guard::~output_operation_guard() noe
     signal_.output_operation_started_ms_.reset();
 }
 
-multiplexed_stream_signal::multiplexed_stream_signal(const worker_ref& worker_value, multiplexed_session_termination& termination) :
+multiplexed_stream_signal::multiplexed_stream_signal(const worker_ref& worker_value, multiplexed_session& session) :
     signal_(worker_value),
-    termination_(termination) {}
+    session_(session) {}
 
 void multiplexed_stream_signal::wake() noexcept {
     signal_.notify();
@@ -207,28 +187,19 @@ void multiplexed_stream_signal::wake() noexcept {
 
 void multiplexed_stream_signal::stop() noexcept {
     stopped_ = true;
-    if (stop_source_) {
-        stop_source_->request_stop();
-    }
+    stop_source_.request_stop();
     wake();
 }
 
 const stop_token& multiplexed_stream_signal::combined_stop_token(const stop_token& base_token) noexcept {
     if (!combined_token_) {
         try {
-            if (!stop_source_) {
-                stop_source_.emplace();
-            }
-            if (stopped()) {
-                stop_source_->request_stop();
-            }
             if (base_token.stoppable()) {
-                auto* const source = &*stop_source_;
-                base_token.register_callback(parent_stop_, [source]() noexcept {
-                    source->request_stop();
+                base_token.register_callback(parent_stop_, [this]() noexcept {
+                    stop_source_.request_stop();
                 });
             }
-            combined_token_.emplace(stop_source_->token());
+            combined_token_.emplace(stop_source_.token());
         } catch (...) {
             ruvia::report_unhandled_failure("multiplexed stream stop token", std::current_exception());
             return base_token;
@@ -323,43 +294,25 @@ multiplexed_request_body_queue::multiplexed_request_body_queue(inbound_buffer_ac
     queued_(inbound),
     active_(inbound) {}
 
-multiplexed_body_store_status multiplexed_request_body_queue::enqueue_bounded(std::string_view bytes, http_received_data_credit&& credit, std::size_t backlog_limit) {
-    const auto current_bytes = queued_.size();
-    if (current_bytes > backlog_limit || bytes.size() > backlog_limit - current_bytes) {
+multiplexed_body_store_status multiplexed_request_body_queue::enqueue_bounded(http_stream_data_event& event, std::size_t backlog_limit) {
+    const auto queued = queued_.size();
+    const auto size = event.bytes().size();
+    if (size > backlog_limit - queued) {
         return multiplexed_body_store_status::backlog_overflow;
     }
-    if (bytes.empty()) {
-        queued_.merge_credit(std::move(credit));
-        return multiplexed_body_store_status::stored;
-    }
     try {
-        queued_.append(bytes);
+        if (queued == 0 && event.owns_bytes()) {
+            auto owned = std::move(event).take_bytes();
+            queued_.discard_bytes();
+            queued_.reservation_.resize_to(owned.capacity());
+            queued_.storage_.emplace<std::vector<std::byte>>(std::move(owned));
+        } else {
+            queued_.append(event.text());
+        }
     } catch (const inbound_buffer_limit_error&) {
         return multiplexed_body_store_status::buffer_limit;
     }
-    queued_.merge_credit(std::move(credit));
-    return multiplexed_body_store_status::stored;
-}
-
-multiplexed_body_store_status multiplexed_request_body_queue::enqueue_bounded(std::vector<std::byte>&& owned_bytes, http_received_data_credit&& credit, std::size_t backlog_limit) {
-    if (!queued_.empty()) {
-        return enqueue_bounded(as_chars(byte_view(owned_bytes)), std::move(credit), backlog_limit);
-    }
-    if (owned_bytes.size() > backlog_limit) {
-        return multiplexed_body_store_status::backlog_overflow;
-    }
-    if (owned_bytes.empty()) {
-        queued_.merge_credit(std::move(credit));
-        return multiplexed_body_store_status::stored;
-    }
-    queued_.discard_bytes();
-    try {
-        queued_.reservation_.resize_to(owned_bytes.capacity());
-    } catch (const inbound_buffer_limit_error&) {
-        return multiplexed_body_store_status::buffer_limit;
-    }
-    queued_.storage_.emplace<std::vector<std::byte>>(std::move(owned_bytes));
-    queued_.merge_credit(std::move(credit));
+    queued_.merge_credit(std::move(event).take_credit());
     return multiplexed_body_store_status::stored;
 }
 
@@ -371,7 +324,6 @@ bool multiplexed_request_body_queue::release_active() noexcept {
 }
 
 std::string_view multiplexed_request_body_queue::pop() & {
-    (void)release_active();
     if (queued_.empty()) {
         return {};
     }
@@ -458,121 +410,98 @@ void multiplexed_request_body_queue::discard_unread() noexcept {
     active_.credit_.reset();
 }
 
-bool multiplexed_request_body_queue::discard() noexcept {
-    const bool returned = queued_.credit_.has_value() || active_.credit_.has_value();
-    discard_unread();
-    active_.discard_bytes();
-    return returned;
-}
-
-multiplexed_request_stream_state::multiplexed_request_stream_state(inbound_buffer_account* inbound) noexcept :
-    body_queue_(inbound) {}
-
-bool multiplexed_request_stream_state::select_route(const route_table& routes, bool request_stream, const http_stream_request_head_event& head) noexcept {
-    if (route_selected_ || head.method().empty()) {
-        return false;
-    }
-    const auto method = classify_http_method(head.method());
-    if (request_stream) {
-        resolution_ = resolve_request_stream_route(method == http_known_method::connect);
-    } else {
-        const auto target = head.path();
-        const auto path = target.substr(0, target.find('?'));
-        const auto protocol = http_canonical_extended_connect_protocol(head.protocol());
-        resolution_ = routes.resolve(route_request_view{method, head.method(), path, head.authority(), protocol});
-    }
-    route_selected_ = true;
-    return true;
-}
-
-bool multiplexed_request_stream_state::allows_tunnel_data(bool request_stream) const noexcept {
-    if (!route_selected_) {
-        return false;
-    }
-    if (request_stream) {
-        return true;
+multiplexed_request_stream_state::multiplexed_request_stream_state(http_stream_request_head_event&& head, multiplexed_session& session) noexcept :
+    session_(session),
+    head_(std::move(head)),
+    resolution_(resolve_multiplexed_route(head_, session)),
+    body_queue_(&session.inbound_buffers_),
+    reject_unsafe_early_data_(head_.early_data() && !is_http_method_safe(head_.method())) {
+    const auto& initial = head_.snapshot();
+    if (initial.priority_update_) {
+        priority_ = initial.priority_update_->request_priority();
     }
     const auto* resolved = resolution_.resolved();
-    return resolved != nullptr && (resolved->route().endpoint().tunnel() != nullptr || resolved->route().endpoint().websocket() != nullptr);
-}
-
-void multiplexed_request_stream_state::prepare_request_body(const http_stream_request_snapshot& head, const http_request_admission_policy& policy, std::int64_t now_ms) noexcept {
-    remaining_body_bytes_ = http_request_body_limit(resolution_, policy).read_ceiling();
-    if (head.declared_content_length_ && *head.declared_content_length_ > remaining_body_bytes_ && resolution_.resolved() != nullptr) {
+    if (head_.connect()) {
+        accepts_tunnel_data_ = resolved != nullptr && (resolved->route().endpoint().tunnel() != nullptr || resolved->route().endpoint().websocket() != nullptr);
+        if (head_.stream_ended()) {
+            body_queue_.mark_ended();
+        }
+        return;
+    }
+    remaining_body_bytes_ = http_request_body_limit(resolution_, session.admission_policy_).read_ceiling();
+    if (initial.declared_content_length_ && *initial.declared_content_length_ > remaining_body_bytes_ && resolved != nullptr) {
         mark_body_failure(http_request_body_failure::too_large);
     }
-    if (head.body_open_) {
-        request_body_deadline_.open(now_ms);
+    if (initial.body_open_) {
+        request_body_deadline_.open(session.scanner_entry_.last_active_ms());
     } else {
         body_queue_.mark_ended();
     }
 }
 
-multiplexed_body_store_status multiplexed_request_stream_state::store_body(std::string_view data, http_received_data_credit&& credit, std::size_t backlog_limit) {
-    if (data.size() > remaining_body_bytes_) {
+multiplexed_request_stream_state::~multiplexed_request_stream_state() {
+    if (tunnel_) {
+        --session_.tunnel_streams_;
+    }
+}
+
+void multiplexed_request_stream_state::mark_tunnel() noexcept {
+    tunnel_ = true;
+    ++session_.tunnel_streams_;
+}
+
+multiplexed_body_store_status multiplexed_request_stream_state::store_data(http_stream_data_event& event) {
+    const bool tunnel = event.kind() == http_stream_data_kind::tunnel;
+    const auto size = event.bytes().size();
+    if (size == 0 || body_failure_ || reject_unsafe_early_data_ || (signal_ && signal_->stopped()) || (tunnel && !accepts_tunnel_data_)) {
+        return multiplexed_body_store_status::discarded;
+    }
+    if (!tunnel && size > remaining_body_bytes_) {
         return multiplexed_body_store_status::too_large;
     }
-    if (const auto status = body_queue_.enqueue_bounded(data, std::move(credit), backlog_limit); status != multiplexed_body_store_status::stored) {
-        return status;
+    const auto result = body_queue_.enqueue_bounded(event, session_.options_.server_.max_buffered_body_bytes_);
+    if (!tunnel && result == multiplexed_body_store_status::stored) {
+        remaining_body_bytes_ -= size;
+        request_body_deadline_.progress(session_.scanner_entry_.last_active_ms());
     }
-    remaining_body_bytes_ -= data.size();
-    return multiplexed_body_store_status::stored;
+    return result;
 }
 
-multiplexed_body_store_status multiplexed_request_stream_state::store_body(std::vector<std::byte>&& owned_data, http_received_data_credit&& credit, std::size_t backlog_limit) {
-    const auto byte_count = owned_data.size();
-    if (byte_count > remaining_body_bytes_) {
-        return multiplexed_body_store_status::too_large;
+bool multiplexed_request_stream_state::receive_message_end(http_stream_message_end_event& event) {
+    const auto budget = http_stream_event_access::trailer_budget(event);
+    if (http_validated_trailers_access::adopt_validated(trailers_, std::move(event).take_trailers(), budget) != http_request_trailer_status::accepted) {
+        return false;
     }
-    if (const auto status = body_queue_.enqueue_bounded(std::move(owned_data), std::move(credit), backlog_limit); status != multiplexed_body_store_status::stored) {
-        return status;
-    }
-    remaining_body_bytes_ -= byte_count;
-    return multiplexed_body_store_status::stored;
+    mark_request_ended();
+    return true;
 }
 
-void multiplexed_request_stream_state::discard_unread_body() noexcept {
-    body_queue_.discard_unread();
-}
-
-bool multiplexed_request_stream_state::discard_body() noexcept {
-    return body_queue_.discard();
-}
-
-multiplexed_stream_signal* multiplexed_request_stream_state::begin_dispatch(const worker_ref& worker_value, multiplexed_session_termination& termination) {
-    if (!route_selected_ || signal_) {
-        return nullptr;
-    }
-    signal_.emplace(worker_value, termination);
-    return &*signal_;
-}
-
-void multiplexed_request_stream_state::wake_output_waiter() noexcept {
-    if (signal_.has_value() && signal_->waiting_output()) {
+void multiplexed_request_stream_state::mark_request_ended() noexcept {
+    request_body_deadline_.close();
+    body_queue_.mark_ended();
+    if (signal_) {
         signal_->wake();
     }
 }
 
-void multiplexed_request_stream_state::note_request_body_progress(std::int64_t now_ms) noexcept {
-    request_body_deadline_.progress(now_ms);
-}
-
-void multiplexed_request_stream_state::mark_request_body_closed() noexcept {
+void multiplexed_request_stream_state::discard_unread_body() noexcept {
     request_body_deadline_.close();
+    body_queue_.discard_unread();
 }
 
-bool multiplexed_request_stream_state::request_body_overdue(std::int64_t now_ms, const std::optional<timeout_duration>& inactivity, const std::optional<timeout_duration>& completion) const noexcept {
-    return request_body_deadline_.overdue(now_ms, inactivity, completion);
+void multiplexed_request_stream_state::wake_output_waiter() noexcept {
+    if (signal_ && signal_->waiting_output()) {
+        signal_->wake();
+    }
 }
 
-multiplexed_stream_deadline_expiry check_multiplexed_stream_deadlines(multiplexed_request_stream_state& stream, std::int64_t now_ms, const server_config& server) noexcept {
-    if (stream.request_body_overdue(now_ms, server.request_body_timeout_, server.body_completion_timeout_)) {
-        return multiplexed_stream_deadline_expiry::request_body;
+bool multiplexed_request_stream_state::deadline_expired(std::int64_t now_ms) noexcept {
+    if (signal_ ? signal_->stopped() : session_.terminated()) {
+        return false;
     }
-    if (auto* signal = stream.signal(); signal != nullptr && signal->output_wait_expired(now_ms, server.write_timeout_, server.write_completion_timeout_)) {
-        return multiplexed_stream_deadline_expiry::output_wait;
-    }
-    return multiplexed_stream_deadline_expiry::none;
+    const auto& server = session_.options_.server_;
+    return request_body_deadline_.overdue(now_ms, server.request_body_timeout_, server.body_completion_timeout_) ||
+        (signal_ && signal_->output_wait_expired(now_ms, server.write_timeout_, server.write_completion_timeout_));
 }
 
 multiplexed_file_read_limiter::slot::slot(slot&& other) noexcept :
@@ -674,37 +603,32 @@ task<http_response> respond_http_request_body_failure(const route_table& routes,
     return respond_http_request_rejection(routes, request, http_request_rejection::error(make_http_protocol_error(failure)), services);
 }
 
-void store_multiplexed_request_body_chunk(multiplexed_request_stream_state& stream, http_stream_data_event& event, std::size_t backlog_limit, function_ref<void() noexcept> cancel_stream, function_ref<void() noexcept> wake_writer) {
-    // Credit the stream does not keep returns before store_multiplexed_data_event
-    // finishes, so the writer sees returned credit when woken below.
-    const auto status = store_multiplexed_data_event(stream, event, backlog_limit, true);
+bool receive_multiplexed_data(multiplexed_request_stream_state* stream, http_stream_data_event& event, function_ref<void() noexcept> wake_writer) {
+    const auto status = stream ? stream->store_data(event) : multiplexed_body_store_status::discarded;
     if (status != multiplexed_body_store_status::stored) {
-        stream.discard_unread_body();
-        if (status == multiplexed_body_store_status::backlog_overflow) {
-            cancel_stream();
-            return;
+        // A refund can make WINDOW_UPDATE or MAX_DATA writable immediately.
+        const bool refunded = std::move(event).take_credit().valid();
+        if (status == multiplexed_body_store_status::discarded) {
+            if (refunded) {
+                wake_writer();
+            }
+            return true;
         }
-        stream.mark_body_failure(status == multiplexed_body_store_status::buffer_limit ? http_request_body_failure::buffer_limit : http_request_body_failure::too_large);
-        if (stream.response_committed()) {
-            cancel_stream();
-            return;
+        stream->discard_unread_body();
+        if (status == multiplexed_body_store_status::backlog_overflow || event.kind() == http_stream_data_kind::tunnel) {
+            return false;
+        }
+        stream->mark_body_failure(status == multiplexed_body_store_status::buffer_limit ? http_request_body_failure::buffer_limit : http_request_body_failure::too_large);
+        if (stream->response_committed()) {
+            return false;
         }
         wake_writer();
     }
     // A deferred HTTP/3 request observes the queue and failure at dispatch.
-    if (auto* signal = stream.signal()) {
+    if (auto* signal = stream->signal()) {
         signal->wake();
     }
-}
-
-void store_multiplexed_tunnel_bytes(multiplexed_request_stream_state& stream, http_stream_data_event& event, std::size_t backlog_limit, function_ref<void() noexcept> cancel_stream) {
-    const auto status = store_multiplexed_data_event(stream, event, backlog_limit, false);
-    if (status != multiplexed_body_store_status::stored) {
-        stream.discard_unread_body();
-        cancel_stream();
-    } else if (auto* signal = stream.signal()) {
-        signal->wake();
-    }
+    return true;
 }
 
 bool complete_multiplexed_response_stream_dispatch(response_stream_dispatch_result& result_value, bool request_body_failed, const http_server_options& options, std::string_view remote_address, http_response_tail& tail, http_response& response, bool& body_failure_handled, function_ref<void(bool) noexcept> reset_stream) {
@@ -731,30 +655,6 @@ bool complete_multiplexed_response_stream_dispatch(response_stream_dispatch_resu
             return true;
         }
     }, result_value);
-}
-void bind_multiplexed_request_services(context_services& services, context_request_transport& transport, context_request_body_binding& body_binding, multiplexed_request_stream_state& stream, const http_stream_request_snapshot& snapshot, std::optional<bool> initial_end_stream, bool early_data, request_stream_control& stream_control, const context_request_channels& channels) noexcept {
-    transport.channels_ = channels;
-    transport.stream_control_ = &stream_control;
-    transport.body_state_ = {
-        .framing_ = snapshot.body_open_ ? request_body_framing::multiplexed : request_body_framing::none,
-        .content_length_ = snapshot.declared_content_length_,
-        .initial_end_stream_ = initial_end_stream,
-    };
-    body_binding = {
-        .trailers_ = &stream.trailers(),
-        .trailers_published_ = &stream.trailers_published(),
-    };
-    services.io().bind_request_transport(transport);
-    services.io().bind_request_body_binding(body_binding);
-    services.bind_early_data(early_data);
-}
-
-void commit_multiplexed_upgrade_common(multiplexed_request_stream_state& stream, context& context_value, http_response_tail& tail, const access_log_sink& access_log, http_status_code status, function_ref<void() noexcept> set_inactivity_phase, function_ref<void() noexcept> wake_writer) {
-    stream.mark_response_committed();
-    set_inactivity_phase();
-    context_access::commit_upgrade(context_value);
-    wake_writer();
-    tail.record_access(access_log, status);
 }
 
 }  // namespace ruvia::detail

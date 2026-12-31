@@ -211,16 +211,6 @@ bool http3_request_body_reader::stream_aborted() const noexcept {
     return stream_.aborted();
 }
 
-std::string_view http3_request_body_reader::pop_chunk() noexcept {
-    auto& queue = stream_.body_queue();
-    // The handler consumed the previous chunk: its credit returns before
-    // this reader may suspend with the peer blocked on it.
-    if (queue.release_active()) {
-        on_credit_returned();
-    }
-    return queue.pop();
-}
-
 void http3_request_body_reader::on_credit_returned() noexcept {
     session_.wake_writer();
 }
