@@ -3756,7 +3756,8 @@ ruvia::app().install(ruvia::use_http_client({
 
 - **注册与清除**：`use_http_client(http_client_config)` 和 `clear_http_clients()` 返回 `http_client_installer`，用于 `application`、`test_app` 或独立 `worker_capability_catalog` 的 `install()`。前者按别名注册或替换，后者只清空 HTTP 注册。配置借用的字符串须保持有效至 `install()` 返回。
 - **期限分层**：`acquire_timeout_` 只限制连接或流的准入等待，不截断新连接的 DNS、TCP/QUIC 拨号与 TLS 握手。建连用 `connect_timeout_`，写出用 `write_timeout_`，读取无活动用 `read_timeout_`；各阶段都受 `request_timeout_` 整体约束。`http_client_phase_timeouts` 逐请求收紧相应上限，`operation_options::timeout_` 收紧整体期限；不改变宿主取消。禁用配置上限须在 origin 配置中显式设为 `nullopt`。
-- **慢速上传**：最终响应头到达前，请求内容的写出进展同样重启读无活动预算。
+- **多路复用准入**：HTTP/2、HTTP/3 等待对端开放流槽时，准入超时只结束等待中的请求，不关闭同一连接上已在工作的流。
+- **慢速上传**：最终响应头到达前，请求内容的写出进展同样重启读无活动预算。HTTP/2、HTTP/3 按当前流的写入进展续期，其他流的收发不能延长本流的写入期限。
 - **隧道空闲**：已接受的 CONNECT / Upgrade 隧道不再受 `read_timeout_` 约束，改用 `http_client_tunnel_config::idle_timeout_`。
 - **SSRF 策略**：`address_validator_` 校验每个实际数值候选（含替代服务端点），被拒的候选不会拨号；与重定向 origin 策略分开配置。
 - **DNS 刷新**：`dns_refresh_interval_` 每周期只重新解析仍有存活连接的拨号域名（IP 字面量不查询），地址集合变化时退役不再包含的地址上的连接。
@@ -3798,7 +3799,7 @@ ruvia::app().install(ruvia::use_http_client({
 
 | 声明 | 说明 |
 | --- | --- |
-| `using http_client_informational_callback = move_only_function<task<void>(http_status_code, const http_header_block&, stop_token)>` | **回调三要素**：由单次请求选项独占持有；在所属 Worker 事件循环线程上按线序每收到一个 `1xx` 中间响应（升级成功消耗的 `101` 除外）协程调用一次，重定向各跳共享同一回调直至最终响应头到达；字段借用至回调完成，异常使交换失败，总截止期不因回调暂停 |
+| `using http_client_informational_callback = move_only_function<task<void>(http_status_code, const http_header_block&, stop_token)>` | **回调三要素**：由单次请求选项独占持有；在所属 Worker 事件循环线程上按线序每收到一个 `1xx` 中间响应（升级成功消耗的 `101` 除外）协程调用一次，重定向各跳共享同一回调直至最终响应头到达；字段借用至回调完成，异常使交换失败，总截止期不因回调暂停。回调挂起时取消或超时，即使已收到最终响应头也不交付该响应 |
 | `using http_client_address_validator = move_only_function<bool(const ip_address&, port_number) const>` | **回调三要素**：经 `http_client_config::address_validator_` 的 `std::shared_ptr` 跨连接池共享持有；在所属 Worker 事件循环线程上对每次 DNS 解析结果与字面量拨号候选在建连前同步持续调用（多 Worker 共享同一目标时须线程安全） |
 | `using http_client_redirect_observer = move_only_function<bool(const http_client_redirect_hop&)>` | **回调三要素**：由单次请求独占持有；在所属 Worker 事件循环线程上于每跳跟随前同步调用一次，返回 `false` 停止跟随并返回当前重定向响应 |
 | `using http_client_async_redirect_observer = move_only_function<task<bool>(const http_client_redirect_hop&, stop_token)>` | 异步重定向观察，持有者、Worker 线程上下文与每跳单次调用语义同上 |

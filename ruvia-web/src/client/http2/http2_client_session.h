@@ -97,7 +97,7 @@ public:
     bool begin_close(const client_transport_result& transport) noexcept;
     void submit_reset(http_stream_id stream_id, http2_error_code error = http2_error_code::cancel) noexcept;
 
-    [[nodiscard]] task<http2_client_data_status> send_data(const http2_client_stream& stream, std::string_view bytes, http_stream_end end_stream, std::size_t chunk_bytes, const http_client_output_queue* output = nullptr, bool* end_submitted = nullptr);
+    [[nodiscard]] task<http2_client_data_status> send_data(http2_client_stream& stream, std::string_view bytes, http_stream_end end_stream, std::size_t chunk_bytes, const http_client_output_queue* output = nullptr, bool* end_submitted = nullptr);
     [[nodiscard]] task<http2_client_data_status> finish_request(const http2_client_stream& stream, const http_header_block& trailers, const http_client_output_queue* output = nullptr);
     [[nodiscard]] bool output_flushed() const noexcept;
     [[nodiscard]] task<void> wait_output_flushed(const http2_client_stream& stream, const http_client_output_queue* output = nullptr);

@@ -19,6 +19,8 @@
 #include <asio/read_until.hpp>
 #include <asio/redirect_error.hpp>
 #include <asio/ssl/stream.hpp>
+#include <asio/steady_timer.hpp>
+#include <asio/this_coro.hpp>
 #include <asio/use_awaitable.hpp>
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
@@ -804,6 +806,46 @@ TEST(Ruvia, http2_client_drains_trailered_stream_after_dropping_sibling) {
         EXPECT_TRUE(!unwrap_client(co_await slow.body().read_text()) && unwrap_client(slow.body().verify_complete()));
     });
     EXPECT_EQ(dropped_reset, ruvia::http2_error_code::cancel);
+}
+
+TEST(Ruvia, http2_client_upload_progress_renews_write_and_response_inactivity) {
+    const std::string payload(128 * 1024, 'w');
+    run_h2(
+        [&payload](scripted_origin& origin) -> asio::awaitable<void> {
+        tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable), {.settings_ = {.initial_window_size_ = 8192}});
+        std::string received;
+        bool ended = false;
+        const auto consume = [&received, &ended](const ruvia::http2_event& event) {
+            if (const auto* data = event.data()) {
+                received.append(data->text());
+            }
+            ended = ended || event.message_end() != nullptr;
+        };
+        auto request = co_await peer.next_request(consume);
+        // The window bounds each round. The entire upload outlasts both
+        // inactivity limits, but each individual window advances in time.
+        asio::steady_timer delay(co_await asio::this_coro::executor);
+        while (!ended) {
+            delay.expires_after(30ms);
+            co_await delay.async_wait(asio::use_awaitable);
+            if (!co_await peer.read(consume)) {
+                co_return;
+            }
+        }
+        EXPECT_EQ(received, payload);
+        peer.respond(std::move(request), "received");
+        co_await peer.read_until_end();
+    },
+        [](ruvia::http_client_config& cfg) {
+        cfg.write_timeout_ = cfg.read_timeout_ = 200ms;
+    },
+        [&payload](ruvia::http_client& client) -> ruvia::task<void> {
+        auto exchange = unwrap_client(co_await client.executor().post("/upload").upload({.max_chunk_bytes_ = payload.size()}));
+        check_client(co_await exchange.body().write(std::string_view(payload)));
+        check_client(co_await exchange.body().finish());
+        auto response = unwrap_client(co_await exchange.response());
+        EXPECT_EQ(response_text(unwrap_client(co_await response.bytes())), "received");
+    });
 }
 
 TEST(Ruvia, http2_client_stream_timeout_idle_goaway_and_ping_liveness) {

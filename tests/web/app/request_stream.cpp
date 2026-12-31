@@ -1,6 +1,7 @@
 #include "ruvia/request_stream.h"
 
 #include <algorithm>
+#include <memory>
 #include <semaphore>
 #include <utility>
 #include <variant>
@@ -12,8 +13,11 @@
 #include "ruvia/controller.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
+#include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/worker_signal.h"
+#include "ruvia/worker_timer.h"
 #if defined(RUVIA_ENABLE_HTTP3)
 #include "http3_test_client.h"
 #include "ruvia/http3_connection.h"
@@ -364,6 +368,43 @@ ruvia::task<void> serve(ruvia::request_stream& stream) {
     co_await std::move(*writer).finish(trailers);
 }
 
+// The final head and EOF may arrive while the 103 callback is still using
+// its fields. Neither cancellation nor a total timeout may publish that head.
+ruvia::task<void> exercise_interim_interruption(ruvia::http_executor client, ruvia::worker_ref worker, bool cancel) {
+    struct delivery final {
+        ruvia::stop_source cancel_;
+        ruvia::stop_source release_;
+        ruvia::stop_source finished_;
+        bool entered_{};
+    };
+    auto callback = std::make_shared<delivery>();
+    auto request = client.with_options({.timeout_ = cancel ? 3s : 250ms, .stop_token_ = callback->cancel_.token()}).get("/upload-trailer");
+    request.configure({.informational_ = [callback, worker, cancel](ruvia::http_status_code status, const ruvia::http_header_block& fields, ruvia::stop_token stop) -> ruvia::task<void> {
+        callback->entered_ = true;
+        if (cancel) {
+            callback->cancel_.request_stop();
+        }
+        EXPECT_EQ(co_await ruvia::sleep_for(worker, 3s, stop), ruvia::sleep_status::cancelled);
+        EXPECT_EQ(co_await ruvia::sleep_for(worker, 3s, callback->release_.token()), ruvia::sleep_status::cancelled);
+        EXPECT_EQ(status, ruvia::http_status::early_hints);
+        EXPECT_EQ(ruvia::find_unique_http_header(fields, "link").value_, "</style.css>; rel=preload");
+        callback->finished_.request_stop();
+    }});
+    auto result = co_await std::move(request).send();
+    EXPECT_TRUE(callback->entered_);
+    EXPECT_FALSE(callback->finished_.stop_requested());
+    EXPECT_FALSE(result);
+    if (!result) {
+        EXPECT_EQ(result.error().code(), cancel ? std::errc::operation_canceled : std::errc::timed_out);
+        auto next = unwrap_client(co_await client.get("/echo").send());
+        const auto* original = result.error().connection_info();
+        EXPECT_TRUE(original && next.connection_info().id_ == original->id_ && next.connection_info().reused_);
+        EXPECT_TRUE((co_await read_response_text(next)).empty());
+    }
+    callback->release_.request_stop();
+    EXPECT_EQ(co_await ruvia::sleep_for(worker, 3s, callback->finished_.token()), ruvia::sleep_status::cancelled);
+}
+
 ruvia::task<void> exercise_target(ruvia::http_executor client, ruvia::http_protocol_version ver, std::string label, ruvia::worker_ref worker) {
     std::string payload(1536 * 1024, '\0');
     for (std::size_t i = 0; i < payload.size(); ++i) {
@@ -424,6 +465,9 @@ ruvia::task<void> exercise_target(ruvia::http_executor client, ruvia::http_proto
     }
 #endif
     if (ver != ruvia::http_protocol_version::http11 && client.scheme() == ruvia::http_scheme::https) {
+        for (const bool cancel : {false, true}) {
+            co_await exercise_interim_interruption(client, worker, cancel);
+        }
         auto r = unwrap_client(co_await client.get("/advertise").send());
         const std::string orig(r.header("x-advertised-origin").value_or(""));
         (void)unwrap_client(co_await r.bytes());

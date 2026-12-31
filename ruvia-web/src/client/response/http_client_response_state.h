@@ -56,6 +56,7 @@ class http_client_pool;
 class http_client_request_storage;
 class http_client_response_state;
 struct http2_client_stream;
+struct http3_client_stream;
 struct http_client_websocket_handshake;
 
 struct http_client_content_decoder_deleter final {
@@ -360,8 +361,8 @@ public:
     void stop() noexcept;
     void retire() noexcept;
 
-    void* wake_target_{};
-    void (*wake_)(void*) noexcept {};
+    worker_signal* stream_signal_{};
+    worker_signal* write_signal_{};
     worker_signal chunk_signal_;
     worker_signal space_;
     stop_source* relay_stop_{};
@@ -460,27 +461,31 @@ public:
     std::unique_ptr<http_client_request> redirect_request_;
 };
 
-enum class http_client_response_transport : std::uint8_t {
-    unassigned,
-    http1,
-    http2,
-    http3,
-};
-
-// Bound only while a protocol owns the attempt. Credit never crosses streams;
-// the body bytes and their memory charge can outlive both stream and pool.
+// A response borrows exactly one live driver. HTTP/1 waits on the exchange's
+// space signal; a multiplexed driver owns its own credit and detaches before
+// unregistering. An escaped response never keeps a connection or stream alive.
 struct http_client_attempt final {
-    explicit http_client_attempt(http_client_response_transport transport, const worker_ref& worker);
+    http_client_attempt() = default;
+    explicit http_client_attempt(const worker_ref& worker) :
+        flow_(std::in_place_type<worker_signal>, worker) {}
+    http_client_attempt(worker_ref&&) = delete;
+    http_client_attempt(const worker_ref&&) = delete;
 
     [[nodiscard]] worker_signal& space_signal() noexcept {
         return std::get<worker_signal>(flow_);
     }
-    [[nodiscard]] bool holds_credit() const noexcept {
-        return std::holds_alternative<http_received_data_credit>(flow_);
-    }
-    [[nodiscard]] bool retain_data_credit(http_received_data_credit&& credit);
-    bool release_data_credit() noexcept;
 
+    std::variant<std::monostate, worker_signal
+#ifdef RUVIA_ENABLE_HTTP2
+        ,
+        http2_client_stream*
+#endif
+#ifdef RUVIA_ENABLE_HTTP3
+        ,
+        http3_client_stream*
+#endif
+        >
+        flow_;
     http_field_section_budget informational_budget_{};
     std::size_t informational_heap_{0};
     std::size_t informational_delivered_{0};
@@ -489,19 +494,8 @@ struct http_client_attempt final {
     std::optional<std::time_t> alt_svc_request_time_{};
     bool suppress_http3_data_{false};
 #endif
-#ifdef RUVIA_ENABLE_HTTP2
-    http2_client_stream* http2_stream_{nullptr};
-#endif
-    std::uint64_t connection_generation_{0};
-    std::uint64_t stream_id_{0};
-    http_client_response_transport transport_;
     bool informational_active_{false};
     bool body_write_complete_{false};
-
-private:
-    // HTTP/1 waits for buffer space. Multiplexed streams instead hold the
-    // issuing connection's DATA credit until consumption or stream teardown.
-    std::variant<std::monostate, worker_signal, http_received_data_credit> flow_;
 };
 
 // Lives in the request coroutine or push driver, inside the response pin.
@@ -513,7 +507,6 @@ struct http_client_exchange_control_state final {
     http_client_exchange_control_state& operator=(const http_client_exchange_control_state&) = delete;
     ~http_client_exchange_control_state();
 
-    http_client_attempt& begin_attempt(http_client_response_transport transport);
     void prepare_retry();
     void finish_body_write() noexcept;
 
@@ -699,9 +692,32 @@ public:
     [[nodiscard]] const http_client_exchange_control_state* exchange_control() const noexcept {
         return exchange_;
     }
-    [[nodiscard]] http_client_response_transport transport() const noexcept {
-        return exchange_ && exchange_->attempt_ ? exchange_->attempt_->transport_ : http_client_response_transport::unassigned;
+    [[nodiscard]] bool uses_http1() const noexcept {
+        return exchange_ && exchange_->attempt_ && std::holds_alternative<worker_signal>(exchange_->attempt_->flow_);
     }
+    template <typename stream_type>
+    [[nodiscard]] stream_type* bound_stream() const noexcept {
+        if (!exchange_ || !exchange_->attempt_) {
+            return nullptr;
+        }
+        const auto* binding = std::get_if<stream_type*>(&exchange_->attempt_->flow_);
+        return binding ? *binding : nullptr;
+    }
+    template <typename visitor_type>
+    bool visit_stream(visitor_type&& visit) const {
+        if (!exchange_ || !exchange_->attempt_) {
+            return false;
+        }
+        return std::visit([&visit](const auto& binding) {
+            if constexpr (std::is_pointer_v<std::remove_cvref_t<decltype(binding)>>) {
+                visit(*binding);
+                return true;
+            } else {
+                return false;
+            }
+        }, exchange_->attempt_->flow_);
+    }
+    void release_response_credit() noexcept;
     // Only a registered protocol driver can access its live attempt.
     [[nodiscard]] http_client_attempt& attempt() noexcept {
         return *exchange_->attempt_;
@@ -725,10 +741,6 @@ public:
     [[nodiscard]] bool has_informational_callback() const noexcept;
     [[nodiscard]] bool informational_active() const noexcept {
         return exchange_ && exchange_->attempt_ && exchange_->attempt_->informational_active_;
-    }
-    [[nodiscard]] bool read_inactivity_suppressed() const noexcept {
-        const auto& current = *exchange_->attempt_;
-        return current.informational_active_ || (current.holds_credit() && accepted_tunnel() == nullptr);
     }
     void request_informational_stop() noexcept;
 

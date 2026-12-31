@@ -1,6 +1,5 @@
 #include "client/exchange/http_client_deadlines.h"
 
-#include <exception>
 #include <optional>
 
 namespace ruvia::detail {
@@ -150,54 +149,6 @@ void client_exchange_deadline_tracker::arm_inactivity(time_point now) noexcept {
         read_deadline_ = deadline_after(now, duration->value());
     } else {
         read_deadline_.reset();
-    }
-}
-
-void http_client_stream_timer::cancel() noexcept {
-    timer_.cancel();
-    timer_at_.reset();
-}
-
-void http_client_stream_timer::schedule_with_retry(const worker_ref& worker, const client_exchange_deadline_tracker& deadlines, void* context, expired_callback on_expired, error_callback on_error) {
-    worker_ = &worker;
-    deadlines_ = &deadlines;
-    context_ = context;
-    on_expired_ = on_expired;
-    on_error_ = on_error;
-    arm();
-}
-
-void http_client_stream_timer::arm() {
-    const auto deadline = deadlines_->earliest_deadline();
-    if (!deadline) {
-        cancel();
-        return;
-    }
-    if (timer_at_ && *timer_at_ <= *deadline) {
-        return;
-    }
-    timer_.cancel();
-    timer_at_.reset();
-    if (timer_.schedule(*worker_, *deadline, [this](worker_timer_status outcome) noexcept {
-        on_timer(outcome);
-    })) {
-        timer_at_ = deadline;
-    }
-}
-
-void http_client_stream_timer::on_timer(worker_timer_status outcome) noexcept {
-    if (outcome != worker_timer_status::expired) {
-        return;
-    }
-    timer_at_.reset();
-    if (deadlines_->expired()) {
-        on_expired_(context_);
-        return;
-    }
-    try {
-        arm();
-    } catch (...) {
-        on_error_(context_, std::current_exception());
     }
 }
 

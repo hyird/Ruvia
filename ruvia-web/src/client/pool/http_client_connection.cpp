@@ -80,10 +80,6 @@ http_client_connection::http_client_connection(http_client_pool& pool, std::size
     index_(index),
     serial_(serial),
     alias_route_(alias_route),
-#ifdef RUVIA_ENABLE_HTTP2
-    http2_streams_(),
-    http2_active_streams_(),
-#endif
     idle_watch_signal_(pool.worker()) {
 }
 
@@ -119,7 +115,7 @@ bool http_client_connection::idle() const noexcept {
 
 bool http_client_connection::reclaimable() const noexcept {
 #ifdef RUVIA_ENABLE_HTTP2
-    if (http2_.running() || !http2_streams_.empty() || state_waiter_count_ != 0 || borrowed_operations_ != 0) {
+    if (http2_.running() || !http2_streams_.empty() || state_waiter_count_ != 0) {
         return false;
     }
 #endif
@@ -151,11 +147,11 @@ void http_client_connection::retire_addresses() noexcept {
 #ifdef RUVIA_ENABLE_HTTP2
     if (http2_.running()) {
         http2_.mark_draining();
-        for (auto* stream : http2_streams_) {
-            if (stream->state_->tunnel()) {
-                cancel_http2_stream(*stream, client_abort_reason::closing);
+        http2_streams_.for_each([](http2_client_stream& stream) noexcept {
+            if (stream.response_.tunnel()) {
+                stream.cancel(client_abort_reason::closing);
             }
-        }
+        });
         if (http2_streams_.empty()) {
             close_idle();
         }

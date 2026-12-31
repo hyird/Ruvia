@@ -32,6 +32,7 @@
 #include "client/exchange/http_client_request_storage.h"
 #include "client/http1/http1_client_exchange.h"
 #include "client/http3/http3_client_connection.h"
+#include "client/http3/http3_client_stream.h"
 #include "client/pool/http_client_alt_svc.h"
 #include "client/pool/http_client_config_storage.h"
 #include "client/pool/http_client_connection.h"
@@ -398,31 +399,6 @@ void http_client_pool::cancel_operation_by_id(std::uint64_t cancellation_id) noe
     if (auto* const entry = cancellation_directory_.erase(cancellation_id)) {
         entry->cancel();
     }
-}
-
-void http_client_pool::reprioritize(http_client_response_state& state_value, http_priority priority) {
-    if (!worker_.is_current()) {
-        std::terminate();
-    }
-#ifdef RUVIA_ENABLE_HTTP2
-    if (state_value.transport() == http_client_response_transport::http2) {
-        if (auto* connection_value = find_connection(state_value)) {
-            connection_value->reprioritize(state_value, priority);
-            return;
-        }
-    }
-#endif
-#ifdef RUVIA_ENABLE_HTTP3
-    if (state_value.transport() == http_client_response_transport::http3) {
-        if (auto* connection_value = find_http3_connection(state_value)) {
-            connection_value->reprioritize(state_value, priority);
-            return;
-        }
-    }
-#endif
-    (void)state_value;
-    (void)priority;
-    throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "priority updates require HTTP/2 or HTTP/3");
 }
 
 void http_client_pool::spawn_request(http_client_request_storage&& request, operation_options&& options, http_client_response_state& state_value) {
@@ -940,73 +916,20 @@ void http_client_pool::abandon_response(http_client_response_state& state_value,
     }
     state_value.flags_.abandoned_ = true;
     state_value.request_informational_stop();
-    const auto* ex = state_value.exchange_control();
-    switch (state_value.transport()) {
-        case http_client_response_transport::http2:
-#ifdef RUVIA_ENABLE_HTTP2
-            if (auto* const found = find_connection(state_value)) {
-                const auto error = malformed ? http2_error_code::protocol_error : http2_error_code::cancel;
-                auto& conn = *found;
-                auto& attempt = state_value.attempt();
-                if (conn.generation_ == attempt.connection_generation_ && malformed && attempt.stream_id_ != 0) {
-                    conn.http2_.submit_reset(attempt.stream_id_, error);
-                }
-                if (attempt.http2_stream_ != nullptr) {
-                    conn.cancel_http2_stream(*attempt.http2_stream_, client_abort_reason::cancelled, error);
-                }
-                conn.http2_.state_signal().notify();
-            }
-#endif
-            break;
-        case http_client_response_transport::http3:
-#ifdef RUVIA_ENABLE_HTTP3
-            if (auto* const conn = find_http3_connection(state_value)) {
-                conn->abandon(state_value, malformed);
-            } else if (ex != nullptr && ex->cancellation_ticket_ != 0) {
-                cancel_operation_by_id(ex->cancellation_ticket_);
-            }
-#endif
-            break;
-        case http_client_response_transport::unassigned:
-        case http_client_response_transport::http1:
-            if (ex != nullptr && ex->cancellation_ticket_ != 0) {
-                cancel_operation_by_id(ex->cancellation_ticket_);
-            } else if (auto* const conn = find_connection(state_value); conn != nullptr && conn->http1_response_ == &state_value) {
-                conn->close();
-            }
-            break;
+    const bool bound = state_value.visit_stream([malformed](auto& stream) noexcept {
+        stream.abandon(malformed);
+    });
+    if (!bound) {
+        if (const auto* ex = state_value.exchange_control(); ex && ex->cancellation_ticket_ != 0) {
+            cancel_operation_by_id(ex->cancellation_ticket_);
+        } else if (auto* const conn = find_connection(state_value); conn && conn->http1_response_ == &state_value) {
+            conn->close();
+        }
     }
-#if !defined(RUVIA_ENABLE_HTTP2) && !defined(RUVIA_ENABLE_HTTP3)
-    (void)malformed;
-#endif
     if (auto* output = state_value.output()) {
         output->stop();
     }
     state_value.notify_producer_space();
-}
-
-void http_client_pool::release_response_data(http_client_response_state& state_value) noexcept {
-#ifdef RUVIA_ENABLE_HTTP3
-    if (state_value.transport() == http_client_response_transport::http3) {
-        if (auto* const conn = find_http3_connection(state_value)) {
-            conn->release_response_credit(state_value);
-        } else {
-            state_value.attempt().release_data_credit();
-        }
-        return;
-    }
-#endif
-#ifdef RUVIA_ENABLE_HTTP2
-    if (state_value.transport() == http_client_response_transport::http2) {
-        if (auto* const conn = find_connection(state_value)) {
-            conn->release_response_data(state_value);
-        } else {
-            state_value.attempt().release_data_credit();
-        }
-    }
-#else
-    (void)state_value;
-#endif
 }
 
 #ifdef RUVIA_ENABLE_HTTP3
@@ -1142,9 +1065,7 @@ task<std::optional<http_tunnel_input>> http_client_pool::read_http3_tunnel_input
             http_tunnel_input result{state.body_.pending_.take_string_from(state.body_.pending_offset_), false};
             state.body_.pending_offset_ = 0;
             state.shrink_body_in_flight();
-            if (auto* const pool = state.pool_) {
-                pool->release_response_data(state);
-            }
+            state.release_response_credit();
             co_return result;
         }
         if (auto* const tunnel = state.tunnel()) {
@@ -1173,7 +1094,7 @@ task<bool> http_client_pool::send_http3_datagram(http_client_response pin, std::
     if (tunnel == nullptr || !tunnel->accepted_ || state.pool_ == nullptr || state.flags_.pool_closed_ || state.flags_.abandoned_ || tunnel->output_.stopped_ || tunnel->output_.ended_ || tunnel->output_.end_requested_) {
         throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 tunnel output closed");
     }
-    auto* const connection_value = state.transport() == http_client_response_transport::http3 ? state.pool_->find_http3_connection(state) : nullptr;
+    auto* const connection_value = state.bound_stream<http3_client_stream>() ? state.pool_->find_http3_connection(state) : nullptr;
     if (connection_value == nullptr) {
         throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 tunnel output closed");
     }

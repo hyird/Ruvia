@@ -7,114 +7,175 @@
 #include <exception>
 #include <optional>
 #include <string_view>
-#include <utility>
+#include <system_error>
 
 #include "client/exchange/http_client_deadlines.h"
-#include "client/response/http_client_response_state.h"
+#include "client/pool/http_client_idle_lru.h"
+#include "ruvia/detail/indexed_stream_table.h"
 #include "ruvia/http_multiplexed_stream.h"
-#include "ruvia/http_protocol.h"
-#include "ruvia/operation_options.h"
-#include "ruvia/task.h"
-#include "ruvia/task_group.h"
 #include "ruvia/worker_signal.h"
+#include "ruvia/worker_timer.h"
 
 namespace ruvia::detail {
 
-struct multiplexed_client_upload_ops final {
-    void* context_{nullptr};
-    void (*wake_)(void*) noexcept {nullptr};
-    bool (*stopped_)(void*){nullptr};
-    bool (*release_content_)(void*) noexcept {nullptr};
-    task<bool> (*send_chunk_)(void*, std::string_view){nullptr};
-    task<bool> (*finish_upload_)(void*){nullptr};
+class http_client_response_state;
+struct http_client_websocket_handshake;
+
+enum class client_stream_failure : std::uint8_t {
+    operation,
+    response,
 };
 
-[[nodiscard]] task<void> run_multiplexed_client_upload(http_client_response_state& response, worker_signal& stream_signal, multiplexed_client_upload_ops ops);
-
-struct multiplexed_client_informational_callbacks final {
-    void* owner_{nullptr};
-    http_stream_id stream_id_{0};
-    void (*release_)(void*) noexcept {nullptr};
-    void (*settle_)(void*, http_stream_id, http_client_response_state&, std::exception_ptr&) noexcept {nullptr};
-};
-
-void queue_multiplexed_client_informational(task_group& tasks, http_client_response_state& response, client_exchange_deadline_tracker& deadlines, const operation_deadline& timeout, std::size_t& borrowed_operations, multiplexed_client_informational_callbacks callbacks);
-
-// Shared 1xx settlement logic invoked by H2 and H3 stream callbacks once an
-// asynchronous informational callback finishes.
-template <typename stream_type, typename resume_read_fn, typename on_failure_fn, typename wake_fn>
-void settle_multiplexed_client_informational_stream(stream_type* current, const http_client_response_state& response, bool already_failed, bool retry, std::exception_ptr& failure, resume_read_fn&& resume_read, on_failure_fn&& on_failure, wake_fn&& wake) noexcept {
-    if (current == nullptr) {
-        failure = {};
-        return;
+// Address-stable for one exchange. Only the protocol driver owns the stream;
+// the response's live attempt borrows it until detach(), including on retry.
+class multiplexed_client_stream {
+public:
+    [[nodiscard]] bool failed() const noexcept {
+        return error_.has_value() || failure_ != nullptr;
     }
-    if (already_failed) {
-        failure = {};
-    } else if (!failure && !retry && !response.read_inactivity_suppressed()) {
-        try {
-            resume_read(*current);
-        } catch (...) {
-            failure = std::current_exception();
+    [[nodiscard]] bool pending() const noexcept;
+    [[nodiscard]] bool peer_stalled(std::uint64_t session_inputs) const noexcept;
+    void begin_exchange(std::uint64_t session_inputs, bool arm_read = false);
+    void schedule();
+    void read_progress();
+    void begin_write();
+    void write_progress();
+    void end_write();
+    void release_credit() noexcept;
+    void detach() noexcept;
+
+    void receive(http_stream_informational_head_event& event);
+    void receive(http_stream_response_head_event& event);
+    void receive(http_stream_data_event& event);
+    void receive(http_stream_message_end_event& event);
+    void receive(const http_stream_tunnel_end_event& event);
+    void complete_websocket() noexcept;
+
+    http_client_response_state& response_;
+    client_exchange_deadline_tracker deadlines_;
+    worker_signal signal_;
+    std::optional<std::string_view> origin_target_;
+    http_client_websocket_handshake* websocket_{};
+    std::optional<std::error_code> error_;
+    std::exception_ptr failure_;
+    std::optional<http_stream_id> id_;
+    std::uint64_t connection_generation_{};
+    bool done_{};
+    bool retry_{};
+
+protected:
+    multiplexed_client_stream(http_client_response_state& response, const client_exchange_deadline_tracker& deadlines);
+    ~multiplexed_client_stream() = default;
+
+private:
+    [[nodiscard]] bool read_suppressed() const noexcept;
+    void on_timer(worker_timer_status outcome) noexcept;
+    void return_credit() noexcept;
+
+    std::uint64_t input_mark_{};
+    std::optional<http_received_data_credit> credit_;
+    std::optional<client_exchange_deadline_tracker::time_point> timer_at_;
+    worker_timer_registration timer_;
+};
+
+// Each driver owns its registration. While waiting for peer capacity it has
+// no wire ID (zero is a valid QUIC ID). Only assigned streams receive events.
+template <typename stream_type>
+struct multiplexed_client_streams final {
+    void attach(stream_type& stream, std::optional<http_stream_id> promised = std::nullopt) {
+        auto& attempt = stream.response_.exchange_control()->attempt_.emplace();
+        if (promised) {
+            assign_id(stream, *promised);
+        } else {
+            waiting_.push_back(stream);
+        }
+        // Publish only after all throwing setup, including a push's index.
+        attempt.flow_ = &stream;
+    }
+
+    void assign(stream_type& stream, http_stream_id id) {
+        waiting_.erase(stream);
+        assign_id(stream, id);
+    }
+
+    void revoke(stream_type& stream) noexcept {
+        (void)active_.erase(*stream.id_);
+        stream.id_.reset();
+        waiting_.push_back(stream);
+    }
+
+    void detach(stream_type& stream) noexcept {
+        stream.detach();
+        if (stream.id_) {
+            (void)active_.erase(*stream.id_);
+        } else {
+            waiting_.erase(stream);
         }
     }
-    if (failure) {
-        on_failure(*current, failure);
-    }
-    wake(*current);
-}
 
-struct multiplexed_client_final_head_context final {
-    client_request_policy& policy_;
-    client_exchange_deadline_tracker& deadlines_;
-    http_client_websocket_handshake* websocket_{nullptr};
-    std::optional<std::string_view> origin_target_{};
-    http_protocol_version protocol_version_{http_protocol_version::http2};
-    std::string_view websocket_error_message_{};
+    [[nodiscard]] bool empty() const noexcept {
+        return active_.empty() && waiting_.empty();
+    }
+    [[nodiscard]] std::size_t size() const noexcept {
+        return active_.size() + waiting_.size();
+    }
+    template <typename visitor_type>
+    void for_each(visitor_type&& visit) {
+        waiting_.for_each(visit);
+        active_.for_each(visit);
+    }
+
+    indexed_stream_table<http_stream_id, stream_type&> active_;
+    intrusive_list<stream_type, &stream_type::unassigned_link_> waiting_;
+
+private:
+    void assign_id(stream_type& stream, http_stream_id id) {
+        // Already allocated on the wire: reset it even if growing the index
+        // throws. Two live owners for one ID would corrupt both exchanges.
+        stream.id_ = id;
+        if (!active_.try_emplace(id, stream).second) {
+            std::terminate();
+        }
+    }
 };
 
-void publish_multiplexed_client_final_head(http_client_response_state& response, http_stream_response_head_event& event, const multiplexed_client_final_head_context& context);
-
-enum class http_client_data_receive_status : std::uint8_t {
-    progress,
-    waiting_for_credit,
-    too_large,
-};
-
-[[nodiscard]] http_client_data_receive_status receive_multiplexed_client_data(http_client_response_state& response, client_exchange_deadline_tracker& deadlines, http_stream_data_event& event, http_received_data_credit&& credit);
-
-template <typename on_progress_fn, typename on_waiting_fn, typename on_too_large_fn>
-void dispatch_multiplexed_client_data(http_client_response_state& response, client_exchange_deadline_tracker& deadlines, http_stream_data_event& event, http_received_data_credit&& credit, on_progress_fn&& on_progress, on_waiting_fn&& on_waiting, on_too_large_fn&& on_too_large) {
-    switch (receive_multiplexed_client_data(response, deadlines, event, std::move(credit))) {
-        case http_client_data_receive_status::progress:
-            on_progress();
-            return;
-        case http_client_data_receive_status::waiting_for_credit:
-            on_waiting();
-            return;
-        case http_client_data_receive_status::too_large:
-            on_too_large();
-            return;
+// Transport-only events use the same lookup, failure boundary and wakeup as
+// common response events. A closed stream can still settle a pending FIN.
+template <typename table_type, typename event_type>
+void dispatch_client_stream_event(table_type& streams, event_type& event) {
+    auto* stream = streams.find(event.stream_id());
+    if (!stream || stream->failed()) {
+        return;
     }
+    try {
+        stream->receive(event);
+    } catch (...) {
+        stream->fail(std::current_exception(), client_stream_failure::response);
+        return;
+    }
+    stream->signal_.notify();
 }
 
-void finish_multiplexed_client_body(http_client_response_state& response, client_exchange_deadline_tracker& deadlines, http_stream_message_end_event& end);
-
-void complete_client_websocket_tunnel(http_client_response_state& response) noexcept;
-
-// A stream timeout with no session input since the stream's input mark was
-// recorded indicates a blackholed/dead peer: retire the session instead of
-// resetting only the stream.
-[[nodiscard]] constexpr bool multiplexed_client_peer_stalled(std::uint64_t session_inputs, std::uint64_t stream_input_mark) noexcept {
-    return session_inputs == stream_input_mark;
-}
-
-template <typename close_session_fn, typename reset_stream_fn>
-void handle_multiplexed_client_stream_timeout(std::uint64_t session_inputs, std::uint64_t stream_input_mark, close_session_fn&& close_session, reset_stream_fn&& reset_stream) noexcept(noexcept(close_session()) && noexcept(reset_stream())) {
-    if (multiplexed_client_peer_stalled(session_inputs, stream_input_mark)) {
-        close_session();
+template <typename table_type, typename event_type>
+[[nodiscard]] bool dispatch_client_response(table_type& streams, event_type& event) {
+    if (auto* interim = event.informational_head()) {
+        dispatch_client_stream_event(streams, *interim);
+    } else if (auto* head = event.response_head()) {
+        dispatch_client_stream_event(streams, *head);
+    } else if (auto* data = event.data()) {
+        dispatch_client_stream_event(streams, *data);
+    } else if (auto* end = event.message_end()) {
+        dispatch_client_stream_event(streams, *end);
+    } else if (const auto* tunnel_end = event.tunnel_end()) {
+        dispatch_client_stream_event(streams, *tunnel_end);
+    } else if (const auto* closed = event.stream_closed()) {
+        dispatch_client_stream_event(streams, *closed);
+    } else if (const auto* unprocessed = event.request_unprocessed()) {
+        dispatch_client_stream_event(streams, *unprocessed);
     } else {
-        reset_stream();
+        return false;
     }
+    return true;
 }
 
 }  // namespace ruvia::detail

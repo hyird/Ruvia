@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "client/exchange/http_client_deadlines.h"
+#include "client/http2/http2_client_stream.h"
 #include "client/pool/http_client_connection.h"
 #include "client/response/http_client_response_state.h"
 #include "context/inline_storage.h"
@@ -262,13 +263,13 @@ bool http2_client_session::should_wait_for_send_window(std::uint64_t generation,
     if (ended(generation) || http2_stream_write_stopped(stream, output)) {
         return false;
     }
-    const auto window = connection_->send_window_state(stream.stream_id_);
-    return window && window->available_ == 0 && !connection_->stream_aborted(stream.stream_id_);
+    const auto window = connection_->send_window_state(*stream.id_);
+    return window && window->available_ == 0 && !connection_->stream_aborted(*stream.id_);
 }
 
-task<http2_client_data_status> http2_client_session::send_data(const http2_client_stream& stream, std::string_view bytes, http_stream_end end_stream, std::size_t chunk_bytes, const http_client_output_queue* output, bool* end_submitted) {
+task<http2_client_data_status> http2_client_session::send_data(http2_client_stream& stream, std::string_view bytes, http_stream_end end_stream, std::size_t chunk_bytes, const http_client_output_queue* output, bool* end_submitted) {
     const auto generation = generation_;
-    const auto stream_id = stream.stream_id_;
+    const auto stream_id = *stream.id_;
     bool end_pending = http_stream_ends(end_stream);
     while (!bytes.empty() || end_pending) {
         if (ended(generation) || http2_stream_write_stopped(stream, output)) {
@@ -299,6 +300,9 @@ task<http2_client_data_status> http2_client_session::send_data(const http2_clien
             continue;
         }
         co_await wait_output_flushed(generation, stream, output);
+        if (submitted.consumed_bytes_ != 0 && !ended(generation) && !http2_stream_write_stopped(stream, output)) {
+            stream.write_progress();
+        }
         if (submitted.status_ == http_data_submit_status::backpressured) {
             while (should_wait_for_send_window(generation, stream, output)) {
                 co_await state_signal_.wait();
@@ -310,7 +314,7 @@ task<http2_client_data_status> http2_client_session::send_data(const http2_clien
 
 task<http2_client_data_status> http2_client_session::finish_request(const http2_client_stream& stream, const http_header_block& trailers, const http_client_output_queue* output) {
     const auto generation = generation_;
-    const auto stream_id = stream.stream_id_;
+    const auto stream_id = *stream.id_;
     for (;;) {
         if (ended(generation) || http2_stream_write_stopped(stream, output)) {
             co_return http2_client_data_status::stopped;

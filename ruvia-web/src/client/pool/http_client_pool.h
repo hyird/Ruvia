@@ -45,7 +45,6 @@
 #include "ruvia/http_header.h"
 #include "ruvia/http_header_views.h"
 #include "ruvia/http_message.h"
-#include "ruvia/http_priority.h"
 #include "ruvia/http_tunnel.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/operation_options.h"
@@ -203,8 +202,6 @@ public:
     }
 
     void abandon_response(http_client_response_state& state_value, bool malformed = false) noexcept;
-    void reprioritize(http_client_response_state& state_value, http_priority priority);
-    void release_response_data(http_client_response_state& state_value) noexcept;
     void observe_alt_svc(const http_client_route& route, const http_header_range_view& fields, std::optional<std::time_t> request_time = std::nullopt);
 #ifdef RUVIA_ENABLE_HTTP3
     [[nodiscard]] bool can_observe_alt_svc(const http_client_route& route) const noexcept;
