@@ -160,7 +160,8 @@ private:
 // returned string owns its bytes; the origin remains borrowed.
 [[nodiscard]] std::string format_http_origin_authority(const http_origin_view& origin);
 
-// Serializes "<scheme>://<authority>" (lowercase scheme, default port omitted).
+// Serializes "<scheme>://<authority>" with normalized scheme and URI host,
+// omitting the default port (RFC 9110 §4.3.1, RFC 6454 §6.2).
 [[nodiscard]] std::string format_http_origin(const http_origin_view& origin);
 
 }  // namespace ruvia

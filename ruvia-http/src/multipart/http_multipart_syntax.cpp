@@ -193,21 +193,44 @@ std::optional<multipart_boundary> multipart_boundary_from_parameters(std::string
     return boundary;
 }
 
-bool http_valid_mime_media_type(std::string_view value) noexcept {
+std::optional<mime_encoding_limit> parse_mime_media_type(std::string_view value) noexcept {
     if (!http_consume_mime_spacing(value)) {
-        return false;
+        return std::nullopt;
     }
     const auto type = http_consume_mime_token(value);
     if (type.empty() || type == "*" || !http_consume_mime_spacing(value) || !http_consume_mime_separator(value, '/')) {
-        return false;
+        return std::nullopt;
     }
     const auto subtype = http_consume_mime_token(value);
-    return !subtype.empty() && subtype != "*" && http_visit_mime_parameters(value, [](std::string_view, const mime_parameter_value&) noexcept {});
+    if (subtype.empty() || subtype == "*" || !http_visit_mime_parameters(value, [](std::string_view, const mime_parameter_value&) noexcept {})) {
+        return std::nullopt;
+    }
+    // RFC 2046 §§5.1–5.2.3. Do not generalize the message restrictions
+    // to newer subtypes such as message/global (RFC 6532 §3.5).
+    if (http_ascii_equals_ignore_case(type, "multipart")) {
+        return mime_encoding_limit::identity;
+    }
+    if (http_ascii_equals_ignore_case(type, "message")) {
+        if (http_ascii_equals_ignore_case(subtype, "rfc822")) {
+            return mime_encoding_limit::identity;
+        }
+        if (http_ascii_equals_ignore_case(subtype, "partial") || http_ascii_equals_ignore_case(subtype, "external-body")) {
+            return mime_encoding_limit::seven_bit;
+        }
+    }
+    return mime_encoding_limit::unrestricted;
 }
 
-bool http_valid_mime_transfer_encoding(std::string_view value) noexcept {
+bool http_valid_mime_transfer_encoding(std::string_view value, mime_encoding_limit limit) noexcept {
     // RFC 2045 §6.1: a single mechanism token, including extension tokens.
-    return http_consume_mime_spacing(value) && !http_consume_mime_token(value).empty() && http_consume_mime_spacing(value) && value.empty();
+    if (!http_consume_mime_spacing(value)) {
+        return false;
+    }
+    const auto mechanism = http_consume_mime_token(value);
+    if (mechanism.empty() || !http_consume_mime_spacing(value) || !value.empty()) {
+        return false;
+    }
+    return limit == mime_encoding_limit::unrestricted || http_ascii_equals_ignore_case(mechanism, "7bit") || (limit == mime_encoding_limit::identity && (http_ascii_equals_ignore_case(mechanism, "8bit") || http_ascii_equals_ignore_case(mechanism, "binary")));
 }
 
 http_multipart_delimiter_result http_multipart_scan_state::find(std::string_view input, const multipart_boundary& boundary) const noexcept {

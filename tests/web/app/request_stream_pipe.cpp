@@ -15,6 +15,7 @@
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_connection.h"
 #endif
+#include "web/client/http_client_fixture.h"
 
 RUVIA_MODEL(request_stream_builder_reply, RUVIA_REQUIRED_FIELD(path, ruvia::model_string), RUVIA_REQUIRED_FIELD(tenant, ruvia::model_string));
 
@@ -897,6 +898,40 @@ TEST(Ruvia, request_stream_tunnel_and_response_pipe_operation_options_bound_each
 TEST(Ruvia, duplex_proxy_forwards_early_responses_and_joins_interrupted_uploads) {
     run_io_loop<&run_duplex_proxy>();
 }
+TEST(Ruvia, response_pipe_strips_request_only_fields_and_preserves_received_products) {
+    ruvia::test::run_on_loop([](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        constexpr std::string_view wire = "HTTP/1.1 200 OK\r\nFoRwArDeD: for=192.0.2.1\r\nServer: legacy/\r\nTransfer-Encoding: chunked\r\nTrailer: Forwarded, X-Checksum\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\nForwarded: for=unknown\r\nX-Checksum: verified\r\n\r\n";
+        ruvia::http_client_test::scripted_head_peer peer(io, worker, {wire});
+        const auto url = peer.url();
+        ruvia::http_client upstream(loop, {.base_url_ = url, .versions_ = {.http2_ = false}});
+        std::exception_ptr failure;
+        peer.start();
+        try {
+            co_await with_h1_server(io, loop, {.request_stream_ = [&upstream](ruvia::request_stream& req) -> ruvia::task<void> {
+                auto response = unwrap_client(co_await upstream.executor().get("/").send());
+                check_client(co_await response.pipe_to(req));
+            }},
+                {}, [](ruvia::http_client& client, const asio::ip::tcp::endpoint&, ruvia::http_server&) -> ruvia::task<void> {
+                auto response = unwrap_client(co_await client.executor().get("/").send());
+                EXPECT_FALSE(response.header("Forwarded"));
+                EXPECT_EQ(response.header("Server"), "legacy/");
+                EXPECT_EQ(response.header("Trailer"), "X-Checksum");
+                EXPECT_EQ(co_await read_response_text(response), "ok");
+                EXPECT_FALSE(response.trailer("Forwarded"));
+                EXPECT_EQ(response.trailer("X-Checksum"), "verified");
+            });
+        } catch (...) {
+            failure = std::current_exception();
+            peer.stop();
+        }
+        co_await upstream.shutdown();
+        co_await peer.wait();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    });
+}
+
 TEST(Ruvia, response_pipe_truncation_forwarding_builders_and_sse) {
     run_io_loop<&run_pipe_forwarding_builders_and_sse>();
 }

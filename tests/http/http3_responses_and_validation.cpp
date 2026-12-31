@@ -849,6 +849,28 @@ TEST(Ruvia, http3_client_response_status_and_invalid_head_validation) {
     }
 }
 
+TEST(Ruvia, http3_discarded_trailers_still_consume_the_field_count_budget) {
+    for (const bool over : {false, true}) {
+        http3_peers peers;
+        http3_event_log server, client;
+        ASSERT_TRUE(peers.send_request(0, get_request_head, true, server));
+        const auto discarded = ruvia::max_http_header_fields - 1 + static_cast<std::size_t>(over);
+        std::vector<http3_wire_field> fields(discarded, {"content-length", "0"});
+        fields.push_back({"x-checksum", "ok"});
+        const auto wire = wire_headers({{":status", "200"}}) + wire_headers(fields);
+        ASSERT_EQ(receive_http3_wire(peers.client_, 0, wire, true, peers.timestamp_, client).status_, ruvia::http3_transport_status::accepted);
+        ASSERT_NE(client.header(0), nullptr);
+        if (over) {
+            EXPECT_TRUE(has_local_message_error(client, 0));
+            EXPECT_FALSE(client.ended(0));
+        } else {
+            ASSERT_NE(client.end(0), nullptr);
+            EXPECT_EQ(client.end(0)->field("x-checksum"), "ok");
+            EXPECT_FALSE(client.end(0)->field("content-length"));
+        }
+    }
+}
+
 TEST(Ruvia, http3_prohibited_trailers_abort_only_the_affected_message) {
     http3_peers peers;
     http3_event_log server, client;
@@ -917,10 +939,10 @@ TEST(Ruvia, http3_wire_trailers_filtering_separate_fin_rejection_and_budget) {
         http3_peers peers({.settings_ = {.max_field_section_size_ = 2 * ruvia::max_http_header_bytes}});
         http3_event_log server;
         ASSERT_TRUE(peers.send_request(0, {.method_ = "POST", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::streaming()}, false, server));
-        constexpr std::string_view n1 = "x-first", n2 = "x-final";
-        constexpr auto budget = ruvia::max_http_header_bytes - n1.size() - n2.size() - 2 * ruvia::http_field_line_overhead - 2;
+        constexpr std::string_view discarded = "host", n1 = "x-first", n2 = "x-final";
+        constexpr auto budget = ruvia::max_http_header_bytes - discarded.size() - 1 - n1.size() - n2.size() - 3 * ruvia::http_field_line_overhead - 2;
         const std::string v1(budget / 2, 'a'), v2(budget - v1.size() + static_cast<std::size_t>(over), 'b');
-        ASSERT_EQ(receive_http3_wire(peers.server_, 0, wire_headers({{n1, v1}, {n2, v2}}), true, peers.timestamp_, server).status_, ruvia::http3_transport_status::accepted);
+        ASSERT_EQ(receive_http3_wire(peers.server_, 0, wire_headers({{discarded, "x"}, {n1, v1}, {n2, v2}}), true, peers.timestamp_, server).status_, ruvia::http3_transport_status::accepted);
         if (over) {
             EXPECT_EQ(server.end(0), nullptr);
             EXPECT_TRUE(has_local_message_error(server, 0));

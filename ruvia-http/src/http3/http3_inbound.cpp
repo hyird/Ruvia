@@ -75,6 +75,10 @@ void http3_connection::impl::report_unprocessed(stream_state& stream) {
 
 int http3_connection::impl::recv_settings_callback(nghttp3_conn*, const nghttp3_proto_settings* settings, void* user_data) noexcept {
     auto& self = *static_cast<impl*>(user_data);
+    if (self.raw_header_inspector_.duplicate_setting()) {
+        (void)self.fail(http3_error_code::settings_error);
+        return NGHTTP3_ERR_CALLBACK_FAILURE;
+    }
     self.progress_.mark_wake_all();
     // nghttp3 uses the largest legal varint for both omission and an
     // explicit maximum. Only omission restores the unlimited default.
@@ -209,6 +213,7 @@ int http3_connection::impl::end_headers_callback(nghttp3_conn*, std::int64_t str
                 self.reject_received_message(*stream);
                 return;
             }
+            std::get<trailer_section>(stream->section_).get().budget_ = raw.trailer_budget_;
             ++self.received_stream_progress_;
             return;
         }

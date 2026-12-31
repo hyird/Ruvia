@@ -249,7 +249,7 @@ bool websocket_request_header_validator::observe_header(http_field_kind kind, st
     } else if (kind == http_field_kind::origin && role_ == http_field_list_role::recipient) {
         // Generic HTTP admission leaves Origin to the application. It is a
         // handshake component here (RFC 6455 §4.2.1), independent of site policy.
-        valid_ = valid_ && is_valid_http_origin_field_value(value);
+        valid_ = valid_ && is_valid_http_origin_field_value(value, role_);
     } else if (kind == http_field_kind::sec_websocket_protocol) {
         protocols_present_ = true;
         if (role_ == http_field_list_role::recipient) {

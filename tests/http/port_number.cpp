@@ -136,7 +136,12 @@ TEST(RuviaHttp, url_normalization_folds_unreserved_host_escapes_before_removing_
     EXPECT_EQ(ruvia::normalize_http_url("http://A%2fb%21%2E", {.strip_trailing_host_dot_ = false}), "http://a%2Fb%21./");
 }
 
-TEST(RuviaHttp, generated_uris_canonicalize_only_ipv6_literals) {
+TEST(RuviaHttp, generated_origins_normalize_hosts_without_changing_authority_spelling) {
+    const ruvia::http_origin_view mixed("HtTpS://%45XAMPLE.TeST:00443");
+    EXPECT_EQ(ruvia::format_http_origin(mixed), "https://example.test");
+    EXPECT_EQ(ruvia::format_http_origin_authority(mixed), "%45XAMPLE.TeST");
+    EXPECT_EQ(ruvia::format_http_origin(ruvia::http_origin_view("http://A%2fb.Example.:8080")), "http://a%2Fb.example.:8080");
+    EXPECT_EQ(ruvia::format_http_origin(ruvia::http_origin_view("http://[V1.Example:00]")), "http://[v1.example:00]");
     constexpr std::string_view input = "https://[2001:0DB8:0:0:0001:0:0:1]:8443";
     const ruvia::http_origin_view origin(input);
     EXPECT_EQ(ruvia::format_http_origin(origin), "https://[2001:db8::1:0:0:1]:8443");

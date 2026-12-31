@@ -587,6 +587,44 @@ TEST(Ruvia, ws_frame_errors_entropy_termination_and_non_minimal_lengths) {
     }
 }
 
+TEST(Ruvia, ws_rejects_impossible_data_headers_before_payload) {
+    // No masking key, extended length or payload is needed to detect an
+    // orphan continuation or a second message inside a fragmented one.
+    for (const auto header : {"\x80\x81"sv, "\x00\xfe"sv, "\x82\xff\x80"sv}) {
+        websocket_protocol receiver;
+        feed_ok(receiver, header);
+        expect_error(receiver, 1002, websocket_termination::protocol_error);
+        EXPECT_EQ(drain(receiver), "\x88\x02\x03\xea"sv);
+    }
+
+    for (const bool split : {false, true}) {
+        for (const auto header : {"\x81\x7e"sv, "\x02\x01"sv, "\x80\x02"sv}) {
+            websocket_protocol receiver({.receive_message_limit_ = protocol_byte_limit::limited(3), .role_ = websocket_protocol_role::client, .mask_key_generator_ = &zero_mask});
+            feed_ok(receiver, "\x01\x02hi"sv);
+            if (split) {
+                ASSERT_FALSE(receiver.next_event());
+            }
+            feed_ok(receiver, header);
+            if (header == "\x80\x02"sv) {
+                expect_error(receiver, 1009, websocket_termination::message_too_large);
+            } else {
+                expect_error(receiver, 1002, websocket_termination::protocol_error);
+            }
+            EXPECT_EQ(receiver.bytes_received(), 4U);
+        }
+    }
+}
+
+TEST(Ruvia, ws_empty_fragment_still_requires_continuation_at_message_limit) {
+    websocket_protocol receiver({.receive_message_limit_ = protocol_byte_limit::limited(1)});
+    feed_ok(receiver, masked_frame(0x01, "") + masked_frame(0x00, "a") + masked_frame(0x89, "ping"));
+    expect_ping(receiver, "ping");
+    feed_ok(receiver, masked_frame(0x80, ""));
+    expect_message(receiver, "a");
+    feed_ok(receiver, masked_frame(0x01, "") + masked_frame(0x81, "b"));
+    expect_error(receiver, 1002, websocket_termination::protocol_error);
+}
+
 TEST(Ruvia, ws_control_header_rejects_fragmentation_and_one_byte_close) {
     websocket_frame_header_bytes header{};
     constexpr auto close = static_cast<std::uint8_t>(websocket_opcode::close);
@@ -693,6 +731,28 @@ TEST(Ruvia, ws_limits_backpressure_and_input_compaction) {
         expect_message(c, "x");
         EXPECT_TRUE(!c.next_event() && c.liveness_mode() == websocket_liveness_mode::open);
     }
+}
+
+TEST(Ruvia, ws_owned_input_rejects_frames_that_cannot_fit_after_backpressure) {
+    // A complete frame must fit before the owned buffer can make progress.
+    websocket_protocol receiver({.max_buffered_input_bytes_ = positive_size(8)});
+    feed_ok(receiver, masked_frame(0x82, "ab"));
+    expect_message(receiver, "ab", websocket_opcode::binary);
+    feed_ok(receiver, "\x82\x83"sv);
+    expect_error(receiver, 1009, websocket_termination::message_too_large);
+    EXPECT_EQ(drain(receiver), "\x88\x02\x03\xf1"sv);
+
+    // An incomplete extended length can fill the buffer before a payload
+    // length is known. A borrowed input can instead grow outside feed().
+    websocket_protocol short_header({.max_buffered_input_bytes_ = positive_size(2)});
+    feed_ok(short_header, "\x82\xfe"sv);
+    expect_error(short_header, 1009, websocket_termination::message_too_large);
+    http_io_buffer external;
+    websocket_protocol borrowed(external, {.max_buffered_input_bytes_ = positive_size(8)});
+    feed_ok(borrowed, "\x82\x83"sv);
+    ASSERT_FALSE(borrowed.next_event());
+    external.append("\0\0\0\0abc"sv);
+    expect_message(borrowed, "abc", websocket_opcode::binary);
 }
 
 TEST(Ruvia, ws_borrowed_output_slicing_and_partial_writes) {

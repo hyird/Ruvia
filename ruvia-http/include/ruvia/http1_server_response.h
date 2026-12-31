@@ -146,7 +146,7 @@ public:
     }
 
     [[nodiscard]] constexpr http_protocol_version protocol_version() const noexcept {
-        return protocol_version_;
+        return connection_plan_.protocol_version();
     }
 
     // Whether a buffered response writes payload bytes after this head: its
@@ -158,32 +158,35 @@ public:
 private:
     friend http1_response_head_plan plan_http1_buffered_response_head(http_buffered_response_write_plan, http1_request_connection_plan) noexcept;
     friend constexpr http1_response_head_plan plan_http1_response_stream_head(http_response_body_plan, http1_request_connection_plan, http1_message_framing) noexcept;
+    friend tl::expected<void, http_response_head_error> append_http1_response_head(const http_response&, http_response_head_buffer&, const http1_response_head_plan&, std::optional<std::time_t>);
 
-    constexpr http1_response_head_plan(http_response_body_plan body_plan, http_protocol_version protocol_version, http1_message_framing framing, http1_response_content_source content_source) noexcept :
+    constexpr http1_response_head_plan(http_response_body_plan body_plan, http1_request_connection_plan connection_plan, http1_message_framing framing, http1_response_content_source content_source) noexcept :
         body_plan_(body_plan),
         framing_(framing),
-        protocol_version_(protocol_version),
+        connection_plan_(connection_plan),
         content_source_(content_source) {}
 
     http_response_body_plan body_plan_;
     http1_message_framing framing_;
-    http_protocol_version protocol_version_;
+    http1_request_connection_plan connection_plan_;
     http1_response_content_source content_source_;
 };
 
 // The head of a complete buffered response, length-delimited by `write_plan`.
 [[nodiscard]] inline http1_response_head_plan plan_http1_buffered_response_head(http_buffered_response_write_plan write_plan, http1_request_connection_plan connection_plan) noexcept {
-    return http1_response_head_plan(write_plan.body_plan(), connection_plan.protocol_version(), http1_message_framing::known_length(write_plan.content_length()), http1_response_content_source::buffered);
+    return http1_response_head_plan(write_plan.body_plan(), connection_plan, http1_message_framing::known_length(write_plan.content_length()), http1_response_content_source::buffered);
 }
 
 // The head of a response stream delimited by `framing`: chunked,
 // close_delimited, or the known_length the response itself declares.
 [[nodiscard]] constexpr http1_response_head_plan plan_http1_response_stream_head(http_response_body_plan body_plan, http1_request_connection_plan connection_plan, http1_message_framing framing) noexcept {
-    return http1_response_head_plan(body_plan, connection_plan.protocol_version(), framing, http1_response_content_source::streamed);
+    return http1_response_head_plan(body_plan, connection_plan, framing, http1_response_content_source::streamed);
 }
 
 // Serialize a finalized HTTP/1 response head into caller-owned reusable scratch.
-// The plan must describe the same response representation.
+// The plan must describe the same response representation. For CONNECT, a
+// successful response must use tunnel semantics and a rejection must commit
+// to closing the connection (RFC 9110 §9.3.6, RFC 9931 §8).
 // Canonical Content-Length is measured and emitted from the same decimal token.
 // An explicit Date is preserved; otherwise when `generated_date` is provided
 // a formatted IMF-fixdate header line is emitted. A locally generated
@@ -328,7 +331,12 @@ private:
 // unread body passes `body_plan_.consumption_if_unread()`.
 [[nodiscard]] inline http1_response_stream_plan plan_http1_response_stream(const http_request& request, http1_request_connection_plan connection_plan, http1_close_policy close_policy, http1_request_body_consumption consumption) noexcept {
     const auto framing = request.protocol_version() == http_protocol_version::http11 ? http1_framing_kind::chunked : http1_framing_kind::close_delimited;
-    return http1_response_stream_plan(framing, apply_request_body_consumption(connection_plan, consumption), close_policy, request.known_method());
+    // A separately planned connection need not have come from the parser.
+    const auto method = request.known_method();
+    if (method == http_known_method::connect) {
+        connection_plan = connection_plan.with_tunnel_request();
+    }
+    return http1_response_stream_plan(framing, apply_request_body_consumption(connection_plan, consumption), close_policy, method);
 }
 
 [[nodiscard]] inline http1_response_stream_plan plan_http1_response_stream(const http1_parsed_request& parsed_value, http1_close_policy close_policy, http1_request_body_consumption consumption) noexcept {

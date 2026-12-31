@@ -327,6 +327,20 @@ TEST(Ruvia, multipart_transfer_encoding_requires_one_mechanism_and_preserves_wir
     }
 }
 
+TEST(Ruvia, multipart_composite_media_types_constrain_transfer_encoding) {
+    const auto options = make_options("outer");
+    for (const std::string_view headers : {"Content-Transfer-Encoding: base64\r\nContent-Type: MultiPart (files) /\r\n mixed; boundary=inner", "Content-Type: message/rfc822\r\nContent-Transfer-Encoding: quoted-printable", "Content-Type: message/partial; id=x; number=1; total=2\r\nContent-Transfer-Encoding: binary", "Content-Type: message/external-body; access-type=local-file; name=x\r\nContent-Transfer-Encoding: 8bit"}) {
+        SCOPED_TRACE(headers);
+        expect_both_fail("--outer\r\nContent-Disposition: form-data; name=file\r\n" + std::string(headers) + "\r\n\r\ndata\r\n--outer--\r\n", options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
+    }
+
+    constexpr std::string_view wire =
+        "--outer\r\nContent-Disposition: form-data; name=files\r\nContent-Transfer-Encoding: (raw)\r\n BiNaRy\r\nContent-Type: multipart/mixed; boundary=inner\r\n\r\n"
+        "--inner\r\n\r\ndata\r\n--inner--\r\n"
+        "--outer\r\nContent-Disposition: form-data; name=mail\r\nContent-Type: message/global\r\nContent-Transfer-Encoding: base64\r\n\r\naGk=\r\n--outer--\r\n";
+    expect_both_parsers(wire, options, std::array{expected_part{"files", "--inner\r\n\r\ndata\r\n--inner--", std::nullopt, "multipart/mixed; boundary=inner"}, expected_part{"mail", "aGk=", std::nullopt, "message/global"}});
+}
+
 TEST(Ruvia, multipart_preserves_nested_payload_and_borrowed_views) {
     constexpr std::string_view nested =
         "--inner\r\nContent-Disposition: attachment; filename=one.txt\r\nContent-Type: text/plain\r\n\r\nfirst\r\n"
@@ -354,6 +368,7 @@ TEST(Ruvia, multipart_preserves_nested_payload_and_borrowed_views) {
 }
 
 TEST(Ruvia, multipart_rejects_malformed_headers_and_invalid_delimiters) {
+    expect_both_fail("--b\r\n\r\nvalue\r\n--b--\r\n", make_options("b"), http_status::bad_request, {}, "multipart_invalid_content_disposition", true);
     for (const std::string_view header : {"Content-Disposition: form-data; name=\"unterminated", "Content-Disposition: form-data; name=unquoted value", "Content-Disposition: form-data; name=field; name=shadow", "Content-Disposition: form-data; name=field; filename=a; filename=b", "Content-Disposition: form-data; name=field; x=one; X=two", "Content-Disposition: form-data; name=field; broken", "Content-Disposition: form-data; name=field\r\n filename=shadow.txt", "Content-Disposition: form-data; name=field\r\nContent-Disposition: form-data; name=shadow"}) {
         SCOPED_TRACE(header);
         expect_both_fail("--BOUNDARY\r\n" + std::string(header) + "\r\n\r\nvalue\r\n--BOUNDARY--\r\n", make_options("BOUNDARY"), http_status::bad_request, "invalid multipart content disposition");

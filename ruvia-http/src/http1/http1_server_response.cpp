@@ -122,6 +122,17 @@ tl::expected<void, http_response_head_error> append_http1_response_head(const ht
     if (body_plan.response_status() != response.status() || (buffered && framing.content_length() != body_plan.buffered_representation_length(response))) {
         return tl::unexpected(http_response_head_error::response_plan_mismatch);
     }
+    // Directly assembled plans must honor the same CONNECT boundary as
+    // commit_http1_response: either switch at the empty line or close after
+    // the rejection, never resume HTTP (RFC 9112 §6.3, RFC 9931 §8).
+    if (plan.connection_plan_.tunnel_request() || body_plan.request_method() == http_known_method::connect) {
+        if (response.status().is_successful() && body_plan.content_semantics() != http_response_content_semantics::connect_tunnel) {
+            return tl::unexpected(http_response_head_error::response_plan_mismatch);
+        }
+        if (response.status().is_final() && !response.status().is_successful() && plan.connection_plan_.close_policy() != http1_close_policy::close_after_response) {
+            return tl::unexpected(http_response_head_error::response_plan_mismatch);
+        }
+    }
     const auto framed = buffered ? detail::plan_framed_buffered_response_fields(body_plan, framing.content_length(), response) : detail::plan_framed_streaming_response_fields(body_plan, response);
     if (!framed) {
         return tl::unexpected(framed.error());

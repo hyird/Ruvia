@@ -272,7 +272,7 @@ TEST(Ruvia, ws_server_handshake_request_validation_matrix) {
 }
 
 TEST(Ruvia, ws_server_handshake_validates_optional_origin_syntax) {
-    for (const auto field : {"Origin: null\r\n", "Origin: https://app.example:8443\r\n"}) {
+    for (const auto field : {"Origin: null\r\n", "Origin: https://app.example:8443\r\n", "Origin: https://app.example https://app.example\r\n"}) {
         EXPECT_TRUE(validate_request(with_fields(field)).has_value()) << field;
     }
     for (const auto field : {"Origin:\r\n", "Origin: https://app.example/path\r\n", "Origin: null null\r\n"}) {

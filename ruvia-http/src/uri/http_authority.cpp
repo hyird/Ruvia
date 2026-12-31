@@ -592,9 +592,7 @@ std::string format_http_origin(const http_origin_view& origin) {
     std::string result;
     result.reserve(prefix.size() + origin.host().size() + (include_port ? 1 + decimal_size(port) : 0));
     result.append(prefix);
-    if (!append_ipv6_uri_host(origin.host(), result)) {
-        result.append(origin.host());
-    }
+    detail::append_normalized_uri_host(origin.host(), result);
     if (include_port) {
         result.push_back(':');
         append_decimal(result, port);

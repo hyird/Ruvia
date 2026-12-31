@@ -506,6 +506,13 @@ TEST(Ruvia, http_client_ipv6_dial_target_preserves_logical_authority) {
     }(acceptor, loop, logical_url, authority, port, received));
 }
 
+TEST(Ruvia, http_client_rejects_malformed_configured_user_agent_at_construction) {
+    ruvia::test::run_on_loop([](const ruvia::event_loop_ref& loop) -> ruvia::task<void> {
+        EXPECT_THROW((void)ruvia::http_client(loop, {.base_url_ = "http://127.0.0.1:8001", .user_agent_ = "app/"}), std::invalid_argument);
+        co_return;
+    });
+}
+
 TEST(Ruvia, http_client_dial_and_dns_ports_reject_invalid_original_integer_domain) {
     for (const int invalid : {-1, 65536}) {
         EXPECT_THROW((void)ruvia::http_client_endpoint_address("127.0.0.1", invalid), std::invalid_argument);

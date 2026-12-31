@@ -194,6 +194,16 @@ TEST(Ruvia, http_connect_udp_template_format_parse_and_validation) {
         EXPECT_TRUE(target && target->host_ == host && target->port_ == 443);
     }
     EXPECT_FALSE(format_http_connect_udp_path({.host_ = "fe80::1%eth0", .port_ = 80}).has_value() || format_http_connect_udp_path({.host_ = "[::1]", .port_ = 80}).has_value() || format_http_connect_udp_path({.host_ = "example.test", .port_ = 0}).has_value());
+    constexpr auto reg_name = "caf%C3%A9.test"sv;
+    constexpr auto expanded = "/.well-known/masque/udp/caf%25C3%25A9.test/53/"sv;
+    const auto path = format_http_connect_udp_path({.host_ = reg_name, .port_ = 53});
+    ASSERT_TRUE(path);
+    EXPECT_EQ(*path, expanded);
+    const auto target = parse_http_connect_udp_path(expanded);
+    ASSERT_TRUE(target);
+    EXPECT_EQ(target->host_, reg_name);
+    EXPECT_EQ(parse_http_connect_udp_path("/.well-known/masque/udp/bad%25xy.test/53/"), tl::unexpected(http_connect_udp_error::invalid_target));
+    EXPECT_EQ(parse_http_connect_udp_path("/.well-known/masque/udp/fe80%3A%3A1%2525eth0/53/"), tl::unexpected(http_connect_udp_error::invalid_target));
     const auto dec = parse_http_connect_udp_path("/.well-known/masque/udp/2001%3Adb8%3A%3A42/%344%33/"), maxp = parse_http_connect_udp_path("/.well-known/masque/udp/example.test/%306%35%35%33%35/");
     ASSERT_TRUE(dec && dec->host_ == "2001:db8::42" && dec->port_ == 443 && maxp && maxp->port_ == 65535);
     for (const auto bad : {"/.well-known/masque/udp/2001:db8::42/443/", "/.well-known/masque/udp/host/65536/", "/.well-known/masque/udp/example.test/%30/", "/.well-known/masque/udp/example.test/6553%36/", "/.well-known/masque/udp/example.test/%2b443/", "/.well-known/masque/udp/example.test/44%/", "/.well-known/masque/udp/example.test/44%00/"}) {

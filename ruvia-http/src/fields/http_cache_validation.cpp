@@ -184,6 +184,8 @@ struct http_age_field final {
     switch (field_name.size()) {
         case 7U:
             return http_ascii_equals_ignore_case(field_name, "Trailer");
+        case 9U:
+            return http_ascii_equals_ignore_case(field_name, "Forwarded");
         case 12U:
             return http_ascii_equals_ignore_case(field_name, "Content-Type");
         case 13U:

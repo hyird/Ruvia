@@ -168,7 +168,10 @@ public:
     [[nodiscard]] http3_quic_path current_path() const noexcept;
     [[nodiscard]] http3_quic_result migrate(const http3_quic_path& path, quic_timestamp timestamp);
 
+    // A queued datagram that no longer fits after a path change is dropped.
     [[nodiscard]] http3_quic_status submit_datagram(http_stream_id stream_id, byte_view payload);
+    // Current send budget excluding the Quarter Stream ID. Zero can also
+    // mean that only an empty HTTP Datagram fits; submit_datagram decides.
     [[nodiscard]] std::size_t max_datagram_payload_size(http_stream_id stream_id) const noexcept;
     [[nodiscard]] http3_quic_result receive_datagram(const http3_quic_path& path, std::uint32_t ecn, byte_view bytes, quic_timestamp timestamp);
     [[nodiscard]] http3_quic_datagram_result next_datagram(std::span<std::byte> buffer, quic_timestamp timestamp);

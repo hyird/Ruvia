@@ -11,6 +11,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/http_field_syntax.h"
+#include "ruvia/http_request.h"
 
 namespace ruvia::detail {
 
@@ -27,7 +28,7 @@ namespace {
 }  // namespace
 
 void validate_client_user_agent(std::string_view user_agent) {
-    if (!user_agent.empty() && !is_valid_http_header_value(user_agent)) {
+    if (!user_agent.empty() && !is_valid_http_request_application_field("User-Agent", user_agent)) {
         throw std::invalid_argument("client user agent is invalid");
     }
 }

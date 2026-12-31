@@ -170,14 +170,29 @@ public:
         return std::holds_alternative<h3_startup_early>(h3_startup_);
     }
 
-    [[nodiscard]] std::size_t datagram_payload_limit(std::size_t prefix_size) const noexcept {
+    // QUIC Datagram Data budget, including the HTTP/3 Quarter Stream ID.
+    [[nodiscard]] std::size_t datagram_payload_limit() const noexcept {
         const auto* remote = ngtcp2_conn_get_remote_transport_params2(connection_.get());
-        constexpr std::size_t packet_overhead = 96;
-        constexpr std::uint64_t frame_overhead = 9;
-        if (remote == nullptr || max_udp_payload_size_ <= packet_overhead + prefix_size || remote->max_datagram_frame_size <= frame_overhead + prefix_size) {
+        if (!remote || remote->max_datagram_frame_size <= 2) {
             return 0;
         }
-        return static_cast<std::size_t>((std::min)(static_cast<std::uint64_t>(max_udp_payload_size_ - packet_overhead - prefix_size), remote->max_datagram_frame_size - frame_overhead - prefix_size));
+        // RFC 9221 §§3,5: the entire frame must fit both the advertised
+        // frame limit and one packet on the current path. Reserve the largest
+        // header, packet number and tag (RFC 9000 §17, RFC 9001 §5.3).
+        constexpr std::size_t short_overhead = 1 + quic_max_cid_bytes + 4 + 16;
+        constexpr std::size_t long_overhead = short_overhead + 4 + 2 + quic_max_cid_bytes + 8;
+        const auto overhead = ngtcp2_conn_get_handshake_completed2(connection_.get()) ? short_overhead : long_overhead;
+        const auto path = ngtcp2_conn_get_path_max_tx_udp_payload_size2(connection_.get());
+        const auto packet = (std::min<std::uint64_t>)({max_udp_payload_size_, remote->max_udp_payload_size, path});
+        const auto frame = static_cast<std::size_t>((std::min)(remote->max_datagram_frame_size, packet - overhead));
+
+        // ngtcp2 emits DATAGRAM_LEN (0x31). Start with a one-byte length;
+        // at a varint boundary another byte need not buy more data.
+        auto data = frame - 2;
+        while (1 + quic_varint_size(data) + data > frame) {
+            --data;
+        }
+        return data;
     }
 
     impl(const http3_quic_transport_options& options, const detail::http3_engine_options& protocol, const http3_quic_server_options* server) :
@@ -624,7 +639,10 @@ public:
 
     [[nodiscard]] std::optional<http3_quic_datagram_result> try_write_queued_datagram(std::uint8_t* packet_buf, std::size_t capacity, ngtcp2_path_storage& path_storage, quic_timestamp timestamp, const http3_stream_output* output) {
         auto queued = datagrams_.front();
-        while (queued && !http3_.impl_->can_flush_datagram(queued->stream_id_)) {
+        // A path change can strand an unfragmentable datagram ahead of FIN.
+        // Recheck the path limit, not the caller's transient buffer capacity.
+        const auto maximum = queued ? datagram_payload_limit() : 0;
+        while (queued && (queued->bytes_.size() > maximum || !http3_.impl_->can_flush_datagram(queued->stream_id_))) {
             datagrams_.pop_front();
             queued = datagrams_.front();
         }
@@ -954,7 +972,9 @@ std::size_t http3_quic_connection::max_datagram_payload_size(http_stream_id stre
     if (!impl_->is_open() || !impl_->http3_.can_send_datagram(stream_id)) {
         return 0;
     }
-    return impl_->datagram_payload_limit(quic_varint_size(stream_id / 4));
+    const auto maximum = impl_->datagram_payload_limit();
+    const auto prefix = quic_varint_size(stream_id / 4);
+    return maximum > prefix ? maximum - prefix : 0;
 }
 
 http3_quic_status http3_quic_connection::submit_datagram(http_stream_id stream_id, byte_view payload) {
@@ -962,8 +982,8 @@ http3_quic_status http3_quic_connection::submit_datagram(http_stream_id stream_i
         return http3_quic_status::closed;
     }
     const auto prefix = impl_->http3_.datagram_prefix(stream_id);
-    const auto maximum = prefix ? impl_->datagram_payload_limit(prefix->size_) : 0;
-    if (maximum == 0 || payload.size() > maximum) {
+    const auto maximum = prefix ? impl_->datagram_payload_limit() : 0;
+    if (!prefix || maximum < prefix->size_ || payload.size() > maximum - prefix->size_) {
         return http3_quic_status::invalid_state;
     }
     const auto bytes = prefix->size_ + payload.size();

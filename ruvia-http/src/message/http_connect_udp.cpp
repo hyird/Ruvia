@@ -40,7 +40,9 @@ http_connect_udp_target::http_connect_udp_target(std::string host, port_number p
 namespace {
 constexpr std::string_view masque_udp_prefix{"/.well-known/masque/udp/"};
 bool valid_host(std::string_view host) {
-    return !host.empty() && host.find('%') == std::string_view::npos && (host.find(':') != std::string_view::npos ? detail::parse_ipv6_address(host).has_value() : detail::is_valid_reg_name(host));
+    // RFC 9298 §3 uses reg-name, including pct-encoded octets. The URI
+    // template escapes their '%' separately (RFC 6570 §3.2.1).
+    return host.find(':') != std::string_view::npos ? detail::parse_ipv6_address(host).has_value() : detail::is_valid_reg_name(host);
 }
 
 [[nodiscard]] std::optional<port_number> parse_connect_udp_port(std::string_view encoded) noexcept {

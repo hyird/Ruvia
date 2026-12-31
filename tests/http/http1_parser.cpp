@@ -519,6 +519,37 @@ TEST(Ruvia, http1_connect_final_commit_cannot_return_a_tunnel_to_http) {
     }
 }
 
+TEST(Ruvia, http1_connect_independent_plans_preserve_the_tunnel_boundary) {
+    const auto parsed = parse_http1_request_message("CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n");
+    ASSERT_TRUE(parsed.complete());
+    const auto connection = ruvia::plan_http1_request_connection(http_protocol_version::http11);
+    const auto stream = ruvia::plan_http1_response_stream(parsed.state_.request(), connection, http1_close_policy::allow_reuse, ruvia::http1_request_body_consumption::complete);
+    const auto success = ruvia::prepare_http1_response_stream_head(ruvia::http_response{}, stream);
+    ASSERT_FALSE(success);
+    EXPECT_EQ(success.error(), ruvia::http_response_head_error::invalid_message);
+
+    ruvia::http_response response;
+    ruvia::http_response_head_buffer output;
+    const auto& tunnel = parsed.state_.connection_plan();
+    const auto buffered = ruvia::plan_http1_buffered_response_head(ruvia::plan_buffered_http_response_write(http_known_method::get, response), tunnel);
+    const auto chunked = ruvia::plan_http1_response_stream_head(ruvia::plan_http_response_body(http_known_method::get, response.status()), tunnel, ruvia::http1_message_framing::chunked());
+    for (const auto& plan : {buffered, chunked}) {
+        EXPECT_EQ(ruvia::append_http1_response_head(response, output, plan), tl::unexpected(ruvia::http_response_head_error::response_plan_mismatch));
+    }
+
+    response.status(ruvia::http_status::forbidden);
+    const auto uncommitted = ruvia::plan_http1_buffered_response_head(ruvia::plan_buffered_http_response_write(http_known_method::connect, response), tunnel);
+    EXPECT_EQ(ruvia::append_http1_response_head(response, output, uncommitted), tl::unexpected(ruvia::http_response_head_error::response_plan_mismatch));
+    EXPECT_TRUE(output.view().empty());
+
+    const auto rejected = ruvia::prepare_http1_response_stream_head(std::move(response), stream);
+    ASSERT_TRUE(rejected);
+    EXPECT_EQ(rejected->connection_plan().close_policy(), http1_close_policy::close_after_response);
+    ASSERT_TRUE(ruvia::append_http1_response_head(rejected->response(), output, rejected->response_head_plan()));
+    EXPECT_NE(output.view().find("\r\nConnection: close\r\n"), std::string_view::npos);
+    EXPECT_NE(output.view().find("\r\nTransfer-Encoding: chunked\r\n"), std::string_view::npos);
+}
+
 TEST(Ruvia, http1_parse_options_and_opaque_metadata_boundaries) {
     constexpr std::array opt_cases{
         std::tuple<std::string_view, http1_framing_kind, std::size_t>{"OPTIONS /diagnostics HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n", http1_framing_kind::known_length, 0},

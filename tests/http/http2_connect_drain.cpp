@@ -869,9 +869,10 @@ TEST(Ruvia, http2_receive_frame_metadata_settings_priority_fragments_and_rejecti
     const std::string bad_pad = std::string(1, '\x08') + priority_payload(0, 1, false);
     auto short_prio = std::string(1, '\0') + priority_payload(0, 1, false);
     short_prio.pop_back();
-    const std::array<std::pair<std::string, ruvia::http2_error_code>, 6> bad_cases{{
+    const std::array<std::pair<std::string, ruvia::http2_error_code>, 7> bad_cases{{
         {settings_frame(bad_settings) + make_frame(ruvia::http2_frame_type::priority, 0, 7, priority_payload(0, 1, false)), ruvia::http2_error_code::flow_control_error},
         {window_update_frame(0, 0), ruvia::http2_error_code::protocol_error},
+        {make_frame(ruvia::http2_frame_type::priority, 0, 0, priority_payload(0, 16, false)), ruvia::http2_error_code::protocol_error},
         {make_frame(ruvia::http2_frame_type::priority, 0, 1, u32_bytes(0)), ruvia::http2_error_code::frame_size_error},
         {make_frame(ruvia::http2_frame_type::headers, 0x2d, 1, bad_pad), ruvia::http2_error_code::protocol_error},
         {make_frame(ruvia::http2_frame_type::headers, 0x2d, 1, short_prio), ruvia::http2_error_code::protocol_error},

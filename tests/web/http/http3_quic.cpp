@@ -86,6 +86,9 @@ struct quic_pair_options final {
     std::size_t max_pending_datagram_bytes_{ruvia::http3_quic_transport_options{}.max_pending_datagram_bytes_};
     ruvia::http3_server_options http3_{};
     std::uint32_t version_{ruvia::quic_version_v1};
+    std::size_t client_max_udp_payload_size_{ruvia::http3_quic_transport_options{}.max_udp_payload_size_};
+    std::optional<std::uint64_t> server_max_datagram_frame_size_{};
+    std::optional<std::uint64_t> server_max_udp_payload_size_{};
 };
 
 [[nodiscard]] ruvia::http3_quic_server_options accept_initial(ruvia::byte_view packet, const ruvia::http3_quic_path& path, ruvia::quic_timestamp now, const quic_pair_options& opts) {
@@ -136,12 +139,13 @@ public:
                 .initial_path_ = client_path_,
                 .version_ = opts.version_,
                 .initial_timestamp_ = now_,
+                .max_udp_payload_size_ = opts.client_max_udp_payload_size_,
                 .max_pending_datagram_bytes_ = opts.max_pending_datagram_bytes_,
             },
             .http3_ = {.settings_ = {.enable_h3_datagram_ = opts.http3_.settings_.enable_h3_datagram_}},
         }));
         client_tls_.bind(*client_);
-        std::array<std::byte, 1350> buf{};
+        std::array<std::byte, 2048> buf{};
         const auto init = client_->next_datagram(buf, now_);
         initial_bytes_ = init.written_bytes_;
         drain_events(*client_, client_events_);
@@ -149,6 +153,15 @@ public:
         const auto server_options = accept_initial(bytes, server_path_, now_, opts);
         server_reset_token_ = *server_options.stateless_reset_token_;
         server_.emplace(ruvia::http3_quic_connection::server(server_options));
+        if (opts.server_max_datagram_frame_size_ || opts.server_max_udp_payload_size_) {
+            auto* native = server_->native();
+            auto params = *ngtcp2_conn_get_local_transport_params2(native);
+            params.max_datagram_frame_size = opts.server_max_datagram_frame_size_.value_or(params.max_datagram_frame_size);
+            params.max_udp_payload_size = opts.server_max_udp_payload_size_.value_or(params.max_udp_payload_size);
+            if (ngtcp2_conn_set_local_transport_params(native, &params) != 0) {
+                throw std::runtime_error("failed to set server datagram limits");
+            }
+        }
         server_tls_.bind(*server_);
         (void)server_->receive_datagram(server_path_, init.ecn_, bytes, now_);
         drain_events(*server_, server_events_);
@@ -190,7 +203,7 @@ public:
 private:
     std::size_t relay(ruvia::http3_quic_connection& from, std::list<ruvia::http3_event>& fe, ruvia::http3_quic_connection& to, const ruvia::http3_quic_path& tp, std::list<ruvia::http3_event>& te) {
         std::size_t moved = 0;
-        std::array<std::byte, 1350> buf{};
+        std::array<std::byte, 2048> buf{};
         for (;;) {
             const auto w = from.next_datagram(buf, now_);
             drain_events(from, fe);
@@ -660,6 +673,63 @@ TEST(Ruvia, http3_quic_engine_handshake_datagrams_credit_and_stateless_reset) {
         }
         EXPECT_EQ(received, "abc!");
     }
+}
+
+TEST(Ruvia, http3_quic_datagram_frame_and_path_limits_before_fin) {
+    using status = ruvia::http3_quic_status;
+    ruvia::test::tls_identity id("localhost");
+    ruvia::configure_http3_server_tls_context(*id.context_.native_handle(), ruvia::http3_quic_early_data::disabled);
+    constexpr ruvia::http_request_head_view udp{.method_ = "CONNECT", .protocol_ = "connect-udp", .authority_ = "localhost", .target_ = "/.well-known/masque/udp/echo.test/53/"};
+    // A one-byte Quarter Stream ID alone costs three frame bytes. Growing
+    // Datagram Data from 63 to 64 bytes also grows the Length field.
+    const auto check = [&](std::uint64_t frame, std::uint64_t packet, std::optional<std::size_t> expected) {
+        SCOPED_TRACE(frame);
+        SCOPED_TRACE(packet);
+        in_memory_h3_pair pair(id, {.http3_ = {.settings_ = {.enable_h3_datagram_ = true}, .enable_connect_protocol_ = true}, .client_max_udp_payload_size_ = 2048, .server_max_datagram_frame_size_ = frame, .server_max_udp_payload_size_ = packet});
+        pair.start_h3();
+        auto& client = *pair.client_;
+        const auto stream = client.open_request_stream().value();
+        ASSERT_EQ(client.submit_request_head(stream, udp), ruvia::http_submit_status::accepted);
+        pair.exchange();
+        const ruvia::http_response connected;
+        ASSERT_TRUE(pair.server_->submit_connect_response_head(stream, connected));
+        pair.exchange();
+        const auto limit = client.max_datagram_payload_size(stream);
+        if (expected) {
+            ASSERT_EQ(limit, *expected);
+        } else {
+            ASSERT_GT(limit, 0U);
+            EXPECT_LT(limit, packet);
+            EXPECT_LT(limit, ngtcp2_conn_get_path_max_tx_udp_payload_size2(client.native()));
+        }
+        std::string data(limit + 1, 'x');
+        EXPECT_EQ(client.submit_datagram(stream, ruvia::as_bytes(data)), status::invalid_state);
+        data.pop_back();
+        const bool fits = frame >= 3;
+        ASSERT_EQ(client.submit_datagram(stream, ruvia::as_bytes(data)), fits ? status::accepted : status::invalid_state);
+        ASSERT_EQ(client.finish_stream(stream), ruvia::http_finish_status::accepted);
+        pair.exchange();
+        bool received = false, ended = false;
+        for (const auto& event : pair.server_events_) {
+            if (const auto* datagram = event.datagram()) {
+                EXPECT_FALSE(received || ended);
+                EXPECT_EQ(datagram->text(), data);
+                received = true;
+            } else if (const auto* end = event.tunnel_end()) {
+                EXPECT_EQ(end->stream_id(), stream);
+                ended = true;
+            }
+        }
+        EXPECT_EQ(received, fits);
+        EXPECT_TRUE(ended);
+    };
+    check(2, 1200, 0);
+    check(3, 1200, 0);
+    check(65, 1200, 62);
+    check(66, 1200, 62);
+    check(67, 1200, 63);
+    check(65535, 1200, std::nullopt);
+    check(65535, 65527, std::nullopt);
 }
 
 struct quic_peer_state final {

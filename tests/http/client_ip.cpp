@@ -73,6 +73,17 @@ TEST(Ruvia, forwarded_requires_complete_pairs_without_internal_ows) {
     // A malformed hop still stops the chain; it must not uncover an earlier address.
     const auto malformed = resolve("for=192.0.2.1, for= 192.0.2.2, for=127.0.0.2");
     EXPECT_EQ(malformed.address().to_string(), "127.0.0.2");
+    const auto hidden = resolve(R"(for=192.0.2.1, for="_hidden:\_edge";proto=https,, for=127.0.0.2)");
+    EXPECT_EQ(hidden.address().to_string(), "127.0.0.2");
+    EXPECT_EQ(hidden.scheme(), ruvia::http_scheme::https);
+    const auto bad_node = resolve(R"(for=192.0.2.1, for="unknown:";proto=https, for=127.0.0.2)");
+    EXPECT_EQ(bad_node.address().to_string(), "127.0.0.2");
+    EXPECT_FALSE(bad_node.scheme().has_value());
+    EXPECT_FALSE(resolve(R"(for=192.0.2.1;proto="1http")").from_forwarded_header());
+    EXPECT_EQ(resolve("for=192.0.2.1;proto=coap+tcp").address().to_string(), "192.0.2.1");
+    const auto duplicate = resolve("for=192.0.2.1;proto=https;PROTO=http");
+    EXPECT_EQ(duplicate.address().to_string(), "192.0.2.1");
+    EXPECT_FALSE(duplicate.scheme().has_value());
     const auto valid = resolve(R"(;for=192.0.2.1;;ext="a;b";proto=https;,  for=127.0.0.1)");
     EXPECT_EQ(valid.address().to_string(), "192.0.2.1");
     EXPECT_EQ(valid.scheme(), ruvia::http_scheme::https);

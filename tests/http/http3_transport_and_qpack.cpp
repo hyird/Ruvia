@@ -788,6 +788,34 @@ TEST(Ruvia, http3_control_bind_settings_limits_and_unbound_drain_checks) {
     EXPECT_EQ(peers.server_.finish_drain(), ruvia::http_submit_status::accepted);
 }
 
+TEST(Ruvia, http3_settings_reject_repeated_known_ids_without_publishing_ambiguous_limits) {
+    for (const char id : {'\x01', '\x06', '\x07', '\x08', '\x33'}) {
+        auto client = ruvia::http3_connection::client();
+        std::string control(1, '\0');
+        // Repeat the identifier in a two-byte encoding after an explicit zero.
+        append_http3_wire_frame(control, 4, std::string{id, '\0', '\x40', id, '\x01'});
+        std::uint64_t timestamp = 1;
+        http3_event_log log;
+        const std::string_view wire = control;
+        ASSERT_EQ(receive_http3_wire(client, 3, wire.substr(0, wire.size() - 2), false, timestamp, log).status_, ruvia::http3_transport_status::accepted);
+        EXPECT_EQ(receive_http3_wire(client, 3, wire.substr(wire.size() - 2), false, timestamp, log).error_code_, ruvia::http3_error_code::settings_error);
+        EXPECT_FALSE(client.peer_settings());
+    }
+
+    // A second frame is a distinct error and cannot supply a limit omitted
+    // from the first, even when both arrive in a single read.
+    auto client = ruvia::http3_connection::client();
+    std::string control(1, '\0');
+    append_http3_wire_frame(control, 4, std::string_view("\x21\x06\x21\x01", 4));
+    append_http3_wire_frame(control, 4, std::string_view("\x06\x01", 2));
+    std::uint64_t timestamp = 1;
+    http3_event_log log;
+    EXPECT_EQ(receive_http3_wire(client, 3, control, false, timestamp, log).error_code_, ruvia::http3_error_code::frame_unexpected);
+    const auto received = client.peer_settings();
+    ASSERT_TRUE(received);
+    EXPECT_EQ(received->max_field_section_size_, UINT64_MAX);
+}
+
 TEST(Ruvia, http3_settings_distinguish_omitted_field_limit_from_maximum_varint) {
     constexpr auto largest = (std::uint64_t{1} << 62) - 1;
     for (const bool present : {false, true}) {

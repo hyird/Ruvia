@@ -18,6 +18,7 @@
 #include "ruvia/http3_connection.h"
 #include "ruvia/http3_observation.h"
 #include "ruvia/http_connection_advertisement.h"
+#include "ruvia/http_field_section_budget.h"
 #include "ruvia/http_multiplexed_stream.h"
 
 namespace ruvia::detail {
@@ -145,6 +146,7 @@ public:
         bool rejected_{false};
         bool final_response_has_length_{false};
         rcbuf_owner connect_length_;
+        http_field_section_budget trailer_budget_{http_trailer_section_budget()};
     };
 
     http3_raw_header_inspector(http_connection_role role, const http3_settings& settings, const http3_observers& observers, http_c_library_memory& memory, const nghttp3_mem& memory_table) noexcept;
@@ -170,7 +172,10 @@ public:
     }
 
     [[nodiscard]] bool field_limit_present() const noexcept {
-        return field_limit_present_;
+        return (setting_ids_ & setting_bit(0x06)) != 0;
+    }
+    [[nodiscard]] bool duplicate_setting() const noexcept {
+        return settings_phase_ == settings_phase::duplicate;
     }
 
     // Returns 0 or a negative nghttp3 error code from frame or QPACK inspection.
@@ -218,6 +223,7 @@ private:
         // Boundaries between queued HEADERS; a single blocked section needs no index.
         std::vector<std::size_t> blocked_boundaries_;
         binary_field_section_size field_size_;
+        http_field_section_budget trailer_budget_{http_trailer_section_budget()};
         std::size_t field_count_{0};
         std::size_t accepted_sections_{0};
         rcbuf_owner connect_length_;
@@ -238,6 +244,27 @@ private:
     }
     void observe_frame(std::int64_t stream_id, std::uint64_t type, std::uint64_t length) noexcept;
     void inspect_unidirectional(std::int64_t stream_id, std::span<const std::byte> bytes, stream_input& input);
+    // Track only understood identifiers. Unknown settings are ignored even
+    // if repeated; retaining arbitrary extension IDs would need unbounded space.
+    [[nodiscard]] static constexpr std::uint64_t setting_bit(std::uint64_t id) noexcept {
+        switch (id) {
+            case 0x01:  // QPACK_MAX_TABLE_CAPACITY
+            case 0x06:  // MAX_FIELD_SECTION_SIZE
+            case 0x07:  // QPACK_BLOCKED_STREAMS
+            case 0x08:  // ENABLE_CONNECT_PROTOCOL
+            case 0x33:  // H3_DATAGRAM
+                return std::uint64_t{1} << id;
+            default:
+                return 0;
+        }
+    }
+    enum class settings_phase : std::uint8_t {
+        identifier,
+        value,
+        complete,
+        duplicate,
+    };
+    void inspect_settings(std::span<const std::byte> payload, bool ended) noexcept;
     void inspect_origin(std::span<const std::byte> bytes, bool ended, stream_input& input);
     void feed_qpack_encoder(std::span<const std::byte> payload);
     void observe_field(bidi_stream_state& stream, http_field_observation_phase phase, std::string_view name = {}, std::string_view value = {}) const noexcept;
@@ -256,8 +283,8 @@ private:
     http3_frame_scanner control_scanner_;
     http3_varint_reader control_integer_;
     std::uint64_t client_stream_limit_{0};
-    bool setting_value_{false};
-    bool field_limit_present_{false};
+    std::uint64_t setting_ids_{0};
+    settings_phase settings_phase_{settings_phase::identifier};
     bool priority_id_pending_{false};
     struct origin_state final {
         http_origin_advertisement advertisement_;

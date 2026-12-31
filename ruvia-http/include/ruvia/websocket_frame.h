@@ -102,9 +102,18 @@ enum class websocket_frame_kind : std::uint8_t {
 enum class websocket_frame_masking : std::uint8_t { unmasked,
     masked };
 
+// Isolated frame readers need no message context. A connection knows whether
+// the next data frame must start a message or continue one (RFC 6455 §5.4).
+enum class websocket_next_data_frame : std::uint8_t { any,
+    first,
+    continuation };
+
 struct websocket_frame_read_options final {
     bool permessage_deflate_{false};
     websocket_frame_masking masking_{websocket_frame_masking::unmasked};
+    websocket_next_data_frame next_data_frame_{websocket_next_data_frame::any};
+    // Payload already received for the current message, excluding control frames.
+    std::size_t prior_payload_bytes_{0};
 };
 
 struct websocket_frame_header_options final {
@@ -157,33 +166,8 @@ namespace detail {
     return (is_websocket_control_frame_kind(kind) && payload_size > 125) || (kind == websocket_frame_kind::close && payload_size == 1);
 }
 
-[[nodiscard]] inline bool websocket_frame_length_exceeds_limit(std::uint64_t payload_size, protocol_byte_limit message_limit) noexcept {
-    if (payload_size > static_cast<std::uint64_t>((std::numeric_limits<std::size_t>::max)())) {
-        return true;
-    }
-    return message_limit.exceeds(static_cast<std::size_t>(payload_size));
-}
-
-// A control frame (Close/Ping/Pong) is capped at 125 bytes by RFC 6455 §5.5 and
-// is explicitly NOT subject to the per-message size limit, so only data frames
-// (Text/Binary/Continuation) are measured against max_message_bytes_.
-[[nodiscard]] inline bool websocket_frame_exceeds_message_limit(websocket_frame_kind kind, std::uint64_t payload_size, protocol_byte_limit message_limit) noexcept {
-    return !is_websocket_control_frame_kind(kind) && websocket_frame_length_exceeds_limit(payload_size, message_limit);
-}
-
 [[nodiscard]] constexpr std::uint16_t read_websocket_uint16(byte_view data) noexcept {
     return static_cast<std::uint16_t>((std::to_integer<std::uint16_t>(data[0]) << 8) | std::to_integer<std::uint16_t>(data[1]));
-}
-
-[[nodiscard]] constexpr tl::expected<std::uint64_t, websocket_protocol_failure> read_websocket_uint64(std::span<const std::byte, 8> data) noexcept {
-    if ((std::to_integer<unsigned int>(data[0]) & 0x80U) != 0) {
-        return tl::unexpected(websocket_protocol_failure::protocol_error);
-    }
-    std::uint64_t value = 0;
-    for (const std::byte byte : data) {
-        value = (value << 8) | std::to_integer<unsigned int>(byte);
-    }
-    return value;
 }
 
 }  // namespace detail
@@ -204,6 +188,10 @@ namespace detail {
     // markers already exceed their limit (RFC 6455 §§5.2, 5.5).
     const auto kind = static_cast<websocket_frame_kind>(raw_opcode);
     if (detail::is_invalid_websocket_control_frame(kind, second & 0x7FU)) {
+        return std::nullopt;
+    }
+    if (!is_websocket_control_frame_kind(kind) && options.next_data_frame_ != websocket_next_data_frame::any &&
+        (kind == websocket_frame_kind::continuation) != (options.next_data_frame_ == websocket_next_data_frame::continuation)) {
         return std::nullopt;
     }
     return websocket_frame_start(kind, final, rsv1);

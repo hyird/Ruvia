@@ -101,7 +101,7 @@ void announce_forwarded_trailers(detail::inline_http_header_views<>& headers, st
     bool gap = false;
     bool valid = true;
     http_visit_comma_separated_quoted_field_items(value, [&](std::string_view name) {
-        if (name.empty() || is_http_hop_by_hop_trailer_field(name, nominated) || describes_original_bytes(name, change)) {
+        if (name.empty() || is_http_hop_by_hop_trailer_field(name, nominated) || is_forbidden_http_response_trailer_field_name(name) || describes_original_bytes(name, change)) {
             gap = !prefix.empty();
         } else if (!is_valid_http_header_name(name)) {
             valid = false;
@@ -162,7 +162,8 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
             }
             continue;
         }
-        if (!is_http_hop_by_hop_or_nominated_field(name, nominated) && !describes_original_bytes(name, change)) {
+        // RFC 7239 §4 also prohibits proxies from sending Forwarded in responses.
+        if (!is_http_hop_by_hop_or_nominated_field(name, nominated) && !http_ascii_equals_ignore_case(name, "forwarded") && !describes_original_bytes(name, change)) {
             auto value = field.value();
             // Content codings are part of the representation, so the wire
             // validator cannot remain strong after decoding (RFC 9110 §8.8.3.3).

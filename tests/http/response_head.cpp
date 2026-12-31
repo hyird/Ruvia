@@ -655,7 +655,7 @@ TEST(Ruvia, partial_stream_checks_only_the_length_kept_by_the_writer) {
 }
 
 TEST(Ruvia, response_metadata_is_checked_after_transforms_and_before_commit) {
-    for (const auto& field : {http_header_view{"ETag", "no-quotes"}, {"ETag", R"("x", "y")"}, {"Vary", "\"Origin\""}, {"Accept-Ranges", "bytes,"}, {"Accept", "text/plain,,*/*"}, {"Accept-Encoding", "gzip;q=2"}, {"Date", "Sun Nov  6 08:49:37 1994"}, {"Last-Modified", "not a date"}, {"Expires", "0"}, {"Age", "1, 2"}, {"Retry-After", "-1"}}) {
+    for (const auto& field : {http_header_view{"ETag", "no-quotes"}, {"ETag", R"("x", "y")"}, {"Vary", "\"Origin\""}, {"Accept-Ranges", "bytes,"}, {"Accept", "text/plain,,*/*"}, {"Accept-Encoding", "gzip;q=2"}, {"Date", "Sun Nov  6 08:49:37 1994"}, {"Last-Modified", "not a date"}, {"Expires", "0"}, {"Age", "1, 2"}, {"Retry-After", "-1"}, {"Server", "edge/1 (unclosed"}}) {
         http_response response;
         response.header(field.name(), field.value());
         EXPECT_EQ(ruvia::commit_http1_final_response(response, ruvia::http1_request_connection_plan::http11_close()), tl::unexpected(http_response_head_error::invalid_message));
@@ -663,6 +663,7 @@ TEST(Ruvia, response_metadata_is_checked_after_transforms_and_before_commit) {
         EXPECT_THROW((void)emit_buffered(response), std::invalid_argument);
     }
     http_response response;
+    EXPECT_THROW(response.header("Forwarded", "for=192.0.2.1"), std::invalid_argument);
     response.header("ETag", "W/\"x\"");
     response.header("Accept-Ranges", "bytes");
     response.header("Accept-Ranges", "exampleunit", http_response_header_mode::append);
@@ -697,7 +698,7 @@ TEST(Ruvia, response_negotiation_lists_distinguish_empty_from_repeated) {
 
 TEST(Ruvia, response_cache_refresh_preserves_received_metadata_until_replaced) {
     http_response cached;
-    const std::array received{http_header_view{"Date", "Sun Nov  6 08:49:37 1994"}, http_header_view{"Expires", "0"}, http_header_view{"Accept", ""}, http_header_view{"accept", "text/plain"}, http_header_view{"Retry-After", "1"}, http_header_view{"retry-after", "2"}};
+    const std::array received{http_header_view{"Date", "Sun Nov  6 08:49:37 1994"}, http_header_view{"Expires", "0"}, http_header_view{"Accept", ""}, http_header_view{"accept", "text/plain"}, http_header_view{"Retry-After", "1"}, http_header_view{"retry-after", "2"}, http_header_view{"Server", "legacy/"}};
     ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, received));
     cached.commit_headers(cached.headers().clone());
     http_response copy;
@@ -707,6 +708,10 @@ TEST(Ruvia, response_cache_refresh_preserves_received_metadata_until_replaced) {
     EXPECT_NE(head.find("Expires: 0\r\n"), std::string::npos);
     EXPECT_NE(head.find("Accept: \r\naccept: text/plain\r\n"), std::string::npos);
     EXPECT_EQ(copy.unique_header("Retry-After").value_, "2");
+    EXPECT_NE(head.find("Server: legacy/\r\n"), std::string::npos);
+    copy.header("Server", "broken/");
+    EXPECT_THROW((void)emit_buffered(copy), std::invalid_argument);
+    copy.header("Server", "edge/1 (proxy)");
     copy.header("Accept", "image/png", http_response_header_mode::append);
     EXPECT_THROW((void)emit_buffered(copy), std::invalid_argument);
     copy.header("Accept", "text/html");
@@ -1273,6 +1278,9 @@ TEST(Ruvia, http1_interim_response_writer_formatting_aliasing_and_transaction_sa
     }));
     for (const auto& f : std::array<http_header_view, 14>{{{"Bad Name", "v"}, {"X-Test", "a\r\nb"}, {"Content-Encoding", "gzip;level=9"}, {"Content-Encoding", ""}, {"Content-Type", "not a media type"}, {"Content-Type", ""}, {"Content-Length", "0"}, {"Transfer-Encoding", "chunked"}, {"Trailer", "X-Checksum"}, {"TE", "trailers"}, {"Connection", ","}, {"Connection", "close, date"}, {"Keep-Alive", "timeout=5"}, {"Upgrade", "example/1"}}}) {
         EXPECT_TRUE(interim_rejects_untouched(std::span(&f, 1), '@')) << f.name();
+    }
+    for (const auto field : {http_header_view{"Server", "edge/"}, {"Forwarded", "for=unknown"}}) {
+        EXPECT_TRUE(interim_rejects_untouched(std::span(&field, 1), '@')) << field.name();
     }
     const http_header_view dup_srv[]{{"Server", "one"}, {"server", "two"}}, bad_upg[]{{"Connection", "Upgrade"}, {"Upgrade", "bad protocol"}};
     std::vector<http_header_view> many(80, http_header_view("X-Hint", "value"));

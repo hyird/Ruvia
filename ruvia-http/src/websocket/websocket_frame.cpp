@@ -130,21 +130,31 @@ websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer, std
         }
         header_size += 2;
     } else if (length == 127) {
+        // RFC 6455 §5.2: this is a 63-bit length, even before the remaining
+        // seven octets arrive.
+        if (available > header_size && (raw[header_size] & std::byte{0x80}) != std::byte{}) {
+            return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
+        }
         if (available < header_size + 8) {
             return {0, websocket_frame_need_input{}};
         }
-        const auto decoded_length = detail::read_websocket_uint64(std::span<const std::byte, 8>(raw.data() + header_size, 8));
-        if (!decoded_length) {
-            return {0, websocket_frame_read_failure(decoded_length.error())};
+        length = 0;
+        for (const auto byte : raw.subspan(header_size, 8)) {
+            length = (length << 8) | std::to_integer<unsigned int>(byte);
         }
-        length = *decoded_length;
         if (length <= 0xFFFFU) {
             return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
         }
         header_size += 8;
     }
-    if (detail::websocket_frame_exceeds_message_limit(frame_start->kind(), length, message_limit)) {
-        return {0, websocket_frame_read_failure(websocket_protocol_failure::message_too_large)};
+    // A continuation has only the remaining message budget. Interleaved
+    // control frames have their own 125-byte limit (RFC 6455 §§5.4–5.5).
+    if (!is_websocket_control_frame_kind(frame_start->kind())) {
+        const auto prior = frame_start->kind() == websocket_frame_kind::continuation ? options.prior_payload_bytes_ : 0;
+        const auto limit = message_limit.read_ceiling();
+        if (prior > limit || length > limit - prior) {
+            return {0, websocket_frame_read_failure(websocket_protocol_failure::message_too_large)};
+        }
     }
     const bool masked = options.masking_ == websocket_frame_masking::masked;
     const auto mask_bytes = masked ? std::size_t{4} : std::size_t{0};

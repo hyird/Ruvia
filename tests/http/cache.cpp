@@ -578,9 +578,10 @@ TEST(RuviaHttpPublicApi, cache_304_freshening_header_merge_aliasing_and_atomicit
 
     // 304 merge into raw vector ignores forbidden headers & preserves Content-Type / Content-Length.
     std::vector<http_header> raw_cached{{"Content-Type", "text/plain"}, {"Content-Length", "1024"}, {"ETag", "\"v1\""}, {"Cache-Control", "max-age=60"}};
-    const std::array nm{http_header_view{"ETag", "\"v1\""}, http_header_view{"Cache-Control", "max-age=300"}, http_header_view{"Content-Length", "0"}, http_header_view{"Connection", "keep-alive"}, http_header_view{"Proxy-Authentication-Info", "nextnonce=\"abc\""}};
+    const std::array nm{http_header_view{"ETag", "\"v1\""}, http_header_view{"Cache-Control", "max-age=300"}, http_header_view{"Content-Length", "0"}, http_header_view{"Connection", "keep-alive"}, http_header_view{"Proxy-Authentication-Info", "nextnonce=\"abc\""}, http_header_view{"forwarded", "for=192.0.2.1"}};
     ASSERT_TRUE(ruvia::merge_http_304_response_headers(raw_cached, nm));
     EXPECT_EQ(ruvia::find_unique_http_header(raw_cached, "Proxy-Authentication-Info").status_, ruvia::unique_lookup_status::absent);
+    EXPECT_EQ(ruvia::find_unique_http_header(raw_cached, "Forwarded").status_, ruvia::unique_lookup_status::absent);
     EXPECT_TRUE(ruvia::parse_cache_control(raw_cached).max_age() == 300U && ruvia::find_unique_http_header(raw_cached, "Content-Type").value_ == "text/plain" && ruvia::find_unique_http_header(raw_cached, "Content-Length").value_ == "1024" && ruvia::find_unique_http_header(raw_cached, "ETag").value_ == "\"v1\"");
 
     // Content-Language updated without touching body; outgoing sanitize still strips it.

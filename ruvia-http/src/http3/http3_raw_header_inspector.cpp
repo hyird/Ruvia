@@ -123,6 +123,12 @@ void http3_raw_header_inspector::check_raw_qpack_field(bidi_stream_state& stream
     if (stream.rejected_) {
         return;
     }
+    // nghttp3 can discard Host and Content-Length before trailer callbacks.
+    // The original section, not just the delivered subset, consumes the budget.
+    if (stream.phase_ == section_phase::trailers && !stream.trailer_budget_.add_field(name, value)) {
+        stream.rejected_ = true;
+        return;
+    }
     if (stream.phase_ == section_phase::head) {
         if (role_ == http_connection_role::client && name == ":status" && value.size() == 3 && value.front() == '1') {
             stream.phase_ = section_phase::head_1xx;
@@ -367,6 +373,30 @@ void http3_raw_header_inspector::inspect_origin(std::span<const std::byte> bytes
     }
 }
 
+void http3_raw_header_inspector::inspect_settings(std::span<const std::byte> payload, bool ended) noexcept {
+    // Only the first frame supplies peer settings. nghttp3 rejects a second
+    // frame, which may already be in this same input (RFC 9114 §7.2.4).
+    if (settings_phase_ == settings_phase::complete || settings_phase_ == settings_phase::duplicate) {
+        return;
+    }
+    while (const auto number = control_integer_.take(payload)) {
+        if (settings_phase_ == settings_phase::value) {
+            settings_phase_ = settings_phase::identifier;
+            continue;
+        }
+        const auto bit = setting_bit(*number);
+        if ((setting_ids_ & bit) != 0) {
+            settings_phase_ = settings_phase::duplicate;
+            return;
+        }
+        setting_ids_ |= bit;
+        settings_phase_ = settings_phase::value;
+    }
+    if (ended) {
+        settings_phase_ = settings_phase::complete;
+    }
+}
+
 void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, std::span<const std::byte> bytes, stream_input& input) {
     if (stream_id == peer_qpack_decoder_stream_id_) {
         return;
@@ -423,15 +453,7 @@ void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, 
         };
         input.trailing_bytes_ = control_scanner_.scan(bytes, frame_callback, [this, &input](std::uint64_t type, std::span<const std::byte> payload, bool ended) {
             if (type == static_cast<std::uint64_t>(http3_frame_type::settings)) {
-                // Only presence is needed here. nghttp3 validates and supplies values.
-                while (!field_limit_present_) {
-                    const auto number = control_integer_.take(payload);
-                    if (!number) {
-                        break;
-                    }
-                    field_limit_present_ = !setting_value_ && *number == 0x06;
-                    setting_value_ = !setting_value_;
-                }
+                inspect_settings(payload, ended);
             } else if (priority_id_pending_) {
                 // Validate the element even if nghttp3 skips a long Priority Field Value.
                 if (const auto id = control_integer_.take(payload)) {
@@ -585,7 +607,7 @@ http3_raw_header_inspector::section_report http3_raw_header_inspector::take_sect
     if (stream->accepted_sections_ != 0) {
         --stream->accepted_sections_;
     }
-    return {.rejected_ = rejected, .final_response_has_length_ = stream->final_response_has_length_, .connect_length_ = std::move(stream->connect_length_)};
+    return {.rejected_ = rejected, .final_response_has_length_ = stream->final_response_has_length_, .connect_length_ = std::move(stream->connect_length_), .trailer_budget_ = stream->trailer_budget_};
 }
 
 }  // namespace ruvia::detail

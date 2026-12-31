@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -15,8 +16,12 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header_views.h"
+#include "ruvia/http_protocol.h"
 #include "ruvia/http_request.h"
+#include "ruvia/http_uri.h"
 #include "ruvia/ip_address.h"
+#include "uri/http_forwarded.h"
+#include "uri/http_uri_syntax.h"
 
 namespace ruvia {
 namespace {
@@ -73,99 +78,73 @@ struct forwarded_hop final {
     return parsed->normalized_ipv4();
 }
 
-[[nodiscard]] std::optional<http_scheme> parse_rfc7239_scheme(std::string_view value) noexcept {
-    if (!value.starts_with('"')) {
-        return parse_http_scheme_name(value);
-    }
-    http_quoted_string_cursor cursor(value);
-    std::array<char, std::string_view("https").size()> name;
-    std::size_t size = 0;
-    unsigned char byte = 0;
-    while (cursor.next(byte)) {
-        if (size == name.size()) {
-            return std::nullopt;
-        }
-        name[size++] = static_cast<char>(byte);
-    }
-    return parse_http_scheme_name({name.data(), size});
+// RFC 7239 §6 uses the same alphabet for obfnode and obfport.
+[[nodiscard]] bool valid_obfuscated_identifier(std::string_view text) noexcept {
+    return text.size() > 1 && text.front() == '_' && std::ranges::all_of(text.substr(1), [](char c) noexcept {
+        return detail::is_uri_alpha(static_cast<unsigned char>(c)) || detail::is_decimal_digit(c) || c == '.' || c == '_' || c == '-';
+    });
 }
 
-[[nodiscard]] bool consume_rfc7239_node_port(http_quoted_string_cursor& cursor) noexcept {
-    unsigned char byte = 0;
-    if (!cursor.next(byte)) {
+// A valid node need not disclose an IP address. Node ports follow 1*5DIGIT,
+// not the URI port or endpoint grammar.
+[[nodiscard]] bool parse_forwarded_node(std::string_view value, forwarded_hop* hop = nullptr) noexcept {
+    std::string_view name;
+    std::string_view port;
+    bool has_port = false;
+    if (!split_uri_host_port(value, name, port, has_port) || name.empty()) {
         return false;
     }
-    if (byte == '_') {
-        // An obfuscated port is not length-limited. Validate it in place.
-        bool nonempty = false;
-        while (cursor.next(byte)) {
-            if (!((byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') ||
-                    (byte >= '0' && byte <= '9') || byte == '.' || byte == '_' || byte == '-')) {
-                return false;
-            }
-            nonempty = true;
-        }
-        return nonempty;
+    if (has_port && !valid_obfuscated_identifier(port) && (port.empty() || port.size() > 5 || !std::ranges::all_of(port, detail::is_decimal_digit))) {
+        return false;
     }
-    std::size_t digits = 0;
-    do {
-        if (byte < '0' || byte > '9' || ++digits > 5) {
+    if (http_ascii_equals_ignore_case(name, "unknown") || valid_obfuscated_identifier(name)) {
+        return true;
+    }
+    const bool ipv6 = name.starts_with('[');
+    if (ipv6) {
+        name = name.substr(1, name.size() - 2);
+        if (name.find('%') != std::string_view::npos) {
             return false;
         }
-    } while (cursor.next(byte));
+    }
+    const auto parsed = ip_address::try_parse(name);
+    if (!parsed || (parsed->family() == ip_address_family::ipv6) != ipv6) {
+        return false;
+    }
+    if (hop) {
+        hop->address_ = parsed->normalized_ipv4();
+    }
     return true;
 }
 
-[[nodiscard]] std::optional<ip_address> parse_rfc7239_node_address(std::string_view value) noexcept {
-    // RFC 7239 §6: unquoted token node values may only be bare IPv4 literals
-    // (IPv6 brackets and ':' port separators are not HTTP token characters).
-    if (!value.starts_with('"')) {
-        const auto parsed = ip_address::try_parse(value);
-        if (!parsed || parsed->family() != ip_address_family::ipv4) {
-            return std::nullopt;
-        }
-        return parsed->normalized_ipv4();
-    }
-    // RFC 7239 §§5.2 and 6: parse all quoted node values through one strict
-    // unescaping cursor regardless of whether backslash escapes are present.
+// Only an inspected value with quoted-pairs needs scratch storage. The
+// lexical pass already checked the entire quoted-string.
+template <typename visitor_type>
+[[nodiscard]] bool visit_escaped_forwarded_value(std::string_view value, visitor_type visitor) noexcept {
+    std::array<char, max_http_header_bytes> decoded;
+    std::size_t size = 0;
     http_quoted_string_cursor cursor(value);
     unsigned char byte = 0;
-    bool has_byte = cursor.next(byte);
-    const bool ipv6 = has_byte && byte == '[';
-    if (ipv6) {
-        has_byte = cursor.next(byte);
-    }
-    std::array<char, ip_address::max_text_size> address;
-    std::size_t size = 0;
-    while (has_byte && byte != (ipv6 ? ']' : ':')) {
-        if (size == address.size() || byte == '%') {
-            return std::nullopt;
+    while (cursor.next(byte)) {
+        if (size == decoded.size()) {
+            return false;
         }
-        address[size++] = static_cast<char>(byte);
-        has_byte = cursor.next(byte);
+        decoded[size++] = static_cast<char>(byte);
     }
-    if (ipv6) {
-        if (!has_byte) {
-            return std::nullopt;
-        }
-        has_byte = cursor.next(byte);
-    }
-    if (has_byte && (byte != ':' || !consume_rfc7239_node_port(cursor))) {
-        return std::nullopt;
-    }
-    const auto parsed = ip_address::try_parse({address.data(), size});
-    if (!parsed || (parsed->family() == ip_address_family::ipv6) != ipv6) {
-        return std::nullopt;
-    }
-    return parsed->normalized_ipv4();
+    return visitor(std::string_view(decoded.data(), size));
 }
 
-[[nodiscard]] forwarded_hop parse_rfc7239_element(std::string_view element) noexcept {
-    forwarded_hop hop{};
-    bool saw_for = false;
-    bool saw_proto = false;
+template <typename visitor_type>
+[[nodiscard]] bool visit_forwarded_value(std::string_view value, visitor_type visitor) noexcept {
+    if (value.starts_with('"') && value.find('\\') != std::string_view::npos) {
+        return visit_escaped_forwarded_value(value, visitor);
+    }
+    return visitor(http_trim_quoted_field_value(value));
+}
+
+template <typename visitor_type>
+[[nodiscard]] bool visit_forwarded_pairs(std::string_view element, visitor_type visitor) noexcept {
     // RFC 7239 §4 allows empty slots but no OWS within a forwarded-element.
-    // Keep a malformed element as an unidentified hop rather than skipping it.
     while (!element.empty()) {
         if (element.front() == ';') {
             element.remove_prefix(1);
@@ -173,31 +152,77 @@ struct forwarded_hop final {
         }
         const auto size = http_token_prefix_size(element);
         if (size == 0 || size == element.size() || element[size] != '=') {
-            return {};
+            return false;
         }
         const auto name = element.substr(0, size);
         element.remove_prefix(size + 1);
         const auto value = detail::consume_http_parameter_value(element);
-        if (value.empty() || (!element.empty() && element.front() != ';')) {
-            return {};
+        if (value.empty() || (!element.empty() && element.front() != ';') || !visitor(name, value)) {
+            return false;
         }
+    }
+    return true;
+}
+
+[[nodiscard]] bool valid_generated_forwarded_element(std::string_view element) noexcept {
+    std::uint64_t seen = 0;
+    return visit_forwarded_pairs(element, [element, &seen](std::string_view name, std::string_view value) noexcept {
+        // Confirm hash collisions against earlier pairs, not against text
+        // inside quoted values. Extension names are also case-insensitive.
+        const auto bit = std::uint64_t{1} << (detail::http_ascii_case_insensitive_hash(name) % 64);
+        if ((seen & bit) != 0) {
+            bool duplicate = false;
+            const auto prefix = element.substr(0, static_cast<std::size_t>(name.data() - element.data()));
+            http_visit_semicolon_parameters_quoted_field(prefix, [&](std::string_view previous, std::string_view) noexcept {
+                duplicate = http_ascii_equals_ignore_case(previous, name);
+                return !duplicate;
+            });
+            if (duplicate) {
+                return false;
+            }
+        }
+        seen |= bit;
+        if (http_ascii_equals_ignore_case(name, "for") || http_ascii_equals_ignore_case(name, "by")) {
+            return visit_forwarded_value(value, [](std::string_view node) noexcept {
+                return parse_forwarded_node(node);
+            });
+        }
+        if (http_ascii_equals_ignore_case(name, "host")) {
+            return visit_forwarded_value(value, detail::is_valid_host_header);
+        }
+        return !http_ascii_equals_ignore_case(name, "proto") || visit_forwarded_value(value, detail::is_valid_uri_scheme);
+    });
+}
+
+[[nodiscard]] forwarded_hop parse_rfc7239_element(std::string_view element) noexcept {
+    forwarded_hop hop{};
+    bool saw_for = false;
+    bool saw_proto = false;
+    const bool valid = visit_forwarded_pairs(element, [&](std::string_view name, std::string_view value) noexcept {
         if (http_ascii_equals_ignore_case(name, "for")) {
             if (saw_for) {
                 hop.address_.reset();
             } else {
                 saw_for = true;
-                hop.address_ = parse_rfc7239_node_address(value);
+                return visit_forwarded_value(value, [&hop](std::string_view node) noexcept {
+                    return parse_forwarded_node(node, &hop);
+                });
             }
         } else if (http_ascii_equals_ignore_case(name, "proto")) {
             if (saw_proto) {
                 hop.scheme_.reset();
             } else {
                 saw_proto = true;
-                hop.scheme_ = parse_rfc7239_scheme(value);
+                return visit_forwarded_value(value, [&hop](std::string_view scheme) noexcept {
+                    hop.scheme_ = parse_http_scheme_name(scheme);
+                    return hop.scheme_.has_value() || detail::is_valid_uri_scheme(scheme);
+                });
             }
         }
-    }
-    return hop;
+        return true;
+    });
+    // Keep a malformed element as an unidentified hop rather than skipping it.
+    return valid ? hop : forwarded_hop{};
 }
 
 class forwarding_chain final {
@@ -397,6 +422,12 @@ private:
     throw std::invalid_argument("invalid forwarding header kind");
 }
 }  // namespace
+
+bool detail::is_valid_forwarded_field(std::string_view value) noexcept {
+    return http_visit_list_members(value, http_field_list_role::sender, [](std::string_view element) noexcept {
+        return valid_generated_forwarded_element(element) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
+    }) == http_field_list_parse_status::ok;
+}
 
 http_client_ip_extractor::http_client_ip_extractor(const http_client_ip_options& config) {
     initialize(config);

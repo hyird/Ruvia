@@ -15,6 +15,7 @@
 #include "message/http_message_framing_fields.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/http_authority.h"
 #include "ruvia/http_capsule.h"
 #include "ruvia/http_content_length.h"
 #include "ruvia/http_content_negotiation.h"
@@ -29,6 +30,7 @@
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_response_stream.h"
 #include "ruvia/url_encoding.h"
+#include "uri/http_forwarded.h"
 #include "uri/http_uri_syntax.h"
 
 namespace ruvia::detail {
@@ -79,6 +81,63 @@ template <typename forbidden_name_type>
         }
     }
     return length != 0;
+}
+
+[[nodiscard]] bool consume_product(std::string_view& value) noexcept {
+    const auto name = http_token_prefix_size(value);
+    if (name == 0) {
+        return false;
+    }
+    value.remove_prefix(name);
+    if (!value.starts_with('/')) {
+        return true;
+    }
+    value.remove_prefix(1);
+    const auto version = http_token_prefix_size(value);
+    value.remove_prefix(version);
+    return version != 0;
+}
+
+// RFC 9110 §5.6.5. The field-byte check already excludes illegal controls.
+// Count nested comments without recursion; a quoted-pair never changes depth.
+[[nodiscard]] bool consume_comment(std::string_view& value) noexcept {
+    value.remove_prefix(1);
+    std::size_t depth = 1;
+    while (!value.empty()) {
+        const auto ch = value.front();
+        value.remove_prefix(1);
+        if (ch == '\\') {
+            if (value.empty()) {
+                return false;
+            }
+            value.remove_prefix(1);
+        } else if (ch == '(') {
+            ++depth;
+        } else if (ch == ')' && --depth == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// User-Agent and Server share product *( RWS ( product / comment ) )
+// (RFC 9110 §§10.1.5, 10.2.4).
+[[nodiscard]] bool valid_generated_product_list(std::string_view value) noexcept {
+    if (!consume_product(value)) {
+        return false;
+    }
+    while (!value.empty()) {
+        if (!is_http_ows_char(value.front())) {
+            return false;
+        }
+        do {
+            value.remove_prefix(1);
+        } while (!value.empty() && is_http_ows_char(value.front()));
+        if (!(value.starts_with('(') ? consume_comment(value) : consume_product(value))) {
+            return false;
+        }
+    }
+    return true;
 }
 
 [[nodiscard]] bool negotiation_field(http_field_kind kind) noexcept {
@@ -199,6 +258,26 @@ http_etag_list_match_result http_parse_etag_list(std::string_view values, http_f
     return {true, matched};
 }
 
+bool is_valid_http_origin_field_value(std::string_view value, http_field_list_role role) noexcept {
+    value = http_trim_ows(value);
+    if (value == "null") {
+        return true;
+    }
+    std::string_view previous;
+    for (;;) {
+        const auto separator = value.find(' ');
+        const auto origin = value.substr(0, separator);
+        if (!is_valid_http_serialized_origin(origin) || (role == http_field_list_role::sender && origin == previous)) {
+            return false;
+        }
+        if (separator == std::string_view::npos) {
+            return true;
+        }
+        previous = origin;
+        value.remove_prefix(separator + 1);
+    }
+}
+
 bool request_field_state::valid_value(http_field_kind kind, std::string_view value) const noexcept {
     if (negotiation_field(kind)) {
         return application_role_ == http_field_list_role::recipient || valid_generated_negotiation_field(kind, value);
@@ -206,6 +285,10 @@ bool request_field_state::valid_value(http_field_kind kind, std::string_view val
     switch (kind) {
         case http_field_kind::max_forwards:
             return application_role_ == http_field_list_role::recipient || parse_http_max_forwards_value(value).has_value();
+        case http_field_kind::user_agent:
+            return application_role_ == http_field_list_role::recipient || valid_generated_product_list(value);
+        case http_field_kind::forwarded:
+            return application_role_ == http_field_list_role::recipient || is_valid_forwarded_field(value);
         case http_field_kind::referer:
             return application_role_ == http_field_list_role::recipient || valid_generated_uri_field(value, uri_field::referer);
         case http_field_kind::content_location:
@@ -227,7 +310,7 @@ bool request_field_state::valid_value(http_field_kind kind, std::string_view val
         case http_field_kind::range:
             return application_role_ == http_field_list_role::recipient || valid_generated_range(value);
         case http_field_kind::origin:
-            return application_role_ == http_field_list_role::recipient || is_valid_http_origin_field_value(value);
+            return application_role_ == http_field_list_role::recipient || is_valid_http_origin_field_value(value, application_role_);
         case http_field_kind::access_control_request_method:
             return application_role_ == http_field_list_role::recipient || is_valid_http_method_token(value);
         case http_field_kind::access_control_request_headers:
@@ -394,6 +477,7 @@ bool is_forbidden_trailer_name_in_either_direction(std::string_view name, const 
         case http_field_kind::accept_encoding:
         case http_field_kind::accept_language:
         case http_field_kind::user_agent:
+        case http_field_kind::forwarded:
         case http_field_kind::referer:
         case http_field_kind::content_location:
         case http_field_kind::capsule_protocol:
@@ -405,7 +489,6 @@ bool is_forbidden_trailer_name_in_either_direction(std::string_view name, const 
         case http_field_kind::sec_websocket_key:
         case http_field_kind::sec_websocket_protocol:
         case http_field_kind::sec_websocket_version:
-        case http_field_kind::forwarded:
         case http_field_kind::x_forwarded_for:
         case http_field_kind::x_forwarded_proto:
         case http_field_kind::sec_websocket_extensions:
@@ -496,7 +579,7 @@ bool response_metadata_state::accept(std::uint32_t bit, std::string_view value, 
         return false;
     }
     seen_ |= bit;
-    // Forwarding a received timestamp does not generate one (§§2.2, 5.6.7).
+    // Forwarding received metadata does not generate it (RFC 9110 §2.2).
     const bool received = role == http_field_list_role::recipient;
     switch (bit) {
         case response_header_date:
@@ -507,6 +590,8 @@ bool response_metadata_state::accept(std::uint32_t bit, std::string_view value, 
             return received || parse_saturating_decimal(value).has_value() || valid_generated_http_date(value);
         case response_header_age:
             return received || parse_saturating_decimal(value).has_value();
+        case response_header_server:
+            return received || valid_generated_product_list(value);
         case response_header_etag:
             return is_valid_http_entity_tag(value);
         case response_header_accept:
@@ -546,6 +631,8 @@ bool response_metadata_state::accept(std::uint32_t bit, std::string_view value, 
 
 bool valid_response_field_value(const http_field_classification& field, std::string_view value, http_field_list_role role) noexcept {
     switch (field.kind_) {
+        case http_field_kind::forwarded:
+            return false;  // RFC 7239 §4: requests only, including at proxies.
         case http_field_kind::content_type:
             return is_valid_http_content_type_field_value(value);
         case http_field_kind::content_encoding:

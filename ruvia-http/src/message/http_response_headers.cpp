@@ -223,7 +223,7 @@ bool has_http_response_challenge(const http_response_headers& headers, std::stri
 
 bool valid_http_response_metadata(const http_response_headers& headers) noexcept {
     constexpr auto checked = response_header_allow | response_header_trailer | response_header_accept_ranges | response_header_etag | response_header_vary |
-        response_header_accept | response_header_accept_encoding | response_header_date | response_header_last_modified | response_header_expires | response_header_retry_after | response_header_age;
+        response_header_accept | response_header_accept_encoding | response_header_date | response_header_last_modified | response_header_expires | response_header_retry_after | response_header_age | response_header_server;
     if (!response_has_known_header(headers, checked)) {
         return true;
     }

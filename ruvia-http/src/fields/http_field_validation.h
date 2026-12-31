@@ -6,7 +6,6 @@
 
 #include "fields/http_field_kind.h"
 #include "ruvia/borrowed_text.h"
-#include "ruvia/http_authority.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_proxy_forwarding.h"
@@ -100,27 +99,8 @@ struct http_etag_list_match_result final {
 // Senders check the list grammar; recipients also compare its tags.
 [[nodiscard]] http_etag_list_match_result http_parse_etag_list(std::string_view values, http_field_list_role role, std::string_view expected = {}, bool strong = false) noexcept;
 
-// RFC 6454 section 7.1 permits either `null` or a space-delimited list of
-// serialized origins. Fetch-generated CORS requests currently send one item,
-// but the HTTP protocol primitive must retain the complete field grammar.
-[[nodiscard]] inline bool is_valid_http_origin_field_value(std::string_view value) noexcept {
-    value = http_trim_ows(value);
-    if (value == "null") {
-        return true;
-    }
-    std::size_t offset = 0;
-    for (;;) {
-        const auto separator = value.find(' ', offset);
-        const auto end = separator == std::string_view::npos ? value.size() : separator;
-        if (!is_valid_http_serialized_origin(value.substr(offset, end - offset))) {
-            return false;
-        }
-        if (separator == std::string_view::npos) {
-            return true;
-        }
-        offset = separator + 1;
-    }
-}
+// RFC 6454 §§7.1, 7.3: only senders must suppress consecutive duplicates.
+[[nodiscard]] bool is_valid_http_origin_field_value(std::string_view value, http_field_list_role role) noexcept;
 
 [[nodiscard]] constexpr bool is_valid_http_request_field_source(http_request_field_source source) noexcept {
     return source == http_request_field_source::generated || source == http_request_field_source::forwarded;

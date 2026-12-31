@@ -194,6 +194,13 @@ int http2_engine::on_begin_frame(const nghttp2_frame_hd& header) {
                 highest_peer_stream_id_ = (std::max)(highest_peer_stream_id_, static_cast<std::uint32_t>(header.stream_id));
             }
             break;
+        case NGHTTP2_PRIORITY:
+            // nghttp2 skips the deprecated payload, but stream zero is still
+            // a connection error (RFC 9113 §6.3).
+            if (header.stream_id == 0) {
+                fail_connection(http2_error_code::protocol_error);
+            }
+            break;
         case NGHTTP2_PRIORITY_UPDATE:
             if (role_ != http_connection_role::server || header.stream_id != 0) {
                 fail_connection(http2_error_code::protocol_error);

@@ -337,9 +337,6 @@ public:
 
     [[nodiscard]] bool collect_fragment(const websocket_frame_view& frame, std::span<char>& batch) {
         const auto bytes = frame.text();
-        if (inbound_fragments_ && receive_message_limit_.addition_exceeds(reassembly_.size() + batch.size(), bytes.size())) {
-            return false;
-        }
         if (!reassembly_.empty() || (!frame.final() && pending_consume_ == input_.size())) {
             return retain_fragments(batch, bytes);
         }
@@ -565,16 +562,23 @@ std::optional<websocket_event> websocket_protocol::next_event() & {
             impl_->record_termination(detail::websocket_failure_termination(failure));
             return websocket_event::protocol_error(close_code);
         };
-        const websocket_frame_read_options frame_options{
-            .permessage_deflate_ = impl_->deflate_.has_value(),
-            .masking_ = impl_->role_ == websocket_protocol_role::server ? websocket_frame_masking::masked : websocket_frame_masking::unmasked,
-        };
         std::span<char> batch;
         std::size_t missing = 0;
         do {
+            const websocket_frame_read_options frame_options{
+                .permessage_deflate_ = impl_->deflate_.has_value(),
+                .masking_ = impl_->role_ == websocket_protocol_role::server ? websocket_frame_masking::masked : websocket_frame_masking::unmasked,
+                .next_data_frame_ = impl_->inbound_fragments_ ? websocket_next_data_frame::continuation : websocket_next_data_frame::first,
+                .prior_payload_bytes_ = impl_->reassembly_.size() + batch.size(),
+            };
             const auto read = websocket_try_read_frame(impl_->input_, impl_->pending_consume_, impl_->receive_message_limit_, frame_options);
             if (const auto* need_input = read.get_if<websocket_frame_need_input>()) {
                 missing = need_input->missing_bytes();
+                // Only an external buffer can grow independently of feed().
+                // If this frame alone cannot fit, smaller feeds cannot help.
+                if (&impl_->input_ == &impl_->owned_input_ && (impl_->input_.size() >= impl_->max_buffered_input_bytes_ || missing > impl_->max_buffered_input_bytes_ - impl_->input_.size())) {
+                    return protocol_failure_event(websocket_protocol_failure::message_too_large);
+                }
                 break;
             }
             if (const auto* failure = read.get_if<websocket_frame_read_failure>()) {
@@ -589,9 +593,6 @@ std::optional<websocket_event> websocket_protocol::next_event() & {
                 return impl_->receive_control(frame);
             }
             const bool continuation = frame.kind() == websocket_frame_kind::continuation;
-            if (continuation != impl_->inbound_fragments_.has_value()) {
-                return protocol_failure_event(websocket_protocol_failure::protocol_error);
-            }
             auto message = continuation ? *impl_->inbound_fragments_ : detail::websocket_inbound_fragments{static_cast<websocket_opcode>(frame.kind()), frame.compressed()};
             auto payload = frame.text();
             const bool fragmented = continuation || !frame.final();

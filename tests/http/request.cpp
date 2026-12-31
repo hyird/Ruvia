@@ -229,7 +229,7 @@ TEST(Ruvia, request_trailers_append_received_atomic_order_and_zero_copy) {
 }
 
 TEST(Ruvia, trailer_sections_enforce_representation_and_negotiation_field_rules) {
-    for (const auto name : {"Content-Language", "content-location", "Accept", "Accept-Charset", "Accept-Encoding", "accept-language", "Date", "Max-Forwards", "User-Agent", "referer", "Capsule-Protocol"}) {
+    for (const auto name : {"Content-Language", "content-location", "Accept", "Accept-Charset", "Accept-Encoding", "accept-language", "Date", "Max-Forwards", "User-Agent", "fOrWaRdEd", "referer", "Capsule-Protocol"}) {
         SCOPED_TRACE(name);
         http_request_trailers request;
         EXPECT_EQ(request.append(name, "en"), http_request_trailer_status::forbidden_field);
@@ -593,6 +593,24 @@ TEST(Ruvia, http_header_and_outbound_field_validation) {
     }
 }
 
+TEST(Ruvia, generated_products_require_a_first_product_and_separated_comments) {
+    for (const auto value : {"tool", "tool/1.0 lib/2.1", "tool\t()  name", "tool (outer (nested) \\(a\\) \\\\) lib", "tool (\x80\t\xff)"}) {
+        SCOPED_TRACE(value);
+        EXPECT_TRUE(is_valid_http_request_application_field("User-Agent", value));
+        EXPECT_TRUE(is_valid_http_response_field("Server", value));
+    }
+    for (const auto value : {"", "(comment)", "tool/", "tool/1/2", "tool(v1)", "tool (v1)lib", "tool (a)(b)", "tool (nested (b)", "tool (a\\)", "tool (a\\", "tool () )", "tool, lib"}) {
+        SCOPED_TRACE(value);
+        EXPECT_FALSE(is_valid_http_request_application_field("user-agent", value));
+        EXPECT_FALSE(is_valid_http_response_field("sErVeR", value));
+    }
+}
+
+TEST(Ruvia, generated_origin_rejects_only_consecutive_duplicates) {
+    EXPECT_FALSE(is_valid_http_request_application_field("Origin", "https://a.test https://b.test https://b.test"));
+    EXPECT_TRUE(is_valid_http_request_application_field("Origin", "https://a.test https://b.test https://a.test"));
+}
+
 TEST(Ruvia, generated_uri_fields_distinguish_fragments_schemes_and_userinfo) {
     for (const auto value : {"", "about:blank", "?p=1", "../a@b,c?q=a%23b", "//[::1]:8443", "HTTP://example.test/path@x", "mailto:user@example.test"}) {
         SCOPED_TRACE(value);
@@ -617,6 +635,16 @@ TEST(Ruvia, generated_uri_fields_distinguish_fragments_schemes_and_userinfo) {
     }
     EXPECT_TRUE(is_valid_http_response_field("Location", "ftp://user@host:99999/path"));
     EXPECT_FALSE(is_valid_http_request_application_field("Referer", "ftp://user@host/path"));
+}
+
+TEST(Ruvia, generated_forwarded_fields_validate_each_element_after_unescaping) {
+    EXPECT_FALSE(is_valid_http_response_field("Forwarded", "for=unknown"));
+    for (const auto value : {"for=192.0.2.43;proto=http;by=203.0.113.43", R"(FoR="\[2001:db8::1\]\:8443";By="_edge:_tls";proto="ht\tps")", R"(;for=unknown;;host="[::1]:443";,  for="_a-b.C_0:00001";host=example.test)", R"(for="UNKNOWN:_p";proto=coap+tcp;ext="a,b;ext=x";other="")"}) {
+        EXPECT_TRUE(is_valid_http_request_application_field("Forwarded", value)) << value;
+    }
+    for (const auto value : {"", "for=unknown,", ",for=unknown", "for=unknown,,by=_edge", "for=unknown; proto=https", "for =unknown", "flag", "for=", "for=unknown;FOR=192.0.2.1", "ext=a;for=unknown;EXT=b", R"(by=unknown;By="unknown")", "for=proxy", "by=_", "for=_bad+", "for=192.0.2.1:443", R"(for="[192.0.2.1]")", R"(by="[fe80::1%0]")", R"(for="unknown:123456")", R"(by="_edge:_")", R"(proto="ht\/tp")", "proto=1http", R"(host="user\@example.test")", R"(host="example.test:bad")", R"(for=unknown;ext="unfinished)"}) {
+        EXPECT_FALSE(is_valid_http_request_application_field("fOrWaRdEd", value)) << value;
+    }
 }
 
 TEST(Ruvia, generated_capsule_indications_require_a_boolean_item) {

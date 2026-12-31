@@ -331,6 +331,11 @@ multipart_parser::step_result_type multipart_parser::consume_boundary() {
 
 multipart_parser::step_result_type multipart_parser::consume_headers() {
     const auto buffer = buffer_view();
+    // An immediate blank line ends an empty MIME header block (RFC 2046
+    // §5.1). Form-data still requires Content-Disposition (RFC 7578 §4.2).
+    if (buffer.starts_with("\r\n")) {
+        return multipart_parse_error::invalid_content_disposition;
+    }
     // The terminating CRLF CRLF must fit inside the wire budget.
     const auto headers_end = buffer.substr(0, max_multipart_header_bytes).find("\r\n\r\n", header_scan_offset_);
     if (headers_end == std::string_view::npos) {
@@ -351,6 +356,7 @@ multipart_parser::step_result_type multipart_parser::consume_headers() {
     std::optional<detail::mime_field> disposition;
     std::optional<detail::mime_field> transfer_encoding;
     std::optional<std::string_view> content_type;
+    auto encoding_limit = detail::mime_encoding_limit::unrestricted;
     bool folded_type = false;
     bool unfolded = false;
     while (!headers.empty()) {
@@ -381,9 +387,11 @@ multipart_parser::step_result_type multipart_parser::consume_headers() {
             }
             folded_type = field->folded();
             content_type = field->text(current_headers_);
-            if (!detail::http_valid_mime_media_type(*content_type)) {
+            const auto limit = detail::parse_mime_media_type(*content_type);
+            if (!limit) {
                 return multipart_parse_error::invalid_part_headers;
             }
+            encoding_limit = *limit;
         }
     }
     if (!disposition) {
@@ -405,7 +413,7 @@ multipart_parser::step_result_type multipart_parser::consume_headers() {
     } else {
         emplace_owned_multipart_text(current_content_type_, content_type->size()).assign(*content_type);
     }
-    if (transfer_encoding && !detail::http_valid_mime_transfer_encoding(transfer_encoding->text(current_headers_))) {
+    if (transfer_encoding && !detail::http_valid_mime_transfer_encoding(transfer_encoding->text(current_headers_), encoding_limit)) {
         return multipart_parse_error::invalid_part_headers;
     }
     const auto fields = detail::parse_multipart_disposition(disposition->text(current_headers_));
