@@ -56,8 +56,9 @@ public:
         auto& s = *c.worker_state<worker_state>().state_;
         try {
             const auto first = co_await ws.read();
-            s.websocket_message_ = first && first->text() == "hi";
-            s.websocket_end_ = !(co_await ws.read()).has_value();
+            s.websocket_message_ = first && *first && (*first)->text() == "hi";
+            const auto second = co_await ws.read();
+            s.websocket_end_ = second && !second->has_value();
         } catch (...) {
             s.websocket_failed_ = true;
         }

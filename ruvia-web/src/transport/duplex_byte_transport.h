@@ -121,7 +121,7 @@ struct duplex_task_ops final {
     task<std::optional<http_tunnel_input>> (*read_datagram_)(void*, duplex_read_check, asio::cancellation_slot);
     task<bool> (*write_datagram_)(void*, std::string_view);
     void (*abort_)(void*, duplex_abort_mode) noexcept;
-    void (*on_eof_before_close_)(const void*);
+    std::error_code (*on_eof_before_close_)(const void*) noexcept;
 };
 
 struct duplex_native_transport_ref final {
@@ -216,14 +216,15 @@ public:
             backend_);
     }
 
-    // Called once input ended before the peer's WebSocket Close; may throw a
+    // Called once input ended before the peer's WebSocket Close; may return a
     // transport-specific error instead of ending the read with nullopt.
-    void on_eof_before_close() const {
+    [[nodiscard]] std::error_code on_eof_before_close() const noexcept {
         if (const auto* task_ref = std::get_if<detail::duplex_task_transport_ref>(&backend_)) {
             if (task_ref->ops_->on_eof_before_close_ != nullptr) {
-                task_ref->ops_->on_eof_before_close_(task_ref->state_);
+                return task_ref->ops_->on_eof_before_close_(task_ref->state_);
             }
         }
+        return {};
     }
 
 private:
@@ -376,10 +377,11 @@ public:
         abort_thunk(std::addressof(transport_), mode);
     }
 
-    void on_eof_before_close() const {
+    [[nodiscard]] std::error_code on_eof_before_close() const noexcept {
         if constexpr (requires(const transport_type& value) { value.on_eof_before_close(); }) {
-            transport_.on_eof_before_close();
+            return transport_.on_eof_before_close();
         }
+        return {};
     }
 
     [[nodiscard]] duplex_byte_transport transport() & noexcept RUVIA_LIFETIMEBOUND {
@@ -425,8 +427,8 @@ private:
         }
     }
 
-    static void on_eof_before_close_thunk(const void* raw) {
-        static_cast<const transport_type*>(raw)->on_eof_before_close();
+    static std::error_code on_eof_before_close_thunk(const void* raw) noexcept {
+        return static_cast<const transport_type*>(raw)->on_eof_before_close();
     }
 
     static constexpr bool has_datagrams = requires(transport_type& value, std::string_view bytes, duplex_read_check check, asio::cancellation_slot slot) {

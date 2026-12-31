@@ -731,11 +731,11 @@ TEST(Ruvia, http3_client_stream_admission_timeout_preserves_active_tunnel) {
                     EXPECT_TRUE(info && info->id_ == tunnel.connection_info().id_);
                 }
                 const std::string prefix(3072, 'x');
-                co_await tunnel.stream().write(prefix);
-                co_await tunnel.stream().write("still open");
-                co_await tunnel.stream().finish();
+                ruvia::http_client_test::check_client(co_await tunnel.stream().write(prefix));
+                ruvia::http_client_test::check_client(co_await tunnel.stream().write("still open"));
+                ruvia::http_client_test::check_client(co_await tunnel.stream().finish());
                 std::string echoed;
-                while (auto chunk = co_await tunnel.stream().read_text()) {
+                while (auto chunk = (co_await tunnel.stream().read_text()).value()) {
                     echoed.append(*chunk);
                 }
                 EXPECT_EQ(echoed, prefix + "still open");
@@ -768,7 +768,7 @@ TEST(Ruvia, http3_websocket_reselects_tcp_without_replaying_or_disabling_alt_svc
             EXPECT_EQ(ctx.request().header("x-client"), "edge");
             EXPECT_EQ(ctx.request().query("room"), "1");
             const std::string_view protocol = ctx.request().protocol_version() == ruvia::http_protocol_version::http2 ? "h2" : "http/1.1";
-            co_await ws.text(protocol);
+            ruvia::http_client_test::check_client(co_await ws.text(protocol));
         }, {.subprotocols_ = {"chat"}, .require_subprotocol_ = true});
     }, {.listener_ = ruvia::listen_config{.address_ = "127.0.0.1", .service_ = service}});
 
@@ -832,9 +832,9 @@ TEST(Ruvia, http3_websocket_reselects_tcp_without_replaying_or_disabling_alt_svc
                     } else {
                         auto ws = unwrap_client(std::move(opened));
                         EXPECT_EQ(ws.subprotocol(), "chat");
-                        const auto greeting = co_await ws.read();
+                        const auto greeting = (co_await ws.read()).value();
                         EXPECT_TRUE(greeting && greeting->text() == (versions.http2_ ? "h2" : "http/1.1"));
-                        co_await ws.close();
+                        ruvia::http_client_test::check_client(co_await ws.close());
                         if (single_slot) {
                             co_return;
                         }

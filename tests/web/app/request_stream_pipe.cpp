@@ -27,7 +27,12 @@ using ruvia::http_client_test::unwrap_client;
 template <typename read_fn>
 ruvia::task<void> run_captured_read(read_fn fn, ruvia::stop_token tok, std::exception_ptr& out) {
     try {
-        (void)co_await fn(ruvia::operation_options{.stop_token_ = tok});
+        const auto res = co_await fn(ruvia::operation_options{.stop_token_ = tok});
+        if constexpr (requires { res.has_value(); res.error(); }) {
+            if (!res) {
+                throw std::system_error(res.error());
+            }
+        }
     } catch (...) {
         out = std::current_exception();
     }
@@ -48,7 +53,14 @@ ruvia::task<bool> stop_pending_read(const ruvia::worker_ref& w, read_fn fn) {
 template <typename writer_t>
 ruvia::task<void> run_stalled_write(writer_t& writer, const std::string& payload, ruvia::operation_options op, std::exception_ptr& err) {
     try {
-        co_await writer.write(std::string_view(payload), std::move(op));
+        if constexpr (std::is_same_v<decltype(writer.write(std::string_view(payload), std::move(op))), ruvia::task<void>>) {
+            co_await writer.write(std::string_view(payload), std::move(op));
+        } else {
+            const auto res = co_await writer.write(std::string_view(payload), std::move(op));
+            if (!res) {
+                throw std::system_error(res.error());
+            }
+        }
     } catch (...) {
         err = std::current_exception();
     }
@@ -72,11 +84,21 @@ ruvia::task<bool> exercise_stalled_write(const ruvia::worker_ref& w, writer_t& w
 ruvia::task<std::string> read_stream_at_least(auto& reader, std::size_t n) {
     std::string out;
     while (out.size() < n) {
-        const auto c = co_await reader.read_text();
-        if (!c) {
-            break;
+        const auto raw = co_await reader.read_text();
+        if constexpr (requires { raw.has_value(); raw.error(); }) {
+            if (!raw) {
+                throw std::system_error(raw.error());
+            }
+            if (!*raw) {
+                break;
+            }
+            out.append(**raw);
+        } else {
+            if (!raw) {
+                break;
+            }
+            out.append(*raw);
         }
-        out.append(*c);
     }
     co_return out;
 }
@@ -214,16 +236,16 @@ ruvia::task<void> run_stream_tunnel_and_pipe_bounds(asio::io_context& io, const 
                 });
                 read_int += co_await fails_with_errc(ch.read({.timeout_ = 50ms}), std::errc::timed_out);
                 phase = 4;
-                const auto cap = co_await ch.read();
+                const auto cap = (co_await ch.read()).value();
                 EXPECT_TRUE(cap.has_value());
                 read_int += co_await stop_pending_read(w, [&ch](ruvia::operation_options o) {
                     return ch.read(std::move(o));
                 });
                 prestopped += co_await fails_with_errc(ch.write(99, "x", stopped), std::errc::operation_canceled);
                 if (cap) {
-                    co_await ch.write(cap->type(), cap->text());
+                    check_client(co_await ch.write(cap->type(), cap->text()));
                 }
-                co_await ch.finish();
+                check_client(co_await ch.finish());
             } else if (head.protocol() == "connect-udp" || path.starts_with("/.well-known/masque/udp/")) {
                 auto ch = (co_await req.accept_tunnel(head.known_method() == ruvia::http_known_method::connect ? ruvia::http_status::ok : ruvia::http_status::switching_protocols))->udp();
                 rejected += throws_invalid_arg([&] {
@@ -231,13 +253,13 @@ ruvia::task<void> run_stream_tunnel_and_pipe_bounds(asio::io_context& io, const 
                 });
                 read_int += co_await fails_with_errc(ch.read({.timeout_ = 50ms}), std::errc::timed_out);
                 phase = 6;
-                const auto dg = co_await ch.read();
+                const auto dg = (co_await ch.read()).value();
                 EXPECT_TRUE(dg.has_value());
                 prestopped += co_await fails_with_errc(ch.write(std::string_view("x"), stopped), std::errc::operation_canceled);
                 if (dg) {
-                    co_await ch.write(dg->bytes());
+                    check_client(co_await ch.write(dg->bytes()));
                 }
-                co_await ch.finish();
+                check_client(co_await ch.finish());
             } else {
                 auto* tun = co_await req.accept_tunnel();
                 if (head.target() == "read.test:443") {
@@ -253,13 +275,11 @@ ruvia::task<void> run_stream_tunnel_and_pipe_bounds(asio::io_context& io, const 
                     prestopped += co_await fails_with_errc(tun->finish(stopped), std::errc::operation_canceled);
                     phase = 2;
                     recv += co_await read_all_text(*tun);
-                    co_await tun->write(std::string_view(recv));
-                    co_await tun->finish();
+                    check_client(co_await tun->write(std::string_view(recv)));
+                    check_client(co_await tun->finish());
                 } else {
                     write_int += co_await exercise_stalled_write(w, *tun, head.target() == "write-timeout.test:443");
-                    EXPECT_TRUE(co_await throws_as<std::exception>([&] {
-                        return tun->write(std::string_view("after"));
-                    }));
+                    EXPECT_FALSE((co_await tun->write(std::string_view("after"))).has_value());
                     phase = 3;
                 }
             }
@@ -315,10 +335,10 @@ ruvia::task<void> run_stream_tunnel_and_pipe_bounds(asio::io_context& io, const 
             phase = 0;
             if (auto op = unwrap_client(co_await client.executor().connect("read.test:443").open()); auto* t = op.tunnel()) {
                 EXPECT_TRUE(co_await wait_phase(1)) << tgt.label_;
-                co_await t->stream().write("abc");
+                check_client(co_await t->stream().write("abc"));
                 EXPECT_TRUE(co_await wait_phase(2)) << tgt.label_;
-                co_await t->stream().write("def");
-                co_await t->stream().finish();
+                check_client(co_await t->stream().write("def"));
+                check_client(co_await t->stream().finish());
                 EXPECT_EQ(co_await read_all_text(t->stream()), "abcdef") << tgt.label_;
             } else {
                 ADD_FAILURE() << tgt.label_;
@@ -339,23 +359,23 @@ ruvia::task<void> run_stream_tunnel_and_pipe_bounds(asio::io_context& io, const 
                 ruvia::stop_source stop;
                 stop.request_stop();
                 EXPECT_TRUE(co_await fails_with_errc(ch.write(std::string_view("lost"), {.stop_token_ = stop.token()}), std::errc::operation_canceled) && co_await wait_phase(6)) << tgt.label_;
-                co_await ch.write(std::string_view("dgram"));
-                const auto echoed = co_await ch.read();
-                EXPECT_TRUE(echoed && echoed->text() == "dgram" && !(co_await ch.read()).has_value()) << tgt.label_;
-                co_await ch.finish();
+                check_client(co_await ch.write(std::string_view("dgram")));
+                const auto echoed = (co_await ch.read()).value();
+                EXPECT_TRUE(echoed && echoed->text() == "dgram" && !(co_await ch.read()).value().has_value()) << tgt.label_;
+                check_client(co_await ch.finish());
             } else {
                 ADD_FAILURE() << tgt.label_;
             }
             if (mux) {
                 phase = 0;
                 if (auto op = unwrap_client(co_await client.executor().connect("localhost").protocol("op-capsules").target("/op-capsules").open()); auto* t = op.tunnel()) {
-                    co_await t->stream().write(std::string_view(
+                    check_client(co_await t->stream().write(std::string_view(
                         "\x11\x0f"
-                        "capsule"));
+                        "capsule")));
                     EXPECT_TRUE(co_await wait_phase(4)) << tgt.label_;
-                    co_await t->stream().write(std::string_view("-payload"));
+                    check_client(co_await t->stream().write(std::string_view("-payload")));
                     const auto echoed = co_await read_all_text(t->stream());
-                    co_await t->stream().finish();
+                    check_client(co_await t->stream().finish());
                     EXPECT_EQ(echoed, std::string_view("\x11\x0f"
                                                        "capsule-payload"))
                         << tgt.label_;
@@ -734,8 +754,8 @@ ruvia::task<void> run_pipe_forwarding_builders_and_sse(asio::io_context& io, con
         EXPECT_TRUE(gz_head.status() == ruvia::http_status::ok && unwrap_client(co_await gz_head.bytes()).empty() && !dec.header("content-encoding").has_value() && co_await read_response_text(dec) == "plain representation");
 
         if (auto op = unwrap_client(co_await upstream.executor().connect("policy.test:443").open()); auto* t = op.tunnel()) {
-            co_await t->stream().write("policy");
-            co_await t->stream().finish();
+            check_client(co_await t->stream().write("policy"));
+            check_client(co_await t->stream().finish());
             EXPECT_TRUE(t->status().value() == 200 && t->header("x-tunnel-policy") == "applied" && co_await read_all_text(t->stream()) == "policy");
         } else {
             ADD_FAILURE();

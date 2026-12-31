@@ -328,7 +328,7 @@ redis_executor redis_client::executor() const& {
     return state_->executor();
 }
 
-void redis_client::request_stop() noexcept {
+void redis_client::request_stop() & noexcept {
     state_->lifecycle().request_stop();
 }
 

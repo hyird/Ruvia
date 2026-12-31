@@ -63,9 +63,14 @@ inline ruvia::task<ruvia::http_response> handle_late_head(ruvia::buffered_contex
 
 inline ruvia::task<void> handle_echo_tunnel(ruvia::upgraded_context&, ruvia::http_tunnel& tunnel) {
     while (auto chunk = co_await tunnel.read()) {
-        co_await tunnel.write(std::move(*chunk));
+        if (!*chunk) {
+            break;
+        }
+        if (!(co_await tunnel.write(std::move(**chunk)))) {
+            co_return;
+        }
     }
-    co_await tunnel.finish();
+    (void)co_await tunnel.finish();
 }
 
 inline void register_routes(ruvia::router& target) {
@@ -88,9 +93,13 @@ template <typename operation_type>
                 if (!result.has_value()) {
                     co_return result.error().code();
                 }
+            } else if constexpr (requires { result.has_value(); std::error_code(result.error()); }) {
+                if (!result.has_value()) {
+                    co_return result.error();
+                }
             }
         }
-    } catch (const ruvia::http_client_error& error) {
+    } catch (const std::system_error& error) {
         co_return error.code();
     }
     co_return std::nullopt;
@@ -241,11 +250,16 @@ inline void append(std::string& target, const std::optional<std::span<const std:
     EXPECT_EQ(co_await failure_of(tunnel->stream().write("lost", {.stop_token_ = stop.token()})), cancelled);
     EXPECT_EQ(co_await failure_of(tunnel->stream().finish({.stop_token_ = stop.token()})), cancelled);
     EXPECT_THROW((void)tunnel->stream().read_text({.timeout_ = std::chrono::milliseconds(0)}), std::invalid_argument);
-    co_await tunnel->stream().write("ping");
-    co_await tunnel->stream().finish();
+    EXPECT_TRUE((co_await tunnel->stream().write("ping")).has_value());
+    EXPECT_TRUE((co_await tunnel->stream().finish()).has_value());
     std::string echoed;
-    while (auto chunk = co_await tunnel->stream().read_text()) {
-        echoed.append(*chunk);
+    while (true) {
+        auto chunk = co_await tunnel->stream().read_text();
+        EXPECT_TRUE(chunk.has_value());
+        if (!chunk || !*chunk) {
+            break;
+        }
+        echoed.append(**chunk);
     }
     EXPECT_EQ(echoed, "ping");
 }

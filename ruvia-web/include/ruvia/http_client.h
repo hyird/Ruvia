@@ -415,14 +415,14 @@ private:
 // its operations throw std::logic_error, and the capsules and datagrams it
 // already returned stay valid.
 // Destruction aborts both directions; shutdown joins transport drivers.
-// Stream operations report failures as http_client_error. Each takes its own
-// operation_options, timed from when it starts. A read's expiry or stop
-// request ends only that read (errc::timed_out / operation_canceled) and keeps
-// received bytes; a write's or finish's aborts the tunnel, since partly sent
-// bytes cannot be withdrawn, and an already-stopped token fails before
-// anything is queued. A write on a closed tunnel or closed sending direction
-// throws when called. A successful finish stays idempotent after transport
-// retirement.
+// Stream operations report failures as tl::unexpected(std::error_code). Each
+// takes its own operation_options, timed from when it starts. A read's expiry
+// or stop request ends only that read (errc::timed_out / operation_canceled)
+// and keeps received bytes; a write's or finish's aborts the tunnel, since
+// partly sent bytes cannot be withdrawn, and an already-stopped token fails
+// before anything is queued. A write on a closed tunnel or closed sending
+// direction fails with tl::unexpected(operation_canceled). A successful finish
+// stays idempotent after transport retirement.
 class http_client_tunnel final {
 public:
     http_client_tunnel(const http_client_tunnel&) = delete;
@@ -673,8 +673,8 @@ public:
     // handshake confirmation, CID availability and path validation together.
     [[nodiscard]] task<tl::expected<void, http_client_failure>> migrate(ip_address local_address, std::optional<port_number> port = std::nullopt) const;
     [[nodiscard]] http_client_stats stats() const;
-    [[nodiscard]] std::vector<http_client_endpoint_address> dns_snapshot() const;
-    void update_dns(argument_list<http_client_endpoint_address> addresses) const;
+    [[nodiscard]] std::vector<ip_endpoint> dns_snapshot() const;
+    void update_dns(argument_list<ip_endpoint> addresses) const;
     [[nodiscard]] task<tl::expected<void, http_client_failure>> refresh_dns() const;
     // Non-destructive DNS resolution: resolves the client's dial host (or a
     // specified host) into a sorted, deduplicated IP address list without
@@ -958,10 +958,6 @@ public:
 private:
     std::shared_ptr<detail::http_client_state> state_;
 };
-
-// Standalone non-destructive asynchronous DNS resolution bound to a worker.
-// Returns a sorted, deduplicated list of numeric IP addresses.
-[[nodiscard]] task<tl::expected<std::vector<ip_address>, http_client_failure>> resolve_dns(const worker_ref& worker, std::string_view host, operation_options options = {});
 
 // Every input is owned before connect() returns its cold operation, which
 // consumes the builder; headers remain application fields, never handshake

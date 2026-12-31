@@ -82,7 +82,7 @@ namespace {
     return wire;
 }
 
-[[noreturn]] void throw_transport_error(const client_transport_result& result) {
+[[nodiscard]] std::error_code transport_error_code(const client_transport_result& result) noexcept {
     std::error_code error = result.error_;
     if (result.status_ == client_transport_status::aborted) {
         error = std::make_error_code(result.abort_ == client_abort_reason::timeout ? std::errc::timed_out : std::errc::operation_canceled);
@@ -90,7 +90,11 @@ namespace {
     if (!error) {
         error = std::make_error_code(std::errc::io_error);
     }
-    throw std::system_error(error, "TCP client operation failed");
+    return error;
+}
+
+[[noreturn]] void throw_transport_error(const client_transport_result& result) {
+    throw std::system_error(transport_error_code(result), "TCP client operation failed");
 }
 
 void require_transport_success(const client_transport_result& result) {
@@ -187,8 +191,8 @@ public:
     void init_lifecycle() {
         lifecycle_.emplace(*this, worker_);
     }
-    [[nodiscard]] task<void> connect(operation_options options) {
-        return lifecycle_->connect(std::move(options));
+    [[nodiscard]] task<tl::expected<void, std::error_code>> connect(operation_options options) {
+        return connect_expected(shared_from_this(), std::move(options));
     }
     [[nodiscard]] std::string_view alpn() {
         lifecycle_->require_ready();
@@ -210,15 +214,15 @@ public:
         lifecycle_->require_ready();
         return to_ip_endpoint(backend_.transport_.peer_endpoint());
     }
-    [[nodiscard]] task<std::optional<std::span<const std::byte>>> read(operation_options options) {
+    [[nodiscard]] task<tl::expected<std::optional<std::span<const std::byte>>, std::error_code>> read(operation_options options) {
         lifecycle_->require_ready();
         return lifecycle_->capability_scope().attach(read_owned(shared_from_this(), std::move(options)));
     }
-    [[nodiscard]] task<void> write(auto&& bytes, operation_options options) {
+    [[nodiscard]] task<tl::expected<void, std::error_code>> write(auto&& bytes, operation_options options) {
         lifecycle_->require_ready();
         return lifecycle_->capability_scope().attach(write_owned(shared_from_this(), std::forward<decltype(bytes)>(bytes), std::move(options)));
     }
-    [[nodiscard]] task<void> finish(operation_options options) {
+    [[nodiscard]] task<tl::expected<void, std::error_code>> finish(operation_options options) {
         lifecycle_->require_ready();
         return lifecycle_->capability_scope().attach(finish_owned(shared_from_this(), std::move(options)));
     }
@@ -238,12 +242,22 @@ private:
     friend class client_lifecycle<tcp_client_state>;
     static constexpr std::string_view client_name{"TCP"};
     [[noreturn]] static void throw_not_ready() {
-        throw std::system_error(std::make_error_code(std::errc::not_connected), "TCP client is not connected");
+        throw std::logic_error("TCP client is not connected");
     }
     [[nodiscard]] tcp_client_backend& backend() noexcept {
         return backend_;
     }
-    [[nodiscard]] static task<std::optional<std::span<const std::byte>>> read_owned(std::shared_ptr<tcp_client_state> state, operation_options options) {
+    [[nodiscard]] static task<tl::expected<void, std::error_code>> connect_expected(std::shared_ptr<tcp_client_state> state, operation_options options) {
+        try {
+            co_await state->lifecycle_->connect(std::move(options));
+            co_return tl::expected<void, std::error_code>{};
+        } catch (const std::system_error& error) {
+            co_return tl::unexpected(error.code());
+        } catch (const std::runtime_error&) {
+            co_return tl::unexpected(std::make_error_code(std::errc::operation_canceled));
+        }
+    }
+    [[nodiscard]] static task<tl::expected<std::optional<std::span<const std::byte>>, std::error_code>> read_owned(std::shared_ptr<tcp_client_state> state, operation_options options) {
         state->lifecycle_->require_ready();
         // Lane admission errors are caller errors, not transport failures.
         auto& backend = state->backend_;
@@ -253,27 +267,34 @@ private:
             worker_cancellation_registration cancellation(backend.cancellation_, backend.read_id_);
             cancellation.arm(options.stop_token_);
             if (backend.transport_.abort_reason() != client_abort_reason::none) {
-                throw_transport_error({.status_ = client_transport_status::aborted, .abort_ = backend.transport_.abort_reason()});
+                const auto ec = transport_error_code({.status_ = client_transport_status::aborted, .abort_ = backend.transport_.abort_reason()});
+                state->request_stop();
+                co_return tl::unexpected(ec);
             }
             if (backend.eof_) {
-                co_return std::nullopt;
+                co_return std::optional<std::span<const std::byte>>{std::nullopt};
             }
             const auto result = co_await backend.transport_.read_some(backend.buffer_, timeout);
             if (result.status_ == client_transport_status::eof) {
                 backend.eof_ = true;
                 if (result.bytes_ == 0) {
-                    co_return std::nullopt;
+                    co_return std::optional<std::span<const std::byte>>{std::nullopt};
                 }
             } else if (!result.ok()) {
-                throw_transport_error(result);
+                const auto ec = transport_error_code(result);
+                state->request_stop();
+                co_return tl::unexpected(ec);
             }
-            co_return as_bytes(std::string_view(backend.buffer_.data(), result.bytes_));
+            co_return std::optional<std::span<const std::byte>>{as_bytes(std::string_view(backend.buffer_.data(), result.bytes_))};
+        } catch (const std::system_error& error) {
+            state->request_stop();
+            co_return tl::unexpected(error.code());
         } catch (...) {
             state->request_stop();
             throw;
         }
     }
-    [[nodiscard]] static task<void> write_owned(std::shared_ptr<tcp_client_state> state, auto bytes, operation_options options) {
+    [[nodiscard]] static task<tl::expected<void, std::error_code>> write_owned(std::shared_ptr<tcp_client_state> state, auto bytes, operation_options options) {
         state->lifecycle_->require_ready();
         auto& backend = state->backend_;
         auto lease = acquire_lane(backend.write_active_, "TCP client write already in progress");
@@ -285,7 +306,12 @@ private:
             worker_cancellation_registration cancellation(backend.cancellation_, backend.write_id_);
             cancellation.arm(options.stop_token_);
             if constexpr (std::same_as<decltype(bytes), outbound_bytes>) {
-                require_transport_success(co_await backend.transport_.write(bytes.text(), timeout));
+                const auto result = co_await backend.transport_.write(bytes.text(), timeout);
+                if (!result.ok()) {
+                    const auto ec = transport_error_code(result);
+                    state->request_stop();
+                    co_return tl::unexpected(ec);
+                }
             } else {
                 std::span<const outbound_bytes> pending(bytes);
                 // Keep the descriptors and their owners alive through partial
@@ -300,27 +326,45 @@ private:
                             buffers[count++] = asio::buffer(chunk);
                         }
                     }
-                    require_transport_success(co_await backend.transport_.write(std::span(buffers).first(count), timeout));
+                    const auto result = co_await backend.transport_.write(std::span(buffers).first(count), timeout);
+                    if (!result.ok()) {
+                        const auto ec = transport_error_code(result);
+                        state->request_stop();
+                        co_return tl::unexpected(ec);
+                    }
                 } while (!pending.empty());
             }
+            co_return tl::expected<void, std::error_code>{};
+        } catch (const std::system_error& error) {
+            state->request_stop();
+            co_return tl::unexpected(error.code());
         } catch (...) {
             state->request_stop();
             throw;
         }
     }
-    [[nodiscard]] static task<void> finish_owned(std::shared_ptr<tcp_client_state> state, operation_options options) {
+    [[nodiscard]] static task<tl::expected<void, std::error_code>> finish_owned(std::shared_ptr<tcp_client_state> state, operation_options options) {
         state->lifecycle_->require_ready();
         auto& backend = state->backend_;
         auto lease = acquire_lane(backend.write_active_, "TCP client write already in progress");
         if (backend.send_ended_) {
-            co_return;
+            co_return tl::expected<void, std::error_code>{};
         }
         operation_deadline timeout(override_operation_options({.timeout_ = backend.write_timeout_}, options).timeout_);
         try {
             worker_cancellation_registration cancellation(backend.cancellation_, backend.write_id_);
             cancellation.arm(options.stop_token_);
-            require_transport_success(co_await backend.transport_.finish_send(timeout));
+            const auto result = co_await backend.transport_.finish_send(timeout);
+            if (!result.ok()) {
+                const auto ec = transport_error_code(result);
+                state->request_stop();
+                co_return tl::unexpected(ec);
+            }
             backend.send_ended_ = true;
+            co_return tl::expected<void, std::error_code>{};
+        } catch (const std::system_error& error) {
+            state->request_stop();
+            co_return tl::unexpected(error.code());
         } catch (...) {
             state->request_stop();
             throw;
@@ -345,7 +389,7 @@ tcp_client::~tcp_client() {
     state_->request_stop();
 }
 
-task<void> tcp_client::connect(operation_options operation) & {
+task<tl::expected<void, std::error_code>> tcp_client::connect(operation_options operation) & {
     return state_->connect(std::move(operation));
 }
 
@@ -369,19 +413,19 @@ ip_endpoint tcp_client::peer_endpoint() const& {
     return state_->peer_endpoint();
 }
 
-task<std::optional<std::span<const std::byte>>> tcp_client::read(operation_options operation) & {
+task<tl::expected<std::optional<std::span<const std::byte>>, std::error_code>> tcp_client::read(operation_options operation) & {
     return state_->read(std::move(operation));
 }
 
-task<std::optional<std::string_view>> tcp_client::read_text(operation_options operation) & {
+task<tl::expected<std::optional<std::string_view>, std::error_code>> tcp_client::read_text(operation_options operation) & {
     return detail::read_text_chunk(read(std::move(operation)));
 }
 
-task<void> tcp_client::write(outbound_bytes bytes, operation_options operation) & {
+task<tl::expected<void, std::error_code>> tcp_client::write(outbound_bytes bytes, operation_options operation) & {
     return state_->write(std::move(bytes), std::move(operation));
 }
 
-task<void> tcp_client::write(argument_list<byte_view> chunks, operation_options operation) & {
+task<tl::expected<void, std::error_code>> tcp_client::write(argument_list<byte_view> chunks, operation_options operation) & {
     std::size_t total = 0;
     std::size_t count = 0;
     byte_view single;
@@ -409,11 +453,11 @@ task<void> tcp_client::write(argument_list<byte_view> chunks, operation_options 
     return writev(std::move(owned), std::move(operation));
 }
 
-task<void> tcp_client::writev(std::vector<outbound_bytes> chunks, operation_options operation) & {
+task<tl::expected<void, std::error_code>> tcp_client::writev(std::vector<outbound_bytes> chunks, operation_options operation) & {
     return state_->write(std::move(chunks), std::move(operation));
 }
 
-task<void> tcp_client::finish(operation_options operation) & {
+task<tl::expected<void, std::error_code>> tcp_client::finish(operation_options operation) & {
     return state_->finish(std::move(operation));
 }
 

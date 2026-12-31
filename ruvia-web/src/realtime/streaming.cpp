@@ -87,6 +87,17 @@ task<std::optional<std::string_view>> detail::read_text_chunk(task<std::optional
     co_return as_chars(*chunk);
 }
 
+task<tl::expected<std::optional<std::string_view>, std::error_code>> detail::read_text_chunk(task<tl::expected<std::optional<std::span<const std::byte>>, std::error_code>> read) {
+    const auto chunk = co_await std::move(read);
+    if (!chunk) {
+        co_return tl::unexpected(chunk.error());
+    }
+    if (!*chunk) {
+        co_return std::optional<std::string_view>{std::nullopt};
+    }
+    co_return std::optional<std::string_view>{as_chars(**chunk)};
+}
+
 namespace {
 
 template <typename view_type>

@@ -140,7 +140,7 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
     const auto& fields = state.head_.headers_;
     const auto nominated = parse_http_connection_nominated_fields(fields);
     if (nominated.status() != http_connection_fields_status::valid) {
-        throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid or oversized HTTP response Connection field");
+        throw detail::client_failure_exception(make_error_code(http_client_errc::protocol_error), "invalid or oversized HTTP response Connection field");
     }
     detail::inline_http_header_views<> forwarded(fields.size());
     // The batch borrows every rewritten line, including inline string bytes.
@@ -210,7 +210,7 @@ task<void> finish_forwarded_response(detail::response_stream_channel& writer, co
     std::string weak_etag;
     const auto nominated = parse_http_connection_nominated_fields(state.head_.headers_);
     if (nominated.status() != http_connection_fields_status::valid) {
-        throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid or oversized HTTP response Connection field");
+        throw detail::client_failure_exception(make_error_code(http_client_errc::protocol_error), "invalid or oversized HTTP response Connection field");
     }
     const bool decoded = change == forwarded_body_change::decoded;
     const auto etag = decoded ? find_unique_http_header(state.head_.trailers_, "etag") : http_unique_field_lookup{};
@@ -311,14 +311,14 @@ task<tl::expected<void, http_client_failure>> http_client_response_state::consum
             state_value.body_.offset_ += chunk.size();
             state_value.body_.consumed_bytes_ = saturating_add(state_value.body_.consumed_bytes_, static_cast<std::uint64_t>(chunk.size()));
         }
-    } catch (const http_client_error& error) {
+    } catch (client_failure_exception& error) {
         // A terminal upstream failure must not let handler return synthesize
         // a clean end-of-body. A body-only local read interrupt, unlike a
         // failed exchange, leaves the source available to resume.
         if (forwarded_head || (!output.forwarded_ && (state_value.failure_ || state_value.flags_.pool_closed_))) {
             streaming_access::abort_committed(output.writer_);
         }
-        co_return tl::unexpected(http_client_failure::from_error(error));
+        co_return tl::unexpected(std::move(error).take_failure());
     } catch (...) {
         if (forwarded_head) {
             streaming_access::abort_committed(output.writer_);

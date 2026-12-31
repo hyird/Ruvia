@@ -21,6 +21,7 @@
 #include <asio/write.hpp>
 #include <openssl/bio.h>
 #include <openssl/ssl.h>
+#include <tl/expected.hpp>
 
 #include "ruvia/asio_bridge.h"
 #include "ruvia/capability_scope.h"
@@ -315,9 +316,18 @@ public:
     http_tunnel_session_core& operator=(const http_tunnel_session_core&) = delete;
 
     void abort(duplex_abort_mode mode = duplex_abort_mode::normal) noexcept;
-    [[nodiscard]] task<void> finish(operation_options operation = {});
+    [[nodiscard]] task<tl::expected<void, std::error_code>> finish(operation_options operation = {});
     [[nodiscard]] bool aborted() const noexcept {
         return lane_.aborted();
+    }
+    [[nodiscard]] bool connected() const noexcept {
+        return lane_.active() && !lane_.aborted() && !(lane_.receive_ended() && lane_.send_ended());
+    }
+    [[nodiscard]] std::uint64_t bytes_received() const noexcept {
+        return bytes_received_;
+    }
+    [[nodiscard]] std::uint64_t bytes_sent() const noexcept {
+        return bytes_sent_;
     }
     // Aborts the transport once no tunnel byte has moved for `timeout`; the
     // scanner check stays registered until the session is destroyed.
@@ -334,19 +344,20 @@ private:
     static void idle_tick(void* raw, std::int64_t now) noexcept;
     static void abort_thunk_default(void* raw) noexcept;
 
-    [[nodiscard]] static task<std::optional<std::span<const std::byte>>> read_thunk(void* raw, operation_options operation);
-    [[nodiscard]] static task<void> write_thunk(void* raw, outbound_bytes&& bytes_value, operation_options operation);
-    [[nodiscard]] static task<void> finish_thunk(void* raw, operation_options operation);
+    [[nodiscard]] static task<tl::expected<std::optional<std::span<const std::byte>>, std::error_code>> read_thunk(void* raw, operation_options operation);
+    [[nodiscard]] static task<tl::expected<void, std::error_code>> write_thunk(void* raw, outbound_bytes&& bytes_value, operation_options operation);
+    [[nodiscard]] static task<tl::expected<void, std::error_code>> finish_thunk(void* raw, operation_options operation);
     static void abort_thunk(void* raw, bool malformed) noexcept;
-    [[nodiscard]] static task<std::optional<http_tunnel_input>> read_datagram_thunk(void* raw, operation_options operation);
-    [[nodiscard]] static task<bool> write_datagram_thunk(void* raw, std::string_view bytes, operation_options operation);
+    [[nodiscard]] static http_tunnel::status_snapshot status_thunk(const void* raw) noexcept;
+    [[nodiscard]] static task<tl::expected<std::optional<http_tunnel_input>, std::error_code>> read_datagram_thunk(void* raw, operation_options operation);
+    [[nodiscard]] static task<tl::expected<bool, std::error_code>> write_datagram_thunk(void* raw, std::string_view bytes, operation_options operation);
 
     [[nodiscard]] task<bool> read_some();
-    [[nodiscard]] task<std::optional<std::span<const std::byte>>> read_chunk(operation_options operation);
-    [[nodiscard]] task<void> write_chunk(outbound_bytes bytes_value, operation_options operation);
-    [[nodiscard]] task<void> finish_output(operation_options operation);
-    [[nodiscard]] task<std::optional<http_tunnel_input>> read_datagram(operation_options operation);
-    [[nodiscard]] task<bool> write_datagram(std::string_view bytes, operation_options operation);
+    [[nodiscard]] task<tl::expected<std::optional<std::span<const std::byte>>, std::error_code>> read_chunk(operation_options operation);
+    [[nodiscard]] task<tl::expected<void, std::error_code>> write_chunk(outbound_bytes bytes_value, operation_options operation);
+    [[nodiscard]] task<tl::expected<void, std::error_code>> finish_output(operation_options operation);
+    [[nodiscard]] task<tl::expected<std::optional<http_tunnel_input>, std::error_code>> read_datagram(operation_options operation);
+    [[nodiscard]] task<tl::expected<bool, std::error_code>> write_datagram(std::string_view bytes, operation_options operation);
 
     duplex_byte_transport transport_;
     // The chunk the last read returned, consumed when the next read starts.
@@ -357,6 +368,8 @@ private:
     // The preread chunk the last read returned.
     std::string delivered_;
     inbound_buffer_reservation delivered_reservation_;
+    std::uint64_t bytes_received_{0};
+    std::uint64_t bytes_sent_{0};
     // Writes started and not yet finished; idleness counts none of them.
     std::uint32_t writes_in_flight_{0};
     std::int64_t last_transfer_ms_{steady_stamp_ms()};
@@ -374,7 +387,7 @@ public:
     http_tunnel_session(transport_type transport, const worker_ref& worker_value, inbound_buffer_account* inbound, bool datagrams, std::string_view pending = {}) :
         transport_(std::move(transport)),
         core_(transport_.transport(), worker_value, inbound, pending),
-        facade_(worker_value, &core_, &http_tunnel_session_core::read_thunk, &http_tunnel_session_core::write_thunk, &http_tunnel_session_core::finish_thunk, &http_tunnel_session_core::abort_thunk, {.capsules_ = datagrams, .datagrams_ = datagrams}) {
+        facade_(worker_value, &core_, &http_tunnel_session_core::read_thunk, &http_tunnel_session_core::write_thunk, &http_tunnel_session_core::finish_thunk, &http_tunnel_session_core::abort_thunk, &http_tunnel_session_core::status_thunk, {.capsules_ = datagrams, .datagrams_ = datagrams}) {
         facade_.inbound_ = inbound;
         if (transport_.traits().supports_datagrams_) {
             facade_.read_datagram_ = &http_tunnel_session_core::read_datagram_thunk;

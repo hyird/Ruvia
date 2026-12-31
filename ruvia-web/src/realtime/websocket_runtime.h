@@ -15,6 +15,7 @@
 #include <utility>
 
 #include <asio/cancellation_signal.hpp>
+#include <tl/expected.hpp>
 
 #include "realtime/websocket_liveness_clock.h"
 #include "ruvia/borrowed_text.h"
@@ -87,7 +88,7 @@ public:
     // was sent or the session ended, then waits for the peer's Close within
     // the close-handshake timeout. Throws like websocket::close(), and
     // std::logic_error while a websocket output operation is running.
-    [[nodiscard]] task<void> close(websocket_close_options options = {}) & RUVIA_LIFETIMEBOUND;
+    [[nodiscard]] task<tl::expected<void, std::error_code>> close(websocket_close_options options = {}) & RUVIA_LIFETIMEBOUND;
 
     // Ends a session that is still open by aborting the transport, then waits
     // for every websocket operation and heartbeat write to finish, and
@@ -211,14 +212,14 @@ public:
     void require_active() const {
         lane_.require_active("websocket lifetime has expired");
     }
-    [[nodiscard]] task<std::optional<websocket_message>> read(operation_options) &;
-    task<void> send(websocket_message, websocket_send_options, operation_options) &;
-    task<void> close(websocket_close_options, operation_options) &;
+    [[nodiscard]] task<tl::expected<std::optional<websocket_message>, std::error_code>> read(operation_options) &;
+    task<tl::expected<void, std::error_code>> send(websocket_message, websocket_send_options, operation_options) &;
+    task<tl::expected<void, std::error_code>> close(websocket_close_options, operation_options) &;
     void abort() & noexcept;
     websocket_message_writer begin_text(websocket_send_options) &;
     websocket_message_writer begin_binary(websocket_send_options) &;
     websocket_message_writer begin_message(websocket_opcode, bool);
-    task<void> write(websocket_opcode, outbound_bytes, bool, operation_options, websocket_write_extent = websocket_write_extent::message);
+    task<tl::expected<void, std::error_code>> write(websocket_opcode, outbound_bytes, bool, operation_options, websocket_write_extent = websocket_write_extent::message, std::uint64_t message_id = 0);
 
     [[nodiscard]] std::string_view subprotocol() const noexcept;
     [[nodiscard]] std::optional<websocket_close_code> peer_close_code() const noexcept;
@@ -265,13 +266,13 @@ public:
     // A cancelled or timed-out read ends only its own wait: buffered input,
     // the read lane and the session stay intact for the next read.
     // Facade reads also claim the lane that protects borrowed message bytes.
-    [[nodiscard]] task<std::optional<websocket_message>> read(operation_options options = {}, duplex_byte_lane* facade_lane = nullptr);
+    [[nodiscard]] task<tl::expected<std::optional<websocket_message>, std::error_code>> read(operation_options options = {}, duplex_byte_lane* facade_lane = nullptr);
     // A cancelled or timed-out output operation aborts the session, since a
     // partly written frame cannot be withdrawn.
-    [[nodiscard]] task<void> write(websocket_opcode opcode, std::string_view payload, bool compress, websocket_write_extent extent, operation_options options);
+    [[nodiscard]] task<tl::expected<void, std::error_code>> write(websocket_opcode opcode, std::string_view payload, bool compress, websocket_write_extent extent, operation_options options);
     // Claims only the write lane. A read already pending observes the peer
     // Close and returns nullopt; otherwise close() reads until it arrives.
-    [[nodiscard]] task<void> close(websocket_close_code code, std::string reason, operation_options operation = {});
+    [[nodiscard]] task<tl::expected<void, std::error_code>> close(websocket_close_code code, std::string reason, operation_options operation = {});
 
     // Delivered on this worker by an operation's stop token.
     void cancel_operation_by_id(std::uint64_t id) noexcept;
@@ -304,7 +305,7 @@ public:
     const websocket_protocol& protocol() const&& = delete;
 
     void require_current_worker() const noexcept;
-    [[nodiscard]] task<void> attach_session_close(task<void> operation) {
+    [[nodiscard]] task<tl::expected<void, std::error_code>> attach_session_close(task<tl::expected<void, std::error_code>> operation) {
         return close_operations_.attach(std::move(operation));
     }
     [[nodiscard]] task<void> attach_session_join(task<void> operation) {
@@ -371,7 +372,7 @@ private:
     void track_message_completion() noexcept;
     void resume_message_clock() noexcept;
     void pause_message_clock() noexcept;
-    [[nodiscard]] task<void> write_owned(websocket_opcode opcode, std::string_view payload, write_operation_lease_type write_lease, bool compress, websocket_write_extent extent, operation_options options);
+    [[nodiscard]] task<tl::expected<void, std::error_code>> write_owned(websocket_opcode opcode, std::string_view payload, write_operation_lease_type write_lease, bool compress, websocket_write_extent extent, operation_options options);
     [[nodiscard]] task<void> write_heartbeat_ping();
     bool accept_submitted_frame(websocket_frame_submit_status status);
     [[nodiscard]] task<void> flush_protocol_output_now();

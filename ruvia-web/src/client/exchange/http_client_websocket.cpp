@@ -63,11 +63,11 @@ http_client_websocket_handshake::http_client_websocket_handshake(websocket_clien
 
 void accept_extended_connect_websocket_response(http_client_websocket_handshake& websocket, http_status_code status, const http_header_block& headers, bool stream_ended, std::string_view error_message) {
     if (!status.is_successful() || stream_ended) {
-        throw http_client_error(make_error_code(http_client_errc::handshake_rejected), error_message, status);
+        throw client_failure_exception(make_error_code(http_client_errc::handshake_rejected), error_message, status);
     }
     const auto negotiated = websocket.negotiation_.validate_fields(headers);
     if (!negotiated) {
-        throw http_client_error(make_error_code(http_client_errc::handshake_rejected), error_message, status);
+        throw client_failure_exception(make_error_code(http_client_errc::handshake_rejected), error_message, status);
     }
     websocket.selected_subprotocol_.assign(negotiated->selected_subprotocol_);
     websocket.compression_ = negotiated->compression_;
@@ -115,8 +115,8 @@ public:
             }
             response_.discard_response_body();
             co_return false;
-        } catch (const http_client_error& error) {
-            throw inbound_transport_error(transport_error(error), "WebSocket tunnel read");
+        } catch (const client_failure_exception& error) {
+            throw inbound_transport_error(transport_error(error.code()), "WebSocket tunnel read");
         }
     }
     task<std::error_code> write_bytes(std::string_view bytes, http_stream_end end) {
@@ -130,16 +130,16 @@ public:
                             std::rethrow_exception(response_.failure_);
                         }
                         if (response_.flags_.pool_closed_) {
-                            throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client tunnel failed");
+                            throw client_failure_exception(make_error_code(http_client_errc::closing), "HTTP client tunnel failed");
                         }
-                        throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP client tunnel output stopped");
+                        throw client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP client tunnel output stopped");
                     }
                 };
                 require_open();
                 auto lane = acquire_lane(output.operation_active_, "HTTP client output operation is already active");
                 while (!bytes.empty()) {
                     require_open();
-                    const auto chunk = bytes.substr(0, tunnel.config_.max_chunk_bytes_);
+                    const auto chunk = bytes.substr(0, tunnel.config_.max_chunk_bytes_.value());
                     const http_client_output_queue::borrowed_chunk pending(output, chunk);
                     while (pending.pending()) {
                         co_await output.space_.wait();
@@ -152,15 +152,18 @@ public:
                 }
             }
             if (end == http_stream_end::end_stream) {
-                co_await tunnel_.stream().finish();
+                const auto finished = co_await tunnel_.stream().finish();
+                if (!finished) {
+                    co_return transport_error(finished.error());
+                }
             }
             co_return std::error_code{};
-        } catch (const http_client_error& error) {
-            co_return transport_error(error);
+        } catch (const client_failure_exception& error) {
+            co_return transport_error(error.code());
         }
     }
-    void on_eof_before_close() const {
-        throw http_client_error(make_error_code(http_client_errc::websocket_eof_before_close), "WebSocket EOF before Close");
+    [[nodiscard]] std::error_code on_eof_before_close() const noexcept {
+        return make_error_code(http_client_errc::websocket_eof_before_close);
     }
     void abort() noexcept {
         response_.tunnel()->stream_.abort();
@@ -171,11 +174,11 @@ public:
     }
 
 private:
-    static std::error_code transport_error(const http_client_error& error) noexcept {
-        if (error.code() == std::errc::timed_out) {
+    static std::error_code transport_error(std::error_code code) noexcept {
+        if (code == std::errc::timed_out) {
             return std::make_error_code(std::errc::timed_out);
         }
-        if (error.code() == std::errc::operation_canceled) {
+        if (code == std::errc::operation_canceled) {
             return std::make_error_code(std::errc::operation_canceled);
         }
         return std::make_error_code(std::errc::io_error);
@@ -335,18 +338,18 @@ task<tl::expected<websocket, http_client_failure>> http_client_websocket_request
             opening_timer.cancel();
             user_stop.reset();
             if (opening_expired) {
-                throw http_client_error(std::make_error_code(std::errc::timed_out), "WebSocket opening handshake timed out");
+                co_return tl::unexpected(http_client_failure(std::make_error_code(std::errc::timed_out), "WebSocket opening handshake timed out"));
             }
             throw;
         }
         opening_timer.cancel();
         user_stop.reset();
         if (opening_expired) {
-            throw http_client_error(std::make_error_code(std::errc::timed_out), "WebSocket opening handshake timed out");
+            co_return tl::unexpected(http_client_failure(std::make_error_code(std::errc::timed_out), "WebSocket opening handshake timed out"));
         }
         auto* tunnel = opened->tunnel();
         if (!tunnel) {
-            throw http_client_error(make_error_code(http_client_errc::handshake_rejected), "WebSocket handshake rejected", opened->response()->status());
+            co_return tl::unexpected(http_client_failure(make_error_code(http_client_errc::handshake_rejected), "WebSocket handshake rejected", opened->response()->status()));
         }
         auto owner = std::make_shared<detail::client_websocket_session>(pool, std::move(*tunnel), std::move(*handshake), request.deflate_, request.lifecycle_, request.max_message_bytes_);
         auto result = owner->connection_.session().open();
@@ -354,8 +357,8 @@ task<tl::expected<websocket, http_client_failure>> http_client_websocket_request
         result.state_->owner_ = owner;
         result.state_->retire_ = &detail::client_websocket_session::retire;
         co_return result;
-    } catch (const http_client_error& error) {
-        co_return tl::unexpected(http_client_failure::from_error(error));
+    } catch (detail::client_failure_exception& error) {
+        co_return tl::unexpected(std::move(error).take_failure());
     }
 }
 http_client_websocket_request http_executor::websocket(std::string_view path) const {

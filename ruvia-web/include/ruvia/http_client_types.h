@@ -3,7 +3,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <memory>
 #include <optional>
 #include <span>
@@ -16,6 +15,7 @@
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
+#include "ruvia/checked_integer.h"
 #include "ruvia/client_transport_config.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_content_length.h"
@@ -210,42 +210,20 @@ private:
 using http_client_redirect_observer = move_only_function<bool(const http_client_redirect_hop&)>;
 using http_client_async_redirect_observer = move_only_function<task<bool>(const http_client_redirect_hop&, stop_token)>;
 
-struct http_client_endpoint_address final {
-    http_client_endpoint_address() noexcept = default;
-    constexpr http_client_endpoint_address(ip_address ip, port_number port) noexcept :
-        ip_(ip),
-        port_(port) {}
-    http_client_endpoint_address(std::string_view ip, port_number port) :
-        ip_(parse_ip(ip)),
-        port_(port) {}
-
-    ip_address ip_{};
-    port_number port_{};
-
-private:
-    [[nodiscard]] static ip_address parse_ip(std::string_view text) {
-        const auto parsed = ip_address::try_parse(text);
-        if (!parsed.has_value()) {
-            throw std::invalid_argument("HTTP client endpoint IP must be a valid IP literal");
-        }
-        return *parsed;
-    }
-};
-
 // Connection advertisements are optional observations. They do not change the
 // fixed registered origin, connection coalescing, TLS identity or cache policy.
 struct http_client_advertisement_config final {
     bool receive_origins_{false};
     bool receive_alternative_services_{false};
-    std::size_t max_queued_advertisements_{32};
+    positive_size max_queued_advertisements_{32};
     // Includes observations retained by callers after polling the client.
-    std::size_t max_retained_bytes_{64 * 1024};
+    positive_size max_retained_bytes_{64 * 1024};
 };
 
 struct http_client_push_config final {
     bool enabled_{false};
-    std::size_t max_queued_pushes_{16};
-    std::size_t max_concurrent_pushes_{16};
+    positive_size max_queued_pushes_{16};
+    positive_size max_concurrent_pushes_{16};
     std::optional<timeout_duration> timeout_{std::chrono::seconds(30)};
 };
 
@@ -254,7 +232,7 @@ struct http_client_upload_config final {
     // framing. Without trailers, HTTP/1 finalization uses fixed-size wire storage.
     std::optional<http_content_length> content_length_{};
     http_client_request_expectation expectation_{http_client_request_expectation::none};
-    std::size_t max_chunk_bytes_{64 * 1024};
+    positive_size max_chunk_bytes_{64 * 1024};
     timeout_duration continue_timeout_{std::chrono::seconds(1)};
 };
 
@@ -262,7 +240,7 @@ struct http_client_upload_config final {
 // request's upgrade() select the protocol; this policy bounds
 // the size of one transport write, independently of Capsule payload limits.
 struct http_client_tunnel_config final {
-    std::size_t max_chunk_bytes_{64 * 1024};
+    positive_size max_chunk_bytes_{64 * 1024};
     // Once accepted, the tunnel closes with timeout after this long without
     // bytes in either direction; read_timeout_ no longer applies. nullopt
     // leaves it unbounded except by request_timeout_.
@@ -272,10 +250,10 @@ struct http_client_tunnel_config final {
 // json() result lives. JSON is charged by its input, not by model heap usage.
 // All aliases of a standalone client or application worker share the limit.
 struct http_client_result_budget_config final {
-    std::size_t max_retained_bytes_{std::size_t{64} * 1024 * 1024};
+    positive_size max_retained_bytes_{std::size_t{64} * 1024 * 1024};
     // Worker-local live response allocations, including compressed input,
     // decoder output, metadata and simultaneous buffer growth.
-    std::size_t max_in_flight_bytes_{std::size_t{64} * 1024 * 1024};
+    positive_size max_in_flight_bytes_{std::size_t{64} * 1024 * 1024};
 };
 
 // Shared by every alias of one standalone http_client, or of one application
@@ -289,15 +267,15 @@ struct http_client_worker_config final {
     std::size_t max_idle_multiplexed_{256};
     // Background DNS refresh lookups (dns_refresh_interval_) running at once;
     // a refresh period finding none free defers to the next period.
-    std::size_t max_concurrent_dns_refreshes_{8};
+    positive_size max_concurrent_dns_refreshes_{8};
 };
 
 struct http_client_http3_config final {
-    std::size_t max_concurrent_streams_{100};
-    std::size_t max_alt_svc_entries_{16};
+    positive_size max_concurrent_streams_{100};
+    positive_size max_alt_svc_entries_{16};
     bool enable_early_data_{false};
-    std::size_t max_datagram_bytes_{1350};
-    std::size_t max_stream_output_bytes_{256 * 1024};
+    positive_size max_datagram_bytes_{1350};
+    positive_size max_stream_output_bytes_{256 * 1024};
 };
 
 // Connections are created on demand per route (dial host, dial port, TLS server
@@ -307,7 +285,7 @@ struct http_client_connection_limits final {
     // idle ones (like Go's MaxConnsPerHost). At the limit, the least recently
     // used idle connection is closed for a new dial; without one, requests wait
     // within acquire_timeout_. Defaults to 256; nullopt leaves the count unbounded.
-    std::optional<std::size_t> max_open_{256};
+    std::optional<positive_size> max_open_{256};
     // Idle connections retained across all routes; beyond these, the least
     // recently used idle connection of that kind closes at once.
     std::size_t max_idle_http1_{64};
@@ -318,11 +296,11 @@ struct http_client_connection_limits final {
 // Per-origin configuration. Standalone owners and application workers use the
 // same isolated transport, TLS, cookie and connection limits for each alias.
 struct http_client_config final {
-    borrowed_text alias_{"default"};
-    borrowed_text base_url_{};
+    std::string alias_{"default"};
+    std::string base_url_{};
     // 仅控制物理拨号；逻辑 origin、默认 SNI 和证书验证名来自 base_url_，
     // 请求可经 http_client_request_options 逐请求覆盖。
-    std::optional<borrowed_text> dial_host_{};
+    std::optional<std::string> dial_host_{};
     std::optional<port_number> dial_port_{};
     // 接收已经解析的数值地址；拒绝的候选绝不交给 connect。配置可复制并由
     // 多个 worker 共享，故共享同一目标。
@@ -334,10 +312,10 @@ struct http_client_config final {
     std::optional<timeout_duration> dns_refresh_interval_{};
     bool decode_content_{true};
     http_client_connection_limits connection_limits_{};
-    std::size_t max_concurrent_http2_streams_per_connection_{100};
-    std::size_t max_buffered_requests_{1024};
-    std::size_t max_cookies_{256};
-    std::size_t max_cookie_bytes_{std::size_t{32} * 1024};
+    positive_size max_concurrent_http2_streams_per_connection_{100};
+    positive_size max_buffered_requests_{1024};
+    positive_size max_cookies_{256};
+    positive_size max_cookie_bytes_{std::size_t{32} * 1024};
     // Bound of DNS, TCP/QUIC dial and TLS handshake per connection attempt,
     // starting after admission. nullopt leaves only the total request deadline
     // and any per-request timeouts_.connect_.
@@ -376,12 +354,12 @@ struct http_client_config final {
     // the client sends a PING, and fails the connection with timeout if
     // another interval passes without input; nullopt sends no PING.
     std::optional<timeout_duration> http2_ping_interval_{};
-    std::size_t max_response_bytes_{default_max_buffered_body_bytes};
+    positive_size max_response_bytes_{default_max_buffered_body_bytes};
     // Incremental decompression bomb guards for streamed Content-Encoding
     // responses (gzip, deflate, br, zstd). The expansion ratio applies once
     // decoded output exceeds 1 MiB.
-    std::size_t max_decompression_ratio_{100};
-    std::size_t max_decompressed_response_bytes_{std::size_t{64} * 1024 * 1024};
+    positive_size max_decompression_ratio_{100};
+    positive_size max_decompressed_response_bytes_{std::size_t{64} * 1024 * 1024};
     // Default versions of the alias's requests.
     http_client_versions versions_{};
     http_client_advertisement_config advertisements_{};
@@ -395,7 +373,7 @@ struct http_client_config final {
     // Sent as the User-Agent of a request or handshake that carries no
     // User-Agent field; a caller field replaces it and an empty value sends
     // none. Must be a valid header field value.
-    borrowed_text user_agent_{"Ruvia"};
+    std::string user_agent_{"Ruvia"};
     // Client-stored like retained cookies: never sent with TRACE (RFC 9110
     // §9.3.8) or with a tunnel to another authority (RFC 6265 §5.4). A later
     // entry replaces an earlier one of the same name; max_cookies_ and
@@ -410,8 +388,8 @@ class router;
 class test_app;
 class worker_capability_catalog;
 
-// Immediate installer. Text borrowed by the config must remain valid through
-// install(); the resulting catalog owns the normalized origin and policy.
+// Immediate installer. Owns the supplied configuration; the resulting catalog
+// stores the normalized origin and policy.
 class http_client_installer final {
 public:
     void operator()(application& app) &&;
@@ -484,88 +462,22 @@ enum class http_client_errc : std::uint8_t {
     return {static_cast<int>(value), http_client_category()};
 }
 
-namespace detail {
-
-struct http_client_error_payload final {
-    http_client_error_payload(std::optional<http_status_code> status = std::nullopt, const http_client_connection_info* connection = nullptr, bool request_written = true, std::size_t redirect_hops = 0) noexcept :
-        status_(status),
-        redirect_hops_(redirect_hops),
-        request_written_(request_written) {
-        if (connection != nullptr) {
-            connection_.emplace(*connection);
-        }
-    }
-
-    [[nodiscard]] const http_client_connection_info* connection_info() const& noexcept RUVIA_LIFETIMEBOUND {
-        return connection_ ? &*connection_ : nullptr;
-    }
-    const http_client_connection_info* connection_info() const&& = delete;
-    [[nodiscard]] bool followed_redirect() const noexcept {
-        return redirect_hops_ != 0;
-    }
-
-    std::optional<http_status_code> status_{};
-    std::optional<http_client_connection_info> connection_{};
-    std::size_t redirect_hops_{0};
-    bool request_written_{true};
-};
-
-}  // namespace detail
-
-class http_client_failure;
-
-// code() is an http_client_errc, or std::errc::timed_out /
-// std::errc::operation_canceled for an interrupted operation.
-class http_client_error final : public std::system_error {
-public:
-    http_client_error(std::error_code code, std::string_view message, std::optional<http_status_code> status = std::nullopt, const http_client_connection_info* connection = nullptr, bool request_written = true, std::size_t redirect_hops = 0) :
-        std::system_error(code, std::string(message)),
-        payload_(status, connection, request_written, redirect_hops) {}
-    http_client_error(const http_client_error&) noexcept = default;
-    http_client_error(http_client_error&&) noexcept = default;
-    http_client_error& operator=(const http_client_error&) noexcept = default;
-    http_client_error& operator=(http_client_error&&) noexcept = default;
-
-    [[nodiscard]] std::optional<http_status_code> status() const noexcept {
-        return payload_.status_;
-    }
-    /// 已建立连接的失败保留快照；拨号尚未建立连接时为空。
-    [[nodiscard]] const http_client_connection_info* connection_info() const& noexcept RUVIA_LIFETIMEBOUND {
-        return payload_.connection_info();
-    }
-    const http_client_connection_info* connection_info() const&& = delete;
-    /// false 保证本请求尚未向 transport 提交任何字节（排队、拨号、TLS 阶段）。
-    /// true 表示可能已有字节到达对端，超时与取消同样保留该保守状态。
-    /// HTTP/2 REFUSED_STREAM / GOAWAY 与 HTTP/3 request_unprocessed 只保证
-    /// 请求未被处理，不抹去已有写出进度；协议层的安全重试独立遵循此声明。
-    [[nodiscard]] bool request_written() const noexcept {
-        return payload_.request_written_;
-    }
-    [[nodiscard]] std::size_t redirect_hops() const noexcept {
-        return payload_.redirect_hops_;
-    }
-    [[nodiscard]] bool followed_redirect() const noexcept {
-        return payload_.followed_redirect();
-    }
-
-private:
-    friend class http_client_failure;
-
-    detail::http_client_error_payload payload_{};
-};
-
 // Non-throwing value error returned by tl::expected<T, http_client_failure>
 // client operations (send, response head, body read/aggregation, pipe, upload).
+// code() is an http_client_errc, or std::errc::timed_out /
+// std::errc::operation_canceled for an interrupted operation.
 class http_client_failure final {
 public:
     http_client_failure(std::error_code code, std::string_view message, std::optional<http_status_code> status = std::nullopt, const http_client_connection_info* connection = nullptr, bool request_written = true, std::size_t redirect_hops = 0, std::vector<validation_issue> issues = {}) :
         code_(code),
         message_(message),
-        payload_(status, connection, request_written, redirect_hops),
-        issues_(std::move(issues)) {}
-
-    [[nodiscard]] static http_client_failure from_error(const http_client_error& error) {
-        return http_client_failure(error.code(), error.what(), error.payload_);
+        status_(status),
+        redirect_hops_(redirect_hops),
+        request_written_(request_written),
+        issues_(std::move(issues)) {
+        if (connection != nullptr) {
+            connection_.emplace(*connection);
+        }
     }
 
     http_client_failure(const http_client_failure&) = default;
@@ -581,20 +493,25 @@ public:
     }
     std::string_view message() const&& = delete;
     [[nodiscard]] std::optional<http_status_code> status() const noexcept {
-        return payload_.status_;
+        return status_;
     }
+    /// 已建立连接的失败保留快照；拨号尚未建立连接时为空。
     [[nodiscard]] const http_client_connection_info* connection_info() const& noexcept RUVIA_LIFETIMEBOUND {
-        return payload_.connection_info();
+        return connection_ ? &*connection_ : nullptr;
     }
     const http_client_connection_info* connection_info() const&& = delete;
+    /// false 保证本请求尚未向 transport 提交任何字节（排队、拨号、TLS 阶段）。
+    /// true 表示可能已有字节到达对端，超时与取消同样保留该保守状态。
+    /// HTTP/2 REFUSED_STREAM / GOAWAY 与 HTTP/3 request_unprocessed 只保证
+    /// 请求未被处理，不抹去已有写出进度；协议层的安全重试独立遵循此声明。
     [[nodiscard]] bool request_written() const noexcept {
-        return payload_.request_written_;
+        return request_written_;
     }
     [[nodiscard]] std::size_t redirect_hops() const noexcept {
-        return payload_.redirect_hops_;
+        return redirect_hops_;
     }
     [[nodiscard]] bool followed_redirect() const noexcept {
-        return payload_.followed_redirect();
+        return redirect_hops_ != 0;
     }
     [[nodiscard]] const std::vector<validation_issue>& issues() const& noexcept RUVIA_LIFETIMEBOUND {
         return issues_;
@@ -602,21 +519,14 @@ public:
     const std::vector<validation_issue>& issues() const&& = delete;
 
 private:
-    http_client_failure(std::error_code code, std::string_view message, const detail::http_client_error_payload& payload) :
-        code_(code),
-        message_(message),
-        payload_(payload) {}
-
     std::error_code code_{};
     std::string message_{};
-    detail::http_client_error_payload payload_{};
+    std::optional<http_status_code> status_{};
+    std::optional<http_client_connection_info> connection_{};
+    std::size_t redirect_hops_{0};
+    bool request_written_{true};
     std::vector<validation_issue> issues_{};
 };
-
-// Extracts an http_client_failure if `error` holds an http_client_error (for
-// example thrown by http_tunnel); returns nullopt for null or unrelated
-// exception types.
-[[nodiscard]] std::optional<http_client_failure> classify_http_client_exception(const std::exception_ptr& error) noexcept;
 
 struct http_client_stats final {
     // Requests waiting for a connection: a max_open_ slot, a connection of

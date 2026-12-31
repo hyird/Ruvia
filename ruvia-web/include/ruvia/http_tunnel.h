@@ -11,6 +11,9 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <vector>
+
+#include <tl/expected.hpp>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/capability_scope.h"
@@ -26,6 +29,7 @@ class http_capsule_stream_state;
 class capsule_state_pin;
 class http_client_response_state;
 class http_client_tunnel_state;
+class http_tunnel_session_core;
 template <typename stream_type>
 class http_tunnel_session;
 }  // namespace detail
@@ -63,9 +67,17 @@ public:
     }
     std::string_view text() const&& = delete;
     [[nodiscard]] std::string take_text() && noexcept;
+    std::string take_text() & = delete;
+    std::string take_text() const& = delete;
+    std::string take_text() const&& = delete;
+    [[nodiscard]] std::vector<std::byte> take_bytes() &&;
+    std::vector<std::byte> take_bytes() & = delete;
+    std::vector<std::byte> take_bytes() const& = delete;
+    std::vector<std::byte> take_bytes() const&& = delete;
 
 private:
     friend class http_capsule_stream;
+    friend class http_datagram;
     friend class http_datagram_stream;
     http_capsule(detail::http_capsule_stream_state& state_value, std::uint64_t type, std::string payload_value, std::size_t reserved_bytes) noexcept;
     void release() noexcept;
@@ -89,9 +101,9 @@ private:
 // operations may coexist. One read and one output operation may run concurrently.
 // `operation` bounds a whole call: a timeout or stop ends only that read,
 // keeping a partly received capsule for the next one, and aborts the stream
-// during an output operation. Either throws std::system_error (timed_out or
-// operation_canceled) -- over a client tunnel its http_client_error
-// subclass -- and a stop requested before an output operation starts sends nothing.
+// during an output operation. Remote/I/O/protocol/timeout/cancel failures
+// return tl::unexpected(std::error_code), and a stop requested before an output
+// operation starts sends nothing.
 class http_capsule_stream final {
 public:
     http_capsule_stream(const http_capsule_stream&) = delete;
@@ -99,19 +111,19 @@ public:
     http_capsule_stream(http_capsule_stream&& other) noexcept;
     http_capsule_stream& operator=(http_capsule_stream&& other) noexcept;
     ~http_capsule_stream();
-    [[nodiscard]] task<std::optional<http_capsule>> read(operation_options operation = {}) &;
+    [[nodiscard]] task<tl::expected<std::optional<http_capsule>, std::error_code>> read(operation_options operation = {}) &;
     // Owns input before returning its cold operation (exact std::string rvalues
     // move without copying). Unknown capsule types are delivered to the protocol
     // consumer, which must ignore types it does not understand.
-    [[nodiscard]] task<void> write(std::uint64_t type, outbound_bytes payload, operation_options operation = {}) &;
-    [[nodiscard]] task<void> finish(operation_options operation = {}) &;
+    [[nodiscard]] task<tl::expected<void, std::error_code>> write(std::uint64_t type, outbound_bytes payload, operation_options operation = {}) &;
+    [[nodiscard]] task<tl::expected<void, std::error_code>> finish(operation_options operation = {}) &;
     void abort() & noexcept;
 
 private:
     friend class http_tunnel;
     friend class http_datagram_stream;
-    [[nodiscard]] static task<std::optional<http_capsule>> read_owned(detail::capsule_state_pin pin, operation_options operation);
-    [[nodiscard]] task<void> write_frame(std::string_view prefix, outbound_bytes payload, bool datagram, operation_options operation);
+    [[nodiscard]] static task<tl::expected<std::optional<http_capsule>, std::error_code>> read_owned(detail::capsule_state_pin pin, operation_options operation);
+    [[nodiscard]] task<tl::expected<void, std::error_code>> write_frame(std::string_view prefix, outbound_bytes payload, bool datagram, operation_options operation);
     explicit http_capsule_stream(http_tunnel& tunnel, http_capsule_options config);
     void release() noexcept;
     detail::http_capsule_stream_state* state_{};
@@ -137,6 +149,14 @@ public:
         return bytes_value;
     }
     std::string_view text() const&& = delete;
+    [[nodiscard]] std::string take_text() &&;
+    std::string take_text() & = delete;
+    std::string take_text() const& = delete;
+    std::string take_text() const&& = delete;
+    [[nodiscard]] std::vector<std::byte> take_bytes() &&;
+    std::vector<std::byte> take_bytes() & = delete;
+    std::vector<std::byte> take_bytes() const& = delete;
+    std::vector<std::byte> take_bytes() const&& = delete;
 
 private:
     friend class http_datagram_stream;
@@ -166,9 +186,9 @@ public:
     http_datagram_stream& operator=(const http_datagram_stream&) = delete;
     http_datagram_stream(http_datagram_stream&&) noexcept = default;
     http_datagram_stream& operator=(http_datagram_stream&&) noexcept = default;
-    [[nodiscard]] task<std::optional<http_datagram>> read(operation_options operation = {}) &;
-    [[nodiscard]] task<void> write(outbound_bytes payload, operation_options operation = {}) &;
-    [[nodiscard]] task<void> finish(operation_options operation = {}) & {
+    [[nodiscard]] task<tl::expected<std::optional<http_datagram>, std::error_code>> read(operation_options operation = {}) &;
+    [[nodiscard]] task<tl::expected<void, std::error_code>> write(outbound_bytes payload, operation_options operation = {}) &;
+    [[nodiscard]] task<tl::expected<void, std::error_code>> finish(operation_options operation = {}) & {
         return stream_.finish(std::move(operation));
     }
     void abort() & noexcept {
@@ -178,7 +198,7 @@ public:
 private:
     friend class http_tunnel;
     explicit http_datagram_stream(http_capsule_stream&& stream, http_datagram_mode mode);
-    static task<std::optional<http_datagram>> read_owned(detail::capsule_state_pin pin, http_datagram_mode mode, operation_options operation);
+    static task<tl::expected<std::optional<http_datagram>, std::error_code>> read_owned(detail::capsule_state_pin pin, http_datagram_mode mode, operation_options operation);
     http_capsule_stream stream_;
     http_datagram_mode mode_;
 };
@@ -208,8 +228,8 @@ struct http_tunnel_route_config final {
 // worker's inbound buffer budgets (server_config::max_inbound_buffer_bytes_per_connection_ /
 // _per_worker_); a read that would exceed a budget throws std::bad_alloc.
 // A client tunnel bounds each write by http_client_tunnel_config::max_chunk_bytes_
-// (std::length_error) and reports transport failures, interruptions and
-// operations on a closed tunnel as http_client_error, a std::system_error.
+// (std::length_error). Both client and server tunnels report transport failures,
+// interruptions and operations on a closed tunnel as tl::unexpected(std::error_code).
 class http_tunnel final {
 public:
     http_tunnel(const http_tunnel&) = delete;
@@ -218,23 +238,31 @@ public:
     // One running read and one running output operation are allowed.
     // An operation occupies its lane when started; unstarted operations may coexist.
     // A timeout or stop in a read's `operation` ends only that read with
-    // std::system_error (timed_out or operation_canceled); no input is lost.
+    // tl::unexpected(timed_out / operation_canceled); no input is lost.
     // In a write or finish it aborts the tunnel (a partial write cannot be
-    // withdrawn) and throws the same; a stop requested before the operation
+    // withdrawn) and returns the same; a stop requested before the operation
     // starts sends nothing. A non-positive timeout throws std::invalid_argument.
     // The view borrows this tunnel until the next read starts; nullopt is EOF
     // and an empty chunk is never returned.
-    [[nodiscard]] task<std::optional<std::span<const std::byte>>> read(operation_options operation = {}) &;
+    [[nodiscard]] task<tl::expected<std::optional<std::span<const std::byte>>, std::error_code>> read(operation_options operation = {}) &;
     // The same read lane, with the chunk viewed as characters: no decoding or
     // charset validation, and encoded characters may straddle chunks.
-    [[nodiscard]] task<std::optional<std::string_view>> read_text(operation_options operation = {}) &;
+    [[nodiscard]] task<tl::expected<std::optional<std::string_view>, std::error_code>> read_text(operation_options operation = {}) &;
     // Owns `bytes` before returning; exact std::string rvalues move without copying.
-    [[nodiscard]] task<void> write(outbound_bytes bytes, operation_options operation = {}) &;
+    [[nodiscard]] task<tl::expected<void, std::error_code>> write(outbound_bytes bytes, operation_options operation = {}) &;
 
     // Half-close the send direction; reading remains available until peer EOF.
     // Idempotent after successful completion.
-    [[nodiscard]] task<void> finish(operation_options operation = {}) &;
+    [[nodiscard]] task<tl::expected<void, std::error_code>> finish(operation_options operation = {}) &;
     void abort() & noexcept;
+    [[nodiscard]] bool connected() const noexcept;
+    [[nodiscard]] bool aborted() const noexcept;
+    [[nodiscard]] std::uint64_t bytes_received() const noexcept;
+    [[nodiscard]] std::uint64_t bytes_sent() const noexcept;
+    [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND {
+        return worker_;
+    }
+    const worker_ref& worker() const&& = delete;
     // Borrow the established tunnel for the Capsule Protocol or HTTP Datagrams,
     // exclusively: afterwards read() and write() throw std::logic_error. The
     // tunnel's protocol owns negotiation, and without it these throw
@@ -250,33 +278,42 @@ public:
 private:
     template <typename stream_type>
     friend class detail::http_tunnel_session;
+    friend class detail::http_tunnel_session_core;
     friend class detail::http_client_tunnel_state;
     friend class detail::http_capsule_stream_state;
     friend class http_capsule_stream;
+    struct status_snapshot final {
+        bool connected_{false};
+        bool aborted_{false};
+        std::uint64_t bytes_received_{0};
+        std::uint64_t bytes_sent_{0};
+    };
     // The owner of `target` implements each operation, including its
     // validation, lanes and operation scope: the entries validate when called
     // and return cold operations.
-    using read_type = task<std::optional<std::span<const std::byte>>> (*)(void*, operation_options);
-    using write_type = task<void> (*)(void*, outbound_bytes&&, operation_options);
-    using finish_type = task<void> (*)(void*, operation_options);
+    using read_type = task<tl::expected<std::optional<std::span<const std::byte>>, std::error_code>> (*)(void*, operation_options);
+    using write_type = task<tl::expected<void, std::error_code>> (*)(void*, outbound_bytes&&, operation_options);
+    using finish_type = task<tl::expected<void, std::error_code>> (*)(void*, operation_options);
     // malformed: the received tunnel data is malformed (RFC 9297 section 3.3).
     using abort_type = void (*)(void*, bool malformed) noexcept;
+    using status_type = status_snapshot (*)(const void*) noexcept;
     // Native datagram transport; both null when datagrams travel as capsules.
-    using read_datagram_type = task<std::optional<http_tunnel_input>> (*)(void*, operation_options);
-    using write_datagram_type = task<bool> (*)(void*, std::string_view, operation_options);
+    using read_datagram_type = task<tl::expected<std::optional<http_tunnel_input>, std::error_code>> (*)(void*, operation_options);
+    using write_datagram_type = task<tl::expected<bool, std::error_code>> (*)(void*, std::string_view, operation_options);
     struct negotiation final {
         bool capsules_{};
         bool datagrams_{};
     };
-    http_tunnel(const worker_ref& worker_value, void* target, read_type read, write_type write, finish_type finish_value, abort_type abort, negotiation negotiated) noexcept :
+    http_tunnel(const worker_ref& worker_value, void* target, read_type read, write_type write, finish_type finish_value, abort_type abort, status_type status, negotiation negotiated) noexcept :
         worker_(worker_value),
         target_(target),
         read_(read),
         write_(write),
         finish_(finish_value),
         abort_(abort),
+        status_(status),
         negotiated_(negotiated) {}
-    http_tunnel(worker_ref&&, void*, read_type, write_type, finish_type, abort_type, negotiation) = delete;
+    http_tunnel(worker_ref&&, void*, read_type, write_type, finish_type, abort_type, status_type, negotiation) = delete;
     [[nodiscard]] http_datagram_stream datagram_stream(http_capsule_options config, http_datagram_mode mode);
     void require_unadapted() const;
     const worker_ref& worker_;
@@ -285,6 +322,7 @@ private:
     write_type write_;
     finish_type finish_;
     abort_type abort_;
+    status_type status_;
     read_datagram_type read_datagram_{};
     write_datagram_type write_datagram_{};
     // Server role: the connection account charged for collected capsule payloads.

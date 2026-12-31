@@ -26,6 +26,7 @@
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
+#include "ruvia/timeout_duration.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
@@ -139,8 +140,8 @@ enum class dns_resolve_mode : std::uint8_t {
 struct dns_cache_config final {
     bool enabled_{true};
     std::size_t max_entries_{256};
-    std::chrono::seconds positive_ttl_{std::chrono::seconds(60)};
-    std::chrono::seconds negative_ttl_{std::chrono::seconds(5)};
+    timeout_duration positive_ttl_{std::chrono::seconds(60)};
+    timeout_duration negative_ttl_{std::chrono::seconds(5)};
 };
 
 struct dns_resolver_config final {

@@ -58,7 +58,7 @@ namespace {
 quic_cid random_cid() {
     std::array<std::byte, 18> raw{};
     if (!fill_random_bytes(raw)) {
-        throw http_client_error(make_error_code(http_client_errc::tls_failed), "QUIC connection ID generation failed");
+        throw client_failure_exception(make_error_code(http_client_errc::tls_failed), "QUIC connection ID generation failed");
     }
     return quic_cid(raw);
 }
@@ -76,16 +76,16 @@ bool new_cid(quic_cid& cid, http3_quic_stateless_reset_token& token, std::size_t
 
 void require_http3_accepted(http_submit_status status) {
     if (status != http_submit_status::accepted) {
-        throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP/3 stream operation rejected");
+        throw client_failure_exception(make_error_code(http_client_errc::protocol_error), "HTTP/3 stream operation rejected");
     }
 }
 
 void require_http3_accepted(http_finish_status status) {
     if (status == http_finish_status::invalid_message) {
-        throw http_client_error(make_error_code(http_client_errc::invalid_request), "HTTP/3 stream operation rejected");
+        throw client_failure_exception(make_error_code(http_client_errc::invalid_request), "HTTP/3 stream operation rejected");
     }
     if (status != http_finish_status::accepted) {
-        throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP/3 stream operation rejected");
+        throw client_failure_exception(make_error_code(http_client_errc::protocol_error), "HTTP/3 stream operation rejected");
     }
 }
 
@@ -129,8 +129,8 @@ http3_client_connection::session::session(http_client_pool& pool, http3_client_c
     receive_buffers_{std::vector<std::byte>(), std::vector<std::byte>()},
     socket_{},
     old_socket_{},
-    packet_bytes_(pool.config().http3_.max_datagram_bytes_),
-    close_packet_bytes_(pool.config().http3_.max_datagram_bytes_) {
+    packet_bytes_(pool.config().http3_.max_datagram_bytes_.value()),
+    close_packet_bytes_(pool.config().http3_.max_datagram_bytes_.value()) {
     if (!shared_tls_.ticket_cb_installed_) {
         SSL_CTX_sess_set_new_cb(shared_tls_.context_.native_handle(), save_ticket);
         shared_tls_.ticket_cb_installed_ = true;
@@ -295,17 +295,17 @@ void http3_client_connection::session::check(http3_client_stream& item) {
         std::rethrow_exception(item.failure_);
     }
     if (item.error_) {
-        throw http_client_error(*item.error_, http_client_error_message(*item.error_));
+        throw client_failure_exception(*item.error_, http_client_error_message(*item.error_));
     }
     if (item.response_.flags_.abandoned_) {
-        throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP/3 response abandoned");
+        throw client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP/3 response abandoned");
     }
     if (item.deadlines_.active_deadline().expired()) {
         item.timeout();
-        throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP/3 operation timed out");
+        throw client_failure_exception(std::make_error_code(std::errc::timed_out), "HTTP/3 operation timed out");
     }
     if (retired_) {
-        throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 client stopped");
+        throw client_failure_exception(make_error_code(http_client_errc::closing), "HTTP/3 client stopped");
     }
 }
 
@@ -314,19 +314,19 @@ void http3_client_connection::session::check_connect_state(const operation_deadl
         std::rethrow_exception(failure_);
     }
     if (connect_error_) {
-        throw http_client_error(*connect_error_, http_client_error_message(*connect_error_));
+        throw client_failure_exception(*connect_error_, http_client_error_message(*connect_error_));
     }
     if (abandoned != nullptr && *abandoned) {
-        throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP/3 response abandoned");
+        throw client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP/3 response abandoned");
     }
     if (stop.stop_requested()) {
-        throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP/3 connect cancelled");
+        throw client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP/3 connect cancelled");
     }
     if (bound.expired()) {
-        throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP/3 operation timed out");
+        throw client_failure_exception(std::make_error_code(std::errc::timed_out), "HTTP/3 operation timed out");
     }
     if (retired_) {
-        throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 client stopped");
+        throw client_failure_exception(make_error_code(http_client_errc::closing), "HTTP/3 client stopped");
     }
 }
 
@@ -567,7 +567,7 @@ void http3_client_connection::session::consume_events() {
     if (early_started_ && !early_rejected_ && quic_->early_data_rejected()) {
         early_rejected_ = true;
         if (quic_->reject_early_data() != http3_quic_status::accepted) {
-            throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP/3 early-data reset failed");
+            throw client_failure_exception(make_error_code(http_client_errc::protocol_error), "HTTP/3 early-data reset failed");
         }
         // QUIC rolls back the stream ID space. Remove every rejected ID
         // before any woken request can allocate it again on the new codec.
@@ -596,7 +596,7 @@ void http3_client_connection::session::consume_events() {
         }
     }
     dispatch_http3_progress();
-    if (!streams_.waiting_.empty() && (!usable() || quic_->handshake_completed() || !quic_->http3_started() || quic_->http3().peer_settings().has_value() || streams_.active_.size() < pool_.config().http3_.max_concurrent_streams_)) {
+    if (!streams_.waiting_.empty() && (!usable() || quic_->handshake_completed() || !quic_->http3_started() || quic_->http3().peer_settings().has_value() || streams_.active_.size() < pool_.config().http3_.max_concurrent_streams_.value())) {
         wake_unassigned();
     }
     if (auto* entry = shared_tls_.find(route_); entry != nullptr && entry->session_) {
@@ -611,7 +611,7 @@ void http3_client_connection::session::consume_events() {
 void http3_client_connection::session::check_quic(http3_quic_status status) {
     if (status != http3_quic_status::accepted && status != http3_quic_status::would_block) {
         unlink_owner_idle();
-        throw http_client_error(tls_ && SSL_get_verify_result(&tls_->native()) != X509_V_OK ? make_error_code(http_client_errc::tls_failed) : make_error_code(http_client_errc::io_error), "QUIC connection failed");
+        throw client_failure_exception(tls_ && SSL_get_verify_result(&tls_->native()) != X509_V_OK ? make_error_code(http_client_errc::tls_failed) : make_error_code(http_client_errc::io_error), "QUIC connection failed");
     }
 }
 
@@ -714,7 +714,7 @@ task<void> http3_client_connection::session::write_packets() {
                 // Both sockets are connected to this peer, including during
                 // local migration. Darwin rejects sendto on a connected socket.
                 if (to_asio_udp_endpoint(result.path_.remote_) != remote_) {
-                    throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid QUIC output path");
+                    throw client_failure_exception(make_error_code(http_client_errc::protocol_error), "invalid QUIC output path");
                 }
                 const bool old_path = old_local_.port() != 0 && to_asio_udp_endpoint(result.path_.local_) == old_local_;
                 auto* output = old_path ? old_socket_.get() : socket_.get();
@@ -787,13 +787,13 @@ task<void> http3_client_connection::session::drain_and_reset_previous(const oper
     }
     const auto check_wait = [&] {
         if ((abandoned && *abandoned) || stop.stop_requested()) {
-            throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP/3 connection drain wait cancelled");
+            throw client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP/3 connection drain wait cancelled");
         }
         if (acquire_bound.expired()) {
-            throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP/3 connection drain wait timed out");
+            throw client_failure_exception(std::make_error_code(std::errc::timed_out), "HTTP/3 connection drain wait timed out");
         }
         if (retired_) {
-            throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 client stopped");
+            throw client_failure_exception(make_error_code(http_client_errc::closing), "HTTP/3 client stopped");
         }
     };
     while (!streams_.active_.empty()) {
@@ -816,7 +816,7 @@ void http3_client_connection::session::build_quic_and_tls_session(std::string_vi
     }
     const auto resolved_peer_ip = to_ip_address(connect_endpoint_->address()).normalized_ipv4();
     if (pool_.config().address_validator_ && !(*pool_.config().address_validator_)(resolved_peer_ip, port_number(connect_endpoint_->port()))) {
-        throw http_client_error(make_error_code(http_client_errc::resolve_failed), "HTTP/3 dial address rejected");
+        throw client_failure_exception(make_error_code(http_client_errc::resolve_failed), "HTTP/3 dial address rejected");
     }
     remote_ = *connect_endpoint_;
     socket_ = std::make_unique<asio::ip::udp::socket>(pool_.io_context());
@@ -833,7 +833,7 @@ void http3_client_connection::session::build_quic_and_tls_session(std::string_vi
     try {
         tls_.emplace(http3_quic_tls_session::client(*shared_tls_.context_.native_handle(), route_.server_name_));
     } catch (const std::runtime_error&) {
-        throw http_client_error(make_error_code(http_client_errc::tls_failed), "HTTP/3 TLS setup failed");
+        throw client_failure_exception(make_error_code(http_client_errc::tls_failed), "HTTP/3 TLS setup failed");
     }
     auto* const ticket = shared_tls_.find(route_);
     if (ticket != nullptr && ticket->session_) {
@@ -886,13 +886,13 @@ void http3_client_connection::session::build_quic_and_tls_session(std::string_vi
             .idle_timeout_ = std::nullopt,
             .initial_max_data_ = receive_window,
             .initial_max_stream_data_ = 64 * 1024,
-            .max_udp_payload_size_ = config.http3_.max_datagram_bytes_,
+            .max_udp_payload_size_ = config.http3_.max_datagram_bytes_.value(),
             .callback_context_ = this,
         },
         .http3_ = {
             .settings_ = {
-                .max_concurrent_streams_ = config.http3_.max_concurrent_streams_,
-                .max_stream_output_bytes_ = config.http3_.max_stream_output_bytes_,
+                .max_concurrent_streams_ = config.http3_.max_concurrent_streams_.value(),
+                .max_stream_output_bytes_ = config.http3_.max_stream_output_bytes_.value(),
                 .enable_h3_datagram_ = true,
                 .request_target_policy_ = config.request_target_policy_,
             },
@@ -903,7 +903,7 @@ void http3_client_connection::session::build_quic_and_tls_session(std::string_vi
     tls_->bind(*quic_);
     if (allow_early && config.http3_.enable_early_data_ && ticket != nullptr && ticket->session_ && ticket->params_size_ != 0 && ticket->settings_valid_ && SSL_SESSION_get_max_early_data(ticket->session_.get()) != 0) {
         if (SSL_set_quic_tls_early_data_enabled(&tls_->native(), 1) != 1) {
-            throw http_client_error(make_error_code(http_client_errc::tls_failed), "cannot enable QUIC early data");
+            throw client_failure_exception(make_error_code(http_client_errc::tls_failed), "cannot enable QUIC early data");
         }
         early_started_ = quic_->start_early_http3(std::as_bytes(std::span(ticket->params_.data(), ticket->params_size_)), ticket->settings_) == http3_quic_status::accepted;
     }
@@ -936,7 +936,7 @@ task<void> http3_client_connection::session::start_io_and_await_ready(const oper
         co_await changed_.wait();
     }
     if (quic_->handshake_completed() && tls_selected_alpn(tls_->native()) != "h3") {
-        throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "peer did not negotiate HTTP/3");
+        throw client_failure_exception(make_error_code(http_client_errc::protocol_unavailable), "peer did not negotiate HTTP/3");
     }
     if (!early_started_) {
         while (!quic_->http3_started()) {
@@ -959,13 +959,13 @@ task<void> http3_client_connection::session::ensure_connected(std::string_view h
     }
     const auto held = std::move(slot).take_value();
     if (*abandoned) {
-        throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP/3 response abandoned");
+        throw client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP/3 response abandoned");
     }
     if (stop.stop_requested()) {
-        throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP/3 connect cancelled");
+        throw client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP/3 connect cancelled");
     }
     if (retired_) {
-        throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 client stopped");
+        throw client_failure_exception(make_error_code(http_client_errc::closing), "HTTP/3 client stopped");
     }
     if (usable()) {
         co_return;
@@ -1044,14 +1044,14 @@ task<bool> http3_client_stream::send_body(std::string_view bytes) {
         }
         const auto sent = quic.submit_data(*id_, bytes);
         if (sent.status_ == http_data_submit_status::invalid_message) {
-            throw http_client_error(make_error_code(http_client_errc::invalid_request), "HTTP/3 stream operation rejected");
+            throw client_failure_exception(make_error_code(http_client_errc::invalid_request), "HTTP/3 stream operation rejected");
         }
         if (sent.status_ == http_data_submit_status::closed) {
             if (!output && done_) {
                 end_write();
                 co_return false;
             }
-            throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP/3 stream operation rejected");
+            throw client_failure_exception(make_error_code(http_client_errc::protocol_error), "HTTP/3 stream operation rejected");
         }
         bytes.remove_prefix(sent.consumed_bytes_);
         owner_.pool_.wire_counters().sent_ += sent.consumed_bytes_;

@@ -534,19 +534,12 @@ TEST(Ruvia, StaticRootSpaFallbackAndExclusions) {
     }, {.blocking_pool_ = &pool});
 }
 
-TEST(Ruvia, HttpClientInsecureSkipVerifyAuthHelpersAndClassify) {
+TEST(Ruvia, HttpClientInsecureSkipVerifyAuthHelpers) {
     const ruvia::test::tls_identity identity("localhost", "DNS:localhost,IP:127.0.0.1");
     ruvia::blocking_pool pool({.thread_count_ = 1});
     ruvia::test::run_on_loop([&identity](asio::io_context&, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) {
         return run_insecure_tls_client_test(identity, loop, worker);
     }, {.blocking_pool_ = &pool});
-
-    // classify_http_client_exception extracts http_client_error and ignores unrelated exceptions.
-    const auto client_ep = std::make_exception_ptr(ruvia::http_client_error(ruvia::make_error_code(ruvia::http_client_errc::connect_failed), "dial failed"));
-    const auto classified = ruvia::classify_http_client_exception(client_ep);
-    ASSERT_TRUE(classified.has_value());
-    EXPECT_EQ(classified->code(), ruvia::make_error_code(ruvia::http_client_errc::connect_failed));
-    EXPECT_FALSE(ruvia::classify_http_client_exception(std::make_exception_ptr(std::runtime_error("other"))).has_value());
 }
 
 RUVIA_MODEL(header_bracket_model,

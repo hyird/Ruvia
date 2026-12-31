@@ -72,9 +72,9 @@ namespace ruvia::detail {
         throw_http_client_abort(result.abort_);
     }
     if (result.status_ == client_transport_status::eof) {
-        throw http_client_error(make_error_code(http_client_errc::io_error), eof_message);
+        throw client_failure_exception(make_error_code(http_client_errc::io_error), eof_message);
     }
-    throw http_client_error(http_client_transport_error(result), error_code_text(result.error_));
+    throw client_failure_exception(http_client_transport_error(result), error_code_text(result.error_));
 }
 
 // Worker-affine bounds shared by every HTTP client alias of one owner:
@@ -158,8 +158,8 @@ public:
     void close_now() noexcept;
     [[nodiscard]] task<void> join();
     [[nodiscard]] http_client_stats stats() const noexcept;
-    [[nodiscard]] std::vector<http_client_endpoint_address> dns_snapshot() const;
-    void update_dns(std::span<const http_client_endpoint_address> addresses);
+    [[nodiscard]] std::vector<ip_endpoint> dns_snapshot() const;
+    void update_dns(std::span<const ip_endpoint> addresses);
     [[nodiscard]] static task<tl::expected<void, http_client_failure>> refresh_dns(std::shared_ptr<http_client_pool> self, operation_options options, stop_token host_stop);
     [[nodiscard]] bool close_connection(std::uint64_t id) noexcept;
     [[nodiscard]] std::uint64_t next_connection_id() noexcept;
@@ -188,8 +188,8 @@ public:
 #ifdef RUVIA_ENABLE_HTTP3
     [[nodiscard]] bool can_observe_alt_svc(const http_client_route& route) const noexcept;
     [[nodiscard]] static task<tl::expected<void, http_client_failure>> migrate_http3(std::shared_ptr<http_client_pool> self, ip_address local_address, std::uint16_t port, operation_options options, stop_token host_stop);
-    [[nodiscard]] static task<std::optional<http_tunnel_input>> read_http3_tunnel_input(http_client_response pin, operation_options operation);
-    [[nodiscard]] static task<bool> send_http3_datagram(http_client_response pin, std::string_view payload, operation_options operation);
+    [[nodiscard]] static task<tl::expected<std::optional<http_tunnel_input>, std::error_code>> read_http3_tunnel_input(http_client_response pin, operation_options operation);
+    [[nodiscard]] static task<tl::expected<bool, std::error_code>> send_http3_datagram(http_client_response pin, std::string_view payload, operation_options operation);
 #endif
     [[nodiscard]] http_client_response_memory_domain& response_memory() noexcept {
         return *response_memory_;

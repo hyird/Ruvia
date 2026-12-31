@@ -9,6 +9,7 @@
 
 #include <asio/error.hpp>
 #include <asio/ssl/error.hpp>
+#include <tl/expected.hpp>
 
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
@@ -22,6 +23,7 @@ namespace ruvia::detail {
 
 // Convert only the chunk view; the issued read owns the operation, including EOF.
 [[nodiscard]] task<std::optional<std::string_view>> read_text_chunk(task<std::optional<std::span<const std::byte>>> read);
+[[nodiscard]] task<tl::expected<std::optional<std::string_view>, std::error_code>> read_text_chunk(task<tl::expected<std::optional<std::span<const std::byte>>, std::error_code>> read);
 
 // Whether a read error marks the end of input rather than a read failure: a
 // TCP FIN or TLS close_notify (eof), or a TLS peer that closed TCP without

@@ -161,17 +161,13 @@ void register_routes(ruvia::router& routes, const std::shared_ptr<counters>& ctr
     });
     routes.websocket("/disconnect/ws-stall", [ctrs](ruvia::upgraded_context&, ruvia::websocket& ws) -> ruvia::task<void> {
         ctrs->stalled_writes.fetch_add(1);
-        try {
-            co_await ws.binary(std::string(stalled_upgrade_bytes, 'w'));
-        } catch (const std::system_error&) {
+        if (!(co_await ws.binary(std::string(stalled_upgrade_bytes, 'w'))).has_value()) {
             ctrs->stalled_failures.fetch_add(1);
         }
     });
     routes.connect("stall.test:443", [ctrs](ruvia::upgraded_context&, ruvia::http_tunnel& t) -> ruvia::task<void> {
         ctrs->stalled_writes.fetch_add(1);
-        try {
-            co_await t.write(std::string(stalled_upgrade_bytes, 't'));
-        } catch (const std::system_error&) {
+        if (!(co_await t.write(std::string(stalled_upgrade_bytes, 't'))).has_value()) {
             ctrs->stalled_failures.fetch_add(1);
         }
     });
@@ -384,11 +380,11 @@ TEST(Ruvia, http1_handler_timeout_ends_at_sse_commit_or_successful_upgrade) {
         });
         routes.websocket("/ws", [](ruvia::upgraded_context& c, ruvia::websocket& ws) -> ruvia::task<void> {
             EXPECT_EQ(co_await ruvia::sleep_for(c.worker(), 2 * budget, c.stop_token()), ruvia::sleep_status::elapsed);
-            co_await ws.text("live");
+            EXPECT_TRUE((co_await ws.text("live")).has_value());
         });
         routes.connect("live.test:443", [](ruvia::upgraded_context& c, ruvia::http_tunnel& tunnel) -> ruvia::task<void> {
             EXPECT_EQ(co_await ruvia::sleep_for(c.worker(), 2 * budget, c.stop_token()), ruvia::sleep_status::elapsed);
-            co_await tunnel.write("live");
+            EXPECT_TRUE((co_await tunnel.write("live")).has_value());
         });
     }, {.server_ = {.connection_scan_interval_ = 5ms, .handler_timeout_ = budget}});
 

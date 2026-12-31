@@ -45,7 +45,7 @@ public:
 
     // Immediate, non-blocking, thread-safe stop request; socket I/O runs only
     // on the bound loop. Await shutdown() to finish retiring resources.
-    void request_stop() noexcept;
+    void request_stop() & noexcept;
     // Await on the bound loop to cancel and join all started operations.
     [[nodiscard]] task<void> shutdown() &;
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;

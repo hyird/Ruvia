@@ -80,18 +80,23 @@ public:
     }
     ruvia::task<void> open_socket(ruvia::upgraded_context&, ruvia::websocket& ws) {
         state().socket_open_ = true;
-        try {
-            while (co_await ws.read()) {
+        while (const auto msg = co_await ws.read()) {
+            if (!*msg) {
+                break;
             }
-        } catch (...) {
         }
     }
     ruvia::task<void> echo_tunnel(ruvia::upgraded_context&, ruvia::http_tunnel& t) {
         state().tunnel_open_ = true;
         while (auto b = co_await t.read()) {
-            co_await t.write(*b);
+            if (!*b) {
+                break;
+            }
+            if (!(co_await t.write(**b))) {
+                co_return;
+            }
         }
-        co_await t.finish();
+        (void)co_await t.finish();
     }
 };
 

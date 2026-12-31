@@ -124,7 +124,7 @@ http_client_advertisement_queue::http_client_advertisement_queue(const worker_re
     worker_(worker_value),
     config_(config),
     pending_() {
-    if (!worker_value.valid() || config.max_queued_advertisements_ == 0 || config.max_retained_bytes_ == 0) {
+    if (!worker_value.valid()) {
         throw std::invalid_argument("HTTP advertisement queue requires worker and positive bounds");
     }
     if (config.receive_origins_ || config.receive_alternative_services_) {
@@ -138,7 +138,8 @@ void http_client_advertisement_queue::require_current() const noexcept {
     }
 }
 bool http_client_advertisement_queue::admit(std::size_t bytes_value) noexcept {
-    if (memory_ == nullptr || pending_.size() >= config_.max_queued_advertisements_ || bytes_value > config_.max_retained_bytes_ - (std::min)(config_.max_retained_bytes_, memory_->retained_bytes())) {
+    const auto max_retained = config_.max_retained_bytes_.value();
+    if (memory_ == nullptr || pending_.size() >= config_.max_queued_advertisements_.value() || bytes_value > max_retained - (std::min)(max_retained, memory_->retained_bytes())) {
         ++dropped_;
         return false;
     }
@@ -149,13 +150,14 @@ void http_client_advertisement_queue::retain(std::size_t slot, http_protocol_ver
     if (!config_.receive_origins_) {
         return;
     }
-    if (origins.origins_.size() > (config_.max_retained_bytes_ / sizeof(std::string))) {
+    const auto max_retained = config_.max_retained_bytes_.value();
+    if (origins.origins_.size() > (max_retained / sizeof(std::string))) {
         ++dropped_;
         return;
     }
     auto bytes_value = sizeof(http_client_advertisement_state) + origins.origins_.size() * sizeof(std::string);
     for (const auto& origin : origins.origins_) {
-        if (origin.size() > config_.max_retained_bytes_ - (std::min)(bytes_value, config_.max_retained_bytes_)) {
+        if (origin.size() > max_retained - (std::min)(bytes_value, max_retained)) {
             ++dropped_;
             return;
         }
@@ -173,9 +175,10 @@ void http_client_advertisement_queue::retain(std::size_t slot, const http_altern
     if (!config_.receive_alternative_services_) {
         return;
     }
+    const auto max_retained = config_.max_retained_bytes_.value();
     auto bytes_value = sizeof(http_client_advertisement_state);
     for (const auto size : {service.origin_.size(), service.field_value_.size()}) {
-        if (size > config_.max_retained_bytes_ - (std::min)(bytes_value, config_.max_retained_bytes_)) {
+        if (size > max_retained - (std::min)(bytes_value, max_retained)) {
             ++dropped_;
             return;
         }
@@ -214,7 +217,7 @@ void client_advertisement_inbox::observe_alt_svc(const http_client_config_storag
     if (!can_observe_alt_svc(config, route)) {
         return;
     }
-    alt_svc_cache_.observe(route, fields, config.http3_.max_alt_svc_entries_, request_time);
+    alt_svc_cache_.observe(route, fields, config.http3_.max_alt_svc_entries_.value(), request_time);
 #else
     (void)config;
     (void)route;

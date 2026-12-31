@@ -238,7 +238,7 @@ TEST(Ruvia, http_client_dynamic_origins_atomically_replace_and_retire_cold_opera
                 auto removed_send = client.executor().get("/removed").send();
                 EXPECT_TRUE(client.remove("default"));
                 EXPECT_FALSE(client.remove("default"));
-                EXPECT_THROW((void)client.executor("default"), ruvia::http_client_error);
+                EXPECT_THROW((void)client.executor("default"), std::system_error);
                 EXPECT_EQ(client.executor().port(), 8003);
                 EXPECT_EQ(co_await client_error_code(std::move(removed_send)), ruvia::make_error_code(ruvia::http_client_errc::closing));
 
@@ -270,8 +270,8 @@ TEST(Ruvia, http_client_dynamic_origins_atomically_replace_and_retire_cold_opera
                 expired_upload.emplace(expired_ref->post("/cold-upload").upload());
                 expired_tunnel.emplace(expired_ref->connect("127.0.0.1:8003").open());
                 co_await client.shutdown();
-                EXPECT_THROW((void)client.upsert({.base_url_ = "http://127.0.0.1:8005"}), ruvia::http_client_error);
-                EXPECT_THROW((void)client.remove("unchanged"), ruvia::http_client_error);
+                EXPECT_THROW((void)client.upsert({.base_url_ = "http://127.0.0.1:8005"}), std::system_error);
+                EXPECT_THROW((void)client.remove("unchanged"), std::system_error);
             }
             EXPECT_THROW((void)expired_ref->port(), std::logic_error);
             EXPECT_TRUE(co_await throws_on_await<std::logic_error>(std::move(*expired_send)));
@@ -589,20 +589,20 @@ void expect_connect_fails(const tcp_client_config& cfg) {
     worker_pool pool({.worker_count_ = 1});
     tcp_client client(pool.worker(0), cfg);
     pool.start();
-    EXPECT_THROW(pool.worker(0).submit(client.connect()).take_value().take_value(), std::system_error);
+    EXPECT_FALSE(pool.worker(0).submit(client.connect()).take_value().take_value().has_value());
     pool.worker(0).submit(client.shutdown()).take_value().take_value();
     pool.join();
 }
 
 [[nodiscard]] task<void> read_all(tcp_client& client, std::string& received) {
-    while (const auto bytes = co_await client.read()) {
+    while (const auto bytes = (co_await client.read()).value()) {
         received.append(as_chars(*bytes));
     }
 }
 
 [[nodiscard]] task<void> byte_exchange(worker_ref loop, tcp_client_config config) {
     tcp_client client(loop, config);
-    co_await client.connect();
+    check_client(co_await client.connect());
     task_group tasks(client.worker());
     std::string received;
     tasks.spawn(read_all(client, received));
@@ -611,11 +611,11 @@ void expect_connect_fails(const tcp_client_config& cfg) {
         return client.write(std::string_view(tmp));
     }();
     auto moved = client.write(std::string(5000, 'b'));
-    co_await std::move(copied);
-    co_await std::move(moved);
+    check_client(co_await std::move(copied));
+    check_client(co_await std::move(moved));
     co_await tasks.join();
     EXPECT_EQ(received, std::string(5000, 'a') + std::string(5000, 'b'));
-    EXPECT_FALSE((co_await client.read()).has_value());
+    EXPECT_FALSE((co_await client.read()).value().has_value());
     co_await client.shutdown();
 }
 
@@ -635,7 +635,7 @@ void run_pool_tcp(const tcp_client_config& cfg, bool connect_first, bool shutdow
     tcp_client client(pool.worker(0), cfg);
     pool.start();
     if (connect_first) {
-        pool.worker(0).submit(client.connect()).take_value().take_value();
+        check_client(pool.worker(0).submit(client.connect()).take_value().take_value());
     }
     fn(pool, client);
     if (shutdown_after) {
@@ -706,9 +706,9 @@ TEST(Ruvia, tcp_client_exchanges_bytes_dns_tls_alpn_and_validation) {
             return [](worker_ref l, tcp_client_config c, std::string exp) -> task<void> {
                 tcp_client client(l, c);
                 c.alpn_ = {"not-offered"};
-                co_await client.connect();
+                check_client(co_await client.connect());
                 EXPECT_EQ(client.alpn(), exp);
-                co_await client.write("ALPN");
+                check_client(co_await client.write("ALPN"));
                 std::string got;
                 co_await read_all(client, got);
                 EXPECT_EQ(got, "ALPN");
@@ -729,7 +729,7 @@ TEST(Ruvia, tcp_client_writev_owns_segments_and_respects_half_close) {
         }
         run_on_pool([&config, &expected](worker_ref loop) -> task<void> {
             tcp_client client(loop, config);
-            co_await client.connect();
+            check_client(co_await client.connect());
             auto header = [&client] {
                 std::string text = "header";
                 const std::array<byte_view, 3> parts{as_bytes(text), {}, as_bytes(":")};
@@ -748,11 +748,11 @@ TEST(Ruvia, tcp_client_writev_owns_segments_and_respects_half_close) {
                 segments.emplace_back(":tail");
                 return client.writev(std::move(segments));
             }();
-            co_await client.writev({});
-            co_await std::move(header);
-            co_await client.writev(std::vector<outbound_bytes>(2));
-            co_await std::move(batch);
-            co_await client.finish();
+            check_client(co_await client.writev({}));
+            check_client(co_await std::move(header));
+            check_client(co_await client.writev(std::vector<outbound_bytes>(2)));
+            check_client(co_await std::move(batch));
+            check_client(co_await client.finish());
             EXPECT_TRUE(co_await throws_on_await<std::logic_error>(client.writev({})));
             std::string received;
             co_await read_all(client, received);
@@ -769,7 +769,7 @@ TEST(Ruvia, tcp_client_writev_honors_cancellation_and_backpressure_timeout) {
         config.write_timeout_ = 30ms;
         run_on_pool([&config, cancel](worker_ref loop) -> task<void> {
             tcp_client client(loop, config);
-            co_await client.connect();
+            check_client(co_await client.connect());
             stop_source stop;
             if (cancel) {
                 stop.request_stop();
@@ -796,7 +796,7 @@ TEST(Ruvia, tcp_client_timeouts_overlap_cancellation_and_retired_owner) {
             run_on_pool([&](worker_ref loop) -> task<void> {
                 return [](worker_ref l, tcp_client_config c, bool w) -> task<void> {
                     tcp_client client(l, c);
-                    co_await client.connect();
+                    check_client(co_await client.connect());
                     co_await expect_io_failure(client, w, {.timeout_ = 5s}, std::errc::timed_out);
                     co_await client.shutdown();
                 }(loop, cfg, writing);
@@ -807,7 +807,7 @@ TEST(Ruvia, tcp_client_timeouts_overlap_cancellation_and_retired_owner) {
             run_on_pool([&](worker_ref loop) -> task<void> {
                 return [](worker_ref l, tcp_client_config c, bool w) -> task<void> {
                     tcp_client client(l, c);
-                    co_await client.connect();
+                    check_client(co_await client.connect());
                     co_await run_task_group(client.worker(), [&client, w](task_group& scope) -> task<void> {
                         scope.spawn(expect_io_failure(client, w, {.stop_token_ = scope.token()}, std::errc::operation_canceled));
                         if (w) {
@@ -858,7 +858,7 @@ TEST(Ruvia, tcp_client_timeouts_overlap_cancellation_and_retired_owner) {
                 if (d == 0) {
                     EXPECT_EQ(co_await system_error_code(client.connect({.stop_token_ = tok})), std::make_error_code(std::errc::operation_canceled));
                 } else {
-                    co_await client.connect();
+                    check_client(co_await client.connect());
                     co_await expect_io_failure(client, d == 2, {.stop_token_ = tok}, std::errc::operation_canceled);
                 }
                 co_await client.shutdown();
@@ -882,11 +882,10 @@ TEST(Ruvia, tcp_client_timeouts_overlap_cancellation_and_retired_owner) {
                     .take_value();
                 stop.request_stop();
             }
-            try {
-                std::move(op).take_value();
-                ADD_FAILURE();
-            } catch (const std::system_error& e) {
-                EXPECT_EQ(e.code(), std::make_error_code(cancelling ? std::errc::operation_canceled : std::errc::timed_out));
+            const auto res = std::move(op).take_value();
+            EXPECT_FALSE(res);
+            if (!res) {
+                EXPECT_EQ(res.error(), std::make_error_code(cancelling ? std::errc::operation_canceled : std::errc::timed_out));
             }
         });
     }
@@ -895,7 +894,7 @@ TEST(Ruvia, tcp_client_timeouts_overlap_cancellation_and_retired_owner) {
         run_on_pool([&](worker_ref loop) -> task<void> {
             return [](worker_ref l, tcp_client_config c) -> task<void> {
                 auto client = std::make_unique<tcp_client>(l, c);
-                co_await client->connect();
+                check_client(co_await client->connect());
                 auto cold_w = client->write(std::string(5000, 'x'));
                 auto cold_batch = client->writev(std::vector<outbound_bytes>(1));
                 auto cold_r = client->read();
@@ -910,7 +909,8 @@ TEST(Ruvia, tcp_client_timeouts_overlap_cancellation_and_retired_owner) {
         auto cold = client->connect();
         client.reset();
         pool.start();
-        EXPECT_THROW(pool.worker(0).submit(std::move(cold)).take_value().take_value(), std::runtime_error);
+        const auto res = pool.worker(0).submit(std::move(cold)).take_value().take_value();
+        EXPECT_TRUE(!res && res.error() == std::make_error_code(std::errc::operation_canceled));
         pool.join();
     }
 }
@@ -1255,7 +1255,7 @@ TEST(Ruvia, http1_client_tunnel_half_close_and_rejected_keep_alive_connect_retir
             EXPECT_EQ(tunnel.header("x-tunnel"), "owned-metadata");
             const auto read_greeting = [](ruvia::http_client_tunnel& t) -> ruvia::task<void> {
                 std::string got;
-                while (auto b = co_await t.stream().read()) {
+                while (auto b = (co_await t.stream().read()).value()) {
                     got.append(reinterpret_cast<const char*>(b->data()), b->size());
                 }
                 EXPECT_EQ(got, std::string(100003, 's'));
@@ -1267,10 +1267,10 @@ TEST(Ruvia, http1_client_tunnel_half_close_and_rejected_keep_alive_connect_retir
                 std::string payload(16384, 't');
                 auto w = tunnel.stream().write(std::string_view(payload));
                 payload = "mutated";
-                co_await std::move(w);
+                check_client(co_await std::move(w));
             }
-            co_await tunnel.stream().finish();
-            co_await tunnel.stream().finish();
+            check_client(co_await tunnel.stream().finish());
+            check_client(co_await tunnel.stream().finish());
             if (mode == 0) {
                 co_await read_greeting(tunnel);
             }

@@ -206,7 +206,7 @@ db_executor db_client::executor() const& {
     return state_->executor();
 }
 
-void db_client::request_stop() noexcept {
+void db_client::request_stop() & noexcept {
     state_->request_stop();
 }
 

@@ -534,17 +534,18 @@ void websocket_runtime_core::throw_interrupted(operation_abort_guard reason, con
     throw websocket_interruption(std::make_error_code(std::errc::operation_canceled), operation_name);
 }
 
-task<std::optional<websocket_message>> websocket_runtime_core::read(operation_options options, duplex_byte_lane* facade_lane) {
+task<tl::expected<std::optional<websocket_message>, std::error_code>> websocket_runtime_core::read(operation_options options, duplex_byte_lane* facade_lane) {
     require_current_worker();
     std::optional<lane_lease> facade_lease;
     if (facade_lane != nullptr) {
         facade_lease.emplace(facade_lane->claim_read("concurrent websocket reads are not supported"));
     }
     std::optional<operation_abort_guard> interrupted;
+    std::optional<std::error_code> io_error;
     {
         const read_guard_type active_read(*this);
         if (options.stop_token_.stop_requested()) {
-            throw_interrupted(operation_abort_guard::cancelled, "websocket read cancelled");
+            co_return tl::unexpected(std::make_error_code(std::errc::operation_canceled));
         }
         const operation_interrupt_registration interrupt_registration(*this, operation_lane::read, options);
         const duplex_read_check check_interrupt{this, &throw_if_read_interrupted_thunk};
@@ -604,7 +605,7 @@ task<std::optional<websocket_message>> websocket_runtime_core::read(operation_op
                 }
 
                 if (const auto* message = event->message()) {
-                    co_return *message;
+                    co_return std::optional<websocket_message>(*message);
                 }
                 if (event->ping() != nullptr) {
                     continue;
@@ -625,24 +626,33 @@ task<std::optional<websocket_message>> websocket_runtime_core::read(operation_op
                 }
                 throw std::logic_error("unexpected WebSocket protocol event");
             }
-        } catch (const websocket_interruption&) {
+        } catch (const websocket_interruption& error) {
             if (!read_interrupt_.has_value()) {
                 abort_transport(websocket_termination::aborted, transport_abort_mode::force);
-                throw;
+                io_error = error.code();
+            } else {
+                interrupted = read_interrupt_;
             }
-            interrupted = read_interrupt_;
+        } catch (const std::system_error& error) {
+            abort_transport(websocket_termination::io_error, transport_abort_mode::force);
+            io_error = error.code();
         } catch (...) {
             abort_transport(websocket_termination::aborted, transport_abort_mode::force);
             throw;
         }
     }
     if (interrupted.has_value()) {
-        throw_interrupted(*interrupted, "websocket read");
+        co_return tl::unexpected(std::make_error_code(*interrupted == operation_abort_guard::timed_out ? std::errc::timed_out : std::errc::operation_canceled));
+    }
+    if (io_error.has_value()) {
+        co_return tl::unexpected(*io_error);
     }
     if (protocol_.termination() == websocket_termination::eof) {
-        transport_.on_eof_before_close();
+        if (const auto eof_error = transport_.on_eof_before_close()) {
+            co_return tl::unexpected(eof_error);
+        }
     }
-    co_return std::nullopt;
+    co_return std::optional<websocket_message>{std::nullopt};
 }
 
 task<bool> websocket_runtime_core::read_more() {
@@ -725,19 +735,20 @@ task<bool> websocket_runtime_core::read_more() {
     co_return true;
 }
 
-task<void> websocket_runtime_core::write(websocket_opcode opcode, std::string_view payload_value, bool compress, websocket_write_extent extent, operation_options options) {
+task<tl::expected<void, std::error_code>> websocket_runtime_core::write(websocket_opcode opcode, std::string_view payload_value, bool compress, websocket_write_extent extent, operation_options options) {
     require_current_worker();
     return write_owned(opcode, payload_value, write_operation_lease_type(*this), compress, extent, std::move(options));
 }
 
-task<void> websocket_runtime_core::write_owned(websocket_opcode opcode, std::string_view payload_value, write_operation_lease_type write_lease, bool compress, websocket_write_extent extent, operation_options options) {
+task<tl::expected<void, std::error_code>> websocket_runtime_core::write_owned(websocket_opcode opcode, std::string_view payload_value, write_operation_lease_type write_lease, bool compress, websocket_write_extent extent, operation_options options) {
     require_current_worker();
     std::optional<operation_abort_guard> interrupted;
+    std::optional<std::error_code> io_error;
     {
         write_operation_lease_type active_write(std::move(write_lease));
         static_cast<void>(active_write);
         if (options.stop_token_.stop_requested()) {
-            throw_interrupted(operation_abort_guard::cancelled, "websocket write");
+            co_return tl::unexpected(std::make_error_code(std::errc::operation_canceled));
         }
         write_interrupt_.reset();
         const operation_interrupt_registration interrupt_registration(*this, operation_lane::write, options);
@@ -753,6 +764,12 @@ task<void> websocket_runtime_core::write_owned(websocket_opcode opcode, std::str
                 co_await flush_protocol_output_now();
                 borrowed_frame.release();
             }
+        } catch (const std::system_error& error) {
+            if (write_interrupt_.has_value()) {
+                interrupted = write_interrupt_;
+            } else {
+                io_error = error.code();
+            }
         } catch (...) {
             if (!write_interrupt_.has_value()) {
                 throw;
@@ -761,19 +778,24 @@ task<void> websocket_runtime_core::write_owned(websocket_opcode opcode, std::str
         }
     }
     if (interrupted.has_value()) {
-        throw_interrupted(*interrupted, "websocket write");
+        co_return tl::unexpected(std::make_error_code(*interrupted == operation_abort_guard::timed_out ? std::errc::timed_out : std::errc::operation_canceled));
     }
+    if (io_error.has_value()) {
+        co_return tl::unexpected(*io_error);
+    }
+    co_return tl::expected<void, std::error_code>{};
 }
 
-task<void> websocket_runtime_core::close(websocket_close_code code, std::string reason, operation_options operation) {
+task<tl::expected<void, std::error_code>> websocket_runtime_core::close(websocket_close_code code, std::string reason, operation_options operation) {
     require_current_worker();
     std::optional<operation_abort_guard> interrupted;
+    std::optional<std::error_code> io_error;
     bool handshake_timed_out = false;
     {
         const write_operation_lease_type active_write(*this);
         static_cast<void>(active_write);
         if (operation.stop_token_.stop_requested()) {
-            throw_interrupted(operation_abort_guard::cancelled, "websocket close");
+            co_return tl::unexpected(std::make_error_code(std::errc::operation_canceled));
         }
         write_interrupt_.reset();
         const operation_interrupt_registration interrupt_registration(*this, operation_lane::write, operation);
@@ -819,10 +841,18 @@ task<void> websocket_runtime_core::close(websocket_close_code code, std::string 
                 if (reading_) {
                     co_await reader_done_signal_.wait();
                 } else {
-                    (void)co_await read();
+                    const auto read_res = co_await read();
+                    if (!read_res) {
+                        io_error = read_res.error();
+                        break;
+                    }
                 }
             }
             handshake_timed_out = awaiting_peer_close && protocol_.termination() == websocket_termination::timeout;
+        } catch (const std::system_error& error) {
+            if (!write_interrupt_.has_value()) {
+                io_error = error.code();
+            }
         } catch (...) {
             if (!write_interrupt_.has_value()) {
                 throw;
@@ -831,15 +861,21 @@ task<void> websocket_runtime_core::close(websocket_close_code code, std::string 
         interrupted = write_interrupt_;
     }
     if (interrupted.has_value()) {
-        throw_interrupted(*interrupted, "websocket close");
+        co_return tl::unexpected(std::make_error_code(*interrupted == operation_abort_guard::timed_out ? std::errc::timed_out : std::errc::operation_canceled));
+    }
+    if (io_error.has_value()) {
+        co_return tl::unexpected(*io_error);
     }
     if (handshake_timed_out) {
         // The peer never answered: an inbound connection end, not a handler fault.
-        throw std::system_error(std::make_error_code(std::errc::timed_out), "websocket close handshake timed out");
+        co_return tl::unexpected(std::make_error_code(std::errc::timed_out));
     }
     if (protocol_.termination() == websocket_termination::eof) {
-        transport_.on_eof_before_close();
+        if (const auto eof_error = transport_.on_eof_before_close()) {
+            co_return tl::unexpected(eof_error);
+        }
     }
+    co_return tl::expected<void, std::error_code>{};
 }
 
 task<void> websocket_runtime_core::detach_and_drain_writes() {
@@ -993,10 +1029,9 @@ void websocket_runtime_core::close_stream() noexcept {
 task<void> finish_websocket_session(websocket_runtime& session, std::exception_ptr exception, const connection_failure_sink& connection_failure, std::string_view remote_address) {
     connection_failure.invoke(remote_address, exception);
     try {
-        if (exception != nullptr) {
-            co_await session.close({.code_ = websocket_close_status::internal_error, .reason_ = "internal server error"});
-        } else {
-            co_await session.close();
+        const auto close_res = exception != nullptr ? co_await session.close({.code_ = websocket_close_status::internal_error, .reason_ = "internal server error"}) : co_await session.close();
+        if (!close_res && !is_inbound_connection_end(close_res.error())) {
+            connection_failure.invoke(remote_address, std::make_exception_ptr(inbound_transport_error(close_res.error(), "websocket close failed")));
         }
     } catch (...) {
         connection_failure.invoke(remote_address, std::current_exception());
@@ -1030,7 +1065,7 @@ websocket websocket_runtime::open() & {
     return websocket(core_->open());
 }
 
-task<void> websocket_runtime::close(websocket_close_options options) & {
+task<tl::expected<void, std::error_code>> websocket_runtime::close(websocket_close_options options) & {
     core_->require_current_worker();
     return core_->attach_session_close(core_->close(options.code_, std::string(options.reason_.view())));
 }

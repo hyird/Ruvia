@@ -19,6 +19,7 @@
 #include <asio.hpp>
 #include <gtest/gtest.h>
 
+#include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
 #include "ruvia/asio_bridge.h"
@@ -56,28 +57,40 @@ class http1_websocket_routes final {
 public:
     ruvia::task<void> echo_all(ruvia::upgraded_context&, ruvia::websocket& ws) {
         while (auto m = co_await ws.read()) {
-            co_await ws.send_borrowed(*m);
+            if (!*m) {
+                break;
+            }
+            if (!(co_await ws.send_borrowed(**m))) {
+                co_return;
+            }
         }
     }
     ruvia::task<void> accept_only(ruvia::upgraded_context&, ruvia::websocket&) {
         co_return;
     }
     ruvia::task<void> fail_on_reset(ruvia::upgraded_context&, ruvia::websocket& ws) {
-        if (co_await ws.read()) {
+        if (const auto m = co_await ws.read(); m && *m) {
             throw std::system_error(asio::error::make_error_code(asio::error::connection_reset), "upstream");
         }
     }
     ruvia::task<void> write_with_pending_read(ruvia::upgraded_context& c, ruvia::websocket& ws) {
         ruvia::task_group writes(c.worker());
         writes.spawn([](ruvia::websocket& w) -> ruvia::task<void> {
-            co_await w.binary(std::string(stalled_payload_size, 'w'));
+            if (!(co_await w.binary(std::string(stalled_payload_size, 'w')))) {
+                co_return;
+            }
             for (std::size_t i = 1; i != fair_handoff_messages; ++i) {
-                co_await w.text("tick");
+                if (!(co_await w.text("tick"))) {
+                    co_return;
+                }
             }
         }(ws));
         std::exception_ptr err;
         try {
-            while (co_await ws.read()) {
+            while (const auto m = co_await ws.read()) {
+                if (!*m) {
+                    break;
+                }
             }
         } catch (...) {
             err = std::current_exception();
@@ -93,34 +106,45 @@ public:
             co_return;
         }
         for (int i = 0; i < 10; ++i) {
-            co_await ws.text("tick");
+            if (!(co_await ws.text("tick"))) {
+                co_return;
+            }
             if (co_await ruvia::sleep_for(c.worker(), 10ms) != ruvia::sleep_status::elapsed) {
                 co_return;
             }
         }
-        co_await ws.close();
+        (void)co_await ws.close();
     }
     ruvia::task<void> echo_send(ruvia::upgraded_context& c, ruvia::websocket& ws) {
         auto& o = *c.worker_state<std::shared_ptr<ws_obs>>();
         try {
             auto first = co_await ws.read();
-            auto echo = ws.send_borrowed(std::move(*first));
+            if (!first || !*first) {
+                o.failed_ = true;
+                co_return;
+            }
+            auto echo = ws.send_borrowed(std::move(**first));
             try {
                 (void)co_await ws.read();
             } catch (const std::logic_error&) {
                 o.send_read_rej_ = true;
             }
             try {
-                co_await ws.close();
+                (void)co_await ws.close();
             } catch (const std::logic_error&) {
                 o.send_close_rej_ = true;
             }
-            co_await std::move(echo);
+            if (!(co_await std::move(echo))) {
+                o.failed_ = true;
+                co_return;
+            }
             (void)ws.send_borrowed(ruvia::websocket_message::borrow(ruvia::websocket_opcode::text, "dropped"));
             std::optional<ruvia::websocket_message> second;
             ruvia::task_group reads(c.worker());
             reads.spawn([](ruvia::websocket& w, std::optional<ruvia::websocket_message>& out) -> ruvia::task<void> {
-                out = co_await w.read();
+                if (auto res = co_await w.read()) {
+                    out = std::move(*res);
+                }
             }(ws, second));
             try {
                 (void)ws.send_borrowed(ruvia::websocket_message::borrow(ruvia::websocket_opcode::text, "overlap"));
@@ -128,8 +152,12 @@ public:
                 o.send_during_read_rej_ = true;
             }
             co_await reads.join();
-            co_await ws.send_borrowed(std::move(*second));
-            o.send_done_ = !(co_await ws.read());
+            if (!second || !(co_await ws.send_borrowed(std::move(*second)))) {
+                o.failed_ = true;
+                co_return;
+            }
+            const auto eof = co_await ws.read();
+            o.send_done_ = eof.has_value() && !eof->has_value();
         } catch (...) {
             o.failed_ = true;
         }
@@ -137,7 +165,9 @@ public:
     ruvia::task<void> close_exclusively(ruvia::upgraded_context& c, ruvia::websocket& ws) {
         auto& o = *c.worker_state<std::shared_ptr<ws_obs>>();
         ruvia::task_group closing(c.worker());
-        closing.spawn(ws.close());
+        closing.spawn([](ruvia::websocket& w) -> ruvia::task<void> {
+            (void)co_await w.close();
+        }(ws));
         unsigned rej = 0;
         const auto check = [&](auto op) -> ruvia::task<void> {
             try {
@@ -165,25 +195,28 @@ public:
             payload.assign("changed");
             (void)ws.text("discarded");
             ruvia::task_group reads(c.worker()), writes(c.worker());
-            reads.spawn([](ruvia::task<std::optional<ruvia::websocket_message>> r, ws_obs& ob) -> ruvia::task<void> {
+            reads.spawn([](ruvia::task<tl::expected<std::optional<ruvia::websocket_message>, std::error_code>> r, ws_obs& ob) -> ruvia::task<void> {
                 const auto f = co_await std::move(r);
-                ob.first_msg_ = f && f->text() == "hi";
+                ob.first_msg_ = f && *f && (*f)->text() == "hi";
             }(std::move(r1), o));
             try {
                 (void)co_await ws.read();
             } catch (const std::logic_error&) {
                 o.read_ov_ = true;
             }
-            writes.spawn(std::move(w1));
+            writes.spawn([](ruvia::task<tl::expected<void, std::error_code>> w) -> ruvia::task<void> {
+                (void)co_await std::move(w);
+            }(std::move(w1)));
             try {
-                co_await ws.ping("ov");
+                (void)co_await ws.ping("ov");
             } catch (const std::logic_error&) {
                 o.write_ov_ = true;
             }
             co_await writes.join();
             co_await reads.join();
-            co_await std::move(w2);
-            o.eof_ = !(co_await std::move(r2));
+            (void)co_await std::move(w2);
+            const auto eof = co_await std::move(r2);
+            o.eof_ = eof.has_value() && !eof->has_value();
         } catch (...) {
             o.failed_ = true;
         }
@@ -569,10 +602,10 @@ public:
     ruvia::task<void> tunnel(ruvia::upgraded_context& c, ruvia::http_tunnel& t) {
         auto& o = *c.worker_state<std::shared_ptr<tunnel_obs>>();
         if (o.finish_first_) {
-            co_await t.finish();
+            ruvia::http_client_test::check_client(co_await t.finish());
         }
         std::optional<std::string> retained;
-        while (auto b = co_await t.read()) {
+        while (auto b = ruvia::http_client_test::unwrap_client(co_await t.read())) {
             {
                 std::lock_guard lock(o.mutex_);
                 o.bytes_.append(reinterpret_cast<const char*>(b->data()), b->size());
@@ -581,12 +614,12 @@ public:
                 retained.emplace(reinterpret_cast<const char*>(b->data()), b->size());
             }
             if (!o.finish_first_) {
-                co_await t.write(*b);
+                ruvia::http_client_test::check_client(co_await t.write(*b));
             }
             o.stable_ = o.stable_ && retained->find_first_not_of('t') == std::string_view::npos;
         }
         o.ended_ = true;
-        co_await t.finish();
+        ruvia::http_client_test::check_client(co_await t.finish());
     }
     ruvia::task<ruvia::http_response> hints(ruvia::buffered_context& c) {
         std::string link("</asset>; rel=preload");

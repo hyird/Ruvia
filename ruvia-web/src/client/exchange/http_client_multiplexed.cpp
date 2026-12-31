@@ -239,7 +239,7 @@ void multiplexed_client_stream::receive(http_stream_response_head_event& event) 
 void multiplexed_client_stream::receive(http_stream_data_event& event) {
     auto credit = std::move(event).take_credit();
     if (!response_.append_received_data_event(event)) {
-        throw http_client_error(make_error_code(http_client_errc::response_too_large), "HTTP response exceeds byte budget");
+        throw client_failure_exception(make_error_code(http_client_errc::response_too_large), "HTTP response exceeds byte budget");
     }
     if (!response_.collecting_wire_body() && credit.valid()) {
         if (credit_) {
@@ -264,7 +264,7 @@ void multiplexed_client_stream::receive(http_stream_message_end_event& event) {
 void multiplexed_client_stream::receive(const http_stream_tunnel_end_event&) {
     auto* const tunnel = response_.accepted_tunnel();
     if (!tunnel) {
-        throw http_client_error(make_error_code(http_client_errc::protocol_error), "unexpected HTTP tunnel end");
+        throw client_failure_exception(make_error_code(http_client_errc::protocol_error), "unexpected HTTP tunnel end");
     }
     tunnel->receive_ended_ = true;
     deadlines_.on_receive_complete();

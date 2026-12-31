@@ -74,7 +74,7 @@ namespace ruvia::detail {
 namespace {
 void throw_if_abandoned(const http_client_response_state& state_value) {
     if (state_value.flags_.abandoned_) {
-        throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP request abandoned before transport admission");
+        throw client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP request abandoned before transport admission");
     }
 }
 
@@ -83,7 +83,7 @@ void throw_if_abandoned(const http_client_response_state& state_value) {
 // the connection and its route remain usable for other requests.
 void prepare_websocket_fallback(const http_client_request_storage& request, bool has_alternative, http_client_exchange_control_state& exchange, client_exchange_deadline_tracker& deadlines) {
     if (!request.websocket() || !has_alternative) {
-        throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "peer did not enable Extended CONNECT");
+        throw client_failure_exception(make_error_code(http_client_errc::protocol_unavailable), "peer did not enable Extended CONNECT");
     }
     exchange.prepare_retry();
     deadlines.begin_acquire();
@@ -256,10 +256,10 @@ task<void> http_client_pool::prepare_tls(const operation_deadline& timeout, stop
     }
     require_open();
     if (cancellation.stop_requested()) {
-        throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP TLS preparation cancelled");
+        throw client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP TLS preparation cancelled");
     }
     if (timeout.expired()) {
-        throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP TLS preparation deadline expired");
+        throw client_failure_exception(std::make_error_code(std::errc::timed_out), "HTTP TLS preparation deadline expired");
     }
     if (failure) {
         std::rethrow_exception(failure);
@@ -420,8 +420,8 @@ task<tl::expected<http_client_tunnel_result, http_client_failure>> http_client_p
         }
         state_value.release_mode();
         co_return http_client_tunnel_result(std::move(response));
-    } catch (const http_client_error& error) {
-        co_return tl::unexpected(http_client_failure::from_error(error));
+    } catch (client_failure_exception& error) {
+        co_return tl::unexpected(std::move(error).take_failure());
     }
 }
 
@@ -443,8 +443,8 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_pool::
         spawn_request(std::move(request), std::move(options), state_value);
         co_await state_value.await_head("HTTP client request failed before the response head");
         co_return response;
-    } catch (const http_client_error& error) {
-        co_return tl::unexpected(http_client_failure::from_error(error));
+    } catch (client_failure_exception& error) {
+        co_return tl::unexpected(std::move(error).take_failure());
     }
 }
 
@@ -455,7 +455,7 @@ task<void> http_client_pool::execute_into(http_client_request_storage request, o
         try {
             throw_if_abandoned(*state_value);
             if (!request.is_tunnel() && http_request_head_view{.method_ = request.method()}.kind() != http_request_head_kind::regular) {
-                throw http_client_error(make_error_code(http_client_errc::invalid_request), "CONNECT requires the tunnel request entry");
+                throw client_failure_exception(make_error_code(http_client_errc::invalid_request), "CONNECT requires the tunnel request entry");
             }
             request.resolve_route(config_);
         } catch (...) {
@@ -476,7 +476,7 @@ task<void> http_client_pool::execute_into(http_client_request_storage request, o
         const stop_token& cancellation = linked->options().stop_token_;
         if (requests_buffered_ >= config_.max_buffered_requests_) {
             ++failed_requests_;
-            throw http_client_error(make_error_code(http_client_errc::queue_full), "HTTP client request buffer is full");
+            throw client_failure_exception(make_error_code(http_client_errc::queue_full), "HTTP client request buffer is full");
         }
         ++requests_buffered_;
         request_admission admission{*this};
@@ -496,7 +496,7 @@ task<void> http_client_pool::execute_into(http_client_request_storage request, o
                                                                 });
             const auto& versions = request.route().versions_;
             if (request.is_upgrade() && !versions.http1_) {
-                throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "HTTP Upgrade requires HTTP/1.1");
+                throw client_failure_exception(make_error_code(http_client_errc::protocol_unavailable), "HTTP Upgrade requires HTTP/1.1");
             }
 #ifdef RUVIA_ENABLE_HTTP3
             const bool try_http3 = versions.http3_ && ((!versions.http1_ && !versions.http2_) || (!request.is_upgrade() && advertisement_inbox_.has_alt_svc()));
@@ -519,9 +519,9 @@ task<void> http_client_pool::execute_into(http_client_request_storage request, o
         auto failure = std::current_exception();
         try {
             throw;
-        } catch (const http_client_error& error) {
+        } catch (const client_failure_exception& error) {
             try {
-                failure = std::make_exception_ptr(state_value->make_response_error(error.code(), error.what(), error.status()));
+                failure = std::make_exception_ptr(state_value->make_response_error(error.code(), error.failure().message(), error.failure().status()));
             } catch (...) {
                 failure = std::current_exception();
             }
@@ -543,7 +543,7 @@ task<void> http_client_pool::execute_into(http_client_request_storage request, o
 
 void http_client_pool::require_accepting() const {
     if (background_joined_) {
-        throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client pool is retired", std::nullopt, nullptr, false);
+        throw client_failure_exception(make_error_code(http_client_errc::closing), "HTTP client pool is retired", std::nullopt, nullptr, false);
     }
 }
 
@@ -555,7 +555,7 @@ void http_client_pool::require_fixed_dial() const {
 
 void http_client_pool::require_open() const {
     if (closing_) {
-        throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client pool is closed");
+        throw client_failure_exception(make_error_code(http_client_errc::closing), "HTTP client pool is closed");
     }
 }
 
@@ -663,7 +663,7 @@ bool http_client_pool::close_least_recent_idle(std::optional<http_client_idle_ki
 
 bool http_client_pool::admits_new_connection() noexcept {
     const auto& max_open = config_.connection_limits_.max_open_;
-    if (!max_open || open_connections_ < *max_open) {
+    if (!max_open || open_connections_ < max_open->value()) {
         return true;
     }
     const bool reclaiming = any_connection([](const auto& owner) noexcept {
@@ -814,7 +814,7 @@ task<void> http_client_pool::execute_tcp_request(const http_client_request_stora
                 if (prefers_http11() && co_await execute_http1(connection, request, deadlines, stop, state_value, connection.generation_)) {
                     co_return;
                 }
-                throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "upstream renegotiated the protocol repeatedly");
+                throw client_failure_exception(make_error_code(http_client_errc::protocol_unavailable), "upstream renegotiated the protocol repeatedly");
             case http2_exchange_result::extended_connect_unavailable:
                 prepare_websocket_fallback(request, offer == client_alpn::negotiate, ex, deadlines);
                 offer = client_alpn::http11;
@@ -827,7 +827,7 @@ task<void> http_client_pool::execute_tcp_request(const http_client_request_stora
 task<bool> http_client_pool::execute_http1(http_client_connection& connection_value, const http_client_request_storage& request, client_exchange_deadline_tracker& deadlines, stop_token stop_token_value, http_client_response_state& state_value, std::optional<std::uint64_t> connected_http1_generation) {
     const bool must_buffer = connection_value.http1_operations_ != 0;
     if (must_buffer && requests_buffered_ >= config_.max_buffered_requests_) {
-        throw http_client_error(make_error_code(http_client_errc::queue_full), "HTTP client request buffer is full");
+        throw client_failure_exception(make_error_code(http_client_errc::queue_full), "HTTP client request buffer is full");
     }
     ++connection_value.http1_operations_;
     if (must_buffer) {
@@ -1047,65 +1047,83 @@ task<bool> http_client_pool::execute_http3(const http_client_request_storage& re
     co_return false;
 }
 
-task<std::optional<http_tunnel_input>> http_client_pool::read_http3_tunnel_input(http_client_response pin, operation_options operation) {
+task<tl::expected<std::optional<http_tunnel_input>, std::error_code>> http_client_pool::read_http3_tunnel_input(http_client_response pin, operation_options operation) {
     auto& state = *pin.state_;
     auto lane = acquire_lane(state.flags_.body_operation_active_, "HTTP/3 tunnel input is already active");
-    const http_client_operation_interruption interruption(state, http_client_operation_lane::read, operation);
-    for (;;) {
-        state.release_consumed_body_prefix();
-        if (state.body_.offset_ < state.body_.buffered_.size()) {
-            http_tunnel_input result{state.body_.buffered_.take_string_from(state.body_.offset_), false};
-            state.body_.offset_ = 0;
-            state.shrink_body_in_flight();
-            state.notify_producer_space();
-            co_return result;
-        }
-        if (state.body_.pending_offset_ < state.body_.pending_.size()) {
-            http_tunnel_input result{state.body_.pending_.take_string_from(state.body_.pending_offset_), false};
-            state.body_.pending_offset_ = 0;
-            state.shrink_body_in_flight();
-            state.release_response_credit();
-            co_return result;
-        }
-        if (auto* const tunnel = state.tunnel()) {
-            if (auto payload = tunnel->take_http3_datagram()) {
-                co_return http_tunnel_input{std::move(*payload), true};
+    try {
+        const http_client_operation_interruption interruption(state, http_client_operation_lane::read, operation);
+        for (;;) {
+            state.release_consumed_body_prefix();
+            if (state.body_.offset_ < state.body_.buffered_.size()) {
+                http_tunnel_input result{state.body_.buffered_.take_string_from(state.body_.offset_), false};
+                state.body_.offset_ = 0;
+                state.shrink_body_in_flight();
+                state.notify_producer_space();
+                if (auto* const tunnel = state.tunnel()) {
+                    tunnel->bytes_received_ += result.bytes_.size();
+                }
+                co_return std::optional<http_tunnel_input>{std::move(result)};
             }
+            if (state.body_.pending_offset_ < state.body_.pending_.size()) {
+                http_tunnel_input result{state.body_.pending_.take_string_from(state.body_.pending_offset_), false};
+                state.body_.pending_offset_ = 0;
+                state.shrink_body_in_flight();
+                state.release_response_credit();
+                if (auto* const tunnel = state.tunnel()) {
+                    tunnel->bytes_received_ += result.bytes_.size();
+                }
+                co_return std::optional<http_tunnel_input>{std::move(result)};
+            }
+            if (auto* const tunnel = state.tunnel()) {
+                if (auto payload = tunnel->take_http3_datagram()) {
+                    tunnel->bytes_received_ += payload->size();
+                    co_return std::optional<http_tunnel_input>{http_tunnel_input{std::move(*payload), true}};
+                }
+            }
+            state.rethrow_response_failure();
+            if (state.flags_.pool_closed_ || state.flags_.abandoned_) {
+                co_return tl::unexpected(make_error_code(http_client_errc::closing));
+            }
+            if (state.receive_complete()) {
+                co_return std::optional<http_tunnel_input>{std::nullopt};
+            }
+            if (state.pool_ == nullptr) {
+                co_return tl::unexpected(make_error_code(http_client_errc::closing));
+            }
+            state.throw_if_read_interrupted();
+            co_await state.body_signal_.wait();
         }
-        state.rethrow_response_failure();
-        if (state.flags_.pool_closed_ || state.flags_.abandoned_) {
-            throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 tunnel input closed");
-        }
-        if (state.receive_complete()) {
-            co_return std::nullopt;
-        }
-        if (state.pool_ == nullptr) {
-            throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 tunnel input closed");
-        }
-        state.throw_if_read_interrupted();
-        co_await state.body_signal_.wait();
+    } catch (const client_failure_exception& error) {
+        co_return tl::unexpected(error.code());
     }
 }
 
-task<bool> http_client_pool::send_http3_datagram(http_client_response pin, std::string_view payload, operation_options operation) {
+task<tl::expected<bool, std::error_code>> http_client_pool::send_http3_datagram(http_client_response pin, std::string_view payload, operation_options operation) {
     auto& state = *pin.state_;
     auto* const tunnel = state.tunnel();
     if (tunnel == nullptr || !tunnel->accepted_ || state.pool_ == nullptr || state.flags_.pool_closed_ || state.flags_.abandoned_ || tunnel->output_.stopped_ || tunnel->output_.ended_ || tunnel->output_.end_requested_) {
-        throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 tunnel output closed");
+        co_return tl::unexpected(make_error_code(http_client_errc::closing));
     }
     auto* const connection_value = state.bound_stream<http3_client_stream>() ? state.pool_->find_http3_connection(state) : nullptr;
     if (connection_value == nullptr) {
-        throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 tunnel output closed");
+        co_return tl::unexpected(make_error_code(http_client_errc::closing));
     }
     auto lane = acquire_lane(tunnel->output_.operation_active_, "HTTP/3 tunnel output is already active");
-    const http_client_operation_interruption interruption(state, http_client_operation_lane::output, operation);
     try {
-        const bool sent = co_await connection_value->send_datagram(state, std::as_bytes(std::span(payload.data(), payload.size())));
-        state.throw_if_output_interrupted();
-        co_return sent;
-    } catch (...) {
-        state.throw_if_output_interrupted();
-        throw;
+        const http_client_operation_interruption interruption(state, http_client_operation_lane::output, operation);
+        try {
+            const bool sent = co_await connection_value->send_datagram(state, std::as_bytes(std::span(payload.data(), payload.size())));
+            state.throw_if_output_interrupted();
+            if (sent) {
+                tunnel->bytes_sent_ += payload.size();
+            }
+            co_return sent;
+        } catch (...) {
+            state.throw_if_output_interrupted();
+            throw;
+        }
+    } catch (const client_failure_exception& error) {
+        co_return tl::unexpected(error.code());
     }
 }
 
@@ -1113,13 +1131,13 @@ task<tl::expected<void, http_client_failure>> http_client_pool::migrate_http3(st
     try {
         self->require_accepting();
         if (self->closing_) {
-            throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client pool is closed", std::nullopt, nullptr, false);
+            co_return tl::unexpected(http_client_failure(make_error_code(http_client_errc::closing), "HTTP client pool is closed", std::nullopt, nullptr, false));
         }
         const auto timeout = operation_deadline(self->config_.connect_timeout_).constrained_by(options.timeout_);
         const linked_operation_options linked(options, host_stop);
         const stop_token& cancellation = linked.options().stop_token_;
         if (cancellation.stop_requested()) {
-            throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP/3 migration cancelled", std::nullopt, nullptr, false);
+            co_return tl::unexpected(http_client_failure(std::make_error_code(std::errc::operation_canceled), "HTTP/3 migration cancelled", std::nullopt, nullptr, false));
         }
         std::vector<std::pair<std::size_t, std::uint64_t>> active;
         const auto& owners = self->http3_connections_.owners();
@@ -1136,11 +1154,11 @@ task<tl::expected<void, http_client_failure>> http_client_pool::migrate_http3(st
             }
         }
         if (!migrated) {
-            throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "no active HTTP/3 connection to migrate", std::nullopt, nullptr, false);
+            co_return tl::unexpected(http_client_failure(make_error_code(http_client_errc::protocol_unavailable), "no active HTTP/3 connection to migrate", std::nullopt, nullptr, false));
         }
         co_return tl::expected<void, http_client_failure>{};
-    } catch (const http_client_error& error) {
-        co_return tl::unexpected(http_client_failure::from_error(error));
+    } catch (client_failure_exception& error) {
+        co_return tl::unexpected(std::move(error).take_failure());
     }
 }
 #endif
@@ -1148,10 +1166,7 @@ task<tl::expected<void, http_client_failure>> http_client_pool::migrate_http3(st
 http_client_worker_limits::http_client_worker_limits(const http_client_worker_config& config) :
     max_idle_http1_(config.max_idle_http1_),
     max_idle_multiplexed_(config.max_idle_multiplexed_),
-    max_dns_refreshes_(config.max_concurrent_dns_refreshes_) {
-    if (max_dns_refreshes_ == 0) {
-        throw std::invalid_argument("HTTP client DNS refresh concurrency must be greater than zero");
-    }
+    max_dns_refreshes_(config.max_concurrent_dns_refreshes_.value()) {
 }
 
 void http_client_worker_limits::enforce_idle_limits() noexcept {
@@ -1253,18 +1268,18 @@ std::string_view http_client_error_message(std::error_code code) noexcept {
 
 void throw_http_client_abort(client_abort_reason reason) {
     const auto code = http_client_abort_error(reason);
-    throw http_client_error(code, http_client_error_message(code));
+    throw client_failure_exception(code, http_client_error_message(code));
 }
 
 void throw_http_client_wait_failure(wait_status status, std::string_view operation) {
     switch (status) {
         case wait_status::timed_out:
-            throw http_client_error(std::make_error_code(std::errc::timed_out), std::string(operation).append(" timed out"));
+            throw client_failure_exception(std::make_error_code(std::errc::timed_out), std::string(operation).append(" timed out"));
         case wait_status::cancelled:
-            throw http_client_error(std::make_error_code(std::errc::operation_canceled), std::string(operation).append(" cancelled"));
+            throw client_failure_exception(std::make_error_code(std::errc::operation_canceled), std::string(operation).append(" cancelled"));
         case wait_status::closed:
         case wait_status::worker_stopping:
-            throw http_client_error(make_error_code(http_client_errc::closing), http_client_error_message(make_error_code(http_client_errc::closing)));
+            throw client_failure_exception(make_error_code(http_client_errc::closing), http_client_error_message(make_error_code(http_client_errc::closing)));
         case wait_status::value:
             break;
     }
@@ -1274,7 +1289,7 @@ void throw_http_client_wait_failure(wait_status status, std::string_view operati
 std::optional<std::error_code> http_client_failure_code(const std::exception_ptr& failure) noexcept {
     try {
         std::rethrow_exception(failure);
-    } catch (const http_client_error& error) {
+    } catch (const client_failure_exception& error) {
         return error.code();
     } catch (...) {
         return std::nullopt;

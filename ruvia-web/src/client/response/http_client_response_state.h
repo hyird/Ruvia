@@ -49,6 +49,30 @@ class operation_deadline;
 
 namespace ruvia::detail {
 
+// Internal exception carrier inside ruvia-web/src/client/; caught at every
+// public tl::expected<..., http_client_failure> or tl::expected<..., std::error_code>
+// boundary so no custom client exception escapes public APIs.
+class client_failure_exception final : public std::system_error {
+public:
+    client_failure_exception(std::error_code code, std::string_view message, std::optional<http_status_code> status = std::nullopt, const http_client_connection_info* connection = nullptr, bool request_written = true, std::size_t redirect_hops = 0) :
+        std::system_error(code, std::string(message)),
+        failure_(code, message, status, connection, request_written, redirect_hops) {}
+
+    explicit client_failure_exception(http_client_failure failure) :
+        std::system_error(failure.code(), std::string(failure.message())),
+        failure_(std::move(failure)) {}
+
+    [[nodiscard]] const http_client_failure& failure() const& noexcept {
+        return failure_;
+    }
+    [[nodiscard]] http_client_failure take_failure() && noexcept {
+        return std::move(failure_);
+    }
+
+private:
+    http_client_failure failure_;
+};
+
 class response_stream_channel;
 class client_request_policy;
 class http_client_content_decoder;
@@ -432,17 +456,20 @@ public:
     bool udp_;
     bool accepted_{};
     bool receive_ended_{};
+    std::uint64_t bytes_received_{0};
+    std::uint64_t bytes_sent_{0};
     http_tunnel stream_;
 
 private:
-    static task<std::optional<std::span<const std::byte>>> read(void* target, operation_options operation);
-    static task<std::optional<std::span<const std::byte>>> read_pinned(http_client_response pin, operation_options operation);
-    static task<void> write(void* target, outbound_bytes&& bytes, operation_options operation);
-    static task<void> finish(void* target, operation_options operation);
+    static task<tl::expected<std::optional<std::span<const std::byte>>, std::error_code>> read(void* target, operation_options operation);
+    static task<tl::expected<std::optional<std::span<const std::byte>>, std::error_code>> read_pinned(http_client_response pin, operation_options operation);
+    static task<tl::expected<void, std::error_code>> write(void* target, outbound_bytes&& bytes, operation_options operation);
+    static task<tl::expected<void, std::error_code>> finish(void* target, operation_options operation);
     static void abort(void* target, bool malformed) noexcept;
+    static http_tunnel::status_snapshot status(const void* target) noexcept;
 #ifdef RUVIA_ENABLE_HTTP3
-    static task<std::optional<http_tunnel_input>> read_datagram(void* target, operation_options operation);
-    static task<bool> write_datagram(void* target, std::string_view bytes, operation_options operation);
+    static task<tl::expected<std::optional<http_tunnel_input>, std::error_code>> read_datagram(void* target, operation_options operation);
+    static task<tl::expected<bool, std::error_code>> write_datagram(void* target, std::string_view bytes, operation_options operation);
 #endif
 };
 
@@ -677,7 +704,7 @@ public:
     [[nodiscard]] const http_client_connection_info* bound_connection_info() const noexcept {
         return head_.connection_info_.id_ != 0 ? &head_.connection_info_ : nullptr;
     }
-    [[nodiscard]] http_client_error make_response_error(std::error_code code, std::string_view message, std::optional<http_status_code> status = std::nullopt) const;
+    [[nodiscard]] client_failure_exception make_response_error(std::error_code code, std::string_view message, std::optional<http_status_code> status = std::nullopt) const;
     [[nodiscard]] bool read_interrupted() const noexcept {
         return read_operation_ != nullptr && read_operation_->interrupted();
     }

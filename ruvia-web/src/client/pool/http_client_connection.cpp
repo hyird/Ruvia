@@ -376,14 +376,14 @@ task<bool> http_client_connection::ensure_connected(client_exchange_deadline_tra
     } publication{pool_};
     const auto connect_lease_value = std::move(acquired).take_value();
     if (response.flags_.abandoned_) {
-        throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP response was abandoned");
+        throw client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP response was abandoned");
     }
     end_idle();
     if (address_retired_ && protocol_ != protocol_type::http2) {
         close();
     }
     if (retired_) {
-        throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client connection is retired");
+        throw client_failure_exception(make_error_code(http_client_errc::closing), "HTTP client connection is retired");
     }
     if (connected_) {
 #ifdef RUVIA_ENABLE_HTTP2
@@ -405,7 +405,7 @@ task<bool> http_client_connection::ensure_connected(client_exchange_deadline_tra
         }
     }
     if (stop_token_value.stop_requested()) {
-        throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP client connect cancelled");
+        throw client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP client connect cancelled");
     }
 #ifdef RUVIA_ENABLE_HTTP2
     if (http2_.running() || !http2_streams_.empty()) {
@@ -414,7 +414,7 @@ task<bool> http_client_connection::ensure_connected(client_exchange_deadline_tra
         }
         co_await wait_for_http2_session_stop(deadlines.active_deadline(), stop_token_value, response);
         if (retired_) {
-            throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client connection is retired");
+            throw client_failure_exception(make_error_code(http_client_errc::closing), "HTTP client connection is retired");
         }
     }
 #endif
@@ -467,7 +467,7 @@ task<bool> http_client_connection::ensure_connected(client_exchange_deadline_tra
     if (transport_.secure()) {
         const auto alpn = transport_.alpn();
         if (alpn_ == client_alpn::http2 && alpn != "h2") {
-            throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "upstream did not negotiate HTTP/2");
+            throw client_failure_exception(make_error_code(http_client_errc::protocol_unavailable), "upstream did not negotiate HTTP/2");
         }
         protocol_ = alpn == "h2" ? protocol_type::http2 : protocol_type::http1;
     } else {
@@ -488,7 +488,7 @@ task<bool> http_client_connection::ensure_connected(client_exchange_deadline_tra
             case http2_client_session_start_status::transport_failed:
                 throw_http_client_transport_error(started.transport_, "upstream closed during HTTP/2 preface");
             case http2_client_session_start_status::protocol_failed:
-                throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid HTTP/2 connection preface");
+                throw client_failure_exception(make_error_code(http_client_errc::protocol_error), "invalid HTTP/2 connection preface");
         }
     }
     // ALPN may transfer this request to either protocol's admission queue.

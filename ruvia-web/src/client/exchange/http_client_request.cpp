@@ -348,7 +348,7 @@ void http_client_request_storage::resolve_route(const http_client_config_storage
 }
 
 client_request_policy::client_request_policy(const http_client_config& config, const http_client_origin_spec& spec) :
-    user_agent_(config.user_agent_.view()) {
+    user_agent_(config.user_agent_) {
     const bool retain = config.received_cookies_ == http_client_received_cookie_policy::retain_and_send;
     if (!retain && config.cookies_.empty()) {
         return;
@@ -356,11 +356,13 @@ client_request_policy::client_request_policy(const http_client_config& config, c
     // Charge only the final values, in first occurrence order. The jar
     // validates each surviving pair, so check only displaced values here.
     std::vector<http_header_view> distinct;
-    distinct.reserve((std::min)(config.cookies_.size(), config.max_cookies_));
+    const auto max_cookies = config.max_cookies_.value();
+    const auto max_cookie_bytes = config.max_cookie_bytes_.value();
+    distinct.reserve((std::min)(config.cookies_.size(), max_cookies));
     for (const auto& cookie : config.cookies_) {
         const auto previous = std::ranges::find(distinct, cookie.name(), &http_header_view::name);
         if (previous == distinct.end()) {
-            if (distinct.size() == config.max_cookies_) {
+            if (distinct.size() == max_cookies) {
                 throw std::invalid_argument("configured HTTP client cookies exceed the client cookie limit");
             }
             distinct.emplace_back(cookie.name(), cookie.value());
@@ -371,7 +373,7 @@ client_request_policy::client_request_policy(const http_client_config& config, c
             *previous = http_header_view{cookie.name(), cookie.value()};
         }
     }
-    auto& jar = cookies_.emplace<http_cookie_jar>(*spec.origin_, http_cookie_jar_options{.max_cookies_ = config.max_cookies_, .max_cookie_bytes_ = config.max_cookie_bytes_});
+    auto& jar = cookies_.emplace<http_cookie_jar>(*spec.origin_, http_cookie_jar_options{.max_cookies_ = max_cookies, .max_cookie_bytes_ = max_cookie_bytes});
     for (const auto& cookie : distinct) {
         jar.set_cookie(cookie.name(), cookie.value());
     }
@@ -496,7 +498,7 @@ void append_query_component(std::string& output, std::string_view value) {
 }
 
 void validate_tunnel_policy(const http_client_tunnel_config& config, const char* message) {
-    if (config.max_chunk_bytes_ == 0 || config.max_chunk_bytes_ > default_max_buffered_body_bytes || (config.idle_timeout_ && config.idle_timeout_->value().count() <= 0)) {
+    if (config.max_chunk_bytes_.value() > default_max_buffered_body_bytes || (config.idle_timeout_ && config.idle_timeout_->value().count() <= 0)) {
         throw std::invalid_argument(message);
     }
 }
@@ -673,10 +675,10 @@ namespace {
     }
     const auto require_live_observer = [&]() {
         if (total.expired()) {
-            throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP redirect policy deadline expired", std::nullopt, &response.connection_info(), true, redirects);
+            throw detail::client_failure_exception(std::make_error_code(std::errc::timed_out), "HTTP redirect policy deadline expired", std::nullopt, &response.connection_info(), true, redirects);
         }
         if (cancellation.token().stop_requested()) {
-            throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP redirect policy cancelled", std::nullopt, &response.connection_info(), true, redirects);
+            throw detail::client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP redirect policy cancelled", std::nullopt, &response.connection_info(), true, redirects);
         }
     };
     require_live_observer();
@@ -714,7 +716,7 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
             } else {
                 request.client_.registration_.require_active();
                 if (total.expired()) {
-                    throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP redirect deadline expired", std::nullopt, nullptr, redirects != 0, redirects);
+                    throw detail::client_failure_exception(std::make_error_code(std::errc::timed_out), "HTTP redirect deadline expired", std::nullopt, nullptr, redirects != 0, redirects);
                 }
                 request.client_.options_.timeout_ = total.timeout();
                 const bool last_hop = redirects == request.max_redirects_;
@@ -754,7 +756,7 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
 
             const auto location_lookup = response.unique_header("location");
             if (location_lookup.status_ == unique_lookup_status::repeated) {
-                throw http_client_error(make_error_code(http_client_errc::protocol_error), "repeated redirect Location", std::nullopt, &response.connection_info(), true, redirects);
+                throw detail::client_failure_exception(make_error_code(http_client_errc::protocol_error), "repeated redirect Location", std::nullopt, &response.connection_info(), true, redirects);
             }
             if (location_lookup.status_ == unique_lookup_status::absent) {
                 co_return response;
@@ -847,8 +849,8 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
                 request.client_.pool_ = request.client_.pool_owner_.get();
             }
         }
-    } catch (const http_client_error& error) {
-        co_return tl::unexpected(http_client_failure::from_error(error));
+    } catch (detail::client_failure_exception& error) {
+        co_return tl::unexpected(std::move(error).take_failure());
     }
 }
 
@@ -857,7 +859,7 @@ void http_client_request::require_upload(const http_client_upload_config& config
         throw std::invalid_argument("streamed upload cannot also have a buffered body");
     }
     client_.registration_.require_active();
-    if (config.max_chunk_bytes_ == 0 || config.continue_timeout_.value() <= std::chrono::milliseconds::zero() || (config.expectation_ != http_client_request_expectation::none && config.expectation_ != http_client_request_expectation::continue_)) {
+    if (config.continue_timeout_.value() <= std::chrono::milliseconds::zero() || (config.expectation_ != http_client_request_expectation::none && config.expectation_ != http_client_request_expectation::continue_)) {
         throw std::invalid_argument("streaming upload requires a bodyless head and valid upload policy");
     }
 }
@@ -888,8 +890,8 @@ task<tl::expected<http_client_exchange, http_client_failure>> http_client_reques
             storage.set_headers(std::move(request.headers_));
         }
         co_return pool.open_request(std::move(storage), config, std::move(options), std::move(redirect));
-    } catch (const http_client_error& error) {
-        co_return tl::unexpected(http_client_failure::from_error(error));
+    } catch (detail::client_failure_exception& error) {
+        co_return tl::unexpected(std::move(error).take_failure());
     }
 }
 
@@ -987,68 +989,69 @@ task<tl::expected<void, http_client_failure>> http_executor::migrate(ip_address,
 
 namespace {
 
-[[nodiscard]] task<tl::expected<std::vector<ip_address>, http_client_failure>> resolve_dns_owned(worker_ref worker, std::string host, operation_options options, std::shared_ptr<detail::http_client_pool> pool = nullptr, stop_token call_stop = {}, stop_token host_stop = {}) {
+[[nodiscard]] task<tl::expected<std::vector<ip_address>, http_client_failure>> resolve_dns_owned(worker_ref worker, std::string host, operation_options options, std::shared_ptr<detail::http_client_pool> pool, stop_token call_stop, stop_token host_stop) {
     if (!worker.is_current()) {
         throw std::logic_error("DNS resolution must run on its bound worker");
     }
-    try {
-        const linked_operation_options linked(options, std::move(call_stop), std::move(host_stop));
-        const auto& stop = linked.options().stop_token_;
-        const operation_deadline timeout(options.timeout_);
-        if (stop.stop_requested()) {
-            throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP DNS resolution cancelled", std::nullopt, nullptr, false);
-        }
-        if (timeout.expired()) {
-            throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP DNS resolution timed out", std::nullopt, nullptr, false);
-        }
-        dns_resolver resolver(worker);
-        const auto validator = pool ? pool->config().address_validator_ : nullptr;
-        const std::uint16_t raw_port = pool
-            ? (pool->config().dial_port_ != 0 ? pool->config().dial_port_ : (pool->config().scheme_ == http_scheme::https ? std::uint16_t{443} : std::uint16_t{80}))
-            : std::uint16_t{80};
-        const port_number validator_port(raw_port);
-        auto pending = resolver.resolve(std::move(host), validator_port, timeout, stop);
-        dns_resolve_result result;
-        if (auto* immediate = std::get_if<dns_resolve_result>(&pending)) {
-            result = std::move(*immediate);
-        } else {
-            result = co_await std::move(std::get<task<dns_resolve_result>>(pending));
-        }
-        if (stop.stop_requested() || result.error_ == asio::error::operation_aborted) {
-            throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP DNS resolution cancelled", std::nullopt, nullptr, false);
-        }
-        if (timeout.expired() || result.error_ == asio::error::timed_out) {
-            throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP DNS resolution timed out", std::nullopt, nullptr, false);
-        }
-        if (result.error_ == asio::error::no_buffer_space) {
-            throw http_client_error(make_error_code(http_client_errc::queue_full), "HTTP DNS resolution blocking pool queue full", std::nullopt, nullptr, false);
-        }
-        if (result.error_ || (!result.literal_ && result.addresses_.empty())) {
-            throw http_client_error(make_error_code(http_client_errc::resolve_failed), "HTTP DNS resolution failed", std::nullopt, nullptr, false);
-        }
-        std::vector<ip_address> addresses;
-        const auto append_endpoint = [&](const asio::ip::tcp::endpoint& endpoint) {
-            const auto resolved_ip = to_ip_address(endpoint.address()).normalized_ipv4();
-            if (validator && !(*validator)(resolved_ip, port_number(endpoint.port()))) {
-                throw http_client_error(make_error_code(http_client_errc::resolve_failed), "HTTP dial address rejected", std::nullopt, nullptr, false);
-            }
-            addresses.push_back(resolved_ip);
-        };
-        if (result.literal_) {
-            append_endpoint(*result.literal_);
-        } else {
-            addresses.reserve(result.addresses_.size());
-            for (const auto& entry : result.addresses_) {
-                append_endpoint(entry.endpoint());
-            }
-        }
-        std::ranges::sort(addresses);
-        const auto unique_range = std::ranges::unique(addresses);
-        addresses.erase(unique_range.begin(), unique_range.end());
-        co_return addresses;
-    } catch (const http_client_error& error) {
-        co_return tl::unexpected(http_client_failure::from_error(error));
+    const linked_operation_options linked(options, std::move(call_stop), std::move(host_stop));
+    const auto& stop = linked.options().stop_token_;
+    const operation_deadline timeout(options.timeout_);
+    if (stop.stop_requested()) {
+        co_return tl::unexpected(http_client_failure(std::make_error_code(std::errc::operation_canceled), "HTTP DNS resolution cancelled", std::nullopt, nullptr, false));
     }
+    if (timeout.expired()) {
+        co_return tl::unexpected(http_client_failure(std::make_error_code(std::errc::timed_out), "HTTP DNS resolution timed out", std::nullopt, nullptr, false));
+    }
+    dns_resolver resolver(worker);
+    const auto validator = pool ? pool->config().address_validator_ : nullptr;
+    const std::uint16_t raw_port = pool
+        ? (pool->config().dial_port_ != 0 ? pool->config().dial_port_ : (pool->config().scheme_ == http_scheme::https ? std::uint16_t{443} : std::uint16_t{80}))
+        : std::uint16_t{80};
+    const port_number validator_port(raw_port);
+    auto pending = resolver.resolve(std::move(host), validator_port, timeout, stop);
+    dns_resolve_result result;
+    if (auto* immediate = std::get_if<dns_resolve_result>(&pending)) {
+        result = std::move(*immediate);
+    } else {
+        result = co_await std::move(std::get<task<dns_resolve_result>>(pending));
+    }
+    if (stop.stop_requested() || result.error_ == asio::error::operation_aborted) {
+        co_return tl::unexpected(http_client_failure(std::make_error_code(std::errc::operation_canceled), "HTTP DNS resolution cancelled", std::nullopt, nullptr, false));
+    }
+    if (timeout.expired() || result.error_ == asio::error::timed_out) {
+        co_return tl::unexpected(http_client_failure(std::make_error_code(std::errc::timed_out), "HTTP DNS resolution timed out", std::nullopt, nullptr, false));
+    }
+    if (result.error_ == asio::error::no_buffer_space) {
+        co_return tl::unexpected(http_client_failure(make_error_code(http_client_errc::queue_full), "HTTP DNS resolution blocking pool queue full", std::nullopt, nullptr, false));
+    }
+    if (result.error_ || (!result.literal_ && result.addresses_.empty())) {
+        co_return tl::unexpected(http_client_failure(make_error_code(http_client_errc::resolve_failed), "HTTP DNS resolution failed", std::nullopt, nullptr, false));
+    }
+    std::vector<ip_address> addresses;
+    const auto append_endpoint = [&](const asio::ip::tcp::endpoint& endpoint) -> bool {
+        const auto resolved_ip = to_ip_address(endpoint.address()).normalized_ipv4();
+        if (validator && !(*validator)(resolved_ip, port_number(endpoint.port()))) {
+            return false;
+        }
+        addresses.push_back(resolved_ip);
+        return true;
+    };
+    if (result.literal_) {
+        if (!append_endpoint(*result.literal_)) {
+            co_return tl::unexpected(http_client_failure(make_error_code(http_client_errc::resolve_failed), "HTTP dial address rejected", std::nullopt, nullptr, false));
+        }
+    } else {
+        addresses.reserve(result.addresses_.size());
+        for (const auto& entry : result.addresses_) {
+            if (!append_endpoint(entry.endpoint())) {
+                co_return tl::unexpected(http_client_failure(make_error_code(http_client_errc::resolve_failed), "HTTP dial address rejected", std::nullopt, nullptr, false));
+            }
+        }
+    }
+    std::ranges::sort(addresses);
+    const auto unique_range = std::ranges::unique(addresses);
+    addresses.erase(unique_range.begin(), unique_range.end());
+    co_return addresses;
 }
 }  // namespace
 
@@ -1094,11 +1097,11 @@ http_client_stats http_executor::stats() const {
     return pool_->stats();
 }
 
-std::vector<http_client_endpoint_address> http_executor::dns_snapshot() const {
+std::vector<ip_endpoint> http_executor::dns_snapshot() const {
     registration_.require_active();
     return pool_->dns_snapshot();
 }
-void http_executor::update_dns(argument_list<http_client_endpoint_address> addresses) const {
+void http_executor::update_dns(argument_list<ip_endpoint> addresses) const {
     registration_.require_active();
     pool_->update_dns(addresses.span());
 }
@@ -1163,13 +1166,5 @@ http_scheme http_executor::scheme() const {
 http_origin_view http_executor::origin() const& {
     registration_.require_active();
     return pool_->origin();
-}
-
-task<tl::expected<std::vector<ip_address>, http_client_failure>> resolve_dns(const worker_ref& worker, std::string_view host, operation_options options) {
-    if (!worker.valid()) {
-        throw std::invalid_argument("DNS resolution requires a valid worker handle");
-    }
-    require_client_host_lookup(host, worker);
-    return resolve_dns_owned(worker, std::string(host), std::move(options));
 }
 }  // namespace ruvia

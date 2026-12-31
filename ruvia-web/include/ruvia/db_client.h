@@ -59,7 +59,7 @@ public:
 
     // Idempotent and callable from any thread. Pool teardown runs on the bound
     // event loop; use shutdown() when its completion must be awaited.
-    void request_stop() noexcept;
+    void request_stop() & noexcept;
     // Pending pool waiters report backend_error_code::closing, distinct from
     // user-token cancellation (backend_error_code::cancelled).
     // Requests cancellation, joins worker-owned operations, and completes on

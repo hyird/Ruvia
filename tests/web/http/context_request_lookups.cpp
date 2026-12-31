@@ -72,10 +72,10 @@ static_assert(std::is_copy_constructible_v<ruvia::http_error_value>);
 static_assert(std::is_nothrow_move_constructible_v<ruvia::http_error_value>);
 static_assert(std::is_copy_assignable_v<ruvia::http_error_value>);
 static_assert(std::is_nothrow_move_assignable_v<ruvia::http_error_value>);
-static_assert(std::is_nothrow_copy_constructible_v<ruvia::http_client_error>);
-static_assert(std::is_nothrow_move_constructible_v<ruvia::http_client_error>);
-static_assert(std::is_nothrow_copy_assignable_v<ruvia::http_client_error>);
-static_assert(std::is_nothrow_move_assignable_v<ruvia::http_client_error>);
+static_assert(std::is_copy_constructible_v<ruvia::http_client_failure>);
+static_assert(std::is_nothrow_move_constructible_v<ruvia::http_client_failure>);
+static_assert(std::is_copy_assignable_v<ruvia::http_client_failure>);
+static_assert(std::is_nothrow_move_assignable_v<ruvia::http_client_failure>);
 
 ruvia::test_request make_request(std::string_view target, std::initializer_list<http_header_view> headers = {}, std::string_view method = "GET") {
     auto request = ruvia::test_request::method(method, target);

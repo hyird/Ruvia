@@ -34,18 +34,30 @@ public:
 
     ruvia::task<void> ws_echo(ruvia::upgraded_context&, ruvia::websocket& ws) {
         while (auto message = co_await ws.read()) {
-            co_await ws.send_borrowed(*message);
+            if (!*message) {
+                break;
+            }
+            if (!(co_await ws.send_borrowed(**message))) {
+                co_return;
+            }
         }
     }
 
     ruvia::task<void> ws_chat(ruvia::upgraded_context&, ruvia::websocket& ws) {
-        co_await ws.text("welcome");
+        if (!(co_await ws.text("welcome"))) {
+            co_return;
+        }
         while (auto message = co_await ws.read()) {
-            if (message->is_text()) {
-                co_await ws.send_borrowed(*message);
+            if (!*message) {
+                break;
+            }
+            if ((*message)->is_text()) {
+                if (!(co_await ws.send_borrowed(**message))) {
+                    co_return;
+                }
             }
         }
-        co_await ws.close({.code_ = ruvia::websocket_close_status::normal_closure, .reason_ = "bye"});
+        (void)co_await ws.close({.code_ = ruvia::websocket_close_status::normal_closure, .reason_ = "bye"});
     }
 
     ruvia::task<void> ws_ticker(ruvia::upgraded_context& c, ruvia::websocket& ws) {
@@ -54,10 +66,12 @@ public:
         std::exception_ptr failure;
         try {
             for (int tick = 0; tick < 5; ++tick) {
-                co_await ws.text("tick");
+                if (!(co_await ws.text("tick"))) {
+                    break;
+                }
                 (void)co_await ruvia::sleep_for(c.worker(), std::chrono::seconds(1));
             }
-            co_await ws.close({.code_ = ruvia::websocket_close_code(4001), .reason_ = "subscription ended"});
+            (void)co_await ws.close({.code_ = ruvia::websocket_close_code(4001), .reason_ = "subscription ended"});
         } catch (...) {
             failure = std::current_exception();
             ws.abort();
@@ -70,30 +84,41 @@ public:
 
     ruvia::task<void> tunnel_bytes(ruvia::upgraded_context&, ruvia::http_tunnel& tunnel) {
         while (auto chunk = co_await tunnel.read()) {
-            co_await tunnel.write(*chunk);
+            if (!*chunk) {
+                break;
+            }
+            if (!(co_await tunnel.write(**chunk))) {
+                co_return;
+            }
         }
-        co_await tunnel.finish();
+        (void)co_await tunnel.finish();
     }
 
     ruvia::task<void> tunnel_udp(ruvia::upgraded_context&, ruvia::http_tunnel& tunnel) {
         auto stream = tunnel.udp();
         while (auto packet = co_await stream.read()) {
-            co_await stream.write(packet->bytes());
+            if (!*packet) {
+                break;
+            }
+            if (!(co_await stream.write((*packet)->bytes()))) {
+                co_return;
+            }
         }
-        co_await stream.finish();
+        (void)co_await stream.finish();
     }
 
 private:
     static ruvia::task<void> drain_ws(ruvia::websocket& ws) {
         for (;;) {
-            try {
-                if (!co_await ws.read({.timeout_ = std::chrono::seconds(30)})) {
+            const auto msg = co_await ws.read({.timeout_ = std::chrono::seconds(30)});
+            if (!msg) {
+                if (msg.error() != std::errc::timed_out) {
                     co_return;
                 }
-            } catch (const std::system_error& error) {
-                if (error.code() != std::errc::timed_out) {
-                    throw;
-                }
+                continue;
+            }
+            if (!*msg) {
+                co_return;
             }
         }
     }
@@ -124,23 +149,31 @@ ruvia::task<void> run_ws_client(ruvia::worker_ref worker, ruvia::http_client_con
         auto peer_result = co_await client.executor().websocket("/ws/echo").connect();
         if (!peer_result) {
             const auto& err = peer_result.error();
-            throw ruvia::http_client_error(err.code(), err.message(), err.status(), err.connection_info(), err.request_written(), err.redirect_hops());
+            throw std::system_error(err.code(), std::string(err.message()));
         }
         auto& peer = *peer_result;
-        co_await peer.text("hello", {}, {.timeout_ = std::chrono::seconds(5)});
+        if (const auto res = co_await peer.text("hello", {}, {.timeout_ = std::chrono::seconds(5)}); !res) {
+            throw std::system_error(res.error(), "websocket text write failed");
+        }
         auto text = co_await peer.read({.timeout_ = std::chrono::seconds(5)});
-        if (!text || !text->is_text() || text->text() != "hello") {
+        if (!text || !*text || !(*text)->is_text() || (*text)->text() != "hello") {
             throw std::runtime_error("unexpected text echo");
         }
-        std::cout << "text=" << text->text() << '\n';
-        co_await peer.binary(std::as_bytes(std::span(std::string_view("\0\1\2", 3))));
+        std::cout << "text=" << (*text)->text() << '\n';
+        if (const auto res = co_await peer.binary(std::as_bytes(std::span(std::string_view("\0\1\2", 3)))); !res) {
+            throw std::system_error(res.error(), "websocket binary write failed");
+        }
         auto binary = co_await peer.read();
-        if (!binary || !binary->is_binary() || binary->text() != std::string_view("\0\1\2", 3)) {
+        if (!binary || !*binary || !(*binary)->is_binary() || (*binary)->text() != std::string_view("\0\1\2", 3)) {
             throw std::runtime_error("unexpected binary echo");
         }
-        std::cout << "binary bytes=" << binary->bytes().size() << '\n';
-        co_await peer.ping("alive");
-        co_await peer.close({.code_ = ruvia::websocket_close_status::normal_closure, .reason_ = "example complete"});
+        std::cout << "binary bytes=" << (*binary)->bytes().size() << '\n';
+        if (const auto res = co_await peer.ping("alive"); !res) {
+            throw std::system_error(res.error(), "websocket ping failed");
+        }
+        if (const auto res = co_await peer.close({.code_ = ruvia::websocket_close_status::normal_closure, .reason_ = "example complete"}); !res) {
+            throw std::system_error(res.error(), "websocket close failed");
+        }
     } catch (...) {
         failure = std::current_exception();
     }

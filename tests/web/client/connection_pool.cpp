@@ -422,17 +422,18 @@ TEST(Ruvia, http_capsule_client_retains_payloads_across_reads_and_rejects_trunca
             std::optional<ruvia::http_capsule> retained;
             {
                 auto stream = result.tunnel()->stream().capsules();
-                retained = co_await stream.read();
+                retained = (co_await stream.read()).value();
                 EXPECT_TRUE(retained && retained->type() == 17 && retained->text() == first_payload);
-                const auto rejected = co_await throws_on_await<std::runtime_error>([](auto& s, const std::string& second_expected) -> ruvia::task<void> {
-                    auto second = co_await s.read();
-                    EXPECT_TRUE(second && second->type() == 18 && second->text() == second_expected);
-                    auto empty = co_await s.read();
+                const auto second_res = co_await stream.read();
+                if (truncated) {
+                    EXPECT_TRUE(!second_res && second_res.error() == std::errc::protocol_error);
+                } else {
+                    EXPECT_TRUE(second_res && *second_res && (*second_res)->type() == 18 && (*second_res)->text() == second_payload);
+                    const auto empty = (co_await stream.read()).value();
                     EXPECT_TRUE(empty && empty->type() == 19 && empty->text().empty());
-                    EXPECT_FALSE((co_await s.read()).has_value());
-                    co_await s.finish();
-                }(stream, second_payload));
-                EXPECT_EQ(rejected, truncated);
+                    EXPECT_FALSE((co_await stream.read()).value().has_value());
+                    check_client(co_await stream.finish());
+                }
             }
             EXPECT_TRUE(retained && retained->text() == first_payload);
         });

@@ -32,10 +32,10 @@ namespace {
 [[noreturn]] void rethrow_http3_selection_failure(std::exception_ptr failure) {
     try {
         std::rethrow_exception(std::move(failure));
-    } catch (const http_client_error&) {
+    } catch (const client_failure_exception&) {
         throw;
     } catch (const std::system_error&) {
-        throw http_client_error(make_error_code(http_client_errc::connect_failed), "HTTP/3 endpoint connection failed");
+        throw client_failure_exception(make_error_code(http_client_errc::connect_failed), "HTTP/3 endpoint connection failed");
     }
 }
 
@@ -182,7 +182,7 @@ task<std::unique_ptr<http3_client_connection::session>> http3_client_connection:
     }
     if (reason_ || response.flags_.abandoned_ || stop.stop_requested()) {
         active_session->race_signal_ = nullptr;
-        throw http_client_error(retired_ ? make_error_code(http_client_errc::closing) : reason_.value_or(std::make_error_code(std::errc::operation_canceled)), "HTTP/3 endpoint selection stopped");
+        throw client_failure_exception(retired_ ? make_error_code(http_client_errc::closing) : reason_.value_or(std::make_error_code(std::errc::operation_canceled)), "HTTP/3 endpoint selection stopped");
     }
     retained_ = active_session.get();
     active_session->close();
@@ -198,19 +198,19 @@ task<std::unique_ptr<http3_client_connection::session>> http3_client_connection:
 task<void> http3_client_connection::address_race::resolve_and_run(std::string_view host, std::uint16_t port, std::unique_ptr<session>& retained, const operation_deadline& bound, stop_token stop, http_client_response_state& response) {
     auto resolved = co_await pool_.resolve_addresses(host, port_number(port), resolver_, bound);
     if (reason_) {
-        throw http_client_error(*reason_, "HTTP/3 resolution stopped");
+        throw client_failure_exception(*reason_, "HTTP/3 resolution stopped");
     }
     if (resolved.error_ || (!resolved.literal_ && resolved.addresses_.empty())) {
         if (bound.expired() || resolved.error_ == asio::error::timed_out) {
-            throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP/3 DNS resolution timed out");
+            throw client_failure_exception(std::make_error_code(std::errc::timed_out), "HTTP/3 DNS resolution timed out");
         }
         if (!pool_.worker().accepting() && resolved.error_ == asio::error::operation_aborted) {
-            throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 client is closing");
+            throw client_failure_exception(make_error_code(http_client_errc::closing), "HTTP/3 client is closing");
         }
         if (resolved.error_ == asio::error::no_buffer_space) {
-            throw http_client_error(make_error_code(http_client_errc::queue_full), "HTTP/3 DNS resolution queue full");
+            throw client_failure_exception(make_error_code(http_client_errc::queue_full), "HTTP/3 DNS resolution queue full");
         }
-        throw http_client_error(make_error_code(http_client_errc::resolve_failed), "HTTP/3 DNS resolution failed");
+        throw client_failure_exception(make_error_code(http_client_errc::resolve_failed), "HTTP/3 DNS resolution failed");
     }
     std::optional<happy_eyeballs_endpoint_sequence> sequence;
     if (resolved.literal_) {
@@ -252,7 +252,7 @@ void http3_client_connection::address_race::finalize_selection(http3_client_conn
     }
     if (reason_ || retired_ || response.flags_.abandoned_ || stop.stop_requested()) {
         restore_retained();
-        throw http_client_error(retired_ ? make_error_code(http_client_errc::closing) : reason_.value_or(std::make_error_code(std::errc::operation_canceled)), "HTTP/3 endpoint selection stopped");
+        throw client_failure_exception(retired_ ? make_error_code(http_client_errc::closing) : reason_.value_or(std::make_error_code(std::errc::operation_canceled)), "HTTP/3 endpoint selection stopped");
     }
     if (failure) {
         restore_retained();
@@ -263,7 +263,7 @@ void http3_client_connection::address_race::finalize_selection(http3_client_conn
         if (last_failure_) {
             rethrow_http3_selection_failure(last_failure_);
         }
-        throw http_client_error(make_error_code(http_client_errc::connect_failed), "no HTTP/3 endpoint completed its handshake");
+        throw client_failure_exception(make_error_code(http_client_errc::connect_failed), "no HTTP/3 endpoint completed its handshake");
     }
 }
 
@@ -277,10 +277,10 @@ task<void> http3_client_connection::select_endpoint(bool allow_early, client_exc
     }
     const auto lease = std::move(acquired).take_value();
     if (race.retired_) {
-        throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 client is retired");
+        throw client_failure_exception(make_error_code(http_client_errc::closing), "HTTP/3 client is retired");
     }
     if (response.flags_.abandoned_ || stop.stop_requested()) {
-        throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP/3 endpoint selection cancelled");
+        throw client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP/3 endpoint selection cancelled");
     }
     if (session_ && session_->usable()) {
         co_return;
@@ -329,7 +329,7 @@ task<void> http3_client_connection::select_endpoint(bool allow_early, client_exc
         retained = co_await race.retire_session(session_, stop, response);
         deadline_timer.cancel();
         if (race.reason_) {
-            throw http_client_error(*race.reason_, "HTTP/3 endpoint selection stopped");
+            throw client_failure_exception(*race.reason_, "HTTP/3 endpoint selection stopped");
         }
         selection_started = std::chrono::steady_clock::now();
         const auto& bound = deadlines.begin_connect();

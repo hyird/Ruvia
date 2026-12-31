@@ -296,7 +296,7 @@ http_executor worker_client_registry_view::http_client(std::string_view alias, c
     if (auto* const registry = capability_registry<detail::http_client_registry>()) {
         return registry->get(alias, capability_scope, stop_token_value);
     }
-    throw http_client_error(make_error_code(http_client_errc::not_configured), "http client is not configured");
+    throw std::system_error(make_error_code(http_client_errc::not_configured), "http client is not configured");
 }
 
 void* const_worker_services::worker_state_instance(const void* type_key) const {

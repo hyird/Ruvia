@@ -25,6 +25,7 @@
 namespace standalone_websocket_test {
 using namespace std::chrono_literals;
 using namespace request_stream_test;
+using ruvia::http_client_test::check_client;
 using ruvia::http_client_test::unwrap_client;
 
 struct target final {
@@ -42,7 +43,7 @@ struct session_record final {
 struct observation final {
     unsigned entered_{}, retired_{}, refused_{}, exclusive_{}, cancelled_{};
     std::string_view scenario_{"startup"};
-    std::optional<ruvia::task<std::optional<ruvia::websocket_message>>> expired_read_;
+    std::optional<ruvia::task<tl::expected<std::optional<ruvia::websocket_message>, std::error_code>>> expired_read_;
     std::optional<ruvia::websocket> expired_session_;
     std::optional<ruvia::task<ruvia::websocket_accept_result>> expired_accept_;
     std::map<std::string, ruvia::websocket_rejection, std::less<>> rejections_;
@@ -67,11 +68,12 @@ struct request_retirement final {
     }
 };
 
-ruvia::task<void> expect_read_errc(ruvia::task<std::optional<ruvia::websocket_message>> op, std::errc expected, bool& matched) {
+ruvia::task<void> expect_read_errc(ruvia::task<tl::expected<std::optional<ruvia::websocket_message>, std::error_code>> op, std::errc expected, bool& matched) {
     matched = co_await fails_with_errc(std::move(op), expected);
 }
-ruvia::task<void> read_op_to_end(ruvia::task<std::optional<ruvia::websocket_message>> op, bool* ended) {
-    *ended = !(co_await std::move(op)).has_value();
+ruvia::task<void> read_op_to_end(ruvia::task<tl::expected<std::optional<ruvia::websocket_message>, std::error_code>> op, bool* ended) {
+    const auto res = co_await std::move(op);
+    *ended = !res.has_value() || !res->has_value();
 }
 
 constexpr std::size_t fragment_count = 4;
@@ -88,13 +90,13 @@ ruvia::task<void> exchange_fragmented(ruvia::websocket& ws, bool is_client) {
             return moved.text("overlap");
         }));
         for (std::size_t i = 0; i + 1 < fragment_count; ++i) {
-            co_await msg.write(fragment_payload(i));
+            check_client(co_await msg.write(fragment_payload(i)));
             if (i == 0) {
-                co_await moved.ping("between");
+                check_client(co_await moved.ping("between"));
             }
             EXPECT_GT(moved.bytes_sent(), before);
         }
-        co_await msg.finish(fragment_payload(fragment_count - 1));
+        check_client(co_await std::move(msg).finish(fragment_payload(fragment_count - 1)));
         ws = std::move(moved);
     }
     std::string expected;
@@ -102,13 +104,13 @@ ruvia::task<void> exchange_fragmented(ruvia::websocket& ws, bool is_client) {
         expected += fragment_payload(i);
     }
     for (unsigned i = 0; i != 2; ++i) {
-        const auto msg = co_await ws.read();
+        const auto msg = unwrap_client(co_await ws.read());
         EXPECT_TRUE(msg && msg->is_binary() != is_client && msg->text() == expected);
     }
 }
 
 ruvia::task<void> close_under_pending_read(ruvia::websocket& ws, const ruvia::worker_ref& worker) {
-    const auto start = co_await ws.read();
+    const auto start = unwrap_client(co_await ws.read());
     EXPECT_TRUE(start && start->text() == "start");
     bool timed_out = false, cancelled = false;
     co_await expect_read_errc(ws.read({.timeout_ = 20ms}), std::errc::timed_out, timed_out);
@@ -120,15 +122,15 @@ ruvia::task<void> close_under_pending_read(ruvia::websocket& ws, const ruvia::wo
         co_await reads.join();
     }
     EXPECT_TRUE(timed_out && cancelled && ws.termination() == ruvia::websocket_termination::none);
-    co_await ws.text("interrupted");
-    const auto resumed = co_await ws.read();
+    check_client(co_await ws.text("interrupted"));
+    const auto resumed = unwrap_client(co_await ws.read());
     EXPECT_TRUE(resumed && resumed->text() == "resume");
     bool ended = false;
     ruvia::task_group reads(worker);
     reads.spawn(read_op_to_end(ws.read(), &ended));
     std::exception_ptr err;
     try {
-        co_await ws.close({.code_ = ruvia::websocket_close_code(4001), .reason_ = "token expired"});
+        check_client(co_await ws.close({.code_ = ruvia::websocket_close_code(4001), .reason_ = "token expired"}));
     } catch (...) {
         err = std::current_exception();
         ws.abort();
@@ -196,10 +198,10 @@ ruvia::task<void> serve(ruvia::request_stream& req, observation& obs) {
     });
 
     if (path == "/limit") {
-        const auto first = co_await ws->read();
+        const auto first = unwrap_client(co_await ws->read());
         EXPECT_TRUE(first && first->text().size() == 256U);
-        co_await ws->text(std::string(1024, 'r'), {.compress_ = false});
-        EXPECT_FALSE((co_await ws->read()).has_value());
+        check_client(co_await ws->text(std::string(1024, 'r'), {.compress_ = false}));
+        EXPECT_FALSE(unwrap_client(co_await ws->read()).has_value());
         obs.record(path, *ws);
     } else if (path == "/close") {
         co_return;
@@ -207,47 +209,45 @@ ruvia::task<void> serve(ruvia::request_stream& req, observation& obs) {
         obs.expired_session_.emplace(std::move(*ws));
     } else if (path == "/shared") {
         co_await exchange_fragmented(*ws, false);
-        EXPECT_FALSE((co_await ws->read()).has_value());
+        EXPECT_FALSE(unwrap_client(co_await ws->read()).has_value());
         obs.record(path, *ws);
     } else if (path == "/graceful") {
         co_await close_under_pending_read(*ws, req.worker());
         obs.record(path, *ws);
     } else if (path == "/abort") {
-        EXPECT_TRUE((co_await ws->read()).has_value());
+        EXPECT_TRUE(unwrap_client(co_await ws->read()).has_value());
         ws->abort();
         obs.record(path, *ws);
     } else if (path == "/eof" || path == "/invalid-frame") {
-        EXPECT_FALSE((co_await ws->read()).has_value());
+        EXPECT_FALSE(unwrap_client(co_await ws->read()).has_value());
         obs.record(path, *ws);
     } else if (path == "/fail") {
         throw std::runtime_error("private application failure");
     } else if (path == "/heartbeat" || path == "/cancel" || path == "/host") {
-        try {
-            EXPECT_FALSE((co_await ws->read()).has_value());
-        } catch (const std::system_error&) {
-        }
+        const auto res = co_await ws->read();
+        EXPECT_TRUE(!res.has_value() || !res->has_value());
         if (path == "/heartbeat") {
             obs.record(path, *ws);
         }
         obs.cancelled_ += req.stop_token().stop_requested();
     } else if (path == "/wire") {
-        const auto msg = co_await ws->read();
+        const auto msg = unwrap_client(co_await ws->read());
         EXPECT_TRUE(msg && msg->text() == "prebuffered");
-        co_await ws->ping("probe");
-        co_await ws->text(std::string(2048, 'x'));
-        EXPECT_FALSE((co_await ws->read()).has_value());
+        check_client(co_await ws->ping("probe"));
+        check_client(co_await ws->text(std::string(2048, 'x')));
+        EXPECT_FALSE(unwrap_client(co_await ws->read()).has_value());
         obs.expired_read_.emplace(ws->read());
     } else {
-        auto msg = co_await ws->read();
+        auto msg = unwrap_client(co_await ws->read());
         EXPECT_TRUE(msg && msg->opcode() == ruvia::websocket_opcode::text && msg->text() == std::string(4096, 'z'));
-        co_await ws->text("accepted:4096", {.compress_ = false});
-        co_await ws->binary(bytes_of("binary-response"));
-        co_await ws->text(std::string(4096, 'x'));
-        co_await ws->ping("server-control");
-        msg = co_await ws->read();
+        check_client(co_await ws->text("accepted:4096", {.compress_ = false}));
+        check_client(co_await ws->binary(bytes_of("binary-response")));
+        check_client(co_await ws->text(std::string(4096, 'x')));
+        check_client(co_await ws->ping("server-control"));
+        msg = unwrap_client(co_await ws->read());
         EXPECT_TRUE(msg && msg->opcode() == ruvia::websocket_opcode::binary && msg->text() == std::string_view("\0\1\2\3", 4));
-        co_await ws->text("binary:4");
-        EXPECT_FALSE((co_await ws->read()).has_value());
+        check_client(co_await ws->text("binary:4"));
+        EXPECT_FALSE(unwrap_client(co_await ws->read()).has_value());
         obs.record(path, *ws);
     }
 }
@@ -338,7 +338,7 @@ public:
 
     ruvia::task<void> write(std::string_view bytes) {
         if (result_) {
-            co_await result_->tunnel()->stream().write(bytes);
+            check_client(co_await result_->tunnel()->stream().write(bytes));
         } else {
             co_await async_write_raw(socket_, bytes);
         }
@@ -375,7 +375,7 @@ public:
 
     ruvia::task<void> finish() {
         if (result_) {
-            co_await result_->tunnel()->stream().finish();
+            check_client(co_await result_->tunnel()->stream().finish());
         } else {
             std::error_code ec;
             socket_.shutdown(asio::ip::tcp::socket::shutdown_send, ec);
@@ -392,7 +392,7 @@ private:
     ruvia::task<bool> fill(std::size_t n) {
         while (input_.size() < n) {
             if (result_) {
-                auto c = co_await result_->tunnel()->stream().read_text();
+                auto c = unwrap_client(co_await result_->tunnel()->stream().read_text());
                 if (!c) {
                     co_return false;
                 }
@@ -521,7 +521,7 @@ ruvia::task<void> exercise(ruvia::http_client& client, const target& dst, ruvia:
         co_await exchange_fragmented(ws, true);
         {
             auto abandoned = ws.begin_text();
-            co_await abandoned.write("partial");
+            check_client(co_await abandoned.write("partial"));
         }
         EXPECT_EQ(ws.termination(), ruvia::websocket_termination::aborted);
         co_await await_retirement(server, obs);
@@ -529,7 +529,7 @@ ruvia::task<void> exercise(ruvia::http_client& client, const target& dst, ruvia:
     {
         obs.scenario_ = "/moved";
         auto ws = unwrap_client(co_await client.executor().websocket("/moved").subprotocol("standalone.v1").connect());
-        EXPECT_FALSE((co_await ws.read()).has_value());
+        EXPECT_FALSE(unwrap_client(co_await ws.read()).has_value());
         co_await await_retirement(server, obs);
         EXPECT_TRUE(co_await throws_as<std::logic_error>([&] {
             return obs.expired_session_->read();
@@ -542,18 +542,18 @@ ruvia::task<void> exercise(ruvia::http_client& client, const target& dst, ruvia:
         obs.scenario_ = "/exchange";
         auto ws = unwrap_client(co_await client.executor().websocket("/exchange").subprotocol("standalone.v1").deflate({.compression_ = {.enabled_ = true}}).connect());
         EXPECT_EQ(ws.subprotocol(), "standalone.v1");
-        co_await ws.text(std::string(4096, 'z'));
-        const auto m1 = co_await ws.read();
+        check_client(co_await ws.text(std::string(4096, 'z')));
+        const auto m1 = unwrap_client(co_await ws.read());
         EXPECT_TRUE(m1 && m1->text() == "accepted:4096");
-        const auto m2 = co_await ws.read();
+        const auto m2 = unwrap_client(co_await ws.read());
         EXPECT_TRUE(m2 && m2->opcode() == ruvia::websocket_opcode::binary && m2->text() == "binary-response");
-        const auto m3 = co_await ws.read();
+        const auto m3 = unwrap_client(co_await ws.read());
         EXPECT_TRUE(m3 && m3->text() == std::string(4096, 'x'));
-        co_await ws.ping("client-control");
-        co_await ws.binary(bytes_of(std::string_view("\0\1\2\3", 4)), {.compress_ = false});
-        auto m4 = co_await ws.read();
+        check_client(co_await ws.ping("client-control"));
+        check_client(co_await ws.binary(bytes_of(std::string_view("\0\1\2\3", 4)), {.compress_ = false}));
+        auto m4 = unwrap_client(co_await ws.read());
         EXPECT_TRUE(m4 && m4->text() == "binary:4");
-        co_await ws.close();
+        check_client(co_await ws.close());
         co_await await_retirement(server, obs);
         const auto rec = obs.session("/exchange");
         EXPECT_TRUE(ws.peer_close_code() == ruvia::websocket_close_status::normal_closure && ws.termination() == ruvia::websocket_termination::local_close && rec.termination_ == ruvia::websocket_termination::peer_close && ws.bytes_sent() == rec.received_ && ws.bytes_received() == rec.sent_ && ws.bytes_sent() < 4096U && ws.bytes_received() < 4096U);
@@ -577,11 +577,11 @@ ruvia::task<void> exercise(ruvia::http_client& client, const target& dst, ruvia:
             ws = std::move(moved);
         }
         EXPECT_TRUE(timed_out && cancelled && ws.connected());
-        co_await ws.text("start");
-        const auto mid = co_await ws.read();
+        check_client(co_await ws.text("start"));
+        const auto mid = unwrap_client(co_await ws.read());
         EXPECT_TRUE(mid && mid->text() == "interrupted");
-        co_await ws.text("resume");
-        EXPECT_FALSE((co_await ws.read()).has_value());
+        check_client(co_await ws.text("resume"));
+        EXPECT_FALSE(unwrap_client(co_await ws.read()).has_value());
         co_await await_retirement(server, obs);
         EXPECT_TRUE(ws.peer_close_code() == ruvia::websocket_close_code(4001) && ws.peer_close_reason() == "token expired" && ws.termination() == ruvia::websocket_termination::peer_close && obs.session("/graceful").termination_ == ruvia::websocket_termination::local_close);
     }

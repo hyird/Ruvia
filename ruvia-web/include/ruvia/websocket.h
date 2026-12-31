@@ -14,6 +14,8 @@
 #include <variant>
 #include <vector>
 
+#include <tl/expected.hpp>
+
 #include "ruvia/borrowed_text.h"
 #include "ruvia/capability_scope.h"
 #include "ruvia/http_protocol.h"
@@ -167,28 +169,29 @@ public:
     /// One reader may overlap one writer. A reader waiting behind an in-flight
     /// message polls control frames at message boundaries before the writer's
     /// next operation; the current complete message is never interrupted.
-    /// nullopt is the only end: the peer's or this side's completed close
-    /// handshake, EOF, a rejected frame, abort() or a heartbeat/close timeout;
-    /// termination() tells which. A stop request or timeout in `operation`
-    /// ends only this read with std::system_error (operation_canceled or
-    /// timed_out); buffered input, the read lane and the session stay usable.
-    [[nodiscard]] task<std::optional<websocket_message>> read(operation_options operation = {}) &;
+    /// nullopt is a clean session end (peer/local close handshake, server EOF,
+    /// protocol close, abort or heartbeat/idle timeout; termination() tells which).
+    /// A stop request or timeout in `operation` ends only this read with
+    /// tl::unexpected(operation_canceled / timed_out); buffered input, the read
+    /// lane and the session stay usable. Transport I/O errors and client EOF
+    /// before Close also return tl::unexpected(std::error_code).
+    [[nodiscard]] task<tl::expected<std::optional<websocket_message>, std::error_code>> read(operation_options operation = {}) &;
     // Reads the next message and copies its payload into an owning value before
     // returning, so callers can safely retain it across subsequent reads or
     // forward it to channels/other workers.
-    [[nodiscard]] task<std::optional<websocket_owned_message>> read_owned(operation_options operation = {}) &;
+    [[nodiscard]] task<tl::expected<std::optional<websocket_owned_message>, std::error_code>> read_owned(operation_options operation = {}) &;
 
     /// Payloads are owned before returning: borrowed bytes are copied, an
     /// exact std::string rvalue transfers its existing allocation.
     /// Output operations share one write lane: starting a second before the
     /// current operation completes throws std::logic_error. A stop request or
     /// timeout in `operation` aborts the session (a partly written frame
-    /// cannot be withdrawn) and throws std::system_error (operation_canceled
-    /// or timed_out); an already-stopped token fails before any output.
-    [[nodiscard]] task<void> text(outbound_bytes payload, websocket_send_options options = {}, operation_options operation = {}) &;
-    [[nodiscard]] task<void> binary(outbound_bytes payload, websocket_send_options options = {}, operation_options operation = {}) &;
-    [[nodiscard]] task<void> pong(outbound_bytes payload = {}, operation_options operation = {}) &;
-    [[nodiscard]] task<void> ping(outbound_bytes payload = {}, operation_options operation = {}) &;
+    /// cannot be withdrawn) and returns tl::unexpected(operation_canceled /
+    /// timed_out); an already-stopped token fails before any output.
+    [[nodiscard]] task<tl::expected<void, std::error_code>> text(outbound_bytes payload, websocket_send_options options = {}, operation_options operation = {}) &;
+    [[nodiscard]] task<tl::expected<void, std::error_code>> binary(outbound_bytes payload, websocket_send_options options = {}, operation_options operation = {}) &;
+    [[nodiscard]] task<tl::expected<void, std::error_code>> pong(outbound_bytes payload = {}, operation_options operation = {}) &;
+    [[nodiscard]] task<tl::expected<void, std::error_code>> ping(outbound_bytes payload = {}, operation_options operation = {}) &;
 
     /// Zero-copy send of a message returned by this connection's read(), with
     /// the message's own opcode (for example an echo). The frame borrows the
@@ -198,16 +201,16 @@ public:
     /// call throws std::logic_error while a read is pending. A message built
     /// with websocket_message::borrow over caller storage must keep that
     /// storage alive and unchanged until the operation completes.
-    [[nodiscard]] task<void> send_borrowed(websocket_message message, websocket_send_options options = {}, operation_options operation = {}) &;
+    [[nodiscard]] task<tl::expected<void, std::error_code>> send_borrowed(websocket_message message, websocket_send_options options = {}, operation_options operation = {}) &;
 
     /// Claims the write lane only, so it may start while a read is pending:
     /// that read returns nullopt once the peer answers (termination()
     /// local_close) or the close-handshake timeout aborts the transport
     /// (timeout). Without a pending read, close() itself reads until the peer
     /// Close and a read started meanwhile throws std::logic_error. A handshake
-    /// timeout throws std::system_error (timed_out); `operation` bounds the
+    /// timeout returns tl::unexpected(timed_out); `operation` bounds the
     /// whole close like an output operation.
-    [[nodiscard]] task<void> close(websocket_close_options options = {}, operation_options operation = {}) &;
+    [[nodiscard]] task<tl::expected<void, std::error_code>> close(websocket_close_options options = {}, operation_options operation = {}) &;
     void abort() & noexcept;
 
     /// Starts a data message sent as several frames; see websocket_message_writer.
@@ -262,14 +265,14 @@ public:
     websocket_message_writer& operator=(const websocket_message_writer&) = delete;
     ~websocket_message_writer();
 
-    [[nodiscard]] task<void> write(outbound_bytes chunk, operation_options operation = {}) &;
-    [[nodiscard]] task<void> finish(outbound_bytes last_chunk = {}, operation_options operation = {}) &;
+    [[nodiscard]] task<tl::expected<void, std::error_code>> write(outbound_bytes chunk, operation_options operation = {}) &;
+    [[nodiscard]] task<tl::expected<void, std::error_code>> finish(outbound_bytes last_chunk = {}, operation_options operation = {}) &&;
     void abort() & noexcept;
 
 private:
     friend class detail::websocket_state;
     websocket_message_writer(detail::websocket_state& owner, websocket_opcode opcode, bool compress) noexcept;
-    [[nodiscard]] task<void> submit(outbound_bytes chunk, bool final, operation_options operation);
+    [[nodiscard]] task<tl::expected<void, std::error_code>> submit(outbound_bytes chunk, bool final, operation_options operation);
     [[nodiscard]] bool message_open() const noexcept;
     void expire_capability() noexcept;
 

@@ -22,26 +22,56 @@
 #include "ruvia/websocket_protocol.h"
 #include "ruvia/worker_ref.h"
 namespace {
-// The final fragment releases the data lane of its fragmented message.
-ruvia::task<void> write_websocket_payload(ruvia::detail::websocket_runtime_core& core, ruvia::websocket_opcode opcode, ruvia::outbound_bytes payload_value, ruvia::detail::duplex_byte_lane& lane, bool compress, ruvia::detail::websocket_write_extent extent, ruvia::operation_options operation, bool& fragmented_message_active) {
-    auto lease = lane.claim_write("concurrent websocket output operations are not supported");
-    co_await core.write(opcode, payload_value.text(), compress, extent, std::move(operation));
-    if (extent == ruvia::detail::websocket_write_extent::final_fragment) {
-        fragmented_message_active = false;
+// Ensures an unawaited or failed final-fragment task aborts the fragmented
+// message just as destroying an unfinished websocket_message_writer would.
+struct final_fragment_guard final {
+    ruvia::detail::websocket_state* state_{nullptr};
+    std::uint64_t message_id_{0};
+
+    final_fragment_guard(ruvia::detail::websocket_state* state, std::uint64_t message_id) noexcept :
+        state_(state),
+        message_id_(message_id) {}
+    final_fragment_guard(const final_fragment_guard&) = delete;
+    final_fragment_guard& operator=(const final_fragment_guard&) = delete;
+    final_fragment_guard(final_fragment_guard&& other) noexcept :
+        state_(std::exchange(other.state_, nullptr)),
+        message_id_(other.message_id_) {}
+    final_fragment_guard& operator=(final_fragment_guard&&) = delete;
+    ~final_fragment_guard() {
+        if (state_ != nullptr && state_->lane_.active() && state_->fragmented_message_active_ && state_->fragmented_message_sequence_ == message_id_) {
+            state_->fragmented_message_active_ = false;
+            state_->abort();
+        }
     }
+    void release() noexcept {
+        if (state_ != nullptr && state_->fragmented_message_active_ && state_->fragmented_message_sequence_ == message_id_) {
+            state_->fragmented_message_active_ = false;
+        }
+        state_ = nullptr;
+    }
+};
+
+// The final fragment releases the data lane of its fragmented message.
+ruvia::task<tl::expected<void, std::error_code>> write_websocket_payload(ruvia::detail::websocket_runtime_core& core, ruvia::websocket_opcode opcode, ruvia::outbound_bytes payload_value, ruvia::detail::duplex_byte_lane& lane, bool compress, ruvia::detail::websocket_write_extent extent, ruvia::operation_options operation, final_fragment_guard final_guard) {
+    auto lease = lane.claim_write("concurrent websocket output operations are not supported");
+    const auto result = co_await core.write(opcode, payload_value.text(), compress, extent, std::move(operation));
+    if (extent == ruvia::detail::websocket_write_extent::final_fragment) {
+        final_guard.release();
+    }
+    co_return result;
 }
 
 // The read leases are claimed by the caller before this task exists: the
 // payload borrows the connection's read storage, and no read may run, even one
 // started while this operation is still unstarted, until the frame has been written.
-ruvia::task<void> write_websocket_message(ruvia::detail::websocket_runtime_core& core, ruvia::websocket_message message, ruvia::lane_lease read_lease, ruvia::lane_lease message_lease, ruvia::detail::duplex_byte_lane& lane, bool compress, ruvia::operation_options operation) {
+ruvia::task<tl::expected<void, std::error_code>> write_websocket_message(ruvia::detail::websocket_runtime_core& core, ruvia::websocket_message message, ruvia::lane_lease read_lease, ruvia::lane_lease message_lease, ruvia::detail::duplex_byte_lane& lane, bool compress, ruvia::operation_options operation) {
     auto held_read = std::move(read_lease);
     auto held_message = std::move(message_lease);
     auto lease = lane.claim_write("concurrent websocket output operations are not supported");
-    co_await core.write(message.opcode(), message.text(), compress, ruvia::detail::websocket_write_extent::message, std::move(operation));
+    co_return co_await core.write(message.opcode(), message.text(), compress, ruvia::detail::websocket_write_extent::message, std::move(operation));
 }
 
-ruvia::task<void> close_websocket_with_reason(ruvia::detail::websocket_runtime_core& core, ruvia::websocket_close_code code, std::string reason, ruvia::operation_options operation, ruvia::detail::duplex_byte_lane& lane, const bool& message_send_active) {
+ruvia::task<tl::expected<void, std::error_code>> close_websocket_with_reason(ruvia::detail::websocket_runtime_core& core, ruvia::websocket_close_code code, std::string reason, ruvia::operation_options operation, ruvia::detail::duplex_byte_lane& lane, const bool& message_send_active) {
     // The write lane also excludes another close.
     auto write_lease = lane.claim_write("websocket close cannot overlap an output operation");
     if (message_send_active) {
@@ -51,7 +81,7 @@ ruvia::task<void> close_websocket_with_reason(ruvia::detail::websocket_runtime_c
     // and holds the read lane while it does.
     const auto read_lease = lane.try_claim_read();
     static_cast<void>(read_lease);
-    co_await core.close(code, std::move(reason), std::move(operation));
+    co_return co_await core.close(code, std::move(reason), std::move(operation));
 }
 
 }  // namespace
@@ -91,40 +121,43 @@ websocket& websocket::operator=(websocket&& other) noexcept {
 websocket::~websocket() {
     retire_websocket(std::move(state_));
 }
-task<std::optional<websocket_message>> websocket::read(operation_options operation) & {
+task<tl::expected<std::optional<websocket_message>, std::error_code>> websocket::read(operation_options operation) & {
     return require_websocket(state_.get()).read(std::move(operation));
 }
 namespace {
-task<std::optional<websocket_owned_message>> read_owned_websocket_message(task<std::optional<websocket_message>> pending) {
+task<tl::expected<std::optional<websocket_owned_message>, std::error_code>> read_owned_websocket_message(task<tl::expected<std::optional<websocket_message>, std::error_code>> pending) {
     const auto message = co_await std::move(pending);
     if (!message) {
-        co_return std::nullopt;
+        co_return tl::unexpected(message.error());
     }
-    co_return websocket_owned_message{
-        .opcode_ = message->opcode(),
-        .payload_ = std::string(message->text()),
-    };
+    if (!*message) {
+        co_return std::optional<websocket_owned_message>{std::nullopt};
+    }
+    co_return std::optional<websocket_owned_message>{websocket_owned_message{
+        .opcode_ = (*message)->opcode(),
+        .payload_ = std::string((*message)->text()),
+    }};
 }
 }  // namespace
-task<std::optional<websocket_owned_message>> websocket::read_owned(operation_options operation) & {
+task<tl::expected<std::optional<websocket_owned_message>, std::error_code>> websocket::read_owned(operation_options operation) & {
     return read_owned_websocket_message(read(std::move(operation)));
 }
-task<void> websocket::text(outbound_bytes payload, websocket_send_options options, operation_options operation) & {
+task<tl::expected<void, std::error_code>> websocket::text(outbound_bytes payload, websocket_send_options options, operation_options operation) & {
     return require_websocket(state_.get()).write(websocket_opcode::text, std::move(payload), options.compress_, std::move(operation));
 }
-task<void> websocket::binary(outbound_bytes payload, websocket_send_options options, operation_options operation) & {
+task<tl::expected<void, std::error_code>> websocket::binary(outbound_bytes payload, websocket_send_options options, operation_options operation) & {
     return require_websocket(state_.get()).write(websocket_opcode::binary, std::move(payload), options.compress_, std::move(operation));
 }
-task<void> websocket::ping(outbound_bytes payload, operation_options operation) & {
+task<tl::expected<void, std::error_code>> websocket::ping(outbound_bytes payload, operation_options operation) & {
     return require_websocket(state_.get()).write(websocket_opcode::ping, std::move(payload), true, std::move(operation));
 }
-task<void> websocket::pong(outbound_bytes payload, operation_options operation) & {
+task<tl::expected<void, std::error_code>> websocket::pong(outbound_bytes payload, operation_options operation) & {
     return require_websocket(state_.get()).write(websocket_opcode::pong, std::move(payload), true, std::move(operation));
 }
-task<void> websocket::send_borrowed(websocket_message message, websocket_send_options options, operation_options operation) & {
+task<tl::expected<void, std::error_code>> websocket::send_borrowed(websocket_message message, websocket_send_options options, operation_options operation) & {
     return require_websocket(state_.get()).send(message, options, std::move(operation));
 }
-task<void> websocket::close(websocket_close_options options, operation_options operation) & {
+task<tl::expected<void, std::error_code>> websocket::close(websocket_close_options options, operation_options operation) & {
     return require_websocket(state_.get()).close(options, std::move(operation));
 }
 void websocket::abort() & noexcept {
@@ -171,11 +204,11 @@ std::uint64_t websocket::bytes_received() const noexcept {
 std::uint64_t websocket::bytes_sent() const noexcept {
     return state_ ? state_->bytes_sent() : 0;
 }
-task<std::optional<websocket_message>> detail::websocket_state::read(operation_options operation) & {
+task<tl::expected<std::optional<websocket_message>, std::error_code>> detail::websocket_state::read(operation_options operation) & {
     require_active();
     return lane_.attach(core_.read(std::move(operation), &lane_));
 }
-task<void> detail::websocket_state::send(websocket_message message, websocket_send_options options, operation_options operation) & {
+task<tl::expected<void, std::error_code>> detail::websocket_state::send(websocket_message message, websocket_send_options options, operation_options operation) & {
     require_active();
     if (fragmented_message_active_) {
         throw std::logic_error("a fragmented websocket message is in progress");
@@ -185,7 +218,7 @@ task<void> detail::websocket_state::send(websocket_message message, websocket_se
     return lane_.attach(write_websocket_message(core_, message, std::move(read_lease), std::move(message_lease), lane_, options.compress_, std::move(operation)));
 }
 
-task<void> detail::websocket_state::close(websocket_close_options options, operation_options operation) & {
+task<tl::expected<void, std::error_code>> detail::websocket_state::close(websocket_close_options options, operation_options operation) & {
     require_active();
     return lane_.attach(close_websocket_with_reason(core_, options.code_, std::string(options.reason_.view()), std::move(operation), lane_, message_send_active_));
 }
@@ -243,12 +276,13 @@ std::uint64_t detail::websocket_state::bytes_sent() const noexcept {
     return core_.protocol().bytes_sent();
 }
 
-task<void> detail::websocket_state::write(websocket_opcode opcode, outbound_bytes payload_value, bool compress, operation_options operation, detail::websocket_write_extent extent) {
+task<tl::expected<void, std::error_code>> detail::websocket_state::write(websocket_opcode opcode, outbound_bytes payload_value, bool compress, operation_options operation, detail::websocket_write_extent extent, std::uint64_t message_id) {
     require_active();
     if (extent == detail::websocket_write_extent::message && fragmented_message_active_ && (opcode == websocket_opcode::text || opcode == websocket_opcode::binary)) {
         throw std::logic_error("a fragmented websocket message is in progress");
     }
-    return lane_.attach(write_websocket_payload(core_, opcode, std::move(payload_value), lane_, compress, extent, std::move(operation), fragmented_message_active_));
+    final_fragment_guard guard(extent == detail::websocket_write_extent::final_fragment ? this : nullptr, message_id);
+    return lane_.attach(write_websocket_payload(core_, opcode, std::move(payload_value), lane_, compress, extent, std::move(operation), std::move(guard)));
 }
 
 websocket_message_writer detail::websocket_state::begin_text(websocket_send_options options) & {
@@ -306,20 +340,22 @@ void websocket_message_writer::abort() & noexcept {
     owner->abort();
 }
 
-task<void> websocket_message_writer::write(outbound_bytes chunk, operation_options operation) & {
+task<tl::expected<void, std::error_code>> websocket_message_writer::write(outbound_bytes chunk, operation_options operation) & {
     return submit(std::move(chunk), false, std::move(operation));
 }
 
-task<void> websocket_message_writer::finish(outbound_bytes last_chunk, operation_options operation) & {
-    return submit(std::move(last_chunk), true, std::move(operation));
+task<tl::expected<void, std::error_code>> websocket_message_writer::finish(outbound_bytes last_chunk, operation_options operation) && {
+    auto pending = submit(std::move(last_chunk), true, std::move(operation));
+    owner_ = nullptr;
+    return pending;
 }
 
-task<void> websocket_message_writer::submit(outbound_bytes chunk, bool final, operation_options operation) {
+task<tl::expected<void, std::error_code>> websocket_message_writer::submit(outbound_bytes chunk, bool final, operation_options operation) {
     registration_.require_active();
     if (!message_open()) {
         throw std::logic_error("websocket message writer is finished");
     }
-    return owner_->write(opcode_, std::move(chunk), compress_, std::move(operation), final ? detail::websocket_write_extent::final_fragment : detail::websocket_write_extent::fragment);
+    return owner_->write(opcode_, std::move(chunk), compress_, std::move(operation), final ? detail::websocket_write_extent::final_fragment : detail::websocket_write_extent::fragment, message_id_);
 }
 
 }  // namespace ruvia

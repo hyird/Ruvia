@@ -67,10 +67,10 @@ static_assert(!can_take_response_text<ruvia::http_client_response_bytes&>);
 static_assert(!can_take_response_text<const ruvia::http_client_response_bytes&>);
 static_assert(!can_take_response_text<const ruvia::http_client_response_bytes>);
 
-static_assert(std::is_nothrow_copy_constructible_v<ruvia::http_client_error>);
-static_assert(std::is_nothrow_move_constructible_v<ruvia::http_client_error>);
-static_assert(std::is_nothrow_copy_assignable_v<ruvia::http_client_error>);
-static_assert(std::is_nothrow_move_assignable_v<ruvia::http_client_error>);
+static_assert(std::is_copy_constructible_v<ruvia::http_client_failure>);
+static_assert(std::is_nothrow_move_constructible_v<ruvia::http_client_failure>);
+static_assert(std::is_copy_assignable_v<ruvia::http_client_failure>);
+static_assert(std::is_nothrow_move_assignable_v<ruvia::http_client_failure>);
 
 TEST(Ruvia, http_capability_alias_replacement_and_clear_leave_compiled_plans_intact) {
     ruvia::worker_capability_catalog catalog;
@@ -87,14 +87,14 @@ TEST(Ruvia, http_capability_alias_replacement_and_clear_leave_compiled_plans_int
             try {
                 const auto api = runtime.http_client("api");
                 EXPECT_EQ(api.host(), expected);
-            } catch (const ruvia::http_client_error& error) {
+            } catch (const std::system_error& error) {
                 ADD_FAILURE() << error.what();
             }
             co_await runtime.stop();
         }
         ruvia::worker_capability_runtime cleared(loop, catalog.compile());
         co_await cleared.start();
-        EXPECT_THROW((void)cleared.http_client("api"), ruvia::http_client_error);
+        EXPECT_THROW((void)cleared.http_client("api"), std::system_error);
         co_await cleared.stop();
     });
 }
@@ -138,18 +138,18 @@ TEST(Ruvia, http_client_rejects_tls10_and_tls11_without_request_bytes) {
 }
 
 TEST(Ruvia, http_client_ref_builders_moved_response_and_error_contracts) {
-    // Default connection limit and inline error connection_info copy/move ownership.
-    EXPECT_EQ(ruvia::http_client_connection_limits{}.max_open_, std::optional<std::size_t>{256});
+    // Default connection limit and inline failure connection_info copy/move ownership.
+    EXPECT_EQ(ruvia::http_client_connection_limits{}.max_open_, std::optional<ruvia::positive_size>{256});
     ruvia::http_client_connection_info info{.id_ = 42, .remote_ = ruvia::ip_endpoint(ruvia::ip_address("127.0.0.1"), 8443), .reused_ = true, .connect_duration_ = 15ms, .tls_duration_ = 25ms};
-    const ruvia::http_client_error original(make_error_code(ruvia::http_client_errc::io_error), "dropped", ruvia::http_status::bad_gateway, &info, true, 2);
+    const ruvia::http_client_failure original(make_error_code(ruvia::http_client_errc::io_error), "dropped", ruvia::http_status::bad_gateway, &info, true, 2);
     info.id_ = 999;
     info.reused_ = false;
     ASSERT_NE(original.connection_info(), nullptr);
     EXPECT_TRUE(original.connection_info()->id_ == 42U && original.connection_info()->reused_);
-    const ruvia::http_client_error copied(original);
+    const ruvia::http_client_failure copied(original);
     ASSERT_NE(copied.connection_info(), nullptr);
     EXPECT_TRUE(copied.connection_info() != original.connection_info() && copied.connection_info()->id_ == 42U);
-    const ruvia::http_client_error moved(std::move(copied));
+    const ruvia::http_client_failure moved(std::move(copied));
     ASSERT_NE(moved.connection_info(), nullptr);
     EXPECT_EQ(moved.connection_info()->id_, 42U);
 
@@ -499,8 +499,8 @@ public:
         if (c.request().header("x-owned") != "pooled") {
             throw std::runtime_error("WebSocket builder did not retain its fields");
         }
-        while (auto msg = co_await ws.read()) {
-            co_await ws.send_borrowed(std::move(*msg));
+        while (auto msg = (co_await ws.read()).value()) {
+            check_client(co_await ws.send_borrowed(std::move(*msg)));
         }
     }
 };
@@ -665,7 +665,7 @@ void verify_standalone_origins_and_host_cancel(server& srv) {
                 EXPECT_EQ(unwrap_client(co_await src.get("/fluent/redirect").query("location", s.targets().unregistered_ + "/fluent/inspect").send()).status(), ruvia::http_status::found);
                 EXPECT_EQ(unwrap_client(co_await client.executor("secure").get("/fluent/redirect").query("location", s.targets().destination_ + "/fluent/inspect").send()).status(), ruvia::http_status::found);
                 EXPECT_EQ(co_await client_error_code(client.executor("untrusted").get("/fluent/inspect").send()), ruvia::make_error_code(ruvia::http_client_errc::tls_failed));
-                EXPECT_THROW((void)client.executor("unknown"), ruvia::http_client_error);
+                EXPECT_THROW((void)client.executor("unknown"), std::system_error);
             });
 
             // Shared result budget across origins.
@@ -925,13 +925,13 @@ TEST(Ruvia, http_client_fluent_ownership_json_pipe_redirects_and_websocket) {
                             opening.request_stop();
                             EXPECT_EQ(co_await ruvia::sleep_for(worker_val, 120ms), ruvia::sleep_status::elapsed);
                             EXPECT_TRUE(session.connected());
-                            co_await session.text("fluent-ws", {.compress_ = true});
-                            const auto msg = co_await session.read();
+                            check_client(co_await session.text("fluent-ws", {.compress_ = true}));
+                            const auto msg = (co_await session.read()).value();
                             EXPECT_TRUE(msg && msg->text() == "fluent-ws");
                             EXPECT_EQ(co_await system_error_code(session.read({.timeout_ = 20ms})), std::make_error_code(std::errc::timed_out));
                             EXPECT_TRUE(session.connected());
-                            co_await session.close({.code_ = ruvia::websocket_close_status::normal_closure, .reason_ = "pooled"});
-                            EXPECT_FALSE((co_await session.read()).has_value());
+                            check_client(co_await session.close({.code_ = ruvia::websocket_close_status::normal_closure, .reason_ = "pooled"}));
+                            EXPECT_FALSE((co_await session.read()).value().has_value());
                             EXPECT_EQ(session.peer_close_reason(), "pooled");
                         });
                     }

@@ -38,6 +38,7 @@
 #include "http_server_fixture.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
+#include "ruvia/dns.h"
 #include "ruvia/http1_server_response.h"
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_connection.h"
@@ -763,16 +764,16 @@ TEST(Ruvia, http_client_upgrade_tunnels_follow_their_own_idle_timeout) {
         };
         if (auto opened = unwrap_client(co_await upgrade({})); auto* t = opened.tunnel()) {
             (void)co_await ruvia::sleep_for(worker, 150ms);
-            co_await t->stream().write(std::string_view("ping"));
-            EXPECT_EQ(co_await t->stream().read_text(), std::optional<std::string_view>("ping"));
+            check_client(co_await t->stream().write(std::string_view("ping")));
+            EXPECT_EQ((co_await t->stream().read_text()).value(), std::optional<std::string_view>("ping"));
         } else {
             ADD_FAILURE();
         }
         if (auto opened = unwrap_client(co_await upgrade({.idle_timeout_ = 150ms})); auto* t = opened.tunnel()) {
             for (int r = 0; r != 2; ++r) {
                 (void)co_await ruvia::sleep_for(worker, 75ms);
-                co_await t->stream().write(std::string_view("tick"));
-                EXPECT_EQ(co_await t->stream().read_text(), std::optional<std::string_view>("tick"));
+                check_client(co_await t->stream().write(std::string_view("tick")));
+                EXPECT_EQ((co_await t->stream().read_text()).value(), std::optional<std::string_view>("tick"));
             }
             EXPECT_EQ(co_await system_error_code(t->stream().read()), std::make_error_code(std::errc::timed_out));
         } else {
@@ -791,7 +792,7 @@ TEST(Ruvia, http_client_redirect_ranking_dynamic_host_tracking_and_origin_less_a
         routing_peer src(io, &id.context_), dst(io, &id.context_);
         src.redirect_location_ = "https://[2001:0db8:0:0:0:0:0:1]:443/landing";
         const auto mk = [&](std::string_view a, std::string_view u, const routing_peer& p, std::string_view sni) {
-            return ruvia::http_client_config{.alias_ = a, .base_url_ = u, .dial_host_ = "127.0.0.1", .dial_port_ = p.port(), .versions_ = {.http2_ = false}, .tls_ = {.options_ = {.trust_ = ruvia::tls_ca_file{.path_ = id.ca_file_}, .server_name_ = std::string(sni)}}};
+            return ruvia::http_client_config{.alias_ = std::string(a), .base_url_ = std::string(u), .dial_host_ = "127.0.0.1", .dial_port_ = p.port(), .versions_ = {.http2_ = false}, .tls_ = {.options_ = {.trust_ = ruvia::tls_ca_file{.path_ = id.ca_file_}, .server_name_ = std::string(sni)}}};
         };
         const std::array cfgs{mk("default", "https://source.example", src, "source.example"), mk("fallback", "https://[2001:0db8:0:0:0:0:0:1]", dst, "fallback.example"), mk("z-first", "https://[2001:db8::1]", dst, "source.example"), mk("a-second", "https://[2001:0db8:0:0:0:0:0:1]", dst, "source.example")};
         run_clients(att, {&src, &dst}, cfgs, {}, [&](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
@@ -916,7 +917,7 @@ TEST(Ruvia, http_client_dns_snapshot_refresh_concurrency_resolve_and_off_worker_
         auto att = ruvia::worker_attachment(io);
         routing_peer orig(io, nullptr), snap(io, nullptr);
         run_client(att, {&orig, &snap}, {.base_url_ = "http://alias.example", .dial_host_ = "::ffff:127.0.0.1", .dial_port_ = orig.port(), .request_timeout_ = 3s, .versions_ = {.http2_ = false}}, [&](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
-            const std::array eps{ruvia::http_client_endpoint_address("127.0.0.1", snap.port())};
+            const std::array eps{ruvia::ip_endpoint(ruvia::ip_address("127.0.0.1"), snap.port())};
             client.executor().update_dns(eps);
             ruvia::http_client_request_options o;
             o.dial_host_ = "::FFFF:127.0.0.1";
@@ -946,7 +947,7 @@ TEST(Ruvia, http_client_dns_snapshot_refresh_concurrency_resolve_and_off_worker_
             (void)co_await ruvia::sleep_for(worker, 100ms);
             EXPECT_EQ(f.stats().dns_refreshes_, 0U);
 
-            const std::array moved{ruvia::http_client_endpoint_address("127.0.0.1", moved_peer.port())};
+            const std::array moved{ruvia::ip_endpoint(ruvia::ip_address("127.0.0.1"), moved_peer.port())};
             f.update_dns(moved);
             auto r1 = unwrap_client(co_await f.get("/first").send());
             EXPECT_EQ(r1.connection_info().remote_.port(), moved_peer.port());
@@ -1047,16 +1048,16 @@ TEST(Ruvia, http3_client_tunnels_preserve_request_timeout_while_websockets_are_e
                 if (s.request().protocol() == "websocket") {
                     auto acc = co_await s.accept_websocket();
                     if (auto* ws = acc.session()) {
-                        while (const auto m = co_await ws->read()) {
-                            co_await ws->text(m->text());
+                        while (const auto m = (co_await ws->read()).value()) {
+                            check_client(co_await ws->text(m->text()));
                         }
                     }
                 } else if (s.tunnel_requested()) {
                     if (auto* t = co_await s.accept_tunnel()) {
-                        while (const auto c = co_await t->read_text()) {
-                            co_await t->write(std::string(*c));
+                        while (const auto c = (co_await t->read_text()).value()) {
+                            check_client(co_await t->write(std::string(*c)));
                         }
-                        co_await t->finish();
+                        check_client(co_await t->finish());
                     }
                 }
             }});
@@ -1071,18 +1072,18 @@ TEST(Ruvia, http3_client_tunnels_preserve_request_timeout_while_websockets_are_e
                     if (auto opened = unwrap_client(co_await client.executor().connect("echo.test:443").open()); auto* t = opened.tunnel()) {
                         EXPECT_EQ(t->protocol_version(), ruvia::http_protocol_version::http3);
                         (void)co_await ruvia::sleep_for(w, 100ms);
-                        co_await t->stream().write(std::string_view("ping"));
-                        EXPECT_EQ(co_await t->stream().read_text(), std::optional<std::string_view>("ping"));
+                        check_client(co_await t->stream().write(std::string_view("ping")));
+                        EXPECT_EQ((co_await t->stream().read_text()).value(), std::optional<std::string_view>("ping"));
                         EXPECT_EQ(co_await system_error_code(t->stream().read()), std::make_error_code(std::errc::timed_out));
                     } else {
                         ADD_FAILURE();
                     }
                     auto ws = unwrap_client(co_await client.executor().websocket("/ws").connect());
                     (void)co_await ruvia::sleep_for(w, 350ms);
-                    co_await ws.text("alive");
-                    const auto reply = co_await ws.read();
+                    check_client(co_await ws.text("alive"));
+                    const auto reply = (co_await ws.read()).value();
                     EXPECT_TRUE(reply && reply->text() == "alive");
-                    co_await ws.close();
+                    check_client(co_await ws.close());
                 });
             } catch (...) {
                 fail = std::current_exception();

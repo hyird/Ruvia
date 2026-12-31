@@ -65,7 +65,7 @@ constexpr std::size_t max_response_read_chunk_bytes = 65536;
         head.method_ = "GET";
         const auto authority = parse_http_authority(*head.authority_);
         if (!authority) {
-            throw http_client_error(make_error_code(http_client_errc::invalid_request), "invalid CONNECT-UDP authority");
+            throw client_failure_exception(make_error_code(http_client_errc::invalid_request), "invalid CONNECT-UDP authority");
         }
         const http_origin_options options{.host_ = authority->host(), .port_ = authority->port()};
         origin = http_origin_view(pool.config().scheme_, options);
@@ -108,7 +108,7 @@ constexpr std::size_t max_response_read_chunk_bytes = 65536;
 }
 
 [[noreturn]] void throw_body_timeout() {
-    throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP/1 response body decoding timed out");
+    throw client_failure_exception(std::make_error_code(std::errc::timed_out), "HTTP/1 response body decoding timed out");
 }
 
 [[nodiscard]] bool opens_tunnel(const http_client_request_storage& request, const http1_parsed_client_response_head& head) noexcept {
@@ -174,7 +174,7 @@ task<client_transport_result> http1_client_exchange::read_append(http_io_buffer&
 
 task<void> http1_client_exchange::run(const http_client_request_storage& request, const client_exchange_deadline_tracker& initial_deadlines, stop_token stop_token_value, http_client_response_state& state_value) {
     if (!request.is_upgrade() && !request.tunnel_protocol().empty() && !request.udp_tunnel() && request.websocket() == nullptr) {
-        throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "Extended CONNECT requires HTTP/2");
+        throw client_failure_exception(make_error_code(http_client_errc::protocol_unavailable), "Extended CONNECT requires HTTP/2");
     }
     response_ = &state_value;
     deadlines_ = initial_deadlines;
@@ -207,7 +207,7 @@ task<void> http1_client_exchange::run(const http_client_request_storage& request
     auto& write_buffer = connection_.write_buffer_;
     auto prepared_result = prepare_client_head(pool_, request, upload ? &upload->config_ : nullptr, connection_);
     if (const auto* failure = std::get_if<http1_client_request_prepare_error>(&prepared_result)) {
-        throw http_client_error(make_error_code(http_client_errc::invalid_request), http1_client_request_prepare_error_message(*failure));
+        throw client_failure_exception(make_error_code(http_client_errc::invalid_request), http1_client_request_prepare_error_message(*failure));
     }
     auto& prepared = std::get<prepared_http1_client_request>(prepared_result);
     http1_client_response_parser parser(std::move(prepared).take_exchange_state());
@@ -292,19 +292,19 @@ task<http1_parsed_client_response_head> http1_client_exchange::receive_response_
     for (;;) {
         connection_.throw_if_aborted();
         if (deadlines_.active_deadline().expired()) {
-            throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP response head timed out");
+            throw client_failure_exception(std::make_error_code(std::errc::timed_out), "HTTP response head timed out");
         }
         auto parse_result = parser.parse(read_buffer.view());
         if (const auto* failure = parse_result.get_if<http1_client_response_parse_failure>()) {
-            throw http_client_error(make_error_code(http_client_errc::protocol_error), http1_client_response_parse_error_message(failure->error()));
+            throw client_failure_exception(make_error_code(http_client_errc::protocol_error), http1_client_response_parse_error_message(failure->error()));
         }
         if (parse_result.holds<decode_need_input>()) {
             if (read_buffer.size() >= max_http_header_bytes) {
-                throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP response head is too large");
+                throw client_failure_exception(make_error_code(http_client_errc::protocol_error), "HTTP response head is too large");
             }
             const auto head_read_bytes = request.is_tunnel() ? response_read_chunk_bytes : std::clamp(read_buffer.capacity(), response_read_chunk_bytes, max_response_read_chunk_bytes);
             if (!(co_await read_append(read_buffer, head_read_bytes, !shared_inactivity_armed_)).ok()) {
-                throw http_client_error(make_error_code(http_client_errc::io_error), "upstream closed before the HTTP response head");
+                throw client_failure_exception(make_error_code(http_client_errc::io_error), "upstream closed before the HTTP response head");
             }
             if (shared_inactivity_armed_) {
                 deadlines_.on_read_progress(false);
@@ -343,7 +343,7 @@ bool http1_client_exchange::publish_response_head(const http_client_request_stor
     if (auto* websocket = request.websocket()) {
         const auto negotiated = validate_http1_websocket_client_response(websocket->key_, websocket->negotiation_, head);
         if (!negotiated) {
-            throw http_client_error(make_error_code(http_client_errc::handshake_rejected), "invalid HTTP/1 WebSocket handshake response", head.head().status());
+            throw client_failure_exception(make_error_code(http_client_errc::handshake_rejected), "invalid HTTP/1 WebSocket handshake response", head.head().status());
         }
         websocket->selected_subprotocol_ = negotiated->selected_subprotocol_;
         websocket->compression_ = negotiated->compression_;
@@ -374,7 +374,7 @@ bool http1_client_exchange::publish_response_head(const http_client_request_stor
     stop_inactivity();
     const bool tunnel_opened = opens_tunnel(request, head);
     if (!tunnel_opened && (plan.connect_tunnel() || plan.protocol_upgrade())) {
-        throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP tunnel and protocol upgrade responses require a dedicated API");
+        throw client_failure_exception(make_error_code(http_client_errc::protocol_error), "HTTP tunnel and protocol upgrade responses require a dedicated API");
     }
     const http_client_final_head final_head{
         .status_ = head.head().received_status(),
@@ -425,19 +425,19 @@ task<void> http1_client_exchange::receive_response_body(const http_client_reques
             try {
                 return eof ? body_decoder.finish_input(read_buffer.view(), transfer_output, capacity) : body_decoder.decode(read_buffer.view(), transfer_output, capacity);
             } catch (const http_content_codec_error&) {
-                throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP/1 response body decoder failed");
+                throw client_failure_exception(make_error_code(http_client_errc::protocol_error), "HTTP/1 response body decoder failed");
             }
         }();
         const auto consumed = decoded.consumed_bytes();
         body_wire_consumed = saturating_add(body_wire_consumed, static_cast<std::uint64_t>(consumed));
         if (const auto* body = decoded.get_if<decode_output>()) {
             if (!state_value.append_received_body(body->text())) {
-                throw http_client_error(make_error_code(http_client_errc::response_too_large), "HTTP response exceeds configured byte limit");
+                throw client_failure_exception(make_error_code(http_client_errc::response_too_large), "HTTP response exceeds configured byte limit");
             }
         } else if (decoded.holds<http1_body_trailers>()) {
             state_value.set_trailers(body_decoder.extract_trailers());
         } else if (const auto* failure = decoded.get_if<http1_body_decode_failure>()) {
-            throw http_client_error(make_error_code(http_client_errc::protocol_error), http1_body_decode_error_message(failure->error()));
+            throw client_failure_exception(make_error_code(http_client_errc::protocol_error), http1_body_decode_error_message(failure->error()));
         }
         read_buffer.consume(consumed);
         if (decoded.holds<decode_complete>()) {
@@ -465,7 +465,7 @@ task<void> http1_client_exchange::receive_response_body(const http_client_reques
         }
         const auto read = co_await read_append(read_buffer, read_chunk_bytes);
         if (read.error_ == asio::ssl::error::stream_truncated) {
-            throw http_client_error(make_error_code(http_client_errc::io_error), "upstream closed the TLS connection without close_notify");
+            throw client_failure_exception(make_error_code(http_client_errc::io_error), "upstream closed the TLS connection without close_notify");
         }
         eof = !read.ok();
     }
@@ -520,7 +520,7 @@ task<void> http1_client_exchange::wait_for_body_space(http_client_response_state
             throw_body_timeout();
         }
         if (state_value.flags_.abandoned_) {
-            throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP response body was abandoned");
+            throw client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP response body was abandoned");
         }
     }
 }
@@ -568,7 +568,7 @@ task<void> http1_client_exchange::write_tunnel_output(http_client_output_queue& 
             }
             connection_.throw_if_aborted();
             if (error) {
-                throw http_client_error(secure && is_tls_error(error) ? make_error_code(http_client_errc::tls_failed) : make_error_code(http_client_errc::io_error), error_code_text(error));
+                throw client_failure_exception(secure && is_tls_error(error) ? make_error_code(http_client_errc::tls_failed) : make_error_code(http_client_errc::io_error), error_code_text(error));
             }
             if (ending == http_stream_end::end_stream) {
                 output.finish();
@@ -617,7 +617,7 @@ task<void> http1_client_exchange::run_tunnel(http_client_response_state& state_v
                 connection.throw_if_aborted();
             }
             if (state_value.flags_.abandoned_) {
-                throw http_client_error(std::make_error_code(std::errc::operation_canceled), "CONNECT tunnel abandoned");
+                throw client_failure_exception(std::make_error_code(std::errc::operation_canceled), "CONNECT tunnel abandoned");
             }
             if (!connection.connected_ || writer_failure) {
                 break;
@@ -637,7 +637,7 @@ task<void> http1_client_exchange::run_tunnel(http_client_response_state& state_v
             }
             if (!read.ok()) {
                 if (read.error_ == asio::ssl::error::stream_truncated) {
-                    throw http_client_error(make_error_code(http_client_errc::io_error), "upstream closed the TLS connection without close_notify");
+                    throw client_failure_exception(make_error_code(http_client_errc::io_error), "upstream closed the TLS connection without close_notify");
                 }
                 tunnel_state.receive_ended_ = true;
                 deadlines_.on_receive_complete();
@@ -708,7 +708,7 @@ task<void> http1_client_exchange::write_upload(http_client_response_state& state
             }
             connection_.throw_if_aborted();
             if (deadlines_.active_deadline().expired()) {
-                throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP upload timed out");
+                throw client_failure_exception(std::make_error_code(std::errc::timed_out), "HTTP upload timed out");
             }
             if (!upload.content_released_ || (!upload.output_.chunk_ready() && !upload.output_.end_requested_)) {
                 co_await upload.output_.chunk_signal_.wait();
@@ -721,7 +721,7 @@ task<void> http1_client_exchange::write_upload(http_client_response_state& state
                 const auto bytes = payload.view();
                 const auto chunk = writer.plan_chunk(std::span<const char>(bytes.data(), bytes.size()));
                 if (!chunk) {
-                    throw http_client_error(make_error_code(http_client_errc::invalid_request), "HTTP upload content length mismatch");
+                    throw client_failure_exception(make_error_code(http_client_errc::invalid_request), "HTTP upload content length mismatch");
                 }
                 std::array<asio::const_buffer, 3> parts;
                 const auto write_parts = prepare_upload_chunk(connection_, *chunk, parts);
@@ -741,7 +741,7 @@ task<void> http1_client_exchange::write_upload(http_client_response_state& state
                 return writer.plan_finish(finish_buffer, trailers.view());
             }();
             if (!ending) {
-                throw http_client_error(make_error_code(http_client_errc::invalid_request), "HTTP upload trailer or final length rejected");
+                throw client_failure_exception(make_error_code(http_client_errc::invalid_request), "HTTP upload trailer or final length rejected");
             }
             struct completion_guard final {
                 http_client_upload_state& upload_;

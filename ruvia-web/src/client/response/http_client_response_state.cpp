@@ -307,7 +307,7 @@ void response_body_buffer::append_in_flight(http_client_response_memory_domain& 
     if (chunk.size() > capacity - size) {
         constexpr auto max_size = static_cast<std::size_t>((std::numeric_limits<std::ptrdiff_t>::max)());
         if (chunk.size() > max_size - size) {
-            throw http_client_error(make_error_code(http_client_errc::result_budget_exceeded), "HTTP client in-flight response memory budget is exhausted");
+            throw client_failure_exception(make_error_code(http_client_errc::result_budget_exceeded), "HTTP client in-flight response memory budget is exhausted");
         }
         const auto needed = size + chunk.size();
         auto target = (std::max)(needed, (std::min)(max_size, http_client_response_state::saturating_mul(pending_.heap_bytes(), 2)));
@@ -362,8 +362,8 @@ bool response_body_buffer::awaiting_space() const noexcept {
     return !pending_.empty() || !buffered_view().empty();
 }
 
-http_client_error http_client_response_state::make_response_error(std::error_code code, std::string_view message, std::optional<http_status_code> status) const {
-    return http_client_error(code, message, status, bound_connection_info(), flags_.request_written_);
+client_failure_exception http_client_response_state::make_response_error(std::error_code code, std::string_view message, std::optional<http_status_code> status) const {
+    return client_failure_exception(code, message, status, bound_connection_info(), flags_.request_written_);
 }
 
 http_client_in_flight_reservation http_client_exchange_control_state::reserve(http_client_response_state& response) {
@@ -404,7 +404,7 @@ void http_client_exchange_control_state::prepare_retry() {
     // No final head or DATA may be rolled back, even if a peer subsequently
     // claims that the request was not processed.
     if (response_.flags_.head_ready_ || response_.informational_active()) {
-        throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP retry after response delivery");
+        throw client_failure_exception(make_error_code(http_client_errc::protocol_error), "HTTP retry after response delivery");
     }
     attempt_.reset();
     response_.flags_.request_written_ = false;

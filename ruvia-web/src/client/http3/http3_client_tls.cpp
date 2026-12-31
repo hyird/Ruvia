@@ -26,7 +26,7 @@ http3_client_tls::http3_client_tls(http_client_pool& pool) :
     try {
         configure_http3_client_tls_context(*context_.native_handle(), pool.config().tls_);
     } catch (const std::runtime_error& error) {
-        throw http_client_error(make_error_code(http_client_errc::tls_failed), error.what());
+        throw client_failure_exception(make_error_code(http_client_errc::tls_failed), error.what());
     }
     SSL_CTX_set_session_cache_mode(context_.native_handle(), SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
 }

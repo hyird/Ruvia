@@ -48,12 +48,13 @@ TEST(Ruvia, websocket_session_runs_over_caller_owned_tcp_sockets) {
                 auto unread = ws.read();
                 (void)unread;
                 auto msg = co_await ws.read();
-                if (!msg) {
+                if (!msg || !*msg) {
                     throw std::runtime_error("WebSocket message expected");
                 }
-                co_await ws.send_borrowed(std::move(*msg));
+                EXPECT_TRUE((co_await ws.send_borrowed(std::move(**msg))).has_value());
             }
-            EXPECT_FALSE(co_await ws.read());
+            const auto eof = co_await ws.read();
+            EXPECT_TRUE(eof.has_value() && !eof->has_value());
             EXPECT_TRUE(ws.peer_close_code() == ruvia::websocket_close_status::normal_closure && ws.peer_close_reason() == reason);
             term = ws.termination();
         } catch (...) {
@@ -75,11 +76,11 @@ TEST(Ruvia, websocket_session_runs_over_caller_owned_tcp_sockets) {
                 const std::string r(reason);
                 return sess.close({.reason_ = r});
             }();
-            co_await ws.text("composed");
-            if (auto reply = co_await ws.read()) {
-                out.emplace(reply->text());
+            EXPECT_TRUE((co_await ws.text("composed")).has_value());
+            if (auto reply = co_await ws.read(); reply && *reply) {
+                out.emplace((*reply)->text());
             }
-            co_await std::move(close);
+            EXPECT_TRUE((co_await std::move(close)).has_value());
             term = ws.termination();
         } catch (...) {
             err = std::current_exception();
@@ -99,19 +100,22 @@ TEST(Ruvia, websocket_session_retires_unawaited_close_and_join_cold_tasks_on_tea
     auto [srv_sock, cli_sock] = make_socket_pair(io);
 
     auto serve = [](asio::ip::tcp::socket& sock) -> ruvia::task<void> {
-        std::optional<ruvia::task<void>> drop_c, drop_j, await_c, await_j;
+        std::optional<ruvia::task<tl::expected<void, std::error_code>>> drop_c, await_c;
+        std::optional<ruvia::task<void>> drop_j, await_j;
         {
             ruvia::native_duplex_byte_transport<asio::ip::tcp::socket> tr(sock);
             ruvia::websocket_runtime sess(tr.transport(), ruvia::worker_ref::current(), {});
             auto ws = sess.open();
-            auto pre_c = sess.close({.reason_ = "pre-join"}), pre_j = sess.join();
+            auto pre_c = sess.close({.reason_ = "pre-join"});
+            auto pre_j = sess.join();
             drop_c.emplace(sess.close({.reason_ = "drop"}));
             drop_j.emplace(sess.join());
             await_c.emplace(sess.close({.reason_ = "await"}));
             await_j.emplace(sess.join());
             std::exception_ptr err;
             try {
-                EXPECT_FALSE(co_await ws.read());
+                const auto eof = co_await ws.read();
+                EXPECT_TRUE(eof.has_value() && !eof->has_value());
             } catch (...) {
                 err = std::current_exception();
             }
@@ -120,18 +124,19 @@ TEST(Ruvia, websocket_session_retires_unawaited_close_and_join_cold_tasks_on_tea
             if (err) {
                 std::rethrow_exception(err);
             }
-            EXPECT_THROW(co_await std::move(pre_c), std::logic_error);
+            EXPECT_THROW((void)co_await std::move(pre_c), std::logic_error);
             EXPECT_THROW(co_await std::move(pre_j), std::logic_error);
-            EXPECT_THROW(co_await sess.close(), std::logic_error);
+            EXPECT_THROW((void)co_await sess.close(), std::logic_error);
             EXPECT_THROW(co_await sess.join(), std::logic_error);
         }
-        EXPECT_THROW(co_await std::move(*await_c), std::logic_error);
+        EXPECT_THROW((void)co_await std::move(*await_c), std::logic_error);
         EXPECT_THROW(co_await std::move(*await_j), std::logic_error);
         drop_c.reset();
         drop_j.reset();
 
         asio::ip::tcp::socket unopened(sock.get_executor());
-        std::optional<ruvia::task<void>> uc, uj, udc, udj;
+        std::optional<ruvia::task<tl::expected<void, std::error_code>>> uc, udc;
+        std::optional<ruvia::task<void>> uj, udj;
         {
             ruvia::native_duplex_byte_transport<asio::ip::tcp::socket> tr(unopened);
             ruvia::websocket_runtime sess(tr.transport(), ruvia::worker_ref::current(), {});
@@ -140,7 +145,7 @@ TEST(Ruvia, websocket_session_retires_unawaited_close_and_join_cold_tasks_on_tea
             udc.emplace(sess.close());
             udj.emplace(sess.join());
         }
-        EXPECT_THROW(co_await std::move(*uc), std::logic_error);
+        EXPECT_THROW((void)co_await std::move(*uc), std::logic_error);
         EXPECT_THROW(co_await std::move(*uj), std::logic_error);
         udc.reset();
         udj.reset();
@@ -151,7 +156,7 @@ TEST(Ruvia, websocket_session_retires_unawaited_close_and_join_cold_tasks_on_tea
         (void)sess.open();
         std::exception_ptr err;
         try {
-            co_await sess.close({.reason_ = "bye"});
+            EXPECT_TRUE((co_await sess.close({.reason_ = "bye"})).has_value());
         } catch (...) {
             err = std::current_exception();
         }

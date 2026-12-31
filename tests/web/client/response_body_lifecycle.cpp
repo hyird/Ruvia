@@ -696,13 +696,13 @@ TEST(Ruvia, http_client_tunnel_claims_output_when_started_and_retires_after_abor
             } else {
                 EXPECT_TRUE(co_await throws_on_await<std::logic_error>(tunnel->stream().write("bad")));
                 co_await writers.join();
-                co_await std::move(second);
-                co_await std::move(ending);
+                check_client(co_await std::move(second));
+                check_client(co_await std::move(ending));
                 std::string echoed;
-                if (const auto bytes = co_await std::move(reading)) {
+                if (const auto bytes = (co_await std::move(reading)).value()) {
                     echoed.append(reinterpret_cast<const char*>(bytes->data()), bytes->size());
                 }
-                while (const auto bytes = co_await tunnel->stream().read()) {
+                while (const auto bytes = (co_await tunnel->stream().read()).value()) {
                     echoed.append(reinterpret_cast<const char*>(bytes->data()), bytes->size());
                 }
                 EXPECT_EQ(echoed, "abcdef");

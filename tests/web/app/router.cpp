@@ -85,8 +85,8 @@ ruvia::task<ruvia::http_response> read_stream_text_handler(ruvia::buffered_conte
 }
 ruvia::task<void> echo_websocket(ruvia::upgraded_context& c, ruvia::websocket& ws) {
     const auto room = c.request().param("room").value_or("missing");
-    while (auto msg = co_await ws.read()) {
-        co_await ws.text(std::string(room).append(":").append(msg->text()));
+    while (auto msg = unwrap_client(co_await ws.read())) {
+        check_client(co_await ws.text(std::string(room).append(":").append(msg->text())));
     }
 }
 ruvia::task<void> echo_tunnel_route(ruvia::upgraded_context&, ruvia::http_tunnel& t) {
@@ -95,10 +95,10 @@ ruvia::task<void> echo_tunnel_route(ruvia::upgraded_context&, ruvia::http_tunnel
 ruvia::task<void> echo_udp_route(ruvia::upgraded_context& c, ruvia::http_tunnel& t) {
     EXPECT_EQ(c.request().param("host").value_or(""), "echo.test");
     auto ch = t.udp();
-    while (auto dg = co_await ch.read()) {
-        co_await ch.write(dg->bytes());
+    while (auto dg = unwrap_client(co_await ch.read())) {
+        check_client(co_await ch.write(dg->bytes()));
     }
-    co_await ch.finish();
+    check_client(co_await ch.finish());
 }
 ruvia::task<void> check(ruvia::http_client& client, std::string_view method, std::string_view path, ruvia::http_status_code status, std::string_view body) {
     auto resp = unwrap_client(co_await client.executor().request(method, path).send());
@@ -430,8 +430,8 @@ ruvia::task<void> run_freeze_ambiguity_and_rollback(asio::io_context& io, const 
         EXPECT_TRUE(r.status() == ruvia::http_status::ok && r.header("X-Copyable") == "preserved" && co_await read_response_text(r) == "ok");
         auto ws = unwrap_client(co_await client.executor().websocket("/retry").subprotocol("retry.v1").connect());
         EXPECT_EQ(ws.subprotocol(), "retry.v1");
-        co_await ws.close();
-        EXPECT_FALSE(co_await ws.read());
+        ruvia::http_client_test::check_client(co_await ws.close());
+        EXPECT_FALSE(unwrap_client(co_await ws.read()).has_value());
     });
 }
 
@@ -599,27 +599,27 @@ ruvia::task<void> run_upgrades(asio::io_context& io, const ruvia::worker_ref& lo
         calls.clear();
         auto ws = unwrap_client(co_await client.executor().websocket("/ws/lobby").subprotocol("room.v1").subprotocol("room.messaging.v2").connect());
         EXPECT_EQ(ws.subprotocol(), "room.messaging.v2") << tgt.label_;
-        co_await ws.text("hello");
-        const auto msg = co_await ws.read();
+        check_client(co_await ws.text("hello"));
+        const auto msg = unwrap_client(co_await ws.read());
         EXPECT_TRUE(msg && msg->text() == "lobby:hello") << tgt.label_;
-        co_await ws.close();
-        EXPECT_FALSE(co_await ws.read()) << tgt.label_;
+        check_client(co_await ws.close());
+        EXPECT_FALSE(unwrap_client(co_await ws.read())) << tgt.label_;
 
         if (auto opened = unwrap_client(co_await client.executor().connect("echo.test:443").open()); auto* t = opened.tunnel()) {
             EXPECT_EQ(t->status().value(), 200) << tgt.label_;
-            co_await t->stream().write(std::string_view("tunnel bytes"));
-            co_await t->stream().finish();
+            check_client(co_await t->stream().write(std::string_view("tunnel bytes")));
+            check_client(co_await t->stream().finish());
             EXPECT_EQ(co_await read_all_text(t->stream()), "tunnel bytes") << tgt.label_;
         } else {
             ADD_FAILURE() << tgt.label_;
         }
         if (auto udp = unwrap_client(co_await client.executor().connect_udp("/.well-known/masque/udp/echo.test/53/").open()); auto* t = udp.tunnel()) {
             auto ch = t->stream().udp();
-            co_await ch.write(std::string_view("datagram"));
-            const auto pkt = co_await ch.read();
+            check_client(co_await ch.write(std::string_view("datagram")));
+            const auto pkt = unwrap_client(co_await ch.read());
             EXPECT_TRUE(pkt && pkt->text() == "datagram") << tgt.label_;
-            co_await ch.finish();
-            EXPECT_FALSE((co_await ch.read()).has_value()) << tgt.label_;
+            check_client(co_await ch.finish());
+            EXPECT_FALSE(unwrap_client(co_await ch.read()).has_value()) << tgt.label_;
         } else {
             ADD_FAILURE() << tgt.label_;
         }

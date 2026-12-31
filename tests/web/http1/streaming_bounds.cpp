@@ -31,16 +31,23 @@ constexpr std::size_t conn_budget = 1024 * 1024, frag_size = 64 * 1024;
 class streaming_bounds_routes final {
 public:
     ruvia::task<void> echo_tunnel(ruvia::upgraded_context&, ruvia::http_tunnel& t) {
-        try {
-            while (const auto c = co_await t.read()) {
-                co_await t.write(*c);
+        while (const auto c = co_await t.read()) {
+            if (!*c) {
+                break;
             }
-        } catch (const std::system_error&) {
+            if (!(co_await t.write(**c))) {
+                co_return;
+            }
         }
     }
     ruvia::task<void> echo_ws(ruvia::upgraded_context&, ruvia::websocket& ws) {
         while (auto m = co_await ws.read()) {
-            co_await ws.send_borrowed(std::move(*m));
+            if (!*m) {
+                break;
+            }
+            if (!(co_await ws.send_borrowed(std::move(**m)))) {
+                co_return;
+            }
         }
     }
 };

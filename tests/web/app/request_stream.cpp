@@ -273,16 +273,16 @@ ruvia::task<void> serve(ruvia::request_stream& stream) {
             auto* tun = co_await stream.accept_tunnel(ok_st, {.datagrams_ = capsules});
             if (capsules) {
                 auto ch = tun->capsules();
-                while (auto cap = co_await ch.read()) {
-                    co_await ch.write(cap->type(), cap->text());
+                while (auto cap = unwrap_client(co_await ch.read())) {
+                    check_client(co_await ch.write(cap->type(), cap->text()));
                 }
-                co_await ch.finish();
+                check_client(co_await ch.finish());
             } else {
                 auto ch = tun->udp();
-                while (auto dg = co_await ch.read()) {
-                    co_await ch.write(dg->bytes());
+                while (auto dg = unwrap_client(co_await ch.read())) {
+                    check_client(co_await ch.write(dg->bytes()));
                 }
-                co_await ch.finish();
+                check_client(co_await ch.finish());
             }
             co_return;
         }
@@ -487,23 +487,23 @@ ruvia::task<void> exercise_target(ruvia::http_executor client, ruvia::http_proto
     if (auto op = unwrap_client(co_await client.connect_udp("/.well-known/masque/udp/echo.test/53/").open()); auto* t = op.tunnel()) {
         auto ch = t->stream().udp();
         for (const auto msg : {std::string_view{}, std::string_view("reliable-udp")}) {
-            co_await ch.write(msg);
-            auto pkt = co_await ch.read();
+            check_client(co_await ch.write(msg));
+            auto pkt = unwrap_client(co_await ch.read());
             EXPECT_TRUE(pkt && pkt->text() == msg) << label;
         }
-        co_await ch.finish();
-        EXPECT_FALSE((co_await ch.read()).has_value()) << label;
+        check_client(co_await ch.finish());
+        EXPECT_FALSE(unwrap_client(co_await ch.read()).has_value()) << label;
     } else {
         ADD_FAILURE() << label;
     }
     if (ver != ruvia::http_protocol_version::http11) {
         if (auto op = unwrap_client(co_await client.connect("localhost").protocol("echo-capsules").target("/capsules").open()); auto* t = op.tunnel()) {
             auto ch = t->stream().capsules();
-            co_await ch.write(17, "capsule-payload");
-            auto cap = co_await ch.read();
+            check_client(co_await ch.write(17, "capsule-payload"));
+            auto cap = unwrap_client(co_await ch.read());
             EXPECT_TRUE(cap && cap->type() == 17 && cap->text() == "capsule-payload") << label;
-            co_await ch.finish();
-            EXPECT_FALSE((co_await ch.read()).has_value()) << label;
+            check_client(co_await ch.finish());
+            EXPECT_FALSE(unwrap_client(co_await ch.read()).has_value()) << label;
         } else {
             ADD_FAILURE() << label;
         }
@@ -515,18 +515,18 @@ ruvia::task<void> exercise_target(ruvia::http_executor client, ruvia::http_proto
     }
     {
         bool aborted = false;
-        try {
-            auto r = unwrap_client(co_await client.get("/abort").send());
-            aborted = co_await expect_client_body_truncated(r.body());
-        } catch (const ruvia::http_client_error&) {
+        auto r = co_await client.get("/abort").send();
+        if (!r) {
             aborted = true;
+        } else {
+            aborted = co_await expect_client_body_truncated(r->body());
         }
         EXPECT_TRUE(aborted) << label;
     }
     if (auto op = unwrap_client(co_await client.connect("echo.test:443").open()); auto* t = op.tunnel()) {
         const std::string msg = "tunnel bytes over " + label;
-        co_await t->stream().write(msg);
-        co_await t->stream().finish();
+        check_client(co_await t->stream().write(msg));
+        check_client(co_await t->stream().finish());
         EXPECT_TRUE(t->status().value() == 200 && co_await read_all_text(t->stream()) == msg) << label;
     } else {
         ADD_FAILURE() << label;

@@ -268,17 +268,22 @@ void http_tunnel_session_core::abort(duplex_abort_mode mode) noexcept {
     transport_.abort(mode);
 }
 
-task<void> http_tunnel_session_core::finish(operation_options operation) {
+task<tl::expected<void, std::error_code>> http_tunnel_session_core::finish(operation_options operation) {
     if (!lane_.send_ended()) {
-        auto interrupt = lane_.arm_write_interrupt(operation, this, &abort_thunk_default, "HTTP tunnel finish");
-        const write_activity activity(*this);
-        const auto error = co_await transport_.write_bytes({}, http_stream_end::end_stream);
-        interrupt.throw_if_interrupted();
-        if (error) {
-            throw inbound_transport_error(error, "HTTP tunnel finish");
+        try {
+            auto interrupt = lane_.arm_write_interrupt(operation, this, &abort_thunk_default, "HTTP tunnel finish");
+            const write_activity activity(*this);
+            const auto error = co_await transport_.write_bytes({}, http_stream_end::end_stream);
+            interrupt.throw_if_interrupted();
+            if (error) {
+                co_return tl::unexpected(error);
+            }
+            lane_.mark_send_ended();
+        } catch (const std::system_error& error) {
+            co_return tl::unexpected(error.code());
         }
-        lane_.mark_send_ended();
     }
+    co_return tl::expected<void, std::error_code>{};
 }
 
 void http_tunnel_session_core::watch_idle(connection_scanner::entry& scanner, std::optional<timeout_duration> timeout) noexcept {
@@ -312,20 +317,20 @@ void http_tunnel_session_core::abort_thunk_default(void* raw) noexcept {
     static_cast<http_tunnel_session_core*>(raw)->abort();
 }
 
-task<std::optional<std::span<const std::byte>>> http_tunnel_session_core::read_thunk(void* raw, operation_options operation) {
+task<tl::expected<std::optional<std::span<const std::byte>>, std::error_code>> http_tunnel_session_core::read_thunk(void* raw, operation_options operation) {
     auto& owner_value = *static_cast<http_tunnel_session_core*>(raw);
     owner_value.lane_.require_active(tunnel_expired_message);
     return owner_value.lane_.attach(owner_value.read_chunk(std::move(operation)));
 }
 
-task<void> http_tunnel_session_core::write_thunk(void* raw, outbound_bytes&& bytes_value, operation_options operation) {
+task<tl::expected<void, std::error_code>> http_tunnel_session_core::write_thunk(void* raw, outbound_bytes&& bytes_value, operation_options operation) {
     auto& owner_value = *static_cast<http_tunnel_session_core*>(raw);
     owner_value.lane_.require_active(tunnel_expired_message);
     owner_value.lane_.require_send_open(tunnel_send_ended_message);
     return owner_value.lane_.attach(owner_value.write_chunk(std::move(bytes_value), std::move(operation)));
 }
 
-task<void> http_tunnel_session_core::finish_thunk(void* raw, operation_options operation) {
+task<tl::expected<void, std::error_code>> http_tunnel_session_core::finish_thunk(void* raw, operation_options operation) {
     auto& owner_value = *static_cast<http_tunnel_session_core*>(raw);
     owner_value.lane_.require_active(tunnel_expired_message);
     return owner_value.lane_.attach(owner_value.finish_output(std::move(operation)));
@@ -339,13 +344,23 @@ void http_tunnel_session_core::abort_thunk(void* raw, bool malformed) noexcept {
     }
 }
 
-task<std::optional<http_tunnel_input>> http_tunnel_session_core::read_datagram_thunk(void* raw, operation_options operation) {
+http_tunnel::status_snapshot http_tunnel_session_core::status_thunk(const void* raw) noexcept {
+    const auto& owner_value = *static_cast<const http_tunnel_session_core*>(raw);
+    return {
+        .connected_ = owner_value.connected(),
+        .aborted_ = owner_value.aborted(),
+        .bytes_received_ = owner_value.bytes_received(),
+        .bytes_sent_ = owner_value.bytes_sent(),
+    };
+}
+
+task<tl::expected<std::optional<http_tunnel_input>, std::error_code>> http_tunnel_session_core::read_datagram_thunk(void* raw, operation_options operation) {
     auto& owner_value = *static_cast<http_tunnel_session_core*>(raw);
     owner_value.lane_.require_active(tunnel_expired_message);
     return owner_value.lane_.attach(owner_value.read_datagram(std::move(operation)));
 }
 
-task<bool> http_tunnel_session_core::write_datagram_thunk(void* raw, std::string_view bytes, operation_options operation) {
+task<tl::expected<bool, std::error_code>> http_tunnel_session_core::write_datagram_thunk(void* raw, std::string_view bytes, operation_options operation) {
     auto& owner_value = *static_cast<http_tunnel_session_core*>(raw);
     owner_value.lane_.require_active(tunnel_expired_message);
     return owner_value.lane_.attach(owner_value.write_datagram(bytes, std::move(operation)));
@@ -364,77 +379,104 @@ task<bool> http_tunnel_session_core::read_some() {
 
 // The returned view borrows delivered_ (preread input) or read_buffer_
 // until the next read starts; an empty chunk is never returned.
-task<std::optional<std::span<const std::byte>>> http_tunnel_session_core::read_chunk(operation_options operation) {
+task<tl::expected<std::optional<std::span<const std::byte>>, std::error_code>> http_tunnel_session_core::read_chunk(operation_options operation) {
     auto lease = lane_.claim_read(tunnel_lane_in_progress);
     inbound_discard(delivered_, delivered_reservation_);
-    auto interrupt = lane_.arm_read_interrupt(operation, "HTTP tunnel read");
-    if (!pending_.empty()) {
-        delivered_reservation_.swap(pending_reservation_);
-        delivered_ = std::exchange(pending_, std::string{});
-        co_return as_bytes(std::string_view(delivered_));
-    }
-    while (!lane_.receive_ended()) {
-        interrupt.throw_if_interrupted();
-        read_buffer_.clear();
-        const bool has_more = co_await transport_.read_more(read_buffer_, duplex_byte_lane::make_read_check(interrupt), lane_.read_cancellation_slot(), &read_reservation_);
-        last_transfer_ms_ = steady_stamp_ms();
-        if (!has_more) {
-            lane_.mark_receive_ended();
-        } else if (!read_buffer_.empty()) {
-            co_return read_buffer_.bytes();
-        }
-    }
-    co_return std::nullopt;
-}
-
-task<void> http_tunnel_session_core::write_chunk(outbound_bytes bytes_value, operation_options operation) {
-    auto lease = lane_.claim_write(tunnel_lane_in_progress);
-    lane_.require_send_open(tunnel_send_ended_message);
-    auto interrupt = lane_.arm_write_interrupt(operation, this, &abort_thunk_default, "HTTP tunnel write");
-    const write_activity activity(*this);
-    const auto error = co_await transport_.write_bytes(bytes_value.text(), http_stream_end::keep_open);
-    interrupt.throw_if_interrupted();
-    if (error) {
-        throw inbound_transport_error(error, "HTTP tunnel write");
-    }
-}
-
-task<void> http_tunnel_session_core::finish_output(operation_options operation) {
-    auto lease = lane_.claim_write(tunnel_lane_in_progress);
-    co_await finish(std::move(operation));
-}
-
-task<std::optional<http_tunnel_input>> http_tunnel_session_core::read_datagram(operation_options operation) {
-    auto lease = lane_.claim_read(tunnel_lane_in_progress);
-    inbound_discard(delivered_, delivered_reservation_);
-    auto interrupt = lane_.arm_read_interrupt(operation, "HTTP tunnel read");
-    if (!pending_.empty()) {
-        pending_reservation_.clear();
-        co_return http_tunnel_input{std::exchange(pending_, std::string{}), false};
-    }
-    if (lane_.receive_ended()) {
-        co_return std::nullopt;
-    }
-    auto input = co_await transport_.read_datagram(duplex_byte_lane::make_read_check(interrupt), lane_.read_cancellation_slot());
-    last_transfer_ms_ = steady_stamp_ms();
-    if (!input) {
-        lane_.mark_receive_ended();
-    }
-    co_return input;
-}
-
-task<bool> http_tunnel_session_core::write_datagram(std::string_view bytes, operation_options operation) {
-    auto lease = lane_.claim_write(tunnel_lane_in_progress);
-    lane_.require_send_open(tunnel_send_ended_message);
-    auto interrupt = lane_.arm_write_interrupt(operation, this, &abort_thunk_default, "HTTP tunnel write");
-    const write_activity activity(*this);
     try {
-        const bool sent = co_await transport_.write_datagram(bytes);
+        auto interrupt = lane_.arm_read_interrupt(operation, "HTTP tunnel read");
+        if (!pending_.empty()) {
+            delivered_reservation_.swap(pending_reservation_);
+            delivered_ = std::exchange(pending_, std::string{});
+            bytes_received_ += delivered_.size();
+            co_return std::optional<std::span<const std::byte>>{as_bytes(std::string_view(delivered_))};
+        }
+        while (!lane_.receive_ended()) {
+            interrupt.throw_if_interrupted();
+            read_buffer_.clear();
+            const bool has_more = co_await transport_.read_more(read_buffer_, duplex_byte_lane::make_read_check(interrupt), lane_.read_cancellation_slot(), &read_reservation_);
+            last_transfer_ms_ = steady_stamp_ms();
+            if (!has_more) {
+                lane_.mark_receive_ended();
+            } else if (!read_buffer_.empty()) {
+                bytes_received_ += read_buffer_.bytes().size();
+                co_return std::optional<std::span<const std::byte>>{read_buffer_.bytes()};
+            }
+        }
+        co_return std::optional<std::span<const std::byte>>{std::nullopt};
+    } catch (const std::system_error& error) {
+        co_return tl::unexpected(error.code());
+    }
+}
+
+task<tl::expected<void, std::error_code>> http_tunnel_session_core::write_chunk(outbound_bytes bytes_value, operation_options operation) {
+    auto lease = lane_.claim_write(tunnel_lane_in_progress);
+    lane_.require_send_open(tunnel_send_ended_message);
+    try {
+        auto interrupt = lane_.arm_write_interrupt(operation, this, &abort_thunk_default, "HTTP tunnel write");
+        const write_activity activity(*this);
+        const auto error = co_await transport_.write_bytes(bytes_value.text(), http_stream_end::keep_open);
         interrupt.throw_if_interrupted();
-        co_return sent;
-    } catch (...) {
-        interrupt.throw_if_interrupted();
-        throw;
+        if (error) {
+            co_return tl::unexpected(error);
+        }
+        bytes_sent_ += bytes_value.size();
+        co_return tl::expected<void, std::error_code>{};
+    } catch (const std::system_error& error) {
+        co_return tl::unexpected(error.code());
+    }
+}
+
+task<tl::expected<void, std::error_code>> http_tunnel_session_core::finish_output(operation_options operation) {
+    auto lease = lane_.claim_write(tunnel_lane_in_progress);
+    co_return co_await finish(std::move(operation));
+}
+
+task<tl::expected<std::optional<http_tunnel_input>, std::error_code>> http_tunnel_session_core::read_datagram(operation_options operation) {
+    auto lease = lane_.claim_read(tunnel_lane_in_progress);
+    inbound_discard(delivered_, delivered_reservation_);
+    try {
+        auto interrupt = lane_.arm_read_interrupt(operation, "HTTP tunnel read");
+        if (!pending_.empty()) {
+            pending_reservation_.clear();
+            auto bytes_value = std::exchange(pending_, std::string{});
+            bytes_received_ += bytes_value.size();
+            co_return std::optional<http_tunnel_input>{http_tunnel_input{std::move(bytes_value), false}};
+        }
+        if (lane_.receive_ended()) {
+            co_return std::optional<http_tunnel_input>{std::nullopt};
+        }
+        auto input = co_await transport_.read_datagram(duplex_byte_lane::make_read_check(interrupt), lane_.read_cancellation_slot());
+        last_transfer_ms_ = steady_stamp_ms();
+        if (!input) {
+            lane_.mark_receive_ended();
+        } else {
+            bytes_received_ += input->bytes_.size();
+        }
+        co_return input;
+    } catch (const std::system_error& error) {
+        co_return tl::unexpected(error.code());
+    }
+}
+
+task<tl::expected<bool, std::error_code>> http_tunnel_session_core::write_datagram(std::string_view bytes, operation_options operation) {
+    auto lease = lane_.claim_write(tunnel_lane_in_progress);
+    lane_.require_send_open(tunnel_send_ended_message);
+    try {
+        auto interrupt = lane_.arm_write_interrupt(operation, this, &abort_thunk_default, "HTTP tunnel write");
+        const write_activity activity(*this);
+        try {
+            const bool sent = co_await transport_.write_datagram(bytes);
+            interrupt.throw_if_interrupted();
+            if (sent) {
+                bytes_sent_ += bytes.size();
+            }
+            co_return sent;
+        } catch (...) {
+            interrupt.throw_if_interrupted();
+            throw;
+        }
+    } catch (const std::system_error& error) {
+        co_return tl::unexpected(error.code());
     }
 }
 
@@ -457,8 +499,13 @@ task<void> finish_tunnel_session(http_tunnel_session_core& session_value, std::e
         } deadline{session_value, steady_deadline_ms(steady_stamp_ms(), timeout.value()), {}};
         scanner.register_periodic_check(deadline.registration_, &deadline, &drain_deadline::tick);
         try {
-            co_await session_value.finish();
-            co_await session_value.drain();
+            const auto finished = co_await session_value.finish();
+            if (!finished) {
+                sink_value.invoke(remote, std::make_exception_ptr(inbound_transport_error(finished.error(), "HTTP tunnel finish")));
+                session_value.abort();
+            } else {
+                co_await session_value.drain();
+            }
         } catch (...) {
             sink_value.invoke(remote, std::current_exception());
             session_value.abort();

@@ -81,38 +81,46 @@ public:
         std::optional<std::string> retained;
         (void)t.read();
         while (auto chunk = co_await t.read()) {
+            if (!*chunk) {
+                break;
+            }
             {
                 std::lock_guard lock(o.mutex_);
-                o.received_.append(reinterpret_cast<const char*>(chunk->data()), chunk->size());
+                o.received_.append(reinterpret_cast<const char*>((*chunk)->data()), (*chunk)->size());
             }
             if (!retained) {
-                retained.emplace(reinterpret_cast<const char*>(chunk->data()), chunk->size());
+                retained.emplace(reinterpret_cast<const char*>((*chunk)->data()), (*chunk)->size());
             }
-            co_await t.write(*chunk);
+            if (!(co_await t.write(**chunk))) {
+                co_return;
+            }
             o.stable_ = o.stable_ && retained->find_first_not_of('t') == std::string_view::npos;
         }
         o.saw_eof_ = true;
-        co_await t.finish();
+        (void)co_await t.finish();
     }
     ruvia::task<void> slow_tunnel(ruvia::upgraded_context& c, ruvia::http_tunnel& t) {
         (void)co_await ruvia::sleep_for(c.worker(), 150ms);
         std::size_t n = 0;
         while (auto chunk = co_await t.read()) {
-            n += chunk->size();
+            if (!*chunk) {
+                break;
+            }
+            n += (*chunk)->size();
         }
         const auto s = std::to_string(n);
-        co_await t.write(std::string_view(s));
-        co_await t.finish();
+        (void)co_await t.write(std::string_view(s));
+        (void)co_await t.finish();
     }
     ruvia::task<void> capsules(ruvia::upgraded_context& c, ruvia::http_tunnel& t) {
         auto stream = t.capsules();
         if (c.worker_state<std::shared_ptr<connect_obs>>()->halfclose_capsules_) {
-            co_await stream.finish();
+            (void)co_await stream.finish();
         }
-        try {
-            while (co_await stream.read()) {
+        while (const auto cap = co_await stream.read()) {
+            if (!*cap) {
+                break;
             }
-        } catch (const std::runtime_error&) {
         }
     }
     ruvia::task<ruvia::http_response> slow_upload(ruvia::buffered_context& c) {

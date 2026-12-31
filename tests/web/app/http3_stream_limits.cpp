@@ -16,6 +16,7 @@
 #include <gtest/gtest.h>
 
 #include "http3_test_client.h"
+#include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/context.h"
 #include "ruvia/http_header.h"
@@ -104,13 +105,13 @@ void register_routes(ruvia::router& routes, observation& state) {
         auto tunnel = raw.udp();
         co_await await_release(c, state);
         std::size_t pkts = 0, bytes = 0;
-        while (const auto p = co_await tunnel.read()) {
+        while (const auto p = (co_await tunnel.read()).value()) {
             ++pkts;
             bytes += p->text().size();
         }
         state.datagram_bytes_ = bytes;
         state.datagrams_ = pkts;
-        co_await tunnel.finish();
+        ruvia::http_client_test::check_client(co_await tunnel.finish());
     });
     routes.post("/slow-upload", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         (void)co_await ruvia::sleep_for(c.worker(), 200ms);
@@ -123,11 +124,11 @@ void register_routes(ruvia::router& routes, observation& state) {
     routes.connect("slow-tunnel.test:443", [](ruvia::upgraded_context& c, ruvia::http_tunnel& tunnel) -> ruvia::task<void> {
         (void)co_await ruvia::sleep_for(c.worker(), 200ms);
         std::size_t n = 0;
-        while (const auto chunk = co_await tunnel.read()) {
+        while (const auto chunk = (co_await tunnel.read()).value()) {
             n += chunk->size();
         }
-        co_await tunnel.write(std::to_string(n));
-        co_await tunnel.finish();
+        ruvia::http_client_test::check_client(co_await tunnel.write(std::to_string(n)));
+        ruvia::http_client_test::check_client(co_await tunnel.finish());
     });
     const auto upload = [&state](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         state.uploaded_bytes_ = (co_await c.body().read_text()).size();

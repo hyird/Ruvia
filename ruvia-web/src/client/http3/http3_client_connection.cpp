@@ -97,7 +97,7 @@ bool http3_client_connection::connecting() const noexcept {
 }
 
 bool http3_client_connection::admits_connecting_request() const noexcept {
-    return race_->selecting_ && !race_->retired_ && users_ < pool_.config().http3_.max_concurrent_streams_;
+    return race_->selecting_ && !race_->retired_ && users_ < pool_.config().http3_.max_concurrent_streams_.value();
 }
 
 bool http3_client_connection::idle() const noexcept {
@@ -172,7 +172,7 @@ std::size_t http3_client_connection::available() const noexcept {
     if (race_->selecting_ || race_->retired_) {
         return 0;
     }
-    const auto limit = pool_.config().http3_.max_concurrent_streams_;
+    const auto limit = pool_.config().http3_.max_concurrent_streams_.value();
     if (!session_) {
         return limit - (std::min)(users_, limit);
     }
@@ -189,7 +189,7 @@ auto http3_client_connection::session::prepare_stream_attempt(http3_client_strea
             if (attempt == 0) {
                 co_return stream_admission::retry;
             }
-            throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "HTTP/3 session is draining");
+            throw client_failure_exception(make_error_code(http_client_errc::protocol_unavailable), "HTTP/3 session is draining");
         }
         if (!quic_->handshake_completed() && (!may_send_early || attempt != 0 || early_rejected_)) {
             co_await item.signal_.wait();
@@ -214,7 +214,7 @@ auto http3_client_connection::session::prepare_stream_attempt(http3_client_strea
             }
             awaiting_settings = false;
         }
-        if (streams_.active_.size() < pool_.config().http3_.max_concurrent_streams_) {
+        if (streams_.active_.size() < pool_.config().http3_.max_concurrent_streams_.value()) {
             if (auto id = quic_->open_request_stream()) {
                 streams_.assign(item, *id);
                 co_return stream_admission::opened;
@@ -261,7 +261,7 @@ task<void> http3_client_connection::session::run_stream_exchange(http3_client_st
 task<http3_exchange_result> http3_client_connection::execute(const http_client_request_storage& request, bool fallback, std::string_view alt_used, client_exchange_deadline_tracker& deadlines, stop_token stop, http_client_response_state& response) {
     const std::string_view host = route_.host_;
     if (request.is_upgrade()) {
-        throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "HTTP/1 Upgrade is unavailable over HTTP/3");
+        throw client_failure_exception(make_error_code(http_client_errc::protocol_unavailable), "HTTP/1 Upgrade is unavailable over HTTP/3");
     }
     if (request.options_.fresh_connection_) {
         close();
@@ -333,23 +333,23 @@ task<http3_exchange_result> http3_client_connection::execute(const http_client_r
         }
         if (attempt != 0 || response.has_output()) {
             const auto error = self.usable() ? http_client_errc::protocol_error : http_client_errc::protocol_unavailable;
-            throw http_client_error(make_error_code(error), "HTTP/3 request was not processed and cannot be replayed");
+            throw client_failure_exception(make_error_code(error), "HTTP/3 request was not processed and cannot be replayed");
         }
     }
-    throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP/3 request attempts exhausted");
+    throw client_failure_exception(make_error_code(http_client_errc::protocol_error), "HTTP/3 request attempts exhausted");
 }
 
 task<void> http3_client_connection::migrate(ip_address local_address, std::uint16_t port, const operation_deadline& timeout, stop_token stop) {
     if (stop.stop_requested()) {
-        throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP/3 migration cancelled");
+        throw client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP/3 migration cancelled");
     }
     if (!session_) {
-        throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "HTTP/3 endpoint selection is in progress");
+        throw client_failure_exception(make_error_code(http_client_errc::protocol_unavailable), "HTTP/3 endpoint selection is in progress");
     }
     auto& self = *session_;
     session::operation_lease borrowed(self);
     if (!self.usable() || !self.quic_->handshake_completed()) {
-        throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "migration requires an authenticated active HTTP/3 connection");
+        throw client_failure_exception(make_error_code(http_client_errc::protocol_unavailable), "migration requires an authenticated active HTTP/3 connection");
     }
     if (self.migrating_ || self.old_socket_) {
         throw std::logic_error("HTTP/3 path migration is already active");
@@ -382,7 +382,7 @@ task<void> http3_client_connection::migrate(ip_address local_address, std::uint1
                 ? std::make_error_code(std::errc::timed_out)
                 : make_error_code(http_client_errc::io_error);
             self.close(code);
-            throw http_client_error(code, "HTTP/3 migration stopped");
+            throw client_failure_exception(code, "HTTP/3 migration stopped");
         }
     };
     check();
@@ -391,17 +391,17 @@ task<void> http3_client_connection::migrate(ip_address local_address, std::uint1
     try {
         const asio::ip::udp::endpoint requested(to_asio_address(local_address), port);
         if (requested.protocol() != self.remote_.protocol()) {
-            throw http_client_error(make_error_code(http_client_errc::connect_failed), "HTTP/3 migration address family mismatch");
+            throw client_failure_exception(make_error_code(http_client_errc::connect_failed), "HTTP/3 migration address family mismatch");
         }
         replacement->open(requested.protocol());
         replacement->bind(requested);
         replacement->connect(self.remote_);
         replacement->non_blocking(true);
         local = replacement->local_endpoint();
-    } catch (const http_client_error&) {
+    } catch (const client_failure_exception&) {
         throw;
     } catch (const std::system_error&) {
-        throw http_client_error(make_error_code(http_client_errc::connect_failed), "HTTP/3 migration socket setup failed");
+        throw client_failure_exception(make_error_code(http_client_errc::connect_failed), "HTTP/3 migration socket setup failed");
     }
     worker_timer_registration timer;
     if (const auto deadline = timeout.deadline()) {
@@ -423,7 +423,7 @@ task<void> http3_client_connection::migrate(ip_address local_address, std::uint1
             break;
         }
         if (result.status_ != http3_quic_status::would_block) {
-            throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "peer or QUIC state forbids active migration");
+            throw client_failure_exception(make_error_code(http_client_errc::protocol_unavailable), "peer or QUIC state forbids active migration");
         }
         self.writer_.notify();
         co_await self.changed_.wait();
@@ -484,14 +484,14 @@ task<void> http3_client_connection::migrate(ip_address local_address, std::uint1
 
 task<bool> http3_client_connection::send_datagram(http_client_response_state& response, std::span<const std::byte> bytes) {
     if (!session_) {
-        throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 datagram session is retired");
+        throw client_failure_exception(make_error_code(http_client_errc::closing), "HTTP/3 datagram session is retired");
     }
     auto& self = *session_;
     session::operation_lease borrowed(self);
     auto* const tunnel = response.accepted_tunnel();
     auto* item = response.bound_stream<http3_client_stream>();
     if (!item || &item->owner_ != &self || item->connection_generation_ != self.generation_ || tunnel == nullptr) {
-        throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 datagram stream is closed");
+        throw client_failure_exception(make_error_code(http_client_errc::closing), "HTTP/3 datagram stream is closed");
     }
     if (!tunnel->http3_native_datagrams_) {
         co_return false;
@@ -503,7 +503,7 @@ task<bool> http3_client_connection::send_datagram(http_client_response_state& re
         self.check(*item);
         if (bound.expired()) {
             item->timeout();
-            throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP/3 datagram output timeout");
+            throw client_failure_exception(std::make_error_code(std::errc::timed_out), "HTTP/3 datagram output timeout");
         }
         const auto status = self.quic_->submit_datagram(stream_id, bytes);
         if (status == http3_quic_status::accepted) {
@@ -516,7 +516,7 @@ task<bool> http3_client_connection::send_datagram(http_client_response_state& re
             co_return false;
         }
         if (status != http3_quic_status::would_block) {
-            throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP/3 datagram submission failed");
+            throw client_failure_exception(make_error_code(http_client_errc::protocol_error), "HTTP/3 datagram submission failed");
         }
         // Only a blocked submission needs a wakeup. Keep the original
         // deadline and reacquire the stream after each suspension.
@@ -531,14 +531,14 @@ task<bool> http3_client_connection::send_datagram(http_client_response_state& re
         item = response.bound_stream<http3_client_stream>();
         if (!item || &item->owner_ != &self || item->id_ != stream_id || item->connection_generation_ != self.generation_) {
             response.rethrow_response_failure();
-            throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 datagram stream retired");
+            throw client_failure_exception(make_error_code(http_client_errc::closing), "HTTP/3 datagram stream retired");
         }
     }
 }
 
 void http3_client_stream::reprioritize(http_priority priority) {
     if (connection_generation_ != owner_.generation_ || !owner_.open_ || !owner_.quic_ || owner_.quic_->closed() || failed()) {
-        throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 response connection is retired");
+        throw client_failure_exception(make_error_code(http_client_errc::closing), "HTTP/3 response connection is retired");
     }
     require_http3_accepted(owner_.quic_->submit_priority_update(*id_, {.urgency_ = priority.urgency_, .incremental_ = priority.incremental_}));
     owner_.writer_.notify();

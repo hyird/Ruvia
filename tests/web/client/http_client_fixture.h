@@ -114,6 +114,15 @@ template <typename value_type>
 }
 
 template <typename value_type>
+[[nodiscard]] inline ruvia::task<std::optional<std::error_code>> system_error_code(ruvia::task<tl::expected<value_type, std::error_code>> op) {
+    const auto result = co_await std::move(op);
+    if (!result) {
+        co_return result.error();
+    }
+    co_return std::nullopt;
+}
+
+template <typename value_type>
 [[nodiscard]] inline ruvia::task<std::optional<std::error_code>> system_error_code(ruvia::task<value_type> op) {
     try {
         if constexpr (std::is_void_v<value_type>) {

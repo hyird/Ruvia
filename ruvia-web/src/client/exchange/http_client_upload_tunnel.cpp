@@ -63,20 +63,17 @@ struct in_flight_output_guard final {
 // handle upload validation/trailers and tunnel retirement without another task.
 // The operation's own interruption aborts the exchange or tunnel and reports
 // its timeout or cancellation, even if the driver had already taken the chunk.
-template <typename policy, bool expected_result = false>
-[[nodiscard]] task<std::conditional_t<expected_result, tl::expected<void, http_client_failure>, void>> write_client_output(http_client_response_state* state_value, http_client_output_write_input input) {
+template <typename policy, typename error_type>
+[[nodiscard]] task<tl::expected<void, error_type>> write_client_output(http_client_response_state* state_value, http_client_output_write_input input) {
     auto& output = *state_value->output();
     auto activity = acquire_lane(output.operation_active_, "HTTP client output operation is already active");
     try {
         const http_client_operation_interruption interruption(*state_value, http_client_operation_lane::output, input.operation_);
         policy::require_write(*state_value);
         if (input.bytes_.empty()) {
-            if constexpr (expected_result) {
-                co_return tl::expected<void, http_client_failure>{};
-            } else {
-                co_return;
-            }
+            co_return tl::expected<void, error_type>{};
         }
+        const auto byte_count = input.bytes_.size();
         output.publish_chunk(std::move(input.bytes_));
         in_flight_output_guard in_flight{*state_value, output};
         while (output.chunk_ready() && !output.stopped_) {
@@ -89,30 +86,29 @@ template <typename policy, bool expected_result = false>
         if (output.chunk_ready()) {
             policy::throw_stopped(*state_value);
         }
-        if constexpr (expected_result) {
-            co_return tl::expected<void, http_client_failure>{};
+        if constexpr (std::same_as<error_type, std::error_code>) {
+            if (auto* tunnel = state_value->tunnel()) {
+                tunnel->bytes_sent_ += byte_count;
+            }
         }
-    } catch (const http_client_error& error) {
-        if constexpr (expected_result) {
-            co_return tl::unexpected(http_client_failure::from_error(error));
+        co_return tl::expected<void, error_type>{};
+    } catch (client_failure_exception& error) {
+        if constexpr (std::same_as<error_type, http_client_failure>) {
+            co_return tl::unexpected(std::move(error).take_failure());
         } else {
-            throw;
+            co_return tl::unexpected(error.code());
         }
     }
 }
 
-template <typename policy, typename input_type, bool expected_result = false>
-[[nodiscard]] task<std::conditional_t<expected_result, tl::expected<void, http_client_failure>, void>> finish_client_output(http_client_response_state* state_value, input_type input, operation_options operation) {
+template <typename policy, typename input_type, typename error_type>
+[[nodiscard]] task<tl::expected<void, error_type>> finish_client_output(http_client_response_state* state_value, input_type input, operation_options operation) {
     auto& output = *state_value->output();
     auto activity = acquire_lane(output.operation_active_, "HTTP client output operation is already active");
     try {
         const http_client_operation_interruption interruption(*state_value, http_client_operation_lane::output, operation);
         if (!policy::begin_finish(*state_value, input)) {
-            if constexpr (expected_result) {
-                co_return tl::expected<void, http_client_failure>{};
-            } else {
-                co_return;
-            }
+            co_return tl::expected<void, error_type>{};
         }
         if (output.chunk_ready()) {
             throw std::logic_error("HTTP client output queue still owns a chunk");
@@ -128,14 +124,12 @@ template <typename policy, typename input_type, bool expected_result = false>
         if (!output.ended_) {
             policy::throw_stopped(*state_value);
         }
-        if constexpr (expected_result) {
-            co_return tl::expected<void, http_client_failure>{};
-        }
-    } catch (const http_client_error& error) {
-        if constexpr (expected_result) {
-            co_return tl::unexpected(http_client_failure::from_error(error));
+        co_return tl::expected<void, error_type>{};
+    } catch (client_failure_exception& error) {
+        if constexpr (std::same_as<error_type, http_client_failure>) {
+            co_return tl::unexpected(std::move(error).take_failure());
         } else {
-            throw;
+            co_return tl::unexpected(error.code());
         }
     }
 }
@@ -173,8 +167,8 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_respon
             co_return co_await http_client_request::follow_redirects(std::move(redirect_request), std::move(pin), redirect_deadline);
         }
         co_return std::move(pin);
-    } catch (const http_client_error& error) {
-        co_return tl::unexpected(http_client_failure::from_error(error));
+    } catch (client_failure_exception& error) {
+        co_return tl::unexpected(std::move(error).take_failure());
     }
 }
 
@@ -191,7 +185,7 @@ struct upload_output_policy final {
     static void require_write(detail::http_client_response_state& state_value) {
         const auto& queue = state_value.upload()->output_;
         if (queue.stopped_ || queue.ended_ || queue.end_requested_) {
-            throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP request upload is no longer writable");
+            throw detail::client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP request upload is no longer writable");
         }
     }
     static bool begin_finish(detail::http_client_response_state& state_value, detail::http_client_upload_end_input& input) {
@@ -206,7 +200,7 @@ struct upload_output_policy final {
         if (state_value.failure_) {
             std::rethrow_exception(state_value.failure_);
         }
-        throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP request upload stopped");
+        throw detail::client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP request upload stopped");
     }
 };
 // One cold frame per distinct endpoint scope.
@@ -247,9 +241,9 @@ struct proxy_transfer final {
             if (!end && !defer_to_response(end.error().code())) {
                 fail(std::move(end.error()));
             }
-        } catch (const http_client_error& error) {
+        } catch (detail::client_failure_exception& error) {
             if (!defer_to_response(error.code())) {
-                fail(http_client_failure::from_error(error));
+                fail(std::move(error).take_failure());
             }
         } catch (const std::system_error& error) {
             if (!tasks_.stop_requested()) {
@@ -320,7 +314,7 @@ task<void> http_client_request_body_writer::relay_body(http_client_response pin,
         }
         auto bytes = as_chars(*chunk);
         while (!bytes.empty()) {
-            const auto count = (std::min)(bytes.size(), upload.config_.max_chunk_bytes_);
+            const auto count = (std::min)(bytes.size(), upload.config_.max_chunk_bytes_.value());
             const detail::http_client_operation_interruption interruption(state, detail::http_client_operation_lane::output, next_step());
             if (output.stopped_) {
                 upload_output_policy::throw_stopped(state);
@@ -421,8 +415,8 @@ task<tl::expected<void, http_client_failure>> http_client_request::proxy_owned(h
     if (failure) {
         try {
             std::rethrow_exception(failure);
-        } catch (const http_client_error& error) {
-            transfer.fail(http_client_failure::from_error(error));
+        } catch (detail::client_failure_exception& error) {
+            transfer.fail(std::move(error).take_failure());
         } catch (const std::system_error& error) {
             transfer.fail_downstream(error, state);
         }
@@ -481,10 +475,10 @@ task<tl::expected<void, http_client_failure>> http_client_request_body_writer::w
     }
     state_->require_owner_worker("HTTP exchange must run on its owner worker");
     auto& upload = *state_->upload();
-    if (bytes_value.size() > upload.config_.max_chunk_bytes_) {
+    if (bytes_value.size() > upload.config_.max_chunk_bytes_.value()) {
         throw std::length_error("HTTP upload chunk exceeds configured bound");
     }
-    return upload.output_.output_scope_.attach(detail::write_client_output<upload_output_policy, true>(state_, detail::http_client_output_write_input{http_client_response(state_), std::move(bytes_value), std::move(operation)}));
+    return upload.output_.output_scope_.attach(detail::write_client_output<upload_output_policy, http_client_failure>(state_, detail::http_client_output_write_input{http_client_response(state_), std::move(bytes_value), std::move(operation)}));
 }
 task<tl::expected<void, http_client_failure>> http_client_request_body_writer::finish(argument_list<http_header_view> fields_value, operation_options operation) & {
     if (state_ == nullptr) {
@@ -495,7 +489,7 @@ task<tl::expected<void, http_client_failure>> http_client_request_body_writer::f
     if (trailers.append(fields_value.span()) != http_request_trailer_status::accepted) {
         throw std::invalid_argument("invalid request trailer section");
     }
-    return state_->upload()->output_.output_scope_.attach(detail::finish_client_output<upload_output_policy, detail::http_client_upload_end_input, true>(state_, detail::http_client_upload_end_input{http_client_response(state_), std::move(trailers).take_fields()}, std::move(operation)));
+    return state_->upload()->output_.output_scope_.attach(detail::finish_client_output<upload_output_policy, detail::http_client_upload_end_input, http_client_failure>(state_, detail::http_client_upload_end_input{http_client_response(state_), std::move(trailers).take_fields()}, std::move(operation)));
 }
 bool http_client_request_body_writer::complete() const noexcept {
     return state_ == nullptr || state_->upload()->output_.ended_;
@@ -530,7 +524,7 @@ namespace {
 enum class tunnel_operation { write,
     finish };
 
-[[nodiscard]] detail::http_client_tunnel_state& require_output(detail::http_client_response_state& state, tunnel_operation operation) {
+[[nodiscard]] std::optional<std::error_code> check_output_closed(detail::http_client_response_state& state, tunnel_operation operation) {
     state.require_owner_worker("HTTP client tunnel requires its owner worker");
     // Normal retirement stops the queue after both directions complete, but
     // cannot invalidate a finish that has already succeeded. Writes and failed
@@ -539,12 +533,18 @@ enum class tunnel_operation { write,
     const auto& output = tunnel.output_;
     const bool completed_finish = operation == tunnel_operation::finish && output.ended_ && state.flags_.complete_;
     if (((!state.pool_ || output.stopped_) && !completed_finish) || !tunnel.accepted_ || state.flags_.abandoned_ || state.failure_ || state.flags_.pool_closed_) {
-        throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP client tunnel is closed");
+        if (state.flags_.pool_closed_) {
+            return make_error_code(http_client_errc::closing);
+        }
+        return std::make_error_code(std::errc::operation_canceled);
     }
     if (operation == tunnel_operation::write && (output.ended_ || output.end_requested_)) {
-        throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP client tunnel sending direction is closed");
+        return std::make_error_code(std::errc::operation_canceled);
     }
-    return tunnel;
+    return std::nullopt;
+}
+[[nodiscard]] task<tl::expected<void, std::error_code>> make_tunnel_error_task(std::error_code error) {
+    co_return tl::unexpected(error);
 }
 struct tunnel_output_policy final {
     static void require_write(detail::http_client_response_state& state_value) {
@@ -568,9 +568,9 @@ struct tunnel_output_policy final {
             std::rethrow_exception(state_value.failure_);
         }
         if (state_value.flags_.pool_closed_) {
-            throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client tunnel failed");
+            throw detail::client_failure_exception(make_error_code(http_client_errc::closing), "HTTP client tunnel failed");
         }
-        throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP client tunnel output stopped");
+        throw detail::client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP client tunnel output stopped");
     }
 };
 void abort_tunnel(detail::http_client_response_state* state, bool malformed) noexcept {
@@ -625,48 +625,76 @@ http_client_tunnel_state::http_client_tunnel_state(http_client_response_state& r
     output_(response.memory_domain().worker()),
     config_(config),
     udp_(udp),
-    stream_(response.memory_domain().worker(), &response, &read, &write, &finish, &abort, {.capsules_ = true, .datagrams_ = udp}) {
+    stream_(response.memory_domain().worker(), &response, &read, &write, &finish, &abort, &status, {.capsules_ = true, .datagrams_ = udp}) {
     stream_.client_ = &response;
 }
-task<std::optional<std::span<const std::byte>>> http_client_tunnel_state::read(void* target, operation_options operation) {
+task<tl::expected<std::optional<std::span<const std::byte>>, std::error_code>> http_client_tunnel_state::read(void* target, operation_options operation) {
     auto& state = *static_cast<http_client_response_state*>(target);
     state.require_owner_worker("HTTP client tunnel requires its owner worker");
     return state.body_operation_scope_.attach(read_pinned(http_client_response(&state), std::move(operation)));
 }
-task<std::optional<std::span<const std::byte>>> http_client_tunnel_state::read_pinned(http_client_response pin, operation_options operation) {
+task<tl::expected<std::optional<std::span<const std::byte>>, std::error_code>> http_client_tunnel_state::read_pinned(http_client_response pin, operation_options operation) {
     auto outcome = co_await pin.state_->consume_body<std::span<const std::byte>>(std::move(operation));
     if (!outcome) {
-        throw http_client_error(outcome.error().code(), outcome.error().message(), outcome.error().status());
+        co_return tl::unexpected(outcome.error().code());
+    }
+    if (*outcome) {
+        if (auto* tunnel = pin.state_->tunnel()) {
+            tunnel->bytes_received_ += (*outcome)->size();
+        }
     }
     co_return *outcome;
 }
-task<void> http_client_tunnel_state::write(void* target, outbound_bytes&& bytes, operation_options operation) {
+task<tl::expected<void, std::error_code>> http_client_tunnel_state::write(void* target, outbound_bytes&& bytes, operation_options operation) {
     auto& state_value = *static_cast<http_client_response_state*>(target);
-    auto& tunnel = require_output(state_value, tunnel_operation::write);
-    if (bytes.size() > tunnel.config_.max_chunk_bytes_) {
+    auto& tunnel = *state_value.tunnel();
+    if (const auto closed = check_output_closed(state_value, tunnel_operation::write)) {
+        return make_tunnel_error_task(*closed);
+    }
+    if (bytes.size() > tunnel.config_.max_chunk_bytes_.value()) {
         throw std::length_error("HTTP client tunnel chunk exceeds configured bound");
     }
-    return tunnel.output_.output_scope_.attach(write_client_output<tunnel_output_policy>(&state_value, http_client_output_write_input{http_client_response(&state_value), std::move(bytes), std::move(operation)}));
+    return tunnel.output_.output_scope_.attach(write_client_output<tunnel_output_policy, std::error_code>(&state_value, http_client_output_write_input{http_client_response(&state_value), std::move(bytes), std::move(operation)}));
 }
-task<void> http_client_tunnel_state::finish(void* target, operation_options operation) {
+task<tl::expected<void, std::error_code>> http_client_tunnel_state::finish(void* target, operation_options operation) {
     auto& state_value = *static_cast<http_client_response_state*>(target);
-    auto& tunnel = require_output(state_value, tunnel_operation::finish);
-    return tunnel.output_.output_scope_.attach(finish_client_output<tunnel_output_policy>(&state_value, http_client_response(&state_value), std::move(operation)));
+    auto& tunnel = *state_value.tunnel();
+    if (const auto closed = check_output_closed(state_value, tunnel_operation::finish)) {
+        return make_tunnel_error_task(*closed);
+    }
+    return tunnel.output_.output_scope_.attach(finish_client_output<tunnel_output_policy, http_client_response, std::error_code>(&state_value, http_client_response(&state_value), std::move(operation)));
 }
 void http_client_tunnel_state::abort(void* target, bool malformed) noexcept {
     abort_tunnel(static_cast<http_client_response_state*>(target), malformed);
+}
+http_tunnel::status_snapshot http_client_tunnel_state::status(const void* target) noexcept {
+    const auto& state = *static_cast<const http_client_response_state*>(target);
+    const auto* tunnel = state.tunnel();
+    if (tunnel == nullptr) {
+        return {};
+    }
+    const auto& output = tunnel->output_;
+    const bool completed = output.ended_ && (tunnel->receive_ended_ || state.flags_.complete_);
+    const bool is_aborted = state.flags_.abandoned_ || state.failure_ != nullptr || state.flags_.pool_closed_ || (output.stopped_ && !completed);
+    const bool is_connected = state.pool_ != nullptr && tunnel->accepted_ && !is_aborted && !completed && output.output_scope_.active();
+    return {
+        .connected_ = is_connected,
+        .aborted_ = is_aborted,
+        .bytes_received_ = tunnel->bytes_received_,
+        .bytes_sent_ = tunnel->bytes_sent_,
+    };
 }
 #ifdef RUVIA_ENABLE_HTTP3
 void http_client_tunnel_state::bind_native_datagrams() noexcept {
     stream_.read_datagram_ = &read_datagram;
     stream_.write_datagram_ = &write_datagram;
 }
-task<std::optional<http_tunnel_input>> http_client_tunnel_state::read_datagram(void* target, operation_options operation) {
+task<tl::expected<std::optional<http_tunnel_input>, std::error_code>> http_client_tunnel_state::read_datagram(void* target, operation_options operation) {
     auto& state_value = *static_cast<http_client_response_state*>(target);
     state_value.require_owner_worker("HTTP client tunnel requires its owner worker");
     return state_value.body_operation_scope_.attach(http_client_pool::read_http3_tunnel_input(http_client_response(&state_value), std::move(operation)));
 }
-task<bool> http_client_tunnel_state::write_datagram(void* target, std::string_view bytes, operation_options operation) {
+task<tl::expected<bool, std::error_code>> http_client_tunnel_state::write_datagram(void* target, std::string_view bytes, operation_options operation) {
     auto& state_value = *static_cast<http_client_response_state*>(target);
     state_value.require_owner_worker("HTTP client tunnel requires its owner worker");
     return state_value.tunnel()->output_.output_scope_.attach(http_client_pool::send_http3_datagram(http_client_response(&state_value), bytes, std::move(operation)));

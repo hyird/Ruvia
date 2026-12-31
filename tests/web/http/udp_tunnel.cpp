@@ -64,11 +64,14 @@ public:
         sync([&] {
             return t.write("raw");
         });
-        ret.capsule_ = co_await stream->read();
+        auto cap_res = co_await stream->read();
+        if (cap_res) {
+            ret.capsule_ = std::move(*cap_res);
+        }
         auto r = stream->read();
         auto w = stream->write(42, "unstarted");
         auto f = stream->finish();
-        co_await stream->finish();
+        (void)co_await stream->finish();
         stream.reset();
         const auto async_chk = [&](auto op) -> ruvia::task<void> {
             try {
@@ -84,8 +87,11 @@ public:
     }
     ruvia::task<void> retain_datagram(ruvia::upgraded_context& c, ruvia::http_tunnel& raw) {
         auto t = raw.udp();
-        c.worker_state<retained_results>().datagram_ = co_await t.read();
-        co_await t.finish();
+        auto dg_res = co_await t.read();
+        if (dg_res) {
+            c.worker_state<retained_results>().datagram_ = std::move(*dg_res);
+        }
+        (void)co_await t.finish();
     }
     ruvia::task<ruvia::http_response> take_retained(ruvia::buffered_context& c) {
         auto& r = c.worker_state<retained_results>();
@@ -104,14 +110,14 @@ public:
     ruvia::task<void> dynamic(ruvia::upgraded_context& c, ruvia::http_tunnel& raw) {
         c.worker_state<std::shared_ptr<udp_obs>>()->dyn_ = true;
         auto t = raw.udp();
-        co_await t.finish();
+        (void)co_await t.finish();
     }
     ruvia::task<void> echo(ruvia::upgraded_context& c, ruvia::http_tunnel& raw) {
         auto& o = *c.worker_state<std::shared_ptr<udp_obs>>();
         auto orig = raw.udp({.max_capsule_bytes_ = 13});
         try {
             try {
-                co_await orig.write(std::string(13, 'x'));
+                (void)co_await orig.write(std::string(13, 'x'));
             } catch (const std::length_error&) {
                 o.bound_rej_ = true;
             }
@@ -122,28 +128,42 @@ public:
             (void)t.write("discarded");
             std::optional<ruvia::http_datagram> dg;
             ruvia::task_group reads(c.worker()), writes(c.worker());
-            reads.spawn([](ruvia::task<std::optional<ruvia::http_datagram>> r, std::optional<ruvia::http_datagram>& out) -> ruvia::task<void> {
-                out = co_await std::move(r);
+            reads.spawn([](ruvia::task<tl::expected<std::optional<ruvia::http_datagram>, std::error_code>> r, std::optional<ruvia::http_datagram>& out) -> ruvia::task<void> {
+                auto res = co_await std::move(r);
+                if (res) {
+                    out = std::move(*res);
+                }
             }(std::move(r1), dg));
             try {
                 (void)co_await t.read();
             } catch (const std::logic_error&) {
                 o.read_ov_ = true;
             }
-            writes.spawn(std::move(w1));
+            writes.spawn([](ruvia::task<tl::expected<void, std::error_code>> w) -> ruvia::task<void> {
+                if (const auto res = co_await std::move(w); !res) {
+                    throw std::system_error(res.error());
+                }
+            }(std::move(w1)));
             try {
-                co_await t.write("ov");
+                (void)co_await t.write("ov");
             } catch (const std::logic_error&) {
                 o.write_ov_ = true;
             }
             co_await writes.join();
-            co_await std::move(w2);
-            co_await reads.join();
-            o.eof_ = !(co_await std::move(r2));
-            if (dg) {
-                co_await t.write(dg->bytes());
+            if (const auto res = co_await std::move(w2); !res) {
+                throw std::system_error(res.error());
             }
-            co_await std::move(fin);
+            co_await reads.join();
+            const auto eof_res = co_await std::move(r2);
+            o.eof_ = eof_res.has_value() && !eof_res->has_value();
+            if (dg) {
+                if (const auto res = co_await t.write(dg->bytes()); !res) {
+                    throw std::system_error(res.error());
+                }
+            }
+            if (const auto res = co_await std::move(fin); !res) {
+                throw std::system_error(res.error());
+            }
         } catch (...) {
             o.failed_ = true;
             throw;

@@ -493,7 +493,7 @@ TEST(Ruvia, http_client_ipv6_dial_target_preserves_logical_authority) {
             EXPECT_EQ(response.connection_info().remote_.address().to_string(), "::1");
             EXPECT_EQ(response.connection_info().remote_.port(), p);
             const auto snapshot = client.executor().dns_snapshot();
-            EXPECT_TRUE(snapshot.size() == 1U && snapshot.front().ip_.to_string() == "::1" && snapshot.front().port_.value() == p);
+            EXPECT_TRUE(snapshot.size() == 1U && snapshot.front().address().to_string() == "::1" && snapshot.front().port().value() == p);
         });
         std::error_code ignored;
         acc.close(ignored);
@@ -508,9 +508,7 @@ TEST(Ruvia, http_client_ipv6_dial_target_preserves_logical_authority) {
 
 TEST(Ruvia, http_client_dial_and_dns_ports_reject_invalid_original_integer_domain) {
     for (const int invalid : {-1, 65536}) {
-        EXPECT_THROW((void)ruvia::http_client_endpoint_address("127.0.0.1", invalid), std::invalid_argument);
-        ruvia::http_client_endpoint_address ep("127.0.0.1", 443);
-        EXPECT_THROW(ep.port_ = invalid, std::invalid_argument);
+        EXPECT_THROW((void)ruvia::ip_endpoint(ruvia::ip_address("127.0.0.1"), invalid), std::invalid_argument);
         ruvia::http_client_config cfg{.base_url_ = "http://127.0.0.1:8001"};
         EXPECT_THROW(cfg.dial_port_ = invalid, std::invalid_argument);
         EXPECT_THROW(((void)ruvia::http_client_config{.base_url_ = "http://127.0.0.1:8001", .dial_port_ = invalid}), std::invalid_argument);
@@ -519,14 +517,14 @@ TEST(Ruvia, http_client_dial_and_dns_ports_reject_invalid_original_integer_domai
         EXPECT_THROW((void)ruvia::http_client(loop, {.base_url_ = "http://127.0.0.1:8001", .dial_port_ = 0}), std::invalid_argument);
         co_await with_http_client(loop, {.base_url_ = "http://127.0.0.1:8001"}, [](ruvia::http_client& client) -> ruvia::task<void> {
             const auto origin = client.executor();
-            const std::array zero{ruvia::http_client_endpoint_address("127.0.0.1", 0)};
+            const std::array zero{ruvia::ip_endpoint(ruvia::ip_address("127.0.0.1"), 0)};
             EXPECT_THROW(origin.update_dns(zero), std::invalid_argument);
-            const ruvia::http_client_endpoint_address preferred("127.0.0.2", 8002);
-            const ruvia::http_client_endpoint_address fallback("127.0.0.1", 8001);
+            const ruvia::ip_endpoint preferred(ruvia::ip_address("127.0.0.2"), 8002);
+            const ruvia::ip_endpoint fallback(ruvia::ip_address("127.0.0.1"), 8001);
             origin.update_dns({preferred, preferred, fallback, preferred, fallback});
             EXPECT_THROW(origin.update_dns({fallback, preferred, zero.front()}), std::invalid_argument);
             const auto ordered = origin.dns_snapshot();
-            EXPECT_TRUE(ordered.size() == 2U && ordered[0].ip_ == preferred.ip_ && ordered[1].ip_ == fallback.ip_);
+            EXPECT_TRUE(ordered.size() == 2U && ordered[0].address() == preferred.address() && ordered[1].address() == fallback.address());
             co_return;
         });
     });
@@ -605,7 +603,7 @@ TEST(Ruvia, http_client_plain_connect_omits_origin_cookies_even_for_matching_aut
         auto opened = unwrap_client(co_await std::move(pending));
         EXPECT_NE(opened.tunnel(), nullptr);
         if (opened.tunnel() != nullptr) {
-            co_await opened.tunnel()->stream().finish();
+            check_client(co_await opened.tunnel()->stream().finish());
         }
     });
     EXPECT_NE(get_head.find("cookie: configured_secret=1; jar_secret=stored\r\n"), std::string::npos);
@@ -635,10 +633,10 @@ TEST(Ruvia, http1_client_generic_upgrade_tunnel_rejection_and_invalid_switch) {
                 EXPECT_EQ(tunnel->status(), ruvia::http_status::switching_protocols);
                 EXPECT_EQ(tunnel->header("upgrade"), std::optional(protocol));
                 EXPECT_TRUE(informational_count == 1U && tunnel->informational_responses().size() == 1U);
-                co_await tunnel->stream().write(outgoing);
-                co_await tunnel->stream().finish();
+                check_client(co_await tunnel->stream().write(outgoing));
+                check_client(co_await tunnel->stream().finish());
                 std::string received;
-                while (auto bytes = co_await tunnel->stream().read_text()) {
+                while (auto bytes = (co_await tunnel->stream().read_text()).value()) {
                     received.append(*bytes);
                 }
                 EXPECT_EQ(received, early);

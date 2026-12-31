@@ -50,7 +50,7 @@ namespace {
 
 struct http_client_registry::origin_preparation final {
     origin_preparation(const http_client_config& source, stop_token owner_stop, stop_token user_stop) :
-        alias_(source.alias_.view()),
+        alias_(source.alias_),
         config_(source),
         cancellation_{owner_stop, user_stop} {
     }
@@ -117,13 +117,13 @@ void http_client_registry::require_mutable() const {
         throw std::logic_error("HTTP client origins must be changed on their bound worker");
     }
     if (closing_ || !worker_.accepting()) {
-        throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client registry is closing", std::nullopt, nullptr, false);
+        throw std::system_error(make_error_code(http_client_errc::closing), "HTTP client registry is closing");
     }
 }
 
 task<void> http_client_registry::upsert(const http_client_config& config, operation_options options) {
     require_mutable();
-    validate_capability_alias(config.alias_.view(), "HTTP client alias must not be empty");
+    validate_capability_alias(config.alias_, "HTTP client alias must not be empty");
     auto input = std::make_unique<origin_preparation>(config, preparation_stop_.token(), options.stop_token_);
     return preparations_.attach(prepare_origin(std::move(input), std::move(options)));
 }
@@ -131,10 +131,10 @@ task<void> http_client_registry::upsert(const http_client_config& config, operat
 void http_client_registry::require_prepared(stop_token stop, const operation_deadline& timeout) const {
     require_mutable();
     if (stop.stop_requested()) {
-        throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP origin update cancelled", std::nullopt, nullptr, false);
+        throw std::system_error(std::make_error_code(std::errc::operation_canceled), "HTTP origin update cancelled");
     }
     if (timeout.expired()) {
-        throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP origin update deadline expired", std::nullopt, nullptr, false);
+        throw std::system_error(std::make_error_code(std::errc::timed_out), "HTTP origin update deadline expired");
     }
 }
 
@@ -296,25 +296,25 @@ http_executor http_client_registry::get_single_or_default(capability_scope& scop
         return get(default_capability_alias, scope, std::move(host_stop));
     }
     if (closing_) {
-        throw http_client_error(make_error_code(http_client_errc::closing), "http client registry is closing", std::nullopt, nullptr, false);
+        throw std::system_error(make_error_code(http_client_errc::closing), "http client registry is closing");
     }
     return bind(aliases_.front(), scope, std::move(host_stop));
 }
 
 http_executor http_client_registry::get(std::string_view alias, capability_scope& scope, stop_token host_stop) const {
     if (closing_) {
-        throw http_client_error(make_error_code(http_client_errc::closing), "http client registry is closing", std::nullopt, nullptr, false);
+        throw std::system_error(make_error_code(http_client_errc::closing), "http client registry is closing");
     }
     const auto found = std::ranges::lower_bound(aliases_, alias, std::less<>{}, &alias_binding::alias_);
     if (found == aliases_.end() || found->alias_ != alias) {
-        throw http_client_error(make_error_code(http_client_errc::not_configured), "named HTTP client is not configured", std::nullopt, nullptr, false);
+        throw std::system_error(make_error_code(http_client_errc::not_configured), "named HTTP client is not configured");
     }
     return bind(*found, scope, std::move(host_stop));
 }
 
 std::shared_ptr<http_client_pool> http_client_registry::find_origin(const http_client_resolved_redirect& target, std::uint64_t preferred_tls_profile_id) const {
     if (closing_) {
-        throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client registry is closing", std::nullopt, nullptr, false);
+        throw client_failure_exception(make_error_code(http_client_errc::closing), "HTTP client registry is closing", std::nullopt, nullptr, false);
     }
     const auto hash = origin_hash(target.scheme(), target.host(), target.port().value());
     const alias_binding* exact = nullptr;
@@ -389,7 +389,7 @@ http_client_state::http_client_state(worker_ref worker, std::span<const http_cli
     registry_(asio_context(worker_), worker_, configs, make_http_client_worker_services(worker_config)) {}
 
 void http_client_state::throw_not_ready() {
-    throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client is closing", std::nullopt, nullptr, false);
+    throw std::system_error(make_error_code(http_client_errc::closing), "HTTP client is closing");
 }
 
 http_executor http_client_state::executor() {

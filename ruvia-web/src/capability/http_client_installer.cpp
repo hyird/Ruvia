@@ -39,7 +39,7 @@ void http_client_installer::operator()(worker_capability_catalog& catalog) const
         catalog.erase<detail::http_client_registry>();
         return;
     }
-    detail::http_client_definition_type replacement{std::string(config_->alias_.view()), detail::http_client_config_storage(*config_)};
+    detail::http_client_definition_type replacement{config_->alias_, detail::http_client_config_storage(*config_)};
     auto definitions = catalog.updated_definitions<detail::http_client_registry, http_registry_factory>(std::move(replacement));
     catalog.provide<detail::http_client_registry>(http_registry_factory{std::move(definitions)});
 }

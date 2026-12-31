@@ -168,7 +168,7 @@ public:
         inbound_ = nullptr;
         tunnel_ = nullptr;
     }
-    [[nodiscard]] bool poll_capsule(bool fin, http_capsule_retention retention) {
+    [[nodiscard]] tl::expected<bool, std::error_code> poll_capsule(bool fin, http_capsule_retention retention) {
         const auto collect = [](void* raw, http_capsule_event event) {
             auto& state = *static_cast<http_capsule_stream_state*>(raw);
             state.type_ = event.type_;
@@ -179,83 +179,80 @@ public:
         const auto bytes_value = as_bytes(input_.substr(offset_));
         const auto result_value = decoder_.feed_one(bytes_value, fin ? http_stream_end::end_stream : http_stream_end::keep_open, collect, this, retention);
         offset_ += result_value.consumed_bytes();
-        if (result_value.holds<http_capsule_decode_failure>()) {
+        if (const auto* failure = result_value.get_if<http_capsule_decode_failure>()) {
             abort_malformed();
-            throw std::runtime_error("invalid or oversized capsule stream");
+            const auto code = failure->error() == http_capsule_decode_error::limit_exceeded ? std::errc::message_size : std::errc::protocol_error;
+            return tl::unexpected(std::make_error_code(code));
         }
         if (decoder_.state() == codec_state::finished) {
             lane_.mark_receive_ended();
         }
         return result_value.holds<http_capsule_boundary>();
     }
-    // Interruptions are std::system_error (timed_out / operation_canceled);
-    // a client tunnel reports them as its http_client_error subclass.
-    [[noreturn]] void throw_interrupted(operation_abort_cause cause, const char* operation_name) const {
-        if (memory_pin_) {
-            throw http_client_error(std::make_error_code(cause == operation_abort_cause::timed_out ? std::errc::timed_out : std::errc::operation_canceled), operation_name);
+    [[nodiscard]] static bool step_interrupted(const operation_steps& steps, std::error_code code) noexcept {
+        if (code == std::errc::timed_out) {
+            return steps.interrupted_by(operation_abort_cause::timed_out);
         }
-        operation_abort_guard::throw_cause(cause, operation_name);
-    }
-    // A stop requested before an operation starts leaves the stream untouched.
-    void throw_if_stopped_before_start(const operation_options& operation, const char* operation_name) const {
-        if (operation.stop_token_.stop_requested()) {
-            throw_interrupted(operation_abort_cause::cancelled, operation_name);
+        if (code == std::errc::operation_canceled) {
+            return steps.interrupted_by(operation_abort_cause::cancelled);
         }
+        return false;
     }
-    [[nodiscard]] operation_options next_step(const operation_steps& steps, const char* operation_name) const {
+    [[nodiscard]] task<tl::expected<bool, std::error_code>> read_input(bool datagrams, const operation_steps& steps) {
+        clear_input();
         auto step = steps.try_next();
         if (!step.has_value()) {
-            throw_interrupted(operation_abort_cause::timed_out, operation_name);
+            co_return tl::unexpected(std::make_error_code(std::errc::timed_out));
         }
-        return std::move(*step);
-    }
-    // Whether the exception being handled is a step interrupted by `steps`.
-    [[nodiscard]] static bool interrupted(const operation_steps& steps) noexcept {
-        try {
-            throw;
-        } catch (const std::system_error& error) {
-            return steps.interrupted(error);
-        } catch (...) {
-            return false;
-        }
-    }
-    [[nodiscard]] task<bool> read_input(bool datagrams, const operation_steps& steps) {
-        clear_input();
         if (datagrams && has_native_transport()) {
-            auto chunk = co_await tunnel_->read_datagram_(tunnel_->target_, next_step(steps, "capsule read"));
+            auto chunk = co_await tunnel_->read_datagram_(tunnel_->target_, std::move(*step));
             if (!chunk) {
+                co_return tl::unexpected(chunk.error());
+            }
+            if (!*chunk) {
                 co_return false;
             }
             // The HTTP/3 read completed on this worker without yielding
             // after dequeuing; its capacity is now charged here.
-            input_reservation_.resize_to(inbound_string_heap_bytes(chunk->bytes_));
-            native_input_ = chunk->datagram_;
-            owned_input_.emplace(std::move(chunk->bytes_));
+            input_reservation_.resize_to(inbound_string_heap_bytes((*chunk)->bytes_));
+            native_input_ = (*chunk)->datagram_;
+            owned_input_.emplace(std::move((*chunk)->bytes_));
             input_ = *owned_input_;
             co_return true;
         }
         // The tunnel keeps this chunk until its next read starts.
-        const auto chunk = co_await tunnel_->read_(tunnel_->target_, next_step(steps, "capsule read"));
+        const auto chunk = co_await tunnel_->read_(tunnel_->target_, std::move(*step));
         if (!chunk) {
+            co_return tl::unexpected(chunk.error());
+        }
+        if (!*chunk) {
             co_return false;
         }
-        input_ = as_chars(*chunk);
+        input_ = as_chars(**chunk);
         co_return true;
     }
     [[nodiscard]] bool has_native_transport() const noexcept {
         return tunnel_->read_datagram_ != nullptr && tunnel_->write_datagram_ != nullptr;
     }
-    [[nodiscard]] task<bool> send_datagram(std::string_view bytes, const operation_steps& steps) {
-        return tunnel_->write_datagram_(tunnel_->target_, bytes, next_step(steps, "capsule write"));
+    [[nodiscard]] task<tl::expected<bool, std::error_code>> send_datagram(std::string_view bytes, const operation_steps& steps) {
+        auto step = steps.try_next();
+        if (!step.has_value()) {
+            co_return tl::unexpected(std::make_error_code(std::errc::timed_out));
+        }
+        co_return co_await tunnel_->write_datagram_(tunnel_->target_, bytes, std::move(*step));
     }
-    [[nodiscard]] task<void> write_raw(outbound_bytes bytes, const operation_steps& steps) {
-        return tunnel_->write_(tunnel_->target_, std::move(bytes), next_step(steps, "capsule write"));
+    [[nodiscard]] task<tl::expected<void, std::error_code>> write_raw(outbound_bytes bytes, const operation_steps& steps) {
+        auto step = steps.try_next();
+        if (!step.has_value()) {
+            co_return tl::unexpected(std::make_error_code(std::errc::timed_out));
+        }
+        co_return co_await tunnel_->write_(tunnel_->target_, std::move(bytes), std::move(*step));
     }
     [[nodiscard]] std::size_t write_limit(std::size_t bytes) const noexcept {
         // A client tunnel bounds each write; the server can send the whole frame.
-        return memory_pin_ ? memory_pin_->state_->tunnel()->config_.max_chunk_bytes_ : bytes;
+        return memory_pin_ ? memory_pin_->state_->tunnel()->config_.max_chunk_bytes_.value() : bytes;
     }
-    [[nodiscard]] task<void> finish_output(operation_options operation) {
+    [[nodiscard]] task<tl::expected<void, std::error_code>> finish_output(operation_options operation) {
         return tunnel_->finish_(tunnel_->target_, std::move(operation));
     }
     worker_ref worker_;
@@ -340,22 +337,34 @@ void http_tunnel::require_unadapted() const {
         throw std::logic_error("HTTP tunnel is already adapted to a capsule stream");
     }
 }
-task<std::optional<std::span<const std::byte>>> http_tunnel::read(operation_options operation) & {
+task<tl::expected<std::optional<std::span<const std::byte>>, std::error_code>> http_tunnel::read(operation_options operation) & {
     require_unadapted();
     return read_(target_, std::move(operation));
 }
-task<std::optional<std::string_view>> http_tunnel::read_text(operation_options operation) & {
+task<tl::expected<std::optional<std::string_view>, std::error_code>> http_tunnel::read_text(operation_options operation) & {
     return detail::read_text_chunk(read(std::move(operation)));
 }
-task<void> http_tunnel::write(outbound_bytes bytes_value, operation_options operation) & {
+task<tl::expected<void, std::error_code>> http_tunnel::write(outbound_bytes bytes_value, operation_options operation) & {
     require_unadapted();
     return write_(target_, std::move(bytes_value), std::move(operation));
 }
-task<void> http_tunnel::finish(operation_options operation) & {
+task<tl::expected<void, std::error_code>> http_tunnel::finish(operation_options operation) & {
     return finish_(target_, std::move(operation));
 }
 void http_tunnel::abort() & noexcept {
     abort_(target_, false);
+}
+bool http_tunnel::connected() const noexcept {
+    return status_(target_).connected_;
+}
+bool http_tunnel::aborted() const noexcept {
+    return status_(target_).aborted_;
+}
+std::uint64_t http_tunnel::bytes_received() const noexcept {
+    return status_(target_).bytes_received_;
+}
+std::uint64_t http_tunnel::bytes_sent() const noexcept {
+    return status_(target_).bytes_sent_;
 }
 
 http_capsule::http_capsule(detail::http_capsule_stream_state& state_value, std::uint64_t type, std::string payload_value, std::size_t reserved_bytes) noexcept :
@@ -391,6 +400,27 @@ http_capsule::~http_capsule() {
 std::string http_capsule::take_text() && noexcept {
     std::string extracted = payload_ ? std::move(*payload_) : std::string{};
     release();
+    return extracted;
+}
+std::vector<std::byte> http_capsule::take_bytes() && {
+    const auto view = bytes();
+    std::vector<std::byte> extracted(view.begin(), view.end());
+    release();
+    return extracted;
+}
+std::string http_datagram::take_text() && {
+    auto extracted = std::move(capsule_).take_text();
+    if (offset_ != 0) {
+        extracted.erase(0, (std::min)(offset_, extracted.size()));
+    }
+    offset_ = 0;
+    return extracted;
+}
+std::vector<std::byte> http_datagram::take_bytes() && {
+    const auto view = bytes();
+    std::vector<std::byte> extracted(view.begin(), view.end());
+    capsule_.release();
+    offset_ = 0;
     return extracted;
 }
 void http_capsule::release() noexcept {
@@ -445,45 +475,53 @@ http_capsule_stream http_tunnel::capsules(http_capsule_options config) & {
     require_unadapted();
     return http_capsule_stream(*this, config);
 }
-task<std::optional<http_capsule>> http_capsule_stream::read(operation_options operation) & {
+task<tl::expected<std::optional<http_capsule>, std::error_code>> http_capsule_stream::read(operation_options operation) & {
     if (!state_) {
         throw std::logic_error("capsule stream is empty");
     }
     state_->require();
     return state_->lane_.attach(read_owned(detail::capsule_state_pin(*state_), std::move(operation)));
 }
-task<std::optional<http_capsule>> http_capsule_stream::read_owned(detail::capsule_state_pin pin, operation_options operation) {
+task<tl::expected<std::optional<http_capsule>, std::error_code>> http_capsule_stream::read_owned(detail::capsule_state_pin pin, operation_options operation) {
     auto& state_value = pin.state();
-    state_value.throw_if_stopped_before_start(operation, "capsule read");
+    if (operation.stop_token_.stop_requested()) {
+        co_return tl::unexpected(std::make_error_code(std::errc::operation_canceled));
+    }
     const ruvia::operation_steps steps(std::move(operation));
     detail::running_capsule_operation running(state_value, false);
     if (state_value.lane_.receive_ended()) {
-        co_return std::nullopt;
+        co_return std::optional<http_capsule>{std::nullopt};
     }
-    try {
-        for (;;) {
-            bool fin{};
-            if (state_value.offset_ == state_value.input_.size()) {
-                fin = !co_await state_value.read_input(false, steps);
+    for (;;) {
+        bool fin{};
+        if (state_value.offset_ == state_value.input_.size()) {
+            const auto more = co_await state_value.read_input(false, steps);
+            if (!more) {
+                if (detail::http_capsule_stream_state::step_interrupted(steps, more.error())) {
+                    running.keep_stream();
+                } else {
+                    state_value.abort();
+                }
+                co_return tl::unexpected(more.error());
             }
-            if (state_value.poll_capsule(fin, http_capsule_retention::all)) {
-                auto payload_value = std::move(state_value.payload_);
-                state_value.payload_ = std::string{};
-                const auto reserved = state_value.adopt_capsule_bytes(payload_value, false);
-                co_return http_capsule(state_value, state_value.type_, std::move(payload_value), reserved);
-            }
-            if (state_value.lane_.receive_ended()) {
-                co_return std::nullopt;
-            }
+            fin = !*more;
         }
-    } catch (...) {
-        if (detail::http_capsule_stream_state::interrupted(steps)) {
-            running.keep_stream();
+        const auto polled = state_value.poll_capsule(fin, http_capsule_retention::all);
+        if (!polled) {
+            co_return tl::unexpected(polled.error());
         }
-        throw;
+        if (*polled) {
+            auto payload_value = std::move(state_value.payload_);
+            state_value.payload_ = std::string{};
+            const auto reserved = state_value.adopt_capsule_bytes(payload_value, false);
+            co_return std::optional<http_capsule>{http_capsule(state_value, state_value.type_, std::move(payload_value), reserved)};
+        }
+        if (state_value.lane_.receive_ended()) {
+            co_return std::optional<http_capsule>{std::nullopt};
+        }
     }
 }
-task<void> http_capsule_stream::write(std::uint64_t type, outbound_bytes payload_value, operation_options operation) & {
+task<tl::expected<void, std::error_code>> http_capsule_stream::write(std::uint64_t type, outbound_bytes payload_value, operation_options operation) & {
     if (!state_) {
         throw std::logic_error("capsule stream is empty");
     }
@@ -498,61 +536,79 @@ task<void> http_capsule_stream::write(std::uint64_t type, outbound_bytes payload
 }
 namespace {
 
-[[nodiscard]] task<void> write_capsule_frame(detail::capsule_write_input input) {
+[[nodiscard]] task<tl::expected<void, std::error_code>> write_capsule_frame(detail::capsule_write_input input) {
     auto& state_value = input.pin_.state();
-    state_value.throw_if_stopped_before_start(input.operation_, "capsule write");
+    if (input.operation_.stop_token_.stop_requested()) {
+        co_return tl::unexpected(std::make_error_code(std::errc::operation_canceled));
+    }
     const ruvia::operation_steps steps(std::move(input.operation_));
     detail::running_capsule_operation running(state_value, true);
     state_value.lane_.require_send_open("capsule sending direction is closed");
-    try {
-        if (input.datagram_) {
-            if (co_await state_value.send_datagram(input.bytes_, steps)) {
-                co_return;
-            }
-            std::array<std::byte, 16> header{};
-            const auto encoded = encode_http_capsule_header(header, http_datagram_capsule_type, input.bytes_.size());
-            if (!encoded) {
-                throw std::length_error("HTTP Datagram exceeds capsule bound");
-            }
-            input.bytes_.insert(0, as_chars(byte_view(header.data(), *encoded)));
+    if (input.datagram_) {
+        const auto sent = co_await state_value.send_datagram(input.bytes_, steps);
+        if (!sent) {
+            state_value.abort();
+            co_return tl::unexpected(sent.error());
         }
-        const auto limit = state_value.write_limit(input.bytes_.size());
-        if (input.bytes_.size() <= limit) {
-            co_await state_value.write_raw(std::move(input.bytes_), steps);
-        } else {
-            std::string_view remaining = input.bytes_;
-            while (!remaining.empty()) {
-                const auto chunk = remaining.substr(0, limit);
-                co_await state_value.write_raw(chunk, steps);
-                remaining.remove_prefix(chunk.size());
-            }
+        if (*sent) {
+            co_return tl::expected<void, std::error_code>{};
         }
-    } catch (...) {
-        state_value.abort();
-        throw;
+        std::array<std::byte, 16> header{};
+        const auto encoded = encode_http_capsule_header(header, http_datagram_capsule_type, input.bytes_.size());
+        if (!encoded) {
+            throw std::length_error("HTTP Datagram exceeds capsule bound");
+        }
+        input.bytes_.insert(0, as_chars(byte_view(header.data(), *encoded)));
     }
+    const auto limit = state_value.write_limit(input.bytes_.size());
+    if (input.bytes_.size() <= limit) {
+        const auto written = co_await state_value.write_raw(std::move(input.bytes_), steps);
+        if (!written) {
+            state_value.abort();
+            co_return tl::unexpected(written.error());
+        }
+    } else {
+        std::string_view remaining = input.bytes_;
+        while (!remaining.empty()) {
+            const auto chunk = remaining.substr(0, limit);
+            const auto written = co_await state_value.write_raw(chunk, steps);
+            if (!written) {
+                state_value.abort();
+                co_return tl::unexpected(written.error());
+            }
+            remaining.remove_prefix(chunk.size());
+        }
+    }
+    co_return tl::expected<void, std::error_code>{};
 }
 
-[[nodiscard]] task<void> finish_capsule_stream(detail::capsule_state_pin pin, operation_options finish_operation) {
+[[nodiscard]] task<tl::expected<void, std::error_code>> finish_capsule_stream(detail::capsule_state_pin pin, operation_options finish_operation) {
     auto& state_value = pin.state();
-    state_value.throw_if_stopped_before_start(finish_operation, "capsule finish");
+    if (finish_operation.stop_token_.stop_requested()) {
+        co_return tl::unexpected(std::make_error_code(std::errc::operation_canceled));
+    }
     detail::running_capsule_operation running(state_value, true);
     if (!state_value.lane_.send_ended()) {
-        co_await state_value.finish_output(std::move(finish_operation));
+        const auto finished = co_await state_value.finish_output(std::move(finish_operation));
+        if (!finished) {
+            state_value.abort();
+            co_return tl::unexpected(finished.error());
+        }
         state_value.lane_.mark_send_ended();
     }
+    co_return tl::expected<void, std::error_code>{};
 }
 
 }  // namespace
 
-task<void> http_capsule_stream::write_frame(std::string_view prefix, outbound_bytes payload_value, bool datagram, operation_options operation) {
+task<tl::expected<void, std::error_code>> http_capsule_stream::write_frame(std::string_view prefix, outbound_bytes payload_value, bool datagram, operation_options operation) {
     auto bytes_value = std::move(payload_value).take_text();
     if (!prefix.empty()) {
         bytes_value.insert(0, prefix);
     }
     return state_->lane_.attach(write_capsule_frame(detail::capsule_write_input{detail::capsule_state_pin(*state_), std::move(bytes_value), datagram, std::move(operation)}));
 }
-task<void> http_capsule_stream::finish(operation_options operation) & {
+task<tl::expected<void, std::error_code>> http_capsule_stream::finish(operation_options operation) & {
     if (!state_) {
         throw std::logic_error("capsule stream is empty");
     }
@@ -575,73 +631,84 @@ http_datagram_stream http_tunnel::datagrams(http_capsule_options config) & {
 http_datagram_stream http_tunnel::udp(http_capsule_options config) & {
     return datagram_stream(config, http_datagram_mode::connect_udp);
 }
-task<std::optional<http_datagram>> http_datagram_stream::read(operation_options operation) & {
+task<tl::expected<std::optional<http_datagram>, std::error_code>> http_datagram_stream::read(operation_options operation) & {
     if (!stream_.state_) {
         throw std::logic_error("HTTP Datagram stream is empty");
     }
     stream_.state_->require();
     return stream_.state_->lane_.attach(read_owned(detail::capsule_state_pin(*stream_.state_), mode_, std::move(operation)));
 }
-task<std::optional<http_datagram>> http_datagram_stream::read_owned(detail::capsule_state_pin pin, http_datagram_mode mode, operation_options operation) {
+task<tl::expected<std::optional<http_datagram>, std::error_code>> http_datagram_stream::read_owned(detail::capsule_state_pin pin, http_datagram_mode mode, operation_options operation) {
     auto& state_value = pin.state();
-    state_value.throw_if_stopped_before_start(operation, "HTTP Datagram read");
+    if (operation.stop_token_.stop_requested()) {
+        co_return tl::unexpected(std::make_error_code(std::errc::operation_canceled));
+    }
     const ruvia::operation_steps steps(std::move(operation));
     detail::running_capsule_operation running(state_value, false);
-    try {
-        for (;;) {
-            if (state_value.lane_.receive_ended()) {
-                co_return std::nullopt;
-            }
-            bool fin{};
-            if (state_value.offset_ == state_value.input_.size()) {
-                fin = !co_await state_value.read_input(true, steps);
-            }
-            // The decoder drops other capsule types and, for CONNECT-UDP, unknown
-            // Context IDs before the length limit applies (RFC 9297 section 3.2).
-            if (!state_value.native_input_ && !state_value.poll_capsule(fin, mode == http_datagram_mode::connect_udp ? http_capsule_retention::udp_payloads : http_capsule_retention::datagrams)) {
-                continue;
-            }
-            const bool native = state_value.native_input_;
-            auto& owned = native ? *state_value.owned_input_ : state_value.payload_;
-            if (native) {
-                state_value.offset_ = state_value.input_.size();
-            }
-            const auto bytes_value = as_bytes(std::string_view(owned));
-            http_datagram_session datagrams;
-            // Only CONNECT-UDP mode can report an error here.
-            const auto decoded = datagrams.receive_datagram(mode, bytes_value);
-            if (!decoded) {
-                state_value.abort_malformed();
-                throw std::runtime_error("malformed CONNECT-UDP datagram");
-            }
-            if (!*decoded) {
-                if (!native) {
-                    detail::inbound_clear_retaining_small(state_value.payload_, state_value.payload_reservation_);
+    for (;;) {
+        if (state_value.lane_.receive_ended()) {
+            co_return std::optional<http_datagram>{std::nullopt};
+        }
+        bool fin{};
+        if (state_value.offset_ == state_value.input_.size()) {
+            const auto more = co_await state_value.read_input(true, steps);
+            if (!more) {
+                if (detail::http_capsule_stream_state::step_interrupted(steps, more.error())) {
+                    running.keep_stream();
+                } else {
+                    state_value.abort();
                 }
+                co_return tl::unexpected(more.error());
+            }
+            fin = !*more;
+        }
+        // The decoder drops other capsule types and, for CONNECT-UDP, unknown
+        // Context IDs before the length limit applies (RFC 9297 section 3.2).
+        if (!state_value.native_input_) {
+            const auto polled = state_value.poll_capsule(fin, mode == http_datagram_mode::connect_udp ? http_capsule_retention::udp_payloads : http_capsule_retention::datagrams);
+            if (!polled) {
+                co_return tl::unexpected(polled.error());
+            }
+            if (!*polled) {
                 continue;
             }
-            const std::size_t offset = bytes_value.size() - (*decoded)->size();
-            if (native && owned.size() > state_value.config_.max_capsule_bytes_) {
-                state_value.abort_malformed();
-                throw std::runtime_error("oversized HTTP Datagram");
-            }
-            auto result_value = std::move(owned);
-            const auto reserved = state_value.adopt_capsule_bytes(result_value, native);
-            if (native) {
-                state_value.clear_input();
-            } else {
-                state_value.payload_ = std::string{};
-            }
-            co_return http_datagram(http_capsule(state_value, http_datagram_capsule_type, std::move(result_value), reserved), offset);
         }
-    } catch (...) {
-        if (detail::http_capsule_stream_state::interrupted(steps)) {
-            running.keep_stream();
+        const bool native = state_value.native_input_;
+        auto& owned = native ? *state_value.owned_input_ : state_value.payload_;
+        if (native) {
+            state_value.offset_ = state_value.input_.size();
         }
-        throw;
+        const auto bytes_value = as_bytes(std::string_view(owned));
+        http_datagram_session datagrams;
+        // Only CONNECT-UDP mode can report an error here.
+        const auto decoded = datagrams.receive_datagram(mode, bytes_value);
+        if (!decoded) {
+            state_value.abort_malformed();
+            const auto code = decoded.error() == http_datagram_error::payload_too_large ? std::errc::message_size : std::errc::protocol_error;
+            co_return tl::unexpected(std::make_error_code(code));
+        }
+        if (!*decoded) {
+            if (!native) {
+                detail::inbound_clear_retaining_small(state_value.payload_, state_value.payload_reservation_);
+            }
+            continue;
+        }
+        const std::size_t offset = bytes_value.size() - (*decoded)->size();
+        if (native && owned.size() > state_value.config_.max_capsule_bytes_) {
+            state_value.abort_malformed();
+            co_return tl::unexpected(std::make_error_code(std::errc::message_size));
+        }
+        auto result_value = std::move(owned);
+        const auto reserved = state_value.adopt_capsule_bytes(result_value, native);
+        if (native) {
+            state_value.clear_input();
+        } else {
+            state_value.payload_ = std::string{};
+        }
+        co_return std::optional<http_datagram>{http_datagram(http_capsule(state_value, http_datagram_capsule_type, std::move(result_value), reserved), offset)};
     }
 }
-task<void> http_datagram_stream::write(outbound_bytes payload_value, operation_options operation) & {
+task<tl::expected<void, std::error_code>> http_datagram_stream::write(outbound_bytes payload_value, operation_options operation) & {
     if (!stream_.state_) {
         throw std::logic_error("HTTP Datagram stream is empty");
     }

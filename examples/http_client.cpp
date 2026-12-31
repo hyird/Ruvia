@@ -45,7 +45,7 @@ std::pair<http_status_code, std::string_view> report_upstream_failure(const http
 }
 
 [[noreturn]] void throw_client_error(const http_client_failure& err) {
-    throw http_client_error(err.code(), err.message(), err.status(), err.connection_info(), err.request_written(), err.redirect_hops());
+    throw std::system_error(err.code(), std::string(err.message()));
 }
 
 template <typename t_type>

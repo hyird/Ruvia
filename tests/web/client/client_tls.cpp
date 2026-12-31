@@ -340,7 +340,7 @@ TEST(Ruvia, dns_disabled_cache_leaves_shared_entries_intact) {
         EXPECT_FALSE((co_await std::get<ruvia::task<ruvia::dns_resolve_result>>(std::move(uncached))).error_);
         EXPECT_TRUE(std::holds_alternative<ruvia::dns_resolve_result>(cached.resolve("localhost", 80, {})));
 
-        ruvia::dns_resolver no_cache(worker, {.cache_ = {.enabled_ = false, .max_entries_ = 0, .positive_ttl_ = {}, .negative_ttl_ = {}}});
+        ruvia::dns_resolver no_cache(worker, {.cache_ = {.enabled_ = false, .max_entries_ = 0}});
         auto refresh = no_cache.resolve("localhost", 80, {}, {.mode_ = ruvia::dns_resolve_mode::refresh});
         EXPECT_FALSE((co_await std::get<ruvia::task<ruvia::dns_resolve_result>>(std::move(refresh))).error_);
         EXPECT_TRUE(std::holds_alternative<ruvia::dns_resolve_result>(cached.resolve("localhost", 80, {})));
@@ -361,7 +361,7 @@ TEST(Ruvia, dns_singleflight_detachment_bypass_refresh_and_worker_stop) {
             EXPECT_TRUE(gate.block(pool));
             ruvia::dns_resolver original(worker);
             ruvia::dns_resolver follower(worker);
-            ruvia::dns_resolver refresh(worker, {.cache_ = {.positive_ttl_ = (std::chrono::seconds::max)()}});
+            ruvia::dns_resolver refresh(worker, {.cache_ = {.positive_ttl_ = std::chrono::hours(24 * 365)}});
             ruvia::worker_signal sig(worker);
             unsigned started = 0;
             ruvia::task_group scope(worker);
@@ -504,15 +504,15 @@ TEST(Ruvia, http_client_periodic_dns_refresh_keeps_a_connection_to_a_retained_en
     },
         [&](ruvia::http_client& client, const ruvia::worker_ref& worker) -> ruvia::task<void> {
         const auto origin = client.executor();
-        const ruvia::http_client_endpoint_address extra{"127.0.0.2", bound_port};
-        origin.update_dns(std::array{ruvia::http_client_endpoint_address{"127.0.0.1", bound_port}, extra});
+        const ruvia::ip_endpoint extra(ruvia::ip_address("127.0.0.2"), bound_port);
+        origin.update_dns(std::array{ruvia::ip_endpoint(ruvia::ip_address("127.0.0.1"), bound_port), extra});
         auto first = unwrap_client(co_await origin.get("/prime").send());
         const auto original_id = first.connection_info().id_;
         EXPECT_EQ(response_text(unwrap_client(co_await first.bytes())), "ok");
         primed = true;
         const auto deadline = std::chrono::steady_clock::now() + 2s;
         while (std::ranges::any_of(origin.dns_snapshot(), [&](const auto& ep) {
-            return ep.ip_ == extra.ip_;
+            return ep.address() == extra.address();
         })) {
             if (std::chrono::steady_clock::now() >= deadline) {
                 throw std::runtime_error("periodic DNS refresh did not publish localhost snapshot");
@@ -563,14 +563,17 @@ TEST(Ruvia, http_client_tls_record_budget_covers_handshake_and_replaced_connect_
                 [limit](ruvia::http_client& client) -> ruvia::task<void> {
                 unsigned completed = 0;
                 bool failed = false;
-                try {
-                    auto result = unwrap_client(co_await client.executor().connect("target.test:443").open());
-                    auto tunnel = std::move(*result.tunnel());
-                    for (; completed != 64; ++completed) {
-                        co_await tunnel.stream().write("x");
-                    }
-                } catch (const ruvia::http_client_error&) {
+                auto opened = co_await client.executor().connect("target.test:443").open();
+                if (!opened) {
                     failed = true;
+                } else {
+                    auto tunnel = std::move(*opened->tunnel());
+                    for (; completed != 64; ++completed) {
+                        if (!(co_await tunnel.stream().write("x")).has_value()) {
+                            failed = true;
+                            break;
+                        }
+                    }
                 }
                 EXPECT_TRUE(failed && completed < 64U && (completed != 0) == (limit != 1));
             });
@@ -1011,13 +1014,13 @@ TEST(Ruvia, asio_endpoint_conversions_dns_primitives_and_in_memory_mtls_tcp_clie
             cfg.tls_.options_.server_name_ = "localhost";
             cfg.tls_.options_.identity_ = ruvia::tls_identity_config{.source_ = ruvia::tls_identity_pem{.certificate_chain_pem_ = cert_pem, .private_key_pem_ = key_pem}};
             auto owner = std::make_unique<ruvia::tcp_client>(loop_ref, cfg);
-            co_await owner->connect();
+            check_client(co_await owner->connect());
             EXPECT_TRUE(owner->peer_endpoint().port().value() == tls_peer.port() && owner->local_endpoint().port().value() != 0U);
             const std::array<ruvia::byte_view, 2> chunks{ruvia::as_bytes(std::string_view("hello-")), ruvia::as_bytes(std::string_view("mtls"))};
-            co_await owner->write(chunks);
-            co_await owner->finish();
+            check_client(co_await owner->write(chunks));
+            check_client(co_await owner->finish());
             std::string reply;
-            while (const auto part = co_await owner->read_text()) {
+            while (const auto part = (co_await owner->read_text()).value()) {
                 reply.append(*part);
             }
             EXPECT_EQ(reply, "ack:hello-mtls");

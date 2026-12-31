@@ -33,6 +33,7 @@ namespace tls_paths_test {
 
 using namespace std::chrono_literals;
 using namespace request_stream_test;
+using ruvia::http_client_test::check_client;
 constexpr std::size_t hot_stream_writes = std::size_t{16} * 1024;
 constexpr std::size_t hot_stream_tail_bytes = std::size_t{1024} * 1024;
 
@@ -643,22 +644,22 @@ TEST(Ruvia, ktls_offload_zero_copy_sendfile_opt_out_and_record_budget) {
             co_await std::move(*writer).finish();
         });
         router_ptr->websocket("/ktls-ws", [](ruvia::upgraded_context& c, ruvia::websocket& ws) -> ruvia::task<void> {
-            co_await ws.text(format_ktls_flags(c.transport().connection().tls()));
-            while (auto msg = co_await ws.read()) {
+            check_client(co_await ws.text(format_ktls_flags(c.transport().connection().tls())));
+            while (auto msg = unwrap_client(co_await ws.read())) {
                 if (msg->is_text()) {
-                    co_await ws.text(msg->text());
+                    check_client(co_await ws.text(msg->text()));
                 } else {
-                    co_await ws.binary(msg->bytes());
+                    check_client(co_await ws.binary(msg->bytes()));
                 }
             }
-            co_await ws.close();
+            check_client(co_await ws.close());
         });
         router_ptr->connect("echo.test:443", [](ruvia::upgraded_context& c, ruvia::http_tunnel& tunnel) -> ruvia::task<void> {
-            co_await tunnel.write(format_ktls_flags(c.transport().connection().tls()) + "|");
-            while (auto chunk = co_await tunnel.read()) {
-                co_await tunnel.write(*chunk);
+            check_client(co_await tunnel.write(format_ktls_flags(c.transport().connection().tls()) + "|"));
+            while (auto chunk = unwrap_client(co_await tunnel.read())) {
+                check_client(co_await tunnel.write(*chunk));
             }
-            co_await tunnel.finish();
+            check_client(co_await tunnel.finish());
         });
         router_ptr->freeze();
 
@@ -776,28 +777,28 @@ TEST(Ruvia, ktls_offload_zero_copy_sendfile_opt_out_and_record_budget) {
             // 4. WebSocket over TLS (small + >32 KiB zero-copy gather frames).
             {
                 auto ws = unwrap_client(co_await client.executor().websocket("/ktls-ws").connect());
-                const auto banner = co_await ws.read();
+                const auto banner = unwrap_client(co_await ws.read());
                 EXPECT_TRUE(banner.has_value());
                 if (banner) {
                     EXPECT_EQ(banner->text(), expected_flag_str(exp_srv));
                 }
 
-                co_await ws.text("small-ktls-frame");
-                const auto small_echo = co_await ws.read();
+                check_client(co_await ws.text("small-ktls-frame"));
+                const auto small_echo = unwrap_client(co_await ws.read());
                 EXPECT_TRUE(small_echo && small_echo->is_text());
                 if (small_echo) {
                     EXPECT_EQ(small_echo->text(), "small-ktls-frame");
                 }
 
-                co_await ws.binary(bytes_of(ws_large));
-                const auto large_echo = co_await ws.read();
+                check_client(co_await ws.binary(bytes_of(ws_large)));
+                const auto large_echo = unwrap_client(co_await ws.read());
                 EXPECT_TRUE(large_echo && large_echo->is_binary());
                 if (large_echo) {
                     EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(large_echo->bytes().data()), large_echo->bytes().size()), ws_large);
                 }
 
-                co_await ws.close();
-                EXPECT_FALSE((co_await ws.read()).has_value());
+                check_client(co_await ws.close());
+                EXPECT_FALSE(unwrap_client(co_await ws.read()).has_value());
             }
 
             // 5. CONNECT tunnel over TLS (full-duplex write + send half-close + read to EOF).
@@ -808,10 +809,10 @@ TEST(Ruvia, ktls_offload_zero_copy_sendfile_opt_out_and_record_budget) {
                 if (tun != nullptr) {
                     EXPECT_EQ(tun->connection_info().ktls_send_, exp_cli);
                     EXPECT_EQ(tun->connection_info().ktls_recv_, exp_cli);
-                    co_await tun->stream().write(std::string_view(tunnel_large));
-                    co_await tun->stream().finish();
+                    check_client(co_await tun->stream().write(std::string_view(tunnel_large)));
+                    check_client(co_await tun->stream().finish());
                     std::string received;
-                    while (auto chunk = co_await tun->stream().read_text()) {
+                    while (auto chunk = unwrap_client(co_await tun->stream().read_text())) {
                         received.append(*chunk);
                     }
                     EXPECT_EQ(received, expected_flag_str(exp_srv) + "|" + tunnel_large);
@@ -845,10 +846,10 @@ TEST(Ruvia, ktls_offload_zero_copy_sendfile_opt_out_and_record_budget) {
             tcp_cfg.tls_.options_.server_name_ = "localhost";
             tcp_cfg.tls_.options_.ktls_ = cli_ktls;
             ruvia::tcp_client raw_client(client_loop, tcp_cfg);
-            EXPECT_THROW((void)raw_client.ktls_send(), std::system_error);
-            EXPECT_THROW((void)raw_client.ktls_recv(), std::system_error);
+            EXPECT_THROW((void)raw_client.ktls_send(), std::logic_error);
+            EXPECT_THROW((void)raw_client.ktls_recv(), std::logic_error);
 
-            co_await raw_client.connect();
+            check_client(co_await raw_client.connect());
             EXPECT_EQ(raw_client.alpn(), "ktls-raw/1");
             EXPECT_EQ(raw_client.ktls_send(), cli_ktls && expect_ktls);
             EXPECT_EQ(raw_client.ktls_recv(), cli_ktls && expect_ktls);
@@ -856,11 +857,11 @@ TEST(Ruvia, ktls_offload_zero_copy_sendfile_opt_out_and_record_budget) {
             std::vector<ruvia::outbound_bytes> parts;
             parts.emplace_back(std::string_view(tunnel_large).substr(0, 5000));
             parts.emplace_back(std::string_view(tunnel_large).substr(5000));
-            co_await raw_client.writev(std::move(parts));
-            co_await raw_client.finish();
+            check_client(co_await raw_client.writev(std::move(parts)));
+            check_client(co_await raw_client.finish());
 
             std::string echoed;
-            while (auto chunk = co_await raw_client.read_text()) {
+            while (const auto chunk = unwrap_client(co_await raw_client.read_text())) {
                 echoed.append(*chunk);
             }
             EXPECT_EQ(echoed, tunnel_large + "|" + expected_flag_str(expect_ktls));

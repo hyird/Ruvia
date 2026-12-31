@@ -238,10 +238,10 @@ private:
 };
 
 inline ruvia::task<void> echo_tunnel(ruvia::http_tunnel& tunnel) {
-    while (auto chunk = co_await tunnel.read()) {
-        co_await tunnel.write(*chunk);
+    while (auto chunk = ruvia::http_client_test::unwrap_client(co_await tunnel.read())) {
+        ruvia::http_client_test::check_client(co_await tunnel.write(*chunk));
     }
-    co_await tunnel.finish();
+    ruvia::http_client_test::check_client(co_await tunnel.finish());
 }
 struct client_target final {
     std::string base_url_;
@@ -300,7 +300,17 @@ inline ruvia::task<bool> await_condition(const ruvia::worker_ref& worker, pred_t
 template <typename task_type>
 inline ruvia::task<bool> fails_with_errc(task_type op, std::errc expected) {
     try {
-        (void)co_await std::move(op);
+        using result_type = typename std::remove_cvref_t<task_type>::value_type;
+        if constexpr (std::is_void_v<result_type>) {
+            co_await std::move(op);
+        } else {
+            auto result = co_await std::move(op);
+            if constexpr (requires { result.has_value(); std::error_code(result.error()); }) {
+                co_return !result.has_value() && result.error() == expected;
+            } else if constexpr (requires { result.has_value(); result.error().code(); }) {
+                co_return !result.has_value() && result.error().code() == expected;
+            }
+        }
     } catch (...) {
         co_return is_errc(std::current_exception(), expected);
     }
@@ -316,13 +326,15 @@ inline ruvia::task<std::string> read_response_text(ruvia::http_client_response& 
     co_return std::string(bytes.text());
 }
 inline ruvia::task<bool> expect_client_body_truncated(ruvia::http_client_response_body& body) {
-    try {
-        while (ruvia::http_client_test::unwrap_client(co_await body.read())) {
+    for (;;) {
+        const auto chunk = co_await body.read();
+        if (!chunk) {
+            co_return true;
         }
-    } catch (const ruvia::http_client_error&) {
-        co_return true;
+        if (!*chunk) {
+            co_return false;
+        }
     }
-    co_return false;
 }
 inline ruvia::task<void> async_connect_raw(asio::ip::tcp::socket& sock, asio::ip::tcp::endpoint ep) {
     if (const auto c = co_await ruvia::async_asio([&](auto h) {
@@ -434,8 +446,22 @@ inline unsigned throws_invalid_arg(fn_type&& fn) {
 }
 inline ruvia::task<std::string> read_all_text(auto& stream) {
     std::string out;
-    while (auto c = co_await stream.read_text()) {
-        out.append(*c);
+    for (;;) {
+        auto res = co_await stream.read_text();
+        if constexpr (requires { res.has_value(); std::error_code(res.error()); }) {
+            if (!res) {
+                throw std::system_error(res.error(), "stream read_text failed");
+            }
+            if (!*res) {
+                break;
+            }
+            out.append(**res);
+        } else {
+            if (!res) {
+                break;
+            }
+            out.append(*res);
+        }
     }
     co_return out;
 }

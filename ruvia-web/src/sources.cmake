@@ -87,6 +87,7 @@ ruvia_feature(WEB
         include/ruvia/cookie_signing.h
         include/ruvia/crypto.h
         include/ruvia/dispatch_configuration.h
+        include/ruvia/dns.h
         include/ruvia/env.h
         include/ruvia/http_client.h
         include/ruvia/http_client_types.h

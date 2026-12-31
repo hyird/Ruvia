@@ -108,7 +108,11 @@ public:
         for (;;) {
             std::optional<std::span<const std::byte>> chunk;
             try {
-                chunk = co_await t.read();
+                const auto res = co_await t.read();
+                if (!res) {
+                    break;
+                }
+                chunk = *res;
             } catch (const std::bad_alloc&) {
                 limited = true;
             }
@@ -116,12 +120,12 @@ public:
                 break;
             }
             const std::string exp(reinterpret_cast<const char*>(chunk->data()), chunk->size());
-            co_await t.write("ok\n");
+            (void)co_await t.write("ok\n");
             if (std::string_view(reinterpret_cast<const char*>(chunk->data()), chunk->size()) != exp) {
                 throw std::runtime_error("tunnel read view mutated");
             }
         }
-        co_await t.write(limited ? "limited\n" : "end\n");
+        (void)co_await t.write(limited ? "limited\n" : "end\n");
     }
 #if defined(RUVIA_ENABLE_HTTP2)
     ruvia::task<void> gated_echo_tunnel(ruvia::upgraded_context& c, ruvia::http_tunnel& s) {
@@ -131,9 +135,14 @@ public:
             }
         }
         while (const auto chunk = co_await s.read()) {
-            co_await s.write(*chunk);
+            if (!*chunk) {
+                break;
+            }
+            if (!(co_await s.write(**chunk))) {
+                co_return;
+            }
         }
-        co_await s.finish();
+        (void)co_await s.finish();
     }
 #endif
 };

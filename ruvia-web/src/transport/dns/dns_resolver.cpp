@@ -11,6 +11,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -29,6 +30,7 @@
 #include <asio/error.hpp>
 #include <asio/execution_context.hpp>
 #include <asio/ip/tcp.hpp>
+#include <tl/expected.hpp>
 
 #include "capability/worker_capabilities.h"
 #include "ruvia/asio_bridge.h"
@@ -36,6 +38,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/capability_scope.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/dns.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -85,10 +88,10 @@ void validate_dns_resolver_config(const dns_resolver_config& config) {
     if (config.cache_.max_entries_ == 0) {
         throw std::invalid_argument("DNS cache max_entries must be greater than zero");
     }
-    if (config.cache_.positive_ttl_ <= std::chrono::seconds::zero()) {
+    if (config.cache_.positive_ttl_.value() <= std::chrono::steady_clock::duration::zero()) {
         throw std::invalid_argument("DNS cache positive_ttl must be greater than zero");
     }
-    if (config.cache_.negative_ttl_ <= std::chrono::seconds::zero()) {
+    if (config.cache_.negative_ttl_.value() <= std::chrono::steady_clock::duration::zero()) {
         throw std::invalid_argument("DNS cache negative_ttl must be greater than zero");
     }
 }
@@ -341,7 +344,7 @@ public:
             entries_.erase(it);
             return std::nullopt;
         }
-        const auto ttl = it->second.result_.error_ ? options.negative_ttl_ : options.positive_ttl_;
+        const auto ttl = it->second.result_.error_ ? options.negative_ttl_.value() : options.positive_ttl_.value();
         if (now >= deadline_after(it->second.inserted_at_, ttl)) {
             return std::nullopt;
         }
@@ -350,7 +353,7 @@ public:
     }
 
     void store(dns_lookup_key&& key, const dns_answer& result, const dns_cache_config& options) {
-        const auto ttl = result.error_ ? options.negative_ttl_ : options.positive_ttl_;
+        const auto ttl = result.error_ ? options.negative_ttl_.value() : options.positive_ttl_.value();
         const auto now = std::chrono::steady_clock::now();
         const auto expires_at = deadline_after(now, ttl);
         const auto [entry, inserted] = entries_.try_emplace(std::move(key), result, now, expires_at);
@@ -758,6 +761,71 @@ void require_client_host_lookup(std::string_view host, const worker_ref& worker)
     if (client_host_needs_lookup(host) && worker.blocking_pool() == nullptr) {
         throw std::invalid_argument("a DNS host requires an event loop with a blocking pool");
     }
+}
+
+namespace {
+
+[[nodiscard]] task<tl::expected<std::vector<ip_address>, std::error_code>> resolve_dns_standalone(worker_ref worker, std::string host, operation_options options) {
+    if (!worker.is_current()) {
+        throw std::logic_error("DNS resolution must run on its bound worker");
+    }
+    const auto& stop = options.stop_token_;
+    const operation_deadline timeout(options.timeout_);
+    if (stop.stop_requested()) {
+        co_return tl::unexpected(std::make_error_code(std::errc::operation_canceled));
+    }
+    if (timeout.expired()) {
+        co_return tl::unexpected(std::make_error_code(std::errc::timed_out));
+    }
+    dns_resolver resolver(worker);
+    auto pending = resolver.resolve(std::move(host), port_number(80), timeout, stop);
+    dns_resolve_result result;
+    if (auto* immediate = std::get_if<dns_resolve_result>(&pending)) {
+        result = std::move(*immediate);
+    } else {
+        result = co_await std::move(std::get<task<dns_resolve_result>>(pending));
+    }
+    if (stop.stop_requested() || result.error_ == asio::error::operation_aborted) {
+        co_return tl::unexpected(std::make_error_code(std::errc::operation_canceled));
+    }
+    if (timeout.expired() || result.error_ == asio::error::timed_out) {
+        co_return tl::unexpected(std::make_error_code(std::errc::timed_out));
+    }
+    if (result.error_ == asio::error::no_buffer_space) {
+        co_return tl::unexpected(std::make_error_code(std::errc::no_buffer_space));
+    }
+    if (result.error_) {
+        co_return tl::unexpected(result.error_);
+    }
+    if (!result.literal_ && result.addresses_.empty()) {
+        co_return tl::unexpected(asio::error::host_not_found);
+    }
+    std::vector<ip_address> addresses;
+    const auto append_endpoint = [&](const asio::ip::tcp::endpoint& endpoint) {
+        addresses.push_back(to_ip_address(endpoint.address()).normalized_ipv4());
+    };
+    if (result.literal_) {
+        append_endpoint(*result.literal_);
+    } else {
+        addresses.reserve(result.addresses_.size());
+        for (const auto& entry : result.addresses_) {
+            append_endpoint(entry.endpoint());
+        }
+    }
+    std::ranges::sort(addresses);
+    const auto unique_range = std::ranges::unique(addresses);
+    addresses.erase(unique_range.begin(), unique_range.end());
+    co_return addresses;
+}
+
+}  // namespace
+
+task<tl::expected<std::vector<ip_address>, std::error_code>> resolve_dns(const worker_ref& worker, std::string_view host, operation_options options) {
+    if (!worker.valid()) {
+        throw std::invalid_argument("DNS resolution requires a valid worker handle");
+    }
+    require_client_host_lookup(host, worker);
+    return resolve_dns_standalone(worker, std::string(host), std::move(options));
 }
 
 }  // namespace ruvia

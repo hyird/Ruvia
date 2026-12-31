@@ -7,8 +7,11 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
+
+#include <tl/expected.hpp>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
@@ -49,8 +52,10 @@ struct tcp_client_config final {
 // but overlapping operations in the same direction throw std::logic_error.
 // Timeouts begin when awaited; each call's `operation` may tighten the configured
 // timeout. Cancellation or I/O failure closes both directions, never permitting
-// reuse of a partially transmitted TLS record. I/O failures throw std::system_error
-// (timed_out / operation_canceled for deadlines / cancellation).
+// reuse of a partially transmitted TLS record. Remote/network/TLS/timeout/cancel
+// failures return tl::unexpected(std::error_code) (timed_out / operation_canceled
+// for deadlines / cancellation). Programmer contract violations throw
+// std::invalid_argument or std::logic_error.
 // Cold tasks retain their input and owner; shutdown and loop stop retire cold
 // read/write operations and join running ones before retiring the transport.
 class tcp_client final {
@@ -62,7 +67,7 @@ public:
     tcp_client(tcp_client&&) = delete;
     tcp_client& operator=(tcp_client&&) = delete;
 
-    [[nodiscard]] task<void> connect(operation_options operation = {}) &;
+    [[nodiscard]] task<tl::expected<void, std::error_code>> connect(operation_options operation = {}) &;
     // Owner loop, after connect(). Empty for TCP or if the peer skipped ALPN.
     // The view borrows this connection until request_stop, shutdown or I/O failure.
     [[nodiscard]] std::string_view alpn() const& RUVIA_LIFETIMEBOUND;
@@ -81,22 +86,22 @@ public:
     // At most 4 KiB. nullopt is EOF (TCP FIN, TLS close_notify or truncation).
     // Borrowed bytes remain valid until the next read starts or shutdown joins;
     // retain this owner while using the view. EOF does not end the write lane.
-    [[nodiscard]] task<std::optional<std::span<const std::byte>>> read(operation_options operation = {}) &;
-    [[nodiscard]] task<std::optional<std::string_view>> read_text(operation_options operation = {}) &;
+    [[nodiscard]] task<tl::expected<std::optional<std::span<const std::byte>>, std::error_code>> read(operation_options operation = {}) &;
+    [[nodiscard]] task<tl::expected<std::optional<std::string_view>, std::error_code>> read_text(operation_options operation = {}) &;
     // Owns the bytes before returning the cold task (exact std::string rvalues
     // move without copying); completes after all bytes are written. Failure may
     // have sent a prefix and always retires the stream.
-    [[nodiscard]] task<void> write(outbound_bytes bytes, operation_options operation = {}) &;
+    [[nodiscard]] task<tl::expected<void, std::error_code>> write(outbound_bytes bytes, operation_options operation = {}) &;
     // Borrowed segments are copied before returning. Use writev to transfer
     // owned segments or shared slices without copying the payload.
-    [[nodiscard]] task<void> write(argument_list<byte_view> chunks, operation_options operation = {}) &;
+    [[nodiscard]] task<tl::expected<void, std::error_code>> write(argument_list<byte_view> chunks, operation_options operation = {}) &;
     // One write lane and deadline for the whole sequence. Empty segments
     // are ignored. A single syscall or atomic delivery is not guaranteed.
-    [[nodiscard]] task<void> writev(std::vector<outbound_bytes> chunks, operation_options operation = {}) &;
+    [[nodiscard]] task<tl::expected<void, std::error_code>> writev(std::vector<outbound_bytes> chunks, operation_options operation = {}) &;
     // Ends the send direction (TCP FIN or TLS outbound close_notify) while
     // keeping read() available until peer EOF. Idempotent once completed;
     // subsequent write() and writev() calls throw std::logic_error.
-    [[nodiscard]] task<void> finish(operation_options operation = {}) &;
+    [[nodiscard]] task<tl::expected<void, std::error_code>> finish(operation_options operation = {}) &;
 
     // Immediate whole-connection teardown, not a send half-close. TLS uses
     // the shared transport's bounded best-effort close_notify before closing.

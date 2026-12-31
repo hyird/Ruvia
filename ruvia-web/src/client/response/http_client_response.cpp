@@ -61,7 +61,7 @@ bool http_client_response_memory_domain::try_charge_in_flight(std::size_t bytes_
 
 void http_client_response_memory_domain::charge_in_flight(std::size_t bytes_value) {
     if (!try_charge_in_flight(bytes_value)) {
-        throw http_client_error(make_error_code(http_client_errc::result_budget_exceeded), "HTTP client in-flight response memory budget is exhausted");
+        throw client_failure_exception(make_error_code(http_client_errc::result_budget_exceeded), "HTTP client in-flight response memory budget is exhausted");
     }
 }
 
@@ -249,8 +249,8 @@ void http_client_response_state::detach_transport_bindings() noexcept {
 }
 
 http_client_result_budget_domain::http_client_result_budget_domain(http_client_result_budget_config config) :
-    max_retained_bytes_(config.max_retained_bytes_),
-    max_in_flight_bytes_(config.max_in_flight_bytes_) {
+    max_retained_bytes_(config.max_retained_bytes_.value()),
+    max_in_flight_bytes_(config.max_in_flight_bytes_.value()) {
     if (max_retained_bytes_ == 0 || max_in_flight_bytes_ == 0) {
         throw std::invalid_argument("HTTP client result byte budget must be greater than zero");
     }
@@ -403,9 +403,9 @@ private:
     [[noreturn]] void throw_decode_failure(http_content_decode_error error) const {
         if (error == http_content_decode_error::decoded_size_exceeded) {
             const auto* message = pipeline_->ratio_exceeded() ? "HTTP response decompression ratio exceeds configured limit" : "HTTP response exceeds configured byte limit";
-            throw http_client_error(make_error_code(http_client_errc::response_too_large), message);
+            throw client_failure_exception(make_error_code(http_client_errc::response_too_large), message);
         }
-        throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid HTTP response Content-Encoding");
+        throw client_failure_exception(make_error_code(http_client_errc::protocol_error), "invalid HTTP response Content-Encoding");
     }
 
     http_client_in_flight_reservation output_reservation_;
@@ -443,7 +443,7 @@ void configure_http_client_response_decoding(http_client_response_state& state_v
         return;
     }
     if (parsed_coding.invalid() != nullptr || unsupported != nullptr) {
-        throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid HTTP response Content-Encoding");
+        throw client_failure_exception(make_error_code(http_client_errc::protocol_error), "invalid HTTP response Content-Encoding");
     }
     if (parsed_coding.codings().empty()) {
         return;
@@ -467,7 +467,7 @@ void http_client_response_state::retain_informational(http_client_response_head&
     const auto& fields = received.headers();
     auto budget = current.informational_budget_;
     if (!budget.add(fields.storage_bytes()) || !budget.add(saturating_mul(fields.size(), http_field_line_overhead))) {
-        throw http_client_error(make_error_code(http_client_errc::protocol_error), "informational response metadata exceeds byte limit");
+        throw client_failure_exception(make_error_code(http_client_errc::protocol_error), "informational response metadata exceeds byte limit");
     }
 
     // Even fieldless heads consume vector storage. Reserve before taking
@@ -567,7 +567,7 @@ void publish_http_client_final_head(http_client_response_state& state_value, cli
     auto* const tunnel = state_value.tunnel();
     if (tunnel != nullptr) {
         if (head.opens_tunnel_ && tunnel->udp_ && !validate_http_connect_udp_response(state_value.head_.protocol_version_, status, state_value.head_.headers_).has_value()) {
-            throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid CONNECT-UDP response head");
+            throw client_failure_exception(make_error_code(http_client_errc::protocol_error), "invalid CONNECT-UDP response head");
         }
         tunnel->accepted_ = head.opens_tunnel_;
         if (!tunnel->accepted_) {
@@ -593,7 +593,7 @@ void publish_http_client_final_head(http_client_response_state& state_value, cli
 
 void check_response_decode_deadline(const http_client_response_state& state_value, const operation_deadline& timeout) {
     if (state_value.body_.content_decoder_ != nullptr && timeout.expired()) {
-        throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP response body decoding timed out");
+        throw client_failure_exception(std::make_error_code(std::errc::timed_out), "HTTP response body decoding timed out");
     }
 }
 
@@ -622,23 +622,6 @@ std::string http_client_response_bytes::take_text() && {
     std::string owned(text());
     *this = http_client_response_bytes{};
     return owned;
-}
-
-std::optional<http_client_failure> classify_http_client_exception(const std::exception_ptr& error) noexcept {
-    if (!error) {
-        return std::nullopt;
-    }
-    try {
-        std::rethrow_exception(error);
-    } catch (const http_client_error& client_error) {
-        try {
-            return http_client_failure::from_error(client_error);
-        } catch (...) {
-            return std::nullopt;
-        }
-    } catch (...) {
-        return std::nullopt;
-    }
 }
 
 const std::error_category& http_client_category() noexcept {
@@ -799,17 +782,17 @@ tl::expected<void, http_client_failure> http_client_response::reprioritize(http_
         return {};
     }
     if (state_value.flags_.abandoned_ || state_value.pool_ == nullptr) {
-        return tl::unexpected(http_client_failure::from_error(state_value.make_response_error(make_error_code(http_client_errc::closing), "response transport is retired")));
+        return tl::unexpected(state_value.make_response_error(make_error_code(http_client_errc::closing), "response transport is retired").take_failure());
     }
     try {
         if (!state_value.visit_stream([priority](auto& stream) {
             stream.reprioritize(priority);
         })) {
-            throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "priority updates require HTTP/2 or HTTP/3");
+            throw detail::client_failure_exception(make_error_code(http_client_errc::protocol_unavailable), "priority updates require HTTP/2 or HTTP/3");
         }
         return {};
-    } catch (const http_client_error& error) {
-        return tl::unexpected(http_client_failure::from_error(error));
+    } catch (detail::client_failure_exception& error) {
+        return tl::unexpected(std::move(error).take_failure());
     }
 }
 const http_header_block& http_client_response::headers() const& {
@@ -863,9 +846,9 @@ void detail::http_client_response_state::rethrow_response_failure() const {
     if (failure_) {
         try {
             std::rethrow_exception(failure_);
-        } catch (const http_client_error& error) {
-            if (error.connection_info() == nullptr && head_.connection_info_.id_ != 0) {
-                throw http_client_error(error.code(), error.what(), error.status(), &head_.connection_info_, flags_.request_written_);
+        } catch (const client_failure_exception& error) {
+            if (error.failure().connection_info() == nullptr && head_.connection_info_.id_ != 0) {
+                throw client_failure_exception(error.code(), error.failure().message(), error.failure().status(), &head_.connection_info_, flags_.request_written_);
             }
             throw;
         }
@@ -893,11 +876,11 @@ task<void> detail::http_client_response_state::dispatch_informational(const oper
         }
         if (timeout.expired()) {
             flags_.informational_failed_ = true;
-            throw http_client_error(std::make_error_code(std::errc::timed_out), "informational callback deadline expired");
+            throw client_failure_exception(std::make_error_code(std::errc::timed_out), "informational callback deadline expired");
         }
         if (cancellation.token().stop_requested()) {
             flags_.informational_failed_ = true;
-            throw http_client_error(std::make_error_code(std::errc::operation_canceled), "informational callback cancelled");
+            throw client_failure_exception(std::make_error_code(std::errc::operation_canceled), "informational callback cancelled");
         }
         // Later interim heads may relocate informational_ while the callback is
         // suspended. Borrow from the coroutine frame until delivery completes.
@@ -912,11 +895,11 @@ task<void> detail::http_client_response_state::dispatch_informational(const oper
         head_.informational_[index].headers_ = std::move(fields);
         if (timeout.expired()) {
             flags_.informational_failed_ = true;
-            throw http_client_error(std::make_error_code(std::errc::timed_out), "informational callback deadline expired");
+            throw client_failure_exception(std::make_error_code(std::errc::timed_out), "informational callback deadline expired");
         }
         if (cancellation.token().stop_requested()) {
             flags_.informational_failed_ = true;
-            throw http_client_error(std::make_error_code(std::errc::operation_canceled), "informational callback cancelled");
+            throw client_failure_exception(std::make_error_code(std::errc::operation_canceled), "informational callback cancelled");
         }
     }
 }
@@ -930,7 +913,7 @@ task<void> detail::http_client_response_state::await_head(std::string_view head_
         rethrow_response_failure();
     }
     if (flags_.pool_closed_) {
-        throw http_client_error(make_error_code(http_client_errc::closing), head_message, std::nullopt, bound_connection_info());
+        throw client_failure_exception(make_error_code(http_client_errc::closing), head_message, std::nullopt, bound_connection_info());
     }
     if (exchange_ && exchange_->request_) {
         exchange_->request_->informational_.reset();
@@ -1166,8 +1149,8 @@ tl::expected<bool, http_client_failure> http_client_response_body::verify_comple
             return tl::unexpected(http_client_failure(make_error_code(http_client_errc::closing), "HTTP response body read failed", std::nullopt, state_value.bound_connection_info()));
         }
         return true;
-    } catch (const http_client_error& error) {
-        return tl::unexpected(http_client_failure::from_error(error));
+    } catch (detail::client_failure_exception& error) {
+        return tl::unexpected(std::move(error).take_failure());
     }
 }
 
@@ -1211,8 +1194,8 @@ task<tl::expected<std::conditional_t<std::is_void_v<view>, void, std::optional<v
         } else {
             co_return std::optional<byte_view>{as_bytes(chunk)};
         }
-    } catch (const http_client_error& error) {
-        co_return tl::unexpected(http_client_failure::from_error(error));
+    } catch (client_failure_exception& error) {
+        co_return tl::unexpected(std::move(error).take_failure());
     }
 }
 
@@ -1252,8 +1235,8 @@ tl::expected<bool, http_client_failure> http_client_response::try_parse_ready_re
         }
         state_value.finish_collection<void>(effective_limit, parse);
         return true;
-    } catch (const http_client_error& error) {
-        return tl::unexpected(http_client_failure::from_error(error));
+    } catch (detail::client_failure_exception& error) {
+        return tl::unexpected(std::move(error).take_failure());
     }
 }
 
@@ -1359,8 +1342,8 @@ task<tl::expected<result_type, http_client_failure>> detail::http_client_respons
         } else {
             co_return state_value.finish_collection<result_type>(effective_limit, parse);
         }
-    } catch (const http_client_error& error) {
-        co_return tl::unexpected(http_client_failure::from_error(error));
+    } catch (client_failure_exception& error) {
+        co_return tl::unexpected(std::move(error).take_failure());
     }
 }
 

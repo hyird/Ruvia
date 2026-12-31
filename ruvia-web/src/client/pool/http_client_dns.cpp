@@ -132,8 +132,8 @@ private:
 
 }  // namespace
 
-std::vector<http_client_endpoint_address> http_client_pool::dns_snapshot() const {
-    std::vector<http_client_endpoint_address> result;
+std::vector<ip_endpoint> http_client_pool::dns_snapshot() const {
+    std::vector<ip_endpoint> result;
     const auto append = [&result](const asio::ip::tcp::endpoint& endpoint) {
         result.emplace_back(to_ip_address(endpoint.address()).normalized_ipv4(), endpoint.port());
     };
@@ -154,7 +154,7 @@ void http_client_pool::validate_addresses(const dns_resolve_result& result) cons
     }
     const auto validate = [this](const asio::ip::tcp::endpoint& endpoint) {
         if (!(*config_.address_validator_)(to_ip_address(endpoint.address()).normalized_ipv4(), port_number(endpoint.port()))) {
-            throw http_client_error(make_error_code(http_client_errc::resolve_failed), "HTTP dial address rejected");
+            throw client_failure_exception(make_error_code(http_client_errc::resolve_failed), "HTTP dial address rejected");
         }
     };
     if (result.literal_) {
@@ -169,7 +169,7 @@ void http_client_pool::validate_addresses(const dns_resolve_result& result) cons
 void http_client_pool::install_addresses(dns_resolve_result result, dns_update_policy policy) {
     validate_addresses(result);
     if (result.error_ || (!result.literal_ && result.addresses_.empty())) {
-        throw http_client_error(make_error_code(http_client_errc::resolve_failed), "HTTP DNS resolution failed");
+        throw client_failure_exception(make_error_code(http_client_errc::resolve_failed), "HTTP DNS resolution failed");
     }
     const bool had_addresses = dns_addresses_.literal_.has_value() || !dns_addresses_.addresses_.empty();
     const bool changed = dns_addresses_.literal_ != result.literal_ || !std::equal(dns_addresses_.addresses_.begin(), dns_addresses_.addresses_.end(), result.addresses_.begin(), result.addresses_.end(), [](const auto& left, const auto& right) {
@@ -195,21 +195,21 @@ void http_client_pool::install_addresses(dns_resolve_result result, dns_update_p
     }
 }
 
-void http_client_pool::update_dns(std::span<const http_client_endpoint_address> addresses) {
+void http_client_pool::update_dns(std::span<const ip_endpoint> addresses) {
     require_accepting();
     require_fixed_dial();
     if (closing_) {
-        throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client pool is closed");
+        throw std::system_error(make_error_code(http_client_errc::closing), "HTTP client pool is closed");
     }
     if (addresses.empty()) {
         throw std::invalid_argument("HTTP DNS snapshot must not be empty");
     }
-    const auto endpoint_from_address = [](const http_client_endpoint_address& value) {
-        const auto port = value.port_.value();
+    const auto endpoint_from_address = [](const ip_endpoint& value) {
+        const auto port = value.port().value();
         if (port == 0) {
             throw std::invalid_argument("HTTP DNS snapshot requires numeric addresses and positive ports");
         }
-        return asio::ip::tcp::endpoint(to_asio_address(value.ip_), port);
+        return asio::ip::tcp::endpoint(to_asio_address(value.address()), port);
     };
     const auto first = endpoint_from_address(addresses.front());
     std::vector<asio::ip::tcp::endpoint> endpoints;
@@ -262,7 +262,7 @@ task<tl::expected<void, http_client_failure>> http_client_pool::refresh_dns(std:
     try {
         self->require_accepting();
         if (self->closing_) {
-            throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client pool is closed", std::nullopt, nullptr, false);
+            co_return tl::unexpected(http_client_failure(make_error_code(http_client_errc::closing), "HTTP client pool is closed", std::nullopt, nullptr, false));
         }
         ++self->dns_active_;
         struct refresh_lease final {
@@ -279,17 +279,17 @@ task<tl::expected<void, http_client_failure>> http_client_pool::refresh_dns(std:
         const auto revision = self->dns_revision_;
         auto result = co_await await_dns_resolve(resolver.resolve(self->config_.dial_host_, port_number(self->config_.dial_port_), timeout, {.mode_ = dns_resolve_mode::refresh}, cancellation));
         if (cancellation.stop_requested()) {
-            throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP DNS refresh cancelled", std::nullopt, nullptr, false);
+            co_return tl::unexpected(http_client_failure(std::make_error_code(std::errc::operation_canceled), "HTTP DNS refresh cancelled", std::nullopt, nullptr, false));
         }
         if (timeout.expired()) {
-            throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP DNS refresh timed out", std::nullopt, nullptr, false);
+            co_return tl::unexpected(http_client_failure(std::make_error_code(std::errc::timed_out), "HTTP DNS refresh timed out", std::nullopt, nullptr, false));
         }
         if (revision == self->dns_revision_) {
             self->install_addresses(std::move(result));
         }
         co_return tl::expected<void, http_client_failure>{};
-    } catch (const http_client_error& error) {
-        co_return tl::unexpected(http_client_failure::from_error(error));
+    } catch (client_failure_exception& error) {
+        co_return tl::unexpected(std::move(error).take_failure());
     }
 }
 
@@ -361,7 +361,7 @@ task<void> http_client_pool::background_refresh_dns() {
                 if (revision == dns_revision_) {
                     try {
                         install_addresses(std::move(result), dns_update_policy::retire_missing);
-                    } catch (const http_client_error&) {
+                    } catch (const client_failure_exception&) {
                     }
                 }
             } else {

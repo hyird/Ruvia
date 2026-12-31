@@ -90,7 +90,7 @@ std::optional<http_client_push> http2_push_inbox::next(const worker_ref& worker)
 void http2_push_inbox::accept(http_client_pool& pool, http_client_connection& connection, http2_push_promise_event&& promise) {
     const auto& config = pool.config();
     const bool https = config.scheme_ == http_scheme::https;
-    if (!config.push_.enabled_ || !connection.alias_route() || pushes_.size() >= config.push_.max_queued_pushes_ || active_ >= config.push_.max_concurrent_pushes_ || !http_ascii_equals_ignore_case(promise.request_.scheme_, https ? "https" : "http") || !http_authorities_equal(borrowed_text(promise.request_.authority_), borrowed_text(std::string_view(config.authority_)), https ? 443 : 80)) {
+    if (!config.push_.enabled_ || !connection.alias_route() || pushes_.size() >= config.push_.max_queued_pushes_.value() || active_ >= config.push_.max_concurrent_pushes_.value() || !http_ascii_equals_ignore_case(promise.request_.scheme_, https ? "https" : "http") || !http_authorities_equal(borrowed_text(promise.request_.authority_), borrowed_text(std::string_view(config.authority_)), https ? 443 : 80)) {
         ++rejected_;
         connection.http2_.submit_reset(promise.promised_stream_id_);
         return;
@@ -129,7 +129,7 @@ task<void> http2_push_inbox::run(std::unique_ptr<driver> driver_value) {
         }
         state_value.failure_ = stream.failure_;
         if (stream.error_) {
-            state_value.failure_ = std::make_exception_ptr(http_client_error(*stream.error_, http_client_error_message(*stream.error_)));
+            state_value.failure_ = std::make_exception_ptr(client_failure_exception(*stream.error_, http_client_error_message(*stream.error_)));
         }
     } catch (...) {
         state_value.failure_ = std::current_exception();

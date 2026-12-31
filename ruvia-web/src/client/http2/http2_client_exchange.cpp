@@ -257,11 +257,11 @@ void http_client_connection::on_http2_failure(const client_transport_result& tra
 void http2_client_stream::reprioritize(http_priority priority) {
     auto& session = connection_.http2_;
     if (connection_.generation_ != connection_generation_ || !session.has_connection() || !session.running() || session.failed() || failed()) {
-        throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/2 response connection is retired");
+        throw client_failure_exception(make_error_code(http_client_errc::closing), "HTTP/2 response connection is retired");
     }
     const auto status = session.connection().submit_priority_update(*id_, {.urgency_ = priority.urgency_, .incremental_ = priority.incremental_});
     if (status != http_submit_status::accepted) {
-        throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP/2 priority update rejected");
+        throw client_failure_exception(make_error_code(http_client_errc::protocol_error), "HTTP/2 priority update rejected");
     }
     session.wake_writer();
 }
@@ -270,7 +270,7 @@ task<void> http_client_connection::wait_for_http2_session_stop(const operation_d
     worker_timer_registration deadline_timer;
     if (const auto deadline = timeout.deadline()) {
         if (*deadline <= std::chrono::steady_clock::now()) {
-            throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP/2 session shutdown wait timed out");
+            throw client_failure_exception(std::make_error_code(std::errc::timed_out), "HTTP/2 session shutdown wait timed out");
         }
         (void)deadline_timer.schedule(pool_.worker(), *deadline, [this](worker_timer_status outcome) noexcept {
             if (outcome == worker_timer_status::expired) {
@@ -292,10 +292,10 @@ task<void> http_client_connection::wait_for_http2_session_stop(const operation_d
     cancellation.arm(stop_token_value);
     while (http2_.running() || !http2_streams_.empty()) {
         if (stop_token_value.stop_requested() || response.flags_.abandoned_) {
-            throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP/2 session shutdown wait cancelled");
+            throw client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP/2 session shutdown wait cancelled");
         }
         if (timeout.expired()) {
-            throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP/2 session shutdown wait timed out");
+            throw client_failure_exception(std::make_error_code(std::errc::timed_out), "HTTP/2 session shutdown wait timed out");
         }
         co_await http2_.state_signal().wait();
     }
@@ -351,7 +351,7 @@ http_submit_status http_client_connection::submit_http2_head(const http_client_r
 
 task<http2_exchange_result> http_client_connection::execute_http2(const http_client_request_storage& request, client_exchange_deadline_tracker& deadlines, stop_token stop_token_value, http_client_response_state& state_value) {
     if (request.is_upgrade()) {
-        throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "HTTP Upgrade requires HTTP/1.1");
+        throw client_failure_exception(make_error_code(http_client_errc::protocol_unavailable), "HTTP Upgrade requires HTTP/1.1");
     }
     auto& ex = *state_value.exchange_control();
     for (int attempt_value = 0; attempt_value < 2; ++attempt_value) {
@@ -436,7 +436,7 @@ task<http2_exchange_result> http_client_connection::execute_http2(const http_cli
             if (alpn_ == client_alpn::negotiate && pool_.prefers_http11() && !state_value.has_output() && may_retry) {
                 continue;
             }
-            throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "upstream requires HTTP/1.1 for this request");
+            throw client_failure_exception(make_error_code(http_client_errc::protocol_unavailable), "upstream requires HTTP/1.1 for this request");
         }
         if (may_retry && !stream.id_ && !stream.failure_ && stream.error_ == make_error_code(http_client_errc::io_error)) {
             continue;
@@ -448,17 +448,17 @@ task<http2_exchange_result> http_client_connection::execute_http2(const http_cli
             if (may_retry && (!state_value.has_output() || !stream.id_)) {
                 continue;
             }
-            throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP/2 request was not processed by the server (GOAWAY or REFUSED_STREAM)");
+            throw client_failure_exception(make_error_code(http_client_errc::protocol_error), "HTTP/2 request was not processed by the server (GOAWAY or REFUSED_STREAM)");
         }
         if (stream.failure_) {
             std::rethrow_exception(stream.failure_);
         }
         if (stream.error_) {
-            throw http_client_error(*stream.error_, http_client_error_message(*stream.error_));
+            throw client_failure_exception(*stream.error_, http_client_error_message(*stream.error_));
         }
         co_return http2_exchange_result::complete;
     }
-    throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP/2 request retry exhausted");
+    throw client_failure_exception(make_error_code(http_client_errc::protocol_error), "HTTP/2 request retry exhausted");
 }
 
 bool http2_client_stream::release_content() noexcept {
