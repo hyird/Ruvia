@@ -18,7 +18,7 @@ struct redisReader;
 #include "redis/command/redis_codec.h"
 #include "redis/connection/redis_config_storage.h"
 #include "ruvia/client_tcp_transport.h"
-#include "ruvia/detail/retained_io_access.h"
+#include "transport/retained_io_access.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/redis_value.h"
 #include "ruvia/task.h"

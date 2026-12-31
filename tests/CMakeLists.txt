@@ -59,7 +59,7 @@ if(RUVIA_BUILD_WEB)
     target_precompile_headers(ruvia_test_pch_web PRIVATE support/test_pch_web.h)
 endif()
 
-if("db" IN_LIST _ruvia_components)
+if(RUVIA_ENABLE_DATABASE OR RUVIA_ENABLE_REDIS)
     set(_ruvia_test_support_db_sources
         support/backend_harness_common.cpp
         support/db_mock_peer.cpp
@@ -77,11 +77,10 @@ if("db" IN_LIST _ruvia_components)
     add_library(ruvia_test_support_db STATIC ${_ruvia_test_support_db_sources})
     target_link_libraries(ruvia_test_support_db
         PUBLIC
-            ruvia::db
+            ruvia::web
             ruvia_test_support_web
             GTest::gtest
         PRIVATE
-            ${RUVIA_DB_DEPENDENCIES}
             ${RUVIA_WEB_DEPENDENCIES}
             ${RUVIA_HTTP_DEPENDENCIES}
     )
@@ -93,10 +92,9 @@ if("db" IN_LIST _ruvia_components)
 
     add_library(ruvia_test_pch_db STATIC support/test_pch_anchor.cpp)
     target_link_libraries(ruvia_test_pch_db PRIVATE
-        ruvia::db
+        ruvia::web
         ruvia_test_support_db
         GTest::gtest
-        ${RUVIA_DB_DEPENDENCIES}
         ${RUVIA_WEB_DEPENDENCIES}
         ${RUVIA_HTTP_DEPENDENCIES})
     target_include_directories(ruvia_test_pch_db PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -136,8 +134,8 @@ function(ruvia_add_web_test name timeout)
 endfunction()
 
 function(ruvia_add_db_test name timeout)
-    ruvia_add_test(${name} ruvia::db TIMEOUT ${timeout} SOURCES ${ARGN})
-    target_link_libraries(${name} PRIVATE ruvia_test_support_db ${RUVIA_DB_DEPENDENCIES} ${RUVIA_WEB_DEPENDENCIES} ${RUVIA_HTTP_DEPENDENCIES})
+    ruvia_add_test(${name} ruvia::web TIMEOUT ${timeout} SOURCES ${ARGN})
+    target_link_libraries(${name} PRIVATE ruvia_test_support_db ${RUVIA_WEB_DEPENDENCIES} ${RUVIA_HTTP_DEPENDENCIES})
     target_compile_definitions(${name} PRIVATE ${RUVIA_OPENSSL_DEFINITIONS})
     target_precompile_headers(${name} REUSE_FROM ruvia_test_pch_db)
 endfunction()
@@ -410,7 +408,7 @@ if(RUVIA_BUILD_WEB)
     ruvia_add_web_test(ruvia_web_unit_tests 360 ${_ruvia_web_unit_sources})
 endif()
 
-if("db" IN_LIST _ruvia_components)
+if(RUVIA_ENABLE_DATABASE OR RUVIA_ENABLE_REDIS)
     if(RUVIA_ENABLE_DATABASE)
         set(_ruvia_db_sql_sources
             db/cache_invalidation_live.cpp

@@ -1,4 +1,5 @@
 #include <cstdio>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
@@ -10,8 +11,17 @@
 #include "ruvia/middleware.h"
 #include "ruvia/model_binding.h"
 #include "ruvia/model_json.h"
+#ifdef RUVIA_ENABLE_DATABASE
+#include "ruvia/db_client.h"
+#include "ruvia/db_config.h"
+#endif
+#ifdef RUVIA_ENABLE_REDIS
+#include "ruvia/redis_config.h"
+#include "ruvia/redis_executor.h"
+#endif
 #include "ruvia/task.h"
 #include "ruvia/test_app.h"
+#include "ruvia/worker_pool.h"
 
 namespace {
 
@@ -103,5 +113,46 @@ int main() {
     expect(missing_note.status() == ruvia::http_status::not_found && missing_note.body() == "no such note", "scoped not-found callback");
     const auto missing = app.dispatch(ruvia::test_request::get("/missing"));
     expect(missing.status() == ruvia::http_status::not_found && missing.body() == "installed fallback", "global not-found callback");
+
+#if defined(RUVIA_ENABLE_DATABASE) || defined(RUVIA_ENABLE_REDIS)
+    {
+        auto check_backends = [](ruvia::event_loop_ref loop) -> ruvia::task<bool> {
+            auto rejects_disconnected = [&]<typename client_type, typename config_type>(config_type config) -> ruvia::task<bool> {
+                client_type client(loop, config);
+                bool rejected = false;
+                try {
+                    (void)client.executor();
+                } catch (const std::logic_error&) {
+                    rejected = true;
+                }
+                co_await client.shutdown();
+                co_return rejected;
+            };
+#ifdef RUVIA_ENABLE_MARIADB
+            if (!(co_await rejects_disconnected.template operator()<ruvia::db_client>(ruvia::db_config{.driver_ = ruvia::db_driver::mariadb}))) {
+                co_return false;
+            }
+#endif
+#ifdef RUVIA_ENABLE_POSTGRESQL
+            if (!(co_await rejects_disconnected.template operator()<ruvia::db_client>(ruvia::db_config{.driver_ = ruvia::db_driver::postgresql}))) {
+                co_return false;
+            }
+#endif
+#ifdef RUVIA_ENABLE_REDIS
+            if (!(co_await rejects_disconnected.template operator()<ruvia::redis_client>(ruvia::redis_config{.pool_size_per_worker_ = 1}))) {
+                co_return false;
+            }
+#endif
+            co_return true;
+        };
+        ruvia::worker_pool pool({.loop_count_ = 1, .blocking_pool_ = nullptr});
+        pool.start();
+        const auto loop = pool.loop(0);
+        auto root = loop.submit(check_backends(loop)).take_value();
+        root.wait();
+        expect(std::move(root).take_value(), "installed web data features reject disconnected executors");
+        pool.join();
+    }
+#endif
     return passed ? 0 : 1;
 }

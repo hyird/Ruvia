@@ -84,8 +84,7 @@ struct request_model_parse_options final {
 };
 
 // Worker resources (worker_state<T>(), run_blocking(), env(), worker_services_access::http_client(),
-// db(), redis()) resolve through worker_services_access (including standalone
-// utilities like db_from_services(services) / redis_from_services(services)). Inside a
+// and installed worker capabilities) resolve through worker_services_access. Inside a
 // router dispatch they see that router's worker states and clients; executors and
 // clients bind this request's operation lifetime and stop_token(). The connection,
 // and response builders come from request_exchange. Middleware and fallbacks

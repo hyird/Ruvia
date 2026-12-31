@@ -14,7 +14,7 @@
 
 #include "ruvia/asio_bridge.h"
 #include "ruvia/client_lifecycle.h"
-#include "ruvia/detail/config_validation.h"
+#include "host/config_validation.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/task_group.h"

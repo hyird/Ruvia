@@ -23,7 +23,7 @@
 #include "ruvia/db_stream_result.h"
 #include "ruvia/db_transaction.h"
 #include "ruvia/decimal_text.h"
-#include "ruvia/detail/config_validation.h"
+#include "host/config_validation.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/failure_report.h"

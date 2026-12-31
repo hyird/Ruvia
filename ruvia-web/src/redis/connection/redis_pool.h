@@ -34,7 +34,7 @@
 #include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
-#include "sql/execution/db_shared_admission.h"
+#include "data/db_shared_admission.h"
 
 namespace ruvia::detail {
 

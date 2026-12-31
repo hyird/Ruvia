@@ -140,8 +140,6 @@ ruvia_feature(WEB
         include/ruvia/websocket_runtime.h
         include/ruvia/worker_capability.h
         include/ruvia/worker_services.h
-        include/ruvia/detail/config_validation.h
-        include/ruvia/detail/retained_io_access.h
 )
 
 include("${CMAKE_CURRENT_LIST_DIR}/client/sources.cmake")
@@ -193,5 +191,58 @@ if(RUVIA_ENABLE_HTTP2 OR RUVIA_ENABLE_HTTP3)
             src/client/exchange/http_client_multiplexed.cpp
 
             src/server/multiplexed/multiplexed_session.cpp
+    )
+endif()
+
+if(RUVIA_ENABLE_DATABASE OR RUVIA_ENABLE_REDIS)
+    ruvia_feature(WEB
+        NO_PCH
+            src/entity/entity_storage.cpp
+        PUBLIC_HEADERS
+            include/ruvia/entity_interop.h
+            include/ruvia/entity_storage.h
+    )
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/sql/sources.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/redis/sources.cmake")
+
+ruvia_feature(WEB FEATURE MARIADB PUBLIC
+    MANIFEST mariadb
+    PACKAGES "unofficial-libmariadb CONFIG"
+    DEPENDENCIES unofficial::libmariadb
+    MODULES "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ruvia_mariadb_link_group.cmake"
+    SOURCES
+        src/mariadb/mariadb_driver.cpp
+        src/mariadb/mariadb_pipeline.cpp
+        src/mariadb/mariadb_prepared.cpp
+)
+
+ruvia_feature(WEB FEATURE POSTGRESQL PUBLIC
+    MANIFEST postgresql
+    PACKAGES PostgreSQL
+    DEPENDENCIES PostgreSQL::PostgreSQL
+    MODULES "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ruvia_postgresql_link_group.cmake"
+    SOURCES
+        src/postgresql/db_pg_transaction.cpp
+        src/postgresql/pg_listener.cpp
+        src/postgresql/postgresql_driver.cpp
+        src/postgresql/postgresql_pipeline.cpp
+    NO_PCH
+        src/postgresql/db_pg.cpp
+        src/postgresql/db_schema_pg.cpp
+        src/postgresql/postgresql_codec.cpp
+    PUBLIC_HEADERS
+        include/ruvia/db_pg_listener.h
+        include/ruvia/db_pg_query.h
+        include/ruvia/db_pg_repository.h
+        include/ruvia/db_pg_schema.h
+        include/ruvia/db_pg_types.h
+)
+
+if(RUVIA_ENABLE_DATABASE AND RUVIA_ENABLE_REDIS)
+    ruvia_feature(WEB
+        SOURCES
+            src/data/redis_query_cache_store.cpp
     )
 endif()

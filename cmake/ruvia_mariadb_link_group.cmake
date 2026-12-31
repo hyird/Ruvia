@@ -1,0 +1,26 @@
+# vcpkg's static libmariadb on macOS can repeat static archive paths for zlib
+# and OpenSSL. Normalize those entries onto the imported targets already linked
+# by ruvia::web so Apple ld sees each archive once across top-level,
+# add_subdirectory, and find_package(ruvia) builds.
+function(ruvia_normalize_mariadb_links)
+    if(NOT APPLE OR NOT TARGET unofficial::libmariadb)
+        return()
+    endif()
+    get_target_property(_ruvia_maria_links unofficial::libmariadb INTERFACE_LINK_LIBRARIES)
+    if(NOT _ruvia_maria_links)
+        return()
+    endif()
+    set(_ruvia_updated)
+    foreach(_ruvia_item IN LISTS _ruvia_maria_links)
+        if(_ruvia_item MATCHES "(^|/)libz\\.a$")
+            list(APPEND _ruvia_updated "ZLIB::ZLIB")
+        elseif(_ruvia_item MATCHES "(^|/)libssl\\.a$")
+            list(APPEND _ruvia_updated "OpenSSL::SSL")
+        elseif(_ruvia_item MATCHES "(^|/)libcrypto\\.a$")
+            list(APPEND _ruvia_updated "OpenSSL::Crypto")
+        else()
+            list(APPEND _ruvia_updated "${_ruvia_item}")
+        endif()
+    endforeach()
+    set_property(TARGET unofficial::libmariadb PROPERTY INTERFACE_LINK_LIBRARIES "${_ruvia_updated}")
+endfunction()

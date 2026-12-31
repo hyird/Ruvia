@@ -24,7 +24,7 @@
 #include "host/web_worker_runtime.h"
 #include "routing/route_table.h"
 #include "ruvia/controller.h"
-#include "ruvia/detail/config_validation.h"
+#include "host/config_validation.h"
 #include "ruvia/detail/worker_capacity.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_server.h"

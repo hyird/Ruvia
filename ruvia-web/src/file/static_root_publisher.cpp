@@ -14,7 +14,7 @@
 
 #include "file/static_root_index.h"
 #include "ruvia/blocking_pool.h"
-#include "ruvia/detail/config_validation.h"
+#include "host/config_validation.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/static_root.h"
 #include "ruvia/stop_token.h"

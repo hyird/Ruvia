@@ -1,6 +1,6 @@
-ruvia_feature(DB FEATURE DATABASE PUBLIC
+ruvia_feature(WEB FEATURE DATABASE PUBLIC
     SOURCES
-        src/integration/worker_capabilities_db.cpp
+        src/data/worker_capabilities_db.cpp
 
         src/sql/cache/db_query_cache.cpp
         src/sql/cache/memory_query_cache_store.cpp

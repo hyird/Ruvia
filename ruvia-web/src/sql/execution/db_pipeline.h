@@ -27,7 +27,7 @@
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
 #include "sql/execution/db_config_storage.h"
-#include "sql/execution/db_shared_admission.h"
+#include "data/db_shared_admission.h"
 #include "sql/execution/db_slot_socket.h"
 #include "sql/query/db_sql_lexer.h"
 

@@ -8,7 +8,7 @@
 #include <string_view>
 
 #include "ruvia/borrowed_text.h"
-#include "ruvia/detail/config_validation.h"
+#include "host/config_validation.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/http_field_syntax.h"
 

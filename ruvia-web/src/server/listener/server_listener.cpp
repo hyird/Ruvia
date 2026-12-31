@@ -33,7 +33,7 @@
 #include "ruvia/asio_bridge.h"
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/crypto.h"
-#include "ruvia/detail/config_validation.h"
+#include "host/config_validation.h"
 #include "ruvia/http_server.h"
 #include "ruvia/tls_config.h"
 #include "server/server_options.h"
