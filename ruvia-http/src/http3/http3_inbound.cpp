@@ -119,7 +119,7 @@ int http3_connection::impl::recv_settings_callback(nghttp3_conn*, const nghttp3_
             return NGHTTP3_ERR_CALLBACK_FAILURE;
         }
     }
-    self.peer_settings_ = http3_peer_settings{settings->enable_connect_protocol != 0, settings->h3_datagram != 0, settings->max_field_section_size, settings->qpack_max_dtable_capacity, settings->qpack_blocked_streams};
+    self.peer_settings_ = http3_wire_settings{settings->enable_connect_protocol != 0, settings->h3_datagram != 0, settings->max_field_section_size, settings->qpack_max_dtable_capacity, settings->qpack_blocked_streams};
     return 0;
 }
 
@@ -220,7 +220,7 @@ int http3_connection::impl::recv_header_callback(nghttp3_conn*, std::int64_t str
         auto* trailers = std::get_if<trailer_section>(&stream->section_);
         const bool valid = trailers != nullptr
             ? trailers->get().accept_header(self.role_, name_view, value_view)
-            : detail::accept_binary_header(std::get<head_section>(stream->section_).get(), self.role_, name_view, value_view, self.request_target_policy_);
+            : detail::accept_binary_header(std::get<head_section>(stream->section_).get(), self.role_, name_view, value_view, self.local_settings_.request_target_policy_);
         if (!valid) {
             self.reject_received_message(*stream);
         }
@@ -269,7 +269,7 @@ int http3_connection::impl::end_headers_callback(nghttp3_conn*, std::int64_t str
         }
         auto& decoder = std::get<head_section>(stream->section_).get();
         if (auto* request = std::get_if<detail::binary_request_head_decoder>(&decoder)) {
-            if (raw.connect_length_ && !request->has_content_length() && !request->accept_header("content-length", rcbuf_view(raw.connect_length_.get()), self.request_target_policy_)) {
+            if (raw.connect_length_ && !request->has_content_length() && !request->accept_header("content-length", rcbuf_view(raw.connect_length_.get()), self.local_settings_.request_target_policy_)) {
                 self.reject_received_message(*stream);
             } else {
                 self.finalize_request_head_section(*stream, *request, fin != 0);
@@ -388,7 +388,7 @@ int http3_connection::impl::shutdown_callback(nghttp3_conn*, std::int64_t id, vo
 
 int http3_connection::impl::recv_origin_callback(nghttp3_conn*, const std::uint8_t* origin, std::size_t size, void* user_data) noexcept {
     auto& self = *static_cast<impl*>(user_data);
-    if (size > self.max_field_section_size_ || self.building_origin_bytes_ > self.max_field_section_size_ - size) {
+    if (size > self.local_settings_.max_field_section_size_ || self.building_origin_bytes_ > self.local_settings_.max_field_section_size_ - size) {
         self.connection_error_ = http3_error_code::excessive_load;
         return NGHTTP3_ERR_CALLBACK_FAILURE;
     }

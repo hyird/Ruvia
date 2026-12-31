@@ -31,21 +31,17 @@ namespace {
 
 }  // namespace
 
-http3_raw_header_inspector::http3_raw_header_inspector(const http3_raw_header_inspector_config& config, http_c_library_memory& memory, const nghttp3_mem& memory_table) noexcept :
-    role_(config.role_),
-    max_field_section_size_(config.max_field_section_size_),
-    qpack_max_dtable_capacity_(config.qpack_max_dtable_capacity_),
-    qpack_blocked_streams_(config.qpack_blocked_streams_),
+http3_raw_header_inspector::http3_raw_header_inspector(http_connection_role role, const http3_settings& settings, const http3_observers& observers, http_c_library_memory& memory, const nghttp3_mem& memory_table) noexcept :
+    role_(role),
+    settings_(settings),
+    observers_(observers),
     memory_(&memory),
-    memory_table_(&memory_table),
-    frame_observer_(config.frame_observer_),
-    field_observer_(config.field_observer_),
-    observer_context_(config.observer_context_) {}
+    memory_table_(&memory_table) {}
 
 nghttp3_qpack_decoder* http3_raw_header_inspector::ensure_decoder() {
     if (!decoder_) {
         nghttp3_qpack_decoder* raw_qpack = nullptr;
-        const int qpack_result = nghttp3_qpack_decoder_new(&raw_qpack, qpack_max_dtable_capacity_, qpack_blocked_streams_, memory_table_);
+        const int qpack_result = nghttp3_qpack_decoder_new(&raw_qpack, static_cast<std::size_t>(settings_.qpack_max_dtable_capacity_), static_cast<std::size_t>(settings_.qpack_blocked_streams_), memory_table_);
         if (qpack_result != 0) {
             memory_->throw_if_nomem(qpack_result, NGHTTP3_ERR_NOMEM);
             memory_->rethrow_if_failed();
@@ -86,8 +82,8 @@ void http3_raw_header_inspector::discard_decoder_stream() {
 }
 
 void http3_raw_header_inspector::observe_frame(std::int64_t stream_id, std::uint64_t type, std::uint64_t length) noexcept {
-    if (frame_observer_ != nullptr) {
-        frame_observer_(observer_context_,
+    if (observers_.frame_observer_ != nullptr) {
+        observers_.frame_observer_(observers_.context_,
             http3_frame_metadata{
                 .observation_sequence_ = frame_observation_sequence_++,
                 .stream_id_ = static_cast<http_stream_id>(stream_id),
@@ -97,29 +93,29 @@ void http3_raw_header_inspector::observe_frame(std::int64_t stream_id, std::uint
     }
 }
 
-void http3_raw_header_inspector::observe_field(bidi_stream_state& stream, http3_field_observation_phase phase, std::string_view name, std::string_view value) const noexcept {
-    if (field_observer_ == nullptr) {
+void http3_raw_header_inspector::observe_field(bidi_stream_state& stream, http_field_observation_phase phase, std::string_view name, std::string_view value) const noexcept {
+    if (observers_.field_observer_ == nullptr) {
         return;
     }
     http3_field_metadata field{
         .stream_id_ = static_cast<http_stream_id>(stream.id_),
         .section_ = stream.phase_ == section_phase::trailers ? http3_field_section_kind::trailer : http3_field_section_kind::header,
         .field_index_ = stream.field_count_,
-        .phase_ = http3_field_observation_phase::begin,
+        .phase_ = http_field_observation_phase::begin,
     };
     if (stream.field_count_ == 0) {
-        field_observer_(observer_context_, field);
+        observers_.field_observer_(observers_.context_, field);
     }
     field.phase_ = phase;
     field.name_ = name;
     field.value_ = value;
-    field_observer_(observer_context_, field);
-    stream.field_count_ = phase == http3_field_observation_phase::end ? 0 : stream.field_count_ + 1;
+    observers_.field_observer_(observers_.context_, field);
+    stream.field_count_ = phase == http_field_observation_phase::end ? 0 : stream.field_count_ + 1;
 }
 
 void http3_raw_header_inspector::check_raw_qpack_field(bidi_stream_state& stream, std::string_view name, rcbuf_owner value_buffer) noexcept {
     const auto value = rcbuf_view(value_buffer.get());
-    observe_field(stream, http3_field_observation_phase::field, name, value);
+    observe_field(stream, http_field_observation_phase::field, name, value);
     if (!stream.field_size_.add(name, value)) {
         record_protocol_error(NGHTTP3_ERR_H3_EXCESSIVE_LOAD);
         return;
@@ -190,13 +186,13 @@ bool http3_raw_header_inspector::decode_qpack_span(bidi_stream_state& stream, st
             return true;
         }
         if ((flags & NGHTTP3_QPACK_DECODE_FLAG_FINAL) != 0) {
-            observe_field(stream, http3_field_observation_phase::end);
+            observe_field(stream, http_field_observation_phase::end);
             // The scanner can finish several sections before the first HTTP
             // callback. A malformed trailer must not reject a preceding head.
             if (!stream.rejected_) {
                 ++stream.accepted_sections_;
             }
-            stream.field_size_ = binary_field_section_size(max_field_section_size_);
+            stream.field_size_ = binary_field_section_size(settings_.max_field_section_size_);
             nghttp3_qpack_stream_context_reset(stream.qpack_sctx_.get());
             // The shadow decoder has no outbound QPACK decoder stream; drain its
             // internal Section Ack buffer so long-lived dynamic-table connections
@@ -221,7 +217,7 @@ void http3_raw_header_inspector::inspect_qpack_headers(bidi_stream_state& stream
         return;
     }
 
-    const auto max_blocked_bytes = (std::max)(max_field_section_size_, std::uint64_t{65536}) * 2;
+    const auto max_blocked_bytes = (std::max)(settings_.max_field_section_size_, std::uint64_t{65536}) * 2;
     if (stream.blocked_) {
         const auto available = max_blocked_bytes - stream.blocked_headers_.size() - stream.blocked_boundaries_.size() * sizeof(std::size_t);
         const auto boundary_bytes = stream.blocked_fin_ ? sizeof(std::size_t) : 0;
@@ -321,8 +317,8 @@ void http3_raw_header_inspector::feed_qpack_encoder(std::span<const std::byte> p
 }
 
 void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, std::span<const std::byte> bytes) {
-    if (frame_observer_ == nullptr) {
-        if (qpack_max_dtable_capacity_ == 0) {
+    if (observers_.frame_observer_ == nullptr) {
+        if (settings_.qpack_max_dtable_capacity_ == 0) {
             return;
         }
         if (qpack_encoder_stream_id_.has_value()) {
@@ -393,7 +389,7 @@ void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, 
         observe_frame(stream_id, type, length);
     };
     scanner->scan(bytes, frame_callback, [this, stream_id](std::uint64_t type, std::span<const std::byte> payload, bool) {
-        if (type == http3_frame_scanner::qpack_encoder_payload_type && qpack_max_dtable_capacity_ != 0) {
+        if (type == http3_frame_scanner::qpack_encoder_payload_type && settings_.qpack_max_dtable_capacity_ != 0) {
             if (!qpack_encoder_stream_id_) {
                 qpack_encoder_stream_id_ = stream_id;
             }
@@ -423,7 +419,7 @@ int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span
         return protocol_error_;
     }
     auto* stream = bidi_streams_.find(stream_id);
-    if (frame_observer_ == nullptr && (read_aborted || (stream != nullptr && stream->read_aborted_))) {
+    if (observers_.frame_observer_ == nullptr && (read_aborted || (stream != nullptr && stream->read_aborted_))) {
         if (stream != nullptr) {
             stream->read_aborted_ = true;
             clear_blocked(*stream);
@@ -431,7 +427,7 @@ int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span
         return protocol_error_;
     }
     if (stream == nullptr) {
-        stream = bidi_streams_.try_emplace(stream_id, stream_id, max_field_section_size_).first;
+        stream = bidi_streams_.try_emplace(stream_id, stream_id, settings_.max_field_section_size_).first;
     }
     if (read_aborted) {
         stream->read_aborted_ = true;

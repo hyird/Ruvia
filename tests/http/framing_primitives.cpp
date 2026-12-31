@@ -283,9 +283,9 @@ TEST(RuviaHttpPrimitives, http_framing_syntax_connect_and_alt_svc_primitives) {
 
 #if defined(RUVIA_ENABLE_HTTP2)
 TEST(RuviaHttpPrimitives, custom_http2_settings_validation_and_advertisement) {
-    EXPECT_THROW((void)ruvia::http2_connection::server({.max_frame_size_ = 1000}), std::invalid_argument);
-    EXPECT_THROW((void)ruvia::http2_connection::server({.initial_window_size_ = 0x80000000U}), std::invalid_argument);
-    auto server = ruvia::http2_connection::server({.max_concurrent_streams_ = 64, .initial_window_size_ = 131072, .max_frame_size_ = 32768, .enable_connect_protocol_ = false});
+    EXPECT_THROW((void)ruvia::http2_connection::server({.settings_ = {.max_frame_size_ = 1000}}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::http2_connection::server({.settings_ = {.initial_window_size_ = 0x80000000U}}), std::invalid_argument);
+    auto server = ruvia::http2_connection::server({.settings_ = {.max_concurrent_streams_ = 64, .initial_window_size_ = 131072, .max_frame_size_ = 32768}, .enable_connect_protocol_ = false});
     auto client = ruvia::http2_connection::client({});
     std::string c2s, s2c;
     (void)client.drain_output_batch(65536, c2s);

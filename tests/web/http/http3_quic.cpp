@@ -81,9 +81,10 @@ constexpr auto stateless_reset_secret = [] {
 }
 
 struct quic_pair_options final {
-    std::size_t max_request_streams_{ruvia::http3_quic_server_http_options{}.max_concurrent_streams_};
-    std::size_t max_pending_datagram_bytes_{ruvia::http3_quic_client_options{}.max_pending_datagram_bytes_};
-    ruvia::http3_quic_server_http_options http3_{};
+    std::uint64_t max_request_streams_{ruvia::http3_quic_transport_options{}.initial_max_streams_bidi_};
+    std::size_t max_pending_datagram_bytes_{ruvia::http3_quic_transport_options{}.max_pending_datagram_bytes_};
+    ruvia::http3_server_options http3_{};
+    std::uint32_t version_{ruvia::quic_version_v1};
 };
 
 [[nodiscard]] ruvia::http3_quic_server_options accept_initial(ruvia::byte_view packet, const ruvia::http3_quic_path& path, ruvia::quic_timestamp now, const quic_pair_options& opts) {
@@ -93,18 +94,20 @@ struct quic_pair_options final {
     }
     const auto scid = ruvia::test::http3_test_random_connection_id(16);
     return {
-        .configure_crypto_callbacks_ = ruvia::install_http3_quic_server_crypto_callbacks,
-        .owner_callbacks_ = {.get_new_connection_id_ = ruvia::test::http3_test_new_connection_id},
-        .source_connection_id_ = scid,
-        .destination_connection_id_ = ruvia::quic_cid(initial->scid_),
+        .transport_ = {
+            .configure_crypto_callbacks_ = ruvia::install_http3_quic_server_crypto_callbacks,
+            .owner_callbacks_ = {.get_new_connection_id_ = ruvia::test::http3_test_new_connection_id},
+            .source_connection_id_ = scid,
+            .destination_connection_id_ = ruvia::quic_cid(initial->scid_),
+            .initial_path_ = path,
+            .version_ = initial->version_,
+            .initial_timestamp_ = now,
+            .initial_max_streams_bidi_ = opts.max_request_streams_,
+            .max_pending_datagram_bytes_ = opts.max_pending_datagram_bytes_,
+        },
         .original_destination_connection_id_ = ruvia::quic_cid(initial->dcid_),
         .stateless_reset_token_ = ruvia::make_quic_stateless_reset_token(stateless_reset_secret, scid.bytes()).value(),
         .disable_active_migration_ = true,
-        .initial_path_ = path,
-        .version_ = initial->version_,
-        .initial_timestamp_ = now,
-        .initial_max_streams_bidi_ = opts.max_request_streams_,
-        .max_pending_datagram_bytes_ = opts.max_pending_datagram_bytes_,
         .http3_ = opts.http3_,
     };
 }
@@ -117,13 +120,25 @@ void drain_events(ruvia::http3_quic_connection& conn, std::list<ruvia::http3_eve
 
 class in_memory_h3_pair final {
 public:
-    explicit in_memory_h3_pair(ruvia::test::tls_identity& identity, const quic_pair_options& opts = {}) :
+    explicit in_memory_h3_pair(ruvia::test::tls_identity& identity, const quic_pair_options& opts = {}, const ruvia::test::http3_test_resumption* ticket = nullptr) :
         client_path_{loopback_endpoint(50000), loopback_endpoint(443)},
         server_path_{loopback_endpoint(443), loopback_endpoint(50000)},
         client_initial_dcid_(ruvia::test::http3_test_random_connection_id(18)),
-        client_tls_(identity.ca_file_, "localhost"),
+        client_tls_(identity.ca_file_, "localhost", ticket),
         server_tls_(ruvia::http3_quic_tls_session::server(*identity.context_.native_handle())) {
-        client_.emplace(ruvia::http3_quic_connection::client({.configure_crypto_callbacks_ = ruvia::install_http3_quic_client_crypto_callbacks, .owner_callbacks_ = {.get_new_connection_id_ = ruvia::test::http3_test_new_connection_id}, .source_connection_id_ = ruvia::test::http3_test_random_connection_id(16), .destination_connection_id_ = client_initial_dcid_, .initial_path_ = client_path_, .initial_timestamp_ = now_, .max_pending_datagram_bytes_ = opts.max_pending_datagram_bytes_, .http3_ = {.enable_h3_datagram_ = opts.http3_.enable_h3_datagram_}}));
+        client_.emplace(ruvia::http3_quic_connection::client({
+            .transport_ = {
+                .configure_crypto_callbacks_ = ruvia::install_http3_quic_client_crypto_callbacks,
+                .owner_callbacks_ = {.get_new_connection_id_ = ruvia::test::http3_test_new_connection_id},
+                .source_connection_id_ = ruvia::test::http3_test_random_connection_id(16),
+                .destination_connection_id_ = client_initial_dcid_,
+                .initial_path_ = client_path_,
+                .version_ = opts.version_,
+                .initial_timestamp_ = now_,
+                .max_pending_datagram_bytes_ = opts.max_pending_datagram_bytes_,
+            },
+            .http3_ = {.settings_ = {.enable_h3_datagram_ = opts.http3_.settings_.enable_h3_datagram_}},
+        }));
         client_tls_.bind(*client_);
         std::array<std::byte, 1350> buf{};
         const auto init = client_->next_datagram(buf, now_);
@@ -134,7 +149,6 @@ public:
         server_reset_token_ = *server_options.stateless_reset_token_;
         server_.emplace(ruvia::http3_quic_connection::server(server_options));
         server_tls_.bind(*server_);
-        server_tls_.bind_server_resumption(server_options.version_, opts.http3_, ruvia::http3_quic_early_data::disabled);
         (void)server_->receive_datagram(server_path_, init.ecn_, bytes, now_);
         drain_events(*server_, server_events_);
     }
@@ -489,6 +503,27 @@ ruvia::task<route_obs> observe_route(ruvia::http_executor c, ruvia::http_client_
     return o;
 }
 
+TEST(Ruvia, http3_tickets_follow_wire_settings_and_transport_not_local_output_limits) {
+    ruvia::test::tls_identity id("localhost");
+    ruvia::configure_http3_server_tls_context(*id.context_.native_handle());
+    in_memory_h3_pair first(id, {.max_request_streams_ = 7, .http3_ = {.enable_connect_protocol_ = true}});
+    first.start_h3();
+    const auto settings = first.client_->http3().peer_settings();
+    ASSERT_TRUE(first.client_tls_.has_ticket() && settings);
+    const ruvia::test::http3_test_resumption ticket{.session_ = first.client_tls_.ticket(), .settings_ = *settings};
+    const auto check_resumption = [&](const quic_pair_options& options, bool expected) {
+        in_memory_h3_pair next(id, options, &ticket);
+        next.start_h3();
+        ASSERT_TRUE(next.client_->handshake_completed() && next.server_->handshake_completed());
+        EXPECT_EQ(next.client_tls_.resumed(), expected);
+    };
+    check_resumption({.max_request_streams_ = 7, .http3_ = {.settings_ = {.max_stream_output_bytes_ = 4096}, .enable_connect_protocol_ = true}}, true);
+    check_resumption({.max_request_streams_ = 7, .http3_ = {.enable_connect_protocol_ = false}}, false);
+    check_resumption({.max_request_streams_ = 7, .http3_ = {.settings_ = {.qpack_blocked_streams_ = 1}, .enable_connect_protocol_ = true}}, false);
+    check_resumption({.max_request_streams_ = 6, .http3_ = {.enable_connect_protocol_ = true}}, false);
+    check_resumption({.max_request_streams_ = 7, .http3_ = {.enable_connect_protocol_ = true}, .version_ = ruvia::quic_version_v2}, false);
+}
+
 TEST(Ruvia, http3_quic_engine_handshake_datagrams_credit_and_stateless_reset) {
     using status = ruvia::http3_quic_status;
     ruvia::test::tls_identity id("localhost");
@@ -505,7 +540,20 @@ TEST(Ruvia, http3_quic_engine_handshake_datagrams_credit_and_stateless_reset) {
         EXPECT_TRUE(params->disable_active_migration == 1 && ruvia::quic_cid(std::as_bytes(std::span(params->original_dcid.data, params->original_dcid.datalen))) == pair.client_initial_dcid_ && std::ranges::equal(pair.server_reset_token_, std::as_bytes(std::span(params->stateless_reset_token))));
         const auto size = pair.client_->encode_early_transport_parameters(pbuf);
         ASSERT_TRUE(size && *size > 0U && !pair.client_->encode_early_transport_parameters(std::span(pbuf.data(), *size - 1)));
-        auto resumed = ruvia::http3_quic_connection::client({.configure_crypto_callbacks_ = ruvia::install_http3_quic_client_crypto_callbacks, .owner_callbacks_ = {.get_new_connection_id_ = ruvia::test::http3_test_new_connection_id}, .source_connection_id_ = ruvia::test::http3_test_random_connection_id(16), .destination_connection_id_ = ruvia::test::http3_test_random_connection_id(18), .initial_path_ = pair.client_path_, .initial_timestamp_ = pair.now_});
+        auto resumed = ruvia::http3_quic_connection::client({.transport_ = {
+                                                                 .configure_crypto_callbacks_ = ruvia::install_http3_quic_client_crypto_callbacks,
+                                                                 .owner_callbacks_ = {.get_new_connection_id_ = ruvia::test::http3_test_new_connection_id},
+                                                                 .source_connection_id_ = ruvia::test::http3_test_random_connection_id(16),
+                                                                 .destination_connection_id_ = ruvia::test::http3_test_random_connection_id(18),
+                                                                 .initial_path_ = pair.client_path_,
+                                                                 .initial_timestamp_ = pair.now_,
+                                                             }});
+        auto unbound = ruvia::http3_quic_tls_session::server(*id.context_.native_handle());
+        EXPECT_THROW(unbound.bind(resumed), std::logic_error);
+        EXPECT_THROW(unbound.bind(*pair.server_), std::logic_error);
+        EXPECT_EQ(ruvia::http3_quic_tls_session::bound_connection(unbound.native()), nullptr);
+        EXPECT_THROW(pair.server_tls_.bind(*pair.server_), std::logic_error);
+        EXPECT_EQ(ruvia::http3_quic_tls_session::bound_connection(pair.server_tls_.native()), &*pair.server_);
         EXPECT_TRUE(resumed.start_early_http3(std::span<const std::byte>(pbuf.data(), *size), *pair.client_->http3().peer_settings()) == status::accepted && resumed.http3_started());
 
         std::array<std::uint8_t, 32> rnd{};
@@ -518,7 +566,7 @@ TEST(Ruvia, http3_quic_engine_handshake_datagrams_credit_and_stateless_reset) {
     // 2. QUIC DATAGRAM FIFO, count/byte backpressure, stream-reset capacity release, and zero initial stream credit.
     {
         constexpr std::size_t pending_bytes = 128;
-        in_memory_h3_pair pair(id, {.max_request_streams_ = 0, .max_pending_datagram_bytes_ = pending_bytes, .http3_ = {.enable_h3_datagram_ = true}});
+        in_memory_h3_pair pair(id, {.max_request_streams_ = 0, .max_pending_datagram_bytes_ = pending_bytes, .http3_ = {.settings_ = {.enable_h3_datagram_ = true}}});
         pair.start_h3();
         auto& client = *pair.client_;
         EXPECT_FALSE(client.open_request_stream());
@@ -582,7 +630,6 @@ ruvia::task<void> serve_websocket_alternative(asio::ip::udp::socket& socket, SSL
             const auto options = accept_initial(bytes, path, now, {.http3_ = {.enable_connect_protocol_ = enabled}});
             connection.emplace(ruvia::http3_quic_connection::server(options));
             tls.bind(*connection);
-            tls.bind_server_resumption(options.version_, options.http3_, ruvia::http3_quic_early_data::disabled);
         }
         const auto input = connection->receive_datagram(path, NGTCP2_ECN_NOT_ECT, bytes, now);
         if (input.status_ == ruvia::http3_quic_status::closed) {

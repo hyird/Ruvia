@@ -59,7 +59,7 @@ struct http3_client_tls::ticket final {
     std::string server_name_;
     std::array<std::uint8_t, 4096> params_{};
     std::size_t params_size_{};
-    http3_peer_settings settings_{};
+    http3_wire_settings settings_{};
     bool settings_valid_{};
     std::unique_ptr<SSL_SESSION, free_http3_tls_ticket> session_;
     std::optional<asio::ip::udp::endpoint> endpoint_;

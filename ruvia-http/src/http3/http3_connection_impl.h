@@ -381,7 +381,8 @@ public:
         }
     };
 
-    impl(http_connection_role role, const detail::http3_engine_options& options, std::uint64_t initial_client_stream_limit, detail::http_c_library_memory* shared_memory = nullptr);
+    impl(const detail::http3_engine_options& options, const http3_codec_options& codec, detail::http_c_library_memory* shared_memory, std::size_t origin_bytes);
+    [[nodiscard]] http3_wire_settings wire_settings() const noexcept;
     ~impl();
     impl(const impl&) = delete;
     impl& operator=(const impl&) = delete;
@@ -460,7 +461,7 @@ public:
     }
 
     [[nodiscard]] bool can_send_datagram(http_stream_id stream_id) const noexcept {
-        if (connection_error_ || !enable_h3_datagram_ || !peer_settings_ || !peer_settings_->h3_datagram_ || (stream_id & 3U) != 0) {
+        if (connection_error_ || !local_settings_.enable_h3_datagram_ || !peer_settings_ || !peer_settings_->h3_datagram_ || (stream_id & 3U) != 0) {
             return false;
         }
         const auto native_id = detail::try_http3_stream_id(stream_id);
@@ -533,14 +534,12 @@ public:
     std::optional<detail::http_c_library_memory> owned_memory_;
     detail::http_c_library_memory* memory_{nullptr};
     nghttp3_mem memory_table_{};
-    std::uint64_t max_field_section_size_;
-    std::size_t max_stream_output_bytes_;
+    const http3_settings local_settings_;
+    const http3_observers observers_;
     bool enable_connect_protocol_;
     bool own_data_events_;
-    bool enable_h3_datagram_;
-    http_request_target_policy request_target_policy_;
-    std::optional<http3_peer_settings> peer_settings_;
-    std::optional<http3_peer_settings> remembered_settings_;
+    std::optional<http3_wire_settings> peer_settings_;
+    std::optional<http3_wire_settings> remembered_settings_;
     // nghttp3 copies the vector descriptor but borrows the bytes until deletion.
     std::unique_ptr<std::uint8_t[]> initial_origin_payload_;
     std::unique_ptr<nghttp3_conn, conn_deleter> connection_;

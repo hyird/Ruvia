@@ -270,7 +270,7 @@ if (step.holds<ruvia::decode_need_input>()) {
 | [11.3](#api-http2-push-h) | `ruvia/http2_push.h` | `RUVIA_ENABLE_HTTP2` | Server Push 承诺请求与事件 |
 | [11.4](#api-http2-connection-h) | `ruvia/http2_connection.h` | `RUVIA_ENABLE_HTTP2` | HTTP/2 连接状态机（包含 `http2_observation.h`） |
 | [11.5](#api-http2-observation-h) | `ruvia/http2_observation.h` | `RUVIA_ENABLE_HTTP2` | HTTP/2 帧与 HPACK 解码观察及指纹采集器 |
-| [11.6](#api-http-observation-h) | `ruvia/http_observation.h` | 无条件 | HTTP/2 与 HTTP/3 共用的指纹采集观察预算 |
+| [11.6](#api-http-observation-h) | `ruvia/http_observation.h` | 无条件 | HTTP/2 与 HTTP/3 共用的字段观察阶段与指纹预算 |
 | [12.1](#api-http3-connection-h) | `ruvia/http3_connection.h` | `RUVIA_ENABLE_HTTP3` | HTTP/3 与 QPACK 状态机（包含 `http3_observation.h`） |
 | [12.2](#api-http3-quic-connection-h) | `ruvia/http3_quic_connection.h` | `RUVIA_ENABLE_HTTP3` | QUIC v1/v2 + HTTP/3 连接状态机（PIMPL 封装 ngtcp2） |
 | [12.3](#api-quic-varint-h) | `ruvia/quic_varint.h` | 无条件 | RFC 9000 §16 QUIC 变长整数编解码 |
@@ -4565,13 +4565,19 @@ public:
     [[nodiscard]] std::size_t live_bytes() const noexcept;
     [[nodiscard]] std::size_t max_bytes() const noexcept;
 };
+
+struct http_codec_memory_options final {
+    http_codec_memory* budget_{nullptr};
+    std::size_t max_bytes_{(std::numeric_limits<std::size_t>::max)()};
+};
 }
 ```
 
 | 公开入口 | 契约 |
 | --- | --- |
 | `http_codec_allocation_callbacks` | `context_` 原样传给两个回调。`allocate_` 返回至少 `bytes` 字节、按 `alignment` 对齐的块，可抛任意异常，返回 `nullptr` 视为 `std::bad_alloc`；`deallocate_` 收到与分配时相同的 `pointer` / `bytes` / `alignment`，不得抛异常。回调收到的 `bytes` 含库内部记录块大小的前缀，因而大于计入预算的负载字节。 |
-| `http_codec_memory(max_bytes, callbacks)` | 原生编解码与协议引擎工作内存预算，默认无上限、使用 `operator new` / `delete`。`allocate_` 与 `deallocate_` 必须同时为空或同时非空，否则抛 `std::invalid_argument`。注意：**`max_bytes == 0` 在构造时合法、不抛 `std::invalid_argument`**（与 `http_content_*_options::max_memory_bytes_ == 0` 及 H2/H3/QUIC `max_native_memory_bytes_ == 0` 在构造/入口抛 `std::invalid_argument` 不同），而是在后续任何非零字节预留时直接抛 `std::bad_alloc` 且不调用底层 `allocate_`。不引入池、Arena 或 pmr 层。不可复制或移动。 |
+| `http_codec_memory(max_bytes, callbacks)` | 原生编解码与协议引擎工作内存预算，默认无上限、使用 `operator new` / `delete`。`allocate_` 与 `deallocate_` 必须同时为空或同时非空，否则抛 `std::invalid_argument`。注意：**`max_bytes == 0` 在构造时合法、不抛 `std::invalid_argument`**（与 `http_content_*_options::max_memory_bytes_ == 0` 及 H2/H3/QUIC `memory_.max_bytes_ == 0` 在构造/入口抛 `std::invalid_argument` 不同），而是在后续任何非零字节预留时直接抛 `std::bad_alloc` 且不调用底层 `allocate_`。不引入池、Arena 或 pmr 层。不可复制或移动。 |
+| `http_codec_memory_options` | 单连接 `max_bytes_` 上限与可选的外部 `budget_` 同时生效。`budget_` 借用至连接销毁；`max_bytes_ == 0` 时创建连接抛 `std::invalid_argument`。QUIC 和内嵌的 HTTP/3 共用一份计数，不各自获得一份上限。 |
 | `live_bytes()` / `max_bytes()` | 当前活跃原生负载字节（含活动峰值工作集预留，不含分配器元数据）与构造时上限；全部绑定的 codec 与连接释放后 `live_bytes()` 归零。 |
 
 - **寿命与并发**：非线程安全；其地址及回调上下文必须活到所有绑定的 encoder、decoder、transfer decoder 及 HTTP/2 / HTTP/3 / QUIC 连接销毁。
@@ -8661,7 +8667,7 @@ public:
 | `http_stream_request_head_event` | 服务端（及 HTTP/2 `submit_push_request()`）：已通过验证的 HTTP/2 或 HTTP/3 请求头（RFC 9113 §8.3、RFC 9114 §4.3.1），作为**独立值对象**发布。全部字段名与值打包于自有连续文本存储并以整数切片索引，流引擎不驻留任何首部状态。移动或销毁连接不会影响事件及其借用；移动或销毁事件本身则使先前取得的视图、引用和 `build_request()` 的结果失效，移动后须从目标事件重新获取。事件只可移动构造（不可复制、不可赋值，`std::optional` 持有处须以 `emplace` 重建）。`stream_id()` / `protocol_version()` 返回流号与协议版本；`method()` / `scheme()` / `authority()`（无 `:authority` 时回落至 `Host`）/ `path()` / `protocol()` / `connect_protocol()`（经 `http_canonical_extended_connect_protocol()` 规范化的 Extended CONNECT `:protocol`，非扩展 CONNECT 时为空）/ `pseudo_header_order()` / `snapshot()` / `request_view()` 借用本对象；`connect()` 表示标准或扩展 CONNECT；`stream_ended()` 等价于 `snapshot().initial_end_stream_`；`early_data()` 报告 HTTP/3 请求头是否来自 0-RTT 早期数据（实际传输来源）；`content()`、`declared_content_length()`、`priority_update()` 暴露请求体指示、声明长度与优先级；`build_request(body = {})`（含 `borrowed_text` 与 `borrowed_bytes` 两个左值重载，编译期拒绝临时拥有型容器）构造借用本对象及 `body` 的 [`http_request`](#api-http-request-h)（移动后的空事件调用抛 `std::logic_error`）；`expectation_plan(policy)` 生成 [`http_server_expectation_plan`](#api-http-request-expectation-h) |
 | `http_stream_informational_head_event` | 客户端：一个 1xx 响应头。`head()` 借用事件；`take_head() &&` 移出 [`http_client_response_head`](#api-http-client-response-head-h)。`request_content_signal()` 在以 `Expect: 100-continue` 提交的请求收到首个 `100 (Continue)` 时为 `continue_`，否则为空 |
 | `http_stream_response_head_event` | 客户端：最终响应头。字段为已校验的常规字段；头内保留原始三位状态码（`received_status()`），`status()` 按 RFC 9110 §15 处理（600..999 视作 500）。`request_content_signal()` 在请求内容仍等待 `100 (Continue)` 时到达最终头则为 `exchange_complete`。`stream_ended()`：HEADERS 帧本身结束了流，之后没有内容或隧道 DATA；该值在发布时固定，之后结束流的帧不会设置它 |
-| `http_stream_data_event` | 一条流的 DATA 载荷，HTTP/2 与 HTTP/3 均经运行期 `kind()` 区分正文（`message`）与 CONNECT 隧道字节（`tunnel`）。`bytes()` / `text()` 默认借用产生该事件的引擎输入，开启 `http3_server_options` / `http3_client_options::own_data_events_` 时拥有字节；`take_bytes() &&` / `take_text() &&` 提取内容。凭证仅经右值 `std::move(ev).take_credit()` 移出（左值 `take_credit() & = delete`）；移动赋值会归还目标对象中未取走的凭证 |
+| `http_stream_data_event` | 一条流的 DATA 载荷，HTTP/2 与 HTTP/3 均经运行期 `kind()` 区分正文（`message`）与 CONNECT 隧道字节（`tunnel`）。`bytes()` / `text()` 默认借用产生该事件的引擎输入，开启 `http3_codec_options::own_data_events_` 时拥有字节；`take_bytes() &&` / `take_text() &&` 提取内容。凭证仅经右值 `std::move(ev).take_credit()` 移出（左值 `take_credit() & = delete`）；移动赋值会归还目标对象中未取走的凭证 |
 | `http_stream_message_end_event` | 对端正常结束普通请求或响应消息的发送半边（不含 CONNECT 隧道，隧道结束由 `http_stream_tunnel_end_event` 独立发布）。`trailers()` 返回 `const http_header_block&` 形式的结束前 Trailer 节，无则为空，字段名小写（RFC 9113 §8.2.2、RFC 9114 §4.2）。客户端收到的是已校验字段，且 RFC 9110 §6.5.1 禁止出现在响应 Trailer 中的字段已被丢弃；服务端应交给 `http_request_trailers::append_received()`（见 [`"ruvia/http_request.h"`](#api-http-request-h)）。引用借用事件，事件移动、销毁或 `take_trailers()` 移出后失效。`content_semantics()` 见下表 |
 | `http_stream_tunnel_end_event` | HTTP/2 与 HTTP/3 共用：对端以 `END_STREAM` / `FIN` 正常结束 CONNECT / Extended CONNECT 隧道的接收方向；可复制与移动构造，不可赋值，`stream_id()` 返回流号 |
 | `http_stream_closed_event` | **仅在流异常中止时发布**（reset / STOP_SENDING / 对端 GOAWAY 排除）；HTTP/2 与 HTTP/3 均**永不**对正常 FIN / END_STREAM 完成发布此事件。始终携带线上协议错误码 `error_code()`（可为 `NO_ERROR` / `H3_NO_ERROR`，可用带合法枚举集合校验的 `try_http2_error()` / `try_http3_error()` 解包，未知扩展或保留码返回 `std::nullopt`）与发起端 `source()`。此后不再有事件指名该流；已报告为 request-unprocessed 的流不发布此事件 |
@@ -8869,7 +8875,7 @@ enum class http2_push_submit_error : std::uint8_t {
 ### 11.4 `"ruvia/http2_connection.h"`
 <a id="api-http2-connection-h"></a>
 
-符合 RFC 9113 / RFC 7541 / RFC 8441 的 Sans-I/O HTTP/2 客户端与服务端连接状态机。仅 `RUVIA_ENABLE_HTTP2`。每个连接持有一个 `nghttp2` 会话：分帧、HPACK、流状态、流量控制及 SETTINGS/PING/GOAWAY 处理由 `nghttp2` 完成；本头负责 HTTP 消息语义（字段校验、内容长度、CONNECT/隧道阶段）、流控凭证与防滥用预算。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/http2_frame.h"`](#api-http2-frame-h)、[`"ruvia/http2_observation.h"`](#api-http2-observation-h)、[`"ruvia/http2_push.h"`](#api-http2-push-h)、[`"ruvia/http_client_response_head.h"`](#api-http-client-response-head-h)、[`"ruvia/http_connection_advertisement.h"`](#api-http-connection-advertisement-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)、[`"ruvia/http_priority.h"`](#api-http-priority-h)、[`"ruvia/http_request.h"`](#api-http-request-h)、[`"ruvia/http_request_expectation.h"`](#api-http-request-expectation-h)、[`"ruvia/http_request_head_view.h"`](#api-http-request-head-view-h)、[`"ruvia/http_response.h"`](#api-http-response-h)、[`"ruvia/http_response_stream.h"`](#api-http-response-stream-h)、[`"ruvia/websocket_client_handshake.h"`](#api-websocket-client-handshake-h)、[`"ruvia/websocket_handshake_common.h"`](#api-websocket-handshake-common-h)。源码：[`ruvia-http/include/ruvia/http2_connection.h`](../ruvia-http/include/ruvia/http2_connection.h)
+符合 RFC 9113 / RFC 7541 / RFC 8441 的 Sans-I/O HTTP/2 客户端与服务端连接状态机。仅 `RUVIA_ENABLE_HTTP2`。每个连接持有一个 `nghttp2` 会话：分帧、HPACK、流状态、流量控制及 SETTINGS/PING/GOAWAY 处理由 `nghttp2` 完成；本头负责 HTTP 消息语义（字段校验、内容长度、CONNECT/隧道阶段）、流控凭证与防滥用预算。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/http2_frame.h"`](#api-http2-frame-h)、[`"ruvia/http2_observation.h"`](#api-http2-observation-h)、[`"ruvia/http2_push.h"`](#api-http2-push-h)、[`"ruvia/http_client_response_head.h"`](#api-http-client-response-head-h)、[`"ruvia/http_codec_memory.h"`](#api-http-codec-memory-h)、[`"ruvia/http_connection_advertisement.h"`](#api-http-connection-advertisement-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)、[`"ruvia/http_priority.h"`](#api-http-priority-h)、[`"ruvia/http_request.h"`](#api-http-request-h)、[`"ruvia/http_request_expectation.h"`](#api-http-request-expectation-h)、[`"ruvia/http_request_head_view.h"`](#api-http-request-head-view-h)、[`"ruvia/http_response.h"`](#api-http-response-h)、[`"ruvia/http_response_stream.h"`](#api-http-response-stream-h)、[`"ruvia/websocket_client_handshake.h"`](#api-websocket-client-handshake-h)、[`"ruvia/websocket_handshake_common.h"`](#api-websocket-handshake-common-h)。源码：[`ruvia-http/include/ruvia/http2_connection.h`](../ruvia-http/include/ruvia/http2_connection.h)
 
 #### 11.4.1 状态、设置与输出类型
 
@@ -8951,7 +8957,7 @@ using http2_data_output_observer = void (*)(void*, http_stream_id, std::size_t) 
 
 #### 11.4.2 帧与字段观察
 
-`http2_frame_metadata`、`http2_header_observation_phase`、`http2_header_metadata`、`http2_frame_observer`、`http2_header_observer` 与 `http2_fingerprint_collector` 定义于 [`"ruvia/http2_observation.h"`](#api-http2-observation-h)（由本头公开包含），详细契约见 [11.5](#api-http2-observation-h)。观察器由 `http2_server_options` / `http2_client_options` 的 `frame_observer_`、`header_observer_`、`observer_context_` 配置（11.4.4）。
+`http2_frame_metadata`、`http2_header_metadata`、`http2_observers` 与 `http2_fingerprint_collector` 定义于 [`"ruvia/http2_observation.h"`](#api-http2-observation-h)（由本头公开包含），详细契约见 [11.5](#api-http2-observation-h)。两种角色均通过 `observers_` 配置观察器；HPACK 与 QPACK 共用 [`http_field_observation_phase`](#api-http-observation-h)。
 
 #### 11.4.3 事件类型
 
@@ -9043,39 +9049,29 @@ public:
 #### 11.4.4 `http2_server_options` 与 `http2_client_options`
 
 ```cpp
-struct http2_server_options final {
-    bool receive_frame_metadata_{false};
-    http2_frame_observer frame_observer_{nullptr};
-    http2_header_observer header_observer_{nullptr};
-    void* observer_context_{nullptr};
-    std::uint32_t max_non_progress_frames_{1000};
+struct http2_settings final {
     std::uint32_t header_table_size_{4096};
     std::uint32_t max_concurrent_streams_{128};
     std::uint32_t initial_window_size_{1024 * 1024};
     std::uint32_t max_frame_size_{http2_default_max_frame_size};
     std::uint32_t max_header_list_size_{static_cast<std::uint32_t>(max_http_header_bytes)};
-    bool enable_connect_protocol_{true};
+    std::uint32_t max_non_progress_frames_{1000};
     http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
-    http_codec_memory* memory_{nullptr};
-    std::size_t max_native_memory_bytes_{(std::numeric_limits<std::size_t>::max)()};
+};
+
+struct http2_server_options final {
+    http2_settings settings_{};
+    bool enable_connect_protocol_{true};
+    http2_observers observers_{};
+    http_codec_memory_options memory_{};
 };
 
 struct http2_client_options final {
+    http2_settings settings_{};
     bool enable_push_{false};
     bool receive_origin_advertisements_{false};
-    bool receive_frame_metadata_{false};
-    http2_frame_observer frame_observer_{nullptr};
-    http2_header_observer header_observer_{nullptr};
-    void* observer_context_{nullptr};
-    std::uint32_t max_non_progress_frames_{1000};
-    std::uint32_t header_table_size_{4096};
-    std::uint32_t max_concurrent_streams_{128};
-    std::uint32_t initial_window_size_{1024 * 1024};
-    std::uint32_t max_frame_size_{http2_default_max_frame_size};
-    std::uint32_t max_header_list_size_{static_cast<std::uint32_t>(max_http_header_bytes)};
-    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
-    http_codec_memory* memory_{nullptr};
-    std::size_t max_native_memory_bytes_{(std::numeric_limits<std::size_t>::max)()};
+    http2_observers observers_{};
+    http_codec_memory_options memory_{};
 };
 ```
 
@@ -9086,13 +9082,12 @@ struct http2_client_options final {
 | `enable_push_` | `http2_client_options` | `false` | 客户端通告接受服务端推送 |
 | `receive_origin_advertisements_` | `http2_client_options` | `false` | 客户端发布 ORIGIN 事件。只应在已认证的 h2 连接直连源站时开启；RFC 8336 禁止在 h2c 或经显式代理时使用 ORIGIN |
 | `enable_connect_protocol_` | `http2_server_options` | `true` | 服务端通告 `SETTINGS_ENABLE_CONNECT_PROTOCOL`（RFC 8441 §3，客户端不发送该 SETTING）；关闭时拒绝携带 `:protocol` 的 Extended CONNECT 请求 |
-| `receive_frame_metadata_` | 共有 | `false` | 发布 `received_settings`、`received_window_update`、`received_priority`（仅 HEADERS 优先级字段）事件，按线上顺序与其他事件交错（见 11.4.3）；关闭时不产生也不做任何元数据工作。请求伪首部顺序始终由请求头事件的 `request_view()` 提供 |
-| `frame_observer_` / `header_observer_` / `observer_context_` | 共有 | `nullptr` | 同步帧与 HPACK 字段观察器及共用上下文（11.4.2），借用至连接销毁 |
-| `max_non_progress_frames_` | 共有 | `1000` | 非推进帧预算（见 11.4.6）；为 0 时 `server()` / `client()` 抛 `std::invalid_argument` |
-| `header_table_size_`、`max_concurrent_streams_`、`initial_window_size_`、`max_frame_size_`、`max_header_list_size_` | 共有 | `4096` / `128` / `1 MiB` / `16 KiB` / `64 KiB` | 连接前言通告的本端 HTTP/2 SETTINGS（RFC 9113 §6.5.2）。`max_concurrent_streams_` 须在 `1..65536`、`initial_window_size_ <= 0x7fffffffU`、`max_frame_size_` 须在 `16384..16777215`、`max_header_list_size_ > 0`，否则构造抛 `std::invalid_argument` |
-| `request_target_policy_` | 共有 | `strict_rfc3986` | 请求目标校验策略；非法枚举值抛 `std::invalid_argument` |
-| `memory_` | 共有 | `nullptr` | 可选的共享原生内存预算与分配回调（[`http_codec_memory`](#api-http-codec-memory-h)，前置声明于本头），约束内部 `nghttp2` 会话分配；所指对象须活过连接 |
-| `max_native_memory_bytes_` | 共有 | `SIZE_MAX` | 本连接 `nghttp2` 原生工作内存上限（负载字节），与 `memory_` 同时生效；为 0 时构造抛 `std::invalid_argument` |
+| `receive_frame_metadata_` | `observers_` | `false` | 发布 `received_settings`、`received_window_update`、`received_priority`（仅 HEADERS 优先级字段）事件，按线上顺序与其他事件交错（见 11.4.3）；关闭时不产生也不做任何元数据工作。请求伪首部顺序始终由请求头事件的 `request_view()` 提供 |
+| `frame_observer_` / `header_observer_` / `context_` | `observers_` | `nullptr` | 同步帧与 HPACK 字段观察器及共用上下文（11.4.2），借用至连接销毁 |
+| `max_non_progress_frames_` | `settings_` | `1000` | 非推进帧预算（见 11.4.6）；为 0 时 `server()` / `client()` 抛 `std::invalid_argument` |
+| `header_table_size_`、`max_concurrent_streams_`、`initial_window_size_`、`max_frame_size_`、`max_header_list_size_` | `settings_` | `4096` / `128` / `1 MiB` / `16 KiB` / `64 KiB` | 连接前言通告的本端 HTTP/2 SETTINGS（RFC 9113 §6.5.2）。`max_concurrent_streams_` 须在 `1..65536`、`initial_window_size_ <= 0x7fffffffU`、`max_frame_size_` 须在 `16384..16777215`、`max_header_list_size_ > 0`，否则构造抛 `std::invalid_argument` |
+| `request_target_policy_` | `settings_` | `strict_rfc3986` | 请求目标校验策略；非法枚举值抛 `std::invalid_argument` |
+| `budget_` / `max_bytes_` | `memory_` | `nullptr` / `SIZE_MAX` | [`http_codec_memory_options`](#api-http-codec-memory-h) 限制本连接 `nghttp2` 原生工作内存。外部预算须活过连接，单连接上限须为正数 |
 
 收到的 `HEADERS` / `PUSH_PROMISE` 与后续 `CONTINUATION` 的载荷字节累计不得超过 `max_header_list_size_` 的四倍；超限以 `COMPRESSION_ERROR` 关闭连接。
 
@@ -9101,8 +9096,8 @@ struct http2_client_options final {
 ```cpp
 class http2_connection final {
 public:
-    [[nodiscard]] static http2_connection server(http2_server_options options = {});
-    [[nodiscard]] static http2_connection client(http2_client_options options = {});
+    [[nodiscard]] static http2_connection server(const http2_server_options& options = {});
+    [[nodiscard]] static http2_connection client(const http2_client_options& options = {});
     ~http2_connection();
     http2_connection(const http2_connection&) = delete;
     http2_connection& operator=(const http2_connection&) = delete;
@@ -9176,7 +9171,7 @@ public:
 
 | 成员 | 语义 |
 | --- | --- |
-| `server(options)` / `client(options)` | 按角色专有选项创建连接并排队本端前言/SETTINGS。`max_non_progress_frames_ == 0`、`max_native_memory_bytes_ == 0` 或其他 SETTINGS 选项越界（见 11.4.4）时抛 `std::invalid_argument` |
+| `server(options)` / `client(options)` | 按角色专有选项创建连接并排队本端前言/SETTINGS。`settings_.max_non_progress_frames_ == 0`、`memory_.max_bytes_ == 0` 或其他 SETTINGS 选项越界（见 11.4.4）时抛 `std::invalid_argument` |
 | `role()` | 连接角色 |
 | `peer_settings()` | 收到对端首个 SETTINGS 之前为 `std::nullopt`；之后为当前生效值，每个后续 SETTINGS 刷新。服务端忽略收到的 `SETTINGS_ENABLE_CONNECT_PROTOCOL` 0 或 1（RFC 8441 §3：对服务端“没有任何影响”）。右值连接上被删除 |
 | `header_block_in_progress()` | 线路上的首部块尚未收齐时为真，含首片负载未收齐或解码字段被丢弃；供传输层超时决策 |
@@ -9361,20 +9356,25 @@ struct http2_frame_metadata final {
     std::span<const http2_setting_entry> settings() const&& = delete;
 };
 
-enum class http2_header_observation_phase : std::uint8_t { begin, field, end };
-
 struct http2_header_metadata final {
     std::uint64_t first_frame_observation_sequence_{0};
     std::uint64_t frame_observation_sequence_{0};
     http_stream_id stream_id_{0};
     std::size_t field_index_{0};
-    http2_header_observation_phase phase_{http2_header_observation_phase::begin};
+    http_field_observation_phase phase_{http_field_observation_phase::begin};
     std::string_view name_{};
     std::string_view value_{};
 };
 
 using http2_frame_observer = void (*)(void*, const http2_frame_metadata&) noexcept;
 using http2_header_observer = void (*)(void*, const http2_header_metadata&) noexcept;
+
+struct http2_observers final {
+    bool receive_frame_metadata_{false};
+    http2_frame_observer frame_observer_{nullptr};
+    http2_header_observer header_observer_{nullptr};
+    void* context_{nullptr};
+};
 ```
 
 | 记录 / 字段 | 可观察事实 |
@@ -9388,7 +9388,7 @@ using http2_header_observer = void (*)(void*, const http2_header_metadata&) noex
 | `window_increment_` / `priority_` | WINDOW_UPDATE 增量与 HEADERS/PRIORITY 优先级字段 |
 | `http2_header_metadata` | HPACK 解码器事实（非重建请求字段）：`first_frame_observation_sequence_` / `frame_observation_sequence_`（HEADERS/PUSH_PROMISE 开启字段节，CONTINUATION 不另起）、`stream_id_`、`field_index_`、`phase_`（`begin` / `field` / `end`）、`name_` / `value_`（仅 `field` 阶段非空，借用解码器存储且仅在回调期间有效） |
 
-- **同步回调约束**：`http2_frame_observer` / `http2_header_observer` 只在 `http2_connection::feed()` 内同步调用，从不在 `next_event()` 中调用；回调返回前不得修改、重入、移动或销毁连接。观察不表示协议接受，`observer_context_` 借用至连接销毁，`nullptr` 关闭观察器且零额外分配。
+- **同步回调约束**：`http2_frame_observer` / `http2_header_observer` 只在 `http2_connection::feed()` 内同步调用，从不在 `next_event()` 中调用；回调返回前不得修改、重入、移动或销毁连接。观察不表示协议接受，`observers_.context_` 借用至连接销毁，`nullptr` 关闭观察器且零额外分配。
 
 #### 11.5.2 `class http2_fingerprint_collector`
 
@@ -9401,8 +9401,8 @@ public:
     void observe_header(const http2_header_metadata& header) noexcept;
     void reset() noexcept;
 
-    static void on_frame(void* context, const http2_frame_metadata& frame) noexcept;
-    static void on_header(void* context, const http2_header_metadata& header) noexcept;
+    [[nodiscard]] http2_observers observers() & noexcept RUVIA_LIFETIMEBOUND;
+    http2_observers observers() && = delete;
 
     [[nodiscard]] constexpr bool complete() const noexcept;
     [[nodiscard]] constexpr bool failed() const noexcept;
@@ -9414,7 +9414,7 @@ public:
 
 收集截至客户端第一个请求字段块结束的帧与 HPACK 观察，构建标准 Akamai HTTP/2 指纹字符串 `SETTINGS|WINDOW_UPDATE|PRIORITY|PSEUDO_HEADER_ORDER`。
 
-- 接入：把 `on_frame` / `on_header` 作为 `http2_server_options::frame_observer_` / `header_observer_`（或客户端对应字段），`observer_context_` 指向采集器（采集器须比连接存活更久）。
+- 接入：`ruvia::http2_fingerprint_collector collector;` 后用 `auto conn = ruvia::http2_connection::server({.observers_ = collector.observers()});`。`observers()` 同时提供两个回调及其上下文，只能在左值上调用。采集器地址须稳定且比连接活得久。
 - 状态：初始为收集中；第一个请求字段块 `end` 时变为完成（`complete()`），超出 [`http_fingerprint_options`](#api-http-observation-h) 预算、SETTINGS 不完整或位于非零流、在流 0 上观察到字段、首个请求没有伪首部，或超出内部定长缓冲容量时变为失败（`failed()`）；观察过程使用固定内联存储、零堆分配且不抛异常。完成或失败后忽略后续观察；`reset()` 清空回到收集中。
 - 各段：SETTINGS 为各非 ACK SETTINGS 条目 `id:value` 以 `;` 连接；WINDOW_UPDATE 为最后一个流 0 增量，无则 `00`；PRIORITY 为独立 PRIORITY 帧及首个请求流 HEADERS 优先级的 `stream:exclusive:dependency:weight` 以 `,` 连接，无则 `0`；PSEUDO_HEADER_ORDER 为首个常规字段之前伪首部的首字母（`m`、`a`、`s`、`p`，其他取名称第二字符）以 `,` 连接。
 - `fingerprint()` / `take_fingerprint() &&`：完成时返回借用内部缓冲的视图或复制为 `std::string` 并清空内部指纹，否则为空；`fingerprint()` 在右值采集器上被删除，`take_fingerprint() &&` 因构造 `std::string` 而非 `noexcept`（分配失败抛 `std::bad_alloc` 且原指纹不变）。
@@ -9422,10 +9422,12 @@ public:
 ### 11.6 `"ruvia/http_observation.h"`
 <a id="api-http-observation-h"></a>
 
-HTTP/2 与 HTTP/3 指纹采集器共用的观察预算叶子头。无条件安装；公开 include [`"ruvia/byte_view.h"`](#api-byte-view-h)。源码：[`ruvia-http/include/ruvia/http_observation.h`](../ruvia-http/include/ruvia/http_observation.h)
+HTTP/2 与 HTTP/3 共用的字段观察阶段与指纹预算。无条件安装；公开 include [`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)。源码：[`ruvia-http/include/ruvia/http_observation.h`](../ruvia-http/include/ruvia/http_observation.h)
 
 ```cpp
 namespace ruvia {
+enum class http_field_observation_phase : std::uint8_t { begin, field, end };
+
 struct http_fingerprint_options final {
     std::size_t max_frames_{32};
     std::size_t max_bytes_{16384};
@@ -9433,7 +9435,9 @@ struct http_fingerprint_options final {
 }
 ```
 
-HTTP/2 与 HTTP/3 指纹采集器（[`http2_fingerprint_collector`](#api-http2-observation-h) 与 [`http3_fingerprint_collector`](#api-http3-observation-h)）的观察预算：在客户端首个请求字段块完成前，观察到的帧数超过 `max_frames_`（默认 `32`），或帧与字段累计字节超过 `max_bytes_`（默认 `16384`），采集器即进入失败状态。
+`http_field_observation_phase` 记录 HPACK / QPACK 解码器的 `begin`（字段节开始）、`field`（解出一个字段）与 `end`（字段节解码完成）。它们不表示 HTTP 语义校验成功。
+
+[`http2_fingerprint_collector`](#api-http2-observation-h) 与 [`http3_fingerprint_collector`](#api-http3-observation-h) 在首个请求字段节完成前，最多收集 `max_frames_` 帧、`min(max_bytes_, 16 MiB)` 字节。HTTP/2 计帧头和载荷，HTTP/3 计载荷；两者还计入选中字段节的名称和值字节。等于预算仍可完成，超限即失败。
 
 ## 12. HTTP/3 与 QUIC
 
@@ -9449,7 +9453,7 @@ HTTP/2 与 HTTP/3 共用的流标识 [`http_stream_id`](#api-http-protocol-h) �
 ### 12.1 `"ruvia/http3_connection.h"`
 <a id="api-http3-connection-h"></a>
 
-HTTP/3 流编解码核心：QUIC 拥有流 ID、重传、流控与包 I/O，本头拥有 QPACK 与 HTTP/3 控制流/请求流分帧（经 nghttp3）。仅 `RUVIA_ENABLE_HTTP3`。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/http3_observation.h"`](#api-http3-observation-h)、[`"ruvia/http_client_response_head.h"`](#api-http-client-response-head-h)、[`"ruvia/http_connection_advertisement.h"`](#api-http-connection-advertisement-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)、[`"ruvia/http_priority.h"`](#api-http-priority-h)、[`"ruvia/http_request.h"`](#api-http-request-h)、[`"ruvia/http_request_expectation.h"`](#api-http-request-expectation-h)、[`"ruvia/http_request_head_view.h"`](#api-http-request-head-view-h)、[`"ruvia/http_response.h"`](#api-http-response-h)、[`"ruvia/http_response_body.h"`](#api-http-response-body-h)、[`"ruvia/http_response_stream.h"`](#api-http-response-stream-h)、[`"ruvia/outbound_bytes.h"`](#api-outbound-bytes-h)、[`"ruvia/websocket_client_handshake.h"`](#api-websocket-client-handshake-h)、[`"ruvia/websocket_handshake_common.h"`](#api-websocket-handshake-common-h)。源码：[`ruvia-http/include/ruvia/http3_connection.h`](../ruvia-http/include/ruvia/http3_connection.h)
+HTTP/3 流编解码核心：QUIC 拥有流 ID、重传、流控与包 I/O，本头拥有 QPACK 与 HTTP/3 控制流/请求流分帧（经 nghttp3）。仅 `RUVIA_ENABLE_HTTP3`。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/http3_observation.h"`](#api-http3-observation-h)、[`"ruvia/http_client_response_head.h"`](#api-http-client-response-head-h)、[`"ruvia/http_codec_memory.h"`](#api-http-codec-memory-h)、[`"ruvia/http_connection_advertisement.h"`](#api-http-connection-advertisement-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)、[`"ruvia/http_priority.h"`](#api-http-priority-h)、[`"ruvia/http_request.h"`](#api-http-request-h)、[`"ruvia/http_request_expectation.h"`](#api-http-request-expectation-h)、[`"ruvia/http_request_head_view.h"`](#api-http-request-head-view-h)、[`"ruvia/http_response.h"`](#api-http-response-h)、[`"ruvia/http_response_body.h"`](#api-http-response-body-h)、[`"ruvia/http_response_stream.h"`](#api-http-response-stream-h)、[`"ruvia/outbound_bytes.h"`](#api-outbound-bytes-h)、[`"ruvia/websocket_client_handshake.h"`](#api-websocket-client-handshake-h)、[`"ruvia/websocket_handshake_common.h"`](#api-websocket-handshake-common-h)。源码：[`ruvia-http/include/ruvia/http3_connection.h`](../ruvia-http/include/ruvia/http3_connection.h)
 
 #### 12.1.1 前置声明与传输结果
 
@@ -9623,12 +9627,14 @@ public:
 ```cpp
 namespace ruvia {
 
-struct http3_peer_settings final {
+struct http3_wire_settings final {
     bool enable_connect_protocol_{false};
     bool h3_datagram_{false};
     std::uint64_t max_field_section_size_{UINT64_MAX};
     std::uint64_t qpack_max_dtable_capacity_{0};
     std::uint64_t qpack_blocked_streams_{0};
+
+    [[nodiscard]] friend constexpr bool operator==(const http3_wire_settings&, const http3_wire_settings&) noexcept = default;
 };
 
 struct http3_datagram_prefix final {
@@ -9650,48 +9656,39 @@ struct http3_stream_output final {
 
 using http3_received_data_credit_sink = void (*)(void* context, http_stream_id stream_id, std::size_t bytes) noexcept;
 
-struct http3_server_options final {
+struct http3_settings final {
     std::uint64_t max_field_section_size_{64 * 1024};
     std::size_t max_concurrent_streams_{100};
     std::uint64_t qpack_max_dtable_capacity_{4096};
     std::uint64_t qpack_blocked_streams_{16};
     std::size_t max_stream_output_bytes_{256 * 1024};
-    bool enable_connect_protocol_{false};
     bool enable_h3_datagram_{false};
-    bool own_data_events_{false};
-    borrowed_span<std::string_view> origins_{};
-    http3_received_data_credit_sink received_data_credit_sink_{nullptr};
-    void* received_data_credit_context_{nullptr};
-    http3_frame_observer frame_observer_{nullptr};
-    http3_field_observer field_observer_{nullptr};
-    void* observer_context_{nullptr};
     http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
-    http_codec_memory* memory_{nullptr};
-    std::size_t max_native_memory_bytes_{(std::numeric_limits<std::size_t>::max)()};
+};
+
+struct http3_server_options final {
+    http3_settings settings_{};
+    bool enable_connect_protocol_{false};
+    borrowed_span<std::string_view> origins_{};
+    http3_observers observers_{};
 };
 
 struct http3_client_options final {
-    std::uint64_t max_field_section_size_{64 * 1024};
-    std::size_t max_concurrent_streams_{100};
-    std::uint64_t qpack_max_dtable_capacity_{4096};
-    std::uint64_t qpack_blocked_streams_{16};
-    std::size_t max_stream_output_bytes_{256 * 1024};
-    bool enable_h3_datagram_{false};
+    http3_settings settings_{};
+    http3_observers observers_{};
+};
+
+struct http3_codec_options final {
     bool own_data_events_{false};
     http3_received_data_credit_sink received_data_credit_sink_{nullptr};
     void* received_data_credit_context_{nullptr};
-    http3_frame_observer frame_observer_{nullptr};
-    http3_field_observer field_observer_{nullptr};
-    void* observer_context_{nullptr};
-    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
-    http_codec_memory* memory_{nullptr};
-    std::size_t max_native_memory_bytes_{(std::numeric_limits<std::size_t>::max)()};
+    http_codec_memory_options memory_{};
 };
 
 }  // namespace ruvia
 ```
 
-`http3_peer_settings`：对端 SETTINGS（RFC 9114 §7.2.4）中选择可选功能的部分；由 `peer_settings()` 返回，也用于 `http3_quic_connection::start_early_http3()` 恢复 0-RTT 记忆值。
+`http3_wire_settings` 只包含控制流 SETTINGS（RFC 9114 §7.2.4），可按值比较。`local_settings()` 返回本端通告值，`peer_settings()` 返回已收到的对端值，后者也是 `http3_quic_connection::start_early_http3()` 恢复 0-RTT 时的记忆值。下表默认值表示对端省略该项时的语义，不是 `http3_settings` 的本地配置默认值。
 
 | 字段 | 默认值 | 含义 |
 | --- | --- | --- |
@@ -9705,28 +9702,27 @@ struct http3_client_options final {
 
 `http3_stream_output`：`peek_output()` 填写的一段借用输出。`stream_id_` 为所属 QUIC 流（`http_stream_id`，默认 `0`）；`buffers_[0, buffer_count_)` 为至多 16 个借用缓冲；`fin_` 表示这些字节之后流结束；`byte_size()` 返回各缓冲字节总和。
 
-帧与字段观察类型（`http3_frame_metadata`、`http3_field_section_kind`、`http3_field_observation_phase`、`http3_field_metadata`、`http3_frame_observer`、`http3_field_observer`）与 `http3_fingerprint_collector` 定义于 [`"ruvia/http3_observation.h"`](#api-http3-observation-h)（由本头公开包含），详细契约见 [12.4](#api-http3-observation-h)。
+帧与字段观察类型（`http3_frame_metadata`、`http3_field_section_kind`、`http3_field_metadata`、`http3_frame_observer`、`http3_field_observer`、`http3_observers`）与 `http3_fingerprint_collector` 定义于 [`"ruvia/http3_observation.h"`](#api-http3-observation-h)（由本头公开包含），阶段与 HPACK 共用 [`http_field_observation_phase`](#api-http-observation-h)，详细契约见 [12.4](#api-http3-observation-h)。
 
 - `http3_received_data_credit_sink`：接收归还的 DATA 额度——应用已消费 `stream_id` 载荷中的 `bytes` 字节，QUIC 拥有者可据此扩展流与连接接收窗口（RFC 9000 §4.1）。**回调三要素**：由连接内部的非原子引用计数额度账本持有，且在 `http3_connection` 析构时自动解绑（`received_data_credit_context_` 只需活过 `http3_connection`，比连接长寿的 `http_received_data_credit` 析构时安全丢弃归还而不再触发回调）；在连接存活期间，每当一个仍有效的 `http_received_data_credit` 析构时，在连接所属工作线程同步调用一次；`noexcept` 不得抛异常，也不得在回调内重入或销毁编解码器。
 
-`http3_server_options` 与 `http3_client_options`（按角色分拆，服务端专属字段 `enable_connect_protocol_` 与 `origins_` 在编译期仅出现在 `http3_server_options`）：
+`http3_server_options` 与 `http3_client_options` 同时用于独立编解码器和 QUIC；`enable_connect_protocol_`、`origins_` 仅服务端可配置。独立编解码器另收 `http3_codec_options`，由传输驱动决定事件所有权、流控信用归还和内存预算。
 
 | 字段 | 归属 | 默认值 | 含义 |
 | --- | --- | --- | --- |
-| `max_field_section_size_` | 共有 | `64 * 1024` | 本端接受的字段节上限（通告为 SETTINGS_MAX_FIELD_SECTION_SIZE）；为 0 时构造抛 `std::invalid_argument`。出站字段节同时受本地与已知对端上限约束，按每个名称、值加 32 字节计 |
-| `max_concurrent_streams_` | 共有 | `100` | 并发请求流上限；为 0 时构造抛 `std::invalid_argument` |
-| `qpack_max_dtable_capacity_` | 共有 | `4096` | 本端 QPACK 解码器动态表容量；超过 `std::size_t` 范围时抛 `std::invalid_argument` |
-| `qpack_blocked_streams_` | 共有 | `16` | 允许被 QPACK 阻塞的流数；超过 `std::size_t` 范围时抛 `std::invalid_argument` |
-| `max_stream_output_bytes_` | 共有 | `256 * 1024` | 每条流从 `submit_data()` 到对端确认之间持有的 DATA 载荷上限；`submit_data()` 只接受放得下的前缀，停滞的对端不能使输出无界排队。为 0 时抛 `std::invalid_argument` |
+| `max_field_section_size_` | `settings_` | `64 * 1024` | 本端接受的字段节上限（通告为 SETTINGS_MAX_FIELD_SECTION_SIZE）；为 0 时构造抛 `std::invalid_argument`。出站字段节同时受本地与已知对端上限约束，按每个名称、值加 32 字节计 |
+| `max_concurrent_streams_` | `settings_` | `100` | 并发请求流上限；为 0 时构造抛 `std::invalid_argument` |
+| `qpack_max_dtable_capacity_` | `settings_` | `4096` | 本端 QPACK 解码器动态表容量；超过 `std::size_t` 范围时抛 `std::invalid_argument` |
+| `qpack_blocked_streams_` | `settings_` | `16` | 允许被 QPACK 阻塞的流数；超过 `std::size_t` 范围时抛 `std::invalid_argument` |
+| `max_stream_output_bytes_` | `settings_` | `256 * 1024` | 每条流从 `submit_data()` 到对端确认之间持有的 DATA 载荷上限；`submit_data()` 只接受放得下的前缀，停滞的对端不能使输出无界排队。为 0 时抛 `std::invalid_argument` |
 | `enable_connect_protocol_` | `http3_server_options` | `false` | 服务端通告 SETTINGS_ENABLE_CONNECT_PROTOCOL（RFC 9220 §3）；关闭时带 `:protocol` 的请求是畸形请求 |
-| `enable_h3_datagram_` | 共有 | `false` | 通告 SETTINGS_H3_DATAGRAM（RFC 9297 §2.1.1），`read_datagram()` 才接受 HTTP/3 Datagram；QUIC 拥有者还须通告非零 `max_datagram_frame_size` 传输参数（`http3_quic_connection` 在此项开启时自动完成） |
-| `own_data_events_` | 共有 | `false` | 把 DATA 复制进事件自有存储；`http3_quic_connection` 内部固定开启，因为 ngtcp2 解密回调存储在 `receive_datagram()` 返回前即失效 |
+| `enable_h3_datagram_` | `settings_` | `false` | 通告 SETTINGS_H3_DATAGRAM（RFC 9297 §2.1.1），`read_datagram()` 才接受 HTTP/3 Datagram；QUIC 拥有者还须通告非零 `max_datagram_frame_size` 传输参数（`http3_quic_connection` 在此项开启时自动完成） |
+| `own_data_events_` | `http3_codec_options` | `false` | 把 DATA 复制进事件自有存储；`http3_quic_connection` 内部固定开启，因为 ngtcp2 解密回调存储在 `receive_datagram()` 返回前即失效 |
 | `origins_` | `http3_server_options` | 空 | 服务端序列化 origin（RFC 9412 §2），在控制流 SETTINGS 之后立即以 ORIGIN 帧发送。借用至构造完成；内容不合法（载荷超 16384 字节等）时构造抛 `std::invalid_argument` |
-| `received_data_credit_sink_` / `received_data_credit_context_` | 共有 | `nullptr` | 归还 DATA 额度的去向及上下文；为空时归还被丢弃。`http3_quic_connection` 内部安装自己的回收器 |
-| `frame_observer_` / `field_observer_` / `observer_context_` | 共有 | `nullptr` | 帧与 QPACK 字段观察器及共用上下文，借用至连接销毁 |
-| `request_target_policy_` | 共有 | `strict_rfc3986` | 请求目标校验策略；非法枚举值抛 `std::invalid_argument` |
-| `memory_` | 共有 | `nullptr` | 可选的共享原生内存预算与分配回调（[`http_codec_memory`](#api-http-codec-memory-h)，前置声明于本头），约束内部 `nghttp3` 分配；所指对象须活过连接 |
-| `max_native_memory_bytes_` | 共有 | `SIZE_MAX` | 本连接 `nghttp3` 原生工作内存上限（负载字节），与 `memory_` 同时生效；为 0 时构造抛 `std::invalid_argument` |
+| `received_data_credit_sink_` / `received_data_credit_context_` | `http3_codec_options` | `nullptr` | 归还 DATA 额度的去向及上下文；为空时归还被丢弃。`http3_quic_connection` 内部安装自己的回收器 |
+| `frame_observer_` / `field_observer_` / `context_` | `observers_` | `nullptr` | 帧与 QPACK 字段观察器及共用上下文，借用至连接销毁 |
+| `request_target_policy_` | `settings_` | `strict_rfc3986` | 请求目标校验策略；非法枚举值抛 `std::invalid_argument` |
+| `memory_` | `http3_codec_options` | `{}` | [`http_codec_memory_options`](#api-http-codec-memory-h) 限制独立编解码器的 `nghttp3` 分配。`budget_` 须活过连接，`max_bytes_` 须为正数 |
 
 本端 `max_field_section_size_`（须 `> 0`）、`qpack_max_dtable_capacity_` 与 `qpack_blocked_streams_` 作为 SETTINGS 值必须可表示为 QUIC 变长整数（不超过 $2^{62}-1$），否则构造抛 `std::invalid_argument`。
 
@@ -9737,8 +9733,8 @@ namespace ruvia {
 
 class http3_connection final {
 public:
-    [[nodiscard]] static http3_connection client(http3_client_options options = {});
-    [[nodiscard]] static http3_connection server(http3_server_options options = {});
+    [[nodiscard]] static http3_connection client(const http3_client_options& options = {}, const http3_codec_options& codec = {});
+    [[nodiscard]] static http3_connection server(const http3_server_options& options = {}, const http3_codec_options& codec = {});
 
     ~http3_connection();
     http3_connection(const http3_connection&) = delete;
@@ -9804,7 +9800,8 @@ public:
     http3_transport_result read_datagram(bytes_type&&) = delete;
     http3_transport_result read_datagram(std::initializer_list<std::byte>) = delete;
     [[nodiscard]] std::optional<http3_datagram_prefix> datagram_prefix(http_stream_id stream_id) const noexcept;
-    [[nodiscard]] std::optional<http3_peer_settings> peer_settings() const noexcept;
+    [[nodiscard]] http3_wire_settings local_settings() const noexcept;
+    [[nodiscard]] std::optional<http3_wire_settings> peer_settings() const noexcept;
     [[nodiscard]] bool header_block_in_progress() const noexcept;
     [[nodiscard]] std::uint64_t received_stream_progress() const noexcept;
 
@@ -9832,7 +9829,7 @@ public:
 
 | 成员 | 说明 |
 | --- | --- |
-| `client(options)` / `server(options)` | 按角色创建连接。选项非法时抛 `std::invalid_argument`（条件见 12.1.3 选项表）。 |
+| `client(options, codec)` / `server(options, codec)` | 按角色创建连接。选项非法时抛 `std::invalid_argument`（条件见 12.1.3 选项表）。 |
 | 析构、移动构造/赋值 | 仅可移动（`noexcept`），不可复制。移动后源对象只能析构或被赋值。 |
 | `role()` | 返回 `http_connection_role::client` 或 `server`。 |
 | `bind_control_streams(control, qpack_encoder, qpack_decoder)` | 绑定本端打开的三条单向 QUIC 流（控制流、QPACK 编码器流、QPACK 解码器流），整个连接只能调用一次；重复或角色/流 ID 不符返回 `invalid_state`。 |
@@ -9902,6 +9899,7 @@ public:
 | --- | --- |
 | `read_datagram(payload)` | 一个 QUIC DATAGRAM 帧（RFC 9221）载荷，内含 HTTP/3 Datagram（仅左值连接可调用，并编译期拒绝临时拥有型 `std::byte` 连续容器与 `std::initializer_list<std::byte>`）。目标流的头尚未解码或已关闭时丢弃（RFC 9297 §2.1）；畸形数据报，或 `enable_h3_datagram_` 关闭时收到任意数据报，均为 `H3_DATAGRAM_ERROR` 连接错误。成功时发布 `http3_datagram_event`。 |
 | `datagram_prefix(stream_id)` | 该流 HTTP/3 Datagram 的 Quarter Stream ID 前缀；仅当双方均启用（RFC 9297 §2.1.1）且该流是本编解码器仍在跟踪的客户端双向流时有值。 |
+| `local_settings()` | 构造后即可读取生效的线上设置，不含并发上限、发送缓存、目标解析策略或回调。 |
 | `peer_settings()` | 对端 SETTINGS 到达前为 `std::nullopt`。 |
 | `header_block_in_progress()` | 是否有接收字段节已开始 QPACK 解码（`begin`）而尚未完成或被放弃；实现为活动接收字段节计数非零。 |
 | `received_stream_progress()` | 单调递增的入站应用流进展计数（完成接收一个合法字段节或交付非空流载荷时递增），供驱动判定连接是否有真实应用进展。 |
@@ -9930,7 +9928,7 @@ public:
 ### 12.2 `"ruvia/http3_quic_connection.h"`
 <a id="api-http3-quic-connection-h"></a>
 
-一条 QUIC v1/v2 + HTTP/3 连接状态机：通过 PIMPL 隐藏 `ngtcp2` 实现细节（公开头不包含 `<ngtcp2/ngtcp2.h>`，仅前置声明不透明 `ngtcp2_conn` 与 `ngtcp2_callbacks`），内部的 [`http3_connection`](#api-http3-connection-h) 负责 QPACK 与 HTTP 流分帧；调用方拥有 UDP socket 与 TLS。仅 `RUVIA_ENABLE_HTTP3`。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/http3_connection.h"`](#api-http3-connection-h)、[`"ruvia/ip_address.h"`](#api-ip-address-h)、[`"ruvia/quic_types.h"`](#api-quic-types-h)。源码：[`ruvia-http/include/ruvia/http3_quic_connection.h`](../ruvia-http/include/ruvia/http3_quic_connection.h)
+一条 QUIC v1/v2 + HTTP/3 连接状态机：通过 PIMPL 隐藏 `ngtcp2` 实现细节（公开头不包含 `<ngtcp2/ngtcp2.h>`，仅前置声明不透明 `ngtcp2_conn` 与 `ngtcp2_callbacks`），内部的 [`http3_connection`](#api-http3-connection-h) 负责 QPACK 与 HTTP 流分帧；调用方拥有 UDP socket 与 TLS。仅 `RUVIA_ENABLE_HTTP3`。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/http3_connection.h"`](#api-http3-connection-h)、[`"ruvia/http_codec_memory.h"`](#api-http-codec-memory-h)、[`"ruvia/ip_address.h"`](#api-ip-address-h)、[`"ruvia/quic_types.h"`](#api-quic-types-h)。源码：[`ruvia-http/include/ruvia/http3_quic_connection.h`](../ruvia-http/include/ruvia/http3_quic_connection.h)
 
 #### 12.2.1 路径、状态、数据报结果与回调
 
@@ -9941,8 +9939,6 @@ struct ngtcp2_callbacks;
 }
 
 namespace ruvia {
-
-class http_codec_memory;
 
 struct http3_quic_path final {
     ip_endpoint local_{};
@@ -10005,109 +10001,66 @@ QUIC 版本与长度常量（`quic_version_v1`、`quic_version_v2`、`quic_max_c
 ```cpp
 namespace ruvia {
 
-struct http3_quic_server_http_options final {
-    std::uint64_t max_field_section_size_{64 * 1024};
-    std::size_t max_concurrent_streams_{100};
-    std::uint64_t qpack_max_dtable_capacity_{4096};
-    std::uint64_t qpack_blocked_streams_{16};
-    std::size_t max_stream_output_bytes_{256 * 1024};
-    bool enable_connect_protocol_{false};
-    bool enable_h3_datagram_{false};
-    borrowed_span<std::string_view> origins_{};
-    http3_frame_observer frame_observer_{nullptr};
-    http3_field_observer field_observer_{nullptr};
-    void* observer_context_{nullptr};
-    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
-};
-
-struct http3_quic_client_http_options final {
-    std::uint64_t max_field_section_size_{64 * 1024};
-    std::size_t max_concurrent_streams_{100};
-    std::uint64_t qpack_max_dtable_capacity_{4096};
-    std::uint64_t qpack_blocked_streams_{16};
-    std::size_t max_stream_output_bytes_{256 * 1024};
-    bool enable_h3_datagram_{false};
-    http3_frame_observer frame_observer_{nullptr};
-    http3_field_observer field_observer_{nullptr};
-    void* observer_context_{nullptr};
-    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
-};
-
-struct http3_quic_server_options final {
+struct http3_quic_transport_options final {
     http3_quic_configure_crypto_callbacks configure_crypto_callbacks_{nullptr};
     http3_quic_owner_callbacks owner_callbacks_{};
     quic_cid source_connection_id_{};
     quic_cid destination_connection_id_{};
+    http3_quic_path initial_path_{};
+    std::uint32_t version_{quic_version_v1};
+    quic_timestamp initial_timestamp_{0};
+    std::optional<std::chrono::nanoseconds> handshake_timeout_{std::chrono::seconds{30}};
+    std::optional<std::chrono::nanoseconds> idle_timeout_{std::chrono::seconds{30}};
+    std::uint64_t initial_max_data_{16 * 1024 * 1024};
+    std::uint64_t initial_max_stream_data_{1024 * 1024};
+    std::uint64_t initial_max_streams_bidi_{100};
+    std::uint64_t initial_max_streams_uni_{16};
+    std::uint64_t active_connection_id_limit_{4};
+    std::size_t max_udp_payload_size_{1350};
+    std::size_t max_pending_datagram_bytes_{64 * 1024};
+    void* callback_context_{nullptr};
+    http_codec_memory_options memory_{};
+};
+
+struct http3_quic_server_options final {
+    http3_quic_transport_options transport_{};
     quic_cid original_destination_connection_id_{};
     std::optional<quic_cid> retry_source_connection_id_{};
     borrowed_bytes retry_token_{};
     std::optional<http3_quic_stateless_reset_token> stateless_reset_token_{};
     bool disable_active_migration_{false};
-    http3_quic_path initial_path_{};
-    std::uint32_t version_{quic_version_v1};
-    quic_timestamp initial_timestamp_{0};
-    std::optional<std::chrono::nanoseconds> handshake_timeout_{std::chrono::seconds{30}};
-    std::optional<std::chrono::nanoseconds> idle_timeout_{std::chrono::seconds{30}};
-    std::uint64_t initial_max_data_{16 * 1024 * 1024};
-    std::uint64_t initial_max_stream_data_{1024 * 1024};
-    std::uint64_t initial_max_streams_bidi_{100};
-    std::uint64_t initial_max_streams_uni_{16};
-    std::uint64_t active_connection_id_limit_{4};
-    std::size_t max_udp_payload_size_{1350};
-    std::size_t max_pending_datagram_bytes_{64 * 1024};
-    void* callback_context_{nullptr};
-    http3_quic_server_http_options http3_{};
-    http_codec_memory* memory_{nullptr};
-    std::size_t max_native_memory_bytes_{(std::numeric_limits<std::size_t>::max)()};
+    http3_server_options http3_{};
 };
 
 struct http3_quic_client_options final {
-    http3_quic_configure_crypto_callbacks configure_crypto_callbacks_{nullptr};
-    http3_quic_owner_callbacks owner_callbacks_{};
-    quic_cid source_connection_id_{};
-    quic_cid destination_connection_id_{};
-    http3_quic_path initial_path_{};
-    std::uint32_t version_{quic_version_v1};
-    quic_timestamp initial_timestamp_{0};
-    std::optional<std::chrono::nanoseconds> handshake_timeout_{std::chrono::seconds{30}};
-    std::optional<std::chrono::nanoseconds> idle_timeout_{std::chrono::seconds{30}};
-    std::uint64_t initial_max_data_{16 * 1024 * 1024};
-    std::uint64_t initial_max_stream_data_{1024 * 1024};
-    std::uint64_t initial_max_streams_bidi_{100};
-    std::uint64_t initial_max_streams_uni_{16};
-    std::uint64_t active_connection_id_limit_{4};
-    std::size_t max_udp_payload_size_{1350};
-    std::size_t max_pending_datagram_bytes_{64 * 1024};
-    void* callback_context_{nullptr};
-    http3_quic_client_http_options http3_{};
-    http_codec_memory* memory_{nullptr};
-    std::size_t max_native_memory_bytes_{(std::numeric_limits<std::size_t>::max)()};
+    http3_quic_transport_options transport_{};
+    http3_client_options http3_{};
 };
 
 }  // namespace ruvia
 ```
 
-内嵌 `http3_`（`http3_quic_server_http_options` / `http3_quic_client_http_options`）仅暴露由调用方配置的 HTTP/3 协议与观测项（各字段默认值与校验同 [12.1.3](#api-http3-connection-h)）；`own_data_events_`（内部固定 `true`）、`received_data_credit_sink_`、`memory_` 与 `max_native_memory_bytes_` 由 `http3_quic_connection` 统一接管。
+`transport_` 管理 QUIC 传输参数、回调和原生预算。`http3_` 复用 [12.1.3](#api-http3-connection-h) 的 `http3_server_options` / `http3_client_options`。QUIC 不接受 `http3_codec_options`：DATA 和 Datagram 事件必须拥有载荷，流控信用由连接自行归还，`ngtcp2` 与 `nghttp3` 共用 `transport_.memory_`。
 
 | 字段 | 归属 | 默认值 | 含义与构造校验（违规抛 `std::invalid_argument`） |
 | --- | --- | --- | --- |
-| `configure_crypto_callbacks_` / `owner_callbacks_` | 共有 | `nullptr` / `{}` | 构造后须满足当前角色必需的全部 `ngtcp2` 密码学、随机数、路径挑战与 `get_new_connection_id` 回调非空 |
-| `source_connection_id_` | 共有 | 空 CID | 本端初始 SCID；**不得为空** |
-| `destination_connection_id_` | 共有 | 空 CID | 对端初始 DCID；客户端必须至少 `quic_min_initial_dcid_bytes`（8 字节，RFC 9000 §7.2） |
+| `configure_crypto_callbacks_` / `owner_callbacks_` | `transport_` | `nullptr` / `{}` | 构造后须满足当前角色必需的全部 `ngtcp2` 密码学、随机数、路径挑战与 `get_new_connection_id` 回调非空 |
+| `source_connection_id_` | `transport_` | 空 CID | 本端初始 SCID；**不得为空** |
+| `destination_connection_id_` | `transport_` | 空 CID | 对端初始 DCID；客户端必须至少 `quic_min_initial_dcid_bytes`（8 字节，RFC 9000 §7.2） |
 | `original_destination_connection_id_` | `server` | 空 CID | 客户端首个 Initial 包的 DCID（经 Retry 时从令牌解出，RFC 9000 §7.3）；**服务端不得为空** |
 | `retry_source_connection_id_` / `retry_token_` | `server` | `std::nullopt` / 空 | Retry 包发出的 SCID 与客户端第二个 Initial 回显的已验证 Retry 令牌（解除放大限制，借用仅限构造期）；**两者必须同时存在或同时为空**，且存在时 `retry_source_connection_id_` 不得为空 CID |
 | `stateless_reset_token_` | `server` | `std::nullopt` | `source_connection_id_` 对应的无状态重置令牌传输参数（RFC 9000 §10.3） |
 | `disable_active_migration_` | `server` | `false` | 禁止客户端主动连接迁移（RFC 9000 §9） |
-| `initial_path_` / `version_` / `initial_timestamp_` | 共有 | `{}` / `quic_version_v1` / `0` | 初始四元组路径、QUIC 版本与初始单调纳秒时间戳 |
-| `handshake_timeout_` / `idle_timeout_` | 共有 | `30s` / `30s` | 握手完成时限与通告的 `max_idle_timeout`；`std::nullopt` 显式关闭对应超时，**任何 `<= 0` 时长抛 `std::invalid_argument`**（防 `0ns` 在 RFC 9000 §18.2 下静默关闭空闲超时） |
-| `initial_max_data_` / `initial_max_stream_data_` | 共有 | `16 MiB` / `1 MiB` | 连接级与流级（双向本地/远端及单向流）初始接收窗口，须 `<= 2^62 - 1` |
-| `initial_max_streams_bidi_` / `initial_max_streams_uni_` | 共有 | `100` / `16` | 初始双向流与单向流额度（可为 `0`，独立于 `http3_.max_concurrent_streams_`），须 `<= 2^60` |
-| `active_connection_id_limit_` | 共有 | `4` | 活动 CID 上限，须在 `2..(2^62 - 1)` |
-| `max_udp_payload_size_` | 共有 | `1350` | 最大发送 UDP 载荷（并在 `http3_.enable_h3_datagram_` 开启时作为 `max_datagram_frame_size` 通告），须在 `1200..65527` |
-| `max_pending_datagram_bytes_` | 共有 | `64 KiB` | `submit_datagram()` 待发队列字节上限；为 `0` 时抛 `std::invalid_argument` |
-| `callback_context_` | 共有 | `nullptr` | 传给 `owner_callbacks_` 并由 `callback_context()` 返回的借用指针（须活过连接） |
+| `initial_path_` / `version_` / `initial_timestamp_` | `transport_` | `{}` / `quic_version_v1` / `0` | 初始四元组路径、QUIC 版本与初始单调纳秒时间戳 |
+| `handshake_timeout_` / `idle_timeout_` | `transport_` | `30s` / `30s` | 握手完成时限与通告的 `max_idle_timeout`；`std::nullopt` 显式关闭对应超时，**任何 `<= 0` 时长抛 `std::invalid_argument`**（防 `0ns` 在 RFC 9000 §18.2 下静默关闭空闲超时） |
+| `initial_max_data_` / `initial_max_stream_data_` | `transport_` | `16 MiB` / `1 MiB` | 连接级与流级（双向本地/远端及单向流）初始接收窗口，须 `<= 2^62 - 1` |
+| `initial_max_streams_bidi_` / `initial_max_streams_uni_` | `transport_` | `100` / `16` | 初始双向流与单向流额度（可为 `0`，独立于 `http3_.settings_.max_concurrent_streams_`），须 `<= 2^60` |
+| `active_connection_id_limit_` | `transport_` | `4` | 活动 CID 上限，须在 `2..(2^62 - 1)` |
+| `max_udp_payload_size_` | `transport_` | `1350` | 最大发送 UDP 载荷（并在 `http3_.settings_.enable_h3_datagram_` 开启时作为 `max_datagram_frame_size` 通告），须在 `1200..65527` |
+| `max_pending_datagram_bytes_` | `transport_` | `64 KiB` | `submit_datagram()` 待发队列字节上限；为 `0` 时抛 `std::invalid_argument` |
+| `callback_context_` | `transport_` | `nullptr` | 传给 `owner_callbacks_` 并由 `callback_context()` 返回的借用指针（须活过连接） |
 | `http3_` | 共有 | `{}` | 角色对应的内嵌 HTTP/3 选项 |
-| `memory_` / `max_native_memory_bytes_` | 共有 | `nullptr` / `SIZE_MAX` | 统一约束内部 `ngtcp2` + `nghttp3` 共享账本的 [`http_codec_memory`](#api-http-codec-memory-h)（须活过连接）与单连接原生工作内存上限（为 `0` 时抛 `std::invalid_argument`） |
+| `memory_.budget_` / `memory_.max_bytes_` | `transport_` | `nullptr` / `SIZE_MAX` | 统一约束内部 `ngtcp2` + `nghttp3` 共享账本的 [`http_codec_memory`](#api-http-codec-memory-h)（须活过连接）与单连接原生工作内存上限（为 `0` 时抛 `std::invalid_argument`） |
 
 #### 12.2.3 `class http3_quic_connection`
 
@@ -10140,7 +10093,7 @@ public:
     [[nodiscard]] bool http3_started() const noexcept;
     [[nodiscard]] std::optional<http_stream_id> open_request_stream();
 
-    [[nodiscard]] http3_quic_status start_early_http3(byte_view transport_parameters, http3_peer_settings settings);
+    [[nodiscard]] http3_quic_status start_early_http3(byte_view transport_parameters, http3_wire_settings settings);
     [[nodiscard]] http3_quic_status reject_early_data();
     [[nodiscard]] bool early_data_rejected() const noexcept;
     [[nodiscard]] std::optional<std::size_t> encode_early_transport_parameters(mutable_byte_view output) const noexcept;
@@ -10186,7 +10139,7 @@ public:
 | `handshake_completed()` / `after_retry()` / `stateless_reset_received()` | 查询 QUIC 握手是否完成、客户端是否经历过 Retry、是否已收到对端无状态重置 |
 | `start_http3()` / `http3_started()` | 打开本端 3 条 HTTP/3 单向控制/QPACK 流并绑定至内嵌 `http3()`（幂等）；单向流额度不足时返回 `would_block` |
 | `open_request_stream()` | 仅客户端（`http3_started()` 且未排空、未关闭、有双向流额度时）：分配新的客户端双向流 ID，否则返回 `std::nullopt`（排空中不消耗流号） |
-| `start_early_http3(transport_parameters, settings)` | 仅客户端握手完成前：载入记忆的 0-RTT 传输参数与 `http3_peer_settings` 并启动早期 HTTP/3；参数为空、解码失败或状态不符返回 `invalid_state` |
+| `start_early_http3(transport_parameters, settings)` | 仅客户端握手完成前：载入记忆的 0-RTT 传输参数与 `http3_wire_settings` 并启动早期 HTTP/3；参数为空、解码失败或状态不符返回 `invalid_state` |
 | `reject_early_data()` / `early_data_rejected()` | 客户端处理 TLS 0-RTT 被拒并丢弃早期 HTTP/3 状态，或查询 0-RTT 是否已被拒 |
 | `encode_early_transport_parameters(output)` | 编码用于 0-RTT 会话恢复的传输参数（客户端须已收到对端参数），缓冲不足或不可用时返回 `std::nullopt` |
 | `current_path()` / `migrate(path, timestamp)` | 读取当前活动路径；`migrate` 仅客户端在开放态发起主动路径迁移（无可用 CID 时返回 `would_block`，服务端或非法路径返回 `invalid_state`） |
@@ -10314,19 +10267,24 @@ struct http3_frame_metadata final {
 };
 
 enum class http3_field_section_kind : std::uint8_t { header, trailer };
-enum class http3_field_observation_phase : std::uint8_t { begin, field, end };
 
 struct http3_field_metadata final {
     http_stream_id stream_id_{0};
     http3_field_section_kind section_{http3_field_section_kind::header};
     std::size_t field_index_{0};
-    http3_field_observation_phase phase_{http3_field_observation_phase::begin};
+    http_field_observation_phase phase_{http_field_observation_phase::begin};
     std::string_view name_{};
     std::string_view value_{};
 };
 
 using http3_frame_observer = void (*)(void*, const http3_frame_metadata&) noexcept;
 using http3_field_observer = void (*)(void*, const http3_field_metadata&) noexcept;
+
+struct http3_observers final {
+    http3_frame_observer frame_observer_{nullptr};
+    http3_field_observer field_observer_{nullptr};
+    void* context_{nullptr};
+};
 ```
 
 - **`http3_frame_type`**：覆盖 RFC 9114 §7.2、RFC 9412 §2、RFC 9218 §7.2 的帧类型；列表外的未知与保留类型（§7.2.8）保留其原始数值。
@@ -10347,8 +10305,8 @@ public:
     void observe_field(const http3_field_metadata& field) noexcept;
     void reset() noexcept;
 
-    static void on_frame(void* context, const http3_frame_metadata& frame) noexcept;
-    static void on_field(void* context, const http3_field_metadata& field) noexcept;
+    [[nodiscard]] http3_observers observers() & noexcept RUVIA_LIFETIMEBOUND;
+    http3_observers observers() && = delete;
 
     [[nodiscard]] constexpr bool complete() const noexcept;
     [[nodiscard]] constexpr bool failed() const noexcept;
@@ -10368,17 +10326,13 @@ public:
 | `observe_frame(frame)` | 记录客户端控制流（流 ID 模 4 余 2）上的帧，格式为 `类型十进制:载荷长度`，多帧以 `;` 分隔。 |
 | `observe_field(field)` | 只处理 `header` 字段节：首个客户端双向流（流 ID 模 4 余 0）的伪首部顺序，`:method`→`m`、`:authority`→`a`、`:scheme`→`s`、`:path`→`p`、`:protocol`→`pr`，其余伪首部取名称首字母，以 `,` 分隔；伪首部出现在普通字段之后、首个字段节位于非客户端双向流、或节结束时无伪首部均失败。该节 `end` 时生成指纹并进入完成态。 |
 | `reset()` | 清空全部状态，回到收集态（保留预算）。 |
-| `on_frame` / `on_field` | 可直接用作 `http3_server_options` / `http3_client_options::frame_observer_` / `field_observer_` 的静态适配函数，`context` 必须指向该收集器（设为 `observer_context_`）。 |
+| `observers()` | 一次取得帧与字段回调及其上下文，赋给 `observers_`。仅左值可调用；采集器地址须稳定且比连接活得久。 |
 | `complete()` / `failed()` | 是否已生成指纹 / 是否因预算、格式或内部定长缓冲容量耗尽而失败（失败后不再收集，直到 `reset()`）。观察过程使用固定内联存储、零堆分配且从不抛出。 |
 | `fingerprint()` / `take_fingerprint() &&` | 完成时返回借用内部缓冲的视图或复制为 `std::string` 并清空内部指纹，否则为空；`fingerprint()` 在右值采集器上被删除，`take_fingerprint() &&` 因构造 `std::string` 而非 `noexcept`（分配失败抛 `std::bad_alloc` 且原指纹不变）。 |
 
 ```cpp
 ruvia::http3_fingerprint_collector collector;
-ruvia::http3_server_options options;
-options.frame_observer_ = &ruvia::http3_fingerprint_collector::on_frame;
-options.field_observer_ = &ruvia::http3_fingerprint_collector::on_field;
-options.observer_context_ = &collector;  // collector 须比连接活得久
-auto connection = ruvia::http3_connection::server(options);
+auto connection = ruvia::http3_connection::server({.observers_ = collector.observers()});
 // ... read_stream() 之后：
 if (collector.complete()) {
     std::string_view fp = collector.fingerprint();  // 形如 "控制流帧|首个请求流 ID|伪首部顺序"

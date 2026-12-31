@@ -1066,7 +1066,7 @@ TEST(Ruvia, http2_client_retries_idempotent_only_preserves_headers_and_handles_h
                 ++*static_cast<std::size_t*>(ctx);
             }
         };
-        tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable), {.frame_observer_ = observe, .observer_context_ = &acks});
+        tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable), {.observers_ = {.frame_observer_ = observe, .context_ = &acks}});
         (void)co_await peer.flush(0U);
         while (acks < 2) {
             if (!co_await peer.read()) {

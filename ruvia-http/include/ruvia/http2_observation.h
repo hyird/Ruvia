@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <optional>
 #include <span>
-#include <string>
 #include <string_view>
 
 #include "ruvia/byte_view.h"
@@ -68,12 +67,6 @@ struct http2_frame_metadata final {
     std::span<const http2_setting_entry> settings() const&& = delete;
 };
 
-enum class http2_header_observation_phase : std::uint8_t {
-    begin,
-    field,
-    end,
-};
-
 // HPACK decoder facts, not reconstructed request fields. begin is delivered
 // before HTTP field validation; field follows HPACK emission and precedes HTTP
 // validation, including for a field that causes rejection. end means HPACK
@@ -86,7 +79,7 @@ struct http2_header_metadata final {
     std::uint64_t frame_observation_sequence_{0};
     http_stream_id stream_id_{0};
     std::size_t field_index_{0};
-    http2_header_observation_phase phase_{http2_header_observation_phase::begin};
+    http_field_observation_phase phase_{http_field_observation_phase::begin};
     std::string_view name_{};
     std::string_view value_{};
 };
@@ -98,10 +91,17 @@ struct http2_header_metadata final {
 using http2_frame_observer = void (*)(void*, const http2_frame_metadata&) noexcept;
 using http2_header_observer = void (*)(void*, const http2_header_metadata&) noexcept;
 
+struct http2_observers final {
+    bool receive_frame_metadata_{false};
+    http2_frame_observer frame_observer_{nullptr};
+    http2_header_observer header_observer_{nullptr};
+    void* context_{nullptr};
+};
+
 // Collects HTTP/2 frame and HPACK header observations up to the end of the
 // client's first request header block and builds the standard Akamai HTTP/2
 // fingerprint string: "SETTINGS|WINDOW_UPDATE|PRIORITY|PSEUDO_HEADER_ORDER".
-class http2_fingerprint_collector final {
+class http2_fingerprint_collector final : public detail::fingerprint_capture<2240> {
 public:
     explicit http2_fingerprint_collector(http_fingerprint_options options = {}) noexcept;
 
@@ -109,52 +109,13 @@ public:
     void observe_header(const http2_header_metadata& header) noexcept;
     void reset() noexcept;
 
-    static void on_frame(void* context, const http2_frame_metadata& frame) noexcept {
-        static_cast<http2_fingerprint_collector*>(context)->observe_frame(frame);
-    }
-    static void on_header(void* context, const http2_header_metadata& header) noexcept {
-        static_cast<http2_fingerprint_collector*>(context)->observe_header(header);
-    }
-
-    [[nodiscard]] constexpr bool complete() const noexcept {
-        return phase_ == phase::complete;
-    }
-    [[nodiscard]] constexpr bool failed() const noexcept {
-        return phase_ == phase::failed;
-    }
-    [[nodiscard]] std::string_view fingerprint() const& noexcept RUVIA_LIFETIMEBOUND {
-        return phase_ == phase::complete ? fingerprint_.view() : std::string_view{};
-    }
-    std::string_view fingerprint() const&& = delete;
-    [[nodiscard]] std::string take_fingerprint() && {
-        if (phase_ != phase::complete) {
-            return {};
-        }
-        std::string result(fingerprint_.view());
-        fingerprint_.clear();
-        return result;
-    }
+    // Borrows this collector for the lifetime of the observing connection.
+    [[nodiscard]] http2_observers observers() & noexcept RUVIA_LIFETIMEBOUND;
+    http2_observers observers() && = delete;
 
 private:
-    enum class phase : std::uint8_t {
-        collecting,
-        complete,
-        failed,
-    };
-
-    detail::bounded_fingerprint_text<1024> settings_{};
     detail::bounded_fingerprint_text<1024> priorities_{};
-    detail::bounded_fingerprint_text<128> pseudo_headers_{};
-    detail::bounded_fingerprint_text<2240> fingerprint_{};
-    std::size_t max_frames_{32};
-    std::size_t max_bytes_{16384};
-    std::size_t frames_seen_{0};
-    std::size_t bytes_seen_{0};
-    std::uint32_t window_update_{0};
-    http_stream_id first_request_stream_id_{0};
-    bool has_window_update_{false};
-    bool saw_regular_header_{false};
-    phase phase_{phase::collecting};
+    std::optional<std::uint32_t> window_update_{};
 };
 
 }  // namespace ruvia

@@ -447,7 +447,7 @@ TEST(Ruvia, http2_public_reduced_initial_window_keeps_debt_until_positive) {
 
 TEST(Ruvia, http2_public_returned_credit_restores_stream_and_connection_windows_independently) {
     constexpr std::size_t stream_window = 2 * ruvia::http2_default_max_frame_size;
-    http2_pair peers({}, {.initial_window_size_ = stream_window});
+    http2_pair peers({}, {.settings_ = {.initial_window_size_ = stream_window}});
     const auto first_id = peers.client_.submit_request_head({.method_ = "POST", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::known_length(stream_window + 1)}).value();
     const auto second_id = peers.client_.submit_request_head({.method_ = "POST", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::known_length(stream_window)}).value();
     peers.to_server();
@@ -512,7 +512,7 @@ TEST(Ruvia, http2_public_credit_survives_receiving_fin_and_closing_stream) {
 
     for (const bool close_before_prefix_release : {false, true}) {
         SCOPED_TRACE(close_before_prefix_release);
-        http2_pair peers({.initial_window_size_ = cap}, {.initial_window_size_ = cap});
+        http2_pair peers({.settings_ = {.initial_window_size_ = cap}}, {.settings_ = {.initial_window_size_ = cap}});
         const auto first_id = peers.client_.submit_request_head({.method_ = "POST", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::known_length(prefix_size + tail_size)}).value();
         const auto second_id = peers.client_.submit_request_head({.method_ = "POST", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::known_length(second_prefix.size() + 1)}).value();
         peers.to_server();
@@ -586,7 +586,7 @@ TEST(Ruvia, http2_public_credit_survives_receiving_fin_and_closing_stream) {
 }
 
 TEST(Ruvia, http2_public_accepts_empty_end_stream_without_stream_credit) {
-    auto server = ruvia::http2_connection::server({.initial_window_size_ = 0});
+    auto server = ruvia::http2_connection::server({.settings_ = {.initial_window_size_ = 0}});
     (void)ruvia::test::drain_output(server);
     auto wire = server_request_wire({}, "POST", {}, false);
     append_frame(wire, ruvia::http2_frame_type::settings, flag_ack, 0);

@@ -24,6 +24,7 @@
 #include "ruvia/byte_view.h"
 #include "ruvia/http3_observation.h"
 #include "ruvia/quic_varint.h"
+#include "uri/http_uri_syntax.h"
 
 namespace ruvia {
 
@@ -35,39 +36,26 @@ std::size_t http3_stream_output::byte_size() const noexcept {
     return total;
 }
 
-namespace {
-
-[[nodiscard]] detail::http_received_data_target::owner create_checked_credit_ledger(const detail::http3_engine_options& options) {
-    detail::validate_http3_engine_options(options);
-    return detail::http_received_data_target::create(options.received_data_credit_sink_, options.received_data_credit_context_);
-}
-
-[[nodiscard]] detail::http3_raw_header_inspector_config make_raw_header_inspector_config(http_connection_role role, const detail::http3_engine_options& options) noexcept {
+http3_wire_settings http3_connection::impl::wire_settings() const noexcept {
     return {
-        .role_ = role,
-        .max_field_section_size_ = options.settings_.max_field_section_size_,
-        .qpack_max_dtable_capacity_ = static_cast<std::size_t>(options.settings_.qpack_max_dtable_capacity_),
-        .qpack_blocked_streams_ = static_cast<std::size_t>(options.settings_.qpack_blocked_streams_),
-        .frame_observer_ = options.observers_.frame_observer_,
-        .field_observer_ = options.observers_.field_observer_,
-        .observer_context_ = options.observers_.observer_context_,
+        .enable_connect_protocol_ = enable_connect_protocol_,
+        .h3_datagram_ = local_settings_.enable_h3_datagram_,
+        .max_field_section_size_ = local_settings_.max_field_section_size_,
+        .qpack_max_dtable_capacity_ = local_settings_.qpack_max_dtable_capacity_,
+        .qpack_blocked_streams_ = local_settings_.qpack_blocked_streams_,
     };
 }
 
-}  // namespace
-
-http3_connection::impl::impl(http_connection_role role, const detail::http3_engine_options& options, std::uint64_t initial_client_stream_limit, detail::http_c_library_memory* shared_memory) :
-    role_(role),
-    credit_ledger_(create_checked_credit_ledger(options)),
-    memory_(shared_memory != nullptr ? shared_memory : &owned_memory_.emplace(options.max_native_memory_bytes_, false, options.memory_)),
+http3_connection::impl::impl(const detail::http3_engine_options& options, const http3_codec_options& codec, detail::http_c_library_memory* shared_memory, std::size_t origin_bytes) :
+    role_(options.role_),
+    credit_ledger_(detail::http_received_data_target::create(codec.received_data_credit_sink_, codec.received_data_credit_context_)),
+    memory_(shared_memory != nullptr ? shared_memory : &owned_memory_.emplace(codec.memory_)),
     memory_table_(detail::make_c_library_mem_table<nghttp3_mem>(*memory_)),
-    max_field_section_size_(options.settings_.max_field_section_size_),
-    max_stream_output_bytes_(options.settings_.max_stream_output_bytes_),
-    enable_connect_protocol_(options.settings_.enable_connect_protocol_),
-    own_data_events_(options.own_data_events_),
-    enable_h3_datagram_(options.settings_.enable_h3_datagram_),
-    request_target_policy_(options.request_target_policy_),
-    raw_header_inspector_(make_raw_header_inspector_config(role, options), *memory_, memory_table_) {
+    local_settings_(options.settings_),
+    observers_(options.observers_),
+    enable_connect_protocol_(options.enable_connect_protocol_),
+    own_data_events_(codec.own_data_events_),
+    raw_header_inspector_(role_, local_settings_, observers_, *memory_, memory_table_) {
     static const nghttp3_callbacks callbacks = [] {
         nghttp3_callbacks value{};
         value.acked_stream_data = acked_stream_data_callback;
@@ -90,34 +78,34 @@ http3_connection::impl::impl(http_connection_role role, const detail::http3_engi
         return value;
     }();
 
+    const auto wire = wire_settings();
     nghttp3_settings settings;
     nghttp3_settings_default(&settings);
-    settings.max_field_section_size = options.settings_.max_field_section_size_;
-    settings.qpack_max_dtable_capacity = static_cast<std::size_t>(options.settings_.qpack_max_dtable_capacity_);
-    settings.qpack_encoder_max_dtable_capacity = static_cast<std::size_t>(options.settings_.qpack_max_dtable_capacity_);
-    settings.qpack_blocked_streams = static_cast<std::size_t>(options.settings_.qpack_blocked_streams_);
-    settings.enable_connect_protocol = options.settings_.enable_connect_protocol_ ? 1 : 0;
-    settings.h3_datagram = options.settings_.enable_h3_datagram_ ? 1 : 0;
+    settings.max_field_section_size = wire.max_field_section_size_;
+    settings.qpack_max_dtable_capacity = static_cast<std::size_t>(wire.qpack_max_dtable_capacity_);
+    settings.qpack_encoder_max_dtable_capacity = settings.qpack_max_dtable_capacity;
+    settings.qpack_blocked_streams = static_cast<std::size_t>(wire.qpack_blocked_streams_);
+    settings.enable_connect_protocol = wire.enable_connect_protocol_ ? 1 : 0;
+    settings.h3_datagram = wire.h3_datagram_ ? 1 : 0;
     nghttp3_vec origin_list{};
-    if (!options.origins_.empty()) {
-        const auto size = *http_origin_payload_size(options.origins_);
-        initial_origin_payload_ = std::make_unique_for_overwrite<std::uint8_t[]>(size);
-        detail::write_http_origin_payload(as_mutable_bytes(std::span(initial_origin_payload_.get(), size)), options.origins_);
-        origin_list = {.base = initial_origin_payload_.get(), .len = size};
+    if (origin_bytes != 0) {
+        initial_origin_payload_ = std::make_unique_for_overwrite<std::uint8_t[]>(origin_bytes);
+        detail::write_http_origin_payload(as_mutable_bytes(std::span(initial_origin_payload_.get(), origin_bytes)), options.origins_);
+        origin_list = {.base = initial_origin_payload_.get(), .len = origin_bytes};
         settings.origin_list = &origin_list;
     }
 
     nghttp3_conn* raw_connection = nullptr;
-    const int result = role == http_connection_role::client ? nghttp3_conn_client_new(&raw_connection, &callbacks, &settings, &memory_table_, this) : nghttp3_conn_server_new(&raw_connection, &callbacks, &settings, &memory_table_, this);
+    const int result = role_ == http_connection_role::client ? nghttp3_conn_client_new(&raw_connection, &callbacks, &settings, &memory_table_, this) : nghttp3_conn_server_new(&raw_connection, &callbacks, &settings, &memory_table_, this);
     if (result != 0) {
         memory_->throw_if_nomem(result, NGHTTP3_ERR_NOMEM);
         memory_->rethrow_if_failed();
         throw std::runtime_error("failed to create nghttp3 connection");
     }
     connection_.reset(raw_connection);
-    nghttp3_conn_set_max_concurrent_streams(connection_.get(), options.settings_.max_concurrent_streams_);
-    if (role == http_connection_role::server) {
-        nghttp3_conn_set_max_client_streams_bidi(connection_.get(), initial_client_stream_limit);
+    nghttp3_conn_set_max_concurrent_streams(connection_.get(), local_settings_.max_concurrent_streams_);
+    if (role_ == http_connection_role::server) {
+        nghttp3_conn_set_max_client_streams_bidi(connection_.get(), options.initial_client_stream_limit_);
     }
 }
 
@@ -258,15 +246,29 @@ void http3_connection::impl::abort_stream_read(stream_state& stream) {
     }
 }
 
-http3_connection::http3_connection(http_connection_role role, const detail::http3_engine_options& options, std::uint64_t initial_client_stream_limit, detail::http_c_library_memory* shared_memory) :
-    impl_(std::make_unique<impl>(role, options, initial_client_stream_limit, shared_memory)) {}
-
-http3_connection http3_connection::client(http3_client_options options) {
-    return http3_connection(http_connection_role::client, detail::http3_engine_options(options), 0);
+http3_connection::http3_connection(const detail::http3_engine_options& options, const http3_codec_options& codec, detail::http_c_library_memory* shared_memory) {
+    constexpr auto max_qpack_setting = (std::min)(quic_varint_max, static_cast<std::uint64_t>((std::numeric_limits<std::size_t>::max)()));
+    const auto& s = options.settings_;
+    if (s.max_field_section_size_ == 0 || s.max_concurrent_streams_ == 0 || s.max_stream_output_bytes_ == 0 || s.max_field_section_size_ > quic_varint_max || s.qpack_max_dtable_capacity_ > max_qpack_setting || s.qpack_blocked_streams_ > max_qpack_setting || !detail::is_valid_http_request_target_policy(s.request_target_policy_)) {
+        throw std::invalid_argument("invalid HTTP/3 connection options");
+    }
+    std::size_t origin_bytes = 0;
+    if (!options.origins_.empty()) {
+        const auto size = http_origin_payload_size(options.origins_);
+        if (!size) {
+            throw std::invalid_argument("invalid HTTP/3 initial ORIGIN advertisement");
+        }
+        origin_bytes = *size;
+    }
+    impl_ = std::make_unique<impl>(options, codec, shared_memory, origin_bytes);
 }
 
-http3_connection http3_connection::server(http3_server_options options) {
-    return http3_connection(http_connection_role::server, detail::http3_engine_options(options), options.max_concurrent_streams_);
+http3_connection http3_connection::client(const http3_client_options& options, const http3_codec_options& codec) {
+    return http3_connection(detail::http3_engine_options(options), codec);
+}
+
+http3_connection http3_connection::server(const http3_server_options& options, const http3_codec_options& codec) {
+    return http3_connection(detail::http3_engine_options(options, options.settings_.max_concurrent_streams_), codec);
 }
 
 http3_connection::~http3_connection() = default;
@@ -641,7 +643,7 @@ http3_transport_result http3_connection::read_datagram(std::span<const std::byte
         return {.status_ = http3_transport_status::events_pending};
     }
     const auto parsed = decode_quic_varint(payload);
-    if (!impl_->enable_h3_datagram_ || !parsed || parsed->value_ > ((std::uint64_t{1} << 60) - 1)) {
+    if (!impl_->local_settings_.enable_h3_datagram_ || !parsed || parsed->value_ > ((std::uint64_t{1} << 60) - 1)) {
         impl_->connection_error_ = http3_error_code::datagram_error;
         impl_->progress_.mark_wake_all();
         return {.status_ = http3_transport_status::protocol_error, .error_code_ = impl_->connection_error_};
@@ -655,7 +657,11 @@ http3_transport_result http3_connection::read_datagram(std::span<const std::byte
     return {};
 }
 
-std::optional<http3_peer_settings> http3_connection::peer_settings() const noexcept {
+http3_wire_settings http3_connection::local_settings() const noexcept {
+    return impl_->wire_settings();
+}
+
+std::optional<http3_wire_settings> http3_connection::peer_settings() const noexcept {
     return impl_->peer_settings_;
 }
 
@@ -681,7 +687,7 @@ bool http3_connection::can_send_datagram(http_stream_id stream_id) const noexcep
     return impl_->can_send_datagram(stream_id);
 }
 
-void http3_connection::remember_peer_settings(http3_peer_settings settings) noexcept {
+void http3_connection::remember_peer_settings(http3_wire_settings settings) noexcept {
     impl_->remembered_settings_ = settings;
 }
 

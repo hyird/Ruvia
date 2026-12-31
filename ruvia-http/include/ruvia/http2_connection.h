@@ -24,6 +24,7 @@
 #include "ruvia/http2_observation.h"
 #include "ruvia/http2_push.h"
 #include "ruvia/http_client_response_head.h"
+#include "ruvia/http_codec_memory.h"
 #include "ruvia/http_connection_advertisement.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_multiplexed_stream.h"
@@ -39,9 +40,9 @@
 namespace ruvia {
 
 class http2_connection;
-class http_codec_memory;
 namespace detail {
 class http2_engine;
+struct http2_engine_options;
 class http2_stream_state;
 }  // namespace detail
 
@@ -188,41 +189,31 @@ private:
     value_type value_;
 };
 
-struct http2_server_options final {
-    bool receive_frame_metadata_{false};
-    http2_frame_observer frame_observer_{nullptr};
-    http2_header_observer header_observer_{nullptr};
-    void* observer_context_{nullptr};
-    // Deterministic abuse budget for non-progress frames; 0 throws std::invalid_argument.
-    std::uint32_t max_non_progress_frames_{1000};
+// Role-independent protocol limits and local parsing policy.
+struct http2_settings final {
     std::uint32_t header_table_size_{4096};
     std::uint32_t max_concurrent_streams_{128};
     std::uint32_t initial_window_size_{1024 * 1024};
     std::uint32_t max_frame_size_{http2_default_max_frame_size};
     std::uint32_t max_header_list_size_{static_cast<std::uint32_t>(max_http_header_bytes)};
-    bool enable_connect_protocol_{true};
+    std::uint32_t max_non_progress_frames_{1000};
     http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
-    http_codec_memory* memory_{nullptr};
-    std::size_t max_native_memory_bytes_{(std::numeric_limits<std::size_t>::max)()};
+};
+
+struct http2_server_options final {
+    http2_settings settings_{};
+    bool enable_connect_protocol_{true};
+    http2_observers observers_{};
+    http_codec_memory_options memory_{};
 };
 
 struct http2_client_options final {
+    http2_settings settings_{};
     bool enable_push_{false};
     // Enable only on authenticated h2 origin connections (RFC 8336).
     bool receive_origin_advertisements_{false};
-    bool receive_frame_metadata_{false};
-    http2_frame_observer frame_observer_{nullptr};
-    http2_header_observer header_observer_{nullptr};
-    void* observer_context_{nullptr};
-    std::uint32_t max_non_progress_frames_{1000};
-    std::uint32_t header_table_size_{4096};
-    std::uint32_t max_concurrent_streams_{128};
-    std::uint32_t initial_window_size_{1024 * 1024};
-    std::uint32_t max_frame_size_{http2_default_max_frame_size};
-    std::uint32_t max_header_list_size_{static_cast<std::uint32_t>(max_http_header_bytes)};
-    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
-    http_codec_memory* memory_{nullptr};
-    std::size_t max_native_memory_bytes_{(std::numeric_limits<std::size_t>::max)()};
+    http2_observers observers_{};
+    http_codec_memory_options memory_{};
 };
 
 // Sans-I/O HTTP/2 connection backed by nghttp2.
@@ -231,8 +222,8 @@ struct http2_client_options final {
 // failures poison the connection and rethrow without rollback.
 class http2_connection final {
 public:
-    [[nodiscard]] static http2_connection server(http2_server_options options = {});
-    [[nodiscard]] static http2_connection client(http2_client_options options = {});
+    [[nodiscard]] static http2_connection server(const http2_server_options& options = {});
+    [[nodiscard]] static http2_connection client(const http2_client_options& options = {});
     ~http2_connection();
     http2_connection(const http2_connection&) = delete;
     http2_connection& operator=(const http2_connection&) = delete;
@@ -310,8 +301,7 @@ public:
 
 private:
     friend struct detail::http_multiplex_progress_access;
-    struct engine_options;
-    http2_connection(http_connection_role role, const engine_options& options);
+    explicit http2_connection(const detail::http2_engine_options& options);
     std::unique_ptr<detail::http2_engine> impl_;
 };
 

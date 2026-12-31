@@ -806,11 +806,11 @@ TEST(Ruvia, http2_cookie_completion_and_batch_drain_allocation_failures) {
 
     SKIP_IF_MSVC_DEBUG_PROXIES();
     std::optional<allocation_scope> fault;
-    auto server = http2_connection::server({.header_observer_ = [](void* ctx, const http2_header_metadata& h) noexcept {
-        if (h.phase_ == http2_header_observation_phase::end) {
+    auto server = http2_connection::server({.observers_ = {.header_observer_ = [](void* ctx, const http2_header_metadata& h) noexcept {
+        if (h.phase_ == http_field_observation_phase::end) {
             static_cast<std::optional<allocation_scope>*>(ctx)->emplace(0);
         }
-    }, .observer_context_ = &fault});
+    }, .context_ = &fault}});
     auto client = http2_connection::client({});
     const std::string second = "b=" + std::string(1024, 'c');
     const std::array fields{http_header_view{"cookie", "a=1"}, http_header_view{"x-tag", "kept"}, http_header_view{"cookie", second}};
@@ -909,8 +909,8 @@ TEST(Ruvia, http2_outbound_hpack_and_shared_codec_memory_budget_failures) {
         tracker.memory_ = &memory;
         {
             test::output_relay relay;
-            auto client = http2_connection::client({.max_concurrent_streams_ = 64, .memory_ = &memory});
-            auto server = http2_connection::server({.max_concurrent_streams_ = 64});
+            auto client = http2_connection::client({.settings_ = {.max_concurrent_streams_ = 64}, .memory_ = {.budget_ = &memory}});
+            auto server = http2_connection::server({.settings_ = {.max_concurrent_streams_ = 64}});
             relay.transfer(client, server);
             relay.transfer(server, client);
             const auto hs_peak = (std::max)(tracker.peak_budget_, memory.live_bytes());
@@ -946,7 +946,7 @@ TEST(Ruvia, http3_stream_data_and_body_growth_allocation_failures) {
         const auto return_credit = [](void* ctx, http_stream_id, std::size_t bytes) noexcept {
             *static_cast<std::size_t*>(ctx) += bytes;
         };
-        auto client = http3_connection::client({.own_data_events_ = true, .received_data_credit_sink_ = return_credit, .received_data_credit_context_ = &returned});
+        auto client = http3_connection::client({}, {.own_data_events_ = true, .received_data_credit_sink_ = return_credit, .received_data_credit_context_ = &returned});
         ASSERT_EQ(client.bind_control_streams(2, 6, 10), http3_transport_status::accepted);
         ASSERT_EQ(client.submit_request_head(0, {.authority_ = "example.test"}), http_submit_status::accepted);
         constexpr std::string_view prefix{"\x01\x03\x00\x00\xd9\x00\x03", 7};
@@ -961,7 +961,7 @@ TEST(Ruvia, http3_stream_data_and_body_growth_allocation_failures) {
     for (const auto prefix_size : {3U, 8192U}) {
         const std::string prefix(prefix_size, 'a');
         const auto size = prefix.size() + suffix.size();
-        auto client = http3_connection::client({.max_stream_output_bytes_ = size});
+        auto client = http3_connection::client({.settings_ = {.max_stream_output_bytes_ = size}});
         ASSERT_EQ(client.bind_control_streams(2, 6, 10), http3_transport_status::accepted);
         ASSERT_EQ(client.submit_request_head(0, {.method_ = "POST", .authority_ = "example.test", .target_ = "/", .content_ = http_request_content_plan::known_length(size)}), http_submit_status::accepted);
         ASSERT_EQ(client.submit_data(0, prefix).consumed_bytes_, prefix.size());
@@ -1031,7 +1031,7 @@ TEST(Ruvia, http3_control_streams_and_quic_memory_allocation_failures) {
             if (client.closed()) {
                 ++quic_failures;
                 std::array<std::byte, 1350> egress{};
-                EXPECT_THROW((void)client.next_datagram(egress, options.initial_timestamp_ + 1000), std::bad_alloc);
+                EXPECT_THROW((void)client.next_datagram(egress, options.transport_.initial_timestamp_ + 1000), std::bad_alloc);
                 continue;
             }
             break;
@@ -1039,9 +1039,9 @@ TEST(Ruvia, http3_control_streams_and_quic_memory_allocation_failures) {
         auto base = http3_quic_connection::client(options);
         const auto live_before = base.live_native_memory_bytes();
         ASSERT_TRUE(live_before > 0U && base.start_early_http3(early_params, {}) == http3_quic_status::accepted && base.live_native_memory_bytes() > live_before);
-        options.max_native_memory_bytes_ = 0;
+        options.transport_.memory_.max_bytes_ = 0;
         EXPECT_THROW((void)http3_quic_connection::client(options), std::invalid_argument);
-        options.max_native_memory_bytes_ = 64;
+        options.transport_.memory_.max_bytes_ = 64;
         EXPECT_THROW((void)http3_quic_connection::client(options), std::bad_alloc);
     }
     EXPECT_TRUE(quic_failures > 0U && live_allocations.load(std::memory_order_relaxed) == baseline_live);

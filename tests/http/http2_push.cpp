@@ -191,7 +191,7 @@ TEST(Ruvia, http2_push_lifecycle_cancellation_batch_reset_and_disabled_peer) {
 TEST(Ruvia, http2_push_concurrency_reservation_abandonment_and_lease_retention) {
     // 1. Reservations do not consume peer concurrency until response HEADERS (1xx/2xx); declining an unopened push does not free the active slot.
     {
-        http2_pair peers({.enable_push_ = true, .max_concurrent_streams_ = 1}, {.max_concurrent_streams_ = 1});
+        http2_pair peers({.settings_ = {.max_concurrent_streams_ = 1}, .enable_push_ = true}, {.settings_ = {.max_concurrent_streams_ = 1}});
         const auto pid = peers.send_request();
         drain_events(peers.server_);
 
@@ -479,7 +479,7 @@ TEST(Ruvia, http2_priority_update_and_snapshot_wire_order) {
         EXPECT_EQ(peers.server_.connection_error(), ruvia::http2_error_code::protocol_error);
     }
     {
-        http2_pair active_peers({}, {.max_concurrent_streams_ = 2});
+        http2_pair active_peers({}, {.settings_ = {.max_concurrent_streams_ = 2}});
         ASSERT_EQ(active_peers.send_request(), 1U);
         EXPECT_EQ(drain_log(active_peers.server_).sequence_, "RE");
         ASSERT_EQ(active_peers.client_.submit_priority_update(3, {.urgency_ = 2}), ruvia::http_submit_status::accepted);
@@ -489,7 +489,7 @@ TEST(Ruvia, http2_priority_update_and_snapshot_wire_order) {
         EXPECT_EQ(active_peers.feed_to_server(), ruvia::http2_feed_status::protocol_failure);
         EXPECT_EQ(active_peers.server_.connection_error(), ruvia::http2_error_code::protocol_error);
 
-        http2_pair released_peers({}, {.max_concurrent_streams_ = 2});
+        http2_pair released_peers({}, {.settings_ = {.max_concurrent_streams_ = 2}});
         ASSERT_EQ(released_peers.send_request(), 1U);
         EXPECT_EQ(drain_log(released_peers.server_).sequence_, "RE");
         ASSERT_EQ(released_peers.client_.submit_priority_update(3, {.urgency_ = 2}), ruvia::http_submit_status::accepted);

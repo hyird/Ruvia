@@ -22,6 +22,7 @@ namespace ruvia::detail {
 // refused and remembered by budget_exceeded().
 class http_c_library_memory final {
 public:
+    explicit http_c_library_memory(const http_codec_memory_options& options);
     explicit http_c_library_memory(std::size_t max_bytes = (std::numeric_limits<std::size_t>::max)(), bool throw_on_budget_exceeded = false, http_codec_memory* memory = nullptr) noexcept;
     template <typename pointer_type>
         requires(std::same_as<pointer_type, http_codec_memory*> || std::same_as<pointer_type, std::nullptr_t>)

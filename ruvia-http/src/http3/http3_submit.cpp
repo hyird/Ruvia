@@ -167,7 +167,7 @@ http_response_head_error http3_connection::impl::head_error_from(http_submit_sta
 
 std::uint64_t http3_connection::impl::outbound_field_limit() const noexcept {
     const auto peer_limit = peer_settings_ ? peer_settings_->max_field_section_size_ : (remembered_settings_ ? remembered_settings_->max_field_section_size_ : (std::numeric_limits<std::uint64_t>::max)());
-    return (std::min)(max_field_section_size_, peer_limit);
+    return (std::min)(local_settings_.max_field_section_size_, peer_limit);
 }
 
 std::optional<http_response_head_error> http3_connection::impl::submit_final_response(stream_state& stream, const http_response& response, const detail::http_binary_response_head_plan& plan, std::optional<std::time_t> generated_date) {
@@ -321,7 +321,7 @@ http_submit_status http3_connection::impl::submit_request_head(http_stream_id st
         }
     }
     detail::binary_request_plan plan(request, offer);
-    if (const auto status = plan.prepare(outbound_field_limit(), request_target_policy_, extended_connect); status != http_submit_status::accepted) {
+    if (const auto status = plan.prepare(outbound_field_limit(), local_settings_.request_target_policy_, extended_connect); status != http_submit_status::accepted) {
         return status;
     }
     http3_field_list fields;
@@ -371,7 +371,7 @@ http_data_submit_result http3_connection::submit_data_impl(http_stream_id stream
     if (!stream->local_content_.accepts(bytes.size(), end_stream)) {
         return {.status_ = http_data_submit_status::invalid_message};
     }
-    const auto limit = impl_->max_stream_output_bytes_;
+    const auto limit = impl_->local_settings_.max_stream_output_bytes_;
     const auto budget = limit - stream->body_.pending_bytes();
     const auto accepted = (std::min)(bytes.size(), budget);
     if (accepted == 0) {
@@ -466,7 +466,7 @@ std::size_t http3_connection::available_output_bytes(http_stream_id stream_id) c
     if (impl_->connection_error_ || stream == nullptr || !stream->body_open() || !stream->data_allowed(impl_->role_) || !stream->request_continue_gate_.open()) {
         return 0;
     }
-    return impl_->max_stream_output_bytes_ - stream->body_.pending_bytes();
+    return impl_->local_settings_.max_stream_output_bytes_ - stream->body_.pending_bytes();
 }
 
 http_finish_status http3_connection::finish_stream(http_stream_id stream_id) {
@@ -627,7 +627,7 @@ http_submit_status http3_connection::submit_origin_advertisement(argument_list<s
     if (impl_->role_ != http_connection_role::server || !impl_->control_streams_bound() || drain_final()) {
         return http_submit_status::invalid_state;
     }
-    return impl_->control_output_.queue(origins.span(), impl_->max_stream_output_bytes_);
+    return impl_->control_output_.queue(origins.span(), impl_->local_settings_.max_stream_output_bytes_);
 }
 
 http_submit_status http3_connection::submit_priority_update(http_stream_id stream_id, http_priority_fields fields) {

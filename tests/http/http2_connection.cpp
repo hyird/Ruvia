@@ -588,7 +588,7 @@ TEST(Ruvia, http2_public_ownership_across_connection_destruction_and_move) {
 TEST(Ruvia, http2_public_header_list_budgets_and_field_count_limits) {
     // 1. Dynamic MAX_HEADER_LIST_SIZE settings changes preserve request progress.
     {
-        http2_pair peers({.receive_frame_metadata_ = true});
+        http2_pair peers({.observers_ = {.receive_frame_metadata_ = true}});
         drain_events(peers.client_);
         for (const std::string_view value : {"low", "restored"}) {
             const auto lim = static_cast<std::uint32_t>(regular_get_pseudo_field_bytes("example.test") + 32 + 7 + value.size());
@@ -705,7 +705,7 @@ TEST(Ruvia, http2_public_encoded_header_budget_and_undrained_control_limits) {
     const auto block = status_block("299");
     for (const bool fragmented : {false, true}) {
         for (const std::size_t excess : {0U, 1U}) {
-            auto client = ruvia::http2_connection::client({.max_header_list_size_ = limit});
+            auto client = ruvia::http2_connection::client({.settings_ = {.max_header_list_size_ = limit}});
             const auto s1 = client.submit_request_head({.authority_ = "example.test"}).value();
             const auto pad = encoded_limit + excess - block.size() - 1;
             const auto first_len = fragmented ? block.size() - 1 : block.size();
@@ -735,7 +735,7 @@ TEST(Ruvia, http2_public_encoded_header_budget_and_undrained_control_limits) {
         }
     }
     {
-        auto client = ruvia::http2_connection::client({.enable_push_ = true, .max_header_list_size_ = limit});
+        auto client = ruvia::http2_connection::client({.settings_ = {.max_header_list_size_ = limit}, .enable_push_ = true});
         const auto parent = client.submit_request_head({.authority_ = "example.test"}).value();
         std::string pay("\0\0\0\0\2", 5);
         append_request_fields(pay, "GET", "/");
@@ -748,7 +748,7 @@ TEST(Ruvia, http2_public_encoded_header_budget_and_undrained_control_limits) {
 
     // 2. Undrained PING/SETTINGS ACK limit triggers ENHANCE_YOUR_CALM.
     for (const auto type : {ruvia::http2_frame_type::ping, ruvia::http2_frame_type::settings}) {
-        auto client = ruvia::http2_connection::client({.max_non_progress_frames_ = 4000});
+        auto client = ruvia::http2_connection::client({.settings_ = {.max_non_progress_frames_ = 4000}});
         ASSERT_EQ(feed_wire(client, settings_frame()), ruvia::http2_feed_status::accepted);
         (void)ruvia::test::drain_output(client);
         const std::string_view pay = type == ruvia::http2_frame_type::ping ? "12345678" : "";

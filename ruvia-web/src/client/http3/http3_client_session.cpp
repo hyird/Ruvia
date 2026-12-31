@@ -1079,24 +1079,26 @@ void http3_client_connection::session::build_quic_and_tls_session(std::string_vi
     // when no packets arrived; do not clamp QUIC max_idle_timeout to the
     // pool idle timeout, which can be shorter than slow in-flight requests.
     const http3_quic_client_options options{
-        .configure_crypto_callbacks_ = install_http3_quic_client_crypto_callbacks,
-        .owner_callbacks_ = owner_callbacks,
-        .source_connection_id_ = random_cid(),
-        .destination_connection_id_ = random_cid(),
-        .initial_path_ = path(local_, remote_),
-        .initial_timestamp_ = http3_quic_now(),
-        .handshake_timeout_ = handshake_timeout,
-        .idle_timeout_ = std::nullopt,
-        .initial_max_data_ = receive_window,
-        .initial_max_stream_data_ = 64 * 1024,
-        .max_udp_payload_size_ = config.http3_.max_datagram_bytes_,
-        .callback_context_ = this,
-        .http3_ = {
-            .max_concurrent_streams_ = config.http3_.max_concurrent_streams_,
-            .max_stream_output_bytes_ = config.http3_.max_stream_output_bytes_,
-            .enable_h3_datagram_ = true,
-            .request_target_policy_ = config.request_target_policy_,
+        .transport_ = {
+            .configure_crypto_callbacks_ = install_http3_quic_client_crypto_callbacks,
+            .owner_callbacks_ = owner_callbacks,
+            .source_connection_id_ = random_cid(),
+            .destination_connection_id_ = random_cid(),
+            .initial_path_ = path(local_, remote_),
+            .initial_timestamp_ = http3_quic_now(),
+            .handshake_timeout_ = handshake_timeout,
+            .idle_timeout_ = std::nullopt,
+            .initial_max_data_ = receive_window,
+            .initial_max_stream_data_ = 64 * 1024,
+            .max_udp_payload_size_ = config.http3_.max_datagram_bytes_,
+            .callback_context_ = this,
         },
+        .http3_ = {.settings_ = {
+                       .max_concurrent_streams_ = config.http3_.max_concurrent_streams_,
+                       .max_stream_output_bytes_ = config.http3_.max_stream_output_bytes_,
+                       .enable_h3_datagram_ = true,
+                       .request_target_policy_ = config.request_target_policy_,
+                   }},
     };
     quic_.emplace(http3_quic_connection::client(options));
     tls_->bind(*quic_);

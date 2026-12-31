@@ -149,24 +149,24 @@ void http2_wire_observer::on_begin_headers(std::uint32_t stream_id) noexcept {
     header_sequence_ = frame_.observation_sequence_;
     header_stream_ = stream_id;
     field_index_ = 0;
-    emit_header(http2_header_observation_phase::begin);
+    emit_header(http_field_observation_phase::begin);
 }
 
 void http2_wire_observer::on_header(std::string_view name, std::string_view value) noexcept {
-    emit_header(http2_header_observation_phase::field, name, value);
+    emit_header(http_field_observation_phase::field, name, value);
 }
 
 void http2_wire_observer::on_end_headers() noexcept {
-    emit_header(http2_header_observation_phase::end);
+    emit_header(http_field_observation_phase::end);
 }
 
-void http2_wire_observer::emit_header(http2_header_observation_phase phase, std::string_view name, std::string_view value) noexcept {
+void http2_wire_observer::emit_header(http_field_observation_phase phase, std::string_view name, std::string_view value) noexcept {
     if (header_observer_ == nullptr) {
         return;
     }
     const http2_header_metadata metadata{.first_frame_observation_sequence_ = header_sequence_, .frame_observation_sequence_ = frame_.observation_sequence_, .stream_id_ = header_stream_, .field_index_ = field_index_, .phase_ = phase, .name_ = name, .value_ = value};
     header_observer_(context_, metadata);
-    if (phase == http2_header_observation_phase::field) {
+    if (phase == http_field_observation_phase::field) {
         ++field_index_;
     }
 }

@@ -172,7 +172,7 @@ tl::expected<http_stream_id, http_submit_status> http2_engine::submit_request_he
     }
     const auto extended_connect = request.protocol_ && peer_setting(NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL) != 1 ? http_submit_status::peer_capability_unavailable : http_submit_status::accepted;
     binary_request_plan plan(request, offer);
-    if (const auto status = plan.prepare(max_http_header_bytes, request_target_policy_, extended_connect); status != http_submit_status::accepted) {
+    if (const auto status = plan.prepare(max_http_header_bytes, local_settings_.request_target_policy_, extended_connect); status != http_submit_status::accepted) {
         return tl::unexpected(status);
     }
     if (active_local_request_streams_ >= local_settings_.max_concurrent_streams_) {
@@ -428,7 +428,7 @@ tl::expected<http_stream_request_head_event, http2_push_submit_error> http2_conn
         return tl::unexpected(http2_push_submit_error::push_disabled);
     }
     detail::binary_request_plan plan(request);
-    if (!plan.prepare_push(engine.request_target_policy_)) {
+    if (!plan.prepare_push(engine.local_settings_.request_target_policy_)) {
         return tl::unexpected(http2_push_submit_error::invalid_request);
     }
     auto* stream = engine.streams_.create(promised_id);

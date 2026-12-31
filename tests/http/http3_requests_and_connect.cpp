@@ -117,7 +117,7 @@ TEST(Ruvia, http3_request_head_keeps_cookie_crumbs_after_moving) {
 }
 
 TEST(Ruvia, http3_request_head_keeps_wide_fields_and_host_past_64_kib) {
-    http3_peers peers({.max_field_section_size_ = 2 * ruvia::max_http_header_bytes});
+    http3_peers peers({.settings_ = {.max_field_section_size_ = 2 * ruvia::max_http_header_bytes}});
     const std::string name(256, 'n');
     const auto prefix = std::string_view(name).substr(0, 255);
     const std::string value(ruvia::max_http_header_bytes, 'v');
@@ -144,7 +144,7 @@ TEST(Ruvia, http3_request_head_keeps_wide_fields_and_host_past_64_kib) {
 TEST(Ruvia, http3_request_head_bounds_single_and_joined_cookie_values) {
     for (const bool split : {false, true}) {
         for (const std::size_t excess : {std::size_t{0}, std::size_t{1}}) {
-            http3_peers peers({.max_field_section_size_ = 4 * ruvia::max_http_header_bytes});
+            http3_peers peers({.settings_ = {.max_field_section_size_ = 4 * ruvia::max_http_header_bytes}});
             const std::string first = "a=" + std::string(ruvia::max_http_header_bytes - 2 - (split ? 5 : 0) + excess, 'x');
             std::vector<http3_wire_field> fields{{":method", "GET"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/"}, {"cookie", first}};
             if (split) {
@@ -255,7 +255,7 @@ TEST(Ruvia, http3_request_head_parses_connect_authority_and_validates_semantics)
 
 TEST(Ruvia, http3_connect_preserves_zero_length_and_rejects_fragmented_nonzero_on_its_stream) {
     http3_observation obs;
-    http3_peers peers({.enable_connect_protocol_ = true, .field_observer_ = &http3_observation::field, .observer_context_ = &obs});
+    http3_peers peers({.enable_connect_protocol_ = true, .observers_ = {.field_observer_ = &http3_observation::field, .context_ = &obs}});
     const auto bad = wire_headers({{":method", "CONNECT"}, {":authority", "example.test:443"}, {"content-length", "01"}});
     http3_event_log log;
     const std::string_view wire(bad);
@@ -373,7 +373,7 @@ TEST(Ruvia, http3_all_request_head_forms_obey_local_and_negotiated_section_budge
     for (const bool local_limit : {false, true}) {
         ruvia::http3_server_options s_opts{.enable_connect_protocol_ = true};
         ruvia::http3_client_options c_opts;
-        (local_limit ? c_opts.max_field_section_size_ : s_opts.max_field_section_size_) = 512;
+        (local_limit ? c_opts.settings_.max_field_section_size_ : s_opts.settings_.max_field_section_size_) = 512;
         http3_peers peers(s_opts, c_opts);
         ASSERT_TRUE(peers.exchange_settings());
         const std::string large(1024, 'x');

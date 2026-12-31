@@ -145,7 +145,7 @@ int http2_engine::on_header(const nghttp2_frame& frame, std::string_view name, s
     }
     wire_observer_.on_header(name, value);
     auto& block = *header_block_;
-    if (block.decoded_size_.add(name, value) && accept_binary_header(block.decoder_, role_, name, value, request_target_policy_)) {
+    if (block.decoded_size_.add(name, value) && accept_binary_header(block.decoder_, role_, name, value, local_settings_.request_target_policy_)) {
         return 0;
     }
     // Malformed: reset now; nghttp2 decodes the rest of the block for HPACK
@@ -188,7 +188,7 @@ void http2_engine::finish_header_block() {
     }
     auto& stream = *block.stream_;
     if (auto* request = std::get_if<binary_request_head_decoder>(&block.decoder_)) {
-        if (!request->finalize({.stream_ended_ = stream.peer_half_closed(), .enable_connect_protocol_ = local_settings_.enable_connect_protocol_ != 0 && peer_settings_.has_value()}) || !stream.receive_request_head(*request)) {
+        if (!request->finalize({.stream_ended_ = stream.peer_half_closed(), .enable_connect_protocol_ = enable_connect_protocol_ && peer_settings_.has_value()}) || !stream.receive_request_head(*request)) {
             reject_header_block(stream.id(), true);
             return;
         }

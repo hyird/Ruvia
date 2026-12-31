@@ -159,7 +159,8 @@ public:
     enum class control_streams : std::uint8_t { bound,
         unbound };
 
-    explicit http3_peers(ruvia::http3_server_options server_options = {}, ruvia::http3_client_options client_options = {}, control_streams streams = control_streams::bound);
+    explicit http3_peers(const ruvia::http3_server_options& server_options = {}, const ruvia::http3_client_options& client_options = {}, control_streams streams = control_streams::bound);
+    http3_peers(ruvia::http3_connection server, ruvia::http3_connection client, control_streams streams = control_streams::bound);
 
     void bind();
     [[nodiscard]] bool exchange_settings();
@@ -197,7 +198,7 @@ struct http3_observation final {
         ruvia::http_stream_id stream_id_;
         ruvia::http3_field_section_kind section_;
         std::size_t field_index_;
-        ruvia::http3_field_observation_phase phase_;
+        ruvia::http_field_observation_phase phase_;
         std::string name_;
         std::string value_;
     };

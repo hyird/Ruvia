@@ -245,7 +245,7 @@ private:
 struct http3_worker_services;
 
 // Per-stream DATA a connection holds between submission and the peer's
-// acknowledgement (http3_quic_server_http_options::max_stream_output_bytes_).
+// acknowledgement (http3_settings::max_stream_output_bytes_).
 inline constexpr std::size_t http3_stream_output_bytes = 256 * 1024;
 // Largest UDP payload this server sends: fits a 1500-byte Ethernet MTU behind
 // IPv6, UDP and common tunnel headers, without path MTU discovery.

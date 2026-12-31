@@ -1547,21 +1547,20 @@ listen_cfg.tls_.identities_ = ruvia::tls_stored_identity{.store_ = store, .id_ =
 | --- | --- | --- |
 | 启动期 `SSL_CTX` | 证书等身份自行安装（如 `tls_certificate::install`），再 `configure_http3_server_tls_context` | `configure_http3_client_tls_context` |
 | 每连接 TLS 会话 | `http3_quic_tls_session::server(context)` | `http3_quic_tls_session::client(context, server_name)` |
-| 建连 | `configure_crypto_callbacks_ = install_http3_quic_server_crypto_callbacks` | `configure_crypto_callbacks_ = install_http3_quic_client_crypto_callbacks` |
-| 首个数据报前 | `bind(connection)`，再 `bind_server_resumption(...)` | `bind(connection)` |
+| 建连 | `transport_.configure_crypto_callbacks_ = install_http3_quic_server_crypto_callbacks` | `transport_.configure_crypto_callbacks_ = install_http3_quic_client_crypto_callbacks` |
+| 首个数据报前 | `bind(connection)`（自动绑定票据恢复条件） | `bind(connection)` |
 
 | 符号 / 声明 | 说明 |
 | --- | --- |
 | `enum class http3_quic_early_data : std::uint8_t { disabled, enabled };` | 服务端 QUIC 0-RTT early data 准入开关 |
 | `void install_http3_quic_client_crypto_callbacks(ngtcp2_callbacks& callbacks) noexcept;`<br>`void install_http3_quic_server_crypto_callbacks(ngtcp2_callbacks& callbacks) noexcept;` | 符合 [`http3_quic_configure_crypto_callbacks`](ruvia-http.md#api-http3-quic-connection-h)：安装包保护、密钥更新、Retry 完整性与 CSPRNG 回调 |
 | `void configure_http3_client_tls_context(ssl_ctx_st& context, const client_tls_config_storage& config);` | 仅启动期：应用 [`configure_client_tls_context`](#api-client-tls-h) 并限定 TLS 1.3（RFC 9001 §4.2）；会话缓存与票据存储归调用方。QUIC TLS 后端初始化或 OpenSSL 拒绝版本范围时抛 `std::runtime_error` |
-| `void configure_http3_server_tls_context(ssl_ctx_st& context, http3_quic_early_data early_data = http3_quic_early_data::disabled);` | 仅启动期：限定 TLS 1.3 与 ALPN 仅 `h3`（报价无 `h3` 则握手失败，RFC 9114 §3.1、RFC 9001 §8.1），每张会话票据绑定签发会话的恢复上下文，故该上下文的每个会话须调用 `bind_server_resumption`。`early_data == enabled` 时接受 0-RTT 并关闭 OpenSSL 单进程防重放缓存，重放由调用方约束（如 RFC 8470）。证书、客户端校验、SNI 与票据密钥归调用方。失败抛 `std::runtime_error` |
+| `void configure_http3_server_tls_context(ssl_ctx_st& context, http3_quic_early_data early_data = http3_quic_early_data::disabled);` | 仅启动期：限定 TLS 1.3 与 ALPN 仅 `h3`（报价无 `h3` 则握手失败，RFC 9114 §3.1、RFC 9001 §8.1），配置会话票据回调与各连接默认的 0-RTT 策略。`early_data == enabled` 时接受 0-RTT 并关闭 OpenSSL 单进程防重放缓存，重放由调用方约束（如 RFC 8470）。证书、客户端校验、SNI 与票据密钥归调用方。失败抛 `std::runtime_error` |
 | `class http3_quic_tls_session final` | 单连接 TLS 侧：`SSL`、`ngtcp2_crypto_ossl` 上下文与适配器连接引用。仅可移动（`noexcept`），被引用的状态块地址稳定；已绑定连接须先于会话销毁或不再使用 |
 | `[[nodiscard]] static http3_quic_tls_session client(ssl_ctx_st& context, std::string_view server_name);` | 按 [`prepare_client_tls_stream`](#api-client-tls-h) 设置 SNI（IP 字面量除外）、SAN 主机名 / IP 校验与 ALPN `h3`。准备失败抛携 `client_tls_setup_error` 码的 `std::system_error`，OpenSSL 或适配器失败抛 `std::runtime_error` |
 | `[[nodiscard]] static http3_quic_tls_session server(ssl_ctx_st& context);` | 服务端会话；OpenSSL 或适配器失败抛 `std::runtime_error` |
 | `[[nodiscard]] ssl_st& native() & noexcept RUVIA_LIFETIMEBOUND;`<br>`[[nodiscard]] const ssl_st& native() const& noexcept RUVIA_LIFETIMEBOUND;` | 借用 `SSL`（ex_data、恢复会话、早期数据、握手结果），有效至会话销毁或被移出；右值重载 `= delete` |
-| `void bind(http3_quic_connection& connection) noexcept;` | 设定受保护连接（`set_tls_session` 与适配器连接引用）；绑定期间连接地址不变，再次调用即替换 |
-| `void bind_server_resumption(std::uint32_t version, const http3_server_options& options, http3_quic_early_data early_data = http3_quic_early_data::disabled);`<br>`void bind_server_resumption(std::uint32_t version, const http3_quic_server_http_options& options, http3_quic_early_data early_data = http3_quic_early_data::disabled);` | 仅服务端，`bind` 之后、首个数据报前：把本会话签发与接受的票据绑定到 `version`、`options` 的 SETTINGS、所记传输参数与 `early_data`，限值变化的旧票据不恢复 0-RTT（RFC 9001 §4.6.1、RFC 9114 §7.2.8），并启停本会话 0-RTT。客户端或未绑定会话抛 `std::logic_error`，编码或 OpenSSL 失败抛 `std::runtime_error` |
+| `void bind(http3_quic_connection& connection);` | 首个数据报前绑定同角色连接，连接地址须保持不变。服务端自动从实际连接读取 QUIC 版本、可记忆的传输参数、`http3().local_settings()` 与 TLS 会话的 0-RTT 策略。任一变化都须重新握手，不能用旧票据恢复（RFC 9001 §4.6.1、RFC 9114 §7.2.8）；本地输出上限等非线上配置不影响恢复。角色不符、重复绑定会话或连接已有 TLS 句柄抛 `std::logic_error`；编码或 OpenSSL 失败抛 `std::runtime_error`。失败不发布连接绑定。 |
 | `[[nodiscard]] static http3_quic_connection* bound_connection(const ssl_st& tls) noexcept;` | 供只收到 `SSL` 的 OpenSSL 回调（如新会话回调）取回已绑定连接，未绑定为空；`tls` 须属于某个 `http3_quic_tls_session` |
 
 <a id="api-quic-connection-id-h"></a>

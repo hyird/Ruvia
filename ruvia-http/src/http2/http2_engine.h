@@ -67,7 +67,7 @@ public:
         owner_already_knows,
     };
 
-    http2_engine(http_connection_role role, const http2_engine_options& options);
+    explicit http2_engine(const http2_engine_options& options);
     ~http2_engine();
     http2_engine(const http2_engine&) = delete;
     http2_engine& operator=(const http2_engine&) = delete;
@@ -167,13 +167,13 @@ public:
     c_callback_failure_slot callback_failure_;
 
     http2_local_connection_state local_connection_state_;
-    http2_local_settings local_settings_{};
-    std::uint32_t pending_local_max_concurrent_streams_{128};
-    http_connection_role role_{http_connection_role::server};
-    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
-    bool enable_push_{false};
-    bool receive_origin_advertisements_{false};
-    bool receive_frame_metadata_{false};
+    const http2_settings local_settings_;
+    std::uint32_t pending_local_max_concurrent_streams_;
+    http_connection_role role_;
+    bool enable_connect_protocol_;
+    bool enable_push_;
+    bool receive_origin_advertisements_;
+    bool receive_frame_metadata_;
     std::size_t inbound_preface_remaining_{0};
     std::array<char, http2_frame_header_bytes> inbound_frame_header_{};
     std::size_t inbound_frame_header_size_{0};

@@ -138,36 +138,41 @@ http3_session::http3_session(http3_endpoint& endpoint, connection_slot slot, con
     }
     const auto& server = services_.options_.server_;
     const auto handshake_timeout = http3_quic_duration(server.header_completion_timeout_);
-    const http3_quic_server_http_options http3_options{.max_concurrent_streams_ = static_cast<std::size_t>(http3_max_concurrent_requests), .max_stream_output_bytes_ = http3_stream_output_bytes, .enable_connect_protocol_ = true, .enable_h3_datagram_ = true, .frame_observer_ = services_.options_.http3_frame_ ? +[](void* target, const http3_frame_metadata& metadata) noexcept {
+    const http3_observers observers{.frame_observer_ = services_.options_.http3_frame_ ? +[](void* target, const http3_frame_metadata& metadata) noexcept {
         const auto& self = *static_cast<http3_session*>(target);
         self.services_.options_.http3_frame_(server_observation_access::http3_frame(self.connection_id_, metadata));
     } : nullptr, .field_observer_ = services_.options_.http3_field_ ? +[](void* target, const http3_field_metadata& metadata) noexcept {
         const auto& self = *static_cast<http3_session*>(target);
         self.services_.options_.http3_field_(server_observation_access::http3_field(self.connection_id_, metadata));
-    } : nullptr, .observer_context_ = this, .request_target_policy_ = server.request_target_policy_};
+    } : nullptr, .context_ = this};
     connection_.emplace(http3_quic_connection::server({
-        .configure_crypto_callbacks_ = install_http3_quic_server_crypto_callbacks,
-        .owner_callbacks_ = {.get_new_connection_id_ = new_connection_id, .remove_connection_id_ = remove_connection_id},
-        .source_connection_id_ = *source,
-        .destination_connection_id_ = to_quic_cid(initial.scid),
+        .transport_ = {
+            .configure_crypto_callbacks_ = install_http3_quic_server_crypto_callbacks,
+            .owner_callbacks_ = {.get_new_connection_id_ = new_connection_id, .remove_connection_id_ = remove_connection_id},
+            .source_connection_id_ = *source,
+            .destination_connection_id_ = to_quic_cid(initial.scid),
+            .initial_path_ = path(remote_),
+            .version_ = initial.version,
+            .initial_timestamp_ = now(),
+            .handshake_timeout_ = handshake_timeout,
+            .idle_timeout_ = http3_transport_idle_timeout(server),
+            .initial_max_data_ = (std::min)(http3_max_connection_receive_window, static_cast<std::uint64_t>(server.max_inbound_buffer_bytes_per_connection_)),
+            .initial_max_stream_data_ = (std::min)(http3_max_stream_receive_window, static_cast<std::uint64_t>((std::max)(server.max_buffered_body_bytes_, std::size_t{1}))),
+            .initial_max_streams_bidi_ = http3_max_concurrent_requests,
+            .max_udp_payload_size_ = http3_max_datagram_bytes,
+            .callback_context_ = this,
+        },
         .original_destination_connection_id_ = to_quic_cid(original_dcid),
         .retry_source_connection_id_ = retry_scid ? std::optional{to_quic_cid(*retry_scid)} : std::nullopt,
         .retry_token_ = std::as_bytes(retry_token),
         .stateless_reset_token_ = *reset_token,
-        .initial_path_ = path(remote_),
-        .version_ = initial.version,
-        .initial_timestamp_ = now(),
-        .handshake_timeout_ = handshake_timeout,
-        .idle_timeout_ = http3_transport_idle_timeout(server),
-        .initial_max_data_ = (std::min)(http3_max_connection_receive_window, static_cast<std::uint64_t>(server.max_inbound_buffer_bytes_per_connection_)),
-        .initial_max_stream_data_ = (std::min)(http3_max_stream_receive_window, static_cast<std::uint64_t>((std::max)(server.max_buffered_body_bytes_, std::size_t{1}))),
-        .initial_max_streams_bidi_ = http3_max_concurrent_requests,
-        .max_udp_payload_size_ = http3_max_datagram_bytes,
-        .callback_context_ = this,
-        .http3_ = http3_options,
+        .http3_ = {
+            .settings_ = {.max_concurrent_streams_ = static_cast<std::size_t>(http3_max_concurrent_requests), .max_stream_output_bytes_ = http3_stream_output_bytes, .enable_h3_datagram_ = true, .request_target_policy_ = server.request_target_policy_},
+            .enable_connect_protocol_ = true,
+            .observers_ = observers,
+        },
     }));
     tls_.bind(*connection_);
-    tls_.bind_server_resumption(initial.version, http3_options, endpoint.session_config().http3_->early_data_ ? http3_quic_early_data::enabled : http3_quic_early_data::disabled);
 
     const connection_transport transport(this, [](void* target) noexcept {
         static_cast<http3_session*>(target)->close_now();

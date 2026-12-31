@@ -167,9 +167,12 @@ void drain_events(ruvia::http3_connection& connection) {
     }
 }
 
-http3_peers::http3_peers(ruvia::http3_server_options server_options, ruvia::http3_client_options client_options, control_streams streams) :
-    client_(ruvia::http3_connection::client(client_options)),
-    server_(ruvia::http3_connection::server(server_options)) {
+http3_peers::http3_peers(const ruvia::http3_server_options& server_options, const ruvia::http3_client_options& client_options, control_streams streams) :
+    http3_peers(ruvia::http3_connection::server(server_options), ruvia::http3_connection::client(client_options), streams) {}
+
+http3_peers::http3_peers(ruvia::http3_connection server, ruvia::http3_connection client, control_streams streams) :
+    client_(std::move(client)),
+    server_(std::move(server)) {
     if (streams == control_streams::bound) {
         bind();
     }

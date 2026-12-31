@@ -10,7 +10,6 @@
 
 #include <algorithm>
 #include <array>
-#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -35,6 +34,7 @@
 #include "ruvia/http2_frame.h"
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_protocol.h"
+#include "uri/http_uri_syntax.h"
 
 namespace ruvia::detail {
 
@@ -173,20 +173,20 @@ int http2_engine::append_data_frame(const nghttp2_frame& frame, std::string_view
     return 0;
 }
 
-http2_engine::http2_engine(http_connection_role role, const http2_engine_options& options) :
-    memory_(options.max_native_memory_bytes_, false, options.memory_),
+http2_engine::http2_engine(const http2_engine_options& options) :
+    memory_(options.memory_),
     memory_table_(make_c_library_mem_table<nghttp2_mem>(memory_)),
     streams_(options.settings_.max_concurrent_streams_),
     local_settings_(options.settings_),
     pending_local_max_concurrent_streams_(options.settings_.max_concurrent_streams_),
-    role_(role),
-    request_target_policy_(options.request_target_policy_),
+    role_(options.role_),
+    enable_connect_protocol_(options.enable_connect_protocol_),
     enable_push_(options.enable_push_),
     receive_origin_advertisements_(options.receive_origin_advertisements_),
-    receive_frame_metadata_(options.receive_frame_metadata_),
-    inbound_preface_remaining_(role == http_connection_role::server ? http2_client_preface.size() : 0),
-    wire_observer_(options.observers_.frame_observer_, options.observers_.header_observer_, options.observers_.observer_context_),
-    abuse_budgets_(options.max_non_progress_frames_),
+    receive_frame_metadata_(options.observers_.receive_frame_metadata_),
+    inbound_preface_remaining_(role_ == http_connection_role::server ? http2_client_preface.size() : 0),
+    wire_observer_(options.observers_),
+    abuse_budgets_(local_settings_.max_non_progress_frames_),
     credit_target_(http_received_data_target::create(return_credit, this)) {
     create_session();
 }
@@ -357,7 +357,7 @@ void http2_engine::begin_connection() {
         return;
     }
     std::array<nghttp2_settings_entry, 8> entries{};
-    const auto entry_count = http2_local_settings_entries(role_, enable_push_, local_settings_, entries);
+    const auto entry_count = http2_local_settings_entries(role_, enable_push_, enable_connect_protocol_, local_settings_, entries);
     check_nghttp2(nghttp2_submit_settings(session_.get(), NGHTTP2_FLAG_NONE, entries.data(), entry_count));
     check_nghttp2(nghttp2_session_set_local_window_size(session_.get(), NGHTTP2_FLAG_NONE, 0, static_cast<std::int32_t>((std::max)(local_settings_.initial_window_size_, std::uint32_t{65535}))));
     started_ = true;
@@ -474,53 +474,24 @@ void http_multiplex_progress_access::observe_retired_resets(http2_connection& co
 
 namespace ruvia {
 
-struct http2_connection::engine_options final {
-    template <typename options_type>
-    explicit engine_options(const options_type& options) noexcept :
-        value_{
-            .settings_ = {
-                .header_table_size_ = options.header_table_size_,
-                .max_concurrent_streams_ = options.max_concurrent_streams_,
-                .initial_window_size_ = options.initial_window_size_,
-                .max_frame_size_ = options.max_frame_size_,
-                .max_header_list_size_ = options.max_header_list_size_,
-            },
-            .observers_ = {
-                .frame_observer_ = options.frame_observer_,
-                .header_observer_ = options.header_observer_,
-                .observer_context_ = options.observer_context_,
-            },
-            .max_non_progress_frames_ = options.max_non_progress_frames_,
-            .request_target_policy_ = options.request_target_policy_,
-            .memory_ = options.memory_,
-            .max_native_memory_bytes_ = options.max_native_memory_bytes_,
-            .receive_frame_metadata_ = options.receive_frame_metadata_,
-        } {
-        if constexpr (std::same_as<options_type, http2_client_options>) {
-            value_.enable_push_ = options.enable_push_;
-            value_.receive_origin_advertisements_ = options.receive_origin_advertisements_;
-            value_.settings_.enable_connect_protocol_ = 0;
-        } else {
-            value_.settings_.enable_connect_protocol_ = options.enable_connect_protocol_ ? 1U : 0U;
-        }
+http2_connection::http2_connection(const detail::http2_engine_options& options) {
+    const auto& s = options.settings_;
+    if (s.max_non_progress_frames_ == 0) {
+        throw std::invalid_argument("HTTP/2 non-progress frame budget must be positive");
     }
-
-    detail::http2_engine_options value_;
-};
-
-http2_connection::http2_connection(http_connection_role role, const engine_options& wrapped_options) {
-    const auto& options = wrapped_options.value_;
-    detail::validate_http2_engine_options(options);
-    impl_ = std::make_unique<detail::http2_engine>(role, options);
+    if (s.max_concurrent_streams_ == 0 || s.max_concurrent_streams_ > 65536 || s.initial_window_size_ > 0x7fffffffU || s.max_frame_size_ < http2_default_max_frame_size || s.max_frame_size_ > http2_max_frame_size || s.max_header_list_size_ == 0 || !detail::is_valid_http_request_target_policy(s.request_target_policy_)) {
+        throw std::invalid_argument("invalid HTTP/2 local SETTINGS options");
+    }
+    impl_ = std::make_unique<detail::http2_engine>(options);
     impl_->begin_connection();
 }
 
-http2_connection http2_connection::server(http2_server_options options) {
-    return http2_connection(http_connection_role::server, engine_options(options));
+http2_connection http2_connection::server(const http2_server_options& options) {
+    return http2_connection({.role_ = http_connection_role::server, .settings_ = options.settings_, .observers_ = options.observers_, .memory_ = options.memory_, .enable_connect_protocol_ = options.enable_connect_protocol_});
 }
 
-http2_connection http2_connection::client(http2_client_options options) {
-    return http2_connection(http_connection_role::client, engine_options(options));
+http2_connection http2_connection::client(const http2_client_options& options) {
+    return http2_connection({.role_ = http_connection_role::client, .settings_ = options.settings_, .observers_ = options.observers_, .memory_ = options.memory_, .enable_push_ = options.enable_push_, .receive_origin_advertisements_ = options.receive_origin_advertisements_});
 }
 
 http2_connection::~http2_connection() = default;
@@ -714,19 +685,6 @@ http2_output_batch_result http2_output_buffer::drain_batch(std::size_t max_bytes
         segment_offset_ = 0;
     }
     return {http2_output_batch_status::drained, batch_bytes};
-}
-
-void validate_http2_engine_options(const http2_engine_options& options) {
-    if (options.max_non_progress_frames_ == 0) {
-        throw std::invalid_argument("HTTP/2 non-progress frame budget must be positive");
-    }
-    if (options.max_native_memory_bytes_ == 0) {
-        throw std::invalid_argument("HTTP/2 native memory budget must be positive");
-    }
-    const auto& s = options.settings_;
-    if (s.max_concurrent_streams_ == 0 || s.max_concurrent_streams_ > 65536 || s.initial_window_size_ > 0x7fffffffU || s.max_frame_size_ < http2_default_max_frame_size || s.max_frame_size_ > http2_max_frame_size || s.max_header_list_size_ == 0 || !is_valid_http_request_target_policy(options.request_target_policy_)) {
-        throw std::invalid_argument("invalid HTTP/2 local SETTINGS options");
-    }
 }
 
 }  // namespace detail

@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <ctime>
 #include <initializer_list>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -25,6 +24,7 @@
 #include "ruvia/byte_view.h"
 #include "ruvia/http3_observation.h"
 #include "ruvia/http_client_response_head.h"
+#include "ruvia/http_codec_memory.h"
 #include "ruvia/http_connection_advertisement.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_multiplexed_stream.h"
@@ -42,7 +42,6 @@
 namespace ruvia {
 
 class http3_quic_connection;
-class http_codec_memory;
 
 namespace detail {
 class http_c_library_memory;
@@ -226,12 +225,16 @@ private:
     value_type value_;
 };
 
-struct http3_peer_settings final {
+// SETTINGS advertised on the control stream. Local admission limits, DATA
+// ownership and observer state are deliberately not part of this snapshot.
+struct http3_wire_settings final {
     bool enable_connect_protocol_{false};
     bool h3_datagram_{false};
     std::uint64_t max_field_section_size_{UINT64_MAX};
     std::uint64_t qpack_max_dtable_capacity_{0};
     std::uint64_t qpack_blocked_streams_{0};
+
+    [[nodiscard]] friend constexpr bool operator==(const http3_wire_settings&, const http3_wire_settings&) noexcept = default;
 };
 
 // Quarter Stream ID varint prefix for HTTP/3 Datagrams (RFC 9297 §2.1).
@@ -257,42 +260,36 @@ struct http3_stream_output final {
 // Synchronous, non-reentrant callback receiving returned DATA credit.
 using http3_received_data_credit_sink = void (*)(void* context, http_stream_id stream_id, std::size_t bytes) noexcept;
 
-struct http3_server_options final {
+// Role-independent protocol limits and local parsing policy.
+struct http3_settings final {
     std::uint64_t max_field_section_size_{64 * 1024};
     std::size_t max_concurrent_streams_{100};
     std::uint64_t qpack_max_dtable_capacity_{4096};
     std::uint64_t qpack_blocked_streams_{16};
     std::size_t max_stream_output_bytes_{256 * 1024};
-    bool enable_connect_protocol_{false};
     bool enable_h3_datagram_{false};
-    bool own_data_events_{false};
-    borrowed_span<std::string_view> origins_{};
-    http3_received_data_credit_sink received_data_credit_sink_{nullptr};
-    void* received_data_credit_context_{nullptr};
-    http3_frame_observer frame_observer_{nullptr};
-    http3_field_observer field_observer_{nullptr};
-    void* observer_context_{nullptr};
     http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
-    http_codec_memory* memory_{nullptr};
-    std::size_t max_native_memory_bytes_{(std::numeric_limits<std::size_t>::max)()};
+};
+
+struct http3_server_options final {
+    http3_settings settings_{};
+    bool enable_connect_protocol_{false};
+    borrowed_span<std::string_view> origins_{};
+    http3_observers observers_{};
 };
 
 struct http3_client_options final {
-    std::uint64_t max_field_section_size_{64 * 1024};
-    std::size_t max_concurrent_streams_{100};
-    std::uint64_t qpack_max_dtable_capacity_{4096};
-    std::uint64_t qpack_blocked_streams_{16};
-    std::size_t max_stream_output_bytes_{256 * 1024};
-    bool enable_h3_datagram_{false};
+    http3_settings settings_{};
+    http3_observers observers_{};
+};
+
+// Standalone stream-codec policy. A QUIC connection owns its event payloads,
+// returns its own flow-control credit and shares one native allocation budget.
+struct http3_codec_options final {
     bool own_data_events_{false};
     http3_received_data_credit_sink received_data_credit_sink_{nullptr};
     void* received_data_credit_context_{nullptr};
-    http3_frame_observer frame_observer_{nullptr};
-    http3_field_observer field_observer_{nullptr};
-    void* observer_context_{nullptr};
-    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
-    http_codec_memory* memory_{nullptr};
-    std::size_t max_native_memory_bytes_{(std::numeric_limits<std::size_t>::max)()};
+    http_codec_memory_options memory_{};
 };
 
 // Sans-I/O HTTP/3 stream codec backed by nghttp3.
@@ -300,8 +297,8 @@ struct http3_client_options final {
 // drains all events from that read_stream() call.
 class http3_connection final {
 public:
-    [[nodiscard]] static http3_connection client(http3_client_options options = {});
-    [[nodiscard]] static http3_connection server(http3_server_options options = {});
+    [[nodiscard]] static http3_connection client(const http3_client_options& options = {}, const http3_codec_options& codec = {});
+    [[nodiscard]] static http3_connection server(const http3_server_options& options = {}, const http3_codec_options& codec = {});
 
     ~http3_connection();
     http3_connection(const http3_connection&) = delete;
@@ -377,7 +374,8 @@ public:
     http3_transport_result read_datagram(bytes_type&&) = delete;
     http3_transport_result read_datagram(std::initializer_list<std::byte>) = delete;
     [[nodiscard]] std::optional<http3_datagram_prefix> datagram_prefix(http_stream_id stream_id) const noexcept;
-    [[nodiscard]] std::optional<http3_peer_settings> peer_settings() const noexcept;
+    [[nodiscard]] http3_wire_settings local_settings() const noexcept;
+    [[nodiscard]] std::optional<http3_wire_settings> peer_settings() const noexcept;
     [[nodiscard]] bool header_block_in_progress() const noexcept;
     [[nodiscard]] std::uint64_t received_stream_progress() const noexcept;
 
@@ -405,11 +403,11 @@ private:
     void mark_early_data(http_stream_id stream_id);
     void mark_progress_wake_all() noexcept;
     [[nodiscard]] bool can_send_datagram(http_stream_id stream_id) const noexcept;
-    void remember_peer_settings(http3_peer_settings settings) noexcept;
+    void remember_peer_settings(http3_wire_settings settings) noexcept;
     [[nodiscard]] bool events_pending() const noexcept;
     void rethrow_if_failed();
     class impl;
-    http3_connection(http_connection_role role, const detail::http3_engine_options& options, std::uint64_t initial_client_stream_limit, detail::http_c_library_memory* shared_memory = nullptr);
+    http3_connection(const detail::http3_engine_options& options, const http3_codec_options& codec, detail::http_c_library_memory* shared_memory = nullptr);
     std::unique_ptr<impl> impl_;
 };
 

@@ -61,9 +61,9 @@ public:
         std::lock_guard lock(mutex_);
         auto& out = h2_frames_[record.connection_id()];
         const auto& md = record.metadata();
-        if (md.phase_ == ruvia::http2_header_observation_phase::begin) {
+        if (md.phase_ == ruvia::http_field_observation_phase::begin) {
             ++out.begins_;
-        } else if (md.phase_ == ruvia::http2_header_observation_phase::end) {
+        } else if (md.phase_ == ruvia::http_field_observation_phase::end) {
             ++out.ends_;
         } else if (md.name_.starts_with(':')) {
             out.pseudo_names_.emplace_back(md.name_);

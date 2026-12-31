@@ -484,7 +484,7 @@ task<bool> http_client_connection::ensure_connected(client_exchange_deadline_tra
     address_retired_ = false;
 #ifdef RUVIA_ENABLE_HTTP2
     if (protocol_ == protocol_type::http2) {
-        const auto started = co_await http2_.start({.enable_push_ = config.push_.enabled_, .receive_origin_advertisements_ = config.advertisements_.receive_origins_, .request_target_policy_ = config.request_target_policy_}, timeout);
+        const auto started = co_await http2_.start({.settings_ = {.request_target_policy_ = config.request_target_policy_}, .enable_push_ = config.push_.enabled_, .receive_origin_advertisements_ = config.advertisements_.receive_origins_}, timeout);
         switch (started.status_) {
             case http2_client_session_start_status::started:
                 http2_session_requests_ = 0;
