@@ -60,7 +60,7 @@ ruvia::task<void> run_router_lending(asio::io_context& io, ruvia::worker_ref loo
         EXPECT_THROW(routes.install(ruvia::bind_redis("default", redis)), std::invalid_argument);
         EXPECT_THROW(routes.install(ruvia::bind_http_client("default", client)), std::invalid_argument);
         EXPECT_THROW(routes.bind_worker_state(visits), std::invalid_argument);
-        routes.use<ruvia::redis_session_middleware>(ruvia::redis_session_config{.session_ = {.cookie_name_ = "sid"}});
+        routes.use(ruvia::session_middleware(ruvia::redis_session_store_resolver(), ruvia::session_config{.cookie_name_ = "sid"}));
         routes.routes([](ruvia::routes& r) {
             r.add("GET", "/set", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
                 ++c.worker_state<visit_counter>().visits_;

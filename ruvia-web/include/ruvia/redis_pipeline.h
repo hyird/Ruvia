@@ -45,6 +45,13 @@ class redis_subscription;
 class redis_executor;
 class request_io_metrics;
 
+// Retry policy for redis_executor::in_watched_transaction() on WATCH conflict
+// (EXEC returning nil), paralleling db_transaction_options.
+struct redis_watch_options final {
+    std::uint32_t max_retries_{0};
+    timeout_duration retry_delay_{std::chrono::milliseconds(5)};
+};
+
 namespace detail {
 struct redis_executor_access;
 class redis_client_runtime;
@@ -140,6 +147,12 @@ class redis_batch_wire final {
 public:
     void append(redis_owned_command&& command);
     void drain_to(std::string& output, std::string_view suffix = "");
+    void clear() noexcept {
+        tail_.clear();
+        prefix_.clear();
+        count_ = 0;
+        heap_tail_ = false;
+    }
 
     [[nodiscard]] std::size_t size() const noexcept {
         return count_;
@@ -425,6 +438,7 @@ enum class redis_pooled_admission_kind : std::uint8_t {
 [[nodiscard]] redis_pooled_admission_kind classify_redis_pooled_command(std::span<const std::string_view> args);
 void require_bounded_redis_wait(const operation_options& options, const stop_token& host_stop, const char* message);
 void validate_redis_watched_command(std::span<const std::string_view> args);
+void validate_redis_watch_options(const redis_watch_options& options);
 [[nodiscard]] redis_owned_command make_redis_watch_command(std::span<const std::string_view> keys);
 [[nodiscard]] redis_owned_command make_redis_watch_command(std::span<const std::string> keys);
 
@@ -436,14 +450,26 @@ void validate_redis_watched_command(std::span<const std::string_view> args);
     stop_token request_stop,
     request_io_metrics* io_metrics);
 
+[[nodiscard]] task<void> run_redis_direct_pool_script(
+    redis_pool& pool,
+    redis_script script,
+    redis_encoded_script_call call,
+    redis_direct_sink& sink,
+    operation_options options,
+    stop_token request_stop,
+    request_io_metrics* io_metrics);
+
 [[nodiscard]] capability_scope& watched_session_scope(redis_watched_session& session) noexcept;
 [[nodiscard]] task<redis_value> run_redis_watched_session_raw(redis_watched_session& session, redis_owned_command command);
 [[nodiscard]] task<void> run_redis_watched_session_direct(redis_watched_session& session, redis_owned_command command, redis_direct_sink& sink);
+[[nodiscard]] task<std::optional<std::vector<redis_value>>> run_redis_watched_session_exec(redis_watched_session& session, redis_batch_wire commands);
+[[nodiscard]] task<void> run_redis_watched_session_discard(redis_watched_session& session);
 
 [[nodiscard]] task<bool> execute_pool_watched_transaction(
     redis_pool& pool,
     redis_owned_command watch_command,
     function_ref<task<void>(redis_watch_session&)> callback,
+    redis_watch_options watch_options,
     operation_options options,
     stop_token request_stop,
     request_io_metrics* io_metrics);
@@ -458,6 +484,22 @@ template <typename result_type>
     redis_typed_direct_sink<result_type> decoder;
     redis_direct_sink sink(decoder);
     co_await run_redis_direct_pool_command(pool, std::move(command), sink, std::move(options), std::move(request_stop), io_metrics);
+    if constexpr (!std::is_void_v<result_type>) {
+        co_return decoder.take_result();
+    }
+}
+
+template <typename result_type>
+[[nodiscard]] task<result_type> run_direct_redis_script(
+    redis_pool& pool,
+    redis_script script,
+    redis_encoded_script_call call,
+    operation_options options,
+    stop_token request_stop,
+    request_io_metrics* io_metrics) {
+    redis_typed_direct_sink<result_type> decoder;
+    redis_direct_sink sink(decoder);
+    co_await run_redis_direct_pool_script(pool, std::move(script), std::move(call), sink, std::move(options), std::move(request_stop), io_metrics);
     if constexpr (!std::is_void_v<result_type>) {
         co_return decoder.take_result();
     }
@@ -484,6 +526,7 @@ struct redis_watched_task_traits<task<inner_type>> final {
 template <typename fn_type, typename slot_type>
 [[nodiscard]] task<void> invoke_watched_transaction_callback(fn_type& fn, slot_type& inner_result, redis_watch_session& tx) {
     using inner_result_t = typename redis_watched_task_traits<std::invoke_result_t<fn_type&, redis_watch_session&>>::inner_result_type;
+    inner_result.reset();
     if constexpr (std::is_void_v<inner_result_t>) {
         co_await std::invoke(fn, tx);
         inner_result.emplace();
@@ -509,6 +552,7 @@ template <typename fn_type>
     stop_token request_stop,
     request_io_metrics* io_metrics,
     redis_owned_command watch_command,
+    redis_watch_options watch_options,
     fn_type fn) {
     using inner_result_t = typename redis_watched_task_traits<std::invoke_result_t<fn_type&, redis_watch_session&>>::inner_result_type;
     using slot_type = std::optional<std::conditional_t<std::is_void_v<inner_result_t>, std::monostate, inner_result_t>>;
@@ -518,6 +562,7 @@ template <typename fn_type>
         pool,
         std::move(watch_command),
         function_ref<task<void>(redis_watch_session&)>(invoker),
+        std::move(watch_options),
         std::move(options),
         std::move(request_stop),
         io_metrics);
@@ -852,6 +897,11 @@ class redis_batch_decoders final {
 public:
     void push_back(const redis_batch_decoder_entry& entry);
     void pop_back() noexcept;
+    void clear() noexcept {
+        first_ = {};
+        repeated_ = 0;
+        rest_.clear();
+    }
     [[nodiscard]] bool accepts(const void* result_type_key) const noexcept;
 
     [[nodiscard]] std::size_t size() const noexcept {
@@ -912,6 +962,44 @@ template <typename result_type>
     }
 }
 
+template <typename... results_type>
+[[nodiscard]] task<std::optional<std::tuple<redis_batch_slot_t<results_type>...>>> map_optional_redis_batch_tuple(task<std::optional<std::vector<redis_value>>> batch_task, redis_batch_decoders decoders) {
+    auto replies = co_await std::move(batch_task);
+    if (!replies) {
+        co_return std::nullopt;
+    }
+    if (replies->size() != sizeof...(results_type)) {
+        throw redis_error(backend_error_code::protocol_error, "redis batch reply count does not match queued commands");
+    }
+    co_return [&]<std::size_t... indices>(std::index_sequence<indices...>) {
+        return std::tuple<redis_batch_slot_t<results_type>...>{
+            decode_redis_batch_slot<results_type>(decoders[indices], std::move((*replies)[indices]))...,
+        };
+    }(std::index_sequence_for<results_type...>{});
+}
+
+template <typename result_type>
+[[nodiscard]] task<std::optional<std::vector<redis_batch_slot_t<result_type>>>> map_optional_redis_batch_vector(task<std::optional<std::vector<redis_value>>> batch_task, redis_batch_decoders decoders) {
+    using slot_type = redis_batch_slot_t<result_type>;
+    auto replies = co_await std::move(batch_task);
+    if (!replies) {
+        co_return std::nullopt;
+    }
+    if (replies->size() != decoders.size()) {
+        throw redis_error(backend_error_code::protocol_error, "redis batch reply count does not match queued commands");
+    }
+    if constexpr (std::is_same_v<slot_type, redis_value>) {
+        co_return std::move(*replies);
+    } else {
+        std::vector<slot_type> results;
+        results.reserve(replies->size());
+        for (std::size_t index = 0; index < replies->size(); ++index) {
+            results.push_back(decode_redis_batch_slot<result_type>(decoders[index], std::move((*replies)[index])));
+        }
+        co_return results;
+    }
+}
+
 // Typed commands come from redis_command_set; exec() returns their raw replies,
 // while exec_as<...>() and exec_each<...>() run each command's typed decoder.
 template <redis_batch_mode mode>
@@ -922,15 +1010,24 @@ public:
     redis_batch(redis_batch&& other) noexcept;
     redis_batch& operator=(redis_batch&&) = delete;
 
+    [[nodiscard]] std::size_t size() const noexcept {
+        return wire_.size();
+    }
+    [[nodiscard]] bool empty() const noexcept {
+        return wire_.size() == 0;
+    }
+    void clear() noexcept {
+        wire_.clear();
+        decoders_.clear();
+    }
+
     // 非事务 pipeline 接受 WAIT/WAITAOF；其他阻塞命令以及事务内屏障均拒绝。
     // 屏障要求继承的 operation_options 有 timeout_ 或可取消的 stop_token_。
-    redis_batch& command(std::span<const std::string_view> args) & RUVIA_LIFETIMEBOUND;
-    redis_batch&& command(std::span<const std::string_view> args) && RUVIA_LIFETIMEBOUND {
-        command(args);
+    redis_batch& command(argument_list<std::string_view> args) & RUVIA_LIFETIMEBOUND;
+    redis_batch&& command(argument_list<std::string_view> args) && RUVIA_LIFETIMEBOUND {
+        command(args.span());
         return std::move(*this);
     }
-    redis_batch& command(std::initializer_list<std::string_view> args) & = delete;
-    redis_batch&& command(std::initializer_list<std::string_view> args) && = delete;
 
     // Every command owns its arguments before this call returns.
     template <typename... args_type>
@@ -949,12 +1046,12 @@ public:
 
     // Queue EVAL in place: a cache miss must never move a script past a
     // subsequent command or barrier. Script errors stay in their reply slot.
-    redis_batch& eval_script(const redis_script& script, std::span<const std::string_view> keys = {}, std::span<const std::string_view> args = {}) & RUVIA_LIFETIMEBOUND
+    redis_batch& eval_script(const redis_script& script, argument_list<std::string_view> keys = {}, argument_list<std::string_view> args = {}) & RUVIA_LIFETIMEBOUND
         requires(mode == redis_batch_mode::pipeline);
-    redis_batch&& eval_script(const redis_script& script, std::span<const std::string_view> keys = {}, std::span<const std::string_view> args = {}) && RUVIA_LIFETIMEBOUND
+    redis_batch&& eval_script(const redis_script& script, argument_list<std::string_view> keys = {}, argument_list<std::string_view> args = {}) && RUVIA_LIFETIMEBOUND
         requires(mode == redis_batch_mode::pipeline)
     {
-        eval_script(script, keys, args);
+        eval_script(script, keys.span(), args.span());
         return std::move(*this);
     }
 
@@ -1038,7 +1135,8 @@ using redis_pipeline = detail::redis_batch<detail::redis_batch_mode::pipeline>;
 using redis_transaction = detail::redis_batch<detail::redis_batch_mode::transaction>;
 
 // Queued write buffer for an optimistic WATCH transaction. Every command is
-// flushed inside MULTI ... EXEC after the user callback completes.
+// flushed inside MULTI ... EXEC either via explicit `tx.exec()` / `exec_as()` /
+// `exec_each()` or automatically when the callback returns.
 class redis_watch_queue final : public redis_command_set<redis_watch_queue> {
 public:
     redis_watch_queue(const redis_watch_queue&) = delete;
@@ -1046,8 +1144,7 @@ public:
     redis_watch_queue(redis_watch_queue&&) = delete;
     redis_watch_queue& operator=(redis_watch_queue&&) = delete;
 
-    redis_watch_queue& command(std::span<const std::string_view> args) & RUVIA_LIFETIMEBOUND;
-    redis_watch_queue& command(std::initializer_list<std::string_view> args) & = delete;
+    redis_watch_queue& command(argument_list<std::string_view> args) & RUVIA_LIFETIMEBOUND;
 
     template <typename... args_type>
         requires redis_argument_pack<args_type...>
@@ -1062,6 +1159,10 @@ public:
     [[nodiscard]] std::size_t size() const noexcept {
         return commands_.size();
     }
+    void clear() noexcept {
+        commands_.clear();
+        decoders_.clear();
+    }
 
 private:
     friend class redis_watch_session;
@@ -1074,22 +1175,27 @@ private:
         active_ = false;
     }
 
-    redis_watch_queue& append_owned(detail::redis_owned_command&& command);
+    redis_watch_queue& append_owned(detail::redis_owned_command&& command, detail::redis_batch_decoder_entry decoder);
 
     template <typename result_type>
-    redis_watch_queue& issue(detail::redis_owned_command&& command, detail::redis_typed_decoder<result_type>) {
+    redis_watch_queue& issue(detail::redis_owned_command&& command, detail::redis_typed_decoder<result_type> decoder) {
+        using slot_type = detail::redis_batch_slot_t<result_type>;
         require_ready();
-        return append_owned(std::move(command));
+        return append_owned(std::move(command), detail::redis_batch_decoder_entry{type_key<slot_type>(), decoder.decode_slot_});
     }
 
     detail::redis_batch_wire commands_;
+    detail::redis_batch_decoders decoders_;
     bool active_{true};
 };
 
 // Connection-pinned optimistic WATCH transaction handle passed to
 // `redis_executor::in_watched_transaction()`. Commands invoked directly on `*this`
 // execute immediately on the WATCH-bound physical connection; commands queued
-// via `queue()` execute atomically inside `MULTI ... EXEC` upon return.
+// via `queue()` execute atomically inside `MULTI ... EXEC` when `exec()` /
+// `exec_as()` / `exec_each()` is awaited (returning the EXEC replies or
+// `std::nullopt` on WATCH conflict), or automatically on return if neither
+// `exec*()` nor `discard()` was called.
 class redis_watch_session final : public redis_command_set<redis_watch_session> {
 public:
     redis_watch_session(const redis_watch_session&) = delete;
@@ -1103,18 +1209,17 @@ public:
 
     template <typename result_type = redis_value>
         requires(std::same_as<result_type, redis_value> || redis_direct_unpackable<result_type>)
-    [[nodiscard]] task<result_type> command(std::span<const std::string_view> args) & RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] task<result_type> command(argument_list<std::string_view> args) & RUVIA_LIFETIMEBOUND {
         auto& session = require_session();
-        detail::validate_redis_watched_command(args);
-        auto owned = detail::make_owned_redis_command(args);
+        const auto span = args.span();
+        detail::validate_redis_watched_command(span);
+        auto owned = detail::make_owned_redis_command(span);
         if constexpr (std::same_as<result_type, redis_value>) {
             return detail::watched_session_scope(session).attach(detail::run_redis_watched_session_raw(session, std::move(owned)));
         } else {
             return detail::watched_session_scope(session).attach(detail::run_direct_watched_command<result_type>(session, std::move(owned)));
         }
     }
-    template <typename result_type = redis_value>
-    task<result_type> command(std::initializer_list<std::string_view> args) & = delete;
 
     template <typename result_type = redis_value, typename... args_type>
         requires((std::same_as<result_type, redis_value> || redis_direct_unpackable<result_type>) && redis_argument_pack<args_type...>)
@@ -1122,6 +1227,56 @@ public:
         const std::string_view views[]{std::string_view(args)...};
         return command<result_type>(std::span<const std::string_view>(views));
     }
+
+    // Atomically executes all commands queued in `queue()` inside MULTI ... EXEC.
+    // Returns the EXEC reply array on commit, or std::nullopt if WATCH aborted
+    // the transaction due to concurrent key modification.
+    [[nodiscard]] task<std::optional<std::vector<redis_value>>> exec() & RUVIA_LIFETIMEBOUND;
+
+    // Atomically executes `queue()` and decodes each EXEC reply into a
+    // heterogeneous tuple; returns std::nullopt on WATCH conflict.
+    template <typename... results_type>
+    [[nodiscard]] task<std::optional<std::tuple<redis_batch_slot_t<results_type>...>>> exec_as() & RUVIA_LIFETIMEBOUND {
+        auto& session = require_session();
+        if (queue_.decoders_.size() != sizeof...(results_type)) {
+            throw std::invalid_argument("redis watched transaction command count does not match exec_as arity");
+        }
+        bool matched = true;
+        [&]<std::size_t... indices>(std::index_sequence<indices...>) {
+            ((matched = matched && (std::is_same_v<redis_batch_slot_t<results_type>, redis_value> || queue_.decoders_[indices].result_type_key_ == type_key<redis_batch_slot_t<results_type>>())), ...);
+        }(std::index_sequence_for<results_type...>{});
+        if (!matched) {
+            throw std::invalid_argument("redis watched transaction command result type does not match exec_as");
+        }
+        auto commands = std::exchange(queue_.commands_, {});
+        auto decoders = std::exchange(queue_.decoders_, {});
+        settle();
+        auto raw_exec = detail::run_redis_watched_session_exec(session, std::move(commands));
+        return detail::watched_session_scope(session).attach(detail::map_optional_redis_batch_tuple<results_type...>(std::move(raw_exec), std::move(decoders)));
+    }
+
+    // Atomically executes a homogeneous `queue()` and decodes every EXEC reply
+    // as `result_type`; returns std::nullopt on WATCH conflict.
+    template <typename result_type>
+    [[nodiscard]] task<std::optional<std::vector<redis_batch_slot_t<result_type>>>> exec_each() & RUVIA_LIFETIMEBOUND {
+        using slot_type = redis_batch_slot_t<result_type>;
+        auto& session = require_session();
+        if constexpr (!std::is_same_v<slot_type, redis_value>) {
+            if (!queue_.decoders_.accepts(type_key<slot_type>())) {
+                throw std::invalid_argument("redis watched transaction command result type does not match exec_each");
+            }
+        }
+        auto commands = std::exchange(queue_.commands_, {});
+        auto decoders = std::exchange(queue_.decoders_, {});
+        settle();
+        auto raw_exec = detail::run_redis_watched_session_exec(session, std::move(commands));
+        return detail::watched_session_scope(session).attach(detail::map_optional_redis_batch_vector<result_type>(std::move(raw_exec), std::move(decoders)));
+    }
+
+    // Clears `queue()` and sends UNWATCH without committing. The enclosing
+    // `in_watched_transaction` will not retry a discarded transaction and
+    // returns `false` / `std::nullopt`.
+    [[nodiscard]] task<void> discard() & RUVIA_LIFETIMEBOUND;
 
 private:
     friend class detail::redis_pool;
@@ -1131,6 +1286,10 @@ private:
         session_(&session) {}
 
     [[nodiscard]] detail::redis_watched_session& require_session() const;
+    void settle() noexcept {
+        settled_ = true;
+        queue_.invalidate();
+    }
     void invalidate() noexcept {
         session_ = nullptr;
         queue_.invalidate();
@@ -1144,6 +1303,7 @@ private:
 
     detail::redis_watched_session* session_{nullptr};
     redis_watch_queue queue_{};
+    bool settled_{false};
 };
 
 }  // namespace ruvia

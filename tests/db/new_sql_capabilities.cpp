@@ -881,6 +881,68 @@ TEST(NewSqlCapabilities, LivePostgreSqlStreamStartErrorAndWriteInvalidation) {
         }
     });
 }
+
+TEST(NewSqlCapabilities, PgListenBindsExecutorConfigScopeAndBoundsReceive) {
+    test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false, test::backend_startup_peer::after_startup::reaccept, {}, 4);
+    auto config = peer.config();
+    config.read_timeout_ = std::nullopt;
+    test::run_on_loop([&config](const worker_ref& loop, const worker_ref& worker) -> task<void> {
+        db_client client(loop, config);
+        co_await client.connect();
+        const auto db = client.executor();
+
+        // Unbounded pg_listen() when stop_token is no longer stoppable and no timeout is set is rejected (matching redis.subscription()).
+        stop_token unstoppable;
+        {
+            stop_source dead;
+            unstoppable = dead.token();
+        }
+        EXPECT_THROW((void)pg_listen(db, {.stop_token_ = unstoppable}), std::invalid_argument);
+
+        // Standalone pg_listener::receive() without stop_token, operation timeout, or read_timeout_ is rejected.
+        {
+            pg_listener standalone(loop, config);
+            co_await standalone.connect();
+            EXPECT_THROW((void)co_await standalone.receive(), std::invalid_argument);
+            standalone.close();
+        }
+
+        // Bound stop_token ends receive() cleanly with std::nullopt (matching redis_subscription::read()).
+        {
+            stop_source bound_stop;
+            auto listener = pg_listen(db, {.stop_token_ = bound_stop.token()});
+            co_await listener.connect();
+            task_group group(worker);
+            bool ended_cleanly = false;
+            const auto wait_receive = [&listener, &ended_cleanly]() -> task<void> {
+                const auto msg = co_await listener.receive();
+                ended_cleanly = !msg.has_value();
+            };
+            group.spawn(wait_receive());
+            bound_stop.request_stop();
+            co_await group.join();
+            EXPECT_TRUE(ended_cleanly);
+            EXPECT_FALSE(listener.connected());
+        }
+
+        // Expiring the db_client capability scope retires pg_listen() listeners cleanly.
+        {
+            stop_source bound_stop;
+            auto listener = pg_listen(db, {.stop_token_ = bound_stop.token()});
+            co_await listener.connect();
+            EXPECT_TRUE(listener.connected());
+            co_await client.shutdown();
+            EXPECT_FALSE(listener.connected());
+            EXPECT_FALSE((co_await listener.receive()).has_value());
+            try {
+                co_await listener.connect();
+                ADD_FAILURE() << "expired pg_listen reopened";
+            } catch (const db_error& err) {
+                EXPECT_EQ(err.code(), backend_error_code::closing);
+            }
+        }
+    });
+}
 #endif
 
 }  // namespace new_sql_capabilities_test

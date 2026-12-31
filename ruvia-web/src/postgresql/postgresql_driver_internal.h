@@ -10,9 +10,28 @@
 #include <libpq-fe.h>
 
 #include "postgresql/postgresql_driver.h"
+#include "ruvia/capability_scope.h"
+#include "ruvia/operation_options.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/worker_ref.h"
+#include "sql/execution/db_config_storage.h"
 #include "sql/execution/db_pool.h"
 
+namespace ruvia {
+class db_executor;
+}  // namespace ruvia
+
 namespace ruvia::detail {
+
+struct pg_listener_binding final {
+    worker_ref worker_;
+    db_config_storage config_;
+    capability_scope* scope_{nullptr};
+    operation_options options_{};
+    stop_token request_stop_{};
+};
+
+[[nodiscard]] pg_listener_binding make_pg_listener_binding(const db_executor& executor, operation_options options);
 
 using postgresql_pool = db_pool<postgresql_driver>;
 

@@ -7,6 +7,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -18,7 +19,6 @@
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
-#include "ruvia/capability_scope.h"
 #include "ruvia/data_common.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/lifetimebound.h"
@@ -30,12 +30,37 @@
 #include "ruvia/timeout_duration.h"
 
 namespace ruvia {
-enum class redis_index_kind : std::uint8_t;
 enum class redis_search_mode : std::uint8_t;
 struct redis_find_options;
 struct redis_write_options;
-struct redis_repository_config;
 class redis_write_result;
+
+// One 1-based page returned by redis_repository::page().
+template <typename entity_type>
+struct redis_page final {
+    model_array<entity_type> items_{};
+    std::uint64_t total_{0};
+    std::uint64_t page_{1};
+    std::uint64_t page_size_{20};
+
+    [[nodiscard]] std::uint64_t total_pages() const noexcept {
+        return page_size_ == 0 || total_ == 0 ? 0 : 1 + (total_ - 1) / page_size_;
+    }
+    [[nodiscard]] bool has_next() const noexcept {
+        return page_ < total_pages();
+    }
+    [[nodiscard]] bool has_prev() const noexcept {
+        return page_ > 1;
+    }
+};
+
+// Optional runtime overrides when opening a redis_repository<Entity>.
+// When `index_name_` is empty, the compile-time index name from
+// RUVIA_REDIS_INDEX(...) or "<prefix>:idx" is used.
+struct redis_repository_options final {
+    std::string index_name_{};
+};
+
 }  // namespace ruvia
 
 namespace ruvia::detail {
@@ -63,32 +88,8 @@ void redis_orm_status_result(redis_value&& reply);
 [[nodiscard]] std::uint64_t redis_orm_count_result(redis_value&& reply);
 [[nodiscard]] bool redis_orm_exists_result(redis_value&& reply);
 
-struct redis_index_definition final {
-    std::string_view column_;  // The matched name in the entity's static column table.
-    redis_index_kind kind_{};
-    bool sortable_{false};
-};
-
-// A repository's validated storage and index layout. Only
-// normalize_redis_mapping builds one, so every index column exists, is a safe
-// identifier outside the reserved __ruvia_ namespace, is unique, and has an
-// index kind that fits its value kind. `columns_` views the entity's static
-// schema; `prefix_` is the redis_entity_base key prefix that binds predicates and
-// names the index `<prefix_>:idx`; `storage_prefix_` is the escaped prefix plus ':'.
-// `column_index_kinds_[i]` is the index kind of `columns_[i]` (none when the
-// column is not indexed).
-struct redis_mapping final {
-    std::span<const redis_column_info> columns_;
-    std::string prefix_;
-    std::string storage_prefix_;
-    std::vector<redis_index_definition> indexes_;
-    std::vector<redis_index_kind> column_index_kinds_;
-};
-
-// `columns` must be the entity's static descriptor table.
-[[nodiscard]] redis_mapping normalize_redis_mapping(std::span<const redis_column_info> columns, std::string_view prefix, const redis_repository_config& config);
-
 [[nodiscard]] std::size_t redis_projection_column(std::span<const redis_column_info> columns, std::string_view name);
+void validate_redis_index_override(std::string_view index_name);
 
 // Traverses an FT.SEARCH RESP2 or RESP3 outer envelope, invoking `on_document`
 // once per non-expired document with its key, field container pointer (null
@@ -96,28 +97,11 @@ struct redis_mapping final {
 using redis_search_document_visitor = function_ref<void(std::string_view key, redis_value* fields, std::size_t document_count)>;
 [[nodiscard]] std::uint64_t walk_redis_search_reply(redis_value& reply, redis_search_document_visitor on_document);
 
-class redis_search_mapping_core final {
-public:
-    explicit redis_search_mapping_core(redis_mapping&& mapping) noexcept :
-        mapping_(std::move(mapping)) {}
-    redis_search_mapping_core(const redis_search_mapping_core& other);
-    redis_search_mapping_core(redis_search_mapping_core&&) noexcept = default;
-    redis_search_mapping_core& operator=(const redis_search_mapping_core& other);
-    redis_search_mapping_core& operator=(redis_search_mapping_core&& other) noexcept;
-
-    void require_valid() const;
-    [[nodiscard]] const redis_mapping& mapping() const noexcept {
-        return mapping_;
-    }
-    [[nodiscard]] redis_compiled_command compile_find(const redis_find_options& options, redis_search_mode mode) const;
-    [[nodiscard]] std::vector<std::string> compile_search(const redis_find_options& options, redis_search_mode mode, std::span<std::uint8_t> projection) const;
-    [[nodiscard]] redis_compiled_command compile_create_index() const;
-    [[nodiscard]] redis_compiled_command compile_drop_index() const;
-
-private:
-    void swap(redis_search_mapping_core& other) noexcept;
-
-    redis_mapping mapping_;
+struct redis_orm_command_access final {
+    [[nodiscard]] static redis_compiled_command compile_find(const redis_entity_runtime_meta& meta, const redis_find_options& options, redis_search_mode mode, std::string_view index_name_override = {});
+    [[nodiscard]] static std::vector<std::string> compile_search(const redis_entity_runtime_meta& meta, const redis_find_options& options, redis_search_mode mode, std::span<std::uint8_t> projection, std::string_view index_name_override = {});
+    [[nodiscard]] static redis_compiled_command compile_create_index(const redis_entity_runtime_meta& meta, std::string_view index_name_override = {});
+    [[nodiscard]] static redis_compiled_command compile_drop_index(const redis_entity_runtime_meta& meta, std::string_view index_name_override = {});
 };
 
 template <typename entity_type>
@@ -159,7 +143,7 @@ struct redis_map_hmget final {
 
 template <typename entity_type>
 struct redis_map_search final {
-    std::string storage_prefix_;  // The cold search can outlive the borrowed mapping.
+    std::string_view storage_prefix_{redis_entity_meta<entity_type>.storage_prefix_};
     std::optional<redis_projection_mask<entity_type>> projected_mask_{};
 
     std::pair<model_array<entity_type>, std::uint64_t> operator()(redis_value&& reply) const {
@@ -202,6 +186,23 @@ struct redis_map_first final {
     }
 };
 
+template <typename entity_type>
+struct redis_map_page final {
+    redis_map_search<entity_type> search_;
+    std::uint64_t page_{1};
+    std::uint64_t page_size_{20};
+
+    redis_page<entity_type> operator()(redis_value&& reply) const {
+        auto [items, total] = search_(std::move(reply));
+        return redis_page<entity_type>{
+            .items_ = std::move(items),
+            .total_ = total,
+            .page_ = page_,
+            .page_size_ = page_size_,
+        };
+    }
+};
+
 }  // namespace ruvia::detail
 
 namespace ruvia {
@@ -209,7 +210,8 @@ namespace ruvia {
 // FT.SEARCH always returns one page (`LIMIT offset num`, default `0 10`):
 // https://redis.io/docs/latest/commands/ft.search/
 // With `limit_` unset, find() and find_and_count() return the first
-// redis_find_default_limit matches after `offset_`; page with offset_ / limit_.
+// redis_find_default_limit matches after `offset_`; page with offset_ / limit_
+// or redis_repository::page().
 inline constexpr std::uint64_t redis_find_default_limit = 100;
 
 // Redis filters, projection and pagination.
@@ -221,77 +223,29 @@ struct redis_find_options final {
     std::optional<query_row_count> limit_{};
 };
 
-enum class redis_index_kind : std::uint8_t {
-    none,
-    tag,
-    text,
-    numeric,
-};
-
-struct redis_index_config final {
-    borrowed_text column_{};
-    redis_index_kind kind_{redis_index_kind::tag};
-    bool sortable_{false};
-};
-
-// RediSearch index settings. The key prefix comes only from redis_entity_base.
-struct redis_repository_config final {
-    std::vector<redis_index_config> indexes_{};
-};
-
 enum class redis_search_mode : std::uint8_t {
     rows,
     first,
     count,
 };
 
-// Validated, owning schema configuration bound to one entity type at compile
-// time; no connection or worker is required. Entities live in hashes
-// `<escaped-prefix>:<id>` indexed by `<prefix>:idx`. Build one per entity at
-// startup and pass it to redis_executor::repository(mapping).
-template <typename entity_type>
-class redis_search_mapping final {
-    static_assert(redis_entity<entity_type>, "Redis search mappings require a RUVIA_MODEL with RUVIA_REDIS_PREFIX(...)");
+// Offline RediSearch command compilers derived directly from compile-time
+// RUVIA_MODEL metadata (RUVIA_REDIS_PREFIX, RUVIA_REDIS_INDEX,
+// RUVIA_REDIS_TAG/TEXT/NUMERIC/SORTABLE/FIELD). No connection is required.
+template <redis_entity entity_type>
+[[nodiscard]] redis_compiled_command compile_redis_find(const redis_find_options& options = {}, redis_search_mode mode = redis_search_mode::rows, std::string_view index_name_override = {}) {
+    return detail::redis_orm_command_access::compile_find(detail::redis_entity_meta<entity_type>, options, mode, index_name_override);
+}
 
-public:
-    // Each index column must be a unique, identifier-named entity column whose
-    // type fits the index kind; violations throw std::invalid_argument.
-    explicit redis_search_mapping(const redis_repository_config& config = {}) :
-        core_(detail::normalize_redis_mapping(detail::redis_query_columns<entity_type>, redis_key_prefix<entity_type>(), config)) {}
+template <redis_entity entity_type>
+[[nodiscard]] redis_compiled_command compile_redis_create_index(std::string_view index_name_override = {}) {
+    return detail::redis_orm_command_access::compile_create_index(detail::redis_entity_meta<entity_type>, index_name_override);
+}
 
-    [[nodiscard]] static redis_search_mapping create(const redis_repository_config& config = {}) {
-        return redis_search_mapping(config);
-    }
-
-    redis_search_mapping(const redis_search_mapping&) = default;
-    redis_search_mapping(redis_search_mapping&&) noexcept = default;
-    redis_search_mapping& operator=(const redis_search_mapping&) = default;
-    redis_search_mapping& operator=(redis_search_mapping&&) noexcept = default;
-
-    // rows uses limit_ or redis_find_default_limit; first caps that page at one.
-    // count validates all options but counts all matches, ignoring pagination.
-    // Commands own all arguments independently of this mapping.
-    [[nodiscard]] redis_compiled_command compile_find(const redis_find_options& options = {}, redis_search_mode mode = redis_search_mode::rows) const {
-        return core_.compile_find(options, mode);
-    }
-    [[nodiscard]] redis_compiled_command compile_create_index() const {
-        return core_.compile_create_index();
-    }
-    // Drops only the index, never its documents.
-    [[nodiscard]] redis_compiled_command compile_drop_index() const {
-        return core_.compile_drop_index();
-    }
-
-private:
-    template <typename>
-    friend class redis_repository;
-
-    [[nodiscard]] const detail::redis_search_mapping_core& core() const noexcept {
-        return core_;
-    }
-
-    detail::redis_search_mapping_core core_;
-};
+template <redis_entity entity_type>
+[[nodiscard]] redis_compiled_command compile_redis_drop_index(std::string_view index_name_override = {}) {
+    return detail::redis_orm_command_access::compile_drop_index(detail::redis_entity_meta<entity_type>, index_name_override);
+}
 
 // Omitted expiration preserves an existing TTL; new entities are persistent.
 struct redis_write_options final {
@@ -361,22 +315,29 @@ template <typename pk_value_type, typename id_type>
 
 }  // namespace detail
 
+// Copyable Redis entity repository aligned with `db_repository<entity_type>`.
+// All hash prefix, field mapping, and RediSearch index metadata are generated
+// at compile time from `entity_type`'s `RUVIA_MODEL` declaration.
 template <typename entity_type>
 class redis_repository final {
     static_assert(redis_entity<entity_type>, "Redis repositories require a RUVIA_MODEL with RUVIA_REDIS_PREFIX(...)");
     using pk_value_type = detail::redis_primary_key_value_t<entity_type>;
 
 public:
-    redis_repository(const redis_repository&) = delete;
-    redis_repository& operator=(const redis_repository&) = delete;
+    explicit redis_repository(const redis_executor& executor, redis_repository_options options = {}) :
+        executor_(executor),
+        index_name_override_(std::move(options.index_name_)) {
+        executor_.registration_.require_active();
+        if (!index_name_override_.empty()) {
+            detail::validate_redis_index_override(index_name_override_);
+        }
+    }
 
-    // A repository is tied to its worker operation scope; moving it transfers
-    // its value registration and the borrowed mapping.
-    redis_repository(redis_repository&& other) noexcept :
-        executor_(other.executor_),
-        mapping_(std::exchange(other.mapping_, nullptr)),
-        registration_(std::move(other.registration_), *this) {}
+    redis_repository(const redis_repository&) = default;
+    redis_repository& operator=(const redis_repository&) = delete;
+    redis_repository(redis_repository&&) noexcept = default;
     redis_repository& operator=(redis_repository&&) = delete;
+    ~redis_repository() = default;
 
     [[nodiscard]] task<redis_write_result> insert(const entity_type& entity, redis_write_options options = {}) const {
         detail::redis_scalar_scratch_type id_scratch;
@@ -426,7 +387,7 @@ public:
         const bool plain = !options.order_.has_value() && !options.offset_ && !options.limit_;
         if (plain) {
             detail::redis_scalar_scratch_type id_scratch;
-            if (const auto id = detail::redis_primary_key(mapping(), options.where_, id_scratch)) {
+            if (const auto id = detail::redis_primary_key(meta(), options.where_, id_scratch)) {
                 return fetch_by_encoded_id(*id, options.select_.view());
             }
         }
@@ -434,25 +395,46 @@ public:
         auto args = search_args(options, redis_search_mode::first, mapper.search_);
         return executor_.template command_mapped<std::optional<entity_type>>(std::move(args), std::move(mapper));
     }
+
     [[nodiscard]] task<std::pair<model_array<entity_type>, std::uint64_t>> find_and_count(const redis_find_options& options = {}) const {
         detail::redis_map_search<entity_type> mapper;
         auto args = search_args(options, redis_search_mode::rows, mapper);
         return executor_.template command_mapped<std::pair<model_array<entity_type>, std::uint64_t>>(std::move(args), std::move(mapper));
     }
 
+    // 1-based pagination helper over FT.SEARCH (matching db_repository::page()).
+    // Throws std::invalid_argument if page_number == 0, page_size == 0, or offset overflows.
+    [[nodiscard]] task<redis_page<entity_type>> page(std::uint64_t page_number, std::uint64_t page_size, redis_find_options options = {}) const {
+        if (page_number == 0 || page_size == 0) {
+            throw std::invalid_argument("repository page() requires page_number >= 1 and page_size >= 1");
+        }
+        if (page_number - 1 > (std::numeric_limits<std::uint64_t>::max)() / page_size) {
+            throw std::invalid_argument("repository page() offset overflows");
+        }
+        options.offset_ = query_row_count((page_number - 1) * page_size);
+        options.limit_ = query_row_count(page_size);
+        detail::redis_map_page<entity_type> mapper{
+            .search_ = {},
+            .page_ = page_number,
+            .page_size_ = page_size,
+        };
+        auto args = search_args(options, redis_search_mode::rows, mapper.search_);
+        return executor_.template command_mapped<redis_page<entity_type>>(std::move(args), std::move(mapper));
+    }
+
     [[nodiscard]] task<std::uint64_t> count(const redis_find_options& options = {}) const {
-        return executor_.template command_mapped<std::uint64_t>(search_mapping().compile_find(options, redis_search_mode::count).take_arguments(), detail::redis_orm_count_result);
+        return executor_.template command_mapped<std::uint64_t>(compile_find(options, redis_search_mode::count).take_arguments(), detail::redis_orm_count_result);
     }
 
     [[nodiscard]] task<bool> exists(const redis_find_options& options = {}) const {
         if (!options.order_.has_value() && !options.offset_ && !options.limit_) {
             detail::redis_scalar_scratch_type id_scratch;
-            if (const auto id = detail::redis_primary_key(mapping(), options.where_, id_scratch)) {
-                const auto key = detail::redis_entity_key(mapping().storage_prefix_, *id);
+            if (const auto id = detail::redis_primary_key(meta(), options.where_, id_scratch)) {
+                const auto key = detail::redis_entity_key(meta().storage_prefix_, *id);
                 return executor_.exists(key);
             }
         }
-        return executor_.template command_mapped<bool>(search_mapping().compile_find(options, redis_search_mode::count).take_arguments(), detail::redis_orm_exists_result);
+        return executor_.template command_mapped<bool>(compile_find(options, redis_search_mode::count).take_arguments(), detail::redis_orm_exists_result);
     }
 
     template <typename id_type>
@@ -471,7 +453,7 @@ public:
         requires redis_primary_key_id<id_type, pk_value_type>
     [[nodiscard]] task<bool> expire_by_id(const id_type& id, timeout_duration ttl) const {
         detail::redis_scalar_scratch_type id_scratch;
-        const auto key = detail::redis_entity_key(mapping().storage_prefix_, detail::encode_redis_primary_key_id<pk_value_type>(id, id_scratch));
+        const auto key = detail::redis_entity_key(meta().storage_prefix_, detail::encode_redis_primary_key_id<pk_value_type>(id, id_scratch));
         return executor_.expire(key, ttl);
     }
 
@@ -479,75 +461,72 @@ public:
         requires redis_primary_key_id<id_type, pk_value_type>
     [[nodiscard]] task<redis_ttl> ttl_by_id(const id_type& id) const {
         detail::redis_scalar_scratch_type id_scratch;
-        const auto key = detail::redis_entity_key(mapping().storage_prefix_, detail::encode_redis_primary_key_id<pk_value_type>(id, id_scratch));
+        const auto key = detail::redis_entity_key(meta().storage_prefix_, detail::encode_redis_primary_key_id<pk_value_type>(id, id_scratch));
         return executor_.pttl(key);
     }
 
-    // Physical Redis storage key prefix (e.g. "users:") and exact physical key
-    // for an entity ID, for callers composing atomic Lua scripts alongside ORM.
+    // Physical Redis storage key prefix (e.g. "users:"), effective RediSearch
+    // index name, and exact physical key for an entity ID.
     [[nodiscard]] std::string_view key_prefix() const& RUVIA_LIFETIMEBOUND {
-        return mapping().storage_prefix_;
+        executor_.registration_.require_active();
+        return meta().storage_prefix_;
     }
     std::string_view key_prefix() const&& = delete;
+
+    [[nodiscard]] std::string_view index_name() const& RUVIA_LIFETIMEBOUND {
+        executor_.registration_.require_active();
+        return index_name_override_.empty() ? meta().default_index_name_ : std::string_view(index_name_override_);
+    }
+    std::string_view index_name() const&& = delete;
 
     template <typename id_type>
         requires redis_primary_key_id<id_type, pk_value_type>
     [[nodiscard]] std::string entity_key(const id_type& id) const {
-        registration_.require_active();
+        executor_.registration_.require_active();
         detail::redis_scalar_scratch_type id_scratch;
-        return detail::redis_entity_key(mapping().storage_prefix_, detail::encode_redis_primary_key_id<pk_value_type>(id, id_scratch));
+        return detail::redis_entity_key(meta().storage_prefix_, detail::encode_redis_primary_key_id<pk_value_type>(id, id_scratch));
+    }
+
+    [[nodiscard]] redis_compiled_command compile_find(const redis_find_options& options = {}, redis_search_mode mode = redis_search_mode::rows) const {
+        return detail::redis_orm_command_access::compile_find(meta(), options, mode, index_name_override_);
+    }
+
+    [[nodiscard]] redis_compiled_command compile_create_index() const {
+        return detail::redis_orm_command_access::compile_create_index(meta(), index_name_override_);
+    }
+
+    [[nodiscard]] redis_compiled_command compile_drop_index() const {
+        return detail::redis_orm_command_access::compile_drop_index(meta(), index_name_override_);
     }
 
     // Explicit schema management. Repository acquisition never creates an
     // index, and an existing index is reported by Redis.
     [[nodiscard]] task<void> create_index() const {
-        return executor_.template command_mapped<void>(search_mapping().compile_create_index().take_arguments(), detail::redis_orm_status_result);
+        return executor_.template command_mapped<void>(compile_create_index().take_arguments(), detail::redis_orm_status_result);
     }
 
     [[nodiscard]] task<void> drop_index() const {
-        return executor_.template command_mapped<void>(search_mapping().compile_drop_index().take_arguments(), detail::redis_orm_status_result);
+        return executor_.template command_mapped<void>(compile_drop_index().take_arguments(), detail::redis_orm_status_result);
     }
 
 private:
     friend class redis_executor;
 
-    redis_repository(const redis_executor& executor_value, const redis_search_mapping<entity_type>& mapping_value) :
-        executor_(executor_value),
-        mapping_(&mapping_value.core()),
-        registration_(executor_value.registration_.scope(), *this) {
-        mapping_->require_valid();
-    }
-
-    [[nodiscard]] const detail::redis_search_mapping_core& search_mapping() const {
-        if (mapping_ == nullptr) {
-            throw std::logic_error("Redis repository has expired");
-        }
-        return *mapping_;
-    }
-
-    [[nodiscard]] const detail::redis_mapping& mapping() const {
-        return search_mapping().mapping();
-    }
-
-    void expire_capability() noexcept {
-        mapping_ = nullptr;
+    [[nodiscard]] static constexpr const detail::redis_entity_runtime_meta& meta() noexcept {
+        return detail::redis_entity_meta<entity_type>;
     }
 
     [[nodiscard]] std::vector<std::string> search_args(const redis_find_options& options, redis_search_mode mode, detail::redis_map_search<entity_type>& mapper) const {
-        const auto& search = search_mapping();
         std::span<std::uint8_t> projection;
         if (!options.select_.empty()) {
             projection = mapper.projected_mask_.emplace();
         }
-        auto args = search.compile_search(options, mode, projection);
-        mapper.storage_prefix_ = search.mapping().storage_prefix_;
-        return args;
+        return detail::redis_orm_command_access::compile_search(meta(), options, mode, projection, index_name_override_);
     }
 
     template <typename field_name_type = std::string_view>
     [[nodiscard]] task<std::optional<entity_type>> fetch_by_encoded_id(std::string_view id, std::span<const field_name_type> select_fields = {}) const {
-        const auto& prefix = mapping().storage_prefix_;
-        auto key = detail::redis_entity_key(prefix, id);
+        auto key = detail::redis_entity_key(meta().storage_prefix_, id);
         using mapper_type = detail::redis_map_hmget<entity_type>;
         constexpr auto& columns = detail::redis_query_columns<entity_type>;
         mapper_type mapper{std::string(id)};
@@ -575,7 +554,7 @@ private:
                 throw std::invalid_argument("duplicate Redis projection field");
             }
             mapper.positions_[index] = static_cast<typename mapper_type::position_type>(mapper.reply_count_);
-            args.emplace_back(field);
+            args.emplace_back(columns[index].name_);
             ++mapper.reply_count_;
         }
         if (mapper.positions_[mapper_type::primary_key] == mapper_type::column_count) {
@@ -585,12 +564,8 @@ private:
         return executor_.template command_mapped<std::optional<entity_type>>(std::move(args), std::move(mapper));
     }
 
-    [[nodiscard]] static task<redis_write_result> empty_write_result() {
-        co_return redis_write_result(0);
-    }
-
     [[nodiscard]] task<redis_write_result> delete_encoded_id(std::string_view id) const {
-        return executor_.template script_mapped<redis_write_result>(detail::redis_orm_delete_script(), detail::make_redis_orm_delete_call(mapping().storage_prefix_, id), detail::redis_orm_delete_result);
+        return executor_.template script_mapped<redis_write_result>(detail::redis_orm_delete_script(), detail::make_redis_orm_delete_call(meta().storage_prefix_, id), detail::redis_orm_delete_result);
     }
 
     enum class write_mode : std::uint8_t {
@@ -613,8 +588,7 @@ private:
     }
 
     [[nodiscard]] task<redis_write_result> write(write_mode mode, std::string_view id, const entity_type& entity, redis_write_options options) const {
-        registration_.require_active();
-        const auto& active_mapping = mapping();
+        executor_.registration_.require_active();
         const auto should_write_column = [&](auto tag) {
             using column_type = decltype(tag);
             if constexpr (column_type::options.primary_key_) {
@@ -626,27 +600,6 @@ private:
             }
         };
 
-        bool has_non_pk_writes = false;
-        if (mode == write_mode::update) {
-            detail::for_each_descriptor<detail::redis_model_columns_t<entity_type>>([&]<typename column_type, std::size_t> {
-                if constexpr (!column_type::options.primary_key_) {
-                    if (should_write_column(column_type{})) {
-                        has_non_pk_writes = true;
-                    }
-                }
-            });
-        }
-        if (mode == write_mode::update && !has_non_pk_writes && !options.ttl_.has_value() && !options.persist_) {
-            using pk_column_type = detail::redis_primary_key_column<entity_type>;
-            if (entity.template has_value<pk_column_type::name>()) {
-                detail::redis_scalar_scratch_type check_scratch;
-                if (detail::encode_redis_scalar(detail::redis_field_direct_value<pk_column_type::name>(entity), check_scratch) != id) {
-                    throw std::invalid_argument("an entity update cannot change its ID");
-                }
-            }
-            return registration_.attach(empty_write_result());
-        }
-
         static constexpr std::size_t required = [] {
             std::size_t count = 0;
             detail::for_each_descriptor<detail::redis_model_columns_t<entity_type>>([&]<typename column_type, std::size_t> {
@@ -656,29 +609,29 @@ private:
             });
             return count;
         }();
-        const auto& column_index_kinds = active_mapping.column_index_kinds_;
+
         std::size_t mutation_arguments = 0;
-        detail::for_each_descriptor<detail::redis_model_columns_t<entity_type>>([&]<typename column_type, std::size_t index> {
+        detail::for_each_descriptor<detail::redis_model_columns_t<entity_type>>([&]<typename column_type, std::size_t> {
             if (should_write_column(column_type{})) {
-                const bool tag_index = column_index_kinds[index] == redis_index_kind::tag;
+                constexpr bool tag_index = column_type::options.index_kind_ == redis_index_kind::tag;
                 mutation_arguments += tag_index ? 6U : 3U;
             }
         });
 
-        detail::redis_orm_write_builder builder(active_mapping.storage_prefix_, id, write_mode_token(mode), options, required, mutation_arguments);
+        detail::redis_orm_write_builder builder(meta().storage_prefix_, id, write_mode_token(mode), options, required, mutation_arguments);
         detail::redis_scalar_scratch_type scalar_scratch;
         builder.append_arg(detail::encode_redis_scalar(required, scalar_scratch));
         detail::for_each_descriptor<detail::redis_model_columns_t<entity_type>>([&]<typename column_type, std::size_t> {
             if constexpr (!column_type::options.nullable_) {
-                builder.append_arg(column_type::name.view());
+                builder.append_arg(column_type::redis_name.view());
             }
         });
 
-        detail::for_each_descriptor<detail::redis_model_columns_t<entity_type>>([&]<typename column_type, std::size_t index> {
+        detail::for_each_descriptor<detail::redis_model_columns_t<entity_type>>([&]<typename column_type, std::size_t> {
             constexpr auto value_kind = detail::redis_column_value_kind<typename column_type::value_type>();
-            const auto field = column_type::name.view();
-            const bool numeric_index = column_index_kinds[index] == redis_index_kind::numeric;
-            const bool tag_index = column_index_kinds[index] == redis_index_kind::tag;
+            const auto field = column_type::redis_name.view();
+            constexpr bool numeric_index = column_type::options.index_kind_ == redis_index_kind::numeric;
+            constexpr bool tag_index = column_type::options.index_kind_ == redis_index_kind::tag;
             if constexpr (column_type::options.primary_key_) {
                 if (mode == write_mode::update && entity.template has_value<column_type::name>() && detail::encode_redis_scalar(detail::redis_field_direct_value<column_type::name>(entity), scalar_scratch) != id) {
                     throw std::invalid_argument("an entity update cannot change its ID");
@@ -705,21 +658,17 @@ private:
     }
 
     redis_executor executor_;
-    const detail::redis_search_mapping_core* mapping_;
-    ::ruvia::capability_registration<&redis_repository::expire_capability> registration_;
+    std::string index_name_override_{};
 };
 
 template <typename entity_type>
-redis_repository<entity_type> redis_executor::repository(const redis_search_mapping<entity_type>& mapping_value RUVIA_LIFETIMEBOUND) const {
-    registration_.require_active();
-    return redis_repository<entity_type>(*this, mapping_value);
+redis_repository<entity_type> redis_executor::repository() const {
+    return redis_repository<entity_type>(*this);
 }
 
 template <typename entity_type>
-redis_repository<entity_type> redis_executor::repository() const {
-    // Immutable after initialization and only read, so every worker shares it.
-    static const redis_search_mapping<entity_type> mapping;
-    return repository(mapping);
+redis_repository<entity_type> redis_executor::repository(redis_repository_options options) const {
+    return redis_repository<entity_type>(*this, std::move(options));
 }
 
 }  // namespace ruvia

@@ -28,18 +28,11 @@
 
 namespace ruvia::examples::redis_orm_example {
 
-RUVIA_MODEL(cached_user, RUVIA_REDIS_PREFIX("users"), RUVIA_REQUIRED_FIELD(id, std::string, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, std::string), RUVIA_REQUIRED_FIELD(age, std::uint32_t));
-
-// Validated once and shared read-only by every worker; repositories borrow it.
-[[nodiscard]] const ruvia::redis_search_mapping<cached_user>& cached_user_mapping() {
-    static const auto mapping = ruvia::redis_search_mapping<cached_user>::create({
-        .indexes_ = {
-            {.column_ = "name", .kind_ = ruvia::redis_index_kind::tag, .sortable_ = true},
-            {.column_ = "age", .kind_ = ruvia::redis_index_kind::numeric},
-        },
-    });
-    return mapping;
-}
+RUVIA_MODEL(cached_user,
+    RUVIA_REDIS_PREFIX("users"),
+    RUVIA_REQUIRED_FIELD(id, std::string, RUVIA_PK),
+    RUVIA_REQUIRED_FIELD(name, std::string, RUVIA_REDIS_TAG, RUVIA_REDIS_SORTABLE),
+    RUVIA_REQUIRED_FIELD(age, std::uint32_t, RUVIA_REDIS_NUMERIC));
 
 RUVIA_MODEL(create_cached_user, RUVIA_REQUIRED_FIELD(id, std::string, RUVIA_MIN_BYTES(1, "id is required"), RUVIA_MAX_BYTES(64, "id is too long")), RUVIA_REQUIRED_FIELD(name, std::string, RUVIA_MIN_BYTES(1, "name is required"), RUVIA_MAX_BYTES(120, "name is too long")), RUVIA_REQUIRED_FIELD(age, std::uint32_t, RUVIA_MAX(130, "age is too large")));
 
@@ -54,7 +47,7 @@ public:
         user_value.set<"id">(request.get<"id">());
         user_value.set<"name">(request.get<"name">());
         user_value.set<"age">(request.get<"age">());
-        auto users = ruvia::redis(c).repository<cached_user>(cached_user_mapping());
+        auto users = ruvia::redis(c).repository<cached_user>();
         const auto result_value = co_await users.insert(user_value, {.ttl_ = std::chrono::hours(1)});
         if (result_value.affected_entities() == 0) {
             co_return ruvia::response::error({.status_ = ruvia::http_status::conflict, .message_ = "user already exists"});
@@ -64,7 +57,7 @@ public:
         co_return ruvia::response::json(response, {.status_ = ruvia::http_status::created});
     }
     ruvia::task<ruvia::http_response> find(ruvia::buffered_context& c) {
-        auto user_value = co_await ruvia::redis(c).repository<cached_user>(cached_user_mapping()).find_first({.where_ = ruvia::redis_column<cached_user, "id">() == c.request().param("id").value_or("")});
+        auto user_value = co_await ruvia::redis(c).repository<cached_user>().find_first({.where_ = ruvia::redis_column<cached_user, "id">() == c.request().param("id").value_or("")});
         if (!user_value) {
             co_return ruvia::response::error({.status_ = ruvia::http_status::not_found, .message_ = "user not found"});
         }
@@ -74,7 +67,7 @@ public:
     }
     ruvia::task<ruvia::http_response> adults(ruvia::buffered_context& c) {
         const ruvia::redis_find_options find_options{.where_ = ruvia::redis_column<cached_user, "age">() >= 18, .order_ = ruvia::redis_column<cached_user, "name">().asc(), .limit_ = 20};
-        auto users = co_await ruvia::redis(c).repository<cached_user>(cached_user_mapping()).find(find_options);
+        auto users = co_await ruvia::redis(c).repository<cached_user>().find(find_options);
         cached_users_response response;
         auto& output = response.ensure<"users">();
         for (const auto& user : users) {
@@ -101,7 +94,7 @@ void cached_user_routes(ruvia::routes& r) {
 
 ruvia::task<void> create_index_task(ruvia::web_worker_context& worker_value, std::promise<void> completion) {
     try {
-        co_await ruvia::redis(worker_value).repository<cached_user>(cached_user_mapping()).create_index();
+        co_await ruvia::redis(worker_value).repository<cached_user>().create_index();
         completion.set_value();
     } catch (...) {
         completion.set_exception(std::current_exception());

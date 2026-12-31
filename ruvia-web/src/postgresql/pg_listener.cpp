@@ -12,9 +12,11 @@
 
 #include "postgresql/postgresql_driver_internal.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/db_executor.h"
 #include "ruvia/db_pg_listener.h"
 #include "ruvia/db_result.h"
 #include "ruvia/failure_report.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/worker_cancellation.h"
@@ -144,6 +146,17 @@ public:
         }
     }
 
+    pg_listener_state(worker_ref worker, db_config_storage config, const operation_options& options, const stop_token& request_stop) :
+        worker_completion_node{nullptr, &finish_shutdown},
+        worker_(std::move(worker)),
+        config_(normalize_storage(std::move(config))),
+        cancellation_(std::in_place, options, request_stop),
+        bound_options_(cancellation_->options()) {
+        if (!worker_.valid()) {
+            throw std::invalid_argument("pg_listener requires a valid worker_ref");
+        }
+    }
+
     [[nodiscard]] const worker_ref& worker() const noexcept {
         return worker_;
     }
@@ -192,13 +205,16 @@ public:
 
     static task<void> connect(std::shared_ptr<pg_listener_state> self, operation_options options) {
         operation_guard guard(*self);
-        const auto deadline = operation_deadline(options.timeout_).constrained_by(self->config_.connect_timeout_);
+        const auto effective_timeout = override_operation_options(self->bound_options_, {.timeout_ = options.timeout_}).timeout_;
+        optional_operation_link stop_link(operation_options{.timeout_ = effective_timeout, .stop_token_ = std::move(options.stop_token_)}, self->bound_options_.stop_token_);
+        auto linked = stop_link.options();
+        const auto deadline = operation_deadline(linked.timeout_).constrained_by(self->config_.connect_timeout_);
         auto previous = self->phase_.load(std::memory_order_acquire);
         do {
             if (previous == phase::retired || !self->worker().accepting()) {
                 throw listener_closed();
             }
-            check_bounds(deadline, options.stop_token_);
+            check_bounds(deadline, linked.stop_token_);
         } while (!self->phase_.compare_exchange_weak(previous, phase::connecting, std::memory_order_acq_rel));
 
         if (!self->registered_) {
@@ -215,19 +231,19 @@ public:
         if (self->closed()) {
             throw listener_closed();
         }
-        options.timeout_ = deadline.timeout();
+        linked.timeout_ = deadline.timeout();
         try {
-            co_await self->session_->pool_.connect(options);
+            co_await self->session_->pool_.connect(linked);
         } catch (const db_error&) {
             // A TLS file read must be joined even when its original caller
             // stopped. The read can complete ahead of the queued cancellation.
             if (self->closed()) {
                 throw listener_closed();
             }
-            check_bounds(deadline, options.stop_token_);
+            check_bounds(deadline, linked.stop_token_);
             throw;
         }
-        check_bounds(deadline, options.stop_token_);
+        check_bounds(deadline, linked.stop_token_);
         auto connecting = phase::connecting;
         if (!self->worker().accepting() || !self->phase_.compare_exchange_strong(connecting, phase::connected, std::memory_order_acq_rel)) {
             throw listener_closed();
@@ -240,9 +256,12 @@ public:
             throw listener_closed();
         }
         auto& session = self->require_session();
-        const auto deadline = operation_deadline(options.timeout_).constrained_by(self->config_.command_timeout_);
+        const auto effective_timeout = override_operation_options(self->bound_options_, {.timeout_ = options.timeout_}).timeout_;
+        optional_operation_link stop_link(operation_options{.timeout_ = effective_timeout, .stop_token_ = std::move(options.stop_token_)}, self->bound_options_.stop_token_);
+        const auto linked = stop_link.options();
+        const auto deadline = operation_deadline(linked.timeout_).constrained_by(self->config_.command_timeout_);
         pg_listener_session::cancellation_guard cancellation;
-        session.start(pg_listener_session::operation::command, cancellation, deadline, options.stop_token_);
+        session.start(pg_listener_session::operation::command, cancellation, deadline, linked.stop_token_);
         try {
             // The dedicated driver operation leaves pipeline mode only after
             // Sync. Only a fully drained server rejection can preserve LISTENs.
@@ -255,7 +274,7 @@ public:
                 throw listener_closed();
             }
             if (error.code() == backend_error_code::closing) {
-                check_bounds(deadline, options.stop_token_);
+                check_bounds(deadline, linked.stop_token_);
             }
             throw;
         } catch (...) {
@@ -269,10 +288,31 @@ public:
         if (self->closed()) {
             co_return std::nullopt;
         }
+        if (self->bound_options_.stop_token_.stop_requested()) {
+            self->close(false);
+            co_return std::nullopt;
+        }
         auto& session = self->require_session();
-        const operation_deadline deadline(options.timeout_);
+        const auto effective_timeout = override_operation_options(self->bound_options_, {.timeout_ = options.timeout_}).timeout_;
+        if (!self->bound_options_.stop_token_.stoppable() &&
+            !options.stop_token_.stoppable() &&
+            !effective_timeout.has_value() &&
+            !self->config_.read_timeout_.has_value()) {
+            throw std::invalid_argument("PostgreSQL listener receive requires a stop_token, finite operation timeout, or db_config::read_timeout_");
+        }
+        const operation_deadline deadline(effective_timeout);
+        optional_operation_link stop_link(operation_options{.timeout_ = effective_timeout, .stop_token_ = options.stop_token_}, self->bound_options_.stop_token_);
+        const auto linked = stop_link.options();
         pg_listener_session::cancellation_guard cancellation;
-        session.start(pg_listener_session::operation::receive, cancellation, deadline, options.stop_token_);
+        try {
+            session.start(pg_listener_session::operation::receive, cancellation, deadline, linked.stop_token_);
+        } catch (const db_error&) {
+            if (self->bound_options_.stop_token_.stop_requested() && !options.stop_token_.stop_requested()) {
+                self->close(false);
+                co_return std::nullopt;
+            }
+            throw;
+        }
         auto& connection = *session.pool_.slot(0).connection_;
         // libpq already owns a FIFO, including notifications read during a
         // command. Check cancellation before taking any entry from that FIFO.
@@ -291,10 +331,18 @@ public:
                 if (self->closed()) {
                     co_return std::nullopt;
                 }
+                if (self->bound_options_.stop_token_.stop_requested() && !options.stop_token_.stop_requested()) {
+                    self->close(false);
+                    co_return std::nullopt;
+                }
                 check_bounds(deadline, options.stop_token_);
             }
         } catch (const db_error& error) {
             if (self->closed() || error.code() == backend_error_code::closing) {
+                co_return std::nullopt;
+            }
+            if (self->bound_options_.stop_token_.stop_requested() && !options.stop_token_.stop_requested()) {
+                self->close(false);
                 co_return std::nullopt;
             }
             if (error.code() != backend_error_code::cancelled && error.code() != backend_error_code::timeout) {
@@ -329,14 +377,20 @@ private:
         pg_listener_state& state_;
     };
 
+    [[nodiscard]] static db_config_storage normalize_storage(db_config_storage storage) {
+        if (storage.driver_ != db_driver::postgresql) {
+            throw std::invalid_argument("pg_listener requires db_driver::postgresql");
+        }
+        storage.pool_size_per_worker_ = 1;
+        storage.reconnect_ = false;
+        return storage;
+    }
+
     [[nodiscard]] static db_config_storage dedicated_config(const db_config& config) {
         if (config.driver_ != db_driver::postgresql) {
             throw std::invalid_argument("pg_listener requires db_driver::postgresql");
         }
-        db_config_storage storage(config);
-        storage.pool_size_per_worker_ = 1;
-        storage.reconnect_ = false;
-        return storage;
+        return normalize_storage(db_config_storage(config));
     }
 
     [[nodiscard]] bool closed() const noexcept {
@@ -372,6 +426,8 @@ private:
     worker_shutdown_registration shutdown_registration_;
     worker_ref worker_;
     db_config_storage config_;
+    std::optional<linked_operation_options> cancellation_;
+    operation_options bound_options_{};
     std::atomic<phase> phase_{phase::disconnected};
     std::shared_ptr<pg_listener_state> shutdown_pin_;
     // Nothing in this worker-only session survives a failed connect, a
@@ -388,8 +444,23 @@ namespace ruvia {
 pg_listener::pg_listener(worker_ref worker, const db_config& config) :
     state_(std::make_shared<detail::pg_listener_state>(std::move(worker), config)) {}
 
+pg_listener::pg_listener(detail::pg_listener_binding&& binding) :
+    state_(std::make_shared<detail::pg_listener_state>(std::move(binding.worker_), std::move(binding.config_), binding.options_, binding.request_stop_)) {
+    if (binding.scope_ != nullptr) {
+        registration_.bind(*binding.scope_, *this);
+    }
+}
+
 pg_listener::~pg_listener() {
-    state_->close(true);
+    if (state_) {
+        state_->close(true);
+    }
+}
+
+void pg_listener::expire_capability() noexcept {
+    if (state_) {
+        state_->close(true);
+    }
 }
 
 bool pg_listener::connected() const noexcept {
@@ -422,6 +493,10 @@ task<std::optional<pg_notification>> pg_listener::receive(operation_options opti
 
 void pg_listener::close() noexcept {
     state_->close(false);
+}
+
+pg_listener pg_listen(const db_executor& db, operation_options options) {
+    return pg_listener(detail::make_pg_listener_binding(db, std::move(options)));
 }
 
 }  // namespace ruvia

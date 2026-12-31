@@ -243,59 +243,24 @@ void require_redis_exact_number(double value) {
     }
 }
 
-[[nodiscard]] bool is_safe_identifier(std::string_view value) noexcept {
-    if (value.empty()) {
-        return false;
-    }
-    for (const unsigned char ch : value) {
-        if (!(ch == '_' || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'))) {
-            return false;
-        }
-    }
-    return true;
-}
-
-[[nodiscard]] bool is_numeric_column_kind(redis_column_kind kind) noexcept {
-    return kind == redis_column_kind::signed_value || kind == redis_column_kind::unsigned_value || kind == redis_column_kind::float32 || kind == redis_column_kind::float64;
-}
-
-void require_index_fits_column(redis_index_kind index_kind, redis_column_kind column_kind) {
-    switch (index_kind) {
-        case redis_index_kind::tag:
-            if (column_kind != redis_column_kind::text && column_kind != redis_column_kind::bool_ && column_kind != redis_column_kind::signed_value && column_kind != redis_column_kind::unsigned_value) {
-                throw std::invalid_argument("Redis TAG indexes require string, boolean or integer columns");
-            }
-            return;
-        case redis_index_kind::text:
-            if (column_kind != redis_column_kind::text) {
-                throw std::invalid_argument("Redis TEXT indexes require string columns");
-            }
-            return;
-        case redis_index_kind::numeric:
-            if (!is_numeric_column_kind(column_kind)) {
-                throw std::invalid_argument("Redis NUMERIC indexes require numeric columns");
-            }
-            return;
-        case redis_index_kind::none:
-            break;
-    }
-    throw std::invalid_argument("Redis index kind must be TAG, TEXT or NUMERIC");
-}
-
-[[nodiscard]] std::string redis_index_name(std::string_view prefix) {
-    std::string result_value;
-    result_value.reserve(prefix.size() + 4U);
-    result_value.append(prefix);
-    result_value.append(":idx");
-    return result_value;
-}
-
 [[nodiscard]] const redis_column_info& find_column_info(std::span<const redis_column_info> columns, std::string_view name) {
     const auto column = std::ranges::find(columns, name, &redis_column_info::name_);
-    if (column == columns.end()) {
-        throw std::invalid_argument("unknown Redis query column");
+    if (column != columns.end()) {
+        return *column;
     }
-    return *column;
+    const auto by_model = std::ranges::find(columns, name, &redis_column_info::model_name_);
+    if (by_model != columns.end()) {
+        return *by_model;
+    }
+    throw std::invalid_argument("unknown Redis query column");
+}
+
+[[nodiscard]] std::string_view effective_redis_index_name(const redis_entity_runtime_meta& meta, std::string_view index_name_override) {
+    if (index_name_override.empty()) {
+        return meta.default_index_name_;
+    }
+    validate_redis_index_override(index_name_override);
+    return index_name_override;
 }
 
 void validate_entity_prefix(std::string_view entity_prefix, std::string_view table_value) {
@@ -415,11 +380,10 @@ struct redis_column_comparison final {
     redis_index_kind index_kind_;
 };
 
-[[nodiscard]] redis_column_comparison column_comparison(const redis_mapping& mapping, const redis_predicate_node& node) {
-    validate_entity_prefix(mapping.prefix_, node.entity_prefix_);
-    const auto& column = find_column_info(mapping.columns_, node.field_);
-    const auto ordinal = static_cast<std::size_t>(&column - mapping.columns_.data());
-    return {column, mapping.column_index_kinds_[ordinal]};
+[[nodiscard]] redis_column_comparison column_comparison(const redis_entity_runtime_meta& meta, const redis_predicate_node& node) {
+    validate_entity_prefix(meta.prefix_, node.entity_prefix_);
+    const auto& column = find_column_info(meta.columns_, node.field_);
+    return {column, column.index_kind_};
 }
 
 [[nodiscard]] bool needs_text_escape(unsigned char ch) noexcept {
@@ -727,11 +691,11 @@ void reserve_query_terms(std::string& output, std::size_t count) {
     }
 }
 
-// Compiles one predicate tree against one repository mapping.
+// Compiles one predicate tree against one entity's compile-time metadata.
 class redis_query_compiler final {
 public:
-    redis_query_compiler(const redis_mapping& mapping) noexcept :
-        mapping_(mapping) {}
+    explicit redis_query_compiler(const redis_entity_runtime_meta& meta) noexcept :
+        meta_(meta) {}
 
     void append_predicate(std::string& output, std::span<const redis_predicate_node> nodes, std::size_t depth = 0) const {
         constexpr std::size_t max_depth = 64U;
@@ -771,7 +735,7 @@ public:
 
 private:
     void append_comparison(std::string& output, const redis_predicate_node& node) const {
-        const auto comparison = column_comparison(mapping_, node);
+        const auto comparison = column_comparison(meta_, node);
         const auto field = comparison.column_.name_;
         const auto& value = std::get<redis_literal>(node.operand_);
         if (comparison.column_.primary_key_ && comparison.column_.kind_ == redis_column_kind::text && value.kind() == redis_literal_kind::string && value.text().empty()) {
@@ -794,7 +758,7 @@ private:
     }
 
     void append_in_list(std::string& output, const redis_predicate_node& node) const {
-        const auto comparison = column_comparison(mapping_, node);
+        const auto comparison = column_comparison(meta_, node);
         const auto field = comparison.column_.name_;
         const auto& items = std::get<std::vector<redis_literal>>(node.operand_);
         const bool negated = node.operation_ == redis_predicate_op::not_in;
@@ -859,7 +823,7 @@ private:
     }
 
     void append_between(std::string& output, const redis_predicate_node& node) const {
-        const auto comparison = column_comparison(mapping_, node);
+        const auto comparison = column_comparison(meta_, node);
         const auto field = comparison.column_.name_;
         const auto& bounds = std::get<std::vector<redis_literal>>(node.operand_);
         const auto& lower = bounds[0];
@@ -874,7 +838,7 @@ private:
         append_numeric_range(output, field, low, high);
     }
 
-    const redis_mapping& mapping_;
+    const redis_entity_runtime_meta& meta_;
 };
 
 // Written values are our own encodings of numeric columns, so this only
@@ -887,25 +851,13 @@ void require_exact_numeric_text(std::string_view value) {
     require_redis_exact_number(*number);
 }
 
-[[nodiscard]] std::string redis_entity_storage_prefix(std::string_view prefix) {
-    std::string result;
-    result.reserve(prefix.size() + 1U);
-    // ':' separates the namespace from the opaque (possibly binary) id.
-    // Escape the escape marker too, so even literal "%3A" is unambiguous.
-    for (const char ch : prefix) {
-        if (ch == ':') {
-            result.append("%3A");
-        } else if (ch == '%') {
-            result.append("%25");
-        } else {
-            result.push_back(ch);
-        }
-    }
-    result.push_back(':');
-    return result;
-}
-
 }  // namespace
+
+void validate_redis_index_override(std::string_view index_name) {
+    if (index_name.find('\0') != std::string_view::npos) {
+        throw std::invalid_argument("invalid Redis index name");
+    }
+}
 
 std::size_t redis_projection_column(std::span<const redis_column_info> columns, std::string_view name) {
     if (name.empty()) {
@@ -915,81 +867,14 @@ std::size_t redis_projection_column(std::span<const redis_column_info> columns, 
     return static_cast<std::size_t>(&column - columns.data());
 }
 
-redis_mapping normalize_redis_mapping(std::span<const redis_column_info> columns, std::string_view prefix, const redis_repository_config& config) {
-    if (prefix.empty()) {
-        throw std::invalid_argument("Redis entity prefix cannot be empty");
-    }
-    if (prefix.find('\0') != std::string_view::npos) {
-        throw std::invalid_argument("invalid Redis entity prefix");
-    }
-    for (const auto& column : columns) {
-        if (column.name_.starts_with("__ruvia_")) {
-            throw std::invalid_argument("Redis entity column uses reserved __ruvia_ namespace");
-        }
-    }
-    redis_mapping result_value{columns, std::string(prefix), redis_entity_storage_prefix(prefix), std::vector<redis_index_definition>{}, std::vector<redis_index_kind>(columns.size(), redis_index_kind::none)};
-    result_value.indexes_.reserve(config.indexes_.size());
-    for (const auto& index : config.indexes_) {
-        const std::string_view field = index.column_;
-        const auto column = std::ranges::find(columns, field, &redis_column_info::name_);
-        if (column == columns.end()) {
-            throw std::invalid_argument("unknown Redis index column");
-        }
-        auto& column_index_kind = result_value.column_index_kinds_[static_cast<std::size_t>(column - columns.begin())];
-        if (column_index_kind != redis_index_kind::none) {
-            throw std::invalid_argument("duplicate Redis index column");
-        }
-        // Index columns name query fields and shadow hash fields.
-        if (!is_safe_identifier(field)) {
-            throw std::invalid_argument("invalid Redis index column name");
-        }
-        require_index_fits_column(index.kind_, column->kind_);
-        result_value.indexes_.push_back({column->name_, index.kind_, index.sortable_});
-        column_index_kind = index.kind_;
-    }
-    return result_value;
+redis_compiled_command redis_orm_command_access::compile_find(const redis_entity_runtime_meta& meta, const redis_find_options& options, redis_search_mode mode, std::string_view index_name_override) {
+    std::vector<std::uint8_t> projection(options.select_.empty() ? 0 : meta.columns_.size());
+    return redis_compiled_command(compile_search(meta, options, mode, projection, index_name_override));
 }
 
-redis_search_mapping_core::redis_search_mapping_core(const redis_search_mapping_core& other) = default;
-
-redis_search_mapping_core& redis_search_mapping_core::operator=(const redis_search_mapping_core& other) {
-    if (this != &other) {
-        redis_search_mapping_core replacement(other);
-        swap(replacement);
-    }
-    return *this;
-}
-
-redis_search_mapping_core& redis_search_mapping_core::operator=(redis_search_mapping_core&& other) noexcept {
-    if (this != &other) {
-        swap(other);
-    }
-    return *this;
-}
-
-void redis_search_mapping_core::swap(redis_search_mapping_core& other) noexcept {
-    std::swap(mapping_.columns_, other.mapping_.columns_);
-    mapping_.prefix_.swap(other.mapping_.prefix_);
-    mapping_.storage_prefix_.swap(other.mapping_.storage_prefix_);
-    mapping_.indexes_.swap(other.mapping_.indexes_);
-    mapping_.column_index_kinds_.swap(other.mapping_.column_index_kinds_);
-}
-
-void redis_search_mapping_core::require_valid() const {
-    if (mapping_.prefix_.empty()) {
-        throw std::logic_error("Redis search mapping has been moved from");
-    }
-}
-
-redis_compiled_command redis_search_mapping_core::compile_find(const redis_find_options& options, redis_search_mode mode) const {
-    std::vector<std::uint8_t> projection(options.select_.empty() ? 0 : mapping_.columns_.size());
-    return redis_compiled_command(compile_search(options, mode, projection));
-}
-
-std::vector<std::string> redis_search_mapping_core::compile_search(const redis_find_options& options, redis_search_mode mode, std::span<std::uint8_t> projection) const {
-    require_valid();
-    const auto& mapping = mapping_;
-    const detail::redis_query_compiler compiler(mapping);
+std::vector<std::string> redis_orm_command_access::compile_search(const redis_entity_runtime_meta& meta, const redis_find_options& options, redis_search_mode mode, std::span<std::uint8_t> projection, std::string_view index_name_override) {
+    const auto index_name = effective_redis_index_name(meta, index_name_override);
+    const detail::redis_query_compiler compiler(meta);
     const auto offset = options.offset_ ? options.offset_->value() : 0U;
     const auto requested_limit = options.limit_ ? options.limit_->value() : redis_find_default_limit;
     std::uint64_t limit = requested_limit;
@@ -1008,12 +893,12 @@ std::vector<std::string> redis_search_mapping_core::compile_search(const redis_f
     std::optional<std::string> sort_field_name;
     if (options.order_.has_value()) {
         const auto& order = *options.order_;
-        const auto index = std::ranges::find(mapping.indexes_, order.column(), &detail::redis_index_definition::column_);
-        if (index == mapping.indexes_.end() || !index->sortable_) {
+        const auto column = std::ranges::find(meta.columns_, order.column(), &redis_column_info::name_);
+        if (column == meta.columns_.end() || column->index_kind_ == redis_index_kind::none || !column->sortable_) {
             throw std::invalid_argument("Redis order column is not sortable");
         }
         if (limit != 0) {
-            sort_field_name = index->kind_ == redis_index_kind::tag ? detail::tag_sort_field(index->column_) : std::string(index->column_);
+            sort_field_name = column->index_kind_ == redis_index_kind::tag ? detail::tag_sort_field(column->name_) : std::string(column->name_);
         }
         switch (order.direction()) {
             case order_direction::asc:
@@ -1024,10 +909,15 @@ std::vector<std::string> redis_search_mapping_core::compile_search(const redis_f
         }
     }
     const auto selected_fields = options.select_.view();
-    for (const auto& item : selected_fields) {
-        const auto index = detail::redis_projection_column(mapping.columns_, item.view());
-        if (std::exchange(projection[index], 1) != 0) {
-            throw std::invalid_argument("duplicate Redis projection field");
+    std::vector<std::string_view> selected_wire_fields;
+    if (!selected_fields.empty()) {
+        selected_wire_fields.reserve(selected_fields.size());
+        for (const auto& item : selected_fields) {
+            const auto index = detail::redis_projection_column(meta.columns_, item.view());
+            if (std::exchange(projection[index], 1) != 0) {
+                throw std::invalid_argument("duplicate Redis projection field");
+            }
+            selected_wire_fields.push_back(meta.columns_[index].name_);
         }
     }
     std::string query;
@@ -1039,9 +929,9 @@ std::vector<std::string> redis_search_mapping_core::compile_search(const redis_f
         query = "*";
     }
     std::vector<std::string> args;
-    args.reserve((sort_field_name.has_value() ? 11U : 8U) + (limit != 0 && !selected_fields.empty() ? 2U + selected_fields.size() : 0U));
+    args.reserve((sort_field_name.has_value() ? 11U : 8U) + (limit != 0 && !selected_wire_fields.empty() ? 2U + selected_wire_fields.size() : 0U));
     args.emplace_back("FT.SEARCH");
-    args.push_back(detail::redis_index_name(mapping.prefix_));
+    args.emplace_back(index_name);
     args.emplace_back(std::move(query));
     args.emplace_back("LIMIT");
     // Redis Search accepts a count-only page only as LIMIT 0 0.
@@ -1055,13 +945,13 @@ std::vector<std::string> redis_search_mapping_core::compile_search(const redis_f
         args.emplace_back(std::move(encoded_offset));
         args.emplace_back(std::move(encoded_limit));
     }
-    if (limit != 0 && !selected_fields.empty()) {
+    if (limit != 0 && !selected_wire_fields.empty()) {
         args.emplace_back("RETURN");
         std::string encoded_return_count;
-        append_decimal(encoded_return_count, selected_fields.size());
+        append_decimal(encoded_return_count, selected_wire_fields.size());
         args.emplace_back(std::move(encoded_return_count));
-        for (const auto& field_name : selected_fields) {
-            args.emplace_back(field_name.view());
+        for (const auto field_name : selected_wire_fields) {
+            args.emplace_back(field_name);
         }
     }
     if (sort_field_name.has_value()) {
@@ -1074,24 +964,23 @@ std::vector<std::string> redis_search_mapping_core::compile_search(const redis_f
     return args;
 }
 
-redis_compiled_command redis_search_mapping_core::compile_create_index() const {
-    require_valid();
-    const auto& mapping = mapping_;
-    // A mapping without indexes is valid for key-based access only.
-    if (mapping.indexes_.empty()) {
+redis_compiled_command redis_orm_command_access::compile_create_index(const redis_entity_runtime_meta& meta, std::string_view index_name_override) {
+    const auto index_name = effective_redis_index_name(meta, index_name_override);
+    // An entity without indexed fields is valid for key-based access only.
+    if (meta.index_count_ == 0) {
         throw std::invalid_argument("Redis repository requires at least one index column");
     }
     std::size_t arg_count = 8U;
-    for (const auto& definition : mapping.indexes_) {
-        switch (definition.kind_) {
+    for (const auto& column : meta.columns_) {
+        switch (column.index_kind_) {
             case redis_index_kind::tag:
-                arg_count += definition.sortable_ ? 10U : 4U;
+                arg_count += column.sortable_ ? 10U : 4U;
                 break;
             case redis_index_kind::text:
-                arg_count += definition.sortable_ ? 4U : 3U;
+                arg_count += column.sortable_ ? 4U : 3U;
                 break;
             case redis_index_kind::numeric:
-                arg_count += definition.sortable_ ? 3U : 2U;
+                arg_count += column.sortable_ ? 3U : 2U;
                 break;
             case redis_index_kind::none:
                 break;
@@ -1100,43 +989,43 @@ redis_compiled_command redis_search_mapping_core::compile_create_index() const {
     std::vector<std::string> args;
     args.reserve(arg_count);
     args.emplace_back("FT.CREATE");
-    args.push_back(detail::redis_index_name(mapping.prefix_));
+    args.emplace_back(index_name);
     args.emplace_back("ON");
     args.emplace_back("HASH");
     args.emplace_back("PREFIX");
     args.emplace_back("1");
-    args.emplace_back(mapping.storage_prefix_);
+    args.emplace_back(meta.storage_prefix_);
     args.emplace_back("SCHEMA");
-    for (const auto& definition : mapping.indexes_) {
-        switch (definition.kind_) {
+    for (const auto& column : meta.columns_) {
+        switch (column.index_kind_) {
             case redis_index_kind::tag:
-                args.emplace_back(detail::tag_shadow).append(definition.column_);
+                args.emplace_back(detail::tag_shadow).append(column.name_);
                 args.emplace_back("TAG");
                 args.emplace_back("CASESENSITIVE");
                 args.emplace_back("INDEXMISSING");
-                if (definition.sortable_) {
+                if (column.sortable_) {
                     // Sort the raw value under a separate name. RETURN <column>
                     // must load the original bytes, not a normalized sort key.
-                    args.emplace_back(definition.column_);
+                    args.emplace_back(column.name_);
                     args.emplace_back("AS");
-                    args.push_back(detail::tag_sort_field(definition.column_));
+                    args.push_back(detail::tag_sort_field(column.name_));
                     args.emplace_back("TAG");
                     args.emplace_back("SORTABLE");
                     args.emplace_back("NOINDEX");
                 }
                 break;
             case redis_index_kind::text:
-                args.emplace_back(definition.column_);
+                args.emplace_back(column.name_);
                 args.emplace_back("TEXT");
-                if (definition.sortable_) {
+                if (column.sortable_) {
                     args.emplace_back("SORTABLE");
                 }
                 args.emplace_back("INDEXMISSING");
                 break;
             case redis_index_kind::numeric:
-                args.emplace_back(definition.column_);
+                args.emplace_back(column.name_);
                 args.emplace_back("NUMERIC");
-                if (definition.sortable_) {
+                if (column.sortable_) {
                     args.emplace_back("SORTABLE");
                 }
                 break;
@@ -1147,21 +1036,21 @@ redis_compiled_command redis_search_mapping_core::compile_create_index() const {
     return redis_compiled_command(std::move(args));
 }
 
-redis_compiled_command redis_search_mapping_core::compile_drop_index() const {
-    require_valid();
+redis_compiled_command redis_orm_command_access::compile_drop_index(const redis_entity_runtime_meta& meta, std::string_view index_name_override) {
+    const auto index_name = effective_redis_index_name(meta, index_name_override);
     std::vector<std::string> args;
     args.reserve(2U);
     args.emplace_back("FT.DROPINDEX");
-    args.push_back(detail::redis_index_name(mapping_.prefix_));
+    args.emplace_back(index_name);
     return redis_compiled_command(std::move(args));
 }
 
-std::optional<std::string_view> redis_primary_key(const redis_mapping& mapping, const redis_predicate& predicate, std::span<char, redis_scalar_scratch_size> scratch) {
+std::optional<std::string_view> redis_primary_key(const redis_entity_runtime_meta& meta, const redis_predicate& predicate, std::span<char, redis_scalar_scratch_size> scratch) {
     if (predicate.empty() || predicate.nodes_.back().operation_ != redis_predicate_op::equal) {
         return std::nullopt;
     }
     const auto& root = predicate.nodes_.back();
-    const auto comparison = column_comparison(mapping, root);
+    const auto comparison = column_comparison(meta, root);
     if (!comparison.column_.primary_key_) {
         return std::nullopt;
     }

@@ -321,9 +321,9 @@ TEST(Ruvia, session_middleware_lifecycle_csrf_buffered_conflict_and_factory) {
         auto s3 = std::make_shared<memory_session_store>();
         std::size_t calls = 0;
         ruvia::test_app a3;
-        a3.routes(memory_session_routes).use(ruvia::session_middleware(ruvia::session_store_resolver([s3, &calls](ruvia::context&) -> ruvia::session_store& {
+        a3.routes(memory_session_routes).use(ruvia::session_middleware(ruvia::session_store_resolver([s3, &calls](ruvia::context&) -> std::shared_ptr<ruvia::session_store> {
             ++calls;
-            return *s3;
+            return s3;
         }),
             ruvia::session_config{.cookie_name_ = "factory_sid"}));
         const auto w = a3.dispatch(ruvia::test_request::post("/mem-session/write").body("from-factory", "text/plain"));

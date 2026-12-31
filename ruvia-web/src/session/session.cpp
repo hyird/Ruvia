@@ -51,8 +51,11 @@ public:
         return session_;
     }
     [[nodiscard]] session_store& store(context& c) {
-        if (cached_store_ == nullptr) {
-            cached_store_ = &resolve_store_(c);
+        if (!cached_store_) {
+            cached_store_ = resolve_store_(c);
+            if (!cached_store_) {
+                throw std::logic_error("session store resolver returned null");
+            }
         }
         return *cached_store_;
     }
@@ -129,7 +132,7 @@ private:
 
     const session_cookie_policy& policy_;
     session_store_resolver resolve_store_;
-    session_store* cached_store_{nullptr};
+    std::shared_ptr<session_store> cached_store_;
     phase_type phase_{phase_type::active};
     std::exception_ptr failure_;
     // Borrows the request cookie for the duration of run_session. Only a
@@ -876,8 +879,9 @@ task<void> run_session(session_cookie_policy policy, session_store_resolver reso
 }
 
 task<void> run_session(session_cookie_policy policy, session_store& store, context& c, next& next_value) {
-    return run_session(std::move(policy), session_store_resolver([&store](context&) noexcept -> session_store& {
-        return store;
+    std::shared_ptr<session_store> borrowed(std::shared_ptr<void>{}, &store);
+    return run_session(std::move(policy), session_store_resolver([borrowed = std::move(borrowed)](context&) noexcept -> std::shared_ptr<session_store> {
+        return borrowed;
     }),
         c, next_value);
 }
@@ -918,10 +922,14 @@ task<void> session_middleware::invoke(context& c, next& next_value) const {
         throw std::logic_error("moved-from session_middleware cannot be invoked");
     }
     if (state_->store_) {
-        return run_session(state_->cookie_policy_, *state_->store_, c, next_value);
+        auto store = state_->store_;
+        return run_session(state_->cookie_policy_, session_store_resolver([store = std::move(store)](context&) noexcept -> std::shared_ptr<session_store> {
+            return store;
+        }),
+            c, next_value);
     }
     const auto resolver = state_->resolver_;
-    return run_session(state_->cookie_policy_, session_store_resolver([resolver](context& req) -> session_store& {
+    return run_session(state_->cookie_policy_, session_store_resolver([resolver](context& req) -> std::shared_ptr<session_store> {
         return (*resolver)(req);
     }),
         c, next_value);

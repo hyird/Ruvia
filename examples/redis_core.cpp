@@ -238,7 +238,7 @@ int main() {
         ruvia::update_worker_capabilities(app, [&config](ruvia::worker_capability_catalog& catalog) {
             catalog.install(ruvia::use_redis(config)).install(ruvia::use_redis({.alias_ = "cache", .config_ = config}));
         }).routes(ruvia::examples::redis_core_example::redis_core_routes)
-            .use_at<ruvia::redis_session_middleware>({.prefix_ = "/session"}, ruvia::redis_session_config{})
+            .use_at({.prefix_ = "/session"}, ruvia::session_middleware(ruvia::redis_session_store_resolver(), ruvia::session_config{}))
             .use_at<ruvia::csrf_middleware>({.prefix_ = "/session"}, ruvia::csrf_config{.secret_ = ruvia::csrf_config::generate_secret()})
             .append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = env.get<std::uint16_t>("RUVIA_PORT").value_or(8090)}})
             .set_workers({.worker_count_ = env.get<std::uint32_t>("RUVIA_WORKERS").value_or(2), .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})

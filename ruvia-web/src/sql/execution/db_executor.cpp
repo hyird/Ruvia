@@ -23,6 +23,7 @@
 #include "sql/query/db_query_plan.h"
 #include "sql/transaction/db_transaction_state.h"
 #ifdef RUVIA_ENABLE_POSTGRESQL
+#include "postgresql/postgresql_driver_internal.h"
 #include "ruvia/db_pg_query.h"
 #endif
 #include "ruvia/db_query.h"
@@ -351,7 +352,30 @@ struct pg_executor_access final {
         auto statement = detail::prepare_db_notify(channel, payload);
         return executor.registration_.attach(discard_rows_task(start_db_statement<false>(executor.options_, executor.request_stop_, executor.client_, std::move(statement.sql_), std::move(statement.params_), executor.statement_policy_, executor.io_metrics_)));
     }
+
+    [[nodiscard]] static pg_listener_binding listener_binding(const db_executor& executor, operation_options options) {
+        executor.registration_.require_active();
+        if (executor.query_driver() != db_driver::postgresql) {
+            throw std::invalid_argument("pg_listen requires PostgreSQL");
+        }
+        auto effective = override_operation_options(executor.options_, std::move(options));
+        if (!effective.stop_token_.stoppable() && !executor.request_stop_.stoppable() && !effective.timeout_.has_value()) {
+            throw std::invalid_argument("pg_listen requires a stop_token or finite operation timeout");
+        }
+        const auto* pg_pool = std::get<postgresql_pool*>(executor.client_);
+        return pg_listener_binding{
+            .worker_ = executor.worker(),
+            .config_ = pg_pool->config(),
+            .scope_ = &executor.registration_.scope(),
+            .options_ = std::move(effective),
+            .request_stop_ = executor.request_stop_,
+        };
+    }
 };
+
+pg_listener_binding make_pg_listener_binding(const db_executor& executor, operation_options options) {
+    return pg_executor_access::listener_binding(executor, std::move(options));
+}
 }  // namespace detail
 
 task<void> pg_notify(const db_executor& executor, std::string_view channel, std::string_view payload) {

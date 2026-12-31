@@ -231,12 +231,14 @@ ruvia::task<void> exercise_prefix_and_same_name(ruvia::http_client& client, ruvi
 }  // namespace redis_session_test
 
 TEST(Ruvia, session_middleware_rejects_invalid_config_before_use) {
-    static_assert(!std::is_default_constructible_v<ruvia::redis_session_middleware>);
+    static_assert(!std::is_default_constructible_v<ruvia::session_middleware>);
+    EXPECT_THROW((void)ruvia::redis_session_store_resolver(""), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::redis_session_store_resolver("default", {.key_prefix_ = ""}), std::invalid_argument);
     constexpr auto max_ttl = std::chrono::duration_cast<std::chrono::seconds>((std::chrono::milliseconds::max)());
-    for (const auto& cfg : {ruvia::redis_session_config{.redis_alias_ = ""}, ruvia::redis_session_config{.session_ = {.cookie_name_ = "bad cookie"}}, ruvia::redis_session_config{.key_prefix_ = ""}, ruvia::redis_session_config{.session_ = {.ttl_ = std::chrono::seconds::zero()}}, ruvia::redis_session_config{.session_ = {.ttl_ = max_ttl + std::chrono::seconds(1)}}, ruvia::redis_session_config{.session_ = {.ttl_ = (std::chrono::seconds::max)()}}, ruvia::redis_session_config{.session_ = {.secret_ = "short-secret"}}, ruvia::redis_session_config{.session_ = {.secret_ = std::string(ruvia::min_hmac_sha256_secret_bytes - 1, 'k')}}}) {
-        EXPECT_THROW((void)ruvia::redis_session_middleware(cfg), std::invalid_argument);
+    for (const auto& cfg : {ruvia::session_config{.cookie_name_ = "bad cookie"}, ruvia::session_config{.ttl_ = std::chrono::seconds::zero()}, ruvia::session_config{.ttl_ = max_ttl + std::chrono::seconds(1)}, ruvia::session_config{.ttl_ = (std::chrono::seconds::max)()}, ruvia::session_config{.secret_ = "short-secret"}, ruvia::session_config{.secret_ = std::string(ruvia::min_hmac_sha256_secret_bytes - 1, 'k')}}) {
+        EXPECT_THROW((void)ruvia::session_middleware(ruvia::redis_session_store_resolver(), cfg), std::invalid_argument);
     }
-    EXPECT_NO_THROW((void)ruvia::redis_session_middleware({.session_ = {.secret_ = std::string(ruvia::min_hmac_sha256_secret_bytes, 'k')}}));
+    EXPECT_NO_THROW((void)ruvia::session_middleware(ruvia::redis_session_store_resolver(), {.secret_ = std::string(ruvia::min_hmac_sha256_secret_bytes, 'k')}));
 }
 
 TEST(Ruvia, session_ids_isolate_prefixes_and_preserve_fixed_length_lifecycle) {
@@ -249,9 +251,9 @@ TEST(Ruvia, session_ids_isolate_prefixes_and_preserve_fixed_length_lifecycle) {
         return redis_session_test::run_server(
             io, loop, worker, p,
             [](ruvia::router& r) {
-            r.use_at<ruvia::redis_session_middleware>({.prefix_ = "/session-test"}, ruvia::redis_session_config{.session_ = {.cookie_name_ = "ruvia_session"}})
-                .use_at<ruvia::redis_session_middleware>({.prefix_ = "/session-ids/a"}, ruvia::redis_session_config{.key_prefix_ = "sess:", .session_ = {.cookie_name_ = "sid_a"}})
-                .use_at<ruvia::redis_session_middleware>({.prefix_ = "/session-ids/b"}, ruvia::redis_session_config{.key_prefix_ = "sess:a", .session_ = {.cookie_name_ = "sid_b"}});
+            r.use_at({.prefix_ = "/session-test"}, ruvia::session_middleware(ruvia::redis_session_store_resolver(), ruvia::session_config{.cookie_name_ = "ruvia_session"}))
+                .use_at({.prefix_ = "/session-ids/a"}, ruvia::session_middleware(ruvia::redis_session_store_resolver("default", {.key_prefix_ = "sess:"}), ruvia::session_config{.cookie_name_ = "sid_a"}))
+                .use_at({.prefix_ = "/session-ids/b"}, ruvia::session_middleware(ruvia::redis_session_store_resolver("default", {.key_prefix_ = "sess:a"}), ruvia::session_config{.cookie_name_ = "sid_b"}));
             r.routes([](ruvia::routes& rt) {
                 rt.add("GET", "/session-test/same-name-cookie", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
                     const std::array cookies{ruvia::set_cookie_options{.name_ = "ruvia_session", .value_ = "handler"}};
@@ -297,7 +299,7 @@ TEST(Ruvia, redis_session_live_store_lua_rotation_ttl_and_middleware_roundtrip) 
         return redis_session_test::run_server(
             io, loop, worker, p,
             [prefix](ruvia::router& r) {
-            r.use_at<ruvia::redis_session_middleware>({.prefix_ = "/session-ids/live"}, ruvia::redis_session_config{.key_prefix_ = prefix + "mw:", .session_ = {.cookie_name_ = "sid_live", .ttl_ = 30s}});
+            r.use_at({.prefix_ = "/session-ids/live"}, ruvia::session_middleware(ruvia::redis_session_store_resolver("default", {.key_prefix_ = prefix + "mw:"}), ruvia::session_config{.cookie_name_ = "sid_live", .ttl_ = 30s}));
             redis_session_test::add_session_routes(r);
         },
             [prefix, worker](ruvia::http_client& client, ruvia::redis_client& redis) -> ruvia::task<void> {

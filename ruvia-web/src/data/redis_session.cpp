@@ -16,7 +16,6 @@
 
 #include "ruvia/context.h"
 #include "ruvia/decimal_text.h"
-#include "ruvia/middleware.h"
 #include "ruvia/redis_executor.h"
 #include "ruvia/redis_installer.h"
 #include "ruvia/task.h"
@@ -80,10 +79,9 @@ void validate_redis_session_ttl(std::chrono::seconds ttl) {
     co_return std::nullopt;
 }
 
-template <class prefix_type>
 class redis_session_store final : public session_store {
 public:
-    redis_session_store(redis_executor redis, prefix_type key_prefix) :
+    redis_session_store(redis_executor redis, std::string key_prefix) :
         redis_(std::move(redis)),
         key_prefix_(std::move(key_prefix)) {}
 
@@ -183,18 +181,8 @@ public:
 
 private:
     redis_executor redis_;
-    prefix_type key_prefix_;
+    std::string key_prefix_;
 };
-
-const redis_session_config& validate_redis_session_config(const redis_session_config& config) {
-    if (config.redis_alias_.empty()) {
-        throw std::invalid_argument("session Redis alias must not be empty");
-    }
-    if (config.key_prefix_.empty()) {
-        throw std::invalid_argument("session key prefix must not be empty");
-    }
-    return config;
-}
 
 }  // namespace
 
@@ -202,39 +190,19 @@ std::shared_ptr<session_store> make_redis_session_store(const redis_executor& re
     if (key_prefix.empty()) {
         throw std::invalid_argument("session key prefix must not be empty");
     }
-    return std::make_shared<redis_session_store<std::string>>(redis, std::move(key_prefix));
+    return std::make_shared<redis_session_store>(redis, std::move(key_prefix));
 }
 
-struct redis_session_middleware::state final {
-    explicit state(const redis_session_config& config) :
-        redis_alias_(validate_redis_session_config(config).redis_alias_),
-        key_prefix_(config.key_prefix_),
-        cookie_policy_(config.session_) {}
-
-    state(const state&) = delete;
-    state& operator=(const state&) = delete;
-
-    std::string redis_alias_;
-    std::string key_prefix_;
-    session_cookie_policy cookie_policy_;
-};
-
-redis_session_middleware::redis_session_middleware(const redis_session_config& config) :
-    state_(std::make_shared<const state>(config)) {}
-
-task<void> redis_session_middleware::invoke(context& c, next& next_value) const {
-    if (!state_) {
-        throw std::logic_error("moved-from redis_session_middleware cannot be invoked");
+session_store_resolver redis_session_store_resolver(std::string redis_alias, redis_session_store_config config) {
+    if (redis_alias.empty()) {
+        throw std::invalid_argument("session Redis alias must not be empty");
     }
-    const auto state_ref = state_;
-    std::optional<redis_session_store<std::string_view>> store;
-    auto resolve_store = [&](context& ctx) -> session_store& {
-        if (!store.has_value()) {
-            store.emplace(ruvia::redis(ctx, state_ref->redis_alias_), state_ref->key_prefix_);
-        }
-        return *store;
-    };
-    co_await run_session(state_ref->cookie_policy_, resolve_store, c, next_value);
+    if (config.key_prefix_.empty()) {
+        throw std::invalid_argument("session key prefix must not be empty");
+    }
+    return session_store_resolver([alias = std::move(redis_alias), prefix = std::move(config.key_prefix_)](context& ctx) -> std::shared_ptr<session_store> {
+        return make_redis_session_store(ruvia::redis(ctx, alias), prefix);
+    });
 }
 
 }  // namespace ruvia

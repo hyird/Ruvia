@@ -25,8 +25,7 @@
 namespace ruvia {
 
 class redis_subscription;
-template <typename entity_type>
-class redis_search_mapping;
+struct redis_repository_options;
 
 template <typename entity_type>
 class redis_repository;
@@ -58,25 +57,24 @@ public:
     // 当显式指定非 redis_value 的结果类型时，直接流式解包，不构造中间 redis_value 树。
     template <typename result_type = redis_value>
         requires(std::same_as<result_type, redis_value> || redis_direct_unpackable<result_type>)
-    [[nodiscard]] task<result_type> command(std::span<const std::string_view> args) const {
+    [[nodiscard]] task<result_type> command(argument_list<std::string_view> args) const {
+        const auto span = args.span();
         if constexpr (std::same_as<result_type, redis_value>) {
-            return command_raw(args);
+            return command_raw(span);
         } else {
             registration_.require_active();
-            const auto admission = detail::classify_redis_pooled_command(args);
+            const auto admission = detail::classify_redis_pooled_command(span);
             if (admission == detail::redis_pooled_admission_kind::blocking_pool) {
                 detail::require_bounded_redis_wait(operation_options_, request_stop_, "raw blocking redis command requires a stop_token or finite operation timeout");
             }
             return registration_.attach(detail::run_direct_redis_command<result_type>(
                 admission == detail::redis_pooled_admission_kind::blocking_pool ? blocking_pool() : pool(),
-                detail::make_owned_redis_command(args),
+                detail::make_owned_redis_command(span),
                 operation_options_,
                 request_stop_,
                 io_metrics_));
         }
     }
-    template <typename result_type = redis_value>
-    task<result_type> command(std::initializer_list<std::string_view> args) const = delete;
 
     // Encodes synchronously before the returned cold task can suspend.
     template <typename result_type = redis_value>
@@ -102,14 +100,28 @@ public:
 
     // EVALSHA, falling back to EVAL only for NOSCRIPT, under one deadline.
     // Owns the script and all keys/arguments before returning the cold task.
-    [[nodiscard]] task<redis_value> eval_script(const redis_script& script, std::span<const std::string_view> keys = {}, std::span<const std::string_view> args = {}) const;
-    task<redis_value> eval_script(const redis_script&, std::initializer_list<std::string_view>, std::span<const std::string_view> = {}) const = delete;
-    task<redis_value> eval_script(const redis_script&, std::span<const std::string_view>, std::initializer_list<std::string_view>) const = delete;
-    task<redis_value> eval_script(const redis_script&, std::initializer_list<std::string_view>, std::initializer_list<std::string_view>) const = delete;
-
-    // Atomically increments `key` by `delta`, setting `ttl` only when the key
-    // has no active expiry. Returns the exact signed 64-bit value after INCRBY.
-    [[nodiscard]] task<std::int64_t> incr_with_expire(std::string_view key, timeout_duration ttl, std::int64_t delta = 1) const;
+    // When `result_type` is not `redis_value`, unpacks directly without
+    // building an intermediate `redis_value` tree (matching `command<T>()`).
+    template <typename result_type = redis_value>
+        requires(std::same_as<result_type, redis_value> || redis_direct_unpackable<result_type>)
+    [[nodiscard]] task<result_type> eval_script(const redis_script& script, argument_list<std::string_view> keys = {}, argument_list<std::string_view> args = {}) const {
+        registration_.require_active();
+        if (script.empty()) {
+            throw std::logic_error("redis script has been moved from");
+        }
+        auto call = detail::make_redis_encoded_script_call(script.sha1(), keys.span(), args.span());
+        if constexpr (std::same_as<result_type, redis_value>) {
+            return registration_.attach(execute_script(script, std::move(call)));
+        } else {
+            return registration_.attach(detail::run_direct_redis_script<result_type>(
+                pool(),
+                script,
+                std::move(call),
+                operation_options_,
+                request_stop_,
+                io_metrics_));
+        }
+    }
 
     // Every command owns its arguments before this call returns.
     template <typename result_type = redis_value, typename... args_type>
@@ -120,68 +132,73 @@ public:
     }
 
     // Runs an optimistic lock transaction on one exclusive pooled connection:
-    // executes WATCH <keys...>, runs `fn(tx)`, then automatically sends MULTI
-    // ... EXEC. Returns std::nullopt (or false for void callbacks) if EXEC was
-    // aborted due to concurrent key modification so callers can retry; returns
-    // UNWATCHed connections to the pool cleanly or evicts unhealthy ones.
-    template <redis_watched_callback fn_type>
-    [[nodiscard]] task<redis_watched_result_t<fn_type>> in_watched_transaction(std::string_view key, fn_type fn) const {
+    // executes WATCH <keys...>, runs `fn(tx)`, then commits via explicit
+    // `tx.exec*()` or automatic MULTI ... EXEC on return. Retries up to
+    // `options.max_retries_` times on WATCH conflict (EXEC returning nil),
+    // returning std::nullopt (or false for void callbacks) if aborted or
+    // discarded; returns UNWATCHed connections cleanly or evicts unhealthy ones.
+    template <redis_argument key_type, redis_watched_callback fn_type>
+    [[nodiscard]] task<redis_watched_result_t<fn_type>> in_watched_transaction(key_type&& key, fn_type fn, redis_watch_options options = {}) const {
         registration_.require_active();
-        const std::string_view keys[]{key};
+        detail::validate_redis_watch_options(options);
+        const std::string_view keys[]{std::string_view(key)};
         return registration_.attach(detail::run_watched_transaction(
             pool(),
             operation_options_,
             request_stop_,
             io_metrics_,
             detail::make_redis_watch_command(std::span<const std::string_view>(keys)),
+            std::move(options),
             std::move(fn)));
     }
 
     template <redis_watched_callback fn_type>
-    [[nodiscard]] task<redis_watched_result_t<fn_type>> in_watched_transaction(argument_list<std::string_view> keys, fn_type fn) const {
+    [[nodiscard]] task<redis_watched_result_t<fn_type>> in_watched_transaction(argument_list<std::string_view> keys, fn_type fn, redis_watch_options options = {}) const {
         registration_.require_active();
+        detail::validate_redis_watch_options(options);
         return registration_.attach(detail::run_watched_transaction(
             pool(),
             operation_options_,
             request_stop_,
             io_metrics_,
             detail::make_redis_watch_command(keys.span()),
+            std::move(options),
             std::move(fn)));
     }
 
     template <redis_watched_callback fn_type>
-    [[nodiscard]] task<redis_watched_result_t<fn_type>> in_watched_transaction(std::span<const std::string> keys, fn_type fn) const {
+    [[nodiscard]] task<redis_watched_result_t<fn_type>> in_watched_transaction(std::span<const std::string> keys, fn_type fn, redis_watch_options options = {}) const {
         registration_.require_active();
+        detail::validate_redis_watch_options(options);
         return registration_.attach(detail::run_watched_transaction(
             pool(),
             operation_options_,
             request_stop_,
             io_metrics_,
             detail::make_redis_watch_command(keys),
+            std::move(options),
             std::move(fn)));
     }
 
     // Blocking reads run on the blocking pool and never join a batch.
-    [[nodiscard]] task<std::optional<redis_key_value>> blpop(std::string_view key, redis_block_wait wait) const {
-        const std::string_view keys[]{key};
-        return blpop(std::span<const std::string_view>(keys), wait);
+    template <redis_argument key_type>
+    [[nodiscard]] task<std::optional<redis_key_value>> blpop(key_type&& key, redis_block_wait wait) const {
+        const std::string_view keys[]{std::string_view(key)};
+        return blpop(argument_list<std::string_view>(std::span<const std::string_view>(keys)), wait);
     }
-    [[nodiscard]] task<std::optional<redis_key_value>> blpop(std::span<const std::string_view> keys, redis_block_wait wait) const;
-    task<std::optional<redis_key_value>> blpop(std::initializer_list<std::string_view> keys, redis_block_wait wait) const = delete;
-    [[nodiscard]] task<std::optional<redis_key_value>> brpop(std::string_view key, redis_block_wait wait) const {
-        const std::string_view keys[]{key};
-        return brpop(std::span<const std::string_view>(keys), wait);
+    [[nodiscard]] task<std::optional<redis_key_value>> blpop(argument_list<std::string_view> keys, redis_block_wait wait) const;
+    template <redis_argument key_type>
+    [[nodiscard]] task<std::optional<redis_key_value>> brpop(key_type&& key, redis_block_wait wait) const {
+        const std::string_view keys[]{std::string_view(key)};
+        return brpop(argument_list<std::string_view>(std::span<const std::string_view>(keys)), wait);
     }
-    [[nodiscard]] task<std::optional<redis_key_value>> brpop(std::span<const std::string_view> keys, redis_block_wait wait) const;
-    task<std::optional<redis_key_value>> brpop(std::initializer_list<std::string_view> keys, redis_block_wait wait) const = delete;
+    [[nodiscard]] task<std::optional<redis_key_value>> brpop(argument_list<std::string_view> keys, redis_block_wait wait) const;
     // std::nullopt is the server's nil reply: no stream returned an entry.
     // With options.block_ set, runs on the blocking pool (requiring a stop_token
     // or finite timeout); without block_, runs on the regular pool.
-    [[nodiscard]] task<std::optional<std::vector<redis_stream_read_result>>> xread(std::span<const redis_stream_read_view> streams, redis_xread_options options = {}) const;
-    task<std::optional<std::vector<redis_stream_read_result>>> xread(std::initializer_list<redis_stream_read_view> streams, redis_xread_options options = {}) const = delete;
+    [[nodiscard]] task<std::optional<std::vector<redis_stream_read_result>>> xread(argument_list<redis_stream_read_view> streams, redis_xread_options options = {}) const;
     // std::nullopt is the server's nil reply: no stream returned an entry.
-    [[nodiscard]] task<std::optional<std::vector<redis_stream_read_result>>> xread_group(std::string_view group, std::string_view consumer, std::span<const redis_stream_read_view> streams, redis_xread_group_options options = {}) const;
-    task<std::optional<std::vector<redis_stream_read_result>>> xread_group(std::string_view group, std::string_view consumer, std::initializer_list<redis_stream_read_view> streams, redis_xread_group_options options = {}) const = delete;
+    [[nodiscard]] task<std::optional<std::vector<redis_stream_read_result>>> xread_group(std::string_view group, std::string_view consumer, argument_list<redis_stream_read_view> streams, redis_xread_group_options options = {}) const;
 
     // 每批命令共享一次租约及同一连接，WAIT/WAITAOF 只保护该批中位于
     // 屏障之前的写入，不保护此前通过独立 executor 调用完成的写入。
@@ -208,19 +225,13 @@ public:
     // stoppable token or a finite timeout (std::invalid_argument otherwise).
     [[nodiscard]] redis_subscription subscription() const;
 
-    // A repository over `mapping`, which it borrows: keep the mapping alive
-    // until the repository is destroyed. Build the mapping once
-    // (redis_search_mapping<entity_type>::create) and reuse it for every request.
-    template <typename entity_type>
-    [[nodiscard]] redis_repository<entity_type> repository(const redis_search_mapping<entity_type>& mapping RUVIA_LIFETIMEBOUND) const;
-    template <typename entity_type>
-    redis_repository<entity_type> repository(redis_search_mapping<entity_type>&& mapping) const = delete;
-    template <typename entity_type>
-    redis_repository<entity_type> repository(const redis_search_mapping<entity_type>&& mapping) const = delete;
-    // A repository over the entity's unindexed default mapping: key-addressed
-    // operations only, since RediSearch queries need indexed columns.
+    // A copyable repository whose RediSearch schema is derived at compile time
+    // from `entity_type`'s `RUVIA_MODEL` options (`RUVIA_REDIS_PREFIX`,
+    // `RUVIA_REDIS_INDEX`, `RUVIA_REDIS_TAG`/`TEXT`/`NUMERIC`/`SORTABLE`/`FIELD`).
     template <typename entity_type>
     [[nodiscard]] redis_repository<entity_type> repository() const;
+    template <typename entity_type>
+    [[nodiscard]] redis_repository<entity_type> repository(redis_repository_options options) const;
 
 private:
     friend struct detail::redis_executor_access;
@@ -228,6 +239,7 @@ private:
     friend class redis_command_set<redis_executor>;
     template <typename entity_type>
     friend class redis_repository;
+    friend task<std::int64_t> redis_incr_with_expire(const redis_executor& redis, std::string_view key, timeout_duration ttl, std::int64_t delta);
 
     // ORM commands are compiled straight into owned standard containers or RESP
     // wire buffers and moved into the operation; they are never stateful or blocking.
@@ -284,6 +296,10 @@ private:
     stop_token request_stop_;
     ::ruvia::capability_registration<&redis_executor::expire_capability> registration_;
 };
+
+// Atomically increments `key` by `delta`, setting `ttl` only when the key
+// has no active expiry. Returns the exact signed 64-bit value after INCRBY.
+[[nodiscard]] task<std::int64_t> redis_incr_with_expire(const redis_executor& redis, std::string_view key, timeout_duration ttl, std::int64_t delta = 1);
 
 }  // namespace ruvia
 

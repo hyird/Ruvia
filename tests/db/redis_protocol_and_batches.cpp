@@ -64,7 +64,7 @@ concept can_move_error = requires(t v) { std::move(v).error(); };
 template <typename t>
 concept can_move_array = requires(t v) { std::move(v).array(); };
 template <typename t>
-concept accepts_init_list_blocking = requires(const t& ex, ruvia::redis_block_wait w) { ex.blpop(std::initializer_list<std::string_view>{}, w); } || requires(const t& ex, ruvia::redis_block_wait w) { ex.brpop(std::initializer_list<std::string_view>{}, w); } || requires(const t& ex) { ex.xread(std::initializer_list<ruvia::redis_stream_read_view>{}); } || requires(const t& ex) { ex.xread_group("g", "c", std::initializer_list<ruvia::redis_stream_read_view>{}); };
+concept accepts_argument_list_blocking = requires(const t& ex, ruvia::redis_block_wait w) { ex.blpop({"a", "b"}, w); } && requires(const t& ex, ruvia::redis_block_wait w) { ex.brpop({"a", "b"}, w); } && requires(const t& ex) { ex.xread({ruvia::redis_stream_read_view{"s", "0"}}); } && requires(const t& ex) { ex.xread_group("g", "c", {ruvia::redis_stream_read_view{"s", ">"}}); };
 
 static_assert(const_redis_commands<ruvia::redis_executor> && !const_redis_commands<ruvia::redis_pipeline> && !const_redis_commands<ruvia::redis_transaction>);
 static_assert(redis_batch_value_categories<ruvia::redis_pipeline> && redis_batch_value_categories<ruvia::redis_transaction>);
@@ -72,7 +72,7 @@ static_assert(!can_const_set<ruvia::redis_pipeline> && !can_const_set<ruvia::red
 static_assert(!can_move_string<ruvia::redis_value> && !can_move_error<ruvia::redis_value> && !can_move_array<ruvia::redis_value>);
 static_assert(requires(ruvia::redis_value v) { std::move(v).take_string(); std::move(v).take_error(); std::move(v).take_array(); });
 static_assert(requires(ruvia::redis_set_result r, ruvia::redis_key_value kv, ruvia::redis_scored_value sv, ruvia::redis_scan_result p, ruvia::redis_stream_entry e, ruvia::redis_stream_read_result sr) { std::move(r).take_previous(); std::move(kv).take_key(); std::move(kv).take_value(); std::move(sv).take_value(); std::move(p).take_entries(); std::move(e).take_id(); std::move(e).take_fields(); std::move(sr).take_stream(); std::move(sr).take_entries(); });
-static_assert(!accepts_init_list_blocking<ruvia::redis_executor>);
+static_assert(accepts_argument_list_blocking<ruvia::redis_executor>);
 static_assert(!std::is_copy_constructible_v<ruvia::redis_scan_result> && !std::is_copy_assignable_v<ruvia::redis_scan_result> && !std::is_copy_constructible_v<ruvia::redis_hscan_result> && !std::is_copy_assignable_v<ruvia::redis_hscan_result> && !std::is_copy_constructible_v<ruvia::redis_zscan_result> && !std::is_copy_assignable_v<ruvia::redis_zscan_result>);
 
 struct non_movable_watched_cb final {

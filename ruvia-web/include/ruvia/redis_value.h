@@ -25,6 +25,7 @@
 #include <tl/expected.hpp>
 
 #include "ruvia/borrowed_text.h"
+#include "ruvia/byte_view.h"
 #include "ruvia/checked_integer.h"
 #include "ruvia/data_common.h"
 #include "ruvia/lifetimebound.h"
@@ -38,7 +39,7 @@ class redis_key_value;
 class redis_scored_value;
 
 namespace detail {
-class redis_search_mapping_core;
+struct redis_orm_command_access;
 }
 
 // Immutable owned Lua source with its SHA1 computed once at construction.
@@ -89,7 +90,7 @@ public:
     }
 
 private:
-    friend class detail::redis_search_mapping_core;
+    friend struct detail::redis_orm_command_access;
     explicit redis_compiled_command(std::vector<std::string>&& arguments) noexcept :
         arguments_(std::move(arguments)) {}
 
@@ -548,9 +549,52 @@ template <text_scalar t_type, typename number_type>
 
 }  // namespace detail
 
+enum class redis_error_kind : std::uint8_t {
+    wrong_type,
+    no_script,
+    moved,
+    ask,
+    no_auth,
+    oom,
+    readonly,
+    busy_group,
+    no_group,
+    timeout,
+    connection_lost,
+    protocol_mismatch,
+    other,
+};
+
+struct redis_error_info final {
+    redis_error_kind kind_{redis_error_kind::other};
+    std::string_view server_prefix_{};
+};
+
 class redis_error final : public std::system_error {
 public:
     redis_error(backend_error_code code, std::string_view message);
+    redis_error(backend_error_code code, std::string_view message, redis_error_info info);
+
+    redis_error(const redis_error&) noexcept = default;
+    redis_error(redis_error&&) noexcept = default;
+    redis_error& operator=(const redis_error&) noexcept = default;
+    redis_error& operator=(redis_error&&) noexcept = default;
+
+    [[nodiscard]] redis_error_kind kind() const noexcept {
+        return kind_;
+    }
+
+    [[nodiscard]] std::optional<std::string_view> server_prefix() const& noexcept RUVIA_LIFETIMEBOUND {
+        if (server_prefix_ == nullptr || server_prefix_->empty()) {
+            return std::nullopt;
+        }
+        return *server_prefix_;
+    }
+    std::optional<std::string_view> server_prefix() const&& = delete;
+
+private:
+    redis_error_kind kind_{redis_error_kind::other};
+    std::shared_ptr<const std::string> server_prefix_;
 };
 
 class redis_value final {
@@ -632,6 +676,16 @@ public:
     [[nodiscard]] std::string_view string() const& RUVIA_LIFETIMEBOUND;
     [[nodiscard]] std::string_view string() const&& = delete;
     [[nodiscard]] std::string take_string() &&;
+    [[nodiscard]] std::optional<byte_view> raw_bytes() const& noexcept RUVIA_LIFETIMEBOUND {
+        if (is_big_number()) {
+            return as_bytes(big_number());
+        }
+        if (is_string()) {
+            return as_bytes(string());
+        }
+        return std::nullopt;
+    }
+    std::optional<byte_view> raw_bytes() const&& = delete;
     [[nodiscard]] std::string_view verbatim_format() const& RUVIA_LIFETIMEBOUND;
     [[nodiscard]] std::string_view verbatim_format() const&& = delete;
     [[nodiscard]] std::string_view error() const& RUVIA_LIFETIMEBOUND;
@@ -668,7 +722,13 @@ public:
                 return detail::try_redis_number<t_type>(double_value());
             }
             if (is_big_number() || is_string()) {
-                return detail::try_convert_text<t_type>(is_big_number() ? big_number() : string());
+                const auto text = is_big_number() ? big_number() : string();
+                if constexpr (std::floating_point<t_type>) {
+                    if (const auto special = detail::redis_special_float<t_type>(text)) {
+                        return *special;
+                    }
+                }
+                return detail::try_convert_text<t_type>(text);
             }
             return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "redis reply kind cannot convert to requested scalar"));
         };
@@ -692,7 +752,20 @@ public:
         }
         return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "redis reply kind has no string view"));
     }
+    template <std::same_as<byte_view> t_type>
+    [[nodiscard]] tl::expected<std::optional<t_type>, conversion_error> try_as() const& RUVIA_LIFETIMEBOUND {
+        using expected_type = tl::expected<std::optional<t_type>, conversion_error>;
+        if (is_null()) {
+            return expected_type(tl::in_place, std::nullopt);
+        }
+        if (const auto bytes = raw_bytes()) {
+            return expected_type(tl::in_place, *bytes);
+        }
+        return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "redis reply kind has no byte view"));
+    }
     template <text_scalar t_type>
+    [[nodiscard]] tl::expected<std::optional<t_type>, conversion_error> try_as() const&& = delete;
+    template <std::same_as<byte_view> t_type>
     [[nodiscard]] tl::expected<std::optional<t_type>, conversion_error> try_as() const&& = delete;
 
     template <text_scalar t_type>
@@ -712,7 +785,17 @@ public:
         }
         return *decoded;
     }
+    template <std::same_as<byte_view> t_type>
+    [[nodiscard]] std::optional<t_type> as() const& RUVIA_LIFETIMEBOUND {
+        auto decoded = try_as<t_type>();
+        if (!decoded) {
+            throw decoded.error();
+        }
+        return *decoded;
+    }
     template <text_scalar t_type>
+    [[nodiscard]] std::optional<t_type> as() const&& = delete;
+    template <std::same_as<byte_view> t_type>
     [[nodiscard]] std::optional<t_type> as() const&& = delete;
 
     friend bool operator==(const redis_value& left, const redis_value& right);

@@ -241,7 +241,7 @@ protected:
     session_store() noexcept = default;
 };
 
-using session_store_resolver = move_only_function<session_store&(context&) const>;
+using session_store_resolver = move_only_function<std::shared_ptr<session_store>(context&) const>;
 
 // Executes one server-side session exchange around `next`: owns `policy` and
 // `resolve_store` synchronously before returning its cold task, verifies the

@@ -997,8 +997,94 @@ bool is_redis_subscription_pong(const redis_value& value) {
 
 namespace ruvia {
 
+namespace {
+
+[[nodiscard]] bool is_redis_error_prefix_token(std::string_view token) noexcept {
+    if (token.empty()) {
+        return false;
+    }
+    bool has_upper = false;
+    for (const char ch : token) {
+        if (ch >= 'A' && ch <= 'Z') {
+            has_upper = true;
+        } else if ((ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    return has_upper;
+}
+
+[[nodiscard]] std::string_view strip_transaction_reply_header(std::string_view message) noexcept {
+    constexpr std::string_view prefix = "redis transaction reply ";
+    if (!message.starts_with(prefix)) {
+        return message;
+    }
+    auto rest = message.substr(prefix.size());
+    std::size_t digits = 0;
+    while (digits < rest.size() && rest[digits] >= '0' && rest[digits] <= '9') {
+        ++digits;
+    }
+    if (digits == 0 || rest.size() < digits + 2 || rest[digits] != ':' || rest[digits + 1] != ' ') {
+        return message;
+    }
+    return rest.substr(digits + 2);
+}
+
+[[nodiscard]] redis_error_info classify_redis_error(backend_error_code code, std::string_view message) noexcept {
+    switch (code) {
+        case backend_error_code::timeout:
+            return {.kind_ = redis_error_kind::timeout};
+        case backend_error_code::connect_failed:
+        case backend_error_code::io_error:
+        case backend_error_code::closing:
+            return {.kind_ = redis_error_kind::connection_lost};
+        case backend_error_code::protocol_error:
+            return {.kind_ = redis_error_kind::protocol_mismatch};
+        case backend_error_code::command_failed: {
+            const auto payload = strip_transaction_reply_header(message);
+            const auto space = payload.find_first_of(" \t\r\n");
+            const auto token = space == std::string_view::npos ? payload : payload.substr(0, space);
+            if (!is_redis_error_prefix_token(token)) {
+                return {.kind_ = redis_error_kind::other};
+            }
+            redis_error_kind kind = redis_error_kind::other;
+            if (token == "WRONGTYPE") {
+                kind = redis_error_kind::wrong_type;
+            } else if (token == "NOSCRIPT") {
+                kind = redis_error_kind::no_script;
+            } else if (token == "MOVED") {
+                kind = redis_error_kind::moved;
+            } else if (token == "ASK") {
+                kind = redis_error_kind::ask;
+            } else if (token == "NOAUTH") {
+                kind = redis_error_kind::no_auth;
+            } else if (token == "OOM") {
+                kind = redis_error_kind::oom;
+            } else if (token == "READONLY") {
+                kind = redis_error_kind::readonly;
+            } else if (token == "BUSYGROUP") {
+                kind = redis_error_kind::busy_group;
+            } else if (token == "NOGROUP") {
+                kind = redis_error_kind::no_group;
+            }
+            return {.kind_ = kind, .server_prefix_ = token};
+        }
+        default:
+            return {.kind_ = redis_error_kind::other};
+    }
+}
+
+}  // namespace
+
 redis_error::redis_error(backend_error_code code, std::string_view message) :
-    std::system_error(make_error_code(code), std::string(message)) {}
+    redis_error(code, message, classify_redis_error(code, message)) {}
+
+redis_error::redis_error(backend_error_code code, std::string_view message, redis_error_info info) :
+    std::system_error(make_error_code(code), std::string(message)),
+    kind_(info.kind_),
+    server_prefix_(info.server_prefix_.empty() ? nullptr : std::make_shared<const std::string>(info.server_prefix_)) {}
 
 redis_value::vector_node_storage::vector_node_storage(std::size_t capacity) {
     items_.reserve(capacity);
