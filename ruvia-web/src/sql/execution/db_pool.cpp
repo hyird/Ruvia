@@ -313,6 +313,9 @@ void db_pool<driver_type>::slot_policy::throw_acquire_failure(const db_pool& poo
             throw db_error(backend_error_code::timeout, pool.config_.driver_, "database connection pool acquire timed out",
                 db_error_info{.kind_ = db_error_kind::statement_timeout});
         case wait_status::cancelled:
+            if (pool.leases_.closing()) {
+                throw pool.closing_error();
+            }
             throw db_error(backend_error_code::cancelled, pool.config_.driver_, "database operation cancelled",
                 db_error_info{.kind_ = db_error_kind::other});
         case wait_status::closed:
@@ -326,7 +329,7 @@ void db_pool<driver_type>::slot_policy::throw_acquire_failure(const db_pool& poo
 
 template <typename driver_type>
 void db_pool<driver_type>::slot_policy::throw_aborted(const db_pool& pool, pool_slot_abort_reason reason) {
-    if (reason == pool_slot_abort_reason::cancelled) {
+    if (reason == pool_slot_abort_reason::cancelled && !pool.leases_.closing()) {
         throw db_error(backend_error_code::cancelled, pool.config_.driver_, "database operation cancelled",
             db_error_info{.kind_ = db_error_kind::other});
     }
@@ -422,8 +425,7 @@ db_error db_pool<driver_type>::timed_out() const {
 
 template <typename driver_type>
 db_error db_pool<driver_type>::closing_error() const {
-    return db_error(backend_error_code::closing, driver_type::driver, "database client is closing",
-        db_error_info{.kind_ = db_error_kind::connection_lost});
+    return db_error(backend_error_code::closing, driver_type::driver, "database client is closing");
 }
 
 template <typename driver_type>

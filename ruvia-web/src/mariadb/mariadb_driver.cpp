@@ -613,10 +613,8 @@ task<void> mariadb_driver::connect(pool_type& pool, std::size_t index, const ope
     if (mysql_optionsv(&initialized, MYSQL_SET_CHARSET_NAME, "utf8mb4") != 0) {
         throw mysql_error(initialized, "configuring MariaDB utf8mb4", backend_error_code::connect_failed);
     }
-    if (!set_mysql_timeout(initialized, MYSQL_OPT_CONNECT_TIMEOUT, config.connect_timeout_) ||
-        !set_mysql_timeout(initialized, MYSQL_OPT_READ_TIMEOUT, config.read_timeout_) ||
-        !set_mysql_timeout(initialized, MYSQL_OPT_WRITE_TIMEOUT, config.write_timeout_)) {
-        throw mysql_error(initialized, "configuring MariaDB timeouts", backend_error_code::connect_failed);
+    if (!set_mysql_timeout(initialized, MYSQL_OPT_CONNECT_TIMEOUT, config.connect_timeout_)) {
+        throw mysql_error(initialized, "configuring MariaDB connect timeout", backend_error_code::connect_failed);
     }
     const my_bool reconnect = 0;
     if (mysql_optionsv(&initialized, MYSQL_OPT_RECONNECT, &reconnect) != 0) {

@@ -295,6 +295,12 @@ db_driver detail::db_transaction_state::query_driver() const {
     return db_pool_driver(operation_.preparation_payload().client_);
 }
 
+const worker_ref& detail::db_transaction_state::worker() const {
+    return visit_db_pool(operation_.preparation_payload().client_, [](const auto& client) -> const worker_ref& {
+        return client.worker();
+    });
+}
+
 template <bool with_count>
 task<detail::db_query_result<with_count>> detail::db_transaction_state::prepare_query(const db_query& query, const db_query* count, db_statement_policy policy, operation_options options) {
     const db_query_backend backend{operation_.preparation_payload().client_, io_metrics_};

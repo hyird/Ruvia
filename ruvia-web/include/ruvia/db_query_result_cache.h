@@ -3,13 +3,10 @@
 #ifdef RUVIA_ENABLE_DATABASE
 
 #include <concepts>
-#include <cstdint>
-#include <initializer_list>
-#include <optional>
 #include <span>
 #include <string_view>
-#include <utility>
 
+#include "ruvia/borrowed_text.h"
 #include "ruvia/capability_scope.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
@@ -23,39 +20,30 @@ namespace detail {
 class db_query_cache_state;
 }  // namespace detail
 
-// Compare the entire stamp: a namespace-wide invalidation also affects this table.
-struct db_table_generation final {
-    std::uint64_t global_{};
-    std::uint64_t table_{};
-
-    bool operator==(const db_table_generation&) const = default;
-};
-
 class db_query_result_cache final {
 public:
     db_query_result_cache(const db_query_result_cache& other) noexcept;
     db_query_result_cache& operator=(const db_query_result_cache&) = delete;
-    // Synchronous, scoped to this alias; nullopt if the store requires I/O.
-    [[nodiscard]] std::optional<db_table_generation> table_generation(std::string_view table) const;
+
+    [[nodiscard]] db_query_result_cache with_options(operation_options options) const;
+
     // Removes the entries cached under each id passed to with_cache(), including the
     // get_first/get_exists/get_count results a repository builder derived from it.
     // Both ids and tags are consumed before returning the cold task.
-    [[nodiscard]] task<void> remove(std::span<const std::string_view> ids) const;
+    [[nodiscard]] task<void> remove(argument_list<std::string_view> ids) const;
     template <typename... ids_type>
         requires(sizeof...(ids_type) > 0 && (std::convertible_to<ids_type&&, std::string_view> && ...))
     [[nodiscard]] task<void> remove(ids_type&&... ids) const {
         const std::string_view views[]{std::string_view(ids)...};
-        return remove(std::span<const std::string_view>(views));
+        return remove(argument_list<std::string_view>(std::span<const std::string_view>(views)));
     }
-    task<void> remove(std::initializer_list<std::string_view>) const = delete;
-    [[nodiscard]] task<void> invalidate_tags(std::span<const std::string_view> tags) const;
+    [[nodiscard]] task<void> invalidate_tags(argument_list<std::string_view> tags) const;
     template <typename... tags_type>
         requires(sizeof...(tags_type) > 0 && (std::convertible_to<tags_type&&, std::string_view> && ...))
     [[nodiscard]] task<void> invalidate_tags(tags_type&&... tags) const {
         const std::string_view views[]{std::string_view(tags)...};
-        return invalidate_tags(std::span<const std::string_view>(views));
+        return invalidate_tags(argument_list<std::string_view>(std::span<const std::string_view>(views)));
     }
-    task<void> invalidate_tags(std::initializer_list<std::string_view>) const = delete;
     [[nodiscard]] task<void> clear() const;
 
 private:

@@ -13,6 +13,7 @@
 
 #include "ruvia/capability_scope.h"
 #include "ruvia/db_executor.h"
+#include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
@@ -37,14 +38,51 @@ struct db_executor_access final {
     [[nodiscard]] static db_executor make_scoped(const db_client& client, const const_worker_services& services);
 };
 
+// Single database pool + optional query-result cache runtime owned directly by
+// standalone db_client (without a 1-entry db_registry wrapper) and db_migrator.
+class db_client_runtime final {
+public:
+    template <typename driver_type>
+    using pool_owner_ptr_type = std::unique_ptr<db_pool<driver_type>>;
+#if defined(RUVIA_ENABLE_MARIADB) && defined(RUVIA_ENABLE_POSTGRESQL)
+    using pool_owner_type = std::variant<pool_owner_ptr_type<mariadb_driver>, pool_owner_ptr_type<postgresql_driver>>;
+#elif defined(RUVIA_ENABLE_MARIADB)
+    using pool_owner_type = std::variant<pool_owner_ptr_type<mariadb_driver>>;
+#else
+    using pool_owner_type = std::variant<pool_owner_ptr_type<postgresql_driver>>;
+#endif
+
+    db_client_runtime(asio::io_context& io_context, const worker_ref& worker_value, db_config_storage config);
+    db_client_runtime(asio::io_context& io_context, const worker_ref& worker_value, const db_config& config, std::shared_ptr<db_query_cache_store> store, const db_cache_config& policy);
+#ifdef RUVIA_ENABLE_REDIS
+    db_client_runtime(asio::io_context& io_context, const worker_ref& worker_value, const db_config& config, const redis_executor& redis, const db_cache_config& policy);
+#endif
+    ~db_client_runtime();
+
+    db_client_runtime(const db_client_runtime&) = delete;
+    db_client_runtime& operator=(const db_client_runtime&) = delete;
+
+    [[nodiscard]] task<void> connect(operation_options options = {});
+    void close_now() noexcept;
+    [[nodiscard]] task<void> join_after_operations() &;
+    [[nodiscard]] db_executor executor(capability_scope& scope, request_io_metrics* io_metrics, operation_options options = {}) const;
+    [[nodiscard]] db_executor scoped_executor(const const_worker_services& services, stop_token client_stop = {}) const;
+
+    [[nodiscard]] static pool_owner_type make_pool(asio::io_context& io_context, const worker_ref& worker_value, db_config_storage config);
+    [[nodiscard]] static db_pool_ref_type pool_ref(const pool_owner_type& owner_value) noexcept;
+    [[nodiscard]] static const db_config_storage& pool_config(const pool_owner_type& owner_value) noexcept;
+
+private:
+    worker_ref worker_;
+    pool_owner_type pool_;
+    std::unique_ptr<db_query_cache_state> cache_;
+};
+
 class db_registry final {
 public:
-    db_registry(asio::io_context& io_context, const worker_ref& worker_value, db_config_storage config);
+    using pool_owner_type = db_client_runtime::pool_owner_type;
+
     db_registry(asio::io_context& io_context, const worker_ref& worker_value, std::span<const db_definition> databases, redis_registry* redis = nullptr);
-    db_registry(asio::io_context& io_context, const worker_ref& worker_value, const db_config& config, std::shared_ptr<db_query_cache_store> store, const db_cache_config& policy);
-#ifdef RUVIA_ENABLE_REDIS
-    db_registry(asio::io_context& io_context, const worker_ref& worker_value, const db_config& config, const redis_executor& redis, const db_cache_config& policy);
-#endif
     ~db_registry();
 
     db_registry(const db_registry&) = delete;
@@ -56,16 +94,6 @@ public:
     [[nodiscard]] task<void> join_after_operations() &;
     [[nodiscard]] db_executor get(capability_scope& scope, request_io_metrics* io_metrics, std::optional<std::string_view> alias = {}) const;
     [[nodiscard]] db_executor get(const const_worker_services& services, std::optional<std::string_view> alias = {}) const;
-
-    template <typename driver_type>
-    using pool_owner_ptr_type = std::unique_ptr<db_pool<driver_type>>;
-#if defined(RUVIA_ENABLE_MARIADB) && defined(RUVIA_ENABLE_POSTGRESQL)
-    using pool_owner_type = std::variant<pool_owner_ptr_type<mariadb_driver>, pool_owner_ptr_type<postgresql_driver>>;
-#elif defined(RUVIA_ENABLE_MARIADB)
-    using pool_owner_type = std::variant<pool_owner_ptr_type<mariadb_driver>>;
-#else
-    using pool_owner_type = std::variant<pool_owner_ptr_type<postgresql_driver>>;
-#endif
 
 private:
     void add(asio::io_context& io_context, const worker_ref& worker, db_config_storage config);
@@ -88,9 +116,6 @@ private:
     };
 
     void attach_cache(std::size_t index, const worker_ref& worker_value, std::shared_ptr<db_query_cache_store> store, const db_cache_config_storage& policy, const db_config_storage& config);
-#ifdef RUVIA_ENABLE_REDIS
-    void attach_cache(std::size_t index, const worker_ref& worker_value, const redis_executor& redis, const db_cache_config_storage& policy, const db_config_storage& config);
-#endif
 
     worker_ref worker_;
     std::vector<entry_type> entries_;

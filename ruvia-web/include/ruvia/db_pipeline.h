@@ -136,15 +136,13 @@ public:
     RUVIA_DETAIL_DB_PIPELINE_CMD(execute, false)
 #undef RUVIA_DETAIL_DB_PIPELINE_CMD
 
-    [[nodiscard]] task<std::vector<db_pipeline_result>> flush(operation_options options = {}) &;
-    [[nodiscard]] task<std::vector<db_pipeline_result>> flush(operation_options options = {}) &&;
+    [[nodiscard]] task<std::vector<db_pipeline_result>> flush() &;
+    [[nodiscard]] task<std::vector<db_pipeline_result>> flush() &&;
 
 private:
+    friend class db_connection;
     friend class db_executor;
-    friend class db_session;
-    friend class db_session_operations;
     friend class db_transaction;
-    friend class db_transaction_operations;
 
     db_pipeline(detail::db_pool_ref_type client, ::ruvia::capability_scope& scope, request_io_metrics* io_metrics, detail::db_query_cache_state* cache, operation_options options, stop_token request_stop, db_driver driver, db_statement_policy statement_policy) noexcept;
     db_pipeline(const std::shared_ptr<detail::db_transaction_state>& transaction, operation_options options, db_statement_policy statement_policy);

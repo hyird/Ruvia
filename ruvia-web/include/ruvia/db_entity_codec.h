@@ -119,7 +119,7 @@ public:
     explicit db_entity_row_decoder(std::span<const std::string> names, const std::array<bool, column_count>& selected = all_columns, bool wildcard = false) {
         bool ordered = names.size() == column_count;
         for_each_descriptor<columns_type>([&]<typename column_type, std::size_t i> {
-            ordered = ordered && names[i] == column_type::name.view();
+            ordered = ordered && names[i] == column_type::sql_name.view();
         });
         for_each_descriptor<columns_type>([&]<typename column_type, std::size_t i> {
             if (!selected[i] && !wildcard) {
@@ -132,7 +132,7 @@ public:
             }
             std::size_t match_index = missing_column;
             for (std::size_t j = 0; j < names.size(); ++j) {
-                if (names[j] == column_type::name.view()) {
+                if (names[j] == column_type::sql_name.view()) {
                     if (match_index != missing_column) {
                         throw conversion_error(conversion_error::code_type::invalid_format, "database result has ambiguous mapped column names");
                     }
@@ -174,71 +174,10 @@ private:
     std::array<std::size_t, column_count> indices_;
 };
 
-inline void append_postgresql_array_quoted(std::string& output, std::string_view remaining) {
-    output.push_back('"');
-    while (!remaining.empty()) {
-        const auto next_value = std::ranges::find_if(remaining, [](char ch) noexcept {
-            return ch == '"' || ch == '\\' || ch == '\0';
-        });
-        if (next_value == remaining.end()) {
-            output.append(remaining);
-            break;
-        }
-        const auto special = static_cast<std::size_t>(next_value - remaining.begin());
-        if (special != 0) {
-            output.append(remaining.data(), special);
-        }
-        auto escaped_end = special;
-        do {
-            const char ch = remaining[escaped_end];
-            if (ch == '\0') {
-                throw std::invalid_argument("PostgreSQL array text cannot contain NUL");
-            }
-            output.push_back('\\');
-            output.push_back(ch);
-            ++escaped_end;
-        } while (escaped_end < remaining.size() && (remaining[escaped_end] == '"' || remaining[escaped_end] == '\\' || remaining[escaped_end] == '\0'));
-        remaining.remove_prefix(escaped_end);
-    }
-    output.push_back('"');
-}
-
-template <typename t_type>
-void append_entity_array_value(std::string& output, const t_type& value) {
-    if constexpr (is_optional_v<t_type>) {
-        if (value) {
-            append_entity_array_value(output, *value);
-        } else {
-            output += "NULL";
-        }
-    } else if constexpr (std::is_same_v<t_type, std::string>) {
-        append_postgresql_array_quoted(output, std::string_view(value));
-    } else if constexpr (std::is_same_v<t_type, std::vector<std::byte>>) {
-        output += "\"\\\\x";
-        append_lower_hex(output, byte_view(value));
-        output.push_back('"');
-    } else if constexpr (std::is_same_v<t_type, uuid>) {
-        output += value.to_string();
-    } else if constexpr (std::is_same_v<t_type, decimal>) {
-        value.append_to(output);
-    } else if constexpr (is_civil_date<t_type>) {
-        append_civil_date(output, value);
-    } else if constexpr (is_chrono_timestamp<t_type>) {
-        output.push_back('"');
-        append_rfc3339(output, value);
-        output.push_back('"');
-    } else if constexpr (is_ruvia_enum<t_type>) {
-        append_postgresql_array_quoted(output, require_enum_name(value));
-    } else if constexpr (std::is_same_v<t_type, bool>) {
-        output += value ? "t" : "f";
-    } else if constexpr (std::is_floating_point_v<t_type>) {
-        append_db_number(output, value);
-    } else if constexpr (std::is_signed_v<t_type>) {
-        append_db_number(output, static_cast<std::int64_t>(value));
-    } else {
-        append_db_number(output, static_cast<std::uint64_t>(value));
-    }
-}
+// Shared PostgreSQL text array literal encoder used by both ORM array fields
+// and pg_unnest_batch.
+void append_postgresql_array_quoted(std::string& output, std::string_view remaining);
+[[nodiscard]] std::string encode_pg_array_literal(std::span<const db_value> values);
 
 template <typename t_type>
 db_value entity_db_value(const t_type& value) {
@@ -249,23 +188,23 @@ db_value entity_db_value(const t_type& value) {
     } else if constexpr (std::is_same_v<t_type, bool> || is_model_integer<t_type> || std::is_floating_point_v<t_type> || std::is_same_v<t_type, uuid> || std::is_same_v<t_type, decimal> || is_civil_date<t_type> || is_chrono_timestamp<t_type> || is_ruvia_enum<t_type>) {
         return db_value(value);
     } else if constexpr (is_db_array_v<t_type>) {
-        std::string encoded;
-        encoded.reserve(2U + value.size() * 4U);
-        encoded.push_back('{');
-        bool first = true;
+        std::vector<db_value> elements;
+        elements.reserve(value.size());
         for (const auto& item : value) {
-            if (!first) {
-                encoded.push_back(',');
-            }
-            first = false;
-            if constexpr (std::is_same_v<typename is_db_array<t_type>::value_type, bool>) {
-                append_entity_array_value(encoded, static_cast<bool>(item));
+            using elem_type = typename is_db_array<t_type>::value_type;
+            if constexpr (is_optional_v<elem_type>) {
+                if (item) {
+                    elements.push_back(entity_db_value(*item));
+                } else {
+                    elements.emplace_back(nullptr);
+                }
+            } else if constexpr (std::is_same_v<elem_type, bool>) {
+                elements.emplace_back(static_cast<bool>(item));
             } else {
-                append_entity_array_value(encoded, item);
+                elements.push_back(entity_db_value(item));
             }
         }
-        encoded.push_back('}');
-        return db_value_access::owned_string(std::move(encoded));
+        return db_value_access::owned_string(encode_pg_array_literal(elements));
     } else {
         static_assert(std::is_same_v<t_type, void>, "unsupported entity value type");
     }

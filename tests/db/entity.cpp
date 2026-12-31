@@ -82,7 +82,7 @@ RUVIA_MODEL(
     RUVIA_OPTIONAL_FIELD(joined_on, ruvia::civil_date),
     RUVIA_OPTIONAL_FIELD(updated_at, ruvia::utc_microseconds),
     RUVIA_OPTIONAL_FIELD(avatar, std::vector<std::byte>, RUVIA_NULLABLE),
-    RUVIA_OPTIONAL_FIELD(metadata, std::string, RUVIA_DB_TYPE(ruvia::db_data_type::jsonb), RUVIA_NULLABLE),
+    RUVIA_OPTIONAL_FIELD(metadata, std::string, RUVIA_DB_TYPE(ruvia::db_data_type::jsonb), RUVIA_RAW_JSON, RUVIA_NULLABLE),
     RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<std::string>),
     RUVIA_OPTIONAL_FIELD(display, std::string),
     RUVIA_OPTIONAL_FIELD(limits, ruvia::model_array<std::int32_t>),
@@ -261,8 +261,7 @@ concept accepts_in_transaction = requires(const e& x, f fn, options... opts) { x
 template <typename t, typename f>
 concept accepts_in_savepoint = requires(t& x, f fn) { x.in_savepoint("sp", fn); };
 
-static_assert(can_derive_db_options<db_transaction&> && !can_derive_db_options<const db_transaction&> && !can_derive_db_options<db_transaction>);
-static_assert(can_derive_db_options<const db_transaction_operations&> && can_derive_db_options<db_transaction_operations>);
+static_assert(can_derive_db_options<db_transaction&> && can_derive_db_options<const db_transaction&> && can_derive_db_options<db_transaction>);
 static_assert(!has_db_close<db_client> && has_db_close<db_stream_result>);
 static_assert(!accepts_in_transaction<db_executor, sync_tx_fn> && !accepts_in_savepoint<db_transaction, sync_sp_fn>);
 using async_tx_fn = task<void> (*)(db_transaction&);
@@ -585,6 +584,12 @@ TEST(Ruvia, db_entity_output_views_encode_rows_relations_and_raw_json_into_the_e
     invalid.set<"metadata">("{} false");
     EXPECT_THROW((void)to_json(invalid), std::invalid_argument);
     EXPECT_THROW((void)json_value::from(invalid), std::invalid_argument);
+
+    // RUVIA_DB_TYPE(jsonb) without RUVIA_RAW_JSON encodes as a normal JSON string (decoupled).
+    RUVIA_MODEL(sql_only_json_entity, RUVIA_DB_TABLE("sql_json"), RUVIA_REQUIRED_FIELD(payload, std::string, RUVIA_DB_TYPE(ruvia::db_data_type::jsonb)));
+    sql_only_json_entity plain;
+    plain.set<"payload">(R"({"a":1})");
+    EXPECT_EQ(to_json(plain), R"({"payload":"{\"a\":1}"})");
 }
 
 TEST(Ruvia, db_entity_return_values_own_rows_and_only_project_selected_fields_at_encoding) {
@@ -925,35 +930,33 @@ TEST(Ruvia, db_postgresql_live_arrays_intervals_and_cursors) {
             };
             const auto db = connected.executor().with_options({.timeout_ = seconds(5)});
             co_await db.in_transaction([&](db_transaction& tx) -> task<void> {
-                const pg_transaction pg_tx(tx);
                 for (const int base : {10, 20}) {
                     const std::array params{db_value(base), db_value(2)};
-                    co_await pg_tx.declare_cursor(name, "SELECT $1::integer + s.i * EXTRACT(DAY FROM make_interval(\"days\" => $2::integer))::integer AS v FROM generate_series(0, 4) AS s(i) ORDER BY s.i", params, pg_cursor_scroll::scroll);
-                    expect_vals(co_await pg_tx.fetch_cursor(name, 0), {});
-                    expect_vals(co_await pg_tx.fetch_cursor(name, 2), {base, base + 2});
-                    expect_vals(co_await pg_tx.fetch_cursor(name, 0), {base + 2});
+                    co_await pg_declare_cursor(tx, name, "SELECT $1::integer + s.i * EXTRACT(DAY FROM make_interval(\"days\" => $2::integer))::integer AS v FROM generate_series(0, 4) AS s(i) ORDER BY s.i", params, pg_cursor_scroll::scroll);
+                    expect_vals(co_await pg_fetch_cursor(tx, name, 0), {});
+                    expect_vals(co_await pg_fetch_cursor(tx, name, 2), {base, base + 2});
+                    expect_vals(co_await pg_fetch_cursor(tx, name, 0), {base + 2});
                     EXPECT_EQ((co_await tx.execute("MOVE FORWARD 2 FROM \"Batch \"\"Cursor\"")).affected_rows(), 2U);
-                    expect_vals(co_await pg_tx.fetch_cursor(name, 0), {base + 6});
-                    EXPECT_THROW((void)pg_tx.fetch_cursor(name, max_cnt + 1), std::invalid_argument);
-                    expect_vals(co_await pg_tx.fetch_cursor(name, max_cnt), {base + 8});
+                    expect_vals(co_await pg_fetch_cursor(tx, name, 0), {base + 6});
+                    EXPECT_THROW((void)pg_fetch_cursor(tx, name, max_cnt + 1), std::invalid_argument);
+                    expect_vals(co_await pg_fetch_cursor(tx, name, max_cnt), {base + 8});
                     EXPECT_EQ((co_await tx.execute("MOVE BACKWARD 2 FROM \"Batch \"\"Cursor\"")).affected_rows(), 2U);
-                    expect_vals(co_await pg_tx.fetch_cursor(name, 0), {base + 6});
-                    co_await pg_tx.close_cursor(name);
+                    expect_vals(co_await pg_fetch_cursor(tx, name, 0), {base + 6});
+                    co_await pg_close_cursor(tx, name);
                 }
-                co_await pg_tx.declare_cursor(name, "SELECT label, flag FROM (VALUES (1, ''::text, true), (2, NULL::text, false)) AS v(i, label, flag) ORDER BY i", std::span<const db_value>{}, pg_cursor_scroll::scroll);
-                const auto e0 = co_await pg_tx.fetch_cursor(name, 0);
+                co_await pg_declare_cursor(tx, name, "SELECT label, flag FROM (VALUES (1, ''::text, true), (2, NULL::text, false)) AS v(i, label, flag) ORDER BY i", std::span<const db_value>{}, pg_cursor_scroll::scroll);
+                const auto e0 = co_await pg_fetch_cursor(tx, name, 0);
                 EXPECT_TRUE(e0.empty() && std::ranges::equal(e0.column_names(), std::array<std::string_view, 2>{"label", "flag"}));
-                const auto ch = co_await pg_tx.fetch_cursor(name, 2);
-                EXPECT_TRUE(ch.size() == 2U && ch[0].at("label").raw_text() == "" && ch[1].at("label").is_null() && (co_await pg_tx.fetch_cursor(name, 0)).size() == 1U && (co_await pg_tx.fetch_cursor(name)).empty());
-                co_await pg_tx.close_cursor(name);
+                const auto ch = co_await pg_fetch_cursor(tx, name, 2);
+                EXPECT_TRUE(ch.size() == 2U && ch[0].at("label").raw_text() == "" && ch[1].at("label").is_null() && (co_await pg_fetch_cursor(tx, name, 0)).size() == 1U && (co_await pg_fetch_cursor(tx, name)).empty());
+                co_await pg_close_cursor(tx, name);
                 co_await tx.commit();
             });
             co_await db.in_transaction([&](db_transaction& fwd) -> task<void> {
-                const pg_transaction pg_fwd(fwd);
-                co_await pg_fwd.declare_cursor(name, "SELECT v FROM generate_series(1, 3) AS s(v) ORDER BY v");
-                expect_vals(co_await pg_fwd.fetch_cursor(name), {1});
+                co_await pg_declare_cursor(fwd, name, "SELECT v FROM generate_series(1, 3) AS s(v) ORDER BY v");
+                expect_vals(co_await pg_fetch_cursor(fwd, name), {1});
                 (void)co_await fwd.execute("MOVE FORWARD 1 FROM \"Batch \"\"Cursor\"");
-                expect_vals(co_await pg_fwd.fetch_cursor(name), {3});
+                expect_vals(co_await pg_fetch_cursor(fwd, name), {3});
                 try {
                     (void)co_await fwd.execute("MOVE BACKWARD 1 FROM \"Batch \"\"Cursor\"");
                     ADD_FAILURE();
@@ -1309,21 +1312,23 @@ TEST(Ruvia, db_live_transaction_views_do_not_keep_an_abandoned_lease) {
         test::run_db_client(*cfg, {}, [](db_client& connected) -> task<void> {
             const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
             (void)co_await db.execute("CREATE TEMPORARY TABLE transaction_view_test (v INTEGER NOT NULL)");
-            std::optional<db_transaction_operations> view;
-            std::optional<db_statement_runner> runner;
-            co_await db.in_transaction([&view, &runner](db_transaction& tx) -> task<void> {
+            std::optional<db_transaction> view;
+            std::optional<detail::db_statement_runner> runner;
+            EXPECT_THROW(
+                co_await db.in_transaction([&view, &runner](db_transaction& tx) -> task<void> {
                 view.emplace(tx.with_statement_policy(db_statement_policy::unnamed_one_shot));
                 runner.emplace(tx);
                 auto pending = view->execute("INSERT INTO transaction_view_test (v) VALUES (42)");
-                auto owner = std::move(tx);
+                auto moved = std::move(tx);
                 EXPECT_THROW((void)tx.with_options({}), std::logic_error);
                 EXPECT_EQ((co_await std::move(pending)).affected_rows(), 1U);
                 const auto copy = *view;
                 const auto rows = co_await copy.query("SELECT v FROM transaction_view_test");
                 EXPECT_EQ(rows.front().at("v").as<int>(), 42);
-                EXPECT_TRUE(owner.active());
-                // Abandon the owner while both views remain in the caller.
-            });
+                EXPECT_TRUE(moved.active());
+                throw std::domain_error("rollback");
+            }),
+                std::domain_error);
             EXPECT_THROW((void)view->query("SELECT 1"), std::logic_error);
             EXPECT_THROW((void)view->with_options({}), std::logic_error);
             EXPECT_THROW((void)view->pipeline(), std::logic_error);
@@ -1626,7 +1631,7 @@ TEST(Ruvia, db_postgresql_cold_tx_stream_stop_token_and_client_lifecycle_races) 
         });
     }
 
-    // 2. Pre-cancelled tx ops, server rollback on commit, scalar decode failure & pg_transaction helpers.
+    // 2. Pre-cancelled tx ops, server rollback on commit, scalar decode failure & pg_* helpers.
     {
         peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::reaccept,
             {{.column_ = "", .command_ = "BEGIN", .status_ = 'T'}, {.column_ = "", .command_ = "SAVEPOINT", .status_ = 'T'}, {.status_ = 'E', .error_ = "div0", .sql_state_ = "22012"}, {.column_ = "", .command_ = "ROLLBACK"}, {.column_ = "", .command_ = "ROLLBACK"}, {.column_ = "", .command_ = "BEGIN", .status_ = 'T'}, {.rows_ = {"invalid-bool"}, .status_ = 'T'}, {.column_ = "", .command_ = "BEGIN", .status_ = 'T'}, {.rows_ = {"t"}, .status_ = 'T'}, {.rows_ = {""}, .status_ = 'T'}, {.column_ = "", .command_ = "COMMIT"}});
@@ -1641,14 +1646,13 @@ TEST(Ruvia, db_postgresql_cold_tx_stream_stop_token_and_client_lifecycle_races) 
                 co_await expect_cancelled_pg(std::move(cold));
                 opts.stop_token_ = stop.token();
                 const auto cmds = tx.with_options(opts);
-                const pg_transaction pg_tx(tx);
                 co_await expect_cancelled_pg(cmds.execute<"UPDATE records SET v = $1">(3));
                 co_await expect_cancelled_pg(cmds.repository<ent_user>().find());
                 co_await expect_cancelled_pg(tx.commit(opts));
                 co_await expect_cancelled_pg(tx.savepoint("s", opts));
-                co_await expect_cancelled_pg(pg_tx.advisory_lock(std::int64_t{1}, opts));
-                co_await expect_cancelled_pg(pg_tx.notify("events", "", opts));
-                co_await expect_cancelled_pg(pg_tx.declare_cursor("c", "SELECT 1", std::span<const db_value>{}, pg_cursor_scroll::no_scroll, opts));
+                co_await expect_cancelled_pg(pg_advisory_xact_lock(cmds, std::int64_t{1}));
+                co_await expect_cancelled_pg(pg_notify(cmds, "events", ""));
+                co_await expect_cancelled_pg(pg_declare_cursor(cmds, "c", "SELECT 1", std::span<const db_value>{}, pg_cursor_scroll::no_scroll));
                 co_await tx.savepoint("stage");
                 EXPECT_THROW((void)co_await tx.query("SELECT 1/0"), db_error);
                 EXPECT_TRUE(tx.active());
@@ -1656,19 +1660,19 @@ TEST(Ruvia, db_postgresql_cold_tx_stream_stop_token_and_client_lifecycle_races) 
                 EXPECT_FALSE(tx.active());
             });
             co_await db.in_transaction([](db_transaction& tx) -> task<void> {
-                EXPECT_THROW((void)co_await pg_transaction(tx).try_advisory_lock(7001), conversion_error);
+                EXPECT_THROW((void)co_await pg_try_advisory_xact_lock(tx, 7001), conversion_error);
                 EXPECT_FALSE(tx.active());
             });
-            std::optional<pg_transaction> pg_tx;
-            co_await db.in_transaction([&pg_tx](db_transaction& tx) -> task<void> {
-                pg_tx.emplace(tx.with_options({}));
-                auto owner = std::move(tx);
-                EXPECT_TRUE(co_await pg_tx->try_advisory_lock(7001));
-                EXPECT_THROW((void)pg_tx->notify("", "ready"), std::invalid_argument);
-                co_await pg_tx->notify("iot_outbox_pending", "ready");
-                co_await owner.commit();
+            std::optional<db_transaction> escaped_tx;
+            co_await db.in_transaction([&escaped_tx](db_transaction& tx) -> task<void> {
+                escaped_tx.emplace(tx.with_options({}));
+                auto moved = std::move(tx);
+                EXPECT_TRUE(co_await pg_try_advisory_xact_lock(*escaped_tx, 7001));
+                EXPECT_THROW((void)pg_notify(*escaped_tx, "", "ready"), std::invalid_argument);
+                co_await pg_notify(*escaped_tx, "iot_outbox_pending", "ready");
+                co_await moved.commit();
             });
-            EXPECT_THROW((void)pg_tx->try_advisory_lock(7001), std::logic_error);
+            EXPECT_THROW((void)pg_try_advisory_xact_lock(*escaped_tx, 7001), std::logic_error);
         });
     }
 

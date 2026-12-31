@@ -113,19 +113,18 @@ db_pipeline& db_pipeline::execute(const db_query& q, std::optional<db_statement_
     return *this;
 }
 
-task<std::vector<db_pipeline_result>> db_pipeline::flush(operation_options options) & {
+task<std::vector<db_pipeline_result>> db_pipeline::flush() & {
     registration_.require_active();
     auto cmds = std::move(commands_);
     commands_.clear();
-    auto effective = override_operation_options(options_, std::move(options));
     if (const auto* transaction = std::get_if<std::weak_ptr<detail::db_transaction_state>>(&target_)) {
-        return registration_.attach(flush_transaction_task(*transaction, std::move(cmds), std::move(effective)));
+        return registration_.attach(flush_transaction_task(*transaction, std::move(cmds), options_));
     }
-    return registration_.attach(flush_pooled_task(std::get<detail::db_pool_ref_type>(target_), cache_, io_metrics_, std::move(effective), request_stop_, std::move(cmds)));
+    return registration_.attach(flush_pooled_task(std::get<detail::db_pool_ref_type>(target_), cache_, io_metrics_, options_, request_stop_, std::move(cmds)));
 }
 
-task<std::vector<db_pipeline_result>> db_pipeline::flush(operation_options options) && {
-    return flush(std::move(options));
+task<std::vector<db_pipeline_result>> db_pipeline::flush() && {
+    return flush();
 }
 
 task<std::vector<db_pipeline_result>> db_pipeline::flush_pooled_task(detail::db_pool_ref_type client, detail::db_query_cache_state* cache, request_io_metrics* io_metrics, operation_options options, stop_token request_stop, std::vector<detail::db_pipeline_command> commands) {

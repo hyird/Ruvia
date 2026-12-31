@@ -29,8 +29,7 @@ namespace ruvia::detail {
 namespace {
 
 [[nodiscard]] db_error listener_closed() {
-    return db_error(backend_error_code::closing, db_driver::postgresql, "PostgreSQL listener closed",
-        db_error_info{.kind_ = db_error_kind::connection_lost});
+    return db_error(backend_error_code::closing, db_driver::postgresql, "PostgreSQL listener closed");
 }
 
 void check_bounds(const operation_deadline& deadline, const stop_token& stop) {

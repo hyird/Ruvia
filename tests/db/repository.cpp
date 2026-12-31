@@ -64,7 +64,7 @@ static_assert(!can_visit_baskets<const db_rows&, task<void> (*)(const live_baske
 
 using live_membership = db_join_table<"repo_live_links", db_join_columns<db_join_column<"basket_tenant", "tenant">, db_join_column<"basket_id", "id">>, db_join_columns<db_join_column<"label_id", "id">>>;
 struct tagged_basket;
-RUVIA_MODEL(live_label, RUVIA_DB_TABLE("repo_live_labels"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(__ruvia_m2m_0, std::string), RUVIA_REQUIRED_FIELD(__ruvia_column_0, std::int64_t, RUVIA_NULLABLE, RUVIA_DELETE_DATE), RUVIA_DB_MANY_TO_MANY(baskets, tagged_basket, RUVIA_DB_INVERSE(labels)));
+RUVIA_MODEL(live_label, RUVIA_DB_TABLE("repo_live_labels"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(__ruvia_m2m_0, std::string), RUVIA_REQUIRED_FIELD(__ruvia_column_0, std::int64_t, RUVIA_NULLABLE, RUVIA_DB_DELETED_AT), RUVIA_DB_MANY_TO_MANY(baskets, tagged_basket, RUVIA_DB_INVERSE(labels)));
 RUVIA_MODEL(tagged_basket, RUVIA_DB_TABLE("repo_live_baskets"), RUVIA_REQUIRED_FIELD(tenant, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_DB_MANY_TO_MANY(labels, live_label, live_membership));
 
 struct composed_basket;
@@ -73,7 +73,7 @@ struct composed_basket final : model_base<composed_basket, db_table_option<"repo
 struct composed_entry final : model_base<composed_entry, db_table_option<"repo_live_entries">, required_field<"tenant", std::int64_t, field_primary_key>, required_field<"id", std::int64_t, field_primary_key>, required_field<"basket_id", std::int64_t, field_nullable>, required_field<"rank", std::int64_t>, db_many_to_one<"basket", composed_basket, db_join_column<"tenant", "tenant">, db_join_column<"basket_id", "id">>> {};
 struct composed_card final : model_base<composed_card, required_field<"id", std::int64_t>, required_field<"label", std::string, field_nullable>> {};
 #ifdef RUVIA_ENABLE_POSTGRESQL
-RUVIA_MODEL(live_saved_item, RUVIA_DB_TABLE("repo_live_saved_items"), RUVIA_REQUIRED_FIELD(tenant, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(label, std::string), RUVIA_REQUIRED_FIELD(revision, std::int64_t, RUVIA_VERSION), RUVIA_REQUIRED_FIELD(label_size, std::int64_t, RUVIA_DB_GENERATED(db_generated_type::stored)));
+RUVIA_MODEL(live_saved_item, RUVIA_DB_TABLE("repo_live_saved_items"), RUVIA_REQUIRED_FIELD(tenant, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(label, std::string), RUVIA_REQUIRED_FIELD(revision, std::int64_t, RUVIA_DB_VERSION), RUVIA_REQUIRED_FIELD(label_size, std::int64_t, RUVIA_DB_GENERATED(db_generated_type::stored)));
 #endif
 
 class repository_live_test : public ::testing::TestWithParam<db_driver> {
@@ -329,14 +329,14 @@ TEST_P(repository_live_test, select_in_transactions_cancellation_suffix_m2m_and_
         // 1. Select-IN must see transaction-local inserts; rollback and cancellation.
         co_await db.in_transaction([](db_transaction& tx) -> task<void> {
             (void)co_await tx.execute("INSERT INTO repo_live_entries VALUES (1,14,2,9)");
-            const auto b = co_await tx.with_options({}).repository<live_basket>().query_builder().with<"entries">().where((db_column<live_basket, "tenant">() == 1) && (db_column<live_basket, "id">() == 2)).get_first();
+            const auto b = co_await tx.with_options({}).repository<live_basket>().query_builder().preload<"entries">().where((db_column<live_basket, "tenant">() == 1) && (db_column<live_basket, "id">() == 2)).get_first();
             EXPECT_TRUE(b && b->get<"entries">().size() == 1U && b->get<"entries">()[0].get<"id">() == 14);
             co_await tx.rollback();
         });
         EXPECT_EQ(co_await db.repository<live_entry>().count(), 6U);
 
         stop_source stop;
-        auto cancelled_op = db.with_options({.stop_token_ = stop.token()}).repository<live_basket>().query_builder().with<"entries">().get_many();
+        auto cancelled_op = db.with_options({.stop_token_ = stop.token()}).repository<live_basket>().query_builder().preload<"entries">().get_many();
         stop.request_stop();
         bool cancelled = false;
         try {
@@ -349,13 +349,13 @@ TEST_P(repository_live_test, select_in_transactions_cancellation_suffix_m2m_and_
         // 2. Invalid suffix preserves prior graph; pending task snapshots relations against later builder mutation.
         auto suffix_q = db.repository<live_basket>().query_builder();
         suffix_q.where(db_column<live_basket, "tenant">() == 2).order_by(db_column<live_basket, "id">());
-        EXPECT_THROW(suffix_q.with_relations({"entries.unknown"}), std::invalid_argument);
+        EXPECT_THROW(suffix_q.preload({"entries.unknown"}), std::invalid_argument);
         const auto plain = co_await suffix_q.get_first();
         EXPECT_TRUE(plain && !plain->is_present<"entries">());
-        suffix_q.with_relations({"entries"});
-        EXPECT_THROW(suffix_q.with_relations({"entries.basket", "missing"}), std::invalid_argument);
+        suffix_q.preload({"entries"});
+        EXPECT_THROW(suffix_q.preload({"entries.basket", "missing"}), std::invalid_argument);
         auto pending = suffix_q.get_raw_and_entities();
-        suffix_q.with<"entries.basket">().limit(0);
+        suffix_q.preload<"entries.basket">().limit(0);
         const auto [snap_baskets, snap_raw] = co_await std::move(pending);
         EXPECT_EQ(snap_raw.size(), 2U);
         EXPECT_EQ(snap_baskets.size(), 2U);
@@ -370,7 +370,7 @@ TEST_P(repository_live_test, select_in_transactions_cancellation_suffix_m2m_and_
         (void)co_await db.execute("INSERT INTO repo_live_labels VALUES (1,'active',NULL), (2,'removed',1)");
         (void)co_await db.execute("INSERT INTO repo_live_links VALUES (1,1,2), (1,1,1), (2,1,1)");
         auto m2m = db.repository<tagged_basket>().query_builder();
-        m2m.with<"labels.baskets">().where(db_column<tagged_basket, "id">() == 1).order_by(db_column<tagged_basket, "tenant">());
+        m2m.preload<"labels.baskets">().where(db_column<tagged_basket, "id">() == 1).order_by(db_column<tagged_basket, "tenant">());
         const auto tagged = co_await m2m.get_many();
         EXPECT_EQ(tagged.size(), 2U);
         for (const auto& b : tagged) {
@@ -391,7 +391,7 @@ TEST_P(repository_live_test, select_in_transactions_cancellation_suffix_m2m_and_
         (void)co_await db.repository<live_basket>().insert(big_b);
         (void)co_await db.repository<live_entry>().insert(big_e);
         auto batch_q = db.repository<live_entry>().query_builder();
-        batch_q.with<"basket.entries">().order_by(db_column<live_entry, "tenant">()).add_order_by(db_column<live_entry, "id">());
+        batch_q.preload<"basket.entries">().order_by(db_column<live_entry, "tenant">()).add_order_by(db_column<live_entry, "id">());
         auto [rows, total] = co_await batch_q.get_many_and_count();
         EXPECT_EQ(total, 507U);
         EXPECT_EQ(rows.size(), 507U);
@@ -638,14 +638,12 @@ TEST(Ruvia, db_repository_dto_validation_wildcards_and_cte_rules) {
             wc.with("samples", src).from_cte("samples").select({db_selection::star(qual), db_expr::value(5).as("rank")});
             qual.assign("destroyed");
         }
-        const auto pg_s = wc.query().compile(db_driver::postgresql);
+        const auto pg_s = wc.compile();
         EXPECT_EQ(pg_s.sql(), R"(WITH "samples" AS (SELECT * FROM "measurements") SELECT "samples".*, $1 AS "rank" FROM "samples" AS "samples")");
-        const auto m_s = wc.query().compile(db_driver::mariadb);
-        EXPECT_EQ(m_s.sql(), "WITH `samples` AS (SELECT * FROM `measurements`) SELECT `samples`.*, ? AS `rank` FROM `samples` AS `samples`");
         EXPECT_THROW(wc.add_select(db_expr::value(6), "rank"), std::exception);
         EXPECT_THROW(wc.select({db_selection{}}), std::exception);
         EXPECT_THROW(wc.select({db_expr::value(1).as("")}), std::exception);
-        const auto unchanged = wc.query().compile(db_driver::postgresql);
+        const auto unchanged = wc.compile();
         EXPECT_EQ(unchanged.sql(), pg_s.sql());
         auto ins = repo.insert_builder();
         ins.insert_from({"id", "name"}, wc);
@@ -853,7 +851,9 @@ TEST(Ruvia, db_repository_pg_builders_joins_ctes_writes_and_cancellation) {
         const auto lw_s = lat_w.compile();
         EXPECT_NE(lw_s.sql().find("INNER JOIN LATERAL"), std::string_view::npos);
         EXPECT_EQ(lw_s.params().size(), 4U);
-        EXPECT_THROW((void)lat_r.query().compile(db_driver::mariadb), std::exception);
+        db_query lat_probe;
+        lat_probe.select(db_selection::star()).from("items").where(lat_r.exists());
+        EXPECT_THROW((void)lat_probe.compile(db_driver::mariadb), std::exception);
         db_query dml;
         dml.delete_from("samples").returning({db_expr::column("id")});
         EXPECT_THROW(lat_r.left_join(dml, "bad"), std::exception);
@@ -882,7 +882,7 @@ TEST(Ruvia, db_repository_pg_builders_joins_ctes_writes_and_cancellation) {
         outer.with("removed", del_b.query());
         auto unbounded = repo.delete_builder();
         EXPECT_THROW(outer.with("unsafe", unbounded.query()), std::exception);
-        EXPECT_THROW((void)(db_column<entity_type, "id">().in(del_b)), std::exception);
+        EXPECT_THROW((void)(db_column<entity_type, "id">().in(del_b.query())), std::exception);
         outer.select(db_selection::star("inserted")).from("inserted");
         const auto lit = outer.compile(db_driver::postgresql, db_parameter_mode::literal);
         EXPECT_NE(lit.sql().find("VALUES (1, E'new')"), std::string_view::npos);

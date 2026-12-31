@@ -744,7 +744,16 @@ static_assert(!can_bind_db_temp_alias<db_client> && !can_bind_db_rvalue_client<d
 static_assert(!has_legacy_free_use_db<test_app> && !has_legacy_free_bind_db<router, db_client>);
 static_assert(!has_notify_method<db_executor> && !has_pg_tx_methods<db_transaction>);
 #ifdef RUVIA_ENABLE_POSTGRESQL
-static_assert(has_notify_method<pg_executor> && has_pg_tx_methods<pg_transaction> && !std::is_constructible_v<pg_transaction, db_transaction&&>);
+static_assert(requires(const db_executor& db, const db_transaction& tx, const db_connection& conn) {
+    pg_notify(db, "ch", "p");
+    pg_notify(tx, "ch", "p");
+    pg_notify(conn, "ch", "p");
+    pg_advisory_xact_lock(tx, std::int64_t{1});
+    pg_advisory_lock(conn, std::int64_t{1});
+    pg_declare_cursor(tx, "c", "SELECT 1");
+    pg_fetch_cursor(tx, "c");
+    pg_close_cursor(tx, "c");
+});
 #endif
 static_assert(!has_string_subscript<db_row> && !has_try_at<db_row>);
 
@@ -1145,19 +1154,20 @@ TEST(Ruvia, db_postgresql_pipeline_flushed_ddl_timeout_before_sync_increments_dd
                         b.execute("SELECT $1", big);
                     }
                     try {
-                        (void)co_await b.flush({.timeout_ = operation_timeout(std::chrono::steady_clock::now() + 150ms)});
+                        (void)co_await b.flush();
                         ADD_FAILURE();
                     } catch (const db_error& e) {
                         EXPECT_EQ(e.code(), backend_error_code::timeout);
                     }
                 };
+                const auto ddl_deadline = operation_timeout(std::chrono::steady_clock::now() + 150ms);
                 if (in_tx) {
                     co_await db.in_transaction([&](db_transaction& ddl_tx) -> task<void> {
-                        auto b = ddl_tx.pipeline();
+                        auto b = ddl_tx.with_options({.timeout_ = ddl_deadline}).pipeline();
                         co_await stall(b);
                     });
                 } else {
-                    auto b = db.pipeline();
+                    auto b = db.with_options({.timeout_ = ddl_deadline}).pipeline();
                     co_await stall(b);
                 }
                 co_await hold.rollback();

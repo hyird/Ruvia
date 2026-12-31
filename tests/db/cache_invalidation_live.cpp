@@ -176,7 +176,7 @@ ruvia::task<void> reopen_mariadb_transaction(ruvia::db_transaction& tx, const st
 
 }  // namespace
 
-TEST(Ruvia, db_query_result_cache_memory_live_shared_rows_and_table_generation) {
+TEST(Ruvia, db_query_result_cache_memory_live_shared_rows_and_invalidation) {
     using namespace ruvia;
     bool exercised = false;
     for (const auto driver : test::database_drivers) {
@@ -188,9 +188,7 @@ TEST(Ruvia, db_query_result_cache_memory_live_shared_rows_and_table_generation) 
         const auto store = make_memory_query_cache_store();
         run_cached_client(*config, store, {.duration_ = cache_lifetime, .key_prefix_ = "tenant:a"}, [driver](db_client& connected) -> task<void> {
             const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-            const auto cache = db.query_result_cache();
-            EXPECT_EQ(cache.table_generation("records"), db_table_generation{});
-            EXPECT_THROW((void)cache.table_generation(""), std::invalid_argument);
+            const auto cache = db.query_result_cache().with_options({.timeout_ = std::chrono::seconds(5)});
             if (driver == db_driver::postgresql) {
                 (void)co_await db.execute("CREATE TEMPORARY TABLE records (v VARCHAR(32) NOT NULL, b BYTEA NOT NULL)");
                 (void)co_await db.execute("INSERT INTO records VALUES ('before', decode('0001ff', 'hex'))");
@@ -198,8 +196,6 @@ TEST(Ruvia, db_query_result_cache_memory_live_shared_rows_and_table_generation) 
                 (void)co_await db.execute("CREATE TEMPORARY TABLE records (v VARCHAR(32) NOT NULL, b BLOB NOT NULL) ENGINE=InnoDB");
                 (void)co_await db.execute("INSERT INTO records VALUES ('before', X'0001ff')");
             }
-            const auto initial = cache.table_generation("Records").value();
-            EXPECT_GT(initial.table_, 0U);
             db_query rows, count;
             rows.select(db_selection::star()).from("records");
             count.select(db_expr::count().as("count")).from("records");
@@ -217,26 +213,20 @@ TEST(Ruvia, db_query_result_cache_memory_live_shared_rows_and_table_generation) 
                 (void)co_await tx.execute("UPDATE records SET v = 'rolled back'");
                 co_await tx.rollback();
             });
-            EXPECT_EQ(cache.table_generation("records"), initial);
             auto pending = cached.query(rows);
             co_await db.in_transaction([](db_transaction& tx) -> task<void> {
                 (void)co_await tx.execute("UPDATE records SET v = 'after'");
             });
-            EXPECT_EQ(cache.table_generation("RECORDS"), (db_table_generation{initial.global_, initial.table_ + 1}));
             expect_single_v(co_await std::move(pending), "after");
             EXPECT_EQ(co_await read_one(db), "after");
-            co_await cache.invalidate_tags("RECORDS");
-            EXPECT_EQ(cache.table_generation("records"), (db_table_generation{initial.global_, initial.table_ + 2}));
+            co_await cache.invalidate_tags({"RECORDS"});
             co_await cache.clear();
-            EXPECT_EQ(cache.table_generation("records"), (db_table_generation{initial.global_ + 1, initial.table_ + 2}));
             expect_single_v(held, "before");
             EXPECT_TRUE(std::ranges::equal(held.front().at("b").raw_bytes().value(), as_bytes(std::string_view("\0\1\xff", 3))));
         });
         run_cached_client(*config, store, {.key_prefix_ = "tenant:b"}, [](db_client& connected) -> task<void> {
             const auto cache = connected.executor().query_result_cache();
-            EXPECT_EQ(cache.table_generation("records"), db_table_generation{});
-            co_await cache.invalidate_tags("records");
-            EXPECT_EQ(cache.table_generation("records"), (db_table_generation{0, 1}));
+            co_await cache.invalidate_tags({"records"});
         });
     }
     if (!exercised) {
@@ -619,13 +609,23 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_implicit_commit_and_shutdown_drai
                     }
                     EXPECT_TRUE(got->stop_requested());
                 } else if (m == mode::shutdown_idle_tx) {
-                    auto tx = co_await db.in_transaction([&](db_transaction& owned) -> task<db_transaction> {
-                        co_await reopen_mariadb_transaction(owned, table, boundary);
-                        co_return std::move(owned);
+                    bool entered = false;
+                    task_group g(connected.worker());
+                    g.spawn([&]() -> task<void> {
+                        try {
+                            co_await db.in_transaction([&](db_transaction& owned) -> task<void> {
+                                co_await reopen_mariadb_transaction(owned, table, boundary);
+                                entered = true;
+                                (void)co_await sleep_for(connected.worker(), 30s);
+                            });
+                        } catch (const db_error&) {
+                        }
+                    }());
+                    co_await wait_until(connected.worker(), [&] {
+                        return entered;
                     });
-                    EXPECT_TRUE(tx.active());
                     co_await connected.shutdown();
-                    EXPECT_FALSE(tx.active());
+                    co_await g.join();
                 } else {
                     stop_source stop;
                     auto abandon = [&](db_transaction& tx) -> task<void> {

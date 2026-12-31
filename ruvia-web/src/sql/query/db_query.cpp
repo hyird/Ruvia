@@ -490,6 +490,26 @@ void db_query::do_add_order_by(const db_expr& expression, order_direction direct
     const auto index = bind(expression);
     storage().order_by_.push_back({index, direction, nulls});
 }
+void db_query::do_order_by(std::span<const db_order_term> terms) {
+    std::vector<detail::db_stored_order> staged;
+    staged.reserve(terms.size());
+    for (const auto& term : terms) {
+        staged.push_back({bind(term.expression_), term.direction_, term.nulls_});
+    }
+    storage().order_by_ = std::move(staged);
+}
+void db_query::do_add_order_by(std::span<const db_order_term> terms) {
+    std::vector<detail::db_stored_order> staged;
+    staged.reserve(terms.size());
+    for (const auto& term : terms) {
+        staged.push_back({bind(term.expression_), term.direction_, term.nulls_});
+    }
+    auto& out = storage().order_by_;
+    out.reserve(out.size() + staged.size());
+    for (const auto& item : staged) {
+        out.push_back(item);
+    }
+}
 void db_query::do_clear_order() {
     storage().order_by_.clear();
 }

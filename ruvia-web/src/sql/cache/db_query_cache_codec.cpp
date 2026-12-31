@@ -576,6 +576,10 @@ std::string db_cache_prefix(std::string_view name_space, const db_config_storage
     sha256 identity;
     digest_text(identity, name_space);
     identity.update_u64_le(static_cast<std::uint64_t>(config.driver_));
+    std::string normalized_host(config.host_);
+    http_ascii_lowercase_in_place(normalized_host.data(), normalized_host.size());
+    digest_text(identity, normalized_host);
+    identity.update_u64_le(static_cast<std::uint64_t>(config.port_));
     digest_text(identity, config.database_);
     std::string result_value;
     result_value.reserve(cache_prefix.size() + db_cache_digest_text_bytes + 1U);

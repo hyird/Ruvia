@@ -86,20 +86,34 @@ static_assert(!std::is_constructible_v<pg_timescale, db_schema&> && !std::is_con
 }  // namespace split_checks
 #endif
 
-template <typename t, auto opts>
-concept declarable_col = valid_db_column_options<t>(opts);
-static_assert(declarable_col<std::int64_t, db_column_options{.primary_key_ = true, .identity_ = true}>);
-static_assert(declarable_col<std::string, db_column_options{.read_only_ = true, .create_date_ = true}>);
-static_assert(declarable_col<std::int32_t, db_column_options{.version_ = true}> && declarable_col<std::string, db_column_options{.nullable_ = true, .delete_date_ = true}>);
-static_assert(!declarable_col<std::string, db_column_options{.delete_date_ = true}>);
-static_assert(!declarable_col<std::int64_t, db_column_options{.identity_ = true, .generated_type_ = db_generated_type::stored}>);
-static_assert(!declarable_col<std::int64_t, db_column_options{.identity_ = true, .read_only_ = true}>);
-static_assert(!declarable_col<std::int64_t, db_column_options{.generated_type_ = db_generated_type::stored, .read_only_ = true}>);
-static_assert(!declarable_col<std::string, db_column_options{.identity_ = true}> && !declarable_col<std::int64_t, db_column_options{.identity_ = true, .nullable_ = true}>);
-static_assert(!declarable_col<std::string, db_column_options{.data_type_ = db_data_type::text, .enum_name_ = fixed_string{"app.state"}}>);
-static_assert(!declarable_col<std::string, db_column_options{.version_ = true}> && !declarable_col<std::int64_t, db_column_options{.nullable_ = true, .version_ = true}>);
-static_assert(!declarable_col<std::int64_t, db_column_options{.primary_key_ = true, .nullable_ = true}> && !declarable_col<std::string, db_column_options{.primary_key_ = true, .nullable_ = true, .delete_date_ = true}>);
-static_assert(!declarable_col<std::int64_t, db_column_options{.update_date_ = true, .version_ = true}> && !declarable_col<std::string, db_column_options{.nullable_ = true, .read_only_ = true, .delete_date_ = true}> && !declarable_col<std::string, db_column_options{.generated_type_ = db_generated_type::stored, .update_date_ = true}>);
+namespace entity_option_checks {
+RUVIA_MODEL(valid_id_ent, RUVIA_DB_TABLE("t"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK, RUVIA_DB_IDENTITY), RUVIA_REQUIRED_FIELD(created_at, std::string, RUVIA_READ_ONLY, RUVIA_DB_CREATED_AT), RUVIA_REQUIRED_FIELD(rev, std::int32_t, RUVIA_DB_VERSION), RUVIA_REQUIRED_FIELD(deleted_at, std::string, RUVIA_NULLABLE, RUVIA_DB_DELETED_AT));
+RUVIA_MODEL(bad_del_nonnull, RUVIA_DB_TABLE("t"), RUVIA_REQUIRED_FIELD(deleted_at, std::string, RUVIA_DB_DELETED_AT));
+RUVIA_MODEL(bad_id_gen, RUVIA_DB_TABLE("t"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_DB_IDENTITY, RUVIA_DB_GENERATED(db_generated_type::stored)));
+RUVIA_MODEL(bad_id_ro, RUVIA_DB_TABLE("t"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_DB_IDENTITY, RUVIA_READ_ONLY));
+RUVIA_MODEL(bad_gen_ro, RUVIA_DB_TABLE("t"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_DB_GENERATED(db_generated_type::stored), RUVIA_READ_ONLY));
+RUVIA_MODEL(bad_id_str, RUVIA_DB_TABLE("t"), RUVIA_REQUIRED_FIELD(id, std::string, RUVIA_DB_IDENTITY));
+RUVIA_MODEL(bad_id_null, RUVIA_DB_TABLE("t"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_DB_IDENTITY, RUVIA_NULLABLE));
+RUVIA_MODEL(bad_enum_type, RUVIA_DB_TABLE("t"), RUVIA_REQUIRED_FIELD(st, std::string, RUVIA_DB_TYPE(db_data_type::text), RUVIA_DB_ENUM("app.state")));
+RUVIA_MODEL(bad_ver_str, RUVIA_DB_TABLE("t"), RUVIA_REQUIRED_FIELD(v, std::string, RUVIA_DB_VERSION));
+RUVIA_MODEL(bad_ver_null, RUVIA_DB_TABLE("t"), RUVIA_REQUIRED_FIELD(v, std::int64_t, RUVIA_NULLABLE, RUVIA_DB_VERSION));
+RUVIA_MODEL(bad_pk_null, RUVIA_DB_TABLE("t"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK, RUVIA_NULLABLE));
+RUVIA_MODEL(bad_multi_life, RUVIA_DB_TABLE("t"), RUVIA_REQUIRED_FIELD(v, std::int64_t, RUVIA_DB_UPDATED_AT, RUVIA_DB_VERSION));
+RUVIA_MODEL(bad_del_ro, RUVIA_DB_TABLE("t"), RUVIA_REQUIRED_FIELD(d, std::string, RUVIA_NULLABLE, RUVIA_READ_ONLY, RUVIA_DB_DELETED_AT));
+RUVIA_MODEL(bad_gen_upd, RUVIA_DB_TABLE("t"), RUVIA_REQUIRED_FIELD(d, std::string, RUVIA_DB_GENERATED(db_generated_type::stored), RUVIA_DB_UPDATED_AT));
+
+RUVIA_MODEL(rel_parent, RUVIA_DB_TABLE("p"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK));
+RUVIA_MODEL(bad_rel_missing_col, RUVIA_DB_TABLE("c"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_DB_MANY_TO_ONE(parent, rel_parent, RUVIA_DB_JOIN_COLUMN(parent_id, id)));
+RUVIA_MODEL(bad_rel_type_mismatch, RUVIA_DB_TABLE("c"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(parent_id, std::string), RUVIA_DB_MANY_TO_ONE(parent, rel_parent, RUVIA_DB_JOIN_COLUMN(parent_id, id)));
+RUVIA_MODEL(bad_rel_missing_inv, RUVIA_DB_TABLE("c"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_DB_ONE_TO_MANY(items, rel_parent, nonexistent));
+
+static_assert(db_entity<valid_id_ent>);
+static_assert(!db_entity<bad_del_nonnull> && !db_entity<bad_id_gen> && !db_entity<bad_id_ro> && !db_entity<bad_gen_ro>);
+static_assert(!db_entity<bad_id_str> && !db_entity<bad_id_null> && !db_entity<bad_enum_type>);
+static_assert(!db_entity<bad_ver_str> && !db_entity<bad_ver_null> && !db_entity<bad_pk_null>);
+static_assert(!db_entity<bad_multi_life> && !db_entity<bad_del_ro> && !db_entity<bad_gen_upd>);
+static_assert(!db_entity<bad_rel_missing_col> && !db_entity<bad_rel_type_mismatch> && !db_entity<bad_rel_missing_inv>);
+}  // namespace entity_option_checks
 
 RUVIA_MODEL(
     sc_target,
@@ -115,8 +129,15 @@ RUVIA_MODEL(
     RUVIA_REQUIRED_FIELD(peer_id, std::int64_t),
     RUVIA_DB_MANY_TO_ONE(parent, sc_target, RUVIA_DB_JOIN_COLUMN(parent_id, id), RUVIA_DB_JOIN_COLUMN(parent_tenant_id, tenant_id)),
     RUVIA_DB_ONE_TO_ONE(peer, sc_target, RUVIA_DB_JOIN_COLUMN(peer_id, id)),
-    RUVIA_DB_ONE_TO_MANY(children, sc_target, parent),
     RUVIA_DB_MANY_TO_MANY(labels, sc_target, RUVIA_DB_JOIN_TABLE("owner_labels", RUVIA_DB_JOIN_COLUMNS(RUVIA_DB_JOIN_COLUMN(owner_id, id)), RUVIA_DB_JOIN_COLUMNS(RUVIA_DB_JOIN_COLUMN(label_id, id), RUVIA_DB_JOIN_COLUMN(label_tenant_id, tenant_id)))));
+RUVIA_MODEL(
+    sc_inline_generated,
+    RUVIA_DB_TABLE("inline_generated_events"),
+    RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK),
+    RUVIA_REQUIRED_FIELD(type_, std::string, RUVIA_DB_COLUMN("type")),
+    RUVIA_REQUIRED_FIELD(a, std::int64_t),
+    RUVIA_REQUIRED_FIELD(b, std::int64_t),
+    RUVIA_REQUIRED_FIELD(total, std::int64_t, RUVIA_DB_GENERATED(db_generated_type::stored, "a + b")));
 RUVIA_MODEL(
     sc_computed,
     RUVIA_DB_TABLE("computed_events"),
@@ -154,7 +175,7 @@ RUVIA_MODEL(
 RUVIA_MODEL(
     sc_app_events,
     RUVIA_DB_TABLE("app.events"),
-    RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK, RUVIA_IDENTITY),
+    RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK, RUVIA_DB_IDENTITY),
     RUVIA_REQUIRED_FIELD(payloads, model_array<std::string>, RUVIA_DB_TYPE(db_data_type::jsonb)));
 RUVIA_MODEL(
     sc_char_records,
@@ -170,10 +191,10 @@ RUVIA_MODEL(
     sc_versioned,
     RUVIA_DB_TABLE("versioned_articles"),
     RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK),
-    RUVIA_REQUIRED_FIELD(revision, std::int64_t, RUVIA_VERSION),
-    RUVIA_REQUIRED_FIELD(created_at, std::string, RUVIA_DB_TYPE(db_data_type::timestamp_tz), RUVIA_CREATE_DATE),
-    RUVIA_REQUIRED_FIELD(updated_at, std::string, RUVIA_DB_TYPE(db_data_type::timestamp_tz), RUVIA_UPDATE_DATE),
-    RUVIA_OPTIONAL_FIELD(deleted_at, std::string, RUVIA_DB_TYPE(db_data_type::timestamp_tz), RUVIA_NULLABLE, RUVIA_DELETE_DATE));
+    RUVIA_REQUIRED_FIELD(revision, std::int64_t, RUVIA_DB_VERSION),
+    RUVIA_REQUIRED_FIELD(created_at, std::string, RUVIA_DB_TYPE(db_data_type::timestamp_tz), RUVIA_DB_CREATED_AT),
+    RUVIA_REQUIRED_FIELD(updated_at, std::string, RUVIA_DB_TYPE(db_data_type::timestamp_tz), RUVIA_DB_UPDATED_AT),
+    RUVIA_OPTIONAL_FIELD(deleted_at, std::string, RUVIA_DB_TYPE(db_data_type::timestamp_tz), RUVIA_NULLABLE, RUVIA_DB_DELETED_AT));
 #endif
 
 TEST(Ruvia, db_schema_tables_computed_relations_long_keys_and_mariadb_fk_guards) {
@@ -204,6 +225,13 @@ TEST(Ruvia, db_schema_tables_computed_relations_long_keys_and_mariadb_fk_guards)
         EXPECT_NE(maria.compile("mc")[0].sql().find(" VIRTUAL"), std::string_view::npos);
         EXPECT_THROW(maria.add_column("maria_computed", {.name_ = "inv", .type_ = {.data_type_ = db_data_type::big_int}, .generated_type_ = db_generated_type::stored, .as_expression_ = dbl_e}), std::exception);
         EXPECT_THROW(maria.create_table<sc_computed_pk>({.generated_columns_ = {{"computed", db_expr::column("source")}}}), std::exception);
+
+        // Inline RUVIA_DB_GENERATED(kind, "expr") and RUVIA_DB_COLUMN("type") work directly without extra options.
+        db_schema inline_gen({.driver_ = db_driver::postgresql});
+        inline_gen.create_table<sc_inline_generated>();
+        const auto ig_sql = compile_sql(inline_gen, "ig");
+        EXPECT_NE(ig_sql.find(R"("type" TEXT NOT NULL)"), std::string_view::npos);
+        EXPECT_NE(ig_sql.find(R"("total" BIGINT GENERATED ALWAYS AS ((a + b)) STORED NOT NULL)"), std::string_view::npos);
     }
 
     // 3. Entity relations, M:N join table, and long UTF-8 table generated constraint key truncation.
@@ -315,9 +343,11 @@ TEST(Ruvia, db_schema_pg_types_ddl_ops_constraints_and_indexes) {
     m_ops.rename_table("cs_m.r", "r2");
     m_ops.drop_table("cs_m.r2", {.if_exists_ = true});
     const auto mm = m_ops.compile("m_ops");
-    ASSERT_EQ(mm.size(), 4U);
-    EXPECT_NE(mm[1].sql().find("AUTO_INCREMENT"), std::string_view::npos);
-    EXPECT_EQ(mm[3].sql().find("CASCADE"), std::string_view::npos);
+    ASSERT_EQ(mm.size(), 1U);
+    EXPECT_EQ(mm[0].id(), "m_ops");
+    ASSERT_EQ(mm[0].statements().size(), 4U);
+    EXPECT_NE(mm[0].statements()[1].find("AUTO_INCREMENT"), std::string_view::npos);
+    EXPECT_EQ(mm[0].statements()[3].find("CASCADE"), std::string_view::npos);
 
     // 3. Constraints (DEFERRABLE, NOT VALID, VALIDATE, rejections) and Indexes (GIN, btree INCLUDE/WHERE, CONCURRENTLY unwrapped).
     pg_schema cs;
@@ -478,13 +508,15 @@ TEST(Ruvia, db_schema_mariadb_live_defaults_and_computed_columns_survive_alter) 
         chg.set_column_default(table, "flags", db_expr::value(21));
         chg.set_column_default(table, "label", db_expr::value(upd_lbl));
         const auto changes = chg.compile("chg");
+        EXPECT_EQ(changes.size(), 1U);
+        EXPECT_EQ(changes[0].statements().size(), 3U);
         co_await db.in_transaction([&](db_transaction& tx) -> task<void> {
             (void)co_await tx.execute("UPDATE schema_live_defaults SET label = 'explicit' WHERE id = 2");
-            (void)co_await tx.execute(changes[0].sql());
+            (void)co_await tx.execute(changes[0].statements()[0]);
             co_await tx.rollback();
         });
-        (void)co_await db.execute(changes[1].sql());
-        (void)co_await db.execute(changes[2].sql());
+        (void)co_await db.execute(changes[0].statements()[1]);
+        (void)co_await db.execute(changes[0].statements()[2]);
         (void)co_await db.execute("INSERT INTO schema_live_defaults (id) VALUES (3)");
 
         db_schema drp({.driver_ = db_driver::mariadb});

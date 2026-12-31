@@ -92,16 +92,17 @@ class db_query_clauses;
 class db_schema;
 template <typename>
 class db_schema_clauses;
-template <typename, typename>
+template <typename>
 class db_query_builder;
 template <typename>
 class db_write_query_builder;
-template <typename, typename>
+template <typename>
 class pg_query_builder;
 template <typename>
 class pg_write_query_builder;
-template <typename, typename>
+template <typename>
 class db_repository;
+class pg_unnest_batch;
 
 class db_statement final {
 public:
@@ -129,6 +130,7 @@ public:
 
 private:
     friend class db_query;
+    friend class pg_unnest_batch;
     friend class detail::db_query_compiler;
     db_statement(std::string sql, std::vector<db_value> params, bool rows) :
         sql_(std::move(sql)),
@@ -184,6 +186,7 @@ public:
     RUVIA_DETAIL_DB_QUERY_FLUENT(select, (argument_list<db_selection> projections), derived().target_query().do_select(projections.span()))
     RUVIA_DETAIL_DB_QUERY_FLUENT_T((template <typename selection_type> requires(std::convertible_to<selection_type&&, db_selection> && !std::constructible_from<argument_list<db_selection>, selection_type&&>)), select, (selection_type && projection), const db_selection single(std::forward<selection_type>(projection)); derived().target_query().do_select(std::span<const db_selection>(&single, 1)))
     RUVIA_DETAIL_DB_QUERY_FLUENT(add_select, (const db_selection& projection), derived().target_query().do_add_select(projection))
+    RUVIA_DETAIL_DB_QUERY_FLUENT(add_select, (argument_list<db_selection> projections), for (const auto& projection : projections.span()) { derived().target_query().do_add_select(projection); })
     // FROM, JOIN, UPDATE/DELETE/INSERT target aliases and CTE names are single
     // unqualified identifiers: a dotted name could never be referenced.
     RUVIA_DETAIL_DB_QUERY_FLUENT(from, (std::string_view table, std::string_view alias = {}), derived().target_query().do_from(table, alias))
@@ -202,12 +205,17 @@ public:
     RUVIA_DETAIL_DB_QUERY_FLUENT(clear_where, (), derived().target_query().do_clear_where())
     RUVIA_DETAIL_DB_QUERY_FLUENT(group_by, (argument_list<db_expr> expressions), derived().target_query().do_group_by(expressions.span()))
     RUVIA_DETAIL_DB_QUERY_FLUENT(add_group_by, (const db_expr& expression), derived().target_query().do_add_group_by(expression))
+    RUVIA_DETAIL_DB_QUERY_FLUENT(add_group_by, (argument_list<db_expr> expressions), for (const auto& expression : expressions.span()) { derived().target_query().do_add_group_by(expression); })
     RUVIA_DETAIL_DB_QUERY_FLUENT(having, (const db_expr& predicate), derived().target_query().do_having(predicate))
     RUVIA_DETAIL_DB_QUERY_FLUENT(and_having, (const db_expr& predicate), derived().target_query().do_and_having(predicate))
     RUVIA_DETAIL_DB_QUERY_FLUENT(or_having, (const db_expr& predicate), derived().target_query().do_or_having(predicate))
     RUVIA_DETAIL_DB_QUERY_FLUENT(clear_having, (), derived().target_query().do_clear_having())
     RUVIA_DETAIL_DB_QUERY_FLUENT(order_by, (const db_expr& expression, order_direction direction = order_direction::asc, db_nulls_order nulls = db_nulls_order::default_), derived().target_query().do_order_by(expression, direction, nulls))
     RUVIA_DETAIL_DB_QUERY_FLUENT(add_order_by, (const db_expr& expression, order_direction direction = order_direction::asc, db_nulls_order nulls = db_nulls_order::default_), derived().target_query().do_add_order_by(expression, direction, nulls))
+    RUVIA_DETAIL_DB_QUERY_FLUENT_T((template <typename term_type> requires std::same_as<std::remove_cvref_t<term_type>, db_order_term>), order_by, (term_type && term), derived().target_query().do_order_by(term.expression_, term.direction_, term.nulls_))
+    RUVIA_DETAIL_DB_QUERY_FLUENT(order_by, (argument_list<db_order_term> terms), derived().target_query().do_order_by(terms.span()))
+    RUVIA_DETAIL_DB_QUERY_FLUENT_T((template <typename term_type> requires std::same_as<std::remove_cvref_t<term_type>, db_order_term>), add_order_by, (term_type && term), derived().target_query().do_add_order_by(term.expression_, term.direction_, term.nulls_))
+    RUVIA_DETAIL_DB_QUERY_FLUENT(add_order_by, (argument_list<db_order_term> terms), derived().target_query().do_add_order_by(terms.span()))
     RUVIA_DETAIL_DB_QUERY_FLUENT(clear_order, (), derived().target_query().do_clear_order())
     RUVIA_DETAIL_DB_QUERY_FLUENT(limit, (std::optional<query_row_count> count), derived().target_query().do_limit(count))
     RUVIA_DETAIL_DB_QUERY_FLUENT(offset, (std::optional<query_row_count> count), derived().target_query().do_offset(count))
@@ -320,15 +328,15 @@ private:
     friend class db_schema;
     friend class detail::db_query_builder_core;
     friend class detail::db_write_builder_core;
-    template <typename, typename>
+    template <typename>
     friend class db_query_builder;
     template <typename>
     friend class db_write_query_builder;
-    template <typename, typename>
+    template <typename>
     friend class pg_query_builder;
     template <typename>
     friend class pg_write_query_builder;
-    template <typename, typename>
+    template <typename>
     friend class db_repository;
     template <typename e_type, typename c_type>
     friend db_expression detail::entity_column_value(db_query& query, const e_type& entity);
@@ -366,6 +374,8 @@ private:
     void do_clear_having();
     void do_order_by(const db_expr& expression, order_direction direction, db_nulls_order nulls);
     void do_add_order_by(const db_expr& expression, order_direction direction, db_nulls_order nulls);
+    void do_order_by(std::span<const db_order_term> terms);
+    void do_add_order_by(std::span<const db_order_term> terms);
     void do_clear_order();
     void do_limit(std::optional<query_row_count> count);
     void do_offset(std::optional<query_row_count> count);

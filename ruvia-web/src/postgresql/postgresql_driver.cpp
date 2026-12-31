@@ -65,18 +65,7 @@ namespace {
         return db_error_kind::data_conversion_error;
     }
 
-    switch (error_code) {
-        case backend_error_code::timeout:
-            return db_error_kind::statement_timeout;
-        case backend_error_code::connect_failed:
-        case backend_error_code::io_error:
-        case backend_error_code::closing:
-            return db_error_kind::connection_lost;
-        case backend_error_code::protocol_error:
-            return db_error_kind::protocol_mismatch;
-        default:
-            return db_error_kind::other;
-    }
+    return db_error(error_code, db_driver::postgresql, {}).kind();
 }
 
 [[nodiscard]] bool send_stream_query(postgresql_pool& pool, std::size_t index, db_c_str_view sql, std::span<const db_value> params) {

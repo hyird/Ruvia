@@ -118,15 +118,20 @@ void validate_migration_list(std::span<const db_migration> migrations, db_driver
         if (has_surrounding_whitespace(migration.id())) {
             throw std::invalid_argument("database migration id must not begin or end with whitespace");
         }
-        if (!has_migration_statement_text(migration.sql(), driver)) {
+        if (migration.statements().empty()) {
             throw std::invalid_argument("database migration SQL must not be empty");
         }
-        if (migration.sql().find('\0') != std::string_view::npos) {
-            throw std::invalid_argument("database migration SQL must not contain NUL bytes");
-        }
-        const auto separator = driver == db_driver::postgresql ? find_postgresql_syntax_byte(migration.sql(), ';') : find_sql_syntax_byte(migration.sql(), ';', true);
-        if (separator != std::string_view::npos && !has_trailing_sql_only(migration.sql(), separator + 1, driver)) {
-            throw std::invalid_argument("database migration must contain exactly one SQL statement");
+        for (const auto& stmt : migration.statements()) {
+            if (!has_migration_statement_text(stmt, driver)) {
+                throw std::invalid_argument("database migration SQL must not be empty");
+            }
+            if (stmt.find('\0') != std::string_view::npos) {
+                throw std::invalid_argument("database migration SQL must not contain NUL bytes");
+            }
+            const auto separator = driver == db_driver::postgresql ? find_postgresql_syntax_byte(stmt, ';') : find_sql_syntax_byte(stmt, ';', true);
+            if (separator != std::string_view::npos && !has_trailing_sql_only(stmt, separator + 1, driver)) {
+                throw std::invalid_argument("database migration must contain exactly one SQL statement");
+            }
         }
     }
     if (migrations.size() < 2) {
@@ -265,6 +270,22 @@ constexpr std::string_view migration_lock_prefix = "ruvia:migrations:";
     return std::runtime_error(message);
 }
 
+[[nodiscard]] sha256_digest migration_digest(const db_migration& migration) noexcept {
+    const auto stmts = migration.statements();
+    if (stmts.size() == 1U) {
+        return sha256_of(stmts[0]);
+    }
+    sha256 hasher;
+    hasher.update_u64_le(stmts.size());
+    for (const auto& stmt : stmts) {
+        hasher.update_u64_le(stmt.size());
+        hasher.update(stmt);
+        const char sep = '\0';
+        hasher.update(std::string_view(&sep, 1));
+    }
+    return hasher.finish();
+}
+
 }  // namespace
 
 class detail::db_migration_runner final {
@@ -293,13 +314,13 @@ public:
 
         const auto mariadb_lock_name = driver == db_driver::mariadb ? build_mariadb_migration_lock_name(config) : std::string{};
         const auto lock_name = driver == db_driver::mariadb ? std::string_view(mariadb_lock_name) : migration_lock_prefix;
-        detail::db_registry registry(asio_context(worker), worker, std::move(config));
+        detail::db_client_runtime runtime(asio_context(worker), worker, std::move(config));
         // One bound for the whole run, connection included: its expiry or stop
         // request closes the dedicated connection, which also releases the lock.
         operation_abort_source interrupts;
         std::optional<operation_abort_guard> interrupt;
         try {
-            interrupt.emplace(interrupts, worker, operation, &registry, &close_registry, "database migration");
+            interrupt.emplace(interrupts, worker, operation, &runtime, &close_runtime, "database migration");
         } catch (const std::system_error& error) {
             if (error.code() == std::errc::timed_out) {
                 throw migration_interrupt_error(driver, operation_abort_cause::timed_out);
@@ -312,9 +333,9 @@ public:
 
         std::exception_ptr failure;
         try {
-            co_await registry.connect();
+            co_await runtime.connect();
             ::ruvia::capability_scope capability_scope(worker);
-            auto executor = registry.get(capability_scope, nullptr);
+            auto executor = runtime.executor(capability_scope, nullptr);
             co_await acquire_lock(executor, driver, lock_name, options.lock_timeout_);
             co_await apply_migrations(executor, driver, migrations, options, report);
             // Release explicitly only after a clean run. After a failure the
@@ -330,9 +351,9 @@ public:
             failure = std::current_exception();
         }
 
-        registry.close_now();
+        runtime.close_now();
         try {
-            co_await registry.join_after_operations();
+            co_await runtime.join_after_operations();
         } catch (...) {
             if (failure == nullptr) {
                 failure = std::current_exception();
@@ -355,8 +376,8 @@ private:
         return db_error(backend_error_code::cancelled, driver, "database migration cancelled");
     }
 
-    static void close_registry(void* registry) noexcept {
-        static_cast<detail::db_registry*>(registry)->close_now();
+    static void close_runtime(void* runtime) noexcept {
+        static_cast<detail::db_client_runtime*>(runtime)->close_now();
     }
 
     // Serializes concurrent deployers. Both locks are held by the session, so
@@ -419,7 +440,7 @@ private:
         std::vector<sha256_digest> pending_digests;
         std::array<char, 2 * sha256_digest_size> checksum_text;
         for (const auto& migration : migrations) {
-            const auto digest = sha256_of(migration.sql());
+            const auto digest = migration_digest(migration);
             std::array<db_value, 1> find_params{db_value{migration.id()}};
             const auto existing = co_await executor.query(find_sql, std::span<const db_value>(find_params));
             if (existing.empty()) {
@@ -465,13 +486,17 @@ private:
             // is no transaction to put them in and the two-statement window
             // stands.
             if (driver == db_driver::postgresql && migration.atomicity() == db_migration_atomicity::transactional) {
-                co_await executor.in_transaction([migration_sql = migration.sql(), insert_step = std::string_view(insert_sql), params = std::span<const db_value>(insert_params)](db_transaction& transaction) -> task<void> {
-                    (void)co_await transaction.execute(migration_sql);
+                co_await executor.in_transaction([stmts = migration.statements(), insert_step = std::string_view(insert_sql), params = std::span<const db_value>(insert_params)](db_transaction& transaction) -> task<void> {
+                    for (const auto& stmt : stmts) {
+                        (void)co_await transaction.execute(stmt);
+                    }
                     (void)co_await transaction.execute(insert_step, params);
                     co_await transaction.commit();
                 });
             } else {
-                (void)co_await executor.execute(migration.sql());
+                for (const auto& stmt : migration.statements()) {
+                    (void)co_await executor.execute(stmt);
+                }
                 (void)co_await executor.execute(insert_sql, std::span<const db_value>(insert_params));
             }
             report.applied_.emplace_back(migration.id());
@@ -554,6 +579,22 @@ db_migration_report db_migrator::run(const db_config& config, std::span<const db
     root.wait();
     workers.join();
     return std::move(root).take_value();
+}
+
+[[nodiscard]] sha256_digest migration_digest(const db_migration& migration) noexcept {
+    const auto stmts = migration.statements();
+    if (stmts.size() == 1U) {
+        return sha256_of(stmts[0]);
+    }
+    sha256 hasher;
+    hasher.update_u64_le(stmts.size());
+    for (const auto& stmt : stmts) {
+        hasher.update_u64_le(stmt.size());
+        hasher.update(stmt);
+        const char sep = '\0';
+        hasher.update(std::string_view(&sep, 1));
+    }
+    return hasher.finish();
 }
 
 }  // namespace ruvia

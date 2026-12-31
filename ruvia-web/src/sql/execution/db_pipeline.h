@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "data/db_shared_admission.h"
 #include "ruvia/db_result.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
@@ -27,7 +28,6 @@
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
 #include "sql/execution/db_config_storage.h"
-#include "data/db_shared_admission.h"
 #include "sql/execution/db_slot_socket.h"
 #include "sql/query/db_sql_lexer.h"
 
@@ -481,6 +481,9 @@ typename db_pipeline_state<io_type>::group_type& db_pipeline_state<io_type>::gro
 
 template <typename io_type>
 db_error db_pipeline_state<io_type>::cancelled() const {
+    if (pool_.closing()) {
+        return pool_.closing_error();
+    }
     return db_error(backend_error_code::cancelled, driver_type::driver, "database operation cancelled");
 }
 

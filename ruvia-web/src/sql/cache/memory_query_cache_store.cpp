@@ -222,6 +222,10 @@ public:
         cache_(std::make_shared<memory_cache>(options)),
         max_entry_bytes_(options.max_entry_bytes_.value()) {}
 
+    std::string_view backend_name() const noexcept override {
+        return "memory";
+    }
+
     std::optional<db_cache_snapshot> get_shared(std::optional<std::string_view> key, std::span<const std::string_view> keys) const override {
         return cache_->read(key, keys);
     }
@@ -238,6 +242,14 @@ public:
         });
     }
 
+    task<void> remove_many(std::vector<std::string> keys, operation_options options) override {
+        return run(cache_, std::move(options), [keys = std::move(keys)](memory_cache& cache) {
+            for (const auto& key : keys) {
+                cache.remove(key);
+            }
+        });
+    }
+
     task<void> clear_prefix(std::string prefix, operation_options options) override {
         return run(cache_, std::move(options), [prefix = std::move(prefix)](memory_cache& cache) {
             cache.clear_prefix(prefix);
@@ -248,8 +260,9 @@ public:
         return size <= max_entry_bytes_;
     }
 
-    task<bool> compare_and_set(std::string key, std::string value, std::chrono::milliseconds ttl, std::vector<db_cache_generation_expectation> expected, operation_options options) override {
-        if (ttl <= std::chrono::milliseconds::zero()) {
+    task<bool> compare_and_set(std::string key, std::string value, timeout_duration ttl, std::vector<db_cache_generation_expectation> expected, operation_options options) override {
+        const auto ttl_ms = ceil_milliseconds(ttl.value());
+        if (ttl_ms <= std::chrono::milliseconds::zero()) {
             throw std::invalid_argument("database query cache TTL must be positive");
         }
         if (!accepts_entry_size(value.size(), expected.size())) {
@@ -257,8 +270,8 @@ public:
                 return false;
             });
         }
-        return run(cache_, std::move(options), [key = std::move(key), value = std::make_shared<const std::string>(std::move(value)), ttl, owned = std::move(expected)](memory_cache& cache) mutable {
-            return cache.store(std::move(key), std::move(value), ttl, owned);
+        return run(cache_, std::move(options), [key = std::move(key), value = std::make_shared<const std::string>(std::move(value)), ttl_ms, owned = std::move(expected)](memory_cache& cache) mutable {
+            return cache.store(std::move(key), std::move(value), ttl_ms, owned);
         });
     }
 

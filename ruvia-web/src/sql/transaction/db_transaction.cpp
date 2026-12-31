@@ -16,57 +16,17 @@
 
 namespace ruvia {
 
-db_transaction::db_transaction(std::shared_ptr<state_type> state, db_statement_policy policy) noexcept :
-    state_(std::move(state)),
-    statement_policy_(policy) {}
-
-db_transaction::db_transaction(db_transaction&& other) noexcept = default;
-
-db_transaction::~db_transaction() {
-    reset();
-}
-
-void db_transaction::reset() noexcept {
-    if (state_) {
-        // Do not rely on shared_ptr destruction: an executing pipeline may
-        // temporarily own a lock. The lease itself is never shared.
-        state_->reset();
-    }
-}
-
-bool db_transaction::active() const noexcept {
-    return state_ != nullptr && state_->operation_.active();
-}
-
-db_transaction::state_type& db_transaction::state() const {
-    if (!state_) {
-        throw std::logic_error("database transaction is not active");
-    }
-    state_->require_active();
-    return *state_;
-}
-
-db_transaction_operations db_transaction::with_options(operation_options options) & {
-    (void)state();
-    return db_transaction_operations(state_, std::move(options), statement_policy_);
-}
-
-db_transaction_operations db_transaction::with_statement_policy(db_statement_policy policy) & {
-    (void)state();
-    return db_transaction_operations(state_, {}, policy);
-}
-
-db_pipeline db_transaction::pipeline(operation_options options) & {
-    (void)state();
-    return db_pipeline(state_, std::move(options), statement_policy_);
-}
-
-db_transaction_operations::db_transaction_operations(const std::shared_ptr<detail::db_transaction_state>& state, operation_options options, db_statement_policy policy) noexcept :
+db_transaction::db_transaction(const std::shared_ptr<state_type>& state, operation_options options, db_statement_policy policy) noexcept :
     state_(state),
     options_(std::move(options)),
     statement_policy_(policy) {}
 
-std::shared_ptr<detail::db_transaction_state> db_transaction_operations::lock_state() const {
+bool db_transaction::active() const noexcept {
+    const auto state = state_.lock();
+    return state != nullptr && state->operation_.active();
+}
+
+std::shared_ptr<detail::db_transaction_state> db_transaction::lock_state() const {
     auto state = state_.lock();
     if (!state) {
         throw std::logic_error("database transaction is not active");
@@ -75,45 +35,53 @@ std::shared_ptr<detail::db_transaction_state> db_transaction_operations::lock_st
     return state;
 }
 
-db_transaction_operations db_transaction_operations::with_options(operation_options options) const {
-    return db_transaction_operations(lock_state(), override_operation_options(options_, std::move(options)), statement_policy_);
+db_driver db_transaction::driver() const {
+    return lock_state()->query_driver();
 }
 
-db_transaction_operations db_transaction_operations::with_statement_policy(db_statement_policy policy) const {
-    return db_transaction_operations(lock_state(), options_, policy);
+const worker_ref& db_transaction::worker() const& {
+    return lock_state()->worker();
 }
 
-db_pipeline db_transaction_operations::pipeline(operation_options options) const {
-    return db_pipeline(lock_state(), override_operation_options(options_, std::move(options)), statement_policy_);
+db_transaction db_transaction::with_options(operation_options options) const {
+    return db_transaction(lock_state(), override_operation_options(options_, std::move(options)), statement_policy_);
 }
 
-task<void> db_transaction::commit(operation_options options) & {
-    auto& current = state();
-    return current.registration_.attach(current.start_finish<true>(std::move(options)));
+db_transaction db_transaction::with_statement_policy(db_statement_policy policy) const {
+    return db_transaction(lock_state(), options_, policy);
 }
 
-task<void> db_transaction::rollback(operation_options options) & {
-    auto& current = state();
-    return current.registration_.attach(current.start_finish<false>(std::move(options)));
+db_pipeline db_transaction::pipeline() const {
+    return db_pipeline(lock_state(), options_, statement_policy_);
 }
 
-task<void> db_transaction::savepoint(std::string_view name, operation_options options) & {
-    auto& current = state();
-    return current.registration_.attach(current.run_identifier_command("SAVEPOINT ", name, std::move(options), state_type::savepoint_op::create));
+task<void> db_transaction::commit(operation_options options) const {
+    const auto current = lock_state();
+    return current->registration_.attach(current->start_finish<true>(override_operation_options(options_, std::move(options))));
 }
 
-task<void> db_transaction::rollback_to_savepoint(std::string_view name, operation_options options) & {
-    auto& current = state();
-    return current.registration_.attach(current.run_identifier_command("ROLLBACK TO SAVEPOINT ", name, std::move(options), state_type::savepoint_op::rollback_to));
+task<void> db_transaction::rollback(operation_options options) const {
+    const auto current = lock_state();
+    return current->registration_.attach(current->start_finish<false>(override_operation_options(options_, std::move(options))));
 }
 
-task<void> db_transaction::release_savepoint(std::string_view name, operation_options options) & {
-    auto& current = state();
-    return current.registration_.attach(current.run_identifier_command("RELEASE SAVEPOINT ", name, std::move(options), state_type::savepoint_op::release));
+task<void> db_transaction::savepoint(std::string_view name, operation_options options) const {
+    const auto current = lock_state();
+    return current->registration_.attach(current->run_identifier_command("SAVEPOINT ", name, override_operation_options(options_, std::move(options)), state_type::savepoint_op::create));
 }
 
-db_transaction::savepoint_guard::savepoint_guard(state_type& state) noexcept :
-    state_(&state) {
+task<void> db_transaction::rollback_to_savepoint(std::string_view name, operation_options options) const {
+    const auto current = lock_state();
+    return current->registration_.attach(current->run_identifier_command("ROLLBACK TO SAVEPOINT ", name, override_operation_options(options_, std::move(options)), state_type::savepoint_op::rollback_to));
+}
+
+task<void> db_transaction::release_savepoint(std::string_view name, operation_options options) const {
+    const auto current = lock_state();
+    return current->registration_.attach(current->run_identifier_command("RELEASE SAVEPOINT ", name, override_operation_options(options_, std::move(options)), state_type::savepoint_op::release));
+}
+
+db_transaction::savepoint_guard::savepoint_guard(std::shared_ptr<state_type> state) noexcept :
+    state_(std::move(state)) {
     state_->operation_.register_cold_borrow();
 }
 
@@ -127,10 +95,11 @@ capability_scope& db_transaction::savepoint_guard::scope() const {
     return state_->registration_.scope();
 }
 
-db_transaction::savepoint_guard db_transaction::prepare_savepoint(std::string_view name) {
-    const auto& policy = detail::sql_dialect_policy(state().query_driver());
+db_transaction::savepoint_guard db_transaction::prepare_savepoint(std::string_view name) const {
+    auto current = lock_state();
+    const auto& policy = detail::sql_dialect_policy(current->query_driver());
     detail::validate_db_identifier(name, policy);
-    return savepoint_guard(*state_);
+    return savepoint_guard(std::move(current));
 }
 
 task<void> db_transaction::execute_in_savepoint(
@@ -154,9 +123,8 @@ task<void> db_transaction::execute_in_savepoint(
         state_type::savepoint_scope_options frame_;
     };
 
-    // Keep the state borrowed across the callback without taking its
-    // operation right: the callback can move the owner and run statements.
-    auto& state = *std::exchange(pending.state_, nullptr);
+    auto owned_state = std::move(pending.state_);
+    auto& state = *owned_state;
     auto borrow = state_type::operation_guard_type::adopt_cold_borrow(state.operation_);
     const operation_deadline sp_deadline(options.timeout_);
     const auto resolved_timeout = sp_deadline.timeout();

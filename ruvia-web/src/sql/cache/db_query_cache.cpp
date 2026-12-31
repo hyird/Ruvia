@@ -101,16 +101,13 @@ db_query_cache_state::db_query_cache_state(
     const worker_ref& worker_value,
     std::shared_ptr<db_query_cache_store> store,
     const db_cache_config_storage& config,
-    std::string prefix,
-    bool tracks_redis_io_metrics,
-    remove_batch_fn_type remove_batch) :
+    std::string prefix) :
     worker_(worker_value),
     duration_(config.duration_),
+    invalidation_timeout_(config.invalidation_timeout_),
     ignore_errors_(config.ignore_errors_),
-    tracks_redis_io_metrics_(tracks_redis_io_metrics),
     prefix_(std::move(prefix)),
     store_(std::move(store)),
-    remove_batch_(remove_batch),
     fills_(),
     fills_by_tag_(),
     maintenance_scope_(worker_value) {
@@ -348,22 +345,6 @@ std::string db_query_cache_state::key(std::string_view id, db_cache_shape shape,
     return db_cache_key(prefix_, id, shape, statement.sql(), statement.params(), driver);
 }
 
-std::optional<db_table_generation> db_query_cache_state::table_generation(std::string_view table) const {
-    require_open();
-    if (table.empty()) {
-        throw std::invalid_argument("database query cache table must not be empty");
-    }
-    const auto global = db_cache_generation_key(prefix_, db_cache_global_generation_tag);
-    const auto key = normalized_generation_key(prefix_, table);
-    const std::string_view keys[]{global, key};
-    const auto snapshot = store_->get_shared(std::nullopt, keys);
-    if (!snapshot) {
-        return std::nullopt;
-    }
-    require_generation_count(*snapshot, std::size(keys));
-    return db_table_generation{snapshot->generations_[0], snapshot->generations_[1]};
-}
-
 std::optional<db_rows> db_query_cache_state::consume_snapshot(lookup& read, db_cache_snapshot snapshot, std::span<const std::string> tags, const operation_options& options, const operation_deadline& deadline) const {
     require_running(options.stop_token_);
     if (deadline.expired()) {
@@ -567,7 +548,7 @@ task<db_rows> db_query_cache_state::query(
     filled.phase_ = fill::phase::writing;
     bool stored = false;
     try {
-        stored = co_await store_->compare_and_set(filled.key_, std::move(encoded_bytes), duration - elapsed, std::move(expectations), remaining_cache_options(options, deadline));
+        stored = co_await store_->compare_and_set(filled.key_, std::move(encoded_bytes), timeout_duration(duration - elapsed), std::move(expectations), remaining_cache_options(options, deadline));
     } catch (...) {
         rethrow_unless_ignorable_cache_store_error(std::current_exception(), deadline, ignore_errors_);
     }
@@ -597,7 +578,7 @@ task<void> db_query_cache_state::invalidate(
     if (keys && keys->empty()) {
         co_return;
     }
-    scoped_request_io_timer timer(tracks_redis_io_metrics_ ? io_metrics : nullptr, "redis");
+    scoped_request_io_timer timer(store_->backend_name() == "redis" ? io_metrics : nullptr, "redis");
     {
         std::vector<fill_pointer> writes;
         const auto invalidate_fill = [this, &writes](const fill_pointer& listed) {
@@ -637,13 +618,7 @@ task<void> db_query_cache_state::invalidate(
         if (keys) {
             co_await store_->advance_generations(std::move(id_gen_keys), remaining_cache_options(options, deadline));
             require_running(options.stop_token_);
-            if (remove_batch_ != nullptr) {
-                co_await remove_batch_(*store_, *keys, options, deadline);
-            } else {
-                for (auto& key : *keys) {
-                    co_await store_->remove(std::move(key), remaining_cache_options(options, deadline));
-                }
-            }
+            co_await store_->remove_many(std::move(*keys), remaining_cache_options(options, deadline));
         } else {
             co_await store_->advance_generations({db_cache_generation_key(prefix_, db_cache_global_generation_tag)}, remaining_cache_options(options, deadline));
             // Generation keys are permanent: deleting even the global counter
@@ -685,7 +660,7 @@ task<void> db_query_cache_state::advance_generations(std::vector<std::string> ge
     if (gen_keys.empty()) {
         co_return;
     }
-    scoped_request_io_timer timer(tracks_redis_io_metrics_ ? io_metrics : nullptr, "redis");
+    scoped_request_io_timer timer(store_->backend_name() == "redis" ? io_metrics : nullptr, "redis");
     invalidate_fills_by_generation_keys(gen_keys);
 
     try {
@@ -702,7 +677,7 @@ task<void> db_query_cache_state::advance_generations(std::vector<std::string> ge
 task<void> db_query_cache_state::invalidate_committed_writes(const db_write_set& writes, request_io_metrics* io_metrics) {
     // Neither a caller deadline nor cache shutdown can undo database durability.
     return advance_generations(generation_keys(prefix_, std::span<const std::string>(writes.tables_), writes.wildcard_),
-        ignore_errors_, io_metrics, {.timeout_ = std::chrono::seconds(5)}, {}, invalidation_context::committed_write);
+        ignore_errors_, io_metrics, {.timeout_ = invalidation_timeout_}, {}, invalidation_context::committed_write);
 }
 
 task<void> db_query_cache_state::remove(std::span<const std::string_view> ids, request_io_metrics* io_metrics, operation_options options, stop_token request_stop) {
@@ -720,6 +695,13 @@ task<void> db_query_cache_state::clear(request_io_metrics* io_metrics, operation
 
 namespace ruvia {
 
+task<void> db_query_cache_store::remove_many(std::vector<std::string> keys, operation_options options) {
+    const operation_deadline deadline(options.timeout_);
+    for (auto& key : keys) {
+        co_await remove(std::move(key), detail::remaining_cache_options(options, deadline));
+    }
+}
+
 db_query_result_cache::db_query_result_cache(detail::db_query_cache_state& state_value, ::ruvia::capability_scope& scope, request_io_metrics* io_metrics, operation_options options, stop_token request_stop) noexcept :
     state_(&state_value),
     io_metrics_(io_metrics),
@@ -734,6 +716,13 @@ db_query_result_cache::db_query_result_cache(const db_query_result_cache& other)
     request_stop_(other.request_stop_),
     registration_(other.registration_, *this) {}
 
+db_query_result_cache db_query_result_cache::with_options(operation_options options) const {
+    registration_.require_active();
+    db_query_result_cache copy(*this);
+    copy.options_ = override_operation_options(options_, std::move(options));
+    return copy;
+}
+
 void db_query_result_cache::expire_capability() noexcept {
     state_ = nullptr;
     io_metrics_ = nullptr;
@@ -741,19 +730,14 @@ void db_query_result_cache::expire_capability() noexcept {
     request_stop_ = {};
 }
 
-std::optional<db_table_generation> db_query_result_cache::table_generation(std::string_view table) const {
+task<void> db_query_result_cache::remove(argument_list<std::string_view> ids) const {
     registration_.require_active();
-    return state_->table_generation(table);
+    return registration_.attach(state_->remove(ids.span(), io_metrics_, options_, request_stop_));
 }
 
-task<void> db_query_result_cache::remove(std::span<const std::string_view> ids) const {
+task<void> db_query_result_cache::invalidate_tags(argument_list<std::string_view> tags) const {
     registration_.require_active();
-    return registration_.attach(state_->remove(ids, io_metrics_, options_, request_stop_));
-}
-
-task<void> db_query_result_cache::invalidate_tags(std::span<const std::string_view> tags) const {
-    registration_.require_active();
-    return registration_.attach(state_->invalidate_tags(tags, io_metrics_, options_, request_stop_));
+    return registration_.attach(state_->invalidate_tags(tags.span(), io_metrics_, options_, request_stop_));
 }
 
 task<void> db_query_result_cache::clear() const {

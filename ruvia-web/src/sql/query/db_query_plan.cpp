@@ -132,7 +132,13 @@ db_query_plan db_query_plan::prepare(const db_query& query, const db_query* coun
             throw std::invalid_argument(count ? "query and count require statements that return rows" : "query requires a statement that returns rows");
         }
         db_query_step step;
-        if (cache && compiled.effect_ == db_statement_effect::pure_read && !compiled.locks_rows_) {
+        if (cache) {
+            if (compiled.effect_ != db_statement_effect::pure_read) {
+                throw std::invalid_argument("with_cache() requires a read-only query");
+            }
+            if (compiled.locks_rows_) {
+                throw std::invalid_argument("with_cache() does not support row-locking queries");
+            }
             step.cache_key_ = backend.cache_->key(cache->id_, result_shape, compiled.statement_, driver);
             step.cache_duration_ = cache->duration_;
             step.cache_tags_ = cache->tags_;

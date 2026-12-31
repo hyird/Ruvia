@@ -167,14 +167,14 @@ db_executor db_executor::with_statement_policy(db_statement_policy policy) const
     return copy;
 }
 
-db_pipeline db_executor::pipeline(operation_options options) const {
+db_pipeline db_executor::pipeline() const {
     registration_.require_active();
     return db_pipeline(
         client_,
         registration_.scope(),
         io_metrics_,
         cache_,
-        override_operation_options(options_, std::move(options)),
+        options_,
         request_stop_,
         query_driver(),
         statement_policy_);
@@ -299,12 +299,12 @@ task<std::shared_ptr<detail::db_transaction_state>> begin_db_lease(detail::db_qu
 
 }  // namespace
 
-task<void> db_executor::execute_in_session(
+task<void> db_executor::execute_in_connection(
     const db_executor& executor,
-    function_ref<task<void>(db_session&)> callback,
-    operation_options session_options) {
+    function_ref<task<void>(db_connection&)> callback,
+    operation_options connection_options) {
     const auto driver = executor.query_driver();
-    auto options = override_operation_options(executor.options_, std::move(session_options));
+    auto options = override_operation_options(executor.options_, std::move(connection_options));
     options.timeout_ = operation_deadline(options.timeout_).timeout();
 
     // Destroy escaped cold operations before their lease, even on unwind.
@@ -314,10 +314,10 @@ task<void> db_executor::execute_in_session(
     const operation_deadline deadline(state->operation_.preparation_payload().options_.timeout_);
     const auto require_live = [&] {
         if (state->request_stop_.stop_requested()) {
-            throw db_error(backend_error_code::cancelled, driver, "database session cancelled");
+            throw db_error(backend_error_code::cancelled, driver, "database connection cancelled");
         }
         if (deadline.expired()) {
-            throw db_error(backend_error_code::timeout, driver, "database session timed out");
+            throw db_error(backend_error_code::timeout, driver, "database connection timed out");
         }
     };
     std::exception_ptr failure;
@@ -326,35 +326,36 @@ task<void> db_executor::execute_in_session(
             return pool.watch_session_stop(*state);
         });
         require_live();
-        db_session session(state, executor.statement_policy_);
-        co_await callback(session);
+        db_connection connection(state, {}, executor.statement_policy_);
+        co_await callback(connection);
         require_live();
     } catch (...) {
         failure = std::current_exception();
     }
     auto cleanup = state->finish_session(std::move(failure));
     scope.close();
+    state.reset();
     if (cleanup) {
         co_await std::move(*cleanup);
     }
 }
 
 #ifdef RUVIA_ENABLE_POSTGRESQL
-pg_executor::pg_executor(db_executor executor) :
-    executor_(std::move(executor)) {
-    if (executor_.query_driver() != db_driver::postgresql) {
-        throw std::invalid_argument("pg_executor requires PostgreSQL");
+namespace detail {
+struct pg_executor_access final {
+    [[nodiscard]] static task<void> notify(const db_executor& executor, std::string_view channel, std::string_view payload) {
+        executor.registration_.require_active();
+        if (executor.query_driver() != db_driver::postgresql) {
+            throw std::invalid_argument("pg_notify requires PostgreSQL");
+        }
+        auto statement = detail::prepare_db_notify(channel, payload);
+        return executor.registration_.attach(discard_rows_task(start_db_statement<false>(executor.options_, executor.request_stop_, executor.client_, std::move(statement.sql_), std::move(statement.params_), executor.statement_policy_, executor.io_metrics_)));
     }
-}
+};
+}  // namespace detail
 
-task<void> pg_executor::notify(std::string_view channel, std::string_view payload, operation_options options) const {
-    executor_.registration_.require_active();
-    if (executor_.query_driver() != db_driver::postgresql) {
-        throw std::invalid_argument("database notify requires PostgreSQL");
-    }
-    auto statement = detail::prepare_db_notify(channel, payload);
-    auto effective = override_operation_options(executor_.options_, std::move(options));
-    return executor_.registration_.attach(discard_rows_task(start_db_statement<false>(effective, executor_.request_stop_, executor_.client_, std::move(statement.sql_), std::move(statement.params_), executor_.statement_policy_, executor_.io_metrics_)));
+task<void> pg_notify(const db_executor& executor, std::string_view channel, std::string_view payload) {
+    return detail::pg_executor_access::notify(executor, channel, payload);
 }
 #endif
 
@@ -369,6 +370,21 @@ task<void> db_executor::execute_in_transaction(
     const db_executor& executor,
     function_ref<task<void>(db_transaction&)> callback,
     db_transaction_options tx_options) {
+    struct transaction_frame_guard final {
+        std::shared_ptr<detail::db_transaction_state> state_;
+        ~transaction_frame_guard() {
+            reset();
+        }
+        void reset() noexcept {
+            if (state_) {
+                // Do not rely on shared_ptr destruction: an executing pipeline
+                // may temporarily own a lock. The lease itself is never shared.
+                state_->reset();
+                state_.reset();
+            }
+        }
+    };
+
     const auto driver = executor.query_driver();
     const auto base_ticks = static_cast<std::uint64_t>(tx_options.retry_base_delay_.value().count());
     const auto max_ticks = static_cast<std::uint64_t>(tx_options.retry_max_delay_.value().count());
@@ -389,14 +405,16 @@ task<void> db_executor::execute_in_transaction(
         if (overall_deadline) {
             options.timeout_ = overall_deadline->timeout();
         }
-        db_transaction tx(co_await begin_db_lease(executor.query_backend(), executor.registration_.scope(), std::move(options), executor.request_stop_, tx_options), executor.statement_policy_);
+        transaction_frame_guard frame{co_await begin_db_lease(executor.query_backend(), executor.registration_.scope(), std::move(options), executor.request_stop_, tx_options)};
         std::exception_ptr failure;
         bool retryable_failure = false;
         try {
+            db_transaction tx(frame.state_, {}, executor.statement_policy_);
             co_await callback(tx);
-            if (tx.active()) {
-                co_await tx.state().start_finish<true>({});
+            if (frame.state_->operation_.active()) {
+                co_await frame.state_->start_finish<true>({});
             }
+            frame.reset();
             co_return;
         } catch (const db_error& error) {
             retryable_failure = is_retryable_db_error(error);
@@ -405,20 +423,17 @@ task<void> db_executor::execute_in_transaction(
             failure = std::current_exception();
         }
 
-        if (tx.active()) {
+        if (frame.state_->operation_.active()) {
             try {
-                co_await tx.state().start_finish<false>({});
+                co_await frame.state_->start_finish<false>({});
             } catch (const std::bad_alloc&) {
-                if (tx.active()) {
-                    tx.reset();
-                }
+                frame.reset();
                 throw;
             } catch (...) {
-                if (tx.active()) {
-                    tx.reset();
-                }
+                frame.reset();
             }
         }
+        frame.reset();
 
         if (!retryable_failure || attempt >= tx_options.max_retries_) {
             std::rethrow_exception(failure);

@@ -75,6 +75,7 @@ public:
     void reset() noexcept;
     void require_active() const;
     [[nodiscard]] db_driver query_driver() const;
+    [[nodiscard]] const worker_ref& worker() const;
     [[nodiscard]] task<db_rows> start_query(prepared_db_statement statement, db_statement_policy policy, operation_options options = {});
     [[nodiscard]] task<db_exec_result> start_execute(prepared_db_statement statement, db_statement_policy policy, operation_options options = {});
     [[nodiscard]] task<db_rows> query_task(const db_query& query, db_statement_policy policy, operation_options options = {});

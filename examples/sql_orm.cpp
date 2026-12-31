@@ -201,11 +201,11 @@ task<void> demonstrate_relations(db_client& db) {
         (void)co_await exec.repository<student_course>().upsert(l, db_do_nothing{db_conflict_columns{keys}});
     }
 
-    auto [rows, total] = co_await emps.query_builder().with<"department.employees">().order_by(db_column<employee, "id">()).limit(25).get_many_and_count();
+    auto [rows, total] = co_await emps.query_builder().preload<"department.employees">().order_by(db_column<employee, "id">()).limit(25).get_many_and_count();
     auto qb = emps.query_builder("employee");
     qb.left_join_and_select("department", "department").left_join_and_select("department.employees", "colleague").limit(25);
     auto [joined, joined_total] = co_await qb.get_many_and_count();
-    auto [stu_page, stu_count] = co_await stus.query_builder().with<"courses.students">().order_by(db_column<student, "id">()).limit(1).get_many_and_count();
+    auto [stu_page, stu_count] = co_await stus.query_builder().preload<"courses.students">().order_by(db_column<student, "id">()).limit(1).get_many_and_count();
     require(rows.size() >= 2 && total == 3 && joined.size() >= 2 && joined_total == 3 && stu_page.size() == 1 && stu_count == 2 && stu_page[0].get<"courses">().size() == 2, "relation graph mismatch");
     std::cout << "Verified CRUD/CTE, computed columns, transactions, and 1:N/1:1/M:N relations.\n";
 }

@@ -104,19 +104,11 @@ private:
 // Worker-local single-flight read-through with table/tag generation checks and CAS write-back.
 class db_query_cache_state final {
 public:
-    using remove_batch_fn_type = task<void> (*)(
-        db_query_cache_store&,
-        std::span<const std::string>,
-        const operation_options&,
-        const operation_deadline&);
-
     db_query_cache_state(
         const worker_ref& worker_value,
         std::shared_ptr<db_query_cache_store> store,
         const db_cache_config_storage& config,
-        std::string prefix,
-        bool tracks_redis_io_metrics = false,
-        remove_batch_fn_type remove_batch = nullptr);
+        std::string prefix);
     ~db_query_cache_state();
     void close_now() noexcept;
     [[nodiscard]] task<void> join();
@@ -125,7 +117,6 @@ public:
     // even when ordinary cache operations have been stopped.
     [[nodiscard]] task<void> invalidate_committed_writes(const db_write_set& writes, request_io_metrics* io_metrics);
     [[nodiscard]] std::string key(std::string_view id, db_cache_shape shape, const db_statement& statement, db_driver driver) const;
-    [[nodiscard]] std::optional<db_table_generation> table_generation(std::string_view table) const;
     // Called only by a running plan. A shared hit doesn't start a cache task.
     [[nodiscard]] std::variant<db_rows, task<db_rows>> wrap(std::optional<std::chrono::milliseconds> duration, std::string key, std::vector<std::string> tags, db_cache_query database, operation_options options, operation_deadline deadline, std::optional<std::vector<std::string>> precomputed_read_tags);
     [[nodiscard]] task<void> remove(std::span<const std::string_view> ids, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
@@ -188,11 +179,10 @@ private:
     stop_source stop_;
     const worker_ref& worker_;
     std::chrono::milliseconds duration_;
+    std::chrono::milliseconds invalidation_timeout_;
     bool ignore_errors_;
-    bool tracks_redis_io_metrics_;
     std::string prefix_;
     std::shared_ptr<db_query_cache_store> store_;
-    remove_batch_fn_type remove_batch_{nullptr};
     std::unordered_map<std::string_view, fill_pointer> fills_;
     std::unordered_map<std::string, std::vector<fill*>, transparent_string_hash, std::equal_to<>> fills_by_tag_;
     task_group maintenance_scope_;

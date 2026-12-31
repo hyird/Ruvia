@@ -11,6 +11,7 @@
 #include <string_view>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
@@ -69,15 +70,21 @@ struct db_mariadb_table_options final {
     borrowed_text collate_{};
 };
 
+struct db_pg_table_options final {
+    bool unlogged_{false};
+};
+
+using db_table_dialect_options = std::variant<std::monostate, db_mariadb_table_options, db_pg_table_options>;
+
 struct db_table_definition final {
     borrowed_text name_{};
     std::vector<db_schema_column> columns_{};
     std::vector<db_schema_constraint> constraints_{};
     bool if_not_exists_{false};
     bool temporary_{false};
-    // Optional MariaDB table clauses (ENGINE / DEFAULT CHARSET / COLLATE).
-    // Rejected on PostgreSQL.
-    std::optional<db_mariadb_table_options> mariadb_options_{};
+    // Optional dialect-specific table storage clauses. Mismatched dialect
+    // options are rejected during schema compilation.
+    db_table_dialect_options dialect_options_{};
 };
 
 struct db_index_key final {
@@ -111,7 +118,7 @@ struct db_entity_table_options final {
     std::vector<db_schema_constraint> constraints_{};
     bool if_not_exists_{false};
     bool temporary_{false};
-    std::optional<db_mariadb_table_options> mariadb_options_{};
+    db_table_dialect_options dialect_options_{};
 };
 
 struct db_create_options final {
@@ -159,8 +166,8 @@ void populate_entity_table(table_type& table_value, const options_type& options,
     using columns_tuple = db_model_columns_t<entity_type>;
     using relations_tuple = db_model_relations_t<entity_type>;
     table_value.columns_.reserve(std::tuple_size_v<columns_tuple>);
-    if constexpr (requires { table_value.mariadb_options_; options.mariadb_options_; }) {
-        table_value.mariadb_options_ = options.mariadb_options_;
+    if constexpr (requires { table_value.dialect_options_; options.dialect_options_; }) {
+        table_value.dialect_options_ = options.dialect_options_;
     }
     table_value.constraints_.reserve(options.constraints_.size() + 1U + std::tuple_size_v<relations_tuple> * 2U);
     table_value.constraints_.assign(options.constraints_.begin(), options.constraints_.end());
@@ -168,10 +175,13 @@ void populate_entity_table(table_type& table_value, const options_type& options,
     primary.reserve(db_primary_key_count<entity_type>());
     for_each_descriptor<columns_tuple>([&]<typename c_type, std::size_t> {
         column_item_type column{};
-        column.name_ = c_type::name.view();
+        column.name_ = c_type::sql_name.view();
         column.type_ = entity_column_type<c_type>();
         column.nullable_ = c_type::options.nullable_;
         column.generated_type_ = c_type::options.generated_type_;
+        if constexpr (!c_type::options.generated_expression_.view().empty()) {
+            column.as_expression_ = db_expr::raw_sql(c_type::options.generated_expression_.view());
+        }
         if constexpr (!c_type::options.enum_name_.view().empty()) {
             if (driver != db_driver::postgresql) {
                 throw std::invalid_argument("entity enum_name requires PostgreSQL");
@@ -279,8 +289,8 @@ void populate_entity_table(table_type& table_value, const options_type& options,
             fk.columns_.reserve(join_col_count);
             fk.referenced_columns_.reserve(join_col_count);
             for_each_descriptor<typename mapping_type::join_columns_type>([&]<typename j_type, std::size_t> {
-                fk.columns_.emplace_back(j_type::local.view());
-                fk.referenced_columns_.emplace_back(j_type::referenced.view());
+                fk.columns_.emplace_back(db_column_sql_name<entity_type, j_type::local>());
+                fk.referenced_columns_.emplace_back(db_column_sql_name<target_type, j_type::referenced>());
             });
             table_value.constraints_.push_back(std::move(fk));
             if constexpr (r_type::kind == db_relation_kind::one_to_one) {
@@ -468,7 +478,7 @@ void db_schema_clauses<derived_type>::create_relation_tables() {
                     using c_type = std::tuple_element_t<detail::db_column_index<referenced_entity_type, j_type::referenced>(), detail::db_model_columns_t<referenced_entity_type>>;
                     table_value.columns_.push_back({.name_ = j_type::local.view(), .type_ = detail::entity_column_type<c_type>(), .nullable_ = false});
                     fk.columns_.emplace_back(j_type::local.view());
-                    fk.referenced_columns_.emplace_back(j_type::referenced.view());
+                    fk.referenced_columns_.emplace_back(c_type::sql_name.view());
                 });
                 table_value.constraints_.push_back(std::move(fk));
             };

@@ -436,7 +436,7 @@ TEST(Ruvia, db_query_result_cache_redis_store_faults_fencing_and_affinity) {
             EXPECT_EQ(co_await read_sql_cached(ex, "small"), "small");
             EXPECT_EQ(rp.key_count(), 1U);
             const auto store = make_redis_query_cache_store(r);
-            EXPECT_FALSE(db.executor().query_result_cache().table_generation("records"));
+            EXPECT_EQ(store->backend_name(), "redis");
             constexpr std::string_view pfx = R"(tenant?[*]\:)";
             const std::string m = std::string(pfx) + "item";
             const std::string u = R"(tenantA[*]\:item)";
@@ -463,13 +463,13 @@ TEST(Ruvia, db_query_result_cache_redis_store_faults_fencing_and_affinity) {
             try {
                 co_await store->advance_generations(keys);
                 ADD_FAILURE();
-            } catch (const redis_error& e) {
+            } catch (const db_error& e) {
                 EXPECT_EQ(e.code(), code);
             }
             try {
                 (void)co_await store->compare_and_set("entry", "value", cache_lifetime, exp);
                 ADD_FAILURE();
-            } catch (const redis_error& e) {
+            } catch (const db_error& e) {
                 EXPECT_EQ(e.code(), code);
             }
         });
@@ -523,7 +523,7 @@ TEST(Ruvia, db_query_result_cache_redis_store_faults_fencing_and_affinity) {
                     try {
                         (void)co_await read_sql_cached(c.executor(), "cancel-cache");
                         ADD_FAILURE();
-                    } catch (const redis_error& e) {
+                    } catch (const db_error& e) {
                         EXPECT_TRUE(e.code() == backend_error_code::cancelled || e.code() == backend_error_code::closing);
                     }
                 };
@@ -582,21 +582,14 @@ TEST(Ruvia, db_query_result_cache_memory_table_stamp_tracks_global_but_isolates_
     run_cached_client(peer.config(), make_memory_query_cache_store(), {.duration_ = cache_lifetime}, [](db_client& client) -> task<void> {
         const auto db = client.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         const auto cache = db.query_result_cache();
-        const auto initial = cache.table_generation("records").value();
         EXPECT_EQ(co_await read_one(db), "first");
-        co_await cache.invalidate_tags("__GLOBAL__");
-        EXPECT_EQ(cache.table_generation("__global__"), (db_table_generation{0, 1}));
-        EXPECT_EQ(cache.table_generation(":__global__"), initial);
-        EXPECT_EQ(cache.table_generation("records"), initial);
+        co_await cache.invalidate_tags({"__GLOBAL__"});
         EXPECT_EQ(co_await read_one(db), "first");
         (void)co_await db.execute("CREATE VIEW probe AS SELECT 1 AS v");
-        EXPECT_EQ(cache.table_generation("RECORDS"), (db_table_generation{1, 0}));
         EXPECT_EQ(co_await read_one(db), "second");
         co_await cache.clear();
-        EXPECT_EQ(cache.table_generation("records"), (db_table_generation{2, 0}));
         EXPECT_EQ(co_await read_one(db), "third");
-        co_await cache.remove(cache_id);
-        EXPECT_EQ(cache.table_generation("records"), (db_table_generation{2, 0}));
+        co_await cache.remove({cache_id});
     });
 }
 
@@ -782,7 +775,7 @@ TEST(Ruvia, db_query_result_cache_postgresql_cancelled_or_timed_out_write_invali
                     s.request_stop();
                 }(c.worker(), peer, stop));
                 try {
-                    (void)co_await db.pipeline().execute("UPDATE records SET v = 'new'").flush({.stop_token_ = stop.token()});
+                    (void)co_await db.with_options({.stop_token_ = stop.token()}).pipeline().execute("UPDATE records SET v = 'new'").flush();
                     ADD_FAILURE();
                 } catch (const db_error& e) {
                     EXPECT_EQ(e.code(), backend_error_code::cancelled);
@@ -1391,23 +1384,44 @@ TEST(Ruvia, db_query_result_cache_table_shorthand_and_table_functions_fail_close
         });
     }
     {
-        // Two logical clients pointing at the same database with different hosts/ports/usernames share cache namespace.
+        // Write and locking queries are explicitly rejected under with_cache() instead of silently bypassing cache.
+        peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {});
+        run_cached_client(peer.config(), [](db_client& db) -> task<void> {
+            const auto cached = db.executor().with_cache({.duration_ = cache_lifetime});
+            db_query locking;
+            locking.select(db_expr::column("v")).from("records").lock({.mode_ = db_row_lock::update});
+            EXPECT_THROW((void)cached.query(locking), std::invalid_argument);
+            db_query upd;
+            upd.update("records").set({{"v", db_expr::value("x")}});
+            EXPECT_THROW((void)cached.query(upd), std::invalid_argument);
+            co_return;
+        });
+    }
+    {
+        // Two DB configs with the same database name on different ports (or hosts) MUST NOT collide in a shared cache store;
+        // two clients pointing at the same normalized host + port + database with different usernames DO share cache namespace.
         auto shared_store = make_memory_query_cache_store();
-        peer_type p1(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {{.rows_ = {"shared-hit"}}});
-        peer_type p2(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {{.rows_ = {"should-not-hit"}}});
+        peer_type p1(peer_type::protocol::postgresql, false, peer_type::after_startup::reaccept, {{.rows_ = {"p1-hit"}}, {.rows_ = {"p1-should-not-miss"}}});
+        peer_type p2(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {{.rows_ = {"p2-isolated"}}});
         auto c1 = p1.config();
         c1.database_ = "shared_app_db";
         c1.username_ = "writer_user";
-        auto c2 = p2.config();
-        c2.database_ = "shared_app_db";
-        c2.username_ = "reader_user";
+        auto c1_same_endpoint = p1.config();
+        c1_same_endpoint.database_ = "shared_app_db";
+        c1_same_endpoint.username_ = "reader_user";
+        auto c2_diff_port = p2.config();
+        c2_diff_port.database_ = "shared_app_db";
+        c2_diff_port.username_ = "reader_user";
         db_query q;
         q.select(db_expr::column("v")).from("records");
         run_cached_client(c1, shared_store, {}, [&](db_client& db) -> task<void> {
-            EXPECT_EQ(first_cell_str(co_await db.executor().with_cache({}).query(q)), "shared-hit");
+            EXPECT_EQ(first_cell_str(co_await db.executor().with_cache({}).query(q)), "p1-hit");
         });
-        run_cached_client(c2, shared_store, {}, [&](db_client& db) -> task<void> {
-            EXPECT_EQ(first_cell_str(co_await db.executor().with_cache({}).query(q)), "shared-hit");
+        run_cached_client(c1_same_endpoint, shared_store, {}, [&](db_client& db) -> task<void> {
+            EXPECT_EQ(first_cell_str(co_await db.executor().with_cache({}).query(q)), "p1-hit");
+        });
+        run_cached_client(c2_diff_port, shared_store, {}, [&](db_client& db) -> task<void> {
+            EXPECT_EQ(first_cell_str(co_await db.executor().with_cache({}).query(q)), "p2-isolated");
         });
     }
 #endif
@@ -1424,11 +1438,12 @@ concept can_call_repo_truncate = requires(const repo_type& repo) { repo.truncate
 template <typename repo_type>
 concept can_call_repo_query_builder = requires(const repo_type& repo) { repo.query_builder(); };
 
-static_assert(can_call_repo_query_builder<ruvia::db_repository<record, ruvia::db_cached_executor>>);
-static_assert(!can_call_repo_insert_builder<ruvia::db_repository<record, ruvia::db_cached_executor>>);
-static_assert(!can_call_repo_update_builder<ruvia::db_repository<record, ruvia::db_cached_executor>>);
-static_assert(!can_call_repo_delete_builder<ruvia::db_repository<record, ruvia::db_cached_executor>>);
-static_assert(!can_call_repo_truncate<ruvia::db_repository<record, ruvia::db_cached_executor>>);
-static_assert(can_call_repo_insert_builder<ruvia::db_repository<record, ruvia::db_executor>>);
+static_assert(std::same_as<decltype(std::declval<const ruvia::db_executor&>().repository<record>()), ruvia::db_repository<record>>);
+static_assert(std::same_as<decltype(std::declval<const ruvia::db_cached_executor&>().repository<record>()), ruvia::db_repository<record>>);
+static_assert(can_call_repo_query_builder<ruvia::db_repository<record>>);
+static_assert(can_call_repo_insert_builder<ruvia::db_repository<record>>);
+static_assert(can_call_repo_update_builder<ruvia::db_repository<record>>);
+static_assert(can_call_repo_delete_builder<ruvia::db_repository<record>>);
+static_assert(can_call_repo_truncate<ruvia::db_repository<record>>);
 
 }  // namespace query_cache_test

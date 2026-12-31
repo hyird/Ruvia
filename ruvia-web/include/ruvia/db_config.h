@@ -114,6 +114,7 @@ struct db_config final {
 // wait for it within their own timeout and stop token.
 struct db_cache_config final {
     timeout_duration duration_{std::chrono::seconds(1)};
+    timeout_duration invalidation_timeout_{std::chrono::seconds(5)};
     bool ignore_errors_{false};
     // Use a distinct namespace for databases sharing one backing store.
     std::string key_prefix_{"ruvia:query-result-cache"};

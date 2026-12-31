@@ -16,13 +16,15 @@ namespace ruvia::detail {
 struct db_cache_config_storage final {
     explicit db_cache_config_storage(const db_cache_config& source_value) :
         duration_(ceil_milliseconds(source_value.duration_.value())),
+        invalidation_timeout_(ceil_milliseconds(source_value.invalidation_timeout_.value())),
         ignore_errors_(source_value.ignore_errors_),
         key_prefix_(source_value.key_prefix_) {
-        if (duration_.count() <= 0 || key_prefix_.empty()) {
-            throw std::invalid_argument("database cache requires a positive duration and nonempty namespace");
+        if (duration_.count() <= 0 || invalidation_timeout_.count() <= 0 || key_prefix_.empty()) {
+            throw std::invalid_argument("database cache requires positive durations and a nonempty namespace");
         }
     }
     std::chrono::milliseconds duration_;
+    std::chrono::milliseconds invalidation_timeout_;
     bool ignore_errors_;
     std::string key_prefix_;
 };

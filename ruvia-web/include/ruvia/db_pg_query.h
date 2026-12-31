@@ -5,6 +5,7 @@
 #include <concepts>
 #include <cstdint>
 #include <initializer_list>
+#include <optional>
 #include <ranges>
 #include <span>
 #include <string>
@@ -12,14 +13,17 @@
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/data_common.h"
+#include "ruvia/db_connection.h"
 #include "ruvia/db_entity.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/db_expr.h"
 #include "ruvia/db_pg_types.h"
 #include "ruvia/db_query.h"
+#include "ruvia/db_transaction.h"
 #include "ruvia/fixed_string.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/task.h"
@@ -89,8 +93,8 @@ public:
 };
 
 template <typename e_type, fixed_string field_name>
-class pg_field_reference final {
-    static_assert(db_entity<e_type>, "PostgreSQL field references require a RUVIA_MODEL with RUVIA_DB_TABLE(...)");
+class pg_field_reference final : public db_field_reference<e_type, field_name> {
+    using base_type = db_field_reference<e_type, field_name>;
     static constexpr auto col_idx = detail::db_column_index<e_type, field_name>();
     using column_type = std::tuple_element_t<col_idx, detail::db_model_columns_t<e_type>>;
     using raw_value_type = typename column_type::value_type;
@@ -114,46 +118,25 @@ public:
 
     constexpr pg_field_reference() noexcept = default;
     explicit constexpr pg_field_reference(borrowed_text alias) noexcept :
-        field_(alias) {}
-    explicit constexpr pg_field_reference(db_field_reference<e_type, field_name> field) noexcept :
-        field_(field) {}
+        base_type(alias) {}
+    explicit constexpr pg_field_reference(base_type field) noexcept :
+        base_type(field) {}
 
-    [[nodiscard]] constexpr db_field_reference<e_type, field_name> field() const noexcept {
-        return field_;
-    }
-    [[nodiscard]] static constexpr std::string_view name() noexcept {
-        return field_name.view();
-    }
-    [[nodiscard]] static constexpr std::string_view table_name() noexcept {
-        return db_table_name<e_type>();
-    }
-    [[nodiscard]] constexpr std::string_view alias() const noexcept {
-        return field_.alias();
-    }
     [[nodiscard]] constexpr pg_field_reference with_alias(borrowed_text alias) const noexcept {
         return pg_field_reference(alias);
     }
-    [[nodiscard]] db_expr to_expr() const {
-        return field_.to_expr();
-    }
-    [[nodiscard]] operator db_expr() const {
-        return field_.to_expr();
-    }
-    [[nodiscard]] constexpr operator db_field_reference<e_type, field_name>() const noexcept {
-        return field_;
-    }
 
     [[nodiscard]] db_predicate ilike(std::string_view pattern) const {
-        return pg_expr::ilike(to_expr(), pattern);
+        return pg_expr::ilike(this->to_expr(), pattern);
     }
     [[nodiscard]] db_predicate not_ilike(std::string_view pattern) const {
-        return pg_expr::not_ilike(to_expr(), pattern);
+        return pg_expr::not_ilike(this->to_expr(), pattern);
     }
     [[nodiscard]] db_predicate regex(std::string_view pattern) const {
-        return pg_expr::regex(to_expr(), pattern);
+        return pg_expr::regex(this->to_expr(), pattern);
     }
     [[nodiscard]] db_predicate iregex(std::string_view pattern) const {
-        return pg_expr::iregex(to_expr(), pattern);
+        return pg_expr::iregex(this->to_expr(), pattern);
     }
 
 #define RUVIA_DETAIL_PG_ARRAY_OP(name, op)                                                                                                   \
@@ -176,35 +159,35 @@ public:
 #undef RUVIA_DETAIL_PG_ARRAY_OP
 
     [[nodiscard]] db_predicate json_contains(std::string_view json_text) const {
-        return pg_expr::json_contains(to_expr(), json_text);
+        return pg_expr::json_contains(this->to_expr(), json_text);
     }
     [[nodiscard]] db_predicate json_contained_by(std::string_view json_text) const {
-        return pg_expr::json_contained_by(to_expr(), json_text);
+        return pg_expr::json_contained_by(this->to_expr(), json_text);
     }
     [[nodiscard]] db_predicate json_has_key(std::string_view key) const {
-        return pg_expr::json_has_key(to_expr(), key);
+        return pg_expr::json_has_key(this->to_expr(), key);
     }
     [[nodiscard]] db_predicate json_has_any_key(argument_list<std::string_view> keys) const {
-        return pg_expr::json_has_any_key(to_expr(), keys.span());
+        return pg_expr::json_has_any_key(this->to_expr(), keys.span());
     }
     template <std::ranges::contiguous_range range_type>
         requires std::ranges::sized_range<range_type> && std::same_as<std::remove_cv_t<std::ranges::range_value_t<range_type>>, std::string>
     [[nodiscard]] db_predicate json_has_any_key(const range_type& keys) const {
-        return detail::pg_json_has_string_keys(to_expr(), detail::db_binary_op::json_has_any_key, std::span<const std::string>(std::ranges::data(keys), std::ranges::size(keys)));
+        return detail::pg_json_has_string_keys(this->to_expr(), detail::db_binary_op::json_has_any_key, std::span<const std::string>(std::ranges::data(keys), std::ranges::size(keys)));
     }
     [[nodiscard]] db_predicate json_has_all_keys(argument_list<std::string_view> keys) const {
-        return pg_expr::json_has_all_keys(to_expr(), keys.span());
+        return pg_expr::json_has_all_keys(this->to_expr(), keys.span());
     }
     template <std::ranges::contiguous_range range_type>
         requires std::ranges::sized_range<range_type> && std::same_as<std::remove_cv_t<std::ranges::range_value_t<range_type>>, std::string>
     [[nodiscard]] db_predicate json_has_all_keys(const range_type& keys) const {
-        return detail::pg_json_has_string_keys(to_expr(), detail::db_binary_op::json_has_all_keys, std::span<const std::string>(std::ranges::data(keys), std::ranges::size(keys)));
+        return detail::pg_json_has_string_keys(this->to_expr(), detail::db_binary_op::json_has_all_keys, std::span<const std::string>(std::ranges::data(keys), std::ranges::size(keys)));
     }
     [[nodiscard]] db_predicate json_text_equals(std::string_view key, std::string_view value) const {
-        return pg_expr::json_text_equals(to_expr(), key, value);
+        return pg_expr::json_text_equals(this->to_expr(), key, value);
     }
     [[nodiscard]] db_predicate json_path_text_equals(argument_list<std::string_view> path, std::string_view value) const {
-        return pg_expr::json_path_text_equals(to_expr(), path.span(), value);
+        return pg_expr::json_path_text_equals(this->to_expr(), path.span(), value);
     }
 
 private:
@@ -226,10 +209,8 @@ private:
             .scale_ = column_type::options.scale_,
             .array_ = true,
         };
-        return db_predicate(detail::db_owned_expression::make_array_op(to_expr().owned(), op, values, array_type));
+        return db_predicate(detail::db_owned_expression::make_array_op(this->to_expr().owned(), op, values, array_type));
     }
-
-    db_field_reference<e_type, field_name> field_{};
 };
 
 namespace detail {
@@ -237,12 +218,12 @@ template <typename e_type, fixed_string field_name>
 inline constexpr bool is_db_field_reference_v<pg_field_reference<e_type, field_name>> = true;
 }  // namespace detail
 
-template <typename e_type, fixed_string field_name>
+template <db_entity e_type, fixed_string field_name>
 [[nodiscard]] constexpr pg_field_reference<e_type, field_name> pg_column(db_field_reference<e_type, field_name> column) noexcept {
     return pg_field_reference<e_type, field_name>(column);
 }
 
-template <typename e_type, fixed_string field_name>
+template <db_entity e_type, fixed_string field_name>
 [[nodiscard]] constexpr pg_field_reference<e_type, field_name> pg_column(borrowed_text alias = {}) noexcept {
     return pg_field_reference<e_type, field_name>(alias);
 }
@@ -277,20 +258,16 @@ public:
     }
 
     using base_type::combine;
+    using base_type::from;
     using base_type::join;
     using base_type::join_using;
+    using base_type::lock;
+    using base_type::with;
 
 #define RUVIA_DETAIL_PG_FLUENT_DECL(name, params, args) \
     pg_query& name params& RUVIA_LIFETIMEBOUND;         \
     pg_query&& name params&& RUVIA_LIFETIMEBOUND {      \
         return std::move(name args);                    \
-    }
-#define RUVIA_DETAIL_PG_FLUENT_INLINE(name, params, ...) \
-    pg_query& name params& RUVIA_LIFETIMEBOUND {         \
-        return __VA_ARGS__;                              \
-    }                                                    \
-    pg_query&& name params&& RUVIA_LIFETIMEBOUND {       \
-        return std::move(__VA_ARGS__);                   \
     }
 #define RUVIA_DETAIL_PG_FLUENT_T(name, params, ...) \
     template <typename source_type>                 \
@@ -301,9 +278,8 @@ public:
     pg_query&& name params&& RUVIA_LIFETIMEBOUND {  \
         return std::move(__VA_ARGS__);              \
     }
-    RUVIA_DETAIL_PG_FLUENT_INLINE(from, (std::string_view table, std::string_view alias = {}), base_type::from(table, alias))
-    RUVIA_DETAIL_PG_FLUENT_T(from, (const db_query_clauses<source_type>& query, std::string_view alias, const pg_source_options& options = {}), from_query(query.target_query(), alias, options))
-    RUVIA_DETAIL_PG_FLUENT_T(from, (db_query_clauses<source_type> && query, std::string_view alias, const pg_source_options& options = {}), from_query(std::move(query.target_query()), alias, options))
+    RUVIA_DETAIL_PG_FLUENT_T(from, (const db_query_clauses<source_type>& query, std::string_view alias, const pg_source_options& options), from_query(query.target_query(), alias, options))
+    RUVIA_DETAIL_PG_FLUENT_T(from, (db_query_clauses<source_type> && query, std::string_view alias, const pg_source_options& options), from_query(std::move(query.target_query()), alias, options))
     RUVIA_DETAIL_PG_FLUENT_DECL(from_function, (const db_expr& function, std::string_view alias, const pg_source_options& options = {}), (function, alias, options))
     RUVIA_DETAIL_PG_FLUENT_DECL(join, (pg_join_type type, std::string_view table, const db_expr& on = {}), (type, table, on))
     RUVIA_DETAIL_PG_FLUENT_DECL(join, (pg_join_type type, std::string_view table, std::string_view alias, const db_expr& on = {}), (type, table, alias, on))
@@ -314,8 +290,8 @@ public:
     RUVIA_DETAIL_PG_FLUENT_DECL(join_function, (pg_join_type type, const db_expr& function, std::string_view alias, const db_expr& on = {}, const pg_source_options& options = {}), (type, function, alias, on, options))
     RUVIA_DETAIL_PG_FLUENT_DECL(distinct_on, (argument_list<db_expr> expressions), (expressions.span()))
     RUVIA_DETAIL_PG_FLUENT_DECL(lock, (const pg_lock_options& options), (options))
-    RUVIA_DETAIL_PG_FLUENT_T(with, (std::string_view name, const db_query_clauses<source_type>& query, const pg_cte_options& options = {}), with_query(name, query.target_query(), options))
-    RUVIA_DETAIL_PG_FLUENT_T(with, (std::string_view name, db_query_clauses<source_type>&& query, const pg_cte_options& options = {}), with_query(name, std::move(query.target_query()), options))
+    RUVIA_DETAIL_PG_FLUENT_T(with, (std::string_view name, const db_query_clauses<source_type>& query, const pg_cte_options& options), with_query(name, query.target_query(), options))
+    RUVIA_DETAIL_PG_FLUENT_T(with, (std::string_view name, db_query_clauses<source_type>&& query, const pg_cte_options& options), with_query(name, std::move(query.target_query()), options))
     RUVIA_DETAIL_PG_FLUENT_T(combine, (pg_set_operation operation, const db_query_clauses<source_type>& query), combine_query(operation, query.target_query()))
     RUVIA_DETAIL_PG_FLUENT_T(combine, (pg_set_operation operation, db_query_clauses<source_type>&& query), combine_query(operation, std::move(query.target_query())))
     RUVIA_DETAIL_PG_FLUENT_DECL(on_conflict, (pg_conflict_options conflict), (std::move(conflict)))
@@ -324,7 +300,6 @@ public:
     RUVIA_DETAIL_PG_FLUENT_DECL(delete_using, (std::string_view table, std::string_view alias = {}), (table, alias))
     RUVIA_DETAIL_PG_FLUENT_T(delete_using, (const db_query_clauses<source_type>& query, std::string_view alias), delete_using_query(query.target_query(), alias))
 #undef RUVIA_DETAIL_PG_FLUENT_T
-#undef RUVIA_DETAIL_PG_FLUENT_INLINE
 #undef RUVIA_DETAIL_PG_FLUENT_DECL
 
     [[nodiscard]] db_statement compile(db_parameter_mode mode = db_parameter_mode::bound) const;
@@ -354,107 +329,43 @@ private:
     db_query query_;
 };
 
-// PostgreSQL executor handle owning a db_executor by value. Verifies on
-// construction that the target database alias uses PostgreSQL.
-class pg_executor final {
-public:
-    explicit pg_executor(db_executor executor);
+// PostgreSQL NOTIFY, advisory locks, and server-side cursors operating
+// directly on db_executor, db_transaction, and db_connection handles.
+// Per-operation deadlines, cancellation tokens, and statement policies are
+// inherited from handle.with_options(...) / handle.with_statement_policy(...).
+[[nodiscard]] task<void> pg_notify(const db_executor& db, std::string_view channel, std::string_view payload = {});
+[[nodiscard]] task<void> pg_notify(const db_transaction& tx, std::string_view channel, std::string_view payload = {});
+[[nodiscard]] task<void> pg_notify(const db_connection& conn, std::string_view channel, std::string_view payload = {});
 
-    [[nodiscard]] const db_executor& executor() const& noexcept RUVIA_LIFETIMEBOUND {
-        return executor_;
-    }
-    const db_executor& executor() const&& = delete;
-    [[nodiscard]] db_executor take_executor() && noexcept {
-        return std::move(executor_);
-    }
+[[nodiscard]] task<void> pg_advisory_xact_lock(const db_transaction& tx, std::int64_t key);
+[[nodiscard]] task<void> pg_advisory_xact_lock(const db_transaction& tx, std::int32_t class_id, std::int32_t object_id);
+[[nodiscard]] task<void> pg_advisory_xact_lock(const db_transaction& tx, std::string_view key, std::int64_t seed = 0);
+[[nodiscard]] task<bool> pg_try_advisory_xact_lock(const db_transaction& tx, std::int64_t key);
+[[nodiscard]] task<bool> pg_try_advisory_xact_lock(const db_transaction& tx, std::int32_t class_id, std::int32_t object_id);
+[[nodiscard]] task<bool> pg_try_advisory_xact_lock(const db_transaction& tx, std::string_view key, std::int64_t seed = 0);
 
-    [[nodiscard]] pg_executor with_options(operation_options options) const {
-        return pg_executor(executor_.with_options(std::move(options)));
-    }
-    [[nodiscard]] pg_executor with_statement_policy(db_statement_policy policy) const {
-        return pg_executor(executor_.with_statement_policy(policy));
-    }
+[[nodiscard]] task<void> pg_advisory_lock(const db_connection& conn, std::int64_t key);
+[[nodiscard]] task<void> pg_advisory_lock(const db_connection& conn, std::int32_t class_id, std::int32_t object_id);
+[[nodiscard]] task<void> pg_advisory_lock(const db_connection& conn, std::string_view key, std::int64_t seed = 0);
+[[nodiscard]] task<bool> pg_try_advisory_lock(const db_connection& conn, std::int64_t key);
+[[nodiscard]] task<bool> pg_try_advisory_lock(const db_connection& conn, std::int32_t class_id, std::int32_t object_id);
+[[nodiscard]] task<bool> pg_try_advisory_lock(const db_connection& conn, std::string_view key, std::int64_t seed = 0);
+[[nodiscard]] task<bool> pg_advisory_unlock(const db_connection& conn, std::int64_t key);
+[[nodiscard]] task<bool> pg_advisory_unlock(const db_connection& conn, std::int32_t class_id, std::int32_t object_id);
+[[nodiscard]] task<bool> pg_advisory_unlock(const db_connection& conn, std::string_view key, std::int64_t seed = 0);
+[[nodiscard]] task<void> pg_advisory_unlock_all(const db_connection& conn);
 
-    [[nodiscard]] task<void> notify(std::string_view channel, std::string_view payload = {}, operation_options options = {}) const;
-
-private:
-    db_executor executor_;
-};
-
-// The option snapshot follows the transaction state across owner moves.
-// Construction verifies the driver; each operation checks state liveness.
-class pg_transaction final {
-public:
-    explicit pg_transaction(db_transaction& transaction);
-    pg_transaction(db_transaction&&) = delete;
-    pg_transaction(const db_transaction&&) = delete;
-    explicit pg_transaction(const db_transaction_operations& operations);
-
-    [[nodiscard]] pg_transaction with_options(operation_options options) const;
-    [[nodiscard]] pg_transaction with_statement_policy(db_statement_policy policy) const;
-
-    [[nodiscard]] task<void> notify(std::string_view channel, std::string_view payload = {}, operation_options options = {}) const;
-    [[nodiscard]] task<void> advisory_lock(std::int64_t key, operation_options options = {}) const;
-    [[nodiscard]] task<void> advisory_lock(std::int32_t class_id, std::int32_t object_id, operation_options options = {}) const;
-    [[nodiscard]] task<void> advisory_lock(std::string_view key, std::int64_t seed = 0, operation_options options = {}) const;
-    [[nodiscard]] task<bool> try_advisory_lock(std::int64_t key, operation_options options = {}) const;
-    [[nodiscard]] task<bool> try_advisory_lock(std::int32_t class_id, std::int32_t object_id, operation_options options = {}) const;
-    [[nodiscard]] task<bool> try_advisory_lock(std::string_view key, std::int64_t seed = 0, operation_options options = {}) const;
-    [[nodiscard]] task<void> declare_cursor(std::string_view name, std::string_view sql, std::span<const db_value> params = {}, pg_cursor_scroll scroll = pg_cursor_scroll::no_scroll, operation_options options = {}) const;
-    void declare_cursor(std::string_view, std::string_view, std::initializer_list<db_value>, pg_cursor_scroll = pg_cursor_scroll::no_scroll, operation_options = {}) const = delete;
-    [[nodiscard]] task<void> declare_cursor(std::string_view name, const db_query& query, pg_cursor_scroll scroll = pg_cursor_scroll::no_scroll, operation_options options = {}) const;
-    [[nodiscard]] task<void> declare_cursor(std::string_view name, const pg_query& query, pg_cursor_scroll scroll = pg_cursor_scroll::no_scroll, operation_options options = {}) const {
-        return declare_cursor(name, query.query(), scroll, std::move(options));
-    }
-    [[nodiscard]] task<db_rows> fetch_cursor(std::string_view name, pg_cursor_count count = pg_cursor_count{1}, operation_options options = {}) const;
-    [[nodiscard]] task<void> close_cursor(std::string_view name, operation_options options = {}) const;
-
-private:
-    db_transaction_operations operations_;
-};
-
-// PostgreSQL session-level operations on a dedicated non-transactional
-// db_session (session-scoped advisory locks and NOTIFY).
-class pg_session final {
-public:
-    explicit pg_session(db_session& session);
-    pg_session(db_session&&) = delete;
-    pg_session(const db_session&&) = delete;
-    explicit pg_session(const db_session_operations& operations);
-
-    [[nodiscard]] pg_session with_options(operation_options options) const;
-    [[nodiscard]] pg_session with_statement_policy(db_statement_policy policy) const;
-
-    [[nodiscard]] task<void> notify(std::string_view channel, std::string_view payload = {}, operation_options options = {}) const;
-    [[nodiscard]] task<void> advisory_lock(std::int64_t key, operation_options options = {}) const;
-    [[nodiscard]] task<void> advisory_lock(std::int32_t class_id, std::int32_t object_id, operation_options options = {}) const;
-    [[nodiscard]] task<void> advisory_lock(std::string_view key, std::int64_t seed = 0, operation_options options = {}) const;
-    [[nodiscard]] task<bool> try_advisory_lock(std::int64_t key, operation_options options = {}) const;
-    [[nodiscard]] task<bool> try_advisory_lock(std::int32_t class_id, std::int32_t object_id, operation_options options = {}) const;
-    [[nodiscard]] task<bool> try_advisory_lock(std::string_view key, std::int64_t seed = 0, operation_options options = {}) const;
-    [[nodiscard]] task<bool> advisory_unlock(std::int64_t key, operation_options options = {}) const;
-    [[nodiscard]] task<bool> advisory_unlock(std::int32_t class_id, std::int32_t object_id, operation_options options = {}) const;
-    [[nodiscard]] task<bool> advisory_unlock(std::string_view key, std::int64_t seed = 0, operation_options options = {}) const;
-    [[nodiscard]] task<void> advisory_unlock_all(operation_options options = {}) const;
-
-private:
-    db_session_operations operations_;
-};
-
-struct pg_unnest_conflict_options final {
-    // Specify either target_columns_ (ON CONFLICT ("c1", ...)) or
-    // constraint_name_ (ON CONFLICT ON CONSTRAINT "name"), or neither when
-    // do_nothing_ is true (ON CONFLICT DO NOTHING).
-    std::vector<std::string> target_columns_{};
-    std::string constraint_name_{};
-    bool do_nothing_{false};
-    // When !do_nothing_, updates these columns from EXCLUDED.<col>. If empty,
-    // updates every batch column not in target_columns_.
-    std::vector<std::string> update_columns_{};
-};
+[[nodiscard]] task<void> pg_declare_cursor(const db_transaction& tx, std::string_view name, std::string_view sql, std::span<const db_value> params = {}, pg_cursor_scroll scroll = pg_cursor_scroll::no_scroll);
+void pg_declare_cursor(const db_transaction&, std::string_view, std::string_view, std::initializer_list<db_value>, pg_cursor_scroll = pg_cursor_scroll::no_scroll) = delete;
+[[nodiscard]] task<void> pg_declare_cursor(const db_transaction& tx, std::string_view name, const db_query& query, pg_cursor_scroll scroll = pg_cursor_scroll::no_scroll);
+[[nodiscard]] inline task<void> pg_declare_cursor(const db_transaction& tx, std::string_view name, const pg_query& query, pg_cursor_scroll scroll = pg_cursor_scroll::no_scroll) {
+    return pg_declare_cursor(tx, name, query.query(), scroll);
+}
+[[nodiscard]] task<db_rows> pg_fetch_cursor(const db_transaction& tx, std::string_view name, pg_cursor_count count = pg_cursor_count{1});
+[[nodiscard]] task<void> pg_close_cursor(const db_transaction& tx, std::string_view name);
 
 struct pg_unnest_insert_options final {
-    std::optional<pg_unnest_conflict_options> on_conflict_{};
+    std::optional<pg_conflict_options> on_conflict_{};
     bool returning_all_{false};
     std::vector<std::string> returning_columns_{};
 };
@@ -494,7 +405,10 @@ public:
 
     // Renders `unnest($<first>::<type>[], ...) AS t("col1", "col2", ...)`.
     [[nodiscard]] std::string unnest_sql(std::size_t first_param = 1) const;
-    // Renders `INSERT INTO <table> ("col1", ...) SELECT "col1", ... FROM unnest(...) AS t(...) [ON CONFLICT ...] [RETURNING ...]`.
+    // Compiles `INSERT INTO <table> ("col1", ...) SELECT "col1", ... FROM unnest(...) AS t(...) [ON CONFLICT ...] [RETURNING ...]`
+    // together with its bound array parameters into a ready-to-execute db_statement.
+    [[nodiscard]] db_statement compile_insert(std::string_view table, const pg_unnest_insert_options& options = {}) const;
+    // Convenience SQL-only view of compile_insert().
     [[nodiscard]] std::string insert_into_sql(std::string_view table, const pg_unnest_insert_options& options = {}) const;
 
     // One db_value parameter (PostgreSQL text array literal) per column, in order.

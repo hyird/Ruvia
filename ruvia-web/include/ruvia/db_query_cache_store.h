@@ -2,7 +2,6 @@
 
 #ifdef RUVIA_ENABLE_DATABASE
 
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -15,6 +14,7 @@
 #include "ruvia/checked_integer.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
+#include "ruvia/timeout_duration.h"
 
 namespace ruvia {
 
@@ -49,6 +49,11 @@ public:
     db_query_cache_store(db_query_cache_store&&) = delete;
     db_query_cache_store& operator=(db_query_cache_store&&) = delete;
 
+    // Identifier of the backing store kind ("memory", "redis", or "custom").
+    [[nodiscard]] virtual std::string_view backend_name() const noexcept {
+        return "custom";
+    }
+
     // Both reads accept nullopt for a generations-only snapshot. Only the
     // synchronous read can return nullopt: the store requires asynchronous I/O.
     [[nodiscard]] virtual std::optional<db_cache_snapshot> get_shared(std::optional<std::string_view>, std::span<const std::string_view> = {}) const {
@@ -62,6 +67,7 @@ public:
         std::vector<std::string> generation_keys = {},
         operation_options options = {}) = 0;
     [[nodiscard]] virtual task<void> remove(std::string key, operation_options options = {}) = 0;
+    [[nodiscard]] virtual task<void> remove_many(std::vector<std::string> keys, operation_options options = {});
     [[nodiscard]] virtual task<void> clear_prefix(std::string prefix, operation_options options = {}) = 0;
     // Account for the entire read reply, including the generation counters.
     [[nodiscard]] virtual bool accepts_entry_size(std::size_t size, std::size_t generation_count = 0) const noexcept = 0;
@@ -71,7 +77,7 @@ public:
     [[nodiscard]] virtual task<bool> compare_and_set(
         std::string key,
         std::string value,
-        std::chrono::milliseconds ttl,
+        timeout_duration ttl,
         std::vector<db_cache_generation_expectation> expected_generations,
         operation_options options = {}) = 0;
 
@@ -87,9 +93,12 @@ protected:
 [[nodiscard]] std::shared_ptr<db_query_cache_store> make_memory_query_cache_store(db_memory_query_cache_options options = {});
 
 #ifdef RUVIA_ENABLE_REDIS
+// Generation keys are persistent by default (std::nullopt) to preserve CAS
+// monotonicity. Supply an explicit generation_ttl only if you deliberately
+// want generation keys to expire after inactivity.
 [[nodiscard]] std::shared_ptr<db_query_cache_store> make_redis_query_cache_store(
     const redis_executor& redis,
-    std::chrono::milliseconds generation_ttl = std::chrono::hours(24));
+    std::optional<timeout_duration> generation_ttl = std::nullopt);
 #endif
 
 }  // namespace ruvia

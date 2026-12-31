@@ -23,7 +23,7 @@
 #include "ruvia/db_expr.h"
 #include "ruvia/db_query.h"
 #include "ruvia/db_result.h"
-#include "ruvia/db_statement_runner.h"
+#include "ruvia/detail/db_statement_runner.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/model_scalars.h"
 #include "ruvia/task.h"
@@ -46,15 +46,35 @@ struct db_join_column_pair final {
     std::string_view referenced_;
 };
 
-template <typename columns_type>
+template <typename source_entity, typename target_entity, typename columns_type>
 inline constexpr auto db_join_column_pairs = []<typename... column_types>(std::tuple<column_types...>*) {
     return std::array<db_join_column_pair, sizeof...(column_types)>{
-        db_join_column_pair{column_types::local.view(), column_types::referenced.view()}...
+        db_join_column_pair{
+            db_column_sql_name<source_entity, column_types::local>(),
+            db_column_sql_name<target_entity, column_types::referenced>(),
+        }...
+    };
+}(static_cast<columns_type*>(nullptr));
+
+template <typename target_entity, typename columns_type>
+inline constexpr auto db_junction_join_column_pairs = []<typename... column_types>(std::tuple<column_types...>*) {
+    return std::array<db_join_column_pair, sizeof...(column_types)>{
+        db_join_column_pair{
+            column_types::local.view(),
+            db_column_sql_name<target_entity, column_types::referenced>(),
+        }...
+    };
+}(static_cast<columns_type*>(nullptr));
+
+template <typename target_entity, typename columns_type>
+inline constexpr auto db_referenced_column_names = []<typename... column_types>(std::tuple<column_types...>*) {
+    return std::array<std::string_view, sizeof...(column_types)>{
+        db_column_sql_name<target_entity, column_types::referenced>()...
     };
 }(static_cast<columns_type*>(nullptr));
 
 template <typename columns_type>
-inline constexpr auto db_referenced_column_names = []<typename... column_types>(std::tuple<column_types...>*) {
+inline constexpr auto db_junction_filter_column_names = []<typename... column_types>(std::tuple<column_types...>*) {
     return std::array<std::string_view, sizeof...(column_types)>{
         column_types::referenced.view()...
     };
@@ -229,13 +249,13 @@ private:
             return {
                 .target_table_ = db_table_name<target_type>(),
                 .junction_table_ = mapping_type::table_name(),
-                .source_columns_ = db_join_column_pairs<typename mapping_type::source_columns_type>,
-                .target_columns_ = db_join_column_pairs<typename mapping_type::target_columns_type>,
+                .source_columns_ = db_junction_join_column_pairs<entity_type, typename mapping_type::source_columns_type>,
+                .target_columns_ = db_junction_join_column_pairs<target_type, typename mapping_type::target_columns_type>,
             };
         } else {
             return {
                 .target_table_ = db_table_name<target_type>(),
-                .source_columns_ = db_join_column_pairs<typename mapping_type::join_columns_type>,
+                .source_columns_ = db_join_column_pairs<entity_type, target_type, typename mapping_type::join_columns_type>,
             };
         }
     }
@@ -636,16 +656,21 @@ template <typename source_type, typename relation_type, typename key_columns>
     using mapping_type = db_relation_mapping<source_type, relation_type>;
 
     static constexpr db_preload_query_spec query_spec = [] {
-        db_preload_query_spec spec{
-            .target_meta_ = &db_entity_meta<target_type>,
-            .filter_columns_ = db_referenced_column_names<key_columns>,
-            .is_collection_ = relation_type::is_collection,
-        };
         if constexpr (mapping_type::through_join_table) {
-            spec.junction_table_ = mapping_type::table_name();
-            spec.target_join_columns_ = db_join_column_pairs<typename mapping_type::target_columns_type>;
+            return db_preload_query_spec{
+                .target_meta_ = &db_entity_meta<target_type>,
+                .junction_table_ = mapping_type::table_name(),
+                .target_join_columns_ = db_junction_join_column_pairs<target_type, typename mapping_type::target_columns_type>,
+                .filter_columns_ = db_junction_filter_column_names<key_columns>,
+                .is_collection_ = relation_type::is_collection,
+            };
+        } else {
+            return db_preload_query_spec{
+                .target_meta_ = &db_entity_meta<target_type>,
+                .filter_columns_ = db_referenced_column_names<target_type, key_columns>,
+                .is_collection_ = relation_type::is_collection,
+            };
         }
-        return spec;
     }();
 
     constexpr auto make_ops = []() constexpr -> db_preload_ops {

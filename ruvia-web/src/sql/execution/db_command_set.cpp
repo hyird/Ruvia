@@ -9,9 +9,9 @@
 #include <utility>
 
 #include "ruvia/capability_scope.h"
+#include "ruvia/db_connection.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/db_query.h"
-#include "ruvia/db_session.h"
 #include "ruvia/db_transaction.h"
 #include "sql/query/db_compiled_plan.h"
 #include "sql/query/db_query_plan.h"
@@ -21,13 +21,11 @@ namespace ruvia {
 
 template <typename surface_type>
 template <typename fn_type, typename... cache_args>
-decltype(auto) db_command_set<surface_type>::dispatch(surface_reference receiver, fn_type&& fn, const cache_args&... cache) {
+decltype(auto) db_command_set<surface_type>::dispatch(const surface_type& receiver, fn_type&& fn, const cache_args&... cache) {
     if constexpr (std::same_as<surface_type, db_executor>) {
         receiver.registration_.require_active();
         // Result-cache options apply only to pooled AST reads.
         return fn(receiver, cache...);
-    } else if constexpr (!db_copyable_surface<surface_type>) {
-        return fn(receiver.state());
     } else {
         // The strong reference is temporary. It covers synchronous preparation
         // only; the returned task registers a cold borrow on the original lease.
@@ -36,35 +34,35 @@ decltype(auto) db_command_set<surface_type>::dispatch(surface_reference receiver
 }
 
 template <typename surface_type>
-db_driver db_command_set<surface_type>::query_driver(surface_reference receiver) {
+db_driver db_command_set<surface_type>::query_driver(const surface_type& receiver) {
     return dispatch(receiver, [](auto& target, const auto&...) {
         return target.query_driver();
     });
 }
 
 template <typename surface_type>
-task<db_exec_result> db_command_set<surface_type>::attach_completed_exec(surface_reference receiver, task<db_exec_result> completed) {
+task<db_exec_result> db_command_set<surface_type>::attach_completed_exec(const surface_type& receiver, task<db_exec_result> completed) {
     return dispatch(receiver, [&](auto& target, const auto&...) {
         return target.registration_.attach(std::move(completed));
     });
 }
 
 template <typename surface_type>
-detail::db_pending_read<db_rows> db_command_set<surface_type>::query_compiled(surface_reference receiver, const db_query& query, const detail::db_cache_policy* cache, detail::db_cache_shape shape) {
+detail::db_pending_read<db_rows> db_command_set<surface_type>::query_compiled(const surface_type& receiver, const db_query& query, const detail::db_cache_policy* cache, detail::db_cache_shape shape) {
     return dispatch(receiver, [&](auto& target, const auto&... options) {
         return detail::db_pending_read{target.registration_.scope(), target.query_task(query, receiver.statement_policy_, options...)};
     }, cache, shape);
 }
 
 template <typename surface_type>
-detail::db_pending_read<std::pair<db_rows, std::uint64_t>> db_command_set<surface_type>::query_and_count_compiled(surface_reference receiver, const db_query& query, const db_query& count, const detail::db_cache_policy* cache) {
+detail::db_pending_read<std::pair<db_rows, std::uint64_t>> db_command_set<surface_type>::query_and_count_compiled(const surface_type& receiver, const db_query& query, const db_query& count, const detail::db_cache_policy* cache) {
     return dispatch(receiver, [&](auto& target, const auto&... options) {
         return detail::db_pending_read{target.registration_.scope(), target.query_and_count_task(query, count, receiver.statement_policy_, options...)};
     }, cache);
 }
 
 template <typename surface_type>
-task<db_exec_result> db_command_set<surface_type>::execute_prepared(surface_reference receiver, std::string sql) {
+task<db_exec_result> db_command_set<surface_type>::execute_prepared(const surface_type& receiver, std::string sql) {
     return dispatch(receiver, [&](auto& target, const auto&... options) {
         return target.registration_.attach(target.start_execute({std::move(sql), {}}, receiver.statement_policy_, options...));
     });
@@ -72,7 +70,7 @@ task<db_exec_result> db_command_set<surface_type>::execute_prepared(surface_refe
 
 #define RUVIA_DETAIL_DB_COMMAND_STATEMENT(ret, method, start_fn, param_type)                                                                        \
     template <typename surface_type>                                                                                                                \
-    task<ret> db_command_set<surface_type>::method(surface_reference receiver, std::string_view sql, std::span<param_type> params) {                \
+    task<ret> db_command_set<surface_type>::method(const surface_type& receiver, std::string_view sql, std::span<param_type> params) {              \
         return dispatch(receiver, [&](auto& target, const auto&... options) {                                                                       \
             return target.registration_.attach(target.start_fn(detail::prepare_db_statement(sql, params), receiver.statement_policy_, options...)); \
         });                                                                                                                                         \
@@ -84,7 +82,7 @@ RUVIA_DETAIL_DB_COMMAND_STATEMENT(db_exec_result, execute_statement, start_execu
 #undef RUVIA_DETAIL_DB_COMMAND_STATEMENT
 
 template <typename surface_type>
-task<db_exec_result> db_command_set<surface_type>::execute_query(surface_reference receiver, const db_query& query) {
+task<db_exec_result> db_command_set<surface_type>::execute_query(const surface_type& receiver, const db_query& query) {
     return dispatch(receiver, [&](auto& target, const auto&... options) {
         auto compiled = detail::compile_db_query_plan(query, target.query_driver());
         if (compiled.statement_.returns_rows()) {
@@ -96,8 +94,6 @@ task<db_exec_result> db_command_set<surface_type>::execute_query(surface_referen
 
 template class db_command_set<db_executor>;
 template class db_command_set<db_transaction>;
-template class db_command_set<db_transaction_operations>;
-template class db_command_set<db_session>;
-template class db_command_set<db_session_operations>;
+template class db_command_set<db_connection>;
 
 }  // namespace ruvia

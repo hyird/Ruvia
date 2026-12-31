@@ -330,11 +330,24 @@ void db_schema::drop_schema(std::string_view name, const db_drop_options& option
 
 void db_schema::do_create_table(const db_table_definition& table) {
     validate_schema_table_structure(table.name_, table.columns_, table.constraints_, sql_dialect_policy(driver_));
+    const auto* pg_opts = std::get_if<db_pg_table_options>(&table.dialect_options_);
+    const auto* maria_opts = std::get_if<db_mariadb_table_options>(&table.dialect_options_);
+    if (pg_opts != nullptr && driver_ != db_driver::postgresql) {
+        throw std::invalid_argument("db_pg_table_options requires PostgreSQL");
+    }
+    if (maria_opts != nullptr && driver_ != db_driver::mariadb) {
+        throw std::invalid_argument("db_mariadb_table_options requires MariaDB");
+    }
+    if (pg_opts != nullptr && pg_opts->unlogged_ && table.temporary_) {
+        throw std::invalid_argument("PostgreSQL table cannot be both TEMPORARY and UNLOGGED");
+    }
     std::string sql;
     sql.reserve(32U + table.name_.size() + table.columns_.size() * 32U + table.constraints_.size() * 48U);
     sql += "CREATE ";
     if (table.temporary_) {
         sql += "TEMPORARY ";
+    } else if (pg_opts != nullptr && pg_opts->unlogged_) {
+        sql += "UNLOGGED ";
     }
     sql += "TABLE ";
     if (table.if_not_exists_) {
@@ -353,10 +366,7 @@ void db_schema::do_create_table(const db_table_definition& table) {
         append_constraint(sql, constraint);
     }
     sql += ')';
-    if (table.mariadb_options_.has_value()) {
-        if (driver_ != db_driver::mariadb) {
-            throw std::invalid_argument("mariadb_options_ requires MariaDB");
-        }
+    if (maria_opts != nullptr) {
         const auto valid_token = [](std::string_view token) noexcept {
             if (token.empty()) {
                 return false;
@@ -369,7 +379,7 @@ void db_schema::do_create_table(const db_table_definition& table) {
             }
             return true;
         };
-        const auto& maria = *table.mariadb_options_;
+        const auto& maria = *maria_opts;
         if (!maria.engine_.view().empty()) {
             if (!valid_token(maria.engine_.view())) {
                 throw std::invalid_argument("invalid MariaDB ENGINE name");
@@ -579,7 +589,7 @@ std::vector<db_migration> db_schema::do_compile(std::string_view id) const {
         }
         if (statements_.size() == 1 && !statements_[0].procedural_) {
             out.reserve(1);
-            out.emplace_back(db_migration_options{std::string(id), std::string(statements_[0].sql_), statements_[0].atomicity_});
+            out.emplace_back(db_migration_options{.id_ = std::string(id), .sql_ = std::string(statements_[0].sql_), .atomicity_ = statements_[0].atomicity_});
         } else if (!statements_.empty()) {
             out.reserve(1);
             std::size_t body_size = 12U;
@@ -603,20 +613,24 @@ std::vector<db_migration> db_schema::do_compile(std::string_view id) const {
             }
             sql.append(" END ");
             sql.append(delimiter);
-            out.emplace_back(db_migration_options{std::string(id), std::move(sql), db_migration_atomicity::transactional});
+            out.emplace_back(db_migration_options{.id_ = std::string(id), .sql_ = std::move(sql), .atomicity_ = db_migration_atomicity::transactional});
         }
-    } else {
-        out.reserve(statements_.size());
-        for (std::size_t i = 0; i < statements_.size(); ++i) {
-            std::array<char, max_decimal_size> digits;
-            const auto suffix = format_decimal(digits, static_cast<std::uint64_t>(i + 1U));
-            std::string numbered;
-            numbered.reserve(id.size() + 1U + suffix.size());
-            numbered.append(id);
-            numbered.push_back('_');
-            numbered.append(suffix);
-            out.emplace_back(db_migration_options{std::move(numbered), std::string(statements_[i].sql_), statements_[i].atomicity_});
+    } else if (!statements_.empty()) {
+        out.reserve(1);
+        std::vector<std::string> stmts;
+        stmts.reserve(statements_.size());
+        auto atomicity = db_migration_atomicity::transactional;
+        for (const auto& statement : statements_) {
+            if (statement.atomicity_ == db_migration_atomicity::unwrapped) {
+                atomicity = db_migration_atomicity::unwrapped;
+            }
+            stmts.push_back(statement.sql_);
         }
+        out.emplace_back(db_migration_options{
+            .id_ = std::string(id),
+            .atomicity_ = atomicity,
+            .statements_ = std::move(stmts),
+        });
     }
     return out;
 }

@@ -61,7 +61,8 @@ RUVIA_MODEL(key_only_type, RUVIA_DB_TABLE("keys"), RUVIA_REQUIRED_FIELD(id, std:
 RUVIA_MODEL(role_entity, RUVIA_DB_TABLE("roles"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, std::string));
 RUVIA_MODEL(user_role_entity, RUVIA_DB_TABLE("user_roles"), RUVIA_REQUIRED_FIELD(user_id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(role_id, std::int64_t, RUVIA_PK));
 RUVIA_MODEL(trigger_populated_entity, RUVIA_DB_TABLE("devices"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, std::string, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(revision, std::int64_t), RUVIA_REQUIRED_FIELD(protocol_address, std::string, RUVIA_READ_ONLY), RUVIA_REQUIRED_FIELD(updated_at, std::string));
-RUVIA_MODEL(soft_entity, RUVIA_DB_TABLE("articles"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(title, std::string), RUVIA_REQUIRED_FIELD(views, std::int64_t), RUVIA_REQUIRED_FIELD(revision, std::int64_t, RUVIA_VERSION), RUVIA_REQUIRED_FIELD(updated_at, std::string, RUVIA_UPDATE_DATE), RUVIA_REQUIRED_FIELD(deleted_at, std::string, RUVIA_NULLABLE, RUVIA_DELETE_DATE));
+RUVIA_MODEL(soft_entity, RUVIA_DB_TABLE("articles"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(title, std::string), RUVIA_REQUIRED_FIELD(views, std::int64_t), RUVIA_REQUIRED_FIELD(revision, std::int64_t, RUVIA_DB_VERSION), RUVIA_REQUIRED_FIELD(updated_at, std::string, RUVIA_DB_UPDATED_AT), RUVIA_REQUIRED_FIELD(deleted_at, std::string, RUVIA_NULLABLE, RUVIA_DB_DELETED_AT));
+RUVIA_MODEL(aliased_col_entity, RUVIA_DB_TABLE("typed_items"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(type_, std::string, RUVIA_DB_COLUMN("type")));
 RUVIA_MODEL(int_array_entity, RUVIA_DB_TABLE("array_records"), RUVIA_REQUIRED_FIELD(values, model_array<int>));
 #endif
 
@@ -98,8 +99,8 @@ concept accepts_direct_query = requires(e&& exec, const db_query& q) {
     { std::forward<e>(exec).query_and_count(q, q) } -> std::same_as<task<std::pair<db_rows, std::uint64_t>>>;
 };
 static_assert(accepts_direct_query<const db_executor&> && accepts_direct_query<db_executor>);
-static_assert(accepts_direct_query<db_transaction&> && !accepts_direct_query<const db_transaction&> && !accepts_direct_query<db_transaction>);
-static_assert(accepts_direct_query<db_transaction_operations>);
+static_assert(accepts_direct_query<db_transaction&> && accepts_direct_query<const db_transaction&> && accepts_direct_query<db_transaction>);
+static_assert(accepts_direct_query<db_connection&> && accepts_direct_query<const db_connection&> && accepts_direct_query<db_connection>);
 
 template <typename t>
 concept find_accepts_select = requires(t&& c) { db_find_options{.select_ = std::forward<t>(c)}; };
@@ -150,27 +151,28 @@ template <typename t>
 concept streams_rows = requires(t& x) { x.stream(); };
 template <typename t>
 concept creates_pipeline = requires(t& x) { x.pipeline(); };
-using tx_repo_type = decltype(std::declval<db_transaction&>().repository<entity_type>());
+using tx_repo_type = decltype(std::declval<const db_transaction&>().repository<entity_type>());
+using conn_repo_type = decltype(std::declval<const db_connection&>().repository<entity_type>());
+using cached_repo_type = decltype(std::declval<const db_executor&>().with_cache().repository<entity_type>());
 using tx_read = decltype(std::declval<tx_repo_type&>().query_builder());
-using cached_read = decltype(std::declval<db_executor&>().with_cache().repository<entity_type>().query_builder());
-static_assert(selects_result_cache<db_executor> && !selects_result_cache<db_transaction> && !selects_result_cache<db_transaction_operations> && !selects_result_cache<db_pipeline>);
-static_assert(!creates_pipeline<db_cached_executor> && !selects_result_cache<db_statement_runner>);
+using cached_read = decltype(std::declval<cached_repo_type&>().query_builder());
+static_assert(selects_result_cache<db_executor> && !selects_result_cache<db_transaction> && !selects_result_cache<db_connection> && !selects_result_cache<db_pipeline>);
+static_assert(!creates_pipeline<db_cached_executor>);
 static_assert(!embeds_result_cache<db_query> && !embeds_result_cache<db_find_options> && !embeds_result_cache<read_b>);
 static_assert(!selects_result_cache<tx_repo_type> && !selects_result_cache<tx_read> && !embeds_result_cache<tx_read>);
-static_assert(std::same_as<tx_repo_type, decltype(std::declval<db_transaction_operations&>().repository<entity_type>())>);
-static_assert(!std::constructible_from<db_repository<entity_type>, db_statement_runner>);
-static_assert(streams_rows<read_b> && !streams_rows<tx_read> && !streams_rows<cached_read>);
+static_assert(std::same_as<tx_repo_type, db_repository<entity_type>> && std::same_as<conn_repo_type, db_repository<entity_type>> && std::same_as<cached_repo_type, db_repository<entity_type>>);
+static_assert(streams_rows<read_b>);
 template <typename b>
 concept borrows_val_cols = requires(b&& x) { std::forward<b>(x).row({}).columns(); };
 template <typename b>
 concept borrows_val_q = requires(b&& x) { { std::forward<b>(x).row({}).query() } -> std::same_as<const db_query&>; };
 template <typename b>
-concept borrows_read_q = requires(b&& x) { { std::forward<b>(x).select({"id"}).limit(1).query() } -> std::same_as<const db_query&>; };
+concept exposes_unfiltered_read_q = requires(const b& x) { x.query(); };
 template <typename b>
 concept borrows_write_q = requires(b&& x) { { std::forward<b>(x).where(db_column<entity_type, "id">() == 1).returning().query() } -> std::same_as<const db_query&>; };
 static_assert(borrows_val_cols<db_values_builder&> && !borrows_val_cols<db_values_builder>);
 static_assert(borrows_val_q<db_values_builder&> && !borrows_val_q<db_values_builder>);
-static_assert(borrows_read_q<read_b&> && !borrows_read_q<read_b>);
+static_assert(!exposes_unfiltered_read_q<read_b>);
 static_assert(borrows_write_q<write_b&> && !borrows_write_q<write_b>);
 static_assert(requires {
     { db_values_builder({"id"}).row({db_expr::value(1)}).take_query() } -> std::same_as<db_query>;
@@ -189,8 +191,9 @@ template <typename b>
 concept borrows_pg_q = requires(b&& x) { { std::forward<b>(x).from("items").distinct_on({db_expr::column("id")}).query() } -> std::same_as<const db_query&>; };
 static_assert(borrows_pg_q<pg_query&> && !borrows_pg_q<pg_query>);
 using pg_tx_read = decltype(pg_query_builder(std::declval<tx_read&>()).builder());
-static_assert(!embeds_result_cache<pg_query> && !embeds_result_cache<pg_tx_read> && !streams_rows<pg_tx_read>);
+static_assert(!embeds_result_cache<pg_query> && !embeds_result_cache<pg_tx_read>);
 static_assert(std::same_as<pg_tx_read, tx_read&>);
+static_assert(std::derived_from<pg_field_reference<entity_type, "name">, db_field_reference<entity_type, "name">>);
 static_assert(requires { { pg_query{}.select({db_expr::column("id")}).from("items").limit(1).take_query() } -> std::same_as<db_query>; });
 
 template <typename b>
@@ -425,6 +428,8 @@ TEST(Ruvia, db_entity_rows_statement_take_and_error_contracts) {
 TEST(Ruvia, db_repository_pg_typed_joins_read_only_soft_delete_and_lifecycle) {
     using peer_type = test::backend_startup_peer;
     std::vector<peer_type::postgres_reply> replies(6, peer_type::postgres_reply{.column_ = "", .command_ = "UPDATE 1"});
+    replies.push_back(peer_type::postgres_reply{.columns_ = {"id", "title", "views", "revision", "updated_at", "deleted_at"}, .values_ = {}});
+    replies.push_back(peer_type::postgres_reply{.column_ = "", .command_ = "DELETE 1"});
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::move(replies));
     test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [](db_client& client) -> task<void> {
         // 1. Typed joins, DISTINCT ON, read-only column omitted on write & included on RETURNING, UPDATE FROM / DELETE USING.
@@ -451,7 +456,8 @@ TEST(Ruvia, db_repository_pg_typed_joins_read_only_soft_delete_and_lifecycle) {
         const auto del_s = del_u.compile();
         EXPECT_NE(del_s.sql().find(R"(DELETE FROM "devices" AS "d" USING "roles" AS "r" INNER JOIN "expired" AS "e")"), std::string_view::npos);
 
-        // 2. Soft-delete filter propagation into EXISTS subqueries & with_deleted() opt-out; conflict lifecycle stamping.
+        // 2. Soft-delete filter propagation into EXISTS and IN/NOT IN subqueries & with_deleted() opt-out;
+        //    RUVIA_DB_COLUMN("type") SQL mapping; pg_column portable methods without .field(); conflict lifecycle stamping.
         auto articles = client.executor().repository<soft_entity>();
         auto live_a = articles.query_builder("s");
         live_a.select({"id"}).where(db_column<soft_entity, "views">() > 0);
@@ -459,13 +465,37 @@ TEST(Ruvia, db_repository_pg_typed_joins_read_only_soft_delete_and_lifecycle) {
         p_live.where(live_a.exists());
         const auto pl_s = p_live.compile();
         EXPECT_NE(pl_s.sql().find(R"(("s"."deleted_at" IS NULL))"), std::string_view::npos);
+        auto p_in = client.executor().repository<parent>().query_builder("p");
+        p_in.where(db_column<parent, "id">().in(live_a));
+        const auto pin_s = p_in.compile();
+        EXPECT_NE(pin_s.sql().find(R"(("s"."deleted_at" IS NULL))"), std::string_view::npos);
+        auto p_not_in = client.executor().repository<parent>().query_builder("p");
+        p_not_in.where(db_column<parent, "id">().not_in(live_a));
+        const auto pnin_s = p_not_in.compile();
+        EXPECT_NE(pnin_s.sql().find(R"(("s"."deleted_at" IS NULL))"), std::string_view::npos);
         live_a.with_deleted();
         auto p_any = client.executor().repository<parent>().query_builder("p");
         p_any.where(live_a.exists());
         const auto pa_s = p_any.compile();
         EXPECT_EQ(pa_s.sql().find("deleted_at"), std::string_view::npos);
+        auto p_in_all = client.executor().repository<parent>().query_builder("p");
+        p_in_all.where(db_column<parent, "id">().in(live_a));
+        const auto p_in_all_s = p_in_all.compile();
+        EXPECT_EQ(p_in_all_s.sql().find("deleted_at"), std::string_view::npos);
 
-        // 3. Wire verification: all 6 write entry points stamp updated_at & bump revision unless caller assigns it.
+        // RUVIA_DB_COLUMN("type") maps C++ field `type_` to SQL column `"type"`.
+        auto typed_repo = client.executor().repository<aliased_col_entity>();
+        const auto typed_sql = typed_repo.query_builder("t").where(db_column<aliased_col_entity, "type_">() == "sensor").compile();
+        EXPECT_NE(typed_sql.sql().find(R"("t"."type" = $1)"), std::string_view::npos);
+        EXPECT_EQ(typed_sql.sql().find("type_"), std::string_view::npos);
+        // pg_column inherits db_field_reference portable methods directly without .field().
+        const auto pg_col = pg_column<aliased_col_entity, "type_">();
+        const auto pg_col_sql = typed_repo.query_builder("t").where((pg_col == "sensor") && pg_col.ilike("s%")).order_by(pg_col.asc()).compile();
+        EXPECT_NE(pg_col_sql.sql().find(R"(("t"."type" = $1))"), std::string_view::npos);
+        EXPECT_NE(pg_col_sql.sql().find(R"(ILIKE)"), std::string_view::npos);
+
+        // 3. Wire verification: all 6 write entry points stamp updated_at & bump revision unless caller assigns it,
+        //    plus find_by_id() and delete_by_id() on single-PK entities.
         const auto row = db_column<soft_entity, "id">() == 1;
         (void)co_await articles.restore(row);
         (void)co_await articles.soft_delete(row);
@@ -478,14 +508,18 @@ TEST(Ruvia, db_repository_pg_typed_joins_read_only_soft_delete_and_lifecycle) {
         soft_entity explicit_rev;
         explicit_rev.set<"revision">(42);
         (void)co_await articles.update(row, explicit_rev);
+        (void)co_await articles.find_by_id(std::int64_t{99});
+        (void)co_await articles.delete_by_id(std::int64_t{99});
     });
     const auto stmts = peer.postgres_parses();
-    ASSERT_EQ(stmts.size(), 6U);
-    for (std::size_t i = 0; i < stmts.size(); ++i) {
+    ASSERT_EQ(stmts.size(), 8U);
+    for (std::size_t i = 0; i < 6U; ++i) {
         EXPECT_NE(stmts[i].sql_.find(R"("updated_at" = "now"())"), std::string::npos);
-        EXPECT_EQ(stmts[i].sql_.find(R"("revision" = ("articles"."revision" + $)") != std::string::npos, i + 1 < stmts.size());
+        EXPECT_EQ(stmts[i].sql_.find(R"("revision" = ("articles"."revision" + $)") != std::string::npos, i + 1 < 6U);
     }
     EXPECT_NE(stmts[5].sql_.find(R"("revision" = $)"), std::string::npos);
+    EXPECT_NE(stmts[6].sql_.find(R"(WHERE (("articles"."id" = $1) AND ("articles"."deleted_at" IS NULL)) LIMIT $2)"), std::string::npos) << stmts[6].sql_;
+    EXPECT_NE(stmts[7].sql_.find(R"(DELETE FROM "articles" WHERE ("articles"."id" = $1))"), std::string::npos);
 }
 
 TEST(Ruvia, db_repository_pg_wire_parameters_array_bounds_and_result_columns) {
@@ -616,8 +650,7 @@ TEST(Ruvia, db_repository_pg_wire_parameters_array_bounds_and_result_columns) {
     EXPECT_EQ(parses[3].parameter_values_, (std::vector<std::optional<std::string>>{"next", pg_be_i64(9)}));
 }
 
-template <typename executor_type>
-task<std::string> run_shared_repo_query(const db_repository<entity_type, executor_type>& repo, std::int64_t id) {
+task<std::string> run_shared_repo_query(const db_repository<entity_type>& repo, std::int64_t id) {
     auto b = repo.query_builder();
     b.where(db_column<entity_type, "id">() == id);
     const auto rows = co_await b.get_raw_many();
@@ -689,7 +722,7 @@ TEST(Ruvia, db_repository_pg_shared_runner_policy_and_templated_relations) {
 
         const auto p_repo = exec.repository<parent>();
         auto parents = p_repo.query_builder();
-        parents.with(db_relation<parent, "children">());
+        parents.preload(db_relation<parent, "children">());
         const auto first = co_await parents.get_first();
         EXPECT_TRUE(first && first->get<"id">() == 7 && first->get<"children">().size() == 2U);
         const auto [rows, total] = co_await parents.get_many_and_count();

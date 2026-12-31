@@ -120,9 +120,9 @@ public:
         return !max_entry_bytes_ || bytes <= *max_entry_bytes_;
     }
 
-    ruvia::task<bool> compare_and_set(std::string key, std::string value, std::chrono::milliseconds ttl, std::vector<ruvia::db_cache_generation_expectation> expected, ruvia::operation_options) override {
+    ruvia::task<bool> compare_and_set(std::string key, std::string value, ruvia::timeout_duration ttl, std::vector<ruvia::db_cache_generation_expectation> expected, ruvia::operation_options) override {
         ++set_count_;
-        if (ttl.count() <= 0) {
+        if (ttl.value().count() <= 0) {
             throw std::invalid_argument("cache ttl must be positive");
         }
         if (before_next_set_) {

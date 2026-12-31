@@ -45,18 +45,17 @@ struct db_migration_options final {
     std::string id_{};
     std::string sql_{};
     db_migration_atomicity atomicity_{db_migration_atomicity::transactional};
+    std::vector<std::string> statements_{};
 };
 
 // Immutable owning migration descriptor. Migrations are startup data, so the
 // descriptor accepts temporary strings without imposing a hidden lifetime
 // requirement on the asynchronous runner.
 //
-// `sql` is exactly one statement. Neither backend accepts more than one per
-// call -- libpq's extended protocol refuses multiple commands and the MariaDB
-// connection never enables CLIENT_MULTI_STATEMENTS -- so a schema change that
-// needs several statements is several migrations. A trailing ';' is allowed.
-// Comments follow the selected backend's syntax; PostgreSQL line comments end
-// at either CR or LF.
+// Each entry in `statements` (or single `sql`) is one SQL statement. Multi-
+// statement migrations execute their statements sequentially in order and
+// record one `id` row (transactional on PostgreSQL when atomicity is
+// transactional; sequential on MariaDB because DDL commits implicitly).
 //
 // `id` identifies an applied migration for the rest of the schema's life. It is
 // compared with the migrations table's collation, so ids that differ only in
@@ -64,20 +63,35 @@ struct db_migration_options final {
 // backend.
 class db_migration final {
 public:
-    explicit db_migration(db_migration_options options) noexcept :
+    explicit db_migration(db_migration_options options) :
         id_(std::move(options.id_)),
-        sql_(std::move(options.sql_)),
-        atomicity_(options.atomicity_) {}
+        statements_(std::move(options.statements_)),
+        atomicity_(options.atomicity_) {
+        if (!options.sql_.empty()) {
+            if (!statements_.empty()) {
+                throw std::invalid_argument("database migration cannot specify both sql_ and statements_");
+            }
+            statements_.push_back(std::move(options.sql_));
+        }
+    }
 
     [[nodiscard]] std::string_view id() const& noexcept RUVIA_LIFETIMEBOUND {
         return id_;
     }
     std::string_view id() const&& = delete;
 
-    [[nodiscard]] std::string_view sql() const& noexcept RUVIA_LIFETIMEBOUND {
-        return sql_;
+    [[nodiscard]] std::string_view sql() const& RUVIA_LIFETIMEBOUND {
+        if (statements_.size() != 1U) {
+            throw std::logic_error("database migration does not hold a single SQL statement; use statements()");
+        }
+        return statements_[0];
     }
     std::string_view sql() const&& = delete;
+
+    [[nodiscard]] std::span<const std::string> statements() const& noexcept RUVIA_LIFETIMEBOUND {
+        return statements_;
+    }
+    std::span<const std::string> statements() const&& = delete;
 
     [[nodiscard]] constexpr db_migration_atomicity atomicity() const noexcept {
         return atomicity_;
@@ -85,7 +99,7 @@ public:
 
 private:
     std::string id_;
-    std::string sql_;
+    std::vector<std::string> statements_;
     db_migration_atomicity atomicity_;
 };
 

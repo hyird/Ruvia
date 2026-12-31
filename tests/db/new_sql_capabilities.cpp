@@ -20,13 +20,13 @@
 #include "db_test_harness.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/db_client.h"
+#include "ruvia/db_connection.h"
 #include "ruvia/db_entity.h"
 #include "ruvia/db_expr.h"
 #include "ruvia/db_query.h"
 #include "ruvia/db_query_cache_store.h"
 #include "ruvia/db_repository.h"
 #include "ruvia/db_schema.h"
-#include "ruvia/db_session.h"
 #include "ruvia/task_group.h"
 #include "ruvia/worker_timer.h"
 #ifdef RUVIA_ENABLE_POSTGRESQL
@@ -52,7 +52,7 @@ TEST(NewSqlCapabilities, SchemaMediumLongTextAndMariaDbTableOptions) {
         db_schema_column{.name_ = "summary", .type_ = {.data_type_ = db_data_type::medium_text}},
         db_schema_column{.name_ = "body", .type_ = {.data_type_ = db_data_type::long_text}},
     };
-    table.mariadb_options_ = db_mariadb_table_options{
+    table.dialect_options_ = db_mariadb_table_options{
         .engine_ = "InnoDB",
         .charset_ = "utf8mb4",
         .collate_ = "utf8mb4_unicode_ci",
@@ -72,7 +72,17 @@ TEST(NewSqlCapabilities, SchemaMediumLongTextAndMariaDbTableOptions) {
     db_schema pg_schema_fail({.driver_ = db_driver::postgresql});
     EXPECT_THROW(pg_schema_fail.create_table(table), std::invalid_argument);
 
-    table.mariadb_options_.reset();
+    table.dialect_options_ = db_pg_table_options{.unlogged_ = true};
+    db_schema maria_pg_opt_fail({.driver_ = db_driver::mariadb});
+    EXPECT_THROW(maria_pg_opt_fail.create_table(table), std::invalid_argument);
+
+    db_schema pg_unlogged_schema({.driver_ = db_driver::postgresql});
+    pg_unlogged_schema.create_table(table);
+    const auto pg_unlogged_migrations = pg_unlogged_schema.compile("m_unlogged");
+    ASSERT_EQ(pg_unlogged_migrations.size(), 1U);
+    EXPECT_NE(pg_unlogged_migrations[0].sql().find("CREATE UNLOGGED TABLE"), std::string_view::npos);
+
+    table.dialect_options_ = std::monostate{};
     db_schema pg_schema({.driver_ = db_driver::postgresql});
     pg_schema.create_table(table);
     const auto pg_migrations = pg_schema.compile("m2");
@@ -140,13 +150,13 @@ struct hop_org_entity final : model_base<hop_org_entity,
                                   RUVIA_DB_TABLE("orgs"),
                                   RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK),
                                   RUVIA_REQUIRED_FIELD(name, std::string),
-                                  RUVIA_REQUIRED_FIELD(deleted_at, std::string, RUVIA_NULLABLE, RUVIA_DELETE_DATE)> {};
+                                  RUVIA_REQUIRED_FIELD(deleted_at, std::string, RUVIA_NULLABLE, RUVIA_DB_DELETED_AT)> {};
 
 struct hop_author_entity final : model_base<hop_author_entity,
                                      RUVIA_DB_TABLE("authors"),
                                      RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK),
                                      RUVIA_REQUIRED_FIELD(org_id, std::int64_t),
-                                     RUVIA_REQUIRED_FIELD(deleted_at, std::string, RUVIA_NULLABLE, RUVIA_DELETE_DATE),
+                                     RUVIA_REQUIRED_FIELD(deleted_at, std::string, RUVIA_NULLABLE, RUVIA_DB_DELETED_AT),
                                      db_many_to_one<"org", hop_org_entity, db_join_column<"org_id", "id">>> {};
 
 struct hop_article_entity final : model_base<hop_article_entity,
@@ -154,8 +164,8 @@ struct hop_article_entity final : model_base<hop_article_entity,
                                       RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK),
                                       RUVIA_REQUIRED_FIELD(author_id, std::int64_t),
                                       RUVIA_REQUIRED_FIELD(title, std::string),
-                                      RUVIA_REQUIRED_FIELD(revision, std::int64_t, RUVIA_VERSION),
-                                      RUVIA_REQUIRED_FIELD(deleted_at, std::string, RUVIA_NULLABLE, RUVIA_DELETE_DATE),
+                                      RUVIA_REQUIRED_FIELD(revision, std::int64_t, RUVIA_DB_VERSION),
+                                      RUVIA_REQUIRED_FIELD(deleted_at, std::string, RUVIA_NULLABLE, RUVIA_DB_DELETED_AT),
                                       db_many_to_one<"author", hop_author_entity, db_join_column<"author_id", "id">>> {};
 
 TEST(NewSqlCapabilities, OptimisticLockSoftDeleteCteHydrationAndMultiHopJoinCompilation) {
@@ -231,21 +241,24 @@ TEST(NewSqlCapabilities, PgUnnestBatchSqlFormatting) {
     EXPECT_EQ(batch.params()[0].text(), "{101,102}");
     EXPECT_EQ(batch.params()[1].text(), "{\"a\\\"b\\\\c\",NULL}");
 
-    const auto insert_sql = batch.insert_into_sql("metrics", {
-                                                                 .on_conflict_ = ruvia::pg_unnest_conflict_options{.target_columns_ = {"id"}, .do_nothing_ = true},
+    const std::array<borrowed_text, 1> conflict_cols{"id"};
+    const auto insert_stmt = batch.compile_insert("metrics", {
+                                                                 .on_conflict_ = ruvia::db_do_nothing{.target_ = ruvia::db_conflict_columns(conflict_cols)},
                                                                  .returning_columns_ = {"id"},
                                                              });
-    EXPECT_EQ(insert_sql,
+    EXPECT_EQ(insert_stmt.sql(),
         "INSERT INTO \"metrics\" (\"id\", \"name\") SELECT \"id\", \"name\" FROM unnest($1::bigint[], $2::text[]) AS t(\"id\", \"name\") ON CONFLICT (\"id\") DO NOTHING RETURNING \"id\"");
+    EXPECT_EQ(insert_stmt.params().size(), 2U);
 
     const auto upsert_sql = batch.insert_into_sql("metrics", {
-                                                                 .on_conflict_ = ruvia::pg_unnest_conflict_options{.target_columns_ = {"id"}},
+                                                                 .on_conflict_ = ruvia::db_do_update{.target_ = ruvia::db_conflict_columns(conflict_cols)},
                                                                  .returning_all_ = true,
                                                              });
     EXPECT_EQ(upsert_sql,
         "INSERT INTO \"metrics\" (\"id\", \"name\") SELECT \"id\", \"name\" FROM unnest($1::bigint[], $2::text[]) AS t(\"id\", \"name\") ON CONFLICT (\"id\") DO UPDATE SET \"name\" = EXCLUDED.\"name\" RETURNING *");
 
-    EXPECT_THROW((void)batch.insert_into_sql("metrics", {.on_conflict_ = ruvia::pg_unnest_conflict_options{.target_columns_ = {"id"}, .constraint_name_ = "pk"}}), std::invalid_argument);
+    const std::array<borrowed_text, 2> all_cols{"id", "name"};
+    EXPECT_THROW((void)batch.insert_into_sql("metrics", {.on_conflict_ = ruvia::db_do_update{.target_ = ruvia::db_conflict_columns(all_cols)}}), std::invalid_argument);
     EXPECT_THROW((void)batch.insert_into_sql("metrics", {.returning_all_ = true, .returning_columns_ = {"id"}}), std::invalid_argument);
 
     const std::array<std::int64_t, 3> wrong_len{1, 2, 3};
@@ -328,10 +341,10 @@ TEST(NewSqlCapabilities, LivePostgresRowTryGetPageUnnestSessionAndListener) {
             EXPECT_EQ(p3.items_[0].get<"id">(), 5);
         }
 
-        // 3. db_executor::in_session + pg_session (non-transactional, retires physical connection)
+        // 3. db_executor::in_connection + pg_advisory_lock (non-transactional, retires physical connection)
         const auto lock_key = test::isolated_name("ruvia_session_lock");
-        std::optional<db_session_operations> escaped;
-        const std::int32_t session_pid = co_await db.in_session([&](db_session& session) -> task<std::int32_t> {
+        std::optional<db_connection> escaped;
+        const std::int32_t session_pid = co_await db.in_connection([&](db_connection& session) -> task<std::int32_t> {
             // Confirm no open transaction
             const auto xid_rows = co_await session.query("SELECT pg_current_xact_id_if_assigned() IS NULL AS no_tx, pg_backend_pid() AS pid");
             EXPECT_EQ(xid_rows[0].get_or<bool>("no_tx", false), true);
@@ -339,8 +352,7 @@ TEST(NewSqlCapabilities, LivePostgresRowTryGetPageUnnestSessionAndListener) {
 
             // Session-level SET + session advisory lock persist across statements
             (void)co_await session.execute("SET application_name = 'ruvia_session_test'");
-            pg_session pg_sess(session);
-            EXPECT_TRUE(co_await pg_sess.try_advisory_lock(lock_key));
+            EXPECT_TRUE(co_await pg_try_advisory_lock(session, lock_key));
             escaped.emplace(session.with_options({}));
 
             // SQL error does not kill the non-transactional session
@@ -358,7 +370,7 @@ TEST(NewSqlCapabilities, LivePostgresRowTryGetPageUnnestSessionAndListener) {
             co_return pid;
         });
 
-        // After in_session returns, the 1-slot pool must have closed & retired that connection
+        // After in_connection returns, the 1-slot pool must have closed & retired that connection
         EXPECT_THROW((void)escaped.value().query("SELECT 1"), std::logic_error);
         const auto after_rows = co_await db.with_options({.timeout_ = std::chrono::seconds(5)}).query(session_lock_probe, lock_key);
         EXPECT_NE(after_rows[0].at("pid").as<std::int32_t>().value(), session_pid);
@@ -370,8 +382,7 @@ TEST(NewSqlCapabilities, LivePostgresRowTryGetPageUnnestSessionAndListener) {
         EXPECT_TRUE(listener.connected());
         co_await listener.listen(channel);
 
-        pg_executor pg_exec(db);
-        co_await pg_exec.notify(channel, "payload-1");
+        co_await pg_notify(db, channel, "payload-1");
         // A command round trip on the listener reads the notification into
         // libpq before the cancelled receive attempts to dequeue it.
         co_await listener.listen(channel);
@@ -639,8 +650,10 @@ TEST(NewSqlCapabilities, PgListenerForeignCloseCancelAndWorkerStop) {
 }
 #endif
 
-// A callback can retain views and cold tasks, never ownership of the lease.
-static_assert(!std::is_move_constructible_v<db_session> && !std::is_copy_constructible_v<db_session>);
+// db_connection and db_transaction are lightweight copyable handles; ownership
+// of the underlying lease remains with in_connection / in_transaction.
+static_assert(std::is_copy_constructible_v<db_connection> && std::is_move_constructible_v<db_connection>);
+static_assert(std::is_copy_constructible_v<db_transaction> && std::is_move_constructible_v<db_transaction>);
 
 #ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(NewSqlCapabilities, LiveSessionExceptionRevokesBorrowersAndReleasesLock) {
@@ -651,13 +664,13 @@ TEST(NewSqlCapabilities, LiveSessionExceptionRevokesBorrowersAndReleasesLock) {
     test::run_db_client(*config, {.queue_capacity_ = 8}, [](db_client& ready) -> task<void> {
         const auto db = ready.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         const auto key = test::isolated_name("ruvia_session_exception");
-        std::optional<pg_session> pg;
+        std::optional<db_connection> escaped_conn;
         std::optional<db_pipeline> batch;
         std::optional<task<db_rows>> cold;
         std::int32_t session_pid{};
-        const auto fail = [&pg, &batch, &cold, &key, &session_pid](db_session& session) -> task<void> {
-            pg.emplace(session);
-            co_await pg->advisory_lock(key);
+        const auto fail = [&escaped_conn, &batch, &cold, &key, &session_pid](db_connection& session) -> task<void> {
+            escaped_conn.emplace(session);
+            co_await pg_advisory_lock(*escaped_conn, key);
             const auto identity = co_await session.query("SELECT pg_backend_pid()");
             session_pid = identity.front().at(0).as<std::int32_t>().value();
             batch.emplace(session.pipeline());
@@ -665,8 +678,8 @@ TEST(NewSqlCapabilities, LiveSessionExceptionRevokesBorrowersAndReleasesLock) {
             cold.emplace(session.query("SELECT 2"));
             throw std::domain_error("session callback failed");
         };
-        EXPECT_THROW(co_await db.in_session(fail), std::domain_error);
-        EXPECT_THROW((void)pg.value().advisory_unlock(key), std::logic_error);
+        EXPECT_THROW(co_await db.in_connection(fail), std::domain_error);
+        EXPECT_THROW((void)pg_advisory_unlock(escaped_conn.value(), key), std::logic_error);
         EXPECT_THROW((void)batch.value().flush(), std::logic_error);
         EXPECT_THROW((void)co_await std::move(cold.value()), std::logic_error);
         const auto rows = co_await db.query(session_lock_probe, key);
@@ -701,7 +714,7 @@ TEST(NewSqlCapabilities, LiveSessionInvalidatesCommittedButNotRejectedWrites) {
                 EXPECT_EQ(query_cache_test::first_cell_str(co_await cached.query(untouched)), "cached");
                 (void)co_await outside.execute("UPDATE " + second + " SET v = 'outside'");
 
-                co_await db.in_session([&first, &second](db_session& session) -> task<void> {
+                co_await db.in_connection([&first, &second](db_connection& session) -> task<void> {
                     (void)co_await session.execute("UPDATE " + first + " SET v = 'new'");
                     EXPECT_THROW((void)co_await session.execute("UPDATE " + second + " SET v = $1", std::string_view("x\0y", 3)), std::invalid_argument);
                     EXPECT_THROW((void)co_await session.execute("UPDATE " + second + " SET v = (1 / 0)::text"), db_error);
@@ -713,7 +726,7 @@ TEST(NewSqlCapabilities, LiveSessionInvalidatesCommittedButNotRejectedWrites) {
 
                 stop_source stop;
                 try {
-                    co_await db.in_session([&first, &stop](db_session& session) -> task<void> {
+                    co_await db.in_connection([&first, &stop](db_connection& session) -> task<void> {
                         EXPECT_THROW((void)co_await session.query("UPDATE " + first + " SET v = 'delivered'"), std::invalid_argument);
                         stop.request_stop();
                     }, {.stop_token_ = stop.token()});
@@ -751,7 +764,7 @@ TEST(NewSqlCapabilities, LiveSessionTimeoutCoversIdleTimeAndPreventsLateWrites) 
             try {
                 bool entered = false;
                 try {
-                    co_await db.in_session([&entered, &table, &ready](db_session& session) -> task<void> {
+                    co_await db.in_connection([&entered, &table, &ready](db_connection& session) -> task<void> {
                         entered = true;
                         const auto view = session.with_options({.timeout_ = std::chrono::seconds(5)});
                         auto late = view.execute("INSERT INTO " + table + " VALUES (1)");
@@ -787,7 +800,7 @@ TEST(NewSqlCapabilities, LiveMariaDbSessionIsolatesConnectionState) {
 
     test::run_db_client(*config, {.queue_capacity_ = 8}, [&](db_client& ready) -> task<void> {
         const auto db = ready.executor();
-        const auto session_conn_id = co_await db.in_session([&](db_session& session) -> task<std::uint64_t> {
+        const auto session_conn_id = co_await db.in_connection([&](db_connection& session) -> task<std::uint64_t> {
             const auto tx_rows = co_await session.query("SELECT @@in_transaction AS in_tx, CONNECTION_ID() AS cid");
             EXPECT_EQ(tx_rows[0].get_or<std::int64_t>("in_tx", -1), 0);
             const auto cid = tx_rows[0].at("cid").as<std::uint64_t>().value();

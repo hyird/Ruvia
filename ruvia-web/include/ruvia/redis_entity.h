@@ -44,14 +44,14 @@ struct redis_prefix_option final {
     static constexpr auto value = prefix;
 };
 
+namespace detail {
 struct redis_column_options final {
     bool primary_key_{false};
     bool nullable_{false};
 };
 
-namespace detail {
 class redis_search_mapping_core;
-}
+}  // namespace detail
 }  // namespace ruvia
 
 namespace ruvia::detail {

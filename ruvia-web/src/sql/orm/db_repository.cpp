@@ -16,7 +16,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/data_common.h"
 #include "ruvia/db_query.h"
-#include "ruvia/db_statement_runner.h"
+#include "ruvia/detail/db_statement_runner.h"
 #include "sql/query/db_sql_dialect.h"
 
 namespace ruvia::detail {
@@ -379,11 +379,6 @@ void db_query_builder_core::from_cte(std::string_view name) {
     query_.from(name, alias_);
 }
 
-const db_query& db_query_builder_core::query() const& {
-    require_plain_projection();
-    return query_;
-}
-
 db_expr db_query_builder_core::subquery() const {
     require_plain_projection();
     std::optional<db_query> scratch;
@@ -433,6 +428,10 @@ void db_query_builder_core::and_having(const db_predicate& predicate) {
 
 void db_query_builder_core::or_having(const db_predicate& predicate) {
     query_.or_having(import_predicate(predicate));
+}
+
+void db_query_builder_core::clear_having() {
+    query_.clear_having();
 }
 
 void db_query_builder_core::order_by(const db_expr& expression, order_direction direction, db_nulls_order nulls) {
@@ -711,6 +710,10 @@ void db_write_builder_core::and_where(const db_predicate& predicate) {
 void db_write_builder_core::or_where(const db_predicate& predicate) {
     require_condition(predicate);
     query_.or_where(predicate.expression(query_, meta_->table_name_, alias_));
+}
+
+void db_write_builder_core::clear_where() {
+    query_.clear_where();
 }
 
 void db_write_builder_core::set_assignment(const db_assignment& assignment) {

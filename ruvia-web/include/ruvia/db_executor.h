@@ -15,10 +15,10 @@
 #include "ruvia/capability_scope.h"
 #include "ruvia/db_command_set.h"
 #include "ruvia/db_config.h"
+#include "ruvia/db_connection.h"
 #include "ruvia/db_pipeline.h"
 #include "ruvia/db_query_result_cache.h"
 #include "ruvia/db_result.h"
-#include "ruvia/db_session.h"
 #include "ruvia/db_stream_result.h"
 #include "ruvia/db_transaction.h"
 #include "ruvia/detail/db_sql_literal.h"
@@ -33,8 +33,12 @@
 namespace ruvia {
 
 namespace detail {
+class db_client_runtime;
 class db_registry;
+struct db_executor_access;
 struct db_query_backend;
+class db_statement_runner;
+struct pg_executor_access;
 struct prepared_db_statement;
 }  // namespace detail
 
@@ -55,11 +59,14 @@ public:
     [[nodiscard]] db_statement_policy statement_policy() const noexcept {
         return statement_policy_;
     }
+    [[nodiscard]] db_driver driver() const {
+        return query_driver();
+    }
     [[nodiscard]] const worker_ref& worker() const& RUVIA_LIFETIMEBOUND;
     const worker_ref& worker() const&& = delete;
     [[nodiscard]] db_cached_executor with_cache(db_cache_options options = {}) const;
     [[nodiscard]] db_query_result_cache query_result_cache() const;
-    [[nodiscard]] db_pipeline pipeline(operation_options options = {}) const;
+    [[nodiscard]] db_pipeline pipeline() const;
 
     template <typename entity_type>
     [[nodiscard]] db_repository<entity_type> repository() const;
@@ -98,20 +105,20 @@ public:
         return registration_.attach(run_in_transaction<fn_type, db_transaction_result_t<fn_type>>(*this, std::move(fn), std::move(options)));
     }
 
-    // Dedicated non-transactional SQL session. Pins one Worker-local DB pool
-    // slot without starting a transaction, runs `fn(session)`, and
+    // Dedicated non-transactional SQL connection. Pins one Worker-local DB pool
+    // slot without starting a transaction, runs `fn(conn)`, and
     // unconditionally closes and retires the physical connection on exit,
     // error, timeout, or cancellation so session-scoped state never leaks back
     // to the pool.
     //
-    // `fn(session)` borrows a non-movable handle. Its views and cold tasks
-    // expire on callback exit. Acquisition and the entire callback share one
-    // deadline; retirement and write invalidation do not use that budget.
+    // All copies of `conn` and any unstarted operations expire on callback
+    // exit. Acquisition and the entire callback share one deadline; retirement
+    // and write invalidation do not use that budget.
     // Do not await external remote I/O or re-enter the same-alias executor.
-    template <db_session_callback fn_type>
-    [[nodiscard]] task<db_session_result_t<fn_type>> in_session(fn_type fn, operation_options options = {}) const {
+    template <db_connection_callback fn_type>
+    [[nodiscard]] task<db_connection_result_t<fn_type>> in_connection(fn_type fn, operation_options options = {}) const {
         registration_.require_active();
-        return registration_.attach(run_in_session<fn_type, db_session_result_t<fn_type>>(*this, std::move(fn), std::move(options)));
+        return registration_.attach(run_in_connection<fn_type, db_connection_result_t<fn_type>>(*this, std::move(fn), std::move(options)));
     }
 
 private:
@@ -124,10 +131,10 @@ private:
         function_ref<task<void>(db_transaction&)> callback,
         db_transaction_options tx_options);
 
-    static task<void> execute_in_session(
+    static task<void> execute_in_connection(
         const db_executor& executor,
-        function_ref<task<void>(db_session&)> callback,
-        operation_options session_options);
+        function_ref<task<void>(db_connection&)> callback,
+        operation_options connection_options);
 
     template <typename fn_type, typename result_type>
     static task<result_type> run_in_transaction(db_executor executor, fn_type fn, db_transaction_options tx_options) {
@@ -139,19 +146,21 @@ private:
     }
 
     template <typename fn_type, typename result_type>
-    static task<result_type> run_in_session(db_executor executor, fn_type fn, operation_options session_options) {
-        detail::db_callback_result<result_type, fn_type, db_session> callback{fn};
-        co_await execute_in_session(executor, callback, std::move(session_options));
+    static task<result_type> run_in_connection(db_executor executor, fn_type fn, operation_options connection_options) {
+        detail::db_callback_result<result_type, fn_type, db_connection> callback{fn};
+        co_await execute_in_connection(executor, callback, std::move(connection_options));
         if constexpr (!std::is_void_v<result_type>) {
             co_return std::move(*callback.result_);
         }
     }
+    friend class detail::db_client_runtime;
     friend class detail::db_registry;
+    friend struct detail::db_executor_access;
     friend class db_command_set<db_executor>;
     friend class db_pipeline;
     friend class db_cached_executor;
-    friend class db_statement_runner;
-    friend class pg_executor;
+    friend class detail::db_statement_runner;
+    friend struct detail::pg_executor_access;
 
     [[nodiscard]] db_driver query_driver() const;
     [[nodiscard]] task<db_rows> start_query(detail::prepared_db_statement statement, db_statement_policy policy) const;
@@ -187,6 +196,9 @@ public:
     [[nodiscard]] db_statement_policy statement_policy() const noexcept {
         return executor_.statement_policy();
     }
+    [[nodiscard]] db_driver driver() const {
+        return executor_.driver();
+    }
     [[nodiscard]] const worker_ref& worker() const& RUVIA_LIFETIMEBOUND {
         return executor_.worker();
     }
@@ -194,11 +206,11 @@ public:
     [[nodiscard]] task<db_rows> query(const db_query& query) const;
     [[nodiscard]] task<std::pair<db_rows, std::uint64_t>> query_and_count(const db_query& query, const db_query& count) const;
     template <typename entity_type>
-    [[nodiscard]] db_repository<entity_type, db_cached_executor> repository() const;
+    [[nodiscard]] db_repository<entity_type> repository() const;
 
 private:
     friend class db_executor;
-    friend class db_statement_runner;
+    friend class detail::db_statement_runner;
     db_cached_executor(const db_executor& executor, db_cache_options options);
     db_cached_executor(db_executor executor, std::shared_ptr<const detail::db_cache_policy> policy) noexcept;
     db_executor executor_;

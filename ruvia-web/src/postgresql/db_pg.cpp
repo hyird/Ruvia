@@ -16,6 +16,7 @@
 
 #include "postgresql/postgresql_codec.h"
 #include "ruvia/binary_text_encoding.h"
+#include "ruvia/db_entity_codec.h"
 #include "ruvia/decimal_text.h"
 #include "sql/query/db_sql_dialect.h"
 
@@ -506,80 +507,28 @@ namespace {
     return true;
 }
 
-void append_pg_array_quoted_text(std::string& output, std::string_view text) {
-    if (text.find('\0') != std::string_view::npos) {
-        throw std::invalid_argument("PostgreSQL array text element must not contain NUL");
+void append_pg_conflict_target(std::string& sql, const db_conflict_target& target) {
+    if (const auto* constraint = std::get_if<db_conflict_constraint>(&target)) {
+        sql.append(" ON CONSTRAINT ");
+        detail::append_db_identifier(sql, constraint->name(), db_driver::postgresql);
+        return;
     }
-    output.push_back('"');
-    for (const char ch : text) {
-        if (ch == '"' || ch == '\\') {
-            output.push_back('\\');
-        }
-        output.push_back(ch);
+    const auto& cols = std::get<db_conflict_columns>(target);
+    if (cols.columns().empty()) {
+        throw std::invalid_argument("ON CONFLICT target requires at least one column");
     }
-    output.push_back('"');
-}
-
-[[nodiscard]] std::string encode_pg_array_literal(std::span<const db_value> values) {
-    std::string out;
-    out.reserve(values.size() * 8U + 2U);
-    out.push_back('{');
-    for (std::size_t i = 0; i < values.size(); ++i) {
+    sql.append(" (");
+    for (std::size_t i = 0; i < cols.columns().size(); ++i) {
         if (i != 0) {
-            out.push_back(',');
+            sql.append(", ");
         }
-        const auto& val = values[i];
-        switch (const auto type = val.type(); type) {
-            case db_value_type::null:
-                out.append("NULL");
-                break;
-            case db_value_type::string:
-                append_pg_array_quoted_text(out, val.text());
-                break;
-            case db_value_type::signed_value:
-                append_decimal(out, val.signed_value());
-                break;
-            case db_value_type::unsigned_value:
-                append_decimal(out, val.unsigned_value());
-                break;
-            case db_value_type::double_:
-                detail::append_db_number(out, val.double_value());
-                break;
-            case db_value_type::bool_:
-                out.push_back(val.bool_value() ? 't' : 'f');
-                break;
-            case db_value_type::bytes: {
-                const auto raw = val.bytes();
-                out.append("\"\\\\x");
-                append_lower_hex(out, raw);
-                out.push_back('"');
-                break;
-            }
-            case db_value_type::civil_date:
-            case db_value_type::utc_microseconds: {
-                std::array<char, detail::postgresql_params::value_slot_size> buf;
-                const auto text = type == db_value_type::civil_date
-                    ? detail::encode_pg_date(buf, val.civil_date_value())
-                    : detail::encode_pg_timestamp(buf, val.utc_microseconds_value());
-                out.push_back('"');
-                out.append(text);
-                out.push_back('"');
-                break;
-            }
-            case db_value_type::uuid: {
-                std::array<char, uuid::text_size> buf{};
-                out.append(val.uuid_value().format_to(buf));
-                break;
-            }
-            case db_value_type::decimal: {
-                std::array<char, decimal::max_text_size> buf{};
-                out.append(val.decimal_value().format_to(buf));
-                break;
-            }
-        }
+        detail::append_db_identifier(sql, cols.columns()[i], db_driver::postgresql);
     }
-    out.push_back('}');
-    return out;
+    sql.push_back(')');
+    if (!cols.index_predicate().empty()) {
+        sql.append(" WHERE ");
+        sql.append(db_query::render_expression(cols.index_predicate(), db_driver::postgresql));
+    }
 }
 
 }  // namespace
@@ -595,7 +544,7 @@ pg_unnest_batch& pg_unnest_batch::add_column(std::string_view column_name, std::
     if (!columns_.empty() && values.size() != row_count_) {
         throw std::invalid_argument("pg_unnest_batch column row counts must match");
     }
-    auto literal = encode_pg_array_literal(values);
+    auto literal = detail::encode_pg_array_literal(values);
     columns_.push_back(column_meta{.name_ = std::string(column_name), .pg_type_ = std::string(pg_type)});
     try {
         params_.push_back(db_value::owned(std::move(literal)));
@@ -636,7 +585,7 @@ std::string pg_unnest_batch::unnest_sql(std::size_t first_param) const {
     return sql;
 }
 
-std::string pg_unnest_batch::insert_into_sql(std::string_view table, const pg_unnest_insert_options& options) const {
+db_statement pg_unnest_batch::compile_insert(std::string_view table, const pg_unnest_insert_options& options) const {
     if (columns_.empty()) {
         throw std::logic_error("pg_unnest_batch has no columns");
     }
@@ -662,65 +611,70 @@ std::string pg_unnest_batch::insert_into_sql(std::string_view table, const pg_un
     sql.append(" FROM ");
     sql.append(unnest_sql(1));
     if (options.on_conflict_) {
-        const auto& conflict = *options.on_conflict_;
-        const bool has_cols = !conflict.target_columns_.empty();
-        const bool has_constraint = !conflict.constraint_name_.empty();
-        if (has_cols && has_constraint) {
-            throw std::invalid_argument("pg_unnest_conflict_options cannot specify both target_columns_ and constraint_name_");
-        }
-        if (!conflict.do_nothing_ && !has_cols && !has_constraint) {
-            throw std::invalid_argument("pg_unnest_conflict_options DO UPDATE requires target_columns_ or constraint_name_");
-        }
-        if (conflict.do_nothing_ && !conflict.update_columns_.empty()) {
-            throw std::invalid_argument("pg_unnest_conflict_options cannot combine do_nothing_ with update_columns_");
-        }
         sql.append(" ON CONFLICT");
-        if (has_cols) {
-            sql.append(" (");
-            for (std::size_t i = 0; i < conflict.target_columns_.size(); ++i) {
-                if (i != 0) {
-                    sql.append(", ");
-                }
-                detail::append_db_identifier(sql, conflict.target_columns_[i], db_driver::postgresql);
+        if (const auto* nothing = std::get_if<db_do_nothing>(&*options.on_conflict_)) {
+            if (nothing->target_) {
+                append_pg_conflict_target(sql, *nothing->target_);
             }
-            sql.push_back(')');
-        } else if (has_constraint) {
-            sql.append(" ON CONSTRAINT ");
-            detail::append_db_identifier(sql, conflict.constraint_name_, db_driver::postgresql);
-        }
-        if (conflict.do_nothing_) {
             sql.append(" DO NOTHING");
         } else {
-            std::vector<std::string_view> updates;
-            if (!conflict.update_columns_.empty()) {
-                updates.reserve(conflict.update_columns_.size());
-                for (const auto& col : conflict.update_columns_) {
-                    updates.push_back(col);
-                }
-            } else {
+            const auto& action = std::get<db_do_update>(*options.on_conflict_);
+            append_pg_conflict_target(sql, action.target_);
+            const auto& update = action.update_;
+            std::span<const borrowed_text> target_cols;
+            if (const auto* cols = std::get_if<db_conflict_columns>(&action.target_)) {
+                target_cols = cols->columns();
+            }
+            const auto update_cols = update.update_columns_.view();
+            const auto update_set = update.update_set_.view();
+            std::vector<std::string_view> excluded_updates;
+            if (update_cols.empty() && update_set.empty()) {
                 for (const auto& col : columns_) {
-                    const bool is_target = std::ranges::any_of(conflict.target_columns_, [&](const std::string& target) {
-                        return target == col.name_;
+                    const bool is_target = std::ranges::any_of(target_cols, [&](borrowed_text target) {
+                        return target.view() == col.name_;
                     });
                     if (!is_target) {
-                        updates.push_back(col.name_);
+                        excluded_updates.push_back(col.name_);
                     }
                 }
+            } else {
+                for (const auto& col : update_cols) {
+                    excluded_updates.push_back(col.view());
+                }
             }
-            if (updates.empty()) {
-                throw std::invalid_argument("pg_unnest_conflict_options DO UPDATE has no columns to update");
+            if (excluded_updates.empty() && update_set.empty()) {
+                throw std::invalid_argument("pg_unnest_batch DO UPDATE has no columns to update");
             }
             sql.append(" DO UPDATE SET ");
-            for (std::size_t i = 0; i < updates.size(); ++i) {
-                if (i != 0) {
+            bool first = true;
+            for (const auto col : excluded_updates) {
+                if (!first) {
                     sql.append(", ");
                 }
-                detail::append_db_identifier(sql, updates[i], db_driver::postgresql);
+                first = false;
+                detail::append_db_identifier(sql, col, db_driver::postgresql);
                 sql.append(" = EXCLUDED.");
-                detail::append_db_identifier(sql, updates[i], db_driver::postgresql);
+                detail::append_db_identifier(sql, col, db_driver::postgresql);
+            }
+            for (const auto& item : update_set) {
+                if (item.empty()) {
+                    throw std::invalid_argument("pg_unnest_batch DO UPDATE assignment requires an expression");
+                }
+                if (!first) {
+                    sql.append(", ");
+                }
+                first = false;
+                detail::append_db_identifier(sql, item.column_, db_driver::postgresql);
+                sql.append(" = ");
+                sql.append(db_query::render_expression(item.value_, db_driver::postgresql));
+            }
+            if (!update.update_where_.empty()) {
+                sql.append(" WHERE ");
+                sql.append(db_query::render_expression(update.update_where_, db_driver::postgresql));
             }
         }
     }
+    const bool returns_rows = options.returning_all_ || !options.returning_columns_.empty();
     if (options.returning_all_) {
         sql.append(" RETURNING *");
     } else if (!options.returning_columns_.empty()) {
@@ -732,7 +686,11 @@ std::string pg_unnest_batch::insert_into_sql(std::string_view table, const pg_un
             detail::append_db_identifier(sql, options.returning_columns_[i], db_driver::postgresql);
         }
     }
-    return sql;
+    return db_statement(std::move(sql), std::vector<db_value>(params_), returns_rows);
+}
+
+std::string pg_unnest_batch::insert_into_sql(std::string_view table, const pg_unnest_insert_options& options) const {
+    return compile_insert(table, options).take_sql();
 }
 
 }  // namespace ruvia

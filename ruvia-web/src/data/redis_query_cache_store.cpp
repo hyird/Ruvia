@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -19,6 +20,7 @@
 #include "ruvia/operation_options.h"
 #include "ruvia/redis_executor.h"
 #include "ruvia/task.h"
+#include "ruvia/timeout_duration.h"
 #include "sql/cache/db_query_cache.h"
 #include "sql/cache/db_query_cache_internal.h"
 
@@ -26,13 +28,30 @@ namespace ruvia::detail {
 
 namespace {
 
+[[nodiscard]] db_error translate_redis_cache_error(const redis_error& error) {
+    const auto code = error.code();
+    backend_error_code mapped = backend_error_code::io_error;
+    if (code == std::errc::timed_out) {
+        mapped = backend_error_code::timeout;
+    } else if (code == std::errc::operation_canceled) {
+        mapped = backend_error_code::cancelled;
+    } else if (code.category() == make_error_code(backend_error_code::io_error).category()) {
+        mapped = static_cast<backend_error_code>(code.value());
+    }
+    return db_error(mapped, std::nullopt, error.what());
+}
+
 task<void> completed_void_task() {
     co_return;
 }
 
 template <typename result_type>
 task<void> discard_redis_result(task<result_type> op) {
-    (void)co_await std::move(op);
+    try {
+        (void)co_await std::move(op);
+    } catch (const redis_error& error) {
+        throw translate_redis_cache_error(error);
+    }
 }
 
 [[nodiscard]] task<std::int64_t> start_redis_delete_batch(
@@ -59,22 +78,26 @@ task<void> discard_redis_result(task<result_type> op) {
 task<void> clear_redis_pattern(redis_executor redis, std::string pattern, operation_options options) {
     const operation_deadline deadline_value(options.timeout_);
     std::optional<redis_scan_cursor> cursor;
-    do {
-        std::optional<redis_scan_result> result;
-        result.emplace(co_await redis.with_options(remaining_cache_options(options, deadline_value)).scan({.cursor_ = cursor, .match_ = std::string_view(pattern), .count_ = 256}));
-        if (deadline_value.expired()) {
-            throw_db_cache_timeout();
-        }
-        cursor = result->next_cursor();
-        if (!result->entries().empty()) {
-            auto deletion = start_redis_delete_batch(redis, result->entries(), options, deadline_value);
-            result.reset();
-            (void)co_await std::move(deletion);
+    try {
+        do {
+            std::optional<redis_scan_result> result;
+            result.emplace(co_await redis.with_options(remaining_cache_options(options, deadline_value)).scan({.cursor_ = cursor, .match_ = std::string_view(pattern), .count_ = 256}));
             if (deadline_value.expired()) {
                 throw_db_cache_timeout();
             }
-        }
-    } while (cursor);
+            cursor = result->next_cursor();
+            if (!result->entries().empty()) {
+                auto deletion = start_redis_delete_batch(redis, result->entries(), options, deadline_value);
+                result.reset();
+                (void)co_await std::move(deletion);
+                if (deadline_value.expired()) {
+                    throw_db_cache_timeout();
+                }
+            }
+        } while (cursor);
+    } catch (const redis_error& error) {
+        throw translate_redis_cache_error(error);
+    }
 }
 
 [[nodiscard]] std::string redis_prefix_pattern(std::string prefix) {
@@ -101,10 +124,10 @@ task<void> clear_redis_pattern(redis_executor redis, std::string pattern, operat
 
 class redis_query_cache_store final : public db_query_cache_store {
 public:
-    explicit redis_query_cache_store(const redis_executor& redis, std::chrono::milliseconds generation_ttl) :
+    explicit redis_query_cache_store(const redis_executor& redis, std::optional<timeout_duration> generation_ttl) :
         max_entry_reply_bytes_(redis_client_runtime::executor_config(redis).max_reply_bytes_),
         redis_(redis.with_options({})),
-        generation_ttl_ms_(std::to_string(validate_generation_ttl(generation_ttl).count())),
+        generation_ttl_ms_(format_optional_generation_ttl(generation_ttl)),
         cas_script_(
             "for i = 2, #KEYS do "
             "local cur = redis.call('GET', KEYS[i]); "
@@ -114,11 +137,20 @@ public:
             "redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2]); "
             "return 1"),
         advance_script_(
-            "for i = 1, #KEYS do "
-            "redis.call('INCR', KEYS[i]); "
-            "redis.call('PEXPIRE', KEYS[i], ARGV[1]); "
-            "end; "
-            "return #KEYS") {}
+            generation_ttl_ms_.has_value()
+                ? "for i = 1, #KEYS do "
+                  "redis.call('INCR', KEYS[i]); "
+                  "redis.call('PEXPIRE', KEYS[i], ARGV[1]); "
+                  "end; "
+                  "return #KEYS"
+                : "for i = 1, #KEYS do "
+                  "redis.call('INCR', KEYS[i]); "
+                  "end; "
+                  "return #KEYS") {}
+
+    std::string_view backend_name() const noexcept override {
+        return "redis";
+    }
 
     task<db_cache_snapshot> get(std::optional<std::string> key, std::vector<std::string> generation_keys, operation_options options) override {
         if (!key && generation_keys.empty()) {
@@ -133,20 +165,33 @@ public:
         for (const auto& gen_key : generation_keys) {
             keys.emplace_back(gen_key);
         }
-        auto op = redis_.with_options(std::move(options)).mget(keys);
-        return finish_get(std::move(op), keys.size(), key.has_value());
+        try {
+            auto op = redis_.with_options(std::move(options)).mget(keys);
+            return finish_get(std::move(op), keys.size(), key.has_value());
+        } catch (const redis_error& error) {
+            throw translate_redis_cache_error(error);
+        }
     }
 
     task<void> remove(std::string key, operation_options options) override {
         const std::string_view keys[]{key};
-        return discard_redis_result(redis_.with_options(std::move(options)).del(std::span<const std::string_view>(keys)));
+        try {
+            return discard_redis_result(redis_.with_options(std::move(options)).del(std::span<const std::string_view>(keys)));
+        } catch (const redis_error& error) {
+            throw translate_redis_cache_error(error);
+        }
     }
 
-    [[nodiscard]] task<void> remove_batch(std::span<const std::string> keys, const operation_options& options, const operation_deadline& deadline_value) {
+    task<void> remove_many(std::vector<std::string> keys, operation_options options) override {
         if (keys.empty()) {
             return completed_void_task();
         }
-        return discard_redis_result(start_redis_delete_batch(redis_, keys, options, deadline_value));
+        const operation_deadline deadline_value(options.timeout_);
+        try {
+            return discard_redis_result(start_redis_delete_batch(redis_, keys, options, deadline_value));
+        } catch (const redis_error& error) {
+            throw translate_redis_cache_error(error);
+        }
     }
 
     task<void> clear_prefix(std::string prefix, operation_options options) override {
@@ -171,9 +216,13 @@ public:
     task<bool> compare_and_set(
         std::string key,
         std::string value,
-        std::chrono::milliseconds ttl,
+        timeout_duration ttl,
         std::vector<db_cache_generation_expectation> expected_generations,
         operation_options options) override {
+        const auto ttl_ms = ceil_milliseconds(ttl.value());
+        if (ttl_ms <= std::chrono::milliseconds::zero()) {
+            throw std::invalid_argument("database query cache TTL must be positive");
+        }
         std::vector<std::string_view> keys;
         keys.reserve(1 + expected_generations.size());
         keys.emplace_back(key);
@@ -183,7 +232,7 @@ public:
 
         std::vector<std::string> owned_numbers;
         owned_numbers.reserve(1 + expected_generations.size());
-        owned_numbers.push_back(std::to_string(ttl.count()));
+        owned_numbers.push_back(std::to_string(ttl_ms.count()));
         for (const auto& expectation : expected_generations) {
             owned_numbers.push_back(std::to_string(expectation.expected_generation_));
         }
@@ -195,8 +244,12 @@ public:
         for (std::size_t i = 0; i < expected_generations.size(); ++i) {
             args.emplace_back(owned_numbers[1 + i]);
         }
-        auto op = redis_.with_options(std::move(options)).eval_script(cas_script_, keys, args);
-        return finish_cas(std::move(op));
+        try {
+            auto op = redis_.with_options(std::move(options)).eval_script(cas_script_, keys, args);
+            return finish_cas(std::move(op));
+        } catch (const redis_error& error) {
+            throw translate_redis_cache_error(error);
+        }
     }
 
     task<void> advance_generations(std::vector<std::string> generation_keys, operation_options options) override {
@@ -208,17 +261,30 @@ public:
         for (const auto& key : generation_keys) {
             key_views.emplace_back(key);
         }
-        const std::array<std::string_view, 1> args{generation_ttl_ms_};
-        auto op = redis_.with_options(std::move(options)).eval_script(advance_script_, key_views, std::span<const std::string_view>(args));
-        return finish_advance(std::move(op), generation_keys.size());
+        try {
+            std::array<std::string_view, 1> args{};
+            std::span<const std::string_view> arg_span{};
+            if (generation_ttl_ms_.has_value()) {
+                args[0] = *generation_ttl_ms_;
+                arg_span = args;
+            }
+            auto op = redis_.with_options(std::move(options)).eval_script(advance_script_, key_views, arg_span);
+            return finish_advance(std::move(op), generation_keys.size());
+        } catch (const redis_error& error) {
+            throw translate_redis_cache_error(error);
+        }
     }
 
 private:
-    static std::chrono::milliseconds validate_generation_ttl(std::chrono::milliseconds ttl) {
-        if (ttl <= std::chrono::milliseconds::zero()) {
+    static std::optional<std::string> format_optional_generation_ttl(std::optional<timeout_duration> ttl) {
+        if (!ttl.has_value()) {
+            return std::nullopt;
+        }
+        const auto ttl_ms = ceil_milliseconds(ttl->value());
+        if (ttl_ms <= std::chrono::milliseconds::zero()) {
             throw std::invalid_argument("Redis query cache generation TTL must be positive");
         }
-        return ttl;
+        return std::to_string(ttl_ms.count());
     }
 
     static task<db_cache_snapshot> empty_snapshot() {
@@ -226,7 +292,12 @@ private:
     }
 
     static task<db_cache_snapshot> finish_get(task<std::vector<std::optional<std::string>>> op, std::size_t expected_size, bool has_key) {
-        auto values = co_await std::move(op);
+        std::vector<std::optional<std::string>> values;
+        try {
+            values = co_await std::move(op);
+        } catch (const redis_error& error) {
+            throw translate_redis_cache_error(error);
+        }
         if (values.size() != expected_size) {
             throw db_error(backend_error_code::protocol_error, std::nullopt, "Redis MGET snapshot size mismatch");
         }
@@ -252,49 +323,36 @@ private:
     }
 
     static task<bool> finish_cas(task<redis_value> op) {
-        const auto result = decode_redis_integer(co_await std::move(op));
+        std::int64_t result = 0;
+        try {
+            result = decode_redis_integer(co_await std::move(op));
+        } catch (const redis_error& error) {
+            throw translate_redis_cache_error(error);
+        }
         if (result != 0 && result != 1) {
-            throw redis_error(backend_error_code::protocol_error, "unexpected Redis query cache CAS result");
+            throw db_error(backend_error_code::protocol_error, std::nullopt, "unexpected Redis query cache CAS result");
         }
         co_return result == 1;
     }
 
     static task<void> finish_advance(task<redis_value> op, std::size_t count) {
-        const auto advanced = decode_redis_integer(co_await std::move(op));
+        std::int64_t advanced = 0;
+        try {
+            advanced = decode_redis_integer(co_await std::move(op));
+        } catch (const redis_error& error) {
+            throw translate_redis_cache_error(error);
+        }
         if (!std::cmp_equal(advanced, count)) {
-            throw redis_error(backend_error_code::protocol_error, "Redis query cache generation advance count mismatch");
+            throw db_error(backend_error_code::protocol_error, std::nullopt, "Redis query cache generation advance count mismatch");
         }
     }
 
     std::optional<std::size_t> max_entry_reply_bytes_;
     redis_executor redis_;
-    std::string generation_ttl_ms_;
+    std::optional<std::string> generation_ttl_ms_;
     const redis_script cas_script_;
     const redis_script advance_script_;
 };
-
-namespace {
-
-[[nodiscard]] std::chrono::milliseconds default_redis_generation_ttl(std::chrono::milliseconds entry_duration) noexcept {
-    constexpr auto floor_ttl = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::hours(24));
-    if (entry_duration > floor_ttl / 4) {
-        if (entry_duration > (std::chrono::milliseconds::max)() / 4) {
-            return (std::chrono::milliseconds::max)();
-        }
-        return entry_duration * 4;
-    }
-    return floor_ttl;
-}
-
-task<void> redis_query_cache_remove_batch(
-    db_query_cache_store& store,
-    std::span<const std::string> keys,
-    const operation_options& options,
-    const operation_deadline& deadline_value) {
-    return static_cast<redis_query_cache_store&>(store).remove_batch(keys, options, deadline_value);
-}
-
-}  // namespace
 
 std::unique_ptr<db_query_cache_state> make_redis_query_cache_state(
     const worker_ref& worker_value,
@@ -304,21 +362,19 @@ std::unique_ptr<db_query_cache_state> make_redis_query_cache_state(
     if (!redis.worker().is_current()) {
         throw std::logic_error("Redis query cache store must be created on its bound worker");
     }
-    auto store = std::make_shared<redis_query_cache_store>(redis, default_redis_generation_ttl(config.duration_));
+    auto store = std::make_shared<redis_query_cache_store>(redis, std::nullopt);
     return std::make_unique<db_query_cache_state>(
         worker_value,
         std::move(store),
         config,
-        std::move(prefix),
-        true,
-        &redis_query_cache_remove_batch);
+        std::move(prefix));
 }
 
 }  // namespace ruvia::detail
 
 namespace ruvia {
 
-std::shared_ptr<db_query_cache_store> make_redis_query_cache_store(const redis_executor& redis, std::chrono::milliseconds generation_ttl) {
+std::shared_ptr<db_query_cache_store> make_redis_query_cache_store(const redis_executor& redis, std::optional<timeout_duration> generation_ttl) {
     if (!redis.worker().is_current()) {
         throw std::logic_error("Redis query cache store must be created on its bound worker");
     }

@@ -22,13 +22,16 @@
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
+#include "ruvia/worker_ref.h"
 
 namespace ruvia {
 
-template <typename entity_type, typename executor_type = db_executor>
+template <typename entity_type>
 class db_repository;
 
 namespace detail {
+struct pg_transaction_access;
+
 template <typename t_type>
 struct db_task_result_traits {
     static constexpr bool is_task = false;
@@ -81,6 +84,11 @@ concept db_transaction_callback =
 template <db_transaction_callback fn_type>
 using db_transaction_result_t = typename detail::db_task_result_traits<std::invoke_result_t<fn_type&, db_transaction&>>::value_type;
 
+// Lightweight copyable handle to a live transaction owned by
+// db_executor::in_transaction(). All copies and derived option handles expire
+// automatically when the transaction commits, rolls back, or leaves the
+// callback.
+//
 // Statement and completion operations are lazy. Inputs are owned before the
 // entry returns, so cold operations may be prepared while a statement runs.
 // Only starting overlapping operations throws std::logic_error; that rejected
@@ -89,11 +97,7 @@ using db_transaction_result_t = typename detail::db_task_result_traits<std::invo
 // The transaction holds its connection under db_config::transaction_timeout_,
 // counted from in_transaction() holding the connection, including the time
 // between operations. Each operation runs under the earlier of its own
-// deadline and the remaining transaction time. Once that has passed while no
-// operation runs, the connection is closed, so the server rolls back and
-// releases the transaction's locks; the next operation (commit() and
-// rollback() included) fails with backend_error_code::timeout and ends the
-// transaction.
+// deadline and the remaining transaction time.
 //
 // Because an open transaction exclusively pins a Worker-local DB pool slot,
 // transaction callbacks MUST NOT await external remote network I/O (HTTP,
@@ -102,45 +106,50 @@ using db_transaction_result_t = typename detail::db_task_result_traits<std::invo
 // commits) runs only after the DB pool slot has been released or closed.
 class db_transaction final : public db_command_set<db_transaction> {
 public:
-    db_transaction(const db_transaction&) = delete;
+    db_transaction(const db_transaction&) noexcept = default;
     db_transaction& operator=(const db_transaction&) = delete;
-    // Operations borrow the address-stable state owned by this object, so a
-    // move transfers the state without invalidating a cold or running frame.
-    db_transaction(db_transaction&& other) noexcept;
+    db_transaction(db_transaction&&) noexcept = default;
     db_transaction& operator=(db_transaction&&) = delete;
-    ~db_transaction();
+    ~db_transaction() = default;
 
     [[nodiscard]] bool active() const noexcept;
+    [[nodiscard]] db_driver driver() const;
+    [[nodiscard]] const worker_ref& worker() const& RUVIA_LIFETIMEBOUND;
+    const worker_ref& worker() const&& = delete;
+    [[nodiscard]] db_statement_policy statement_policy() const noexcept {
+        return statement_policy_;
+    }
 
-    // Views and builders follow moves. Only prepared operations borrow the lease.
-    [[nodiscard]] db_transaction_operations with_options(operation_options options) &;
-    [[nodiscard]] db_transaction_operations with_statement_policy(db_statement_policy policy) &;
-    [[nodiscard]] db_pipeline pipeline(operation_options options = {}) &;
+    [[nodiscard]] db_transaction with_options(operation_options options) const;
+    [[nodiscard]] db_transaction with_statement_policy(db_statement_policy policy) const;
+    [[nodiscard]] db_pipeline pipeline() const;
 
     template <typename entity_type>
-    [[nodiscard]] db_repository<entity_type, db_transaction_operations> repository() &;
+    [[nodiscard]] db_repository<entity_type> repository() const;
 
-    [[nodiscard]] task<void> commit(operation_options options = {}) & RUVIA_LIFETIMEBOUND;
-    [[nodiscard]] task<void> rollback(operation_options options = {}) & RUVIA_LIFETIMEBOUND;
-    [[nodiscard]] task<void> savepoint(std::string_view name, operation_options options = {}) & RUVIA_LIFETIMEBOUND;
-    [[nodiscard]] task<void> rollback_to_savepoint(std::string_view name, operation_options options = {}) & RUVIA_LIFETIMEBOUND;
-    [[nodiscard]] task<void> release_savepoint(std::string_view name, operation_options options = {}) & RUVIA_LIFETIMEBOUND;
+    [[nodiscard]] task<void> commit(operation_options options = {}) const;
+    [[nodiscard]] task<void> rollback(operation_options options = {}) const;
+    [[nodiscard]] task<void> savepoint(std::string_view name, operation_options options = {}) const;
+    [[nodiscard]] task<void> rollback_to_savepoint(std::string_view name, operation_options options = {}) const;
+    [[nodiscard]] task<void> release_savepoint(std::string_view name, operation_options options = {}) const;
 
     // Runs `fn()` inside a named savepoint under a single deadline resolved at
     // entry. On failure, if the connection remains active, rollback and release
     // use the outer transaction's remaining budget and stop token, not any
     // enclosing savepoint's local options. The original failure is rethrown.
     template <db_savepoint_callback fn_type>
-    [[nodiscard]] task<db_savepoint_result_t<fn_type>> in_savepoint(std::string_view name, fn_type fn, operation_options options = {}) & RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] task<db_savepoint_result_t<fn_type>> in_savepoint(std::string_view name, fn_type fn, operation_options options = {}) const {
+        auto effective = override_operation_options(options_, std::move(options));
         auto pending = prepare_savepoint(name);
         auto& scope = pending.scope();
-        return scope.attach(run_in_savepoint<fn_type, db_savepoint_result_t<fn_type>>(std::move(pending), std::string(name), std::move(fn), std::move(options)));
+        return scope.attach(run_in_savepoint<fn_type, db_savepoint_result_t<fn_type>>(std::move(pending), std::string(name), std::move(fn), std::move(effective)));
     }
 
 private:
     friend class db_executor;
     friend class db_command_set<db_transaction>;
-    friend class db_transaction_operations;
+    friend class detail::db_statement_runner;
+    friend struct detail::pg_transaction_access;
 
     using state_type = detail::db_transaction_state;
 
@@ -149,20 +158,20 @@ private:
         savepoint_guard(const savepoint_guard&) = delete;
         savepoint_guard& operator=(const savepoint_guard&) = delete;
         savepoint_guard(savepoint_guard&& other) noexcept :
-            state_(std::exchange(other.state_, nullptr)) {}
+            state_(std::move(other.state_)) {}
         savepoint_guard& operator=(savepoint_guard&&) = delete;
         ~savepoint_guard();
         [[nodiscard]] capability_scope& scope() const;
 
     private:
         friend class db_transaction;
-        explicit savepoint_guard(state_type& state) noexcept;
-        state_type* state_;
+        explicit savepoint_guard(std::shared_ptr<state_type> state) noexcept;
+        std::shared_ptr<state_type> state_;
     };
 
-    db_transaction(std::shared_ptr<state_type> state, db_statement_policy policy) noexcept;
-    [[nodiscard]] state_type& state() const;
-    [[nodiscard]] savepoint_guard prepare_savepoint(std::string_view name);
+    db_transaction(const std::shared_ptr<state_type>& state, operation_options options, db_statement_policy policy) noexcept;
+    [[nodiscard]] std::shared_ptr<state_type> lock_state() const;
+    [[nodiscard]] savepoint_guard prepare_savepoint(std::string_view name) const;
     static task<void> execute_in_savepoint(
         savepoint_guard pending,
         std::string name,
@@ -177,37 +186,10 @@ private:
             co_return std::move(*callback.result_);
         }
     }
-    void reset() noexcept;
 
-    // Only the owner keeps this state alive. Views and queued batches hold weak references.
-    std::shared_ptr<state_type> state_;
-    db_statement_policy statement_policy_{db_statement_policy::cached};
-};
-
-// A copyable option snapshot, not an operation or a lease. Expiry is checked
-// synchronously before each command creates its own cold operation guard.
-class db_transaction_operations final : public db_command_set<db_transaction_operations> {
-public:
-    db_transaction_operations(const db_transaction_operations&) noexcept = default;
-    db_transaction_operations& operator=(const db_transaction_operations&) = delete;
-    [[nodiscard]] db_transaction_operations with_options(operation_options options) const;
-    [[nodiscard]] db_transaction_operations with_statement_policy(db_statement_policy policy) const;
-    [[nodiscard]] db_pipeline pipeline(operation_options options = {}) const;
-    template <typename entity_type>
-    [[nodiscard]] db_repository<entity_type, db_transaction_operations> repository() const;
-
-private:
-    friend class db_transaction;
-    friend class db_command_set<db_transaction_operations>;
-    friend class db_statement_runner;
-    friend class pg_transaction;
-
-    db_transaction_operations(const std::shared_ptr<detail::db_transaction_state>& state, operation_options options, db_statement_policy policy) noexcept;
-    [[nodiscard]] std::shared_ptr<detail::db_transaction_state> lock_state() const;
-
-    std::weak_ptr<detail::db_transaction_state> state_;
+    std::weak_ptr<state_type> state_;
     operation_options options_;
-    db_statement_policy statement_policy_;
+    db_statement_policy statement_policy_{db_statement_policy::cached};
 };
 
 }  // namespace ruvia

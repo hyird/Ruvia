@@ -23,6 +23,9 @@
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/function_ref.h"
+#ifdef RUVIA_ENABLE_POSTGRESQL
+#include "postgresql/postgresql_codec.h"
+#endif
 
 namespace ruvia {
 
@@ -1120,6 +1123,105 @@ void append_unescaped_postgresql_bytea(db_rows_storage& storage, std::string_vie
         storage.byte_arena_.resize(prior_size);
         throw;
     }
+}
+
+void append_postgresql_array_quoted(std::string& output, std::string_view remaining) {
+    output.push_back('"');
+    while (!remaining.empty()) {
+        const auto next_value = std::ranges::find_if(remaining, [](char ch) noexcept {
+            return ch == '"' || ch == '\\' || ch == '\0';
+        });
+        if (next_value == remaining.end()) {
+            output.append(remaining);
+            break;
+        }
+        const auto special = static_cast<std::size_t>(next_value - remaining.begin());
+        if (special != 0) {
+            output.append(remaining.data(), special);
+        }
+        auto escaped_end = special;
+        do {
+            const char ch = remaining[escaped_end];
+            if (ch == '\0') {
+                throw std::invalid_argument("PostgreSQL array text cannot contain NUL");
+            }
+            output.push_back('\\');
+            output.push_back(ch);
+            ++escaped_end;
+        } while (escaped_end < remaining.size() && (remaining[escaped_end] == '"' || remaining[escaped_end] == '\\' || remaining[escaped_end] == '\0'));
+        remaining.remove_prefix(escaped_end);
+    }
+    output.push_back('"');
+}
+
+std::string encode_pg_array_literal(std::span<const db_value> values) {
+    std::string out;
+    out.reserve(values.size() * 8U + 2U);
+    out.push_back('{');
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        if (i != 0) {
+            out.push_back(',');
+        }
+        const auto& val = values[i];
+        switch (val.type()) {
+            case db_value_type::null:
+                out.append("NULL");
+                break;
+            case db_value_type::string:
+                append_postgresql_array_quoted(out, val.text());
+                break;
+            case db_value_type::signed_value:
+                append_db_number(out, val.signed_value());
+                break;
+            case db_value_type::unsigned_value:
+                append_db_number(out, val.unsigned_value());
+                break;
+            case db_value_type::double_:
+                append_db_number(out, val.double_value());
+                break;
+            case db_value_type::bool_:
+                out.push_back(val.bool_value() ? 't' : 'f');
+                break;
+            case db_value_type::bytes:
+                out.append("\"\\\\x");
+                append_lower_hex(out, val.bytes());
+                out.push_back('"');
+                break;
+            case db_value_type::civil_date:
+            case db_value_type::utc_microseconds: {
+#ifdef RUVIA_ENABLE_POSTGRESQL
+                std::array<char, detail::postgresql_params::value_slot_size> buf{};
+                const auto text = val.type() == db_value_type::civil_date
+                    ? detail::encode_pg_date(buf, val.civil_date_value())
+                    : detail::encode_pg_timestamp(buf, val.utc_microseconds_value());
+                out.push_back('"');
+                out.append(text);
+                out.push_back('"');
+#else
+                if (val.type() == db_value_type::civil_date) {
+                    append_civil_date(out, val.civil_date_value());
+                } else {
+                    out.push_back('"');
+                    append_rfc3339(out, val.utc_microseconds_value());
+                    out.push_back('"');
+                }
+#endif
+                break;
+            }
+            case db_value_type::uuid: {
+                std::array<char, uuid::text_size> buf{};
+                out.append(val.uuid_value().format_to(buf));
+                break;
+            }
+            case db_value_type::decimal: {
+                std::array<char, decimal::max_text_size> buf{};
+                out.append(val.decimal_value().format_to(buf));
+                break;
+            }
+        }
+    }
+    out.push_back('}');
+    return out;
 }
 
 }  // namespace ruvia::detail
