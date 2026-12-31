@@ -498,6 +498,9 @@ TEST(Ruvia, ws_close_code_validation_and_role_rules) {
     http_io_buffer srv_in, cli_in, ext_in;
     websocket_protocol sender(srv_in), ext_server;
     const std::string reason(123, 'x');
+    const auto close_payload = "\x03\xe8" + reason;
+    EXPECT_FALSE(websocket_close_payload_failure(close_payload));
+    EXPECT_EQ(websocket_close_payload_failure(close_payload + "x"), websocket_protocol_failure::protocol_error);
     EXPECT_TRUE(sender.submit_close(websocket_close_code(1010), {}) == websocket_close_submit_status::invalid_code && sender.submit_frame(websocket_opcode::text, "still-open") == websocket_frame_submit_status::accepted && sender.submit_close(websocket_close_status::normal_closure, "\xff"sv) == websocket_close_submit_status::invalid_reason && sender.submit_close(websocket_close_status::normal_closure, std::string(124, 'x')) == websocket_close_submit_status::reason_too_large && sender.submit_close(websocket_close_status::normal_closure, reason) == websocket_close_submit_status::accepted);
     auto receiver = client(cli_in, source);
     cli_in.append(drain(sender));
@@ -658,7 +661,9 @@ TEST(Ruvia, ws_rfc7692_wire_examples_final_blocks_and_invalid_deflate) {
         }
     }
 
-    for (const auto wire : {"\xc1\x00"sv, "\xc1\x02\x03\x00"sv}) {
+    // The last stored block declares four missing bytes. The restored
+    // 00 00 FF FF marker must never become binary application data.
+    for (const auto wire : {"\xc1\x00"sv, "\xc1\x02\x03\x00"sv, "\xc2\x05\x00\x04\x00\xfb\xff"sv}) {
         mask_source mask;
         http_io_buffer input;
         auto rx = client(input, mask, protocol_byte_limit::unlimited(), {.enabled_ = true});

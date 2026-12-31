@@ -837,6 +837,22 @@ TEST(Ruvia, http3_client_response_status_and_invalid_head_validation) {
     }
 }
 
+TEST(Ruvia, http3_prohibited_trailers_abort_only_the_affected_message) {
+    http3_peers peers;
+    http3_event_log server, client;
+    ASSERT_TRUE(peers.send_request(0, {.method_ = "POST", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::streaming()}, false, server));
+    ASSERT_EQ(receive_http3_wire(peers.server_, 0, wire_headers({{"te", "trailers"}}), true, peers.timestamp_, server).status_, ruvia::http3_transport_status::accepted);
+    EXPECT_TRUE(has_local_message_error(server, 0));
+    EXPECT_FALSE(server.ended(0));
+
+    ASSERT_TRUE(peers.send_request(4, get_request_head, true, server));
+    const auto wire = wire_headers({{":status", "304"}, {"content-length", "8"}}) + wire_headers({{"etag", "\"v1\""}});
+    ASSERT_EQ(receive_http3_wire_response(peers, 4, wire, true, client).status_, ruvia::http3_transport_status::accepted);
+    EXPECT_TRUE(has_local_message_error(client, 4));
+    EXPECT_FALSE(client.ended(4));
+    EXPECT_FALSE(peers.client_.connection_error() || peers.server_.connection_error());
+}
+
 TEST(Ruvia, http3_wire_trailers_filtering_separate_fin_rejection_and_budget) {
     // 1. Interim + final + forbidden trailers stripped.
     {

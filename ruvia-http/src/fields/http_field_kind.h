@@ -64,6 +64,7 @@ inline constexpr std::size_t http_field_kind_count = static_cast<std::uint8_t>(h
     switch (kind) {
         case http_field_kind::access_control_request_method:
         case http_field_kind::authorization:
+        case http_field_kind::proxy_authorization:
         case http_field_kind::content_type:
         case http_field_kind::if_modified_since:
         case http_field_kind::if_range:
@@ -95,7 +96,6 @@ inline constexpr std::size_t http_field_kind_count = static_cast<std::uint8_t>(h
         case http_field_kind::sec_websocket_extensions:
         case http_field_kind::te:
         case http_field_kind::trailer:
-        case http_field_kind::proxy_authorization:
             return 0;
     }
     return 0;

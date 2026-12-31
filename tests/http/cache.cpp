@@ -312,16 +312,28 @@ TEST(RuviaHttpPublicApi, targeted_cache_control_rfc9213_selection_and_limits) {
     const auto sf_sel = ruvia::resolve_targeted_cache_control(sf_hdrs, cdn_target);
     EXPECT_TRUE(sf_sel.targeted_ && sf_sel.control_.max_age() == 75U && sf_sel.control_.stale_if_error() == 30U && sf_sel.control_.must_revalidate() && !sf_sel.control_.immutable());
 
-    // Excessive members (257) or parameters (65) rejected.
-    std::string many_members, many_params = "max-age=60";
-    for (std::size_t i = 0; i < 257; ++i) {
-        many_members.append(i == 0 ? "k" : ", k").append(std::to_string(i));
-        if (i < 65) {
-            many_params.append(";p").append(std::to_string(i)).append("=1");
-        }
+    // RFC 9651: each Item and Inner List gets its own parameter budget.
+    std::string params, items;
+    for (std::size_t i = 0; i < 256; ++i) {
+        params.append(";p").append(std::to_string(i)).append("=1");
+        items.append(i == 0 ? "x" : " x");
     }
-    EXPECT_FALSE(ruvia::parse_targeted_cache_control(many_members).has_value());
-    EXPECT_FALSE(ruvia::parse_targeted_cache_control(many_params).has_value());
+    const auto nested = ruvia::parse_targeted_cache_control("a=(" + items + params + ")" + params + ", b=(" + items + "), no-store" + params);
+    ASSERT_TRUE(nested);
+    EXPECT_TRUE(nested->no_store());
+    EXPECT_FALSE(ruvia::parse_targeted_cache_control("no-store" + params + ";extra"));
+    EXPECT_FALSE(ruvia::parse_targeted_cache_control("no-store, a=(" + items + " x)"));
+
+    std::string members;
+    for (std::size_t i = 0; i < 1023; ++i) {
+        members.append(i == 0 ? "k" : ", k").append(std::to_string(i));
+    }
+    const std::array lines{http_header_view{"CDN-Cache-Control", members}, http_header_view{"CDN-Cache-Control", "max-age=60"}, http_header_view{"CDN-Cache-Control", "extra"}, http_header_view{"Cache-Control", "no-store"}};
+    const auto full = ruvia::parse_targeted_cache_control(std::span(lines).first(2));
+    ASSERT_TRUE(full);
+    EXPECT_EQ(full->max_age(), 60U);
+    const auto overflow = ruvia::resolve_targeted_cache_control(lines, cdn_target);
+    EXPECT_TRUE(!overflow.targeted_ && overflow.control_.no_store() && !overflow.control_.max_age());
 }
 
 TEST(RuviaHttpPublicApi, vary_parsing_normalization_key_formatting_and_matching) {

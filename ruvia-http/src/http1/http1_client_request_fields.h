@@ -32,6 +32,7 @@ struct http1_client_request_field_facts final {
     std::size_t upgrade_value_bytes_{0};
     std::size_t upgrade_field_count_{0};
     bool has_te_{false};
+    bool has_keep_alive_{false};
     // The caller declared trailer fields; the writer requires chunked content.
     bool has_trailer_{false};
 };

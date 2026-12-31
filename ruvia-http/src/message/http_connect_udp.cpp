@@ -145,10 +145,8 @@ tl::expected<handshake_fields, http_connect_udp_error> scan_handshake_fields(con
                 return tl::unexpected(syntax_error);
             }
         } else if (kind == detail::http_field_kind::content_length || kind == detail::http_field_kind::transfer_encoding || kind == detail::http_field_kind::content_type || kind == detail::http_field_kind::content_encoding || kind == detail::http_field_kind::trailer) {
-            // RFC 9297 Section 3.2: the Capsule Protocol MUST NOT be used with
-            // messages carrying Content-Length, Content-Type, or Transfer-Encoding
-            // (the list also covers Content-Encoding and Trailer); a receiver that
-            // observes one treats the message as malformed.
+            // RFC 9297 §3.2 prohibits Content-Length, Content-Type and
+            // Transfer-Encoding. We also reject Content-Encoding and Trailer.
             found.forbidden_ = true;
         }
     }

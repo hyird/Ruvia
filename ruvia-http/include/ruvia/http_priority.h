@@ -63,7 +63,7 @@ struct http_priority_update final {
     http_priority_fields fields_{};
 };
 
-// RFC 9218 / RFC 8941 Dictionary parsing. Unknown members, invalid parameter
+// RFC 9218 / RFC 9651 Dictionary parsing. Unknown members, invalid parameter
 // types and out-of-range values are ignored; malformed structured syntax fails.
 // Missing response parameters remain absent for intermediary merging.
 [[nodiscard]] tl::expected<http_priority_fields, http_priority_error> parse_http_priority(std::string_view value) noexcept;

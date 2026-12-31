@@ -161,46 +161,56 @@ tl::expected<http_client_resolved_redirect, http_client_redirect_resolution_erro
         location = location.substr(0, hash);
     }
 
-    auto target_scheme = origin.scheme();
-    std::string_view reference = location;
-    const auto delimiter = reference.find_first_of(":/?");
-    const bool has_scheme = delimiter != std::string_view::npos && reference[delimiter] == ':';
-    if (has_scheme) {
-        const auto scheme = reference.substr(0, delimiter);
+    std::string_view scheme;
+    const auto delimiter = location.find_first_of(":/?");
+    if (delimiter != std::string_view::npos && location[delimiter] == ':') {
+        scheme = location.substr(0, delimiter);
         if (!detail::is_valid_uri_scheme(scheme)) {
             return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
         }
+        location.remove_prefix(delimiter + 1);
+    }
+    std::optional<std::string_view> authority;
+    if (location.starts_with("//")) {
+        location.remove_prefix(2);
+        authority = location.substr(0, location.find_first_of("/?"));
+        location.remove_prefix(authority->size());
+    }
+    const auto parts = detail::parse_uri_path_query(location, detail::uri_path_kind::redirect, target_policy);
+    if (!parts) {
+        return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
+    }
+
+    auto target_scheme = origin.scheme();
+    if (!scheme.empty()) {
         const bool is_https = http_ascii_equals_ignore_case(scheme, "https");
         if (!is_https && !http_ascii_equals_ignore_case(scheme, "http")) {
+            // An unsupported Location must still be a URI-reference (RFC 9110
+            // §10.2.2). Only HTTP(S) requires a nonempty, connectable host.
+            if (authority && !detail::is_valid_uri_authority(*authority)) {
+                return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
+            }
             return tl::unexpected(http_client_redirect_resolution_error::unsupported_scheme);
         }
+        if (!authority) {
+            return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
+        }
         target_scheme = is_https ? http_scheme::https : http_scheme::http;
-        reference.remove_prefix(delimiter + 1);
     }
 
     std::string_view resolved_host = origin.host();
     auto port = origin.port();
     bool cross_origin = false;
-    if (reference.starts_with("//")) {
-        reference.remove_prefix(2);
-        const auto authority = reference.substr(0, reference.find_first_of("/?"));
-        const auto parsed_value = parse_http_client_redirect_authority(origin, target_scheme, authority, true);
+    if (authority) {
+        const auto parsed_value = parse_http_client_redirect_authority(origin, target_scheme, *authority, true);
         if (!parsed_value) {
             return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
         }
         resolved_host = parsed_value->host_;
         port = parsed_value->port_;
         cross_origin = !parsed_value->same_origin_;
-        reference.remove_prefix(authority.size());
         // A new authority inherits neither the previous path nor its query.
         *base = {.path_ = "/"};
-    } else if (has_scheme) {
-        return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
-    }
-
-    const auto parts = detail::parse_uri_path_query(reference, detail::uri_path_kind::redirect, target_policy);
-    if (!parts) {
-        return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
     }
     auto resolved = resolve_redirect_target(*base, *parts);
     if (!resolved) {

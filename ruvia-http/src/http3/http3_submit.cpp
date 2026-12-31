@@ -20,6 +20,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_message.h"
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_priority.h"
 #include "ruvia/http_protocol.h"
@@ -229,7 +230,7 @@ http_submit_status http3_connection::impl::submit_request_head(http_stream_id st
             extended_connect = http_submit_status::peer_capability_unavailable;
         }
     }
-    detail::binary_request_plan plan(request, offer);
+    detail::binary_request_plan plan(request, http_protocol_version::http3, offer);
     if (const auto status = plan.prepare(outbound_field_limit(), local_settings_.request_target_policy_, extended_connect); status != http_submit_status::accepted) {
         return status;
     }

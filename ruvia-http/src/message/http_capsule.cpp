@@ -47,7 +47,7 @@ std::optional<bool> parse_http_capsule_protocol(std::string_view value) noexcept
     if (!parser.item(item, false) || !parser.parameters()) {
         return std::nullopt;
     }
-    // RFC 8941 4.2: only SP surrounds a top-level Item; OWS (with HTAB)
+    // RFC 9651 §4.2: only SP surrounds a top-level Item; OWS (with HTAB)
     // belongs between List and Dictionary members.
     parser.spaces();
     if (!parser.empty()) {

@@ -57,8 +57,9 @@ namespace ruvia::detail {
     return is_valid_uri_authority(authority);
 }
 
-[[nodiscard]] inline bool binary_request_has_required_authority(std::string_view scheme, std::string_view path, bool has_authority_or_host) noexcept {
-    return has_authority_or_host || path == "*" || !is_http_request_scheme(scheme);
+// RFC 9114 §4.3.1 requires an authority or Host even for OPTIONS *.
+[[nodiscard]] inline bool binary_request_has_required_authority(http_protocol_version version, std::string_view scheme, std::string_view path, bool has_authority_or_host) noexcept {
+    return has_authority_or_host || (version == http_protocol_version::http2 && path == "*") || !is_http_request_scheme(scheme);
 }
 
 // HTTP(S) already uses Host syntax; other schemes can contain URI userinfo.
@@ -108,10 +109,9 @@ struct binary_trailer_decoder final {
             return false;
         }
         const auto field = parse_binary_field_name(name);
-        if (!field || field->connection_specific() || !is_valid_http_header_value(value)) {
-            return false;
-        }
-        if (field->kind_ == http_field_kind::te && (receiver == http_connection_role::client || !is_valid_binary_http_te_field_value(value, http_field_list_role::recipient))) {
+        // The TE exception is for request headers, not trailers (RFC 9113
+        // §8.2.2, RFC 9114 §4.2, RFC 9110 §6.3).
+        if (!field || field->connection_specific() || field->kind_ == http_field_kind::te || !is_valid_http_header_value(value)) {
             return false;
         }
         const bool discard = receiver == http_connection_role::server ? forbidden_request_trailer(name, *field) : forbidden_response_trailer(name, *field);
@@ -157,9 +157,10 @@ class http_binary_field_section;
 // One synchronous submission. The WebSocket offer precedes application
 // fields on the wire, but each stays in its original owner's storage.
 struct binary_request_plan final {
-    explicit binary_request_plan(const http_request_head_view& request RUVIA_LIFETIMEBOUND, std::span<const http_header> offer = {}) noexcept :
+    binary_request_plan(const http_request_head_view& request RUVIA_LIFETIMEBOUND, http_protocol_version version, std::span<const http_header> offer = {}) noexcept :
         request_(request),
         offer_(offer),
+        version_(version),
         method_(classify_http_method(request.method_)),
         authority_(request.authority_ ? std::optional(request.authority_->view()) : std::nullopt) {}
 
@@ -173,6 +174,7 @@ struct binary_request_plan final {
 
     const http_request_head_view& request_;
     const std::span<const http_header> offer_;
+    const http_protocol_version version_;
     const http_known_method method_;
     std::optional<std::string_view> authority_;
     std::string_view protocol_;
@@ -309,12 +311,13 @@ class http_remote_content_state final {
 public:
     enum class delivery : std::uint8_t { content,
         discard,
-        metadata_only };
+        metadata_only,
+        headers_only };
 
     explicit constexpr http_remote_content_state(std::optional<std::uint64_t> length = std::nullopt, delivery mode = delivery::content) noexcept :
-        limit_(mode == delivery::metadata_only ? 0 : length.value_or((std::numeric_limits<std::uint64_t>::max)())),
+        limit_(has_content(mode) ? length.value_or((std::numeric_limits<std::uint64_t>::max)()) : 0),
         mode_(mode),
-        exact_(mode != delivery::metadata_only && length.has_value()) {}
+        exact_(has_content(mode) && length.has_value()) {}
 
     [[nodiscard]] binary_data_delivery account(std::size_t bytes) noexcept {
         if (bytes > limit_ - received_) {
@@ -332,7 +335,11 @@ public:
     }
 
     [[nodiscard]] constexpr http_message_content_semantics message_content_semantics() const noexcept {
-        return mode_ == delivery::metadata_only ? http_message_content_semantics::metadata_only : http_message_content_semantics::content;
+        return has_content(mode_) ? http_message_content_semantics::content : http_message_content_semantics::metadata_only;
+    }
+
+    [[nodiscard]] constexpr bool can_receive_trailers() const noexcept {
+        return mode_ != delivery::headers_only && terminal_length_valid();
     }
 
     [[nodiscard]] constexpr bool can_deliver_more() const noexcept {
@@ -344,6 +351,10 @@ public:
     }
 
 private:
+    [[nodiscard]] static constexpr bool has_content(delivery mode) noexcept {
+        return mode == delivery::content || mode == delivery::discard;
+    }
+
     std::uint64_t limit_;
     std::uint64_t received_{0};
     delivery mode_;
@@ -431,7 +442,9 @@ public:
         using delivery = http_remote_content_state::delivery;
         auto mode = delivery::content;
         if (content_semantics_ == http_response_content_semantics::without_content) {
-            mode = delivery::metadata_only;
+            // Unlike HEAD alone, 204 and 304 also prohibit a trailer section
+            // (RFC 9110 §§15.3.5, 15.4.5).
+            mode = status_->status() == http_status::no_content || status_->status() == http_status::not_modified ? delivery::headers_only : delivery::metadata_only;
         } else if (content_semantics_ == http_response_content_semantics::with_content && status_->status() == http_status::reset_content) {
             mode = delivery::discard;
         }

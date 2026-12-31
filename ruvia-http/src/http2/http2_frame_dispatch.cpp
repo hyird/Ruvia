@@ -208,6 +208,11 @@ int http2_engine::on_frame_recv(const nghttp2_frame& frame) {
             const bool end_stream = (frame.hd.flags & NGHTTP2_FLAG_END_STREAM) != 0;
             const auto content_bytes = frame.hd.length - frame.data.padlen;
             if (content_bytes == 0 && !end_stream) {
+                // nghttp2 skips the chunk callback for empty and padding-only
+                // DATA. Even these frames require a final head (RFC 9113 §8.1).
+                if (const auto* stream = streams_.find(frame.hd.stream_id); stream != nullptr && !stream->is_aborted() && !stream->message_.received_head()) {
+                    reset_stream_for_peer_error(stream->id(), http2_error_code::protocol_error);
+                }
                 if (frame.hd.length != 0) {
                     charge_non_progress_frame();
                 }

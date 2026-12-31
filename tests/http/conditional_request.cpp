@@ -108,6 +108,12 @@ TEST(RuviaHttpPublicApi, conditional_dates_cover_all_formats_posix_bounds_and_le
         }
     }
 
+    // An inconsistent weekday makes a condition invalid, not a cache hit or a failed write.
+    for (const auto date : {"Mon, 06 Nov 1994 08:49:37 GMT", "Mon Nov  6 08:49:37 1994", "Monday, 06-Nov-94 08:49:37 GMT"}) {
+        EXPECT_EQ(status_for("GET", {{"If-Modified-Since", date}}, {.last_modified_ = kCanonicalTime}, date_opts), http_status::ok);
+        EXPECT_EQ(status_for("PUT", {{"If-Unmodified-Since", date}}, {.last_modified_ = kCanonicalTime + 1}, date_opts), http_status::ok);
+    }
+
     constexpr std::pair<const char*, std::int64_t> boundaries[]{{"Wed, 31 Dec 1969 23:59:59 GMT", -1}, {"Thu, 01 Jan 1970 00:00:00 GMT", 0}, {"Tue, 19 Jan 2038 03:14:08 GMT", 2'147'483'648}};
     for (const auto& [date, seconds] : boundaries) {
         if (!std::in_range<std::time_t>(seconds)) {

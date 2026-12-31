@@ -266,7 +266,7 @@ TEST(Ruvia, http1_client_request_preparation_field_ownership_and_syntax) {
         EXPECT_EQ(prepare_error({.method_ = "POST", .headers_ = hdr, .content_ = http_request_content_plan::bytes("payload")}), err) << name;
     }
 
-    for (const auto& [name, first, second] : {std::tuple<std::string_view, std::string_view, std::string_view>{"Access-Control-Request-Method", "GET", "POST"}, {"Authorization", "Bearer first", "Bearer second"}, {"Content-Type", "text/plain", "application/json"}, {"If-Modified-Since", "Sun, 06 Nov 1994 08:49:37 GMT", "Mon, 07 Nov 1994 08:49:37 GMT"}, {"If-Range", "\"first\"", "\"second\""}, {"If-Unmodified-Since", "Sun, 06 Nov 1994 08:49:37 GMT", "Mon, 07 Nov 1994 08:49:37 GMT"}, {"Origin", "https://first.test", "https://second.test"}, {"Range", "bytes=0-1", "bytes=2-3"}, {"Sec-WebSocket-Key", "first", "second"}, {"Sec-WebSocket-Version", "13", "12"}, {"User-Agent", "first/1", "second/2"}}) {
+    for (const auto& [name, first, second] : {std::tuple<std::string_view, std::string_view, std::string_view>{"Access-Control-Request-Method", "GET", "POST"}, {"Authorization", "Bearer first", "Bearer second"}, {"Content-Type", "text/plain", "application/json"}, {"If-Modified-Since", "Sun, 06 Nov 1994 08:49:37 GMT", "Mon, 07 Nov 1994 08:49:37 GMT"}, {"If-Range", "\"first\"", "\"second\""}, {"If-Unmodified-Since", "Sun, 06 Nov 1994 08:49:37 GMT", "Mon, 07 Nov 1994 08:49:37 GMT"}, {"Origin", "https://first.test", "https://second.test"}, {"Proxy-Authorization", "Bearer first", "Bearer second"}, {"Range", "bytes=0-1", "bytes=2-3"}, {"Sec-WebSocket-Key", "first", "second"}, {"Sec-WebSocket-Version", "13", "12"}, {"User-Agent", "first/1", "second/2"}}) {
         const http_header_view hdrs[] = {{name, first}, {name, second}};
         EXPECT_EQ(prepare_error({.headers_ = hdrs}), http1_client_request_prepare_error::invalid_header) << name;
     }
@@ -301,7 +301,9 @@ TEST(Ruvia, http1_client_request_preparation_hop_by_hop_and_te_contracts) {
     }
 
     const auto origin = http_origin_view(http_scheme::https, {.host_ = "example.test"});
-    const http_header_view valid_hop[] = {{"Connection", "keep-alive"}, {"Connection", "Upgrade, TE, X-Hop, Proxy-Authorization"}, {"Upgrade", "custom/1, websocket"}, {"TE", "trailers"}, {"X-Hop", "value"}, {"X-Forwarded-For", "192.0.2.1"}};
+    const http_header_view keep_alive[] = {{"Keep-Alive", "timeout=5"}};
+    EXPECT_EQ(prepare_error({.headers_ = keep_alive}), http1_client_request_prepare_error::invalid_connection);
+    const http_header_view valid_hop[] = {keep_alive[0], {"Connection", "keep-alive"}, {"Connection", "Upgrade, TE, X-Hop, Proxy-Authorization"}, {"Upgrade", "custom/1, websocket"}, {"TE", "trailers"}, {"X-Hop", "value"}, {"X-Forwarded-For", "192.0.2.1"}};
     EXPECT_TRUE(std::holds_alternative<prepared_http1_client_request>(prepared_fixture(origin, {.headers_ = valid_hop}).result_));
 
     const auto prep_te = [&](std::string_view value) -> std::optional<http1_client_request_prepare_error> {
@@ -599,7 +601,12 @@ TEST(Ruvia, http_client_redirect_resolution_rfc3986_and_validation) {
         check_resolved_target(rfc_origin, base, ref, target);
     }
     check_resolved_redirect(rfc_origin, base, "//g", {http_scheme::http, "g", 80, "/", true});
-    check_redirect_failure(rfc_origin, base, "g:h", http_client_redirect_resolution_error::unsupported_scheme);
+    for (const std::string_view location : {"g:h", "foo:", "file:///path", "custom://user:pw@[::1]:123456/x?"}) {
+        check_redirect_failure(rfc_origin, base, location, http_client_redirect_resolution_error::unsupported_scheme);
+    }
+    for (const std::string_view location : {"custom://[broken/path", "urn:example:%zz", "custom:/path?q=%", "custom://host:nan/"}) {
+        check_redirect_failure(rfc_origin, base, location, http_client_redirect_resolution_error::invalid_location);
+    }
     check_redirect_failure(rfc_origin, base, "http:g", http_client_redirect_resolution_error::invalid_location);
 
     const auto origin = http_origin_view(http_scheme::http, {.host_ = "example.com"});
@@ -734,6 +741,11 @@ TEST(Ruvia, http1_streaming_request_declares_and_validates_trailers) {
     EXPECT_TRUE(writer.plan_finish(finish_buf, valid_trailer).has_value());
 
     EXPECT_EQ(std::get<http1_client_request_prepare_error>(prepare_http1_client_request(origin, {.method_ = "POST", .headers_ = declared, .content_ = http_request_content_plan::streaming(3)}, head)), http1_client_request_prepare_error::trailer_requires_chunked_content);
+    const http_header_view empty_decl[] = {{"Trailer", ""}};
+    const auto fixed = prepare_http1_client_request(origin, {.method_ = "POST", .headers_ = empty_decl, .content_ = http_request_content_plan::streaming(3)}, head);
+    const auto* fixed_request = std::get_if<prepared_http1_client_request>(&fixed);
+    ASSERT_NE(fixed_request, nullptr);
+    EXPECT_EQ(fixed_request->head(), "POST / HTTP/1.1\r\nHost: example.com\r\nTrailer: \r\nContent-Length: 3\r\n\r\n");
     const http_header_view forbidden_decl[] = {{"Trailer", "Content-Length"}};
     EXPECT_EQ(std::get<http1_client_request_prepare_error>(prepare_http1_client_request(origin, {.method_ = "POST", .headers_ = forbidden_decl, .content_ = http_request_content_plan::streaming()}, head)), http1_client_request_prepare_error::invalid_header);
 }

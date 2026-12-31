@@ -584,7 +584,10 @@ bool analyze_http1_client_request_field(http_header_view header, const http_fiel
         ++facts.upgrade_field_count_;
     } else if (kind == detail::http_field_kind::te) {
         facts.has_te_ = true;
-    } else if (kind == detail::http_field_kind::trailer) {
+    } else if (field.response_bit_ == response_header_keep_alive) {
+        facts.has_keep_alive_ = true;
+    } else if (kind == detail::http_field_kind::trailer && !http_trim_ows(value).empty()) {
+        // An empty #field-name list declares no trailers (RFC 9110 §6.6.2).
         facts.has_trailer_ = true;
     }
 
@@ -602,6 +605,10 @@ bool finish_http1_client_request_fields(const http1_client_request_field_facts& 
     }
     if (facts.has_te_ && !facts.connection_options_.te()) {
         error = http1_client_request_prepare_error::te_connection_option_required;
+        return false;
+    }
+    if (facts.has_keep_alive_ && !facts.connection_options_.keep_alive()) {
+        error = http1_client_request_prepare_error::invalid_connection;
         return false;
     }
     return true;

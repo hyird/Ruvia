@@ -16,6 +16,25 @@
 namespace ruvia {
 namespace {
 
+// RFC 7838 §3 requires a unique wire spelling. The ALPN length bound
+// (RFC 7301 §3.1) applies to decoded octets, not the token's wire size.
+[[nodiscard]] bool valid_alt_svc_protocol_id(std::string_view token) noexcept {
+    std::size_t octets = 0;
+    for (std::size_t i = 0; i < token.size(); ++i) {
+        if (++octets > 255 || !is_http_token_char(static_cast<unsigned char>(token[i]))) {
+            return false;
+        }
+        if (token[i] == '%') {
+            const auto byte = decode_percent_byte(token, i);
+            if (!byte || token[i + 1] >= 'a' || token[i + 2] >= 'a' || (*byte != '%' && is_http_token_char(*byte))) {
+                return false;
+            }
+            i += 2;
+        }
+    }
+    return octets != 0;
+}
+
 [[nodiscard]] std::string_view alt_svc_authority_text(std::string_view field, std::string& decoded) {
     if (field.find('\\') == std::string_view::npos) {
         return is_http_quoted_string(field) ? field.substr(1, field.size() - 2) : std::string_view{};
@@ -84,17 +103,13 @@ void parse_alt_svc_field_into(std::string_view field_value, http_alt_svc_list& r
         }
         const auto first_semi = http_find_unquoted_delimiter(member, 0, ';');
         const auto alternative = http_trim_ows(member.substr(0, first_semi));
-        const auto params_tail = first_semi < member.size() ? member.substr(first_semi + 1) : std::string_view{};
         const auto equals = alternative.find('=');
-        if (equals == std::string_view::npos) {
-            return true;
-        }
-        const auto protocol_id = http_trim_ows(alternative.substr(0, equals));
-        if (!is_valid_http_header_name(protocol_id) || !is_valid_url_encoding(protocol_id)) {
+        const auto protocol_id = alternative.substr(0, equals);
+        if (equals == std::string_view::npos || !valid_alt_svc_protocol_id(protocol_id)) {
             return true;
         }
         std::string decoded;
-        const auto authority = alt_svc_authority_text(http_trim_ows(alternative.substr(equals + 1)), decoded);
+        const auto authority = alt_svc_authority_text(alternative.substr(equals + 1), decoded);
         if (authority.empty()) {
             return true;
         }
@@ -115,40 +130,32 @@ void parse_alt_svc_field_into(std::string_view field_value, http_alt_svc_list& r
             advertised_host = parsed_authority->host();
         }
         std::uint64_t age = http_alt_svc_default_max_age;
-        bool valid = true;
         bool age_seen = false;
         bool persist = false;
-        std::size_t param_start = 0;
-        while (param_start < params_tail.size()) {
-            const auto param_end = param_start + http_find_unquoted_delimiter(params_tail.substr(param_start), 0, ';');
-            const auto parameter = http_trim_ows(params_tail.substr(param_start, param_end - param_start));
+        const bool valid = http_all_parameters(member.substr(first_semi), [&](std::string_view parameter) {
             const auto separator = parameter.find('=');
-            if (separator != std::string_view::npos) {
-                const auto param_name = http_trim_ows(parameter.substr(0, separator));
-                const auto param_value = http_trim_ows(parameter.substr(separator + 1));
-                if (http_ascii_equals_ignore_case(param_name, "ma")) {
-                    if (age_seen) {
-                        valid = false;
-                        break;
-                    }
-                    age_seen = true;
-                    const auto seconds = parse_alt_svc_max_age(param_value);
-                    if (!seconds) {
-                        valid = false;
-                        break;
-                    }
-                    age = *seconds;
-                } else if (http_ascii_equals_ignore_case(param_name, "persist")) {
-                    if (is_alt_svc_persist_one(param_value)) {
-                        persist = true;
-                    }
+            const auto name = parameter.substr(0, separator);
+            if (separator == std::string_view::npos || !is_valid_http_header_name(name)) {
+                return false;
+            }
+            const auto param_value = parameter.substr(separator + 1);
+            if (http_ascii_equals_ignore_case(name, "ma")) {
+                if (age_seen) {
+                    return false;
                 }
+                const auto seconds = parse_alt_svc_max_age(param_value);
+                if (!seconds) {
+                    return false;
+                }
+                age_seen = true;
+                age = *seconds;
+            } else if (!is_http_token_or_quoted_string(param_value)) {
+                return false;
+            } else if (http_ascii_equals_ignore_case(name, "persist") && is_alt_svc_persist_one(param_value)) {
+                persist = true;
             }
-            if (param_end == params_tail.size()) {
-                break;
-            }
-            param_start = param_end + 1;
-        }
+            return true;
+        });
         if (!valid) {
             return true;
         }

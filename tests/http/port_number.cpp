@@ -69,7 +69,8 @@ TEST(Ruvia, checked_integer_scalars_and_origin_authority_port_rules) {
     EXPECT_EQ(ruvia::format_http_origin(ruvia::http_origin_view("https://example.test:443")), "https://example.test");
     EXPECT_EQ(ruvia::http_origin_view("HTTP://EXAMPLE.TEST:80"), ruvia::http_origin_view(ruvia::http_scheme::http, {.host_ = "example.test"}));
     EXPECT_FALSE(ruvia::http_origin_view::try_parse("https://example.test/path").has_value());
-    EXPECT_FALSE(ruvia::http_origin_view::try_parse("https://example.test:").has_value());
+    EXPECT_EQ(ruvia::http_origin_view::try_parse("http://example.test:"), ruvia::http_origin_view("http://example.test:80"));
+    EXPECT_EQ(ruvia::http_origin_view::try_parse("https://[::1]:"), ruvia::http_origin_view("https://[::1]:443"));
 
     const auto absent = ruvia::parse_http_authority("[::1]");
     const auto empty = ruvia::parse_http_authority("[::1]:");
@@ -128,6 +129,11 @@ TEST(RuviaHttp, host_port_split_and_authority_syntax) {
     for (const std::string_view text : {"example.test:65536", "example.test:+80", "[::1%2]:80", "[::1%252]:80", "user@example.test", "[]", "[v.a]", "[::1]:80:90"}) {
         EXPECT_FALSE(ruvia::parse_http_authority(text)) << text;
     }
+}
+
+TEST(RuviaHttp, url_normalization_folds_unreserved_host_escapes_before_removing_root_dot) {
+    EXPECT_EQ(ruvia::normalize_http_url("HTTPS://%45XAMPLE%2etest%2E:00443/P%41th?q=%2f#%61"), "https://example.test/P%41th?q=%2f#%61");
+    EXPECT_EQ(ruvia::normalize_http_url("http://A%2fb%21%2E", {.strip_trailing_host_dot_ = false}), "http://a%2Fb%21./");
 }
 
 TEST(RuviaHttp, full_url_decomposition_and_target_policies) {

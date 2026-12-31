@@ -442,19 +442,18 @@ std::optional<std::string> normalize_http_url(std::string_view value, http_url_n
     const auto scheme = http_ascii_lowercase(parsed->scheme());
     const std::uint16_t default_port = (scheme == "https" || scheme == "wss") ? 443U : 80U;
 
-    auto host = http_ascii_lowercase(parsed->authority().host());
-    if (options.strip_trailing_host_dot_ && !host.empty() && host.back() == '.' && host.front() != '[') {
-        host.pop_back();
-        if (host.empty()) {
-            return std::nullopt;
-        }
-    }
-
     std::string result;
     result.reserve(value.size() + 2U);
     result.append(scheme);
     result.append("://");
-    result.append(host);
+    const auto host_begin = result.size();
+    detail::append_normalized_uri_host(parsed->authority().host(), result);
+    if (options.strip_trailing_host_dot_ && result.back() == '.') {
+        result.pop_back();
+        if (result.size() == host_begin) {
+            return std::nullopt;
+        }
+    }
     if (const auto port = parsed->authority().port(); port.has_value() && (!options.strip_default_port_ || port->value() != default_port)) {
         result.push_back(':');
         append_decimal(result, port->value());

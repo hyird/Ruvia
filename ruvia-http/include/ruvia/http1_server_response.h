@@ -192,7 +192,8 @@ private:
 // a message rule or the head size bound, before touching `head`. The plan owns
 // framing: an application Transfer-Encoding is accepted only as exactly
 // `chunked` (OWS and ASCII case aside) and is replaced by the plan's framing;
-// any other value returns invalid_message.
+// any other value returns invalid_message. A 101 or 426 must still advertise
+// an Upgrade protocol at serialization; a 101 cannot also signal close.
 [[nodiscard]] tl::expected<void, http_response_head_error> append_http1_response_head(const http_response& response, http_response_head_buffer& head, const http1_response_head_plan& plan, std::optional<std::time_t> generated_date = std::nullopt);
 
 // Append only field lines; chunk delimiters belong to the caller. Inputs may
@@ -335,8 +336,8 @@ private:
 enum class http1_connection_close_field_policy : std::uint8_t { close_only,
     preserve_upgrade };
 
-// A runtime close verdict dominates keep-alive. Collapse repeated fields
-// after the socket lifecycle is decided, while preserving the Upgrade
+// A runtime close verdict removes Keep-Alive. Collapse repeated Connection
+// fields after the socket lifecycle is decided, while preserving the Upgrade
 // option required by any retained Upgrade field and any custom hop-by-hop
 // field names declared in Connection (RFC 9110 section 7.6.1).
 void mark_http1_connection_close(http_response& response, http1_connection_close_field_policy field_policy = http1_connection_close_field_policy::close_only);
@@ -346,7 +347,8 @@ class prepared_http1_response_stream;
 // Commit response-side HTTP/1 persistence after the runtime has folded in
 // request-body completion and server policy. This is the sole protocol mutation:
 // it honors an application-provided Connection: close and emits the version-
-// appropriate Connection field. Success retains the exact request version for
+// appropriate Connection field, including any required Keep-Alive and Upgrade
+// options. Success retains the exact request version for
 // head serialization; a head this endpoint cannot send (for example a 426
 // without an Upgrade protocol, or a Transfer-Encoding other than exactly
 // `chunked`) returns http_response_head_error::invalid_message before the

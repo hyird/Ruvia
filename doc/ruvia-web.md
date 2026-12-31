@@ -3805,7 +3805,7 @@ ruvia::app().install(ruvia::use_http_client({
 
 | 声明 | 说明 |
 | --- | --- |
-| `using http_client_informational_callback = move_only_function<task<void>(http_status_code, const http_header_block&, stop_token)>` | **回调三要素**：由单次请求选项独占持有；在所属 Worker 事件循环线程上按线序每收到一个 `1xx` 中间响应（升级成功消耗的 `101` 除外）协程调用一次，重定向各跳共享同一回调直至最终响应头到达；字段借用至回调完成，异常使交换失败，总截止期不因回调暂停。回调挂起时取消或超时，即使已收到最终响应头也不交付该响应 |
+| `using http_client_informational_callback = move_only_function<task<void>(http_status_code, const http_header_block&, stop_token)>` | **回调三要素**：由单次请求选项独占持有；在所属 Worker 事件循环线程上按线序每收到一个 `1xx` 中间响应（升级成功消耗的 `101` 除外）协程调用一次，重定向各跳共享同一回调。HTTP/1 临时响应带 `Connection: close` 时，先停止上传并关闭传输，仍交付该回调；回调正常完成后，因缺少最终响应返回 `http_client_errc::io_error`。字段借用至回调完成，异常使交换失败，总截止期不因回调暂停。回调挂起时取消或超时，即使已收到最终响应头也不交付该响应 |
 | `using http_client_address_validator = move_only_function<bool(const ip_address&, port_number) const>` | **回调三要素**：经 `http_client_config::address_validator_` 的 `std::shared_ptr` 跨连接池共享持有；在所属 Worker 事件循环线程上对每次 DNS 解析结果与字面量拨号候选在建连前同步持续调用（多 Worker 共享同一目标时须线程安全） |
 | `using http_client_redirect_observer = move_only_function<bool(const http_client_redirect_hop&)>` | **回调三要素**：由单次请求独占持有；在所属 Worker 事件循环线程上于每跳跟随前同步调用一次，返回 `false` 停止跟随并返回当前重定向响应 |
 | `using http_client_async_redirect_observer = move_only_function<task<bool>(const http_client_redirect_hop&, stop_token)>` | 异步重定向观察，持有者、Worker 线程上下文与每跳单次调用语义同上 |

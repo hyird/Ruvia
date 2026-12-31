@@ -224,7 +224,7 @@ struct targeted_cache_control_selection final {
 [[nodiscard]] cache_control parse_cache_control(const http_header_range_view& headers) noexcept;
 
 // RFC 9213 Targeted HTTP Cache Control (e.g. CDN-Cache-Control).
-// Parses an RFC 8941 Structured Field Dictionary of cache directives; returns
+// Parses an RFC 9651 Structured Field Dictionary of cache directives; returns
 // std::nullopt when absent, empty, or syntactically invalid per RFC 9213 §2.1.
 [[nodiscard]] std::optional<cache_control> parse_targeted_cache_control(std::string_view value) noexcept;
 [[nodiscard]] std::optional<cache_control> parse_targeted_cache_control(const http_header_range_view& headers, std::string_view header_name = "CDN-Cache-Control");

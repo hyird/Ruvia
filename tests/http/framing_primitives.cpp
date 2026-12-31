@@ -190,6 +190,22 @@ TEST(RuviaHttpPrimitives, quic_varint_and_websocket_frame_primitives) {
     EXPECT_EQ(ruvia::encode_quic_varint(buf, ruvia::quic_varint_max + 1).error(), ruvia::quic_varint_error::value_out_of_range);
 
     std::array<std::byte, ruvia::websocket_max_frame_header_bytes> hdr{};
+    constexpr auto binary = static_cast<std::uint8_t>(ruvia::websocket_frame_kind::binary);
+    constexpr auto ping = static_cast<std::uint8_t>(ruvia::websocket_frame_kind::ping);
+    if constexpr (std::numeric_limits<std::size_t>::digits >= 64) {
+        constexpr auto too_large = std::uint64_t{1} << 63;
+        ASSERT_EQ(ruvia::encode_websocket_frame_header(hdr, binary, too_large - 1, {}), 10U);
+        EXPECT_EQ(hdr[2], std::byte{0x7f});
+        const auto before = hdr;
+        EXPECT_EQ(ruvia::encode_websocket_frame_header(hdr, binary, too_large, {}), 0U);
+        EXPECT_EQ(hdr, before);
+    }
+    EXPECT_EQ(ruvia::encode_websocket_frame_header(hdr, ping, 125, {}), 2U);
+    EXPECT_EQ(ruvia::encode_websocket_frame_header(hdr, ping, 126, {}), 0U);
+    EXPECT_EQ(ruvia::encode_websocket_frame_header(hdr, ping, 0, {.final_ = false}), 0U);
+    EXPECT_EQ(ruvia::encode_websocket_frame_header(hdr, ping, 0, {.rsv1_ = true}), 0U);
+    EXPECT_EQ(ruvia::encode_websocket_frame_header(hdr, 0, 1, {.rsv1_ = true}), 0U);
+    EXPECT_EQ(ruvia::encode_websocket_frame_header(hdr, 0x3, 1, {}), 0U);
     const std::string payload = "hello-masked-websocket-frame-payload-exceeding-16-bytes!";
     const std::array<std::byte, 4> mask{std::byte{0x12}, std::byte{0x34}, std::byte{0x56}, std::byte{0x78}};
     const auto hlen = ruvia::encode_websocket_frame_header(hdr, static_cast<std::uint8_t>(ruvia::websocket_frame_kind::text), payload.size(), {.final_ = true, .rsv1_ = false, .masking_ = ruvia::websocket_frame_masking::masked});
@@ -276,6 +292,15 @@ TEST(RuviaHttpPrimitives, http_framing_syntax_connect_and_alt_svc_primitives) {
         const auto& a = parsed.entries_[i];
         EXPECT_TRUE(a.protocol_id_ == proto && a.host_ == host && a.port_.value() == port && a.max_age_ == ma && a.persist_ == persist);
     }
+    const auto canonical = ruvia::parse_http_alt_svc(R"(p%25%2F=":443", %68%33=":1", h%2f=":2", %aF=":3", h3 =":4", h3= ":5", h3=":6"; flag, h3=":7"; ma =60, h3=":8"; x=bad value, h3=":9";, h3=":10" ; ext="x;y"; ma=60)");
+    ASSERT_EQ(canonical.entries_.size(), 2U);
+    EXPECT_EQ(canonical.entries_[0].protocol_id_, "p%25%2F");
+    EXPECT_EQ(canonical.entries_[1].port_.value(), 10U);
+    EXPECT_EQ(canonical.entries_[1].max_age_, 60U);
+    const auto max_id = std::string(254, 'a') + "%FF";
+    const auto bounded = ruvia::parse_http_alt_svc(max_id + R"(=":443", )" + max_id + R"(b=":444")");
+    ASSERT_EQ(bounded.entries_.size(), 1U);
+    EXPECT_EQ(bounded.entries_.front().protocol_id_, max_id);
     const auto cleared = ruvia::parse_http_alt_svc(R"(h3=":443", clear)"), wrong_case = ruvia::parse_http_alt_svc("CLEAR");
     const auto multi = ruvia::parse_http_alt_svc(std::array{ruvia::http_header_view{"Alt-Svc", R"(h3=":443"; ma=3600)"}, ruvia::http_header_view{"alt-svc", "clear"}});
     EXPECT_TRUE(cleared.present_ && cleared.clear_ && cleared.entries_.empty() && wrong_case.present_ && !wrong_case.clear_ && wrong_case.entries_.empty() && multi.present_ && multi.clear_ && multi.entries_.empty());

@@ -655,7 +655,7 @@ TEST(Ruvia, http1_client_trailer_and_auxiliary_metadata_preserve_framing) {
     }
 
     for (const std::string_view status_line : {"HTTP/1.1 100 Continue\r\n", "HTTP/1.1 103 Early Hints\r\n"}) {
-        std::string head = std::string(status_line) + "Content-Length: ignored\r\nTransfer-Encoding: ignored\r\nTrailer: Content-Length, Bad Field\r\nTE: trailers\r\nUpgrade: websocket\r\nContent-Type: text/plain\r\nContent-Type: application/json\r\nServer: first\r\nServer: second\r\n\r\n";
+        const std::string head = std::string(status_line) + "Content-Length: ignored\r\nTransfer-Encoding: ignored\r\nTrailer: Content-Length, Bad Field\r\nTE: trailers\r\nUpgrade: websocket\r\nContent-Type: text/plain\r\nContent-Type: application/json\r\nServer: first\r\nServer: second\r\n\r\n";
         const std::string wire = head + std::string(following_get_response);
         auto parser = https_parser({});
         std::size_t consumed = 0;
@@ -663,9 +663,6 @@ TEST(Ruvia, http1_client_trailer_and_auxiliary_metadata_preserve_framing) {
         ASSERT_TRUE(interim.plan().informational() && interim.plan().close_policy() == http1_close_policy::allow_reuse && consumed == head.size() && interim.head().headers().size() == 9U);
         const auto fin = parse_ok(parser, std::string_view(wire).substr(consumed));
         EXPECT_TRUE(require_known_length(fin.plan()).content_length() == 2U && fin.plan().close_policy() == http1_close_policy::allow_reuse);
-        head.insert(head.size() - 2, "Connection: close\r\n");
-        const auto closing = plan_of("GET", head);
-        EXPECT_TRUE(closing.informational() && closing.close_policy() == http1_close_policy::allow_reuse);
     }
 }
 
@@ -740,16 +737,16 @@ TEST(Ruvia, http_client_informational_chains_and_closing_1xx_handling) {
     EXPECT_TRUE(fin.head().status().value() == 200U && require_known_length(fin.plan()).content_length() == 3U && final_wire.substr(consumed) == "abcNEXT" && !fin.plan().request_content_signal());
     EXPECT_THROW((void)long_p.parse({}), std::exception);
 
-    // Connection: close on 1xx is metadata only; final response or request close decides persistence.
-    auto get_p = https_parser({.method_ = "GET"});
-    const auto g103 = parse_plan(get_p, "HTTP/1.1 103 Early Hints\r\nConnection: close\r\n\r\n");
-    const auto g200 = parse_plan(get_p, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-    EXPECT_TRUE(g103.informational() && g103.close_policy() == http1_close_policy::allow_reuse && has_framing(g200, http1_framing_kind::known_length) && g200.close_policy() == http1_close_policy::allow_reuse);
-
-    auto post_p = https_parser(expect_post);
-    EXPECT_EQ(parse_plan(post_p, "HTTP/1.1 100 Continue\r\nConnection: close\r\n\r\n").request_content_signal(), http_client_request_content_signal::continue_);
-    auto hints_p = https_parser(expect_post);
-    EXPECT_FALSE(parse_plan(hints_p, "HTTP/1.1 103 Early Hints\r\nConnection: close\r\n\r\n").request_content_signal());
+    // A closing interim head stops the exchange at its own boundary, even
+    // when a 100 would otherwise release the pending request content.
+    for (const std::string_view interim : {"HTTP/1.1 100 Continue\r\nConnection: close\r\n\r\n", "HTTP/1.1 103 Early Hints\r\nConnection: keep-alive\r\nConnection: ClOsE\r\n\r\n"}) {
+        auto parser = https_parser(expect_post);
+        const auto closing = parse_plan(parser, std::string(interim) + std::string(fin_head), &consumed);
+        EXPECT_TRUE(closing.informational() && consumed == interim.size() && closing.close_policy() == http1_close_policy::close_after_response);
+        EXPECT_EQ(closing.request_content_signal(), http_client_request_content_signal::exchange_complete);
+        EXPECT_EQ(parser.state(), ruvia::codec_state::finished);
+        EXPECT_THROW((void)parser.parse(fin_head), std::logic_error);
+    }
 
     auto req_close_p = https_parser({.method_ = "GET"}, {.close_policy_ = http1_close_policy::close_after_response});
     EXPECT_EQ(parse_plan(req_close_p, "HTTP/1.1 103 Early Hints\r\n\r\n").close_policy(), http1_close_policy::allow_reuse);

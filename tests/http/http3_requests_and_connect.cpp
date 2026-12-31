@@ -335,6 +335,24 @@ TEST(Ruvia, http3_request_head_plans_expectations_and_enforces_field_count_limit
     }
 }
 
+TEST(Ruvia, http3_http_targets_require_authority_or_nonempty_host_even_for_asterisk) {
+    http3_peers peers;
+    constexpr std::array empty_host{ruvia::http_header_view{"Host", ""}};
+    constexpr std::array host{ruvia::http_header_view{"Host", "example.test"}};
+    ruvia::http_request_head_view options{.method_ = "OPTIONS", .target_ = "*"};
+    EXPECT_EQ(peers.client_.submit_request_head(0, options), ruvia::http_submit_status::invalid_message);
+    options.headers_ = empty_host;
+    EXPECT_EQ(peers.client_.submit_request_head(0, options), ruvia::http_submit_status::invalid_message);
+    options.headers_ = host;
+    const auto asterisk = peers.deliver_request_head(0, options);
+    ASSERT_TRUE(asterisk);
+    EXPECT_EQ(asterisk->path(), "*");
+    EXPECT_EQ(asterisk->authority(), "example.test");
+    const auto regular = peers.deliver_request_head(4, {.headers_ = host});
+    ASSERT_TRUE(regular);
+    EXPECT_EQ(regular->authority(), "example.test");
+}
+
 TEST(Ruvia, http3_regular_request_submission_rejects_invalid_heads_without_consuming_stream_ids) {
     http3_peers peers;
     constexpr std::array forbidden{ruvia::http_header_view{"Connection", "close"}};

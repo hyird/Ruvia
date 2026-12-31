@@ -252,17 +252,17 @@ http1_client_response_parse_result http1_client_response_parser::parse(std::stri
     detail::http_client_response_head_access::content_length(head, parsed_value.content_length_.value());
     parsed_value.copy_fields(field_section, detail::http_client_response_head_access::headers(head));
 
-    auto result_value = detail::http1_client_response_parse_result_access::parsed(std::move(head), std::move(plan), header_bytes);
-    if (parsed_value.status_code_.is_informational() && parsed_value.protocol_version_ == http_protocol_version::http10 && parsed_value.saw_transfer_encoding_) {
-        interim_faulty_framing_ = true;
-    }
-    if (parsed_value.status_code_ == http_status::continue_) {
-        request_content_phase_ = receive_continue(request_content_phase_);
-    }
-    if (parsed_value.status_code_ == http_status::switching_protocols || parsed_value.status_code_.is_final()) {
+    if (!plan.informational() || plan.close_policy() == http1_close_policy::close_after_response) {
         state_ = codec_state::finished;
+    } else {
+        if (parsed_value.protocol_version_ == http_protocol_version::http10 && parsed_value.saw_transfer_encoding_) {
+            interim_faulty_framing_ = true;
+        }
+        if (parsed_value.status_code_ == http_status::continue_) {
+            request_content_phase_ = receive_continue(request_content_phase_);
+        }
     }
-    return result_value;
+    return detail::http1_client_response_parse_result_access::parsed(std::move(head), std::move(plan), header_bytes);
 }
 
 void http1_client_response_parser::release_request_content() noexcept {
@@ -536,8 +536,8 @@ namespace {
 struct http1_client_response_plan_access final {
     using request_content_signal_type = std::optional<http_client_request_content_signal>;
 
-    [[nodiscard]] static http1_client_response_plan informational(request_content_signal_type request_content_signal) noexcept {
-        return http1_client_response_plan(http1_client_response_plan::informational_type{}, http1_close_policy::allow_reuse, request_content_signal);
+    [[nodiscard]] static http1_client_response_plan informational(http1_close_policy close_policy, request_content_signal_type request_content_signal) noexcept {
+        return http1_client_response_plan(http1_client_response_plan::informational_type{}, close_policy, request_content_signal);
     }
 
     [[nodiscard]] static http1_client_response_plan framed(http1_message_framing framing, http1_close_policy close_policy, request_content_signal_type request_content_signal, bool discards_content) noexcept {
@@ -565,10 +565,10 @@ http1_client_response_planning_result_type plan_http1_client_response(const http
         return http1_client_response_plan_access::protocol_upgrade();
     }
     if (content_semantics == http_response_content_semantics::informational) {
-        // A 1xx never ends the exchange or cancels request content, so it cannot
-        // close the connection either; the final response alone decides that
-        // (RFC 9110 Section 15.2).
-        return http1_client_response_plan_access::informational(resolve_request_content_signal(request_content_phase, response.status_code_, false));
+        // RFC 9112 §9.6: a close sent in the request takes effect after the
+        // final response, but a received close takes effect after this message.
+        const bool close = response.connection_options_.close();
+        return http1_client_response_plan_access::informational(close ? http1_close_policy::close_after_response : http1_close_policy::allow_reuse, resolve_request_content_signal(request_content_phase, response.status_code_, close));
     }
     if (content_semantics == http_response_content_semantics::connect_tunnel) {
         return http1_client_response_plan_access::connect_tunnel();

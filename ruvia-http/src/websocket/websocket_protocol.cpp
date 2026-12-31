@@ -268,6 +268,9 @@ public:
         };
         websocket_frame_header_bytes header{};
         const auto header_size = encode_websocket_frame_header(header, continuation ? std::uint8_t{0} : static_cast<std::uint8_t>(opcode), payload_value.size(), options);
+        if (header_size == 0) {
+            throw std::invalid_argument("invalid WebSocket output frame");
+        }
         const auto copied_size = borrow ? 0 : payload_value.size();
         auto additional_size = header_size + (masked ? mask.size() : 0);
         for (const auto size : {borrowed_output_.size(), copied_size}) {

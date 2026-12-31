@@ -320,9 +320,19 @@ task<http1_parsed_client_response_head> http1_client_exchange::receive_response_
             head_bytes = parse_result.consumed_bytes();
             co_return std::move(*parsed);
         }
+        const bool closing = parsed->plan().close_policy() == http1_close_policy::close_after_response;
         const auto content_signal = parsed->plan().request_content_signal();
         state_value.retain_informational(std::move(*parsed).take_head(), content_signal);
         read_buffer.consume(parse_result.consumed_bytes());
+        if (closing) {
+            // RFC 9112 §9.6: stop the wire now, even if the callback suspends.
+            // Full connection retirement would cancel that callback as well.
+            stop_inactivity();
+            if (auto* output = state_value.output()) {
+                output->stop();
+            }
+            connection_.transport_.close();
+        }
         if (state_value.has_informational_callback()) {
             if (shared_inactivity_armed_) {
                 deadlines_.suspend_read_inactivity();
@@ -335,6 +345,9 @@ task<http1_parsed_client_response_head> http1_client_exchange::receive_response_
                 deadlines_.on_read_progress(false);
                 restart_inactivity();
             }
+        }
+        if (closing) {
+            throw http_client_error(make_error_code(http_client_errc::io_error), "upstream closed before the final HTTP response head");
         }
     }
 }

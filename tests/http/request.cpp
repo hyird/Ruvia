@@ -961,6 +961,9 @@ TEST(Ruvia, http_date_formatting_parsing_and_boundaries) {
         EXPECT_EQ(parse_http_date(wire), std::time_t{784111777}) << wire;
     }
     EXPECT_TRUE(parse_http_date("Tue Feb 29 23:59:59 2000") == std::time_t{951868799} && !parse_http_date("not a date").has_value());
+    EXPECT_FALSE(parse_http_date("Sun, 31 Dec 1899 23:59:59 GMT"));
+    EXPECT_FALSE(parse_http_date("Sat, 31 Dec 2016 22:59:60 GMT"));
+    EXPECT_FALSE(parse_http_date("Sat, 31 Dec 2016 23:58:60 GMT"));
 
     // Signed 32-bit boundary (Y2038) and non-leap century 2100.
     for (const auto& [seconds, imf, asctime] : std::array<std::tuple<std::int64_t, std::string_view, std::string_view>, 3>{{{2'147'483'647, "Tue, 19 Jan 2038 03:14:07 GMT", "Tue Jan 19 03:14:07 2038"}, {2'147'483'648, "Tue, 19 Jan 2038 03:14:08 GMT", "Tue Jan 19 03:14:08 2038"}, {4'107'542'400, "Mon, 01 Mar 2100 00:00:00 GMT", "Mon Mar  1 00:00:00 2100"}}}) {

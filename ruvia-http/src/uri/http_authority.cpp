@@ -328,6 +328,18 @@ struct normalized_host_unit final {
 
 }  // namespace
 
+void append_normalized_uri_host(std::string_view host, std::string& output) {
+    std::size_t cursor = 0;
+    normalized_host_unit unit;
+    while (next_normalized_host_unit(host, cursor, unit)) {
+        if (unit.encoded_reserved_) {
+            append_percent_byte(output, unit.byte_);
+        } else {
+            output.push_back(static_cast<char>(unit.byte_));
+        }
+    }
+}
+
 std::uint64_t http_uri_host_hash(std::string_view host) noexcept {
     auto hash = fnv1a_offset_basis;
     if (host.starts_with('[')) {
@@ -510,7 +522,7 @@ std::optional<http_origin_view> http_origin_view::try_parse(borrowed_text text) 
     }
     const auto authority_text = value.substr(scheme_end + 3);
     const auto authority = parse_http_authority(authority_text);
-    if (!authority.has_value() || authority->port_kind() == http_authority_port_kind::empty) {
+    if (!authority.has_value()) {
         return std::nullopt;
     }
     const auto resolved_port = authority->effective_port(port_number(detail::http_scheme_default_port(scheme)));

@@ -1,6 +1,5 @@
 #include "ruvia/http_date.h"
 
-#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -89,28 +88,27 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     return 0;
 }
 
-[[nodiscard]] bool is_short_weekday(std::string_view value, bool ignore_case) noexcept {
-    return std::ranges::any_of(http_weekday_names, [value, ignore_case](std::string_view weekday) {
-        return http_date_text_equals(weekday, value, ignore_case);
-    });
-}
-
-[[nodiscard]] bool is_long_weekday(std::string_view value, bool ignore_case) noexcept {
-    constexpr std::array<std::string_view, 7> weekdays{"Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"};
-    return std::ranges::any_of(weekdays, [value, ignore_case](std::string_view weekday) {
-        return http_date_text_equals(weekday, value, ignore_case);
-    });
-}
-
-[[nodiscard]] std::optional<detail::parsed_http_date> make_parsed_http_date(int year, int month, int day, int hour, int minute, int second) noexcept {
-    if (const auto seconds = detail::http_civil_to_time_t(year, month, day, hour, minute, second)) {
-        return detail::parsed_http_date{.seconds_ = *seconds, .leap_second_ = second == 60};
+[[nodiscard]] std::optional<detail::parsed_http_date> make_parsed_http_date(int year, int month, int day, int hour, int minute, int second, std::string_view day_name, bool ignore_case, const std::array<std::string_view, 7>& weekdays = http_weekday_names) noexcept {
+    // RFC 9110 §5.6.7 imports the calendar semantics of RFC 5322 §3.3.
+    if (year < 1900 || (second == 60 && (hour != 23 || minute != 59))) {
+        return std::nullopt;
     }
-    return std::nullopt;
+    const auto time = detail::http_civil_to_time_t(year, month, day, hour, minute, second);
+    if (!time) {
+        return std::nullopt;
+    }
+    // Check the wire date, not the following midnight that :60 maps to.
+    using namespace std::chrono;
+    const sys_seconds instant{seconds{static_cast<seconds::rep>(*time)}};
+    const auto index = weekday{floor<days>(instant - seconds{second})}.c_encoding();
+    if (!http_date_text_equals(day_name, weekdays[index], ignore_case)) {
+        return std::nullopt;
+    }
+    return detail::parsed_http_date{.seconds_ = *time, .leap_second_ = second == 60};
 }
 
 [[nodiscard]] std::optional<detail::parsed_http_date> parse_imf_fixdate(std::string_view value, bool ignore_case) noexcept {
-    if (!is_short_weekday(value.substr(0, 3), ignore_case) || value[3] != ',' || value[4] != ' ' || value[7] != ' ' || value[11] != ' ' || value[16] != ' ' || value[19] != ':' || value[22] != ':' || value[25] != ' ' || !http_date_text_equals(value.substr(26, 3), "GMT", ignore_case)) {
+    if (value[3] != ',' || value[4] != ' ' || value[7] != ' ' || value[11] != ' ' || value[16] != ' ' || value[19] != ':' || value[22] != ':' || value[25] != ' ' || !http_date_text_equals(value.substr(26, 3), "GMT", ignore_case)) {
         return std::nullopt;
     }
     int day = 0;
@@ -122,11 +120,11 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     if (!detail::parse_fixed_digits(value, 5, 2, day) || month == 0 || !detail::parse_fixed_digits(value, 12, 4, year) || !detail::parse_fixed_digits(value, 17, 2, hour) || !detail::parse_fixed_digits(value, 20, 2, minute) || !detail::parse_fixed_digits(value, 23, 2, second)) {
         return std::nullopt;
     }
-    return make_parsed_http_date(year, month, day, hour, minute, second);
+    return make_parsed_http_date(year, month, day, hour, minute, second, value.substr(0, 3), ignore_case);
 }
 
 [[nodiscard]] std::optional<detail::parsed_http_date> parse_asctime_date(std::string_view value, bool ignore_case) noexcept {
-    if (value[3] != ' ' || value[7] != ' ' || value[10] != ' ' || value[13] != ':' || value[16] != ':' || value[19] != ' ' || !is_short_weekday(value.substr(0, 3), ignore_case)) {
+    if (value[3] != ' ' || value[7] != ' ' || value[10] != ' ' || value[13] != ':' || value[16] != ':' || value[19] != ' ') {
         return std::nullopt;
     }
     const auto month = month_index(value.substr(4, 3), ignore_case);
@@ -140,17 +138,18 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     if (month == 0 || !detail::parse_fixed_digits(value, padded_day ? 9 : 8, padded_day ? 1 : 2, day) || !detail::parse_fixed_digits(value, 11, 2, hour) || !detail::parse_fixed_digits(value, 14, 2, minute) || !detail::parse_fixed_digits(value, 17, 2, second) || !detail::parse_fixed_digits(value, 20, 4, year)) {
         return std::nullopt;
     }
-    return make_parsed_http_date(year, month, day, hour, minute, second);
+    return make_parsed_http_date(year, month, day, hour, minute, second, value.substr(0, 3), ignore_case);
 }
 
 [[nodiscard]] std::optional<detail::parsed_http_date> parse_rfc850_date(std::string_view value, bool ignore_case, std::optional<std::time_t> rfc850_reference) noexcept {
+    constexpr std::array<std::string_view, 7> weekdays{"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
     constexpr std::string_view separator = ", ";
     constexpr std::size_t tail_size = separator.size() + 22;  // ", DD-Mon-YY HH:MM:SS GMT"
     if (!rfc850_reference || value.size() <= tail_size) {
         return std::nullopt;
     }
     const auto weekday_size = value.size() - tail_size;
-    if (value.substr(weekday_size, separator.size()) != separator || !is_long_weekday(value.substr(0, weekday_size), ignore_case)) {
+    if (value.substr(weekday_size, separator.size()) != separator) {
         return std::nullopt;
     }
     const auto body = value.substr(weekday_size + separator.size());
@@ -188,7 +187,7 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     if (short_year == 0 && month == 2 && day == 29) {
         year -= year % 400;
     }
-    return make_parsed_http_date(year, month, day, hour, minute, second);
+    return make_parsed_http_date(year, month, day, hour, minute, second, value.substr(0, weekday_size), ignore_case, weekdays);
 }
 
 // RFC 9110 §5.6.7 imports RFC 5322's minimum year for HTTP dates.

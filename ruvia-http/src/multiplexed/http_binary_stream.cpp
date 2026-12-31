@@ -191,7 +191,7 @@ binary_data_delivery binary_stream_state::receive_data(std::size_t bytes) noexce
 }
 
 bool binary_stream_state::receive_trailers() noexcept {
-    if (!receiving_content() || !remote_content_.terminal_length_valid()) {
+    if (!receiving_content() || !remote_content_.can_receive_trailers()) {
         return false;
     }
     receive_ = receive_phase::trailers;

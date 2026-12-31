@@ -56,9 +56,9 @@ enum class http1_client_request_content_completion_status : std::uint8_t {
 };
 
 // Immutable RFC 9110/9112 response framing and lifecycle contract. A head is
-// exactly one of: an informational response (the exchange awaits another
-// head), a final response delimited by its HTTP/1 framing, a CONNECT tunnel,
-// or a protocol upgrade. The framing mirrors message-length precedence and
+// exactly one of: an informational response, a final response delimited by
+// its HTTP/1 framing, a CONNECT tunnel, or a protocol upgrade.
+// The framing mirrors message-length precedence and
 // content semantics directly: no_content is a final response that cannot
 // carry content (HEAD, 204, 304), while a zero known_length still has framing.
 class http1_client_response_plan final {
@@ -88,8 +88,9 @@ public:
 
     // Connection lifecycle after a self-delimited response has been consumed.
     // For an informational response, reuse means the same exchange can await
-    // its final response; it does not make the connection poolable before that
-    // final. A close-delimited response always closes, and a tunnel or upgrade
+    // its final response; an explicit Connection: close instead ends the
+    // exchange at this head (RFC 9112 §9.6). Neither permits pooling yet.
+    // A close-delimited response always closes, and a tunnel or upgrade
     // never returns the connection to HTTP: all three report
     // close_after_response.
     [[nodiscard]] constexpr http1_close_policy close_policy() const noexcept {
@@ -204,10 +205,9 @@ using http1_client_response_parse_failure = decode_failure<http1_client_response
 using http1_client_response_parse_result = decode_step<decode_need_input, http1_parsed_client_response_head, http1_client_response_parse_failure>;
 
 // Per-request HTTP/1 response-head state machine. Construction consumes the
-// owning exchange state from one successfully prepared request; informational
-// responses advance the same
-// exchange until a final response, CONNECT tunnel, or protocol switch completes
-// it. Header validation is transactional and owning response allocation occurs
+// owning exchange state from one successfully prepared request. Informational
+// responses advance the exchange unless the peer explicitly signals close.
+// Header validation is transactional and owning response allocation occurs
 // only after protocol validation succeeds. Temporary field descriptors use
 // bounded inline storage and spill to heap storage as needed. Response
 // obs-fold is replaced with spaces before field validation.
@@ -256,9 +256,8 @@ public:
     [[nodiscard]] http1_client_response_parse_result parse(std::string_view buffer) &;
     http1_client_response_parse_result parse(std::string_view) && = delete;
 
-    // Active while a response head is awaited (informational heads keep it
-    // active); finished once the final response, tunnel or upgrade head was
-    // parsed; failed after a rejected head.
+    // Finished after a closing informational head, final response, tunnel or
+    // upgrade; failed after a rejected head; otherwise awaiting another head.
     [[nodiscard]] codec_state state() const noexcept {
         return state_;
     }

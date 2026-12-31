@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <string_view>
 
 #include "ruvia/borrowed_text.h"
@@ -84,6 +85,8 @@ struct uri_path_query final {
 
 [[nodiscard]] std::uint16_t http_uri_scheme_default_port(std::string_view scheme) noexcept;
 [[nodiscard]] bool is_valid_uri_authority(std::string_view value) noexcept;
+// Fold case and unreserved escapes in a validated URI host (RFC 3986 §3.2.2).
+void append_normalized_uri_host(std::string_view host, std::string& output);
 
 struct http_serialized_origin final {
     std::string_view scheme_;

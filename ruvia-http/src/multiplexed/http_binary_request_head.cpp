@@ -156,7 +156,7 @@ http_submit_status binary_request_plan::prepare(std::uint64_t limit, http_reques
         }
     }
 
-    if (!is_valid_uri_scheme(scheme) || !binary_request_has_required_authority(scheme, path, authority_.has_value()) || (authority_ && !is_valid_binary_request_authority(scheme, *authority_)) ||
+    if (!is_valid_uri_scheme(scheme) || (authority_ && !is_valid_binary_request_authority(scheme, *authority_)) ||
         !http_binary_request_path_matches_method_and_scheme(method_, scheme, path) || (!path.empty() && path != "*" && !is_valid_http_origin_form_target(path, target_policy))) {
         return invalid;
     }
@@ -203,7 +203,7 @@ bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http
         if ((connect && kind == http_field_kind::trailer) || (!allow_host && kind == http_field_kind::host) || fields.validate(kind, value) != request_field_status::ok) {
             return false;
         }
-        if (kind == http_field_kind::host && authority_ && !authority_matches_host(*authority_, value, http_uri_scheme_default_port(scheme))) {
+        if (kind == http_field_kind::host && ((version_ == http_protocol_version::http3 && value.empty()) || (authority_ && !authority_matches_host(*authority_, value, http_uri_scheme_default_port(scheme))))) {
             return false;
         }
         if (websocket && (kind == http_field_kind::sec_websocket_key || (kind == http_field_kind::other && http_ascii_equals_ignore_case(name, "sec-websocket-accept")) || !websocket->observe_header(kind, value))) {
@@ -227,8 +227,13 @@ bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http
             return false;
         }
     }
+    // Direct HTTP/2 requests use :authority; HTTP/3 also allows Host alone.
+    const bool has_host = fields.seen(http_field_kind::host);
+    if (!binary_request_has_required_authority(version_, scheme, request_.target_, authority_.has_value() || (version_ == http_protocol_version::http3 && has_host))) {
+        return false;
+    }
     materialized += static_cast<std::size_t>(has_cookie);
-    if (materialized > max_http_header_fields || (materialized == max_http_header_fields && !fields.seen(http_field_kind::host) && authority_ && binary_authority_can_supply_host(scheme, *authority_)) || (websocket && !websocket->client_offers_valid())) {
+    if (materialized > max_http_header_fields || (materialized == max_http_header_fields && !has_host && authority_ && binary_authority_can_supply_host(scheme, *authority_)) || (websocket && !websocket->client_offers_valid())) {
         return false;
     }
     if (content == http_request_content_indication::no_content) {
@@ -431,7 +436,7 @@ bool binary_request_head_decoder::finalize(completion_options options) {
                 (!path_value.empty() && !path_value.starts_with('/')) || !is_valid_extended_connect_scheme(event_.protocol_, scheme_value)) {
                 return false;
             }
-        } else if (!binary_request_has_required_authority(scheme_value, path_value, event_.has_authority_ || !event_.host_value().empty())) {
+        } else if (!binary_request_has_required_authority(event_.protocol_version_, scheme_value, path_value, event_.has_authority_ || !event_.host_value().empty())) {
             return false;
         }
     }

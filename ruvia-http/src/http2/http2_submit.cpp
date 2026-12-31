@@ -23,6 +23,7 @@
 #include "ruvia/http2_push.h"
 #include "ruvia/http_connection_advertisement.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_message.h"
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_priority.h"
 #include "ruvia/http_protocol.h"
@@ -136,7 +137,7 @@ tl::expected<http_stream_id, http_submit_status> http2_engine::submit_request_he
         return tl::unexpected(*error);
     }
     const auto extended_connect = request.protocol_ && peer_setting(NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL) != 1 ? http_submit_status::peer_capability_unavailable : http_submit_status::accepted;
-    binary_request_plan plan(request, offer);
+    binary_request_plan plan(request, http_protocol_version::http2, offer);
     if (const auto status = plan.prepare(outbound_field_limit(), local_settings_.request_target_policy_, extended_connect); status != http_submit_status::accepted) {
         return tl::unexpected(status);
     }
@@ -223,7 +224,7 @@ tl::expected<http_stream_request_head_event, http2_push_submit_error> http2_conn
     if (engine.peer_setting(NGHTTP2_SETTINGS_ENABLE_PUSH) == 0) {
         return tl::unexpected(http2_push_submit_error::push_disabled);
     }
-    detail::binary_request_plan plan(request);
+    detail::binary_request_plan plan(request, http_protocol_version::http2);
     if (!plan.prepare_push(engine.outbound_field_limit(), engine.local_settings_.request_target_policy_)) {
         return tl::unexpected(http2_push_submit_error::invalid_request);
     }

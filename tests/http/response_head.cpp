@@ -456,6 +456,22 @@ TEST(Ruvia, response_head_formatting_dates_retry_after_64bit_range_and_upgrade_r
     }
 }
 
+TEST(Ruvia, http1_keep_alive_parameters_follow_the_committed_connection_option) {
+    http_response response;
+    response.header("Keep-Alive", "timeout=5");
+    EXPECT_THROW((void)emit_buffered(response), std::invalid_argument);
+    const auto reusable = ruvia::commit_http1_final_response(response, conn_plan(http_protocol_version::http11));
+    ASSERT_TRUE(reusable && reusable->close_policy() == ruvia::http1_close_policy::allow_reuse);
+    const auto persistent = emit_buffered(response);
+    EXPECT_NE(persistent.find("\r\nKeep-Alive: timeout=5\r\n"), std::string::npos);
+    EXPECT_NE(persistent.find("\r\nConnection: keep-alive\r\n"), std::string::npos);
+
+    ASSERT_TRUE(ruvia::commit_http1_final_response(response, reusable->require_close()));
+    const auto closing = emit_buffered(response);
+    EXPECT_EQ(closing.find("Keep-Alive:"), std::string::npos);
+    EXPECT_NE(closing.find("\r\nConnection: close\r\n"), std::string::npos);
+}
+
 TEST(Ruvia, response_head_framing_canonicalization_transfer_encoding_bodyless_and_limits) {
     std::uint64_t rng = 0x5d28'c4f1'9e73'ab06ULL;
     const auto rcase = [&rng](std::string_view s) {
@@ -491,6 +507,15 @@ TEST(Ruvia, response_head_framing_canonicalization_transfer_encoding_bodyless_an
         buf.append("keep");
         return !ruvia::append_http1_response_head(r, buf, p) && buf.view() == "keep";
     };
+    // An ordinary response cannot end at the head, nor can a stream writer
+    // silently discard the transfer stack of an incoming framing plan.
+    const auto received = ruvia::test::parse_wire("GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n");
+    const auto* parsed = received.get_if<ruvia::http1_parsed_client_response_head>();
+    ASSERT_TRUE(parsed && parsed->plan().framing());
+    http_response plain;
+    for (const auto& framing : {http1_message_framing::no_content(), *parsed->plan().framing()}) {
+        EXPECT_TRUE(rej_untouched(plain, ruvia::plan_http1_response_stream_head(ruvia::plan_http_response_body(http_known_method::get, plain.status()), conn_plan(http_protocol_version::http11), framing)));
+    }
     for (const std::string_view coding : {"gzip", "gzip, chunked", "identity", "", "chunked, chunked", "chunked;q=1"}) {
         for (const auto st : {http_status::ok, http_status::no_content, http_status::reset_content, http_status::not_modified}) {
             for (const auto m : {http_known_method::get, http_known_method::head}) {
@@ -869,6 +894,24 @@ TEST(Ruvia, http1_connect_and_upgrade_head_preparation) {
         EXPECT_EQ(ruvia::http1_request_offers_upgrade(parsed.state_.request()), expected);
     }
 
+    http_response required;
+    required.status(http_status::upgrade_required);
+    EXPECT_THROW((void)emit_buffered(required), std::invalid_argument);
+    required.header("Connection", "close, Upgrade");
+    required.header("Upgrade", "echo/1");
+    EXPECT_NE(emit_buffered(required).find("\r\nUpgrade: echo/1\r\n"), std::string::npos);
+
+    auto incoming = ruvia::test::parse_http1_request_message(offer);
+    ASSERT_TRUE(incoming.complete());
+    http_response changed;
+    const auto switch_plan = ruvia::prepare_http1_upgrade_response_head(changed, incoming.state_.request());
+    ASSERT_TRUE(switch_plan);
+    changed.remove_header("Upgrade");
+    EXPECT_THROW((void)emit_head(changed, *switch_plan), std::invalid_argument);
+    changed.header("Upgrade", "echo/1");
+    changed.header("Connection", "close, Upgrade");
+    EXPECT_THROW((void)emit_head(changed, *switch_plan), std::invalid_argument);
+
     http_response def_up, exp_up, hop_up, r_no_offer, r_body;
     def_up.header("x-tunnel", "echo");
     const auto h1 = upgrade_head(def_up, offer);
@@ -887,7 +930,7 @@ TEST(Ruvia, http1_connect_and_upgrade_head_preparation) {
     };
     r_body.body("payload");
     EXPECT_TRUE(refused(r_no_offer, "GET / HTTP/1.1\r\nHost: x\r\nUpgrade: echo\r\n\r\n") && refused(r_body, offer));
-    for (const auto& [k, v] : std::array<std::pair<std::string_view, std::string_view>, 5>{{{"Upgrade", "echo/2"}, {"Upgrade", "other, unoffered"}, {"Content-Length", "0"}, {"Transfer-Encoding", "chunked"}, {"Connection", "close"}}}) {
+    for (const auto& [k, v] : std::array<std::pair<std::string_view, std::string_view>, 6>{{{"Upgrade", "echo/2"}, {"Upgrade", "other, unoffered"}, {"Content-Length", "0"}, {"Transfer-Encoding", "chunked"}, {"Connection", "close"}, {"Keep-Alive", "timeout=5"}}}) {
         http_response r;
         r.header(k, v);
         EXPECT_TRUE(refused(r, offer)) << k << "=" << v;
@@ -933,7 +976,7 @@ TEST(Ruvia, http1_interim_response_writer_formatting_aliasing_and_transaction_sa
     EXPECT_TRUE(too_small != nullptr && too_small->required_head_bytes() == 25U && std::ranges::all_of(tiny, [](char c) {
         return c == '#';
     }));
-    for (const auto& f : std::array<http_header_view, 13>{{{"Bad Name", "v"}, {"X-Test", "a\r\nb"}, {"Content-Encoding", "gzip;level=9"}, {"Content-Encoding", ""}, {"Content-Type", "not a media type"}, {"Content-Type", ""}, {"Content-Length", "0"}, {"Transfer-Encoding", "chunked"}, {"Trailer", "X-Checksum"}, {"TE", "trailers"}, {"Connection", ","}, {"Connection", "close, date"}, {"Upgrade", "example/1"}}}) {
+    for (const auto& f : std::array<http_header_view, 14>{{{"Bad Name", "v"}, {"X-Test", "a\r\nb"}, {"Content-Encoding", "gzip;level=9"}, {"Content-Encoding", ""}, {"Content-Type", "not a media type"}, {"Content-Type", ""}, {"Content-Length", "0"}, {"Transfer-Encoding", "chunked"}, {"Trailer", "X-Checksum"}, {"TE", "trailers"}, {"Connection", ","}, {"Connection", "close, date"}, {"Keep-Alive", "timeout=5"}, {"Upgrade", "example/1"}}}) {
         EXPECT_TRUE(interim_rejects_untouched(std::span(&f, 1), '@')) << f.name();
     }
     const http_header_view dup_srv[]{{"Server", "one"}, {"server", "two"}}, bad_upg[]{{"Connection", "Upgrade"}, {"Upgrade", "bad protocol"}};
