@@ -16,6 +16,7 @@
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_error.h"
+#include "ruvia/http_header.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_request.h"
@@ -65,7 +66,6 @@ public:
 
     // finish() can supply trailers either before or after head commitment.
     void record_etag();
-    [[nodiscard]] http_response_trailer_section validate_trailers(std::span<const http_header_view> fields RUVIA_LIFETIMEBOUND);
 
     void begin_stream(std::optional<std::uint64_t> length) noexcept {
         remaining_ = ended() ? std::optional<std::uint64_t>(0) : length;
@@ -171,6 +171,10 @@ public:
     http_streaming_response_compression& operator=(const http_streaming_response_compression&) = delete;
     http_streaming_response_compression(http_streaming_response_compression&&) = delete;
     http_streaming_response_compression& operator=(http_streaming_response_compression&&) = delete;
+
+    // finish() before commit can still choose identity. After compression
+    // starts, only send trailers that apply to the encoded bytes.
+    [[nodiscard]] http_response_trailer_section prepare_trailers(std::span<http_header_view> fields RUVIA_LIFETIMEBOUND, response_stream_state& response_state);
 
     // Applies the representation headers before the protocol-owned stream head
     // is committed. A forbidden identity fallback, including a negotiation the

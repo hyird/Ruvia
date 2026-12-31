@@ -126,6 +126,10 @@ void http3_raw_header_inspector::check_raw_qpack_field(bidi_stream_state& stream
     if (stream.phase_ == section_phase::head) {
         if (role_ == http_connection_role::client && name == ":status" && value.size() == 3 && value.front() == '1') {
             stream.phase_ = section_phase::head_1xx;
+        } else if (role_ == http_connection_role::client && name == "content-length") {
+            // nghttp3 removes this field from a 2xx CONNECT. Only its presence
+            // matters for Capsule Protocol, not the value (RFC 9297 §3.2).
+            stream.final_response_has_length_ = true;
         } else if (role_ == http_connection_role::server && name == ":method" && value == "CONNECT") {
             stream.phase_ = section_phase::connect_head;
         }
@@ -581,7 +585,7 @@ http3_raw_header_inspector::section_report http3_raw_header_inspector::take_sect
     if (stream->accepted_sections_ != 0) {
         --stream->accepted_sections_;
     }
-    return {.rejected_ = rejected, .connect_length_ = std::move(stream->connect_length_)};
+    return {.rejected_ = rejected, .final_response_has_length_ = stream->final_response_has_length_, .connect_length_ = std::move(stream->connect_length_)};
 }
 
 }  // namespace ruvia::detail

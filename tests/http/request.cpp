@@ -229,7 +229,7 @@ TEST(Ruvia, request_trailers_append_received_atomic_order_and_zero_copy) {
 }
 
 TEST(Ruvia, trailer_sections_enforce_representation_and_negotiation_field_rules) {
-    for (const auto name : {"Content-Language", "content-location", "Accept", "Accept-Charset", "Accept-Encoding", "accept-language", "Date", "Max-Forwards"}) {
+    for (const auto name : {"Content-Language", "content-location", "Accept", "Accept-Charset", "Accept-Encoding", "accept-language", "Date", "Max-Forwards", "User-Agent", "referer", "Capsule-Protocol"}) {
         SCOPED_TRACE(name);
         http_request_trailers request;
         EXPECT_EQ(request.append(name, "en"), http_request_trailer_status::forbidden_field);
@@ -590,6 +590,43 @@ TEST(Ruvia, http_header_and_outbound_field_validation) {
     // Response field validation does not apply request-only admission rules.
     for (const auto& f : std::array<http_header_view, 8>{{{"Origin", "https://example.test/path"}, {"Access-Control-Request-Method", "GET, POST"}, {"Access-Control-Request-Headers", "X-Good, Bad Header"}, {"Expect", "extension"}, {"Origin", ""}, {"Content-Length", "0"}, {"Connection", "close"}, {"Upgrade", "websocket"}}}) {
         EXPECT_TRUE(is_valid_http_response_field(f.name(), f.value()) && !is_valid_http_request_application_field(f.name(), f.value())) << f.name();
+    }
+}
+
+TEST(Ruvia, generated_uri_fields_distinguish_fragments_schemes_and_userinfo) {
+    for (const auto value : {"", "about:blank", "?p=1", "../a@b,c?q=a%23b", "//[::1]:8443", "HTTP://example.test/path@x", "mailto:user@example.test"}) {
+        SCOPED_TRACE(value);
+        EXPECT_TRUE(is_valid_http_request_application_field("Referer", value));
+        EXPECT_TRUE(is_valid_http_request_application_field("Content-Location", value));
+        EXPECT_TRUE(is_valid_http_response_field("Content-Location", value));
+        EXPECT_TRUE(is_valid_http_response_field("Location", value));
+    }
+    for (const auto value : {"#part", "/page#", "https://example.test/a#fragment"}) {
+        SCOPED_TRACE(value);
+        EXPECT_TRUE(is_valid_http_response_field("Location", value));
+        EXPECT_FALSE(is_valid_http_request_application_field("Referer", value));
+        EXPECT_FALSE(is_valid_http_request_application_field("Content-Location", value));
+        EXPECT_FALSE(is_valid_http_response_field("Content-Location", value));
+    }
+    for (const auto value : {"http:user@host", "https:///a", "HTtp://user@host/", "//@host", "//user:pass@[::1]/", "https://[::1]x/", "1x:a", "/a b", "/x%2", "/bad#frag#more"}) {
+        SCOPED_TRACE(value);
+        EXPECT_FALSE(is_valid_http_request_application_field("rEfErEr", value));
+        EXPECT_FALSE(is_valid_http_request_application_field("Content-Location", value));
+        EXPECT_FALSE(is_valid_http_response_field("cONTENT-location", value));
+        EXPECT_FALSE(is_valid_http_response_field("location", value));
+    }
+    EXPECT_TRUE(is_valid_http_response_field("Location", "ftp://user@host:99999/path"));
+    EXPECT_FALSE(is_valid_http_request_application_field("Referer", "ftp://user@host/path"));
+}
+
+TEST(Ruvia, generated_capsule_indications_require_a_boolean_item) {
+    for (const auto value : {"?0", "?1", "?1;ext=\"a,b\""}) {
+        EXPECT_TRUE(is_valid_http_request_application_field("Capsule-Protocol", value));
+        EXPECT_TRUE(is_valid_http_response_field("Capsule-Protocol", value));
+    }
+    for (const auto value : {"1", "true", "?2", "?1, ?1", "?0;key="}) {
+        EXPECT_FALSE(is_valid_http_request_application_field("capsule-protocol", value));
+        EXPECT_FALSE(is_valid_http_response_field("CAPSULE-PROTOCOL", value));
     }
 }
 

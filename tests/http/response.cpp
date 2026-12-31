@@ -445,6 +445,41 @@ TEST(Ruvia, response_body_ownership_static_encoding_and_stream_status) {
     EXPECT_FALSE(ruvia::prepare_http_response_stream_head(std::move(stream_resp), std::move(plan)).has_value());
 }
 
+TEST(Ruvia, response_coding_only_discards_old_digests_on_success) {
+    for (const bool buffered : {false, true}) {
+        http_response response;
+        response.header("Content-Digest", "sha-256=:YWJj:");
+        response.header("content-DIGEST", "sha-512=:ZGVm:", http_response_header_mode::append);
+        response.header("cOntent-MD5", "YWJj");
+        response.header("Repr-Digest", "sha-256=:YWJj:");
+        response.header("Digest", "custom");
+        response.header("Want-Repr-Digest", "sha-256=1");
+        response.header("ETag", R"("original")");
+        response.header("Content-Length", "3");
+        response.body("abc");
+        EXPECT_THROW(response.replace_body_with_content_encoding("other", "bad;coding"), std::invalid_argument);
+        EXPECT_EQ(response.body(), "abc");
+        EXPECT_EQ(response.header("Content-Digest"), "sha-256=:YWJj:");
+        EXPECT_EQ(response.header("Repr-Digest"), "sha-256=:YWJj:");
+        // The coding itself can borrow a field about to be removed.
+        const auto coding = response.header("Digest").value();
+        if (buffered) {
+            response.replace_body_with_content_encoding("other", coding);
+            EXPECT_EQ(response.header("Content-Length"), "5");
+            EXPECT_EQ(response.body(), "other");
+        } else {
+            response.apply_content_encoding(coding);
+            EXPECT_FALSE(response.header("Content-Length"));
+        }
+        EXPECT_EQ(response.header("Content-Encoding"), "custom");
+        EXPECT_EQ(response.header("ETag"), R"(W/"original")");
+        EXPECT_EQ(response.header("Want-Repr-Digest"), "sha-256=1");
+        for (const auto name : {"Digest", "Content-MD5", "Content-Digest", "Repr-Digest"}) {
+            EXPECT_FALSE(response.header(name)) << name;
+        }
+    }
+}
+
 TEST(Ruvia, response_shared_body_preserves_storage_length_and_representation) {
     auto cached = std::make_shared<const std::string>("a\0b", 3);
     const auto* data = cached->data();

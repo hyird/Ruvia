@@ -87,7 +87,7 @@ public:
     [[nodiscard]] bool websocket_connect_ready() const noexcept {
         return can_accept_connect() && protocol_ == binary_connect_protocol::websocket && (read_open() || saw_tunnel_data_);
     }
-    [[nodiscard]] binary_connect_protocol connect_response_protocol(http_status_code status, const http_header_range_view& headers) const noexcept;
+    [[nodiscard]] binary_connect_protocol connect_response_protocol(http_status_code status, const http_header_range_view& headers, bool wire_content_length = false) const noexcept;
     [[nodiscard]] bool supports_datagrams() const noexcept {
         return protocol_ == binary_connect_protocol::datagrams;
     }

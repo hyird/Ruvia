@@ -64,8 +64,8 @@ struct uri_path_query final {
     }
 };
 
-// Only origin-form requires '/'. Only a redirect may discard a segment
-// containing %00 before the resulting origin-form path is checked.
+// Only origin-form requires '/'. A URI-reference can contain %00 before
+// resolution; a client validates the resulting origin-form path afterwards.
 [[nodiscard]] std::optional<uri_path_query> parse_uri_path_query(borrowed_text target, uri_path_kind kind, http_request_target_policy policy) noexcept;
 // Append '/' and remove dot segments from the merged path. Both inputs
 // exclude the initial slash; a nonempty base directory ends in '/'.
@@ -89,6 +89,18 @@ void append_normalized_uri_path(std::string& output, std::string_view directory,
 
 [[nodiscard]] std::uint16_t http_uri_scheme_default_port(std::string_view scheme) noexcept;
 [[nodiscard]] bool is_valid_uri_authority(std::string_view value) noexcept;
+
+// RFC 3986 §4.1. The enclosing field decides whether a fragment is legal
+// and validates authority with the explicit or inherited scheme's rules.
+struct uri_reference final {
+    std::string_view scheme_;
+    std::optional<std::string_view> authority_;
+    uri_path_query target_;
+    bool has_fragment_;
+};
+
+[[nodiscard]] std::optional<uri_reference> parse_uri_reference(borrowed_text input, http_request_target_policy policy) noexcept;
+
 // Fold case and unreserved escapes in a validated URI host (RFC 3986 §3.2.2).
 void append_normalized_uri_host(std::string_view host, std::string& output);
 

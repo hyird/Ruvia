@@ -376,6 +376,27 @@ TEST(Ruvia, ws_server_handshake_serialization_headers_validation_and_budget) {
     EXPECT_THROW((void)prepare_http1_websocket_handshake(request, {.response_headers_ = too_large}), std::length_error);
 }
 
+TEST(Ruvia, ws_server_handshake_counts_generated_response_fields) {
+    constexpr std::array protocols{"chat"sv};
+    const client_handshake client({}, protocols, {.compression_ = {.enabled_ = true}});
+    const auto wire = with_fields("Sec-WebSocket-Protocol: chat\r\nSec-WebSocket-Extensions: permessage-deflate\r\n");
+    const auto request = parse_request(wire);
+    // Three mandatory fields plus both negotiated fields.
+    constexpr auto available = max_http_header_fields - 5;
+    std::array<http_header_view, available + 1> extra;
+    extra.fill({"X-Trace", "hop"});
+    extra[0] = {"Last-Modified", "Sun, 01 Jan 2017 00:00:00 GMT"};
+    extra[1] = {"Date", "Sat, 31 Dec 2016 23:59:60 GMT"};
+    const auto plan = prepare_http1_websocket_handshake(request, {.supported_subprotocols_ = protocols, .response_headers_ = std::span(extra).first(available)});
+    const auto serialized = serialize_handshake(plan);
+    EXPECT_NE(serialized.find("last-modified: Sat, 31 Dec 2016 23:59:60 GMT\r\n"), std::string::npos);
+    const auto response = client.parse(serialized);
+    const auto accepted = client.validate(response);
+    ASSERT_TRUE(accepted && accepted->selected_subprotocol_ == "chat" && accepted->compression_.enabled_);
+
+    EXPECT_THROW((void)prepare_http1_websocket_handshake(request, {.supported_subprotocols_ = protocols, .response_headers_ = extra}), std::length_error);
+}
+
 TEST(Ruvia, ws_rfc7692_offer_order_and_asymmetric_window_negotiation) {
     constexpr auto first = "permessage-deflate; server_no_context_takeover; server_max_window_bits=10"sv, second = "permessage-deflate; client_no_context_takeover; server_max_window_bits=13"sv;
     const client_handshake offer({}, {}, {.compression_ = {.enabled_ = true, .server_no_context_takeover_ = false, .client_no_context_takeover_ = false}, .offer_client_max_window_bits_ = false});

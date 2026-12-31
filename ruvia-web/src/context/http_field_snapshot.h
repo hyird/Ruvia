@@ -62,6 +62,10 @@ public:
         return http_field_snapshot(fields, bytes);
     }
 
+    [[nodiscard]] std::span<http_header_view> mutable_view() & noexcept RUVIA_LIFETIMEBOUND {
+        return fields_;
+    }
+
     [[nodiscard]] std::span<const http_header_view> view() const& noexcept RUVIA_LIFETIMEBOUND {
         return fields_;
     }

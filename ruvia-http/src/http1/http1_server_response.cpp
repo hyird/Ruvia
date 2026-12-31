@@ -69,7 +69,12 @@ void emit_response_head(const http_response& response, http_raw_wire_sink& sink_
         if (known_bit == response_header_transfer_encoding || known_bit == response_header_content_length) {
             continue;
         }
-        emit_http1_field_line(sink_value, header.name(), header.value());
+        auto value = header.value();
+        if (known_bit == response_header_last_modified) {
+            const auto generated = date_header.empty() ? std::string_view{} : date_header.substr(std::string_view("Date: ").size(), http_imf_fixdate_size);
+            value = response_last_modified_value(response.headers(), header, generated);
+        }
+        emit_http1_field_line(sink_value, header.name(), value);
     }
 
     const auto known_bits = response_known_header_bits(response);
@@ -542,17 +547,17 @@ constexpr std::string_view crlf = "\r\n";
 
 struct http1_interim_header_facts final {
     http_field_section_budget section_;
+    detail::http_unframed_response_sender_validator validator_;
     detail::http_connection_options connection_options_;
     http_upgrade_protocols upgrade_protocols_;
 };
 
 [[nodiscard]] bool analyze_http1_fields(const http_interim_response_head& response, http1_interim_header_facts& facts) noexcept {
-    detail::http_unframed_response_sender_validator validator;
     bool has_keep_alive = false;
     for (const auto& header : response.headers()) {
         const auto name = header.name();
         const auto value = header.value();
-        const auto field = validator.validate(name, value);
+        const auto field = facts.validator_.validate_interim(name, value);
         if (!field || detail::parse_http_response_control_field(field->kind_, value, facts.connection_options_, facts.upgrade_protocols_) != detail::http_response_control_field_status::ok) {
             return false;
         }
@@ -564,11 +569,11 @@ struct http1_interim_header_facts final {
     return (!has_keep_alive || facts.connection_options_.keep_alive()) && detail::http_response_upgrade_pair_valid(facts.connection_options_, facts.upgrade_protocols_);
 }
 
-[[nodiscard]] char* write_interim_response_head(char* output, const http_interim_response_head& response, std::string_view reason_phrase) noexcept {
+[[nodiscard]] char* write_interim_response_head(char* output, const http_interim_response_head& response, std::string_view reason_phrase, const detail::http_unframed_response_sender_validator& validator) noexcept {
     detail::http_raw_wire_sink sink(output);
     detail::emit_http1_status_line(sink, response.status(), reason_phrase);
     for (const auto& header : response.headers()) {
-        detail::emit_http1_field_line(sink, header.name(), header.value());
+        detail::emit_http1_field_line(sink, header.name(), validator.wire_value(header));
     }
     sink.append(crlf);
     return sink.position();
@@ -589,7 +594,7 @@ std::variant<prepared_http1_interim_response, http1_interim_response_buffer_too_
 
     const auto output = head_buffer.first(head_bytes);
     detail::write_http_wire(output, detail::http_wire_inputs_overlap(std::string_view(output.data(), output.size()), response.headers()), [&](char* destination) noexcept {
-        return write_interim_response_head(destination, response, reason_phrase);
+        return write_interim_response_head(destination, response, reason_phrase, facts.validator_);
     });
 
     return prepared_http1_interim_response(std::string_view(head_buffer.data(), head_bytes), facts.connection_options_.close() ? http1_interim_connection_disposition::close_after_interim_response : http1_interim_connection_disposition::unchanged);

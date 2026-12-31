@@ -452,6 +452,17 @@ TEST(Ruvia, ws_fragmentation_utf8_and_interleaved_controls) {
     }
 }
 
+TEST(Ruvia, ws_invalid_utf8_fragment_fails_before_interleaved_control) {
+    websocket_protocol receiver;
+    feed_ok(receiver, masked_frame(0x01, "\xed"));
+    ASSERT_FALSE(receiver.next_event());
+    // ED A0 cannot start a Unicode scalar, even with more fragments to come.
+    feed_ok(receiver, masked_frame(0x00, "\xa0") + masked_frame(0x89, "ping"));
+    expect_error(receiver, 1007, websocket_termination::invalid_payload_data);
+    EXPECT_EQ(drain(receiver), "\x88\x02\x03\xef"sv);
+    expect_transport_end(receiver);
+}
+
 TEST(Ruvia, ws_ping_unsolicited_pong_and_wire_byte_accounting) {
     constexpr auto first_text = "first"sv, second_text = "second"sv, prior_text = "prior"sv, queued_text = "queued"sv;
     constexpr auto unsolicited = "\x93\x00"sv, ping_payload = "\xff\x00\x81\x2c\xfe"sv;

@@ -503,6 +503,28 @@ TEST(Ruvia, http2_trailers_across_head_streaming_interleaved_and_rejected_connec
     }
 }
 
+TEST(Ruvia, http2_rejects_misplaced_capsule_indications_and_caps_the_emitted_date) {
+    http2_pair peers;
+    const auto id = peers.send_request();
+    drain_events(peers.server_);
+    const std::array fields{ruvia::http_header_view{"capsule-protocol", "?1"}};
+    EXPECT_TRUE(rejected_with(peers.server_.submit_interim_response_head(id, ruvia::http_interim_response_head(ruvia::http_status::early_hints, fields)), ruvia::http_response_head_error::invalid_message));
+    ruvia::http_response response;
+    response.status(ruvia::http_status::bad_request);
+    response.header("Capsule-Protocol", "?0");
+    EXPECT_TRUE(rejected_with(peers.server_.submit_response_head(id, response), ruvia::http_response_head_error::invalid_message));
+    EXPECT_FALSE(peers.server_.wants_write());
+    response.remove_header("Capsule-Protocol");
+    response.header("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT");
+    ASSERT_TRUE(peers.server_.submit_response_head(id, response, std::time_t{0}));
+    peers.to_client();
+    const auto log = drain_log(peers.client_);
+    ASSERT_EQ(log.sequence_, "HE");
+    const auto& head = log.responses_.front().head_;
+    EXPECT_EQ(head.status(), ruvia::http_status::bad_request);
+    EXPECT_EQ(head.header("last-modified"), "Thu, 01 Jan 1970 00:00:00 GMT");
+}
+
 TEST(Ruvia, http2_public_response_head_plan_content_encoding_and_transfer_encoding) {
     // 1. Content-Encoding buffered framing + empty GET/HEAD framing.
     {

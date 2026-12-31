@@ -592,12 +592,16 @@ http1_client_response_planning_result_type plan_http1_client_response(const http
 
     // RFC 9112 §6.3: resolve conflicting framing before considering
     // whether the transfer codings can be decoded, as for requests.
-    if (response.saw_transfer_encoding_ && content_length.has_value()) {
-        return tl::unexpected(http1_client_response_parse_error::content_length_and_transfer_encoding);
+    if (response.saw_transfer_encoding_) {
+        if (content_length.has_value()) {
+            return tl::unexpected(http1_client_response_parse_error::content_length_and_transfer_encoding);
+        }
+        // RFC 9112 §6.1: HTTP/1.0 transfer coding is faulty framing. Falling
+        // back to EOF would deliver the wire coding as content (RFC 9110 §6.4).
+        if (response.protocol_version_ == http_protocol_version::http10) {
+            return tl::unexpected(http1_client_response_parse_error::invalid_transfer_encoding);
+        }
     }
-    // RFC 9112 section 6.1: HTTP/1.0 Transfer-Encoding without Content-Length
-    // is faulty framing, so the codings are ignored and the response falls back
-    // to close delimiting while closing the connection after it.
     if (const auto& transfer_encoding = response.transfer_encoding_.value()) {
         if (response.transfer_encoding_.unsupported()) {
             return tl::unexpected(http1_client_response_parse_error::unsupported_transfer_encoding);

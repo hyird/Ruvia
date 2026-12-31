@@ -406,6 +406,62 @@ TEST(Ruvia, response_plans_classify_methods_statuses_snapshots_and_exclusive_fra
     EXPECT_TRUE(chk.content_source() == ruvia::http1_response_content_source::streamed && chk.framing().kind() == http1_framing_kind::chunked && cls.content_source() == ruvia::http1_response_content_source::streamed && cls.framing().kind() == http1_framing_kind::close_delimited);
 }
 
+TEST(Ruvia, generated_last_modified_is_capped_only_on_the_wire) {
+    constexpr auto midnight = "Sun, 01 Jan 2017 00:00:00 GMT";
+    constexpr auto leap = "Sat, 31 Dec 2016 23:59:60 GMT";
+    http_response response;
+    response.header("Last-Modified", midnight);
+    const auto clockless = emit_buffered(response);
+    EXPECT_NE(clockless.find("Last-Modified: Sun, 01 Jan 2017 00:00:00 GMT\r\n"), std::string::npos);
+    const auto earlier = emit_buffered(response, http_known_method::get, http_protocol_version::http11, std::time_t{0});
+    EXPECT_NE(earlier.find("Last-Modified: Thu, 01 Jan 1970 00:00:00 GMT\r\n"), std::string::npos);
+    EXPECT_EQ(response.header("Last-Modified"), midnight);
+    response.header("Date", leap);
+    EXPECT_NE(emit_buffered(response).find("Last-Modified: Sat, 31 Dec 2016 23:59:60 GMT\r\n"), std::string::npos);
+    response.header("Last-Modified", leap);
+    response.header("Date", midnight);
+    EXPECT_NE(emit_buffered(response).find("Last-Modified: Sat, 31 Dec 2016 23:59:60 GMT\r\n"), std::string::npos);
+
+    const std::array fields{http_header_view{"Last-Modified", midnight}, http_header_view{"Date", leap}};
+    std::array<char, 256> buffer{};
+    const auto interim = ruvia::prepare_http1_interim_response_head(http_interim_response_head(http_status::early_hints, fields), buffer);
+    const auto* head = std::get_if<ruvia::prepared_http1_interim_response>(&interim);
+    ASSERT_NE(head, nullptr);
+    EXPECT_NE(head->head().find("Last-Modified: Sat, 31 Dec 2016 23:59:60 GMT\r\n"), std::string_view::npos);
+
+    // An intermediary retains the origin's values, even if they disagree.
+    http_response cached;
+    cached.header("Last-Modified", midnight);
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, fields));
+    EXPECT_NE(emit_buffered(cached).find("Last-Modified: Sun, 01 Jan 2017 00:00:00 GMT\r\n"), std::string::npos);
+    cached.header("Last-Modified", midnight);
+    EXPECT_NE(emit_buffered(cached).find("Last-Modified: Sat, 31 Dec 2016 23:59:60 GMT\r\n"), std::string::npos);
+}
+
+TEST(Ruvia, capsule_indications_fail_before_non_success_response_commit) {
+    for (const auto indication : {"?1;future=1", "?0"}) {
+        const std::array fields{http_header_view{"Capsule-Protocol", indication}};
+        EXPECT_TRUE(interim_rejects_untouched(fields, '!'));
+        http_response response;
+        response.header("Capsule-Protocol", indication);
+        response.status(http_status::bad_request);
+        EXPECT_EQ(ruvia::commit_http1_final_response(response, ruvia::http1_request_connection_plan::http11_close()), tl::unexpected(http_response_head_error::invalid_message));
+        EXPECT_FALSE(response.header("Connection"));
+        EXPECT_THROW((void)emit_buffered(response), std::invalid_argument);
+        response.remove_header("capsule-protocol");
+        EXPECT_TRUE(emit_buffered(response).starts_with("HTTP/1.1 400 "));
+    }
+    http_response response;
+    response.header("Content-Location", "/before");
+    EXPECT_THROW(response.header("Content-Location", "/after#fragment"), std::invalid_argument);
+    EXPECT_EQ(response.header("Content-Location"), "/before");
+    for (const auto field : {http_header_view{"Content-Location", "/second"}, {"Capsule-Protocol", "?0"}}) {
+        EXPECT_THROW(response.header(field.name(), field.value(), http_response_header_mode::append), std::invalid_argument);
+    }
+    const std::array duplicate{http_header_view{"Content-Location", "/one"}, http_header_view{"content-location", "/two"}};
+    EXPECT_TRUE(interim_rejects_untouched(duplicate, '!'));
+}
+
 TEST(Ruvia, response_head_formatting_dates_retry_after_64bit_range_and_upgrade_roundtrip) {
     http_response r;
     r.header("X-Foo", "bar");

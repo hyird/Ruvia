@@ -532,6 +532,33 @@ TEST(RuviaHttpPublicApi, cookie_jar_aliasing_eviction_and_quotas) {
     EXPECT_EQ(quota.format_cookie_header("/", true, now + seconds{2}), "c1=zzzz; c2=bbbb");
 }
 
+TEST(RuviaHttpPublicApi, cookie_jar_evicts_by_last_access_without_changing_send_order) {
+    const auto now = system_clock::time_point{};
+    http_cookie_jar sent(http_scheme::https, "example.test", {.max_cookies_ = 2});
+    ASSERT_TRUE(sent.apply_set_cookie("/", "a=1; Path=/a", now));
+    ASSERT_TRUE(sent.apply_set_cookie("/", "b=2; Path=/b", now + seconds{1}));
+    EXPECT_EQ(sent.format_cookie_header("/a", true, now + seconds{2}), "a=1");
+    EXPECT_TRUE(sent.format_cookie_header("/b", false, now + seconds{3}).empty());
+    sent.set_cookie("fixed", "x");
+    EXPECT_EQ(sent.format_cookie_header("/a", true, now + seconds{4}), "a=1; fixed=x");
+
+    http_cookie_jar replaced(http_scheme::https, "example.test", {.max_cookies_ = 3});
+    ASSERT_TRUE(replaced.apply_set_cookie("/", "a=1", now));
+    apply_batch(replaced, "/", {{"Set-Cookie", "b=2"}, {"Set-Cookie", "c=3"}}, now + seconds{1});
+    ASSERT_TRUE(replaced.apply_set_cookie("/", "a=new", now + seconds{2}));
+    replaced.set_cookie("fixed", "x");
+    // b and c tie on access and creation time; a retains its earlier creation time.
+    EXPECT_EQ(replaced.format_cookie_header("/", true, now + seconds{3}), "a=new; c=3; fixed=x");
+
+    http_cookie_jar visited(http_scheme::https, "example.test", {.max_cookie_bytes_ = 12});
+    apply_batch(visited, "/", {{"Set-Cookie", "a=1; Path=/a"}, {"Set-Cookie", "b=2; Path=/b"}, {"Set-Cookie", "c=3; Path=/c"}}, now);
+    visited.visit_matching_cookies("/a", true, now + seconds{1}, [](std::string_view name, std::string_view) {
+        EXPECT_EQ(name, "a");
+    });
+    visited.set_cookie("fixed", "12");
+    EXPECT_EQ(visited.format_cookie_header("/a", true, now + seconds{2}), "a=1; fixed=12");
+}
+
 TEST(RuviaHttpPublicApi, cookie_jar_expiry_precision_and_precedence) {
     constexpr auto epoch = system_clock::time_point{}, maximum = (system_clock::time_point::max)();
     const auto tick = system_clock::duration{1};

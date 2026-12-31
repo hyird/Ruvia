@@ -289,6 +289,25 @@ TEST(Ruvia, http_client_options_redirect_preserves_server_wide_and_resource_targ
     });
 }
 
+TEST(Ruvia, http_client_redirect_preserves_raw_utf8_from_an_upstream_location) {
+    static constexpr std::string_view target = "/\xE7\x9B\xAE\xE6\xA0\x87/[v2]?ok=1";
+    run_with_head_peer(
+        {"HTTP/1.1 302 Found\r\nLocation: " + std::string(target) + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", http_ok("landed", true)},
+        [](ruvia::http_client_config& config) {
+        config.versions_ = {.http2_ = false};
+        config.request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8;
+    },
+        [](ruvia::http_client& client, scripted_head_peer& peer) -> ruvia::task<void> {
+        auto response = unwrap_client(co_await client.executor().get("/\xE8\xB7\xB3\xE8\xBD\xAC/[0]").redirects(2).send());
+        EXPECT_EQ(response.status(), ruvia::http_status::ok);
+        EXPECT_EQ(response_text(unwrap_client(co_await response.bytes())), "landed");
+        EXPECT_EQ(peer.requests_.size(), 2U);
+        if (peer.requests_.size() == 2) {
+            EXPECT_TRUE(peer.requests_[1].starts_with("GET " + std::string(target) + " HTTP/1.1\r\n"));
+        }
+    });
+}
+
 TEST(Ruvia, http_client_redirect_url_normalizes_ipv6_without_rewriting_location) {
     run_scripted(
         [](scripted_origin& origin) -> asio::awaitable<void> {

@@ -8,12 +8,14 @@
 #include <string_view>
 
 #include "fields/http_content_range_wire.h"
+#include "fields/http_date_parts.h"
 #include "fields/http_field_kind.h"
 #include "fields/http_field_text.h"
 #include "fields/http_negotiation_common.h"
 #include "message/http_message_framing_fields.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/http_capsule.h"
 #include "ruvia/http_content_length.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_date.h"
@@ -81,6 +83,28 @@ template <typename forbidden_name_type>
 
 [[nodiscard]] bool negotiation_field(http_field_kind kind) noexcept {
     return kind == http_field_kind::accept || kind == http_field_kind::accept_charset || kind == http_field_kind::accept_encoding || kind == http_field_kind::accept_language;
+}
+
+enum class uri_field { location,
+    content_location,
+    referer };
+
+// RFC 9110 §§4.2.1–4.2.4, 8.7, 10.1.3, 10.2.2. Network-path references
+// inherit HTTP(S); other explicit schemes use generic authority syntax.
+[[nodiscard]] bool valid_generated_uri_field(std::string_view value, uri_field field) noexcept {
+    const auto ref = parse_uri_reference(value, http_request_target_policy::strict_rfc3986);
+    if (!ref || (ref->has_fragment_ && field != uri_field::location)) {
+        return false;
+    }
+    const bool http = http_uri_scheme_default_port(ref->scheme_) != 0;
+    if (!ref->authority_) {
+        return !http;
+    }
+    const auto authority = *ref->authority_;
+    if (http || ref->scheme_.empty()) {
+        return parse_http_authority(authority).has_value();
+    }
+    return (field != uri_field::referer || authority.find('@') == std::string_view::npos) && is_valid_uri_authority(authority);
 }
 
 [[nodiscard]] bool valid_generated_http_date(std::string_view value) noexcept {
@@ -182,6 +206,12 @@ bool request_field_state::valid_value(http_field_kind kind, std::string_view val
     switch (kind) {
         case http_field_kind::max_forwards:
             return application_role_ == http_field_list_role::recipient || parse_http_max_forwards_value(value).has_value();
+        case http_field_kind::referer:
+            return application_role_ == http_field_list_role::recipient || valid_generated_uri_field(value, uri_field::referer);
+        case http_field_kind::content_location:
+            return application_role_ == http_field_list_role::recipient || valid_generated_uri_field(value, uri_field::content_location);
+        case http_field_kind::capsule_protocol:
+            return application_role_ == http_field_list_role::recipient || parse_http_capsule_protocol(value).has_value();
         case http_field_kind::if_match:
         case http_field_kind::if_none_match:
             return application_role_ == http_field_list_role::recipient || value == "*" || http_parse_etag_list(value, application_role_).valid_;
@@ -253,10 +283,22 @@ request_field_status request_field_state::validate_known(http_field_kind kind, s
     }
     // Invalid date conditions, including repeated field lines, are ignored
     // rather than rejecting the request (RFC 9110 sections 13.1.3 and 13.1.4).
-    // Leave received Date and User-Agent to the application and Max-Forwards
-    // to the proxy's method-specific check (§7.6.2). Writers enforce §5.3.
-    if (role_ == http_field_list_role::recipient && (kind == http_field_kind::if_modified_since || kind == http_field_kind::if_unmodified_since || kind == http_field_kind::date || kind == http_field_kind::user_agent || kind == http_field_kind::max_forwards)) {
-        return request_field_status::ok;
+    // Received metadata is interpreted by its consumer. Repeated
+    // Capsule-Protocol is equivalent to absence (RFC 9297 §3.4).
+    if (role_ == http_field_list_role::recipient) {
+        switch (kind) {
+            case http_field_kind::if_modified_since:
+            case http_field_kind::if_unmodified_since:
+            case http_field_kind::date:
+            case http_field_kind::user_agent:
+            case http_field_kind::max_forwards:
+            case http_field_kind::referer:
+            case http_field_kind::content_location:
+            case http_field_kind::capsule_protocol:
+                return request_field_status::ok;
+            default:
+                break;
+        }
     }
     if (const auto bit = once_only_bit(kind); bit != 0) {
         if ((seen_ & bit) != 0) {
@@ -351,12 +393,15 @@ bool is_forbidden_trailer_name_in_either_direction(std::string_view name, const 
         case http_field_kind::accept_charset:
         case http_field_kind::accept_encoding:
         case http_field_kind::accept_language:
+        case http_field_kind::user_agent:
+        case http_field_kind::referer:
+        case http_field_kind::content_location:
+        case http_field_kind::capsule_protocol:
             return true;
         case http_field_kind::other:
         case http_field_kind::access_control_request_headers:
         case http_field_kind::access_control_request_method:
         case http_field_kind::origin:
-        case http_field_kind::user_agent:
         case http_field_kind::sec_websocket_key:
         case http_field_kind::sec_websocket_protocol:
         case http_field_kind::sec_websocket_version:
@@ -369,7 +414,7 @@ bool is_forbidden_trailer_name_in_either_direction(std::string_view name, const 
 
     constexpr auto forbidden = response_header_keep_alive | response_header_set_cookie | response_header_cache_control | response_header_content_range | response_header_proxy_connection;
     return (field.response_bit_ & forbidden) != 0 || http_ascii_equals_ignore_case(name, "Proxy-Authenticate") ||
-        http_ascii_equals_ignore_case(name, "Content-Language") || http_ascii_equals_ignore_case(name, "Content-Location");
+        http_ascii_equals_ignore_case(name, "Content-Language");
 }
 
 }  // namespace
@@ -499,31 +544,21 @@ bool response_metadata_state::accept(std::uint32_t bit, std::string_view value, 
     }) == http_field_list_parse_status::ok;
 }
 
-response_field_status validate_response_field(http_field_kind kind, std::string_view value, response_field_state& state) noexcept {
-    switch (kind) {
+bool valid_response_field_value(const http_field_classification& field, std::string_view value, http_field_list_role role) noexcept {
+    switch (field.kind_) {
         case http_field_kind::content_type:
-            if (!is_valid_http_content_type_field_value(value)) {
-                return response_field_status::invalid;
-            }
-            if (state.content_type_seen_) {
-                return response_field_status::repeated_singleton;
-            }
-            state.content_type_seen_ = true;
-            break;
+            return is_valid_http_content_type_field_value(value);
         case http_field_kind::content_encoding:
-            if (!is_valid_http_content_encoding_field_value(value, http_field_list_role::sender)) {
-                return response_field_status::invalid;
-            }
-            break;
+            return is_valid_http_content_encoding_field_value(value, http_field_list_role::sender);
         case http_field_kind::trailer:
-            if (!is_valid_http_response_trailer_field_value(value, http_field_list_role::sender)) {
-                return response_field_status::invalid;
-            }
-            break;
+            return is_valid_http_response_trailer_field_value(value, http_field_list_role::sender);
+        case http_field_kind::capsule_protocol:
+            return role == http_field_list_role::recipient || parse_http_capsule_protocol(value).has_value();
+        case http_field_kind::content_location:
+            return role == http_field_list_role::recipient || valid_generated_uri_field(value, uri_field::content_location);
         default:
-            break;
+            return field.response_bit_ != response_header_location || role == http_field_list_role::recipient || valid_generated_uri_field(value, uri_field::location);
     }
-    return response_field_status::ok;
 }
 
 }  // namespace ruvia::detail
@@ -532,8 +567,7 @@ namespace ruvia {
 
 bool is_valid_http_response_field(std::string_view name, std::string_view value) noexcept {
     const auto& field = detail::classify_http_field_name(name);
-    detail::response_field_state state;
-    return field.valid_name(name) && is_valid_http_header_value(value) && detail::validate_response_field(field.kind_, value, state) == detail::response_field_status::ok && detail::response_metadata_state{}.accept(field.response_bit_, value);
+    return field.valid_name(name) && is_valid_http_header_value(value) && detail::valid_response_field_value(field, value) && detail::response_metadata_state{}.accept(field.response_bit_, value);
 }
 
 http_response_trailer_section validate_http_response_trailers(std::span<const http_header_view> trailers) {
@@ -573,10 +607,29 @@ const http_field_classification* http_unframed_response_sender_validator::valida
     if (kind == http_field_kind::content_length || kind == http_field_kind::transfer_encoding || kind == http_field_kind::trailer) {
         return nullptr;
     }
-    if (validate_response_field(kind, value, fields_) != response_field_status::ok) {
+    if (!valid_response_field_value(field, value) || !metadata_.accept(field.response_bit_, value)) {
         return nullptr;
     }
-    return metadata_.accept(field.response_bit_, value) ? &field : nullptr;
+    if (kind == http_field_kind::content_location) {
+        if (content_location_seen_) {
+            return nullptr;
+        }
+        content_location_seen_ = true;
+    }
+    if (kind == http_field_kind::date) {
+        date_ = value;
+    }
+    return &field;
+}
+
+const http_field_classification* http_unframed_response_sender_validator::validate_interim(std::string_view name, std::string_view value) noexcept {
+    // 101 goes through the dedicated upgrade path, never an interim head.
+    const auto* field = validate(name, value);
+    return field && field->kind_ == http_field_kind::capsule_protocol ? nullptr : field;
+}
+
+std::string_view http_unframed_response_sender_validator::wire_value(const http_header_view& field, std::string_view generated_date) const noexcept {
+    return http_ascii_equals_ignore_case(field.name(), "Last-Modified") ? limit_http_last_modified(field.value(), date_.empty() ? generated_date : date_) : field.value();
 }
 
 std::size_t http_scan_etag_prefix(std::string_view value) noexcept {

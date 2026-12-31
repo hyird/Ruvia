@@ -52,7 +52,7 @@ public:
         chunks_.push(std::move(chunk));
     }
 
-    [[nodiscard]] binary_response_result receive_response_head(http_stream_id id, binary_stream_state& stream, binary_response_head_decoder& decoder, bool ended, http_multiplex_progress_tracker& progress) {
+    [[nodiscard]] binary_response_result receive_response_head(http_stream_id id, binary_stream_state& stream, binary_response_head_decoder& decoder, bool ended, http_multiplex_progress_tracker& progress, bool final_response_has_length = false) {
         if (stream.received_head()) {
             return binary_response_result::invalid_message;
         }
@@ -74,7 +74,7 @@ public:
             return binary_response_result::invalid_message;
         }
         const auto signal = stream.content_signal(response->head_.status());
-        const auto protocol = decoder.content_semantics() == http_response_content_semantics::connect_tunnel ? stream.connect_response_protocol(response->head_.status(), response->head_.headers()) : binary_connect_protocol::none;
+        const auto protocol = decoder.content_semantics() == http_response_content_semantics::connect_tunnel ? stream.connect_response_protocol(response->head_.status(), response->head_.headers(), final_response_has_length) : binary_connect_protocol::none;
         if (protocol == binary_connect_protocol::invalid) {
             return binary_response_result::invalid_message;
         }

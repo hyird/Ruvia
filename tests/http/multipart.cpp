@@ -412,6 +412,16 @@ TEST(Ruvia, multipart_limits_cannot_be_bypassed_and_are_cumulative) {
     }
 }
 
+TEST(Ruvia, multipart_delimiter_budget_at_eof_and_across_chunks) {
+    constexpr std::size_t limit = 64 * 1024;
+    const auto options = make_options("b");
+    const std::string wire = "--b\r\nContent-Disposition: form-data; name=x\r\n\r\nv\r\n--b--" + std::string(limit - 5, ' ');
+    expect_both_parsers(wire, options, std::array{expected_part{"x", "v"}}, {4096});
+    for (const std::string_view suffix : {"\r", "\tx"}) {
+        expect_both_fail(wire + std::string(suffix), options, http_status::content_too_large, {}, "multipart_delimiter_line_too_large", true);
+    }
+}
+
 TEST(Ruvia, multipart_streaming_delimiters_padding_and_empty_bodies) {
     std::string long_body(16 * 1024, 'p');
     long_body.append("\r\n--abc").append(16 * 1024, ' ').append("\r\nContent-Disposition: form-data; name=\"field\"\r\nX-Long: ").append(16 * 1024, 'h').append("\r\n\r\nvalue\r\n--ab").append(16 * 1024, ' ').append("x\r\n--abc--").append(16 * 1024, '\t').append("\r\n");

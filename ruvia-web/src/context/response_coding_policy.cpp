@@ -13,11 +13,13 @@
 
 #include "ruvia/blocking_pool.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/detail/http_digest_fields.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_content_negotiation.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_body.h"
@@ -58,28 +60,20 @@ namespace {
     if (!content_type.has_value() || !is_http_media_type_compressible(*content_type) || response.header("Content-Range").has_value()) {
         return true;
     }
-    bool has_cache_control = false;
     for (const auto& header : response.headers()) {
-        const auto name = header.name();
-        switch (name.size()) {
-            case 11U:
-                if (http_ascii_equals_ignore_case(name, "Repr-Digest") || http_ascii_equals_ignore_case(name, "Content-MD5")) {
+        if (http_digest_field(header.name()) != http_digest_scope::none) {
+            return true;
+        }
+        if (http_ascii_equals_ignore_case(header.name(), "Trailer")) {
+            http_field_name_list names(header.value());
+            while (const auto name = names.next()) {
+                if (http_digest_field(*name) != http_digest_scope::none || http_ascii_equals_ignore_case(*name, "ETag")) {
                     return true;
                 }
-                break;
-            case 13U:
-                has_cache_control = has_cache_control || http_ascii_equals_ignore_case(name, "Cache-Control");
-                break;
-            case 14U:
-                if ((name[8] | 0x20) == 'd' && http_ascii_equals_ignore_case(name, "Content-Digest")) {
-                    return true;
-                }
-                break;
-            default:
-                break;
+            }
         }
     }
-    return has_cache_control && has_http_cache_no_transform(response.headers());
+    return response.header("Cache-Control").has_value() && has_http_cache_no_transform(response.headers());
 }
 
 }  // namespace

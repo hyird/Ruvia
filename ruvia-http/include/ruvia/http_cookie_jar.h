@@ -98,6 +98,7 @@ public:
 
 private:
     using receipt_key = std::pair<std::chrono::system_clock::time_point, std::size_t>;
+    using eviction_key = std::pair<std::chrono::system_clock::time_point, receipt_key>;
 
     struct stored_cookie final {
         std::string name_;
@@ -108,8 +109,13 @@ private:
         std::size_t domain_bytes_{0};
         std::optional<std::chrono::system_clock::time_point> expires_{};
         receipt_key receipt_{};
+        std::chrono::system_clock::time_point last_access_{};
         bool partitioned_{false};
         bool configured_{true};
+
+        [[nodiscard]] eviction_key eviction_order() const noexcept {
+            return {last_access_, receipt_};
+        }
 
         [[nodiscard]] std::size_t storage_bytes() const noexcept;
     };
@@ -137,6 +143,9 @@ private:
         const auto end = cookies_.end();
         for (auto it = first_path_at_most(include_received ? path.size() : std::size_t{1}); it != end; ++it) {
             if ((include_received || it->configured_) && (it->path_.size() == 1 || cookie_path_matches(path, it->path_))) {
+                if (!it->configured_) {
+                    it->last_access_ = now;
+                }
                 fn(*it);
             }
         }

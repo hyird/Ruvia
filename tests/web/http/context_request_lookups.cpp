@@ -425,9 +425,8 @@ TEST(Ruvia, context_redirect_statuses_encoding_and_injection_guards) {
             {"./a:b", "./a:b"},
             {"/a:b", "/a:b"},
             {"?a:b", "?a:b"},
-            {"http://user@name@host.example/p@q", "http://user%40name@host.example/p@q"},
-            {"//a@b@[::1]/", "//a%40b@[::1]/"},
-            {"http://user@host.example/", "http://user@host.example/"},
+            {"https://host.example/p@q?email=a@b", "https://host.example/p@q?email=a@b"},
+            {"ftp://user@name@host.example/", "ftp://user%40name@host.example/"},
             {"/\\evil.example", "/%5Cevil.example"},
             {"https://good.example/a\\b", "https://good.example/a%5Cb"},
         };
@@ -435,8 +434,8 @@ TEST(Ruvia, context_redirect_statuses_encoding_and_injection_guards) {
             const auto r = ruvia::response::redirect({.location_ = loc});
             EXPECT_TRUE(r.status() == ruvia::http_status::found && r.header("Location") == exp) << loc;
         }
-        for (const std::string_view bad : {"https://example.com/\r\nX-Injected: y", "https://example.com/caf\xC3\xA9\r\nX-Injected: y", "http://good.example\\@evil.example/", "//good.example\\@evil.example/"}) {
-            EXPECT_THROW((void)ruvia::response::redirect({.location_ = bad}), std::exception) << bad;
+        for (const std::string_view bad : {"https://example.com/\r\nX-Injected: y", "https://example.com/caf\xC3\xA9\r\nX-Injected: y", "http://good.example\\@evil.example/", "//good.example\\@evil.example/", "http://user@name@host.example/p@q", "//a@b@[::1]/", "http://user@host.example/", "HtTpS://@host.example/", "https:///missing-host", "http://[bad]/"}) {
+            EXPECT_THROW((void)ruvia::response::redirect({.location_ = bad}), std::invalid_argument) << bad;
         }
         co_return;
     });

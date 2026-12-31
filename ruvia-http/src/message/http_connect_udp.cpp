@@ -123,7 +123,7 @@ tl::expected<handshake_fields, http_connect_udp_error> scan_handshake_fields(con
         } else if (binary && kind == detail::http_field_kind::te) {
             return tl::unexpected(syntax_error);
         }
-        if (http_ascii_equals_ignore_case(field.name(), "capsule-protocol")) {
+        if (kind == detail::http_field_kind::capsule_protocol) {
             // RFC 9297 section 3.4: recipients handle a non-Boolean value as if the
             // field were absent; ?0 has the same meaning as absence. Only senders
             // require a single ?1 Capsule-Protocol field.

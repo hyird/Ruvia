@@ -767,6 +767,8 @@ ruvia::app()
 | `sync_bytes_` | `std::size_t` | `std::size_t{64} * 1024` | 在 worker 上同步编码的上限；更大的正文在启用阻塞池时卸载编码，否则保持 identity（拒绝 identity 则 406） |
 | `max_bytes_` | `std::size_t` | `std::size_t{64} * 1024 * 1024` | 超过此值的缓冲正文保持 identity |
 
+响应首部已有 `Content-Digest`、`Repr-Digest`、`Content-MD5` 或 `Digest`，或 `Trailer` 声明了这些字段或 `ETag` 时，跳过自动压缩。直接对流式头调用 `finish()` 时，传入的摘要或强 `ETag` 也会阻止自动压缩。若自动压缩已开始，之后才提供的原始摘要和强 `ETag` 不再适用，写出时会省略；其他合法尾字段仍按分帧规则发送。
+
 #### 5.1.2 `server_config`
 
 | 字段 | 类型 | 默认值 | 说明 |
@@ -2056,7 +2058,7 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `location_` | `borrowed_text` | `{}` | URI 引用：保留已有 `%HH` 与首个 `#`，其后 `#` 编码为 `%23`；拒绝 CR/LF，以及绝对或 `//` 引用 authority 中的 `\` |
+| `location_` | `borrowed_text` | `{}` | URI 引用：保留已有 `%HH` 与首个 `#`，其后 `#` 编码为 `%23`；拒绝 CR/LF，以及绝对或 `//` 引用 authority 中的 `\`。HTTP(S) 和 `//` 引用要求非空主机且不得带用户信息；路径、查询中的 `@` 不受影响（RFC 9110 §4.2.4） |
 | `status_` | `http_status_code` | `http_status::found` | 重定向状态 |
 
 `set_cookie_options`：
@@ -2229,6 +2231,7 @@ ruvia::task<void> bundle(ruvia::stream_context& stream, ruvia::shared_bytes titl
 - **文件响应与错误**：`file()`、`static_file()` 与 `send_file()` 均在调用点验证 `head`（非法状态或首部抛 `std::invalid_argument`）。`head.status_` 只决定完整文件响应的状态（缺省为 `200`）；条件和范围响应保留其状态。预条件失败返回 `412 precondition_failed`。这些请求与文件错误由 `on_error` 或默认处理器生成响应，不使用文件的 `head`；分配失败、回调等异常仍按接口边界传播。
 - **文件条件请求**：`file()` 与 `static_file()` 按实际发布的 `ETag` / `Last-Modified` 处理预条件（RFC 9110 §13）。`Last-Modified`（包括 `head.headers_` 提供的值）不得晚于响应的 `Date`；未指定 `Date` 时以生成响应的当前时间为上限（§8.8.2.1）。
 - **文件范围**：显式 `Content-Encoding` 和自动选择的预压缩表示共用分段规则。自动生成的单段 `206` 与 `416` 的 `Content-Range` 以选定表示为准，不由 `head.headers_` 覆盖；未编码的多范围响应仅在各段携带 `Content-Range`。已编码表示的多范围返回完整表示。
+- **文件摘要**：`head.headers_` 的摘要描述原文件。发送完整文件（含覆盖全部字节的单段范围）时保留；HEAD、截取部分字节或生成多段响应时移除 `Content-Digest` 和 `Content-MD5`，保留选定表示的 `Repr-Digest` 和 `Digest`（RFC 9530 §§2–3）。自动选择预压缩变体、生成 `304` 或 `416` 时不沿用这四个摘要。
 
 #### 7.1.6 `ruvia::context` 与四个分面类型
 

@@ -102,6 +102,7 @@ private:
 struct websocket_inbound_fragments final {
     websocket_opcode opcode_;
     bool compressed_;
+    websocket_utf8_fragments utf8_{};
 };
 
 struct websocket_outbound_fragments final {
@@ -591,16 +592,21 @@ std::optional<websocket_event> websocket_protocol::next_event() & {
             if (continuation != impl_->inbound_fragments_.has_value()) {
                 return protocol_failure_event(websocket_protocol_failure::protocol_error);
             }
-            const auto message = continuation ? *impl_->inbound_fragments_ : detail::websocket_inbound_fragments{static_cast<websocket_opcode>(frame.kind()), frame.compressed()};
+            auto message = continuation ? *impl_->inbound_fragments_ : detail::websocket_inbound_fragments{static_cast<websocket_opcode>(frame.kind()), frame.compressed()};
             auto payload = frame.text();
-            if (continuation || !frame.final()) {
+            const bool fragmented = continuation || !frame.final();
+            if (fragmented) {
+                // A partial UTF-8 sequence may span fragments, but an invalid
+                // prefix must fail before any intervening control frame
+                // (RFC 6455 §§5.6, 7.1.7, 8.1). Compressed text is checked after inflate.
+                if (!message.compressed_ && message.opcode_ == websocket_opcode::text && (!message.utf8_.append(payload) || (frame.final() && !message.utf8_.complete()))) {
+                    return protocol_failure_event(websocket_protocol_failure::invalid_payload_data);
+                }
                 if (!impl_->collect_fragment(frame, batch)) {
                     return protocol_failure_event(websocket_protocol_failure::message_too_large);
                 }
                 if (!frame.final()) {
-                    if (!continuation) {
-                        impl_->inbound_fragments_ = message;
-                    }
+                    impl_->inbound_fragments_ = message;
                     continue;
                 }
                 payload = batch.empty() ? std::string_view(impl_->reassembly_) : std::string_view(batch.data(), batch.size());
@@ -620,7 +626,7 @@ std::optional<websocket_event> websocket_protocol::next_event() & {
                 }
                 payload = impl_->inbound_inflated_;
             }
-            if (message.opcode_ == websocket_opcode::text && !is_valid_utf8(payload)) {
+            if (message.opcode_ == websocket_opcode::text && (!fragmented || message.compressed_) && !is_valid_utf8(payload)) {
                 return protocol_failure_event(websocket_protocol_failure::invalid_payload_data);
             }
             if (impl_->close_phase_ != close_phase_type::open) {

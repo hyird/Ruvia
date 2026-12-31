@@ -145,7 +145,8 @@ public:
     // and its coding-dependent metadata. The coding must be a nonempty HTTP coding list;
     // outer SP/HTAB are removed before storing its field value.
     // Both set Content-Encoding, weaken a strong ETag, drop an ETag that is not a
-    // quoted entity-tag, and drop Accept-Ranges; the replacement sets
+    // quoted entity-tag, and drop Accept-Ranges and the previous content
+    // and representation digests (RFC 9530 §§2–3). The replacement sets
     // Content-Length, the streaming form removes it. A failed replacement leaves
     // this response unchanged.
     void apply_content_encoding(std::string_view content_encoding);

@@ -313,9 +313,20 @@ TEST(Ruvia, http1_client_checks_combined_lists_and_if_range_before_writing) {
     }
     constexpr http_header_view duplicate_limit[]{{"Max-Forwards", "1"}, {"max-forwards", "1"}};
     constexpr http_header_view duplicate_date[]{{"Date", "Sun, 06 Nov 1994 08:49:37 GMT"}, {"date", "Sun, 06 Nov 1994 08:49:37 GMT"}};
-    for (const auto fields : {std::span{duplicate_limit}, std::span{duplicate_date}}) {
+    constexpr http_header_view duplicate_referer[]{{"Referer", "/first"}, {"referer", "/second"}};
+    constexpr http_header_view duplicate_location[]{{"Content-Location", "/v1"}, {"Content-location", "/v2"}};
+    constexpr http_header_view duplicate_capsule[]{{"capsule-protocol", "?0"}, {"Capsule-Protocol", "?1"}};
+    for (const auto fields : {std::span{duplicate_limit}, std::span{duplicate_date}, std::span{duplicate_referer}, std::span{duplicate_location}, std::span{duplicate_capsule}}) {
         reject(fields);
         EXPECT_TRUE(std::holds_alternative<http1_client_request_prepare_error>(prepare_field_request(0, fields, output, http_request_field_source::forwarded)));
+    }
+    for (const auto field : {http_header_view{"Referer", "/old#fragment"}, {"Content-Location", "bad escape%"}, {"Capsule-Protocol", "1"}}) {
+        const std::array fields{field};
+        reject(fields);
+        const auto forwarded = prepare_field_request(0, fields, output, http_request_field_source::forwarded);
+        const auto* wire = std::get_if<prepared_http1_client_request>(&forwarded);
+        ASSERT_NE(wire, nullptr);
+        EXPECT_NE(wire->head().find(field.value()), std::string_view::npos);
     }
     for (const auto& [name, alternate, value] : {std::tuple<std::string_view, std::string_view, std::string_view>{"Accept-Language", "accept-language", "es-419"}, {"Accept-Charset", "accept-charset", "utf-8"}}) {
         SCOPED_TRACE(name);

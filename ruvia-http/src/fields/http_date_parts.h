@@ -40,6 +40,10 @@ enum class http_date_case : bool {
 // Cache freshness accepts ASCII case variations (RFC 9111 section 4.2).
 [[nodiscard]] std::optional<parsed_http_date> parse_http_date_fields(std::string_view value, std::optional<std::time_t> rfc850_reference, http_date_case casing = http_date_case::exact) noexcept;
 
+// RFC 9110 §8.8.2.1. Both generated fields use IMF-fixdate, so capping
+// Last-Modified cannot change a field section's measured wire size.
+[[nodiscard]] std::string_view limit_http_last_modified(std::string_view modified, std::string_view date) noexcept;
+
 // Wire width of a generated "Date: <IMF-fixdate>\r\n" header field line.
 inline constexpr std::size_t http_date_header_line_size = 6 + http_imf_fixdate_size + 2;
 

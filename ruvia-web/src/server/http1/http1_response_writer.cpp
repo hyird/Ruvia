@@ -1094,8 +1094,8 @@ task<void> response_stream_sink::end(http_field_snapshot trailers) {
     http_clear_string_retaining_small(trailers_);
     if (!trailers.view().empty()) {
         // The wire buffer is the only owner needed across the first suspension.
-        const auto fields = std::move(trailers);
-        const auto trailer_section = state_.validate_trailers(fields.view());
+        auto fields = std::move(trailers);
+        const auto trailer_section = compression_.prepare_trailers(fields.mutable_view(), state_);
         trailer_intent = response_trailer_intent(trailer_section);
         append_http1_response_trailers(trailers_, trailer_section);
     }

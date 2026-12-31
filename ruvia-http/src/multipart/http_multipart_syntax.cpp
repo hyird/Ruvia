@@ -224,8 +224,13 @@ http_multipart_delimiter_result http_multipart_scan_state::find(std::string_view
             break;
         }
         const auto start = initial ? 0 : offset + 2;
-        const auto line = input.substr(start);
+        // Stop at the first excess byte, even if a later byte or EOF would
+        // invalidate the candidate. Streaming may already have hit the limit.
+        const auto line = input.substr(start, max_multipart_delimiter_line_bytes + 1);
         const auto [result, bytes] = match_line(line, boundary.value());
+        if (bytes > max_multipart_delimiter_line_bytes) {
+            return {kind::too_large, offset};
+        }
         // Only body parts reserve the dash-boundary at the start of a line.
         if (result == kind::no_match || (preamble && result == kind::invalid)) {
             padding_offset_ = 0;
@@ -235,11 +240,7 @@ http_multipart_delimiter_result http_multipart_scan_state::find(std::string_view
         }
         search_offset_ = offset;
         if (result == kind::need_input) {
-            const bool oversized = preamble ? line.size() > max_multipart_delimiter_line_bytes : input.size() - offset > max_multipart_delimiter_line_bytes + 2;
-            return {oversized ? kind::too_large : result, offset};
-        }
-        if (bytes > max_multipart_delimiter_line_bytes) {
-            return {kind::too_large, offset};
+            return {result, offset};
         }
         return {result, offset, start + bytes};
     }
@@ -303,7 +304,7 @@ http_multipart_scan_state::delimiter_line http_multipart_scan_state::match_line(
         return {kind::invalid};
     }
     if (cursor + 1 == line.size()) {
-        return {incomplete};
+        return {incomplete, cursor + 1};
     }
     if (line[cursor + 1] != '\n') {
         return {kind::invalid};

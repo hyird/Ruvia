@@ -317,6 +317,34 @@ TEST(Ruvia, http3_capsule_tunnels_reject_content_fields_and_incompatible_success
     EXPECT_FALSE(client.header(8));
 }
 
+TEST(Ruvia, http3_capsule_response_rejects_filtered_content_length_only_on_the_tunnel_stream) {
+    http3_peers peers({.enable_connect_protocol_ = true});
+    ASSERT_TRUE(peers.exchange_settings());
+    http3_event_log client;
+    for (const auto id : {0U, 4U}) {
+        const bool masque = id == 0;
+        ASSERT_TRUE(peers.deliver_request_head(id, {.method_ = "CONNECT", .protocol_ = masque ? "connect-udp" : "example", .authority_ = "proxy.test", .target_ = "/tunnel"}));
+        // The final response can be the first indication of Capsule Protocol.
+        const auto success = masque ? wire_headers({{":status", "200"}, {"content-length", "0"}})
+                                    : wire_headers({{":status", "200"}, {"content-length", "1"}, {"capsule-protocol", "?1"}});
+        const auto wire = wire_headers({{":status", "103"}}) + success + wire_data("x");
+        ASSERT_EQ(receive_http3_wire_response(peers, id, wire, false, client).status_, ruvia::http3_transport_status::accepted);
+        ASSERT_EQ(client.headers_.size(), 1U);
+        EXPECT_EQ(client.headers_.front().status_, ruvia::http_received_status{103});
+        EXPECT_TRUE(has_local_message_error(client, id));
+        EXPECT_TRUE(client.data(id).empty());
+        EXPECT_FALSE(peers.client_.connection_error());
+        client.clear();
+    }
+
+    // Ordinary CONNECT ignores the length rather than framing the tunnel with it.
+    ASSERT_TRUE(peers.deliver_request_head(8, {.method_ = "CONNECT", .authority_ = "proxy.test:443"}));
+    const auto plain = wire_headers({{":status", "200"}, {"content-length", "0"}}) + wire_data("ok");
+    ASSERT_EQ(receive_http3_wire_response(peers, 8, plain, true, client).status_, ruvia::http3_transport_status::accepted);
+    EXPECT_EQ(client.data(8), "ok");
+    EXPECT_TRUE(client.tunnel_ended(8));
+}
+
 TEST(Ruvia, http3_server_resets_only_the_stream_of_a_semantically_malformed_request) {
     const std::array<std::vector<http3_wire_field>, 2> malformed{{
         {{":method", "GET"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/"}, {"host", "other.test"}},

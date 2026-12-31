@@ -314,9 +314,6 @@ task<std::optional<http1_session_request_completion>> dispatch_http_websocket_ro
 }
 
 http_response make_auto_https_redirect_response(const http_request& request, std::uint16_t https_port) {
-    http_response response;
-    response.status(ruvia::http_status::permanent_redirect);
-
     const auto authority = parse_http_authority(auto_https_redirect_authority(request));
     const auto host = authority ? authority->host() : std::string_view{};
     auto path = request.path();
@@ -345,7 +342,9 @@ http_response make_auto_https_redirect_response(const http_request& request, std
         location.push_back('?');
         location.append(query);
     }
-    response.header("Location", location);
+    // Proxy target policy can admit raw UTF-8. Generate Location with the
+    // same URI escaping and authority rules as an application redirect.
+    auto response = ruvia::response::redirect({.location_ = location, .status_ = http_status::permanent_redirect});
     // The Location is derived from the request's Host header, so this redirect
     // varies by Host. Mark it private so a shared cache never stores one Host's
     // redirect and serves it for another (a Host-header cache-poisoning open

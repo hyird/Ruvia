@@ -23,12 +23,15 @@
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
 #include "ruvia/crypto.h"
+#include "ruvia/detail/http_digest_fields.h"
 #include "ruvia/detail/http_multipart_ranges.h"
 #include "ruvia/detail/response_header_batch.h"
+#include "ruvia/http_cache.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_date.h"
 #include "ruvia/http_error.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_range.h"
 #include "ruvia/http_representation.h"
 #include "ruvia/http_request.h"
@@ -488,7 +491,20 @@ void apply_file_response_state(http_response&& head, const file_response_source&
         return tl::unexpected(http_error_view{.status_ = plan.status(), .code_ = "precondition_failed", .message_ = "file precondition failed"});
     }
     if (plan.not_modified()) {
+        sanitize_http_304_response_headers(head);
         return make_not_modified_response(std::move(head), source_value, validators, plan.status());
+    }
+    // Caller digests describe the full file. HEAD and byte ranges retain
+    // the selected representation, unlike a negotiated sidecar or a 416.
+    if (!head.headers().empty()) {
+        const bool replace_representation = source_value.content_coding_ != http_content_coding::identity || plan.range_unsatisfiable();
+        const auto* range = plan.partial();
+        if (replace_representation || planned.delivery() == file_delivery::head || plan.multipart_ranges() || (range && range->length_ != source_value.size_)) {
+            editable_http_headers(head).remove_if([replace_representation](std::string_view name) noexcept {
+                const auto scope = detail::http_digest_field(name);
+                return scope == detail::http_digest_scope::content || (replace_representation && scope == detail::http_digest_scope::representation);
+            });
+        }
     }
     if (plan.range_unsatisfiable()) {
         http_response response;

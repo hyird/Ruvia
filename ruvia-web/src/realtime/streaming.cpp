@@ -1,5 +1,6 @@
 #include "ruvia/streaming.h"
 
+#include <algorithm>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +24,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/context.h"
+#include "ruvia/detail/http_digest_fields.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http_header.h"
@@ -480,10 +482,30 @@ void response_stream_state::record_etag() {
     etag_seen_ = true;
 }
 
-http_response_trailer_section response_stream_state::validate_trailers(std::span<const http_header_view> fields) {
+http_response_trailer_section http_streaming_response_compression::prepare_trailers(std::span<http_header_view> fields, response_stream_state& response_state) {
     const auto section = validate_http_response_trailers(fields);
     if (section.has_etag()) {
-        record_etag();
+        response_state.record_etag();
+    }
+    if (fields.empty() || compression_ == nullptr) {
+        return section;
+    }
+    // Preserve the validation contract even for metadata we must discard.
+    // A strong ETag, like a digest, cannot identify two different codings
+    // (RFC 9110 §8.8.3.3). Already weak tags remain valid.
+    const auto identity_metadata = [](const http_header_view& field) noexcept {
+        return http_digest_field(field.name()) != http_digest_scope::none ||
+            (http_ascii_equals_ignore_case(field.name(), "ETag") && !field.value().starts_with("W/"));
+    };
+    if (!response_state.committed()) {
+        if (std::ranges::any_of(fields, identity_metadata)) {
+            compression_ = nullptr;
+        }
+    } else if (active()) {
+        const auto removed = std::ranges::remove_if(fields, identity_metadata);
+        if (!removed.empty()) {
+            return validate_http_response_trailers(fields.first(fields.size() - removed.size()));
+        }
     }
     return section;
 }

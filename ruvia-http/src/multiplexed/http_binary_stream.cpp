@@ -63,13 +63,13 @@ binary_connect_protocol classify_binary_connect(std::string_view protocol, std::
     return incompatible ? binary_connect_protocol::extension_with_content_fields : binary_connect_protocol::extension;
 }
 
-binary_connect_protocol binary_stream_state::connect_response_protocol(http_status_code status, const http_header_range_view& headers) const noexcept {
+binary_connect_protocol binary_stream_state::connect_response_protocol(http_status_code status, const http_header_range_view& headers, bool wire_content_length) const noexcept {
     if (protocol_ == binary_connect_protocol::plain || protocol_ == binary_connect_protocol::websocket || (!supports_datagrams() && !indicates_capsules(headers))) {
         return protocol_;
     }
     // The response can be the first indication for a custom extension.
     // RFC 9297 §3.2 applies to both heads when the tunnel is accepted.
-    if (protocol_ == binary_connect_protocol::extension_with_content_fields || forbids_capsule_protocol(status) || has_capsule_content_fields(headers)) {
+    if (protocol_ == binary_connect_protocol::extension_with_content_fields || forbids_capsule_protocol(status) || wire_content_length || has_capsule_content_fields(headers)) {
         return binary_connect_protocol::invalid;
     }
     return binary_connect_protocol::datagrams;

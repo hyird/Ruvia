@@ -221,7 +221,7 @@ int http3_connection::impl::end_headers_callback(nghttp3_conn*, std::int64_t str
             }
             self.events_.push(http3_event(std::move(*request).take_event()));
         } else {
-            const auto result = self.events_.receive_response_head(static_cast<http_stream_id>(stream_id), stream->message_, std::get<detail::binary_response_head_decoder>(decoder), fin != 0, self.progress_);
+            const auto result = self.events_.receive_response_head(static_cast<http_stream_id>(stream_id), stream->message_, std::get<detail::binary_response_head_decoder>(decoder), fin != 0, self.progress_, raw.final_response_has_length_);
             if (result == detail::binary_response_result::invalid_message) {
                 self.reject_received_message(*stream);
                 return;

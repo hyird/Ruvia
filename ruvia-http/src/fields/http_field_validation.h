@@ -8,6 +8,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_field_syntax.h"
+#include "ruvia/http_header.h"
 #include "ruvia/http_proxy_forwarding.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_head_view.h"
@@ -20,26 +21,9 @@ namespace ruvia::detail {
     return status == http_status::no_content || status == http_status::reset_content || status == http_status::partial_content;
 }
 
-enum class response_field_status : std::uint8_t {
-    ok,
-    invalid,
-    repeated_singleton,
-};
-
-// One state per generated response header section. Content-Type's single media
-// type cannot be combined into a list (RFC 9110 section 5.3).
-class response_field_state final {
-private:
-    friend response_field_status validate_response_field(http_field_kind kind, std::string_view value, response_field_state& state) noexcept;
-
-    bool content_type_seen_{false};
-};
-
-// Sender-only response metadata semantics. Callers validate field-name/value bytes
-// and retain protocol-specific framing, connection, and forbidden-field rules.
-// A fresh state also validates one value before an http_response setter commits
-// its replacement; the setter owns the separate append/replace policy.
-[[nodiscard]] response_field_status validate_response_field(http_field_kind kind, std::string_view value, response_field_state& state) noexcept;
+// Per-field grammar checked before insertion. The owning block and the
+// unframed writer enforce singletons across the complete field section.
+[[nodiscard]] bool valid_response_field_value(const http_field_classification& field, std::string_view value, http_field_list_role role = http_field_list_role::sender) noexcept;
 
 // The single rule for one generated request trailer field: valid field syntax
 // (RFC 9110 section 5), a name a sender may place in request trailers (RFC 9110
@@ -71,10 +55,16 @@ private:
 class http_unframed_response_sender_validator final {
 public:
     [[nodiscard]] const http_field_classification* validate(std::string_view name, std::string_view value) noexcept;
+    [[nodiscard]] const http_field_classification* validate_interim(std::string_view name, std::string_view value) noexcept;
+    [[nodiscard]] std::string_view wire_value(const http_header_view& field, std::string_view generated_date = {}) const noexcept;
+    [[nodiscard]] bool has_date() const noexcept {
+        return !date_.empty();
+    }
 
 private:
-    response_field_state fields_;
     response_metadata_state metadata_;
+    std::string_view date_;
+    bool content_location_seen_{false};
 };
 
 [[nodiscard]] inline bool http_is_weak_etag(std::string_view value) noexcept {

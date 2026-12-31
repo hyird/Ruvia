@@ -9,6 +9,7 @@
 #include <tl/expected.hpp>
 
 #include "fields/http_content_range_wire.h"
+#include "fields/http_date_parts.h"
 #include "fields/http_field_kind.h"
 #include "message/http_connection_fields.h"
 #include "message/http_message_access.h"
@@ -37,6 +38,16 @@ namespace ruvia::detail {
     return http_ascii_equals_ignore_case(http_trim_ows(http_response_header_state_access::known_header_value(response.headers(), response_header_transfer_encoding)), "chunked");
 }
 
+// The response remains reusable with a different origination date. Only
+// local Last-Modified fields are generated here, not forwarded validators.
+[[nodiscard]] inline std::string_view response_last_modified_value(const http_response_headers& headers, const http_response_header& modified, std::string_view generated_date) noexcept {
+    if (http_response_header_access::field_role(modified) == http_field_list_role::recipient) {
+        return modified.value();
+    }
+    const auto date = http_response_header_state_access::known_header(headers, response_header_date);
+    return limit_http_last_modified(modified.value(), date ? date->value() : generated_date);
+}
+
 [[nodiscard]] bool has_http_response_challenge(const http_response_headers& headers, std::string_view name);
 [[nodiscard]] bool valid_http_response_metadata(const http_response_headers& headers) noexcept;
 [[nodiscard]] bool valid_partial_response_fields(const http_response_headers& headers, std::optional<std::uint64_t> content_length) noexcept;
@@ -45,6 +56,10 @@ namespace ruvia::detail {
 // not an application hint that the protocol writer will replace.
 [[nodiscard]] inline bool has_required_response_fields(const http_response& response, std::optional<std::uint64_t> content_length, bool tunnel_request) {
     if (!valid_http_response_metadata(response.headers())) {
+        return false;
+    }
+    // RFC 9297 §3.4 limits the field itself, including a false indication.
+    if (response_has_known_header(response, response_header_capsule_protocol) && !response.status().is_successful() && response.status() != http_status::switching_protocols) {
         return false;
     }
     switch (response.status().value()) {

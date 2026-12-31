@@ -160,7 +160,11 @@ void skip_extension_ows(std::string_view& input) noexcept {
 [[nodiscard]] std::vector<http_header> copy_websocket_response_headers(std::span<const http_header_view> headers, std::string_view subprotocol, std::string_view extension) {
     http_field_section_budget size;
     (void)size.add(websocket_switching_protocols_head_prefix.size() + websocket_accept_key{}.size() + std::string_view("\r\n\r\n").size());
-    if ((!subprotocol.empty() && !size.add_field("sec-websocket-protocol", subprotocol)) ||
+    // The fixed prefix charges bytes but no field slots. Count Upgrade,
+    // Connection and Sec-WebSocket-Accept (RFC 6455 §4.2.2) as well.
+    const auto generated_fields = 3U + static_cast<std::size_t>(!subprotocol.empty()) + static_cast<std::size_t>(!extension.empty());
+    if (headers.size() > max_http_header_fields - generated_fields ||
+        (!subprotocol.empty() && !size.add_field("sec-websocket-protocol", subprotocol)) ||
         (!extension.empty() && !size.add_field("sec-websocket-extensions", extension))) {
         throw std::length_error("WebSocket handshake response headers are too large");
     }
@@ -174,7 +178,7 @@ void skip_extension_ows(std::string_view& input) noexcept {
     std::vector<http_header> result;
     result.reserve(headers.size());
     for (const auto& header : headers) {
-        result.push_back(http_header::with_lowercase_name(header.name(), header.value()));
+        result.push_back(http_header::with_lowercase_name(header.name(), validator.wire_value(header)));
     }
     return result;
 }

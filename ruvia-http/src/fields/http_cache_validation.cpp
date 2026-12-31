@@ -13,6 +13,7 @@
 #include "message/http_message_access.h"
 #include "message/http_message_framing_fields.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/detail/http_digest_fields.h"
 #include "ruvia/detail/response_header_batch.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_content_coding.h"
@@ -181,27 +182,25 @@ struct http_age_field final {
 
 [[nodiscard]] bool is_http_304_cache_merge_excluded_header(std::string_view field_name) noexcept {
     switch (field_name.size()) {
-        case 6U:
-            return http_ascii_equals_ignore_case(field_name, "Digest");
         case 7U:
             return http_ascii_equals_ignore_case(field_name, "Trailer");
-        case 11U:
-            return http_ascii_equals_ignore_case(field_name, "Content-MD5") || http_ascii_equals_ignore_case(field_name, "Repr-Digest");
         case 12U:
             return http_ascii_equals_ignore_case(field_name, "Content-Type");
         case 13U:
             return http_ascii_equals_ignore_case(field_name, "Content-Range");
         case 14U:
-            return http_ascii_equals_ignore_case(field_name, "Content-Length") || http_ascii_equals_ignore_case(field_name, "Content-Digest");
+            if (http_ascii_equals_ignore_case(field_name, "Content-Length")) {
+                return true;
+            }
+            break;
         case 16U:
             return http_ascii_equals_ignore_case(field_name, "Content-Encoding");
         case 17U:
             return http_ascii_equals_ignore_case(field_name, "Transfer-Encoding");
         case 19U:
             return http_ascii_equals_ignore_case(field_name, "Content-Disposition");
-        default:
-            return false;
     }
+    return detail::http_digest_field(field_name) != detail::http_digest_scope::none;
 }
 
 // Collect validators on the same forward pass that compares coding stacks.

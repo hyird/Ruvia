@@ -20,6 +20,7 @@
 #include "ruvia/capability_scope.h"
 #include "ruvia/context.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/detail/http_digest_fields.h"
 #include "ruvia/detail/response_header_batch.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_client.h"
@@ -83,13 +84,12 @@ enum class forwarded_body_change : std::uint8_t {
     }
     // HEAD may send no content while retaining the selected representation
     // (RFC 9530 §§2–3, Appendix B.2).
-    if (change != forwarded_body_change::representation_missing &&
-        (http_ascii_equals_ignore_case(name, "Content-Digest") || http_ascii_equals_ignore_case(name, "Content-MD5"))) {
-        return true;
+    const auto scope = detail::http_digest_field(name);
+    if (scope == detail::http_digest_scope::content) {
+        return change != forwarded_body_change::representation_missing;
     }
     return change != forwarded_body_change::content_suppressed &&
-        (http_ascii_equals_ignore_case(name, "Repr-Digest") || http_ascii_equals_ignore_case(name, "Digest") ||
-            (change != forwarded_body_change::decoded && http_ascii_equals_ignore_case(name, "ETag")));
+        (scope == detail::http_digest_scope::representation || (change != forwarded_body_change::decoded && http_ascii_equals_ignore_case(name, "ETag")));
 }
 
 // Trailer names describe the outgoing trailer section. Reannounce only the

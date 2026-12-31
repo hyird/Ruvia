@@ -100,40 +100,17 @@ http_origin_view http_client_resolved_redirect::origin() const& {
 tl::expected<http_client_resolved_redirect, http_client_redirect_resolution_error> resolve_http_client_redirect_target(const http_origin_view& origin, http_client_redirect_target_options options) {
     const auto target_policy = options.request_target_policy_;
     const auto current_target = options.current_target_.view();
-    auto location = options.location_.view();
     auto base = detail::parse_uri_path_query(current_target, detail::uri_path_kind::origin_form, target_policy);
     if (!base) {
         return tl::unexpected(http_client_redirect_resolution_error::invalid_current_target);
     }
 
-    location = http_trim_ows(location);
-    if (const auto hash = location.find('#'); hash != std::string_view::npos) {
-        if (!detail::is_valid_uri_query_or_fragment(location.substr(hash + 1), target_policy)) {
-            return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
-        }
-        location = location.substr(0, hash);
-    }
-
-    std::string_view scheme;
-    const auto delimiter = location.find_first_of(":/?");
-    if (delimiter != std::string_view::npos && location[delimiter] == ':') {
-        scheme = location.substr(0, delimiter);
-        if (!detail::is_valid_uri_scheme(scheme)) {
-            return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
-        }
-        location.remove_prefix(delimiter + 1);
-    }
-    std::optional<std::string_view> authority;
-    if (location.starts_with("//")) {
-        location.remove_prefix(2);
-        authority = location.substr(0, location.find_first_of("/?"));
-        location.remove_prefix(authority->size());
-    }
-    const auto parts = detail::parse_uri_path_query(location, detail::uri_path_kind::redirect, target_policy);
-    if (!parts) {
+    const auto reference = detail::parse_uri_reference(http_trim_ows(options.location_), target_policy);
+    if (!reference) {
         return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
     }
-
+    const auto scheme = reference->scheme_;
+    const auto authority = reference->authority_;
     auto target_scheme = origin.scheme();
     if (!scheme.empty()) {
         const bool is_https = http_ascii_equals_ignore_case(scheme, "https");
@@ -165,13 +142,13 @@ tl::expected<http_client_resolved_redirect, http_client_redirect_resolution_erro
         // A new authority inherits neither the previous path nor its query.
         *base = {.path_ = "/"};
     }
-    auto resolved = resolve_redirect_target(*base, *parts);
+    auto resolved = resolve_redirect_target(*base, reference->target_);
     if (!resolved) {
         return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
     }
     // An origin-form base always has a path. Only a new authority can
     // replace it with an empty one (RFC 3986 §5.2.2).
-    const bool has_path = !authority || !parts->path_.empty();
+    const bool has_path = !authority || !reference->target_.path_.empty();
     return http_client_resolved_redirect(target_scheme, std::string(resolved_host), port, std::move(*resolved), cross_origin, has_path);
 }
 

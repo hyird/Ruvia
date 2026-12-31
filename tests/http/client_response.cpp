@@ -692,7 +692,15 @@ TEST(Ruvia, http_client_out_of_range_status_http10_te_and_content_encoding) {
         EXPECT_TRUE(parse_fails("GET", std::string(bad) + "\r\nContent-Length: 0"));
     }
 
-    EXPECT_TRUE(require_close_delimited(plan_of("GET", "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked")).transfer_codings().empty());
+    // Faulty HTTP/1.0 framing must not expose chunk delimiters or coded
+    // bytes as close-delimited content, even when the peer offers keep-alive.
+    for (const std::string_view wire : {"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n", "HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nTransfer-Encoding: gzip\r\n\r\n"}) {
+        auto parser = https_parser({.method_ = "GET"});
+        const auto result = parser.parse(wire);
+        expect_parse_err(result, http1_client_response_parse_error::invalid_transfer_encoding);
+        EXPECT_EQ(result.consumed_bytes(), 0U);
+        EXPECT_EQ(parser.state(), ruvia::codec_state::failed);
+    }
     EXPECT_EQ(parse_failure_error("GET", "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5"), http1_client_response_parse_error::content_length_and_transfer_encoding);
     for (const auto& [method, resp] : {std::pair{"HEAD", "HTTP/1.0 200 OK\r\nTransfer-Encoding: gzip\r\nConnection: keep-alive"}, {"GET", "HTTP/1.0 304 Not Modified\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive"}, {"GET", "HTTP/1.0 204 No Content\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive"}}) {
         const auto p = plan_of(method, resp);

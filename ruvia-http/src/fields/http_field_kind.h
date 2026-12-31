@@ -21,9 +21,11 @@ enum class http_field_kind : std::uint8_t { other,
     access_control_request_headers,
     access_control_request_method,
     authorization,
+    capsule_protocol,
     connection,
     content_encoding,
     content_length,
+    content_location,
     content_type,
     cookie,
     date,
@@ -37,6 +39,7 @@ enum class http_field_kind : std::uint8_t { other,
     max_forwards,
     origin,
     range,
+    referer,
     sec_websocket_key,
     sec_websocket_protocol,
     sec_websocket_version,
@@ -69,7 +72,10 @@ inline constexpr std::size_t http_field_kind_count = static_cast<std::uint8_t>(h
         case http_field_kind::access_control_request_method:
         case http_field_kind::authorization:
         case http_field_kind::proxy_authorization:
+        case http_field_kind::capsule_protocol:
+        case http_field_kind::content_location:
         case http_field_kind::content_type:
+        case http_field_kind::referer:
         case http_field_kind::date:
         case http_field_kind::if_modified_since:
         case http_field_kind::if_range:
@@ -141,7 +147,8 @@ inline constexpr std::uint32_t response_header_accept_encoding = 1U << 27;
 inline constexpr std::uint32_t response_header_age = 1U << 28;
 inline constexpr std::uint32_t response_header_expires = 1U << 29;
 inline constexpr std::uint32_t response_header_retry_after = 1U << 30;
-inline constexpr std::uint32_t last_response_header_bit = response_header_retry_after;
+inline constexpr std::uint32_t response_header_capsule_protocol = 1U << 31;
+inline constexpr std::uint32_t last_response_header_bit = response_header_capsule_protocol;
 
 [[nodiscard]] inline constexpr std::size_t response_known_header_slot(std::uint32_t bit) noexcept {
     constexpr std::uint32_t known_mask = (1U << response_known_header_count) - 1U;
@@ -154,7 +161,7 @@ inline constexpr std::uint32_t last_response_header_bit = response_header_retry_
 [[nodiscard]] inline bool response_header_append_forbidden(std::uint32_t bit) noexcept {
     constexpr auto singletons = response_header_content_length | response_header_content_type | response_header_date | response_header_server | response_header_transfer_encoding |
         response_header_access_control_allow_origin | response_header_access_control_allow_credentials | response_header_access_control_max_age | response_header_content_range |
-        response_header_etag | response_header_last_modified | response_header_location | response_header_age | response_header_expires | response_header_retry_after;
+        response_header_etag | response_header_last_modified | response_header_location | response_header_age | response_header_expires | response_header_retry_after | response_header_capsule_protocol;
     return (bit & singletons) != 0;
 }
 

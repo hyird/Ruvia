@@ -12,7 +12,8 @@ namespace ruvia {
 
 // RFC 9110 section 2.2 distinguishes forwarding received fields from generating
 // them. Forwarded negotiation, precondition, Range, Date, Max-Forwards,
-// Content-Type, Origin and CORS request values are preserved;
+// Content-Type, Content-Location, Referer, Capsule-Protocol, Origin and
+// CORS request values are preserved;
 // Content-Encoding and HTTP/1 Upgrade tolerate legal empty list members.
 // This never relaxes field-byte safety, singleton counts or writer ownership.
 // The forwarding driver still removes/rebuilds hop-by-hop fields (section 7.6.1).

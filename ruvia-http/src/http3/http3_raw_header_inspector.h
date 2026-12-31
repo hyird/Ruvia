@@ -143,6 +143,7 @@ class http3_raw_header_inspector final {
 public:
     struct section_report final {
         bool rejected_{false};
+        bool final_response_has_length_{false};
         rcbuf_owner connect_length_;
     };
 
@@ -214,6 +215,7 @@ private:
         rcbuf_owner connect_length_;
         section_phase phase_{section_phase::head};
         bool rejected_{false};
+        bool final_response_has_length_{false};
         bool blocked_{false};
         bool blocked_fin_{false};
         bool read_aborted_{false};

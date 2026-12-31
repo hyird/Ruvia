@@ -186,7 +186,8 @@ private:
 // The plan must describe the same response representation.
 // Canonical Content-Length is measured and emitted from the same decimal token.
 // An explicit Date is preserved; otherwise when `generated_date` is provided
-// a formatted IMF-fixdate header line is emitted. Returns
+// a formatted IMF-fixdate header line is emitted. A locally generated
+// Last-Modified is capped at that Date on the wire (RFC 9110 §8.8.2.1). Returns
 // http_response_head_error::response_plan_mismatch when the plan disagrees with
 // the response, or http_response_head_error::invalid_message when a head breaks
 // a message rule or the head size bound, before touching `head`. The plan owns
@@ -276,8 +277,8 @@ private:
 // Allocation-free HTTP/1.1 interim-head writer. It validates the complete
 // borrowed field set against max_http_header_fields/max_http_header_bytes
 // before touching output, returning http_response_head_error::invalid_message
-// for an unsendable head. No Server or Date field is injected: the encoded
-// fields are exactly those represented by http_interim_response_head.
+// for an unsendable head. No Server or Date field is injected. An explicit
+// Date caps a later Last-Modified regardless of field order.
 [[nodiscard]] std::variant<prepared_http1_interim_response, http1_interim_response_buffer_too_small, http_response_head_error> prepare_http1_interim_response_head(const http_interim_response_head& response, std::span<char> head_buffer RUVIA_LIFETIMEBOUND);
 
 class http1_response_stream_plan final {

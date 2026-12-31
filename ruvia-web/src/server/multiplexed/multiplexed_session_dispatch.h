@@ -253,7 +253,7 @@ public:
         throw_if_terminated();
         throw_if_body_failed();
 
-        const auto trailer_section = state_.validate_trailers(trailers.view());
+        const auto trailer_section = compression_.prepare_trailers(trailers.mutable_view(), state_);
         if (step == response_stream_state::finish_step::commit_head) {
             co_await commit_head(response_trailer_intent(trailer_section));
             throw_if_body_failed();

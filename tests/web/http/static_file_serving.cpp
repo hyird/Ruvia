@@ -387,6 +387,45 @@ TEST(Ruvia, static_root_async_open_cold_task_lifetimes_and_resident_storage) {
     loops.join();
 }
 
+TEST(Ruvia, file_digests_follow_the_selected_representation_and_actual_content) {
+    const ruvia::test::scoped_temp_directory dir("ruvia_file_digests");
+    const auto path = dir.path() / "item.txt";
+    write_file(path, "0123456789");
+    const auto coded_bytes = ruvia::encode_http_content(ruvia::http_content_coding::gzip, "0123456789", {.max_encoded_bytes_ = 128});
+    ASSERT_TRUE(coded_bytes);
+    const auto sidecar = dir.path() / "item.txt.gz";
+    write_file(sidecar, *coded_bytes);
+    fs::last_write_time(sidecar, fs::last_write_time(path) + std::chrono::hours(1));
+    const ruvia::static_root_snapshot root(dir.path(), {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}});
+    constexpr std::array fields{ruvia::http_header_view{"Content-Digest", "sha-256=:YWJj:"}, ruvia::http_header_view{"cONTENT-md5", "YWJj"}, ruvia::http_header_view{"Repr-Digest", "sha-256=:YWJj:"}, ruvia::http_header_view{"Digest", "SHA-256=YWJj"}, ruvia::http_header_view{"X-Trace", "kept"}};
+    const ruvia::response_options head{.headers_ = fields};
+    const auto check = [](const ruvia::http_response& response, ruvia::http_status_code status, bool content, bool representation) {
+        EXPECT_EQ(response.status(), status);
+        EXPECT_EQ(response.header("X-Trace"), "kept");
+        EXPECT_EQ(response.header("Content-Digest").has_value(), content);
+        EXPECT_EQ(response.header("Content-MD5").has_value(), content);
+        EXPECT_EQ(response.header("Repr-Digest").has_value(), representation);
+        EXPECT_EQ(response.header("Digest").has_value(), representation);
+    };
+    for (const bool indexed : {false, true}) {
+        const auto serve = [&](const ruvia::test_request& request) {
+            return indexed ? serve_static(root, {.relative_path_ = "item.txt", .negotiate_precompressed_ = false}, request, head) : serve_direct({.path_ = path}, request, head);
+        };
+        check(serve(make_req()), ruvia::http_status::ok, true, true);
+        check(serve(make_req("GET", "/", {{"Range", "items=1-2"}})), ruvia::http_status::ok, true, true);
+        check(serve(make_req("GET", "/", {{"Range", "bytes=0-9"}})), ruvia::http_status::partial_content, true, true);
+        check(serve(make_req("HEAD")), ruvia::http_status::ok, false, true);
+        check(serve(make_req("GET", "/", {{"If-None-Match", "*"}})), ruvia::http_status::not_modified, false, false);
+        check(serve(make_req("GET", "/", {{"Range", "bytes=10-"}})), ruvia::http_status::range_not_satisfiable, false, false);
+        for (const auto range : {"bytes=1-2", "bytes=1-2,7-8"}) {
+            check(serve(make_req("GET", "/", {{"Range", range}})), ruvia::http_status::partial_content, false, true);
+        }
+    }
+    const auto coded = serve_static(root, {.relative_path_ = "item.txt", .negotiate_precompressed_ = true}, make_req("GET", "/", {{"Accept-Encoding", "gzip, identity;q=0"}}), head);
+    ASSERT_EQ(coded.header("Content-Encoding"), "gzip");
+    check(coded, ruvia::http_status::ok, false, false);
+}
+
 TEST(Ruvia, static_file_ranges_status_precedence_error_heads_and_vary) {
     const ruvia::test::scoped_temp_directory tmp("ruvia_static_ranges");
     const auto& dir = tmp.path();

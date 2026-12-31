@@ -351,10 +351,7 @@ ruvia::task<void> run_utf8_target_policy(asio::io_context& io, const ruvia::even
         loop,
         {.request_stream_ = [&](ruvia::request_stream& s) -> ruvia::task<void> {
         if (s.request().target() == redir_src) {
-            ruvia::http_response redir;
-            redir.status(ruvia::http_status::found);
-            redir.header("Location", redir_dst);
-            s.response().set(std::move(redir));
+            s.response().set(ruvia::response::redirect({.location_ = redir_dst}));
         } else {
             s.response().set(ruvia::response::text(std::string(s.request().target())));
         }
@@ -374,12 +371,12 @@ ruvia::task<void> run_utf8_target_policy(asio::io_context& io, const ruvia::even
             try {
                 auto r1 = unwrap_client(co_await cli.executor().get(utf8_target).send());
                 EXPECT_TRUE(r1.status() == ruvia::http_status::ok && co_await read_response_text(r1) == utf8_target);
-                if (!proto.http2_) {
-                    auto rr = unwrap_client(co_await cli.executor().get(redir_src).redirects(2).send());
-                    EXPECT_TRUE(rr.status() == ruvia::http_status::ok && co_await read_response_text(rr) == redir_dst);
-                } else {
+                if (proto.http2_) {
                     EXPECT_EQ(r1.protocol_version(), ruvia::http_protocol_version::http2);
                 }
+                auto rr = unwrap_client(co_await cli.executor().get(redir_src).redirects(2).send());
+                EXPECT_EQ(rr.status(), ruvia::http_status::ok);
+                EXPECT_EQ(co_await read_response_text(rr), "/%E7%9B%AE%E6%A0%87/%5Bv2%5D?ok=1");
             } catch (...) {
                 inner = std::current_exception();
             }

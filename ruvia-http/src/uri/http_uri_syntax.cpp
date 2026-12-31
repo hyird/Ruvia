@@ -389,6 +389,37 @@ namespace ruvia {
 
 namespace ruvia::detail {
 
+std::optional<uri_reference> parse_uri_reference(borrowed_text input, http_request_target_policy policy) noexcept {
+    auto value = input.view();
+    const auto hash = value.find('#');
+    if (hash != std::string_view::npos) {
+        if (!is_valid_uri_query_or_fragment(value.substr(hash + 1), policy)) {
+            return std::nullopt;
+        }
+        value = value.substr(0, hash);
+    }
+    std::string_view scheme;
+    const auto delimiter = value.find_first_of(":/?");
+    if (delimiter != std::string_view::npos && value[delimiter] == ':') {
+        scheme = value.substr(0, delimiter);
+        if (!is_valid_uri_scheme(scheme)) {
+            return std::nullopt;
+        }
+        value.remove_prefix(delimiter + 1);
+    }
+    std::optional<std::string_view> authority;
+    if (value.starts_with("//")) {
+        value.remove_prefix(2);
+        authority = value.substr(0, value.find_first_of("/?"));
+        value.remove_prefix(authority->size());
+    }
+    const auto target = parse_uri_path_query(value, uri_path_kind::redirect, policy);
+    if (!target) {
+        return std::nullopt;
+    }
+    return uri_reference{scheme, authority, *target, hash != std::string_view::npos};
+}
+
 bool is_valid_uri_authority(std::string_view value) noexcept {
     auto host_and_port = value;
     if (const auto delimiter = value.find('@'); delimiter != std::string_view::npos) {

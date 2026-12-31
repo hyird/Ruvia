@@ -281,6 +281,19 @@ std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::stri
     }
 }
 
+std::string_view detail::limit_http_last_modified(std::string_view modified, std::string_view date) noexcept {
+    if (date.size() != http_imf_fixdate_size || date == modified) {
+        return modified;
+    }
+    const auto origin = parse_http_date_fields(date, std::nullopt);
+    const auto last = parse_http_date_fields(modified, std::nullopt);
+    // A leap second precedes the next minute even when time_t is identical.
+    if (origin && last && (last->seconds_ > origin->seconds_ || (last->seconds_ == origin->seconds_ && origin->leap_second_ && !last->leap_second_))) {
+        return date;
+    }
+    return modified;
+}
+
 std::optional<std::time_t> parse_http_date(std::string_view value, std::optional<std::time_t> rfc850_reference) noexcept {
     if (const auto date = detail::parse_http_date_fields(value, rfc850_reference)) {
         return date->seconds_;
