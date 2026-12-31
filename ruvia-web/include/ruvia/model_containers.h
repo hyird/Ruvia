@@ -31,15 +31,11 @@ class model_map;
 
 namespace detail {
 
-struct model_value_factory;
-
 [[nodiscard]] std::uint64_t hash_map_key(std::string_view key) noexcept;
 [[nodiscard]] std::size_t model_map_bucket_size(std::size_t needed_entries);
 
 template <model_property kind, typename value_type, typename... ancestors>
 inline constexpr bool contains_model_property<kind, model_array<value_type>, ancestors...> = contains_model_property<kind, std::remove_cvref_t<value_type>, ancestors...>;
-template <model_property kind, typename value_type, typename... ancestors>
-inline constexpr bool contains_model_property<kind, model_array<std::optional<value_type>>, ancestors...> = contains_model_property<kind, std::remove_cvref_t<value_type>, ancestors...>;
 template <model_property kind, typename value_type, typename... ancestors>
 inline constexpr bool contains_model_property<kind, model_boxed_array<value_type>, ancestors...> = contains_model_property<kind, std::remove_cvref_t<value_type>, ancestors...>;
 template <model_property kind, typename value_type, typename... ancestors>
@@ -1017,50 +1013,4 @@ private:
     std::vector<std::uint32_t> buckets_;
 };
 
-namespace detail {
-
-struct model_value_factory final {
-    template <typename target_type>
-    static void emplace_parsed(target_type& target, typename target_type::value_type&& value) {
-        target.emplace_parsed(std::move(value));
-    }
-
-    template <typename v_type>
-    [[nodiscard]] static auto prepare_map_key(const model_map<v_type>& target, std::string_view key) noexcept {
-        return target.locate_key(key);
-    }
-
-    template <typename v_type>
-    static void emplace_parsed_map_new(model_map<v_type>& target, std::string_view key, v_type&& value, typename model_map<v_type>::key_position position) {
-        target.append_unique(key, std::move(value), position);
-    }
-};
-
-template <typename t_type>
-struct model_collection_parse_access<model_array<t_type>> final {
-    static void emplace_parsed(model_array<t_type>& target, t_type&& value) {
-        model_value_factory::emplace_parsed(target, std::move(value));
-    }
-};
-
-template <typename t_type>
-struct model_collection_parse_access<model_boxed_array<t_type>> final {
-    static void emplace_parsed(model_boxed_array<t_type>& target, t_type&& value) {
-        model_value_factory::emplace_parsed(target, std::move(value));
-    }
-};
-
-template <typename v_type>
-struct model_collection_parse_access<model_map<v_type>> final {
-    [[nodiscard]] static auto prepare_map_key(const model_map<v_type>& target, std::string_view key) noexcept {
-        return model_value_factory::prepare_map_key(target, key);
-    }
-
-    template <typename position_type>
-    static void emplace_parsed_map_new(model_map<v_type>& target, std::string_view key, v_type&& value, position_type position) {
-        model_value_factory::emplace_parsed_map_new(target, key, std::move(value), position);
-    }
-};
-
-}  // namespace detail
 }  // namespace ruvia

@@ -35,10 +35,7 @@ json_parse_budget::json_parse_budget(model_parse_options options, std::vector<va
     json_parse_budget(remaining_budget_tag{}, (validate_model_parse_options(options), options), issues) {}
 
 json_parse_budget::json_parse_budget(remaining_budget_tag, model_parse_options options, std::vector<validation_issue>* issues) noexcept :
-    elements_(options.max_array_elements_),
-    bytes_(options.max_representation_bytes_),
-    scanned_tokens_(options.max_scanned_tokens_),
-    reject_unknown_fields_(options.reject_unknown_fields_),
+    model_parse_budget(options),
     reject_duplicate_keys_(options.reject_duplicate_keys_),
     coerce_scalars_(options.coerce_scalars_),
     issues_(issues) {}
@@ -65,15 +62,6 @@ void json_parse_budget::record_unknown_field(std::size_t depth, std::string_view
         return;
     }
     add_issue(model_path(path(), key), "unknown_field", "is not declared");
-}
-
-bool json_parse_budget::consume_bytes(std::size_t bytes_value) noexcept {
-    if (bytes_value > bytes_) {
-        exhausted_ = true;
-        return false;
-    }
-    bytes_ -= bytes_value;
-    return true;
 }
 
 bool json_parse_budget::consume_owned_text(std::size_t bytes, json_text_charge charge, bool first_chunk) noexcept {
@@ -110,32 +98,6 @@ std::optional<json_string_token> json_parse_budget::parse_member_prefix(std::str
         return std::nullopt;
     }
     return token;
-}
-
-bool json_parse_budget::consume_element() noexcept {
-    return consume_elements(1);
-}
-
-bool json_parse_budget::consume_elements(std::size_t count) noexcept {
-    if (count > elements_) {
-        exhausted_ = true;
-        return false;
-    }
-    elements_ -= count;
-    return true;
-}
-
-bool json_parse_budget::consume_scanned_token() noexcept {
-    return consume_scanned_tokens(1);
-}
-
-bool json_parse_budget::consume_scanned_tokens(std::size_t count) noexcept {
-    if (count > scanned_tokens_) {
-        exhausted_ = true;
-        return false;
-    }
-    scanned_tokens_ -= count;
-    return true;
 }
 
 model_parse_options json_parse_budget::effective_options() const noexcept {
@@ -567,6 +529,12 @@ struct json_index_range final {
 // The allocation of a lookup table must not affect either logical quota.
 [[nodiscard]] bool charge_subtree(json_parse_budget& budget, std::size_t nodes, std::size_t members) noexcept {
     return budget.consume_scanned_tokens(nodes + members) && budget.consume_elements(nodes - 1 - members);
+}
+
+[[nodiscard]] bool subtree_has_duplicate_members(const json_document& doc, std::span<const json_index_node> nodes) noexcept {
+    return !doc.options_.reject_duplicate_keys_ && std::ranges::any_of(nodes, [&doc](const auto& node) {
+        return node.kind() == json_node_kind::object && has_duplicate_json_members(doc, node, doc.base_ptr_);
+    });
 }
 
 struct json_subtree_index final {
@@ -1081,6 +1049,34 @@ bool json_parse_budget::skip_value(const indexed_json_cursor& cursor, std::size_
     return charge_subtree(*this, nodes.size(), members);
 }
 
+std::optional<model_string> json_parse_budget::read_raw_value(std::string_view& input, std::size_t depth) {
+    skip_json_whitespace(input);
+    const auto start = input;
+    // Only strict objects need decoded member names for duplicate detection.
+    if (reject_duplicate_keys_ && (input.starts_with('{') || input.starts_with('['))) {
+        if (!index_json_document(input, depth, 0, false, *this)) {
+            return std::nullopt;
+        }
+    } else if (!skip_value(input, depth)) {
+        return std::nullopt;
+    }
+    const auto raw = start.substr(0, start.size() - input.size());
+    if (!consume_owned_text(raw.size())) {
+        return std::nullopt;
+    }
+    return model_string(raw);
+}
+
+std::optional<model_string> json_parse_budget::read_raw_value(const indexed_json_cursor& cursor, std::size_t depth) {
+    if (!skip_value(cursor, depth) || !consume_owned_text(cursor.view().size())) {
+        return std::nullopt;
+    }
+    if (reject_duplicate_keys_ && cursor.doc_ && subtree_has_duplicate_members(*cursor.doc_, subtree_nodes(*cursor.doc_, cursor.node_index_))) {
+        return std::nullopt;
+    }
+    return model_string(cursor.view());
+}
+
 json_token_storage::json_token_storage(std::shared_ptr<json_document> doc, std::uint32_t node_index, std::string_view slice) noexcept :
     doc_(std::move(doc)),
     node_index_(node_index),
@@ -1196,6 +1192,14 @@ tl::expected<json_token_storage, model_parse_error> json_token_storage::parse_bo
     return json_token_storage(std::move(doc), 0, slice);
 }
 
+json_token_storage index_raw_json(std::string_view raw) {
+    auto token = json_token_storage::parse_borrowed(raw, sizeof(json_value), {}, false, "invalid raw JSON field", true);
+    if (!token) {
+        throw std::invalid_argument("raw JSON model field does not contain valid JSON");
+    }
+    return std::move(*token);
+}
+
 tl::expected<json_token_storage, model_parse_error> json_token_storage::parse_owned(
     std::string_view body, std::size_t token_struct_size, model_parse_options options, bool require_object, const char* error_message, std::string* transfer) {
     std::string_view slice;
@@ -1243,12 +1247,8 @@ std::optional<json_token_storage> json_token_storage::extract_indexed_subtree(
     if (!subtree.charge(budget)) {
         return std::nullopt;
     }
-    if (options.reject_duplicate_keys_ && !cursor.doc_->options_.reject_duplicate_keys_) {
-        for (const auto& node : subtree.nodes_) {
-            if (node.kind() == json_node_kind::object && has_duplicate_json_members(*cursor.doc_, node, cursor.doc_->base_ptr_)) {
-                return std::nullopt;
-            }
-        }
+    if (options.reject_duplicate_keys_ && subtree_has_duplicate_members(*cursor.doc_, subtree.nodes_)) {
+        return std::nullopt;
     }
     auto doc = std::make_shared<json_document>();
     doc->options_ = options;

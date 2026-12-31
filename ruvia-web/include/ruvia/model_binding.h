@@ -3,6 +3,7 @@
 #include <concepts>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -12,6 +13,7 @@
 
 #include "ruvia/context.h"
 #include "ruvia/http_error.h"
+#include "ruvia/http_header.h"
 #include "ruvia/http_status.h"
 #include "ruvia/middleware.h"
 #include "ruvia/model_form.h"
@@ -71,24 +73,23 @@ template <validation_target target>
 inline constexpr bool reads_request_body = target == validation_target::json || target == validation_target::form || target == validation_target::body || target == validation_target::input;
 
 template <validation_target target>
-[[nodiscard]] request_fields_input request_fields(context_request request) {
+[[nodiscard]] std::span<const http_header_view> request_fields(context_request request) {
     if constexpr (target == validation_target::query) {
-        return {request.query_fields().entries()};
+        return request.query_fields().entries();
     } else if constexpr (target == validation_target::param) {
-        return {request.param_fields().entries()};
+        return request.param_fields().entries();
     } else if constexpr (target == validation_target::header) {
-        return {request.header_fields().entries(), true};
+        return request.header_fields().entries();
     } else {
         static_assert(target == validation_target::cookie);
-        return {request.cookie_fields().entries()};
+        return request.cookie_fields().entries();
     }
 }
 
 template <typename model_type>
 struct request_model_reader final {
     static constexpr bool json_input = std::same_as<model_type, std::remove_cvref_t<model_type>> && model_input_field<model_type>;
-    static constexpr bool object_input = json_input && ruvia_model<model_type>;
-    static constexpr bool form_input = object_input && is_form_parsable_model<model_type>;
+    static constexpr bool form_input = json_input && is_form_parsable_model<model_type>;
 
     template <validation_target target>
         requires(!reads_request_body<target>)
@@ -159,7 +160,7 @@ private:
 
         [[nodiscard]] tl::expected<model_type, model_parse_error> parse_source(model_parse_options options) const {
             if constexpr (!reads_request_body<target>) {
-                return form_model_parser<model_type>::parse(request_fields<target>(request_), options);
+                return form_model_parser<model_type>::template parse<target == validation_target::header>(request_fields<target>(request_), options);
             } else if constexpr (target == validation_target::json) {
                 return parse_json_with_budget<model_type>(*body_, options);
             } else if constexpr (target == validation_target::form) {
@@ -198,15 +199,16 @@ template <typename t_type>
 concept request_json_input = request_model_reader<t_type>::json_input;
 
 template <typename t_type>
-concept request_object_input = request_model_reader<t_type>::object_input;
+concept request_form_input = request_model_reader<t_type>::form_input;
 
 template <typename t_type>
-concept request_form_input = request_model_reader<t_type>::form_input;
+concept request_header_input = request_form_input<t_type> && model_wire_names_for<t_type, true>.valid_;
 
 }  // namespace detail
 
 template <validation_target target, typename body_type, model_parse_options options = model_parse_options{}, validation_error_status error_status = http_status::bad_request>
     requires((target == validation_target::json ? detail::request_json_input<body_type> : detail::request_form_input<body_type>) &&
+        (target != validation_target::header || detail::request_header_input<body_type>) &&
         options.max_array_elements_ > 0 && options.max_representation_bytes_ > 0 && options.max_scanned_tokens_ > 0 && error_status.status().is_error())
 class request_model_binder final {
 public:
@@ -296,7 +298,7 @@ template <detail::request_form_input t_type>
     return detail::request_model_reader<t_type>::template read_fields_sync<validation_target::param>(c.request(), parse_options);
 }
 
-template <detail::request_form_input t_type>
+template <detail::request_header_input t_type>
 [[nodiscard]] inline tl::expected<t_type, request_bind_error> read_headers(const context& c, request_model_parse_options parse_options = {}) {
     return detail::request_model_reader<t_type>::template read_fields_sync<validation_target::header>(c.request(), parse_options);
 }

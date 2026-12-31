@@ -2,7 +2,6 @@
 #include <array>
 #include <cstddef>
 #include <cstring>
-#include <iterator>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -45,10 +44,6 @@ model_parse_error make_model_validation_error(bool structure_valid, std::vector<
     const std::string_view message = code == model_parse_error::code_type::validation_failed ? "model validation failed" : "invalid model structure";
     return model_parse_error(code, message, std::move(issues));
 }
-
-}  // namespace detail
-
-namespace detail {
 
 namespace {
 
@@ -102,11 +97,6 @@ std::string_view model_path::render_to(std::span<char> buffer) const noexcept {
     std::size_t length = 0;
     append_to_buffer(buffer, length);
     return std::string_view(buffer.data(), length);
-}
-
-void model_path::render(std::string& output) const {
-    output.resize(size_hint());
-    output.resize(render_to(output).size());
 }
 
 validation_issue model_path::make_issue(std::string_view code, std::string_view message) const {
@@ -167,6 +157,9 @@ bool is_email_like(std::string_view value) noexcept {
     return true;
 }
 
+model_issue_sink::model_issue_sink(validator& out) noexcept :
+    model_issue_sink(&out.issues_, nullptr, root_path_) {}
+
 model_issue_sink& model_issue_sink::add(std::string_view field, std::string_view code, std::string_view message) & {
     const detail::model_path target(prefix_, field);
     add_at_path(target, code, message);
@@ -174,27 +167,11 @@ model_issue_sink& model_issue_sink::add(std::string_view field, std::string_view
 }
 
 void model_issue_sink::add_at_path(const detail::model_path& path, std::string_view code, std::string_view message) {
-    if (valid_flag_ != nullptr) {
+    if (issues_) {
+        issues_->push_back(path.make_issue(code, message));
+    } else {
         *valid_flag_ = false;
     }
-    if (validator_ == nullptr) {
-        return;
-    }
-    if (const auto single = path.single_field()) {
-        validator_->add(*single, code, message);
-        return;
-    }
-    static constexpr std::size_t inline_capacity = 128;
-    if (path.size_hint() <= inline_capacity) {
-        std::array<char, inline_capacity> buffer;
-        validator_->add(path.render_to(buffer), code, message);
-        return;
-    }
-    if (!path_) {
-        path_.emplace();
-    }
-    path.render(*path_);
-    validator_->add(*path_, code, message);
 }
 
 validator& validator::operator=(const validator& other) {
@@ -227,14 +204,6 @@ validator::issue_list_type validator::take_issues() && noexcept {
     auto issues = std::move(issues_);
     issues_.clear();
     return issues;
-}
-
-void validator::prepend_issues(std::vector<validation_issue>&& earlier) {
-    if (earlier.empty()) {
-        return;
-    }
-    earlier.insert(earlier.end(), std::make_move_iterator(issues_.begin()), std::make_move_iterator(issues_.end()));
-    issues_ = std::move(earlier);
 }
 
 }  // namespace ruvia

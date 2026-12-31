@@ -66,15 +66,9 @@ template <ruvia_model claims_type>
 [[nodiscard]] std::string sign_jwt_claims(const claims_type& custom_claims, const jwt_sign_options& options) {
     detail::json_wire_sink custom_members;
     std::vector<std::string_view> custom_names;
-    detail::visit_serialized_fields(custom_claims, [&](const auto& slot, auto kind, bool comma) {
-        using slot_type = std::remove_cvref_t<decltype(slot)>;
-        custom_names.push_back(slot.wire_name());
-        custom_members.append(detail::json_member_key<slot_type::wire_name_literal>(comma));
-        if (kind == detail::serialized_field_kind::value) {
-            detail::append_json_value<typename slot_type::value_type, slot_type::binary_encoding, slot_type::stringify_int64, slot_type::decimal_number>(custom_members, *slot.value());
-        } else {
-            custom_members.append(std::string_view("null"));
-        }
+    detail::visit_json_output_members(custom_claims, [&]<fixed_string name, typename field_options>(const auto* item, bool comma) {
+        custom_names.push_back(name.view());
+        detail::append_json_output_member<name, field_options>(custom_members, item, comma);
     });
     return detail::sign_jwt_with_custom_members(std::move(custom_members).finish(), custom_names, options);
 }

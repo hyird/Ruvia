@@ -59,35 +59,36 @@ std::size_t model_map_bucket_size(std::size_t needed_entries) {
     return capacity;
 }
 
-std::size_t model_binary_token_size(std::size_t raw_size, bytes_encoding encoding) {
-    constexpr auto max_payload_size = (std::numeric_limits<std::size_t>::max)() - 2;
-    std::size_t payload_size = 0;
+std::optional<bool> parse_request_bool(std::string_view decoded) noexcept {
+    if (decoded == "true" || decoded == "1") {
+        return true;
+    }
+    if (decoded == "false" || decoded == "0") {
+        return false;
+    }
+    return std::nullopt;
+}
+
+namespace {
+
+[[nodiscard]] std::size_t binary_payload_size(std::size_t raw_size, bytes_encoding encoding) {
     switch (encoding) {
         case bytes_encoding::base64:
         case bytes_encoding::base64url: {
             const auto padding = encoding == bytes_encoding::base64url ? base64_padding::forbidden : base64_padding::required;
-            payload_size = base64_encoded_size(raw_size, padding);
-            break;
+            return base64_encoded_size(raw_size, padding);
         }
         case bytes_encoding::hex:
-            if (raw_size > max_payload_size / 2) {
-                throw std::length_error("Model binary value exceeds JSON output capacity");
+            if (raw_size > (std::numeric_limits<std::size_t>::max)() / 2) {
+                throw std::length_error("Model binary value exceeds output capacity");
             }
-            payload_size = raw_size * 2;
-            break;
+            return raw_size * 2;
         default:
             throw std::invalid_argument("invalid Model binary encoding");
     }
-    if (payload_size > max_payload_size) {
-        throw std::length_error("Model binary value exceeds JSON output capacity");
-    }
-    return payload_size + 2;
 }
 
-void write_model_binary_token(std::span<char> token, byte_view value, bytes_encoding encoding) noexcept {
-    token.front() = '"';
-    token.back() = '"';
-    const auto payload = token.subspan(1, token.size() - 2);
+void write_binary_payload(std::span<char> payload, byte_view value, bytes_encoding encoding) noexcept {
     switch (encoding) {
         case bytes_encoding::base64:
         case bytes_encoding::base64url: {
@@ -103,14 +104,37 @@ void write_model_binary_token(std::span<char> token, byte_view value, bytes_enco
     }
 }
 
-void append_model_binary(std::string& output, byte_view value, bytes_encoding encoding) {
-    const auto count = model_binary_token_size(value.size(), encoding);
+[[nodiscard]] std::span<char> append_space(std::string& output, std::size_t count) {
     const auto start = output.size();
     if (count > output.max_size() - start) {
-        throw std::length_error("Model binary value exceeds JSON output capacity");
+        throw std::length_error("Model binary value exceeds output capacity");
     }
     output.resize(start + count);
-    write_model_binary_token(std::span<char>(output.data() + start, count), value, encoding);
+    return {output.data() + start, count};
+}
+
+}  // namespace
+
+std::size_t model_binary_token_size(std::size_t raw_size, bytes_encoding encoding) {
+    const auto size = binary_payload_size(raw_size, encoding);
+    if (size > (std::numeric_limits<std::size_t>::max)() - 2) {
+        throw std::length_error("Model binary value exceeds JSON output capacity");
+    }
+    return size + 2;
+}
+
+void write_model_binary_token(std::span<char> token, byte_view value, bytes_encoding encoding) noexcept {
+    token.front() = '"';
+    token.back() = '"';
+    write_binary_payload(token.subspan(1, token.size() - 2), value, encoding);
+}
+
+void append_model_binary(std::string& output, byte_view value, bytes_encoding encoding) {
+    write_binary_payload(append_space(output, binary_payload_size(value.size(), encoding)), value, encoding);
+}
+
+void append_model_binary_token(std::string& output, byte_view value, bytes_encoding encoding) {
+    write_model_binary_token(append_space(output, model_binary_token_size(value.size(), encoding)), value, encoding);
 }
 
 std::optional<model_bytes> decode_model_binary(std::string_view encoded, bytes_encoding encoding) {

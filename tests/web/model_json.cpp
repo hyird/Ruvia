@@ -108,6 +108,21 @@ RUVIA_MODEL(codec_node, RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_O
 RUVIA_MODEL(codec_envelope, RUVIA_REQUIRED_FIELD(single, codec_leaf), RUVIA_REQUIRED_FIELD(array, ruvia::model_array<codec_leaf>), RUVIA_REQUIRED_FIELD(boxed, ruvia::model_boxed_array<codec_leaf>), RUVIA_REQUIRED_FIELD(tree, codec_node));
 RUVIA_MODEL(codec_presence, RUVIA_REQUIRED_FIELD(required, ruvia::model_string), RUVIA_OPTIONAL_FIELD(nullable, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(defaulted, std::int32_t, RUVIA_DEFAULT_FN(counted_default<7>)), RUVIA_OPTIONAL_FIELD(emitted, ruvia::model_string, RUVIA_NULLABLE, RUVIA_EMIT_NULL), RUVIA_OPTIONAL_FIELD(empty, ruvia::model_string, RUVIA_OMIT_EMPTY));
 RUVIA_MODEL(codec_rules, RUVIA_REQUIRED_FIELD(value, ruvia::model_string, RUVIA_CUSTOM(counted_predicate, "not valid")));
+RUVIA_MODEL(deferred_child,
+    RUVIA_REQUIRED_FIELD(value, ruvia::model_string, RUVIA_CUSTOM(counted_predicate, "not valid")),
+    RUVIA_OPTIONAL_FIELD(limit, std::int32_t, RUVIA_NULLABLE, RUVIA_DEFAULT_FN(counted_default<7>)));
+RUVIA_MODEL(deferred_root,
+    RUVIA_REQUIRED_FIELD(child, deferred_child, RUVIA_ALIAS("legacy")),
+    RUVIA_REQUIRED_FIELD(id, std::uint32_t),
+    RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<ruvia::model_string>));
+using deferred_choice = ruvia::tagged_variant<"kind", ruvia::tagged_case<"record", deferred_child>>;
+RUVIA_MODEL(nullable_items,
+    RUVIA_REQUIRED_FIELD(values, ruvia::model_array<std::optional<std::int32_t>>, RUVIA_EACH(RUVIA_MIN(1, "positive"))),
+    RUVIA_OPTIONAL_FIELD(records, ruvia::model_array<std::optional<deferred_choice>>),
+    RUVIA_OPTIONAL_FIELD(bytes, ruvia::model_array<std::optional<ruvia::model_bytes>>, RUVIA_BYTES_HEX));
+RUVIA_MODEL(raw_payload,
+    RUVIA_REQUIRED_FIELD(payload, ruvia::model_string, RUVIA_RAW_JSON),
+    RUVIA_OPTIONAL_FIELD(other, ruvia::model_string, RUVIA_RAW_JSON, RUVIA_NULLABLE));
 RUVIA_MODEL(codec_throwing_rules, RUVIA_REQUIRED_FIELD(value, ruvia::model_string, RUVIA_CUSTOM(allocation_failing_predicate, "not a data error")));
 RUVIA_MODEL(codec_dynamic, RUVIA_REQUIRED_FIELD(value, ruvia::json_value), RUVIA_REQUIRED_FIELD(object, ruvia::json_object));
 RUVIA_MODEL(dynamic_output, RUVIA_REQUIRED_FIELD(value, ruvia::json_value_view, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(object, ruvia::json_object_view));
@@ -689,6 +704,120 @@ TEST(Ruvia, model_json_strict_fields_direct_conversion_and_rule_execution_timing
     expect_parse_issue(ruvia::parse_json<ruvia::model_array<codec_rules>>(R"([{"value":"valid"},{"value":"invalid"}])"), parse_code::validation_failed, "[1].value", "custom", "not valid");
     expect_parse_issue(ruvia::parse_json<ruvia::model_boxed_array<codec_rules>>(R"([{"value":"valid"},{"value":"invalid"}])"), parse_code::validation_failed, "[1].value", "custom", "not valid");
     expect_parse_issue(ruvia::parse_json<ruvia::model_array<ruvia::model_array<codec_rules>>>(R"([[{"value":"valid"}],[{"value":"bad"}]])"), parse_code::validation_failed, "[1][0].value", "custom");
+}
+
+TEST(Ruvia, model_defaults_and_predicates_wait_for_complete_input_across_decoders) {
+    constexpr ruvia::model_parse_options strict{.reject_unknown_fields_ = true, .bracket_notation_ = true};
+    constexpr std::string_view good = R"({"child":{"value":"valid"},"id":1})";
+    default_evaluations = predicate_evaluations = 0;
+    for (const auto* wire : {
+             R"({"child":{"value":"valid"}})",
+             R"({"child":{"value":"valid"},"id":1,"id":2})",
+             R"({"child":{"value":"valid"},"id":false})",
+             R"({"child":{"value":"valid"},"id":1,"extra":1})"
+         }) {
+        SCOPED_TRACE(wire);
+        const auto token = ruvia::json_value::parse(wire, strict).value();
+        EXPECT_FALSE(ruvia::parse_json<deferred_root>(wire, strict));
+        EXPECT_FALSE(ruvia::from_json<deferred_root>(token));
+        EXPECT_FALSE(token.get<deferred_root>());
+    }
+    expect_format_error_without_issues(ruvia::parse_json<deferred_root>(R"({"child":{"value":"valid"},"id":)"));
+    expect_format_error_without_issues(ruvia::parse_json<deferred_root>(std::string(good) + " false"));
+    expect_format_error_without_issues(ruvia::parse_json<deferred_root>(good, {.max_scanned_tokens_ = 6}));
+    constexpr auto oversized = R"({"child":{"value":"valid"},"id":1,"tags":["one","two"]})";
+    for (const auto options : {ruvia::model_parse_options{.max_array_elements_ = 1}, ruvia::model_parse_options{.max_representation_bytes_ = sizeof(deferred_root) + sizeof(std::string) + 5}}) {
+        expect_format_error_without_issues(ruvia::parse_json<deferred_root>(oversized, options));
+        expect_format_error_without_issues(ruvia::from_json<deferred_root>(ruvia::json_value::parse(oversized).value(), options));
+    }
+    for (const auto* form : {"child[value]=valid", "child[value]=valid&id=x", "child[value]=valid&id=1&extra=2", "child[value]=valid&id=1&id=2"}) {
+        EXPECT_FALSE(ruvia::parse_form<deferred_root>(form, strict)) << form;
+    }
+    expect_parse_issue(ruvia::parse_form<deferred_root>("legacy[value]=valid&child[value]=valid&id=1", strict), parse_code::invalid_format, "child.value", "duplicate");
+    EXPECT_EQ(default_evaluations, 0U);
+    EXPECT_EQ(predicate_evaluations, 0U);
+
+    const auto token = ruvia::json_value::parse(good).value();
+    const auto check = [](const deferred_root& root) {
+        const auto& child = root.get<"child">();
+        EXPECT_EQ(child.get<"limit">(), 7);
+        EXPECT_FALSE(child.is_present<"limit">());
+        EXPECT_FALSE(child.is_dirty<"limit">());
+    };
+    check(ruvia::parse_json<deferred_root>(good).value());
+    check(ruvia::from_json<deferred_root>(token).value());
+    check(token.get<deferred_root>().value());
+    check(ruvia::parse_form<deferred_root>("legacy[value]=valid&id=1", strict).value());
+    const auto explicit_null = ruvia::parse_json<deferred_root>(R"({"id":1,"child":{"value":"valid","limit":null}})").value();
+    EXPECT_TRUE(explicit_null.get<"child">().is_null<"limit">());
+    EXPECT_EQ(default_evaluations, 4U);
+    EXPECT_EQ(predicate_evaluations, 5U);
+}
+
+TEST(Ruvia, model_nullable_array_elements_preserve_indices_rules_and_single_token_charges) {
+    using numbers = ruvia::model_array<std::optional<std::int32_t>>;
+    constexpr ruvia::model_parse_options exact{.max_array_elements_ = 2, .max_scanned_tokens_ = 3};
+    const auto numbers_token = ruvia::json_value::parse("[null,2]", exact).value();
+    const auto values = ruvia::parse_json<numbers>("[null,2]", exact).value();
+    ASSERT_EQ(values.size(), 2U);
+    EXPECT_FALSE(values[0]);
+    EXPECT_EQ(values[1], 2);
+    EXPECT_EQ(numbers_token.get<numbers>().value(), values);
+    expect_format_error_without_issues(ruvia::parse_json<numbers>("[null,2]", {.max_scanned_tokens_ = 2}));
+    expect_format_error_without_issues(ruvia::from_json<numbers>(numbers_token, {.max_scanned_tokens_ = 2}));
+    expect_parse_issue(ruvia::parse_json<nullable_items>(R"({"values":[null,0]})"), parse_code::validation_failed, "values[1]", "too_small");
+    expect_parse_issue(ruvia::parse_json<nullable_items>(R"({"values":[null,false]})"), parse_code::invalid_format, "values[1]", "invalid_type");
+    using records = ruvia::model_array<std::optional<deferred_child>>;
+    expect_parse_issue(ruvia::parse_json<records>(R"([null,{}])"), parse_code::invalid_format, "[1].value", "required");
+    const auto invalid = ruvia::json_value::parse(R"([null,{"value":"bad"}])").value();
+    expect_parse_issue(ruvia::from_json<records>(invalid), parse_code::validation_failed, "[1].value", "custom");
+    EXPECT_FALSE(invalid.get<records>());
+    constexpr auto wire = R"({"values":[null,1],"records":[null,{"value":"valid","kind":"record"}],"bytes":["ab",null]})";
+    const auto parsed = ruvia::parse_json<nullable_items>(wire).value();
+    const auto indexed = ruvia::json_value::parse(wire).value();
+    EXPECT_EQ(indexed.get<nullable_items>().value(), parsed);
+    EXPECT_EQ(parsed.clone(), parsed);
+    constexpr auto expected = R"({"values":[null,1],"records":[null,{"kind":"record","value":"valid","limit":7}],"bytes":["ab",null]})";
+    EXPECT_EQ(ruvia::to_json(parsed), expected);
+    EXPECT_EQ(ruvia::mutable_json(parsed).to_json_string(), expected);
+    const auto encoded = ruvia::json_value::from(parsed);
+    expect_ptr(encoded, "/records/1/limit", "7");
+    expect_ptr(encoded, "/bytes/1", "null");
+}
+
+TEST(Ruvia, model_raw_json_fields_preserve_tokens_null_and_strict_subtree_limits) {
+    for (const auto* raw : {R"({"x":1})", R"([null,false])", "9007199254740993.10e-2", R"("a\u0062")", "true", "null"}) {
+        SCOPED_TRACE(raw);
+        const auto wire = std::string(R"({"payload":  )") + raw + R"(  ,"other":null})";
+        const auto token = ruvia::json_object::parse(wire).value();
+        const auto value = ruvia::parse_json<raw_payload>(wire).value();
+        EXPECT_EQ(value.get<"payload">().view(), raw);
+        EXPECT_TRUE(value.is_null<"other">());
+        EXPECT_EQ(ruvia::from_json<raw_payload>(token).value(), value);
+        const auto encoded = ruvia::json_value::from(value);
+        expect_ptr(encoded, "/payload", raw);
+        EXPECT_EQ(ruvia::to_json(value), encoded.view());
+    }
+    constexpr auto duplicate = R"({"payload":[{"a":1,"\u0061":2}]})";
+    constexpr ruvia::model_parse_options strict{.reject_duplicate_keys_ = true};
+    const auto loose = ruvia::json_value::parse(duplicate).value();
+    EXPECT_TRUE(ruvia::from_json<raw_payload>(loose));
+    EXPECT_FALSE(ruvia::parse_json<raw_payload>(duplicate, strict));
+    EXPECT_FALSE(ruvia::from_json<raw_payload>(loose, strict));
+    constexpr auto wire = R"({"payload":{"n":9007199254740993.10e-2,"items":[0,1]}})";
+    const auto token = ruvia::json_value::parse(wire).value();
+    for (const auto options : {ruvia::model_parse_options{.max_array_elements_ = 1}, ruvia::model_parse_options{.max_scanned_tokens_ = 5}, ruvia::model_parse_options{.max_representation_bytes_ = sizeof(raw_payload) + 1}}) {
+        expect_format_error_without_issues(ruvia::parse_json<raw_payload>(wire, options));
+        expect_format_error_without_issues(ruvia::from_json<raw_payload>(token, options));
+    }
+    auto model = ruvia::parse_json<raw_payload>(wire, strict).value();
+    ruvia::mutable_json editable(model);
+    ASSERT_NE(editable.find("payload"), nullptr);
+    editable.find("payload")->set("items", false);
+    EXPECT_EQ(editable.to_json_string(), R"({"payload":{"n":9007199254740993.10e-2,"items":false}})");
+    model.set<"payload">("[] false");
+    EXPECT_THROW((void)ruvia::mutable_json(model), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::to_json(model), std::invalid_argument);
 }
 
 TEST(Ruvia, json_value_from_and_get_coerced_apply_nested_model_field_policies) {
@@ -1499,6 +1628,20 @@ TEST(Ruvia, form_bracket_notation_parses_nested_structures_and_enforces_budgets)
     ASSERT_TRUE(parsed->get<"meta">().has_value());
     EXPECT_EQ(parsed->get<"meta">()->at("env").view(), "prod");
     EXPECT_EQ(parsed->get<"meta">()->at("region").view(), "us");
+
+    for (const auto* mixed : {"meta[0]=zero&meta[name]=key&meta[01]=padded", "meta[name]=key&meta[01]=padded&meta[0]=zero"}) {
+        const auto fields = ruvia::parse_form<bracket_form_model>(mixed, bracket_opts).value();
+        const auto& meta = *fields.get<"meta">();
+        EXPECT_EQ(meta.at("0").view(), "zero");
+        EXPECT_EQ(meta.at("01").view(), "padded");
+        EXPECT_EQ(meta.at("name").view(), "key");
+    }
+    const auto numeric = ruvia::parse_form<bracket_form_model>("meta%5B999999%5D=a%2Bb", {.max_array_elements_ = 1, .bracket_notation_ = true}).value();
+    EXPECT_EQ(numeric.get<"meta">()->at("999999").view(), "a+b");
+    expect_parse_issue(ruvia::parse_form<bracket_form_model>("group_id[3]=bad", bracket_opts), parse_code::invalid_format, "group_id[3]", "invalid_type");
+    for (const auto* bad : {"group_id[01]=2", "group_id[-1]=3", "group_id[abc]=3", "meta[]=missing", "meta[a[b]]=bad", "extra=1&extra[name]=2", "extra[999999]=1"}) {
+        expect_format_error_without_issues(ruvia::parse_form<bracket_form_model>(bad, {.bracket_notation_ = true}));
+    }
 
     // Flat repeated keys remain compatible when bracket_notation_ is enabled.
     const auto flat_arr = ruvia::parse_form<bracket_form_model>("group_id=3&group_id=4", bracket_opts);

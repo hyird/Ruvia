@@ -1,106 +1,63 @@
 #pragma once
 
 #include <array>
-#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string_view>
-#include <tuple>
 #include <type_traits>
 
+#include "ruvia/json_value.h"
 #include "ruvia/model_schema.h"
 
 namespace ruvia::detail {
 
-enum class parse_slot_state : std::uint8_t {
-    absent,
-    valid,
-    invalid_type,
-    duplicate,
-    element_invalid,
-};
+// Only errors need staging. A later duplicate supersedes a failed conversion,
+// and independent fields are diagnosed in declaration order.
+template <typename model_type>
+class model_field_errors final {
+    enum class error : std::uint8_t { none,
+        invalid_type,
+        duplicate };
+    std::optional<std::array<error, model_access::field_count<model_type>()>> errors_;
 
-[[nodiscard]] constexpr std::uint64_t hash_model_wire_key(std::string_view key) noexcept {
-    const std::size_t n = key.size();
-    if (n == 0) {
-        return 0;
+public:
+    template <typename slot_type>
+    void reject(slot_type& slot) {
+        if (!errors_) {
+            errors_.emplace();
+        }
+        (*errors_)[slot_type::index] = slot.is_present() ? error::duplicate : error::invalid_type;
+        slot.mark_present_without_value();
     }
-    const auto b0 = static_cast<std::uint64_t>(static_cast<unsigned char>(key[0]));
-    const auto b1 = static_cast<std::uint64_t>(static_cast<unsigned char>(key[n >> 1]));
-    const auto b2 = static_cast<std::uint64_t>(static_cast<unsigned char>(key[(n - 1) >> 1]));
-    const auto b3 = static_cast<std::uint64_t>(static_cast<unsigned char>(key[n > 1 ? n - 2 : 0]));
-    const auto b4 = static_cast<std::uint64_t>(static_cast<unsigned char>(key[n - 1]));
-    std::uint64_t x = (static_cast<std::uint64_t>(n) << 40) | (b0 << 32) | (b1 << 24) | (b2 << 16) | (b3 << 8) | b4;
-    x ^= x >> 33;
-    x *= 0xff51afd7ed558ccdULL;
-    x ^= x >> 33;
-    return x;
-}
 
-struct model_wire_key_bucket final {
-    std::string_view key_{};
-    std::uint32_t tag_{0};
-    std::uint16_t slot_index_{0xFFFFU};
+    template <typename report_type>
+    void report(const model_type& model, const model_path& prefix, const report_type& add) const {
+        if (!errors_) {
+            return;
+        }
+        visit_model_fields(model, [&](const auto&, const auto& slot) {
+            using field = std::remove_cvref_t<decltype(slot)>;
+            const auto state = (*errors_)[field::index];
+            if (state == error::duplicate) {
+                add(model_path(prefix, slot.wire_name()), "duplicate", "is duplicated");
+            } else if (state == error::invalid_type) {
+                add(model_path(prefix, slot.wire_name()), "invalid_type", expected_type_name<typename field::value_type, field::binary_encoding>());
+            }
+        });
+    }
 };
 
-template <naming_convention model_naming, typename... descriptor_types>
-[[nodiscard]] consteval std::size_t count_model_wire_keys() {
-    std::size_t total = 0;
-    ((total += 1, descriptor_types::options_type::for_each_alias([&total](std::string_view) {
-        ++total;
-    })),
-        ...);
-    return total;
-}
-
-template <naming_convention model_naming, typename... descriptor_types>
-[[nodiscard]] consteval auto make_model_wire_key_table() {
-    constexpr std::size_t total = count_model_wire_keys<model_naming, descriptor_types...>();
-    constexpr std::size_t capacity = std::bit_ceil(total * 2 < 4 ? std::size_t{4} : total * 2);
-    std::array<model_wire_key_bucket, capacity> table{};
-    constexpr std::size_t mask = capacity - 1;
-    const auto insert = [&](std::string_view key, std::uint16_t slot_index) {
-        const std::uint64_t h = hash_model_wire_key(key);
-        const auto tag = static_cast<std::uint32_t>(h >> 32);
-        for (std::size_t idx = static_cast<std::size_t>(h) & mask;; idx = (idx + 1) & mask) {
-            if (table[idx].slot_index_ == 0xFFFFU) {
-                table[idx] = model_wire_key_bucket{key, tag, slot_index};
-                return;
-            }
-        }
-    };
-    std::uint16_t current_slot = 0;
-    (([&] {
-        insert(descriptor_types::template effective_wire_name_value<model_naming>.view(), current_slot);
-        descriptor_types::options_type::for_each_alias([&](std::string_view alias) {
-            insert(alias, current_slot);
-        });
-        ++current_slot;
-    }()),
-        ...);
-    return table;
-}
-
-template <naming_convention model_naming, typename... descriptor_types>
-inline constexpr auto model_wire_key_table = make_model_wire_key_table<model_naming, descriptor_types...>();
-
-template <std::size_t lo, std::size_t hi, typename model_type, typename visitor_type>
-[[nodiscard]] bool dispatch_model_slot_index(std::size_t target, model_type& model, visitor_type& visitor) {
+template <std::size_t lo, std::size_t hi, typename visitor_type>
+[[nodiscard]] bool dispatch_model_slot_index(std::size_t target, visitor_type& visitor) {
     if constexpr (hi - lo == 1) {
-        auto slot = model_access::slot<lo>(model);
-        return visitor(slot);
+        return visitor.template operator()<lo>();
     } else if constexpr (hi - lo == 2) {
-        if (target == lo) {
-            auto slot = model_access::slot<lo>(model);
-            return visitor(slot);
-        }
-        auto slot = model_access::slot<lo + 1>(model);
-        return visitor(slot);
+        return target == lo ? visitor.template operator()<lo>() : visitor.template operator()<lo + 1>();
     } else if constexpr (hi - lo <= 8) {
         const auto visit_slot = [&]<std::size_t offset>() -> bool {
             if constexpr (offset < hi - lo) {
-                auto slot = model_access::slot<lo + offset>(model);
-                return visitor(slot);
+                return visitor.template operator()<lo + offset>();
             } else {
                 return false;
             }
@@ -125,32 +82,26 @@ template <std::size_t lo, std::size_t hi, typename model_type, typename visitor_
         }
     } else {
         constexpr std::size_t mid = lo + (hi - lo) / 2;
-        return target < mid ? dispatch_model_slot_index<lo, mid>(target, model, visitor) : dispatch_model_slot_index<mid, hi>(target, model, visitor);
+        return target < mid ? dispatch_model_slot_index<lo, mid>(target, visitor) : dispatch_model_slot_index<mid, hi>(target, visitor);
     }
 }
 
-template <typename model_type, typename... descriptor_types, typename visitor_type>
-[[nodiscard]] bool visit_model_field_by_wire_name(model_type& model, model_schema<descriptor_types...>, std::string_view wire_name, bool& visit_result, visitor_type&& visitor) {
-    if constexpr (sizeof...(descriptor_types) == 0) {
-        return false;
-    } else {
-        constexpr auto naming = std::remove_cvref_t<model_type>::ruvia_model_naming;
-        const auto& table = model_wire_key_table<naming, descriptor_types...>;
-        constexpr std::size_t mask = std::tuple_size_v<std::remove_cvref_t<decltype(table)>> - 1;
-        const std::uint64_t h = hash_model_wire_key(wire_name);
-        const auto tag = static_cast<std::uint32_t>(h >> 32);
-        for (std::size_t idx = static_cast<std::size_t>(h) & mask;; idx = (idx + 1) & mask) {
-            const auto& bucket = table[idx];
-            if (bucket.slot_index_ == 0xFFFFU) {
-                return false;
-            }
-            if (bucket.tag_ == tag && bucket.key_ == wire_name) {
-                auto& visitor_ref = visitor;
-                visit_result = dispatch_model_slot_index<0, sizeof...(descriptor_types)>(bucket.slot_index_, model, visitor_ref);
-                return true;
-            }
-        }
+template <typename model_type, bool fold_case = false, typename visitor_type, typename unknown_type>
+[[nodiscard]] bool visit_model_slot_index(std::string_view key, visitor_type&& visitor, unknown_type&& unknown) {
+    constexpr auto& names = model_wire_names_for<model_type, fold_case>;
+    static_assert(names.valid_, "ambiguous model field names");
+    if (const auto index = names.find(key)) {
+        return dispatch_model_slot_index<0, model_access::field_count<model_type>()>(*index, visitor);
     }
+    return unknown();
+}
+
+template <bool fold_case = false, typename model_type, typename visitor_type, typename unknown_type>
+[[nodiscard]] bool visit_model_field_by_wire_name(model_type& model, std::string_view key, visitor_type&& visitor, unknown_type&& unknown) {
+    return visit_model_slot_index<model_type, fold_case>(key, [&]<std::size_t index> {
+        auto slot = model_access::slot<index>(model);
+        return visitor(slot);
+    }, unknown);
 }
 
 }  // namespace ruvia::detail

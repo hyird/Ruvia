@@ -58,9 +58,6 @@ namespace ruvia::detail {
 template <typename>
 inline constexpr bool always_false = false;
 
-template <typename... types>
-struct type_list final {};
-
 template <typename t_type>
 inline constexpr bool is_model_integer = standard_integer<std::remove_cvref_t<t_type>>;
 
@@ -769,9 +766,11 @@ template <typename enum_type>
     return *formatted;
 }
 
+[[nodiscard]] std::optional<bool> parse_request_bool(std::string_view decoded) noexcept;
 [[nodiscard]] std::size_t model_binary_token_size(std::size_t raw_size, bytes_encoding encoding);
 void write_model_binary_token(std::span<char> token, byte_view value, bytes_encoding encoding) noexcept;
-void append_model_binary(std::string& output, byte_view value, bytes_encoding encoding = bytes_encoding::base64);
+void append_model_binary(std::string& output, byte_view value, bytes_encoding encoding);
+void append_model_binary_token(std::string& output, byte_view value, bytes_encoding encoding);
 [[nodiscard]] std::optional<model_bytes> decode_model_binary(std::string_view encoded, bytes_encoding encoding = bytes_encoding::base64);
 
 void format_model_civil_date(civil_date date, std::span<char, civil_date_wire_size> output);
@@ -833,22 +832,32 @@ template <typename t_type>
 inline constexpr bool nothrow_model_move_leaf = std::is_scalar_v<t_type> || is_model_text<t_type> || is_model_output_view<t_type> || std::same_as<t_type, model_bytes> ||
     is_ruvia_json_value<t_type> || is_ruvia_json_object<t_type> || std::same_as<t_type, uuid> || std::same_as<t_type, decimal> || is_chrono_timestamp<t_type> || is_civil_date<t_type>;
 
-// Output-only fields can own their storage. Dynamic tokens independently
-// affect the order in which indexed collection parsing charges its budget.
+// Transitive properties of the declared value graph, computed once per schema.
 enum class model_property { json_token,
+    json_only,
     output_view,
-    output_only };
+    output_only,
+    required_fields,
+    defaults,
+    rules };
 
 template <model_property kind, typename value_type, typename... ancestors>
 inline constexpr bool contains_model_property = [] {
-    if constexpr (kind == model_property::json_token) {
+    if constexpr (kind == model_property::json_token || kind == model_property::json_only) {
         return is_ruvia_json_value<value_type> || is_ruvia_json_object<value_type>;
     } else if constexpr (kind == model_property::output_view) {
         return std::same_as<value_type, model_string_view> || is_model_output_view<value_type>;
-    } else {
+    } else if constexpr (kind == model_property::output_only) {
         return is_model_output_only<value_type>;
+    } else if constexpr (is_model_span<value_type>) {
+        return contains_model_property<kind, typename value_type::value_type, ancestors...>;
+    } else {
+        return false;
     }
 }();
+
+template <model_property kind, typename value_type, typename... ancestors>
+inline constexpr bool contains_model_property<kind, std::optional<value_type>, ancestors...> = kind == model_property::json_only || contains_model_property<kind, value_type, ancestors...>;
 
 template <typename value_type>
 inline constexpr bool contains_dynamic_json = contains_model_property<model_property::json_token, value_type>;
@@ -857,7 +866,28 @@ template <typename value_type, typename arg_type>
 inline constexpr bool adopts_model_argument = std::same_as<value_type, arg_type>;
 
 template <typename collection_type>
-struct model_collection_parse_access;
+inline constexpr std::size_t model_collection_item_bytes = [] {
+    using item_type = typename collection_type::value_type;
+    return is_ruvia_map<collection_type> ? 2 * sizeof(item_type) : 4 * (sizeof(item_type) + sizeof(item_type*));
+}();
+
+// A parser owns the new element and has already checked key uniqueness.
+struct model_value_factory final {
+    template <typename target_type>
+    static void emplace_parsed(target_type& target, typename target_type::value_type&& value) {
+        target.emplace_parsed(std::move(value));
+    }
+
+    template <typename map_type>
+    [[nodiscard]] static auto prepare_map_key(const map_type& target, std::string_view key) noexcept {
+        return target.locate_key(key);
+    }
+
+    template <typename map_type>
+    static auto& emplace_parsed_map_new(map_type& target, std::string_view key, typename map_type::mapped_type&& value, typename map_type::key_position position) {
+        return target.append_unique(key, std::move(value), position);
+    }
+};
 
 template <typename t_type>
 inline constexpr bool model_field_value = is_model_text<t_type> || is_ruvia_bytes<t_type> || is_model_scalar<t_type> || is_ruvia_enum<t_type> || is_ruvia_uuid<t_type> || is_ruvia_decimal<t_type> || is_chrono_timestamp<t_type> || is_civil_date<t_type> || is_ruvia_json_value<t_type> || is_ruvia_json_object<t_type> || is_model<t_type> || is_tagged_variant<t_type> || model_output_traits<t_type>::value;
@@ -873,11 +903,13 @@ inline constexpr bool is_model_field = model_field_value<std::remove_cvref_t<t_t
 
 struct model_move_guard final {
     template <typename t_type>
-    static constexpr bool can_own = requires(const t_type& value, const void* address) { value.owns_model_address(address); };
+    static constexpr bool can_own = is_optional_v<t_type> || requires(const t_type& value, const void* address) { value.owns_model_address(address); };
 
     template <typename t_type>
     [[nodiscard]] static bool owns(const t_type& value, const void* address) noexcept {
-        if constexpr (can_own<t_type>) {
+        if constexpr (is_optional_v<t_type>) {
+            return value && owns(*value, address);
+        } else if constexpr (can_own<t_type>) {
             return value.owns_model_address(address);
         } else {
             return false;

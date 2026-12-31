@@ -19,8 +19,8 @@
 #include "ruvia/http_date.h"
 #include "ruvia/json_value.h"
 #include "ruvia/lifetimebound.h"
+#include "ruvia/model_json.h"
 #include "ruvia/model_scalars.h"
-#include "ruvia/model_schema.h"
 #include "ruvia/utf8.h"
 #include "ruvia/validation_issue.h"
 
@@ -82,7 +82,7 @@ public:
     explicit mutable_json(const basic_json_token<object_only, borrowed>& value) :
         mutable_json(materialize(detail::json_token_options_access::cursor(value))) {}
 
-    template <ruvia_model model_type>
+    template <json_object_model model_type>
     explicit mutable_json(const model_type& model);
 
     [[nodiscard]] static mutable_json object() noexcept {
@@ -169,13 +169,22 @@ struct mutable_json_access final {
         return mutable_json(mutable_json::raw_token{std::move(text), json_node_kind::number});
     }
 
-    template <typename model_type>
-    static void append_model_members(mutable_json::object_type& out, const model_type& value, std::optional<json_discriminator> discriminator = std::nullopt);
+    template <typename sequence_type, typename convert_type>
+    [[nodiscard]] static mutable_json from_sequence(const sequence_type& value, const convert_type& convert) {
+        mutable_json::array_type items;
+        items.reserve(value.size());
+        for (const auto& item : value) {
+            items.push_back(convert(item));
+        }
+        return mutable_json(std::move(items));
+    }
 
     template <typename value_type, bytes_encoding bin_encoding = bytes_encoding::base64, bool stringify_i64 = false, bool decimal_num = false>
     [[nodiscard]] static mutable_json from_field_value(const value_type& value) {
         using t_type = std::remove_cvref_t<value_type>;
-        if constexpr (std::same_as<t_type, bool>) {
+        if constexpr (is_optional_v<t_type>) {
+            return value ? from_field_value<typename t_type::value_type, bin_encoding, stringify_i64, decimal_num>(*value) : mutable_json{};
+        } else if constexpr (std::same_as<t_type, bool> || std::same_as<t_type, std::string> || std::same_as<t_type, std::string_view>) {
             return mutable_json(value);
         } else if constexpr (is_model_integer<t_type>) {
             if constexpr (stringify_i64 && (std::same_as<t_type, std::int64_t> || std::same_as<t_type, std::uint64_t>)) {
@@ -214,29 +223,37 @@ struct mutable_json_access final {
             return mutable_json(std::string_view(buffer.data(), buffer.size()));
         } else if constexpr (is_ruvia_json_value<t_type> || is_ruvia_json_object<t_type>) {
             return mutable_json(value);
-        } else if constexpr (is_model<t_type>) {
+        } else if constexpr (json_object_model<t_type>) {
             mutable_json::object_type members;
-            append_model_members(members, value);
-            return from_trusted_object(std::move(members));
-        } else if constexpr (is_tagged_variant<t_type>) {
-            mutable_json::object_type members;
-            members.emplace_back(std::string(t_type::discriminator()), mutable_json(value.tag()));
-            value.visit([&](const auto& alt) {
-                append_model_members(members, alt, json_discriminator{t_type::discriminator(), value.tag()});
+            visit_json_output_members(value, [&members]<fixed_string name, typename options>(const auto* item, bool) {
+                using field_type = std::remove_cvref_t<decltype(*item)>;
+                if (!item) {
+                    members.emplace_back(name.view(), mutable_json{});
+                } else if constexpr (options::raw_json && is_model_text<field_type>) {
+                    const auto token = index_raw_json(item->view());
+                    members.emplace_back(name.view(), mutable_json::materialize(token.cursor(json_node_kind::null)));
+                } else {
+                    members.emplace_back(name.view(), from_field_value<field_type, options::binary_encoding, options::stringify_int64, options::decimal_number>(*item));
+                }
             });
             return from_trusted_object(std::move(members));
         } else if constexpr (is_model_sequence<t_type>) {
-            mutable_json::array_type items;
-            items.reserve(value.size());
-            for (const auto& item : value) {
-                items.push_back(from_field_value<typename t_type::value_type, bin_encoding>(item));
-            }
-            return mutable_json(std::move(items));
+            return from_sequence(value, [](const auto& item) {
+                return from_field_value<typename t_type::value_type, bin_encoding>(item);
+            });
+        } else if constexpr (model_output_traits<t_type>::value) {
+            return model_output_traits<t_type>::visit(value, [](const auto& item) {
+                return from_field_value(item);
+            }, [](const auto& items, const auto& project) {
+                return from_sequence(items, [&](const auto& item) {
+                    return from_field_value(project(item));
+                });
+            });
         } else if constexpr (is_ruvia_map<t_type>) {
             mutable_json::object_type members;
             members.reserve(value.size());
             for (const auto& [k, v] : value) {
-                members.emplace_back(std::string(k), from_field_value<typename t_type::mapped_type>(v));
+                members.emplace_back(k.view(), from_field_value<typename t_type::mapped_type>(v));
             }
             return from_trusted_object(std::move(members));
         } else {
@@ -245,58 +262,11 @@ struct mutable_json_access final {
     }
 };
 
-template <typename model_type>
-void mutable_json_access::append_model_members(mutable_json::object_type& out, const model_type& value, std::optional<json_discriminator> discriminator) {
-    visit_model_fields(value, [&](const auto&, const auto& slot) {
-        using slot_type = std::remove_cvref_t<decltype(slot)>;
-        const auto& field_value = slot.value();
-        if constexpr (slot_type::required) {
-            if (!field_value && !(slot_type::nullable && slot.is_null())) {
-                throw std::logic_error("cannot serialize unset required model field");
-            }
-        }
-        bool emit_value = false;
-        if (field_value && !(slot.omit_empty() && is_empty_value(*field_value))) {
-            emit_value = true;
-        } else if (!field_value && (slot.is_null() || slot.emit_null())) {
-            emit_value = false;
-        } else {
-            return;
-        }
-        if (discriminator && discriminator->name_ == slot.wire_name()) {
-            if (emit_value) {
-                const auto& discriminator_value = slot.direct_value();
-                if constexpr (is_model_text<typename slot_type::value_type>) {
-                    if (discriminator_value.view() == discriminator->tag_) {
-                        return;
-                    }
-                } else if constexpr (is_ruvia_enum<typename slot_type::value_type>) {
-                    if (require_enum_name(discriminator_value) == discriminator->tag_) {
-                        return;
-                    }
-                }
-            }
-            throw std::invalid_argument("model discriminator field does not match the tagged variant");
-        }
-        if (emit_value) {
-            out.emplace_back(
-                std::string(slot.wire_name()),
-                from_field_value<typename slot_type::value_type, slot_type::binary_encoding, slot_type::stringify_int64, slot_type::decimal_number>(slot.direct_value()));
-        } else {
-            out.emplace_back(std::string(slot.wire_name()), mutable_json(nullptr));
-        }
-    });
-}
-
 }  // namespace detail
 
-template <ruvia_model model_type>
+template <json_object_model model_type>
 mutable_json::mutable_json(const model_type& model) :
-    mutable_json([&model] {
-        object_type members;
-        detail::mutable_json_access::append_model_members(members, model);
-        return detail::mutable_json_access::from_trusted_object(std::move(members));
-    }()) {}
+    mutable_json(detail::mutable_json_access::from_field_value(model)) {}
 
 // Constrain deduction so implicit builder constructors don't make unrelated
 // types (e.g. pointers convertible to bool) JSON serializable.

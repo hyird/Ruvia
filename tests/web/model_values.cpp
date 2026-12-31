@@ -131,6 +131,7 @@ RUVIA_MODEL(resource_child, RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUV
 RUVIA_MODEL(resource_parent, RUVIA_REQUIRED_FIELD(title, ruvia::model_string), RUVIA_OPTIONAL_FIELD(child, resource_child), RUVIA_OPTIONAL_FIELD(children, ruvia::model_array<resource_child>), RUVIA_OPTIONAL_FIELD(boxed, ruvia::model_boxed_array<resource_child>));
 RUVIA_MODEL(resource_node, RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_OPTIONAL_FIELD(children, ruvia::model_boxed_array<resource_node>));
 RUVIA_MODEL(resource_dense_node, RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_OPTIONAL_FIELD(children, ruvia::model_array<resource_dense_node>));
+RUVIA_MODEL(nullable_node, RUVIA_OPTIONAL_FIELD(children, ruvia::model_array<std::optional<nullable_node>>));
 RUVIA_MODEL(resource_map_node, RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_OPTIONAL_FIELD(children, ruvia::model_map<resource_map_node>));
 struct resource_variant_node;
 using resource_branch = ruvia::tagged_variant<"kind", ruvia::tagged_case<"node", resource_variant_node>, ruvia::tagged_case<"leaf", resource_child>>;
@@ -788,6 +789,12 @@ TEST(Ruvia, model_recursive_moves_promote_children_and_reject_owned_ancestors) {
     };
     check_ancestor.template operator()<resource_node>();
     check_ancestor.template operator()<resource_dense_node>();
+
+    nullable_node nullable;
+    auto& child = nullable.ensure<"children">().emplace_back().emplace();
+    auto& descendant = child.ensure<"children">().emplace_back().emplace();
+    EXPECT_THROW(descendant = std::move(nullable), std::invalid_argument);
+    EXPECT_EQ(ruvia::to_json(nullable), R"({"children":[{"children":[{}]}]})");
 
     resource_map_node mroot;
     auto& mch = mroot.ensure<"children">();
