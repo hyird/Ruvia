@@ -52,7 +52,7 @@ using redis_client_test::with_scripted_redis;
 using redis_repository_core_tests::with_live_redis_repository;
 using ruvia::test::redis_bulk_reply;
 
-RUVIA_MODEL(client_user, RUVIA_REDIS_PREFIX("client_users"), RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, ruvia::model_string));
+RUVIA_MODEL(client_user, RUVIA_REDIS_PREFIX("client_users"), RUVIA_REQUIRED_FIELD(id, std::string, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, std::string));
 
 class redis_peer final {
 public:
@@ -261,7 +261,7 @@ ruvia::task<void> check_commands(ruvia::redis_client& client) {
     for (int i = 0; i < 16; ++i) {
         auto cold = redis.get(std::string(128, 'k'));
         (void)cold;
-        EXPECT_TRUE(co_await redis.ping(std::string(128, 'x')) == std::string(128, 'x') && *retained == std::string(128, 'v') && user->get<"name">().view() == std::string(128, 'n'));
+        EXPECT_TRUE(co_await redis.ping(std::string(128, 'x')) == std::string(128, 'x') && *retained == std::string(128, 'v') && user->get<"name">() == std::string(128, 'n'));
     }
     co_await expect_redis_error(redis.set("bad", "value"), ruvia::backend_error_code::command_failed);
     co_await redis.ping();

@@ -14,9 +14,9 @@
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
+#include "ruvia/data_common.h"
 #include "ruvia/db_query.h"
 #include "ruvia/db_statement_runner.h"
-#include "ruvia/entity_storage.h"
 #include "sql/query/db_sql_dialect.h"
 
 namespace ruvia::detail {

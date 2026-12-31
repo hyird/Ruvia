@@ -26,7 +26,7 @@
 
 namespace query_cache_test {
 
-RUVIA_MODEL(record, RUVIA_DB_TABLE("records"), RUVIA_REQUIRED_FIELD(v, ruvia::model_string));
+RUVIA_MODEL(record, RUVIA_DB_TABLE("records"), RUVIA_REQUIRED_FIELD(v, std::string));
 
 inline constexpr std::string_view cache_id = "item";
 inline constexpr std::chrono::milliseconds cache_lifetime = std::chrono::minutes(1);

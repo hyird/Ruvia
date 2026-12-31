@@ -26,8 +26,8 @@ using redis_client_test::expect_redis_error;
 using redis_client_test::with_live_redis_commands;
 
 RUVIA_MODEL(sample_device_entity, RUVIA_REDIS_PREFIX("devices"),
-    RUVIA_REQUIRED_FIELD(id, model_string, RUVIA_PK),
-    RUVIA_REQUIRED_FIELD(name, model_string));
+    RUVIA_REQUIRED_FIELD(id, std::string, RUVIA_PK),
+    RUVIA_REQUIRED_FIELD(name, std::string));
 
 TEST(NewRedisCapabilities, LiveDisabledBlockingPoolAndRepositoryKeys) {
     const auto port = test::backend_port("RUVIA_REDIS_COMMANDS_PORT");

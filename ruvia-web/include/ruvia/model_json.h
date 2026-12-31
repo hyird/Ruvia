@@ -268,8 +268,8 @@ void visit_serialized_fields(const model_type& value, visitor_type&& visitor, bo
     });
 }
 
-template <typename model_type, typename output_type>
-void model_json_access::append_members_only(output_type& output, const model_type& value, std::optional<json_discriminator> discriminator) {
+template <typename model_type, typename output_type, typename member_observer_type>
+void model_json_access::append_members_only(output_type& output, const model_type& value, std::optional<json_discriminator> discriminator, member_observer_type&& on_member) {
     bool emitted_any = discriminator.has_value();
     visit_serialized_fields(value, [&](const auto& slot, auto kind, bool comma) {
         using slot_type = std::remove_cvref_t<decltype(slot)>;
@@ -277,7 +277,7 @@ void model_json_access::append_members_only(output_type& output, const model_typ
             if (kind == serialized_field_kind::value) {
                 const auto& discriminator_value = slot.direct_value();
                 if constexpr (is_model_text<typename slot_type::value_type>) {
-                    if (discriminator_value.view() == discriminator->tag_) {
+                    if (std::string_view(discriminator_value) == discriminator->tag_) {
                         return;
                     }
                 } else if constexpr (is_ruvia_enum<typename slot_type::value_type>) {
@@ -289,11 +289,14 @@ void model_json_access::append_members_only(output_type& output, const model_typ
             throw std::invalid_argument("model discriminator field does not match the tagged variant");
         }
         emitted_any = true;
+        if constexpr (!std::is_null_pointer_v<std::remove_cvref_t<member_observer_type>>) {
+            on_member(slot.wire_name());
+        }
         if constexpr (std::same_as<output_type, json_indexing_wire_sink>) {
             output.append_compiled_member_key(json_member_key<slot_type::wire_name_literal>(comma), slot.wire_name());
             if (kind == serialized_field_kind::value) {
                 if constexpr (slot_type::raw_json && is_model_text<typename slot_type::value_type>) {
-                    auto token = json_token_storage::parse_borrowed(slot.direct_value().view(), sizeof(json_value), {}, false, "invalid raw JSON field", true);
+                    auto token = json_token_storage::parse_borrowed(std::string_view(slot.direct_value()), sizeof(json_value), {}, false, "invalid raw JSON field", true);
                     if (!token) {
                         throw std::invalid_argument("raw JSON model field does not contain valid JSON");
                     }
@@ -308,7 +311,7 @@ void model_json_access::append_members_only(output_type& output, const model_typ
             output.append(json_member_key<slot_type::wire_name_literal>(comma));
             if (kind == serialized_field_kind::value) {
                 if constexpr (slot_type::raw_json && is_model_text<typename slot_type::value_type>) {
-                    output.append(validated_raw_json(slot.direct_value().view()));
+                    output.append(validated_raw_json(std::string_view(slot.direct_value())));
                 } else {
                     append_json_value<typename slot_type::value_type, slot_type::binary_encoding, slot_type::stringify_int64, slot_type::decimal_number>(output, slot.direct_value());
                 }
@@ -325,6 +328,9 @@ void model_json_access::append_members_only(output_type& output, const model_typ
         }
         const bool comma = emitted_any;
         emitted_any = true;
+        if constexpr (!std::is_null_pointer_v<std::remove_cvref_t<member_observer_type>>) {
+            on_member(ext_type::name.view());
+        }
         if constexpr (std::same_as<output_type, json_indexing_wire_sink>) {
             output.append_compiled_member_key(json_member_key<ext_type::name>(comma), ext_type::name.view());
             if (ext_slot.is_null()) {
@@ -780,7 +786,7 @@ struct json_parse_policy final {
 // The caller validated the initial quotas. A nested token's remaining
 // allowance can legitimately be zero and must not be reset or revalidated.
 template <model_input_field t_type, typename input_type>
-[[nodiscard]] tl::expected<t_type, model_parse_error> parse_json_with_budget(const input_type& body, model_parse_options options, json_parse_policy policy = {}) {
+[[nodiscard]] tl::expected<t_type, model_parse_error> parse_json_with_budget(const input_type& body, json_parse_options options, json_parse_policy policy = {}) {
     std::vector<validation_issue> issues;
     bool had_recorded_issues = false;
     json_parse_budget budget(json_parse_budget::remaining_budget_tag{}, options, &issues);
@@ -789,6 +795,9 @@ template <model_input_field t_type, typename input_type>
     if (!parsed_value) {
         if (had_recorded_issues) {
             return tl::unexpected(make_model_validation_error(false, std::move(issues)));
+        }
+        if (budget.exhausted()) {
+            return tl::unexpected(model_parse_error(model_parse_error::code_type::invalid_format, "JSON quota exceeded"));
         }
         const bool object = is_ruvia_json_object<t_type> || policy.expect_object_;
         return tl::unexpected(model_parse_error(model_parse_error::code_type::invalid_format, object ? "invalid JSON object" : "invalid JSON value"));
@@ -800,29 +809,12 @@ template <model_input_field t_type, typename input_type>
 
 namespace ruvia {
 
-template <typename rows_type>
-    requires(detail::is_ruvia_entity_rows<rows_type> && ruvia_model<typename rows_type::value_type>)
-struct detail::model_output_traits<rows_type> final : std::true_type {
-    template <typename output_type>
-    static void append(output_type& output, const rows_type& rows) {
-        detail::append_json_sequence(output, rows.rows(), [&output](const auto& item) {
-            detail::append_json_value(output, item);
-        });
-    }
-
-    [[nodiscard]] static bool equal(const rows_type& left, const rows_type& right) {
-        return detail::model_values_equal(left.rows(), right.rows());
-    }
-};
-
-template <typename t_type>
-    requires(model_field_type<t_type> || (detail::is_ruvia_entity_rows<t_type> && ruvia_model<typename t_type::value_type>))
+template <model_field_type t_type>
 inline void append_json(std::string& output, const t_type& value) {
     detail::append_json_value(output, value);
 }
 
-template <typename t_type>
-    requires(model_field_type<t_type> || (detail::is_ruvia_entity_rows<t_type> && ruvia_model<typename t_type::value_type>))
+template <model_field_type t_type>
 [[nodiscard]] inline std::string to_json(const t_type& value) {
     detail::json_wire_sink sink;
     detail::append_json_value(sink, value);
@@ -830,8 +822,8 @@ template <typename t_type>
 }
 
 template <model_input_field t_type>
-[[nodiscard]] tl::expected<t_type, model_parse_error> parse_json(std::string_view body, model_parse_options options = {}) {
-    detail::validate_model_parse_options(options);
+[[nodiscard]] tl::expected<t_type, model_parse_error> parse_json(std::string_view body, json_parse_options options = {}) {
+    detail::validate_model_parse_limits(options.limits_);
     return detail::parse_json_with_budget<t_type>(body, options);
 }
 
@@ -843,8 +835,8 @@ template <typename value_type, typename token_type>
 
 template <typename value_type, typename token_type>
     requires(model_input_field<value_type> && (detail::is_ruvia_json_value<token_type> || detail::is_ruvia_json_object<token_type>))
-[[nodiscard]] tl::expected<value_type, model_parse_error> from_json(const token_type& value, model_parse_options options) {
-    detail::validate_model_parse_options(options);
+[[nodiscard]] tl::expected<value_type, model_parse_error> from_json(const token_type& value, json_parse_options options) {
+    detail::validate_model_parse_limits(options.limits_);
     return detail::parse_json_with_budget<value_type>(detail::json_token_options_access::cursor(value), detail::json_token_options_access::tighten(options, detail::json_token_options_access::effective_options(value)));
 }
 
@@ -856,7 +848,7 @@ struct json_model_codec<t_type> final {
     [[nodiscard]] static std::string serialize(const t_type& value) {
         return to_json(value);
     }
-    [[nodiscard]] static tl::expected<t_type, model_parse_error> parse(std::string_view text, model_parse_options options = {})
+    [[nodiscard]] static tl::expected<t_type, model_parse_error> parse(std::string_view text, json_parse_options options = {})
         requires model_input_field<t_type>
     {
         return parse_json<t_type>(text, options);
@@ -905,22 +897,12 @@ template <typename target_field_type, typename input_type>
         return project_model_impl<target_field_type>(std::forward<input_type>(value));
     } else if constexpr (is_model_span<target_field_type>) {
         static_assert(!moving);
-        if constexpr (is_ruvia_entity_rows<source_type>) {
-            const auto span_view = value.rows();
-            if constexpr (target_field_type::extent != std::dynamic_extent) {
-                if (span_view.size() != target_field_type::extent) {
-                    throw std::out_of_range("source array length does not match target span");
-                }
+        if constexpr (target_field_type::extent != std::dynamic_extent) {
+            if (value.size() != target_field_type::extent) {
+                throw std::out_of_range("source array length does not match target span");
             }
-            return target_field_type(span_view);
-        } else {
-            if constexpr (target_field_type::extent != std::dynamic_extent) {
-                if (value.size() != target_field_type::extent) {
-                    throw std::out_of_range("source array length does not match target span");
-                }
-            }
-            return target_field_type(value.items());
         }
+        return target_field_type(value.items());
     } else if constexpr (is_ruvia_array<target_field_type> || is_ruvia_boxed_array<target_field_type>) {
         using element_type = typename target_field_type::value_type;
         if constexpr (moving && std::same_as<source_type, target_field_type>) {
@@ -944,8 +926,6 @@ template <typename target_field_type, typename input_type>
             auto parsed = [&] {
                 if constexpr (!moving) {
                     return target_field_type::parse(std::string_view(value));
-                } else if constexpr (std::same_as<source_type, model_string>) {
-                    return target_field_type::parse(std::move(value).take_string());
                 } else {
                     return target_field_type::parse(std::move(value));
                 }
@@ -958,16 +938,12 @@ template <typename target_field_type, typename input_type>
     } else if constexpr (std::same_as<target_field_type, model_string_view>) {
         static_assert(!moving);
         return model_string_view(value);
-    } else if constexpr (std::same_as<target_field_type, model_string> && (is_ruvia_json_value<source_type> || is_ruvia_json_object<source_type>)) {
+    } else if constexpr (std::same_as<target_field_type, std::string> && (is_ruvia_json_value<source_type> || is_ruvia_json_object<source_type>)) {
         if constexpr (moving && !is_model_output_view<source_type>) {
-            return model_string(std::move(value).take_string());
+            return std::move(value).take_string();
         } else {
-            return model_string(value.view());
+            return std::string(value.view());
         }
-    } else if constexpr (std::same_as<target_field_type, model_string> && std::same_as<source_type, model_string>) {
-        return clone_model_value(std::forward<input_type>(value));
-    } else if constexpr (std::same_as<target_field_type, model_bytes> && std::same_as<source_type, model_bytes>) {
-        return clone_model_value(std::forward<input_type>(value));
     } else if constexpr (is_model_scalar<target_field_type>) {
         return checked_model_scalar<target_field_type>(value);
     } else if constexpr (is_chrono_timestamp<target_field_type> && is_chrono_timestamp<source_type>) {
@@ -1085,7 +1061,7 @@ void apply_patch_impl(target_type& target, patch_type&& patch) {
 
 template <typename source_type>
 concept projectable_model_source = ruvia_model<source_type> ||
-    (is_ruvia_entity_rows<source_type> && ruvia_model<typename source_type::value_type>);
+    (is_ruvia_array<source_type> && ruvia_model<typename source_type::value_type>);
 
 template <typename source_type>
 concept projectable_model_span_source = is_model_span<source_type> && ruvia_model<typename source_type::value_type>;

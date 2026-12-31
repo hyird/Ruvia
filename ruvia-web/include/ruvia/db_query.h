@@ -15,10 +15,10 @@
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
+#include "ruvia/data_common.h"
 #include "ruvia/db_config.h"
 #include "ruvia/db_expr.h"
 #include "ruvia/db_result.h"
-#include "ruvia/entity_storage.h"
 #include "ruvia/lifetimebound.h"
 
 namespace ruvia {

@@ -21,8 +21,8 @@ namespace {
 using namespace ruvia;
 using op_type = db_binary_operator;
 
-RUVIA_MODEL(qc_device, RUVIA_DB_TABLE("device"), RUVIA_REQUIRED_FIELD(id, std::int64_t), RUVIA_REQUIRED_FIELD(name, model_string));
-RUVIA_MODEL(qc_projection_schema, RUVIA_REQUIRED_FIELD(id, std::int64_t), RUVIA_REQUIRED_FIELD(label, model_string));
+RUVIA_MODEL(qc_device, RUVIA_DB_TABLE("device"), RUVIA_REQUIRED_FIELD(id, std::int64_t), RUVIA_REQUIRED_FIELD(name, std::string));
+RUVIA_MODEL(qc_projection_schema, RUVIA_REQUIRED_FIELD(id, std::int64_t), RUVIA_REQUIRED_FIELD(label, std::string));
 
 static_assert(!std::is_constructible_v<db_expr, db_expression, std::string>);
 static_assert(std::is_constructible_v<db_expr, db_expression, const std::string&>);

@@ -66,15 +66,8 @@ template <ruvia_model claims_type>
 [[nodiscard]] std::string sign_jwt_claims(const claims_type& custom_claims, const jwt_sign_options& options) {
     detail::json_wire_sink custom_members;
     std::vector<std::string_view> custom_names;
-    detail::visit_serialized_fields(custom_claims, [&](const auto& slot, auto kind, bool comma) {
-        using slot_type = std::remove_cvref_t<decltype(slot)>;
-        custom_names.push_back(slot.wire_name());
-        custom_members.append(detail::json_member_key<slot_type::wire_name_literal>(comma));
-        if (kind == detail::serialized_field_kind::value) {
-            detail::append_json_value<typename slot_type::value_type, slot_type::binary_encoding, slot_type::stringify_int64, slot_type::decimal_number>(custom_members, *slot.value());
-        } else {
-            custom_members.append(std::string_view("null"));
-        }
+    detail::model_json_access::append_members_only(custom_members, custom_claims, std::nullopt, [&](std::string_view name) {
+        custom_names.push_back(name);
     });
     return detail::sign_jwt_with_custom_members(std::move(custom_members).finish(), custom_names, options);
 }
@@ -84,7 +77,7 @@ namespace detail {
 using verified_jwt = tl::expected<std::pair<jwt_payload, std::string>, jwt_error>;
 
 template <jwt_input_claims claims_type>
-[[nodiscard]] tl::expected<jwt_claims_value<claims_type>, jwt_error> parse_jwt_claims(verified_jwt&& verified, const model_parse_options& parse_options) {
+[[nodiscard]] tl::expected<jwt_claims_value<claims_type>, jwt_error> parse_jwt_claims(verified_jwt&& verified, const json_parse_options& parse_options) {
     if (!verified) {
         return tl::unexpected(std::move(verified).error());
     }
@@ -115,8 +108,8 @@ template <jwt_input_claims claims_type>
 // from reject_unknown_fields_ at the top level. Validation failures preserve
 // structured issues and distinguish missing claims from invalid payloads.
 template <detail::jwt_input_claims claims_type>
-[[nodiscard]] tl::expected<jwt_claims_value<claims_type>, jwt_error> verify_jwt_claims(const jwt_verify_options& options, model_parse_options parse_options = {}) {
-    detail::validate_model_parse_options(parse_options);
+[[nodiscard]] tl::expected<jwt_claims_value<claims_type>, jwt_error> verify_jwt_claims(const jwt_verify_options& options, json_parse_options parse_options = {}) {
+    detail::validate_model_parse_limits(parse_options.limits_);
     return detail::parse_jwt_claims<claims_type>(detail::verify_jwt_with_raw_payload(options), parse_options);
 }
 
@@ -143,7 +136,7 @@ struct jwt_auth_config final {
     std::chrono::seconds leeway_{0};
     jwt_expiration_claim_policy expiration_claim_{jwt_expiration_claim_policy::require};
     std::size_t max_token_bytes_{default_max_jwt_token_bytes};
-    model_parse_options parse_options_{};
+    json_parse_options parse_options_{};
     std::string header_name_{"Authorization"};
     std::string scheme_{"Bearer"};
     std::string realm_{};
@@ -209,7 +202,7 @@ private:
         }
     }
 
-    model_parse_options parse_options_;
+    json_parse_options parse_options_;
     std::shared_ptr<const detail::jwt_auth_state> state_;
 };
 

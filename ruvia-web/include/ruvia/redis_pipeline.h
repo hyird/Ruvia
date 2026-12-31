@@ -24,7 +24,7 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/capability_scope.h"
-#include "ruvia/entity_storage.h"
+#include "ruvia/data_common.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_abort.h"
@@ -235,7 +235,7 @@ template <redis_direct_element element_type>
 [[nodiscard]] element_type decode_direct_element(const redis_direct_token& token) {
     using scalar_type = unwrap_redis_optional_t<element_type>;
     if (std::holds_alternative<std::monostate>(token)) {
-        if constexpr (is_optional<element_type>::value) {
+        if constexpr (is_optional_v<element_type>) {
             return std::nullopt;
         } else {
             throw redis_error(backend_error_code::protocol_error, "unexpected nil redis reply");
@@ -286,7 +286,7 @@ public:
                 if constexpr (redis_direct_scalar<unwrapped_type>) {
                     value_.emplace(decode_direct_element<result_type>(token));
                 } else {
-                    if constexpr (is_optional<result_type>::value) {
+                    if constexpr (is_optional_v<result_type>) {
                         if (std::holds_alternative<std::monostate>(token)) {
                             value_.emplace(std::nullopt);
                             return;
@@ -307,7 +307,7 @@ public:
 
 private:
     [[nodiscard]] auto& storage() noexcept {
-        if constexpr (is_optional<result_type>::value) {
+        if constexpr (is_optional_v<result_type>) {
             return **value_;
         } else {
             return *value_;

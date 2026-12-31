@@ -24,8 +24,8 @@
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
+#include "ruvia/data_common.h"
 #include "ruvia/decimal_text.h"
-#include "ruvia/entity_storage.h"
 #include "ruvia/fixed_string.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/model_scalars.h"
@@ -107,7 +107,7 @@ consteval redis_column_kind redis_number_kind() {
 template <typename t_type>
 consteval redis_column_kind redis_column_value_kind() {
     using value_type = std::remove_cvref_t<t_type>;
-    if constexpr (std::is_same_v<value_type, model_string> || std::is_same_v<value_type, std::string> || std::is_same_v<value_type, model_bytes> || std::is_same_v<value_type, uuid> || std::is_same_v<value_type, decimal> || is_civil_date<value_type> || is_chrono_timestamp<value_type> || is_ruvia_enum<value_type>) {
+    if constexpr (std::is_same_v<value_type, std::string> || std::is_same_v<value_type, std::vector<std::byte>> || std::is_same_v<value_type, uuid> || std::is_same_v<value_type, decimal> || is_civil_date<value_type> || is_chrono_timestamp<value_type> || is_ruvia_enum<value_type>) {
         return redis_column_kind::text;
     } else if constexpr (std::is_same_v<value_type, bool>) {
         return redis_column_kind::bool_;
@@ -123,7 +123,6 @@ inline constexpr bool is_redis_entity_scalar = redis_column_value_kind<t_type>()
 
 template <typename t_type>
 inline constexpr bool is_redis_entity_primary_key_scalar =
-    std::is_same_v<std::remove_cvref_t<t_type>, model_string> ||
     std::is_same_v<std::remove_cvref_t<t_type>, std::string> ||
     std::is_same_v<std::remove_cvref_t<t_type>, uuid> ||
     is_ruvia_enum<t_type> ||
@@ -152,12 +151,10 @@ template <typename t_type>
 template <typename t_type>
 [[nodiscard]] std::string_view encode_redis_scalar(const t_type& value, std::span<char, redis_scalar_scratch_size> scratch) {
     using scalar_type = std::remove_cvref_t<t_type>;
-    if constexpr (std::is_same_v<scalar_type, model_string>) {
-        return value.view();
-    } else if constexpr (std::is_same_v<scalar_type, std::string> || std::is_same_v<scalar_type, std::string_view>) {
+    if constexpr (std::is_same_v<scalar_type, std::string> || std::is_same_v<scalar_type, std::string_view>) {
         return value;
-    } else if constexpr (std::is_same_v<scalar_type, model_bytes>) {
-        return as_chars(value.view());
+    } else if constexpr (std::is_same_v<scalar_type, std::vector<std::byte>>) {
+        return as_chars(byte_view(value));
     } else if constexpr (is_ruvia_enum<scalar_type>) {
         return require_enum_name(value);
     } else if constexpr (std::is_same_v<scalar_type, uuid>) {
@@ -184,14 +181,11 @@ template <typename t_type>
 template <typename t_type>
 [[nodiscard]] t_type decode_redis_scalar(std::string_view value) {
     using scalar_type = std::remove_cvref_t<t_type>;
-    if constexpr (std::is_same_v<scalar_type, model_string>) {
-        model_string result_value;
-        result_value.assign(value);
-        return result_value;
-    } else if constexpr (std::is_same_v<scalar_type, std::string>) {
+    if constexpr (std::is_same_v<scalar_type, std::string>) {
         return std::string(value.data(), value.size());
-    } else if constexpr (std::is_same_v<scalar_type, model_bytes>) {
-        return model_bytes(as_bytes(value));
+    } else if constexpr (std::is_same_v<scalar_type, std::vector<std::byte>>) {
+        const auto bytes = as_bytes(value);
+        return std::vector<std::byte>(bytes.begin(), bytes.end());
     } else if constexpr (std::is_same_v<scalar_type, bool> || is_redis_entity_native_number<scalar_type> || std::is_same_v<scalar_type, uuid> || std::is_same_v<scalar_type, decimal> || is_civil_date<scalar_type> || is_chrono_timestamp<scalar_type> || is_ruvia_enum<scalar_type>) {
         return convert_text<scalar_type>(value);
     } else {
@@ -202,11 +196,7 @@ template <typename t_type>
 template <typename t_type>
 [[nodiscard]] t_type decode_redis_scalar(std::string&& value) {
     using scalar_type = std::remove_cvref_t<t_type>;
-    if constexpr (std::is_same_v<scalar_type, model_string>) {
-        model_string result_value;
-        result_value.assign(std::move(value));
-        return result_value;
-    } else if constexpr (std::is_same_v<scalar_type, std::string>) {
+    if constexpr (std::is_same_v<scalar_type, std::string>) {
         return std::move(value);
     } else {
         return decode_redis_scalar<t_type>(std::string_view(value));
@@ -230,7 +220,7 @@ struct redis_model_column final {
     static constexpr auto name = field_desc::source_name;
     using value_type = typename field_desc::value_type;
     static constexpr redis_column_options options{
-        .primary_key_ = field_desc::options_type::primary_key,
+        .primary_key_ = tuple_contains_v<field_primary_key, typename field_desc::options_type::all_options_tuple>,
         .nullable_ = field_desc::options_type::nullable,
     };
     static constexpr bool is_valid =
@@ -379,8 +369,6 @@ public:
         requires std::is_floating_point_v<value_type>
     explicit redis_literal(value_type value) :
         storage_(checked_model_float<double>(value)) {}
-    explicit redis_literal(const model_string& value);
-    explicit redis_literal(const model_bytes& value);
     explicit redis_literal(byte_view value);
     explicit redis_literal(const uuid& value);
     explicit redis_literal(const decimal& value);
@@ -490,7 +478,7 @@ void decode_redis_entity_field(entity_type& entity, redis_value* value, std::str
         }
     }
     using column_value_type = std::remove_cvref_t<typename field_type::value_type>;
-    if constexpr (std::is_same_v<column_value_type, model_string> || std::is_same_v<column_value_type, std::string>) {
+    if constexpr (std::is_same_v<column_value_type, std::string>) {
         entity.template set<field_type::name>(decode_redis_scalar<column_value_type>(take_redis_string(std::move(*value))));
     } else {
         entity.template set<field_type::name>(decode_redis_scalar<column_value_type>(redis_value_string(*value)));

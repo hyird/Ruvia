@@ -7,13 +7,13 @@
 #include <string_view>
 #include <utility>
 
+#include "ruvia/data_common.h"
 #include "ruvia/db_entity.h"
 #include "ruvia/db_expr.h"
 #include "ruvia/db_pg_query.h"
 #include "ruvia/db_pg_types.h"
 #include "ruvia/db_query.h"
 #include "ruvia/db_repository.h"
-#include "ruvia/entity_storage.h"
 #include "ruvia/lifetimebound.h"
 
 namespace ruvia {

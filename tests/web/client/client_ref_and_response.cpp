@@ -298,9 +298,9 @@ TEST(Ruvia, http_client_redirect_policy_retains_responses_and_resolves_empty_abs
 
 }  // namespace client_ref_core_tests
 
-RUVIA_MODEL(fluent_client_body_rule, RUVIA_REQUIRED_FIELD(body, ruvia::model_string, RUVIA_MIN_BYTES(5, "body too short")));
-RUVIA_MODEL(fluent_client_missing_field, RUVIA_REQUIRED_FIELD(missing_field, ruvia::model_string));
-RUVIA_MODEL(fluent_client_observation, RUVIA_REQUIRED_FIELD(method, ruvia::model_string), RUVIA_REQUIRED_FIELD(body, ruvia::model_string), RUVIA_REQUIRED_FIELD(query, ruvia::model_string), RUVIA_REQUIRED_FIELD(single_header, ruvia::model_string), RUVIA_REQUIRED_FIELD(span_header, ruvia::model_string), RUVIA_REQUIRED_FIELD(authorization, ruvia::model_string), RUVIA_REQUIRED_FIELD(proxy_authorization, ruvia::model_string), RUVIA_REQUIRED_FIELD(cookie, ruvia::model_string), RUVIA_REQUIRED_FIELD(content_type, ruvia::model_string), RUVIA_REQUIRED_FIELD(authority, ruvia::model_string));
+RUVIA_MODEL(fluent_client_body_rule, RUVIA_REQUIRED_FIELD(body, std::string, RUVIA_MIN_BYTES(5, "body too short")));
+RUVIA_MODEL(fluent_client_missing_field, RUVIA_REQUIRED_FIELD(missing_field, std::string));
+RUVIA_MODEL(fluent_client_observation, RUVIA_REQUIRED_FIELD(method, std::string), RUVIA_REQUIRED_FIELD(body, std::string), RUVIA_REQUIRED_FIELD(query, std::string), RUVIA_REQUIRED_FIELD(single_header, std::string), RUVIA_REQUIRED_FIELD(span_header, std::string), RUVIA_REQUIRED_FIELD(authorization, std::string), RUVIA_REQUIRED_FIELD(proxy_authorization, std::string), RUVIA_REQUIRED_FIELD(cookie, std::string), RUVIA_REQUIRED_FIELD(content_type, std::string), RUVIA_REQUIRED_FIELD(authority, std::string));
 
 namespace fluent_client_tests {
 using namespace ruvia::http_client_test;
@@ -624,7 +624,7 @@ ruvia::task<void> verify_redirect_observer(const ruvia::http_executor& origin, c
     auto resp = unwrap_client(co_await std::move(req).send());
     EXPECT_EQ(hops, std::size(uris) - 1);
     const auto report = unwrap_client(co_await resp.json<fluent_client_observation>());
-    EXPECT_EQ(report.value().get<"query">().view(), "landed");
+    EXPECT_EQ(report.value().get<"query">(), "landed");
 }
 
 void verify_standalone_origins_and_host_cancel(server& srv) {
@@ -647,7 +647,7 @@ void verify_standalone_origins_and_host_cancel(server& srv) {
                     auto res = unwrap_client(co_await src.post("/fluent/redirect").query("status", status).query("location", s.targets().destination_ + "/fluent/inspect").set_header("authorization", "Bearer s").set_header("proxy-authorization", "Basic p").set_header("cookie", "explicit=s").set_header("content-type", "text/plain").body("source-body").send());
                     EXPECT_EQ(res.header("x-observed-user-agent"), "destination-agent");
                     const auto rpt = unwrap_client(co_await res.json<fluent_client_observation>());
-                    EXPECT_TRUE(rpt.value().get<"method">().view() == (status == "302" ? "GET" : "POST") && rpt.value().get<"body">().view() == (status == "302" ? "" : "source-body") && rpt.value().get<"authorization">().view().empty() && rpt.value().get<"proxy_authorization">().view().empty() && rpt.value().get<"cookie">().view() == "configured=destination");
+                    EXPECT_TRUE(rpt.value().get<"method">() == (status == "302" ? "GET" : "POST") && rpt.value().get<"body">() == (status == "302" ? "" : "source-body") && rpt.value().get<"authorization">().empty() && rpt.value().get<"proxy_authorization">().empty() && rpt.value().get<"cookie">() == "configured=destination");
                 }
                 for (const auto& origin : {src, dst}) {
                     auto set = unwrap_client(co_await origin.get("/fluent/inspect").query("set-cookie", "received=retained; Path=/").send());
@@ -657,10 +657,10 @@ void verify_standalone_origins_and_host_cancel(server& srv) {
                     auto r1 = unwrap_client(co_await src.get("/fluent/inspect").send());
                     EXPECT_EQ(r1.header("x-observed-user-agent"), "source-agent");
                     const auto obs1 = unwrap_client(co_await r1.json<fluent_client_observation>());
-                    EXPECT_EQ(obs1.value().get<"cookie">().view(), "configured=source; received=retained");
+                    EXPECT_EQ(obs1.value().get<"cookie">(), "configured=source; received=retained");
                     auto r2 = unwrap_client(co_await dst.get("/fluent/inspect").send());
                     const auto obs2 = unwrap_client(co_await r2.json<fluent_client_observation>());
-                    EXPECT_EQ(obs2.value().get<"cookie">().view(), "configured=destination");
+                    EXPECT_EQ(obs2.value().get<"cookie">(), "configured=destination");
                 }
                 EXPECT_EQ(unwrap_client(co_await src.get("/fluent/redirect").query("location", s.targets().unregistered_ + "/fluent/inspect").send()).status(), ruvia::http_status::found);
                 EXPECT_EQ(unwrap_client(co_await client.executor("secure").get("/fluent/redirect").query("location", s.targets().destination_ + "/fluent/inspect").send()).status(), ruvia::http_status::found);
@@ -773,10 +773,10 @@ TEST(Ruvia, http_client_fluent_ownership_json_pipe_redirects_and_websocket) {
                     }();
                     auto resp = unwrap_client(co_await std::move(cold));
                     auto obs = unwrap_client(co_await resp.json<fluent_client_observation>());
-                    EXPECT_EQ(obs.value().get<"body">().view(), "owned-payload");
-                    EXPECT_EQ(obs.value().get<"query">().view(), "a &b=+/%?#\xc3\xa9");
-                    EXPECT_EQ(obs.value().get<"single_header">().view(), "owned-value");
-                    EXPECT_EQ(obs.value().get<"span_header">().view(), "span-value");
+                    EXPECT_EQ(obs.value().get<"body">(), "owned-payload");
+                    EXPECT_EQ(obs.value().get<"query">(), "a &b=+/%?#\xc3\xa9");
+                    EXPECT_EQ(obs.value().get<"single_header">(), "owned-value");
+                    EXPECT_EQ(obs.value().get<"span_header">(), "span-value");
                     EXPECT_EQ(co_await client_error_code(resp.json<fluent_client_observation>()), ruvia::make_error_code(ruvia::http_client_errc::invalid_json));
 
                     {
@@ -798,7 +798,7 @@ TEST(Ruvia, http_client_fluent_ownership_json_pipe_redirects_and_websocket) {
                         auto model = std::move(ruvia::parse_json<fluent_client_observation>(encoded)).value();
                         auto jr = unwrap_client(co_await origin.post("/fluent/inspect").json(model).send());
                         auto jo = unwrap_client(co_await jr.json<fluent_client_observation>());
-                        EXPECT_EQ(jo.value().get<"content_type">().view(), "application/json");
+                        EXPECT_EQ(jo.value().get<"content_type">(), "application/json");
                     }
 
                     // 2. response.pipe_to(c): streamed + bounded + fixed/partial/decoded/raw/range/committed.
@@ -890,9 +890,9 @@ TEST(Ruvia, http_client_fluent_ownership_json_pipe_redirects_and_websocket) {
                         auto r = unwrap_client(co_await origin.request(tc.method_, "/fluent/redirect").query("status", tc.status_).redirects(tc.status_ == "308" ? 1 : 5).set_header("authorization", "Bearer same").set_header("content-type", "text/plain").set_header("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT").body(payload).send());
                         EXPECT_EQ(r.header("x-observed-last-modified"), tc.keep_ ? std::string_view("Mon, 01 Jan 2024 00:00:00 GMT") : std::string_view{});
                         auto rpt = unwrap_client(co_await r.json<fluent_client_observation>());
-                        EXPECT_EQ(rpt.value().get<"method">().view(), tc.expected_);
-                        EXPECT_EQ(rpt.value().get<"body">().view(), tc.keep_ ? std::string_view(payload) : std::string_view{});
-                        EXPECT_EQ(rpt.value().get<"authorization">().view(), "Bearer same");
+                        EXPECT_EQ(rpt.value().get<"method">(), tc.expected_);
+                        EXPECT_EQ(rpt.value().get<"body">(), tc.keep_ ? std::string_view(payload) : std::string_view{});
+                        EXPECT_EQ(rpt.value().get<"authorization">(), "Bearer same");
                     }
                     co_await verify_redirect_observer(origin, s.targets().source_);
                     auto head_redir = unwrap_client(co_await origin.head("/fluent/redirect").query("status", "303").send());
@@ -901,10 +901,10 @@ TEST(Ruvia, http_client_fluent_ownership_json_pipe_redirects_and_websocket) {
                     for (const std::string_view status : {"302", "307"}) {
                         auto r = unwrap_client(co_await origin.get("/fluent/registered").query("status", status).send());
                         auto rpt = unwrap_client(co_await r.json<fluent_client_observation>());
-                        EXPECT_EQ(rpt.value().get<"method">().view(), status == "307" ? "POST" : "GET");
-                        EXPECT_TRUE(rpt.value().get<"authorization">().view().empty());
-                        EXPECT_TRUE(rpt.value().get<"proxy_authorization">().view().empty());
-                        EXPECT_TRUE(rpt.value().get<"cookie">().view().empty());
+                        EXPECT_EQ(rpt.value().get<"method">(), status == "307" ? "POST" : "GET");
+                        EXPECT_TRUE(rpt.value().get<"authorization">().empty());
+                        EXPECT_TRUE(rpt.value().get<"proxy_authorization">().empty());
+                        EXPECT_TRUE(rpt.value().get<"cookie">().empty());
                     }
                     for (const auto mode : {"unregistered", "downgrade"}) {
                         EXPECT_EQ(unwrap_client(co_await origin.get("/fluent/registered").query("mode", mode).redirects(0).send()).status(), ruvia::http_status::found);

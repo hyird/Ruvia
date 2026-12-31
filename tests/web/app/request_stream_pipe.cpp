@@ -16,7 +16,7 @@
 #include "ruvia/http2_connection.h"
 #endif
 
-RUVIA_MODEL(request_stream_builder_reply, RUVIA_REQUIRED_FIELD(path, ruvia::model_string), RUVIA_REQUIRED_FIELD(tenant, ruvia::model_string));
+RUVIA_MODEL(request_stream_builder_reply, RUVIA_REQUIRED_FIELD(path, std::string), RUVIA_REQUIRED_FIELD(tenant, std::string));
 
 namespace request_stream_pipe_test {
 using namespace std::chrono_literals;

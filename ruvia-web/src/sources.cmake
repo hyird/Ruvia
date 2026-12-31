@@ -200,10 +200,10 @@ endif()
 if(RUVIA_ENABLE_DATABASE OR RUVIA_ENABLE_REDIS)
     ruvia_feature(WEB
         NO_PCH
+            src/data/data_common.cpp
             src/data/slot_pool.cpp
-            src/entity/entity_storage.cpp
         PUBLIC_HEADERS
-            include/ruvia/entity_storage.h
+            include/ruvia/data_common.h
     )
 endif()
 

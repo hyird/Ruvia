@@ -326,8 +326,8 @@ public:
     // Transport, budget, and payload errors return http_client_failure.
     // Include model_json.h or json_value.h where json<T>() is called.
     template <json_parsable value_type>
-    [[nodiscard]] task<tl::expected<http_client_response_json<value_type>, http_client_failure>> json(std::size_t max_bytes = default_max_buffered_body_bytes, operation_options operation = {}, model_parse_options parse_options = {}) & {
-        detail::validate_model_parse_options(parse_options);
+    [[nodiscard]] task<tl::expected<http_client_response_json<value_type>, http_client_failure>> json(std::size_t max_bytes = default_max_buffered_body_bytes, operation_options operation = {}, json_parse_options parse_options = {}) & {
+        detail::validate_model_parse_limits(parse_options.limits_);
         auto& scope = body_scope();
         return scope.attach(decode_json<value_type>(*state_, max_bytes, std::move(operation), parse_options));
     }
@@ -356,7 +356,7 @@ private:
     [[nodiscard]] static task<tl::expected<void, http_client_failure>> parse_response_body(detail::http_client_response_state& state, std::size_t max_bytes, operation_options operation, detail::http_client_json_parser parse);
     [[nodiscard]] static http_client_failure make_invalid_json_failure(std::string_view message, std::vector<validation_issue> issues);
     template <json_parsable value_type>
-    static task<tl::expected<http_client_response_json<value_type>, http_client_failure>> decode_json(detail::http_client_response_state& state, std::size_t max_bytes, operation_options operation, model_parse_options parse_options) {
+    static task<tl::expected<http_client_response_json<value_type>, http_client_failure>> decode_json(detail::http_client_response_state& state, std::size_t max_bytes, operation_options operation, json_parse_options parse_options) {
         using result_type = tl::expected<http_client_response_json<value_type>, http_client_failure>;
         std::optional<result_type> result;
         auto parse = [&result, &parse_options](std::string_view text, detail::http_client_result_budget_lease&& lease) {

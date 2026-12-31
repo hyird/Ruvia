@@ -134,7 +134,7 @@ struct json_document final {
     std::string storage_;
     // Index offsets start at the first token, even if a borrowed view includes outer whitespace.
     const char* base_ptr_{nullptr};
-    model_parse_options options_{};
+    json_parse_options options_{};
     std::string decoded_keys_;
     std::vector<json_index_node> nodes_;
     std::vector<json_index_member> members_;

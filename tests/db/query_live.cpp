@@ -464,9 +464,9 @@ INSTANTIATE_TEST_SUITE_P(database, pg_query_live_test, ::testing::Values(db_driv
 #ifdef RUVIA_ENABLE_MARIADB
 class maria_query_live_test : public query_live_test {};
 
-RUVIA_MODEL(ql_labeled, RUVIA_DB_TABLE("query_live_labels"), RUVIA_REQUIRED_FIELD(id, std::int64_t), RUVIA_REQUIRED_FIELD(label, model_string, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(priority, std::int64_t, RUVIA_NULLABLE));
+RUVIA_MODEL(ql_labeled, RUVIA_DB_TABLE("query_live_labels"), RUVIA_REQUIRED_FIELD(id, std::int64_t), RUVIA_REQUIRED_FIELD(label, std::string, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(priority, std::int64_t, RUVIA_NULLABLE));
 RUVIA_MODEL(ql_corr_row, RUVIA_DB_TABLE("query_live_rows"), RUVIA_REQUIRED_FIELD(id, std::int64_t), RUVIA_REQUIRED_FIELD(bucket, std::int64_t), RUVIA_REQUIRED_FIELD(score, std::int64_t, RUVIA_NULLABLE));
-RUVIA_MODEL(ql_corr_cand, RUVIA_DB_TABLE("query_live_candidates"), RUVIA_REQUIRED_FIELD(id, std::int64_t), RUVIA_REQUIRED_FIELD(bucket, std::int64_t), RUVIA_REQUIRED_FIELD(score, std::int64_t, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(priority, std::int64_t, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(label, model_string, RUVIA_NULLABLE));
+RUVIA_MODEL(ql_corr_cand, RUVIA_DB_TABLE("query_live_candidates"), RUVIA_REQUIRED_FIELD(id, std::int64_t), RUVIA_REQUIRED_FIELD(bucket, std::int64_t), RUVIA_REQUIRED_FIELD(score, std::int64_t, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(priority, std::int64_t, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(label, std::string, RUVIA_NULLABLE));
 
 TEST_P(maria_query_live_test, unicode_shadowing_aliases_and_collated_left_join_paging) {
     exercise([](db_executor& db) -> task<void> {

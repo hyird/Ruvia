@@ -392,8 +392,8 @@ TEST(Ruvia, http2_streaming_uploads_expect_continue_head_304_and_413) {
         auto c = connect_and_send(io, server.endpoint(), wire);
         const auto r = read_stream_reply(c, dec);
         const auto err = ruvia::json_object::parse(r.body_).value();
-        const auto code = err.get<ruvia::model_string>("code").take_value();
-        EXPECT_TRUE(r.status_ == "413" && r.header_frames_ == 1U && code && code->view() == "request_body_too_large");
+        const auto code = err.get<std::string>("code").take_value();
+        EXPECT_TRUE(r.status_ == "413" && r.header_frames_ == 1U && code && *code == "request_body_too_large");
     };
     for (const std::string_view p : {"/http2-bounded-buffered", "/http2-bounded-stream"}) {
         check_413(request_wire("POST", p, oversized, true));

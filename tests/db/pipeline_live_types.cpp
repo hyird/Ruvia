@@ -30,7 +30,7 @@ enum class shape_state : std::uint8_t { cold,
 RUVIA_ENUM(shape_state, RUVIA_ENUM_VALUE(shape_state::cold, "cold"), RUVIA_ENUM_VALUE(shape_state::quoted, R"(comma,quote"slash\)"), RUVIA_ENUM_VALUE(shape_state::null_label, "NULL"));
 using shape_states = ruvia::model_array<std::optional<shape_state>>;
 RUVIA_MODEL(prepared_shape,
-    RUVIA_REQUIRED_FIELD(point, ruvia::model_string, RUVIA_NULLABLE),
+    RUVIA_REQUIRED_FIELD(point, std::string, RUVIA_NULLABLE),
     RUVIA_REQUIRED_FIELD(states, shape_states, RUVIA_NULLABLE),
     RUVIA_REQUIRED_FIELD(score, int, RUVIA_NULLABLE),
     RUVIA_REQUIRED_FIELD(state, shape_state, RUVIA_NULLABLE));
@@ -393,7 +393,7 @@ TEST(Ruvia, db_postgresql_live_prepared_text_json_bytea_arrays_and_native_fallba
 
         // 3. Prepared text[], bytea[], numeric[], and date[] bounds, 2D rejection, and hex/escape bytea[] decoding.
         using text_arr = std::vector<std::optional<std::string>>;
-        using bytea_arr = std::vector<std::optional<model_bytes>>;
+        using bytea_arr = std::vector<std::optional<std::vector<std::byte>>>;
         const auto t_arr = co_await db.query(R"(SELECT '[-1:0][4:5]={{NULL,""},{"NULL","a,b"}}'::text[] AS d2, '[0:2]={NULL,"","NULL"}'::text[] AS d1, ARRAY[]::text[] AS emp, NULL::text[] AS miss)");
         EXPECT_THROW((void)decode_db_field<text_arr>(t_arr.front().at("d2")), conversion_error);
         EXPECT_EQ(decode_db_field<text_arr>(t_arr.front().at("d1")), (text_arr{std::nullopt, "", "NULL"}));
@@ -407,12 +407,12 @@ TEST(Ruvia, db_postgresql_live_prepared_text_json_bytea_arrays_and_native_fallba
                 const auto dec = decode_db_field<bytea_arr>(ba.front().at(col));
                 EXPECT_EQ(dec.size(), 4U);
                 if (dec.size() == 4U) {
-                    EXPECT_TRUE(as_chars(dec[0]->view()) == "\0\xab\xff"sv && !dec[1].has_value() && as_chars(dec[2]->view()).empty() && as_chars(dec[3]->view()) == "\\'"sv);
+                    EXPECT_TRUE(as_chars(*dec[0]) == "\0\xab\xff"sv && !dec[1].has_value() && as_chars(*dec[2]).empty() && as_chars(*dec[3]) == "\\'"sv);
                 }
             }
         }
         const auto bad_ba = co_await db.query("SELECT $1::text AS v", R"({"\\x0 a"})");
-        EXPECT_THROW((void)decode_db_field<std::vector<model_bytes>>(bad_ba.front().at("v")), conversion_error);
+        EXPECT_THROW((void)decode_db_field<std::vector<std::vector<std::byte>>>(bad_ba.front().at("v")), conversion_error);
 
         constexpr std::string_view nd_sql = "SELECT $1::numeric[] AS nums, $2::date[] AS dates";
         for (const auto& [ns, ds] : std::array{std::pair{"{9007199254740993.125,NULL,-0.000000001}", "{2024-02-29,1969-12-31,NULL}"}, std::pair{"[0:2]={9007199254740993.125,NULL,-0.000000001}", "[4:6]={2024-02-29,1969-12-31,NULL}"}, std::pair{"[-3:-1]={9007199254740993.125,NULL,-0.000000001}", "[-1:1]={2024-02-29,1969-12-31,NULL}"}}) {
@@ -447,8 +447,8 @@ TEST(Ruvia, db_postgresql_live_prepared_custom_types_aliases_and_error_recovery)
         exp_states.push_back(std::nullopt);
         exp_states.push_back(shape_state::null_label);
         exp_states.push_back(shape_state::quoted);
-        EXPECT_TRUE(typed.size() == 4U && typed[0].get<"score">() == 42 && typed[0].get<"state">() == shape_state::quoted && typed[0].has_value<"point">() && *typed[0].get<"point">() == R"((5,"a,b"))" && typed[0].has_value<"states">() && *typed[0].get<"states">() == exp_states);
-        EXPECT_TRUE(typed[1].get<"state">() == shape_state::null_label && typed[1].has_value<"states">() && typed[1].get<"states">()->empty() && typed[2].is_null<"score">() && typed[3].is_null<"point">());
+        EXPECT_TRUE(typed.size() == 4U && typed[0].get<"score">() == 42 && typed[0].get<"state">() == shape_state::quoted && typed[0].has_value<"point">() && typed[0].get<"point">() == R"((5,"a,b"))" && typed[0].has_value<"states">() && typed[0].get<"states">() == exp_states);
+        EXPECT_TRUE(typed[1].get<"state">() == shape_state::null_label && typed[1].has_value<"states">() && typed[1].get<"states">().empty() && typed[2].is_null<"score">() && typed[3].is_null<"point">());
         auto st = co_await db.query_stream(sel, 1);
         EXPECT_EQ(st.column_names().size(), 6U);
         const auto sr0 = co_await st.read();

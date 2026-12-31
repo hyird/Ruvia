@@ -52,8 +52,8 @@
 #include "ruvia/worker_timer.h"
 #include "worker_task_fixture.h"
 
-RUVIA_MODEL(testing_facade_echo, RUVIA_OPTIONAL_FIELD(value, ruvia::model_string));
-RUVIA_MODEL(testing_facade_report, RUVIA_REQUIRED_FIELD(path, ruvia::model_string), RUVIA_REQUIRED_FIELD(count, std::uint64_t), RUVIA_REQUIRED_FIELD(tags, ruvia::model_array<ruvia::model_string>));
+RUVIA_MODEL(testing_facade_echo, RUVIA_OPTIONAL_FIELD(value, std::string));
+RUVIA_MODEL(testing_facade_report, RUVIA_REQUIRED_FIELD(path, std::string), RUVIA_REQUIRED_FIELD(count, std::uint64_t), RUVIA_REQUIRED_FIELD(tags, ruvia::model_array<std::string>));
 
 namespace {
 
@@ -275,7 +275,8 @@ public:
         co_return ruvia::response::text("payload", {.headers_ = h});
     }
     ruvia::task<ruvia::http_response> echo(ruvia::buffered_context& c, const testing_facade_echo& body) {
-        const auto val = body.get<"value">() ? body.get<"value">()->view() : std::string_view("missing");
+        const auto* v = body.try_get<"value">();
+        const std::string_view val = v ? std::string_view(*v) : std::string_view("missing");
         const auto ind = c.request().header("X-Test-Independent");
         co_return ruvia::response::body(ind ? std::string(*ind) + "/" + std::string(val) : std::string(val));
     }
@@ -370,7 +371,7 @@ public:
         co_return ruvia::response::text(std::to_string(id->value_or(0)) + ":" + (active->value_or(false) ? "1" : "0") + ":" + std::to_string(page->value_or(1)) + ":" + (verbose->value_or(false) ? "1" : "0") + ":none:" + c.url_for("/t/typed/:id/:active", std::span<const std::string_view>(args)));
     }
     ruvia::task<ruvia::http_response> json_array(ruvia::buffered_context& c) const {
-        auto parsed = ruvia::parse_json<ruvia::model_array<ruvia::model_string>>(co_await c.body().read_text());
+        auto parsed = ruvia::parse_json<ruvia::model_array<std::string>>(co_await c.body().read_text());
         if (!parsed) {
             co_return ruvia::response::error({.status_ = ruvia::http_status::bad_request, .code_ = "invalid_json", .message_ = parsed.error().message(), .validation_issues_ = parsed.error().issues()});
         }
@@ -520,7 +521,7 @@ TEST(Ruvia, testing_facade_routing_params_head_reverse_urls_captures_and_typed_i
     const auto rep = app.dispatch(ruvia::test_request::get("/t/report"));
     const auto rep_parsed = rep.json<testing_facade_report>();
     ASSERT_TRUE(rep.ok() && rep_parsed.has_value());
-    EXPECT_TRUE(rep_parsed->get<"path">().view() == "/t/report" && rep_parsed->get<"count">() == 2U);
+    EXPECT_TRUE(rep_parsed->get<"path">() == "/t/report" && rep_parsed->get<"count">() == 2U);
     const auto head = app.dispatch(ruvia::test_request::head("/t/head/42"));
     EXPECT_TRUE(rep.body() == R"({"path":"/t/report","count":2,"tags":["a\"quoted","b"]})" && rep.header("Content-Type") == "application/json");
     EXPECT_TRUE(head.status() == ruvia::http_status::ok && head.body().empty() && head.header("X-Handler-Method") == "HEAD" && head.header("X-Middleware-Method") == "HEAD" && head.header("X-Route-Param") == "42" && head.header("X-Test-Stamp") == "on");
@@ -542,7 +543,7 @@ TEST(Ruvia, testing_facade_routing_params_head_reverse_urls_captures_and_typed_i
         EXPECT_EQ(body_of(app, ruvia::test_request::get(p)), "id=12;id=34;");
     }
     const auto cr = app.dispatch(ruvia::test_request::get("/t/const-handler"));
-    ruvia::model_array<ruvia::model_string> items;
+    ruvia::model_array<std::string> items;
     items.emplace_back("first");
     EXPECT_TRUE(cr.body() == "const-ok" && cr.header("X-Test-Stamp") == "on" && body_of(app, ruvia::test_request::post("/t/json-array").json(items)) == R"(["first","tail"])" && body_of(app, ruvia::test_request::get("/t/conn-info").remote("10.1.2.3", 12345).set_header("X-Forwarded-For", "203.0.113.9")) == "10.1.2.3:12345/203.0.113.9/proxy/plain");
 }

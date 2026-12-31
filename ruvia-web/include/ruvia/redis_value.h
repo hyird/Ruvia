@@ -26,7 +26,7 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/checked_integer.h"
-#include "ruvia/entity_storage.h"
+#include "ruvia/data_common.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/timeout_duration.h"
 

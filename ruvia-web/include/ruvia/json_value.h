@@ -177,8 +177,8 @@ public:
     struct remaining_budget_tag final {};
     using unknown_field_filter_type = bool (*)(std::string_view) noexcept;
 
-    explicit json_parse_budget(model_parse_options options = {}, std::vector<validation_issue>* issues = nullptr);
-    json_parse_budget(remaining_budget_tag, model_parse_options options, std::vector<validation_issue>* issues = nullptr) noexcept;
+    explicit json_parse_budget(json_parse_options options = {}, std::vector<validation_issue>* issues = nullptr);
+    json_parse_budget(remaining_budget_tag, json_parse_options options, std::vector<validation_issue>* issues = nullptr) noexcept;
 
     class path_scope final {
     public:
@@ -287,7 +287,7 @@ public:
         elements_ = checkpoint;
     }
 
-    [[nodiscard]] model_parse_options effective_options() const noexcept;
+    [[nodiscard]] json_parse_options effective_options() const noexcept;
 
     [[nodiscard]] bool skip_value(std::string_view& input, std::size_t depth) noexcept;
     // An indexed subtree already passed the depth limit when it was scanned.
@@ -434,6 +434,7 @@ public:
     [[nodiscard]] bool visit_members(function_ref<bool(std::string_view, indexed_json_cursor)> visitor) const;
     [[nodiscard]] unique_lookup<indexed_json_cursor> find_member(std::string_view field) const noexcept;
     [[nodiscard]] bool read_string(json_parse_budget& budget, json_text_charge charge, std::string_view& raw_out, std::optional<std::string>& decoded_out) const;
+    [[nodiscard]] std::uint32_t string_escape_overhead() const noexcept;
     [[nodiscard]] std::optional<bool> read_bool() const noexcept;
     [[nodiscard]] std::optional<indexed_json_number> read_number() const noexcept;
     [[nodiscard]] json_token_storage to_token_storage() const noexcept;
@@ -479,16 +480,16 @@ public:
     [[nodiscard]] std::string take_string(std::string_view default_token);
 
     [[nodiscard]] json_node_kind kind(json_node_kind empty_kind = json_node_kind::null) const noexcept;
-    [[nodiscard]] model_parse_options effective_options() const noexcept;
+    [[nodiscard]] json_parse_options effective_options() const noexcept;
     [[nodiscard]] indexed_json_cursor cursor(json_node_kind default_kind) const noexcept;
     [[nodiscard]] std::optional<json_token_storage> resolve_pointer(std::string_view pointer) const noexcept;
     [[nodiscard]] bool visit_elements(function_ref<bool(json_token_storage&&)> visitor) const;
     [[nodiscard]] bool visit_fields(bool empty_is_object, function_ref<bool(std::string_view, json_token_storage&&)> visitor) const;
 
     [[nodiscard]] static tl::expected<json_token_storage, model_parse_error> parse_borrowed(
-        std::string_view body, std::size_t token_struct_size, model_parse_options options, bool require_object, const char* error_message, bool strip_whitespace = false);
+        std::string_view body, std::size_t token_struct_size, json_parse_options options, bool require_object, const char* error_message, bool strip_whitespace = false);
     [[nodiscard]] static tl::expected<json_token_storage, model_parse_error> parse_owned(
-        std::string_view body, std::size_t token_struct_size, model_parse_options options, bool require_object, const char* error_message, std::string* transfer = nullptr);
+        std::string_view body, std::size_t token_struct_size, json_parse_options options, bool require_object, const char* error_message, std::string* transfer = nullptr);
     [[nodiscard]] static std::optional<json_token_storage> parse_owning_field(
         std::string_view& input, std::size_t depth, std::size_t token_struct_size, bool require_object, json_parse_budget& budget);
     [[nodiscard]] static std::optional<json_token_storage> extract_indexed_subtree(
@@ -520,6 +521,7 @@ public:
     void append_null();
     void append_boolean(bool value);
     void append_string_value(std::string_view value);
+    void append_raw_string_token(std::string_view raw_quoted, std::uint32_t escape_overhead);
     void append_literal_quoted_token(const char* data, std::size_t size);
     void append_literal_number_token(std::string_view formatted, bool nonzero_significand);
     void append_binary(byte_view value, bytes_encoding encoding);
@@ -683,10 +685,10 @@ class json_field_lookup;
 namespace detail {
 
 template <typename t_type>
-concept json_read_target = model_input_field<t_type> || std::same_as<t_type, std::string>;
+concept json_read_target = model_input_field<t_type>;
 
 template <typename t_type>
-[[nodiscard]] std::optional<t_type> decode_indexed_json_from_remaining(const indexed_json_cursor& cursor, model_parse_options options, bool coerce_scalars);
+[[nodiscard]] std::optional<t_type> decode_indexed_json_from_remaining(const indexed_json_cursor& cursor, json_parse_options options, bool coerce_scalars);
 
 }  // namespace detail
 
@@ -759,13 +761,13 @@ public:
         return *this;
     }
 
-    [[nodiscard]] static tl::expected<basic_json_token, model_parse_error> parse(borrowed_text body RUVIA_LIFETIMEBOUND, model_parse_options options = {})
+    [[nodiscard]] static tl::expected<basic_json_token, model_parse_error> parse(borrowed_text body RUVIA_LIFETIMEBOUND, json_parse_options options = {})
         requires borrowed
     {
         return parsed_token(detail::json_token_storage::parse_borrowed(body.view(), sizeof(basic_json_token), options, object_only, invalid_message));
     }
 
-    [[nodiscard]] static tl::expected<basic_json_token, model_parse_error> parse(std::string_view body, model_parse_options options = {})
+    [[nodiscard]] static tl::expected<basic_json_token, model_parse_error> parse(std::string_view body, json_parse_options options = {})
         requires(!borrowed)
     {
         return parsed_token(detail::json_token_storage::parse_owned(body, sizeof(basic_json_token), options, object_only, invalid_message));
@@ -773,7 +775,7 @@ public:
 
     template <std::same_as<std::string> string_type>
         requires(!borrowed)
-    [[nodiscard]] static tl::expected<basic_json_token, model_parse_error> parse(string_type&& body, model_parse_options options = {}) {
+    [[nodiscard]] static tl::expected<basic_json_token, model_parse_error> parse(string_type&& body, json_parse_options options = {}) {
         return parsed_token(detail::json_token_storage::parse_owned(body, sizeof(basic_json_token), options, object_only, invalid_message, &body));
     }
 
@@ -961,7 +963,7 @@ namespace detail {
 
 struct json_token_options_access final {
     template <typename token_type>
-    [[nodiscard]] static model_parse_options effective_options(const token_type& token) noexcept {
+    [[nodiscard]] static json_parse_options effective_options(const token_type& token) noexcept {
         return token.storage_.effective_options();
     }
 
@@ -971,19 +973,25 @@ struct json_token_options_access final {
     }
 
     template <typename token_type>
+    [[nodiscard]] static token_type from_storage(json_token_storage&& storage) noexcept {
+        return token_type(std::move(storage));
+    }
+
+    template <typename token_type>
     [[nodiscard]] static indexed_json_cursor cursor(const token_type& token) noexcept {
         return token.storage_.cursor(token_type::default_kind);
     }
 
-    [[nodiscard]] static model_parse_options tighten(model_parse_options requested, model_parse_options bound) noexcept {
+    [[nodiscard]] static json_parse_options tighten(json_parse_options requested, json_parse_options bound) noexcept {
         return {
-            .max_array_elements_ = (std::min)(requested.max_array_elements_, bound.max_array_elements_),
-            .max_representation_bytes_ = (std::min)(requested.max_representation_bytes_, bound.max_representation_bytes_),
-            .max_scanned_tokens_ = (std::min)(requested.max_scanned_tokens_, bound.max_scanned_tokens_),
-            .reject_unknown_fields_ = requested.reject_unknown_fields_ || bound.reject_unknown_fields_,
+            .limits_ = {
+                .max_array_elements_ = (std::min)(requested.limits_.max_array_elements_, bound.limits_.max_array_elements_),
+                .max_representation_bytes_ = (std::min)(requested.limits_.max_representation_bytes_, bound.limits_.max_representation_bytes_),
+                .max_scanned_tokens_ = (std::min)(requested.limits_.max_scanned_tokens_, bound.limits_.max_scanned_tokens_),
+                .reject_unknown_fields_ = requested.limits_.reject_unknown_fields_ || bound.limits_.reject_unknown_fields_,
+            },
             .reject_duplicate_keys_ = requested.reject_duplicate_keys_ || bound.reject_duplicate_keys_,
             .coerce_scalars_ = requested.coerce_scalars_,
-            .bracket_notation_ = requested.bracket_notation_,
         };
     }
 };
@@ -997,8 +1005,8 @@ struct model_json_access final {
     template <typename model_type, typename output_type>
     static void append(output_type& output, const model_type& model);
 
-    template <typename model_type, typename output_type>
-    static void append_members_only(output_type& output, const model_type& model, std::optional<json_discriminator> discriminator = {});
+    template <typename model_type, typename output_type, typename member_observer_type = std::nullptr_t>
+    static void append_members_only(output_type& output, const model_type& model, std::optional<json_discriminator> discriminator = {}, member_observer_type&& on_member = nullptr);
 };
 
 template <typename output_type, typename sequence_type, typename write_type>
@@ -1063,9 +1071,9 @@ void append_json_value(output_type& output, const value_type& value) {
         }
     } else if constexpr (is_ruvia_bytes<t_type>) {
         if constexpr (std::same_as<output_type, std::string>) {
-            append_model_binary(output, value.view(), bin_encoding);
+            append_model_binary(output, byte_view(value), bin_encoding);
         } else {
-            output.append_binary(value.view(), bin_encoding);
+            output.append_binary(byte_view(value), bin_encoding);
         }
     } else if constexpr (is_model<t_type>) {
         model_json_access::append(output, value);
@@ -1264,7 +1272,23 @@ template <typename parse_type>
 template <typename field_type, bytes_encoding bin_encoding, bool allow_stringified_int64, typename input_type>
 [[nodiscard]] std::optional<field_type> decode_json_token(input_type& input, std::size_t depth, json_parse_budget& budget, bool* element_had_issue) {
     constexpr bool text = std::same_as<input_type, std::string_view>;
-    if constexpr (is_ruvia_string<field_type> || is_ruvia_bytes<field_type>) {
+    if constexpr (is_optional_v<field_type>) {
+        using inner_type = typename is_optional_type<field_type>::value_type;
+        if constexpr (text) {
+            if (consume_json_literal(input, "null")) {
+                return field_type{std::nullopt};
+            }
+        } else if (input.kind() == json_node_kind::null) {
+            return field_type{std::nullopt};
+        }
+        auto parsed = decode_json_token<inner_type, bin_encoding, allow_stringified_int64>(input, depth, budget, element_had_issue);
+        if (!parsed) {
+            return std::nullopt;
+        }
+        return field_type{std::move(*parsed)};
+    } else if constexpr (is_ruvia_json_value<field_type> || is_ruvia_json_object<field_type>) {
+        return parse_dynamic_json_token<field_type>(input, depth, budget);
+    } else if constexpr (is_ruvia_string<field_type> || is_ruvia_bytes<field_type>) {
         // Scratch is needed only for escaped strings. Transfer it to string fields.
         std::optional<std::string> decoded;
         std::string_view raw;
@@ -1281,28 +1305,14 @@ template <typename field_type, bytes_encoding bin_encoding, bool allow_stringifi
             parsed_string = true;
         }
         if (!parsed_string) {
-            if constexpr (is_optional_v<field_type>) {
-                using inner_type = typename is_optional_type<field_type>::value_type;
-                if constexpr (text) {
-                    if (consume_json_literal(input, "null")) {
-                        return field_type{std::nullopt};
-                    }
-                } else if (input.kind() == json_node_kind::null) {
-                    return field_type{std::nullopt};
-                }
-                auto parsed = decode_json_token<inner_type, bin_encoding, allow_stringified_int64>(input, depth, budget, element_had_issue);
-                if (!parsed) {
-                    return std::nullopt;
-                }
-                return field_type{std::move(*parsed)};
-            } else if constexpr (is_ruvia_string<field_type>) {
+            if constexpr (is_ruvia_string<field_type>) {
                 if (budget.coerce_scalars() && !budget.exhausted()) {
                     if constexpr (text) {
                         if (consume_json_literal(input, "true")) {
-                            return budget.consume_owned_text(4) ? std::make_optional<field_type>(std::string_view("true")) : std::nullopt;
+                            return budget.consume_owned_text(4) ? std::make_optional<field_type>("true") : std::nullopt;
                         }
                         if (consume_json_literal(input, "false")) {
-                            return budget.consume_owned_text(5) ? std::make_optional<field_type>(std::string_view("false")) : std::nullopt;
+                            return budget.consume_owned_text(5) ? std::make_optional<field_type>("false") : std::nullopt;
                         }
                         skip_json_whitespace(input);
                         const auto token = scan_json_number_token(input);
@@ -1330,21 +1340,7 @@ template <typename field_type, bytes_encoding bin_encoding, bool allow_stringifi
         if (!decoded && !budget.consume_owned_text(raw.size())) {
             return std::nullopt;
         }
-        if constexpr (is_optional_v<field_type>) {
-            using inner_type = typename is_optional_type<field_type>::value_type;
-            if constexpr (text) {
-                if (consume_json_literal(input, "null")) {
-                    return field_type{std::nullopt};
-                }
-            } else if (input.kind() == json_node_kind::null) {
-                return field_type{std::nullopt};
-            }
-            auto parsed = decode_json_token<inner_type, bin_encoding, allow_stringified_int64>(input, depth, budget, element_had_issue);
-            if (!parsed) {
-                return std::nullopt;
-            }
-            return field_type{std::move(*parsed)};
-        } else if constexpr (is_ruvia_string<field_type>) {
+        if constexpr (is_ruvia_string<field_type>) {
             return decoded ? std::make_optional<field_type>(std::move(*decoded)) : std::make_optional<field_type>(raw);
         } else {
             return decode_model_binary(decoded ? std::string_view(*decoded) : raw, bin_encoding);
@@ -1371,7 +1367,6 @@ template <typename field_type, bytes_encoding bin_encoding, bool allow_stringifi
         if (!budget.coerce_scalars()) {
             return std::nullopt;
         }
-        [[nodiscard]] extern std::optional<bool> parse_request_bool(std::string_view decoded) noexcept;
         if constexpr (text) {
             skip_json_whitespace(input);
             if (input.starts_with('"')) {
@@ -1522,12 +1517,11 @@ template <typename t_type, typename input_type>
 }
 
 template <typename t_type>
-[[nodiscard]] std::optional<t_type> decode_indexed_json_from_remaining(const indexed_json_cursor& cursor, model_parse_options options, bool coerce_scalars) {
-    using decoded_type = std::conditional_t<std::same_as<t_type, std::string>, model_string, t_type>;
+[[nodiscard]] std::optional<t_type> decode_indexed_json_from_remaining(const indexed_json_cursor& cursor, json_parse_options options, bool coerce_scalars) {
     options.coerce_scalars_ = coerce_scalars;
     bool had_issues = false;
     json_parse_budget budget(json_parse_budget::remaining_budget_tag{}, options);
-    auto value = parse_complete_json_value<decoded_type>(cursor, budget, had_issues);
+    auto value = parse_complete_json_value<t_type>(cursor, budget, had_issues);
     if (!value || had_issues) {
         return std::nullopt;
     }
@@ -1536,11 +1530,7 @@ template <typename t_type>
             return std::nullopt;
         }
     }
-    if constexpr (std::same_as<t_type, std::string>) {
-        return std::move(*value).take_string();
-    } else {
-        return value;
-    }
+    return value;
 }
 
 }  // namespace detail
@@ -1557,7 +1547,7 @@ template <bool object_only, bool borrowed>
 
 template <typename t_type, std::same_as<std::string> string_type>
     requires(std::same_as<t_type, json_value> || std::same_as<t_type, json_object>)
-[[nodiscard]] tl::expected<t_type, model_parse_error> parse_json(string_type&& body, model_parse_options options = {}) {
+[[nodiscard]] tl::expected<t_type, model_parse_error> parse_json(string_type&& body, json_parse_options options = {}) {
     return t_type::parse(std::move(body), options);
 }
 
@@ -1569,7 +1559,7 @@ struct json_model_codec<basic_json_token<object_only, borrowed>> final {
     [[nodiscard]] static std::string serialize(const token_type& value) {
         return to_json(value);
     }
-    [[nodiscard]] static tl::expected<token_type, model_parse_error> parse(std::string_view text, model_parse_options options = {})
+    [[nodiscard]] static tl::expected<token_type, model_parse_error> parse(std::string_view text, json_parse_options options = {})
         requires(!borrowed)
     {
         return token_type::parse(text, options);

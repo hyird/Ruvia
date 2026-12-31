@@ -17,13 +17,13 @@
 #include <utility>
 #include <vector>
 
+#include "ruvia/data_common.h"
 #include "ruvia/db_entity.h"
 #include "ruvia/db_entity_codec.h"
 #include "ruvia/db_expr.h"
 #include "ruvia/db_query.h"
 #include "ruvia/db_result.h"
 #include "ruvia/db_statement_runner.h"
-#include "ruvia/entity_storage.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/model_scalars.h"
 #include "ruvia/task.h"
@@ -353,13 +353,13 @@ template <typename entity_type, typename relation_type>
             .append_collection_child_ = [](void* collection, const db_row& row, std::span<const std::size_t> col_map) {
             target_type child_value;
             decode_relation_entity_columns(child_value, row, col_map);
-            static_cast<entity_rows<target_type>*>(collection)->push_back(std::move(child_value));
+            static_cast<model_array<target_type>*>(collection)->push_back(std::move(child_value));
         },
             .collection_at_ = [](void* collection, std::size_t index) noexcept -> void* {
-            return std::addressof((*static_cast<entity_rows<target_type>*>(collection))[index]);
+            return std::addressof((*static_cast<model_array<target_type>*>(collection))[index]);
         },
             .collection_size_ = [](const void* collection) noexcept -> std::size_t {
-            return static_cast<const entity_rows<target_type>*>(collection)->size();
+            return static_cast<const model_array<target_type>*>(collection)->size();
         },
             .set_to_one_null_ = nullptr,
             .emplace_to_one_child_ = nullptr,
@@ -412,7 +412,7 @@ template <typename entity_type>
             ? std::span<const db_relation_child_ops>{}
             : std::span<const db_relation_child_ops>(relations),
         .append_root_ = [](void* result_rows, const db_row& row, std::span<const std::size_t> col_map) -> std::size_t {
-        auto& result = *static_cast<entity_rows<entity_type>*>(result_rows);
+        auto& result = *static_cast<model_array<entity_type>*>(result_rows);
         const auto index = result.size();
         entity_type entity;
         decode_relation_entity_columns(entity, row, col_map);
@@ -420,7 +420,7 @@ template <typename entity_type>
         return index;
     },
         .root_at_ = [](void* result_rows, std::size_t index) noexcept -> void* {
-        return std::addressof((*static_cast<entity_rows<entity_type>*>(result_rows))[index]);
+        return std::addressof((*static_cast<model_array<entity_type>*>(result_rows))[index]);
     },
     };
     return ops;
@@ -429,8 +429,8 @@ template <typename entity_type>
 template <typename entity_type>
 struct db_map_related_entities final {
     db_relation_plan plan_;
-    entity_rows<entity_type> operator()(const db_rows& rows) const {
-        entity_rows<entity_type> result;
+    model_array<entity_type> operator()(const db_rows& rows) const {
+        model_array<entity_type> result;
         decode_related_entities(plan_, rows, relation_decode_ops<entity_type>(), &result);
         return result;
     }
@@ -440,7 +440,7 @@ template <typename entity_type>
 struct db_map_first_related_entity final {
     db_relation_plan plan_;
     std::optional<entity_type> operator()(db_rows&& rows) {
-        entity_rows<entity_type> entities;
+        model_array<entity_type> entities;
         decode_related_entities(plan_, rows, relation_decode_ops<entity_type>(), &entities);
         if (entities.empty()) {
             return std::nullopt;
@@ -516,10 +516,10 @@ void append_select_in_key_part(std::string& key, const val_type& value) {
         }
     } else if constexpr (std::is_floating_point_v<type>) {
         append_preload_key_double(key, static_cast<double>(value));
-    } else if constexpr (std::is_same_v<type, std::string> || std::is_same_v<type, model_string>) {
+    } else if constexpr (std::is_same_v<type, std::string>) {
         append_preload_key_sized(key, 's', std::string_view(value));
-    } else if constexpr (std::is_same_v<type, model_bytes>) {
-        append_preload_key_sized(key, 'x', as_chars(value.view()));
+    } else if constexpr (std::is_same_v<type, std::vector<std::byte>>) {
+        append_preload_key_sized(key, 'x', as_chars(byte_view(value)));
     } else if constexpr (std::is_same_v<type, uuid>) {
         append_preload_key_uuid(key, as_chars(value.bytes()));
     } else if constexpr (std::is_same_v<type, decimal>) {
@@ -626,7 +626,7 @@ template <typename source_type, typename relation_type, typename key_columns>
 
 template <typename source_type, typename relation_type, typename key_columns>
 [[nodiscard]] task<void> preload_nested_relation(const db_statement_runner& runner, void* raw_roots, std::size_t root_count, std::span<const db_preload_node> children, db_soft_delete_filter filter) {
-    entity_rows<typename relation_type::target_entity_type> targets;
+    model_array<typename relation_type::target_entity_type> targets;
     co_await execute_preload_relation(runner, raw_roots, root_count, children, filter, preload_relation_ops<source_type, relation_type, key_columns>(), &targets);
 }
 
@@ -674,7 +674,7 @@ template <typename source_type, typename relation_type, typename key_columns>
             .attach_junction_targets_ = nullptr,
             .run_nested_ = &preload_nested_relation<source_type, relation_type, key_columns>,
             .preload_children_ = [](const db_statement_runner& runner, void* raw_targets, std::span<const db_preload_node> children, db_soft_delete_filter filter) -> task<void> {
-            auto& targets = *static_cast<entity_rows<target_type>*>(raw_targets);
+            auto& targets = *static_cast<model_array<target_type>*>(raw_targets);
             return preload_entity_rows<target_type>(runner, targets, children, filter);
         },
         };
@@ -682,7 +682,7 @@ template <typename source_type, typename relation_type, typename key_columns>
             result.process_direct_batch_ = [](const db_rows& rows, void* raw_roots, std::size_t root_count, const db_preload_owner_index& owners, std::span<const std::size_t> previous, void* raw_targets) -> std::size_t {
                 const db_entity_row_decoder<target_type> decoder(rows.column_names());
                 if (raw_targets != nullptr) {
-                    auto& targets = *static_cast<entity_rows<target_type>*>(raw_targets);
+                    auto& targets = *static_cast<model_array<target_type>*>(raw_targets);
                     if (targets.empty()) {
                         targets.reserve(rows.size());
                     }
@@ -706,7 +706,7 @@ template <typename source_type, typename relation_type, typename key_columns>
             };
             result.attach_direct_targets_ = [](void* raw_roots, std::size_t root_count, const db_preload_owner_index& owners, std::span<const std::size_t> previous, void* raw_targets) {
                 auto* const roots = static_cast<source_type*>(raw_roots);
-                auto& targets = *static_cast<entity_rows<target_type>*>(raw_targets);
+                auto& targets = *static_cast<model_array<target_type>*>(raw_targets);
                 std::string key;
                 using reverse_columns = typename reverse_db_join_columns<key_columns>::type;
                 for (auto& target : targets) {
@@ -738,7 +738,7 @@ template <typename source_type, typename relation_type, typename key_columns>
                         attach_preloaded_target<source_type, relation_type>(roots, root_count, previous, match, target);
                         continue;
                     }
-                    auto& targets = *static_cast<entity_rows<target_type>*>(raw_targets);
+                    auto& targets = *static_cast<model_array<target_type>*>(raw_targets);
                     const std::string* pk_key = nullptr;
                     if constexpr (db_primary_key_count<target_type>() > 0) {
                         key.clear();
@@ -756,7 +756,7 @@ template <typename source_type, typename relation_type, typename key_columns>
             };
             result.attach_junction_targets_ = [](void* raw_roots, std::size_t root_count, std::span<const std::size_t> previous, void* raw_targets, std::span<const db_preload_edge> edges, std::span<std::size_t> references) {
                 auto* const roots = static_cast<source_type*>(raw_roots);
-                auto& targets = *static_cast<entity_rows<target_type>*>(raw_targets);
+                auto& targets = *static_cast<model_array<target_type>*>(raw_targets);
                 for (const auto& link : edges) {
                     attach_preloaded_target<source_type, relation_type>(roots, root_count, previous, link.owner_, targets[link.target_], --references[link.target_]);
                 }

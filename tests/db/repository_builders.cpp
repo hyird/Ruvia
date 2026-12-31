@@ -51,17 +51,17 @@ namespace {
 namespace db_repository_test {
 using namespace ruvia;
 
-RUVIA_MODEL(nullable_entity_type, RUVIA_DB_TABLE("nullable_items"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, model_string, RUVIA_NULLABLE));
-RUVIA_MODEL(computed_entity_type, RUVIA_DB_TABLE("computed_items"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, model_string), RUVIA_REQUIRED_FIELD(name_length, std::int64_t, RUVIA_DB_GENERATED(db_generated_type::stored)));
-RUVIA_MODEL(composite_entity_type, RUVIA_DB_TABLE("composite_items"), RUVIA_REQUIRED_FIELD(tenant_id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(item_id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, model_string), RUVIA_REQUIRED_FIELD(revision, std::int64_t));
+RUVIA_MODEL(nullable_entity_type, RUVIA_DB_TABLE("nullable_items"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, std::string, RUVIA_NULLABLE));
+RUVIA_MODEL(computed_entity_type, RUVIA_DB_TABLE("computed_items"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, std::string), RUVIA_REQUIRED_FIELD(name_length, std::int64_t, RUVIA_DB_GENERATED(db_generated_type::stored)));
+RUVIA_MODEL(composite_entity_type, RUVIA_DB_TABLE("composite_items"), RUVIA_REQUIRED_FIELD(tenant_id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(item_id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, std::string), RUVIA_REQUIRED_FIELD(revision, std::int64_t));
 RUVIA_MODEL(numeric_array_entity, RUVIA_DB_TABLE("numeric_arrays"), RUVIA_REQUIRED_FIELD(samples, model_array<decimal>, RUVIA_DB_TYPE(db_data_type::numeric)));
 RUVIA_MODEL(double_array_entity, RUVIA_DB_TABLE("double_arrays"), RUVIA_REQUIRED_FIELD(samples, model_array<double>, RUVIA_DB_TYPE(db_data_type::numeric)));
 RUVIA_MODEL(key_only_type, RUVIA_DB_TABLE("keys"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK));
 #ifdef RUVIA_ENABLE_POSTGRESQL
-RUVIA_MODEL(role_entity, RUVIA_DB_TABLE("roles"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, model_string));
+RUVIA_MODEL(role_entity, RUVIA_DB_TABLE("roles"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, std::string));
 RUVIA_MODEL(user_role_entity, RUVIA_DB_TABLE("user_roles"), RUVIA_REQUIRED_FIELD(user_id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(role_id, std::int64_t, RUVIA_PK));
-RUVIA_MODEL(trigger_populated_entity, RUVIA_DB_TABLE("devices"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, model_string, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(revision, std::int64_t), RUVIA_REQUIRED_FIELD(protocol_address, model_string, RUVIA_READ_ONLY), RUVIA_REQUIRED_FIELD(updated_at, model_string));
-RUVIA_MODEL(soft_entity, RUVIA_DB_TABLE("articles"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(title, model_string), RUVIA_REQUIRED_FIELD(views, std::int64_t), RUVIA_REQUIRED_FIELD(revision, std::int64_t, RUVIA_VERSION), RUVIA_REQUIRED_FIELD(updated_at, model_string, RUVIA_UPDATE_DATE), RUVIA_REQUIRED_FIELD(deleted_at, model_string, RUVIA_NULLABLE, RUVIA_DELETE_DATE));
+RUVIA_MODEL(trigger_populated_entity, RUVIA_DB_TABLE("devices"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, std::string, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(revision, std::int64_t), RUVIA_REQUIRED_FIELD(protocol_address, std::string, RUVIA_READ_ONLY), RUVIA_REQUIRED_FIELD(updated_at, std::string));
+RUVIA_MODEL(soft_entity, RUVIA_DB_TABLE("articles"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(title, std::string), RUVIA_REQUIRED_FIELD(views, std::int64_t), RUVIA_REQUIRED_FIELD(revision, std::int64_t, RUVIA_VERSION), RUVIA_REQUIRED_FIELD(updated_at, std::string, RUVIA_UPDATE_DATE), RUVIA_REQUIRED_FIELD(deleted_at, std::string, RUVIA_NULLABLE, RUVIA_DELETE_DATE));
 RUVIA_MODEL(int_array_entity, RUVIA_DB_TABLE("array_records"), RUVIA_REQUIRED_FIELD(values, model_array<int>));
 #endif
 
@@ -129,7 +129,7 @@ template <typename ex, typename p, typename sql = std::string_view>
 concept cmd_exec = requires(ex& e, const sql& s, p v) { e.execute(s, v); };
 template <typename ex, typename p>
 concept cmd_stream = requires(ex& e, std::string_view s, p v) { e.query_stream(s, v); };
-static_assert(!rows_rvalue_reserve<entity_rows<entity_type>> && !rows_rvalue_push<entity_rows<entity_type>, entity_type>);
+static_assert(!rows_rvalue_reserve<model_array<entity_type>> && !rows_rvalue_push<model_array<entity_type>, entity_type>);
 static_assert(cache_const_clear<db_query_result_cache>);
 static_assert(cmd_query<const db_command_set<db_executor>, std::span<const db_value>>);
 static_assert(!cmd_query<const db_command_set<db_executor>, std::initializer_list<db_value>> && !cmd_exec<const db_command_set<db_executor>, std::initializer_list<db_value>>);
@@ -379,7 +379,7 @@ TEST(Ruvia, db_repository_builders_validation_batches_atomicity_and_upsert_rules
 }
 
 TEST(Ruvia, db_entity_rows_statement_take_and_error_contracts) {
-    entity_rows<entity_type> rows;
+    model_array<entity_type> rows;
     rows.reserve(1);
     entity_type row;
     std::string name(160, 'n');
@@ -387,11 +387,11 @@ TEST(Ruvia, db_entity_rows_statement_take_and_error_contracts) {
     row.set<"id">(7).set<"name">(std::move(name));
     rows.push_back(std::move(row));
     const auto* const vec_ptr = &rows[0];
-    auto taken_rows = std::move(rows).take_rows();
+    auto taken_rows = std::move(rows).take_items();
     EXPECT_TRUE(rows.empty());
     ASSERT_EQ(taken_rows.size(), 1U);
     EXPECT_EQ(&taken_rows[0], vec_ptr);
-    const std::string taken_name = std::move(taken_rows[0]).take<"name">().take_string();
+    const std::string taken_name = std::move(taken_rows[0]).take<"name">();
     EXPECT_EQ(taken_name.data(), name_ptr);
     EXPECT_FALSE(taken_rows[0].is_present<"name">());
 

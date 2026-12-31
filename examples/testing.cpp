@@ -16,7 +16,7 @@
 #include "ruvia/routes.h"
 #include "ruvia/test_app.h"
 
-RUVIA_MODEL(note_request, RUVIA_OPTIONAL_FIELD(text, ruvia::model_string));
+RUVIA_MODEL(note_request, RUVIA_OPTIONAL_FIELD(text, std::string));
 
 namespace ruvia::examples::testing_example {
 
@@ -47,7 +47,8 @@ public:
 
     ruvia::task<ruvia::http_response> create(ruvia::buffered_context& c, const note_request& note) {
         ++c.worker_state<note_counter>().stored_;
-        co_return ruvia::response::body(note.get<"text">().has_value() ? note.get<"text">()->view() : "empty", {.status_ = ruvia::http_status::created});
+        const auto* text = note.try_get<"text">();
+        co_return ruvia::response::body(text ? std::string_view(*text) : "empty", {.status_ = ruvia::http_status::created});
     }
 
     ruvia::task<ruvia::http_response> stats(ruvia::buffered_context& c) {

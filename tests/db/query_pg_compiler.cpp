@@ -70,9 +70,9 @@ RUVIA_MODEL(
     dialect_probe_entity,
     RUVIA_DB_TABLE("dialect_probe"),
     RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK),
-    RUVIA_REQUIRED_FIELD(name, model_string),
-    RUVIA_REQUIRED_FIELD(tags, model_array<model_string>),
-    RUVIA_REQUIRED_FIELD(meta, model_string, RUVIA_DB_TYPE(db_data_type::jsonb)));
+    RUVIA_REQUIRED_FIELD(name, std::string),
+    RUVIA_REQUIRED_FIELD(tags, model_array<std::string>),
+    RUVIA_REQUIRED_FIELD(meta, std::string, RUVIA_DB_TYPE(db_data_type::jsonb)));
 
 template <typename c>
 concept has_sql_assign_op = requires(c x) { x = 1; } || requires(c x, const db_expr& e) { x = e; };
@@ -117,33 +117,33 @@ std::string sql_of(const pg_query& q, db_parameter_mode mode = db_parameter_mode
     return std::string(stmt.sql());
 }
 
-RUVIA_MODEL(pgc_uuids, RUVIA_DB_TABLE("uuid_tags"), RUVIA_REQUIRED_FIELD(tags, model_array<model_string>, RUVIA_DB_TYPE(db_data_type::uuid)));
-RUVIA_MODEL(pgc_codes, RUVIA_DB_TABLE("codes"), RUVIA_REQUIRED_FIELD(values, model_array<model_string>, RUVIA_DB_TYPE(db_data_type::varchar), RUVIA_DB_LENGTH(32)));
-RUVIA_MODEL(pgc_chars, RUVIA_DB_TABLE("char_codes"), RUVIA_REQUIRED_FIELD(values, model_array<model_string>, RUVIA_DB_TYPE(db_data_type::char_), RUVIA_DB_LENGTH(8)));
+RUVIA_MODEL(pgc_uuids, RUVIA_DB_TABLE("uuid_tags"), RUVIA_REQUIRED_FIELD(tags, model_array<std::string>, RUVIA_DB_TYPE(db_data_type::uuid)));
+RUVIA_MODEL(pgc_codes, RUVIA_DB_TABLE("codes"), RUVIA_REQUIRED_FIELD(values, model_array<std::string>, RUVIA_DB_TYPE(db_data_type::varchar), RUVIA_DB_LENGTH(32)));
+RUVIA_MODEL(pgc_chars, RUVIA_DB_TABLE("char_codes"), RUVIA_REQUIRED_FIELD(values, model_array<std::string>, RUVIA_DB_TYPE(db_data_type::char_), RUVIA_DB_LENGTH(8)));
 RUVIA_MODEL(
     pgc_user,
     RUVIA_DB_TABLE("users"),
-    RUVIA_REQUIRED_FIELD(id, model_string, RUVIA_DB_TYPE(db_data_type::uuid), RUVIA_PK),
-    RUVIA_OPTIONAL_FIELD(department_id, model_string, RUVIA_DB_TYPE(db_data_type::uuid), RUVIA_NULLABLE),
-    RUVIA_OPTIONAL_FIELD(nickname, model_string, RUVIA_NULLABLE),
+    RUVIA_REQUIRED_FIELD(id, std::string, RUVIA_DB_TYPE(db_data_type::uuid), RUVIA_PK),
+    RUVIA_OPTIONAL_FIELD(department_id, std::string, RUVIA_DB_TYPE(db_data_type::uuid), RUVIA_NULLABLE),
+    RUVIA_OPTIONAL_FIELD(nickname, std::string, RUVIA_NULLABLE),
     RUVIA_REQUIRED_FIELD(active, bool),
     RUVIA_REQUIRED_FIELD(revision, std::int64_t),
-    RUVIA_REQUIRED_FIELD(config, model_string, RUVIA_DB_TYPE(db_data_type::jsonb)),
-    RUVIA_REQUIRED_FIELD(updated_at, model_string, RUVIA_DB_TYPE(db_data_type::timestamp_tz)));
+    RUVIA_REQUIRED_FIELD(config, std::string, RUVIA_DB_TYPE(db_data_type::jsonb)),
+    RUVIA_REQUIRED_FIELD(updated_at, std::string, RUVIA_DB_TYPE(db_data_type::timestamp_tz)));
 RUVIA_MODEL(
     pgc_dept,
     RUVIA_DB_TABLE("departments"),
-    RUVIA_REQUIRED_FIELD(id, model_string, RUVIA_DB_TYPE(db_data_type::uuid), RUVIA_PK),
-    RUVIA_REQUIRED_FIELD(name, model_string));
+    RUVIA_REQUIRED_FIELD(id, std::string, RUVIA_DB_TYPE(db_data_type::uuid), RUVIA_PK),
+    RUVIA_REQUIRED_FIELD(name, std::string));
 RUVIA_MODEL(
     pgc_alert,
     RUVIA_DB_TABLE("alert_state"),
-    RUVIA_REQUIRED_FIELD(device_id, model_string, RUVIA_DB_TYPE(db_data_type::uuid), RUVIA_PK),
+    RUVIA_REQUIRED_FIELD(device_id, std::string, RUVIA_DB_TYPE(db_data_type::uuid), RUVIA_PK),
     RUVIA_REQUIRED_FIELD(observed_at_ms, std::int64_t),
-    RUVIA_REQUIRED_FIELD(message_id, model_string, RUVIA_DB_TYPE(db_data_type::uuid)),
-    RUVIA_REQUIRED_FIELD(data, model_string, RUVIA_DB_TYPE(db_data_type::jsonb)),
-    RUVIA_REQUIRED_FIELD(previous_data, model_string, RUVIA_DB_TYPE(db_data_type::jsonb)),
-    RUVIA_REQUIRED_FIELD(tags, model_array<model_string>));
+    RUVIA_REQUIRED_FIELD(message_id, std::string, RUVIA_DB_TYPE(db_data_type::uuid)),
+    RUVIA_REQUIRED_FIELD(data, std::string, RUVIA_DB_TYPE(db_data_type::jsonb)),
+    RUVIA_REQUIRED_FIELD(previous_data, std::string, RUVIA_DB_TYPE(db_data_type::jsonb)),
+    RUVIA_REQUIRED_FIELD(tags, model_array<std::string>));
 
 TEST(Ruvia, pg_query_parameter_casts_numeric_and_call_syntax_guards) {
     db_query q;

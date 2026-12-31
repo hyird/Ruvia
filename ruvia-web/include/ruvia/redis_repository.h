@@ -19,9 +19,10 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/capability_scope.h"
-#include "ruvia/entity_storage.h"
+#include "ruvia/data_common.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/lifetimebound.h"
+#include "ruvia/model_containers.h"
 #include "ruvia/redis_entity.h"
 #include "ruvia/redis_executor.h"
 #include "ruvia/redis_value.h"
@@ -161,8 +162,8 @@ struct redis_map_search final {
     std::string storage_prefix_;  // The cold search can outlive the borrowed mapping.
     std::optional<redis_projection_mask<entity_type>> projected_mask_{};
 
-    std::pair<entity_rows<entity_type>, std::uint64_t> operator()(redis_value&& reply) const {
-        entity_rows<entity_type> rows;
+    std::pair<model_array<entity_type>, std::uint64_t> operator()(redis_value&& reply) const {
+        model_array<entity_type> rows;
         auto accept = [&](std::string_view key, redis_value* fields, std::size_t document_count) {
             if (rows.empty()) {
                 rows.reserve(document_count);
@@ -181,7 +182,7 @@ struct redis_map_search final {
 template <typename entity_type>
 struct redis_map_many final {
     redis_map_search<entity_type> search_;
-    entity_rows<entity_type> operator()(redis_value&& reply) const {
+    model_array<entity_type> operator()(redis_value&& reply) const {
         return std::move(search_(std::move(reply)).first);
     }
 };
@@ -415,10 +416,10 @@ public:
         return fetch_by_encoded_id(detail::encode_redis_primary_key_id<pk_value_type>(id, id_scratch), select_fields.span());
     }
 
-    [[nodiscard]] task<entity_rows<entity_type>> find(const redis_find_options& options = {}) const {
+    [[nodiscard]] task<model_array<entity_type>> find(const redis_find_options& options = {}) const {
         detail::redis_map_many<entity_type> mapper;
         auto args = search_args(options, redis_search_mode::rows, mapper.search_);
-        return executor_.template command_mapped<entity_rows<entity_type>>(std::move(args), std::move(mapper));
+        return executor_.template command_mapped<model_array<entity_type>>(std::move(args), std::move(mapper));
     }
 
     [[nodiscard]] task<std::optional<entity_type>> find_first(const redis_find_options& options = {}) const {
@@ -433,10 +434,10 @@ public:
         auto args = search_args(options, redis_search_mode::first, mapper.search_);
         return executor_.template command_mapped<std::optional<entity_type>>(std::move(args), std::move(mapper));
     }
-    [[nodiscard]] task<std::pair<entity_rows<entity_type>, std::uint64_t>> find_and_count(const redis_find_options& options = {}) const {
+    [[nodiscard]] task<std::pair<model_array<entity_type>, std::uint64_t>> find_and_count(const redis_find_options& options = {}) const {
         detail::redis_map_search<entity_type> mapper;
         auto args = search_args(options, redis_search_mode::rows, mapper);
-        return executor_.template command_mapped<std::pair<entity_rows<entity_type>, std::uint64_t>>(std::move(args), std::move(mapper));
+        return executor_.template command_mapped<std::pair<model_array<entity_type>, std::uint64_t>>(std::move(args), std::move(mapper));
     }
 
     [[nodiscard]] task<std::uint64_t> count(const redis_find_options& options = {}) const {

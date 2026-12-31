@@ -135,18 +135,18 @@ request_bind_error invalid_content_type_bind_error(validation_target target) {
     return request_bind_error(http_status::unsupported_media_type, request_bind_error_code::unsupported_media_type, "unsupported_media_type", message);
 }
 
-request_bind_error make_request_bind_error(model_parse_error&& error, http_status_code validation_status, validation_target source) {
+request_bind_error make_request_bind_error(model_parse_error&& error, http_status_code validation_status) {
     // Schema mismatches are invalid_format with issues; syntax and budget
     // failures carry no issues and must never inherit the validation status.
     if (error.code() == model_parse_error::code_type::validation_failed || !error.issues().empty()) {
         return request_bind_error(validation_status, request_bind_error_code::validation_failed, "validation_failed", "request validation failed", {}, std::move(error).take_issues());
     }
-    return request_bind_error(http_status::bad_request, request_bind_error_code::invalid_format, "invalid_request", source == validation_target::json ? "invalid json body" : std::move(error).take_message());
+    return request_bind_error(http_status::bad_request, request_bind_error_code::invalid_format, "invalid_request", std::move(error).take_message());
 }
 
-void validate_request_model_parse_options(const request_model_parse_options& options) {
-    validate_model_parse_options(options.parse_);
-    if (!options.validation_error_status_.is_error()) {
+void validate_request_parse_limits_and_status(const model_parse_limits& limits, http_status_code validation_error_status) {
+    validate_model_parse_limits(limits);
+    if (!validation_error_status.is_error()) {
         throw std::invalid_argument("request model validation error status must be a 4xx or 5xx HTTP status code");
     }
 }

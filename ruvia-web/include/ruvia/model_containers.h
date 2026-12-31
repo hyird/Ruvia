@@ -309,6 +309,14 @@ public:
         }
     }
 
+    [[nodiscard]] t_type* data() & noexcept RUVIA_LIFETIMEBOUND {
+        return items_.data();
+    }
+    [[nodiscard]] const t_type* data() const& noexcept RUVIA_LIFETIMEBOUND {
+        return items_.data();
+    }
+    const t_type* data() const&& = delete;
+
     [[nodiscard]] std::span<const t_type> items() const& noexcept RUVIA_LIFETIMEBOUND {
         return items_;
     }
@@ -387,6 +395,14 @@ public:
     void resize(size_type count) &;
 
     void resize(size_type count, bool value) &;
+
+    [[nodiscard]] bool* data() & noexcept RUVIA_LIFETIMEBOUND {
+        return data_.get();
+    }
+    [[nodiscard]] const bool* data() const& noexcept RUVIA_LIFETIMEBOUND {
+        return data_.get();
+    }
+    const bool* data() const&& = delete;
 
     [[nodiscard]] std::span<const bool> items() const& noexcept RUVIA_LIFETIMEBOUND {
         return {data_.get(), size_};
@@ -569,18 +585,18 @@ class model_map_key final {
     template <typename>
     friend class model_map;
 
-    model_string text_;
+    std::string text_;
 
     explicit model_map_key(std::string_view key) :
         text_(key) {}
-    explicit model_map_key(model_string&& key) noexcept :
+    explicit model_map_key(std::string&& key) noexcept :
         text_(std::move(key)) {}
     model_map_key(model_map_key&&) = default;
     model_map_key& operator=(model_map_key&&) = default;
 
 public:
     [[nodiscard]] std::string_view view() const& noexcept RUVIA_LIFETIMEBOUND {
-        return text_.view();
+        return text_;
     }
     std::string_view view() const&& = delete;
     [[nodiscard]] const char* data() const& noexcept RUVIA_LIFETIMEBOUND {
@@ -593,15 +609,15 @@ public:
     [[nodiscard]] bool empty() const noexcept {
         return text_.empty();
     }
-    [[nodiscard]] model_string clone() const {
-        return text_.clone();
-    }
-    operator const model_string&() const& noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] std::string clone() const {
         return text_;
     }
-    operator const model_string&() const&& = delete;
+    operator const std::string&() const& noexcept RUVIA_LIFETIMEBOUND {
+        return text_;
+    }
+    operator const std::string&() const&& = delete;
     operator std::string_view() const& noexcept RUVIA_LIFETIMEBOUND {
-        return text_.view();
+        return text_;
     }
     operator std::string_view() const&& = delete;
 
@@ -609,9 +625,11 @@ public:
     friend bool operator==(const model_map_key& left, std::string_view right) noexcept {
         return left.text_ == right;
     }
-    template <std::same_as<model_string> text_type>
-    friend bool operator==(const model_map_key& left, const text_type& right) noexcept {
+    friend bool operator==(const model_map_key& left, const std::string& right) noexcept {
         return left.text_ == right;
+    }
+    friend bool operator==(const model_map_key& left, const char* right) noexcept {
+        return right != nullptr && left.text_ == std::string_view(right);
     }
 };
 
@@ -852,7 +870,7 @@ public:
             return existing;
         }
         // Unlike parser input, this key may alias a value consumed by insertion.
-        model_string owned_key(key);
+        std::string owned_key(key);
         auto prepared = detail::prepare_model_element<v_type>(*this, std::forward<args_type>(args)...);
         return append_unique(std::move(owned_key), std::move(prepared), position);
     }

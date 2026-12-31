@@ -29,7 +29,7 @@
 namespace {
 
 // Notes scenario exercising the installed ruvia::web target and in-memory dispatch.
-RUVIA_MODEL(note_request, RUVIA_OPTIONAL_FIELD(text, ruvia::model_string));
+RUVIA_MODEL(note_request, RUVIA_OPTIONAL_FIELD(text, std::string));
 
 class audit_middleware final {
 public:
@@ -51,8 +51,8 @@ public:
     }
 
     ruvia::task<ruvia::http_response> create(ruvia::buffered_context&, const note_request& request) {
-        const auto& text = request.get<"text">();
-        co_return ruvia::response::body(text.has_value() ? text->view() : "empty", {.status_ = ruvia::http_status::created});
+        const auto* text = request.try_get<"text">();
+        co_return ruvia::response::body(text ? std::string_view(*text) : "empty", {.status_ = ruvia::http_status::created});
     }
 
     ruvia::task<ruvia::http_response> replace_note(ruvia::buffered_context& context) {

@@ -1269,12 +1269,6 @@ redis_literal::redis_literal(std::string_view value) :
 redis_literal::redis_literal(const char* value) :
     redis_literal(value ? std::string_view(value) : throw std::invalid_argument("Redis predicate text must not be null")) {}
 
-redis_literal::redis_literal(const model_string& value) :
-    redis_literal(value.view()) {}
-
-redis_literal::redis_literal(const model_bytes& value) :
-    redis_literal(as_chars(value.view())) {}
-
 redis_literal::redis_literal(byte_view value) :
     redis_literal(as_chars(value)) {}
 

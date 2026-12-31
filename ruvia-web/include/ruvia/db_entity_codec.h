@@ -20,10 +20,11 @@
 #include <utility>
 
 #include "ruvia/binary_text_encoding.h"
+#include "ruvia/data_common.h"
 #include "ruvia/db_entity.h"
 #include "ruvia/db_result.h"
-#include "ruvia/entity_storage.h"
 #include "ruvia/function_ref.h"
+#include "ruvia/model_containers.h"
 #include "ruvia/model_scalars.h"
 
 namespace ruvia::detail {
@@ -34,10 +35,10 @@ void for_each_postgresql_array_element(std::string_view source, function_ref<voi
 
 template <db_mapped_value t_type>
 [[nodiscard]] t_type decode_array_element(std::string_view text) {
-    if constexpr (is_optional<t_type>::value) {
-        using v_type = typename is_optional<t_type>::value_type;
+    if constexpr (is_optional_v<t_type>) {
+        using v_type = typename is_optional_type<t_type>::value_type;
         return decode_array_element<v_type>(text);
-    } else if constexpr (std::is_same_v<t_type, model_bytes>) {
+    } else if constexpr (std::is_same_v<t_type, std::vector<std::byte>>) {
         return unescape_postgresql_bytea(text);
     } else {
         return convert_text<t_type>(text);
@@ -47,8 +48,8 @@ template <db_mapped_value t_type>
 template <typename t_type>
     requires(db_mapped_value<t_type> || std::same_as<t_type, std::string_view>)
 [[nodiscard]] t_type decode_non_null_field(const db_field& field) {
-    if constexpr (is_optional<t_type>::value) {
-        using value_type = typename is_optional<t_type>::value_type;
+    if constexpr (is_optional_v<t_type>) {
+        using value_type = typename is_optional_type<t_type>::value_type;
         return t_type(std::in_place, decode_non_null_field<value_type>(field));
     } else if constexpr (is_db_array_v<t_type>) {
         using element_type = typename is_db_array<t_type>::value_type;
@@ -56,7 +57,7 @@ template <typename t_type>
         const auto visit = [&result](std::optional<std::string_view> element) {
             if (element) {
                 result.push_back(decode_array_element<element_type>(*element));
-            } else if constexpr (is_optional<element_type>::value) {
+            } else if constexpr (is_optional_v<element_type>) {
                 result.emplace_back(std::nullopt);
             } else {
                 throw conversion_error(conversion_error::code_type::invalid_format, "NULL array element");
@@ -162,7 +163,7 @@ public:
     }
 
     [[nodiscard]] auto decode_all(const db_rows& rows) const {
-        auto result = db_result_access::make_entity_rows<e_type>(rows.size());
+        auto result = db_result_access::make_model_rows<e_type>(rows.size());
         for (const auto row : rows) {
             result.push_back(decode(row));
         }
@@ -204,17 +205,17 @@ inline void append_postgresql_array_quoted(std::string& output, std::string_view
 
 template <typename t_type>
 void append_entity_array_value(std::string& output, const t_type& value) {
-    if constexpr (is_optional<t_type>::value) {
+    if constexpr (is_optional_v<t_type>) {
         if (value) {
             append_entity_array_value(output, *value);
         } else {
             output += "NULL";
         }
-    } else if constexpr (std::is_same_v<t_type, std::string> || std::is_same_v<t_type, model_string>) {
+    } else if constexpr (std::is_same_v<t_type, std::string>) {
         append_postgresql_array_quoted(output, std::string_view(value));
-    } else if constexpr (std::is_same_v<t_type, model_bytes>) {
+    } else if constexpr (std::is_same_v<t_type, std::vector<std::byte>>) {
         output += "\"\\\\x";
-        append_lower_hex(output, value.view());
+        append_lower_hex(output, byte_view(value));
         output.push_back('"');
     } else if constexpr (std::is_same_v<t_type, uuid>) {
         output += value.to_string();
@@ -241,10 +242,10 @@ void append_entity_array_value(std::string& output, const t_type& value) {
 
 template <typename t_type>
 db_value entity_db_value(const t_type& value) {
-    if constexpr (std::is_same_v<t_type, std::string> || std::is_same_v<t_type, model_string>) {
+    if constexpr (std::is_same_v<t_type, std::string>) {
         return db_value(std::string_view(value));
-    } else if constexpr (std::is_same_v<t_type, model_bytes>) {
-        return db_value(value.view());
+    } else if constexpr (std::is_same_v<t_type, std::vector<std::byte>>) {
+        return db_value(byte_view(value));
     } else if constexpr (std::is_same_v<t_type, bool> || is_model_integer<t_type> || std::is_floating_point_v<t_type> || std::is_same_v<t_type, uuid> || std::is_same_v<t_type, decimal> || is_civil_date<t_type> || is_chrono_timestamp<t_type> || is_ruvia_enum<t_type>) {
         return db_value(value);
     } else if constexpr (is_db_array_v<t_type>) {
@@ -281,7 +282,7 @@ void db_rows::for_each_borrowed(callback_type&& visit) const& {
     const detail::db_entity_row_decoder<view_type> decoder(column_names());
     for (const auto row : *this) {
         view_type view;
-        decoder.decode_into(view.storage(), row);
+        decoder.decode_into(view.storage_, row);
         visit(std::as_const(view));
     }
 }
@@ -291,7 +292,7 @@ void db_rows::for_each_borrowed(callback_type&& visit) const& {
 template <db_mapped_value value_type>
 [[nodiscard]] value_type decode_db_field(const db_field& field) {
     if (field.is_null()) {
-        if constexpr (detail::is_optional<value_type>::value) {
+        if constexpr (detail::is_optional_v<value_type>) {
             return std::nullopt;
         } else {
             throw conversion_error(conversion_error::code_type::unexpected_null, "NULL in non-nullable entity column");
@@ -310,13 +311,13 @@ template <typename entity_type>
 
 template <typename entity_type>
     requires(db_entity<entity_type> || db_projection<entity_type>)
-[[nodiscard]] entity_rows<entity_type> decode_db_rows(const db_rows& rows) {
+[[nodiscard]] model_array<entity_type> decode_db_rows(const db_rows& rows) {
     return detail::db_entity_row_decoder<entity_type>(rows.column_names()).decode_all(rows);
 }
 
 template <typename entity_type>
     requires(db_entity<entity_type> || db_projection<entity_type>)
-[[nodiscard]] entity_rows<entity_type> decode_db_rows(db_rows&& rows) {
+[[nodiscard]] model_array<entity_type> decode_db_rows(db_rows&& rows) {
     return decode_db_rows<entity_type>(std::as_const(rows));
 }
 

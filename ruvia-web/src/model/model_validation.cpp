@@ -34,9 +34,9 @@ std::vector<validation_issue> model_parse_error::take_issues() && noexcept {
 
 namespace detail {
 
-void validate_model_parse_options(const model_parse_options& options) {
-    if (options.max_array_elements_ == 0 || options.max_representation_bytes_ == 0 || options.max_scanned_tokens_ == 0) {
-        throw std::invalid_argument("model_parse_options quotas must be positive");
+void validate_model_parse_limits(const model_parse_limits& limits) {
+    if (limits.max_array_elements_ == 0 || limits.max_representation_bytes_ == 0 || limits.max_scanned_tokens_ == 0) {
+        throw std::invalid_argument("model_parse_limits quotas must be positive");
     }
 }
 

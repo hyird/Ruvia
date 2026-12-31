@@ -14,12 +14,12 @@
 #include <utility>
 
 #include "ruvia/borrowed_text.h"
+#include "ruvia/data_common.h"
 #include "ruvia/db_entity.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/db_expr.h"
 #include "ruvia/db_pg_types.h"
 #include "ruvia/db_query.h"
-#include "ruvia/entity_storage.h"
 #include "ruvia/fixed_string.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/task.h"

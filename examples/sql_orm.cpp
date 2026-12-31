@@ -40,8 +40,8 @@
 namespace ruvia::examples::sql_orm_example {
 using namespace ruvia;
 
-RUVIA_MODEL(device, RUVIA_DB_TABLE("orm_demo_device"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, model_string), RUVIA_REQUIRED_FIELD(revision, std::int64_t, RUVIA_DB_DEFAULT("1")), RUVIA_REQUIRED_FIELD(labels, model_array<model_string>, RUVIA_DB_DEFAULT("ARRAY[]::text[]")));
-RUVIA_MODEL(device_summary, RUVIA_REQUIRED_FIELD(id, std::int64_t), RUVIA_REQUIRED_FIELD(label, model_string), RUVIA_REQUIRED_FIELD(rank, std::int64_t));
+RUVIA_MODEL(device, RUVIA_DB_TABLE("orm_demo_device"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, std::string), RUVIA_REQUIRED_FIELD(revision, std::int64_t, RUVIA_DB_DEFAULT("1")), RUVIA_REQUIRED_FIELD(labels, model_array<std::string>, RUVIA_DB_DEFAULT("ARRAY[]::text[]")));
+RUVIA_MODEL(device_summary, RUVIA_REQUIRED_FIELD(id, std::int64_t), RUVIA_REQUIRED_FIELD(label, std::string), RUVIA_REQUIRED_FIELD(rank, std::int64_t));
 RUVIA_MODEL(line_item, RUVIA_DB_TABLE("orm_column_line_item"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(quantity, std::int64_t), RUVIA_REQUIRED_FIELD(unit_price, std::int64_t), RUVIA_REQUIRED_FIELD(total, std::int64_t, RUVIA_DB_GENERATED(db_generated_type::stored)));
 
 struct department;
@@ -51,13 +51,13 @@ struct user;
 struct course;
 struct student;
 
-RUVIA_MODEL(department, RUVIA_DB_TABLE("orm_relations.orm_department"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, model_string), RUVIA_DB_ONE_TO_MANY(employees, employee, department));
-RUVIA_MODEL(employee, RUVIA_DB_TABLE("orm_relations.orm_employee"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(department_id, std::int64_t), RUVIA_REQUIRED_FIELD(name, model_string), RUVIA_DB_MANY_TO_ONE(department, department, RUVIA_DB_JOIN_COLUMN(department_id, id)));
-RUVIA_MODEL(profile, RUVIA_DB_TABLE("orm_relations.orm_profile"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(display_name, model_string), RUVIA_DB_ONE_TO_ONE(user, user, RUVIA_DB_INVERSE(profile)));
-RUVIA_MODEL(user, RUVIA_DB_TABLE("orm_relations.orm_user"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(profile_id, std::int64_t), RUVIA_REQUIRED_FIELD(login, model_string), RUVIA_DB_ONE_TO_ONE(profile, profile, RUVIA_DB_JOIN_COLUMN(profile_id, id)));
+RUVIA_MODEL(department, RUVIA_DB_TABLE("orm_relations.orm_department"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, std::string), RUVIA_DB_ONE_TO_MANY(employees, employee, department));
+RUVIA_MODEL(employee, RUVIA_DB_TABLE("orm_relations.orm_employee"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(department_id, std::int64_t), RUVIA_REQUIRED_FIELD(name, std::string), RUVIA_DB_MANY_TO_ONE(department, department, RUVIA_DB_JOIN_COLUMN(department_id, id)));
+RUVIA_MODEL(profile, RUVIA_DB_TABLE("orm_relations.orm_profile"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(display_name, std::string), RUVIA_DB_ONE_TO_ONE(user, user, RUVIA_DB_INVERSE(profile)));
+RUVIA_MODEL(user, RUVIA_DB_TABLE("orm_relations.orm_user"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(profile_id, std::int64_t), RUVIA_REQUIRED_FIELD(login, std::string), RUVIA_DB_ONE_TO_ONE(profile, profile, RUVIA_DB_JOIN_COLUMN(profile_id, id)));
 using student_course_table_type = RUVIA_DB_JOIN_TABLE("orm_relations.orm_student_course", RUVIA_DB_JOIN_COLUMNS(RUVIA_DB_JOIN_COLUMN(student_id, id)), RUVIA_DB_JOIN_COLUMNS(RUVIA_DB_JOIN_COLUMN(course_id, id)));
-RUVIA_MODEL(course, RUVIA_DB_TABLE("orm_relations.orm_course"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(title, model_string), RUVIA_DB_MANY_TO_MANY(students, student, RUVIA_DB_INVERSE(courses)));
-RUVIA_MODEL(student, RUVIA_DB_TABLE("orm_relations.orm_student"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, model_string), RUVIA_DB_MANY_TO_MANY(courses, course, student_course_table_type));
+RUVIA_MODEL(course, RUVIA_DB_TABLE("orm_relations.orm_course"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(title, std::string), RUVIA_DB_MANY_TO_MANY(students, student, RUVIA_DB_INVERSE(courses)));
+RUVIA_MODEL(student, RUVIA_DB_TABLE("orm_relations.orm_student"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, std::string), RUVIA_DB_MANY_TO_MANY(courses, course, student_course_table_type));
 RUVIA_MODEL(student_course, RUVIA_DB_TABLE("orm_relations.orm_student_course"), RUVIA_REQUIRED_FIELD(student_id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(course_id, std::int64_t, RUVIA_PK));
 
 void require(bool condition, std::string_view message) {

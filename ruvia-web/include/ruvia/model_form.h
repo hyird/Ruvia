@@ -79,11 +79,11 @@ struct form_decode_buffer final {
 
 class form_parse_budget final {
 public:
-    explicit form_parse_budget(model_parse_options options) noexcept :
-        elements_(options.max_array_elements_),
-        bytes_(options.max_representation_bytes_),
-        scanned_tokens_(options.max_scanned_tokens_),
-        reject_unknown_fields_(options.reject_unknown_fields_),
+    explicit form_parse_budget(form_parse_options options) noexcept :
+        elements_(options.limits_.max_array_elements_),
+        bytes_(options.limits_.max_representation_bytes_),
+        scanned_tokens_(options.limits_.max_scanned_tokens_),
+        reject_unknown_fields_(options.limits_.reject_unknown_fields_),
         bracket_notation_(options.bracket_notation_) {}
 
     // Only transformed components need scratch. The result borrows the buffer
@@ -182,8 +182,6 @@ enum class form_value_encoding : std::uint8_t {
 
 [[nodiscard]] bool insert_form_bracket_entry(form_bracket_node& root, std::string_view key, std::string_view value, form_value_encoding encoding, form_parse_budget& budget, bool case_insensitive_root = false);
 
-[[nodiscard]] std::optional<bool> parse_request_bool(std::string_view decoded) noexcept;
-
 template <typename field_type, bytes_encoding bin_encoding = bytes_encoding::base64>
     requires is_form_scalar_or_text<field_type>
 [[nodiscard]] std::optional<field_type> parse_form_value(std::string_view input, form_value_encoding encoding, form_parse_budget& budget) {
@@ -241,10 +239,10 @@ class form_model_parser final {
 public:
     // Both the public parser and the request readers validate options at entry.
     template <typename input_type>
-    [[nodiscard]] static tl::expected<model_type, model_parse_error> parse(input_type input, model_parse_options options) {
-        bool exhausted = options.max_representation_bytes_ < sizeof(model_type);
+    [[nodiscard]] static tl::expected<model_type, model_parse_error> parse(input_type input, form_parse_options options) {
+        bool exhausted = options.limits_.max_representation_bytes_ < sizeof(model_type);
         if (!exhausted) {
-            options.max_representation_bytes_ -= sizeof(model_type);
+            options.limits_.max_representation_bytes_ -= sizeof(model_type);
             form_model_parser parser(options);
             if (parser.read(input)) {
                 return parser.finish();
@@ -258,7 +256,7 @@ public:
     }
 
 private:
-    explicit form_model_parser(model_parse_options options) :
+    explicit form_model_parser(form_parse_options options) :
         budget_(options) {}
 
     [[nodiscard]] bool read(std::string_view body) {
@@ -695,7 +693,7 @@ inline void append_url_encoded_form_pair(std::string& out, std::string_view key,
 template <typename field_type, bytes_encoding bin_encoding>
 void append_form_scalar_pair(std::string& out, std::string_view key, const field_type& value, std::string& encode_scratch, std::string& value_scratch) {
     if constexpr (is_model_text<field_type>) {
-        append_url_encoded_form_pair(out, key, value.view(), encode_scratch);
+        append_url_encoded_form_pair(out, key, std::string_view(value), encode_scratch);
     } else if constexpr (std::same_as<field_type, bool>) {
         append_url_encoded_form_pair(out, key, value ? std::string_view("true") : std::string_view("false"), encode_scratch);
     } else if constexpr (is_model_integer<field_type>) {
@@ -713,7 +711,7 @@ void append_form_scalar_pair(std::string& out, std::string_view key, const field
         append_url_encoded_form_pair(out, key, std::string_view(buffer.data(), static_cast<std::size_t>(end - buffer.data())), encode_scratch);
     } else if constexpr (is_ruvia_bytes<field_type>) {
         value_scratch.clear();
-        append_model_binary(value_scratch, value.view(), bin_encoding);
+        append_encoded_binary(value_scratch, byte_view(value), bin_encoding);
         append_url_encoded_form_pair(out, key, value_scratch, encode_scratch);
     } else if constexpr (is_ruvia_enum<field_type>) {
         append_url_encoded_form_pair(out, key, require_enum_name(value), encode_scratch);
@@ -783,8 +781,8 @@ struct form_model_codec<t_type> final {
 
 template <ruvia_model t_type>
     requires detail::is_form_parsable_model<t_type>
-[[nodiscard]] tl::expected<t_type, model_parse_error> parse_form(std::string_view body, model_parse_options options = {}) {
-    detail::validate_model_parse_options(options);
+[[nodiscard]] tl::expected<t_type, model_parse_error> parse_form(std::string_view body, form_parse_options options = {}) {
+    detail::validate_model_parse_limits(options.limits_);
     return detail::form_model_parser<t_type>::parse(body, options);
 }
 

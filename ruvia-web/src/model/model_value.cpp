@@ -59,35 +59,30 @@ std::size_t model_map_bucket_size(std::size_t needed_entries) {
     return capacity;
 }
 
-std::size_t model_binary_token_size(std::size_t raw_size, bytes_encoding encoding) {
-    constexpr auto max_payload_size = (std::numeric_limits<std::size_t>::max)() - 2;
-    std::size_t payload_size = 0;
+namespace {
+
+[[nodiscard]] std::size_t encoded_binary_payload_size(std::size_t raw_size, bytes_encoding encoding, std::size_t max_payload_size) {
     switch (encoding) {
         case bytes_encoding::base64:
         case bytes_encoding::base64url: {
             const auto padding = encoding == bytes_encoding::base64url ? base64_padding::forbidden : base64_padding::required;
-            payload_size = base64_encoded_size(raw_size, padding);
-            break;
+            const auto payload_size = base64_encoded_size(raw_size, padding);
+            if (payload_size > max_payload_size) {
+                throw std::length_error("Model binary value exceeds output capacity");
+            }
+            return payload_size;
         }
         case bytes_encoding::hex:
             if (raw_size > max_payload_size / 2) {
-                throw std::length_error("Model binary value exceeds JSON output capacity");
+                throw std::length_error("Model binary value exceeds output capacity");
             }
-            payload_size = raw_size * 2;
-            break;
+            return raw_size * 2;
         default:
             throw std::invalid_argument("invalid Model binary encoding");
     }
-    if (payload_size > max_payload_size) {
-        throw std::length_error("Model binary value exceeds JSON output capacity");
-    }
-    return payload_size + 2;
 }
 
-void write_model_binary_token(std::span<char> token, byte_view value, bytes_encoding encoding) noexcept {
-    token.front() = '"';
-    token.back() = '"';
-    const auto payload = token.subspan(1, token.size() - 2);
+void write_encoded_binary_payload(std::span<char> payload, byte_view value, bytes_encoding encoding) noexcept {
     switch (encoding) {
         case bytes_encoding::base64:
         case bytes_encoding::base64url: {
@@ -103,6 +98,26 @@ void write_model_binary_token(std::span<char> token, byte_view value, bytes_enco
     }
 }
 
+}  // namespace
+
+void append_encoded_binary(std::string& output, byte_view value, bytes_encoding encoding) {
+    const auto start = output.size();
+    const auto count = encoded_binary_payload_size(value.size(), encoding, output.max_size() - start);
+    output.resize(start + count);
+    write_encoded_binary_payload(std::span<char>(output.data() + start, count), value, encoding);
+}
+
+std::size_t model_binary_token_size(std::size_t raw_size, bytes_encoding encoding) {
+    constexpr auto max_payload_size = (std::numeric_limits<std::size_t>::max)() - 2;
+    return encoded_binary_payload_size(raw_size, encoding, max_payload_size) + 2;
+}
+
+void write_model_binary_token(std::span<char> token, byte_view value, bytes_encoding encoding) noexcept {
+    token.front() = '"';
+    token.back() = '"';
+    write_encoded_binary_payload(token.subspan(1, token.size() - 2), value, encoding);
+}
+
 void append_model_binary(std::string& output, byte_view value, bytes_encoding encoding) {
     const auto count = model_binary_token_size(value.size(), encoding);
     const auto start = output.size();
@@ -113,9 +128,9 @@ void append_model_binary(std::string& output, byte_view value, bytes_encoding en
     write_model_binary_token(std::span<char>(output.data() + start, count), value, encoding);
 }
 
-std::optional<model_bytes> decode_model_binary(std::string_view encoded, bytes_encoding encoding) {
+std::optional<std::vector<std::byte>> decode_model_binary(std::string_view encoded, bytes_encoding encoding) {
     if (encoded.empty()) {
-        return model_bytes();
+        return std::vector<std::byte>{};
     }
     switch (encoding) {
         case bytes_encoding::base64:
@@ -132,7 +147,7 @@ std::optional<model_bytes> decode_model_binary(std::string_view encoded, bytes_e
                 return std::nullopt;
             }
             decoded.resize(*decoded_size);
-            return model_bytes(std::move(decoded));
+            return decoded;
         }
         case bytes_encoding::hex: {
             if (encoded.size() % 2 != 0) {
@@ -142,7 +157,7 @@ std::optional<model_bytes> decode_model_binary(std::string_view encoded, bytes_e
             if (!decode_hex(encoded, decoded)) {
                 return std::nullopt;
             }
-            return model_bytes(std::move(decoded));
+            return decoded;
         }
     }
     return std::nullopt;
@@ -215,77 +230,6 @@ void strip_trailing_zeros(std::uint64_t& hi, std::uint64_t& lo, std::uint8_t& sc
 }
 
 }  // namespace
-
-model_string::model_string(std::string_view value) :
-    value_(value) {}
-
-model_string::model_string(const char* value) :
-    value_(value == nullptr ? std::string_view{} : std::string_view(value)) {}
-
-model_string::model_string(model_string&& other) noexcept :
-    value_(std::move(other.value_)) {
-    other.value_.clear();
-}
-
-model_string& model_string::operator=(model_string&& other) noexcept {
-    if (this != &other) {
-        std::string moved(std::move(other.value_));
-        other.value_.clear();
-        value_ = std::move(moved);
-    }
-    return *this;
-}
-
-model_string model_string::clone() const {
-    return model_string(view());
-}
-
-void model_string::assign(std::string_view value) & {
-    std::string owned(value);
-    value_ = std::move(owned);
-}
-
-std::string model_string::take_string() && noexcept {
-    std::string taken(std::move(value_));
-    value_.clear();
-    return taken;
-}
-
-model_bytes::model_bytes(byte_view value) :
-    items_(value.begin(), value.end()) {}
-
-model_bytes::model_bytes(model_bytes&& other) noexcept :
-    items_(std::move(other.items_)) {
-    other.items_.clear();
-}
-
-model_bytes& model_bytes::operator=(model_bytes&& other) noexcept {
-    if (this != &other) {
-        std::vector<std::byte> moved(std::move(other.items_));
-        other.items_.clear();
-        items_ = std::move(moved);
-    }
-    return *this;
-}
-
-model_bytes model_bytes::clone() const {
-    return model_bytes(view());
-}
-
-void model_bytes::assign(byte_view value) & {
-    std::vector<std::byte> owned(value.begin(), value.end());
-    items_ = std::move(owned);
-}
-
-std::vector<std::byte> model_bytes::take_bytes() && noexcept {
-    std::vector<std::byte> taken(std::move(items_));
-    items_.clear();
-    return taken;
-}
-
-bool model_bytes::equals(byte_view other) const noexcept {
-    return std::ranges::equal(view(), other);
-}
 
 void uuid::append_to(std::string& output) const {
     std::array<char, text_size> buffer{};

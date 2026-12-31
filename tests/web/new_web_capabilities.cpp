@@ -47,16 +47,16 @@ namespace new_web_capabilities_test {
 template <typename data_type>
 RUVIA_TEMPLATE_MODEL(api_envelope, api_envelope<data_type>,
     RUVIA_REQUIRED_FIELD(code, std::int32_t),
-    RUVIA_OPTIONAL_FIELD(message, ruvia::model_string, RUVIA_DEFAULT_VALUE("ok")),
+    RUVIA_OPTIONAL_FIELD(message, std::string, RUVIA_DEFAULT_VALUE("ok")),
     RUVIA_OPTIONAL_FIELD(retries, std::uint32_t, RUVIA_INITIAL_VALUE(3U)),
     RUVIA_OPTIONAL_FIELD(data, data_type));
 
 RUVIA_MODEL(user_payload,
     RUVIA_REQUIRED_FIELD(id, std::int64_t),
-    RUVIA_REQUIRED_FIELD(name, ruvia::model_string));
+    RUVIA_REQUIRED_FIELD(name, std::string));
 
 RUVIA_MODEL(auth_claims,
-    RUVIA_REQUIRED_FIELD(role, ruvia::model_string),
+    RUVIA_REQUIRED_FIELD(role, std::string),
     RUVIA_REQUIRED_FIELD(tenant, std::int64_t));
 
 class jwt_test_controller final {
@@ -69,7 +69,7 @@ public:
     ruvia::http_response handle_protected(ruvia::buffered_context& c) {
         const auto* verified = ruvia::try_jwt_claims<auth_claims>(c);
         EXPECT_NE(verified, nullptr);
-        return ruvia::response::text(std::string(verified->claims().get<"role">().view()) + ":" + std::to_string(verified->claims().get<"tenant">()));
+        return ruvia::response::text(verified->claims().get<"role">() + ":" + std::to_string(verified->claims().get<"tenant">()));
     }
 };
 
@@ -235,28 +235,38 @@ TEST(Ruvia, MutableJsonAndRfc7396MergePatch) {
 
     const auto obj = doc.to_json_object();
     EXPECT_EQ(obj.get<std::int64_t>("count").take_value(), std::optional<std::int64_t>(5));
-    const auto title = obj.get<ruvia::model_string>("title").take_value();
+    const auto title = obj.get<std::string>("title").take_value();
     ASSERT_TRUE(title.has_value());
-    EXPECT_EQ(title->view(), "hello");
+    EXPECT_EQ(*title, "hello");
     EXPECT_EQ(obj.get<bool>("active").status(), ruvia::unique_lookup_status::absent);
     const auto nested_user = obj.get<user_payload>("user").take_value();
     ASSERT_TRUE(nested_user.has_value());
     EXPECT_EQ(nested_user->get<"id">(), 42);
-    EXPECT_EQ(nested_user->get<"name">().view(), "alice");
+    EXPECT_EQ(nested_user->get<"name">(), "alice");
+
+    // mutable_json is move-only with explicit .clone().
+    static_assert(!std::copy_constructible<ruvia::mutable_json>);
+    static_assert(!std::is_copy_assignable_v<ruvia::mutable_json>);
+    auto cloned_doc = doc.clone();
+    cloned_doc.set("count", 99);
+    const auto doc_obj = doc.to_json_object();
+    const auto cloned_obj = cloned_doc.to_json_object();
+    EXPECT_EQ(doc_obj.get<std::int64_t>("count").take_value(), std::optional<std::int64_t>(5));
+    EXPECT_EQ(cloned_obj.get<std::int64_t>("count").take_value(), std::optional<std::int64_t>(99));
 
     // RFC 7396 Merge Patch: merge nested object, delete via null, replace array.
     const auto target = ruvia::json_object::parse(R"({"a":"b","c":{"d":"e","f":"g"},"arr":[1,2]})").value();
     const auto patch = ruvia::json_object::parse(R"({"a":"z","c":{"f":null,"h":9},"arr":[3]})").value();
     const auto merged = ruvia::json_merge_patch(target, patch);
-    const auto a_val = merged.get<ruvia::model_string>("a").take_value();
+    const auto a_val = merged.get<std::string>("a").take_value();
     ASSERT_TRUE(a_val.has_value());
-    EXPECT_EQ(a_val->view(), "z");
+    EXPECT_EQ(*a_val, "z");
     const auto c_obj = merged.get<ruvia::json_object>("c").take_value();
     ASSERT_TRUE(c_obj.has_value());
-    const auto d_val = c_obj->get<ruvia::model_string>("d").take_value();
+    const auto d_val = c_obj->get<std::string>("d").take_value();
     ASSERT_TRUE(d_val.has_value());
-    EXPECT_EQ(d_val->view(), "e");
-    EXPECT_EQ(c_obj->get<ruvia::model_string>("f").status(), ruvia::unique_lookup_status::absent);
+    EXPECT_EQ(*d_val, "e");
+    EXPECT_EQ(c_obj->get<std::string>("f").status(), ruvia::unique_lookup_status::absent);
     EXPECT_EQ(c_obj->get<std::int64_t>("h").take_value(), std::optional<std::int64_t>(9));
     const auto arr_val = merged.get<ruvia::json_value>("arr").take_value();
     ASSERT_TRUE(arr_val.has_value());
@@ -308,9 +318,9 @@ TEST(Ruvia, TemplateModelAndConstantDefaults) {
     const auto parsed = ruvia::parse_json<api_envelope<user_payload>>(R"({"code":200,"data":{"id":7,"name":"bob"}})");
     ASSERT_TRUE(parsed.has_value()) << parsed.error().message();
     EXPECT_EQ(parsed->get<"code">(), 200);
-    EXPECT_EQ(parsed->get<"message">().view(), "ok");
+    EXPECT_EQ(parsed->get<"message">(), "ok");
     ASSERT_TRUE(parsed->has_value<"data">());
-    EXPECT_EQ(parsed->get<"data">()->get<"name">().view(), "bob");
+    EXPECT_EQ(parsed->get<"data">().get<"name">(), "bob");
 }
 
 TEST(Ruvia, EnvDurationParsing) {
@@ -540,7 +550,7 @@ TEST(Ruvia, HttpClientInsecureSkipVerifyAuthHelpersAndClassify) {
 }
 
 RUVIA_MODEL(header_bracket_model,
-    RUVIA_REQUIRED_FIELD_NAME("x-tag", tags, ruvia::model_array<ruvia::model_string>));
+    RUVIA_REQUIRED_FIELD_NAME("x-tag", tags, ruvia::model_array<std::string>));
 
 struct clear_test_middleware final {
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) {
@@ -556,7 +566,7 @@ struct clear_test_state final {
 class capability_check_controller final {
 public:
     ruvia::http_response header_bracket(ruvia::buffered_context& c) {
-        const auto parsed = ruvia::read_headers<header_bracket_model>(c, {.parse_ = {.bracket_notation_ = true}});
+        const auto parsed = ruvia::read_headers<header_bracket_model>(c);
         if (!parsed) {
             return ruvia::response::error(parsed.error());
         }

@@ -14,12 +14,12 @@
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
+#include "ruvia/data_common.h"
 #include "ruvia/db_config.h"
 #include "ruvia/db_entity.h"
 #include "ruvia/db_expr.h"
 #include "ruvia/db_migration.h"
 #include "ruvia/db_query.h"
-#include "ruvia/entity_storage.h"
 
 namespace ruvia {
 

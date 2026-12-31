@@ -31,14 +31,14 @@
 namespace ruvia {
 namespace detail {
 
-json_parse_budget::json_parse_budget(model_parse_options options, std::vector<validation_issue>* issues) :
-    json_parse_budget(remaining_budget_tag{}, (validate_model_parse_options(options), options), issues) {}
+json_parse_budget::json_parse_budget(json_parse_options options, std::vector<validation_issue>* issues) :
+    json_parse_budget(remaining_budget_tag{}, (validate_model_parse_limits(options.limits_), options), issues) {}
 
-json_parse_budget::json_parse_budget(remaining_budget_tag, model_parse_options options, std::vector<validation_issue>* issues) noexcept :
-    elements_(options.max_array_elements_),
-    bytes_(options.max_representation_bytes_),
-    scanned_tokens_(options.max_scanned_tokens_),
-    reject_unknown_fields_(options.reject_unknown_fields_),
+json_parse_budget::json_parse_budget(remaining_budget_tag, json_parse_options options, std::vector<validation_issue>* issues) noexcept :
+    elements_(options.limits_.max_array_elements_),
+    bytes_(options.limits_.max_representation_bytes_),
+    scanned_tokens_(options.limits_.max_scanned_tokens_),
+    reject_unknown_fields_(options.limits_.reject_unknown_fields_),
     reject_duplicate_keys_(options.reject_duplicate_keys_),
     coerce_scalars_(options.coerce_scalars_),
     issues_(issues) {}
@@ -138,12 +138,14 @@ bool json_parse_budget::consume_scanned_tokens(std::size_t count) noexcept {
     return true;
 }
 
-model_parse_options json_parse_budget::effective_options() const noexcept {
+json_parse_options json_parse_budget::effective_options() const noexcept {
     return {
-        .max_array_elements_ = elements_,
-        .max_representation_bytes_ = bytes_,
-        .max_scanned_tokens_ = scanned_tokens_,
-        .reject_unknown_fields_ = reject_unknown_fields_,
+        .limits_ = {
+            .max_array_elements_ = elements_,
+            .max_representation_bytes_ = bytes_,
+            .max_scanned_tokens_ = scanned_tokens_,
+            .reject_unknown_fields_ = reject_unknown_fields_,
+        },
         .reject_duplicate_keys_ = reject_duplicate_keys_,
         .coerce_scalars_ = coerce_scalars_,
     };
@@ -842,28 +844,31 @@ struct json_subtree_index final {
     return doc;
 }
 
-[[nodiscard]] std::shared_ptr<json_document> parse_borrowed_json_document(std::string_view body, std::size_t token_struct_size, model_parse_options options, bool require_object, bool strip_whitespace, std::string_view& out_slice) {
+[[nodiscard]] std::shared_ptr<json_document> parse_borrowed_json_document(std::string_view body, std::size_t token_struct_size, json_parse_options options, bool require_object, bool strip_whitespace, std::string_view& out_slice, bool& out_exhausted) {
     json_parse_budget budget(options);
     auto doc = index_complete_json_document(body, token_struct_size, require_object, budget);
+    out_exhausted = budget.exhausted();
     if (doc) {
         out_slice = strip_whitespace ? doc->node_slice(doc->nodes_.front()) : body;
     }
     return doc;
 }
 
-[[nodiscard]] std::shared_ptr<json_document> parse_owned_json_document(std::string_view body, std::size_t token_struct_size, model_parse_options options, bool require_object, std::string* transfer, std::string_view& out_slice) {
+[[nodiscard]] std::shared_ptr<json_document> parse_owned_json_document(std::string_view body, std::size_t token_struct_size, json_parse_options options, bool require_object, std::string* transfer, std::string_view& out_slice, bool& out_exhausted) {
     json_parse_budget budget(options);
     auto doc = index_complete_json_document(body, token_struct_size, require_object, budget);
     if (!doc) {
+        out_exhausted = budget.exhausted();
         return nullptr;
     }
     const auto slice = doc->node_slice(doc->nodes_.front());
     if (!budget.consume_owned_text(slice.size())) {
+        out_exhausted = budget.exhausted();
         return nullptr;
     }
     // Trimming the size alone retains the entire input allocation. Only take
     // the original buffer when its spare capacity fits the remaining budget.
-    if (transfer && transfer->capacity() - slice.size() <= budget.effective_options().max_representation_bytes_) {
+    if (transfer && transfer->capacity() - slice.size() <= budget.effective_options().limits_.max_representation_bytes_) {
         const auto start = static_cast<std::size_t>(slice.data() - body.data());
         transfer->resize(start + slice.size());
         if (start != 0) {
@@ -1034,6 +1039,14 @@ bool indexed_json_cursor::read_string(json_parse_budget& budget, json_text_charg
     return true;
 }
 
+std::uint32_t indexed_json_cursor::string_escape_overhead() const noexcept {
+    if (doc_ == nullptr) {
+        return 0;
+    }
+    const auto& node = doc_->nodes_[node_index_];
+    return node.kind() == json_node_kind::string ? node.escape_overhead() : 0;
+}
+
 std::optional<bool> indexed_json_cursor::read_bool() const noexcept {
     if (doc_ == nullptr) {
         return std::nullopt;
@@ -1127,8 +1140,8 @@ json_node_kind json_token_storage::kind(json_node_kind empty_kind) const noexcep
     return doc_ != nullptr ? doc_->nodes_[node_index_].kind() : empty_kind;
 }
 
-model_parse_options json_token_storage::effective_options() const noexcept {
-    return doc_ != nullptr ? doc_->options_ : model_parse_options{};
+json_parse_options json_token_storage::effective_options() const noexcept {
+    return doc_ != nullptr ? doc_->options_ : json_parse_options{};
 }
 
 indexed_json_cursor json_token_storage::cursor(json_node_kind default_kind) const noexcept {
@@ -1187,21 +1200,23 @@ bool json_token_storage::visit_fields(bool empty_is_object, function_ref<bool(st
 }
 
 tl::expected<json_token_storage, model_parse_error> json_token_storage::parse_borrowed(
-    std::string_view body, std::size_t token_struct_size, model_parse_options options, bool require_object, const char* error_message, bool strip_whitespace) {
+    std::string_view body, std::size_t token_struct_size, json_parse_options options, bool require_object, const char* error_message, bool strip_whitespace) {
     std::string_view slice;
-    auto doc = parse_borrowed_json_document(body, token_struct_size, options, require_object, strip_whitespace, slice);
+    bool exhausted = false;
+    auto doc = parse_borrowed_json_document(body, token_struct_size, options, require_object, strip_whitespace, slice, exhausted);
     if (!doc) {
-        return tl::unexpected(model_parse_error(model_parse_error::code_type::invalid_format, error_message));
+        return tl::unexpected(model_parse_error(model_parse_error::code_type::invalid_format, exhausted ? "JSON quota exceeded" : error_message));
     }
     return json_token_storage(std::move(doc), 0, slice);
 }
 
 tl::expected<json_token_storage, model_parse_error> json_token_storage::parse_owned(
-    std::string_view body, std::size_t token_struct_size, model_parse_options options, bool require_object, const char* error_message, std::string* transfer) {
+    std::string_view body, std::size_t token_struct_size, json_parse_options options, bool require_object, const char* error_message, std::string* transfer) {
     std::string_view slice;
-    auto doc = parse_owned_json_document(body, token_struct_size, options, require_object, transfer, slice);
+    bool exhausted = false;
+    auto doc = parse_owned_json_document(body, token_struct_size, options, require_object, transfer, slice, exhausted);
     if (!doc) {
-        return tl::unexpected(model_parse_error(model_parse_error::code_type::invalid_format, error_message));
+        return tl::unexpected(model_parse_error(model_parse_error::code_type::invalid_format, exhausted ? "JSON quota exceeded" : error_message));
     }
     return json_token_storage(std::move(doc), 0, slice);
 }
@@ -1266,6 +1281,9 @@ json_indexing_wire_sink::~json_indexing_wire_sink() = default;
 
 void json_indexing_wire_sink::begin_object() {
     auto& state = *block_->builder_;
+    if (state.depth_ >= state.open_nodes_.size()) {
+        throw std::runtime_error("JSON nesting depth exceeded");
+    }
     const auto index = allocate_indexing_node(*block_, prepare_indexing_value_slot(wire_, *block_), json_index_node(json_node_kind::object));
     state.open_nodes_[state.depth_++] = index;
     wire_.push_back('{');
@@ -1281,6 +1299,9 @@ void json_indexing_wire_sink::end_object() {
 
 void json_indexing_wire_sink::begin_array() {
     auto& state = *block_->builder_;
+    if (state.depth_ >= state.open_nodes_.size()) {
+        throw std::runtime_error("JSON nesting depth exceeded");
+    }
     const auto index = allocate_indexing_node(*block_, prepare_indexing_value_slot(wire_, *block_), json_index_node(json_node_kind::array));
     state.open_nodes_[state.depth_++] = index;
     wire_.push_back('[');
@@ -1423,6 +1444,13 @@ void json_indexing_wire_sink::append_string_value(std::string_view value) {
     wire_.push_back('"');
     auto& node = record_indexing_leaf_node(*block_, offset, wire_.size() - offset, json_node_kind::string);
     node.set_escape_overhead(static_cast<std::uint32_t>(escape_overhead));
+}
+
+void json_indexing_wire_sink::append_raw_string_token(std::string_view raw_quoted, std::uint32_t escape_overhead) {
+    const std::size_t offset = prepare_indexing_value_slot(wire_, *block_);
+    wire_.append(raw_quoted);
+    auto& node = record_indexing_leaf_node(*block_, offset, raw_quoted.size(), json_node_kind::string);
+    node.set_escape_overhead(escape_overhead);
 }
 
 void json_indexing_wire_sink::append_literal_quoted_token(const char* data, std::size_t size) {

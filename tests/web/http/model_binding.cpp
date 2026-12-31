@@ -31,31 +31,39 @@ void expect_err(const ruvia::dispatch_response& r, ruvia::http_status_code st, s
     EXPECT_TRUE(r.status() == st && r.body().find(detail) != std::string_view::npos) << detail << " in " << r.body();
 }
 
-RUVIA_MODEL(nested_model_item, RUVIA_REQUIRED_FIELD(id, std::uint32_t), RUVIA_OPTIONAL_FIELD(label, ruvia::model_string));
-RUVIA_MODEL(nested_model_envelope, RUVIA_REQUIRED_FIELD(primary, nested_model_item), RUVIA_REQUIRED_FIELD(items, ruvia::model_array<nested_model_item>), RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<ruvia::model_string>));
-RUVIA_MODEL(request_binding_params, RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_MIN_BYTES(2, "id short")));
-RUVIA_MODEL(request_binding_body, RUVIA_REQUIRED_FIELD(name, ruvia::model_string, RUVIA_MIN_BYTES(2, "name short")));
-RUVIA_MODEL(patch_binding_body, RUVIA_REQUIRED_FIELD(token, ruvia::model_string), RUVIA_OPTIONAL_FIELD(retries, std::uint32_t, RUVIA_DEFAULT_VALUE(0), RUVIA_MIN(1, "pos")), RUVIA_OPTIONAL_FIELD(remark, ruvia::model_string, RUVIA_NULLABLE, RUVIA_DEFAULT_VALUE("fallback"), RUVIA_MIN_BYTES(2, "short")), RUVIA_OPTIONAL_FIELD(enabled, bool));
-RUVIA_MODEL(request_binding_out, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_REQUIRED_FIELD(name, ruvia::model_string));
+RUVIA_MODEL(nested_model_item, RUVIA_REQUIRED_FIELD(id, std::uint32_t), RUVIA_OPTIONAL_FIELD(label, std::string));
+RUVIA_MODEL(nested_model_envelope, RUVIA_REQUIRED_FIELD(primary, nested_model_item), RUVIA_REQUIRED_FIELD(items, ruvia::model_array<nested_model_item>), RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<std::string>));
+RUVIA_MODEL(request_binding_params, RUVIA_REQUIRED_FIELD(id, std::string, RUVIA_MIN_BYTES(2, "id short")));
+RUVIA_MODEL(request_binding_body, RUVIA_REQUIRED_FIELD(name, std::string, RUVIA_MIN_BYTES(2, "name short")));
+RUVIA_MODEL(patch_binding_body, RUVIA_REQUIRED_FIELD(token, std::string), RUVIA_OPTIONAL_FIELD(retries, std::uint32_t, RUVIA_DEFAULT_VALUE(0), RUVIA_MIN(1, "pos")), RUVIA_OPTIONAL_FIELD(remark, std::string, RUVIA_NULLABLE, RUVIA_DEFAULT_VALUE("fallback"), RUVIA_MIN_BYTES(2, "short")), RUVIA_OPTIONAL_FIELD(enabled, bool));
+RUVIA_MODEL(request_binding_out, RUVIA_REQUIRED_FIELD(id, std::string), RUVIA_REQUIRED_FIELD(name, std::string));
 RUVIA_MODEL(dynamic_binding_body, RUVIA_OPTIONAL_FIELD(payload, ruvia::json_value), RUVIA_OPTIONAL_FIELD(object, ruvia::json_object), RUVIA_OPTIONAL_FIELD(numbers, ruvia::model_array<std::uint32_t>));
-RUVIA_MODEL(tags_binding_input, RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<ruvia::model_string>), RUVIA_OPTIONAL_FIELD(numbers, ruvia::model_array<std::uint32_t>), RUVIA_OPTIONAL_FIELD(items, ruvia::model_array<request_binding_body>));
-RUVIA_MODEL(patch_item_input, RUVIA_REQUIRED_FIELD(title, ruvia::model_string, RUVIA_MIN_CHARS(2, "min chars"), RUVIA_MAX_BYTES(32, "max bytes")), RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<ruvia::model_string>));
-RUVIA_MODEL(cookie_prefs_input, RUVIA_REQUIRED_FIELD(theme, ruvia::model_string, RUVIA_MIN_BYTES(2, "theme short")), RUVIA_OPTIONAL_FIELD(flags, ruvia::model_array<ruvia::model_string>));
-RUVIA_MODEL(header_only_input, RUVIA_REQUIRED_FIELD_NAME("x-api-client", client, ruvia::model_string, RUVIA_MIN_BYTES(2, "client short")));
+RUVIA_MODEL(tags_binding_input, RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<std::string>), RUVIA_OPTIONAL_FIELD(numbers, ruvia::model_array<std::uint32_t>), RUVIA_OPTIONAL_FIELD(items, ruvia::model_array<request_binding_body>));
+RUVIA_MODEL(patch_item_input, RUVIA_REQUIRED_FIELD(title, std::string, RUVIA_MIN_CHARS(2, "min chars"), RUVIA_MAX_BYTES(32, "max bytes")), RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<std::string>));
+RUVIA_MODEL(cookie_prefs_input, RUVIA_REQUIRED_FIELD(theme, std::string, RUVIA_MIN_BYTES(2, "theme short")), RUVIA_OPTIONAL_FIELD(flags, ruvia::model_array<std::string>));
+RUVIA_MODEL(header_only_input, RUVIA_REQUIRED_FIELD_NAME("x-api-client", client, std::string, RUVIA_MIN_BYTES(2, "client short")));
+RUVIA_MODEL(colliding_header_wire_input, RUVIA_REQUIRED_FIELD_NAME("X-Token", first, std::string), RUVIA_REQUIRED_FIELD_NAME("x-token", second, std::string));
+RUVIA_MODEL(colliding_header_alias_input, RUVIA_REQUIRED_FIELD_NAME("X-Token", first, std::string, RUVIA_ALIAS("X-Api-Key")), RUVIA_REQUIRED_FIELD_NAME("x-api-key", second, std::string));
 RUVIA_MODEL(output_only, RUVIA_REQUIRED_FIELD(name, ruvia::model_string_view));
 
-constexpr ruvia::model_parse_options reject_unknown{.reject_unknown_fields_ = true};
+constexpr ruvia::model_parse_limits reject_unknown_limits{.reject_unknown_fields_ = true};
+constexpr ruvia::json_parse_options reject_unknown_json{.limits_ = {.reject_unknown_fields_ = true}};
+constexpr ruvia::form_parse_options reject_unknown_form{.limits_ = {.reject_unknown_fields_ = true}};
+constexpr ruvia::body_parse_options reject_unknown_body{.limits_ = {.reject_unknown_fields_ = true}};
 
-constexpr ruvia::model_parse_options input_options{
-    .max_array_elements_ = 16,
-    .max_scanned_tokens_ = 32,
-    .reject_unknown_fields_ = true,
+constexpr ruvia::body_parse_options input_options{
+    .limits_ = {.max_array_elements_ = 16, .max_scanned_tokens_ = 32, .reject_unknown_fields_ = true},
     .coerce_scalars_ = true,
     .bracket_notation_ = true,
 };
+constexpr ruvia::form_parse_options query_input_options{
+    .limits_ = {.max_array_elements_ = 16, .max_scanned_tokens_ = 32, .reject_unknown_fields_ = true},
+    .bracket_notation_ = true,
+};
+constexpr ruvia::json_parse_options tight_quota_json{.limits_ = {.max_array_elements_ = 2}};
 
-using unprocessable_patch_json = ruvia::json_body<patch_item_input, ruvia::model_parse_options{}, status::unprocessable_content>;
-using unprocessable_strict_patch_json = ruvia::json_body<patch_item_input, reject_unknown, status::unprocessable_content>;
+using unprocessable_patch_json = ruvia::json_body<patch_item_input, ruvia::json_parse_options{}, status::unprocessable_content>;
+using unprocessable_strict_patch_json = ruvia::json_body<patch_item_input, reject_unknown_json, status::unprocessable_content>;
 
 template <typename value>
 concept accepts_json = requires(ruvia::context& c) {
@@ -78,14 +86,20 @@ concept accepts_any_object_source = requires { typename ruvia::form_body<value>;
     requires(ruvia::context& c) { ruvia::read_body_model_if<value>(c); } ||
     requires(ruvia::context& c) { ruvia::read_input<value>(c); };
 
-template <ruvia::model_parse_options options>
+template <ruvia::body_parse_options options>
 concept accepts_input_options = requires { typename ruvia::request_input<request_binding_body, options>; };
+
+template <typename model_type>
+concept accepts_header_model = requires { typename ruvia::header_model<model_type>; } || requires(ruvia::context& c) { ruvia::read_headers<model_type>(c); };
 
 static_assert(accepts_json<int> && accepts_json<ruvia::model_array<int>>);
 static_assert(!accepts_any_object_source<int> && !accepts_any_object_source<ruvia::model_array<int>>);
 static_assert(!accepts_any_object_source<output_only> && !accepts_any_object_source<const request_binding_body>);
 static_assert(!accepts_any_object_source<dynamic_binding_body>);
-static_assert(!accepts_input_options<ruvia::model_parse_options{.max_scanned_tokens_ = 0}>);
+static_assert(!accepts_input_options<ruvia::body_parse_options{.limits_ = {.max_scanned_tokens_ = 0}}>);
+static_assert(accepts_header_model<header_only_input>);
+static_assert(!accepts_header_model<colliding_header_wire_input>);
+static_assert(!accepts_header_model<colliding_header_alias_input>);
 
 template <typename cb, typename... mods>
 concept accepts_post = requires(ruvia::router& r, cb fn) { r.template post<mods...>("/", fn); };
@@ -142,16 +156,16 @@ public:
         co_return ruvia::response::json(h);
     }
     ruvia::task<ruvia::http_response> patch(ruvia::buffered_context&, const patch_binding_body& b) {
-        co_return ruvia::response::text(!b.is_present<"remark">() ? std::string_view("unchanged") : (b.is_null<"remark">() ? std::string_view("clear") : b.get<"remark">()->view()));
+        co_return ruvia::response::text(!b.is_present<"remark">() ? std::string_view("unchanged") : (b.is_null<"remark">() ? std::string_view("clear") : std::string_view(b.get<"remark">())));
     }
     ruvia::task<ruvia::http_response> update(ruvia::buffered_context&, const request_binding_params& p, const request_binding_body& b) {
-        co_return ruvia::response::json(co_await make_out(p.get<"id">().view(), b.get<"name">().view()));
+        co_return ruvia::response::json(co_await make_out(p.get<"id">(), b.get<"name">()));
     }
     ruvia::task<ruvia::http_response> query_input(ruvia::buffered_context& c, const nested_model_envelope& query, const request_binding_body& body) {
         co_return ruvia::response::text(std::string(c.request().raw_query()) + "|" + ruvia::to_json(query) + "|" + ruvia::to_json(body));
     }
     ruvia::task<ruvia::http_response> manual_input(ruvia::buffered_context& c) {
-        constexpr ruvia::request_model_parse_options opts{.parse_ = input_options, .validation_error_status_ = status::unprocessable_content};
+        constexpr ruvia::request_model_parse_options<ruvia::body_parse_options> opts{.parse_ = input_options, .validation_error_status_ = status::unprocessable_content};
         auto parsed = co_await ruvia::read_input<nested_model_envelope>(c, {}, opts);
         if (!parsed) {
             co_return ruvia::response::error(parsed.error());
@@ -159,24 +173,25 @@ public:
         co_return ruvia::response::json(*parsed);
     }
     ruvia::task<ruvia::http_response> invalid_options(ruvia::buffered_context& c) {
-        EXPECT_THROW((void)ruvia::read_input<request_binding_body>(c, {}, {.parse_ = {.max_array_elements_ = 0}}), std::invalid_argument);
+        EXPECT_THROW((void)ruvia::read_input<request_binding_body>(c, {}, {.parse_ = {.limits_ = {.max_array_elements_ = 0}}}), std::invalid_argument);
         EXPECT_THROW((void)ruvia::read_input<request_binding_body>(c, {}, {.validation_error_status_ = status::ok}), std::invalid_argument);
         co_return ruvia::response::text(co_await c.body().read_text());
     }
     ruvia::task<ruvia::http_response> read_either(ruvia::buffered_context& c) {
-        constexpr ruvia::request_model_parse_options opts{.parse_ = reject_unknown, .validation_error_status_ = status::unprocessable_content};
-        auto j = co_await ruvia::read_json_if<request_binding_body>(c, {}, opts);
+        constexpr ruvia::request_model_parse_options<ruvia::json_parse_options> json_opts{.parse_ = reject_unknown_json, .validation_error_status_ = status::unprocessable_content};
+        auto j = co_await ruvia::read_json_if<request_binding_body>(c, {}, json_opts);
         if (!j) {
             co_return ruvia::response::error(j.error().view());
         }
         if (*j) {
-            co_return ruvia::response::text("json:" + std::string((*j)->get<"name">().view()));
+            co_return ruvia::response::text("json:" + (*j)->get<"name">());
         }
-        auto f = co_await ruvia::read_form_if<request_binding_body>(c, {}, opts);
+        constexpr ruvia::request_model_parse_options<ruvia::form_parse_options> form_opts{.parse_ = reject_unknown_form, .validation_error_status_ = status::unprocessable_content};
+        auto f = co_await ruvia::read_form_if<request_binding_body>(c, {}, form_opts);
         if (!f) {
             co_return ruvia::response::error(f.error().view());
         }
-        co_return ruvia::response::text(*f ? "form:" + std::string((*f)->get<"name">().view()) : std::string("unmatched"));
+        co_return ruvia::response::text(*f ? "form:" + (*f)->get<"name">() : std::string("unmatched"));
     }
 };
 
@@ -185,32 +200,33 @@ void binding_routes(ruvia::routes& r) {
     r.patch("/request-binding-patch", &binding_controller::patch, ruvia::json_body<patch_binding_body>{});
     r.post("/request-binding-echo", &binding_controller::echo, ruvia::json_body<request_binding_body>{});
     r.post("/request-binding-dynamic", &binding_controller::dynamic, ruvia::json_body<dynamic_binding_body>{});
-    r.post("/request-binding-strict", &binding_controller::echo, ruvia::json_body<request_binding_body, reject_unknown>{});
-    r.post("/request-binding-strict-nested", &binding_controller::strict_nested, ruvia::json_body<nested_model_envelope, reject_unknown>{});
+    r.post("/request-binding-quota", &binding_controller::tags, ruvia::json_body<tags_binding_input, tight_quota_json>{});
+    r.post("/request-binding-strict", &binding_controller::echo, ruvia::json_body<request_binding_body, reject_unknown_json>{});
+    r.post("/request-binding-strict-nested", &binding_controller::strict_nested, ruvia::json_body<nested_model_envelope, reject_unknown_json>{});
     r.post("/request-binding-form", &binding_controller::echo, ruvia::form_body<request_binding_body>{});
     r.get("/request-binding-query-tags", &binding_controller::tags, ruvia::query_model<tags_binding_input>{});
     r.get("/request-binding-header-tags", &binding_controller::tags, ruvia::header_model<tags_binding_input>{});
     r.patch("/media-binding/items", &binding_controller::patch_item, unprocessable_patch_json{});
     r.patch("/media-binding/items-strict", &binding_controller::patch_item, unprocessable_strict_patch_json{});
     r.get("/cookies/permissive", &binding_controller::read_cookie, ruvia::cookie_model<cookie_prefs_input>{});
-    r.get("/cookies/strict", &binding_controller::read_cookie, ruvia::cookie_model<cookie_prefs_input, reject_unknown, status::unprocessable_content>{});
-    r.get("/query/strict", &binding_controller::echo, ruvia::query_model<request_binding_body, reject_unknown>{});
+    r.get("/cookies/strict", &binding_controller::read_cookie, ruvia::cookie_model<cookie_prefs_input, reject_unknown_limits, status::unprocessable_content>{});
+    r.get("/query/strict", &binding_controller::echo, ruvia::query_model<request_binding_body, reject_unknown_form>{});
     r.get("/path/permissive/:id/:extra", &binding_controller::read_path, ruvia::path_model<request_binding_params>{});
-    r.get("/path/strict/:id/:extra", &binding_controller::read_path, ruvia::path_model<request_binding_params, reject_unknown>{});
-    r.get("/headers/strict", &binding_controller::read_header, ruvia::header_model<header_only_input, reject_unknown>{});
-    r.post("/form/strict", &binding_controller::echo, ruvia::form_body<request_binding_body, reject_unknown, status::unprocessable_content>{});
+    r.get("/path/strict/:id/:extra", &binding_controller::read_path, ruvia::path_model<request_binding_params, reject_unknown_limits>{});
+    r.get("/headers/strict", &binding_controller::read_header, ruvia::header_model<header_only_input, reject_unknown_limits>{});
+    r.post("/form/strict", &binding_controller::echo, ruvia::form_body<request_binding_body, reject_unknown_form, status::unprocessable_content>{});
     r.post("/conditional/either", &binding_controller::read_either);
     r.post("/input", &binding_controller::strict_nested, ruvia::body_limit<128>{}, ruvia::request_input<nested_model_envelope, input_options, status::unprocessable_content>{});
     r.post("/manual/input", &binding_controller::manual_input, ruvia::body_limit<128>{});
     r.post("/manual/options", &binding_controller::invalid_options);
-    r.post("/query/input", &binding_controller::query_input, ruvia::query_model<nested_model_envelope, input_options, status::unprocessable_content>{}, ruvia::json_body<request_binding_body>{});
+    r.post("/query/input", &binding_controller::query_input, ruvia::query_model<nested_model_envelope, query_input_options, status::unprocessable_content>{}, ruvia::json_body<request_binding_body>{});
 }
 
 class grouped_binding_controller final {
 public:
     ruvia::task<ruvia::http_response> combine(ruvia::buffered_context&, const request_binding_params& path, const tags_binding_input& query, const request_binding_out& headers, const request_binding_body& body) const {
-        const auto combined = co_await make_out(path.get<"id">().view(), body.get<"name">().view());
-        co_return (!query.get<"tags">() || headers.get<"id">().view() != path.get<"id">().view()) ? ruvia::response::text("bad") : ruvia::response::json(combined);
+        const auto combined = co_await make_out(path.get<"id">(), body.get<"name">());
+        co_return (!query.has_value<"tags">() || headers.get<"id">() != path.get<"id">()) ? ruvia::response::text("bad") : ruvia::response::json(combined);
     }
 };
 
@@ -299,9 +315,10 @@ TEST(Ruvia, model_binding_dynamic_json_arrays_strict_sources_and_conditional_rea
     }
     for (const auto* b : {R"({"payload":})", R"({"payload": })", R"({"payload":[1,})", R"({"object":{"x":}})"}) {
         const auto r = app.dispatch(dyn.json(b));
-        expect_err(r, status::bad_request, "invalid json body");
+        expect_err(r, status::bad_request, "invalid JSON");
         EXPECT_EQ(r.body().find("validation_failed"), std::string_view::npos);
     }
+    expect_err(app.dispatch(test_request::post("/request-binding-quota").json(R"({"numbers":[1,2,3]})")), status::bad_request, "JSON quota exceeded");
     std::string elems = "0";
     for (std::size_t i = 1; i < 40000; ++i) {
         elems += ",0";
@@ -309,7 +326,7 @@ TEST(Ruvia, model_binding_dynamic_json_arrays_strict_sources_and_conditional_rea
     for (const auto& b : {R"({"object":[)" + elems + "]}", R"({"numbers":[)" + elems + R"(,"wrong type"]})"}) {
         const auto r = app.dispatch(dyn.json(b));
         expect_err(r, status::bad_request, "validation_failed");
-        EXPECT_TRUE(r.body().find("invalid_type") != std::string_view::npos && r.body().find("invalid json body") == std::string_view::npos);
+        EXPECT_TRUE(r.body().find("invalid_type") != std::string_view::npos && r.body().find("invalid JSON") == std::string_view::npos);
     }
 
     // Query & header scalar arrays vs object arrays.
@@ -351,7 +368,7 @@ TEST(Ruvia, model_binding_dynamic_json_arrays_strict_sources_and_conditional_rea
     // read_json_if / read_form_if conditional dispatch.
     auto cond = test_request::post("/conditional/either");
     expect_ok(app.dispatch(cond.body(R"({"name":"Alice"})", "application/merge-patch+json; charset=utf-8")), "json:Alice");
-    expect_err(app.dispatch(cond.json("{broken")), status::bad_request, "invalid json body");
+    expect_err(app.dispatch(cond.json("{broken")), status::bad_request, "invalid JSON");
     expect_err(app.dispatch(cond.json(R"({"name":"A"})")), status::unprocessable_content, "too_small");
     expect_err(app.dispatch(cond.json(R"({"name":"Alice","extra":1})")), status::unprocessable_content, "unknown_field");
     expect_ok(app.dispatch(cond.form("name=Charlie")), "form:Charlie");
@@ -408,7 +425,7 @@ TEST(Ruvia, request_input_never_retries_failed_bodies_as_query) {
         SCOPED_TRACE(route);
         const auto target = route + "?primary%5Bid%5D=1&items%5B0%5D%5Bid%5D=2";
         for (const auto* malformed : {" ", "{broken"}) {
-            expect_err(app.dispatch(test_request::post(target).json(malformed)), status::bad_request, "invalid json body");
+            expect_err(app.dispatch(test_request::post(target).json(malformed)), status::bad_request, "invalid JSON");
         }
         expect_err(app.dispatch(test_request::post(target).json(R"({"primary":{"id":"bad"}})")), status::unprocessable_content, "primary.id");
         expect_err(app.dispatch(test_request::post(target).json(R"({"primary":{"id":3}})")), status::unprocessable_content, "required");
@@ -425,7 +442,7 @@ TEST(Ruvia, request_input_never_retries_failed_bodies_as_query) {
         }
         expect_err(app.dispatch(test_request::post(route + "?items%5B16%5D%5Bid%5D=1")), status::bad_request, "invalid_request");
         std::string fields = target;
-        for (std::size_t i = 2; i < input_options.max_scanned_tokens_; ++i) {
+        for (std::size_t i = 2; i < input_options.limits_.max_scanned_tokens_; ++i) {
             fields.append("&extra=a");
         }
         expect_err(app.dispatch(test_request::post(fields)), status::unprocessable_content, "unknown_field");
@@ -467,24 +484,24 @@ TEST(Ruvia, http_error_value_and_validator_copy_move_preserve_owned_issues) {
     check(make_err(v_move), 2);
 }
 
-RUVIA_MODEL(body_model_payload, RUVIA_REQUIRED_FIELD(name, ruvia::model_string));
+RUVIA_MODEL(body_model_payload, RUVIA_REQUIRED_FIELD(name, std::string));
 
 class body_model_controller final {
 public:
     ruvia::task<ruvia::http_response> auto_bind(ruvia::buffered_context&, const body_model_payload& payload) {
-        co_return ruvia::response::text(payload.get<"name">().view());
+        co_return ruvia::response::text(payload.get<"name">());
     }
 
     ruvia::task<ruvia::http_response> manual_bind(ruvia::buffered_context& c) {
-        const ruvia::request_model_parse_options opts{
-            .parse_ = {.reject_unknown_fields_ = true, .coerce_scalars_ = true, .bracket_notation_ = true},
+        const ruvia::request_model_parse_options<ruvia::body_parse_options> opts{
+            .parse_ = {.limits_ = {.reject_unknown_fields_ = true}, .coerce_scalars_ = true, .bracket_notation_ = true},
             .validation_error_status_ = status::unprocessable_content,
         };
         auto parsed = co_await ruvia::read_body_model<body_model_payload>(c, {}, opts);
         if (!parsed) {
             co_return ruvia::response::error(parsed.error().view());
         }
-        co_return ruvia::response::text(parsed->get<"name">().view());
+        co_return ruvia::response::text(parsed->get<"name">());
     }
 
     ruvia::task<ruvia::http_response> manual_if_bind(ruvia::buffered_context& c) {
@@ -492,7 +509,7 @@ public:
         if (!parsed) {
             co_return ruvia::response::error(parsed.error().view());
         }
-        co_return ruvia::response::text(parsed->has_value() ? (**parsed).get<"name">().view() : "skipped");
+        co_return ruvia::response::text(parsed->has_value() ? (**parsed).get<"name">() : std::string("skipped"));
     }
 
     ruvia::task<ruvia::http_response> manual_fields_bind(ruvia::buffered_context& c) {
@@ -507,13 +524,14 @@ public:
         if (!in_if) {
             co_return ruvia::response::error(in_if.error().view());
         }
-        const std::string suffix = in_if->has_value() ? std::string((**in_if).get<"name">().view()) : std::string("skipped");
-        co_return ruvia::response::text(std::string(p->get<"id">().view()) + ":" + std::string(q->get<"name">().view()) + ":" + std::string(h->get<"client">().view()) + ":" + std::string(ck->get<"theme">().view()) + ":" + suffix);
+        // When read_input_if skips an unmatched Content-Type, the request body must remain unread.
+        const std::string suffix = in_if->has_value() ? (**in_if).get<"name">() : std::string("skipped:").append(co_await c.body().read_text());
+        co_return ruvia::response::text(p->get<"id">() + ":" + q->get<"name">() + ":" + h->get<"client">() + ":" + ck->get<"theme">() + ":" + suffix);
     }
 };
 
 void body_model_routes(ruvia::routes& r) {
-    r.post("/auto", &body_model_controller::auto_bind, ruvia::body_model<body_model_payload, reject_unknown, status::unprocessable_content>{});
+    r.post("/auto", &body_model_controller::auto_bind, ruvia::body_model<body_model_payload, reject_unknown_body, status::unprocessable_content>{});
     r.post("/manual", &body_model_controller::manual_bind);
     r.post("/manual-if", &body_model_controller::manual_if_bind);
     r.post("/manual-fields/:id", &body_model_controller::manual_fields_bind);
@@ -528,7 +546,7 @@ TEST(Ruvia, body_model_and_read_body_model_dispatch_json_and_form_without_mixing
     expect_err(app.dispatch(test_request::post("/auto").body("name=Bob", "text/plain")), status::unsupported_media_type, "unsupported_media_type");
     // Query parameters are never merged into body_model.
     expect_err(app.dispatch(test_request::post("/auto?name=FromQuery")), status::unsupported_media_type, "unsupported_media_type");
-    expect_err(app.dispatch(test_request::post("/auto?name=FromQuery").json("")), status::bad_request, "invalid json body");
+    expect_err(app.dispatch(test_request::post("/auto?name=FromQuery").json("")), status::bad_request, "invalid JSON");
     expect_err(app.dispatch(test_request::post("/auto?name=FromQuery").json(R"({})")), status::unprocessable_content, "required");
     expect_err(app.dispatch(test_request::post("/auto").json(R"({"name":"Alice","extra":1})")), status::unprocessable_content, "unknown_field");
 
@@ -543,7 +561,7 @@ TEST(Ruvia, body_model_and_read_body_model_dispatch_json_and_form_without_mixing
     expect_ok(app.dispatch(test_request::post("/manual-if").body("raw", "text/plain")), "skipped");
 
     // Imperative read_query / read_params / read_headers / read_cookies / read_input_if.
-    expect_ok(app.dispatch(test_request::post("/manual-fields/u42?name=QName").set_header("X-Api-Client", "sdk").cookie("theme", "dark").body("raw", "text/plain")), "u42:QName:sdk:dark:skipped");
+    expect_ok(app.dispatch(test_request::post("/manual-fields/u42?name=QName").set_header("X-Api-Client", "sdk").cookie("theme", "dark").body("untouched-raw", "text/plain")), "u42:QName:sdk:dark:skipped:untouched-raw");
     expect_ok(app.dispatch(test_request::post("/manual-fields/u42?name=QName").set_header("X-Api-Client", "sdk").cookie("theme", "dark")), "u42:QName:sdk:dark:QName");
     expect_ok(app.dispatch(test_request::post("/manual-fields/u42?name=QName").set_header("X-Api-Client", "sdk").cookie("theme", "dark").json(R"({"name":"BodyName"})")), "u42:QName:sdk:dark:BodyName");
 }

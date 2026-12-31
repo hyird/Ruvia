@@ -3,6 +3,7 @@
 #ifdef RUVIA_ENABLE_DATABASE
 
 #include <array>
+#include <bitset>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -20,10 +21,11 @@
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
+#include "ruvia/data_common.h"
 #include "ruvia/db_expr.h"
 #include "ruvia/db_result.h"
-#include "ruvia/entity_storage.h"
 #include "ruvia/fixed_string.h"
+#include "ruvia/model_containers.h"
 #include "ruvia/model_scalars.h"
 #include "ruvia/model_schema.h"
 
@@ -50,11 +52,6 @@ struct db_table_option final {
 // Field-level DB column options (usable inside RUVIA_REQUIRED_FIELD / RUVIA_OPTIONAL_FIELD).
 struct db_column_identity_option final {
     using ruvia_model_option_marker_type = void;
-};
-
-struct db_column_read_only_option final {
-    using ruvia_model_option_marker_type = void;
-    using ruvia_read_only_option_marker_type = void;
 };
 
 struct db_column_create_date_option final {
@@ -119,7 +116,6 @@ struct db_column_default_option final {
 template <db_generated_type generated_value>
 struct db_column_generated_option final {
     using ruvia_model_option_marker_type = void;
-    using ruvia_read_only_option_marker_type = void;
     using ruvia_db_generated_marker_type = void;
     static constexpr db_generated_type value = generated_value;
 };
@@ -186,7 +182,7 @@ struct db_relation_slot final {
     enum class state_type : unsigned char { unset,
         null,
         value };
-    using stored_type = std::conditional_t<collection, entity_rows<t_type>, t_type>;
+    using stored_type = std::conditional_t<collection, model_array<t_type>, t_type>;
     using pointer = std::unique_ptr<stored_type>;
 
     db_relation_slot() noexcept = default;
@@ -201,6 +197,13 @@ struct db_relation_slot final {
             value_ = std::move(other.value_);
         }
         return *this;
+    }
+
+    [[nodiscard]] bool owns_model_address(const void* address) const noexcept {
+        if (!value_) {
+            return false;
+        }
+        return address_within_range(address, value_.get(), sizeof(stored_type)) || model_move_guard::owns(*value_, address);
     }
 
     [[nodiscard]] db_relation_slot clone() const {
@@ -250,6 +253,16 @@ struct db_relation_slot final {
         auto taken = std::move(*value_);
         reset();
         return taken;
+    }
+
+    [[nodiscard]] std::optional<stored_type> try_take() && {
+        if (state_ != state_type::value) {
+            reset();
+            return std::nullopt;
+        }
+        auto taken = std::move(*value_);
+        reset();
+        return std::optional<stored_type>(std::in_place, std::move(taken));
     }
 
     [[nodiscard]] stored_type& emplace() & {
@@ -400,6 +413,7 @@ namespace detail {
 template <typename t_type>
 struct is_db_array : std::false_type {};
 template <typename element_type>
+    requires(!std::same_as<element_type, std::byte>)
 struct is_db_array<std::vector<element_type>> : std::true_type {
     using value_type = element_type;
 };
@@ -427,9 +441,9 @@ consteval db_data_type infer_db_entity_data_type() noexcept {
         return db_data_type::real;
     } else if constexpr (std::same_as<t_type, double>) {
         return db_data_type::double_;
-    } else if constexpr (std::same_as<t_type, std::string> || std::same_as<t_type, model_string> || enum_model<t_type>) {
+    } else if constexpr (std::same_as<t_type, std::string> || enum_model<t_type>) {
         return db_data_type::text;
-    } else if constexpr (std::same_as<t_type, model_bytes>) {
+    } else if constexpr (std::same_as<t_type, std::vector<std::byte>>) {
         return db_data_type::bytea;
     } else if constexpr (std::same_as<t_type, uuid>) {
         return db_data_type::uuid;
@@ -574,7 +588,7 @@ consteval auto build_db_column_options_from_pack() noexcept {
     out.primary_key_ = (std::same_as<opts, field_primary_key> || ... || false);
     out.identity_ = (std::same_as<opts, db_column_identity_option> || ... || false);
     out.nullable_ = (std::same_as<opts, field_nullable> || ... || false);
-    out.read_only_ = (std::same_as<opts, db_column_read_only_option> || ... || false);
+    out.read_only_ = (std::same_as<opts, field_read_only> || ... || false);
     out.create_date_ = (std::same_as<opts, db_column_create_date_option> || ... || false);
     out.update_date_ = (std::same_as<opts, db_column_update_date_option> || ... || false);
     out.delete_date_ = (std::same_as<opts, db_column_delete_date_option> || ... || false);
@@ -611,7 +625,7 @@ struct db_model_column final {
     using value_type = typename field_desc::value_type;
     static constexpr auto options = build_db_column_options_helper<typename field_desc::options_type::all_options_tuple>::value;
     static constexpr db_data_type data_type = options.data_type_ == db_data_type::inferred ? db_entity_type_traits<value_type>::data_type : options.data_type_;
-    static constexpr bool is_valid = db_mapped_value<value_type> && !is_optional<value_type>::value && valid_db_column_options<value_type>(options);
+    static constexpr bool is_valid = db_mapped_value<value_type> && !is_optional_v<value_type> && valid_db_column_options<value_type>(options);
 };
 
 template <typename schema_type>
@@ -1002,15 +1016,100 @@ struct borrowed_db_column final {
     using value_type = entity_in_value_type<typename column::value_type>;
 };
 
+template <typename... columns>
+class borrowed_tuple_row final {
+    static constexpr std::size_t column_count = sizeof...(columns);
+    using columns_tuple = std::tuple<columns...>;
+    using values_tuple = std::tuple<std::optional<typename columns::value_type>...>;
+
+    template <fixed_string name>
+    static consteval std::size_t column_index() {
+        constexpr auto index = descriptor_index<columns_tuple, name>();
+        static_assert(index < column_count, "unknown projection column");
+        return index;
+    }
+
+    template <fixed_string name>
+    using field_value_type = typename std::tuple_element_t<column_index<name>(), columns_tuple>::value_type;
+
+public:
+    using columns_type = columns_tuple;
+
+    borrowed_tuple_row() = default;
+    borrowed_tuple_row(const borrowed_tuple_row&) = delete;
+    borrowed_tuple_row& operator=(const borrowed_tuple_row&) = delete;
+
+    template <fixed_string name>
+    [[nodiscard]] bool is_present() const noexcept {
+        return present_[column_index<name>()];
+    }
+
+    template <fixed_string name>
+    [[nodiscard]] bool is_null() const noexcept {
+        return null_[column_index<name>()];
+    }
+
+    template <fixed_string name>
+    [[nodiscard]] bool has_value() const noexcept {
+        return std::get<column_index<name>()>(values_).has_value();
+    }
+
+    template <fixed_string name>
+    [[nodiscard]] const field_value_type<name>& get() const& RUVIA_LIFETIMEBOUND {
+        constexpr auto idx = column_index<name>();
+        const auto& slot = std::get<idx>(values_);
+        if (!present_[idx]) {
+            throw std::logic_error("projection column is not loaded");
+        }
+        if (null_[idx] || !slot.has_value()) {
+            throw std::logic_error("projection column is null");
+        }
+        return *slot;
+    }
+    template <fixed_string name>
+    const field_value_type<name>& get() const&& = delete;
+
+    template <fixed_string name>
+    [[nodiscard]] const field_value_type<name>* try_get() const& noexcept RUVIA_LIFETIMEBOUND {
+        const auto& slot = std::get<column_index<name>()>(values_);
+        return slot.has_value() ? std::addressof(*slot) : nullptr;
+    }
+    template <fixed_string name>
+    const field_value_type<name>* try_get() const&& = delete;
+
+    template <fixed_string name>
+    void set(field_value_type<name> value) {
+        constexpr auto idx = column_index<name>();
+        std::get<idx>(values_).emplace(std::move(value));
+        present_[idx] = true;
+        null_[idx] = false;
+    }
+
+    template <fixed_string name>
+    void set_null() noexcept
+        requires(std::tuple_element_t<column_index<name>(), columns_tuple>::options.nullable_)
+    {
+        constexpr auto idx = column_index<name>();
+        std::get<idx>(values_).reset();
+        present_[idx] = true;
+        null_[idx] = true;
+    }
+
+private:
+    values_tuple values_{};
+    std::bitset<column_count> present_{};
+    std::bitset<column_count> null_{};
+};
+
 template <typename columns>
 struct borrowed_projection_storage;
 
 template <typename... columns>
-    requires((text_scalar<typename columns::value_type> && !std::same_as<typename columns::value_type, model_bytes> &&
+    requires((text_scalar<typename columns::value_type> && !std::same_as<typename columns::value_type, std::vector<std::byte>> &&
                  !std::same_as<typename columns::value_type, long double>) &&
         ...)
 struct borrowed_projection_storage<std::tuple<columns...>> final {
-    using type = entity_value_storage<borrowed_db_column<columns>...>;
+    using type = borrowed_tuple_row<borrowed_db_column<columns>...>;
 };
 
 template <typename projection_type>
@@ -1021,25 +1120,53 @@ using borrowed_projection_storage_t = typename borrowed_projection_storage<db_mo
 // No clone(), get_or(), move or mutation can escape the synchronous callback.
 template <db_projection projection_type>
     requires requires { typename detail::borrowed_projection_storage_t<projection_type>; }
-class db_projection_view<projection_type> final : private entity_owner<db_projection_view<projection_type>, detail::borrowed_projection_storage_t<projection_type>> {
-    using owner = entity_owner<db_projection_view, detail::borrowed_projection_storage_t<projection_type>>;
+class db_projection_view<projection_type> final {
+    using storage_type = detail::borrowed_projection_storage_t<projection_type>;
     friend class db_rows;
+
     db_projection_view() = default;
 
 public:
-    using owner::get;
-    using owner::has_value;
-    using owner::is_null;
-    using owner::try_get;
-    using typename owner::columns_type;
+    using columns_type = typename storage_type::columns_type;
 
     db_projection_view(const db_projection_view&) = delete;
     db_projection_view& operator=(const db_projection_view&) = delete;
+
+    template <fixed_string name>
+    [[nodiscard]] bool is_present() const noexcept {
+        return storage_.template is_present<name>();
+    }
+
+    template <fixed_string name>
+    [[nodiscard]] bool is_null() const noexcept {
+        return storage_.template is_null<name>();
+    }
+
+    template <fixed_string name>
+    [[nodiscard]] bool has_value() const noexcept {
+        return storage_.template has_value<name>();
+    }
+
+    template <fixed_string name>
+    [[nodiscard]] const auto& get() const& RUVIA_LIFETIMEBOUND {
+        return storage_.template get<name>();
+    }
+    template <fixed_string name>
+    const auto& get() const&& = delete;
+
+    template <fixed_string name>
+    [[nodiscard]] const auto* try_get() const& noexcept RUVIA_LIFETIMEBOUND {
+        return storage_.template try_get<name>();
+    }
+    template <fixed_string name>
+    const auto* try_get() const&& = delete;
+
+private:
+    storage_type storage_;
 };
 
 #define RUVIA_DB_TABLE(table) ::ruvia::db_table_option<::ruvia::fixed_string{table}>
 #define RUVIA_IDENTITY ::ruvia::db_column_identity_option
-#define RUVIA_READ_ONLY ::ruvia::db_column_read_only_option
 #define RUVIA_CREATE_DATE ::ruvia::db_column_create_date_option
 #define RUVIA_UPDATE_DATE ::ruvia::db_column_update_date_option
 #define RUVIA_DELETE_DATE ::ruvia::db_column_delete_date_option

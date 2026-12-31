@@ -41,8 +41,8 @@ using namespace ruvia;
 RUVIA_MODEL(page_item_entity,
     RUVIA_DB_TABLE("ruvia_page_items"),
     RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK),
-    RUVIA_REQUIRED_FIELD(title, model_string),
-    RUVIA_REQUIRED_FIELD(note, model_string, RUVIA_NULLABLE));
+    RUVIA_REQUIRED_FIELD(title, std::string),
+    RUVIA_REQUIRED_FIELD(note, std::string, RUVIA_NULLABLE));
 
 TEST(NewSqlCapabilities, SchemaMediumLongTextAndMariaDbTableOptions) {
     db_table_definition table;
@@ -139,23 +139,23 @@ struct hop_article_entity;
 struct hop_org_entity final : model_base<hop_org_entity,
                                   RUVIA_DB_TABLE("orgs"),
                                   RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK),
-                                  RUVIA_REQUIRED_FIELD(name, model_string),
-                                  RUVIA_REQUIRED_FIELD(deleted_at, model_string, RUVIA_NULLABLE, RUVIA_DELETE_DATE)> {};
+                                  RUVIA_REQUIRED_FIELD(name, std::string),
+                                  RUVIA_REQUIRED_FIELD(deleted_at, std::string, RUVIA_NULLABLE, RUVIA_DELETE_DATE)> {};
 
 struct hop_author_entity final : model_base<hop_author_entity,
                                      RUVIA_DB_TABLE("authors"),
                                      RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK),
                                      RUVIA_REQUIRED_FIELD(org_id, std::int64_t),
-                                     RUVIA_REQUIRED_FIELD(deleted_at, model_string, RUVIA_NULLABLE, RUVIA_DELETE_DATE),
+                                     RUVIA_REQUIRED_FIELD(deleted_at, std::string, RUVIA_NULLABLE, RUVIA_DELETE_DATE),
                                      db_many_to_one<"org", hop_org_entity, db_join_column<"org_id", "id">>> {};
 
 struct hop_article_entity final : model_base<hop_article_entity,
                                       RUVIA_DB_TABLE("articles"),
                                       RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK),
                                       RUVIA_REQUIRED_FIELD(author_id, std::int64_t),
-                                      RUVIA_REQUIRED_FIELD(title, model_string),
+                                      RUVIA_REQUIRED_FIELD(title, std::string),
                                       RUVIA_REQUIRED_FIELD(revision, std::int64_t, RUVIA_VERSION),
-                                      RUVIA_REQUIRED_FIELD(deleted_at, model_string, RUVIA_NULLABLE, RUVIA_DELETE_DATE),
+                                      RUVIA_REQUIRED_FIELD(deleted_at, std::string, RUVIA_NULLABLE, RUVIA_DELETE_DATE),
                                       db_many_to_one<"author", hop_author_entity, db_join_column<"author_id", "id">>> {};
 
 TEST(NewSqlCapabilities, OptimisticLockSoftDeleteCteHydrationAndMultiHopJoinCompilation) {

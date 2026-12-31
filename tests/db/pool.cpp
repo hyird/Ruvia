@@ -809,7 +809,7 @@ TEST(Ruvia, db_host_install_bind_clear_multi_alias_and_owned_value_contracts) {
         co_return;
     });
     const auto os = db_value::owned(std::string(64, 'z'));
-    const auto ob = db_value::owned(model_bytes(std::vector<std::byte>{std::byte{0xde}, std::byte{0xad}, std::byte{0xbe}, std::byte{0xef}}));
+    const auto ob = db_value::owned(std::vector<std::byte>{std::byte{0xde}, std::byte{0xad}, std::byte{0xbe}, std::byte{0xef}});
     EXPECT_TRUE(os.type() == db_value_type::string && os.text() == std::string(64, 'z') && ob.type() == db_value_type::bytes && ob.bytes().size() == 4U);
     {
         test_app app;

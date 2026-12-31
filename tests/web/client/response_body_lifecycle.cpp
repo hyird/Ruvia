@@ -409,15 +409,15 @@ TEST(Ruvia, http1_response_storage_and_cold_collectors_survive_client_and_expire
         [](ruvia::http_client_config&) {},
         [&](ruvia::http_client& client) -> ruvia::task<void> {
         std::optional response(unwrap_client(co_await client.executor().get("/json").send()));
-        auto cold = response->json<ruvia::model_string>(text.size());
+        auto cold = response->json<std::string>(text.size());
         auto moved = std::move(*response);
         response.emplace(std::move(moved));
         auto parsed = unwrap_client(co_await std::move(cold));
-        auto expired = response->json<ruvia::model_string>();
+        auto expired = response->json<std::string>();
         response.reset();
         EXPECT_TRUE(co_await throws_on_await<std::logic_error>(std::move(expired)));
         co_await client.shutdown();
-        EXPECT_EQ(parsed.value().view(), payload);
+        EXPECT_EQ(parsed.value(), payload);
     },
         {.result_budget_ = {.max_retained_bytes_ = text.size()}});
 }
@@ -456,8 +456,8 @@ TEST(Ruvia, http_client_heads_utf8_connect_error_and_incomplete_shutdown_error) 
         }(io, loop, message);
     });
     EXPECT_FALSE(message.empty());
-    const auto parsed_msg = std::move(ruvia::parse_json<ruvia::model_string>('"' + message + '"')).value();
-    EXPECT_EQ(parsed_msg.view(), message);
+    const auto parsed_msg = std::move(ruvia::parse_json<std::string>('"' + message + '"')).value();
+    EXPECT_EQ(parsed_msg, message);
 
     // 3. Shutdown keeps incomplete response error observable.
     const auto encoded = large_gzip_response_body();
@@ -544,10 +544,10 @@ TEST(Ruvia, client_result_budget_tracks_bytes_json_moves_and_teardown) {
         [](ruvia::http_client_config&) {},
         [input](ruvia::http_client& client) -> ruvia::task<void> {
         auto j_resp = unwrap_client(co_await client.executor().get("/json").send());
-        std::optional json(unwrap_client(co_await j_resp.json<ruvia::model_string>()));
+        std::optional json(unwrap_client(co_await j_resp.json<std::string>()));
         auto t_resp = unwrap_client(co_await client.executor().get("/text").send());
         EXPECT_EQ(co_await client_error_code(t_resp.bytes()), ruvia::make_error_code(ruvia::http_client_errc::result_budget_exceeded));
-        EXPECT_EQ(json->value().view(), "abc");
+        EXPECT_EQ(json->value(), "abc");
         json.reset();
         auto body = unwrap_client(co_await t_resp.bytes());
         std::optional moved(std::move(body));

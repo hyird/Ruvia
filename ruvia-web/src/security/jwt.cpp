@@ -1179,7 +1179,7 @@ struct jwt_auth_state final {
             }
             challenge_.append(" realm=\"").append(config_.realm_).push_back('"');
         }
-        validate_model_parse_options(config_.parse_options_);
+        validate_model_parse_limits(config_.parse_options_.limits_);
         std::vector<jwt_verification_key> keys;
         keys.reserve(config_.keys_.size());
         for (const auto& key : config_.keys_) {

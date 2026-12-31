@@ -43,9 +43,9 @@
 namespace ruvia::examples::sql_core_example {
 using namespace ruvia;
 
-RUVIA_MODEL(device, RUVIA_DB_TABLE("orm_demo_device"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, model_string));
+RUVIA_MODEL(device, RUVIA_DB_TABLE("orm_demo_device"), RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, std::string));
 #ifdef RUVIA_ENABLE_REDIS
-RUVIA_MODEL(cached_device, RUVIA_REDIS_PREFIX("devices"), RUVIA_REQUIRED_FIELD(id, model_string, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, model_string));
+RUVIA_MODEL(cached_device, RUVIA_REDIS_PREFIX("devices"), RUVIA_REQUIRED_FIELD(id, std::string, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, std::string));
 #endif
 
 db_driver configured_driver(std::optional<std::string_view> name) {

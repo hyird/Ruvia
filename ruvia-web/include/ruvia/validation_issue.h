@@ -85,20 +85,51 @@ private:
 
 using borrowed_validation_issues = borrowed_span<validation_issue>;
 
-struct model_parse_options final {
+struct model_parse_limits final {
     std::size_t max_array_elements_{64 * 1024};
     std::size_t max_representation_bytes_{16 * 1024 * 1024};
     std::size_t max_scanned_tokens_{512 * 1024};
     bool reject_unknown_fields_{false};
+
+    [[nodiscard]] friend constexpr bool operator==(const model_parse_limits&, const model_parse_limits&) noexcept = default;
+};
+
+struct json_parse_options final {
+    model_parse_limits limits_{};
     // Reject duplicate decoded member names at any depth in dynamic JSON,
     // including json_value/json_object fields extracted from a looser token.
     bool reject_duplicate_keys_{false};
     // Opt-in safe scalar coercion between string, bool, and numbers during JSON
     // model parsing (invalid conversions still fail with invalid_type).
     bool coerce_scalars_{false};
+
+    [[nodiscard]] friend constexpr bool operator==(const json_parse_options&, const json_parse_options&) noexcept = default;
+};
+
+struct form_parse_options final {
+    model_parse_limits limits_{};
     // Opt-in qs/PHP/Express bracket-notation decoding for URL-encoded forms and
     // query fields (e.g. `filter[0][key]=email`, `ids[]=1`, `tls[sni]=a.com`).
     bool bracket_notation_{false};
+
+    [[nodiscard]] friend constexpr bool operator==(const form_parse_options&, const form_parse_options&) noexcept = default;
+};
+
+struct body_parse_options final {
+    model_parse_limits limits_{};
+    bool reject_duplicate_keys_{false};
+    bool coerce_scalars_{false};
+    bool bracket_notation_{false};
+
+    [[nodiscard]] constexpr json_parse_options json_options() const noexcept {
+        return {.limits_ = limits_, .reject_duplicate_keys_ = reject_duplicate_keys_, .coerce_scalars_ = coerce_scalars_};
+    }
+
+    [[nodiscard]] constexpr form_parse_options form_options() const noexcept {
+        return {.limits_ = limits_, .bracket_notation_ = bracket_notation_};
+    }
+
+    [[nodiscard]] friend constexpr bool operator==(const body_parse_options&, const body_parse_options&) noexcept = default;
 };
 
 class model_parse_error final {
@@ -189,16 +220,29 @@ template <form_serializable value_type>
     }
 }
 
-void validate_model_parse_options(const model_parse_options& options);
+void validate_model_parse_limits(const model_parse_limits& limits);
+
+[[nodiscard]] constexpr const model_parse_limits& extract_parse_limits(const model_parse_limits& limits) noexcept {
+    return limits;
+}
+[[nodiscard]] constexpr const model_parse_limits& extract_parse_limits(const json_parse_options& options) noexcept {
+    return options.limits_;
+}
+[[nodiscard]] constexpr const model_parse_limits& extract_parse_limits(const form_parse_options& options) noexcept {
+    return options.limits_;
+}
+[[nodiscard]] constexpr const model_parse_limits& extract_parse_limits(const body_parse_options& options) noexcept {
+    return options.limits_;
+}
 
 template <json_parsable value_type>
-[[nodiscard]] tl::expected<value_type, model_parse_error> parse_json_value_with_options(std::string_view text, model_parse_options options = {}) {
+[[nodiscard]] tl::expected<value_type, model_parse_error> parse_json_value_with_options(std::string_view text, json_parse_options options = {}) {
     if constexpr (requires {
                       { json_model_codec<value_type>::parse(text, options) } -> std::same_as<tl::expected<value_type, model_parse_error>>;
                   }) {
         return json_model_codec<value_type>::parse(text, options);
     } else {
-        validate_model_parse_options(options);
+        validate_model_parse_limits(options.limits_);
         return json_model_codec<value_type>::parse(text);
     }
 }

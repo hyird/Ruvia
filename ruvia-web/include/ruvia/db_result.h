@@ -24,10 +24,11 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/data_common.h"
 #include "ruvia/db_config.h"
 #include "ruvia/decimal_text.h"
-#include "ruvia/entity_storage.h"
 #include "ruvia/lifetimebound.h"
+#include "ruvia/model_containers.h"
 #include "ruvia/model_scalars.h"
 
 namespace ruvia {
@@ -228,7 +229,11 @@ struct db_mapped_value_traits : std::bool_constant<text_scalar<t_type> && !std::
 template <typename t_type, bool allow_array>
 struct db_mapped_value_traits<std::optional<t_type>, allow_array> : db_mapped_value_traits<t_type, allow_array> {};
 
+template <bool allow_array>
+struct db_mapped_value_traits<std::vector<std::byte>, allow_array> : std::true_type {};
+
 template <typename t_type, bool allow_array>
+    requires(!std::same_as<t_type, std::byte>)
 struct db_mapped_value_traits<std::vector<t_type>, allow_array> : std::bool_constant<allow_array && db_mapped_value_traits<t_type, false>::value> {};
 
 template <typename t_type, bool allow_array>
@@ -238,8 +243,8 @@ struct db_mapped_value_traits<t_type, allow_array> : std::bool_constant<allow_ar
 }  // namespace detail
 
 // Mapped SQL values own their text/bytes independently of db_rows: numbers, bool,
-// std::string, ruvia::model_string, ruvia::model_bytes, uuid, decimal, dates/timestamps,
-// RUVIA_ENUM, and one-dimensional std::vector values.
+// std::string, std::vector<std::byte>, uuid, decimal, dates/timestamps,
+// RUVIA_ENUM, and one-dimensional std::vector / model_array values.
 // Optional wrappers preserve ownership, including nullable array elements;
 // borrowed views, references, and nested arrays are not mapped value types.
 template <typename t_type>
@@ -256,7 +261,7 @@ private:
         double,
         bool,
         borrowed_bytes,
-        ruvia::model_bytes,
+        std::vector<std::byte>,
         ::ruvia::civil_date,
         ::ruvia::utc_microseconds,
         ::ruvia::uuid,
@@ -277,9 +282,6 @@ public:
     db_value(const std::basic_string<char, traits_type, allocator_type>&&) = delete;
 
     db_value(byte_view value) noexcept;
-    db_value(const ruvia::model_bytes& value) noexcept;
-    db_value(ruvia::model_bytes&&) = delete;
-    db_value(const ruvia::model_bytes&&) = delete;
 
     template <typename allocator_type>
     db_value(const std::vector<std::byte, allocator_type>& value) noexcept :
@@ -324,28 +326,23 @@ public:
     [[nodiscard]] static db_value owned(std::string value) noexcept {
         return db_value(std::in_place_type<std::string>, std::move(value));
     }
-    [[nodiscard]] static db_value owned(model_string value) noexcept {
-        return db_value(std::in_place_type<std::string>, std::move(value).take_string());
-    }
     [[nodiscard]] static db_value owned(std::string_view value) {
         return db_value(std::in_place_type<std::string>, std::string(value));
     }
     [[nodiscard]] static db_value owned(const char* value) {
         return value == nullptr ? db_value(nullptr) : db_value(std::in_place_type<std::string>, std::string(value));
     }
-    [[nodiscard]] static db_value owned(ruvia::model_bytes value) noexcept {
-        return db_value(std::in_place_type<ruvia::model_bytes>, std::move(value));
-    }
     template <typename allocator_type>
     [[nodiscard]] static db_value owned(std::vector<std::byte, allocator_type> value) {
         if constexpr (std::same_as<allocator_type, std::allocator<std::byte>>) {
-            return db_value(std::in_place_type<ruvia::model_bytes>, ruvia::model_bytes(std::move(value)));
+            return db_value(std::in_place_type<std::vector<std::byte>>, std::move(value));
         } else {
-            return db_value(std::in_place_type<ruvia::model_bytes>, ruvia::model_bytes(byte_view(value)));
+            const byte_view bytes(value);
+            return db_value(std::in_place_type<std::vector<std::byte>>, std::vector<std::byte>(bytes.begin(), bytes.end()));
         }
     }
     [[nodiscard]] static db_value owned(byte_view value) {
-        return db_value(std::in_place_type<ruvia::model_bytes>, ruvia::model_bytes(value));
+        return db_value(std::in_place_type<std::vector<std::byte>>, std::vector<std::byte>(value.begin(), value.end()));
     }
     [[nodiscard]] static inline db_value owned(db_value value);
 
@@ -361,7 +358,7 @@ public:
     [[nodiscard]] inline std::string take_text() &&;
     [[nodiscard]] byte_view bytes() const& RUVIA_LIFETIMEBOUND;
     byte_view bytes() const&& = delete;
-    [[nodiscard]] inline ruvia::model_bytes take_bytes() &&;
+    [[nodiscard]] inline std::vector<std::byte> take_bytes() &&;
     [[nodiscard]] std::int64_t signed_value() const;
     [[nodiscard]] std::uint64_t unsigned_value() const;
     [[nodiscard]] double double_value() const;
@@ -377,7 +374,7 @@ private:
     // Tagged so they never compete with the public borrowing constructors: an
     // owning lvalue argument still borrows through string_view / byte_view.
     db_value(std::in_place_type_t<std::string>, std::string value) noexcept;
-    db_value(std::in_place_type_t<ruvia::model_bytes>, ruvia::model_bytes value) noexcept;
+    db_value(std::in_place_type_t<std::vector<std::byte>>, std::vector<std::byte> value) noexcept;
 
     template <typename t_type>
     [[nodiscard]] static storage_type make_integer_storage(t_type value) noexcept {
@@ -408,8 +405,8 @@ struct db_value_access final {
         return db_value(std::in_place_type<std::string>, std::move(value));
     }
 
-    [[nodiscard]] static db_value owned_bytes(ruvia::model_bytes value) {
-        return db_value(std::in_place_type<ruvia::model_bytes>, std::move(value));
+    [[nodiscard]] static db_value owned_bytes(std::vector<std::byte> value) {
+        return db_value(std::in_place_type<std::vector<std::byte>>, std::move(value));
     }
 
     [[nodiscard]] static db_value own(db_value&& value) {
@@ -417,7 +414,8 @@ struct db_value_access final {
             return owned_string(std::string(borrowed->view()));
         }
         if (const auto* borrowed = std::get_if<borrowed_bytes>(&value.storage_)) {
-            return owned_bytes(ruvia::model_bytes(borrowed->view()));
+            const auto span = borrowed->view();
+            return owned_bytes(std::vector<std::byte>(span.begin(), span.end()));
         }
         return std::move(value);
     }
@@ -431,13 +429,14 @@ struct db_value_access final {
         return std::string(std::get<borrowed_text>(value.storage_).view());
     }
 
-    [[nodiscard]] static ruvia::model_bytes take_bytes(db_value&& value) {
-        if (auto* owned = std::get_if<ruvia::model_bytes>(&value.storage_)) {
+    [[nodiscard]] static std::vector<std::byte> take_bytes(db_value&& value) {
+        if (auto* owned = std::get_if<std::vector<std::byte>>(&value.storage_)) {
             auto result_value = std::move(*owned);
             value.storage_.template emplace<std::monostate>();
             return result_value;
         }
-        return ruvia::model_bytes(std::get<borrowed_bytes>(value.storage_).view());
+        const auto span = std::get<borrowed_bytes>(value.storage_).view();
+        return std::vector<std::byte>(span.begin(), span.end());
     }
 
     // Prepared statement parameters own their text and bytes. Requiring those
@@ -448,7 +447,7 @@ struct db_value_access final {
     static const std::string& owned_text(const db_value&&) = delete;
 
     [[nodiscard]] static byte_view owned_byte_span(const db_value& value) {
-        return std::get<ruvia::model_bytes>(value.storage_).view();
+        return byte_view(std::get<std::vector<std::byte>>(value.storage_));
     }
     static byte_view owned_byte_span(const db_value&&) = delete;
 };
@@ -459,14 +458,8 @@ inline constexpr bool db_owning_char_string = false;
 template <typename traits_type, typename allocator_type>
 inline constexpr bool db_owning_char_string<std::basic_string<char, traits_type, allocator_type>> = true;
 
-template <>
-inline constexpr bool db_owning_char_string<model_string> = true;
-
 template <typename t_type>
 inline constexpr bool db_owning_byte_buffer = false;
-
-template <>
-inline constexpr bool db_owning_byte_buffer<ruvia::model_bytes> = true;
 
 template <typename allocator_type>
 inline constexpr bool db_owning_byte_buffer<std::vector<std::byte, allocator_type>> = true;
@@ -493,12 +486,8 @@ template <typename param_type>
 [[nodiscard]] db_value make_immediate_db_parameter(param_type&& param) {
     if constexpr (std::same_as<param_type&&, std::string&&>) {
         return db_value_access::owned_string(std::move(param));
-    } else if constexpr (std::same_as<param_type&&, model_string&&>) {
-        return db_value_access::owned_string(std::move(param).take_string());
-    } else if constexpr (std::same_as<param_type&&, ruvia::model_bytes&&>) {
-        return db_value_access::owned_bytes(std::move(param));
     } else if constexpr (std::same_as<param_type&&, std::vector<std::byte>&&>) {
-        return db_value_access::owned_bytes(ruvia::model_bytes(std::move(param)));
+        return db_value_access::owned_bytes(std::move(param));
     } else if constexpr (std::same_as<param_type&&, db_value&&>) {
         return db_value_access::own(std::move(param));
     } else if constexpr (std::same_as<std::remove_cvref_t<param_type>, db_value>) {
@@ -528,7 +517,7 @@ inline std::string db_value::take_text() && {
     return detail::db_value_access::take_text(std::move(*this));
 }
 
-inline ruvia::model_bytes db_value::take_bytes() && {
+inline std::vector<std::byte> db_value::take_bytes() && {
     return detail::db_value_access::take_bytes(std::move(*this));
 }
 
@@ -628,7 +617,7 @@ struct db_field_decoder final {
     [[nodiscard]] static tl::expected<std::optional<double>, conversion_error> to_double(const db_field& field);
     [[nodiscard]] static tl::expected<std::optional<std::string>, conversion_error> to_string(const db_field& field);
     [[nodiscard]] static tl::expected<std::optional<std::string_view>, conversion_error> to_string_view(const db_field& field);
-    [[nodiscard]] static tl::expected<std::optional<ruvia::model_bytes>, conversion_error> to_bytes(const db_field& field);
+    [[nodiscard]] static tl::expected<std::optional<std::vector<std::byte>>, conversion_error> to_bytes(const db_field& field);
     [[nodiscard]] static tl::expected<std::optional<byte_view>, conversion_error> to_byte_view(const db_field& field);
     [[nodiscard]] static tl::expected<std::optional<civil_date>, conversion_error> to_civil_date(const db_field& field);
     [[nodiscard]] static tl::expected<std::optional<utc_microseconds>, conversion_error> to_utc_microseconds(const db_field& field);
@@ -693,18 +682,9 @@ inline tl::expected<std::optional<t_type>, conversion_error> db_field::try_as() 
         return detail::db_field_decoder::to_double(*this);
     } else if constexpr (std::same_as<value_type, std::string>) {
         return detail::db_field_decoder::to_string(*this);
-    } else if constexpr (std::same_as<value_type, model_string>) {
-        auto parsed = detail::db_field_decoder::to_string(*this);
-        if (!parsed) {
-            return tl::unexpected(parsed.error());
-        }
-        if (!*parsed) {
-            return result_type(tl::in_place, std::nullopt);
-        }
-        return result_type(tl::in_place, std::in_place, model_string(std::move(**parsed)));
     } else if constexpr (std::same_as<value_type, std::string_view>) {
         return detail::db_field_decoder::to_string_view(*this);
-    } else if constexpr (std::same_as<value_type, ruvia::model_bytes>) {
+    } else if constexpr (std::same_as<value_type, std::vector<std::byte>>) {
         return detail::db_field_decoder::to_bytes(*this);
     } else if constexpr (std::same_as<value_type, byte_view>) {
         return detail::db_field_decoder::to_byte_view(*this);
@@ -1008,14 +988,14 @@ private:
 
 namespace detail {
 
-[[nodiscard]] model_bytes unescape_postgresql_bytea(std::string_view text);
+[[nodiscard]] std::vector<std::byte> unescape_postgresql_bytea(std::string_view text);
 
 // The public result objects stay backend-neutral. Concrete drivers populate
 // their contiguous storage through this internal access point.
 struct db_result_access final {
     template <typename entity_type>
-    [[nodiscard]] static entity_rows<entity_type> make_entity_rows(std::size_t size) {
-        entity_rows<entity_type> result;
+    [[nodiscard]] static model_array<entity_type> make_model_rows(std::size_t size) {
+        model_array<entity_type> result;
         result.reserve(size);
         return result;
     }

@@ -1,10 +1,9 @@
-#include "ruvia/entity_storage.h"
+#include "ruvia/data_common.h"
 
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>

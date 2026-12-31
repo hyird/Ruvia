@@ -37,7 +37,7 @@ struct request_label final {
     std::string_view name_;
 };
 
-RUVIA_MODEL(user_response, RUVIA_OPTIONAL_FIELD(id, model_string), RUVIA_OPTIONAL_FIELD(name, model_string), RUVIA_OPTIONAL_FIELD(active, bool));
+RUVIA_MODEL(user_response, RUVIA_OPTIONAL_FIELD(id, std::string), RUVIA_OPTIONAL_FIELD(name, std::string), RUVIA_OPTIONAL_FIELD(active, bool));
 
 class request_trace_middleware final {
 public:

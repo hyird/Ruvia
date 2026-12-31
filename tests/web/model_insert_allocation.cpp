@@ -112,18 +112,18 @@ TEST(Ruvia, model_array_failed_append_preserves_the_source_element_for_retry) {
             values.push_back(std::move(values.front()));
         },
             [&](const auto& values, bool) {
-            return values.back().view() == text;
+            return values.back() == text;
         });
     };
-    check.template operator()<ruvia::model_array<ruvia::model_string>>();
-    check.template operator()<ruvia::model_boxed_array<ruvia::model_string>>();
+    check.template operator()<ruvia::model_array<std::string>>();
+    check.template operator()<ruvia::model_boxed_array<std::string>>();
 }
 
 TEST(Ruvia, model_map_failed_insert_preserves_the_source_and_lookup_for_retry) {
     const std::string text(96, 'x');
     check_retry(
         [&] {
-        ruvia::model_map<ruvia::model_string> values;
+        ruvia::model_map<std::string> values;
         for (int i = 0; i < 8; ++i) {
             values.insert_or_assign(std::to_string(i), text);
         }
@@ -133,7 +133,7 @@ TEST(Ruvia, model_map_failed_insert_preserves_the_source_and_lookup_for_retry) {
         values.insert_or_assign("new", std::move(values.at("0")));
     },
         [&](const auto& values, bool inserted) {
-        return values.contains("new") == inserted && values.at(inserted ? "new" : "0").view() == text;
+        return values.contains("new") == inserted && values.at(inserted ? "new" : "0") == text;
     });
 }
 

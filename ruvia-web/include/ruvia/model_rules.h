@@ -421,7 +421,7 @@ template <typename t_type>
     }
 }
 
-// Text accepted by the standalone text rules: ruvia::model_string / ruvia::model_string_view fields or any value viewable as std::string_view.
+// Text accepted by the standalone text rules: std::string / ruvia::model_string_view fields or any value viewable as std::string_view.
 template <typename t_type>
 inline constexpr bool is_rule_text = detail::is_model_text<t_type> || std::is_convertible_v<const std::remove_cvref_t<t_type>&, std::string_view>;
 
@@ -451,7 +451,7 @@ template <auto bound_type>
 
 template <auto bound_type, typename value_type, typename compare_type>
 [[nodiscard]] bool beyond_model_bound(const value_type& value, compare_type beyond) {
-    static_assert(!detail::is_model_text<value_type>, "min_rule/max_rule (RUVIA_MIN/RUVIA_MAX) do not accept ruvia::model_string or ruvia::model_string_view; use min_bytes_rule/max_bytes_rule or min_chars_rule/max_chars_rule");
+    static_assert(!detail::is_model_text<value_type>, "min_rule/max_rule (RUVIA_MIN/RUVIA_MAX) do not accept std::string or ruvia::model_string_view; use min_bytes_rule/max_bytes_rule or min_chars_rule/max_chars_rule");
     if constexpr (model_has_container_size_rule<value_type>()) {
         static_assert(valid_model_size_bound<bound_type>(), "container size rules require a nonnegative integral bound representable as size_t");
         return beyond(model_size(value), bound_type);
@@ -607,7 +607,7 @@ struct min_bytes_rule final {
 
     template <typename value_type>
     [[nodiscard]] static bool accepts(const value_type& value) {
-        static_assert(detail::is_rule_text<value_type> || detail::is_ruvia_bytes<value_type>, "min_bytes_rule (RUVIA_MIN_BYTES) requires text or ruvia::model_bytes");
+        static_assert(detail::is_rule_text<value_type> || detail::is_ruvia_bytes<value_type>, "min_bytes_rule (RUVIA_MIN_BYTES) requires text or std::vector<std::byte>");
         if constexpr (detail::is_ruvia_bytes<value_type>) {
             return value.size() >= bound;
         } else {
@@ -623,7 +623,7 @@ struct max_bytes_rule final {
 
     template <typename value_type>
     [[nodiscard]] static bool accepts(const value_type& value) {
-        static_assert(detail::is_rule_text<value_type> || detail::is_ruvia_bytes<value_type>, "max_bytes_rule (RUVIA_MAX_BYTES) requires text or ruvia::model_bytes");
+        static_assert(detail::is_rule_text<value_type> || detail::is_ruvia_bytes<value_type>, "max_bytes_rule (RUVIA_MAX_BYTES) requires text or std::vector<std::byte>");
         if constexpr (detail::is_ruvia_bytes<value_type>) {
             return value.size() <= bound;
         } else {

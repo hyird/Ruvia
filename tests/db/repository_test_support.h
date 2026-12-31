@@ -11,7 +11,7 @@ RUVIA_MODEL(
     entity_type,
     RUVIA_DB_TABLE("items"),
     RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK),
-    RUVIA_REQUIRED_FIELD(name, ruvia::model_string));
+    RUVIA_REQUIRED_FIELD(name, std::string));
 
 struct child;
 struct parent;
@@ -30,7 +30,7 @@ RUVIA_MODEL(
 RUVIA_MODEL(
     item_summary,
     RUVIA_REQUIRED_FIELD(id, std::int64_t),
-    RUVIA_REQUIRED_FIELD(label, ruvia::model_string),
+    RUVIA_REQUIRED_FIELD(label, std::string),
     RUVIA_REQUIRED_FIELD(rank, std::int64_t));
 
 }  // namespace db_repository_test

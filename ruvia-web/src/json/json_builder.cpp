@@ -1,8 +1,9 @@
 #include "ruvia/json_builder.h"
 
-#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -11,26 +12,15 @@
 
 #include "ruvia/json_codec.h"
 #include "ruvia/json_value.h"
+#include "ruvia/utf8.h"
 
 namespace ruvia {
 namespace {
 
 using detail::indexed_json_cursor;
 
-// Materialization preserves repeated names. Only an explicit mutation may
-// collapse them. Compare against the first retained key, since the argument
-// itself can be a view into a member that moves during compaction.
-[[nodiscard]] auto unique_mutation_slot(mutable_json::object_type& members, std::string_view key) {
-    const auto first = std::ranges::find(members, key, &mutable_json::member_type::first);
-    if (first != members.end()) {
-        const auto duplicates = std::ranges::remove(first + 1, members.end(), first->first, &mutable_json::member_type::first);
-        members.erase(duplicates.begin(), duplicates.end());
-    }
-    return first;
-}
-
 template <typename token_type>
-[[nodiscard]] token_type parse_output(std::string&& wire, model_parse_options options) {
+[[nodiscard]] token_type parse_output(std::string&& wire, json_parse_options options) {
     auto parsed = token_type::parse(std::move(wire), options);
     if (!parsed) {
         throw std::runtime_error(std::string(parsed.error().message()));
@@ -107,7 +97,7 @@ void append_merge_patch(std::string& output, indexed_json_cursor target, indexed
 namespace detail {
 
 template <typename token_type>
-[[nodiscard]] token_type merge_json_documents(indexed_json_cursor source, indexed_json_cursor changes, model_parse_options options) {
+[[nodiscard]] token_type merge_json_documents(indexed_json_cursor source, indexed_json_cursor changes, json_parse_options options) {
     json_parse_budget budget(options);
     if (changes.kind() != json_node_kind::object || changes.child_count() == 0) {
         // A replacement or no-op already has a complete index. Copy it under
@@ -120,12 +110,12 @@ template <typename token_type>
         return std::move(*owned);
     }
     std::string output;
-    append_merge_patch(output, source, changes, options.max_representation_bytes_);
+    append_merge_patch(output, source, changes, options.limits_.max_representation_bytes_);
     return parse_output<token_type>(std::move(output), options);
 }
 
-template json_value merge_json_documents<json_value>(indexed_json_cursor, indexed_json_cursor, model_parse_options);
-template json_object merge_json_documents<json_object>(indexed_json_cursor, indexed_json_cursor, model_parse_options);
+template json_value merge_json_documents<json_value>(indexed_json_cursor, indexed_json_cursor, json_parse_options);
+template json_object merge_json_documents<json_object>(indexed_json_cursor, indexed_json_cursor, json_parse_options);
 
 }  // namespace detail
 
@@ -155,17 +145,89 @@ mutable_json::mutable_json(const char* value) :
     mutable_json(value != nullptr ? std::string_view(value) : throw std::invalid_argument("mutable_json string pointer must not be null")) {}
 
 mutable_json::mutable_json(object_type members) :
-    storage_([&members]() -> object_type {
+    storage_([&members]() -> std::unique_ptr<object_type> {
         for (const auto& entry : members) {
-            if (!is_valid_utf8(entry.first)) {
+            if (!is_valid_utf8(entry.key_.view())) {
                 throw std::invalid_argument("mutable_json object key must be valid UTF-8");
             }
         }
-        return std::move(members);
+        return std::make_unique<object_type>(std::move(members));
     }()) {}
+
+mutable_json::mutable_json(trusted_object_tag, std::unique_ptr<object_type> members) noexcept :
+    storage_(std::move(members)) {}
+
+mutable_json::mutable_json(mutable_json&& other) noexcept :
+    storage_(std::move(other.storage_)) {
+    other.storage_.emplace<std::nullptr_t>(nullptr);
+}
+
+mutable_json& mutable_json::operator=(mutable_json&& other) noexcept {
+    if (this != &other) {
+        storage_ = std::move(other.storage_);
+        other.storage_.emplace<std::nullptr_t>(nullptr);
+    }
+    return *this;
+}
+
+mutable_json::~mutable_json() noexcept = default;
+
+mutable_json mutable_json::clone() const {
+    if (std::holds_alternative<std::nullptr_t>(storage_)) {
+        return mutable_json(nullptr);
+    }
+    if (const auto* b = std::get_if<bool>(&storage_)) {
+        return mutable_json(*b);
+    }
+    if (const auto* i = std::get_if<std::int64_t>(&storage_)) {
+        return mutable_json(*i);
+    }
+    if (const auto* u = std::get_if<std::uint64_t>(&storage_)) {
+        return mutable_json(*u);
+    }
+    if (const auto* d = std::get_if<double>(&storage_)) {
+        return mutable_json(*d);
+    }
+    if (const auto* s = std::get_if<std::string>(&storage_)) {
+        return mutable_json(*s);
+    }
+    if (const auto* raw = std::get_if<raw_token>(&storage_)) {
+        return mutable_json(*raw);
+    }
+    if (const auto* items = std::get_if<array_type>(&storage_)) {
+        array_type copy;
+        copy.reserve(items->size());
+        for (const auto& item : *items) {
+            copy.push_back(item.clone());
+        }
+        return mutable_json(std::move(copy));
+    }
+    const auto& members = std::get<std::unique_ptr<object_type>>(storage_);
+    return mutable_json(trusted_object_tag{}, std::make_unique<object_type>(members->clone()));
+}
+
+mutable_json mutable_json::object() {
+    return mutable_json(trusted_object_tag{}, std::make_unique<object_type>());
+}
+
+bool mutable_json::owns_model_address(const void* address) const noexcept {
+    if (const auto* items = std::get_if<array_type>(&storage_)) {
+        return detail::model_move_guard::owns(*items, address);
+    }
+    if (const auto* members = std::get_if<std::unique_ptr<object_type>>(&storage_)) {
+        return detail::address_within_range(address, members->get(), sizeof(object_type)) || detail::model_move_guard::owns(**members, address);
+    }
+    return false;
+}
 
 mutable_json mutable_json::materialize(indexed_json_cursor cursor) {
     const auto kind = cursor.kind();
+    if (kind == json_node_kind::null) {
+        return mutable_json(nullptr);
+    }
+    if (kind == json_node_kind::boolean) {
+        return mutable_json(cursor.read_bool().value_or(false));
+    }
     if (kind == json_node_kind::array) {
         array_type items;
         const auto count = cursor.child_count();
@@ -176,16 +238,24 @@ mutable_json mutable_json::materialize(indexed_json_cursor cursor) {
         return mutable_json(std::move(items));
     }
     if (kind == json_node_kind::object) {
-        object_type members;
-        members.reserve(cursor.child_count());
+        auto members = std::make_unique<object_type>();
+        members->reserve(cursor.child_count());
         const auto add = [&](std::string_view key, indexed_json_cursor child) {
-            members.emplace_back(key, materialize(child));
+            members->insert_or_assign(key, materialize(child));
             return true;
         };
         (void)cursor.visit_members(add);
         return mutable_json(trusted_object_tag{}, std::move(members));
     }
-    return mutable_json(raw_token{std::string(cursor.view()), kind});
+    if (kind == json_node_kind::number) {
+        const auto num = cursor.read_number();
+        return mutable_json(raw_token{std::string(cursor.view()), kind, num && num->nonzero_significand_ ? 1U : 0U});
+    }
+    return mutable_json(raw_token{std::string(cursor.view()), kind, cursor.string_escape_overhead()});
+}
+
+mutable_json mutable_json::materialize_storage(const detail::json_token_storage& storage) {
+    return materialize(storage.cursor(json_node_kind::object));
 }
 
 json_node_kind mutable_json::kind() const noexcept {
@@ -204,7 +274,7 @@ json_node_kind mutable_json::kind() const noexcept {
     if (std::holds_alternative<array_type>(storage_)) {
         return json_node_kind::array;
     }
-    if (std::holds_alternative<object_type>(storage_)) {
+    if (std::holds_alternative<std::unique_ptr<object_type>>(storage_)) {
         return json_node_kind::object;
     }
     const auto& raw = std::get<raw_token>(storage_);
@@ -212,19 +282,19 @@ json_node_kind mutable_json::kind() const noexcept {
 }
 
 mutable_json::object_type& mutable_json::as_object() & {
-    auto* members = std::get_if<object_type>(&storage_);
+    auto* members = std::get_if<std::unique_ptr<object_type>>(&storage_);
     if (members == nullptr) {
         throw std::logic_error("mutable_json value is not a mutable object");
     }
-    return *members;
+    return **members;
 }
 
 const mutable_json::object_type& mutable_json::as_object() const& {
-    const auto* members = std::get_if<object_type>(&storage_);
+    const auto* members = std::get_if<std::unique_ptr<object_type>>(&storage_);
     if (members == nullptr) {
         throw std::logic_error("mutable_json value is not a mutable object");
     }
-    return *members;
+    return **members;
 }
 
 mutable_json::array_type& mutable_json::as_array() & {
@@ -247,54 +317,27 @@ mutable_json& mutable_json::set(std::string_view key, mutable_json value) & {
     if (!is_valid_utf8(key)) {
         throw std::invalid_argument("mutable_json object key must be valid UTF-8");
     }
-    auto& members = as_object();
-    const auto entry = unique_mutation_slot(members, key);
-    if (entry != members.end()) {
-        entry->second = std::move(value);
-    } else {
-        members.emplace_back(std::string(key), std::move(value));
-    }
+    as_object().insert_or_assign(key, std::move(value));
     return *this;
 }
 
 bool mutable_json::erase(std::string_view key) & {
-    auto& members = as_object();
-    const auto it = unique_mutation_slot(members, key);
-    if (it == members.end()) {
-        return false;
-    }
-    members.erase(it);
-    return true;
+    return as_object().erase(key);
 }
 
 bool mutable_json::contains(std::string_view key) const noexcept {
-    return find(key) != nullptr;
+    const auto* members = std::get_if<std::unique_ptr<object_type>>(&storage_);
+    return members != nullptr && (*members)->contains(key);
 }
 
 mutable_json* mutable_json::find(std::string_view key) & noexcept {
-    auto* members = std::get_if<object_type>(&storage_);
-    if (members == nullptr) {
-        return nullptr;
-    }
-    for (auto& entry : *members) {
-        if (entry.first == key) {
-            return &entry.second;
-        }
-    }
-    return nullptr;
+    auto* members = std::get_if<std::unique_ptr<object_type>>(&storage_);
+    return members != nullptr ? (*members)->find(key) : nullptr;
 }
 
 const mutable_json* mutable_json::find(std::string_view key) const& noexcept {
-    const auto* members = std::get_if<object_type>(&storage_);
-    if (members == nullptr) {
-        return nullptr;
-    }
-    for (const auto& entry : *members) {
-        if (entry.first == key) {
-            return &entry.second;
-        }
-    }
-    return nullptr;
+    const auto* members = std::get_if<std::unique_ptr<object_type>>(&storage_);
+    return members != nullptr ? (*members)->find(key) : nullptr;
 }
 
 mutable_json& mutable_json::push_back(mutable_json value) & {
@@ -342,17 +385,77 @@ void mutable_json::append_to(std::string& output) const {
         output.push_back(']');
         return;
     }
-    const auto& members = std::get<object_type>(storage_);
+    const auto& members = *std::get<std::unique_ptr<object_type>>(storage_);
     output.push_back('{');
-    for (std::size_t i = 0; i < members.size(); ++i) {
-        if (i != 0) {
+    bool first = true;
+    for (const auto& entry : members) {
+        if (!first) {
             output.push_back(',');
         }
-        append_json_string(output, members[i].first);
+        first = false;
+        append_json_string(output, entry.key_.view());
         output.push_back(':');
-        members[i].second.append_to(output);
+        entry.value_.append_to(output);
     }
     output.push_back('}');
+}
+
+void mutable_json::append_to_sink(detail::json_indexing_wire_sink& sink) const {
+    if (std::holds_alternative<std::nullptr_t>(storage_)) {
+        sink.append_null();
+        return;
+    }
+    if (const auto* b = std::get_if<bool>(&storage_)) {
+        sink.append_boolean(*b);
+        return;
+    }
+    if (const auto* i = std::get_if<std::int64_t>(&storage_)) {
+        sink.append_integer_value<false>(*i);
+        return;
+    }
+    if (const auto* u = std::get_if<std::uint64_t>(&storage_)) {
+        sink.append_integer_value<false>(*u);
+        return;
+    }
+    if (const auto* d = std::get_if<double>(&storage_)) {
+        sink.append_floating_value(*d, "JSON number cannot be formatted");
+        return;
+    }
+    if (const auto* s = std::get_if<std::string>(&storage_)) {
+        sink.append_string_value(*s);
+        return;
+    }
+    if (const auto* raw = std::get_if<raw_token>(&storage_)) {
+        if (raw->text_.empty() || raw->kind_ == json_node_kind::null) {
+            sink.append_null();
+        } else if (raw->kind_ == json_node_kind::number) {
+            sink.append_literal_number_token(raw->text_, raw->payload_ != 0);
+        } else if (raw->kind_ == json_node_kind::string) {
+            sink.append_raw_string_token(raw->text_, raw->payload_);
+        } else if (raw->kind_ == json_node_kind::boolean) {
+            sink.append_boolean(raw->text_ == "true");
+        } else {
+            sink.append_null();
+        }
+        return;
+    }
+    if (const auto* items = std::get_if<array_type>(&storage_)) {
+        sink.begin_array();
+        for (const auto& item : *items) {
+            item.append_to_sink(sink);
+        }
+        sink.end_array();
+        return;
+    }
+    const auto& members = *std::get<std::unique_ptr<object_type>>(storage_);
+    sink.begin_object();
+    bool first = true;
+    for (const auto& entry : members) {
+        sink.append_dynamic_member_key(!first, entry.key_.view());
+        first = false;
+        entry.value_.append_to_sink(sink);
+    }
+    sink.end_object();
 }
 
 std::string mutable_json::to_json_string() const {
@@ -361,15 +464,19 @@ std::string mutable_json::to_json_string() const {
     return output;
 }
 
-json_value mutable_json::to_json_value(model_parse_options options) const {
-    return parse_output<json_value>(to_json_string(), options);
+json_value mutable_json::to_json_value() const {
+    detail::json_indexing_wire_sink sink;
+    append_to_sink(sink);
+    return detail::json_token_options_access::from_storage<json_value>(std::move(sink).finish());
 }
 
-json_object mutable_json::to_json_object(model_parse_options options) const {
+json_object mutable_json::to_json_object() const {
     if (kind() != json_node_kind::object) {
         throw std::logic_error("mutable_json value is not a JSON object");
     }
-    return parse_output<json_object>(to_json_string(), options);
+    detail::json_indexing_wire_sink sink;
+    append_to_sink(sink);
+    return detail::json_token_options_access::from_storage<json_object>(std::move(sink).finish());
 }
 
 }  // namespace ruvia

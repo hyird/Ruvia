@@ -380,7 +380,7 @@ TEST(Ruvia, db_mariadb_live_native_transaction_binary_frames_and_aggregates) {
             co_await tx.rollback();
         });
         for (const bool native : {false, true}) {
-            std::array<std::array<std::optional<model_bytes>, 2>, original.size()> copied{};
+            std::array<std::array<std::optional<std::vector<std::byte>>, 2>, original.size()> copied{};
             {
                 auto stream = native ? co_await db.query_stream(select, 1) : co_await db.query_stream(text_select);
                 EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
@@ -391,7 +391,7 @@ TEST(Ruvia, db_mariadb_live_native_transaction_binary_frames_and_aggregates) {
                         break;
                     }
                     check_row(*row, static_cast<int>(i) + 1, original[i]);
-                    copied[i] = {row->at("tag").as<model_bytes>(), row->at("payload").as<model_bytes>()};
+                    copied[i] = {row->at("tag").as<std::vector<std::byte>>(), row->at("payload").as<std::vector<std::byte>>()};
                 }
                 if (stream.active()) {
                     EXPECT_FALSE(co_await stream.read());
@@ -401,7 +401,7 @@ TEST(Ruvia, db_mariadb_live_native_transaction_binary_frames_and_aggregates) {
                 for (std::size_t j = 0; j < 2; ++j) {
                     EXPECT_EQ(copied[i][j].has_value(), original[i][j].has_value());
                     if (copied[i][j] && original[i][j]) {
-                        EXPECT_TRUE(std::ranges::equal(copied[i][j]->view(), as_bytes(*original[i][j])));
+                        EXPECT_TRUE(std::ranges::equal(*copied[i][j], as_bytes(*original[i][j])));
                     }
                 }
             }

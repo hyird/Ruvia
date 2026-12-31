@@ -28,7 +28,7 @@
 
 namespace ruvia::examples::redis_orm_example {
 
-RUVIA_MODEL(cached_user, RUVIA_REDIS_PREFIX("users"), RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_REQUIRED_FIELD(age, std::uint32_t));
+RUVIA_MODEL(cached_user, RUVIA_REDIS_PREFIX("users"), RUVIA_REQUIRED_FIELD(id, std::string, RUVIA_PK), RUVIA_REQUIRED_FIELD(name, std::string), RUVIA_REQUIRED_FIELD(age, std::uint32_t));
 
 // Validated once and shared read-only by every worker; repositories borrow it.
 [[nodiscard]] const ruvia::redis_search_mapping<cached_user>& cached_user_mapping() {
@@ -41,9 +41,9 @@ RUVIA_MODEL(cached_user, RUVIA_REDIS_PREFIX("users"), RUVIA_REQUIRED_FIELD(id, r
     return mapping;
 }
 
-RUVIA_MODEL(create_cached_user, RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_MIN_BYTES(1, "id is required"), RUVIA_MAX_BYTES(64, "id is too long")), RUVIA_REQUIRED_FIELD(name, ruvia::model_string, RUVIA_MIN_BYTES(1, "name is required"), RUVIA_MAX_BYTES(120, "name is too long")), RUVIA_REQUIRED_FIELD(age, std::uint32_t, RUVIA_MAX(130, "age is too large")));
+RUVIA_MODEL(create_cached_user, RUVIA_REQUIRED_FIELD(id, std::string, RUVIA_MIN_BYTES(1, "id is required"), RUVIA_MAX_BYTES(64, "id is too long")), RUVIA_REQUIRED_FIELD(name, std::string, RUVIA_MIN_BYTES(1, "name is required"), RUVIA_MAX_BYTES(120, "name is too long")), RUVIA_REQUIRED_FIELD(age, std::uint32_t, RUVIA_MAX(130, "age is too large")));
 
-RUVIA_MODEL(cached_user_response, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_REQUIRED_FIELD(age, std::uint32_t));
+RUVIA_MODEL(cached_user_response, RUVIA_REQUIRED_FIELD(id, std::string), RUVIA_REQUIRED_FIELD(name, std::string), RUVIA_REQUIRED_FIELD(age, std::uint32_t));
 
 RUVIA_MODEL(cached_users_response, RUVIA_REQUIRED_FIELD(users, ruvia::model_array<cached_user_response>));
 
@@ -51,8 +51,8 @@ class cached_user_controller final {
 public:
     ruvia::task<ruvia::http_response> create(ruvia::buffered_context& c, const create_cached_user& request) {
         cached_user user_value;
-        user_value.set<"id">(request.get<"id">().view());
-        user_value.set<"name">(request.get<"name">().view());
+        user_value.set<"id">(request.get<"id">());
+        user_value.set<"name">(request.get<"name">());
         user_value.set<"age">(request.get<"age">());
         auto users = ruvia::redis(c).repository<cached_user>(cached_user_mapping());
         const auto result_value = co_await users.insert(user_value, {.ttl_ = std::chrono::hours(1)});
@@ -86,8 +86,8 @@ public:
 
 private:
     static void fill(cached_user_response& response, const cached_user& user_value) {
-        response.set<"id">(user_value.get<"id">().view());
-        response.set<"name">(user_value.get<"name">().view());
+        response.set<"id">(user_value.get<"id">());
+        response.set<"name">(user_value.get<"name">());
         response.set<"age">(user_value.get<"age">());
     }
 };

@@ -522,8 +522,8 @@ enum class account_tier : std::uint8_t { free,
     pro,
     enterprise };
 RUVIA_ENUM(account_tier, RUVIA_ENUM_VALUE(account_tier::free, "free"), RUVIA_ENUM_VALUE(account_tier::pro, "pro"), RUVIA_ENUM_VALUE(account_tier::enterprise, "enterprise"));
-RUVIA_MODEL(jwt_custom_claims_model, RUVIA_REQUIRED_FIELD(tenant_id, ruvia::uuid), RUVIA_REQUIRED_FIELD(tier, account_tier), RUVIA_REQUIRED_FIELD(quota, std::int64_t, RUVIA_MIN(1, "positive")), RUVIA_OPTIONAL_FIELD(staff, bool, RUVIA_DEFAULT_VALUE(false)), RUVIA_OPTIONAL_FIELD(scopes, ruvia::model_array<ruvia::model_string>));
-RUVIA_MODEL(jwt_reserved_claim_model, RUVIA_REQUIRED_FIELD(sub, ruvia::model_string));
+RUVIA_MODEL(jwt_custom_claims_model, RUVIA_REQUIRED_FIELD(tenant_id, ruvia::uuid), RUVIA_REQUIRED_FIELD(tier, account_tier), RUVIA_REQUIRED_FIELD(quota, std::int64_t, RUVIA_MIN(1, "positive")), RUVIA_OPTIONAL_FIELD(staff, bool, RUVIA_DEFAULT_VALUE(false)), RUVIA_OPTIONAL_FIELD(scopes, ruvia::model_array<std::string>));
+RUVIA_MODEL(jwt_reserved_claim_model, RUVIA_REQUIRED_FIELD(sub, std::string));
 
 }  // namespace jwt_model_test
 
@@ -538,17 +538,17 @@ TEST(Ruvia, jwt_typed_model_claims_strict_unknown_fields_and_move_assignment) {
 
     // Sign with all 7 RFC 7519 registered claims & verify in strict mode.
     const auto tok_a = ruvia::sign_jwt_claims(ca, {.key_ = jwt_signing_key::hs256(secret), .issuer_ = "ruvia-auth", .subject_ = "user-42", .audience_ = "api", .id_ = "jti-001", .expires_in_ = std::chrono::hours(1), .not_before_delay_ = std::chrono::seconds(0)});
-    auto va = ruvia::verify_jwt_claims<jwt_custom_claims_model>({.token_ = tok_a, .key_ = jwt_verifier::hs256(secret), .issuer_ = "ruvia-auth", .subject_ = "user-42", .audience_ = "api"}, {.reject_unknown_fields_ = true});
+    auto va = ruvia::verify_jwt_claims<jwt_custom_claims_model>({.token_ = tok_a, .key_ = jwt_verifier::hs256(secret), .issuer_ = "ruvia-auth", .subject_ = "user-42", .audience_ = "api"}, {.limits_ = {.reject_unknown_fields_ = true}});
     ASSERT_TRUE(va.has_value());
     EXPECT_TRUE(va->payload().issuer() == "ruvia-auth" && va->payload().subject() == "user-42" && va->payload().audience() == "api" && va->payload().id() == "jti-001" && va->payload().expires_at() && va->payload().not_before() && va->payload().issued_at());
     EXPECT_TRUE(va->claims().get<"tenant_id">() == ta && va->claims().get<"tier">() == account_tier::enterprise && va->claims().get<"quota">() == 5000 && va->claims().get<"staff">());
-    ASSERT_TRUE(va->claims().has_value<"scopes">() && va->claims().get<"scopes">()->size() == 2U);
-    EXPECT_TRUE((*va->claims().get<"scopes">())[0].view() == "read:all" && (*va->claims().get<"scopes">())[1].view() == long_scope);
+    ASSERT_TRUE(va->claims().has_value<"scopes">() && va->claims().get<"scopes">().size() == 2U);
+    EXPECT_TRUE(va->claims().get<"scopes">()[0] == "read:all" && va->claims().get<"scopes">()[1] == long_scope);
 
     // Move assignment on jwt_claims_value<M>.
     cb.set<"tenant_id">(tb).set<"tier">(account_tier::pro).set<"quota">(900);
     const auto tok_b = ruvia::sign_jwt_claims(cb, {.key_ = jwt_signing_key::hs256(secret), .subject_ = "sub-b"});
-    auto vb = ruvia::verify_jwt_claims<jwt_custom_claims_model>({.token_ = tok_b, .key_ = jwt_verifier::hs256(secret)}, {.reject_unknown_fields_ = true});
+    auto vb = ruvia::verify_jwt_claims<jwt_custom_claims_model>({.token_ = tok_b, .key_ = jwt_verifier::hs256(secret)}, {.limits_ = {.reject_unknown_fields_ = true}});
     ASSERT_TRUE(vb.has_value());
     auto assigned = std::move(*va);
     assigned = std::move(*vb);
@@ -566,7 +566,7 @@ TEST(Ruvia, jwt_typed_model_claims_strict_unknown_fields_and_move_assignment) {
 
     const auto rogue = signed_payload(secret, R"({"iss":"ruvia-auth","sub":"u","aud":["api","other"],"exp":4102444800,"nbf":0,"iat":1700000000,"jti":"j","tenant_id":"018f3b5c-7d8e-7000-8000-112233445566","tier":"pro","quota":50,"rogue":1})");
     EXPECT_TRUE(ruvia::verify_jwt_claims<jwt_custom_claims_model>({.token_ = rogue, .key_ = jwt_verifier::hs256(secret), .audience_ = "api"}).has_value());
-    auto strict = ruvia::verify_jwt_claims<jwt_custom_claims_model>({.token_ = rogue, .key_ = jwt_verifier::hs256(secret), .audience_ = "api"}, {.reject_unknown_fields_ = true});
+    auto strict = ruvia::verify_jwt_claims<jwt_custom_claims_model>({.token_ = rogue, .key_ = jwt_verifier::hs256(secret), .audience_ = "api"}, {.limits_ = {.reject_unknown_fields_ = true}});
     ASSERT_FALSE(strict.has_value());
     EXPECT_TRUE(strict.error().code() == jwt_error_code::invalid_payload && strict.error().issues().size() == 1U && strict.error().issues()[0].field() == "rogue" && strict.error().issues()[0].code() == "unknown_field");
     const auto taken = std::move(strict.error()).take_issues();

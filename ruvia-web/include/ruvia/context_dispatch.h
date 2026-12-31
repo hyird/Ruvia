@@ -55,7 +55,7 @@ public:
         return std::exchange(body_, {});
     }
     template <json_parsable value_type>
-    [[nodiscard]] tl::expected<value_type, model_parse_error> json(model_parse_options options = {}) const {
+    [[nodiscard]] tl::expected<value_type, model_parse_error> json(json_parse_options options = {}) const {
         return detail::parse_json_value_with_options<value_type>(body_, options);
     }
     [[nodiscard]] const http_response_headers& headers() const& noexcept RUVIA_LIFETIMEBOUND {

@@ -23,6 +23,7 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/capability_scope.h"
+#include "ruvia/data_common.h"
 #include "ruvia/db_entity.h"
 #include "ruvia/db_entity_codec.h"
 #include "ruvia/db_expr.h"
@@ -30,8 +31,8 @@
 #include "ruvia/db_relations.h"
 #include "ruvia/db_result.h"
 #include "ruvia/db_statement_runner.h"
-#include "ruvia/entity_storage.h"
 #include "ruvia/lifetimebound.h"
+#include "ruvia/model_containers.h"
 #include "ruvia/task.h"
 
 namespace ruvia {
@@ -51,7 +52,7 @@ struct db_find_options final {
 // One 1-based page returned by db_repository::page().
 template <typename entity_type>
 struct db_page final {
-    entity_rows<entity_type> items_{};
+    model_array<entity_type> items_{};
     std::uint64_t total_{0};
     std::uint64_t page_{1};
     std::uint64_t page_size_{20};
@@ -217,10 +218,10 @@ struct db_map_projection final {
     [[nodiscard]] db_entity_row_decoder<e_type> bind(const db_rows& rows) const {
         return db_entity_row_decoder<e_type>(rows.column_names(), selected_columns_, wildcard_);
     }
-    entity_rows<e_type> operator()(const db_rows& rows) const {
+    model_array<e_type> operator()(const db_rows& rows) const {
         return bind(rows).decode_all(rows);
     }
-    entity_rows<e_type> operator()(db_rows&& rows) const {
+    model_array<e_type> operator()(db_rows&& rows) const {
         return (*this)(std::as_const(rows));
     }
 
@@ -275,7 +276,7 @@ struct db_map_scalars final {
 template <typename e_type, typename mapper_type>
 struct db_map_raw_and_entities final {
     mapper_type mapper_;
-    std::pair<entity_rows<e_type>, db_rows> operator()(db_rows&& rows) const {
+    std::pair<model_array<e_type>, db_rows> operator()(db_rows&& rows) const {
         auto entities = mapper_(rows);
         return {std::move(entities), std::move(rows)};
     }
@@ -640,19 +641,19 @@ public:
     RUVIA_DETAIL_REPO_FLUENT(db_query_builder, clear_lock, (), core_.clear_lock())
 
     template <detail::db_owned_output output_type = entity_type>
-    [[nodiscard]] task<entity_rows<output_type>> get_many() const {
+    [[nodiscard]] task<model_array<output_type>> get_many() const {
         auto mapper = projection_mapper<output_type>();
         std::optional<db_query> active_query;
         const auto& target_query = core_.target(active_query);
         if constexpr (std::same_as<output_type, entity_type>) {
             if (core_.hydrates()) {
-                using result_type = entity_rows<entity_type>;
+                using result_type = model_array<entity_type>;
                 auto prepared = core_.prepare_relation_query(target_query);
                 auto [scope, source] = core_.runner().start_query_task(prepared ? *prepared : target_query);
                 return attach_read(scope, core_.hydrates_joins() ? detail::map_db_query<result_type>(std::move(source), detail::db_map_related_entities<entity_type>{core_.relations()->clone()}) : detail::map_db_query<result_type>(std::move(source), std::move(mapper)));
             }
         }
-        return core_.runner().template query_mapped<entity_rows<output_type>>(target_query, std::move(mapper));
+        return core_.runner().template query_mapped<model_array<output_type>>(target_query, std::move(mapper));
     }
     template <detail::db_owned_output output_type = entity_type>
     [[nodiscard]] task<std::optional<output_type>> get_first() const {
@@ -672,10 +673,10 @@ public:
         return core_.get_raw_many();
     }
     template <detail::db_owned_output output_type = entity_type>
-    [[nodiscard]] task<std::pair<entity_rows<output_type>, db_rows>> get_raw_and_entities() const {
+    [[nodiscard]] task<std::pair<model_array<output_type>, db_rows>> get_raw_and_entities() const {
         std::optional<db_query> active_query;
         const auto& target_query = core_.target(active_query);
-        using result_type = std::pair<entity_rows<output_type>, db_rows>;
+        using result_type = std::pair<model_array<output_type>, db_rows>;
         if constexpr (std::same_as<output_type, entity_type>) {
             if (core_.hydrates()) {
                 using joined = detail::db_map_related_entities<entity_type>;
@@ -714,8 +715,8 @@ public:
         return core_.get_exists();
     }
     template <detail::db_owned_output output_type = entity_type>
-    [[nodiscard]] task<std::pair<entity_rows<output_type>, std::uint64_t>> get_many_and_count() const {
-        using result_type = std::pair<entity_rows<output_type>, std::uint64_t>;
+    [[nodiscard]] task<std::pair<model_array<output_type>, std::uint64_t>> get_many_and_count() const {
+        using result_type = std::pair<model_array<output_type>, std::uint64_t>;
         auto [pending, mapper] = prepare_many_and_count<output_type>();
         if constexpr (std::same_as<output_type, entity_type>) {
             if (core_.hydrates_joins()) {
@@ -772,7 +773,7 @@ private:
             if (result) {
                 roots = {std::addressof(*result), 1};
             }
-        } else if constexpr (std::same_as<result_type, entity_rows<entity_type>>) {
+        } else if constexpr (std::same_as<result_type, model_array<entity_type>>) {
             roots = result;
         } else {
             roots = result.first;
@@ -859,9 +860,9 @@ public:
         return core_.execute();
     }
     template <detail::db_owned_output output_type = entity_type>
-    [[nodiscard]] task<entity_rows<output_type>> get_many() const {
+    [[nodiscard]] task<model_array<output_type>> get_many() const {
         core_.require_returning("get_many requires RETURNING", !std::same_as<output_type, entity_type>);
-        return core_.runner().template query_mapped<entity_rows<output_type>>(core_.raw_query(), detail::db_map_projection<output_type>(core_.selected().columns_, false, core_.selected().wildcard_));
+        return core_.runner().template query_mapped<model_array<output_type>>(core_.raw_query(), detail::db_map_projection<output_type>(core_.selected().columns_, false, core_.selected().wildcard_));
     }
     template <detail::db_owned_output output_type = entity_type>
     [[nodiscard]] task<std::optional<output_type>> get_first() const {
@@ -954,13 +955,13 @@ public:
         auto inserted = insert_query(entities, alias);
         return db_write_query_builder<entity_type>(detail::db_write_builder_core(detail::db_entity_meta<entity_type>, runner_, std::move(inserted.query_), true, alias, inserted.columns()));
     }
-    [[nodiscard]] task<entity_rows<entity_type>> find(const db_find_options& options = {}) const {
+    [[nodiscard]] task<model_array<entity_type>> find(const db_find_options& options = {}) const {
         return find_builder(options).get_many();
     }
     [[nodiscard]] task<std::optional<entity_type>> find_first(const db_find_options& options = {}) const {
         return find_builder(options).get_first();
     }
-    [[nodiscard]] task<std::pair<entity_rows<entity_type>, std::uint64_t>> find_and_count(const db_find_options& options = {}) const {
+    [[nodiscard]] task<std::pair<model_array<entity_type>, std::uint64_t>> find_and_count(const db_find_options& options = {}) const {
         return find_builder(options).get_many_and_count();
     }
     // 1-based pagination helper over find_and_count(). Throws
