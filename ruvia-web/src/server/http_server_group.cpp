@@ -22,15 +22,6 @@
 #include "server/http_server_internal.h"
 
 namespace ruvia::detail {
-namespace {
-
-void require_caller_accepting(const worker_ref& caller) {
-    if (!caller.is_current() || !caller.accepting()) {
-        throw std::logic_error("HTTP server caller is not running");
-    }
-}
-
-}  // namespace
 
 void close_server_group(const std::weak_ptr<http_server_group_state>& group) noexcept {
     if (const auto owner = group.lock()) {
@@ -285,7 +276,7 @@ void http_server_group_state::close() noexcept {
 #if defined(_WIN32)
     acceptor_->stop_admission();
 #endif
-    if (closing_.exchange(true, std::memory_order_acq_rel)) {
+    if (!controls_.stopping_.request_stop()) {
         return;
     }
     const auto group = shared_from_this();
@@ -316,17 +307,13 @@ http_server_stats http_server_group_state::stats() const {
     return aggregate_stats(group_runtime_pin{*this});
 }
 
-runtime_control_gate& http_server_group_state::control_gate() noexcept {
-    return gate_;
-}
-
 http_server_group_state::group_runtime_pin http_server_group_state::pin_running_runtime(const char*) const {
     require_running();
     return {*this};
 }
 
 bool http_server_group_state::backend_running() const noexcept {
-    return started_ && closed_reason() == nullptr;
+    return started_.load(std::memory_order_acquire) && closed_reason() == nullptr;
 }
 
 bool http_server_group_state::group_runtime_pin::post_worker_control(std::size_t index, move_only_function<void()> command) const {
@@ -452,7 +439,7 @@ task<void> http_server_group_state::open_prepared(std::shared_ptr<http_server_gr
 }
 
 task<void> http_server_group_state::start_owned(std::shared_ptr<http_server_group_state> self, worker_ref caller) {
-    auto lease = co_await self->gate_.acquire(caller);
+    const auto lease = co_await self->controls_.acquire(caller);
     self->require_open();
     std::vector<std::unique_ptr<owned_listen_configs>> inputs;
     std::vector<std::unique_ptr<owned_listen_configs>> external;
@@ -469,7 +456,6 @@ task<void> http_server_group_state::start_owned(std::shared_ptr<http_server_grou
     }
     std::exception_ptr failure;
     try {
-        require_caller_accepting(caller);
         co_await self->build_callbacks(caller);
         self->require_open();
         if (inputs.empty()) {
@@ -488,7 +474,7 @@ task<void> http_server_group_state::start_owned(std::shared_ptr<http_server_grou
             auto entries = self->listeners_.load_staged(std::move(inputs), run.routes_ != nullptr);
             return prepare_listener_resources(entries, run);
         };
-        auto resources = blocking ? co_await run_listener_control_blocking(caller, std::move(prepare)) : prepare();
+        auto resources = blocking ? co_await run_listener_control_blocking(caller, self->controls_.stopping_.token(), std::move(prepare)) : prepare();
         self->require_open();
         self->route_plan_ = std::move(resources.plan_);
         auto& sessions = resources.sessions_;
@@ -518,7 +504,7 @@ task<void> http_server_group_state::start_owned(std::shared_ptr<http_server_grou
         self->require_open();
         co_await open_prepared(self, caller);
         self->require_open();
-        self->started_ = true;
+        self->started_.store(true, std::memory_order_release);
     } catch (...) {
         failure = std::current_exception();
     }
@@ -533,15 +519,15 @@ task<void> http_server_group_state::start_owned(std::shared_ptr<http_server_grou
 }
 
 task<void> http_server_group_state::add_connection_service_owned(std::shared_ptr<http_server_group_state> self, worker_ref caller, owned_listen_configs input) {
-    auto lease = co_await self->gate_.acquire(caller);
+    const auto lease = co_await self->controls_.acquire(caller);
     self->require_open();
-    if (self->started_) {
-        co_await install_listeners(*self, std::move(caller), std::move(input), {});
+    if (self->started_.load(std::memory_order_acquire)) {
+        auto pin = group_runtime_pin{*self};
+        co_await install_listeners(*self, pin, std::move(caller), std::move(input), {});
         co_return;
     }
     // The gate excludes start(); synchronous listener configuration on other
     // threads still participates in the same endpoint check under config_mutex_.
-    require_caller_accepting(caller);
     auto service = std::make_unique<owned_listen_configs>(std::move(input));
     auto& external = self->staged_external_;
     with_locked_vector_capacity(
@@ -562,7 +548,7 @@ task<void> http_server_group_state::add_connection_service_owned(std::shared_ptr
 }
 
 task<void> http_server_group_state::adopt_owned(std::shared_ptr<http_server_group_state> self, worker_ref caller, std::size_t index, owned_endpoint endpoint, socket_owner socket, owned_adopt_options options) {
-    auto lease = co_await self->gate_.acquire(caller);
+    const auto lease = co_await self->controls_.acquire(caller);
     self->require_running();
     if (index >= self->workers_.size()) {
         throw std::out_of_range("HTTP server group worker index");
@@ -573,8 +559,13 @@ task<void> http_server_group_state::adopt_owned(std::shared_ptr<http_server_grou
 }
 
 task<void> http_server_group_state::shutdown_owned(std::shared_ptr<http_server_group_state> self, worker_ref caller) {
+    if (!caller.is_current()) {
+        throw std::logic_error("HTTP server shutdown must run on its caller worker");
+    }
     self->close();
-    auto lease = co_await self->gate_.acquire(caller);
+    // May run after caller admission closed. This host owns the gate through
+    // the last join, so cleanup cannot be rejected by semaphore destruction.
+    const auto lease = (co_await self->controls_.gate_.acquire_for_cleanup(caller)).take_value();
     co_await self->join_closed(caller);
     if (const auto failure = self->observe_failure()) {
         std::rethrow_exception(failure);
@@ -652,7 +643,7 @@ std::exception_ptr http_server_group_state::observe_failure() noexcept {
 }
 
 const char* http_server_group_state::closed_reason() const noexcept {
-    if (closing_.load(std::memory_order_acquire)) {
+    if (controls_.stopping_.stop_requested()) {
         return "HTTP server group is closing";
     }
     for (const auto& worker : workers_) {
@@ -671,7 +662,7 @@ void http_server_group_state::require_open() const {
 
 void http_server_group_state::require_running() const {
     require_open();
-    if (!started_) {
+    if (!started_.load(std::memory_order_acquire)) {
         throw std::logic_error("HTTP server group is not started");
     }
 }

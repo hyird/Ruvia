@@ -180,6 +180,7 @@ class blocking_offload_wait_base;
 struct blocking_offload_ops final {
     void (*run_)(blocking_offload_state_base&) noexcept;
     void (*discard_)(blocking_offload_state_base&) noexcept;
+    void (*retire_)(blocking_offload_state_base&) noexcept;
 };
 
 // Dedicated single-waiter offload exchange without one_shot virtual close hooks
@@ -196,14 +197,25 @@ public:
     }
 
     void worker_stopping() noexcept;
-    [[nodiscard]] bool try_start() noexcept;
     [[nodiscard]] static bool register_shutdown(const std::shared_ptr<blocking_offload_state_base>& state);
 
     void run_queued() noexcept {
-        ops_->run_(*this);
+        if (try_start()) {
+            ops_->run_(*this);
+        }
     }
     void discard_queued() noexcept {
-        ops_->discard_(*this);
+        if (try_start()) {
+            ops_->discard_(*this);
+        }
+    }
+
+    // The waiting side owns an unclaimed joined callable. Its state can
+    // still be pinned by the pool queue or a shutdown notification.
+    void retire_unclaimed() noexcept {
+        if (mode_ == blocking_wait_mode::join) {
+            ops_->retire_(*this);
+        }
     }
 
 protected:
@@ -216,6 +228,7 @@ protected:
 private:
     friend class blocking_offload_wait_base;
 
+    [[nodiscard]] bool try_start() noexcept;
     [[nodiscard]] operation_options wait_options() const noexcept;
     [[nodiscard]] bool worker_accepts_locked() const noexcept;
     [[nodiscard]] bool mandatory_drain_locked() const noexcept;
@@ -271,10 +284,6 @@ struct blocking_offload_state_impl final : blocking_offload_state<std::invoke_re
 
     static void run_entry(blocking_offload_state_base& base) noexcept {
         auto& self = static_cast<blocking_offload_state_impl&>(base);
-        if (!self.try_start()) {
-            self.call_.reset();
-            return;
-        }
         blocking_payload<result_type> payload_value;
         try {
             if constexpr (std::is_void_v<result_type>) {
@@ -299,6 +308,9 @@ struct blocking_offload_state_impl final : blocking_offload_state<std::invoke_re
     static constexpr blocking_offload_ops ops{
         .run_ = &run_entry,
         .discard_ = &discard_entry,
+        .retire_ = [](blocking_offload_state_base& base) noexcept {
+        static_cast<blocking_offload_state_impl&>(base).call_.reset();
+    },
     };
 
     std::optional<fn_type> call_;
@@ -685,9 +697,10 @@ template <blocking_callable fn_type>
     return detail::launch_blocking(std::move(worker_value), std::move(fn), std::move(options), detail::blocking_wait_mode::detach, std::weak_ptr(detail::blocking_pool_access::state(pool)));
 }
 
-// Like run_blocking(), except once a pool thread claims `fn`, timeout/stop/
-// worker_stopping do not detach: the caller stays suspended until `fn` returns
-// and destroys its captures.
+// Unlike run_blocking(), always retires `fn` before returning. If cancellation
+// beats the pool claim, the waiting worker destroys the unstarted callable
+// without waiting for a pool thread. After claim, the caller joins execution
+// and capture destruction, even on timeout, cancellation or worker shutdown.
 template <blocking_callable fn_type>
 [[nodiscard]] auto run_blocking_joined(worker_ref worker_value, fn_type fn, operation_options options = {}) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
     return detail::launch_blocking(std::move(worker_value), std::move(fn), std::move(options), detail::blocking_wait_mode::join);

@@ -4,6 +4,7 @@
 #include <coroutine>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 
@@ -240,6 +241,39 @@ private:
     // Reuse next_ after unlinking; draining a shutdown batch cannot allocate.
     intrusive_fifo<waiter_type, &waiter_type::next_> ready_;
 };
+
+// Arm before linking: setup failure has nothing to undo. The domain decides
+// admission under its lock; only a committed suspension is ever reachable by
+// a releasing thread. A successful admission can itself wake other waiters.
+template <typename waiter_type, typename try_complete_type>
+[[nodiscard]] bool suspend_fifo_wait(
+    waiter_type& node, std::coroutine_handle<> continuation, std::mutex& mutex, intrusive_waiter_fifo<waiter_type>& queue,
+    try_complete_type try_complete_locked, bounded_wait_arm_mode mode = bounded_wait_arm_mode::regular) {
+    return suspend_bounded_wait<waiter_type, &waiter_type::on_end>(
+        node.wait_, node, continuation, mode,
+        [](std::coroutine_handle<>) -> bool {
+        throw;
+    },
+        [&node, &mutex, &queue, &try_complete_locked](bool armed, auto&& suspend_here) noexcept {
+        bounded_wait_batch<waiter_type> ready;
+        const std::lock_guard lock(mutex);
+        if (try_complete_locked(armed, ready)) {
+            return false;
+        }
+        queue.push_back(node);
+        suspend_here();
+        return true;
+    });
+}
+
+template <typename waiter_type>
+void end_fifo_wait(waiter_type& node, wait_status status, std::mutex& mutex, intrusive_waiter_fifo<waiter_type>& queue) noexcept {
+    bounded_wait_batch<waiter_type> ready;
+    const std::lock_guard lock(mutex);
+    if (queue.remove(node)) {
+        ready.complete(node, status);
+    }
+}
 
 }  // namespace detail
 

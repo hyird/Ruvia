@@ -214,6 +214,60 @@ TEST(Ruvia, connection_registry_closes_adopted_and_accepted_ids_and_retains_owne
     EXPECT_TRUE(open_count.load() == close_count.load() && destroyed.load() == server.worker_count() + 1 && failures.load() == 1u);
 }
 
+TEST(Ruvia, connection_wait_can_leave_a_pending_listener_transaction_without_disturbing_it) {
+    worker_pool_fixture rt;
+    worker_pool_fixture caller(1, 1);
+    asio::io_context io;
+    ruvia::test::tcp_port_reservation serving(io), extra(io);
+    const ruvia::listener_endpoint ep{.address_ = "127.0.0.1", .port_ = serving.endpoint().port()};
+    std::binary_semaphore entered{0};
+    ruvia::http_server_group server(rt.loops_, [&entered](const ruvia::worker_ref&) {
+        return ruvia::http_server_callbacks{.connection_ = [&entered](ruvia::server_connection& connection) -> ruvia::task<void> {
+            entered.release();
+            (void)co_await connection.read();
+        }};
+    });
+    server.append_listener(raw_cfg(serving.endpoint().port()));
+    rt.call0(server.start(rt.w0()));
+    EXPECT_THROW(rt.call0(server.shutdown(caller.w0())), std::logic_error);
+    EXPECT_THROW(rt.call0(server.wait_connections_closed({}, ep)), std::logic_error);
+    asio::ip::tcp::socket peer(io);
+    peer.connect(serving.endpoint());
+    ASSERT_TRUE(entered.try_acquire_for(5s));
+
+    auto held = rt.call0(server.prepare_listeners(rt.w0(), std::array{raw_cfg(extra.endpoint().port())}));
+    ruvia::stop_source cancel;
+    auto cancelled = caller.submit0(server.wait_connections_closed(caller.w0(), ep, {.stop_token_ = cancel.token()}));
+    auto stopped = caller.submit0(server.wait_connections_closed(caller.w0(), ep));
+    auto remove = caller.submit0(server.remove_listener(caller.w0(), ep));
+    // The last submission's timer also witnesses that the preceding controls
+    // have reached the same worker while the prepared batch still owns admission.
+    auto expired = caller.submit0(server.wait_connections_closed(caller.w0(), ep, {.timeout_ = 50ms}));
+    EXPECT_TRUE(expired.wait_for(2s));
+    EXPECT_FALSE(cancelled.ready() || stopped.ready() || remove.ready());
+    cancel.request_stop();
+    EXPECT_TRUE(cancelled.wait_for(2s));
+    caller.pool_.request_stop();
+    EXPECT_TRUE(stopped.wait_for(2s) && remove.wait_for(2s));
+    EXPECT_EQ(server.stats().active_connections_, 1U);
+    rt.call0(std::move(held).activate());
+
+    expect_errc([&] {
+        std::move(expired).take_value();
+    }, std::errc::timed_out);
+    for (auto* interrupted : {&cancelled, &stopped}) {
+        expect_errc([interrupted] {
+            std::move(*interrupted).take_value();
+        }, std::errc::operation_canceled);
+    }
+    EXPECT_THROW(std::move(remove).take_value(), std::logic_error);
+    rt.call0(server.remove_listener(rt.w0(), {.address_ = "127.0.0.1", .port_ = extra.endpoint().port()}));
+    peer.close();
+    rt.call0(server.wait_connections_closed(rt.w0(), ep, {.timeout_ = 2s}));
+    rt.call0(server.remove_listener(rt.w0(), ep));
+    rt.call0(server.shutdown(rt.w0()));
+}
+
 TEST(Ruvia, connection_wait_requires_all_workers_to_be_idle_together) {
     worker_pool_fixture rt;
     asio::io_context io;

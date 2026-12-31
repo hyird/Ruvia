@@ -163,9 +163,8 @@ struct app_state final {
     app_lifecycle lifecycle_;
     // Controls never hold a mutex across suspension. The synchronous run()
     // owner keeps the published runtime and frozen configuration alive until
-    // every admitted control (including its blocking preparation) and every
-    // startup stop rollback in progress has released its count.
-    runtime_control_gate runtime_control_gate_;
+    // every queued or admitted control and every stop request in progress
+    // has released its count.
     std::size_t runtime_controls_{};
 };
 
@@ -206,6 +205,8 @@ struct app_worker_slot final {
 
 struct app_runtime_graph final {
     app_runtime_graph() = default;
+
+    listener_control controls_;
 
     // Declared before workers so it is destroyed after suspended worker tasks.
     std::unique_ptr<blocking_pool> blocking_pool_;

@@ -30,7 +30,8 @@ struct prepared_listener_access;
 // prepare 成功时 TLS、QUIC 与全部 worker 资源已就绪；同宿主的其他监听
 // 控制等待该事务结束。多个端点须用 prepare_listeners 同批准备，不能在持有
 // 票据时再 await 本宿主监听控制。先发布业务配置，再 activate()。
-// 任一项准备失败、放弃票据或宿主关闭均回滚整批，不影响原有监听。
+// 任一项准备失败、放弃票据、准备时的 caller worker 停止或宿主关闭，
+// 均回滚尚未提交的整批事务，不影响原有监听。
 // 可跨线程移动、析构；activate/cancel 必须在 prepare 的 caller worker 上 await。
 // 消耗型操作在调用时接管句柄；丢弃冷任务或析构句柄均请求回滚。
 // 析构不阻塞；cancel() 等待回滚完成。caller 与宿主循环须驱动至操作完成。
@@ -98,10 +99,11 @@ public:
     // QUIC) continue on the old generation unless close_connections_ is set.
     [[nodiscard]] task<void> replace_listener(worker_ref caller, const listener_endpoint& endpoint, listen_config config, listener_remove_options options = {}) &;
     // Completes once the serving or latest removed listener `endpoint` names
-    // has no live TCP/TLS or QUIC connection (at once when it has none). A
-    // timeout or stop in `options`, or the host stopping, throws
-    // std::system_error (timed_out or operation_canceled) and leaves the
-    // connections alone.
+    // has no live TCP/TLS or QUIC connection. A single deadline covers both
+    // waiting for earlier controls and waiting for the selected generation
+    // to become idle. Timeout, cancellation, caller or host stop throws
+    // std::system_error (timed_out or operation_canceled); the wait itself
+    // never closes connections or cancels another control.
     [[nodiscard]] task<void> wait_connections_closed(worker_ref caller, const listener_endpoint& endpoint, operation_options options = {}) &;
     // Replaces the identity source (tls_config::identities_) of the
     // HTTPS listener `endpoint` names, for TLS over TCP and its HTTP/3
@@ -282,8 +284,8 @@ public:
     // Owner loop, while running. Completes once the listener `endpoint` names
     // -- serving, or the latest removed one still holding connections -- has
     // no live connection (listener_stats::active_connections_ reached zero),
-    // at once when it has none. Composes "remove_listener, then wait, then
-    // shutdown"; shutdown itself still closes connections directly. A
+    // once earlier controls have completed. As for listener_controls, the
+    // deadline starts with the task and includes that queue. A
     // timeout or stop in `options` throws std::system_error (timed_out or
     // operation_canceled) and leaves the connections alone; so does the
     // host's shutdown (operation_canceled). An unknown endpoint throws

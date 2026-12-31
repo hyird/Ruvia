@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <optional>
 #include <span>
@@ -183,6 +184,15 @@ struct worker_pool_fixture final {
     }
     [[nodiscard]] ruvia::worker_ref w0() const noexcept {
         return loops_[0].worker();
+    }
+    // Earlier submissions have started, even if they are still suspended.
+    void sync_primary() const {
+        std::promise<void> marker;
+        auto reached = marker.get_future();
+        ASSERT_TRUE(w0().post([marker = std::move(marker)]() mutable {
+            marker.set_value();
+        }).accepted());
+        reached.get();
     }
     template <typename T>
     T call(std::size_t idx, ruvia::task<T> task) const {

@@ -229,8 +229,8 @@ private:
             return group_.workers_[index]->connections_;
         }
         [[nodiscard]] bool post_worker_control(std::size_t index, move_only_function<void()> command) const;
-        [[nodiscard]] stop_token worker_stop_token(std::size_t index) const noexcept {
-            return group_.workers_[index]->token_;
+        [[nodiscard]] const listener_control& controls() const noexcept {
+            return group_.controls_;
         }
 #if defined(_WIN32)
         [[nodiscard]] windows_acceptor& acceptor() const noexcept {
@@ -244,7 +244,6 @@ private:
 #endif
     };
 
-    [[nodiscard]] runtime_control_gate& control_gate() noexcept;
     [[nodiscard]] listener_catalog& catalog() noexcept {
         return listeners_;
     }
@@ -277,18 +276,18 @@ private:
     std::unique_ptr<windows_acceptor> acceptor_;
     std::atomic<std::size_t> retiring_members_;
 #endif
-    runtime_control_gate gate_;
+    listener_control controls_;
     std::mutex config_mutex_;
     std::vector<std::unique_ptr<owned_listen_configs>> staged_;
     std::vector<std::unique_ptr<owned_listen_configs>> staged_external_;
     std::optional<std::vector<http_client_ip_extractor>> staged_trusted_proxies_;
     std::optional<route_collection> staged_routes_;
     bool startup_requested_{};
-    std::atomic<bool> closing_{};
     std::mutex failure_mutex_;
     std::exception_ptr failure_;
     bool failure_observed_{};
-    bool started_{};
+    // Runtime pins check startup before joining the control queue.
+    std::atomic<bool> started_{};
     listener_validation_options listener_validation_;
     bool observe_client_hello_{};
     const std::chrono::steady_clock::time_point key_origin_{std::chrono::steady_clock::now()};

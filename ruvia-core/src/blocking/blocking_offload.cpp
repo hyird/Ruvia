@@ -91,22 +91,18 @@ bool blocking_offload_state_base::try_start() noexcept {
     blocking_offload_wait_base* wake = nullptr;
     {
         const std::lock_guard lock(mutex_);
-        if (phase_ != blocking_offload_phase::pending) {
-            return false;
-        }
-        if (!worker_accepts_locked()) {
-            wake = finish_without_payload_locked(blocking_offload_phase::worker_stopping, blocking_status::worker_stopping);
-        } else if (stop_token_.stop_requested()) {
-            wake = finish_without_payload_locked(blocking_offload_phase::cancelled, blocking_status::cancelled);
-        } else if (deadline_.expired()) {
-            wake = finish_without_payload_locked(blocking_offload_phase::timed_out, blocking_status::timed_out);
-        } else {
+        // Execution and pool discard must both claim the callable. A joined
+        // waiter that wins cancellation owns its destruction instead.
+        if (phase_ == blocking_offload_phase::pending && can_publish_locked(wake)) {
             phase_ = blocking_offload_phase::running;
             return true;
         }
     }
     if (wake != nullptr) {
         wake->wake();
+    }
+    if (mode_ != blocking_wait_mode::join) {
+        ops_->retire_(*this);
     }
     return false;
 }
@@ -170,7 +166,7 @@ bool blocking_offload_state_base::can_publish_locked(blocking_offload_wait_base*
     if (phase_ != blocking_offload_phase::running && phase_ != blocking_offload_phase::pending) {
         return false;
     }
-    if (mode_ == blocking_wait_mode::join && phase_ == blocking_offload_phase::running) {
+    if (mandatory_drain_locked()) {
         return true;
     }
     if (!worker_accepts_locked()) {
@@ -203,6 +199,7 @@ bool blocking_offload_wait_base::teardown_unsettled() noexcept {
         return false;
     }
     bool discard_payload = false;
+    bool retire_call = false;
     {
         const std::lock_guard lock(state_->mutex_);
         if (wait_.completion().unconsumed_after_suspend()) {
@@ -214,9 +211,13 @@ bool blocking_offload_wait_base::teardown_unsettled() noexcept {
                 state_->phase_ = blocking_offload_phase::abandoned;
             }
         }
+        retire_call = state_->phase_ == blocking_offload_phase::abandoned;
         if (const auto ready = wait_.completion().take_ready_before_suspend(); ready && *ready == blocking_status::completed) {
             discard_payload = true;
         }
+    }
+    if (retire_call) {
+        state_->retire_unclaimed();
     }
     wait_.cancel_deadline();
     settled_ = true;
@@ -304,6 +305,7 @@ blocking_status blocking_offload_wait_base::prepare_resume() {
     wait_.reset_stop();
     const auto outcome = wait_.completion().take_value();
     if (outcome != blocking_status::completed) {
+        state_->retire_unclaimed();
         settled_ = true;
         if (infra_failure_) {
             std::rethrow_exception(infra_failure_);
@@ -409,6 +411,11 @@ namespace {
         return reject(blocking_status::worker_stopping);
     }
     if (posted != post_status::accepted) {
+        // The pool can stop after reserving but before publishing this job.
+        // Its discard has returned, and no waiter will be constructed.
+        if (state) {
+            state->retire_unclaimed();
+        }
         return reject(posted == post_status::queue_full ? blocking_status::queue_full : blocking_status::pool_stopped);
     }
     return {.state_ = std::move(state), .status_ = blocking_status::completed};

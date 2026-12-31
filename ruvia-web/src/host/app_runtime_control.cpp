@@ -12,7 +12,6 @@
 #include "ruvia/app.h"
 #include "ruvia/http_server.h"
 #include "ruvia/move_only_function.h"
-#include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
 #include "server/connection/worker_connections.h"
@@ -85,8 +84,8 @@ public:
     [[nodiscard]] bool post_worker_control(std::size_t index, move_only_function<void()> command) const noexcept {
         return runtime_->workers_[index].runtime_->runtime().post_control(std::move(command));
     }
-    [[nodiscard]] stop_token worker_stop_token(std::size_t index) const noexcept {
-        return runtime_->workers_[index].runtime_->cancellation();
+    [[nodiscard]] const detail::listener_control& controls() const noexcept {
+        return runtime_->controls_;
     }
 #if defined(_WIN32)
     [[nodiscard]] detail::windows_acceptor& acceptor() const noexcept {
@@ -149,10 +148,6 @@ private:
             total.document_root_refresh_failures_ = pin.runtime().document_root_->failures();
         }
         return total;
-    }
-
-    [[nodiscard]] detail::runtime_control_gate& control_gate() noexcept {
-        return state_->runtime_control_gate_;
     }
 
     [[nodiscard]] app_runtime_pin pin_running_runtime(const char* not_running_message) const {

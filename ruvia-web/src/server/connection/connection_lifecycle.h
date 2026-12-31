@@ -109,12 +109,11 @@ public:
 
     // Intrusive, allocation-free bounded wait for active() to reach zero.
     // Lives in the waiting coroutine frame; release() may run on another worker
-    // and wakes this waiter on caller_ via bounded_wait_node.
-    class idle_waiter final {
-    public:
+    // and wakes this waiter on worker_ via bounded_wait_node.
+    struct idle_waiter final {
         idle_waiter(connection_count& count RUVIA_LIFETIMEBOUND, worker_ref caller, operation_options options) noexcept :
             count_(&count),
-            caller_(std::move(caller)),
+            worker_(std::move(caller)),
             wait_(std::move(options)) {}
         idle_waiter(const idle_waiter&) = delete;
         idle_waiter& operator=(const idle_waiter&) = delete;
@@ -125,18 +124,16 @@ public:
 
         [[nodiscard]] bool await_ready();
         [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation);
-        [[nodiscard]] wait_result<void> await_resume() noexcept;
+        [[nodiscard]] wait_status await_resume() noexcept;
 
-    private:
-        friend class connection_count;
-        void unlink() noexcept;
         void on_end(wait_status status) noexcept;
         connection_count* count_;
-        worker_ref caller_;
-        idle_waiter** previous_{nullptr};
+        worker_ref worker_;
+        idle_waiter* previous_{nullptr};
         idle_waiter* next_{nullptr};
+        bool queued_{};
         // Last so stop callback teardown completes before any state it touches.
-        bounded_wait_node<wait_result<void>> wait_;
+        bounded_wait_node<wait_status> wait_;
     };
 
     [[nodiscard]] idle_waiter wait_idle(worker_ref caller, operation_options options) & noexcept RUVIA_LIFETIMEBOUND {
@@ -156,25 +153,10 @@ public:
             }
             return;
         }
-        idle_waiter* wake_head = nullptr;
-        {
-            const std::lock_guard lock(mutex_);
-            active_.store(0, std::memory_order_release);
-            while (waiters_ != nullptr) {
-                auto* const waiter = waiters_;
-                waiter->unlink();
-                if (waiter->wait_.completion().complete(wait_result<void>::from_value())) {
-                    waiter->next_ = wake_head;
-                    wake_head = waiter;
-                }
-            }
-        }
-        while (wake_head != nullptr) {
-            auto* const waiter = wake_head;
-            wake_head = std::exchange(waiter->next_, nullptr);
-            const auto caller = waiter->caller_;
-            waiter->wait_.wake(caller);
-        }
+        bounded_wait_batch<idle_waiter> ready;
+        const std::lock_guard lock(mutex_);
+        active_.store(0, std::memory_order_release);
+        ready.complete_all(waiters_, wait_status::value);
     }
 
     [[nodiscard]] static connection_count* first_active(std::span<const std::shared_ptr<connection_count>> counts) {
@@ -203,7 +185,7 @@ private:
     std::atomic<std::size_t> active_{};
     connection_count* parent_;
     std::mutex mutex_;
-    idle_waiter* waiters_{};
+    intrusive_waiter_fifo<idle_waiter> waiters_;
 };
 
 // One admitted connection's place in its worker's connection_count, as a

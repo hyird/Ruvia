@@ -34,6 +34,7 @@
 #include "ruvia/app.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/asio_ip_endpoint.h"
+#include "ruvia/async_semaphore.h"
 #include "ruvia/crypto.h"
 #include "ruvia/http_server.h"
 #include "ruvia/tls_config.h"
@@ -109,8 +110,22 @@ void http_server_session_config::adopt_tls_identities(std::shared_ptr<const http
     }
 }
 
+task<async_semaphore::permit> listener_control::acquire(worker_ref caller) const& {
+    auto permit = co_await gate_.acquire(caller, {.stop_token_ = stopping_.token()});
+    if (!permit.has_value() || !caller.accepting() || stopping_.stop_requested()) {
+        throw std::logic_error("listener control is stopping");
+    }
+    co_return std::move(permit).take_value();
+}
+
 class prepared_listener_state final {
 public:
+    worker_shutdown_registration shutdown_registration_;
+
+    void worker_stopping() noexcept {
+        decide(false);
+    }
+
     explicit prepared_listener_state(worker_ref caller) :
         caller_(std::move(caller)),
         ready_(caller_),
@@ -157,8 +172,8 @@ public:
         auto registration = stopping.register_callback([this]() noexcept {
             decide(false);
         });
-        if (stopping.stop_requested()) {
-            throw std::logic_error("prepared listener host is stopping");
+        if (!caller_.accepting() || stopping.stop_requested()) {
+            throw std::logic_error("listener preparation is stopping");
         }
         ready_receipt_->complete();
         ready_receipt_.reset();
@@ -198,7 +213,7 @@ std::shared_ptr<prepared_listener_state> prepared_listener_access::make(worker_r
 }
 
 task<prepared_listener> prepared_listener_access::launch(std::shared_ptr<prepared_listener_state> state, task<void> operation) {
-    if (!state->caller_.is_current() || !state->caller_.accepting()) {
+    if (!state->caller_.is_current() || !state->caller_.register_shutdown(state, &prepared_listener_state::shutdown_registration_)) {
         throw std::logic_error("listener preparation must run on its live caller worker");
     }
     async_start(std::move(operation), asio::bind_executor(asio_executor(state->caller_), [state](std::exception_ptr failure) {
@@ -351,7 +366,7 @@ listener_resources prepare_listener_resources(std::span<listener_entry> entries,
     return resources;
 }
 
-task<listener_candidate> prepare_listener_addition(worker_ref caller, owned_listen_configs input, listener_run run) {
+task<listener_candidate> prepare_listener_addition(worker_ref caller, stop_token stopping, owned_listen_configs input, listener_run run) {
     const bool routed = run.routes_ != nullptr;
     const bool blocking = input.needs_tls_preparation() || (routed && !run.active_plan_ && input.uses_routes());
     auto prepare = [input = std::move(input), run]() mutable {
@@ -361,7 +376,7 @@ task<listener_candidate> prepare_listener_addition(worker_ref caller, owned_list
         return candidate;
     };
     if (blocking) {
-        co_return co_await run_listener_control_blocking(std::move(caller), std::move(prepare));
+        co_return co_await run_listener_control_blocking(std::move(caller), std::move(stopping), std::move(prepare));
     }
     co_return prepare();
 }

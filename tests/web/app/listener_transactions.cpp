@@ -282,6 +282,17 @@ TEST(Ruvia, application_prepared_batch_transactions_persistence_and_cold_socket_
             auto dropped = ctl(app.prepare_listeners(ctl_worker(), ab_cfgs));
         }
         pending_after_stop.emplace(ctl(app.prepare_listeners(ctl_worker(), ab_cfgs)));
+        auto waiting = controls().submit0(app.wait_connections_closed(ctl_worker(), {.address_ = "127.0.0.1", .port_ = ab.endpoint().port()}));
+        controls().sync_primary();
+        EXPECT_FALSE(waiting.ready());
+        app.request_stop();
+        ASSERT_TRUE(waiting.wait_for(2s));
+        try {
+            std::move(waiting).take_value();
+            ADD_FAILURE() << "a queued control crossed application shutdown";
+        } catch (const std::system_error& error) {
+            EXPECT_EQ(error.code(), std::errc::operation_canceled);
+        }
     }
     EXPECT_THROW(ctl(std::move(*pending_after_stop).activate()), std::logic_error);
     {

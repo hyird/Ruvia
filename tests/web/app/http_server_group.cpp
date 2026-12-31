@@ -701,10 +701,11 @@ TEST(Ruvia, independent_group_cross_worker_add_tls_cancel_and_member_retirement)
         auto [prog, tr] = wait_caller_tick(rt);
         const auto queued = rt.pool_.stats().queued_;
         group.request_stop();
+        const bool cancelled = op.wait_for(2s);
         held.release();
-        EXPECT_TRUE(prog == std::future_status::ready && queued > 0U);
+        EXPECT_TRUE(prog == std::future_status::ready && queued > 0U && cancelled);
         std::move(tr).take_value();
-        EXPECT_ANY_THROW(std::move(op).take_value());
+        EXPECT_THROW(std::move(op).take_value(), std::logic_error);
         rt.call0(group.shutdown(rt.w0()));
         expect_refused(tls_port.endpoint());
         EXPECT_TRUE(rt.loops_[0].worker().accepting() && rt.loops_[1].worker().accepting());
@@ -728,6 +729,26 @@ TEST(Ruvia, independent_group_cross_worker_add_tls_cancel_and_member_retirement)
         EXPECT_TRUE(group.stats().active_connections_ == 0U && rt.loops_[0].worker().accepting());
         expect_refused(port.endpoint());
     }
+}
+
+TEST(Ruvia, independent_group_rolls_back_a_held_batch_when_its_external_caller_stops) {
+    external_loops rt;
+    worker_pool_fixture caller(1, 1);
+    asio::io_context io;
+    ruvia::test::tcp_port_reservation port(io);
+    ruvia::http_server_group group(rt.loops_, &answer_callbacks);
+    rt.call0(group.start(rt.w0()));
+    {
+        auto held = caller.call0(group.prepare_listeners(caller.w0(), std::array{plain_cfg(port.endpoint().port())}));
+        auto retry = rt.loops_[0].submit(group.add_listener(rt.w0(), plain_cfg(port.endpoint().port()))).take_value();
+        rt.call0(noop_coro());
+        EXPECT_FALSE(retry.ready());
+        caller.pool_.request_stop();
+        ASSERT_TRUE(retry.wait_for(2s));
+        std::move(retry).take_value();
+        (void)request(port.endpoint().port());
+    }
+    rt.call0(group.shutdown(rt.w0()));
 }
 
 TEST(Ruvia, independent_group_prepared_batch_transactions_and_facade_destruction) {

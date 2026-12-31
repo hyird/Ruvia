@@ -1495,11 +1495,12 @@ int first_value() {
 | `std::size_t capacity() const noexcept;`、`std::size_t available() const noexcept;`、`bool closed() const noexcept;` | 固定上限、当前可立即获取的数量（关闭后为零）和关闭状态；快照不预留许可 |
 | `std::optional<permit> try_acquire() const noexcept;` | 即时尝试，满额或已关闭时返回 `std::nullopt`，不插队 |
 | `task<wait_result<permit>> acquire(worker_ref worker, operation_options options = {}) const&;`、`acquire(worker_ref, operation_options = {}) const&& = delete;` | 冷任务拥有状态、Worker 端点与选项，不借用信号量对象。启动时须在指定 Worker（否则抛 `std::logic_error`）；可立即准入时同步完成，满额时按入队顺序等待 |
+| `task<wait_result<permit>> acquire_for_cleanup(worker_ref worker) const&;`、`acquire_for_cleanup(worker_ref) const&& = delete;` | 仅用于已准入任务的必要收尾。仍须在指定 Worker 启动，与普通请求共用同一 FIFO，不插队。即使 Worker 已停止接收新任务也能获取或等待许可，只有信号量关闭会拒绝；调用方须驱动循环至收尾完成 |
 | `void close() noexcept;`、`~async_semaphore();` | 关闭幂等，不等待持有者；析构也关闭。排队者和其后启动的冷任务得到 `wait_status::closed`，不撤销已提交的许可 |
 | `permit(permit&&) noexcept;`、`permit& operator=(permit&&) noexcept;`、`~permit();` | `async_semaphore::permit` 只能移动。移动赋值先归还目标原有的许可；析构自动归还。许可可比信号量对象活得更久 |
 | `bool permit::valid() const noexcept;`、`void permit::release() noexcept;` | 可在任意线程提前归还；归还或移出后 `valid()` 为 `false`，重复归还无效。同一许可对象由单一持有者操作 |
 
-- **交接**：取消、超时或调用方 Worker 停机分别以 `cancelled`、`timed_out`、`worker_stopping` 结束该等待，不影响其他 Worker。归还时跳过已失效的等待者，直接把许可留给最早的有效等待者；已提交的交接不会被之后的取消、超时或关闭撤销。挂起者通过原 Worker 的完成通道恢复，归还线程不内联执行它。FIFO 保证准入顺序，不保证不同 Worker 的执行顺序。
+- **交接**：取消、超时或调用方 Worker 停机分别以 `cancelled`、`timed_out`、`worker_stopping` 结束普通 `acquire()`，不影响清理请求或其他 Worker。归还时跳过已失效的等待者，直接把许可留给最早的有效等待者；已提交的交接不会被之后的取消、超时或关闭撤销。挂起者通过原 Worker 的完成通道恢复，归还线程不内联执行它。FIFO 保证准入顺序，不保证不同 Worker 的执行顺序。
 - **持有**：成功的 `wait_result<permit>` 本身就占用一份许可，直到结果销毁或将许可移出。需要限制实际阻塞调用时，把许可移入工作闭包。只在等待协程中持有许可会在 `run_blocking` 提前返回时过早放行后继；若选择 `run_blocking_joined`，也可在等待协程中持有到调用结束。
 
 例如，启动时创建 `auto files = std::make_shared<ruvia::async_semaphore>(2);`，所有 Worker 调用下列函数时传入同一个 `files`。它限制同时排队或执行的文件操作总数，其他类别可用独立配额；不为任何类别预留专用线程。
@@ -1640,8 +1641,8 @@ ruvia::task<ruvia::wait_result<std::uintmax_t>> limited_file_size(
 - **校验时机切分（调用期同步判空 vs `co_await` 启动期亲和校验）**：全部四个重载在**调用创建冷 `task` 前**同步判空可空可调用对象（`move_only_function`、`function_ref`、`std::function`、函数指针、成员指针），为空时立即同步抛 `std::invalid_argument`（不分配协程帧）；而 `!worker_value.is_current()` 推迟到 **`co_await` 启动返回的 `task` 时**校验，不在目标 Worker 线程启动时在投递 `fn` 前抛 `std::logic_error`。
 - **预判**：启动后依次判定，命中即返回且不投递 `fn`：无池 → `unavailable`；令牌已停止 → `cancelled`；截止期已过 → `timed_out`；Worker 不再接收 → `worker_stopping`。
 - **投递**：池先预留槽位，再把 `fn` 移入队列闭包。准入时队列已满或池已停止，不构造闭包，分别返回 `queue_full` 或 `pool_stopped`。预留后构造失败会释放槽位并传播异常；构造期间池停止则不发布闭包，返回 `pool_stopped`。
-- **认领前**：池线程使用与等待端相同的停止令牌和绝对截止期。已取消、已到期或 Worker 已停止接收时不执行 `fn`，无需等待调用方先恢复。相对期限从任务启动时计。
-- **认领后与 `run_blocking_joined` 返回契约**：无法中断已开始执行的 `fn`。`run_blocking` 在取消、超时或 Worker 停机后立即停止等待并以相应状态返回，迟到结果在池线程丢弃；**`run_blocking_joined` 中 `options.timeout_`、`options.stop_token_` 与 `worker_value` 停机仅在池线程认领 `fn` 之前能以 `timed_out` / `cancelled` / `worker_stopping` 结束调用——一旦池线程已认领开始执行 `fn`，即使等待期间发生超时、取消或 Worker 停机，调用方仍挂起等待 `fn` 执行完毕且其闭包捕获在池线程完全析构后再返回 `fn` 的实际执行结果（`completed` 持值或 `failed` 持异常），而非 `timed_out` / `cancelled` / `worker_stopping`**（仅当等待基础设施如定时器分配抛异常时，在排空已启动的 `fn` 及闭包析构后重抛该基础设施异常），从而防止调用方清理路径与运行中的 `fn` 并发访问独占文件、缓冲或租约。
+- **认领前**：池线程与等待端使用相同的停止令牌和绝对截止期，相对期限从任务启动时计。取消、超时或 Worker 停机先发生时，不执行 `fn`，分别返回 `cancelled`、`timed_out` 或 `worker_stopping`。`run_blocking_joined` 在等待 Worker 上销毁未认领的闭包再返回，无须等池线程空闲；队列槽位仍可能保留至出队或池停止。若池先丢弃该项，则销毁闭包后返回 `pool_stopped`。
+- **认领后**：无法中断已开始执行的 `fn`。`run_blocking` 在取消、超时或 Worker 停机后立即停止等待，迟到结果在池线程丢弃。**`run_blocking_joined` 始终等到 `fn` 执行结束且闭包捕获在池线程析构后才返回实际结果**（`completed` 持值或 `failed` 持异常）；定时器分配等等待设施异常也在收尾后才重抛。调用方因此可以安全清理独占文件、缓冲或租约。
 - **结果**：从不为拒绝抛出，状态说明发生了什么；`fn` 的异常保存在结果中；结果在接收 Worker 上移动失败时以 `from_error` 返回。用 `std::move(result).take_value()` 把拒绝转为异常并重抛 `fn` 自身的异常。
 - **池来源**：默认重载在任务启动时使用 `worker_ref::blocking_pool()`（见 [`worker_pool_options`](#api-worker-pool-h)）。显式传入 `blocking_pool&` 时，创建冷任务即固定目标，不延长池寿命；通过上述预判后，原池已停止或析构则返回 `pool_stopped`，不改投 Worker 绑定池或同址新池。
 

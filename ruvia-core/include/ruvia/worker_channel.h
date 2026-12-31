@@ -181,20 +181,8 @@ public:
         }
 
         [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
-            return suspend_bounded_wait<waiter, &waiter::on_end>(
-                wait_, *this, continuation, bounded_wait_arm_mode::regular,
-                [](std::coroutine_handle<>) -> bool {
-                throw;
-            },
-                [this](bool armed, auto&& suspend_here) noexcept {
-                wake_batch ready;
-                const std::lock_guard lock(state_.mutex_);
-                if (try_complete_locked(armed, ready)) {
-                    return false;
-                }
-                queue_.push_back(*this);
-                suspend_here();
-                return true;
+            return suspend_fifo_wait(*this, continuation, state_.mutex_, queue_, [this](bool armed, wake_batch& ready) noexcept {
+                return try_complete_locked(armed, ready);
             });
         }
 
@@ -205,11 +193,7 @@ public:
         }
 
         void on_end(wait_status status) noexcept {
-            wake_batch ready;
-            const std::lock_guard lock(state_.mutex_);
-            if (queue_.remove(*this)) {
-                ready.complete(*this, status);
-            }
+            end_fifo_wait(*this, status, state_.mutex_, queue_);
         }
 
         waiter* previous_{nullptr};

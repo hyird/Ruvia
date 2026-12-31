@@ -157,7 +157,8 @@ web_worker_ref application::worker_for(std::string_view key) const {
 
 void application::request_stop() & noexcept {
     auto& state_value = *state_;
-    detail::app_runtime_graph* rollback = nullptr;
+    detail::app_runtime_graph* runtime = nullptr;
+    bool rollback = false;
     {
         std::lock_guard lock(state_value.mutex_);
         const auto request = state_value.lifecycle_.request_stop();
@@ -169,13 +170,17 @@ void application::request_stop() & noexcept {
         // rolls back a published runtime here instead; the control count pins
         // it against retirement while its stop callbacks run outside the lock,
         // where they may reenter the application.
-        if (request == detail::app_stop_request::startup && state_value.runtime_ != nullptr) {
-            rollback = state_value.runtime_.get();
+        if (state_value.runtime_ != nullptr) {
+            runtime = state_value.runtime_.get();
+            rollback = request == detail::app_stop_request::startup;
             ++state_value.runtime_controls_;
         }
     }
-    if (rollback != nullptr) {
-        detail::request_runtime_stop(*rollback);
+    if (runtime != nullptr) {
+        runtime->controls_.stopping_.request_stop();
+        if (rollback) {
+            detail::request_runtime_stop(*runtime);
+        }
         // Notify before unlocking: the woken run() owner retires the runtime
         // and may return, ending the application, as soon as the lock frees.
         std::lock_guard lock(state_value.mutex_);

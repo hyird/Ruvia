@@ -182,6 +182,48 @@ TEST(RuviaCoreSemaphoreTest, WorkerShutdownRetiresOnlyItsOwnQueueEntry) {
     EXPECT_EQ(gate.available(), 1U);
 }
 
+TEST(RuviaCoreSemaphoreTest, CleanupSharesFifoThroughWorkerStopButNotSemaphoreClose) {
+    ruvia::test::handoff_worker live;
+    ruvia::test::handoff_worker stopping;
+    ruvia::async_semaphore gate(1);
+    auto held = gate.try_acquire();
+    ASSERT_TRUE(held);
+    auto first = live.loop_.submit(gate.acquire(live.worker_)).take_value();
+    live.poll_as_runner();
+    auto ordinary = stopping.loop_.submit(gate.acquire(stopping.worker_)).take_value();
+    auto cleanup = stopping.loop_.submit(gate.acquire_for_cleanup(stopping.worker_)).take_value();
+    auto last = stopping.loop_.submit(gate.acquire_for_cleanup(stopping.worker_)).take_value();
+    stopping.poll_as_runner();
+    stopping.attachment_.request_stop();
+    stopping.poll_as_runner();
+    EXPECT_TRUE(ordinary.ready());
+    EXPECT_FALSE(cleanup.ready() || last.ready());
+
+    held->release();
+    live.poll_as_runner();
+    EXPECT_TRUE(first.ready());
+    if (first.ready()) {
+        EXPECT_TRUE(std::move(first).take_value().ok());
+    }
+    gate.close();
+    stopping.stop_and_run();
+    live.stop_and_run();
+    EXPECT_EQ(std::move(ordinary).take_value().status(), ruvia::wait_status::worker_stopping);
+    EXPECT_TRUE(std::move(cleanup).take_value().ok());
+    EXPECT_EQ(std::move(last).take_value().status(), ruvia::wait_status::closed);
+}
+
+TEST(RuviaCoreSemaphoreTest, AdmittedTaskCanBeginCleanupAfterWorkerStop) {
+    ruvia::test::run_on_io_loop([](ruvia::event_loop_attachment& loop, ruvia::worker_ref caller) -> ruvia::task<void> {
+        ruvia::async_semaphore gate(1);
+        loop.request_stop();
+        EXPECT_EQ((co_await gate.acquire(caller)).status(), ruvia::wait_status::worker_stopping);
+        auto permit = co_await gate.acquire_for_cleanup(caller);
+        EXPECT_TRUE(permit.ok());
+        EXPECT_FALSE(gate.try_acquire());
+    });
+}
+
 TEST(RuviaCoreSemaphoreTest, OwnerDestructionClosesColdAndQueuedRequestsButNotCommittedGrants) {
     ruvia::test::handoff_worker caller;
     auto gate = std::make_unique<ruvia::async_semaphore>(1);
