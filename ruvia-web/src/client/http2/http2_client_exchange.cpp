@@ -320,9 +320,10 @@ task<client_attempt_result> http_client_connection::execute_http2(const client_r
     const auto& request = execution.request_;
     auto& state_value = execution.response_;
     http2_client_stream stream(*this, state_value, execution.deadlines_);
-    http_client_response_cancellation cancellation(pool_, state_value, &stream, +[](void* target) noexcept {
-        static_cast<http2_client_stream*>(target)->cancel(client_abort_reason::cancelled);
-    });
+    const auto cancel_stream = [&stream]() noexcept {
+        stream.cancel(client_abort_reason::cancelled);
+    };
+    http_client_response_cancellation cancellation(state_value, cancel_stream);
     cancellation.arm(execution.stop_);
 
     {

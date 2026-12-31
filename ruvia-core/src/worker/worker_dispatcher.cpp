@@ -361,22 +361,20 @@ bool worker_dispatcher::enqueue_completion(worker_completion_node& node) noexcep
     if (node.run_ == nullptr) {
         std::terminate();
     }
-    bool post_wakeup = false;
-    bool track_defer = false;
-    {
-        const std::lock_guard lock(mutex_);
-        if (!attached_locked()) {
-            return false;
-        }
-        post_wakeup = completions_.enqueue_node_locked(node);
-        if (post_wakeup) {
-            track_defer = track_defer_for_wakeup_locked();
-        }
+    std::unique_lock lock(mutex_);
+    if (!attached_locked()) {
+        return false;
     }
-    if (post_wakeup) {
+    publish_completion_locked(node, lock);
+    return true;
+}
+
+void worker_dispatcher::publish_completion_locked(worker_completion_node& node, std::unique_lock<std::mutex>& lock) noexcept {
+    if (completions_.enqueue_node_locked(node)) {
+        const bool track_defer = track_defer_for_wakeup_locked();
+        lock.unlock();
         post_completion_wakeup_unlocked(track_defer);
     }
-    return true;
 }
 
 void worker_dispatcher::enqueue_completion_or_terminate(worker_completion_node& node) noexcept {

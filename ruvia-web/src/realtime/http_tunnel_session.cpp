@@ -270,7 +270,10 @@ void http_tunnel_session_core::abort(duplex_abort_mode mode) noexcept {
 
 task<void> http_tunnel_session_core::finish(operation_options operation) {
     if (!lane_.send_ended()) {
-        auto interrupt = lane_.arm_write_interrupt(operation, this, &abort_thunk_default, "HTTP tunnel finish");
+        auto abort_output = [this]() noexcept {
+            abort();
+        };
+        auto interrupt = lane_.arm_write_interrupt(operation, abort_output, "HTTP tunnel finish");
         const write_activity activity(*this);
         const auto error = co_await transport_.write_bytes({}, http_stream_end::end_stream);
         interrupt.throw_if_interrupted();
@@ -298,7 +301,10 @@ task<void> http_tunnel_session_core::drain() {
 }
 
 capability_scope::join_operation http_tunnel_session_core::join() {
-    return lane_.close_and_join(this, &abort_thunk_default);
+    auto abort_output = [this]() noexcept {
+        abort();
+    };
+    return lane_.close_and_join(abort_output);
 }
 
 void http_tunnel_session_core::idle_tick(void* raw, std::int64_t now) noexcept {
@@ -306,10 +312,6 @@ void http_tunnel_session_core::idle_tick(void* raw, std::int64_t now) noexcept {
     if (!self.lane_.aborted() && self.writes_in_flight_ == 0 && now - self.last_transfer_ms_ >= self.idle_timeout_ms_) {
         self.abort();
     }
-}
-
-void http_tunnel_session_core::abort_thunk_default(void* raw) noexcept {
-    static_cast<http_tunnel_session_core*>(raw)->abort();
 }
 
 task<std::optional<std::span<const std::byte>>> http_tunnel_session_core::read_thunk(void* raw, operation_options operation) {
@@ -390,7 +392,10 @@ task<std::optional<std::span<const std::byte>>> http_tunnel_session_core::read_c
 task<void> http_tunnel_session_core::write_chunk(outbound_bytes bytes_value, operation_options operation) {
     auto lease = lane_.claim_write(tunnel_lane_in_progress);
     lane_.require_send_open(tunnel_send_ended_message);
-    auto interrupt = lane_.arm_write_interrupt(operation, this, &abort_thunk_default, "HTTP tunnel write");
+    auto abort_output = [this]() noexcept {
+        abort();
+    };
+    auto interrupt = lane_.arm_write_interrupt(operation, abort_output, "HTTP tunnel write");
     const write_activity activity(*this);
     const auto error = co_await transport_.write_bytes(bytes_value.text(), http_stream_end::keep_open);
     interrupt.throw_if_interrupted();
@@ -426,7 +431,10 @@ task<std::optional<http_tunnel_input>> http_tunnel_session_core::read_datagram(o
 task<bool> http_tunnel_session_core::write_datagram(std::string_view bytes, operation_options operation) {
     auto lease = lane_.claim_write(tunnel_lane_in_progress);
     lane_.require_send_open(tunnel_send_ended_message);
-    auto interrupt = lane_.arm_write_interrupt(operation, this, &abort_thunk_default, "HTTP tunnel write");
+    auto abort_output = [this]() noexcept {
+        abort();
+    };
+    auto interrupt = lane_.arm_write_interrupt(operation, abort_output, "HTTP tunnel write");
     const write_activity activity(*this);
     try {
         const bool sent = co_await transport_.write_datagram(bytes);

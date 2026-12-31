@@ -47,8 +47,8 @@ void validate_response_stream_status(const http_request& request, http_status_co
 struct context_access final {
     // An interrupted output operation cannot withdraw what it wrote, so it
     // resets the request: the HTTP/2 or HTTP/3 stream, or the HTTP/1 connection.
-    static void reset_interrupted_request(void* raw_context) noexcept {
-        auto& request_services = static_cast<context*>(raw_context)->runtime_services();
+    static void reset_interrupted_request(context& value) noexcept {
+        auto& request_services = value.runtime_services();
         try {
             request_services.reset_request({});
         } catch (...) {

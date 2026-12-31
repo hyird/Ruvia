@@ -16,6 +16,7 @@
 #include "ruvia/asio_bridge.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/detail/http_validated_trailers_access.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http1_message_body.h"
 #include "ruvia/http_error.h"
@@ -251,7 +252,7 @@ std::size_t stream_body_reader::pipeline_size() const noexcept {
 
 task<std::optional<std::span<const std::byte>>> stream_body_reader::read(operation_options operation) {
     require_not_failed();
-    operation_abort_guard interrupt(interrupts_, worker_, operation, &read_cancellation_, &wake_read, "request body read");
+    operation_abort_guard interrupt(worker_, operation, function_ref<void() noexcept>::from_member<&stream_body_reader::wake_read>(*this), "request body read");
     const read_interrupt_scope running(read_interrupt_, interrupt);
     try {
         if (chunked()) {
@@ -314,7 +315,7 @@ task<std::optional<std::span<const std::byte>>> stream_body_reader::read(operati
 
 task<std::string_view> stream_body_reader::read_all(std::string& body, inbound_buffer_reservation& body_reservation, std::size_t max_bytes, operation_options operation) {
     require_not_failed();
-    operation_abort_guard interrupt(interrupts_, worker_, operation, &read_cancellation_, &wake_read, "request body read");
+    operation_abort_guard interrupt(worker_, operation, function_ref<void() noexcept>::from_member<&stream_body_reader::wake_read>(*this), "request body read");
     const read_interrupt_scope running(read_interrupt_, interrupt);
     try {
         if (known_length()) {
@@ -435,8 +436,8 @@ task<std::string_view> stream_body_reader::read_all(std::string& body, inbound_b
     }
 }
 
-void stream_body_reader::wake_read(void* raw) noexcept {
-    static_cast<asio::cancellation_signal*>(raw)->emit(asio::cancellation_type::terminal);
+void stream_body_reader::wake_read() noexcept {
+    read_cancellation_.emit(asio::cancellation_type::terminal);
 }
 
 void stream_body_reader::throw_if_read_interrupted_keeping(std::string& body, std::size_t filled) const {

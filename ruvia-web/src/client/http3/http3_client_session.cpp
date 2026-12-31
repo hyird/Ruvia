@@ -50,6 +50,7 @@
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
+#include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
 #include "transport/quic/http3_datagram_queue.h"
@@ -964,13 +965,10 @@ task<void> http3_client_connection::session::ensure_connected(std::string_view h
     if (usable()) {
         co_return;
     }
-    std::optional<http_client_cancellation_guard> stop_guard;
-    if (stop.stoppable()) {
-        stop_guard.emplace(pool_, this, +[](void* target) noexcept {
-            static_cast<session*>(target)->changed_.notify();
-        });
-        stop_guard->arm(stop);
-    }
+    const auto wake_connect = [this]() noexcept {
+        changed_.notify();
+    };
+    worker_cancellation_registration stop_guard(pool_.worker(), stop, wake_connect);
     co_await drain_and_reset_previous(deadlines.active_deadline(), stop, abandoned);
     co_await connect_handshake(host, allow_early, deadlines.begin_connect(), stop, abandoned);
     deadlines.begin_acquire();

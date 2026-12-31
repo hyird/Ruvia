@@ -3,18 +3,16 @@
 #include <atomic>
 #include <coroutine>
 #include <cstddef>
-#include <cstdint>
-#include <functional>
 #include <memory>
 #include <optional>
-#include <type_traits>
 #include <utility>
 
+#include "ruvia/function_ref.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/stop_token.h"
 #include "ruvia/suspend_race.h"
 #include "ruvia/wait_result.h"
+#include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
 
@@ -172,24 +170,9 @@ public:
     [[nodiscard]] bool await_ready();
     [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation);
     [[nodiscard]] wait_result<pool_lease> await_resume() noexcept;
-    void set_on_leave(void (*callback)(void*) noexcept, void* context) noexcept {
+    void set_on_leave(function_ref<void() noexcept> callback) & noexcept {
         on_leave_ = callback;
-        on_leave_context_ = context;
     }
-
-    template <auto fn, typename target_type>
-        requires(std::is_object_v<target_type> && std::is_nothrow_invocable_v<decltype(fn), target_type&>)
-    void set_on_leave(target_type& target RUVIA_LIFETIME_CAPTURE_BY_THIS) noexcept {
-        set_on_leave(
-            [](void* context) noexcept {
-            std::invoke(fn, *static_cast<target_type*>(context));
-        },
-            // Erase the address only: the thunk restores the target's original cv-qualification.
-            const_cast<void*>(static_cast<const volatile void*>(std::addressof(target))));
-    }
-    template <auto fn, typename target_type>
-        requires(!std::is_lvalue_reference_v<target_type>)
-    void set_on_leave(target_type&&) = delete;
 
 private:
     friend class pool_lease_scheduler;
@@ -206,16 +189,15 @@ private:
     }
     void resolve(wait_result<pool_lease> result_value) noexcept;
     void on_end(wait_status status) noexcept;
+    void cancel() noexcept {
+        on_end(wait_status::cancelled);
+    }
 
     wait_bounds bounds_;
     pool_lease_scheduler* owner_;
-    void (*on_leave_)(void*) noexcept {nullptr};
-    void* on_leave_context_{nullptr};
+    function_ref<void() noexcept> on_leave_;
     suspend_race_state<wait_result<pool_lease>> completion_;
-    std::uint64_t waiter_id_{0};
-    // Last so callback unregistration completes before anything it touches
-    // begins destruction.
-    stop_registration stop_registration_;
+    worker_cancellation_registration cancellation_;
 };
 
 namespace detail {

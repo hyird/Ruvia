@@ -375,15 +375,10 @@ task<bool> http_client_connection::ensure_connected(client_request_execution& ex
             next_nonzero_id(connection_.generation_);
         }
     } connect_generation_value{*this};
-    struct connect_cancel_context final {
-        http_client_connection& connection_;
-        std::uint64_t generation_;
-        static void cancel(void* target) noexcept {
-            auto& ctx = *static_cast<connect_cancel_context*>(target);
-            ctx.connection_.cancel(ctx.generation_, client_abort_reason::cancelled);
-        }
-    } cancel_context{*this, generation_};
-    http_client_response_cancellation cancellation(pool_, response, &cancel_context, &connect_cancel_context::cancel);
+    const auto cancel_connect = [this, generation = generation_]() noexcept {
+        cancel(generation, client_abort_reason::cancelled);
+    };
+    http_client_response_cancellation cancellation(response, cancel_connect);
     cancellation.arm(execution.stop_);
     throw_if_aborted();
 #ifdef RUVIA_ENABLE_HTTP2

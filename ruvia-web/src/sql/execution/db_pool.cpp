@@ -27,6 +27,7 @@
 #include "ruvia/dns_resolver.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/failure_report.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/timeout_duration.h"
@@ -1160,8 +1161,7 @@ task<std::shared_ptr<db_transaction_state>> db_pool<driver_type>::begin_lease(op
 template <typename driver_type>
 operation_abort_guard db_pool<driver_type>::watch_session_stop(db_transaction_state& state) {
     try {
-        return operation_abort_guard::bind<&db_transaction_state::cancel_idle_session>(
-            session_stops_, worker_, {.stop_token_ = state.request_stop_}, state, "database session");
+        return {worker_, {.stop_token_ = state.request_stop_}, function_ref<void() noexcept>::from_member<&db_transaction_state::cancel_idle_session>(state), "database session"};
     } catch (const std::system_error& error) {
         if (error.code() == std::errc::operation_canceled) {
             slot_policy::throw_aborted(*this, pool_slot_abort_reason::cancelled);

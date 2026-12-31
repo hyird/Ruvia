@@ -22,6 +22,7 @@
 #include "ruvia/crypto.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/dns_resolver.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
@@ -296,10 +297,9 @@ public:
         detail::db_registry registry(asio_context(loop), loop.worker(), std::move(config));
         // One bound for the whole run, connection included: its expiry or stop
         // request closes the dedicated connection, which also releases the lock.
-        operation_abort_source interrupts;
         std::optional<operation_abort_guard> interrupt;
         try {
-            interrupt.emplace(interrupts, loop.worker(), operation, &registry, &close_registry, "database migration");
+            interrupt.emplace(loop.worker(), operation, function_ref<void() noexcept>::from_member<&detail::db_registry::close_now>(registry), "database migration");
         } catch (const std::system_error& error) {
             if (error.code() == std::errc::timed_out) {
                 throw migration_interrupt_error(driver, operation_abort_cause::timed_out);
@@ -353,10 +353,6 @@ private:
             return db_error(backend_error_code::timeout, driver, "database migration timed out");
         }
         return db_error(backend_error_code::cancelled, driver, "database migration cancelled");
-    }
-
-    static void close_registry(void* registry) noexcept {
-        static_cast<detail::db_registry*>(registry)->close_now();
     }
 
     // Serializes concurrent deployers. Both locks are held by the session, so

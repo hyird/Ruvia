@@ -33,7 +33,6 @@
 #include "client/response/http_client_response_state.h"
 #include "ruvia/client_tcp_transport.h"
 #include "ruvia/client_tls.h"
-#include "ruvia/detail/indexed_waiter_directory.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/failure_report.h"
 #ifdef RUVIA_ENABLE_HTTP2
@@ -53,7 +52,6 @@
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
 #include "ruvia/wait_result.h"
-#include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
@@ -128,8 +126,6 @@ struct http_client_worker_services final {
 // Validates `config`; throws std::invalid_argument.
 [[nodiscard]] http_client_worker_services make_http_client_worker_services(const http_client_worker_config& config);
 
-using http_client_cancellation_target = worker_cancellation_target<http_client_pool>;
-
 inline void capture_http_client_connection_info(http_client_response_state& response, std::uint64_t connection_id, ip_address peer_ip, std::uint16_t peer_port, std::chrono::steady_clock::duration connect_duration, std::chrono::steady_clock::duration tls_duration, bool reused, bool ktls_send = false, bool ktls_recv = false) noexcept {
     auto& info = response.head_.connection_info_;
     if (info.id_ != connection_id) {
@@ -198,10 +194,6 @@ public:
     [[nodiscard]] http_client_response_memory_domain& response_memory() noexcept {
         return *response_memory_;
     }
-    // O(1) generation-indexed cancellation directory hooks.
-    [[nodiscard]] std::uint64_t register_cancellation(http_client_cancel_entry& entry);
-    void unregister_cancellation(std::uint64_t ticket) noexcept;
-    void cancel_operation_by_id(std::uint64_t cancellation_id) noexcept;
 
     [[nodiscard]] asio::io_context& io_context() noexcept {
         return io_context_;
@@ -229,9 +221,6 @@ public:
     }
     [[nodiscard]] stop_token pool_stop_token() const {
         return dns_stop_.token();
-    }
-    [[nodiscard]] const std::shared_ptr<http_client_cancellation_target>& cancellation_target() const noexcept {
-        return cancellation_target_;
     }
     [[nodiscard]] asio::ssl::context& tls_context() noexcept {
         return tls_context_;
@@ -336,8 +325,6 @@ private:
     client_wire_counters wire_counters_;
     asio::ssl::context tls_context_;
     bool tls_ready_{};
-    std::shared_ptr<http_client_cancellation_target> cancellation_target_;
-    indexed_waiter_directory<http_client_cancel_entry*> cancellation_directory_{};
     task_group background_tasks_;
     client_connection_registry<http_client_connection> connections_{};
 #ifdef RUVIA_ENABLE_HTTP3

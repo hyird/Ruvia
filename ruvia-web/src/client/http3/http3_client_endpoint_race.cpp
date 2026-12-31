@@ -17,7 +17,6 @@
 
 #include "client/exchange/http_client_deadlines.h"
 #include "client/exchange/http_client_execution.h"
-#include "client/pool/http_client_idle_lru.h"
 #include "client/pool/http_client_pool.h"
 #include "client/response/http_client_response_state.h"
 #include "ruvia/http_client_types.h"
@@ -307,10 +306,10 @@ task<void> http3_client_connection::select_endpoint(bool allow_early, client_req
     race.reason_.reset();
     race.last_failure_ = nullptr;
     race.scheduler_.reset();
-    const auto cancel_race = +[](void* target) noexcept {
-        static_cast<address_race*>(target)->cancel(std::make_error_code(std::errc::operation_canceled));
+    const auto cancel_race = [&race]() noexcept {
+        race.cancel(std::make_error_code(std::errc::operation_canceled));
     };
-    http_client_response_cancellation cancellation(pool_, response, &race, cancel_race);
+    http_client_response_cancellation cancellation(response, cancel_race);
     cancellation.arm(stop);
     worker_timer_registration deadline_timer;
     const auto arm_timeout = [&](const operation_deadline& bound) {

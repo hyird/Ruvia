@@ -17,6 +17,7 @@
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/capability_scope.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/operation_abort.h"
@@ -70,7 +71,7 @@ public:
     // Expires the facade once the handler returned. An operation the handler
     // left running is aborted first, so the join cannot wait on the peer.
     [[nodiscard]] capability_scope::join_operation join() {
-        return lane_.close_and_join(this, &abort_thunk_raw);
+        return lane_.close_and_join(abort_callback());
     }
     [[nodiscard]] bool send_ended() const noexcept {
         return lane_.send_ended();
@@ -79,7 +80,7 @@ public:
         lane_.mark_send_ended();
     }
     [[nodiscard]] task<void> end_send(operation_options operation) {
-        auto interrupt = lane_.arm_write_interrupt(operation, this, &abort_thunk_raw, "server connection finish");
+        auto interrupt = lane_.arm_write_interrupt(operation, abort_callback(), "server connection finish");
         const auto error = co_await transport_.write_bytes({}, http_stream_end::end_stream);
         interrupt.throw_if_interrupted();
         if (error) {
@@ -113,7 +114,7 @@ private:
     [[nodiscard]] task<void> write_chunk(outbound_bytes bytes, operation_options operation) {
         auto lease = lane_.claim_write(lane_in_progress);
         lane_.require_send_open(send_ended_message);
-        auto interrupt = lane_.arm_write_interrupt(operation, this, &abort_thunk_raw, "server connection write");
+        auto interrupt = lane_.arm_write_interrupt(operation, abort_callback(), "server connection write");
         const auto error = co_await transport_.write_bytes(bytes.text(), http_stream_end::keep_open);
         interrupt.throw_if_interrupted();
         if (error) {
@@ -145,12 +146,12 @@ private:
         owner.lane_.require_active(expired_message);
         return owner.lane_.attach(owner.finish_output(std::move(operation)));
     }
-    static void abort_thunk_raw(void* raw) noexcept {
-        static_cast<server_connection_session*>(raw)->abort();
+    [[nodiscard]] function_ref<void() noexcept> abort_callback() & noexcept {
+        return function_ref<void() noexcept>::from_member<&server_connection_session::abort>(*this);
     }
     static void abort_thunk(void* raw) noexcept {
         auto& owner = *static_cast<server_connection_session*>(raw);
-        owner.lane_.abort_if_active(raw, &abort_thunk_raw);
+        owner.lane_.abort_if_active(owner.abort_callback());
     }
 
     http_socket_tunnel_transport<stream_type> transport_;

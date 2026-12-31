@@ -508,7 +508,6 @@ private:
     const worker_ref& worker_;
     std::uint64_t ddl_epoch_{0};
     stop_source shutdown_stop_{};
-    operation_abort_source session_stops_;
     bool joined_{false};
     bool tls_prepared_{false};
     bool tls_preparing_{false};

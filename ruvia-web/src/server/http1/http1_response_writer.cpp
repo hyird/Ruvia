@@ -182,7 +182,6 @@ struct native_file_writer final {
     response_send_tracker& tracker_;
     SSL* ktls_ssl_{nullptr};
     native_file_descriptor output_{};
-    operation_abort_source interrupts_{};
 
     [[nodiscard]] task<native_file_write_result> write_some(response_file_source::native_range range) &;
 };
@@ -263,9 +262,10 @@ task<native_file_write_result> native_file_writer::write_some(response_file_sour
         const auto waiting = tracker_.backpressure();
         asio::cancellation_signal cancellation;
         try {
-            const operation_abort_guard guard(interrupts_, worker_, {.timeout_ = deadline.timeout(), .stop_token_ = stop_}, &cancellation, [](void* raw) noexcept {
-                static_cast<asio::cancellation_signal*>(raw)->emit(asio::cancellation_type::terminal);
-            }, "HTTP response file capacity");
+            auto cancel_wait = [&cancellation]() noexcept {
+                cancellation.emit(asio::cancellation_type::terminal);
+            };
+            const operation_abort_guard guard(worker_, {.timeout_ = deadline.timeout(), .stop_token_ = stop_}, cancel_wait, "HTTP response file capacity");
             guard.throw_if_interrupted();
             const auto completion = co_await wait_for_http1_output(socket_, cancellation.slot());
             guard.throw_if_interrupted();

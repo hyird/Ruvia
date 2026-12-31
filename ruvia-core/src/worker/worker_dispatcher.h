@@ -25,9 +25,14 @@
 #include "ruvia/move_only_function.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
+#include "ruvia/worker_wait.h"
 #include "worker/worker_lanes.h"
 #include "worker/worker_shutdown_registry.h"
 #include "worker/worker_timer_queue.h"
+
+namespace ruvia {
+class worker_cancellation_registration;
+}
 
 namespace ruvia::detail {
 
@@ -116,6 +121,7 @@ public:
     [[nodiscard]] ruvia::blocking_pool* blocking_pool() const noexcept;
 
 private:
+    friend class ::ruvia::worker_cancellation_registration;
     friend class ::ruvia::worker_shutdown_registration;
     friend class ::ruvia::worker_timer_registration;
     friend class worker_timer_queue;
@@ -170,7 +176,20 @@ private:
     void drain();
     [[nodiscard]] bool track_defer_for_wakeup_locked() noexcept;
     void post_completion_wakeup_unlocked(bool track_defer) noexcept;
+    void publish_completion_locked(worker_completion_node& node, std::unique_lock<std::mutex>& lock) noexcept;
     void drain_completions();
+
+    // Only the stable drain node enters the completion lane. Until claimed,
+    // every registration remains individually removable, even during a drain.
+    struct cancellation_drain final : worker_completion_node {
+        worker_dispatcher& owner_;
+        intrusive_waiter_fifo<worker_cancellation_registration> pending_;
+        bool scheduled_{false};
+    };
+
+    void enqueue_cancellation(worker_cancellation_registration& registration) noexcept;
+    void withdraw_cancellation(worker_cancellation_registration& registration) noexcept;
+    static void drain_cancellations(worker_completion_node* node) noexcept;
 
     // Cache-line domain 1: immutable identity/pointers and mostly-read atomics.
     // Isolated from mutex_-contended fields so lock-free queries stay shared in L1.
@@ -193,6 +212,7 @@ private:
     bool retirement_requested_{false};
     bounded_task_queue task_queue_;
     completion_lane completions_;
+    cancellation_drain cancellations_{{nullptr, &drain_cancellations}, *this, {}};
 
     // Cache-line domain 3: worker-exclusive hot-path & retirement state.
     // Runner-only. Each completion batch yields after the first local Asio post.

@@ -142,12 +142,6 @@ public:
     }
     const worker_ref& worker() const&& = delete;
 
-    // Routes the stop requests of the writer's output operations.
-    [[nodiscard]] operation_abort_source& output_interrupts() & noexcept RUVIA_LIFETIMEBOUND {
-        return output_interrupts_;
-    }
-    operation_abort_source& output_interrupts() && = delete;
-
     task<void> commit() {
         return commit_head(http_response_trailer_intent::none);
     }
@@ -313,7 +307,6 @@ private:
     response_stream_state state_;
     http_known_method request_method_{http_known_method::unknown};
     http_streaming_response_compression compression_;
-    operation_abort_source output_interrupts_;
 
     task<void> commit_head(http_response_trailer_intent trailer_intent) {
         throw_if_terminated();
@@ -363,7 +356,7 @@ public:
     // An interrupted read leaves queued chunks and flow-control credit for the
     // next read.
     [[nodiscard]] task<std::optional<std::span<const std::byte>>> read(operation_options operation = {}) {
-        operation_abort_guard interrupt(interrupts_, signal_.worker(), operation, &signal_, &wake_signal, "request body read");
+        operation_abort_guard interrupt(signal_.worker(), operation, function_ref<void() noexcept>::from_member<&multiplexed_stream_signal::wake>(signal_), "request body read");
         throw_if_body_failed();
         if (auto* continue_output = take_async_continue_output()) {
             co_await continue_output->send_continue();
@@ -392,7 +385,7 @@ public:
     // double-charging `inbound_buffer_account`. An interruption retains bytes
     // already moved into `body` and leaves remaining chunks queued.
     [[nodiscard]] task<std::string_view> read_all(std::string& body, inbound_buffer_reservation& reservation, std::size_t max_bytes, operation_options operation = {}) {
-        operation_abort_guard interrupt(interrupts_, signal_.worker(), operation, &signal_, &wake_signal, "request body read");
+        operation_abort_guard interrupt(signal_.worker(), operation, function_ref<void() noexcept>::from_member<&multiplexed_stream_signal::wake>(signal_), "request body read");
         throw_if_body_failed();
         if (body.size() > max_bytes) {
             throw make_http_protocol_error(http_request_body_failure::too_large);
@@ -434,12 +427,8 @@ protected:
     multiplexed_request_stream_state& state_;
     multiplexed_stream_signal& signal_;
     http_interim_response_output* continue_output_;
-    operation_abort_source interrupts_;
 
 private:
-    static void wake_signal(void* raw) noexcept {
-        static_cast<multiplexed_stream_signal*>(raw)->wake();
-    }
     [[nodiscard]] derived_type& derived() noexcept {
         return static_cast<derived_type&>(*this);
     }

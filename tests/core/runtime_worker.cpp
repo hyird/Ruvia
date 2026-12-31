@@ -174,24 +174,6 @@ private:
     std::shared_ptr<std::atomic_size_t> calls_;
 };
 
-struct cancellation_owner final {
-    const worker_ref& worker_;
-    unsigned calls_{0};
-    std::uint64_t op_id_{0};
-    bool on_worker_{false};
-    bool* destroyed_{nullptr};
-    ~cancellation_owner() {
-        if (destroyed_ != nullptr) {
-            *destroyed_ = true;
-        }
-    }
-    void cancel_operation_by_id(std::uint64_t id) noexcept {
-        ++calls_;
-        op_id_ = id;
-        on_worker_ = worker_.is_current();
-    }
-};
-
 }  // namespace ruvia::test::runtime_worker_tests
 
 TEST(Ruvia, task_result_construction_and_throwing_extraction) {
@@ -538,17 +520,22 @@ TEST(Ruvia, worker_post_lifetime_exception_safety_and_factory_contracts) {
     }
 }
 
-TEST(Ruvia, worker_cancellation_target_and_signal_contracts) {
-    using namespace ruvia::test::runtime_worker_tests;
-    // 1. Cancellation target bypasses full/closed queues and handles post-retirement/detach safely.
+TEST(Ruvia, worker_cancellation_bypasses_full_and_closed_queues_but_not_retirement) {
     for (const bool close : {false, true}) {
         SCOPED_TRACE(close);
         ruvia::test::handoff_worker owner(1);
-        cancellation_owner target_owner{owner.worker_};
-        auto queue = ruvia::make_worker_cancellation_target(target_owner, owner.worker_);
-        ruvia::stop_source source;
-        auto reg = source.token().register_callback(ruvia::worker_cancellation_post(queue.get(), 7));
-        unsigned normal = 0;
+        ruvia::stop_source source, late;
+        unsigned cancelled = 0, normal = 0;
+        const auto cancel = [&owner, &cancelled]() noexcept {
+            EXPECT_TRUE(owner.worker_.is_current());
+            ++cancelled;
+        };
+        ruvia::worker_cancellation_registration active, retired;
+        {
+            const ruvia::event_loop_runner_guard runner(owner.attachment_);
+            active.arm(owner.worker_, source.token(), cancel);
+            retired.arm(owner.worker_, late.token(), cancel);
+        }
         ASSERT_TRUE(owner.worker_.post([&normal] {
             ++normal;
         }).accepted());
@@ -557,40 +544,18 @@ TEST(Ruvia, worker_cancellation_target_and_signal_contracts) {
         }
         EXPECT_EQ(owner.worker_.post([] {}).status(), close ? ruvia::post_status::stopping : ruvia::post_status::queue_full);
         source.request_stop();
-        EXPECT_EQ(target_owner.calls_, 0U);
+        EXPECT_EQ(cancelled, 0U);
         owner.stop_and_run();
-        queue->detach(target_owner);
-        EXPECT_TRUE(target_owner.calls_ == 1U && target_owner.op_id_ == 7U && target_owner.on_worker_ && normal == 1U);
+        EXPECT_EQ(cancelled, 1U);
+        EXPECT_EQ(normal, 1U);
+        late.request_stop();
+        owner.io_.restart();
+        EXPECT_EQ(owner.io_.run(), 0U);
+        EXPECT_EQ(cancelled, 1U);
     }
-    for (const bool detach_first : {false, true}) {
-        ruvia::test::handoff_worker owner(1);
-        bool destroyed = false;
-        auto target_owner = std::make_unique<cancellation_owner>(owner.worker_, 0U, 0U, false, &destroyed);
-        auto queue = ruvia::make_worker_cancellation_target(*target_owner, owner.worker_);
-        std::weak_ptr weak_queue(queue);
-        ruvia::stop_source source;
-        auto reg = source.token().register_callback(ruvia::worker_cancellation_post(queue.get(), 9));
-        if (!detach_first) {
-            source.request_stop();
-            reg.reset();
-            queue->detach(*target_owner);
-            target_owner.reset();
-            queue.reset();
-            EXPECT_FALSE(weak_queue.expired());
-            owner.stop_and_run();
-            EXPECT_TRUE(weak_queue.expired());
-        } else {
-            queue->detach(*target_owner);
-            target_owner.reset();
-            owner.stop_and_run();
-            source.request_stop();
-            owner.io_.restart();
-            EXPECT_EQ(owner.io_.run(), 0U);
-        }
-        EXPECT_TRUE(destroyed);
-    }
+}
 
-    // 2. worker_signal: invalid worker, off-worker rejection, latch, 16 waiters, owner release, cold cross-worker rejection.
+TEST(Ruvia, worker_signal_affinity_latch_and_waiter_lifetime) {
     const ruvia::worker_ref invalid_worker;
     EXPECT_THROW((void)ruvia::worker_signal(invalid_worker), std::invalid_argument);
     {

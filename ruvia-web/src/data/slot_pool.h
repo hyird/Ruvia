@@ -21,20 +21,15 @@ enum class pool_slot_abort_reason : std::uint8_t {
     closing,
 };
 
-// Physical leases and worker-local cancellation identities. Transport waits
-// own their timers; neither a deadline nor a driver handle belongs to a lease.
+// Physical leases and per-slot abort reasons. Transport waits own their
+// timers; neither a deadline nor a driver handle belongs to a lease.
 class slot_pool final {
-    static constexpr unsigned slot_index_bits = 16;
-    static constexpr std::uint64_t slot_index_mask = (std::uint64_t{1} << slot_index_bits) - 1;
-    static constexpr std::uint64_t max_cancellation_generation = (std::uint64_t{1} << (64 - slot_index_bits)) - 1;
-
 public:
-    static constexpr std::size_t max_slot_count = std::size_t{1} << slot_index_bits;
+    static constexpr std::size_t max_slot_count = 65'536;
 
     template <typename owner_type>
     slot_pool(owner_type& owner RUVIA_LIFETIMEBOUND, std::size_t slot_count, worker_ref worker) :
         slot_pool(std::addressof(owner), slot_count, std::move(worker), operations<owner_type>) {}
-    ~slot_pool();
 
     slot_pool(const slot_pool&) = delete;
     slot_pool& operator=(const slot_pool&) = delete;
@@ -77,11 +72,14 @@ public:
         }
 
     private:
-        worker_cancellation_registration_base registration_;
+        void cancel() noexcept;
+
+        slot_pool& pool_;
+        std::size_t slot_;
+        worker_cancellation_registration registration_;
     };
 
     void reset_abort(std::size_t slot) noexcept;
-    void cancel_operation_by_id(std::uint64_t cancellation_id) noexcept;
     [[nodiscard]] bool aborted(std::size_t slot) const noexcept;
     void throw_if_aborted(std::size_t slot) const;
     [[noreturn]] void throw_aborted(pool_slot_abort_reason reason) const;
@@ -90,10 +88,6 @@ private:
     template <typename, typename, std::size_t>
     friend class pipeline_admission;
 
-    struct slot_state final {
-        std::uint64_t cancellation_id_{0};
-        pool_slot_abort_reason abort_reason_{pool_slot_abort_reason::none};
-    };
     struct operations_type final {
         void (*throw_acquire_failure_)(const void*, wait_status);
         void (*throw_aborted_)(const void*, pool_slot_abort_reason);
@@ -113,15 +107,12 @@ private:
     };
 
     slot_pool(void* owner, std::size_t slot_count, worker_ref worker, const operations_type& ops);
-    [[nodiscard]] std::uint64_t next_cancellation_id(std::size_t slot);
 
     void* owner_;
     const operations_type& ops_;
     std::size_t slot_count_;
-    std::unique_ptr<slot_state[]> slots_;
+    std::unique_ptr<pool_slot_abort_reason[]> abort_reasons_;
     pool_lease_scheduler scheduler_;
-    std::shared_ptr<worker_cancellation_target<slot_pool>> cancellation_target_;
-    std::uint64_t next_cancellation_generation_{0};
 };
 
 }  // namespace ruvia::detail

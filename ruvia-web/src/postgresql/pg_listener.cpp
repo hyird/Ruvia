@@ -15,6 +15,7 @@
 #include "ruvia/db_pg_listener.h"
 #include "ruvia/db_result.h"
 #include "ruvia/failure_report.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/worker_cancellation.h"
@@ -69,49 +70,31 @@ void check_bounds(const operation_deadline& deadline, const stop_token& stop) {
 // mapping, readiness waits and timers. There is no pool admission, automatic
 // reconnect or connection sharing: only connect() may replace this session.
 struct pg_listener_session final {
-    enum class operation : std::uint8_t {
-        command,
-        receive,
-    };
-    using cancellation_target = worker_cancellation_target<pg_listener_session>;
-    using cancellation_guard = worker_cancellation_registration<cancellation_target>;
-
     pg_listener_session(const event_loop_ref& loop, const db_config_storage& config) :
         pool_(asio_context(loop), loop.worker(), config) {}
-
-    ~pg_listener_session() {
-        if (cancellation_) {
-            cancellation_->detach(*this);
-        }
-    }
 
     pg_listener_session(const pg_listener_session&) = delete;
     pg_listener_session& operator=(const pg_listener_session&) = delete;
 
-    void start(operation kind, cancellation_guard& cancellation, const operation_deadline& deadline, const stop_token& stop) {
+    void start(worker_cancellation_registration& cancellation, const operation_deadline& deadline, const stop_token& stop, function_ref<void() noexcept> cancel) {
         check_bounds(deadline, stop);
-        if (!stop.stoppable()) {
-            return;
+        if (stop.stoppable()) {
+            cancellation.arm(pool_.worker(), stop, cancel);
+            // An inline stop can precede the first socket wait. Don't submit
+            // a command or consume a queued notification in that case.
+            check_bounds(deadline, stop);
         }
-        if (!cancellation_) {
-            cancellation_ = make_worker_cancellation_target(*this, pool_.worker());
-        }
-        operation_ = kind;
-        cancellation.bind(cancellation_, operation_id_);
-        cancellation.arm(stop);
-        // Registration can deliver a stop inline, before any wait exists.
-        // A later foreign request is queued behind this worker's submission.
-        check_bounds(deadline, stop);
     }
 
-    void cancel_operation_by_id(std::uint64_t id) noexcept {
+    void cancel_receive() noexcept {
         auto& slot = pool_.slot(0);
-        if (id != operation_id_ || !slot.wait_active_) {
-            return;
-        }
-        if (operation_ == operation::receive) {
+        if (slot.wait_active_) {
             slot.wait_socket_.cancel();
-        } else {
+        }
+    }
+
+    void cancel_command() noexcept {
+        if (pool_.slot(0).wait_active_) {
             // A submitted statement cannot be abandoned and then reused.
             // close_slot keeps the transport alive until its handler retires.
             pool_.close_slot(0);
@@ -119,11 +102,6 @@ struct pg_listener_session final {
     }
 
     postgresql_pool pool_;
-
-private:
-    std::shared_ptr<cancellation_target> cancellation_;
-    std::uint64_t operation_id_{0};
-    operation operation_{operation::command};
 };
 
 class pg_listener_state final : public std::enable_shared_from_this<pg_listener_state>, private worker_completion_node {
@@ -242,8 +220,8 @@ public:
         }
         auto& session = self->require_session();
         const auto deadline = operation_deadline(options.timeout_).constrained_by(self->config_.command_timeout_);
-        pg_listener_session::cancellation_guard cancellation;
-        session.start(pg_listener_session::operation::command, cancellation, deadline, options.stop_token_);
+        worker_cancellation_registration cancellation;
+        session.start(cancellation, deadline, options.stop_token_, function_ref<void() noexcept>::from_member<&pg_listener_session::cancel_command>(session));
         try {
             // The dedicated driver operation leaves pipeline mode only after
             // Sync. Only a fully drained server rejection can preserve LISTENs.
@@ -272,8 +250,8 @@ public:
         }
         auto& session = self->require_session();
         const operation_deadline deadline(options.timeout_);
-        pg_listener_session::cancellation_guard cancellation;
-        session.start(pg_listener_session::operation::receive, cancellation, deadline, options.stop_token_);
+        worker_cancellation_registration cancellation;
+        session.start(cancellation, deadline, options.stop_token_, function_ref<void() noexcept>::from_member<&pg_listener_session::cancel_receive>(session));
         auto& connection = *session.pool_.slot(0).connection_;
         // libpq already owns a FIFO, including notifications read during a
         // command. Check cancellation before taking any entry from that FIFO.

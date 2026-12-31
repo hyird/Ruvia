@@ -1,7 +1,6 @@
 #include "ruvia/redis_subscription.h"
 
 #include <algorithm>
-#include <cstdint>
 #include <exception>
 #include <memory>
 #include <optional>
@@ -17,7 +16,9 @@
 #include "redis/connection/redis_subscription_internal.h"
 #include "ruvia/client_tcp_transport.h"
 #include "ruvia/client_tls.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/lane_lease.h"
+#include "ruvia/operation_abort.h"
 
 namespace ruvia::detail {
 
@@ -36,16 +37,7 @@ redis_subscription_connection::redis_subscription_connection(redis_subscription_
     ping_written_(owner.worker_),
     scope_(owner.worker_) {
     if (!owner_.worker_.is_current()) {
-        throw std::logic_error("worker cancellation operation id must be allocated on its bound worker");
-    }
-    if (options_.stop_token_.stoppable()) {
-        cancellation_ticket_ = owner_.cancellations_.insert(this);
-        try {
-            cancellation_.bind(owner_.cancellation_target_, cancellation_id_, cancellation_ticket_);
-        } catch (...) {
-            (void)owner_.cancellations_.erase(std::exchange(cancellation_ticket_, 0));
-            throw;
-        }
+        throw std::logic_error("redis subscription must open on its worker");
     }
     owner_.link(*this);
     if (owner_.closing_) {
@@ -53,31 +45,20 @@ redis_subscription_connection::redis_subscription_connection(redis_subscription_
         closed_reason_ = client_abort_reason::closing;
         scope_.seal();
     }
-    // An already-requested stop is delivered inline, so the connection must
-    // be linked and addressable by its ticket first.
-    if (cancellation_.bound()) {
-        try {
-            cancellation_.arm(options_.stop_token_);
-        } catch (...) {
-            cancellation_.reset();
-            if (cancellation_ticket_ != 0) {
-                (void)owner_.cancellations_.erase(std::exchange(cancellation_ticket_, 0));
-            }
-            scope_.close();
-            owner_.unlink(*this);
-            throw;
-        }
+    // Publish the connection and its closing state before an inline stop.
+    try {
+        cancellation_.arm(owner_.worker_, options_.stop_token_, function_ref<void() noexcept>::from_member<&redis_subscription_connection::cancel>(*this));
+    } catch (...) {
+        owner_.unlink(*this);
+        throw;
     }
 }
 
 redis_subscription_connection::~redis_subscription_connection() {
-    cancellation_.reset();
-    if (cancellation_ticket_ != 0) {
-        (void)owner_.cancellations_.erase(std::exchange(cancellation_ticket_, 0));
-    }
     if (has_active_operations() || !owner_.worker_.is_current()) {
         std::terminate();
     }
+    cancellation_.reset();
     scope_.close();
     owner_.unlink(*this);
 }
@@ -182,7 +163,7 @@ task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(oper
     }
     std::optional<operation_abort_guard> read_stop;
     try {
-        read_stop.emplace(read_stops_, owner_.worker_, operation_options{.stop_token_ = operation.stop_token_}, this, &redis_subscription_connection::cancel_read, "redis subscription read");
+        read_stop.emplace(owner_.worker_, operation_options{.stop_token_ = operation.stop_token_}, function_ref<void() noexcept>::from_member<&redis_subscription_connection::cancel>(*this), "redis subscription read");
     } catch (const std::system_error& error) {
         if (error.code() == std::errc::operation_canceled) {
             // An already-stopped token: nothing was read, the subscription stays open.
@@ -367,8 +348,8 @@ void redis_subscription_connection::idle_probe_expired() noexcept {
     }
 }
 
-void redis_subscription_connection::cancel_read(void* connection) noexcept {
-    static_cast<redis_subscription_connection*>(connection)->abort(client_abort_reason::cancelled);
+void redis_subscription_connection::cancel() noexcept {
+    abort(client_abort_reason::cancelled);
 }
 
 task<void> redis_subscription_connection::write_ping(operation_deadline timeout) {
@@ -396,8 +377,7 @@ redis_subscription_set::redis_subscription_set(asio::io_context& io_context, asi
     tls_context_(tls_context),
     config_(config),
     worker_(worker_value),
-    idle_(worker_),
-    cancellation_target_(make_worker_cancellation_target(*this, worker_)) {
+    idle_(worker_) {
     if (!worker_.valid()) {
         throw std::invalid_argument("redis subscriptions require a valid worker");
     }
@@ -407,7 +387,6 @@ redis_subscription_set::~redis_subscription_set() {
     if (head_ != nullptr) {
         std::terminate();
     }
-    cancellation_target_->detach(*this);
 }
 
 redis_subscription_set::connection_owner_type redis_subscription_set::open(operation_options options) {
@@ -425,13 +404,6 @@ void redis_subscription_set::close_now() noexcept {
 task<void> redis_subscription_set::join() {
     while (active_operations_ != 0) {
         co_await idle_.wait();
-    }
-}
-
-void redis_subscription_set::cancel_operation_by_id(std::uint64_t cancellation_id) noexcept {
-    if (auto* const connection = cancellations_.erase(cancellation_id)) {
-        connection->cancellation_ticket_ = 0;
-        connection->abort(client_abort_reason::cancelled);
     }
 }
 

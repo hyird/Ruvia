@@ -21,7 +21,6 @@
 #include "client/exchange/http_client_execution.h"
 #include "client/exchange/http_client_request_storage.h"
 #include "client/pool/http_client_connection.h"
-#include "client/pool/http_client_idle_lru.h"
 #include "client/pool/http_client_pool.h"
 #include "client/response/http_client_response_state.h"
 #include "context/inline_storage.h"
@@ -194,15 +193,10 @@ task<void> http1_client_exchange::run(const http_client_request_storage& request
             connection_.http1_response_ = nullptr;
         }
     } exchange_generation_value{connection};
-    struct exchange_cancel_context final {
-        http_client_connection& connection_;
-        std::uint64_t generation_;
-        static void cancel(void* target) noexcept {
-            auto& ctx = *static_cast<exchange_cancel_context*>(target);
-            ctx.connection_.cancel(ctx.generation_, client_abort_reason::cancelled);
-        }
-    } cancel_context{connection, connection.generation_};
-    http_client_response_cancellation cancellation(pool_, state_value, &cancel_context, &exchange_cancel_context::cancel);
+    const auto cancel_exchange = [&connection, generation = connection.generation_]() noexcept {
+        connection.cancel(generation, client_abort_reason::cancelled);
+    };
+    http_client_response_cancellation cancellation(state_value, cancel_exchange);
     connection.http1_response_ = &state_value;
     state_value.exchange_control()->attempt_.emplace(pool_.worker());
     cancellation.arm(stop_token_value);

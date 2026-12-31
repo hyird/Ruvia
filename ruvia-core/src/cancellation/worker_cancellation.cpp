@@ -1,138 +1,107 @@
 #include "ruvia/worker_cancellation.h"
 
-#include <atomic>
-#include <cstdint>
+#include <cstddef>
 #include <exception>
-#include <memory>
+#include <mutex>
 #include <stdexcept>
-#include <type_traits>
-#include <utility>
 
-#include "ruvia/failure_report.h"
 #include "ruvia/move_only_function.h"
-#include "ruvia/stop_token.h"
-#include "ruvia/worker_ref.h"
+#include "worker/worker_dispatcher.h"
 
-namespace ruvia::detail {
+namespace ruvia {
 
-static_assert(!std::is_polymorphic_v<worker_cancellation_target_base>);
-static_assert(!std::is_polymorphic_v<worker_cancellation_registration_base>);
-static_assert(worker_cancellation_post_is_inline<worker_cancellation_target_base>);
-
-std::uint64_t worker_cancellation_target_base::next_operation_id() {
-    if (!worker_.is_current()) {
-        throw std::logic_error("worker cancellation operation id must be allocated on its bound worker");
-    }
-    if (++next_operation_id_ == 0) {
-        ++next_operation_id_;
-    }
-    return next_operation_id_;
+worker_cancellation_registration::worker_cancellation_registration(const worker_ref& worker, const stop_token& stop, function_ref<void() noexcept> cancel) {
+    arm(worker, stop, cancel);
 }
 
-std::shared_ptr<worker_cancellation_target_base> worker_cancellation_target_base::retain() noexcept {
-    auto target = weak_from_this().lock();
-    if (!target) {
-        std::terminate();
-    }
-    return target;
-}
-
-void worker_cancellation_target_base::dispatch(std::uint64_t operation_id) noexcept {
-    if (void* const owner = owner_.load(std::memory_order_acquire)) {
-        cancel_(owner, operation_id);
-    }
-}
-
-void worker_cancellation_target_base::detach_owner(void* expected_owner) noexcept {
-    void* const previous = owner_.exchange(nullptr, std::memory_order_acq_rel);
-    if (previous != nullptr && previous != expected_owner) {
-        std::terminate();
-    }
-}
-
-void defer_worker_cancellation_task(const worker_ref& worker, move_only_function<void()> task) noexcept {
-    try {
-        (void)worker.defer_completion(std::move(task));
-    } catch (...) {
-        report_unhandled_failure("worker cancellation dispatch", std::current_exception());
-        std::terminate();
-    }
-}
-
-void defer_worker_cancellation(std::shared_ptr<worker_cancellation_target_base> retained, std::uint64_t operation_id) noexcept {
-    const auto worker = retained->worker();
-    defer_worker_cancellation_task(worker, worker_cancellation_dispatch<worker_cancellation_target_base>(std::move(retained), operation_id));
-}
-
-void post_worker_cancellation(worker_cancellation_target_base* target, std::uint64_t operation_id) noexcept {
-    if (target->worker().is_current()) {
-        target->dispatch(operation_id);
-        return;
-    }
-    defer_worker_cancellation(target->retain(), operation_id);
-}
-
-worker_cancellation_registration_base::~worker_cancellation_registration_base() {
+worker_cancellation_registration::~worker_cancellation_registration() {
     reset();
 }
 
-void worker_cancellation_registration_base::bind(worker_cancellation_target_base* target, std::uint64_t& identity) {
-    if (target_ != nullptr) {
-        throw std::logic_error("worker cancellation registration is already bound");
+void worker_cancellation_registration::arm(const worker_ref& worker, const stop_token& stop, function_ref<void() noexcept> cancel) & {
+    if (cancel_) {
+        throw std::logic_error("worker cancellation registration is already armed");
     }
-    if (target == nullptr) {
-        throw std::invalid_argument("worker cancellation registration requires a valid target");
+    if (!worker.is_current()) {
+        throw std::logic_error("worker cancellation must be armed on its worker");
     }
-    const auto allocated = target->next_operation_id();
-    target_ = target;
-    identity_ = &identity;
-    id_ = allocated;
-    armed_ = false;
-    identity = id_;
+    if (!cancel) {
+        throw std::invalid_argument("worker cancellation requires a callback");
+    }
+    cancel_ = cancel;
+    if (!stop.stoppable()) {
+        return;
+    }
+    worker_ = worker;
+    auto notify = [this]() noexcept {
+        auto& dispatcher = *detail::worker_dispatcher::of(worker_);
+        if (dispatcher.is_current()) {
+            // The callback may reset, rearm or destroy this registration.
+            const auto callback = cancel_;
+            callback();
+        } else {
+            dispatcher.enqueue_cancellation(*this);
+        }
+    };
+    static_assert(move_only_function_fits_inline<decltype(notify)>);
+    stop.register_callback(registration_, notify);
 }
 
-void worker_cancellation_registration_base::bind(worker_cancellation_target_base* target, std::uint64_t& identity, std::uint64_t operation_id) {
-    if (target_ != nullptr) {
-        throw std::logic_error("worker cancellation registration is already bound");
+void worker_cancellation_registration::reset() noexcept {
+    if (auto* const dispatcher = detail::worker_dispatcher::of(worker_)) {
+        if (dispatcher->attached() && !dispatcher->is_current()) {
+            std::terminate();
+        }
+        // Join the only foreign writer of queued_ before inspecting it. Other
+        // producers can still change our links, so unlink under the queue lock.
+        registration_.reset();
+        if (queued_) {
+            dispatcher->withdraw_cancellation(*this);
+        }
+        worker_ = {};
     }
-    if (target == nullptr) {
-        throw std::invalid_argument("worker cancellation registration requires a valid target");
-    }
-    if (!target->worker().is_current()) {
-        throw std::logic_error("worker cancellation registration must run on its bound worker");
-    }
-    if (operation_id == 0) {
-        throw std::invalid_argument("worker cancellation operation id must be non-zero");
-    }
-    target_ = target;
-    identity_ = &identity;
-    id_ = operation_id;
-    armed_ = false;
-    identity = id_;
+    cancel_ = nullptr;
 }
 
-void worker_cancellation_registration_base::arm(const stop_token& token) {
-    if (target_ == nullptr || armed_) {
-        throw std::logic_error("worker cancellation registration cannot be armed");
+namespace detail {
+
+void worker_dispatcher::enqueue_cancellation(worker_cancellation_registration& registration) noexcept {
+    std::unique_lock lock(mutex_);
+    if (!attached_locked()) {
+        return;
     }
-    armed_ = true;
-    if (token.stoppable()) {
-        // stop_token delivers an already-requested stop inline and invokes
-        // a linked callback at most once. A second stop_requested dispatch
-        // would duplicate cancellation and race a foreign queued delivery.
-        token.register_callback(registration_, worker_cancellation_post<worker_cancellation_target_base>(target_, id_));
+    cancellations_.pending_.push_back(registration);
+    if (!cancellations_.scheduled_) {
+        cancellations_.scheduled_ = true;
+        publish_completion_locked(cancellations_, lock);
     }
 }
 
-void worker_cancellation_registration_base::reset() noexcept {
-    registration_.reset();
-    if (identity_ != nullptr && *identity_ == id_) {
-        *identity_ = 0;
-    }
-    identity_ = nullptr;
-    target_ = nullptr;
-    id_ = 0;
-    armed_ = false;
+void worker_dispatcher::withdraw_cancellation(worker_cancellation_registration& registration) noexcept {
+    const std::lock_guard lock(mutex_);
+    (void)cancellations_.pending_.remove(registration);
 }
 
-}  // namespace ruvia::detail
+void worker_dispatcher::drain_cancellations(worker_completion_node* node) noexcept {
+    auto& drain = *static_cast<cancellation_drain*>(node);
+    auto& owner = drain.owner_;
+    std::unique_lock lock(owner.mutex_);
+    for (std::size_t count = 0; auto* registration = drain.pending_.front(); ++count) {
+        if (count == completion_lane::max_batch || owner.local_defer_posted_) {
+            // The current completion batch still owns the wakeup; its normal
+            // return path will schedule another turn for this marker.
+            (void)owner.completions_.enqueue_node_locked(drain);
+            return;
+        }
+        (void)drain.pending_.remove(*registration);
+        lock.unlock();
+        // Claim only one at a time. This callback may destroy any of its peers.
+        const auto callback = registration->cancel_;
+        callback();
+        lock.lock();
+    }
+    drain.scheduled_ = false;
+}
+
+}  // namespace detail
+}  // namespace ruvia

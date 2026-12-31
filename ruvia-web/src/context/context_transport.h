@@ -20,7 +20,6 @@
 #include "ruvia/http_response.h"
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/lane_lease.h"
-#include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/request_stream.h"
@@ -59,10 +58,8 @@ public:
     using release_context_type = void (*)(void*) noexcept;
     using aborted_type = bool (*)(void*) noexcept;
 
-    // `interrupts` is the sink's; it routes stop requests to output operations.
-    response_stream_channel(const worker_ref& worker_value, void* target, operation_abort_source& interrupts, const http_response_tail& tail, const http_server_options& options, const route_table& routes, send_type send, commit_type commit, write_type write, writev_type writev, writable_type writable, end_type end, sleep_type sleep, bind_context_type bind_context, release_context_type release_context, const response_stream_state& state, aborted_type aborted, file_write_type file_write) noexcept :
+    response_stream_channel(const worker_ref& worker_value, void* target, const http_response_tail& tail, const http_server_options& options, const route_table& routes, send_type send, commit_type commit, write_type write, writev_type writev, writable_type writable, end_type end, sleep_type sleep, bind_context_type bind_context, release_context_type release_context, const response_stream_state& state, aborted_type aborted, file_write_type file_write) noexcept :
         target_(target),
-        interrupts_(interrupts),
         tail_(tail),
         options_(options),
         routes_(routes),
@@ -119,8 +116,10 @@ private:
         context_ = nullptr;
     }
 
+    template <typename start_type>
+    [[nodiscard]] auto run_interrupted_write_lane(operation_options operation, const char* operation_name, start_type start) -> decltype(start());
+
     void* target_;
-    operation_abort_source& interrupts_;
     const http_response_tail& tail_;
     const http_server_options& options_;
     const route_table& routes_;
@@ -260,7 +259,6 @@ private:
     sync_write_type write_sync_{nullptr};
     bool final_committed_{};
     bool output_active_{};
-    operation_abort_source interrupts_;
     capability_scope scope_;
 };
 

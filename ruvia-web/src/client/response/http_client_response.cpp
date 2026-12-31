@@ -31,6 +31,7 @@
 #include "ruvia/capability_scope.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/detail/http_content_decode.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_response_head.h"
@@ -987,7 +988,7 @@ void detail::http_client_response_state::throw_if_output_interrupted() const {
 detail::http_client_operation_interruption::http_client_operation_interruption(http_client_response_state& state, http_client_operation_lane lane, const operation_options& operation) try :
     state_(state),
     lane_(lane),
-    interrupt_(state.interrupt_source_, state.memory_domain().worker(), operation, &state, lane == http_client_operation_lane::read ? &wake_reader : &abort_output, lane == http_client_operation_lane::read ? "HTTP client read" : "HTTP client write") {
+    interrupt_(state.memory_domain().worker(), operation, function_ref<void() noexcept>::from_member<&http_client_operation_interruption::interrupt>(*this), lane == http_client_operation_lane::read ? "HTTP client read" : "HTTP client write") {
     (lane == http_client_operation_lane::read ? state.read_operation_ : state.output_operation_) = &interrupt_;
 } catch (const std::system_error& error) {
     throw state.make_response_error(error.code(), lane == http_client_operation_lane::read ? "HTTP client read could not start" : "HTTP client write could not start");
@@ -997,19 +998,17 @@ detail::http_client_operation_interruption::~http_client_operation_interruption(
     (lane_ == http_client_operation_lane::read ? state_.read_operation_ : state_.output_operation_) = nullptr;
 }
 
-void detail::http_client_operation_interruption::wake_reader(void* state) noexcept {
-    auto& state_value = *static_cast<http_client_response_state*>(state);
-    state_value.head_signal_.notify();
-    state_value.body_signal_.notify();
-}
-
-void detail::http_client_operation_interruption::abort_output(void* state) noexcept {
-    auto& state_value = *static_cast<http_client_response_state*>(state);
-    if (auto* queue = state_value.output()) {
+void detail::http_client_operation_interruption::interrupt() noexcept {
+    if (lane_ == http_client_operation_lane::read) {
+        state_.head_signal_.notify();
+        state_.body_signal_.notify();
+        return;
+    }
+    if (auto* queue = state_.output()) {
         queue->stop();
     }
-    if (state_value.pool_ != nullptr && !state_value.flags_.complete_ && !state_value.flags_.abandoned_) {
-        state_value.pool_->abandon_response(state_value);
+    if (state_.pool_ != nullptr && !state_.flags_.complete_ && !state_.flags_.abandoned_) {
+        state_.pool_->abandon_response(state_);
     }
 }
 

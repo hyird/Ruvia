@@ -919,13 +919,13 @@ void worker_connections::accept_socket(std::size_t index, tcp_socket_type socket
 task<void> worker_connections::prepare_connection(std::size_t index, pending_preparation_lease pending, tcp_socket_type socket, adopted_prefix prefix, std::optional<ip_endpoint> remote) {
     try {
         stop_group stop{stop_token_, listeners_[index]->admission_stop_.token()};
-        operation_abort_source source;
         const auto header_completion = options_.server_.header_completion_timeout_;
         const auto request = options_.server_.request_header_timeout_;
         const auto limit = request && request->value() < header_completion.value() ? *request : header_completion;
-        operation_abort_guard interrupt(source, worker_, {.timeout_ = operation_timeout(limit), .stop_token_ = stop.token()}, &socket, [](void* raw) noexcept {
-            ruvia::close_socket(*static_cast<tcp_socket_type*>(raw));
-        }, "PROXY protocol header");
+        auto close = [&socket]() noexcept {
+            ruvia::close_socket(socket);
+        };
+        operation_abort_guard interrupt(worker_, {.timeout_ = operation_timeout(limit), .stop_token_ = stop.token()}, close, "PROXY protocol header");
         proxy_protocol_decoder decoder;
         std::array<std::byte, 1024> buffer;
         std::span<const std::byte> input = prefix.span();

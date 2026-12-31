@@ -40,6 +40,7 @@
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
+#include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_timer.h"
 #include "transport/quic/http3_datagram_queue.h"
 #include "transport/quic/http3_quic_driver.h"
@@ -286,9 +287,10 @@ task<client_attempt_result> http3_client_connection::execute(client_request_exec
     }
     auto& self = *session_;
     http3_client_stream item(self, response, execution.deadlines_);
-    http_client_response_cancellation cancellation(self.pool_, response, &item, +[](void* target) noexcept {
-        static_cast<http3_client_stream*>(target)->abandon(false);
-    });
+    const auto cancel_stream = [&item]() noexcept {
+        item.abandon(false);
+    };
+    http_client_response_cancellation cancellation(response, cancel_stream);
     cancellation.arm(stop);
     if (!self.usable()) {
         try {
@@ -354,13 +356,11 @@ task<void> http3_client_connection::migrate(ip_address local_address, std::uint1
         }
     } guard{*this, self};
     self.migration_cancelled_ = false;
-    const auto cancel_migration = +[](void* target) noexcept {
-        auto& target_session = *static_cast<session*>(target);
-        target_session.migration_cancelled_ = true;
-        target_session.close(std::make_error_code(std::errc::operation_canceled));
+    const auto cancel_migration = [&self]() noexcept {
+        self.migration_cancelled_ = true;
+        self.close(std::make_error_code(std::errc::operation_canceled));
     };
-    http_client_cancellation_guard cancellation(self.pool_, &self, cancel_migration);
-    cancellation.arm(stop);
+    worker_cancellation_registration cancellation(self.pool_.worker(), stop, cancel_migration);
     const auto check = [&] {
         if (self.migration_cancelled_ || stop.stop_requested() || timeout.expired() || !self.open_ || self.retired_) {
             const auto code = self.retired_

@@ -45,6 +45,7 @@
 #include "ruvia/decimal_text.h"
 #include "ruvia/detail/fnv1a.h"
 #include "ruvia/dns_resolver.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_header.h"
@@ -144,36 +145,25 @@ bool client_idle_lru_registry::close_least_recent(std::optional<http_client_idle
     return true;
 }
 
-http_client_cancellation_guard::directory_lease::directory_lease(http_client_pool& pool, http_client_cancel_entry& entry) :
-    pool_(pool),
-    ticket_(pool.register_cancellation(entry)) {}
-
-http_client_cancellation_guard::directory_lease::~directory_lease() {
-    pool_.unregister_cancellation(ticket_);
-}
-
-http_client_cancellation_guard::http_client_cancellation_guard(http_client_pool& pool, void* context, void (*on_cancel)(void*) noexcept) :
-    entry_{.context_ = context, .cancel_ = on_cancel},
-    directory_lease_(pool, entry_),
-    registration_(pool.cancellation_target(), registered_ticket_, directory_lease_.ticket_) {}
-
-http_client_cancellation_guard::~http_client_cancellation_guard() {
-    registration_.reset();
-}
-
-void http_client_cancellation_guard::arm(const stop_token& stop) {
-    registration_.arm(stop);
-}
-
-http_client_response_cancellation::http_client_response_cancellation(http_client_pool& pool, http_client_response_state& response, void* context, void (*on_cancel)(void*) noexcept) :
+http_client_response_cancellation::http_client_response_cancellation(http_client_response_state& response, function_ref<void() noexcept> cancel) noexcept :
     response_(response),
-    guard_(pool, context, on_cancel) {
-    response_.exchange_control()->cancellation_ticket_ = guard_.ticket();
+    cancel_(cancel) {
+    response_.exchange_control()->cancellation_ = this;
 }
 
 http_client_response_cancellation::~http_client_response_cancellation() {
-    if (auto* ex = response_.exchange_control(); ex->cancellation_ticket_ == guard_.ticket()) {
-        ex->cancellation_ticket_ = 0;
+    if (auto* ex = response_.exchange_control(); ex->cancellation_ == this) {
+        ex->cancellation_ = nullptr;
+    }
+}
+
+void http_client_response_cancellation::arm(const stop_token& stop) {
+    registration_.arm(response_.memory_domain().worker(), stop, function_ref<void() noexcept>::from_member<&http_client_response_cancellation::cancel>(*this));
+}
+
+void http_client_response_cancellation::cancel() noexcept {
+    if (const auto callback = std::exchange(cancel_, nullptr)) {
+        callback();
     }
 }
 
@@ -220,7 +210,6 @@ http_client_pool::http_client_pool(asio::io_context& io_context, const worker_re
     result_budget_domain_(services.result_budget_),
     worker_limits_(services.limits_),
     tls_context_(asio::ssl::context::tls_client),
-    cancellation_target_(make_worker_cancellation_target(*this, worker_)),
     background_tasks_(worker_),
     idle_lru_(*worker_limits_, config_.connection_limits_),
     admission_signal_(worker_),
@@ -299,7 +288,6 @@ http_client_pool::~http_client_pool() {
     if ((response_memory_ && response_memory_->active()) || !idle_lru_.empty()) {
         close_now();
     }
-    cancellation_target_->detach(*this);
 }
 
 void http_client_pool::close_now() noexcept {
@@ -380,20 +368,6 @@ http_client_stats http_client_pool::stats() const noexcept {
         .rejected_pushes_ = 0,
 #endif
     };
-}
-
-std::uint64_t http_client_pool::register_cancellation(http_client_cancel_entry& entry) {
-    return cancellation_directory_.insert(&entry);
-}
-
-void http_client_pool::unregister_cancellation(std::uint64_t ticket) noexcept {
-    (void)cancellation_directory_.erase(ticket);
-}
-
-void http_client_pool::cancel_operation_by_id(std::uint64_t cancellation_id) noexcept {
-    if (auto* const entry = cancellation_directory_.erase(cancellation_id)) {
-        entry->cancel();
-    }
 }
 
 void http_client_pool::spawn_request(http_client_request_storage&& request, operation_options&& options, http_client_response_state& state_value) {
@@ -674,9 +648,7 @@ bool http_client_pool::admits_new_connection() noexcept {
 template <typename connection_type, typename select_fn>
 task<connection_type*> http_client_pool::acquire_connection(client_request_execution& execution, request_admission& admission, select_fn select) {
     auto& response = execution.response_;
-    http_client_response_cancellation waiter(*this, response, this, +[](void* target) noexcept {
-        static_cast<http_client_pool*>(target)->admission_changed();
-    });
+    http_client_response_cancellation waiter(response, function_ref<void() noexcept>::from_member<&http_client_pool::admission_changed>(*this));
     waiter.arm(execution.stop_);
     const auto& bound = execution.deadlines_.active_deadline();
     worker_timer_registration timer;
@@ -808,8 +780,8 @@ void http_client_pool::abandon_response(http_client_response_state& state_value,
         stream.abandon(malformed);
     });
     if (!bound) {
-        if (const auto* ex = state_value.exchange_control(); ex && ex->cancellation_ticket_ != 0) {
-            cancel_operation_by_id(ex->cancellation_ticket_);
+        if (const auto* ex = state_value.exchange_control(); ex && ex->cancellation_) {
+            ex->cancellation_->cancel();
         } else if (auto* const conn = find_connection(state_value); conn && conn->http1_response_ == &state_value) {
             conn->close();
         }

@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -41,7 +42,6 @@
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
 #include "ruvia/worker_ref.h"
-#include "transport/tcp/duplex_byte_lane.h"
 #include "transport/tcp/transport_stream_end.h"
 
 namespace {
@@ -137,8 +137,30 @@ response_send_progress detail::response_stream_channel::send_progress() const no
     return progress;
 }
 
+template <typename start_type>
+auto detail::response_stream_channel::run_interrupted_write_lane(operation_options operation, const char* operation_name, start_type start) -> decltype(start()) {
+    auto lease = acquire_lane(output_active_, response_stream_lane_in_progress);
+    auto reset = [request = context_]() noexcept {
+        context_access::reset_interrupted_request(*request);
+    };
+    operation_abort_guard interrupt(worker_, operation, reset, operation_name);
+    try {
+        if constexpr (std::is_void_v<typename decltype(start())::value_type>) {
+            co_await start();
+            interrupt.throw_if_interrupted();
+        } else {
+            auto result = co_await start();
+            interrupt.throw_if_interrupted();
+            co_return result;
+        }
+    } catch (...) {
+        interrupt.throw_if_interrupted();
+        throw;
+    }
+}
+
 task<response_send_result> detail::response_stream_channel::send(send_source source, operation_options operation) {
-    return operation_scope_.attach(run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, interrupts_, worker_, std::move(operation), context_, &context_access::reset_interrupted_request, "send response", [this, source = std::move(source)]() mutable -> task<response_send_result> {
+    return operation_scope_.attach(run_interrupted_write_lane(std::move(operation), "send response", [this, source = std::move(source)]() mutable -> task<response_send_result> {
         require_unselected();
         auto& tracker = state_.tracker();
         tracker.begin();
@@ -178,7 +200,7 @@ template <typename writer_type>
 task<std::optional<writer_type>> detail::response_stream_channel::commit(operation_options operation, function_ref<void()> prepare) {
     // run_interrupted_write_lane owns this closure until its task completes.
     // Forwarding prepares metadata under the same lease, before any sink I/O.
-    return operation_scope_.attach(run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, interrupts_, worker_, std::move(operation), context_, &context_access::reset_interrupted_request, "response stream commit", [this, prepare]() -> task<std::optional<writer_type>> {
+    return operation_scope_.attach(run_interrupted_write_lane(std::move(operation), "response stream commit", [this, prepare]() -> task<std::optional<writer_type>> {
         require_unselected();
         if (prepare) {
             prepare();
@@ -209,19 +231,19 @@ task<std::optional<sse_writer>> sse_head::commit(operation_options operation) &&
 }
 
 task<void> detail::response_stream_channel::write(outbound_bytes&& chunk, operation_options operation) {
-    return operation_scope_.attach(run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, interrupts_, worker_, std::move(operation), context_, &context_access::reset_interrupted_request, "response stream write", [this, chunk = std::move(chunk)] {
+    return operation_scope_.attach(run_interrupted_write_lane(std::move(operation), "response stream write", [this, chunk = std::move(chunk)] {
         return write_(target_, chunk.text(), chunk.shared());
     }));
 }
 
 task<void> detail::response_stream_channel::writev(std::vector<outbound_bytes>&& chunks, operation_options operation) {
-    return operation_scope_.attach(run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, interrupts_, worker_, std::move(operation), context_, &context_access::reset_interrupted_request, "response stream writev", [this, chunks = std::move(chunks)] {
+    return operation_scope_.attach(run_interrupted_write_lane(std::move(operation), "response stream writev", [this, chunks = std::move(chunks)] {
         return writev_(target_, chunks);
     }));
 }
 
 task<http_io_buffer> detail::response_stream_channel::write_reusable(http_io_buffer&& buffer, operation_options operation) {
-    return operation_scope_.attach(run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, interrupts_, worker_, std::move(operation), context_, &context_access::reset_interrupted_request, "response stream write", [this, buffer = std::move(buffer)]() mutable -> task<http_io_buffer> {
+    return operation_scope_.attach(run_interrupted_write_lane(std::move(operation), "response stream write", [this, buffer = std::move(buffer)]() mutable -> task<http_io_buffer> {
         co_await write_(target_, buffer.view(), nullptr);
         buffer.clear();
         co_return std::move(buffer);
@@ -229,26 +251,26 @@ task<http_io_buffer> detail::response_stream_channel::write_reusable(http_io_buf
 }
 
 task<std::size_t> detail::response_stream_channel::write_file_some(int fd, std::uint64_t offset, std::size_t length, operation_options operation) {
-    return operation_scope_.attach(run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, interrupts_, worker_, std::move(operation), context_, &context_access::reset_interrupted_request, "response stream file write", [this, fd, offset, length] {
+    return operation_scope_.attach(run_interrupted_write_lane(std::move(operation), "response stream file write", [this, fd, offset, length] {
         return file_write_(target_, fd, offset, length);
     }));
 }
 
 task<std::size_t> detail::response_stream_channel::wait_writable(operation_options operation) {
-    return operation_scope_.attach(run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, interrupts_, worker_, std::move(operation), context_, &context_access::reset_interrupted_request, "response stream wait writable", [this] {
+    return operation_scope_.attach(run_interrupted_write_lane(std::move(operation), "response stream wait writable", [this] {
         return writable_(target_);
     }));
 }
 
 task<void> detail::streaming_access::write_borrowed(response_stream_channel& writer, borrowed_text chunk, operation_options operation) {
-    return writer.operation_scope_.attach(run_interrupted_write_lane(writer.output_active_, response_stream_lane_in_progress, writer.interrupts_, writer.worker_, std::move(operation), writer.context_, &context_access::reset_interrupted_request, "response stream write", [&writer, chunk] {
+    return writer.operation_scope_.attach(writer.run_interrupted_write_lane(std::move(operation), "response stream write", [&writer, chunk] {
         return writer.write_(writer.target_, chunk.view(), nullptr);
     }));
 }
 
 void detail::streaming_access::abort_committed(response_stream_channel& writer) noexcept {
     if (writer.context_ != nullptr && writer.committed() && !writer.aborted()) {
-        context_access::reset_interrupted_request(writer.context_);
+        context_access::reset_interrupted_request(*writer.context_);
     }
 }
 
@@ -299,7 +321,7 @@ bool response_stream_writer::aborted() const noexcept {
 task<void> detail::response_stream_channel::finish(argument_list<http_header_view> trailers, operation_options operation, finish_from origin) {
     const auto role = origin == finish_from::forwarded_body ? http_field_list_role::recipient : http_field_list_role::sender;
     auto owned = http_field_snapshot::response_trailers(trailers.span(), role);
-    return operation_scope_.attach(run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, interrupts_, worker_, std::move(operation), context_, &context_access::reset_interrupted_request, "response stream end", [this, origin, fields = std::move(owned)]() mutable {
+    return operation_scope_.attach(run_interrupted_write_lane(std::move(operation), "response stream end", [this, origin, fields = std::move(owned)]() mutable {
         if (origin == finish_from::head) {
             require_unselected();
         }

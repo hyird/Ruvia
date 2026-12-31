@@ -22,6 +22,7 @@
 #include "host/worker_io_completion.h"
 #include "ruvia/crypto.h"
 #include "ruvia/duplex_byte_transport.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/lane_lease.h"
 #include "ruvia/operation_abort.h"
@@ -95,17 +96,18 @@ task<void> websocket_write_lane::wait_for_idle(bool for_reader, duplex_read_chec
 // and only flag the interruption; the operation unwinds at its next wait.
 class websocket_runtime_core::operation_interrupt_registration final {
 public:
-    operation_interrupt_registration(websocket_runtime_core& connection, operation_lane lane, const operation_options& options) {
-        if (options.timeout_.has_value()) {
-            (void)timer_.schedule(connection.worker_, options.timeout_->deadline_from(std::chrono::steady_clock::now()), [&connection, lane](worker_timer_status outcome) noexcept {
+    operation_interrupt_registration(websocket_runtime_core& connection, operation_lane lane, const operation_options& options) :
+        connection_(connection),
+        lane_(lane) {
+        if (options.timeout_) {
+            (void)timer_.schedule(connection.worker_, options.timeout_->deadline_from(std::chrono::steady_clock::now()), [this](worker_timer_status outcome) noexcept {
                 if (outcome == worker_timer_status::expired) {
-                    connection.interrupt(lane, operation_abort_guard::timed_out);
+                    connection_.interrupt(lane_, interrupt_reason::timed_out);
                 }
             });
         }
-        if (options.stop_token_.stoppable()) {
-            cancellation_.emplace(connection.cancellation_target(), lane == operation_lane::read ? connection.read_operation_id_ : connection.write_operation_id_);
-            cancellation_->arm(options.stop_token_);
+        if (options.stop_token_.has_state()) {
+            cancellation_.arm(connection.worker_, options.stop_token_, function_ref<void() noexcept>::from_member<&operation_interrupt_registration::cancel>(*this));
         }
     }
 
@@ -113,9 +115,14 @@ public:
     operation_interrupt_registration& operator=(const operation_interrupt_registration&) = delete;
 
 private:
+    void cancel() noexcept {
+        connection_.interrupt(lane_, interrupt_reason::cancelled);
+    }
+
+    websocket_runtime_core& connection_;
+    operation_lane lane_;
     worker_timer_registration timer_;
-    // Declared last: its reset joins a pending cancellation first.
-    std::optional<worker_cancellation_registration<cancellation_target_type>> cancellation_;
+    worker_cancellation_registration cancellation_;
 };
 
 class websocket_runtime_core::write_guard_type final {
@@ -293,9 +300,6 @@ websocket_runtime_core::~websocket_runtime_core() {
     if (facade_) {
         facade_->lane_.scope().close();
     }
-    if (cancellation_target_) {
-        cancellation_target_->detach(*this);
-    }
 }
 
 void websocket_runtime_core::bind_scanner(connection_scanner::entry& entry) {
@@ -377,17 +381,6 @@ std::int64_t websocket_runtime_core::last_active_ms() const noexcept {
 void websocket_runtime_core::require_current_worker() const noexcept {
     if (!worker_.is_current()) {
         std::terminate();
-    }
-}
-
-void websocket_runtime_core::cancel_operation_by_id(std::uint64_t id) noexcept {
-    if (id == 0) {
-        return;
-    }
-    if (id == read_operation_id_) {
-        interrupt(operation_lane::read, operation_abort_guard::cancelled);
-    } else if (id == write_operation_id_) {
-        interrupt(operation_lane::write, operation_abort_guard::cancelled);
     }
 }
 
@@ -491,14 +484,7 @@ void websocket_runtime_core::fail_background(std::exception_ptr failure) noexcep
     }
 }
 
-const std::shared_ptr<websocket_runtime_core::cancellation_target_type>& websocket_runtime_core::cancellation_target() {
-    if (!cancellation_target_) {
-        cancellation_target_ = make_worker_cancellation_target(*this, worker_);
-    }
-    return cancellation_target_;
-}
-
-void websocket_runtime_core::interrupt(operation_lane lane, operation_abort_guard reason) noexcept {
+void websocket_runtime_core::interrupt(operation_lane lane, interrupt_reason reason) noexcept {
     if (lane == operation_lane::read) {
         if (!reading_ || read_interrupt_.has_value()) {
             return;
@@ -513,7 +499,7 @@ void websocket_runtime_core::interrupt(operation_lane lane, operation_abort_guar
         return;
     }
     write_interrupt_ = reason;
-    abort_transport(reason == operation_abort_guard::timed_out ? websocket_termination::timeout : websocket_termination::aborted, transport_abort_mode::force);
+    abort_transport(reason == interrupt_reason::timed_out ? websocket_termination::timeout : websocket_termination::aborted, transport_abort_mode::force);
 }
 
 void websocket_runtime_core::throw_if_read_interrupted() const {
@@ -528,8 +514,8 @@ void websocket_runtime_core::throw_if_write_interrupted() const {
     }
 }
 
-void websocket_runtime_core::throw_interrupted(operation_abort_guard reason, const char* operation_name) {
-    if (reason == operation_abort_guard::timed_out) {
+void websocket_runtime_core::throw_interrupted(interrupt_reason reason, const char* operation_name) {
+    if (reason == interrupt_reason::timed_out) {
         throw websocket_interruption(std::make_error_code(std::errc::timed_out), operation_name);
     }
     throw websocket_interruption(std::make_error_code(std::errc::operation_canceled), operation_name);
@@ -541,11 +527,11 @@ task<std::optional<websocket_message>> websocket_runtime_core::read(operation_op
     if (facade_lane != nullptr) {
         facade_lease.emplace(facade_lane->claim_read("concurrent websocket reads are not supported"));
     }
-    std::optional<operation_abort_guard> interrupted;
+    std::optional<interrupt_reason> interrupted;
     {
         const read_guard_type active_read(*this);
         if (options.stop_token_.stop_requested()) {
-            throw_interrupted(operation_abort_guard::cancelled, "websocket read cancelled");
+            throw_interrupted(interrupt_reason::cancelled, "websocket read cancelled");
         }
         const operation_interrupt_registration interrupt_registration(*this, operation_lane::read, options);
         const duplex_read_check check_interrupt{this, &throw_if_read_interrupted_thunk};
@@ -733,12 +719,12 @@ task<void> websocket_runtime_core::write(websocket_opcode opcode, std::string_vi
 
 task<void> websocket_runtime_core::write_owned(websocket_opcode opcode, std::string_view payload_value, write_operation_lease_type write_lease, bool compress, websocket_write_extent extent, operation_options options) {
     require_current_worker();
-    std::optional<operation_abort_guard> interrupted;
+    std::optional<interrupt_reason> interrupted;
     {
         write_operation_lease_type active_write(std::move(write_lease));
         static_cast<void>(active_write);
         if (options.stop_token_.stop_requested()) {
-            throw_interrupted(operation_abort_guard::cancelled, "websocket write");
+            throw_interrupted(interrupt_reason::cancelled, "websocket write");
         }
         write_interrupt_.reset();
         const operation_interrupt_registration interrupt_registration(*this, operation_lane::write, options);
@@ -768,13 +754,13 @@ task<void> websocket_runtime_core::write_owned(websocket_opcode opcode, std::str
 
 task<void> websocket_runtime_core::close(websocket_close_code code, std::string reason, operation_options operation) {
     require_current_worker();
-    std::optional<operation_abort_guard> interrupted;
+    std::optional<interrupt_reason> interrupted;
     bool handshake_timed_out = false;
     {
         const write_operation_lease_type active_write(*this);
         static_cast<void>(active_write);
         if (operation.stop_token_.stop_requested()) {
-            throw_interrupted(operation_abort_guard::cancelled, "websocket close");
+            throw_interrupted(interrupt_reason::cancelled, "websocket close");
         }
         write_interrupt_.reset();
         const operation_interrupt_registration interrupt_registration(*this, operation_lane::write, operation);

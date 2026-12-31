@@ -104,7 +104,7 @@ void response_stream_release_context_thunk(void* target) noexcept {
 
 template <typename sink>
 [[nodiscard]] response_stream_channel make_response_stream_channel(sink& sink_value, const http_response_tail& tail, const http_server_options& options, const route_table& routes) noexcept {
-    return response_stream_channel(sink_value.worker(), &sink_value, sink_value.output_interrupts(), tail, options, routes, &response_stream_send_thunk<sink>, &response_stream_commit_thunk<sink>, &response_stream_write_thunk<sink>, &response_stream_writev_thunk<sink>, &response_stream_writable_thunk<sink>, &response_stream_end_thunk<sink>, &response_stream_sleep_thunk<sink>, &response_stream_bind_context_thunk<sink>, &response_stream_release_context_thunk<sink>, sink_value.state(), &response_stream_aborted_thunk<sink>, &response_stream_file_thunk<sink>);
+    return response_stream_channel(sink_value.worker(), &sink_value, tail, options, routes, &response_stream_send_thunk<sink>, &response_stream_commit_thunk<sink>, &response_stream_write_thunk<sink>, &response_stream_writev_thunk<sink>, &response_stream_writable_thunk<sink>, &response_stream_end_thunk<sink>, &response_stream_sleep_thunk<sink>, &response_stream_bind_context_thunk<sink>, &response_stream_release_context_thunk<sink>, sink_value.state(), &response_stream_aborted_thunk<sink>, &response_stream_file_thunk<sink>);
 }
 
 // Committed alternatives retain the exact wire status. Only an uncommitted

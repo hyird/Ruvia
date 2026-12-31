@@ -10,6 +10,7 @@
 #include <asio/io_context.hpp>
 #include <gtest/gtest.h>
 
+#include "handoff_fixture.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/capability_scope.h"
 #include "ruvia/event_loop_ref.h"
@@ -19,6 +20,7 @@
 #include "ruvia/stop_token.h"
 #include "ruvia/task_group.h"
 #include "ruvia/wait_result.h"
+#include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_timer.h"
 #include "worker_task_fixture.h"
 
@@ -163,42 +165,37 @@ task<std::optional<decltype(std::declval<operation_type&>().await_resume())>> tr
 constexpr auto pending_deadline = (std::chrono::steady_clock::time_point::max)();
 
 task<void> verify_lease_registration_failure(const worker_ref& worker) {
-    // With no deadline the first allocation belongs to cancellation, not the
-    // timer. Neither failure may override a handoff committed during setup.
-    for (const bool timed : {true, false}) {
-        for (const bool committed : {false, true}) {
-            pool_lease_scheduler scheduler(1, worker);
-            auto held = scheduler.try_acquire().value();
-            const auto index = held.slot();
-            stop_source fallback_stop;
-            int departures = 0;
-            operation_options options{.stop_token_ = fallback_stop.token()};
-            if (timed) {
-                options.timeout_ = operation_timeout(pending_deadline);
+    // Timer setup can reenter. A handoff already committed then takes
+    // precedence over the allocation error.
+    for (const bool committed : {false, true}) {
+        pool_lease_scheduler scheduler(1, worker);
+        auto held = scheduler.try_acquire().value();
+        const auto index = held.slot();
+        stop_source fallback_stop;
+        int departures = 0;
+        const auto leave = [&departures]() noexcept {
+            ++departures;
+        };
+        auto wait = scheduler.acquire({.timeout_ = operation_timeout(pending_deadline), .stop_token_ = fallback_stop.token()});
+        wait.set_on_leave(leave);
+        const auto release = [&held] {
+            held.release();
+        };
+        auto result = co_await try_failing_registration(wait, fallback_stop, committed ? function_ref<void()>(release) : nullptr);
+        EXPECT_EQ(result.has_value(), committed);
+        EXPECT_EQ(departures, committed ? 1 : 0);
+        if (result) {
+            EXPECT_TRUE(result->has_value());
+            if (result->has_value()) {
+                EXPECT_EQ(result->value().slot(), index);
+                result.reset();
             }
-            auto wait = scheduler.acquire(std::move(options));
-            wait.set_on_leave([](void* count) noexcept {
-                ++*static_cast<int*>(count);
-            }, &departures);
-            const auto release = [&held] {
-                held.release();
-            };
-            auto result = co_await try_failing_registration(wait, fallback_stop, committed ? function_ref<void()>(release) : nullptr);
-            EXPECT_EQ(result.has_value(), committed);
-            EXPECT_EQ(departures, committed ? 1 : 0);
-            if (result) {
-                EXPECT_TRUE(result->has_value());
-                if (result->has_value()) {
-                    EXPECT_EQ(result->value().slot(), index);
-                    result.reset();
-                }
-            } else if (!committed) {
-                release();
-            }
-            fallback_stop.request_stop();
-            const auto reused = scheduler.try_acquire();
-            EXPECT_EQ(reused.value().slot(), index);
+        } else if (!committed) {
+            release();
         }
+        fallback_stop.request_stop();
+        const auto reused = scheduler.try_acquire();
+        EXPECT_EQ(reused.value().slot(), index);
     }
 }
 
@@ -226,6 +223,29 @@ TEST(Ruvia, task_scope_rolls_back_spawn_before_starting_child) {
     const auto loop_for_worker = attachment.loop();
     const auto worker = loop_for_worker.worker();
     ruvia::test::run_worker_tasks(attachment, ruvia::test::scoped_spawn_allocation_tests::verify_zero_alloc_spawn_and_stop_source(worker));
+}
+
+TEST(Ruvia, worker_cancellation_arms_and_delivers_locally_without_allocating) {
+    ruvia::test::post_on_io_loop([](const ruvia::worker_ref& worker) {
+        ruvia::stop_source first, second;
+        const auto old_token = first.token();
+        const auto new_token = second.token();
+        unsigned calls = 0;
+        const auto cancel = [&calls]() noexcept {
+            ++calls;
+        };
+        new_allocation_count = 0;
+        {
+            ruvia::worker_cancellation_registration registration(worker, old_token, cancel);
+            registration.reset();
+            registration.arm(worker, new_token, cancel);
+            first.request_stop();
+            second.request_stop();
+        }
+        const auto allocations = new_allocation_count;
+        EXPECT_EQ(allocations, 0U);
+        EXPECT_EQ(calls, 1U);
+    });
 }
 
 TEST(Ruvia, pool_lease_prefers_committed_handoff_over_timer_arm_failure) {

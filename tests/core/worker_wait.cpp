@@ -23,6 +23,7 @@
 #include "handoff_fixture.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/event_loop_ref.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/pool_lease.h"
@@ -52,11 +53,6 @@ struct counting_observer final {
     int stopping_{0};
     int completed_{0};
     bool complete_after_stopping_{false};
-};
-
-template <typename acquire_type, auto fn, typename target_type>
-concept binds_leave_callback = requires(acquire_type& acquire, target_type&& target) {
-    acquire.template set_on_leave<fn>(std::forward<target_type>(target));
 };
 
 struct delivery_payload_state final {
@@ -101,18 +97,19 @@ task<void> observe_waiter(pool_lease_scheduler& scheduler, std::optional<operati
 }
 
 task<void> record_handoff(pool_lease_scheduler& scheduler, stop_token token, std::optional<wait_result<pool_lease>>& result, int* departures = nullptr) {
+    const auto on_leave = [departures]() noexcept {
+        ++*departures;
+    };
     auto acquire = scheduler.acquire({.stop_token_ = std::move(token)});
     if (departures != nullptr) {
-        acquire.set_on_leave([](void* context) noexcept {
-            ++*static_cast<int*>(context);
-        }, departures);
+        acquire.set_on_leave(on_leave);
     }
     result.emplace(co_await acquire);
 }
 
 task<void> cancel_peer_on_leave(pool_lease_scheduler& scheduler, stop_source& peer, std::optional<wait_status>& status) {
     auto acquire = scheduler.acquire();
-    acquire.set_on_leave<&stop_source::request_stop>(peer);
+    acquire.set_on_leave(function_ref<void() noexcept>::from_member<&stop_source::request_stop>(peer));
     status = (co_await acquire).status();
 }
 
@@ -492,13 +489,13 @@ TEST(Ruvia, pool_lease_ownership_survives_reentrant_replacement_and_stale_return
         auto second = (co_await pool.acquire()).take_value();
         const auto old_slot = first.slot();
         const auto new_slot = second.slot();
-        auto pending = pool.acquire();
-        auto observe = [&first, &second, new_slot]() noexcept {
+        const auto observe = [&first, &second, new_slot]() noexcept {
             EXPECT_FALSE(second.valid());
             EXPECT_EQ(first.slot(), new_slot);
             first.release();
         };
-        pending.set_on_leave<&decltype(observe)::operator()>(observe);
+        auto pending = pool.acquire();
+        pending.set_on_leave(observe);
         ruvia::task_group waiters(worker);
         std::optional<ruvia::pool_lease> successor;
         waiters.spawn([](ruvia::pool_lease_acquire_operation acquire, std::optional<ruvia::pool_lease>& out) -> ruvia::task<void> {
@@ -816,10 +813,9 @@ TEST(Ruvia, pool_lease_close_and_pre_suspend_admission_recheck) {
                 auto held = scheduler.try_acquire().value();
                 const auto index = held.slot();
                 ruvia::stop_source cancellation;
+                const ruvia::test::leave_probe observer{departures};
                 auto pending = scheduler.acquire({.stop_token_ = cancellation.token()});
-                pending.set_on_leave([](void* count) noexcept {
-                    ++*static_cast<int*>(count);
-                }, &departures);
+                pending.set_on_leave(ruvia::function_ref<void() noexcept>::from_member<&ruvia::test::leave_probe::notify>(observer));
                 EXPECT_FALSE(pending.await_ready());
                 if (expected == ruvia::wait_status::closed) {
                     EXPECT_TRUE(scheduler.close());
@@ -993,8 +989,6 @@ TEST(Ruvia, intrusive_waiter_fifo_and_typed_on_leave_contracts) {
     static_assert(ruvia::suspend_race_value<void>);
     static_assert(ruvia::suspend_race_value<int>);
     static_assert(!ruvia::suspend_race_value<const int>);
-    static_assert(!binds_leave_callback<ruvia::pool_lease_acquire_operation, &ruvia::test::leave_probe::notify, const ruvia::test::leave_probe>);
-    static_assert(!binds_leave_callback<ruvia::pool_lease_acquire_operation, &ruvia::test::leave_probe::mutate, const ruvia::test::leave_probe&>);
 
     int left_count = 0;
     ruvia::test::run_on_io_loop([&left_count](const ruvia::worker_ref& worker) -> ruvia::task<void> {
@@ -1006,7 +1000,7 @@ TEST(Ruvia, intrusive_waiter_fifo_and_typed_on_leave_contracts) {
             ruvia::stop_source cancel;
             ruvia::test::leave_probe probe{left_count};
             auto op = scheduler.acquire({.stop_token_ = cancel.token()});
-            op.set_on_leave<&ruvia::test::leave_probe::mutate>(probe);
+            op.set_on_leave(ruvia::function_ref<void() noexcept>::from_member<&ruvia::test::leave_probe::mutate>(probe));
             ruvia::task_group scope(worker);
             scope.spawn([](ruvia::pool_lease_acquire_operation acquire_op) -> ruvia::task<void> {
                 EXPECT_EQ((co_await std::move(acquire_op)).status(), ruvia::wait_status::cancelled);

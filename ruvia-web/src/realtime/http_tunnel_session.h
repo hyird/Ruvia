@@ -332,7 +332,6 @@ private:
     class write_activity;
 
     static void idle_tick(void* raw, std::int64_t now) noexcept;
-    static void abort_thunk_default(void* raw) noexcept;
 
     [[nodiscard]] static task<std::optional<std::span<const std::byte>>> read_thunk(void* raw, operation_options operation);
     [[nodiscard]] static task<void> write_thunk(void* raw, outbound_bytes&& bytes_value, operation_options operation);
