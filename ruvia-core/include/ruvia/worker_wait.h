@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
-#include <stdexcept>
+#include <system_error>
 #include <utility>
 
 #include "ruvia/move_only_function.h"
@@ -117,7 +117,8 @@ template <typename state_type>
 concept worker_shutdown_registered = worker_shutdown_observer<state_type> && std::same_as<decltype(state_type::shutdown_registration_), worker_shutdown_registration>;
 
 // Allocates a worker-bound state and links its shutdown_registration_ into its
-// worker's shutdown registry; throws std::runtime_error if the worker is stopping.
+// worker's shutdown registry. Losing admission to stop is cancellation even
+// when a caller has already checked accepting() before constructing the state.
 template <typename state_type, typename... arg_types>
     requires worker_shutdown_registered<state_type> && requires(const state_type& state) {
         { state.worker() } -> std::same_as<const worker_ref&>;
@@ -125,7 +126,7 @@ template <typename state_type, typename... arg_types>
 [[nodiscard]] std::shared_ptr<state_type> make_worker_wait_state(arg_types&&... args) {
     auto state_value = std::make_shared<state_type>(std::forward<arg_types>(args)...);
     if (!state_value->worker().register_shutdown(state_value, &state_type::shutdown_registration_)) {
-        throw std::runtime_error("cannot register state on a stopping worker");
+        throw std::system_error(std::make_error_code(std::errc::operation_canceled), "cannot register state on a stopping worker");
     }
     return state_value;
 }

@@ -24,6 +24,7 @@ ruvia_feature(CORE
         src/resource/pool_lease.cpp
 
         src/task/task.cpp
+        src/task/worker_task.cpp
 
         src/worker/worker_dispatcher.cpp
         src/worker/worker_dispatcher_lifecycle.cpp
@@ -59,6 +60,7 @@ ruvia_feature(CORE
         include/ruvia/detail/result_payload.h
         include/ruvia/detail/scope_join.h
         include/ruvia/detail/worker_io_timer.h
+        include/ruvia/detail/worker_task.h
         include/ruvia/event_loop_ref.h
         include/ruvia/failure_report.h
         include/ruvia/function_ref.h

@@ -500,6 +500,7 @@ const auto port = variables.get<std::uint16_t>("PORT").value_or(8080);
 **定位要点**
 
 - **句柄**：`web_worker_ref` 由 `application::worker_refs()` / `worker_for()` 返回，持有稳定终端端点；服务器关闭时端点关闭，持有句柄不会延长服务器或其 io_context 寿命。默认构造为空句柄。
+- **入口校验**：`post`、`submit`、`call` 都在构造回调前固定目标端点；构造期间清空原句柄不改变投递目标。空函数指针或空函数包装器一律同步抛 `std::invalid_argument`，即使句柄为空也不例外。
 - **投递**：`post(fn)` 从任意线程把 `task<void>(web_worker_context&)` 投到该 worker；返回 `web_worker_post_result`（即 [`post_result<task<void>(web_worker_context&)>`](ruvia-core.md#api-delivery-result-h)，状态 `post_status::accepted` / `queue_full` / `stopping`，被拒时交还可调用对象）。空句柄以 `stopping` 拒绝。
 - **等待终态**：`submit(fn)` 复用 `post(fn)` 的队列和退回规则，接纳时交付 [`root_task<void>`](ruvia-core.md#api-event-loop-ref-h)。只允许在其他线程等待。作业和上下文销毁后才发布终态；异常由 `take_value()` 原样重抛，不使 Worker 失败，未观察的异常记入诊断。停机丢弃未启动作业时，`take_value()` 抛 `std::system_error`（`operation_canceled`）；运行中的作业仍通过上下文的停止令牌协作收束。
 - **作业上下文**：每个作业获得 `web_worker_context`，可访问 worker、该 worker 的停止令牌与 [`worker_services_access`](#api-worker-services-h) 资源；执行器与客户端绑定本作业独立的操作寿命，不计入请求 I/O 指标。
@@ -556,7 +557,7 @@ for (const auto& worker : ruvia::app().worker_refs()) {
 | `[[nodiscard]] bool is_current() const noexcept` | 调用线程即该 worker |
 | `[[nodiscard]] worker_id id() const noexcept` | worker ID；空句柄为 `0` |
 | `[[nodiscard]] web_worker_stats stats() const noexcept` | 投递计数；空句柄全零 |
-| `template <typename fn_type> requires std::invocable<std::decay_t<fn_type>&, web_worker_context&> && std::same_as<std::invoke_result_t<std::decay_t<fn_type>&, web_worker_context&>, task<void>> [[nodiscard]] web_worker_post_result post(fn_type&& fn) const` | 投递作业；对 `!valid()` 空句柄不抛异常，直接以 `post_status::stopping` 退回原负载；被接纳闭包由目标 Worker 队列与 `task_group` 持有并在该 Worker 线程最多调用一次（排队期遇停机则不执行即在 Worker 线程销毁；协程未捕获异常触发 `worker_runtime::fail`） |
+| `template <typename fn_type> requires std::invocable<std::decay_t<fn_type>&, web_worker_context&> && std::same_as<std::invoke_result_t<std::decay_t<fn_type>&, web_worker_context&>, task<void>> [[nodiscard]] web_worker_post_result post(fn_type&& fn) const` | 空句柄以 `post_status::stopping` 退回非空回调。已接纳作业在目标 Worker 上最多调用一次；排队期间遇停机则销毁回调，不计入 `completed_` 或 `failed_`。运行中未捕获的异常触发 `worker_runtime::fail` |
 | `template <typename fn_type> requires std::invocable<std::decay_t<fn_type>&, web_worker_context&> && std::same_as<std::invoke_result_t<std::decay_t<fn_type>&, web_worker_context&>, task<void>> [[nodiscard]] web_worker_submit_result submit(fn_type&& fn) const` | 与 `post()` 接受相同签名并遵守同一持有/单次执行契约；空可调用对象同步抛 `std::invalid_argument`；接纳后返回 `root_task<void>`（排队期遇停机丢弃时以 `std::errc::operation_canceled` 的 `std::system_error` 失败结算，协程异常经 `take_value()` 重抛而不使 Worker 失败） |
 
 **`call(fn, operation_options = {})`**：创建冷任务，在等待它的 Worker 上接收 `fn(web_worker_context&) -> task<T>` 的结果（含 `void`）或异常。未启动即丢弃不投递。目标 Worker 持有作业和上下文至任务结束，业务异常交还调用方，不使 Worker 失败。排队、超时、取消和拒绝的语义与 [`call_on`](ruvia-core.md#api-task-combinators-h) 一致：等待结束不代表已经开始的远端操作被撤销，不能让回调借用可能先结束的请求或栈帧。

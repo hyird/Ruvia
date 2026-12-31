@@ -160,16 +160,9 @@ private:
     [[no_unique_address]] std::conditional_t<std::is_void_v<t_type>, root_task_void_result, std::optional<t_type>> value_;
 };
 
-[[nodiscard]] inline std::shared_ptr<root_result_state<void>> make_root_void_result(worker_ref worker_value, std::weak_ptr<event_loop_state> loop_value = {}) {
-    return std::make_shared<root_result_state<void>>(std::move(worker_value), std::move(loop_value));
-}
-
 template <typename t_type>
 class root_task_state final : public root_result_state<t_type>, private worker_completion_node {
 public:
-    root_task_state(worker_ref worker_value, std::weak_ptr<event_loop_state> loop_value = {}) :
-        root_result_state<t_type>(std::move(worker_value), std::move(loop_value)) {}
-
     root_task_state(worker_ref worker_value, std::weak_ptr<event_loop_state> loop_value, task<t_type>&& task_value, root_task_retirement&& lease_value) :
         root_result_state<t_type>(std::move(worker_value), std::move(loop_value)),
         retirement_lease_(std::move(lease_value)),
@@ -191,15 +184,7 @@ public:
 
     void abandon_unstarted() noexcept;
 
-    static void launch_worker_task(worker_ref worker_value, task<void>&& task_value, move_only_function<void(std::exception_ptr) noexcept> on_complete)
-        requires std::is_void_v<t_type>
-    {
-        launch_worker_task_impl(std::move(worker_value), std::move(task_value), std::move(on_complete));
-    }
-
 private:
-    static void launch_worker_task_impl(worker_ref worker_value, task<void>&& task_value, move_only_function<void(std::exception_ptr) noexcept> on_complete);
-
     static void on_complete(void* raw) noexcept {
         auto* state = static_cast<root_task_state*>(raw);
         const worker_ref bound_worker = state->completion().worker();
@@ -244,9 +229,6 @@ private:
     std::optional<task<t_type>> task_;
     std::shared_ptr<root_task_state> self_pin_;
 };
-
-template <>
-void root_task_state<void>::launch_worker_task_impl(worker_ref worker_value, task<void>&& task_value, move_only_function<void(std::exception_ptr) noexcept> on_complete);
 
 }  // namespace detail
 

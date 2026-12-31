@@ -1,6 +1,7 @@
 #include "host/web_worker_runtime.h"
 
 #include <atomic>
+#include <concepts>
 #include <cstddef>
 #include <exception>
 #include <memory>
@@ -78,48 +79,32 @@ web_worker_stats web_worker_ref::stats() const noexcept {
     return dispatch_ ? dispatch_->stats() : web_worker_stats{};
 }
 
-web_worker_post_result web_worker_ref::post_task(move_only_function<task<void>(web_worker_context&)> task_value) const {
-    if (dispatch_) {
-        return dispatch_->post(std::move(task_value));
+template <typename result_type>
+result_type web_worker_ref::deliver(job_type&& job) const {
+    if (!job) {
+        throw std::invalid_argument("web worker job requires a callable");
     }
-    // A handle without a worker refuses with worker_stopping and returns the task.
-    return worker_ref().post_payload(std::move(task_value), [](move_only_function<task<void>(web_worker_context&)>&&) -> move_only_function<void()> {
-        std::terminate();  // An empty handle never admits.
-    });
+    constexpr bool tracked = std::same_as<result_type, web_worker_submit_result>;
+    detail::web_worker_dispatch::completion_type completion;
+    const auto status = dispatch_ ? dispatch_->post(std::move(job), tracked ? &completion : nullptr) : post_status::stopping;
+    if (status != post_status::accepted) {
+        return detail::delivery_access::reject<result_type>(status, std::move(job));
+    }
+    if constexpr (tracked) {
+        return detail::delivery_access::accept<result_type>(detail::root_task_access::make(std::move(completion)));
+    } else {
+        return detail::delivery_access::accept<result_type>();
+    }
 }
 
-web_worker_submit_result web_worker_ref::submit_task(move_only_function<task<void>(web_worker_context&)> task_value) const {
-    if (!task_value) {
-        throw std::invalid_argument("web worker submit requires a callable");
-    }
-    if (!dispatch_) {
-        return detail::delivery_access::reject<web_worker_submit_result>(post_status::stopping, std::move(task_value));
-    }
-    detail::web_worker_dispatch::completion_type completion;
-    auto posted = dispatch_->post(std::move(task_value), &completion);
-    if (!posted.accepted()) {
-        return detail::delivery_access::reject<web_worker_submit_result>(posted.status(), std::move(posted).take_rejected());
-    }
-    return detail::delivery_access::accept<web_worker_submit_result>(detail::root_task_access::make(std::move(completion)));
-}
+template web_worker_post_result web_worker_ref::deliver<web_worker_post_result>(job_type&&) const;
+template web_worker_submit_result web_worker_ref::deliver<web_worker_submit_result>(job_type&&) const;
 
 }  // namespace ruvia
 
 namespace ruvia::detail {
 
 namespace {
-
-// A move-safe reservation for the outstanding_ count post() takes before core
-// admission. It rides inside the accepted job; unique_ptr move semantics keep
-// exactly one owner as move_only_function relocates the closure. A started job
-// release()s it and run() owns the decrement; a job core destroys unrun
-// (rejected post, or a stopping worker abandoning queued work) reconciles here.
-struct abandon_reservation_deleter final {
-    void operator()(web_worker_dispatch* dispatch) const noexcept {
-        dispatch->abandon();
-    }
-};
-using abandon_reservation_type = std::unique_ptr<web_worker_dispatch, abandon_reservation_deleter>;
 
 void cancel_queued_job(root_result_state<void>& completion) noexcept {
     try {
@@ -129,30 +114,37 @@ void cancel_queued_job(root_result_state<void>& completion) noexcept {
     }
 }
 
-struct queued_web_job final {
-    abandon_reservation_type reservation_;
-    web_worker_dispatch::completion_type completion_;
-    web_worker_dispatch::job_type callback_;
+}  // namespace
 
-    queued_web_job(abandon_reservation_type reservation, web_worker_dispatch::completion_type completion, web_worker_dispatch::job_type callback) noexcept :
-        reservation_(std::move(reservation)),
-        completion_(std::move(completion)),
-        callback_(std::move(callback)) {}
-    queued_web_job(const queued_web_job&) = delete;
-    queued_web_job& operator=(const queued_web_job&) = delete;
-
-    ~queued_web_job() {
-        if (reservation_) {
-            callback_ = nullptr;
-            reservation_.reset();
+// The nonempty callback owns one outstanding admission. Its only move is
+// into the cold frame; the queue and task_group subsequently move just the
+// task handle. Destroying an unstarted frame cancels a tracked submission.
+struct web_worker_dispatch::admitted_job final {
+    admitted_job(web_worker_dispatch& dispatch, job_type&& callback, completion_type completion) noexcept :
+        dispatch_(dispatch),
+        callback_(std::move(callback)),
+        completion_(std::move(completion)) {
+        dispatch_.outstanding_.fetch_add(1, std::memory_order_acq_rel);
+    }
+    admitted_job(admitted_job&&) noexcept = default;
+    ~admitted_job() {
+        if (callback_) {
+            retire();
             if (completion_) {
                 cancel_queued_job(*completion_);
             }
         }
     }
-};
 
-}  // namespace
+    void retire() noexcept {
+        function_access::retire(callback_);
+        dispatch_.outstanding_.fetch_sub(1, std::memory_order_acq_rel);
+    }
+
+    web_worker_dispatch& dispatch_;
+    job_type callback_;
+    completion_type completion_;
+};
 
 web_worker_dispatch::web_worker_dispatch(ruvia::worker_runtime& runtime, worker_capabilities& capabilities, task_group& jobs, const stop_token& stop_token_value) :
     worker_(runtime.worker()),
@@ -181,29 +173,22 @@ worker_id web_worker_dispatch::id() const noexcept {
     return worker_.id();
 }
 
-web_worker_post_result web_worker_dispatch::post(job_type job, completion_type* tracked) {
-    // Reserve before entering the core queue; core invokes the factory only
-    // for an accepted post and destroys an unrun job on abandonment.
-    outstanding_.fetch_add(1, std::memory_order_acq_rel);
-    abandon_reservation_type reservation(this);
-    auto result = worker_.post_payload(std::move(job), [&](job_type&& admitted) -> move_only_function<void()> {
-        auto completion = tracked != nullptr ? make_root_void_result(worker_) : completion_type{};
-        auto queued = std::make_unique<queued_web_job>(std::move(reservation), completion, std::move(admitted));
-        if (tracked != nullptr) {
-            *tracked = std::move(completion);
+post_status web_worker_dispatch::post(job_type&& job, completion_type* tracked) {
+    const auto status = worker_.post_factory([&]() -> move_only_function<void()> {
+        if (tracked) {
+            *tracked = std::make_shared<root_result_state<void>>(worker_);
         }
-        auto runner = [ticket = std::move(queued)]() mutable {
-            auto owned = std::move(ticket);
-            auto* const dispatch = owned->reservation_.release();
-            auto callback = std::move(owned->callback_);
-            auto tracked_completion = std::move(owned->completion_);
-            owned.reset();
-            dispatch->start(std::move(callback), std::move(tracked_completion));
+        auto runner = [this, work = run(admitted_job(*this, std::move(job), tracked ? *tracked : nullptr))]() mutable {
+            // Closing admission drains queued work but cannot create new
+            // borrowers of the server's retiring capabilities.
+            if (worker_.accepting() && !stop_token_.stop_requested()) {
+                jobs_.spawn(std::move(work));
+            }
         };
         static_assert(move_only_function_fits_inline<decltype(runner)>);
         return runner;
     });
-    switch (result.status()) {
+    switch (status) {
         case post_status::accepted:
             accepted_.fetch_add(1, std::memory_order_relaxed);
             break;
@@ -214,7 +199,7 @@ web_worker_post_result web_worker_dispatch::post(job_type job, completion_type* 
             worker_stopping_.fetch_add(1, std::memory_order_relaxed);
             break;
     }
-    return result;
+    return status;
 }
 
 web_worker_stats web_worker_dispatch::stats() const noexcept {
@@ -228,61 +213,31 @@ web_worker_stats web_worker_dispatch::stats() const noexcept {
     };
 }
 
-void web_worker_dispatch::start(job_type job, completion_type completion) {
-    // Stopping abandons queued jobs: retirement drains reserved queue
-    // publication, which must not become new work against retiring state.
-    if (!worker_.accepting() || stop_token_.stop_requested()) {
-        job = nullptr;
-        abandon();
-        if (completion) {
-            cancel_queued_job(*completion);
-        }
-        return;
-    }
-    try {
-        jobs_.spawn(run(std::move(job), completion));
-    } catch (...) {
-        job = nullptr;
-        abandon();
-        if (completion) {
-            completion->complete_failure(std::current_exception());
-            return;
-        }
-        throw;
-    }
-}
-
-ruvia::task<void> web_worker_dispatch::run(job_type job, completion_type completion) {
+task<void> web_worker_dispatch::run(admitted_job job) {
+    auto& dispatch = job.dispatch_;
     std::exception_ptr failure;
     try {
-        const auto clients = capabilities_.client_registries();
-        web_worker_context context(worker_, clients, capabilities_.worker_states(), stop_token_, capabilities_.app_env());
-        co_await job(context);
+        const auto& capabilities = dispatch.capabilities_;
+        const auto clients = capabilities.client_registries();
+        web_worker_context context(dispatch.worker_, clients, capabilities.worker_states(), dispatch.stop_token_, capabilities.app_env());
+        co_await job.callback_(context);
     } catch (...) {
         failure = std::current_exception();
     }
-    job = nullptr;
-    completed_.fetch_add(1, std::memory_order_relaxed);
-    outstanding_.fetch_sub(1, std::memory_order_acq_rel);
-    if (failure != nullptr) {
-        failed_count_.fetch_add(1, std::memory_order_relaxed);
+    dispatch.completed_.fetch_add(1, std::memory_order_relaxed);
+    if (failure) {
+        dispatch.failed_count_.fetch_add(1, std::memory_order_relaxed);
     }
-    if (completion) {
+    job.retire();
+    if (job.completion_) {
         if (failure) {
-            completion->complete_failure(std::move(failure));
+            job.completion_->complete_failure(std::move(failure));
         } else {
-            completion->complete_success();
+            job.completion_->complete_success();
         }
     } else if (failure) {
-        // A failed job fails its worker, like any other worker-owned work.
-        (void)runtime_.fail(std::move(failure));
+        (void)dispatch.runtime_.fail(std::move(failure));
     }
-}
-
-void web_worker_dispatch::abandon() noexcept {
-    // Reconciles only post()'s reservation: this is not a completion, and a
-    // rejected post is already counted by post().
-    outstanding_.fetch_sub(1, std::memory_order_acq_rel);
 }
 
 web_worker_runtime::web_worker_runtime(const validated_http_server_configuration& configuration, const compiled_route_plan* plan, worker_capability_definitions capabilities, std::shared_ptr<static_root_publisher_state> refresh, blocking_pool* pool, std::size_t worker_index

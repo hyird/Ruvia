@@ -35,7 +35,7 @@
 namespace ruvia::detail {
 
 // The endpoint behind every web_worker_ref. Core owns admission: posts go
-// through worker_ref::post_payload and accepted jobs start only while that
+// through worker_ref::post_factory and accepted jobs start only while that
 // worker accepts and its stop token is clear. Started jobs run in the worker's
 // task_group, which the server worker joins before retiring capabilities.
 //
@@ -45,7 +45,7 @@ namespace ruvia::detail {
 // abandons every other accepted job without running it.
 class web_worker_dispatch final {
 public:
-    using job_type = move_only_function<ruvia::task<void>(web_worker_context&)>;
+    using job_type = web_worker_ref::job_type;
     using completion_type = std::shared_ptr<root_result_state<void>>;
 
     web_worker_dispatch(ruvia::worker_runtime& runtime, worker_capabilities& capabilities, task_group& jobs, const stop_token& stop_token_value);
@@ -58,16 +58,12 @@ public:
     [[nodiscard]] bool accepting() const noexcept;
     [[nodiscard]] bool is_current() const noexcept;
     [[nodiscard]] worker_id id() const noexcept;
-    [[nodiscard]] web_worker_post_result post(job_type job, completion_type* tracked = nullptr);
+    [[nodiscard]] post_status post(job_type&& job, completion_type* tracked);
     [[nodiscard]] web_worker_stats stats() const noexcept;
 
-    // Reconciles the outstanding reservation of an accepted job that core
-    // destroys without running. Public only for the reservation deleter.
-    void abandon() noexcept;
-
 private:
-    void start(job_type job, completion_type completion);
-    [[nodiscard]] ruvia::task<void> run(job_type job, completion_type completion);
+    struct admitted_job;
+    [[nodiscard]] static task<void> run(admitted_job job);
 
     // A stable copy: queries stay valid after the server's runtime is gone.
     worker_ref worker_;

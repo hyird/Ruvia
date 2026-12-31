@@ -130,14 +130,6 @@ bool worker_ref::link_shutdown(worker_shutdown_registration& registration, std::
     return dispatcher_->register_shutdown(registration, std::move(owner), operations);
 }
 
-void detail::worker_ref_access::retain_task_worker(const worker_ref& worker) noexcept {
-    detail::worker_dispatcher::of(worker)->retain_task_worker();
-}
-
-void detail::worker_ref_access::release_task_worker(const worker_ref& worker) noexcept {
-    detail::worker_dispatcher::of(worker)->release_task_worker();
-}
-
 void detail::worker_ref_access::defer_or_terminate(const worker_ref& worker_value, move_only_function<void()> task_value) noexcept {
     auto* const dispatcher = detail::worker_dispatcher::of(worker_value);
     if (dispatcher == nullptr) {

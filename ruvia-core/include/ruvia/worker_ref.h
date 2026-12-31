@@ -362,10 +362,6 @@ namespace detail {
 
 // What core's own inline headers need beyond the public worker_ref surface.
 struct worker_ref_access final {
-    // On the start worker: keep it runnable and attached through publication
-    // of an Asio-initiated task's completion, even without a root_task owner.
-    static void retain_task_worker(const worker_ref& worker) noexcept;
-    static void release_task_worker(const worker_ref& worker) noexcept;
     static void defer_or_terminate(const worker_ref& worker, move_only_function<void()> task) noexcept;
     // On the bound worker, as the last action of a scope wake: resume later
     // or inline if no queue owns the continuation (detachment or failed growth).

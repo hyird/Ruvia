@@ -1,5 +1,6 @@
 #include <barrier>
 #include <chrono>
+#include <coroutine>
 #include <exception>
 #include <future>
 #include <memory>
@@ -842,6 +843,97 @@ TEST(RuviaCoreCombinatorsTest, ColdCallsRejectInactiveWorkAndBoundSameWorkerWait
     std::move(submitted).take_value().take_value();
     EXPECT_THROW((void)ruvia::call_on(caller_loop.worker(), target_loop.worker(), ruvia::move_only_function<void()>{}), std::invalid_argument);
     pool.join();
+}
+
+void expect_call_error(ruvia::root_task<void> call, std::errc code) {
+    ASSERT_TRUE(call.ready());
+    try {
+        std::move(call).take_value();
+        ADD_FAILURE() << "worker call unexpectedly succeeded";
+    } catch (const std::system_error& error) {
+        EXPECT_EQ(error.code(), code);
+    }
+}
+
+TEST(RuviaCoreCombinatorsTest, QueueFullAndStopBeforeStartDoNotInvokeTargets) {
+    ruvia::test::handoff_worker caller, target(2);
+    int invoked = 0;
+    const auto sync = [&invoked] {
+        ++invoked;
+    };
+    auto first = caller.loop_.submit(ruvia::call_on(caller.worker_, target.worker_, sync)).take_value();
+    auto second = caller.loop_.submit(ruvia::call_on(caller.worker_, target.worker_, [&invoked]() -> ruvia::task<void> {
+        ++invoked;
+        co_return;
+    })).take_value();
+    auto full = caller.loop_.submit(ruvia::call_on(caller.worker_, target.worker_, sync)).take_value();
+    caller.poll_as_runner();
+    EXPECT_FALSE(first.ready() || second.ready());
+    expect_call_error(std::move(full), std::errc::resource_unavailable_try_again);
+
+    target.attachment_.request_stop();
+    try {
+        (void)ruvia::make_worker_oneshot<void>(target.worker_);
+        ADD_FAILURE() << "stopping worker admitted a new wait";
+    } catch (const std::system_error& error) {
+        EXPECT_EQ(error.code(), std::errc::operation_canceled);
+    }
+    target.attachment_.run();
+    caller.poll_as_runner();
+    expect_call_error(std::move(first), std::errc::operation_canceled);
+    expect_call_error(std::move(second), std::errc::operation_canceled);
+    EXPECT_EQ(invoked, 0);
+    caller.stop_and_run();
+}
+
+TEST(RuviaCoreCombinatorsTest, CancelledCallerCannotRetireSuspendedTarget) {
+    struct suspend_until_released final {
+        std::coroutine_handle<>& continuation_;
+        bool await_ready() const noexcept {
+            return false;
+        }
+        void await_suspend(std::coroutine_handle<> continuation) const noexcept {
+            continuation_ = continuation;
+        }
+        void await_resume() const noexcept {}
+    };
+
+    for (const bool foreign_completion : {false, true}) {
+        ruvia::test::handoff_worker caller, target;
+        ruvia::stop_source stop;
+        std::coroutine_handle<> suspended;
+        int retired = 0;
+        bool finished = false;
+        auto call = ruvia::call_on(caller.worker_, target.worker_, [&suspended, &finished, owner = ruvia::test::destroyed_probe(retired)]() -> ruvia::task<void> {
+            co_await suspend_until_released{suspended};
+            finished = true;
+        }, {.stop_token_ = stop.token()});
+        auto result = caller.loop_.submit(std::move(call)).take_value();
+        caller.poll_as_runner();
+        target.poll_as_runner();
+        ASSERT_TRUE(suspended);
+        stop.request_stop();
+        caller.poll_as_runner();
+        expect_call_error(std::move(result), std::errc::operation_canceled);
+        caller.stop_and_run();
+
+        // No root, timer or queued handler keeps the target alive here.
+        target.attachment_.request_stop();
+        target.poll_as_runner();
+        EXPECT_FALSE(target.worker_.accepting());
+        ASSERT_TRUE(target.worker_.valid());
+        EXPECT_EQ(retired, 0);
+        if (foreign_completion) {
+            suspended.resume();
+            EXPECT_EQ(retired, 0);
+        } else {
+            target.worker_.defer_resume(suspended);
+        }
+        target.attachment_.run();
+        EXPECT_TRUE(finished);
+        EXPECT_EQ(retired, 1);
+        EXPECT_FALSE(target.worker_.valid());
+    }
 }
 
 }  // namespace ruvia_core_combinators_test

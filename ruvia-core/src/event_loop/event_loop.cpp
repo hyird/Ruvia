@@ -12,12 +12,12 @@
 
 #include "event_loop/event_loop_state.h"
 #include "ruvia/blocking_pool.h"
+#include "ruvia/detail/worker_task.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/task.h"
-#include "ruvia/worker_completion_node.h"
 #include "ruvia/worker_ref.h"
 #include "task/join_dependency.h"
 #include "worker/worker_dispatcher.h"
@@ -41,7 +41,7 @@ blocking_pool* observe_blocking_pool(event_loop_blocking_pool& pool) noexcept {
 }
 
 // The callback owner stays address-stable until both its returned task and
-// completion handler finish (via root_task_state<void>::launch_worker_task).
+// completion handler finish.
 class event_loop_stop_listener final : public std::enable_shared_from_this<event_loop_stop_listener> {
 public:
     event_loop_stop_listener(worker_ref worker_value, move_only_function<task<void>()> callback_value, std::weak_ptr<event_loop_state> loop) :
@@ -134,10 +134,9 @@ private:
             phase_ = phase::started;
         }
         try {
-            auto task_value = callback_();
-            root_task_state<void>::launch_worker_task(worker_, std::move(task_value), [self](std::exception_ptr failure) noexcept {
+            worker_task(callback_(), [self](std::exception_ptr failure) noexcept {
                 self->finish_callback(std::move(failure));
-            });
+            }).start(worker_);
         } catch (...) {
             finish_callback(std::current_exception());
         }
@@ -367,47 +366,6 @@ root_task_retirement::~root_task_retirement() {
     if (state_) {
         state_->finish_work();
     }
-}
-
-template <>
-void root_task_state<void>::launch_worker_task_impl(worker_ref worker_value, task<void>&& task_value, move_only_function<void(std::exception_ptr) noexcept> on_complete) {
-    task_start_access::check_worker(task_value, &worker_value);
-    struct runner final : worker_completion_node {
-        runner(worker_ref worker_in, task<void> task_in, move_only_function<void(std::exception_ptr) noexcept> on_complete_in) :
-            worker_(std::move(worker_in)),
-            task_(std::move(task_in)),
-            on_complete_(std::move(on_complete_in)) {}
-
-        static void on_complete(void* raw) noexcept {
-            auto* const self = static_cast<runner*>(raw);
-            self->run_ = &deliver;
-            const worker_ref worker = self->worker_;
-            if (!worker.enqueue_completion(*self)) {
-                report_unhandled_failure("worker cleanup task", std::make_exception_ptr(std::logic_error("worker context detached during cleanup task")));
-                std::terminate();
-            }
-        }
-
-        static void deliver(worker_completion_node* node) noexcept {
-            std::unique_ptr<runner> self(static_cast<runner*>(node));
-            self->task_.prepare_direct_completion();
-            auto failure = self->task_.coroutine().promise().take_failure();
-            self->task_.finish_direct_completion();
-            auto callback = std::move(self->on_complete_);
-            self.reset();
-            callback(std::move(failure));
-        }
-
-        worker_ref worker_;
-        task<void> task_;
-        move_only_function<void(std::exception_ptr) noexcept> on_complete_;
-    };
-    auto owned = std::make_unique<runner>(std::move(worker_value), std::move(task_value), std::move(on_complete));
-    auto* const raw = owned.get();
-    raw->task_.prepare_direct_start();
-    raw->task_.set_completion(raw, &runner::on_complete);
-    owned.release();
-    raw->task_.start();
 }
 
 }  // namespace detail

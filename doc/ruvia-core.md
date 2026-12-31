@@ -251,7 +251,7 @@ flowchart LR
 | 正常推进、背压与终止状态 | 状态枚举 / 结果类型，拒绝时退回未消费负载 | `post_status::queue_full`、`wait_status::closed`、`blocking_status::timed_out`、`sleep_status::cancelled` / `worker_stopping` |
 | 本地参数或配置错误 | `std::invalid_argument`、`std::length_error`、`std::out_of_range` | 零容量池（`pool_lease_scheduler`）、零队列容量、空工作回调（空可调用对象作为数据值时仍可交付或退回）、非正 `operation_timeout`、无效 `worker_ref`、越界 `worker_pool::loop(index)` |
 | 时序或亲和误用 | `std::logic_error` | 不在绑定 Worker 上启动、重复 `co_await`、在 Worker 线程同步等待 `root_task`、在自身 Worker/池线程/投递预留上 `join()`、启动空 `task` |
-| 停机期间注册新状态 | `std::runtime_error` | 在已停止接收的 Worker 上 `make_worker_wait_state` / `on_stop` |
+| 停机期间注册新状态 | `std::system_error`（`operation_canceled`）或 `std::runtime_error` | 已停止接收的 Worker 拒绝 `make_worker_wait_state` 时报告取消；`on_stop` 抛 `std::runtime_error` |
 | 严格入口的拒绝 | 专用异常 | `blocking_operation_rejected`、`asio_abandoned_completion`（`event_loop_submit_rejected` 仅于已准入根任务在运行前因循环停机而被丢弃时抛出） |
 | 任务或回调自身的异常 | 原样保存并在消费点重抛 | `co_await`、`root_task::take_value`、`task_group::join`、`blocking_result::value` |
 | 分配失败 | `std::bad_alloc` | 协程帧、状态块、超出内联存储的可调用对象 |
@@ -573,7 +573,8 @@ flowchart LR
 | `call_on(caller, target, fn, options = {})` | 在 `target` 执行返回 `T` 或 `task<T>` 的 `fn()`，在 `caller` 接收结果或异常（`!caller.valid()`、`!target.valid()` 或空可调用对象同步抛 `std::invalid_argument`）。目标和调用方相同时直接启动，不另行投递。 |
 | `sync_wait(factory, options = {})` / `sync_wait(std::move(task), options = {})` | 仅供非 Worker 线程（在 Worker 线程调用立即同步抛 `std::logic_error`）。按 `worker_pool_options` 创建临时池，默认一个循环。在首个循环上运行 `factory(event_loop_ref)` 返回的任务或传入的冷任务，等待池退出后返回值或重抛异常（任务已失败而 `pool.join()` 另抛异常时经 `report_unhandled_failure("sync_wait pool join", ...)` 上报，保留主异常）。 |
 
-`call_on` 的 `operation_options` 期限从冷任务启动时起算，包含排队和等待。在 `fn` 开始前已取消或过期则不调用它。超时、取消或停机、队列满分别抛出错误码为 `timed_out`、`operation_canceled`、`resource_unavailable_try_again` 的 `std::system_error`。停止等待不会撤销已经开始的工作，回调应持有其使用的数据。
+- **准入**：`call_on` 的期限从冷任务启动时起算，包含排队和等待。跨 Worker 调用先预留队列槽，再在调用方准备目标作业；准备失败时释放预留，异常交还调用方。目标在排队期间停止接收，或 `fn` 开始前已取消、过期，均不调用 `fn`。超时、取消或停机、队列满分别抛出错误码为 `timed_out`、`operation_canceled`、`resource_unavailable_try_again` 的 `std::system_error`。
+- **退役**：停止等待不会撤销已经开始的工作。即使调用方已退出，目标 Worker 仍保持执行上下文附着，直至已启动的协程完成并在目标 Worker 上销毁。回调须持有其使用的数据；停机不会强制销毁挂起帧。
 
 ```cpp
 #include <variant>
@@ -1424,7 +1425,7 @@ ruvia::worker_cancellation_registration registration(worker, stop, cancel);
 | 声明 | 契约 |
 | --- | --- |
 | `template <typename state_type> concept worker_shutdown_registered` | 满足 [`worker_shutdown_observer`](#api-worker-ref-h)，且有类型为 [`worker_shutdown_registration`](#api-worker-ref-h)、名为 `shutdown_registration_` 的数据成员 |
-| `template <typename state_type, typename... arg_types> requires worker_shutdown_registered<state_type> && requires(const state_type& state) { { state.worker() } -> std::same_as<const worker_ref&>; } [[nodiscard]] std::shared_ptr<state_type> make_worker_wait_state(arg_types&&... args);` | 以 `args` 构造状态（其构造须绑定 `worker()` 返回的 Worker），并把 `shutdown_registration_` 链入 Worker 停机登记；Worker 已停止接收抛 `std::runtime_error` |
+| `template <typename state_type, typename... arg_types> requires worker_shutdown_registered<state_type> && requires(const state_type& state) { { state.worker() } -> std::same_as<const worker_ref&>; } [[nodiscard]] std::shared_ptr<state_type> make_worker_wait_state(arg_types&&... args);` | 以 `args` 构造状态（其构造须绑定 `worker()` 返回的 Worker），并把 `shutdown_registration_` 链入 Worker 停机登记；Worker 已停止接收抛 `std::system_error`（`operation_canceled`） |
 | `template <typename waiter_type> class intrusive_waiter_fifo final` | 不分配的等待者 FIFO（`intrusive_waiter_fifo() noexcept = default;`，显式 `= delete` 复制与移动），经等待者自身的 `previous_` / `next_` / `queued_` 成员串链；成员为 `[[nodiscard]] waiter_type* front() const noexcept;`、`void push_back(waiter_type& waiter) noexcept;`、`[[nodiscard]] bool remove(waiter_type& waiter) noexcept;`（未在队列中返回 `false`）。全部调用由属主的锁保护，等待者析构前须先移除；私有链接成员的等待者类型须声明其为友元 |
 
 - **停机注册布局**：`shutdown_registration_` 应声明为状态首个数据成员，使其在其他成员析构完成后才从 Worker 停机登记表摘链。
