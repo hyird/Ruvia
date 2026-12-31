@@ -399,14 +399,16 @@ flowchart LR
 | 声明 | 契约 |
 | --- | --- |
 | `explicit asio_completion(std::error_code code) noexcept requires std::is_void_v<result_type>;` | 仅 `void` 完成 |
-| `asio_completion(std::error_code code, result_type value) noexcept(std::is_nothrow_move_constructible_v<result_type>) requires(!std::is_void_v<result_type>);` | 同时保存错误码与结果 |
-| `asio_completion(const asio_completion&) = default;`<br>`asio_completion(asio_completion&& other) noexcept(std::is_void_v<result_type> \|\| std::is_nothrow_move_constructible_v<result_type>);` | 跟随 `result_type` 的复制/移动语义；移动构造将源标记为已消费（`has_value() == false`，调用 `value()` / `take_value()` 抛 `std::logic_error`），`code()` / `ok()` / `failed()` 仍保持 `noexcept` 且值不变 |
+| `template <typename value_type = result_type> requires(!std::is_void_v<result_type> && std::constructible_from<result_type, value_type&&>) asio_completion(std::error_code code, value_type&& value) noexcept(std::is_nothrow_constructible_v<result_type, value_type&&>);` | 直接从 `value` 构造结果；即使 `code` 表示失败，也保留部分进度 |
+| `asio_completion(const asio_completion&) = default;`<br>`asio_completion(asio_completion&&) = default;` | 跟随 `result_type` 的复制/移动语义；移动成功后源 `has_value() == false`，调用 `value()` / `take_value()` 抛 `std::logic_error`；`code()` / `ok()` / `failed()` 不变 |
 | `asio_completion& operator=(const asio_completion&) = delete;`、`asio_completion& operator=(asio_completion&&) = delete;` | 不可赋值 |
 | `[[nodiscard]] std::error_code code() const noexcept;` | 完成错误码 |
 | `[[nodiscard]] bool ok() const noexcept;`、`[[nodiscard]] bool failed() const noexcept;` | `!code()` / `static_cast<bool>(code())` |
 | `[[nodiscard]] bool has_value() const noexcept requires(!std::is_void_v<result_type>);` | 仅非 `void` 可用：载荷尚未被移动或 `take_value()` 消费时为 `true` |
 | `[[nodiscard]] const result_type& value() const& RUVIA_LIFETIMEBOUND requires(!std::is_void_v<result_type>);`<br>`const result_type& value() const&& = delete;` | 左值只读借用（仅非 `void` 可用，禁止右值借用）；已移出或已消费时抛 `std::logic_error` |
 | `[[nodiscard]] result_type take_value() && requires(!std::is_void_v<result_type>);` | 右值提取结果并标记已消费（仅非 `void` 可用；已移出或已消费时抛 `std::logic_error`；提取后 `code()` / `ok()` / `failed()` 保持 `noexcept` 且不变） |
+
+- **负载寿命**：移动构造或 `take_value()` 成功时立即销毁源负载；若负载移动抛出，源仍持有负载，可检查后重试。负载内容由其自身的移动语义决定。再次移动已消费的完成值只传递错误码，不再移动负载。
 
 <a id="api-asio-bridge-h"></a>
 ### 3.4 `asio_bridge.h`
@@ -884,21 +886,21 @@ int first_value() {
 | 声明 | 契约 |
 | --- | --- |
 | `delivery_result(const delivery_result&) = delete;`、`delivery_result& operator=(const delivery_result&) = delete;` | 不可复制 |
-| `delivery_result(delivery_result&& other) noexcept(std::is_nothrow_move_constructible_v<storage_type>);` | 转移内部存储并将源存储显式置空（移后源 `rejected() == nullptr`、`has_value() == false`，再次提取抛 `std::logic_error`，`status()` 不变）；`storage_type` 为 `noexcept` 可移动时为 `noexcept` |
+| `delivery_result(delivery_result&&) = default;` | 成功后源 `rejected() == nullptr`、`has_value() == false`，再次提取抛 `std::logic_error`，`status()` 不变；所有非 `void` 负载均可无异常移动时为 `noexcept` |
 | `delivery_result& operator=(delivery_result&&) = delete;` | 不可重新赋值；替换时用新局部变量或 `std::optional::emplace()` |
 | `[[nodiscard]] status_type status() const noexcept;` | 投递状态 |
 | `[[nodiscard]] bool accepted() const noexcept;` | `status() == accepted_status` |
 | `[[nodiscard]] bool ok() const noexcept;` | 统一成功谓词，等价于 `accepted()` |
-| `template <typename self_type = accepted_type> requires(std::same_as<self_type, accepted_type> && !std::is_void_v<self_type>) [[nodiscard]] bool has_value() const noexcept;` | 仅非 `void` 接受值可用：已接受且接受值尚未被 `take_value()` 或移动构造消费时为 `true` |
-| `template <typename self_type = accepted_type> requires(std::same_as<self_type, accepted_type> && !std::is_void_v<self_type>) [[nodiscard]] const self_type& value() const& RUVIA_LIFETIMEBOUND;` | 借出 `const accepted_type&`；仅非 `void` 接受值可用，未接受或已提取/已移出抛 `std::logic_error` |
-| `template <typename self_type = accepted_type> requires(std::same_as<self_type, accepted_type> && !std::is_void_v<self_type>) const self_type& value() const&& = delete;` | 右值只能提取 |
-| `template <typename self_type = accepted_type> requires(std::same_as<self_type, accepted_type> && !std::is_void_v<self_type>) [[nodiscard]] self_type take_value() &&;` | 提取 `accepted_type` 并清空；仅非 `void` 接受值可用，未接受或已提取/已移出抛 `std::logic_error` |
+| `[[nodiscard]] bool has_value() const noexcept requires(!std::is_void_v<accepted_type>);` | 仅非 `void` 接受值可用：已接受且接受值尚未被 `take_value()` 或移动构造消费时为 `true` |
+| `[[nodiscard]] std::add_lvalue_reference_t<const accepted_type> value() const& RUVIA_LIFETIMEBOUND requires(!std::is_void_v<accepted_type>);` | 借出 `const accepted_type&`；仅非 `void` 接受值可用，未接受或已提取/已移出抛 `std::logic_error` |
+| `std::add_lvalue_reference_t<const accepted_type> value() const&& = delete;` | 右值只能提取 |
+| `[[nodiscard]] accepted_type take_value() && requires(!std::is_void_v<accepted_type>);` | 提取 `accepted_type` 并清空；仅非 `void` 接受值可用，未接受或已提取/已移出抛 `std::logic_error` |
 | `[[nodiscard]] const T* rejected() const& noexcept RUVIA_LIFETIMEBOUND requires(!std::is_void_v<T>);` | 被拒负载指针（仅 `T != void` 可用）；无负载（已接受、已提取或已移出）时为 `nullptr` |
-| `const T* rejected() const&& requires(!std::is_void_v<T>) = delete;` | 右值只能提取 |
+| `const T* rejected() const&& = delete;` | 右值只能提取 |
 | `[[nodiscard]] T take_rejected() && requires(!std::is_void_v<T>);` | 提取被拒负载（仅 `T != void` 可用）；已接受或无负载抛 `std::logic_error` |
 | `[[nodiscard]] friend bool operator==(const delivery_result& outcome, status_type status) noexcept;`、`[[nodiscard]] friend bool operator==(status_type status, const delivery_result& outcome) noexcept;` | 与状态值直接比较（ADL） |
 
-- **提取与移动语义**：`take_rejected()`、`take_value()` 成功后与移动构造都会消费源负载并将存储置空；`take_rejected()` / `take_value()` 的负载移动抛出时不额外销毁负载，内容遵循负载自身移动语义，可检查后重试；上述情况下 `status()` 均不变。
+- **提取与移动语义**：移动构造、`take_rejected()` 或 `take_value()` 成功时立即销毁源负载；若负载移动抛出，源仍持有负载，内容遵循负载自身移动语义，可检查后重试。`status()`、`accepted()` 与 `ok()` 始终只反映准入决定。
 
 | 声明 | 契约 |
 | --- | --- |
@@ -1310,19 +1312,19 @@ ruvia::worker_cancellation_registration registration(worker, stop, cancel);
 
 | 声明 | 契约 |
 | --- | --- |
-| `wait_result(const wait_result&) = default;`<br>`wait_result(wait_result&& other) noexcept(std::is_void_v<T> \|\| std::is_nothrow_move_constructible_v<T>);` | 跟随负载的复制/移动语义；移动构造将源标记为已消费并清空负载（`valid() == false`、`has_value() == false`、`ok() == false`，`status()` 保持原值且 `noexcept`，调用 `value()` / `take_value()` 抛 `std::logic_error`） |
+| `wait_result(const wait_result&) = default;`<br>`wait_result(wait_result&&) = default;` | 跟随负载的复制/移动语义；移动成功后源 `valid() == false`、`has_value() == false`、`ok() == false`，`status()` 保持原值，调用 `value()` / `take_value()` 抛 `std::logic_error` |
 | `wait_result& operator=(const wait_result&) = delete;`、`wait_result& operator=(wait_result&&) = delete;` | 不可重新赋值；替换时用新局部变量或 `std::optional::emplace()` |
 | `[[nodiscard]] bool valid() const noexcept;` | 是否尚未被移动或 `take_value()` 消费 |
 | `[[nodiscard]] wait_status status() const noexcept;` | 总是 `noexcept` 返回构造时固定的状态（含已移出/已消费状态） |
 | `[[nodiscard]] bool has_value() const noexcept;` | `valid() && status() == wait_status::value`（且内部值存在） |
 | `[[nodiscard]] bool ok() const noexcept;` | 统一成功谓词，等价于 `has_value()` |
 | `[[nodiscard]] std::add_lvalue_reference_t<const T> value() const& RUVIA_LIFETIMEBOUND requires(!std::is_void_v<T>);`<br>`void value() const& requires std::is_void_v<T>;` | 借出负载或校验单元完成；无值或已消费抛 `std::logic_error` |
-| `std::add_lvalue_reference_t<const T> value() const&& requires(!std::is_void_v<T>) = delete;`<br>`void value() const&& requires std::is_void_v<T> = delete;` | 右值只能提取 |
+| `std::add_lvalue_reference_t<const T> value() const&& = delete;` | 右值只能提取 |
 | `[[nodiscard]] T take_value() && requires(!std::is_void_v<T>);`<br>`void take_value() && requires std::is_void_v<T>;` | 提取负载并将源标记为已消费（`valid() == false`、`status()` 不变；`T = void` 时不带 `[[nodiscard]]`）；无值或已消费抛 `std::logic_error` |
 | `template <typename u_type> requires(!std::is_void_v<T> && std::constructible_from<T, u_type&&>) [[nodiscard]] static wait_result from_value(u_type&& value) noexcept(std::is_nothrow_constructible_v<T, u_type&&>);`<br>`[[nodiscard]] static wait_result from_value() noexcept requires std::is_void_v<T>;` | 供组合等待产生同类结果（统一主模板支持 `T` 与 `void`） |
 | `[[nodiscard]] static wait_result from_status(wait_status status);` | 仅接受 `closed`、`worker_stopping`、`timed_out`、`cancelled`；`value` 或未定义的枚举值抛 `std::invalid_argument` |
 
-- **异常安全**：负载构造或提取抛出不会使已有结果失去类别；支持可抛异常的负载，不要求其移动为 `noexcept`。
+- **异常安全**：移动构造或提取成功时立即销毁源负载；若负载移动抛出，源仍有效，`value()` 仍可借用，内容取决于负载自身的移动语义，可检查后重试。再次移动已消费的结果不再移动负载。
 
 <a id="api-worker-signal-h"></a>
 ### 7.2 `worker_signal.h`
@@ -1588,7 +1590,7 @@ ruvia::task<ruvia::wait_result<std::uintmax_t>> limited_file_size(
 | 声明 | 契约 |
 | --- | --- |
 | `blocking_result(const blocking_result&) = delete;`、`blocking_result& operator=(const blocking_result&) = delete;`、`blocking_result& operator=(blocking_result&&) = delete;` | 不可复制或重新赋值；替换时用新局部变量或 `std::optional::emplace()` |
-| `blocking_result(blocking_result&& other) noexcept(std::is_void_v<T> \|\| std::is_nothrow_move_constructible_v<T>);` | 转移结果并将源标记为已消费（移后源 `valid() == false`、`completed() == false`、`has_value() == false`、`ok() == false`、`failed() == false`、`error() == nullptr`，`status()` 保持原值且 `noexcept`，调用 `value()` / `take_value()` 抛 `std::logic_error`，析构安全） |
+| `blocking_result(blocking_result&&) = default;` | `T` 为 `void` 或可无异常移动时为 `noexcept`。移动成功后源 `valid() == false`、`completed() == false`、`has_value() == false`、`ok() == false`、`failed() == false`、`error() == nullptr`，`status()` 保持原值，调用 `value()` / `take_value()` 抛 `std::logic_error` |
 | `[[nodiscard]] bool valid() const noexcept;` | 是否尚未被移动或 `take_value()` 消费 |
 | `[[nodiscard]] blocking_status status() const noexcept;` | 总是 `noexcept` 返回构造时固定的状态（含已移出/已消费状态） |
 | `[[nodiscard]] bool completed() const noexcept;` | 未消费且执行与结果交付都无错误完成 |
@@ -1596,15 +1598,15 @@ ruvia::task<ruvia::wait_result<std::uintmax_t>> limited_file_size(
 | `[[nodiscard]] bool ok() const noexcept;` | 统一成功谓词，等价于 `completed()` |
 | `[[nodiscard]] bool failed() const noexcept;` | 未消费且执行或交付失败 |
 | `[[nodiscard]] std::exception_ptr error() const noexcept;` | 按值返回保存的异常（已消费或非失败结果返回空指针） |
-| `template <typename self_type = T> requires(std::same_as<self_type, T> && !std::is_void_v<self_type>) [[nodiscard]] const self_type& value() const& RUVIA_LIFETIMEBOUND;`<br>`void value() const& requires std::is_void_v<T>;` | 非 `void` 借出 `const T&`，`void` 校验成功完成；已消费/移后源抛 `std::logic_error`，失败时重抛保存的异常，其余拒绝状态抛 `blocking_operation_rejected` |
-| `template <typename self_type = T> requires(std::same_as<self_type, T> && !std::is_void_v<self_type>) const self_type& value() const&& = delete;`<br>`void value() const&& requires std::is_void_v<T> = delete;` | 右值统一使用 `take_value()` |
+| `[[nodiscard]] std::add_lvalue_reference_t<const T> value() const& RUVIA_LIFETIMEBOUND requires(!std::is_void_v<T>);`<br>`void value() const& requires std::is_void_v<T>;` | 非 `void` 借出 `const T&`，`void` 校验成功完成；已消费/移后源抛 `std::logic_error`，失败时重抛保存的异常，其余拒绝状态抛 `blocking_operation_rejected` |
+| `std::add_lvalue_reference_t<const T> value() const&& = delete;` | 右值统一使用 `take_value()` |
 | `[[nodiscard]] T take_value() && requires(!std::is_void_v<T>);`<br>`void take_value() && requires std::is_void_v<T>;` | 右值提取结果并将源标记为已消费（`valid() == false`、`status()` 不变；`void` 重载无 `[[nodiscard]]`）；异常规则同 `value()` |
 | `template <typename u_type> requires(!std::is_void_v<T> && std::constructible_from<T, u_type&&>) [[nodiscard]] static blocking_result from_value(u_type&& value) noexcept(std::is_nothrow_constructible_v<T, u_type&&>);` | 构造成功结果 |
 | `[[nodiscard]] static blocking_result from_value() noexcept requires std::is_void_v<T>;` | 仅 `void` |
 | `[[nodiscard]] static blocking_result from_error(std::exception_ptr error);` | 空异常抛 `std::invalid_argument` |
 | `[[nodiscard]] static blocking_result from_status(blocking_status status);` | 仅接受拒绝状态（`queue_full`、`pool_stopped`、`worker_stopping`、`cancelled`、`timed_out`、`unavailable`）；`completed`、`failed` 或未定义的枚举值抛 `std::invalid_argument` |
 
-- **一致性**：移动构造与 `take_value()` 显式标记消费态（`valid() == false`），`status()` 保持原值且 `noexcept`，不会因结果替换或异常被移走而出现“成功但无值”；不要求负载移动为 `noexcept`。
+- **异常安全**：移动构造或 `take_value()` 成功时立即销毁源负载，`status()` 不变。若已交付的值在移动或提取时抛出，源仍有效，内容取决于负载自身的移动语义，可检查后重试。再次移动已消费的结果不再移动负载。
 - **组合**：`from_*` 构造与 `run_blocking` 相同的结果，供组合式卸载复用。
 
 **`template <typename fn_type> concept blocking_callable`**（要求非引用、非 `std::reference_wrapper`、`std::move_constructible<fn_type>`、`std::invocable<fn_type&>` 且返回类型满足 `blocking_result_value`；顶层 `std::nullptr_t` 因不可调用自动在编译期被排除）

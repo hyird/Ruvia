@@ -14,6 +14,7 @@
 #include "ruvia/capability_scope.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/move_only_function.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -280,7 +281,7 @@ private:
     }
 
     template <blocking_callable callable_type>
-    [[nodiscard]] task<blocking_result<std::invoke_result_t<callable_type&>>> dispatch_blocking(callable_type callable, blocking_cancellation cancellation, operation_options options, bool join_started) const {
+    [[nodiscard]] task<blocking_result<std::invoke_result_t<callable_type&>>> dispatch_blocking(callable_type&& callable, blocking_cancellation cancellation, operation_options options, bool join_started) const {
         const ::ruvia::stop_token* base_token = nullptr;
         switch (cancellation) {
             case blocking_cancellation::inherit:
@@ -295,22 +296,9 @@ private:
             default:
                 throw std::invalid_argument("invalid blocking cancellation policy");
         }
-        if (!options.stop_token_.stoppable()) {
-            options.stop_token_ = *base_token;
-        }
-        if (!base_token->stoppable() || options.stop_token_ == *base_token) {
-            return operation_scope_->attach(join_started ? ruvia::run_blocking_joined(*worker_, std::move(callable), std::move(options)) : ruvia::run_blocking(*worker_, std::move(callable), std::move(options)));
-        }
-        return operation_scope_->attach(run_blocking_combined(*worker_, *base_token, std::move(callable), std::move(options), join_started));
-    }
-
-    template <blocking_callable callable_type>
-    [[nodiscard]] static task<blocking_result<std::invoke_result_t<callable_type&>>> run_blocking_combined(worker_ref worker_value, ::ruvia::stop_token worker_token, callable_type callable, operation_options options, bool join_started) {
-        const linked_operation_options linked(options, worker_token);
-        if (join_started) {
-            co_return co_await ruvia::run_blocking_joined(std::move(worker_value), std::move(callable), linked.options());
-        }
-        co_return co_await ruvia::run_blocking(std::move(worker_value), std::move(callable), linked.options());
+        return operation_scope_->attach(start_linked_operation(options, *base_token, [worker = *worker_, fn = std::move(callable), join_started](const operation_options& linked) mutable {
+            return join_started ? ruvia::run_blocking_joined(std::move(worker), std::move(fn), linked) : ruvia::run_blocking(std::move(worker), std::move(fn), linked);
+        }));
     }
 
     [[nodiscard]] void* worker_state_instance(const void* type_key) const;
@@ -459,9 +447,8 @@ public:
     template <blocking_callable callable_type, std::same_as<blocking_cancellation> cancellation_type>
     task<blocking_result<std::invoke_result_t<callable_type&>>> run_blocking(callable_type, cancellation_type, operation_options = {}) const&& = delete;
 
-    // Cancels or times out only before a pool thread starts `callable`; once
-    // execution has started, waits for `callable` to finish unless this worker
-    // itself stops.
+    // Once a pool thread claims the callable, even worker shutdown waits
+    // for execution and capture destruction.
     template <blocking_callable callable_type>
     [[nodiscard]] task<blocking_result<std::invoke_result_t<callable_type&>>> run_blocking_joined(callable_type callable, operation_options options = {}) const& {
         return services().run_blocking_joined(std::move(callable), std::move(options));

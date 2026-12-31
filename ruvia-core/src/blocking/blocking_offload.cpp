@@ -2,11 +2,11 @@
 #include <exception>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 #include "ruvia/blocking_pool.h"
 #include "ruvia/detail/worker_io_timer.h"
@@ -340,18 +340,9 @@ void blocking_offload_wait_base::on_end(wait_status status) noexcept {
     }
 }
 
-namespace {
-
-[[nodiscard]] blocking_admission_result prepare_blocking_admission_impl(
-    const worker_ref& worker_value,
-    operation_options& options,
-    blocking_wait_mode mode,
-    const std::optional<std::weak_ptr<blocking_pool_access::state_type>>& explicit_pool,
-    const retained_io_token* retained_io,
-    blocking_state_factory make_state) {
-    const auto reject = [](blocking_status status) noexcept -> blocking_admission_result {
-        return {.state_ = {}, .status_ = status};
-    };
+blocking_admission_result prepare_blocking_admission(const worker_ref& worker_value, operation_options& options, const blocking_target& target, blocking_state_factory make_state) {
+    const auto* ordinary = std::get_if<blocking_pool_target>(&target);
+    const auto* explicit_pool = ordinary && ordinary->explicit_pool_ ? &*ordinary->explicit_pool_ : nullptr;
     const operation_deadline deadline(options.timeout_);
 
     // Every outcome the wait would decide without the callable is decided
@@ -364,35 +355,39 @@ namespace {
     // explicit destination, not permission to post elsewhere.
     auto* const bound_pool = explicit_pool ? nullptr : worker_value.blocking_pool();
     if (!explicit_pool && bound_pool == nullptr) {
-        return reject(blocking_status::unavailable);
+        return blocking_status::unavailable;
     }
     if (options.stop_token_.stop_requested()) {
-        return reject(blocking_status::cancelled);
+        return blocking_status::cancelled;
     }
     if (deadline.expired()) {
-        return reject(blocking_status::timed_out);
+        return blocking_status::timed_out;
     }
-    const bool retain_io = mode == blocking_wait_mode::retained_io;
-    if (retained_io != nullptr) {
-        if (!retained_io_available(*retained_io) || retained_io_worker(*retained_io).id() != worker_value.id() || !deadline.deadline()) {
-            return reject(blocking_status::worker_stopping);
+    blocking_wait_mode mode;
+    if (ordinary) {
+        if (!worker_value.accepting()) {
+            return blocking_status::worker_stopping;
         }
-    } else if (!worker_value.accepting()) {
-        return reject(blocking_status::worker_stopping);
+        mode = ordinary->join_started_ ? blocking_wait_mode::join : blocking_wait_mode::detach;
+    } else {
+        if (!deadline.deadline() || !std::get<retained_io_token>(target).available_for(worker_value)) {
+            return blocking_status::worker_stopping;
+        }
+        mode = blocking_wait_mode::retained_io;
     }
 
     auto pool = explicit_pool ? explicit_pool->lock() : blocking_pool_access::state(*bound_pool);
     if (!pool) {
-        return reject(blocking_status::pool_stopped);
+        return blocking_status::pool_stopped;
     }
 
     // Reserve pool capacity before allocating exchange/shutdown state so a
     // saturated or stopped pool pays zero heap allocations or hook locks.
     std::shared_ptr<blocking_offload_state_base> state;
     bool worker_stopped_during_admission = false;
-    auto prepare = [&worker_value, deadline, &options, mode, retain_io, make_state, &state, &worker_stopped_during_admission]() -> move_only_function<void()> {
+    auto prepare = [&worker_value, deadline, &options, mode, make_state, &state, &worker_stopped_during_admission]() -> move_only_function<void()> {
         auto candidate = make_state(worker_value, deadline, std::move(options.stop_token_), mode);
-        if (!retain_io && !blocking_offload_state_base::register_shutdown(candidate)) {
+        if (mode != blocking_wait_mode::retained_io && !blocking_offload_state_base::register_shutdown(candidate)) {
             worker_stopped_during_admission = true;
             return {};
         }
@@ -401,7 +396,7 @@ namespace {
     };
     const auto posted = blocking_pool_access::post_factory(std::move(pool), prepare);
     if (worker_stopped_during_admission) {
-        return reject(blocking_status::worker_stopping);
+        return blocking_status::worker_stopping;
     }
     if (posted != post_status::accepted) {
         // The pool can stop after reserving but before publishing this job.
@@ -409,29 +404,9 @@ namespace {
         if (state) {
             state->retire_unclaimed();
         }
-        return reject(posted == post_status::queue_full ? blocking_status::queue_full : blocking_status::pool_stopped);
+        return posted == post_status::queue_full ? blocking_status::queue_full : blocking_status::pool_stopped;
     }
-    return {.state_ = std::move(state), .status_ = blocking_status::completed};
-}
-
-}  // namespace
-
-blocking_admission_result prepare_blocking_admission(
-    const worker_ref& worker_value,
-    operation_options& options,
-    blocking_wait_mode mode,
-    const std::optional<std::weak_ptr<blocking_pool_access::state_type>>& explicit_pool,
-    blocking_state_factory make_state) {
-    return prepare_blocking_admission_impl(worker_value, options, mode, explicit_pool, nullptr, make_state);
-}
-
-blocking_admission_result prepare_retained_blocking_admission(
-    const worker_ref& worker_value,
-    operation_options& options,
-    const std::optional<std::weak_ptr<blocking_pool_access::state_type>>& explicit_pool,
-    retained_io_token retained_io,
-    blocking_state_factory make_state) {
-    return prepare_blocking_admission_impl(worker_value, options, blocking_wait_mode::retained_io, explicit_pool, &retained_io, make_state);
+    return state;
 }
 
 }  // namespace detail

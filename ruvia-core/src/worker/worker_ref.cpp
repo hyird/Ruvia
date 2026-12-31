@@ -174,28 +174,8 @@ void detail::retained_io_lease::reset() noexcept {
     }
 }
 
-bool detail::retained_io_token::available() const noexcept {
-    return dispatcher_ != nullptr && dispatcher_->timers().retained_io_available();
-}
-
-worker_ref detail::retained_io_token::worker() const noexcept {
-    if (dispatcher_ == nullptr) {
-        return {};
-    }
-    return detail::worker_dispatcher::make_ref(dispatcher_->shared_from_this());
-}
-
-bool detail::retained_io_available(retained_io_token token) noexcept {
-    return token.available();
-}
-
-worker_ref detail::retained_io_worker(retained_io_token token) noexcept {
-    return token.worker();
-}
-
-bool detail::retained_io_available(const worker_ref& worker) noexcept {
-    auto* const dispatcher = detail::worker_dispatcher::of(worker);
-    return dispatcher != nullptr && dispatcher->timers().retained_io_available();
+bool detail::retained_io_token::available_for(const worker_ref& worker) const noexcept {
+    return dispatcher_ != nullptr && dispatcher_ == worker_dispatcher::of(worker) && dispatcher_->timers().retained_io_available();
 }
 
 }  // namespace ruvia

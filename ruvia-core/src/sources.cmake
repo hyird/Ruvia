@@ -56,7 +56,9 @@ ruvia_feature(CORE
         include/ruvia/capability_scope.h
         include/ruvia/delivery_result.h
         include/ruvia/detail/cold_wait.h
+        include/ruvia/detail/result_payload.h
         include/ruvia/detail/scope_join.h
+        include/ruvia/detail/worker_io_timer.h
         include/ruvia/event_loop_ref.h
         include/ruvia/failure_report.h
         include/ruvia/function_ref.h

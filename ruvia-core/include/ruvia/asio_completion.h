@@ -1,10 +1,12 @@
 #pragma once
 
-#include <stdexcept>
+#include <concepts>
 #include <system_error>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
+#include "ruvia/detail/result_payload.h"
 #include "ruvia/lifetimebound.h"
 
 namespace ruvia {
@@ -17,27 +19,20 @@ namespace ruvia {
 // payload so has_value() becomes false while code()/ok()/failed() stay noexcept.
 template <typename result_type>
 class asio_completion final {
-    struct empty_result final {};
-    using result_storage_type = std::conditional_t<std::is_void_v<result_type>, empty_result, result_type>;
-
 public:
     explicit asio_completion(std::error_code code) noexcept
         requires std::is_void_v<result_type>
         :
-        error_code_(code),
-        result_{} {}
+        error_code_(code) {}
 
-    asio_completion(std::error_code code, result_storage_type value) noexcept(std::is_nothrow_move_constructible_v<result_storage_type>)
-        requires(!std::is_void_v<result_type>)
-        :
+    template <typename value_type = result_type>
+        requires(!std::is_void_v<result_type> && std::constructible_from<result_type, value_type&&>)
+    asio_completion(std::error_code code, value_type&& value) noexcept(std::is_nothrow_constructible_v<result_type, value_type&&>) :
         error_code_(code),
-        result_(std::move(value)) {}
+        payload_(std::in_place_index<0>, std::forward<value_type>(value)) {}
 
     asio_completion(const asio_completion&) = default;
-    asio_completion(asio_completion&& other) noexcept(std::is_void_v<result_type> || std::is_nothrow_move_constructible_v<result_storage_type>) :
-        error_code_(other.error_code_),
-        result_(std::move(other.result_)),
-        consumed_(std::exchange(other.consumed_, true)) {}
+    asio_completion(asio_completion&&) = default;
     asio_completion& operator=(const asio_completion&) = delete;
     asio_completion& operator=(asio_completion&&) = delete;
 
@@ -56,34 +51,25 @@ public:
     [[nodiscard]] bool has_value() const noexcept
         requires(!std::is_void_v<result_type>)
     {
-        return !consumed_;
+        return payload_.valid();
     }
 
-    [[nodiscard]] const result_storage_type& value() const& RUVIA_LIFETIMEBOUND
+    [[nodiscard]] std::add_lvalue_reference_t<const result_type> value() const& RUVIA_LIFETIMEBOUND
         requires(!std::is_void_v<result_type>)
     {
-        if (consumed_) {
-            throw std::logic_error("asio_completion value has been moved from");
-        }
-        return result_;
+        return payload_.value();
     }
-    const result_storage_type& value() const&& = delete;
+    std::add_lvalue_reference_t<const result_type> value() const&& = delete;
 
-    [[nodiscard]] result_storage_type take_value() &&
+    [[nodiscard]] result_type take_value() &&
         requires(!std::is_void_v<result_type>)
     {
-        if (consumed_) {
-            throw std::logic_error("asio_completion value has been moved from");
-        }
-        auto extracted = std::move(result_);
-        consumed_ = true;
-        return extracted;
+        return std::move(payload_).take();
     }
 
 private:
     std::error_code error_code_;
-    [[no_unique_address]] result_storage_type result_;
-    bool consumed_{false};
+    [[no_unique_address]] std::conditional_t<std::is_void_v<result_type>, std::monostate, detail::result_payload<result_type>> payload_;
 };
 
 }  // namespace ruvia

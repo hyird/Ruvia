@@ -22,6 +22,8 @@
 
 #include "handoff_fixture.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/asio_completion.h"
+#include "ruvia/blocking_pool.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/move_only_function.h"
@@ -56,33 +58,36 @@ struct counting_observer final {
 };
 
 struct delivery_payload_state final {
+    int live_{};
     int destroyed_{};
     bool throw_on_move_{};
 };
 
 struct delivery_payload final {
-    delivery_payload() = default;
     explicit delivery_payload(delivery_payload_state& state) :
         value_(std::make_unique<int>(42)),
-        state_(&state) {}
+        state_(state) {
+        ++state_.live_;
+    }
     delivery_payload(const delivery_payload&) = delete;
     delivery_payload& operator=(const delivery_payload&) = delete;
     delivery_payload(delivery_payload&& other) :
         state_(other.state_) {
-        if (state_ != nullptr && state_->throw_on_move_) {
+        if (state_.throw_on_move_) {
             throw std::runtime_error("payload move failed");
         }
         value_ = std::move(other.value_);
+        ++state_.live_;
     }
     ~delivery_payload() {
+        --state_.live_;
         if (value_) {
-            value_.reset();
-            ++state_->destroyed_;
+            ++state_.destroyed_;
         }
     }
 
     std::unique_ptr<int> value_;
-    delivery_payload_state* state_{};
+    delivery_payload_state& state_;
 };
 
 template <typename value_type>
@@ -274,6 +279,57 @@ TEST(RuviaDeathTest, worker_wait_suspended_result_must_be_consumed_even_after_co
     }
 }
 
+TEST(Ruvia, worker_wait_result_only_retires_a_payload_after_successful_transfer) {
+    using namespace ruvia::test::worker_wait_tests;
+    delivery_payload_state state;
+    const auto transfer = [&state](auto& source) {
+        using result_type = std::remove_reference_t<decltype(source)>;
+        state.throw_on_move_ = true;
+        EXPECT_THROW((void)result_type(std::move(source)), std::runtime_error);
+        ASSERT_TRUE(source.has_value());
+        EXPECT_THROW((void)std::move(source).take_value(), std::runtime_error);
+        ASSERT_TRUE(source.has_value());
+        ASSERT_NE(source.value().value_, nullptr);
+        EXPECT_EQ(*source.value().value_, 42);
+
+        state.throw_on_move_ = false;
+        auto target = std::move(source);
+        EXPECT_FALSE(source.has_value());
+        EXPECT_EQ(state.live_, 1);
+        {
+            const auto value = std::move(target).take_value();
+            ASSERT_NE(value.value_, nullptr);
+            EXPECT_EQ(*value.value_, 42);
+        }
+        EXPECT_EQ(state.live_, 0);
+
+        // Neither a moved result nor a taken result owns an object to move.
+        state.throw_on_move_ = true;
+        auto empty = std::move(source);
+        auto taken = std::move(target);
+        EXPECT_FALSE(empty.has_value() || taken.has_value());
+        EXPECT_THROW((void)empty.value(), std::logic_error);
+        EXPECT_THROW((void)std::move(taken).take_value(), std::logic_error);
+        state.throw_on_move_ = false;
+    };
+
+    auto wait = ruvia::wait_result<delivery_payload>::from_value(state);
+    transfer(wait);
+    EXPECT_FALSE(wait.valid());
+    EXPECT_EQ(wait.status(), ruvia::wait_status::value);
+
+    auto blocking = ruvia::blocking_result<delivery_payload>::from_value(state);
+    transfer(blocking);
+    EXPECT_FALSE(blocking.valid());
+    EXPECT_EQ(blocking.status(), ruvia::blocking_status::completed);
+
+    const auto error = std::make_error_code(std::errc::io_error);
+    ruvia::asio_completion<delivery_payload> partial(error, delivery_payload(state));
+    transfer(partial);
+    EXPECT_TRUE(partial.failed());
+    EXPECT_EQ(partial.code(), error);
+}
+
 TEST(Ruvia, worker_delivery_result_exception_safety_unwind_and_non_addressable) {
     using namespace ruvia::test::worker_wait_tests;
     // Failed move extraction retains payload untouched; retry succeeds; second extraction throws.
@@ -282,6 +338,7 @@ TEST(Ruvia, worker_delivery_result_exception_safety_unwind_and_non_addressable) 
         {
             auto result = make_rejected_delivery(delivery_payload(state));
             state.throw_on_move_ = true;
+            EXPECT_THROW((void)decltype(result)(std::move(result)), std::runtime_error);
             EXPECT_THROW(static_cast<void>(std::move(result).take_rejected()), std::runtime_error);
             state.throw_on_move_ = false;
             EXPECT_EQ(state.destroyed_, 0);
